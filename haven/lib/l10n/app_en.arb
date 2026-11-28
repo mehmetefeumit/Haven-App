@@ -256,6 +256,30 @@
   "@settingsAboutTitle": {
     "description": "Title of the About tile on the Settings hub, opening the About page."
   },
+  "diagnosticReportTitle": "Diagnostic report",
+  "@diagnosticReportTitle": {
+    "description": "Title of the Settings hub row that opens the Diagnostic report page, and of that page's app bar. A diagnostic report is a short technical summary of the app's state that the user may choose to share in a bug report."
+  },
+  "diagnosticReportIntro": "A short summary of how sharing, invitations and relays are working on this device, to add to a bug report. The report itself is in English so the Haven team can read it.",
+  "@diagnosticReportIntro": {
+    "description": "First paragraph of the Diagnostic report page, above the report text. Explains what the report is for and why the report text below stays in English in every language (it is read by the app's maintainers). Do not translate the report text itself; only this explanation."
+  },
+  "diagnosticReportPrivacy": "The report contains no names, locations, keys or relay addresses. Haven never sends it anywhere — you choose who sees it.",
+  "@diagnosticReportPrivacy": {
+    "description": "Second paragraph of the Diagnostic report page, a privacy promise the code guarantees: the report holds no names, locations, cryptographic keys or relay server addresses, and the app never sends it; only the user decides whether to copy and share it. Translate every item in the list and keep both sentences as firm statements. Do not soften 'never sends it anywhere' (for example to 'usually does not' or 'tries not to'), and do not add items the sentence does not name."
+  },
+  "diagnosticReportBuilding": "Preparing the report",
+  "@diagnosticReportBuilding": {
+    "description": "Screen-reader label of the progress indicator shown on the Diagnostic report page while the report is being put together on the device. Nothing is sent while this shows."
+  },
+  "diagnosticReportCopy": "Copy report",
+  "@diagnosticReportCopy": {
+    "description": "Button label on the Diagnostic report page. Copies the report text shown above it to the device clipboard; it does not send or share it."
+  },
+  "diagnosticReportCopied": "Report copied",
+  "@diagnosticReportCopied": {
+    "description": "Confirmation shown briefly after the user copies the diagnostic report to the clipboard."
+  },
   "settingsDebugOverlayTitle": "Debug Log Overlay",
   "@settingsDebugOverlayTitle": {
     "description": "Title of the debug-only switch tile that toggles the on-screen log overlay (visible only in debug builds)."
@@ -1022,7 +1046,7 @@
   },
   "createCircleSomethingWentWrong": "Something went wrong",
   "@createCircleSomethingWentWrong": {
-    "description": "Generic member validation error shown on an unexpected failure."
+    "description": "Generic message shown on an unexpected failure: beside a member in the create-circle and add-member lists, and on the Diagnostic report page when the report cannot be put together."
   },
 
   "nameCircleTitle": "Name Your Circle",

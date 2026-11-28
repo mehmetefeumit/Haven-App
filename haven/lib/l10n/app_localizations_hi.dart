@@ -215,6 +215,26 @@ class AppLocalizationsHi extends AppLocalizations {
   String get settingsAboutTitle => 'परिचय';
 
   @override
+  String get diagnosticReportTitle => 'डायग्नोस्टिक रिपोर्ट';
+
+  @override
+  String get diagnosticReportIntro =>
+      'इस डिवाइस पर साझाकरण, निमंत्रण और रिले कैसे काम कर रहे हैं, इसका एक छोटा सारांश, जिसे आप बग रिपोर्ट में जोड़ सकते हैं। रिपोर्ट खुद अंग्रेज़ी में है, ताकि Haven की टीम उसे पढ़ सके।';
+
+  @override
+  String get diagnosticReportPrivacy =>
+      'इस रिपोर्ट में कोई नाम, स्थान, कुंजी या रिले पता नहीं होता। Haven इसे कभी कहीं नहीं भेजता — इसे कौन देखे, यह सिर्फ़ आप तय करते हैं।';
+
+  @override
+  String get diagnosticReportBuilding => 'रिपोर्ट तैयार की जा रही है';
+
+  @override
+  String get diagnosticReportCopy => 'रिपोर्ट कॉपी करें';
+
+  @override
+  String get diagnosticReportCopied => 'रिपोर्ट कॉपी की गई';
+
+  @override
   String get settingsDebugOverlayTitle => 'डीबग लॉग ओवरले';
 
   @override

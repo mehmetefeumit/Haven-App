@@ -1,0 +1,213 @@
+// The diagnostic report's promise "Haven never sends it anywhere", held in
+// the source: the page and its assembler — the only files that exist for the
+// feature — import no I/O, network, share, launcher or file API and no FFI,
+// read only the providers listed here, and call only typed reads on the two
+// services they hold. What the page does on screen is
+// `diagnostic_report_page_test.dart` (every platform message, on every
+// channel, across open, build and copy).
+//
+// A new import, provider or service call fails this file: whoever adds one
+// decides here, in review, that it sends nothing.
+@TestOn('vm')
+library;
+
+import 'dart:io';
+
+import 'package:analyzer/dart/analysis/utilities.dart';
+import 'package:analyzer/dart/ast/ast.dart';
+import 'package:analyzer/dart/ast/visitor.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+const _page = 'lib/src/pages/settings/diagnostic_report_page.dart';
+const _provider = 'lib/src/providers/diagnostic_report_provider.dart';
+
+/// URI prefixes that could carry the report off the device or into a file.
+const _forbidden = [
+  'dart:io',
+  'dart:ffi',
+  'dart:html',
+  'dart:isolate',
+  'package:http/',
+  'package:dio/',
+  'package:web_socket',
+  'package:share_plus/',
+  'package:url_launcher/',
+  'package:path_provider/',
+  'package:file_picker/',
+  'package:image_picker/',
+  'package:shared_preferences/',
+  'package:haven/src/rust/',
+];
+
+class _Facts extends RecursiveAstVisitor<void> {
+  /// Each import as `<uri>` plus ` show <names>` when it has one.
+  final List<String> imports = [];
+
+  /// Every provider (`…Provider`) the file names, its own declarations and
+  /// the Riverpod provider classes left out.
+  final Set<String> providers = {};
+
+  /// Locals bound to `ref.read(<service provider>)`, by name.
+  final Map<String, String> services = {};
+
+  /// `<local>.<method>` for every method called on such a local.
+  final Set<String> serviceCalls = {};
+
+  static const _riverpodTypes = {
+    'Provider',
+    'FutureProvider',
+    'AutoDisposeFutureProvider',
+  };
+
+  @override
+  void visitImportDirective(ImportDirective node) {
+    final shows = node.combinators.whereType<ShowCombinator>().expand(
+      (c) => c.shownNames.map((n) => n.name),
+    );
+    final show = shows.isEmpty ? '' : ' show ${shows.join(', ')}';
+    imports.add('${node.uri.stringValue}$show');
+    super.visitImportDirective(node);
+  }
+
+  @override
+  void visitSimpleIdentifier(SimpleIdentifier node) {
+    if (node.name.endsWith('Provider') && !_riverpodTypes.contains(node.name)) {
+      providers.add(node.name);
+    }
+    super.visitSimpleIdentifier(node);
+  }
+
+  @override
+  void visitNamedType(NamedType node) {
+    final name = node.name.lexeme;
+    if (name.endsWith('Provider') && !_riverpodTypes.contains(name)) {
+      providers.add(name);
+    }
+    super.visitNamedType(node);
+  }
+
+  @override
+  void visitVariableDeclaration(VariableDeclaration node) {
+    final init = node.initializer;
+    if (init is MethodInvocation &&
+        init.methodName.name == 'read' &&
+        init.argumentList.arguments.length == 1) {
+      final arg = init.argumentList.arguments.single.toSource();
+      if (arg.endsWith('ServiceProvider')) services[node.name.lexeme] = arg;
+    }
+    super.visitVariableDeclaration(node);
+  }
+
+  @override
+  void visitMethodInvocation(MethodInvocation node) {
+    final target = node.target;
+    if (target is SimpleIdentifier && services.containsKey(target.name)) {
+      serviceCalls.add('${target.name}.${node.methodName.name}');
+    }
+    super.visitMethodInvocation(node);
+  }
+}
+
+_Facts _factsOf(String path) {
+  final facts = _Facts();
+  parseString(
+    content: File(path).readAsStringSync(),
+    throwIfDiagnostics: false,
+  ).unit.accept(facts);
+  return facts;
+}
+
+void main() {
+  for (final path in [_page, _provider]) {
+    test('$path imports nothing that could send, save or share', () {
+      for (final uri in _factsOf(path).imports) {
+        expect(
+          _forbidden.where(uri.startsWith),
+          isEmpty,
+          reason: '$path imports $uri',
+        );
+      }
+    });
+  }
+
+  test('the page imports only what draws it and copies the text', () {
+    expect(_factsOf(_page).imports, [
+      'package:flutter/material.dart',
+      'package:flutter/services.dart',
+      'package:flutter_riverpod/flutter_riverpod.dart',
+      'package:haven/l10n/app_localizations.dart',
+      'package:haven/src/providers/diagnostic_report_provider.dart',
+      'package:haven/src/test_keys.dart',
+      'package:haven/src/theme/theme.dart',
+      'package:lucide_icons_flutter/lucide_icons.dart',
+    ]);
+  });
+
+  test('the page reads the report and nothing else', () {
+    expect(_factsOf(_page).providers, {'diagnosticReportProvider'});
+    expect(_factsOf(_page).services, isEmpty);
+  });
+
+  test('the assembler imports state and types, and from the relay service '
+      'only its read outcome', () {
+    expect(_factsOf(_provider).imports, [
+      'package:flutter/foundation.dart',
+      'package:flutter_riverpod/flutter_riverpod.dart',
+      'package:haven/src/constants/app_version.dart',
+      'package:haven/src/models/own_relay_board.dart',
+      'package:haven/src/providers/background_location_provider.dart',
+      'package:haven/src/providers/clock_skew_provider.dart',
+      'package:haven/src/providers/live_sync_provider.dart',
+      'package:haven/src/providers/location_access_provider.dart',
+      'package:haven/src/providers/location_disclosure_provider.dart',
+      'package:haven/src/providers/location_provider.dart',
+      'package:haven/src/providers/own_reachability_provider.dart',
+      'package:haven/src/providers/relay_preferences_provider.dart',
+      'package:haven/src/providers/relay_status_provider.dart',
+      'package:haven/src/providers/service_providers.dart',
+      'package:haven/src/services/android_background_location.dart',
+      'package:haven/src/services/circle_service.dart',
+      'package:haven/src/services/clock_skew_detector.dart',
+      'package:haven/src/services/ios_location_auth_service.dart',
+      'package:haven/src/services/relay_service.dart show InboxRead',
+      'package:haven/src/utils/log_alias.dart show magnitudeBucket',
+    ]);
+  });
+
+  test('the assembler reads only state providers, and no publishing, relay '
+      'or sync service', () {
+    expect(_factsOf(_provider).providers, {
+      'backgroundDisclosureCurrentProvider',
+      'backgroundLocationStatusProvider',
+      'backgroundSharingLoadedProvider',
+      'backgroundSharingProvider',
+      'batteryOptimizationDeniedProvider',
+      'circleHealthServiceProvider',
+      'circleServiceProvider',
+      'clockSkewProvider',
+      'diagnosticReportClockProvider',
+      'inboxRelaysProvider',
+      'iosLocationPermissionProvider',
+      'isIOSProvider',
+      'keyPackageRelaysProvider',
+      'locationAccessProvider',
+      'ownReachabilityProvider',
+      'platformIsAndroidProvider',
+      'relayStatusProvider',
+      'syncStatusProvider',
+    });
+  });
+
+  test('on the two services it holds, the assembler calls only reads', () {
+    final facts = _factsOf(_provider);
+    expect(facts.services, {
+      'circleService': 'circleServiceProvider',
+      'health': 'circleHealthServiceProvider',
+    });
+    expect(facts.serviceCalls, {
+      'circleService.getVisibleCircles',
+      'circleService.circleRecovery',
+      'health.read',
+    });
+  });
+}

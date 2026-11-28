@@ -216,6 +216,26 @@ class AppLocalizationsUr extends AppLocalizations {
   String get settingsAboutTitle => 'تعارف';
 
   @override
+  String get diagnosticReportTitle => 'تشخیصی رپورٹ';
+
+  @override
+  String get diagnosticReportIntro =>
+      'اس آلے پر شیئرنگ، دعوت نامے اور ریلے کیسے کام کر رہے ہیں، اس کا ایک مختصر خلاصہ، جسے آپ کسی خرابی کی رپورٹ میں شامل کر سکتے ہیں۔ رپورٹ خود انگریزی میں ہے تاکہ Haven کی ٹیم اسے پڑھ سکے۔';
+
+  @override
+  String get diagnosticReportPrivacy =>
+      'رپورٹ میں نہ کوئی نام ہیں، نہ مقامات، نہ کلیدیں اور نہ ریلے کے پتے۔ Haven اسے کبھی کہیں نہیں بھیجتا — اسے کون دیکھے، یہ فیصلہ آپ کرتے ہیں۔';
+
+  @override
+  String get diagnosticReportBuilding => 'رپورٹ تیار ہو رہی ہے';
+
+  @override
+  String get diagnosticReportCopy => 'رپورٹ کاپی کریں';
+
+  @override
+  String get diagnosticReportCopied => 'رپورٹ کاپی ہو گئی';
+
+  @override
   String get settingsDebugOverlayTitle => 'ڈیبگ لاگ اوورلے';
 
   @override

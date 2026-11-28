@@ -225,6 +225,20 @@ for exactly what E3 forbids. The consent dialog's three claim-free strings (its
 heading and two button labels) kept that judgement across the move: they are
 `non_claim_arb_keys` entries now, with the same reasons.
 
+## The diagnostic report is data, not copy (owner-directed 2026-11-28)
+
+Settings → Diagnostic report shows a report the user may paste into a public
+issue tracker. Its body is fixed English tokens, deliberately not ARB strings:
+it states state, not claims, so nothing in rule 12 classifies it. What does hold
+it is `INV-K-DIAGNOSTIC-REPORT-CARRIES-NO-IDENTIFIER-AND-IS-NEVER-SENT`, which
+carries the page's one promise (`diagnosticReportPrivacy`) and cites the tests
+that plant an identifier in every input the assembler reads, hold the text to a
+vocabulary written out by hand in
+`haven/test/helpers/diagnostic_report_vocabulary.dart`, pin that Copy puts
+exactly the shown text on the clipboard, and hold the page and assembler to
+imports and calls that cannot send it. A new report field needs a token there
+first, or those tests fail.
+
 ## `non_claim_arb_keys`, and the strings that are correct by omission
 
 Every `privacy*` key must be classified: claimed by an invariant, or listed here

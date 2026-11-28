@@ -219,6 +219,26 @@ class AppLocalizationsPt extends AppLocalizations {
   String get settingsAboutTitle => 'Sobre';
 
   @override
+  String get diagnosticReportTitle => 'Relatório de diagnóstico';
+
+  @override
+  String get diagnosticReportIntro =>
+      'Um resumo curto de como o compartilhamento, os convites e os relays estão funcionando neste dispositivo, para você incluir ao relatar um problema. O relatório em si fica em inglês para que a equipe do Haven possa lê-lo.';
+
+  @override
+  String get diagnosticReportPrivacy =>
+      'O relatório não contém nomes, localizações, chaves nem endereços de relays. O Haven nunca o envia para lugar nenhum — é você quem escolhe quem vai vê-lo.';
+
+  @override
+  String get diagnosticReportBuilding => 'Preparando o relatório';
+
+  @override
+  String get diagnosticReportCopy => 'Copiar relatório';
+
+  @override
+  String get diagnosticReportCopied => 'Relatório copiado';
+
+  @override
   String get settingsDebugOverlayTitle => 'Sobreposição de log de depuração';
 
   @override

@@ -217,6 +217,26 @@ class AppLocalizationsTr extends AppLocalizations {
   String get settingsAboutTitle => 'Hakkında';
 
   @override
+  String get diagnosticReportTitle => 'Tanılama raporu';
+
+  @override
+  String get diagnosticReportIntro =>
+      'Bu cihazda paylaşımın, davetlerin ve aktarıcıların nasıl çalıştığını özetleyen, bir hata raporuna ekleyebileceğiniz kısa bir metin. Haven ekibinin okuyabilmesi için raporun kendisi İngilizcedir.';
+
+  @override
+  String get diagnosticReportPrivacy =>
+      'Rapor hiçbir ad, konum, anahtar veya aktarıcı adresi içermez. Haven raporu asla hiçbir yere göndermez; kimin göreceğine yalnızca siz karar verirsiniz.';
+
+  @override
+  String get diagnosticReportBuilding => 'Rapor hazırlanıyor';
+
+  @override
+  String get diagnosticReportCopy => 'Raporu kopyala';
+
+  @override
+  String get diagnosticReportCopied => 'Rapor kopyalandı';
+
+  @override
   String get settingsDebugOverlayTitle => 'Hata Ayıklama Günlüğü Katmanı';
 
   @override

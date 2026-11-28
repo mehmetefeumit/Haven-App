@@ -217,6 +217,26 @@ class AppLocalizationsRu extends AppLocalizations {
   String get settingsAboutTitle => 'О приложении';
 
   @override
+  String get diagnosticReportTitle => 'Диагностический отчёт';
+
+  @override
+  String get diagnosticReportIntro =>
+      'Краткая сводка о работе обмена местоположением, приглашений и реле на этом устройстве — её можно приложить к сообщению об ошибке. Сам отчёт написан на английском языке, чтобы команда Haven могла его прочитать.';
+
+  @override
+  String get diagnosticReportPrivacy =>
+      'В отчёте нет ни имён, ни местоположений, ни ключей, ни адресов реле. Haven никогда никуда его не отправляет — только вы решаете, кому его показать.';
+
+  @override
+  String get diagnosticReportBuilding => 'Готовим отчёт';
+
+  @override
+  String get diagnosticReportCopy => 'Скопировать отчёт';
+
+  @override
+  String get diagnosticReportCopied => 'Отчёт скопирован в буфер обмена';
+
+  @override
   String get settingsDebugOverlayTitle => 'Оверлей журнала отладки';
 
   @override

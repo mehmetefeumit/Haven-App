@@ -468,6 +468,42 @@ abstract class AppLocalizations {
   /// **'About'**
   String get settingsAboutTitle;
 
+  /// Title of the Settings hub row that opens the Diagnostic report page, and of that page's app bar. A diagnostic report is a short technical summary of the app's state that the user may choose to share in a bug report.
+  ///
+  /// In en, this message translates to:
+  /// **'Diagnostic report'**
+  String get diagnosticReportTitle;
+
+  /// First paragraph of the Diagnostic report page, above the report text. Explains what the report is for and why the report text below stays in English in every language (it is read by the app's maintainers). Do not translate the report text itself; only this explanation.
+  ///
+  /// In en, this message translates to:
+  /// **'A short summary of how sharing, invitations and relays are working on this device, to add to a bug report. The report itself is in English so the Haven team can read it.'**
+  String get diagnosticReportIntro;
+
+  /// Second paragraph of the Diagnostic report page, a privacy promise the code guarantees: the report holds no names, locations, cryptographic keys or relay server addresses, and the app never sends it; only the user decides whether to copy and share it. Translate every item in the list and keep both sentences as firm statements. Do not soften 'never sends it anywhere' (for example to 'usually does not' or 'tries not to'), and do not add items the sentence does not name.
+  ///
+  /// In en, this message translates to:
+  /// **'The report contains no names, locations, keys or relay addresses. Haven never sends it anywhere — you choose who sees it.'**
+  String get diagnosticReportPrivacy;
+
+  /// Screen-reader label of the progress indicator shown on the Diagnostic report page while the report is being put together on the device. Nothing is sent while this shows.
+  ///
+  /// In en, this message translates to:
+  /// **'Preparing the report'**
+  String get diagnosticReportBuilding;
+
+  /// Button label on the Diagnostic report page. Copies the report text shown above it to the device clipboard; it does not send or share it.
+  ///
+  /// In en, this message translates to:
+  /// **'Copy report'**
+  String get diagnosticReportCopy;
+
+  /// Confirmation shown briefly after the user copies the diagnostic report to the clipboard.
+  ///
+  /// In en, this message translates to:
+  /// **'Report copied'**
+  String get diagnosticReportCopied;
+
   /// Title of the debug-only switch tile that toggles the on-screen log overlay (visible only in debug builds).
   ///
   /// In en, this message translates to:
@@ -1488,7 +1524,7 @@ abstract class AppLocalizations {
   /// **'Couldn\'t finish checking this public key. Check your connection and try again.'**
   String get memberLookupIncomplete;
 
-  /// Generic member validation error shown on an unexpected failure.
+  /// Generic message shown on an unexpected failure: beside a member in the create-circle and add-member lists, and on the Diagnostic report page when the report cannot be put together.
   ///
   /// In en, this message translates to:
   /// **'Something went wrong'**

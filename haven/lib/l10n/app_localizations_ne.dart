@@ -219,6 +219,26 @@ class AppLocalizationsNe extends AppLocalizations {
   String get settingsAboutTitle => 'बारेमा';
 
   @override
+  String get diagnosticReportTitle => 'निदान रिपोर्ट';
+
+  @override
+  String get diagnosticReportIntro =>
+      'यो यन्त्रमा साझेदारी, निमन्त्रणाहरू र रिलेहरू कसरी चलिरहेका छन् भन्ने छोटो सारांश, जुन तपाईं समस्या रिपोर्टमा थप्न सक्नुहुन्छ। रिपोर्टचाहिँ अङ्ग्रेजीमै छ, ताकि Haven टोलीले यसलाई पढ्न सकोस्।';
+
+  @override
+  String get diagnosticReportPrivacy =>
+      'रिपोर्टमा कुनै नाम, स्थान, कुञ्जी वा रिले ठेगाना हुँदैन। Haven ले यसलाई कहिल्यै कतै पठाउँदैन — कसले देख्ने भन्ने तपाईं आफैँ छान्नुहुन्छ।';
+
+  @override
+  String get diagnosticReportBuilding => 'रिपोर्ट तयार गर्दै';
+
+  @override
+  String get diagnosticReportCopy => 'रिपोर्ट प्रतिलिपि गर्नुहोस्';
+
+  @override
+  String get diagnosticReportCopied => 'रिपोर्ट प्रतिलिपि गरियो';
+
+  @override
   String get settingsDebugOverlayTitle => 'डिबग लग ओभरले';
 
   @override

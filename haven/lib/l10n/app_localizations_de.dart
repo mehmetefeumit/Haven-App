@@ -217,6 +217,26 @@ class AppLocalizationsDe extends AppLocalizations {
   String get settingsAboutTitle => 'Über';
 
   @override
+  String get diagnosticReportTitle => 'Diagnosebericht';
+
+  @override
+  String get diagnosticReportIntro =>
+      'Eine kurze Übersicht darüber, wie das Teilen, die Einladungen und die Relays auf diesem Gerät funktionieren, zum Einfügen in einen Fehlerbericht. Der Bericht selbst ist auf Englisch, damit das Haven-Team ihn lesen kann.';
+
+  @override
+  String get diagnosticReportPrivacy =>
+      'Der Bericht enthält keine Namen, Standorte, Schlüssel oder Relay-Adressen. Haven sendet ihn nie irgendwohin – du allein entscheidest, wer ihn sieht.';
+
+  @override
+  String get diagnosticReportBuilding => 'Bericht wird erstellt …';
+
+  @override
+  String get diagnosticReportCopy => 'Bericht kopieren';
+
+  @override
+  String get diagnosticReportCopied => 'Bericht kopiert';
+
+  @override
   String get settingsDebugOverlayTitle => 'Debug-Log-Overlay';
 
   @override
