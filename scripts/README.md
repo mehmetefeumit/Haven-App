@@ -12,15 +12,15 @@ that was enforced.
 | Command | Cost | What it checks |
 |---------|------|----------------|
 | `scripts/ci/check_coverage.sh --static-only` | < 1 s | Manifest pin rule + guard self-tests. Runs on **pre-commit**. |
-| `scripts/ci/check_coverage.sh` | ≈ 31 min, measured 2026-11-02 with --sequential | **Everything** `.github/workflows/coverage.yml` runs. Run it on demand; CI enforces the same gates. |
-| `scripts/coverage.sh` | ≈ 31 min, measured 2026-11-02 with --sequential | The same gate, plus HTML reports. |
+| `scripts/ci/check_coverage.sh` | ≈ 31 min measured 2026-11-02 with --sequential, plus rust_builder (≈ 18 min cold, 11 warm, 2026-11-28) | **Everything** `.github/workflows/coverage.yml` runs. Run it on demand; CI enforces the same gates. |
+| `scripts/coverage.sh` | ≈ 31 min measured 2026-11-02 with --sequential, plus rust_builder (≈ 18 min cold, 11 warm, 2026-11-28) | The same gate, plus HTML reports. |
 
 ```bash
 scripts/ci/install_git_hooks.sh              # once per clone — enables both hooks
 scripts/ci/check_coverage.sh --static-only   # instant; catches most red coverage runs
-scripts/ci/check_coverage.sh                 # full gate, both stacks in parallel
-CHECK_FLUTTER=0 scripts/ci/check_coverage.sh # Rust (haven-core) only
-CHECK_RUST=0    scripts/ci/check_coverage.sh # Flutter (haven) only
+scripts/ci/check_coverage.sh                 # full gate: the two Rust stacks in turn, Flutter beside them
+CHECK_FLUTTER=0 scripts/ci/check_coverage.sh # Rust only (haven-core, then haven/rust_builder)
+CHECK_RUST=0 CHECK_RUST_BUILDER=0 scripts/ci/check_coverage.sh # Flutter (haven) only
 scripts/coverage.sh                          # full gate + HTML reports
 ```
 
@@ -36,6 +36,7 @@ scripts/ci/check_coverage_floors.sh --lint          # does every floor obey the 
 scripts/ci/check_coverage_floors.sh --lint --fix    # correct the mechanical ones
 scripts/ci/check_coverage_floors.sh --repin flutter haven/coverage/lcov_filtered.info
 scripts/ci/check_coverage_floors.sh --repin rust    haven-core/coverage.lcov
+scripts/ci/check_coverage_floors.sh --repin rust_builder haven/rust_builder/coverage.lcov
 ```
 
 `--repin` raises floors the code has outgrown and refreshes their recorded
@@ -56,7 +57,8 @@ reported and its percentages marked advisory.
 
 Coverage runs on every PR and push to main (`.github/workflows/coverage.yml`):
 - **Thresholds:** 80% (Rust, `haven-core`), 50% (Flutter, `haven`), plus the
-  per-path floors above.
+  per-path floors above. The FFI crate (`haven/rust_builder`) runs in its own
+  job; its crate aggregate is the floor row `rust_builder|src/`.
 - **Reports:** uploaded as GitHub Actions artifacts.
 
 View coverage reports:
