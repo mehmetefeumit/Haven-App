@@ -1,78 +1,106 @@
 # Egress allow-list for the hermetic E2E lanes (CI_HARDENING_BACKLOG C7).
 #
-# ## THIS FILE IS INERT UNTIL SOMEONE FLIPS THE MODE
+# ## Who reads it
 #
-# `setup-network-guard.sh` defaults to HAVEN_EGRESS_MODE=observe, in which
-# this file is parsed and validated but no destination is ever rejected and
-# no destination ever fails the lane. It becomes load-bearing only in
-# HAVEN_EGRESS_MODE=enforce, where:
+# `setup-network-guard.sh` parses and validates it on every install. It is
+# load-bearing only on a lane that sets HAVEN_EGRESS_MODE=enforce, where:
 #
-#   * every outbound flow NOT matching a line below is REJECTed by iptables,
-#     and
-#   * `setup-network-guard.sh report` exits 1 if any such flow was observed.
+#   * an accept line is an iptables ACCEPT;
+#   * TCP 80/443 are REJECTed for every UID, as in observe mode;
+#   * every other flow the RUNNER'S UID opens (the emulator's, so every guest
+#     socket the app has) is REJECTed at this host — it never reaches the
+#     destination;
+#   * `report` exits 1 when a flow of the runner's UID, or one with no socket
+#     UID, matched no line. A flow on a `background` line was refused the same
+#     way and is recorded, not failed on.
 #
-# ## The one change that flips enforcement on
+# Enforcing lanes: e2e-android's poll variant (the nightly's lane, which the
+# evidence below is from). Every other lane that installs the guard keeps the
+# observe default until its own green runs meet the bar below.
 #
-# Change the default on the `HAVEN_EGRESS_MODE` line in
-# `tooling/e2e/ci/setup-network-guard.sh` from `observe` to `enforce`. That
-# single edit covers all three lanes that install the guard (e2e-android,
-# e2e-profile/android, e2e-location-provider-toggle) because they all call
-# the script with no mode argument. A per-lane staged rollout is possible by
-# setting `HAVEN_EGRESS_MODE: enforce` in one workflow's `env:` first; the
-# script's default is what the other lanes then keep.
+# ## The evidence bar for a lane to enforce
 #
-# ## What evidence should justify the flip
+#   1. >= 10 consecutive GREEN runs of that lane printed an egress summary,
+#      i.e. the observation never went UNOBSERVABLE (rc 3).
+#   2. Every flow of the runner's UID in those runs falls in a class below.
+#      Classes, not addresses: the AVD's Google traffic reaches ~60 different
+#      anycast addresses per run, so an address list is stale on the next run.
+#   3. Every class is classified in writing, here.
+#   4. A new class is added with the narrowest address and port that cover it,
+#      or left out because the lane should stop contacting it.
 #
-# The flip is a promise that the set below is COMPLETE. Nothing in this repo
-# can prove that from a single run, so it must be earned from the nightlies:
+# ## The evidence (e2e-android poll, E2E Nightly runs 165-174, 2026-11-19..28)
 #
-#   1. >= 10 consecutive GREEN nightly runs of `e2e-nightly.yml` (which calls
-#      e2e-android) have uploaded an `egress-summary.txt`, i.e. the observation
-#      itself never went UNOBSERVABLE (rc 3) over that window. A baseline built
-#      from runs where the recorder was broken is not a baseline.
-#   2. The union of the EXTERNAL destinations across those runs is stable —
-#      no new destination appears in the last 5 of the 10.
-#   3. Every destination in that union is CLASSIFIED in writing: who contacts
-#      it and why. "Probably the emulator" is not a classification; see the
-#      attribution ceiling documented in setup-network-guard.sh (UID/GID only
-#      — Haven's own traffic is NOT separable from the AVD's or the
-#      toolchain's on a GitHub-hosted runner).
-#   4. Each classified destination is either added below with the NARROWEST
-#      CIDR and port that covers it, or deliberately left out because the lane
-#      should stop contacting it — in which case the flip is a real fix, not
-#      a rubber stamp.
-#   5. The flip lands in ONE commit with the measured union quoted in the
-#      commit message, so the next person can tell whether a later red is a
-#      regression or an incomplete list.
+# Ten consecutive green nightlies (44449611837, 44665923557, 44859695075,
+# 44979435931, 45104523796, 45317703375, 45538174696, 45747235713,
+# 45932642131, 46101572354). Union of every flow, by class:
 #
-# Adding a wildcard (`0.0.0.0/0`) to shortcut any of the above turns the whole
-# control into a no-op that reads, in review, exactly like a working one. The
-# script refuses to start in enforce mode if any line here is a default route.
+#   runner UID (1001)
+#     TCP 80, TCP 443   Google (142.250/15, 172.217/16, 172.253/16, 173.194/16,
+#                       74.125/16, 64.233/16, 108.177/16, 216.239/16,
+#                       192.178/15) and GitHub/Azure (140.82/16, 20.75/16):
+#                       the google_apis AVD's own services and the runner
+#                       agent; already refused by the pre-C7 rule.   10/10
+#     UDP 443           Google QUIC (the same services).            10/10
+#     ICMP, TCP 7       172.217.112-119.4: guest echo requests, which the
+#                       emulator's user-mode network sends as ICMP or, without
+#                       ICMP sockets, as a TCP connect to port 7.  10/10, 9/10
+#     TCP 853           10.0.2.3, the emulator's virtual resolver: guest Private
+#                       DNS (DNS over TLS) probing.                  5/10
+#     TCP 5228          Google (Play services push).                2/10
+#     UDP 5353          224.0.0.251 and ff02::fb: mDNS (link-local multicast,
+#                       never routed off the segment).               10/10
+#   system UIDs (not the emulator; recorded as other-uid, never rejected
+#   beyond TCP 80/443)
+#     0     168.63.129.16 TCP 80/32526 (Azure agent), 169.254.169.254 TCP 80
+#           (metadata), 172.17.0.2-3 TCP 7777 (docker-proxy to the relays),
+#           140.82/16 and 20.75/16 TCP 443
+#     989   UDP 53 to 168.63.129.16, or 10.0.0.2 on the one non-Azure host
+#     988   UDP 123 (chrony) to 169.254.169.123 and Ubuntu's NTP pool, once
+#
+# Nothing Haven-specific is in the list, and no line can be attributed to
+# Haven: the emulator, adb, flutter drive and the runner agent share the UID.
+# What enforce mode proves is narrower and solid: nothing the emulator opens
+# leaves this host except to an accept line below.
 #
 # ## Format
 #
-#   <cidr-or-address>  <proto>  <port>
+#   <cidr-or-address>  <proto>  <port>  [background]
 #
 #   cidr-or-address  IPv4 CIDR (any prefix length), bare IPv4 address, or an
-#                    IPv6 address. IPv6 CIDRs must be /128 — the matcher does
-#                    not do IPv6 prefix arithmetic, and enforce mode REFUSES
-#                    to start rather than silently mismatching a wider one.
+#                    IPv6 address in the kernel log's full form. IPv6 CIDRs
+#                    must be /128 — the matcher does not do IPv6 prefix
+#                    arithmetic, and enforce mode REFUSES to start rather than
+#                    silently mismatching a wider one.
 #   proto            TCP | UDP | ICMP | *   (case-insensitive)
 #   port             a decimal port, or *   (always * for ICMP)
+#   background       this line accepts nothing; it names attempts the runner
+#                    UID's REJECT stops, so `report` does not fail on them.
+#                    Only a background line may use 0.0.0.0/0, and then only
+#                    with one protocol and one port.
 #
-# Blank lines and `#` comments are ignored. Matching is "any line matches".
+# An accept line on a default route is refused: it would make enforce mode a
+# no-op that reads, in review, exactly like a working control.
 # -----------------------------------------------------------------------------
 
-# Loopback. Every hermetic lane's real traffic lives here: the strfry
-# WebSocket (127.0.0.1:$STRFRY_PORT), the local Blossom server
-# (127.0.0.1:3000), the ADB server (127.0.0.1:5037), the emulator console
-# (127.0.0.1:5554-5585) and the Dart VM service port `flutter drive`
-# forwards. Also the systemd-resolved stub on 127.0.0.53:53.
+# Loopback. Every hermetic lane's real traffic lives here: the relays and the
+# wire proxy, the local Blossom server, the ADB server, the emulator console,
+# the Dart VM service port and the systemd-resolved stub on 127.0.0.53:53.
 127.0.0.0/8       *    *
 ::1               *    *
 
-# Docker bridge. strfry and the Blossom server run in containers whose
-# published ports are loopback, but container startup and the daemon's own
-# bookkeeping cross the bridge subnet. Carried over verbatim from the
-# pre-C7 guard, which accepted this range unconditionally.
+# Docker bridge: the relay containers behind docker-proxy.
 172.16.0.0/12     *    *
+
+# mDNS, link-local multicast; a datagram here cannot leave the segment.
+224.0.0.251                               UDP  5353
+ff02:0000:0000:0000:0000:0000:0000:00fb   UDP  5353
+
+# The AVD's background, refused at this host (see the evidence above).
+0.0.0.0/0         TCP   80    background
+0.0.0.0/0         TCP   443   background
+0.0.0.0/0         UDP   443   background
+0.0.0.0/0         TCP   5228  background
+0.0.0.0/0         TCP   7     background
+0.0.0.0/0         ICMP  *     background
+10.0.2.3          TCP   853   background

@@ -80,6 +80,15 @@ const String gatedStoreProbeUrl = String.fromEnvironment(
   'HAVEN_E2E_GATED_STORE_PROBE',
 );
 
+/// URL of a relay that holds the DISCOVERY role alone: installed as the
+/// discovery override, so lookups of other accounts' lists and KeyPackages,
+/// and the heal's copies of the account's own kind 10002/10050, go there and
+/// nowhere else, on a listen the relay-plane oracle judges as discovery only.
+/// Empty means discovery falls back to the default-relay override.
+const String discoveryRelayUrl = String.fromEnvironment(
+  'HAVEN_E2E_DISCOVERY_RELAY',
+);
+
 /// Whether this build runs with the gated inbox relay. Throws when only one of
 /// the two defines is set: a lane that gates its inbox without the probe (or
 /// the reverse) would prove nothing about either.

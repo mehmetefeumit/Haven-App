@@ -2644,7 +2644,7 @@ the commit subset while `isNotEmpty` stays satisfied by commits.
 | C5.3 | 445 tag-names ∈ {`h`}, {`h`,`expiration`} — the MDK-bump tripwire |
 | C5.4 | No `g`/`alt` tag on any kind — guards `haven-core/src/nostr/event.rs:203-227`, a live-but-unreachable builder emitting a truncated geohash |
 | C5.5 | 1059 tag-set == {`p`} — the MDK-bump tripwire for invitation delivery. Written against `giftwrap::wrap_welcome`, an orphaned `pub` builder stamping a 30-day expiration whose own unit test therefore asserted the OPPOSITE of the shipped wire; that builder was DELETED 2026-08-12 on the P0-5 reasoning, and the expiration-free property is now also asserted host-side against the engine's real wrap (`mls_e2e_security_tests::rm_welcome_gift_wrap_privacy_sweep`) |
-| C5.6 | Publish-target containment; no event ever reaches an unconfigured default relay. **Cannot fail on the proxied lanes:** every route forwards to one upstream and every `--pool` names it, so the endpoint it keys on is in every pool by construction. Kept fixture-proven for a multi-upstream lane; plane containment on the core lanes is C8's |
+| C5.6 | Publish-target containment, keyed on the UPSTREAM (`relay_url`). On the core lanes there are two upstreams, the plain store (7777) and the gated one (7778): the kind-445 pool names only 7777, so a 445 reaching the gated inbox relay fails C5.6 there; every other kind's pool names both, so for those kinds it cannot fail on these lanes. Containment per relay plane (which listen a frame reached) is C8's, which keys on `listen` and is where the core lanes prove it |
 | C6 | Canaries: circle display name (high value), petname, coordinates. **Drop locale and timezone** — no wire field can carry a timezone, and locale already has a stronger static gate |
 | C8 | **Relay-plane placement**, keyed on `listen`: every client→relay EVENT, REQ filter and NEG-OPEN lands only on a proxy listen whose declared role (inbox, key-package, discovery, profile, location) admits it, a circle's traffic only on its declared routing (`HAVEN_WIRE_ROUTING` declarations, `docs/WIRE_JOURNAL.md`), every role witnessed. Runs on the poll AND live-sync variants (outside C5's gate). Judges ROLE PLACEMENT with no sender (union rules); the per-identity bindings are the Rust layers' |
 | C7 | Egress guard: currently rejects only TCP 80/443 and records nothing. Move to logging-only first (`-j LOG`, publish observed destinations), assert once nightlies show it stable. **Skip the iOS half** — that lane is `macos-latest` (no iptables) and hermeticity is already enforced in-process |
@@ -2663,10 +2663,10 @@ allow-list, linted by both consumers.
 |---|---|---|
 | C1 | `tooling/e2e/local-relay/src/{proxy,frame,journal,summarize,loopback}.rs`, `bin/wire_proxy.rs` — listens on 7788, forwards to 7777; a non-loopback listen is refused at the bind with no override | `cargo test` in that crate — the suite count is NOT carried here: it read "120" and the tree holds 119 `#[test]`/`#[tokio::test]` functions, 87 of them in the six files this row names and the rest in `config.rs` and `tests/wire_proxy_*.rs`, which is exactly how a prose count of a suite goes stale. The two oracles below carry counts because theirs are PINNED by `MIN_CASES` |
 | C2–C4 | `tooling/e2e/ci/check-wire-journal.sh` | **156 fixtures** (152 before the pager's `until` and the slot retraction's `k` were admitted; 128 before the MDK v0.10.4 migration added C-NEG's NIP-77 cases and others), `MIN_CASES` pinned exactly |
-| C5.1–C5.9 | `tooling/e2e/ci/check-wire-correlation.sh` | **217 fixtures**, `MIN_CASES=217` (pinned exactly; 157 before the MDK v0.10.4 migration) |
+| C5.1–C5.11 | `tooling/e2e/ci/check-wire-correlation.sh`; on all four core-flow lanes since 2026-11-28 — the poll variants pass `--c51-precondition-not-asserted` (one circle on that path), which waives only C5.1's two-circle floor, prints the waiver and drops C5.1 from the banner, while C5.1's collision check and C5.2–C5.11 run in full. C6 runs on Android and iOS, both variants, from the proxy's canary sidecar | **224 fixtures**, `MIN_CASES=224` (pinned exactly; 157 before the MDK v0.10.4 migration) |
 | C6 | `haven/integration_test/e2e/_lib/wire_canaries.dart`, CLI `tooling/e2e/ci/check-wire-canaries.dart` | 85 Dart tests (`haven/test/e2e/wire_canaries_test.dart`, counted 2026-09-09); the live-term total is a PER-RUN property printed in that run's own canary manifest, so no fixed figure for it belongs here |
-| C7 | `tooling/e2e/ci/setup-network-guard.sh` + `egress-allowlist.txt`, **observe mode** | wired on e2e-android, e2e-profile, e2e-location-provider-toggle |
-| C8 | judge `tooling/e2e/local-relay/src/planes/` (binary `haven-wire-planes`, built by `start-wire-proxy.sh`), lane wrapper `tooling/e2e/ci/check-wire-planes.sh`; inside the oracle step of e2e-android and e2e-ios, before the `live_sync` gate | judge: `cargo test` in that crate (`tests/wire_planes.rs`, `CLI_CASES` pinned); wrapper: `--self-test`, `SELF_TEST_CASES` pinned exactly. The unproxied multi-relay lanes read the same matrix from relay STORES (`integration_test/e2e/_lib/plane_store_check.dart`) |
+| C7 | `tooling/e2e/ci/setup-network-guard.sh` + `egress-allowlist.txt`. **Enforced** on e2e-android's poll variant since 2026-11-28 (ten green nightlies, runs 165-174, every runner-UID flow in a recorded class; per class and UID, not per host, because the AVD's Google traffic rotates over ~60 anycast addresses a run and the system daemons' destinations change with the runner pool): every flow the emulator's UID opens that no accept line names is REJECTed at the host, and the report fails on one outside the background classes. What it does not gate: TCP 80/443, UDP 443, TCP 5228, TCP 7 and ICMP are background classes to any address (the AVD opens them every run), so a dial to an arbitrary host on 443 is refused at the host and the lane stays green. **Observe** on the live-sync variant, e2e-profile, e2e-location-provider-toggle and the Android launch gate until each has its own ten green runs. iOS uninstrumented (no iptables; a `pf` + `pflog0` counterpart is possible but not small) | `--self-test` (repo-guards), incl. the UID-attribution cases (h)-(k) |
+| C8 | judge `tooling/e2e/local-relay/src/planes/` (binary `haven-wire-planes`, built by `start-wire-proxy.sh`), lane wrapper `tooling/e2e/ci/check-wire-planes.sh`; inside the oracle step of e2e-android and e2e-ios, before the `live_sync` gate. Discovery has its own listen there (7792, the `HAVEN_E2E_DISCOVERY_RELAY` override) since 2026-11-28; inbox and key-package still share 7788 (one debug override, `set_default_relays_for_test`, seeds both lists — splitting them needs a separate inbox-seed override in haven-core) and every circle shares 7789 (a one-relay location pool; separating circles needs the scenario to create them on named, different relays) | judge: `cargo test` in that crate (`tests/wire_planes.rs`, `CLI_CASES` pinned); wrapper: `--self-test`, `SELF_TEST_CASES` pinned exactly. The unproxied multi-relay lanes read the same matrix from relay STORES (`integration_test/e2e/_lib/plane_store_check.dart`) |
 | — | `scripts/ci/check_wire_proxy_test_only.sh` — the proxy may never be reachable from app code (NEGATIVE half) | green |
 | — | `scripts/ci/check_wire_oracle_lane_reachable.sh` — the oracles must be REACHED by a lane (POSITIVE half); link 6 holds C8's `--plane` table to the proxy's routing table and above the `live_sync` gate | **53 fixtures**, `SELF_TEST_CASES=53` pinned by equality (52 before the oversized-harness fixture; 45 before C8; 39 when added 2026-09-09; until then this figure lived only in this cell, so a deleted fixture would still have printed `self-test: OK`) |
 
@@ -2717,6 +2717,11 @@ ephemeral-key and group-id checks would therefore have left Security Rules 2 and
 de-duplication. They stay, with the gate written into the function's doc comment
 so the next reader has the exact, checkable condition rather than a judgement
 call.
+
+*2026-11-28:* the poll lanes now run C5 too, with only C5.1's two-circle floor
+waived by name, so C5.7/C5.8/C5.9 are asserted on all four core-flow lanes. The
+in-drive checks stay until a green run of each poll lane shows those three
+firing on real traffic — the same exit condition, now reachable.
 
 What DID come out is the forbidden-KIND half, and not by trusting C3 either. The
 kind-443/10051 REQ was a strictly weaker duplicate of a check already in the same
@@ -2946,9 +2951,9 @@ seven proving the new `required` actually fails when the kind is absent —
 mutation-tested in both directions, including that promoting either tag would
 false-red a zero-tag unpublish.
 
- C5.6 remains structurally vacuous
-in a single-endpoint lane — honest to keep, but the lane must not be read as
-proving containment.
+ C5.6 is vacuous for every kind whose pool names every upstream of the lane
+(on the core lanes, all but kind 445) — the lane must not be read as proving
+that containment; C8 proves it per listen.
 
 ### First real traffic, 2026-08-11 — C5.1 was measuring the harness, not the app
 
