@@ -5,10 +5,11 @@
 # target. This job takes the release APKs — built here from the checked-out
 # tree, or handed over by the caller — and:
 #
-#   1. launches the x86_64 APK on an api-34 emulator, offline, cold, through
-#      the launcher activity: onboarding, a cold restart, an upgrade over the
-#      last good release and over the v0.1.13 baseline
-#      (tooling/e2e/ci/run-launch-gate-android.sh);
+#   1. launches the x86_64 APK on three emulators, one job each — api-34 and
+#      api-35 google_apis, and api-34 `default`, an AOSP image with no Google
+#      Play services — offline, cold, through the launcher activity:
+#      onboarding, a cold restart, an upgrade over the last good release and
+#      over the v0.1.13 baseline (tooling/e2e/ci/run-launch-gate-android.sh);
 #   2. reads every APK's dex for the constructors Android and its libraries
 #      instantiate by name (scripts/ci/check_apk_loadable.sh: the v0.1.14
 #      crash and its ML Kit QR break are both visible there), whatever the
@@ -73,7 +74,7 @@ on:
         description: >-
           `sha256sum app-*-release.apk` run inside the candidate directory —
           one `<sha256>  <basename>` line per APK, sorted, joined with `;` —
-          set only when both launch jobs passed.
+          set only when every launch job passed.
         value: ${{ jobs.tested.outputs.tested_sha256 }}
 
 permissions:
@@ -600,12 +601,162 @@ jobs:
         if: always()
         run: rm -f /tmp/haven-soak/needles/*.needles.decl /tmp/haven-soak/needles/*.needles.json /tmp/haven-soak/needles/*.canaries.json
 
+  # The de-Googled device Haven is built for: AOSP's `default` image, with no
+  # Google Play services, every leg the google_apis jobs run. Not older: a
+  # level below 34 needs a new, device-proven install barrier, since
+  # app-install-lib.sh's relies on `am wait-for-broadcast-barrier` / `cmd
+  # package wait-for-handler`, which older images do not provide
+  # (docs/LAUNCH_GATE.md "What it does not cover").
+  launch-api34-aosp:
+    name: 'Release APK: launch, relaunch and upgrade (API 34, no Google APIs)'
+    needs: [candidate]
+    runs-on: ubuntu-latest
+    # The job cap is the sum of every step cap this job can run, plus its
+    # uncapped work (check_e2e_step_timeout_ordering.sh C6):
+    #   scanner 10 + candidate download 5 + SDK 11 + emulator 114 +
+    #   egress report 5 + guard teardown 5 + scan 5 + upload 5          = 160
+    #   + uncapped 2.5                                                = 162.5 -> 163
+    # The uncapped figure is the one measured on the single job this one was
+    # split from (its build half is the candidate job now, so it overstates):
+    # release-build's Android job, 2.3 min outside its capped build step (run
+    # 43585389047), and the incident repro's emulator job, 0.2 min outside its
+    # emulator step (run 43589953220). Re-measure from this job's runs.
+    # job-uncapped-minutes: 2.5 (2 runs of the jobs this one joins, worst 43585389047)
+    timeout-minutes: 163
+    env:
+      # The runner gates its summaries through the identifier scanner, sealing
+      # the display name the app generated (logscan-gate.sh, host profile).
+      HAVEN_LOGSCAN: "true"
+      # The AOSP image carries no Google Play services, like the de-Googled
+      # devices Haven is built for; the runner refuses one that does (rc 2), so
+      # a changed target cannot turn this into a third Google image silently.
+      LAUNCH_GATE_NO_GOOGLE: "1"
+      CANDIDATE_APKS: /tmp/launch-gate/candidate-apks
+
+    steps:
+      - name: Checkout
+        id: checkout
+        uses: actions/checkout@v6
+
+      - name: Free disk space
+        run: bash tooling/e2e/ci/free-disk-space.sh
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            tooling/logscan
+          key: launch-gate-android-scanner
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      # Release-built before the emulator is resident; the runner seals and
+      # scans with it, and so does the pre-upload scan below.
+      - name: Build the runtime log scanner
+        timeout-minutes: 10
+        run: cargo build --release --manifest-path tooling/logscan/Cargo.toml
+
+      - name: Rotate the needle directory
+        run: bash tooling/e2e/ci/rotate-needle-dir.sh
+
+      - name: Receive the candidate
+        id: verify
+        timeout-minutes: 5
+        uses: actions/download-artifact@v6
+        with:
+          name: launch-gate-candidate-${{ github.run_id }}
+          path: /tmp/launch-gate
+
+      - name: Point the runner at the baseline
+        if: needs.candidate.outputs.has_baseline == 'true'
+        run: echo "LAUNCH_GATE_BASELINE_DIR=/tmp/launch-gate/baseline" >> "${GITHUB_ENV}"
+
+      - name: Enable KVM group perms
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      # Unconditional, with the emulator steps' own api/target/arch
+      # (check_android_sdk_provisioned.sh); its cap is the script's worst case.
+      - name: Provision the Android SDK
+        timeout-minutes: 11
+        run: bash tooling/e2e/ci/provision-android-sdk.sh 34 default x86_64
+
+      # The legs, under the egress guard (installed inside the script, after the
+      # action's own SDK work and boot) and an attributable inner deadline:
+      # 104m is scripts/ci/check_e2e_lane_budget.sh's sum over the runner's own
+      # constants and photo-picker-lib.sh's (`--explain` prints it: 6229 s with
+      # the 180 s allowance; the two photo trips at their bounds are 870 s of
+      # it, background sharing and the Identity page 470 s, the second cold
+      # reopen 385 s). The step cap is that deadline + 1 (run-with-deadline's
+      # kill grace) + 7 (emulator-boot-timeout) + 2 (the action's own setup and
+      # teardown), as e2e-android.yml derives its own.
+      - name: Run the launch gate on the emulator
+        id: gate
+        timeout-minutes: 114
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          arch: x86_64
+          target: default
+          profile: pixel_6
+          force-avd-creation: false
+          emulator-options: >-
+            -no-snapshot-save -no-window -gpu swiftshader_indirect
+            -noaudio -no-boot-anim -camera-back none
+          disable-animations: true
+          emulator-boot-timeout: 420
+          pre-emulator-launch-script: bash tooling/e2e/ci/require-adb.sh
+          script: bash tooling/e2e/ci/run-with-deadline.sh 104m "launch-gate-android api-34-aosp" -- bash -c 'bash tooling/e2e/ci/setup-network-guard.sh install && bash tooling/e2e/ci/run-launch-gate-android.sh /tmp/launch-gate/candidate /tmp/launch-gate/previous'
+
+      - name: Report egress observations
+        if: always()
+        timeout-minutes: 5
+        run: bash tooling/e2e/ci/setup-network-guard.sh report
+
+      - name: Remove network egress guard
+        if: always()
+        timeout-minutes: 5
+        run: bash tooling/e2e/ci/setup-network-guard.sh teardown || true
+
+      - name: Scan the launch-gate summaries before upload
+        id: scan
+        if: ${{ !cancelled() && steps.gate.outcome != 'skipped' }}
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          sinks=(--sink diag=/tmp/launch-gate/out/launch-gate-summary.log)
+          if [[ -f /tmp/launch-gate/out/crash-summary.log ]]; then sinks+=(--sink diag=/tmp/launch-gate/out/crash-summary.log); fi
+          bash tooling/e2e/ci/scan-logs.sh --manifest-dir /tmp/haven-soak/needles "${sinks[@]}" --report /tmp/launch-gate/logscan-upload.ndjson
+
+      # The summaries only: never logcat, never a UI dump (the runner keeps
+      # neither); the APKs leave the run only through the candidate hand-off.
+      - name: Upload the launch-gate summaries
+        if: ${{ !cancelled() && steps.scan.outcome == 'success' }}
+        timeout-minutes: 5
+        uses: actions/upload-artifact@v6
+        with:
+          name: launch-gate-android-api34-aosp-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            /tmp/launch-gate/out/launch-gate-summary.log
+            /tmp/launch-gate/out/crash-summary.log
+          retention-days: 14
+          if-no-files-found: ignore
+
+      - name: Discard needle manifests
+        if: always()
+        run: rm -f /tmp/haven-soak/needles/*.needles.decl /tmp/haven-soak/needles/*.needles.json /tmp/haven-soak/needles/*.canaries.json
+
   # The digests the publish job compares its own download against: every APK
   # the candidate job verified, read inside their directory as sha256sum
-  # prints them, sorted, one line — reached only when both launches passed.
+  # prints them, sorted, one line — reached only when every launch passed.
   tested:
     name: 'Release APK: tested digests'
-    needs: [candidate, launch-api34, launch-api35]
+    needs: [candidate, launch-api34, launch-api35, launch-api34-aosp]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:

@@ -21,14 +21,16 @@ closes that gap.
 
 ### What runs, and where
 
-`.github/workflows/launch-gate-android.yml` is four jobs: `Release APK:
+`.github/workflows/launch-gate-android.yml` is five jobs: `Release APK:
 build or fetch the candidate` (the build, the upgrade sources, one
 short-lived artifact of the run carrying the APKs and the prepared
-directories — no log), `Release APK: launch, relaunch and upgrade (API 34)`
-and `(API 35)` in parallel (35 is Haven's targetSdk on Android 15, where
-edge-to-edge is enforced; `check_android_sdk_provisioned.sh` allows one API
-level per job), and `Release APK: tested digests`, which needs both. It is
-called from:
+directories — no log), `Release APK: launch, relaunch and upgrade (API 34)`,
+`(API 35)` and `(API 34, no Google APIs)` in parallel (35 is Haven's
+targetSdk on Android 15, where edge-to-edge is enforced; the third boots
+AOSP's `default` image, which has no Google Play services, as the de-Googled
+devices Haven ships for have none; `check_android_sdk_provisioned.sh` allows
+one image per job), and `Release APK: tested digests`, which needs all three.
+It is called from:
 
 | Caller | Candidate | Signing | Previous release |
 |---|---|---|---|
@@ -36,7 +38,7 @@ called from:
 | `release-build.yml` | `candidate_artifact`: the exact signed APKs about to be published | release key | as published; certificates must be equal |
 | a validation run | `candidate_release_tag`: a published release's APKs | release key | as published |
 
-When both launch jobs pass, the workflow outputs `tested_sha256` (from the
+When every launch job passes, the workflow outputs `tested_sha256` (from the
 `tested` job): `sha256sum app-*-release.apk`
 run inside the candidate directory (`<sha256>  <basename>` per line), sorted,
 joined with `;`. `release-build.yml`'s publish job compares its own download
@@ -125,14 +127,18 @@ its `--self-test`. What the receiver then DOES on a device is the
 
 ### 2. The launch — `tooling/e2e/ci/run-launch-gate-android.sh`
 
-On an api-34 and an api-35 `google_apis` x86_64 emulator (one job each),
-under `run-with-deadline.sh` and the host egress guard, the x86_64 APK is
-started the way a user starts it: the launcher activity, cold (`am start -W`),
-production `main()`.
+On an api-34 and an api-35 `google_apis` x86_64 emulator and an api-34
+`default` (AOSP, no Google Play services) one, one job each and every leg on
+each, under `run-with-deadline.sh` and the host egress guard, the x86_64 APK
+is started the way a user starts it: the launcher activity, cold (`am start
+-W`), production `main()`.
 
 **Preconditions** (rc 3 when unmet): the device boots, its locale is en-US
 (asserted, never set), airplane mode is on with no default network, system
-error dialogs are hidden and no process is in an error state, `ro.build.version.sdk`
+error dialogs are hidden and no process is in an error state, on the AOSP
+job (`LAUNCH_GATE_NO_GOOGLE=1`) `pm list packages` names neither
+`com.google.android.gms` nor the Play Store (one that does is rc 2: that job
+would be a third Google image), `ro.build.version.sdk`
 reads as a number, and the two
 gallery fixtures (`make-avatar-fixture.py`: 800x600 PNGs, the same bytes every
 run, no metadata chunk) are pushed to `/sdcard/Pictures` and listed by the
@@ -312,7 +318,7 @@ running). That is why a v0.1.14-shaped candidate's red names
 |---|---|---|---|
 | 0 | pass | every leg passed | — |
 | 1 | product | the candidate crashed, stalled, lost data, showed the intro after onboarding, kept a debug log plant, or did not replace the previous release; a photo tap opened no picker, or (API 33+) a known wrong picker — DocumentsUI, the GET_CONTENT alias, the Play services picker; Haven showed `avatarPickerUpdateError` or stayed in front instead of opening uCrop; Haven's own "isn't responding" or "keeps stopping" dialog held the picker's focus or held focus when a screen's window closed; uCrop did not return or its window never took input focus; the photo save was refused after the crop (`avatarPickerUpdateError`: root cause A's class), did not show within `APPLY_SECS`, or was gone after a cold restart; background sharing did not turn on with everything granted | fix the app; never re-run to green |
-| 2 | usage or harness | a missing input (directory, ARB key); a picker or uCrop screen no selector knows (the summary lists the resource ids it does have: update the selectors for that system image), a system picker whose window never took input focus, or an activity the picker rules do not know (its component is listed: a newer Photopicker module, say); background sharing held off while Android showed the battery or notification snack the grants were meant to prevent; no leg reached MapShell; the gallery fixtures could not be seeded though the device answered (a push or a media-store query it refused, or a media store that never listed them) | fix the workflow or the selectors; never re-run to green |
+| 2 | usage or harness | a missing input (directory, ARB key); Google Play services on the AOSP job's device; a picker or uCrop screen no selector knows (the summary lists the resource ids it does have: update the selectors for that system image), a system picker whose window never took input focus, or an activity the picker rules do not know (its component is listed: a newer Photopicker module, say); background sharing held off while Android showed the battery or notification snack the grants were meant to prevent; no leg reached MapShell; the gallery fixtures could not be seeded though the device answered (a push or a media-store query it refused, or a media store that never listed them) | fix the workflow or the selectors; never re-run to green |
 | 3 | infrastructure | the device went away, never booted, is not en-US, would not go offline, kept a process the boot left in an error state (an ANR or a crash being handled, or its dialog up) after `CLOSE_SYSTEM_DIALOGS`, refused an injected tap or BACK, failed at adb itself every dump of a window after an action, gave no answer while the gallery was seeded or never attached its shared storage, would not take a permission grant or the battery exemption, or showed another process's "isn't responding" or "keeps stopping" dialog over the picker or uCrop, or holding focus when one of Haven's screens' windows closed | re-run the job ("Re-run failed jobs" works: the launch jobs read the candidate hand-off, which is named by the run, not the attempt) |
 | 4 | upgrade source unusable | the previous release itself failed before the candidate was installed | add it to `scripts/ci/launch_gate_yanked_releases.txt` with the reason |
 
@@ -372,10 +378,18 @@ debug logging.
 
 ### What it does not cover
 
-- Runtime coverage is API 34 and 35, x86_64 only. The arm64-v8a and
-  armeabi-v7a APKs get the dex and native-library checks; their AOT code and
-  API levels 24–33 are not run, nor is the picker of a device with Google
+- Runtime coverage is API 34 (with and without Google APIs) and 35, x86_64
+  only. The arm64-v8a and armeabi-v7a APKs get the dex and native-library
+  checks; their AOT code is not run, nor is the picker of a device with Google
   Play's newer Photo Picker module.
+- API levels 24–33, though minSdk is 24. They need a new, device-proven
+  install barrier: every fresh install goes through
+  `tooling/e2e/ci/app-install-lib.sh`'s, which relies on
+  `am wait-for-broadcast-barrier` and `cmd package wait-for-handler`, which
+  older images do not provide, so it refuses to install there (fail closed:
+  launching over an unflushed PACKAGE_ADDED races an activity relaunch,
+  `docs/E2E_TROUBLESHOOTING.md` failure mode 11). Until then a start-up crash,
+  permission flow or picker path only an older platform has ships green.
 - SQLCipher. Every value a user can see offline that an encrypted database
   holds has a fallback that hides a failed open: the circle list reads empty on
   any failure (`circles_provider.dart:36-49`), and the Identity page's name

@@ -2800,13 +2800,15 @@ jobs:
       # selectors do not know (rc 2) or that is not the Photo Picker (rc 1), a
       # photo that is late or lost after a restart, background sharing that
       # will not turn on, no leg reaching MapShell (rc 2), a gallery the device
-      # would not seed (rc 2) or never answered for (rc 3) — and no picker
-      # description ever reaches a transcript.
+      # would not seed (rc 2) or never answered for (rc 3), Google Play
+      # services on the AOSP job's device (rc 2) — and no picker description
+      # ever reaches a transcript.
       #
       # Its stub device answers on a call-counting clock, so nothing in it
       # waits on time; it is ~150 fixtures of process churn, 305-492 s over 81
       # runs since b0be108 (2026-11-21..27, bimodal by runner), over the old 8-minute cap
-      # on the slow ones (run 45921320644). 12 is ~1.5x that worst.
+      # on the slow ones (run 45921320644). 12 is ~1.5x that worst. The AOSP
+      # job's 11 fixtures add ~1.7% (measured locally), ~500 s at that worst.
       - name: E2E harness self-test (Android launch gate)
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         timeout-minutes: 12

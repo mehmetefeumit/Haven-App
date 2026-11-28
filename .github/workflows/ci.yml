@@ -144,7 +144,8 @@ jobs:
   # over the previous release's simulator build. Offline on purpose: a release
   # build knows only production relays. The Android gate also picks a photo
   # through the real Photo Picker and uCrop at onboarding and, with background
-  # sharing on, at MapShell, on API 34 and 35. The iOS gate is a release gate
+  # sharing on, at MapShell, on API 34 and 35, and on API 34 again without
+  # Google Play services (AOSP's image). The iOS gate is a release gate
   # job (scripts/ci/check_ci_verdict.sh); before publishing, release-build.yml
   # launches the tag's exact APKs, and a simulator build of the tag's tree.
   launch-gate-android:
