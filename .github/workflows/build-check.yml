@@ -90,7 +90,7 @@ jobs:
       # Must match toolchainVersion in haven/android/gradle/gradle-daemon-jvm.properties.
       # If they diverge, Gradle re-downloads JDK 21 (~200 MB) on every CI run.
       - name: Setup Java
-        uses: actions/setup-java@v5
+        uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: 21
