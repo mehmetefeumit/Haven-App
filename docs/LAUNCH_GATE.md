@@ -395,8 +395,10 @@ debug logging.
   any failure (`circles_provider.dart:36-49`), and the Identity page's name
   falls back to the name last shown or the SharedPreferences copy
   (`identity_provider.dart` `displayNameProvider`).
-  A database the update cannot open is caught only if it crashes the app or
-  shows an unexpected screen.
+  On a device a database the update cannot open is caught only if it crashes
+  the app or shows an unexpected screen; that the update's code opens the
+  previous release's stores and keeps every circle working is proved below
+  the device, by [the upgrade fixtures](#upgrade-from-the-previous-releases-state).
 - MapShell on a fresh install (onboarding stops at SETUP_HELD offline); it is
   reached only through the baseline leg and the debug E2E lanes. That makes
   the baseline leg the ONLY offline route to the MapShell photo round on a
@@ -682,3 +684,65 @@ SHA-256 digest salted with a value drawn per run and never printed.
 Before external distribution, install the TestFlight build on a physical
 iPhone: fresh install, onboarding, cold relaunch, and an upgrade over the
 previous TestFlight build with its data kept.
+
+## Upgrade from the previous release's state
+
+Both gates' upgrade legs run offline and read back only the screen, the
+display name and the photo, so an update whose code cannot open what the
+previous release stored — an MDK bump, a schema migration, a SQLCipher
+parameter — would pass them with an empty circle list. The core-level check
+is `haven-core/tests/upgrade_from_release_e2e.rs`, run by every job that runs
+haven-core's suite (`haven-core-suite`, `coverage`).
+
+**What it proves.** Each directory under `haven-core/tests/fixtures/upgrade/`
+holds, from one release's own code: one member's stores exactly as that
+release keeps them (`session-v2.sqlite` and `circles-v2.db`, SQLCipher-encrypted
+under fixed test keys, the MLS key read through the keyring as the app reads
+it), its founder's stores, and the three events the member had not yet seen —
+a location in its epoch, a commit removing the third member, a location in
+the next epoch. The test opens them with the current code through
+`CircleManager::new`, the production opener, so every migration and
+first-open pass runs, and requires: both stores opened, not re-created (each
+file's SQLCipher salt is unchanged) and no storage reset run; the circle
+listed, live, with its roster and epoch; the peer's last-known fix, a
+petname, an unsent profile edit and an added inbox relay still there; the
+three events decrypted and applied in order; and a location the updated
+member seals read by the founder's store, opened the same way. The same
+checks run on a world the current code builds, so the generator
+(`haven-core/tests/upgrade_world/mod.rs`) cannot rot.
+
+**What it does not prove.** It is a core-level proof, not a device upgrade:
+nothing of the Flutter layer, the platform keyring or secure storage, the
+tile cache (`tiles-v2.db`, a cache whose loss costs nothing) or the FFI's key
+minting runs. It does not prove that release N−1 accepts what N emits — only
+that N reads what N−1 left. A fixture's events never expire for the engine,
+but a check that read the wall clock against them would; the test reads the
+last-known store at the fixture's own instant.
+
+**Which releases must survive.** Every release from v0.1.13 on keeps its
+stores under the MDK v0.10.4 names (`session-v2.sqlite`, `circles-v2.db`),
+which the one-time storage reset (`haven-core/src/storage_reset.rs`,
+`hard_reset_first_open.rs`) never touches: an update from any of them must
+keep every circle. Only installs from before v0.1.13 are reset on purpose.
+
+**At each release**, add that release's fixture, made by its own code. No
+gate enforces this step; the test requires only the fixtures present.
+
+```bash
+git worktree add --detach ../prev-release/vX.Y.Z vX.Y.Z
+cd ../prev-release/vX.Y.Z/haven-core
+CARGO_TARGET_DIR=../../target-vX.Y.Z cargo run --example upgrade_fixture -- /tmp/upgrade-vX.Y.Z
+```
+
+The build directory must be the tag's own: cargo names a path crate's
+artifact by its place in its workspace, so a `CARGO_TARGET_DIR` shared with
+another checkout links whichever `haven-core` was built there last.
+
+If the tag predates the generator, copy `haven-core/tests/upgrade_world/` and
+`haven-core/examples/upgrade_fixture.rs` from this tree into the worktree
+first, adapting them to that tag's API (keep the change small and commit it
+beside the fixture). Copy the output to
+`haven-core/tests/fixtures/upgrade/vX.Y.Z/` with a `README.md` naming the tag,
+its commit, the command, the generator source used and each file's SHA-256,
+as `v0.1.19/README.md` does. Never regenerate a committed fixture with newer
+code: that would test the new code against itself.
