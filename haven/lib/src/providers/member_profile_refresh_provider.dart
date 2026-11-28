@@ -21,8 +21,8 @@
 /// (migration plan §1.6/D3), so profile updates arrive only when something
 /// pulls them. Several layers do: every transition to the foreground (each
 /// cold start and each resume, at a 1-min tolerance), circle select, opening
-/// the Identity page, roster change, a foreground anti-entropy timer, and the
-/// Circles page's explicit refresh. Each states its own staleness tolerance
+/// the Identity page, roster change and a foreground anti-entropy timer. Each
+/// states its own staleness tolerance
 /// via `maxAge` (`constants/profile_refresh_tiers.dart`), so a trigger firing
 /// moments after another is a cheap no-op rather than a duplicate relay round
 /// trip.

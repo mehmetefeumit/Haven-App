@@ -1801,6 +1801,65 @@ class TestRelay {
     return completer.future;
   }
 
+  /// The ids of every stored event matching [filter], read in ONE REQ and
+  /// resolved on its `EOSE`: a snapshot to diff against a later one, which a
+  /// [collectN] cut off by its timeout cannot be.
+  ///
+  /// [filter] must carry an integer `limit`. Throws [StateError] when the
+  /// answer fills it (the store may hold more than it served), when the relay
+  /// answers `CLOSED`, or when no `EOSE` arrives within [timeout].
+  Future<Set<String>> storedIds({
+    required Map<String, dynamic> filter,
+    Duration timeout = const Duration(seconds: 15),
+  }) {
+    if (_closed) {
+      throw StateError('TestRelay is closed');
+    }
+    final limit = filter['limit'];
+    if (limit is! int) {
+      throw ArgumentError('storedIds needs an integer limit in its filter');
+    }
+    final completer = Completer<Set<String>>();
+    final ids = <String>{};
+    final subId = _randomSubId();
+    Timer? timer;
+
+    void settle(Object? error) {
+      if (completer.isCompleted) return;
+      timer?.cancel();
+      _sendClose(subId);
+      _subs.remove(subId);
+      if (error != null) {
+        completer.completeError(error);
+      } else {
+        completer.complete(ids);
+      }
+    }
+
+    _subs[subId] = _Subscription(
+      filter: filter,
+      onEvent: (event) => ids.add(event.id),
+      onEose: () => settle(
+        ids.length >= limit
+            ? StateError(
+                'the snapshot returned its whole limit, so the store may hold '
+                'more than it served.',
+              )
+            : null,
+      ),
+      onClosed: () => settle(StateError('the relay refused the snapshot.')),
+      onError: settle,
+    );
+    timer = Timer(
+      timeout,
+      () => settle(
+        StateError('no EOSE for the snapshot within ${timeout.inSeconds}s.'),
+      ),
+    );
+    _sendReq(subId, filter);
+    return completer.future;
+  }
+
   /// Every event the relay stores, read in ONE `{"limit": kDumpStoreLimit}`
   /// REQ and resolved on its `EOSE`, de-duplicated by id.
   ///

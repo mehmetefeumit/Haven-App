@@ -136,10 +136,17 @@ import 'dart:io' show HttpClient, ZLibEncoder;
 import 'dart:typed_data' show ByteData, Uint8List;
 
 import 'package:flutter/foundation.dart' show debugPrint, listEquals;
+import 'package:flutter/widgets.dart' show AppLifecycleState, SizedBox;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:haven/main.dart';
+import 'package:haven/src/constants/profile_refresh_tiers.dart'
+    show profileForegroundMaxAge;
 import 'package:haven/src/pages/map_shell.dart' show MapShell;
+import 'package:haven/src/providers/circles_provider.dart'
+    show circlesProvider, selectedCircleIdProvider;
+import 'package:haven/src/providers/live_sync_provider.dart'
+    show liveSyncEnabled;
 import 'package:haven/src/providers/maintenance_scheduler_provider.dart'
     show MaintenanceSchedulerNotifier, maintenanceSchedulerProvider;
 import 'package:haven/src/providers/onboarding_provider.dart';
@@ -150,14 +157,18 @@ import 'package:haven/src/rust/api.dart'
     show
         MemberKeyPackageFfi,
         ProfilePoolStatusFfi,
+        ProfileSyncOutcomeFfi,
         RelayManagerFfi,
         setDiscoveryRelaysForTest;
 import 'package:haven/src/services/nostr_circle_service.dart'
     show NostrCircleService;
 import 'package:haven/src/services/profile_service.dart'
     show ProfileSyncOutcome;
+import 'package:haven/src/test_keys.dart' show WidgetKeys;
 import 'package:haven/src/utils/log_alias.dart'
     show LogAliasClass, logAliasHandle, magnitudeBucket;
+import 'package:haven/src/widgets/circles/member_avatar.dart'
+    show MemberAvatar;
 import 'package:integration_test/integration_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -170,6 +181,7 @@ import '_lib/kind0_ledger.dart';
 import '_lib/plane_store_check.dart';
 import '_lib/pump_helpers.dart';
 import '_lib/scenario_harness.dart';
+import '_lib/sheet_helpers.dart' show expandCirclesSheetToMax;
 import '_lib/synthetic_user.dart' show SyntheticUser;
 import '_lib/test_relay.dart'
     show TestRelay, TestRelayEvent, connectProbeRelay, defaultStrfryUrl;
@@ -240,6 +252,10 @@ const String _circleName = 'Family';
 /// edit is unambiguous on the wire and in B's re-fetch.
 const String _aliceName = 'Alice Public';
 const String _aliceEditedName = 'Alice Edited';
+
+/// Bob's name before and after the change the app must pick up.
+const String _bobName = 'Bob Public';
+const String _bobEditedName = 'Bob Edited';
 
 /// Overall test budget. The profile round-trips are lighter than
 /// `e2e_combined`'s MLS choreography, but a cold AVD + two hermetic hosts want
@@ -733,6 +749,7 @@ final Uint8List _testPng = Uint8List.fromList(const <int>[
 /// (step 7) photos: distinct pixels, so each is a different blob.
 final Uint8List _testPng2 = _solidPng(0x20, 0x90, 0xD0);
 final Uint8List _testPng3 = _solidPng(0xC0, 0x40, 0x30);
+final Uint8List _bobPng = _solidPng(0x30, 0xB0, 0x50);
 
 // =============================================================================
 // Shared ProviderScope overrides
@@ -932,7 +949,8 @@ Future<TestRelayEvent> _awaitKind0(
     throw StateError(
       '[e2e_profile] $step: profile relay '
       '${logAliasHandle(LogAliasClass.relay, relay.url)} never served a '
-      'matching kind-0 for Alice within ${_kind0WaitDeadline.inSeconds}s. '
+      'matching kind-0 for its author within '
+      '${_kind0WaitDeadline.inSeconds}s. '
       'Every publish path targets the WHOLE usable pool, so a single lagging '
       'member means either that relay is not running (check '
       'start-profile-relays.sh) or the publish fan-out regressed to a '
@@ -1180,6 +1198,7 @@ void main() {
       // unconditional, so what keeps them empty through step 1 is simply that
       // Alice has not saved a name or photo yet.
       final aliceKind0 = Kind0Ledger(profilePool, aliceHex);
+      ProviderContainer? app;
 
       try {
         // -------------------------------------------------------------------
@@ -1225,6 +1244,7 @@ void main() {
           tester.element(find.byType(MapShell)),
           listen: false,
         );
+        app = container;
         final circleService =
             container.read(circleServiceProvider) as NostrCircleService;
         final aliceManager = await circleService.getCircleManagerFfi();
@@ -1813,10 +1833,218 @@ void main() {
       } finally {
         await circleRelayKind0Watch.cancel();
         await aliceKind0.cancel();
+        await _releaseApp(tester, app);
       }
     },
     timeout: const Timeout(_outerTestTimeout),
   );
+
+  // The app as the OBSERVER of a peer's profile change, through the chain a
+  // user relies on: a refresh trigger, the member-directory refresh, the
+  // providers' invalidation and the member tile and sheet re-reading them.
+  // The test never fetches a profile itself. Haven holds no kind-0
+  // subscription, so a change reaches the app at the first trigger whose
+  // staleness tier has passed (`member_profile_refresh_provider.dart`): the
+  // cold start's refresh for the first name, and a resume one foreground tier
+  // later for the change.
+  _scenarioTestWidgets(
+    'PROFILE-peer — a peer changes name and photo, and the app shows both on '
+    'its member tile and member sheet after the production refresh',
+    (tester) async {
+      final kind0OnCircleRelay = <TestRelayEvent>[];
+      final circleRelayKind0Watch = ctx.relay
+          .events(<String, dynamic>{
+            'kinds': const <int>[0],
+          })
+          .listen(kind0OnCircleRelay.add);
+      ProviderContainer? app;
+      try {
+        expect(
+          await bob.publishProfile(displayName: _bobName),
+          ProfileSyncOutcomeFfi.published,
+          reason: "[PROFILE-peer] Bob's first name must publish.",
+        );
+        await _awaitKind0AcrossPool(
+          profilePool,
+          bob.pubkeyHex,
+          (e) => _contentJson(e)['display_name'] == _bobName,
+          'PROFILE-peer (first name)',
+        );
+
+        // A fresh app over the store the scenario above left: its Family
+        // circle, Bob in it, and no profile of his fetched yet.
+        final container = await _pumpApp(tester);
+        app = container;
+        final family = (await container.read(circlesProvider.future)).single;
+        // What a tap on the circle in the list does, minus the refresh that
+        // tap also triggers: the cold start's must be the one that shows him.
+        container.read(selectedCircleIdProvider.notifier).state =
+            family.mlsGroupId;
+        await expandCirclesSheetToMax(tester);
+        final bobTile = find.byKey(WidgetKeys.memberTile(bob.pubkeyHex));
+        Finder onBobTile(Finder matching) =>
+            find.descendant(of: bobTile, matching: matching);
+        await pumpUntilFound(
+          tester,
+          onBobTile(find.text(_bobName)),
+          timeout: const Duration(seconds: 60),
+          description: "Bob's published name on his member tile",
+        );
+        // The row the cold start wrote is no younger than this.
+        final firstShown = Stopwatch()..start();
+
+        expect(
+          await bob.publishProfile(
+            displayName: _bobEditedName,
+            picture: _bobPng,
+          ),
+          ProfileSyncOutcomeFfi.published,
+          reason: "[PROFILE-peer] Bob's change must publish.",
+        );
+        await _awaitKind0AcrossPool(
+          profilePool,
+          bob.pubkeyHex,
+          (e) =>
+              _contentJson(e)['display_name'] == _bobEditedName &&
+              _contentJson(e)['picture'] is String,
+          'PROFILE-peer (new name and photo)',
+        );
+
+        // A resume refreshes a member whose row is at least one foreground
+        // tier old; the wait is that tier, from the product's constant, plus
+        // the store's one-second granularity.
+        final dueAt = profileForegroundMaxAge + const Duration(seconds: 2);
+        await pumpUntilCondition(
+          tester,
+          () => firstShown.elapsed >= dueAt,
+          timeout: dueAt + const Duration(seconds: 5),
+          description: 'the foreground tier to pass since the first fetch',
+          pumpInterval: const Duration(milliseconds: 500),
+        );
+        expect(
+          onBobTile(find.text(_bobName)),
+          findsWidgets,
+          reason:
+              '[PROFILE-peer] until a trigger fires, the app shows what it '
+              "last fetched: the change below is the resume's, not some "
+              "other path's.",
+        );
+
+        // A glance away and back: iOS puts `inactive` between the two, and
+        // MapShell refreshes profiles on every `resumed`.
+        tester.binding
+          ..handleAppLifecycleStateChanged(AppLifecycleState.inactive)
+          ..handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+        await pumpUntilFound(
+          tester,
+          onBobTile(find.text(_bobEditedName)),
+          timeout: const Duration(seconds: 60),
+          description: "Bob's new name on his member tile after a resume",
+        );
+        await tapWhenHittable(tester, onBobTile(find.byType(MemberAvatar)));
+        await pumpUntilFound(
+          tester,
+          find.byKey(WidgetKeys.memberDetailPhoto),
+          timeout: const Duration(seconds: 60),
+          description: "Bob's new photo on his member sheet",
+        );
+        expect(
+          kind0OnCircleRelay,
+          isEmpty,
+          reason:
+              "[PROFILE-peer] a peer's kind-0 rides the profile plane only, "
+              'never the circle relay.',
+        );
+      } finally {
+        await circleRelayKind0Watch.cancel();
+        await _releaseApp(tester, app);
+      }
+    },
+  );
+}
+
+/// What a scenario prints as its last act, followed by its id: the part of
+/// its description before ` — `. The lane's runner requires one per scenario
+/// registered here (tooling/e2e/expected_drive_markers.txt), so a body that
+/// never ran cannot pass as one that did.
+const String _kScenarioDone = '[e2e-done]';
+
+/// [testWidgets] that prints the scenario's end marker once [callback]
+/// returned.
+void _scenarioTestWidgets(
+  String description,
+  Future<void> Function(WidgetTester tester) callback,
+) {
+  testWidgets(
+    description,
+    (tester) async {
+      installThrowTimeErrorLogging();
+      await callback(tester);
+      // log-scan-ok: a scenario id, the head of a harness phrase
+      debugPrint('$_kScenarioDone ${description.split(' — ').first}');
+    },
+    timeout: const Timeout(_outerTestTimeout),
+  );
+}
+
+/// Pumps HavenApp as Alice onto MapShell, with the maintenance scheduler and
+/// the app's own profile-sync passes no-op'd (see their docs) and the
+/// geolocator faked, and returns its container.
+Future<ProviderContainer> _pumpApp(WidgetTester tester) async {
+  final prefs = await SharedPreferences.getInstance();
+  final flags = OnboardingFlags(
+    introSeen: prefs.getBool(kOnboardingIntroSeenKey) ?? false,
+    completed: prefs.getBool(kOnboardingCompletedKey) ?? false,
+  );
+  expectAppResumed();
+  await tester.pumpWidget(
+    ProviderScope(
+      overrides: [
+        maintenanceSchedulerProvider.overrideWith(
+          _InertMaintenanceScheduler.new,
+        ),
+        ownProfileSyncProvider.overrideWith(_ScenarioOwnsProfileSync.new),
+        onboardingControllerProvider.overrideWith(
+          (ref) => OnboardingController(flags),
+        ),
+        locationServiceProvider.overrideWithValue(
+          FakeLocationService(
+            latitude: aliceFakeLatitude,
+            longitude: aliceFakeLongitude,
+          ),
+        ),
+      ],
+      child: const HavenApp(),
+    ),
+  );
+  await pumpUntilFound(
+    tester,
+    find.byType(MapShell),
+    timeout: const Duration(seconds: 60),
+    description: 'MapShell after pumpWidget',
+  );
+  return ProviderScope.containerOf(
+    tester.element(find.byType(MapShell)),
+    listen: false,
+  );
+}
+
+/// Hands back the two process-wide slots [app] holds — the live-sync session,
+/// then the MLS database's single-session guard (Security Rule 14) — and
+/// unmounts it, so the next scenario's app can open the same store. Engine
+/// first: it holds its own handle on the circle manager. Best-effort: a
+/// failure here must not mask the scenario's own.
+Future<void> _releaseApp(WidgetTester tester, ProviderContainer? app) async {
+  if (app == null) return;
+  try {
+    if (liveSyncEnabled) {
+      await app.read(subscriptionServiceProvider).stop();
+    }
+    await app.read(circleServiceProvider).closeAndInvalidate();
+    await tester.pumpWidget(const SizedBox.shrink());
+  } on Object catch (e) {
+    debugPrint('[e2e_profile] app release failed: ${e.runtimeType}');
+  }
 }
 
 // =============================================================================

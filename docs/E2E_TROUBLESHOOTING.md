@@ -2108,6 +2108,38 @@ Reading a red:
   then for the session registry to read the database free, each at most two
   passes.
 
+## Known coverage gaps
+
+What the app proves through its own UI, beyond the main scenario: in
+`e2e_combined.dart`'s INV group, on all four core-flow lanes, a fresh install
+is invited and joins (`INV-ui`); declines, and a re-read of every inbox relay
+does not bring the invitation back, no circle is joined, nothing is sent into
+the circle and its KeyPackage is not replaced (`INV-decline`); and, removed by
+its admin, sends nothing into the circle when asked to, and the relay holds
+nothing of its own from the window watched, while on the poll lanes its map
+keeps no location sealed after the removal (`INV-removed`; on the live lanes
+that absence rests on the core's `removed_member_cannot_decrypt_post_removal_location`). In
+`e2e_profile_sharing.dart` (both `e2e-profile` lanes), a peer's name, then a
+new name with a photo, reach the app's member tile and member sheet through
+the cold-start and resume refreshes, with no test-side fetch (`PROFILE-peer`).
+
+Left to lower layers, on purpose or for now:
+
+- **Admin-handoff fork reconciliation through a remaining member's production
+  poller.** The main scenario's `_reconcileHandoff` proves it through the
+  synthetic FFI path (`applyArrivalOrdered`); the app is the admin who leaves,
+  never a remaining member. A device proof needs a four-member circle or an
+  admin-grant flow.
+- **`INV-removed`'s map half on the live-sync lanes.** The poll lanes read the
+  map after a location fetch begun after the removal; the live plane hands no
+  completion for an event the device cannot open, so there the absence holds
+  by the core's proof (`removed_member_cannot_decrypt_post_removal_location`).
+- **What a removed user is told.** No circle-recovery cause names this
+  device's own removal, so nothing is asserted about the sharing card.
+- **The other profile tiers.** `PROFILE-peer` drives the one-minute
+  foreground tier; circle select (15 min) and the anti-entropy tick (45 min)
+  are not driven on a device.
+
 ## What these lanes do NOT cover
 
 The iOS simulator keeps the app alive and the VM-service attached, so it does
