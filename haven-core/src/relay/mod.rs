@@ -74,9 +74,9 @@ pub use manager::{
 };
 pub(crate) use manager::{foreign_relay_dialable, retain_dialable_foreign_relays};
 pub use publishers::{
-    build_nip09_deletion, build_nip65_relay_list_event, build_relay_list_event,
-    build_unpublish_event, dedup_relay_targets, superseding_created_at, PublisherError,
-    PublisherResult,
+    build_nip09_deletion, build_nip09_deletion_of, build_nip65_relay_list_event,
+    build_relay_list_event, build_unpublish_event, dedup_relay_targets, superseding_created_at,
+    PublisherError, PublisherResult,
 };
 pub use types::{InboxRead, PublishResult, RelayConnectionStatus, RelayFetchOutcome, RelayStatus};
 pub use url_norm::{canonicalize, normalize_relay_url};

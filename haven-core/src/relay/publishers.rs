@@ -300,11 +300,44 @@ pub fn build_nip09_deletion(
     event_id: EventId,
     kind: Kind,
 ) -> PublisherResult<nostr::Event> {
+    sign_nip09_deletion(keys, event_id, kind, EventBuilder::delete)
+}
+
+/// [`build_nip09_deletion`] of an event created at `deleted_created_at`, dated
+/// no earlier than it.
+///
+/// A relay deletes only what is not newer than the deletion (NIP-09 for the
+/// coordinate, and `nostr-database` for the id too), and a relay list
+/// republished within a second is dated up to a second ahead
+/// ([`superseding_created_at`]), so a deletion dated `now` can miss it.
+///
+/// # Errors
+///
+/// Returns [`PublisherError::Build`] if signing fails.
+pub fn build_nip09_deletion_of(
+    keys: &Keys,
+    event_id: EventId,
+    kind: Kind,
+    deleted_created_at: i64,
+) -> PublisherResult<nostr::Event> {
+    let created_at = Utc::now().timestamp().max(deleted_created_at);
+    sign_nip09_deletion(keys, event_id, kind, |request| {
+        EventBuilder::delete(request)
+            .custom_created_at(Timestamp::from_secs(u64::try_from(created_at).unwrap_or(0)))
+    })
+}
+
+fn sign_nip09_deletion(
+    keys: &Keys,
+    event_id: EventId,
+    kind: Kind,
+    builder: impl FnOnce(EventDeletionRequest) -> EventBuilder,
+) -> PublisherResult<nostr::Event> {
     let coordinate = Coordinate::new(kind, keys.public_key());
     let request = EventDeletionRequest::new()
         .ids(vec![event_id])
         .coordinate(coordinate);
-    EventBuilder::delete(request)
+    builder(request)
         .sign_with_keys(keys)
         .map_err(|e| PublisherError::Build(format!("sign deletion: {e}")))
 }
@@ -545,6 +578,29 @@ mod tests {
             prev,
             second.created_at.as_secs(),
         );
+    }
+
+    #[test]
+    fn a_deletion_is_never_older_than_what_it_deletes() {
+        let k = keys();
+        let dummy = nostr::EventBuilder::new(Kind::TextNote, "")
+            .sign_with_keys(&k)
+            .unwrap();
+        let ahead = Utc::now().timestamp() + 2;
+        let deletion = build_nip09_deletion_of(&k, dummy.id, Kind::InboxRelays, ahead).unwrap();
+        deletion.verify().unwrap();
+        assert_eq!(deletion.created_at.as_secs(), u64::try_from(ahead).unwrap());
+        assert_eq!(
+            deletion.tags,
+            build_nip09_deletion(&k, dummy.id, Kind::InboxRelays)
+                .unwrap()
+                .tags,
+        );
+
+        let before = Utc::now().timestamp();
+        let deletion = build_nip09_deletion_of(&k, dummy.id, Kind::InboxRelays, 1).unwrap();
+        let at = i64::try_from(deletion.created_at.as_secs()).unwrap();
+        assert!(at >= before && at <= Utc::now().timestamp());
     }
 
     #[test]

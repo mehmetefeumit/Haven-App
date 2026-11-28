@@ -4853,8 +4853,13 @@ impl CircleManagerFfi {
             });
         };
 
-        let deletion = haven_core::relay::build_nip09_deletion(&keys, record.event_id, wire_kind)
-            .map_err(|e| format!("Failed to build deletion: {e}"))?;
+        let deletion = haven_core::relay::build_nip09_deletion_of(
+            &keys,
+            record.event_id,
+            wire_kind,
+            record.published_at,
+        )
+        .map_err(|e| format!("Failed to build deletion: {e}"))?;
         let deletion_json = serde_json::to_string(&deletion)
             .map_err(|e| format!("Failed to serialize deletion: {e}"))?;
 
@@ -20933,6 +20938,176 @@ mod maintenance_real_ffi_tests {
                 .await
                 .is_ok(),
             "the NIP-65 category must still resolve publish targets",
+        );
+    }
+
+    /// "When you remove a relay, Haven asks it to delete your old list": the
+    /// scrub of each list kind is one kind 5, signed by the identity, naming
+    /// the last list of that kind this device published and that kind's
+    /// coordinate, and nothing else, for the dropped relays only; with no list
+    /// on record, or no relay dropped, there is nothing to send. Delivered as
+    /// Dart delivers it, the dropped relay (a NIP-09 relay) stops serving the
+    /// list and the kept relay is sent no deletion, even when the superseding
+    /// list, republished within the second, is dated ahead of the clock.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_removal_scrub_deletes_the_last_published_list_at_the_dropped_relay_only_via_real_ffi(
+    ) {
+        use nostr::JsonUtil as _;
+
+        let _keyring_guard = super::SHARED_KEYRING_TEST_LOCK.lock().await;
+        install_test_seams();
+        let kept_relay = MockRelay::run().await.expect("start the kept relay");
+        let dropped_relay = MockRelay::run().await.expect("start the dropped relay");
+        let kept = kept_relay.url().await.to_string();
+        let dropped = dropped_relay.url().await.to_string();
+        let keys = Keys::generate();
+        let author = keys.public_key();
+        let secret = secret_bytes(&keys);
+        let dir = DataDir::new("removal_scrub");
+        let circle =
+            CircleManagerFfi::new(dir.as_str(), secret.clone()).expect("CircleManagerFfi::new");
+        let relay_mgr = RelayManagerFfi::new_instance()
+            .await
+            .expect("RelayManagerFfi::new_instance");
+        let lists = [
+            (RelayTypeFfi::Inbox, Kind::InboxRelays),
+            (RelayTypeFfi::Nip65, Kind::RelayList),
+        ];
+        let nothing = |built: &super::BuiltUnpublishFfi| {
+            built.suppressed
+                && built.deletion_event_json.is_none()
+                && built.replacement_event_json.is_none()
+                && built.targets.is_empty()
+        };
+
+        for (relay_type, _) in lists {
+            let unpublished = circle
+                .build_relay_removal_scrub(secret.clone(), relay_type, vec![dropped.clone()])
+                .await
+                .expect("build the scrub");
+            assert!(
+                nothing(&unpublished),
+                "{relay_type:?}: no list was ever published, so there is nothing to delete"
+            );
+            for url in [&kept, &dropped] {
+                circle
+                    .add_user_relay(url.clone(), relay_type)
+                    .await
+                    .expect("register an own relay");
+            }
+        }
+        relay_mgr
+            .maintain_relay_list(&circle, secret.clone(), false)
+            .await
+            .expect("the first lists");
+        let mut first = Vec::new();
+        for (relay_type, kind) in lists {
+            first.push(fetch_by_kind(author, kind, &dropped).await);
+            circle
+                .add_user_relay(dead_loopback_relay(), relay_type)
+                .await
+                .expect("an edit that supersedes the first list");
+        }
+        relay_mgr
+            .maintain_relay_list(&circle, secret.clone(), false)
+            .await
+            .expect("the superseding lists");
+
+        for ((relay_type, kind), first) in lists.into_iter().zip(first) {
+            let last = fetch_by_kind(author, kind, &dropped).await;
+            assert_eq!(
+                last.len(),
+                1,
+                "{kind}: premise, the dropped relay holds the list"
+            );
+            assert_eq!(
+                first.len(),
+                1,
+                "{kind}: premise, an earlier list was published"
+            );
+            assert_ne!(
+                first[0].id, last[0].id,
+                "{kind}: premise, it was superseded"
+            );
+            let none_dropped = circle
+                .build_relay_removal_scrub(secret.clone(), relay_type, Vec::new())
+                .await
+                .expect("build the scrub");
+            assert!(
+                nothing(&none_dropped),
+                "{kind}: no relay dropped, nothing sent"
+            );
+            assert!(circle
+                .remove_user_relay(dropped.clone(), relay_type)
+                .await
+                .expect("the user removes the relay"));
+
+            let scrub = circle
+                .build_relay_removal_scrub(secret.clone(), relay_type, vec![dropped.clone()])
+                .await
+                .expect("build the scrub");
+            assert!(!scrub.suppressed);
+            assert!(
+                scrub.replacement_event_json.is_none(),
+                "{kind}: an empty replacement could read as an account with no relays"
+            );
+            assert_eq!(
+                scrub.targets,
+                std::slice::from_ref(&dropped),
+                "{kind}: the dropped relay only"
+            );
+            let deletion =
+                nostr::Event::from_json(scrub.deletion_event_json.as_deref().expect("a deletion"))
+                    .expect("the deletion parses");
+            deletion.verify().expect("id and signature verify");
+            assert_eq!(deletion.pubkey, author, "{kind}: signed by the identity");
+            assert_eq!(deletion.kind, Kind::EventDeletion);
+            assert_eq!(
+                deletion
+                    .tags
+                    .iter()
+                    .map(|tag| tag.as_slice().to_vec())
+                    .collect::<Vec<_>>(),
+                [
+                    vec!["e".to_owned(), last[0].id.to_hex()],
+                    vec![
+                        "a".to_owned(),
+                        format!("{}:{}:", kind.as_u16(), author.to_hex())
+                    ],
+                ],
+                "{kind}: the last list and its own kind's coordinate, nothing else"
+            );
+
+            relay_mgr
+                .publish_event(deletion.as_json(), scrub.targets.clone())
+                .await
+                .expect("the dropped relay takes the deletion");
+            assert!(
+                fetch_by_kind(author, kind, &dropped).await.is_empty(),
+                "{kind}: the dropped relay no longer serves the list"
+            );
+            assert_eq!(
+                fetch_by_kind(author, kind, &kept)
+                    .await
+                    .iter()
+                    .map(|list| list.id)
+                    .collect::<Vec<_>>(),
+                [last[0].id],
+                "{kind}: the kept relay still serves the list"
+            );
+        }
+        assert_eq!(
+            fetch_by_kind(author, Kind::EventDeletion, &dropped)
+                .await
+                .len(),
+            2,
+            "one deletion per list kind"
+        );
+        assert!(
+            fetch_by_kind(author, Kind::EventDeletion, &kept)
+                .await
+                .is_empty(),
+            "the kept relay is sent no deletion"
         );
     }
 

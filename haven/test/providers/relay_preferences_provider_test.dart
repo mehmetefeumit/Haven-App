@@ -30,6 +30,14 @@ class _FakeIdentityNotifier extends IdentityNotifier {
   Future<List<int>> getSecretBytes() async => List<int>.filled(32, 7);
 }
 
+AsyncNotifierProvider<AsyncNotifier<List<String>>, List<String>> _listOf(
+  RelayCategory category,
+) => switch (category) {
+  RelayCategory.inbox => inboxRelaysProvider,
+  RelayCategory.keyPackage => keyPackageRelaysProvider,
+  RelayCategory.profile => profileRelaysProvider,
+};
+
 void main() {
   late MockRelayPreferencesService mock;
   late MockRelayService mockRelayService;
@@ -182,52 +190,6 @@ void main() {
       );
     });
 
-    test('removeRelay scrubs the dropped relay before disconnecting it',
-        () async {
-      final pre = MockRelayPreferencesService(
-        initialRelays: const {
-          RelayCategory.inbox: [
-            'wss://keep.example.com',
-            'wss://drop.example.com',
-          ],
-          RelayCategory.keyPackage: ['wss://kp.example.com'],
-        },
-      );
-      final mockRelay = MockRelayService();
-      final c = ProviderContainer(
-        overrides: [
-          relayPreferencesServiceProvider.overrideWith((ref) async => pre),
-          relayServiceProvider.overrideWithValue(mockRelay),
-          // Provide a working identity so the (best-effort) scrub actually
-          // runs instead of silently no-oping on a missing secret key.
-          identityNotifierProvider.overrideWith(_FakeIdentityNotifier.new),
-        ],
-      );
-      addTearDown(c.dispose);
-      await c.read(inboxRelaysProvider.future);
-
-      final removed = await c
-          .read(inboxRelaysProvider.notifier)
-          .removeRelay('wss://drop.example.com');
-      expect(removed, isTrue);
-
-      // Two-plane removal hygiene: a NIP-09 deletion was built for the
-      // dropped relay only...
-      expect(pre.log, contains('scrub:inbox:wss://drop.example.com'));
-      // ...and published (to the dropped relay) BEFORE the disconnect.
-      expect(mockRelay.publishedEvents, contains('{"kind":5,"scrub":true}'));
-      final scrubIdx = mockRelay.methodCalls.indexOf('publishEvent');
-      final disconnectIdx = mockRelay.methodCalls.indexOf(
-        'disconnectRelay:wss://drop.example.com',
-      );
-      expect(scrubIdx, isNonNegative);
-      expect(
-        scrubIdx < disconnectIdx,
-        isTrue,
-        reason: 'scrub must publish before the relay is disconnected',
-      );
-    });
-
     test('restoreDefaults preserves existing custom entries', () async {
       final pre = MockRelayPreferencesService(
         initialRelays: const {
@@ -297,6 +259,159 @@ void main() {
       );
     });
   });
+
+  // "When you remove a relay, Haven asks it to delete your old list": every
+  // relay a published list drops — by a removal or by "Restore defaults" — is
+  // sent the deletion, then disconnected, and only then is the smaller list
+  // republished, so the deletion names the stale list and can still be
+  // delivered. A relay that will not take it never blocks the edit.
+  for (final category in publishableRelayCategories) {
+    group('retiring a dropped ${category.name} relay', () {
+      const keep = 'wss://default-a';
+      const dropA = 'wss://custom-a.example.com';
+      const dropB = 'wss://custom-b.example.com';
+      const deletion = '{"kind":5,"scrub":true}';
+      late MockRelayPreferencesService prefs;
+      late MockRelayService relays;
+      late ProviderContainer c;
+
+      setUp(() async {
+        prefs = MockRelayPreferencesService(
+          initialRelays: {
+            category: const [keep, dropA, dropB],
+          },
+        );
+        relays = MockRelayService();
+        c = ProviderContainer(
+          overrides: [
+            relayPreferencesServiceProvider.overrideWith((ref) async => prefs),
+            relayServiceProvider.overrideWithValue(relays),
+            identityNotifierProvider.overrideWith(_FakeIdentityNotifier.new),
+          ],
+        );
+        addTearDown(c.dispose);
+        // The republish is driven by this marker: recording its bump beside
+        // the relay calls orders the three steps against each other.
+        c.listen(
+          keyPackagePublisherInvalidatorProvider,
+          (_, _) => relays.methodCalls.add('republish'),
+        );
+        await c.read(_listOf(category).future);
+      });
+
+      RelayCategoryNotifier notifier() => switch (category) {
+        RelayCategory.inbox => c.read(inboxRelaysProvider.notifier),
+        RelayCategory.keyPackage => c.read(keyPackageRelaysProvider.notifier),
+        RelayCategory.profile => throw StateError('never published'),
+      };
+
+      test('a removal deletes the list at that relay only, disconnects it, '
+          'then republishes', () async {
+        expect(await notifier().removeRelay(dropA), isTrue);
+
+        expect(prefs.log.where((e) => e.startsWith('scrub:')), [
+          'scrub:${category.name}:$dropA',
+        ]);
+        expect(relays.publishedEvents, [deletion]);
+        expect(relays.publishEventRelayCalls, [
+          [dropA],
+        ]);
+        expect(relays.methodCalls.take(3), [
+          'publishEvent',
+          'disconnectRelay:$dropA',
+          'republish',
+        ]);
+      });
+
+      test('a reset deletes the list at every relay it drops, disconnects '
+          'each, then republishes', () async {
+        await notifier().wipeAndReset();
+
+        expect(await c.read(_listOf(category).future), isNot(contains(dropA)));
+        expect(prefs.log.where((e) => e.startsWith('scrub:')), [
+          'scrub:${category.name}:$dropA,$dropB',
+        ]);
+        expect(relays.publishedEvents, [deletion]);
+        expect(relays.publishEventRelayCalls, [
+          [dropA, dropB],
+        ]);
+        expect(relays.methodCalls.take(4), [
+          'publishEvent',
+          'disconnectRelay:$dropA',
+          'disconnectRelay:$dropB',
+          'republish',
+        ]);
+        expect(relays.methodCalls, isNot(contains('disconnectRelay:$keep')));
+      });
+
+      test(
+        'a reset that drops nothing sends and disconnects nothing',
+        () async {
+          await notifier().wipeAndReset();
+          relays.methodCalls.clear();
+          prefs.log.clear();
+
+          await notifier().wipeAndReset();
+
+          expect(prefs.log.where((e) => e.startsWith('scrub:')), isEmpty);
+          expect(relays.methodCalls, isNot(contains('publishEvent')));
+          expect(
+            relays.methodCalls.where((e) => e.startsWith('disconnectRelay:')),
+            isEmpty,
+          );
+        },
+      );
+
+      test('with no list on record nothing is sent, and the dropped relays '
+          'are still disconnected', () async {
+        prefs.nothingPublished = true;
+
+        expect(await notifier().removeRelay(dropA), isTrue);
+        await notifier().wipeAndReset();
+
+        expect(relays.publishedEvents, isEmpty);
+        expect(relays.methodCalls, [
+          'disconnectRelay:$dropA',
+          'republish',
+          'disconnectRelay:$dropB',
+          'republish',
+        ]);
+      });
+
+      test('a deletion that cannot be built never blocks the edit', () async {
+        prefs.scrubThrows = const RelayPreferencesException('down');
+
+        expect(await notifier().removeRelay(dropA), isTrue);
+        await notifier().wipeAndReset();
+
+        expect(await c.read(_listOf(category).future), isNot(contains(dropB)));
+        expect(relays.publishedEvents, isEmpty);
+        expect(relays.methodCalls, [
+          'disconnectRelay:$dropA',
+          'republish',
+          'disconnectRelay:$dropB',
+          'republish',
+        ]);
+      });
+
+      test('a deletion no relay takes never blocks the edit', () async {
+        relays.publishThrows = StateError('unreachable');
+
+        expect(await notifier().removeRelay(dropA), isTrue);
+        await notifier().wipeAndReset();
+
+        expect(await c.read(_listOf(category).future), isNot(contains(dropB)));
+        expect(relays.methodCalls, [
+          'publishEvent',
+          'disconnectRelay:$dropA',
+          'republish',
+          'publishEvent',
+          'disconnectRelay:$dropB',
+          'republish',
+        ]);
+      });
+    });
+  }
 
   group('ProfileRelaysNotifier', () {
     test(
@@ -401,6 +516,30 @@ void main() {
       },
     );
 
+    test('wipeAndReset, like removeRelay, neither scrubs nor disconnects the '
+        'relays it drops', () async {
+      final pre = MockRelayPreferencesService(
+        initialRelays: const {
+          RelayCategory.profile: ['wss://custom-profile.example.com'],
+        },
+      );
+      final mockRelay = MockRelayService();
+      final c = ProviderContainer(
+        overrides: [
+          relayPreferencesServiceProvider.overrideWith((ref) async => pre),
+          relayServiceProvider.overrideWithValue(mockRelay),
+          identityNotifierProvider.overrideWith(_FakeIdentityNotifier.new),
+        ],
+      );
+      addTearDown(c.dispose);
+      await c.read(profileRelaysProvider.future);
+
+      await c.read(profileRelaysProvider.notifier).wipeAndReset();
+
+      expect(pre.log.where((e) => e.startsWith('scrub:')), isEmpty);
+      expect(mockRelay.methodCalls, isEmpty);
+    });
+
     test('restoreDefaults preserves existing custom entries', () async {
       final pre = MockRelayPreferencesService(
         initialRelays: const {
@@ -490,9 +629,7 @@ void main() {
       addTearDown(c.dispose);
 
       await c.read(profilePoolStatusProvider.future);
-      final callsBefore = pre.log
-          .where((e) => e == 'profilePoolStatus')
-          .length;
+      final callsBefore = pre.log.where((e) => e == 'profilePoolStatus').length;
 
       await c
           .read(profileRelaysProvider.notifier)
@@ -500,9 +637,7 @@ void main() {
       // profileRelaysProvider's new state triggers profilePoolStatusProvider
       // (which `ref.watch`es it) to rebuild and re-query the status.
       await c.read(profilePoolStatusProvider.future);
-      final callsAfter = pre.log
-          .where((e) => e == 'profilePoolStatus')
-          .length;
+      final callsAfter = pre.log.where((e) => e == 'profilePoolStatus').length;
       expect(callsAfter, greaterThan(callsBefore));
     });
   });
@@ -522,18 +657,15 @@ void main() {
       );
     });
 
-    test(
-      'force-enables publish only for Inbox/KeyPackage — regression: the '
-      'service-provider init loop must never call setPublishRelayList for '
-      'profile',
-      () async {
-        final freshMock = MockRelayPreferencesService();
-        await forceEnablePublishToggles(freshMock);
-        expect(freshMock.log, contains('toggle:inbox=true'));
-        expect(freshMock.log, contains('toggle:keyPackage=true'));
-        expect(freshMock.log, isNot(contains('toggle:profile=true')));
-      },
-    );
+    test('force-enables publish only for Inbox/KeyPackage — regression: the '
+        'service-provider init loop must never call setPublishRelayList for '
+        'profile', () async {
+      final freshMock = MockRelayPreferencesService();
+      await forceEnablePublishToggles(freshMock);
+      expect(freshMock.log, contains('toggle:inbox=true'));
+      expect(freshMock.log, contains('toggle:keyPackage=true'));
+      expect(freshMock.log, isNot(contains('toggle:profile=true')));
+    });
   });
 
   // A relay read that failed — while the Android handoff held the manager, or

@@ -116,23 +116,28 @@ abstract interface class RelayCategoryNotifier {
   Future<void> wipeAndReset();
 }
 
-/// Best-effort two-plane removal hygiene.
+/// Best-effort two-plane removal hygiene for every relay a list edit drops,
+/// by a removal or by a reset to the defaults.
 ///
-/// When [url] is removed from [category], publishes a NIP-09 deletion of the
-/// user's last relay-list event to [url] so that relay stops serving a list
-/// that may still name a private relay the user is now keeping private.
+/// Publishes a NIP-09 deletion of the user's last relay-list event to [urls]
+/// so those relays stop serving a list that may still name a private relay
+/// the user is now keeping private, then tears down their sockets on the
+/// persistent RelayService client (NOT the prefs service: the persistent
+/// nostr_sdk::Client lives there) so a dropped relay does not keep receiving
+/// metadata until process exit.
 ///
 /// MUST run BEFORE the new (smaller) list is republished — so the scrubbed
-/// event is the stale one, not the new one — and before [url] is
-/// disconnected, so the deletion can still be delivered. Never throws:
-/// relay removal must not be blocked by a relay that ignores NIP-09 or is
-/// unreachable; the corrected list on the kept relays still reflects the
-/// truth globally via its newer `created_at`.
-Future<void> _scrubDroppedRelay(
+/// event is the stale one, not the new one — and the deletion before the
+/// disconnect, so it can still be delivered. Never throws: an edit must not
+/// be blocked by a relay that ignores NIP-09 or is unreachable; the corrected
+/// list on the kept relays still reflects the truth globally via its newer
+/// `created_at`.
+Future<void> _retireDroppedRelays(
   Ref ref,
   RelayCategory category,
-  String url,
+  List<String> urls,
 ) async {
+  if (urls.isEmpty) return;
   // Zeroed on every exit path (success, early return, catch) — mirrors the
   // secret-lifetime convention in key_package_provider / background_location_task
   // (Security Rule #9: minimize the lifetime of the Dart heap copy).
@@ -140,26 +145,45 @@ Future<void> _scrubDroppedRelay(
   try {
     final service = await ref.read(relayPreferencesServiceProvider.future);
     final identityNotifier = ref.read(identityNotifierProvider.notifier);
-    secretBuffer = takeSecretOwnership(
-      await identityNotifier.getSecretBytes(),
-    );
+    secretBuffer = takeSecretOwnership(await identityNotifier.getSecretBytes());
     final scrub = await service.buildRelayRemovalScrub(
       identitySecretBytes: secretBuffer,
       category: category,
-      droppedRelays: [url],
+      droppedRelays: urls,
     );
     final deletion = scrub.deletionEventJson;
-    if (scrub.suppressed || deletion == null || scrub.targets.isEmpty) {
-      return;
+    if (!scrub.suppressed && deletion != null && scrub.targets.isNotEmpty) {
+      await ref
+          .read(relayServiceProvider)
+          .publishEvent(eventJson: deletion, relays: scrub.targets);
     }
-    await ref
-        .read(relayServiceProvider)
-        .publishEvent(eventJson: deletion, relays: scrub.targets);
   } on Object catch (e) {
     debugPrint('Relay removal scrub failed (best-effort): ${e.runtimeType}');
   } finally {
     secretBuffer?.fillRange(0, secretBuffer.length, 0);
   }
+  final relayService = ref.read(relayServiceProvider);
+  for (final url in urls) {
+    await relayService.disconnectRelay(url);
+  }
+}
+
+/// Resets [category] to exactly its defaults, and returns the list it now
+/// holds and the relays the reset dropped.
+Future<(List<String>, List<String>)> _wipeAndResetDefaults(
+  RelayPreferencesService service,
+  RelayCategory category,
+) async {
+  final before = await service.listRelays(category);
+  await service.wipeAndResetDefaults(category);
+  final after = await service.listRelays(category);
+  return (
+    after,
+    [
+      for (final url in before)
+        if (!after.contains(url)) url,
+    ],
+  );
 }
 
 /// Notifier for the user's Inbox (kind 10050) relay list.
@@ -211,16 +235,7 @@ class InboxRelaysNotifier extends AsyncNotifier<List<String>>
     final removed = await service.removeRelay(RelayCategory.inbox, url);
     state = AsyncValue.data(await service.listRelays(RelayCategory.inbox));
     if (removed) {
-      // Two-plane removal hygiene: scrub the dropped relay's stale copy of
-      // our list (which may still name a private relay) BEFORE disconnecting
-      // it and BEFORE the downstream republish records a newer event.
-      await _scrubDroppedRelay(ref, RelayCategory.inbox, url);
-      // Best-effort: tear down the WebSocket on the persistent
-      // RelayService client so a removed relay does not continue to
-      // receive metadata until process exit. Routed through
-      // RelayService — NOT the prefs service — because the persistent
-      // nostr_sdk::Client lives there.
-      await ref.read(relayServiceProvider).disconnectRelay(url);
+      await _retireDroppedRelays(ref, RelayCategory.inbox, [url]);
     }
     _invalidateDownstream();
     return removed;
@@ -241,8 +256,12 @@ class InboxRelaysNotifier extends AsyncNotifier<List<String>>
   @override
   Future<void> wipeAndReset() async {
     final service = await ref.read(relayPreferencesServiceProvider.future);
-    await service.wipeAndResetDefaults(RelayCategory.inbox);
-    state = AsyncValue.data(await service.listRelays(RelayCategory.inbox));
+    final (list, dropped) = await _wipeAndResetDefaults(
+      service,
+      RelayCategory.inbox,
+    );
+    state = AsyncValue.data(list);
+    await _retireDroppedRelays(ref, RelayCategory.inbox, dropped);
     _invalidateDownstream();
   }
 
@@ -305,11 +324,7 @@ class KeyPackageRelaysNotifier extends AsyncNotifier<List<String>>
     final removed = await service.removeRelay(RelayCategory.keyPackage, url);
     state = AsyncValue.data(await service.listRelays(RelayCategory.keyPackage));
     if (removed) {
-      // Two-plane removal hygiene: scrub the dropped relay's stale copy
-      // before disconnecting it and before the downstream republish.
-      await _scrubDroppedRelay(ref, RelayCategory.keyPackage, url);
-      // Tear down the persistent WebSocket via RelayService.
-      await ref.read(relayServiceProvider).disconnectRelay(url);
+      await _retireDroppedRelays(ref, RelayCategory.keyPackage, [url]);
     }
     _invalidateDownstream();
     return removed;
@@ -328,8 +343,12 @@ class KeyPackageRelaysNotifier extends AsyncNotifier<List<String>>
   @override
   Future<void> wipeAndReset() async {
     final service = await ref.read(relayPreferencesServiceProvider.future);
-    await service.wipeAndResetDefaults(RelayCategory.keyPackage);
-    state = AsyncValue.data(await service.listRelays(RelayCategory.keyPackage));
+    final (list, dropped) = await _wipeAndResetDefaults(
+      service,
+      RelayCategory.keyPackage,
+    );
+    state = AsyncValue.data(list);
+    await _retireDroppedRelays(ref, RelayCategory.keyPackage, dropped);
     _invalidateDownstream();
   }
 
@@ -365,10 +384,11 @@ class KeyPackageRelaysNotifier extends AsyncNotifier<List<String>>
 ///   currently watches the profile category (`relayStatusProvider` watches
 ///   only the inbox + KeyPackage lists), and `state = AsyncValue.data(...)`
 ///   already drives this list's own UI rebuild.
-/// * [removeRelay] does NOT run the two-plane NIP-09 removal scrub — that
-///   scrub exists to clean up a *published* list's stale copy on a dropped
-///   relay, and the profile list is never published anywhere to begin with.
-/// * [removeRelay] does NOT call `RelayService.disconnectRelay` — profile
+/// * [removeRelay] and [wipeAndReset] do NOT run the two-plane NIP-09
+///   removal scrub — that scrub exists to clean up a *published* list's
+///   stale copy on a dropped relay, and the profile list is never published
+///   anywhere to begin with.
+/// * Neither calls `RelayService.disconnectRelay` — profile
 ///   lookups/publishes go through a throwaway per-call relay connection
 ///   (`CircleManagerFfi`'s profile methods), not the persistent
 ///   `nostr_sdk::Client` the Inbox/KeyPackage categories ride, so there is
