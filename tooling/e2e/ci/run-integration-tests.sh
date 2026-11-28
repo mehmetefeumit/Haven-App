@@ -294,11 +294,35 @@ run_self_test() {
     echo "SELF-TEST FAIL (wiring): this runner echoes a captured log itself; only the AVD runner may, after its gate" >&2
     fail=1
   fi
+  # The plane stores: the ports this runner starts for the plane target are
+  # the target's profile, discovery and location constants, in that order, and
+  # its APK's location define names the last; a port moved in one file alone
+  # would leave the target reading a store nobody started.
+  local here="${BASH_SOURCE[0]%/*}" plane_target first count runner_ports="" test_src test_ports build_src build_port
+  plane_target="$(sed -n -E 's/^readonly PLANE_TARGET="([^"]+)"$/\1/p' "${BASH_SOURCE[0]}")"
+  first="$(sed -n -E 's/^readonly PLANE_FIRST_PORT=([0-9]+)$/\1/p' "${BASH_SOURCE[0]}")"
+  count="$(sed -n -E 's/^readonly PLANE_RELAYS=([0-9]+)$/\1/p' "${BASH_SOURCE[0]}")"
+  if [[ -n "${first}" && -n "${count}" ]]; then
+    runner_ports="$(seq "${first}" $(( first + count - 1 )) | xargs)"
+  fi
+  test_src="${here}/../../../haven/${plane_target}"
+  test_ports="$( { sed -n -E 's/^const List<int> _kProfilePorts = \[(.*)\];$/\1/p' "${test_src}"
+                   sed -n -E 's/^const int _kDiscoveryPort = ([0-9]+);$/\1/p' "${test_src}"
+                   sed -n -E 's/^const int _kLocationPort = ([0-9]+);$/\1/p' "${test_src}"; } 2>/dev/null \
+                 | tr ',' ' ' | xargs)"
+  build_src="${here}/build-integration-apks.sh"
+  build_port="$(grep -A1 -F "    ${plane_target})" "${build_src}" \
+                  | sed -n -E 's/.*HAVEN_E2E_LOCATION_RELAY=ws:\/\/\$\{host\}:([0-9]+)".*/\1/p')"
+  if [[ -z "${plane_target}" || -z "${runner_ports}" || "${runner_ports}" != "${test_ports}" \
+        || "${build_port}" != "${runner_ports##* }" ]]; then
+    echo "SELF-TEST FAIL (planes): the plane target's stores disagree — runner '${runner_ports:-none}', target '${test_ports:-none}', build location '${build_port:-none}'" >&2
+    fail=1
+  fi
   if (( fail )); then
     echo "run-integration-tests.sh: SELF-TEST FAILED" >&2
     return 1
   fi
-  echo "run-integration-tests.sh: self-test passed (the log-privacy gate removes exactly the *.log files it scanned on a leak and touches nothing on rc 3 or rc 0; the gate library is sourced, the one gate call covers LOG_DIR with its report outside the upload and claims one drive transcript per target spec from a count taken before the loop — a literal in its place is refused — no soft scanner gate, no captured-log echo of its own, the manifest is sealed once with the lane's drive, logcat and relay floors before the first target; each target's relay log is dumped from the live container, typed as a relay sink, before the aggregate gate)."
+  echo "run-integration-tests.sh: self-test passed (the log-privacy gate removes exactly the *.log files it scanned on a leak and touches nothing on rc 3 or rc 0; the gate library is sourced, the one gate call covers LOG_DIR with its report outside the upload and claims one drive transcript per target spec from a count taken before the loop — a literal in its place is refused — no soft scanner gate, no captured-log echo of its own, the manifest is sealed once with the lane's drive, logcat and relay floors before the first target; each target's relay log is dumped from the live container, typed as a relay sink, before the aggregate gate; the plane target's stores are the ports its constants and its APK's location define name)."
   return 0
 }
 
@@ -334,6 +358,36 @@ for dep in "${SINGLE_AVD}" "${START_STRFRY}" "${STOP_STRFRY}" "${SECRET_SCAN}"; 
     exit 1
   fi
 done
+
+# One more store per relay plane for the target that reads what reached each
+# plane (its own header has the topology): profile 7778-7780, discovery 7781,
+# location 7782. Started empty after the main relay's reset, for that target
+# only; every target stops them first. The target's constants and the location
+# define its APK is built with (build-integration-apks.sh) name the same ports
+# — the self-test holds the three together.
+readonly PLANE_TARGET="integration_test/onboarding_online_test.dart"
+readonly PLANE_FIRST_PORT=7778
+readonly PLANE_RELAYS=5
+
+# A container and a data dir per port, so one plane's start never removes
+# another's.
+stop_plane_relays() {
+  local i port
+  for (( i = 0; i < PLANE_RELAYS; i++ )); do
+    port=$(( PLANE_FIRST_PORT + i ))
+    STRFRY_CONTAINER="strfry-plane-${port}" STRFRY_DATA_DIR="/tmp/strfry-plane-${port}-data" \
+      bash "${STOP_STRFRY}" >/dev/null 2>&1 || true
+  done
+}
+
+start_plane_relays() {
+  local i port
+  for (( i = 0; i < PLANE_RELAYS; i++ )); do
+    port=$(( PLANE_FIRST_PORT + i ))
+    STRFRY_CONTAINER="strfry-plane-${port}" STRFRY_DATA_DIR="/tmp/strfry-plane-${port}-data" \
+      STRFRY_PORT="${port}" bash "${START_STRFRY}" || return 1
+  done
+}
 
 readonly STAGED_APK="/tmp/scenario.apk"
 readonly LOG_DIR="/tmp/integration-logs"
@@ -411,6 +465,7 @@ fi
 # 0), so it can't itself flip the script's exit code.
 cleanup() {
   bash "${STOP_STRFRY}" >/dev/null 2>&1 || true
+  stop_plane_relays
 }
 trap cleanup EXIT
 
@@ -460,6 +515,12 @@ run_one() {
   echo "[relay] resetting strfry for ${target}"
   bash "${STOP_STRFRY}" || true
   bash "${START_STRFRY}"
+  stop_plane_relays
+  if [[ "${target}" == "${PLANE_TARGET}" ]] && ! start_plane_relays; then
+    echo "ERROR: a plane relay for ${target} did not start" >&2
+    FAILED+=("${target}")
+    return 1
+  fi
 
   # --- Stage the APK at the path run-single-avd-scenario.sh expects.
   # If a prebuilt APK was supplied, copy it into place (it would

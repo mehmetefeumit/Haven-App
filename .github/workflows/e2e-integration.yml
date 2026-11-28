@@ -17,6 +17,9 @@
 #   integration_test/circle_admin_leave_ghost_test.dart
 #   integration_test/session_guard_contention_test.dart  (Rule-14 contention)
 #   integration_test/welcome_redelivery_test.dart  (an owed Welcome resent)
+#   integration_test/onboarding_online_test.dart   (first-run onboarding
+#       through the UI, online; run-integration-tests.sh starts five more
+#       strfry for it, so what reached each relay plane is read per store)
 #
 # # Honest skips, not failures
 #
@@ -33,7 +36,7 @@
 # Same single-AVD, build-before-boot design as the e2e_android job (the
 # multi-GB Rust-NDK + Gradle build peak must never coincide with a
 # resident emulator — the historical lost-runner cause; see
-# docs/E2E_TROUBLESHOOTING.md). All six target APKs are built in a
+# docs/E2E_TROUBLESHOOTING.md). Every target APK is built in a
 # dedicated step BEFORE the emulator boots and staged under
 # /tmp/integration-apks/; the on-emulator step then only installs +
 # grants + drives, one target at a time, via
@@ -52,7 +55,7 @@ jobs:
   e2e_integration:
     name: e2e_integration
     runs-on: ubuntu-latest
-    # Eight targets (smoke pre-flight + seven), each: relay reset + install +
+    # Nine targets (smoke pre-flight + eight), each: relay reset + install +
     # grant + drive. The job cap must clear the SUM of the step caps: below it,
     # a run whose every step is still inside its own cap can die here, and a
     # job-cap death skips every `if: failure()` step (e2e-android.yml states
@@ -198,6 +201,8 @@ jobs:
         # fire. The eighth APK (welcome_redelivery_test, 2026-10-25) is not in
         # that sample yet: at the measured max per APK (2.2 min) the step is
         # ESTIMATED at 17.6 min, still ~2x under 35, so the cap is unchanged.
+        # The ninth (onboarding_online_test, 2026-11-28) puts the same estimate
+        # at 19.8 min, still well under 35: unchanged again.
         timeout-minutes: 35
         # The eight APKs' build tree and cargokit's Rust target left 44 MB for
         # the system image on a 72 GB runner (CI run 41167769413). The drives
@@ -256,14 +261,14 @@ jobs:
       #   10m  per-target `flutter drive` (run-integration-tests.sh's
       #        HAVEN_DRIVE_TIMEOUT) — names the target that hung.
       #   25m  this step's inner deadline (run-with-deadline.sh below) — the
-      #        AGGREGATE bound across all eight targets, and the one that
+      #        AGGREGATE bound across all nine targets, and the one that
       #        actually reaps. Each target's own worst case is
       #        run-single-avd-scenario.sh's sum (stated at its
       #        CONNECT_WATCHDOG_SECS) at this lane's 10m drive and 120 s
       #        watchdog, each retry restoring the app its failed attempt's
       #        teardown uninstalled: 2 x (120 + 5 + 120 + 5) + 600 + 30 + 120
-      #        barrier + 20 Wi-Fi + 16 settle + 120 route = 1406 s = 23m26s, so eight are
-      #        ~185 minutes of bounded waits before any relay reset or adb
+      #        barrier + 20 Wi-Fi + 16 settle + 120 route = 1406 s = 23m26s, so nine are
+      #        ~211 minutes of bounded waits before any relay reset or adb
       #        work. Without an aggregate bound a degraded run could not finish
       #        before the step cap killed it anonymously; that was the real
       #        shape of CI_HARDENING_BACKLOG.md A8's "35m vs ~84m" note.
@@ -279,6 +284,11 @@ jobs:
       # hold it under 8 min (two tests at 4 min each, inside the 10m drive),
       # and it is ESTIMATED at 2-5 min healthy, so a healthy step is ~10 min
       # and one 10m burn still completes inside 25m: the deadline is unchanged.
+      # The ninth (onboarding_online_test) is not measured either: two app
+      # starts, a 60 s production setup bound it does not reach when healthy,
+      # and five more relay starts (~3 s each), ESTIMATED at 2-3 min healthy
+      # inside its own 9 min test timeout. A healthy step is then ~13 min and
+      # one 10m burn ~23 min, still inside 25m: unchanged.
       # The step cap remains GitHub's belt: on this action it does not reliably
       # reap the backgrounded emulator/adb/drive subtree (see e2e-android.yml).
       - name: Run integration tests on the emulator
@@ -305,7 +315,7 @@ jobs:
           # multi-line script: in its own sh -c, which would drop the
           # loop's shell state. All real logic is in the checked-in
           # script.
-          script: bash tooling/e2e/ci/run-with-deadline.sh 25m "e2e-integration drive (8 targets)" -- bash tooling/e2e/ci/run-integration-tests.sh integration_test/e2e/smoke_test.dart=/tmp/integration-apks/smoke_test.apk integration_test/app_test.dart=/tmp/integration-apks/app_test.apk integration_test/keyring_test.dart=/tmp/integration-apks/keyring_test.apk integration_test/encryption_pipeline_test.dart=/tmp/integration-apks/encryption_pipeline_test.apk integration_test/circle_service_remove_member_test.dart=/tmp/integration-apks/circle_service_remove_member_test.apk integration_test/circle_admin_leave_ghost_test.dart=/tmp/integration-apks/circle_admin_leave_ghost_test.apk integration_test/session_guard_contention_test.dart=/tmp/integration-apks/session_guard_contention_test.apk integration_test/welcome_redelivery_test.dart=/tmp/integration-apks/welcome_redelivery_test.apk
+          script: bash tooling/e2e/ci/run-with-deadline.sh 25m "e2e-integration drive (9 targets)" -- bash tooling/e2e/ci/run-integration-tests.sh integration_test/e2e/smoke_test.dart=/tmp/integration-apks/smoke_test.apk integration_test/app_test.dart=/tmp/integration-apks/app_test.apk integration_test/keyring_test.dart=/tmp/integration-apks/keyring_test.apk integration_test/encryption_pipeline_test.dart=/tmp/integration-apks/encryption_pipeline_test.apk integration_test/circle_service_remove_member_test.dart=/tmp/integration-apks/circle_service_remove_member_test.apk integration_test/circle_admin_leave_ghost_test.dart=/tmp/integration-apks/circle_admin_leave_ghost_test.apk integration_test/session_guard_contention_test.dart=/tmp/integration-apks/session_guard_contention_test.apk integration_test/welcome_redelivery_test.dart=/tmp/integration-apks/welcome_redelivery_test.apk integration_test/onboarding_online_test.dart=/tmp/integration-apks/onboarding_online_test.apk
 
       # `if: always()` and `.log`, not `.txt`: the upload below runs on every
       # outcome, so the scan step between them must too, and it refuses an
