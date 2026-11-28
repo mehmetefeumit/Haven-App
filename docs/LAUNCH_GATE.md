@@ -379,7 +379,8 @@ debug logging.
 - SQLCipher. Every value a user can see offline that an encrypted database
   holds has a fallback that hides a failed open: the circle list reads empty on
   any failure (`circles_provider.dart:36-49`), and the Identity page's name
-  falls back to the SharedPreferences copy (`display_name_card.dart:200-229`).
+  falls back to the name last shown or the SharedPreferences copy
+  (`identity_provider.dart` `displayNameProvider`).
   A database the update cannot open is caught only if it crashes the app or
   shows an unexpected screen.
 - MapShell on a fresh install (onboarding stops at SETUP_HELD offline); it is
@@ -548,14 +549,34 @@ Offline, a current build ends every fresh install at SETUP_HELD: onboarding
 waits for the reachability publish (commit 2ee27b08), which cannot succeed
 without relays. That proves the process starts and the Rust core loads
 (`RustLib.init`, `main.dart`), and that the identity survives a cold relaunch
-and an upgrade: the restored name is read from SharedPreferences under the
-pubkey of the identity loaded from the Keychain into the Rust identity manager
-(`nostr_identity_service.dart` `_ensureInitialized` → `loadFromBytes`,
-`getDisplayName`). It does not prove SQLCipher: the onboarding profile save to
-the encrypted store swallows its failure (`create_identity_screen.dart`
-`_saveOnboardingProfileLocally`), and nothing reachable before onboarding
-completes (`app_router.dart` shows only `OnboardingShell` until then) reads that
-store back. It does not reach the map.
+and an upgrade. The create screen restores the name only for the identity
+loaded from the Keychain into the Rust identity manager
+(`nostr_identity_service.dart` `_ensureInitialized` → `loadFromBytes`), through
+`displayNameProvider` (`identity_provider.dart`): the own profile row in the
+encrypted store, else the device-local SharedPreferences copy. The candidate's
+onboarding writes the row alone and stops on `onboardingDisplayNameError` when
+that save fails, so the fresh leg's relaunch reads its name back from SQLCipher;
+a predecessor that also wrote the device-local copy (v0.1.18 does) can be
+restored from either. It does not reach the map.
+
+A restore that has not shown the saved name at `Bound.restore` (30 s) is red,
+and before the assertion the test prints one fixed word, kept in the summary as
+`LAUNCH-GATE-RESTORE <word>`, after watching one more period of the screen's
+capped retry (30 s, `kRestoreRetryDelays`):
+
+| Word | The field |
+|---|---|
+| `LATE` | showed the saved name only after the bound: the restore converged, too slowly |
+| `EMPTY` | was empty at the bound |
+| `REPLACED` | changed while watched, never to the saved name: a name was restored, but not the saved one |
+| `UNCHANGED` | held one other name throughout: no restore landed while watched |
+
+`UNCHANGED` is most likely what the pre-retry create screen left after one
+failed identity read (runs 45041909027 and 45921320644, both candidates before
+PR #85, whose restore read once and never again; the gate recorded no state
+then, so this is inferred, not observed); it cannot tell a read that never
+succeeded from one that answered "no identity", which the screen still takes
+as final.
 
 ### The predecessor
 
@@ -635,10 +656,10 @@ SHA-256 digest salted with a value drawn per run and never printed.
 * **The App Store upgrade path.** The upgrade leg installs a simulator build
   over a simulator build. An upgrade from an App Store or TestFlight install is
   not run.
-* **SQLCipher.** Nothing reachable offline before onboarding completes reads
-  the encrypted store back, and the onboarding profile save swallows its own
-  failure, so a store that cannot be opened or keyed on iOS passes this gate.
-  The SQLCipher logger probe is a static check of the binary, not a run.
+* **SQLCipher beyond the name.** The display name is the one encrypted value
+  read back offline (the fresh leg's relaunch); circles, locations and the
+  MLS store are not. The SQLCipher logger probe is a static check of the
+  binary, not a run.
 * **The map on a fresh install.** Offline onboarding ends at SETUP_HELD; MapShell
   is reached only when a predecessor ends at MAP.
 * **Network behaviour.** The run is offline by construction.

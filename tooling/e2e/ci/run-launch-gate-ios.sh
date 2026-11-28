@@ -392,14 +392,15 @@ for n, path in enumerate(sys.argv[1:], 1):
 }
 
 # The transcript lines a summary may keep: test-case progress, XCTest failure
-# and xcodebuild error lines, the result banners and the terminal marker.
+# and xcodebuild error lines, the result banners, the terminal marker and the
+# word naming a missed name restore.
 # Paths are cut to their last component and UUIDs (the simulator's) dropped.
 transcript_lines() { # <transcript>
   python3 -I -c '
 import re, sys
 uuid = re.compile(r"\b[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\b")
 path = re.compile(r"(?<![\w.])/(?:[^\s/:\x27\"]+/)+([^\s/:\x27\"]+)")
-keep = re.compile(r"^\s*Test [Cc]ase \x27.*\x27 (started|passed|failed)|: error: |^\*\* TEST .*\*\*$|^\s*Executed \d+ tests?,|LAUNCH-GATE-TERMINAL (SETUP_HELD|MAP)$|^Testing failed:")
+keep = re.compile(r"^\s*Test [Cc]ase \x27.*\x27 (started|passed|failed)|: error: |^\*\* TEST .*\*\*$|^\s*Executed \d+ tests?,|LAUNCH-GATE-TERMINAL (SETUP_HELD|MAP)$|LAUNCH-GATE-RESTORE (LATE|EMPTY|REPLACED|UNCHANGED)$|^Testing failed:")
 tail = False
 with open(sys.argv[1], encoding="utf-8", errors="replace") as f:
     for raw in f:
@@ -629,7 +630,7 @@ for devs in json.load(sys.stdin)["devices"].values():
 # ---------------------------------------------------------------------------
 run_self_test() {
   local tmp ran=0 fail=0
-  local -r SELF_TEST_FIXTURES=40
+  local -r SELF_TEST_FIXTURES=41
   tmp="$(mktemp -d)"
   # shellcheck disable=SC2064
   trap "rm -rf '${tmp}' '${OUT_DIR}'" RETURN
@@ -691,6 +692,7 @@ if [[ "${mode}" == fail || "${mode}" == crash ]]; then
     } >"${FAKE_DIAG}/Runner-2026-11-14-100001.ips"
     printf '{"bug_type":"409"}\n{}\n' >"${FAKE_DIAG}/Runner-2026-11-14-100002.ips"
   fi
+  [[ -z "${FAKE_RESTORE:-}" ]] || printf 'LAUNCH-GATE-RESTORE %s\n' "${FAKE_RESTORE}"
   printf "/Users/runner/work/Haven-App/tooling/e2e/ios-launch-gate/LaunchGateUITests/LaunchGateUITests.swift:120: error: -[LaunchGateUITests.LaunchGateUITests %s] : failed: caught error: \"the app showed onboardingCreateIdentityError at the onboarding journey\"\n" "${method}"
   printf "Test Case '-[LaunchGateUITests.LaunchGateUITests %s]' failed (3.000 seconds).\n" "${method}"
   printf '** TEST EXECUTE FAILED **\n'
@@ -992,8 +994,12 @@ EOF2
   _case "an upgrade that does not run the candidate fails" 1 'does not run the candidate'\''s executable'
 
   # (13) The upgraded candidate fails: product.
-  _run FAKE_XCB_UPGRADE_MODE=fail
-  _case "a candidate failing after the upgrade is a product failure" 1 'failed after the upgrade from v0.1.20'
+  _run FAKE_XCB_UPGRADE_MODE=fail FAKE_RESTORE=UNCHANGED
+  _case "a candidate failing after the upgrade is a product failure, its missed restore named" 1 \
+    'failed after the upgrade from v0.1.20' '^  \| LAUNCH-GATE-RESTORE UNCHANGED$'
+  # Only the four fixed words cross: anything else on that line could be the name.
+  _run FAKE_XCB_UPGRADE_MODE=fail FAKE_RESTORE='Quiet Wanderer'
+  _absent "a restore line that is not one fixed word is not kept" 'Quiet Wanderer'
 
   # (13b) Infrastructure, not the source's fault: the simulator refuses the
   #       source's install, or the keychain cannot be reset.
