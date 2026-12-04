@@ -692,7 +692,7 @@ display name and the photo, so an update whose code cannot open what the
 previous release stored — an MDK bump, a schema migration, a SQLCipher
 parameter — would pass them with an empty circle list. The core-level check
 is `haven-core/tests/upgrade_from_release_e2e.rs`, run by every job that runs
-haven-core's suite (`haven-core-suite`, `coverage`).
+haven-core's suite (`haven-core-suite`, `rust-coverage`).
 
 **What it proves.** Each directory under `haven-core/tests/fixtures/upgrade/`
 holds, from one release's own code: one member's stores exactly as that
