@@ -1400,7 +1400,7 @@ is an aggregate deadline between them, which is what the wrapper now is.
    `emulator-boot-timeout` on the Android side. (The Android snapshot steps
    are gone since 2026-11-28, with the AVD cache they filled: with
    `-no-snapshot-save` the cache held no snapshot, only a booted data
-   partition whose ~9 s restore bought back a ~8 s first boot, and it carried
+   partition whose 6-27 s restore bought back a ~8 s first boot, and it carried
    the end state of whichever main run saved it into every lane.)
 
 *Two lanes that HAD a wrapper had it wired so the inner bound could never fire.*
