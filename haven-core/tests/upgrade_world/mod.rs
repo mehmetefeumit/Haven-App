@@ -25,7 +25,7 @@ use std::sync::Mutex;
 use haven_core::circle::{CircleConfig, CircleManager, MemberKeyPackage};
 use haven_core::location::LocationMessage;
 use haven_core::nostr::mls::types::{GroupId, LocationMessageResult};
-use haven_core::relay::fanout::scripted::{not_resent, Answer, ScriptedFanout};
+use haven_core::relay::fanout::scripted::{not_resent, Answer, FixedClock, ScriptedFanout};
 use haven_core::relay::fanout::{
     DriveMode, EvolutionStatus, LocationPublish, LocationSeal, Publishing, UnrecordedAnswer,
     UnrecordedPublisher, WallClock,
@@ -196,14 +196,23 @@ pub async fn send_fix(circle: &CircleManager, group: &GroupId, fix: Fix) -> Even
     *event
 }
 
-/// Takes `event` in as the poll plane does, and returns what it yielded.
+/// Takes `event` in as the poll plane does, on a clock reading the instant it
+/// was made, and returns what it yielded.
+///
+/// A fixture's locations passed their NIP-40 `expiration` minutes after it was
+/// written; the drive's clock, not the wall clock, is the "now" an ingest is
+/// handed, so the fixture never ages for it.
 pub async fn receive(circle: &CircleManager, event: &Event) -> Vec<LocationMessageResult> {
     let (transport, outbox) = (accepting(), Outbox::default());
-    driver(&transport, &outbox, &DriveMode::FinishOnly)
-        .ingest_for_poll(circle, event)
-        .await
-        .expect("the event is taken in")
-        .replayed
+    let made = FixedClock(event.created_at.as_secs() * 1000);
+    Publishing {
+        clock: &made,
+        ..driver(&transport, &outbox, &DriveMode::FinishOnly)
+    }
+    .ingest_for_poll(circle, event)
+    .await
+    .expect("the event is taken in")
+    .replayed
 }
 
 /// Whether `results` carry a location `sender` sealed at `fix`, at `epoch`.

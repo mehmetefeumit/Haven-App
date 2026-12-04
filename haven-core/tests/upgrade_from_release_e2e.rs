@@ -13,6 +13,17 @@
 //! A store the update cannot open or reads as empty fails here, where the app
 //! would only show an empty circle list (`docs/LAUNCH_GATE.md`). The same
 //! checks run on a world this build makes, so the generator cannot rot.
+//!
+//! The transcript's locations passed their NIP-40 `expiration` minutes after
+//! the fixture was written. Expiration is no receive screen (Marmot
+//! `transports/nostr.md`; `cursor_poisoning_e2e` holds it), and each event is
+//! taken in with the drive's clock reading the instant it was made
+//! (`upgrade_world::receive`), so a check of the "now" an ingest is handed
+//! cannot age the fixture. One that read the wall clock itself, or MDK's own
+//! clock, which no host can set (`docs/MDK_UPSTREAM_TRACKER.md`
+//! T-CONVERGENCE-CLOCK), would fail this test at the first location. That
+//! is a receive change to fix where it was made: never regenerate a fixture
+//! with newer code, which tests that code against itself.
 
 mod upgrade_world;
 

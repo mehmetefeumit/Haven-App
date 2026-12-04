@@ -268,8 +268,10 @@ jobs:
   # instrumented copy of haven-core as a dependency), and rust-coverage already
   # takes 31-46 minutes of its 92. In parallel it adds no wall clock to the
   # Coverage stage. Its steps mirror rust-coverage's one for one; read the
-  # reasons there. One difference: HAVEN_TEST_WAIT_SCALE reaches haven-core's
-  # test helpers only, so this crate's own relay tests wait unscaled.
+  # reasons there. HAVEN_TEST_WAIT_SCALE is read here only by this crate's
+  # split_plane_invite_tests.rs; haven-core's readers (its `*_e2e` targets,
+  # and the unit tests of relay::manager and relay::recording_front) run in
+  # rust-coverage, not in this job.
   #
   # Its aggregate is NOT blended into haven-core's 80%: haven-core's number is
   # the gate the crate has always been held to, and blending would let one
@@ -279,10 +281,11 @@ jobs:
   rust-builder-coverage:
     name: Rust Coverage (rust_builder)
     runs-on: ubuntu-latest
-    # No CI run measured yet: locally (4 cores) the instrumented run took 18
-    # minutes cold and the suite alone 11; a 2-core runner is put at ~35, and
-    # this is twice that. Re-derive from the first ten green runs, as
-    # rust-coverage's cap was.
+    # Derived from local runs only, until CI has measured one: instrumented, on
+    # 4 cores (what ubuntu-latest gives this public repository), the cold
+    # build took ~15-20 minutes and the 239 tests 426-614 s, at most ~30
+    # minutes in all; this is over twice that. The first green CI runs
+    # replace it, as rust-coverage's cap was re-derived from its.
     timeout-minutes: 70
     defaults:
       run:

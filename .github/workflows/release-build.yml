@@ -96,6 +96,22 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v6
 
+      # The releases the two launch gates upgrade this tag from must each have
+      # an upgrade fixture in the tagged tree (docs/LAUNCH_GATE.md, "Upgrade
+      # from the previous release's state"). First, so a forgotten one is red
+      # in seconds, before anything is built or published; a manual dispatch
+      # has no tag and requires nothing.
+      - name: Require the previous release's upgrade fixture
+        if: github.ref_type == 'tag'
+        timeout-minutes: 5
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tags="$(bash tooling/e2e/ci/launch-gate-previous-apk.sh predecessors --previous-of "${GITHUB_REF_NAME}")"
+          # shellcheck disable=SC2086 # one tag per word
+          bash scripts/ci/check_upgrade_fixture_present.sh ${tags}
+
       - name: Require ci.yml's gate jobs to have passed on this commit
         env:
           GH_TOKEN: ${{ github.token }}

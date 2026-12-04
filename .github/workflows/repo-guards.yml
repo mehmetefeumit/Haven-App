@@ -465,7 +465,13 @@
 #     now prevents it: the GitHub Release, Zapstore and TestFlight wait for the
 #     launch gates, publish only the bytes the Android gate tested, the IPA
 #     load check runs before upload, and ci.yml and the verdict gate keep both
-#     gates (docs/LAUNCH_GATE.md).
+#     gates (docs/LAUNCH_GATE.md), and nothing is built for a tag before its
+#     predecessors' upgrade fixtures are found in the tree.
+#
+#   Upgrade fixture present           scripts/ci/check_upgrade_fixture_present.sh
+#     Only the self-test runs here; release-build.yml runs the check on the
+#     tag, for the releases the launch gates upgrade it from. A release whose
+#     predecessor's fixture was never committed cannot be tagged.
 #
 #   Network retry is classified       scripts/ci/retry_on_network_failure.sh
 #     The iOS builds on the release path (the launch gate's config pass and
@@ -1571,6 +1577,13 @@ jobs:
       - name: Release is launch-gated self-test
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         run: bash scripts/ci/check_release_launch_gated.sh --self-test
+
+      # release-build.yml runs it on the tag, against the tagged tree; here only
+      # its fixtures: a complete fixture passes, a missing directory or store
+      # fails, and a tag that is not vMAJOR.MINOR.PATCH is misuse.
+      - name: Upgrade fixture present self-test
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash scripts/ci/check_upgrade_fixture_present.sh --self-test
 
       # otool/nm text fixtures: an unresolvable dylib, a Rust framework missing
       # one bridge export, and a vacuous bundle each fail; the load check runs

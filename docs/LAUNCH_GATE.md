@@ -721,9 +721,14 @@ checks run on a world the current code builds, so the generator
 nothing of the Flutter layer, the platform keyring or secure storage, the
 tile cache (`tiles-v2.db`, a cache whose loss costs nothing) or the FFI's key
 minting runs. It does not prove that release N−1 accepts what N emits — only
-that N reads what N−1 left. A fixture's events never expire for the engine,
-but a check that read the wall clock against them would; the test reads the
-last-known store at the fixture's own instant.
+that N reads what N−1 left. A fixture's locations pass their NIP-40
+`expiration` minutes after it is written, and expiration is no receive screen;
+the test takes each event in with the drive's clock reading the instant it was
+made (`upgrade_world::receive`) and reads the last-known store at the
+fixture's own instant, so the calendar cannot age a fixture (it passes run
+three years ahead under `faketime`). A receive change that judged events by
+the wall clock or by MDK's own clock, which no host can set, would fail it at
+the first location: fix that change, never the fixture.
 
 **Which releases must survive.** Every release from v0.1.13 on keeps its
 stores under the MDK v0.10.4 names (`session-v2.sqlite`, `circles-v2.db`),
@@ -731,8 +736,27 @@ which the one-time storage reset (`haven-core/src/storage_reset.rs`,
 `hard_reset_first_open.rs`) never touches: an update from any of them must
 keep every circle. Only installs from before v0.1.13 are reset on purpose.
 
-**At each release**, add that release's fixture, made by its own code. No
-gate enforces this step; the test requires only the fixtures present.
+**At each release**, add that release's fixture, made by its own code, once
+it has shipped. The next tag enforces it: the step after the checkout in
+`release-build.yml`'s `gate` job, before anything is built or published, asks
+`tooling/e2e/ci/launch-gate-previous-apk.sh predecessors` for the release each
+launch gate upgrades the tag from — the newest published, non-prerelease
+`vMAJOR.MINOR.PATCH` below the tag by version, once with the Android yanks of
+`scripts/ci/launch_gate_yanked_releases.txt` and once with the iOS ones — and
+`scripts/ci/check_upgrade_fixture_present.sh` fails unless each has its
+directory with `README.md`, `world.json`, `transcript.json` and both sides'
+two stores. So a release yanked for `all` needs no fixture (the gates skip it
+and nobody runs it); one yanked for one platform still does, since the other
+platform's users run it, and the older release the first platform falls back
+to must have one too. The rule is the gates' own, so the step re-runs the same
+on a tag re-run (the tag's own release, draft or published, is never its
+predecessor); a pre-release tag compares by its version; a hotfix numbered
+below a newer release (v0.1.20 after v0.2.0) needs the fixture of the newest
+release below its own version; a manual dispatch has no tag and requires
+nothing. `check_release_launch_gated.sh` G9 holds the step and that no job runs
+before it. When it fails with `release vX.Y.Z has no upgrade fixture`, make
+that fixture as below, commit it, push it to main, and tag the new tip: the
+gate reads main's CI verdict for the exact tagged commit.
 
 ```bash
 git worktree add --detach ../prev-release/vX.Y.Z vX.Y.Z
