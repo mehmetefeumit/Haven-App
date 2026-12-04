@@ -76,8 +76,8 @@ ignore = [
   # flag, or a 5.x below 5.1 (which this id would also silence). Even when
   # compiled, x25519's x-only ladder is unaffected; ed25519 verification under
   # an attacker's key could at worst reject a valid signature.
-  # Lift when: MDK leaves the OpenMLS fork (MDK 0.16.0 moved to upstream
-  # OpenMLS, whose ed25519-dalek 3 / hpke-rs-rust-crypto 0.8 resolve 5.1.0;
-  # tracker T-OPENMLS-FORK). MUST RE-AUDIT before building any target on nightly.
+  # Lift when: MDK leaves the OpenMLS fork (MDK 0.16.0, per its CHANGELOG,
+  # moved to upstream OpenMLS, whose ed25519-dalek 3 / hpke-rs-rust-crypto 0.8
+  # resolve 5.1.0; tracker T-OPENMLS-FORK). MUST RE-AUDIT before building any target on nightly.
   "RUSTSEC-2026-0620",
 ]

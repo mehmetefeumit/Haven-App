@@ -23,6 +23,10 @@
 #       stable compiler unless RUSTC_BOOTSTRAP is set (src/backend/mod.rs,
 #       src/lib.rs, build.rs of 4.1.3). Cargokit builds the shipped library with
 #       `rustup run stable` unless cargokit.yaml names another toolchain.
+#       Comments are scanned too, so prose in those paths (repo-guards.yml's
+#       entry for this guard included) must not name a token. A toolchain
+#       reached through indirection (a matrix value, a repository variable)
+#       is not seen.
 #
 # When 4.x leaves every lockfile, check_audit_ignores_live.sh fails on the
 # stale ignore; this guard is deleted with it.
@@ -53,7 +57,7 @@ readonly SELF="${BASH_SOURCE[0]##*/}"
 
 # How many fixtures the self-test runs. Pinned, because a fixture that stops
 # running is the one way a deleted check reports success.
-readonly SELF_TEST_FIXTURES=16
+readonly SELF_TEST_FIXTURES=18
 
 log() {
   printf '\033[1;34m[check_dalek_avx512_unreachable]\033[0m %s\n' "$*"
@@ -221,6 +225,17 @@ version = "0.1.1"'
 
   t="${tmp}/env"; _tree "${t}"; printf 'HAVEN_COVERAGE_RUST_TOOLCHAIN=nightly-2026-11-01\n' >"${t}/scripts/toolchain.env"
   _case "T2: a toolchain env pinned to a nightly fails" 1 "${t}"
+
+  t="${tmp}/prose"; _tree "${t}"
+  printf '#   A guard                           scripts/ci/check_x.sh\n#     selection, no RUSTC_BOOTSTRAP in any build setting.\n' \
+    >"${t}/.github/repo-guards.yml"
+  _case "T2: a token in a workflow's header comment fails (prose is not exempt)" 1 "${t}"
+
+  # The scan reads this guard's own wiring, so its comment must not trip it.
+  t="${tmp}/real-wiring"; _tree "${t}"
+  cp "${REPO_ROOT}/.github/workflows/repo-guards.yml" "${t}/.github/repo-guards.yml" 2>/dev/null \
+    || printf 'RUSTC_BOOTSTRAP: missing\n' >"${t}/.github/repo-guards.yml"
+  _case "the real repo-guards.yml, verbatim, passes" 0 "${t}"
 
   t="${tmp}/no-path"; _tree "${t}"; rm -r "${t}/haven/android"
   _case "a missing scanned path is a misconfiguration" 2 "${t}"
