@@ -61,6 +61,23 @@
 /// `location_access_provider_test.dart`'s "clears even when the position
 /// stream NEVER revives".
 ///
+/// ## A stream that dies while access is fine is re-armed, a bounded few times
+///
+/// The recovery edge above needs a blocked verdict to recover FROM. An Android
+/// stream can die without one: Play services reaps the process serving the
+/// `fused` provider on its own schedule (failure mode 19 in
+/// `docs/E2E_TROUBLESHOOTING.md`), geolocator reports that as a
+/// `LocationServiceDisabledException`, and every probe afterwards reads
+/// `available` — so nothing re-listened, and the map's own dot and the
+/// motion-triggered publish stayed dead until the next resume (CI job
+/// 141190017299). So a stream fault re-subscribes the stream
+/// [kStreamErrorRearmDelay] later if the verdict is still `available` then, at
+/// most [_kStreamRearmsWithoutFix] times before a fix proves a subscription
+/// works. A verdict that names a cause is never re-armed past — a revoked
+/// permission or a disabled provider stays blocked — and on iOS nothing is
+/// re-armed at all, because a CoreLocation error leaves the session running
+/// (`HavenLocationStreamHandler.didFailWithError`).
+///
 /// ## Fail-quiet, never fail-loud
 ///
 /// Every probe failure degrades to a state that shows the user LESS, never a
@@ -83,6 +100,8 @@ import 'package:haven/src/constants/location.dart';
 import 'package:haven/src/providers/location_provider.dart';
 import 'package:haven/src/providers/map_controller_provider.dart';
 import 'package:haven/src/providers/service_providers.dart';
+import 'package:haven/src/services/background_location_task.dart'
+    show kStreamErrorRearmDelay;
 import 'package:haven/src/services/location_service.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -156,6 +175,15 @@ const Duration kLocationAccessContradictedRetryDelay = Duration(seconds: 1);
 /// event, no settings change) pays five cheap local reads and stops.
 const int _kContradictedProbeAttempts = 5;
 
+/// How many times a faulted position stream is re-subscribed before a fix
+/// proves one of those subscriptions works.
+///
+/// More than the foreground service's one: that service's watchdog re-registers
+/// after a second failure, while the map has nothing behind this but the next
+/// resume. A re-listen the platform refuses errors before it requests any
+/// update, so a spent attempt costs no GNSS.
+const int _kStreamRearmsWithoutFix = 3;
+
 /// The probe cadence actually used, so tests can compress it.
 ///
 /// A seam, not a setting: production reads
@@ -175,6 +203,12 @@ final locationAccessProbeIntervalProvider = Provider<Duration>((ref) {
 /// pinning it needs a delay the test controls.
 final locationAccessContradictedRetryProvider = Provider<Duration>((ref) {
   return kLocationAccessContradictedRetryDelay;
+});
+
+/// How long after a stream fault the stream is re-subscribed — see the library
+/// doc. The same kind of seam as [locationAccessProbeIntervalProvider].
+final locationStreamRearmDelayProvider = Provider<Duration>((ref) {
+  return kStreamErrorRearmDelay;
 });
 
 /// Live location-access state, driven by the position stream plus a platform
@@ -251,6 +285,14 @@ class LocationAccessNotifier extends Notifier<LocationAccessStatus> {
   /// event settles back onto the normal cadence instead of probing forever.
   int _contradictedProbesLeft = 0;
 
+  /// The pending re-subscribe of a faulted stream, or null.
+  Timer? _streamRearm;
+
+  /// Re-subscribes left before a fix must prove one works. Restored by a
+  /// delivered fix and nothing else, so a stream that errors on every listen
+  /// cannot become a re-listen loop.
+  int _streamRearmsLeft = _kStreamRearmsWithoutFix;
+
   @override
   LocationAccessStatus build() {
     ref
@@ -258,6 +300,8 @@ class LocationAccessNotifier extends Notifier<LocationAccessStatus> {
         _disposed = true;
         _watchdog?.cancel();
         _watchdog = null;
+        _streamRearm?.cancel();
+        _streamRearm = null;
       })
       // NOT `whenData`. Handling only `AsyncData` is precisely the defect: an
       // `AsyncError` and a stream that stops both mean location access may be
@@ -274,6 +318,15 @@ class LocationAccessNotifier extends Notifier<LocationAccessStatus> {
     AsyncValue<Position>? previous,
     AsyncValue<Position> next,
   ) {
+    if (next.isLoading) {
+      // A (re)subscribe is in flight. Arm the watchdog so a stream that never
+      // delivers a first fix is still noticed, but do not disturb the current
+      // verdict. Riverpod carries the previous value or error into this state,
+      // so an invalidated faulted stream arrives as an `AsyncError` — the old
+      // fault, not a new one, and it must not spend another re-arm.
+      _armWatchdog();
+      return;
+    }
     if (next is AsyncError<Position>) {
       // Type only — a raw stream error must never reach the UI (Security
       // Rule 8) and must not be trusted to name the cause either; the probe
@@ -286,6 +339,7 @@ class LocationAccessNotifier extends Notifier<LocationAccessStatus> {
       // promptly rather than sleeping the full probe interval on it.
       _contradictedProbesLeft = _kContradictedProbeAttempts;
       unawaited(refresh());
+      _scheduleStreamRearm();
       return;
     }
     if (next is AsyncData<Position>) {
@@ -295,18 +349,50 @@ class LocationAccessNotifier extends Notifier<LocationAccessStatus> {
       // A delivered fix settles the contradiction in the probe's favour: the
       // stream is demonstrably alive, so stop paying for fast rechecks.
       _contradictedProbesLeft = 0;
+      // ...and nothing is owed a re-subscribe, while the next fault earns the
+      // whole allowance back.
+      _streamRearm?.cancel();
+      _streamRearm = null;
+      _streamRearmsLeft = _kStreamRearmsWithoutFix;
       _lastFixAt = clock.now();
       // Touch the timestamp, do not re-create the timer: an armed watchdog
       // already re-arms itself for the remainder when it fires (see
       // [_armWatchdog]), and Android delivers a fix every second.
       if (!(_watchdog?.isActive ?? false)) _armWatchdog();
       _apply(LocationAccessStatus.available, restartStream: false);
+    }
+  }
+
+  /// Re-subscribes the position stream [locationStreamRearmDelayProvider]
+  /// after a fault, unless a fix, a pause or a blocked verdict gets there
+  /// first. See the library doc.
+  ///
+  /// Android only: every geolocator stream error there is terminal (the native
+  /// client either never requested updates or has removed them), while a
+  /// CoreLocation error leaves the iOS session running.
+  void _scheduleStreamRearm() {
+    if (_suspended || _streamRearmsLeft == 0 || ref.read(isIOSProvider)) {
       return;
     }
-    // AsyncLoading: a (re)subscribe is in flight. Arm the watchdog so a stream
-    // that never delivers a first fix is still noticed, but do not disturb the
-    // current verdict.
-    _armWatchdog();
+    _streamRearm?.cancel();
+    _streamRearm = Timer(
+      ref.read(locationStreamRearmDelayProvider),
+      _rearmStream,
+    );
+  }
+
+  void _rearmStream() {
+    _streamRearm = null;
+    // Blocked: the probe named a cause, the recovery edge re-subscribes once
+    // it is fixed, and a re-listen before then can only fail. (A pause and the
+    // disposal cancel this timer.)
+    if (state.isBlocked) return;
+    _streamRearmsLeft--;
+    // Fixed words and the allowance only (Security Rule 15).
+    debugPrint(
+      '[LocationAccess] position stream re-armed ($_streamRearmsLeft left)',
+    );
+    ref.invalidate(locationStreamProvider);
   }
 
   /// Stops the silence watchdog until something re-arms it.
@@ -323,6 +409,10 @@ class LocationAccessNotifier extends Notifier<LocationAccessStatus> {
   ///   * on Android the probe would otherwise keep firing platform calls every
   ///     [kLocationAccessProbeInterval] for as long as the app is backgrounded.
   ///
+  /// A pending stream re-arm is dropped too: its re-subscribe is that same
+  /// invalidate, and the resume handler's `resumeStream()` replaces a faulted
+  /// subscription itself.
+  ///
   /// `_onResumed` calls [resume] and then [refresh], so the banner is
   /// re-decided from a fresh platform read on the way back in — more accurate
   /// than whatever a background tick would have left behind.
@@ -330,6 +420,8 @@ class LocationAccessNotifier extends Notifier<LocationAccessStatus> {
     _suspended = true;
     _watchdog?.cancel();
     _watchdog = null;
+    _streamRearm?.cancel();
+    _streamRearm = null;
   }
 
   /// Lets the watchdog be armed again. The mirror of [suspend].

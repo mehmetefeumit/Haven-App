@@ -34,6 +34,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:haven/src/constants/location.dart';
 import 'package:haven/src/providers/background_location_provider.dart';
 import 'package:haven/src/providers/location_access_provider.dart';
+import 'package:haven/src/providers/location_provider.dart';
 import 'package:haven/src/providers/map_controller_provider.dart';
 import 'package:haven/src/providers/service_providers.dart';
 import 'package:haven/src/services/background_location_manager.dart';
@@ -235,6 +236,10 @@ void main() {
   /// detection to the stream-error path rather than to a timer that would have
   /// found it anyway.
   ///
+  /// [streamRearmDelay] compresses the re-subscribe after a stream fault;
+  /// left null it is the production value, which no test window reaches, so
+  /// only the tests that are about the re-arm ever see one.
+  ///
   /// [extraOverrides] is for the one thing the fake platform cannot express:
   /// a provider read that THROWS. Every platform call the notifier makes is
   /// inside a `try`, so the fake can never reach the code paths that break
@@ -243,6 +248,7 @@ void main() {
     bool disclosureAccepted = true,
     Duration probeInterval = _probeInterval,
     Duration contradictedRetry = _probeInterval,
+    Duration? streamRearmDelay,
     List<Override> extraOverrides = const [],
   }) {
     SharedPreferences.setMockInitialValues(<String, Object>{
@@ -258,6 +264,8 @@ void main() {
         locationAccessProbeIntervalProvider.overrideWithValue(probeInterval),
         locationAccessContradictedRetryProvider
             .overrideWithValue(contradictedRetry),
+        if (streamRearmDelay != null)
+          locationStreamRearmDelayProvider.overrideWithValue(streamRearmDelay),
         ...extraOverrides,
       ],
     );
@@ -703,6 +711,217 @@ void main() {
         reason: 'The stream is demonstrably alive — it just delivered. '
             'Re-creating it would be a pointless GPS session churn.',
       );
+    });
+  });
+
+  // -------------------------------------------------------------------------
+  // A stream that dies while access reads available
+  // -------------------------------------------------------------------------
+
+  group('stream re-arm', () {
+    /// Long enough for the fault's own probe and every fast recheck behind it
+    /// (10 ms apart here) to have answered first, as they do in production
+    /// (1 s apart against 5 s).
+    const rearmDelay = Duration(milliseconds: 80);
+
+    /// A fault the platform reports while its probe keeps reading access as
+    /// fine — the Play-services reap of CI job 141190017299.
+    void fault() => service.controller.addError(
+      StateError('LocationServiceDisabledException'),
+      StackTrace.empty,
+    );
+
+    /// Past [rearmDelay] by a margin, so a re-arm that was going to happen has.
+    void pastRearm(FakeAsync async) => async.elapse(rearmDelay * 3);
+
+    _timedTest(
+        'a fault while access reads available re-subscribes once, and the new '
+        'stream delivers', (async) {
+      // THE GAP. Every probe after the reap reads `available`, so the
+      // blocked → available edge — until now the only re-subscribe — never
+      // came, and the map's own stream stayed dead until the next resume. The
+      // watchdog is off, so nothing but the re-arm can re-subscribe here.
+      final container = harness(
+        probeInterval: _watchdogDisabled,
+        streamRearmDelay: rearmDelay,
+      );
+      establishAccess(container, async);
+      final dead = service.controller;
+      final subscriptionsBefore = service.streamSubscriptions;
+
+      fault();
+      async.elapse(rearmDelay ~/ 2);
+      expect(
+        service.streamSubscriptions,
+        subscriptionsBefore,
+        reason: 'not at the fault instant: the provider the reap took down is '
+            'still reconnecting then',
+      );
+
+      async.elapse(rearmDelay);
+      expect(container.read(locationAccessProvider),
+          LocationAccessStatus.available);
+      expect(service.streamSubscriptions, subscriptionsBefore + 1);
+      expect(identical(service.controller, dead), isFalse);
+      expect(dead.hasListener, isFalse, reason: 'the dead one is released');
+
+      // The re-subscribe hands Riverpod's carried-over error to every
+      // listener; read as a new fault, it would re-arm again on its own.
+      pastRearm(async);
+      expect(service.streamSubscriptions, subscriptionsBefore + 1);
+
+      final fix = Position(
+        latitude: 12.25,
+        longitude: 3.5,
+        timestamp: DateTime.now(),
+      );
+      service.controller.add(fix);
+      async.flushMicrotasks();
+      expect(
+        container.read(locationStreamProvider).valueOrNull?.latitude,
+        fix.latitude,
+        reason: 'the map must be fed again, not merely re-subscribed',
+      );
+    });
+
+    _timedTest(
+        'a stream that faults on every listen is re-armed at most three times '
+        'until a fix', (async) {
+      final container = harness(
+        probeInterval: _watchdogDisabled,
+        streamRearmDelay: rearmDelay,
+      );
+      establishAccess(container, async);
+      final subscriptionsBefore = service.streamSubscriptions;
+
+      for (var i = 0; i < 6; i++) {
+        fault();
+        pastRearm(async);
+      }
+      expect(
+        service.streamSubscriptions,
+        subscriptionsBefore + 3,
+        reason: 'one re-listen per fault would be a re-listen loop for as long '
+            'as the platform keeps refusing',
+      );
+      // A fix proves the current subscription works and earns it all back.
+      service.controller.add(_position());
+      async.flushMicrotasks();
+      fault();
+      pastRearm(async);
+      expect(service.streamSubscriptions, subscriptionsBefore + 4);
+      expect(container.read(locationAccessProvider),
+          LocationAccessStatus.available);
+    });
+
+    _timedTest('a revocation stays blocked and re-subscribes nothing',
+        (async) {
+      final container = harness(
+        probeInterval: _watchdogDisabled,
+        streamRearmDelay: rearmDelay,
+      );
+      establishAccess(container, async);
+      final subscriptionsBefore = service.streamSubscriptions;
+
+      service.permission = LocationPermissionStatus.denied;
+      fault();
+      pastRearm(async);
+      pastRearm(async);
+
+      expect(
+        container.read(locationAccessProvider),
+        LocationAccessStatus.permissionDenied,
+        reason: 'a re-subscribe must never stand in for the verdict',
+      );
+      expect(service.streamSubscriptions, subscriptionsBefore);
+    });
+
+    _timedTest(
+        'a provider switched off is not re-armed past, even when the first '
+        'probe raced the settings write', (async) {
+      // The fault's own probe reads the pre-toggle `available` (CI run
+      // 30977235075); the fast recheck reads the truth before the re-arm is
+      // due, and a blocked verdict is never re-listened past.
+      final container = harness(
+        probeInterval: _watchdogDisabled,
+        streamRearmDelay: rearmDelay,
+      );
+      establishAccess(container, async);
+      final subscriptionsBefore = service.streamSubscriptions;
+
+      service.flipServiceEnabledAfterChecks = service.serviceChecks + 1;
+      fault();
+      pastRearm(async);
+
+      expect(container.read(locationAccessProvider),
+          LocationAccessStatus.serviceDisabled);
+      expect(service.streamSubscriptions, subscriptionsBefore);
+    });
+
+    _timedTest('nothing re-subscribes while paused', (async) {
+      final container = harness(
+        probeInterval: _watchdogDisabled,
+        streamRearmDelay: rearmDelay,
+      );
+      establishAccess(container, async);
+      final notifier = container.read(locationAccessProvider.notifier);
+      final subscriptionsBefore = service.streamSubscriptions;
+      final cancellationsBefore = service.streamCancellations;
+
+      // A re-arm pending at the pause, and a fault that lands after it.
+      fault();
+      async.flushMicrotasks();
+      notifier.suspend();
+      fault();
+      pastRearm(async);
+      pastRearm(async);
+
+      expect(service.streamSubscriptions, subscriptionsBefore);
+      expect(
+        service.streamCancellations,
+        cancellationsBefore,
+        reason: 'the resume handler replaces a faulted subscription; a '
+            're-subscribe from the background would only cancel it',
+      );
+    });
+
+    _timedTest('a stream that delivers again before the delay is left alone',
+        (async) {
+      final container = harness(
+        probeInterval: _watchdogDisabled,
+        streamRearmDelay: rearmDelay,
+      );
+      establishAccess(container, async);
+      final subscriptionsBefore = service.streamSubscriptions;
+
+      fault();
+      async.flushMicrotasks();
+      service.controller.add(_position());
+      pastRearm(async);
+
+      expect(
+        service.streamSubscriptions,
+        subscriptionsBefore,
+        reason: 'it just proved itself alive; re-creating it is GPS churn',
+      );
+    });
+
+    _timedTest('iOS re-subscribes nothing: a CoreLocation error leaves the '
+        'session running', (async) {
+      final container = harness(
+        probeInterval: _watchdogDisabled,
+        streamRearmDelay: rearmDelay,
+        extraOverrides: [isIOSProvider.overrideWithValue(true)],
+      );
+      establishAccess(container, async);
+      final subscriptionsBefore = service.streamSubscriptions;
+
+      fault();
+      pastRearm(async);
+
+      expect(service.streamSubscriptions, subscriptionsBefore);
+      expect(container.read(locationAccessProvider),
+          LocationAccessStatus.available);
     });
   });
 
