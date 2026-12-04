@@ -42,6 +42,8 @@ import 'package:haven/src/services/location_service.dart';
 import 'package:latlong2/latlong.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../helpers/log_capture.dart';
+
 // ---------------------------------------------------------------------------
 // Fakes
 // ---------------------------------------------------------------------------
@@ -904,6 +906,33 @@ void main() {
         subscriptionsBefore,
         reason: 'it just proved itself alive; re-creating it is GPS churn',
       );
+    });
+
+    _timedTest('the re-arm logs fixed words, never the fault or a coordinate',
+        (async) {
+      final logs = LogCapture.install();
+      harness(probeInterval: _watchdogDisabled, streamRearmDelay: rearmDelay);
+      const plantedHost = 'relay.planted-host.example';
+      service.controller.add(
+        Position(
+          latitude: 47.6062,
+          longitude: -122.3321,
+          timestamp: DateTime.now(),
+        ),
+      );
+      _settle(async);
+
+      service.controller.addError(
+        StateError('wss://$plantedHost failed at 47.6062,-122.3321'),
+        StackTrace.empty,
+      );
+      pastRearm(async);
+
+      logs
+        ..assertContains('[LocationAccess] position stream re-armed (2 left)')
+        ..assertNoNeedles(
+          ['wss://$plantedHost', plantedHost, '47.6062', '-122.3321'],
+        );
     });
 
     _timedTest('iOS re-subscribes nothing: a CoreLocation error leaves the '
