@@ -457,6 +457,36 @@ void main() {
         ]);
       });
 
+      test('a dropped lookup relay keeps its socket, the republish of both '
+          'lists being sent there too, even when the lists cannot be read '
+          'again', () async {
+        final lookup = discoveryRelays.first;
+        await prefs.addRelay(category, lookup);
+        expect(await notifier().removeRelay(lookup), isTrue);
+        await droppedRelaysRetired();
+        expect(
+          relays.publishEventRelayCalls,
+          [
+            [lookup],
+          ],
+          reason: 'premise: the lookup relay is sent the deletion',
+        );
+        expect(disconnects(), isEmpty);
+
+        await prefs.addRelay(category, lookup);
+        relays.publishEventGate = Completer<void>();
+        await notifier().wipeAndReset();
+        prefs.listThrowsFor.add(other);
+        relays.publishEventGate!.complete();
+        await droppedRelaysRetired();
+
+        expect(
+          disconnects(),
+          ['disconnectRelay:$dropA', 'disconnectRelay:$dropB'],
+          reason: 'a relay on no list and no lookup relay is still let go',
+        );
+      });
+
       test(
         'a reset that drops nothing sends and disconnects nothing',
         () async {

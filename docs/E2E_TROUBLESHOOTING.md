@@ -2093,10 +2093,12 @@ kind for `refuse`, `drop` and `stall`.
 Every relay dropped from the inbox list, by the removal (D) or the restore
 (E), is sent one NIP-09 kind 5 naming the last inbox list Haven published and
 its coordinate. The deletion is built before the smaller list is republished,
-so it names the old list; it is delivered without holding the edit, which
-republishes at once, and the relay is disconnected once that delivery settles
-unless either list then holds it (every relay D and E drop stays on the
-KeyPackage list, so none is). Each step's wire evidence includes the end of
+so it names the old list, and its build floors the new list's date after its
+own, so a relay holding both keeps the new list; it is delivered without
+holding the edit, which republishes at once, and the relay is disconnected
+once that delivery settles unless either list then holds it or it is a lookup
+relay (every relay D and E drop stays on the KeyPackage list, so none is, and
+none is a lookup relay). Each step's wire evidence includes the end of
 that delivery (`droppedRelaysRetired`), so the counts below are final when
 read. `green` (D) keeps exactly one deletion and serves no inbox list, and
 is offered it one to three times (once, unless its `OK` outruns the pool's

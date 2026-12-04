@@ -127,8 +127,10 @@ abstract interface class RelayCategoryNotifier {
 /// relays' disconnect to [_deliverScrubThenDisconnect] without waiting.
 ///
 /// Only the build is awaited, and the caller republishes the new list after
-/// it: the deletion is signed and dated before the new list exists, so it
-/// names only the stale event. Its delivery runs up to the publish ladder's
+/// it: the deletion names the stale event and covers every list of its kind
+/// dated at or before it, and its build records its date as the floor the new
+/// list is dated after, so a relay holding both keeps the new list. Its
+/// delivery runs up to the publish ladder's
 /// ~49 s against an unreachable relay — the usual reason to drop one — and
 /// waiting for it would hold the edit's confirmation and keep the kept
 /// relays serving the old list, naming the dropped relay, all that time.
@@ -190,18 +192,20 @@ final Set<Future<void>> _retirementsInFlight = {};
 Future<void> droppedRelaysRetired() => Future.wait(_retirementsInFlight);
 
 /// Publishes [deletion] to [targets], then disconnects each of [dropped] that
-/// is on neither published list by then. Never throws.
+/// is on neither published list by then and is no lookup relay. Never throws.
 ///
 /// Detached from the edit, so it is handed what it needs and never a `Ref`:
 /// the notifier that started it may be disposed before it ends.
 ///
 /// The disconnect waits for the publish to settle, so the deletion can still
 /// be delivered. A relay the user put back on either list meanwhile keeps its
-/// socket, and so does one dropped from one list but still on the other: the
-/// pool would redial it on that list's next use (`register_publish_relays`),
-/// and a late teardown can cut a send or a read in flight to it. When the
-/// lists cannot be read, every dropped relay is disconnected, as before the
-/// re-check; a relay re-added meanwhile is then redialed on next use.
+/// socket, and so does one dropped from one list but still on the other, or
+/// one that is a lookup relay, which the republish of both lists is also sent
+/// to: the pool would redial it on that list's next use or the next lookup
+/// (`register_publish_relays`), and a late teardown can cut a send or a read
+/// in flight to it. When the lists cannot be read, every dropped relay but a
+/// lookup relay is disconnected, as before the re-check; a relay re-added
+/// meanwhile is then redialed on next use.
 Future<void> _deliverScrubThenDisconnect(
   RelayService relayService,
   RelayPreferencesService? service,
@@ -216,20 +220,21 @@ Future<void> _deliverScrubThenDisconnect(
       debugPrint('Relay removal scrub failed (best-effort): ${e.runtimeType}');
     }
   }
-  final listed = <String>{};
+  final kept = <String>{};
   try {
     for (final category in publishableRelayCategories) {
       for (final url in await service?.listRelays(category) ?? <String>[]) {
-        listed.add(normalizeRelayUrlForComparison(url));
+        kept.add(normalizeRelayUrlForComparison(url));
       }
     }
   } on Object catch (_) {
     // The production service logs its own failure, by type.
-    listed.clear();
+    kept.clear();
   }
+  kept.addAll(discoveryRelays.map(normalizeRelayUrlForComparison));
   for (final url in dropped) {
     // Never rethrows, by its contract.
-    if (!listed.contains(normalizeRelayUrlForComparison(url))) {
+    if (!kept.contains(normalizeRelayUrlForComparison(url))) {
       await relayService.disconnectRelay(url);
     }
   }

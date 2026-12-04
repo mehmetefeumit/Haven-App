@@ -4862,6 +4862,19 @@ impl CircleManagerFfi {
         .map_err(|e| format!("Failed to build deletion: {e}"))?;
         let deletion_json = serde_json::to_string(&deletion)
             .map_err(|e| format!("Failed to serialize deletion: {e}"))?;
+        // Its coordinate covers every list of the kind not dated after it, on
+        // any relay it reaches — a lookup relay that is also sent the corrected
+        // list, or a kept one it is rebroadcast to. Floored here, before it can
+        // leave, the corrected list is dated after it.
+        let floor = i64::try_from(deletion.created_at.as_secs())
+            .map_err(|_| "Failed to build deletion".to_string())?;
+        let inner = self.inner.clone();
+        run_blocking(move || {
+            inner
+                .record_published_event(kind_u16, "", &record.event_id, &pubkey, floor)
+                .map_err(|e| e.to_string())
+        })
+        .await?;
 
         Ok(BuiltUnpublishFfi {
             replacement_event_json: None,
@@ -21126,6 +21139,136 @@ mod maintenance_real_ffi_tests {
                 .is_empty(),
             "the kept relay is sent no deletion"
         );
+    }
+
+    /// "The list Haven republishes after a removal outlives the removal's
+    /// deletion": the deletion's coordinate covers every list of its kind not
+    /// dated after it, so the corrected list is. Shown, for each list kind, at
+    /// the two relays that hold both: the dropped relay when it is also a
+    /// lookup relay (as every seeded relay is in production), taking the
+    /// deletion after the corrected list as a detached delivery may, and a
+    /// kept relay a third party rebroadcasts the deletion to. The clock is
+    /// frozen through the scrubs and the republish, the one second the
+    /// production sequence lands in within milliseconds.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_corrected_list_outlives_the_removals_deletion_wherever_both_land_via_real_ffi() {
+        use nostr::JsonUtil as _;
+
+        let _keyring_guard = super::SHARED_KEYRING_TEST_LOCK.lock().await;
+        install_test_seams();
+        let kept_relay = MockRelay::run().await.expect("start the kept relay");
+        let kept = kept_relay.url().await.to_string();
+        let lookups = haven_core::relay::discovery_relays();
+        assert_eq!(lookups.len(), 1, "premise: this binary's one lookup relay");
+        let dropped = lookups[0].clone();
+        let keys = Keys::generate();
+        let author = keys.public_key();
+        let secret = secret_bytes(&keys);
+        let dir = DataDir::new("removal_floor");
+        let circle =
+            CircleManagerFfi::new(dir.as_str(), secret.clone()).expect("CircleManagerFfi::new");
+        let relay_mgr = RelayManagerFfi::new_instance()
+            .await
+            .expect("RelayManagerFfi::new_instance");
+        let lists = [
+            (RelayTypeFfi::Inbox, Kind::InboxRelays),
+            (RelayTypeFfi::Nip65, Kind::RelayList),
+        ];
+        let names = |list: &nostr::Event, url: &str| {
+            list.tags
+                .iter()
+                .any(|tag| tag.as_slice().get(1).map(String::as_str) == Some(url))
+        };
+
+        for (relay_type, _) in lists {
+            for url in [&kept, &dropped] {
+                circle
+                    .add_user_relay(url.clone(), relay_type)
+                    .await
+                    .expect("register an own relay");
+            }
+        }
+        relay_mgr
+            .maintain_relay_list(&circle, secret.clone(), false)
+            .await
+            .expect("the first lists");
+        let mut first = Vec::new();
+        for (_, kind) in lists {
+            let list = fetch_by_kind(author, kind, &dropped).await;
+            assert!(
+                list.len() == 1 && names(&list[0], &dropped),
+                "{kind}: premise, the lookup relay holds a list naming it"
+            );
+            first.push(list[0].clone());
+        }
+
+        // Ahead of every first list, so each is behind the frozen clock; the
+        // in-process relays bound no `created_at`.
+        let now = i64::try_from(nostr::Timestamp::now().as_secs()).expect("a clock") + 60;
+        let at = u64::try_from(now).expect("a clock");
+        let deletions = haven_core::relay::at_relay_list_clock_for_test(now, async {
+            let mut deletions = Vec::new();
+            for ((relay_type, kind), first) in lists.into_iter().zip(&first) {
+                assert!(first.created_at.as_secs() < at, "{kind}: premise");
+                assert!(circle
+                    .remove_user_relay(dropped.clone(), relay_type)
+                    .await
+                    .expect("the user removes the relay"));
+                let scrub = circle
+                    .build_relay_removal_scrub(secret.clone(), relay_type, vec![dropped.clone()])
+                    .await
+                    .expect("build the scrub");
+                assert!(scrub.targets == [dropped.clone()], "{kind}: premise");
+                let deletion = nostr::Event::from_json(
+                    scrub.deletion_event_json.as_deref().expect("a deletion"),
+                )
+                .expect("the deletion parses");
+                assert!(
+                    deletion.created_at.as_secs() == at,
+                    "{kind}: premise, the deletion is dated by the frozen clock"
+                );
+                deletions.push((deletion, scrub.targets));
+            }
+            relay_mgr
+                .maintain_relay_list(&circle, secret.clone(), false)
+                .await
+                .expect("the corrected lists");
+            deletions
+        })
+        .await;
+
+        for ((_, kind), (deletion, targets)) in lists.into_iter().zip(deletions) {
+            let corrected = fetch_by_kind(author, kind, &kept).await;
+            assert!(
+                corrected.len() == 1 && !names(&corrected[0], &dropped),
+                "{kind}: premise, the kept relay holds the corrected list"
+            );
+            let corrected = corrected[0].clone();
+            assert!(
+                corrected.created_at > deletion.created_at,
+                "{kind}: the corrected list is dated after the deletion ({} <= {})",
+                corrected.created_at.as_secs(),
+                deletion.created_at.as_secs(),
+            );
+            relay_mgr
+                .publish_event(deletion.as_json(), targets)
+                .await
+                .expect("the dropped lookup relay takes the deletion");
+            relay_mgr
+                .publish_event(deletion.as_json(), vec![kept.clone()])
+                .await
+                .expect("the kept relay takes the rebroadcast deletion");
+            for (relay, which) in [(&dropped, "dropped lookup"), (&kept, "kept")] {
+                assert!(
+                    fetch_by_kind(author, kind, relay)
+                        .await
+                        .iter()
+                        .map(|list| list.id)
+                        .eq([corrected.id]),
+                    "{kind}: the {which} relay serves the corrected list, and nothing else"
+                );
+            }
+        }
     }
 
     // ------------------------------------------------------------------------
