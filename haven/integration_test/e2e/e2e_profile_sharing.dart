@@ -1201,49 +1201,7 @@ void main() {
       ProviderContainer? app;
 
       try {
-        // -------------------------------------------------------------------
-        // Pump HavenApp (Alice) → MapShell, with the maintenance scheduler
-        // and the app's own profile-sync passes no-op'd and the geolocator
-        // replaced by a deterministic fake.
-        // -------------------------------------------------------------------
-        final prefs = await SharedPreferences.getInstance();
-        final flags = OnboardingFlags(
-          introSeen: prefs.getBool(kOnboardingIntroSeenKey) ?? false,
-          completed: prefs.getBool(kOnboardingCompletedKey) ?? false,
-        );
-
-        expectAppResumed();
-        await tester.pumpWidget(
-          ProviderScope(
-            overrides: [
-              maintenanceSchedulerProvider.overrideWith(
-                _InertMaintenanceScheduler.new,
-              ),
-              ownProfileSyncProvider.overrideWith(_ScenarioOwnsProfileSync.new),
-              onboardingControllerProvider.overrideWith(
-                (ref) => OnboardingController(flags),
-              ),
-              locationServiceProvider.overrideWithValue(
-                FakeLocationService(
-                  latitude: aliceFakeLatitude,
-                  longitude: aliceFakeLongitude,
-                ),
-              ),
-            ],
-            child: const HavenApp(),
-          ),
-        );
-        await pumpUntilFound(
-          tester,
-          find.byType(MapShell),
-          timeout: const Duration(seconds: 60),
-          description: 'MapShell after pumpWidget',
-        );
-
-        final container = ProviderScope.containerOf(
-          tester.element(find.byType(MapShell)),
-          listen: false,
-        );
+        final container = await _pumpApp(tester);
         app = container;
         final circleService =
             container.read(circleServiceProvider) as NostrCircleService;

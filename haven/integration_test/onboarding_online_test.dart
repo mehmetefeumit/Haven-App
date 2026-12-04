@@ -317,8 +317,9 @@ void main() {
         // ---------------------------------------------------------------
         // 1. Onboarding, through the UI.
         // ---------------------------------------------------------------
+        final firstFlags = await launchFlags();
         expectAppResumed();
-        await tester.pumpWidget(app(await launchFlags()));
+        await tester.pumpWidget(app(firstFlags));
         appRunning = true;
         await pumpUntilFound(
           tester,
