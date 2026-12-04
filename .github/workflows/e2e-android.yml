@@ -136,12 +136,6 @@ jobs:
       # check_logscan_wired_everywhere.sh (h) asks every proxy-starting job to
       # say so, rather than leave it to an inference a reader cannot see.
       HAVEN_LOGSCAN_PROFILE: proxy
-      # The egress guard (setup-network-guard.sh, backlog C7) REJECTs every
-      # flow the emulator's UID opens that egress-allowlist.txt does not name,
-      # and the report fails on one outside its classes. The poll variant
-      # enforces on the evidence of ten green nightlies of itself; the
-      # live-sync variant observes until its own runs meet the same bar.
-      HAVEN_EGRESS_MODE: ${{ inputs.live_sync && 'observe' || 'enforce' }}
 
     steps:
       - name: Checkout
@@ -458,8 +452,7 @@ jobs:
           # or the drive) into a CLEAN step failure whose `if: failure()`
           # diagnostic + artifact steps actually run.
           #
-          # The network-egress guard (reject outbound TCP 80/443; on the
-          # poll variant every unlisted flow of the emulator's UID) runs
+          # The network-egress guard (reject outbound TCP 80/443) runs
           # FIRST, INSIDE this script — i.e. AFTER the action has
           # downloaded the emulator SDK and booted the AVD — so it guards
           # only the flutter-drive test run and NEVER blocks the
@@ -733,7 +726,7 @@ jobs:
           # C8 — relay-plane placement: every client->relay EVENT, REQ and
           # NEG-OPEN on a listen whose roles admit it (check-wire-planes.sh, a
           # wrapper over the haven-wire-planes binary start-wire-proxy.sh built
-          # beside the recorder). OUTSIDE the live_sync gate below on purpose:
+          # beside the recorder). ABOVE the live_sync branch below on purpose:
           # it needs no two-circle scenario — the family circle's kind-445s,
           # the Welcomes, the KeyPackages and the invite lookups run on both
           # paths — so the poll variant is judged too. Each listen declares the
@@ -799,17 +792,21 @@ jobs:
           #   META-FLOORs on the same fact, since 445s are published with no id
           #   declared). The two flags are also mutually exclusive by the
           #   oracle's own argument parsing, so passing both is rc 2.
-          # C5.1's floor needs an APPLICATION kind-445 (one carrying
-          # `expiration`) from each of TWO distinct groups on one connection. On
-          # the poll path every publishLocation in e2e_combined targets the one
-          # family circle — the two-circle scenario lives in the M11 group,
-          # whose bodies all self-guard on `if (!liveSyncEnabled) return;` — so
-          # that floor alone cannot be met there, and alone is waived.
+          # C5.1's floor needs ONE connection to publish an APPLICATION
+          # kind-445 (one carrying `expiration`) for each of TWO distinct
+          # groups: a device serving two circles at once. The poll path never
+          # does. Its app holds one circle at a time — the family circle, then
+          # each INV scenario's, which starts from a wiped MLS store and
+          # asserts it holds none — and the two-circles-at-once scenarios are
+          # the M11 group's, registered only on a live-sync build
+          # (`_m11ScenarioTestWidgets`). Sequential circles could still meet the
+          # floor on a run whose socket outlives the wipe, which proves nothing
+          # and would make it an intermittent META-FLOOR; so it alone is waived.
           # Waived BY NAME: the oracle prints the waiver and drops C5.1 from its
           # banner; C5.1's collision check and C5.2-C5.11 run on both variants.
           c51=()
           if [[ "${{ inputs.live_sync }}" != "true" ]]; then
-            c51=(--c51-precondition-not-asserted "the poll path puts the app in one circle; the two-circle scenario is live-sync only")
+            c51=(--c51-precondition-not-asserted "on the poll path the app holds one circle at a time (each INV scenario starts from a wiped store); the two-circles-at-once scenarios (M11) are live-sync only")
           fi
           # One `--mls-group-id` per line of the sidecar. Values are NOT echoed
           # (Security Rule 4); the count is, so a reader can see the channel

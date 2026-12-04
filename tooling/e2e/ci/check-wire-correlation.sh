@@ -251,8 +251,8 @@ the completeness of the needle set is simply not checked, and the summary line
 says so.
 
 --c51-precondition-not-asserted waives C5.1's floor (one connection serving two
-circles) for a lane whose scenario puts the app in one circle; the collision
-check itself still runs. The reason is printed as an advisory on every run and
+circles) for a lane whose scenario never has the app serve two circles at once;
+the collision check itself still runs. The reason is printed as an advisory on every run and
 the success banner drops C5.1 from what it claims.
 EOF
 }

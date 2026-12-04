@@ -2712,15 +2712,16 @@ jobs:
       # installed, a loopback probe observed, a deliberate egress to
       # 192.0.2.1 observed) can only be proven on a real runner and are
       # enforced there at install time. What belongs HERE is everything that
-      # decides a VERDICT off-kernel: the CIDR matcher, the two allow-list
-      # shapes that would silently turn enforce mode into a no-op (a default
-      # route; an IPv6 CIDR the matcher cannot evaluate), the kernel-line
-      # parser against real `iptables -j LOG` output, and all four report
-      # verdicts — including the two that must NOT be confused, an empty
+      # decides a verdict or a label off-kernel: the CIDR matcher, the
+      # allow-list shapes that would hide every class from the report (a
+      # default route; an IPv6 CIDR the matcher cannot evaluate), the
+      # kernel-line parser against real `iptables -j LOG` output, the report's
+      # exit codes — including the two that must NOT be confused, an empty
       # capture (rc 3, "no evidence") versus an empty EXTERNAL set (rc 0, the
-      # healthy hermetic result). It also parses the checked-in
-      # egress-allowlist.txt, so a broken allow-list is caught now rather than
-      # on the day someone attempts the flip to enforcement.
+      # healthy hermetic result) — its labels by socket UID and closing summary
+      # of unlisted classes (never a failure), and the refusal of
+      # HAVEN_EGRESS_MODE=enforce (the guard only observes). It also parses
+      # the checked-in egress-allowlist.txt, which every install validates.
       - name: E2E harness self-test (egress guard)
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         run: bash tooling/e2e/ci/setup-network-guard.sh --self-test

@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 #
-# CI network-egress guard for the hermetic E2E lanes (e2e-android,
-# e2e-profile/android, e2e-location-provider-toggle).
+# CI network-egress guard for the hermetic Android E2E lanes (e2e-android,
+# e2e-profile/android, e2e-location-provider-toggle, launch-gate-android).
 #
 # Workstream C proves, from the relay's side, that only expected data leaves
-# the device. This is the complement: it proves nothing leaves to an
-# UNEXPECTED DESTINATION. A wire oracle that inspects the traffic we know
-# about says nothing about a host we never intended to contact.
+# the device. This is the complement: it records every destination the runner
+# contacts during the drive, so a host we never intended to contact is at
+# least SEEN. A wire oracle that inspects the traffic we know about says
+# nothing about a host we never intended to contact. It fails a lane only when
+# it cannot see (rc 3), never on a destination — see "NO ENFORCE MODE" below.
 #
 # =============================================================================
 # WHAT THIS SCRIPT DID BEFORE C7, AND WHY THAT WAS NOT ENOUGH
@@ -30,7 +32,7 @@
 #     tell whether it was even working.
 #
 # =============================================================================
-# WHAT IT DOES NOW: OBSERVE FIRST, ENFORCE LATER
+# WHAT IT DOES NOW: OBSERVE
 # =============================================================================
 #
 # Two LOG rules sit at the top of the chain, before every verdict rule, so
@@ -51,18 +53,10 @@
 # 10 MB download is one line, not seven thousand. `--log-uid` records the
 # UID/GID of the originating socket.
 #
-# ## Mode: observe (default) vs enforce
-#
-#   observe   Everything above, plus the pre-C7 REJECT of TCP 80/443 kept
-#             EXACTLY as it was. Nothing else is blocked. `report` never
-#             fails on a destination.
-#   enforce   Everything above, plus ACCEPT for each accept line of
-#             `egress-allowlist.txt`, the same REJECT of TCP 80/443 for every
-#             UID, and REJECT of everything else the RUNNER'S UID sends. So no
-#             flow the emulator (and so the app) opens leaves this host unless
-#             an accept line names it. `report` exits 1 if a flow of the
-#             runner's UID, or one with no socket, matched no line; a flow on
-#             a `background` line was refused here and is not a failure.
+# Verdict rules: the pre-C7 REJECT of TCP 80/443, kept EXACTLY as it was.
+# Nothing else is blocked. `report` classifies each external flow against
+# `egress-allowlist.txt` by class and socket UID, and ends with every class
+# on no line of it — printed, never failed on.
 #
 # Why per-UID and per-class, not per-host: ten green nightlies (runs
 # 44449611837..46101572354) showed the AVD's own Google traffic on TCP 80/443,
@@ -71,9 +65,40 @@
 # destinations change with the runner pool (one of the ten resolved via
 # 10.0.0.2 and timed from 169.254.169.123 instead of Azure's 168.63.129.16).
 # No address list survives that; the classes and the UID split do.
-# `egress-allowlist.txt` records the evidence; lanes opt in with
-# `HAVEN_EGRESS_MODE: enforce`, the default stays observe for the lanes that
-# have not been measured.
+#
+# ## NO ENFORCE MODE, and what would have to be true first
+#
+# An enforce mode (REJECT, and fail the report on, every flow of the runner's
+# UID outside the list) was built for e2e-android's poll variant and dropped
+# before it merged (2026-12), because it was both:
+#
+#   FRAGILE  the list came from ten nightlies, and a scan of 17 later runs of
+#            the same lane found a class it lacked in 4 of them: the guest's
+#            NTP sync to time.google.com, UDP 123 to 216.239.35.0/28 (runs
+#            46201065355, 46801079459, 46201288814, 46152882063). Every
+#            system-image or runner-image update can add another, so the lane
+#            would go red with nothing wrong.
+#   BLIND    TCP 80/443 and UDP 443 to ANY address had to be background
+#            classes (the AVD opens them every run), so the app dialling a
+#            production relay over wss/443 was refused at the host and the
+#            lane stayed green — the one leak that matters.
+#
+# Both follow from the attribution ceiling below: from the host, the app's
+# sockets ARE the emulator's. Enforcing "the app contacts no other host" needs
+# the app's own UID, inside the guest: `adb root` (it works on the lanes'
+# `google_apis` images — run-b8-clock-skew.sh uses it), the app's UID from
+# `pm list packages -U`, then guest `iptables`/`ip6tables` rules with
+# `-m owner --uid-owner <app uid>` that accept `-o lo` and `-d 10.0.2.2` (the
+# host alias every relay and the Blossom server is reached through) and LOG
+# and count everything else. In an E2E build that is all the app should dial:
+# the build passes no STADIA_API_KEY, so the map never requests a tile
+# (`haven/lib/src/pages/map/map_page.dart:767` and
+# `services/tile_prefetch_service.dart:106` gate on
+# `TileProviderConfig.apiKeyConfigured`, `constants/tiles.dart:140-144`, false
+# for the placeholder key). That rule set is unbuilt and would itself need
+# measuring before it fails anything. Until then nothing in any lane fails on
+# an egress destination, and `install` refuses a HAVEN_EGRESS_MODE other than
+# `observe`, so a lane cannot believe it enforces.
 #
 # ## NOT a "move to logging-only": the existing enforcement is KEPT
 #
@@ -128,9 +153,8 @@
 #
 # Separating the AVD's traffic from Haven's would need the emulator running
 # under its own UID (the emulator-runner action gives no such hook) or a
-# guest-side rule set (no root on a `google_apis` AVD; `adb root` is refused
-# on Play-store images and the lanes use `google_apis`). Not attempted, and
-# not claimed.
+# guest-side rule set keyed on the app's UID (see NO ENFORCE MODE above for
+# its shape). Not built, and not claimed.
 #
 # =============================================================================
 # ANTI-VACUITY — this guard's failure mode is silence, so it proves it can see
@@ -154,8 +178,7 @@
 #       the public internet, so the probe cannot reach anything) and a
 #       HAVEN_EGRESS_EXT line naming it must appear. This is the literal
 #       demand: a deliberate egress to an unexpected destination shows up in
-#       the log. It also exercises the enforce path — in enforce mode the
-#       probe is REJECTed, and still logged, because LOG precedes REJECT.
+#       the log.
 #
 # And at REPORT time:
 #
@@ -186,13 +209,14 @@
 #
 #   $EGRESS_DIR/egress-raw.log       merged, de-duplicated kernel lines
 #   $EGRESS_DIR/egress-summary.txt   aggregated PROTO / DST / PORT / UID +
-#                                    counts, plus the verdict
+#                                    counts, each flow's mark, and the
+#                                    closing summary of unlisted classes
 #
 # `report` echoes the summary to stdout (so it is in the lane's own log) and
 # appends it to `$GITHUB_STEP_SUMMARY` (so a nightly's baseline is readable
 # from the job page without downloading anything). Both files are uploaded as
-# an artifact on EVERY outcome, not just failure: the whole point of observe
-# mode is to accumulate a baseline from GREEN runs, and an artifact that only
+# an artifact on EVERY outcome, not just failure: the whole point of observing
+# is to accumulate a baseline from GREEN runs, and an artifact that only
 # appears on red would never produce one.
 #
 # ## Disclosure review of the uploaded artifact
@@ -235,8 +259,9 @@
 #
 # What it does NOT cover, on iOS or anywhere: anything that reaches the
 # network WITHOUT going through the relay/Blossom URL resolvers — map tiles,
-# platform telemetry, a future SDK. On Android those are caught (in observe
-# mode, for TCP 80/443) or at least SEEN (everything else) by this script.
+# platform telemetry, a future SDK. On Android those are refused (TCP
+# 80/443) or at least SEEN (everything else) by this script, never
+# attributed to the app.
 # On iOS they are neither blocked nor recorded. So "hermeticity is already
 # enforced in-process" should be read as "the relay and profile planes
 # cannot leave loopback", which is the important half but not the whole
@@ -262,16 +287,15 @@
 #   bash tooling/e2e/ci/setup-network-guard.sh --self-test
 #
 # Exit codes (same convention as scan-logs-for-secrets.sh, deliberately):
-#   0 = installed / observed cleanly
-#   1 = a destination outside the allow-list was observed (enforce mode only,
-#       or self-test failure)
-#   2 = usage error
+#   0 = installed / observed (whatever destinations were seen)
+#   1 = the capture did not pass the secret scan, or a self-test failure
+#   2 = usage error (including a HAVEN_EGRESS_MODE other than `observe`)
 #   3 = UNOBSERVABLE — the guard could not be installed, could not prove it
 #       sees traffic, or produced no capture. This run proves NOTHING about
 #       egress; it is not a clean run.
 #
 # Environment:
-#   HAVEN_EGRESS_MODE   observe (default) | enforce (set per lane)
+#   HAVEN_EGRESS_MODE   unset or `observe`; `install` refuses anything else
 #   STRFRY_PORT         host port strfry listens on (default 7777)
 #   SKIP_GUARD          "1" skips installation entirely (local dev override)
 #   EGRESS_DIR          output directory (default /tmp/haven-egress)
@@ -279,11 +303,6 @@
 #                       script)
 
 set -euo pipefail
-
-# The default for a lane that sets no mode. A lane enforces by setting
-# HAVEN_EGRESS_MODE once its own green runs meet egress-allowlist.txt's bar.
-MODE="${HAVEN_EGRESS_MODE:-observe}"
-readonly MODE
 
 readonly STRFRY_PORT="${STRFRY_PORT:-7777}"
 # The UID the emulator, and so every guest socket, runs as (the caller's;
@@ -358,10 +377,11 @@ read_dmesg() {
 # ---------------------------------------------------------------------------
 # Allow-list parsing.
 #
-# Emits normalized "cidr proto port" triples on stdout. Refuses, loudly, the
-# two shapes that would make enforce mode a lie: a default route (which allows
-# everything while looking like a rule) and an IPv6 CIDR narrower than /128
-# (which this matcher cannot evaluate and must not guess at).
+# Emits normalized "cidr proto port kind" lines on stdout. Refuses, loudly,
+# the shapes that would blind the report's summary of unlisted classes: a line
+# that matches every flow (a default route, or a background line over every
+# address on more than one protocol and port), and an IPv6 CIDR narrower than
+# /128 (which this matcher cannot evaluate and must not guess at).
 # ---------------------------------------------------------------------------
 parse_allowlist() {
   local file="$1" line cidr proto port lineno=0 bad=0
@@ -397,14 +417,14 @@ parse_allowlist() {
         ;;
     esac
     proto="$(echo "${proto}" | tr '[:lower:]' '[:upper:]')"
-    # A default route is refused on an ACCEPT line, where it allows everything.
-    # A background line accepts nothing — it only names attempts the REJECT
-    # already stops — so it may span every address, but never every protocol.
+    # A default route is refused on an accept line, where it names everything.
+    # A background line names one class the AVD opens every run, which may be
+    # to any address, but never every protocol or every port.
     case "${cidr}" in
       0.0.0.0/0 | ::/0 | '*')
         if [[ "${kind}" == allow ]]; then
-          err "ERROR: ${file}:${lineno}: a default route ('${cidr}') allows everything;" \
-              "it would make enforce mode a no-op that reads like a control."
+          err "ERROR: ${file}:${lineno}: a default route ('${cidr}') matches every flow;" \
+              "the report could then never show a class it has not seen before."
           bad=1
           continue
         fi
@@ -542,53 +562,15 @@ install_chain() {
   "${ipt_cmd}" -A "${CHAIN}" -o lo -j ACCEPT
   "${ipt_cmd}" -A "${CHAIN}" "${ct[@]}" ESTABLISHED,RELATED -j ACCEPT
 
-  if [[ "${MODE}" == "enforce" ]]; then
-    local cidr proto port kind args
-    while read -r cidr proto port kind; do
-      [[ -z "${cidr}" ]] && continue
-      # A background line names attempts the REJECTs below stop; it accepts nothing.
-      [[ "${kind}" == allow ]] || continue
-      # Skip entries of the wrong address family; a v4 CIDR in ip6tables is a
-      # hard error that would abort the install.
-      if [[ "${family}" == "v6" && "${cidr}" != *:* ]]; then continue; fi
-      if [[ "${family}" == "v4" && "${cidr}" == *:* ]]; then continue; fi
-      args=(-A "${CHAIN}" -d "${cidr}")
-      # `if` blocks, not `[[ … ]] && …`: under `set -e` a false one-liner is the
-      # last command of the loop body and would abort the whole install.
-      if [[ "${proto}" != '*' ]]; then
-        args+=(-p "$(echo "${proto}" | tr '[:upper:]' '[:lower:]')")
-      fi
-      if [[ "${port}" != '*' && "${proto}" != '*' && "${proto}" != 'ICMP' ]]; then
-        args+=(--dport "${port}")
-      fi
-      args+=(-j ACCEPT)
-      "${ipt_cmd}" "${args[@]}"
-    done < <(parse_allowlist "${ALLOWLIST}")
-    # The pre-C7 rejects stay for every UID, so enforce permits nothing observe
-    # blocked. Everything else is refused for the runner's UID only: the app
-    # can reach the network only through the emulator, which runs as that UID,
-    # while system daemons (whose destinations differ between runner pools)
-    # are not the app and keep observe's verdict.
-    "${ipt_cmd}" -A "${CHAIN}" -p tcp --dport 80 -j REJECT --reject-with tcp-reset
-    "${ipt_cmd}" -A "${CHAIN}" -p tcp --dport 443 -j REJECT --reject-with tcp-reset
-    local owner=(-m owner --uid-owner "${RUNNER_UID}")
-    "${ipt_cmd}" -A "${CHAIN}" "${owner[@]}" -p tcp -j REJECT --reject-with tcp-reset
-    if [[ "${family}" == "v6" ]]; then
-      "${ipt_cmd}" -A "${CHAIN}" "${owner[@]}" -j REJECT --reject-with icmp6-port-unreachable
-    else
-      "${ipt_cmd}" -A "${CHAIN}" "${owner[@]}" -j REJECT --reject-with icmp-port-unreachable
-    fi
-  else
-    # OBSERVE MODE. The pre-C7 verdict rules, unchanged: Docker bridge ACCEPT,
-    # then REJECT TCP 80 and 443. Everything else falls off the end of the
-    # chain and returns to OUTPUT's policy (ACCEPT) — observed, not blocked.
-    if [[ "${family}" == "v4" ]]; then
-      lo_net_v4=(-d 172.16.0.0/12)
-      "${ipt_cmd}" -A "${CHAIN}" "${lo_net_v4[@]}" -j ACCEPT
-    fi
-    "${ipt_cmd}" -A "${CHAIN}" -p tcp --dport 80 -j REJECT --reject-with tcp-reset
-    "${ipt_cmd}" -A "${CHAIN}" -p tcp --dport 443 -j REJECT --reject-with tcp-reset
+  # The pre-C7 verdict rules, unchanged: Docker bridge ACCEPT, then REJECT TCP
+  # 80 and 443. Everything else falls off the end of the chain and returns to
+  # OUTPUT's policy (ACCEPT) — observed, not blocked.
+  if [[ "${family}" == "v4" ]]; then
+    lo_net_v4=(-d 172.16.0.0/12)
+    "${ipt_cmd}" -A "${CHAIN}" "${lo_net_v4[@]}" -j ACCEPT
   fi
+  "${ipt_cmd}" -A "${CHAIN}" -p tcp --dport 80 -j REJECT --reject-with tcp-reset
+  "${ipt_cmd}" -A "${CHAIN}" -p tcp --dport 443 -j REJECT --reject-with tcp-reset
 
   # Jump from OUTPUT. Delete any stale jump first so a reused runner is
   # idempotent.
@@ -615,10 +597,6 @@ verify_installed() {
     || { err "G1 FAIL (${label}): external LOG rule missing from ${CHAIN}."; fail=1; }
   "${ipt_cmd}" -C OUTPUT -j "${CHAIN}" >/dev/null 2>&1 \
     || { err "G1 FAIL (${label}): OUTPUT does not jump to ${CHAIN}."; fail=1; }
-  if [[ "${MODE}" == "enforce" ]]; then
-    grep -qE -- "--uid-owner ${RUNNER_UID} .*-j REJECT" <<< "${dump}" \
-      || { err "G1 FAIL (${label}): the runner-UID REJECT is missing from ${CHAIN}."; fail=1; }
-  fi
   return "${fail}"
 }
 
@@ -730,20 +708,20 @@ stop_follower() {
 # install
 # ---------------------------------------------------------------------------
 do_install() {
+  # Refused before anything else: a lane that asks to enforce must not run
+  # green believing it did (see NO ENFORCE MODE in this file's header).
+  if [[ "${HAVEN_EGRESS_MODE:-observe}" != observe ]]; then
+    err "ERROR: HAVEN_EGRESS_MODE='${HAVEN_EGRESS_MODE}', but this guard only observes." \
+        "Enforcing needs the app's own UID inside the guest; see NO ENFORCE MODE in ${SELF_PATH}."
+    return "${RC_USAGE}"
+  fi
+
   if [[ "${SKIP_GUARD:-}" == "1" ]]; then
     log "SKIP_GUARD=1 — skipping iptables rules AND observation (local dev mode)."
     mkdir -p "${EGRESS_DIR}"
-    printf 'skipped=1\nmode=%s\n' "${MODE}" > "${STATE_FILE}"
+    printf 'skipped=1\n' > "${STATE_FILE}"
     return "${RC_OK}"
   fi
-
-  case "${MODE}" in
-    observe | enforce) ;;
-    *)
-      err "ERROR: HAVEN_EGRESS_MODE must be 'observe' or 'enforce', got '${MODE}'."
-      return "${RC_USAGE}"
-      ;;
-  esac
 
   if ! command -v iptables >/dev/null 2>&1; then
     err "UNOBSERVABLE: iptables not found; the egress guard cannot be installed," \
@@ -755,9 +733,8 @@ do_install() {
     return "${RC_UNOBSERVABLE}"
   fi
 
-  # Validate the allow-list on EVERY run, not only in enforce mode. A file that
-  # is only parsed the day someone flips the switch is a file that is broken
-  # the day someone flips the switch.
+  # Validated before the drive, not at the report: an invalid list found only
+  # after a long drive would throw away the run's classification.
   if ! parse_allowlist "${ALLOWLIST}" >/dev/null; then
     err "UNOBSERVABLE: ${ALLOWLIST} is invalid (see errors above)."
     return "${RC_UNOBSERVABLE}"
@@ -766,13 +743,9 @@ do_install() {
   mkdir -p "${EGRESS_DIR}"
   : > "${FOLLOWER_LOG}"
 
-  log "Installing egress guard: mode=${MODE}, strfry port=${STRFRY_PORT}."
-  if [[ "${MODE}" == "observe" ]]; then
-    log "  observe: TCP 80/443 REJECTed exactly as before; everything else is" \
-        "RECORDED but permitted."
-  else
-    log "  enforce: only ${ALLOWLIST} is permitted; everything else REJECTed."
-  fi
+  log "Installing egress guard: observe, strfry port=${STRFRY_PORT}."
+  log "  TCP 80/443 REJECTed exactly as before; everything else is RECORDED but" \
+      "permitted."
 
   detect_ct_match
   log "  conntrack match: ${CT_MATCH[*]}"
@@ -782,18 +755,12 @@ do_install() {
   local v6_state="absent"
   if have_ip6tables; then
     # IPv6 egress bypassed the pre-C7 guard entirely, ports 80/443 included.
-    # Best-effort in observe mode (a runner without the ip6 tables loaded must
-    # not redden three lanes); MANDATORY in enforce mode, where an unguarded
-    # address family is an open door disguised as a closed one.
+    # Best-effort: a runner without the ip6 tables loaded must not redden the
+    # lanes, and the report states which family it covered.
     if install_chain ipt6 v6 2>/dev/null; then
       v6_state="installed"
     else
       v6_state="failed"
-      if [[ "${MODE}" == "enforce" ]]; then
-        err "ERROR: enforce mode requires the IPv6 chain, and it failed to install." \
-            "Enforcing on IPv4 only would leave a documented bypass."
-        return "${RC_UNOBSERVABLE}"
-      fi
       log "  NOTE: ip6tables chain could not be installed; IPv6 egress is" \
           "neither blocked nor observed on this runner."
     fi
@@ -848,7 +815,6 @@ do_install() {
 
   {
     printf 'skipped=0\n'
-    printf 'mode=%s\n' "${MODE}"
     printf 'v6=%s\n' "${v6_state}"
     printf 'probe_ext=%s\n' "${PROBE_EXT_ADDR}"
     printf 'runner_uid=%s\n' "${RUNNER_UID}"
@@ -992,7 +958,7 @@ do_report() {
     fi
   fi
 
-  local allow_lines verdict=0 violations=0 runner_uid
+  local allow_lines runner_uid
   allow_lines="$(parse_allowlist "${ALLOWLIST}" || true)"
   runner_uid="$(sed -n 's/^runner_uid=//p' "${STATE_FILE}")"
   runner_uid="${runner_uid:-${RUNNER_UID}}"
@@ -1000,6 +966,7 @@ do_report() {
   # Aggregate EXTERNAL destinations. Loopback is summarised by count only —
   # it is the liveness proof, and enumerating it would bury the finding.
   local agg
+  local -A unlisted_dsts=() unlisted_flows=()
   agg="$(grep '^EXT ' <<< "${records}" \
     | awk '{ key = $2 " " $3 " " $4 " " $5; c[key]++ } END { for (k in c) print c[k], k }' \
     | sort -k3,3 -k4,4n -k1,1nr || true)"
@@ -1007,7 +974,6 @@ do_report() {
   {
     echo "# Haven E2E egress observation"
     echo "#"
-    echo "# mode:            ${MODE}"
     echo "# window:          the flutter-drive step only (guard installed after AVD"
     echo "#                  boot, removed before artifact upload)"
     echo "# attribution:     UID/GID only. On a GitHub-hosted runner the emulator"
@@ -1022,20 +988,21 @@ do_report() {
     echo "# kernel LOG pkts: ${kernel_packets}"
     echo "# runner uid:      ${runner_uid}"
     echo "#"
-    echo "# verdicts: allowed (an accept line) | background (the runner UID on a"
-    echo "# background line: refused at this host, never delivered, not a failure)"
-    echo "# | other-uid (a system daemon's socket, not the emulator's) | UNLISTED"
-    echo "# (the runner UID or no socket, on no line: enforce mode fails on it)"
+    echo "# marks: allowed (an accept line: the lane's own destinations) |"
+    echo "# background (the runner UID on a background line: a class the AVD opens"
+    echo "# on its own) | other-uid (a system daemon's socket, not the emulator's) |"
+    echo "# UNLISTED (the runner UID or no socket, on no line). Nothing here fails"
+    echo "# the lane; the UNLISTED classes are summarised at the end."
     echo "#"
     echo "# The install-time probe to ${PROBE_EXT_ADDR} (RFC 5737 TEST-NET-1) is"
     echo "# expected below: it is this guard proving it can see an unexpected"
     echo "# destination. Its absence would have failed the lane at install."
     echo "#"
-    echo "# count proto destination port uid verdict"
+    echo "# count proto destination port uid mark"
     if [[ -z "${agg}" ]]; then
       echo "(no external destinations observed)"
     else
-      local c proto dst port uid mark kind
+      local c proto dst port uid mark kind cls
       while read -r c proto dst port uid; do
         [[ -z "${c}" ]] && continue
         kind="$(allowlist_kind "${dst}" "${proto}" "${port}" <<< "${allow_lines}" || true)"
@@ -1049,12 +1016,29 @@ do_report() {
         elif [[ "${kind}" == background ]]; then
           mark="background"
         else
-          # The runner's UID, or no socket to name one: attributable, so a finding.
+          # The runner's UID (the emulator's, so possibly the app's), or no
+          # socket to name one.
           mark="UNLISTED"
-          violations=$(( violations + 1 ))
+          cls="${proto}/${port} uid ${uid}"
+          unlisted_dsts["${cls}"]=$(( ${unlisted_dsts["${cls}"]:-0} + 1 ))
+          unlisted_flows["${cls}"]=$(( ${unlisted_flows["${cls}"]:-0} + c ))
         fi
         printf '%6s %-5s %-39s %-6s %-6s %s\n' "${c}" "${proto}" "${dst}" "${port}" "${uid}" "${mark}"
       done <<< "${agg}"
+    fi
+    # The evidence base for egress-allowlist.txt: one line per class, so a
+    # nightly's new class is readable from the job page without the artifact.
+    echo
+    if (( ${#unlisted_dsts[@]} == 0 )); then
+      echo "observed, not failing: no class off ${ALLOWLIST##*/} — every external flow"
+      echo "is on a line of it, the self-probe, or another uid's socket."
+    else
+      echo "observed, not failing: ${#unlisted_dsts[@]} class(es) on no line of ${ALLOWLIST##*/};"
+      echo "this guard cannot attribute a flow to the app — the emulator and the app share a uid:"
+      while read -r cls; do
+        printf '  %-22s %s destination(s), %s flow(s)\n' "${cls}" \
+          "${unlisted_dsts["${cls}"]}" "${unlisted_flows["${cls}"]}"
+      done < <(printf '%s\n' "${!unlisted_dsts[@]}" | sort)
     fi
   } > "${SUMMARY}"
 
@@ -1062,7 +1046,7 @@ do_report() {
 
   if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
     {
-      echo "### Egress observation (\`${MODE}\` mode)"
+      echo "### Egress observation"
       echo
       echo '```'
       cat "${SUMMARY}"
@@ -1096,21 +1080,7 @@ do_report() {
     fi
   fi
 
-  if (( violations > 0 )); then
-    if [[ "${MODE}" == "enforce" ]]; then
-      err ""
-      err "ERROR: ${violations} destination(s) outside ${ALLOWLIST} were observed" \
-          "(marked UNLISTED above). Enforce mode treats that as a failure."
-      verdict="${RC_VIOLATION}"
-    else
-      log ""
-      log "NOTE: ${violations} destination(s) are not in ${ALLOWLIST}. In observe" \
-          "mode this is RECORDED, not enforced — that is the point of the mode."
-      log "See ${ALLOWLIST} for the evidence a lane needs before it enforces."
-    fi
-  fi
-
-  return "${verdict}"
+  return "${RC_OK}"
 }
 
 do_teardown() {
@@ -1167,12 +1137,12 @@ self_test() {
   _ipv4_in_cidr 192.0.2.255 192.0.2.0/24 || { echo "SELF-TEST FAIL: /24 upper edge" >&2; fail=1; }
   ! _ipv4_in_cidr 192.0.3.0 192.0.2.0/24 || { echo "SELF-TEST FAIL: /24 over-matched" >&2; fail=1; }
 
-  # ---- allow-list parser: the two refusals that keep enforce mode honest ----
+  # ---- allow-list parser: the refusals that keep the unlisted summary honest ----
   local al="${tmp}/al.txt"
   printf '%s\n' '0.0.0.0/0 * *' > "${al}"
   if parse_allowlist "${al}" >/dev/null 2>&1; then
     echo "SELF-TEST FAIL: a default route was accepted into the allow-list" >&2
-    echo "  (that single line silently turns enforce mode into a no-op)" >&2
+    echo "  (that single line hides every class from the unlisted summary)" >&2
     fail=1
   fi
   printf '%s\n' '2001:db8::/32 * *' > "${al}"
@@ -1205,8 +1175,8 @@ self_test() {
   printf '%s\n' '0.0.0.0/0 TCP 443 background' '0.0.0.0/0 ICMP * background' > "${al}"
   [[ "$(parse_allowlist "${al}" 2>/dev/null)" == $'0.0.0.0/0 TCP 443 background\n0.0.0.0/0 ICMP * background' ]] \
     || { echo "SELF-TEST FAIL: a narrow background line over every address was refused" >&2; fail=1; }
-  # The REAL checked-in allow-list must parse — otherwise the flip is broken
-  # on the day someone attempts it, which is the worst possible day to find out.
+  # The REAL checked-in allow-list must parse: install refuses an invalid one
+  # (rc 3), which would redden every lane that installs the guard.
   if ! parse_allowlist "${SCRIPT_DIR}/egress-allowlist.txt" >/dev/null; then
     echo "SELF-TEST FAIL: the checked-in egress-allowlist.txt does not parse" >&2
     fail=1
@@ -1277,10 +1247,9 @@ self_test() {
   # reach-in test would have called, and the same hole is available here.
   # HAVEN_EGRESS_NO_SNAPSHOT keeps it hermetic: no dmesg, no iptables, no sudo.
   _report_case() {
-    local case_dir="$1" mode="$2" al_file="$3"
+    local case_dir="$1" al_file="$2"
     ( set +e
       env EGRESS_DIR="${case_dir}" \
-          HAVEN_EGRESS_MODE="${mode}" \
           HAVEN_EGRESS_ALLOWLIST="${al_file}" \
           HAVEN_EGRESS_NO_SNAPSHOT=1 \
           GITHUB_STEP_SUMMARY= \
@@ -1294,15 +1263,15 @@ self_test() {
   # (a) No install state at all → UNOBSERVABLE, never "clean".
   local d_a="${tmp}/case-a"
   mkdir -p "${d_a}"
-  [[ "$(_report_case "${d_a}" observe "${case_al}" | tail -1)" == "rc=3" ]] \
+  [[ "$(_report_case "${d_a}" "${case_al}" | tail -1)" == "rc=3" ]] \
     || { echo "SELF-TEST FAIL: report without install state did not return 3" >&2; fail=1; }
 
   # (b) Installed, but the capture is EMPTY → UNOBSERVABLE (backlog A4).
   local d_b="${tmp}/case-b"
   mkdir -p "${d_b}"
-  printf 'skipped=0\nmode=observe\nv6=absent\nrunner_uid=1001\n' > "${d_b}/.state.env"
+  printf 'skipped=0\nv6=absent\nrunner_uid=1001\n' > "${d_b}/.state.env"
   : > "${d_b}/.follower.log"
-  [[ "$(_report_case "${d_b}" observe "${case_al}" | tail -1)" == "rc=3" ]] \
+  [[ "$(_report_case "${d_b}" "${case_al}" | tail -1)" == "rc=3" ]] \
     || { echo "SELF-TEST FAIL: empty capture did not return 3" >&2; fail=1; }
 
   # (c) Capture holds EXT records but ZERO loopback records → UNOBSERVABLE.
@@ -1311,20 +1280,20 @@ self_test() {
   # loopback means the recorder stopped rather than the lane going quiet.
   local d_c="${tmp}/case-c"
   mkdir -p "${d_c}"
-  printf 'skipped=0\nmode=observe\nv6=absent\nrunner_uid=1001\n' > "${d_c}/.state.env"
+  printf 'skipped=0\nv6=absent\nrunner_uid=1001\n' > "${d_c}/.state.env"
   grep 'HAVEN_EGRESS_EXT' "${kmsg}" > "${d_c}/.follower.log"
-  [[ "$(_report_case "${d_c}" observe "${case_al}" | tail -1)" == "rc=3" ]] \
+  [[ "$(_report_case "${d_c}" "${case_al}" | tail -1)" == "rc=3" ]] \
     || { echo "SELF-TEST FAIL: loopback-less capture did not return 3" >&2; fail=1; }
 
-  # (d) Healthy capture, unlisted destination, OBSERVE → 0 (recorded, not enforced).
+  # (d) Healthy capture, unlisted destination → 0 (recorded, never failed on).
   local d_d="${tmp}/case-d"
   mkdir -p "${d_d}"
-  printf 'skipped=0\nmode=observe\nv6=absent\nrunner_uid=1001\n' > "${d_d}/.state.env"
+  printf 'skipped=0\nv6=absent\nrunner_uid=1001\n' > "${d_d}/.state.env"
   cp "${kmsg}" "${d_d}/.follower.log"
-  [[ "$(_report_case "${d_d}" observe "${case_al}" | tail -1)" == "rc=0" ]] \
-    || { echo "SELF-TEST FAIL: observe mode failed on an unlisted destination" >&2; fail=1; }
+  [[ "$(_report_case "${d_d}" "${case_al}" | tail -1)" == "rc=0" ]] \
+    || { echo "SELF-TEST FAIL: the report failed on an unlisted destination" >&2; fail=1; }
   grep -q 'UNLISTED' "${d_d}/egress-summary.txt" \
-    || { echo "SELF-TEST FAIL: observe mode did not RECORD the unlisted destination" >&2; fail=1; }
+    || { echo "SELF-TEST FAIL: the report did not RECORD the unlisted destination" >&2; fail=1; }
   # The self-probe must be labelled as such, not counted as a finding.
   grep -q "${PROBE_EXT_ADDR}.*self-probe" "${d_d}/egress-summary.txt" \
     || { echo "SELF-TEST FAIL: the install probe was not labelled self-probe" >&2; fail=1; }
@@ -1332,51 +1301,54 @@ self_test() {
   grep -q '168.63.129.16.*allowed' "${d_d}/egress-summary.txt" \
     || { echo "SELF-TEST FAIL: an allow-listed destination was not marked allowed" >&2; fail=1; }
 
-  # (e) Same capture, ENFORCE → 1. This is the flip, proven to bite.
-  local d_e="${tmp}/case-e"
-  mkdir -p "${d_e}"
-  printf 'skipped=0\nmode=enforce\nv6=absent\nrunner_uid=1001\n' > "${d_e}/.state.env"
-  cp "${kmsg}" "${d_e}/.follower.log"
-  [[ "$(_report_case "${d_e}" enforce "${case_al}" | tail -1)" == "rc=1" ]] \
-    || { echo "SELF-TEST FAIL: enforce mode did not fail on an unlisted destination" >&2; fail=1; }
-
-  # (f) Enforce with everything allow-listed → 0. Proves (e) failed for the
-  # right reason and that enforce is not simply always-red.
-  local d_f="${tmp}/case-f" wide_al="${tmp}/wide-al.txt"
-  mkdir -p "${d_f}"
-  printf '%s\n' '127.0.0.0/8 * *' '168.63.129.16 UDP 53' '140.82.121.4 TCP 443' \
-    "${PROBE_EXT_ADDR} UDP ${PROBE_PORT}" > "${wide_al}"
-  printf 'skipped=0\nmode=enforce\nv6=absent\nrunner_uid=1001\n' > "${d_f}/.state.env"
-  cp "${kmsg}" "${d_f}/.follower.log"
-  [[ "$(_report_case "${d_f}" enforce "${wide_al}" | tail -1)" == "rc=0" ]] \
-    || { echo "SELF-TEST FAIL: enforce mode failed with a complete allow-list" >&2; fail=1; }
-
-  # (h)-(k) Attribution. A background line excuses the runner UID on that class
-  # only; another UID's socket is never the emulator's; a flow with no socket
-  # is not excused by lacking one.
+  # (e)-(h) Attribution and the closing summary. A background line names the
+  # runner UID's flow on that class only; another UID's socket is never the
+  # emulator's; a flow with no socket is not excused by lacking one. None of
+  # it fails the report: every case is rc 0, and the closing summary lists
+  # exactly the UNLISTED classes.
   local bg_al="${tmp}/bg-al.txt"
   printf '%s\n' '127.0.0.0/8 * *' '0.0.0.0/0 TCP 443 background' > "${bg_al}"
   _attr_case() { # _attr_case <dir> <extra kernel line or ''>; prints the report's last line
     mkdir -p "$1"
-    printf 'skipped=0\nmode=enforce\nv6=absent\nrunner_uid=1001\n' > "$1/.state.env"
+    printf 'skipped=0\nv6=absent\nrunner_uid=1001\n' > "$1/.state.env"
     { cat "${kmsg}"; [[ -z "$2" ]] || printf '%s\n' "$2"; } > "$1/.follower.log"
-    _report_case "$1" enforce "${bg_al}" | tail -1
+    _report_case "$1" "${bg_al}" | tail -1
   }
-  local ntp_line='HAVEN_EGRESS_EXT: IN= OUT=eth0 SRC=10.1.0.4 DST=91.189.91.111 LEN=76 PROTO=UDP SPT=123 DPT=123 LEN=56'
-  [[ "$(_attr_case "${tmp}/case-h" '')" == "rc=0" ]] \
-    || { echo "SELF-TEST FAIL: the runner UID's TCP 443 on a background line failed enforce" >&2; fail=1; }
-  grep -q '140.82.121.4.*background' "${tmp}/case-h/egress-summary.txt" \
-    || { echo "SELF-TEST FAIL: a background attempt was not labelled background" >&2; fail=1; }
-  grep -q '168.63.129.16.*other-uid' "${tmp}/case-h/egress-summary.txt" \
+  local ntp_line='HAVEN_EGRESS_EXT: IN= OUT=eth0 SRC=10.1.0.4 DST=216.239.35.4 LEN=76 PROTO=UDP SPT=123 DPT=123 LEN=56'
+  local s_e="${tmp}/case-e/egress-summary.txt" s_f="${tmp}/case-f/egress-summary.txt"
+  local s_g="${tmp}/case-g/egress-summary.txt" s_h="${tmp}/case-h/egress-summary.txt"
+  [[ "$(_attr_case "${tmp}/case-e" '')" == "rc=0" ]] \
+    || { echo "SELF-TEST FAIL: a capture of listed and other-uid classes did not report rc 0" >&2; fail=1; }
+  grep -q '140.82.121.4.*background' "${s_e}" \
+    || { echo "SELF-TEST FAIL: the runner UID's TCP 443 was not labelled background" >&2; fail=1; }
+  grep -q '168.63.129.16.*other-uid' "${s_e}" \
     || { echo "SELF-TEST FAIL: a system daemon's flow was not labelled other-uid" >&2; fail=1; }
-  [[ "$(_attr_case "${tmp}/case-i" "${ntp_line} UID=1001 GID=1001")" == "rc=1" ]] \
-    || { echo "SELF-TEST FAIL: the runner UID on an unlisted class passed enforce" >&2; fail=1; }
-  [[ "$(_attr_case "${tmp}/case-j" "${ntp_line} UID=988 GID=988")" == "rc=0" ]] \
-    || { echo "SELF-TEST FAIL: another UID's unlisted flow failed enforce" >&2; fail=1; }
-  [[ "$(_attr_case "${tmp}/case-k" "${ntp_line}")" == "rc=1" ]] \
-    || { echo "SELF-TEST FAIL: a flow with no socket UID passed enforce" >&2; fail=1; }
+  grep -q '^observed, not failing: no class off ' "${s_e}" \
+    || { echo "SELF-TEST FAIL: a capture with nothing unlisted did not say so" >&2; fail=1; }
+  [[ "$(_attr_case "${tmp}/case-f" "${ntp_line} UID=1001 GID=1001")" == "rc=0" ]] \
+    || { echo "SELF-TEST FAIL: the runner UID on an unlisted class failed the report" >&2; fail=1; }
+  grep -q '216.239.35.4.*UNLISTED' "${s_f}" \
+    || { echo "SELF-TEST FAIL: the runner UID on an unlisted class was not labelled UNLISTED" >&2; fail=1; }
+  grep -q '^observed, not failing: 1 class(es) on no line of bg-al.txt;$' "${s_f}" \
+    && grep -q '^this guard cannot attribute a flow to the app — the emulator and the app share a uid:$' "${s_f}" \
+    && grep -qE '^  UDP/123 uid 1001 +1 destination\(s\), 1 flow\(s\)$' "${s_f}" \
+    || { echo "SELF-TEST FAIL: the closing summary did not list the unlisted class with its caveat" >&2; fail=1; }
+  [[ "$(_attr_case "${tmp}/case-g" "${ntp_line} UID=988 GID=988")" == "rc=0" ]] \
+    || { echo "SELF-TEST FAIL: another UID's unlisted flow failed the report" >&2; fail=1; }
+  grep -q '216.239.35.4.*other-uid' "${s_g}" && grep -q '^observed, not failing: no class off ' "${s_g}" \
+    || { echo "SELF-TEST FAIL: another UID's flow was summarised as the emulator's" >&2; fail=1; }
+  [[ "$(_attr_case "${tmp}/case-h" "${ntp_line}")" == "rc=0" ]] \
+    || { echo "SELF-TEST FAIL: a flow with no socket UID failed the report" >&2; fail=1; }
+  grep -qE '^  UDP/123 uid - +1 destination\(s\), 1 flow\(s\)$' "${s_h}" \
+    || { echo "SELF-TEST FAIL: a flow with no socket UID was left out of the closing summary" >&2; fail=1; }
 
-  # (g) Usage error stays distinct from every verdict.
+  # (i) A lane that asks to enforce is refused before anything is touched.
+  expect_rc 2 "HAVEN_EGRESS_MODE=enforce at install" \
+    env HAVEN_EGRESS_MODE=enforce EGRESS_DIR="${tmp}/case-i" bash "${SELF_PATH}" install || fail=1
+  [[ ! -e "${tmp}/case-i" ]] \
+    || { echo "SELF-TEST FAIL: a refused HAVEN_EGRESS_MODE still wrote install state" >&2; fail=1; }
+
+  # (j) Usage error stays distinct from every verdict.
   expect_rc 2 "unknown subcommand" bash "${SELF_PATH}" not-a-subcommand || fail=1
 
   if (( fail )); then
@@ -1385,7 +1357,8 @@ self_test() {
   fi
   echo "setup-network-guard: self-test passed (CIDR matcher, allow-list refusals," \
        "kernel-line parser, the probe wait over a ring larger than a pipe, and all" \
-       "report verdicts: unobservable/observe/enforce, and enforce's attribution by UID)."
+       "report verdicts: unobservable/observed, attribution by UID, the closing summary of" \
+       "unlisted classes, and the refusal of HAVEN_EGRESS_MODE=enforce)."
   return 0
 }
 
