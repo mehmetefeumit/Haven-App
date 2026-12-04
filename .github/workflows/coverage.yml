@@ -269,7 +269,7 @@ jobs:
   # takes 31-46 minutes of its 92. In parallel it adds no wall clock to the
   # Coverage stage. Its steps mirror rust-coverage's one for one; read the
   # reasons there. HAVEN_TEST_WAIT_SCALE is read here only by this crate's
-  # split_plane_invite_tests.rs; haven-core's readers (its `*_e2e` targets,
+  # split_plane_invite_tests.rs; haven-core's readers (its integration tests,
   # and the unit tests of relay::manager and relay::recording_front) run in
   # rust-coverage, not in this job.
   #

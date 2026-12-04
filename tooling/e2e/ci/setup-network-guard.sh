@@ -1161,8 +1161,8 @@ self_test() {
     fail=1
   fi
   # Background lines: every address is admitted only with one protocol and one
-  # port, because such a line classifies refused attempts and a wider one would
-  # excuse every attempt the guard exists to fail on.
+  # port, because such a line labels a class of attempts and a wider one would
+  # label every attempt as background.
   local bad_bg
   for bad_bg in '0.0.0.0/0 * * background' '0.0.0.0/0 TCP * background' \
       '::/0 TCP 443 background' '1.2.3.4 TCP 443 bogus'; do
