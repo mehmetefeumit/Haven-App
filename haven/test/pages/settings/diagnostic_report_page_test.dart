@@ -150,6 +150,10 @@ void main() {
 
     expect(clipboard, [shown]);
     expect(find.text(l10n.diagnosticReportCopied), findsOneWidget);
+    // Confirmed as the public-key copies are (`npub_qr_code.dart`).
+    final confirmation = tester.widget<SnackBar>(find.byType(SnackBar));
+    expect(confirmation.duration, const Duration(seconds: 2));
+    expect(confirmation.behavior, SnackBarBehavior.floating);
     // Every message to the platform, on every channel. Opening: the test's
     // MaterialApp and the app bar describing the window, and the selectable
     // text asking what the platform offers — queries, none carrying the
@@ -169,10 +173,12 @@ void main() {
         'flutter/processtext ProcessText.queryTextActions',
       },
     );
-    // Copying: the tap's own feedback, then the one clipboard write.
+    // Copying: the tap's own feedback and the copy's haptic, which carry
+    // nothing, then the one clipboard write.
     expect(platformCalls, [
       'flutter/accessibility tap',
       'flutter/platform SystemSound.play',
+      'flutter/platform HapticFeedback.vibrate',
       'flutter/platform Clipboard.setData',
     ]);
   });

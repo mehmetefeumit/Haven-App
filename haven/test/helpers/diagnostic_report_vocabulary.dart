@@ -74,7 +74,6 @@ const Map<BatteryOptimization, String> diagBatteries = {
   BatteryOptimization.applied: 'applied',
   BatteryOptimization.notApplied: 'not-applied',
   BatteryOptimization.notApplicable: 'not-applicable',
-  BatteryOptimization.unknown: 'unknown',
 };
 const Map<OwnReachability, String> diagReachabilities = {
   OwnReachability.checking: 'checking',

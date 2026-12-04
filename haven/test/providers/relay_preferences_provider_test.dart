@@ -5,6 +5,8 @@
 /// downstream republish when the user mutates a list.
 library;
 
+import 'dart:async';
+
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -15,6 +17,9 @@ import 'package:haven/src/providers/relay_status_provider.dart';
 import 'package:haven/src/providers/service_providers.dart';
 import 'package:haven/src/services/identity_service.dart';
 import 'package:haven/src/services/relay_preferences_service.dart';
+import 'package:haven/src/services/relay_service.dart';
+
+import '../helpers/log_capture.dart';
 
 import '../mocks/mock_relay_preferences_service.dart';
 import '../mocks/mock_relay_service.dart';
@@ -183,7 +188,9 @@ void main() {
           .read(inboxRelaysProvider.notifier)
           .removeRelay('wss://b.example.com');
       expect(removed, isTrue);
-      // Disconnect now goes through RelayService, not the prefs service.
+      // Disconnect now goes through RelayService, not the prefs service, once
+      // the removal's detached retirement ends.
+      await droppedRelaysRetired();
       expect(
         mockRelay.methodCalls,
         contains('disconnectRelay:wss://b.example.com'),
@@ -262,15 +269,20 @@ void main() {
 
   // "When you remove a relay, Haven asks it to delete your old list": every
   // relay a published list drops — by a removal or by "Restore defaults" — is
-  // sent the deletion, then disconnected, and only then is the smaller list
-  // republished, so the deletion names the stale list and can still be
-  // delivered. A relay that will not take it never blocks the edit.
+  // sent the deletion, then disconnected unless it is on a list again. The
+  // deletion is BUILT before the smaller list is republished, so it names the
+  // stale list; it is DELIVERED without holding the edit, which returns, and
+  // republishes, while a dead relay is still being asked. A relay that will
+  // not take it never blocks the edit.
   for (final category in publishableRelayCategories) {
     group('retiring a dropped ${category.name} relay', () {
       const keep = 'wss://default-a';
       const dropA = 'wss://custom-a.example.com';
       const dropB = 'wss://custom-b.example.com';
       const deletion = '{"kind":5,"scrub":true}';
+      final other = category == RelayCategory.inbox
+          ? RelayCategory.keyPackage
+          : RelayCategory.inbox;
       late MockRelayPreferencesService prefs;
       late MockRelayService relays;
       late ProviderContainer c;
@@ -290,12 +302,19 @@ void main() {
           ],
         );
         addTearDown(c.dispose);
-        // The republish is driven by this marker: recording its bump beside
-        // the relay calls orders the three steps against each other.
-        c.listen(
-          keyPackagePublisherInvalidatorProvider,
-          (_, _) => relays.methodCalls.add('republish'),
-        );
+        // A retirement outlives its container; none may leak into the next
+        // test's `droppedRelaysRetired`.
+        addTearDown(() async {
+          final gate = relays.publishEventGate;
+          if (gate != null && !gate.isCompleted) gate.complete();
+          await droppedRelaysRetired();
+        });
+        // The republish is driven by this marker: recording its bump in both
+        // logs orders it against the scrub's build and the relay calls.
+        c.listen(keyPackagePublisherInvalidatorProvider, (_, _) {
+          relays.methodCalls.add('republish');
+          prefs.log.add('republish');
+        });
         await c.read(_listOf(category).future);
       });
 
@@ -305,110 +324,199 @@ void main() {
         RelayCategory.profile => throw StateError('never published'),
       };
 
-      test('a removal deletes the list at that relay only, disconnects it, '
-          'then republishes', () async {
+      Iterable<String> disconnects() =>
+          relays.methodCalls.where((e) => e.startsWith('disconnectRelay:'));
+
+      test('a removal builds the deletion, republishes without waiting for '
+          'the relay, and disconnects it once the deletion settles', () async {
+        relays.publishEventGate = Completer<void>();
+
         expect(await notifier().removeRelay(dropA), isTrue);
 
-        expect(prefs.log.where((e) => e.startsWith('scrub:')), [
-          'scrub:${category.name}:$dropA',
-        ]);
-        expect(relays.publishedEvents, [deletion]);
+        expect(
+          prefs.log.where((e) => e.startsWith('scrub:') || e == 'republish'),
+          ['scrub:${category.name}:$dropA', 'republish'],
+          reason: 'the deletion is built before the new list exists',
+        );
         expect(relays.publishEventRelayCalls, [
           [dropA],
         ]);
-        expect(relays.methodCalls.take(3), [
+        expect(
+          relays.methodCalls,
+          ['publishEvent', 'republish'],
+          reason: 'the relay is still being asked, so it keeps its socket',
+        );
+
+        relays.publishEventGate!.complete();
+        await droppedRelaysRetired();
+
+        expect(relays.publishedEvents, [deletion]);
+        expect(relays.methodCalls, [
           'publishEvent',
-          'disconnectRelay:$dropA',
           'republish',
+          'disconnectRelay:$dropA',
         ]);
       });
 
-      test('a reset deletes the list at every relay it drops, disconnects '
-          'each, then republishes', () async {
+      test('a reset builds one deletion for every relay it drops, '
+          'republishes without waiting, then disconnects each', () async {
+        relays.publishEventGate = Completer<void>();
+
         await notifier().wipeAndReset();
 
         expect(await c.read(_listOf(category).future), isNot(contains(dropA)));
-        expect(prefs.log.where((e) => e.startsWith('scrub:')), [
-          'scrub:${category.name}:$dropA,$dropB',
-        ]);
-        expect(relays.publishedEvents, [deletion]);
+        expect(
+          prefs.log.where((e) => e.startsWith('scrub:') || e == 'republish'),
+          ['scrub:${category.name}:$dropA,$dropB', 'republish'],
+          reason: 'the deletion is built before the new list exists',
+        );
         expect(relays.publishEventRelayCalls, [
           [dropA, dropB],
         ]);
-        expect(relays.methodCalls.take(4), [
+        expect(relays.methodCalls, ['publishEvent', 'republish']);
+
+        relays.publishEventGate!.complete();
+        await droppedRelaysRetired();
+
+        expect(relays.publishedEvents, [deletion]);
+        expect(relays.methodCalls, [
           'publishEvent',
+          'republish',
           'disconnectRelay:$dropA',
           'disconnectRelay:$dropB',
-          'republish',
         ]);
-        expect(relays.methodCalls, isNot(contains('disconnectRelay:$keep')));
+      });
+
+      test('a deletion no relay takes still ends in the disconnect, and '
+          'nothing escapes or names a relay in the log', () async {
+        final logs = LogCapture.install();
+        // The reset drops only dropB: the removal took dropA first.
+        for (final (edit, dropped) in <(Future<void> Function(), String)>[
+          (() => notifier().removeRelay(dropA), dropA),
+          (() => notifier().wipeAndReset(), dropB),
+        ]) {
+          final gate = relays.publishEventGate = Completer<void>();
+          relays.methodCalls.clear();
+
+          await edit();
+          expect(relays.methodCalls, ['publishEvent', 'republish']);
+
+          gate.completeError(
+            const RelayServiceException('no relay took it: $dropA $dropB'),
+          );
+          await droppedRelaysRetired();
+
+          expect(
+            await c.read(_listOf(category).future),
+            isNot(contains(dropped)),
+          );
+          expect(relays.methodCalls, [
+            'publishEvent',
+            'republish',
+            'disconnectRelay:$dropped',
+          ]);
+        }
+        logs
+          ..assertContains('Relay removal scrub failed (best-effort)')
+          ..assertNoNeedles([dropA, dropB, 'no relay took it']);
+      });
+
+      test('a relay put back on either list before its deletion settles '
+          'keeps its socket', () async {
+        relays.publishEventGate = Completer<void>();
+        expect(await notifier().removeRelay(dropA), isTrue);
+        await notifier().addRelay(dropA);
+        relays.publishEventGate!.complete();
+        await droppedRelaysRetired();
+        expect(disconnects(), isEmpty);
+
+        relays.publishEventGate = Completer<void>();
+        await notifier().wipeAndReset();
+        // Listed on the other published list meanwhile.
+        await prefs.addRelay(other, dropB);
+        relays.publishEventGate!.complete();
+        await droppedRelaysRetired();
+
+        expect(disconnects(), [
+          'disconnectRelay:$dropA',
+        ], reason: 'only the relay on neither list is let go');
+      });
+
+      test('when the lists cannot be read again, every dropped relay is '
+          'disconnected', () async {
+        relays.publishEventGate = Completer<void>();
+        await notifier().wipeAndReset();
+        await prefs.addRelay(other, dropA);
+        prefs.listThrowsFor.add(other);
+        relays.publishEventGate!.complete();
+        await droppedRelaysRetired();
+
+        expect(disconnects(), [
+          'disconnectRelay:$dropA',
+          'disconnectRelay:$dropB',
+        ]);
       });
 
       test(
         'a reset that drops nothing sends and disconnects nothing',
         () async {
           await notifier().wipeAndReset();
+          await droppedRelaysRetired();
           relays.methodCalls.clear();
           prefs.log.clear();
 
           await notifier().wipeAndReset();
+          await droppedRelaysRetired();
 
           expect(prefs.log.where((e) => e.startsWith('scrub:')), isEmpty);
           expect(relays.methodCalls, isNot(contains('publishEvent')));
-          expect(
-            relays.methodCalls.where((e) => e.startsWith('disconnectRelay:')),
-            isEmpty,
-          );
+          expect(disconnects(), isEmpty);
         },
       );
 
+      // With nothing to deliver, the disconnect still waits for the lists'
+      // re-read, so it is not ordered against the republish: each edit's
+      // calls are pinned as a set, the edits in order.
       test('with no list on record nothing is sent, and the dropped relays '
           'are still disconnected', () async {
         prefs.nothingPublished = true;
 
         expect(await notifier().removeRelay(dropA), isTrue);
+        await droppedRelaysRetired();
+        final afterRemoval = relays.methodCalls.length;
         await notifier().wipeAndReset();
+        await droppedRelaysRetired();
 
         expect(relays.publishedEvents, isEmpty);
-        expect(relays.methodCalls, [
-          'disconnectRelay:$dropA',
-          'republish',
-          'disconnectRelay:$dropB',
-          'republish',
-        ]);
+        expect(
+          relays.methodCalls.sublist(0, afterRemoval),
+          unorderedEquals(['disconnectRelay:$dropA', 'republish']),
+        );
+        expect(
+          relays.methodCalls.sublist(afterRemoval),
+          unorderedEquals(['disconnectRelay:$dropB', 'republish']),
+        );
       });
 
       test('a deletion that cannot be built never blocks the edit', () async {
         prefs.scrubThrows = const RelayPreferencesException('down');
 
         expect(await notifier().removeRelay(dropA), isTrue);
+        await droppedRelaysRetired();
+        final afterRemoval = relays.methodCalls.length;
         await notifier().wipeAndReset();
+        await droppedRelaysRetired();
 
         expect(await c.read(_listOf(category).future), isNot(contains(dropB)));
         expect(relays.publishedEvents, isEmpty);
-        expect(relays.methodCalls, [
-          'disconnectRelay:$dropA',
-          'republish',
-          'disconnectRelay:$dropB',
-          'republish',
-        ]);
-      });
-
-      test('a deletion no relay takes never blocks the edit', () async {
-        relays.publishThrows = StateError('unreachable');
-
-        expect(await notifier().removeRelay(dropA), isTrue);
-        await notifier().wipeAndReset();
-
-        expect(await c.read(_listOf(category).future), isNot(contains(dropB)));
-        expect(relays.methodCalls, [
-          'publishEvent',
-          'disconnectRelay:$dropA',
-          'republish',
-          'publishEvent',
-          'disconnectRelay:$dropB',
-          'republish',
-        ]);
+        expect(
+          relays.methodCalls.sublist(0, afterRemoval),
+          unorderedEquals(['disconnectRelay:$dropA', 'republish']),
+        );
+        expect(
+          relays.methodCalls.sublist(afterRemoval),
+          unorderedEquals(['disconnectRelay:$dropB', 'republish']),
+        );
       });
     });
   }

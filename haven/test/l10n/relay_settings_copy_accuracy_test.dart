@@ -13,12 +13,14 @@
 //   never says exactly one list is empty.
 // * "When you remove a relay, Haven asks it to delete your old list": a relay
 //   dropped from the Inbox or KeyPackage list — removed, or reset away — is
-//   sent the deletion the relay-preferences service built for it, before it
-//   is disconnected. The sentence is checked against the notifiers' behaviour,
-//   so it reddens when the request stops being sent; what the deletion names
-//   is proved at the socket in `api.rs` (one name, split for width):
-//   the_removal_scrub_deletes_the_last_published_list_at_the_dropped_relay_
-//   only_via_real_ffi.
+//   sent the list deletion the relay-preferences service built for it, before
+//   it is disconnected. The sentence is checked against the notifiers'
+//   behaviour, so it reddens when that request stops being sent; it promises
+//   that request, not that it is the only one, so exactly what a removal
+//   publishes is pinned in `relay_preferences_provider_test.dart`. What the
+//   deletion names is proved at the socket in `api.rs` (one name, split for
+//   width): the_removal_scrub_deletes_the_last_published_list_at_the_dropped_
+//   relay_only_via_real_ffi.
 //
 // Each banned claim is proved non-vacuous against a FROZEN copy of the
 // sentence that made it, never a live ARB value. English only: no other
@@ -149,13 +151,24 @@ void main() {
                 : c.read(keyPackageRelaysProvider.notifier),
           );
 
+          // The delivery is not waited for by the edit; it is here.
+          await droppedRelaysRetired();
+
           expect(prefs.log.where((e) => e.startsWith('scrub:')), [
             'scrub:${category.name}:$dropped',
           ]);
-          expect(relays.publishedEvents, ['{"kind":5,"scrub":true}']);
-          expect(relays.publishEventRelayCalls, [
-            [dropped],
-          ]);
+          // The mock answers at once, so its two logs pair call by call.
+          expect(
+            [
+              for (var i = 0; i < relays.publishedEvents.length; i++)
+                (
+                  relays.publishedEvents[i],
+                  relays.publishEventRelayCalls[i].join(' '),
+                ),
+            ],
+            contains(('{"kind":5,"scrub":true}', dropped)),
+            reason: 'the list deletion is sent to the relay removed',
+          );
           expect(
             relays.methodCalls.indexOf('publishEvent'),
             lessThan(relays.methodCalls.indexOf('disconnectRelay:$dropped')),

@@ -138,7 +138,10 @@ enum DisclosureState {
   unknown,
 }
 
-/// Whether Android battery optimization applies to Haven.
+/// Whether Android battery optimization applies to Haven, as Android last
+/// answered: a probe that fails reads the answer it last recorded
+/// (`BackgroundLocationManager.refreshBatteryOptimizationDenied`), and
+/// not-applied when none was, so a failure is never told apart here.
 enum BatteryOptimization {
   /// It applies.
   applied,
@@ -148,9 +151,6 @@ enum BatteryOptimization {
 
   /// Not an Android device.
   notApplicable,
-
-  /// The platform did not answer.
-  unknown,
 }
 
 /// What the report says, all of it coarse and typed.
@@ -373,7 +373,6 @@ String _battery(BatteryOptimization state) => switch (state) {
   BatteryOptimization.applied => 'applied',
   BatteryOptimization.notApplied => 'not-applied',
   BatteryOptimization.notApplicable => 'not-applicable',
-  BatteryOptimization.unknown => 'unknown',
 };
 
 String _reachability(OwnReachability reachability) => switch (reachability) {
@@ -470,13 +469,11 @@ Future<DiagnosticReport> _assemble(Ref ref) async {
           await _orNull(ref.refresh(iosLocationPermissionProvider.future)),
         )
       : LocationPermissionTier.unknown;
+  // Never fails: a failed probe answers from the recorded flag.
   final battery = android
-      ? switch (await _orNull(
-          ref.refresh(batteryOptimizationDeniedProvider.future),
-        )) {
+      ? switch (await ref.refresh(batteryOptimizationDeniedProvider.future)) {
           true => BatteryOptimization.applied,
           false => BatteryOptimization.notApplied,
-          null => BatteryOptimization.unknown,
         }
       : BatteryOptimization.notApplicable;
   // Refreshed too: not every path that records an acceptance invalidates it.

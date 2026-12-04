@@ -19,11 +19,20 @@ class DiagnosticReportPage extends ConsumerWidget {
   /// Creates the diagnostic report page.
   const DiagnosticReportPage({super.key});
 
+  /// Confirms as the public-key copies do (`npub_qr_code.dart`).
   Future<void> _copy(BuildContext context, String text) async {
-    final copied = AppLocalizations.of(context).diagnosticReportCopied;
     final messenger = ScaffoldMessenger.of(context);
+    final l10n = AppLocalizations.of(context);
+    await HapticFeedback.mediumImpact();
     await Clipboard.setData(ClipboardData(text: text));
-    messenger.showSnackBar(SnackBar(content: Text(copied)));
+    if (!context.mounted) return;
+    messenger.showSnackBar(
+      SnackBar(
+        content: Text(l10n.diagnosticReportCopied),
+        duration: const Duration(seconds: 2),
+        behavior: SnackBarBehavior.floating,
+      ),
+    );
   }
 
   @override

@@ -2091,15 +2091,22 @@ kind for `refuse`, `drop` and `stall`.
 
 Every relay dropped from the inbox list, by the removal (D) or the restore
 (E), is sent one NIP-09 kind 5 naming the last inbox list Haven published and
-its coordinate, before it is disconnected and before the smaller list is
-republished. `green` (D) is offered it exactly once and then serves no inbox
+its coordinate. The deletion is built before the smaller list is republished,
+so it names the old list; it is delivered without holding the edit, which
+republishes at once, and the relay is disconnected once that delivery settles
+unless either list then holds it (every relay D and E drop stays on the
+KeyPackage list, so none is). Each step's wire evidence includes the end of
+that delivery (`droppedRelaysRetired`), so the counts below are final when
+read. `green` (D) is offered it exactly once and then serves no inbox
 list; R2 (E) keeps exactly one deletion and serves no inbox list; `refuse`,
 `drop` and `stall` (E) are offered it one to three times: an attempt whose
 send outlasts its 10 s bound is retried even though R2 took the event, and
 whether the pool's own 10 s wait for a silent relay's `OK` ends first is a
 race. A relay the edit kept, `lookup` and R1, is sent no deletion. At D and
 E, `wire evidence seen: false` can also mean the dropped relay still serves
-the old inbox list: the scrub was not sent, or the relay ignored it.
+the old inbox list (the scrub was not sent, or the relay ignored it), or that
+the scrub's delivery had not ended: its ladder is at most 49 s, inside the
+step's settle bound.
 
 The test reads each fault relay over its own socket with control verbs
 (`HAVEN_FAULT_OFFERS`: events offered per kind, the app's sockets only;
