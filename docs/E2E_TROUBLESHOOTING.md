@@ -1695,7 +1695,7 @@ closed`; all three are in the CONTEXT block):
 | a disturbance, then `cycle trigger=stream-error` within ~5 s, and still no delivery-driven publish | the recovery ran and the platform still did not deliver — look at the emulator's GNSS feed and at `dumpsys location`, not at the FGS |
 | a disturbance and NO `stream-error` cycle after it | the recovery did not run. Check `_scheduleStreamErrorRearm`'s two callers, the one-per-registration allowance (`_streamErrorRearmSpent`, restored only by a NEW fix) and whether `onDestroy` had already started |
 | two `stream-error` cycles under `kMinFixRequestInterval` apart (step 7 fails on this by itself) | a re-arm loop, or an allowance being restored by something other than a delivery |
-| no disturbance at all (the CONTEXT block says so explicitly) | the provider was up throughout, so this is a cadence defect in the FGS itself — start at the `registration armed (Ns)` lines and the interval they asked for |
+| no disturbance at all (the CONTEXT block says so explicitly) | the provider was up throughout, so this is a cadence defect in the FGS itself — start at the `registration armed (Ns, fix …)` lines and the interval they asked for |
 
 **A recovery registration is legitimately shorter than 62 s**, because it asks for
 the REMAINDER of the interval the platform killed. Steps (5) and (7) attribute that
@@ -1707,9 +1707,21 @@ under later `trigger=delivery` cycles (the red capture's own shape, harmless the
 only because the request was 128 s). Below 62 s is allowed only for a
 `stream-error`-armed request, never below `kMinFixRequestInterval` (31 s), and the
 delivery after such a registration is measured against 90 % of what THAT
-registration asked for. On every other cycle the 62 s / 55 s floors are unchanged —
+registration asked for, counted from the fix it followed rather than from the arm,
+and never above 55 s. On S+ the platform measures a new request's first delivery
+from its last location (`docs/POWER_EFFICIENCY_PLAN.md` §2.2); a steady-state arm
+follows its fix by under a second, but a recovery arms at least
+`kStreamErrorRearmDelay` after the stream died — run 46116377002's recovery asked
+for 53 s, ~13 s after its fix, and was delivered, correctly, 43.6 s after the arm, which the
+arm-anchored floor (47 s) failed. (That age is inferred, not logged — that build
+printed none — from when the UI's 1 s registration ended, ~08:09:37.5, so the line
+would have read `-12s` or `-13s`; the run passes the anchored floor either way.) The arm line carries that age as `fix -Ns`
+(`none` with no fix in hand, which leaves the arm as the anchor); a recovery arm
+without the field fails step (7) as a grammar change rather than fall back to a
+floor the platform does not apply. On every other cycle the 62 s / 55 s floors are unchanged —
 including the 40 s registration run 34511084722 produced from a delivery-driven
-cycle, which stays a failure (self-test fixtures `(34c)`, `(34e)`, `(70)`, `(71e)`).
+cycle, which stays a failure even with a fix age on its line (self-test fixtures
+`(34c)`, `(34e)`, `(70)`, `(71e)`, `(71q)`; the recovery's anchor is `(71m)`–`(71p)`).
 
 **One shape is deliberately NOT carved out**, so it is not rediscovered as a
 regression: a *watchdog* re-aim on a suspect registration with nothing due asks for
@@ -1999,7 +2011,11 @@ dropped by the input dispatcher — the lane's first device run lost its cancel
 BACK that way. System error dialogs are hidden before the first round, as in
 the launch gate, so another process's "isn't responding" dialog cannot take
 that focus; with none to show, Android kills a foreground app that stops
-responding, so Haven's own ANR still fails the drive (product).
+responding, so Haven's own ANR still fails the drive (product). A dialog the
+boot decided before the setting applied is waited out first, as the launch
+gate does (`pp_settle_errors`: no process the activity manager holds in an
+error state, `CLOSE_SYSTEM_DIALOGS` sent while one is; job 137248796793 lost
+its picker's 60 s to such a dialog).
 
 | rc | Line | Meaning | Action |
 |---|---|---|---|
@@ -2012,7 +2028,7 @@ responding, so Haven's own ANR still fails the drive (product).
 | 2 | `MapShell never took its Android pause branch …` | background sharing was not on at the pause (or the C6 marker moved): root cause A's precondition was not exercised | fix the scenario or the marker; never re-run to green |
 | 2 | `harness: no thumbnail selector matched …(rids: …)` / `harness: an activity the picker rules do not know took the front … (<component>)` / `the marker sequence broke …` / `round <n>: run-as could not record the round on the device …` / `the drive passed but reported … round count` / `run-single-avd-scenario.sh refused its configuration (rc 2)` | the selectors or picker rules (a newer Photopicker module, say), the Dart↔sidecar protocol (the drive arms nothing, and prints no END, before the sidecar's `files/pp_recorded_<n>` exists, so a refused `run-as` holds it until its own bound), or the lane's configuration | fix the harness; never re-run to green |
 | 2 | `gallery (API …): the device refused a gallery fixture's push …` / `… the media store refused the gallery query …` / `… the media store answered but never listed both gallery fixtures …` | the device answered, but the seeding method did not work on that system image | fix `pp_seed_gallery`; never re-run to green |
-| 3 | `gallery (API …): adb gave no answer …` / `… the media store had no shared storage attached …` / `emulator-5554 did not come online …` / `hide_error_dialogs did not read back 1` / `emulator-5554 was gone when the drive ended …` | infrastructure | re-run |
+| 3 | `gallery (API …): adb gave no answer …` / `… the media store had no shared storage attached …` / `emulator-5554 did not come online …` / `hide_error_dialogs did not read back 1` / `no read of the activity manager's processes within 30 s showed none in an error state (last read: <whose> process held as …)` / `emulator-5554 was gone when the drive ended …` | infrastructure | re-run |
 
 A sidecar failure reds the job even when the drive passed. When the sidecar's
 verdict is harness and the drive failed too, the line ends `; the drive also
