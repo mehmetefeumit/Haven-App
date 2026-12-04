@@ -13,13 +13,13 @@
 # `nightly` is called by soak-nightly.yml, once per matrix slot with that
 # slot's `slot` and `seed`; the nightly scenarios have LANE execution only
 # there, never on a pull request, so a green PR lane is not coverage of them.
-# `weekly` has no scheduler until Phase 4 (`soak-weekly.yml`), so its four
-# weekly-only arms have no lane execution: S05 `kill-receive-auto-commit` and
-# S25 `dead-and-silent-relays` are swept by `tests/oracles.rs` on every
-# commit, and the two whose bounds start at the 684-second silence window
-# (S03 `lost-commit-unnamed`, S17 `full-intake`) are outside the crate's
-# sweep and run under `scripts/run_soak_local.sh` alone. No arm is expected
-# red: `EXPECTED_RED` in `tests/oracles.rs` is empty.
+# `weekly` is called by soak-weekly.yml, one slot every Sunday, and is the
+# only lane execution of its weekly-only arms: S05 `kill-receive-auto-commit`,
+# S25, S27, S28 and S29 (each also swept by `tests/oracles.rs` on every
+# commit), and the two whose bounds start at the 684-second silence window
+# (S03 `lost-commit-unnamed`, S17 `full-intake`), which are outside the
+# crate's sweep. No arm is expected red: `EXPECTED_RED` in
+# `tests/oracles.rs` is empty.
 #
 # # The bounds, innermost first (check_e2e_step_timeout_ordering.sh)
 #
@@ -28,7 +28,7 @@
 #                (pr: 1320 s). The rig owns it; `tests/budget.rs` proves the
 #                priced run fits. It is a ceiling of worst-case product
 #                constants, not an expectation: a healthy pr run measures about
-#                twenty seconds.
+#                seventy seconds.
 #   deadline     run-with-deadline.sh 23m / 114m / 300m — above the run budget
 #                so a hung run is killed with time left to finalise, and
 #                ATTRIBUTABLE where a bare 124 would not be.
@@ -67,7 +67,7 @@ on:
         required: true
         type: string
       # Both optional so ci.yml's `profile: pr` call stays valid unchanged.
-      # `slot` keys the nightly artifact: four matrix slots in one run would
+      # `slot` keys a scheduler's artifact: four matrix slots in one run would
       # otherwise upload four artifacts of one name, and since upload-artifact
       # v4 the second is a 409 that reds a slot for a reason unrelated to the
       # soak.
@@ -281,8 +281,8 @@ jobs:
 
   # ---------------------------------------------------------------------------
   # weekly — every registered scenario, including S17's full-intake arm, whose
-  # bound alone starts at the engine's 684 s silence window. No scheduler
-  # dispatches this until Phase 4 (soak-weekly.yml).
+  # bound alone starts at the engine's 684 s silence window. Dispatched by
+  # soak-weekly.yml, once per matrix slot.
   # ---------------------------------------------------------------------------
   e2e_soak_core_weekly:
     name: e2e_soak_core_weekly
@@ -295,6 +295,7 @@ jobs:
     env:
       HAVEN_LOGSCAN: "true"
       HAVEN_LOGSCAN_PROFILE: host
+      HAVEN_SOAK_SEED: ${{ inputs.seed }}
 
     steps:
       - name: Checkout
@@ -339,7 +340,7 @@ jobs:
         if: ${{ !cancelled() && steps.soak.outcome != 'skipped' }}
         uses: actions/upload-artifact@v6
         with:
-          name: soak-core-weekly-${{ github.run_id }}
+          name: soak-core-weekly-${{ inputs.slot }}-${{ github.run_id }}
           path: ${{ runner.temp }}/soak-upload/
           retention-days: 14
           if-no-files-found: error

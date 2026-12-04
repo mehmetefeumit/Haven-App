@@ -39,13 +39,18 @@ use rand::{Rng, SeedableRng};
 
 use crate::nemesis::types::{ClosedPrefix, DeviceOp, Fault, Op, Schedule, ScheduledOp};
 use crate::profiles::{ProfileSpec, WorldShape};
-use crate::rig::{DeviceTag, KillKind, RelayTag};
+use crate::rig::{CircleTag, DeviceTag, KillKind, RelayTag};
 
 /// Scheduled faults per relay plane over one run.
 const FAULTS_PER_RELAY: usize = 2;
 
 /// Scheduled device events per device over one run.
 const EVENTS_PER_DEVICE: usize = 1;
+
+/// One location send for every this many scheduled faults, made while the
+/// fault stands: one per relay plane, which is what the nightly's slack holds
+/// at a send's priced ceiling (`tests/budget.rs`).
+const FAULTS_PER_SEND: usize = FAULTS_PER_RELAY;
 
 /// The text of a scheduled `NOTICE`.
 ///
@@ -166,7 +171,15 @@ impl Generator {
             // Faults first, then device events: a device event inside an active
             // outage would be graded against two causes at once.
             if slot < u64::try_from(shape.relays * FAULTS_PER_RELAY).unwrap_or(0) {
-                ops.push(self.fault_in_slot(shape, base, span));
+                let fault = self.fault_in_slot(shape, base, span);
+                ops.push(fault);
+                // On the fault's own tick and after it in the list, so the
+                // world applies the fault first and nothing heals it before
+                // the send is made: traffic meets the fault, not the
+                // recovered world the slot's probe grades.
+                if slot % FAULTS_PER_SEND as u64 == 0 {
+                    ops.push(self.send_during(shape, fault.tick));
+                }
             } else {
                 ops.extend(self.device_event_in_slot(shape, base, span));
             }
@@ -211,6 +224,21 @@ impl Generator {
             // Inside the slot by construction: offset < span/2 and hold <=
             // span/4, so the heal lands before the slot's probe.
             heal_at: Some(tick + hold),
+        }
+    }
+
+    /// One location send on `tick`, from a device and for a circle the world
+    /// has.
+    fn send_during(&mut self, shape: &WorldShape, tick: u64) -> ScheduledOp {
+        let device = self.rng.gen_range(0..shape.members);
+        let circle = self.rng.gen_range(0..shape.circles);
+        ScheduledOp {
+            tick,
+            op: Op::Send {
+                device: DeviceTag::new(u32::try_from(device).unwrap_or(0)),
+                circle: CircleTag::new(u32::try_from(circle).unwrap_or(0)),
+            },
+            heal_at: None,
         }
     }
 
@@ -300,7 +328,9 @@ mod tests {
                 // Only a fault can be healed: the world refuses anything else,
                 // and a heal that quietly did not happen leaves every bound
                 // derived from it a fiction.
-                Op::Device { .. } | Op::Probe => assert_eq!(scheduled.heal_at, None),
+                Op::Device { .. } | Op::Probe | Op::Send { .. } => {
+                    assert_eq!(scheduled.heal_at, None);
+                }
                 // Arm-applied only: a schedule that partitioned one device
                 // would grade an arm against two causes at once.
                 Op::DeviceFault { .. } => panic!("the generator mints no per-device fault"),
@@ -375,6 +405,11 @@ mod tests {
                 Op::Device { device, .. } => assert!(
                     (device.ordinal() as usize) < shape.members,
                     "an event named a device the world lacks"
+                ),
+                Op::Send { device, circle } => assert!(
+                    (device.ordinal() as usize) < shape.members
+                        && (circle.ordinal() as usize) < shape.circles,
+                    "a send named a device or a circle the world lacks"
                 ),
                 Op::Probe => {}
                 Op::DeviceFault { .. } => panic!("the generator mints no per-device fault"),
@@ -544,6 +579,35 @@ mod tests {
                 "no seed ever drew {}",
                 fault.label()
             );
+        }
+    }
+
+    #[test]
+    fn every_send_is_made_while_its_fault_stands_and_one_per_relay() {
+        // Over every profile and several seeds: the count is the price
+        // `tests/budget.rs` charges, and the placement is the whole claim.
+        for name in ProfileName::ALL {
+            let spec = ProfileSpec::embedded(name).expect("an embedded profile");
+            for seed in 0..16 {
+                let schedule = Generator::new(spec.clone(), seed).schedule(&spec.world);
+                let ops = schedule.ops();
+                let sends: Vec<usize> = (0..ops.len())
+                    .filter(|&index| matches!(ops[index].op, Op::Send { .. }))
+                    .collect();
+                assert_eq!(sends.len(), spec.world.relays, "one send per relay plane");
+                for index in sends {
+                    let fault = index
+                        .checked_sub(1)
+                        .map(|before| ops[before])
+                        .expect("a send follows its fault");
+                    assert!(
+                        matches!(fault.op, Op::Fault { .. })
+                            && fault.tick == ops[index].tick
+                            && fault.heal_at.is_some_and(|heal| heal > fault.tick),
+                        "a send is placed on its fault's tick, after it, before its heal"
+                    );
+                }
+            }
         }
     }
 

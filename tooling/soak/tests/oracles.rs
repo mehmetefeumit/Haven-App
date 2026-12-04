@@ -61,6 +61,8 @@ use haven_soak::scenarios::s24_routing_collision::uncollided_control;
 use haven_soak::scenarios::s25_silent_relays::answering_control;
 use haven_soak::scenarios::s26_identity_planes::no_pool_control;
 use haven_soak::scenarios::s27_gated_inbox_welcome::ungated_control;
+use haven_soak::scenarios::s28_invite_into_live_circle::acked_control;
+use haven_soak::scenarios::s29_large_circle::ungrown_control;
 use haven_soak::scenarios::Scenario;
 use haven_soak::timeline::Timeline;
 
@@ -1390,7 +1392,7 @@ const EXPECTED_RED: [(Scenario, &str); 0] = [];
 
 /// Every (scenario, arm) the sweep below runs, written out so that an arm added
 /// to a scenario without a test here fails rather than widening a loop.
-const SWEPT: [(Scenario, &str); 66] = [
+const SWEPT: [(Scenario, &str); 70] = [
     (Scenario::RelayOutage, "single-relay-outage"),
     (Scenario::RelayOutage, "all-relay-outage"),
     (Scenario::RelayOutage, "rolling-outage"),
@@ -1475,6 +1477,16 @@ const SWEPT: [(Scenario, &str); 66] = [
     (Scenario::SilentRelays, "dead-and-silent-relays"),
     (Scenario::IdentityPlanes, "identity-planes-under-faults"),
     (Scenario::GatedInboxWelcome, "gated-inbox-welcome"),
+    (
+        Scenario::InviteIntoLiveCircle,
+        "invite-commit-unacknowledged",
+    ),
+    (
+        Scenario::InviteIntoLiveCircle,
+        "invite-across-an-offline-member",
+    ),
+    (Scenario::InviteIntoLiveCircle, "invite-welcome-refused"),
+    (Scenario::LargeCircle, "large-roster"),
 ];
 
 /// The world one arm is run in: the PR profile's own shape, widened only where
@@ -1996,6 +2008,71 @@ async fn s27_an_inbox_nothing_gates_proves_nothing() {
         .await
         .expect("the scenario runs");
     floor_is_unusable(&report);
+
+    world.teardown().await.expect("teardown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s28_invite_commit_unacknowledged_holds() {
+    happy_path(
+        Scenario::InviteIntoLiveCircle,
+        "invite-commit-unacknowledged",
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s28_invite_across_an_offline_member_holds() {
+    happy_path(
+        Scenario::InviteIntoLiveCircle,
+        "invite-across-an-offline-member",
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s28_invite_welcome_refused_holds() {
+    happy_path(Scenario::InviteIntoLiveCircle, "invite-welcome-refused").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s28_an_invite_every_relay_acknowledges_proves_nothing() {
+    // The mis-configuration: no plane swallows the Add's `OK`, so it is
+    // confirmed in its own call, its Welcome goes at once, and the pending
+    // commit the arm exists to hold never arises.
+    let mut world = build_shaped_world(&shape_for("invite-commit-unacknowledged")).await;
+
+    let report = acked_control(&mut world, pr_tick())
+        .await
+        .expect("the scenario runs");
+    floor_is_unusable(&report);
+    assert!(
+        report.floor == Verdict::Failed(Finding::FloorUnmet(FloorTerm::FaultsApplied)),
+        "no fault was applied, and that is the first term to go unmet"
+    );
+
+    world.teardown().await.expect("teardown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s29_large_roster_holds() {
+    happy_path(Scenario::LargeCircle, "large-roster").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s29_a_circle_grown_by_nobody_proves_nothing() {
+    // The mis-configuration: grown to the world's own roster, so no Add is
+    // made and no epoch is crossed.
+    let mut world = build_shaped_world(&shape_for("large-roster")).await;
+
+    let report = ungrown_control(&mut world, pr_tick())
+        .await
+        .expect("the scenario runs");
+    floor_is_unusable(&report);
+    assert!(
+        report.floor == Verdict::Failed(Finding::FloorUnmet(FloorTerm::EpochsCrossed)),
+        "no Add was made, and that is the first term to go unmet"
+    );
 
     world.teardown().await.expect("teardown");
 }
@@ -2825,7 +2902,7 @@ fn every_registered_scenario_has_a_mis_configuration_control() {
     // The controls above, by the scenario each one controls. Written out
     // so that a scenario added to the registry without a control fails here
     // rather than inheriting somebody else's.
-    const CONTROLLED: [Scenario; 25] = [
+    const CONTROLLED: [Scenario; 27] = [
         Scenario::RelayOutage,
         Scenario::ReceiverPartition,
         Scenario::LostCommit,
@@ -2851,6 +2928,8 @@ fn every_registered_scenario_has_a_mis_configuration_control() {
         Scenario::SilentRelays,
         Scenario::IdentityPlanes,
         Scenario::GatedInboxWelcome,
+        Scenario::InviteIntoLiveCircle,
+        Scenario::LargeCircle,
     ];
     assert!(
         CONTROLLED.len() == Scenario::REGISTRY.len(),

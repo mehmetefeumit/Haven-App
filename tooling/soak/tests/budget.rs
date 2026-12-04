@@ -77,6 +77,19 @@ fn scheduled_probes(spec: &ProfileSpec) -> u32 {
     .unwrap_or(u32::MAX)
 }
 
+/// How many location sends the background schedule makes into a fault.
+fn scheduled_sends(spec: &ProfileSpec) -> u32 {
+    let schedule = Generator::new(spec.clone(), PRICING_SEED).schedule(&spec.world);
+    u32::try_from(
+        schedule
+            .ops()
+            .iter()
+            .filter(|scheduled| matches!(scheduled.op, Op::Send { .. }))
+            .count(),
+    )
+    .unwrap_or(u32::MAX)
+}
+
 /// What the NEMESIS phase costs, priced the way an arm is priced.
 ///
 /// The driver walks the schedule before it runs a single arm, and that walk is
@@ -84,13 +97,16 @@ fn scheduled_probes(spec: &ProfileSpec) -> u32 {
 /// O1/O2/O6/O7 round over the settled world (O7 waits for nothing, so it adds
 /// no term). Every one of those rounds is graded
 /// at `Recovery::Reconnect`, because a slot may have healed a dropped endpoint
-/// and the pool's own ladder is then in the path.
+/// and the pool's own ladder is then in the path. Each location send the
+/// schedule makes into a fault waits at most one connect and one
+/// acknowledgement window before the walk goes on.
 ///
 /// One round-trip budget per ROUND, which is exactly the model
 /// `Arm::deadline` uses — the two halves of a run have to be priced in the same
 /// units or the sum means nothing.
 fn nemesis_cost(spec: &ProfileSpec) -> Duration {
     bounds::round_trip(Recovery::Reconnect) * scheduled_probes(spec)
+        + bounds::faulted_location_send() * scheduled_sends(spec)
         + bounds::quiescence(Recovery::Reconnect, tick(spec))
         + bounds::round_trip(Recovery::Reconnect)
 }
@@ -124,13 +140,19 @@ fn the_nemesis_phase_is_priced_from_the_schedule_the_run_walks() {
             "a schedule with no probe round grades nothing at all, and the \
              background phase would then be a walk nobody looked at"
         );
+        let sends = scheduled_sends(&spec);
+        assert!(
+            sends > 0,
+            "a schedule that sends nothing into a fault faults an idle world"
+        );
         assert!(
             nemesis_cost(&spec)
                 == bounds::round_trip(Recovery::Reconnect) * probes
+                    + bounds::faulted_location_send() * sends
                     + bounds::quiescence(Recovery::Reconnect, tick(&spec))
                     + bounds::round_trip(Recovery::Reconnect),
-            "the phase's price is its probe rounds plus its teardown round, and \
-             nothing else"
+            "the phase's price is its probe rounds, its sends into a fault and \
+             its teardown round, and nothing else"
         );
     }
     // Seed-independent: the slot count is a property of the world's shape, so a

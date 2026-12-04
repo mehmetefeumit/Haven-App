@@ -2239,9 +2239,10 @@ jobs:
       # deadline and uploads only after it (L4); every such job also scans in a
       # step of its own that the drive's outcome cannot switch off (L7); the
       # profiles nest over (scenario, arm) pairs (L5); the TOML's deadline
-      # equals the workflow's literal (L6); and soak-nightly.yml calls the
-      # nightly profile with per-slot seeds, off every other cron,
-      # non-cancelling, each checkout granted, one artifact name per slot (L8).
+      # equals the workflow's literal (L6); and soak-nightly.yml and
+      # soak-weekly.yml call the nightly and the weekly profile with per-slot
+      # seeds, off every other cron, non-cancelling, each checkout granted,
+      # one artifact name per slot (L8).
       - name: Soak lane is reached and its numbers agree
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         run: bash scripts/ci/check_soak_lane_reachable.sh
