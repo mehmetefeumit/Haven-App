@@ -1228,6 +1228,9 @@ echo $(( $(cat "${S}/clock") + ${STUB_TICK:-1} )) > "${S}/clock"
 [[ "${1:-}" == -s ]] && shift 2
 if [[ -f "${S}/offline" ]]; then echo "error: device offline" >&2; exit 1; fi
 PKG=com.oblivioustech.haven
+# The MediaProvider module as Google ships it; STUB_AOSP_PICKER, as AOSP builds it.
+MP=com.google.android.providers.media.module
+[[ -z "${STUB_AOSP_PICKER:-}" ]] || MP=com.android.providers.media.module
 # STUB_BOOT_DIALOG=<title>: an error dialog the boot raised before the gate set
 # hide_error_dialogs, in front of every screen and holding input focus until
 # CLOSE_SYSTEM_DIALOGS (never, with STUB_BOOT_DIALOG_STUCK). The activity
@@ -1251,14 +1254,14 @@ pnode() { # <pkg> <resource-id> <desc> <bounds>
 picker_pkg() {
   case "${STUB_PICKER_COMPONENT:-photopicker}" in
     documentsui) echo com.google.android.documentsui ;;
-    *) echo com.google.android.providers.media.module ;;
+    *) echo "${MP}" ;;
   esac
 }
 picker_rid() {
   [[ -z "${STUB_PICKER_UNKNOWN:-}" ]] || { echo "$(picker_pkg):id/unknown_grid_item"; return; }
   case "${STUB_PICKER_COMPONENT:-photopicker}" in
     documentsui) echo com.google.android.documentsui:id/icon_thumb ;;
-    *) echo com.google.android.providers.media.module:id/icon_thumbnail ;;
+    *) echo "${MP}:id/icon_thumbnail" ;;
   esac
 }
 # The activity a screen is.
@@ -1267,9 +1270,9 @@ component_of() {
   case "$1" in
     picker) case "${STUB_PICKER_COMPONENT:-photopicker}" in
         documentsui) c='com.google.android.documentsui/com.android.documentsui.picker.PickActivity' ;;
-        getcontent) c='com.google.android.providers.media.module/com.android.providers.media.photopicker.PhotoPickerGetContentActivity' ;;
+        getcontent) c="${MP}/com.android.providers.media.photopicker.PhotoPickerGetContentActivity" ;;
         unknown) c='com.android.photopicker/com.android.photopicker.MainActivity' ;;
-        *) c='com.google.android.providers.media.module/com.android.providers.media.photopicker.PhotoPickerActivity' ;;
+        *) c="${MP}/com.android.providers.media.photopicker.PhotoPickerActivity" ;;
       esac ;;
     ucrop) c="${PKG}/com.yalantis.ucrop.UCropActivity" ;;
   esac
@@ -1973,11 +1976,11 @@ print(json.dumps({k[0]: "Get Started", k[1]: "Create My Identity", k[2]: "Not no
   _scenario "a device that is not en-US is infrastructure" 3 setup-held map STUB_LOCALE=fr-FR
   _scenario "a device that will not go offline is infrastructure" 3 setup-held map STUB_AIRPLANE_STUCK=1
   # The AOSP job's device has no Google Play services, and the gate checks it
-  # has none before any leg; the candidate's crash at start is only there to
-  # end the run as soon as a leg has begun on it.
-  _scenario "a device without Google Play services passes the AOSP job's precondition and the legs run" 1 crash-at-start map LAUNCH_GATE_NO_GOOGLE=1
+  # has none before any leg; every leg then runs there, both photo rounds
+  # through the MediaProvider module as AOSP builds it.
+  _scenario "a device without Google Play services passes the AOSP job's precondition and every leg" 0 setup-held map LAUNCH_GATE_NO_GOOGLE=1 STUB_AOSP_PICKER=1
   _has "…said so" "no Google Play services or Play Store on the device"
-  _has "…and the first leg ran on it" "leg: fresh; state: launch"
+  _has "…and both photo rounds applied through the AOSP-built Photo Picker, by its thumbnail id" "photo: onboarding=ok map=ok picker=photopicker-rid ucrop=rid"
   _scenario "Google Play services on the AOSP job's device is a harness failure, before any leg" 2 setup-held map LAUNCH_GATE_NO_GOOGLE=1 STUB_GMS=1
   _has "…named as such" "the job declares a device without Google Play services (LAUNCH_GATE_NO_GOOGLE=1) and booted one with them"
   _has "…and no leg ran" "legs passed: none"
@@ -1985,7 +1988,8 @@ print(json.dumps({k[0]: "Get Started", k[1]: "Create My Identity", k[2]: "Not no
   _scenario "a LAUNCH_GATE_NO_GOOGLE that is neither 1 nor unset is a usage error" 2 setup-held map LAUNCH_GATE_NO_GOOGLE=true
   _lacks "…the device is never asked" "device ready"
   # The workflow declares the no-Google device exactly where it boots AOSP's
-  # `default` image and nowhere else, and keeps one such job.
+  # `default` image and nowhere else, and keeps one such job and one Google
+  # image job: dropping either image is a decision, never an edit's accident.
   ran=$(( ran + 1 ))
   local wf_pairs
   wf_pairs="$(awk '
@@ -1994,11 +1998,11 @@ print(json.dumps({k[0]: "Get Started", k[1]: "Create My Identity", k[2]: "Not no
     job != "" && /^      LAUNCH_GATE_NO_GOOGLE: "1"$/ { ng = 1 }
     END { if (job != "") print job, tgt, ng }
   ' "${SCRIPT_DIR}/../../../.github/workflows/launch-gate-android.yml" | awk '$2 != "-"')"
-  if [[ -n "${wf_pairs}" ]] && grep -q ' default 1$' <<<"${wf_pairs}" \
+  if grep -q ' default 1$' <<<"${wf_pairs}" && grep -q ' google_apis 0$' <<<"${wf_pairs}" \
      && ! grep -Evq ' (default 1|google_apis 0)$' <<<"${wf_pairs}"; then
-    echo "  PASS launch-gate-android.yml declares the no-Google device on its AOSP job only, and keeps one"
+    echo "  PASS launch-gate-android.yml declares the no-Google device on its AOSP job only, and keeps one AOSP and one Google image job"
   else
-    printf '  FAIL launch-gate-android.yml: every emulator job must boot one target, google_apis without LAUNCH_GATE_NO_GOOGLE or default with it, and one must be default (job target declared):\n%s\n' "${wf_pairs:-<no emulator job found>}" >&2; fails=1
+    printf '  FAIL launch-gate-android.yml: every emulator job must boot one target, google_apis without LAUNCH_GATE_NO_GOOGLE or default with it, and at least one of each must remain (docs/LAUNCH_GATE.md says why each image runs) (job target declared):\n%s\n' "${wf_pairs:-<no emulator job found>}" >&2; fails=1
   fi
   # The AOSP image's Photo Picker is the MediaProvider module AOSP builds
   # (packages/providers/MediaProvider's manifest package), without Google's

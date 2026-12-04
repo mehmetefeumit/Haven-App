@@ -21,16 +21,17 @@ closes that gap.
 
 ### What runs, and where
 
-`.github/workflows/launch-gate-android.yml` is five jobs: `Release APK:
+`.github/workflows/launch-gate-android.yml` is four jobs: `Release APK:
 build or fetch the candidate` (the build, the upgrade sources, one
 short-lived artifact of the run carrying the APKs and the prepared
-directories — no log), `Release APK: launch, relaunch and upgrade (API 34)`,
-`(API 35)` and `(API 34, no Google APIs)` in parallel (35 is Haven's
-targetSdk on Android 15, where edge-to-edge is enforced; the third boots
-AOSP's `default` image, which has no Google Play services, as the de-Googled
-devices Haven ships for have none; `check_android_sdk_provisioned.sh` allows
-one image per job), and `Release APK: tested digests`, which needs all three.
-It is called from:
+directories — no log), `Release APK: launch, relaunch and upgrade (API 34,
+no Google APIs)` and `(API 35)` in parallel, and `Release APK: tested
+digests`, which needs both. API 34 boots AOSP's `default` image, which has no
+Google Play services, as the de-Googled devices Haven ships for have none;
+API 35, Haven's targetSdk on Android 15, where edge-to-edge is enforced, boots
+Google's `google_apis` image, so the app is also launched beside Play
+services (`check_android_sdk_provisioned.sh` allows one image per job). It is
+called from:
 
 | Caller | Candidate | Signing | Previous release |
 |---|---|---|---|
@@ -38,7 +39,7 @@ It is called from:
 | `release-build.yml` | `candidate_artifact`: the exact signed APKs about to be published | release key | as published; certificates must be equal |
 | a validation run | `candidate_release_tag`: a published release's APKs | release key | as published |
 
-When every launch job passes, the workflow outputs `tested_sha256` (from the
+When both launch jobs pass, the workflow outputs `tested_sha256` (from the
 `tested` job): `sha256sum app-*-release.apk`
 run inside the candidate directory (`<sha256>  <basename>` per line), sorted,
 joined with `;`. `release-build.yml`'s publish job compares its own download
@@ -127,18 +128,18 @@ its `--self-test`. What the receiver then DOES on a device is the
 
 ### 2. The launch — `tooling/e2e/ci/run-launch-gate-android.sh`
 
-On an api-34 and an api-35 `google_apis` x86_64 emulator and an api-34
-`default` (AOSP, no Google Play services) one, one job each and every leg on
-each, under `run-with-deadline.sh` and the host egress guard, the x86_64 APK
-is started the way a user starts it: the launcher activity, cold (`am start
--W`), production `main()`.
+On an api-34 `default` (AOSP, no Google Play services) and an api-35
+`google_apis` x86_64 emulator, one job each and every leg on each, under
+`run-with-deadline.sh` and the host egress guard, the x86_64 APK is started
+the way a user starts it: the launcher activity, cold (`am start -W`),
+production `main()`.
 
 **Preconditions** (rc 3 when unmet): the device boots, its locale is en-US
 (asserted, never set), airplane mode is on with no default network, system
 error dialogs are hidden and no process is in an error state, on the AOSP
 job (`LAUNCH_GATE_NO_GOOGLE=1`) `pm list packages` names neither
 `com.google.android.gms` nor the Play Store (one that does is rc 2: that job
-would be a third Google image), `ro.build.version.sdk`
+would be a second Google image), `ro.build.version.sdk`
 reads as a number, and the two
 gallery fixtures (`make-avatar-fixture.py`: 800x600 PNGs, the same bytes every
 run, no metadata chunk) are pushed to `/sdcard/Pictures` and listed by the
@@ -183,7 +184,9 @@ round.
 - **baseline** — the same upgrade from v0.1.13, the last release that onboards
   to the map offline, so the candidate opens MapShell in release mode. Skipped
   when v0.1.13 *is* the previous release (true until a fixed release ships,
-  since v0.1.14 is yanked).
+  since v0.1.14 is yanked). It needs no Play services: v0.1.13 asks the
+  platform LocationManager for every position (`forceLocationManager`), and the
+  leg declines its location disclosure before MapShell would ask at all.
 
 **The photo rounds** (`tooling/e2e/ci/photo-picker-lib.sh`, shared with the
 debug photo UI lane). Each round taps Haven's own control, then plays the user
@@ -378,10 +381,13 @@ debug logging.
 
 ### What it does not cover
 
-- Runtime coverage is API 34 (with and without Google APIs) and 35, x86_64
-  only. The arm64-v8a and armeabi-v7a APKs get the dex and native-library
-  checks; their AOT code is not run, nor is the picker of a device with Google
-  Play's newer Photo Picker module.
+- Runtime coverage is API 34 on AOSP's image and API 35 on Google's, x86_64
+  only. Google's image on API 34 is not run: a failure only Play services
+  causes, and only on API 34, ships green (held to two emulator jobs so the
+  gate costs no more of every pull request than it did). The arm64-v8a and
+  armeabi-v7a APKs get the dex and native-library checks; their AOT code is
+  not run, nor is the picker of a device with Google Play's newer Photo Picker
+  module.
 - API levels 24–33, though minSdk is 24. They need a new, device-proven
   install barrier: every fresh install goes through
   `tooling/e2e/ci/app-install-lib.sh`'s, which relies on

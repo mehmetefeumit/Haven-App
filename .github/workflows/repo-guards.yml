@@ -2808,7 +2808,8 @@ jobs:
       # waits on time; it is ~150 fixtures of process churn, 305-492 s over 81
       # runs since b0be108 (2026-11-21..27, bimodal by runner), over the old 8-minute cap
       # on the slow ones (run 45921320644). 12 is ~1.5x that worst. The AOSP
-      # job's 11 fixtures add ~1.7% (measured locally), ~500 s at that worst.
+      # job's 11 fixtures, one a full healthy run, add ~4.5% (measured locally,
+      # 2026-12-04: 795 s in all), ~515 s at that worst: still ~1.4x under 12.
       - name: E2E harness self-test (Android launch gate)
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         timeout-minutes: 12
