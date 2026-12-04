@@ -67,19 +67,19 @@ jobs:
     name: e2e_location_provider_toggle
     runs-on: ubuntu-latest
     # One APK build + boot + a drive that internally holds the 168-second
-    # stale-fix window plus both toggles (<=24m of step deadline). The job cap
+    # stale-fix window plus both toggles (<=26m of step deadline). The job cap
     # must clear the SUM of the step caps: below it, a run whose every step is
     # still inside its own cap can die here, and a job-cap death skips every
     # `if: failure()` step (e2e-android.yml states the rule). So: Build
     # the runtime log scanner 10 + Fetch 7 and Install 2 this run's Gradle dependencies + Build
     # provider-toggle test APK 30 +
     # Provision the Android SDK 11 (derived in that script) + the drive step
-    # 34 (derived there) +
+    # 36 (derived there) +
     # the most the work no step cap bounds has taken, 4.4 min over 32 runs of
     # this job (ci.yml, 2026-07-29..09-10; 2.7 of it Free disk space, run
-    # 31507917222) = 94 + 4.4 = 98.4 -> 99.
+    # 31507917222) = 96 + 4.4 = 100.4 -> 101.
     # job-uncapped-minutes: 4.4 (32 runs, worst 31507917222)
-    timeout-minutes: 99
+    timeout-minutes: 101
     env:
       HAVEN_E2E_RELAY: ws://10.0.2.2:7777
       # The runtime identifier scanner (Security Rule 15): the orchestrator
@@ -241,13 +241,14 @@ jobs:
       #   16m  the `flutter drive` (the orchestrator's own
       #        B6_DRIVE_TIMEOUT default; kept in the script rather than
       #        declared here so the two cannot drift).
-      #   24m  this step's inner deadline (run-with-deadline.sh below) —
+      #   26m  this step's inner deadline (run-with-deadline.sh below) —
       #        covers the drive PLUS the egress guard, the relay restart, the
-      #        install and its broadcast barrier, verified grants, GPS seed,
+      #        install and its broadcast barrier, verified grants, the
+      #        location-stack gate, GPS seed,
       #        both toggles and the oracle, none of which the per-drive
       #        timeout bounds, and is the bound that actually reaps
       #        (CI_HARDENING_BACKLOG.md A8).
-      #   34m  this step's timeout-minutes = 24 + 1 (kill grace) + 7
+      #   36m  this step's timeout-minutes = 26 + 1 (kill grace) + 7
       #        (emulator-boot-timeout) + 2 (the action's own setup and
       #        teardown, outside both: 38-102 s across the eight own-installer
       #        lanes over twelve runs, 2026-08/09), a belt over the deadline.
@@ -263,18 +264,20 @@ jobs:
       #     and READY_CONFIRM_SECS                             60 + 1 + 2 =   63
       #   app-install-lib.sh INSTALL_BARRIER_SECS                            120
       #   set_provider's read-back before the drive, PROVIDER_READBACK_SECS   10
+      #   location-ready-lib.sh LR_READY_SECS, the pass that can start
+      #     just before it (LR_ADB_SECS) and its 1 s tick   120 + 10 + 1 =  131
       #   DRIVE_TIMEOUT (B6_DRIVE_TIMEOUT) + DRIVE_KILL_AFTER_SECS 960 + 30 = 990
       #   ...and what can still run once the drive has ended: a cue noticed
       #     MARKER_POLL_SECS late, then both toggles' read-backs
       #                                                        2 + 2 x 10 =   22
       #     (the toggles and marker waits otherwise run under the drive)
-      #                                                      = 1239 s = 20m39s
+      #                                                      = 1370 s = 22m50s
       #   + the unbounded relay, adb, install, grant, scan and oracle work,
       #     ~3 min: e2e-android.yml's allowance, kept because the sick device
       #     that pushes the waits above to their bounds is the one that slows
       #     adb (the own-installer lanes spent under 40 s on it in run
       #     34511084722)
-      #                                                      = 23m39s, in 24m.
+      #                                                      = 25m50s, in 26m.
       # scripts/ci/check_e2e_lane_budget.sh derives this sum from the scripts'
       # constants on every push (`--explain` prints it).
       # Sizing evidence: the drive target's own worst case is ~13 min (arming
@@ -286,7 +289,7 @@ jobs:
       # -memory 6144 matches the sibling Android lanes: RustLib + SQLCipher
       # floods `mlock() -1 ENOMEM` under pressure.
       - name: Run the provider-toggle proof on the emulator
-        timeout-minutes: 34
+        timeout-minutes: 36
         uses: reactivecircus/android-emulator-runner@v2
         env:
           STRFRY_IMAGE: ${{ vars.STRFRY_IMAGE || 'dockurr/strfry@sha256:545555da5dd2c2b502f2c0d159f4dc4996d0e488e3bf25905ce881722d63d2c5' }}
@@ -333,7 +336,7 @@ jobs:
           # GMS's egress removes that concurrent load from the subsystem under
           # test — which is also what makes the lane's observations about the
           # app attributable to the app.
-          script: bash tooling/e2e/ci/run-with-deadline.sh 24m "e2e-location-provider-toggle drive" -- bash -c 'bash tooling/e2e/ci/setup-network-guard.sh install && bash tooling/e2e/ci/run-b6-location-provider-toggle.sh /tmp/integration-apks/b6_location_provider_toggle_test.apk integration_test/b6_location_provider_toggle_test.dart'
+          script: bash tooling/e2e/ci/run-with-deadline.sh 26m "e2e-location-provider-toggle drive" -- bash -c 'bash tooling/e2e/ci/setup-network-guard.sh install && bash tooling/e2e/ci/run-b6-location-provider-toggle.sh /tmp/integration-apks/b6_location_provider_toggle_test.apk integration_test/b6_location_provider_toggle_test.dart'
 
       # Publish what the guard OBSERVED (CI_HARDENING_BACKLOG C7). Runs BEFORE
       # the teardown, because the report cross-checks its parse of the kernel

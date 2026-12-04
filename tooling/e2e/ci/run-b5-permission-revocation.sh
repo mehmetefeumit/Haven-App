@@ -207,6 +207,9 @@
 #   run-b5-permission-revocation.sh [<apk> [<target.dart>]]
 #   run-b5-permission-revocation.sh --self-test   # hermetic, no device
 #
+# Exits 75 (`B5-LANE-INFRA`), never 1, when the emulator's location stack never
+# came up before ACT 1: there was no product to observe. Still a red.
+#
 # Optional env:
 #   B5_DRIVE1_TIMEOUT      per-drive bound for ACT 1. Default 14m.
 #   B5_DRIVE2_TIMEOUT      per-drive bound for ACT 2. Default 14m.
@@ -246,6 +249,9 @@ source "${SCRIPT_DIR}/app-install-lib.sh"
 # evidence directory at exit.
 # shellcheck source=tooling/e2e/ci/logscan-gate.sh
 source "${SCRIPT_DIR}/logscan-gate.sh"
+# The fresh AVD's location switch and providers, up before the drive.
+# shellcheck source=tooling/e2e/ci/location-ready-lib.sh
+source "${SCRIPT_DIR}/location-ready-lib.sh"
 
 # location_provider_names — the providers `dumpsys location` lists, with their
 # `[mock]` state, and nothing else. The dump's `last location=` line is the
@@ -2643,14 +2649,23 @@ do
 done
 
 # ---------------------------------------------------------------------------
-# Phase 3 — a GPS fix, re-issued for the life of the lane (both acts).
+# Phase 3 — the location switch on and the providers up, then a GPS fix,
+# re-issued for the life of the lane (both acts).
 #
-# Keeping it running through ACT 2 is deliberate (trap 4): a publish that
+# The gate first: in PR run 46201642229 ACT 1's stream started while a fresh
+# AVD's providers were still coming up and never delivered
+# (location-ready-lib.sh).
+# Keeping the fix running through ACT 2 is deliberate (trap 4): a publish that
 # survived the revoke then proves the app ignored the permission, rather than
 # that its position source dried up.
 #
 # NOTE the argument order: `geo fix` takes LONGITUDE first, then LATITUDE.
 # ---------------------------------------------------------------------------
+if ! location_ready "${DEVICE}"; then
+  echo "B5-LANE-INFRA: the emulator's location stack is ${LR_MSG}." >&2
+  exit 75
+fi
+echo "Phase 3/7 — location stack ${LR_MSG}"
 echo "Phase 3/7 — seeding emulator GPS (geo fix injected, alternating between" \
      "two points ${GEO_STEP_DEG}° of latitude apart)..."
 # THE RELATION THAT MAKES THE APP-OP OBSERVATION MEAN ANYTHING, in both

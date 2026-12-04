@@ -51,19 +51,19 @@ jobs:
   e2e_real_gps:
     name: e2e_real_gps
     runs-on: ubuntu-latest
-    # One APK build + boot + a bounded drive (<=19m of step deadline). The job
+    # One APK build + boot + a bounded drive (<=21m of step deadline). The job
     # cap must clear the SUM of the step caps: below it, a run whose every step
     # is still inside its own cap can die here, and a job-cap death skips every
     # `if: failure()` step (e2e-android.yml states the rule). So: Build
     # the runtime log scanner 10 + Fetch 7 and Install 2 this run's Gradle dependencies + Build
     # real-GPS test APK 30 + Provision the
-    # Android SDK 11 (derived in that script) + the drive step 30 (derived
+    # Android SDK 11 (derived in that script) + the drive step 31 (derived
     # there) + the most the
     # work no step cap bounds has taken, 2.9 min over 33 runs of this job
     # (ci.yml, 2026-07-29..09-10; 1.3 of it Free disk space, run 32661622879),
-    # = 90 + 2.9 = 92.9 -> 93.
+    # = 91 + 2.9 = 93.9 -> 94.
     # job-uncapped-minutes: 2.9 (33 runs, worst 32661622879)
-    timeout-minutes: 93
+    timeout-minutes: 94
     env:
       HAVEN_E2E_RELAY: ws://10.0.2.2:7777
       # The runtime identifier scanner (Security Rule 15): the orchestrator
@@ -255,12 +255,13 @@ jobs:
       # BOUNDS. Three of them, innermost first:
       #   12m  the `flutter drive` (the orchestrator's own default; kept in
       #        the script rather than declared here so the two cannot drift).
-      #   19m  this step's inner deadline (run-with-deadline.sh below) —
+      #   21m  this step's inner deadline (run-with-deadline.sh below) —
       #        covers the drive PLUS the relay restart, the install and its
-      #        broadcast barrier, the verified grants, the GPS seed and the
+      #        broadcast barrier, the verified grants, the location-stack
+      #        gate, the GPS seed and the
       #        oracle, none of which the per-drive timeout bounds, and is the
       #        bound that actually reaps (CI_HARDENING_BACKLOG.md A8).
-      #   30m  this step's timeout-minutes >= 19 + 1 (kill grace) + 7
+      #   31m  this step's timeout-minutes >= 21 + 1 (kill grace) + 7
       #        (emulator-boot-timeout) + 2 (the action's own setup and
       #        teardown, outside both: 38-102 s across the eight
       #        own-installer lanes over twelve runs, 2026-08/09), a belt over
@@ -271,16 +272,18 @@ jobs:
       #   start-strfry.sh READY_TIMEOUT, the ready loop's last 1 s tick
       #     and READY_CONFIRM_SECS                             60 + 1 + 2 =   63
       #   app-install-lib.sh INSTALL_BARRIER_SECS                            120
+      #   location-ready-lib.sh LR_READY_SECS, the pass that can start
+      #     just before it (LR_ADB_SECS) and its 1 s tick   120 + 10 + 1 =  131
       #   DRIVE_TIMEOUT (B3_DRIVE_TIMEOUT) + DRIVE_KILL_AFTER_SECS 720 + 30 = 750
-      #                                                       = 933 s = 15m33s
+      #                                                      = 1064 s = 17m44s
       #   + the unbounded relay, adb, install, grant, scan and oracle work,
       #     ~3 min: e2e-android.yml's allowance, kept because the sick device
       #     that pushes the waits above to their bounds is the one that slows
       #     adb (the own-installer lanes spent under 40 s on it in run
       #     34511084722)
-      #                                                       = 18m33s -> 19m.
+      #                                                      = 20m44s -> 21m.
       # It was 18m — the drive plus 6 for everything else, which held until
-      # the install barrier.
+      # the install barrier — then 19m until the location-stack gate.
       # Sizing evidence: the drive target's own worst case is ~7 min (arming
       # + a 150s fix wait + circle setup + a 120s peer-decrypt wait) under an
       # 8-minute in-test Timeout; revise against p95 once this lane has green
@@ -291,7 +294,7 @@ jobs:
       # MLS sessions (Alice's production one and the synthetic peer's) at
       # once.
       - name: Run the real-GPS proof on the emulator
-        timeout-minutes: 30
+        timeout-minutes: 31
         uses: reactivecircus/android-emulator-runner@v2
         env:
           STRFRY_IMAGE: ${{ vars.STRFRY_IMAGE || 'dockurr/strfry@sha256:545555da5dd2c2b502f2c0d159f4dc4996d0e488e3bf25905ce881722d63d2c5' }}
@@ -307,7 +310,7 @@ jobs:
           disable-animations: true
           emulator-boot-timeout: 420
           pre-emulator-launch-script: bash tooling/e2e/ci/require-adb.sh
-          script: bash tooling/e2e/ci/run-with-deadline.sh 19m "e2e-real-gps drive" -- bash tooling/e2e/ci/run-b3-real-gps.sh /tmp/integration-apks/b3_real_gps_test.apk integration_test/b3_real_gps_test.dart
+          script: bash tooling/e2e/ci/run-with-deadline.sh 21m "e2e-real-gps drive" -- bash tooling/e2e/ci/run-b3-real-gps.sh /tmp/integration-apks/b3_real_gps_test.apk integration_test/b3_real_gps_test.dart
 
       - name: Capture host + emulator diagnostics
         if: failure()

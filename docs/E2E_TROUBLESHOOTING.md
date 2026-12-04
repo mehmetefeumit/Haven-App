@@ -1457,6 +1457,53 @@ a debug keystore there, and the launch gate stops at `no debug keystore at
 | 2 | the script is broken, not the lane: no `FLUTTER_ROOT`, no SDK root, no `sdkmanager`, Flutter's `val ndkVersion` line moved, or `haven/android/app/build.gradle.kts` stopped taking `ndkVersion = flutter.ndkVersion` — teach `ndk_required_version` the new source |
 | 3 | with that annotation: the NDK or CMake did not install and verify — infrastructure (without it, rc 3 is the build's own) |
 
+## Failure mode 15c — `…-LANE-INFRA: the emulator's location stack is not ready within 120 s` (infrastructure; no drive ran)
+
+**Symptom.** One of the lanes that feed the emulator a GPS fix — FGS publish
+(B1), real GPS (B3), permission revocation (B5), provider toggle (B6), Android
+resume — ends rc 75 before its drive, with a line such as
+
+```
+B5-LANE-INFRA: the emulator's location stack is not ready within 120 s: on the last read the fused provider read disabled; the location switch was already on
+```
+
+**What it means.** Since commit 24de3ce every emulator job boots a never-booted
+AVD, and boot completing says nothing about location. geolocator asks for the
+platform's `fused` provider whenever it is enabled, else `gps`, and errors at
+once when no provider is enabled; on the google_apis image `fused` is served by
+Play services, which binds it some time after boot. So before anything waits
+on a fix, `tooling/e2e/ci/location-ready-lib.sh` turns the location switch on
+if it reads off and reads `dumpsys location` (one bounded round trip a second)
+until the switch reads `true`, `gps` reads `enabled=true` and `fused`, where the
+image has one, reads `enabled=true` and is not a test provider. The line names
+what was not ready on its last read: `adb brought back no answer`, `the
+location switch read off`, or `the <gps|fused> provider read
+<disabled|mock|absent|unread>`. No drive ran; it is never a product finding.
+
+On a green run the same step prints `location stack ready after N s; the
+location switch was already on` (or `read off and was turned on`), which is the
+evidence to read when a location lane misbehaves later in the run.
+
+**Why it exists.** PR run 46201642229 (job 141190017299) drove B5 37 s after
+boot completed on a fresh AVD: the app's position stream failed at once with
+`LocationServiceDisabledException` while the probe a second later read location
+as on, the stream never delivered, and the lane reported three product
+findings. Before this gate only B6 read the switch back, and no lane looked at
+the providers.
+
+**What it does not cover.** A provider can still go away after the gate: Play
+services restarts its own processes in the first minutes of uptime, taking the
+`fused` provider with it (failure mode 19; B1 prints those deaths as context),
+and on the api-34 image the GNSS HAL can deadlock in `native_stop()` and the
+platform Watchdog then kills `system_server` (B6's `b6_android_system_died`,
+B1's `system_server_restarted`). Neither is a readiness question, and no fix
+waits on either.
+
+**If it recurs.** A provider that never comes up in 120 s on a booted emulator
+is the image or the runner, not Haven: re-run once. `scripts/ci/
+check_location_lanes_ready.sh` fails the repo-guards job if a lane that seeds
+`adb emu geo fix` stops sourcing the library or calling `location_ready`.
+
 ## Failure mode 16 — `Bad state: no wire-journal sentinel ack within 15s` on a run with no recorder
 
 The `E2E Flakiness Stress` lane this entry first described has been removed;
