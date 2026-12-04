@@ -6,6 +6,7 @@
 library;
 
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -48,34 +49,87 @@ const _report = DiagnosticReport(
   inboxReads: {},
 );
 
-/// The method a platform message calls, decoded with the codec its channel
-/// uses (an accessibility event by its type); `?` for anything else.
-String _methodOf(String channel, ByteData? message) {
-  if (message == null) return '?';
-  if (channel == SystemChannels.accessibility.name) {
-    final event = const StandardMessageCodec().decodeMessage(message);
-    return event is Map ? '${event['type']}' : '?';
-  }
+/// A message the app sent to the platform, and every string it carries.
+class _Sent {
+  _Sent(this.channel, ByteData? message, {required this.afterCopy})
+    : call = _callOf(message),
+      strings = _stringsOf(message);
+
+  final String channel;
+  final MethodCall? call;
+  final List<String> strings;
+  final bool afterCopy;
+
+  bool get isClipboardWrite =>
+      channel == SystemChannels.platform.name &&
+      call?.method == 'Clipboard.setData';
+
+  bool carriesAny(Iterable<String> needles) =>
+      strings.any((s) => needles.any(s.contains));
+
+  @override
+  String toString() => '$channel ${call?.method ?? '(not a method call)'}';
+}
+
+MethodCall? _callOf(ByteData? message) {
+  if (message == null) return null;
   for (final codec in [const JSONMethodCodec(), const StandardMethodCodec()]) {
     try {
-      return codec.decodeMethodCall(message).method;
+      return codec.decodeMethodCall(message);
     } on Object catch (_) {}
   }
-  return '?';
+  return null;
+}
+
+/// The message's bytes read as text, plus every string leaf under every codec
+/// the framework and plugins use: whatever a decoder at the other end could
+/// read out of it. Leaves, never a map's `toString`, so a `{key: value}`
+/// rendering cannot pass for a report line.
+List<String> _stringsOf(ByteData? message) {
+  if (message == null) return const [];
+  final bytes = message.buffer.asUint8List(
+    message.offsetInBytes,
+    message.lengthInBytes,
+  );
+  final strings = [utf8.decode(bytes, allowMalformed: true)];
+  void leaves(Object? value) {
+    switch (value) {
+      case final String s:
+        strings.add(s);
+      case final Map<Object?, Object?> m:
+        [...m.keys, ...m.values].forEach(leaves);
+      case final Iterable<Object?> l:
+        l.forEach(leaves);
+    }
+  }
+
+  for (final decode in <Object? Function()>[
+    () => const StandardMessageCodec().decodeMessage(message),
+    () => const JSONMessageCodec().decodeMessage(message),
+    () => const StandardMethodCodec().decodeMethodCall(message).arguments,
+    () => const JSONMethodCodec().decodeMethodCall(message).arguments,
+  ]) {
+    try {
+      leaves(decode());
+    } on Object catch (_) {}
+  }
+  return strings;
 }
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   final l10n = lookupAppLocalizations(const Locale('en'));
 
-  /// Every message the app sends to the platform, on any channel, as
-  /// `<channel> <method>`, and the text of each clipboard write.
-  late List<String> platformCalls;
+  /// Every message the app sends to the platform, on any channel, and the
+  /// text of each clipboard write.
+  late List<_Sent> sent;
   late List<String> clipboard;
+  var copied = false;
 
   setUp(() {
-    platformCalls = [];
+    sent = [];
     clipboard = [];
+    copied = false;
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
       ..setMockMethodCallHandler(SystemChannels.platform, (call) async {
         if (call.method == 'Clipboard.setData') {
@@ -84,7 +138,7 @@ void main() {
         return null;
       })
       ..allMessagesHandler = (channel, handler, message) {
-        platformCalls.add('$channel ${_methodOf(channel, message)}');
+        sent.add(_Sent(channel, message, afterCopy: copied));
         return handler?.call(message);
       };
   });
@@ -141,10 +195,9 @@ void main() {
     await tester.pumpWidget(app());
     await tester.pumpAndSettle();
     final shown = shownText(tester);
-    final opening = platformCalls.toSet();
-    platformCalls.clear();
 
     await tester.ensureVisible(find.byKey(WidgetKeys.diagnosticReportCopy));
+    copied = true;
     await tester.tap(find.byKey(WidgetKeys.diagnosticReportCopy));
     await tester.pumpAndSettle();
 
@@ -154,33 +207,34 @@ void main() {
     final confirmation = tester.widget<SnackBar>(find.byType(SnackBar));
     expect(confirmation.duration, const Duration(seconds: 2));
     expect(confirmation.behavior, SnackBarBehavior.floating);
-    // Every message to the platform, on every channel. Opening: the test's
-    // MaterialApp and the app bar describing the window, and the selectable
-    // text asking what the platform offers — queries, none carrying the
-    // report. SystemChrome sends an overlay style only when it differs from
-    // the last one this process sent, so whether that one appears depends on
-    // the tests before.
+
+    // Which messages the framework sends around a tap is the SDK's business
+    // and changes with it; what may carry the report is not. The whole text
+    // and each of its lines, so a report sent in part is caught too.
+    final needles = {shown, ...shown.split('\n')};
+    const oneWayOut =
+        'the report leaves the page only through ONE clipboard write, made '
+        'by the Copy tap and holding exactly the shown text';
+    final writes = sent.where((m) => m.isClipboardWrite).toList();
+    expect(writes, hasLength(1), reason: oneWayOut);
+    expect(writes.single.afterCopy, isTrue, reason: oneWayOut);
+    expect(writes.single.call!.arguments, {'text': shown}, reason: oneWayOut);
     expect(
-      opening.difference({
-        'flutter/platform SystemChrome.setSystemUIOverlayStyle',
-      }),
-      {
-        'flutter/navigation routeInformationUpdated',
-        'flutter/navigation selectSingleEntryHistory',
-        'flutter/platform Clipboard.hasStrings',
-        'flutter/platform LiveText.isLiveTextInputAvailable',
-        'flutter/platform SystemChrome.setApplicationSwitcherDescription',
-        'flutter/processtext ProcessText.queryTextActions',
-      },
+      sent.where((m) => !m.isClipboardWrite && m.carriesAny(needles)),
+      isEmpty,
+      reason:
+          'these platform messages carry report text: that is a way out '
+          'other than Copy, which the page promises does not exist '
+          '(INV-K-DIAGNOSTIC-REPORT-CARRIES-NO-IDENTIFIER-AND-IS-NEVER-SENT)',
     );
-    // Copying: the tap's own feedback and the copy's haptic, which carry
-    // nothing, then the one clipboard write.
-    expect(platformCalls, [
-      'flutter/accessibility tap',
-      'flutter/platform SystemSound.play',
-      'flutter/platform HapticFeedback.vibrate',
-      'flutter/platform Clipboard.setData',
-    ]);
+    expect(
+      sent.where((m) => !m.channel.startsWith('flutter/')).toSet(),
+      isEmpty,
+      reason:
+          "the page reached a channel outside the framework's flutter/ "
+          'namespace — a plugin (share, file, URL, network) is a new way the '
+          'report could leave; the page must reach none',
+    );
   });
 
   testWidgets('a second Copy while the confirmation is still sliding in '

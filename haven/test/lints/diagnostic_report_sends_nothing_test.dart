@@ -131,7 +131,7 @@ void main() {
   }
 
   test('the page imports only what draws it and copies the text', () {
-    expect(_factsOf(_page).imports, [
+    _expectClosed(_factsOf(_page).imports, 'imports', _page, {
       'package:flutter/material.dart',
       'package:flutter/services.dart',
       'package:flutter_riverpod/flutter_riverpod.dart',
@@ -140,17 +140,20 @@ void main() {
       'package:haven/src/test_keys.dart',
       'package:haven/src/theme/theme.dart',
       'package:lucide_icons_flutter/lucide_icons.dart',
-    ]);
+    });
   });
 
   test('the page reads the report and nothing else', () {
-    expect(_factsOf(_page).providers, {'diagnosticReportProvider'});
-    expect(_factsOf(_page).services, isEmpty);
+    final facts = _factsOf(_page);
+    _expectClosed(facts.providers, 'providers', _page, {
+      'diagnosticReportProvider',
+    });
+    _expectClosed(_bindings(facts), 'held services', _page, {});
   });
 
   test('the assembler imports state and types, and from the relay service '
       'only its read outcome', () {
-    expect(_factsOf(_provider).imports, [
+    _expectClosed(_factsOf(_provider).imports, 'imports', _provider, {
       'package:flutter/foundation.dart',
       'package:flutter_riverpod/flutter_riverpod.dart',
       'package:haven/src/constants/app_version.dart',
@@ -171,12 +174,12 @@ void main() {
       'package:haven/src/services/ios_location_auth_service.dart',
       'package:haven/src/services/relay_service.dart show InboxRead',
       'package:haven/src/utils/log_alias.dart show magnitudeBucket',
-    ]);
+    });
   });
 
   test('the assembler reads only state providers, and no publishing, relay '
       'or sync service', () {
-    expect(_factsOf(_provider).providers, {
+    _expectClosed(_factsOf(_provider).providers, 'providers', _provider, {
       'backgroundDisclosureCurrentProvider',
       'backgroundLocationStatusProvider',
       'backgroundSharingLoadedProvider',
@@ -200,14 +203,41 @@ void main() {
 
   test('on the two services it holds, the assembler calls only reads', () {
     final facts = _factsOf(_provider);
-    expect(facts.services, {
-      'circleService': 'circleServiceProvider',
-      'health': 'circleHealthServiceProvider',
+    _expectClosed(_bindings(facts), 'held services', _provider, {
+      'circleService = ref.read(circleServiceProvider)',
+      'health = ref.read(circleHealthServiceProvider)',
     });
-    expect(facts.serviceCalls, {
+    _expectClosed(facts.serviceCalls, 'service calls', _provider, {
       'circleService.getVisibleCircles',
       'circleService.circleRecovery',
       'health.read',
     });
   });
+}
+
+/// Each service local as `<local> = ref.read(<provider>)`.
+Iterable<String> _bindings(_Facts facts) =>
+    facts.services.entries.map((e) => '${e.key} = ref.read(${e.value})');
+
+/// Holds [found] to the closed [allowed] list, the review lever this file
+/// exists for; a difference names what was added (`+`) and removed (`-`).
+void _expectClosed(
+  Iterable<String> found,
+  String what,
+  String path,
+  Set<String> allowed,
+) {
+  final actual = found.toSet();
+  expect(
+    [
+      for (final added in actual.difference(allowed)) '+ $added',
+      for (final removed in allowed.difference(actual)) '- $removed',
+    ],
+    isEmpty,
+    reason:
+        'the $what of $path changed. Decide here, in review, that the change '
+        'cannot send the diagnostic report anywhere (no I/O, network, share, '
+        'file or FFI path, and no publishing, relay or sync service), then '
+        'update the list in test/lints/diagnostic_report_sends_nothing_test.dart',
+  );
 }

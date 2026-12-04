@@ -82,6 +82,12 @@ const Duration _kConnect = Duration(seconds: 5); // CONNECTION_TIMEOUT
 const Duration _kReq = Duration(seconds: 10); // DEFAULT_TIMEOUT, one REQ
 const Duration _kAck = Duration(seconds: 6); // OFFER_ACK_TIMEOUT
 
+/// How often the publish ladder (`publish_with_retry`) offers one event to a
+/// relay: MAX_PUBLISH_ATTEMPTS. An attempt whose `OK` lands after the pool's
+/// wait counts as unanswered, so a relay that took the event can still be
+/// offered it again, up to this.
+const int _kLadderAttempts = 3;
+
 /// A relay-list pass and a `KeyPackage` pass against a stalling relay: each
 /// dials, the relay-list pass waits out two `REQ`s and the `KeyPackage` pass
 /// one, and each waits out an `OK` that never comes.
@@ -958,14 +964,14 @@ void main() {
             reason: '[D] green is sent no new kind $kind',
           );
         }
-        // The removal scrub, once: green took it on the first offer, so the
-        // publish ladder never asked again (manager.rs `publish_with_retry`),
-        // and the settle waited for that ladder to end, so no attempt of it
-        // can still be on its way.
+        // The removal scrub: offered at least once, and again only by the
+        // publish ladder when green's `OK` outran the pool's wait — the
+        // store below, not this count, proves green took exactly one. The
+        // settle waited for that ladder to end, so the count is final.
         expect(
           (greenAfter[5] ?? 0) - (greenBefore[5] ?? 0),
-          1,
-          reason: '[D] green is sent the removal scrub, once',
+          inInclusiveRange(1, _kLadderAttempts),
+          reason: '[D] green is sent the removal scrub, by one ladder',
         );
         final greenKeptD = await control[green.role]!.kept();
         expect(
@@ -1057,17 +1063,16 @@ void main() {
               'and nothing else',
         );
         // The relays that never acknowledge are offered the same deletion on
-        // each attempt of the publish ladder (manager.rs `publish_with_retry`,
-        // MAX_PUBLISH_ATTEMPTS = 3), and how many attempts run turns on a race
-        // between the pool's OK wait and the send's own 10 s bound, so only
-        // the ladder's range is exact. The settle waited for the ladder to
-        // end, so each count is final, and C below reads none of it as a
-        // relaunch's offer. The relays the restore did not drop are sent no
-        // deletion.
+        // each attempt of the publish ladder ([_kLadderAttempts]), and how
+        // many attempts run turns on a race between the pool's OK wait and
+        // the send's own 10 s bound, so only the ladder's range is exact. The
+        // settle waited for the ladder to end, so each count is final, and C
+        // below reads none of it as a relaunch's offer. The relays the
+        // restore did not drop are sent no deletion.
         for (final role in [refuse.role, drop.role, stall.role]) {
           expect(
             ((await control[role]!.offers())[5] ?? 0) - offersBeforeE[role]!,
-            inInclusiveRange(1, 3),
+            inInclusiveRange(1, _kLadderAttempts),
             reason: '[E] $role, dropped from the inbox list, is sent the scrub',
           );
         }

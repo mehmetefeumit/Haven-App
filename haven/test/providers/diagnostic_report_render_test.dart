@@ -228,9 +228,25 @@ void main() {
     ).render();
 
     expectClosedVocabulary(text);
-    // 2 header lines, 10 device lines, 2 circle totals, 13 causes, none and
-    // unread, 2 ages, 3 holds, 30 relay cells, 4 inbox reads.
-    expect(text.split('\n'), hasLength(2 + 10 + 2 + 13 + 2 + 2 + 3 + 30 + 4));
+    // The report's fixed fields: header and version, ten device and engine
+    // lines, the circle and invitation totals, and the two ages.
+    const fieldLines = 2 + 10 + 2 + 2;
+    expect(
+      text.split('\n'),
+      hasLength(
+        fieldLines +
+            CircleRecoveryCause.values.length +
+            2 + // circles.cause.none and circles.cause.unread
+            RelayKind.values.length + // a hold per kind
+            RelayKind.values.length * KindPresence.values.length +
+            InboxRead.values.length,
+      ),
+      reason:
+          'every counted value must have its line: one fewer is a value the '
+          'renderer drops. A new report field needs its line counted in '
+          'fieldLines here and its key in '
+          'test/helpers/diagnostic_report_vocabulary.dart',
+    );
   });
 
   test('a zero count is left out, so no line says how many are absent', () {

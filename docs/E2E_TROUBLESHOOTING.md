@@ -2098,8 +2098,10 @@ republishes at once, and the relay is disconnected once that delivery settles
 unless either list then holds it (every relay D and E drop stays on the
 KeyPackage list, so none is). Each step's wire evidence includes the end of
 that delivery (`droppedRelaysRetired`), so the counts below are final when
-read. `green` (D) is offered it exactly once and then serves no inbox
-list; R2 (E) keeps exactly one deletion and serves no inbox list; `refuse`,
+read. `green` (D) keeps exactly one deletion and serves no inbox list, and
+is offered it one to three times (once, unless its `OK` outruns the pool's
+wait and the ladder asks again); R2 (E) keeps exactly one deletion and
+serves no inbox list; `refuse`,
 `drop` and `stall` (E) are offered it one to three times: an attempt whose
 send outlasts its 10 s bound is retried even though R2 took the event, and
 whether the pool's own 10 s wait for a silent relay's `OK` ends first is a

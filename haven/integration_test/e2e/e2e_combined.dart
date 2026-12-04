@@ -2084,8 +2084,8 @@ void main() {
             senderPubkeyHex: bob.pubkeyHex,
             expectedLatitude: bobFakeLatitude,
             expectedLongitude: bobFakeLongitude,
-            // The poll build's receive timer is 30 s.
-            timeout: const Duration(seconds: 60),
+            timeout: kUiAppearsTimeout,
+            beforeEachCheck: _pollBuildFetcher(open),
           );
 
           // Bob takes in what the app sent first, so the removal is made
@@ -2116,15 +2116,15 @@ void main() {
             isTrue,
             reason: "[INV-removed] the app must be off the admin's roster.",
           );
-          // The live engine takes the commit in at once; the poll build at
-          // its next location or evolution poll (30 s / 60 s).
+          // The live engine takes the commit in as it lands; the poll build
+          // in a location fetch begun after it.
           await _m11PumpUntilRosterDrops(
             tester,
             open,
             generation,
             mlsGroupId: circle.mlsGroupId.toList(),
             gonePubkeyHex: _alicePubkeyHex(),
-            timeout: const Duration(seconds: 90),
+            beforeEachCheck: _pollBuildFetcher(open),
           );
 
           final beforeRemoved = await invRelay.storedIds(filter: groupTraffic);
@@ -6967,6 +6967,8 @@ Future<Set<String>> _m11AliceRoster(
 /// return immediately on stale data and silently skip the wait for a NEWER
 /// value to actually land. Omitting both parameters preserves the original
 /// presence-only behavior for every other call site.
+///
+/// [beforeEachCheck] runs before every check (see [_pollBuildFetcher]).
 Future<Duration> _m11AwaitLiveLocation(
   WidgetTester tester,
   ProviderContainer container,
@@ -6975,12 +6977,14 @@ Future<Duration> _m11AwaitLiveLocation(
   Duration timeout = const Duration(seconds: 20),
   double? expectedLatitude,
   double? expectedLongitude,
+  void Function()? beforeEachCheck,
 }) async {
   final sender = senderPubkeyHex.toLowerCase();
   final stopwatch = Stopwatch()..start();
   await pumpUntilCondition(
     tester,
     () {
+      beforeEachCheck?.call();
       final locs = container.read(memberLocationsProvider).valueOrNull;
       if (locs == null) return false;
       final entry = locs
@@ -7010,6 +7014,8 @@ Future<Duration> _m11AwaitLiveLocation(
 /// [gonePubkeyHex] is no longer a member, or [timeout] elapses. Used for the
 /// leaver-backstop live path (driver-2): the engine converges a received
 /// SelfRemove and evicts the leaver with no manual drain.
+///
+/// [beforeEachCheck] runs before every check (see [_pollBuildFetcher]).
 Future<void> _m11PumpUntilRosterDrops(
   WidgetTester tester,
   ProviderContainer container,
@@ -7017,12 +7023,14 @@ Future<void> _m11PumpUntilRosterDrops(
   required List<int> mlsGroupId,
   required String gonePubkeyHex,
   Duration timeout = const Duration(seconds: 45),
+  void Function()? beforeEachCheck,
 }) async {
   final gone = gonePubkeyHex.toLowerCase();
   final deadline = DateTime.now().add(timeout);
   var lastSize = -1;
   while (DateTime.now().isBefore(deadline)) {
     if (_m11Superseded(generation)) throw const _M11ScenarioSuperseded();
+    beforeEachCheck?.call();
     await tester.pump(const Duration(milliseconds: 200));
     Set<String> roster;
     try {
@@ -7349,6 +7357,27 @@ Future<void> _invAcceptViaUi(
     describe: '[$scenario] the app joined the circle it accepted',
     budget: kUiAppearsTimeout,
   );
+}
+
+/// On the poll build, a hook that starts a location fetch whenever none is
+/// running, at most once per [_convergencePollInterval] — what MapShell's
+/// receive tick does, on a cadence the product tunes. A fetch begun after an
+/// event reached the relay takes it in (`fetchMemberLocations`, commits
+/// included), so a wait that runs this before each check ends on the relay's
+/// answer, not on the next tick. The live engine takes events in as they
+/// land, so on that build the hook does nothing.
+void Function() _pollBuildFetcher(ProviderContainer container) {
+  Stopwatch? sinceAsked;
+  return () {
+    if (liveSyncEnabled) return;
+    if ((sinceAsked?.elapsed ?? _convergencePollInterval) <
+        _convergencePollInterval) {
+      return;
+    }
+    if (container.read(memberLocationsProvider).isLoading) return;
+    container.invalidate(memberLocationsProvider);
+    sinceAsked = Stopwatch()..start();
+  };
 }
 
 /// Lowercase-hex pubkeys [peer]'s own engine lists for [mlsGroupId].

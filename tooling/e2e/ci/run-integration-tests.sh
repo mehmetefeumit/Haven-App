@@ -306,10 +306,22 @@ run_self_test() {
     runner_ports="$(seq "${first}" $(( first + count - 1 )) | xargs)"
   fi
   test_src="${here}/../../../haven/${plane_target}"
-  test_ports="$( { sed -n -E 's/^const List<int> _kProfilePorts = \[(.*)\];$/\1/p' "${test_src}"
-                   sed -n -E 's/^const int _kDiscoveryPort = ([0-9]+);$/\1/p' "${test_src}"
-                   sed -n -E 's/^const int _kLocationPort = ([0-9]+);$/\1/p' "${test_src}"; } 2>/dev/null \
-                 | tr ',' ' ' | xargs)"
+  # Each constant's integers, read with the file's line breaks folded to
+  # spaces, so however `dart format` wraps a declaration it still parses.
+  local name value missing=()
+  test_ports=""
+  for name in _kProfilePorts _kDiscoveryPort _kLocationPort; do
+    value="$(tr '\n' ' ' <"${test_src}" 2>/dev/null \
+               | sed -n -E "s/.*[[:space:]]const[[:space:]]+([A-Za-z<>]+[[:space:]]+)?${name}[[:space:]]*=[[:space:]]*([^;]*);.*/\2/p" \
+               | { grep -oE '[0-9]+' || true; } | xargs)"
+    [[ -n "${value}" ]] || missing+=("${name}")
+    test_ports="${test_ports} ${value}"
+  done
+  test_ports="$(xargs <<<"${test_ports}")"
+  if (( ${#missing[@]} )); then
+    echo "SELF-TEST FAIL (planes): found no top-level const with an integer value for ${missing[*]} in haven/${plane_target:-<PLANE_TARGET unset>}" >&2
+    fail=1
+  fi
   build_src="${here}/build-integration-apks.sh"
   build_port="$(grep -A1 -F "    ${plane_target})" "${build_src}" \
                   | sed -n -E 's/.*HAVEN_E2E_LOCATION_RELAY=ws:\/\/\$\{host\}:([0-9]+)".*/\1/p')"

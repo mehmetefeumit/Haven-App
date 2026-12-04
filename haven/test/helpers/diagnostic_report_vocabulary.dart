@@ -1,4 +1,4 @@
-/// The diagnostic report's closed diagnosticVocabulary, written out by hand.
+/// The diagnostic report's closed vocabulary, written out by hand.
 ///
 /// Not derived from the renderer: a token the renderer starts printing, or an
 /// enum value it gains, has to be added here on purpose, where review sees it.
@@ -179,11 +179,19 @@ final Set<String> diagnosticVocabulary = {
     ...tokens.values,
 };
 
+const _here = 'test/helpers/diagnostic_report_vocabulary.dart';
+
 /// Fails with the value's name when the vocabulary has no token for
 /// it: a value added to an enum must be given one here.
 String tokenFor<E extends Enum>(Map<E, String> tokens, E value) {
   final token = tokens[value];
-  if (token == null) fail('no token declared for ${value.name}');
+  if (token == null) {
+    fail(
+      'no token declared for $E.${value.name}: add '
+      "`$E.${value.name}: '<token>'` to its map in $_here, the token being "
+      'the fixed English word the renderer prints for it',
+    );
+  }
   return token;
 }
 
@@ -194,10 +202,25 @@ void expectClosedVocabulary(String text, {String version = 'dev'}) {
   expect(lines.first, diagHeader);
   expect(lines[1], 'app-version: $version');
   for (final line in lines.skip(2)) {
-    expect(line, isNot(matches(RegExp(r'\d'))), reason: line);
-    expect(line, matches(RegExp(r'^[a-z.-]+: [a-z-]+$')), reason: line);
+    expect(
+      line,
+      isNot(matches(RegExp(r'\d'))),
+      reason: 'the report prints no number outside its header and version',
+    );
+    expect(
+      line,
+      matches(RegExp(r'^[a-z.-]+: [a-z-]+$')),
+      reason: 'every line is `key: value` in lower-case hyphenated words',
+    );
     for (final token in line.split(RegExp('[.: ]+'))) {
-      expect(diagnosticVocabulary, contains(token), reason: 'in "$line"');
+      expect(
+        diagnosticVocabulary.contains(token),
+        isTrue,
+        reason:
+            '"$token" in "$line" is not in the closed vocabulary. If the '
+            'renderer prints it on purpose, declare it in $_here: a value '
+            "in its enum's token map, a key word in diagKeyWords",
+      );
     }
   }
 }

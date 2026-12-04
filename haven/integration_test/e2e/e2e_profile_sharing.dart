@@ -265,6 +265,34 @@ const Duration _outerTestTimeout = Duration(minutes: 10);
 /// Deadline on relay-level waits for a kind-1059 gift-wrap / kind-0 to land.
 const Duration _kind0WaitDeadline = Duration(seconds: 90);
 
+/// How long the app may take to reach MapShell after it is pumped.
+const Duration _mapShellTimeout = Duration(seconds: 60);
+
+/// How long PROFILE-peer gives each change to show on the member tile or
+/// sheet.
+const Duration _peerShownTimeout = Duration(seconds: 60);
+
+/// When PROFILE-peer's resume falls due: one foreground tier, the product's
+/// constant, after the cold start wrote Bob's row, plus the store's one-second
+/// granularity; the wait for it may overrun by [_peerResumeSlack].
+final Duration _peerResumeDue =
+    profileForegroundMaxAge + const Duration(seconds: 2);
+const Duration _peerResumeSlack = Duration(seconds: 5);
+
+/// PROFILE-peer's own bound: its waits summed — two kind-0 waits, the app
+/// reaching MapShell, the resume falling due, three UI waits and a tap — plus
+/// a minute for the steps no wait bounds (the publishes, the release). Summed
+/// rather than fixed, so a longer foreground tier lengthens the test instead
+/// of outrunning a bound that would say nothing about it.
+final Duration _peerScenarioTimeout =
+    _kind0WaitDeadline * 2 +
+    _mapShellTimeout +
+    _peerResumeDue +
+    _peerResumeSlack +
+    _peerShownTimeout * 3 +
+    kUiAppearsTimeout +
+    const Duration(minutes: 1);
+
 /// Deadline for a single Blossom HTTP round-trip.
 const Duration _blossomHttpTimeout = Duration(seconds: 15);
 
@@ -1845,7 +1873,7 @@ void main() {
         await pumpUntilFound(
           tester,
           onBobTile(find.text(_bobName)),
-          timeout: const Duration(seconds: 60),
+          timeout: _peerShownTimeout,
           description: "Bob's published name on his member tile",
         );
         // The row the cold start wrote is no younger than this.
@@ -1869,13 +1897,11 @@ void main() {
         );
 
         // A resume refreshes a member whose row is at least one foreground
-        // tier old; the wait is that tier, from the product's constant, plus
-        // the store's one-second granularity.
-        final dueAt = profileForegroundMaxAge + const Duration(seconds: 2);
+        // tier old.
         await pumpUntilCondition(
           tester,
-          () => firstShown.elapsed >= dueAt,
-          timeout: dueAt + const Duration(seconds: 5),
+          () => firstShown.elapsed >= _peerResumeDue,
+          timeout: _peerResumeDue + _peerResumeSlack,
           description: 'the foreground tier to pass since the first fetch',
           pumpInterval: const Duration(milliseconds: 500),
         );
@@ -1896,14 +1922,14 @@ void main() {
         await pumpUntilFound(
           tester,
           onBobTile(find.text(_bobEditedName)),
-          timeout: const Duration(seconds: 60),
+          timeout: _peerShownTimeout,
           description: "Bob's new name on his member tile after a resume",
         );
         await tapWhenHittable(tester, onBobTile(find.byType(MemberAvatar)));
         await pumpUntilFound(
           tester,
           find.byKey(WidgetKeys.memberDetailPhoto),
-          timeout: const Duration(seconds: 60),
+          timeout: _peerShownTimeout,
           description: "Bob's new photo on his member sheet",
         );
         expect(
@@ -1918,6 +1944,7 @@ void main() {
         await _releaseApp(tester, app);
       }
     },
+    timeout: _peerScenarioTimeout,
   );
 }
 
@@ -1931,18 +1958,15 @@ const String _kScenarioDone = '[e2e-done]';
 /// returned.
 void _scenarioTestWidgets(
   String description,
-  Future<void> Function(WidgetTester tester) callback,
-) {
-  testWidgets(
-    description,
-    (tester) async {
-      installThrowTimeErrorLogging();
-      await callback(tester);
-      // log-scan-ok: a scenario id, the head of a harness phrase
-      debugPrint('$_kScenarioDone ${description.split(' — ').first}');
-    },
-    timeout: const Timeout(_outerTestTimeout),
-  );
+  Future<void> Function(WidgetTester tester) callback, {
+  Duration timeout = _outerTestTimeout,
+}) {
+  testWidgets(description, (tester) async {
+    installThrowTimeErrorLogging();
+    await callback(tester);
+    // log-scan-ok: a scenario id, the head of a harness phrase
+    debugPrint('$_kScenarioDone ${description.split(' — ').first}');
+  }, timeout: Timeout(timeout));
 }
 
 /// Pumps HavenApp as Alice onto MapShell, with the maintenance scheduler and
@@ -1978,7 +2002,7 @@ Future<ProviderContainer> _pumpApp(WidgetTester tester) async {
   await pumpUntilFound(
     tester,
     find.byType(MapShell),
-    timeout: const Duration(seconds: 60),
+    timeout: _mapShellTimeout,
     description: 'MapShell after pumpWidget',
   );
   return ProviderScope.containerOf(
