@@ -408,6 +408,14 @@
 #     alone cannot tell a git fork from the crates.io release of the same
 #     number, which is the hole the soak job's old one-version step had.
 #
+#   Unicode data in lockstep          scripts/ci/check_unicode_data_lockstep.sh
+#     haven-core's invisible-character table is enumerated by hand from one
+#     Unicode release, and its test sees haven-core's lockfile only. Every
+#     other tracked Cargo.lock — the shipped rust_builder's included — must
+#     resolve the unicode-normalization and unicode-segmentation haven-core
+#     does. Dependabot's patch group of 2026-11-28 moved unicode-normalization
+#     to Unicode 18 in four roots and not in haven-core, and CI was green.
+#
 #   No tracing sink                   scripts/ci/check_no_tracing_sink.sh
 #     MDK logs through `tracing` with values Rule 15 forbids in a log. No
 #     lockfile may resolve `tracing` with its `log` bridge or any subscriber
@@ -1483,6 +1491,16 @@ jobs:
       - name: Lockfile universe guard self-test
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         run: bash scripts/ci/check_lockfile_universe.sh --self-test
+
+      - name: Unicode data in lockstep across the Cargo roots
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash scripts/ci/check_unicode_data_lockstep.sh
+
+      # The skew fixture is the 2026-11-28 pull request's shape: the shipped
+      # rust_builder on unicode-normalization 0.1.26 against haven-core's 0.1.25.
+      - name: Unicode-data lockstep guard self-test
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash scripts/ci/check_unicode_data_lockstep.sh --self-test
 
       - name: No tracing sink
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
