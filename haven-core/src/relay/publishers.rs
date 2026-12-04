@@ -332,14 +332,14 @@ pub fn build_nip09_deletion_of(
     })
 }
 
-#[cfg(debug_assertions)]
+#[cfg(any(test, feature = "test-utils"))]
 tokio::task_local! {
     static FROZEN_NOW_FOR_TEST: i64;
 }
 
 /// The clock relay lists and their deletions are dated by, in Unix seconds.
 fn now_secs() -> i64 {
-    #[cfg(debug_assertions)]
+    #[cfg(any(test, feature = "test-utils"))]
     if let Ok(now) = FROZEN_NOW_FOR_TEST.try_with(|now| *now) {
         return now;
     }
@@ -349,9 +349,9 @@ fn now_secs() -> i64 {
 /// Runs `f` with every relay list and deletion it dates reading `now`.
 ///
 /// A test puts two of them in one second this way instead of hoping the wall
-/// clock does. Debug builds only, and scoped to `f`'s task: tests running
+/// clock does. Test builds only, and scoped to `f`'s task: tests running
 /// beside it keep the real clock.
-#[cfg(debug_assertions)]
+#[cfg(any(test, feature = "test-utils"))]
 pub async fn at_relay_list_clock_for_test<F: std::future::Future>(now: i64, f: F) -> F::Output {
     FROZEN_NOW_FOR_TEST.scope(now, f).await
 }

@@ -73,7 +73,7 @@ pub use manager::{
     Nip65Relays, RelayManager, SendAck, AUTH_RETRY_MS, OFFER_ACK_TIMEOUT, OWN_INBOX_READ_CAP,
 };
 pub(crate) use manager::{foreign_relay_dialable, retain_dialable_foreign_relays};
-#[cfg(debug_assertions)]
+#[cfg(any(test, feature = "test-utils"))]
 pub use publishers::at_relay_list_clock_for_test;
 pub use publishers::{
     build_nip09_deletion, build_nip09_deletion_of, build_nip65_relay_list_event,
