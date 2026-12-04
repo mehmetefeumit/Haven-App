@@ -551,9 +551,10 @@ XCTest's 600 s per-test allowance; the runner bounds each xcodebuild run at
 
 A failure that ends a wait, or finds a wrong screen, says after its reason what
 was on screen: `on screen: keys [<ARB keys shown>], <no element | no labelled
-element | labelled elements>; app <state>` (`on screen: no snapshot` when the
-app is not running), from one snapshot, naming keys only, never a label or the
-field's text. `keys [], no labelled element; app runningForeground` is a
+element | labelled elements>; app <state>` (`on screen: no snapshot; app
+<state>` when the app is not running, its state is unknown or the snapshot
+fails), from one snapshot, naming keys only, never a label or the field's
+text. `keys [], no labelled element; app runningForeground` is a
 process in front that shows no text: the launch screen before Flutter's first
 frame, or a frame with none. A key list names the wrong screen. A restored
 name that differs says only whether the field was empty. The runner keeps a
