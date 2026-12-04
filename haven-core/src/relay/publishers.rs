@@ -586,7 +586,8 @@ mod tests {
         let dummy = nostr::EventBuilder::new(Kind::TextNote, "")
             .sign_with_keys(&k)
             .unwrap();
-        let ahead = Utc::now().timestamp() + 2;
+        // Far enough ahead that no stall of a loaded runner reaches it.
+        let ahead = Utc::now().timestamp() + 60;
         let deletion = build_nip09_deletion_of(&k, dummy.id, Kind::InboxRelays, ahead).unwrap();
         deletion.verify().unwrap();
         assert_eq!(deletion.created_at.as_secs(), u64::try_from(ahead).unwrap());

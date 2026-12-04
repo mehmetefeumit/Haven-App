@@ -15296,8 +15296,10 @@ mod maintenance_real_ffi_tests {
             KpMaintenanceActionFfi::RepublishedFreshD,
             "the first tick on an empty own relay must mint + publish a fresh slot"
         );
-        // Let the relay persist before the second probe reads it back.
-        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert_eq!(
+            first.relays_healed, 1,
+            "the own relay must have acknowledged, so stored, the first publish"
+        );
 
         // Capture the published canonical id so we can prove it stays UNTOUCHED.
         let after_first = fetch_by_kind(author, Kind::Custom(30443), &url).await;
@@ -15557,7 +15559,10 @@ mod maintenance_real_ffi_tests {
             KpMaintenanceActionFfi::RepublishedFreshD,
             "the first tick must mint + publish the tracked slot to the live relay"
         );
-        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert_eq!(
+            first.relays_healed, 1,
+            "the live relay must have acknowledged, so stored, the first publish"
+        );
 
         // Capture the live relay's canonical (id + stable `d`): it must stay
         // untouched, and its `d` is the slot the healed relay must receive.
@@ -15593,8 +15598,6 @@ mod maintenance_real_ffi_tests {
             outcome.relays_healed, 1,
             "exactly the ONE empty relay must be healed (per-relay isolation)"
         );
-
-        tokio::time::sleep(Duration::from_millis(400)).await;
 
         // The LIVE relay must STILL serve its original canonical, and NOT a rival
         // republished id (it was already healthy → skipped).
@@ -16753,7 +16756,7 @@ mod maintenance_real_ffi_tests {
         // First tick publishes a real package into a fresh slot.
         let first = circle_maintain(&relay_mgr, &circle, secret.clone()).await;
         assert_eq!(first.action, KpMaintenanceActionFfi::RepublishedFreshD);
-        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert_eq!(first.relays_healed, 1, "the first publish must be acked");
         let tracked = tracked_row(&circle)
             .await
             .expect("a row exists after the first publish");
@@ -16789,7 +16792,6 @@ mod maintenance_real_ffi_tests {
              deletion bound must NOT be claimed to have fired"
         );
 
-        tokio::time::sleep(Duration::from_millis(250)).await;
         // Same slot, new material.
         let after = tracked_row(&circle).await.expect("row");
         assert_eq!(
@@ -17073,7 +17075,6 @@ mod maintenance_real_ffi_tests {
         assert_eq!(first.action, KpMaintenanceActionFfi::RepublishedFreshD);
         assert_eq!(first.relays_healed, 1, "the first publish must be acked");
         assert_eq!(first.relays_targeted, 1);
-        tokio::time::sleep(Duration::from_millis(250)).await;
 
         let tracked = tracked_row(&bob).await.expect("row");
         let kp1_bytes = tracked.key_package.clone();
@@ -20947,8 +20948,8 @@ mod maintenance_real_ffi_tests {
     /// coordinate, and nothing else, for the dropped relays only; with no list
     /// on record, or no relay dropped, there is nothing to send. Delivered as
     /// Dart delivers it, the dropped relay (a NIP-09 relay) stops serving the
-    /// list and the kept relay is sent no deletion, even when the superseding
-    /// list, republished within the second, is dated ahead of the clock.
+    /// list and the kept relay is sent no deletion, though the list it deletes
+    /// is dated ahead of the clock.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn the_removal_scrub_deletes_the_last_published_list_at_the_dropped_relay_only_via_real_ffi(
     ) {
@@ -21000,9 +21001,31 @@ mod maintenance_real_ffi_tests {
             .maintain_relay_list(&circle, secret.clone(), false)
             .await
             .expect("the first lists");
+        // A list republished within the second of its predecessor is dated
+        // up to a second ahead of the clock (`superseding_created_at`), and a
+        // NIP-09 relay keeps a list newer than its deletion. Recording the
+        // first lists as dated a minute ahead puts every superseding list
+        // there, whichever second the passes land in: the in-process relay
+        // bounds no `created_at`, and a minute outlasts the scrubs below, as
+        // the premise at each one checks.
+        let ahead = i64::try_from(nostr::Timestamp::now().as_secs()).expect("a clock") + 60;
         let mut first = Vec::new();
         for (relay_type, kind) in lists {
-            first.push(fetch_by_kind(author, kind, &dropped).await);
+            let list = fetch_by_kind(author, kind, &dropped).await;
+            assert!(
+                list.len() == 1,
+                "{kind}: premise, an earlier list was published"
+            );
+            circle
+                .record_published_relay_list(
+                    author.to_hex(),
+                    kind.as_u16(),
+                    list[0].id.to_hex(),
+                    ahead,
+                )
+                .await
+                .expect("date the first list ahead");
+            first.push(list[0].id);
             circle
                 .add_user_relay(dead_loopback_relay(), relay_type)
                 .await
@@ -21020,15 +21043,7 @@ mod maintenance_real_ffi_tests {
                 1,
                 "{kind}: premise, the dropped relay holds the list"
             );
-            assert_eq!(
-                first.len(),
-                1,
-                "{kind}: premise, an earlier list was published"
-            );
-            assert_ne!(
-                first[0].id, last[0].id,
-                "{kind}: premise, it was superseded"
-            );
+            assert!(first != last[0].id, "{kind}: premise, it was superseded");
             let none_dropped = circle
                 .build_relay_removal_scrub(secret.clone(), relay_type, Vec::new())
                 .await
@@ -21051,30 +21066,33 @@ mod maintenance_real_ffi_tests {
                 scrub.replacement_event_json.is_none(),
                 "{kind}: an empty replacement could read as an account with no relays"
             );
-            assert_eq!(
-                scrub.targets,
-                std::slice::from_ref(&dropped),
+            assert!(
+                last[0].created_at > nostr::Timestamp::now(),
+                "{kind}: premise, the list to delete is dated ahead of the clock"
+            );
+            assert!(
+                scrub.targets == [dropped.clone()],
                 "{kind}: the dropped relay only"
             );
             let deletion =
                 nostr::Event::from_json(scrub.deletion_event_json.as_deref().expect("a deletion"))
                     .expect("the deletion parses");
             deletion.verify().expect("id and signature verify");
-            assert_eq!(deletion.pubkey, author, "{kind}: signed by the identity");
+            assert!(deletion.pubkey == author, "{kind}: signed by the identity");
             assert_eq!(deletion.kind, Kind::EventDeletion);
-            assert_eq!(
+            assert!(
                 deletion
                     .tags
                     .iter()
                     .map(|tag| tag.as_slice().to_vec())
-                    .collect::<Vec<_>>(),
-                [
-                    vec!["e".to_owned(), last[0].id.to_hex()],
-                    vec![
-                        "a".to_owned(),
-                        format!("{}:{}:", kind.as_u16(), author.to_hex())
+                    .collect::<Vec<_>>()
+                    == [
+                        vec!["e".to_owned(), last[0].id.to_hex()],
+                        vec![
+                            "a".to_owned(),
+                            format!("{}:{}:", kind.as_u16(), author.to_hex())
+                        ],
                     ],
-                ],
                 "{kind}: the last list and its own kind's coordinate, nothing else"
             );
 
@@ -21086,13 +21104,12 @@ mod maintenance_real_ffi_tests {
                 fetch_by_kind(author, kind, &dropped).await.is_empty(),
                 "{kind}: the dropped relay no longer serves the list"
             );
-            assert_eq!(
+            assert!(
                 fetch_by_kind(author, kind, &kept)
                     .await
                     .iter()
                     .map(|list| list.id)
-                    .collect::<Vec<_>>(),
-                [last[0].id],
+                    .eq([last[0].id]),
                 "{kind}: the kept relay still serves the list"
             );
         }
