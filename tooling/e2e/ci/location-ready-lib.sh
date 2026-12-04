@@ -10,15 +10,18 @@
 # ## Why a lane cannot assume it
 #
 # Every emulator job boots a never-booted AVD (the AVD cache went in commit
-# 24de3ce), and `sys.boot_completed` says nothing about location. geolocator's LocationManagerClient asks for the platform's
-# `fused` provider whenever it is enabled, else `gps`, and errors out at once
-# when no provider is enabled (`determineProvider` -> locationServicesDisabled).
-# On this google_apis image `fused` is served by Play services, which binds it
-# some time after boot. PR run 46201642229 (job 141190017299) started B5's
-# drive 37 s after boot completed: its position stream failed with
-# LocationServiceDisabledException while the probe a second later read location
-# as on, the stream never delivered a fix, and the lane went red on findings
-# that were the stack not being up yet.
+# 24de3ce), and `sys.boot_completed` says nothing about location.
+# geolocator's LocationManagerClient asks for the platform's `fused` provider
+# whenever it is enabled, else `gps`, and errors out at once when no provider is
+# enabled (`determineProvider` -> locationServicesDisabled); on this google_apis
+# image `fused` is served by Play services. This is a PRECONDITION: a stack not
+# yet up fails fast, named as infrastructure, instead of surfacing as a drive's
+# product findings. It is not shown to be what failed B5 (job 141190017299) or
+# B3 (job 141158115196). B5's stream errored with location on, which this
+# plugin also reaches through `onProviderDisabled` on the provider it already
+# chose — the Play-services reap of failure mode 19 (docs/E2E_TROUBLESHOOTING
+# .md) — and the foreground stream is not re-subscribed after such a fault;
+# neither is a readiness question.
 #
 # ## What it does
 #

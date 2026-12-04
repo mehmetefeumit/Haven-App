@@ -3,10 +3,11 @@
 # location stack first.
 #
 # Each emulator job boots a never-booted AVD, whose location switch and
-# providers are not up when boot completes. PR run 46201642229 started B5's
-# drive on one; its position stream failed at once, never delivered, and the
-# lane blamed the product. tooling/e2e/ci/location-ready-lib.sh's
-# location_ready is the wait. Rule: a tooling/e2e/ci/run-*.sh whose code (not
+# providers need not be up when boot completes. tooling/e2e/ci/
+# location-ready-lib.sh's location_ready is the precondition that makes such a
+# stack fail fast as named infrastructure instead of as a drive's product
+# findings. Presence only, not order: the resume lane seeds from a function
+# defined above the main() that gates, so source order proves nothing. Rule: a tooling/e2e/ci/run-*.sh whose code (not
 # a comment) runs `adb ... emu geo fix` also sources location-ready-lib.sh and
 # calls location_ready.
 #

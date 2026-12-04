@@ -1484,12 +1484,19 @@ On a green run the same step prints `location stack ready after N s; the
 location switch was already on` (or `read off and was turned on`), which is the
 evidence to read when a location lane misbehaves later in the run.
 
-**Why it exists.** PR run 46201642229 (job 141190017299) drove B5 37 s after
-boot completed on a fresh AVD: the app's position stream failed at once with
-`LocationServiceDisabledException` while the probe a second later read location
-as on, the stream never delivered, and the lane reported three product
-findings. Before this gate only B6 read the switch back, and no lane looked at
-the providers.
+**Why it exists.** It is a precondition, not the fix for a known failure: a
+location stack that is not up yet should fail fast as named infrastructure
+rather than surface as a drive's product findings. Before this gate only B6
+read the switch back, and no lane looked at the providers. The fresh-AVD
+location reds that prompted it are NOT shown to be readiness failures. In B5
+(PR run 46201642229, job 141190017299) the position stream errored with
+`LocationServiceDisabledException` while every probe read location as on, and a
+later one-shot fix succeeded; with the switch on, geolocator reaches that error
+through `onProviderDisabled` on the provider it already chose, which is what the
+Play-services reap of failure mode 19 produces. The foreground stream is then
+never re-subscribed, because `LocationAccess` restarts it only on a blocked →
+available transition — a product gap fixed separately. B3 (job 141158115196)
+shows a `system_server` death, not a readiness failure.
 
 **What it does not cover.** A provider can still go away after the gate: Play
 services restarts its own processes in the first minutes of uptime, taking the

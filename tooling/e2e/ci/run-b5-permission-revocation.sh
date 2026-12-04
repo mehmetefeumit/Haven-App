@@ -2652,9 +2652,8 @@ done
 # Phase 3 — the location switch on and the providers up, then a GPS fix,
 # re-issued for the life of the lane (both acts).
 #
-# The gate first: in PR run 46201642229 ACT 1's stream started while a fresh
-# AVD's providers were still coming up and never delivered
-# (location-ready-lib.sh).
+# The gate first, so a stack not yet up is infrastructure, never ACT 1's
+# finding (location-ready-lib.sh).
 # Keeping the fix running through ACT 2 is deliberate (trap 4): a publish that
 # survived the revoke then proves the app ignored the permission, rather than
 # that its position source dried up.

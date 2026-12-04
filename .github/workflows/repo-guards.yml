@@ -686,9 +686,9 @@
 #   Location lanes wait for the stack   scripts/ci/check_location_lanes_ready.sh
 #     Every tooling/e2e/ci/run-*.sh that feeds the emulator a GPS fix sources
 #     location-ready-lib.sh and calls location_ready before its drive: a
-#     never-booted AVD's location switch and providers are not up when boot
-#     completes, and a drive started on one reds on the product (PR run
-#     46201642229).
+#     never-booted AVD's location switch and providers need not be up when
+#     boot completes, and a stack that is not up must fail fast as named
+#     infrastructure, never as a drive's product findings.
 #
 #   Gradle build hardening            scripts/ci/check_gradle_build_hardened.sh
 #     Every job that builds the app through Gradle fetches and installs the
@@ -1960,10 +1960,10 @@ jobs:
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         run: bash scripts/ci/check_android_sdk_provisioned.sh --self-test
 
-      # A never-booted AVD's location stack is not up when boot completes, so
-      # every lane that feeds the emulator a GPS fix waits for it first
-      # (location-ready-lib.sh): PR run 46201642229 drove B5 on one and blamed
-      # the product. The self-test fails a lane that seeds without the wait,
+      # A never-booted AVD's location stack need not be up when boot completes,
+      # so every lane that feeds the emulator a GPS fix waits for it first and
+      # fails as named infrastructure when it never comes up
+      # (location-ready-lib.sh). The self-test fails a lane that seeds without the wait,
       # with it commented out, or without its library, and a tree where no
       # lane seeds at all; its case count is pinned by equality.
       - name: Location lanes wait for the location stack
