@@ -860,6 +860,88 @@ void main() {
       expect(service.streamSubscriptions, subscriptionsBefore);
     });
 
+    _timedTest(
+        'a recovery edge inside the delay is the only re-subscribe: the '
+        'pending re-arm is dropped', (async) {
+      final container = harness(
+        probeInterval: _watchdogDisabled,
+        streamRearmDelay: rearmDelay,
+      );
+      establishAccess(container, async);
+      final subscriptionsBefore = service.streamSubscriptions;
+
+      // The fault's probe races the toggle and reads `available`; the fast
+      // recheck reads it off; the user turns it back on and a refresh (the
+      // retry tap, a resume) takes the recovery edge — all inside the delay.
+      service.flipServiceEnabledAfterChecks = service.serviceChecks + 1;
+      fault();
+      async.elapse(rearmDelay ~/ 4);
+      expect(container.read(locationAccessProvider),
+          LocationAccessStatus.serviceDisabled);
+      service
+        ..flipServiceEnabledAfterChecks = null
+        ..serviceEnabled = true;
+      unawaited(container.read(locationAccessProvider.notifier).refresh());
+      async.flushMicrotasks();
+      expect(container.read(locationAccessProvider),
+          LocationAccessStatus.available);
+      pastRearm(async);
+
+      expect(
+        service.streamSubscriptions,
+        subscriptionsBefore + 1,
+        reason: 'the edge re-subscribed; a re-arm firing after it would only '
+            'replace that fresh subscription and spend an allowance',
+      );
+    });
+
+    _timedTest(
+        'a stream fault re-subscribes nothing while access was never held',
+        (async) {
+      // `available` here means "nothing to report yet" (no fix, no granted
+      // read): the platform refuses the listen, so a re-arm would be a
+      // refused re-listen and a log line, three times over.
+      final container = harness(
+        probeInterval: _watchdogDisabled,
+        streamRearmDelay: rearmDelay,
+      );
+      service.permission = LocationPermissionStatus.denied;
+      final subscriptionsBefore = service.streamSubscriptions;
+
+      fault();
+      pastRearm(async);
+
+      expect(container.read(locationAccessProvider),
+          LocationAccessStatus.available);
+      expect(service.streamSubscriptions, subscriptionsBefore);
+    });
+
+    _timedTest(
+        'a carried-over fix in a re-subscribe does not clear a blocked verdict',
+        (async) {
+      // Riverpod carries the last value into an invalidated stream's loading
+      // state, as an `AsyncData` marked loading. That is an old fix, not
+      // proof that access works now.
+      final container = harness(probeInterval: _watchdogDisabled);
+      establishAccess(container, async);
+      service.serviceEnabled = false;
+      unawaited(container.read(locationAccessProvider.notifier).refresh());
+      async.flushMicrotasks();
+      expect(container.read(locationAccessProvider),
+          LocationAccessStatus.serviceDisabled);
+
+      container.invalidate(locationStreamProvider);
+      _settle(async);
+      expect(
+        container.read(locationStreamProvider),
+        isA<AsyncData<Position>>()
+            .having((v) => v.isLoading, 'isLoading', isTrue),
+        reason: 'anti-vacuity: the carried-over fix must really have arrived',
+      );
+      expect(container.read(locationAccessProvider),
+          LocationAccessStatus.serviceDisabled);
+    });
+
     _timedTest('nothing re-subscribes while paused', (async) {
       final container = harness(
         probeInterval: _watchdogDisabled,

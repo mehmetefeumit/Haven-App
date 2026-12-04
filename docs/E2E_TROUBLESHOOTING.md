@@ -1701,7 +1701,11 @@ It never re-arms while paused, past a blocked verdict (a real revocation or a
 disabled provider stays surfaced), or on iOS. Each re-arm repeats the
 `[MapShell]` / `[MapPage] position stream error:` lines once without a new fault:
 Riverpod carries the old error into the re-subscribe, and only `[LocationAccess]`
-tells the two apart (it prints no error line for it). In a capture: a stream error with
+tells the two apart (it prints no error line for it). For the same reason a fix
+carried into a re-subscribe is not a fix: it no longer clears a blocked verdict, and
+only a fix the new subscription delivers does. A re-arm is also skipped while
+`available` only means access was never held (no fix and no granted read this
+session), and a recovery edge that re-subscribes first cancels it. In a capture: a stream error with
 `available` probes and NO `re-armed` line ~5 s later means the re-arm did not run
 (check the allowance and whether the app paused); `re-armed (0 left)` followed by
 another error means the platform refused all three re-listens and the map waits for

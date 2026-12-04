@@ -74,7 +74,8 @@
 /// [kStreamErrorRearmDelay] later if the verdict is still `available` then, at
 /// most [_kStreamRearmsWithoutFix] times before a fix proves a subscription
 /// works. A verdict that names a cause is never re-armed past — a revoked
-/// permission or a disabled provider stays blocked — and on iOS nothing is
+/// permission or a disabled provider stays blocked — nor is an `available`
+/// that only means access was never held, and on iOS nothing is
 /// re-armed at all, because a CoreLocation error leaves the session running
 /// (`HavenLocationStreamHandler.didFailWithError`).
 ///
@@ -323,7 +324,9 @@ class LocationAccessNotifier extends Notifier<LocationAccessStatus> {
       // delivers a first fix is still noticed, but do not disturb the current
       // verdict. Riverpod carries the previous value or error into this state,
       // so an invalidated faulted stream arrives as an `AsyncError` — the old
-      // fault, not a new one, and it must not spend another re-arm.
+      // fault, not a new one, and it must not spend another re-arm — and an
+      // invalidated live one as an `AsyncData`: an old fix, which must not
+      // clear a blocked verdict.
       _armWatchdog();
       return;
     }
@@ -384,9 +387,11 @@ class LocationAccessNotifier extends Notifier<LocationAccessStatus> {
   void _rearmStream() {
     _streamRearm = null;
     // Blocked: the probe named a cause, the recovery edge re-subscribes once
-    // it is fixed, and a re-listen before then can only fail. (A pause and the
-    // disposal cancel this timer.)
-    if (state.isBlocked) return;
+    // it is fixed, and a re-listen before then can only fail. Never granted:
+    // `available` only means there is nothing to report yet (see [classify]),
+    // and the platform refuses the listen. (A pause, the disposal and the
+    // recovery edge's own re-subscribe cancel this timer.)
+    if (state.isBlocked || !_everGranted) return;
     _streamRearmsLeft--;
     // Fixed words and the allowance only (Security Rule 15).
     debugPrint(
@@ -660,7 +665,12 @@ class LocationAccessNotifier extends Notifier<LocationAccessStatus> {
     // while the app is paused — so on iOS it would withdraw the background
     // session that keeps the process executable and rebuild it only at the
     // next resume. `_onResumed` re-establishes the stream directly.
-    if (restartStream && !_suspended) ref.invalidate(locationStreamProvider);
+    if (restartStream && !_suspended) {
+      // This IS the re-subscribe a pending re-arm was waiting to make.
+      _streamRearm?.cancel();
+      _streamRearm = null;
+      ref.invalidate(locationStreamProvider);
+    }
   }
 
   /// (Re-)arms the silence watchdog. Never throws — see [refresh].
