@@ -67,19 +67,22 @@ updates:
       semver-patch-days: 7
       # Security advisories always bypass cooldown — no entry needed; this is
       # Dependabot's documented default behavior for `security-updates`.
-    # Group order decides nothing. GitHub's docs say a dependency joins the
+    # Group order cannot be relied on. GitHub's docs say a dependency joins the
     # first group it matches; dependabot-core puts it in EVERY group it
     # matches (dependabot-core@caf95189 updater/lib/dependabot/
     # dependency_group_engine.rb `assign_dependency_to_matching_groups`), ranks
     # a group with no `patterns` (500) above any wildcard pattern (about 100;
     # updater/pattern_specificity_calculator.rb), and gives a group that
     # already has a pull request all its members before any other group runs
-    # (updater/operations/group_update_all_versions.rb). That is how the
-    # patch-updates pull request of 2026-11-28 took unicode-normalization and
-    # the keyring stack. So each catch-all lists every name a dedicated group
-    # owns in `exclude-patterns`, which `contains?` checks first
-    # (common/lib/dependabot/dependency_group.rb): such a name can land only
-    # in its own group. A new dedicated group adds its names to both lists.
+    # (updater/operations/group_update_all_versions.rb); only among groups
+    # with no open pull request does the one that runs first claim a shared
+    # dependency (updater/group_update_creation.rb `skip_dependency?`). That
+    # is how the patch-updates pull request of 2026-11-28 took
+    # unicode-normalization and the keyring stack. So each catch-all lists
+    # every name a dedicated group owns in `exclude-patterns`, which
+    # `contains?` checks first (common/lib/dependabot/dependency_group.rb):
+    # such a name can land only in its own group, whatever runs first. A new
+    # dedicated group adds its names to both lists.
     groups:
       # The credential store: rust_builder installs the platform store that
       # haven-core's keyring_policy reads through keyring-core, so the stores
@@ -214,7 +217,7 @@ updates:
       semver-major-days: 30
       semver-minor-days: 14
       semver-patch-days: 7
-    # Group order decides nothing (see the cargo entry): patch-updates
+    # Group order cannot be relied on (see the cargo entry): patch-updates
     # excludes the stack, whose wildcard it would otherwise outrank for its
     # minors as well as its patches.
     groups:
@@ -264,8 +267,8 @@ updates:
     groups:
       # The Android Gradle plugin names the minimum Gradle it runs on, so a
       # plugin bump arrives with the wrapper it needs (AGP 9.5 needs Gradle
-      # 9.6 or later). Group order decides nothing (see the cargo entry), so
-      # patch-updates excludes these and the camera stack.
+      # 9.6 or later). Group order cannot be relied on (see the cargo
+      # entry), so patch-updates excludes these and the camera stack.
       android-build:
         applies-to: version-updates
         patterns:
