@@ -452,6 +452,13 @@
 #     stale ignore, an id seen only as an alias, and a filtered or unreadable
 #     report each fail rather than pass.
 #
+#   curve25519-dalek AVX-512 unreachable
+#                                     scripts/ci/check_dalek_avx512_unreachable.sh
+#     The RUSTSEC-2026-0620 ignore holds only while 4.x is built on a stable
+#     compiler and no 5.x below 5.1 resolves: no toolchain file, and no build
+#     setting that picks a nightly compiler or a nightly-only build flag. Its
+#     scan covers this file, so this text names neither.
+#
 #   Release gate names CI's jobs      scripts/ci/check_ci_verdict.sh
 #     release-build.yml ships a tag only once ci.yml's push run has passed
 #     every job of rust-check, cross-check, coverage, repo-guards and the iOS
@@ -1556,6 +1563,14 @@ jobs:
       - name: Audit-ignore liveness guard self-test
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         run: bash scripts/ci/check_audit_ignores_live.sh --self-test
+
+      - name: curve25519-dalek AVX-512 backend unreachable
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash scripts/ci/check_dalek_avx512_unreachable.sh
+
+      - name: curve25519-dalek AVX-512 guard self-test
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash scripts/ci/check_dalek_avx512_unreachable.sh --self-test
 
       - name: Release gate names CI's jobs
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
