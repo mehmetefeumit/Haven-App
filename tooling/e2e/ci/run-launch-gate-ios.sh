@@ -44,9 +44,11 @@
 #
 # Output: /tmp/launch-gate-ios/launch-gate-summary.log, the one file a lane
 # uploads, written by this script alone (legs, verdicts, the allowlisted lines
-# of each xcodebuild transcript, crash-report frames) and passed through the
-# log-privacy gate before it is echoed. Transcripts, result bundles and the
-# downloaded build stay in an owner-only work directory deleted on exit.
+# of each xcodebuild transcript and, for a failed leg, the main thread of an
+# app left running, crash-report fields and frames, and the termination records
+# the simulator logged) and passed through the log-privacy gate before it is
+# echoed. Transcripts, result bundles, samples, log exports and the downloaded
+# build stay in an owner-only work directory deleted on exit.
 #
 # Exit: 0 every leg passed; 1 the candidate failed (product); 3 infrastructure
 # (a second attempt runs only when this one started no test case); 4 the
@@ -357,11 +359,13 @@ sys.exit(0 if str(head.get("bug_type")) == "309" else 1)
   return 0
 }
 
-# The exception and the crashed thread's frames (image basename + symbol) of
-# each report: no path, process id, timestamp, device or incident id.
+# The exception, its codes, who terminated the process (namespace, code, the
+# terminating process's name) and the crashed and main threads' frames (image
+# basename + symbol) of each report: no path, process id, timestamp, device or
+# incident id.
 ips_summary() { # <report>...
   python3 -I -c '
-import json, os, sys
+import json, os, re, sys
 for n, path in enumerate(sys.argv[1:], 1):
     with open(path, encoding="utf-8", errors="replace") as f:
         f.readline()
@@ -372,6 +376,16 @@ for n, path in enumerate(sys.argv[1:], 1):
             continue
     exc = body.get("exception") or {}
     print("crash report %d: %s %s" % (n, exc.get("type", "?"), exc.get("signal", "")))
+    if re.fullmatch(r"0x[0-9a-fA-F]+(, 0x[0-9a-fA-F]+)*", str(exc.get("codes", ""))):
+        print("  exception codes: " + exc["codes"])
+    term = body.get("termination") or {}
+    if term:
+        code = term.get("code")
+        by = str(term.get("byProc", ""))
+        print("  termination: namespace %s, code %s%s" % (
+            term.get("namespace", "?") if re.fullmatch(r"[A-Z_]{1,32}", str(term.get("namespace", ""))) else "?",
+            hex(code) if isinstance(code, int) else "?",
+            ", by " + by if re.fullmatch(r"[A-Za-z0-9_.-]{1,40}", by) else ""))
     images = body.get("usedImages") or []
     def image(i):
         if isinstance(i, int) and 0 <= i < len(images):
@@ -386,9 +400,166 @@ for n, path in enumerate(sys.argv[1:], 1):
     i = body.get("faultingThread")
     if isinstance(i, int) and 0 <= i < len(threads):
         frames("crashed thread", threads[i].get("frames") or [])
+    main = next((k for k, t in enumerate(threads) if t.get("queue") == "com.apple.main-thread"), 0)
+    if threads and main != i:
+        frames("main thread", threads[main].get("frames") or [])
     if body.get("lastExceptionBacktrace"):
         frames("last exception backtrace", body["lastExceptionBacktrace"])
 ' "$@"
+}
+
+# Frame lines (stdin) as the log-privacy gate can read them: a Rust symbol
+# still in its legacy mangling is written as its path without the hash, and any
+# other unbroken run long enough to pass for base64 is cut, because a summary
+# the gate flags is deleted unread, evidence and all.
+frame_names() {
+  python3 -I -c '
+import re, sys
+esc = {"$LT$": "<", "$GT$": ">", "$RF$": "&", "$BP$": "*", "$SP$": "@", "$C$": ",", "$LP$": "(", "$RP$": ")",
+       "$u20$": " ", "$u27$": "\x27", "$u5b$": "[", "$u5d$": "]", "$u7b$": "{", "$u7d$": "}", "$u7e$": "~"}
+def rust(m):
+    s, parts = m.group(1), []
+    while s and s[0].isdigit():
+        n = re.match(r"\d+", s).group(0)
+        parts.append(s[len(n):len(n) + int(n)])
+        s = s[len(n) + int(n):]
+    if parts and re.fullmatch(r"h[0-9a-f]{16}", parts[-1]):
+        parts.pop()
+    name = "::".join(parts).replace("..", "::")
+    for k, v in esc.items():
+        name = name.replace(k, v)
+    return name
+for line in sys.stdin:
+    line = re.sub(r"_{1,2}ZN((?:\d+[A-Za-z0-9_$.]+)+)E\b", rust, line.rstrip("\n"))
+    print(re.sub(r"[A-Za-z0-9+/_$]{32,}", lambda m: m.group(0)[:24] + "…", line))
+'
+}
+
+# A stalled launch writes no crash report, and a test that fails on it can
+# leave it running: a one-second sample of the simulator app (a host process)
+# says where its main thread is held. Its heaviest path, leaf last, as image
+# basename + symbol: no address, offset, path or process id.
+app_main_thread() { # <leg>
+  local pid out="${WORK}/$1.sample"
+  pid="$(pgrep -f "/Devices/${UDID}/data/Containers/Bundle/Application/[^/]+/Runner\.app/Runner( |\$)" | head -n 1)" || pid=""
+  if [[ ! "${pid}" =~ ^[0-9]+$ ]]; then
+    note "leg $1: the app was not running after the test"
+    return 0
+  fi
+  if ! sample "${pid}" 1 -mayDie -file "${out}" >/dev/null 2>&1 || [[ ! -s "${out}" ]]; then
+    note "leg $1: the app was running after the test; sample could not read it"
+    return 0
+  fi
+  note "leg $1: the app was running after the test; its main thread's heaviest path, leaf last:"
+  python3 -I -c '
+import re, sys
+thread = re.compile(r"^\s*\d+\s+Thread_\d+")
+frame = re.compile(r"^(\s*[+!:| ]*\s*)\d+\s+(.*?)\s+\(in ([^)]*)\)")
+path, inside, depth = [], False, -1
+with open(sys.argv[1], encoding="utf-8", errors="replace") as f:
+    for line in f:
+        if thread.match(line):
+            if inside:
+                break
+            inside = "com.apple.main-thread" in line
+            continue
+        m = frame.match(line) if inside else None
+        if not m:
+            if path:
+                break
+            continue
+        if len(m.group(1)) <= depth:
+            break
+        depth = len(m.group(1))
+        path.append((m.group(3), re.sub(r"\s*\[?0x[0-9a-fA-F]+\]?", "", m.group(2))))
+if not path:
+    print("  no main-thread call graph in the sample")
+for k, (image, symbol) in enumerate(path[-40:]):
+    print("    #%02d %s %s" % (k, image, symbol))
+' "${out}" | frame_names >>"${SUMMARY_LOG}"
+}
+
+# What the simulator's own daemons logged about the app ending since <since>
+# (RunningBoard's terminate and exit contexts, launchd_sim's exit status, a
+# watchdog): a process the system ended writes no crash report. Fixed phrases
+# with the codes, names and durations they carry, never a log line itself, a
+# process id, an identity or a timestamp.
+termination_records() { # <leg> <since, local "YYYY-MM-DD HH:MM:SS">
+  local out="${WORK}/$1.termination"
+  if ! xcrun simctl spawn "${UDID}" log show --start "$2" --info --style ndjson \
+       --predicate "process != \"Runner\" AND eventMessage CONTAINS \"${BUNDLE_ID}\"" \
+       >"${out}" 2>/dev/null; then
+    note "leg $1: the simulator's log could not be read for termination records"
+    return 0
+  fi
+  python3 -I -c '
+import json, os, re, sys
+name = re.compile(r"[A-Za-z0-9_.-]{1,40}")
+def phrases(msg):
+    out = []
+    m = re.search(r"exited due to (SIG[A-Z]{2,8})", msg)
+    if m:
+        by = re.search(r"sent by ([A-Za-z0-9_.-]{1,40})\[\d+\]", msg)
+        ran = re.search(r"ran for (\d+)ms", msg)
+        out.append("exited on " + m.group(1) + (", sent by " + by.group(1) if by else "")
+                   + (", after %s ms" % ran.group(1) if ran else ""))
+    m = re.search(r"exited with (?:abnormal )?code:? ?(-?\d+)", msg)
+    if m:
+        out.append("exited with code " + m.group(1))
+    for reason in sorted(set(re.findall(r"\bOS_REASON_[A-Z_]{2,40}\b", msg))):
+        out.append("reason " + reason)
+    m = re.search(r"RBSTerminateContext\|([^>]*)", msg)
+    if m:
+        ctx, parts = m.group(1), []
+        for key in ("domain", "code"):
+            v = re.search(r"\b" + key + r":(0x[0-9A-Fa-f]{1,16}|\d{1,10})\b", ctx)
+            if v:
+                parts.append(key + " " + v.group(1))
+        why = re.search(r"explanation:([A-Za-z][A-Za-z -]{0,60})", ctx)
+        if why:
+            parts.append("(" + why.group(1).strip() + ")")
+        event = re.search(r"WatchdogEvent: ([A-Za-z-]{1,40})", msg)
+        if event:
+            parts.append("watchdog event " + event.group(1))
+        out.append("terminated with context " + " ".join(parts))
+    m = re.search(r"RBSProcessExitContext\| ([a-z]{1,20})", msg)
+    if m:
+        status = re.search(r"domain:([a-z]{1,20})\((\d+)\) code:([A-Za-z0-9_]{1,40})\((-?\d+)\)", msg)
+        out.append("process exit " + m.group(1) + (
+            "; domain %s(%s) code %s(%s)" % status.groups() if status else ""))
+    m = re.search(r"termination reported by launchd \((-?\d+), (-?\d+), (-?\d+)\)", msg)
+    if m:
+        out.append("termination reported by launchd (%s, %s, %s)" % m.groups())
+    m = re.search(r"exhausted real \(wall clock\) time allowance of ([0-9]{1,4}\.[0-9]{1,3}|[0-9]{1,4}) seconds", msg)
+    if m:
+        out.append("exhausted its wall-clock allowance of %s s" % m.group(1))
+    if "Timed-out waiting for process" in msg:
+        out.append("timed out waiting for the process to invalidate an assertion")
+    if "Assertion did invalidate due to timeout" in msg:
+        out.append("an assertion expired")
+    return out
+seen = []
+with open(sys.argv[1], encoding="utf-8", errors="replace") as f:
+    for raw in f:
+        try:
+            rec = json.loads(raw)
+        except ValueError:
+            continue
+        if not isinstance(rec, dict):
+            continue
+        proc = os.path.basename(str(rec.get("processImagePath") or ""))
+        proc = proc if name.fullmatch(proc) else "?"
+        for p in phrases(str(rec.get("eventMessage") or "")):
+            line = "  %s: %s" % (proc, p)
+            if line not in seen:
+                seen.append(line)
+if not seen:
+    print("  none")
+for line in seen[:24]:
+    print(line)
+' "${out}" >"${out}.summary"
+  note "leg $1: termination records the simulator logged for the app during the leg:"
+  cat "${out}.summary" >>"${SUMMARY_LOG}"
 }
 
 # The transcript lines a summary may keep: test-case progress, XCTest failure
@@ -421,9 +592,10 @@ with open(sys.argv[1], encoding="utf-8", errors="replace") as f:
 run_test() {
   local leg="$1" method="$2" rc=0 started=0 passed=0 failed=0
   shift 2
-  local log="${WORK}/${leg}.log" mark="${WORK}/${leg}.ips-mark" crashes
+  local log="${WORK}/${leg}.log" mark="${WORK}/${leg}.ips-mark" crashes since diagnose=0
   : >"${log}"
   ips_mark "${mark}"
+  since="$(date '+%Y-%m-%d %H:%M:%S')"
   run_bounded "${log}" env "$@" xcodebuild test-without-building \
     -xctestrun "${XCTESTRUN}" -destination "id=${UDID}" \
     -only-testing:"${TEST_TARGET}/${method}" -parallel-testing-enabled NO \
@@ -436,9 +608,12 @@ run_test() {
   (( started )) && TEST_STARTED=1
   note "leg ${leg}: ${method} (xcodebuild rc ${rc})"
   transcript_lines "${log}" >>"${SUMMARY_LOG}"
+  (( started )) && (( ! passed || failed || rc != 0 )) && diagnose=1
+  # First, while a stalled app may still be running.
+  (( diagnose )) && app_main_thread "${leg}"
   # A failed leg's report can land a moment after the process died.
   crashes="$(ips_new_crashes "${mark}")"
-  if [[ -z "${crashes}" ]] && (( started )) && (( ! passed || failed || rc != 0 )); then
+  if [[ -z "${crashes}" ]] && (( diagnose )); then
     local deadline=$(( SECONDS + IPS_SETTLE_SECS ))
     while (( SECONDS < deadline )); do
       crashes="$(ips_new_crashes "${mark}")"
@@ -450,9 +625,12 @@ run_test() {
     local -a reports=()
     while IFS= read -r f; do reports+=("${f}"); done <<<"${crashes}"
     note "leg ${leg}: the app crashed"
-    ips_summary "${reports[@]}" >>"${SUMMARY_LOG}"
-    return 1
+    ips_summary "${reports[@]}" | frame_names >>"${SUMMARY_LOG}"
+  elif (( diagnose )); then
+    note "leg ${leg}: no crash report for the app within ${IPS_SETTLE_SECS} s"
   fi
+  (( diagnose )) && termination_records "${leg}" "${since}"
+  [[ -z "${crashes}" ]] || return 1
   if (( passed && ! failed && rc == 0 )); then return 0; fi
   if (( ! started )); then
     note "leg ${leg}: no test case started"
@@ -631,7 +809,7 @@ for devs in json.load(sys.stdin)["devices"].values():
 # ---------------------------------------------------------------------------
 run_self_test() {
   local tmp ran=0 fail=0
-  local -r SELF_TEST_FIXTURES=41
+  local -r SELF_TEST_FIXTURES=55
   tmp="$(mktemp -d)"
   # shellcheck disable=SC2064
   trap "rm -rf '${tmp}' '${OUT_DIR}'" RETURN
@@ -658,8 +836,26 @@ case "$1" in
   get_app_container) [[ -d "${sim}/app" ]] || exit 1; echo "${sim}/app" ;;
   privacy) echo "privacy $3 $4" >>"${sim}/events" ;;
   keychain) [[ "$3" == reset && -z "${FAKE_KEYCHAIN_FAIL:-}" ]] || exit 1; echo "keychain reset" >>"${sim}/events" ;;
+  spawn)
+    [[ "$2" == UDID-1 && "$3" == log && "$4" == show ]] || exit 9
+    echo "log show ${*:5}" >>"${sim}/events"
+    [[ -z "${FAKE_SIM_LOG:-}" ]] || cat "${FAKE_SIM_LOG}" ;;
   *) exit 9 ;;
 esac
+EOF
+  # FAKE_APP_PID: the pid a running simulator app answers with.
+  cat >"${tmp}/bin/pgrep" <<'EOF'
+#!/usr/bin/env bash
+echo "pgrep $*" >>"${FAKE_SIM}/events"
+[[ -n "${FAKE_APP_PID:-}" ]] || exit 1
+echo "${FAKE_APP_PID}"
+EOF
+  cat >"${tmp}/bin/sample" <<'EOF'
+#!/usr/bin/env bash
+echo "sample $1" >>"${FAKE_SIM}/events"
+out=""
+while (( $# )); do [[ "$1" == -file ]] && out="$2"; shift; done
+cp "${FAKE_SAMPLE}" "${out}"
 EOF
   cat >"${tmp}/bin/xcodebuild" <<'EOF'
 #!/usr/bin/env bash
@@ -686,14 +882,16 @@ case "${method}" in
     echo "LAUNCH-GATE-TERMINAL SETUP_HELD"
     echo "LAUNCH-GATE-NAME-DIGEST ${FAKE_DIGEST:-$(printf 'ab%.0s' {1..32})}" ;;
 esac
-if [[ "${mode}" == fail || "${mode}" == crash || "${mode}" == screen ]]; then
+if [[ "${mode}" == fail || "${mode}" == crash || "${mode}" == screen || "${mode}" == gone ]]; then
   if [[ "${mode}" == crash ]]; then
     { printf '{"bug_type":"309","app_name":"Runner","timestamp":"2026-11-14 10:00:01.00 +0000"}\n'
-      printf '{"procPath":"/Users/runner/Library/Developer/CoreSimulator/Devices/%s-EF0123456789/data/Containers/Bundle/Application/X/Runner.app/Runner","pid":4242,"exception":{"type":"EXC_CRASH","signal":"SIGABRT"},"faultingThread":0,"threads":[{"frames":[{"imageIndex":0,"symbol":"__pthread_kill"},{"imageIndex":1,"symbol":"rust_panic"}]}],"usedImages":[{"name":"libsystem_kernel.dylib","path":"/usr/lib/system/libsystem_kernel.dylib"},{"path":"/Users/runner/x/rust_lib_haven.framework/rust_lib_haven"}]}\n' 'ABCDEF01-2345-6789-ABCD'
+      printf '{"procPath":"/Users/runner/Library/Developer/CoreSimulator/Devices/%s-EF0123456789/data/Containers/Bundle/Application/X/Runner.app/Runner","pid":4242,"exception":{"type":"EXC_CRASH","signal":"SIGABRT","codes":"0x0000000000000000, 0x0000000000000000"},"termination":{"namespace":"SIGNAL","code":6,"byProc":"Runner","byPid":4242,"indicator":"Abort trap: 6"},"faultingThread":1,"threads":[{"queue":"com.apple.main-thread","frames":[{"imageIndex":0,"symbol":"mach_msg2_trap"},{"imageIndex":2,"symbol":"UIApplicationMain"},{"imageIndex":3,"symbol":"$s6Runner11AppDelegateC11application_29didFinishLaunchingWithOptionsSbSo13UIApplicationC_tF"}]},{"frames":[{"imageIndex":0,"symbol":"__pthread_kill"},{"imageIndex":1,"symbol":"rust_panic"}]}],"usedImages":[{"name":"libsystem_kernel.dylib","path":"/usr/lib/system/libsystem_kernel.dylib"},{"path":"/Users/runner/x/rust_lib_haven.framework/rust_lib_haven"},{"name":"UIKitCore"},{"name":"Runner"}]}\n' 'ABCDEF01-2345-6789-ABCD'
     } >"${FAKE_DIAG}/Runner-2026-11-14-100001.ips"
     printf '{"bug_type":"409"}\n{}\n' >"${FAKE_DIAG}/Runner-2026-11-14-100002.ips"
   fi
-  if [[ "${mode}" == screen ]]; then
+  if [[ "${mode}" == gone ]]; then
+    printf "/Users/runner/work/Haven-App/tooling/e2e/ios-launch-gate/LaunchGateUITests/LaunchGateUITests.swift:107: error: -[LaunchGateUITests.LaunchGateUITests %s] : Application 'com.oblivioustech.haven' does not have a process ID\n" "${method}"
+  elif [[ "${mode}" == screen ]]; then
     printf "/Users/runner/work/Haven-App/tooling/e2e/ios-launch-gate/LaunchGateUITests/LaunchGateUITests.swift:274: error: -[LaunchGateUITests.LaunchGateUITests %s] : failed: caught error: \"onboardingCreateIdentityCta was not shown within 90 s at the upgraded candidate's first launch; on screen: keys [commonSettings, locationDisclosureNotNow, onboardingCreateIdentityCta, onboardingCreateIdentityError, onboardingDisplayNameError, onboardingFinishSetupError, onboardingWelcomeCta], labelled elements; app runningBackgroundSuspended\"\n" "${method}"
   else
     printf "/Users/runner/work/Haven-App/tooling/e2e/ios-launch-gate/LaunchGateUITests/LaunchGateUITests.swift:120: error: -[LaunchGateUITests.LaunchGateUITests %s] : failed: caught error: \"the app showed onboardingCreateIdentityError at the onboarding journey\"\n" "${method}"
@@ -757,6 +955,37 @@ EOF
   mkfifo "${tmp}/sim/never"
 
   # --- fixtures ----------------------------------------------------------
+  # A `sample` report of a launch held on the main thread, in its own layout:
+  # a header naming the process, its path and pid, then a call graph per
+  # thread whose frames carry offsets and addresses.
+  cat >"${tmp}/sample.txt" <<'EOF'
+Analysis of sampling Runner (pid 4242) every 1 millisecond
+Process:         Runner [4242]
+Path:            /Users/runner/Library/Developer/CoreSimulator/Devices/ABCDEF01-2345-6789-ABCD-EF0123456789/data/Containers/Bundle/Application/X/Runner.app/Runner
+
+Call graph:
+    812 Thread_77001   DispatchQueue_1: com.apple.main-thread  (serial)
+    + 812 start  (in dyld) + 6076  [0x18c7c2b4c]
+    +   812 main  (in Runner) + 120  [0x100c3e1a4]  AppDelegate.swift:24
+    +     812 UIApplicationMain  (in UIKitCore) + 148  [0x18e1a0f30]
+    +       810 _ZN10haven_core13storage_reset20reset_pre_v2_storage17h0123456789abcdefE  (in rust_lib_haven) + 52  [0x10a000b00]
+    +       ! 810 SecItemCopyMatching  (in Security) + 300  [0x18f000a10]
+    +       !   810 mach_msg2_trap  (in libsystem_kernel.dylib) + 8  [0x18cb1e3b4]
+    +       2 CFRunLoopRun  (in CoreFoundation) + 64  [0x18d00c100]
+    812 Thread_77002
+    + 812 start_wqthread  (in libsystem_pthread.dylib) + 8  [0x18cb5a0fc]
+
+Total number in stack (recursive counted multiple, when >=5):
+EOF
+  # What the simulator's daemons log as an app is ended (`log show --style
+  # ndjson`): each record names the app's identity, a pid and its container.
+  cat >"${tmp}/sim-log.ndjson" <<'EOF'
+{"processImagePath":"/Library/Developer/CoreSimulator/Volumes/iOS/usr/libexec/runningboardd","eventMessage":"[app<application.com.oblivioustech.haven.ABCDEF01-2345-6789-ABCD-EF0123456789(501)>:4242] Terminating with context: <RBSTerminateContext| domain:10 code:0x8BADF00D explanation:scene-create watchdog transgression: app<com.oblivioustech.haven(ABCDEF01-2345-6789-ABCD-EF0123456789)>:4242 exhausted real (wall clock) time allowance of 19.97 seconds | WatchdogEvent: scene-create | reportType:CrashLog maxTerminationResistance:Interactive>"}
+{"processImagePath":"/Library/Developer/CoreSimulator/Volumes/iOS/usr/libexec/runningboardd","eventMessage":"[app<application.com.oblivioustech.haven.ABCDEF01-2345-6789-ABCD-EF0123456789(501)>:4242] Process exited: <RBSProcessExitContext| specific, status:<RBSProcessExitStatus| domain:signal(2) code:SIGKILL(9)>>."}
+{"processImagePath":"/Library/Developer/CoreSimulator/Volumes/iOS/sbin/launchd_sim","eventMessage":"[UIKitApplication:com.oblivioustech.haven[4f1d][rb-legacy] [4242]] exited due to SIGKILL | sent by runningboardd[77], ran for 146151ms"}
+{"processImagePath":"/Library/Developer/CoreSimulator/Volumes/iOS/sbin/launchd_sim","eventMessage":"[UIKitApplication:com.oblivioustech.haven[4f1d][rb-legacy] [4242]] termination reason: OS_REASON_RUNNINGBOARD | <RBSTerminateContext| code:0x8BADF00D>"}
+{"count":4,"finished":1}
+EOF
   _app() { # <dir> <which>
     mkdir -p "$1"
     printf '%s' "$2" >"$1/which"
@@ -830,6 +1059,7 @@ EOF2
     : >"${tmp}/sim/events"
     RC=0
     OUT="$(env PATH="${tmp}/bin:${PATH}" FAKE_SIM="${tmp}/sim" FAKE_DIAG="${tmp}/diag" \
+      FAKE_SAMPLE="${tmp}/sample.txt" \
       FAKE_RELEASES="${tmp}/releases.json" FAKE_ASSETS="${tmp}/assets" FAKE_PREV_ARB="${tmp}/previous.arb" \
       HAVEN_LAUNCH_GATE_STATE_DIR="${tmp}/state" HAVEN_LAUNCH_GATE_DIAG_DIR="${tmp}/diag" \
       HAVEN_LAUNCH_GATE_YANKED="${tmp}/yanked.txt" \
@@ -873,6 +1103,12 @@ EOF2
     printf '  PASS each leg starts from a reset keychain\n'
   else
     printf 'SELF-TEST FAIL: each leg starts from a reset keychain\n' >&2; fail=1
+  fi
+  ran=$((ran + 1))
+  if grep -qE '^(pgrep|sample|log show)' "${tmp}/sim/events"; then
+    printf 'SELF-TEST FAIL: a passing leg sampled the app or read the simulator log\n' >&2; fail=1
+  else
+    printf '  PASS a passing leg neither samples the app nor reads the simulator log\n'
   fi
   ran=$((ran + 1))
   if grep -q 'GATE_WELCOME_CTA=Begin (previous)' "${tmp}/sim/env.testOnboardUpgradeSource" \
@@ -923,8 +1159,45 @@ EOF2
   # (6) A crash: the report's exception and frames, nothing that names the run.
   _run FAKE_XCB_MODE=crash FAKE_XCB_ONLY=testFreshInstallThenColdRelaunch
   _case "a crash is summarised from its report" 1 '^leg fresh: the app crashed$' \
-    '^crash report 1: EXC_CRASH SIGABRT$' '#00 libsystem_kernel.dylib __pthread_kill' '#01 rust_lib_haven rust_panic'
+    '^crash report 1: EXC_CRASH SIGABRT$' '^  exception codes: 0x0000000000000000, 0x0000000000000000$' \
+    '^  termination: namespace SIGNAL, code 0x6, by Runner$' \
+    '^  crashed thread$' '#00 libsystem_kernel.dylib __pthread_kill' '#01 rust_lib_haven rust_panic' \
+    '^  main thread$' '#01 UIKitCore UIApplicationMain' '^    #02 Runner \$s6Runner11AppDelegateC1…$'
   _absent "a crash summary carries no device UUID" 'ABCDEF01-2345-6789-ABCD-''EF0123456789'
+  _absent "a crash summary carries no terminating pid" '4242'
+  _absent "a frame long enough to pass for base64 is cut" 'didFinishLaunching'
+
+  # (6b) A launch that stalled: the app left running is sampled, and the
+  #      summary keeps its main thread's heaviest path as image + symbol.
+  _run FAKE_XCB_UPGRADE_MODE=screen FAKE_APP_PID=4242
+  _case "a stalled app's main thread is summarised from a sample" 1 \
+    'pgrep -f /Devices/UDID-1/data/Containers/Bundle/Application/' '^sample 4242$' \
+    '^leg upgrade: the app was running after the test; its main thread.s heaviest path, leaf last:$' \
+    '^    #00 dyld start$' '^    #03 rust_lib_haven haven_core::storage_reset::reset_pre_v2_storage$' \
+    '^    #04 Security SecItemCopyMatching$' '^    #05 libsystem_kernel.dylib mach_msg2_trap$' \
+    '^leg upgrade: no crash report for the app within 1 s$' '^leg upgrade: termination records .*:$' '^  none$' \
+    'log show --start [0-9-]+ [0-9:]+ --info --style ndjson --predicate process != "Runner" AND eventMessage CONTAINS "com.oblivioustech.haven"'
+  _absent "a sample keeps no address" '0x18'
+  _absent "a sample keeps no source line" 'AppDelegate.swift:24'
+  _absent "a sample keeps no other thread" 'start_wqthread'
+  _absent "a sample keeps no sibling off the heaviest path" 'CFRunLoopRun'
+  _absent "a mangled Rust frame keeps no hash" '17h0123456789abcdef'
+  _absent "a sample keeps no pid" '4242'
+
+  # (6c) A launch the system ended: no report and no process, so the summary
+  #      carries the simulator's termination records in fixed phrases.
+  _run FAKE_XCB_UPGRADE_MODE=gone FAKE_SIM_LOG="${tmp}/sim-log.ndjson"
+  _case "a vanished app's termination is read from the simulator's log" 1 \
+    'LaunchGateUITests.swift:107: error: .*does not have a process ID' \
+    '^leg upgrade: the app was not running after the test$' \
+    '^  runningboardd: terminated with context domain 10 code 0x8BADF00D \(scene-create watchdog transgression\) watchdog event scene-create$' \
+    '^  runningboardd: exhausted its wall-clock allowance of 19.97 s$' \
+    '^  runningboardd: process exit specific; domain signal\(2\) code SIGKILL\(9\)$' \
+    '^  launchd_sim: exited on SIGKILL, sent by runningboardd, after 146151 ms$' \
+    '^  launchd_sim: reason OS_REASON_RUNNINGBOARD$' '^  launchd_sim: terminated with context code 0x8BADF00D$'
+  _absent "a termination record keeps no pid" '4242'
+  _absent "a termination record keeps no identity" 'application.com.oblivioustech'
+  _absent "a termination record keeps no device UUID" 'ABCDEF01-2345'
 
   # (7) The runner never started: infrastructure, and a second attempt is
   #     admitted; a product failure admits none.

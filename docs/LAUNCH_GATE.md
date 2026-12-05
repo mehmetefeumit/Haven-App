@@ -658,12 +658,26 @@ runner sees and again by the workflow's `if: always()` step.
 A second attempt runs only on rc 3 and only when the first attempt's
 transcripts show that no test case started; an assertion is never re-rolled.
 A crash is read from new `~/Library/Logs/DiagnosticReports/Runner*.ips` reports
-(bug_type 309): the exception, signal and crashed-thread frames (image name and
-symbol only) go into the summary.
+(bug_type 309): the exception type, signal and codes, the termination's
+namespace, code and terminating process name, and the crashed thread's frames
+plus the main thread's when another thread faulted (image name and symbol only)
+go into the summary. A leg that started and failed also records, because a
+stall and a vanished process leave no crash report: whether the app was still
+running after the test, and if so the heaviest path of its main thread from one
+`sample` (image and symbol, leaf last); a line when no crash report arrived
+within the settle window; and the termination records the simulator's unified
+log holds for the app since the leg began (`runningboardd`, `launchd_sim` and
+friends: signal, exit code, `OS_REASON_*`, the `RBSTerminateContext` domain,
+code, explanation and watchdog event), as fixed phrases with no pid, identity
+or UUID. Frame names are cut to a readable form first: a legacy Rust symbol is
+demangled without its hash and any 32-character token run is clipped, so the
+log-privacy gate does not delete the evidence as a key. The sample and the log
+export stay on the runner.
 
 The one uploaded file is `/tmp/launch-gate-ios/launch-gate-summary.log`, written
 by the runner (legs, verdicts, allowlisted transcript lines with paths cut to
-their last component and UUIDs removed, crash frames) and passed through
+their last component and UUIDs removed, crash, main-thread and termination
+evidence) and passed through
 `logscan-gate.sh` (host profile, `diag` sink) before it is echoed; when that
 gate does not vouch for it, the runner deletes it. The workflow scans it again
 (`scan-logs.sh` against the run's sealed manifest, `diag`) and uploads it only
