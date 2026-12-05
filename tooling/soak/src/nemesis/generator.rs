@@ -48,8 +48,8 @@ const FAULTS_PER_RELAY: usize = 2;
 const EVENTS_PER_DEVICE: usize = 1;
 
 /// One location send for every this many scheduled faults, made while the
-/// fault stands: one per relay plane, which is what the nightly's slack holds
-/// at a send's priced ceiling (`tests/budget.rs`).
+/// fault stands: one per relay plane in count, which is what the nightly's
+/// slack holds at a send's priced ceiling (`tests/budget.rs`).
 const FAULTS_PER_SEND: usize = FAULTS_PER_RELAY;
 
 /// The text of a scheduled `NOTICE`.
@@ -64,13 +64,35 @@ const HARNESS_NOTICE: &str = "haven-soak scheduled notice";
 /// [`Fault::Heal`] and [`Fault::Up`] are deliberately absent: healing is what
 /// `heal_at` means, and a schedule that could also heal by naming a fault would
 /// have two mechanisms for one thing — and the second one would carry no bound.
-const FAULT_PALETTE: [Fault; 8] = [
+pub const FAULT_PALETTE: [Fault; 8] = [
     Fault::Down,
     Fault::WipeStore,
     Fault::Closed(ClosedPrefix::RateLimited),
     Fault::Closed(ClosedPrefix::AuthRequired),
     Fault::Notice(HARNESS_NOTICE),
     Fault::SwallowOk,
+    Fault::DoubleEveryEvent,
+    Fault::ReversePages,
+];
+
+/// The faults of [`FAULT_PALETTE`] a location send is placed into: the two
+/// that act on a write, `Down` on the connection it rides and `SwallowOk` on
+/// its acknowledgement.
+///
+/// Every other palette fault acts on a `REQ`, a page, a frame the relay sends
+/// or the history it stores, so a send into one meets nothing and a floor
+/// counting it would count traffic that overlapped no fault.
+/// `tests/relay_faults.rs` proves the split on the wire.
+pub const WRITE_FAULTS: [Fault; 2] = [Fault::Down, Fault::SwallowOk];
+
+/// The rest of [`FAULT_PALETTE`]: what a slot without a send draws from, so a
+/// schedule carries as many of these as it carries write faults, and a short
+/// profile is never left with writes alone.
+pub const READ_FAULTS: [Fault; 6] = [
+    Fault::WipeStore,
+    Fault::Closed(ClosedPrefix::RateLimited),
+    Fault::Closed(ClosedPrefix::AuthRequired),
+    Fault::Notice(HARNESS_NOTICE),
     Fault::DoubleEveryEvent,
     Fault::ReversePages,
 ];
@@ -171,13 +193,15 @@ impl Generator {
             // Faults first, then device events: a device event inside an active
             // outage would be graded against two causes at once.
             if slot < u64::try_from(shape.relays * FAULTS_PER_RELAY).unwrap_or(0) {
-                let fault = self.fault_in_slot(shape, base, span);
+                let sends = slot % FAULTS_PER_SEND as u64 == 0;
+                let palette: &[Fault] = if sends { &WRITE_FAULTS } else { &READ_FAULTS };
+                let fault = self.fault_in_slot(shape, base, span, palette);
                 ops.push(fault);
                 // On the fault's own tick and after it in the list, so the
                 // world applies the fault first and nothing heals it before
                 // the send is made: traffic meets the fault, not the
                 // recovered world the slot's probe grades.
-                if slot % FAULTS_PER_SEND as u64 == 0 {
+                if sends {
                     ops.push(self.send_during(shape, fault.tick));
                 }
             } else {
@@ -208,10 +232,17 @@ impl Generator {
         }]
     }
 
-    /// One fault, placed in the first half of its slot and healed in the second.
-    fn fault_in_slot(&mut self, shape: &WorldShape, base: u64, span: u64) -> ScheduledOp {
+    /// One fault of `palette`, placed in the first half of its slot and healed
+    /// in the second.
+    fn fault_in_slot(
+        &mut self,
+        shape: &WorldShape,
+        base: u64,
+        span: u64,
+        palette: &[Fault],
+    ) -> ScheduledOp {
         let relay = self.rng.gen_range(0..shape.relays);
-        let fault = FAULT_PALETTE[self.rng.gen_range(0..FAULT_PALETTE.len())];
+        let fault = palette[self.rng.gen_range(0..palette.len())];
         let offset = self.rng.gen_range(0..span / 2);
         let hold = self.rng.gen_range(1..=span / 4);
         let tick = base + offset;
@@ -285,7 +316,7 @@ const MIN_SLOT_TICKS: u64 = 4;
 
 #[cfg(test)]
 mod tests {
-    use super::{Generator, FAULT_PALETTE, MIN_SLOT_TICKS};
+    use super::{Generator, FAULT_PALETTE, MIN_SLOT_TICKS, READ_FAULTS, WRITE_FAULTS};
     use crate::nemesis::types::{DeviceOp, Fault, Op};
     use crate::profiles::{ProfileName, ProfileSpec, WorldShape};
 
@@ -580,6 +611,55 @@ mod tests {
                 fault.label()
             );
         }
+        assert!(
+            FAULT_PALETTE
+                .iter()
+                .all(|fault| { WRITE_FAULTS.contains(fault) != READ_FAULTS.contains(fault) })
+                && WRITE_FAULTS.len() + READ_FAULTS.len() == FAULT_PALETTE.len(),
+            "the write and read faults split the palette: every scheduled fault \
+             is one or the other, and none is both"
+        );
+    }
+
+    #[test]
+    fn every_schedule_carries_a_read_fault_beside_its_write_faults() {
+        // The slots without a send are the only ones a read fault can land in:
+        // drawn from the whole palette they could all be writes, and the
+        // shortest profile then faults no REQ, page or stored history at all.
+        for name in ProfileName::ALL {
+            let spec = ProfileSpec::embedded(name).expect("an embedded profile");
+            for seed in 0..16 {
+                let schedule = Generator::new(spec.clone(), seed).schedule(&spec.world);
+                let ops = schedule.ops();
+                let faults: Vec<(Fault, bool)> = (0..ops.len())
+                    .filter_map(|index| match ops[index].op {
+                        Op::Fault { fault, .. } => Some((
+                            fault,
+                            ops.get(index + 1)
+                                .is_some_and(|next| matches!(next.op, Op::Send { .. })),
+                        )),
+                        _ => None,
+                    })
+                    .collect();
+                assert!(
+                    faults.iter().all(|&(fault, sent)| if sent {
+                        WRITE_FAULTS.contains(&fault)
+                    } else {
+                        READ_FAULTS.contains(&fault)
+                    }),
+                    "a slot with a send carries a write fault and a slot without one \
+                     a read fault"
+                );
+                if faults.len() >= 2 {
+                    assert!(
+                        faults.iter().any(|&(_, sent)| sent)
+                            && faults.iter().any(|&(_, sent)| !sent),
+                        "a schedule of two or more faults carries a write fault with \
+                         its send and a read fault"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -601,10 +681,10 @@ mod tests {
                         .map(|before| ops[before])
                         .expect("a send follows its fault");
                     assert!(
-                        matches!(fault.op, Op::Fault { .. })
+                        matches!(fault.op, Op::Fault { fault, .. } if WRITE_FAULTS.contains(&fault))
                             && fault.tick == ops[index].tick
                             && fault.heal_at.is_some_and(|heal| heal > fault.tick),
-                        "a send is placed on its fault's tick, after it, before its heal"
+                        "a send is placed on a write fault's tick, after it, before its heal"
                     );
                 }
             }

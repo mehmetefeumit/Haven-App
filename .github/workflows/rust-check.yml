@@ -605,8 +605,8 @@ jobs:
     name: soak tooling (Tier-1 soak rig)
     if: ${{ inputs.group == 'all' || inputs.group == 'tooling' }}
     runs-on: ubuntu-latest
-    # 60, not 45: two cold compiles (test, then [profile.soak]) of haven-core with vendored OpenSSL + SQLCipher, then a suite whose own bounded waits are minutes.
-    timeout-minutes: 60
+    # 75: two cold compiles (test, then [profile.soak]) of haven-core with vendored OpenSSL + SQLCipher, then a suite whose own bounded waits are minutes. The slowest of 16 main runs (2026-11-19..28) took 50.4 min before S28, S29 and the Welcome-size pin added about 4 min of serial test time; 60 would leave that worst case under 10% to spare.
+    timeout-minutes: 75
     defaults:
       run:
         working-directory: tooling/soak

@@ -707,8 +707,8 @@ catch-up and the closing round, and the resubscribe ladder — a derived bound o
 
 **Measured** (2026-12-04, `cargo test`, the three-device test world, the arm
 grown past fifty for the measurement only). The Welcome's gift wrap grows in
-NIP-44 padding steps, not per member: 8 701 bytes of JSON for a circle of up to
-six, 27 813 at 20–28, 38 737 at 33–41, 55 121 at 42–59 — and **66 045 at 60**,
+NIP-44 padding steps, not per member: 7 333 bytes of JSON for a circle of three
+or four, 8 701 at five or six, 27 813 at 20–28, 38 737 at 33–41, 55 121 at 42–59 — and **66 045 at 60**,
 past strfry's default 64 KiB `maxEventSize` (`tooling/e2e/strfry.conf`). The
 largest commit is 7 292 bytes at fifty and 9 088 at 66: nowhere near a cap. So
 an invite that makes a circle of sixty or more sends a Welcome a default strfry
@@ -723,15 +723,32 @@ inside its bound; the arm therefore waits for every online device to take each
 Add in, which is how an admin inviting people one at a time behaves, and the
 burst trail is recorded here rather than graded. Wall time about 150 s.
 
+The boundary is pinned without a relay by `tests/welcome_size.rs` (measured
+2026-12-05, about 17 s of test time): the product's create, then one Add per
+invitee through the driver, every relay accepting. A Welcome for a roster of up
+to 59 fits a 65 536-byte cap; at 60 it does not, and no Welcome shrinks as the
+roster grows. A protocol, MDK or padding change that moves it fails that test;
+`docs/MDK_UPSTREAM_TRACKER.md` records the residual as T-WELCOME-SIZE-CAP.
+
 ### Traffic inside the background faults
 
 The random schedule used to fault an idle world: its probes sit after each
 heal and it stages nothing, so only the scripted arms put traffic through a
-fault. Now every second fault slot — one per relay plane — carries a location
-send (`Op::Send`, drawn device and world circle) on the fault's own tick and
-after it in the op list: the world applies the fault, the driver seals and
-offers one location through the device's driver, and only then can a later
-tick heal anything. What the offer comes to (lost to a downed relay, its `OK`
+fault. Now every second fault slot — one per relay plane in count, its relay
+drawn at random — draws its fault from the two that act on a write
+(`generator::WRITE_FAULTS`: the relay `Down`, or its `OK` swallowed; every
+other palette fault acts on a `REQ`, a page, a frame the relay sends or its
+stored history, so a send into one would meet nothing — `tests/relay_faults.rs`
+proves the split on the wire) and carries a location send (`Op::Send`, drawn
+device and world circle) on the fault's own tick and after it in the op list:
+the world applies the fault, the driver seals and offers one location through
+the device's driver, and only then can a later tick heal anything. Ticks are
+counted, not slept through, so the first send can come milliseconds after the
+engines start, while a REQ's stored replay or a foreground entry's NIP-77 pass
+holds every seal for its circle (`SendHeld::StoredInput`, Security Rule 10);
+the driver then waits for that input to be taken in, bounded as a probe's
+own pre-seal wait is, and seals again — the product's own answer to that
+deferral. What the offer comes to (lost to a downed relay, its `OK`
 swallowed, acknowledged) is not graded: a location is superseded, never
 re-sent. What IS graded is the slot's probe after the heal, at the pool's
 reconnect bound, with the device that sent into the fault among its senders
@@ -740,15 +757,21 @@ round's O1/O2/O6/O7 over the whole walk — so a send into a fault that wedged
 its sender's send path, or left anything in flight, is red. The schedule's
 floor counts it: one canary per scheduled send, caught only by a send the
 driver sealed and offered on a tick whose fault the world reports it applied,
-so a send into a fault that never fired, or one that came back deferred,
-leaves the phase rc 3. The schedule stays a
+so a send into a fault that never fired, one held past its bound or one any
+other deferral answered leaves the phase rc 3. The schedule stays a
 function of the seed and the world's shape, and so does its price: each send
 is charged one connect and one acknowledgement window, haven-core's
 `LOCATION_SEND_MS` less the authenticated resend no generated fault can
-provoke (`bounds::faulted_location_send`, 10 s). One per relay rather than one
-per fault, because that is what the nightly's slack held (29 s, 9 s after); a
-send per fault would raise the nightly's budget, which the 03:00 `e2e-nightly.yml`
-start leaves to the owner.
+provoke (`bounds::faulted_location_send`, 10 s); the wait on a held seal is
+unpriced, as the probe's identical waits are, because on a loopback relay it
+ends when a replay does. One per relay rather than one per fault, because
+that is what the nightly's slack held (29 s, 9 s after); a send per fault
+would raise the nightly's budget, which the 03:00 `e2e-nightly.yml` start
+leaves to the owner. The slots without a send draw from the rest of the
+palette (`generator::READ_FAULTS`: a store wipe, a forged `CLOSED`, a notice,
+doubled events, reversed pages), so every schedule of two or more faults
+carries a write fault with its send and a read fault, the `pr` profile's
+included.
 
 A COMMIT during a random fault is not scheduled. Its outcome is a function of
 the fault class — rolled back on a proven refusal, pending and re-sent on the
@@ -930,9 +953,11 @@ for three reasons none of which is the product's: the relay serves at most 500
 per REQ, so no replay reaches the queue; the relay pool's 35 000-id tracker
 (`nostr-relay-pool-0.44.3/src/relay/inner.rs:1209-1239`) drops an id it has
 already seen in the session, so `DoubleEveryEvent` doubles nothing that reaches
-Haven and a carried-over hold PINS the cursor instead of being re-asked; and a
-relay rate-limits publishing to sixty events a minute per connection, so a
-backlog can only be seeded. OQ-D (`packed-window` weekly-only until seven clean
+Haven and a carried-over hold PINS the cursor instead of being re-asked; and the
+relay then rate-limited publishing to sixty events a minute per connection, so a
+backlog could only be seeded. The planes have since lifted that limit
+(`relay::RELAY_EVENTS_PER_SESSION_MINUTE`: the rig's own back-to-back probes
+reached it in a weekly world), and the first two reasons stand on their own. OQ-D (`packed-window` weekly-only until seven clean
 weeklies) is OVERTAKEN BY MEASUREMENT: there is no such arm. **The Tier-1/Tier-2
 halves:** S08 drives the re-anchor itself (`go_offline`/`come_online`) and
 asserts the core's half; WHEN the app re-anchors — resume, the Dart
@@ -1508,9 +1533,10 @@ lives.
 `soak-tooling` lives inside `rust-check.yml`'s `tooling` group, which `ci.yml`
 calls as `rust-tooling` and which only this lane waits on; the other stage-4
 lanes wait on the `core` group (`rust`). A cold build there delays this lane.
-That is why it carries an explicit `timeout-minutes: 60` (the only job in that
-workflow that does) and why it shares ONE `shared-key: soak-crate` cache with
-all three `soak-core.yml` jobs — `key:` appends to the automatic job-scoped key,
+That is why it carries an explicit `timeout-minutes: 75` (the slowest of 16
+main runs took 50.4 min before the S28, S29 and Welcome-size tests added about
+4 min of serial test time) and why it shares ONE `shared-key: soak-crate` cache
+with all three `soak-core.yml` jobs — `key:` appends to the automatic job-scoped key,
 which would give four jobs four cold builds of the same crate. `soak-tooling`
 runs inside the `rust-tooling` dependency the lane needs, so the cache is written
 before the lane starts.

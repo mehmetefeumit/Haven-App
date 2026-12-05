@@ -36,7 +36,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use haven_core::location::LocationMessage;
-use haven_core::relay::fanout::{LocationSeal, WallClock};
+use haven_core::relay::fanout::{LocationSeal, SendHeld, WallClock};
 use haven_logscan::manifest::{Manifest, MANIFEST_SUFFIX};
 
 use crate::banner::{Banner, Measured, Provenance};
@@ -1121,19 +1121,41 @@ async fn send_location(
     circle: CircleTag,
 ) -> Result<bool, RigError> {
     let group = world.circle(circle)?.mls_group_id().clone();
-    let sealed = world
-        .seal_fix(
-            device,
-            &group,
-            &LocationMessage::new(12.5, -3.25),
-            &WallClock,
-        )
-        .await?;
-    let LocationSeal::Sealed { event, .. } = sealed.seal else {
-        return Ok(false);
-    };
-    let _ = world.publish_location(device, &event, &WallClock).await?;
-    Ok(true)
+    let sender = world.device(device)?;
+    // Ticks are counted, not slept through, so the first send can come
+    // milliseconds after the engines start, inside a REQ's stored replay or
+    // the NIP-77 pass a foreground entry is owed: input not yet taken in,
+    // which holds every seal for the circle (Security Rule 10). The product's
+    // answer is to seal again once nothing holds it, so the send waits for
+    // that, bounded as a probe's own wait is; a hold outliving the bound is a
+    // send not made, and no other deferral is waited out.
+    let deadline = tokio::time::Instant::now() + bounds::round_trip(Recovery::Reconnect);
+    loop {
+        let sealed = world
+            .seal_fix(
+                device,
+                &group,
+                &LocationMessage::new(12.5, -3.25),
+                &WallClock,
+            )
+            .await?;
+        match sealed.seal {
+            LocationSeal::Sealed { event, .. } => {
+                let _ = world.publish_location(device, &event, &WallClock).await?;
+                return Ok(true);
+            }
+            LocationSeal::Deferred(SendHeld::StoredInput) => {
+                let left = || deadline.saturating_duration_since(tokio::time::Instant::now());
+                if left().is_zero()
+                    || !sender.entry_pass_ended(left()).await?
+                    || !sender.unread_input_taken_in(&group, left()).await?
+                {
+                    return Ok(false);
+                }
+            }
+            LocationSeal::Deferred(_) => return Ok(false),
+        }
+    }
 }
 
 /// The scheduled ops that have fired by `index` and not yet healed.

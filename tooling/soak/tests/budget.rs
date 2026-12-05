@@ -99,7 +99,10 @@ fn scheduled_sends(spec: &ProfileSpec) -> u32 {
 /// at `Recovery::Reconnect`, because a slot may have healed a dropped endpoint
 /// and the pool's own ladder is then in the path. Each location send the
 /// schedule makes into a fault waits at most one connect and one
-/// acknowledgement window before the walk goes on.
+/// acknowledgement window before the walk goes on. A seal held behind input
+/// not yet taken in waits for the hold to end first, unpriced as a probe's
+/// own pre-seal waits are: on a loopback relay it ends when a replay does, and
+/// one that outlives its bound fails the run's floor anyway.
 ///
 /// One round-trip budget per ROUND, which is exactly the model
 /// `Arm::deadline` uses — the two halves of a run have to be priced in the same
