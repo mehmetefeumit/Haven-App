@@ -2647,7 +2647,7 @@ the commit subset while `isNotEmpty` stays satisfied by commits.
 | C5.6 | Publish-target containment, keyed on the UPSTREAM (`relay_url`). On the core lanes there are two upstreams, the plain store (7777) and the gated one (7778): the kind-445 pool names only 7777, so a 445 reaching the gated inbox relay fails C5.6 there; every other kind's pool names both, so for those kinds it cannot fail on these lanes. Containment per relay plane (which listen a frame reached) is C8's, which keys on `listen` and is where the core lanes prove it |
 | C6 | Canaries: circle display name (high value), petname, coordinates. **Drop locale and timezone** — no wire field can carry a timezone, and locale already has a stronger static gate |
 | C8 | **Relay-plane placement**, keyed on `listen`: every client→relay EVENT, REQ filter and NEG-OPEN lands only on a proxy listen whose declared role (inbox, key-package, discovery, profile, location) admits it, a circle's traffic only on its declared routing (`HAVEN_WIRE_ROUTING` declarations, `docs/WIRE_JOURNAL.md`), every role witnessed. Runs on the poll AND live-sync variants (outside C5's gate). Judges ROLE PLACEMENT with no sender (union rules); the per-identity bindings are the Rust layers' |
-| C7 | Egress guard. *As found*, it rejected only TCP 80/443 and recorded nothing. Plan: log first (`-j LOG`, publish observed destinations), assert once nightlies show it stable — the logging is done; the assertion is blocked on attribution (see C7's status row below). **Skip the iOS half** — that lane is `macos-latest` (no iptables), and the in-process hermeticity covers the relay and profile planes only (`setup-network-guard.sh`, "SCOPE") |
+| C7 | Egress guard. *As found*, it rejected only TCP 80/443 and recorded nothing. Plan: log first (`-j LOG`, publish observed destinations), assert once nightlies show it stable — the logging is done; the assertion is blocked on attribution (see C7's status row below). **Skip the iOS half** — that lane is a macOS runner (`xcode-27`, no iptables), and the in-process hermeticity covers the relay and profile planes only (`setup-network-guard.sh`, "SCOPE") |
 
 **Scope honestly:** a wire transcript is a *send-side* instrument. It says
 nothing about a hostile relay withholding, reordering, or forging inbound events
@@ -3183,7 +3183,11 @@ Two tiers. **The AI can only fail a build, never pass one.**
   `check_ios_privacy_blur.sh` (wired enforcing in `repo-guards.yml`, 50 pinned
   fixtures) pins an 8-link union — hook, real blur material, geometry, z-order,
   unconditional add, removal *and* re-nil, absence of a scene manifest, and the
-  promise still being made in all 13 locales. The retention constant is now tied
+  promise still being made in all 13 locales. *(Superseded 2026-11-28 by the
+  UIScene migration: the blur is installed at scene connect and on
+  `SceneDelegate.sceneWillResignActive`, removed on `sceneDidBecomeActive`, and the guard's link 7 now REQUIRES the scene manifest
+  naming `SceneDelegate`, link 8 refuses a blur or UI-lifecycle override left on
+  `AppDelegate`; see its header for the current links and fixture count.)* The retention constant is now tied
   to the string in `privacy_copy_ties.rs` and pinned to ±1 s in BOTH directions,
   with the derivation read live from the Dart constants rather than mirrored —
   so moving `kTtlNetworkBufferSeconds` alone also reddens. The stale
