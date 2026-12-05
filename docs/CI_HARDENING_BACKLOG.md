@@ -1234,8 +1234,9 @@ above their measured values. The manifest is now maintained by two commands and
 never by hand: `--lint [--fix]` (the static pin rule, wired at
 `repo-guards.yml:462` and in the pre-commit hook) and `--repin <stack> <lcov>`
 (raises only, never lowers). The measuring toolchains are pinned in
-`scripts/ci/coverage_toolchain.env` (rustc 1.97.1 / Flutter 3.44.8), because a
-coverage percentage's denominator is a compiler property, not a test property.
+`scripts/ci/coverage_toolchain.env` (rustc 1.97.1 / Flutter 3.44.8; Flutter
+3.50.1 since 2026-12-04), because a coverage percentage's denominator is a
+compiler property, not a test property.
 The Flutter aggregate moved out of inline `bc` into the shared
 `scripts/ci/check_lcov_aggregate.sh` (`coverage.yml:247`); the Rust one is still
 inline but shape-validated. One local gate, `scripts/ci/check_coverage.sh`, now
