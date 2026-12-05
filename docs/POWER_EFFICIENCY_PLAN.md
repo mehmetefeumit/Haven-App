@@ -1972,6 +1972,20 @@ named below rather than the Design.
   recovery pending when the service stops prints no trigger marker and starts no cycle; and the production delay is
   the constant, positive and ten times inside the watchdog period.
 
+**FIELD FIX — 2026-12-04: the foreground map's stream is re-armed too.** The same reap kills the UI isolate's
+1 Hz / 1 m registration (CI job 141190017299, lane E2E Permission Revocation: `LocationServiceDisabledException`
+right after `Geolocator position updates started`, with location on). `LocationAccessNotifier` re-subscribed only on
+a blocked → available edge, and every probe after a reap reads `available`, so the map's own stream stayed dead until
+the next resume. Now a stream fault re-subscribes it `kStreamErrorRearmDelay` later when the verdict is still
+`available` then (`[LocationAccess] position stream re-armed (N left)`), at most three times before a fix proves a
+subscription works — more than the service's one, because the map has nothing behind it but the next resume.
+**Power:** a re-arm restores the registration the foreground map holds whenever it is healthy, so it adds no GNSS time
+over a session the reap did not disturb; a re-listen the platform refuses (no enabled provider, or no
+permission) errors before `requestLocationUpdates`, so a spent attempt costs no GNSS. Never while paused
+(`suspend()` cancels a pending re-arm; the resume handler's `resumeStream()` replaces a faulted subscription), never
+past a blocked verdict, and never on iOS, where a CoreLocation error leaves the session running. Tests:
+`location_access_provider_test.dart`, group "stream re-arm".
+
 ### 5.3 Phase P3 — iOS native location owner with accuracy profiles + tier-based indicator/session policy + copy/l10n (D1, D2) [OD1]
 
 **Goal / non-goals.** Background sharing ON, stationary: the GNSS receiver is no longer held at Best 24/7; while

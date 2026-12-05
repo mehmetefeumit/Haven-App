@@ -212,6 +212,12 @@ const _allowedSites = <String, int>{
   'lib/src/providers/location_access_provider.dart#'
           'LocationAccessNotifier._armFor':
       1,
+  // A faulted foreground position stream re-subscribed seconds later:
+  // foreground only (a pause cancels it), at most three times before a fix,
+  // never the engine.
+  'lib/src/providers/location_access_provider.dart#'
+          'LocationAccessNotifier._scheduleStreamRearm':
+      1,
   'lib/src/providers/location_publish_scheduler_provider.dart#'
           'LocationPublishSchedulerNotifier._pacedPublish':
       1,
@@ -286,7 +292,7 @@ const _allowedSites = <String, int>{
 
 /// The sum of [_allowedSites]: a second pin, so an edit that moves a count
 /// from one site to another is still a visible change of this number.
-const _allowedTotal = 49;
+const _allowedTotal = 50;
 
 /// The sites of [_allowedSites] that reach the MLS or the live-sync engine,
 /// reviewed by hand: the existing wakes. A timer's callback reaches through
