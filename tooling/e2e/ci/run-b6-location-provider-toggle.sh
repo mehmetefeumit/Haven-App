@@ -139,6 +139,9 @@ source "${SCRIPT_DIR}/app-install-lib.sh"
 # evidence directory at exit.
 # shellcheck source=tooling/e2e/ci/logscan-gate.sh
 source "${SCRIPT_DIR}/logscan-gate.sh"
+# The fresh AVD's location switch and providers, up before the drive.
+# shellcheck source=tooling/e2e/ci/location-ready-lib.sh
+source "${SCRIPT_DIR}/location-ready-lib.sh"
 
 # location_provider_names — the providers `dumpsys location` lists, with their
 # `[mock]` state, and nothing else. The dump's `last location=` line is the
@@ -1216,6 +1219,13 @@ done
 echo "Phase 3/6 — enabling the location provider and seeding GPS..."
 : > "${TOGGLE_LOG}"
 set_provider true
+# The switch reading on is not the providers being up on a fresh AVD
+# (location-ready-lib.sh).
+if ! location_ready "${DEVICE}"; then
+  echo "B6-LANE-INFRA: the emulator's location stack is ${LR_MSG}." >&2
+  exit 75
+fi
+echo "  location stack ${LR_MSG}"
 
 echo "  geo fix injected (re-issued every ${GEO_REISSUE_SECS}s)"
 adb -s "${DEVICE}" emu geo fix "${GEO_LON}" "${GEO_LAT}" \

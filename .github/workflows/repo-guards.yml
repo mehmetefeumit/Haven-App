@@ -702,6 +702,13 @@
 #     stops the action in seconds when the adb it is about to poll does not
 #     run, instead of a boot-timeout of polling and a hang to the step cap.
 #
+#   Location lanes wait for the stack   scripts/ci/check_location_lanes_ready.sh
+#     Every tooling/e2e/ci/run-*.sh that feeds the emulator a GPS fix sources
+#     location-ready-lib.sh and calls location_ready before its drive: a
+#     never-booted AVD's location switch and providers need not be up when
+#     boot completes, and a stack that is not up must fail fast as named
+#     infrastructure, never as a drive's product findings.
+#
 #   Gradle build hardening            scripts/ci/check_gradle_build_hardened.sh
 #     Every job that builds the app through Gradle fetches and installs the
 #     run's verified dependency set (android-gradle-deps.yml) BEFORE Setup
@@ -1980,6 +1987,20 @@ jobs:
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         run: bash scripts/ci/check_android_sdk_provisioned.sh --self-test
 
+      # A never-booted AVD's location stack need not be up when boot completes,
+      # so every lane that feeds the emulator a GPS fix waits for it first and
+      # fails as named infrastructure when it never comes up
+      # (location-ready-lib.sh). The self-test fails a lane that seeds without the wait,
+      # with it commented out, or without its library, and a tree where no
+      # lane seeds at all; its case count is pinned by equality.
+      - name: Location lanes wait for the location stack
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash scripts/ci/check_location_lanes_ready.sh
+
+      - name: Location-lane guard self-test
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash scripts/ci/check_location_lanes_ready.sh --self-test
+
       # The same lanes' diagnostics step scans what it wrote and fails two
       # ways: a leak, or a log nothing could certify. Both said `exit 1` until
       # CI run 35536892150, where seven jobs that never ran a test (no manifest,
@@ -2502,6 +2523,16 @@ jobs:
       - name: E2E harness self-test (pre-launch adb check)
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         run: bash tooling/e2e/ci/require-adb.sh --self-test
+
+      # The location-lane gate over `dumpsys location` in AOSP 14's grammar
+      # (a provider not yet served, a test provider, an image with no fused
+      # provider, a registration that says enabled under a disabled provider)
+      # and its window over a stub adb: a switch turned on, a provider never
+      # served and a hung adb each end as they must, the last two named and
+      # bounded. Its fixture count is pinned by equality.
+      - name: E2E harness self-test (location-stack gate)
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash tooling/e2e/ci/location-ready-lib.sh --self-test
 
       # The inner deadline itself. Its critical fixture is exit-code
       # PASS-THROUGH: if a genuine test failure were ever reported as 124,
