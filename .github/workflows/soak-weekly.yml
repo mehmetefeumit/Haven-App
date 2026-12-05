@@ -65,7 +65,7 @@ jobs:
       slot_list: ${{ steps.seeds.outputs.slot_list }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       # A schedule passes no inputs, so the slot count falls back to one here
       # rather than to the script's four-slot nightly default.
@@ -106,7 +106,7 @@ jobs:
       actions: read
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
