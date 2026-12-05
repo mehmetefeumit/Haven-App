@@ -74,7 +74,7 @@ jobs:
     steps:
       # The branch head, not the merge commit: the re-lock is committed onto it.
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
@@ -129,14 +129,14 @@ jobs:
       # The base, not the head: the code that holds the write token is code
       # main reviewed, whatever the branch carries.
       - name: Checkout the script
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           ref: ${{ github.event.pull_request.base.sha }}
           persist-credentials: false
           sparse-checkout: scripts/ci
 
       - name: Download the re-locked lockfiles
-        uses: actions/download-artifact@v6
+        uses: actions/download-artifact@v8
         with:
           name: relocked-cargo-lockfiles
           path: ${{ runner.temp }}/relocked
