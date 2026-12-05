@@ -50,7 +50,7 @@ jobs:
       # gradle-daemon-jvm.properties asks for an Adoptium 21; this is it, so
       # Gradle downloads no JDK, here or in the offline lanes.
       - name: Setup Java
-        uses: actions/setup-java@v5
+        uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: 21
