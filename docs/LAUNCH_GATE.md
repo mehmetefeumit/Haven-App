@@ -658,7 +658,8 @@ runner sees and again by the workflow's `if: always()` step.
 A second attempt runs only on rc 3 and only when the first attempt's
 transcripts show that no test case started; an assertion is never re-rolled.
 A crash is read from new `~/Library/Logs/DiagnosticReports/Runner*.ips` reports
-(bug_type 309): the exception type, signal and codes, the termination's
+(bug_type 309): the exception type, signal and first code (never the second,
+which for `EXC_BAD_ACCESS` is the faulting address), the termination's
 namespace, code and terminating process name, and the crashed thread's frames
 plus the main thread's when another thread faulted (image name and symbol only)
 go into the summary. A leg that started and failed also records, because a
@@ -669,10 +670,15 @@ within the settle window; and the termination records the simulator's unified
 log holds for the app since the leg began (`runningboardd`, `launchd_sim` and
 friends: signal, exit code, `OS_REASON_*`, the `RBSTerminateContext` domain,
 code, explanation and watchdog event), as fixed phrases with no pid, identity
-or UUID. Frame names are cut to a readable form first: a legacy Rust symbol is
-demangled without its hash and any 32-character token run is clipped, so the
-log-privacy gate does not delete the evidence as a key. The sample and the log
-export stay on the runner.
+or UUID. The `sample` and the log read are each bounded at 25 s, plus a 2 s
+kill grace; one cut off there, or that fails, is recorded as unread and changes
+no verdict. Frame names
+are cut to a readable form first: a Rust symbol's trailing `::h<16 hex>` hash
+(`sample` prints Rust symbols demangled but hashed) is dropped, a Swift
+argument-label list `(a:b:)` is written `(a b)`, and any unbroken run of 32 or
+more letters, digits, `+`, `/`, `_` or `$` is clipped to its first 24 and `…`,
+so the log-privacy gate does not delete the evidence as a key or a name. The
+sample and the log export stay on the runner.
 
 The one uploaded file is `/tmp/launch-gate-ios/launch-gate-summary.log`, written
 by the runner (legs, verdicts, allowlisted transcript lines with paths cut to

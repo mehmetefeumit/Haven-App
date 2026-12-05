@@ -392,12 +392,16 @@ unbudgeted e2e-profile.yml::e2e_profile_ios the attempt timeout is the only boun
 # ---------------------------------------------------------------------------
 # The iOS launch gate. macOS has no coreutils `timeout`, so the runner bounds
 # each xcodebuild run itself (run_bounded, a wall-clock poll released when the
-# process exits) and a failed leg's crash-report wait the same way.
+# process exits), a failed leg's crash-report wait the same way, and its
+# `sample` and simulator-log read through run_bounded at their own bound.
 # ---------------------------------------------------------------------------
 
 unit tooling/e2e/ci/run-launch-gate-ios.sh
 # The log-privacy gate over the summary already on disk: the wrapper's budget.
 logscan main#1/on_exit#1/finish#1/lib:logscan_gate#1 charge @
+# Before the xcodebuild claims, whose run_test#* also matches these paths.
+diag */run_test#*/*#1/run_bounded#1/sleep:1#1 charge DIAG_SECS + 1
+diag-grace */run_test#*/*#1/run_bounded#1/sleep:1#2 charge DIAG_GRACE_SECS + 1
 test */run_test#*/run_bounded#1/sleep:1#1 charge TEST_SECS + 1
 kill-grace */run_test#*/run_bounded#1/sleep:1#2 charge KILL_GRACE_SECS + 1
 crash-report */run_test#*/sleep:1#1 charge IPS_SETTLE_SECS + 1
