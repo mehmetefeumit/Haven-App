@@ -34,12 +34,17 @@
 #      IOS_SDK_FLOOR: the gate and the lanes test what TestFlight receives, and
 #      the label cannot fall below the floor the archive is held to.
 #   G11 launch-gate-ios.yml runs the app's XCTest bundle (RunnerTests) on the
-#      booted simulator in one step, after the legs and before any upload,
-#      under its pinned `if:`, never continue-on-error, under `set -euo
-#      pipefail`; xcodebuild's transcript goes to a file with its rc kept, a
-#      run with a failed case or a non-zero rc and a run in which no case
-#      passed each echo an ::error:: and `exit 1`; and the summary it prints is
-#      scan-logs.sh's sink, scanned before it is printed and not written after.
+#      booted simulator in three steps, after the legs and before any upload,
+#      each under its pinned `if:`, never continue-on-error, under `set -euo
+#      pipefail`: a build-for-testing of arm64 alone and a
+#      test-without-building of what it built, each writing its transcript to
+#      a file, failing its step when xcodebuild fails and printing no file,
+#      then a report that runs whenever the build was attempted. The report
+#      reads both steps' outcomes and both transcripts; a build or run that
+#      did not succeed, a failed case and a run in which no case passed each
+#      echo an ::error:: and `exit 1`; and the summary it prints is
+#      scan-logs.sh's sink, the one thing printed, scanned before it is
+#      printed and not written after.
 #
 # G4 and G9 read a script only from a step's `run:` line whose whole command is
 # `bash <script> <args>` (no prefix, and no `||`, `&&`, `;`, pipe, subshell or
@@ -66,7 +71,7 @@ readonly BUILD_CHECK_REL='.github/workflows/build-check.yml'
 # simulator. Read from lines that are neither comments nor a --self-test.
 export APPLE_BUILD_ERE='boot-ios-sim\.sh|flutter build (ios|ipa)|build_release\.sh ipa|xcodebuild|aarch64-apple-ios'
 # Pinned, because a mutation that stops running is a deleted check.
-readonly SELF_TEST_MUTATIONS=67
+readonly SELF_TEST_MUTATIONS=69
 
 # The block of one top-level job (`  <key>:` up to the next one).
 job_block() { # <workflow> <job key>
@@ -252,6 +257,10 @@ check() { # <root>
     ! grep -Eq '^      (- |  )continue-on-error:' <<<"$1" || err "G11: the RunnerTests $3 step must not be continue-on-error"
     [[ "$(run_body <<<"$1" | head -n1)" == 'set -euo pipefail' ]] || err "G11: the RunnerTests $3 step must start with set -euo pipefail"
   }
+  # Whether <step> prints no file: only the report prints, and only after its scan.
+  prints_nothing() { # <step>
+    run_body <<<"$1" | awk '/(^|[;&|(]|then |do |else )[[:space:]]*(cat|tail|head|less|more)([[:space:]]|$)/ { bad = 1 } END { exit bad }'
+  }
   bstep='' rstep='' pstep=''
   one_step "${build_ere}" 'build RunnerTests (xcodebuild build-for-testing of the Runner scheme)' && bstep="${step}"
   one_step "${run_ere}" 'run RunnerTests (xcodebuild test-without-building -only-testing:RunnerTests)' && rstep="${step}"
@@ -270,12 +279,14 @@ check() { # <root>
     grep -Fxq '        id: runner-tests-build' <<<"${bstep}" || err "G11: the RunnerTests build step must have id runner-tests-build"
     run_body <<<"${bstep}" | grep -Eq '^\(cd haven/ios && xcodebuild build-for-testing -workspace Runner\.xcworkspace -scheme Runner .*-derivedDataPath "\$\{RUNNER_TEMP\}/runner-tests-dd" .*ARCHS=arm64 .*\) >"\$\{RUNNER_TEMP\}/runner-tests-out/build\.out" 2>&1$' \
       || err "G11: the RunnerTests build must build arm64 alone into runner-tests-dd, its transcript to runner-tests-out/build.out, failing its step when it fails"
+    prints_nothing "${bstep}" || err "G11: the RunnerTests build step may print no file; the report prints its transcript, scanned"
   fi
   if [[ -n "${rstep}" ]]; then
     hard_step "${rstep}" "        if: \${{ !cancelled() && steps.runner-tests-build.outcome == 'success' }}" run
     grep -Fxq '        id: runner-tests' <<<"${rstep}" || err "G11: the RunnerTests run step must have id runner-tests"
     run_body <<<"${rstep}" | grep -Eq '^\(cd haven/ios && xcodebuild test-without-building -workspace Runner\.xcworkspace -scheme Runner .*-only-testing:RunnerTests .*-derivedDataPath "\$\{RUNNER_TEMP\}/runner-tests-dd"\) >"\$\{RUNNER_TEMP\}/runner-tests-out/test\.out" 2>&1$' \
       || err "G11: the RunnerTests run must test what the build step built, its transcript to runner-tests-out/test.out, failing its step when it fails"
+    prints_nothing "${rstep}" || err "G11: the RunnerTests run step may print no file; the report prints its transcript, scanned"
   fi
   if [[ -n "${pstep}" ]]; then
     hard_step "${pstep}" "${pinned}" report
@@ -400,6 +411,8 @@ self_test() {
   expect "the XCTest build's failure is swallowed" 1 "${LAUNCH_GATE_IOS_REL}" 's/(>"\$\{RUNNER_TEMP\}\/runner-tests-out\/build\.out" 2>&1)$/\1 || true/'
   expect "the XCTest run is skipped after a good build" 1 "${LAUNCH_GATE_IOS_REL}" "s/^(        if: .*)steps\.runner-tests-build\.outcome == .success. \}\}$/\1false }}/"
   expect "the XCTest run is continue-on-error" 1 "${LAUNCH_GATE_IOS_REL}" 's/^(        if: .*steps\.runner-tests-build\.outcome == .success. \}\})$/\1\n        continue-on-error: true/'
+  expect "the XCTest build prints its raw transcript" 1 "${LAUNCH_GATE_IOS_REL}" 's/^(            >"\$\{RUNNER_TEMP\}\/runner-tests-out\/build\.out" 2>&1)$/\1\n          cat "${RUNNER_TEMP}\/runner-tests-out\/build.out"/'
+  expect "the XCTest run prints its raw transcript" 1 "${LAUNCH_GATE_IOS_REL}" 's/^(            >"\$\{RUNNER_TEMP\}\/runner-tests-out\/test\.out" 2>&1)$/\1\n          tail -n 50 "${RUNNER_TEMP}\/runner-tests-out\/test.out"/'
   expect "the XCTest run tests a build of its own" 1 "${LAUNCH_GATE_IOS_REL}" 's/xcodebuild test-without-building -workspace/xcodebuild test -workspace/'
   expect "a run with no passed case is never tested for" 1 "${LAUNCH_GATE_IOS_REL}" 's/if \(\( passed == 0 \)\); then/if false; then/'
   expect "xcodebuild's failure is swallowed" 1 "${LAUNCH_GATE_IOS_REL}" 's/(>"\$\{RUNNER_TEMP\}\/runner-tests-out\/test\.out" 2>&1)$/\1 || true/'

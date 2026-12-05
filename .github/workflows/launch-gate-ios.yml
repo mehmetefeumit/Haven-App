@@ -57,13 +57,12 @@ jobs:
     #   scanner 10 + app 45 + UI tests 15 + load check 5 + SDK check 5
     #   + SQLCipher probe 5 + package 5 + boot 15 + drive 115 + egress release 5
     #   + verdict 5 + XCTest build 35 + XCTest run 10 + XCTest report 5
-    #   + scan 5 = 285 + uncapped 4.4 = 289.4 -> 295.
-    # The uncapped work (job set-up, checkout, Xcode/Rust/Flutter set-up, pub
-    # get, needle rotation, uploads, post steps) is measured on this job's
-    # xcode-27 runs: 133-265 s, the worst a main run saving the Flutter cache.
-    # None of them was a tag's, so the rounding leaves room for the simulator
+    #   + scan 5 = 285 + uncapped 4.6 = 289.6 -> 295.
+    # The uncapped work (job wall time less its capped steps) took 140-271 s
+    # on this job's four pull-request runs, the worst one saving the Flutter
+    # cache; none was a tag's, so the rounding leaves room for the simulator
     # app's upload, which only a tag makes.
-    # job-uncapped-minutes: 4.4 (4 runs, worst 47407483999)
+    # job-uncapped-minutes: 4.6 (4 runs, worst 47407483999)
     timeout-minutes: 295
     env:
       FLUTTER_SUPPRESS_ANALYTICS: "true"
