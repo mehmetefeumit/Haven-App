@@ -80,6 +80,15 @@ const String gatedStoreProbeUrl = String.fromEnvironment(
   'HAVEN_E2E_GATED_STORE_PROBE',
 );
 
+/// URL of a relay that holds the DISCOVERY role alone: installed as the
+/// discovery override, so lookups of other accounts' lists and KeyPackages,
+/// and the heal's copies of the account's own kind 10002/10050, go there and
+/// nowhere else, on a listen the relay-plane oracle judges as discovery only.
+/// Empty means discovery falls back to the default-relay override.
+const String discoveryRelayUrl = String.fromEnvironment(
+  'HAVEN_E2E_DISCOVERY_RELAY',
+);
+
 /// Whether this build runs with the gated inbox relay. Throws when only one of
 /// the two defines is set: a lane that gates its inbox without the probe (or
 /// the reverse) would prove nothing about either.
@@ -1788,6 +1797,65 @@ class TestRelay {
       cleanup();
     });
 
+    _sendReq(subId, filter);
+    return completer.future;
+  }
+
+  /// The ids of every stored event matching [filter], read in ONE REQ and
+  /// resolved on its `EOSE`: a snapshot to diff against a later one, which a
+  /// [collectN] cut off by its timeout cannot be.
+  ///
+  /// [filter] must carry an integer `limit`. Throws [StateError] when the
+  /// answer fills it (the store may hold more than it served), when the relay
+  /// answers `CLOSED`, or when no `EOSE` arrives within [timeout].
+  Future<Set<String>> storedIds({
+    required Map<String, dynamic> filter,
+    Duration timeout = const Duration(seconds: 15),
+  }) {
+    if (_closed) {
+      throw StateError('TestRelay is closed');
+    }
+    final limit = filter['limit'];
+    if (limit is! int) {
+      throw ArgumentError('storedIds needs an integer limit in its filter');
+    }
+    final completer = Completer<Set<String>>();
+    final ids = <String>{};
+    final subId = _randomSubId();
+    Timer? timer;
+
+    void settle(Object? error) {
+      if (completer.isCompleted) return;
+      timer?.cancel();
+      _sendClose(subId);
+      _subs.remove(subId);
+      if (error != null) {
+        completer.completeError(error);
+      } else {
+        completer.complete(ids);
+      }
+    }
+
+    _subs[subId] = _Subscription(
+      filter: filter,
+      onEvent: (event) => ids.add(event.id),
+      onEose: () => settle(
+        ids.length >= limit
+            ? StateError(
+                'the snapshot returned its whole limit, so the store may hold '
+                'more than it served.',
+              )
+            : null,
+      ),
+      onClosed: () => settle(StateError('the relay refused the snapshot.')),
+      onError: settle,
+    );
+    timer = Timer(
+      timeout,
+      () => settle(
+        StateError('no EOSE for the snapshot within ${timeout.inSeconds}s.'),
+      ),
+    );
     _sendReq(subId, filter);
     return completer.future;
   }

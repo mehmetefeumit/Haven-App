@@ -62,7 +62,7 @@
 #       file_soak_issue.sh alone, whose composed issue body has no manifest to
 #       scan against (RULES_ONLY_SCRIPTS says why). The `rust-test` SINK CLASS is
 #       confined the same way, to rust-check.yml and coverage.yml's
-#       rust-coverage job (RUST_TEST_SINK_WORKFLOWS), because that class is
+#       two cargo llvm-cov jobs (RUST_TEST_SINK_WORKFLOWS), because that class is
 #       the one that exempts cargo's crate-build line from S2 and S6
 #       (`cargo_status = "exempt"` in tooling/logscan/policy.toml). Typing any
 #       other capture as `rust-test` would carry the exemption to a log cargo
@@ -180,9 +180,10 @@ declare -A RULES_ONLY_SCRIPTS=(
 )
 # The `rust-test` sink class carries the cargo-status exemption, so it belongs to
 # the captures cargo wrote and nowhere else: rust-check.yml, and in coverage.yml
-# only the `rust-coverage` job, whose `cargo llvm-cov` transcript is the run of
-# haven-core's suite. An entry `<file>:<job-id>` admits that one job of the
-# file; the same file's `flutter test` logs are `drive`, which has no exemption
+# the `rust-coverage` and `rust-builder-coverage` jobs, whose `cargo llvm-cov`
+# transcripts are the runs of haven-core's and rust_builder's suites. An entry
+# `<file>:<job-id>` admits that one job of the file; the file's other jobs, and
+# its `flutter test` logs, are `drive`, which has no exemption
 # of any kind.
 #
 # rust-check.yml's soak-tooling job types two further captures as `rust-test`:
@@ -195,16 +196,16 @@ declare -A RULES_ONLY_SCRIPTS=(
 # the rig's per-scenario in-process scan against its sealed manifest is what
 # searches them for a declared value.
 readonly RUST_TEST_SINK_RE='--sink[[:space:]]+rust-test='
-readonly RUST_TEST_SINK_WORKFLOWS=('rust-check.yml' 'coverage.yml:rust-coverage')
+readonly RUST_TEST_SINK_WORKFLOWS=('rust-check.yml' 'coverage.yml:rust-coverage' 'coverage.yml:rust-builder-coverage')
 
 # Measured 2026-09-18, with the soak lane landed: 21 e2e/soak jobs +
 # rust-check's five cargo jobs + coverage's flutter job = 27 capturing jobs; the
-# floor is 80 % of that. Nine tee'd transcripts since 2026-11-02 (rust-check's
-# six cargo jobs, haven-core-suite among them, coverage's `cargo llvm-cov` run
-# and its two flutter runs) — one fewer is a scan that stopped, which is a
+# floor is 80 % of that. Ten tee'd transcripts since 2026-11-28 (rust-check's
+# six cargo jobs, haven-core-suite among them, coverage's two `cargo llvm-cov`
+# runs and its two flutter runs) — one fewer is a scan that stopped, which is a
 # decision to record here rather than to absorb.
 readonly MIN_CAPTURING_JOBS=21
-readonly MIN_TEE_CAPTURES=9
+readonly MIN_TEE_CAPTURES=10
 
 # The gated runners: every `run-*.sh` that sources logscan-gate.sh, paired
 # with the label of the fixture in its own --self-test that pins the gate
@@ -652,13 +653,16 @@ check_job() { # check_job <records> <file> <job> <harness-dir>
     violation "${where}: --rules-only appears in a lane. A rules-only scan has no manifest: it certifies that the structural rules ran, NOT that any value the run minted is absent from the capture. A device, simulator or drive log comes from a run whose identifiers are declarable, so it is scanned against the sealed manifest; --rules-only is for the unit-test transcripts in ${RULES_ONLY_WORKFLOWS[*]} only."
   fi
 
-  # (g) a `<file>:<job-id>` entry admits the rust-test class in that job alone.
+  # (g) `<file>:<job-id>` entries admit the rust-test class in those jobs alone.
+  local scoped='' admitted=0
   for w in "${RUST_TEST_SINK_WORKFLOWS[@]}"; do
-    [[ "${w}" == *:* && "${file}" == "${w%%:*}" && "${job}" != "${w#*:}" ]] || continue
-    if grep -qE -- "${RUST_TEST_SINK_RE}" <<<"${cmds}"; then
-      violation "${where}: a --sink rust-test= appears in this job, but ${file} admits that class in its ${w#*:} job only. That class exempts cargo's crate-build line from S2 and S6, which is only true of a capture cargo wrote; type this job's transcript as \`drive\`."
-    fi
+    [[ "${w}" == *:* && "${file}" == "${w%%:*}" ]] || continue
+    scoped="${scoped:+${scoped}, }${w#*:}"
+    [[ "${job}" == "${w#*:}" ]] && admitted=1
   done
+  if [[ -n "${scoped}" ]] && (( ! admitted )) && grep -qE -- "${RUST_TEST_SINK_RE}" <<<"${cmds}"; then
+    violation "${where}: a --sink rust-test= appears in this job, but ${file} admits that class in its ${scoped} job(s) only. That class exempts cargo's crate-build line from S2 and S6, which is only true of a capture cargo wrote; type this job's transcript as \`drive\`."
+  fi
 
 }
 
@@ -781,7 +785,7 @@ check_tree() { # check_tree <workflow-dir> <harness-dir> <min-jobs> <min-tees> <
     broken "only ${CAPTURING_JOBS} capturing job(s) found, expected at least ${min_jobs}. Either lanes were removed (re-pin MIN_CAPTURING_JOBS in the same change) or the capture detector stopped matching, in which case every verdict above is vacuous."
   fi
   if (( TEE_CAPTURES < min_tees )); then
-    broken "only ${TEE_CAPTURES} tee'd test transcript(s) found, expected ${min_tees} (rust-check.yml's six cargo jobs, coverage.yml's cargo llvm-cov run and its two flutter runs). A tee that stopped is a scan that stopped; re-pin MIN_TEE_CAPTURES with the job that stopped capturing."
+    broken "only ${TEE_CAPTURES} tee'd test transcript(s) found, expected ${min_tees} (rust-check.yml's six cargo jobs, coverage.yml's two cargo llvm-cov runs and its two flutter runs). A tee that stopped is a scan that stopped; re-pin MIN_TEE_CAPTURES with the job that stopped capturing."
   fi
 
   if (( VIOLATIONS == 0 && BROKEN == 0 )); then
@@ -1255,7 +1259,7 @@ self_test() {
   _expect "(g) a rust-test sink in a lane runner fails" "${d}" 1 "appears in a lane runner"
   d="${tmp}/g7"; rm -rf "${d}"; cp -r "${b}" "${d}"; write_coverage_workflow "${d}/wf"
   sed -i 's|--sink drive="${RUNNER_TEMP}/flutter-test.log"|--sink rust-test="${RUNNER_TEMP}/flutter-test.log"|' "${d}/wf/coverage.yml"
-  _expect "(g) a rust-test sink in coverage.yml's flutter job fails" "${d}" 1 "admits that class in its rust-coverage job only"
+  _expect "(g) a rust-test sink in coverage.yml's flutter job fails" "${d}" 1 "admits that class in its rust-coverage, rust-builder-coverage job(s) only"
   # scripts/ci: the base names --rules-only in file_soak_issue.sh (the passing
   # half) and only in a comment in other.sh.
   _expect "(g) --rules-only in file_soak_issue.sh passes (base)" "${b}" 0

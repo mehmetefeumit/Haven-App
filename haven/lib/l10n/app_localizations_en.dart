@@ -215,6 +215,26 @@ class AppLocalizationsEn extends AppLocalizations {
   String get settingsAboutTitle => 'About';
 
   @override
+  String get diagnosticReportTitle => 'Diagnostic report';
+
+  @override
+  String get diagnosticReportIntro =>
+      'A short summary of how sharing, invitations and relays are working on this device, to add to a bug report. The report itself is in English so the Haven team can read it.';
+
+  @override
+  String get diagnosticReportPrivacy =>
+      'The report contains no names, locations, keys or relay addresses. Haven never sends it anywhere — you choose who sees it.';
+
+  @override
+  String get diagnosticReportBuilding => 'Preparing the report';
+
+  @override
+  String get diagnosticReportCopy => 'Copy report';
+
+  @override
+  String get diagnosticReportCopied => 'Report copied';
+
+  @override
   String get settingsDebugOverlayTitle => 'Debug Log Overlay';
 
   @override

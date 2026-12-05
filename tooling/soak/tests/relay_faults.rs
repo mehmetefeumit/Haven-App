@@ -16,9 +16,10 @@ use std::time::Duration;
 
 use haven_core::location::LocationMessage;
 use haven_core::relay::live_sync::Claim;
-use haven_soak::nemesis::types::{ByteCap, ClosedPrefix, DropClass, Fault, RigCount, Schedule};
+use haven_soak::nemesis::generator::{Generator, FAULT_PALETTE, WRITE_FAULTS};
+use haven_soak::nemesis::types::{ByteCap, ClosedPrefix, DropClass, Fault, Op, RigCount, Schedule};
 use haven_soak::oracle::{bounds, Recovery};
-use haven_soak::profiles::WorldShape;
+use haven_soak::profiles::{ProfileName, ProfileSpec, WorldShape};
 use haven_soak::relay::{
     mint, planes_for, EndpointId, Forgery, Ledger, NativeClosed, NegFrame, SimRelay, NEG_REFUSAL,
     OVERSIZE_PREFIX, RELAY_DEFAULT_REPLAY_CAP,
@@ -435,6 +436,94 @@ async fn a_healthy_plane_carries_the_relays_acknowledgement_to_the_client() {
         plane.ledger().published(&event.id) == 1,
         "the ledger must have seen the publish it acked"
     );
+}
+
+/// The most probes the background schedule of `spec` has one device publish
+/// through one session: per probe round a device sends at most one pair per
+/// circle, the teardown round has it send to every other device in every
+/// circle, and each send into a fault is one more.
+fn busiest_scheduled_session(spec: &ProfileSpec) -> usize {
+    let schedule = Generator::new(spec.clone(), 0).schedule(&spec.world);
+    let count = |wanted: fn(&Op) -> bool| {
+        schedule
+            .ops()
+            .iter()
+            .filter(|scheduled| wanted(&scheduled.op))
+            .count()
+    };
+    let probes = count(|op| *op == Op::Probe);
+    let sends = count(|op| matches!(op, Op::Send { .. }));
+    spec.world.circles * (probes + spec.world.members - 1) + sends
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_session_publishing_back_to_back_is_never_throttled_by_the_plane() {
+    // The relay builder's default allowance (60 a minute, refilled only after
+    // a whole second's gap) once refused the rig's own teardown probe in a
+    // weekly world: a refusal no schedule asked for. Ten times the busiest
+    // session any profile's schedule prices, for the arms' own traffic, which
+    // no schedule prices, sent with no gap at all on one session.
+    let busiest = ProfileName::ALL
+        .into_iter()
+        .map(|name| busiest_scheduled_session(&ProfileSpec::embedded(name).expect("a profile")))
+        .max()
+        .expect("a profile");
+    let plane = plane().await;
+    let client = connected_client(&plane).await;
+    let events: Vec<Event> = (0..10 * busiest)
+        .map(|n| an_event(&format!("back to back {n}")))
+        .collect();
+    for event in &events {
+        publish(&client, &plane, event).await;
+    }
+
+    let acked = || {
+        events
+            .iter()
+            .filter(|event| plane.witnessed_ok(&event.id))
+            .count()
+    };
+    let _ = poll_until(WIRE_BOUND, POLL_EVERY, || async {
+        Ok(acked() == events.len())
+    })
+    .await
+    .expect("the ledger reads");
+    assert!(
+        events
+            .iter()
+            .all(|event| plane.ledger().refusal(&event.id).is_none()),
+        "a plane refused the rig's own back-to-back publishes: a relay limit the \
+         schedule did not ask for turns a harness rate into a finding \
+         (relay::RELAY_EVENTS_PER_SESSION_MINUTE)"
+    );
+    assert!(
+        acked() == events.len(),
+        "every back-to-back publish on one session must be acknowledged"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_write_is_acknowledged_under_every_scheduled_fault_but_a_write_fault() {
+    // The split the schedule places its location sends by: a send into any
+    // other palette fault would meet nothing.
+    for fault in FAULT_PALETTE {
+        let mut plane = plane().await;
+        let client = connected_client(&plane).await;
+        plane.apply(fault).await.expect("the fault applies");
+        let event = an_event("a write into a standing fault");
+        // A downed plane refuses the send itself; the ledger is the answer.
+        let _ = client
+            .send_msg_to([plane.url()], ClientMessage::event(event.clone()))
+            .await;
+        let acked = acked_within(&plane, &event.id, WIRE_BOUND).await;
+        assert!(
+            // log-scan-ok: renders the fault class's fixed name (`Fault::label`, a `&'static str` per variant), never a value
+            acked != WRITE_FAULTS.contains(&fault),
+            "{}: a write fault must keep the acknowledgement from the publisher, \
+             and every other scheduled fault must leave it alone",
+            fault.label()
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------

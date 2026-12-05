@@ -40,6 +40,12 @@
 #      run with a failed case or a non-zero rc and a run in which no case
 #      passed each echo an ::error:: and `exit 1`; and the summary it prints is
 #      scan-logs.sh's sink, scanned before it is printed and not written after.
+#   G12 no release is built before its predecessors' upgrade fixtures are
+#      found: every job of release-build.yml that needs no other runs, on a
+#      tag, check_upgrade_fixture_present.sh on the tags
+#      `launch-gate-previous-apk.sh predecessors` picks for it, and no job's
+#      `if:` runs it past a failed need. The step is the only enforcement of
+#      the fixture each release adds (docs/LAUNCH_GATE.md).
 #
 # G4 and G9 read a script only from a step's `run:` line whose whole command is
 # `bash <script> <args>` (no prefix, and no `||`, `&&`, `;`, pipe, subshell or
@@ -66,7 +72,7 @@ readonly BUILD_CHECK_REL='.github/workflows/build-check.yml'
 # simulator. Read from lines that are neither comments nor a --self-test.
 export APPLE_BUILD_ERE='boot-ios-sim\.sh|flutter build (ios|ipa)|build_release\.sh ipa|xcodebuild|aarch64-apple-ios'
 # Pinned, because a mutation that stops running is a deleted check.
-readonly SELF_TEST_MUTATIONS=56
+readonly SELF_TEST_MUTATIONS=62
 
 # The block of one top-level job (`  <key>:` up to the next one).
 job_block() { # <workflow> <job key>
@@ -165,7 +171,7 @@ toolchain_of() { # <workflow> <job key>
 check() { # <root>
   local root="$1" rel="$1/${RELEASE_REL}" ci="$1/${CI_REL}" verdict="$1/${VERDICT_REL}"
   local lg="$1/${LAUNCH_GATE_IOS_REL}" sdk="$1/${SDK_CHECK_REL}" bc="$1/${BUILD_CHECK_REL}"
-  local f errs=0 key publishers ios_jobs writers builders
+  local f errs=0 key publishers ios_jobs writers builders roots
   local upload='^[[:space:]]*(-[[:space:]]+)?run:[[:space:]]+bundle exec fastlane ios upload'
   local drive='^[[:space:]]*command:[[:space:]]+bash tooling/e2e/ci/run-launch-gate-ios\.sh '
   for f in "${rel}" "${ci}" "${verdict}" "${lg}" "${sdk}" "${bc}"; do
@@ -303,8 +309,30 @@ check() { # <root>
       || err "G8: ${writers} must upload with draft: true and only then publish (-F draft=false)"
   fi
 
+  roots="$(awk '
+    /^jobs:/ { j = 1; next }
+    j && /^  [A-Za-z0-9_-]+:[[:space:]]*$/ { if (k != "" && !n) print k; k = $1; sub(/:$/, "", k); n = 0; next }
+    j && /^    needs:/ { n = 1 }
+    END { if (k != "" && !n) print k }' "${rel}")"
+  [[ -n "${roots}" ]] || err "G12: release-build.yml has no job that needs no other"
+  for key in ${roots}; do
+    # One step: the tag-only condition, the predecessors and the check; and
+    # nothing in the job lets a red one pass.
+    job_block "${rel}" "${key}" | awk '
+      function done_step() { if (cond && pick && check) ok = 1; cond = pick = check = 0 }
+      /^      - / { done_step() }
+      /^        if: github\.ref_type == .tag.$/ { cond = 1 }
+      /launch-gate-previous-apk\.sh predecessors --previous-of "\$\{GITHUB_REF_NAME\}"/ { pick = 1 }
+      /check_upgrade_fixture_present\.sh/ { check = 1 }
+      /continue-on-error:/ { lenient = 1 }
+      END { done_step(); exit !(ok && !lenient) }' \
+      || err "G12: ${key} needs no job, so it must run check_upgrade_fixture_present.sh on the predecessors of the tag, in a step with if: github.ref_type == 'tag', and never continue on error"
+  done
+  ! grep -Eq '^    if:.*(always|failure|cancelled)\(\)' "${rel}" \
+    || err "G12: a job's if: runs it past a failed need, so past the fixture check"
+
   (( errs == 0 )) || return 1
-  echo "release launch gates wired (G1-G11)"
+  echo "release launch gates wired (G1-G12)"
 }
 
 self_test() {
@@ -379,6 +407,12 @@ self_test() {
   expect "build-check drops its SDK check" 1 "${BUILD_CHECK_REL}" '/check_ios_app_sdk\.sh/d'
   expect "build-check's SDK check's failure is ignored" 1 "${BUILD_CHECK_REL}" 's/^(        run: bash \.\.\/scripts\/ci\/check_ios_app_sdk\.sh .*)$/\1 || true/'
   expect "build-check's SDK check is skipped" 1 "${BUILD_CHECK_REL}" 's/^(        run: bash \.\.\/scripts\/ci\/check_ios_app_sdk\.sh .*)$/        if: false\n\1/'
+  expect "the upgrade-fixture step is dropped" 1 "${RELEASE_REL}" '/- name: Require the previous release.s upgrade fixture/,/check_upgrade_fixture_present\.sh/d'
+  expect "the upgrade-fixture step runs on a dispatch too" 1 "${RELEASE_REL}" '/Require the previous release.s upgrade fixture/,/check_upgrade_fixture_present/{/if: github\.ref_type/d}'
+  expect "the upgrade-fixture step is handed a fixed tag" 1 "${RELEASE_REL}" 's/--previous-of "\$\{GITHUB_REF_NAME\}"/--previous-of v0.1.19/'
+  expect "the upgrade-fixture step continues on error" 1 "${RELEASE_REL}" '/Require the previous release.s upgrade fixture/,/check_upgrade_fixture_present/{s/^(        if: github\.ref_type == .tag.)$/\1\n        continue-on-error: true/}'
+  expect "android no longer waits for the gate job" 1 "${RELEASE_REL}" '0,/^    needs: \[gate\]$/{/^    needs: \[gate\]$/d}'
+  expect "a job runs past a failed need" 1 "${RELEASE_REL}" 's/^    if: github\.ref_type == .tag.$/    if: always()/'
   # A mutation whose sed matches nothing leaves rc 0 and fails above; this
   # catches a case that stopped running at all.
   (( ran == SELF_TEST_MUTATIONS )) || { echo "self-test FAIL: ran ${ran} cases, pinned ${SELF_TEST_MUTATIONS}" >&2; return 1; }
