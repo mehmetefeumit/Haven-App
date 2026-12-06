@@ -23,8 +23,10 @@
 /// * Every step waits for the board to settle, with a deadline sized from the
 ///   pass bounds ([_kSettleBound]); never a sleep. Scheduler ticks can add
 ///   passes at any time, so the test asserts orders and final states, never
-///   exact sequences, and counts offers exactly only where none is the
-///   promise.
+///   exact sequences, and counts offers exactly only where the count does
+///   not turn on a pass or a retry: none where none is the promise, and the
+///   one removal scrub a relay that acknowledges it is sent, read once the
+///   app's detached delivery of it has ended.
 /// * Adds go through the production notifiers (the add sheet refuses `ws://`
 ///   by design and is proved with a `wss://` address at L2); remove and
 ///   restore are tapped by key.
@@ -79,6 +81,12 @@ const String _kFaultRelays = String.fromEnvironment(
 const Duration _kConnect = Duration(seconds: 5); // CONNECTION_TIMEOUT
 const Duration _kReq = Duration(seconds: 10); // DEFAULT_TIMEOUT, one REQ
 const Duration _kAck = Duration(seconds: 6); // OFFER_ACK_TIMEOUT
+
+/// How often the publish ladder (`publish_with_retry`) offers one event to a
+/// relay: MAX_PUBLISH_ATTEMPTS. An attempt whose `OK` lands after the pool's
+/// wait counts as unanswered, so a relay that took the event can still be
+/// offered it again, up to this.
+const int _kLadderAttempts = 3;
 
 /// A relay-list pass and a `KeyPackage` pass against a stalling relay: each
 /// dials, the relay-list pass waits out two `REQ`s and the `KeyPackage` pass
@@ -326,6 +334,31 @@ bool _names(Map<String, dynamic>? event, List<String> addresses) =>
       for (final a in addresses) normalizeRelayUrlForComparison(a),
     });
 
+/// Whether [author]'s only kind-5 in [events] deletes [list] and nothing else:
+/// its `e` target and its own kind's coordinate, which is what the removal
+/// scrub signs (`haven_core::relay::build_nip09_deletion_of`). A boolean, so a
+/// failure prints no id.
+bool _deletesExactly(
+  Iterable<Map<String, dynamic>> events,
+  String author,
+  Map<String, dynamic> list,
+) {
+  final deletions = events
+      .where((e) => e['kind'] == 5 && e['pubkey'] == author)
+      .toList();
+  return deletions.length == 1 &&
+      setEquals(
+        {
+          for (final t in deletions.single['tags'] as List<dynamic>)
+            if (t is List && t.length >= 2) '${t[0]}:${t[1]}',
+        },
+        {'e:${list['id']}', 'a:${list['kind']}:$author:'},
+      );
+}
+
+int _deletionsBy(Iterable<Map<String, dynamic>> events, String author) =>
+    events.where((e) => e['kind'] == 5 && e['pubkey'] == author).length;
+
 Future<List<Map<String, dynamic>>> _stored(TestRelay store) async => [
   for (final e in await store.dumpStore()) e.raw,
 ];
@@ -557,6 +590,32 @@ void main() {
           '${_kSettleBound.inSeconds}s (wire evidence seen: $onWire; '
           'board: $last).',
         );
+      }
+
+      // [republished], then the end of every relay retirement the app has
+      // started: each dropped relay's deletion delivered or given up — the
+      // publish ladder, manager.rs `publish_with_retry`, at most
+      // PUBLISH_LADDER_MS (3 × (5 s connect + 10 s wait) + 2 × 2 s ≈ 49 s,
+      // with no fanout call to wait behind: this test holds no circle) — and
+      // then its disconnect. An edit returns, and republishes, without
+      // waiting for that, so an exact offer count read after the republish
+      // alone could still grow. The retirements are asked for only once
+      // [republished] holds, which sees the step's new list: the notifier
+      // starts its retirement before it republishes, so none of the step's
+      // can start after the answer. The ladder starts just after the tap and
+      // runs beside the passes the settle already waits for, so it fits
+      // [_kSettleBound] (156 s) and adds nothing to the step's or the test's
+      // bound.
+      Future<bool> Function() republishedThenRetired(
+        Future<bool> Function() republished,
+      ) {
+        Future<void>? retired;
+        var ended = false;
+        return () async {
+          if (!await republished()) return false;
+          retired ??= droppedRelaysRetired().then((_) => ended = true);
+          return ended;
+        };
       }
 
       void expectStates(
@@ -840,6 +899,23 @@ void main() {
         // D. Remove green from the inbox list, tapped by key.
         // ---------------------------------------------------------------
         final greenBefore = await control[green.role]!.offers();
+        // The scrub names the last list Haven published, the newest any relay
+        // took; green holds an older one only if a probe of it went
+        // unanswered once. Read before the tap, and so before either the
+        // deletion or the new list can land: the removal builds the scrub,
+        // and waits for that, before it starts the republish, so the list the
+        // scrub names is the one the relays serve now, whichever of the two
+        // events then reaches a relay first.
+        final lastInbox = _newest(
+          [
+            ...await _stored(r1),
+            ...await _stored(r2),
+            ...await control[green.role]!.kept(),
+            ...await control[lookup.role]!.kept(),
+          ],
+          10050,
+          me,
+        )!;
         // The page labels the button with the stored entry, as it shows it.
         final greenShown = rows(
           settledB,
@@ -872,9 +948,12 @@ void main() {
         final settledD = await settle(
           'D',
           afterRemove,
-          delivered: () async =>
-              _names(await newestKept(lookup.role, 10050), inboxD) &&
-              _names(_newest(await _stored(r1), 10050, me), inboxD),
+          delivered: republishedThenRetired(
+            () async =>
+                _names(await newestKept(lookup.role, 10050), inboxD) &&
+                _names(_newest(await _stored(r1), 10050, me), inboxD) &&
+                await newestKept(green.role, 10050) == null,
+          ),
         );
         expectStates('D', settledD, finals);
         final greenAfter = await control[green.role]!.offers();
@@ -885,15 +964,45 @@ void main() {
             reason: '[D] green is sent no new kind $kind',
           );
         }
+        // The removal scrub: offered at least once, and again only by the
+        // publish ladder when green's `OK` outran the pool's wait — the
+        // store below, not this count, proves green took exactly one. The
+        // settle waited for that ladder to end, so the count is final.
         expect(
           (greenAfter[5] ?? 0) - (greenBefore[5] ?? 0),
-          lessThanOrEqualTo(1),
-          reason: '[D] green gets at most the removal scrub',
+          inInclusiveRange(1, _kLadderAttempts),
+          reason: '[D] green is sent the removal scrub, by one ladder',
+        );
+        final greenKeptD = await control[green.role]!.kept();
+        expect(
+          _deletesExactly(greenKeptD, me, lastInbox),
+          isTrue,
+          reason:
+              '[D] green holds one deletion, naming the last inbox list and '
+              'nothing else',
+        );
+        expect(
+          _names(_newest(greenKeptD, 10002, me), kpB),
+          isTrue,
+          reason: '[D] green, still a KeyPackage relay, keeps that list',
         );
 
         // ---------------------------------------------------------------
         // E. Restore the inbox defaults, tapped by key and confirmed.
         // ---------------------------------------------------------------
+        // Read before the tap, as D's `lastInbox` is: the restore builds the
+        // scrub before it starts the republish.
+        final r2Inbox = _newest(await _stored(r2), 10050, me);
+        expect(
+          _names(r2Inbox, inboxD),
+          isTrue,
+          reason: '[E] R2 serves the inbox list of D',
+        );
+        final offersBeforeE = {
+          for (final role in [green.role, refuse.role, drop.role, stall.role])
+            role: (await control[role]!.offers())[5] ?? 0,
+        };
+        final lookupBeforeE = (await control[lookup.role]!.offers())[5] ?? 0;
         await tapWhenHittable(
           tester,
           find.byKey(WidgetKeys.relaySettingsRestoreDefaults('inbox')),
@@ -924,19 +1033,64 @@ void main() {
         final settledE = await settle(
           'E',
           restored,
-          delivered: () async =>
-              _names(await newestKept(lookup.role, 10050), [
-                defaultStrfryUrl,
-              ]) &&
-              _names(_newest(await _stored(r1), 10050, me), [defaultStrfryUrl]),
+          delivered: republishedThenRetired(
+            () async =>
+                _names(await newestKept(lookup.role, 10050), [
+                  defaultStrfryUrl,
+                ]) &&
+                _names(_newest(await _stored(r1), 10050, me), [
+                  defaultStrfryUrl,
+                ]) &&
+                _newest(await _stored(r2), 10050, me) == null,
+          ),
         );
         expectStates('E', settledE, finals);
-        // R2 left the inbox list here and keeps what it last held: a relay
-        // dropped from a list is never sent the new one.
+        // Every relay the restore dropped is retired as a removed one is: R2,
+        // which takes events, deleted the list it held and was never sent the
+        // new one; the strfry store keeps one copy of an id however often it
+        // is offered.
+        final r2StoreE = await _stored(r2);
         expect(
-          _names(_newest(await _stored(r2), 10050, me), inboxD),
+          _newest(r2StoreE, 10050, me) == null,
           isTrue,
-          reason: '[E] R2, dropped from the inbox list, never got the new one',
+          reason: '[E] R2, dropped from the inbox list, serves none',
+        );
+        expect(
+          _deletesExactly(r2StoreE, me, r2Inbox!),
+          isTrue,
+          reason:
+              '[E] R2 holds one deletion, naming the inbox list it served '
+              'and nothing else',
+        );
+        // The relays that never acknowledge are offered the same deletion on
+        // each attempt of the publish ladder ([_kLadderAttempts]), and how
+        // many attempts run turns on a race between the pool's OK wait and
+        // the send's own 10 s bound, so only the ladder's range is exact. The
+        // settle waited for the ladder to end, so each count is final, and C
+        // below reads none of it as a relaunch's offer. The relays the
+        // restore did not drop are sent no deletion.
+        for (final role in [refuse.role, drop.role, stall.role]) {
+          expect(
+            ((await control[role]!.offers())[5] ?? 0) - offersBeforeE[role]!,
+            inInclusiveRange(1, _kLadderAttempts),
+            reason: '[E] $role, dropped from the inbox list, is sent the scrub',
+          );
+        }
+        expect(
+          ((await control[green.role]!.offers())[5] ?? 0) -
+              offersBeforeE[green.role]!,
+          0,
+          reason: '[E] green, already off the inbox list, is sent nothing',
+        );
+        expect(
+          ((await control[lookup.role]!.offers())[5] ?? 0) - lookupBeforeE,
+          0,
+          reason: '[E] the lookup relay is sent no deletion',
+        );
+        expect(
+          _deletionsBy(await _stored(r1), me),
+          0,
+          reason: '[E] R1, kept, is sent no deletion',
         );
 
         // ---------------------------------------------------------------

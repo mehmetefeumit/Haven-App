@@ -14,8 +14,6 @@
 //!   relay, the signer-less fetch resolves nothing — it cannot (and must not)
 //!   authenticate, so it can never be attributed to the local user.
 
-use std::time::Duration;
-
 use haven_core::profile::{
     build_metadata_event, fetch_profiles_assigned, AssignedFetch, ProfileMetadata, ProfileRelaySalt,
 };
@@ -43,7 +41,9 @@ async fn publish_to(url: &str, keys: &Keys, meta: &ProfileMetadata) {
     let client = Client::builder().build();
     client.add_relay(url).await.unwrap();
     client.connect().await;
-    client.send_event(&event).await.expect("publish");
+    // The relay stores an event before it acknowledges it.
+    let output = client.send_event(&event).await.expect("publish");
+    assert!(!output.success.is_empty(), "the relay stores the profile");
 }
 
 /// Requests every author in `authors` at attempt 0 from a one-relay pool.
@@ -82,7 +82,6 @@ async fn profile_fetch_never_dials_the_circle_relay() {
         &metadata(r#"{"display_name":"CircleOnly"}"#),
     )
     .await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
 
     // Fetch BOTH authors from a pool containing ONLY the discovery relay, so
     // both are assigned to it and the circle relay is never a target.
@@ -152,7 +151,6 @@ async fn fetch_never_answers_nip42_auth() {
     let author = Keys::generate();
     // Publish is a write — permitted without AUTH under Read mode.
     publish_to(&url, &author, &metadata(r#"{"display_name":"Secret"}"#)).await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
 
     // The RelayManager is built with NO signer, so it cannot satisfy the AUTH
     // challenge. The read therefore yields nothing (the relay refuses to serve

@@ -134,3 +134,12 @@ arms = ["identity-planes-under-faults"]
 [[scenarios]]
 id = "S27"
 arms = ["gated-inbox-welcome"]
+
+[[scenarios]]
+id = "S28"
+arms = ["invite-commit-unacknowledged", "invite-across-an-offline-member",
+        "invite-welcome-refused"]
+
+[[scenarios]]
+id = "S29"
+arms = ["large-roster"]

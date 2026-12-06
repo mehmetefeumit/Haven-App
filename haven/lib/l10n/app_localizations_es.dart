@@ -218,6 +218,26 @@ class AppLocalizationsEs extends AppLocalizations {
   String get settingsAboutTitle => 'Acerca de';
 
   @override
+  String get diagnosticReportTitle => 'Informe de diagnóstico';
+
+  @override
+  String get diagnosticReportIntro =>
+      'Un breve resumen de cómo funcionan el uso compartido, las invitaciones y los relés en este dispositivo, para que lo añadas a un informe de errores. El informe en sí está en inglés para que el equipo de Haven pueda leerlo.';
+
+  @override
+  String get diagnosticReportPrivacy =>
+      'El informe no contiene nombres, ubicaciones, claves ni direcciones de relés. Haven nunca lo envía a ningún sitio: tú decides quién lo ve.';
+
+  @override
+  String get diagnosticReportBuilding => 'Preparando el informe';
+
+  @override
+  String get diagnosticReportCopy => 'Copiar informe';
+
+  @override
+  String get diagnosticReportCopied => 'Informe copiado';
+
+  @override
   String get settingsDebugOverlayTitle =>
       'Superposición de registro de depuración';
 

@@ -167,7 +167,16 @@ async fn two_engines_converge_over_one_relay_via_the_engine_loop() {
         .start(std::slice::from_ref(&spec), &[])
         .await
         .expect("bob engine starts");
-    tokio::time::sleep(Duration::from_millis(500)).await; // both REQs register
+    // The relay registers a REQ before it sends that REQ's EOSE.
+    let relay_url = nostr::RelayUrl::parse(&url).expect("a relay url");
+    for engine in [&alice_engine, &bob_engine] {
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            engine.settles_until_for_test(|| engine.endpoint_settled_for_test(&relay_url)),
+        )
+        .await
+        .expect("each engine's REQ is registered");
+    }
 
     let n = fx.alice.group_epoch(&fx.mls_group_id).await.unwrap();
     assert_eq!(

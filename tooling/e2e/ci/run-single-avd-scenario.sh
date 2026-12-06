@@ -57,6 +57,9 @@
 #                    one entry (e2e_combined's UI create is placed there).
 #                    Compiled into a locally built APK only when set; the
 #                    workflows bake it into their pre-built one.
+#   HAVEN_E2E_DISCOVERY_RELAY  ws:// URL of the discovery override's one
+#                    entry; read here only as a log-scan exempt endpoint (the
+#                    workflows bake the define into their pre-built APK).
 #   HAVEN_LOGSCAN    `true` on a lane that runs the recording wire proxy:
 #                    after the drive the captured logs are sealed against
 #                    the run's declared identifiers and scanned by
@@ -215,16 +218,17 @@ log_privacy_gate() {
             --expect petname=1 --expect nostr_group_id=1 --expect mls_group_id=1
             --expect event_id=3)
   fi
-  IFS=',' read -r -a endpoints <<<"${HAVEN_E2E_RELAY_2:-},${HAVEN_E2E_BLOSSOM_URLS:-},${HAVEN_E2E_PROFILE_RELAYS:-},${HAVEN_E2E_LOCATION_RELAY:-},${HAVEN_E2E_GATED_INBOX_RELAY:-},${HAVEN_E2E_GATED_STORE_PROBE:-}"
+  IFS=',' read -r -a endpoints <<<"${HAVEN_E2E_RELAY_2:-},${HAVEN_E2E_BLOSSOM_URLS:-},${HAVEN_E2E_PROFILE_RELAYS:-},${HAVEN_E2E_LOCATION_RELAY:-},${HAVEN_E2E_GATED_INBOX_RELAY:-},${HAVEN_E2E_GATED_STORE_PROBE:-},${HAVEN_E2E_DISCOVERY_RELAY:-}"
   for endpoint in "${endpoints[@]}"; do
     [[ -z "${endpoint}" ]] || extra+=(--exempt-endpoint "${endpoint}")
   done
   # The recorder's log, scanned before upload, names every route it binds as
   # `ws://127.0.0.1:<port>` and every upstream it forwards to, and the location
-  # relay and the gated inbox relay's two routes are routes of their own.
+  # relay, the gated inbox relay's two routes and the discovery relay are
+  # routes of their own.
   if [[ -n "${WIRE_UPSTREAM:-}" ]]; then
     for endpoint in "${HAVEN_E2E_LOCATION_RELAY:-}" "${HAVEN_E2E_GATED_INBOX_RELAY:-}" \
-                    "${HAVEN_E2E_GATED_STORE_PROBE:-}"; do
+                    "${HAVEN_E2E_GATED_STORE_PROBE:-}" "${HAVEN_E2E_DISCOVERY_RELAY:-}"; do
       [[ -z "${endpoint}" ]] || extra+=(--exempt-endpoint "ws://127.0.0.1:${endpoint##*:}")
     done
     [[ -z "${WIRE_GATED_UPSTREAM:-}" ]] || extra+=(--exempt-endpoint "${WIRE_GATED_UPSTREAM}")
@@ -921,7 +925,7 @@ eth0	0000000A	00000000	0001	0	0	0	000000FF	0	0	0" 10.0.2.2 'wlan*'; then
       export GITHUB_RUN_ID= GITHUB_RUN_ATTEMPT= \
         HAVEN_E2E_RELAY_2= HAVEN_E2E_BLOSSOM_URLS= HAVEN_E2E_PROFILE_RELAYS= \
         HAVEN_E2E_LOCATION_RELAY= HAVEN_E2E_GATED_INBOX_RELAY= \
-        HAVEN_E2E_GATED_STORE_PROBE= WIRE_GATED_UPSTREAM= \
+        HAVEN_E2E_GATED_STORE_PROBE= WIRE_GATED_UPSTREAM= HAVEN_E2E_DISCOVERY_RELAY= \
         WIRE_UPSTREAM="${upstream}" HAVEN_LOGSCAN_PROFILE="${profile_env}" \
         HAVEN_LOGSCAN=true HAVEN_LOGSCAN_BIN="${fake_bin}" RELAY_URL=ws://10.0.2.2:7788
       local kv
@@ -1026,6 +1030,14 @@ eth0	0000000A	00000000	0001	0	0	0	000000FF	0	0	0" 10.0.2.2 'wlan*'; then
       fail=1
     fi
   done
+  # The discovery relay as the app spells it and as the recorder's log does.
+  reset_gate_logs; gate_run ws://127.0.0.1:7777 "" HAVEN_E2E_DISCOVERY_RELAY=ws://10.0.2.2:7792
+  mapfile -t got < "${seal_argv}"
+  if (( rc != 0 )) || [[ "${got[*]}" != *" --exempt-endpoint ws://10.0.2.2:7792 "* ]] \
+     || [[ "${got[*]}" != *" --exempt-endpoint ws://127.0.0.1:7792 "* ]]; then
+    echo "SELF-TEST FAIL (9c discovery relay, proxy): both spellings must be exempt; got '${got[*]}'" >&2
+    fail=1
+  fi
   # The call site contains: a leak verdict deletes every one of its sinks.
   reset_gate_logs; gate_run "" "" FAKE_SCAN_RC=1
   if (( rc != 1 )) || [[ -e "${logcat}" || -e "${drive_final}" || -e "${drive_full}" ]]; then
