@@ -85,6 +85,7 @@ const Map<OwnReachability, String> diagReachabilities = {
 };
 const Map<CircleRecoveryCause, String> diagCauses = {
   CircleRecoveryCause.disbanded: 'disbanded',
+  CircleRecoveryCause.removed: 'removed',
   CircleRecoveryCause.unrecoverable: 'unrecoverable',
   CircleRecoveryCause.quarantined: 'quarantined',
   CircleRecoveryCause.routingCollision: 'routing-collision',

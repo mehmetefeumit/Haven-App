@@ -2091,6 +2091,9 @@ pub enum CircleEngineStateFfi {
     /// An admin disbanded the circle: nothing is sent or received for it,
     /// and it can only be left.
     Disbanded,
+    /// This device's copy is recorded removed: nothing is sent for it, it is
+    /// still received for, and being invited back ends it.
+    Removed,
     /// MDK halted the circle at its last stable epoch and applies nothing it
     /// receives: read from its persisted flag on every read, so it holds
     /// across a restart and ends when an admin adds this device again.
@@ -2103,6 +2106,7 @@ impl From<haven_core::circle::CircleEngineState> for CircleEngineStateFfi {
             haven_core::circle::CircleEngineState::Live => Self::Live,
             haven_core::circle::CircleEngineState::Quarantined => Self::Quarantined,
             haven_core::circle::CircleEngineState::Disbanded => Self::Disbanded,
+            haven_core::circle::CircleEngineState::Removed => Self::Removed,
             haven_core::circle::CircleEngineState::Unrecoverable => Self::Unrecoverable,
         }
     }
@@ -7495,7 +7499,7 @@ pub enum PublishStatusFfi {
     Stale,
     /// Staged and neither recorded nor undone: not sent.
     Unrecorded,
-    /// Not asked of the engine at all: see the outcome's `refusal`.
+    /// Not made, and nothing left the device: see the outcome's `refusal`.
     Refused,
 }
 
@@ -7515,7 +7519,7 @@ impl From<haven_core::relay::fanout::EvolutionStatus> for PublishStatusFfi {
     }
 }
 
-/// Why an entry asked nothing of the engine: each is fixed copy the UI
+/// Why an entry made nothing and sent nothing: each is fixed copy the UI
 /// chooses by variant (Security Rule 8).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RefusalFfi {
@@ -7536,6 +7540,10 @@ pub enum RefusalFfi {
     RoutingCollision,
     /// The user's own relay lists cover every relay a new circle may use.
     NoLocationRelay,
+    /// A Welcome the change would send is larger than a relay takes: the
+    /// circle has no room for everyone it would add. Undone before anything
+    /// left the device; nobody was added.
+    CircleFull,
 }
 
 /// The typed refusal `error` is, if the UI must tell it apart.
@@ -7549,6 +7557,7 @@ fn refusal_of(error: &haven_core::circle::CircleError) -> Option<RefusalFfi> {
         E::SendBlockedByDeparture => Some(RefusalFfi::SendBlockedByDeparture),
         E::RoutingCollision => Some(RefusalFfi::RoutingCollision),
         E::NoLocationRelay => Some(RefusalFfi::NoLocationRelay),
+        E::CircleFull => Some(RefusalFfi::CircleFull),
         _ => None,
     }
 }
@@ -7557,7 +7566,7 @@ fn refusal_of(error: &haven_core::circle::CircleError) -> Option<RefusalFfi> {
 pub struct EvolutionOutcomeFfi {
     /// Where the change stands.
     pub status: PublishStatusFfi,
-    /// Why nothing was asked of the engine, when `status` is `Refused`.
+    /// Why nothing was made, when `status` is `Refused`.
     pub refusal: Option<RefusalFfi>,
     /// How many of this change's Welcomes an inbox relay acknowledged.
     pub welcomes_delivered: u32,
@@ -7704,6 +7713,9 @@ impl From<haven_core::relay::fanout::SendHeld> for SendHeldFfi {
 pub enum RecoveryCauseFfi {
     /// An admin disbanded the circle: nothing is ever sent for it again.
     Disbanded,
+    /// This device is no longer in the circle and did not ask to leave it:
+    /// being invited back ends it, and it can be left.
+    Removed,
     /// MDK halted the circle: an admin adding this device again repairs it in
     /// place; re-creating it is the other way out.
     Unrecoverable,
@@ -7740,6 +7752,7 @@ impl From<haven_core::relay::fanout::RecoveryCause> for RecoveryCauseFfi {
         use haven_core::relay::fanout::RecoveryCause as C;
         match cause {
             C::Disbanded => Self::Disbanded,
+            C::Removed => Self::Removed,
             C::Unrecoverable => Self::Unrecoverable,
             C::Quarantined => Self::Quarantined,
             C::RoutingCollision => Self::RoutingCollision,
@@ -8377,7 +8390,8 @@ pub enum ReinviteResultFfi {
     /// Given up: the user invites again.
     GaveUp,
     /// Ended by MDK: this device is no member, the invitees are already in,
-    /// or a conflict.
+    /// or a conflict; or its queued copy left the queue unmade, as an invite
+    /// whose Welcome no relay would take does. Nothing is owed after.
     Ended,
     /// Not made this time: the engine or the store failed; it is still owed
     /// and tried again at its next lookup.
@@ -8474,6 +8488,9 @@ pub enum ChangeNoteFfi {
     /// circle is held until it itself is left; leaving one does not release
     /// the other.
     RoutingCollision,
+    /// A queued invite was taken out unsent: the circle has no room for
+    /// everyone it would add.
+    CircleFull,
 }
 
 impl From<haven_core::nostr::mls::ChangeNote> for ChangeNoteFfi {
@@ -8494,6 +8511,7 @@ impl From<haven_core::nostr::mls::ChangeNote> for ChangeNoteFfi {
             N::ChangeWithdrawn => Self::ChangeWithdrawn,
             N::WelcomeOwed => Self::WelcomeOwed,
             N::RoutingCollision => Self::RoutingCollision,
+            N::CircleFull => Self::CircleFull,
         }
     }
 }
@@ -8631,7 +8649,8 @@ impl RelayManagerFfi {
     /// An invitee with no inbox relay a Welcome could reach refuses the
     /// create before anything exists ([`RefusalFfi::MissingWelcomeRelays`]),
     /// as does an empty `relays` the location pool cannot serve once the
-    /// user's own relays are left out ([`RefusalFfi::NoLocationRelay`]).
+    /// user's own relays are left out ([`RefusalFfi::NoLocationRelay`]), and
+    /// a founding Welcome larger than a relay takes ([`RefusalFfi::CircleFull`]).
     // One Dart argument per Rust parameter (the FRB contract).
     #[allow(clippy::too_many_arguments)]
     pub async fn create_circle_driven(
@@ -8690,7 +8709,9 @@ impl RelayManagerFfi {
     /// its invitee's inbox relays once a relay takes the commit.
     ///
     /// `foreground` is the caller's word that the app is in front of its user;
-    /// a change is made only then ([`RefusalFfi::ForegroundOnly`]).
+    /// a change is made only then ([`RefusalFfi::ForegroundOnly`]). An invite
+    /// whose Welcome would be larger than a relay takes is undone before
+    /// anything leaves the device, whole ([`RefusalFfi::CircleFull`]).
     pub async fn add_members_driven(
         &self,
         circle: &CircleManagerFfi,
@@ -10964,7 +10985,10 @@ impl RelayManagerFfi {
                 // so it supersedes even when a maintenance cycle fires in the same
                 // second as a manual edit whose event hasn't propagated to the
                 // probed relays yet (NIP-01 replaceable-event determinism). A
-                // failed lookup falls back to now() — no worse than before.
+                // failed lookup falls back to now(): a list then not dated after
+                // a removal's deletion is lost only where that deletion lands, as
+                // if this pass had not signed, until a later pass heals it there;
+                // not signing would also leave the kept relays the old list.
                 let kind_u16 = kind.as_u16();
                 let last_published_at = {
                     let cm = circle_mgr.clone();
@@ -11114,6 +11138,33 @@ mod tests {
         assert_eq!(
             super::refusal_of(&haven_core::circle::CircleError::NoLocationRelay),
             Some(super::RefusalFfi::NoLocationRelay)
+        );
+    }
+
+    /// An invite or a create whose Welcome no relay would take crosses as the
+    /// typed refusal, never an error string and never a made change: the
+    /// create's outcome is chosen by `refusal_of`, the invite's by `answer`.
+    #[test]
+    fn a_change_the_circle_has_no_room_for_crosses_typed() {
+        use super::{EvolutionOutcomeFfi, PublishStatusFfi, RefusalFfi};
+        use haven_core::circle::CircleError as E;
+        assert_eq!(
+            super::refusal_of(&E::CircleFull),
+            Some(RefusalFfi::CircleFull)
+        );
+        assert!(
+            matches!(
+                EvolutionOutcomeFfi::answer(Err(E::CircleFull)),
+                Ok(EvolutionOutcomeFfi {
+                    status: PublishStatusFfi::Refused,
+                    refusal: Some(RefusalFfi::CircleFull),
+                    welcomes_delivered: 0,
+                    welcomes_total: 0,
+                    reinvite_owed: false,
+                    ..
+                })
+            ),
+            "an invite the circle has no room for crossed untyped, or as made",
         );
     }
 
@@ -25110,6 +25161,7 @@ mod circle_recovery_ffi_tests {
         // reaching the UI as the wrong remedy.
         let cases = [
             (RecoveryCause::Disbanded, RecoveryCauseFfi::Disbanded),
+            (RecoveryCause::Removed, RecoveryCauseFfi::Removed),
             (
                 RecoveryCause::Unrecoverable,
                 RecoveryCauseFfi::Unrecoverable,
@@ -25150,6 +25202,7 @@ mod circle_recovery_ffi_tests {
             );
             match core {
                 RecoveryCause::Disbanded
+                | RecoveryCause::Removed
                 | RecoveryCause::Unrecoverable
                 | RecoveryCause::Quarantined
                 | RecoveryCause::RoutingCollision
@@ -25162,6 +25215,27 @@ mod circle_recovery_ffi_tests {
                 | RecoveryCause::Acknowledged
                 | RecoveryCause::StagedWithoutRecord
                 | RecoveryCause::StoredInput => {}
+            }
+        }
+    }
+
+    #[test]
+    fn every_engine_state_crosses_the_boundary_as_itself() {
+        use super::CircleEngineStateFfi;
+        use haven_core::circle::CircleEngineState as S;
+        // Exhaustive: a new core state breaks compilation here rather than
+        // reaching the app as another state's sends and offers.
+        let cases = [
+            (S::Live, CircleEngineStateFfi::Live),
+            (S::Quarantined, CircleEngineStateFfi::Quarantined),
+            (S::Disbanded, CircleEngineStateFfi::Disbanded),
+            (S::Removed, CircleEngineStateFfi::Removed),
+            (S::Unrecoverable, CircleEngineStateFfi::Unrecoverable),
+        ];
+        for (core, expected) in cases {
+            assert_eq!(CircleEngineStateFfi::from(core), expected);
+            match core {
+                S::Live | S::Quarantined | S::Disbanded | S::Removed | S::Unrecoverable => {}
             }
         }
     }

@@ -8802,6 +8802,47 @@
         }
       ],
       "guards": []
+    },
+    {
+      "id": "INV-W-OVERSIZE-INVITE-SENDS-NOTHING",
+      "title": "An invite or a create refused because its Welcome no relay would take sends nothing and adds nobody",
+      "statement": "When an invite, or a create, would carry a Welcome larger than RELAY_EVENT_CAP as the exact kind-1059 event the driver would send, it is refused before any byte leaves the device: no commit and no Welcome reaches a transport, no fanout record or Welcome record is written, and the roster, the epoch and the queue are as they were. A multi-add is refused whole. A create is refused before a circle is recorded. An invite queued earlier and found oversize when the engine releases it is refused the same way: it is rolled back unsent, its queued copy is retired, and the invitee is not on the roster. A refused invite that reached a transport, left a record, a Welcome or a roster or epoch change, or a refused create that left a circle, falsifies this.",
+      "status": "enforced",
+      "assertion_arb_keys": [
+        "addMemberCircleFull",
+        "addMemberCircleFullSeveral",
+        "circleCreateRefusedCircleFull",
+        "circleCreateRefusedCircleFullOne",
+        "changeNoteCircleFull"
+      ],
+      "disclosure_arb_keys": [],
+      "non_arb_claims": [],
+      "symbols": [
+        {
+          "file": "haven-core/src/relay/mod.rs",
+          "symbol": "RELAY_EVENT_CAP"
+        },
+        {
+          "file": "haven-core/src/nostr/mls/manager.rs",
+          "symbol": "stage_commits"
+        }
+      ],
+      "tests": [
+        {
+          "file": "tooling/soak/tests/welcome_size.rs",
+          "name": "an_invite_is_refused_whole_from_the_first_roster_whose_welcome_no_relay_takes"
+        },
+        {
+          "file": "tooling/soak/tests/welcome_size.rs",
+          "name": "a_create_whose_founding_welcome_no_relay_takes_is_refused_and_makes_nothing"
+        },
+        {
+          "file": "haven-core/tests/released_intent_e2e.rs",
+          "name": "a_queued_invite_whose_welcome_no_relay_takes_is_refused_when_released_and_never_made"
+        }
+      ],
+      "guards": [],
+      "note": "The cap is strfry's default maxEventSize; a relay with a smaller cap can still refuse a Welcome that passes this check, and that invite stays owed (docs/MDK_UPSTREAM_TRACKER.md, T-WELCOME-SIZE-CAP). The strings name no number and never say the circle is full: the limit is the invitation's size, and one unusually large KeyPackage can be refused where others fit."
     }
   ]
 }

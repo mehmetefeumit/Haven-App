@@ -1143,6 +1143,16 @@
     "description": "Error shown on the naming step when creating a circle is refused because every relay Haven can carry a new circle over is one the user's own relay lists name, or named in the past: Haven never puts a circle on a relay that has seen the user's public key, and a relay that once sat on the inbox or key-package list stays excluded even after it is removed, while a profile-list entry counts only while it is listed — so no remedy is reliable enough to promise, and the copy promises none (an earlier draft said 'remove one and try again', which is false for a removed relay). The fixed copy for the core's typed refusal (RefusalFfi.noLocationRelay) — Haven never shows the underlying error. It must read as definitive, never as a transient failure. Never name a relay or say how many."
   },
 
+  "circleCreateRefusedCircleFull": "A new circle can’t start with everyone you chose. Nothing was sent, and no circle was created. Starting with fewer people may help.",
+  "@circleCreateRefusedCircleFull": {
+    "description": "Error shown on the naming step when creating a circle with two or more people is refused because the invitation that starts it would be too large to be carried. Haven made nothing and sent nothing. Fewer people usually fit, but not always (one person's invitation alone can be too large), so the advice is a possibility, never a promise; the only advice is the one in the English text. Never claim a circle can never have this many people, and never claim the number of people is the cause. Keep it calm and definitive. Never state a number of people or members, never mention relays or servers, and never say 'delivered'."
+  },
+
+  "circleCreateRefusedCircleFullOne": "A new circle can’t start with this person. Nothing was sent, and no circle was created.",
+  "@circleCreateRefusedCircleFullOne": {
+    "description": "Error shown on the naming step when creating a circle with exactly one other person is refused because the invitation that starts it would be too large to be carried: this person's invitation is unusually large. Haven made nothing and sent nothing. Nothing the user can change fixes it, so give no advice and never suggest trying again; the only advice is the one in the English text (none). It is nobody's fault: never blame the person. 'This person' is gender-neutral. Never state a number, never mention relays or servers, and never say 'delivered'."
+  },
+
   "addMemberTitle": "Add to {circleName}",
   "@addMemberTitle": {
     "description": "Title of the add-member page (AppBar), naming the circle members are being added to. {circleName} is the user-chosen circle name.",
@@ -1199,6 +1209,14 @@
   "memberCannotReceiveInvitations": "Haven can’t invite everyone you chose, because it couldn’t find where to send at least one of their invitations. Ask the people you chose to check that their app can receive invitations, then try again.",
   "@memberCannotReceiveInvitations": {
     "description": "Error shown when creating a circle or adding members is refused because an invitee lists no inbox relay an invitation could reach. Nothing was created or sent. The refusal names nobody: never say who, how many, or which app they use; never say 'open Haven'; never imply they did something wrong; never say 'delivered'."
+  },
+  "addMemberCircleFull": "This circle has no room for this person. Nothing was sent, and nobody was added.",
+  "@addMemberCircleFull": {
+    "description": "Error snackbar when adding exactly one person to an existing circle is refused because the invitation would be too large to be carried. Haven undid the change before anything left the phone. The cause can be the circle's size or this person's unusually large invitation, so never say the circle is full and never claim it can take nobody else. It is not a failure and not anyone's fault: keep it calm and definitive; give no advice and never suggest trying again (the only advice is the one in the English text: none). 'This person' is gender-neutral. Never state a number of people or members, never mention relays or servers, and never say 'delivered'."
+  },
+  "addMemberCircleFullSeveral": "This circle can’t take everyone you chose. Nothing was sent, and nobody was added. Fewer people may fit.",
+  "@addMemberCircleFullSeveral": {
+    "description": "Error snackbar when adding two or more people to an existing circle at once is refused because the one invitation they share would be too large to be carried. Haven undid the change before anything left the phone. Fewer people usually fit, but not always (the circle may have no room for even one more), so the advice is a possibility, never a promise; the only advice is the one in the English text. Never claim the circle can take none of them, and never promise that adding them one by one works. Keep it calm and definitive. Never state a number of people or members, never mention relays or servers, and never say 'delivered'."
   },
   "missedInvitationsShowWho": "Show who",
   "@missedInvitationsShowWho": {
@@ -1743,6 +1761,10 @@
   "@leaveDisbandedCircleDialogBody": {
     "description": "Body of the leave dialog for a circle an admin ended, instead of leaveCircleDialogBody. Leaving only removes it from this phone; nothing is sent. 'Leaving' must match leaveCircleConfirm / circleDetailsLeaveCircle."
   },
+  "leaveRemovedCircleDialogBody": "You’re no longer in this circle, so nothing is shared with it. Leaving removes it from this phone.",
+  "@leaveRemovedCircleDialogBody": {
+    "description": "Body of the leave dialog, instead of leaveCircleDialogBody, for a circle the person using this phone was removed from (see sharingHealthTitleRemoved). True because leaving it only removes it from this phone: nothing is sent and no one is told. Must not say or hint who removed them, and must not promise they can rejoin. 'Leaving' must match leaveCircleConfirm / circleDetailsLeaveCircle. Gender-neutral address."
+  },
   "leaveCircleDialogAdminNote": "You’re an admin of this circle. Before you leave, Haven tries to make another member an admin so the circle can keep working.",
   "@leaveCircleDialogAdminNote": {
     "description": "Second paragraph of the leave dialog for an admin of a circle with at least one other member. Say 'tries': after about a day the leave completes even if the hand-over did not reach the relays. 'Admin' must match circleMemberAdmin."
@@ -1945,6 +1967,14 @@
   "identitySetUpCta": "Set Up Identity",
   "@identitySetUpCta": {
     "description": "Button on the Identity recovery card that restarts onboarding to create a new identity."
+  },
+  "identityUnreadableTitle": "Identity Not Available Yet",
+  "@identityUnreadableTitle": {
+    "description": "Title of the card shown on the Identity page while the phone's secure storage cannot be read (for example just after a restart, before the phone is unlocked). The identity is NOT known to be lost: the title must not suggest it is gone, deleted or missing, and must not ask the user to do anything. 'Yet' signals that it is expected to appear."
+  },
+  "identityUnreadableMessage": "Haven can’t read your identity on this phone right now. That doesn’t mean it is gone: Haven keeps trying and shows it here as soon as it can be read.",
+  "@identityUnreadableMessage": {
+    "description": "Body of the card shown on the Identity page while the phone's secure storage cannot be read. Every claim is literal: Haven cannot read the identity at this moment; this is not evidence that it is lost; Haven retries by itself and the identity appears on this page without the user doing anything. Do not suggest the identity is lost or deleted, and do not suggest creating, importing or deleting one — the card offers no button. Calm, plain register. 'Haven' is intentionally English (brand name)."
   },
   "identityPublicKeyQrTitle": "Public Key QR",
   "@identityPublicKeyQrTitle": {
@@ -2439,6 +2469,14 @@
   "@sharingHealthBodyDisbanded": {
     "description": "Shown in the sharing status card at the top of the Circle details sheet (circleDetailsTitle) and spoken as one sentence with its title by a screen reader. Body under sharingHealthTitleDisbanded. Deliberately does not name the admin. 'Leave' must match leaveCircleConfirm / the sheet's Leave button (circleDetailsLeaveCircle), which is just below this card. Must not suggest that the circle can be repaired or rejoined."
   },
+  "sharingHealthTitleRemoved": "You’re no longer in this circle",
+  "@sharingHealthTitleRemoved": {
+    "description": "Title of the sharing status card in Circle details when the person using this phone is no longer a member of the circle: they were removed from it, and did not ask to leave. Calm and plain, gender-neutral address. Must not say or hint WHO removed them, and must not blame anyone. Do not soften it into 'paused' or 'having trouble': they are out of the circle."
+  },
+  "sharingHealthBodyRemoved": "Nothing is shared with this circle any more. If you’re invited again, accepting the invitation brings it back. Leave it to remove it from this phone.",
+  "@sharingHealthBodyRemoved": {
+    "description": "Shown in the sharing status card at the top of the Circle details sheet (circleDetailsTitle) and spoken as one sentence with its title by a screen reader. Body under sharingHealthTitleRemoved. True because this phone sends nothing to the circle and can read nothing new from it; accepting a new invitation to the same circle restores it here; leaving only removes it from this phone and sends nothing. 'Leave' must match leaveCircleConfirm / the sheet's Leave button (circleDetailsLeaveCircle), which is just below this card. Do not name who removed them. 'If' is load-bearing: do not promise that anyone will invite them again. The card has no button."
+  },
   "sharingHealthQuarantineRetryHint": "Tries to load this circle again",
   "@sharingHealthQuarantineRetryHint": {
     "description": "Accessibility hint spoken for the Try Again button on the banner shown when Haven could not load a circle (sharingHealthTitleQuarantined). Says what the button does: it tries to load the circle again. Must not promise it will work."
@@ -2592,6 +2630,10 @@
   "changeNoteWelcomeOwed": "An invitation to this circle hasn’t gone through. Haven keeps sending it while the app is open, for up to a day after you invited them. If the person hasn’t joined by then, remove them and add them again.",
   "@changeNoteWelcomeOwed": {
     "description": "One line of the change card. An invitation no inbox relay of the invitee has accepted yet: it is sent again while the app is open, for up to a day from the invite; after that it stops, and only removing and re-adding the person helps. True both while it is still being sent and after it stopped. 'Them' / 'the person' are gender-neutral. Say 'sent' (a relay accepted it), never 'delivered'."
+  },
+  "changeNoteCircleFull": "An invitation waiting to be sent from this circle was cancelled: the circle can’t take everyone it would add. Nothing was sent, and nobody was added.",
+  "@changeNoteCircleFull": {
+    "description": "One line of the change card. An invitation that had been waiting its turn was cancelled before it was sent, because the circle cannot take everyone it would add (the invitation would be too large to be carried). Nobody was added. Never state a number of people or members (the limit is a size, not a count), never mention relays or servers, never suggest removing and adding anyone again, and never say 'delivered'."
   },
   "changeNoteUnreadLocation": "Some recent updates sent to this circle couldn’t be opened on this phone.",
   "@changeNoteUnreadLocation": {

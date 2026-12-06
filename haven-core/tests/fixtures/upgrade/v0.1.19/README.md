@@ -45,3 +45,30 @@ or by MDK's own clock, would fail the test at the first location. Fix that
 change: regenerating would test the new code against itself. That clock
 (`upgrade_world::receive`) was added to the tree's generator after this
 fixture was made; these files are `generator.patch`'s.
+
+## Release peer
+
+The mixed-version exchange (`scripts/ci/mixed_version_exchange.sh`) runs
+v0.1.19's own code on the founder's stores against the current code while
+v0.1.19 is the newest fixture, the previous release: it proves the previous
+release's code reads a location and applies a commit the current code writes,
+and the reverse, one release back. Once a newer fixture is added this peer is
+no longer built: a peer two or more releases behind is not exercised.
+`release_peer.env` is its recipe: the commit above, the toolchain v0.1.19
+pinned in `scripts/ci/coverage_toolchain.env` (1.97.1), and two patches applied
+in order, each adding files only — `generator.patch`, then
+`release_peer.patch`, which adds `haven-core/examples/release_peer.rs` and
+`haven-core/tests/upgrade_world/peer_protocol.rs`, byte-identical to the files
+this recipe was committed with. Its commit must be the one tag `v0.1.19`
+peels to on `origin`, checked at every build and run. Built with:
+
+```bash
+bash scripts/ci/mixed_version_exchange.sh peers <directory>
+```
+
+| File | SHA-256 |
+|---|---|
+| `release_peer.env` | `d1e49d2a758c79a8f2538268f4ee6078d7f9283b952878a84a989e76a4818cfd` |
+| `release_peer.patch` | `51c5d37ca50804ffe49b776450aaf9b0ca32ccdac9617a45d44597999fe450b4` |
+
+Never edit either to make the exchange pass: they are v0.1.19's side of it.

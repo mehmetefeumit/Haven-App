@@ -1042,6 +1042,14 @@ class AppLocalizationsAr extends AppLocalizations {
       'لا يستطيع Haven إنشاء هذه الدائرة، فكل المُرحِّلات التي يستخدمها للدوائر موجودة في قوائم مُرحِّلاتك الخاصة أو كانت فيها من قبل، ولذلك لا يصلح أيٌّ منها لنقلها.';
 
   @override
+  String get circleCreateRefusedCircleFull =>
+      'لا يمكن بدء دائرة جديدة مع كل من اخترتهم. لم يُرسَل أي شيء، ولم تُنشأ أي دائرة. وقد يفيد البدء بعدد أقل من الأشخاص.';
+
+  @override
+  String get circleCreateRefusedCircleFullOne =>
+      'لا يمكن بدء دائرة جديدة مع هذا الشخص. لم يُرسَل أي شيء، ولم تُنشأ أي دائرة.';
+
+  @override
   String addMemberTitle(String circleName) {
     return 'إضافة إلى $circleName';
   }
@@ -1135,6 +1143,14 @@ class AppLocalizationsAr extends AppLocalizations {
   @override
   String get memberCannotReceiveInvitations =>
       'لا يستطيع Haven دعوة جميع من اخترتهم، لأنه لم يعثر على وجهة يُرسل إليها دعوةً واحدة على الأقل من دعواتهم. يُرجى الطلب ممن اخترتهم أن يتحقّقوا من أنّ تطبيقاتهم تستطيع استقبال الدعوات، ثم إعادة المحاولة.';
+
+  @override
+  String get addMemberCircleFull =>
+      'لا تتّسع هذه الدائرة لهذا الشخص. لم يُرسَل أي شيء، ولم يُضَف أحد.';
+
+  @override
+  String get addMemberCircleFullSeveral =>
+      'لا تتّسع هذه الدائرة لكل من اخترتهم. لم يُرسَل أي شيء، ولم يُضَف أحد. وقد تتّسع لعدد أقل من الأشخاص.';
 
   @override
   String get missedInvitationsShowWho => 'عرض الأشخاص';
@@ -1598,6 +1614,10 @@ class AppLocalizationsAr extends AppLocalizations {
       'انتهت هذه الدائرة، فلم يعد يُشارَك معها أي شيء. ومغادرة الدائرة تزيلها من هذا الهاتف.';
 
   @override
+  String get leaveRemovedCircleDialogBody =>
+      'انتهت عضويتك في هذه الدائرة، فلم يعد يُشارَك معها أي شيء. ومغادرة الدائرة تزيلها من هذا الهاتف.';
+
+  @override
   String get leaveCircleDialogAdminNote =>
       'أنت من مشرفي هذه الدائرة. وقبل مغادرتك، يحاول Haven تعيين عضو آخر مشرفًا كي تواصل الدائرة عملها.';
 
@@ -1832,6 +1852,13 @@ class AppLocalizationsAr extends AppLocalizations {
 
   @override
   String get identitySetUpCta => 'إعداد الهوية';
+
+  @override
+  String get identityUnreadableTitle => 'الهوية غير متاحة بعد';
+
+  @override
+  String get identityUnreadableMessage =>
+      'لا يستطيع Haven قراءة هويتك على هذا الهاتف الآن. ولا يعني ذلك أنها ضاعت: يواصل Haven المحاولة، ويعرضها هنا بمجرّد أن تصبح قراءتها ممكنة.';
 
   @override
   String get identityPublicKeyQrTitle => 'رمز QR للمفتاح العام';
@@ -2271,6 +2298,13 @@ class AppLocalizationsAr extends AppLocalizations {
       'أنهى مشرفٌ هذه الدائرة، فلم يعد يُشارَك معها أي شيء. ولإزالتها من هذا الهاتف، يمكن مغادرتها.';
 
   @override
+  String get sharingHealthTitleRemoved => 'انتهت عضويتك في هذه الدائرة';
+
+  @override
+  String get sharingHealthBodyRemoved =>
+      'لم يعد يُشارَك أي شيء مع هذه الدائرة. وإن دُعيت إليها من جديد، فقبول الدعوة يعيدها. ولإزالتها من هذا الهاتف، يمكن مغادرتها.';
+
+  @override
   String get sharingHealthQuarantineRetryHint =>
       'يحاول تحميل هذه الدائرة مرة أخرى';
 
@@ -2416,6 +2450,10 @@ class AppLocalizationsAr extends AppLocalizations {
   @override
   String get changeNoteWelcomeOwed =>
       'لم تُرسَل بعدُ دعوةٌ للانضمام إلى هذه الدائرة. ويواصل Haven إرسالها ما دام التطبيق مفتوحًا، لمدة تصل إلى يوم من وقت الدعوة. وإن لم ينضمّ الشخص بحلول ذلك الوقت، فيُرجى إزالته ثم إضافته من جديد.';
+
+  @override
+  String get changeNoteCircleFull =>
+      'أُلغيت دعوةٌ كانت تنتظر إرسالها من هذه الدائرة، لأنّ الدائرة لا تتّسع لكل من كانت ستضيفهم. لم يُرسَل أي شيء، ولم يُضَف أحد.';
 
   @override
   String get changeNoteUnreadLocation =>

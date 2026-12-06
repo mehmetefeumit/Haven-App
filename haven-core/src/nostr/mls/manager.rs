@@ -743,6 +743,10 @@ pub struct SessionManager {
     /// ([`Self::cap_proposal_scan_for_test`]).
     #[cfg(any(test, feature = "test-utils"))]
     proposal_scan_cap: std::sync::atomic::AtomicUsize,
+    /// The cap [`Self::welcomes_fit`] judges against when a test has set
+    /// one ([`Self::set_welcome_cap_for_test`]); zero for the product's.
+    #[cfg(any(test, feature = "test-utils"))]
+    welcome_cap: std::sync::atomic::AtomicUsize,
     /// Errors the next full advances of a plane that drives fail with AFTER
     /// the engine ran them: what a failure past the engine's own staging
     /// leaves.
@@ -1548,6 +1552,8 @@ impl SessionManager {
             store_faults: std::sync::Mutex::new(Vec::new()),
             #[cfg(any(test, feature = "test-utils"))]
             proposal_scan_cap: std::sync::atomic::AtomicUsize::new(PROPOSAL_SCAN_CAP),
+            #[cfg(any(test, feature = "test-utils"))]
+            welcome_cap: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(any(test, feature = "test-utils"))]
             advance_faults: std::sync::Mutex::new(VecDeque::new()),
             #[cfg(any(test, feature = "test-utils"))]
@@ -4589,6 +4595,7 @@ impl SessionManager {
                 proposals: Vec::new(),
                 unrecorded: Vec::new(),
                 waiting: vec![group_id.clone()],
+                full: Vec::new(),
             };
             return Ok((held, None));
         }
@@ -6892,6 +6899,8 @@ impl SessionManager {
     /// to nobody, and it is undone in the hold exactly as inside a wait: the
     /// engine arms an eviction again, and keeps a released change queued. A
     /// proposal is recorded in either mode.
+    // One pass over the batch, each arm adding to the outcome it builds.
+    #[allow(clippy::too_many_lines)]
     async fn stage_commits(
         &self,
         session: &mut AccountDeviceSession,
@@ -6918,6 +6927,7 @@ impl SessionManager {
         let mut work = VecDeque::from(publish);
         let (mut kept, mut fanouts, mut proposals) = (Vec::new(), Vec::new(), Vec::new());
         let (mut unrecorded, mut waiting, mut carried) = (Vec::new(), Vec::new(), Vec::new());
+        let mut full = Vec::new();
         while let Some(item) = work.pop_front() {
             let pending = match &item {
                 PublishWork::GroupEvolution { pending, .. }
@@ -6939,9 +6949,10 @@ impl SessionManager {
                     continue;
                 }
             };
+            let oversized = self.oversized_invite(session, &item, pending, mode);
             let recorded = match &item {
                 PublishWork::GroupEvolution { .. } | PublishWork::AutoPublish { .. }
-                    if mode == DriveMode::FinishOnly =>
+                    if mode == DriveMode::FinishOnly || oversized.is_some() =>
                 {
                     None
                 }
@@ -6978,11 +6989,12 @@ impl SessionManager {
                 Some(Err(e)) => Some(e),
                 None => None,
             };
-            say_undone_in_its_hold(failed.as_ref(), mode);
+            say_undone_in_its_hold(failed.as_ref(), oversized.is_some(), mode);
             let circle = session.pending_group_id(pending).ok();
             let rolled_back = self.publish_failed_in(session, pending, true).await;
             match self.rolled_back_by_state(session, circle.as_ref(), pending, rolled_back) {
                 Ok(undone) => {
+                    full.extend(self.retire_refused_invite(session, circle.as_ref(), oversized));
                     waiting.extend(circle.filter(|_| held_back));
                     events.extend(undone.events);
                     work.extend(undone.publish);
@@ -7007,7 +7019,115 @@ impl SessionManager {
             proposals,
             unrecorded,
             waiting,
+            full,
         }
+    }
+
+    /// Whether every one of `welcomes` fits a relay's event cap
+    /// ([`crate::relay::RELAY_EVENT_CAP`]), measured on the gift wrap the
+    /// driver sends byte for byte. One that is not an event is not judged
+    /// here.
+    pub(crate) fn welcomes_fit(
+        &self,
+        welcomes: &[cgka_traits::transport::TransportMessage],
+    ) -> bool {
+        let cap = self.welcome_cap();
+        welcomes.iter().all(|welcome| {
+            Self::transport_message_to_event(welcome)
+                .map_or(true, |event| event.as_json().len() <= cap)
+        })
+    }
+
+    #[cfg(any(test, feature = "test-utils"))]
+    fn welcome_cap(&self) -> usize {
+        match self.welcome_cap.load(Ordering::Relaxed) {
+            0 => crate::relay::RELAY_EVENT_CAP,
+            cap => cap,
+        }
+    }
+
+    #[cfg(not(any(test, feature = "test-utils")))]
+    #[allow(clippy::unused_self)]
+    const fn welcome_cap(&self) -> usize {
+        crate::relay::RELAY_EVENT_CAP
+    }
+
+    /// Makes [`Self::welcomes_fit`] judge against `cap` bytes: how a test
+    /// meets the refusal with a circle a few members wide.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn set_welcome_cap_for_test(&self, cap: usize) {
+        self.welcome_cap.store(cap, Ordering::Relaxed);
+    }
+
+    /// Whether `item` is an invite a Welcome of which no relay would take,
+    /// so that it is undone unsent in its hold, as a commit whose record
+    /// cannot be written is: such a Welcome would leave its invitee on the
+    /// roster and never joined. One commit adds everyone it invites, so it
+    /// goes whole. The change MDK holds for it is read now, as the rollback
+    /// deletes it.
+    fn oversized_invite(
+        &self,
+        session: &AccountDeviceSession,
+        item: &PublishWork,
+        pending: PendingStateRef,
+        mode: DriveMode,
+    ) -> Option<Oversized> {
+        let PublishWork::GroupEvolution { welcomes, .. } = item else {
+            return None;
+        };
+        if mode == DriveMode::FinishOnly || self.welcomes_fit(welcomes) {
+            return None;
+        }
+        let change = session
+            .pending_origin_message_id(pending)
+            .ok()
+            .and_then(|origin| self.message_store.own_commit_intent(&origin).ok().flatten());
+        Some(Oversized(change.map(Box::new)))
+    }
+
+    /// The circle of an invite undone because its Welcome would not fit,
+    /// once every queued copy of it is retired and its circle told
+    /// ([`ChangeNote::CircleFull`]): queued, it was answered to its author
+    /// long ago, and released again it would be refused again at every
+    /// advance. Told first, as a queued change taken out unmade is: one
+    /// whose note cannot be written stays queued. An invite asked for
+    /// directly has no queued copy, and its caller is answered.
+    fn retire_refused_invite(
+        &self,
+        session: &mut AccountDeviceSession,
+        group_id: Option<&GroupId>,
+        oversized: Option<Oversized>,
+    ) -> Option<GroupId> {
+        let (group_id, Oversized(change)) = (group_id?, oversized?);
+        let copies: Vec<_> = change
+            .and_then(|change| {
+                let queue = self
+                    .message_store
+                    .list_queued_outbound_intents(group_id)
+                    .ok()?;
+                Some(
+                    queue
+                        .into_iter()
+                        .filter(|queued| queued.intent == change.intent)
+                        .collect(),
+                )
+            })
+            .unwrap_or_default();
+        if copies.is_empty() || !self.commit_notes.note(group_id, ChangeNote::CircleFull) {
+            return Some(group_id.clone());
+        }
+        for queued in copies {
+            if let Err(e) = session.confirm_regenerated_queued_intent(&QueuedIntentRef {
+                group_id: queued.group_id,
+                intent_id: queued.id,
+            }) {
+                log::warn!(
+                    "[Fanout] the queued copy of a refused invite was not retired: {}",
+                    e.kind()
+                );
+            }
+        }
+        Some(group_id.clone())
     }
 
     /// Keeps the ref of a commit that could be neither recorded nor rolled
@@ -8876,7 +8996,7 @@ impl SessionManager {
             } else if self.restaging_held(session, pending, now_ms) {
                 said_undone_inside_a_wait();
             } else {
-                say_undone_in_its_hold(None, DriveMode::FinishOnly);
+                say_undone_in_its_hold(None, false, DriveMode::FinishOnly);
             }
             match self.publish_failed_in(session, pending, true).await {
                 Ok(undone) => {
@@ -9094,6 +9214,7 @@ impl SessionManager {
                 proposals: Vec::new(),
                 unrecorded: Vec::new(),
                 waiting: Vec::new(),
+                full: Vec::new(),
             };
         };
         let failed = Err(NostrError::MdkError("a failed engine call"));
@@ -9115,6 +9236,7 @@ impl SessionManager {
                 proposals: Vec::new(),
                 unrecorded: Vec::new(),
                 waiting: Vec::new(),
+                full: Vec::new(),
             };
         };
         self.stage_commits(&mut session, effects, now_ms, None, false, DriveMode::Full)
@@ -13839,15 +13961,24 @@ fn said_undone_inside_a_wait() {
     );
 }
 
+/// An invite undone unsent because a Welcome it carries is larger than a
+/// relay takes, with the change MDK held for it, if any. Boxed: it is held
+/// across the rollback's await.
+struct Oversized(Option<Box<cgka_traits::storage::OwnCommitIntent>>);
+
 /// Says why a commit a staging hold found staged is undone in that hold:
-/// its record could not be written, the hold's drive makes no commit, or a
-/// refused eviction's wait is running.
-fn say_undone_in_its_hold(unrecorded: Option<&NostrError>, mode: DriveMode) {
+/// its record could not be written, it is an invite whose Welcome no relay
+/// would take, the hold's drive makes no commit, or a refused eviction's wait
+/// is running.
+fn say_undone_in_its_hold(unrecorded: Option<&NostrError>, oversized: bool, mode: DriveMode) {
     match unrecorded {
         Some(e) => log::warn!(
             "[Fanout] a staged commit could not be recorded and is rolled back: {}",
             e.code()
         ),
+        None if oversized => {
+            log::info!("[Fanout] an invite whose Welcome no relay would take is undone unsent");
+        }
         None if mode == DriveMode::FinishOnly => {
             log::info!(
                 "[Fanout] a commit found staged by a drive that makes none is undone unsent"

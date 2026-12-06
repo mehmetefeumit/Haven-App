@@ -23,7 +23,7 @@ what keeps that true).
 
 | Workflow | What it runs | How | Relay |
 |---|---|---|---|
-| `e2e-android.yml` | `e2e_combined.dart` (real Alice UI + synthetic Bob/Carol/Dave FFI peers); every captured log is run through `scan-logs.sh` — the key-material floor plus the `haven-logscan` identifier scanner — before it is echoed or uploaded (failure mode 13) | `flutter drive` on an AVD, behind the recording wire proxy | strfry container behind the proxy, `ws://10.0.2.2:7788` → `ws://127.0.0.1:7777` |
+| `e2e-android.yml` | `e2e_combined.dart` (real Alice UI + synthetic Bob/Carol/Dave FFI peers); every captured log is run through `scan-logs.sh` — the key-material floor plus the `haven-logscan` identifier scanner — before it is echoed or uploaded (failure mode 13); the app's own packets are counted in the guest and judged by the step `App egress verdict` (failure mode 29) | `flutter drive` on an AVD, behind the recording wire proxy | strfry container behind the proxy, `ws://10.0.2.2:7788` → `ws://127.0.0.1:7777` |
 | `e2e-ios.yml` | `e2e_combined.dart` + `ios_bg_mirror_test.dart`; every captured log — the transcript, both unified-log exports, the relay, proxy and summary logs — runs through `scan-logs.sh` against the manifest sealed from the proxy's declarations plus the host needles (failure mode 13) | `flutter test -d <udid>` on a booted simulator, behind the recording wire proxy | host-native relay behind the proxy, `ws://127.0.0.1:7788` → `ws://localhost:7777` |
 | `e2e-background-catchup.yml` | M7 background catch-up runtime proof (4 phases + a guest reboot); each drive log is gated through `scan-logs.sh` (host needles) before it is echoed, and the whole log directory before upload (failure mode 13) | `run-m7-background-catchup.sh` under `reactivecircus/android-emulator-runner` | strfry container, `ws://10.0.2.2:7777` |
 | `e2e-live-sync.yml` | The SAME two lanes, flag-ON (`HAVEN_LIVE_SYNC=true`) — a manual re-run of what `ci.yml` already gates on | `workflow_dispatch` only | — |
@@ -2153,6 +2153,28 @@ Reading a red:
   then for the session registry to read the database free, each at most two
   passes.
 
+## Failure mode 29 — `e2e-android`'s `App egress verdict` is red
+
+`tooling/e2e/ci/app-egress-gate.sh` counts, inside the guest, every packet
+sent by an app UID that no package held when it armed (the app's, across
+`flutter drive`'s reinstalls), and allows only guest loopback and TCP to
+`10.0.2.2` on the ports of the lane's own `HAVEN_E2E_*` endpoints. It rejects
+nothing: the drive runs exactly as without it. The drive step's own result is
+the product's; this step is the egress verdict alone. It runs after `Wire
+privacy oracles`, and every step after it has its own `if:`, so a red verdict
+skips no proof or diagnostic (the gate's self-test pins that order). Read its
+line and the job summary:
+
+| rc | Line starts | Means | Do |
+|---|---|---|---|
+| 1 | `app egress: the app sent N packet(s) to destinations outside the lane's own endpoints: v4 tcp/443 3, …` | the app (or code in its process) reached something other than the lane's relays and loopback — a product finding | no destination is recorded (Rule 15). Reproduce with the same build and read the guest's own logs for what dialled; the family and port class narrow it (`tcp/443` a wss or https dial, `udp/53` a lookup the app made itself, `udp/123` NTP) |
+| 3 | `app egress check could not be installed or read: …` (an arm that failed also printed `[app-egress] ERROR: the app egress check could not be installed: …` in the drive step, which ran on) | the gate could not prove anything: `adb root` refused or adbd not back as root, no `-m owner` match, a chain or rule set refused, a counter unreadable or not balancing, the jump no longer first in OUTPUT, a package other than the app on a judged UID, no allowed packet counted at all; or no verdict written, which says which: `the gate was never armed: the drive step did not start` (an earlier step failed, so the job is already red for that) or `the gate armed, but the drive step ended before the counters were read` (its deadline, a cancelled step) | infrastructure, not the app: the reason names which. If it repeats, the image changed one of the assumptions in the script's header ("Platform") |
+| 2 | `[app-egress] ERROR: …` in the drive step | a lane endpoint (or any element of a comma-separated list of them) is not a URL on the host alias or loopback, has no port, or there is none; or `collect` ran without the drive's rc | a workflow edit broke the lane's config |
+
+What it cannot see is listed in the script's header: lookups netd makes on the
+app's behalf (the connection to the address they return is counted), UIDs the
+app hands work to, and a send the kernel refuses for want of a route.
+
 ## Known coverage gaps
 
 What the app proves through its own UI, beyond the main scenario: in
@@ -2162,8 +2184,10 @@ does not bring the invitation back, no circle is joined, nothing is sent into
 the circle and its KeyPackage is not replaced (`INV-decline`); and, removed by
 its admin, sends nothing into the circle when asked to, and the relay holds
 nothing of its own from the window watched, while on the poll lanes its map
-keeps no location sealed after the removal (`INV-removed`; on the live lanes
-that absence rests on the core's `removed_member_cannot_decrypt_post_removal_location`). In
+keeps no location sealed after the removal, and the verdict Circle details
+shows for the circle is the removed card, read afresh from the core
+(`INV-removed`; on the live lanes the map's absence rests on the core's
+`removed_member_cannot_decrypt_post_removal_location`). In
 `e2e_profile_sharing.dart` (both `e2e-profile` lanes), a peer's name, then a
 new name with a photo, reach the app's member tile and member sheet through
 the cold-start and resume refreshes, with no test-side fetch (`PROFILE-peer`).
@@ -2179,8 +2203,9 @@ Left to lower layers, on purpose or for now:
   map after a location fetch begun after the removal; the live plane hands no
   completion for an event the device cannot open, so there the absence holds
   by the core's proof (`removed_member_cannot_decrypt_post_removal_location`).
-- **What a removed user is told.** No circle-recovery cause names this
-  device's own removal, so nothing is asserted about the sharing card.
+- **The removed card on screen.** `INV-removed` asserts the verdict and the
+  copy the card resolves to, not the card in the opened sheet: after the
+  accept the Invitations page still covers the map.
 - **The other profile tiers.** `PROFILE-peer` drives the one-minute
   foreground tier; circle select (15 min) and the anti-entropy tick (45 min)
   are not driven on a device.

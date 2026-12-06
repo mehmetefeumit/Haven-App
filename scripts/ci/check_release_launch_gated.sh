@@ -51,6 +51,13 @@
 #      `launch-gate-previous-apk.sh predecessors` picks for it, and no job's
 #      `if:` runs it past a failed need. The step is the only enforcement of
 #      the fixture each release adds (docs/LAUNCH_GATE.md).
+#   G13 rust-check.yml's haven-core-suite job, which the release gate requires
+#      (check_ci_verdict.sh), builds the previous release's peer and then runs
+#      the mixed-version exchange, each with mixed_version_exchange.sh as its
+#      step's command under `set -o pipefail`, appended to the suite's
+#      transcript, before that transcript's scan, in a step that is neither
+#      conditional nor continue-on-error: the exchange is no cargo test, so
+#      nothing else notices a step that stops running it.
 #
 # G4 and G9 read a script only from a step's `run:` line whose whole command is
 # `bash <script> <args>` (no prefix, and no `||`, `&&`, `;`, pipe, subshell or
@@ -73,11 +80,12 @@ readonly VERDICT_REL='scripts/ci/check_ci_verdict.sh'
 readonly LAUNCH_GATE_IOS_REL='.github/workflows/launch-gate-ios.yml'
 readonly SDK_CHECK_REL='scripts/ci/check_ios_app_sdk.sh'
 readonly BUILD_CHECK_REL='.github/workflows/build-check.yml'
+readonly RUST_CHECK_REL='.github/workflows/rust-check.yml'
 # What makes a job an Apple-toolchain job (G10): it builds for iOS or boots a
 # simulator. Read from lines that are neither comments nor a --self-test.
 export APPLE_BUILD_ERE='boot-ios-sim\.sh|flutter build (ios|ipa)|build_release\.sh ipa|xcodebuild|aarch64-apple-ios'
 # Pinned, because a mutation that stops running is a deleted check.
-readonly SELF_TEST_MUTATIONS=75
+readonly SELF_TEST_MUTATIONS=85
 
 # The block of one top-level job (`  <key>:` up to the next one).
 job_block() { # <workflow> <job key>
@@ -176,10 +184,11 @@ toolchain_of() { # <workflow> <job key>
 check() { # <root>
   local root="$1" rel="$1/${RELEASE_REL}" ci="$1/${CI_REL}" verdict="$1/${VERDICT_REL}"
   local lg="$1/${LAUNCH_GATE_IOS_REL}" sdk="$1/${SDK_CHECK_REL}" bc="$1/${BUILD_CHECK_REL}"
+  local rc="$1/${RUST_CHECK_REL}"
   local f errs=0 key publishers ios_jobs writers builders roots
   local upload='^[[:space:]]*(-[[:space:]]+)?run:[[:space:]]+bundle exec fastlane ios upload'
   local drive='^[[:space:]]*command:[[:space:]]+bash tooling/e2e/ci/run-launch-gate-ios\.sh '
-  for f in "${rel}" "${ci}" "${verdict}" "${lg}" "${sdk}" "${bc}"; do
+  for f in "${rel}" "${ci}" "${verdict}" "${lg}" "${sdk}" "${bc}" "${rc}"; do
     [[ -r "${f}" ]] || { echo "ERROR: ${f#"${root}"/} not found" >&2; return 2; }
   done
   err() { echo "FAIL $1" >&2; errs=$((errs + 1)); }
@@ -375,8 +384,33 @@ check() { # <root>
   ! grep -Eq '^    if:.*(always|failure|cancelled)\(\)' "${rel}" \
     || err "G12: a job's if: runs it past a failed need, so past the fixture check"
 
+  local suite step phase cmd n
+  suite="$(job_block "${rc}" haven-core-suite)"
+  for phase in peers run; do
+    # shellcheck disable=SC2016 # workflow text, expanded by the workflow's shell
+    cmd='bash ../scripts/ci/mixed_version_exchange.sh '"${phase}"' "${RUNNER_TEMP}/release-peers" 2>&1 | tee -a "${RUNNER_TEMP}/haven-core-suite-cargo-test.log"'
+    step="$(steps_with "mixed_version_exchange\\.sh ${phase} " <<<"${suite}")"
+    n="$(grep -c $'^\035$' <<<"${step}" || true)"
+    if [[ "${n}" != 1 ]]; then
+      err "G13: rust-check.yml haven-core-suite must run mixed_version_exchange.sh ${phase} in exactly one step (found ${n})"
+      continue
+    fi
+    step="${step%$'\n\035'}"
+    [[ "$(run_body <<<"${step}")" == "set -o pipefail"$'\n'"${cmd}" ]] \
+      || err "G13: the mixed_version_exchange.sh ${phase} step's run must be exactly: set -o pipefail, then ${cmd}"
+    ! grep -Eq '^      (- |  )(if|continue-on-error):' <<<"${step}" \
+      || err "G13: the mixed_version_exchange.sh ${phase} step must be neither conditional nor continue-on-error"
+  done
+  awk '
+    /^[[:space:]]*#/ { next }
+    /mixed_version_exchange\.sh peers / && !p { p = NR }
+    /mixed_version_exchange\.sh run / && !r { r = NR }
+    /--sink rust-test="\$\{RUNNER_TEMP\}\/haven-core-suite-cargo-test\.log"/ && !s { s = NR }
+    END { exit !(p && r && s && p < r && r < s) }' <<<"${suite}" \
+    || err "G13: haven-core-suite must build the release peers, then run the exchange, then scan the transcript"
+
   (( errs == 0 )) || return 1
-  echo "release launch gates wired (G1-G12)"
+  echo "release launch gates wired (G1-G13)"
 }
 
 self_test() {
@@ -470,6 +504,16 @@ self_test() {
   expect "the upgrade-fixture step continues on error" 1 "${RELEASE_REL}" '/Require the previous release.s upgrade fixture/,/check_upgrade_fixture_present/{s/^(        if: github\.ref_type == .tag.)$/\1\n        continue-on-error: true/}'
   expect "android no longer waits for the gate job" 1 "${RELEASE_REL}" '0,/^    needs: \[gate\]$/{/^    needs: \[gate\]$/d}'
   expect "a job runs past a failed need" 1 "${RELEASE_REL}" 's/^    if: github\.ref_type == .tag.$/    if: always()/'
+  expect "the mixed-version exchange is dropped" 1 "${RUST_CHECK_REL}" '/- name: Mixed-version exchange/,/mixed_version_exchange\.sh run /d'
+  expect "the release peer is never built" 1 "${RUST_CHECK_REL}" '/- name: Build the release peer$/,/mixed_version_exchange\.sh peers /d'
+  expect "the exchange continues on error" 1 "${RUST_CHECK_REL}" 's/^(      - name: Mixed-version exchange)$/\1\n        continue-on-error: true/'
+  expect "the peer step is skipped" 1 "${RUST_CHECK_REL}" 's/^(      - name: Build the release peer)$/\1\n        if: false/'
+  expect "the exchange's failure is swallowed" 1 "${RUST_CHECK_REL}" 's/(mixed_version_exchange\.sh run .*)$/\1 || true/'
+  expect "the exchange runs without pipefail" 1 "${RUST_CHECK_REL}" '/- name: Mixed-version exchange/,/mixed_version_exchange\.sh run /{/set -o pipefail/d}'
+  expect "the exchange writes a transcript nothing scans" 1 "${RUST_CHECK_REL}" 's/(mixed_version_exchange\.sh run .*)haven-core-suite-cargo-test\.log"$/\1other.log"/'
+  expect "the scan reads another transcript" 1 "${RUST_CHECK_REL}" 's/--sink rust-test="\$\{RUNNER_TEMP\}\/haven-core-suite-cargo-test\.log"/--sink rust-test="${RUNNER_TEMP}\/elsewhere.log"/'
+  expect "the exchange runs after the scan" 1 "${RUST_CHECK_REL}" '/^      - name: Mixed-version exchange$/,/mixed_version_exchange\.sh run /{H;d}; /--sink rust-test="\$\{RUNNER_TEMP\}\/haven-core-suite-cargo-test\.log"$/G'
+  expect "the peer is built after the exchange" 1 "${RUST_CHECK_REL}" '/^      - name: Build the release peer$/,/mixed_version_exchange\.sh peers /{H;d}; /mixed_version_exchange\.sh run /G'
   # A mutation whose sed matches nothing leaves rc 0 and fails above; this
   # catches a case that stopped running at all.
   (( ran == SELF_TEST_MUTATIONS )) || { echo "self-test FAIL: ran ${ran} cases, pinned ${SELF_TEST_MUTATIONS}" >&2; return 1; }

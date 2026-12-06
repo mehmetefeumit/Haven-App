@@ -31,7 +31,7 @@ use tokio::sync::{broadcast, watch, Mutex as TokioMutex, MutexGuard as TokioMute
 use tokio::task::JoinHandle;
 use zeroize::Zeroizing;
 
-use crate::circle::{CircleEngineState, CircleManager};
+use crate::circle::CircleManager;
 use crate::relay::circle_handle;
 use crate::relay::cursor::{since_for_stream, SubscribePhase, STREAM_INBOX_1059};
 use crate::relay::fanout::{RESUME_BUDGET_MS, ROW_BUDGET_MS};
@@ -4160,9 +4160,11 @@ impl RepairPlane {
             // it brings is taken.
             let unrouted = match self.circle.circle_routed_by(&id) {
                 Ok(None) => true,
-                Ok(Some(circle)) => {
-                    self.circle.engine_state(&circle.mls_group_id).await != CircleEngineState::Live
-                }
+                Ok(Some(circle)) => !self
+                    .circle
+                    .engine_state(&circle.mls_group_id)
+                    .await
+                    .follows(),
                 Err(_) => false,
             };
             if unrouted {
@@ -5103,9 +5105,7 @@ async fn followed(circle: &CircleManager, specs: &[CircleSpec]) -> Vec<CircleSpe
             .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
             .and_then(|id| circle.circle_routed_by(&id).ok().flatten());
         let dead = match routed {
-            Some(found) => {
-                circle.engine_state(&found.mls_group_id).await != CircleEngineState::Live
-            }
+            Some(found) => !circle.engine_state(&found.mls_group_id).await.follows(),
             None => false,
         };
         if !dead {

@@ -2198,7 +2198,9 @@ abstract class RelayManagerFfi implements RustOpaqueInterface {
   /// its invitee's inbox relays once a relay takes the commit.
   ///
   /// `foreground` is the caller's word that the app is in front of its user;
-  /// a change is made only then ([`RefusalFfi::ForegroundOnly`]).
+  /// a change is made only then ([`RefusalFfi::ForegroundOnly`]). An invite
+  /// whose Welcome would be larger than a relay takes is undone before
+  /// anything leaves the device, whole ([`RefusalFfi::CircleFull`]).
   Future<EvolutionOutcomeFfi> addMembersDriven({
     required CircleManagerFfi circle,
     required List<int> mlsGroupId,
@@ -2241,7 +2243,8 @@ abstract class RelayManagerFfi implements RustOpaqueInterface {
   /// An invitee with no inbox relay a Welcome could reach refuses the
   /// create before anything exists ([`RefusalFfi::MissingWelcomeRelays`]),
   /// as does an empty `relays` the location pool cannot serve once the
-  /// user's own relays are left out ([`RefusalFfi::NoLocationRelay`]).
+  /// user's own relays are left out ([`RefusalFfi::NoLocationRelay`]), and
+  /// a founding Welcome larger than a relay takes ([`RefusalFfi::CircleFull`]).
   Future<CircleCreationOutcomeFfi> createCircleDriven({
     required CircleManagerFfi circle,
     required List<int> identitySecretBytes,
@@ -2950,6 +2953,10 @@ enum ChangeNoteFfi {
   /// circle is held until it itself is left; leaving one does not release
   /// the other.
   routingCollision,
+
+  /// A queued invite was taken out unsent: the circle has no room for
+  /// everyone it would add.
+  circleFull,
 }
 
 /// What [`RelayManagerFfi::create_circle_driven`] did: the circle, unless
@@ -3016,6 +3023,10 @@ enum CircleEngineStateFfi {
   /// An admin disbanded the circle: nothing is sent or received for it,
   /// and it can only be left.
   disbanded,
+
+  /// This device's copy is recorded removed: nothing is sent for it, it is
+  /// still received for, and being invited back ends it.
+  removed,
 
   /// MDK halted the circle at its last stable epoch and applies nothing it
   /// receives: read from its persisted flag on every read, so it holds
@@ -3420,7 +3431,7 @@ class EvolutionOutcomeFfi {
   /// Where the change stands.
   final PublishStatusFfi status;
 
-  /// Why nothing was asked of the engine, when `status` is `Refused`.
+  /// Why nothing was made, when `status` is `Refused`.
   final RefusalFfi? refusal;
 
   /// How many of this change's Welcomes an inbox relay acknowledged.
@@ -5089,7 +5100,7 @@ enum PublishStatusFfi {
   /// Staged and neither recorded nor undone: not sent.
   unrecorded,
 
-  /// Not asked of the engine at all: see the outcome's `refusal`.
+  /// Not made, and nothing left the device: see the outcome's `refusal`.
   refused,
 }
 
@@ -5117,6 +5128,10 @@ enum ReceiveVerdictFfi {
 enum RecoveryCauseFfi {
   /// An admin disbanded the circle: nothing is ever sent for it again.
   disbanded,
+
+  /// This device is no longer in the circle and did not ask to leave it:
+  /// being invited back ends it, and it can be left.
+  removed,
 
   /// MDK halted the circle: an admin adding this device again repairs it in
   /// place; re-creating it is the other way out.
@@ -5160,7 +5175,7 @@ enum RecoveryCauseFfi {
   storedInput,
 }
 
-/// Why an entry asked nothing of the engine: each is fixed copy the UI
+/// Why an entry made nothing and sent nothing: each is fixed copy the UI
 /// chooses by variant (Security Rule 8).
 enum RefusalFfi {
   /// This device asked to leave the circle: nothing else is made for it.
@@ -5186,6 +5201,11 @@ enum RefusalFfi {
 
   /// The user's own relay lists cover every relay a new circle may use.
   noLocationRelay,
+
+  /// A Welcome the change would send is larger than a relay takes: the
+  /// circle has no room for everyone it would add. Undone before anything
+  /// left the device; nobody was added.
+  circleFull,
 }
 
 /// What [`RelayManagerFfi::reinvite_driven`] did: the re-invites MDK owed,
@@ -5260,7 +5280,8 @@ enum ReinviteResultFfi {
   gaveUp,
 
   /// Ended by MDK: this device is no member, the invitees are already in,
-  /// or a conflict.
+  /// or a conflict; or its queued copy left the queue unmade, as an invite
+  /// whose Welcome no relay would take does. Nothing is owed after.
   ended,
 
   /// Not made this time: the engine or the store failed; it is still owed

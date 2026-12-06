@@ -1023,6 +1023,14 @@ class AppLocalizationsDe extends AppLocalizations {
       'Haven kann diesen Kreis nicht erstellen: Alle Relays, die Haven für Kreise nutzt, stehen auf deinen eigenen Relay-Listen oder standen früher dort, deshalb kann keines davon den Kreis übertragen.';
 
   @override
+  String get circleCreateRefusedCircleFull =>
+      'Ein neuer Kreis kann nicht mit allen starten, die du ausgewählt hast. Es wurde nichts gesendet und kein Kreis erstellt. Vielleicht hilft es, mit weniger Personen zu starten.';
+
+  @override
+  String get circleCreateRefusedCircleFullOne =>
+      'Ein neuer Kreis kann nicht mit dieser Person starten. Es wurde nichts gesendet und kein Kreis erstellt.';
+
+  @override
   String addMemberTitle(String circleName) {
     return 'Zu $circleName hinzufügen';
   }
@@ -1096,6 +1104,14 @@ class AppLocalizationsDe extends AppLocalizations {
   @override
   String get memberCannotReceiveInvitations =>
       'Haven kann nicht alle Personen einladen, die du ausgewählt hast, weil es nicht herausfinden konnte, wohin mindestens eine ihrer Einladungen gesendet werden soll. Bitte die ausgewählten Personen darum zu prüfen, ob ihre App Einladungen empfangen kann, und versuche es dann erneut.';
+
+  @override
+  String get addMemberCircleFull =>
+      'In diesem Kreis ist kein Platz für diese Person. Es wurde nichts gesendet und niemand hinzugefügt.';
+
+  @override
+  String get addMemberCircleFullSeveral =>
+      'Dieser Kreis kann nicht alle aufnehmen, die du ausgewählt hast. Es wurde nichts gesendet und niemand hinzugefügt. Für weniger Personen ist möglicherweise Platz.';
 
   @override
   String get missedInvitationsShowWho => 'Personen anzeigen';
@@ -1548,6 +1564,10 @@ class AppLocalizationsDe extends AppLocalizations {
       'Dieser Kreis wurde beendet, daher wird mit ihm nichts mehr geteilt. Beim Verlassen wird er von diesem Telefon entfernt.';
 
   @override
+  String get leaveRemovedCircleDialogBody =>
+      'Du bist nicht mehr in diesem Kreis, daher wird nichts mit ihm geteilt. Durch das Verlassen wird er von diesem Telefon entfernt.';
+
+  @override
   String get leaveCircleDialogAdminNote =>
       'Du bist Admin dieses Kreises. Bevor du ihn verlässt, versucht Haven, ein anderes Mitglied zum Admin zu machen, damit der Kreis weiter funktioniert.';
 
@@ -1765,6 +1785,13 @@ class AppLocalizationsDe extends AppLocalizations {
 
   @override
   String get identitySetUpCta => 'Identität einrichten';
+
+  @override
+  String get identityUnreadableTitle => 'Identität noch nicht verfügbar';
+
+  @override
+  String get identityUnreadableMessage =>
+      'Haven kann deine Identität auf diesem Telefon gerade nicht lesen. Das heißt nicht, dass sie weg ist: Haven versucht es weiter und zeigt sie hier an, sobald sie gelesen werden kann.';
 
   @override
   String get identityPublicKeyQrTitle => 'QR-Code des öffentlichen Schlüssels';
@@ -2212,6 +2239,13 @@ class AppLocalizationsDe extends AppLocalizations {
       'Ein Admin hat diesen Kreis beendet, daher wird mit ihm nichts mehr geteilt. Verlasse ihn, um ihn von diesem Telefon zu entfernen.';
 
   @override
+  String get sharingHealthTitleRemoved => 'Du bist nicht mehr in diesem Kreis';
+
+  @override
+  String get sharingHealthBodyRemoved =>
+      'Mit diesem Kreis wird nichts mehr geteilt. Falls du erneut eingeladen wirst, ist er wieder da, sobald du die Einladung annimmst. Verlasse ihn, um ihn von diesem Telefon zu entfernen.';
+
+  @override
   String get sharingHealthQuarantineRetryHint =>
       'Versucht erneut, diesen Kreis zu laden';
 
@@ -2357,6 +2391,10 @@ class AppLocalizationsDe extends AppLocalizations {
   @override
   String get changeNoteWelcomeOwed =>
       'Eine Einladung in diesen Kreis wurde noch nicht gesendet. Haven versucht weiterhin, sie zu senden, solange die App geöffnet ist, bis zu einem Tag lang nach deiner Einladung. Ist die Person bis dahin nicht beigetreten, entferne sie und füge sie erneut hinzu.';
+
+  @override
+  String get changeNoteCircleFull =>
+      'Eine Einladung in diesen Kreis, die noch darauf wartete, gesendet zu werden, wurde verworfen: Der Kreis kann nicht alle aufnehmen, die sie hinzufügen würde. Es wurde nichts gesendet und niemand hinzugefügt.';
 
   @override
   String get changeNoteUnreadLocation =>
