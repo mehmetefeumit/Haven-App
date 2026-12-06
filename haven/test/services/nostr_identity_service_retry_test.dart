@@ -984,6 +984,42 @@ void main() {
       });
     });
 
+    test('storage that could not say and then holds no key reads as no '
+        'identity, and reading stops', () {
+      fakeAsync((async) {
+        final storage = _ScriptedStorage([
+          _keychainLocked(),
+          _keychainLocked(),
+          null,
+        ]);
+        final container = containerOver(storage)
+          ..listen(expectedIdentityProvider, (_, _) {});
+        async.flushMicrotasks();
+        expect(
+          container.read(expectedIdentityProvider).error,
+          isA<IdentityStorageUnavailableException>(),
+        );
+
+        async
+          ..elapse(kRestoreRetryDelays.first)
+          ..flushMicrotasks();
+
+        final state = container.read(expectedIdentityProvider);
+        expect(
+          state.hasError,
+          isFalse,
+          reason: 'the Identity page says Haven keeps trying while this holds',
+        );
+        expect(state.value, isNull);
+        final reads = storage.readCalls;
+        async
+          ..elapse(const Duration(hours: 1))
+          ..flushMicrotasks();
+        expect(storage.readCalls, reads);
+        expect(async.pendingTimers, isEmpty);
+      });
+    });
+
     test('an empty store is not read again', () {
       fakeAsync((async) {
         final storage = _ScriptedStorage([null]);

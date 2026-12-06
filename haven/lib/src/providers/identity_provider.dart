@@ -92,6 +92,10 @@ final AutoDisposeFutureProvider<Identity?> expectedIdentityProvider =
           readLater(readAgain);
         } else if (held) {
           ref.invalidate(identityProvider);
+        } else {
+          // Storage now says no key is stored: re-run, so "cannot say" does
+          // not outlive the reads that would end it.
+          ref.invalidateSelf();
         }
       }
 
