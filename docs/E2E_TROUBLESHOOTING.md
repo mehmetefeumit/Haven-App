@@ -29,10 +29,11 @@ what keeps that true).
 | `e2e-live-sync.yml` | The SAME two lanes, flag-ON (`HAVEN_LIVE_SYNC=true`) — a manual re-run of what `ci.yml` already gates on | `workflow_dispatch` only | — |
 | `soak-core.yml` | the Tier-1 soak rig (`tooling/soak`): several whole Haven devices in one process against hermetic relays broken on a seeded schedule, grading haven-core's invariants; no app, no emulator. Every capture is scanned twice before the upload — against the manifest the rig sealed from its own declarations and against the host needles (failure mode 14) | `run-soak-core.sh` under `run-with-deadline.sh`, on a plain ubuntu runner | in-process `nostr-relay-builder` relays, ws:// loopback |
 | `soak-nightly.yml` | the same rig at the `nightly` profile on four matrix slots (`Soak Core (nightly, s1)` … `s4`), each with its own seed from `scripts/ci/soak_seed.sh` (the run's `created_at`, never the local clock); the three expected-red arms (C7/C8/C9) are deliberately NOT in the nightly — `verdict.log` keeps a run's first violation only, so they would mask every later defect — and are asserted red by `cargo test` instead, so a red night is a finding. A red night files one issue per key (`docs/SOAK_LANE.md`, "When a night goes red") | cron `23 0 * * 1-6`, or `workflow_dispatch` with a pinned `seed` and 1–4 `slots`; each slot calls `soak-core.yml` | as `soak-core.yml` |
-| `launch-gate-android.yml` | the RELEASE APKs built by `scripts/build_release.sh apk` (R8, AOT, obfuscated) — or, in `release-build.yml`, the tag's exact signed artifacts — cold-launched from the launcher: fresh (with a photo picked through the real Photo Picker and uCrop on the create screen), after a cold relaunch, and installed over the previous non-yanked release and v0.1.13 with their data kept, the first MapShell turning background sharing on and saving a photo through Settings › Identity; `check_apk_loadable.sh` on all three APKs. Only the log-privacy-gated summaries are uploaded, never logcat or a UI dump (failure mode 26) | `run-launch-gate-android.sh` (+ `photo-picker-lib.sh`) under `run-with-deadline.sh` on an api-34 AND an api-35 x86_64 AVD (one job each) in airplane mode, behind the host egress guard | none — offline by design: a release build knows only production relays |
+| `soak-weekly.yml` | the same rig at the `weekly` profile on one slot (`Soak Core (weekly, s1)`), seeded the same way: the only lane running S03's `lost-commit-unnamed` and S17's `full-intake` (each waits out the 684-second delivery-silence window) and the arms held out of the nightly by price or by the owner (S05's `kill-receive-auto-commit`, S25, S27, S28, S29). A red week files one `soak(weekly): <key>` issue per key, as a night does | cron `47 9 * * 0`, or `workflow_dispatch` with a pinned `seed` and 1–4 `slots`; each slot calls `soak-core.yml` | as `soak-core.yml` |
+| `launch-gate-android.yml` | the RELEASE APKs built by `scripts/build_release.sh apk` (R8, AOT, obfuscated) — or, in `release-build.yml`, the tag's exact signed artifacts — cold-launched from the launcher: fresh (with a photo picked through the real Photo Picker and uCrop on the create screen), after a cold relaunch, and installed over the previous non-yanked release and v0.1.13 with their data kept, the first MapShell turning background sharing on and saving a photo through Settings › Identity; `check_apk_loadable.sh` on all three APKs. Only the log-privacy-gated summaries are uploaded, never logcat or a UI dump (failure mode 26) | `run-launch-gate-android.sh` (+ `photo-picker-lib.sh`) under `run-with-deadline.sh` on an api-34 AOSP `default` x86_64 AVD without Google Play services AND an api-35 `google_apis` one (one job each) in airplane mode, behind the host egress guard | none — offline by design: a release build knows only production relays |
 | `launch-gate-ios.yml` | the production `main()` in the Release native configuration (debug Dart: the simulator runs nothing else) on a simulator: fresh, cold relaunch, and installed over the previous release's simulator build; `check_ios_app_loadable.sh` on the app (failure mode 27) | `run-launch-gate-ios.sh` driving a standalone XCUITest bundle (`tooling/e2e/ios-launch-gate`) | none — egress blocked by pf (or a hosts sinkhole) |
 | `e2e-profile.yml` `e2e_profile_android_ui` | `e2e_profile_ui_photo.dart`: the Identity-page photo trip through the REAL Photo Picker and uCrop with background sharing on (cancel, pick, rename, replace, remove, re-add), each edit asserted as one kind-0 on every profile relay, Bob downloading through the Primal mimic's 302; a release gate job (failure mode 28) | `run-photo-ui-scenario.sh`: seeds the gallery, runs the host sidecar beside `run-single-avd-scenario.sh` | strfry containers (circle + three profile relays), the Primal-mimicking `local-blossom` (primary, `:3000` + CDN `:3001`) and the hzrd149 container (fallback, `:3002`) |
-| `e2e-integration.yml` | seven component targets (`smoke_test`, `app_test`, `keyring_test`, …), one after another; the lane's one manifest is sealed from the host needles before the first target, and every target's captures and the aggregate go through `scan-logs.sh` (failure mode 13) | `run-integration-tests.sh` → `run-single-avd-scenario.sh` per target, on one AVD | strfry container reset per target, `ws://10.0.2.2:7777` |
+| `e2e-integration.yml` | nine component targets (`smoke_test`, `app_test`, `keyring_test`, …, `onboarding_online_test`), one after another; the lane's one manifest is sealed from the host needles before the first target, and every target's captures and the aggregate go through `scan-logs.sh` (failure mode 13) | `run-integration-tests.sh` → `run-single-avd-scenario.sh` per target, on one AVD | strfry container reset per target, `ws://10.0.2.2:7777`; `onboarding_online_test` also gets five more, `:7778`–`:7782`: three for the profile pool, one each for discovery and location |
 
 `e2e-android.yml` / `e2e-ios.yml` take a `live_sync` boolean input (default
 **false**) and always pass `--dart-define=HAVEN_LIVE_SYNC=<input>`, so a lane
@@ -1952,7 +1953,7 @@ compile error is this class; re-running cannot help.
 
 ## Failure mode 26 — `launch-gate-android` is red
 
-`Release APK: launch, relaunch and upgrade (API 34)` and `(API 35)`
+`Release APK: launch, relaunch and upgrade (API 34, no Google APIs)` and `(API 35)`
 (`.github/workflows/launch-gate-android.yml`, docs/LAUNCH_GATE.md) run the
 RELEASE APK the way a user does; `Release APK: build or fetch the candidate`
 before them builds it, and a red there is a build red, not a launch one. Read the one
@@ -1983,9 +1984,10 @@ a UI dump.
 | harness (2) | `photo round (…): harness: the system picker was resumed but its window never took input focus …` | the system picker never became ready for input (`dumpsys input` named no picker window as focused); no input was sent to it | fix the harness for that system image; never re-run to green |
 | harness (2) | `photo round (…): harness: no thumbnail selector matched the picker … (rids: …)` / `… uCrop's crop action was not found … (rids: …)` / `… an activity the picker rules do not know took the front … (<component>)` | a system image whose picker or uCrop the selectors do not know; the resource ids or the component it DOES have are listed | update the selectors in `photo-picker-lib.sh` (and the `ui-dump.py` self-test) for that image; never re-run to green |
 | harness (2) | `harness precondition: background sharing did not turn on, and Android showed the battery or notification snack …` | the grants or the battery exemption did not take on this image | fix `photo_at_map`'s preconditions |
-| harness (2) | `no leg reached MapShell, so the photo save under background sharing … went untested` | no upgrade source onboarded to the map (the baseline leg skipped, or v0.1.13 unusable on this API level) | restore the baseline leg; the release is blocked until it runs |
+| harness (2) | `no leg reached MapShell, so the photo save under background sharing … went untested` | no upgrade source onboarded to the map (the baseline leg skipped, or v0.1.13 unusable on this API level or image) | restore the baseline leg; the release is blocked until it runs |
+| harness (2) | `the job declares a device without Google Play services (LAUNCH_GATE_NO_GOOGLE=1) and booted one with them: its system image is not the AOSP one` | the API 34 job booted a Google image, so it no longer proves the de-Googled launch it is named for; no leg ran | restore its `target: default` and the SDK step's `34 default x86_64`; never re-run to green |
 | harness (2) | `gallery (API …): the device refused a gallery fixture's push …` / `… the media store refused the gallery query …` / `… the media store answered but never listed both gallery fixtures …` | the device answered, but the seeding method did not work on that system image | fix `pp_seed_gallery` for that image; never re-run to green |
-| infrastructure (3) | `emulator-5554 went offline (…)`, `the device locale is …`, `did not go offline within 30 s`, `no read of the activity manager's processes within 30 s showed none in an error state (last read: …), after <n> CLOSE_SYSTEM_DIALOGS broadcast(s)` (an "isn't responding" or "keeps stopping" error the boot raised before `hide_error_dialogs` was set, which the broadcast did not end), `input focus was on another app's "isn't responding" dialog … when its window closed`, `the device refused the tap on <key> (adb rc <n>): the input never reached Haven …` (or `the back key`), `adb reached no dump in the window after <action>: all <n> failed at adb itself …`, `gallery (API …): adb gave no answer …` / `… the media store had no shared storage attached within 60 s`, `pm grant … did not read back as granted` | nothing about the app is known | re-run the job |
+| infrastructure (3) | `emulator-5554 went offline (…)`, `the device locale is …`, `did not go offline within 30 s`, `no read of the activity manager's processes within 30 s showed none in an error state (last read: …), after <n> CLOSE_SYSTEM_DIALOGS broadcast(s)` (an "isn't responding" or "keeps stopping" error the boot raised before `hide_error_dialogs` was set, which the broadcast did not end), `input focus was on another app's "isn't responding" dialog … when its window closed`, `the device refused the tap on <key> (adb rc <n>): the input never reached Haven …` (or `the back key`), `adb reached no dump in the window after <action>: all <n> failed at adb itself …`, `gallery (API …): adb gave no answer …` / `… the media store had no shared storage attached within 60 s`, `pm grant … did not read back as granted`, `pm list packages named no package, so whether Google Play services is installed is unknown` | nothing about the app is known | re-run the job |
 | infrastructure (no rc: the `Build release APKs` step is red) | Gradle: `Could not resolve all artifacts for configuration 'classpath'` / `Could not find …` / `Received status code 429` | dependency resolution failed on this runner's egress before anything compiled | a 429/403/5xx: re-run the job; an in-job retry has never cleared this class (`scripts/ci/build_apk_with_retry.sh` header), a warm Gradle cache removes it. A `Could not find` searched only on `plugins.gradle.org` is the 404 variant the Maven Central fallback init script exists for (failure mode 6): check that this step installed it |
 | upgrade source unusable (4) | any failure while the PREVIOUS release was running | the release users would upgrade from is itself broken | add `<tag> android <reason>` to `scripts/ci/launch_gate_yanked_releases.txt` |
 
@@ -2091,6 +2093,7 @@ log-privacy gate vouched for and the workflow scanned again — never the
 | infrastructure (3), before the legs | the release list could not be read, the predecessor's download did not match its checksum, its ARB could not be fetched, the simulator would not install it, or the keychain could not be reset | re-run the job |
 | infrastructure (3), egress | pf could not be armed (no enable token, the `com.apple/*` anchor is not evaluated) or a probe connected, before the first leg or after the last | re-run; if it repeats, the runner image changed pf — read the summary's egress line |
 | upgrade source unusable (4) | the previous release's simulator asset does not unpack to one simulator `Runner.app`, its ARB lacks a journey label, or it installs but does not onboard offline | yank the tag for `ios` in `scripts/ci/launch_gate_yanked_releases.txt` with a reason |
+| RunnerTests (`Report the app's XCTest bundle` is red) | the report's `RunnerTests: build <outcome>, run <outcome>, …` line says which step did not succeed: a build that failed shows its `: error:` lines, one killed at its 35-minute cap whatever it printed before; a run that failed shows each case, and one killed at its 10-minute cap ends on a case that started and never passed or failed | a failed case or a compile error is product; a cap reached is a budget to re-measure from the step durations (docs/LAUNCH_GATE.md "The app's XCTest bundle"), never a retry |
 | no predecessor (5, job GREEN with a `::notice::`) | no eligible release carries `app-ios-simulator.zip` and its `.sha256` yet | expected until the first release that attaches them; the fresh and relaunch legs still ran |
 
 ## Failure mode 28 — `e2e-relay-management`'s status target is red
@@ -2119,6 +2122,29 @@ offered what it lacks. So the test expects no new offer only of relays proven
 current (`green` after its removal from the inbox list, the removal scrub
 aside, and `green` and `lookup` across the relaunch), and at least one of each
 kind for `refuse`, `drop` and `stall`.
+
+Every relay dropped from the inbox list, by the removal (D) or the restore
+(E), is sent one NIP-09 kind 5 naming the last inbox list Haven published and
+its coordinate. The deletion is built before the smaller list is republished,
+so it names the old list, and its build floors the new list's date after its
+own, so a relay holding both keeps the new list; it is delivered without
+holding the edit, which republishes at once, and the relay is disconnected
+once that delivery settles unless either list then holds it or it is a lookup
+relay (every relay D and E drop stays on the KeyPackage list, so none is, and
+none is a lookup relay). Each step's wire evidence includes the end of
+that delivery (`droppedRelaysRetired`), so the counts below are final when
+read. `green` (D) keeps exactly one deletion and serves no inbox list, and
+is offered it one to three times (once, unless its `OK` outruns the pool's
+wait and the ladder asks again); R2 (E) keeps exactly one deletion and
+serves no inbox list; `refuse`,
+`drop` and `stall` (E) are offered it one to three times: an attempt whose
+send outlasts its 10 s bound is retried even though R2 took the event, and
+whether the pool's own 10 s wait for a silent relay's `OK` ends first is a
+race. A relay the edit kept, `lookup` and R1, is sent no deletion. At D and
+E, `wire evidence seen: false` can also mean the dropped relay still serves
+the old inbox list (the scrub was not sent, or the relay ignored it), or that
+the scrub's delivery had not ended: its ladder is at most 49 s, inside the
+step's settle bound.
 
 The test reads each fault relay over its own socket with control verbs
 (`HAVEN_FAULT_OFFERS`: events offered per kind, the app's sockets only;
@@ -2150,6 +2176,38 @@ Reading a red:
   at most 52 s each). The relaunch first waits for no pass to be running,
   then for the session registry to read the database free, each at most two
   passes.
+
+## Known coverage gaps
+
+What the app proves through its own UI, beyond the main scenario: in
+`e2e_combined.dart`'s INV group, on all four core-flow lanes, a fresh install
+is invited and joins (`INV-ui`); declines, and a re-read of every inbox relay
+does not bring the invitation back, no circle is joined, nothing is sent into
+the circle and its KeyPackage is not replaced (`INV-decline`); and, removed by
+its admin, sends nothing into the circle when asked to, and the relay holds
+nothing of its own from the window watched, while on the poll lanes its map
+keeps no location sealed after the removal (`INV-removed`; on the live lanes
+that absence rests on the core's `removed_member_cannot_decrypt_post_removal_location`). In
+`e2e_profile_sharing.dart` (both `e2e-profile` lanes), a peer's name, then a
+new name with a photo, reach the app's member tile and member sheet through
+the cold-start and resume refreshes, with no test-side fetch (`PROFILE-peer`).
+
+Left to lower layers, on purpose or for now:
+
+- **Admin-handoff fork reconciliation through a remaining member's production
+  poller.** The main scenario's `_reconcileHandoff` proves it through the
+  synthetic FFI path (`applyArrivalOrdered`); the app is the admin who leaves,
+  never a remaining member. A device proof needs a four-member circle or an
+  admin-grant flow.
+- **`INV-removed`'s map half on the live-sync lanes.** The poll lanes read the
+  map after a location fetch begun after the removal; the live plane hands no
+  completion for an event the device cannot open, so there the absence holds
+  by the core's proof (`removed_member_cannot_decrypt_post_removal_location`).
+- **What a removed user is told.** No circle-recovery cause names this
+  device's own removal, so nothing is asserted about the sharing card.
+- **The other profile tiers.** `PROFILE-peer` drives the one-minute
+  foreground tier; circle select (15 min) and the anti-entropy tick (45 min)
+  are not driven on a device.
 
 ## What these lanes do NOT cover
 

@@ -4990,22 +4990,6 @@ mod tests {
              the pool already holds",
         );
 
-        let mut notifications = relay.notifications();
-        let backgrounded = throwaway_note("re-registers it from the background path");
-        let backgrounded_id = backgrounded.id;
-        manager
-            .publish_event_background(backgrounded, &relays)
-            .expect("the fire-and-forget path validates its urls");
-        assert!(
-            await_ok_for(&mut notifications, backgrounded_id, wait_budget(30)).await,
-            "the background publish has to reach the relay before its \
-             registration can be judged",
-        );
-        assert!(
-            !relay.flags().has_ping(),
-            "publish_event_background must not OR the keepalive back on either",
-        );
-
         manager
             .fetch_events_per_relay(Filter::new().kind(Kind::TextNote).limit(1), &relays)
             .await
@@ -5025,6 +5009,25 @@ mod tests {
             !relay.flags().has_ping(),
             "nor may a fanout publish: it registers its target here, and MDK's \
              client behind it must find the relay already held",
+        );
+
+        // Last: the background task goes on past the acknowledgement awaited
+        // here, to a wedge check that reads another send's queued message as a
+        // wedge and drops the relay, so any later send would race it.
+        let mut notifications = relay.notifications();
+        let backgrounded = throwaway_note("re-registers it from the background path");
+        let backgrounded_id = backgrounded.id;
+        manager
+            .publish_event_background(backgrounded, &relays)
+            .expect("the fire-and-forget path validates its urls");
+        assert!(
+            await_ok_for(&mut notifications, backgrounded_id, wait_budget(30)).await,
+            "the background publish has to reach the relay before its \
+             registration can be judged",
+        );
+        assert!(
+            !relay.flags().has_ping(),
+            "publish_event_background must not OR the keepalive back on either",
         );
     }
 

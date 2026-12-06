@@ -48,7 +48,8 @@
 # read, a key-package round trip per member (1 108.75 s): the priced run
 # became 5 891 s, 6 191 s with the margin, so the budget rose to the next
 # whole minute, 6 240 s (104 min), and the deadline (114 min) and the lane's
-# caps with it. The budget is not
+# caps with it. The background schedule's two sends into a fault (one per
+# relay, 10 s each) took 20 s of the slack: 6 231 s of 6 240. The budget is not
 # lowered with the price: the rule (PLAN §2) moves it only when the priced run
 # outgrows it.
 #

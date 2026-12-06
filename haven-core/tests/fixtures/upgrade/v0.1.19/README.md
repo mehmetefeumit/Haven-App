@@ -1,0 +1,47 @@
+# Upgrade fixture: v0.1.19
+
+The stores a v0.1.19 install keeps, written by v0.1.19's own code, for
+`haven-core/tests/upgrade_from_release_e2e.rs` (`docs/LAUNCH_GATE.md`,
+"Upgrade from the previous release's state"). Throwaway test keys only: the
+identities, the SQLCipher keys and every pubkey here were made for this
+fixture and name nobody.
+
+- Tag: `v0.1.19` (also `v0.1.18`, the same commit)
+- Commit: `7975dc383be5bf853c55fd764bbae711ede01e72`
+- Generator: `generator.patch`, applied to that commit (`patch -p1` from the
+  repository root). It adds `haven-core/tests/upgrade_world/mod.rs` and
+  `haven-core/examples/upgrade_fixture.rs`, byte-identical to the files this
+  fixture was committed with; nothing else at the tag was changed.
+- Command, from `haven-core/` of a worktree at that commit with the patch
+  applied (rustc 1.97.1):
+
+  ```bash
+  CARGO_TARGET_DIR=<a build directory of the tag's own> cargo run --example upgrade_fixture -- <new directory>
+  ```
+
+  The build directory was used by that worktree alone, so the `haven-core`
+  linked is the tag's.
+
+| File | SHA-256 |
+|---|---|
+| `member/circles-v2.db` | `2b9dd4e35df78ee088a68d4abae31e5af562ba7515de609f902f0ce775175dbc` |
+| `member/session-v2.sqlite` | `0ae2ec139f3db9462044c21d7e16ac6f10a62e43a4bf614352321ea31acb00c8` |
+| `peer/circles-v2.db` | `41a4f8350c53078341314240dcd7addd7261dae1b7702bbc888452fb04c3127a` |
+| `peer/session-v2.sqlite` | `33b99e88900d0ccc29d5a9a40b3cc87e220feda799cd7e1513822b025a087400` |
+| `world.json` | `eb55f9af9fe195e17085444e0239c4c093957335041e59b1b70ec7f9e1d9300c` |
+| `transcript.json` | `855a226f774190cbd6f038bab94a9871fe75b14d86530b60291a29ed48957b38` |
+| `generator.patch` | `3d8cebb164a19b88d22c28ea218ffd2cedb97034414a1374eb691610c1dfc009` |
+
+`member/` is the member's data directory as it stood after its last sync;
+`peer/` is the founder's at the end; `transcript.json` holds the three events
+the member had not seen, in the order they were made; `world.json` holds the
+keys and what the test expects. Never regenerate these files with newer code.
+
+The transcript's two locations passed their NIP-40 `expiration` (228 s after
+each was made) minutes after this fixture was written. The test takes each
+event in with the drive's clock reading the instant it was made, so the
+calendar cannot age it; a receive change that judged them by the wall clock,
+or by MDK's own clock, would fail the test at the first location. Fix that
+change: regenerating would test the new code against itself. That clock
+(`upgrade_world::receive`) was added to the tree's generator after this
+fixture was made; these files are `generator.patch`'s.

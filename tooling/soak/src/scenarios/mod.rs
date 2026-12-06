@@ -56,6 +56,8 @@ pub mod s24_routing_collision;
 pub mod s25_silent_relays;
 pub mod s26_identity_planes;
 pub mod s27_gated_inbox_welcome;
+pub mod s28_invite_into_live_circle;
+pub mod s29_large_circle;
 
 use std::fmt;
 use std::time::Duration;
@@ -396,11 +398,17 @@ pub enum Scenario {
     /// wraps only to an authenticated reader: read from the second, joined
     /// live; and with every inbox relay gated, refused and never joined.
     GatedInboxWelcome,
+    /// **S28** — a member invited into a circle that already exists: the Add
+    /// unacknowledged, a member away across it, the Welcome refused.
+    InviteIntoLiveCircle,
+    /// **S29** — a circle grown one Add at a time to a large roster, one
+    /// member away across every Add.
+    LargeCircle,
 }
 
 impl Scenario {
     /// Every scenario this crate runs.
-    pub const REGISTRY: [Self; 25] = [
+    pub const REGISTRY: [Self; 27] = [
         Self::RelayOutage,
         Self::ReceiverPartition,
         Self::LostCommit,
@@ -426,6 +434,8 @@ impl Scenario {
         Self::SilentRelays,
         Self::IdentityPlanes,
         Self::GatedInboxWelcome,
+        Self::InviteIntoLiveCircle,
+        Self::LargeCircle,
     ];
 
     /// The id the profiles, the timeline and `--list-scenarios` spell.
@@ -457,6 +467,8 @@ impl Scenario {
             Self::SilentRelays => "S25",
             Self::IdentityPlanes => "S26",
             Self::GatedInboxWelcome => "S27",
+            Self::InviteIntoLiveCircle => "S28",
+            Self::LargeCircle => "S29",
         }
     }
 
@@ -489,6 +501,8 @@ impl Scenario {
             Self::SilentRelays => "DEAD AND EOSE-SILENT RELAYS",
             Self::IdentityPlanes => "IDENTITY PLANES UNDER FAULTS",
             Self::GatedInboxWelcome => "WELCOME PAST A GATED INBOX RELAY",
+            Self::InviteIntoLiveCircle => "INVITE INTO A LIVE CIRCLE",
+            Self::LargeCircle => "LARGE CIRCLE",
         }
     }
 
@@ -521,6 +535,8 @@ impl Scenario {
             Self::SilentRelays => &s25_silent_relays::ARMS,
             Self::IdentityPlanes => &s26_identity_planes::ARMS,
             Self::GatedInboxWelcome => &s27_gated_inbox_welcome::ARMS,
+            Self::InviteIntoLiveCircle => &s28_invite_into_live_circle::ARMS,
+            Self::LargeCircle => &s29_large_circle::ARMS,
         }
     }
 
@@ -608,6 +624,10 @@ impl Scenario {
             Self::GatedInboxWelcome => {
                 Box::pin(s27_gated_inbox_welcome::run(world, arm, tick)).await?
             }
+            Self::InviteIntoLiveCircle => {
+                Box::pin(s28_invite_into_live_circle::run(world, arm, tick)).await?
+            }
+            Self::LargeCircle => Box::pin(s29_large_circle::run(world, arm, tick)).await?,
         };
         // Every arm, once, over everything its world sent: O7's subject is
         // the whole wire, so no arm grades it and none is exempt from it.

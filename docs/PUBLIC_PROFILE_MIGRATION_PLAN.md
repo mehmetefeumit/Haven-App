@@ -410,22 +410,22 @@ the coverage run).
   `ownProfileProvider` and `displayNameProvider`. An in-flight guard coalesces overlapping triggers into one
   fetch plus a single queued follow-up (strictest pending tier wins), so a circle
   select landing on an anti-entropy tick costs one round trip, not two.
-- Refresh triggers: every transition to the foreground at `profileForegroundMaxAge`
-  (1 min; owner-directed 2026-11-26, D3) — the cold start
-  (`map_shell.dart` `startUpRelayContact`, 5 s settle) and every resume
+- Refresh triggers: every transition to the foreground at
+  `profileForegroundMaxAge` (1 min; owner-directed 2026-11-26, D3) — the cold
+  start (`map_shell.dart` `startUpRelayContact`, 5 s settle) and every resume
   (`map_shell.dart` `_onResumed()`, once the MLS handoff has ended and ahead of
-  the resume debounce and the resume-extras window) — circle-select sites
-  (`circle_list_tile.dart`, `circle_selector.dart`), roster change
-  (`invitation_card.dart` accept path, `name_circle_page.dart`,
-  `add_member_page.dart` + `onGroupUpdated` in `service_providers.dart`), the
-  foreground-only anti-entropy timer (4th timer in
-  `maintenance_scheduler_provider.dart`), and the forced "Refresh circles" action
-  on `circles_page.dart`. Opening the Identity page (`identity_page.dart`
-  `initState`) runs the same union refresh at `profileInteractiveMaxAge` — the
-  union, never an own-profile-only fetch (§1.7); its manual refresh icon was
-  removed 2026-11-26 (owner-directed: the page keeps itself current, and an
-  own-pubkey-only REQ would label the local user among the union requests). No
-  trigger runs in the background catch-up lane.
+  the resume debounce and the resume-extras window) — the circle-select site
+  (`circle_selector.dart`), roster change (`invitation_card.dart` accept path,
+  `name_circle_page.dart`, `add_member_page.dart` + `onGroupUpdated` in
+  `service_providers.dart`), and the foreground-only anti-entropy timer (4th timer
+  in `maintenance_scheduler_provider.dart`). The forced "Refresh circles" action
+  on `circles_page.dart` and the select in `circle_list_tile.dart` are no longer
+  reachable: nothing opens `CirclesPage`, the tile's only host. Opening the
+  Identity page (`identity_page.dart` `initState`) runs the same union refresh at
+  `profileInteractiveMaxAge` — the union, never an own-profile-only fetch (§1.7);
+  its manual refresh icon was removed 2026-11-26 (owner-directed: the page keeps
+  itself current, and an own-pubkey-only REQ would label the local user among the
+  union requests). No trigger runs in the background catch-up lane.
 
 ### 6.3 UI
 

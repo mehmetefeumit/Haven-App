@@ -1507,9 +1507,11 @@ findings, and where each is written up:
   the cold state is proven rather than assumed. `haven-core/tests/inbox_cursor_poisoning_e2e.rs` was immune
   to the same shape throughout for one reason: it always passes a COMPUTED floor, never a sampled one.
   `HAVEN_TEST_WAIT_SCALE` (4 in `coverage.yml` and `check_coverage.sh`) exists only for the ordinary
-  slowness of an instrumented build, and the file's three fixed sleeps are deliberately NOT scaled — two are
-  absence windows whose expiry is their success path, and the third only separates two candidate timestamps
-  by whole seconds.
+  slowness of an instrumented build, and the file's three fixed sleeps were deliberately NOT scaled — two were
+  absence windows whose expiry was their success path, and the third only separates two candidate timestamps
+  by whole seconds. The two absence windows were later replaced (a window passes green when the move lands
+  after it): the live check waits until an event published after the live one has been taken in by the
+  serial worker, and the restart check until session 2's EOSE has been taken in.
 - **Floors: ONE ratchet, not three, and it is not where the packet row predicted.** The P1-D row above
   expects `lib/src/providers/|84`, `lib/src/services/|65` and `rust|src/relay/manager.rs|78` to *absorb*
   P1's new lines. Measured on the pinned rustc 1.97.1 and a local Flutter 3.41.0: the two Flutter
