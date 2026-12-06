@@ -11,8 +11,6 @@
 //! module; these tests prove the network glue (per-relay probe → decide →
 //! subset publish → re-probe) converges over the wire.
 
-use std::time::Duration;
-
 use haven_core::circle::RelayType;
 use haven_core::relay::maintenance::{
     decide_kp_maintenance, decide_relay_list, list_relay_healthy, KeyPackageLifetime,
@@ -179,9 +177,12 @@ async fn seed_event_on(relay: &str, event: &nostr::Event) {
     let client = nostr_sdk::Client::builder().build();
     client.add_relay(relay).await.unwrap();
     client.connect().await;
-    client.send_event(event).await.unwrap();
-    // Give the relay a moment to persist before a subsequent probe.
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    // The relay stores an event before it acknowledges it.
+    let output = client.send_event(event).await.unwrap();
+    assert!(
+        !output.success.is_empty(),
+        "the relay stores the seeded event"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -230,8 +231,12 @@ async fn test20_kp_partial_drop_heals_b_only_a_untouched() {
     // Perform the TARGETED publish into the same `d`.
     let republished = kp_30443(&keys, d);
     let heal_id = republished.id;
-    mgr.publish_event(&republished, &targets).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    let published = mgr.publish_event(&republished, &targets).await.unwrap();
+    assert_eq!(
+        published.accepted_by.len(),
+        targets.len(),
+        "every target stores the heal before it acknowledges it"
+    );
 
     // Re-probe: B now serves the same-`d` canonical; A's original event id is
     // unchanged (no republish reached A).
@@ -319,8 +324,12 @@ async fn test21_relay_list_drift_on_b_heals_b_only_with_full_set() {
         Some(2_000_000),
     )
     .unwrap();
-    mgr.publish_event(&heal, &targets).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    let published = mgr.publish_event(&heal, &targets).await.unwrap();
+    assert_eq!(
+        published.accepted_by.len(),
+        targets.len(),
+        "every target stores the heal before it acknowledges it"
+    );
 
     // Re-probe B: its newest list now enumerates the full configured set.
     let after = list_snapshot(

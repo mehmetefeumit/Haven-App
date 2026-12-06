@@ -102,15 +102,19 @@
 #
 #   iOS app-switcher blur             scripts/ci/check_ios_privacy_blur.sh
 #     The iOS half of the same protection. iPhone cannot block capture, so
-#     what Haven does there is blur the app-switcher preview — six lines of
-#     AppDelegate.swift that were backed by nothing at all. Delete them and
-#     every other gate stays green. Union: installed on
-#     applicationWillResignActive (the switcher card is on screen while the
-#     app is still FOREGROUND, so didEnterBackground is too late), covering
-#     the window with a real .systemMaterial blur, removed and re-armed only on
-#     applicationDidBecomeActive, and no UIApplicationSceneManifest in
-#     Info.plist (adopting scenes stops UIKit calling any of those callbacks,
-#     leaving every other link intact and executing never).
+#     what Haven does there is blur the app-switcher preview — a few lines of
+#     SceneDelegate.swift that were backed by nothing at all. Delete them and
+#     every other gate stays green. Union: installed when the scene connects
+#     (a scene iOS connects in the background never resigns) and on
+#     sceneWillResignActive
+#     (the switcher card is on screen while the scene is still FOREGROUND, so
+#     didEnterBackground is too late), covering the scene's window with a real
+#     .systemMaterial blur, removed and re-armed only on sceneDidBecomeActive,
+#     both after super; Info.plist's UIApplicationSceneManifest routes the one
+#     application scene to $(PRODUCT_MODULE_NAME).SceneDelegate (without it an
+#     Xcode 27 build does not launch; with another delegate the blur never
+#     runs), and no blur or application* lifecycle override is left on the
+#     app delegate, where UIKit no longer calls them.
 #
 #   Background-wake invariants        scripts/ci/check_m7_native_wake_guards.sh
 #     Static correctness invariants of the Android WorkManager + iOS
@@ -160,7 +164,11 @@
 #     diagnostics observer re-running the policy rather than only setting a
 #     flag, and `disarm()` UNCONDITIONAL. Plus the C4 disable-while-paused
 #     watcher and its opt-out release, presence-only location logging, the
-#     AppDelegate wiring ORDER, the relaunch region coupled to SLC, and the
+#     AppDelegate wiring ORDER on the one engine's messenger every launch
+#     reaches, the location-launch rule (first location event before any scene
+#     came to the front), the scene-to-app-delegate hops with super, one engine
+#     and one kept controller with no storyboard and one scene, the main-queue
+#     BGTask handler, the relaunch region coupled to SLC, and the
 #     four project.pbxproj references without which the Swift file compiles
 #     nowhere and fails as a MissingPluginException Dart reads as "no native
 #     handler". Its `--self-test` runs as its own step: NO Swift unit test runs
@@ -473,7 +481,25 @@
 #     now prevents it: the GitHub Release, Zapstore and TestFlight wait for the
 #     launch gates, publish only the bytes the Android gate tested, the IPA
 #     load check runs before upload, and ci.yml and the verdict gate keep both
-#     gates (docs/LAUNCH_GATE.md).
+#     gates (docs/LAUNCH_GATE.md). The archive's load check, and each SDK
+#     check (the archive, the gate's candidate, build-check.yml's device
+#     build), must be an unconditional step whose whole command is the check,
+#     and the gate's
+#     RunnerTests step must fail a failed or empty run and scan its summary
+#     before printing it. Nothing is built for a tag before its predecessors'
+#     upgrade fixtures are found in the tree, and haven-core-suite keeps
+#     running the mixed-version exchange.
+#
+#   Upgrade fixture present           scripts/ci/check_upgrade_fixture_present.sh
+#     Only the self-test runs here; release-build.yml runs the check on the
+#     tag, for the releases the launch gates upgrade it from. A release whose
+#     predecessor's fixture was never committed cannot be tagged.
+#
+#   Mixed-version exchange            scripts/ci/mixed_version_exchange.sh
+#     Only the self-test runs here; rust-check.yml's haven-core-suite builds
+#     the newest fixture's release peer and runs the exchange. The fixture is
+#     picked by version; no fixture, a malformed recipe, a commit that is not
+#     its tag's, a stale peer and a fixture without one each fail.
 #
 #   Network retry is classified       scripts/ci/retry_on_network_failure.sh
 #     The iOS builds on the release path (the launch gate's config pass and
@@ -512,6 +538,12 @@
 #     links resolves inside the bundle or the OS, and the Rust framework Dart
 #     opens exports every symbol the bridge looks up. Self-test here; the real
 #     run is on the archive before TestFlight and on the gate's simulator app.
+#
+#   iOS app SDK floor                 scripts/ci/check_ios_app_sdk.sh
+#     From April 2027 App Store Connect refuses (ITMS-90725) a build below the
+#     iOS 27 SDK, and only the built bundle's Info.plist says which SDK built
+#     it. Self-test here; the real run is on the archive before TestFlight, on
+#     the launch gate's simulator app and on build-check.yml's device build.
 #
 #   Session-busy marker is log-only   scripts/ci/check_session_busy_marker_not_routed.sh
 #     The Rule-14 "an MLS session is already open" marker must never drive a
@@ -1038,7 +1070,7 @@ jobs:
     steps:
       - name: Checkout
         id: checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       # The XML-comment-safe manifest/plist checks need xmllint, which the
       # Ubuntu 26.04 image no longer ships, and the ARB and privacy-manifest
@@ -1590,6 +1622,20 @@ jobs:
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         run: bash scripts/ci/check_release_launch_gated.sh --self-test
 
+      # release-build.yml runs it on the tag, against the tagged tree; here only
+      # its fixtures: a complete fixture passes, a missing directory or store
+      # fails, and a tag that is not vMAJOR.MINOR.PATCH is misuse.
+      - name: Upgrade fixture present self-test
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash scripts/ci/check_upgrade_fixture_present.sh --self-test
+
+      # The recipe parser, the stamp that tells a kept peer from a stale one,
+      # and a run that refuses a fixture without its peer; the build and the
+      # exchange run in rust-check.yml.
+      - name: Mixed-version exchange self-test
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash scripts/ci/mixed_version_exchange.sh --self-test
+
       # otool/nm text fixtures: an unresolvable dylib, a Rust framework missing
       # one bridge export, and a vacuous bundle each fail; the load check runs
       # for real on the archive in release-build.yml and on the simulator app
@@ -1597,6 +1643,14 @@ jobs:
       - name: iOS archive loadable self-test
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         run: bash scripts/ci/check_ios_app_loadable.sh --self-test
+
+      # plistlib fixtures, XML and binary: an SDK below the floor fails, and a
+      # missing, malformed or disagreeing reading cannot vouch. The check runs
+      # for real on the archive in release-build.yml, on the simulator app in
+      # launch-gate-ios.yml and on build-check.yml's device build.
+      - name: iOS app SDK floor self-test
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash scripts/ci/check_ios_app_sdk.sh --self-test
 
       - name: Release APK loadable self-test
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
@@ -2244,9 +2298,10 @@ jobs:
       # deadline and uploads only after it (L4); every such job also scans in a
       # step of its own that the drive's outcome cannot switch off (L7); the
       # profiles nest over (scenario, arm) pairs (L5); the TOML's deadline
-      # equals the workflow's literal (L6); and soak-nightly.yml calls the
-      # nightly profile with per-slot seeds, off every other cron,
-      # non-cancelling, each checkout granted, one artifact name per slot (L8).
+      # equals the workflow's literal (L6); and soak-nightly.yml and
+      # soak-weekly.yml call the nightly and the weekly profile with per-slot
+      # seeds, off every other cron, non-cancelling, each checkout granted,
+      # one artifact name per slot (L8).
       - name: Soak lane is reached and its numbers agree
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         run: bash scripts/ci/check_soak_lane_reachable.sh
@@ -2453,7 +2508,7 @@ jobs:
     steps:
       - name: Checkout
         id: checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       # The same tools as the static checks' job, for the harnesses that parse
       # XML or JSON.
@@ -2527,6 +2582,13 @@ jobs:
       - name: E2E harness self-test (Android resume lane)
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         run: bash tooling/e2e/ci/run-android-resume.sh --self-test
+
+      # The in-guest app egress gate on e2e-android, against a stubbed adb and
+      # guest: each verdict and each way the gate itself can break, and the
+      # lane's wiring.
+      - name: E2E harness self-test (in-guest app egress gate)
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash tooling/e2e/ci/app-egress-gate.sh --self-test
 
       - name: E2E harness self-test (secret-leak scanner)
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
@@ -2717,15 +2779,16 @@ jobs:
       # installed, a loopback probe observed, a deliberate egress to
       # 192.0.2.1 observed) can only be proven on a real runner and are
       # enforced there at install time. What belongs HERE is everything that
-      # decides a VERDICT off-kernel: the CIDR matcher, the two allow-list
-      # shapes that would silently turn enforce mode into a no-op (a default
-      # route; an IPv6 CIDR the matcher cannot evaluate), the kernel-line
-      # parser against real `iptables -j LOG` output, and all four report
-      # verdicts — including the two that must NOT be confused, an empty
+      # decides a verdict or a label off-kernel: the CIDR matcher, the
+      # allow-list shapes that would hide every class from the report (a
+      # default route; an IPv6 CIDR the matcher cannot evaluate), the
+      # kernel-line parser against real `iptables -j LOG` output, the report's
+      # exit codes — including the two that must NOT be confused, an empty
       # capture (rc 3, "no evidence") versus an empty EXTERNAL set (rc 0, the
-      # healthy hermetic result). It also parses the checked-in
-      # egress-allowlist.txt, so a broken allow-list is caught now rather than
-      # on the day someone attempts the flip to enforcement.
+      # healthy hermetic result) — its labels by socket UID and closing summary
+      # of unlisted classes (never a failure), and the refusal of
+      # HAVEN_EGRESS_MODE=enforce (the guard only observes). It also parses
+      # the checked-in egress-allowlist.txt, which every install validates.
       - name: E2E harness self-test (egress guard)
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         run: bash tooling/e2e/ci/setup-network-guard.sh --self-test
@@ -2809,6 +2872,14 @@ jobs:
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         run: bash tooling/e2e/ci/run-launch-gate-ios.sh --self-test
 
+      # Against a stubbed xcrun: the newest runtime (of two of one version, the
+      # one supporting the preferred type, then the higher build), a device on
+      # THAT runtime, and a type it supports, with a warning on the fallback;
+      # no iOS runtime or no supported iPhone fails.
+      - name: E2E harness self-test (iOS simulator boot)
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash tooling/e2e/ci/boot-ios-sim.sh --self-test
+
       # The Android launch gate's runner against a stubbed adb: a crash at
       # launch, a restart or ANR mid-journey, Intro after a relaunch, a name
       # that did not survive, an unusable upgrade source and an offline device
@@ -2818,13 +2889,16 @@ jobs:
       # selectors do not know (rc 2) or that is not the Photo Picker (rc 1), a
       # photo that is late or lost after a restart, background sharing that
       # will not turn on, no leg reaching MapShell (rc 2), a gallery the device
-      # would not seed (rc 2) or never answered for (rc 3) — and no picker
-      # description ever reaches a transcript.
+      # would not seed (rc 2) or never answered for (rc 3), Google Play
+      # services on the AOSP job's device (rc 2) — and no picker description
+      # ever reaches a transcript.
       #
       # Its stub device answers on a call-counting clock, so nothing in it
       # waits on time; it is ~150 fixtures of process churn, 305-492 s over 81
       # runs since b0be108 (2026-11-21..27, bimodal by runner), over the old 8-minute cap
-      # on the slow ones (run 45921320644). 12 is ~1.5x that worst.
+      # on the slow ones (run 45921320644). 12 is ~1.5x that worst. The AOSP
+      # job's 11 fixtures, one a full healthy run, add ~4.5% (measured locally,
+      # 2026-12-04: 795 s in all), ~515 s at that worst: still ~1.4x under 12.
       - name: E2E harness self-test (Android launch gate)
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         timeout-minutes: 12

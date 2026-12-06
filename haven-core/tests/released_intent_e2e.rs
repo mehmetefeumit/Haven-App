@@ -1587,3 +1587,120 @@ async fn a_queued_invite_released_by_the_deferred_send_repair_keeps_its_welcome_
         "the send after the repair is not sealed",
     );
 }
+
+/// A queued invite whose Welcome no relay would take is refused when the
+/// engine releases it, as one asked for directly is: undone in the hold that
+/// staged it, before any record is written or anything sent, and its queued
+/// copy retired so no later advance makes it again. Its author, answered
+/// "queued" long before, is told the circle has no room for everyone it would
+/// add; the circle is as it was, and its next location is sealed. The cap is
+/// a test's, below any Welcome: the boundary itself is
+/// `tooling/soak/tests/welcome_size.rs`'s, and the same flow under the
+/// product's cap is the test above.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_queued_invite_whose_welcome_no_relay_takes_is_refused_when_released_and_never_made() {
+    use haven_core::relay::fanout::{EvolutionStatus, LocationSeal};
+
+    let (url, second) = ("wss://group.example.com", "wss://second.example.com");
+    let fx = gated_circle(url, second).await;
+    let (dave, package) = mint().await;
+    let transport = ScriptedFanout::default();
+    for target in [url, second] {
+        transport.answer(target, [Answer::Accepted]);
+    }
+    let ladder = RecordingRelay::default();
+    let clock = DriveClock(std::sync::atomic::AtomicU64::new(1_700_000_000_000));
+    let publishing = Publishing {
+        fanout: &transport,
+        publisher: &ladder,
+        clock: &clock,
+        deadline_ms: None,
+        mode: &DriveMode::Full,
+    };
+    let session = fx.bob.manager.session();
+    let owed_before = session
+        .outstanding_welcome_count_for_test()
+        .await
+        .expect("welcomes");
+    let invited = publishing
+        .add_members(&fx.bob.manager, &fx.gid, &[package])
+        .await
+        .expect("the invite is accepted");
+    assert_eq!(invited.status, EvolutionStatus::Queued, "premise");
+    session.set_welcome_cap_for_test(1);
+
+    let fix = LocationMessage::new(3.0, 4.0);
+    // Boxed: the drive's future is larger than a test should hold inline.
+    let lines = helpers::capture_haven_log(Box::pin(async {
+        session
+            .process_event(&fx.commit)
+            .await
+            .expect("the commit is ingested");
+        let sent = publishing
+            .seal_location(&fx.bob.manager, &fx.gid, &fix)
+            .await
+            .expect("the send runs");
+        assert!(
+            matches!(sent.seal, LocationSeal::Deferred(_)),
+            "premise: the gated circle deferred the send",
+        );
+    }))
+    .await;
+    assert!(
+        lines.iter().any(|line| line
+            .message
+            .contains("Welcome no relay would take is undone unsent")),
+        "the refusal said nothing, so the absence below proves nothing",
+    );
+    helpers::assert_no_needles(
+        &helpers::haven_core_lines(&lines),
+        &[
+            &hex::encode(fx.gid.as_slice()),
+            &hex::encode(fx.nostr_group_id),
+            &dave.hex(),
+            &fx.bob.hex(),
+        ],
+    );
+    assert!(
+        transport.calls().is_empty()
+            && !ladder
+                .published
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|event| event.kind.as_u16() == 1059),
+        "a refused invite's commit or Welcome reached a relay",
+    );
+    let roster = session.member_pubkeys(&fx.gid).await.expect("roster");
+    assert!(!roster.contains(&dave.hex()), "the invite was applied");
+    assert!(
+        fx.queued_intents().await == 0
+            && session
+                .welcome_record_ids_for_test(&fx.gid)
+                .await
+                .expect("Welcome records")
+                .is_empty()
+            && !session.staged_without_fanout_for_test(&fx.gid).await
+            && session
+                .outstanding_welcome_count_for_test()
+                .await
+                .expect("welcomes")
+                == owed_before,
+        "the refused invite left a queued copy, a Welcome or a staged commit behind",
+    );
+    assert!(
+        session
+            .peek_change_notes(&fx.gid)
+            .contains(&ChangeNote::CircleFull),
+        "the invite's author was not told the circle has no room for it",
+    );
+
+    let next = publishing
+        .seal_location(&fx.bob.manager, &fx.gid, &fix)
+        .await
+        .expect("the send runs");
+    assert!(
+        matches!(next.seal, LocationSeal::Sealed { .. }),
+        "the circle's next location is not sealed after the refusal",
+    );
+}

@@ -332,6 +332,9 @@ pub struct TickReport {
     /// request; the scenario runs the probe, because only it knows which
     /// oracle it is satisfying.
     pub probe_requested: bool,
+    /// The location send the schedule asked for on this tick, after the
+    /// fault it is to meet: who sends, and for which circle.
+    pub send_requested: Option<(DeviceTag, CircleTag)>,
 }
 
 // Bucketed: how much a world did is a magnitude of its behaviour.
@@ -343,6 +346,7 @@ impl fmt::Debug for TickReport {
             .field("healed", &sim_magnitude(self.healed))
             .field("delivered", &sim_magnitude(self.delivered))
             .field("probe_requested", &self.probe_requested)
+            .field("send_requested", &self.send_requested)
             .finish()
     }
 }
@@ -606,6 +610,11 @@ pub struct RoutingSpan {
 pub struct SimWorld<R: RelayPlane, T: TimelineSink, L: LogDrain> {
     id: WorldId,
     devices: Vec<SimDevice>,
+    /// Members an arm opened beyond the world's shape
+    /// ([`Self::open_passive_members`]): a store and keys each, no engine, no
+    /// endpoint, and none of the world's circles, so no world-wide oracle
+    /// reads them.
+    passive: Vec<SimDevice>,
     circles: Vec<SimCircle>,
     relays: Vec<R>,
     account: Vec<R>,
@@ -710,6 +719,7 @@ impl<R: RelayPlane, T: TimelineSink, L: LogDrain> SimWorld<R, T, L> {
         Ok(Self {
             id: WorldId::new(next_world_ordinal()),
             devices,
+            passive: Vec::new(),
             circles,
             relays,
             account,
@@ -799,11 +809,35 @@ impl<R: RelayPlane, T: TimelineSink, L: LogDrain> SimWorld<R, T, L> {
     ///
     /// As [`Self::build_extra_circle`].
     pub async fn build_extra_circle_on(&self, urls: &[String]) -> Result<SimCircle, RigError> {
+        self.build_extra(&self.devices, urls).await
+    }
+
+    /// [`Self::build_extra_circle`] over this world's first `members` devices
+    /// only: the one shape in which a device can be invited into a circle that
+    /// already exists, since every other circle holds every device.
+    ///
+    /// # Errors
+    ///
+    /// [`RigError::ShapeMismatch`] unless `members` leaves a device out and
+    /// still founds a circle of two; otherwise as [`Self::build_extra_circle`].
+    pub async fn build_extra_circle_among(&self, members: usize) -> Result<SimCircle, RigError> {
+        if members < 2 || members >= self.devices.len() {
+            return Err(RigError::ShapeMismatch);
+        }
+        self.build_extra(&self.devices[..members], &self.relay_urls())
+            .await
+    }
+
+    async fn build_extra(
+        &self,
+        devices: &[SimDevice],
+        urls: &[String],
+    ) -> Result<SimCircle, RigError> {
         let ordinal = self.next_extra_circle.fetch_add(1, Ordering::AcqRel);
         // Before the create: a running engine follows the circle the moment it
         // exists, so its first REQ can come before the create returns.
         let at = plane_instant();
-        let circle = build_circle(CircleTag::new(ordinal), &self.devices, urls).await?;
+        let circle = build_circle(CircleTag::new(ordinal), devices, urls).await?;
         self.routing_log()
             .extend(spans(circle.group_id_hex(), urls, at));
         self.routing_ids
@@ -867,14 +901,65 @@ impl<R: RelayPlane, T: TimelineSink, L: LogDrain> SimWorld<R, T, L> {
         Ok((created.circle.mls_group_id, created.welcomes_sent))
     }
 
+    /// Opens `count` members beyond the world's shape and declares them:
+    /// their inbox and key-package lists are the world's own, so an invite
+    /// routes their Welcomes as it routes a world device's, and they dial
+    /// nothing — an arm reads a Welcome off the plane's store and hands it to
+    /// the member itself.
+    ///
+    /// # Errors
+    ///
+    /// [`RigError::ShapeMismatch`] in a world with no account plane;
+    /// otherwise as [`SimDevice::open`], or
+    /// [`RigError::DeclarationRefused`].
+    pub fn open_passive_members(&mut self, count: usize) -> Result<Vec<DeviceTag>, RigError> {
+        let inbox = self.account.first().ok_or(RigError::ShapeMismatch)?;
+        let key_package = self.account.get(1).unwrap_or(inbox);
+        let lists = (
+            vec![inbox.url().to_owned()],
+            vec![key_package.url().to_owned()],
+        );
+        let mut tags = Vec::with_capacity(count);
+        for _ in 0..count {
+            let ordinal = self.devices.len() + self.passive.len();
+            let tag = DeviceTag::new(u32::try_from(ordinal).map_err(|_| RigError::ShapeMismatch)?);
+            let member = SimDevice::open_behind(tag, Vec::new(), Vec::new(), lists.clone())?;
+            if let Some(sink) = &self.declarations {
+                sink.declare_device(&member.secret_hex_for_declaration(), &member.pubkey_hex())?;
+            }
+            self.passive.push(member);
+            tags.push(tag);
+        }
+        Ok(tags)
+    }
+
+    /// Every member [`Self::open_passive_members`] opened.
+    #[must_use]
+    pub fn passive_members(&self) -> &[SimDevice] {
+        &self.passive
+    }
+
+    /// The passive member `tag` names.
+    ///
+    /// # Errors
+    ///
+    /// [`RigError::UnknownTarget`] if no passive member carries it.
+    pub fn passive(&self, tag: DeviceTag) -> Result<&SimDevice, RigError> {
+        self.passive
+            .iter()
+            .find(|member| member.tag == tag)
+            .ok_or(RigError::UnknownTarget)
+    }
+
     /// Pushes `circle` into the world's own table so every world-wide oracle
     /// grades it.
     ///
-    /// The inverse of [`Self::build_extra_circle`]'s default, and the ONLY
-    /// caller is S10: a scenario that builds a circle in order to break it
-    /// (S13) must never adopt it, or a world-wide oracle would report a
-    /// violation the arm induced. The circle was declared when it was built,
-    /// so nothing is declared twice.
+    /// The inverse of [`Self::build_extra_circle`]'s default, for a circle
+    /// every device of the world holds and that is meant to keep working: S10's
+    /// roster and the circle S28 invited its last device into. A scenario that
+    /// builds a circle in order to break it (S13) must never adopt it, or a
+    /// world-wide oracle would report a violation the arm induced. The circle
+    /// was declared when it was built, so nothing is declared twice.
     pub fn adopt_circle(&mut self, circle: SimCircle) {
         self.circles.push(circle);
     }
@@ -913,6 +998,7 @@ impl<R: RelayPlane, T: TimelineSink, L: LogDrain> SimWorld<R, T, L> {
             healed: 0,
             delivered: 0,
             probe_requested: false,
+            send_requested: None,
         };
 
         for scheduled in firing {
@@ -935,6 +1021,7 @@ impl<R: RelayPlane, T: TimelineSink, L: LogDrain> SimWorld<R, T, L> {
                 }
                 Op::Device { device, op } => self.apply_device_op(tick, device, op).await?,
                 Op::Probe => report.probe_requested = true,
+                Op::Send { device, circle } => report.send_requested = Some((device, circle)),
             }
             self.timeline.record(TimelineRecord::Applied {
                 tick,
@@ -950,7 +1037,9 @@ impl<R: RelayPlane, T: TimelineSink, L: LogDrain> SimWorld<R, T, L> {
                 // Only a fault can be healed; a schedule that asked to heal a
                 // restart is a generator bug, and silently ignoring it would
                 // leave a bound derived from a heal that never happened.
-                Op::Device { .. } | Op::Probe => return Err(RigError::Unhealable),
+                Op::Device { .. } | Op::Probe | Op::Send { .. } => {
+                    return Err(RigError::Unhealable)
+                }
             };
             self.apply_fault(relay, device, Fault::Heal).await?;
             self.record_rebind(tick, relay);
@@ -1449,7 +1538,10 @@ impl<R: RelayPlane, T: TimelineSink, L: LogDrain> SimWorld<R, T, L> {
             }
             drop(device.take_manager());
         }
-        for device in &self.devices {
+        for member in &mut self.passive {
+            drop(member.take_manager());
+        }
+        for device in self.devices.iter().chain(&self.passive) {
             let db = device.session_db_path();
             poll_until(TEARDOWN_RELEASE_BOUND, TEARDOWN_POLL, || async {
                 is_session_live(&db)
@@ -2607,6 +2699,7 @@ mod tests {
                 healed: 1,
                 delivered: 9,
                 probe_requested: true,
+                send_requested: Some((DeviceTag::new(1), CircleTag::new(2))),
             }
         );
         assert!(rendered.contains("2-4"), "{rendered}");
@@ -2615,6 +2708,10 @@ mod tests {
         assert!(
             rendered.contains("tick: 7"),
             "a tick is a delta, not an instant"
+        );
+        assert!(
+            rendered.contains("simdev#1") && rendered.contains("simcircle#2"),
+            "a send is named by the rig's own handles: {rendered}"
         );
     }
 }

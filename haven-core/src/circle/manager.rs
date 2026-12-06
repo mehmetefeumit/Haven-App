@@ -741,7 +741,17 @@ impl CircleManager {
 
         // Extract BEFORE persisting any storage row, so an extraction failure
         // leaves storage untouched.
-        let welcomes = match self.take_group_created(effects.effects).await {
+        let taken = self.take_group_created(effects.effects).await;
+        // A founding Welcome no relay takes would found a circle its invitee
+        // never joins; the group is abandoned as any other that cannot go out.
+        let taken = taken.and_then(|welcomes| {
+            if self.session.welcomes_fit(&welcomes) {
+                Ok(welcomes)
+            } else {
+                Err(CircleError::CircleFull)
+            }
+        });
+        let welcomes = match taken {
             Ok(welcomes) => welcomes,
             Err(e) => {
                 self.abandon_founded_group(&group_id).await;
@@ -962,7 +972,7 @@ impl CircleManager {
         })?;
 
         let engine_state = self.engine_state(mls_group_id).await;
-        let members = if engine_state == CircleEngineState::Live {
+        let members = if engine_state.follows() {
             self.get_members(mls_group_id).await?
         } else {
             Vec::new()
@@ -988,6 +998,8 @@ impl CircleManager {
             CircleEngineState::Quarantined
         } else if self.session.disbanded(mls_group_id).await {
             CircleEngineState::Disbanded
+        } else if self.session.removed(mls_group_id).await {
+            CircleEngineState::Removed
         } else if self.session.unrecoverable(mls_group_id).await == Some(true) {
             CircleEngineState::Unrecoverable
         } else {
@@ -1011,6 +1023,8 @@ impl CircleManager {
                     CircleEngineState::Quarantined
                 } else if self.session.disbanded(&circle.mls_group_id).await {
                     CircleEngineState::Disbanded
+                } else if self.session.removed(&circle.mls_group_id).await {
+                    CircleEngineState::Removed
                 } else if self.session.unrecoverable(&circle.mls_group_id).await == Some(true) {
                     // A record the engine cannot read is not a verdict: one
                     // circle never fails the list (AM-R3-5).
@@ -1018,7 +1032,7 @@ impl CircleManager {
                 } else {
                     CircleEngineState::Live
                 };
-                let members = if engine_state == CircleEngineState::Live {
+                let members = if engine_state.follows() {
                     self.get_members(&circle.mls_group_id)
                         .await
                         .unwrap_or_default()
@@ -1038,7 +1052,8 @@ impl CircleManager {
     }
 
     /// The visible circles a receive plane follows and a sweep reads: those
-    /// that read live ([`CircleEngineState::Live`], MDK's own reads). Not a
+    /// that read live or removed ([`CircleEngineState::follows`], MDK's own
+    /// reads). Not a
     /// disbanded circle, whose traffic nobody sends any more; not one MDK
     /// holds unrecoverable, which applies nothing it receives until a
     /// Welcome — which arrives on the inbox — repairs it; and not one MDK
@@ -1055,7 +1070,7 @@ impl CircleManager {
             .get_visible_circles()
             .await?
             .into_iter()
-            .filter(|circle| circle.engine_state == CircleEngineState::Live)
+            .filter(|circle| circle.engine_state.follows())
             .collect())
     }
 
@@ -1187,6 +1202,7 @@ impl CircleManager {
             proposals,
             unrecorded,
             waiting: _,
+            full,
         } = staged;
         self.note_send_drain(&effects.events).await;
         let queued = effects
@@ -1203,6 +1219,9 @@ impl CircleManager {
             .partition(|id| !queued && id.group() == mls_group_id);
         let mut own = own.into_iter();
         let commit = own.next();
+        if commit.is_none() && !queued && full.contains(mls_group_id) {
+            return Err(CircleError::CircleFull);
+        }
         if commit.is_none() && !queued && !unrecorded {
             return Err(CircleError::Mls(
                 "operation produced no commit and queued nothing".to_string(),

@@ -9,8 +9,8 @@
 #
 # Subcommands:
 #   core        Run one soak profile. The only subcommand this phase has. The
-#               nightly runs in CI only on soak-nightly.yml's schedule and the
-#               weekly not at all until Phase 4, so this is how either runs on
+#               nightly and the weekly run in CI only on soak-nightly.yml's and
+#               soak-weekly.yml's schedules, so this is how either runs on
 #               demand, and how a night's red is reproduced from its seed
 #               (docs/SOAK_LANE.md, "When a night goes red").
 #

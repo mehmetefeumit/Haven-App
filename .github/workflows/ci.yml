@@ -150,7 +150,8 @@ jobs:
   # over the previous release's simulator build. Offline on purpose: a release
   # build knows only production relays. The Android gate also picks a photo
   # through the real Photo Picker and uCrop at onboarding and, with background
-  # sharing on, at MapShell, on API 34 and 35. The iOS gate is a release gate
+  # sharing on, at MapShell, on API 34 (AOSP's image, without Google Play
+  # services) and 35. The iOS gate is a release gate
   # job (scripts/ci/check_ci_verdict.sh); before publishing, release-build.yml
   # launches the tag's exact APKs, and a simulator build of the tag's tree.
   launch-gate-android:
@@ -354,7 +355,7 @@ jobs:
     uses: ./.github/workflows/e2e-ios-auth-tier.yml
 
   # A REAL OS-level background transition on iOS: mid-drive, the host launches
-  # another app over Haven, so iOS itself fires applicationDidEnterBackground —
+  # another app over Haven, so iOS itself fires sceneDidEnterBackground —
   # which no other lane produces (B7 and the Android B1 lane dispatch the
   # paused lifecycle event in-process). THREE legs over two axes. The
   # CoreLocation grant is one, because the two tiers must produce OPPOSITE
@@ -423,8 +424,8 @@ jobs:
   # invariants no functional lane reaches — one branch, a converged roster, no
   # permanently undecryptable row, quiescence. No emulator and no app: the
   # subject is haven-core. Only the `pr` profile runs per commit; `nightly` runs
-  # from soak-nightly.yml's schedule, never here, and `weekly` waits for Phase
-  # 4 — docs/SOAK_LANE.md names which scenarios run where.
+  # from soak-nightly.yml's schedule and `weekly` from soak-weekly.yml's, never
+  # here — docs/SOAK_LANE.md names which scenarios run where.
   soak-core-pr:
     name: Soak Core (pr profile)
     needs: [rust-tooling]
@@ -496,7 +497,7 @@ jobs:
       contents: read
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           sparse-checkout: scripts/ci
 

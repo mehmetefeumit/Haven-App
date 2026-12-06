@@ -23,11 +23,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
-      # channel: stable matches coverage.yml and the E2E lanes. gen-l10n output
-      # is stable across stable minors; the parity script's drift check compares
-      # the regenerated sources against the committed/indexed ones.
+      # Floats on stable (coverage.yml and the Android lanes pin). A stable
+      # release can change gen-l10n output (3.50.2 did, flutter/191072); the
+      # parity script's drift check then fails until lib/l10n is regenerated.
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
         with:

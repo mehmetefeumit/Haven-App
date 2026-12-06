@@ -209,6 +209,29 @@ void main() {
       expect(find.text('Left circle successfully'), findsOneWidget);
     });
 
+    testWidgets('leaving a circle this device was removed from is the leave '
+        'the core ends at once', (tester) async {
+      setTallViewport(tester);
+      final removed = TestCircleFactory.createCircle(
+        displayName: 'Family',
+        engineState: CircleEngineState.removed,
+        members: testCircle.members,
+      );
+      final service = MockCircleService(circles: [removed]);
+      await tester.pumpWidget(
+        _buildTestWidget(mockService: service, selectedCircle: removed),
+      );
+      await tester.pumpAndSettle();
+
+      await openLeaveCircleDialog(tester);
+      await tester.tap(find.text('Leave'));
+      await tester.pumpAndSettle();
+
+      expect(service.methodCalls, contains('leaveCircle'));
+      expect(service.leaveDisbandedCalledWith, isEmpty);
+      expect(find.text('Left circle successfully'), findsOneWidget);
+    });
+
     testWidgets('a leave still being carried on says neither "left" nor an '
         'error, records the deferred-send cause and arms its follow-up',
         (tester) async {
@@ -500,6 +523,23 @@ void main() {
       expect(find.text(l10n.leaveDisbandedCircleDialogBody), findsOneWidget);
       expect(find.text(l10n.leaveCircleDialogBody), findsNothing);
       expect(find.text(l10n.leaveCircleDialogAdminNote), findsNothing);
+    });
+
+    testWidgets('a circle this device was removed from is told what leaving '
+        'it does, and an admin hears no hand-over', (tester) async {
+      final removed = TestCircleFactory.createCircle(
+        displayName: 'Family',
+        engineState: CircleEngineState.removed,
+        members: circleWith(selfAdmin: true, withOthers: true).members,
+      );
+      final l10n = await openDialog(tester, removed);
+      expect(find.text(l10n.leaveRemovedCircleDialogBody), findsOneWidget);
+      expect(find.text(l10n.leaveCircleDialogBody), findsNothing);
+      expect(
+        find.text(l10n.leaveCircleDialogAdminNote),
+        findsNothing,
+        reason: 'the core ends this leave at once: nothing is handed over',
+      );
     });
 
     testWidgets('while this device is leaving, Leave is disabled and says so',

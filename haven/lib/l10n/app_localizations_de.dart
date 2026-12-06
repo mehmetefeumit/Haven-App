@@ -217,6 +217,26 @@ class AppLocalizationsDe extends AppLocalizations {
   String get settingsAboutTitle => 'Über';
 
   @override
+  String get diagnosticReportTitle => 'Diagnosebericht';
+
+  @override
+  String get diagnosticReportIntro =>
+      'Eine kurze Übersicht darüber, wie das Teilen, die Einladungen und die Relays auf diesem Gerät funktionieren, zum Einfügen in einen Fehlerbericht. Der Bericht selbst ist auf Englisch, damit das Haven-Team ihn lesen kann.';
+
+  @override
+  String get diagnosticReportPrivacy =>
+      'Der Bericht enthält keine Namen, Standorte, Schlüssel oder Relay-Adressen. Haven sendet ihn nie irgendwohin – du allein entscheidest, wer ihn sieht.';
+
+  @override
+  String get diagnosticReportBuilding => 'Bericht wird erstellt …';
+
+  @override
+  String get diagnosticReportCopy => 'Bericht kopieren';
+
+  @override
+  String get diagnosticReportCopied => 'Bericht kopiert';
+
+  @override
   String get settingsDebugOverlayTitle => 'Debug-Log-Overlay';
 
   @override
@@ -577,7 +597,7 @@ class AppLocalizationsDe extends AppLocalizations {
 
   @override
   String get locationSettingsIntroIos =>
-      'Ist der Standortzugriff auf „Immer“ gesetzt, startet das Teilen von selbst wieder, nachdem Haven geschlossen wurde, sobald du dich ein paar hundert Meter bewegt hast und iOS es zulässt. Nach einem Neustart deines Telefons geschieht das erst, wenn du es auch entsperrt hast. iOS entscheidet, wann das geschieht, daher ist es nicht garantiert. Mit „Beim Verwenden der App“ stoppt das Teilen, wenn Haven geschlossen wird, und startet wieder, wenn du die App öffnest.';
+      'Ist der Standortzugriff auf „Immer“ gesetzt, kann das Teilen von selbst wieder starten, nachdem Haven geschlossen wurde, auch wenn du dich nicht bewegt hast; iOS entscheidet, wann das geschieht, daher ist es nicht garantiert. iOS kann Haven aufwecken, nachdem du dich ein paar hundert Meter bewegt hast, und auch dann, wenn iOS Apps im Hintergrund aktualisiert. Nach einem Neustart deines Telefons geschieht das erst, wenn du es auch entsperrt hast. Mit „Beim Verwenden der App“ stoppt das Teilen, wenn Haven geschlossen wird, und startet wieder, wenn du die App öffnest.';
 
   @override
   String get locationSettingsToggleTitle => 'Im Hintergrund teilen';
@@ -588,7 +608,7 @@ class AppLocalizationsDe extends AppLocalizations {
 
   @override
   String get locationSettingsIosLimitedNote =>
-      'Das Teilen läuft mit deiner aktuellen Berechtigung auch im Hintergrund weiter, und iOS zeigt dabei oben am Bildschirm seine blaue Standortleiste. Wird Haven geschlossen, stoppt das Teilen, bis du die App wieder öffnest. Wähle in den Einstellungen für Haven „Immer“, damit das Teilen von selbst wieder startet, nachdem Haven geschlossen wurde, sobald du dich ein paar hundert Meter bewegt hast und iOS es zulässt. Unter „Immer“ zeigt iOS statt der blauen Leiste möglicherweise seinen Standortpfeil in der Statusleiste.';
+      'Das Teilen läuft mit deiner aktuellen Berechtigung auch im Hintergrund weiter, und iOS zeigt dabei oben am Bildschirm seine blaue Standortleiste. Wird Haven geschlossen, stoppt das Teilen, bis du die App wieder öffnest. Ist für Haven in den Einstellungen „Immer“ gewählt, kann das Teilen von selbst wieder starten, nachdem Haven geschlossen wurde, auch wenn du dich nicht bewegt hast; iOS entscheidet, wann. Unter „Immer“ zeigt iOS statt der blauen Leiste möglicherweise seinen Standortpfeil in der Statusleiste.';
 
   @override
   String get locationSettingsResumeConsentNote =>
@@ -657,7 +677,7 @@ class AppLocalizationsDe extends AppLocalizations {
 
   @override
   String get locationDisclosureBackgroundIos =>
-      'Diese App nutzt Standortdaten, um das Teilen mit deinen Kreisen zu ermöglichen, auch wenn Haven im Hintergrund läuft und du die App gerade nicht benutzt. Ist der Standortzugriff auf „Immer“ gesetzt und wird Haven geschlossen, auch durch dich, startet Haven das Teilen von selbst wieder, sobald du dich ein paar hundert Meter bewegt hast und iOS es zulässt. Nach einem Neustart geschieht das erst, wenn du dein Telefon auch entsperrt hast. iOS entscheidet, wann, daher ist es nicht garantiert. Mit „Beim Verwenden der App“ stoppt das Teilen, wenn Haven geschlossen wird, und bleibt gestoppt, bis du die App wieder öffnest.';
+      'Diese App nutzt Standortdaten, um das Teilen mit deinen Kreisen zu ermöglichen, auch wenn Haven im Hintergrund läuft und du die App gerade nicht benutzt. Ist der Standortzugriff auf „Immer“ gesetzt und wird Haven geschlossen, auch von dir, kann das Teilen von selbst wieder starten, auch wenn du dich nicht bewegt hast; iOS entscheidet, wann das geschieht, daher ist es nicht garantiert. iOS kann Haven aufwecken, nachdem du dich ein paar hundert Meter bewegt hast, und auch dann, wenn iOS Apps im Hintergrund aktualisiert. Nach einem Neustart geschieht das erst, wenn du dein Telefon auch entsperrt hast. Mit „Beim Verwenden der App“ stoppt das Teilen, wenn Haven geschlossen wird, und bleibt gestoppt, bis du die App wieder öffnest.';
 
   @override
   String get locationDisclosureManage =>
@@ -1003,6 +1023,14 @@ class AppLocalizationsDe extends AppLocalizations {
       'Haven kann diesen Kreis nicht erstellen: Alle Relays, die Haven für Kreise nutzt, stehen auf deinen eigenen Relay-Listen oder standen früher dort, deshalb kann keines davon den Kreis übertragen.';
 
   @override
+  String get circleCreateRefusedCircleFull =>
+      'Ein neuer Kreis kann nicht mit allen starten, die du ausgewählt hast. Es wurde nichts gesendet und kein Kreis erstellt. Vielleicht hilft es, mit weniger Personen zu starten.';
+
+  @override
+  String get circleCreateRefusedCircleFullOne =>
+      'Ein neuer Kreis kann nicht mit dieser Person starten. Es wurde nichts gesendet und kein Kreis erstellt.';
+
+  @override
   String addMemberTitle(String circleName) {
     return 'Zu $circleName hinzufügen';
   }
@@ -1076,6 +1104,14 @@ class AppLocalizationsDe extends AppLocalizations {
   @override
   String get memberCannotReceiveInvitations =>
       'Haven kann nicht alle Personen einladen, die du ausgewählt hast, weil es nicht herausfinden konnte, wohin mindestens eine ihrer Einladungen gesendet werden soll. Bitte die ausgewählten Personen darum zu prüfen, ob ihre App Einladungen empfangen kann, und versuche es dann erneut.';
+
+  @override
+  String get addMemberCircleFull =>
+      'In diesem Kreis ist kein Platz für diese Person. Es wurde nichts gesendet und niemand hinzugefügt.';
+
+  @override
+  String get addMemberCircleFullSeveral =>
+      'Dieser Kreis kann nicht alle aufnehmen, die du ausgewählt hast. Es wurde nichts gesendet und niemand hinzugefügt. Für weniger Personen ist möglicherweise Platz.';
 
   @override
   String get missedInvitationsShowWho => 'Personen anzeigen';
@@ -1528,6 +1564,10 @@ class AppLocalizationsDe extends AppLocalizations {
       'Dieser Kreis wurde beendet, daher wird mit ihm nichts mehr geteilt. Beim Verlassen wird er von diesem Telefon entfernt.';
 
   @override
+  String get leaveRemovedCircleDialogBody =>
+      'Du bist nicht mehr in diesem Kreis, daher wird nichts mit ihm geteilt. Durch das Verlassen wird er von diesem Telefon entfernt.';
+
+  @override
   String get leaveCircleDialogAdminNote =>
       'Du bist Admin dieses Kreises. Bevor du ihn verlässt, versucht Haven, ein anderes Mitglied zum Admin zu machen, damit der Kreis weiter funktioniert.';
 
@@ -1745,6 +1785,13 @@ class AppLocalizationsDe extends AppLocalizations {
 
   @override
   String get identitySetUpCta => 'Identität einrichten';
+
+  @override
+  String get identityUnreadableTitle => 'Identität noch nicht verfügbar';
+
+  @override
+  String get identityUnreadableMessage =>
+      'Haven kann deine Identität auf diesem Telefon gerade nicht lesen. Das heißt nicht, dass sie weg ist: Haven versucht es weiter und zeigt sie hier an, sobald sie gelesen werden kann.';
 
   @override
   String get identityPublicKeyQrTitle => 'QR-Code des öffentlichen Schlüssels';
@@ -2192,6 +2239,13 @@ class AppLocalizationsDe extends AppLocalizations {
       'Ein Admin hat diesen Kreis beendet, daher wird mit ihm nichts mehr geteilt. Verlasse ihn, um ihn von diesem Telefon zu entfernen.';
 
   @override
+  String get sharingHealthTitleRemoved => 'Du bist nicht mehr in diesem Kreis';
+
+  @override
+  String get sharingHealthBodyRemoved =>
+      'Mit diesem Kreis wird nichts mehr geteilt. Falls du erneut eingeladen wirst, ist er wieder da, sobald du die Einladung annimmst. Verlasse ihn, um ihn von diesem Telefon zu entfernen.';
+
+  @override
   String get sharingHealthQuarantineRetryHint =>
       'Versucht erneut, diesen Kreis zu laden';
 
@@ -2337,6 +2391,10 @@ class AppLocalizationsDe extends AppLocalizations {
   @override
   String get changeNoteWelcomeOwed =>
       'Eine Einladung in diesen Kreis wurde noch nicht gesendet. Haven versucht weiterhin, sie zu senden, solange die App geöffnet ist, bis zu einem Tag lang nach deiner Einladung. Ist die Person bis dahin nicht beigetreten, entferne sie und füge sie erneut hinzu.';
+
+  @override
+  String get changeNoteCircleFull =>
+      'Eine Einladung in diesen Kreis, die noch darauf wartete, gesendet zu werden, wurde verworfen: Der Kreis kann nicht alle aufnehmen, die sie hinzufügen würde. Es wurde nichts gesendet und niemand hinzugefügt.';
 
   @override
   String get changeNoteUnreadLocation =>

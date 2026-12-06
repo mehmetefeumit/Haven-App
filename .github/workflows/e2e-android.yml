@@ -69,18 +69,18 @@ jobs:
     #   Provision the Android SDK (derived in that script)       11
     #   Start recording wire proxy                               20
     #   Run e2e_combined on the emulator (derived there; the
-    #     flag-on drive adds the 10 live-sync scenarios)         45 / 61
+    #     flag-on drive adds the 10 live-sync scenarios)         48 / 64
     #   everything no step cap bounds (setup, relay start, the
     #     post-drive tail): at most 12.9 min over 149 runs of
     #     both paths of this job (ci.yml and e2e-nightly.yml,
     #     2026-07-29..09-11), 11.1 of it one Setup Flutter
     #     stall (run 30792258968)                                12.9
-    #                                               = 132.9 / 148.9 -> 133 / 149
+    #                                               = 135.9 / 151.9 -> 136 / 152
     # Measured time alone is not the rule. Sized that way (14.5 min before
     # the drive + 45 + 0.3 = 59.8, so 65) a 24-minute build and a 44-minute
     # drive, each inside its own cap, would have died here.
     # job-uncapped-minutes: 12.9 (149 runs, worst 30792258968)
-    timeout-minutes: ${{ inputs.live_sync && 149 || 133 }}
+    timeout-minutes: ${{ inputs.live_sync && 152 || 136 }}
     env:
       # 7788, NOT the relay's own port: this lane runs the recording wire proxy
       # (tooling/e2e/ci/start-wire-proxy.sh) in front of strfry. strfry keeps
@@ -112,13 +112,18 @@ jobs:
       # authenticates there. Its own store, never 7777's: a gate in front of
       # the store the plain route reads would let the plain route serve a
       # Welcome only the gate took.
-      # C8 judges it as an inbox, key-package and discovery listen like 7788.
+      # C8 judges it as an inbox and key-package listen like 7788.
       HAVEN_E2E_GATED_INBOX_RELAY: ws://10.0.2.2:7790
       # The same store through an ungated route (7791), for the harness's own
       # probe only: it proves the gated store holds the Welcome the invitee
       # joined through (SyntheticUser.acceptInvitationViaRelay), so the gate
       # was exercised. The app never learns it.
       HAVEN_E2E_GATED_STORE_PROBE: ws://10.0.2.2:7791
+      # The discovery override's one entry: the proxy's 7792, forwarding to the
+      # same store as 7788 so lookups find what peers published there. With
+      # discovery on a listen of its own, C8 tells a discovery send from an
+      # account-list send: a KeyPackage or gift wrap that reaches 7792 is red.
+      HAVEN_E2E_DISCOVERY_RELAY: ws://10.0.2.2:7792
       FLUTTER_SUPPRESS_ANALYTICS: "true"
       # The runtime log scanner is wired into THIS lane (the one that runs the
       # recording proxy, whose control channel carries the run's declared
@@ -135,7 +140,7 @@ jobs:
     steps:
       - name: Checkout
         id: checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       # Reclaim runner disk BEFORE the Gradle/Rust build — the multi-GB
       # debug build + NDK strip has run a default runner out of space.
@@ -144,7 +149,7 @@ jobs:
         run: bash tooling/e2e/ci/free-disk-space.sh
 
       - name: Setup Java
-        uses: actions/setup-java@v5
+        uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: 21
@@ -187,7 +192,7 @@ jobs:
       # here (scripts/ci/check_gradle_build_hardened.sh).
       - name: Fetch this run's Gradle dependencies
         timeout-minutes: 7  # sized in android-gradle-deps.yml
-        uses: actions/download-artifact@v6
+        uses: actions/download-artifact@v8
         with:
           name: gradle-deps
           path: ${{ runner.temp }}/gradle-deps
@@ -265,6 +270,7 @@ jobs:
             --dart-define=HAVEN_E2E_LOCATION_RELAY="${HAVEN_E2E_LOCATION_RELAY}" \
             --dart-define=HAVEN_E2E_GATED_INBOX_RELAY="${HAVEN_E2E_GATED_INBOX_RELAY}" \
             --dart-define=HAVEN_E2E_GATED_STORE_PROBE="${HAVEN_E2E_GATED_STORE_PROBE}" \
+            --dart-define=HAVEN_E2E_DISCOVERY_RELAY="${HAVEN_E2E_DISCOVERY_RELAY}" \
             --dart-define=HAVEN_LIVE_SYNC=${{ inputs.live_sync }} \
             --dart-define=HAVEN_E2E_NO_BACKGROUND=true \
             --dart-define=HAVEN_WIRE_SENTINEL="${WIRE_SENTINEL}"
@@ -372,7 +378,7 @@ jobs:
           set -euo pipefail
           mkdir -m 0700 -p /tmp/haven-soak/needles
           rm -f /tmp/haven-soak/needles/*.needles.decl /tmp/haven-soak/needles/*.needles.json /tmp/haven-soak/needles/*.canaries.json
-          upstream=ws://127.0.0.1:7777; gated=ws://127.0.0.1:7778; HAVEN_WIRE_PROXY_ROUTES='7788=ws://127.0.0.1:7777,7789=ws://127.0.0.1:7777,7790=ws://127.0.0.1:7778;gate-read=1059,7791=ws://127.0.0.1:7778' bash tooling/e2e/ci/start-wire-proxy.sh
+          upstream=ws://127.0.0.1:7777; gated=ws://127.0.0.1:7778; HAVEN_WIRE_PROXY_ROUTES='7788=ws://127.0.0.1:7777,7789=ws://127.0.0.1:7777,7790=ws://127.0.0.1:7778;gate-read=1059,7791=ws://127.0.0.1:7778,7792=ws://127.0.0.1:7777' bash tooling/e2e/ci/start-wire-proxy.sh
           echo "WIRE_UPSTREAM=${upstream}" >> "${GITHUB_ENV}"
           echo "WIRE_GATED_UPSTREAM=${gated}" >> "${GITHUB_ENV}"
           claim=/tmp/haven-wire-proxy.journalpath
@@ -406,8 +412,8 @@ jobs:
       # the boot, post-boot settings, teardown) adds up to 2 min more — 42-79 s
       # across the single-AVD lanes over twelve runs (2026-08/09), past the
       # 42-57 s run 34488512808 alone showed. So the belt is
-      # deadline + 1 + 7 + 2: 51 + 1 + 7 + 2 = 61 on the flag-on path and
-      # 35 + 1 + 7 + 2 = 45 on the poll path, and GitHub's own step reaper can
+      # deadline + 1 + 7 + 2: 54 + 1 + 7 + 2 = 64 on the flag-on path and
+      # 38 + 1 + 7 + 2 = 48 on the poll path, and GitHub's own step reaper can
       # never fire before the explicit deadline lets the `if: failure()`
       # diagnostics + secret scan run. The poll belt was 30 over a 16m bound
       # until A8 widened the bound to fit the harness's retry budget, then 35
@@ -416,7 +422,7 @@ jobs:
       # scripts/ci/check_e2e_step_timeout_ordering.sh enforces this arithmetic
       # on every lane so the two numbers cannot drift apart.
       - name: Run e2e_combined on the emulator
-        timeout-minutes: ${{ inputs.live_sync && 61 || 45 }}
+        timeout-minutes: ${{ inputs.live_sync && 64 || 48 }}
         uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: 34
@@ -458,6 +464,16 @@ jobs:
           # outbound HTTPS — otherwise its own :443 reject rule would RST
           # the artifact-upload + cache-save POST steps and silently lose
           # the diagnostics.
+          #
+          # The in-guest app egress gate (app-egress-gate.sh, backlog C7) arms
+          # next — `adb root`, then counting rules keyed on every app UID no
+          # package held yet, so the app's — before the harness starts its
+          # logcat (adb root restarts adbd). `collect` reads the guest's
+          # counters after the drive, while the emulator is still up, writes
+          # the verdict, and exits with the drive's own rc (HAVEN_DRIVE_RC), so
+          # this step stays the product's verdict; "App egress verdict" below
+          # is the gate's. An arm that fails as infrastructure lets the drive
+          # run and reds that step instead (rc 3).
           # Outer bound, via run-with-deadline.sh (same coreutils `timeout`,
           # plus a banner naming this lane when it fires — an anonymous rc=124
           # is what made these hangs expensive to triage).
@@ -503,14 +519,22 @@ jobs:
           #   the guard's `iptables -w 5` calls wait only on another
           #     xtables-lock holder, and nothing in this job touches
           #     iptables during this step (relays start in earlier steps)   0
-          #                                          = 1920 s / 2880 s
-          #                                          = 32m00s / 48m00s
+          #   the app egress gate's bounded adb calls — `adb root` (8 s),
+          #     the wait for adbd to come back as root (its 12 s window,
+          #     the 8 s read that can start at its end and one tick), and
+          #     three guest batches at 20 s — 8 + (12 + 8 + 1) + 3 x 20
+          #     = 89, charged for both of its invocations (arm, collect),
+          #     since the budget cannot tell its subcommands apart:
+          #     2 x 89                                              178
+          #                                          = 2098 s / 3058 s
+          #                                          = 34m58s / 50m58s
           #   + the unbounded adb, guard and scan work, ~3 min: the figure the
           #     earlier budget carried, kept because the sick device that
           #     reaches the other bounds is the one that slows it (under 30 s
           #     on run 34488512808's healthy single-target lanes)
-          #                                          = 35m00s / 51m00s
-          #   -> 35m / 51m, with no headroom left.
+          #                                          = 37m58s / 53m58s
+          #   -> 38m / 54m. The gate's 20 s guest batches take what the
+          #   rounding left: no lane has timed an in-guest iptables batch.
           #   scripts/ci/check_e2e_lane_budget.sh derives this sum from the
           #   scripts' own constants on every push (`--explain` prints it).
           # This was 2x5 + 12 + 3 = 25 inside 26m, and 2x5 + 28 + 3 = 41 inside
@@ -520,7 +544,7 @@ jobs:
           # retry's restore: a failed attempt's `flutter drive` teardown
           # uninstalls the app, so each retry puts it back through install_app,
           # with its barrier.
-          script: bash tooling/e2e/ci/run-with-deadline.sh ${{ inputs.live_sync && '51m' || '35m' }} "e2e-android drive (${{ inputs.live_sync && 'live-sync' || 'poll' }})" -- bash -c 'bash tooling/e2e/ci/setup-network-guard.sh install && HAVEN_DRIVE_TIMEOUT=${{ inputs.live_sync && '28m' || '12m' }} HAVEN_LIVE_SYNC=${{ inputs.live_sync && 'true' || 'false' }} bash tooling/e2e/ci/run-single-avd-scenario.sh integration_test/e2e/e2e_combined.dart'
+          script: bash tooling/e2e/ci/run-with-deadline.sh ${{ inputs.live_sync && '54m' || '38m' }} "e2e-android drive (${{ inputs.live_sync && 'live-sync' || 'poll' }})" -- bash -c 'bash tooling/e2e/ci/setup-network-guard.sh install && bash tooling/e2e/ci/app-egress-gate.sh arm && HAVEN_DRIVE_TIMEOUT=${{ inputs.live_sync && '28m' || '12m' }} HAVEN_LIVE_SYNC=${{ inputs.live_sync && 'true' || 'false' }} bash tooling/e2e/ci/run-single-avd-scenario.sh integration_test/e2e/e2e_combined.dart; HAVEN_DRIVE_RC=$? bash tooling/e2e/ci/app-egress-gate.sh collect'
 
       # Publish what the guard OBSERVED (CI_HARDENING_BACKLOG C7). Must run
       # BEFORE the teardown below, because the report cross-checks its parse of
@@ -720,20 +744,21 @@ jobs:
           # C8 — relay-plane placement: every client->relay EVENT, REQ and
           # NEG-OPEN on a listen whose roles admit it (check-wire-planes.sh, a
           # wrapper over the haven-wire-planes binary start-wire-proxy.sh built
-          # beside the recorder). OUTSIDE the live_sync gate below on purpose:
+          # beside the recorder). ABOVE the live_sync branch below on purpose:
           # it needs no two-circle scenario — the family circle's kind-445s,
           # the Welcomes, the KeyPackages and the invite lookups run on both
           # paths — so the poll variant is judged too. Each listen declares the
-          # roles its relay holds: 7789 is the location pool's one entry; 7788
-          # is the account's inbox AND key-package relay, and discovery reads it
-          # as well, because the default-relay override the harness installs is
-          # discovery's fallback — the same overlap production has built in
-          # (its discovery pool contains the default relays). 7790, the gated
-          # inbox relay, heads that same override and holds the same three
-          # roles; the REQs its gate refused are journalled `c2p` and judged as
-          # what Haven sent. 7791, the harness's ungated probe of that same store,
-          # declares its roles too: every route has one, and no client frame
-          # reaches it. Both overlaps are DECLARED, never inferred. Values never reach this log: the binary
+          # roles its relay holds: 7789 is the location pool's one entry; 7792
+          # the discovery override's one entry; 7788 the account's inbox AND
+          # key-package relay — one listen, because one debug override seeds
+          # both lists (haven-core `default_relays` / `default_inbox_relays`
+          # read the same `set_default_relays_for_test`), so C8 cannot tell a
+          # Welcome sent to a key-package-only relay from one sent to an inbox.
+          # 7790, the gated inbox relay, heads that same override and holds the
+          # same two roles; the REQs its gate refused are journalled `c2p` and
+          # judged as what Haven sent. 7791, the harness's ungated probe of that
+          # same store, declares its roles too: every route has one, and no
+          # client frame reaches it. Values never reach this log: the binary
           # prints role names, kinds, rule ids and buckets only.
           rc=0
           bash tooling/e2e/ci/check-wire-planes.sh \
@@ -741,16 +766,12 @@ jobs:
             --sentinel "${WIRE_SENTINEL}" \
             --plane inbox=127.0.0.1:7788 \
             --plane keypackage=127.0.0.1:7788 \
-            --plane discovery=127.0.0.1:7788 \
             --plane inbox=127.0.0.1:7790 \
             --plane keypackage=127.0.0.1:7790 \
-            --plane discovery=127.0.0.1:7790 \
             --plane inbox=127.0.0.1:7791 \
             --plane keypackage=127.0.0.1:7791 \
-            --plane discovery=127.0.0.1:7791 \
             --plane location=127.0.0.1:7789 \
-            --declare-overlap inbox:discovery \
-            --declare-overlap keypackage:discovery \
+            --plane discovery=127.0.0.1:7792 \
             ${excl[@]+"${excl[@]}"} || rc=$?
           verdict "C8 planes" "${rc}"
 
@@ -789,20 +810,22 @@ jobs:
           #   META-FLOORs on the same fact, since 445s are published with no id
           #   declared). The two flags are also mutually exclusive by the
           #   oracle's own argument parsing, so passing both is rc 2.
-          # C5.1 needs an APPLICATION kind-445 (one carrying `expiration`) from
-          # each of TWO distinct groups. On the poll path every publishLocation
-          # in e2e_combined targets the one family circle — the two-circle
-          # scenario lives in the M11 group, whose bodies all self-guard on
-          # `if (!liveSyncEnabled) return;` — so C5.1's precondition cannot be
-          # met and the whole C5 arm would META-FLOOR for a scenario-shape
-          # reason rather than anything on the wire. e2e-ios.yml reached this
-          # same conclusion independently; the two lanes now agree instead of
-          # contradicting each other. Skipping is ANNOUNCED, not silent: a
-          # reader must never have to infer from an absence which invariants a
-          # green run actually exercised.
+          # C5.1's floor needs ONE connection to publish an APPLICATION
+          # kind-445 (one carrying `expiration`) for each of TWO distinct
+          # groups: a device serving two circles at once. The poll path never
+          # does. Its app holds one circle at a time — the family circle, then
+          # each INV scenario's, which starts from a wiped MLS store and
+          # asserts it holds none — and the two-circles-at-once scenarios are
+          # the M11 group's, registered only on a live-sync build
+          # (`_m11ScenarioTestWidgets`). Sequential circles could still meet the
+          # floor on a run whose socket outlives the wipe, which proves nothing
+          # and would make it an intermittent META-FLOOR; so it alone is waived.
+          # Waived BY NAME: the oracle prints the waiver and drops C5.1 from its
+          # banner; C5.1's collision check and C5.2-C5.11 run on both variants.
+          c51=()
           if [[ "${{ inputs.live_sync }}" != "true" ]]; then
-            echo "C5 correlation: SKIPPED on the poll path — C5.1 requires an application kind-445 from two distinct groups, which only the live-sync two-circle scenario produces. Run the live-sync variant for the C5 verdicts."
-          else
+            c51=(--c51-precondition-not-asserted "on the poll path the app holds one circle at a time (each INV scenario starts from a wiped store); the two-circles-at-once scenarios (M11) are live-sync only")
+          fi
           # One `--mls-group-id` per line of the sidecar. Values are NOT echoed
           # (Security Rule 4); the count is, so a reader can see the channel
           # carried something without the log carrying the id.
@@ -870,9 +893,9 @@ jobs:
             --pool "30443=${WIRE_UPSTREAM},${WIRE_GATED_UPSTREAM}" \
             ${excl[@]+"${excl[@]}"} \
             ${mls_args[@]+"${mls_args[@]}"} \
-            ${expect[@]+"${expect[@]}"} || rc=$?
+            ${expect[@]+"${expect[@]}"} \
+            ${c51[@]+"${c51[@]}"} || rc=$?
           verdict "C5 correlation" "${rc}"
-          fi
 
           # C6 — content canaries. The manifest of planted values is announced
           # by the scenario over the proxy's control channel and lands in the
@@ -896,6 +919,17 @@ jobs:
             exit "${first_rc}"
           fi
           echo "All four wire oracles read the journal and found it clean."
+
+      # The in-guest app egress gate's verdict (app-egress-gate.sh): 0 the app
+      # reached only the lane's own endpoints; 1 it sent packets elsewhere
+      # (counts by family and class, never a destination); 3 the check could
+      # not be installed or read — infrastructure, the run proves nothing about
+      # egress. After the wire oracles, which run only on success(): a red
+      # here must never skip them. Every step after it has its own `if:`. A
+      # file read, so no cap.
+      - name: App egress verdict
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash tooling/e2e/ci/app-egress-gate.sh verdict
 
       # The RAW journal is a full traffic transcript and must die with the
       # runner (scripts/ci/check_wire_proxy_test_only.sh forbids uploading a

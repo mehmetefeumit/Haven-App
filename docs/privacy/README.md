@@ -183,8 +183,10 @@ reader has to skip the other phone's claims.
 Since the owner's 2026-11-26 decisions (OD-R1/R2/R3) the location strings carry
 a resume claim that is conditional on each platform, and the conditions are the
 invariants. On iPhone, sharing starts again by itself after
-Haven is closed only under 'Always', after movement, and when iOS relaunches
-Haven — never under 'While Using the App'
+Haven is closed only under 'Always', with the current background disclosure
+accepted, and when iOS starts Haven in the background — after movement, or at
+a background app refresh with no movement at all (owner decision D4,
+2026-11-28) — never under 'While Using the App'
 (`INV-L-IOS-RELAUNCH-RESUMES-ONLY-UNDER-ALWAYS-AND-CURRENT-CONSENT`, which
 replaced the deleted `INV-L-IOS-WAKES-RECEIVE-ONLY` under a stated
 `ratchet_override`). On Android, sharing resumes by itself after a restart or
@@ -224,6 +226,20 @@ and never counts toward the ratchet — otherwise it would be a laundering route
 for exactly what E3 forbids. The consent dialog's three claim-free strings (its
 heading and two button labels) kept that judgement across the move: they are
 `non_claim_arb_keys` entries now, with the same reasons.
+
+## The diagnostic report is data, not copy (owner-directed 2026-11-28)
+
+Settings → Diagnostic report shows a report the user may paste into a public
+issue tracker. Its body is fixed English tokens, deliberately not ARB strings:
+it states state, not claims, so nothing in rule 12 classifies it. What does hold
+it is `INV-K-DIAGNOSTIC-REPORT-CARRIES-NO-IDENTIFIER-AND-IS-NEVER-SENT`, which
+carries the page's one promise (`diagnosticReportPrivacy`) and cites the tests
+that plant an identifier in every input the assembler reads, hold the text to a
+vocabulary written out by hand in
+`haven/test/helpers/diagnostic_report_vocabulary.dart`, pin that Copy puts
+exactly the shown text on the clipboard, and hold the page and assembler to
+imports and calls that cannot send it. A new report field needs a token there
+first, or those tests fail.
 
 ## `non_claim_arb_keys`, and the strings that are correct by omission
 

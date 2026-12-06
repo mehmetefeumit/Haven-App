@@ -217,6 +217,26 @@ class AppLocalizationsTr extends AppLocalizations {
   String get settingsAboutTitle => 'Hakkında';
 
   @override
+  String get diagnosticReportTitle => 'Tanılama raporu';
+
+  @override
+  String get diagnosticReportIntro =>
+      'Bu cihazda paylaşımın, davetlerin ve aktarıcıların nasıl çalıştığını özetleyen, bir hata raporuna ekleyebileceğiniz kısa bir metin. Haven ekibinin okuyabilmesi için raporun kendisi İngilizcedir.';
+
+  @override
+  String get diagnosticReportPrivacy =>
+      'Rapor hiçbir ad, konum, anahtar veya aktarıcı adresi içermez. Haven raporu asla hiçbir yere göndermez; kimin göreceğine yalnızca siz karar verirsiniz.';
+
+  @override
+  String get diagnosticReportBuilding => 'Rapor hazırlanıyor';
+
+  @override
+  String get diagnosticReportCopy => 'Raporu kopyala';
+
+  @override
+  String get diagnosticReportCopied => 'Rapor kopyalandı';
+
+  @override
   String get settingsDebugOverlayTitle => 'Hata Ayıklama Günlüğü Katmanı';
 
   @override
@@ -572,7 +592,7 @@ class AppLocalizationsTr extends AppLocalizations {
 
   @override
   String get locationSettingsIntroIos =>
-      'Konum \"Her Zaman\" olarak ayarlıysa paylaşım, Haven kapatıldıktan sonra da kendiliğinden yeniden başlar; bunun için birkaç yüz metre hareket etmiş olmanız ve iOS\'un izin vermesi gerekir. Telefonunuz yeniden başladıktan sonra bu, ancak telefonunuzun kilidini de açtığınızda gerçekleşir. Bunun ne zaman olacağına iOS karar verir; bu yüzden garanti değildir. \"Uygulamayı Kullanırken\" seçiliyse paylaşım, Haven kapatıldığında durur ve uygulamayı açtığınızda yeniden başlar.';
+      'Konum \"Her Zaman\" olarak ayarlıysa paylaşım, Haven kapatıldıktan sonra hiç hareket etmemiş olsanız bile kendiliğinden yeniden başlayabilir; bunun ne zaman olacağına iOS karar verir, bu yüzden garanti değildir. iOS, siz birkaç yüz metre hareket ettikten sonra ve ayrıca uygulamaları arka planda yenilediğinde Haven\'ı uyandırabilir. Telefonunuz yeniden başladıktan sonra bu, ancak telefonunuzun kilidini de açtığınızda gerçekleşir. \"Uygulamayı Kullanırken\" seçiliyse paylaşım, Haven kapatıldığında durur ve uygulamayı açtığınızda yeniden başlar.';
 
   @override
   String get locationSettingsToggleTitle => 'Arka planda paylaş';
@@ -583,7 +603,7 @@ class AppLocalizationsTr extends AppLocalizations {
 
   @override
   String get locationSettingsIosLimitedNote =>
-      'Paylaşım, mevcut izninizle arka planda çalışmaya devam eder ve bu sırada iOS, ekranın üst kısmında kendi mavi konum çubuğunu gösterir. Haven kapatılırsa, siz yeniden açana kadar paylaşım durur. Haven kapatıldıktan sonra paylaşımın kendiliğinden yeniden başlayabilmesi için Ayarlar\'da Haven için \"Her Zaman\" seçeneğini belirleyin; bunun için birkaç yüz metre hareket etmiş olmanız ve iOS\'un izin vermesi gerekir. \"Her Zaman\" seçiliyken iOS, bu çubuk yerine durum çubuğunda kendi konum ok simgesini gösterebilir.';
+      'Paylaşım, mevcut izninizle arka planda çalışmaya devam eder ve bu sırada iOS, ekranın üst kısmında kendi mavi konum çubuğunu gösterir. Haven kapatılırsa, siz yeniden açana kadar paylaşım durur. Ayarlar\'da Haven için \"Her Zaman\" seçiliyse paylaşım, Haven kapatıldıktan sonra hiç hareket etmemiş olsanız bile kendiliğinden yeniden başlayabilir; bunun ne zaman olacağına iOS karar verir. \"Her Zaman\" seçiliyken iOS, bu çubuk yerine durum çubuğunda kendi konum ok simgesini gösterebilir.';
 
   @override
   String get locationSettingsResumeConsentNote =>
@@ -652,7 +672,7 @@ class AppLocalizationsTr extends AppLocalizations {
 
   @override
   String get locationDisclosureBackgroundIos =>
-      'Bu uygulama, Haven arka plandayken ve siz onu kullanmıyorken bile çevrelerinizle paylaşımı sağlamak için konum verilerini kullanır. Konum \"Her Zaman\" olarak ayarlıysa ve Haven kapatılırsa (siz kapatsanız bile), birkaç yüz metre hareket ettikten sonra ve iOS izin verdiğinde Haven paylaşımı kendiliğinden yeniden başlatır. Telefonunuz yeniden başladıktan sonra bu, ancak telefonunuzun kilidini de açtığınızda gerçekleşir. Bunun ne zaman olacağına iOS karar verir; bu yüzden garanti değildir. \"Uygulamayı Kullanırken\" seçiliyse paylaşım, Haven kapatıldığında durur ve siz uygulamayı yeniden açana kadar durmuş olarak kalır.';
+      'Bu uygulama, Haven arka plandayken ve siz onu kullanmıyorken bile çevrelerinizle paylaşımı sağlamak için konum verilerini kullanır. Konum \"Her Zaman\" olarak ayarlıysa paylaşım, Haven kapatıldıktan sonra, onu siz kapatmış ve hiç hareket etmemiş olsanız bile kendiliğinden yeniden başlayabilir; bunun ne zaman olacağına iOS karar verir, bu yüzden garanti değildir. iOS, siz birkaç yüz metre hareket ettikten sonra ve ayrıca uygulamaları arka planda yenilediğinde Haven\'ı uyandırabilir. Telefonunuz yeniden başladıktan sonra bu, ancak telefonunuzun kilidini de açtığınızda gerçekleşir. \"Uygulamayı Kullanırken\" seçiliyse paylaşım, Haven kapatıldığında durur ve siz uygulamayı yeniden açana kadar durmuş olarak kalır.';
 
   @override
   String get locationDisclosureManage =>
@@ -994,6 +1014,14 @@ class AppLocalizationsTr extends AppLocalizations {
       'Haven bu çevreyi oluşturamaz: çevreler için kullandığı aktarıcıların her biri şu anda ya da daha önce kendi aktarıcı listelerinizde bulunduğu için hiçbiri bu çevreyi taşıyamaz.';
 
   @override
+  String get circleCreateRefusedCircleFull =>
+      'Yeni çevre, seçtiğiniz kişilerin hepsiyle başlatılamıyor. Hiçbir şey gönderilmedi ve hiçbir çevre oluşturulmadı. Daha az kişiyle başlamak işe yarayabilir.';
+
+  @override
+  String get circleCreateRefusedCircleFullOne =>
+      'Yeni çevre bu kişiyle başlatılamıyor. Hiçbir şey gönderilmedi ve hiçbir çevre oluşturulmadı.';
+
+  @override
   String addMemberTitle(String circleName) {
     return '$circleName çevresine ekle';
   }
@@ -1067,6 +1095,14 @@ class AppLocalizationsTr extends AppLocalizations {
   @override
   String get memberCannotReceiveInvitations =>
       'Haven seçtiğiniz herkesi davet edemiyor, çünkü davetlerden en az birinin nereye gönderileceğini bulamadı. Seçtiğiniz kişilerden, uygulamalarının davet alabildiğini kontrol etmelerini isteyin, ardından tekrar deneyin.';
+
+  @override
+  String get addMemberCircleFull =>
+      'Bu çevrede bu kişi için yer yok. Hiçbir şey gönderilmedi ve kimse eklenmedi.';
+
+  @override
+  String get addMemberCircleFullSeveral =>
+      'Seçtiğiniz kişilerin hepsi bu çevreye sığmıyor. Hiçbir şey gönderilmedi ve kimse eklenmedi. Belki daha az kişi sığar.';
 
   @override
   String get missedInvitationsShowWho => 'Kişileri göster';
@@ -1513,6 +1549,10 @@ class AppLocalizationsTr extends AppLocalizations {
       'Bu çevre sona erdi, bu yüzden artık onunla hiçbir şey paylaşılmıyor. Çevreden ayrılmak onu bu telefondan kaldırır.';
 
   @override
+  String get leaveRemovedCircleDialogBody =>
+      'Artık bu çevrede değilsiniz, bu yüzden onunla hiçbir şey paylaşılmıyor. Çevreden ayrılmak onu bu telefondan kaldırır.';
+
+  @override
   String get leaveCircleDialogAdminNote =>
       'Bu çevrenin yöneticisisiniz. Siz ayrılmadan önce Haven, çevrenin çalışmaya devam edebilmesi için başka bir üyeyi yönetici yapmaya çalışır.';
 
@@ -1728,6 +1768,13 @@ class AppLocalizationsTr extends AppLocalizations {
 
   @override
   String get identitySetUpCta => 'Kimlik Oluştur';
+
+  @override
+  String get identityUnreadableTitle => 'Kimlik Henüz Kullanılamıyor';
+
+  @override
+  String get identityUnreadableMessage =>
+      'Haven şu anda bu telefonda kimliğinizi okuyamıyor. Bu, kimliğinizin kaybolduğu anlamına gelmez: Haven denemeye devam eder ve kimliğiniz okunabildiği anda onu burada gösterir.';
 
   @override
   String get identityPublicKeyQrTitle => 'Açık Anahtar QR\'ı';
@@ -2163,6 +2210,13 @@ class AppLocalizationsTr extends AppLocalizations {
       'Bir yönetici bu çevreyi sona erdirdi, bu yüzden artık onunla hiçbir şey paylaşılmıyor. Bu telefondan kaldırmak için çevreden ayrılın.';
 
   @override
+  String get sharingHealthTitleRemoved => 'Artık bu çevrede değilsiniz';
+
+  @override
+  String get sharingHealthBodyRemoved =>
+      'Artık bu çevreyle hiçbir şey paylaşılmıyor. Yeniden davet edilirseniz, daveti kabul ettiğinizde çevre geri gelir. Bu telefondan kaldırmak için çevreden ayrılın.';
+
+  @override
   String get sharingHealthQuarantineRetryHint =>
       'Bu çevreyi yeniden yüklemeyi dener';
 
@@ -2308,6 +2362,10 @@ class AppLocalizationsTr extends AppLocalizations {
   @override
   String get changeNoteWelcomeOwed =>
       'Bu çevre için bir davet henüz gönderilemedi. Haven, davet ettiğiniz andan itibaren en fazla bir gün boyunca, uygulama açıkken bu daveti göndermeye devam eder. Kişi o zamana kadar katılmadıysa onu çıkarıp yeniden ekleyin.';
+
+  @override
+  String get changeNoteCircleFull =>
+      'Bu çevreden gönderilmeyi bekleyen bir davet iptal edildi: bu davetin ekleyeceği kişilerin hepsi çevreye sığmıyor. Hiçbir şey gönderilmedi ve kimse eklenmedi.';
 
   @override
   String get changeNoteUnreadLocation =>

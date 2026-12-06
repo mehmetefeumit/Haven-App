@@ -1234,8 +1234,9 @@ above their measured values. The manifest is now maintained by two commands and
 never by hand: `--lint [--fix]` (the static pin rule, wired at
 `repo-guards.yml:462` and in the pre-commit hook) and `--repin <stack> <lcov>`
 (raises only, never lowers). The measuring toolchains are pinned in
-`scripts/ci/coverage_toolchain.env` (rustc 1.97.1 / Flutter 3.44.8), because a
-coverage percentage's denominator is a compiler property, not a test property.
+`scripts/ci/coverage_toolchain.env` (rustc 1.97.1 / Flutter 3.44.8; Flutter
+3.50.1 since 2026-12-04), because a coverage percentage's denominator is a
+compiler property, not a test property.
 The Flutter aggregate moved out of inline `bc` into the shared
 `scripts/ci/check_lcov_aggregate.sh` (`coverage.yml:247`); the Rust one is still
 inline but shape-validated. One local gate, `scripts/ci/check_coverage.sh`, now
@@ -2644,10 +2645,10 @@ the commit subset while `isNotEmpty` stays satisfied by commits.
 | C5.3 | 445 tag-names ∈ {`h`}, {`h`,`expiration`} — the MDK-bump tripwire |
 | C5.4 | No `g`/`alt` tag on any kind — guards `haven-core/src/nostr/event.rs:203-227`, a live-but-unreachable builder emitting a truncated geohash |
 | C5.5 | 1059 tag-set == {`p`} — the MDK-bump tripwire for invitation delivery. Written against `giftwrap::wrap_welcome`, an orphaned `pub` builder stamping a 30-day expiration whose own unit test therefore asserted the OPPOSITE of the shipped wire; that builder was DELETED 2026-08-12 on the P0-5 reasoning, and the expiration-free property is now also asserted host-side against the engine's real wrap (`mls_e2e_security_tests::rm_welcome_gift_wrap_privacy_sweep`) |
-| C5.6 | Publish-target containment; no event ever reaches an unconfigured default relay. **Cannot fail on the proxied lanes:** every route forwards to one upstream and every `--pool` names it, so the endpoint it keys on is in every pool by construction. Kept fixture-proven for a multi-upstream lane; plane containment on the core lanes is C8's |
+| C5.6 | Publish-target containment, keyed on the UPSTREAM (`relay_url`). On the core lanes there are two upstreams, the plain store (7777) and the gated one (7778): the kind-445 pool names only 7777, so a 445 reaching the gated inbox relay fails C5.6 there; every other kind's pool names both, so for those kinds it cannot fail on these lanes. Containment per relay plane (which listen a frame reached) is C8's, which keys on `listen` and is where the core lanes prove it |
 | C6 | Canaries: circle display name (high value), petname, coordinates. **Drop locale and timezone** — no wire field can carry a timezone, and locale already has a stronger static gate |
 | C8 | **Relay-plane placement**, keyed on `listen`: every client→relay EVENT, REQ filter and NEG-OPEN lands only on a proxy listen whose declared role (inbox, key-package, discovery, profile, location) admits it, a circle's traffic only on its declared routing (`HAVEN_WIRE_ROUTING` declarations, `docs/WIRE_JOURNAL.md`), every role witnessed. Runs on the poll AND live-sync variants (outside C5's gate). Judges ROLE PLACEMENT with no sender (union rules); the per-identity bindings are the Rust layers' |
-| C7 | Egress guard: currently rejects only TCP 80/443 and records nothing. Move to logging-only first (`-j LOG`, publish observed destinations), assert once nightlies show it stable. **Skip the iOS half** — that lane is `macos-latest` (no iptables) and hermeticity is already enforced in-process |
+| C7 | Egress guard. *As found*, it rejected only TCP 80/443 and recorded nothing. Plan: log first (`-j LOG`, publish observed destinations), assert once nightlies show it stable — the logging is done; the host-side assertion stays blocked on attribution, and the assertion is made in the guest on the app's own UID instead, on e2e-android only (see C7's status row below). **Skip the iOS half** — that lane is a macOS runner (`xcode-27`, no iptables), and the in-process hermeticity covers the relay and profile planes only (`setup-network-guard.sh`, "SCOPE") |
 
 **Scope honestly:** a wire transcript is a *send-side* instrument. It says
 nothing about a hostile relay withholding, reordering, or forging inbound events
@@ -2663,10 +2664,10 @@ allow-list, linted by both consumers.
 |---|---|---|
 | C1 | `tooling/e2e/local-relay/src/{proxy,frame,journal,summarize,loopback}.rs`, `bin/wire_proxy.rs` — listens on 7788, forwards to 7777; a non-loopback listen is refused at the bind with no override | `cargo test` in that crate — the suite count is NOT carried here: it read "120" and the tree holds 119 `#[test]`/`#[tokio::test]` functions, 87 of them in the six files this row names and the rest in `config.rs` and `tests/wire_proxy_*.rs`, which is exactly how a prose count of a suite goes stale. The two oracles below carry counts because theirs are PINNED by `MIN_CASES` |
 | C2–C4 | `tooling/e2e/ci/check-wire-journal.sh` | **156 fixtures** (152 before the pager's `until` and the slot retraction's `k` were admitted; 128 before the MDK v0.10.4 migration added C-NEG's NIP-77 cases and others), `MIN_CASES` pinned exactly |
-| C5.1–C5.9 | `tooling/e2e/ci/check-wire-correlation.sh` | **217 fixtures**, `MIN_CASES=217` (pinned exactly; 157 before the MDK v0.10.4 migration) |
+| C5.1–C5.11 | `tooling/e2e/ci/check-wire-correlation.sh`; on all four core-flow lanes since 2026-11-28 — the poll variants pass `--c51-precondition-not-asserted` (the app holds one circle at a time on that path — each INV scenario starts from a wiped store — and the two-circles-at-once M11 group is live-sync only; a sequential pair on one surviving socket could meet the floor on some runs, so asserting it would be intermittent), which waives only C5.1's two-circle floor, prints the waiver and drops C5.1 from the banner, while C5.1's collision check and C5.2–C5.11 run in full. C6 runs on Android and iOS, both variants, from the proxy's canary sidecar | **224 fixtures**, `MIN_CASES=224` (pinned exactly; 157 before the MDK v0.10.4 migration) |
 | C6 | `haven/integration_test/e2e/_lib/wire_canaries.dart`, CLI `tooling/e2e/ci/check-wire-canaries.dart` | 85 Dart tests (`haven/test/e2e/wire_canaries_test.dart`, counted 2026-09-09); the live-term total is a PER-RUN property printed in that run's own canary manifest, so no fixed figure for it belongs here |
-| C7 | `tooling/e2e/ci/setup-network-guard.sh` + `egress-allowlist.txt`, **observe mode** | wired on e2e-android, e2e-profile, e2e-location-provider-toggle |
-| C8 | judge `tooling/e2e/local-relay/src/planes/` (binary `haven-wire-planes`, built by `start-wire-proxy.sh`), lane wrapper `tooling/e2e/ci/check-wire-planes.sh`; inside the oracle step of e2e-android and e2e-ios, before the `live_sync` gate | judge: `cargo test` in that crate (`tests/wire_planes.rs`, `CLI_CASES` pinned); wrapper: `--self-test`, `SELF_TEST_CASES` pinned exactly. The unproxied multi-relay lanes read the same matrix from relay STORES (`integration_test/e2e/_lib/plane_store_check.dart`) |
+| C7 | `tooling/e2e/ci/setup-network-guard.sh` + `egress-allowlist.txt`. **Observe only**, on every lane that installs it (e2e-android both variants, e2e-profile, e2e-location-provider-toggle, the Android launch gate): TCP 80/443 REJECTed for every UID as before C7, everything else LOGged and permitted, each external flow labelled by class and socket UID, and the report ends with every runner-UID class on no line of the list ("observed, not failing: …"), so the nightlies keep building the evidence base; it fails only when it cannot see (rc 3). **In-guest gate on e2e-android (2026-12), not yet run in CI:** `tooling/e2e/ci/app-egress-gate.sh` arms inside the drive step after the host guard — `adb root`, then guest `iptables`/`ip6tables` counting rules keyed on `--uid-owner` over every app UID (10000–19999) that no package held at arm time, so the app's own UID across flutter drive's reinstalls; a chain of its own jumped to from OUTPUT's head, netd's chains untouched — allowing only `-o lo` and TCP to 10.0.2.2 on the ports of the lane's own `HAVEN_E2E_*` endpoints (no second list). `collect` reads both families' counters once after the drive and removes the rules (ten guest iptables processes at arm, ten at collect); the step "App egress verdict", placed after the wire oracles so a red one skips no later proof (its self-test pins the order), is 0 clean, 1 the app sent packets elsewhere (counts by family and port class, never a destination: Rule 15), 3 the gate could not install, read, balance or attribute its counters (adb root refused, no owner match, a moved jump, a package other than the app on a judged UID, no allowed packet seen at all). Count-only, never REJECT: a refusal changes the product's timing and retries; the host guard keeps its TCP 80/443 REJECT. Not seen: lookups netd makes for the app (the connection that follows a successful one is), UIDs the app delegates to, and a send with no route. Self-test in repo-guards' `harness` job (stubbed adb, every verdict and breakage, the lane's wiring); its first CI run tests the platform assumptions listed in the script's header. **Every other lane is still observe-only.** An enforce mode for e2e-android's poll variant was built and dropped before merging (2026-12): FRAGILE, because the list from ten nightlies (runs 165-174) lacked a class seen in 4 of 17 later runs — the guest's NTP to time.google.com, UDP 123 to 216.239.35.0/28 (runs 46201065355, 46801079459, 46201288814, 46152882063; now a recorded class) — and any image update can add another; and BLIND, because TCP 80/443 and UDP 443 to any address had to be background classes, so the app dialling a production relay over wss/443 was refused at the host and stayed green. From the host the app's sockets are the emulator's (one UID), which is why the in-guest gate above exists (the E2E build passes no Stadia key, so the app requests no map tile: `map_page.dart:767`, `tile_prefetch_service.dart:106`). `install` refuses `HAVEN_EGRESS_MODE` other than `observe`. iOS uninstrumented (no iptables; a `pf` + `pflog0` counterpart is possible but not small) | `--self-test` (repo-guards): the parser's refusals, UID attribution, the closing summary of unlisted classes, the refusal of `HAVEN_EGRESS_MODE=enforce`; `app-egress-gate.sh --self-test` (repo-guards `harness`): the verbatim rule set, a v4 and a v6 violation, every rc-3 breakage, a reinstall under a new UID, the endpoint refusals, the iptables process count, the lane's wiring and step order |
+| C8 | judge `tooling/e2e/local-relay/src/planes/` (binary `haven-wire-planes`, built by `start-wire-proxy.sh`), lane wrapper `tooling/e2e/ci/check-wire-planes.sh`; inside the oracle step of e2e-android and e2e-ios, before the `live_sync` gate. Discovery has its own listen there (7792, the `HAVEN_E2E_DISCOVERY_RELAY` override) since 2026-11-28; inbox and key-package still share 7788 (one debug override, `set_default_relays_for_test`, seeds both lists — splitting them needs a separate inbox-seed override in haven-core) and every circle shares 7789 (a one-relay location pool; separating circles needs the scenario to create them on named, different relays) | judge: `cargo test` in that crate (`tests/wire_planes.rs`, `CLI_CASES` pinned); wrapper: `--self-test`, `SELF_TEST_CASES` pinned exactly. The unproxied multi-relay lanes read the same matrix from relay STORES (`integration_test/e2e/_lib/plane_store_check.dart`) |
 | — | `scripts/ci/check_wire_proxy_test_only.sh` — the proxy may never be reachable from app code (NEGATIVE half) | green |
 | — | `scripts/ci/check_wire_oracle_lane_reachable.sh` — the oracles must be REACHED by a lane (POSITIVE half); link 6 holds C8's `--plane` table to the proxy's routing table and above the `live_sync` gate | **53 fixtures**, `SELF_TEST_CASES=53` pinned by equality (52 before the oversized-harness fixture; 45 before C8; 39 when added 2026-09-09; until then this figure lived only in this cell, so a deleted fixture would still have printed `self-test: OK`) |
 
@@ -2717,6 +2718,11 @@ ephemeral-key and group-id checks would therefore have left Security Rules 2 and
 de-duplication. They stay, with the gate written into the function's doc comment
 so the next reader has the exact, checkable condition rather than a judgement
 call.
+
+*2026-11-28:* the poll lanes now run C5 too, with only C5.1's two-circle floor
+waived by name, so C5.7/C5.8/C5.9 are asserted on all four core-flow lanes. The
+in-drive checks stay until a green run of each poll lane shows those three
+firing on real traffic — the same exit condition, now reachable.
 
 What DID come out is the forbidden-KIND half, and not by trusting C3 either. The
 kind-443/10051 REQ was a strictly weaker duplicate of a check already in the same
@@ -2946,9 +2952,9 @@ seven proving the new `required` actually fails when the kind is absent —
 mutation-tested in both directions, including that promoting either tag would
 false-red a zero-tag unpublish.
 
- C5.6 remains structurally vacuous
-in a single-endpoint lane — honest to keep, but the lane must not be read as
-proving containment.
+ C5.6 is vacuous for every kind whose pool names every upstream of the lane
+(on the core lanes, all but kind 445) — the lane must not be read as proving
+that containment; C8 proves it per listen.
 
 ### First real traffic, 2026-08-11 — C5.1 was measuring the harness, not the app
 
@@ -3178,7 +3184,11 @@ Two tiers. **The AI can only fail a build, never pass one.**
   `check_ios_privacy_blur.sh` (wired enforcing in `repo-guards.yml`, 50 pinned
   fixtures) pins an 8-link union — hook, real blur material, geometry, z-order,
   unconditional add, removal *and* re-nil, absence of a scene manifest, and the
-  promise still being made in all 13 locales. The retention constant is now tied
+  promise still being made in all 13 locales. *(Superseded 2026-11-28 by the
+  UIScene migration: the blur is installed at scene connect and on
+  `SceneDelegate.sceneWillResignActive`, removed on `sceneDidBecomeActive`, and the guard's link 7 now REQUIRES the scene manifest
+  naming `SceneDelegate`, link 8 refuses a blur or UI-lifecycle override left on
+  `AppDelegate`; see its header for the current links and fixture count.)* The retention constant is now tied
   to the string in `privacy_copy_ties.rs` and pinned to ±1 s in BOTH directions,
   with the derivation read live from the Dart constants rather than mirrored —
   so moving `kTtlNetworkBufferSeconds` alone also reddens. The stale

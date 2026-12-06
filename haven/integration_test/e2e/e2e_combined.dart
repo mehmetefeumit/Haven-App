@@ -168,6 +168,7 @@ import 'package:haven/src/providers/invitation_poll_status_provider.dart'
     show
         InvitationPollOutcome,
         InvitationPollPhase,
+        InvitationPollStatus,
         invitationPollStatusProvider;
 import 'package:haven/src/providers/invitation_provider.dart'
     show pendingInvitationsProvider;
@@ -182,22 +183,37 @@ import 'package:haven/src/providers/onboarding_provider.dart';
 import 'package:haven/src/providers/relay_preferences_provider.dart'
     show inboxRelaysProvider;
 import 'package:haven/src/providers/service_providers.dart';
+import 'package:haven/src/providers/sharing_health_provider.dart'
+    show
+        SharingHealthShown,
+        SharingPausedReason,
+        sharingHealthProvider,
+        sharingHealthShownProvider;
 import 'package:haven/src/rust/api.dart'
     show
         CircleFfi,
         CircleWithMembersFfi,
         InvitationFfi,
         MemberKeyPackageFfi,
+        PublishStatusFfi,
         RelayManagerFfi;
 import 'package:haven/src/services/circle_service.dart'
     show ChangeDelivery, Circle;
 import 'package:haven/src/services/live_sync_resubscriber.dart'
     show LiveSyncResubscriber;
-import 'package:haven/src/services/location_sharing_service.dart' show MemberLocation;
+import 'package:haven/src/services/location_sharing_service.dart'
+    show
+        LocationPublishDeferred,
+        LocationPublishInFlight,
+        LocationPublishOutcome,
+        LocationPublishSent,
+        MemberLocation;
 import 'package:haven/src/services/nostr_circle_service.dart' show NostrCircleService;
 import 'package:haven/src/test_keys.dart';
 import 'package:haven/src/utils/log_alias.dart'
     show LogAliasClass, logAliasHandle, magnitudeBucket;
+import 'package:haven/src/widgets/map/sharing_health_banner.dart'
+    show SharingHealthRemedy, resolveSharingHealthCopy;
 import 'package:integration_test/integration_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -424,12 +440,13 @@ Future<void> _boundedTeardown(
 
 void main() {
   IntegrationTestWidgetsFlutterBinding.ensureInitialized();
-  // Eleven tests share this process and the binding forgets the lifecycle
+  // Every test shares this process and the binding forgets the lifecycle
   // after each one: without this only the first could ever claim the
-  // foreground for its live-sync session, and the eight M11 scenarios would
+  // foreground for its live-sync session, and the INV and M11 scenarios would
   // exercise the legacy receive path instead of the one a foregrounded app
   // runs. See `_lib/app_lifecycle.dart`.
   resumeAppBeforeEachTest();
+  setUpAll(awaitPlatformResumed);
 
   // `late` keeps the test body ergonomic; the `_didInit*` sentinels
   // make `tearDownAll` safe against a partial `setUpAll` failure —
@@ -1718,9 +1735,11 @@ void main() {
   // ===========================================================================
   // INV — the app as INVITEE, through its own UI, on both receive paths.
   //
-  // Every other invitation in this file is received by a SyntheticUser; this
-  // one is received by the pumped app, from a store with no circle at all,
-  // through the trigger the shipped build uses: flag-on the live engine's
+  // Every other invitation in this file is received by a SyntheticUser; these
+  // are received by the pumped app — which joins (INV-ui), declines
+  // (INV-decline), or joins and is then removed by its admin (INV-removed) —
+  // from a store with no circle at all, through the trigger the shipped build
+  // uses: flag-on the live engine's
   // inbox stream, started only after the Welcome is already stored (S1: a
   // Welcome the engine finds at its start reaches the app); flag-off the
   // Invitations page's own read on open. The inviter finds the app with the
@@ -1767,189 +1786,470 @@ void main() {
           );
           if (liveSyncEnabled) await _m11StopEngine(container, generation);
 
-          await waitForKeyPackage(
-            relay: invRelay,
-            authorPubkeyHex: _alicePubkeyHex(),
-          );
-          await waitForInboxRelayList(
-            relay: invRelay,
-            authorPubkeyHex: _alicePubkeyHex(),
-          );
-          final relayManager = await RelayManagerFfi.newInstance();
-          final DeliveredCircle creation;
-          final Set<String> sent;
-          try {
-            final aliceKp = (await relayManager.fetchMemberKeypackage(
-              pubkey: _alicePubkeyHex(),
-              circle: bob.user.circleManager,
-            )).member;
-            if (aliceKp == null) {
-              throw StateError(
-                '[INV] the product lookup found no KeyPackage for the app.',
-              );
-            }
-            final held = await _giftWrapIdSnapshot(
-              invRelay,
-              _alicePubkeyHex(),
-            );
-            final bobSecret = await bob.user.getSecretBytes();
-            try {
-              creation = await createCircleDelivered(
-                manager: bob.user.circleManager,
-                relayManager: relayManager,
-                identitySecretBytes: bobSecret,
-                members: <MemberKeyPackageFfi>[aliceKp],
-                name: 'INV Circle',
-                circleType: 'location_sharing',
-                relays: const <String>[locationRelayUrl],
-                scenario: 'INV',
-              );
-            } finally {
-              bobSecret.fillRange(0, bobSecret.length, 0);
-            }
-            sent = (await _giftWrapIdSnapshot(
-              invRelay,
-              _alicePubkeyHex(),
-            )).difference(held);
-          } finally {
-            await relayManager.shutdown();
-          }
-          if (sent.length != 1) {
-            throw StateError(
-              '[INV] the create left no single new Welcome on the readable '
-              'inbox relay.',
-            );
-          }
-          await _announceMlsGroupId(
-            relay: invRelay,
-            mlsGroupId: creation.circle.mlsGroupId,
-            nostrGroupId: creation.circle.nostrGroupId,
-            routing: creation.circle.relays,
-            label: 'INV circle (Bob-created)',
-          );
-
-          if (liveSyncEnabled) {
-            // The engine starts with the Welcome already stored, and must
-            // hand it to the app before the page reads anything.
-            await _m11ForceResubscribe(container);
-            await _m11PumpUntilInvitation(
-              tester,
-              container,
-              generation,
-              invitationKey: hexToBytes(sent.single).toList(),
-            );
-          }
-
-          await pumpUntilFound(
-            tester,
-            find.byKey(WidgetKeys.invitationsFloatingButton),
-            description: 'the invitations button on the map',
-            shouldAbort: () => _m11Superseded(generation),
-          );
-          await tester.tap(find.byKey(WidgetKeys.invitationsFloatingButton));
-          final accept = find.byWidgetPredicate(
-            (w) =>
-                w is FilledButton &&
-                w.key is ValueKey<String> &&
-                (w.key! as ValueKey<String>).value.startsWith(
-                  'invitation_accept_${bob.pubkeyHex}_',
-                ),
-          );
-          await pumpUntilFound(
-            tester,
-            accept,
-            description: "the inviter's invitation card",
-            shouldAbort: () => _m11Superseded(generation),
-          );
           final open = container;
-          await pumpUntilCondition(
+          final invite = await _invInviteAndOpen(
             tester,
-            () =>
-                open.read(invitationPollStatusProvider).phase ==
-                InvitationPollPhase.settled,
-            description: 'the Invitations refresh ring to settle',
-            shouldAbort: () => _m11Superseded(generation),
+            open,
+            generation,
+            relay: invRelay,
+            bob: bob,
+            name: 'INV ui Circle',
+            scenario: 'INV',
           );
-          final read = open.read(invitationPollStatusProvider);
-          expect(
-            (read.served, read.refused),
-            (2, 0),
-            reason:
-                '[INV] the gated relay heads the inbox list: the page must '
-                'answer its challenge and be served by it and the plain one.',
+          await _invAcceptViaUi(
+            tester,
+            open,
+            generation,
+            bob: bob,
+            creation: invite.creation,
+            scenario: 'INV',
           );
-          expect(
-            read.outcome,
-            liveSyncEnabled
-                ? InvitationPollOutcome.upToDate
-                : anyOf(
-                    InvitationPollOutcome.newInvites,
-                    InvitationPollOutcome.upToDate,
-                  ),
-            reason: liveSyncEnabled
-                ? '[INV] the engine took the Welcome in before the page '
-                      'opened, so the page read finds nothing new.'
-                : "[INV] MapShell's background invitation poller, armed at "
-                      'mount, may take the Welcome before the page reads it; '
-                      'either way the card above is the invitation, so the '
-                      'read is new or up to date, never a failure.',
-          );
-          expect(
-            find.byKey(WidgetKeys.invitationsInboxNotice),
-            findsNothing,
-            reason: '[INV] an inbox read every relay served needs no notice.',
-          );
+        } finally {
+          await _m11StopEngine(container, generation);
+          await _m11WipeAliceMlsState(container, generation);
+          await _m11TeardownWidgetTree(tester, generation);
+          await _m11Bounded('bob dispose (teardown)', bob.dispose);
+        }
+      },
+    );
 
-          final l10n = AppLocalizations.of(tester.element(accept));
-          await tester.tap(accept);
-          // The card's snack is the handler's last act. The roster below can
-          // read the joined group while the handler is still in flight, and a
-          // teardown under it disposes the container it still writes to.
-          final outcome = find.byWidgetPredicate(
-            (w) =>
-                w is Text &&
-                (w.data == l10n.invitationAcceptedSnack ||
-                    w.data == l10n.invitationAcceptError),
+    // Decline drops the held Welcome without taking it in, and marks its gift
+    // wrap resolved so a re-read never brings it back
+    // (`CircleManager::decline_invitation`): nothing goes on the wire, the
+    // KeyPackage it was made for is not spent, and the inviter's circle — in
+    // which the app is a member from the create, as FE-2 shows — is not
+    // touched.
+    _scenarioTestWidgets(
+      'INV-decline — the app declines an invitation on its Invitations page; '
+      'a re-read does not bring it back and nothing is joined or sent',
+      (tester, generation) async {
+        final bob = await SyntheticUser.bob(invRelay, seedOffset: 21);
+        ProviderContainer? container;
+        try {
+          container = await _m11PumpAliceLiveEngine(tester, generation);
+          await _m11StopEngine(container, generation);
+          await _m11WipeAliceMlsState(container, generation);
+          await _m11TeardownWidgetTree(tester, generation);
+          container = await _m11PumpAliceLiveEngine(tester, generation);
+          expect(
+            await container.read(circlesProvider.future),
+            isEmpty,
+            reason: '[INV-decline] the invitee must start with no circle.',
           );
+          if (liveSyncEnabled) await _m11StopEngine(container, generation);
+
+          final open = container;
+          final invite = await _invInviteAndOpen(
+            tester,
+            open,
+            generation,
+            relay: invRelay,
+            bob: bob,
+            name: 'INV decline Circle',
+            scenario: 'INV-decline',
+          );
+          final circle = invite.creation.circle;
+          final groupTraffic = <String, dynamic>{
+            'kinds': const <int>[445],
+            '#h': <String>[_hexLower(circle.nostrGroupId)],
+            'limit': 64,
+          };
+          final keyPackage = <String, dynamic>{
+            'kinds': const <int>[30443],
+            'authors': <String>[_alicePubkeyHex()],
+            'limit': 64,
+          };
+          final trafficBefore = await invRelay.storedIds(filter: groupTraffic);
+          final keyPackageBefore = await invRelay.storedIds(filter: keyPackage);
+          final bobEpochBefore = await bob.currentEpoch(circle.mlsGroupId);
+          final bobRosterBefore = await _rosterOf(bob, circle.mlsGroupId);
+
+          final decline = _invCardButton(bob, 'decline');
+          final l10n = AppLocalizations.of(tester.element(decline));
+          await tester.tap(decline);
           await pumpUntilFound(
             tester,
-            outcome,
-            description: 'the accept to end in its snack',
+            find.byWidgetPredicate(
+              (w) =>
+                  w is Text &&
+                  (w.data == l10n.invitationDeclinedSnack ||
+                      w.data == l10n.invitationDeclineError),
+            ),
+            description: 'the decline to end in its snack',
             shouldAbort: () => _m11Superseded(generation),
           );
-          // One snack is built in every root Scaffold of the messenger (the
-          // map's under this page too), and how many are onstage is the
-          // route stack's, not the handler's: iOS showed two.
           expect(
-            find.text(l10n.invitationAcceptedSnack),
+            find.text(l10n.invitationDeclinedSnack),
             findsWidgets,
-            reason: '[INV] the user must be told the invitation was accepted.',
+            reason: '[INV-decline] the user must be told it was declined.',
           );
           expect(
-            find.text(l10n.invitationAcceptError),
+            find.text(l10n.invitationDeclineError),
             findsNothing,
-            reason: '[INV] an accepted invitation must not report a failure.',
+            reason: '[INV-decline] a decline must not report a failure.',
           );
-          final members = <String>{
-            _alicePubkeyHex().toLowerCase(),
-            bob.pubkeyHex.toLowerCase(),
+          await pumpUntilGone(
+            tester,
+            decline,
+            description: 'the declined invitation card to leave the page',
+            shouldAbort: () => _m11Superseded(generation),
+          );
+
+          // The user's own re-read: every inbox relay still serves the
+          // Welcome, so only the resolved mark keeps it from coming back. The
+          // listener sees the read start, so its settle is this read's and not
+          // the page's earlier one.
+          InvitationPollStatus? reread;
+          var started = false;
+          final watch = open.listen<InvitationPollStatus>(
+            invitationPollStatusProvider,
+            (_, next) {
+              if (next.phase == InvitationPollPhase.checking) {
+                started = true;
+              } else if (started &&
+                  next.phase == InvitationPollPhase.settled) {
+                reread ??= next;
+              }
+            },
+          );
+          try {
+            await tester.tap(find.byKey(WidgetKeys.invitationsRefresh));
+            await pumpUntilCondition(
+              tester,
+              () => reread != null,
+              description: 'the re-read after the decline to settle',
+              shouldAbort: () => _m11Superseded(generation),
+            );
+          } finally {
+            watch.close();
+          }
+          final settled = reread!;
+          expect(
+            (settled.served, settled.refused, settled.outcome),
+            (2, 0, InvitationPollOutcome.upToDate),
+            reason:
+                '[INV-decline] both inbox relays served the re-read, the '
+                'declined Welcome among what they sent, and it must not '
+                'come back as a new invitation.',
+          );
+          expect(
+            _invCardButton(bob, 'accept'),
+            findsNothing,
+            reason: '[INV-decline] the declined invitation must stay gone.',
+          );
+          final pending = await open.read(pendingInvitationsProvider.future);
+          expect(
+            pending.any(
+              (i) => listEquals(i.mlsGroupId, hexToBytes(invite.wrapId)),
+            ),
+            isFalse,
+            reason: '[INV-decline] no pending invitation may remain for it.',
+          );
+          expect(
+            await open.read(circleServiceProvider).getVisibleCircles(),
+            isEmpty,
+            reason: '[INV-decline] declining must join no circle.',
+          );
+
+          expect(
+            setEquals(
+              await invRelay.storedIds(filter: groupTraffic),
+              trafficBefore,
+            ),
+            isTrue,
+            reason:
+                '[INV-decline] the app put nothing into the circle it '
+                'declined: no join, no update, no location.',
+          );
+          expect(
+            setEquals(
+              await invRelay.storedIds(filter: keyPackage),
+              keyPackageBefore,
+            ),
+            isTrue,
+            reason:
+                '[INV-decline] a declined Welcome is never taken in, so the '
+                'KeyPackage it was made for is neither spent nor replaced.',
+          );
+          expect(
+            await bob.currentEpoch(circle.mlsGroupId) == bobEpochBefore,
+            isTrue,
+            reason: "[INV-decline] the inviter's circle must not move.",
+          );
+          expect(
+            setEquals(await _rosterOf(bob, circle.mlsGroupId), bobRosterBefore),
+            isTrue,
+            reason: "[INV-decline] the inviter's roster must not change.",
+          );
+        } finally {
+          await _m11StopEngine(container, generation);
+          await _m11WipeAliceMlsState(container, generation);
+          await _m11TeardownWidgetTree(tester, generation);
+          await _m11Bounded('bob dispose (teardown)', bob.dispose);
+        }
+      },
+    );
+
+    // The core's promises once an admin removes this device: MDK's own rule
+    // is that a removed copy never publishes (`location_may_be_sent`,
+    // haven-core `nostr/mls/manager.rs`), and nothing the circle seals after
+    // the removal can be opened by it (`removed_member_cannot_decrypt_post_`
+    // `removal_location`, `tests/circle_integration_test.rs`). What the user
+    // is told is the core's read of the circle (`circle_recovery`, Removed),
+    // as the sharing card in Circle details words it.
+    _scenarioTestWidgets(
+      'INV-removed — the app, removed from a circle by its admin, sends '
+      'nothing more into it, its map takes nothing new from it, and it '
+      'says the app is out of the circle',
+      (tester, generation) async {
+        final bob = await SyntheticUser.bob(invRelay, seedOffset: 22);
+        ProviderContainer? container;
+        try {
+          container = await _m11PumpAliceLiveEngine(tester, generation);
+          await _m11StopEngine(container, generation);
+          await _m11WipeAliceMlsState(container, generation);
+          await _m11TeardownWidgetTree(tester, generation);
+          container = await _m11PumpAliceLiveEngine(tester, generation);
+          expect(
+            await container.read(circlesProvider.future),
+            isEmpty,
+            reason: '[INV-removed] the invitee must start with no circle.',
+          );
+          if (liveSyncEnabled) await _m11StopEngine(container, generation);
+
+          final open = container;
+          final invite = await _invInviteAndOpen(
+            tester,
+            open,
+            generation,
+            relay: invRelay,
+            bob: bob,
+            name: 'INV removed Circle',
+            scenario: 'INV-removed',
+          );
+          await _invAcceptViaUi(
+            tester,
+            open,
+            generation,
+            bob: bob,
+            creation: invite.creation,
+            scenario: 'INV-removed',
+          );
+          final circle = invite.creation.circle;
+          final bobCircle = await bob.getCircle(circle.mlsGroupId);
+          if (bobCircle == null) {
+            throw StateError('[INV-removed] Bob no longer holds his circle.');
+          }
+          final groupTraffic = <String, dynamic>{
+            'kinds': const <int>[445],
+            '#h': <String>[_hexLower(circle.nostrGroupId)],
+            'limit': 64,
           };
-          final mlsGroupId = creation.circle.mlsGroupId.toList();
-          await _pollUntil<Set<String>>(
+          final locations = open.read(locationSharingServiceProvider);
+          Future<LocationPublishOutcome> appSends() =>
+              locations.publishLocation(
+                mlsGroupId: circle.mlsGroupId,
+                nostrGroupId: circle.nostrGroupId,
+                latitude: aliceFakeLatitude,
+                longitude: aliceFakeLongitude,
+              );
+
+          // Controls while a member, so the two absences below are not
+          // vacuous: the burst's own send reaches the relay (a send the core
+          // holds for a moment is asked again), and Bob's location reaches
+          // the map.
+          await settleLiveSession(tester, open);
+          final beforeControl = await invRelay.storedIds(filter: groupTraffic);
+          await _pollUntil<bool>(
             probe: () async {
               if (_m11Superseded(generation)) {
                 throw const _M11ScenarioSuperseded();
               }
               await tester.pump(const Duration(milliseconds: 200));
-              try {
-                return await _m11AliceRoster(open, mlsGroupId);
-              } on Object {
-                return const <String>{};
-              }
+              return switch (await appSends()) {
+                LocationPublishSent(acked: final acked) => acked,
+                LocationPublishDeferred() || LocationPublishInFlight() => false,
+              };
             },
-            satisfied: (roster) => setEquals(roster, members),
-            describe: '[INV] the app joined the circle it accepted',
+            satisfied: (acked) => acked,
+            describe: '[INV-removed] a member app sends into its circle',
             budget: kUiAppearsTimeout,
+          );
+          expect(
+            (await invRelay.storedIds(filter: groupTraffic))
+                .difference(beforeControl)
+                .isNotEmpty,
+            isTrue,
+            reason: "[INV-removed] the member app's send must reach the relay.",
+          );
+          await bob.publishLocation(
+            circle: bobCircle,
+            latitude: bobFakeLatitude,
+            longitude: bobFakeLongitude,
+            relay: invRelay,
+          );
+          await _m11AwaitLiveLocation(
+            tester,
+            open,
+            generation,
+            senderPubkeyHex: bob.pubkeyHex,
+            expectedLatitude: bobFakeLatitude,
+            expectedLongitude: bobFakeLongitude,
+            timeout: kUiAppearsTimeout,
+            beforeEachCheck: _pollBuildFetcher(open),
+          );
+
+          // Bob takes in what the app sent first, so the removal is made
+          // from the epoch the app is at.
+          await bob.drainPendingCommits(relay: invRelay, circle: bobCircle);
+          final epochBefore = await bob.currentEpoch(circle.mlsGroupId);
+          final removal = await bob.removeMembers(
+            circle: bobCircle,
+            memberPubkeyHexes: <String>[_alicePubkeyHex()],
+          );
+          expect(
+            removal.status,
+            PublishStatusFfi.confirmed,
+            reason:
+                '[INV-removed] the removal must be acknowledged by a relay '
+                'and applied (${removal.status.name}).',
+          );
+          expect(
+            await bob.currentEpoch(circle.mlsGroupId) == epochBefore + 1,
+            isTrue,
+            reason: '[INV-removed] the removal is one commit.',
+          );
+          expect(
+            setEquals(
+              await _rosterOf(bob, circle.mlsGroupId),
+              <String>{bob.pubkeyHex.toLowerCase()},
+            ),
+            isTrue,
+            reason: "[INV-removed] the app must be off the admin's roster.",
+          );
+          // The live engine takes the commit in as it lands; the poll build
+          // in a location fetch begun after it.
+          await _m11PumpUntilRosterDrops(
+            tester,
+            open,
+            generation,
+            mlsGroupId: circle.mlsGroupId.toList(),
+            gonePubkeyHex: _alicePubkeyHex(),
+            beforeEachCheck: _pollBuildFetcher(open),
+          );
+
+          final beforeRemoved = await invRelay.storedIds(filter: groupTraffic);
+          LocationPublishOutcome? afterRemoval;
+          try {
+            afterRemoval = await appSends();
+          } on Object catch (e) {
+            debugPrint('[INV-removed] the send was refused: ${e.runtimeType}');
+          }
+          expect(
+            afterRemoval,
+            isNot(isA<LocationPublishSent>()),
+            reason:
+                '[INV-removed] a removed copy never publishes: the send must '
+                'be held or refused, never made.',
+          );
+          final newest = await bob.publishLocation(
+            circle: bobCircle,
+            latitude: carolFakeLatitude,
+            longitude: carolFakeLongitude,
+            relay: invRelay,
+          );
+          // The poll build fetches on an invalidation, and a fetch begun now
+          // reads the relay as it stands, the location above included. The
+          // live plane hands no completion for an event it cannot open, so
+          // there the read below holds only by the core's proof above.
+          if (!liveSyncEnabled) {
+            open.invalidate(memberLocationsProvider);
+            await pumpUntilCondition(
+              tester,
+              () {
+                final read = open.read(memberLocationsProvider);
+                return read.hasValue && !read.isLoading;
+              },
+              description: 'a location fetch begun after the removal',
+              shouldAbort: () => _m11Superseded(generation),
+            );
+          }
+          final bobHex = bob.pubkeyHex.toLowerCase();
+          final bobOnMap =
+              (open.read(memberLocationsProvider).valueOrNull ??
+                      const <MemberLocation>[])
+                  .where((l) => l.pubkey.toLowerCase() == bobHex)
+                  .firstOrNull;
+          expect(
+            bobOnMap == null ||
+                ((bobOnMap.latitude - bobFakeLatitude).abs() < _coordEpsilon &&
+                    (bobOnMap.longitude - bobFakeLongitude).abs() <
+                        _coordEpsilon),
+            isTrue,
+            reason:
+                "[INV-removed] the map may keep Bob's last location from "
+                'before the removal, never one sealed after it.',
+          );
+          expect(
+            setEquals(
+              (await invRelay.storedIds(filter: groupTraffic))
+                  .difference(beforeRemoved),
+              <String>{newest},
+            ),
+            isTrue,
+            reason:
+                '[INV-removed] after the removal only the admin sent into '
+                'the circle; the app, asked and on its own timers, sent '
+                'nothing.',
+          );
+
+          // The verdict Circle details shows for the selected circle, read
+          // afresh each time from the core.
+          open.read(selectedCircleIdProvider.notifier).state = circle
+              .mlsGroupId
+              .toList();
+          final shown = await _pollUntil<SharingHealthShown>(
+            probe: () async {
+              if (_m11Superseded(generation)) {
+                throw const _M11ScenarioSuperseded();
+              }
+              await tester.pump(const Duration(milliseconds: 200));
+              await open.read(sharingHealthProvider.notifier).refresh();
+              return open.read(sharingHealthShownProvider);
+            },
+            satisfied: (shown) =>
+                shown.isStopped &&
+                shown.health.pausedReason == SharingPausedReason.circleRemoved,
+            describe: '[INV-removed] the app reads the circle as removed',
+            budget: kUiAppearsTimeout,
+          );
+          final l10n = AppLocalizations.of(
+            tester.element(find.byType(MapShell, skipOffstage: false).first),
+          );
+          final copy = resolveSharingHealthCopy(
+            shown.health,
+            l10n,
+            DateTime.now(),
+          );
+          expect(
+            copy?.title,
+            l10n.sharingHealthTitleRemoved,
+            reason: '[INV-removed] the card must say the app is out of it.',
+          );
+          expect(
+            copy?.body,
+            l10n.sharingHealthBodyRemoved,
+            reason: '[INV-removed] the card must say what is left to do.',
+          );
+          expect(
+            copy?.remedy,
+            SharingHealthRemedy.none,
+            reason: '[INV-removed] nothing from here can repair a removal.',
+          );
+          expect(
+            copy?.age,
+            isNull,
+            reason: '[INV-removed] a removal is no fault with an age.',
           );
         } finally {
           await _m11StopEngine(container, generation);
@@ -6471,10 +6771,10 @@ Future<ProviderContainer> _m11PumpAliceLiveEngine(
   // gated on it, so a scenario that runs without one has no receive plane and
   // fails 20s later on an unrelated "peer location never surfaced" timeout
   // that says nothing about the real cause. A transient secure-storage miss
-  // can produce exactly that (observed on the iOS simulator's Keychain); the
-  // production service now retries rather than latching the miss, so pump a
-  // bounded window and let it self-heal — then name the precondition if it
-  // genuinely never resolves.
+  // can produce exactly that (observed on the iOS simulator's Keychain);
+  // MapShell reads storage again until it answers (`expectedIdentityProvider`),
+  // so pump a bounded window and let it self-heal — then name the
+  // precondition if it genuinely never resolves.
   await pumpUntilCondition(
     tester,
     () => container.read(identityProvider).valueOrNull != null,
@@ -6727,6 +7027,8 @@ Future<Set<String>> _m11AliceRoster(
 /// return immediately on stale data and silently skip the wait for a NEWER
 /// value to actually land. Omitting both parameters preserves the original
 /// presence-only behavior for every other call site.
+///
+/// [beforeEachCheck] runs before every check (see [_pollBuildFetcher]).
 Future<Duration> _m11AwaitLiveLocation(
   WidgetTester tester,
   ProviderContainer container,
@@ -6735,12 +7037,14 @@ Future<Duration> _m11AwaitLiveLocation(
   Duration timeout = const Duration(seconds: 20),
   double? expectedLatitude,
   double? expectedLongitude,
+  void Function()? beforeEachCheck,
 }) async {
   final sender = senderPubkeyHex.toLowerCase();
   final stopwatch = Stopwatch()..start();
   await pumpUntilCondition(
     tester,
     () {
+      beforeEachCheck?.call();
       final locs = container.read(memberLocationsProvider).valueOrNull;
       if (locs == null) return false;
       final entry = locs
@@ -6770,6 +7074,8 @@ Future<Duration> _m11AwaitLiveLocation(
 /// [gonePubkeyHex] is no longer a member, or [timeout] elapses. Used for the
 /// leaver-backstop live path (driver-2): the engine converges a received
 /// SelfRemove and evicts the leaver with no manual drain.
+///
+/// [beforeEachCheck] runs before every check (see [_pollBuildFetcher]).
 Future<void> _m11PumpUntilRosterDrops(
   WidgetTester tester,
   ProviderContainer container,
@@ -6777,12 +7083,14 @@ Future<void> _m11PumpUntilRosterDrops(
   required List<int> mlsGroupId,
   required String gonePubkeyHex,
   Duration timeout = const Duration(seconds: 45),
+  void Function()? beforeEachCheck,
 }) async {
   final gone = gonePubkeyHex.toLowerCase();
   final deadline = DateTime.now().add(timeout);
   var lastSize = -1;
   while (DateTime.now().isBefore(deadline)) {
     if (_m11Superseded(generation)) throw const _M11ScenarioSuperseded();
+    beforeEachCheck?.call();
     await tester.pump(const Duration(milliseconds: 200));
     Set<String> roster;
     try {
@@ -6897,6 +7205,244 @@ Future<void> _m11ForceResubscribe(ProviderContainer container) async {
         ),
       );
 }
+
+/// [bob] finds the pumped app with the product lookup and invites it into a
+/// new circle over the driven create; the app then opens its Invitations page
+/// onto the invitation, through the trigger the shipped build uses (see the
+/// INV group's doc). Returns once [bob]'s card is up and the page's own read
+/// has settled with every inbox relay serving it, with the circle [bob]
+/// created and the id of the one Welcome it sent the app.
+///
+/// [scenario] is a fixed harness tag that prefixes every failure.
+Future<({DeliveredCircle creation, String wrapId})> _invInviteAndOpen(
+  WidgetTester tester,
+  ProviderContainer container,
+  int generation, {
+  required TestRelay relay,
+  required SyntheticUser bob,
+  required String name,
+  required String scenario,
+}) async {
+  await _needles.declare('pubkey', bob.pubkeyHex);
+  await _needles.declare('circle_name', name);
+  await waitForKeyPackage(relay: relay, authorPubkeyHex: _alicePubkeyHex());
+  await waitForInboxRelayList(
+    relay: relay,
+    authorPubkeyHex: _alicePubkeyHex(),
+  );
+  final relayManager = await RelayManagerFfi.newInstance();
+  final DeliveredCircle creation;
+  final Set<String> sent;
+  try {
+    final aliceKp = (await relayManager.fetchMemberKeypackage(
+      pubkey: _alicePubkeyHex(),
+      circle: bob.user.circleManager,
+    )).member;
+    if (aliceKp == null) {
+      throw StateError(
+        '[$scenario] the product lookup found no KeyPackage for the app.',
+      );
+    }
+    final held = await _giftWrapIdSnapshot(relay, _alicePubkeyHex());
+    final bobSecret = await bob.user.getSecretBytes();
+    try {
+      creation = await createCircleDelivered(
+        manager: bob.user.circleManager,
+        relayManager: relayManager,
+        identitySecretBytes: bobSecret,
+        members: <MemberKeyPackageFfi>[aliceKp],
+        name: name,
+        circleType: 'location_sharing',
+        relays: const <String>[locationRelayUrl],
+        scenario: scenario,
+      );
+    } finally {
+      bobSecret.fillRange(0, bobSecret.length, 0);
+    }
+    sent = (await _giftWrapIdSnapshot(
+      relay,
+      _alicePubkeyHex(),
+    )).difference(held);
+  } finally {
+    await relayManager.shutdown();
+  }
+  if (sent.length != 1) {
+    throw StateError(
+      '[$scenario] the create left no single new Welcome on the readable '
+      'inbox relay.',
+    );
+  }
+  await _announceMlsGroupId(
+    relay: relay,
+    mlsGroupId: creation.circle.mlsGroupId,
+    nostrGroupId: creation.circle.nostrGroupId,
+    routing: creation.circle.relays,
+    label: '$scenario circle (Bob-created)',
+  );
+
+  if (liveSyncEnabled) {
+    // The engine starts with the Welcome already stored, and must hand it to
+    // the app before the page reads anything.
+    await _m11ForceResubscribe(container);
+    await _m11PumpUntilInvitation(
+      tester,
+      container,
+      generation,
+      invitationKey: hexToBytes(sent.single).toList(),
+    );
+  }
+
+  await pumpUntilFound(
+    tester,
+    find.byKey(WidgetKeys.invitationsFloatingButton),
+    description: 'the invitations button on the map',
+    shouldAbort: () => _m11Superseded(generation),
+  );
+  await tester.tap(find.byKey(WidgetKeys.invitationsFloatingButton));
+  await pumpUntilFound(
+    tester,
+    _invCardButton(bob, 'accept'),
+    description: "the inviter's invitation card",
+    shouldAbort: () => _m11Superseded(generation),
+  );
+  await pumpUntilCondition(
+    tester,
+    () =>
+        container.read(invitationPollStatusProvider).phase ==
+        InvitationPollPhase.settled,
+    description: 'the Invitations refresh ring to settle',
+    shouldAbort: () => _m11Superseded(generation),
+  );
+  final read = container.read(invitationPollStatusProvider);
+  expect(
+    (read.served, read.refused),
+    (2, 0),
+    reason:
+        '[$scenario] the gated relay heads the inbox list: the page must '
+        'answer its challenge and be served by it and the plain one.',
+  );
+  expect(
+    read.outcome,
+    liveSyncEnabled
+        ? InvitationPollOutcome.upToDate
+        : anyOf(
+            InvitationPollOutcome.newInvites,
+            InvitationPollOutcome.upToDate,
+          ),
+    reason: liveSyncEnabled
+        ? '[$scenario] the engine took the Welcome in before the page '
+              'opened, so the page read finds nothing new.'
+        : "[$scenario] MapShell's background invitation poller, armed at "
+              'mount, may take the Welcome before the page reads it; either '
+              'way the card above is the invitation, so the read is new or up '
+              'to date, never a failure.',
+  );
+  expect(
+    find.byKey(WidgetKeys.invitationsInboxNotice),
+    findsNothing,
+    reason: '[$scenario] an inbox read every relay served needs no notice.',
+  );
+  return (creation: creation, wrapId: sent.single);
+}
+
+/// [bob]'s invitation card's [action] button (`accept` or `decline`).
+Finder _invCardButton(SyntheticUser bob, String action) =>
+    find.byWidgetPredicate(
+      (w) =>
+          w.key is ValueKey<String> &&
+          (w.key! as ValueKey<String>).value.startsWith(
+            'invitation_${action}_${bob.pubkeyHex}_',
+          ),
+    );
+
+/// Taps Accept on [bob]'s card and waits for the app to hold the circle
+/// [creation] founded with exactly itself and [bob] in it.
+Future<void> _invAcceptViaUi(
+  WidgetTester tester,
+  ProviderContainer container,
+  int generation, {
+  required SyntheticUser bob,
+  required DeliveredCircle creation,
+  required String scenario,
+}) async {
+  final accept = _invCardButton(bob, 'accept');
+  final l10n = AppLocalizations.of(tester.element(accept));
+  await tester.tap(accept);
+  // The card's snack is the handler's last act. The roster below can read the
+  // joined group while the handler is still in flight, and a teardown under
+  // it disposes the container it still writes to.
+  final outcome = find.byWidgetPredicate(
+    (w) =>
+        w is Text &&
+        (w.data == l10n.invitationAcceptedSnack ||
+            w.data == l10n.invitationAcceptError),
+  );
+  await pumpUntilFound(
+    tester,
+    outcome,
+    description: 'the accept to end in its snack',
+    shouldAbort: () => _m11Superseded(generation),
+  );
+  // One snack is built in every root Scaffold of the messenger (the map's
+  // under this page too), and how many are onstage is the route stack's, not
+  // the handler's: iOS showed two.
+  expect(
+    find.text(l10n.invitationAcceptedSnack),
+    findsWidgets,
+    reason: '[$scenario] the user must be told the invitation was accepted.',
+  );
+  expect(
+    find.text(l10n.invitationAcceptError),
+    findsNothing,
+    reason: '[$scenario] an accepted invitation must not report a failure.',
+  );
+  final members = <String>{
+    _alicePubkeyHex().toLowerCase(),
+    bob.pubkeyHex.toLowerCase(),
+  };
+  final mlsGroupId = creation.circle.mlsGroupId.toList();
+  await _pollUntil<Set<String>>(
+    probe: () async {
+      if (_m11Superseded(generation)) {
+        throw const _M11ScenarioSuperseded();
+      }
+      await tester.pump(const Duration(milliseconds: 200));
+      try {
+        return await _m11AliceRoster(container, mlsGroupId);
+      } on Object {
+        return const <String>{};
+      }
+    },
+    satisfied: (roster) => setEquals(roster, members),
+    describe: '[$scenario] the app joined the circle it accepted',
+    budget: kUiAppearsTimeout,
+  );
+}
+
+/// On the poll build, a hook that starts a location fetch whenever none is
+/// running, at most once per [_convergencePollInterval] — what MapShell's
+/// receive tick does, on a cadence the product tunes. A fetch begun after an
+/// event reached the relay takes it in (`fetchMemberLocations`, commits
+/// included), so a wait that runs this before each check ends on the relay's
+/// answer, not on the next tick. The live engine takes events in as they
+/// land, so on that build the hook does nothing.
+void Function() _pollBuildFetcher(ProviderContainer container) {
+  Stopwatch? sinceAsked;
+  return () {
+    if (liveSyncEnabled) return;
+    if ((sinceAsked?.elapsed ?? _convergencePollInterval) <
+        _convergencePollInterval) {
+      return;
+    }
+    if (container.read(memberLocationsProvider).isLoading) return;
+    container.invalidate(memberLocationsProvider);
+    sinceAsked = Stopwatch()..start();
+  };
+}
+
+/// Lowercase-hex pubkeys [peer]'s own engine lists for [mlsGroupId].
+Future<Set<String>> _rosterOf(SyntheticUser peer, Uint8List mlsGroupId) async =>
+    {for (final m in await peer.getMembers(mlsGroupId)) m.pubkey.toLowerCase()};
 
 // NOTE: `_m11PumpUntilEpochAtLeast` was removed (Dark Matter DM-4b) — its
 // sole caller was M11 scenario (c), deleted above (see the removal note

@@ -145,8 +145,9 @@ import 'package:haven/src/services/publish_stagger.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 /// Circles eligible for outbound location publishing: accepted, and live on
-/// this device's engine — never quarantined, disbanded or unrecoverable, and
-/// failing closed for any engine state added later (Rule 8).
+/// this device's engine — never quarantined, disbanded, removed or
+/// unrecoverable, and failing closed for any engine state added later
+/// (Rule 8).
 ///
 /// Single source of truth shared by the foreground per-circle scheduler and
 /// (duplicated by value, since the background isolate has no Riverpod

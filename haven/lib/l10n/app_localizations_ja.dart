@@ -207,6 +207,26 @@ class AppLocalizationsJa extends AppLocalizations {
   String get settingsAboutTitle => 'このアプリについて';
 
   @override
+  String get diagnosticReportTitle => '診断レポート';
+
+  @override
+  String get diagnosticReportIntro =>
+      'この端末での共有、招待、リレーの動作状況を短くまとめたもので、不具合を報告するときに添えることができます。Haven の開発チームが読めるよう、レポート自体は英語で書かれています。';
+
+  @override
+  String get diagnosticReportPrivacy =>
+      'このレポートには、名前、位置情報、鍵、リレーのアドレスは含まれません。Haven がこのレポートをどこかに送信することは決してありません。誰に見せるかは、あなたが決めます。';
+
+  @override
+  String get diagnosticReportBuilding => 'レポートを準備しています';
+
+  @override
+  String get diagnosticReportCopy => 'レポートをコピー';
+
+  @override
+  String get diagnosticReportCopied => 'レポートをコピーしました';
+
+  @override
   String get settingsDebugOverlayTitle => 'デバッグログのオーバーレイ';
 
   @override
@@ -550,7 +570,7 @@ class AppLocalizationsJa extends AppLocalizations {
 
   @override
   String get locationSettingsIntroIos =>
-      '位置情報を「常に」に設定している場合、Haven が閉じられたあとも、数百メートル移動して iOS が許可したときに、共有が自動的に再開されます。端末を再起動したあとは、さらにロックを解除してからでないと再開されません。再開のタイミングは iOS が決めるため、必ず再開されるとは限りません。「このAppの使用中のみ許可」の場合は、Haven が閉じられると共有は停止し、Haven を開くと再開されます。';
+      '位置情報を「常に」に設定している場合、Haven が閉じられたあとも、移動していなくても、iOS が決めたタイミングで共有が自動的に再開されることがあります。ただし、必ず再開されるとは限りません。iOS は、数百メートル移動したあとのほか、バックグラウンドでアプリを更新するときにも、Haven を起動することがあります。端末を再起動したあとは、さらにロックを解除してからでないと再開されません。「このAppの使用中のみ許可」の場合は、Haven が閉じられると共有は停止し、Haven を開くと再開されます。';
 
   @override
   String get locationSettingsToggleTitle => 'バックグラウンドで共有';
@@ -560,7 +580,7 @@ class AppLocalizationsJa extends AppLocalizations {
 
   @override
   String get locationSettingsIosLimitedNote =>
-      '現在の権限のままでも、バックグラウンドでの共有は続き、その間 iOS は画面上部に青い位置情報バーを表示します。Haven が閉じられると、もう一度開くまで共有は停止します。設定で Haven の位置情報を「常に」にすると、Haven が閉じられたあとも、数百メートル移動して iOS が許可したときに、共有が自動的に再開されるようになります。「常に」の場合、iOS はこの位置情報バーの代わりに、ステータスバーに位置情報の矢印を表示することがあります。';
+      '現在の権限のままでも、バックグラウンドでの共有は続き、その間 iOS は画面上部に青い位置情報バーを表示します。Haven が閉じられると、もう一度開くまで共有は停止します。設定で Haven の位置情報を「常に」にすると、Haven が閉じられたあとも、移動していなくても、iOS が決めたタイミングで共有が自動的に再開されることがあります。「常に」の場合、iOS はこの位置情報バーの代わりに、ステータスバーに位置情報の矢印を表示することがあります。';
 
   @override
   String get locationSettingsResumeConsentNote =>
@@ -628,7 +648,7 @@ class AppLocalizationsJa extends AppLocalizations {
 
   @override
   String get locationDisclosureBackgroundIos =>
-      'このアプリは、Haven がバックグラウンドにあって使用していないときでも、サークルとの共有を可能にするために位置情報データを使用します。位置情報が「常に」に設定されていれば、Haven が閉じられても（あなた自身が閉じた場合でも）、数百メートル移動して iOS が許可したときに、Haven は自動的に共有を再開します。端末を再起動したあとは、さらにロックを解除してからでないと再開されません。再開のタイミングは iOS が決めるため、必ず再開されるとは限りません。「このAppの使用中のみ許可」の場合は、Haven が閉じられると共有は停止し、もう一度開くまで停止したままです。';
+      'このアプリは、Haven がバックグラウンドにあって使用していないときでも、サークルとの共有を可能にするために位置情報データを使用します。位置情報が「常に」に設定されていれば、Haven が閉じられても（あなた自身が閉じた場合でも）、移動していなくても、iOS が決めたタイミングで Haven が自動的に共有を再開することがあります。ただし、必ず再開されるとは限りません。iOS は、数百メートル移動したあとのほか、バックグラウンドでアプリを更新するときにも、Haven を起動することがあります。端末を再起動したあとは、さらにロックを解除してからでないと再開されません。「このAppの使用中のみ許可」の場合は、Haven が閉じられると共有は停止し、もう一度開くまで停止したままです。';
 
   @override
   String get locationDisclosureManage => 'バックグラウンド共有は、設定 → 位置情報 からいつでもオフにできます。';
@@ -954,6 +974,14 @@ class AppLocalizationsJa extends AppLocalizations {
       'Haven はこのサークルを作成できません。Haven がサークルに使うリレーはすべて、あなた自身のリレーのリストに現在含まれているか、以前に含まれていたため、どのリレーもこのサークルを中継できません。';
 
   @override
+  String get circleCreateRefusedCircleFull =>
+      '選んだ全員で新しいサークルを始めることはできません。何も送信されず、サークルは作成されませんでした。選ぶ人を減らして始めると、うまくいくかもしれません。';
+
+  @override
+  String get circleCreateRefusedCircleFullOne =>
+      'この人と新しいサークルを始めることはできません。何も送信されず、サークルは作成されませんでした。';
+
+  @override
   String addMemberTitle(String circleName) {
     return '$circleName に追加';
   }
@@ -1024,6 +1052,14 @@ class AppLocalizationsJa extends AppLocalizations {
   @override
   String get memberCannotReceiveInvitations =>
       '選んだ人の中に招待の送信先が見つからない人がいたため、Haven は全員を招待できません。招待を受け取れる状態になっているか、選んだ人たちにアプリを確認してもらってから、もう一度お試しください。';
+
+  @override
+  String get addMemberCircleFull =>
+      'このサークルには、この人が入る余裕がありません。何も送信されず、誰も追加されませんでした。';
+
+  @override
+  String get addMemberCircleFullSeveral =>
+      'このサークルには、選んだ全員が入る余裕はありません。何も送信されず、誰も追加されませんでした。選ぶ人を減らせば、入るかもしれません。';
 
   @override
   String get missedInvitationsShowWho => '相手を表示';
@@ -1455,6 +1491,10 @@ class AppLocalizationsJa extends AppLocalizations {
       'このサークルは終了したため、今後は何も共有されません。退出すると、このサークルはこの端末から削除されます。';
 
   @override
+  String get leaveRemovedCircleDialogBody =>
+      'このサークルのメンバーではなくなったため、このサークルとは何も共有されていません。退出すると、この端末からサークルが削除されます。';
+
+  @override
   String get leaveCircleDialogAdminNote =>
       'あなたはこのサークルの管理者です。あなたが退出する前に、サークルが引き続き機能するよう、Haven はほかのメンバーを管理者にしようと試みます。';
 
@@ -1660,6 +1700,13 @@ class AppLocalizationsJa extends AppLocalizations {
 
   @override
   String get identitySetUpCta => '識別情報を設定';
+
+  @override
+  String get identityUnreadableTitle => '識別情報はまだ利用できません';
+
+  @override
+  String get identityUnreadableMessage =>
+      'Haven は現在、この端末であなたの識別情報を読み取れません。これは識別情報が失われたという意味ではありません。Haven は読み取りを試み続け、読み取れるようになり次第、ここに表示します。';
 
   @override
   String get identityPublicKeyQrTitle => '公開鍵のQRコード';
@@ -2074,6 +2121,13 @@ class AppLocalizationsJa extends AppLocalizations {
       '管理者がこのサークルを終了したため、今後は何も共有されません。この端末から削除するには、サークルを退出してください。';
 
   @override
+  String get sharingHealthTitleRemoved => 'このサークルのメンバーではなくなりました';
+
+  @override
+  String get sharingHealthBodyRemoved =>
+      'このサークルとは、もう何も共有されていません。再び招待された場合は、その招待を承認するとサークルが元に戻ります。この端末から削除するには、サークルを退出してください。';
+
+  @override
   String get sharingHealthQuarantineRetryHint => 'このサークルの読み込みを再試行します';
 
   @override
@@ -2212,6 +2266,10 @@ class AppLocalizationsJa extends AppLocalizations {
   @override
   String get changeNoteWelcomeOwed =>
       'このサークルへの招待を送信できていません。Haven は、招待してから最長で一日、アプリを開いている間は送信を続けます。それまでに相手が参加しなければ、その人を削除してから、もう一度追加してください。';
+
+  @override
+  String get changeNoteCircleFull =>
+      'このサークルで送信待ちだった招待が取り消されました。このサークルには、その招待で追加される予定だった全員が入る余裕はありません。何も送信されず、誰も追加されませんでした。';
 
   @override
   String get changeNoteUnreadLocation => 'このサークルに最近送られた更新の一部を、この端末で開けませんでした。';

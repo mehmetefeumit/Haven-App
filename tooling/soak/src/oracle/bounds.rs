@@ -156,6 +156,21 @@ pub const fn location_publish_window() -> Duration {
     Duration::from_secs(5)
 }
 
+/// What one location send into a background fault costs at most: the connect
+/// and the acknowledgement window, once.
+///
+/// haven-core's `LOCATION_SEND_MS` less its one authenticated resend
+/// (`AUTH_RETRY_MS`), which no fault the generator draws can provoke: none
+/// answers a write `auth-required:` (`Closed` closes `REQ`s), and a downed
+/// relay costs at most the connect. Both terms are haven-core's own, so this
+/// moves when they do.
+#[must_use]
+pub const fn faulted_location_send() -> Duration {
+    Duration::from_millis(
+        haven_core::relay::fanout::LOCATION_SEND_MS - haven_core::relay::AUTH_RETRY_MS,
+    )
+}
+
 /// What ONE profile offer costs when one relay of the pool is down and the
 /// rest acknowledge, at the most: one attempt, each relay sent the event once
 /// its own connect succeeds.

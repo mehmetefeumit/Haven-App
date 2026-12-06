@@ -218,6 +218,26 @@ class AppLocalizationsAr extends AppLocalizations {
   String get settingsAboutTitle => 'حول';
 
   @override
+  String get diagnosticReportTitle => 'تقرير التشخيص';
+
+  @override
+  String get diagnosticReportIntro =>
+      'ملخّص قصير لكيفية عمل المشاركة والدعوات والمُرحِّلات على هذا الجهاز، لإضافته إلى بلاغك عن خطأ. ويبقى التقرير نفسه باللغة الإنجليزية ليتمكّن فريق Haven من قراءته.';
+
+  @override
+  String get diagnosticReportPrivacy =>
+      'لا يحتوي التقرير على أي أسماء أو مواقع أو مفاتيح تشفير أو عناوين مُرحِّلات. ولا يرسله Haven إلى أي مكان أبدًا — فأنت وحدك من يختار من يطّلع عليه.';
+
+  @override
+  String get diagnosticReportBuilding => 'جارٍ إعداد التقرير';
+
+  @override
+  String get diagnosticReportCopy => 'نسخ التقرير';
+
+  @override
+  String get diagnosticReportCopied => 'تم نسخ التقرير';
+
+  @override
   String get settingsDebugOverlayTitle => 'تراكب سجلّ التصحيح';
 
   @override
@@ -585,7 +605,7 @@ class AppLocalizationsAr extends AppLocalizations {
 
   @override
   String get locationSettingsIntroIos =>
-      'عند ضبط الموقع على «دائمًا»، تعود المشاركة من تلقاء نفسها بعد إغلاق Haven، وذلك بعد التنقّل بضع مئات من الأمتار وحين يسمح iOS بذلك. وبعد إعادة تشغيل الهاتف، لا يحدث هذا إلا بعد فتح قفله أيضًا. ويقرّر iOS توقيت ذلك، فهو غير مضمون. ومع «أثناء استخدام التطبيق»، تتوقف المشاركة عند إغلاق Haven وتعود عند فتحه.';
+      'عند ضبط الموقع على «دائمًا»، يمكن أن تعود المشاركة من تلقاء نفسها بعد إغلاق Haven، حتى دون أي تنقّل؛ ويقرّر iOS توقيت ذلك، فهو غير مضمون. ويمكن أن يوقظ iOS تطبيق Haven بعد التنقّل بضع مئات من الأمتار، وكذلك حين يُجري تحديث التطبيقات في الخلفية. وبعد إعادة تشغيل الهاتف، لا يحدث هذا إلا بعد فتح قفله أيضًا. ومع «أثناء استخدام التطبيق»، تتوقف المشاركة عند إغلاق Haven وتعود عند فتحه.';
 
   @override
   String get locationSettingsToggleTitle => 'المشاركة في الخلفية';
@@ -596,7 +616,7 @@ class AppLocalizationsAr extends AppLocalizations {
 
   @override
   String get locationSettingsIosLimitedNote =>
-      'تظل المشاركة تعمل في الخلفية بإذنك الحالي، ويعرض iOS خلال ذلك شريط الموقع الأزرق في أعلى الشاشة. وإذا أُغلق Haven، تتوقف المشاركة إلى حين فتحه من جديد. وباختيار «دائمًا» لتطبيق Haven في الإعدادات، يمكن للمشاركة أن تعود من تلقاء نفسها بعد إغلاق Haven، وذلك بعد التنقّل بضع مئات من الأمتار وحين يسمح iOS بذلك. ومع «دائمًا»، قد يعرض iOS سهم الموقع في شريط الحالة بدلًا من ذلك الشريط.';
+      'تظل المشاركة تعمل في الخلفية بإذنك الحالي، ويعرض iOS خلال ذلك شريط الموقع الأزرق في أعلى الشاشة. وإذا أُغلق Haven، تتوقف المشاركة إلى حين فتحه من جديد. وباختيار «دائمًا» لتطبيق Haven في الإعدادات، يمكن للمشاركة أن تعود من تلقاء نفسها بعد إغلاق Haven، حتى دون أي تنقّل؛ ويقرّر iOS توقيت ذلك. ومع «دائمًا»، قد يعرض iOS سهم الموقع في شريط الحالة بدلًا من ذلك الشريط.';
 
   @override
   String get locationSettingsResumeConsentNote =>
@@ -664,7 +684,7 @@ class AppLocalizationsAr extends AppLocalizations {
 
   @override
   String get locationDisclosureBackgroundIos =>
-      'يستخدم هذا التطبيق بيانات الموقع لتمكين المشاركة مع دوائرك حتى عندما يعمل Haven في الخلفية وليس قيد الاستخدام. وإذا كان الموقع مضبوطًا على «دائمًا» وأُغلق Haven، حتى لو كان الإغلاق منك، يستأنف Haven المشاركة من تلقاء نفسه بعد التنقّل بضع مئات من الأمتار وحين يسمح iOS بذلك. وبعد إعادة التشغيل، لا يحدث هذا إلا بعد فتح قفل الهاتف أيضًا. ويقرّر iOS توقيت ذلك، فهو غير مضمون. ومع «أثناء استخدام التطبيق»، تتوقف المشاركة عند إغلاق Haven وتبقى متوقفة إلى حين فتحه من جديد.';
+      'يستخدم هذا التطبيق بيانات الموقع لتمكين المشاركة مع دوائرك حتى عندما يعمل Haven في الخلفية وليس قيد الاستخدام. وإذا كان الموقع مضبوطًا على «دائمًا»، يمكن أن تعود المشاركة من تلقاء نفسها بعد إغلاق Haven، حتى لو كان الإغلاق منك، وحتى دون أي تنقّل؛ ويقرّر iOS توقيت ذلك، فهو غير مضمون. ويمكن أن يوقظ iOS تطبيق Haven بعد التنقّل بضع مئات من الأمتار، وكذلك حين يُجري تحديث التطبيقات في الخلفية. وبعد إعادة التشغيل، لا يحدث هذا إلا بعد فتح قفل الهاتف أيضًا. ومع «أثناء استخدام التطبيق»، تتوقف المشاركة عند إغلاق Haven وتبقى متوقفة إلى حين فتحه من جديد.';
 
   @override
   String get locationDisclosureManage =>
@@ -1022,6 +1042,14 @@ class AppLocalizationsAr extends AppLocalizations {
       'لا يستطيع Haven إنشاء هذه الدائرة، فكل المُرحِّلات التي يستخدمها للدوائر موجودة في قوائم مُرحِّلاتك الخاصة أو كانت فيها من قبل، ولذلك لا يصلح أيٌّ منها لنقلها.';
 
   @override
+  String get circleCreateRefusedCircleFull =>
+      'لا يمكن بدء دائرة جديدة مع كل من اخترتهم. لم يُرسَل أي شيء، ولم تُنشأ أي دائرة. وقد يفيد البدء بعدد أقل من الأشخاص.';
+
+  @override
+  String get circleCreateRefusedCircleFullOne =>
+      'لا يمكن بدء دائرة جديدة مع هذا الشخص. لم يُرسَل أي شيء، ولم تُنشأ أي دائرة.';
+
+  @override
   String addMemberTitle(String circleName) {
     return 'إضافة إلى $circleName';
   }
@@ -1115,6 +1143,14 @@ class AppLocalizationsAr extends AppLocalizations {
   @override
   String get memberCannotReceiveInvitations =>
       'لا يستطيع Haven دعوة جميع من اخترتهم، لأنه لم يعثر على وجهة يُرسل إليها دعوةً واحدة على الأقل من دعواتهم. يُرجى الطلب ممن اخترتهم أن يتحقّقوا من أنّ تطبيقاتهم تستطيع استقبال الدعوات، ثم إعادة المحاولة.';
+
+  @override
+  String get addMemberCircleFull =>
+      'لا تتّسع هذه الدائرة لهذا الشخص. لم يُرسَل أي شيء، ولم يُضَف أحد.';
+
+  @override
+  String get addMemberCircleFullSeveral =>
+      'لا تتّسع هذه الدائرة لكل من اخترتهم. لم يُرسَل أي شيء، ولم يُضَف أحد. وقد تتّسع لعدد أقل من الأشخاص.';
 
   @override
   String get missedInvitationsShowWho => 'عرض الأشخاص';
@@ -1578,6 +1614,10 @@ class AppLocalizationsAr extends AppLocalizations {
       'انتهت هذه الدائرة، فلم يعد يُشارَك معها أي شيء. ومغادرة الدائرة تزيلها من هذا الهاتف.';
 
   @override
+  String get leaveRemovedCircleDialogBody =>
+      'انتهت عضويتك في هذه الدائرة، فلم يعد يُشارَك معها أي شيء. ومغادرة الدائرة تزيلها من هذا الهاتف.';
+
+  @override
   String get leaveCircleDialogAdminNote =>
       'أنت من مشرفي هذه الدائرة. وقبل مغادرتك، يحاول Haven تعيين عضو آخر مشرفًا كي تواصل الدائرة عملها.';
 
@@ -1812,6 +1852,13 @@ class AppLocalizationsAr extends AppLocalizations {
 
   @override
   String get identitySetUpCta => 'إعداد الهوية';
+
+  @override
+  String get identityUnreadableTitle => 'الهوية غير متاحة بعد';
+
+  @override
+  String get identityUnreadableMessage =>
+      'لا يستطيع Haven قراءة هويتك على هذا الهاتف الآن. ولا يعني ذلك أنها ضاعت: يواصل Haven المحاولة، ويعرضها هنا بمجرّد أن تصبح قراءتها ممكنة.';
 
   @override
   String get identityPublicKeyQrTitle => 'رمز QR للمفتاح العام';
@@ -2251,6 +2298,13 @@ class AppLocalizationsAr extends AppLocalizations {
       'أنهى مشرفٌ هذه الدائرة، فلم يعد يُشارَك معها أي شيء. ولإزالتها من هذا الهاتف، يمكن مغادرتها.';
 
   @override
+  String get sharingHealthTitleRemoved => 'انتهت عضويتك في هذه الدائرة';
+
+  @override
+  String get sharingHealthBodyRemoved =>
+      'لم يعد يُشارَك أي شيء مع هذه الدائرة. وإن دُعيت إليها من جديد، فقبول الدعوة يعيدها. ولإزالتها من هذا الهاتف، يمكن مغادرتها.';
+
+  @override
   String get sharingHealthQuarantineRetryHint =>
       'يحاول تحميل هذه الدائرة مرة أخرى';
 
@@ -2396,6 +2450,10 @@ class AppLocalizationsAr extends AppLocalizations {
   @override
   String get changeNoteWelcomeOwed =>
       'لم تُرسَل بعدُ دعوةٌ للانضمام إلى هذه الدائرة. ويواصل Haven إرسالها ما دام التطبيق مفتوحًا، لمدة تصل إلى يوم من وقت الدعوة. وإن لم ينضمّ الشخص بحلول ذلك الوقت، فيُرجى إزالته ثم إضافته من جديد.';
+
+  @override
+  String get changeNoteCircleFull =>
+      'أُلغيت دعوةٌ كانت تنتظر إرسالها من هذه الدائرة، لأنّ الدائرة لا تتّسع لكل من كانت ستضيفهم. لم يُرسَل أي شيء، ولم يُضَف أحد.';
 
   @override
   String get changeNoteUnreadLocation =>

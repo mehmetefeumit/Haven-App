@@ -68,7 +68,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -177,15 +177,16 @@ jobs:
     if: ${{ inputs.group == 'all' || inputs.group == 'suite' }}
     runs-on: ubuntu-latest
     # A hung test otherwise holds the runner to GitHub's six-hour limit (CI run
-    # 42134143952). Twice the worst of ten green runs (26-40 minutes).
-    timeout-minutes: 80
+    # 42134143952). Twice the worst of ten green runs (26-40 minutes), plus
+    # the release peer's and the exchange's own caps below (45 + 5).
+    timeout-minutes: 130
     defaults:
       run:
         working-directory: haven-core
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -217,6 +218,50 @@ jobs:
           set -o pipefail
           cargo test --tests 2>&1 | tee "${RUNNER_TEMP}/haven-core-suite-cargo-test.log"
 
+      # The mixed-version exchange (docs/LAUNCH_GATE.md, "Upgrade from the
+      # previous release's state"): the previous release's peer, built from
+      # its tag, against this build. The newest fixture alone is built, so a
+      # run never builds more than one peer, and older fixtures add nothing
+      # here. A peer is immutable for its recipe, so it is cached under a key
+      # of that fixture's recipe, its patches and the script, saved only on
+      # main like every cache here; a miss or an eviction builds it from the
+      # tag, never skips. What both steps print is appended to the suite's
+      # transcript, which the scan below reads. Measured locally on 4 shared
+      # cores, two cold peers took 21 and 11 min (18-20 min of CPU), so its cap
+      # is 45, over twice the slower; the exchange took under two minutes
+      # including its build.
+      - name: Name the release peer's cache
+        id: peer-key
+        run: |
+          key="$(bash ../scripts/ci/mixed_version_exchange.sh key)"
+          echo "key=release-peer-${RUNNER_OS}-${key}" >>"${GITHUB_OUTPUT}"
+
+      - name: Restore the release peer
+        id: release-peers
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ runner.temp }}/release-peers
+          key: ${{ steps.peer-key.outputs.key }}
+
+      - name: Build the release peer
+        timeout-minutes: 45
+        run: |
+          set -o pipefail
+          bash ../scripts/ci/mixed_version_exchange.sh peers "${RUNNER_TEMP}/release-peers" 2>&1 | tee -a "${RUNNER_TEMP}/haven-core-suite-cargo-test.log"
+
+      - name: Keep the release peer for later runs
+        if: ${{ github.ref == 'refs/heads/main' && steps.release-peers.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ runner.temp }}/release-peers
+          key: ${{ steps.release-peers.outputs.cache-primary-key }}
+
+      - name: Mixed-version exchange
+        timeout-minutes: 5
+        run: |
+          set -o pipefail
+          bash ../scripts/ci/mixed_version_exchange.sh run "${RUNNER_TEMP}/release-peers" 2>&1 | tee -a "${RUNNER_TEMP}/haven-core-suite-cargo-test.log"
+
       # Security Rule 15 over the transcript, rules-only, before anything else
       # reads it; the haven-core job's step says why the job log is the sink.
       - name: Scan the test transcript for identifiers
@@ -237,7 +282,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -282,8 +327,8 @@ jobs:
       # profile_metadata_debug_redacts_the_picture_hash,
       # location_message_result_ffi_debug_redacts_secrets,
       # ffi_relay_event_debug_is_presence_only) and the M10 logout-wipe tests
-      # decorative. coverage.yml's rust job is `working-directory: haven-core`
-      # and does NOT reach this crate.
+      # decorative. coverage.yml's rust-builder-coverage job runs them again,
+      # instrumented on the pinned toolchain, to measure this crate.
       - name: Run tests
         run: |
           set -o pipefail
@@ -329,7 +374,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -440,7 +485,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -605,15 +650,15 @@ jobs:
     name: soak tooling (Tier-1 soak rig)
     if: ${{ inputs.group == 'all' || inputs.group == 'tooling' }}
     runs-on: ubuntu-latest
-    # 60, not 45: two cold compiles (test, then [profile.soak]) of haven-core with vendored OpenSSL + SQLCipher, then a suite whose own bounded waits are minutes.
-    timeout-minutes: 60
+    # 75: two cold compiles (test, then [profile.soak]) of haven-core with vendored OpenSSL + SQLCipher, then a suite whose own bounded waits are minutes. The slowest of 16 main runs (2026-11-19..28) took 50.4 min before S28, S29 and the Welcome-size pin added about 4 min of serial test time; 60 would leave that worst case under 10% to spare.
+    timeout-minutes: 75
     defaults:
       run:
         working-directory: tooling/soak
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable

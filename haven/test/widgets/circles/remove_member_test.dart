@@ -185,6 +185,25 @@ void main() {
       );
     });
 
+    testWidgets('a circle this device was removed from offers it to nobody',
+        (tester) async {
+      final live = _circle(selfIsAdmin: true);
+      final circle = TestCircleFactory.createCircle(
+        members: live.members,
+        engineState: CircleEngineState.removed,
+      );
+      final service = MockCircleService(circles: [circle]);
+
+      await pumpSheet(tester, circle: circle, service: service);
+
+      expect(
+        find.byKey(WidgetKeys.memberRemoveButton(_otherPubkey)),
+        findsNothing,
+        reason: 'a removal stages a commit, and this device is out of the '
+            'circle, whatever roster it last held (Security Rule 8)',
+      );
+    });
+
     testWidgets('the button carries its tooltip as an accessible label',
         (tester) async {
       final handle = tester.ensureSemantics();

@@ -218,6 +218,26 @@ class AppLocalizationsEs extends AppLocalizations {
   String get settingsAboutTitle => 'Acerca de';
 
   @override
+  String get diagnosticReportTitle => 'Informe de diagnóstico';
+
+  @override
+  String get diagnosticReportIntro =>
+      'Un breve resumen de cómo funcionan el uso compartido, las invitaciones y los relés en este dispositivo, para que lo añadas a un informe de errores. El informe en sí está en inglés para que el equipo de Haven pueda leerlo.';
+
+  @override
+  String get diagnosticReportPrivacy =>
+      'El informe no contiene nombres, ubicaciones, claves ni direcciones de relés. Haven nunca lo envía a ningún sitio: tú decides quién lo ve.';
+
+  @override
+  String get diagnosticReportBuilding => 'Preparando el informe';
+
+  @override
+  String get diagnosticReportCopy => 'Copiar informe';
+
+  @override
+  String get diagnosticReportCopied => 'Informe copiado';
+
+  @override
   String get settingsDebugOverlayTitle =>
       'Superposición de registro de depuración';
 
@@ -583,7 +603,7 @@ class AppLocalizationsEs extends AppLocalizations {
 
   @override
   String get locationSettingsIntroIos =>
-      'Con la ubicación en «Siempre», el uso compartido vuelve a empezar por sí solo después de que Haven se cierre, una vez que te hayas movido unos cientos de metros y iOS lo permita. Después de que el teléfono se reinicie, esto solo ocurre cuando también lo hayas desbloqueado. iOS decide cuándo ocurre, así que no está garantizado. Con «Cuando se use la app», el uso compartido se detiene cuando Haven se cierra y vuelve a empezar cuando lo abres.';
+      'Con la ubicación en «Siempre», el uso compartido puede volver a empezar por sí solo después de que Haven se cierre, aunque no te hayas movido; iOS decide cuándo, así que no está garantizado. iOS puede reactivar Haven después de que te hayas movido unos cientos de metros, y también cuando actualiza las apps en segundo plano. Después de que el teléfono se reinicie, esto solo ocurre cuando también lo hayas desbloqueado. Con «Cuando se use la app», el uso compartido se detiene cuando Haven se cierra y vuelve a empezar cuando lo abres.';
 
   @override
   String get locationSettingsToggleTitle => 'Compartir en segundo plano';
@@ -594,7 +614,7 @@ class AppLocalizationsEs extends AppLocalizations {
 
   @override
   String get locationSettingsIosLimitedNote =>
-      'El uso compartido sigue funcionando en segundo plano con tu permiso actual, y mientras lo hace, iOS muestra su barra azul de ubicación en la parte superior de la pantalla. Si Haven se cierra, el uso compartido se detiene hasta que vuelvas a abrirlo. Elige «Siempre» para Haven en Ajustes para que el uso compartido pueda volver a empezar por sí solo después de que Haven se cierre, una vez que te hayas movido unos cientos de metros y iOS lo permita. Con «Siempre», iOS puede mostrar su flecha de ubicación en la barra de estado en lugar de esa barra.';
+      'El uso compartido sigue funcionando en segundo plano con tu permiso actual, y mientras lo hace, iOS muestra su barra azul de ubicación en la parte superior de la pantalla. Si Haven se cierra, el uso compartido se detiene hasta que vuelvas a abrirlo. Con «Siempre» para Haven en Ajustes, el uso compartido puede volver a empezar por sí solo después de que Haven se cierre, aunque no te hayas movido; iOS decide cuándo. Con «Siempre», iOS puede mostrar su flecha de ubicación en la barra de estado en lugar de esa barra.';
 
   @override
   String get locationSettingsResumeConsentNote =>
@@ -664,7 +684,7 @@ class AppLocalizationsEs extends AppLocalizations {
 
   @override
   String get locationDisclosureBackgroundIos =>
-      'Esta app usa datos de ubicación para permitir el uso compartido con tus círculos incluso cuando Haven está en segundo plano y no lo estás usando. Si la ubicación está en «Siempre» y Haven se cierra, incluso si lo cierras tú, Haven vuelve a compartir por sí solo una vez que te hayas movido unos cientos de metros y iOS lo permita. Después de un reinicio, esto solo ocurre cuando también hayas desbloqueado el teléfono. iOS decide cuándo, así que no está garantizado. Con «Cuando se use la app», el uso compartido se detiene cuando Haven se cierra y sigue detenido hasta que vuelvas a abrirlo.';
+      'Esta app usa datos de ubicación para permitir el uso compartido con tus círculos incluso cuando Haven está en segundo plano y no lo estás usando. Si la ubicación está en «Siempre», el uso compartido puede volver a empezar por sí solo después de que Haven se cierre, incluso si lo cierras tú y aunque no te hayas movido; iOS decide cuándo, así que no está garantizado. iOS puede reactivar Haven después de que te hayas movido unos cientos de metros, y también cuando actualiza las apps en segundo plano. Después de un reinicio, esto solo ocurre cuando también hayas desbloqueado el teléfono. Con «Cuando se use la app», el uso compartido se detiene cuando Haven se cierra y sigue detenido hasta que vuelvas a abrirlo.';
 
   @override
   String get locationDisclosureManage =>
@@ -1017,6 +1037,14 @@ class AppLocalizationsEs extends AppLocalizations {
       'Haven no puede crear este círculo: todos los relés que usa para los círculos están, o estuvieron alguna vez, en tus propias listas de relés, así que no puede usar ninguno.';
 
   @override
+  String get circleCreateRefusedCircleFull =>
+      'Un círculo nuevo no puede empezar con todas las personas que elegiste. No se ha enviado nada y no se ha creado ningún círculo. Puede que ayude empezar con menos personas.';
+
+  @override
+  String get circleCreateRefusedCircleFullOne =>
+      'Un círculo nuevo no puede empezar con esta persona. No se ha enviado nada y no se ha creado ningún círculo.';
+
+  @override
   String addMemberTitle(String circleName) {
     return 'Añadir a $circleName';
   }
@@ -1095,6 +1123,14 @@ class AppLocalizationsEs extends AppLocalizations {
   @override
   String get memberCannotReceiveInvitations =>
       'Haven no puede invitar a todas las personas que elegiste, porque no ha encontrado adónde enviar al menos una de sus invitaciones. Pide a las personas que elegiste que comprueben que su app puede recibir invitaciones y, después, vuelve a intentarlo.';
+
+  @override
+  String get addMemberCircleFull =>
+      'Este círculo no tiene espacio para esta persona. No se ha enviado nada y no se ha añadido a nadie.';
+
+  @override
+  String get addMemberCircleFullSeveral =>
+      'Este círculo no puede admitir a todas las personas que elegiste. No se ha enviado nada y no se ha añadido a nadie. Puede que haya espacio para menos personas.';
 
   @override
   String get missedInvitationsShowWho => 'Ver quién';
@@ -1551,6 +1587,10 @@ class AppLocalizationsEs extends AppLocalizations {
       'Este círculo ha terminado, así que ya no se comparte nada con él. Salir del círculo lo quita de este teléfono.';
 
   @override
+  String get leaveRemovedCircleDialogBody =>
+      'Ya no estás en este círculo, así que no se comparte nada con él. Salir del círculo lo quita de este teléfono.';
+
+  @override
   String get leaveCircleDialogAdminNote =>
       'Tienes el rol de Administrador en este círculo. Antes de que salgas, Haven intenta dar ese rol a otra persona del círculo para que el círculo pueda seguir funcionando.';
 
@@ -1775,6 +1815,13 @@ class AppLocalizationsEs extends AppLocalizations {
 
   @override
   String get identitySetUpCta => 'Configurar identidad';
+
+  @override
+  String get identityUnreadableTitle => 'Identidad aún no disponible';
+
+  @override
+  String get identityUnreadableMessage =>
+      'Haven no puede leer tu identidad en este teléfono ahora mismo. Eso no significa que haya desaparecido: Haven lo sigue intentando y la mostrará aquí en cuanto se pueda leer.';
 
   @override
   String get identityPublicKeyQrTitle => 'QR de la clave pública';
@@ -2221,6 +2268,13 @@ class AppLocalizationsEs extends AppLocalizations {
       'Una persona con el rol de Administrador puso fin a este círculo, así que ya no se comparte nada con él. Sal del círculo para quitarlo de este teléfono.';
 
   @override
+  String get sharingHealthTitleRemoved => 'Ya no estás en este círculo';
+
+  @override
+  String get sharingHealthBodyRemoved =>
+      'Ya no se comparte nada con este círculo. Si te invitan de nuevo, al aceptar la invitación recuperarás el círculo. Sal del círculo para quitarlo de este teléfono.';
+
+  @override
   String get sharingHealthQuarantineRetryHint =>
       'Haven vuelve a intentar cargar este círculo';
 
@@ -2366,6 +2420,10 @@ class AppLocalizationsEs extends AppLocalizations {
   @override
   String get changeNoteWelcomeOwed =>
       'Una invitación a este círculo aún no se ha enviado. Haven sigue intentando enviarla mientras la app está abierta, durante un día como máximo desde que hiciste la invitación. Si para entonces la persona invitada no se ha unido, quítala y vuelve a añadirla.';
+
+  @override
+  String get changeNoteCircleFull =>
+      'Se ha cancelado una invitación de este círculo que estaba pendiente de envío: el círculo no puede admitir a todas las personas que añadiría la invitación. No se ha enviado nada y no se ha añadido a nadie.';
 
   @override
   String get changeNoteUnreadLocation =>

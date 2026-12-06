@@ -215,6 +215,26 @@ class AppLocalizationsEn extends AppLocalizations {
   String get settingsAboutTitle => 'About';
 
   @override
+  String get diagnosticReportTitle => 'Diagnostic report';
+
+  @override
+  String get diagnosticReportIntro =>
+      'A short summary of how sharing, invitations and relays are working on this device, to add to a bug report. The report itself is in English so the Haven team can read it.';
+
+  @override
+  String get diagnosticReportPrivacy =>
+      'The report contains no names, locations, keys or relay addresses. Haven never sends it anywhere — you choose who sees it.';
+
+  @override
+  String get diagnosticReportBuilding => 'Preparing the report';
+
+  @override
+  String get diagnosticReportCopy => 'Copy report';
+
+  @override
+  String get diagnosticReportCopied => 'Report copied';
+
+  @override
   String get settingsDebugOverlayTitle => 'Debug Log Overlay';
 
   @override
@@ -567,7 +587,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get locationSettingsIntroIos =>
-      'With location set to \'Always\', sharing starts again by itself after Haven is closed, once you have moved a few hundred metres and iOS allows it. After your phone restarts, this happens only once you have also unlocked it. iOS decides when this happens, so it is not guaranteed. With \'While Using the App\', sharing stops when Haven is closed and starts again when you open it.';
+      'With location set to \'Always\', sharing can start again by itself after Haven is closed, even if you have not moved; iOS decides when, so it is not guaranteed. iOS can wake Haven after you have moved a few hundred metres, and also when it refreshes apps in the background. After your phone restarts, this happens only once you have also unlocked it. With \'While Using the App\', sharing stops when Haven is closed and starts again when you open it.';
 
   @override
   String get locationSettingsToggleTitle => 'Share in background';
@@ -578,7 +598,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get locationSettingsIosLimitedNote =>
-      'Sharing keeps working in the background with your current permission, and iOS shows its blue location bar at the top of the screen while it does. If Haven is closed, sharing stops until you open it again. Choose \'Always\' for Haven in Settings so sharing can start again by itself after Haven is closed, once you have moved a few hundred metres and iOS allows it. Under \'Always\', iOS may show its location arrow in the status bar instead of the bar.';
+      'Sharing keeps working in the background with your current permission, and iOS shows its blue location bar at the top of the screen while it does. If Haven is closed, sharing stops until you open it again. With \'Always\' for Haven in Settings, sharing can start again by itself after Haven is closed, even if you have not moved; iOS decides when. Under \'Always\', iOS may show its location arrow in the status bar instead of the bar.';
 
   @override
   String get locationSettingsResumeConsentNote =>
@@ -646,7 +666,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get locationDisclosureBackgroundIos =>
-      'This app uses location data to enable sharing with your circles even when Haven is in the background and you are not using it. If location is set to \'Always\' and Haven is closed, even by you, Haven starts sharing again by itself once you have moved a few hundred metres and iOS allows it. After a restart, this happens only once you have also unlocked your phone. iOS decides when, so it is not guaranteed. With \'While Using the App\', sharing stops when Haven is closed and stays stopped until you open it again.';
+      'This app uses location data to enable sharing with your circles even when Haven is in the background and you are not using it. If location is set to \'Always\', sharing can start again by itself after Haven is closed, even by you, and even if you have not moved; iOS decides when, so it is not guaranteed. iOS can wake Haven after you have moved a few hundred metres, and also when it refreshes apps in the background. After a restart, this happens only once you have also unlocked your phone. With \'While Using the App\', sharing stops when Haven is closed and stays stopped until you open it again.';
 
   @override
   String get locationDisclosureManage =>
@@ -987,6 +1007,14 @@ class AppLocalizationsEn extends AppLocalizations {
       'Haven can\'t create this circle: every relay it uses for circles is, or once was, on your own relay lists, so none of them can carry it.';
 
   @override
+  String get circleCreateRefusedCircleFull =>
+      'A new circle can’t start with everyone you chose. Nothing was sent, and no circle was created. Starting with fewer people may help.';
+
+  @override
+  String get circleCreateRefusedCircleFullOne =>
+      'A new circle can’t start with this person. Nothing was sent, and no circle was created.';
+
+  @override
   String addMemberTitle(String circleName) {
     return 'Add to $circleName';
   }
@@ -1060,6 +1088,14 @@ class AppLocalizationsEn extends AppLocalizations {
   @override
   String get memberCannotReceiveInvitations =>
       'Haven can’t invite everyone you chose, because it couldn’t find where to send at least one of their invitations. Ask the people you chose to check that their app can receive invitations, then try again.';
+
+  @override
+  String get addMemberCircleFull =>
+      'This circle has no room for this person. Nothing was sent, and nobody was added.';
+
+  @override
+  String get addMemberCircleFullSeveral =>
+      'This circle can’t take everyone you chose. Nothing was sent, and nobody was added. Fewer people may fit.';
 
   @override
   String get missedInvitationsShowWho => 'Show who';
@@ -1504,6 +1540,10 @@ class AppLocalizationsEn extends AppLocalizations {
       'This circle has ended, so nothing is shared with it any more. Leaving removes it from this phone.';
 
   @override
+  String get leaveRemovedCircleDialogBody =>
+      'You’re no longer in this circle, so nothing is shared with it. Leaving removes it from this phone.';
+
+  @override
   String get leaveCircleDialogAdminNote =>
       'You’re an admin of this circle. Before you leave, Haven tries to make another member an admin so the circle can keep working.';
 
@@ -1720,6 +1760,13 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get identitySetUpCta => 'Set Up Identity';
+
+  @override
+  String get identityUnreadableTitle => 'Identity Not Available Yet';
+
+  @override
+  String get identityUnreadableMessage =>
+      'Haven can’t read your identity on this phone right now. That doesn’t mean it is gone: Haven keeps trying and shows it here as soon as it can be read.';
 
   @override
   String get identityPublicKeyQrTitle => 'Public Key QR';
@@ -2151,6 +2198,13 @@ class AppLocalizationsEn extends AppLocalizations {
       'An admin ended this circle, so nothing is shared with it any more. Leave it to remove it from this phone.';
 
   @override
+  String get sharingHealthTitleRemoved => 'You’re no longer in this circle';
+
+  @override
+  String get sharingHealthBodyRemoved =>
+      'Nothing is shared with this circle any more. If you’re invited again, accepting the invitation brings it back. Leave it to remove it from this phone.';
+
+  @override
   String get sharingHealthQuarantineRetryHint =>
       'Tries to load this circle again';
 
@@ -2295,6 +2349,10 @@ class AppLocalizationsEn extends AppLocalizations {
   @override
   String get changeNoteWelcomeOwed =>
       'An invitation to this circle hasn’t gone through. Haven keeps sending it while the app is open, for up to a day after you invited them. If the person hasn’t joined by then, remove them and add them again.';
+
+  @override
+  String get changeNoteCircleFull =>
+      'An invitation waiting to be sent from this circle was cancelled: the circle can’t take everyone it would add. Nothing was sent, and nobody was added.';
 
   @override
   String get changeNoteUnreadLocation =>

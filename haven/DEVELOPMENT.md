@@ -8,6 +8,7 @@
 | [Android SDK](https://developer.android.com/studio) | Android build tools | Via Android Studio or command-line tools |
 | [Android NDK](https://developer.android.com/ndk) | Native development (for Rust FFI) | Installed automatically by Flutter |
 | [Rust](https://rustup.rs) ≥ 1.97.1 | `haven-core` and the FFI crate | `rustup toolchain install 1.97.1` — MDK v0.10.4's SQLCipher build (`libsqlite3-sys` from `rusqlite@5ae7fdf`) uses `cfg_select!`, which older compilers reject |
+| [Xcode](https://developer.apple.com/xcode/) 27 or newer (iOS only) | iOS builds, simulator and `RunnerTests` | Requires macOS Tahoe 26.6 or newer. The app targets iOS 15.0 and adopts UIScene; App Store Connect refuses an upload built below the iOS 27 SDK from April 2027, and CI builds every iOS job with the newest stable Xcode on GitHub's `xcode-27` image (`scripts/ci/check_ios_app_sdk.sh` checks the built bundle) |
 
 ### Flutter Installation
 
@@ -387,7 +388,7 @@ cleanly until `ZAPSTORE_SIGN_WITH` is set.
 
 iOS release builds are signed and uploaded to TestFlight automatically when you
 push a version tag (`vX.Y.Z`). All Apple-side work (Xcode, signing, upload) runs
-on a GitHub Actions **macOS runner** — you do not need a Mac. Signing uses
+on GitHub Actions' **`xcode-27` image** with its newest stable Xcode — you do not need a Mac. Signing uses
 [Fastlane Match](https://docs.fastlane.tools/actions/match/) (certificates stored,
 encrypted, in a separate private repo) and authenticates to App Store Connect with
 an **API key** (no Apple ID / 2FA). The build itself still goes through
@@ -397,7 +398,8 @@ guard always apply.
 Pipeline (in `.github/workflows/release-build.yml`, `ios` job): install signing
 assets read-only via Match → render the Team ID into `ios/ExportOptions.plist` →
 `scripts/build_release.sh ipa` (single archive: compiles the Rust pod, injects the
-key, obfuscates, exports a signed `.ipa`) → upload to TestFlight via
+key, obfuscates, exports a signed `.ipa`) → `check_ios_app_loadable.sh` and
+`check_ios_app_sdk.sh` on the archive's `Runner.app` → upload to TestFlight via
 `fastlane ios upload`. The build number is the GitHub Actions run number
 (`--build-number`), which is unique and monotonic — never set it in Fastlane (a
 `flutter build` regenerates `Generated.xcconfig` and would clobber it).
@@ -489,17 +491,21 @@ dart format --set-exit-if-changed . && dart analyze && flutter test
 
 CI enforces line-coverage thresholds (`.github/workflows/coverage.yml`): **80%**
 for Rust (`haven-core`), **50%** for Flutter (`haven`), plus the per-path floors
-in `scripts/ci/coverage_floors.txt`. The local gate runs **every gate that
-workflow can fail on** — both suites with coverage, both aggregates, the floors,
-the undeclared-skip check and the rollback-path flag-off run — so a green run
-here means a green run there.
+in `scripts/ci/coverage_floors.txt`. The FFI crate (`haven/rust_builder`,
+`frb_generated.rs` excluded) is measured in a job of its own; it has no fixed
+threshold, and its crate aggregate is the floor row `rust_builder|src/`, pinned
+and ratcheted like every other floor rather than blended into haven-core's 80%.
+The local gate runs **every gate that workflow can fail on** — all three suites
+with coverage, the aggregates, the floors, the undeclared-skip check and the
+rollback-path flag-off run — so a green run here means a green run there.
 
 ```bash
 scripts/ci/install_git_hooks.sh              # once per clone: enables the pre-commit hook
 scripts/ci/check_coverage.sh --static-only   # < 1 s  (runs on pre-commit)
-scripts/ci/check_coverage.sh                 # stacks in parallel, on demand (≈ 31 min, measured 2026-11-02 with --sequential)
-CHECK_FLUTTER=0 scripts/ci/check_coverage.sh # Rust (haven-core) only
-CHECK_RUST=0    scripts/ci/check_coverage.sh # Flutter (haven) only
+scripts/ci/check_coverage.sh                 # stacks in parallel, on demand (≈ 31 min measured 2026-11-02 with --sequential, plus rust_builder: ≈ 18 min cold, 11 warm, 2026-11-28)
+CHECK_FLUTTER=0 CHECK_RUST_BUILDER=0 scripts/ci/check_coverage.sh # Rust (haven-core) only
+CHECK_FLUTTER=0 CHECK_RUST=0         scripts/ci/check_coverage.sh # Rust (haven/rust_builder) only
+CHECK_RUST=0    CHECK_RUST_BUILDER=0 scripts/ci/check_coverage.sh # Flutter (haven) only
 ```
 
 `--static-only` needs no toolchain and no test run. It checks that every floor
@@ -512,9 +518,14 @@ red, and the one that used to take an 11-minute `llvm-cov` run to discover.
 ```bash
 scripts/ci/check_coverage_floors.sh --lint                 # what is wrong, and the number to write
 scripts/ci/check_coverage_floors.sh --lint --fix           # correct the mechanical ones
-scripts/ci/check_coverage_floors.sh --repin rust    haven-core/coverage.lcov
-scripts/ci/check_coverage_floors.sh --repin flutter haven/coverage/lcov_filtered.info
+scripts/ci/check_coverage_floors.sh --repin rust         haven-core/coverage.lcov
+scripts/ci/check_coverage_floors.sh --repin rust_builder haven/rust_builder/coverage.lcov
+scripts/ci/check_coverage_floors.sh --repin flutter      haven/coverage/lcov_filtered.info
 ```
+
+Each lcov is the `coverage.lcov` / `lcov_filtered.info` in the matching
+coverage job's uploaded report (`rust-coverage-report`,
+`rust-builder-coverage-report`, `flutter-coverage-report`).
 
 `--repin` only ever raises a floor. A path whose coverage **fell** is left
 alone: that needs tests, not a smaller number.

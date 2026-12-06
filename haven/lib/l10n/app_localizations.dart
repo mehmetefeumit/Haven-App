@@ -89,8 +89,7 @@ abstract class AppLocalizations {
   /// delegates.
   ///
   /// Returns a list of localizations delegates containing this delegate along with
-  /// GlobalMaterialLocalizations.delegate, GlobalCupertinoLocalizations.delegate,
-  /// and GlobalWidgetsLocalizations.delegate.
+  /// GlobalMaterialLocalizations.delegates.
   ///
   /// Additional delegates can be added by appending to this list in
   /// MaterialApp. This list does not have to be used at all if a custom list
@@ -98,9 +97,7 @@ abstract class AppLocalizations {
   static const List<LocalizationsDelegate<dynamic>> localizationsDelegates =
       <LocalizationsDelegate<dynamic>>[
         delegate,
-        GlobalMaterialLocalizations.delegate,
-        GlobalCupertinoLocalizations.delegate,
-        GlobalWidgetsLocalizations.delegate,
+        ...GlobalMaterialLocalizations.delegates,
       ];
 
   /// A list of this localizations delegate's supported locales.
@@ -467,6 +464,42 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'About'**
   String get settingsAboutTitle;
+
+  /// Title of the Settings hub row that opens the Diagnostic report page, and of that page's app bar. A diagnostic report is a short technical summary of the app's state that the user may choose to share in a bug report.
+  ///
+  /// In en, this message translates to:
+  /// **'Diagnostic report'**
+  String get diagnosticReportTitle;
+
+  /// First paragraph of the Diagnostic report page, above the report text. Explains what the report is for and why the report text below stays in English in every language (it is read by the app's maintainers). Do not translate the report text itself; only this explanation.
+  ///
+  /// In en, this message translates to:
+  /// **'A short summary of how sharing, invitations and relays are working on this device, to add to a bug report. The report itself is in English so the Haven team can read it.'**
+  String get diagnosticReportIntro;
+
+  /// Second paragraph of the Diagnostic report page, a privacy promise the code guarantees: the report holds no names, locations, cryptographic keys or relay server addresses, and the app never sends it; only the user decides whether to copy and share it. Translate every item in the list and keep both sentences as firm statements. Do not soften 'never sends it anywhere' (for example to 'usually does not' or 'tries not to'), and do not add items the sentence does not name.
+  ///
+  /// In en, this message translates to:
+  /// **'The report contains no names, locations, keys or relay addresses. Haven never sends it anywhere — you choose who sees it.'**
+  String get diagnosticReportPrivacy;
+
+  /// Screen-reader label of the progress indicator shown on the Diagnostic report page while the report is being put together on the device. Nothing is sent while this shows.
+  ///
+  /// In en, this message translates to:
+  /// **'Preparing the report'**
+  String get diagnosticReportBuilding;
+
+  /// Button label on the Diagnostic report page. Copies the report text shown above it to the device clipboard; it does not send or share it.
+  ///
+  /// In en, this message translates to:
+  /// **'Copy report'**
+  String get diagnosticReportCopy;
+
+  /// Confirmation shown briefly after the user copies the diagnostic report to the clipboard.
+  ///
+  /// In en, this message translates to:
+  /// **'Report copied'**
+  String get diagnosticReportCopied;
 
   /// Title of the debug-only switch tile that toggles the on-screen log overlay (visible only in debug builds).
   ///
@@ -1008,10 +1041,10 @@ abstract class AppLocalizations {
   /// **'Sharing keeps going when you swipe Haven away. After your phone restarts or Haven updates, sharing starts again by itself if Haven may use your location all the time (on Android 10 or older, if Haven may use your location at all). Otherwise, Haven shows a notification you can tap to resume. If Haven is force-stopped, sharing stays stopped until you open it.'**
   String get locationSettingsIntroAndroid;
 
-  /// iPhone only: rendered right after locationSettingsIntro on the location settings page. Own sharing starts again after Haven is closed ONLY under 'Always' (iOS never relaunches a While-Using app), only after movement (significant-change ~500 m, or leaving a 200 m region), only once protected data is readable after a restart (nothing runs before the first unlock), and only when iOS chooses to relaunch, so 'iOS allows it' and 'it is not guaranteed' are load-bearing. A sentence that names Haven being closed must carry, in that same sentence, either that sharing stops or the whole condition ('Always', the movement, iOS allowing it): a lint test judges each sentence alone. It must carry the same claim as locationDisclosureBackgroundIos, the consent sentence (a lint test ties them). Never claim timer-cadence sharing after a close. The quoted 'Always' and 'While Using the App' are the labels iOS Settings shows; use your locale's iOS labels. 'metres' is British spelling, matching this file.
+  /// iPhone only: rendered right after locationSettingsIntro on the location settings page. Own sharing starts again after Haven is closed ONLY under 'Always' (iOS never relaunches a While-Using app), only once protected data is readable after a restart (nothing runs before the first unlock), and only when iOS chooses to start Haven in the background, so 'iOS decides when' and 'it is not guaranteed' are load-bearing. Since owner decision D4 (2026-11-28) a process iOS starts in the background resumes it at the first location update it receives, and iOS hands Haven one at every background start: after the user moves (a significant change of about 500 m, or leaving a 200 m region) AND when iOS refreshes apps in the background, which needs no movement at all. So 'even if you have not moved' is load-bearing: never say or imply that sharing starts again only once the user has moved. A sentence that names Haven being closed must carry, in that same sentence, either that sharing stops or the whole condition ('Always', that no movement is needed, that iOS decides): a lint test judges each sentence alone. It must carry the same claim as locationDisclosureBackgroundIos, the consent sentence (a lint test ties them), including both things that wake Haven: moving a few hundred metres and iOS refreshing apps in the background. Never claim timer-cadence sharing after a close. The quoted 'Always' and 'While Using the App' are the labels iOS Settings shows; use your locale's iOS labels. 'metres' is British spelling, matching this file.
   ///
   /// In en, this message translates to:
-  /// **'With location set to \'Always\', sharing starts again by itself after Haven is closed, once you have moved a few hundred metres and iOS allows it. After your phone restarts, this happens only once you have also unlocked it. iOS decides when this happens, so it is not guaranteed. With \'While Using the App\', sharing stops when Haven is closed and starts again when you open it.'**
+  /// **'With location set to \'Always\', sharing can start again by itself after Haven is closed, even if you have not moved; iOS decides when, so it is not guaranteed. iOS can wake Haven after you have moved a few hundred metres, and also when it refreshes apps in the background. After your phone restarts, this happens only once you have also unlocked it. With \'While Using the App\', sharing stops when Haven is closed and starts again when you open it.'**
   String get locationSettingsIntroIos;
 
   /// Title of the background-sharing toggle tile.
@@ -1020,19 +1053,19 @@ abstract class AppLocalizations {
   /// **'Share in background'**
   String get locationSettingsToggleTitle;
 
-  /// Subtitle of the background-sharing toggle tile. MUST NOT say "when the app is closed": what happens after Haven is closed differs by platform and by permission (an Android restart needs 'all the time' location; an iPhone resumes only under 'Always', after movement, and not guaranteed), and one tile line has no room to qualify it. locationSettingsIntro and its platform sentence (locationSettingsIntroAndroid / locationSettingsIntroIos), directly ABOVE the toggle, are the one place that is stated.
+  /// Subtitle of the background-sharing toggle tile. MUST NOT say "when the app is closed": what happens after Haven is closed differs by platform and by permission (an Android restart needs 'all the time' location; an iPhone resumes only under 'Always', when iOS starts Haven in the background, and not guaranteed), and one tile line has no room to qualify it. locationSettingsIntro and its platform sentence (locationSettingsIntroAndroid / locationSettingsIntroIos), directly ABOVE the toggle, are the one place that is stated.
   ///
   /// In en, this message translates to:
   /// **'Keep sharing while Haven runs in the background'**
   String get locationSettingsToggleSubtitle;
 
-  /// iOS-only note shown when background sharing is on but the location permission is only 'While Using the App' (it renders behind sharingEnabled && iosLimited, and iosLimited is false off iOS, so its claims need only be true on iPhone). Sentence order is state, limit, advice, indicator consequence. Sentence 1: While-Using IS enough for background sharing while Haven keeps running, and the blue location bar is mandatory OS behaviour then (QA1965); keep the fragment 'with your current permission', which six widget tests locate. Sentence 2: iOS never relaunches a While-Using app, so a closed Haven shares nothing until it is opened. Sentence 3: what 'Always' buys since owner direction 2026-11-26: a location relaunch that resumes the user's own sharing, only after movement and only when iOS allows it (never promise it). Sentence 4: under a confirmed 'Always' with Precise Location on the bar can give way to the status-bar arrow; 'may' because on iOS 15/16, a provisional or iOS 17 'Always', or with Precise Location off, the bar stays. 'the bar' is an anaphor for the 'blue location bar' of sentence 1, and the arrow is the one locationSettingsIosIndicatorArrow names. No 'pause' or 'timer' word. Use your locale's iOS labels for 'Always'.
+  /// iOS-only note shown when background sharing is on but the location permission is only 'While Using the App' (it renders behind sharingEnabled && iosLimited, and iosLimited is false off iOS, so its claims need only be true on iPhone). Sentence order is state, limit, what 'Always' changes, indicator consequence. Sentence 1: While-Using IS enough for background sharing while Haven keeps running, and the blue location bar is mandatory OS behaviour then (QA1965); keep the fragment 'with your current permission', which six widget tests locate. Sentence 2: iOS never relaunches a While-Using app, so a closed Haven shares nothing until it is opened. Sentence 3: what 'Always', set for Haven in Settings, changes since owner decision D4 (2026-11-28): a background start by iOS resumes the user's own sharing, and one can come with no movement at all (a background app refresh), so it says 'even if you have not moved' and that iOS decides (never promise it). It names no distance: movement is not required, and a distance here would read as a condition. It states the consequence rather than urging the reader to choose 'Always'. Sentence 4: under a confirmed 'Always' with Precise Location on the bar can give way to the status-bar arrow; 'may' because on iOS 15/16, a provisional or iOS 17 'Always', or with Precise Location off, the bar stays. 'the bar' is an anaphor for the 'blue location bar' of sentence 1, and the arrow is the one locationSettingsIosIndicatorArrow names. No 'pause' or 'timer' word. Use your locale's iOS labels for 'Always'.
   ///
   /// In en, this message translates to:
-  /// **'Sharing keeps working in the background with your current permission, and iOS shows its blue location bar at the top of the screen while it does. If Haven is closed, sharing stops until you open it again. Choose \'Always\' for Haven in Settings so sharing can start again by itself after Haven is closed, once you have moved a few hundred metres and iOS allows it. Under \'Always\', iOS may show its location arrow in the status bar instead of the bar.'**
+  /// **'Sharing keeps working in the background with your current permission, and iOS shows its blue location bar at the top of the screen while it does. If Haven is closed, sharing stops until you open it again. With \'Always\' for Haven in Settings, sharing can start again by itself after Haven is closed, even if you have not moved; iOS decides when. Under \'Always\', iOS may show its location arrow in the status bar instead of the bar.'**
   String get locationSettingsIosLimitedNote;
 
-  /// Standing advisory on the location settings page, both platforms, while background sharing is on and the user accepted an OLDER background disclosure (before version 2) — including after they chose 'Not now' when it was re-shown. Without it the intro above would be false for this reader in the reassuring direction: it says sharing starts again by itself, and for them it does not. It must not say sharing is off or broken: it keeps working while Haven runs, exactly as before. Paired with locationSettingsResumeConsentAction, which re-opens the notice.
+  /// Standing advisory on the location settings page, both platforms, while background sharing is on and the user accepted a background disclosure OLDER than this platform's resume needs (before version 2 on Android; before version 3 on iPhone, where version 3 added sharing that starts again without movement) — including after they chose 'Not now' when it was re-shown. Without it the intro above would be false for this reader in the reassuring direction: it says sharing starts again by itself, and for them it does not. It must not say sharing is off or broken: it keeps working while Haven runs, exactly as before. Paired with locationSettingsResumeConsentAction, which re-opens the notice.
   ///
   /// In en, this message translates to:
   /// **'Background sharing is on. If it stops, for example when your phone restarts, Haven will not start it again by itself until you agree to the updated background-sharing notice.'**
@@ -1134,10 +1167,10 @@ abstract class AppLocalizations {
   /// **'This app uses location data to enable sharing with your circles even when the app is closed or not in use.'**
   String get locationDisclosureBackgroundAndroid;
 
-  /// Background-use sentence of the location disclosure dialog on iOS (consent record, background-disclosure version 2: changing what it claims requires bumping kBackgroundDisclosureVersion; splitting a sentence without changing the claim does not). Sentence 1 keeps the three Play elements: the data, that the use is background, and the purpose. The rest states exactly when Haven resumes the user's OWN sharing after it is closed, one condition per sentence: only under 'Always' and after movement, and only when iOS allows it (sentence 2, which names the closed state and so must carry the whole condition itself: a lint test judges each sentence alone); never before the first unlock after a restart (sentence 3); not guaranteed (sentence 4, load-bearing). 'even by you' discloses that a swipe-away does not stop it (owner-directed 2026-11-26). The last sentence states the While-Using limit, because iOS never relaunches a While-Using app. It must carry the same claim as locationSettingsIntroIos (a lint test ties them). The quoted labels are the ones iOS Settings shows; use your locale's iOS labels.
+  /// Background-use sentence of the location disclosure dialog on iOS (consent record, background-disclosure version 3: changing what it claims requires bumping kBackgroundDisclosureVersion; splitting a sentence without changing the claim does not. Version 2 said sharing started again only once the user had moved, which owner decision D4, 2026-11-28, made false). Sentence 1 keeps the three Play elements: the data, that the use is background, and the purpose. The rest states exactly when Haven resumes the user's OWN sharing after it is closed, one condition per sentence: only under 'Always', even if the user has not moved, and only when iOS decides, so not guaranteed (sentence 2, which names the closed state and so must carry the whole condition itself: a lint test judges each sentence alone); what wakes Haven in the background — moving a few hundred metres, and iOS refreshing apps in the background, which needs no movement (sentence 3); never before the first unlock after a restart (sentence 4). 'even by you' discloses that a swipe-away does not stop it (owner-directed 2026-11-26). 'even if you have not moved' is what version 3 added: never say or imply that sharing waits for movement. The last sentence states the While-Using limit, because iOS never relaunches a While-Using app. It must carry the same claim as locationSettingsIntroIos (a lint test ties them). The quoted labels are the ones iOS Settings shows; use your locale's iOS labels.
   ///
   /// In en, this message translates to:
-  /// **'This app uses location data to enable sharing with your circles even when Haven is in the background and you are not using it. If location is set to \'Always\' and Haven is closed, even by you, Haven starts sharing again by itself once you have moved a few hundred metres and iOS allows it. After a restart, this happens only once you have also unlocked your phone. iOS decides when, so it is not guaranteed. With \'While Using the App\', sharing stops when Haven is closed and stays stopped until you open it again.'**
+  /// **'This app uses location data to enable sharing with your circles even when Haven is in the background and you are not using it. If location is set to \'Always\', sharing can start again by itself after Haven is closed, even by you, and even if you have not moved; iOS decides when, so it is not guaranteed. iOS can wake Haven after you have moved a few hundred metres, and also when it refreshes apps in the background. After a restart, this happens only once you have also unlocked your phone. With \'While Using the App\', sharing stops when Haven is closed and stays stopped until you open it again.'**
   String get locationDisclosureBackgroundIos;
 
   /// Closing line of the location disclosure dialog, rendered only when background sharing is being requested (onboarding setup and the Settings toggle): the user stays in control and can withdraw this consent. It is a claim about a control that must really exist — the 'Share in background' toggle on the Location settings page — so the arrow-separated path is a navigation breadcrumb naming that screen and must match the labels this locale uses for it (see locationSettingsTitle). It is about BACKGROUND sharing only: foreground sharing has no off switch, which locationDisclosureSharing states, so never widen this to 'turn sharing off'.
@@ -1158,7 +1191,7 @@ abstract class AppLocalizations {
   /// **'Not now'**
   String get locationDisclosureNotNow;
 
-  /// Lead paragraph of the location disclosure dialog in re-confirm mode only: shown once to a user with background sharing on who accepted the background disclosure before version 2. Platform-neutral; the platform detail is in the background sentence below it. It says 'after it has stopped', never 'after it is closed': on Android a swipe does not stop sharing and a force-stop never restarts it, so 'closed' would mislead there, while 'stopped ... until you open Haven' is true on both platforms. It names the dismissal button verbatim, so 'Not now' must be your locale's locationDisclosureNotNow. It must NOT say that 'Not now' turns sharing off or stops it: background sharing keeps working while Haven runs; only the start-again-by-itself is withheld.
+  /// Lead paragraph of the location disclosure dialog in re-confirm mode only: shown once to a user with background sharing on whose accepted background disclosure is older than this platform's resume needs (before version 2 on Android; before version 3 on iPhone, so it also reaches an iPhone user who accepted version 2: for them what changed is that sharing can now also start again without movement, which 'in the cases described below' points at). Platform-neutral; the platform detail is in the background sentence below it. It says 'after it has stopped', never 'after it is closed': on Android a swipe does not stop sharing and a force-stop never restarts it, so 'closed' would mislead there, while 'stopped ... until you open Haven' is true on both platforms. It names the dismissal button verbatim, so 'Not now' must be your locale's locationDisclosureNotNow. It must NOT say that 'Not now' turns sharing off or stops it: background sharing keeps working while Haven runs; only the start-again-by-itself is withheld.
   ///
   /// In en, this message translates to:
   /// **'Background sharing has changed since you turned it on. Haven can now start sharing again by itself after it has stopped, for example after your phone restarts, in the cases described below. If you choose \'Not now\', background sharing keeps working as before, but after it has stopped, it stays stopped until you open Haven.'**
@@ -1488,7 +1521,7 @@ abstract class AppLocalizations {
   /// **'Couldn\'t finish checking this public key. Check your connection and try again.'**
   String get memberLookupIncomplete;
 
-  /// Generic member validation error shown on an unexpected failure.
+  /// Generic message shown on an unexpected failure: beside a member in the create-circle and add-member lists, and on the Diagnostic report page when the report cannot be put together.
   ///
   /// In en, this message translates to:
   /// **'Something went wrong'**
@@ -1602,6 +1635,18 @@ abstract class AppLocalizations {
   /// **'Haven can\'t create this circle: every relay it uses for circles is, or once was, on your own relay lists, so none of them can carry it.'**
   String get circleCreateRefusedNoLocationRelay;
 
+  /// Error shown on the naming step when creating a circle with two or more people is refused because the invitation that starts it would be too large to be carried. Haven made nothing and sent nothing. Fewer people usually fit, but not always (one person's invitation alone can be too large), so the advice is a possibility, never a promise; the only advice is the one in the English text. Never claim a circle can never have this many people, and never claim the number of people is the cause. Keep it calm and definitive. Never state a number of people or members, never mention relays or servers, and never say 'delivered'.
+  ///
+  /// In en, this message translates to:
+  /// **'A new circle can’t start with everyone you chose. Nothing was sent, and no circle was created. Starting with fewer people may help.'**
+  String get circleCreateRefusedCircleFull;
+
+  /// Error shown on the naming step when creating a circle with exactly one other person is refused because the invitation that starts it would be too large to be carried: this person's invitation is unusually large. Haven made nothing and sent nothing. Nothing the user can change fixes it, so give no advice and never suggest trying again; the only advice is the one in the English text (none). It is nobody's fault: never blame the person. 'This person' is gender-neutral. Never state a number, never mention relays or servers, and never say 'delivered'.
+  ///
+  /// In en, this message translates to:
+  /// **'A new circle can’t start with this person. Nothing was sent, and no circle was created.'**
+  String get circleCreateRefusedCircleFullOne;
+
   /// Title of the add-member page (AppBar), naming the circle members are being added to. {circleName} is the user-chosen circle name.
   ///
   /// In en, this message translates to:
@@ -1655,6 +1700,18 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Haven can’t invite everyone you chose, because it couldn’t find where to send at least one of their invitations. Ask the people you chose to check that their app can receive invitations, then try again.'**
   String get memberCannotReceiveInvitations;
+
+  /// Error snackbar when adding exactly one person to an existing circle is refused because the invitation would be too large to be carried. Haven undid the change before anything left the phone. The cause can be the circle's size or this person's unusually large invitation, so never say the circle is full and never claim it can take nobody else. It is not a failure and not anyone's fault: keep it calm and definitive; give no advice and never suggest trying again (the only advice is the one in the English text: none). 'This person' is gender-neutral. Never state a number of people or members, never mention relays or servers, and never say 'delivered'.
+  ///
+  /// In en, this message translates to:
+  /// **'This circle has no room for this person. Nothing was sent, and nobody was added.'**
+  String get addMemberCircleFull;
+
+  /// Error snackbar when adding two or more people to an existing circle at once is refused because the one invitation they share would be too large to be carried. Haven undid the change before anything left the phone. Fewer people usually fit, but not always (the circle may have no room for even one more), so the advice is a possibility, never a promise; the only advice is the one in the English text. Never claim the circle can take none of them, and never promise that adding them one by one works. Keep it calm and definitive. Never state a number of people or members, never mention relays or servers, and never say 'delivered'.
+  ///
+  /// In en, this message translates to:
+  /// **'This circle can’t take everyone you chose. Nothing was sent, and nobody was added. Fewer people may fit.'**
+  String get addMemberCircleFullSeveral;
 
   /// Action button on the snackbar that reports how many invitations were sent so far when some were not yet (nameCircleCreatedSentSoFarSnack). It opens a list of the people whose invitation is still being sent. Keep it short: it sits under the snackbar text.
   ///
@@ -2256,6 +2313,12 @@ abstract class AppLocalizations {
   /// **'This circle has ended, so nothing is shared with it any more. Leaving removes it from this phone.'**
   String get leaveDisbandedCircleDialogBody;
 
+  /// Body of the leave dialog, instead of leaveCircleDialogBody, for a circle the person using this phone was removed from (see sharingHealthTitleRemoved). True because leaving it only removes it from this phone: nothing is sent and no one is told. Must not say or hint who removed them, and must not promise they can rejoin. 'Leaving' must match leaveCircleConfirm / circleDetailsLeaveCircle. Gender-neutral address.
+  ///
+  /// In en, this message translates to:
+  /// **'You’re no longer in this circle, so nothing is shared with it. Leaving removes it from this phone.'**
+  String get leaveRemovedCircleDialogBody;
+
   /// Second paragraph of the leave dialog for an admin of a circle with at least one other member. Say 'tries': after about a day the leave completes even if the hand-over did not reach the relays. 'Admin' must match circleMemberAdmin.
   ///
   /// In en, this message translates to:
@@ -2513,6 +2576,18 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Set Up Identity'**
   String get identitySetUpCta;
+
+  /// Title of the card shown on the Identity page while the phone's secure storage cannot be read (for example just after a restart, before the phone is unlocked). The identity is NOT known to be lost: the title must not suggest it is gone, deleted or missing, and must not ask the user to do anything. 'Yet' signals that it is expected to appear.
+  ///
+  /// In en, this message translates to:
+  /// **'Identity Not Available Yet'**
+  String get identityUnreadableTitle;
+
+  /// Body of the card shown on the Identity page while the phone's secure storage cannot be read. Every claim is literal: Haven cannot read the identity at this moment; this is not evidence that it is lost; Haven retries by itself and the identity appears on this page without the user doing anything. Do not suggest the identity is lost or deleted, and do not suggest creating, importing or deleting one — the card offers no button. Calm, plain register. 'Haven' is intentionally English (brand name).
+  ///
+  /// In en, this message translates to:
+  /// **'Haven can’t read your identity on this phone right now. That doesn’t mean it is gone: Haven keeps trying and shows it here as soon as it can be read.'**
+  String get identityUnreadableMessage;
 
   /// Title of the Public Key QR subpage tile on the Identity page (and the QR page AppBar).
   ///
@@ -3222,6 +3297,18 @@ abstract class AppLocalizations {
   /// **'An admin ended this circle, so nothing is shared with it any more. Leave it to remove it from this phone.'**
   String get sharingHealthBodyDisbanded;
 
+  /// Title of the sharing status card in Circle details when the person using this phone is no longer a member of the circle: they were removed from it, and did not ask to leave. Calm and plain, gender-neutral address. Must not say or hint WHO removed them, and must not blame anyone. Do not soften it into 'paused' or 'having trouble': they are out of the circle.
+  ///
+  /// In en, this message translates to:
+  /// **'You’re no longer in this circle'**
+  String get sharingHealthTitleRemoved;
+
+  /// Shown in the sharing status card at the top of the Circle details sheet (circleDetailsTitle) and spoken as one sentence with its title by a screen reader. Body under sharingHealthTitleRemoved. True because this phone sends nothing to the circle and can read nothing new from it; accepting a new invitation to the same circle restores it here; leaving only removes it from this phone and sends nothing. 'Leave' must match leaveCircleConfirm / the sheet's Leave button (circleDetailsLeaveCircle), which is just below this card. Do not name who removed them. 'If' is load-bearing: do not promise that anyone will invite them again. The card has no button.
+  ///
+  /// In en, this message translates to:
+  /// **'Nothing is shared with this circle any more. If you’re invited again, accepting the invitation brings it back. Leave it to remove it from this phone.'**
+  String get sharingHealthBodyRemoved;
+
   /// Accessibility hint spoken for the Try Again button on the banner shown when Haven could not load a circle (sharingHealthTitleQuarantined). Says what the button does: it tries to load the circle again. Must not promise it will work.
   ///
   /// In en, this message translates to:
@@ -3443,6 +3530,12 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'An invitation to this circle hasn’t gone through. Haven keeps sending it while the app is open, for up to a day after you invited them. If the person hasn’t joined by then, remove them and add them again.'**
   String get changeNoteWelcomeOwed;
+
+  /// One line of the change card. An invitation that had been waiting its turn was cancelled before it was sent, because the circle cannot take everyone it would add (the invitation would be too large to be carried). Nobody was added. Never state a number of people or members (the limit is a size, not a count), never mention relays or servers, never suggest removing and adding anyone again, and never say 'delivered'.
+  ///
+  /// In en, this message translates to:
+  /// **'An invitation waiting to be sent from this circle was cancelled: the circle can’t take everyone it would add. Nothing was sent, and nobody was added.'**
+  String get changeNoteCircleFull;
 
   /// Information line in the change card (no button; it clears by itself). Some updates sent to the circle could not be opened on this phone. Do not say whose they were.
   ///

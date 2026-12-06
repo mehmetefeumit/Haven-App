@@ -1,12 +1,13 @@
 /// The e2e-integration lane builds exactly the targets it drives, and both
-/// include the Welcome redelivery scenario.
+/// include the Welcome redelivery and the online onboarding scenarios.
 ///
 /// The two lists live in different files (`build-integration-apks.sh`
 /// builds, `e2e-integration.yml` drives). A target built but never driven
 /// reports nothing; one driven but never built fails at install, far from
 /// its cause. The redelivery scenario is the one proof, on a device, that an
-/// owed Welcome is sent again as the same event; a lane that lost it would
-/// stay green.
+/// owed Welcome is sent again as the same event; the onboarding scenario is the
+/// one run of first-run onboarding against relays. A lane that lost either
+/// would stay green.
 library;
 
 import 'dart:io';
@@ -14,6 +15,7 @@ import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 
 const _redelivery = 'integration_test/welcome_redelivery_test.dart';
+const _onboarding = 'integration_test/onboarding_online_test.dart';
 const _driveStep = 'script: bash tooling/e2e/ci/run-with-deadline.sh';
 
 Set<String> _built() => RegExp(
@@ -46,5 +48,10 @@ void main() {
   test('the Welcome redelivery scenario is built and driven', () {
     expect(_driven(), contains(_redelivery));
     expect(_built(), contains(_redelivery));
+  });
+
+  test('the online onboarding scenario is built and driven', () {
+    expect(_driven(), contains(_onboarding));
+    expect(_built(), contains(_onboarding));
   });
 }
