@@ -48,6 +48,11 @@ const _exempt = <String, String>{
   // Retired by a login's own line, and deliberately kept — wiped and
   // latched — across a logout, so every logged-out read fails closed.
   'circleServiceProvider': 'retired at login by its own invalidation',
+  // Auto-disposed when its page closes, and a logout starts on another page
+  // (Identity), so it is never alive across one. Not in the set: in a debug
+  // build Riverpod mounts a provider to invalidate it, which would assemble a
+  // report at every logout.
+  'diagnosticReportProvider': 'auto-disposed with its page',
 };
 
 /// The `ref.read(…)` arguments [build] evaluates itself — not inside a
@@ -205,9 +210,9 @@ Map<String, List<String>> _providersIn(String source) {
           }
         }
         // `NotifierProvider(Controller.new)`: the notifier's own `build`.
-        final notifier = RegExp(r'^(\w+)\.new$').firstMatch(
-          argument.toSource(),
-        );
+        final notifier = RegExp(
+          r'^(\w+)\.new$',
+        ).firstMatch(argument.toSource());
         if (notifier != null) build = builds.byClass[notifier.group(1)];
       }
       // A provider this cannot find a build for still exists; it has no
@@ -278,8 +283,7 @@ void main() {
       );
     });
 
-    test('a read inside a closure the build only creates is not a capture',
-        () {
+    test('a read inside a closure the build only creates is not a capture', () {
       expect(
         _capturing(
           _providersIn(
@@ -355,11 +359,9 @@ void f(A a, String n) {
 
     setUpAll(() {
       providers = {
-        for (final file
-            in Directory('lib/src/providers')
-                .listSync()
-                .whereType<File>()
-                .where((f) => f.path.endsWith('.dart')))
+        for (final file in Directory(
+          'lib/src/providers',
+        ).listSync().whereType<File>().where((f) => f.path.endsWith('.dart')))
           ..._providersIn(file.readAsStringSync()),
       };
       final scope = File(
@@ -391,7 +393,8 @@ void f(A a, String n) {
           roots: {..._baseRoots, ...scoped},
         ),
         isEmpty,
-        reason: "each of these goes on holding the previous identity's value "
+        reason:
+            "each of these goes on holding the previous identity's value "
             'after a logout and a login: add it to `identityScopedProviders`, '
             'or read the value at each use',
       );
@@ -399,10 +402,9 @@ void f(A a, String n) {
 
     test('the router and the engine factory read at each use', () {
       expect(providers['liveEventRouterProvider'], isEmpty);
-      expect(
-        providers['subscriptionServiceProvider'],
-        ['liveEventRouterProvider'],
-      );
+      expect(providers['subscriptionServiceProvider'], [
+        'liveEventRouterProvider',
+      ]);
     });
 
     test('the onboarding screens are built only on the onboarding pages', () {
@@ -464,7 +466,8 @@ void f(A a, String n) {
           'lib/src/providers/identity_provider.dart': 2,
           'lib/src/services/nostr_identity_service.dart': 2,
         },
-        reason: 'a login reached from outside onboarding can run under a '
+        reason:
+            'a login reached from outside onboarding can run under a '
             'mounted MapShell, whose engine restarts would carry the last '
             "identity's circle set into the next one's session",
       );
@@ -489,7 +492,8 @@ void f(A a, String n) {
       expect(
         'ref.invalidate(circleServiceProvider)'.allMatches(source),
         hasLength(2),
-        reason: 'a logout must leave the wiped, latched circle service in '
+        reason:
+            'a logout must leave the wiped, latched circle service in '
             'place',
       );
     });

@@ -102,6 +102,9 @@ abstract final class ScenarioHarness {
         relayUrl,
       ],
       profileRelays: profileRelays,
+      discoveryRelays: discoveryRelayUrl.isEmpty
+          ? null
+          : <String>[discoveryRelayUrl],
       harnessOnlyRelays: <String>[
         if (gatedInboxConfigured) gatedStoreProbeUrl,
       ],

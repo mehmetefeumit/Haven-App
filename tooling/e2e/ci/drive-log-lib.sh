@@ -1880,7 +1880,7 @@ bash "${INNER}" "${target}" || rc=$?'
   _dl_expect_wiring_rc 39c 0 "${wtree}"
 
   # (39d) An arithmetic `<<` must not open one either. Verbatim the shape at
-  #       run-single-avd-scenario.sh:143-144 and setup-network-guard.sh:411,
+  #       run-single-avd-scenario.sh:143-144 and setup-network-guard.sh's _ipv4_to_int,
   #       including the CONTINUATION line — whose own text carries no `$((`, so
   #       nothing on it says "arithmetic" except the operand itself. Two rules
   #       share the work and both are pinned here: `24)` and `8)` are rejected

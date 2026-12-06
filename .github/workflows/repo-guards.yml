@@ -478,7 +478,13 @@
 #     build), must be an unconditional step whose whole command is the check,
 #     and the gate's
 #     RunnerTests step must fail a failed or empty run and scan its summary
-#     before printing it.
+#     before printing it. Nothing is built for a tag before its predecessors'
+#     upgrade fixtures are found in the tree.
+#
+#   Upgrade fixture present           scripts/ci/check_upgrade_fixture_present.sh
+#     Only the self-test runs here; release-build.yml runs the check on the
+#     tag, for the releases the launch gates upgrade it from. A release whose
+#     predecessor's fixture was never committed cannot be tagged.
 #
 #   Network retry is classified       scripts/ci/retry_on_network_failure.sh
 #     The iOS builds on the release path (the launch gate's config pass and
@@ -1591,6 +1597,13 @@ jobs:
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         run: bash scripts/ci/check_release_launch_gated.sh --self-test
 
+      # release-build.yml runs it on the tag, against the tagged tree; here only
+      # its fixtures: a complete fixture passes, a missing directory or store
+      # fails, and a tag that is not vMAJOR.MINOR.PATCH is misuse.
+      - name: Upgrade fixture present self-test
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash scripts/ci/check_upgrade_fixture_present.sh --self-test
+
       # otool/nm text fixtures: an unresolvable dylib, a Rust framework missing
       # one bridge export, and a vacuous bundle each fail; the load check runs
       # for real on the archive in release-build.yml and on the simulator app
@@ -2253,9 +2266,10 @@ jobs:
       # deadline and uploads only after it (L4); every such job also scans in a
       # step of its own that the drive's outcome cannot switch off (L7); the
       # profiles nest over (scenario, arm) pairs (L5); the TOML's deadline
-      # equals the workflow's literal (L6); and soak-nightly.yml calls the
-      # nightly profile with per-slot seeds, off every other cron,
-      # non-cancelling, each checkout granted, one artifact name per slot (L8).
+      # equals the workflow's literal (L6); and soak-nightly.yml and
+      # soak-weekly.yml call the nightly and the weekly profile with per-slot
+      # seeds, off every other cron, non-cancelling, each checkout granted,
+      # one artifact name per slot (L8).
       - name: Soak lane is reached and its numbers agree
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         run: bash scripts/ci/check_soak_lane_reachable.sh
@@ -2726,15 +2740,16 @@ jobs:
       # installed, a loopback probe observed, a deliberate egress to
       # 192.0.2.1 observed) can only be proven on a real runner and are
       # enforced there at install time. What belongs HERE is everything that
-      # decides a VERDICT off-kernel: the CIDR matcher, the two allow-list
-      # shapes that would silently turn enforce mode into a no-op (a default
-      # route; an IPv6 CIDR the matcher cannot evaluate), the kernel-line
-      # parser against real `iptables -j LOG` output, and all four report
-      # verdicts — including the two that must NOT be confused, an empty
+      # decides a verdict or a label off-kernel: the CIDR matcher, the
+      # allow-list shapes that would hide every class from the report (a
+      # default route; an IPv6 CIDR the matcher cannot evaluate), the
+      # kernel-line parser against real `iptables -j LOG` output, the report's
+      # exit codes — including the two that must NOT be confused, an empty
       # capture (rc 3, "no evidence") versus an empty EXTERNAL set (rc 0, the
-      # healthy hermetic result). It also parses the checked-in
-      # egress-allowlist.txt, so a broken allow-list is caught now rather than
-      # on the day someone attempts the flip to enforcement.
+      # healthy hermetic result) — its labels by socket UID and closing summary
+      # of unlisted classes (never a failure), and the refusal of
+      # HAVEN_EGRESS_MODE=enforce (the guard only observes). It also parses
+      # the checked-in egress-allowlist.txt, which every install validates.
       - name: E2E harness self-test (egress guard)
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         run: bash tooling/e2e/ci/setup-network-guard.sh --self-test
@@ -2835,13 +2850,16 @@ jobs:
       # selectors do not know (rc 2) or that is not the Photo Picker (rc 1), a
       # photo that is late or lost after a restart, background sharing that
       # will not turn on, no leg reaching MapShell (rc 2), a gallery the device
-      # would not seed (rc 2) or never answered for (rc 3) — and no picker
-      # description ever reaches a transcript.
+      # would not seed (rc 2) or never answered for (rc 3), Google Play
+      # services on the AOSP job's device (rc 2) — and no picker description
+      # ever reaches a transcript.
       #
       # Its stub device answers on a call-counting clock, so nothing in it
       # waits on time; it is ~150 fixtures of process churn, 305-492 s over 81
       # runs since b0be108 (2026-11-21..27, bimodal by runner), over the old 8-minute cap
-      # on the slow ones (run 45921320644). 12 is ~1.5x that worst.
+      # on the slow ones (run 45921320644). 12 is ~1.5x that worst. The AOSP
+      # job's 11 fixtures, one a full healthy run, add ~4.5% (measured locally,
+      # 2026-12-04: 795 s in all), ~515 s at that worst: still ~1.4x under 12.
       - name: E2E harness self-test (Android launch gate)
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         timeout-minutes: 12
