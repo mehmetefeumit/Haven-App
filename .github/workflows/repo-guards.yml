@@ -2551,6 +2551,13 @@ jobs:
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         run: bash tooling/e2e/ci/run-android-resume.sh --self-test
 
+      # The in-guest app egress gate on e2e-android, against a stubbed adb and
+      # guest: each verdict and each way the gate itself can break, and the
+      # lane's wiring.
+      - name: E2E harness self-test (in-guest app egress gate)
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash tooling/e2e/ci/app-egress-gate.sh --self-test
+
       - name: E2E harness self-test (secret-leak scanner)
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         run: bash tooling/e2e/ci/scan-logs-for-secrets.sh --self-test
