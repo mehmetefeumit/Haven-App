@@ -205,6 +205,12 @@ const _allowedSites = <String, int>{
           'BackgroundSharingNotifier.bound':
       1,
   'lib/src/providers/identity_provider.dart#IdentityNotifier.stopBudget': 1,
+  // The re-read of identity storage past onboarding while it cannot say
+  // whether a key is stored: a storage read, never the engine. It runs only
+  // while MapShell or the Identity page listens, in the background too (so
+  // sharing can start once storage answers), and stops at an answer or when
+  // the last listener goes.
+  'lib/src/providers/identity_provider.dart#readLater': 1,
   'lib/src/providers/join_watcher_provider.dart#'
           'JoinWatcherNotifier._scheduleTick':
       1,
@@ -286,7 +292,7 @@ const _allowedSites = <String, int>{
 
 /// The sum of [_allowedSites]: a second pin, so an edit that moves a count
 /// from one site to another is still a visible change of this number.
-const _allowedTotal = 49;
+const _allowedTotal = 50;
 
 /// The sites of [_allowedSites] that reach the MLS or the live-sync engine,
 /// reviewed by hand: the existing wakes. A timer's callback reaches through
