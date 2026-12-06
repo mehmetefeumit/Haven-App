@@ -206,7 +206,8 @@ Usage:
                             [--discovery-relay <url>]... \
                             [--identity-pubkey <hex64>]... \
                             [--mls-group-id <hex>]... \
-                            [--expect-mls-group-ids <n>]
+                            [--expect-mls-group-ids <n>] \
+                            [--c51-precondition-not-asserted <reason>]
   check-wire-correlation.sh --self-test
 
 --pool declares the publish targets a kind is ALLOWED to reach (C5.6). At least
@@ -248,6 +249,11 @@ a rotated sidecar or a broken declaration leaves C5.8 looking exactly as busy
 over fewer values. A mismatch either way is a META-FLOOR. Optional: without it
 the completeness of the needle set is simply not checked, and the summary line
 says so.
+
+--c51-precondition-not-asserted waives C5.1's floor (one connection serving two
+circles) for a lane whose scenario never has the app serve two circles at once;
+the collision check itself still runs. The reason is printed as an advisory on every run and
+the success banner drops C5.1 from what it claims.
 EOF
 }
 
@@ -444,7 +450,7 @@ normalize() {
 # what the guard is allowed to say.
 evaluate() {
   local stream="$1" pools="$2" discovery="$3" exclude="$4" identity="$5" mlsids="$6"
-  local mls_not_asserted="${7:-}" expect_mlsids="${8:-null}" prog
+  local mls_not_asserted="${7:-}" expect_mlsids="${8:-null}" c51_not_asserted="${9:-}" prog
   prog="$(mktemp)"
   cat > "${prog}" <<'JQPROG'
 
@@ -766,7 +772,7 @@ evaluate() {
     # Array concatenation, never `\(a) + \(b)` over two `if … else empty end`
     # arms: `empty + "text"` is EMPTY in jq, so a stream-valued `+` would
     # DELETE the precondition message on exactly the runs that have one.
-    | ( (if (($c51multi | length) == 0) then
+    | ( (if (($c51multi | length) == 0) and ($c51NotAsserted == "") then
           [ "C5.1 precondition: no single connection PUBLISHED an application kind-445 (a 445 carrying `expiration`) for two distinct groups below the sentinel — \($c51byConn | length) publishing connection(s), the widest covering \([ 0, ($c51byConn[] | .groups) ] | max) group(s), over \($appH | length) app-publishing group(s) in the journal as a whole. A created_at collision is a statement about ONE device serving two circles, so a run in which no device ever served two circles cannot exhibit it and its silence is not evidence. Commits and proposals do NOT count towards this floor: they carry no inner timestamp and keep the wrap-time default (transport-nostr-peeler/src/peeler.rs:166), so a device whose second group emitted only commits would satisfy a naive \">=2 distinct h\" floor while proving nothing about the timestamp binding — which is exactly where the leak lives. Either the scenario never put the app in two circles at once with location sharing live, or the publishes it made were split across connections — which would ALSO break the attribution this invariant is partitioned by. Fix the SCENARIO (or the attribution), not this floor." ]
          else [] end)
       + (if (($c51blind | length) > 0) then
@@ -1256,6 +1262,9 @@ evaluate() {
         violations: ($c51viol + $c52viol + $c53viol + $c54viol + $c55viol + $c56viol
                      + $c57viol + $c58viol + $c59viol + $c510viol + $c511viol),
         advisories: ($advisories
+          + (if $c51NotAsserted != "" then
+               [ "C5.1 PRECONDITION NOT ASSERTED (declared by the lane): \($c51NotAsserted). The collision check still ran over every connection, but no connection was required to serve two circles, so a clean C5.1 here says nothing about a device in two circles. This line is printed on EVERY run by design — it is the record that a precondition was waived, not an absence to be inferred." ]
+             else [] end)
           + (if ($mlsNotAsserted != "") and (($s445 | length) > 0) then
                [ "C5.8 NOT ASSERTED (declared by the lane): \($mlsNotAsserted). \($s445 | length) kind-445(s) were published below the sentinel and were NOT scanned for a leaked real MLS group id, because the lane declared it cannot supply one. Security Rule 4 is therefore asserted for this run ONLY by the in-drive _assertWirePrivacyInvariants, which is narrower: it reads back a single circle's kind-445 stream and says nothing about 1059/30443/10002/0. This line is printed on EVERY run by design — it is the record that an invariant was skipped, not an absence to be inferred." ]
              else [] end)),
@@ -1293,6 +1302,7 @@ JQPROG
     --argjson mlsGroupIds "${mlsids}" \
     --argjson expectMlsGroupIds "${expect_mlsids}" \
     --arg mlsNotAsserted "${mls_not_asserted}" \
+    --arg c51NotAsserted "${c51_not_asserted}" \
     --argjson retentionSecs "${RETENTION_SECS}" \
     -f "${prog}" -- "${stream}"
   local rc=$?
@@ -1309,6 +1319,7 @@ main() {
   local -a journals=()
   local pool_lines="" disc_lines="" excl_lines="" idpk_lines="" mlsid_lines=""
   MLS_NOT_ASSERTED=""
+  C51_NOT_ASSERTED=""
   # `null` until a lane declares one: an absent cross-check must read as absent,
   # never as a comparison against zero.
   EXPECT_MLS_IDS="null"
@@ -1372,6 +1383,11 @@ main() {
           usage; exit "${RC_USAGE}"
         fi
         idpk_lines+="$2"$'\n'; shift 2 ;;
+      --c51-precondition-not-asserted)
+        [[ $# -ge 2 && -n "${2// /}" ]] || {
+          echo "ERROR: --c51-precondition-not-asserted needs a NON-EMPTY reason." >&2
+          usage; exit "${RC_USAGE}"; }
+        C51_NOT_ASSERTED="$2"; shift 2 ;;
       --mls-group-id-not-asserted)
         # The DECLARED, LOUD alternative to supplying the id. It does not make
         # C5.8 conditional -- a conditional check is a silent pass, and this
@@ -1558,7 +1574,7 @@ main() {
   local verdict
   verdict="$(evaluate "${stream}" "${pools_json}" "${disc_json}" "${excl_json}" \
                       "${idpk_json}" "${mlsid_json}" "${MLS_NOT_ASSERTED}" \
-                      "${EXPECT_MLS_IDS}")"
+                      "${EXPECT_MLS_IDS}" "${C51_NOT_ASSERTED}")"
 
   local n_meta n_viol n_events
   n_meta="$(printf '%s' "${verdict}" | jq '.meta | length')"
@@ -1620,22 +1636,27 @@ main() {
   # greps exactly this line to conclude "green => the rule held", so listing
   # C5.8 here while an advisory three lines above says it was not scanned is a
   # false statement in the one place it does the most damage.
-  if [[ -n "${MLS_NOT_ASSERTED}" ]]; then
-    echo "wire-correlation: clean on TEN of eleven — C5.1 per-publisher timestamp separation," \
-         "C5.2 REQ-filter allow-list, C5.3 per-event 445 tag shape, C5.4 no g/alt," \
-         "C5.5 1059 == {p}, C5.6 per-kind publish containment, C5.7 fresh ephemeral" \
-         "445 author, C5.9 no p-tag on a 445, C5.10 the retention window and C5.11" \
-         "KeyPackage tag values all hold, and all ten had a" \
-         "non-empty sample. C5.8 (no real MLS group id on the wire) was NOT" \
-         "ASSERTED — see the advisory above. This run is NOT evidence for" \
-         "Security Rule 4."
+  local -a held=()
+  [[ -n "${C51_NOT_ASSERTED}" ]] || held+=("C5.1 per-publisher timestamp separation")
+  held+=("C5.2 REQ-filter allow-list" "C5.3 per-event 445 tag shape" "C5.4 no g/alt"
+         "C5.5 1059 == {p}" "C5.6 per-kind publish containment"
+         "C5.7 fresh ephemeral 445 author")
+  [[ -n "${MLS_NOT_ASSERTED}" ]] || held+=("C5.8 no real MLS group id on the wire")
+  held+=("C5.9 no p-tag on a 445" "C5.10 the retention window"
+         "C5.11 KeyPackage tag values")
+  local -a words=(zero one two three four five six seven eight NINE TEN eleven)
+  local list; list="$(printf '%s, ' "${held[@]}")"
+  if (( ${#held[@]} == 11 )); then
+    echo "wire-correlation: clean — ${list%, } all hold, and all eleven had a non-empty sample."
   else
-    echo "wire-correlation: clean — C5.1 per-publisher timestamp separation, C5.2 REQ-filter" \
-         "allow-list, C5.3 per-event 445 tag shape, C5.4 no g/alt, C5.5 1059 == {p}," \
-         "C5.6 per-kind publish containment, C5.7 fresh ephemeral 445 author," \
-         "C5.8 no real MLS group id on the wire, C5.9 no p-tag on a 445, C5.10 the" \
-         "retention window and C5.11 KeyPackage tag values all hold," \
-         "and all eleven had a non-empty sample."
+    echo "wire-correlation: clean on ${words[${#held[@]}]} of eleven — ${list%, } all hold," \
+         "and all ${words[${#held[@]}],,} had a non-empty sample."
+    [[ -z "${C51_NOT_ASSERTED}" ]] \
+      || echo "C5.1's precondition was NOT ASSERTED (no publisher had to serve two circles) —" \
+              "see the advisory above. This run is NOT evidence for timestamp decorrelation."
+    [[ -z "${MLS_NOT_ASSERTED}" ]] \
+      || echo "C5.8 (no real MLS group id on the wire) was NOT ASSERTED — see the advisory" \
+              "above. This run is NOT evidence for Security Rule 4."
   fi
   exit "${RC_CLEAN}"
 }
@@ -2142,6 +2163,21 @@ self_test() {
   renumber "${tmp}/c51one.raw" "${c51one}"
   expect_rc 4 "C5.1 precondition: one app-publishing circle proves nothing" \
     --journal "${c51one}" "${base[@]}" || fail=1
+  # A one-circle lane waives the floor by name: the rest of C5 then holds that
+  # journal clean, the waiver is printed, the banner stops claiming C5.1, and
+  # the collision check itself still bites.
+  expect_rc 0 "a waived C5.1 floor lets a one-circle journal be judged on the rest" \
+    --journal "${c51one}" "${base[@]}" --c51-precondition-not-asserted "one circle" || fail=1
+  expect_msg "C5.1 PRECONDITION NOT ASSERTED (declared by the lane): one circle" \
+    "the waiver and its reason are printed" \
+    --journal "${c51one}" "${base[@]}" --c51-precondition-not-asserted "one circle" || fail=1
+  expect_msg "clean on TEN of eleven — C5.2 REQ-filter" \
+    "the banner drops C5.1 when its floor is waived" \
+    --journal "${c51one}" "${base[@]}" --c51-precondition-not-asserted "one circle" || fail=1
+  expect_rc 1 "a waived floor does not waive a same-second collision" \
+    --journal "${c51leak}" "${base[@]}" --c51-precondition-not-asserted "one circle" || fail=1
+  expect_rc 2 "a waiver with an empty reason is refused" \
+    --journal "${c51one}" "${base[@]}" --c51-precondition-not-asserted " " || fail=1
 
   # THE ANTI-VACUITY TRAP, and the reason the precondition is not ">=2 distinct
   # h": circle 2 emits only a COMMIT. A naive floor counting distinct `h` over
@@ -3439,7 +3475,7 @@ self_test() {
   # At 114-against-124 that room was ten cases, which is most of the C5.8
   # section. An exact pin means retiring a case is a two-line diff that has to
   # say why, which is the reviewable act the slack was quietly avoiding.
-  readonly MIN_CASES=219
+  readonly MIN_CASES=224
   if (( CASES_RUN != MIN_CASES )); then
     echo "SELF-TEST FAIL: ${CASES_RUN} fixture(s) ran; exactly ${MIN_CASES} expected." >&2
     echo "  A case was added or removed without moving MIN_CASES — the self-test" >&2

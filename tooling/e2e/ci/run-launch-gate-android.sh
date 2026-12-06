@@ -101,7 +101,8 @@
 #      the picker's focus or held focus when a screen's window closed, uCrop
 #      never returned, the photo save was refused or did not show within
 #      APPLY_SECS, or was gone after a cold restart
-#   2  usage or harness: a missing input; a picker screen the selectors do
+#   2  usage or harness: a missing input; Google Play services on a device
+#      the job declared without them; a picker screen the selectors do
 #      not know (its resource ids are printed) or an activity the picker
 #      rules do not know (its component is printed); background sharing would not
 #      turn on while Android showed the battery/notification snack the
@@ -138,7 +139,8 @@
 #   run-launch-gate-android.sh <candidate-dir> <previous-dir>
 #     each dir: install.apk, app_en.arb, version_code, tag
 #     env: LAUNCH_GATE_BASELINE_DIR (optional, same layout), LAUNCH_GATE_OUT
-#          (default /tmp/launch-gate/out)
+#          (default /tmp/launch-gate/out), LAUNCH_GATE_NO_GOOGLE=1 (the device
+#          must have no Google Play services: the AOSP job)
 #   run-launch-gate-android.sh --self-test     stub adb driven by scenarios
 
 set -euo pipefail
@@ -164,6 +166,7 @@ readonly OUT_DIR="${LAUNCH_GATE_OUT:-/tmp/launch-gate/out}"
 readonly SUMMARY="${OUT_DIR}/launch-gate-summary.log"
 readonly CRASH_SUMMARY="${OUT_DIR}/crash-summary.log"
 readonly LOGSCAN_REPORT="${OUT_DIR%/*}/launch-gate-logscan.ndjson"
+readonly NO_GOOGLE="${LAUNCH_GATE_NO_GOOGLE:-}"
 
 # Bounds. The LAUNCH_GATE_* overrides exist for the self-test, whose stub device
 # answers instantly; the workflow sets none of them. Every bound is read on the
@@ -1092,6 +1095,7 @@ preconditions() {
     esac
     if [[ "${air}" == 1 && "${net}" =~ Active\ default\ network:\ none$ ]]; then
       say "device ready: booted, en-US, airplane mode on, no default network, no process in an error state"
+      google_free
       gallery
       return 0
     fi
@@ -1100,6 +1104,22 @@ preconditions() {
     verdict 3 "no read of the activity manager's processes within ${OFFLINE_SECS} s showed none in an error state (last read: $(pp_error_words "${PP_ERROR_STATE}")), after ${closes} CLOSE_SYSTEM_DIALOGS broadcast(s)"
   fi
   verdict 3 "the device did not go offline within ${OFFLINE_SECS} s (airplane_mode_on='${air:-}', '${net:-no default-network line}')"
+}
+
+# google_free — with LAUNCH_GATE_NO_GOOGLE=1, a device with no Google Play
+# services or Play Store, as a de-Googled phone has none: a job that declares
+# such a device and boots a Google image would prove nothing it claims. The
+# package list stays in memory, never printed.
+google_free() {
+  local pkgs
+  [[ "${NO_GOOGLE}" == 1 ]] || return 0
+  pkgs="$(dev shell pm list packages 2>/dev/null | tr -d '\r' || true)"
+  grep -q '^package:' <<<"${pkgs}" \
+    || verdict 3 "pm list packages named no package, so whether Google Play services is installed is unknown"
+  if grep -qxE 'package:(com\.google\.android\.gms|com\.android\.vending)' <<<"${pkgs}"; then
+    verdict 2 "the job declares a device without Google Play services (LAUNCH_GATE_NO_GOOGLE=1) and booted one with them: its system image is not the AOSP one"
+  fi
+  say "no Google Play services or Play Store on the device"
 }
 
 # gallery — the API level the picker rules depend on, and the two photos the
@@ -1192,7 +1212,7 @@ finish() {
 # deadline is a count of device calls and every verdict comes from what the
 # stub shows, never from how fast this machine runs it.
 # ---------------------------------------------------------------------------
-readonly SELF_TEST_FIXTURES=149
+readonly SELF_TEST_FIXTURES=160
 readonly ST_NAME='Quiet Wanderer Fixture'
 # What a picker thumbnail's description says in the stub: a date, which no
 # transcript or summary may carry.
@@ -1208,6 +1228,9 @@ echo $(( $(cat "${S}/clock") + ${STUB_TICK:-1} )) > "${S}/clock"
 [[ "${1:-}" == -s ]] && shift 2
 if [[ -f "${S}/offline" ]]; then echo "error: device offline" >&2; exit 1; fi
 PKG=com.oblivioustech.haven
+# The MediaProvider module as Google ships it; STUB_AOSP_PICKER, as AOSP builds it.
+MP=com.google.android.providers.media.module
+[[ -z "${STUB_AOSP_PICKER:-}" ]] || MP=com.android.providers.media.module
 # STUB_BOOT_DIALOG=<title>: an error dialog the boot raised before the gate set
 # hide_error_dialogs, in front of every screen and holding input focus until
 # CLOSE_SYSTEM_DIALOGS (never, with STUB_BOOT_DIALOG_STUCK). The activity
@@ -1231,14 +1254,14 @@ pnode() { # <pkg> <resource-id> <desc> <bounds>
 picker_pkg() {
   case "${STUB_PICKER_COMPONENT:-photopicker}" in
     documentsui) echo com.google.android.documentsui ;;
-    *) echo com.google.android.providers.media.module ;;
+    *) echo "${MP}" ;;
   esac
 }
 picker_rid() {
   [[ -z "${STUB_PICKER_UNKNOWN:-}" ]] || { echo "$(picker_pkg):id/unknown_grid_item"; return; }
   case "${STUB_PICKER_COMPONENT:-photopicker}" in
     documentsui) echo com.google.android.documentsui:id/icon_thumb ;;
-    *) echo com.google.android.providers.media.module:id/icon_thumbnail ;;
+    *) echo "${MP}:id/icon_thumbnail" ;;
   esac
 }
 # The activity a screen is.
@@ -1247,9 +1270,9 @@ component_of() {
   case "$1" in
     picker) case "${STUB_PICKER_COMPONENT:-photopicker}" in
         documentsui) c='com.google.android.documentsui/com.android.documentsui.picker.PickActivity' ;;
-        getcontent) c='com.google.android.providers.media.module/com.android.providers.media.photopicker.PhotoPickerGetContentActivity' ;;
+        getcontent) c="${MP}/com.android.providers.media.photopicker.PhotoPickerGetContentActivity" ;;
         unknown) c='com.android.photopicker/com.android.photopicker.MainActivity' ;;
-        *) c='com.google.android.providers.media.module/com.android.providers.media.photopicker.PhotoPickerActivity' ;;
+        *) c="${MP}/com.android.providers.media.photopicker.PhotoPickerActivity" ;;
       esac ;;
     ucrop) c="${PKG}/com.yalantis.ucrop.UCropActivity" ;;
   esac
@@ -1643,6 +1666,11 @@ case "${cmd}" in
   "dumpsys package ${PKG} | grep -m1 versionCode=") echo "    versionCode=$(get vc) minSdk=24 targetSdk=35" ;;
   "logcat -d | grep -c logscan-plant-") echo "${STUB_PLANTS:-0}" ;;
   "getprop ro.build.version.sdk") echo "${STUB_API:-34}" ;;
+  # An AOSP image's packages; STUB_GMS adds Google Play services, STUB_PM_SILENT
+  # names none.
+  "pm list packages") [[ -n "${STUB_PM_SILENT:-}" ]] && exit 0
+    printf 'package:%s\n' android com.android.systemui com.android.launcher3 com.android.providers.media.module "${PKG}"
+    [[ -z "${STUB_GMS:-}" ]] || echo package:com.google.android.gms ;;
   "touch -t "*|"content call "*) : ;;
   "dumpsys activity activities")
     if [[ -n "$(get bounce)" ]]; then
@@ -1947,6 +1975,43 @@ print(json.dumps({k[0]: "Get Started", k[1]: "Create My Identity", k[2]: "Not no
   # (41) The device not in the state the gate needs.
   _scenario "a device that is not en-US is infrastructure" 3 setup-held map STUB_LOCALE=fr-FR
   _scenario "a device that will not go offline is infrastructure" 3 setup-held map STUB_AIRPLANE_STUCK=1
+  # The AOSP job's device has no Google Play services, and the gate checks it
+  # has none before any leg; every leg then runs there, both photo rounds
+  # through the MediaProvider module as AOSP builds it.
+  _scenario "a device without Google Play services passes the AOSP job's precondition and every leg" 0 setup-held map LAUNCH_GATE_NO_GOOGLE=1 STUB_AOSP_PICKER=1
+  _has "…said so" "no Google Play services or Play Store on the device"
+  _has "…and both photo rounds applied through the AOSP-built Photo Picker, by its thumbnail id" "photo: onboarding=ok map=ok picker=photopicker-rid ucrop=rid"
+  _scenario "Google Play services on the AOSP job's device is a harness failure, before any leg" 2 setup-held map LAUNCH_GATE_NO_GOOGLE=1 STUB_GMS=1
+  _has "…named as such" "the job declares a device without Google Play services (LAUNCH_GATE_NO_GOOGLE=1) and booted one with them"
+  _has "…and no leg ran" "legs passed: none"
+  _scenario "a package list the device does not give is infrastructure" 3 setup-held map LAUNCH_GATE_NO_GOOGLE=1 STUB_PM_SILENT=1
+  _scenario "a LAUNCH_GATE_NO_GOOGLE that is neither 1 nor unset is a usage error" 2 setup-held map LAUNCH_GATE_NO_GOOGLE=true
+  _lacks "…the device is never asked" "device ready"
+  # The workflow declares the no-Google device exactly where it boots AOSP's
+  # `default` image and nowhere else, and keeps one such job and one Google
+  # image job: dropping either image is a decision, never an edit's accident.
+  ran=$(( ran + 1 ))
+  local wf_pairs
+  wf_pairs="$(awk '
+    /^  [A-Za-z0-9_-]+:[[:space:]]*$/ { if (job != "") print job, tgt, ng; job = $1; tgt = "-"; ng = 0; next }
+    job != "" && /^          target: / { t = $2; tgt = (tgt == "-" || tgt == t) ? t : "mixed" }
+    job != "" && /^      LAUNCH_GATE_NO_GOOGLE: "1"$/ { ng = 1 }
+    END { if (job != "") print job, tgt, ng }
+  ' "${SCRIPT_DIR}/../../../.github/workflows/launch-gate-android.yml" | awk '$2 != "-"')"
+  if grep -q ' default 1$' <<<"${wf_pairs}" && grep -q ' google_apis 0$' <<<"${wf_pairs}" \
+     && ! grep -Evq ' (default 1|google_apis 0)$' <<<"${wf_pairs}"; then
+    echo "  PASS launch-gate-android.yml declares the no-Google device on its AOSP job only, and keeps one AOSP and one Google image job"
+  else
+    printf '  FAIL launch-gate-android.yml: every emulator job must boot one target, google_apis without LAUNCH_GATE_NO_GOOGLE or default with it, and at least one of each must remain (docs/LAUNCH_GATE.md says why each image runs) (job target declared):\n%s\n' "${wf_pairs:-<no emulator job found>}" >&2; fails=1
+  fi
+  # The AOSP image's Photo Picker is the MediaProvider module AOSP builds
+  # (packages/providers/MediaProvider's manifest package), without Google's
+  # rename: the same rules must know it as the Photo Picker on API 33+.
+  ran=$(( ran + 1 ))
+  if _pp_is_picker com.android.providers.media.module/com.android.providers.media.photopicker.PhotoPickerActivity 34 \
+     && ! _pp_is_other_picker com.android.providers.media.module/com.android.providers.media.photopicker.PhotoPickerActivity; then
+    echo "  PASS the AOSP-built Photo Picker is the Photo Picker to the picker rules"
+  else echo "  FAIL the AOSP-built Photo Picker is not recognised as the Photo Picker" >&2; fails=1; fi
   # (43) Deadlines run on the injected clock, not this machine's: a device
   #      whose every call outlasts a screen's window stalls at the first one.
   _scenario "a device slower than a screen's window is a stall at the first screen" 1 setup-held map STUB_TICK=100
@@ -2078,6 +2143,7 @@ main() {
   PRIV="$(mktemp -d)"
   chmod 0700 "${PRIV}"
   trap finish EXIT
+  [[ -z "${NO_GOOGLE}" || "${NO_GOOGLE}" == 1 ]] || verdict 2 "LAUNCH_GATE_NO_GOOGLE is '${NO_GOOGLE}', neither 1 nor unset"
   for d in "${cand}" "${prev}" ${base:+"${base}"}; do
     for k in install.apk app_en.arb version_code tag; do
       [[ -s "${d}/${k}" ]] || verdict 2 "'${d}' has no ${k}"

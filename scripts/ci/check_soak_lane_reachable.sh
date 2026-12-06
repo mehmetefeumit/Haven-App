@@ -53,7 +53,7 @@
 #       `scripts/run_soak_local.sh` — the rig, with no deadline, no gate and
 #       no upload — because none of its words were on the list. In the
 #       REUSABLE every job must still drive. The `soak-*.yml` count is pinned by equality
-#       (two now, three once Phase 4 adds the weekly), so a new scheduler is a
+#       (three: the lane and its two schedulers), so a new scheduler is a
 #       decision this guard sees rather than a file it silently reads.
 #
 #   L7  THE SCAN ALSO STANDS OUTSIDE THE DRIVE. L4 is not enough on its own,
@@ -86,8 +86,9 @@
 #       crate test — a Rust test parsing a workflow would split the workflow's
 #       ownership.
 #
-#   L8  A SCHEDULER CALLS THE NIGHTLY. soak-nightly.yml calls the lane with
-#       `profile: nightly`, from a job whose `needs:` reaches the job that runs
+#   L8  A SCHEDULER CALLS EACH SCHEDULED PROFILE. soak-nightly.yml calls the
+#       lane with `profile: nightly` and soak-weekly.yml with `profile:
+#       weekly`, each from a job whose `needs:` reaches the job that runs
 #       scripts/ci/soak_seed.sh and whose `seed:` reads that job's output; its
 #       matrix reads that job's `slot_list` (a static list would ignore the
 #       `slots` input); it has a cron, off the `:00` minute, whose
@@ -96,8 +97,9 @@
 #       concurrency is non-cancelling (a cancelled soak is evidence-free);
 #       `contents: read` is granted to the seed job AND the caller (under a
 #       file-level `permissions: {}` both run actions/checkout, the caller
-#       through the reusable); and the lane's nightly artifact name carries
-#       `inputs.slot` (one run, four slots, one name = three 409s).
+#       through the reusable); and the lane's artifact name for that profile
+#       carries `inputs.slot` (one run, four slots, one name = three 409s; and
+#       file_soak_issue.sh reads each slot's name from it).
 #
 # ## Absent crate
 #
@@ -135,12 +137,13 @@ readonly GATE_SH='tooling/e2e/ci/logscan-gate.sh'
 readonly PROFILE_DIR='tooling/soak/profiles'
 readonly DRIVE_SKIPS='tooling/e2e/expected_drive_skips.txt'
 readonly NIGHTLY_YML='.github/workflows/soak-nightly.yml'
+readonly WEEKLY_YML='.github/workflows/soak-weekly.yml'
 readonly SEED_SH='scripts/ci/soak_seed.sh'
-# C15: soak-core.yml + soak-nightly.yml; Phase 4's soak-weekly.yml makes it 3.
-readonly SOAK_WORKFLOWS=2
+# C15: soak-core.yml + soak-nightly.yml + soak-weekly.yml.
+readonly SOAK_WORKFLOWS=3
 # Equality pin: a fixture added or removed without moving this line is a
 # self-test that no longer says what it runs.
-readonly SELF_TEST_FIXTURES=56
+readonly SELF_TEST_FIXTURES=60
 # The scheduler jobs L4/L7 skip by id, and why each has nothing to gate. Any
 # other job in a scheduler either calls the reusable or drives the rig itself.
 declare -A SCHEDULER_JOBS=(
@@ -597,11 +600,15 @@ cron_fields_overlap() { # cron_fields_overlap <a> <b>
   (( 10#$1 == 10#$2 ))
 }
 
-# L8 — the nightly scheduler calls the lane, and its shape holds.
-check_nightly_scheduler() {
-  local root="$1" f="${root}/${NIGHTLY_YML}" rc=0 body crons cron other m h om oh
+# L8 — each scheduler calls the lane with its profile, and its shape holds.
+check_nightly_scheduler() { check_scheduler "$1" nightly "${NIGHTLY_YML}"; }
+check_weekly_scheduler() { check_scheduler "$1" weekly "${WEEKLY_YML}"; }
+
+check_scheduler() { # check_scheduler <root> <profile> <workflow>
+  local root="$1" profile="$2" wf="$3"
+  local f="${root}/${wf}" rc=0 body crons cron other m h om oh
   if [[ ! -f "${f}" ]]; then
-    fail "${NIGHTLY_YML} not found. The nightly profile's scenarios then have no lane execution at all — a green PR lane is not coverage of them."
+    fail "${wf} not found. The ${profile} profile's scenarios then have no lane execution at all — a green PR lane is not coverage of them."
     return 1
   fi
   body="$(uncommented "${f}")"
@@ -609,13 +616,13 @@ check_nightly_scheduler() {
   crons="$(grep -E "^[[:space:]]*-[[:space:]]*cron:" <<<"${body}" \
              | sed -E "s/^[^:]*cron:[[:space:]]*['\"]?//; s/['\"][[:space:]]*$//" || true)"
   if [[ -z "${crons}" ]]; then
-    fail "${NIGHTLY_YML} carries no \`- cron:\`. A scheduler with no schedule runs only when somebody remembers to dispatch it."
+    fail "${wf} carries no \`- cron:\`. A scheduler with no schedule runs only when somebody remembers to dispatch it."
     rc=1
   fi
   while read -r m h _; do
     [[ -n "${m}" ]] || continue
     if [[ "${m}" =~ ^[0-9]+$ ]] && (( 10#${m} == 0 )); then
-      fail "${NIGHTLY_YML}: its cron fires on the :00 minute. Scheduled runs queue hardest on the hour, where most of this tree's crons already sit."
+      fail "${wf}: its cron fires on the :00 minute. Scheduled runs queue hardest on the hour, where most of this tree's crons already sit."
       rc=1
     fi
     for other in "${root}"/.github/workflows/*.yml; do
@@ -623,7 +630,7 @@ check_nightly_scheduler() {
       while read -r om oh _; do
         [[ -n "${om}" ]] || continue
         if cron_fields_overlap "${m}" "${om}" && cron_fields_overlap "${h}" "${oh}"; then
-          fail "${NIGHTLY_YML}: its cron (${m} ${h}) fires with ${other#"${root}/"}'s (${om} ${oh}). The nightly holds four runners for up to its job cap; it is placed where nothing else starts."
+          fail "${wf}: its cron (${m} ${h}) fires with ${other#"${root}/"}'s (${om} ${oh}). A scheduled soak holds its runners for up to its job cap; it is placed where nothing else starts."
           rc=1
         fi
       done < <(uncommented "${other}" | grep -E "^[[:space:]]*-[[:space:]]*cron:" \
@@ -632,7 +639,7 @@ check_nightly_scheduler() {
   done <<<"${crons}"
 
   if ! grep -qE '^[[:space:]]*cancel-in-progress:[[:space:]]*false[[:space:]]*$' <<<"${body}"; then
-    fail "${NIGHTLY_YML}: concurrency is not \`cancel-in-progress: false\`. A cancelled soak publishes no evidence; a queued one is merely late."
+    fail "${wf}: concurrency is not \`cancel-in-progress: false\`. A cancelled soak publishes no evidence; a queued one is merely late."
     rc=1
   fi
 
@@ -640,46 +647,46 @@ check_nightly_scheduler() {
   caller="$(job_matching "${f}" "uses:[[:space:]]*\\./\\.github/workflows/soak-core\\.yml")" || caller=''
   prep="$(job_matching "${f}" "${SEED_SH//./\\.}")" || prep=''
   if [[ -z "${caller}" ]]; then
-    fail "${NIGHTLY_YML} never calls ${LANE_YML}."
+    fail "${wf} never calls ${LANE_YML}."
     return 1
   fi
   cbody="$(job_body_of "${f}" "${caller}")"
-  if ! grep -qE '^[[:space:]]*profile:[[:space:]]*nightly[[:space:]]*$' <<<"${cbody}"; then
-    fail "${NIGHTLY_YML}:${caller} calls ${LANE_YML} without \`profile: nightly\`, so the nightly job never runs."
+  if ! grep -qE "^[[:space:]]*profile:[[:space:]]*${profile}[[:space:]]*\$" <<<"${cbody}"; then
+    fail "${wf}:${caller} calls ${LANE_YML} without \`profile: ${profile}\`, so the ${profile} job never runs."
     rc=1
   fi
   if [[ -z "${prep}" ]]; then
-    fail "${NIGHTLY_YML}: no job runs ${SEED_SH}, so no slot is handed a seed from the one definition."
+    fail "${wf}: no job runs ${SEED_SH}, so no slot is handed a seed from the one definition."
     return 1
   fi
   pbody="$(job_body_of "${f}" "${prep}")"
   if ! grep -qE "^[[:space:]]*needs:.*(\\[|[[:space:],])${prep}([],[:space:]]|$)" <<<"${cbody}"; then
-    fail "${NIGHTLY_YML}:${caller}'s \`needs:\` does not reach \`${prep}\`, the job that derives the seeds; its outputs are unreadable without it."
+    fail "${wf}:${caller}'s \`needs:\` does not reach \`${prep}\`, the job that derives the seeds; its outputs are unreadable without it."
     rc=1
   fi
   if ! grep -qE "^[[:space:]]*seed:.*needs\\.${prep}\\.outputs\\.seeds" <<<"${cbody}"; then
-    fail "${NIGHTLY_YML}:${caller} does not pass \`seed:\` from needs.${prep}.outputs.seeds. Every slot would run one seed, or the rig default."
+    fail "${wf}:${caller} does not pass \`seed:\` from needs.${prep}.outputs.seeds. Every slot would run one seed, or the rig default."
     rc=1
   fi
   if ! grep -qE "^[[:space:]]*[A-Za-z0-9_-]+:[[:space:]]*\\$\\{\\{[[:space:]]*fromJSON\\(needs\\.${prep}\\.outputs\\.slot_list\\)" <<<"${cbody}"; then
-    fail "${NIGHTLY_YML}:${caller}'s matrix does not read needs.${prep}.outputs.slot_list. A static list silently ignores the \`slots\` input."
+    fail "${wf}:${caller}'s matrix does not read needs.${prep}.outputs.slot_list. A static list silently ignores the \`slots\` input."
     rc=1
   fi
   local j
   for j in "${prep}" "${caller}"; do
     if ! grep -qE '^[[:space:]]*contents:[[:space:]]*read[[:space:]]*$|permissions:.*contents:[[:space:]]*read' <<<"$(job_body_of "${f}" "${j}")"; then
-      fail "${NIGHTLY_YML}:${j} is not granted \`contents: read\`. Under the file-level \`permissions: {}\` its checkout fails$( [[ "${j}" == "${caller}" ]] && printf ' — the reusable inherits this job'"'"'s grant')."
+      fail "${wf}:${j} is not granted \`contents: read\`. Under the file-level \`permissions: {}\` its checkout fails$( [[ "${j}" == "${caller}" ]] && printf ' — the reusable inherits this job'"'"'s grant')."
       rc=1
     fi
   done
 
-  local lane_nightly
-  lane_nightly="$(job_body_of "${root}/${LANE_YML}" e2e_soak_core_nightly || true)"
-  if ! grep -qE '^[[:space:]]*name:[[:space:]]*soak-core-nightly-.*inputs\.slot' <<<"${lane_nightly}"; then
-    fail "${LANE_YML}: the nightly job's artifact name does not carry \`inputs.slot\`. Four slots in one run then upload one name, and since upload-artifact v4 the second upload is a 409 that reds a slot for a reason unrelated to the soak."
+  local lane_job
+  lane_job="$(job_body_of "${root}/${LANE_YML}" "e2e_soak_core_${profile}" || true)"
+  if ! grep -qE "^[[:space:]]*name:[[:space:]]*soak-core-${profile}-.*inputs\.slot" <<<"${lane_job}"; then
+    fail "${LANE_YML}: the ${profile} job's artifact name does not carry \`inputs.slot\`. Four slots in one run then upload one name, and since upload-artifact v4 the second upload is a 409 that reds a slot for a reason unrelated to the soak; the issue filer also reads each slot's name from it."
     rc=1
   fi
-  (( rc == 0 )) && log "L8: ${NIGHTLY_YML} calls the nightly profile with per-slot seeds, off every other cron, non-cancelling, with each checkout granted."
+  (( rc == 0 )) && log "L8: ${wf} calls the ${profile} profile with per-slot seeds, off every other cron, non-cancelling, with each checkout granted."
   return "${rc}"
 }
 
@@ -693,6 +700,7 @@ run_all() {
   check_profiles_nest "${root}" || true
   check_deadlines_agree "${root}" || true
   check_nightly_scheduler "${root}" || true
+  check_weekly_scheduler "${root}" || true
 }
 
 # ---------------------------------------------------------------------------
@@ -791,6 +799,27 @@ jobs:
         with:
           name: soak-core-nightly-${{ inputs.slot }}-${{ github.run_id }}
           path: ${{ runner.temp }}/soak-upload/
+  e2e_soak_core_weekly:
+    name: e2e_soak_core_weekly
+    if: ${{ inputs.profile == 'weekly' }}
+    runs-on: ubuntu-latest
+    env:
+      HAVEN_SOAK_SEED: ${{ inputs.seed }}
+    steps:
+      - name: Checkout
+        id: checkout
+        uses: actions/checkout@v6
+      - name: Run the soak (weekly profile)
+        id: soak
+        run: bash tooling/e2e/ci/run-with-deadline.sh 300m "soak-core weekly" -- bash tooling/e2e/ci/run-soak-core.sh weekly
+      - name: Scan the soak evidence before upload
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash tooling/e2e/ci/run-soak-core.sh --scan-only weekly
+      - name: Upload soak evidence
+        uses: actions/upload-artifact@v6
+        with:
+          name: soak-core-weekly-${{ inputs.slot }}-${{ github.run_id }}
+          path: ${{ runner.temp }}/soak-upload/
 YAML
     cat > "${r}/${NIGHTLY_YML}" <<'YAML'
 name: Soak Nightly
@@ -840,6 +869,9 @@ jobs:
       - name: Compose, scan and file
         run: bash scripts/ci/file_soak_issue.sh --profile nightly --tree "${RUNNER_TEMP}/soak-artifacts"
 YAML
+    sed -e 's/Soak Nightly/Soak Weekly/; s/soak-nightly-/soak-weekly-/' \
+        -e "s/cron: '23 0 \* \* 1-6'/cron: '47 9 * * 0'/" \
+        -e 's/nightly/weekly/g' "${r}/${NIGHTLY_YML}" > "${r}/${WEEKLY_YML}"
     cat > "${r}/.github/workflows/e2e-nightly.yml" <<'YAML'
 name: E2E Nightly
 on:
@@ -918,6 +950,7 @@ TOML
   _case "nesting profiles pass L5" 0 check_profiles_nest "${ok}"
   _case "agreeing deadlines pass L6" 0 check_deadlines_agree "${ok}"
   _case "a wired nightly scheduler passes L8" 0 check_nightly_scheduler "${ok}"
+  _case "a wired weekly scheduler passes L8" 0 check_weekly_scheduler "${ok}"
 
   # --- L1.
   local uncalled="${tmp}/uncalled"; _mk "${uncalled}"
@@ -961,7 +994,8 @@ TOML
   _case "a matrix caller whose name: drops the matrix key fails" 1 check_slot_names "${slotnotnamed}"
 
   local nocaller="${tmp}/nocaller"; _mk "${nocaller}"
-  sed -i 's|uses: ./.github/workflows/soak-core.yml|uses: ./.github/workflows/elsewhere.yml|' "${nocaller}/${NIGHTLY_YML}"
+  sed -i 's|uses: ./.github/workflows/soak-core.yml|uses: ./.github/workflows/elsewhere.yml|' \
+    "${nocaller}/${NIGHTLY_YML}" "${nocaller}/${WEEKLY_YML}"
   _case "no matrix caller at all is BROKEN, not clean" 2 check_slot_names "${nocaller}"
 
   # --- L3.
@@ -1047,9 +1081,9 @@ YAML
   _case "a scheduler job running run_soak_local.sh with no upload fails L4" 1 check_scan_precedes_upload "${localdrive}"
   _case "...and fails L7" 1 check_scan_step_survives_the_reaper "${localdrive}"
 
-  local third="${tmp}/third"; _mk "${third}"
-  cp "${third}/${NIGHTLY_YML}" "${third}/.github/workflows/soak-weekly.yml"
-  _case "a third soak-*.yml without moving the pin fails" 1 check_scan_precedes_upload "${third}"
+  local fourth="${tmp}/fourth"; _mk "${fourth}"
+  cp "${fourth}/${NIGHTLY_YML}" "${fourth}/.github/workflows/soak-extra.yml"
+  _case "a fourth soak-*.yml without moving the pin fails" 1 check_scan_precedes_upload "${fourth}"
 
   # --- L7: the four ways a scan step stops standing between a REAPED drive and
   # the upload. Each is a shape that looks right in a diff.
@@ -1181,6 +1215,19 @@ YAML
   local oneartifact="${tmp}/oneartifact"; _mk "${oneartifact}"
   sed -i 's/soak-core-nightly-${{ inputs.slot }}-/soak-core-nightly-/' "${oneartifact}/${LANE_YML}"
   _case "a nightly artifact name without the slot fails" 1 check_nightly_scheduler "${oneartifact}"
+
+  # The weekly is held to the same shape; three of its own breaks.
+  local noweekly="${tmp}/noweekly"; _mk "${noweekly}"
+  rm -f "${noweekly}/${WEEKLY_YML}"
+  _case "no weekly scheduler fails" 1 check_weekly_scheduler "${noweekly}"
+
+  local weeklynightly="${tmp}/weeklynightly"; _mk "${weeklynightly}"
+  sed -i 's/^      profile: weekly$/      profile: nightly/' "${weeklynightly}/${WEEKLY_YML}"
+  _case "a weekly scheduler calling the nightly profile fails" 1 check_weekly_scheduler "${weeklynightly}"
+
+  local weeklyartifact="${tmp}/weeklyartifact"; _mk "${weeklyartifact}"
+  sed -i 's/soak-core-weekly-${{ inputs.slot }}-/soak-core-weekly-/' "${weeklyartifact}/${LANE_YML}"
+  _case "a weekly artifact name without the slot fails" 1 check_weekly_scheduler "${weeklyartifact}"
 
   # --- the landing window.
   local absent="${tmp}/absent"; _mk "${absent}"

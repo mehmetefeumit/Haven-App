@@ -44,6 +44,15 @@ Identity _stubIdentity() => Identity(
   createdAt: DateTime.fromMillisecondsSinceEpoch(0),
 );
 
+/// Hands the removal scrub a secret to sign with, never touching storage.
+class _SecretIdentity extends IdentityNotifier {
+  @override
+  Future<Identity?> build() async => _stubIdentity();
+
+  @override
+  Future<List<int>> getSecretBytes() async => List<int>.filled(32, 7);
+}
+
 const _inbox = 'wss://inbox.example.com';
 const _kp = 'wss://kp.example.com';
 
@@ -429,6 +438,57 @@ void main() {
 
       expect(find.text('drop.example.com'), findsNothing);
       expect(find.text('keep.example.com'), findsOneWidget);
+    });
+
+    // A dead custom relay is the usual reason to reset, and asking it to
+    // delete the old list can take the publish ladder's ~49 s.
+    testWidgets('a reset confirms at once while a dropped relay is still '
+        'being asked to delete the old list', (tester) async {
+      tallSurface(tester);
+      final relay = MockRelayService()..publishEventGate = Completer<void>();
+      await tester.pumpWidget(
+        buildApp(
+          mock: MockRelayPreferencesService(
+            initialRelays: const {
+              RelayCategory.inbox: ['wss://dead.example.com'],
+              RelayCategory.keyPackage: [_kp],
+              RelayCategory.profile: ['wss://profile.example.com'],
+            },
+          ),
+          relay: relay,
+          extra: [identityNotifierProvider.overrideWith(_SecretIdentity.new)],
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(
+        find.byKey(WidgetKeys.relaySettingsRestoreDefaults('inbox')),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text(l10n.relaySettingsRestoreConfirm));
+      await tester.pump();
+      await tester.pump();
+
+      expect(find.text(l10n.relaySettingsRestoreSuccess), findsOneWidget);
+      expect(
+        relay.publishEventRelayCalls,
+        [
+          ['wss://dead.example.com'],
+        ],
+        reason: 'the dropped relay is still being asked',
+      );
+      expect(
+        relay.methodCalls,
+        isNot(contains('disconnectRelay:wss://dead.example.com')),
+      );
+
+      relay.publishEventGate!.complete();
+      await tester.pump();
+      expect(
+        relay.methodCalls,
+        contains('disconnectRelay:wss://dead.example.com'),
+        reason: 'let go once it has been asked',
+      );
     });
 
     // -------------------------------------------------------------------

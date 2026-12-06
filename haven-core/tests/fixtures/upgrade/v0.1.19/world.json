@@ -1,0 +1,33 @@
+{
+  "mls_key_hex": "7a1e5c3b9d2f4a6810c2e4f6a8b0d2e4f6a8c0e2f4a6b8d0e2f4a6c8e0b2d4f6",
+  "circles_key_hex": "3c5e7a9b1d2f4e6a8c0b2d4f6e8a0c2b4d6f8e0a2c4b6d8f0e2a4c6b8d0f2e4a",
+  "member_secret_hex": "83c34e0ff61085416abf16340fa39e6e5d25bcc80592f8b396a66e313b17ad8a",
+  "peer_secret_hex": "d0807cdbe7a88b234e5f0f41e256a81b67600a7ca31bc7f55eef59d78e40f9e2",
+  "third_pubkey": "71f07f0985cae18e05a00c5c8d62512324df6fc965ef9d69b6fd9d12c9163e69",
+  "mls_group_id_hex": "b6175cfa7fc32e0192e454647d409361",
+  "nostr_group_id_hex": "bac62c8eba89fcc2aae10b9c1dac22e82f7ae3b3b3659191c6b812547c4f7268",
+  "epoch_at_sync": 2,
+  "epoch_final": 3,
+  "roster_at_sync": [
+    "71f07f0985cae18e05a00c5c8d62512324df6fc965ef9d69b6fd9d12c9163e69",
+    "de1af13cb0dc52529cfe29e3fd86d5dbff60b1026f28d3716aad75c16cfc893d",
+    "f8449b6298b51f37cde5074f1fed1b3256dcb0970473bbe8116528296bcdd5d5"
+  ],
+  "roster_final": [
+    "de1af13cb0dc52529cfe29e3fd86d5dbff60b1026f28d3716aad75c16cfc893d",
+    "f8449b6298b51f37cde5074f1fed1b3256dcb0970473bbe8116528296bcdd5d5"
+  ],
+  "last_known": {
+    "latitude": 34.567891,
+    "longitude": 45.678912
+  },
+  "last_known_at": 1795877922,
+  "old_epoch_fix": {
+    "latitude": -56.789123,
+    "longitude": 67.891234
+  },
+  "new_epoch_fix": {
+    "latitude": -78.912345,
+    "longitude": -89.123456
+  }
+}

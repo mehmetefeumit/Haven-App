@@ -35,6 +35,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use haven_core::location::LocationMessage;
+use haven_core::relay::fanout::{LocationSeal, SendHeld, WallClock};
 use haven_logscan::manifest::{Manifest, MANIFEST_SUFFIX};
 
 use crate::banner::{Banner, Measured, Provenance};
@@ -46,7 +48,8 @@ use crate::profiles::{ProfileName, ProfileSpec, WorldShape};
 use crate::rc::{Rc, Verdicts};
 use crate::relay::planes_for;
 use crate::rig::{
-    sim_magnitude, CapturedLine, DeclareSink, DeviceTag, RigError, SessionStoreUse, SimWorld,
+    sim_magnitude, CapturedLine, CircleTag, DeclareSink, DeviceTag, RigError, SessionStoreUse,
+    SimWorld,
 };
 use crate::scenarios::{Scenario, ScenarioReport, ScenarioWorld};
 use crate::timeline::{self, Snapshot, Timeline};
@@ -390,13 +393,16 @@ struct Scheduled {
     faults: usize,
     /// Probe rounds it placed there.
     probes: u64,
+    /// Location sends it placed on a fault's tick.
+    sends: usize,
 }
 
 impl Scheduled {
-    fn new(faults: usize, probes: usize) -> Self {
+    fn new(faults: usize, probes: usize, sends: usize) -> Self {
         Self {
             faults,
             probes: u64::try_from(probes).unwrap_or(u64::MAX),
+            sends,
         }
     }
 }
@@ -494,7 +500,17 @@ impl Run {
             .filter(|op| matches!(op.op, Op::Fault { .. } | Op::DeviceFault { .. }))
             .count();
         let scheduled_probes = ops.iter().filter(|op| op.op == Op::Probe).count();
+        let scheduled_sends = ops
+            .iter()
+            .filter(|op| matches!(op.op, Op::Send { .. }))
+            .count();
         let mut applied_faults = 0_usize;
+        // Counted only when the world reports applying, on the send's own tick,
+        // the fault it was placed on (no heal shares a fault's tick): a send
+        // into a fault that never fired would have the floor count traffic
+        // that overlapped nothing.
+        let mut sent_into_faults = 0_usize;
+        let mut senders: Vec<DeviceTag> = Vec::new();
         let mark = self.logs.mark();
         // The phase is the scanner's own vocabulary: it looks for an `open`
         // token per emitter and treats its absence as a missed positive
@@ -514,15 +530,24 @@ impl Run {
             // Counted from what the world says it applied, never from what the
             // schedule says it would: a floor fed the schedule's own numbers
             // would be asserting the schedule against itself.
-            if report.applied == due.len() {
+            let fired = report.applied == due.len();
+            if fired {
                 applied_faults += due
                     .iter()
                     .filter(|op| matches!(op.op, Op::Fault { .. } | Op::DeviceFault { .. }))
                     .count();
             }
+            if let Some((device, circle)) = report.send_requested {
+                let standing = fired && due.iter().any(|op| matches!(op.op, Op::Fault { .. }));
+                if send_location(world, device, circle).await? && standing {
+                    sent_into_faults += 1;
+                }
+                senders.push(device);
+            }
             if report.probe_requested {
                 probes += 1;
-                self.grade_probe(world, probes).await?;
+                let sent = std::mem::take(&mut senders);
+                self.grade_probe(world, probes, &sent).await?;
             }
             if self.stop_at_step.is_some_and(|stop| applied >= stop) {
                 stopping = true;
@@ -538,9 +563,9 @@ impl Run {
             }
             self.grade_settled(
                 world,
-                &Scheduled::new(scheduled_faults, scheduled_probes),
+                &Scheduled::new(scheduled_faults, scheduled_probes, scheduled_sends),
                 applied_faults,
-                probes,
+                (probes, sent_into_faults),
             )
             .await?;
         }
@@ -611,9 +636,28 @@ impl Run {
         std::fs::rename(&staging, &target).map_err(|_| Refusal::Artifact)
     }
 
-    /// Grades one probe round the schedule asked for.
-    async fn grade_probe(&mut self, world: &mut RunWorld, ordinal: u32) -> Result<(), Refusal> {
-        let pairs = chain_pairs(world);
+    /// Grades one probe round the schedule asked for, every device that sent
+    /// into the slot's fault among its senders.
+    async fn grade_probe(
+        &mut self,
+        world: &mut RunWorld,
+        ordinal: u32,
+        senders: &[DeviceTag],
+    ) -> Result<(), Refusal> {
+        let mut pairs = chain_pairs(world);
+        // The chain leaves its last device out as a sender; one that sent into
+        // the fault is graded on its next send after the heal, whatever its
+        // place in the chain.
+        for &sender in senders {
+            let peer = world
+                .devices()
+                .iter()
+                .map(|device| device.tag)
+                .find(|tag| *tag != sender);
+            if let (false, Some(peer)) = (pairs.iter().any(|(from, _)| *from == sender), peer) {
+                pairs.push((sender, peer));
+            }
+        }
         let round = Round {
             ordinal,
             reach: Reach::These(&pairs),
@@ -654,7 +698,7 @@ impl Run {
         world: &mut RunWorld,
         scheduled: &Scheduled,
         faults: usize,
-        probes: u32,
+        (probes, sent_into_faults): (u32, usize),
     ) -> Result<(), Refusal> {
         let round = Round {
             ordinal: probes + 1,
@@ -686,16 +730,18 @@ impl Run {
         // themselves — which is what passing `faults` to both sides does —
         // cannot fail, and a floor that cannot fail is not a floor.
         world.drain_buses();
-        let observed = vacuity::Observed::measure(world, 0).await?;
+        let observed = vacuity::Observed::measure(world, sent_into_faults).await?;
         let floor = vacuity::ExpectationFloor {
             faults_applied: scheduled.faults,
+            // The background schedule stages no commit, so it crosses no
+            // epoch, and declaring one would be declaring something no op in
+            // the list can produce.
             epochs_crossed: 0,
-            // One delivery per probe round the schedule asked for. The
-            // background schedule stages no commit, so it crosses no epoch and
-            // catches no canary, and declaring either would be declaring
-            // something no op in the list can produce.
+            // One delivery per probe round the schedule asked for.
             deliveries_observed: scheduled.probes,
-            canaries_caught: 0,
+            // One canary per send the schedule placed on a fault's tick,
+            // caught only by a send the driver made while a fault stood.
+            canaries_caught: scheduled.sends,
         };
         let verdict = vacuity::grade(&floor, &observed);
         self.verdicts.fold_invariant(verdict.rc());
@@ -1060,6 +1106,56 @@ pub async fn teardown_then<T>(world: RunWorld, answer: T) -> Result<T, Refusal> 
 pub fn chain_pairs(world: &RunWorld) -> Vec<(DeviceTag, DeviceTag)> {
     let tags: Vec<DeviceTag> = world.devices().iter().map(|device| device.tag).collect();
     tags.windows(2).map(|pair| (pair[0], pair[1])).collect()
+}
+
+/// Seals one location from `device` for the world circle `circle` and sends
+/// it through the device's driver; whether it was sealed and offered.
+///
+/// Whatever the offer comes to is the product's answer to the fault it met —
+/// lost to a downed relay, its `OK` swallowed, stored and acknowledged — and
+/// none is graded here: a location is superseded rather than re-sent, so the
+/// claim is the slot's probe after the heal, on this device's own next send.
+async fn send_location(
+    world: &RunWorld,
+    device: DeviceTag,
+    circle: CircleTag,
+) -> Result<bool, RigError> {
+    let group = world.circle(circle)?.mls_group_id().clone();
+    let sender = world.device(device)?;
+    // Ticks are counted, not slept through, so the first send can come
+    // milliseconds after the engines start, inside a REQ's stored replay or
+    // the NIP-77 pass a foreground entry is owed: input not yet taken in,
+    // which holds every seal for the circle (Security Rule 10). The product's
+    // answer is to seal again once nothing holds it, so the send waits for
+    // that, bounded as a probe's own wait is; a hold outliving the bound is a
+    // send not made, and no other deferral is waited out.
+    let deadline = tokio::time::Instant::now() + bounds::round_trip(Recovery::Reconnect);
+    loop {
+        let sealed = world
+            .seal_fix(
+                device,
+                &group,
+                &LocationMessage::new(12.5, -3.25),
+                &WallClock,
+            )
+            .await?;
+        match sealed.seal {
+            LocationSeal::Sealed { event, .. } => {
+                let _ = world.publish_location(device, &event, &WallClock).await?;
+                return Ok(true);
+            }
+            LocationSeal::Deferred(SendHeld::StoredInput) => {
+                let left = || deadline.saturating_duration_since(tokio::time::Instant::now());
+                if left().is_zero()
+                    || !sender.entry_pass_ended(left()).await?
+                    || !sender.unread_input_taken_in(&group, left()).await?
+                {
+                    return Ok(false);
+                }
+            }
+            LocationSeal::Deferred(_) => return Ok(false),
+        }
+    }
 }
 
 /// The scheduled ops that have fired by `index` and not yet healed.

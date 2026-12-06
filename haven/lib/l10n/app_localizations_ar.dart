@@ -218,6 +218,26 @@ class AppLocalizationsAr extends AppLocalizations {
   String get settingsAboutTitle => 'حول';
 
   @override
+  String get diagnosticReportTitle => 'تقرير التشخيص';
+
+  @override
+  String get diagnosticReportIntro =>
+      'ملخّص قصير لكيفية عمل المشاركة والدعوات والمُرحِّلات على هذا الجهاز، لإضافته إلى بلاغك عن خطأ. ويبقى التقرير نفسه باللغة الإنجليزية ليتمكّن فريق Haven من قراءته.';
+
+  @override
+  String get diagnosticReportPrivacy =>
+      'لا يحتوي التقرير على أي أسماء أو مواقع أو مفاتيح تشفير أو عناوين مُرحِّلات. ولا يرسله Haven إلى أي مكان أبدًا — فأنت وحدك من يختار من يطّلع عليه.';
+
+  @override
+  String get diagnosticReportBuilding => 'جارٍ إعداد التقرير';
+
+  @override
+  String get diagnosticReportCopy => 'نسخ التقرير';
+
+  @override
+  String get diagnosticReportCopied => 'تم نسخ التقرير';
+
+  @override
   String get settingsDebugOverlayTitle => 'تراكب سجلّ التصحيح';
 
   @override

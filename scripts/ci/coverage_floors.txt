@@ -8,8 +8,9 @@
 #
 #     <stack>|<path>|<floor-percent>[|<ratchet-margin>]
 #
-#   stack     rust (haven-core) | flutter (haven) — reconciled independently,
-#             so a rust row is never reported stale while checking flutter.
+#   stack     rust (haven-core) | rust_builder (haven/rust_builder) |
+#             flutter (haven) — reconciled independently, so a rust row is
+#             never reported stale while checking flutter.
 #   path      Relative to the STACK ROOT. A trailing `/` means "directory" and
 #             AGGREGATES every file beneath it; anything else is a glob over the
 #             file path. Directory and file rows deliberately overlap: the
@@ -37,6 +38,10 @@
 #   scripts/ci/check_coverage_floors.sh --drop-stale
 #       Deletes the rows whose path no longer exists in the tree, and nothing
 #       else. It refuses to write while any floor is below the committed one.
+#
+# No command creates a row: a new path's row is added at floor 0 with
+# `# measured 0.00% (0/0)` and raised by `--repin`, so no number in this file
+# is ever computed by hand.
 #
 # Hand-editing is what broke this file. Three rows had been tightened past the
 # rule over time — `lib/src/services/` at 51 against a measured 51.06%,
@@ -232,6 +237,23 @@ rust|src/relay/cursor.rs|100                 # measured 100.00% (174/174)
 # Must never persist the Stadia key (Security Rule 6/10); the static half is
 # check_no_tile_cache_secrets.sh.
 rust|src/tiles/|96                           # measured 98.44% (695/706)
+
+
+# ===========================================================================
+# haven/rust_builder (Rust, the FFI crate) — coverage.yml's
+# rust-builder-coverage job, `frb_generated.rs` excluded. No fixed threshold:
+# `src/` IS the crate aggregate, pinned by the same rule as every row here and
+# ratcheted the same way, kept apart from haven-core's 80% so neither crate's
+# slack pays for the other's holes. api.rs carries its own `#[cfg(test)]`
+# modules (about 60% of its instrumented lines, ~99% covered), so its row moves
+# only ~0.65 points per 100 product lines; split_plane_invite_tests.rs is
+# outside the report (cargo-llvm-cov leaves out `*tests.rs` files) and lib.rs
+# has no instrumented line. Rows seeded at 0 and raised by --repin from the
+# first measured lcov.
+# ===========================================================================
+rust_builder|src/|86                         # measured 88.25% (13470/15264)
+rust_builder|src/api.rs|86                   # measured 88.25% (13465/15258)
+rust_builder|src/test_keyring.rs|81          # measured 83.33% (5/6)
 
 
 # ===========================================================================

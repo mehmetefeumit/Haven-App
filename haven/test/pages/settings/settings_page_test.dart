@@ -4,13 +4,17 @@
 /// "Your Profile" tile, with the other settings entries still present.
 library;
 
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:haven/l10n/app_localizations.dart';
 import 'package:haven/src/constants/location.dart';
+import 'package:haven/src/pages/settings/diagnostic_report_page.dart';
 import 'package:haven/src/pages/settings/settings_page.dart';
 import 'package:haven/src/providers/background_location_provider.dart';
+import 'package:haven/src/providers/diagnostic_report_provider.dart';
 import 'package:haven/src/widgets/widgets.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -52,7 +56,35 @@ void main() {
     expect(find.text('Location'), findsOneWidget);
     expect(find.text('Map style'), findsOneWidget);
     expect(find.text('Appearance'), findsOneWidget);
+    expect(find.text('Diagnostic report'), findsOneWidget);
     expect(find.text('About'), findsOneWidget);
+  });
+
+  testWidgets('the Diagnostic report row opens the report page', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          // The page's own tests cover the report; here only the route.
+          diagnosticReportProvider.overrideWith(
+            (ref) => Completer<DiagnosticReport>().future,
+          ),
+        ],
+        child: const MaterialApp(
+          localizationsDelegates: AppLocalizations.localizationsDelegates,
+          supportedLocales: AppLocalizations.supportedLocales,
+          home: SettingsPage(),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('Diagnostic report'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 500));
+
+    expect(find.byType(DiagnosticReportPage), findsOneWidget);
   });
 
   testWidgets('every hub row but Location is title-only', (tester) async {

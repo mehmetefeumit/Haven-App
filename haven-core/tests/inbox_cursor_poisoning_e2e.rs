@@ -391,8 +391,26 @@ async fn a_live_gift_wrap_after_eose_moves_the_inbox_cursor_nowhere() {
         "precondition: the live wrap must be dated strictly above the anchored \
          cursor, or a per-event advance would be invisible here"
     );
-    publish(&url, &routed_giftwrap_at(own, live_secs)).await;
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    let mut bus = engine.bus().subscribe();
+    let live = routed_giftwrap_at(own, live_secs);
+    publish(&url, &live).await;
+    // The worker is serial: once a wrap published after the live one has
+    // surfaced, the live one's handling has ended, so a cursor it moved has
+    // already moved. A window of wall clock would pass if it moved late.
+    assert!(
+        wait_for_welcomes(&mut bus, &[live.id], wait_budget(10))
+            .await
+            .is_empty(),
+        "premise: the live wrap reaches the worker"
+    );
+    let sentinel = routed_giftwrap_at(own, live_secs);
+    publish(&url, &sentinel).await;
+    assert!(
+        wait_for_welcomes(&mut bus, &[sentinel.id], wait_budget(10))
+            .await
+            .is_empty(),
+        "premise: the wrap published after the live one reaches the worker"
+    );
 
     assert_eq!(
         circle.read_sync_cursor(STREAM_INBOX_1059).unwrap(),
@@ -476,7 +494,18 @@ async fn the_anchored_inbox_cursor_survives_a_restart() {
         .start(&[], std::slice::from_ref(&url))
         .await
         .expect("start session 2");
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    // Its EOSE is taken in after every wrap it replayed, the future-dated one
+    // included: whatever the replay could do to the cursor is done by then.
+    let relay_url = RelayUrl::parse(&url).expect("a relay url");
+    assert!(
+        tokio::time::timeout(
+            wait_budget(10),
+            engine2.settles_until_for_test(|| engine2.endpoint_settled_for_test(&relay_url)),
+        )
+        .await
+        .is_ok(),
+        "premise: session 2's inbox REQ is answered to its end"
+    );
     let after_restart = reopened
         .read_sync_cursor(STREAM_INBOX_1059)
         .unwrap()

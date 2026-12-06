@@ -30,7 +30,13 @@ them rather than failing at 3 a.m. in a lane.
 Two phases, and a world of its own for each of them.
 
 1. **The nemesis schedule.** Every tick is walked, every fault fires and heals
-   where the schedule says, each scheduled probe is graded (O1), and the world
+   where the schedule says, every second fault slot (one per relay plane in
+   count, its relay drawn at random) draws a fault that acts on a write — the
+   relay down, or its `OK` swallowed — and has a location sent into it while it
+   stands, every other fault slot draws one of the palette's remaining faults
+   (a store wipe, a forged `CLOSED`, a notice, doubled events, reversed pages),
+   each scheduled probe is graded (O1) — a device
+   that sent into the slot's fault among its senders — and the world
    the schedule left behind is graded against O1, O2, O6 and O7 (relay-plane
    containment over everything it sent) plus the schedule's own expectation
    floor. Not O5: it grades a set of classifications, and a background
