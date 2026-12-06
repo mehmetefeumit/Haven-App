@@ -8390,7 +8390,8 @@ pub enum ReinviteResultFfi {
     /// Given up: the user invites again.
     GaveUp,
     /// Ended by MDK: this device is no member, the invitees are already in,
-    /// or a conflict.
+    /// or a conflict; or its queued copy left the queue unmade, as an invite
+    /// whose Welcome no relay would take does. Nothing is owed after.
     Ended,
     /// Not made this time: the engine or the store failed; it is still owed
     /// and tried again at its next lookup.

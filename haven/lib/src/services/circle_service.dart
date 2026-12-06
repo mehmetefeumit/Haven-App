@@ -544,16 +544,19 @@ enum ReinviteDelivery {
   /// Staged with a fresh package: awaiting its relays.
   awaitingRelays,
 
-  /// Still owed, and looked for again at its next lookup: queued, not due,
-  /// its circle not settled, no admissible package, no inbox relay a Welcome
-  /// could reach, or not made this time.
+  /// Still owed: queued, for its circle's next advance to make; or looked
+  /// for again at its next lookup: not due, its circle not settled, no
+  /// admissible package, no inbox relay a Welcome could reach, or not made
+  /// this time.
   stillOwed,
 
   /// Given up: the user invites again. The circle's change notice carries
   /// the re-invite owed until the user does.
   needsReinvite,
 
-  /// Ended by MDK: no member any more, the invitees already in, or a conflict.
+  /// Ended by MDK: no member any more, the invitees already in, or a
+  /// conflict; or its queued copy left the queue unmade, as an invite whose
+  /// Welcome no relay would take does. Nothing is owed after.
   ended,
 }
 

@@ -3,7 +3,7 @@
 # scripts/ci/check_generated_bridge_pinned.sh. Never hand-edit: a pin
 # updated without a regeneration is the exact state this file exists to
 # make visible.
-9e1782cd9c572ba6629459ab4099505d51a43178650d49cd9c05a0ac035d9fbb  haven/lib/src/rust/api.dart
+17f018994d0c058ffe9e4ba644a9402dfbf439129db9fa27849cab49052feaed  haven/lib/src/rust/api.dart
 aea5827129bb01634018b312aa6960821b2d24b7d30ec257029a43953fec2611  haven/lib/src/rust/frb_generated.dart
 5563f0855da464445aa044ce40539bef141e8bc91da98757e78af1221f4ebeca  haven/lib/src/rust/frb_generated.io.dart
 42cb897d15b4fca5bf0472d6015745f2fba986a511f1c786a1e478196ed401c5  haven/lib/src/rust/frb_generated.web.dart

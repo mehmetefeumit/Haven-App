@@ -3459,7 +3459,9 @@ pub enum ReinviteResult {
     /// again ([`ChangeNote::ReinviteOwed`] stands).
     GaveUp,
     /// MDK ended it: this device is no member, the invitees are already in,
-    /// or the winner touched the same thing.
+    /// or the winner touched the same thing; or the invite it queued again
+    /// left the queue unmade, as one no relay would take the Welcome of
+    /// does ([`ChangeNote::CircleFull`]). Nothing is owed after.
     Ended,
     /// A lookup was spent and the re-invite was not made: MDK or the store
     /// failed. MDK still owes it, and its next due lookup tries again.
@@ -4575,8 +4577,16 @@ impl<T: FanoutSend + ?Sized> Publishing<'_, T> {
         self.dispose(circle, served, &mut replayed).await;
         if released {
             ReinviteResult::Reissued
-        } else {
+        } else if owed
+            .invitees
+            .iter()
+            .all(|invitee| circle.session().invite_is_queued(&change.group_id, invitee))
+        {
             ReinviteResult::Queued
+        } else {
+            // Its queued copy left the queue unmade — moot, or undone because
+            // no relay would take its Welcome — and MDK owes it no more.
+            ReinviteResult::Ended
         }
     }
 
