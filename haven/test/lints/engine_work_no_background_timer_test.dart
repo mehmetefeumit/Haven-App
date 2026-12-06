@@ -218,6 +218,12 @@ const _allowedSites = <String, int>{
   'lib/src/providers/location_access_provider.dart#'
           'LocationAccessNotifier._armFor':
       1,
+  // A faulted foreground position stream re-subscribed seconds later:
+  // foreground only (a pause cancels it), at most three times before a fix,
+  // never the engine.
+  'lib/src/providers/location_access_provider.dart#'
+          'LocationAccessNotifier._scheduleStreamRearm':
+      1,
   'lib/src/providers/location_publish_scheduler_provider.dart#'
           'LocationPublishSchedulerNotifier._pacedPublish':
       1,

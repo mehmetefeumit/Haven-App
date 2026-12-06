@@ -1672,9 +1672,10 @@ the proof window. It has no effect on the exit code:
 predecessor 35690725254). Haven's one background registration lives in the process
 that serves the `fused` provider. Play services reaps that process on its own
 schedule — `TimedProcessReaper: Scheduling killing of process to refresh
-configuration` — and the registration dies with it. geolocator surfaces the
-provider's `onLocationAvailability(false)` as `LocationServiceDisabledException`,
-whose name is misleading: **location was never disabled, the provider process
+configuration` — and the registration dies with it. geolocator's platform
+`LocationManagerClient` (the only client in Haven's patched copy) reports the
+provider going away as `LocationServiceDisabledException`, whose name is
+misleading: **location was never disabled, the provider process
 died**. The replacement starts almost at once (+0.066 s) and `ServiceWatcher`
 picks the new `fused` implementation at +0.318 s, but the provider is only
 `connected` at **+2.306 s** — 1.3 s *after* Haven's error handler ran, which is
@@ -1694,6 +1695,29 @@ switched off errors again on the next listen, and then the 72 s watchdog owns it
 (B6's contract is that publishing stops and is surfaced, not that the service re-arms
 forever). If the disturbance lands *during* a cycle, past the registration step, the
 recovery waits for that cycle and then runs — it does not stand down.
+
+**The foreground map recovers too.** The same reap kills the UI isolate's own
+1 Hz registration (lane E2E Permission Revocation, job 141190017299:
+`[LocationAccess] position stream error: LocationServiceDisabledException` right after
+`Geolocator position updates started`, then five `probe disagreed with a stream
+fault` lines because location was on). That stream used to be re-subscribed only on
+a blocked → available edge, which a reap never produces, so it stayed dead until the
+next resume. `LocationAccessNotifier` now re-subscribes it `kStreamErrorRearmDelay`
+later if the verdict is still `available` — `[LocationAccess] position stream
+re-armed (N left)` — at most three times before a fix proves a subscription works.
+It never re-arms while paused, past a blocked verdict (a real revocation or a
+disabled provider stays surfaced), or on iOS. Each re-arm repeats the
+`[MapShell]` / `[MapPage] position stream error:` lines once without a new fault:
+Riverpod carries the old error into the re-subscribe, and only `[LocationAccess]`
+tells the two apart (it prints no error line for it). For the same reason a fix
+carried into a re-subscribe is not a fix: it no longer clears a blocked verdict, and
+only a fix the new subscription delivers does. A re-arm is also skipped while
+`available` only means access was never held (no fix and no granted read this
+session), and a recovery edge that re-subscribes first cancels it. In a capture: a stream error with
+`available` probes and NO `re-armed` line ~5 s later means the re-arm did not run
+(check the allowance and whether the app paused); `re-armed (0 left)` followed by
+another error means the platform refused all three re-listens and the map waits for
+the next resume.
 
 **So, triage** ("a disturbance" = a reap, a `fix stream error:` or a `fix stream
 closed`; all three are in the CONTEXT block):
