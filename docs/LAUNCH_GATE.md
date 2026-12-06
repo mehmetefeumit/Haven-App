@@ -616,12 +616,12 @@ as final.
 
 The legs drive the app from outside and read its semantics, which need no
 frame and no scene wiring. After them, on the same booted `iPhone 17`
-simulator, the workflow runs `haven/ios/RunnerTests`
-(`xcodebuild test -only-testing:RunnerTests`, the scheme's Debug test
-configuration, derived data of its own so it cannot touch the Release-native
-candidate) with the legs' install and the simulator keychain removed first, so
-the test host starts as a fresh install. It proves what UIKit wires and only a
-run shows:
+simulator, the workflow builds `haven/ios/RunnerTests`
+(`xcodebuild build-for-testing`, the scheme's Debug test configuration, derived
+data of its own so it cannot touch the Release-native candidate) and runs it
+(`xcodebuild test-without-building -only-testing:RunnerTests`) with the legs'
+install and the simulator keychain removed first, so the test host starts as a
+fresh install. It proves what UIKit wires and only a run shows:
 
 | Test | Proves |
 |---|---|
@@ -632,10 +632,21 @@ run shows:
 | `testOnlyTheFirstLocationEventBeforeAnyForegroundIsALocationLaunch` | the launch rule's truth table (`AppDelegate.startsLocationLaunch`): only a first location event before any scene came to the front starts a location launch (D4) |
 | `testSceneManifestNamesHavenSceneDelegateAndNoStoryboard` | `UIApplicationSceneManifest` names Haven's delegate, one scene, no storyboard |
 
-The step is red when xcodebuild fails, any case fails, or no case passed
-(`check_release_launch_gated.sh` G11). Only xcodebuild's result lines leave its
-transcript — paths cut to their file name, UUIDs masked — and they are scanned
-(`scan-logs.sh`, `diag`) before they are echoed; nothing of it is uploaded.
+The build is arm64 alone, as the candidate's is: Flutter's CocoaPods helper
+turns `ONLY_ACTIVE_ARCH` off for every pod in Debug, so without `ARCHS=arm64`
+cargokit compiles the Rust core a second time for an x86_64 slice the arm64
+simulator never runs, which took the build and run, then one 35-minute step,
+past its cap (run 47470531003). The build has 35 minutes and the run 10, and a
+third step reports whenever the build was attempted, so a step killed at its
+cap still shows what it reached: a case that started and never passed or
+failed is the one the run hung in.
+
+The report is red when the build or the run did not succeed, any case fails,
+or no case passed (`check_release_launch_gated.sh` G11). Only xcodebuild's
+result lines and cargokit's `Building rust_lib_haven for <target>` lines leave
+the two transcripts — paths cut to their file name, UUIDs masked — and they are
+scanned (`scan-logs.sh`, `diag`) before they are echoed; nothing of it is
+uploaded.
 
 ### The predecessor
 
