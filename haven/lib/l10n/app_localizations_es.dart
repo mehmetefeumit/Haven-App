@@ -1038,11 +1038,11 @@ class AppLocalizationsEs extends AppLocalizations {
 
   @override
   String get circleCreateRefusedCircleFull =>
-      'A new circle can’t start with everyone you chose. Nothing was sent, and no circle was created. Starting with fewer people may help.';
+      'Un círculo nuevo no puede empezar con todas las personas que elegiste. No se ha enviado nada y no se ha creado ningún círculo. Puede que ayude empezar con menos personas.';
 
   @override
   String get circleCreateRefusedCircleFullOne =>
-      'A new circle can’t start with this person. Nothing was sent, and no circle was created.';
+      'Un círculo nuevo no puede empezar con esta persona. No se ha enviado nada y no se ha creado ningún círculo.';
 
   @override
   String addMemberTitle(String circleName) {
@@ -1126,11 +1126,11 @@ class AppLocalizationsEs extends AppLocalizations {
 
   @override
   String get addMemberCircleFull =>
-      'This circle has no room for this person. Nothing was sent, and nobody was added.';
+      'Este círculo no tiene espacio para esta persona. No se ha enviado nada y no se ha añadido a nadie.';
 
   @override
   String get addMemberCircleFullSeveral =>
-      'This circle can’t take everyone you chose. Nothing was sent, and nobody was added. Fewer people may fit.';
+      'Este círculo no puede admitir a todas las personas que elegiste. No se ha enviado nada y no se ha añadido a nadie. Puede que haya espacio para menos personas.';
 
   @override
   String get missedInvitationsShowWho => 'Ver quién';
@@ -2423,7 +2423,7 @@ class AppLocalizationsEs extends AppLocalizations {
 
   @override
   String get changeNoteCircleFull =>
-      'An invitation waiting to be sent from this circle was cancelled: the circle can’t take everyone it would add. Nothing was sent, and nobody was added.';
+      'Se ha cancelado una invitación de este círculo que estaba pendiente de envío: el círculo no puede admitir a todas las personas que añadiría la invitación. No se ha enviado nada y no se ha añadido a nadie.';
 
   @override
   String get changeNoteUnreadLocation =>

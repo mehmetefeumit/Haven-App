@@ -1035,11 +1035,11 @@ class AppLocalizationsRu extends AppLocalizations {
 
   @override
   String get circleCreateRefusedCircleFull =>
-      'A new circle can’t start with everyone you chose. Nothing was sent, and no circle was created. Starting with fewer people may help.';
+      'Новый круг не получится создать сразу со всеми, кого вы выбрали. Ничего не отправлено, и круг не создан. Возможно, поможет начать с меньшего числа людей.';
 
   @override
   String get circleCreateRefusedCircleFullOne =>
-      'A new circle can’t start with this person. Nothing was sent, and no circle was created.';
+      'Новый круг не получится создать с этим человеком. Ничего не отправлено, и круг не создан.';
 
   @override
   String addMemberTitle(String circleName) {
@@ -1128,11 +1128,11 @@ class AppLocalizationsRu extends AppLocalizations {
 
   @override
   String get addMemberCircleFull =>
-      'This circle has no room for this person. Nothing was sent, and nobody was added.';
+      'В этом круге нет места для этого человека. Ничего не отправлено, и никто не добавлен.';
 
   @override
   String get addMemberCircleFullSeveral =>
-      'This circle can’t take everyone you chose. Nothing was sent, and nobody was added. Fewer people may fit.';
+      'Этот круг не может принять всех, кого вы выбрали. Ничего не отправлено, и никто не добавлен. Меньшее число людей, возможно, поместится.';
 
   @override
   String get missedInvitationsShowWho => 'Показать, кому';
@@ -2421,7 +2421,7 @@ class AppLocalizationsRu extends AppLocalizations {
 
   @override
   String get changeNoteCircleFull =>
-      'An invitation waiting to be sent from this circle was cancelled: the circle can’t take everyone it would add. Nothing was sent, and nobody was added.';
+      'Приглашение в этот круг, ожидавшее отправки, отменено: круг не может принять всех, кого оно должно было добавить. Ничего не отправлено, и никто не добавлен.';
 
   @override
   String get changeNoteUnreadLocation =>

@@ -1014,11 +1014,11 @@ class AppLocalizationsHi extends AppLocalizations {
 
   @override
   String get circleCreateRefusedCircleFull =>
-      'A new circle can’t start with everyone you chose. Nothing was sent, and no circle was created. Starting with fewer people may help.';
+      'नया सर्कल आपके चुने हुए सभी लोगों के साथ शुरू नहीं हो सकता। कुछ भी नहीं भेजा गया, और कोई सर्कल नहीं बनाया गया। हो सकता है कि कम लोगों के साथ शुरू करने से मदद मिले।';
 
   @override
   String get circleCreateRefusedCircleFullOne =>
-      'A new circle can’t start with this person. Nothing was sent, and no circle was created.';
+      'नया सर्कल इस व्यक्ति के साथ शुरू नहीं हो सकता। कुछ भी नहीं भेजा गया, और कोई सर्कल नहीं बनाया गया।';
 
   @override
   String addMemberTitle(String circleName) {
@@ -1097,11 +1097,11 @@ class AppLocalizationsHi extends AppLocalizations {
 
   @override
   String get addMemberCircleFull =>
-      'This circle has no room for this person. Nothing was sent, and nobody was added.';
+      'इस सर्कल में इस व्यक्ति के लिए जगह नहीं है। कुछ भी नहीं भेजा गया, और किसी को नहीं जोड़ा गया।';
 
   @override
   String get addMemberCircleFullSeveral =>
-      'This circle can’t take everyone you chose. Nothing was sent, and nobody was added. Fewer people may fit.';
+      'इस सर्कल में आपके चुने हुए सभी लोगों के लिए जगह नहीं है। कुछ भी नहीं भेजा गया, और किसी को नहीं जोड़ा गया। हो सकता है कि कम लोगों के लिए जगह हो।';
 
   @override
   String get missedInvitationsShowWho => 'लोग दिखाएँ';
@@ -2364,7 +2364,7 @@ class AppLocalizationsHi extends AppLocalizations {
 
   @override
   String get changeNoteCircleFull =>
-      'An invitation waiting to be sent from this circle was cancelled: the circle can’t take everyone it would add. Nothing was sent, and nobody was added.';
+      'इस सर्कल से भेजे जाने का इंतज़ार कर रहा एक निमंत्रण रद्द कर दिया गया: सर्कल में उन सभी के लिए जगह नहीं है जिन्हें यह निमंत्रण जोड़ता। कुछ भी नहीं भेजा गया, और किसी को नहीं जोड़ा गया।';
 
   @override
   String get changeNoteUnreadLocation =>

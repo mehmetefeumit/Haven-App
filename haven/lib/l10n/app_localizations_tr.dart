@@ -1015,11 +1015,11 @@ class AppLocalizationsTr extends AppLocalizations {
 
   @override
   String get circleCreateRefusedCircleFull =>
-      'A new circle can’t start with everyone you chose. Nothing was sent, and no circle was created. Starting with fewer people may help.';
+      'Yeni çevre, seçtiğiniz kişilerin hepsiyle başlatılamıyor. Hiçbir şey gönderilmedi ve hiçbir çevre oluşturulmadı. Daha az kişiyle başlamak işe yarayabilir.';
 
   @override
   String get circleCreateRefusedCircleFullOne =>
-      'A new circle can’t start with this person. Nothing was sent, and no circle was created.';
+      'Yeni çevre bu kişiyle başlatılamıyor. Hiçbir şey gönderilmedi ve hiçbir çevre oluşturulmadı.';
 
   @override
   String addMemberTitle(String circleName) {
@@ -1098,11 +1098,11 @@ class AppLocalizationsTr extends AppLocalizations {
 
   @override
   String get addMemberCircleFull =>
-      'This circle has no room for this person. Nothing was sent, and nobody was added.';
+      'Bu çevrede bu kişi için yer yok. Hiçbir şey gönderilmedi ve kimse eklenmedi.';
 
   @override
   String get addMemberCircleFullSeveral =>
-      'This circle can’t take everyone you chose. Nothing was sent, and nobody was added. Fewer people may fit.';
+      'Seçtiğiniz kişilerin hepsi bu çevreye sığmıyor. Hiçbir şey gönderilmedi ve kimse eklenmedi. Belki daha az kişi sığar.';
 
   @override
   String get missedInvitationsShowWho => 'Kişileri göster';
@@ -2365,7 +2365,7 @@ class AppLocalizationsTr extends AppLocalizations {
 
   @override
   String get changeNoteCircleFull =>
-      'An invitation waiting to be sent from this circle was cancelled: the circle can’t take everyone it would add. Nothing was sent, and nobody was added.';
+      'Bu çevreden gönderilmeyi bekleyen bir davet iptal edildi: bu davetin ekleyeceği kişilerin hepsi çevreye sığmıyor. Hiçbir şey gönderilmedi ve kimse eklenmedi.';
 
   @override
   String get changeNoteUnreadLocation =>

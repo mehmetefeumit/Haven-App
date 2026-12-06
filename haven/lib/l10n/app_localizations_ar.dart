@@ -1043,11 +1043,11 @@ class AppLocalizationsAr extends AppLocalizations {
 
   @override
   String get circleCreateRefusedCircleFull =>
-      'A new circle can’t start with everyone you chose. Nothing was sent, and no circle was created. Starting with fewer people may help.';
+      'لا يمكن بدء دائرة جديدة مع كل من اخترتهم. لم يُرسَل أي شيء، ولم تُنشأ أي دائرة. وقد يفيد البدء بعدد أقل من الأشخاص.';
 
   @override
   String get circleCreateRefusedCircleFullOne =>
-      'A new circle can’t start with this person. Nothing was sent, and no circle was created.';
+      'لا يمكن بدء دائرة جديدة مع هذا الشخص. لم يُرسَل أي شيء، ولم تُنشأ أي دائرة.';
 
   @override
   String addMemberTitle(String circleName) {
@@ -1146,11 +1146,11 @@ class AppLocalizationsAr extends AppLocalizations {
 
   @override
   String get addMemberCircleFull =>
-      'This circle has no room for this person. Nothing was sent, and nobody was added.';
+      'لا تتّسع هذه الدائرة لهذا الشخص. لم يُرسَل أي شيء، ولم يُضَف أحد.';
 
   @override
   String get addMemberCircleFullSeveral =>
-      'This circle can’t take everyone you chose. Nothing was sent, and nobody was added. Fewer people may fit.';
+      'لا تتّسع هذه الدائرة لكل من اخترتهم. لم يُرسَل أي شيء، ولم يُضَف أحد. وقد تتّسع لعدد أقل من الأشخاص.';
 
   @override
   String get missedInvitationsShowWho => 'عرض الأشخاص';
@@ -2453,7 +2453,7 @@ class AppLocalizationsAr extends AppLocalizations {
 
   @override
   String get changeNoteCircleFull =>
-      'An invitation waiting to be sent from this circle was cancelled: the circle can’t take everyone it would add. Nothing was sent, and nobody was added.';
+      'أُلغيت دعوةٌ كانت تنتظر إرسالها من هذه الدائرة، لأنّ الدائرة لا تتّسع لكل من كانت ستضيفهم. لم يُرسَل أي شيء، ولم يُضَف أحد.';
 
   @override
   String get changeNoteUnreadLocation =>

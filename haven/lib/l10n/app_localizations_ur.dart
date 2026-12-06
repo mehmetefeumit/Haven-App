@@ -1010,11 +1010,11 @@ class AppLocalizationsUr extends AppLocalizations {
 
   @override
   String get circleCreateRefusedCircleFull =>
-      'A new circle can’t start with everyone you chose. Nothing was sent, and no circle was created. Starting with fewer people may help.';
+      'نیا حلقہ آپ کے چنے ہوئے سب لوگوں کے ساتھ شروع نہیں ہو سکتا۔ کچھ بھی نہیں بھیجا گیا، اور کوئی حلقہ نہیں بنایا گیا۔ ہو سکتا ہے کم لوگوں کے ساتھ شروع کرنے سے مدد ملے۔';
 
   @override
   String get circleCreateRefusedCircleFullOne =>
-      'A new circle can’t start with this person. Nothing was sent, and no circle was created.';
+      'نیا حلقہ اس شخص کے ساتھ شروع نہیں ہو سکتا۔ کچھ بھی نہیں بھیجا گیا، اور کوئی حلقہ نہیں بنایا گیا۔';
 
   @override
   String addMemberTitle(String circleName) {
@@ -1093,11 +1093,11 @@ class AppLocalizationsUr extends AppLocalizations {
 
   @override
   String get addMemberCircleFull =>
-      'This circle has no room for this person. Nothing was sent, and nobody was added.';
+      'اس حلقے میں اس شخص کی گنجائش نہیں ہے۔ کچھ بھی نہیں بھیجا گیا، اور کسی کو شامل نہیں کیا گیا۔';
 
   @override
   String get addMemberCircleFullSeveral =>
-      'This circle can’t take everyone you chose. Nothing was sent, and nobody was added. Fewer people may fit.';
+      'اس حلقے میں آپ کے چنے ہوئے سب لوگوں کی گنجائش نہیں ہے۔ کچھ بھی نہیں بھیجا گیا، اور کسی کو شامل نہیں کیا گیا۔ ہو سکتا ہے کم لوگوں کی گنجائش ہو۔';
 
   @override
   String get missedInvitationsShowWho => 'افراد دکھائیں';
@@ -2363,7 +2363,7 @@ class AppLocalizationsUr extends AppLocalizations {
 
   @override
   String get changeNoteCircleFull =>
-      'An invitation waiting to be sent from this circle was cancelled: the circle can’t take everyone it would add. Nothing was sent, and nobody was added.';
+      'اس حلقے کا ایک دعوت نامہ، جو بھیجے جانے کا منتظر تھا، منسوخ کر دیا گیا: حلقے میں اُن سب لوگوں کی گنجائش نہیں جنہیں یہ دعوت نامہ شامل کرتا۔ کچھ بھی نہیں بھیجا گیا، اور کسی کو شامل نہیں کیا گیا۔';
 
   @override
   String get changeNoteUnreadLocation =>

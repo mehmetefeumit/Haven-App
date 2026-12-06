@@ -1030,11 +1030,11 @@ class AppLocalizationsFr extends AppLocalizations {
 
   @override
   String get circleCreateRefusedCircleFull =>
-      'A new circle can’t start with everyone you chose. Nothing was sent, and no circle was created. Starting with fewer people may help.';
+      'Un nouveau cercle ne peut pas commencer avec toutes les personnes que vous avez choisies. Rien n\'a été envoyé et aucun cercle n\'a été créé. Commencer avec moins de personnes pourrait aider.';
 
   @override
   String get circleCreateRefusedCircleFullOne =>
-      'A new circle can’t start with this person. Nothing was sent, and no circle was created.';
+      'Un nouveau cercle ne peut pas commencer avec cette personne. Rien n\'a été envoyé et aucun cercle n\'a été créé.';
 
   @override
   String addMemberTitle(String circleName) {
@@ -1118,11 +1118,11 @@ class AppLocalizationsFr extends AppLocalizations {
 
   @override
   String get addMemberCircleFull =>
-      'This circle has no room for this person. Nothing was sent, and nobody was added.';
+      'Ce cercle n\'a pas de place pour cette personne. Rien n\'a été envoyé et personne n\'a été ajouté.';
 
   @override
   String get addMemberCircleFullSeveral =>
-      'This circle can’t take everyone you chose. Nothing was sent, and nobody was added. Fewer people may fit.';
+      'Ce cercle ne peut pas accueillir toutes les personnes que vous avez choisies. Rien n\'a été envoyé et personne n\'a été ajouté. Il y a peut-être de la place pour moins de personnes.';
 
   @override
   String get missedInvitationsShowWho => 'Voir les personnes';
@@ -2414,7 +2414,7 @@ class AppLocalizationsFr extends AppLocalizations {
 
   @override
   String get changeNoteCircleFull =>
-      'An invitation waiting to be sent from this circle was cancelled: the circle can’t take everyone it would add. Nothing was sent, and nobody was added.';
+      'Une invitation en attente d\'envoi dans ce cercle a été annulée : le cercle ne peut pas accueillir toutes les personnes qu\'elle ajouterait. Rien n\'a été envoyé et personne n\'a été ajouté.';
 
   @override
   String get changeNoteUnreadLocation =>

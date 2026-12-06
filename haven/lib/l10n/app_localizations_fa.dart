@@ -1013,11 +1013,11 @@ class AppLocalizationsFa extends AppLocalizations {
 
   @override
   String get circleCreateRefusedCircleFull =>
-      'A new circle can’t start with everyone you chose. Nothing was sent, and no circle was created. Starting with fewer people may help.';
+      'یک حلقهٔ تازه نمی‌تواند با همهٔ کسانی که انتخاب کردی شروع شود. چیزی فرستاده نشد و هیچ حلقه‌ای ساخته نشد. ممکن است شروع با افراد کمتر کمک کند.';
 
   @override
   String get circleCreateRefusedCircleFullOne =>
-      'A new circle can’t start with this person. Nothing was sent, and no circle was created.';
+      'یک حلقهٔ تازه نمی‌تواند با این شخص شروع شود. چیزی فرستاده نشد و هیچ حلقه‌ای ساخته نشد.';
 
   @override
   String addMemberTitle(String circleName) {
@@ -1096,11 +1096,11 @@ class AppLocalizationsFa extends AppLocalizations {
 
   @override
   String get addMemberCircleFull =>
-      'This circle has no room for this person. Nothing was sent, and nobody was added.';
+      'این حلقه برای این شخص جا ندارد. چیزی فرستاده نشد و کسی هم اضافه نشد.';
 
   @override
   String get addMemberCircleFullSeveral =>
-      'This circle can’t take everyone you chose. Nothing was sent, and nobody was added. Fewer people may fit.';
+      'این حلقه نمی‌تواند به همهٔ کسانی که انتخاب کردی جا بدهد. چیزی فرستاده نشد و کسی هم اضافه نشد. ممکن است افراد کمتری جا شوند.';
 
   @override
   String get missedInvitationsShowWho => 'نمایش افراد';
@@ -2360,7 +2360,7 @@ class AppLocalizationsFa extends AppLocalizations {
 
   @override
   String get changeNoteCircleFull =>
-      'An invitation waiting to be sent from this circle was cancelled: the circle can’t take everyone it would add. Nothing was sent, and nobody was added.';
+      'دعوتی از این حلقه که در انتظار فرستاده شدن بود، لغو شد: حلقه نمی‌تواند به همهٔ کسانی که قرار بود با آن اضافه شوند جا بدهد. چیزی فرستاده نشد و کسی هم اضافه نشد.';
 
   @override
   String get changeNoteUnreadLocation =>
