@@ -1419,17 +1419,17 @@ class _MapShellState extends ConsumerState<MapShell>
         // the iOS live-sync CI failure: one Keychain read that produced no
         // identity, and the engine never started.
         //
-        // Report the broken invariant, then re-arm instead of giving up. The
-        // identity service no longer latches a load that produced nothing (see
-        // `NostrIdentityService._ensureInitialized`), so a later resolution is
-        // reachable and runs startup exactly once.
+        // Report the broken invariant, then re-arm instead of giving up:
+        // `expectedIdentityProvider` reads storage again while it cannot say,
+        // and re-runs `identityProvider` once it finds the key, which runs
+        // startup exactly once.
         debugPrint(
           '[MapShell] mounted without an identity — deferring startup until '
           'one resolves (the AppRouter gate should have prevented this)',
         );
         _deferredStartupSub?.close();
         _deferredStartupSub = ref.listenManual<AsyncValue<Identity?>>(
-          identityProvider,
+          expectedIdentityProvider,
           (_, next) {
             if (next.valueOrNull != null) unawaited(_runStartupTasks());
           },

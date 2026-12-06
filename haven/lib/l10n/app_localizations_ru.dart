@@ -1794,6 +1794,13 @@ class AppLocalizationsRu extends AppLocalizations {
   String get identitySetUpCta => 'Настроить личность';
 
   @override
+  String get identityUnreadableTitle => 'Identity Not Available Yet';
+
+  @override
+  String get identityUnreadableMessage =>
+      'Haven can’t read your identity on this phone right now. That doesn’t mean it is gone: Haven keeps trying and shows it here as soon as it can be read.';
+
+  @override
   String get identityPublicKeyQrTitle => 'QR публичного ключа';
 
   @override

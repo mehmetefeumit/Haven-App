@@ -5,6 +5,7 @@
 library;
 
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -47,6 +48,75 @@ final identityProvider = FutureProvider<Identity?>((ref) async {
   final service = ref.watch(identityServiceProvider);
   return service.getIdentity();
 });
+
+/// [identityProvider] where an identity is expected — MapShell, mounted only
+/// past onboarding, and the Identity page: a `null` from a read that failed
+/// is an [IdentityStorageUnavailableException] here, and is read again on
+/// [kRestoreRetryDelays] until storage answers, then [identityProvider] is
+/// re-run. Nothing else re-reads it, and MapShell's startup, the iOS catch-up
+/// and Android's sharing service all wait on it; the create screen, where
+/// `null` is the usual answer, spends no extra read.
+final AutoDisposeFutureProvider<Identity?> expectedIdentityProvider =
+    FutureProvider.autoDispose<Identity?>((ref) async {
+      final identity = await ref.watch(identityProvider.future);
+      if (identity != null) return identity;
+      final service = ref.read(identityServiceProvider);
+      var live = true;
+      var reads = 0;
+      Timer? wait;
+      ref.onDispose(() {
+        live = false;
+        wait?.cancel();
+      });
+      // `null` when storage cannot say.
+      Future<bool?> holdsKey() async {
+        try {
+          return await service.hasIdentity();
+        } on IdentityStorageUnavailableException {
+          return null;
+        } on Object {
+          // Only a read that cannot say is worth repeating.
+          return false;
+        }
+      }
+
+      void readLater(Future<void> Function() read) {
+        const delays = kRestoreRetryDelays;
+        wait = Timer(delays[math.min(reads++, delays.length - 1)], read);
+      }
+
+      Future<void> readAgain() async {
+        final held = await holdsKey();
+        if (!live) return;
+        if (held == null) {
+          readLater(readAgain);
+        } else if (held) {
+          ref.invalidate(identityProvider);
+        }
+      }
+
+      final held = await holdsKey();
+      if (held == null) {
+        if (live) readLater(readAgain);
+        throw const IdentityStorageUnavailableException();
+      }
+      if (!held) return null;
+      ref.invalidate(identityProvider);
+      return service.getIdentity();
+    });
+
+/// The waits between reads of identity storage while it cannot say whether a
+/// key is stored, on the create screen and in [expectedIdentityProvider]:
+/// doubling from one second, then every 30 s — quick when storage comes back
+/// on its own (first unlock), cheap when it does not.
+const kRestoreRetryDelays = [
+  Duration(seconds: 1),
+  Duration(seconds: 2),
+  Duration(seconds: 4),
+  Duration(seconds: 8),
+  Duration(seconds: 16),
+  Duration(seconds: 30),
+];
 
 /// The user's own display name, as every surface in the app shows it.
 ///

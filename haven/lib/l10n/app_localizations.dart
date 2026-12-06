@@ -2547,6 +2547,18 @@ abstract class AppLocalizations {
   /// **'Set Up Identity'**
   String get identitySetUpCta;
 
+  /// Title of the card shown on the Identity page while the phone's secure storage cannot be read (for example just after a restart, before the phone is unlocked). The identity is NOT known to be lost: the title must not suggest it is gone, deleted or missing, and must not ask the user to do anything. 'Yet' signals that it is expected to appear.
+  ///
+  /// In en, this message translates to:
+  /// **'Identity Not Available Yet'**
+  String get identityUnreadableTitle;
+
+  /// Body of the card shown on the Identity page while the phone's secure storage cannot be read. Every claim is literal: Haven cannot read the identity at this moment; this is not evidence that it is lost; Haven retries by itself and the identity appears on this page without the user doing anything. Do not suggest the identity is lost or deleted, and do not suggest creating, importing or deleting one — the card offers no button. Calm, plain register. 'Haven' is intentionally English (brand name).
+  ///
+  /// In en, this message translates to:
+  /// **'Haven can’t read your identity on this phone right now. That doesn’t mean it is gone: Haven keeps trying and shows it here as soon as it can be read.'**
+  String get identityUnreadableMessage;
+
   /// Title of the Public Key QR subpage tile on the Identity page (and the QR page AppBar).
   ///
   /// In en, this message translates to:

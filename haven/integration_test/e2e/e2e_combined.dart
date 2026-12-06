@@ -6712,10 +6712,10 @@ Future<ProviderContainer> _m11PumpAliceLiveEngine(
   // gated on it, so a scenario that runs without one has no receive plane and
   // fails 20s later on an unrelated "peer location never surfaced" timeout
   // that says nothing about the real cause. A transient secure-storage miss
-  // can produce exactly that (observed on the iOS simulator's Keychain); the
-  // production service now retries rather than latching the miss, so pump a
-  // bounded window and let it self-heal — then name the precondition if it
-  // genuinely never resolves.
+  // can produce exactly that (observed on the iOS simulator's Keychain);
+  // MapShell reads storage again until it answers (`expectedIdentityProvider`),
+  // so pump a bounded window and let it self-heal — then name the
+  // precondition if it genuinely never resolves.
   await pumpUntilCondition(
     tester,
     () => container.read(identityProvider).valueOrNull != null,

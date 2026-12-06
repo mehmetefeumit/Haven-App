@@ -119,18 +119,6 @@ class CreateIdentityScreen extends ConsumerStatefulWidget {
       _CreateIdentityScreenState();
 }
 
-/// Default [CreateIdentityScreen.restoreRetryDelays]: doubling from one
-/// second, then every 30 s — quick when storage comes back on its own (first
-/// unlock), cheap when it does not.
-const kRestoreRetryDelays = [
-  Duration(seconds: 1),
-  Duration(seconds: 2),
-  Duration(seconds: 4),
-  Duration(seconds: 8),
-  Duration(seconds: 16),
-  Duration(seconds: 30),
-];
-
 class _CreateIdentityScreenState extends ConsumerState<CreateIdentityScreen> {
   final _controller = TextEditingController();
   final _focusNode = FocusNode();
