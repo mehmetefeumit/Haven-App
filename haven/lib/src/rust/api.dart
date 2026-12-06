@@ -3017,6 +3017,10 @@ enum CircleEngineStateFfi {
   /// and it can only be left.
   disbanded,
 
+  /// This device's copy is recorded removed: nothing is sent for it, it is
+  /// still received for, and being invited back ends it.
+  removed,
+
   /// MDK halted the circle at its last stable epoch and applies nothing it
   /// receives: read from its persisted flag on every read, so it holds
   /// across a restart and ends when an admin adds this device again.
@@ -5117,6 +5121,10 @@ enum ReceiveVerdictFfi {
 enum RecoveryCauseFfi {
   /// An admin disbanded the circle: nothing is ever sent for it again.
   disbanded,
+
+  /// This device is no longer in the circle and did not ask to leave it:
+  /// being invited back ends it, and it can be left.
+  removed,
 
   /// MDK halted the circle: an admin adding this device again repairs it in
   /// place; re-creating it is the other way out.

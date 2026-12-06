@@ -164,6 +164,10 @@ enum CircleEngineState {
   /// and it can only be left.
   disbanded,
 
+  /// This device is no longer in the circle: nothing is sent for it, it is
+  /// still received for, and being invited back ends it.
+  removed,
+
   /// MDK halted the circle on this device: it neither sends nor receives
   /// until an admin removes this device and adds it back. Persisted, so it
   /// holds across a restart.
@@ -176,6 +180,9 @@ enum CircleEngineState {
 enum CircleRecoveryCause {
   /// An admin disbanded the circle.
   disbanded,
+
+  /// This device is no longer in the circle, and did not ask to leave it.
+  removed,
 
   /// MDK halted the circle on this device.
   unrecoverable,
@@ -222,6 +229,7 @@ enum CircleRecoveryCause {
 CircleRecoveryCause circleRecoveryCauseOf(RecoveryCauseFfi cause) =>
     switch (cause) {
       RecoveryCauseFfi.disbanded => CircleRecoveryCause.disbanded,
+      RecoveryCauseFfi.removed => CircleRecoveryCause.removed,
       RecoveryCauseFfi.unrecoverable => CircleRecoveryCause.unrecoverable,
       RecoveryCauseFfi.quarantined => CircleRecoveryCause.quarantined,
       RecoveryCauseFfi.routingCollision => CircleRecoveryCause.routingCollision,
@@ -314,6 +322,9 @@ class Circle {
 
   /// Whether an admin disbanded the circle.
   bool get isDisbanded => engineState == CircleEngineState.disbanded;
+
+  /// Whether this device is no longer in the circle.
+  bool get isRemoved => engineState == CircleEngineState.removed;
 
   /// Whether MDK halted the circle on this device.
   bool get isUnrecoverable => engineState == CircleEngineState.unrecoverable;

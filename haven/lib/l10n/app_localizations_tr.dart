@@ -1533,6 +1533,10 @@ class AppLocalizationsTr extends AppLocalizations {
       'Bu çevre sona erdi, bu yüzden artık onunla hiçbir şey paylaşılmıyor. Çevreden ayrılmak onu bu telefondan kaldırır.';
 
   @override
+  String get leaveRemovedCircleDialogBody =>
+      'You’re no longer in this circle, so nothing is shared with it. Leaving removes it from this phone.';
+
+  @override
   String get leaveCircleDialogAdminNote =>
       'Bu çevrenin yöneticisisiniz. Siz ayrılmadan önce Haven, çevrenin çalışmaya devam edebilmesi için başka bir üyeyi yönetici yapmaya çalışır.';
 
@@ -2188,6 +2192,13 @@ class AppLocalizationsTr extends AppLocalizations {
   @override
   String get sharingHealthBodyDisbanded =>
       'Bir yönetici bu çevreyi sona erdirdi, bu yüzden artık onunla hiçbir şey paylaşılmıyor. Bu telefondan kaldırmak için çevreden ayrılın.';
+
+  @override
+  String get sharingHealthTitleRemoved => 'You’re no longer in this circle';
+
+  @override
+  String get sharingHealthBodyRemoved =>
+      'Nothing is shared with this circle any more. If you’re invited again, accepting the invitation brings it back. Leave it to remove it from this phone.';
 
   @override
   String get sharingHealthQuarantineRetryHint =>

@@ -1533,6 +1533,10 @@ class AppLocalizationsNe extends AppLocalizations {
       'यो सर्कल समाप्त भएको छ, त्यसैले यससँग अब केही पनि साझा गरिँदैन। सर्कल छोड्दा यो यस फोनबाट हट्छ।';
 
   @override
+  String get leaveRemovedCircleDialogBody =>
+      'You’re no longer in this circle, so nothing is shared with it. Leaving removes it from this phone.';
+
+  @override
   String get leaveCircleDialogAdminNote =>
       'तपाईं यो सर्कलको एडमिन हुनुहुन्छ। तपाईंले छोड्नुअघि, सर्कल चलिरहोस् भनेर Haven ले अर्को कुनै सदस्यलाई एडमिन बनाउने प्रयास गर्छ।';
 
@@ -2198,6 +2202,13 @@ class AppLocalizationsNe extends AppLocalizations {
   @override
   String get sharingHealthBodyDisbanded =>
       'एक जना एडमिनले यो सर्कल समाप्त गर्नुभयो, त्यसैले यससँग अब केही पनि साझा गरिँदैन। यस फोनबाट हटाउन यसलाई छोड्नुहोस्।';
+
+  @override
+  String get sharingHealthTitleRemoved => 'You’re no longer in this circle';
+
+  @override
+  String get sharingHealthBodyRemoved =>
+      'Nothing is shared with this circle any more. If you’re invited again, accepting the invitation brings it back. Leave it to remove it from this phone.';
 
   @override
   String get sharingHealthQuarantineRetryHint =>

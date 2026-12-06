@@ -2091,6 +2091,9 @@ pub enum CircleEngineStateFfi {
     /// An admin disbanded the circle: nothing is sent or received for it,
     /// and it can only be left.
     Disbanded,
+    /// This device's copy is recorded removed: nothing is sent for it, it is
+    /// still received for, and being invited back ends it.
+    Removed,
     /// MDK halted the circle at its last stable epoch and applies nothing it
     /// receives: read from its persisted flag on every read, so it holds
     /// across a restart and ends when an admin adds this device again.
@@ -2103,6 +2106,7 @@ impl From<haven_core::circle::CircleEngineState> for CircleEngineStateFfi {
             haven_core::circle::CircleEngineState::Live => Self::Live,
             haven_core::circle::CircleEngineState::Quarantined => Self::Quarantined,
             haven_core::circle::CircleEngineState::Disbanded => Self::Disbanded,
+            haven_core::circle::CircleEngineState::Removed => Self::Removed,
             haven_core::circle::CircleEngineState::Unrecoverable => Self::Unrecoverable,
         }
     }
@@ -7704,6 +7708,9 @@ impl From<haven_core::relay::fanout::SendHeld> for SendHeldFfi {
 pub enum RecoveryCauseFfi {
     /// An admin disbanded the circle: nothing is ever sent for it again.
     Disbanded,
+    /// This device is no longer in the circle and did not ask to leave it:
+    /// being invited back ends it, and it can be left.
+    Removed,
     /// MDK halted the circle: an admin adding this device again repairs it in
     /// place; re-creating it is the other way out.
     Unrecoverable,
@@ -7740,6 +7747,7 @@ impl From<haven_core::relay::fanout::RecoveryCause> for RecoveryCauseFfi {
         use haven_core::relay::fanout::RecoveryCause as C;
         match cause {
             C::Disbanded => Self::Disbanded,
+            C::Removed => Self::Removed,
             C::Unrecoverable => Self::Unrecoverable,
             C::Quarantined => Self::Quarantined,
             C::RoutingCollision => Self::RoutingCollision,
@@ -25113,6 +25121,7 @@ mod circle_recovery_ffi_tests {
         // reaching the UI as the wrong remedy.
         let cases = [
             (RecoveryCause::Disbanded, RecoveryCauseFfi::Disbanded),
+            (RecoveryCause::Removed, RecoveryCauseFfi::Removed),
             (
                 RecoveryCause::Unrecoverable,
                 RecoveryCauseFfi::Unrecoverable,
@@ -25153,6 +25162,7 @@ mod circle_recovery_ffi_tests {
             );
             match core {
                 RecoveryCause::Disbanded
+                | RecoveryCause::Removed
                 | RecoveryCause::Unrecoverable
                 | RecoveryCause::Quarantined
                 | RecoveryCause::RoutingCollision
@@ -25165,6 +25175,27 @@ mod circle_recovery_ffi_tests {
                 | RecoveryCause::Acknowledged
                 | RecoveryCause::StagedWithoutRecord
                 | RecoveryCause::StoredInput => {}
+            }
+        }
+    }
+
+    #[test]
+    fn every_engine_state_crosses_the_boundary_as_itself() {
+        use super::CircleEngineStateFfi;
+        use haven_core::circle::CircleEngineState as S;
+        // Exhaustive: a new core state breaks compilation here rather than
+        // reaching the app as another state's sends and offers.
+        let cases = [
+            (S::Live, CircleEngineStateFfi::Live),
+            (S::Quarantined, CircleEngineStateFfi::Quarantined),
+            (S::Disbanded, CircleEngineStateFfi::Disbanded),
+            (S::Removed, CircleEngineStateFfi::Removed),
+            (S::Unrecoverable, CircleEngineStateFfi::Unrecoverable),
+        ];
+        for (core, expected) in cases {
+            assert_eq!(CircleEngineStateFfi::from(core), expected);
+            match core {
+                S::Live | S::Quarantined | S::Disbanded | S::Removed | S::Unrecoverable => {}
             }
         }
     }

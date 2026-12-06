@@ -1743,6 +1743,10 @@
   "@leaveDisbandedCircleDialogBody": {
     "description": "Body of the leave dialog for a circle an admin ended, instead of leaveCircleDialogBody. Leaving only removes it from this phone; nothing is sent. 'Leaving' must match leaveCircleConfirm / circleDetailsLeaveCircle."
   },
+  "leaveRemovedCircleDialogBody": "You’re no longer in this circle, so nothing is shared with it. Leaving removes it from this phone.",
+  "@leaveRemovedCircleDialogBody": {
+    "description": "Body of the leave dialog, instead of leaveCircleDialogBody, for a circle the person using this phone was removed from (see sharingHealthTitleRemoved). True because leaving it only removes it from this phone: nothing is sent and no one is told. Must not say or hint who removed them, and must not promise they can rejoin. 'Leaving' must match leaveCircleConfirm / circleDetailsLeaveCircle. Gender-neutral address."
+  },
   "leaveCircleDialogAdminNote": "You’re an admin of this circle. Before you leave, Haven tries to make another member an admin so the circle can keep working.",
   "@leaveCircleDialogAdminNote": {
     "description": "Second paragraph of the leave dialog for an admin of a circle with at least one other member. Say 'tries': after about a day the leave completes even if the hand-over did not reach the relays. 'Admin' must match circleMemberAdmin."
@@ -2446,6 +2450,14 @@
   "sharingHealthBodyDisbanded": "An admin ended this circle, so nothing is shared with it any more. Leave it to remove it from this phone.",
   "@sharingHealthBodyDisbanded": {
     "description": "Shown in the sharing status card at the top of the Circle details sheet (circleDetailsTitle) and spoken as one sentence with its title by a screen reader. Body under sharingHealthTitleDisbanded. Deliberately does not name the admin. 'Leave' must match leaveCircleConfirm / the sheet's Leave button (circleDetailsLeaveCircle), which is just below this card. Must not suggest that the circle can be repaired or rejoined."
+  },
+  "sharingHealthTitleRemoved": "You’re no longer in this circle",
+  "@sharingHealthTitleRemoved": {
+    "description": "Title of the sharing status card in Circle details when the person using this phone is no longer a member of the circle: they were removed from it, and did not ask to leave. Calm and plain, gender-neutral address. Must not say or hint WHO removed them, and must not blame anyone. Do not soften it into 'paused' or 'having trouble': they are out of the circle."
+  },
+  "sharingHealthBodyRemoved": "Nothing is shared with this circle any more. If you’re invited again, accepting the invitation brings it back. Leave it to remove it from this phone.",
+  "@sharingHealthBodyRemoved": {
+    "description": "Shown in the sharing status card at the top of the Circle details sheet (circleDetailsTitle) and spoken as one sentence with its title by a screen reader. Body under sharingHealthTitleRemoved. True because this phone sends nothing to the circle and can read nothing new from it; accepting a new invitation to the same circle restores it here; leaving only removes it from this phone and sends nothing. 'Leave' must match leaveCircleConfirm / the sheet's Leave button (circleDetailsLeaveCircle), which is just below this card. Do not name who removed them. 'If' is load-bearing: do not promise that anyone will invite them again. The card has no button."
   },
   "sharingHealthQuarantineRetryHint": "Tries to load this circle again",
   "@sharingHealthQuarantineRetryHint": {

@@ -2184,8 +2184,10 @@ does not bring the invitation back, no circle is joined, nothing is sent into
 the circle and its KeyPackage is not replaced (`INV-decline`); and, removed by
 its admin, sends nothing into the circle when asked to, and the relay holds
 nothing of its own from the window watched, while on the poll lanes its map
-keeps no location sealed after the removal (`INV-removed`; on the live lanes
-that absence rests on the core's `removed_member_cannot_decrypt_post_removal_location`). In
+keeps no location sealed after the removal, and the verdict Circle details
+shows for the circle is the removed card, read afresh from the core
+(`INV-removed`; on the live lanes the map's absence rests on the core's
+`removed_member_cannot_decrypt_post_removal_location`). In
 `e2e_profile_sharing.dart` (both `e2e-profile` lanes), a peer's name, then a
 new name with a photo, reach the app's member tile and member sheet through
 the cold-start and resume refreshes, with no test-side fetch (`PROFILE-peer`).
@@ -2201,8 +2203,9 @@ Left to lower layers, on purpose or for now:
   map after a location fetch begun after the removal; the live plane hands no
   completion for an event the device cannot open, so there the absence holds
   by the core's proof (`removed_member_cannot_decrypt_post_removal_location`).
-- **What a removed user is told.** No circle-recovery cause names this
-  device's own removal, so nothing is asserted about the sharing card.
+- **The removed card on screen.** `INV-removed` asserts the verdict and the
+  copy the card resolves to, not the card in the opened sheet: after the
+  accept the Invitations page still covers the map.
 - **The other profile tiers.** `PROFILE-peer` drives the one-minute
   foreground tier; circle select (15 min) and the anti-entropy tick (45 min)
   are not driven on a device.

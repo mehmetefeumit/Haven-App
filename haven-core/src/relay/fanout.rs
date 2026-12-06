@@ -3191,6 +3191,10 @@ pub enum SendHeld {
 pub enum RecoveryCause {
     /// An admin disbanded the circle: nothing is ever sent for it again.
     Disbanded,
+    /// This device is no longer in the circle, and did not ask to leave it:
+    /// MDK's record of its copy says removed. Nothing is sealed for it; it
+    /// ends when this device is invited back, and it can be left.
+    Removed,
     /// MDK halted the circle at its last stable epoch: it is repaired when
     /// an admin adds this device again, or left.
     Unrecoverable,
@@ -3227,11 +3231,15 @@ pub enum RecoveryCause {
 #[derive(Clone, Copy)]
 #[allow(
     clippy::struct_excessive_bools,
-    reason = "four independent facts of one instant, each read from its own store"
+    reason = "five independent facts of one instant, each read from its own store"
 )]
 pub struct RecoveryFacts {
     /// MDK's tombstone stands.
     pub disbanded: bool,
+    /// MDK's record marks this device's copy removed
+    /// (`SessionManager::removed`). A pure roster diff: a peer committing
+    /// this device's own leave sets it too.
+    pub removed: bool,
     /// MDK's persisted `unrecoverable` stands.
     pub unrecoverable: bool,
     /// The circle is quarantined.
@@ -3244,14 +3252,20 @@ pub struct RecoveryFacts {
 
 /// The worst of `facts`, in the order the user needs a remedy.
 ///
-/// A circle that can never send again, then one that needs re-adding, one a
-/// retry may bring back, one that can only be left, one being left, one
-/// whose device cannot read its peers, and then what holds its sends, worst
-/// first. `None` when nothing holds it.
+/// A circle that can never send again, then one this device is out of, one
+/// that needs re-adding, one a retry may bring back, one that can only be
+/// left, one being left, one whose device cannot read its peers, and then
+/// what holds its sends, worst first. `None` when nothing holds it.
 #[must_use]
 pub const fn worst_recovery(facts: RecoveryFacts) -> Option<RecoveryCause> {
     if facts.disbanded || matches!(facts.held, SendHeld::Disbanded) {
         return Some(RecoveryCause::Disbanded);
+    }
+    // A removal this device asked for is its leave. Otherwise it outranks a
+    // halt and every hold: re-adding is the halt's own remedy, and nothing
+    // done in a circle this device is out of reaches it.
+    if facts.removed && !matches!(facts.held, SendHeld::Leaving) {
+        return Some(RecoveryCause::Removed);
     }
     if facts.unrecoverable {
         return Some(RecoveryCause::Unrecoverable);
@@ -4759,6 +4773,7 @@ impl<T: FanoutSend + ?Sized> Publishing<'_, T> {
         let facts = if quarantined {
             RecoveryFacts {
                 disbanded: false,
+                removed: false,
                 unrecoverable: false,
                 quarantined,
                 stalled: false,
@@ -4767,6 +4782,7 @@ impl<T: FanoutSend + ?Sized> Publishing<'_, T> {
         } else {
             RecoveryFacts {
                 disbanded: session.disbanded(group_id).await,
+                removed: session.removed(group_id).await,
                 unrecoverable: session.unrecoverable(group_id).await == Some(true),
                 quarantined,
                 stalled: session.stalled(group_id),
@@ -6168,6 +6184,7 @@ mod tests {
         // The order the user is told in, worst first.
         let order = [
             C::Disbanded,
+            C::Removed,
             C::Unrecoverable,
             C::Quarantined,
             C::RoutingCollision,
@@ -6195,17 +6212,22 @@ mod tests {
             H::StoredInput => Some(C::StoredInput),
             H::Nothing => None,
         };
-        for bits in 0..16_u8 {
+        for bits in 0..32_u8 {
             for held in helds {
                 let facts = RecoveryFacts {
                     disbanded: bits & 1 != 0,
                     unrecoverable: bits & 2 != 0,
                     quarantined: bits & 4 != 0,
                     stalled: bits & 8 != 0,
+                    removed: bits & 16 != 0,
                     held,
                 };
+                // A removal with this device's own leave asked for is that
+                // leave, never a removal to tell the user of.
+                let removed = facts.removed && !matches!(held, H::Leaving);
                 let present: Vec<C> = [
                     facts.disbanded.then_some(C::Disbanded),
+                    removed.then_some(C::Removed),
                     facts.unrecoverable.then_some(C::Unrecoverable),
                     facts.quarantined.then_some(C::Quarantined),
                     facts.stalled.then_some(C::Stalled),
@@ -6218,13 +6240,14 @@ mod tests {
                 assert_eq!(
                     worst_recovery(facts),
                     worst,
-                    "facts {bits:04b} with {held:?}"
+                    "facts {bits:05b} with {held:?}"
                 );
             }
         }
         assert_eq!(
             worst_recovery(RecoveryFacts {
                 disbanded: false,
+                removed: false,
                 unrecoverable: false,
                 quarantined: false,
                 stalled: false,

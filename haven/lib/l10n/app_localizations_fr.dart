@@ -1559,6 +1559,10 @@ class AppLocalizationsFr extends AppLocalizations {
       'Ce cercle a pris fin : plus rien n\'y est partagé. Le quitter le supprime de ce téléphone.';
 
   @override
+  String get leaveRemovedCircleDialogBody =>
+      'You’re no longer in this circle, so nothing is shared with it. Leaving removes it from this phone.';
+
+  @override
   String get leaveCircleDialogAdminNote =>
       'Vous êtes Admin de ce cercle. Avant votre départ, Haven tente de nommer Admin un autre membre, pour que le cercle puisse continuer de fonctionner.';
 
@@ -2236,6 +2240,13 @@ class AppLocalizationsFr extends AppLocalizations {
   @override
   String get sharingHealthBodyDisbanded =>
       'Un Admin a mis fin à ce cercle : plus rien n\'y est partagé. Quittez-le pour le supprimer de ce téléphone.';
+
+  @override
+  String get sharingHealthTitleRemoved => 'You’re no longer in this circle';
+
+  @override
+  String get sharingHealthBodyRemoved =>
+      'Nothing is shared with this circle any more. If you’re invited again, accepting the invitation brings it back. Leave it to remove it from this phone.';
 
   @override
   String get sharingHealthQuarantineRetryHint =>

@@ -386,6 +386,7 @@ String _reachability(OwnReachability reachability) => switch (reachability) {
 
 String _cause(CircleRecoveryCause cause) => switch (cause) {
   CircleRecoveryCause.disbanded => 'disbanded',
+  CircleRecoveryCause.removed => 'removed',
   CircleRecoveryCause.unrecoverable => 'unrecoverable',
   CircleRecoveryCause.quarantined => 'quarantined',
   CircleRecoveryCause.routingCollision => 'routing-collision',

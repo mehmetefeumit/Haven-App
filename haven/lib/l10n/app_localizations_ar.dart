@@ -1598,6 +1598,10 @@ class AppLocalizationsAr extends AppLocalizations {
       'انتهت هذه الدائرة، فلم يعد يُشارَك معها أي شيء. ومغادرة الدائرة تزيلها من هذا الهاتف.';
 
   @override
+  String get leaveRemovedCircleDialogBody =>
+      'You’re no longer in this circle, so nothing is shared with it. Leaving removes it from this phone.';
+
+  @override
   String get leaveCircleDialogAdminNote =>
       'أنت من مشرفي هذه الدائرة. وقبل مغادرتك، يحاول Haven تعيين عضو آخر مشرفًا كي تواصل الدائرة عملها.';
 
@@ -2276,6 +2280,13 @@ class AppLocalizationsAr extends AppLocalizations {
   @override
   String get sharingHealthBodyDisbanded =>
       'أنهى مشرفٌ هذه الدائرة، فلم يعد يُشارَك معها أي شيء. ولإزالتها من هذا الهاتف، يمكن مغادرتها.';
+
+  @override
+  String get sharingHealthTitleRemoved => 'You’re no longer in this circle';
+
+  @override
+  String get sharingHealthBodyRemoved =>
+      'Nothing is shared with this circle any more. If you’re invited again, accepting the invitation brings it back. Leave it to remove it from this phone.';
 
   @override
   String get sharingHealthQuarantineRetryHint =>

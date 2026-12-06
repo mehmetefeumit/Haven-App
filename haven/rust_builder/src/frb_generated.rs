@@ -11141,7 +11141,8 @@ impl SseDecode for crate::api::CircleEngineStateFfi {
             0 => crate::api::CircleEngineStateFfi::Live,
             1 => crate::api::CircleEngineStateFfi::Quarantined,
             2 => crate::api::CircleEngineStateFfi::Disbanded,
-            3 => crate::api::CircleEngineStateFfi::Unrecoverable,
+            3 => crate::api::CircleEngineStateFfi::Removed,
+            4 => crate::api::CircleEngineStateFfi::Unrecoverable,
             _ => unreachable!("Invalid variant for CircleEngineStateFfi: {}", inner),
         };
     }
@@ -12689,18 +12690,19 @@ impl SseDecode for crate::api::RecoveryCauseFfi {
         let mut inner = <i32>::sse_decode(deserializer);
         return match inner {
             0 => crate::api::RecoveryCauseFfi::Disbanded,
-            1 => crate::api::RecoveryCauseFfi::Unrecoverable,
-            2 => crate::api::RecoveryCauseFfi::Quarantined,
-            3 => crate::api::RecoveryCauseFfi::RoutingCollision,
-            4 => crate::api::RecoveryCauseFfi::Leaving,
-            5 => crate::api::RecoveryCauseFfi::Stalled,
-            6 => crate::api::RecoveryCauseFfi::RemovalUnmade,
-            7 => crate::api::RecoveryCauseFfi::DepartureDue,
-            8 => crate::api::RecoveryCauseFfi::AwaitsForeground,
-            9 => crate::api::RecoveryCauseFfi::AwaitingRelays,
-            10 => crate::api::RecoveryCauseFfi::Acknowledged,
-            11 => crate::api::RecoveryCauseFfi::StagedWithoutRecord,
-            12 => crate::api::RecoveryCauseFfi::StoredInput,
+            1 => crate::api::RecoveryCauseFfi::Removed,
+            2 => crate::api::RecoveryCauseFfi::Unrecoverable,
+            3 => crate::api::RecoveryCauseFfi::Quarantined,
+            4 => crate::api::RecoveryCauseFfi::RoutingCollision,
+            5 => crate::api::RecoveryCauseFfi::Leaving,
+            6 => crate::api::RecoveryCauseFfi::Stalled,
+            7 => crate::api::RecoveryCauseFfi::RemovalUnmade,
+            8 => crate::api::RecoveryCauseFfi::DepartureDue,
+            9 => crate::api::RecoveryCauseFfi::AwaitsForeground,
+            10 => crate::api::RecoveryCauseFfi::AwaitingRelays,
+            11 => crate::api::RecoveryCauseFfi::Acknowledged,
+            12 => crate::api::RecoveryCauseFfi::StagedWithoutRecord,
+            13 => crate::api::RecoveryCauseFfi::StoredInput,
             _ => unreachable!("Invalid variant for RecoveryCauseFfi: {}", inner),
         };
     }
@@ -14355,7 +14357,8 @@ impl flutter_rust_bridge::IntoDart for crate::api::CircleEngineStateFfi {
             Self::Live => 0.into_dart(),
             Self::Quarantined => 1.into_dart(),
             Self::Disbanded => 2.into_dart(),
-            Self::Unrecoverable => 3.into_dart(),
+            Self::Removed => 3.into_dart(),
+            Self::Unrecoverable => 4.into_dart(),
             _ => unreachable!(),
         }
     }
@@ -15594,18 +15597,19 @@ impl flutter_rust_bridge::IntoDart for crate::api::RecoveryCauseFfi {
     fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
         match self {
             Self::Disbanded => 0.into_dart(),
-            Self::Unrecoverable => 1.into_dart(),
-            Self::Quarantined => 2.into_dart(),
-            Self::RoutingCollision => 3.into_dart(),
-            Self::Leaving => 4.into_dart(),
-            Self::Stalled => 5.into_dart(),
-            Self::RemovalUnmade => 6.into_dart(),
-            Self::DepartureDue => 7.into_dart(),
-            Self::AwaitsForeground => 8.into_dart(),
-            Self::AwaitingRelays => 9.into_dart(),
-            Self::Acknowledged => 10.into_dart(),
-            Self::StagedWithoutRecord => 11.into_dart(),
-            Self::StoredInput => 12.into_dart(),
+            Self::Removed => 1.into_dart(),
+            Self::Unrecoverable => 2.into_dart(),
+            Self::Quarantined => 3.into_dart(),
+            Self::RoutingCollision => 4.into_dart(),
+            Self::Leaving => 5.into_dart(),
+            Self::Stalled => 6.into_dart(),
+            Self::RemovalUnmade => 7.into_dart(),
+            Self::DepartureDue => 8.into_dart(),
+            Self::AwaitsForeground => 9.into_dart(),
+            Self::AwaitingRelays => 10.into_dart(),
+            Self::Acknowledged => 11.into_dart(),
+            Self::StagedWithoutRecord => 12.into_dart(),
+            Self::StoredInput => 13.into_dart(),
             _ => unreachable!(),
         }
     }
@@ -16582,7 +16586,8 @@ impl SseEncode for crate::api::CircleEngineStateFfi {
                 crate::api::CircleEngineStateFfi::Live => 0,
                 crate::api::CircleEngineStateFfi::Quarantined => 1,
                 crate::api::CircleEngineStateFfi::Disbanded => 2,
-                crate::api::CircleEngineStateFfi::Unrecoverable => 3,
+                crate::api::CircleEngineStateFfi::Removed => 3,
+                crate::api::CircleEngineStateFfi::Unrecoverable => 4,
                 _ => {
                     unimplemented!("");
                 }
@@ -17915,18 +17920,19 @@ impl SseEncode for crate::api::RecoveryCauseFfi {
         <i32>::sse_encode(
             match self {
                 crate::api::RecoveryCauseFfi::Disbanded => 0,
-                crate::api::RecoveryCauseFfi::Unrecoverable => 1,
-                crate::api::RecoveryCauseFfi::Quarantined => 2,
-                crate::api::RecoveryCauseFfi::RoutingCollision => 3,
-                crate::api::RecoveryCauseFfi::Leaving => 4,
-                crate::api::RecoveryCauseFfi::Stalled => 5,
-                crate::api::RecoveryCauseFfi::RemovalUnmade => 6,
-                crate::api::RecoveryCauseFfi::DepartureDue => 7,
-                crate::api::RecoveryCauseFfi::AwaitsForeground => 8,
-                crate::api::RecoveryCauseFfi::AwaitingRelays => 9,
-                crate::api::RecoveryCauseFfi::Acknowledged => 10,
-                crate::api::RecoveryCauseFfi::StagedWithoutRecord => 11,
-                crate::api::RecoveryCauseFfi::StoredInput => 12,
+                crate::api::RecoveryCauseFfi::Removed => 1,
+                crate::api::RecoveryCauseFfi::Unrecoverable => 2,
+                crate::api::RecoveryCauseFfi::Quarantined => 3,
+                crate::api::RecoveryCauseFfi::RoutingCollision => 4,
+                crate::api::RecoveryCauseFfi::Leaving => 5,
+                crate::api::RecoveryCauseFfi::Stalled => 6,
+                crate::api::RecoveryCauseFfi::RemovalUnmade => 7,
+                crate::api::RecoveryCauseFfi::DepartureDue => 8,
+                crate::api::RecoveryCauseFfi::AwaitsForeground => 9,
+                crate::api::RecoveryCauseFfi::AwaitingRelays => 10,
+                crate::api::RecoveryCauseFfi::Acknowledged => 11,
+                crate::api::RecoveryCauseFfi::StagedWithoutRecord => 12,
+                crate::api::RecoveryCauseFfi::StoredInput => 13,
                 _ => {
                     unimplemented!("");
                 }

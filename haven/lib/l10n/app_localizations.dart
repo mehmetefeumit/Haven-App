@@ -2289,6 +2289,12 @@ abstract class AppLocalizations {
   /// **'This circle has ended, so nothing is shared with it any more. Leaving removes it from this phone.'**
   String get leaveDisbandedCircleDialogBody;
 
+  /// Body of the leave dialog, instead of leaveCircleDialogBody, for a circle the person using this phone was removed from (see sharingHealthTitleRemoved). True because leaving it only removes it from this phone: nothing is sent and no one is told. Must not say or hint who removed them, and must not promise they can rejoin. 'Leaving' must match leaveCircleConfirm / circleDetailsLeaveCircle. Gender-neutral address.
+  ///
+  /// In en, this message translates to:
+  /// **'You’re no longer in this circle, so nothing is shared with it. Leaving removes it from this phone.'**
+  String get leaveRemovedCircleDialogBody;
+
   /// Second paragraph of the leave dialog for an admin of a circle with at least one other member. Say 'tries': after about a day the leave completes even if the hand-over did not reach the relays. 'Admin' must match circleMemberAdmin.
   ///
   /// In en, this message translates to:
@@ -3266,6 +3272,18 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'An admin ended this circle, so nothing is shared with it any more. Leave it to remove it from this phone.'**
   String get sharingHealthBodyDisbanded;
+
+  /// Title of the sharing status card in Circle details when the person using this phone is no longer a member of the circle: they were removed from it, and did not ask to leave. Calm and plain, gender-neutral address. Must not say or hint WHO removed them, and must not blame anyone. Do not soften it into 'paused' or 'having trouble': they are out of the circle.
+  ///
+  /// In en, this message translates to:
+  /// **'You’re no longer in this circle'**
+  String get sharingHealthTitleRemoved;
+
+  /// Shown in the sharing status card at the top of the Circle details sheet (circleDetailsTitle) and spoken as one sentence with its title by a screen reader. Body under sharingHealthTitleRemoved. True because this phone sends nothing to the circle and can read nothing new from it; accepting a new invitation to the same circle restores it here; leaving only removes it from this phone and sends nothing. 'Leave' must match leaveCircleConfirm / the sheet's Leave button (circleDetailsLeaveCircle), which is just below this card. Do not name who removed them. 'If' is load-bearing: do not promise that anyone will invite them again. The card has no button.
+  ///
+  /// In en, this message translates to:
+  /// **'Nothing is shared with this circle any more. If you’re invited again, accepting the invitation brings it back. Leave it to remove it from this phone.'**
+  String get sharingHealthBodyRemoved;
 
   /// Accessibility hint spoken for the Try Again button on the banner shown when Haven could not load a circle (sharingHealthTitleQuarantined). Says what the button does: it tries to load the circle again. Must not promise it will work.
   ///

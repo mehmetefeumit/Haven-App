@@ -1475,6 +1475,10 @@ class AppLocalizationsJa extends AppLocalizations {
       'このサークルは終了したため、今後は何も共有されません。退出すると、このサークルはこの端末から削除されます。';
 
   @override
+  String get leaveRemovedCircleDialogBody =>
+      'You’re no longer in this circle, so nothing is shared with it. Leaving removes it from this phone.';
+
+  @override
   String get leaveCircleDialogAdminNote =>
       'あなたはこのサークルの管理者です。あなたが退出する前に、サークルが引き続き機能するよう、Haven はほかのメンバーを管理者にしようと試みます。';
 
@@ -2099,6 +2103,13 @@ class AppLocalizationsJa extends AppLocalizations {
   @override
   String get sharingHealthBodyDisbanded =>
       '管理者がこのサークルを終了したため、今後は何も共有されません。この端末から削除するには、サークルを退出してください。';
+
+  @override
+  String get sharingHealthTitleRemoved => 'You’re no longer in this circle';
+
+  @override
+  String get sharingHealthBodyRemoved =>
+      'Nothing is shared with this circle any more. If you’re invited again, accepting the invitation brings it back. Leave it to remove it from this phone.';
 
   @override
   String get sharingHealthQuarantineRetryHint => 'このサークルの読み込みを再試行します';

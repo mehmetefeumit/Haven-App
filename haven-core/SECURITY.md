@@ -5931,7 +5931,7 @@ Eleven residuals, none of them optional:
     re-read **fresh** at seal time (`Publishing::seal_location` → `get_circle`,
     frozen into the location's record) and `filterPublishEligibleCircles` additionally excludes a
     circle the engine does not hold live (`CircleEngineState`: quarantined,
-    disbanded or `Unrecoverable`) — so such a circle, while it is still
+    disbanded, removed or `Unrecoverable`) — so such a circle, while it is still
     subscribed, is re-anchored on every burst and never published to at all, a
     permanent mismatch rather than a fractional one. (c) A send that fails or is
     held by the driver (the typed `SendHeld`), and the tail of a

@@ -42,11 +42,15 @@ const _selfPubkey =
 const _bobPubkey =
     'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
 
-Circle _circle({bool selfIsAdmin = true, String? bobName = 'Bob'}) =>
-    TestCircleFactory.createCircle(
+Circle _circle({
+  bool selfIsAdmin = true,
+  String? bobName = 'Bob',
+  CircleEngineState engineState = CircleEngineState.live,
+}) => TestCircleFactory.createCircle(
       mlsGroupId: const [5, 5, 5],
       nostrGroupId: const [6, 6, 6],
       displayName: 'Family',
+      engineState: engineState,
       members: [
         TestCircleFactory.createMember(
           pubkey: _selfPubkey,
@@ -66,6 +70,7 @@ class _Harness {
     List<bool> acks = const [true],
     this.selfIsAdmin = true,
     this.bobName = 'Bob',
+    this.engineState = CircleEngineState.live,
     this.overrides = const [],
   }) : notices = FakeNoticeManager(notes: notes, acks: acks);
 
@@ -74,9 +79,16 @@ class _Harness {
 
   /// Bob's local petname; `null` leaves his name to his public profile.
   final String? bobName;
+  final CircleEngineState engineState;
   final List<Override> overrides;
   late final MockCircleService service = MockCircleService(
-    circles: [_circle(selfIsAdmin: selfIsAdmin, bobName: bobName)],
+    circles: [
+      _circle(
+        selfIsAdmin: selfIsAdmin,
+        bobName: bobName,
+        engineState: engineState,
+      ),
+    ],
   );
   late ProviderContainer container;
 
@@ -84,7 +96,11 @@ class _Harness {
     tester.view.physicalSize = const Size(800, 5000);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.reset);
-    final circle = _circle(selfIsAdmin: selfIsAdmin, bobName: bobName);
+    final circle = _circle(
+      selfIsAdmin: selfIsAdmin,
+      bobName: bobName,
+      engineState: engineState,
+    );
     await tester.pumpWidget(
       ProviderScope(
         overrides: [
@@ -461,6 +477,22 @@ void main() {
       expect(_removeAgain, findsNothing);
       expect(_keep, findsOneWidget);
       expect(_dismiss, findsNothing);
+    });
+
+    testWidgets('an admin no longer in the circle is offered Keep, never '
+        'Remove again', (tester) async {
+      final h = _Harness(
+        notes: const [ChangeNoteFfi.queuedRemovalDropped],
+        engineState: CircleEngineState.removed,
+      );
+      h.service.unmadeRemoval = const [_bobPubkey];
+      await h.open(tester);
+      expect(
+        _removeAgain,
+        findsNothing,
+        reason: 'a removal stages a commit in a circle this device is out of',
+      );
+      expect(_keep, findsOneWidget);
     });
   });
 

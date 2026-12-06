@@ -962,7 +962,7 @@ impl CircleManager {
         })?;
 
         let engine_state = self.engine_state(mls_group_id).await;
-        let members = if engine_state == CircleEngineState::Live {
+        let members = if engine_state.follows() {
             self.get_members(mls_group_id).await?
         } else {
             Vec::new()
@@ -988,6 +988,8 @@ impl CircleManager {
             CircleEngineState::Quarantined
         } else if self.session.disbanded(mls_group_id).await {
             CircleEngineState::Disbanded
+        } else if self.session.removed(mls_group_id).await {
+            CircleEngineState::Removed
         } else if self.session.unrecoverable(mls_group_id).await == Some(true) {
             CircleEngineState::Unrecoverable
         } else {
@@ -1011,6 +1013,8 @@ impl CircleManager {
                     CircleEngineState::Quarantined
                 } else if self.session.disbanded(&circle.mls_group_id).await {
                     CircleEngineState::Disbanded
+                } else if self.session.removed(&circle.mls_group_id).await {
+                    CircleEngineState::Removed
                 } else if self.session.unrecoverable(&circle.mls_group_id).await == Some(true) {
                     // A record the engine cannot read is not a verdict: one
                     // circle never fails the list (AM-R3-5).
@@ -1018,7 +1022,7 @@ impl CircleManager {
                 } else {
                     CircleEngineState::Live
                 };
-                let members = if engine_state == CircleEngineState::Live {
+                let members = if engine_state.follows() {
                     self.get_members(&circle.mls_group_id)
                         .await
                         .unwrap_or_default()
@@ -1038,7 +1042,8 @@ impl CircleManager {
     }
 
     /// The visible circles a receive plane follows and a sweep reads: those
-    /// that read live ([`CircleEngineState::Live`], MDK's own reads). Not a
+    /// that read live or removed ([`CircleEngineState::follows`], MDK's own
+    /// reads). Not a
     /// disbanded circle, whose traffic nobody sends any more; not one MDK
     /// holds unrecoverable, which applies nothing it receives until a
     /// Welcome — which arrives on the inbox — repairs it; and not one MDK
@@ -1055,7 +1060,7 @@ impl CircleManager {
             .get_visible_circles()
             .await?
             .into_iter()
-            .filter(|circle| circle.engine_state == CircleEngineState::Live)
+            .filter(|circle| circle.engine_state.follows())
             .collect())
     }
 

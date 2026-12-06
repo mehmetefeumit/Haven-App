@@ -1571,6 +1571,10 @@ class AppLocalizationsRu extends AppLocalizations {
       'Этот круг закрыт, поэтому в нём больше ничего не передаётся. Если покинуть его, он будет удалён с этого телефона.';
 
   @override
+  String get leaveRemovedCircleDialogBody =>
+      'You’re no longer in this circle, so nothing is shared with it. Leaving removes it from this phone.';
+
+  @override
   String get leaveCircleDialogAdminNote =>
       'Вы админ этого круга. Прежде чем вы его покинете, Haven попытается сделать админом другого участника, чтобы круг продолжал работать.';
 
@@ -2243,6 +2247,13 @@ class AppLocalizationsRu extends AppLocalizations {
   @override
   String get sharingHealthBodyDisbanded =>
       'Круг закрыт одним из админов, поэтому в нём больше ничего не передаётся. Покиньте его, чтобы удалить с этого телефона.';
+
+  @override
+  String get sharingHealthTitleRemoved => 'You’re no longer in this circle';
+
+  @override
+  String get sharingHealthBodyRemoved =>
+      'Nothing is shared with this circle any more. If you’re invited again, accepting the invitation brings it back. Leave it to remove it from this phone.';
 
   @override
   String get sharingHealthQuarantineRetryHint =>

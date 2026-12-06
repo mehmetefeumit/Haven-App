@@ -779,10 +779,11 @@ class _SheetContent extends ConsumerWidget {
         const <MemberLocation>[];
     final selfPubkey = ref.watch(identityProvider).valueOrNull?.pubkeyHex;
 
-    // Security Rule 8: a circle MDK halted is offered no mutation. Its state is
-    // persisted on the circle row, and the receive path refreshes the list
-    // when a group enters it.
-    final isBlocked = selectedCircle.isUnrecoverable;
+    // Security Rule 8: a circle the engine does not hold live (halted, or one
+    // this device is out of) is offered no mutation. Its state is read on
+    // the circle row, and the receive path refreshes the list when a group
+    // enters it.
+    final isBlocked = selectedCircle.engineState != CircleEngineState.live;
 
     // Admin eviction. Offered only to an admin of THIS circle, and never on
     // the viewer's own row: removing yourself is the MIP-03 SelfRemove path
@@ -1147,8 +1148,10 @@ class _CircleDetailsSheetState extends ConsumerState<_CircleDetailsSheet> {
     final circle = _liveCircle();
     final self = ref.read(identityProvider).valueOrNull?.pubkeyHex;
     // A leaving admin hands the circle on first, which needs someone to hand
-    // it to; alone, nothing is handed over.
+    // it to; alone, nothing is handed over, nor from a circle this device is
+    // out of, whose leave ends at once.
     final handsOver =
+        !circle.isRemoved &&
         self != null &&
         circle.members.any((m) => m.pubkey == self && m.isAdmin) &&
         circle.members.any((m) => m.pubkey != self);
@@ -1166,11 +1169,13 @@ class _CircleDetailsSheetState extends ConsumerState<_CircleDetailsSheet> {
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Text(
-                    circle.isDisbanded
-                        ? l10n.leaveDisbandedCircleDialogBody
-                        : l10n.leaveCircleDialogBody,
-                  ),
+                  Text(switch (circle.engineState) {
+                    CircleEngineState.disbanded =>
+                      l10n.leaveDisbandedCircleDialogBody,
+                    CircleEngineState.removed =>
+                      l10n.leaveRemovedCircleDialogBody,
+                    _ => l10n.leaveCircleDialogBody,
+                  }),
                   if (!circle.isDisbanded && handsOver) ...[
                     const SizedBox(height: HavenSpacing.md),
                     Text(l10n.leaveCircleDialogAdminNote),

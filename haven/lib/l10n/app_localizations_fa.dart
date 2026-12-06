@@ -1531,6 +1531,10 @@ class AppLocalizationsFa extends AppLocalizations {
       'این حلقه به پایان رسیده است، پس دیگر چیزی با آن به اشتراک گذاشته نمی‌شود. ترک حلقه آن را از این گوشی حذف می‌کند.';
 
   @override
+  String get leaveRemovedCircleDialogBody =>
+      'You’re no longer in this circle, so nothing is shared with it. Leaving removes it from this phone.';
+
+  @override
   String get leaveCircleDialogAdminNote =>
       'تو مدیر این حلقه‌ای. پیش از اینکه حلقه را ترک کنی، Haven تلاش می‌کند یکی دیگر از اعضا را مدیر کند تا حلقه بتواند به کارش ادامه دهد.';
 
@@ -2183,6 +2187,13 @@ class AppLocalizationsFa extends AppLocalizations {
   @override
   String get sharingHealthBodyDisbanded =>
       'یکی از مدیران، این حلقه را به پایان رسانده است، پس دیگر چیزی با آن به اشتراک گذاشته نمی‌شود. برای حذف آن از این گوشی، حلقه را ترک کن.';
+
+  @override
+  String get sharingHealthTitleRemoved => 'You’re no longer in this circle';
+
+  @override
+  String get sharingHealthBodyRemoved =>
+      'Nothing is shared with this circle any more. If you’re invited again, accepting the invitation brings it back. Leave it to remove it from this phone.';
 
   @override
   String get sharingHealthQuarantineRetryHint =>

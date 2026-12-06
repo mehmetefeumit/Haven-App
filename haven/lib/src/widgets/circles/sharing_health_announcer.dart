@@ -40,9 +40,10 @@ class _SharingHealthAnnouncerState
   String? _verdictKey;
   bool _faultShown = false;
 
-  /// Disbanded circles already announced: a state the user keeps on purpose
-  /// is said once per process, not on every return.
-  final Set<String> _disbandedSaid = {};
+  /// Circles already announced as disbanded, or as one this device was
+  /// removed from: a state the user keeps on purpose is said once while it
+  /// stands, not on every return.
+  final Set<String> _keptSaid = {};
 
   /// Circles whose current note was already announced.
   final Set<String> _noticesSaid = {};
@@ -81,12 +82,13 @@ class _SharingHealthAnnouncerState
 
   void _onForegroundChanged() {
     if (!_foreground.value || !mounted || _sheetOpen || !_faultShown) return;
-    if (_isDisbanded(ref.read(sharingHealthShownProvider))) return;
+    if (_isKept(ref.read(sharingHealthShownProvider))) return;
     _say(AppLocalizations.of(context).sharingHealthAttentionAnnouncement);
   }
 
-  static bool _isDisbanded(SharingHealthShown shown) =>
-      shown.health.pausedReason == SharingPausedReason.circleDisbanded;
+  static bool _isKept(SharingHealthShown shown) =>
+      shown.health.pausedReason == SharingPausedReason.circleDisbanded ||
+      shown.health.pausedReason == SharingPausedReason.circleRemoved;
 
   void _onVerdict(SharingHealthShown next) {
     final key = _selectedKey;
@@ -95,10 +97,15 @@ class _SharingHealthAnnouncerState
     final wasShown = key == _verdictKey && _faultShown;
     _verdictKey = key;
     _faultShown = next.isStopped;
+    // A verdict read for this very circle that is no longer a kept one ends
+    // it, so a later removal from the same circle is said again.
+    if (key != null && next.health.circleKey == key && !_isKept(next)) {
+      _keptSaid.remove(key);
+    }
     if (_sheetOpen) return;
     final l10n = AppLocalizations.of(context);
     if (!wasShown && next.isStopped) {
-      if (_isDisbanded(next) && key != null && !_disbandedSaid.add(key)) {
+      if (_isKept(next) && key != null && !_keptSaid.add(key)) {
         return;
       }
       _say(l10n.sharingHealthAttentionAnnouncement);

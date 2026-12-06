@@ -674,6 +674,7 @@ class NostrCircleService implements CircleService {
         CircleEngineStateFfi.live => CircleEngineState.live,
         CircleEngineStateFfi.quarantined => CircleEngineState.quarantined,
         CircleEngineStateFfi.disbanded => CircleEngineState.disbanded,
+        CircleEngineStateFfi.removed => CircleEngineState.removed,
         CircleEngineStateFfi.unrecoverable => CircleEngineState.unrecoverable,
       },
     );
