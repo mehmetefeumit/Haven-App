@@ -670,7 +670,7 @@ async fn take_welcome_from_inbox(
 /// the end of stored events, 60 s of quiet, a jitter of up to 30 s — are
 /// served on the session's injectable clock, put a day ahead of the device's
 /// for the drive and given back after it.
-async fn settle_post_join(
+pub(crate) async fn settle_post_join(
     joiner: &SimDevice,
     devices: &[SimDevice],
     group: &GroupId,

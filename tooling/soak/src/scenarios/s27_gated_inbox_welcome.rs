@@ -359,7 +359,7 @@ fn acknowledged<T: TimelineSink, L: LogDrain>(
 /// Whether the invitee's engine handed up a Welcome for `group` and the
 /// invitee joined through it, within one round trip — the app's way: the bus
 /// carries the gift wrap, the app processes and accepts it.
-async fn joined_live<T: TimelineSink, L: LogDrain>(
+pub(crate) async fn joined_live<T: TimelineSink, L: LogDrain>(
     world: &mut ScenarioWorld<T, L>,
     invitee: DeviceTag,
     group: &GroupId,

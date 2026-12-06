@@ -216,6 +216,26 @@ class AppLocalizationsFa extends AppLocalizations {
   String get settingsAboutTitle => 'درباره';
 
   @override
+  String get diagnosticReportTitle => 'گزارش عیب‌یابی';
+
+  @override
+  String get diagnosticReportIntro =>
+      'خلاصه‌ای کوتاه از اینکه اشتراک‌گذاری، دعوت‌ها و رله‌ها روی این دستگاه چطور کار می‌کنند، تا آن را به گزارش اشکال اضافه کنی. خود گزارش به انگلیسی است تا تیم Haven بتواند آن را بخواند.';
+
+  @override
+  String get diagnosticReportPrivacy =>
+      'این گزارش هیچ نام، موقعیت مکانی، کلید یا نشانی رله‌ای در خود ندارد. Haven هرگز آن را به جایی نمی‌فرستد — خودت انتخاب می‌کنی چه کسی آن را ببیند.';
+
+  @override
+  String get diagnosticReportBuilding => 'در حال آماده‌سازی گزارش';
+
+  @override
+  String get diagnosticReportCopy => 'کپی گزارش';
+
+  @override
+  String get diagnosticReportCopied => 'گزارش کپی شد';
+
+  @override
   String get settingsDebugOverlayTitle => 'روپوش گزارش اشکال‌زدایی';
 
   @override

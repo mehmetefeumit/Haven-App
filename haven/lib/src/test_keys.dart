@@ -330,6 +330,16 @@ abstract final class WidgetKeys {
   static const Key locationAllTimeNote = Key('location_all_time_note');
 
   // ---------------------------------------------------------------------------
+  // Settings — diagnostic report
+  // ---------------------------------------------------------------------------
+
+  /// The report text on the Diagnostic report page.
+  static const Key diagnosticReportText = Key('diagnostic_report_text');
+
+  /// The "Copy report" button on the Diagnostic report page.
+  static const Key diagnosticReportCopy = Key('diagnostic_report_copy');
+
+  // ---------------------------------------------------------------------------
   // Settings — identity
   // ---------------------------------------------------------------------------
 

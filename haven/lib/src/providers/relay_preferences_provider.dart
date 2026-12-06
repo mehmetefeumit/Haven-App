@@ -14,6 +14,7 @@
 /// read.
 library;
 
+import 'dart:async';
 import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart';
@@ -32,6 +33,7 @@ import 'package:haven/src/services/fresh_secret.dart';
 import 'package:haven/src/services/nostr_circle_service.dart';
 import 'package:haven/src/services/nostr_relay_preferences_service.dart';
 import 'package:haven/src/services/relay_preferences_service.dart';
+import 'package:haven/src/services/relay_service.dart';
 import 'package:haven/src/utils/relay_url_validator.dart';
 
 /// Provides the [`RelayPreferencesService`] singleton.
@@ -116,50 +118,144 @@ abstract interface class RelayCategoryNotifier {
   Future<void> wipeAndReset();
 }
 
-/// Best-effort two-plane removal hygiene.
+/// Best-effort two-plane removal hygiene for every relay a list edit drops,
+/// by a removal or by a reset to the defaults.
 ///
-/// When [url] is removed from [category], publishes a NIP-09 deletion of the
-/// user's last relay-list event to [url] so that relay stops serving a list
-/// that may still name a private relay the user is now keeping private.
+/// Builds a NIP-09 deletion of the user's last relay-list event for [urls],
+/// so those relays stop serving a list that may still name a private relay
+/// the user is now keeping private, then hands its delivery and the dropped
+/// relays' disconnect to [_deliverScrubThenDisconnect] without waiting.
 ///
-/// MUST run BEFORE the new (smaller) list is republished — so the scrubbed
-/// event is the stale one, not the new one — and before [url] is
-/// disconnected, so the deletion can still be delivered. Never throws:
-/// relay removal must not be blocked by a relay that ignores NIP-09 or is
-/// unreachable; the corrected list on the kept relays still reflects the
-/// truth globally via its newer `created_at`.
-Future<void> _scrubDroppedRelay(
+/// Only the build is awaited, and the caller republishes the new list after
+/// it: the deletion names the stale event and covers every list of its kind
+/// dated at or before it, and its build records its date as the floor the new
+/// list is dated after, so a relay holding both keeps the new list. Its
+/// delivery runs up to the publish ladder's
+/// ~49 s against an unreachable relay — the usual reason to drop one — and
+/// waiting for it would hold the edit's confirmation and keep the kept
+/// relays serving the old list, naming the dropped relay, all that time.
+/// Never throws: an edit must not be blocked by a relay that ignores NIP-09
+/// or is unreachable; the corrected list on the kept relays still reflects
+/// the truth globally via its newer `created_at`.
+Future<void> _retireDroppedRelays(
   Ref ref,
   RelayCategory category,
-  String url,
+  List<String> urls,
 ) async {
+  if (urls.isEmpty) return;
+  final relayService = ref.read(relayServiceProvider);
+  RelayPreferencesService? service;
+  String? deletion;
+  var targets = const <String>[];
   // Zeroed on every exit path (success, early return, catch) — mirrors the
   // secret-lifetime convention in key_package_provider / background_location_task
   // (Security Rule #9: minimize the lifetime of the Dart heap copy).
   Uint8List? secretBuffer;
   try {
-    final service = await ref.read(relayPreferencesServiceProvider.future);
+    final opened = await ref.read(relayPreferencesServiceProvider.future);
+    service = opened;
     final identityNotifier = ref.read(identityNotifierProvider.notifier);
-    secretBuffer = takeSecretOwnership(
-      await identityNotifier.getSecretBytes(),
-    );
-    final scrub = await service.buildRelayRemovalScrub(
+    secretBuffer = takeSecretOwnership(await identityNotifier.getSecretBytes());
+    final scrub = await opened.buildRelayRemovalScrub(
       identitySecretBytes: secretBuffer,
       category: category,
-      droppedRelays: [url],
+      droppedRelays: urls,
     );
-    final deletion = scrub.deletionEventJson;
-    if (scrub.suppressed || deletion == null || scrub.targets.isEmpty) {
-      return;
+    if (!scrub.suppressed && scrub.targets.isNotEmpty) {
+      deletion = scrub.deletionEventJson;
+      targets = scrub.targets;
     }
-    await ref
-        .read(relayServiceProvider)
-        .publishEvent(eventJson: deletion, relays: scrub.targets);
   } on Object catch (e) {
     debugPrint('Relay removal scrub failed (best-effort): ${e.runtimeType}');
   } finally {
     secretBuffer?.fillRange(0, secretBuffer.length, 0);
   }
+  final retirement = _deliverScrubThenDisconnect(
+    relayService,
+    service,
+    deletion,
+    targets,
+    urls,
+  );
+  _retirementsInFlight.add(retirement);
+  unawaited(
+    retirement.whenComplete(() => _retirementsInFlight.remove(retirement)),
+  );
+}
+
+/// Every [_deliverScrubThenDisconnect] still running, process-wide.
+final Set<Future<void>> _retirementsInFlight = {};
+
+/// Completes once every dropped relay's retirement started so far — its
+/// deletion's delivery, then its disconnect — has ended.
+@visibleForTesting
+Future<void> droppedRelaysRetired() => Future.wait(_retirementsInFlight);
+
+/// Publishes [deletion] to [targets], then disconnects each of [dropped] that
+/// is on neither published list by then and is no lookup relay. Never throws.
+///
+/// Detached from the edit, so it is handed what it needs and never a `Ref`:
+/// the notifier that started it may be disposed before it ends.
+///
+/// The disconnect waits for the publish to settle, so the deletion can still
+/// be delivered. A relay the user put back on either list meanwhile keeps its
+/// socket, and so does one dropped from one list but still on the other, or
+/// one that is a lookup relay, which the republish of both lists is also sent
+/// to: the pool would redial it on that list's next use or the next lookup
+/// (`register_publish_relays`), and a late teardown can cut a send or a read
+/// in flight to it. When the lists cannot be read, every dropped relay but a
+/// lookup relay is disconnected, as before the re-check; a relay re-added
+/// meanwhile is then redialed on next use.
+Future<void> _deliverScrubThenDisconnect(
+  RelayService relayService,
+  RelayPreferencesService? service,
+  String? deletion,
+  List<String> targets,
+  List<String> dropped,
+) async {
+  if (deletion != null) {
+    try {
+      await relayService.publishEvent(eventJson: deletion, relays: targets);
+    } on Object catch (e) {
+      debugPrint('Relay removal scrub failed (best-effort): ${e.runtimeType}');
+    }
+  }
+  final kept = <String>{};
+  try {
+    for (final category in publishableRelayCategories) {
+      for (final url in await service?.listRelays(category) ?? <String>[]) {
+        kept.add(normalizeRelayUrlForComparison(url));
+      }
+    }
+  } on Object catch (_) {
+    // The production service logs its own failure, by type.
+    kept.clear();
+  }
+  kept.addAll(discoveryRelays.map(normalizeRelayUrlForComparison));
+  for (final url in dropped) {
+    // Never rethrows, by its contract.
+    if (!kept.contains(normalizeRelayUrlForComparison(url))) {
+      await relayService.disconnectRelay(url);
+    }
+  }
+}
+
+/// Resets [category] to exactly its defaults, and returns the list it now
+/// holds and the relays the reset dropped.
+Future<(List<String>, List<String>)> _wipeAndResetDefaults(
+  RelayPreferencesService service,
+  RelayCategory category,
+) async {
+  final before = await service.listRelays(category);
+  await service.wipeAndResetDefaults(category);
+  final after = await service.listRelays(category);
+  return (
+    after,
+    [
+      for (final url in before)
+        if (!after.contains(url)) url,
+    ],
+  );
 }
 
 /// Notifier for the user's Inbox (kind 10050) relay list.
@@ -211,16 +307,7 @@ class InboxRelaysNotifier extends AsyncNotifier<List<String>>
     final removed = await service.removeRelay(RelayCategory.inbox, url);
     state = AsyncValue.data(await service.listRelays(RelayCategory.inbox));
     if (removed) {
-      // Two-plane removal hygiene: scrub the dropped relay's stale copy of
-      // our list (which may still name a private relay) BEFORE disconnecting
-      // it and BEFORE the downstream republish records a newer event.
-      await _scrubDroppedRelay(ref, RelayCategory.inbox, url);
-      // Best-effort: tear down the WebSocket on the persistent
-      // RelayService client so a removed relay does not continue to
-      // receive metadata until process exit. Routed through
-      // RelayService — NOT the prefs service — because the persistent
-      // nostr_sdk::Client lives there.
-      await ref.read(relayServiceProvider).disconnectRelay(url);
+      await _retireDroppedRelays(ref, RelayCategory.inbox, [url]);
     }
     _invalidateDownstream();
     return removed;
@@ -241,8 +328,12 @@ class InboxRelaysNotifier extends AsyncNotifier<List<String>>
   @override
   Future<void> wipeAndReset() async {
     final service = await ref.read(relayPreferencesServiceProvider.future);
-    await service.wipeAndResetDefaults(RelayCategory.inbox);
-    state = AsyncValue.data(await service.listRelays(RelayCategory.inbox));
+    final (list, dropped) = await _wipeAndResetDefaults(
+      service,
+      RelayCategory.inbox,
+    );
+    state = AsyncValue.data(list);
+    await _retireDroppedRelays(ref, RelayCategory.inbox, dropped);
     _invalidateDownstream();
   }
 
@@ -305,11 +396,7 @@ class KeyPackageRelaysNotifier extends AsyncNotifier<List<String>>
     final removed = await service.removeRelay(RelayCategory.keyPackage, url);
     state = AsyncValue.data(await service.listRelays(RelayCategory.keyPackage));
     if (removed) {
-      // Two-plane removal hygiene: scrub the dropped relay's stale copy
-      // before disconnecting it and before the downstream republish.
-      await _scrubDroppedRelay(ref, RelayCategory.keyPackage, url);
-      // Tear down the persistent WebSocket via RelayService.
-      await ref.read(relayServiceProvider).disconnectRelay(url);
+      await _retireDroppedRelays(ref, RelayCategory.keyPackage, [url]);
     }
     _invalidateDownstream();
     return removed;
@@ -328,8 +415,12 @@ class KeyPackageRelaysNotifier extends AsyncNotifier<List<String>>
   @override
   Future<void> wipeAndReset() async {
     final service = await ref.read(relayPreferencesServiceProvider.future);
-    await service.wipeAndResetDefaults(RelayCategory.keyPackage);
-    state = AsyncValue.data(await service.listRelays(RelayCategory.keyPackage));
+    final (list, dropped) = await _wipeAndResetDefaults(
+      service,
+      RelayCategory.keyPackage,
+    );
+    state = AsyncValue.data(list);
+    await _retireDroppedRelays(ref, RelayCategory.keyPackage, dropped);
     _invalidateDownstream();
   }
 
@@ -365,10 +456,11 @@ class KeyPackageRelaysNotifier extends AsyncNotifier<List<String>>
 ///   currently watches the profile category (`relayStatusProvider` watches
 ///   only the inbox + KeyPackage lists), and `state = AsyncValue.data(...)`
 ///   already drives this list's own UI rebuild.
-/// * [removeRelay] does NOT run the two-plane NIP-09 removal scrub — that
-///   scrub exists to clean up a *published* list's stale copy on a dropped
-///   relay, and the profile list is never published anywhere to begin with.
-/// * [removeRelay] does NOT call `RelayService.disconnectRelay` — profile
+/// * [removeRelay] and [wipeAndReset] do NOT run the two-plane NIP-09
+///   removal scrub — that scrub exists to clean up a *published* list's
+///   stale copy on a dropped relay, and the profile list is never published
+///   anywhere to begin with.
+/// * Neither calls `RelayService.disconnectRelay` — profile
 ///   lookups/publishes go through a throwaway per-call relay connection
 ///   (`CircleManagerFfi`'s profile methods), not the persistent
 ///   `nostr_sdk::Client` the Inbox/KeyPackage categories ride, so there is

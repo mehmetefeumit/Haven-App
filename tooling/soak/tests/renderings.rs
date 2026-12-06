@@ -491,6 +491,11 @@ fn static_samples() -> BTreeMap<String, Vec<String>> {
             }
         ),
     );
+    add(
+        &mut out,
+        "nemesis/types.rs::Op",
+        format!("{:?}", Op::Send { device, circle }),
+    );
     let scheduled = ScheduledOp {
         tick: 4,
         op: Op::Probe,
