@@ -22,7 +22,7 @@ use serde::{Serialize, Serializer};
 use sha2::{Digest, Sha256};
 
 use crate::relay::Forgery;
-use crate::rig::{sim_magnitude, DeviceTag, KillKind, RelayTag};
+use crate::rig::{sim_magnitude, CircleTag, DeviceTag, KillKind, RelayTag};
 
 /// A NIP-01 machine-readable `CLOSED` / `OK` prefix.
 ///
@@ -471,6 +471,16 @@ pub enum Op {
     /// scenario performs it, because only the scenario knows which oracle is
     /// being satisfied and with which freshly minted probe token.
     Probe,
+    /// Seal and send one location from `device` for `circle` while the fault
+    /// placed on the same tick stands. The world surfaces the request, as it
+    /// does a probe's, and the driver makes it before the next tick can heal
+    /// anything.
+    Send {
+        /// Who sends.
+        device: DeviceTag,
+        /// For which of the world's circles.
+        circle: CircleTag,
+    },
 }
 
 impl Op {
@@ -481,6 +491,7 @@ impl Op {
             Self::Fault { fault, .. } | Self::DeviceFault { fault, .. } => fault.label(),
             Self::Device { op, .. } => op.label(),
             Self::Probe => "probe",
+            Self::Send { .. } => "send",
         }
     }
 
@@ -497,6 +508,11 @@ impl Op {
                 op.encode_into(buf);
             }
             Self::Probe => buf.push(2),
+            Self::Send { device, circle } => {
+                buf.push(4);
+                buf.extend_from_slice(&device.ordinal().to_be_bytes());
+                buf.extend_from_slice(&circle.ordinal().to_be_bytes());
+            }
             Self::DeviceFault {
                 relay,
                 device,

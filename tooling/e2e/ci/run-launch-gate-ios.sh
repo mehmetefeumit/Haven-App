@@ -560,7 +560,8 @@ for line in seen[:24]:
 }
 
 # The transcript lines a summary may keep: test-case progress, XCTest failure
-# and xcodebuild error lines, the result banners and the terminal marker.
+# and xcodebuild error lines, the result banners, the terminal marker and the
+# word naming a missed name restore.
 # Paths are cut to their last component and UUIDs (the simulator's) dropped.
 # A line is cut at 640 characters: a failure names what was on screen after
 # its reason (LaunchGateUITests.swift `seen()`), up to about 510 in all.
@@ -569,7 +570,7 @@ transcript_lines() { # <transcript>
 import re, sys
 uuid = re.compile(r"\b[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\b")
 path = re.compile(r"(?<![\w.])/(?:[^\s/:\x27\"]+/)+([^\s/:\x27\"]+)")
-keep = re.compile(r"^\s*Test [Cc]ase \x27.*\x27 (started|passed|failed)|: error: |^\*\* TEST .*\*\*$|^\s*Executed \d+ tests?,|LAUNCH-GATE-TERMINAL (SETUP_HELD|MAP)$|^Testing failed:")
+keep = re.compile(r"^\s*Test [Cc]ase \x27.*\x27 (started|passed|failed)|: error: |^\*\* TEST .*\*\*$|^\s*Executed \d+ tests?,|LAUNCH-GATE-TERMINAL (SETUP_HELD|MAP)$|LAUNCH-GATE-RESTORE (LATE|EMPTY|REPLACED|UNCHANGED)$|^Testing failed:")
 tail = False
 with open(sys.argv[1], encoding="utf-8", errors="replace") as f:
     for raw in f:
@@ -806,7 +807,7 @@ for devs in json.load(sys.stdin)["devices"].values():
 # ---------------------------------------------------------------------------
 run_self_test() {
   local tmp ran=0 fail=0
-  local -r SELF_TEST_FIXTURES=60
+  local -r SELF_TEST_FIXTURES=61
   tmp="$(mktemp -d)"
   # shellcheck disable=SC2064
   trap "rm -rf '${tmp}' '${OUT_DIR}'" RETURN
@@ -890,6 +891,7 @@ if [[ "${mode}" == fail || "${mode}" == crash || "${mode}" == screen || "${mode}
     } >"${FAKE_DIAG}/Runner-2026-11-14-100001.ips"
     printf '{"bug_type":"409"}\n{}\n' >"${FAKE_DIAG}/Runner-2026-11-14-100002.ips"
   fi
+  [[ -z "${FAKE_RESTORE:-}" ]] || printf 'LAUNCH-GATE-RESTORE %s\n' "${FAKE_RESTORE}"
   if [[ "${mode}" == gone ]]; then
     printf "/Users/runner/work/Haven-App/tooling/e2e/ios-launch-gate/LaunchGateUITests/LaunchGateUITests.swift:107: error: -[LaunchGateUITests.LaunchGateUITests %s] : Application 'com.oblivioustech.haven' does not have a process ID\n" "${method}"
   elif [[ "${mode}" == screen ]]; then
@@ -1292,8 +1294,12 @@ EOF2
   _case "an upgrade that does not run the candidate fails" 1 'does not run the candidate'\''s executable'
 
   # (13) The upgraded candidate fails: product.
-  _run FAKE_XCB_UPGRADE_MODE=fail
-  _case "a candidate failing after the upgrade is a product failure" 1 'failed after the upgrade from v0.1.20'
+  _run FAKE_XCB_UPGRADE_MODE=fail FAKE_RESTORE=UNCHANGED
+  _case "a candidate failing after the upgrade is a product failure, its missed restore named" 1 \
+    'failed after the upgrade from v0.1.20' '^  \| LAUNCH-GATE-RESTORE UNCHANGED$'
+  # Only the four fixed words cross: anything else on that line could be the name.
+  _run FAKE_XCB_UPGRADE_MODE=fail FAKE_RESTORE='Quiet Wanderer'
+  _absent "a restore line that is not one fixed word is not kept" 'Quiet Wanderer'
   # (13a) A failed wait's account of the screen reaches the summary whole,
   #       however many keys it names.
   _run FAKE_XCB_UPGRADE_MODE=screen

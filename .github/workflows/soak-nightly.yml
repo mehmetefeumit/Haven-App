@@ -16,7 +16,7 @@
 # nightly job cap (156 min) is 02:59, clear of e2e-nightly.yml at 03:00 — that
 # is DESIGN INTENT, not a bound: GitHub delays scheduled runs under load, and a
 # collision queues (`cancel-in-progress: false`) rather than kills. No Sunday,
-# so the Phase-4 weekly never overlaps. check_soak_lane_reachable.sh L8 reads
+# so soak-weekly.yml (Sunday) never overlaps. check_soak_lane_reachable.sh L8 reads
 # every other `- cron:` in the tree and reds a collision, so no copy of the
 # ledger lives here to go stale.
 #

@@ -120,9 +120,11 @@
 //! relay pool's 35 000-id tracker (`nostr-relay-pool-0.44.3/src/relay/inner.rs:1209-1239`)
 //! swallows an id it has already seen this session, which defeats
 //! `DoubleEveryEvent` and means a carried-over hold PINS the cursor rather
-//! than being re-asked; and a relay rate-limits publishing to sixty events a
-//! minute per connection, so a backlog can only be seeded, never published.
-//! What that measurement found instead is the burial this arm grades.
+//! than being re-asked; and the relay then rate-limited publishing to sixty
+//! events a minute per connection, so a backlog could only be seeded. The
+//! planes no longer set that limit ([`crate::relay::RELAY_EVENTS_PER_SESSION_MINUTE`]),
+//! and the first two facts keep the arm out of reach on their own. What that
+//! measurement found instead is the burial this arm grades.
 //!
 //! `unpacked-control` is the same shape with a seed strictly below the cap: the
 //! commit is on the page, the victim applies it live, its cursor moves past it,

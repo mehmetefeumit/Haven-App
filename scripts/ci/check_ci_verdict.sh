@@ -64,6 +64,7 @@ readonly EXEMPT_JOBS=('rust-check.yml:group')
 readonly REQUIRED_JOBS=(
   'Coverage / Flutter Coverage'
   'Coverage / Rust Coverage'
+  'Coverage / Rust Coverage (rust_builder)'
   'Cross-Platform Compile / Android (arm64)'
   'Cross-Platform Compile / Apple (macOS + iOS)'
   'Cross-Platform Compile / Windows (x64)'

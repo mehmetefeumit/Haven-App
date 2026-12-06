@@ -16,8 +16,8 @@ import CryptoKit
 import XCTest
 
 // The longest test, the fresh one, can wait launch + journey + launch (the stop)
-// + launch + relaunch + restore = 540 s, inside the 600 s XCTest allowance the
-// runner passes.
+// + launch + relaunch + restore + late restore (naming a miss) = 570 s, inside
+// the 600 s XCTest allowance the runner passes.
 private enum Bound {
     static let launch: TimeInterval = 60
     // Covers the app's own 60 s finishing-setup wait and three screens.
@@ -27,6 +27,10 @@ private enum Bound {
     static let errorSettle: TimeInterval = 5
     static let relaunch: TimeInterval = 90
     static let restore: TimeInterval = 30
+    // After a missed restore, one more period of the create screen's capped
+    // retry (kRestoreRetryDelays' last, 30 s), only to name the miss: a name
+    // that arrives in it still fails the test.
+    static let lateRestore: TimeInterval = 30
 }
 
 private enum Key: String, CaseIterable {
@@ -70,6 +74,44 @@ private func environment(_ name: String) -> String? {
 
 private func saltedDigest(_ name: String, salt: String) -> String {
     SHA256.hash(data: Data((salt + "\u{0}" + name).utf8)).map { String(format: "%02x", $0) }.joined()
+}
+
+// Whether the display-name field changed while a restore was awaited.
+private final class FieldWatch {
+    private var first: String??
+    private(set) var changed = false
+
+    func note(_ value: String?) -> String? {
+        if let seen = first {
+            if seen != value { changed = true }
+        } else {
+            first = .some(value)
+        }
+        return value
+    }
+}
+
+// Why the saved name was not on screen at Bound.restore.
+private enum RestoreMiss: String {
+    // It came within Bound.lateRestore more: the restore converged too slowly.
+    case late = "LATE"
+    case empty = "EMPTY"
+    // The field changed while watched, never to the saved name: a name was
+    // restored, but not the one the first run saved.
+    case replaced = "REPLACED"
+    // One other name throughout: no restore landed while watched (the
+    // generated pre-fill stayed, or a wrong name was there before the watch).
+    case unchanged = "UNCHANGED"
+
+    init(late: Bool, changed: Bool, shown: String?) {
+        if late {
+            self = .late
+        } else if shown?.isEmpty ?? true {
+            self = .empty
+        } else {
+            self = changed ? .replaced : .unchanged
+        }
+    }
 }
 
 @MainActor
@@ -284,18 +326,27 @@ private final class Journey {
         }
     }
 
-    // The create screen restores the saved name asynchronously; the last value
-    // read is what the caller compares.
+    // The create screen restores the saved name asynchronously; the value read
+    // at Bound.restore is what the caller compares. A miss is first named in
+    // one fixed word (RestoreMiss), so a red run says which state it saw.
     func restoredName(matching accepts: @escaping (String?) -> Bool) throws -> String? {
         let fields = app.textFields
         guard fields.count == 1 else {
             throw GateFailure("the create-identity screen shows \(fields.count) text fields after the relaunch, not one; \(seen())")
         }
         let field = fields.element(boundBy: 0)
-        let restored = XCTNSPredicateExpectation(
-            predicate: NSPredicate { _, _ in accepts(field.value as? String) }, object: nil)
-        _ = XCTWaiter.wait(for: [restored], timeout: Bound.restore)
-        return field.value as? String
+        let watch = FieldWatch()
+        let observe = { () -> String? in watch.note(field.value as? String) }
+        func restored(within timeout: TimeInterval) -> Bool {
+            let arrived = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in accepts(observe()) }, object: nil)
+            return XCTWaiter.wait(for: [arrived], timeout: timeout) == .completed
+        }
+        _ = restored(within: Bound.restore)
+        let shown = observe()
+        if accepts(shown) { return shown }
+        let late = restored(within: Bound.lateRestore)
+        print("LAUNCH-GATE-RESTORE \(RestoreMiss(late: late, changed: watch.changed, shown: shown).rawValue)")
+        return shown
     }
 
     // Whether the field was empty, never what it holds.
