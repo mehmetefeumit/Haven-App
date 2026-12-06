@@ -52,9 +52,9 @@ pub const LARGE_ROSTER: usize = ROSTER as usize;
 /// [`LARGE_ROSTER`] in the width an arm's round count is kept in.
 const ROSTER: u32 = 50;
 
-/// The largest event the hermetic strfry stores (`tooling/e2e/strfry.conf`
-/// `maxEventSize`), in the bytes of its JSON.
-pub const RELAY_EVENT_CAP: usize = 65_536;
+/// The product's cap on a Welcome, which the hermetic strfry's
+/// `maxEventSize` (`tooling/e2e/strfry.conf`) follows, in bytes of JSON.
+pub use haven_core::relay::RELAY_EVENT_CAP;
 
 /// The arm this scenario offers.
 pub const ARMS: [Arm; 1] = [Arm {
@@ -415,7 +415,8 @@ mod tests {
         assert_eq!(
             declared,
             Some(RELAY_EVENT_CAP),
-            "RELAY_EVENT_CAP must follow tooling/e2e/strfry.conf's maxEventSize"
+            "tooling/e2e/strfry.conf's maxEventSize must be the product's \
+             haven_core::relay::RELAY_EVENT_CAP, the cap an invite is refused at"
         );
     }
 

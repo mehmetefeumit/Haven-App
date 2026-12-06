@@ -1042,6 +1042,14 @@ class AppLocalizationsAr extends AppLocalizations {
       'لا يستطيع Haven إنشاء هذه الدائرة، فكل المُرحِّلات التي يستخدمها للدوائر موجودة في قوائم مُرحِّلاتك الخاصة أو كانت فيها من قبل، ولذلك لا يصلح أيٌّ منها لنقلها.';
 
   @override
+  String get circleCreateRefusedCircleFull =>
+      'A new circle can’t start with everyone you chose. Nothing was sent, and no circle was created. Starting with fewer people may help.';
+
+  @override
+  String get circleCreateRefusedCircleFullOne =>
+      'A new circle can’t start with this person. Nothing was sent, and no circle was created.';
+
+  @override
   String addMemberTitle(String circleName) {
     return 'إضافة إلى $circleName';
   }
@@ -1135,6 +1143,14 @@ class AppLocalizationsAr extends AppLocalizations {
   @override
   String get memberCannotReceiveInvitations =>
       'لا يستطيع Haven دعوة جميع من اخترتهم، لأنه لم يعثر على وجهة يُرسل إليها دعوةً واحدة على الأقل من دعواتهم. يُرجى الطلب ممن اخترتهم أن يتحقّقوا من أنّ تطبيقاتهم تستطيع استقبال الدعوات، ثم إعادة المحاولة.';
+
+  @override
+  String get addMemberCircleFull =>
+      'This circle has no room for this person. Nothing was sent, and nobody was added.';
+
+  @override
+  String get addMemberCircleFullSeveral =>
+      'This circle can’t take everyone you chose. Nothing was sent, and nobody was added. Fewer people may fit.';
 
   @override
   String get missedInvitationsShowWho => 'عرض الأشخاص';
@@ -2434,6 +2450,10 @@ class AppLocalizationsAr extends AppLocalizations {
   @override
   String get changeNoteWelcomeOwed =>
       'لم تُرسَل بعدُ دعوةٌ للانضمام إلى هذه الدائرة. ويواصل Haven إرسالها ما دام التطبيق مفتوحًا، لمدة تصل إلى يوم من وقت الدعوة. وإن لم ينضمّ الشخص بحلول ذلك الوقت، فيُرجى إزالته ثم إضافته من جديد.';
+
+  @override
+  String get changeNoteCircleFull =>
+      'An invitation waiting to be sent from this circle was cancelled: the circle can’t take everyone it would add. Nothing was sent, and nobody was added.';
 
   @override
   String get changeNoteUnreadLocation =>

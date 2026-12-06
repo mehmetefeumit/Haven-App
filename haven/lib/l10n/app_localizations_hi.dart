@@ -1013,6 +1013,14 @@ class AppLocalizationsHi extends AppLocalizations {
       'Haven यह सर्कल नहीं बना सकता: सर्कलों के लिए वह जिन रिले का इस्तेमाल करता है, वे सभी आपकी अपनी रिले सूचियों में हैं या कभी रह चुके हैं, इसलिए इनमें से कोई भी इस सर्कल के लिए इस्तेमाल नहीं हो सकता।';
 
   @override
+  String get circleCreateRefusedCircleFull =>
+      'A new circle can’t start with everyone you chose. Nothing was sent, and no circle was created. Starting with fewer people may help.';
+
+  @override
+  String get circleCreateRefusedCircleFullOne =>
+      'A new circle can’t start with this person. Nothing was sent, and no circle was created.';
+
+  @override
   String addMemberTitle(String circleName) {
     return '$circleName में जोड़ें';
   }
@@ -1086,6 +1094,14 @@ class AppLocalizationsHi extends AppLocalizations {
   @override
   String get memberCannotReceiveInvitations =>
       'Haven आपके चुने हुए सभी लोगों को आमंत्रित नहीं कर सकता, क्योंकि उनमें से कम से कम एक व्यक्ति का निमंत्रण कहाँ भेजना है, यह उसे पता नहीं चल सका। आपने जिन लोगों को चुना है, उनसे कहें कि वे जाँच लें कि उनका ऐप निमंत्रण प्राप्त कर सकता है या नहीं, उसके बाद फिर कोशिश करें।';
+
+  @override
+  String get addMemberCircleFull =>
+      'This circle has no room for this person. Nothing was sent, and nobody was added.';
+
+  @override
+  String get addMemberCircleFullSeveral =>
+      'This circle can’t take everyone you chose. Nothing was sent, and nobody was added. Fewer people may fit.';
 
   @override
   String get missedInvitationsShowWho => 'लोग दिखाएँ';
@@ -2345,6 +2361,10 @@ class AppLocalizationsHi extends AppLocalizations {
   @override
   String get changeNoteWelcomeOwed =>
       'इस सर्कल का एक निमंत्रण अभी तक भेजा नहीं जा सका है। आपके आमंत्रित करने के बाद ज़्यादा से ज़्यादा एक दिन तक, जब भी ऐप खुला होता है, Haven इसे भेजता रहता है। अगर तब तक भी वह व्यक्ति शामिल न हो, तो उन्हें हटाकर फिर से जोड़ें।';
+
+  @override
+  String get changeNoteCircleFull =>
+      'An invitation waiting to be sent from this circle was cancelled: the circle can’t take everyone it would add. Nothing was sent, and nobody was added.';
 
   @override
   String get changeNoteUnreadLocation =>

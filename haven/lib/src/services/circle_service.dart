@@ -77,6 +77,18 @@ class CircleNoLocationRelayException extends CircleServiceException {
     : super('No relay is available for a new circle');
 }
 
+/// Thrown when a create or an invite is refused because a Welcome it would
+/// send is larger than a relay takes: the circle has no room for everyone it
+/// would add. Nothing was sent and nobody was added.
+///
+/// Its own type because the same request can never succeed as it stands, so
+/// the page shows a definitive refusal, never "try again"; and because the
+/// limit is a size, it names no number of members.
+class CircleFullException extends CircleServiceException {
+  /// Creates a [CircleFullException].
+  const CircleFullException() : super('The circle cannot take everyone chosen');
+}
+
 /// Thrown when an invitation can never be accepted on this device: its
 /// Welcome was made for a KeyPackage this device no longer holds (the storage
 /// reset, or a replaced package), is invalid, or was already processed.
@@ -858,8 +870,10 @@ abstract class CircleService {
   /// refusal leaves no MLS group and nothing on the wire. Throws
   /// [CircleInviteesUnreachableException] when an invitee has no inbox relay,
   /// [CircleNoLocationRelayException] when, [relays] empty, every relay of
-  /// the location pool is one the creator's identity uses or once used, and
-  /// [CircleServiceException] if creation fails.
+  /// the location pool is one the creator's identity uses or once used,
+  /// [CircleFullException] when a founding Welcome would be larger than a
+  /// relay takes (nothing is made or sent), and [CircleServiceException] if
+  /// creation fails.
   Future<CircleCreationResult> createCircle({
     required List<int> identitySecretBytes,
     required List<KeyPackageData> memberKeyPackages,
@@ -988,7 +1002,10 @@ abstract class CircleService {
   /// ONLY after a relay took the commit, so a rolled-back add never leaves a
   /// dangling invitation.
   ///
-  /// Throws [CircleServiceException] only when the driver could not be asked.
+  /// Throws [CircleInviteesUnreachableException] when an invitee has no inbox
+  /// relay, [CircleFullException] when a Welcome would be larger than a relay
+  /// takes (the whole invite is undone before anything is sent), and
+  /// [CircleServiceException] when the driver could not be asked.
   Future<AddMemberResult> addMember({
     required List<int> mlsGroupId,
     required List<KeyPackageData> memberKeyPackages,

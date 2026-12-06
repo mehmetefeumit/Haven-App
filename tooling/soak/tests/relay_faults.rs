@@ -3067,7 +3067,7 @@ async fn a_co_member_future_header_is_replayed_live_and_the_engine_buffers_it_in
     use haven_core::nostr::mls::types::{
         IngestOutcome, MessageState, OpenMlsContentKind, ScreenedIngest,
     };
-    let (devices, circle, mut plane) = future_header_world().await;
+    let (devices, circle, mut plane) = Box::pin(future_header_world()).await;
     let group = circle.mls_group_id();
     let (alice, bob) = (&devices[0], &devices[1]);
     let bob_session = bob.session().expect("session");

@@ -1635,6 +1635,18 @@ abstract class AppLocalizations {
   /// **'Haven can\'t create this circle: every relay it uses for circles is, or once was, on your own relay lists, so none of them can carry it.'**
   String get circleCreateRefusedNoLocationRelay;
 
+  /// Error shown on the naming step when creating a circle with two or more people is refused because the invitation that starts it would be too large to be carried. Haven made nothing and sent nothing. Fewer people usually fit, but not always (one person's invitation alone can be too large), so the advice is a possibility, never a promise; the only advice is the one in the English text. Never claim a circle can never have this many people, and never claim the number of people is the cause. Keep it calm and definitive. Never state a number of people or members, never mention relays or servers, and never say 'delivered'.
+  ///
+  /// In en, this message translates to:
+  /// **'A new circle can’t start with everyone you chose. Nothing was sent, and no circle was created. Starting with fewer people may help.'**
+  String get circleCreateRefusedCircleFull;
+
+  /// Error shown on the naming step when creating a circle with exactly one other person is refused because the invitation that starts it would be too large to be carried: this person's invitation is unusually large. Haven made nothing and sent nothing. Nothing the user can change fixes it, so give no advice and never suggest trying again; the only advice is the one in the English text (none). It is nobody's fault: never blame the person. 'This person' is gender-neutral. Never state a number, never mention relays or servers, and never say 'delivered'.
+  ///
+  /// In en, this message translates to:
+  /// **'A new circle can’t start with this person. Nothing was sent, and no circle was created.'**
+  String get circleCreateRefusedCircleFullOne;
+
   /// Title of the add-member page (AppBar), naming the circle members are being added to. {circleName} is the user-chosen circle name.
   ///
   /// In en, this message translates to:
@@ -1688,6 +1700,18 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Haven can’t invite everyone you chose, because it couldn’t find where to send at least one of their invitations. Ask the people you chose to check that their app can receive invitations, then try again.'**
   String get memberCannotReceiveInvitations;
+
+  /// Error snackbar when adding exactly one person to an existing circle is refused because the invitation would be too large to be carried. Haven undid the change before anything left the phone. The cause can be the circle's size or this person's unusually large invitation, so never say the circle is full and never claim it can take nobody else. It is not a failure and not anyone's fault: keep it calm and definitive; give no advice and never suggest trying again (the only advice is the one in the English text: none). 'This person' is gender-neutral. Never state a number of people or members, never mention relays or servers, and never say 'delivered'.
+  ///
+  /// In en, this message translates to:
+  /// **'This circle has no room for this person. Nothing was sent, and nobody was added.'**
+  String get addMemberCircleFull;
+
+  /// Error snackbar when adding two or more people to an existing circle at once is refused because the one invitation they share would be too large to be carried. Haven undid the change before anything left the phone. Fewer people usually fit, but not always (the circle may have no room for even one more), so the advice is a possibility, never a promise; the only advice is the one in the English text. Never claim the circle can take none of them, and never promise that adding them one by one works. Keep it calm and definitive. Never state a number of people or members, never mention relays or servers, and never say 'delivered'.
+  ///
+  /// In en, this message translates to:
+  /// **'This circle can’t take everyone you chose. Nothing was sent, and nobody was added. Fewer people may fit.'**
+  String get addMemberCircleFullSeveral;
 
   /// Action button on the snackbar that reports how many invitations were sent so far when some were not yet (nameCircleCreatedSentSoFarSnack). It opens a list of the people whose invitation is still being sent. Keep it short: it sits under the snackbar text.
   ///
@@ -3506,6 +3530,12 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'An invitation to this circle hasn’t gone through. Haven keeps sending it while the app is open, for up to a day after you invited them. If the person hasn’t joined by then, remove them and add them again.'**
   String get changeNoteWelcomeOwed;
+
+  /// One line of the change card. An invitation that had been waiting its turn was cancelled before it was sent, because the circle cannot take everyone it would add (the invitation would be too large to be carried). Nobody was added. Never state a number of people or members (the limit is a size, not a count), never mention relays or servers, never suggest removing and adding anyone again, and never say 'delivered'.
+  ///
+  /// In en, this message translates to:
+  /// **'An invitation waiting to be sent from this circle was cancelled: the circle can’t take everyone it would add. Nothing was sent, and nobody was added.'**
+  String get changeNoteCircleFull;
 
   /// Information line in the change card (no button; it clears by itself). Some updates sent to the circle could not be opened on this phone. Do not say whose they were.
   ///

@@ -1007,6 +1007,14 @@ class AppLocalizationsEn extends AppLocalizations {
       'Haven can\'t create this circle: every relay it uses for circles is, or once was, on your own relay lists, so none of them can carry it.';
 
   @override
+  String get circleCreateRefusedCircleFull =>
+      'A new circle can’t start with everyone you chose. Nothing was sent, and no circle was created. Starting with fewer people may help.';
+
+  @override
+  String get circleCreateRefusedCircleFullOne =>
+      'A new circle can’t start with this person. Nothing was sent, and no circle was created.';
+
+  @override
   String addMemberTitle(String circleName) {
     return 'Add to $circleName';
   }
@@ -1080,6 +1088,14 @@ class AppLocalizationsEn extends AppLocalizations {
   @override
   String get memberCannotReceiveInvitations =>
       'Haven can’t invite everyone you chose, because it couldn’t find where to send at least one of their invitations. Ask the people you chose to check that their app can receive invitations, then try again.';
+
+  @override
+  String get addMemberCircleFull =>
+      'This circle has no room for this person. Nothing was sent, and nobody was added.';
+
+  @override
+  String get addMemberCircleFullSeveral =>
+      'This circle can’t take everyone you chose. Nothing was sent, and nobody was added. Fewer people may fit.';
 
   @override
   String get missedInvitationsShowWho => 'Show who';
@@ -2333,6 +2349,10 @@ class AppLocalizationsEn extends AppLocalizations {
   @override
   String get changeNoteWelcomeOwed =>
       'An invitation to this circle hasn’t gone through. Haven keeps sending it while the app is open, for up to a day after you invited them. If the person hasn’t joined by then, remove them and add them again.';
+
+  @override
+  String get changeNoteCircleFull =>
+      'An invitation waiting to be sent from this circle was cancelled: the circle can’t take everyone it would add. Nothing was sent, and nobody was added.';
 
   @override
   String get changeNoteUnreadLocation =>

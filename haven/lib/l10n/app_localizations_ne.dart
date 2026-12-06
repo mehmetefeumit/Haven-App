@@ -1015,6 +1015,14 @@ class AppLocalizationsNe extends AppLocalizations {
       'Haven ले यो सर्कल बनाउन सक्दैन। सर्कलका लागि Haven ले प्रयोग गर्ने हरेक रिले तपाईंका आफ्नै रिले सूचीहरूमा छ, वा पहिले कुनै बेला थियो, त्यसैले तीमध्ये कुनै पनि रिलेमा यो सर्कल चलाउन मिल्दैन।';
 
   @override
+  String get circleCreateRefusedCircleFull =>
+      'A new circle can’t start with everyone you chose. Nothing was sent, and no circle was created. Starting with fewer people may help.';
+
+  @override
+  String get circleCreateRefusedCircleFullOne =>
+      'A new circle can’t start with this person. Nothing was sent, and no circle was created.';
+
+  @override
   String addMemberTitle(String circleName) {
     return '$circleName मा थप्नुहोस्';
   }
@@ -1088,6 +1096,14 @@ class AppLocalizationsNe extends AppLocalizations {
   @override
   String get memberCannotReceiveInvitations =>
       'Haven ले तपाईंले छान्नुभएका सबैलाई निमन्त्रणा गर्न सक्दैन, किनभने कम्तीमा एउटा निमन्त्रणा कहाँ पठाउने भनेर यसले पत्ता लगाउन सकेन। तपाईंले छान्नुभएका मानिसहरूलाई आफ्नो एपले निमन्त्रणा प्राप्त गर्न सक्छ कि सक्दैन भनेर जाँच्न भन्नुहोस्, त्यसपछि फेरि प्रयास गर्नुहोस्।';
+
+  @override
+  String get addMemberCircleFull =>
+      'This circle has no room for this person. Nothing was sent, and nobody was added.';
+
+  @override
+  String get addMemberCircleFullSeveral =>
+      'This circle can’t take everyone you chose. Nothing was sent, and nobody was added. Fewer people may fit.';
 
   @override
   String get missedInvitationsShowWho => 'व्यक्तिहरू हेर्नुहोस्';
@@ -2355,6 +2371,10 @@ class AppLocalizationsNe extends AppLocalizations {
   @override
   String get changeNoteWelcomeOwed =>
       'यो सर्कलको एउटा निमन्त्रणा अझै पठाउन सकिएको छैन। तपाईंले निमन्त्रणा गर्नुभएको बेलादेखि बढीमा एक दिनसम्म, एप खुला रहेको बेला Haven ले यसलाई पठाइरहन्छ। त्यतिन्जेलसम्म ती व्यक्ति सामेल हुनुभएन भने, उहाँलाई हटाएर फेरि थप्नुहोस्।';
+
+  @override
+  String get changeNoteCircleFull =>
+      'An invitation waiting to be sent from this circle was cancelled: the circle can’t take everyone it would add. Nothing was sent, and nobody was added.';
 
   @override
   String get changeNoteUnreadLocation =>

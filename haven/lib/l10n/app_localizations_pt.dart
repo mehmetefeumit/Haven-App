@@ -1030,6 +1030,14 @@ class AppLocalizationsPt extends AppLocalizations {
       'Não é possível criar este círculo: todos os relays que o Haven usa para círculos estão, ou já estiveram, nas suas próprias listas de relays, por isso nenhum deles pode ser usado.';
 
   @override
+  String get circleCreateRefusedCircleFull =>
+      'A new circle can’t start with everyone you chose. Nothing was sent, and no circle was created. Starting with fewer people may help.';
+
+  @override
+  String get circleCreateRefusedCircleFullOne =>
+      'A new circle can’t start with this person. Nothing was sent, and no circle was created.';
+
+  @override
   String addMemberTitle(String circleName) {
     return 'Adicionar a $circleName';
   }
@@ -1108,6 +1116,14 @@ class AppLocalizationsPt extends AppLocalizations {
   @override
   String get memberCannotReceiveInvitations =>
       'O Haven não consegue convidar todas as pessoas que você escolheu, porque não conseguiu encontrar para onde enviar pelo menos um dos convites. Peça às pessoas que você escolheu para verificar se o app delas pode receber convites e, depois, tente de novo.';
+
+  @override
+  String get addMemberCircleFull =>
+      'This circle has no room for this person. Nothing was sent, and nobody was added.';
+
+  @override
+  String get addMemberCircleFullSeveral =>
+      'This circle can’t take everyone you chose. Nothing was sent, and nobody was added. Fewer people may fit.';
 
   @override
   String get missedInvitationsShowWho => 'Ver quem';
@@ -2393,6 +2409,10 @@ class AppLocalizationsPt extends AppLocalizations {
   @override
   String get changeNoteWelcomeOwed =>
       'Um convite para este círculo ainda não foi enviado. O Haven continua tentando enviá-lo enquanto o app estiver aberto, por até um dia depois do convite. Se a pessoa não tiver entrado até lá, remova-a e adicione-a de novo.';
+
+  @override
+  String get changeNoteCircleFull =>
+      'An invitation waiting to be sent from this circle was cancelled: the circle can’t take everyone it would add. Nothing was sent, and nobody was added.';
 
   @override
   String get changeNoteUnreadLocation =>

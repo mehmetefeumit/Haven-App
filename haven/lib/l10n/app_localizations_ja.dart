@@ -974,6 +974,14 @@ class AppLocalizationsJa extends AppLocalizations {
       'Haven はこのサークルを作成できません。Haven がサークルに使うリレーはすべて、あなた自身のリレーのリストに現在含まれているか、以前に含まれていたため、どのリレーもこのサークルを中継できません。';
 
   @override
+  String get circleCreateRefusedCircleFull =>
+      'A new circle can’t start with everyone you chose. Nothing was sent, and no circle was created. Starting with fewer people may help.';
+
+  @override
+  String get circleCreateRefusedCircleFullOne =>
+      'A new circle can’t start with this person. Nothing was sent, and no circle was created.';
+
+  @override
   String addMemberTitle(String circleName) {
     return '$circleName に追加';
   }
@@ -1044,6 +1052,14 @@ class AppLocalizationsJa extends AppLocalizations {
   @override
   String get memberCannotReceiveInvitations =>
       '選んだ人の中に招待の送信先が見つからない人がいたため、Haven は全員を招待できません。招待を受け取れる状態になっているか、選んだ人たちにアプリを確認してもらってから、もう一度お試しください。';
+
+  @override
+  String get addMemberCircleFull =>
+      'This circle has no room for this person. Nothing was sent, and nobody was added.';
+
+  @override
+  String get addMemberCircleFullSeveral =>
+      'This circle can’t take everyone you chose. Nothing was sent, and nobody was added. Fewer people may fit.';
 
   @override
   String get missedInvitationsShowWho => '相手を表示';
@@ -2250,6 +2266,10 @@ class AppLocalizationsJa extends AppLocalizations {
   @override
   String get changeNoteWelcomeOwed =>
       'このサークルへの招待を送信できていません。Haven は、招待してから最長で一日、アプリを開いている間は送信を続けます。それまでに相手が参加しなければ、その人を削除してから、もう一度追加してください。';
+
+  @override
+  String get changeNoteCircleFull =>
+      'An invitation waiting to be sent from this circle was cancelled: the circle can’t take everyone it would add. Nothing was sent, and nobody was added.';
 
   @override
   String get changeNoteUnreadLocation => 'このサークルに最近送られた更新の一部を、この端末で開けませんでした。';

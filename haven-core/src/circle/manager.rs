@@ -741,7 +741,17 @@ impl CircleManager {
 
         // Extract BEFORE persisting any storage row, so an extraction failure
         // leaves storage untouched.
-        let welcomes = match self.take_group_created(effects.effects).await {
+        let taken = self.take_group_created(effects.effects).await;
+        // A founding Welcome no relay takes would found a circle its invitee
+        // never joins; the group is abandoned as any other that cannot go out.
+        let taken = taken.and_then(|welcomes| {
+            if self.session.welcomes_fit(&welcomes) {
+                Ok(welcomes)
+            } else {
+                Err(CircleError::CircleFull)
+            }
+        });
+        let welcomes = match taken {
             Ok(welcomes) => welcomes,
             Err(e) => {
                 self.abandon_founded_group(&group_id).await;
@@ -1192,6 +1202,7 @@ impl CircleManager {
             proposals,
             unrecorded,
             waiting: _,
+            full,
         } = staged;
         self.note_send_drain(&effects.events).await;
         let queued = effects
@@ -1208,6 +1219,9 @@ impl CircleManager {
             .partition(|id| !queued && id.group() == mls_group_id);
         let mut own = own.into_iter();
         let commit = own.next();
+        if commit.is_none() && !queued && full.contains(mls_group_id) {
+            return Err(CircleError::CircleFull);
+        }
         if commit.is_none() && !queued && !unrecorded {
             return Err(CircleError::Mls(
                 "operation produced no commit and queued nothing".to_string(),

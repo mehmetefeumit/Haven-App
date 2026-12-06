@@ -11110,6 +11110,7 @@ impl SseDecode for crate::api::ChangeNoteFfi {
             11 => crate::api::ChangeNoteFfi::ChangeWithdrawn,
             12 => crate::api::ChangeNoteFfi::WelcomeOwed,
             13 => crate::api::ChangeNoteFfi::RoutingCollision,
+            14 => crate::api::ChangeNoteFfi::CircleFull,
             _ => unreachable!("Invalid variant for ChangeNoteFfi: {}", inner),
         };
     }
@@ -12720,6 +12721,7 @@ impl SseDecode for crate::api::RefusalFfi {
             4 => crate::api::RefusalFfi::SendBlockedByDeparture,
             5 => crate::api::RefusalFfi::RoutingCollision,
             6 => crate::api::RefusalFfi::NoLocationRelay,
+            7 => crate::api::RefusalFfi::CircleFull,
             _ => unreachable!("Invalid variant for RefusalFfi: {}", inner),
         };
     }
@@ -14316,6 +14318,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::ChangeNoteFfi {
             Self::ChangeWithdrawn => 11.into_dart(),
             Self::WelcomeOwed => 12.into_dart(),
             Self::RoutingCollision => 13.into_dart(),
+            Self::CircleFull => 14.into_dart(),
             _ => unreachable!(),
         }
     }
@@ -15633,6 +15636,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::RefusalFfi {
             Self::SendBlockedByDeparture => 4.into_dart(),
             Self::RoutingCollision => 5.into_dart(),
             Self::NoLocationRelay => 6.into_dart(),
+            Self::CircleFull => 7.into_dart(),
             _ => unreachable!(),
         }
     }
@@ -16558,6 +16562,7 @@ impl SseEncode for crate::api::ChangeNoteFfi {
                 crate::api::ChangeNoteFfi::ChangeWithdrawn => 11,
                 crate::api::ChangeNoteFfi::WelcomeOwed => 12,
                 crate::api::ChangeNoteFfi::RoutingCollision => 13,
+                crate::api::ChangeNoteFfi::CircleFull => 14,
                 _ => {
                     unimplemented!("");
                 }
@@ -17954,6 +17959,7 @@ impl SseEncode for crate::api::RefusalFfi {
                 crate::api::RefusalFfi::SendBlockedByDeparture => 4,
                 crate::api::RefusalFfi::RoutingCollision => 5,
                 crate::api::RefusalFfi::NoLocationRelay => 6,
+                crate::api::RefusalFfi::CircleFull => 7,
                 _ => {
                     unimplemented!("");
                 }

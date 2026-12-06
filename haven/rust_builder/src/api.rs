@@ -7499,7 +7499,7 @@ pub enum PublishStatusFfi {
     Stale,
     /// Staged and neither recorded nor undone: not sent.
     Unrecorded,
-    /// Not asked of the engine at all: see the outcome's `refusal`.
+    /// Not made, and nothing left the device: see the outcome's `refusal`.
     Refused,
 }
 
@@ -7519,7 +7519,7 @@ impl From<haven_core::relay::fanout::EvolutionStatus> for PublishStatusFfi {
     }
 }
 
-/// Why an entry asked nothing of the engine: each is fixed copy the UI
+/// Why an entry made nothing and sent nothing: each is fixed copy the UI
 /// chooses by variant (Security Rule 8).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RefusalFfi {
@@ -7540,6 +7540,10 @@ pub enum RefusalFfi {
     RoutingCollision,
     /// The user's own relay lists cover every relay a new circle may use.
     NoLocationRelay,
+    /// A Welcome the change would send is larger than a relay takes: the
+    /// circle has no room for everyone it would add. Undone before anything
+    /// left the device; nobody was added.
+    CircleFull,
 }
 
 /// The typed refusal `error` is, if the UI must tell it apart.
@@ -7553,6 +7557,7 @@ fn refusal_of(error: &haven_core::circle::CircleError) -> Option<RefusalFfi> {
         E::SendBlockedByDeparture => Some(RefusalFfi::SendBlockedByDeparture),
         E::RoutingCollision => Some(RefusalFfi::RoutingCollision),
         E::NoLocationRelay => Some(RefusalFfi::NoLocationRelay),
+        E::CircleFull => Some(RefusalFfi::CircleFull),
         _ => None,
     }
 }
@@ -7561,7 +7566,7 @@ fn refusal_of(error: &haven_core::circle::CircleError) -> Option<RefusalFfi> {
 pub struct EvolutionOutcomeFfi {
     /// Where the change stands.
     pub status: PublishStatusFfi,
-    /// Why nothing was asked of the engine, when `status` is `Refused`.
+    /// Why nothing was made, when `status` is `Refused`.
     pub refusal: Option<RefusalFfi>,
     /// How many of this change's Welcomes an inbox relay acknowledged.
     pub welcomes_delivered: u32,
@@ -8482,6 +8487,9 @@ pub enum ChangeNoteFfi {
     /// circle is held until it itself is left; leaving one does not release
     /// the other.
     RoutingCollision,
+    /// A queued invite was taken out unsent: the circle has no room for
+    /// everyone it would add.
+    CircleFull,
 }
 
 impl From<haven_core::nostr::mls::ChangeNote> for ChangeNoteFfi {
@@ -8502,6 +8510,7 @@ impl From<haven_core::nostr::mls::ChangeNote> for ChangeNoteFfi {
             N::ChangeWithdrawn => Self::ChangeWithdrawn,
             N::WelcomeOwed => Self::WelcomeOwed,
             N::RoutingCollision => Self::RoutingCollision,
+            N::CircleFull => Self::CircleFull,
         }
     }
 }
@@ -8639,7 +8648,8 @@ impl RelayManagerFfi {
     /// An invitee with no inbox relay a Welcome could reach refuses the
     /// create before anything exists ([`RefusalFfi::MissingWelcomeRelays`]),
     /// as does an empty `relays` the location pool cannot serve once the
-    /// user's own relays are left out ([`RefusalFfi::NoLocationRelay`]).
+    /// user's own relays are left out ([`RefusalFfi::NoLocationRelay`]), and
+    /// a founding Welcome larger than a relay takes ([`RefusalFfi::CircleFull`]).
     // One Dart argument per Rust parameter (the FRB contract).
     #[allow(clippy::too_many_arguments)]
     pub async fn create_circle_driven(
@@ -8698,7 +8708,9 @@ impl RelayManagerFfi {
     /// its invitee's inbox relays once a relay takes the commit.
     ///
     /// `foreground` is the caller's word that the app is in front of its user;
-    /// a change is made only then ([`RefusalFfi::ForegroundOnly`]).
+    /// a change is made only then ([`RefusalFfi::ForegroundOnly`]). An invite
+    /// whose Welcome would be larger than a relay takes is undone before
+    /// anything leaves the device, whole ([`RefusalFfi::CircleFull`]).
     pub async fn add_members_driven(
         &self,
         circle: &CircleManagerFfi,
@@ -11125,6 +11137,33 @@ mod tests {
         assert_eq!(
             super::refusal_of(&haven_core::circle::CircleError::NoLocationRelay),
             Some(super::RefusalFfi::NoLocationRelay)
+        );
+    }
+
+    /// An invite or a create whose Welcome no relay would take crosses as the
+    /// typed refusal, never an error string and never a made change: the
+    /// create's outcome is chosen by `refusal_of`, the invite's by `answer`.
+    #[test]
+    fn a_change_the_circle_has_no_room_for_crosses_typed() {
+        use super::{EvolutionOutcomeFfi, PublishStatusFfi, RefusalFfi};
+        use haven_core::circle::CircleError as E;
+        assert_eq!(
+            super::refusal_of(&E::CircleFull),
+            Some(RefusalFfi::CircleFull)
+        );
+        assert!(
+            matches!(
+                EvolutionOutcomeFfi::answer(Err(E::CircleFull)),
+                Ok(EvolutionOutcomeFfi {
+                    status: PublishStatusFfi::Refused,
+                    refusal: Some(RefusalFfi::CircleFull),
+                    welcomes_delivered: 0,
+                    welcomes_total: 0,
+                    reinvite_owed: false,
+                    ..
+                })
+            ),
+            "an invite the circle has no room for crossed untyped, or as made",
         );
     }
 

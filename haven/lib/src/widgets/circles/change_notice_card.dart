@@ -43,6 +43,7 @@ String? changeNoteSentence(ChangeNoteFfi note, AppLocalizations l10n) =>
         l10n.changeNoteQueuedRemovalDropped,
       ChangeNoteFfi.changeWithdrawn => l10n.changeNoteChangeWithdrawn,
       ChangeNoteFfi.welcomeOwed => l10n.changeNoteWelcomeOwed,
+      ChangeNoteFfi.circleFull => l10n.changeNoteCircleFull,
       ChangeNoteFfi.unreadChange ||
       ChangeNoteFfi.unreadLocation ||
       ChangeNoteFfi.awaitsForeground ||
