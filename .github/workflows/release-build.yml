@@ -262,7 +262,7 @@ jobs:
           ls -la
 
       - name: Upload Android artifacts
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: haven-release-android
           path: |
@@ -271,7 +271,7 @@ jobs:
           retention-days: 14
 
       - name: Upload debug symbols (de-obfuscation)
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: haven-release-android-symbols
           path: haven/build/symbols
@@ -508,14 +508,14 @@ jobs:
         run: bundle exec fastlane ios upload
 
       - name: Upload IPA artifact
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: haven-release-ios-ipa
           path: haven/build/ios/ipa/*.ipa
           retention-days: 30
 
       - name: Upload debug symbols (de-obfuscation)
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: haven-release-ios-symbols
           path: haven/build/symbols

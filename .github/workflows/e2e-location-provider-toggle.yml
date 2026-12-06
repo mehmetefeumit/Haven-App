@@ -361,7 +361,7 @@ jobs:
       # report step.
       - name: Upload egress observation
         if: always()
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: egress-location-provider-toggle-${{ github.run_id }}
           path: |
@@ -449,7 +449,7 @@ jobs:
       # tail and the toggle read-backs as recorded evidence.
       - name: Upload provider-toggle artifacts
         if: always()
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: e2e-location-provider-toggle-${{ github.run_id }}
           path: |

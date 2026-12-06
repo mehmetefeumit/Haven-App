@@ -408,7 +408,7 @@ jobs:
       # evidence — the numbers that say WHICH recovery path ran.
       - name: Upload network-reconnect artifacts
         if: always()
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: e2e-network-reconnect-${{ github.run_id }}
           path: |

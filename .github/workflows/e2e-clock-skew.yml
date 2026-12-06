@@ -392,7 +392,7 @@ jobs:
       # recorded evidence that the jumps really landed.
       - name: Upload clock-skew artifacts
         if: always()
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: e2e-clock-skew-${{ github.run_id }}
           path: |

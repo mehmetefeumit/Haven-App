@@ -410,7 +410,7 @@ jobs:
       # and the parsed checkpoints as evidence.
       - name: Upload KeyPackage-rotation artifacts
         if: always()
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: e2e-kp-rotation-${{ github.run_id }}
           path: |
