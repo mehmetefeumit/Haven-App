@@ -752,7 +752,8 @@ display name and the photo, so an update whose code cannot open what the
 previous release stored — an MDK bump, a schema migration, a SQLCipher
 parameter — would pass them with an empty circle list. The core-level check
 is `haven-core/tests/upgrade_from_release_e2e.rs`, run by every job that runs
-haven-core's suite (`haven-core-suite`, `rust-coverage`).
+haven-core's suite (`haven-core-suite`, `rust-coverage`), and its other
+direction is the mixed-version exchange below.
 
 **What it proves.** Each directory under `haven-core/tests/fixtures/upgrade/`
 holds, from one release's own code: one member's stores exactly as that
@@ -771,11 +772,72 @@ member seals read by the founder's store, opened the same way. The same
 checks run on a world the current code builds, so the generator
 (`haven-core/tests/upgrade_world/mod.rs`) cannot rot.
 
+**The other direction: a member who has not updated.** During a staged
+rollout a circle mixes both releases, and the test above runs only the
+current code. The promise is that the previous release's code reads a
+location and applies a commit this build writes, and the reverse, for one
+release back: `scripts/ci/mixed_version_exchange.sh` runs the *release peer*
+of the newest fixture by version — the previous release;
+`haven-core/examples/release_peer.rs`, built from that release's own commit —
+against the current code (`haven-core/examples/mixed_version_exchange.rs`). A
+peer two or more releases behind is not exercised: older fixtures stay for the
+test above and are never built as peers. The current code opens the
+member and takes in the transcript; only the release's peer ever opens the
+founder's stores, takes in what it is handed on a clock reading each event's
+instant, and reports on stdout, as JSON (`tests/upgrade_world/peer_protocol.rs`),
+what its own parser read and the pin its last-known store keeps. Each side
+admits the other's events as the app's relay boundary does, with
+`Event::verify()` (id and signature, Security Rule 16), the release with its
+own nostr code, and a refusal fails the step. Required, in
+order: (a) a location the current code seals is read by the release as that
+fix, at that epoch, and pinned; (b) a commit the current code makes is applied
+by the release, to the same epoch and roster; (c) a location in that epoch is
+read the same way; (d) a location the release seals is read by the current
+code; (e) a relay-list change the release commits is applied by the current
+code, to the same epoch and list; (f) a location after it is read by the
+release. The member is no admin, so (b) is the epoch-rotation repair the user
+asks for, a self-update — the shape of the post-join self-update every joiner
+makes; its gates want a day of quiet since the last epoch change, so it is
+made on a clock a day ahead. The same exchange
+runs on a world the current code builds, with the current tree's peer, so
+neither side rots between releases. It runs in `rust-check.yml`'s
+`haven-core-suite` job after the suite — a job the release gate requires
+(`check_ci_verdict.sh`) — appended to the transcript that job scans for
+identifiers; it prints step names, verdicts and fixed failure text only,
+and every key, id and fix stays in files and pipes. `check_release_launch_gated.sh` G13 holds the steps,
+since a step that stopped running it would leave no other trace. A failure
+names its step and what the release did with the event: the fix belongs in
+the current code, or in a change that reads both ways, never in a fixture or
+its peer.
+
+Each fixture's `release_peer.env` names the release's commit, the Rust
+toolchain that tag pinned in its `scripts/ci/coverage_toolchain.env` (so a
+newer `stable` cannot break an old tag's build), and the patches, applied in
+order, that add the peer's test-side files to that commit (nothing of the
+release's own source changes). Both `peers` and `run` first require that commit
+to be the one the fixture's tag peels to, read with
+`git ls-remote --tags origin` (a shallow checkout may hold no tags; an origin
+that cannot be read fails the step), so neither a wrong recipe nor a cached
+peer can stand in for the release. `peers` then exports that commit's tree
+(fetching the commit into a shallow checkout), checks the toolchain against
+the tag's own pin, applies the patches, and builds with
+`cargo +<toolchain> build --locked` in a target directory of its own. A peer
+is immutable for its recipe, so CI caches it with `actions/cache`, saved only
+on main like every cache here and keyed on that fixture's recipe, its patches
+and the script (`mixed_version_exchange.sh key`); a run therefore builds at
+most one peer cold, whatever the number of fixtures, and a miss or an eviction
+rebuilds it, never skips. A kept peer whose stamp does not match its recipe is
+rebuilt, and `run` fails, never skips, without a fixture or without its
+peer.
+
 **What it does not prove.** It is a core-level proof, not a device upgrade:
 nothing of the Flutter layer, the platform keyring or secure storage, the
 tile cache (`tiles-v2.db`, a cache whose loss costs nothing) or the FFI's key
-minting runs. It does not prove that release N−1 accepts what N emits — only
-that N reads what N−1 left. A fixture's locations pass their NIP-40
+minting runs. The exchange covers locations both ways, a self-update and a
+relay change, one release back, and no Welcome: the release's peer holds only
+the founder's identity, already a member, and this build's member is no
+admin, so an older release joining a circle this build creates or invites it
+to is not proved. A fixture's locations pass their NIP-40
 `expiration` minutes after it is written, and expiration is no receive screen;
 the test takes each event in with the drive's clock reading the instant it was
 made (`upgrade_world::receive`) and reads the last-known store at the
@@ -798,8 +860,9 @@ launch gate upgrades the tag from — the newest published, non-prerelease
 `vMAJOR.MINOR.PATCH` below the tag by version, once with the Android yanks of
 `scripts/ci/launch_gate_yanked_releases.txt` and once with the iOS ones — and
 `scripts/ci/check_upgrade_fixture_present.sh` fails unless each has its
-directory with `README.md`, `world.json`, `transcript.json` and both sides'
-two stores. So a release yanked for `all` needs no fixture (the gates skip it
+directory with `README.md`, `world.json`, `transcript.json`, a
+`release_peer.env` whose patches the directory holds, and both sides' two
+stores. So a release yanked for `all` needs no fixture (the gates skip it
 and nobody runs it); one yanked for one platform still does, since the other
 platform's users run it, and the older release the first platform falls back
 to must have one too. The rule is the gates' own, so the step re-runs the same
@@ -830,3 +893,19 @@ beside the fixture). Copy the output to
 its commit, the command, the generator source used and each file's SHA-256,
 as `v0.1.19/README.md` does. Never regenerate a committed fixture with newer
 code: that would test the new code against itself.
+
+Write its `release_peer.env` as `v0.1.19/release_peer.env` is written: the
+tag's commit, the `HAVEN_COVERAGE_RUST_TOOLCHAIN` of the tag's
+`scripts/ci/coverage_toolchain.env`, and `RELEASE_PATCHES=""` when the tag
+already carries `examples/release_peer.rs` and `tests/upgrade_world/` (every
+tag cut after they entered the tree). An older tag needs the files as patches
+that only add them, adapted to its API, as `generator.patch` and
+`release_peer.patch` add them to v0.1.19. Keep `peer_protocol.rs` readable by
+the current code: it is the wire between releases, so a field is never renamed
+or given another meaning, and a new one is optional. Then run the exchange
+before committing:
+
+```bash
+bash scripts/ci/mixed_version_exchange.sh peers /tmp/release-peers
+bash scripts/ci/mixed_version_exchange.sh run /tmp/release-peers
+```

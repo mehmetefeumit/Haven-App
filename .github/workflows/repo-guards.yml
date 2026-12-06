@@ -479,12 +479,19 @@
 #     and the gate's
 #     RunnerTests step must fail a failed or empty run and scan its summary
 #     before printing it. Nothing is built for a tag before its predecessors'
-#     upgrade fixtures are found in the tree.
+#     upgrade fixtures are found in the tree, and haven-core-suite keeps
+#     running the mixed-version exchange.
 #
 #   Upgrade fixture present           scripts/ci/check_upgrade_fixture_present.sh
 #     Only the self-test runs here; release-build.yml runs the check on the
 #     tag, for the releases the launch gates upgrade it from. A release whose
 #     predecessor's fixture was never committed cannot be tagged.
+#
+#   Mixed-version exchange            scripts/ci/mixed_version_exchange.sh
+#     Only the self-test runs here; rust-check.yml's haven-core-suite builds
+#     the newest fixture's release peer and runs the exchange. The fixture is
+#     picked by version; no fixture, a malformed recipe, a commit that is not
+#     its tag's, a stale peer and a fixture without one each fail.
 #
 #   Network retry is classified       scripts/ci/retry_on_network_failure.sh
 #     The iOS builds on the release path (the launch gate's config pass and
@@ -1603,6 +1610,13 @@ jobs:
       - name: Upgrade fixture present self-test
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         run: bash scripts/ci/check_upgrade_fixture_present.sh --self-test
+
+      # The recipe parser, the stamp that tells a kept peer from a stale one,
+      # and a run that refuses a fixture without its peer; the build and the
+      # exchange run in rust-check.yml.
+      - name: Mixed-version exchange self-test
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash scripts/ci/mixed_version_exchange.sh --self-test
 
       # otool/nm text fixtures: an unresolvable dylib, a Rust framework missing
       # one bridge export, and a vacuous bundle each fail; the load check runs

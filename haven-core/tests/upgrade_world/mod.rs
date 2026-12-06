@@ -43,8 +43,8 @@ pub const MLS_KEY_ID: &str = "mls.session.key.v2";
 const MLS_KEY_HEX: &str = "7a1e5c3b9d2f4a6810c2e4f6a8b0d2e4f6a8c0e2f4a6b8d0e2f4a6c8e0b2d4f6";
 const CIRCLES_KEY_HEX: &str = "3c5e7a9b1d2f4e6a8c0b2d4f6e8a0c2b4d6f8e0a2c4b6d8f0e2a4c6b8d0f2e4a";
 
-const RELAY: &str = "wss://relay.upgrade-fixture.example.com";
-const INBOX: &str = "wss://inbox.upgrade-fixture.example.com";
+pub const RELAY: &str = "wss://relay.upgrade-fixture.example.com";
+pub const INBOX: &str = "wss://inbox.upgrade-fixture.example.com";
 pub const SENTINEL_INBOX: &str = "wss://sentinel-inbox.upgrade-fixture.example.com";
 pub const SENTINEL_PETNAME: &str = "Upgrade Sentinel Petname";
 pub const SENTINEL_NAME: &str = "Upgrade Sentinel Name";
@@ -110,7 +110,7 @@ pub fn install_keyring(mls_key_hex: &str) {
     );
     keyring_core::Entry::new(KEYRING_SERVICE, MLS_KEY_ID)
         .expect("keyring entry")
-        .set_secret(&hex::decode(mls_key_hex).expect("hex key"))
+        .set_secret(&hex::decode(mls_key_hex).unwrap_or_else(|_| panic!("hex key")))
         .expect("plant the MLS store key");
 }
 
@@ -224,11 +224,13 @@ pub fn carries(results: &[LocationMessageResult], sender: &str, fix: Fix, epoch:
             epoch: at,
             ..
         } => {
-            let message = LocationMessage::from_string(content).expect("a location");
-            sender_pubkey == sender
-                && *at == epoch
-                && (message.latitude - fix.latitude).abs() < 1e-9
-                && (message.longitude - fix.longitude).abs() < 1e-9
+            // A decode error quotes the fix it could not read (Security Rule 15).
+            LocationMessage::from_string(content).is_ok_and(|message| {
+                sender_pubkey == sender
+                    && *at == epoch
+                    && (message.latitude - fix.latitude).abs() < 1e-9
+                    && (message.longitude - fix.longitude).abs() < 1e-9
+            })
         }
         _ => false,
     })
@@ -276,6 +278,20 @@ async fn roster(circle: &CircleManager, group: &GroupId) -> Vec<String> {
         .expect("roster");
     members.sort();
     members
+}
+
+/// Copies the tree at `from` into `to`.
+pub fn copy_tree(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).expect("directory");
+    for entry in std::fs::read_dir(from).expect("fixture") {
+        let entry = entry.expect("entry");
+        let target = to.join(entry.file_name());
+        if entry.file_type().expect("file type").is_dir() {
+            copy_tree(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).expect("copy");
+        }
+    }
 }
 
 /// Copies every file of a closed member's data directory into `to`.
@@ -336,7 +352,7 @@ pub async fn build(out: &Path) -> World {
     assert!(added.welcomes_sent == 1, "the Add's Welcome was left owed");
     join(&third, &third_keys, &outbox.taken()).await;
     let [add] = <[_; 1]>::try_from(transport.calls()).unwrap_or_else(|_| panic!("one commit"));
-    let add = Event::from_json(&add.payload).expect("the commit");
+    let add = Event::from_json(&add.payload).unwrap_or_else(|_| panic!("the commit"));
     let _ = receive(&member, &add).await;
     let epoch_at_sync = member.session().epoch(&group).await.expect("epoch");
     assert!(
@@ -409,7 +425,7 @@ pub async fn build(out: &Path) -> World {
         .expect("the removal is made");
     assert_eq!(removed.status, EvolutionStatus::Confirmed);
     let [removal] = <[_; 1]>::try_from(transport.calls()).unwrap_or_else(|_| panic!("one commit"));
-    let removal = Event::from_json(&removal.payload).expect("the commit");
+    let removal = Event::from_json(&removal.payload).unwrap_or_else(|_| panic!("the commit"));
     let epoch_final = peer.session().epoch(&group).await.expect("epoch");
     assert!(epoch_final > epoch_at_sync, "the removal advanced no epoch");
     let new_epoch = send_fix(&peer, &group, PEER_NEW_EPOCH_FIX).await;
