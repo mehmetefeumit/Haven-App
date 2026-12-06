@@ -46,7 +46,7 @@ readonly RECIPE_FILE='release_peer.env'
 # stale.
 readonly BUILD_LINE='cargo +<toolchain> build --locked --example release_peer (dev profile, debug=0)'
 # Pinned, because a case that stops running is a deleted check.
-readonly SELF_TEST_CASES=20
+readonly SELF_TEST_CASES=23
 
 # Prints "<commit>\t<toolchain>\t<patches>" for a fixture, or fails rc 2.
 recipe() { # <fixture dir>
@@ -100,13 +100,22 @@ tied() { # <fixture dir> <repo>
   local tag="${1##*/}" r commit toolchain patches refs got
   r="$(recipe "$1")" || return 2
   IFS=$'\t' read -r commit toolchain patches <<<"${r}"
-  refs="$(git -C "$2" ls-remote --tags origin "refs/tags/${tag}" "refs/tags/${tag}^{}")" \
+  refs="$(git -C "$2" ls-remote --tags origin "refs/tags/${tag}" "refs/tags/${tag}^{}" 2>/dev/null)" \
     || { echo "ERROR: origin could not be read, so ${tag}/${RECIPE_FILE} cannot be tied to its tag" >&2; return 1; }
   got="$(awk -v r="refs/tags/${tag}^{}" '$2 == r { print $1 }' <<<"${refs}")"
   [[ -n "${got}" ]] || got="$(awk -v r="refs/tags/${tag}" '$2 == r { print $1 }' <<<"${refs}")"
   [[ -n "${got}" ]] || { echo "ERROR: origin has no tag ${tag}, which its fixture names" >&2; return 2; }
   [[ "${got}" == "${commit}" ]] \
     || { echo "ERROR: ${tag}/${RECIPE_FILE} names a commit that is not the one tag ${tag} names: never build a release peer from anything but its tag" >&2; return 2; }
+}
+
+# Leaves <commit> in <repo>, fetched from origin when a shallow CI checkout
+# lacks it. Silent: git would name the commit and origin's URL, and what this
+# script prints goes into a transcript scanned for identifiers (Rule 15).
+fetched() { # <repo> <commit>
+  git -C "$1" cat-file -e "$2^{commit}" 2>/dev/null \
+    || git -C "$1" fetch --quiet --no-tags --depth=1 origin "$2" 2>/dev/null \
+    || { echo "ERROR: origin did not serve the release's commit, so its peer cannot be built" >&2; return 1; }
 }
 
 # The peer's cache key: the newest fixture, its stamp and this script.
@@ -123,16 +132,14 @@ build_peer() { # <fixture dir> <out dir>
   IFS=$'\t' read -r commit toolchain patches <<<"${r}"
   src="$(mktemp -d)"
   target="${RELEASE_PEER_TARGET_DIR:-$(mktemp -d)}"
-  # A shallow CI checkout lacks the tag's commit.
-  git -C "${REPO_ROOT}" cat-file -e "${commit}^{commit}" 2>/dev/null \
-    || git -C "${REPO_ROOT}" fetch --no-tags --depth=1 origin "${commit}"
+  fetched "${REPO_ROOT}" "${commit}" || return 1
   git -C "${REPO_ROOT}" archive --format=tar "${commit}" | tar -x -C "${src}"
   pinned="$(sed -n 's/^HAVEN_COVERAGE_RUST_TOOLCHAIN=//p' "${src}/scripts/ci/coverage_toolchain.env")"
   [[ "${pinned}" == "${toolchain}" ]] \
     || { echo "ERROR: ${fixture##*/}/${RECIPE_FILE} names toolchain ${toolchain}, the tag pinned ${pinned:-none}" >&2; return 2; }
   for p in ${patches}; do
     patch -p1 --forward --batch -d "${src}" <"${fixture}/${p}" >/dev/null \
-      || { echo "ERROR: ${fixture##*/}/${p} does not apply to ${commit}" >&2; return 1; }
+      || { echo "ERROR: ${fixture##*/}/${p} does not apply to its tag's commit" >&2; return 1; }
   done
   rustup toolchain list | grep -q "^${toolchain}-" \
     || rustup toolchain install "${toolchain}" --profile minimal --no-self-update
@@ -272,6 +279,18 @@ self_test() {
   expect "origin cannot be read" 1 tied "${tmp}/tags/v1.2.3" "${tmp}/offline"
   sed -i "s/^RELEASE_COMMIT=.*/RELEASE_COMMIT=${other}/" "${tmp}/tags/v1.2.3/${RECIPE_FILE}"
   expect "a commit after the tag" 2 tied "${tmp}/tags/v1.2.3" "${tmp}/clone"
+  # Fetching the tag's commit prints nothing a scanned transcript could not
+  # hold, whether origin serves it or cannot be read.
+  local said
+  for v in clone offline; do
+    said="$(tied "${tmp}/tags/v1.2.4" "${tmp}/${v}" 2>&1; fetched "${tmp}/${v}" "${tagged}" 2>&1)" || true
+    ! grep -Eq "[0-9a-f]{32}|://|${tmp}" <<<"${said}" \
+      || { echo "self-test FAIL: reading ${v} printed a commit or where origin is" >&2; return 1; }
+    ran=$((ran + 1))
+  done
+  git -C "${tmp}/clone" cat-file -e "${tagged}^{commit}" 2>/dev/null \
+    || { echo "self-test FAIL: the tag's commit was not fetched into a checkout that lacked it" >&2; return 1; }
+  ran=$((ran + 1))
   (( ran == SELF_TEST_CASES )) || { echo "self-test FAIL: ran ${ran} cases, pinned ${SELF_TEST_CASES}" >&2; return 1; }
   echo "self-test: ${ran} cases passed"
 }
