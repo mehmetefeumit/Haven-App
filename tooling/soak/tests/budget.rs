@@ -102,7 +102,10 @@ fn scheduled_sends(spec: &ProfileSpec) -> u32 {
 /// acknowledgement window before the walk goes on. A seal held behind input
 /// not yet taken in waits for the hold to end first, unpriced as a probe's
 /// own pre-seal waits are: on a loopback relay it ends when a replay does, and
-/// one that outlives its bound fails the run's floor anyway.
+/// one that outlives its bound fails the run's floor anyway. A read into a
+/// `REQ` fault adds no term: its pause and resume are unpriced as a scheduled
+/// `go-offline` and `come-online` are, and its arrivals are awaited beside the
+/// slot's probe round, inside that round's bound (`nemesis::read`).
 ///
 /// One round-trip budget per ROUND, which is exactly the model
 /// `Arm::deadline` uses — the two halves of a run have to be priced in the same

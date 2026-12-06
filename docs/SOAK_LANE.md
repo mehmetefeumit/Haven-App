@@ -779,6 +779,49 @@ doubled events, reversed pages), so every schedule of two or more faults
 carries a write fault with its send and a read fault, the `pr` profile's
 included.
 
+A read fault needs reading, and the slot gave it none until 2026-12-06: a slot
+ticks from a fault to its heal in microseconds with nothing subscribing, so a
+forged `CLOSED` (either prefix), doubled events and reversed pages were applied
+and healed with no `REQ` and no page in between. Measured on the nightly with
+the faulted plane's ledger read at apply and at heal (seeds 1, 2, 3 and 5):
+`REQ`s, `CLOSED`s, `EOSE`s and `EVENT` frames identical across each of the
+four, where a swallowed `OK` beside them carried its send. A store wipe and a
+notice act at their apply — the store is gone, the frame is on every live
+socket, and the apply fails if no socket took it — and need no read. So each of
+the four (`generator::REQ_FAULTS`) carries a read (`Op::Read`, drawn device and
+world circle) on its tick, after it in the op list, which the driver makes
+before a later tick can heal anything (`nemesis::read`): the reader pauses,
+two fixes a peer seals are stored on the faulted relay ALONE, and the reader
+resumes and takes in its replay as a scheduled `come-online` does — S19's and
+S25's move, through the product's own receive plane and foreground entry. No
+other relay holds the fixes, so whatever brings them in went through the fault.
+Met is read off the reader's own endpoint in the plane's ledger: a `CLOSED`
+with the fault's prefix, both fixes written twice, or one page holding both
+released backwards. The floor declares one canary per `REQ` fault the
+schedule drew — from the fault, not the read, so a schedule that lost its read
+still owes it — caught only by a read that met it; an unmet one leaves the
+phase rc 3 (`driver::tests::a_req_fault_no_read_met_turns_the_walk_unusable_and_one_a_read_met_does_not`).
+The outcome is graded beside the slot's probe round: every fix reaches the
+reader's application exactly once, within `round_trip(Throttled)` of the resume
+for a refusal (the product re-issues it after its throttle backoff, and Rule 12
+makes the refused relay owe what it held) and S19's reordering bound
+(`round_trip(Undisturbed)` plus the subscribe ladder) for a doubled or reversed
+page; a fix that never arrives is `held-event-lost` and one that arrives twice
+`held-event-repeated`, both rc 1. Which of Rule 12's mechanisms delivers a
+refused relay's fixes — the re-issued `REQ` from its floor or the entry pass's
+refetch by id — is not told apart here; S25 and S17 grade the floor and the
+backoff themselves. The arrivals are collected while the probe round runs, and
+both read bounds are inside the `round_trip(Reconnect)` that round is priced at
+(`nemesis::read`'s own test), so the outcome adds no priced time; a refusal
+slot does take the product's backoff, 22.5–37.5 s, in wall time inside it. The
+pause, the seal and the resume are unpriced, as a scheduled `go-offline` and
+`come-online` are: on a loopback relay they end when the replay does. Priced
+at their bounds instead — the backlog wait (5 s), the entry pass (13 s) and the
+met check (the 9 s subscribe ladder, spent only by a read that missed), before
+the settle a pause waits out — a read would cost at least 27 s, the nightly's
+two at least 54 s against its 9 s of slack: a nightly budget of about 6 300 s
+rather than 6 240, which this change does not take.
+
 A COMMIT during a random fault is not scheduled. Its outcome is a function of
 the fault class — rolled back on a proven refusal, pending and re-sent on the
 driver's 30-second pacing under a swallowed `OK`, the circle's sends deferred
@@ -1485,7 +1528,7 @@ Three numbers that are easy to conflate, and are not the same thing:
 
 | Number | What it is |
 |---|---|
-| **1320 s** (`pr`) | the RUN budget: the work the profile TOML declares — the ARMS *and* the background nemesis phase the driver walks before them. `tests/budget.rs` proves Σ(derived deadline of every declared arm) + Σ(one graded round per scheduled probe, one connect and acknowledgement window per location sent into a fault, plus the teardown round) + margin fits it |
+| **1320 s** (`pr`) | the RUN budget: the work the profile TOML declares — the ARMS *and* the background nemesis phase the driver walks before them. `tests/budget.rs` proves Σ(derived deadline of every declared arm) + Σ(one graded round per scheduled probe, one connect and acknowledgement window per location sent into a fault, plus the teardown round; a read into a `REQ` fault is graded inside its slot's round and adds no term) + margin fits it |
 | **23m** | the inner DEADLINE, the budget plus twice the margin so a hung run is killed with time left to finalise. `run-with-deadline.sh` prints which bound fired and its number, where a bare `timeout` would leave an anonymous 124 |
 | **25 / 65 min** | the drive step's cap and the job's |
 

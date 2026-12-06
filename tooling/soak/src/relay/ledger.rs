@@ -353,8 +353,13 @@ struct Inner {
     /// injection can be delivered the way a relay delivers: onto every
     /// subscription whose filter matches it.
     filters: HashMap<SubscriptionId, Vec<Filter>>,
-    /// `CLOSED` messages written towards the client, in order.
-    closed: Vec<String>,
+    /// `CLOSED` messages written towards the client, in order, each with the
+    /// endpoint it went to.
+    closed: Vec<(Option<DeviceTag>, String)>,
+    /// The pages `reverse_pages` released backwards, each with the endpoint it
+    /// went to, as the ids it released. Only pages of two or more: a page of
+    /// one is its own reverse.
+    reversed: Vec<(Option<DeviceTag>, Vec<EventId>)>,
     /// `NOTICE` texts written towards the client, in order.
     notices: Vec<String>,
     /// `EOSE` frames written towards the client.
@@ -486,6 +491,20 @@ impl Ledger {
         })
     }
 
+    /// How many `EVENT` frames naming `event_id` were written towards
+    /// `device`'s OWN endpoint: two is the duplicate a read met, on the socket
+    /// that read it.
+    #[must_use]
+    pub fn deliveries_to(&self, device: DeviceTag, event_id: &EventId) -> usize {
+        self.with(|inner| {
+            inner
+                .delivered
+                .get(event_id)
+                .and_then(|endpoints| endpoints.get(&Some(device)).copied())
+                .unwrap_or_default()
+        })
+    }
+
     /// Whether `device`'s OWN endpoint withheld an `EVENT` frame naming
     /// `event_id` under a dropped class: the relay sent it towards that
     /// device, and the partition kept it from the socket.
@@ -549,7 +568,38 @@ impl Ledger {
     /// harness spells it differently from a relay.
     #[must_use]
     pub fn closed_messages(&self) -> Vec<String> {
-        self.with(|inner| inner.closed.clone())
+        self.with(|inner| {
+            inner
+                .closed
+                .iter()
+                .map(|(_, message)| message.clone())
+                .collect()
+        })
+    }
+
+    /// The `CLOSED` messages `device`'s OWN endpoint was sent, in order.
+    #[must_use]
+    pub fn closed_to(&self, device: DeviceTag) -> Vec<String> {
+        self.with(|inner| {
+            inner
+                .closed
+                .iter()
+                .filter(|(to, _)| *to == Some(device))
+                .map(|(_, message)| message.clone())
+                .collect()
+        })
+    }
+
+    /// Whether one page released backwards towards `device`'s OWN endpoint
+    /// held every one of `ids`.
+    #[must_use]
+    pub fn reversed_to(&self, device: DeviceTag, ids: &[EventId]) -> bool {
+        self.with(|inner| {
+            inner
+                .reversed
+                .iter()
+                .any(|(to, page)| *to == Some(device) && ids.iter().all(|id| page.contains(id)))
+        })
     }
 
     /// The `NOTICE` texts the client was sent, in order.
@@ -777,8 +827,14 @@ impl Ledger {
         });
     }
 
-    pub(crate) fn note_closed(&self, message: String) {
-        self.with(|inner| inner.closed.push(message));
+    pub(crate) fn note_closed(&self, device: Option<DeviceTag>, message: String) {
+        self.with(|inner| inner.closed.push((device, message)));
+    }
+
+    pub(crate) fn note_reversed(&self, device: Option<DeviceTag>, page: Vec<EventId>) {
+        if page.len() >= 2 {
+            self.with(|inner| inner.reversed.push((device, page)));
+        }
     }
 
     pub(crate) fn note_notice(&self, text: String) {
@@ -842,6 +898,7 @@ impl fmt::Debug for Ledger {
                 .field("injected", &sim_magnitude(inner.injected.len()))
                 .field("reqs", &sim_magnitude(inner.reqs.len()))
                 .field("closed", &sim_magnitude(inner.closed.len()))
+                .field("reversed", &sim_magnitude(inner.reversed.len()))
                 .field("notices", &sim_magnitude(inner.notices.len()))
                 .field("eose", &sim_magnitude(inner.eose))
                 .field("faults", &sim_magnitude(inner.faults.len()))
@@ -1035,8 +1092,11 @@ mod tests {
     #[test]
     fn messages_and_notices_are_kept_verbatim_and_in_order() {
         let ledger = Ledger::new();
-        ledger.note_closed("rate-limited: too many REQs".to_string());
-        ledger.note_closed("auth-required: you must auth".to_string());
+        ledger.note_closed(
+            Some(DeviceTag::new(1)),
+            "rate-limited: too many REQs".to_string(),
+        );
+        ledger.note_closed(None, "auth-required: you must auth".to_string());
         ledger.note_notice("held for the harness".to_string());
         ledger.note_eose();
         assert_eq!(
@@ -1046,8 +1106,37 @@ mod tests {
                 "auth-required: you must auth".to_string()
             ]
         );
+        assert_eq!(
+            ledger.closed_to(DeviceTag::new(1)),
+            vec!["rate-limited: too many REQs".to_string()],
+            "a device's endpoint is sent its own refusals and no other's"
+        );
+        assert!(ledger.closed_to(DeviceTag::new(2)).is_empty());
         assert_eq!(ledger.notices(), vec!["held for the harness".to_string()]);
         assert_eq!(ledger.eose(), 1);
+    }
+
+    #[test]
+    fn a_read_is_met_on_the_endpoint_that_made_it_and_no_other() {
+        let ledger = Ledger::new();
+        let (reader, other) = (DeviceTag::new(1), DeviceTag::new(2));
+        let seeded = [an_event_id(1), an_event_id(2)];
+        for _ in 0..2 {
+            ledger.note_delivered(Some(reader), seeded[0]);
+        }
+        ledger.note_delivered(Some(other), seeded[0]);
+        assert_eq!(ledger.deliveries_to(reader, &seeded[0]), 2);
+        assert_eq!(ledger.deliveries_to(other, &seeded[0]), 1);
+        assert_eq!(ledger.deliveries_to(reader, &seeded[1]), 0);
+
+        ledger.note_reversed(Some(other), vec![seeded[1], seeded[0]]);
+        ledger.note_reversed(Some(reader), vec![seeded[0]]);
+        assert!(
+            !ledger.reversed_to(reader, &seeded),
+            "a page of one is its own reverse, and another endpoint's page is not this one's"
+        );
+        ledger.note_reversed(Some(reader), vec![an_event_id(3), seeded[1], seeded[0]]);
+        assert!(ledger.reversed_to(reader, &seeded));
     }
 
     #[test]
@@ -1098,7 +1187,8 @@ mod tests {
         ledger.note_delivered(Some(DeviceTag::new(0)), an_event_id(1));
         ledger.note_published(an_event_id(1));
         ledger.note_req(SubscriptionId::new("needle-subscription"), Vec::new());
-        ledger.note_closed("rate-limited: needle-text".to_string());
+        ledger.note_closed(None, "rate-limited: needle-text".to_string());
+        ledger.note_reversed(None, vec![an_event_id(1), an_event_id(5)]);
         ledger.note_notice("npub1needleneedle".to_string());
         // The two fields nothing else in this file plants into: a refusal's
         // message is relay-authored prose, and an injected id is the only event

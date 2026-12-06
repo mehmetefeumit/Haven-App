@@ -481,6 +481,16 @@ pub enum Op {
         /// For which of the world's circles.
         circle: CircleTag,
     },
+    /// Make `device` read `circle`'s history from the relay faulted on the same
+    /// tick while the fault stands: it pauses, a peer's fixes are stored on that
+    /// relay alone, and it resumes. The world surfaces the request, as it does a
+    /// send's, and the driver makes it before the next tick can heal anything.
+    Read {
+        /// Who reads.
+        device: DeviceTag,
+        /// Which of the world's circles.
+        circle: CircleTag,
+    },
 }
 
 impl Op {
@@ -492,6 +502,7 @@ impl Op {
             Self::Device { op, .. } => op.label(),
             Self::Probe => "probe",
             Self::Send { .. } => "send",
+            Self::Read { .. } => "read",
         }
     }
 
@@ -510,6 +521,11 @@ impl Op {
             Self::Probe => buf.push(2),
             Self::Send { device, circle } => {
                 buf.push(4);
+                buf.extend_from_slice(&device.ordinal().to_be_bytes());
+                buf.extend_from_slice(&circle.ordinal().to_be_bytes());
+            }
+            Self::Read { device, circle } => {
+                buf.push(5);
                 buf.extend_from_slice(&device.ordinal().to_be_bytes());
                 buf.extend_from_slice(&circle.ordinal().to_be_bytes());
             }
@@ -708,6 +724,23 @@ mod tests {
         assert_ne!(
             Schedule::new(swapped).digest(),
             Schedule::new(ops()).digest()
+        );
+    }
+
+    #[test]
+    fn a_read_and_a_send_by_the_same_device_for_the_same_circle_digest_differently() {
+        let (device, circle) = (DeviceTag::new(1), CircleTag::new(0));
+        let at = |op| {
+            *Schedule::new(vec![ScheduledOp {
+                tick: 1,
+                op,
+                heal_at: None,
+            }])
+            .digest()
+        };
+        assert_ne!(
+            at(Op::Read { device, circle }),
+            at(Op::Send { device, circle })
         );
     }
 
