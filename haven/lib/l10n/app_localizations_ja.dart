@@ -1476,7 +1476,7 @@ class AppLocalizationsJa extends AppLocalizations {
 
   @override
   String get leaveRemovedCircleDialogBody =>
-      'You’re no longer in this circle, so nothing is shared with it. Leaving removes it from this phone.';
+      'このサークルのメンバーではなくなったため、このサークルとは何も共有されていません。退出すると、この端末からサークルが削除されます。';
 
   @override
   String get leaveCircleDialogAdminNote =>
@@ -1686,11 +1686,11 @@ class AppLocalizationsJa extends AppLocalizations {
   String get identitySetUpCta => '識別情報を設定';
 
   @override
-  String get identityUnreadableTitle => 'Identity Not Available Yet';
+  String get identityUnreadableTitle => '識別情報はまだ利用できません';
 
   @override
   String get identityUnreadableMessage =>
-      'Haven can’t read your identity on this phone right now. That doesn’t mean it is gone: Haven keeps trying and shows it here as soon as it can be read.';
+      'Haven は現在、この端末であなたの識別情報を読み取れません。これは識別情報が失われたという意味ではありません。Haven は読み取りを試み続け、読み取れるようになり次第、ここに表示します。';
 
   @override
   String get identityPublicKeyQrTitle => '公開鍵のQRコード';
@@ -2105,11 +2105,11 @@ class AppLocalizationsJa extends AppLocalizations {
       '管理者がこのサークルを終了したため、今後は何も共有されません。この端末から削除するには、サークルを退出してください。';
 
   @override
-  String get sharingHealthTitleRemoved => 'You’re no longer in this circle';
+  String get sharingHealthTitleRemoved => 'このサークルのメンバーではなくなりました';
 
   @override
   String get sharingHealthBodyRemoved =>
-      'Nothing is shared with this circle any more. If you’re invited again, accepting the invitation brings it back. Leave it to remove it from this phone.';
+      'このサークルとは、もう何も共有されていません。再び招待された場合は、その招待を承認するとサークルが元に戻ります。この端末から削除するには、サークルを退出してください。';
 
   @override
   String get sharingHealthQuarantineRetryHint => 'このサークルの読み込みを再試行します';

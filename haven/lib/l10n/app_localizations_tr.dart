@@ -1534,7 +1534,7 @@ class AppLocalizationsTr extends AppLocalizations {
 
   @override
   String get leaveRemovedCircleDialogBody =>
-      'You’re no longer in this circle, so nothing is shared with it. Leaving removes it from this phone.';
+      'Artık bu çevrede değilsiniz, bu yüzden onunla hiçbir şey paylaşılmıyor. Çevreden ayrılmak onu bu telefondan kaldırır.';
 
   @override
   String get leaveCircleDialogAdminNote =>
@@ -1754,11 +1754,11 @@ class AppLocalizationsTr extends AppLocalizations {
   String get identitySetUpCta => 'Kimlik Oluştur';
 
   @override
-  String get identityUnreadableTitle => 'Identity Not Available Yet';
+  String get identityUnreadableTitle => 'Kimlik Henüz Kullanılamıyor';
 
   @override
   String get identityUnreadableMessage =>
-      'Haven can’t read your identity on this phone right now. That doesn’t mean it is gone: Haven keeps trying and shows it here as soon as it can be read.';
+      'Haven şu anda bu telefonda kimliğinizi okuyamıyor. Bu, kimliğinizin kaybolduğu anlamına gelmez: Haven denemeye devam eder ve kimliğiniz okunabildiği anda onu burada gösterir.';
 
   @override
   String get identityPublicKeyQrTitle => 'Açık Anahtar QR\'ı';
@@ -2194,11 +2194,11 @@ class AppLocalizationsTr extends AppLocalizations {
       'Bir yönetici bu çevreyi sona erdirdi, bu yüzden artık onunla hiçbir şey paylaşılmıyor. Bu telefondan kaldırmak için çevreden ayrılın.';
 
   @override
-  String get sharingHealthTitleRemoved => 'You’re no longer in this circle';
+  String get sharingHealthTitleRemoved => 'Artık bu çevrede değilsiniz';
 
   @override
   String get sharingHealthBodyRemoved =>
-      'Nothing is shared with this circle any more. If you’re invited again, accepting the invitation brings it back. Leave it to remove it from this phone.';
+      'Artık bu çevreyle hiçbir şey paylaşılmıyor. Yeniden davet edilirseniz, daveti kabul ettiğinizde çevre geri gelir. Bu telefondan kaldırmak için çevreden ayrılın.';
 
   @override
   String get sharingHealthQuarantineRetryHint =>

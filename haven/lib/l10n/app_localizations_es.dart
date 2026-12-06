@@ -1572,7 +1572,7 @@ class AppLocalizationsEs extends AppLocalizations {
 
   @override
   String get leaveRemovedCircleDialogBody =>
-      'You’re no longer in this circle, so nothing is shared with it. Leaving removes it from this phone.';
+      'Ya no estás en este círculo, así que no se comparte nada con él. Salir del círculo lo quita de este teléfono.';
 
   @override
   String get leaveCircleDialogAdminNote =>
@@ -1801,11 +1801,11 @@ class AppLocalizationsEs extends AppLocalizations {
   String get identitySetUpCta => 'Configurar identidad';
 
   @override
-  String get identityUnreadableTitle => 'Identity Not Available Yet';
+  String get identityUnreadableTitle => 'Identidad aún no disponible';
 
   @override
   String get identityUnreadableMessage =>
-      'Haven can’t read your identity on this phone right now. That doesn’t mean it is gone: Haven keeps trying and shows it here as soon as it can be read.';
+      'Haven no puede leer tu identidad en este teléfono ahora mismo. Eso no significa que haya desaparecido: Haven lo sigue intentando y la mostrará aquí en cuanto se pueda leer.';
 
   @override
   String get identityPublicKeyQrTitle => 'QR de la clave pública';
@@ -2252,11 +2252,11 @@ class AppLocalizationsEs extends AppLocalizations {
       'Una persona con el rol de Administrador puso fin a este círculo, así que ya no se comparte nada con él. Sal del círculo para quitarlo de este teléfono.';
 
   @override
-  String get sharingHealthTitleRemoved => 'You’re no longer in this circle';
+  String get sharingHealthTitleRemoved => 'Ya no estás en este círculo';
 
   @override
   String get sharingHealthBodyRemoved =>
-      'Nothing is shared with this circle any more. If you’re invited again, accepting the invitation brings it back. Leave it to remove it from this phone.';
+      'Ya no se comparte nada con este círculo. Si te invitan de nuevo, al aceptar la invitación recuperarás el círculo. Sal del círculo para quitarlo de este teléfono.';
 
   @override
   String get sharingHealthQuarantineRetryHint =>

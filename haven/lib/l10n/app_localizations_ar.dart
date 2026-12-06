@@ -1599,7 +1599,7 @@ class AppLocalizationsAr extends AppLocalizations {
 
   @override
   String get leaveRemovedCircleDialogBody =>
-      'You’re no longer in this circle, so nothing is shared with it. Leaving removes it from this phone.';
+      'انتهت عضويتك في هذه الدائرة، فلم يعد يُشارَك معها أي شيء. ومغادرة الدائرة تزيلها من هذا الهاتف.';
 
   @override
   String get leaveCircleDialogAdminNote =>
@@ -1838,11 +1838,11 @@ class AppLocalizationsAr extends AppLocalizations {
   String get identitySetUpCta => 'إعداد الهوية';
 
   @override
-  String get identityUnreadableTitle => 'Identity Not Available Yet';
+  String get identityUnreadableTitle => 'الهوية غير متاحة بعد';
 
   @override
   String get identityUnreadableMessage =>
-      'Haven can’t read your identity on this phone right now. That doesn’t mean it is gone: Haven keeps trying and shows it here as soon as it can be read.';
+      'لا يستطيع Haven قراءة هويتك على هذا الهاتف الآن. ولا يعني ذلك أنها ضاعت: يواصل Haven المحاولة، ويعرضها هنا بمجرّد أن تصبح قراءتها ممكنة.';
 
   @override
   String get identityPublicKeyQrTitle => 'رمز QR للمفتاح العام';
@@ -2282,11 +2282,11 @@ class AppLocalizationsAr extends AppLocalizations {
       'أنهى مشرفٌ هذه الدائرة، فلم يعد يُشارَك معها أي شيء. ولإزالتها من هذا الهاتف، يمكن مغادرتها.';
 
   @override
-  String get sharingHealthTitleRemoved => 'You’re no longer in this circle';
+  String get sharingHealthTitleRemoved => 'انتهت عضويتك في هذه الدائرة';
 
   @override
   String get sharingHealthBodyRemoved =>
-      'Nothing is shared with this circle any more. If you’re invited again, accepting the invitation brings it back. Leave it to remove it from this phone.';
+      'لم يعد يُشارَك أي شيء مع هذه الدائرة. وإن دُعيت إليها من جديد، فقبول الدعوة يعيدها. ولإزالتها من هذا الهاتف، يمكن مغادرتها.';
 
   @override
   String get sharingHealthQuarantineRetryHint =>

@@ -1562,7 +1562,7 @@ class AppLocalizationsPt extends AppLocalizations {
 
   @override
   String get leaveRemovedCircleDialogBody =>
-      'You’re no longer in this circle, so nothing is shared with it. Leaving removes it from this phone.';
+      'Você não está mais neste círculo, então nada é compartilhado com ele. Sair do círculo o remove deste telefone.';
 
   @override
   String get leaveCircleDialogAdminNote =>
@@ -1792,11 +1792,11 @@ class AppLocalizationsPt extends AppLocalizations {
   String get identitySetUpCta => 'Configurar identidade';
 
   @override
-  String get identityUnreadableTitle => 'Identity Not Available Yet';
+  String get identityUnreadableTitle => 'Identidade ainda indisponível';
 
   @override
   String get identityUnreadableMessage =>
-      'Haven can’t read your identity on this phone right now. That doesn’t mean it is gone: Haven keeps trying and shows it here as soon as it can be read.';
+      'O Haven não consegue ler sua identidade neste telefone agora. Isso não significa que ela tenha desaparecido: o Haven continua tentando e vai mostrá-la aqui assim que conseguir lê-la.';
 
   @override
   String get identityPublicKeyQrTitle => 'QR da chave pública';
@@ -2241,11 +2241,11 @@ class AppLocalizationsPt extends AppLocalizations {
       'Uma pessoa admin encerrou este círculo, então nada mais é compartilhado com ele. Saia do círculo para removê-lo deste telefone.';
 
   @override
-  String get sharingHealthTitleRemoved => 'You’re no longer in this circle';
+  String get sharingHealthTitleRemoved => 'Você não está mais neste círculo';
 
   @override
   String get sharingHealthBodyRemoved =>
-      'Nothing is shared with this circle any more. If you’re invited again, accepting the invitation brings it back. Leave it to remove it from this phone.';
+      'Nada mais é compartilhado com este círculo. Se você receber um novo convite, aceitá-lo traz o círculo de volta. Saia do círculo para removê-lo deste telefone.';
 
   @override
   String get sharingHealthQuarantineRetryHint =>

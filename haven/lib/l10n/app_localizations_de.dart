@@ -1549,7 +1549,7 @@ class AppLocalizationsDe extends AppLocalizations {
 
   @override
   String get leaveRemovedCircleDialogBody =>
-      'You’re no longer in this circle, so nothing is shared with it. Leaving removes it from this phone.';
+      'Du bist nicht mehr in diesem Kreis, daher wird nichts mit ihm geteilt. Durch das Verlassen wird er von diesem Telefon entfernt.';
 
   @override
   String get leaveCircleDialogAdminNote =>
@@ -1771,11 +1771,11 @@ class AppLocalizationsDe extends AppLocalizations {
   String get identitySetUpCta => 'Identität einrichten';
 
   @override
-  String get identityUnreadableTitle => 'Identity Not Available Yet';
+  String get identityUnreadableTitle => 'Identität noch nicht verfügbar';
 
   @override
   String get identityUnreadableMessage =>
-      'Haven can’t read your identity on this phone right now. That doesn’t mean it is gone: Haven keeps trying and shows it here as soon as it can be read.';
+      'Haven kann deine Identität auf diesem Telefon gerade nicht lesen. Das heißt nicht, dass sie weg ist: Haven versucht es weiter und zeigt sie hier an, sobald sie gelesen werden kann.';
 
   @override
   String get identityPublicKeyQrTitle => 'QR-Code des öffentlichen Schlüssels';
@@ -2223,11 +2223,11 @@ class AppLocalizationsDe extends AppLocalizations {
       'Ein Admin hat diesen Kreis beendet, daher wird mit ihm nichts mehr geteilt. Verlasse ihn, um ihn von diesem Telefon zu entfernen.';
 
   @override
-  String get sharingHealthTitleRemoved => 'You’re no longer in this circle';
+  String get sharingHealthTitleRemoved => 'Du bist nicht mehr in diesem Kreis';
 
   @override
   String get sharingHealthBodyRemoved =>
-      'Nothing is shared with this circle any more. If you’re invited again, accepting the invitation brings it back. Leave it to remove it from this phone.';
+      'Mit diesem Kreis wird nichts mehr geteilt. Falls du erneut eingeladen wirst, ist er wieder da, sobald du die Einladung annimmst. Verlasse ihn, um ihn von diesem Telefon zu entfernen.';
 
   @override
   String get sharingHealthQuarantineRetryHint =>

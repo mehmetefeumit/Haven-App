@@ -1533,7 +1533,7 @@ class AppLocalizationsHi extends AppLocalizations {
 
   @override
   String get leaveRemovedCircleDialogBody =>
-      'You’re no longer in this circle, so nothing is shared with it. Leaving removes it from this phone.';
+      'आप अब इस सर्कल में नहीं हैं, इसलिए इसके साथ कुछ भी साझा नहीं किया जाता। सर्कल छोड़ने पर यह इस फ़ोन से हट जाता है।';
 
   @override
   String get leaveCircleDialogAdminNote =>
@@ -1752,11 +1752,11 @@ class AppLocalizationsHi extends AppLocalizations {
   String get identitySetUpCta => 'पहचान सेटअप करें';
 
   @override
-  String get identityUnreadableTitle => 'Identity Not Available Yet';
+  String get identityUnreadableTitle => 'पहचान अभी तक उपलब्ध नहीं है';
 
   @override
   String get identityUnreadableMessage =>
-      'Haven can’t read your identity on this phone right now. That doesn’t mean it is gone: Haven keeps trying and shows it here as soon as it can be read.';
+      'Haven अभी इस फ़ोन पर आपकी पहचान नहीं पढ़ पा रहा है। इसका मतलब यह नहीं है कि वह चली गई है: Haven कोशिश करता रहता है और जैसे ही पहचान पढ़ी जा सकेगी, उसे यहाँ दिखा देगा।';
 
   @override
   String get identityPublicKeyQrTitle => 'सार्वजनिक कुंजी QR';
@@ -2193,11 +2193,11 @@ class AppLocalizationsHi extends AppLocalizations {
       'एक एडमिन ने यह सर्कल समाप्त कर दिया है, इसलिए इसके साथ अब कुछ भी साझा नहीं किया जाता। इसे इस फ़ोन से हटाने के लिए सर्कल छोड़ें।';
 
   @override
-  String get sharingHealthTitleRemoved => 'You’re no longer in this circle';
+  String get sharingHealthTitleRemoved => 'आप अब इस सर्कल में नहीं हैं';
 
   @override
   String get sharingHealthBodyRemoved =>
-      'Nothing is shared with this circle any more. If you’re invited again, accepting the invitation brings it back. Leave it to remove it from this phone.';
+      'इस सर्कल के साथ अब कुछ भी साझा नहीं किया जाता। अगर आपको फिर से आमंत्रित किया जाए, तो निमंत्रण स्वीकार करने पर यह सर्कल वापस आ जाएगा। इसे इस फ़ोन से हटाने के लिए सर्कल छोड़ें।';
 
   @override
   String get sharingHealthQuarantineRetryHint =>

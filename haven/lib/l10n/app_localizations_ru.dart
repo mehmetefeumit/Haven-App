@@ -1572,7 +1572,7 @@ class AppLocalizationsRu extends AppLocalizations {
 
   @override
   String get leaveRemovedCircleDialogBody =>
-      'You’re no longer in this circle, so nothing is shared with it. Leaving removes it from this phone.';
+      'Вы больше не состоите в этом круге, поэтому обмена с ним нет. Покинув круг, вы удалите его с этого телефона.';
 
   @override
   String get leaveCircleDialogAdminNote =>
@@ -1798,11 +1798,11 @@ class AppLocalizationsRu extends AppLocalizations {
   String get identitySetUpCta => 'Настроить личность';
 
   @override
-  String get identityUnreadableTitle => 'Identity Not Available Yet';
+  String get identityUnreadableTitle => 'Личность пока недоступна';
 
   @override
   String get identityUnreadableMessage =>
-      'Haven can’t read your identity on this phone right now. That doesn’t mean it is gone: Haven keeps trying and shows it here as soon as it can be read.';
+      'Haven сейчас не может прочитать вашу личность на этом телефоне. Это не значит, что она исчезла: Haven продолжает попытки и покажет её здесь, как только её удастся прочитать.';
 
   @override
   String get identityPublicKeyQrTitle => 'QR публичного ключа';
@@ -2249,11 +2249,11 @@ class AppLocalizationsRu extends AppLocalizations {
       'Круг закрыт одним из админов, поэтому в нём больше ничего не передаётся. Покиньте его, чтобы удалить с этого телефона.';
 
   @override
-  String get sharingHealthTitleRemoved => 'You’re no longer in this circle';
+  String get sharingHealthTitleRemoved => 'Вы больше не состоите в этом круге';
 
   @override
   String get sharingHealthBodyRemoved =>
-      'Nothing is shared with this circle any more. If you’re invited again, accepting the invitation brings it back. Leave it to remove it from this phone.';
+      'Обмена с этим кругом больше нет. Если вас пригласят снова, круг вернётся, когда вы примете приглашение. Покиньте его, чтобы удалить с этого телефона.';
 
   @override
   String get sharingHealthQuarantineRetryHint =>
