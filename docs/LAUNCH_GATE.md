@@ -803,8 +803,10 @@ runs on a world the current code builds, with the current tree's peer, so
 neither side rots between releases. It runs in `rust-check.yml`'s
 `haven-core-suite` job after the suite — a job the release gate requires
 (`check_ci_verdict.sh`) — appended to the transcript that job scans for
-identifiers; it prints step names, verdicts and fixed failure text only,
-and every key, id and fix stays in files and pipes. `check_release_launch_gated.sh` G13 holds the steps,
+identifiers; it prints step names and verdicts, and a failure prints the
+exchange's own fixed text or a world helper's panic, which renders Haven's
+redacted errors or a keyring, decoding or I/O error that names no key, id or
+fix; every key, id and fix stays in files and pipes. `check_release_launch_gated.sh` G13 holds the steps,
 since a step that stopped running it would leave no other trace. A failure
 names its step and what the release did with the event: the fix belongs in
 the current code, or in a change that reads both ways, never in a fixture or

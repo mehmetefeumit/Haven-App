@@ -69,6 +69,6 @@ bash scripts/ci/mixed_version_exchange.sh peers <directory>
 | File | SHA-256 |
 |---|---|
 | `release_peer.env` | `d1e49d2a758c79a8f2538268f4ee6078d7f9283b952878a84a989e76a4818cfd` |
-| `release_peer.patch` | `f180b14430fe14d42e76f521364e4278e27911173063ac1ab9eb80103badd2e8` |
+| `release_peer.patch` | `51c5d37ca50804ffe49b776450aaf9b0ca32ccdac9617a45d44597999fe450b4` |
 
 Never edit either to make the exchange pass: they are v0.1.19's side of it.

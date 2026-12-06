@@ -27,7 +27,9 @@
 //! `upgrade_from_release_e2e` does, and only once it passes `Event::verify()`
 //! on the side that takes it in, as the app's relay boundary admits it. Run by
 //! `scripts/ci/mixed_version_exchange.sh`; the exit code is the verdict. It
-//! prints step names and fixed text only, failures included: keys, ids and
+//! prints step names, and its own failures print fixed text; the world helpers
+//! it calls panic with the error's `Debug`: Haven's redacted rendering, or a
+//! keyring, encoding or I/O error that names no key, id or fix. Keys, ids and
 //! fixes stay in the scratch files and pipes (Security Rule 15).
 
 #[path = "../tests/upgrade_world/peer_protocol.rs"]
@@ -86,8 +88,8 @@ impl Release {
                 .output(),
             "the release's peer starts",
         );
-        // Its stderr is the peer's own fixed text and the panic of whatever
-        // it called; it is never handed a payload to print.
+        // Its stderr is the peer's own fixed text or a world helper's panic,
+        // neither of which prints a payload.
         assert!(
             out.status.success(),
             "({step}) the release's code failed on it: its peer exited {}; its stderr follows\n{}",

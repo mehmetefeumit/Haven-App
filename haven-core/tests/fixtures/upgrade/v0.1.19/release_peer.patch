@@ -1,6 +1,6 @@
 --- /dev/null
 +++ b/haven-core/examples/release_peer.rs
-@@ -0,0 +1,179 @@
+@@ -0,0 +1,181 @@
 +//! The founder of an upgrade fixture's circle, run by a release's own code:
 +//! that release's side of `examples/mixed_version_exchange.rs`
 +//! (`docs/LAUNCH_GATE.md`, "Upgrade from the previous release's state").
@@ -15,8 +15,10 @@
 +//! thing asked and prints its result on stdout as `peer_protocol` JSON, and
 +//! nothing else. Each fixture's peer is built from its release's tag
 +//! (`release_peer.env`), so this compiles against that tag's API: keep it to
-+//! the entry points the fixture generator already uses. Every failure prints
-+//! fixed text only (Security Rule 15).
++//! the entry points the fixture generator already uses. Its own failures
++//! print fixed text; the world helpers it calls, the tag's, panic with the
++//! error's `Debug`: Haven's redacted rendering, or a keyring, decoding or I/O
++//! error that names no key, id or fix (Security Rule 15).
 +
 +#[path = "../tests/upgrade_world/peer_protocol.rs"]
 +mod peer_protocol;
