@@ -51,6 +51,17 @@ xtables-lock6 */ip6tables-w:5#* excluded nothing else holds the xtables lock whi
 probe-wait main#1/do_install#1/await_log#*/sleep:1#1 charge PROBE_TIMEOUT + 1
 probe-send main#1/do_install#1/send_probe#*/nc-w:1#1 charge 1
 
+unit tooling/e2e/ci/app-egress-gate.sh
+# Every guest call is one bounded adb call. `adb root`, then a wall-clock wait
+# for adbd to come back as root: its last read can start just before the bound
+# and run its whole own bound, as can one more tick. Then three guest batches
+# (probe, install, read and removal), whose GUEST_SECS is what the lane's
+# deadline had left for them: no lane has timed such a batch.
+root-ask main#1/do_arm#1/become_root#1/gadb#1/timeout:ADB_SECS#1 charge ADB_SECS
+root-read main#1/do_arm#1/become_root#1/gadb#2/timeout:ADB_SECS#1 within root each read runs inside the root loop's own window, which charges the last one
+root main#1/do_arm#1/become_root#1/sleep:1#1 charge ROOT_WAIT_SECS + ADB_SECS + 1
+guest main#1/*/gbatch#*/timeout:GUEST_SECS#1 charge GUEST_SECS
+
 lib tooling/e2e/ci/app-install-lib.sh
 barrier */timeout:INSTALL_BARRIER_SECS#1 charge INSTALL_BARRIER_SECS
 
@@ -406,12 +417,16 @@ unbudgeted e2e-profile.yml::e2e_profile_ios the attempt timeout is the only boun
 # ---------------------------------------------------------------------------
 # The iOS launch gate. macOS has no coreutils `timeout`, so the runner bounds
 # each xcodebuild run itself (run_bounded, a wall-clock poll released when the
-# process exits) and a failed leg's crash-report wait the same way.
+# process exits), a failed leg's crash-report wait the same way, and its
+# `sample` and simulator-log read through run_bounded at their own bound.
 # ---------------------------------------------------------------------------
 
 unit tooling/e2e/ci/run-launch-gate-ios.sh
 # The log-privacy gate over the summary already on disk: the wrapper's budget.
 logscan main#1/on_exit#1/finish#1/lib:logscan_gate#1 charge @
+# Before the xcodebuild claims, whose run_test#* also matches these paths.
+diag */run_test#*/*#1/run_bounded#1/sleep:1#1 charge DIAG_SECS + 1
+diag-grace */run_test#*/*#1/run_bounded#1/sleep:1#2 charge DIAG_GRACE_SECS + 1
 test */run_test#*/run_bounded#1/sleep:1#1 charge TEST_SECS + 1
 kill-grace */run_test#*/run_bounded#1/sleep:1#2 charge KILL_GRACE_SECS + 1
 crash-report */run_test#*/sleep:1#1 charge IPS_SETTLE_SECS + 1

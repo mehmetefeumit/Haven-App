@@ -226,24 +226,75 @@ void main() {
       expect(h.said, isNot(contains(l10n.sharingHealthResumedAnnouncement)));
     });
 
-    testWidgets('an ended circle is announced once per process, not on every '
-        'return', (tester) async {
-      final h = _Harness();
-      final l10n = await h.pump(tester);
-      h.health.verdict = SharingHealth.paused(
-        SharingPausedReason.circleDisbanded,
-        _t0,
-        ageProvable: false,
-      );
-      await tester.pumpAndSettle();
-      expect(h.said, [l10n.sharingHealthAttentionAnnouncement]);
+    // States the user may keep on purpose: an ended circle, and one this
+    // device was removed from.
+    for (final reason in const [
+      SharingPausedReason.circleDisbanded,
+      SharingPausedReason.circleRemoved,
+    ]) {
+      testWidgets('$reason is announced once while it stands, not on every '
+          'return', (tester) async {
+        final h = _Harness();
+        final l10n = await h.pump(tester);
+        h.health.verdict = SharingHealth.paused(
+          reason,
+          _t0,
+          ageProvable: false,
+        );
+        await tester.pumpAndSettle();
+        expect(h.said, [l10n.sharingHealthAttentionAnnouncement]);
 
-      h.foreground.value = false;
-      await tester.pump();
-      h.foreground.value = true;
-      await tester.pump();
-      expect(h.said, hasLength(1));
-    });
+        h.foreground.value = false;
+        await tester.pump();
+        h.foreground.value = true;
+        await tester.pump();
+        expect(h.said, hasLength(1));
+      });
+
+      testWidgets('$reason that ends and comes back is announced again; '
+          'another circle selected between ends nothing', (tester) async {
+        final h = _Harness();
+        final l10n = await h.pump(tester);
+        final home = sharingCircleKey(_home);
+        SharingHealth kept() =>
+            SharingHealth.paused(reason, _t0, ageProvable: false).about(home);
+        int told() => h.said
+            .where((s) => s == l10n.sharingHealthAttentionAnnouncement)
+            .length;
+
+        h.health.verdict = kept();
+        await tester.pumpAndSettle();
+        expect(told(), 1);
+
+        h.container.read(h.selected.notifier).state = _work;
+        await tester.pump();
+        h.health.verdict = SharingHealth.healthy.about(
+          sharingCircleKey(_work),
+        );
+        await tester.pumpAndSettle();
+        h.container.read(h.selected.notifier).state = _home;
+        await tester.pump();
+        h.health.verdict = kept();
+        await tester.pumpAndSettle();
+        expect(
+          told(),
+          1,
+          reason: 'the same standing state, read again after a visit to '
+              'another circle, was already said',
+        );
+
+        h.health.verdict = SharingHealth.healthy.about(home);
+        await tester.pumpAndSettle();
+        h.health.verdict = kept();
+        await tester.pumpAndSettle();
+        expect(
+          told(),
+          2,
+          reason: 'it ended for this circle and stands again: a user '
+              'invited back and removed again must hear it again',
+        );
+      });
+    }
   });
 
   group('a verdict about another circle', () {

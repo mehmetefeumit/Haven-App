@@ -10,23 +10,31 @@
 ///
 /// It also holds the page-level proof that the Identity page claims only
 /// what the device holds: it renders and announces the same in every publish
-/// state (clean, waiting, due, unreadable, mid-sync).
+/// state (clean, waiting, due, unreadable, mid-sync), and that secure storage
+/// which cannot be read is never shown as an identity that is gone.
 library;
 
 import 'dart:async';
-import 'dart:typed_data';
+import 'dart:convert';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/semantics.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:haven/l10n/app_localizations.dart';
 import 'package:haven/src/constants/profile_refresh_tiers.dart';
 import 'package:haven/src/pages/identity_page.dart';
+import 'package:haven/src/providers/identity_provider.dart';
 import 'package:haven/src/providers/profile_sync_provider.dart';
 import 'package:haven/src/providers/service_providers.dart';
+import 'package:haven/src/rust/api.dart'
+    show NostrIdentityManager, PublicIdentity;
 import 'package:haven/src/services/circle_service.dart';
+import 'package:haven/src/services/identity_secure_storage.dart';
 import 'package:haven/src/services/identity_service.dart';
+import 'package:haven/src/services/nostr_identity_service.dart';
 import 'package:haven/src/services/profile_service.dart';
 import 'package:haven/src/widgets/identity/display_name_card.dart';
 import 'package:haven/src/widgets/identity/identity_photo_header.dart';
@@ -36,6 +44,7 @@ import 'package:lucide_icons_flutter/lucide_icons.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../helpers/accessibility_announcements.dart';
+import '../helpers/english_arb.dart';
 import '../helpers/no_readiness_row.dart';
 import '../mocks/mock_circle_service.dart';
 import '../mocks/mock_profile_service.dart';
@@ -451,4 +460,208 @@ void main() {
       },
     );
   });
+
+  // While secure storage cannot say whether a key is stored, the page must not
+  // tell the user their identity is gone, nor offer to make a new one: the key
+  // may be there, and the read is tried again on its own.
+  group('IdentityPage — storage that cannot be read', () {
+    Widget build(_LockableStorage storage) => ProviderScope(
+      overrides: [
+        identityServiceProvider.overrideWithValue(
+          NostrIdentityService(
+            storage: storage,
+            wipeTileCache: () async {},
+            keyringInitializer: () async {},
+            managerFactory: () async => _FakeIdentityManager(),
+          ),
+        ),
+        circleServiceProvider.overrideWithValue(MockCircleService()),
+        profileServiceProvider.overrideWithValue(MockProfileService()),
+      ],
+      child: const MaterialApp(
+        localizationsDelegates: AppLocalizations.localizationsDelegates,
+        supportedLocales: AppLocalizations.supportedLocales,
+        home: IdentityPage(),
+      ),
+    );
+
+    final unreadable = englishArb('identityUnreadableMessage');
+    final gone = englishArb('identityMissingMessage');
+
+    void expectKeyUntouched(_LockableStorage storage) {
+      expect(storage.writes, 0, reason: 'the page wrote the key');
+      expect(storage.deletes, 0, reason: 'the page deleted the key');
+      expect(storage.stored, isNotNull);
+    }
+
+    testWidgets('says the identity cannot be read yet, offers no action, '
+        'and announces nothing', (tester) async {
+      final announcements = captureAccessibilityAnnouncements(tester);
+      final storage = _LockableStorage(stored: _storedSecret);
+      await tester.pumpWidget(build(storage));
+      await tester.pump();
+      await tester.pump();
+
+      expect(find.text(englishArb('identityUnreadableTitle')), findsOneWidget);
+      expect(find.text(unreadable), findsOneWidget);
+      expect(find.text(gone), findsNothing);
+      expect(find.text(englishArb('identitySetUpCta')), findsNothing);
+      expect(
+        find.byWidgetPredicate((w) => w is ButtonStyleButton),
+        findsNothing,
+        reason: 'no action that could create, replace or delete a key',
+      );
+
+      await tester.pump(const Duration(minutes: 5));
+      expect(find.text(unreadable), findsOneWidget, reason: 'still trying');
+      expect(announcements, isEmpty);
+      expectKeyUntouched(storage);
+
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('an empty store still says the identity is gone', (
+      tester,
+    ) async {
+      final storage = _LockableStorage(stored: null, locked: false);
+      await tester.pumpWidget(build(storage));
+      await tester.pump();
+      await tester.pump();
+
+      expect(find.text(gone), findsOneWidget);
+      expect(find.text(englishArb('identitySetUpCta')), findsOneWidget);
+      expect(find.text(unreadable), findsNothing);
+      expect(storage.writes, 0);
+      expect(storage.deletes, 0);
+    });
+
+    testWidgets('shows the identity by itself once storage answers', (
+      tester,
+    ) async {
+      final storage = _LockableStorage(stored: _storedSecret);
+      await tester.pumpWidget(build(storage));
+      await tester.pump();
+      await tester.pump();
+      expect(find.text(unreadable), findsOneWidget);
+
+      storage.locked = false;
+      await tester.pump(kRestoreRetryDelays.first);
+      await tester.pump();
+      await tester.pump();
+
+      expect(find.text(unreadable), findsNothing);
+      expect(find.text(gone), findsNothing);
+      expect(find.byType(DisplayNameCard), findsOneWidget);
+      expectKeyUntouched(storage);
+
+      await tester.pumpWidget(const SizedBox());
+    });
+  });
+}
+
+final String _storedSecret = base64Encode(List.filled(32, 7));
+
+/// Secure storage holding [stored], whose identity reads fail the way a
+/// Keychain before the first unlock does while [locked].
+class _LockableStorage extends FlutterSecureStorage {
+  _LockableStorage({required this.stored, this.locked = true});
+
+  String? stored;
+  bool locked;
+  int writes = 0;
+  int deletes = 0;
+
+  @override
+  Future<String?> read({
+    required String key,
+    AppleOptions? iOptions,
+    AndroidOptions? aOptions,
+    LinuxOptions? lOptions,
+    WebOptions? webOptions,
+    AppleOptions? mOptions,
+    WindowsOptions? wOptions,
+  }) async {
+    if (key != identityStorageKey) return null;
+    if (locked) {
+      throw PlatformException(
+        code: 'Unexpected security result code',
+        details: -25308,
+      );
+    }
+    return stored;
+  }
+
+  @override
+  Future<bool> containsKey({
+    required String key,
+    AppleOptions? iOptions,
+    AndroidOptions? aOptions,
+    LinuxOptions? lOptions,
+    WebOptions? webOptions,
+    AppleOptions? mOptions,
+    WindowsOptions? wOptions,
+  }) async {
+    if (locked) {
+      throw PlatformException(
+        code: 'Unexpected security result code',
+        details: -25308,
+      );
+    }
+    return stored != null;
+  }
+
+  @override
+  Future<void> write({
+    required String key,
+    required String? value,
+    AppleOptions? iOptions,
+    AndroidOptions? aOptions,
+    LinuxOptions? lOptions,
+    WebOptions? webOptions,
+    AppleOptions? mOptions,
+    WindowsOptions? wOptions,
+  }) async {
+    writes++;
+    stored = value;
+  }
+
+  @override
+  Future<void> delete({
+    required String key,
+    AppleOptions? iOptions,
+    AndroidOptions? aOptions,
+    LinuxOptions? lOptions,
+    WebOptions? webOptions,
+    AppleOptions? mOptions,
+    WindowsOptions? wOptions,
+  }) async {
+    deletes++;
+    stored = null;
+  }
+}
+
+/// The Rust identity manager as far as loading a stored key goes; anything
+/// else throws through [noSuchMethod].
+class _FakeIdentityManager implements NostrIdentityManager {
+  String? _pubkey;
+
+  @override
+  bool hasIdentity() => _pubkey != null;
+
+  @override
+  PublicIdentity? getIdentity() => _pubkey == null
+      ? null
+      : PublicIdentity(pubkeyHex: _pubkey!, npub: 'npub1fake', createdAt: 0);
+
+  @override
+  String pubkeyHex() => _pubkey ?? (throw StateError('no identity'));
+
+  @override
+  Future<PublicIdentity> loadFromBytes({required List<int> secretBytes}) async {
+    _pubkey = 'ab' * 32;
+    return getIdentity()!;
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }

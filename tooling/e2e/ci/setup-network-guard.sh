@@ -84,21 +84,18 @@
 #            lane stayed green — the one leak that matters.
 #
 # Both follow from the attribution ceiling below: from the host, the app's
-# sockets ARE the emulator's. Enforcing "the app contacts no other host" needs
-# the app's own UID, inside the guest: `adb root` (it works on the lanes'
-# `google_apis` images — run-b8-clock-skew.sh uses it), the app's UID from
-# `pm list packages -U`, then guest `iptables`/`ip6tables` rules with
-# `-m owner --uid-owner <app uid>` that accept `-o lo` and `-d 10.0.2.2` (the
-# host alias every relay and the Blossom server is reached through) and LOG
-# and count everything else. In an E2E build that is all the app should dial:
-# the build passes no STADIA_API_KEY, so the map never requests a tile
-# (`haven/lib/src/pages/map/map_page.dart:767` and
+# sockets ARE the emulator's. "The app contacts no other host" is judged
+# inside the guest, on the app's own UID, by app-egress-gate.sh — on
+# e2e-android only, and as its own step ("App egress verdict"): guest
+# `iptables`/`ip6tables` counting rules keyed on `--uid-owner`, allowing
+# `-o lo` and the lane's ports on 10.0.2.2. In an E2E build that is all the app
+# should dial: the build passes no STADIA_API_KEY, so the map never requests a
+# tile (`haven/lib/src/pages/map/map_page.dart:767` and
 # `services/tile_prefetch_service.dart:106` gate on
 # `TileProviderConfig.apiKeyConfigured`, `constants/tiles.dart:140-144`, false
-# for the placeholder key). That rule set is unbuilt and would itself need
-# measuring before it fails anything. Until then nothing in any lane fails on
-# an egress destination, and `install` refuses a HAVEN_EGRESS_MODE other than
-# `observe`, so a lane cannot believe it enforces.
+# for the placeholder key). THIS guard still fails nothing on an egress
+# destination, on any lane, and `install` refuses a HAVEN_EGRESS_MODE other
+# than `observe`, so a lane cannot believe it enforces here.
 #
 # ## NOT a "move to logging-only": the existing enforcement is KEPT
 #
@@ -151,10 +148,10 @@
 #   2. DESTINATION. Classification in the report is by destination, not by
 #      process, and the report says so on its own face.
 #
-# Separating the AVD's traffic from Haven's would need the emulator running
-# under its own UID (the emulator-runner action gives no such hook) or a
-# guest-side rule set keyed on the app's UID (see NO ENFORCE MODE above for
-# its shape). Not built, and not claimed.
+# Separating the AVD's traffic from Haven's needs the emulator running under
+# its own UID (the emulator-runner action gives no such hook) or a guest-side
+# rule set keyed on the app's UID: app-egress-gate.sh, on e2e-android only
+# (see NO ENFORCE MODE above). This guard's log is never that claim.
 #
 # =============================================================================
 # ANTI-VACUITY — this guard's failure mode is silence, so it proves it can see

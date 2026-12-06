@@ -183,6 +183,12 @@ import 'package:haven/src/providers/onboarding_provider.dart';
 import 'package:haven/src/providers/relay_preferences_provider.dart'
     show inboxRelaysProvider;
 import 'package:haven/src/providers/service_providers.dart';
+import 'package:haven/src/providers/sharing_health_provider.dart'
+    show
+        SharingHealthShown,
+        SharingPausedReason,
+        sharingHealthProvider,
+        sharingHealthShownProvider;
 import 'package:haven/src/rust/api.dart'
     show
         CircleFfi,
@@ -206,6 +212,8 @@ import 'package:haven/src/services/nostr_circle_service.dart' show NostrCircleSe
 import 'package:haven/src/test_keys.dart';
 import 'package:haven/src/utils/log_alias.dart'
     show LogAliasClass, logAliasHandle, magnitudeBucket;
+import 'package:haven/src/widgets/map/sharing_health_banner.dart'
+    show SharingHealthRemedy, resolveSharingHealthCopy;
 import 'package:integration_test/integration_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -1987,10 +1995,12 @@ void main() {
     // haven-core `nostr/mls/manager.rs`), and nothing the circle seals after
     // the removal can be opened by it (`removed_member_cannot_decrypt_post_`
     // `removal_location`, `tests/circle_integration_test.rs`). What the user
-    // is TOLD is not asserted: the product has no removed state to show.
+    // is told is the core's read of the circle (`circle_recovery`, Removed),
+    // as the sharing card in Circle details words it.
     _scenarioTestWidgets(
       'INV-removed — the app, removed from a circle by its admin, sends '
-      'nothing more into it and its map takes nothing new from it',
+      'nothing more into it, its map takes nothing new from it, and it '
+      'says the app is out of the circle',
       (tester, generation) async {
         final bob = await SyntheticUser.bob(invRelay, seedOffset: 22);
         ProviderContainer? container;
@@ -2191,6 +2201,55 @@ void main() {
                 '[INV-removed] after the removal only the admin sent into '
                 'the circle; the app, asked and on its own timers, sent '
                 'nothing.',
+          );
+
+          // The verdict Circle details shows for the selected circle, read
+          // afresh each time from the core.
+          open.read(selectedCircleIdProvider.notifier).state = circle
+              .mlsGroupId
+              .toList();
+          final shown = await _pollUntil<SharingHealthShown>(
+            probe: () async {
+              if (_m11Superseded(generation)) {
+                throw const _M11ScenarioSuperseded();
+              }
+              await tester.pump(const Duration(milliseconds: 200));
+              await open.read(sharingHealthProvider.notifier).refresh();
+              return open.read(sharingHealthShownProvider);
+            },
+            satisfied: (shown) =>
+                shown.isStopped &&
+                shown.health.pausedReason == SharingPausedReason.circleRemoved,
+            describe: '[INV-removed] the app reads the circle as removed',
+            budget: kUiAppearsTimeout,
+          );
+          final l10n = AppLocalizations.of(
+            tester.element(find.byType(MapShell, skipOffstage: false).first),
+          );
+          final copy = resolveSharingHealthCopy(
+            shown.health,
+            l10n,
+            DateTime.now(),
+          );
+          expect(
+            copy?.title,
+            l10n.sharingHealthTitleRemoved,
+            reason: '[INV-removed] the card must say the app is out of it.',
+          );
+          expect(
+            copy?.body,
+            l10n.sharingHealthBodyRemoved,
+            reason: '[INV-removed] the card must say what is left to do.',
+          );
+          expect(
+            copy?.remedy,
+            SharingHealthRemedy.none,
+            reason: '[INV-removed] nothing from here can repair a removal.',
+          );
+          expect(
+            copy?.age,
+            isNull,
+            reason: '[INV-removed] a removal is no fault with an age.',
           );
         } finally {
           await _m11StopEngine(container, generation);
@@ -6712,10 +6771,10 @@ Future<ProviderContainer> _m11PumpAliceLiveEngine(
   // gated on it, so a scenario that runs without one has no receive plane and
   // fails 20s later on an unrelated "peer location never surfaced" timeout
   // that says nothing about the real cause. A transient secure-storage miss
-  // can produce exactly that (observed on the iOS simulator's Keychain); the
-  // production service now retries rather than latching the miss, so pump a
-  // bounded window and let it self-heal — then name the precondition if it
-  // genuinely never resolves.
+  // can produce exactly that (observed on the iOS simulator's Keychain);
+  // MapShell reads storage again until it answers (`expectedIdentityProvider`),
+  // so pump a bounded window and let it self-heal — then name the
+  // precondition if it genuinely never resolves.
   await pumpUntilCondition(
     tester,
     () => container.read(identityProvider).valueOrNull != null,

@@ -711,9 +711,10 @@ NIP-44 padding steps, not per member: 7 333 bytes of JSON for a circle of three
 or four, 8 701 at five or six, 27 813 at 20–28, 38 737 at 33–41, 55 121 at 42–59 — and **66 045 at 60**,
 past strfry's default 64 KiB `maxEventSize` (`tooling/e2e/strfry.conf`). The
 largest commit is 7 292 bytes at fifty and 9 088 at 66: nowhere near a cap. So
-an invite that makes a circle of sixty or more sends a Welcome a default strfry
-inbox relay refuses — S22's `oversized-welcome` is that refusal — while the Add
-itself lands; Haven sets no roster cap. The NIP-44 plaintext ceiling is not the
+an invite that would make a circle of sixty or more would send a Welcome a
+default strfry inbox relay refuses — S22's `oversized-welcome` is that refusal —
+so Haven refuses that invite before anything leaves the device
+(`RELAY_EVENT_CAP`, `CircleError::CircleFull`). The NIP-44 plaintext ceiling is not the
 first limit: the wrap's plaintext is the seal, about three quarters of the
 wrap. The rig's relays cap nothing, so the arm asserts the cap itself (canary
 2) at fifty, where the Welcome has a step to spare. Also measured: when the
@@ -724,11 +725,16 @@ Add in, which is how an admin inviting people one at a time behaves, and the
 burst trail is recorded here rather than graded. Wall time about 150 s.
 
 The boundary is pinned without a relay by `tests/welcome_size.rs` (measured
-2026-12-05, about 17 s of test time): the product's create, then one Add per
-invitee through the driver, every relay accepting. A Welcome for a roster of up
-to 59 fits a 65 536-byte cap; at 60 it does not, and no Welcome shrinks as the
-roster grows. A protocol, MDK or padding change that moves it fails that test;
-`docs/MDK_UPSTREAM_TRACKER.md` records the residual as T-WELCOME-SIZE-CAP.
+2026-12-05/06): the product's create, then one Add per invitee through the
+driver, every relay accepting. A Welcome for a roster of up to 59 fits
+`haven_core::relay::RELAY_EVENT_CAP` (65 536 bytes, which `s29_large_circle`
+re-exports and holds the hermetic strfry's `maxEventSize` to); an invite that
+would make 60, or two at once from 58, is refused whole with nothing sent and
+nothing left behind, and the circle seals, removes and invites again after it.
+A founding Welcome carries a secret per invitee, so a create fits up to
+40 invitees (55 121 bytes) and is refused from 41 (66 045). A protocol, MDK or
+padding change that moves either boundary fails that test;
+`docs/MDK_UPSTREAM_TRACKER.md` records it as T-WELCOME-SIZE-CAP.
 
 ### Traffic inside the background faults
 

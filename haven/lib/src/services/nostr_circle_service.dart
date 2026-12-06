@@ -674,6 +674,7 @@ class NostrCircleService implements CircleService {
         CircleEngineStateFfi.live => CircleEngineState.live,
         CircleEngineStateFfi.quarantined => CircleEngineState.quarantined,
         CircleEngineStateFfi.disbanded => CircleEngineState.disbanded,
+        CircleEngineStateFfi.removed => CircleEngineState.removed,
         CircleEngineStateFfi.unrecoverable => CircleEngineState.unrecoverable,
       },
     );
@@ -787,6 +788,9 @@ class NostrCircleService implements CircleService {
         }
         if (outcome.refusal == RefusalFfi.noLocationRelay) {
           throw const CircleNoLocationRelayException();
+        }
+        if (outcome.refusal == RefusalFfi.circleFull) {
+          throw const CircleFullException();
         }
         throw const CircleServiceException('Failed to create circle');
       }
@@ -1137,6 +1141,9 @@ class NostrCircleService implements CircleService {
       );
       if (outcome.refusal == RefusalFfi.missingWelcomeRelays) {
         throw const CircleInviteesUnreachableException();
+      }
+      if (outcome.refusal == RefusalFfi.circleFull) {
+        throw const CircleFullException();
       }
       return AddMemberResult(
         delivery: _delivered(outcome),

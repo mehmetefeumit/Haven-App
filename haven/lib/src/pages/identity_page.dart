@@ -16,6 +16,7 @@ import 'package:haven/src/pages/identity_advanced_page.dart';
 import 'package:haven/src/pages/settings/qr_code_page.dart';
 import 'package:haven/src/providers/identity_provider.dart';
 import 'package:haven/src/providers/onboarding_provider.dart';
+import 'package:haven/src/services/identity_service.dart';
 import 'package:haven/src/theme/theme.dart';
 import 'package:haven/src/utils/profile_refresh_trigger.dart';
 import 'package:haven/src/widgets/common/directional_arrow.dart';
@@ -45,6 +46,17 @@ class _IdentityPageState extends ConsumerState<IdentityPage> {
     // At the interactive tier an own profile fetched under 15 minutes ago is
     // not asked again, so such an edit can wait for the next refresh.
     triggerProfileRefresh(ref, maxAge: profileInteractiveMaxAge);
+    // The notifier read storage once; when a read that could not say later
+    // finds the key, the page shows it without the user doing anything.
+    ref.listenManual<AsyncValue<Identity?>>(expectedIdentityProvider, (
+      _,
+      next,
+    ) {
+      if (next.valueOrNull != null &&
+          ref.read(identityNotifierProvider).valueOrNull == null) {
+        ref.invalidate(identityNotifierProvider);
+      }
+    }, fireImmediately: true);
   }
 
   @override
@@ -75,7 +87,7 @@ class _IdentityPageState extends ConsumerState<IdentityPage> {
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               if (identity == null)
-                _buildMissingIdentityView()
+                _buildNoIdentityView()
               else
                 _buildIdentityView(),
             ],
@@ -94,6 +106,54 @@ class _IdentityPageState extends ConsumerState<IdentityPage> {
         child: Text(
           message,
           style: TextStyle(color: colorScheme.onErrorContainer),
+        ),
+      ),
+    );
+  }
+
+  /// A storage read that cannot say whether a key is stored is not "no
+  /// identity": telling that user their identity is gone, or offering to set
+  /// up a new one, would be false.
+  Widget _buildNoIdentityView() {
+    final expected = ref.watch(expectedIdentityProvider);
+    if (expected.error is IdentityStorageUnavailableException) {
+      return _buildUnreadableIdentityView();
+    }
+    if (expected.isLoading || expected.valueOrNull != null) {
+      return const Center(child: CircularProgressIndicator());
+    }
+    return _buildMissingIdentityView();
+  }
+
+  Widget _buildUnreadableIdentityView() {
+    final colorScheme = Theme.of(context).colorScheme;
+    final l10n = AppLocalizations.of(context);
+
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(HavenSpacing.lg),
+        child: Column(
+          children: [
+            Icon(
+              LucideIcons.user,
+              size: 64,
+              color: colorScheme.onSurfaceVariant,
+            ),
+            const SizedBox(height: HavenSpacing.base),
+            Text(
+              l10n.identityUnreadableTitle,
+              textAlign: TextAlign.center,
+              style: Theme.of(context).textTheme.titleLarge,
+            ),
+            const SizedBox(height: HavenSpacing.sm),
+            Text(
+              l10n.identityUnreadableMessage,
+              textAlign: TextAlign.center,
+              style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                color: colorScheme.onSurfaceVariant,
+              ),
+            ),
+          ],
         ),
       ),
     );

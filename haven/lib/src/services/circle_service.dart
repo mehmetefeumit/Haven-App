@@ -77,6 +77,18 @@ class CircleNoLocationRelayException extends CircleServiceException {
     : super('No relay is available for a new circle');
 }
 
+/// Thrown when a create or an invite is refused because a Welcome it would
+/// send is larger than a relay takes: the circle has no room for everyone it
+/// would add. Nothing was sent and nobody was added.
+///
+/// Its own type because the same request can never succeed as it stands, so
+/// the page shows a definitive refusal, never "try again"; and because the
+/// limit is a size, it names no number of members.
+class CircleFullException extends CircleServiceException {
+  /// Creates a [CircleFullException].
+  const CircleFullException() : super('The circle cannot take everyone chosen');
+}
+
 /// Thrown when an invitation can never be accepted on this device: its
 /// Welcome was made for a KeyPackage this device no longer holds (the storage
 /// reset, or a replaced package), is invalid, or was already processed.
@@ -164,6 +176,10 @@ enum CircleEngineState {
   /// and it can only be left.
   disbanded,
 
+  /// This device is no longer in the circle: nothing is sent for it, it is
+  /// still received for, and being invited back ends it.
+  removed,
+
   /// MDK halted the circle on this device: it neither sends nor receives
   /// until an admin removes this device and adds it back. Persisted, so it
   /// holds across a restart.
@@ -176,6 +192,9 @@ enum CircleEngineState {
 enum CircleRecoveryCause {
   /// An admin disbanded the circle.
   disbanded,
+
+  /// This device is no longer in the circle, and did not ask to leave it.
+  removed,
 
   /// MDK halted the circle on this device.
   unrecoverable,
@@ -222,6 +241,7 @@ enum CircleRecoveryCause {
 CircleRecoveryCause circleRecoveryCauseOf(RecoveryCauseFfi cause) =>
     switch (cause) {
       RecoveryCauseFfi.disbanded => CircleRecoveryCause.disbanded,
+      RecoveryCauseFfi.removed => CircleRecoveryCause.removed,
       RecoveryCauseFfi.unrecoverable => CircleRecoveryCause.unrecoverable,
       RecoveryCauseFfi.quarantined => CircleRecoveryCause.quarantined,
       RecoveryCauseFfi.routingCollision => CircleRecoveryCause.routingCollision,
@@ -314,6 +334,9 @@ class Circle {
 
   /// Whether an admin disbanded the circle.
   bool get isDisbanded => engineState == CircleEngineState.disbanded;
+
+  /// Whether this device is no longer in the circle.
+  bool get isRemoved => engineState == CircleEngineState.removed;
 
   /// Whether MDK halted the circle on this device.
   bool get isUnrecoverable => engineState == CircleEngineState.unrecoverable;
@@ -521,16 +544,19 @@ enum ReinviteDelivery {
   /// Staged with a fresh package: awaiting its relays.
   awaitingRelays,
 
-  /// Still owed, and looked for again at its next lookup: queued, not due,
-  /// its circle not settled, no admissible package, no inbox relay a Welcome
-  /// could reach, or not made this time.
+  /// Still owed: queued, for its circle's next advance to make; or looked
+  /// for again at its next lookup: not due, its circle not settled, no
+  /// admissible package, no inbox relay a Welcome could reach, or not made
+  /// this time.
   stillOwed,
 
   /// Given up: the user invites again. The circle's change notice carries
   /// the re-invite owed until the user does.
   needsReinvite,
 
-  /// Ended by MDK: no member any more, the invitees already in, or a conflict.
+  /// Ended by MDK: no member any more, the invitees already in, or a
+  /// conflict; or its queued copy left the queue unmade, as an invite whose
+  /// Welcome no relay would take does. Nothing is owed after.
   ended,
 }
 
@@ -847,8 +873,10 @@ abstract class CircleService {
   /// refusal leaves no MLS group and nothing on the wire. Throws
   /// [CircleInviteesUnreachableException] when an invitee has no inbox relay,
   /// [CircleNoLocationRelayException] when, [relays] empty, every relay of
-  /// the location pool is one the creator's identity uses or once used, and
-  /// [CircleServiceException] if creation fails.
+  /// the location pool is one the creator's identity uses or once used,
+  /// [CircleFullException] when a founding Welcome would be larger than a
+  /// relay takes (nothing is made or sent), and [CircleServiceException] if
+  /// creation fails.
   Future<CircleCreationResult> createCircle({
     required List<int> identitySecretBytes,
     required List<KeyPackageData> memberKeyPackages,
@@ -977,7 +1005,10 @@ abstract class CircleService {
   /// ONLY after a relay took the commit, so a rolled-back add never leaves a
   /// dangling invitation.
   ///
-  /// Throws [CircleServiceException] only when the driver could not be asked.
+  /// Throws [CircleInviteesUnreachableException] when an invitee has no inbox
+  /// relay, [CircleFullException] when a Welcome would be larger than a relay
+  /// takes (the whole invite is undone before anything is sent), and
+  /// [CircleServiceException] when the driver could not be asked.
   Future<AddMemberResult> addMember({
     required List<int> mlsGroupId,
     required List<KeyPackageData> memberKeyPackages,

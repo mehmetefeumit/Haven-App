@@ -522,6 +522,7 @@ void main() {
     for (final state in const [
       CircleEngineState.unrecoverable,
       CircleEngineState.disbanded,
+      CircleEngineState.removed,
       CircleEngineState.quarantined,
     ]) {
       testWidgets('15. a ${state.name} circle shows no member, epoch or '

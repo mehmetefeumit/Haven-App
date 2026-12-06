@@ -1635,6 +1635,18 @@ abstract class AppLocalizations {
   /// **'Haven can\'t create this circle: every relay it uses for circles is, or once was, on your own relay lists, so none of them can carry it.'**
   String get circleCreateRefusedNoLocationRelay;
 
+  /// Error shown on the naming step when creating a circle with two or more people is refused because the invitation that starts it would be too large to be carried. Haven made nothing and sent nothing. Fewer people usually fit, but not always (one person's invitation alone can be too large), so the advice is a possibility, never a promise; the only advice is the one in the English text. Never claim a circle can never have this many people, and never claim the number of people is the cause. Keep it calm and definitive. Never state a number of people or members, never mention relays or servers, and never say 'delivered'.
+  ///
+  /// In en, this message translates to:
+  /// **'A new circle can’t start with everyone you chose. Nothing was sent, and no circle was created. Starting with fewer people may help.'**
+  String get circleCreateRefusedCircleFull;
+
+  /// Error shown on the naming step when creating a circle with exactly one other person is refused because the invitation that starts it would be too large to be carried: this person's invitation is unusually large. Haven made nothing and sent nothing. Nothing the user can change fixes it, so give no advice and never suggest trying again; the only advice is the one in the English text (none). It is nobody's fault: never blame the person. 'This person' is gender-neutral. Never state a number, never mention relays or servers, and never say 'delivered'.
+  ///
+  /// In en, this message translates to:
+  /// **'A new circle can’t start with this person. Nothing was sent, and no circle was created.'**
+  String get circleCreateRefusedCircleFullOne;
+
   /// Title of the add-member page (AppBar), naming the circle members are being added to. {circleName} is the user-chosen circle name.
   ///
   /// In en, this message translates to:
@@ -1688,6 +1700,18 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Haven can’t invite everyone you chose, because it couldn’t find where to send at least one of their invitations. Ask the people you chose to check that their app can receive invitations, then try again.'**
   String get memberCannotReceiveInvitations;
+
+  /// Error snackbar when adding exactly one person to an existing circle is refused because the invitation would be too large to be carried. Haven undid the change before anything left the phone. The cause can be the circle's size or this person's unusually large invitation, so never say the circle is full and never claim it can take nobody else. It is not a failure and not anyone's fault: keep it calm and definitive; give no advice and never suggest trying again (the only advice is the one in the English text: none). 'This person' is gender-neutral. Never state a number of people or members, never mention relays or servers, and never say 'delivered'.
+  ///
+  /// In en, this message translates to:
+  /// **'This circle has no room for this person. Nothing was sent, and nobody was added.'**
+  String get addMemberCircleFull;
+
+  /// Error snackbar when adding two or more people to an existing circle at once is refused because the one invitation they share would be too large to be carried. Haven undid the change before anything left the phone. Fewer people usually fit, but not always (the circle may have no room for even one more), so the advice is a possibility, never a promise; the only advice is the one in the English text. Never claim the circle can take none of them, and never promise that adding them one by one works. Keep it calm and definitive. Never state a number of people or members, never mention relays or servers, and never say 'delivered'.
+  ///
+  /// In en, this message translates to:
+  /// **'This circle can’t take everyone you chose. Nothing was sent, and nobody was added. Fewer people may fit.'**
+  String get addMemberCircleFullSeveral;
 
   /// Action button on the snackbar that reports how many invitations were sent so far when some were not yet (nameCircleCreatedSentSoFarSnack). It opens a list of the people whose invitation is still being sent. Keep it short: it sits under the snackbar text.
   ///
@@ -2289,6 +2313,12 @@ abstract class AppLocalizations {
   /// **'This circle has ended, so nothing is shared with it any more. Leaving removes it from this phone.'**
   String get leaveDisbandedCircleDialogBody;
 
+  /// Body of the leave dialog, instead of leaveCircleDialogBody, for a circle the person using this phone was removed from (see sharingHealthTitleRemoved). True because leaving it only removes it from this phone: nothing is sent and no one is told. Must not say or hint who removed them, and must not promise they can rejoin. 'Leaving' must match leaveCircleConfirm / circleDetailsLeaveCircle. Gender-neutral address.
+  ///
+  /// In en, this message translates to:
+  /// **'You’re no longer in this circle, so nothing is shared with it. Leaving removes it from this phone.'**
+  String get leaveRemovedCircleDialogBody;
+
   /// Second paragraph of the leave dialog for an admin of a circle with at least one other member. Say 'tries': after about a day the leave completes even if the hand-over did not reach the relays. 'Admin' must match circleMemberAdmin.
   ///
   /// In en, this message translates to:
@@ -2546,6 +2576,18 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Set Up Identity'**
   String get identitySetUpCta;
+
+  /// Title of the card shown on the Identity page while the phone's secure storage cannot be read (for example just after a restart, before the phone is unlocked). The identity is NOT known to be lost: the title must not suggest it is gone, deleted or missing, and must not ask the user to do anything. 'Yet' signals that it is expected to appear.
+  ///
+  /// In en, this message translates to:
+  /// **'Identity Not Available Yet'**
+  String get identityUnreadableTitle;
+
+  /// Body of the card shown on the Identity page while the phone's secure storage cannot be read. Every claim is literal: Haven cannot read the identity at this moment; this is not evidence that it is lost; Haven retries by itself and the identity appears on this page without the user doing anything. Do not suggest the identity is lost or deleted, and do not suggest creating, importing or deleting one — the card offers no button. Calm, plain register. 'Haven' is intentionally English (brand name).
+  ///
+  /// In en, this message translates to:
+  /// **'Haven can’t read your identity on this phone right now. That doesn’t mean it is gone: Haven keeps trying and shows it here as soon as it can be read.'**
+  String get identityUnreadableMessage;
 
   /// Title of the Public Key QR subpage tile on the Identity page (and the QR page AppBar).
   ///
@@ -3255,6 +3297,18 @@ abstract class AppLocalizations {
   /// **'An admin ended this circle, so nothing is shared with it any more. Leave it to remove it from this phone.'**
   String get sharingHealthBodyDisbanded;
 
+  /// Title of the sharing status card in Circle details when the person using this phone is no longer a member of the circle: they were removed from it, and did not ask to leave. Calm and plain, gender-neutral address. Must not say or hint WHO removed them, and must not blame anyone. Do not soften it into 'paused' or 'having trouble': they are out of the circle.
+  ///
+  /// In en, this message translates to:
+  /// **'You’re no longer in this circle'**
+  String get sharingHealthTitleRemoved;
+
+  /// Shown in the sharing status card at the top of the Circle details sheet (circleDetailsTitle) and spoken as one sentence with its title by a screen reader. Body under sharingHealthTitleRemoved. True because this phone sends nothing to the circle and can read nothing new from it; accepting a new invitation to the same circle restores it here; leaving only removes it from this phone and sends nothing. 'Leave' must match leaveCircleConfirm / the sheet's Leave button (circleDetailsLeaveCircle), which is just below this card. Do not name who removed them. 'If' is load-bearing: do not promise that anyone will invite them again. The card has no button.
+  ///
+  /// In en, this message translates to:
+  /// **'Nothing is shared with this circle any more. If you’re invited again, accepting the invitation brings it back. Leave it to remove it from this phone.'**
+  String get sharingHealthBodyRemoved;
+
   /// Accessibility hint spoken for the Try Again button on the banner shown when Haven could not load a circle (sharingHealthTitleQuarantined). Says what the button does: it tries to load the circle again. Must not promise it will work.
   ///
   /// In en, this message translates to:
@@ -3476,6 +3530,12 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'An invitation to this circle hasn’t gone through. Haven keeps sending it while the app is open, for up to a day after you invited them. If the person hasn’t joined by then, remove them and add them again.'**
   String get changeNoteWelcomeOwed;
+
+  /// One line of the change card. An invitation that had been waiting its turn was cancelled before it was sent, because the circle cannot take everyone it would add (the invitation would be too large to be carried). Nobody was added. Never state a number of people or members (the limit is a size, not a count), never mention relays or servers, never suggest removing and adding anyone again, and never say 'delivered'.
+  ///
+  /// In en, this message translates to:
+  /// **'An invitation waiting to be sent from this circle was cancelled: the circle can’t take everyone it would add. Nothing was sent, and nobody was added.'**
+  String get changeNoteCircleFull;
 
   /// Information line in the change card (no button; it clears by itself). Some updates sent to the circle could not be opened on this phone. Do not say whose they were.
   ///

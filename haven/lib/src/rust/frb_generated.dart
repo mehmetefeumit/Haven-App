@@ -17430,7 +17430,9 @@ class RelayManagerFfiImpl extends RustOpaque implements RelayManagerFfi {
   /// its invitee's inbox relays once a relay takes the commit.
   ///
   /// `foreground` is the caller's word that the app is in front of its user;
-  /// a change is made only then ([`RefusalFfi::ForegroundOnly`]).
+  /// a change is made only then ([`RefusalFfi::ForegroundOnly`]). An invite
+  /// whose Welcome would be larger than a relay takes is undone before
+  /// anything leaves the device, whole ([`RefusalFfi::CircleFull`]).
   Future<EvolutionOutcomeFfi> addMembersDriven({
     required CircleManagerFfi circle,
     required List<int> mlsGroupId,
@@ -17490,7 +17492,8 @@ class RelayManagerFfiImpl extends RustOpaque implements RelayManagerFfi {
   /// An invitee with no inbox relay a Welcome could reach refuses the
   /// create before anything exists ([`RefusalFfi::MissingWelcomeRelays`]),
   /// as does an empty `relays` the location pool cannot serve once the
-  /// user's own relays are left out ([`RefusalFfi::NoLocationRelay`]).
+  /// user's own relays are left out ([`RefusalFfi::NoLocationRelay`]), and
+  /// a founding Welcome larger than a relay takes ([`RefusalFfi::CircleFull`]).
   Future<CircleCreationOutcomeFfi> createCircleDriven({
     required CircleManagerFfi circle,
     required List<int> identitySecretBytes,

@@ -20,8 +20,8 @@
 # B3 (job 141158115196). B5's stream errored with location on, which this
 # plugin also reaches through `onProviderDisabled` on the provider it already
 # chose — the Play-services reap of failure mode 19 (docs/E2E_TROUBLESHOOTING
-# .md) — and the foreground stream is not re-subscribed after such a fault;
-# neither is a readiness question.
+# .md) — and the foreground stream was not then re-subscribed after such a
+# fault (since fixed); neither is a readiness question.
 #
 # ## What it does
 #

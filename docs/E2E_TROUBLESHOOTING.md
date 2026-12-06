@@ -23,7 +23,7 @@ what keeps that true).
 
 | Workflow | What it runs | How | Relay |
 |---|---|---|---|
-| `e2e-android.yml` | `e2e_combined.dart` (real Alice UI + synthetic Bob/Carol/Dave FFI peers); every captured log is run through `scan-logs.sh` — the key-material floor plus the `haven-logscan` identifier scanner — before it is echoed or uploaded (failure mode 13) | `flutter drive` on an AVD, behind the recording wire proxy | strfry container behind the proxy, `ws://10.0.2.2:7788` → `ws://127.0.0.1:7777` |
+| `e2e-android.yml` | `e2e_combined.dart` (real Alice UI + synthetic Bob/Carol/Dave FFI peers); every captured log is run through `scan-logs.sh` — the key-material floor plus the `haven-logscan` identifier scanner — before it is echoed or uploaded (failure mode 13); the app's own packets are counted in the guest and judged by the step `App egress verdict` (failure mode 29) | `flutter drive` on an AVD, behind the recording wire proxy | strfry container behind the proxy, `ws://10.0.2.2:7788` → `ws://127.0.0.1:7777` |
 | `e2e-ios.yml` | `e2e_combined.dart` + `ios_bg_mirror_test.dart`; every captured log — the transcript, both unified-log exports, the relay, proxy and summary logs — runs through `scan-logs.sh` against the manifest sealed from the proxy's declarations plus the host needles (failure mode 13) | `flutter test -d <udid>` on a booted simulator, behind the recording wire proxy | host-native relay behind the proxy, `ws://127.0.0.1:7788` → `ws://localhost:7777` |
 | `e2e-background-catchup.yml` | M7 background catch-up runtime proof (4 phases + a guest reboot); each drive log is gated through `scan-logs.sh` (host needles) before it is echoed, and the whole log directory before upload (failure mode 13) | `run-m7-background-catchup.sh` under `reactivecircus/android-emulator-runner` | strfry container, `ws://10.0.2.2:7777` |
 | `e2e-live-sync.yml` | The SAME two lanes, flag-ON (`HAVEN_LIVE_SYNC=true`) — a manual re-run of what `ci.yml` already gates on | `workflow_dispatch` only | — |
@@ -1494,9 +1494,10 @@ location reds that prompted it are NOT shown to be readiness failures. In B5
 `LocationServiceDisabledException` while every probe read location as on, and a
 later one-shot fix succeeded; with the switch on, geolocator reaches that error
 through `onProviderDisabled` on the provider it already chose, which is what the
-Play-services reap of failure mode 19 produces. The foreground stream is then
-never re-subscribed, because `LocationAccess` restarts it only on a blocked →
-available transition — a product gap fixed separately. B3 (job 141158115196)
+Play-services reap of failure mode 19 produces. The foreground stream was then
+never re-subscribed, because `LocationAccess` restarted it only on a blocked →
+available transition — a product gap since fixed (failure mode 19, "The
+foreground map recovers too"). B3 (job 141158115196)
 shows a `system_server` death, not a readiness failure.
 
 **What it does not cover.** A provider can still go away after the gate: Play
@@ -1726,9 +1727,10 @@ the proof window. It has no effect on the exit code:
 predecessor 35690725254). Haven's one background registration lives in the process
 that serves the `fused` provider. Play services reaps that process on its own
 schedule — `TimedProcessReaper: Scheduling killing of process to refresh
-configuration` — and the registration dies with it. geolocator surfaces the
-provider's `onLocationAvailability(false)` as `LocationServiceDisabledException`,
-whose name is misleading: **location was never disabled, the provider process
+configuration` — and the registration dies with it. geolocator's platform
+`LocationManagerClient` (the only client in Haven's patched copy) reports the
+provider going away as `LocationServiceDisabledException`, whose name is
+misleading: **location was never disabled, the provider process
 died**. The replacement starts almost at once (+0.066 s) and `ServiceWatcher`
 picks the new `fused` implementation at +0.318 s, but the provider is only
 `connected` at **+2.306 s** — 1.3 s *after* Haven's error handler ran, which is
@@ -1748,6 +1750,29 @@ switched off errors again on the next listen, and then the 72 s watchdog owns it
 (B6's contract is that publishing stops and is surfaced, not that the service re-arms
 forever). If the disturbance lands *during* a cycle, past the registration step, the
 recovery waits for that cycle and then runs — it does not stand down.
+
+**The foreground map recovers too.** The same reap kills the UI isolate's own
+1 Hz registration (lane E2E Permission Revocation, job 141190017299:
+`[LocationAccess] position stream error: LocationServiceDisabledException` right after
+`Geolocator position updates started`, then five `probe disagreed with a stream
+fault` lines because location was on). That stream used to be re-subscribed only on
+a blocked → available edge, which a reap never produces, so it stayed dead until the
+next resume. `LocationAccessNotifier` now re-subscribes it `kStreamErrorRearmDelay`
+later if the verdict is still `available` — `[LocationAccess] position stream
+re-armed (N left)` — at most three times before a fix proves a subscription works.
+It never re-arms while paused, past a blocked verdict (a real revocation or a
+disabled provider stays surfaced), or on iOS. Each re-arm repeats the
+`[MapShell]` / `[MapPage] position stream error:` lines once without a new fault:
+Riverpod carries the old error into the re-subscribe, and only `[LocationAccess]`
+tells the two apart (it prints no error line for it). For the same reason a fix
+carried into a re-subscribe is not a fix: it no longer clears a blocked verdict, and
+only a fix the new subscription delivers does. A re-arm is also skipped while
+`available` only means access was never held (no fix and no granted read this
+session), and a recovery edge that re-subscribes first cancels it. In a capture: a stream error with
+`available` probes and NO `re-armed` line ~5 s later means the re-arm did not run
+(check the allowance and whether the app paused); `re-armed (0 left)` followed by
+another error means the platform refused all three re-listens and the map waits for
+the next resume.
 
 **So, triage** ("a disturbance" = a reap, a `fix stream error:` or a `fix stream
 closed`; all three are in the CONTEXT block):
@@ -2116,7 +2141,7 @@ log-privacy gate vouched for and the workflow scanned again — never the
 
 | Class (rc) | Meaning | Action |
 |---|---|---|
-| product (1) | the app crashed (the summary's crash frames come from `~/Library/Logs/DiagnosticReports/Runner*.ips`), a CTA did not progress, the relaunch or the upgrade lost the saved name, the installed executable is not the candidate, or the log-privacy gate found a leak in the summary | product; reproduce with the same build commands as the workflow |
+| product (1) | the app crashed (the summary's crash fields and frames come from `~/Library/Logs/DiagnosticReports/Runner*.ips`; every leg whose test started and failed first says whether the app was still running — with its main thread's heaviest path when it was — then waits for a report and gives its fields, or says none arrived within the settle window, and last lists the simulator's termination records for the app, so a stall reads as a blocked main thread and a vanished process as the terminator's namespace and reason), a CTA did not progress, the relaunch or the upgrade lost the saved name, the installed executable is not the candidate, or the log-privacy gate found a leak in the summary | product; reproduce with the same build commands as the workflow |
 | misuse (2) | a runner argument is wrong, or `scripts/ci/launch_gate_yanked_releases.txt` is missing or has a line that is not `<vMAJOR.MINOR.PATCH> <android\|ios\|all> <reason>` | fix the list or the workflow |
 | infrastructure (no rc: `Build the candidate simulator app` is red with `network failure on every one of 3 attempts`) | the config pass (`pod install` and its fetches) failed on a network-level cause — name resolution, connect, reset, timeout, a 5xx, or CocoaPods' trunk setup — in all three attempts on this runner | re-run the job. A red build step without that line failed for another reason, which is not retried (an earlier attempt may have been, with a `::warning::`) |
 | infrastructure (3), no test case started | the XCUITest runner never began (a simulator launch/attach stall); one automatic retry runs only in this case | re-run the job |
@@ -2125,6 +2150,18 @@ log-privacy gate vouched for and the workflow scanned again — never the
 | upgrade source unusable (4) | the previous release's simulator asset does not unpack to one simulator `Runner.app`, its ARB lacks a journey label, or it installs but does not onboard offline | yank the tag for `ios` in `scripts/ci/launch_gate_yanked_releases.txt` with a reason |
 | RunnerTests (`Report the app's XCTest bundle` is red) | the report's `RunnerTests: build <outcome>, run <outcome>, …` line says which step did not succeed: a build that failed shows its `: error:` lines, one killed at its 35-minute cap whatever it printed before; a run that failed shows each case, and one killed at its 10-minute cap ends on a case that started and never passed or failed | a failed case or a compile error is product; a cap reached is a budget to re-measure from the step durations (docs/LAUNCH_GATE.md "The app's XCTest bundle"), never a retry |
 | no predecessor (5, job GREEN with a `::notice::`) | no eligible release carries `app-ios-simulator.zip` and its `.sha256` yet | expected until the first release that attaches them; the fresh and relaunch legs still ran |
+
+Reading a product line: a wait that timed out or met a wrong screen ends
+`on screen: keys [<ARB keys>], <no element | no labelled element | labelled
+elements>; app <state>`. An empty key list with no labelled element and the
+app `runningForeground` means the process is in front and no text was drawn
+(the launch screen before Flutter's first frame, or a frame with none). A key
+list names the screen it
+reached instead (`onboardingFinishSetupError` at a relaunch: the held error
+came back; `commonSettings`: the map). `restored name differs: the field is
+empty` or `not empty` follows the `LAUNCH-GATE-RESTORE <word>` line that names
+the miss (`LATE`, `EMPTY`, `REPLACED`, `UNCHANGED`; docs/LAUNCH_GATE.md "The
+legs").
 
 ## Failure mode 28 — `e2e-relay-management`'s status target is red
 
@@ -2207,6 +2244,28 @@ Reading a red:
   then for the session registry to read the database free, each at most two
   passes.
 
+## Failure mode 29 — `e2e-android`'s `App egress verdict` is red
+
+`tooling/e2e/ci/app-egress-gate.sh` counts, inside the guest, every packet
+sent by an app UID that no package held when it armed (the app's, across
+`flutter drive`'s reinstalls), and allows only guest loopback and TCP to
+`10.0.2.2` on the ports of the lane's own `HAVEN_E2E_*` endpoints. It rejects
+nothing: the drive runs exactly as without it. The drive step's own result is
+the product's; this step is the egress verdict alone. It runs after `Wire
+privacy oracles`, and every step after it has its own `if:`, so a red verdict
+skips no proof or diagnostic (the gate's self-test pins that order). Read its
+line and the job summary:
+
+| rc | Line starts | Means | Do |
+|---|---|---|---|
+| 1 | `app egress: the app sent N packet(s) to destinations outside the lane's own endpoints: v4 tcp/443 3, …` | the app (or code in its process) reached something other than the lane's relays and loopback — a product finding | no destination is recorded (Rule 15). Reproduce with the same build and read the guest's own logs for what dialled; the family and port class narrow it (`tcp/443` a wss or https dial, `udp/53` a lookup the app made itself, `udp/123` NTP) |
+| 3 | `app egress check could not be installed or read: …` (an arm that failed also printed `[app-egress] ERROR: the app egress check could not be installed: …` in the drive step, which ran on) | the gate could not prove anything: `adb root` refused or adbd not back as root, no `-m owner` match, a chain or rule set refused, a counter unreadable or not balancing, the jump no longer first in OUTPUT, a package other than the app on a judged UID, no allowed packet counted at all; or no verdict written, which says which: `the gate was never armed: the drive step did not start` (an earlier step failed, so the job is already red for that) or `the gate armed, but the drive step ended before the counters were read` (its deadline, a cancelled step) | infrastructure, not the app: the reason names which. If it repeats, the image changed one of the assumptions in the script's header ("Platform") |
+| 2 | `[app-egress] ERROR: …` in the drive step | a lane endpoint (or any element of a comma-separated list of them) is not a URL on the host alias or loopback, has no port, or there is none; or `collect` ran without the drive's rc | a workflow edit broke the lane's config |
+
+What it cannot see is listed in the script's header: lookups netd makes on the
+app's behalf (the connection to the address they return is counted), UIDs the
+app hands work to, and a send the kernel refuses for want of a route.
+
 ## Known coverage gaps
 
 What the app proves through its own UI, beyond the main scenario: in
@@ -2216,8 +2275,10 @@ does not bring the invitation back, no circle is joined, nothing is sent into
 the circle and its KeyPackage is not replaced (`INV-decline`); and, removed by
 its admin, sends nothing into the circle when asked to, and the relay holds
 nothing of its own from the window watched, while on the poll lanes its map
-keeps no location sealed after the removal (`INV-removed`; on the live lanes
-that absence rests on the core's `removed_member_cannot_decrypt_post_removal_location`). In
+keeps no location sealed after the removal, and the verdict Circle details
+shows for the circle is the removed card, read afresh from the core
+(`INV-removed`; on the live lanes the map's absence rests on the core's
+`removed_member_cannot_decrypt_post_removal_location`). In
 `e2e_profile_sharing.dart` (both `e2e-profile` lanes), a peer's name, then a
 new name with a photo, reach the app's member tile and member sheet through
 the cold-start and resume refreshes, with no test-side fetch (`PROFILE-peer`).
@@ -2233,8 +2294,9 @@ Left to lower layers, on purpose or for now:
   map after a location fetch begun after the removal; the live plane hands no
   completion for an event the device cannot open, so there the absence holds
   by the core's proof (`removed_member_cannot_decrypt_post_removal_location`).
-- **What a removed user is told.** No circle-recovery cause names this
-  device's own removal, so nothing is asserted about the sharing card.
+- **The removed card on screen.** `INV-removed` asserts the verdict and the
+  copy the card resolves to, not the card in the opened sheet: after the
+  accept the Invitations page still covers the map.
 - **The other profile tiers.** `PROFILE-peer` drives the one-minute
   foreground tier; circle select (15 min) and the anti-entropy tick (45 min)
   are not driven on a device.

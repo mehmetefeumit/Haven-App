@@ -974,6 +974,14 @@ class AppLocalizationsJa extends AppLocalizations {
       'Haven はこのサークルを作成できません。Haven がサークルに使うリレーはすべて、あなた自身のリレーのリストに現在含まれているか、以前に含まれていたため、どのリレーもこのサークルを中継できません。';
 
   @override
+  String get circleCreateRefusedCircleFull =>
+      '選んだ全員で新しいサークルを始めることはできません。何も送信されず、サークルは作成されませんでした。選ぶ人を減らして始めると、うまくいくかもしれません。';
+
+  @override
+  String get circleCreateRefusedCircleFullOne =>
+      'この人と新しいサークルを始めることはできません。何も送信されず、サークルは作成されませんでした。';
+
+  @override
   String addMemberTitle(String circleName) {
     return '$circleName に追加';
   }
@@ -1044,6 +1052,14 @@ class AppLocalizationsJa extends AppLocalizations {
   @override
   String get memberCannotReceiveInvitations =>
       '選んだ人の中に招待の送信先が見つからない人がいたため、Haven は全員を招待できません。招待を受け取れる状態になっているか、選んだ人たちにアプリを確認してもらってから、もう一度お試しください。';
+
+  @override
+  String get addMemberCircleFull =>
+      'このサークルには、この人が入る余裕がありません。何も送信されず、誰も追加されませんでした。';
+
+  @override
+  String get addMemberCircleFullSeveral =>
+      'このサークルには、選んだ全員が入る余裕はありません。何も送信されず、誰も追加されませんでした。選ぶ人を減らせば、入るかもしれません。';
 
   @override
   String get missedInvitationsShowWho => '相手を表示';
@@ -1475,6 +1491,10 @@ class AppLocalizationsJa extends AppLocalizations {
       'このサークルは終了したため、今後は何も共有されません。退出すると、このサークルはこの端末から削除されます。';
 
   @override
+  String get leaveRemovedCircleDialogBody =>
+      'このサークルのメンバーではなくなったため、このサークルとは何も共有されていません。退出すると、この端末からサークルが削除されます。';
+
+  @override
   String get leaveCircleDialogAdminNote =>
       'あなたはこのサークルの管理者です。あなたが退出する前に、サークルが引き続き機能するよう、Haven はほかのメンバーを管理者にしようと試みます。';
 
@@ -1680,6 +1700,13 @@ class AppLocalizationsJa extends AppLocalizations {
 
   @override
   String get identitySetUpCta => '識別情報を設定';
+
+  @override
+  String get identityUnreadableTitle => '識別情報はまだ利用できません';
+
+  @override
+  String get identityUnreadableMessage =>
+      'Haven は現在、この端末であなたの識別情報を読み取れません。これは識別情報が失われたという意味ではありません。Haven は読み取りを試み続け、読み取れるようになり次第、ここに表示します。';
 
   @override
   String get identityPublicKeyQrTitle => '公開鍵のQRコード';
@@ -2094,6 +2121,13 @@ class AppLocalizationsJa extends AppLocalizations {
       '管理者がこのサークルを終了したため、今後は何も共有されません。この端末から削除するには、サークルを退出してください。';
 
   @override
+  String get sharingHealthTitleRemoved => 'このサークルのメンバーではなくなりました';
+
+  @override
+  String get sharingHealthBodyRemoved =>
+      'このサークルとは、もう何も共有されていません。再び招待された場合は、その招待を承認するとサークルが元に戻ります。この端末から削除するには、サークルを退出してください。';
+
+  @override
   String get sharingHealthQuarantineRetryHint => 'このサークルの読み込みを再試行します';
 
   @override
@@ -2232,6 +2266,10 @@ class AppLocalizationsJa extends AppLocalizations {
   @override
   String get changeNoteWelcomeOwed =>
       'このサークルへの招待を送信できていません。Haven は、招待してから最長で一日、アプリを開いている間は送信を続けます。それまでに相手が参加しなければ、その人を削除してから、もう一度追加してください。';
+
+  @override
+  String get changeNoteCircleFull =>
+      'このサークルで送信待ちだった招待が取り消されました。このサークルには、その招待で追加される予定だった全員が入る余裕はありません。何も送信されず、誰も追加されませんでした。';
 
   @override
   String get changeNoteUnreadLocation => 'このサークルに最近送られた更新の一部を、この端末で開けませんでした。';

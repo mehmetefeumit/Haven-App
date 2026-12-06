@@ -59,6 +59,25 @@ void main() {
       () => source = File('lib/src/pages/map_shell.dart').readAsStringSync(),
     );
 
+    test('a mount whose identity read failed waits on the provider that '
+        'reads storage again', () {
+      // `identityProvider` alone keeps a failed read's `null` for the
+      // process; `expectedIdentityProvider` is driven in
+      // `nostr_identity_service_retry_test.dart`.
+      final init = _flat(
+        methodSource(source, className: '_MapShellState', method: 'initState'),
+      );
+      expect(
+        init,
+        contains(
+          [
+            '_deferredStartupSub = ref.listenManual<AsyncValue<Identity?>>(',
+            'expectedIdentityProvider,',
+          ].join(),
+        ),
+      );
+    });
+
     test('the mount goes through the gate, with the pause handler, the '
         'stamp and the consent it waits for', () {
       final init = _flat(

@@ -1646,6 +1646,7 @@ void _publishResolutionTests() {
                 isA<CircleInviteesUnreachableException>(),
               RefusalFfi.noLocationRelay =>
                 isA<CircleNoLocationRelayException>(),
+              RefusalFfi.circleFull => isA<CircleFullException>(),
               _ =>
                 isA<CircleServiceException>()
                     .having(
@@ -1660,6 +1661,7 @@ void _publishResolutionTests() {
                         anyOf(
                           isA<CircleInviteesUnreachableException>(),
                           isA<CircleNoLocationRelayException>(),
+                          isA<CircleFullException>(),
                         ),
                       ),
                     ),
@@ -1718,6 +1720,29 @@ void _publishResolutionTests() {
         ],
       );
       expect(other.delivery, ChangeDelivery.rejected);
+    });
+
+    test('an invite the circle cannot take is its own type, by '
+        'variant', () async {
+      final t = build();
+      t.driver.outcome = evolutionOutcome(
+        PublishStatusFfi.refused,
+        refusal: RefusalFfi.circleFull,
+      );
+      await expectLater(
+        t.service.addMember(
+          mlsGroupId: groupId,
+          memberKeyPackages: const [
+            KeyPackageData(
+              pubkey: 'npub1x',
+              eventJson: '{}',
+              relays: [],
+              nip65WriteRelays: [],
+            ),
+          ],
+        ),
+        throwsA(isA<CircleFullException>()),
+      );
     });
 
     test('a create the driver errors on fails with fixed text', () async {
