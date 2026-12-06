@@ -2086,7 +2086,7 @@ log-privacy gate vouched for and the workflow scanned again — never the
 
 | Class (rc) | Meaning | Action |
 |---|---|---|
-| product (1) | the app crashed (the summary's crash frames come from `~/Library/Logs/DiagnosticReports/Runner*.ips`), a CTA did not progress, the relaunch or the upgrade lost the saved name, the installed executable is not the candidate, or the log-privacy gate found a leak in the summary | product; reproduce with the same build commands as the workflow |
+| product (1) | the app crashed (the summary's crash fields and frames come from `~/Library/Logs/DiagnosticReports/Runner*.ips`; every leg whose test started and failed first says whether the app was still running — with its main thread's heaviest path when it was — then waits for a report and gives its fields, or says none arrived within the settle window, and last lists the simulator's termination records for the app, so a stall reads as a blocked main thread and a vanished process as the terminator's namespace and reason), a CTA did not progress, the relaunch or the upgrade lost the saved name, the installed executable is not the candidate, or the log-privacy gate found a leak in the summary | product; reproduce with the same build commands as the workflow |
 | misuse (2) | a runner argument is wrong, or `scripts/ci/launch_gate_yanked_releases.txt` is missing or has a line that is not `<vMAJOR.MINOR.PATCH> <android\|ios\|all> <reason>` | fix the list or the workflow |
 | infrastructure (no rc: `Build the candidate simulator app` is red with `network failure on every one of 3 attempts`) | the config pass (`pod install` and its fetches) failed on a network-level cause — name resolution, connect, reset, timeout, a 5xx, or CocoaPods' trunk setup — in all three attempts on this runner | re-run the job. A red build step without that line failed for another reason, which is not retried (an earlier attempt may have been, with a `::warning::`) |
 | infrastructure (3), no test case started | the XCUITest runner never began (a simulator launch/attach stall); one automatic retry runs only in this case | re-run the job |
@@ -2095,6 +2095,18 @@ log-privacy gate vouched for and the workflow scanned again — never the
 | upgrade source unusable (4) | the previous release's simulator asset does not unpack to one simulator `Runner.app`, its ARB lacks a journey label, or it installs but does not onboard offline | yank the tag for `ios` in `scripts/ci/launch_gate_yanked_releases.txt` with a reason |
 | RunnerTests (`Report the app's XCTest bundle` is red) | the report's `RunnerTests: build <outcome>, run <outcome>, …` line says which step did not succeed: a build that failed shows its `: error:` lines, one killed at its 35-minute cap whatever it printed before; a run that failed shows each case, and one killed at its 10-minute cap ends on a case that started and never passed or failed | a failed case or a compile error is product; a cap reached is a budget to re-measure from the step durations (docs/LAUNCH_GATE.md "The app's XCTest bundle"), never a retry |
 | no predecessor (5, job GREEN with a `::notice::`) | no eligible release carries `app-ios-simulator.zip` and its `.sha256` yet | expected until the first release that attaches them; the fresh and relaunch legs still ran |
+
+Reading a product line: a wait that timed out or met a wrong screen ends
+`on screen: keys [<ARB keys>], <no element | no labelled element | labelled
+elements>; app <state>`. An empty key list with no labelled element and the
+app `runningForeground` means the process is in front and no text was drawn
+(the launch screen before Flutter's first frame, or a frame with none). A key
+list names the screen it
+reached instead (`onboardingFinishSetupError` at a relaunch: the held error
+came back; `commonSettings`: the map). `restored name differs: the field is
+empty` or `not empty` follows the `LAUNCH-GATE-RESTORE <word>` line that names
+the miss (`LATE`, `EMPTY`, `REPLACED`, `UNCHANGED`; docs/LAUNCH_GATE.md "The
+legs").
 
 ## Failure mode 28 — `e2e-relay-management`'s status target is red
 

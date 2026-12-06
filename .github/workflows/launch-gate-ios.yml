@@ -183,8 +183,10 @@ jobs:
         run: bash tooling/e2e/ci/boot-ios-sim.sh "iPhone 17"
 
       # One attempt is three xcodebuild runs of at most 900 s each, their
-      # kill grace and crash-report settle, the probes and the unbounded-work
-      # allowance: 3 x (900 + 30 + 30 + 10) + 180 = 3090 s, under 55 minutes.
+      # kill grace and crash-report settle, a failed run's sample and log read
+      # (25 s and a 2 s grace each), the probes and the unbounded-work
+      # allowance: 3 x (900 + 30 + 30 + 2 x 27 + 10) + 180 = 3252 s, under 55
+      # minutes.
       # A second attempt runs only on rc 3 (retry_on_exit_code), and the runner
       # itself refuses it unless the first attempt started no test case.
       # continue-on-error: rc 5 (no iOS predecessor build yet) is a pass with
