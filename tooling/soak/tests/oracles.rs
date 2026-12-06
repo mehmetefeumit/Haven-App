@@ -34,6 +34,7 @@ use haven_core::relay::live_sync::config::{
 use haven_core::relay::GROUP_RESUBSCRIBE_BUFFER_SECS;
 use tokio::time::{Instant, MissedTickBehavior};
 
+use haven_soak::nemesis::read::{sealed_unheld, ForcedRead};
 use haven_soak::nemesis::types::{Fault, Schedule};
 use haven_soak::oracle::quiescence::{self, PendingReason, Quiescence, Settled};
 use haven_soak::oracle::undecryptable::{self, Probe, StoredRow};
@@ -449,6 +450,92 @@ async fn o2_fails_a_send_held_by_unread_input_that_never_ends() {
     assert!(
         verdict.rc() == Rc::ViolationOrLeak,
         "a circle that cannot send is a finding about the subject"
+    );
+
+    world.teardown().await.expect("teardown");
+}
+
+// ── The random phase's read ─────────────────────────────────────────────────
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_read_whose_peer_stays_held_is_not_made_and_leaves_the_reader_as_it_was() {
+    let mut world = build_world().await;
+    let (reader, peer) = pair(&world);
+    let group = group(&world);
+    let circle = world.circles()[0].tag;
+    let relay = world.relays()[0].tag();
+
+    // The plant: unread input on the peer that nothing takes in, as stored
+    // replay a re-issued REQ has not ended yet looks to its seals.
+    let never_taken_in = nostr::EventId::from_slice(&[8; 32]).expect("32 bytes is an event id");
+    let peer_device = world.device(peer).expect("the peer");
+    peer_device
+        .session()
+        .expect("a session")
+        .hold_pager_commits_for_test(&group, &[never_taken_in]);
+    // The control: the hold is what refuses the seal, not something else.
+    assert!(
+        peer_device
+            .manager()
+            .expect("a manager")
+            .seal_location_for_test(&group, &ProbeToken::mint(9, 1).as_location())
+            .await
+            .is_err(),
+        "a circle holding unread input seals nothing"
+    );
+
+    let made = ForcedRead::make(
+        &mut world,
+        (relay, Fault::ReversePages),
+        (reader, circle),
+        0,
+        POLL * 3,
+    )
+    .await
+    .expect("a held seal is the product's answer, not a broken harness");
+    assert!(
+        made.is_none(),
+        "a read whose fixes could not be sealed was not made, so its fault counts as unmet"
+    );
+    assert!(
+        !world.device(reader).expect("the reader").offline,
+        "the reader was never paused for a read that was not made"
+    );
+
+    world.teardown().await.expect("teardown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_peers_seal_waits_out_a_hold_and_seals_once_its_input_is_taken_in() {
+    let world = build_world().await;
+    let (reader, peer) = pair(&world);
+    let group = group(&world);
+
+    // Held on an event the peer can take in: the reader's own location,
+    // never published, so only the ingest below ends the hold.
+    let held = sealed_now(&world, reader, &group).await;
+    world
+        .device(peer)
+        .expect("the peer")
+        .session()
+        .expect("a session")
+        .hold_pager_commits_for_test(&group, &[held.id]);
+
+    let fix = ProbeToken::mint(9, 2).as_location();
+    let (sealed, taken_in) = tokio::join!(
+        sealed_unheld(
+            &world,
+            peer,
+            &group,
+            &fix,
+            bounds::round_trip(Recovery::Undisturbed)
+        ),
+        world.ingest(peer, &held),
+    );
+    let _ = taken_in.expect("the peer takes the held event in");
+    assert!(
+        sealed.expect("the seal reads").is_some(),
+        "a seal held behind input is made once that input is taken in"
     );
 
     world.teardown().await.expect("teardown");

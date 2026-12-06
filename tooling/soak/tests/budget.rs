@@ -102,10 +102,17 @@ fn scheduled_sends(spec: &ProfileSpec) -> u32 {
 /// acknowledgement window before the walk goes on. A seal held behind input
 /// not yet taken in waits for the hold to end first, unpriced as a probe's
 /// own pre-seal waits are: on a loopback relay it ends when a replay does, and
-/// one that outlives its bound fails the run's floor anyway. A read into a
-/// `REQ` fault adds no term: its pause and resume are unpriced as a scheduled
-/// `go-offline` and `come-online` are, and its arrivals are awaited beside the
-/// slot's probe round, inside that round's bound (`nemesis::read`).
+/// one that outlives its bound fails the run's floor anyway.
+///
+/// A read into a `REQ` fault is NOT priced here, pending the owner's decision
+/// on the budgets it would raise: only its arrival wait runs inside a priced
+/// round, beside the slot's probe (`nemesis::read`). Its pause, the peer's
+/// seal, the resume, the backlog wait, the entry pass and the met check take
+/// wall time outside every priced round — at their bounds 44 s a read, one
+/// read a `pr` seed at most, two a nightly's, three a weekly's. The weekly's
+/// slack pays for them and the nightly's margin absorbs them; `pr`'s worst case
+/// runs past its budget, inside its deadline (`docs/SOAK_LANE.md`, "Traffic
+/// inside the background faults").
 ///
 /// One round-trip budget per ROUND, which is exactly the model
 /// `Arm::deadline` uses — the two halves of a run have to be priced in the same

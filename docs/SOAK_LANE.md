@@ -810,17 +810,31 @@ page; a fix that never arrives is `held-event-lost` and one that arrives twice
 `held-event-repeated`, both rc 1. Which of Rule 12's mechanisms delivers a
 refused relay's fixes — the re-issued `REQ` from its floor or the entry pass's
 refetch by id — is not told apart here; S25 and S17 grade the floor and the
-backoff themselves. The arrivals are collected while the probe round runs, and
-both read bounds are inside the `round_trip(Reconnect)` that round is priced at
-(`nemesis::read`'s own test), so the outcome adds no priced time; a refusal
-slot does take the product's backoff, 22.5–37.5 s, in wall time inside it. The
-pause, the seal and the resume are unpriced, as a scheduled `go-offline` and
-`come-online` are: on a loopback relay they end when the replay does. Priced
-at their bounds instead — the backlog wait (5 s), the entry pass (13 s) and the
-met check (the 9 s subscribe ladder, spent only by a read that missed), before
-the settle a pause waits out — a read would cost at least 27 s, the nightly's
-two at least 54 s against its 9 s of slack: a nightly budget of about 6 300 s
-rather than 6 240, which this change does not take.
+backoff themselves. The peer seals its fixes before the reader pauses and,
+as a send does, waits out a hold on unread input first (bounded at
+`round_trip(Reconnect)`, unpriced as the send's and the probe's identical waits
+are); a hold that outlives the bound leaves the read unmade, the reader
+untouched and its fault unmet, so the phase is rc 3 — what never ends there is
+O2's to grade at the teardown round, over every device.
+
+**The read is not priced, pending the owner's decision.** Only the arrival
+wait runs inside a priced round: it is collected beside the slot's probe
+round, and both read bounds sit inside the `round_trip(Reconnect)` that round
+is priced at (`nemesis::read`'s own test); a refusal slot's backoff,
+22.5–37.5 s, falls inside it too. Everything before it takes wall time OUTSIDE
+every priced round: the pause's settle (8 s, the commit settle window, which the
+fault phase reaches only from the world's build), the resume's subscribe ladder
+(9 s), the backlog wait (5 s), the entry pass (`round_trip(Undisturbed)`, 13 s)
+and the met check (the 9 s ladder, spent only by a read that missed) — 44 s a
+read at those bounds. A seed draws at most one read on `pr`, two on the nightly
+and three on the weekly (one read slot per relay plane), so the worst case is
+44 s, 88 s and 132 s. Against what each budget leaves after its priced work and
+margin — 3.25 s on `pr` (1 286.75 s priced, 30 s margin, 1 320 s budget), 9 s
+on the nightly (5 931 s, 300 s, 6 240 s), 4 977.25 s on the weekly (10 322.75 s,
+900 s, 16 200 s) — the weekly pays for its reads, the nightly's come out of its
+margin (6 019 s of work under a 6 240 s budget), and `pr`'s worst case runs
+10.75 s past its budget, inside the 60 s between it and the 23 m deadline.
+Priced, the smallest budgets are 1 380 s for `pr` and 6 360 s for the nightly.
 
 A COMMIT during a random fault is not scheduled. Its outcome is a function of
 the fault class — rolled back on a proven refusal, pending and re-sent on the
@@ -1528,7 +1542,7 @@ Three numbers that are easy to conflate, and are not the same thing:
 
 | Number | What it is |
 |---|---|
-| **1320 s** (`pr`) | the RUN budget: the work the profile TOML declares — the ARMS *and* the background nemesis phase the driver walks before them. `tests/budget.rs` proves Σ(derived deadline of every declared arm) + Σ(one graded round per scheduled probe, one connect and acknowledgement window per location sent into a fault, plus the teardown round; a read into a `REQ` fault is graded inside its slot's round and adds no term) + margin fits it |
+| **1320 s** (`pr`) | the RUN budget: the work the profile TOML declares — the ARMS *and* the background nemesis phase the driver walks before them. `tests/budget.rs` proves Σ(derived deadline of every declared arm) + Σ(one graded round per scheduled probe, one connect and acknowledgement window per location sent into a fault, plus the teardown round) + margin fits it. A read into a `REQ` fault is not in that sum, pending the owner's decision: up to 44 s a read of its wall time falls outside every priced round ("Traffic inside the background faults") |
 | **23m** | the inner DEADLINE, the budget plus twice the margin so a hung run is killed with time left to finalise. `run-with-deadline.sh` prints which bound fired and its number, where a bare `timeout` would leave an anonymous 124 |
 | **25 / 65 min** | the drive step's cap and the job's |
 

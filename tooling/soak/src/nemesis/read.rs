@@ -28,10 +28,14 @@
 //! S19's reordering bound for a doubled or reversed page. A fix that never
 //! arrives is [`Finding::HeldEventLost`], one that arrives twice
 //! [`Finding::HeldEventRepeated`]. The arrivals are collected while the probe
-//! round runs, so the wait ends inside the round the budget already prices.
+//! round runs, so that wait ends inside the round the budget prices; what
+//! comes before it — the peer's seal, the pause, the resume and its entry —
+//! takes wall time no priced round pays for (`tests/budget.rs`).
 
 use std::time::Duration;
 
+use haven_core::location::LocationMessage;
+use haven_core::nostr::mls::types::GroupId;
 use haven_core::relay::live_sync::LiveSyncEvent;
 use nostr::{Event, EventId};
 use tokio::sync::broadcast::error::TryRecvError;
@@ -71,6 +75,12 @@ impl ForcedRead {
     /// Makes `reader` read `circle` through `relay` while `fault` stands on
     /// it; `ordinal` keeps this read's fixes apart from every other read's.
     ///
+    /// `None` when the peer's seals stayed held past `seal_bound`, with the
+    /// reader untouched: the read was not made, so its fault counts as unmet
+    /// and the walk's floor answers rc 3 — the run proved too little about
+    /// it. A hold that never ends is the send path's own subject, graded by
+    /// O2 at the teardown round over every device, not by this read.
+    ///
     /// # Errors
     ///
     /// [`RigError::ShapeMismatch`] for a world with no peer to seal the fixes,
@@ -80,7 +90,8 @@ impl ForcedRead {
         (relay, fault): (RelayTag, Fault),
         (reader, circle): (DeviceTag, CircleTag),
         ordinal: u32,
-    ) -> Result<Self, RigError> {
+        seal_bound: Duration,
+    ) -> Result<Option<Self>, RigError> {
         let tags: Vec<DeviceTag> = world.devices().iter().map(|device| device.tag).collect();
         let at = tags
             .iter()
@@ -93,20 +104,21 @@ impl ForcedRead {
         let group = world.circle(circle)?.mls_group_id().clone();
         let routing = *world.circle(circle)?.nostr_group_id();
 
-        world.device_mut(reader)?.go_offline().await?;
         let fixes: Vec<ProbeToken> = (0..FIXES_PER_READ)
             .map(|index| ProbeToken::mint(READ_ROUND, ordinal * FIXES_PER_READ + index))
             .collect();
+        // Sealed before the reader pauses, so a read not made leaves it as it
+        // was; nothing leaves the peer until the store below.
+        let deadline = Instant::now() + seal_bound;
         let mut sealed: Vec<Event> = Vec::with_capacity(fixes.len());
         for fix in &fixes {
-            let (event, _, _) = world
-                .device(peer)?
-                .manager()?
-                .seal_location_for_test(&group, &fix.as_location())
-                .await
-                .map_err(|_| RigError::Core(Step::Publish))?;
-            sealed.push(event);
+            let left = deadline.saturating_duration_since(Instant::now());
+            match sealed_unheld(world, peer, &group, &fix.as_location(), left).await? {
+                Some(event) => sealed.push(event),
+                None => return Ok(None),
+            }
         }
+        world.device_mut(reader)?.go_offline().await?;
         let plane = world
             .relays()
             .iter()
@@ -121,7 +133,7 @@ impl ForcedRead {
         let closed_before = refusals(&plane.ledger().closed_to(reader), fault);
 
         let bus = world.device(reader)?.engine()?.bus().subscribe();
-        let deadline = Instant::now() + bound(fault);
+        let arrivals_due = Instant::now() + bound(fault);
         world.device_mut(reader)?.come_online().await?;
         world.device(reader)?.take_in_replay().await?;
 
@@ -147,16 +159,16 @@ impl ForcedRead {
         .await?
         .is_some();
 
-        Ok(Self {
+        Ok(Some(Self {
             reader,
             circle,
             fixes,
             sender: world.device(peer)?.pubkey_hex(),
             routing,
             bus,
-            deadline,
+            deadline: arrivals_due,
             met,
-        })
+        }))
     }
 
     /// Whether the read met its fault on the wire.
@@ -224,6 +236,51 @@ pub fn fault_due(due: &[Op]) -> Option<(RelayTag, Fault)> {
     })
 }
 
+/// `location` sealed by `device` for `group` once nothing holds the circle's
+/// seals, or `None` if something still does at `bound`.
+///
+/// Ticks are counted, not slept through, so a read can land just as a pool
+/// reconnect re-issues the peer's REQ, whose stored replay holds every seal
+/// for the circle until it is taken in (Security Rule 10,
+/// `SendHeld::StoredInput`); the product's answer is to seal once the hold has
+/// ended, and the driver's send waits it out the same way. The test-only seal
+/// answers every deferral alike, so a deferral the waits do not end is tried
+/// again at the poll's pace until `bound`.
+///
+/// # Errors
+///
+/// [`RigError`] if `device` has no session or engine.
+pub async fn sealed_unheld<T: TimelineSink, L: LogDrain>(
+    world: &ScenarioWorld<T, L>,
+    device: DeviceTag,
+    group: &GroupId,
+    location: &LocationMessage,
+    bound: Duration,
+) -> Result<Option<Event>, RigError> {
+    let sender = world.device(device)?;
+    let deadline = Instant::now() + bound;
+    let left = || deadline.saturating_duration_since(Instant::now());
+    let mut ticker = tokio::time::interval(READ_POLL);
+    ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    loop {
+        if sender.entry_pass_ended(left()).await?
+            && sender.unread_input_taken_in(group, left()).await?
+        {
+            if let Ok((event, _, _)) = sender
+                .manager()?
+                .seal_location_for_test(group, location)
+                .await
+            {
+                return Ok(Some(event));
+            }
+        }
+        if left().is_zero() {
+            return Ok(None);
+        }
+        ticker.tick().await;
+    }
+}
+
 /// How long a read's fixes may take to arrive once the reader resumes.
 fn bound(fault: Fault) -> Duration {
     match fault {
@@ -245,11 +302,139 @@ fn refusals(messages: &[String], fault: Fault) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::{bound, fault_due, refusals};
+    use std::time::Duration;
+
+    use haven_core::relay::live_sync::LiveSyncEvent;
+    use tokio::sync::broadcast;
+    use tokio::time::Instant;
+
+    use super::{bound, fault_due, refusals, ForcedRead, READ_ROUND};
     use crate::nemesis::generator::REQ_FAULTS;
     use crate::nemesis::types::{ClosedPrefix, Fault, Op};
-    use crate::oracle::{bounds, Recovery};
-    use crate::rig::{DeviceTag, RelayTag};
+    use crate::oracle::{bounds, Finding, ProbeToken, Recovery, Verdict};
+    use crate::rig::{CircleTag, DeviceTag, RelayTag};
+
+    const ROUTING: [u8; 32] = [4; 32];
+    const PEER: &str = "peer";
+
+    /// A read of two fixes whose bus is `bus`, due at `deadline`.
+    fn read(bus: broadcast::Receiver<LiveSyncEvent>, deadline: Instant) -> ForcedRead {
+        ForcedRead {
+            reader: DeviceTag::new(0),
+            circle: CircleTag::new(0),
+            fixes: vec![
+                ProbeToken::mint(READ_ROUND, 0),
+                ProbeToken::mint(READ_ROUND, 1),
+            ],
+            sender: PEER.to_owned(),
+            routing: ROUTING,
+            bus,
+            deadline,
+            met: true,
+        }
+    }
+
+    /// Fix `index` of the read, delivered from `sender` on `routing`.
+    fn arrival(index: u32, sender: &str, routing: [u8; 32]) -> LiveSyncEvent {
+        LiveSyncEvent::Location {
+            nostr_group_id: routing.to_vec(),
+            sender_pubkey: sender.to_owned(),
+            content: ProbeToken::mint(READ_ROUND, index)
+                .as_location()
+                .to_string()
+                .expect("a location serialises"),
+            event_created_at_secs: 0,
+        }
+    }
+
+    /// The verdict of a read whose bus carried exactly `arrivals`, with
+    /// `wait` left before its deadline.
+    async fn graded(arrivals: Vec<LiveSyncEvent>, wait: Duration) -> Verdict {
+        let (bus, rx) = broadcast::channel(16);
+        for event in arrivals {
+            bus.send(event).expect("the read is subscribed");
+        }
+        read(rx, Instant::now() + wait).graded().await
+    }
+
+    const HELD: Verdict = Verdict::Failed(Finding::HeldEventLost {
+        device: DeviceTag::new(0),
+        circle: CircleTag::new(0),
+    });
+
+    #[tokio::test]
+    async fn a_read_holds_when_each_fix_arrives_once() {
+        let verdict = graded(
+            vec![arrival(1, PEER, ROUTING), arrival(0, PEER, ROUTING)],
+            Duration::from_mins(1),
+        )
+        .await;
+        assert!(
+            verdict == Verdict::Holds,
+            "out of order, once each, is a held read"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_fix_arriving_twice_is_a_repeated_held_event() {
+        let verdict = graded(
+            vec![
+                arrival(0, PEER, ROUTING),
+                arrival(0, PEER, ROUTING),
+                arrival(1, PEER, ROUTING),
+            ],
+            Duration::from_mins(1),
+        )
+        .await;
+        assert!(
+            verdict
+                == Verdict::Failed(Finding::HeldEventRepeated {
+                    device: DeviceTag::new(0),
+                    circle: CircleTag::new(0),
+                }),
+            "a doubled page the product did not de-duplicate reaches the app twice"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_fix_that_never_arrives_is_a_lost_held_event() {
+        // Already due, so the grade reads what the bus holds and stops.
+        let verdict = graded(vec![arrival(0, PEER, ROUTING)], Duration::ZERO).await;
+        assert!(verdict == HELD, "one fix of two arrived");
+    }
+
+    #[tokio::test]
+    async fn only_the_peers_fixes_in_the_read_circle_count() {
+        let verdict = graded(
+            vec![
+                arrival(0, PEER, ROUTING),
+                arrival(1, "another", ROUTING),
+                arrival(1, PEER, [5; 32]),
+            ],
+            Duration::ZERO,
+        )
+        .await;
+        assert!(
+            verdict == HELD,
+            "a fix carried by another sender or another circle is not the read's"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_bus_that_lagged_cannot_say_what_arrived() {
+        let (bus, rx) = broadcast::channel(1);
+        for event in [arrival(0, PEER, ROUTING), arrival(1, PEER, ROUTING)] {
+            bus.send(event).expect("the read is subscribed");
+        }
+        let verdict = read(rx, Instant::now()).graded().await;
+        assert!(
+            verdict
+                == Verdict::Failed(Finding::DeliveryEvidenceLost {
+                    to: DeviceTag::new(0)
+                }),
+            "an arrival the bus dropped is evidence lost, not a fix lost"
+        );
+    }
 
     #[test]
     fn every_read_waits_inside_the_probe_round_it_is_graded_beside() {

@@ -567,10 +567,15 @@ impl Run {
             if let Some(target) = report.read_requested {
                 let due: Vec<Op> = due.iter().map(|op| op.op).collect();
                 if let (true, Some(fault)) = (fired, read::fault_due(&due)) {
-                    let made = ForcedRead::make(world, fault, target, reads).await?;
+                    // The peer's seals wait out a hold as a send's do, at the
+                    // same bound.
+                    let seal_bound = bounds::round_trip(Recovery::Reconnect);
+                    let made = ForcedRead::make(world, fault, target, reads, seal_bound).await?;
                     reads += 1;
-                    met_faults += usize::from(made.met());
-                    pending = Some(made);
+                    if let Some(made) = made {
+                        met_faults += usize::from(made.met());
+                        pending = Some(made);
+                    }
                 }
             }
             if report.probe_requested {
