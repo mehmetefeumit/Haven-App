@@ -269,7 +269,7 @@ rust_builder|src/test_keyring.rs|81          # measured 83.33% (5/6)
 # percentage point is 42 lines, so a single new uncovered file still moves this
 # row several points. That is exactly what the two points of headroom are for,
 # and why this row must never be pinned tight.
-flutter|lib/src/services/|84                 # measured 86.08% (4101/4764); was 46 (48.96%) before the
+flutter|lib/src/services/|85                 # measured 87.54% (4400/5026); was 46 (48.96%) before the
                                              # location-access gate, clock-skew detector and
                                              # session/cursor work brought their own tests
 
