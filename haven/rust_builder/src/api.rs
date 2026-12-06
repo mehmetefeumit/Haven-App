@@ -10964,7 +10964,10 @@ impl RelayManagerFfi {
                 // so it supersedes even when a maintenance cycle fires in the same
                 // second as a manual edit whose event hasn't propagated to the
                 // probed relays yet (NIP-01 replaceable-event determinism). A
-                // failed lookup falls back to now() — no worse than before.
+                // failed lookup falls back to now(): a list then not dated after
+                // a removal's deletion is lost only where that deletion lands, as
+                // if this pass had not signed, until a later pass heals it there;
+                // not signing would also leave the kept relays the old list.
                 let kind_u16 = kind.as_u16();
                 let last_published_at = {
                     let cm = circle_mgr.clone();

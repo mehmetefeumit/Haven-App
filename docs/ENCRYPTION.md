@@ -4,8 +4,9 @@ A factual inventory of the cryptography Haven uses and the open-source libraries
 that provide it. All cryptography runs in the Rust core (`haven-core`) and is
 exposed to the Flutter app via `flutter_rust_bridge`; the Dart side performs no
 cryptography of its own (it only persists secrets through OS secure storage — see
-§5). Versions below are taken from `haven-core/Cargo.lock` and
-`haven/rust_builder/Cargo.toml`.
+§5). Versions below are taken from `haven-core/Cargo.lock`, with the app's
+lockfile (`haven/rust_builder/Cargo.lock`) noted where it differs, and the Dart
+package's from `haven/pubspec.yaml`.
 
 ---
 
@@ -114,7 +115,7 @@ platform secure storage:
 | `poly1305` | 0.8.0 | Poly1305 MAC | https://github.com/RustCrypto/universal-hashes |
 | `ed25519-dalek` | 2.2.0 | Ed25519 signatures (MLS) | https://github.com/dalek-cryptography/curve25519-dalek |
 | `x25519-dalek` | 2.0.1, 3.0.0 | X25519 ECDH (MLS) | https://github.com/dalek-cryptography/curve25519-dalek |
-| `curve25519-dalek` | 4.1.3, 5.0.0 | Curve25519 field/group ops | https://github.com/dalek-cryptography/curve25519-dalek |
+| `curve25519-dalek` | 4.1.3, 5.1.0 | Curve25519 field/group ops | https://github.com/dalek-cryptography/curve25519-dalek |
 | `secp256k1` | 0.29.1 | secp256k1 Schnorr/ECDH (Nostr) | https://github.com/rust-bitcoin/rust-secp256k1 |
 | `bitcoin_hashes` | 0.14.1 | Hashes for Nostr/secp256k1 | https://github.com/rust-bitcoin/rust-bitcoin |
 | `sha2` | 0.10.9, 0.11.0 | SHA-256/512 | https://github.com/RustCrypto/hashes |
@@ -123,8 +124,8 @@ platform secure storage:
 | `pbkdf2` | 0.12.2 | PBKDF2 (also used by SQLCipher via OpenSSL) | https://github.com/RustCrypto/password-hashes |
 | `aead` | 0.5.2 | AEAD traits | https://github.com/RustCrypto/traits |
 | `libcrux-ml-kem` | 0.0.10 | ML-KEM (post-quantum; alt MLS suites, unused) | https://github.com/cryspen/libcrux |
-| `zeroize` | 1.9.0 | Secret zeroization | https://github.com/RustCrypto/utils/tree/master/zeroize |
-| `rustls` | 0.23.45 | TLS for relay connections | https://github.com/rustls/rustls |
+| `zeroize` | 1.9.0 (1.9.2 in the app's lockfile) | Secret zeroization | https://github.com/RustCrypto/utils/tree/master/zeroize |
+| `rustls` | 0.23.46 | TLS for relay connections | https://github.com/rustls/rustls |
 | `ring` | 0.17.14 | rustls crypto backend | https://github.com/briansmith/ring |
 | `rusqlite` | 0.40.1 | SQLite bindings | https://github.com/rusqlite/rusqlite |
 | `libsqlite3-sys` | 0.38.1, git `5ae7fdf` | SQLCipher 4.17 (bundled, vendored OpenSSL) | https://github.com/rusqlite/rusqlite |
