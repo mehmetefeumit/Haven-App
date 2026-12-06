@@ -195,7 +195,7 @@ void go() {
         ),
         (
           file: 'lib/src/providers/relay_preferences_provider.dart',
-          member: '_scrubDroppedRelay',
+          member: '_deliverScrubThenDisconnect',
           method: 'publishEvent',
         ),
       }, reason: 'a ladder site that disappeared either lost its retries or '

@@ -301,12 +301,15 @@ logscan-exit cleanup#1/lib:logscan_gate_dir#1 charge @
 # lane runs several drives, and one drive's bound is below the deadline.
 # ---------------------------------------------------------------------------
 
-reaper e2e-integration.yml::e2e_integration eight targets, each a full run-single-avd-scenario.sh; the deadline reaps a degraded run, the per-target drive timeout names a hung target
+reaper e2e-integration.yml::e2e_integration nine targets, each a full run-single-avd-scenario.sh; the deadline reaps a degraded run, the per-target drive timeout names a hung target
 reaper e2e-relay-management.yml::e2e_relay_management five targets over two runner invocations, each target up to two run-single-avd-scenario.sh runs; the deadline reaps a degraded run, the per-target drive timeout names a hung target
 reaper e2e-background-catchup.yml::e2e_background_catchup three phase drives, a guest reboot and marker waits; sized from measurement, the per-phase drive timeout names a hung phase
 
 unit tooling/e2e/ci/run-integration-tests.sh
 strfry run_one#1/bash:start-strfry.sh#1 charge @ times ARGC
+# The plane stores start for one target only; charged for every target, an
+# over-count the reaper lane's sum absorbs.
+planes run_one#1/start_plane_relays#1/bash:start-strfry.sh#1 charge @ times ARGC * PLANE_RELAYS
 target run_one#1/bash:run-single-avd-scenario.sh#1 charge @ times ARGC
 logscan lib:logscan_gate_dir#1 charge @
 

@@ -23,10 +23,12 @@
 //! weaker claim rather than a slower one. Both are written as a bounded wait for
 //! the re-issue: a run that produces one early stops immediately and reports it.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use haven_core::relay::live_sync::Claim;
 
+use crate::clock::WallNow;
 use crate::nemesis::types::{ClosedPrefix, Fault};
 use crate::oracle::bounds;
 use crate::oracle::vacuity::{ExpectationFloor, Observed};
@@ -245,39 +247,44 @@ async fn full_intake<T: TimelineSink, L: LogDrain>(
     // so the REQ this device really opened is never told its stored page ended
     // — which is precisely the "silent group REQ" the health probe counts.
     apply(world, plane, Fault::EoseForAnotherSubscription).await?;
+    // The product opens a REQ's window at the whole Unix second it issues the
+    // REQ in and re-issues once its clock reads that second plus the window —
+    // up to a second before the window has run in real time. So the window
+    // closes at that second, counted from one read before the REQ goes out.
+    let window_end = WallNow::now()
+        .secs()
+        .saturating_add(i64::try_from(bounds::silence_window().as_secs()).unwrap_or(i64::MAX));
     resubscribe(world, device).await?;
-    let mut canaries = 0_usize;
 
-    // 1. Nothing is re-issued while the window is still running, health tick or
-    //    no health tick.
+    // Health ticks driven throughout, as the app drives them. A re-issue is
+    // early only if the clock, read after it was seen, still says the window
+    // is open. The bound is the window, the turnover of the second the REQ
+    // may have gone out in after the read, the re-issue's own ladder and the
+    // settle its REQ takes to be counted at the relay.
     let before = reqs(world, plane)?;
-    let quiet = stayed_absent(bounds::silence_window(), || async {
-        let _ = world
-            .device(device)?
-            .engine()?
-            .maintain_subscription_health(Claim::Foreground)
-            .await;
-        Ok(reqs(world, plane)? > before)
-    })
+    let early = AtomicBool::new(false);
+    let reissued = await_condition(
+        bounds::silence_window()
+            + bounds::wall_second_turnover()
+            + bounds::subscribe_ladder()
+            + bounds::settle(),
+        || async {
+            let _ = world
+                .device(device)?
+                .engine()?
+                .maintain_subscription_health(Claim::Foreground)
+                .await;
+            let reissued = reqs(world, plane)? > before;
+            if reissued {
+                early.store(WallNow::now().secs() < window_end, Ordering::Relaxed);
+            }
+            Ok(reissued)
+        },
+    )
     .await?;
-    if quiet {
-        canaries += 1;
-    }
-
-    // 2. …and once it is up, the next health tick re-issues it.
-    let _ = world
-        .device(device)?
-        .engine()?
-        .maintain_subscription_health(Claim::Foreground)
-        .await;
-    if await_condition(bounds::subscribe_ladder() + bounds::settle(), || async {
-        Ok(reqs(world, plane)? > before)
-    })
-    .await?
-    {
-        canaries += 1;
-    }
-    Ok(canaries)
+    // 1. Nothing was re-issued while the window was still running…
+    // 2. …and once it was up, a health tick re-issued it.
+    Ok(usize::from(!early.load(Ordering::Relaxed)) + usize::from(reissued))
 }
 
 /// The `CLOSED` messages one plane wrote towards the client.

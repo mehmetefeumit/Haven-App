@@ -207,6 +207,26 @@ class AppLocalizationsJa extends AppLocalizations {
   String get settingsAboutTitle => 'このアプリについて';
 
   @override
+  String get diagnosticReportTitle => '診断レポート';
+
+  @override
+  String get diagnosticReportIntro =>
+      'この端末での共有、招待、リレーの動作状況を短くまとめたもので、不具合を報告するときに添えることができます。Haven の開発チームが読めるよう、レポート自体は英語で書かれています。';
+
+  @override
+  String get diagnosticReportPrivacy =>
+      'このレポートには、名前、位置情報、鍵、リレーのアドレスは含まれません。Haven がこのレポートをどこかに送信することは決してありません。誰に見せるかは、あなたが決めます。';
+
+  @override
+  String get diagnosticReportBuilding => 'レポートを準備しています';
+
+  @override
+  String get diagnosticReportCopy => 'レポートをコピー';
+
+  @override
+  String get diagnosticReportCopied => 'レポートをコピーしました';
+
+  @override
   String get settingsDebugOverlayTitle => 'デバッグログのオーバーレイ';
 
   @override

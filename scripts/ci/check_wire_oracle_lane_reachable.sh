@@ -623,9 +623,11 @@ check_logscan_is_on() { # <records> <file> <job>
 #   (b) each C8 invocation names exactly the route listen ports — a route with
 #       no role is traffic C8 cannot place (its META-FLOOR, read as a scenario
 #       fault), a role on a port no route serves is a dead declaration;
-#   (c) C8 sits ABOVE the first `inputs.live_sync` line of its step — the C5
-#       gate. Below it, it inherits C5's poll-path skip and the poll variant
-#       is never judged.
+#   (c) C8 sits ABOVE the first `inputs.live_sync` line of its step, where
+#       the step branches on the variant (C5's poll-path skip until
+#       2026-11-28, its C5.1 waiver since). Below it, C8 is one edit away from
+#       inheriting whatever that branch skips, and the poll variant from never
+#       being judged.
 # ---------------------------------------------------------------------------
 check_planes_cover_routes() { # <records> <file> <job>
   local records="$1" file="$2" job="$3"
@@ -659,7 +661,7 @@ check_planes_cover_routes() { # <records> <file> <job>
     gate="$(step_records "${records}" "${file}" "${job}" "${step}" \
               | awk -F'\t' '$5 ~ /inputs[.]live_sync/ {print $4}' | sort -n | head -1)"
     if [[ -n "${gate}" ]] && (( gate < at )); then
-      violation "${file}:${job}: check-wire-planes.sh (line ${at}) sits below the step's first inputs.live_sync line (line ${gate}). That line is C5's poll-path gate; C8 below it is skipped with C5 and the poll variant is never judged."
+      violation "${file}:${job}: check-wire-planes.sh (line ${at}) sits below the step's first inputs.live_sync line (line ${gate}). That line is where the step branches on the variant; C8 below it is skipped with whatever that branch skips, and the poll variant is never judged."
     fi
   done < <(awk -F'\t' -v re="${PLANES_RE}" '$5 ~ re' <<<"${jr}" | drop_self_tests)
 }
