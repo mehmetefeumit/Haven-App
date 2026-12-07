@@ -468,11 +468,21 @@ impl Ledger {
     /// own on this plane was sent nothing through one.
     #[must_use]
     pub fn delivered_to(&self, device: DeviceTag, event_id: &EventId) -> bool {
+        self.delivered_to_count(device, event_id) > 0
+    }
+
+    /// How many `EVENT` frames naming `event_id` were written towards
+    /// `device`'s OWN endpoint — the per-device half of [`Self::delivered`],
+    /// for an arm whose claim is about what ONE device was sent.
+    #[must_use]
+    pub fn delivered_to_count(&self, device: DeviceTag, event_id: &EventId) -> usize {
         self.with(|inner| {
             inner
                 .delivered
                 .get(event_id)
-                .is_some_and(|endpoints| endpoints.contains_key(&Some(device)))
+                .and_then(|endpoints| endpoints.get(&Some(device)))
+                .copied()
+                .unwrap_or(0)
         })
     }
 
@@ -954,6 +964,12 @@ mod tests {
         ledger.note_delivered(None, an_event_id(2));
         assert!(ledger.delivered_to(alice, &an_event_id(1)));
         assert!(ledger.delivered_to(bob, &an_event_id(1)));
+        assert!(
+            ledger.delivered_to_count(alice, &an_event_id(1)) == 1
+                && ledger.delivered_to_count(bob, &an_event_id(1)) == 2
+                && ledger.delivered_to_count(carol, &an_event_id(1)) == 0,
+            "each endpoint's own frames are counted, never another's"
+        );
         assert!(
             !ledger.delivered_to(carol, &an_event_id(1)),
             "a device whose endpoint never carried the frame was not sent it, whatever the \

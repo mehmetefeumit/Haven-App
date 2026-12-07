@@ -15,8 +15,10 @@
 //! which answers a second ingest of the same MLS content with a stale-already-
 //! seen outcome. The duplicate arm therefore reaches it through a RESTART, which
 //! is what resets the in-memory tracker, and its floor demands the two `EVENT`
-//! frames in the plane's ledger — without them the arm would be asserting a
-//! dedup nothing exercised.
+//! frames the plane wrote towards the restarted receiver's own endpoint —
+//! without them the arm would be asserting a dedup nothing exercised — and
+//! reads the application's count only once the restarted engine has taken in
+//! the copy its new pool handed on.
 //!
 //! # The commit-gap arm
 //!
@@ -217,14 +219,17 @@ async fn duplicate<T: TimelineSink, L: LogDrain>(
     // The restart is the mechanism: it resets the pool's in-memory id tracker,
     // which is the only Phase-1 way a repeat reaches Haven's own dedup at all.
     // The doubling fault makes the replayed page carry each event twice, so the
-    // ledger can show the two frames the floor demands.
+    // receiver's own endpoint can show the two frames the floor demands.
+    let before = delivered_to(world, plane, receiver, &id)?;
     apply(world, plane, Fault::DoubleEveryEvent).await?;
     kill_and_reopen(world.device_mut(receiver)?, KillKind::Hard).await?;
 
     let mut canaries = 0_usize;
-    // 1. Two `EVENT` frames really crossed towards the client.
+    // 1. Two `EVENT` frames of the replayed page really crossed towards the
+    //    restarted receiver's own endpoint. Counted per device, because the
+    //    plane-wide sum already holds the other members' live copies.
     if await_condition(bounds::round_trip(Recovery::Undisturbed), || async {
-        Ok(delivered(world, plane, &id)? >= 2)
+        Ok(delivered_to(world, plane, receiver, &id)? >= before + 2)
     })
     .await?
     {
@@ -232,9 +237,33 @@ async fn duplicate<T: TimelineSink, L: LogDrain>(
     }
     // 2. …and the application still applied it once. Haven's own dedup — the
     //    engine's message store — is the layer this asserts; the pool's LRU was
-    //    reset by the restart.
+    //    reset by the restart, and absorbs every later copy on the new client.
+    //    Read only once the restarted engine has taken in the copy the pool
+    //    handed on: its worker received it, the REQs its start opened settled
+    //    (the serial worker ingests what a relay sent ahead of its `EOSE`
+    //    before it records the endpoint settled), the entry pass ended, and the
+    //    circle holds no stored replay unread.
+    let taken_in = await_condition(bounds::round_trip(Recovery::Undisturbed), || async {
+        Ok(world
+            .device(receiver)?
+            .engine()?
+            .group_events_taken_in_for_test()
+            .contains(&id))
+    })
+    .await?
+        && world.device(receiver)?.take_in_replay().await?
+        && world
+            .device(receiver)?
+            .unread_input_taken_in(
+                world.circle(circle_tag)?.mls_group_id(),
+                bounds::round_trip(Recovery::Undisturbed),
+            )
+            .await?;
     world.drain_buses();
-    if first_arrived && deliveries_for(world.device(receiver)?, circle_tag) == applied_once {
+    if taken_in
+        && first_arrived
+        && deliveries_for(world.device(receiver)?, circle_tag) == applied_once
+    {
         canaries += 1;
     }
     Ok(canaries)
@@ -687,10 +716,12 @@ async fn arrival_order(
     }
 }
 
-/// How many `EVENT` frames one plane wrote towards the client for `event`.
-fn delivered<T: TimelineSink, L: LogDrain>(
+/// How many `EVENT` frames one plane wrote towards `device`'s own endpoint
+/// for `event`.
+fn delivered_to<T: TimelineSink, L: LogDrain>(
     world: &ScenarioWorld<T, L>,
     plane: RelayTag,
+    device: DeviceTag,
     event: &EventId,
 ) -> Result<usize, RigError> {
     Ok(world
@@ -699,7 +730,7 @@ fn delivered<T: TimelineSink, L: LogDrain>(
         .find(|candidate| candidate.tag() == plane)
         .ok_or(RigError::UnknownTarget)?
         .ledger()
-        .delivered(event))
+        .delivered_to_count(device, event))
 }
 
 /// How many `EOSE` frames one plane wrote towards the client.
