@@ -14,11 +14,13 @@
 //! The layer this scenario is about is Haven's own: the engine's message store,
 //! which answers a second ingest of the same MLS content with a stale-already-
 //! seen outcome. The duplicate arm therefore reaches it through a RESTART, which
-//! is what resets the in-memory tracker, and its floor demands the two `EVENT`
-//! frames the plane wrote towards the restarted receiver's own endpoint —
-//! without them the arm would be asserting a dedup nothing exercised — and
-//! reads the application's count only once the restarted engine has taken in
-//! the copy its new pool handed on.
+//! is what resets the in-memory tracker. Its floor demands two things: the two
+//! `EVENT` frames the plane wrote towards the restarted receiver's own
+//! endpoint, which show the doubling fault fired on the replayed page; and that
+//! the restarted engine took in the one copy its new pool handed on (the pool
+//! absorbs the twin), which is what exercises Haven's dedup — without it the
+//! arm would be asserting a dedup nothing reached. The application's count is
+//! read only after that.
 //!
 //! # The commit-gap arm
 //!
