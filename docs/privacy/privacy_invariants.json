@@ -4024,7 +4024,8 @@
       "symbols": [],
       "tests": [],
       "guards": [
-        "scripts/ci/check_m7_native_wake_guards.sh"
+        "scripts/ci/check_m7_native_wake_guards.sh",
+        "scripts/ci/check_no_google_services.sh"
       ],
       "note": "Backed by check 9b of that guard — the analytics/crash-reporting/advertising dependency surface, the sibling of check 9's push ban. Refuses such a dependency in every position that reaches a build (pubspec direct AND dev, the transitive pubspec.lock, both Cargo manifests and lockfiles, every haven/android build file, AndroidManifest components, Info.plist keys, PrivacyInfo.xcprivacy, a Podfile when present, and marker config files whose presence alone is an SDK). It cannot see a hand-rolled http.post of usage data, an SDK vendored inside another plugin's native artifact, or a Gradle coordinate assembled from variables."
     },
@@ -6250,6 +6251,9 @@
         "scripts/ci/check_release_log_silencer.sh",
         "scripts/ci/check_native_log_allowlist.sh",
         "scripts/ci/check_soak_test_only.sh",
+        "scripts/ci/check_no_tracing_sink.sh",
+        "scripts/ci/check_no_forensic_recorder.sh",
+        "scripts/ci/check_sqlcipher_logger_omitted.sh",
         "tooling/e2e/ci/scan-logs.sh#workflow=e2e-ios.yml",
         "tooling/e2e/ci/scan-logs.sh#workflow=e2e-android.yml"
       ]
