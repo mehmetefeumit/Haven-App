@@ -29,8 +29,9 @@
 //! arrives is [`Finding::HeldEventLost`], one that arrives twice
 //! [`Finding::HeldEventRepeated`]. The arrivals are collected while the probe
 //! round runs, so that wait ends inside the round the budget prices; what
-//! comes before it — the peer's seal, the pause, the resume and its entry —
-//! takes wall time no priced round pays for (`tests/budget.rs`).
+//! comes before it — the pause, the resume, its entry and the met check — is
+//! priced on its own at [`cost`] (`tests/budget.rs`), and the peer's seal
+//! waits out a hold unpriced, as a send's does.
 
 use std::time::Duration;
 
@@ -279,6 +280,23 @@ pub async fn sealed_unheld<T: TimelineSink, L: LogDrain>(
         }
         ticker.tick().await;
     }
+}
+
+/// What one read costs outside the probe round it is graded beside, at the
+/// bounds of [`ForcedRead::make`]'s waits.
+///
+/// The pause's settle (the window alone: the walk commits nothing, so the
+/// product's cap for commits that keep arriving is never reached), the
+/// resume's subscribe ladder, [`take_in_replay`](crate::rig::SimDevice::take_in_replay)'s
+/// backlog wait and entry pass, and the met check's poll, which a fault met
+/// ends at once.
+#[must_use]
+pub fn cost() -> Duration {
+    bounds::settle()
+        + bounds::subscribe_ladder()
+        + bounds::burst_backlog_wait()
+        + bounds::round_trip(Recovery::Undisturbed)
+        + bounds::subscribe_ladder()
 }
 
 /// How long a read's fixes may take to arrive once the reader resumes.
