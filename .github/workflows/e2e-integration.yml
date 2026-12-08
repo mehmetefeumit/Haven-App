@@ -395,7 +395,7 @@ jobs:
       # green run still surfaces skips.
       - name: Upload integration artifacts
         if: always()
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: e2e-integration-${{ github.run_id }}
           path: |

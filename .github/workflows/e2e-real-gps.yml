@@ -391,7 +391,7 @@ jobs:
       # verified permission dump as evidence.
       - name: Upload real-GPS artifacts
         if: always()
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: e2e-real-gps-${{ github.run_id }}
           path: |

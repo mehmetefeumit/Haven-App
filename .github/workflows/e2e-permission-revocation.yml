@@ -397,7 +397,7 @@ jobs:
       # recorded evidence.
       - name: Upload permission-revocation artifacts
         if: always()
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: e2e-permission-revocation-${{ github.run_id }}
           path: |

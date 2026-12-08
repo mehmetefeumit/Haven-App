@@ -375,7 +375,7 @@ jobs:
       # ACCESS_BACKGROUND_LOCATION spike-probe read-back as recorded evidence.
       - name: Upload FGS publish artifacts
         if: always()
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: e2e-fgs-publish-${{ github.run_id }}
           path: |

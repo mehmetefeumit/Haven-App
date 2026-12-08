@@ -294,7 +294,7 @@ jobs:
       # (The /tmp/resume-logs path is owned by run-android-resume.sh.)
       - name: Upload resume lane artifacts
         if: always()
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: e2e-android-resume-${{ github.run_id }}
           path: |
