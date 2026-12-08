@@ -60,6 +60,8 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/drive-log-lib.sh"
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/app-install-lib.sh"
 # shellcheck source=tooling/e2e/ci/logscan-gate.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/logscan-gate.sh"
+# shellcheck source=tooling/e2e/ci/location-ready-lib.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/location-ready-lib.sh"
 
 readonly PKG="com.oblivioustech.haven"
 readonly DEVICE="emulator-5554"
@@ -532,6 +534,13 @@ main() {
   [[ -f "${HAVEN_DIR}/${DRIVER_FILE}" ]] || fail "${DRIVER_FILE} missing."
   mkdir -p "${LOG_DIR}"
   echo "Android resume lane — relay=${RELAY_URL}"
+  # The fresh AVD's location switch and providers, up before anything waits on
+  # a fix (location-ready-lib.sh). Infrastructure, never a leg's finding.
+  if ! location_ready "${DEVICE}"; then
+    echo "RESUME-LANE-INFRA: the emulator's location stack is ${LR_MSG}." >&2
+    exit 75
+  fi
+  echo "location stack ${LR_MSG}"
 
   echo "=== setup: fresh install, drive, service running ==="
   install_fresh "${DEVICE}" "${apk}" || fail "setup: the fresh install did not complete."

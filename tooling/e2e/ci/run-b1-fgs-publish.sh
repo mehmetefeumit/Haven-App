@@ -126,7 +126,8 @@
 #
 # A red during whose drive the Android system process restarted exits 75
 # (`B1-LANE-INFRA`, as in the B6 lane), never 1: the OS died under the app, so
-# no finding is a product one (`system_server_restarted`). Still a red.
+# no finding is a product one (`system_server_restarted`). Still a red. So does
+# a run whose emulator location stack never came up before the drive.
 #
 # Usage:
 #   run-b1-fgs-publish.sh <apk> <target.dart>   run the lane (needs emulator-5554)
@@ -147,6 +148,9 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/app-install-lib.sh"
 # evidence directory at exit.
 # shellcheck source=tooling/e2e/ci/logscan-gate.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/logscan-gate.sh"
+# The fresh AVD's location switch and providers, up before the drive.
+# shellcheck source=tooling/e2e/ci/location-ready-lib.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/location-ready-lib.sh"
 
 # location_provider_names — the providers `dumpsys location` lists, with their
 # `[mock]` state, and nothing else. The dump's `last location=` line is the
@@ -4902,6 +4906,13 @@ echo "== END SPIKE PROBE =="
 #
 # NOTE the argument order: `geo fix` takes LONGITUDE first, then LATITUDE.
 # ---------------------------------------------------------------------------
+# First the location switch on and the providers up: a fresh AVD reaches
+# neither by boot completing (location-ready-lib.sh).
+if ! location_ready "${DEVICE}"; then
+  echo "B1-LANE-INFRA: the emulator's location stack is ${LR_MSG}." >&2
+  exit 75
+fi
+echo "Phase 3/5 — location stack ${LR_MSG}"
 echo "Phase 3/5 — seeding emulator GPS (geo fix injected)..."
 adb -s "${DEVICE}" emu geo fix "${GEO_LON}" "${GEO_LAT}"
 (

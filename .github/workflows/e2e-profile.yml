@@ -457,7 +457,7 @@ jobs:
       # report step.
       - name: Upload egress observation
         if: always()
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: egress-profile-android-${{ github.run_id }}
           path: |
@@ -574,7 +574,7 @@ jobs:
 
       - name: Upload failure artifacts
         if: failure()
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: e2e-profile-android-${{ github.run_id }}
           path: |
@@ -912,7 +912,7 @@ jobs:
       # report step.
       - name: Upload egress observation
         if: always()
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: egress-profile-android-ui-${{ github.run_id }}
           path: |
@@ -1029,7 +1029,7 @@ jobs:
 
       - name: Upload failure artifacts
         if: failure()
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: e2e-profile-android-ui-${{ github.run_id }}
           path: |
@@ -1345,7 +1345,7 @@ jobs:
 
       - name: Upload failure artifacts
         if: failure()
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: e2e-profile-ios-${{ github.run_id }}
           path: |

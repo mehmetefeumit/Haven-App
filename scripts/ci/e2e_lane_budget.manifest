@@ -115,6 +115,12 @@ settle-close pp_settle_errors/timeout:PP_ADB_SECS#1 excluded a pass that broadca
 clear-query pp_clear_gallery/timeout:PP_ADB_SECS#1 charge PP_ADB_SECS
 clear-files pp_clear_gallery/timeout:PP_ADB_SECS#2 charge PP_ADB_SECS
 
+lib tooling/e2e/ci/location-ready-lib.sh
+# A wall-clock window of passes, each one bounded round trip and a 1 s tick:
+# the window, plus the pass that can start just before its bound.
+ready-read location_ready/timeout:LR_ADB_SECS#1 within ready each read runs inside the window, which charges the last one
+ready location_ready/sleep:1#1 charge LR_READY_SECS + LR_ADB_SECS + 1
+
 lib tooling/e2e/ci/logscan-gate.sh
 # The log-privacy gate: the key-material floor and the identifier scanner over
 # files already on disk — no wait of its own, so its budget is the wrapper's,
@@ -175,6 +181,7 @@ unit tooling/e2e/ci/run-b3-real-gps.sh
 strfry bash:start-strfry.sh#1 charge @
 device wait-for-device#1 allowance
 install lib:install_fresh#1 charge @
+location-ready lib:location_ready#1 charge @
 geo-drip sleep:GEO_REISSUE_SECS#1 concurrent
 drive timeout:DRIVE_TIMEOUT#1 charge DRIVE_TIMEOUT + DRIVE_KILL_AFTER_SECS
 # The log-privacy gate after the drive and over the whole evidence directory
@@ -186,6 +193,7 @@ unit tooling/e2e/ci/run-b1-fgs-publish.sh
 strfry bash:start-strfry.sh#1 charge @
 device wait-for-device#1 allowance
 install lib:install_fresh#1 charge @
+location-ready lib:location_ready#1 charge @
 geo-drip sleep:10#1 concurrent
 idle-driver sleep:2#1 concurrent
 barrier-cue sleep:1#1 concurrent
@@ -211,6 +219,7 @@ unit tooling/e2e/ci/run-b5-permission-revocation.sh
 strfry bash:start-strfry.sh#1 charge @
 device wait-for-device#1 allowance
 install lib:install_fresh#1 charge @
+location-ready lib:location_ready#1 charge @
 geo-drip sleep:GEO_REISSUE_SECS#* concurrent
 act1 timeout:DRIVE1_TIMEOUT#1 charge DRIVE1_TIMEOUT + DRIVE_KILL_AFTER_SECS
 # ACT 1's harness side runs while its drive does. What can outlast the drive
@@ -238,6 +247,7 @@ unit tooling/e2e/ci/run-b6-location-provider-toggle.sh
 strfry bash:start-strfry.sh#1 charge @
 device wait-for-device#1 allowance
 install lib:install_fresh#1 charge @
+location-ready lib:location_ready#1 charge @
 provider-on set_provider#1/sleep:1#1 charge PROVIDER_READBACK_SECS
 geo-drip sleep:GEO_REISSUE_SECS#1 concurrent
 drive timeout:DRIVE_TIMEOUT#1 charge DRIVE_TIMEOUT + DRIVE_KILL_AFTER_SECS
@@ -364,6 +374,7 @@ unit tooling/e2e/ci/run-android-resume.sh
 # and over the whole evidence directory in the EXIT trap.
 logscan */lib:logscan_gate*#* charge @
 install */lib:install_*#* charge @
+location-ready main#1/lib:location_ready#1 charge @
 drive */drive_target#1/timeout:DRIVE_TIMEOUT#1 charge DRIVE_TIMEOUT + DRIVE_KILL_AFTER_SECS
 # The GPS feed runs beside a leg's marker waits and is killed when they end.
 geo */start_geo#1/sleep:GEO_SECS#1 concurrent
