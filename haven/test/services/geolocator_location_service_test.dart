@@ -257,9 +257,11 @@ void main() {
       // pending — it logs "Can request only one set of permissions at a
       // time" and dispatches an EMPTY grant result, which geolocator drops
       // without invoking any callback. The second call has already
-      // overwritten the plugin's single result-callback slot, so the real
-      // answer goes to whichever caller asked LAST and the other Dart
-      // future is never completed at all.
+      // overwritten the plugin's single result-callback slot, so the first
+      // caller's Dart future is never completed; since `geolocator_android`
+      // 5.3.0 the empty result also clears the slot, so the real answer
+      // reaches nobody and the second caller's future never completes
+      // either (on 5.2.1 the last caller was still answered).
       //
       // Two callers racing is the normal case, not a corner: a publish tick
       // and a map read both run the access gate, and onboarding calls the
