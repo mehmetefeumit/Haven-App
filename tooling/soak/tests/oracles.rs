@@ -514,12 +514,21 @@ async fn a_peers_seal_waits_out_a_hold_and_seals_once_its_input_is_taken_in() {
     // Held on an event the peer can take in: the reader's own location,
     // never published, so only the ingest below ends the hold.
     let held = sealed_now(&world, reader, &group).await;
-    world
-        .device(peer)
-        .expect("the peer")
+    let peer_device = world.device(peer).expect("the peer");
+    peer_device
         .session()
         .expect("a session")
         .hold_pager_commits_for_test(&group, &[held.id]);
+    // The control: the plant holds, so the seal below had a hold to wait out.
+    assert!(
+        peer_device
+            .manager()
+            .expect("a manager")
+            .seal_location_for_test(&group, &ProbeToken::mint(9, 3).as_location())
+            .await
+            .is_err(),
+        "a circle holding unread input seals nothing"
+    );
 
     let fix = ProbeToken::mint(9, 2).as_location();
     let (sealed, taken_in) = tokio::join!(
