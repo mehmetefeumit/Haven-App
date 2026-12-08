@@ -91,7 +91,7 @@ jobs:
         # downloads in CI runs of 2026-11-26..28 took 19-209 s (p50 44, p95
         # 161; 11.2 MB/s the slowest), and one ran past the old 5-minute cap
         # (run 46074271482), a cap 1.4x the slowest that finished. 7 is 2x.
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: gradle-deps
           path: ${{ runner.temp }}/gradle-deps/
@@ -109,7 +109,7 @@ jobs:
         if: ${{ steps.produce.outputs.upload_source == 'true' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule') }}
         continue-on-error: true
         timeout-minutes: 10
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: gradle-deps-src-${{ steps.produce.outputs.key }}
           path: ${{ runner.temp }}/gradle-deps/

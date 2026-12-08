@@ -439,6 +439,52 @@ void main() {
       );
     });
 
+    test('a circle this device was removed from costs no seal and no send on '
+        'any tick, and is sealed for again once invited back', () async {
+      final healthy = TestCircleFactory.createCircle(
+        mlsGroupId: const [1],
+        nostrGroupId: const [10],
+        members: [TestCircleFactory.createMember(pubkey: _selfPubkey)],
+      );
+      final removed = TestCircleFactory.createCircle(
+        mlsGroupId: const [5],
+        nostrGroupId: const [50],
+        members: [TestCircleFactory.createMember(pubkey: _selfPubkey)],
+        engineState: CircleEngineState.removed,
+      );
+      final env = build([healthy, removed]);
+      final notifier = await ready(env.container);
+
+      expect(notifier.eligibleKeysForTest, {_hex(const [1])});
+      for (var tick = 0; tick < 3; tick++) {
+        await notifier.triggerTickForTest();
+      }
+      expect(
+        env.mock.encryptedMlsGroupIds,
+        [const [1], const [1], const [1]],
+        reason: 'no tick may seal for a circle this device is out of',
+      );
+      expect(
+        env.mock.methodCalls.where((m) => m == 'publishSealedLocation'),
+        hasLength(3),
+        reason: 'every send is the healthy circle’s own',
+      );
+
+      // An accepted invitation brings the circle back on the next read.
+      env.mock.setEngineState(const [5], CircleEngineState.live);
+      env.container.invalidate(circlesProvider);
+      await env.container.read(circlesProvider.future);
+      await pumpEventQueue();
+      await notifier.triggerTickForTest();
+
+      expect(notifier.eligibleKeysForTest, {_hex(const [1]), _hex(const [5])});
+      expect(
+        env.mock.encryptedMlsGroupIds.skip(3).map(_hex).toSet(),
+        {_hex(const [1]), _hex(const [5])},
+        reason: 'a circle this device is back in is shared with again',
+      );
+    });
+
     test('a blocked (Unrecoverable) circle is never in the burst', () async {
       final healthy = TestCircleFactory.createCircle(
         mlsGroupId: const [1],

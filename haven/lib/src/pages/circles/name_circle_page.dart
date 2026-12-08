@@ -473,6 +473,21 @@ class _NameCirclePageState extends ConsumerState<NameCirclePage> {
           _stage = CreationStage.idle;
         });
       }
+    } on CircleFullException catch (_) {
+      // Definitive for these people: the same create is refused the same
+      // way, so no "please try again", and fewer people can help only when
+      // there were several. Precedes the CircleServiceException clause — it
+      // is a subtype.
+      debugPrint('[CircleCreate] circle full');
+      if (mounted) {
+        setState(() {
+          _errorMessage = widget.memberKeyPackages.length == 1
+              ? l10n.circleCreateRefusedCircleFullOne
+              : l10n.circleCreateRefusedCircleFull;
+          _isCreating = false;
+          _stage = CreationStage.idle;
+        });
+      }
     } on CircleRosterFullException catch (_) {
       // A refusal, not a failure: the generic "please try again" copy below
       // would send the user back to a button that can never succeed. Must

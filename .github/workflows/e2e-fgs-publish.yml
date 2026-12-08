@@ -68,12 +68,12 @@ jobs:
     # job-cap death skips every `if: failure()` step (e2e-android.yml states
     # the rule). So: Build the runtime log scanner 10 + Fetch 7 and Install 2 this run's Gradle dependencies +
     # Build FGS publish test APK 30 + Provision the Android SDK 11 (derived in that script) +
-    # the drive step 38 (derived there) +
+    # the drive step 40 (derived there) +
     # the most the work no step cap bounds has taken, 3.0 min over 47 runs of
     # this job (ci.yml, 2026-07-29..09-10; 1.0 of it the failure diagnostics,
-    # run 30792258968) = 98 + 3.0 = 101.
+    # run 30792258968) = 100 + 3.0 = 103.
     # job-uncapped-minutes: 3.0 (47 runs, worst 30792258968)
-    timeout-minutes: 101
+    timeout-minutes: 103
     env:
       HAVEN_E2E_RELAY: ws://10.0.2.2:7777
       # The runtime identifier scanner (Security Rule 15): the orchestrator
@@ -232,12 +232,13 @@ jobs:
       #        hold grew to 362 s; the drive derives the figure).
       #   20m  the `flutter drive` (run-b1-fgs-publish.sh's B1_DRIVE_TIMEOUT),
       #        covering install + VM-service connect on top of the test body.
-      #   28m  this step's inner deadline (run-with-deadline.sh below) — covers
+      #   30m  this step's inner deadline (run-with-deadline.sh below) — covers
       #        the drive PLUS the relay restart, the install and its broadcast
-      #        barrier, grants, GPS seed and assertions, none of which the
+      #        barrier, grants, the location-stack gate, GPS seed and
+      #        assertions, none of which the
       #        per-drive timeout bounds, and is the bound that actually reaps
       #        (CI_HARDENING_BACKLOG.md A8).
-      #   38m  this step's timeout-minutes >= 28 + 1 (kill grace) + 7
+      #   40m  this step's timeout-minutes >= 30 + 1 (kill grace) + 7
       #        (emulator-boot-timeout) + 2 (the action's own setup and
       #        teardown, outside both: 38-102 s across the eight own-installer
       #        lanes over twelve runs, 2026-08/09 — 102 s was this lane's, in
@@ -248,6 +249,8 @@ jobs:
       #   start-strfry.sh READY_TIMEOUT, the ready loop's last 1 s tick
       #     and READY_CONFIRM_SECS                             60 + 1 + 2 =   63
       #   app-install-lib.sh INSTALL_BARRIER_SECS (Phase 1)                  120
+      #   location-ready-lib.sh LR_READY_SECS, the pass that can start
+      #     just before it (LR_ADB_SECS) and its 1 s tick   120 + 10 + 1 =  131
       #   DRIVE_TIMEOUT (B1_DRIVE_TIMEOUT) + DRIVE_KILL_AFTER_SECS 1200+30 = 1230
       #     (Phase 4's own broadcast barrier, BARRIER_TIMEOUT_SECS, runs
       #     inside the drive, so the drive's bound already covers it)
@@ -256,21 +259,22 @@ jobs:
       #     SYSTEM_SERVER_READ_SECS, and the settle after it,
       #     SYSTEM_SERVER_SETTLE_SECS + 1 + SYSTEM_SERVER_READ_SECS
       #                                                 10 + 20 + 1 + 5 =   36
-      #                                                      = 1464 s = 24m24s
+      #                                                      = 1595 s = 26m35s
       #   + the unbounded relay, adb, install, grant, scan and oracle work,
       #     ~3 min: e2e-android.yml's allowance, kept because the sick device
       #     that pushes the waits above to their bounds is the one that slows
       #     adb (the own-installer lanes spent under 40 s on it in run
       #     34511084722)
-      #                                                      = 27m24s, in 28m.
+      #                                                      = 29m35s, in 30m.
       # Sizing evidence: this lane is new (2026-08-02) and has no green run
       # yet, so the base number came from the FAILED runs, where the step ran
       # 5.2-12.1 min (14 runs) — none of which reached the forced-idle phase.
       # That phase adds 362 s (6.0 min) of hold, so a full green run should sit
       # near 17.5-18.5 min and 28m is ~1.5x that. Revise against p95 once this
-      # lane has green history.
+      # lane has green history. The location-stack gate added 2m (131 s at its
+      # bound; seconds when the stack is up).
       - name: Run the FGS publish proof on the emulator
-        timeout-minutes: 38
+        timeout-minutes: 40
         uses: reactivecircus/android-emulator-runner@v2
         env:
           STRFRY_IMAGE: ${{ vars.STRFRY_IMAGE || 'dockurr/strfry@sha256:545555da5dd2c2b502f2c0d159f4dc4996d0e488e3bf25905ce881722d63d2c5' }}
@@ -288,7 +292,7 @@ jobs:
           # therefore outside the deadline below).
           emulator-boot-timeout: 420
           pre-emulator-launch-script: bash tooling/e2e/ci/require-adb.sh
-          script: bash tooling/e2e/ci/run-with-deadline.sh 28m "e2e-fgs-publish drive" -- bash tooling/e2e/ci/run-b1-fgs-publish.sh /tmp/integration-apks/b1_fgs_live_foreground_test.apk integration_test/b1_fgs_live_foreground_test.dart
+          script: bash tooling/e2e/ci/run-with-deadline.sh 30m "e2e-fgs-publish drive" -- bash tooling/e2e/ci/run-b1-fgs-publish.sh /tmp/integration-apks/b1_fgs_live_foreground_test.apk integration_test/b1_fgs_live_foreground_test.dart
 
       - name: Capture host + emulator diagnostics
         if: failure()
@@ -371,7 +375,7 @@ jobs:
       # ACCESS_BACKGROUND_LOCATION spike-probe read-back as recorded evidence.
       - name: Upload FGS publish artifacts
         if: always()
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: e2e-fgs-publish-${{ github.run_id }}
           path: |

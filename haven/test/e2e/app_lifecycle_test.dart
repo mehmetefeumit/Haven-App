@@ -46,6 +46,7 @@ const _targets = <String, int>{
   'integration_test/b9_network_reconnect_test.dart': 1,
   'integration_test/ios_bg_publish_test.dart': 1,
   'integration_test/relay_management_status_test.dart': 1,
+  'integration_test/onboarding_online_test.dart': 2,
 };
 
 /// The targets that mount the app and do NOT take the helper: each runs only
@@ -151,7 +152,9 @@ List<String> _liveSyncValues(String workflow) => [
 class _Calls extends RecursiveAstVisitor<void> {
   final List<MethodInvocation> pumps = [];
   final List<MethodInvocation> asserts = [];
-  final List<AwaitExpression> awaits = [];
+
+  /// Every `await` and `await for`: where a function can yield.
+  final List<AstNode> awaits = [];
 
   @override
   void visitMethodInvocation(MethodInvocation node) {
@@ -173,11 +176,20 @@ class _Calls extends RecursiveAstVisitor<void> {
   }
 
   @override
+  void visitForStatement(ForStatement node) {
+    if (node.awaitKeyword != null) awaits.add(node);
+    super.visitForStatement(node);
+  }
+
+  @override
   void visitComment(Comment node) {}
 }
 
 /// The app pumps in [source] that are NOT preceded, in the same function and
 /// with no `await` in between, by `expectAppResumed()` — as 1-based ordinals.
+/// An `await` the pump's function reaches in the pump's own target or
+/// arguments is in between, and so is an `await for` around it; one in a
+/// closure is not: that suspends the closure, never the pump's function.
 List<int> _unassertedPumps(String source) {
   final unit = parseString(content: source, throwIfDiagnostics: false).unit;
   final calls = _Calls();
@@ -192,7 +204,14 @@ List<int> _unassertedPumps(String source) {
           identical(a.thisOrAncestorOfType<FunctionBody>(), body) &&
           a.end <= statement.offset &&
           !calls.awaits.any(
-            (w) => w.offset > a.end && w.offset < statement.offset,
+            (w) =>
+                identical(w.thisOrAncestorOfType<FunctionBody>(), body) &&
+                w.offset > a.end &&
+                w.offset < pump.end &&
+                // Awaiting the pump itself yields only after the mount.
+                !(w is AwaitExpression &&
+                    w.offset <= pump.offset &&
+                    pump.end <= w.end),
           ),
     );
     if (!asserted) missing.add(i + 1);
@@ -291,6 +310,96 @@ void main() {
           'await t.pumpWidget(App()); }',
         ),
         [1],
+      );
+    });
+
+    test('an await the pump evaluates before it mounts is found', () {
+      expect(
+        _unassertedPumps(
+          'f(t) async { expectAppResumed(); '
+          'await t.pumpWidget(await app()); }',
+        ),
+        [1],
+        reason: 'in its arguments',
+      );
+      expect(
+        _unassertedPumps(
+          'f(t) async { expectAppResumed(); '
+          'await (await tester()).pumpWidget(App()); }',
+        ),
+        [1],
+        reason: 'in its target',
+      );
+      expect(
+        _unassertedPumps(
+          'f(t) async { expectAppResumed(); '
+          'final r = [await g(), await t.pumpWidget(App())]; }',
+        ),
+        [1],
+        reason: 'earlier in its own statement',
+      );
+      expect(
+        _unassertedPumps(
+          'f(t) async { expectAppResumed(); '
+          'await t.pumpWidget(App()).then((_) async => await g()); }',
+        ),
+        isEmpty,
+        reason: 'the await of the pump, and one after it, come after the mount',
+      );
+    });
+
+    test('an await for between them is found', () {
+      expect(
+        _unassertedPumps(
+          'f(t, s) async { expectAppResumed(); await for (final _ in s) {} '
+          'await t.pumpWidget(App()); }',
+        ),
+        [1],
+        reason: 'before the pump',
+      );
+      expect(
+        _unassertedPumps(
+          'f(t, s) async { expectAppResumed(); '
+          'await for (final _ in s) { await t.pumpWidget(App()); } }',
+        ),
+        [1],
+        reason: 'around it: it yields before its first pass',
+      );
+    });
+
+    test('an await in a closure does not suspend the pump', () {
+      expect(
+        _unassertedPumps(
+          'f(t) async { expectAppResumed(); await t.pumpWidget(ProviderScope( '
+          'overrides: [p.overrideWith((ref) async => await seed())], '
+          'child: HavenApp())); }',
+        ),
+        isEmpty,
+        reason: 'an override the app reads after it mounts',
+      );
+      expect(
+        _unassertedPumps(
+          'f(t) async { expectAppResumed(); '
+          'await t.pumpWidget(App(onTap: () async { await g(); })); }',
+        ),
+        isEmpty,
+        reason: 'a callback',
+      );
+      expect(
+        _unassertedPumps(
+          'f(t) async { expectAppResumed(); (() async { await g(); })(); '
+          'await t.pumpWidget(App()); }',
+        ),
+        isEmpty,
+        reason: 'a closure called and not awaited returns at its first await',
+      );
+      expect(
+        _unassertedPumps(
+          'f(t) async { expectAppResumed(); await (() async { await g(); })(); '
+          'await t.pumpWidget(App()); }',
+        ),
+        [1],
+        reason: 'awaiting that closure yields',
       );
     });
 

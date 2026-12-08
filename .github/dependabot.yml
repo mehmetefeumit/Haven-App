@@ -67,8 +67,22 @@ updates:
       semver-patch-days: 7
       # Security advisories always bypass cooldown — no entry needed; this is
       # Dependabot's documented default behavior for `security-updates`.
-    # A dependency joins the FIRST group it matches, so the groups that must
-    # move as one come before the catch-alls.
+    # Group order cannot be relied on. GitHub's docs say a dependency joins the
+    # first group it matches; dependabot-core puts it in EVERY group it
+    # matches (dependabot-core@caf95189 updater/lib/dependabot/
+    # dependency_group_engine.rb `assign_dependency_to_matching_groups`), ranks
+    # a group with no `patterns` (500) above any wildcard pattern (about 100;
+    # updater/pattern_specificity_calculator.rb), and gives a group that
+    # already has a pull request all its members before any other group runs
+    # (updater/operations/group_update_all_versions.rb); only among groups
+    # with no open pull request does the one that runs first claim a shared
+    # dependency (updater/group_update_creation.rb `skip_dependency?`). That
+    # is how the patch-updates pull request of 2026-11-28 took
+    # unicode-normalization and the keyring stack. So each catch-all lists
+    # every name a dedicated group owns in `exclude-patterns`, which
+    # `contains?` checks first (common/lib/dependabot/dependency_group.rb):
+    # such a name can land only in its own group, whatever runs first. A new
+    # dedicated group adds its names to both lists.
     groups:
       # The credential store: rust_builder installs the platform store that
       # haven-core's keyring_policy reads through keyring-core, so the stores
@@ -94,6 +108,9 @@ updates:
       # `the_table_is_re_enumerated_when_the_unicode_data_moves`
       # (haven-core/src/directory/invisible.rs) fails until a human re-derives
       # it on this pull request when either crate moves to a new release.
+      # That test reads haven-core's lockfile only, so
+      # scripts/ci/check_unicode_data_lockstep.sh fails while any other root
+      # resolves different Unicode data.
       unicode-data:
         applies-to: version-updates
         patterns:
@@ -103,7 +120,18 @@ updates:
       patch-updates:
         applies-to: version-updates
         update-types: ["patch"]
-      # Minor updates grouped per ecosystem area for focused review.
+        exclude-patterns:
+          - "keyring-core"
+          - "*-native-keyring-store"
+          - "zbus-secret-service-keyring-store"
+          - "sha2"
+          - "hmac"
+          - "digest"
+          - "unicode-normalization"
+          - "unicode-segmentation"
+      # Minor updates grouped per ecosystem area for focused review. Only its
+      # exact names (ring, subtle, rustls-webpki) ever join it: each wildcard
+      # ranks below patch-updates and by-dependency, which take that crate.
       crypto-and-protocol:
         applies-to: version-updates
         patterns:
@@ -125,6 +153,15 @@ updates:
       by-dependency:
         applies-to: version-updates
         group-by: dependency-name
+        exclude-patterns:
+          - "keyring-core"
+          - "*-native-keyring-store"
+          - "zbus-secret-service-keyring-store"
+          - "sha2"
+          - "hmac"
+          - "digest"
+          - "unicode-normalization"
+          - "unicode-segmentation"
     ignore:
       - dependency-name: "rusqlite"
       - dependency-name: "libsqlite3-sys"
@@ -180,10 +217,15 @@ updates:
       semver-major-days: 30
       semver-minor-days: 14
       semver-patch-days: 7
+    # Group order cannot be relied on (see the cargo entry): patch-updates
+    # excludes the stack, whose wildcard it would otherwise outrank for its
+    # minors as well as its patches.
     groups:
       patch-updates:
         applies-to: version-updates
         update-types: ["patch"]
+        exclude-patterns:
+          - "flutter_secure_storage*"
       flutter-secure-storage-stack:
         applies-to: version-updates
         patterns:
@@ -225,7 +267,8 @@ updates:
     groups:
       # The Android Gradle plugin names the minimum Gradle it runs on, so a
       # plugin bump arrives with the wrapper it needs (AGP 9.5 needs Gradle
-      # 9.6 or later). Before patch-updates, so a patch of either rides here.
+      # 9.6 or later). Group order cannot be relied on (see the cargo
+      # entry), so patch-updates excludes these and the camera stack.
       android-build:
         applies-to: version-updates
         patterns:
@@ -234,6 +277,10 @@ updates:
       patch-updates:
         applies-to: version-updates
         update-types: ["patch"]
+        exclude-patterns:
+          - "com.android.*"
+          - "gradle-wrapper"
+          - "androidx.camera:*"
       # The scanner's camera stack moves as one: its artifacts share a version.
       camerax:
         applies-to: version-updates

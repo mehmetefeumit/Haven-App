@@ -96,6 +96,22 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
+      # The releases the two launch gates upgrade this tag from must each have
+      # an upgrade fixture in the tagged tree (docs/LAUNCH_GATE.md, "Upgrade
+      # from the previous release's state"). First, so a forgotten one is red
+      # in seconds, before anything is built or published; a manual dispatch
+      # has no tag and requires nothing.
+      - name: Require the previous release's upgrade fixture
+        if: github.ref_type == 'tag'
+        timeout-minutes: 5
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tags="$(bash tooling/e2e/ci/launch-gate-previous-apk.sh predecessors --previous-of "${GITHUB_REF_NAME}")"
+          # shellcheck disable=SC2086 # one tag per word
+          bash scripts/ci/check_upgrade_fixture_present.sh ${tags}
+
       - name: Require ci.yml's gate jobs to have passed on this commit
         env:
           GH_TOKEN: ${{ github.token }}
@@ -246,7 +262,7 @@ jobs:
           ls -la
 
       - name: Upload Android artifacts
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: haven-release-android
           path: |
@@ -255,7 +271,7 @@ jobs:
           retention-days: 14
 
       - name: Upload debug symbols (de-obfuscation)
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: haven-release-android-symbols
           path: haven/build/symbols
@@ -492,14 +508,14 @@ jobs:
         run: bundle exec fastlane ios upload
 
       - name: Upload IPA artifact
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: haven-release-ios-ipa
           path: haven/build/ios/ipa/*.ipa
           retention-days: 30
 
       - name: Upload debug symbols (de-obfuscation)
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: haven-release-ios-symbols
           path: haven/build/symbols

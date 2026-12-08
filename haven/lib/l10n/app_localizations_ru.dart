@@ -217,6 +217,26 @@ class AppLocalizationsRu extends AppLocalizations {
   String get settingsAboutTitle => 'О приложении';
 
   @override
+  String get diagnosticReportTitle => 'Диагностический отчёт';
+
+  @override
+  String get diagnosticReportIntro =>
+      'Краткая сводка о работе обмена местоположением, приглашений и реле на этом устройстве — её можно приложить к сообщению об ошибке. Сам отчёт написан на английском языке, чтобы команда Haven могла его прочитать.';
+
+  @override
+  String get diagnosticReportPrivacy =>
+      'В отчёте нет ни имён, ни местоположений, ни ключей, ни адресов реле. Haven никогда никуда его не отправляет — только вы решаете, кому его показать.';
+
+  @override
+  String get diagnosticReportBuilding => 'Готовим отчёт';
+
+  @override
+  String get diagnosticReportCopy => 'Скопировать отчёт';
+
+  @override
+  String get diagnosticReportCopied => 'Отчёт скопирован в буфер обмена';
+
+  @override
   String get settingsDebugOverlayTitle => 'Оверлей журнала отладки';
 
   @override
@@ -1014,6 +1034,14 @@ class AppLocalizationsRu extends AppLocalizations {
       'Haven не может создать этот круг: все реле, которые он использует для кругов, входят или раньше входили в ваши собственные списки реле, поэтому ни одно из них не годится для нового круга.';
 
   @override
+  String get circleCreateRefusedCircleFull =>
+      'Новый круг не получится создать сразу со всеми, кого вы выбрали. Ничего не отправлено, и круг не создан. Возможно, поможет начать с меньшего числа людей.';
+
+  @override
+  String get circleCreateRefusedCircleFullOne =>
+      'Новый круг не получится создать с этим человеком. Ничего не отправлено, и круг не создан.';
+
+  @override
   String addMemberTitle(String circleName) {
     return 'Добавить в круг «$circleName»';
   }
@@ -1097,6 +1125,14 @@ class AppLocalizationsRu extends AppLocalizations {
   @override
   String get memberCannotReceiveInvitations =>
       'Haven не может пригласить всех выбранных вами людей: не удалось найти, куда отправить как минимум одно из приглашений. Попросите выбранных вами людей проверить, может ли их приложение получать приглашения, а затем попробуйте снова.';
+
+  @override
+  String get addMemberCircleFull =>
+      'В этом круге нет места для этого человека. Ничего не отправлено, и никто не добавлен.';
+
+  @override
+  String get addMemberCircleFullSeveral =>
+      'Этот круг не может принять всех, кого вы выбрали. Ничего не отправлено, и никто не добавлен. Меньшее число людей, возможно, поместится.';
 
   @override
   String get missedInvitationsShowWho => 'Показать, кому';
@@ -1551,6 +1587,10 @@ class AppLocalizationsRu extends AppLocalizations {
       'Этот круг закрыт, поэтому в нём больше ничего не передаётся. Если покинуть его, он будет удалён с этого телефона.';
 
   @override
+  String get leaveRemovedCircleDialogBody =>
+      'Вы больше не состоите в этом круге, поэтому обмена с ним нет. Покинув круг, вы удалите его с этого телефона.';
+
+  @override
   String get leaveCircleDialogAdminNote =>
       'Вы админ этого круга. Прежде чем вы его покинете, Haven попытается сделать админом другого участника, чтобы круг продолжал работать.';
 
@@ -1772,6 +1812,13 @@ class AppLocalizationsRu extends AppLocalizations {
 
   @override
   String get identitySetUpCta => 'Настроить личность';
+
+  @override
+  String get identityUnreadableTitle => 'Личность пока недоступна';
+
+  @override
+  String get identityUnreadableMessage =>
+      'Haven сейчас не может прочитать вашу личность на этом телефоне. Это не значит, что она исчезла: Haven продолжает попытки и покажет её здесь, как только её удастся прочитать.';
 
   @override
   String get identityPublicKeyQrTitle => 'QR публичного ключа';
@@ -2218,6 +2265,13 @@ class AppLocalizationsRu extends AppLocalizations {
       'Круг закрыт одним из админов, поэтому в нём больше ничего не передаётся. Покиньте его, чтобы удалить с этого телефона.';
 
   @override
+  String get sharingHealthTitleRemoved => 'Вы больше не состоите в этом круге';
+
+  @override
+  String get sharingHealthBodyRemoved =>
+      'Обмена с этим кругом больше нет. Если вас пригласят снова, круг вернётся, когда вы примете приглашение. Покиньте его, чтобы удалить с этого телефона.';
+
+  @override
   String get sharingHealthQuarantineRetryHint =>
       'Повторяет попытку загрузить этот круг';
 
@@ -2364,6 +2418,10 @@ class AppLocalizationsRu extends AppLocalizations {
   @override
   String get changeNoteWelcomeOwed =>
       'Приглашение в этот круг не прошло. Пока приложение открыто, Haven продолжает его отправлять, но не дольше суток с момента приглашения. Если человек к тому времени не вступит, удалите его из круга и добавьте снова.';
+
+  @override
+  String get changeNoteCircleFull =>
+      'Приглашение в этот круг, ожидавшее отправки, отменено: круг не может принять всех, кого оно должно было добавить. Ничего не отправлено, и никто не добавлен.';
 
   @override
   String get changeNoteUnreadLocation =>

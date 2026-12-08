@@ -376,7 +376,7 @@ jobs:
       # (The /tmp/m7-logs path is owned by run-m7-background-catchup.sh.)
       - name: Upload background catch-up artifacts
         if: always()
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: e2e-background-catchup-${{ github.run_id }}
           path: |

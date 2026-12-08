@@ -217,6 +217,26 @@ class AppLocalizationsTr extends AppLocalizations {
   String get settingsAboutTitle => 'Hakkında';
 
   @override
+  String get diagnosticReportTitle => 'Tanılama raporu';
+
+  @override
+  String get diagnosticReportIntro =>
+      'Bu cihazda paylaşımın, davetlerin ve aktarıcıların nasıl çalıştığını özetleyen, bir hata raporuna ekleyebileceğiniz kısa bir metin. Haven ekibinin okuyabilmesi için raporun kendisi İngilizcedir.';
+
+  @override
+  String get diagnosticReportPrivacy =>
+      'Rapor hiçbir ad, konum, anahtar veya aktarıcı adresi içermez. Haven raporu asla hiçbir yere göndermez; kimin göreceğine yalnızca siz karar verirsiniz.';
+
+  @override
+  String get diagnosticReportBuilding => 'Rapor hazırlanıyor';
+
+  @override
+  String get diagnosticReportCopy => 'Raporu kopyala';
+
+  @override
+  String get diagnosticReportCopied => 'Rapor kopyalandı';
+
+  @override
   String get settingsDebugOverlayTitle => 'Hata Ayıklama Günlüğü Katmanı';
 
   @override
@@ -994,6 +1014,14 @@ class AppLocalizationsTr extends AppLocalizations {
       'Haven bu çevreyi oluşturamaz: çevreler için kullandığı aktarıcıların her biri şu anda ya da daha önce kendi aktarıcı listelerinizde bulunduğu için hiçbiri bu çevreyi taşıyamaz.';
 
   @override
+  String get circleCreateRefusedCircleFull =>
+      'Yeni çevre, seçtiğiniz kişilerin hepsiyle başlatılamıyor. Hiçbir şey gönderilmedi ve hiçbir çevre oluşturulmadı. Daha az kişiyle başlamak işe yarayabilir.';
+
+  @override
+  String get circleCreateRefusedCircleFullOne =>
+      'Yeni çevre bu kişiyle başlatılamıyor. Hiçbir şey gönderilmedi ve hiçbir çevre oluşturulmadı.';
+
+  @override
   String addMemberTitle(String circleName) {
     return '$circleName çevresine ekle';
   }
@@ -1067,6 +1095,14 @@ class AppLocalizationsTr extends AppLocalizations {
   @override
   String get memberCannotReceiveInvitations =>
       'Haven seçtiğiniz herkesi davet edemiyor, çünkü davetlerden en az birinin nereye gönderileceğini bulamadı. Seçtiğiniz kişilerden, uygulamalarının davet alabildiğini kontrol etmelerini isteyin, ardından tekrar deneyin.';
+
+  @override
+  String get addMemberCircleFull =>
+      'Bu çevrede bu kişi için yer yok. Hiçbir şey gönderilmedi ve kimse eklenmedi.';
+
+  @override
+  String get addMemberCircleFullSeveral =>
+      'Seçtiğiniz kişilerin hepsi bu çevreye sığmıyor. Hiçbir şey gönderilmedi ve kimse eklenmedi. Belki daha az kişi sığar.';
 
   @override
   String get missedInvitationsShowWho => 'Kişileri göster';
@@ -1513,6 +1549,10 @@ class AppLocalizationsTr extends AppLocalizations {
       'Bu çevre sona erdi, bu yüzden artık onunla hiçbir şey paylaşılmıyor. Çevreden ayrılmak onu bu telefondan kaldırır.';
 
   @override
+  String get leaveRemovedCircleDialogBody =>
+      'Artık bu çevrede değilsiniz, bu yüzden onunla hiçbir şey paylaşılmıyor. Çevreden ayrılmak onu bu telefondan kaldırır.';
+
+  @override
   String get leaveCircleDialogAdminNote =>
       'Bu çevrenin yöneticisisiniz. Siz ayrılmadan önce Haven, çevrenin çalışmaya devam edebilmesi için başka bir üyeyi yönetici yapmaya çalışır.';
 
@@ -1728,6 +1768,13 @@ class AppLocalizationsTr extends AppLocalizations {
 
   @override
   String get identitySetUpCta => 'Kimlik Oluştur';
+
+  @override
+  String get identityUnreadableTitle => 'Kimlik Henüz Kullanılamıyor';
+
+  @override
+  String get identityUnreadableMessage =>
+      'Haven şu anda bu telefonda kimliğinizi okuyamıyor. Bu, kimliğinizin kaybolduğu anlamına gelmez: Haven denemeye devam eder ve kimliğiniz okunabildiği anda onu burada gösterir.';
 
   @override
   String get identityPublicKeyQrTitle => 'Açık Anahtar QR\'ı';
@@ -2163,6 +2210,13 @@ class AppLocalizationsTr extends AppLocalizations {
       'Bir yönetici bu çevreyi sona erdirdi, bu yüzden artık onunla hiçbir şey paylaşılmıyor. Bu telefondan kaldırmak için çevreden ayrılın.';
 
   @override
+  String get sharingHealthTitleRemoved => 'Artık bu çevrede değilsiniz';
+
+  @override
+  String get sharingHealthBodyRemoved =>
+      'Artık bu çevreyle hiçbir şey paylaşılmıyor. Yeniden davet edilirseniz, daveti kabul ettiğinizde çevre geri gelir. Bu telefondan kaldırmak için çevreden ayrılın.';
+
+  @override
   String get sharingHealthQuarantineRetryHint =>
       'Bu çevreyi yeniden yüklemeyi dener';
 
@@ -2308,6 +2362,10 @@ class AppLocalizationsTr extends AppLocalizations {
   @override
   String get changeNoteWelcomeOwed =>
       'Bu çevre için bir davet henüz gönderilemedi. Haven, davet ettiğiniz andan itibaren en fazla bir gün boyunca, uygulama açıkken bu daveti göndermeye devam eder. Kişi o zamana kadar katılmadıysa onu çıkarıp yeniden ekleyin.';
+
+  @override
+  String get changeNoteCircleFull =>
+      'Bu çevreden gönderilmeyi bekleyen bir davet iptal edildi: bu davetin ekleyeceği kişilerin hepsi çevreye sığmıyor. Hiçbir şey gönderilmedi ve kimse eklenmedi.';
 
   @override
   String get changeNoteUnreadLocation =>

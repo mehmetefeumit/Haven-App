@@ -9,11 +9,12 @@
 # `run_budget_secs` is the work — the ARMS and the background nemesis phase the
 # driver walks before them, both priced at the product's own worst-case
 # constants by `tests/budget.rs`. It is a CEILING, not an expectation: a healthy
-# run measures about twenty seconds, because a bound is only paid when
+# run measures about seventy seconds, because a bound is only paid when
 # something fails to happen. The four scenarios cost about 261 s of bound and
-# the background schedule about 1 016 s (one graded round per scheduled probe
-# at the pool's reconnect ladder, plus the teardown sweep), so 1 320 s is the
-# smallest whole minute that holds the priced run plus the margin.
+# the background schedule about 1 026 s (one graded round per scheduled probe
+# at the pool's reconnect ladder, one location sent into a fault, plus the
+# teardown sweep), so 1 320 s is the smallest whole minute that holds the
+# priced run plus the margin.
 #
 # `deadline_secs` is the timeout the lane arms above it — the budget plus twice
 # the margin, as every profile here does — so a hung run is killed with time

@@ -217,6 +217,26 @@ class AppLocalizationsFr extends AppLocalizations {
   String get settingsAboutTitle => 'À propos';
 
   @override
+  String get diagnosticReportTitle => 'Rapport de diagnostic';
+
+  @override
+  String get diagnosticReportIntro =>
+      'Un bref résumé du fonctionnement du partage, des invitations et des relais sur cet appareil, à joindre à un signalement de bug. Le rapport lui-même est en anglais pour que l\'équipe Haven puisse le lire.';
+
+  @override
+  String get diagnosticReportPrivacy =>
+      'Le rapport ne contient aucun nom, aucune position, aucune clé ni aucune adresse de relais. Haven ne l\'envoie jamais nulle part — c\'est vous qui choisissez qui le voit.';
+
+  @override
+  String get diagnosticReportBuilding => 'Préparation du rapport';
+
+  @override
+  String get diagnosticReportCopy => 'Copier le rapport';
+
+  @override
+  String get diagnosticReportCopied => 'Rapport copié';
+
+  @override
   String get settingsDebugOverlayTitle =>
       'Superposition du journal de débogage';
 
@@ -1009,6 +1029,14 @@ class AppLocalizationsFr extends AppLocalizations {
       'Haven ne peut pas créer ce cercle : tous les relais qu\'il utilise pour les cercles figurent, ou ont figuré, dans vos propres listes de relais, si bien qu\'aucun ne peut accueillir ce cercle.';
 
   @override
+  String get circleCreateRefusedCircleFull =>
+      'Un nouveau cercle ne peut pas commencer avec toutes les personnes que vous avez choisies. Rien n\'a été envoyé et aucun cercle n\'a été créé. Commencer avec moins de personnes pourrait aider.';
+
+  @override
+  String get circleCreateRefusedCircleFullOne =>
+      'Un nouveau cercle ne peut pas commencer avec cette personne. Rien n\'a été envoyé et aucun cercle n\'a été créé.';
+
+  @override
   String addMemberTitle(String circleName) {
     return 'Ajouter à $circleName';
   }
@@ -1087,6 +1115,14 @@ class AppLocalizationsFr extends AppLocalizations {
   @override
   String get memberCannotReceiveInvitations =>
       'Haven ne peut pas inviter toutes les personnes que vous avez choisies, car il n\'a pas trouvé où envoyer au moins une de leurs invitations. Demandez aux personnes choisies de vérifier que leur application peut recevoir des invitations, puis réessayez.';
+
+  @override
+  String get addMemberCircleFull =>
+      'Ce cercle n\'a pas de place pour cette personne. Rien n\'a été envoyé et personne n\'a été ajouté.';
+
+  @override
+  String get addMemberCircleFullSeveral =>
+      'Ce cercle ne peut pas accueillir toutes les personnes que vous avez choisies. Rien n\'a été envoyé et personne n\'a été ajouté. Il y a peut-être de la place pour moins de personnes.';
 
   @override
   String get missedInvitationsShowWho => 'Voir les personnes';
@@ -1539,6 +1575,10 @@ class AppLocalizationsFr extends AppLocalizations {
       'Ce cercle a pris fin : plus rien n\'y est partagé. Le quitter le supprime de ce téléphone.';
 
   @override
+  String get leaveRemovedCircleDialogBody =>
+      'Vous ne faites plus partie de ce cercle : rien n\'y est donc partagé. Le quitter le supprime de ce téléphone.';
+
+  @override
   String get leaveCircleDialogAdminNote =>
       'Vous êtes Admin de ce cercle. Avant votre départ, Haven tente de nommer Admin un autre membre, pour que le cercle puisse continuer de fonctionner.';
 
@@ -1765,6 +1805,13 @@ class AppLocalizationsFr extends AppLocalizations {
 
   @override
   String get identitySetUpCta => 'Configurer l\'identité';
+
+  @override
+  String get identityUnreadableTitle => 'Identité pas encore disponible';
+
+  @override
+  String get identityUnreadableMessage =>
+      'Haven ne peut pas lire votre identité sur ce téléphone pour le moment. Cela ne veut pas dire qu\'elle a disparu : Haven continue d\'essayer et l\'affichera ici dès qu\'elle pourra être lue.';
 
   @override
   String get identityPublicKeyQrTitle => 'QR de la clé publique';
@@ -2211,6 +2258,14 @@ class AppLocalizationsFr extends AppLocalizations {
       'Un Admin a mis fin à ce cercle : plus rien n\'y est partagé. Quittez-le pour le supprimer de ce téléphone.';
 
   @override
+  String get sharingHealthTitleRemoved =>
+      'Vous ne faites plus partie de ce cercle';
+
+  @override
+  String get sharingHealthBodyRemoved =>
+      'Plus rien n\'est partagé avec ce cercle. Si vous recevez une nouvelle invitation à ce cercle, l\'accepter vous y ramène. Quittez-le pour le supprimer de ce téléphone.';
+
+  @override
   String get sharingHealthQuarantineRetryHint =>
       'Tente de charger à nouveau ce cercle';
 
@@ -2356,6 +2411,10 @@ class AppLocalizationsFr extends AppLocalizations {
   @override
   String get changeNoteWelcomeOwed =>
       'Une invitation à ce cercle n\'a pas abouti. Haven continue de l\'envoyer tant que l\'application est ouverte, pendant une journée au plus après votre invitation. Si la personne n\'a pas rejoint le cercle d\'ici là, retirez-la puis ajoutez-la à nouveau.';
+
+  @override
+  String get changeNoteCircleFull =>
+      'Une invitation en attente d\'envoi dans ce cercle a été annulée : le cercle ne peut pas accueillir toutes les personnes qu\'elle ajouterait. Rien n\'a été envoyé et personne n\'a été ajouté.';
 
   @override
   String get changeNoteUnreadLocation =>

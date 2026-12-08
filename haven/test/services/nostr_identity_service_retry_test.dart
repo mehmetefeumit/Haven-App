@@ -22,14 +22,22 @@
 ///   whether a key is stored, `hasIdentity` throws and `createIdentity` /
 ///   `importFromNsec` refuse, typed; a new key is written only where
 ///   `containsKey` finds none, and one that could not be written is not kept.
+/// * **Not latching is not enough: someone must read again.**
+///   `identityProvider` caches a failed read's `null`, and MapShell's startup
+///   waits on it, so past onboarding `expectedIdentityProvider` reads again on
+///   the create screen's schedule until storage answers.
 library;
 
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:fake_async/fake_async.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:haven/src/providers/identity_provider.dart';
+import 'package:haven/src/providers/service_providers.dart';
 import 'package:haven/src/rust/api.dart'
     show NostrIdentityManager, PublicIdentity;
 import 'package:haven/src/services/identity_secure_storage.dart';
@@ -912,6 +920,177 @@ void main() {
       logs
         ..assertContains('identity storage check failed (PlatformException)')
         ..assertNoNeedles([npub, hexKey]);
+    });
+  });
+
+  // MapShell's startup, the iOS catch-up's own pubkey and Android's
+  // foreground-service gate all wait on identityProvider, and nothing else
+  // re-reads it: a `null` from a read that failed would hold for the process.
+  group('expectedIdentityProvider — a failed read is read again until '
+      'storage answers', () {
+    ProviderContainer containerOver(FlutterSecureStorage storage) {
+      final container = ProviderContainer(
+        overrides: [
+          identityServiceProvider.overrideWithValue(
+            serviceOver(storage, _FakeIdentityManager()),
+          ),
+        ],
+      );
+      addTearDown(container.dispose);
+      return container;
+    }
+
+    test('resolves to the stored identity once a read succeeds, with no '
+        'caller invalidating it', () {
+      fakeAsync((async) {
+        final storage = _ScriptedStorage([
+          _keychainLocked(),
+          _keychainLocked(),
+          _stored,
+        ], stored: validSecret);
+        final container = containerOver(storage);
+        final seen = <Object?>[];
+        container.listen<AsyncValue<Identity?>>(expectedIdentityProvider, (
+          _,
+          next,
+        ) {
+          if (next.isLoading) return;
+          seen.add(next.hasError ? next.error : next.value?.pubkeyHex);
+        }, fireImmediately: true);
+
+        async.flushMicrotasks();
+        expect(
+          seen,
+          [isA<IdentityStorageUnavailableException>()],
+          reason: 'a read that cannot say is told apart from no identity',
+        );
+
+        async
+          ..elapse(kRestoreRetryDelays.first)
+          ..flushMicrotasks();
+        expect(
+          seen,
+          [isA<IdentityStorageUnavailableException>(), _loadedPubkey],
+          reason:
+              'the stored identity must reach MapShell once storage answers; '
+              'its startup is deferred until it does',
+        );
+        expect(
+          container.read(identityProvider).value?.pubkeyHex,
+          _loadedPubkey,
+          reason: 'every reader of identityProvider sees it too',
+        );
+        expect(async.pendingTimers, isEmpty, reason: 'and reading stops');
+      });
+    });
+
+    test('storage that could not say and then holds no key reads as no '
+        'identity, and reading stops', () {
+      fakeAsync((async) {
+        final storage = _ScriptedStorage([
+          _keychainLocked(),
+          _keychainLocked(),
+          null,
+        ]);
+        final container = containerOver(storage)
+          ..listen(expectedIdentityProvider, (_, _) {});
+        async.flushMicrotasks();
+        expect(
+          container.read(expectedIdentityProvider).error,
+          isA<IdentityStorageUnavailableException>(),
+        );
+
+        async
+          ..elapse(kRestoreRetryDelays.first)
+          ..flushMicrotasks();
+
+        final state = container.read(expectedIdentityProvider);
+        expect(
+          state.hasError,
+          isFalse,
+          reason: 'the Identity page says Haven keeps trying while this holds',
+        );
+        expect(state.value, isNull);
+        final reads = storage.readCalls;
+        async
+          ..elapse(const Duration(hours: 1))
+          ..flushMicrotasks();
+        expect(storage.readCalls, reads);
+        expect(async.pendingTimers, isEmpty);
+      });
+    });
+
+    test('an empty store is not read again', () {
+      fakeAsync((async) {
+        final storage = _ScriptedStorage([null]);
+        final container = containerOver(storage)
+          ..listen(expectedIdentityProvider, (_, _) {});
+        async.flushMicrotasks();
+        final reads = storage.readCalls;
+
+        async
+          ..elapse(const Duration(hours: 1))
+          ..flushMicrotasks();
+
+        final state = container.read(expectedIdentityProvider);
+        expect(state.hasError, isFalse, reason: 'absent is not unreadable');
+        expect(state.value, isNull);
+        expect(storage.readCalls, reads);
+        expect(async.pendingTimers, isEmpty);
+      });
+    });
+
+    test('where no identity is expected, a failed read costs no extra '
+        'read', () {
+      fakeAsync((async) {
+        final storage = _ScriptedStorage([_keychainLocked()]);
+        final container = containerOver(storage)
+          ..listen(identityProvider, (_, _) {});
+        async
+          ..flushMicrotasks()
+          ..elapse(const Duration(hours: 1))
+          ..flushMicrotasks();
+
+        expect(container.read(identityProvider).value, isNull);
+        expect(storage.readCalls, 1);
+        expect(async.pendingTimers, isEmpty);
+      });
+    });
+
+    test("storage that keeps failing is read on the create screen's "
+        'schedule, the last wait repeating, until nothing listens', () {
+      fakeAsync((async) {
+        final storage = _ScriptedStorage([_keychainLocked()]);
+        final container = containerOver(storage);
+        final listener = container.listen(expectedIdentityProvider, (_, _) {});
+        async.flushMicrotasks();
+
+        const tick = Duration(milliseconds: 1);
+        for (final wait in [...kRestoreRetryDelays, kRestoreRetryDelays.last]) {
+          final reads = storage.readCalls;
+          async
+            ..elapse(wait - tick)
+            ..flushMicrotasks();
+          expect(storage.readCalls, reads, reason: 'no read before $wait');
+          async
+            ..elapse(tick)
+            ..flushMicrotasks();
+          expect(storage.readCalls, reads + 1, reason: 'one read at $wait');
+        }
+        expect(
+          container.read(expectedIdentityProvider).error,
+          isA<IdentityStorageUnavailableException>(),
+        );
+
+        listener.close();
+        async.flushMicrotasks();
+        final reads = storage.readCalls;
+        async
+          ..elapse(const Duration(hours: 1))
+          ..flushMicrotasks();
+        expect(storage.readCalls, reads, reason: 'MapShell went');
+        expect(async.pendingTimers, isEmpty);
+      });
     });
   });
 }

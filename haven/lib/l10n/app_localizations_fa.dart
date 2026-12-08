@@ -216,6 +216,26 @@ class AppLocalizationsFa extends AppLocalizations {
   String get settingsAboutTitle => 'درباره';
 
   @override
+  String get diagnosticReportTitle => 'گزارش عیب‌یابی';
+
+  @override
+  String get diagnosticReportIntro =>
+      'خلاصه‌ای کوتاه از اینکه اشتراک‌گذاری، دعوت‌ها و رله‌ها روی این دستگاه چطور کار می‌کنند، تا آن را به گزارش اشکال اضافه کنی. خود گزارش به انگلیسی است تا تیم Haven بتواند آن را بخواند.';
+
+  @override
+  String get diagnosticReportPrivacy =>
+      'این گزارش هیچ نام، موقعیت مکانی، کلید یا نشانی رله‌ای در خود ندارد. Haven هرگز آن را به جایی نمی‌فرستد — خودت انتخاب می‌کنی چه کسی آن را ببیند.';
+
+  @override
+  String get diagnosticReportBuilding => 'در حال آماده‌سازی گزارش';
+
+  @override
+  String get diagnosticReportCopy => 'کپی گزارش';
+
+  @override
+  String get diagnosticReportCopied => 'گزارش کپی شد';
+
+  @override
   String get settingsDebugOverlayTitle => 'روپوش گزارش اشکال‌زدایی';
 
   @override
@@ -992,6 +1012,14 @@ class AppLocalizationsFa extends AppLocalizations {
       'Haven نمی‌تواند این حلقه را بسازد: همهٔ رله‌هایی که برای حلقه‌ها به کار می‌برد، در فهرست‌های رلهٔ خودت هستند یا زمانی بوده‌اند، پس به‌روزرسانی‌های این حلقه از هیچ‌کدامشان نمی‌توانند بگذرند.';
 
   @override
+  String get circleCreateRefusedCircleFull =>
+      'یک حلقهٔ تازه نمی‌تواند با همهٔ کسانی که انتخاب کردی شروع شود. چیزی فرستاده نشد و هیچ حلقه‌ای ساخته نشد. ممکن است شروع با افراد کمتر کمک کند.';
+
+  @override
+  String get circleCreateRefusedCircleFullOne =>
+      'یک حلقهٔ تازه نمی‌تواند با این شخص شروع شود. چیزی فرستاده نشد و هیچ حلقه‌ای ساخته نشد.';
+
+  @override
   String addMemberTitle(String circleName) {
     return 'افزودن به $circleName';
   }
@@ -1065,6 +1093,14 @@ class AppLocalizationsFa extends AppLocalizations {
   @override
   String get memberCannotReceiveInvitations =>
       'Haven نمی‌تواند همهٔ کسانی را که انتخاب کردی دعوت کند، چون نتوانست جایی برای فرستادن دست‌کم یکی از دعوت‌هایشان پیدا کند. از کسانی که انتخاب کردی بخواه بررسی کنند که برنامه‌شان می‌تواند دعوت دریافت کند، بعد دوباره تلاش کن.';
+
+  @override
+  String get addMemberCircleFull =>
+      'این حلقه برای این شخص جا ندارد. چیزی فرستاده نشد و کسی هم اضافه نشد.';
+
+  @override
+  String get addMemberCircleFullSeveral =>
+      'این حلقه نمی‌تواند به همهٔ کسانی که انتخاب کردی جا بدهد. چیزی فرستاده نشد و کسی هم اضافه نشد. ممکن است افراد کمتری جا شوند.';
 
   @override
   String get missedInvitationsShowWho => 'نمایش افراد';
@@ -1511,6 +1547,10 @@ class AppLocalizationsFa extends AppLocalizations {
       'این حلقه به پایان رسیده است، پس دیگر چیزی با آن به اشتراک گذاشته نمی‌شود. ترک حلقه آن را از این گوشی حذف می‌کند.';
 
   @override
+  String get leaveRemovedCircleDialogBody =>
+      'دیگر در این حلقه نیستی، پس چیزی با آن به اشتراک گذاشته نمی‌شود. ترک حلقه آن را از این گوشی حذف می‌کند.';
+
+  @override
   String get leaveCircleDialogAdminNote =>
       'تو مدیر این حلقه‌ای. پیش از اینکه حلقه را ترک کنی، Haven تلاش می‌کند یکی دیگر از اعضا را مدیر کند تا حلقه بتواند به کارش ادامه دهد.';
 
@@ -1720,6 +1760,13 @@ class AppLocalizationsFa extends AppLocalizations {
 
   @override
   String get identitySetUpCta => 'تنظیم هویت';
+
+  @override
+  String get identityUnreadableTitle => 'هویت هنوز در دسترس نیست';
+
+  @override
+  String get identityUnreadableMessage =>
+      'Haven فعلاً نمی‌تواند هویتت را روی این گوشی بخواند. این به معنای از بین رفتن آن نیست: Haven به تلاش ادامه می‌دهد و به‌محض اینکه خواندنش ممکن شود، آن را اینجا نشان می‌دهد.';
 
   @override
   String get identityPublicKeyQrTitle => 'کد QR کلید عمومی';
@@ -2158,6 +2205,13 @@ class AppLocalizationsFa extends AppLocalizations {
       'یکی از مدیران، این حلقه را به پایان رسانده است، پس دیگر چیزی با آن به اشتراک گذاشته نمی‌شود. برای حذف آن از این گوشی، حلقه را ترک کن.';
 
   @override
+  String get sharingHealthTitleRemoved => 'دیگر در این حلقه نیستی';
+
+  @override
+  String get sharingHealthBodyRemoved =>
+      'دیگر چیزی با این حلقه به اشتراک گذاشته نمی‌شود. اگر دوباره دعوت شوی، با پذیرفتن دعوت، حلقه به اینجا برمی‌گردد. برای حذف آن از این گوشی، حلقه را ترک کن.';
+
+  @override
   String get sharingHealthQuarantineRetryHint =>
       'دوباره برای بارگذاری این حلقه تلاش می‌کند';
 
@@ -2303,6 +2357,10 @@ class AppLocalizationsFa extends AppLocalizations {
   @override
   String get changeNoteWelcomeOwed =>
       'دعوتی به این حلقه هنوز به نتیجه نرسیده است. Haven تا وقتی برنامه باز است به فرستادن آن ادامه می‌دهد، حداکثر تا یک روز پس از آنکه دعوتش کردی. اگر آن شخص تا آن موقع نپیوسته باشد، او را حذف کن و دوباره اضافه کن.';
+
+  @override
+  String get changeNoteCircleFull =>
+      'دعوتی از این حلقه که در انتظار فرستاده شدن بود، لغو شد: حلقه نمی‌تواند به همهٔ کسانی که قرار بود با آن اضافه شوند جا بدهد. چیزی فرستاده نشد و کسی هم اضافه نشد.';
 
   @override
   String get changeNoteUnreadLocation =>

@@ -5,10 +5,11 @@
 # target. This job takes the release APKs — built here from the checked-out
 # tree, or handed over by the caller — and:
 #
-#   1. launches the x86_64 APK on an api-34 emulator, offline, cold, through
-#      the launcher activity: onboarding, a cold restart, an upgrade over the
-#      last good release and over the v0.1.13 baseline
-#      (tooling/e2e/ci/run-launch-gate-android.sh);
+#   1. launches the x86_64 APK on two emulators, one job each — api-34
+#      `default`, an AOSP image with no Google Play services, and api-35
+#      google_apis — offline, cold, through the launcher activity:
+#      onboarding, a cold restart, an upgrade over the last good release and
+#      over the v0.1.13 baseline (tooling/e2e/ci/run-launch-gate-android.sh);
 #   2. reads every APK's dex for the constructors Android and its libraries
 #      instantiate by name (scripts/ci/check_apk_loadable.sh: the v0.1.14
 #      crash and its ML Kit QR break are both visible there), whatever the
@@ -270,7 +271,7 @@ jobs:
       # and a full re-run overwrites it.
       - name: Hand the candidate to the launch jobs
         timeout-minutes: 5
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: launch-gate-candidate-${{ github.run_id }}
           path: |
@@ -282,8 +283,10 @@ jobs:
           overwrite: true
           if-no-files-found: error
 
+  # The de-Googled device Haven is built for: AOSP's `default` image, with no
+  # Google Play services; API 35 keeps Google's image, so both run.
   launch-api34:
-    name: 'Release APK: launch, relaunch and upgrade (API 34)'
+    name: 'Release APK: launch, relaunch and upgrade (API 34, no Google APIs)'
     needs: [candidate]
     runs-on: ubuntu-latest
     # The job cap is the sum of every step cap this job can run, plus its
@@ -303,6 +306,9 @@ jobs:
       # The runner gates its summaries through the identifier scanner, sealing
       # the display name the app generated (logscan-gate.sh, host profile).
       HAVEN_LOGSCAN: "true"
+      # The runner refuses a device with Google Play services (rc 2), so a
+      # changed target cannot turn this into a second Google image silently.
+      LAUNCH_GATE_NO_GOOGLE: "1"
       CANDIDATE_APKS: /tmp/launch-gate/candidate-apks
 
     steps:
@@ -356,7 +362,7 @@ jobs:
       # (check_android_sdk_provisioned.sh); its cap is the script's worst case.
       - name: Provision the Android SDK
         timeout-minutes: 11
-        run: bash tooling/e2e/ci/provision-android-sdk.sh 34 google_apis x86_64
+        run: bash tooling/e2e/ci/provision-android-sdk.sh 34 default x86_64
 
       # The legs, under the egress guard (installed inside the script, after the
       # action's own SDK work and boot) and an attributable inner deadline:
@@ -374,7 +380,7 @@ jobs:
         with:
           api-level: 34
           arch: x86_64
-          target: google_apis
+          target: default
           profile: pixel_6
           force-avd-creation: false
           emulator-options: >-
@@ -383,7 +389,7 @@ jobs:
           disable-animations: true
           emulator-boot-timeout: 420
           pre-emulator-launch-script: bash tooling/e2e/ci/require-adb.sh
-          script: bash tooling/e2e/ci/run-with-deadline.sh 104m "launch-gate-android api-34" -- bash -c 'bash tooling/e2e/ci/setup-network-guard.sh install && bash tooling/e2e/ci/run-launch-gate-android.sh /tmp/launch-gate/candidate /tmp/launch-gate/previous'
+          script: bash tooling/e2e/ci/run-with-deadline.sh 104m "launch-gate-android api-34-aosp" -- bash -c 'bash tooling/e2e/ci/setup-network-guard.sh install && bash tooling/e2e/ci/run-launch-gate-android.sh /tmp/launch-gate/candidate /tmp/launch-gate/previous'
 
       - name: Report egress observations
         if: always()
@@ -447,9 +453,9 @@ jobs:
       - name: Upload the launch-gate summaries
         if: ${{ !cancelled() && steps.scan.outcome == 'success' }}
         timeout-minutes: 5
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
-          name: launch-gate-android-api34-${{ github.run_id }}-${{ github.run_attempt }}
+          name: launch-gate-android-api34-aosp-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             /tmp/launch-gate/out/launch-gate-summary.log
             /tmp/launch-gate/out/crash-summary.log
@@ -587,7 +593,7 @@ jobs:
       - name: Upload the launch-gate summaries
         if: ${{ !cancelled() && steps.scan.outcome == 'success' }}
         timeout-minutes: 5
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: launch-gate-android-api35-${{ github.run_id }}-${{ github.run_attempt }}
           path: |

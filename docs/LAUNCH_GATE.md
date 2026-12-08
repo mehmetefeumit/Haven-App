@@ -24,10 +24,13 @@ closes that gap.
 `.github/workflows/launch-gate-android.yml` is four jobs: `Release APK:
 build or fetch the candidate` (the build, the upgrade sources, one
 short-lived artifact of the run carrying the APKs and the prepared
-directories — no log), `Release APK: launch, relaunch and upgrade (API 34)`
-and `(API 35)` in parallel (35 is Haven's targetSdk on Android 15, where
-edge-to-edge is enforced; `check_android_sdk_provisioned.sh` allows one API
-level per job), and `Release APK: tested digests`, which needs both. It is
+directories — no log), `Release APK: launch, relaunch and upgrade (API 34,
+no Google APIs)` and `(API 35)` in parallel, and `Release APK: tested
+digests`, which needs both. API 34 boots AOSP's `default` image, which has no
+Google Play services, as the de-Googled devices Haven ships for have none;
+API 35, Haven's targetSdk on Android 15, where edge-to-edge is enforced, boots
+Google's `google_apis` image, so the app is also launched beside Play
+services (`check_android_sdk_provisioned.sh` allows one image per job). It is
 called from:
 
 | Caller | Candidate | Signing | Previous release |
@@ -125,14 +128,18 @@ its `--self-test`. What the receiver then DOES on a device is the
 
 ### 2. The launch — `tooling/e2e/ci/run-launch-gate-android.sh`
 
-On an api-34 and an api-35 `google_apis` x86_64 emulator (one job each),
-under `run-with-deadline.sh` and the host egress guard, the x86_64 APK is
-started the way a user starts it: the launcher activity, cold (`am start -W`),
+On an api-34 `default` (AOSP, no Google Play services) and an api-35
+`google_apis` x86_64 emulator, one job each and every leg on each, under
+`run-with-deadline.sh` and the host egress guard, the x86_64 APK is started
+the way a user starts it: the launcher activity, cold (`am start -W`),
 production `main()`.
 
 **Preconditions** (rc 3 when unmet): the device boots, its locale is en-US
 (asserted, never set), airplane mode is on with no default network, system
-error dialogs are hidden and no process is in an error state, `ro.build.version.sdk`
+error dialogs are hidden and no process is in an error state, on the AOSP
+job (`LAUNCH_GATE_NO_GOOGLE=1`) `pm list packages` names neither
+`com.google.android.gms` nor the Play Store (one that does is rc 2: that job
+would be a second Google image), `ro.build.version.sdk`
 reads as a number, and the two
 gallery fixtures (`make-avatar-fixture.py`: 800x600 PNGs, the same bytes every
 run, no metadata chunk) are pushed to `/sdcard/Pictures` and listed by the
@@ -177,7 +184,9 @@ round.
 - **baseline** — the same upgrade from v0.1.13, the last release that onboards
   to the map offline, so the candidate opens MapShell in release mode. Skipped
   when v0.1.13 *is* the previous release (true until a fixed release ships,
-  since v0.1.14 is yanked).
+  since v0.1.14 is yanked). It needs no Play services: v0.1.13 asks the
+  platform LocationManager for every position (`forceLocationManager`), and the
+  leg declines its location disclosure before MapShell would ask at all.
 
 **The photo rounds** (`tooling/e2e/ci/photo-picker-lib.sh`, shared with the
 debug photo UI lane). Each round taps Haven's own control, then plays the user
@@ -312,7 +321,7 @@ running). That is why a v0.1.14-shaped candidate's red names
 |---|---|---|---|
 | 0 | pass | every leg passed | — |
 | 1 | product | the candidate crashed, stalled, lost data, showed the intro after onboarding, kept a debug log plant, or did not replace the previous release; a photo tap opened no picker, or (API 33+) a known wrong picker — DocumentsUI, the GET_CONTENT alias, the Play services picker; Haven showed `avatarPickerUpdateError` or stayed in front instead of opening uCrop; Haven's own "isn't responding" or "keeps stopping" dialog held the picker's focus or held focus when a screen's window closed; uCrop did not return or its window never took input focus; the photo save was refused after the crop (`avatarPickerUpdateError`: root cause A's class), did not show within `APPLY_SECS`, or was gone after a cold restart; background sharing did not turn on with everything granted | fix the app; never re-run to green |
-| 2 | usage or harness | a missing input (directory, ARB key); a picker or uCrop screen no selector knows (the summary lists the resource ids it does have: update the selectors for that system image), a system picker whose window never took input focus, or an activity the picker rules do not know (its component is listed: a newer Photopicker module, say); background sharing held off while Android showed the battery or notification snack the grants were meant to prevent; no leg reached MapShell; the gallery fixtures could not be seeded though the device answered (a push or a media-store query it refused, or a media store that never listed them) | fix the workflow or the selectors; never re-run to green |
+| 2 | usage or harness | a missing input (directory, ARB key); Google Play services on the AOSP job's device; a picker or uCrop screen no selector knows (the summary lists the resource ids it does have: update the selectors for that system image), a system picker whose window never took input focus, or an activity the picker rules do not know (its component is listed: a newer Photopicker module, say); background sharing held off while Android showed the battery or notification snack the grants were meant to prevent; no leg reached MapShell; the gallery fixtures could not be seeded though the device answered (a push or a media-store query it refused, or a media store that never listed them) | fix the workflow or the selectors; never re-run to green |
 | 3 | infrastructure | the device went away, never booted, is not en-US, would not go offline, kept a process the boot left in an error state (an ANR or a crash being handled, or its dialog up) after `CLOSE_SYSTEM_DIALOGS`, refused an injected tap or BACK, failed at adb itself every dump of a window after an action, gave no answer while the gallery was seeded or never attached its shared storage, would not take a permission grant or the battery exemption, or showed another process's "isn't responding" or "keeps stopping" dialog over the picker or uCrop, or holding focus when one of Haven's screens' windows closed | re-run the job ("Re-run failed jobs" works: the launch jobs read the candidate hand-off, which is named by the run, not the attempt) |
 | 4 | upgrade source unusable | the previous release itself failed before the candidate was installed | add it to `scripts/ci/launch_gate_yanked_releases.txt` with the reason |
 
@@ -372,16 +381,30 @@ debug logging.
 
 ### What it does not cover
 
-- Runtime coverage is API 34 and 35, x86_64 only. The arm64-v8a and
-  armeabi-v7a APKs get the dex and native-library checks; their AOT code and
-  API levels 24–33 are not run, nor is the picker of a device with Google
-  Play's newer Photo Picker module.
+- Runtime coverage is API 34 on AOSP's image and API 35 on Google's, x86_64
+  only. Google's image on API 34 is not run: a failure only Play services
+  causes, and only on API 34, ships green (held to two emulator jobs so the
+  gate costs no more of every pull request than it did). The arm64-v8a and
+  armeabi-v7a APKs get the dex and native-library checks; their AOT code is
+  not run, nor is the picker of a device with Google Play's newer Photo Picker
+  module.
+- API levels 24–33, though minSdk is 24. They need a new, device-proven
+  install barrier: every fresh install goes through
+  `tooling/e2e/ci/app-install-lib.sh`'s, which relies on
+  `am wait-for-broadcast-barrier` and `cmd package wait-for-handler`, which
+  older images do not provide, so it refuses to install there (fail closed:
+  launching over an unflushed PACKAGE_ADDED races an activity relaunch,
+  `docs/E2E_TROUBLESHOOTING.md` failure mode 11). Until then a start-up crash,
+  permission flow or picker path only an older platform has ships green.
 - SQLCipher. Every value a user can see offline that an encrypted database
   holds has a fallback that hides a failed open: the circle list reads empty on
   any failure (`circles_provider.dart:36-49`), and the Identity page's name
-  falls back to the SharedPreferences copy (`display_name_card.dart:200-229`).
-  A database the update cannot open is caught only if it crashes the app or
-  shows an unexpected screen.
+  falls back to the name last shown or the SharedPreferences copy
+  (`identity_provider.dart` `displayNameProvider`).
+  On a device a database the update cannot open is caught only if it crashes
+  the app or shows an unexpected screen; that the update's code opens the
+  previous release's stores and keeps every circle working is proved below
+  the device, by [the upgrade fixtures](#upgrade-from-the-previous-releases-state).
 - MapShell on a fresh install (onboarding stops at SETUP_HELD offline); it is
   reached only through the baseline leg and the debug E2E lanes. That makes
   the baseline leg the ONLY offline route to the MapShell photo round on a
@@ -549,36 +572,72 @@ driven (`TEST_RUNNER_GATE_*`): the candidate's from the checked-out
 `locationDisclosureNotNow` for builds that show it); `onboardingFinishSetupError`
 ends it as SETUP_HELD and `commonSettings` as MAP;
 `onboardingCreateIdentityError` or `onboardingDisplayNameError` fails it at once,
-naming the key. Each step requires `app.state == .runningForeground`; each tap
+naming the key. After the cold relaunch and the upgrade, the wait for the
+terminal fails at once on a screen that cannot be it: Intro always; the held
+error or the map when the terminal was SETUP_HELD (a relaunch shows the create
+screen with its CTA back to `onboardingCreateIdentityCta`, since the error
+appears only after a tap); the create screen or the held error when it was
+MAP. Each step requires `app.state == .runningForeground`; each tap
 requires `isHittable` (the privacy blur would cover the screen otherwise). All
 waits are `waitForExistence`/predicate expectations under named bounds inside
 XCTest's 600 s per-test allowance; the runner bounds each xcodebuild run at
 900 s itself (macOS has no coreutils `timeout`). Locale is pinned with
 `-AppleLanguages (en) -AppleLocale en_US`.
 
+A failure that ends a wait, or finds a wrong screen, says after its reason what
+was on screen: `on screen: keys [<ARB keys shown>], <no element | no labelled
+element | labelled elements>; app <state>` (`on screen: no snapshot; app
+<state>` when the app is not running, its state is unknown or the snapshot
+fails), from one snapshot, naming keys only, never a label or the field's
+text. `keys [], no labelled element; app runningForeground` is a
+process in front that shows no text: the launch screen before Flutter's first
+frame, or a frame with none. A key list names the wrong screen. A restored
+name that differs says only whether the field was empty. The runner keeps a
+transcript line up to 640 characters, so the account reaches the summary whole.
+
 Offline, a current build ends every fresh install at SETUP_HELD: onboarding
 waits for the reachability publish (commit 2ee27b08), which cannot succeed
 without relays. That proves the process starts and the Rust core loads
 (`RustLib.init`, `main.dart`), and that the identity survives a cold relaunch
-and an upgrade: the restored name is read from SharedPreferences under the
-pubkey of the identity loaded from the Keychain into the Rust identity manager
-(`nostr_identity_service.dart` `_ensureInitialized` → `loadFromBytes`,
-`getDisplayName`). It does not prove SQLCipher: the onboarding profile save to
-the encrypted store swallows its failure (`create_identity_screen.dart`
-`_saveOnboardingProfileLocally`), and nothing reachable before onboarding
-completes (`app_router.dart` shows only `OnboardingShell` until then) reads that
-store back. It does not reach the map.
+and an upgrade. The create screen restores the name only for the identity
+loaded from the Keychain into the Rust identity manager
+(`nostr_identity_service.dart` `_ensureInitialized` → `loadFromBytes`), through
+`displayNameProvider` (`identity_provider.dart`): the own profile row in the
+encrypted store, else the device-local SharedPreferences copy. The candidate's
+onboarding writes the row alone and stops on `onboardingDisplayNameError` when
+that save fails, so the fresh leg's relaunch reads its name back from SQLCipher;
+a predecessor that also wrote the device-local copy (v0.1.18 does) can be
+restored from either. It does not reach the map.
+
+A restore that has not shown the saved name at `Bound.restore` (30 s) is red,
+and before the assertion the test prints one fixed word, kept in the summary as
+`LAUNCH-GATE-RESTORE <word>`, after watching one more period of the screen's
+capped retry (30 s, `kRestoreRetryDelays`):
+
+| Word | The field |
+|---|---|
+| `LATE` | showed the saved name only after the bound: the restore converged, too slowly |
+| `EMPTY` | was empty at the bound |
+| `REPLACED` | changed while watched, never to the saved name: a name was restored, but not the saved one |
+| `UNCHANGED` | held one other name throughout: no restore landed while watched |
+
+`UNCHANGED` is most likely what the pre-retry create screen left after one
+failed identity read (runs 45041909027 and 45921320644, both candidates before
+PR #85, whose restore read once and never again; the gate recorded no state
+then, so this is inferred, not observed); it cannot tell a read that never
+succeeded from one that answered "no identity", which the screen still takes
+as final.
 
 ### The app's XCTest bundle (RunnerTests)
 
 The legs drive the app from outside and read its semantics, which need no
 frame and no scene wiring. After them, on the same booted `iPhone 17`
-simulator, the workflow runs `haven/ios/RunnerTests`
-(`xcodebuild test -only-testing:RunnerTests`, the scheme's Debug test
-configuration, derived data of its own so it cannot touch the Release-native
-candidate) with the legs' install and the simulator keychain removed first, so
-the test host starts as a fresh install. It proves what UIKit wires and only a
-run shows:
+simulator, the workflow builds `haven/ios/RunnerTests`
+(`xcodebuild build-for-testing`, the scheme's Debug test configuration, derived
+data of its own so it cannot touch the Release-native candidate) and runs it
+(`xcodebuild test-without-building -only-testing:RunnerTests`) with the legs'
+install and the simulator keychain removed first, so the test host starts as a
+fresh install. It proves what UIKit wires and only a run shows:
 
 | Test | Proves |
 |---|---|
@@ -589,10 +648,21 @@ run shows:
 | `testOnlyTheFirstLocationEventBeforeAnyForegroundIsALocationLaunch` | the launch rule's truth table (`AppDelegate.startsLocationLaunch`): only a first location event before any scene came to the front starts a location launch (D4) |
 | `testSceneManifestNamesHavenSceneDelegateAndNoStoryboard` | `UIApplicationSceneManifest` names Haven's delegate, one scene, no storyboard |
 
-The step is red when xcodebuild fails, any case fails, or no case passed
-(`check_release_launch_gated.sh` G11). Only xcodebuild's result lines leave its
-transcript — paths cut to their file name, UUIDs masked — and they are scanned
-(`scan-logs.sh`, `diag`) before they are echoed; nothing of it is uploaded.
+The build is arm64 alone, as the candidate's is: Flutter's CocoaPods helper
+turns `ONLY_ACTIVE_ARCH` off for every pod in Debug, so without `ARCHS=arm64`
+cargokit compiles the Rust core a second time for an x86_64 slice the arm64
+simulator never runs, which took the build and run, then one 35-minute step,
+past its cap (run 47470531003). The build has 35 minutes and the run 10, and a
+third step reports whenever the build was attempted, so a step killed at its
+cap still shows what it reached: a case that started and never passed or
+failed is the one the run hung in.
+
+The report is red when the build or the run did not succeed, any case fails,
+or no case passed (`check_release_launch_gated.sh` G11). Only xcodebuild's
+result lines and cargokit's `Building rust_lib_haven for <target>` lines leave
+the two transcripts — paths cut to their file name, UUIDs masked — and they are
+scanned (`scan-logs.sh`, `diag`) before they are echoed; nothing of it is
+uploaded.
 
 ### The predecessor
 
@@ -642,12 +712,32 @@ runner sees and again by the workflow's `if: always()` step.
 A second attempt runs only on rc 3 and only when the first attempt's
 transcripts show that no test case started; an assertion is never re-rolled.
 A crash is read from new `~/Library/Logs/DiagnosticReports/Runner*.ips` reports
-(bug_type 309): the exception, signal and crashed-thread frames (image name and
-symbol only) go into the summary.
+(bug_type 309): the exception type, signal and first code (never the second,
+which for `EXC_BAD_ACCESS` is the faulting address), the termination's
+namespace, code and terminating process name, and the crashed thread's frames
+plus the main thread's when another thread faulted (image name and symbol only)
+go into the summary. A leg that started and failed also records, because a
+stall and a vanished process leave no crash report: whether the app was still
+running after the test, and if so the heaviest path of its main thread from one
+`sample` (image and symbol, leaf last); a line when no crash report arrived
+within the settle window; and the termination records the simulator's unified
+log holds for the app since the leg began (`runningboardd`, `launchd_sim` and
+friends: signal, exit code, `OS_REASON_*`, the `RBSTerminateContext` domain,
+code, explanation and watchdog event), as fixed phrases with no pid, identity
+or UUID. The `sample` and the log read are each bounded at 25 s, plus a 2 s
+kill grace; one cut off there, or that fails, is recorded as unread and changes
+no verdict. Frame names
+are cut to a readable form first: a Rust symbol's trailing `::h<16 hex>` hash
+(`sample` prints Rust symbols demangled but hashed) is dropped, a Swift
+argument-label list `(a:b:)` is written `(a b)`, and any unbroken run of 32 or
+more letters, digits, `+`, `/`, `_` or `$` is clipped to its first 24 and `…`,
+so the log-privacy gate does not delete the evidence as a key or a name. The
+sample and the log export stay on the runner.
 
 The one uploaded file is `/tmp/launch-gate-ios/launch-gate-summary.log`, written
 by the runner (legs, verdicts, allowlisted transcript lines with paths cut to
-their last component and UUIDs removed, crash frames) and passed through
+their last component and UUIDs removed, crash, main-thread and termination
+evidence) and passed through
 `logscan-gate.sh` (host profile, `diag` sink) before it is echoed; when that
 gate does not vouch for it, the runner deletes it. The workflow scans it again
 (`scan-logs.sh` against the run's sealed manifest, `diag`) and uploads it only
@@ -672,10 +762,10 @@ SHA-256 digest salted with a value drawn per run and never printed.
 * **The App Store upgrade path.** The upgrade leg installs a simulator build
   over a simulator build. An upgrade from an App Store or TestFlight install is
   not run.
-* **SQLCipher.** Nothing reachable offline before onboarding completes reads
-  the encrypted store back, and the onboarding profile save swallows its own
-  failure, so a store that cannot be opened or keyed on iOS passes this gate.
-  The SQLCipher logger probe is a static check of the binary, not a run.
+* **SQLCipher beyond the name.** The display name is the one encrypted value
+  read back offline (the fresh leg's relaunch); circles, locations and the
+  MLS store are not. The SQLCipher logger probe is a static check of the
+  binary, not a run.
 * **The map on a fresh install.** Offline onboarding ends at SETUP_HELD; MapShell
   is reached only when a predecessor ends at MAP.
 * **Network behaviour.** The run is offline by construction.
@@ -690,3 +780,170 @@ SHA-256 digest salted with a value drawn per run and never printed.
 Before external distribution, install the TestFlight build on a physical
 iPhone: fresh install, onboarding, cold relaunch, and an upgrade over the
 previous TestFlight build with its data kept.
+
+## Upgrade from the previous release's state
+
+Both gates' upgrade legs run offline and read back only the screen, the
+display name and the photo, so an update whose code cannot open what the
+previous release stored — an MDK bump, a schema migration, a SQLCipher
+parameter — would pass them with an empty circle list. The core-level check
+is `haven-core/tests/upgrade_from_release_e2e.rs`, run by every job that runs
+haven-core's suite (`haven-core-suite`, `rust-coverage`), and its other
+direction is the mixed-version exchange below.
+
+**What it proves.** Each directory under `haven-core/tests/fixtures/upgrade/`
+holds, from one release's own code: one member's stores exactly as that
+release keeps them (`session-v2.sqlite` and `circles-v2.db`, SQLCipher-encrypted
+under fixed test keys, the MLS key read through the keyring as the app reads
+it), its founder's stores, and the three events the member had not yet seen —
+a location in its epoch, a commit removing the third member, a location in
+the next epoch. The test opens them with the current code through
+`CircleManager::new`, the production opener, so every migration and
+first-open pass runs, and requires: both stores opened, not re-created (each
+file's SQLCipher salt is unchanged) and no storage reset run; the circle
+listed, live, with its roster and epoch; the peer's last-known fix, a
+petname, an unsent profile edit and an added inbox relay still there; the
+three events decrypted and applied in order; and a location the updated
+member seals read by the founder's store, opened the same way. The same
+checks run on a world the current code builds, so the generator
+(`haven-core/tests/upgrade_world/mod.rs`) cannot rot.
+
+**The other direction: a member who has not updated.** During a staged
+rollout a circle mixes both releases, and the test above runs only the
+current code. The promise is that the previous release's code reads a
+location and applies a commit this build writes, and the reverse, for one
+release back: `scripts/ci/mixed_version_exchange.sh` runs the *release peer*
+of the newest fixture by version — the previous release;
+`haven-core/examples/release_peer.rs`, built from that release's own commit —
+against the current code (`haven-core/examples/mixed_version_exchange.rs`). A
+peer two or more releases behind is not exercised: older fixtures stay for the
+test above and are never built as peers. The current code opens the
+member and takes in the transcript; only the release's peer ever opens the
+founder's stores, takes in what it is handed on a clock reading each event's
+instant, and reports on stdout, as JSON (`tests/upgrade_world/peer_protocol.rs`),
+what its own parser read and the pin its last-known store keeps. Each side
+admits the other's events as the app's relay boundary does, with
+`Event::verify()` (id and signature, Security Rule 16), the release with its
+own nostr code, and a refusal fails the step. Required, in
+order: (a) a location the current code seals is read by the release as that
+fix, at that epoch, and pinned; (b) a commit the current code makes is applied
+by the release, to the same epoch and roster; (c) a location in that epoch is
+read the same way; (d) a location the release seals is read by the current
+code; (e) a relay-list change the release commits is applied by the current
+code, to the same epoch and list; (f) a location after it is read by the
+release. The member is no admin, so (b) is the epoch-rotation repair the user
+asks for, a self-update — the shape of the post-join self-update every joiner
+makes; its gates want a day of quiet since the last epoch change, so it is
+made on a clock a day ahead. The same exchange
+runs on a world the current code builds, with the current tree's peer, so
+neither side rots between releases. It runs in `rust-check.yml`'s
+`haven-core-suite` job after the suite — a job the release gate requires
+(`check_ci_verdict.sh`) — appended to the transcript that job scans for
+identifiers; it prints step names and verdicts, and a failure prints the
+exchange's own fixed text or a world helper's panic, which renders Haven's
+redacted errors or a keyring, decoding or I/O error that names no key, id or
+fix; every key, id and fix stays in files and pipes. `check_release_launch_gated.sh` G13 holds the steps,
+since a step that stopped running it would leave no other trace. A failure
+names its step and what the release did with the event: the fix belongs in
+the current code, or in a change that reads both ways, never in a fixture or
+its peer.
+
+Each fixture's `release_peer.env` names the release's commit, the Rust
+toolchain that tag pinned in its `scripts/ci/coverage_toolchain.env` (so a
+newer `stable` cannot break an old tag's build), and the patches, applied in
+order, that add the peer's test-side files to that commit (nothing of the
+release's own source changes). Both `peers` and `run` first require that commit
+to be the one the fixture's tag peels to, read with
+`git ls-remote --tags origin` (a shallow checkout may hold no tags; an origin
+that cannot be read fails the step), so neither a wrong recipe nor a cached
+peer can stand in for the release. `peers` then exports that commit's tree
+(fetching the commit into a shallow checkout), checks the toolchain against
+the tag's own pin, applies the patches, and builds with
+`cargo +<toolchain> build --locked` in a target directory of its own. A peer
+is immutable for its recipe, so CI caches it with `actions/cache`, saved only
+on main like every cache here and keyed on that fixture's recipe, its patches
+and the script (`mixed_version_exchange.sh key`); a run therefore builds at
+most one peer cold, whatever the number of fixtures, and a miss or an eviction
+rebuilds it, never skips. A kept peer whose stamp does not match its recipe is
+rebuilt, and `run` fails, never skips, without a fixture or without its
+peer.
+
+**What it does not prove.** It is a core-level proof, not a device upgrade:
+nothing of the Flutter layer, the platform keyring or secure storage, the
+tile cache (`tiles-v2.db`, a cache whose loss costs nothing) or the FFI's key
+minting runs. The exchange covers locations both ways, a self-update and a
+relay change, one release back, and no Welcome: the release's peer holds only
+the founder's identity, already a member, and this build's member is no
+admin, so an older release joining a circle this build creates or invites it
+to is not proved. A fixture's locations pass their NIP-40
+`expiration` minutes after it is written, and expiration is no receive screen;
+the test takes each event in with the drive's clock reading the instant it was
+made (`upgrade_world::receive`) and reads the last-known store at the
+fixture's own instant, so the calendar cannot age a fixture (it passes run
+three years ahead under `faketime`). A receive change that judged events by
+the wall clock or by MDK's own clock, which no host can set, would fail it at
+the first location: fix that change, never the fixture.
+
+**Which releases must survive.** Every release from v0.1.13 on keeps its
+stores under the MDK v0.10.4 names (`session-v2.sqlite`, `circles-v2.db`),
+which the one-time storage reset (`haven-core/src/storage_reset.rs`,
+`hard_reset_first_open.rs`) never touches: an update from any of them must
+keep every circle. Only installs from before v0.1.13 are reset on purpose.
+
+**At each release**, add that release's fixture, made by its own code, once
+it has shipped. The next tag enforces it: the step after the checkout in
+`release-build.yml`'s `gate` job, before anything is built or published, asks
+`tooling/e2e/ci/launch-gate-previous-apk.sh predecessors` for the release each
+launch gate upgrades the tag from — the newest published, non-prerelease
+`vMAJOR.MINOR.PATCH` below the tag by version, once with the Android yanks of
+`scripts/ci/launch_gate_yanked_releases.txt` and once with the iOS ones — and
+`scripts/ci/check_upgrade_fixture_present.sh` fails unless each has its
+directory with `README.md`, `world.json`, `transcript.json`, a
+`release_peer.env` whose patches the directory holds, and both sides' two
+stores. So a release yanked for `all` needs no fixture (the gates skip it
+and nobody runs it); one yanked for one platform still does, since the other
+platform's users run it, and the older release the first platform falls back
+to must have one too. The rule is the gates' own, so the step re-runs the same
+on a tag re-run (the tag's own release, draft or published, is never its
+predecessor); a pre-release tag compares by its version; a hotfix numbered
+below a newer release (v0.1.20 after v0.2.0) needs the fixture of the newest
+release below its own version; a manual dispatch has no tag and requires
+nothing. `check_release_launch_gated.sh` G12 holds the step and that no job runs
+before it. When it fails with `release vX.Y.Z has no upgrade fixture`, make
+that fixture as below, commit it, push it to main, and tag the new tip: the
+gate reads main's CI verdict for the exact tagged commit.
+
+```bash
+git worktree add --detach ../prev-release/vX.Y.Z vX.Y.Z
+cd ../prev-release/vX.Y.Z/haven-core
+CARGO_TARGET_DIR=../../target-vX.Y.Z cargo run --example upgrade_fixture -- /tmp/upgrade-vX.Y.Z
+```
+
+The build directory must be the tag's own: cargo names a path crate's
+artifact by its place in its workspace, so a `CARGO_TARGET_DIR` shared with
+another checkout links whichever `haven-core` was built there last.
+
+If the tag predates the generator, copy `haven-core/tests/upgrade_world/` and
+`haven-core/examples/upgrade_fixture.rs` from this tree into the worktree
+first, adapting them to that tag's API (keep the change small and commit it
+beside the fixture). Copy the output to
+`haven-core/tests/fixtures/upgrade/vX.Y.Z/` with a `README.md` naming the tag,
+its commit, the command, the generator source used and each file's SHA-256,
+as `v0.1.19/README.md` does. Never regenerate a committed fixture with newer
+code: that would test the new code against itself.
+
+Write its `release_peer.env` as `v0.1.19/release_peer.env` is written: the
+tag's commit, the `HAVEN_COVERAGE_RUST_TOOLCHAIN` of the tag's
+`scripts/ci/coverage_toolchain.env`, and `RELEASE_PATCHES=""` when the tag
+already carries `examples/release_peer.rs` and `tests/upgrade_world/` (every
+tag cut after they entered the tree). An older tag needs the files as patches
+that only add them, adapted to its API, as `generator.patch` and
+`release_peer.patch` add them to v0.1.19. Keep `peer_protocol.rs` readable by
+the current code: it is the wire between releases, so a field is never renamed
+or given another meaning, and a new one is optional. Then run the exchange
+before committing:
+
+```bash
+bash scripts/ci/mixed_version_exchange.sh peers /tmp/release-peers
+bash scripts/ci/mixed_version_exchange.sh run /tmp/release-peers
+```

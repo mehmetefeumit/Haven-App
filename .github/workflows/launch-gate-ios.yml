@@ -56,15 +56,14 @@ jobs:
     # The job cap clears every step cap it can run plus the uncapped work:
     #   scanner 10 + app 45 + UI tests 15 + load check 5 + SDK check 5
     #   + SQLCipher probe 5 + package 5 + boot 15 + drive 115 + egress release 5
-    #   + verdict 5 + XCTest bundle 35 + scan 5 = 270 + uncapped 6 = 276 -> 280.
-    # The uncapped work (job set-up, checkout, Xcode/Rust/Flutter set-up, pub
-    # get, uploads, post steps) is not yet measured on this job. The figure is
-    # release-build.yml's iOS job, which runs the same set-up steps on the same
-    # image: 2.9 minutes outside its build, probe and upload in run
-    # 43585389047 (both jobs then on macos-15), doubled. Re-measure from this
-    # job's own runs on xcode-27.
-    # job-uncapped-minutes: 6 (1 runs of release-build.yml's iOS job with the same set-up steps, worst 43585389047)
-    timeout-minutes: 280
+    #   + verdict 5 + XCTest build 35 + XCTest run 10 + XCTest report 5
+    #   + scan 5 = 285 + uncapped 4.6 = 289.6 -> 295.
+    # The uncapped work (job wall time less its capped steps) took 140-271 s
+    # on this job's four pull-request runs, the worst one saving the Flutter
+    # cache; none was a tag's, so the rounding leaves room for the simulator
+    # app's upload, which only a tag makes.
+    # job-uncapped-minutes: 4.6 (4 runs, worst 47407483999)
+    timeout-minutes: 295
     env:
       FLUTTER_SUPPRESS_ANALYTICS: "true"
       # The runner gates its summary through logscan-gate.sh with the scanner.
@@ -184,8 +183,10 @@ jobs:
         run: bash tooling/e2e/ci/boot-ios-sim.sh "iPhone 17"
 
       # One attempt is three xcodebuild runs of at most 900 s each, their
-      # kill grace and crash-report settle, the probes and the unbounded-work
-      # allowance: 3 x (900 + 30 + 30 + 10) + 180 = 3090 s, under 55 minutes.
+      # kill grace and crash-report settle, a failed run's sample and log read
+      # (25 s and a 2 s grace each), the probes and the unbounded-work
+      # allowance: 3 x (900 + 30 + 30 + 2 x 27 + 10) + 180 = 3252 s, under 55
+      # minutes.
       # A second attempt runs only on rc 3 (retry_on_exit_code), and the runner
       # itself refuses it unless the first attempt started no test case.
       # continue-on-error: rc 5 (no iOS predecessor build yet) is a pass with
@@ -232,59 +233,102 @@ jobs:
 
       # The app's own XCTest bundle (haven/ios/RunnerTests): the scene, the one
       # engine and the privacy blur as UIKit wires them, which only a run on a
-      # simulator shows. After the legs, in the scheme's Debug test
+      # simulator shows. Built after the legs, in the scheme's Debug test
       # configuration and derived data of its own, so it cannot touch the
-      # Release-native app they launched; their install and Keychain
-      # identity are removed first, so the test host starts as a fresh install
-      # that no identity exists for. Only xcodebuild's result lines leave the
-      # transcript (paths cut to their file name, UUIDs masked), and they are
-      # scanned before they are echoed. 35 min is e2e-ios.yml's cold debug
-      # build bound (worst 1649 s with a simulator resident, run 41492770461).
-      - name: Run the app's XCTest bundle
+      # Release-native app they launched. ARCHS=arm64, as for the candidate:
+      # Flutter's podhelper turns ONLY_ACTIVE_ARCH off for every pod in Debug,
+      # so cargokit would compile the Rust core a second time, for an x86_64
+      # slice this arm64 simulator never runs. That second compile held the
+      # old build-and-test step at 1485-1869 s and took it past 35 minutes in
+      # run 47470531003, while the candidate's one-arch Rust phase took
+      # 536-703 s. 35 min keeps e2e-ios.yml's cold two-arch debug build bound
+      # (worst 1649 s with a simulator resident, run 41492770461) for one
+      # arch. Nothing is printed here: the report step below prints this
+      # transcript, filtered and scanned, also when this step was killed.
+      - name: Build the app's XCTest bundle
+        id: runner-tests-build
         if: ${{ !cancelled() && steps.sim.outcome == 'success' && steps.drive.outcome != 'skipped' }}
         timeout-minutes: 35
         env:
           UDID: ${{ steps.sim.outputs.udid }}
         run: |
           set -euo pipefail
-          work="$(mktemp -d)"
-          chmod 0700 "${work}"
-          summary=/tmp/runner-tests-ios/runner-tests-summary.log
-          mkdir -p "$(dirname "${summary}")" /tmp/ios-logscan
+          mkdir -p "${RUNNER_TEMP}/runner-tests-out"
+          chmod 0700 "${RUNNER_TEMP}/runner-tests-out"
+          (cd haven/ios && xcodebuild build-for-testing -workspace Runner.xcworkspace -scheme Runner \
+            -destination "id=${UDID}" -derivedDataPath "${RUNNER_TEMP}/runner-tests-dd" \
+            ARCHS=arm64 ONLY_ACTIVE_ARCH=YES COMPILER_INDEX_STORE_ENABLE=NO) \
+            >"${RUNNER_TEMP}/runner-tests-out/build.out" 2>&1
+
+      # The legs' install and Keychain identity are removed first, so the test
+      # host starts as a fresh install that no identity exists for. 10 min: a
+      # clean run is one xcodebuild run on this simulator (the drive step,
+      # which makes three, took at most 347 s, run 47470531003) plus the 4.6 s
+      # the cases took (run 47407483999); a case that never returns is named
+      # by the report step.
+      - name: Run the app's XCTest bundle
+        id: runner-tests
+        if: ${{ !cancelled() && steps.runner-tests-build.outcome == 'success' }}
+        timeout-minutes: 10
+        env:
+          UDID: ${{ steps.sim.outputs.udid }}
+        run: |
+          set -euo pipefail
           xcrun simctl uninstall "${UDID}" com.oblivioustech.haven >/dev/null 2>&1 || true
           if xcrun simctl get_app_container "${UDID}" com.oblivioustech.haven >/dev/null 2>&1; then
             echo "::error::the simulator still holds the gate's install"
             exit 1
           fi
           xcrun simctl keychain "${UDID}" reset
-          rc=0
-          (cd haven/ios && xcodebuild test -workspace Runner.xcworkspace -scheme Runner \
+          (cd haven/ios && xcodebuild test-without-building -workspace Runner.xcworkspace -scheme Runner \
             -destination "id=${UDID}" -only-testing:RunnerTests -parallel-testing-enabled NO \
-            -derivedDataPath "${RUNNER_TEMP}/runner-tests-dd" COMPILER_INDEX_STORE_ENABLE=NO) \
-            >"${work}/xcodebuild.out" 2>&1 || rc=$?
+            -derivedDataPath "${RUNNER_TEMP}/runner-tests-dd") \
+            >"${RUNNER_TEMP}/runner-tests-out/test.out" 2>&1
+
+      # Whenever the build was attempted, so a build or run killed at its cap
+      # still shows what it reached (a case started and never passed or failed
+      # is the one it hung in). Only xcodebuild's result lines and cargokit's
+      # target lines leave the two transcripts (paths cut to their file name,
+      # UUIDs masked), and they are scanned before they are echoed.
+      - name: Report the app's XCTest bundle
+        if: ${{ !cancelled() && steps.sim.outcome == 'success' && steps.drive.outcome != 'skipped' }}
+        timeout-minutes: 5
+        env:
+          BUILD_OUTCOME: ${{ steps.runner-tests-build.outcome }}
+          RUN_OUTCOME: ${{ steps.runner-tests.outcome }}
+        run: |
+          set -euo pipefail
+          out="${RUNNER_TEMP}/runner-tests-out"
+          summary=/tmp/runner-tests-ios/runner-tests-summary.log
+          mkdir -p "$(dirname "${summary}")" /tmp/ios-logscan
           python3 -I -c '
           import re, sys
           uuid = re.compile(r"\b[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\b")
           path = re.compile(r"(?<![\w.])/(?:[^\s/:\x27\"]+/)+([^\s/:\x27\"]+)")
-          keep = re.compile(r"^\s*Test [Cc]ase \x27.*\x27 (started|passed|failed)|: error: |^\*\* [A-Z -]+ \*\*$|^\s*Executed \d+ tests?,|^Testing failed:")
-          tail = False
-          for raw in open(sys.argv[1], encoding="utf-8", errors="replace"):
-              line = raw.rstrip("\n")
-              if keep.search(line) or (tail and line.startswith("\t")):
-                  tail = line.startswith("Testing failed:") or (tail and line.startswith("\t"))
-                  print(uuid.sub("<uuid>", path.sub(r"\1", line))[:300])
-              else:
-                  tail = False
-          ' "${work}/xcodebuild.out" >"${summary}"
+          keep = re.compile(r"^\s*Test [Cc]ase \x27.*\x27 (started|passed|failed)|: error: |^\*\* [A-Z -]+ \*\*$|^\s*Executed \d+ tests?,|^Testing failed:|^INFO: Building rust_lib_haven for [a-z0-9_-]+$")
+          for name in sys.argv[1:]:
+              try:
+                  lines = open(name, encoding="utf-8", errors="replace")
+              except FileNotFoundError:
+                  continue
+              tail = False
+              for raw in lines:
+                  line = raw.rstrip("\n")
+                  if keep.search(line) or (tail and line.startswith("\t")):
+                      tail = line.startswith("Testing failed:") or (tail and line.startswith("\t"))
+                      print(uuid.sub("<uuid>", path.sub(r"\1", line))[:300])
+                  else:
+                      tail = False
+          ' "${out}/build.out" "${out}/test.out" >"${summary}"
           passed="$(grep -cE "^[[:space:]]*Test [Cc]ase '.*' passed" "${summary}" || true)"
           failed="$(grep -cE "^[[:space:]]*Test [Cc]ase '.*' failed" "${summary}" || true)"
-          rm -rf "${work}"
-          printf 'RunnerTests: xcodebuild rc %s, %s passed, %s failed\n' "${rc}" "${passed}" "${failed}" >>"${summary}"
+          rm -rf "${out}"
+          printf 'RunnerTests: build %s, run %s, %s passed, %s failed\n' "${BUILD_OUTCOME}" "${RUN_OUTCOME}" "${passed}" "${failed}" >>"${summary}"
           bash tooling/e2e/ci/scan-logs.sh --manifest-dir /tmp/haven-soak/needles \
             --sink diag="${summary}" --report /tmp/ios-logscan/runner-tests.ndjson
           cat "${summary}"
-          if (( rc != 0 || failed != 0 )); then
-            echo "::error::RunnerTests failed (xcodebuild rc ${rc}, ${failed} failed)"
+          if [[ "${BUILD_OUTCOME}" != success || "${RUN_OUTCOME}" != success ]] || (( failed != 0 )); then
+            echo "::error::RunnerTests failed (build ${BUILD_OUTCOME}, run ${RUN_OUTCOME}, ${failed} failed)"
             exit 1
           fi
           if (( passed == 0 )); then
@@ -304,7 +348,7 @@ jobs:
       # crash report, which hold the screen and the display name.
       - name: Upload the launch-gate summary
         if: ${{ !cancelled() && steps.scan.outcome == 'success' }}
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: launch-gate-ios-summary
           path: /tmp/launch-gate-ios/launch-gate-summary.log
@@ -313,7 +357,7 @@ jobs:
 
       - name: Upload the candidate simulator app
         if: success() && github.ref_type == 'tag'
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: haven-ios-simulator-app
           path: |

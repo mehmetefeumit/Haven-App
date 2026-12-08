@@ -259,6 +259,14 @@ pub enum CircleError {
     /// leave needs is made for it.
     #[error("This circle shares a routing id with another circle on this device")]
     RoutingCollision,
+
+    /// The invite or the create was not made: a Welcome it carries is larger
+    /// than a relay takes ([`crate::relay::RELAY_EVENT_CAP`]), so the circle
+    /// has no room for everyone it would add. Undone before anything left the
+    /// device; nobody was added. Payload-free: the limit is a size, never a
+    /// count (Security Rule 15).
+    #[error("This circle cannot take everyone this change would add")]
+    CircleFull,
 }
 
 impl CircleError {
@@ -293,6 +301,7 @@ impl CircleError {
             Self::SendBlockedByDeparture => "send-blocked-by-departure",
             Self::ForegroundOnly => "foreground-only",
             Self::RoutingCollision => "routing-collision",
+            Self::CircleFull => "circle-full",
         }
     }
 }
@@ -487,6 +496,7 @@ mod tests {
             CircleError::SendBlockedByDeparture.code(),
             CircleError::ForegroundOnly.code(),
             CircleError::RoutingCollision.code(),
+            CircleError::CircleFull.code(),
         ]);
         let unique: std::collections::BTreeSet<&str> = codes.iter().copied().collect();
         assert_eq!(unique.len(), codes.len(), "a code is reused: {codes:?}");

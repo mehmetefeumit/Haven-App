@@ -6672,6 +6672,104 @@
       ]
     },
     {
+      "id": "INV-K-DIAGNOSTIC-REPORT-CARRIES-NO-IDENTIFIER-AND-IS-NEVER-SENT",
+      "title": "The diagnostic report carries no identifier, and Haven never sends it",
+      "statement": "The diagnostic report (Settings, Diagnostic report) is built only from closed enums, flags and count or age buckets (DiagnosticReport: counts as none / one / a few / many, ages as never / ahead of the clock / under five minutes / under an hour / under a day / a day or longer) and rendered as fixed English tokens, one line per field, per-circle causes tallied in the core's enum order and never listed per circle; the one string it prints, the compile-time version, is printed only in a release tag's shape (diagnosticVersionToken), anything else as unrecognized. So no key, pubkey or npub, MLS or Nostr group id, event id, relay URL or host, circle, display or petname, coordinate, exact count, absolute instant, OS-supplied label or error text can reach it. It is assembled from typed reads the app already makes, the location permission, battery optimization and disclosure reads refreshed for every report: it asks no relay and sends nothing, its one write is the battery probe caching the answer it read, and the assembler logs nothing (a failed read may log its error type inside the service it calls). The page and the assembler import no I/O, network, share, launcher, file or FFI API and call only reads on the services they hold. Haven never sends it: the page shows the exact text, and Copy puts exactly that text, and nothing else, on the clipboard. This becomes false the first time the model gains a field that can carry a free string or number, a token outside the declared vocabulary or a digit outside the header and version lines reaches the text, the assembler logs or calls anything beyond its typed reads, a permission line comes from a cached reading, or the page sends, saves or alters the text it shows.",
+      "status": "enforced",
+      "assertion_arb_keys": [
+        "diagnosticReportPrivacy"
+      ],
+      "disclosure_arb_keys": [],
+      "doc_anchors": [
+        "CLAUDE.md#privacy-model"
+      ],
+      "symbols": [
+        {
+          "file": "haven/lib/src/providers/diagnostic_report_provider.dart",
+          "symbol": "DiagnosticReport"
+        },
+        {
+          "file": "haven/lib/src/providers/diagnostic_report_provider.dart",
+          "symbol": "diagnosticVersionToken"
+        },
+        {
+          "file": "haven/lib/src/providers/diagnostic_report_provider.dart",
+          "symbol": "countBucketOf"
+        },
+        {
+          "file": "haven/lib/src/providers/diagnostic_report_provider.dart",
+          "symbol": "ageBucketOf"
+        },
+        {
+          "file": "haven/lib/src/pages/settings/diagnostic_report_page.dart",
+          "symbol": "DiagnosticReportPage"
+        }
+      ],
+      "tests": [
+        {
+          "file": "haven/test/providers/diagnostic_report_provider_test.dart",
+          "name": "every planted identifier is absent and the text is the closed vocabulary only"
+        },
+        {
+          "file": "haven/test/providers/diagnostic_report_provider_test.dart",
+          "name": "exact counts inside one bucket render the same text"
+        },
+        {
+          "file": "haven/test/providers/diagnostic_report_provider_test.dart",
+          "name": "assembling reads typed state only: nothing is sent, written or logged"
+        },
+        {
+          "file": "haven/test/providers/diagnostic_report_render_test.dart",
+          "name": "a fully populated report is closed vocabulary only"
+        },
+        {
+          "file": "haven/test/providers/diagnostic_report_render_test.dart",
+          "name": "every circle recovery cause"
+        },
+        {
+          "file": "haven/test/providers/diagnostic_report_render_test.dart",
+          "name": "prints anything else as unrecognized"
+        },
+        {
+          "file": "haven/test/providers/diagnostic_report_render_test.dart",
+          "name": "counts on both sides of each boundary"
+        },
+        {
+          "file": "haven/test/pages/settings/diagnostic_report_page_test.dart",
+          "name": "shows exactly the rendered report, and what it is"
+        },
+        {
+          "file": "haven/test/pages/settings/diagnostic_report_page_test.dart",
+          "name": "Copy puts exactly the shown text on the clipboard, and nothing else leaves the page"
+        },
+        {
+          "file": "haven/test/lints/diagnostic_report_sends_nothing_test.dart",
+          "name": "the page imports only what draws it and copies the text"
+        },
+        {
+          "file": "haven/test/lints/diagnostic_report_sends_nothing_test.dart",
+          "name": "the assembler reads only state providers, and no publishing, relay or sync service"
+        },
+        {
+          "file": "haven/test/lints/diagnostic_report_sends_nothing_test.dart",
+          "name": "on the two services it holds, the assembler calls only reads"
+        },
+        {
+          "file": "haven/test/providers/diagnostic_report_provider_test.dart",
+          "name": "a circle list that cannot be read is reported unknown, never none"
+        },
+        {
+          "file": "haven/test/providers/diagnostic_report_provider_test.dart",
+          "name": "Android background location, revoked in system settings"
+        },
+        {
+          "file": "haven/test/providers/diagnostic_report_provider_test.dart",
+          "name": "iOS location, downgraded in system settings"
+        }
+      ],
+      "guards": []
+    },
+    {
       "id": "INV-K-M5-SELF-UPDATE-DISABLED",
       "title": "Leaf keys do not rotate on a timer (M5)",
       "statement": "No production file drives an MLS re-key on a schedule. The self-update provider that once did was a documented no-op and was DELETED with Unit E. A self-update is made in exactly two ways: the explicit Repair action, which any member may take, rate-limited to once per circle per 24 h and reachable only from the foreground service layer; and the one post-join self-update MDK records at a join, made once by a foreground full drive after catch-up. So MLS epoch keys advance on a real membership change, one's own join or an explicit user repair - never periodically.",
@@ -8704,6 +8802,47 @@
         }
       ],
       "guards": []
+    },
+    {
+      "id": "INV-W-OVERSIZE-INVITE-SENDS-NOTHING",
+      "title": "An invite or a create refused because its Welcome no relay would take sends nothing and adds nobody",
+      "statement": "When an invite, or a create, would carry a Welcome larger than RELAY_EVENT_CAP as the exact kind-1059 event the driver would send, it is refused before any byte leaves the device: no commit and no Welcome reaches a transport, no fanout record or Welcome record is written, and the roster, the epoch and the queue are as they were. A multi-add is refused whole. A create is refused before a circle is recorded. An invite queued earlier and found oversize when the engine releases it is refused the same way: it is rolled back unsent, its queued copy is retired, and the invitee is not on the roster. A refused invite that reached a transport, left a record, a Welcome or a roster or epoch change, or a refused create that left a circle, falsifies this.",
+      "status": "enforced",
+      "assertion_arb_keys": [
+        "addMemberCircleFull",
+        "addMemberCircleFullSeveral",
+        "circleCreateRefusedCircleFull",
+        "circleCreateRefusedCircleFullOne",
+        "changeNoteCircleFull"
+      ],
+      "disclosure_arb_keys": [],
+      "non_arb_claims": [],
+      "symbols": [
+        {
+          "file": "haven-core/src/relay/mod.rs",
+          "symbol": "RELAY_EVENT_CAP"
+        },
+        {
+          "file": "haven-core/src/nostr/mls/manager.rs",
+          "symbol": "stage_commits"
+        }
+      ],
+      "tests": [
+        {
+          "file": "tooling/soak/tests/welcome_size.rs",
+          "name": "an_invite_is_refused_whole_from_the_first_roster_whose_welcome_no_relay_takes"
+        },
+        {
+          "file": "tooling/soak/tests/welcome_size.rs",
+          "name": "a_create_whose_founding_welcome_no_relay_takes_is_refused_and_makes_nothing"
+        },
+        {
+          "file": "haven-core/tests/released_intent_e2e.rs",
+          "name": "a_queued_invite_whose_welcome_no_relay_takes_is_refused_when_released_and_never_made"
+        }
+      ],
+      "guards": [],
+      "note": "The cap is strfry's default maxEventSize; a relay with a smaller cap can still refuse a Welcome that passes this check, and that invite stays owed (docs/MDK_UPSTREAM_TRACKER.md, T-WELCOME-SIZE-CAP). The strings name no number and never say the circle is full: the limit is the invitation's size, and one unusually large KeyPackage can be refused where others fit."
     }
   ]
 }

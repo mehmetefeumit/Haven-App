@@ -38,9 +38,10 @@
 ///   began unwatched is shown once it has outlasted one window of watching,
 ///   and at once on every later visit until a delivery ends it.
 ///
-/// What the core knows holds the circle — a disband, a halt, a pending change,
-/// a removal not made — is READ from it ([CircleService.circleRecovery]) and
-/// outranks everything inferred here; it is never re-derived on this side.
+/// What the core knows holds the circle — a disband, this device's removal, a
+/// halt, a pending change, a removal not made — is READ from it
+/// ([CircleService.circleRecovery]) and outranks everything inferred here; it
+/// is never re-derived on this side.
 ///
 /// ## Thresholds
 ///
@@ -151,6 +152,10 @@ enum SharingPausedReason {
   /// received for it again.
   circleDisbanded,
 
+  /// This device is no longer in the circle and did not ask to leave it: read
+  /// from the core every time, it ends when this device is invited back.
+  circleRemoved,
+
   /// MDK halted the circle on this device ([Circle.isUnrecoverable]).
   circleUnrecoverable,
 
@@ -199,6 +204,7 @@ enum SharingPausedReason {
 SharingPausedReason pausedReasonOf(CircleRecoveryCause cause) =>
     switch (cause) {
       CircleRecoveryCause.disbanded => SharingPausedReason.circleDisbanded,
+      CircleRecoveryCause.removed => SharingPausedReason.circleRemoved,
       CircleRecoveryCause.unrecoverable =>
         SharingPausedReason.circleUnrecoverable,
       CircleRecoveryCause.quarantined => SharingPausedReason.circleQuarantined,
@@ -222,6 +228,7 @@ SharingPausedReason pausedReasonOf(CircleRecoveryCause cause) =>
 /// course of ordinary work and waits out [kSharingFaultConfirmationWindow].
 bool isDurablePausedReason(SharingPausedReason reason) => switch (reason) {
   SharingPausedReason.circleDisbanded ||
+  SharingPausedReason.circleRemoved ||
   SharingPausedReason.circleUnrecoverable ||
   SharingPausedReason.circleQuarantined ||
   SharingPausedReason.routingCollision ||
@@ -1024,6 +1031,11 @@ class SharingHealthNotifier extends Notifier<SharingHealth> {
       now,
       health,
     ),
+    CircleEngineState.removed => _paused(
+      SharingPausedReason.circleRemoved,
+      now,
+      health,
+    ),
     CircleEngineState.unrecoverable => _paused(
       SharingPausedReason.circleUnrecoverable,
       now,
@@ -1111,8 +1123,9 @@ class SharingHealthNotifier extends Notifier<SharingHealth> {
   /// last delivery, so the banner can under-state freshness but never
   /// over-state it — the only direction an error may safely go here. With no
   /// such instant the onset proves nothing, and the verdict carries no
-  /// provable age: the banner then shows none. A circle that ended, halted or
-  /// is being left is no fault in the pipeline, and has no age at all.
+  /// provable age: the banner then shows none. A circle that ended, this
+  /// device is out of, halted or is being left is no fault in the pipeline,
+  /// and has no age at all.
   DateTime? _lastKnownGood(
     SharingPausedReason reason,
     CircleHealthTimestamps health,
@@ -1139,6 +1152,7 @@ class SharingHealthNotifier extends Notifier<SharingHealth> {
       SharingPausedReason.routingUnchecked ||
       SharingPausedReason.sessionStillHeld => older,
       SharingPausedReason.circleDisbanded ||
+      SharingPausedReason.circleRemoved ||
       SharingPausedReason.circleUnrecoverable ||
       SharingPausedReason.leaving => null,
     };

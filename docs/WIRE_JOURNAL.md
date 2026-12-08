@@ -73,11 +73,15 @@ HAVEN_WIRE_PROXY_ROUTES='7788=ws://127.0.0.1:7777,7789=ws://127.0.0.1:7778' \
 Running one proxy per relay instead would give each file its own sequence
 space, and no consumer could establish a total order across them.
 
-On the core-flow lanes every route forwards to the SAME upstream: 7788 is the
-account's inbox and key-package relay (and, through the default-relay
-fallback, discovery's), 7789 the location pool's one entry. `relay_url` is
-therefore identical on every line, and only `listen` tells one relay plane
-from another — which is what the relay-plane oracle (C8) keys on.
+On the core-flow lanes the plain routes forward to the SAME upstream: 7788 is
+the account's inbox and key-package relay, 7789 the location pool's one entry,
+7792 the discovery override's one entry. `relay_url` is therefore identical on
+those lines, and only `listen` tells one relay plane from another — which is
+what the relay-plane oracle (C8) keys on. Inbox and key-package share 7788
+because one debug override (`set_default_relays_for_test`) seeds both lists,
+and every circle shares 7789 because the location pool override holds one
+relay, so C8 separates discovery, location and the account lists, but not an
+inbox from a key-package relay nor one circle's relays from another's.
 
 ### Consumers
 

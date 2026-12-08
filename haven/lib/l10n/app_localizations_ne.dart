@@ -219,6 +219,26 @@ class AppLocalizationsNe extends AppLocalizations {
   String get settingsAboutTitle => 'बारेमा';
 
   @override
+  String get diagnosticReportTitle => 'निदान रिपोर्ट';
+
+  @override
+  String get diagnosticReportIntro =>
+      'यो यन्त्रमा साझेदारी, निमन्त्रणाहरू र रिलेहरू कसरी चलिरहेका छन् भन्ने छोटो सारांश, जुन तपाईं समस्या रिपोर्टमा थप्न सक्नुहुन्छ। रिपोर्टचाहिँ अङ्ग्रेजीमै छ, ताकि Haven टोलीले यसलाई पढ्न सकोस्।';
+
+  @override
+  String get diagnosticReportPrivacy =>
+      'रिपोर्टमा कुनै नाम, स्थान, कुञ्जी वा रिले ठेगाना हुँदैन। Haven ले यसलाई कहिल्यै कतै पठाउँदैन — कसले देख्ने भन्ने तपाईं आफैँ छान्नुहुन्छ।';
+
+  @override
+  String get diagnosticReportBuilding => 'रिपोर्ट तयार गर्दै';
+
+  @override
+  String get diagnosticReportCopy => 'रिपोर्ट प्रतिलिपि गर्नुहोस्';
+
+  @override
+  String get diagnosticReportCopied => 'रिपोर्ट प्रतिलिपि गरियो';
+
+  @override
   String get settingsDebugOverlayTitle => 'डिबग लग ओभरले';
 
   @override
@@ -995,6 +1015,14 @@ class AppLocalizationsNe extends AppLocalizations {
       'Haven ले यो सर्कल बनाउन सक्दैन। सर्कलका लागि Haven ले प्रयोग गर्ने हरेक रिले तपाईंका आफ्नै रिले सूचीहरूमा छ, वा पहिले कुनै बेला थियो, त्यसैले तीमध्ये कुनै पनि रिलेमा यो सर्कल चलाउन मिल्दैन।';
 
   @override
+  String get circleCreateRefusedCircleFull =>
+      'तपाईंले छान्नुभएका सबैसँग नयाँ सर्कल सुरु गर्न सकिँदैन। केही पनि पठाइएन, र कुनै सर्कल बनाइएन। यसभन्दा कम व्यक्तिसँग सुरु गर्दा मिल्न सक्छ।';
+
+  @override
+  String get circleCreateRefusedCircleFullOne =>
+      'यस व्यक्तिसँग नयाँ सर्कल सुरु गर्न सकिँदैन। केही पनि पठाइएन, र कुनै सर्कल बनाइएन।';
+
+  @override
   String addMemberTitle(String circleName) {
     return '$circleName मा थप्नुहोस्';
   }
@@ -1068,6 +1096,14 @@ class AppLocalizationsNe extends AppLocalizations {
   @override
   String get memberCannotReceiveInvitations =>
       'Haven ले तपाईंले छान्नुभएका सबैलाई निमन्त्रणा गर्न सक्दैन, किनभने कम्तीमा एउटा निमन्त्रणा कहाँ पठाउने भनेर यसले पत्ता लगाउन सकेन। तपाईंले छान्नुभएका मानिसहरूलाई आफ्नो एपले निमन्त्रणा प्राप्त गर्न सक्छ कि सक्दैन भनेर जाँच्न भन्नुहोस्, त्यसपछि फेरि प्रयास गर्नुहोस्।';
+
+  @override
+  String get addMemberCircleFull =>
+      'यो सर्कलमा यस व्यक्तिका लागि ठाउँ छैन। केही पनि पठाइएन, र कसैलाई पनि थपिएन।';
+
+  @override
+  String get addMemberCircleFullSeveral =>
+      'यो सर्कलमा तपाईंले छान्नुभएका सबैका लागि ठाउँ छैन। केही पनि पठाइएन, र कसैलाई पनि थपिएन। यसभन्दा कम व्यक्ति भने अटाउन सक्छन्।';
 
   @override
   String get missedInvitationsShowWho => 'व्यक्तिहरू हेर्नुहोस्';
@@ -1513,6 +1549,10 @@ class AppLocalizationsNe extends AppLocalizations {
       'यो सर्कल समाप्त भएको छ, त्यसैले यससँग अब केही पनि साझा गरिँदैन। सर्कल छोड्दा यो यस फोनबाट हट्छ।';
 
   @override
+  String get leaveRemovedCircleDialogBody =>
+      'तपाईं अब यो सर्कलमा हुनुहुन्न, त्यसैले यससँग केही पनि साझा गरिँदैन। सर्कल छोड्दा यो यस फोनबाट हट्छ।';
+
+  @override
   String get leaveCircleDialogAdminNote =>
       'तपाईं यो सर्कलको एडमिन हुनुहुन्छ। तपाईंले छोड्नुअघि, सर्कल चलिरहोस् भनेर Haven ले अर्को कुनै सदस्यलाई एडमिन बनाउने प्रयास गर्छ।';
 
@@ -1730,6 +1770,13 @@ class AppLocalizationsNe extends AppLocalizations {
 
   @override
   String get identitySetUpCta => 'परिचय सेटअप गर्नुहोस्';
+
+  @override
+  String get identityUnreadableTitle => 'परिचय अझै उपलब्ध छैन';
+
+  @override
+  String get identityUnreadableMessage =>
+      'Haven ले अहिले यस फोनमा तपाईंको परिचय पढ्न सक्दैन। यसको अर्थ परिचय हराएको हो भन्ने होइन: Haven ले प्रयास गरिरहन्छ, र पढ्न सकिनेबित्तिकै यसलाई यहाँ देखाउँछ।';
 
   @override
   String get identityPublicKeyQrTitle => 'सार्वजनिक कुञ्जी QR';
@@ -2173,6 +2220,13 @@ class AppLocalizationsNe extends AppLocalizations {
       'एक जना एडमिनले यो सर्कल समाप्त गर्नुभयो, त्यसैले यससँग अब केही पनि साझा गरिँदैन। यस फोनबाट हटाउन यसलाई छोड्नुहोस्।';
 
   @override
+  String get sharingHealthTitleRemoved => 'तपाईं अब यो सर्कलमा हुनुहुन्न';
+
+  @override
+  String get sharingHealthBodyRemoved =>
+      'यो सर्कलसँग अब केही पनि साझा गरिँदैन। तपाईंलाई फेरि निमन्त्रणा गरियो भने, त्यो निमन्त्रणा स्वीकार गर्दा यो सर्कल फेरि फर्किन्छ। यस फोनबाट हटाउन यसलाई छोड्नुहोस्।';
+
+  @override
   String get sharingHealthQuarantineRetryHint =>
       'यो सर्कल फेरि लोड गर्ने प्रयास गर्छ';
 
@@ -2317,6 +2371,10 @@ class AppLocalizationsNe extends AppLocalizations {
   @override
   String get changeNoteWelcomeOwed =>
       'यो सर्कलको एउटा निमन्त्रणा अझै पठाउन सकिएको छैन। तपाईंले निमन्त्रणा गर्नुभएको बेलादेखि बढीमा एक दिनसम्म, एप खुला रहेको बेला Haven ले यसलाई पठाइरहन्छ। त्यतिन्जेलसम्म ती व्यक्ति सामेल हुनुभएन भने, उहाँलाई हटाएर फेरि थप्नुहोस्।';
+
+  @override
+  String get changeNoteCircleFull =>
+      'यो सर्कलबाट पठाउन बाँकी रहेको एउटा निमन्त्रणा रद्द गरियो: त्यो निमन्त्रणाले थप्ने सबैका लागि सर्कलमा ठाउँ छैन। केही पनि पठाइएन, र कसैलाई पनि थपिएन।';
 
   @override
   String get changeNoteUnreadLocation =>

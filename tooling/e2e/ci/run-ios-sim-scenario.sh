@@ -447,9 +447,11 @@ scan_log_or_contain() {
     [[ -z "${WIRE_UPSTREAM:-}" ]] \
       || lane+=(--exempt-endpoint "ws://127.0.0.1:${HAVEN_E2E_LOCATION_RELAY##*:}")
   fi
-  # The gated inbox relay's two routes, the same way, and on a proxy lane the
-  # store they forward to, which the recorder's log names as their upstream.
-  for endpoint in "${HAVEN_E2E_GATED_INBOX_RELAY:-}" "${HAVEN_E2E_GATED_STORE_PROBE:-}"; do
+  # The gated inbox relay's two routes and the discovery relay, the same way,
+  # and on a proxy lane the store they forward to, which the recorder's log
+  # names as their upstream.
+  for endpoint in "${HAVEN_E2E_GATED_INBOX_RELAY:-}" "${HAVEN_E2E_GATED_STORE_PROBE:-}" \
+                  "${HAVEN_E2E_DISCOVERY_RELAY:-}"; do
     [[ -n "${endpoint}" ]] || continue
     lane+=(--exempt-endpoint "${endpoint}")
     [[ -z "${WIRE_UPSTREAM:-}" ]] \
@@ -511,7 +513,7 @@ scenario_transcript() {
 # over a case somebody deleted, which is how the floor cases added in
 # 2026-09 went in with nothing pinning them.
 # ---------------------------------------------------------------------------
-readonly IOS_SIM_SELF_TEST_FIXTURES=36
+readonly IOS_SIM_SELF_TEST_FIXTURES=37
 readonly IOS_SIM_WATCHDOG_CASES=12
 
 run_self_test() {
@@ -1279,6 +1281,25 @@ run_self_test() {
          "${rc} with '$(tr '\n' ' ' < "${gate_argv}")'" >&2
     fail=1
   fi
+  # S3b: the discovery relay's route, both spellings, like the gated routes.
+  ran=$(( ran + 1 ))
+  want_argv=(host /tmp/haven-soak/needles
+    --exempt-endpoint ws://localhost:7792 --exempt-endpoint ws://127.0.0.1:7792
+    -- --sink "drive=${gate_drive}" --report /tmp/ios-logscan/sim.ndjson)
+  rc=0
+  rm -f "${tmp}"/gate.*.log
+  SCENARIO_FILE=integration_test/e2e/e2e_combined.dart \
+    HAVEN_LOGSCAN=true HAVEN_LOGSCAN_PROFILE=host HAVEN_LOGSCAN_HOST_COORDINATE= \
+    HAVEN_LOGSCAN_DRIVE_FLOOR= HAVEN_E2E_PROFILE_RELAYS= HAVEN_E2E_BLOSSOM_URLS= \
+    HAVEN_E2E_LOCATION_RELAY= WIRE_UPSTREAM=ws://127.0.0.1:7777 \
+    HAVEN_E2E_GATED_INBOX_RELAY= HAVEN_E2E_GATED_STORE_PROBE= WIRE_GATED_UPSTREAM= \
+    HAVEN_E2E_DISCOVERY_RELAY=ws://localhost:7792 \
+    FAKE_GATE_RC=0 scan_log_or_contain "${gate_log}" || rc=$?
+  if (( rc != 0 )) || [[ "$(cat "${gate_argv}")" != "$(printf '%s\n' "${want_argv[@]}")" ]]; then
+    echo "SELF-TEST FAIL (S3b): the discovery relay's exemptions; got rc" \
+         "${rc} with '$(tr '\n' ' ' < "${gate_argv}")'" >&2
+    fail=1
+  fi
 
   # A SECOND scenario in the same job: e2e-ios.yml drives e2e_combined and then
   # ios_bg_mirror_test through this script, which truncates the one fixed
@@ -1514,6 +1535,9 @@ if [[ -n "${HAVEN_E2E_GATED_INBOX_RELAY:-}" ]]; then
 fi
 if [[ -n "${HAVEN_E2E_GATED_STORE_PROBE:-}" ]]; then
   EXTRA_DART_DEFINES+=(--dart-define=HAVEN_E2E_GATED_STORE_PROBE="${HAVEN_E2E_GATED_STORE_PROBE}")
+fi
+if [[ -n "${HAVEN_E2E_DISCOVERY_RELAY:-}" ]]; then
+  EXTRA_DART_DEFINES+=(--dart-define=HAVEN_E2E_DISCOVERY_RELAY="${HAVEN_E2E_DISCOVERY_RELAY}")
 fi
 if [[ -n "${HAVEN_E2E_PROFILE_RELAYS:-}" ]]; then
   EXTRA_DART_DEFINES+=(--dart-define=HAVEN_E2E_PROFILE_RELAYS="${HAVEN_E2E_PROFILE_RELAYS}")

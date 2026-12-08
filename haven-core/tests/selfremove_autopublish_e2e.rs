@@ -231,7 +231,16 @@ async fn two_live_sync_engines_publish_and_converge_on_the_eviction() {
     // commit, so each eviction is its claimed foreground's to make.
     alice_engine.claim_foreground(Claim::Foreground).await;
     carol_engine.claim_foreground(Claim::Foreground).await;
-    tokio::time::sleep(Duration::from_millis(500)).await; // both REQs register
+    // The relay registers a REQ before it sends that REQ's EOSE.
+    let relay_url = nostr::RelayUrl::parse(&url).expect("a relay url");
+    for engine in [&alice_engine, &carol_engine] {
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            engine.settles_until_for_test(|| engine.endpoint_settled_for_test(&relay_url)),
+        )
+        .await
+        .expect("each engine's REQ is registered");
+    }
 
     // Bob (non-admin) leaves; his SelfRemove proposal is published to the relay.
     let proposal = fx

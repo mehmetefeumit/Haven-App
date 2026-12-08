@@ -1,0 +1,160 @@
+# The Tier-1 soak scheduler for the `weekly` profile: one slot, Sunday.
+#
+# The weekly is the only profile that runs the arms whose bounds start at the
+# 684-second delivery-silence window — S17 `full-intake` (the "sharing stops
+# after hours" failure class) and S03 `lost-commit-unnamed` — and the arms
+# held out of the nightly by price or by the owner (S05
+# `kill-receive-auto-commit`, S25, S27, S28, S29). Without this file none of them
+# runs in CI at all. It is soak-nightly.yml's shape, called with
+# `profile: weekly`; that file's header says why each input, the seed's date
+# and the filing path are what they are.
+#
+# # One slot
+#
+# A weekly slot holds a runner for up to the weekly job cap (355 min), so a
+# scheduled week runs ONE slot (`s1`); a dispatch can ask for up to four. The
+# seed is the same one definition, `soak_seed.sh --prepare weekly`.
+#
+# # The cron
+#
+# `47 9 * * 0`: Sunday, the one day soak-nightly.yml does not run, off the
+# hour, and after e2e-nightly.yml's 03:00 start; nothing else is scheduled on a
+# Sunday. check_soak_lane_reachable.sh L8 reds a (minute, hour) shared with any
+# other `- cron:` in the tree.
+#
+# # Filing
+#
+# As the nightly's: one issue per red key, titled `soak(weekly): <key>`, from
+# the verdict allowlist alone, on a scheduled run only.
+
+name: Soak Weekly
+
+on:
+  schedule:
+    - cron: '47 9 * * 0'
+  workflow_dispatch:
+    inputs:
+      seed:
+        description: 'Repro: run every slot at this seed (0x + 16 lowercase hex). Empty = derive per slot from the run date.'
+        required: false
+        type: string
+        default: ''
+      slots:
+        description: 'How many slots to run (1-4).'
+        required: false
+        type: number
+        default: 1
+
+permissions: {}
+
+concurrency:
+  group: soak-weekly-${{ github.event_name == 'schedule' && 'schedule' || github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Derive the slot seeds
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      seeds: ${{ steps.seeds.outputs.seeds }}
+      date: ${{ steps.seeds.outputs.date }}
+      slot_list: ${{ steps.seeds.outputs.slot_list }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      # A schedule passes no inputs, so the slot count falls back to one here
+      # rather than to the script's four-slot nightly default.
+      - name: Derive the per-slot seeds
+        id: seeds
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOAK_PINNED_SEED: ${{ inputs.seed }}
+          SOAK_SLOT_COUNT: ${{ inputs.slots || 1 }}
+        run: bash scripts/ci/soak_seed.sh --prepare weekly
+
+  core:
+    needs: [prepare]
+    strategy:
+      fail-fast: false
+      matrix:
+        slot: ${{ fromJSON(needs.prepare.outputs.slot_list) }}
+    name: Soak Core (weekly, ${{ matrix.slot }})
+    permissions:
+      contents: read
+    uses: ./.github/workflows/soak-core.yml
+    with:
+      profile: weekly
+      slot: ${{ matrix.slot }}
+      seed: ${{ fromJSON(needs.prepare.outputs.seeds)[matrix.slot] }}
+
+  # soak-nightly.yml's file-issue job, for the weekly's artifacts; its comments
+  # say why each step is shaped as it is.
+  file-issue:
+    name: File the week's soak issue
+    needs: [prepare, core]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      issues: write
+      contents: read
+      actions: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: tooling/logscan
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Build the runtime log scanner
+        timeout-minutes: 10
+        run: cargo build --release --manifest-path tooling/logscan/Cargo.toml
+
+      - name: Download the week's soak verdicts
+        id: download
+        timeout-minutes: 5
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          dest="${RUNNER_TEMP}/soak-artifacts"
+          mkdir -p "${dest}"
+          if gh run download "${GITHUB_RUN_ID}" -p "soak-core-weekly-*-${GITHUB_RUN_ID}" \
+               -D "${dest}" > "${RUNNER_TEMP}/soak-download.log" 2>&1; then
+            exit 0
+          fi
+          gh api "repos/${GH_REPO}/actions/runs/${GITHUB_RUN_ID}/artifacts?per_page=100" \
+            > "${RUNNER_TEMP}/soak-artifact-list.json"
+          bash scripts/ci/file_soak_issue.sh \
+            --assert-no-artifacts "${RUNNER_TEMP}/soak-artifact-list.json" --profile weekly
+
+      - name: Compose, scan and file
+        if: ${{ !cancelled() && steps.download.outcome == 'success' }}
+        timeout-minutes: 10
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          SOAK_SLOTS: ${{ join(fromJSON(needs.prepare.outputs.slot_list), ' ') }}
+          SOAK_FILE: ${{ github.event_name == 'schedule' && '--file' || '' }}
+        run: |
+          set -euo pipefail
+          gh api "repos/${GH_REPO}/actions/runs/${GITHUB_RUN_ID}/jobs?filter=latest&per_page=100" \
+            > "${RUNNER_TEMP}/soak-jobs.json"
+          set -f
+          # shellcheck disable=SC2086 # SOAK_SLOTS and SOAK_FILE split into their words by design.
+          bash scripts/ci/file_soak_issue.sh --profile weekly \
+            --tree "${RUNNER_TEMP}/soak-artifacts" --out "${RUNNER_TEMP}/soak-issue" \
+            --slots ${SOAK_SLOTS} --jobs-json "${RUNNER_TEMP}/soak-jobs.json" ${SOAK_FILE} \
+            > "${RUNNER_TEMP}/file-soak-issue.log"

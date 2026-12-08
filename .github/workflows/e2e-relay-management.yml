@@ -473,7 +473,7 @@ jobs:
       # so a green run still surfaces skips.
       - name: Upload relay-management artifacts
         if: always()
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: e2e-relay-management-${{ github.run_id }}
           path: |

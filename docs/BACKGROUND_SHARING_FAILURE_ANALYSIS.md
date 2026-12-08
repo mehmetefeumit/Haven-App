@@ -1653,7 +1653,7 @@ history.)*
   background is dispatched no pause. A cause that began unwatched is shown once
   it has outlasted one window of watching — re-derived by a one-shot timer at that instant, not at
   the next tick — and from then on at every return until a delivery ends it; a cause that stands
-  until the circle changes (disbanded, halted, quarantined, a collision, a leave, a stall, a
+  until the circle changes (disbanded, this device removed, halted, quarantined, a collision, a leave, a stall, a
   removal unmade) is still shown the moment it is read. The visits are held in memory, so a
   process restart watches afresh. A peer location stored by the UI isolate re-derives at once
   (`recordPeerDelivery`, told by `NostrCircleHealthService` after the write), so a receive fault

@@ -215,6 +215,26 @@ class AppLocalizationsHi extends AppLocalizations {
   String get settingsAboutTitle => 'परिचय';
 
   @override
+  String get diagnosticReportTitle => 'डायग्नोस्टिक रिपोर्ट';
+
+  @override
+  String get diagnosticReportIntro =>
+      'इस डिवाइस पर साझाकरण, निमंत्रण और रिले कैसे काम कर रहे हैं, इसका एक छोटा सारांश, जिसे आप बग रिपोर्ट में जोड़ सकते हैं। रिपोर्ट खुद अंग्रेज़ी में है, ताकि Haven की टीम उसे पढ़ सके।';
+
+  @override
+  String get diagnosticReportPrivacy =>
+      'इस रिपोर्ट में कोई नाम, स्थान, कुंजी या रिले पता नहीं होता। Haven इसे कभी कहीं नहीं भेजता — इसे कौन देखे, यह सिर्फ़ आप तय करते हैं।';
+
+  @override
+  String get diagnosticReportBuilding => 'रिपोर्ट तैयार की जा रही है';
+
+  @override
+  String get diagnosticReportCopy => 'रिपोर्ट कॉपी करें';
+
+  @override
+  String get diagnosticReportCopied => 'रिपोर्ट कॉपी की गई';
+
+  @override
   String get settingsDebugOverlayTitle => 'डीबग लॉग ओवरले';
 
   @override
@@ -993,6 +1013,14 @@ class AppLocalizationsHi extends AppLocalizations {
       'Haven यह सर्कल नहीं बना सकता: सर्कलों के लिए वह जिन रिले का इस्तेमाल करता है, वे सभी आपकी अपनी रिले सूचियों में हैं या कभी रह चुके हैं, इसलिए इनमें से कोई भी इस सर्कल के लिए इस्तेमाल नहीं हो सकता।';
 
   @override
+  String get circleCreateRefusedCircleFull =>
+      'नया सर्कल आपके चुने हुए सभी लोगों के साथ शुरू नहीं हो सकता। कुछ भी नहीं भेजा गया, और कोई सर्कल नहीं बनाया गया। हो सकता है कि कम लोगों के साथ शुरू करने से मदद मिले।';
+
+  @override
+  String get circleCreateRefusedCircleFullOne =>
+      'नया सर्कल इस व्यक्ति के साथ शुरू नहीं हो सकता। कुछ भी नहीं भेजा गया, और कोई सर्कल नहीं बनाया गया।';
+
+  @override
   String addMemberTitle(String circleName) {
     return '$circleName में जोड़ें';
   }
@@ -1066,6 +1094,14 @@ class AppLocalizationsHi extends AppLocalizations {
   @override
   String get memberCannotReceiveInvitations =>
       'Haven आपके चुने हुए सभी लोगों को आमंत्रित नहीं कर सकता, क्योंकि उनमें से कम से कम एक व्यक्ति का निमंत्रण कहाँ भेजना है, यह उसे पता नहीं चल सका। आपने जिन लोगों को चुना है, उनसे कहें कि वे जाँच लें कि उनका ऐप निमंत्रण प्राप्त कर सकता है या नहीं, उसके बाद फिर कोशिश करें।';
+
+  @override
+  String get addMemberCircleFull =>
+      'इस सर्कल में इस व्यक्ति के लिए जगह नहीं है। कुछ भी नहीं भेजा गया, और किसी को नहीं जोड़ा गया।';
+
+  @override
+  String get addMemberCircleFullSeveral =>
+      'इस सर्कल में आपके चुने हुए सभी लोगों के लिए जगह नहीं है। कुछ भी नहीं भेजा गया, और किसी को नहीं जोड़ा गया। हो सकता है कि कम लोगों के लिए जगह हो।';
 
   @override
   String get missedInvitationsShowWho => 'लोग दिखाएँ';
@@ -1512,6 +1548,10 @@ class AppLocalizationsHi extends AppLocalizations {
       'यह सर्कल समाप्त हो गया है, इसलिए इसके साथ अब कुछ भी साझा नहीं किया जाता। इसे छोड़ने से यह इस फ़ोन से हट जाता है।';
 
   @override
+  String get leaveRemovedCircleDialogBody =>
+      'आप अब इस सर्कल में नहीं हैं, इसलिए इसके साथ कुछ भी साझा नहीं किया जाता। सर्कल छोड़ने पर यह इस फ़ोन से हट जाता है।';
+
+  @override
   String get leaveCircleDialogAdminNote =>
       'आप इस सर्कल के एडमिन हैं। आपके सर्कल छोड़ने से पहले, Haven किसी दूसरे सदस्य को एडमिन बनाने की कोशिश करता है, ताकि सर्कल काम करता रहे।';
 
@@ -1726,6 +1766,13 @@ class AppLocalizationsHi extends AppLocalizations {
 
   @override
   String get identitySetUpCta => 'पहचान सेटअप करें';
+
+  @override
+  String get identityUnreadableTitle => 'पहचान अभी तक उपलब्ध नहीं है';
+
+  @override
+  String get identityUnreadableMessage =>
+      'Haven अभी इस फ़ोन पर आपकी पहचान नहीं पढ़ पा रहा है। इसका मतलब यह नहीं है कि वह चली गई है: Haven कोशिश करता रहता है और जैसे ही पहचान पढ़ी जा सकेगी, उसे यहाँ दिखा देगा।';
 
   @override
   String get identityPublicKeyQrTitle => 'सार्वजनिक कुंजी QR';
@@ -2162,6 +2209,13 @@ class AppLocalizationsHi extends AppLocalizations {
       'एक एडमिन ने यह सर्कल समाप्त कर दिया है, इसलिए इसके साथ अब कुछ भी साझा नहीं किया जाता। इसे इस फ़ोन से हटाने के लिए सर्कल छोड़ें।';
 
   @override
+  String get sharingHealthTitleRemoved => 'आप अब इस सर्कल में नहीं हैं';
+
+  @override
+  String get sharingHealthBodyRemoved =>
+      'इस सर्कल के साथ अब कुछ भी साझा नहीं किया जाता। अगर आपको फिर से आमंत्रित किया जाए, तो निमंत्रण स्वीकार करने पर यह सर्कल वापस आ जाएगा। इसे इस फ़ोन से हटाने के लिए सर्कल छोड़ें।';
+
+  @override
   String get sharingHealthQuarantineRetryHint =>
       'इस सर्कल को फिर से लोड करने की कोशिश करता है';
 
@@ -2307,6 +2361,10 @@ class AppLocalizationsHi extends AppLocalizations {
   @override
   String get changeNoteWelcomeOwed =>
       'इस सर्कल का एक निमंत्रण अभी तक भेजा नहीं जा सका है। आपके आमंत्रित करने के बाद ज़्यादा से ज़्यादा एक दिन तक, जब भी ऐप खुला होता है, Haven इसे भेजता रहता है। अगर तब तक भी वह व्यक्ति शामिल न हो, तो उन्हें हटाकर फिर से जोड़ें।';
+
+  @override
+  String get changeNoteCircleFull =>
+      'इस सर्कल से भेजे जाने का इंतज़ार कर रहा एक निमंत्रण रद्द कर दिया गया: सर्कल में उन सभी के लिए जगह नहीं है जिन्हें यह निमंत्रण जोड़ता। कुछ भी नहीं भेजा गया, और किसी को नहीं जोड़ा गया।';
 
   @override
   String get changeNoteUnreadLocation =>

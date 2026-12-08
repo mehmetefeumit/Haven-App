@@ -1243,6 +1243,17 @@ suspends a process, or disconnects a scene, so none stands in for a row below.
    once Haven is active again (`sceneDidBecomeActive`), and the card is blurred after a scene that
    iOS reconnected in the background (item 2o), with no blurred flash on a normal open. In-app
    screenshots are not blocked (iOS has no `FLAG_SECURE`).
+2s. **A process started before the first unlock (new 2026-12-06; not a UIScene row).** **DEFERRED —
+   no iPhone; STILL AUTHORITATIVE.** As 2d, onboarded; after the power-on leave the phone locked
+   ≥ 10 min (move, so iOS has a reason to wake Haven), then unlock and open Haven from its icon.
+   Record from Console whether a Haven process logged before the unlock. **Expected:** the map,
+   never Welcome or the create screen, and the circle's peers within a minute. If a pre-unlock
+   process survives to the open, `main()` seeded the onboarding flags from UserDefaults that read
+   empty (`haven-core/SECURITY.md`) and the Keychain read failed (`errSecInteractionNotAllowed`, a
+   typed failure, never "no identity"); the second is recovered in process
+   (`expectedIdentityProvider`), the first is not — Welcome here is a defect, and its fixes (start
+   the engine only once protected data is available, or have `main()` wait for it) are an owner
+   decision.
 3. **Opt-out + rollback sanity.** Disable background sharing. **Expected:** `stopSLC` +
    `cancelAllBGTasks` fire; repeat steps 1/2 and confirm nothing runs (no wake, no relay contact).
    Re-enable → resumes.

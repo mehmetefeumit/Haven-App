@@ -272,7 +272,7 @@ pub fn build_unpublish_event(
 /// module docs above).
 #[must_use]
 pub fn superseding_created_at(last_published_at: Option<i64>) -> i64 {
-    let now = Utc::now().timestamp();
+    let now = now_secs();
     match last_published_at {
         Some(prev) if prev >= now => prev + 1,
         _ => now,
@@ -300,11 +300,73 @@ pub fn build_nip09_deletion(
     event_id: EventId,
     kind: Kind,
 ) -> PublisherResult<nostr::Event> {
+    sign_nip09_deletion(keys, event_id, kind, EventBuilder::delete)
+}
+
+/// [`build_nip09_deletion`] of an event created at `deleted_created_at`, dated
+/// no earlier than it.
+///
+/// A relay deletes only what is not newer than the deletion (NIP-09 for the
+/// coordinate, and `nostr-database` for the id too), and a relay list
+/// republished within a second is dated up to a second ahead
+/// ([`superseding_created_at`]), so a deletion dated `now` can miss it.
+///
+/// The coordinate equally covers the NEXT list of the kind unless that list
+/// is dated after the deletion, so the caller records the deletion's
+/// `created_at` as the kind's floor before the deletion leaves the device;
+/// [`superseding_created_at`] then dates the next list strictly after it.
+///
+/// # Errors
+///
+/// Returns [`PublisherError::Build`] if signing fails.
+pub fn build_nip09_deletion_of(
+    keys: &Keys,
+    event_id: EventId,
+    kind: Kind,
+    deleted_created_at: i64,
+) -> PublisherResult<nostr::Event> {
+    let created_at = now_secs().max(deleted_created_at);
+    sign_nip09_deletion(keys, event_id, kind, |request| {
+        EventBuilder::delete(request)
+            .custom_created_at(Timestamp::from_secs(u64::try_from(created_at).unwrap_or(0)))
+    })
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+tokio::task_local! {
+    static FROZEN_NOW_FOR_TEST: i64;
+}
+
+/// The clock relay lists and their deletions are dated by, in Unix seconds.
+fn now_secs() -> i64 {
+    #[cfg(any(test, feature = "test-utils"))]
+    if let Ok(now) = FROZEN_NOW_FOR_TEST.try_with(|now| *now) {
+        return now;
+    }
+    Utc::now().timestamp()
+}
+
+/// Runs `f` with every relay list and deletion it dates reading `now`.
+///
+/// A test puts two of them in one second this way instead of hoping the wall
+/// clock does. Test builds only, and scoped to `f`'s task: tests running
+/// beside it keep the real clock.
+#[cfg(any(test, feature = "test-utils"))]
+pub async fn at_relay_list_clock_for_test<F: std::future::Future>(now: i64, f: F) -> F::Output {
+    FROZEN_NOW_FOR_TEST.scope(now, f).await
+}
+
+fn sign_nip09_deletion(
+    keys: &Keys,
+    event_id: EventId,
+    kind: Kind,
+    builder: impl FnOnce(EventDeletionRequest) -> EventBuilder,
+) -> PublisherResult<nostr::Event> {
     let coordinate = Coordinate::new(kind, keys.public_key());
     let request = EventDeletionRequest::new()
         .ids(vec![event_id])
         .coordinate(coordinate);
-    EventBuilder::delete(request)
+    builder(request)
         .sign_with_keys(keys)
         .map_err(|e| PublisherError::Build(format!("sign deletion: {e}")))
 }
@@ -545,6 +607,99 @@ mod tests {
             prev,
             second.created_at.as_secs(),
         );
+    }
+
+    #[test]
+    fn a_deletion_is_never_older_than_what_it_deletes() {
+        let k = keys();
+        let dummy = nostr::EventBuilder::new(Kind::TextNote, "")
+            .sign_with_keys(&k)
+            .unwrap();
+        // Far enough ahead that no stall of a loaded runner reaches it.
+        let ahead = Utc::now().timestamp() + 60;
+        let deletion = build_nip09_deletion_of(&k, dummy.id, Kind::InboxRelays, ahead).unwrap();
+        deletion.verify().unwrap();
+        assert_eq!(deletion.created_at.as_secs(), u64::try_from(ahead).unwrap());
+        assert_eq!(
+            deletion.tags,
+            build_nip09_deletion(&k, dummy.id, Kind::InboxRelays)
+                .unwrap()
+                .tags,
+        );
+
+        let before = Utc::now().timestamp();
+        let deletion = build_nip09_deletion_of(&k, dummy.id, Kind::InboxRelays, 1).unwrap();
+        let at = i64::try_from(deletion.created_at.as_secs()).unwrap();
+        assert!(at >= before && at <= Utc::now().timestamp());
+    }
+
+    /// An instant the frozen clock reads.
+    const T: i64 = 1_800_000_000;
+
+    fn deletion_at(recorded_at: i64) -> i64 {
+        let k = keys();
+        let stale = nostr::EventBuilder::new(Kind::TextNote, "")
+            .sign_with_keys(&k)
+            .unwrap();
+        let deletion =
+            build_nip09_deletion_of(&k, stale.id, Kind::InboxRelays, recorded_at).unwrap();
+        i64::try_from(deletion.created_at.as_secs()).unwrap()
+    }
+
+    #[test]
+    fn a_list_floored_on_its_kinds_deletion_is_dated_after_it() {
+        FROZEN_NOW_FOR_TEST.sync_scope(T, || {
+            let deletion = deletion_at(T - 100);
+            assert_eq!(deletion, T, "a list behind the clock is deleted as of now");
+            assert_eq!(
+                superseding_created_at(Some(T - 100)),
+                deletion,
+                "premise: floored on the stale list alone, the next list shares the \
+                 deletion's second, and the deletion's coordinate covers it"
+            );
+            assert_eq!(superseding_created_at(Some(deletion)), T + 1);
+
+            let deletion = deletion_at(T + 50);
+            assert_eq!(
+                deletion,
+                T + 50,
+                "a list ahead of the clock is deleted as of itself"
+            );
+            assert_eq!(superseding_created_at(Some(deletion)), T + 51);
+        });
+        FROZEN_NOW_FOR_TEST.sync_scope(T + 5, || {
+            assert_eq!(
+                superseding_created_at(Some(T)),
+                T + 5,
+                "once the clock has passed the floor, the next list is dated now"
+            );
+        });
+        FROZEN_NOW_FOR_TEST.sync_scope(T - 1_000, || {
+            assert_eq!(
+                superseding_created_at(Some(T)),
+                T + 1,
+                "a clock stepped back still dates the next list after the floor"
+            );
+        });
+    }
+
+    #[test]
+    fn removals_in_one_second_keep_each_list_after_the_deletion_before_it() {
+        FROZEN_NOW_FOR_TEST.sync_scope(T, || {
+            let mut floor = T - 100;
+            let mut previous_deletion = i64::MIN;
+            for _ in 0..5 {
+                let deletion = deletion_at(floor);
+                assert!(deletion >= previous_deletion && deletion >= floor);
+                // The record only rises (`write_published_event_row`).
+                floor = floor.max(deletion);
+                let list = superseding_created_at(Some(floor));
+                assert!(list > deletion, "list {list} after deletion {deletion}");
+                floor = list;
+                previous_deletion = deletion;
+            }
+            assert_eq!(floor, T + 5, "a second per removal, and no more");
+        });
     }
 
     #[test]

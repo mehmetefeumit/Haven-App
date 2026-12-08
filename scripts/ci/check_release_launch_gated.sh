@@ -34,12 +34,30 @@
 #      IOS_SDK_FLOOR: the gate and the lanes test what TestFlight receives, and
 #      the label cannot fall below the floor the archive is held to.
 #   G11 launch-gate-ios.yml runs the app's XCTest bundle (RunnerTests) on the
-#      booted simulator in one step, after the legs and before any upload,
-#      under its pinned `if:`, never continue-on-error, under `set -euo
-#      pipefail`; xcodebuild's transcript goes to a file with its rc kept, a
-#      run with a failed case or a non-zero rc and a run in which no case
-#      passed each echo an ::error:: and `exit 1`; and the summary it prints is
-#      scan-logs.sh's sink, scanned before it is printed and not written after.
+#      booted simulator in three steps, after the legs and before any upload,
+#      each under its pinned `if:`, never continue-on-error, under `set -euo
+#      pipefail`: a build-for-testing of arm64 alone and a
+#      test-without-building of what it built, each writing its transcript to
+#      a file, failing its step when xcodebuild fails and printing no file,
+#      then a report that runs whenever the build was attempted. The report
+#      reads both steps' outcomes and both transcripts; a build or run that
+#      did not succeed, a failed case and a run in which no case passed each
+#      echo an ::error:: and `exit 1`; and the summary it prints is
+#      scan-logs.sh's sink, the one thing printed, scanned before it is
+#      printed and not written after.
+#   G12 no release is built before its predecessors' upgrade fixtures are
+#      found: every job of release-build.yml that needs no other runs, on a
+#      tag, check_upgrade_fixture_present.sh on the tags
+#      `launch-gate-previous-apk.sh predecessors` picks for it, and no job's
+#      `if:` runs it past a failed need. The step is the only enforcement of
+#      the fixture each release adds (docs/LAUNCH_GATE.md).
+#   G13 rust-check.yml's haven-core-suite job, which the release gate requires
+#      (check_ci_verdict.sh), builds the previous release's peer and then runs
+#      the mixed-version exchange, each with mixed_version_exchange.sh as its
+#      step's command under `set -o pipefail`, appended to the suite's
+#      transcript, before that transcript's scan, in a step that is neither
+#      conditional nor continue-on-error: the exchange is no cargo test, so
+#      nothing else notices a step that stops running it.
 #
 # G4 and G9 read a script only from a step's `run:` line whose whole command is
 # `bash <script> <args>` (no prefix, and no `||`, `&&`, `;`, pipe, subshell or
@@ -62,11 +80,12 @@ readonly VERDICT_REL='scripts/ci/check_ci_verdict.sh'
 readonly LAUNCH_GATE_IOS_REL='.github/workflows/launch-gate-ios.yml'
 readonly SDK_CHECK_REL='scripts/ci/check_ios_app_sdk.sh'
 readonly BUILD_CHECK_REL='.github/workflows/build-check.yml'
+readonly RUST_CHECK_REL='.github/workflows/rust-check.yml'
 # What makes a job an Apple-toolchain job (G10): it builds for iOS or boots a
 # simulator. Read from lines that are neither comments nor a --self-test.
 export APPLE_BUILD_ERE='boot-ios-sim\.sh|flutter build (ios|ipa)|build_release\.sh ipa|xcodebuild|aarch64-apple-ios'
 # Pinned, because a mutation that stops running is a deleted check.
-readonly SELF_TEST_MUTATIONS=56
+readonly SELF_TEST_MUTATIONS=85
 
 # The block of one top-level job (`  <key>:` up to the next one).
 job_block() { # <workflow> <job key>
@@ -165,10 +184,11 @@ toolchain_of() { # <workflow> <job key>
 check() { # <root>
   local root="$1" rel="$1/${RELEASE_REL}" ci="$1/${CI_REL}" verdict="$1/${VERDICT_REL}"
   local lg="$1/${LAUNCH_GATE_IOS_REL}" sdk="$1/${SDK_CHECK_REL}" bc="$1/${BUILD_CHECK_REL}"
-  local f errs=0 key publishers ios_jobs writers builders
+  local rc="$1/${RUST_CHECK_REL}"
+  local f errs=0 key publishers ios_jobs writers builders roots
   local upload='^[[:space:]]*(-[[:space:]]+)?run:[[:space:]]+bundle exec fastlane ios upload'
   local drive='^[[:space:]]*command:[[:space:]]+bash tooling/e2e/ci/run-launch-gate-ios\.sh '
-  for f in "${rel}" "${ci}" "${verdict}" "${lg}" "${sdk}" "${bc}"; do
+  for f in "${rel}" "${ci}" "${verdict}" "${lg}" "${sdk}" "${bc}" "${rc}"; do
     [[ -r "${f}" ]] || { echo "ERROR: ${f#"${root}"/} not found" >&2; return 2; }
   done
   err() { echo "FAIL $1" >&2; errs=$((errs + 1)); }
@@ -231,30 +251,69 @@ check() { # <root>
     done
   done
 
-  local rt body n
   # shellcheck disable=SC2016 # workflow text, expanded by the workflow's shell
   local scan='bash tooling/e2e/ci/scan-logs.sh --manifest-dir /tmp/haven-soak/needles --sink diag="${summary}" --report /tmp/ios-logscan/runner-tests.ndjson'
-  rt="$(steps_with '-only-testing:RunnerTests' <"${lg}")"
-  n="$(grep -c $'^\035$' <<<"${rt}" || true)"
-  if [[ "${n}" != 1 ]]; then
-    err "G11: launch-gate-ios.yml must run RunnerTests (xcodebuild test -only-testing:RunnerTests) in exactly one step (found ${n})"
-  else
-    rt="${rt%$'\n\035'}"
-    body="$(run_body <<<"${rt}")"
-    D="${drive}" awk '
-      $0 ~ ENVIRON["D"] { drive = 1 }
-      /^[[:space:]]*(-[[:space:]]+)?uses:[[:space:]]+actions\/upload-artifact@/ { up = 1 }
-      !/^[[:space:]]*#/ && /-only-testing:RunnerTests/ && !seen { seen = 1; ok = drive && !up }
-      END { exit !ok }' "${lg}" \
-      || err "G11: the RunnerTests step must come after the drive and before every upload"
-    grep -Fxq "        if: \${{ !cancelled() && steps.sim.outcome == 'success' && steps.drive.outcome != 'skipped' }}" <<<"${rt}" \
-      || err "G11: the RunnerTests step must run whenever the simulator booted and the drive ran (its pinned if:)"
-    ! grep -Eq '^      (- |  )continue-on-error:' <<<"${rt}" \
-      || err "G11: the RunnerTests step must not be continue-on-error"
-    [[ "$(head -n1 <<<"${body}")" == 'set -euo pipefail' ]] \
-      || err "G11: the RunnerTests step must start with set -euo pipefail"
-    grep -Eq '^\(cd haven/ios && xcodebuild test -workspace Runner\.xcworkspace -scheme Runner .*-only-testing:RunnerTests .*\) >"\$\{work\}/xcodebuild\.out" 2>&1 \|\| rc=\$\?$' <<<"${body}" \
-      || err "G11: xcodebuild test must write its transcript to \${work}/xcodebuild.out and keep its rc (2>&1 || rc=\$?)"
+  local pinned="        if: \${{ !cancelled() && steps.sim.outcome == 'success' && steps.drive.outcome != 'skipped' }}"
+  local build_ere='xcodebuild build-for-testing -workspace Runner\.xcworkspace -scheme Runner'
+  local run_ere='-only-testing:RunnerTests'
+  local report_ere='--report /tmp/ios-logscan/runner-tests\.ndjson'
+  local step bstep rstep pstep body
+  # Sets step to the one launch-gate-ios.yml step holding <ERE>.
+  one_step() { # <ERE> <what it does>
+    local s k
+    s="$(steps_with "$1" <"${lg}")"
+    k="$(grep -c $'^\035$' <<<"${s}" || true)"
+    [[ "${k}" == 1 ]] || { err "G11: launch-gate-ios.yml must $2 in exactly one step (found ${k})"; return 1; }
+    step="${s%$'\n\035'}"
+  }
+  # Whether <step> runs under <if>, never continue-on-error, under set -e.
+  hard_step() { # <step> <if line> <name>
+    grep -Fxq -- "$2" <<<"$1" || err "G11: the RunnerTests $3 step must run under its pinned if: ($2)"
+    ! grep -Eq '^      (- |  )continue-on-error:' <<<"$1" || err "G11: the RunnerTests $3 step must not be continue-on-error"
+    [[ "$(run_body <<<"$1" | head -n1)" == 'set -euo pipefail' ]] || err "G11: the RunnerTests $3 step must start with set -euo pipefail"
+  }
+  # Whether <step> prints no file: only the report prints, and only after its scan.
+  prints_nothing() { # <step>
+    run_body <<<"$1" | awk '/(^|[;&|(]|then |do |else )[[:space:]]*(cat|tail|head|less|more)([[:space:]]|$)/ { bad = 1 } END { exit bad }'
+  }
+  bstep='' rstep='' pstep=''
+  one_step "${build_ere}" 'build RunnerTests (xcodebuild build-for-testing of the Runner scheme)' && bstep="${step}"
+  one_step "${run_ere}" 'run RunnerTests (xcodebuild test-without-building -only-testing:RunnerTests)' && rstep="${step}"
+  one_step "${report_ere}" "scan the RunnerTests summary (scan-logs.sh --report /tmp/ios-logscan/runner-tests.ndjson)" && pstep="${step}"
+  D="${drive}" A="${build_ere}" B="${run_ere}" C="${report_ere}" awk '
+    /^[[:space:]]*#/ { next }
+    $0 ~ ENVIRON["D"] && !d { d = NR }
+    /^[[:space:]]*(-[[:space:]]+)?uses:[[:space:]]+actions\/upload-artifact@/ && !up { up = NR }
+    $0 ~ ENVIRON["A"] && !a { a = NR }
+    $0 ~ ENVIRON["B"] && !b { b = NR }
+    $0 ~ ENVIRON["C"] && !c { c = NR }
+    END { exit !(d && a > d && b > a && c > b && (!up || c < up)) }' "${lg}" \
+    || err "G11: the RunnerTests build, run and report steps must come in that order, after the drive and before every upload"
+  if [[ -n "${bstep}" ]]; then
+    hard_step "${bstep}" "${pinned}" build
+    grep -Fxq '        id: runner-tests-build' <<<"${bstep}" || err "G11: the RunnerTests build step must have id runner-tests-build"
+    run_body <<<"${bstep}" | grep -Eq '^\(cd haven/ios && xcodebuild build-for-testing -workspace Runner\.xcworkspace -scheme Runner .*-derivedDataPath "\$\{RUNNER_TEMP\}/runner-tests-dd" .*ARCHS=arm64 .*\) >"\$\{RUNNER_TEMP\}/runner-tests-out/build\.out" 2>&1$' \
+      || err "G11: the RunnerTests build must build arm64 alone into runner-tests-dd, its transcript to runner-tests-out/build.out, failing its step when it fails"
+    prints_nothing "${bstep}" || err "G11: the RunnerTests build step may print no file; the report prints its transcript, scanned"
+  fi
+  if [[ -n "${rstep}" ]]; then
+    hard_step "${rstep}" "        if: \${{ !cancelled() && steps.runner-tests-build.outcome == 'success' }}" run
+    grep -Fxq '        id: runner-tests' <<<"${rstep}" || err "G11: the RunnerTests run step must have id runner-tests"
+    run_body <<<"${rstep}" | grep -Eq '^\(cd haven/ios && xcodebuild test-without-building -workspace Runner\.xcworkspace -scheme Runner .*-only-testing:RunnerTests .*-derivedDataPath "\$\{RUNNER_TEMP\}/runner-tests-dd"\) >"\$\{RUNNER_TEMP\}/runner-tests-out/test\.out" 2>&1$' \
+      || err "G11: the RunnerTests run must test what the build step built, its transcript to runner-tests-out/test.out, failing its step when it fails"
+    prints_nothing "${rstep}" || err "G11: the RunnerTests run step may print no file; the report prints its transcript, scanned"
+  fi
+  if [[ -n "${pstep}" ]]; then
+    hard_step "${pstep}" "${pinned}" report
+    body="$(run_body <<<"${pstep}")"
+    # shellcheck disable=SC2016
+    { grep -Fxq '          BUILD_OUTCOME: ${{ steps.runner-tests-build.outcome }}' <<<"${pstep}" \
+      && grep -Fxq '          RUN_OUTCOME: ${{ steps.runner-tests.outcome }}' <<<"${pstep}"; } \
+      || err "G11: the RunnerTests report must read the build and run steps' outcomes"
+    # shellcheck disable=SC2016
+    { grep -Fxq 'out="${RUNNER_TEMP}/runner-tests-out"' <<<"${body}" \
+      && grep -Fxq "' \"\${out}/build.out\" \"\${out}/test.out\" >\"\${summary}\"" <<<"${body}"; } \
+      || err "G11: the RunnerTests summary must be filtered from both transcripts"
     # shellcheck disable=SC2016
     grep -Fxq 'passed="$(grep -cE "^[[:space:]]*Test [Cc]ase '"'.*'"' passed" "${summary}" || true)"' <<<"${body}" \
       || err "G11: the passed count must be read from the summary's passed test cases"
@@ -262,9 +321,9 @@ check() { # <root>
     grep -Fxq 'failed="$(grep -cE "^[[:space:]]*Test [Cc]ase '"'.*'"' failed" "${summary}" || true)"' <<<"${body}" \
       || err "G11: the failed count must be read from the summary's failed test cases"
     # shellcheck disable=SC2016
-    has_seq "${body}" 'if (( rc != 0 || failed != 0 )); then' \
-      'echo "::error::RunnerTests failed (xcodebuild rc ${rc}, ${failed} failed)"' 'exit 1' \
-      || err "G11: a non-zero xcodebuild rc or a failed test case must echo its ::error:: and exit 1"
+    has_seq "${body}" 'if [[ "${BUILD_OUTCOME}" != success || "${RUN_OUTCOME}" != success ]] || (( failed != 0 )); then' \
+      'echo "::error::RunnerTests failed (build ${BUILD_OUTCOME}, run ${RUN_OUTCOME}, ${failed} failed)"' 'exit 1' \
+      || err "G11: a build or run that did not succeed, or a failed test case, must echo its ::error:: and exit 1"
     has_seq "${body}" 'if (( passed == 0 )); then' 'echo "::error::RunnerTests ran no test case"' 'exit 1' \
       || err "G11: a run in which no test case passed must echo its ::error:: and exit 1"
     grep -Fxq -- "${scan}" <<<"${body}" \
@@ -273,7 +332,7 @@ check() { # <root>
       $0 == ENVIRON["S"] { s = 1 }
       /(^|[;&|(]|then |do |else )[[:space:]]*(cat|tail|head|less|more)([[:space:]]|$)/ && !(s && $0 == "cat \"${summary}\"") { bad = 1 }
       END { exit bad }' <<<"${body}" \
-      || err "G11: the RunnerTests step may print only the scanned summary (cat \"\${summary}\"), after its scan"
+      || err "G11: the RunnerTests report may print only the scanned summary (cat \"\${summary}\"), after its scan"
     S="${scan}" awk '
       s && /summary/ && $0 != "cat \"${summary}\"" { bad = 1 }
       $0 == ENVIRON["S"] { s = 1 }
@@ -303,8 +362,55 @@ check() { # <root>
       || err "G8: ${writers} must upload with draft: true and only then publish (-F draft=false)"
   fi
 
+  roots="$(awk '
+    /^jobs:/ { j = 1; next }
+    j && /^  [A-Za-z0-9_-]+:[[:space:]]*$/ { if (k != "" && !n) print k; k = $1; sub(/:$/, "", k); n = 0; next }
+    j && /^    needs:/ { n = 1 }
+    END { if (k != "" && !n) print k }' "${rel}")"
+  [[ -n "${roots}" ]] || err "G12: release-build.yml has no job that needs no other"
+  for key in ${roots}; do
+    # One step: the tag-only condition, the predecessors and the check; and
+    # nothing in the job lets a red one pass.
+    job_block "${rel}" "${key}" | awk '
+      function done_step() { if (cond && pick && check) ok = 1; cond = pick = check = 0 }
+      /^      - / { done_step() }
+      /^        if: github\.ref_type == .tag.$/ { cond = 1 }
+      /launch-gate-previous-apk\.sh predecessors --previous-of "\$\{GITHUB_REF_NAME\}"/ { pick = 1 }
+      /check_upgrade_fixture_present\.sh/ { check = 1 }
+      /continue-on-error:/ { lenient = 1 }
+      END { done_step(); exit !(ok && !lenient) }' \
+      || err "G12: ${key} needs no job, so it must run check_upgrade_fixture_present.sh on the predecessors of the tag, in a step with if: github.ref_type == 'tag', and never continue on error"
+  done
+  ! grep -Eq '^    if:.*(always|failure|cancelled)\(\)' "${rel}" \
+    || err "G12: a job's if: runs it past a failed need, so past the fixture check"
+
+  local suite step phase cmd n
+  suite="$(job_block "${rc}" haven-core-suite)"
+  for phase in peers run; do
+    # shellcheck disable=SC2016 # workflow text, expanded by the workflow's shell
+    cmd='bash ../scripts/ci/mixed_version_exchange.sh '"${phase}"' "${RUNNER_TEMP}/release-peers" 2>&1 | tee -a "${RUNNER_TEMP}/haven-core-suite-cargo-test.log"'
+    step="$(steps_with "mixed_version_exchange\\.sh ${phase} " <<<"${suite}")"
+    n="$(grep -c $'^\035$' <<<"${step}" || true)"
+    if [[ "${n}" != 1 ]]; then
+      err "G13: rust-check.yml haven-core-suite must run mixed_version_exchange.sh ${phase} in exactly one step (found ${n})"
+      continue
+    fi
+    step="${step%$'\n\035'}"
+    [[ "$(run_body <<<"${step}")" == "set -o pipefail"$'\n'"${cmd}" ]] \
+      || err "G13: the mixed_version_exchange.sh ${phase} step's run must be exactly: set -o pipefail, then ${cmd}"
+    ! grep -Eq '^      (- |  )(if|continue-on-error):' <<<"${step}" \
+      || err "G13: the mixed_version_exchange.sh ${phase} step must be neither conditional nor continue-on-error"
+  done
+  awk '
+    /^[[:space:]]*#/ { next }
+    /mixed_version_exchange\.sh peers / && !p { p = NR }
+    /mixed_version_exchange\.sh run / && !r { r = NR }
+    /--sink rust-test="\$\{RUNNER_TEMP\}\/haven-core-suite-cargo-test\.log"/ && !s { s = NR }
+    END { exit !(p && r && s && p < r && r < s) }' <<<"${suite}" \
+    || err "G13: haven-core-suite must build the release peers, then run the exchange, then scan the transcript"
+
   (( errs == 0 )) || return 1
-  echo "release launch gates wired (G1-G11)"
+  echo "release launch gates wired (G1-G13)"
 }
 
 self_test() {
@@ -356,9 +462,22 @@ self_test() {
   expect "the XCTest step never runs" 1 "${LAUNCH_GATE_IOS_REL}" 's/^        if: .*steps\.sim\.outcome == .success. && steps\.drive\.outcome != .skipped. \}\}$/        if: ${{ false }}/'
   expect "a failed test case exits 0" 1 "${LAUNCH_GATE_IOS_REL}" '/echo "::error::RunnerTests failed /{n;s/exit 1/exit 0/}'
   expect "a run with no test case exits 0" 1 "${LAUNCH_GATE_IOS_REL}" '/echo "::error::RunnerTests ran no test case"/{n;s/exit 1/exit 0/}'
-  expect "a failed run is never tested for" 1 "${LAUNCH_GATE_IOS_REL}" 's/if \(\( rc != 0 \|\| failed != 0 \)\); then/if false; then/'
+  expect "a failed run is never tested for" 1 "${LAUNCH_GATE_IOS_REL}" 's/^(          )if \[\[ "\$\{BUILD_OUTCOME\}" .* then$/\1if false; then/'
+  expect "a failed build is never tested for" 1 "${LAUNCH_GATE_IOS_REL}" 's/"\$\{BUILD_OUTCOME\}" != success \|\| //'
+  expect "the report reads no run outcome" 1 "${LAUNCH_GATE_IOS_REL}" 's/^(          RUN_OUTCOME: ).*/\1success/'
+  expect "the report leaves the build transcript out" 1 "${LAUNCH_GATE_IOS_REL}" 's/ "\$\{out\}\/build\.out" "\$\{out\}\/test\.out"/ "${out}\/test.out"/'
+  expect "the report is skipped when the build fails" 1 "${LAUNCH_GATE_IOS_REL}" '/name: Report the app.s XCTest bundle/{n;s/.*/        if: $\{\{ success() \}\}/}'
+  expect "the report is continue-on-error" 1 "${LAUNCH_GATE_IOS_REL}" '/name: Report the app.s XCTest bundle/{n;s/$/\n        continue-on-error: true/}'
+  expect "the report runs without set -e" 1 "${LAUNCH_GATE_IOS_REL}" '/name: Report the app.s XCTest bundle/,/set -euo pipefail/{/set -euo pipefail/d}'
+  expect "the XCTest build compiles every simulator arch" 1 "${LAUNCH_GATE_IOS_REL}" 's/ARCHS=arm64 ONLY_ACTIVE_ARCH=YES (COMPILER_INDEX_STORE_ENABLE=NO\))/\1/'
+  expect "the XCTest build's failure is swallowed" 1 "${LAUNCH_GATE_IOS_REL}" 's/(>"\$\{RUNNER_TEMP\}\/runner-tests-out\/build\.out" 2>&1)$/\1 || true/'
+  expect "the XCTest run is skipped after a good build" 1 "${LAUNCH_GATE_IOS_REL}" "s/^(        if: .*)steps\.runner-tests-build\.outcome == .success. \}\}$/\1false }}/"
+  expect "the XCTest run is continue-on-error" 1 "${LAUNCH_GATE_IOS_REL}" 's/^(        if: .*steps\.runner-tests-build\.outcome == .success. \}\})$/\1\n        continue-on-error: true/'
+  expect "the XCTest build prints its raw transcript" 1 "${LAUNCH_GATE_IOS_REL}" 's/^(            >"\$\{RUNNER_TEMP\}\/runner-tests-out\/build\.out" 2>&1)$/\1\n          cat "${RUNNER_TEMP}\/runner-tests-out\/build.out"/'
+  expect "the XCTest run prints its raw transcript" 1 "${LAUNCH_GATE_IOS_REL}" 's/^(            >"\$\{RUNNER_TEMP\}\/runner-tests-out\/test\.out" 2>&1)$/\1\n          tail -n 50 "${RUNNER_TEMP}\/runner-tests-out\/test.out"/'
+  expect "the XCTest run tests a build of its own" 1 "${LAUNCH_GATE_IOS_REL}" 's/xcodebuild test-without-building -workspace/xcodebuild test -workspace/'
   expect "a run with no passed case is never tested for" 1 "${LAUNCH_GATE_IOS_REL}" 's/if \(\( passed == 0 \)\); then/if false; then/'
-  expect "xcodebuild's failure is swallowed" 1 "${LAUNCH_GATE_IOS_REL}" 's/2>&1 \|\| rc=\$\?$/2>\&1 || true/'
+  expect "xcodebuild's failure is swallowed" 1 "${LAUNCH_GATE_IOS_REL}" 's/(>"\$\{RUNNER_TEMP\}\/runner-tests-out\/test\.out" 2>&1)$/\1 || true/'
   expect "the XCTest step runs after an upload" 1 "${LAUNCH_GATE_IOS_REL}" 's/^(      - name: Run the app.s XCTest bundle)$/      - uses: actions\/upload-artifact@v6\n\1/'
   expect "the passed count is forged" 1 "${LAUNCH_GATE_IOS_REL}" 's/^(          passed=).*/\1"1"/'
   expect "the failed count is forged" 1 "${LAUNCH_GATE_IOS_REL}" 's/^(          failed=).*/\1"0"/'
@@ -366,7 +485,7 @@ self_test() {
   expect "the XCTest summary is printed before its scan" 1 "${LAUNCH_GATE_IOS_REL}" '/^          cat "\$\{summary\}"$/d; s/^(          bash tooling\/e2e\/ci\/scan-logs\.sh --manifest-dir \/tmp\/haven-soak\/needles \\)$/          cat "${summary}"\n\1/'
   expect "the XCTest summary's scan cannot fail the step" 1 "${LAUNCH_GATE_IOS_REL}" 's/(--sink diag="\$\{summary\}" --report \/tmp\/ios-logscan\/runner-tests\.ndjson)$/\1 || true/'
   expect "the XCTest scan reads another file" 1 "${LAUNCH_GATE_IOS_REL}" 's/--sink diag="\$\{summary\}"/--sink diag=\/dev\/null/'
-  expect "the XCTest summary is written after its scan" 1 "${LAUNCH_GATE_IOS_REL}" '/^          printf .RunnerTests: xcodebuild rc/{h;d}; /--report \/tmp\/ios-logscan\/runner-tests\.ndjson$/G'
+  expect "the XCTest summary is written after its scan" 1 "${LAUNCH_GATE_IOS_REL}" '/^          printf .RunnerTests: build /{h;d}; /--report \/tmp\/ios-logscan\/runner-tests\.ndjson$/G'
   expect "the XCTest step runs without set -e" 1 "${LAUNCH_GATE_IOS_REL}" '/name: Run the app.s XCTest bundle/,/set -euo pipefail/{/set -euo pipefail/d}'
   expect "the IPA load check only echoes" 1 "${RELEASE_REL}" 's/^(        run: )(bash \.\.\/scripts\/ci\/check_ios_app_loadable\.sh .*)$/\1echo \2/'
   expect "the IPA load check's failure is ignored" 1 "${RELEASE_REL}" 's/^(        run: bash \.\.\/scripts\/ci\/check_ios_app_loadable\.sh .*)$/\1 || true/'
@@ -379,6 +498,22 @@ self_test() {
   expect "build-check drops its SDK check" 1 "${BUILD_CHECK_REL}" '/check_ios_app_sdk\.sh/d'
   expect "build-check's SDK check's failure is ignored" 1 "${BUILD_CHECK_REL}" 's/^(        run: bash \.\.\/scripts\/ci\/check_ios_app_sdk\.sh .*)$/\1 || true/'
   expect "build-check's SDK check is skipped" 1 "${BUILD_CHECK_REL}" 's/^(        run: bash \.\.\/scripts\/ci\/check_ios_app_sdk\.sh .*)$/        if: false\n\1/'
+  expect "the upgrade-fixture step is dropped" 1 "${RELEASE_REL}" '/- name: Require the previous release.s upgrade fixture/,/check_upgrade_fixture_present\.sh/d'
+  expect "the upgrade-fixture step runs on a dispatch too" 1 "${RELEASE_REL}" '/Require the previous release.s upgrade fixture/,/check_upgrade_fixture_present/{/if: github\.ref_type/d}'
+  expect "the upgrade-fixture step is handed a fixed tag" 1 "${RELEASE_REL}" 's/--previous-of "\$\{GITHUB_REF_NAME\}"/--previous-of v0.1.19/'
+  expect "the upgrade-fixture step continues on error" 1 "${RELEASE_REL}" '/Require the previous release.s upgrade fixture/,/check_upgrade_fixture_present/{s/^(        if: github\.ref_type == .tag.)$/\1\n        continue-on-error: true/}'
+  expect "android no longer waits for the gate job" 1 "${RELEASE_REL}" '0,/^    needs: \[gate\]$/{/^    needs: \[gate\]$/d}'
+  expect "a job runs past a failed need" 1 "${RELEASE_REL}" 's/^    if: github\.ref_type == .tag.$/    if: always()/'
+  expect "the mixed-version exchange is dropped" 1 "${RUST_CHECK_REL}" '/- name: Mixed-version exchange/,/mixed_version_exchange\.sh run /d'
+  expect "the release peer is never built" 1 "${RUST_CHECK_REL}" '/- name: Build the release peer$/,/mixed_version_exchange\.sh peers /d'
+  expect "the exchange continues on error" 1 "${RUST_CHECK_REL}" 's/^(      - name: Mixed-version exchange)$/\1\n        continue-on-error: true/'
+  expect "the peer step is skipped" 1 "${RUST_CHECK_REL}" 's/^(      - name: Build the release peer)$/\1\n        if: false/'
+  expect "the exchange's failure is swallowed" 1 "${RUST_CHECK_REL}" 's/(mixed_version_exchange\.sh run .*)$/\1 || true/'
+  expect "the exchange runs without pipefail" 1 "${RUST_CHECK_REL}" '/- name: Mixed-version exchange/,/mixed_version_exchange\.sh run /{/set -o pipefail/d}'
+  expect "the exchange writes a transcript nothing scans" 1 "${RUST_CHECK_REL}" 's/(mixed_version_exchange\.sh run .*)haven-core-suite-cargo-test\.log"$/\1other.log"/'
+  expect "the scan reads another transcript" 1 "${RUST_CHECK_REL}" 's/--sink rust-test="\$\{RUNNER_TEMP\}\/haven-core-suite-cargo-test\.log"/--sink rust-test="${RUNNER_TEMP}\/elsewhere.log"/'
+  expect "the exchange runs after the scan" 1 "${RUST_CHECK_REL}" '/^      - name: Mixed-version exchange$/,/mixed_version_exchange\.sh run /{H;d}; /--sink rust-test="\$\{RUNNER_TEMP\}\/haven-core-suite-cargo-test\.log"$/G'
+  expect "the peer is built after the exchange" 1 "${RUST_CHECK_REL}" '/^      - name: Build the release peer$/,/mixed_version_exchange\.sh peers /{H;d}; /mixed_version_exchange\.sh run /G'
   # A mutation whose sed matches nothing leaves rc 0 and fails above; this
   # catches a case that stopped running at all.
   (( ran == SELF_TEST_MUTATIONS )) || { echo "self-test FAIL: ran ${ran} cases, pinned ${SELF_TEST_MUTATIONS}" >&2; return 1; }

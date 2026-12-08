@@ -1,14 +1,16 @@
 # Reusable workflow: Coverage testing
-# Runs unit tests with coverage for both Rust and Flutter packages
-# Enforces 80% minimum coverage threshold for Rust, 50% for Flutter, plus the
-# per-path floors in scripts/ci/coverage_floors.txt.
+# Runs unit tests with coverage for haven-core, the FFI crate
+# (haven/rust_builder) and the Flutter package.
+# Enforces 80% minimum coverage threshold for haven-core, 50% for Flutter, plus
+# the per-path floors in scripts/ci/coverage_floors.txt — which, for
+# rust_builder, include the crate aggregate (its `src/` row).
 #
 # EVERY gate in this file is also runnable locally, as a superset, with
 # `scripts/ci/check_coverage.sh` (run on demand; there is no pre-push hook).
 # When you add a
 # step here, add it there — the local gate's whole value is the claim that a
 # green run locally means a green run here, and each step that exists in only
-# one of the two erodes it. The three transcript-scan steps (one per job's
+# one of the two erodes it. The four transcript-scan steps (one per job's
 # test run, plus the flag-off run) are the exception: they are Security Rule
 # 15's gate over what the tests PRINT, not a coverage gate, and the local
 # script mirrors coverage verdicts.
@@ -247,12 +249,132 @@ jobs:
 
       - name: Upload coverage reports
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: rust-coverage-report
           path: |
             haven-core/coverage.lcov
             haven-core/target/llvm-cov/html/
+          retention-days: 30
+
+  # The FFI crate: haven/rust_builder/src/api.rs holds relay-facing product
+  # logic that exists nowhere else (the relay-list heal, the relay-removal
+  # scrub, the plain-publish gate refusing kind 445/1059, the `*_driven`
+  # circle-change entry points), and before this job no coverage run reached
+  # it — rust-check.yml runs its tests, nothing measured which arms they reach.
+  #
+  # A job of its own, not a second run inside rust-coverage: it shares nothing
+  # with haven-core's run but the toolchain (its own target directory, its own
+  # instrumented copy of haven-core as a dependency), and rust-coverage already
+  # takes 31-46 minutes of its 92. In parallel it adds no wall clock to the
+  # Coverage stage. Its steps mirror rust-coverage's one for one; read the
+  # reasons there. HAVEN_TEST_WAIT_SCALE is read here only by this crate's
+  # split_plane_invite_tests.rs; haven-core's readers (its integration tests,
+  # and the unit tests of relay::manager and relay::recording_front) run in
+  # rust-coverage, not in this job.
+  #
+  # Its aggregate is NOT blended into haven-core's 80%: haven-core's number is
+  # the gate the crate has always been held to, and blending would let one
+  # crate's slack pay for the other's holes. The crate aggregate is instead the
+  # `rust_builder|src/` row of coverage_floors.txt, pinned by the same rule as
+  # every other floor and ratcheted the same way.
+  rust-builder-coverage:
+    name: Rust Coverage (rust_builder)
+    runs-on: ubuntu-latest
+    # Derived from local runs only, until CI has measured one: instrumented, on
+    # 4 cores (what ubuntu-latest gives this public repository), the cold
+    # build took ~15-20 minutes and the 239 tests 426-614 s, at most ~30
+    # minutes in all; this is over twice that. The first green CI runs
+    # replace it, as rust-coverage's cap was re-derived from its.
+    timeout-minutes: 70
+    defaults:
+      run:
+        working-directory: haven/rust_builder
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Read pinned coverage toolchains
+        id: toolchain
+        working-directory: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          . scripts/ci/coverage_toolchain.env
+          : "${HAVEN_COVERAGE_RUST_TOOLCHAIN:?not set in scripts/ci/coverage_toolchain.env}"
+          : "${HAVEN_COVERAGE_LLVM_COV_VERSION:?not set in scripts/ci/coverage_toolchain.env}"
+          echo "rust=${HAVEN_COVERAGE_RUST_TOOLCHAIN}" >> "$GITHUB_OUTPUT"
+          echo "llvmcov=${HAVEN_COVERAGE_LLVM_COV_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "Measuring with rustc ${HAVEN_COVERAGE_RUST_TOOLCHAIN} + cargo-llvm-cov ${HAVEN_COVERAGE_LLVM_COV_VERSION}"
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.toolchain.outputs.rust }}
+          components: llvm-tools-preview
+
+      - name: Install cargo-llvm-cov
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov@${{ steps.toolchain.outputs.llvmcov }}
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            haven/rust_builder
+            tooling/logscan
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Build the runtime log scanner
+        id: build-scanner
+        working-directory: ${{ github.workspace }}
+        run: cargo build --release --manifest-path tooling/logscan/Cargo.toml
+
+      # The same flags as haven-core's run. haven-core and the dev-only relay
+      # crate are path dependencies outside this workspace, which the pinned
+      # cargo-llvm-cov leaves out of the report by default; that matters, since
+      # haven-core's records would normalise to this crate's `src/…` names.
+      - name: Run tests with coverage
+        id: tests
+        env:
+          HAVEN_TEST_WAIT_SCALE: '4'
+        run: |
+          set -o pipefail
+          cargo llvm-cov --all-features --lcov --output-path coverage.lcov \
+            --ignore-filename-regex 'frb_generated' 2>&1 | tee "${RUNNER_TEMP}/rust-builder-coverage-test.log"
+
+      - name: Scan the test transcript for identifiers
+        if: ${{ !cancelled() && steps.build-scanner.outcome == 'success' }}
+        working-directory: ${{ github.workspace }}
+        run: bash tooling/e2e/ci/scan-logs.sh --rules-only --exempt-endpoint 127.0.0.1 --sink rust-test="${RUNNER_TEMP}/rust-builder-coverage-test.log"
+
+      # The same surface rust-check.yml reconciles for this crate's stable run:
+      # the crate is a cdylib/staticlib, so neither run has doctests.
+      - name: No undeclared test skips
+        if: ${{ !cancelled() && steps.tests.outcome == 'success' }}
+        run: bash ../../scripts/ci/check_no_undeclared_skips.sh cargo rust_builder "${RUNNER_TEMP}/rust-builder-coverage-test.log"
+
+      # The crate aggregate (`src/`) and the per-file floors, one read of the
+      # same lcov.
+      - name: Per-path coverage floors (rust_builder)
+        if: ${{ !cancelled() && steps.tests.outcome == 'success' }}
+        run: bash ../../scripts/ci/check_coverage_floors.sh rust_builder coverage.lcov
+
+      - name: Generate HTML report
+        if: ${{ !cancelled() }}
+        run: |
+          cargo llvm-cov report --html \
+            --ignore-filename-regex 'frb_generated'
+
+      - name: Upload coverage reports
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: rust-builder-coverage-report
+          path: |
+            haven/rust_builder/coverage.lcov
+            haven/rust_builder/target/llvm-cov/html/
           retention-days: 30
 
   flutter-coverage:
@@ -441,7 +563,7 @@ jobs:
 
       - name: Upload coverage reports
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: flutter-coverage-report
           path: |

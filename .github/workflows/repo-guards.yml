@@ -416,6 +416,14 @@
 #     alone cannot tell a git fork from the crates.io release of the same
 #     number, which is the hole the soak job's old one-version step had.
 #
+#   Unicode data in lockstep          scripts/ci/check_unicode_data_lockstep.sh
+#     haven-core's invisible-character table is enumerated by hand from one
+#     Unicode release, and its test sees haven-core's lockfile only. Every
+#     other tracked Cargo.lock — the shipped rust_builder's included — must
+#     resolve the unicode-normalization and unicode-segmentation haven-core
+#     does. Dependabot's patch group of 2026-11-28 moved unicode-normalization
+#     to Unicode 18 in four roots and not in haven-core, and CI was green.
+#
 #   No tracing sink                   scripts/ci/check_no_tracing_sink.sh
 #     MDK logs through `tracing` with values Rule 15 forbids in a log. No
 #     lockfile may resolve `tracing` with its `log` bridge or any subscriber
@@ -485,7 +493,20 @@
 #     build), must be an unconditional step whose whole command is the check,
 #     and the gate's
 #     RunnerTests step must fail a failed or empty run and scan its summary
-#     before printing it.
+#     before printing it. Nothing is built for a tag before its predecessors'
+#     upgrade fixtures are found in the tree, and haven-core-suite keeps
+#     running the mixed-version exchange.
+#
+#   Upgrade fixture present           scripts/ci/check_upgrade_fixture_present.sh
+#     Only the self-test runs here; release-build.yml runs the check on the
+#     tag, for the releases the launch gates upgrade it from. A release whose
+#     predecessor's fixture was never committed cannot be tagged.
+#
+#   Mixed-version exchange            scripts/ci/mixed_version_exchange.sh
+#     Only the self-test runs here; rust-check.yml's haven-core-suite builds
+#     the newest fixture's release peer and runs the exchange. The fixture is
+#     picked by version; no fixture, a malformed recipe, a commit that is not
+#     its tag's, a stale peer and a fixture without one each fail.
 #
 #   Network retry is classified       scripts/ci/retry_on_network_failure.sh
 #     The iOS builds on the release path (the launch gate's config pass and
@@ -708,6 +729,13 @@
 #     tooling/e2e/ci/require-adb.sh as its pre-emulator-launch-script, which
 #     stops the action in seconds when the adb it is about to poll does not
 #     run, instead of a boot-timeout of polling and a hang to the step cap.
+#
+#   Location lanes wait for the stack   scripts/ci/check_location_lanes_ready.sh
+#     Every tooling/e2e/ci/run-*.sh that feeds the emulator a GPS fix sources
+#     location-ready-lib.sh and calls location_ready before its drive: a
+#     never-booted AVD's location switch and providers need not be up when
+#     boot completes, and a stack that is not up must fail fast as named
+#     infrastructure, never as a drive's product findings.
 #
 #   Gradle build hardening            scripts/ci/check_gradle_build_hardened.sh
 #     Every job that builds the app through Gradle fetches and installs the
@@ -1510,6 +1538,16 @@ jobs:
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         run: bash scripts/ci/check_lockfile_universe.sh --self-test
 
+      - name: Unicode data in lockstep across the Cargo roots
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash scripts/ci/check_unicode_data_lockstep.sh
+
+      # The skew fixture is the 2026-11-28 pull request's shape: the shipped
+      # rust_builder on unicode-normalization 0.1.26 against haven-core's 0.1.25.
+      - name: Unicode-data lockstep guard self-test
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash scripts/ci/check_unicode_data_lockstep.sh --self-test
+
       - name: No tracing sink
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         run: bash scripts/ci/check_no_tracing_sink.sh
@@ -1605,6 +1643,20 @@ jobs:
       - name: Release is launch-gated self-test
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         run: bash scripts/ci/check_release_launch_gated.sh --self-test
+
+      # release-build.yml runs it on the tag, against the tagged tree; here only
+      # its fixtures: a complete fixture passes, a missing directory or store
+      # fails, and a tag that is not vMAJOR.MINOR.PATCH is misuse.
+      - name: Upgrade fixture present self-test
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash scripts/ci/check_upgrade_fixture_present.sh --self-test
+
+      # The recipe parser, the stamp that tells a kept peer from a stale one,
+      # and a run that refuses a fixture without its peer; the build and the
+      # exchange run in rust-check.yml.
+      - name: Mixed-version exchange self-test
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash scripts/ci/mixed_version_exchange.sh --self-test
 
       # otool/nm text fixtures: an unresolvable dylib, a Rust framework missing
       # one bridge export, and a vacuous bundle each fail; the load check runs
@@ -1995,6 +2047,20 @@ jobs:
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         run: bash scripts/ci/check_android_sdk_provisioned.sh --self-test
 
+      # A never-booted AVD's location stack need not be up when boot completes,
+      # so every lane that feeds the emulator a GPS fix waits for it first and
+      # fails as named infrastructure when it never comes up
+      # (location-ready-lib.sh). The self-test fails a lane that seeds without the wait,
+      # with it commented out, or without its library, and a tree where no
+      # lane seeds at all; its case count is pinned by equality.
+      - name: Location lanes wait for the location stack
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash scripts/ci/check_location_lanes_ready.sh
+
+      - name: Location-lane guard self-test
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash scripts/ci/check_location_lanes_ready.sh --self-test
+
       # The same lanes' diagnostics step scans what it wrote and fails two
       # ways: a leak, or a log nothing could certify. Both said `exit 1` until
       # CI run 35536892150, where seven jobs that never ran a test (no manifest,
@@ -2268,9 +2334,10 @@ jobs:
       # deadline and uploads only after it (L4); every such job also scans in a
       # step of its own that the drive's outcome cannot switch off (L7); the
       # profiles nest over (scenario, arm) pairs (L5); the TOML's deadline
-      # equals the workflow's literal (L6); and soak-nightly.yml calls the
-      # nightly profile with per-slot seeds, off every other cron,
-      # non-cancelling, each checkout granted, one artifact name per slot (L8).
+      # equals the workflow's literal (L6); and soak-nightly.yml and
+      # soak-weekly.yml call the nightly and the weekly profile with per-slot
+      # seeds, off every other cron, non-cancelling, each checkout granted,
+      # one artifact name per slot (L8).
       - name: Soak lane is reached and its numbers agree
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         run: bash scripts/ci/check_soak_lane_reachable.sh
@@ -2518,6 +2585,16 @@ jobs:
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         run: bash tooling/e2e/ci/require-adb.sh --self-test
 
+      # The location-lane gate over `dumpsys location` in AOSP 14's grammar
+      # (a provider not yet served, a test provider, an image with no fused
+      # provider, a registration that says enabled under a disabled provider)
+      # and its window over a stub adb: a switch turned on, a provider never
+      # served and a hung adb each end as they must, the last two named and
+      # bounded. Its fixture count is pinned by equality.
+      - name: E2E harness self-test (location-stack gate)
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash tooling/e2e/ci/location-ready-lib.sh --self-test
+
       # The inner deadline itself. Its critical fixture is exit-code
       # PASS-THROUGH: if a genuine test failure were ever reported as 124,
       # run-relay-management.sh's timeout-only retry would start retrying
@@ -2551,6 +2628,13 @@ jobs:
       - name: E2E harness self-test (Android resume lane)
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         run: bash tooling/e2e/ci/run-android-resume.sh --self-test
+
+      # The in-guest app egress gate on e2e-android, against a stubbed adb and
+      # guest: each verdict and each way the gate itself can break, and the
+      # lane's wiring.
+      - name: E2E harness self-test (in-guest app egress gate)
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash tooling/e2e/ci/app-egress-gate.sh --self-test
 
       - name: E2E harness self-test (secret-leak scanner)
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
@@ -2741,15 +2825,16 @@ jobs:
       # installed, a loopback probe observed, a deliberate egress to
       # 192.0.2.1 observed) can only be proven on a real runner and are
       # enforced there at install time. What belongs HERE is everything that
-      # decides a VERDICT off-kernel: the CIDR matcher, the two allow-list
-      # shapes that would silently turn enforce mode into a no-op (a default
-      # route; an IPv6 CIDR the matcher cannot evaluate), the kernel-line
-      # parser against real `iptables -j LOG` output, and all four report
-      # verdicts — including the two that must NOT be confused, an empty
+      # decides a verdict or a label off-kernel: the CIDR matcher, the
+      # allow-list shapes that would hide every class from the report (a
+      # default route; an IPv6 CIDR the matcher cannot evaluate), the
+      # kernel-line parser against real `iptables -j LOG` output, the report's
+      # exit codes — including the two that must NOT be confused, an empty
       # capture (rc 3, "no evidence") versus an empty EXTERNAL set (rc 0, the
-      # healthy hermetic result). It also parses the checked-in
-      # egress-allowlist.txt, so a broken allow-list is caught now rather than
-      # on the day someone attempts the flip to enforcement.
+      # healthy hermetic result) — its labels by socket UID and closing summary
+      # of unlisted classes (never a failure), and the refusal of
+      # HAVEN_EGRESS_MODE=enforce (the guard only observes). It also parses
+      # the checked-in egress-allowlist.txt, which every install validates.
       - name: E2E harness self-test (egress guard)
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         run: bash tooling/e2e/ci/setup-network-guard.sh --self-test
@@ -2850,13 +2935,16 @@ jobs:
       # selectors do not know (rc 2) or that is not the Photo Picker (rc 1), a
       # photo that is late or lost after a restart, background sharing that
       # will not turn on, no leg reaching MapShell (rc 2), a gallery the device
-      # would not seed (rc 2) or never answered for (rc 3) — and no picker
-      # description ever reaches a transcript.
+      # would not seed (rc 2) or never answered for (rc 3), Google Play
+      # services on the AOSP job's device (rc 2) — and no picker description
+      # ever reaches a transcript.
       #
       # Its stub device answers on a call-counting clock, so nothing in it
       # waits on time; it is ~150 fixtures of process churn, 305-492 s over 81
       # runs since b0be108 (2026-11-21..27, bimodal by runner), over the old 8-minute cap
-      # on the slow ones (run 45921320644). 12 is ~1.5x that worst.
+      # on the slow ones (run 45921320644). 12 is ~1.5x that worst. The AOSP
+      # job's 11 fixtures, one a full healthy run, add ~4.5% (measured locally,
+      # 2026-12-04: 795 s in all), ~515 s at that worst: still ~1.4x under 12.
       - name: E2E harness self-test (Android launch gate)
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         timeout-minutes: 12

@@ -43,6 +43,7 @@ String? changeNoteSentence(ChangeNoteFfi note, AppLocalizations l10n) =>
         l10n.changeNoteQueuedRemovalDropped,
       ChangeNoteFfi.changeWithdrawn => l10n.changeNoteChangeWithdrawn,
       ChangeNoteFfi.welcomeOwed => l10n.changeNoteWelcomeOwed,
+      ChangeNoteFfi.circleFull => l10n.changeNoteCircleFull,
       ChangeNoteFfi.unreadChange ||
       ChangeNoteFfi.unreadLocation ||
       ChangeNoteFfi.awaitsForeground ||
@@ -265,7 +266,10 @@ class _ChangeNoticeCardState extends ConsumerState<ChangeNoticeCard> {
       for (final member in keptMembers) watchRemovalDisplayName(ref, member),
     ];
     final self = ref.watch(identityProvider).valueOrNull?.pubkeyHex;
-    final isAdmin =
+    // Removing again stages a commit: only in a circle the engine holds live,
+    // as Add member is (Rule 8).
+    final canRemoveAgain =
+        widget.circle.engineState == CircleEngineState.live &&
         self != null &&
         widget.circle.members.any((m) => m.pubkey == self && m.isAdmin);
     final sentences = [
@@ -348,7 +352,7 @@ class _ChangeNoticeCardState extends ConsumerState<ChangeNoticeCard> {
                       child: Text(l10n.changeNoticeReviewMembers),
                     ),
                   if (removalHeld) ...[
-                    if (isAdmin && keptMembers.isNotEmpty)
+                    if (canRemoveAgain && keptMembers.isNotEmpty)
                       TextButton(
                         key: WidgetKeys.changeNoticeRemoveAgain,
                         style: TextButton.styleFrom(foregroundColor: onCard),

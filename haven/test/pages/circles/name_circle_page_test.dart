@@ -1020,6 +1020,7 @@ void main() {
       WidgetTester tester, {
       required MockCircleService mockCircle,
       IdentityNotifier Function()? identityNotifier,
+      int invitees = 1,
     }) async {
       final container = ProviderContainer(
         overrides: _overrides(
@@ -1033,7 +1034,9 @@ void main() {
         _buildNavApp(
           container: container,
           observer: _PopCountingNavigatorObserver(),
-          memberKeyPackages: [_invitee('a')],
+          memberKeyPackages: [
+            for (final c in 'ab'.split('').take(invitees)) _invitee(c),
+          ],
         ),
       );
       return _createCircle(tester, name: 'Announce me');
@@ -1100,6 +1103,48 @@ void main() {
         ..assertNoNeedles(['Announce me']);
       handle.dispose();
     });
+
+    // One person or several: only several can be helped by starting with
+    // fewer, so each count shows its own copy and never the other's.
+    for (final several in [false, true]) {
+      testWidgets('a circle that has no room for '
+          '${several ? 'everyone chosen' : 'the one person chosen'} gets its '
+          'own fixed copy as a live region, with no retry, never the generic '
+          'error or the raw one', (tester) async {
+        final handle = tester.ensureSemantics();
+        final capture = LogCapture.install();
+        final mockCircle = _FullCircleService();
+        final l10n = await pumpFailedCreate(
+          tester,
+          mockCircle: mockCircle,
+          invitees: several ? 2 : 1,
+        );
+        expect(mockCircle.staged, [if (several) 2 else 1]);
+        final (shown, other) = several
+            ? (
+                l10n.circleCreateRefusedCircleFull,
+                l10n.circleCreateRefusedCircleFullOne,
+              )
+            : (
+                l10n.circleCreateRefusedCircleFullOne,
+                l10n.circleCreateRefusedCircleFull,
+              );
+        expectAnnounced(tester, shown);
+        expect(find.text(other), findsNothing);
+        expect(find.text(l10n.nameCircleCreateError), findsNothing);
+        expect(find.textContaining('try again'), findsNothing);
+        expect(
+          find.textContaining(const CircleFullException().message),
+          findsNothing,
+          reason: 'Rule 8: the exception text never reaches the screen',
+        );
+        capture
+          ..restore()
+          ..assertContains('[CircleCreate] circle full')
+          ..assertNoNeedles(['Announce me']);
+        handle.dispose();
+      });
+    }
 
     testWidgets('the roster-bound refusal is a live region', (tester) async {
       // Disposed explicitly, not via addTearDown: the end-of-test
@@ -1402,6 +1447,27 @@ class _NoLocationRelayCircleService extends MockCircleService {
   }) async {
     methodCalls.add('createCircle');
     throw const CircleNoLocationRelayException();
+  }
+}
+
+/// A circle service whose create the core refuses: a founding invitation
+/// would be larger than a relay takes. Records how many people each create
+/// carried.
+class _FullCircleService extends MockCircleService {
+  final staged = <int>[];
+
+  @override
+  Future<CircleCreationResult> createCircle({
+    required List<int> identitySecretBytes,
+    required List<KeyPackageData> memberKeyPackages,
+    required String name,
+    required CircleType circleType,
+    String? description,
+    List<String>? relays,
+  }) async {
+    methodCalls.add('createCircle');
+    staged.add(memberKeyPackages.length);
+    throw const CircleFullException();
   }
 }
 
