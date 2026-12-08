@@ -67,6 +67,9 @@
 #   run-b3-real-gps.sh [<apk> [<target.dart>]]
 #   run-b3-real-gps.sh --self-test      # hermetic; no device, no relay
 #
+# Exits 75 (`B3-LANE-INFRA`), never 1, when the emulator's location stack never
+# came up before the drive: there was no product to observe. Still a red.
+#
 # Required env (set by the calling job; MUST match what the APK was built
 # with — build-b3-real-gps-apk.sh bakes the same pair as --dart-defines):
 #   HAVEN_B3_GEO_LAT   latitude injected with `adb emu geo fix`
@@ -91,6 +94,9 @@ source "${SCRIPT_DIR}/app-install-lib.sh"
 # evidence directory at exit.
 # shellcheck source=tooling/e2e/ci/logscan-gate.sh
 source "${SCRIPT_DIR}/logscan-gate.sh"
+# The fresh AVD's location switch and providers, up before the drive.
+# shellcheck source=tooling/e2e/ci/location-ready-lib.sh
+source "${SCRIPT_DIR}/location-ready-lib.sh"
 
 # ---------------------------------------------------------------------------
 # Oracle predicates — pure text, no device. Everything the lane's verdict
@@ -659,20 +665,19 @@ do
 done
 
 # ---------------------------------------------------------------------------
-# Phase 3 — enable the platform location provider, then seed the emulator's
-# position (and re-seed it on a loop — trap 1: a retry, not a refresh).
-#
-# `cmd location set-location-enabled true` is best-effort: the AVD images used
-# here have location on by default and the command is absent on some API
-# levels. It is not a gate because the drive target asserts
-# `isLocationServiceEnabled()` from inside the app, which is the read that
-# actually matters and attributes the failure precisely.
+# Phase 3 — the location switch on and the providers up (a gate: a fresh AVD
+# reaches neither by boot completing, location-ready-lib.sh), then seed the
+# emulator's position (and re-seed it on a loop — trap 1: a retry, not a
+# refresh).
 #
 # NOTE the argument order: `geo fix` takes LONGITUDE first, then LATITUDE.
 # ---------------------------------------------------------------------------
 echo "Phase 3/5 — enabling location provider and seeding GPS..."
-adb -s "${DEVICE}" shell cmd location set-location-enabled true >/dev/null 2>&1 \
-  || echo "  (cmd location set-location-enabled unavailable — continuing)"
+if ! location_ready "${DEVICE}"; then
+  echo "B3-LANE-INFRA: the emulator's location stack is ${LR_MSG}." >&2
+  exit 75
+fi
+echo "  location stack ${LR_MSG}"
 
 echo "  geo fix injected (re-issued every ${GEO_REISSUE_SECS}s)"
 adb -s "${DEVICE}" emu geo fix "${GEO_LON}" "${GEO_LAT}" \
