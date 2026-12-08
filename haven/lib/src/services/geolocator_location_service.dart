@@ -516,17 +516,18 @@ class GeolocatorLocationService implements LocationService {
   /// The platform permission request currently in flight, if any.
   ///
   /// Exactly one may exist at a time, because a SECOND simultaneous request
-  /// strands a caller forever. Android's `Activity.requestPermissions`
+  /// strands both callers forever. Android's `Activity.requestPermissions`
   /// refuses one while another is pending — it logs "Can request only one
-  /// set of permissions at a time" and dispatches an EMPTY grant result,
-  /// which geolocator's `PermissionManager.onRequestPermissionsResult`
-  /// drops without invoking either callback. The second call has meanwhile
-  /// overwritten the single `resultCallback` slot the plugin keeps, so when
-  /// the real answer arrives it goes to the LAST caller and the first
-  /// caller's `FlutterResult` is never invoked: its Dart future never
-  /// completes. Observed in CI — a publish tick and a one-shot read raced
-  /// with the permission revoked, and the loser hung for the rest of the
-  /// process while the winner got its answer.
+  /// set of permissions at a time" and dispatches an EMPTY grant result.
+  /// The second call has meanwhile overwritten the single `resultCallback`
+  /// slot the plugin keeps, and geolocator's
+  /// `PermissionManager.onRequestPermissionsResult` clears that slot before
+  /// dropping the empty result without invoking either callback, so the
+  /// real answer reaches no caller: neither `FlutterResult` is invoked and
+  /// neither Dart future completes. Observed in CI on `geolocator_android`
+  /// 5.2.1, which did not yet clear the slot and so answered the LAST
+  /// caller — a publish tick and a one-shot read raced with the permission
+  /// revoked, and the loser hung for the rest of the process.
   ///
   /// Coalescing is also the only bound that stays honest with a REAL
   /// prompt on screen: a user who has not answered yet must keep every

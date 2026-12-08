@@ -255,11 +255,11 @@ void main() {
       // The platform behaviour these tests are written against: Android's
       // `Activity.requestPermissions` refuses a second request while one is
       // pending — it logs "Can request only one set of permissions at a
-      // time" and dispatches an EMPTY grant result, which geolocator drops
-      // without invoking any callback. The second call has already
-      // overwritten the plugin's single result-callback slot, so the real
-      // answer goes to whichever caller asked LAST and the other Dart
-      // future is never completed at all.
+      // time" and dispatches an EMPTY grant result. The second call has
+      // already overwritten the plugin's single result-callback slot, and
+      // geolocator clears that slot as it drops the empty result without
+      // invoking any callback, so the real answer reaches no caller and
+      // neither Dart future is ever completed.
       //
       // Two callers racing is the normal case, not a corner: a publish tick
       // and a map read both run the access gate, and onboarding calls the
@@ -295,8 +295,8 @@ void main() {
         () async {
           stubDeniedRead();
 
-          // Faithful model of the plugin: one callback slot, so only the
-          // caller that registered LAST is ever answered.
+          // Model of the plugin's one callback slot: at most the caller
+          // that registered LAST is ever answered.
           final pending = <Completer<geo.LocationPermission>>[];
           when(mockGeolocator.requestPermission()).thenAnswer((_) {
             final completer = Completer<geo.LocationPermission>();
