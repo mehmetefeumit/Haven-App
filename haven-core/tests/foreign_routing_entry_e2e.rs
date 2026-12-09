@@ -1577,19 +1577,34 @@ async fn a_collided_circles_later_leave_proposal_is_recorded_for_its_own_relays(
     );
 }
 
+/// A relay on the loopback, running, and its address.
+async fn a_relay() -> (LocalRelay, String) {
+    let relay = LocalRelay::new(RelayBuilder::default());
+    relay.run().await.expect("the relay runs");
+    let url = relay.url().await.to_string();
+    (relay, url.trim_end_matches('/').to_string())
+}
+
 /// A routing id two rows name — a Welcome named another circle's — on
 /// distinct relays is listened for once, at both rows' relays, from the
 /// start's own REQ: no follow moves it. A listing per row would move its REQ
 /// from one row's relays to the other's at every follow, and a start that
 /// listed it per row would ask the second row's relays from a cursor the
-/// first row's end of stored events may have moved (Security Rule 12).
+/// first row's end of stored events may have moved (Security Rule 12). A
+/// follow that owes the id a move — one of the rows comes to stand on
+/// another relay too — moves it once, not once per row that names it, and
+/// the next follow moves nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_routing_id_two_rows_name_is_listed_once_at_both_rows_relays() {
-    const GOOD: &str = "wss://rotation-canary8b3d.example.com";
-    const OWN: &str = "wss://own-canary8b3d.example.com";
+    // Relays that answer, so that whether a REQ is taken is never a matter of
+    // how long a dial to nowhere has been failing.
+    let _ = allow_ws_loopback_for_test();
+    let (_good, good) = a_relay().await;
+    let (_own, own_relay) = a_relay().await;
+    let (_left, left) = a_relay().await;
     let device = member();
-    let own = own_circle_with_a_member(&device, OWN).await;
-    let (_foreign, welcome) = invited_onto(&device, own.nostr_group_id, GOOD).await;
+    let own = own_circle_with_a_member(&device, &own_relay).await;
+    let (_foreign, welcome) = invited_onto(&device, own.nostr_group_id, &good).await;
     device
         .circle
         .accept_invitation(&welcome)
@@ -1613,22 +1628,72 @@ async fn a_routing_id_two_rows_name_is_listed_once_at_both_rows_relays() {
     engine.start(&specs, &[]).await.expect("the engine starts");
     let first = engine.follow_routing().await.expect("followed");
     let again = engine.follow_routing().await.expect("followed again");
-    let pooled: Vec<String> = engine
+    let pooled = pooled_by(&engine).await;
+    assert!(
+        first == 0
+            && again == 0
+            && [&good, &own_relay]
+                .iter()
+                .all(|relay| pooled.iter().any(|pooled| pooled.starts_with(*relay))),
+        "a routing id two rows name was not listed once at both rows' relays by the start: a \
+         follow moved it, or it is not listened for at both ({first} then {again} moved)",
+    );
+
+    // The own circle comes to stand on a relay it left within the day,
+    // written straight to the store: nothing wakes the session's own follow,
+    // so the follow that makes the move is the one counted here. Both rows
+    // then ask for the id's move, each from what was listed before it.
+    let epoch = device
+        .circle
+        .session()
+        .epoch(&own.mls_group_id)
+        .await
+        .expect("the own circle's epoch");
+    haven_core::sqlcipher_init::ensure().expect("SQLite initialises");
+    rusqlite::Connection::open(
+        device
+            .dir
+            .path()
+            .join(haven_core::circle::CIRCLES_DB_FILENAME),
+    )
+    .expect("the circle store opens")
+    .execute(
+        "INSERT INTO routing_history
+         (mls_group_id, until_epoch, nostr_group_id, relays, written_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        rusqlite::params![
+            own.mls_group_id.as_slice(),
+            i64::try_from(epoch).expect("an epoch"),
+            &own.nostr_group_id[..],
+            serde_json::to_string(&[&left]).expect("the relays encode"),
+            chrono::Utc::now().timestamp(),
+        ],
+    )
+    .expect("the prior routing is kept");
+    let owed = engine.follow_routing().await.expect("followed the move");
+    let after = engine.follow_routing().await.expect("followed once more");
+    let pooled = pooled_by(&engine).await;
+    let _ = engine.stop().await;
+    assert!(
+        owed == 1
+            && after == 0
+            && [&good, &own_relay, &left]
+                .iter()
+                .all(|relay| pooled.iter().any(|pooled| pooled.starts_with(*relay))),
+        "a routing id two rows name, owed one move, was not moved once by the follow that owed \
+         it and left alone by the next, or is not listened for at the relay it moved onto \
+         ({owed} then {after} moved)",
+    );
+}
+
+/// The relays `engine`'s pool holds.
+async fn pooled_by(engine: &LiveSyncCore) -> Vec<String> {
+    engine
         .relays_in_pool_for_test()
         .await
         .iter()
         .map(ToString::to_string)
-        .collect();
-    let _ = engine.stop().await;
-    assert!(
-        first == 0
-            && again == 0
-            && [GOOD, OWN]
-                .iter()
-                .all(|relay| pooled.iter().any(|pooled| pooled.starts_with(relay))),
-        "a routing id two rows name was not listed once at both rows' relays by the start: a \
-         follow moved it, or it is not listened for at both ({first} then {again} moved)",
-    );
+        .collect()
 }
 
 /// With two rows naming one routing id — `joined`'s and another's — a write
