@@ -22,7 +22,9 @@ use std::time::Duration;
 use haven_core::circle::{CircleConfig, CircleManager, MemberKeyPackage};
 use haven_core::location::LocationMessage;
 use haven_core::nostr::mls::types::GroupId;
-use haven_core::relay::catchup::{run_catchup_all_circles, run_refused_refetch};
+use haven_core::relay::catchup::{
+    run_catchup_all_circles, run_refused_refetch, CATCHUP_MAX_PAGES_PER_CIRCLE,
+};
 use haven_core::relay::live_sync::{group_cursor_stream, CircleSpec, Claim, LiveSyncCore};
 use haven_core::relay::maintenance::build_kp_maintenance_events;
 use haven_core::relay::negentropy::{
@@ -1302,6 +1304,147 @@ async fn an_expired_id_a_relay_reports_is_asked_once_and_holds_nothing() {
     assert_eq!(
         first.windows_truncated, 0,
         "an id a relay reported and did not serve holds the window"
+    );
+}
+
+/// Each by-id REQ on `wire`, in order: the ids it asked for, the `#h` it
+/// named, and the ids the relay sent back under its subscription.
+fn by_id_answers(wire: &NegWire) -> Vec<(HashSet<String>, String, HashSet<String>)> {
+    let frames = wire.frames();
+    frames
+        .iter()
+        .filter(|frame| frame.dir == Dir::ToRelay)
+        .filter_map(|frame| {
+            let json = frame.json()?;
+            if json.first()? != "REQ" {
+                return None;
+            }
+            let filter = json.get(2)?;
+            let asked: HashSet<String> = filter
+                .get("ids")?
+                .as_array()?
+                .iter()
+                .filter_map(|id| id.as_str().map(str::to_string))
+                .collect();
+            let h = filter["#h"][0].as_str().unwrap_or_default().to_string();
+            let served = frames
+                .iter()
+                .filter(|reply| reply.conn == frame.conn && reply.dir == Dir::ToClient)
+                .filter_map(Frame::json)
+                .filter(|reply| reply[0] == "EVENT" && reply[1] == json[1])
+                .filter_map(|reply| reply[2]["id"].as_str().map(str::to_string))
+                .collect();
+            Some((asked, h, served))
+        })
+        .collect()
+}
+
+/// A relay that cuts every answer at fewer events than Haven asks for by id
+/// sends the newest it holds and ends the answer: what it left out is asked
+/// for again, by itself, of that relay alone, until an answer serves none of
+/// it. So a commit under more newer events than the cap is taken in, a
+/// location that expired is final after one empty answer, and the window is
+/// claimed only then. Each ask is the last one less what it brought back,
+/// names the circle and only ids that relay reported; the routing's other
+/// relay, which reports nothing, is asked for none of them.
+///
+/// The pile spans more seconds above the commit than one sweep's pages can
+/// descend at the cap (two pages a second: the page, then the step below a
+/// repeat), so the pager does not reach the commit and NIP-77 alone can.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::too_many_lines)]
+async fn a_by_id_answer_cut_at_the_relays_cap_is_asked_again_until_it_serves_nothing() {
+    const CAP: usize = 10;
+    let capped = SeededRelay::with(RelayBuilder::default().max_filter_limit(CAP)).await;
+    let other = SeededRelay::run().await;
+    let capped_wire = NegWire::in_front_of(&capped.url, NegPolicy::Forward).await;
+    let other_wire = NegWire::in_front_of(&other.url, NegPolicy::Forward).await;
+    let urls = vec![capped_wire.url.clone(), other_wire.url.clone()];
+    let pair = pair().await;
+    let circle = pair.circle(&urls).await;
+    // Stored just before it expires, as a peer's location is.
+    let expiry_secs = now_secs() + 2;
+    let expired = EventBuilder::new(Kind::Custom(445), "ZXhwaXJlZA")
+        .tags(vec![
+            Tag::parse(["h", &circle.hex()]).unwrap(),
+            Tag::expiration(Timestamp::from(expiry_secs)),
+        ])
+        .custom_created_at(Timestamp::from(now_secs() - 86_400 * 2))
+        .sign_with_keys(&Keys::generate())
+        .unwrap();
+    capped.seed(std::slice::from_ref(&expired)).await;
+    let commit = pair.commit(&circle, &urls).await;
+    let seconds = u64::try_from(CATCHUP_MAX_PAGES_PER_CIRCLE).unwrap() / 2 + 2;
+    let top = commit.created_at.as_secs() + seconds;
+    let pile: Vec<Event> = (commit.created_at.as_secs() + 1..=top)
+        .flat_map(|secs| junk(&circle.hex(), CAP + 1, secs))
+        .collect();
+    capped.seed(&pile).await;
+    capped.seed(std::slice::from_ref(&commit)).await;
+    wait_until_after(top.max(expiry_secs)).await;
+    let before = pair.bob_epoch(&circle).await;
+    let mut at = start_clock(&pair.bob);
+    let pool = RelayManager::new();
+
+    let first = run_catchup_all_circles(&pair.bob, &pool, 60).await;
+
+    assert_eq!(
+        pair.bob_epoch(&circle).await,
+        before + 1,
+        "a commit the relay still served was judged final because one answer \
+         stopped at the relay's cap"
+    );
+    assert_eq!(
+        first.windows_truncated, 0,
+        "the window was not claimed once every id was served or shown final"
+    );
+    let answers = by_id_answers(&capped_wire);
+    assert!(answers.len() >= 2, "premise: the relay's cap cut an answer");
+    let reported: HashSet<String> = pile
+        .iter()
+        .chain([&commit, &expired])
+        .map(|event| event.id.to_hex())
+        .collect();
+    for (asked, h, _) in &answers {
+        assert!(
+            asked.is_subset(&reported) && *h == circle.hex(),
+            "a by-id ask named an id the relay never reported, or not the circle"
+        );
+    }
+    let expired_hex = expired.id.to_hex();
+    for pair_of in answers.windows(2) {
+        let ((asked, _, served), (next, _, _)) = (&pair_of[0], &pair_of[1]);
+        // The pool drops the expired event the relay still sends.
+        let taken: HashSet<&String> = served.iter().filter(|id| **id != expired_hex).collect();
+        let left: HashSet<String> = asked
+            .iter()
+            .filter(|id| !taken.contains(id))
+            .cloned()
+            .collect();
+        assert!(
+            !taken.is_empty() && *next == left,
+            "a re-ask followed an answer that served nothing, or was not exactly \
+             what that answer left out"
+        );
+    }
+    assert_eq!(
+        answers.last().map(|(asked, _, _)| asked.clone()),
+        Some(HashSet::from([expired_hex])),
+        "the last ask is the expired id alone, final once an answer served none of it"
+    );
+    assert_eq!(
+        by_id_asks(&other_wire),
+        Vec::<Vec<String>>::new(),
+        "the other relay was asked for an id it never reported"
+    );
+
+    let asks_before = answers.len();
+    step_pass_clock(&pair.bob, &mut at);
+    let _ = run_catchup_all_circles(&pair.bob, &pool, 60).await;
+    assert_eq!(
+        by_id_answers(&capped_wire).len(),
+        asks_before,
+        "an id taken in or shown final was asked for again"
     );
 }
 

@@ -3903,8 +3903,11 @@ every relay of the routing answered a pass covering it whole — not refused,
 not failed, not saturated at 16 384 ids — and every id that relay reported and
 the device lacked was taken in, or was judged final for that route: refused by
 the screen before authentication, asked of the relay that reported it and
-absent from its `EOSE`-ended answer, or dropped by the pool's expiry screen. A
-routing with any relay that does not speak NIP-77 keeps the pager's rule, so a
+left out of an `EOSE`-ended answer that served none of the ids asked, or
+dropped by the pool's expiry screen. An answer that served some of its ids and
+not all may have been cut at the relay's own cap, so the rest are asked of that
+relay again, inside the same route's deadline, until one serves none; each ask
+is a strict subset of the last. A routing with any relay that does not speak NIP-77 keeps the pager's rule, so a
 window that cannot drain stays held and is never claimed (T-NIP77-FALLBACK).
 What a pass fetches goes in through the ordinary stored-batch path: ordered
 (`order_for_ingest`, below), its current-epoch commits held until they are

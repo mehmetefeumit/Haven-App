@@ -4399,7 +4399,7 @@
     {
       "id": "INV-R-NEG-ADVERTISES-NOTHING",
       "title": "A NIP-77 reconciliation tells a relay its filter and nothing the device holds",
-      "statement": "A NIP-77 session tells a relay the filter alone — kind 445, one circle's #h, since (the clock-only until less 30 days, never the device's own inventory floor), until and limit — and no id or fingerprint of what the device holds: its local set is empty, so its opening message is the empty set (6100000200) and every later client message an empty IdList or a Skip, and as a dry run in the download direction it sends no EVENT. It follows up only with a by-id REQ, carrying the same #h, to that same relay, for ids that relay reported and the device's own record for that circle lacks — never consulting what another circle processed — and that request names those ids, which tells that relay the device holds the rest of what it reported in the window. It runs only inside a background burst, once at a live foreground entry and inside a catch-up sweep, at most four routes per ten seconds and never on a timer of its own; a relay that refuses NIP-77 is asked once for each route of the first pass that meets it — the routes of a pass run concurrently, so each asks before any refusal is recorded — and never again in that process; its subscription id is fresh per session; and every session of a burst ends by NEG-CLOSE, NEG-ERR or its socket's close before the pause returns. MDK's reconcile_subscription, which would advertise the device's inventory to the relay, is never called.",
+      "statement": "A NIP-77 session tells a relay the filter alone — kind 445, one circle's #h, since (the clock-only until less 30 days, never the device's own inventory floor), until and limit — and no id or fingerprint of what the device holds: its local set is empty, so its opening message is the empty set (6100000200) and every later client message an empty IdList or a Skip, and as a dry run in the download direction it sends no EVENT. It follows up only with by-id REQs, each carrying the same #h, to that same relay, for ids that relay reported and the device's own record for that circle lacks — never consulting what another circle processed; one that follows an answer which served some of its ids names only the ids that answer left out — and those requests name those ids, which tells that relay the device holds the rest of what it reported in the window. It runs only inside a background burst, once at a live foreground entry and inside a catch-up sweep, at most four routes per ten seconds and never on a timer of its own; a relay that refuses NIP-77 is asked once for each route of the first pass that meets it — the routes of a pass run concurrently, so each asks before any refusal is recorded — and never again in that process; its subscription id is fresh per session; and every session of a burst ends by NEG-CLOSE, NEG-ERR or its socket's close before the pause returns. MDK's reconcile_subscription, which would advertise the device's inventory to the relay, is never called.",
       "status": "enforced",
       "assertion_arb_keys": [],
       "disclosure_arb_keys": [],
@@ -4426,6 +4426,10 @@
         {
           "file": "haven-core/tests/negentropy_e2e.rs",
           "name": "the_ask_never_consults_what_another_circle_processed"
+        },
+        {
+          "file": "haven-core/tests/negentropy_e2e.rs",
+          "name": "a_by_id_answer_cut_at_the_relays_cap_is_asked_again_until_it_serves_nothing"
         },
         {
           "file": "haven-core/tests/negentropy_e2e.rs",

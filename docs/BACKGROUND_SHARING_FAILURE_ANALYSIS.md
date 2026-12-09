@@ -599,8 +599,8 @@ which was `EXPECTED_RED` at rc 1 until the bump.
 speaks NIP-77 completes its window: the sweep's NIP-77 pass learns the genuine event's id under the
 pile-up and fetches it by id, and the window completes when every relay answered the pass whole and
 every id it reported missing was taken in or judged final for that route (an id the screen refuses
-before authentication, an id asked of the relay that reported it and absent from its drained
-answer, or one the pool's expiry screen drops). Graded by S20's `same-second-pile-up`; on a routing
+before authentication, an id asked of the relay that reported it and left out of a drained
+answer that served none of the ids asked, or one the pool's expiry screen drops). Graded by S20's `same-second-pile-up`; on a routing
 with a relay without NIP-77 the window stays held, recorded by `same-second-pile-up-without-negentropy`
 (O9, `T-NIP77-FALLBACK`). Both were run locally; no nightly has yet run on the migrated code.
 
