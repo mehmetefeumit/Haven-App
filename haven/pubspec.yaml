@@ -24,10 +24,16 @@ dependencies:
     path: rust_builder
   geolocator: ^14.0.0
   flutter_foreground_task: ^9.2.2
-  # Pinned to 10.0.x: 10.1.0 (released 2026-05-06) is too fresh for a
-  # security-critical secure-storage minor bump per our 14-day soak rule.
-  # Lift to ^10.1.0 once 10.1.0 has soaked >=14 days (after 2026-05-20).
-  flutter_secure_storage: ">=10.0.0 <10.1.0"
+  # The identity key's store. Each minor has moved its Android migration or
+  # its iOS Keychain lookup, so this bound moves only with
+  # identity_secure_storage_pinned_test.dart and the launch gates' upgrade legs
+  # green. 11.2.0 was released 2026-09-16, past the 14-day soak.
+  flutter_secure_storage: ">=11.2.0 <11.3.0"
+  # A floor on the iOS implementation, which 11.2.0 alone would accept at
+  # 0.4.0: every key stored before 11.x (darwin 0.2.0) is found only through
+  # darwin's legacy kSecAttrAccessControl fallback, added in 0.4.1 (#1158) and
+  # widened in 0.4.3. Without it every existing iOS key reads as absent.
+  flutter_secure_storage_darwin: ">=0.4.3 <0.5.0"
   path_provider: ^2.1.6
   # Map dependencies. Stadia Maps is the production tile provider; pin
   # flutter_map >=8.3.0 — 8.3.0 removed the in-package OSMF unblock workaround,
