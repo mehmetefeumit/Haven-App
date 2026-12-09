@@ -285,6 +285,10 @@ const _allowedSites = <String, int>{
   'lib/src/services/tile_prefetch_service.dart#'
           'TilePrefetchServiceImpl._fetchOne':
       2,
+  // The bound on start-up work held for the first frame: one shot, cancelled
+  // by that frame, and what `main()` hands it is the tile cache's eviction,
+  // never the engine.
+  'lib/src/utils/after_first_frame.dart#bound': 1,
   'lib/src/widgets/circles/member_picker.dart#'
           '_MemberPickerResultsState._scheduleAnnouncement':
       1,
@@ -304,7 +308,7 @@ const _allowedSites = <String, int>{
 
 /// The sum of [_allowedSites]: a second pin, so an edit that moves a count
 /// from one site to another is still a visible change of this number.
-const _allowedTotal = 52;
+const _allowedTotal = 53;
 
 /// The sites of [_allowedSites] that reach the MLS or the live-sync engine,
 /// reviewed by hand: the existing wakes. A timer's callback reaches through

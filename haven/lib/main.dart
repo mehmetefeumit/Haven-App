@@ -38,6 +38,7 @@ import 'package:haven/src/services/nostr_circle_service.dart';
 import 'package:haven/src/services/nostr_relay_service.dart';
 import 'package:haven/src/services/pending_mls_wipe_service.dart';
 import 'package:haven/src/theme/theme.dart';
+import 'package:haven/src/utils/after_first_frame.dart';
 import 'package:haven/src/utils/image_picker_config.dart';
 import 'package:haven/src/widgets/app_router.dart';
 import 'package:path_provider/path_provider.dart';
@@ -220,19 +221,24 @@ Future<void> main() async {
     );
   }
 
-  // Startup eviction: purge stale/over-budget tiles on cold start.
+  // Startup eviction: purge stale/over-budget tiles on cold start — after the
+  // first frame, so it does not run beside the work that draws it, and at a
+  // bound in a process that draws none: this call is what enforces the tile
+  // retention there (an iOS location relaunch runs `main()` with no scene).
   // M-D: warm-resume eviction is wired in _MapPageState (lifecycle handler).
   // (map_page.dart) via _runEviction(), mirroring HavenImageCacheGuard.
   if (tileCacheEnabled) {
-    unawaited(
-      tileCacheEvict(
-        maxBytes: kTileCacheMaxBytes,
-        idleAgeSecs: kTileIdlePurgeAge.inSeconds,
-        maxRetentionSecs: kTileMaxRetention.inSeconds,
-        // Swallow a cache-eviction failure (lock poisoned / SQLite error) so it
-        // never surfaces as an unhandled zone error; matches _runEviction in
-        // map_page.dart.
-      ).catchError((Object _) => BigInt.zero),
+    runAfterFirstFrame(
+      () => unawaited(
+        tileCacheEvict(
+          maxBytes: kTileCacheMaxBytes,
+          idleAgeSecs: kTileIdlePurgeAge.inSeconds,
+          maxRetentionSecs: kTileMaxRetention.inSeconds,
+          // Swallow a cache-eviction failure (lock poisoned / SQLite error) so
+          // it never surfaces as an unhandled zone error; matches _runEviction
+          // in map_page.dart.
+        ).catchError((Object _) => BigInt.zero),
+      ),
     );
   }
 
