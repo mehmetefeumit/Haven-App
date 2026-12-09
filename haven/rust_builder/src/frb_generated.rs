@@ -10034,15 +10034,16 @@ fn wire__crate__api__parse_engine_location_impl(
     )
 }
 fn wire__crate__api__reset_pre_v2_storage_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
     rust_vec_len_: i32,
     data_len_: i32,
-) -> flutter_rust_bridge::for_generated::WireSyncRust2DartSse {
-    FLUTTER_RUST_BRIDGE_HANDLER.wrap_sync::<flutter_rust_bridge::for_generated::SseCodec, _>(
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
         flutter_rust_bridge::for_generated::TaskInfo {
             debug_name: "reset_pre_v2_storage",
-            port: None,
-            mode: flutter_rust_bridge::for_generated::FfiCallMode::Sync,
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
         },
         move || {
             let message = unsafe {
@@ -10056,11 +10057,13 @@ fn wire__crate__api__reset_pre_v2_storage_impl(
                 flutter_rust_bridge::for_generated::SseDeserializer::new(message);
             let api_data_dir = <String>::sse_decode(&mut deserializer);
             deserializer.end();
-            transform_result_sse::<_, ()>((move || {
-                let output_ok =
-                    Result::<_, ()>::Ok(crate::api::reset_pre_v2_storage(api_data_dir))?;
-                Ok(output_ok)
-            })())
+            move |context| {
+                transform_result_sse::<_, ()>((move || {
+                    let output_ok =
+                        Result::<_, ()>::Ok(crate::api::reset_pre_v2_storage(api_data_dir))?;
+                    Ok(output_ok)
+                })())
+            }
         },
     )
 }
@@ -13897,6 +13900,7 @@ fn pde_ffi_dispatcher_primary_impl(
             wire__crate__api__maintain_subscription_health_impl(port, ptr, rust_vec_len, data_len)
         }
         177 => wire__crate__api__parse_engine_location_impl(port, ptr, rust_vec_len, data_len),
+        178 => wire__crate__api__reset_pre_v2_storage_impl(port, ptr, rust_vec_len, data_len),
         189 => wire__crate__api__tile_cache_evict_impl(port, ptr, rust_vec_len, data_len),
         190 => wire__crate__api__tile_cache_get_impl(port, ptr, rust_vec_len, data_len),
         191 => wire__crate__api__tile_cache_init_impl(port, ptr, rust_vec_len, data_len),
@@ -13982,7 +13986,6 @@ fn pde_ffi_dispatcher_sync_impl(
         169 => wire__crate__api__fold_for_search_impl(ptr, rust_vec_len, data_len),
         171 => wire__crate__api__inbox_gift_wrap_lookback_secs_impl(ptr, rust_vec_len, data_len),
         175 => wire__crate__api__log_alias_impl(ptr, rust_vec_len, data_len),
-        178 => wire__crate__api__reset_pre_v2_storage_impl(ptr, rust_vec_len, data_len),
         179 => wire__crate__api__rotate_log_alias_salt_impl(ptr, rust_vec_len, data_len),
         180 => {
             wire__crate__api__sealed_location_event_json_for_test_impl(ptr, rust_vec_len, data_len)

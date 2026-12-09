@@ -126,11 +126,13 @@ Future<void> wipeAllMlsState({required String dataDir}) =>
 /// notice is owed — `true` from the first pass that deleted a pre-migration
 /// store, in any isolate, until [`acknowledge_storage_reset`].
 ///
-/// Sync, so `main.dart` decides the notice before `runApp`. The store openers
-/// (`CircleManager::new` and [`tile_cache_init`]) also run it, because a
-/// background isolate may open first; it is idempotent. A fresh install has no
-/// pre-migration circle data and is never shown the notice.
-bool resetPreV2Storage({required String dataDir}) =>
+/// Not sync: the process's first pass makes a keyring round trip per retired
+/// entry, which must not run on the Dart UI thread; `main.dart` awaits it
+/// before `runApp`. The store openers (`CircleManager::new` and
+/// [`tile_cache_init`]) also run it, because a background isolate may open
+/// first; it is idempotent, and its deletions run once per process. A fresh
+/// install has no pre-migration circle data and is never shown the notice.
+Future<bool> resetPreV2Storage({required String dataDir}) =>
     RustLib.instance.api.crateApiResetPreV2Storage(dataDir: dataDir);
 
 /// Whether the storage-reset notice is owed: its marker stands, whichever

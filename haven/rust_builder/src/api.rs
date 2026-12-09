@@ -1247,11 +1247,12 @@ pub async fn wipe_all_mls_state(data_dir: String) -> Result<(), String> {
 /// notice is owed — `true` from the first pass that deleted a pre-migration
 /// store, in any isolate, until [`acknowledge_storage_reset`].
 ///
-/// Sync, so `main.dart` decides the notice before `runApp`. The store openers
-/// (`CircleManager::new` and [`tile_cache_init`]) also run it, because a
-/// background isolate may open first; it is idempotent. A fresh install has no
-/// pre-migration circle data and is never shown the notice.
-#[flutter_rust_bridge::frb(sync)]
+/// Not sync: the process's first pass makes a keyring round trip per retired
+/// entry, which must not run on the Dart UI thread; `main.dart` awaits it
+/// before `runApp`. The store openers (`CircleManager::new` and
+/// [`tile_cache_init`]) also run it, because a background isolate may open
+/// first; it is idempotent, and its deletions run once per process. A fresh
+/// install has no pre-migration circle data and is never shown the notice.
 #[must_use]
 pub fn reset_pre_v2_storage(data_dir: String) -> bool {
     // The reset destroys keyring entries, so the platform store must exist

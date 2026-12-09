@@ -1246,6 +1246,56 @@ impl EngineBatch for Option<SessionEffects> {
     }
 }
 
+/// The session's group reads, for a caller that makes several under one hold
+/// of the lock ([`SessionManager::read_groups`]). Each is documented on the
+/// [`SessionManager`] read of its name, which takes the lock for itself.
+pub struct GroupReads<'a>(&'a AccountDeviceSession);
+
+impl GroupReads<'_> {
+    pub(crate) fn quarantined_group_ids(&self) -> Vec<GroupId> {
+        self.0
+            .quarantined_groups()
+            .into_iter()
+            .map(|(group_id, _reason)| group_id)
+            .collect()
+    }
+
+    pub(crate) fn disbanded(&self, group_id: &GroupId) -> bool {
+        matches!(self.0.epoch_state(group_id), Some(EpochState::Disbanded(_)))
+            || self
+                .0
+                .group_record(group_id)
+                .is_ok_and(|group| group.disbanded.is_some())
+    }
+
+    pub(crate) fn removed(&self, group_id: &GroupId) -> bool {
+        self.0
+            .group_record(group_id)
+            .is_ok_and(|group| group.removed)
+    }
+
+    pub(crate) fn unrecoverable(&self, group_id: &GroupId) -> Option<bool> {
+        self.0
+            .group_record(group_id)
+            .ok()
+            .map(|group| group.unrecoverable)
+    }
+
+    pub(crate) fn member_pubkeys(&self, group_id: &GroupId) -> Result<Vec<String>> {
+        Ok(self
+            .0
+            .members(group_id)
+            .map_err(map_mls_err)?
+            .into_iter()
+            .map(|m| hex::encode(m.id.as_slice()))
+            .collect())
+    }
+
+    pub(crate) fn admin_pubkeys(&self, group_id: &GroupId) -> Result<Vec<[u8; 32]>> {
+        self.0.admin_pubkeys(group_id).map_err(map_mls_err)
+    }
+}
+
 impl SessionManager {
     /// Opens a session over the encrypted `session.sqlite` in `data_dir`, bound
     /// to the identity `keys`.
@@ -1584,6 +1634,16 @@ impl SessionManager {
     /// those go through here.
     async fn reading(&self) -> Reading<'_, AccountDeviceSession> {
         self.session.reading().await
+    }
+
+    /// Runs `read` over the session's group reads under ONE hold of the lock.
+    ///
+    /// For a caller that makes several: each read made on its own waits for
+    /// the lock again, behind every call that began to wait meanwhile. `read`
+    /// cannot await, so the hold ends with it.
+    pub(crate) async fn read_groups<T>(&self, read: impl FnOnce(&GroupReads<'_>) -> T + Send) -> T {
+        let session = self.reading().await;
+        read(&GroupReads(&session))
     }
 
     /// The session, for a call that may change a circle: the ONE way to a
@@ -4213,23 +4273,13 @@ impl SessionManager {
     /// its record cannot be read: a caller that gates a commit or a roster
     /// stamp reads that as yes, one that reads for the user as no.
     pub(crate) async fn unrecoverable(&self, group_id: &GroupId) -> Option<bool> {
-        self.reading()
-            .await
-            .group_record(group_id)
-            .ok()
-            .map(|group| group.unrecoverable)
+        GroupReads(&*self.reading().await).unrecoverable(group_id)
     }
 
     /// Whether `group_id` was disbanded: MDK's tombstone, durable and put
     /// back at every open (`cgka-engine/src/engine.rs` 1621-1700).
     pub async fn disbanded(&self, group_id: &GroupId) -> bool {
-        let session = self.reading().await;
-        matches!(
-            session.epoch_state(group_id),
-            Some(EpochState::Disbanded(_))
-        ) || session
-            .group_record(group_id)
-            .is_ok_and(|group| group.disbanded.is_some())
+        GroupReads(&*self.reading().await).disbanded(group_id)
     }
 
     /// The disband's author, as lowercase hex, from the tombstone; `None`
@@ -11447,10 +11497,7 @@ impl SessionManager {
     /// Whether this device's copy of `group_id` is recorded as removed: a
     /// peer committed its leave, or an admin removed it.
     pub(crate) async fn removed(&self, group_id: &GroupId) -> bool {
-        self.reading()
-            .await
-            .group_record(group_id)
-            .is_ok_and(|group| group.removed)
+        GroupReads(&*self.reading().await).removed(group_id)
     }
 
     /// Records `ids` as refused in `group_id` now, as an engine announcement
@@ -12882,12 +12929,7 @@ impl SessionManager {
     ///
     /// Returns an error if the group is unknown.
     pub async fn member_pubkeys(&self, group_id: &GroupId) -> Result<Vec<String>> {
-        Ok(self
-            .members(group_id)
-            .await?
-            .into_iter()
-            .map(|m| hex::encode(m.id.as_slice()))
-            .collect())
+        GroupReads(&*self.reading().await).member_pubkeys(group_id)
     }
 
     /// The group's admin public keys (raw x-only bytes).
@@ -12896,10 +12938,7 @@ impl SessionManager {
     ///
     /// Returns an error if the group is unknown.
     pub async fn admin_pubkeys(&self, group_id: &GroupId) -> Result<Vec<[u8; 32]>> {
-        self.reading()
-            .await
-            .admin_pubkeys(group_id)
-            .map_err(map_mls_err)
+        GroupReads(&*self.reading().await).admin_pubkeys(group_id)
     }
 
     /// The current MLS epoch of a group.
@@ -12932,12 +12971,7 @@ impl SessionManager {
     /// reason, and every other consumer needs only the identity of the groups
     /// it must skip.
     pub async fn quarantined_group_ids(&self) -> Vec<GroupId> {
-        self.reading()
-            .await
-            .quarantined_groups()
-            .into_iter()
-            .map(|(group_id, _reason)| group_id)
-            .collect()
+        GroupReads(&*self.reading().await).quarantined_group_ids()
     }
 
     /// The group's roster, read under the same lock as the gate that says

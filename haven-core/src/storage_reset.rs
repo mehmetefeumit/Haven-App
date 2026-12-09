@@ -12,6 +12,10 @@
 //!
 //! Every store opener runs it before opening (a background isolate may start
 //! first), and it is idempotent: once nothing old is left it deletes nothing.
+//! The deletions cost a keyring round trip per retired entry, so once a pass
+//! has ended with no removal failed, later passes of the same process over the
+//! same directory skip them while no old file is on disk — nothing in this
+//! build writes a retired name — and still report the notice as it stands.
 //! A pass that finds the user's data — the MLS session, the circle metadata or
 //! `haven_mdk.db` — writes two zero-byte markers BEFORE deleting anything, so a
 //! process killed mid-pass still owes the notice, and the app still owes
@@ -30,7 +34,9 @@
 //! Removal condition: kept until the owner sets a minimum upgrade source (PLAN
 //! §7 O12), then deleted in one change.
 
-use std::path::Path;
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
 /// Zero-byte file written by the first reset that deleted anything, and removed
 /// when the user acknowledges the reset notice.
@@ -72,6 +78,10 @@ const PRE_V2_KEY_IDS: [&str; 4] = [
 
 const SIDECARS: [&str; 4] = ["", "-wal", "-shm", "-journal"];
 
+/// The data directories, resolved, whose deletions this process has seen
+/// through with no removal failed.
+static DELETIONS_DONE: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+
 /// What deleting one old file or key did.
 enum Removal {
     Removed,
@@ -90,6 +100,9 @@ enum Removal {
 /// afterwards never read the old names, so a leftover is unreadable, never
 /// reused. Logs one line, carrying one boolean — never a path, a count or a key
 /// id (Rule 15).
+///
+/// The deletions run once per process and directory ([`DELETIONS_DONE`]); the
+/// marker and the answer are decided afresh by every call.
 #[must_use]
 pub fn reset_pre_v2_storage(data_dir: &Path) -> bool {
     let files = |names: &'static [&'static str]| {
@@ -100,12 +113,13 @@ pub fn reset_pre_v2_storage(data_dir: &Path) -> bool {
         })
     };
     let user_files: Vec<_> = files(&PRE_V2_USER_FILES).collect();
+    let user_data_found = user_files.iter().any(|path| path.exists());
     let markers: &[&str] = if data_dir.join(STORAGE_RESET_PREFS_CLEARED_MARKER).exists() {
         &[STORAGE_RESET_NOTICE_MARKER]
     } else {
         &[STORAGE_RESET_PREFS_MARKER, STORAGE_RESET_NOTICE_MARKER]
     };
-    if user_files.iter().any(|path| path.exists())
+    if user_data_found
         && markers
             .iter()
             .any(|marker| std::fs::write(data_dir.join(marker), []).is_err())
@@ -113,28 +127,49 @@ pub fn reset_pre_v2_storage(data_dir: &Path) -> bool {
         log::info!("pre-migration storage reset ran; complete=false");
         return !storage_reset_acknowledged(data_dir);
     }
-    let mut removed = false;
-    let mut failed = false;
-    let key_removals = PRE_V2_KEY_IDS.iter().flat_map(|id| {
-        std::iter::once((*id).to_string())
-            .chain(crate::keyring_policy::access_policy_companions(id))
-            .map(|entry| remove_key(&entry))
-    });
-    let removals = user_files
-        .iter()
-        .map(|path| remove_file(path))
-        .chain(files(&[PRE_V2_CACHE_FILE]).map(|path| remove_file(&path)))
-        .chain(key_removals);
-    for removal in removals {
-        match removal {
-            Removal::Removed => removed = true,
-            Removal::Absent => {}
-            Removal::Failed => failed = true,
+    // Resolved, so every spelling of the directory is one entry; a directory
+    // that cannot be resolved has none, and gets the deletions every time.
+    let resolved = std::fs::canonicalize(data_dir).ok();
+    // Held across the deletions: an opener on another thread waits for this
+    // pass and then skips, rather than repeating it alongside.
+    let mut done = DELETIONS_DONE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let nothing_old_left = !user_data_found
+        && resolved.as_ref().is_some_and(|dir| done.contains(dir))
+        && !files(&[PRE_V2_CACHE_FILE]).any(|path| path.exists());
+    if !nothing_old_left {
+        let mut removed = false;
+        let mut failed = false;
+        let key_removals = PRE_V2_KEY_IDS.iter().flat_map(|id| {
+            std::iter::once((*id).to_string())
+                .chain(crate::keyring_policy::access_policy_companions(id))
+                .map(|entry| remove_key(&entry))
+        });
+        let removals = user_files
+            .iter()
+            .map(|path| remove_file(path))
+            .chain(files(&[PRE_V2_CACHE_FILE]).map(|path| remove_file(&path)))
+            .chain(key_removals);
+        for removal in removals {
+            match removal {
+                Removal::Removed => removed = true,
+                Removal::Absent => {}
+                Removal::Failed => failed = true,
+            }
+        }
+        if removed || failed {
+            log::info!("pre-migration storage reset ran; complete={}", !failed);
+        }
+        if let Some(dir) = resolved {
+            if failed {
+                done.remove(&dir);
+            } else {
+                done.insert(dir);
+            }
         }
     }
-    if removed || failed {
-        log::info!("pre-migration storage reset ran; complete={}", !failed);
-    }
+    drop(done);
     !storage_reset_acknowledged(data_dir)
 }
 

@@ -168,7 +168,7 @@ Future<void> main() async {
   // Every Rust store opener runs the same idempotent reset, because a
   // background isolate may open a store first; the answer here says whether
   // any isolate's reset still owes the user its notice.
-  final showStorageResetNotice = decideStorageResetNotice(dataDir);
+  final showStorageResetNotice = await decideStorageResetNotice(dataDir);
   await clearCircleScopedPrefsIfResetOwes(prefs, dataDir);
 
   // Computed once and reused by `loadInitialOnboardingFlags` below, so secure
