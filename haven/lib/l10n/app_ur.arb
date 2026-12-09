@@ -305,6 +305,7 @@
   "circleSelectorPlaceholder": "کوئی حلقہ منتخب کریں",
   "circleSelectorNewCircle": "نیا حلقہ",
   "circleSelectorLoadError": "حلقے لوڈ نہ ہو سکے",
+  "circleSelectorStillLoading": "Still loading…",
   "circleSelectorExpandedAnnouncement": "حلقوں کی فہرست پھیلائی گئی",
   "circleSelectorCollapsedAnnouncement": "حلقوں کی فہرست سمیٹی گئی",
   "circleDetailsButtonTooltip": "حلقے کی تفصیلات",

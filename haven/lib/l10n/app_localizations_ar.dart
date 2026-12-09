@@ -1477,6 +1477,9 @@ class AppLocalizationsAr extends AppLocalizations {
   String get circleSelectorLoadError => 'تعذّر تحميل الدوائر';
 
   @override
+  String get circleSelectorStillLoading => 'Still loading…';
+
+  @override
   String get circleSelectorExpandedAnnouncement => 'قائمة الدوائر مفتوحة';
 
   @override

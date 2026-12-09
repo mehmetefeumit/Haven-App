@@ -356,6 +356,7 @@
   "circleSelectorPlaceholder": "Выберите круг",
   "circleSelectorNewCircle": "Новый круг",
   "circleSelectorLoadError": "Не удалось загрузить круги",
+  "circleSelectorStillLoading": "Still loading…",
   "circleSelectorExpandedAnnouncement": "Список кругов развёрнут",
   "circleSelectorCollapsedAnnouncement": "Список кругов свёрнут",
   "circleDetailsButtonTooltip": "Сведения о круге",

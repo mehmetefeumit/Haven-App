@@ -123,6 +123,10 @@ mixin CircleServiceRetentionStubs {
     List<int>? mlsGroupId,
   ) async => CircleSelectionWrite.stored;
 
+  /// No names, for a fake that does not exercise the names shown at launch.
+  Future<CircleNamesPreview> circleNamesPreview() async =>
+      const CircleNamesUnknown();
+
   // The driver's ingest — an inert default for fakes that receive nothing.
   Future<IngestResult> ingestEvent({required String eventJson}) async =>
       const IngestResult(results: [], held: false);

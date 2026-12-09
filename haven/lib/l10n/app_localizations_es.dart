@@ -1460,6 +1460,9 @@ class AppLocalizationsEs extends AppLocalizations {
   String get circleSelectorLoadError => 'No se pudieron cargar los círculos';
 
   @override
+  String get circleSelectorStillLoading => 'Still loading…';
+
+  @override
   String get circleSelectorExpandedAnnouncement =>
       'Lista de círculos expandida';
 

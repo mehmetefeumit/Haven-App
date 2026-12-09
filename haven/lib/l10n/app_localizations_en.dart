@@ -1419,6 +1419,9 @@ class AppLocalizationsEn extends AppLocalizations {
   String get circleSelectorLoadError => 'Failed to load circles';
 
   @override
+  String get circleSelectorStillLoading => 'Still loading…';
+
+  @override
   String get circleSelectorExpandedAnnouncement => 'Circle list expanded';
 
   @override

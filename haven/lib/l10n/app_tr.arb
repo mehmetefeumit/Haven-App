@@ -305,6 +305,7 @@
   "circleSelectorPlaceholder": "Bir çevre seçin",
   "circleSelectorNewCircle": "Yeni Çevre",
   "circleSelectorLoadError": "Çevreler yüklenemedi",
+  "circleSelectorStillLoading": "Still loading…",
   "circleSelectorExpandedAnnouncement": "Çevre listesi genişletildi",
   "circleSelectorCollapsedAnnouncement": "Çevre listesi daraltıldı",
   "circleDetailsButtonTooltip": "Çevre ayrıntıları",

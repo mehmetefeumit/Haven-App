@@ -1621,6 +1621,10 @@
   "@circleSelectorLoadError": {
     "description": "Error shown in the circle selector when the circle list fails to load."
   },
+  "circleSelectorStillLoading": "Still loading…",
+  "@circleSelectorStillLoading": {
+    "description": "Shown in the circle selector just after the app starts, while the list of circles is still being opened. It appears under each circle name already known from the last time the app ran (such a row cannot be chosen yet), and in place of the selected circle's name when that is not known yet. A screen reader reads it right after the circle's name. Keep it short; it must not say that there are no circles or that something failed."
+  },
   "circleSelectorExpandedAnnouncement": "Circle list expanded",
   "@circleSelectorExpandedAnnouncement": {
     "description": "Accessibility announcement when the circle-selector dropdown opens."

@@ -897,6 +897,24 @@ class MockCircleService implements CircleService {
     return selectionWriteOutcome;
   }
 
+  /// What [circleNamesPreview] answers.
+  CircleNamesPreview namesPreview = const CircleNamesUnknown();
+
+  /// When non-null, [circleNamesPreview] awaits this before answering.
+  Future<void>? namesPreviewGate;
+
+  /// How many times [circleNamesPreview] was asked. Not in [methodCalls],
+  /// as [selectionReads] is not.
+  int namesPreviewReads = 0;
+
+  @override
+  Future<CircleNamesPreview> circleNamesPreview() async {
+    namesPreviewReads++;
+    final gate = namesPreviewGate;
+    if (gate != null) await gate;
+    return namesPreview;
+  }
+
   /// The (0-based) [decryptLocationResults] indices whose [ingestEvent]
   /// call answers held: the engine took the event in later.
   final Set<int> ingestHeld = {};

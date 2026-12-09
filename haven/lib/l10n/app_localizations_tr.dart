@@ -1428,6 +1428,9 @@ class AppLocalizationsTr extends AppLocalizations {
   String get circleSelectorLoadError => 'Çevreler yüklenemedi';
 
   @override
+  String get circleSelectorStillLoading => 'Still loading…';
+
+  @override
   String get circleSelectorExpandedAnnouncement => 'Çevre listesi genişletildi';
 
   @override

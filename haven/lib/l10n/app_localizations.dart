@@ -2193,6 +2193,12 @@ abstract class AppLocalizations {
   /// **'Failed to load circles'**
   String get circleSelectorLoadError;
 
+  /// Shown in the circle selector just after the app starts, while the list of circles is still being opened. It appears under each circle name already known from the last time the app ran (such a row cannot be chosen yet), and in place of the selected circle's name when that is not known yet. A screen reader reads it right after the circle's name. Keep it short; it must not say that there are no circles or that something failed.
+  ///
+  /// In en, this message translates to:
+  /// **'Still loading…'**
+  String get circleSelectorStillLoading;
+
   /// Accessibility announcement when the circle-selector dropdown opens.
   ///
   /// In en, this message translates to:

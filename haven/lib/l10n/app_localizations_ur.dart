@@ -1424,6 +1424,9 @@ class AppLocalizationsUr extends AppLocalizations {
   String get circleSelectorLoadError => 'حلقے لوڈ نہ ہو سکے';
 
   @override
+  String get circleSelectorStillLoading => 'Still loading…';
+
+  @override
   String get circleSelectorExpandedAnnouncement => 'حلقوں کی فہرست پھیلائی گئی';
 
   @override

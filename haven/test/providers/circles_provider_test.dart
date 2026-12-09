@@ -503,6 +503,10 @@ class _ThrowingCircleService implements CircleService {
   ) async => CircleSelectionWrite.notStored;
 
   @override
+  Future<CircleNamesPreview> circleNamesPreview() async =>
+      const CircleNamesUnknown();
+
+  @override
   Future<CircleRecoveryCause?> circleRecovery(Circle circle) async => null;
 
   @override
@@ -710,6 +714,10 @@ class _ThrowingErrorCircleService implements CircleService {
   Future<CircleSelectionWrite> setCircleSelection(
     List<int>? mlsGroupId,
   ) async => CircleSelectionWrite.notStored;
+
+  @override
+  Future<CircleNamesPreview> circleNamesPreview() async =>
+      const CircleNamesUnknown();
 
   @override
   Future<CircleRecoveryCause?> circleRecovery(Circle circle) async => null;

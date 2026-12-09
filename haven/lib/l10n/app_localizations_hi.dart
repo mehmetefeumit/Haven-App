@@ -1427,6 +1427,9 @@ class AppLocalizationsHi extends AppLocalizations {
   String get circleSelectorLoadError => 'सर्कल लोड नहीं हो सके';
 
   @override
+  String get circleSelectorStillLoading => 'Still loading…';
+
+  @override
   String get circleSelectorExpandedAnnouncement => 'सर्कल सूची विस्तृत हुई';
 
   @override

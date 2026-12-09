@@ -1371,6 +1371,60 @@ abstract class CircleService {
   /// Never throws: a write that could not be made is
   /// [CircleSelectionWrite.notStored].
   Future<CircleSelectionWrite> setCircleSelection(List<int>? mlsGroupId);
+
+  /// Reads the names of the user's circles from the encrypted circle store,
+  /// once, without the session the circle list waits for — to be shown, and
+  /// nothing else, while that list is still opening.
+  ///
+  /// Never throws: a store that cannot be read, and a wiped service without
+  /// asking the store, is [CircleNamesUnknown].
+  Future<CircleNamesPreview> circleNamesPreview();
+}
+
+/// The names of the user's circles, read ahead of the circle list.
+///
+/// Names only: nothing here identifies a circle to any other call, so no
+/// [Circle] can be built from it and nothing can be selected, published to or
+/// read for what it shows. Sealed: "could not be read" is never "no circles".
+@immutable
+sealed class CircleNamesPreview {
+  const CircleNamesPreview();
+}
+
+/// The store could not say. Not "no circles".
+final class CircleNamesUnknown extends CircleNamesPreview {
+  /// Creates the unreadable answer.
+  const CircleNamesUnknown();
+}
+
+/// The names the circle list is expected to show, in its order. The list
+/// itself may still differ, and is the only word on the user's circles.
+final class CircleNamesKnown extends CircleNamesPreview {
+  /// Creates the answer [names], with [selected] the index of the circle the
+  /// user last selected. An index outside [names] selects nothing.
+  CircleNamesKnown(List<String> names, {int? selected})
+    : names = List.unmodifiable(names),
+      selected = selected != null && selected >= 0 && selected < names.length
+          ? selected
+          : null;
+
+  /// One display name per circle. Never logged (Rule 15).
+  final List<String> names;
+
+  /// The index in [names] of the circle last selected, if it is listed.
+  final int? selected;
+
+  /// The name of the circle last selected, if it is listed.
+  String? get selectedName => selected == null ? null : names[selected!];
+
+  @override
+  bool operator ==(Object other) =>
+      other is CircleNamesKnown &&
+      other.selected == selected &&
+      listEquals(other.names, names);
+
+  @override
+  int get hashCode => Object.hash(Object.hashAll(names), selected);
 }
 
 /// The circle the user last selected, as the encrypted circle store holds it.

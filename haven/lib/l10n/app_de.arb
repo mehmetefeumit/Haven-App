@@ -305,6 +305,7 @@
   "circleSelectorPlaceholder": "Wähle einen Kreis",
   "circleSelectorNewCircle": "Neuer Kreis",
   "circleSelectorLoadError": "Kreise konnten nicht geladen werden",
+  "circleSelectorStillLoading": "Still loading…",
   "circleSelectorExpandedAnnouncement": "Kreisliste ausgeklappt",
   "circleSelectorCollapsedAnnouncement": "Kreisliste eingeklappt",
   "circleDetailsButtonTooltip": "Kreisdetails",

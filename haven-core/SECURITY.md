@@ -3388,6 +3388,29 @@ failed logout wipe (`tests/circle_names_preview.rs`, `circle::names_preview::tes
 `the_circle_names_preview_reads_the_managers_store_and_creates_nothing`,
 `the_circle_names_preview_debug_redacts_the_names_and_their_number`).
 
+On the Dart side the names have one use: the circle selector shows them, marked
+as still loading, while the circle list has never answered. They are a type of
+their own (`CircleNamesKnown`: names and an index, no id), read through
+`CircleService.circleNamesPreview` by one provider
+(`circleNamesPreviewProvider`) that the selector alone reads, so no `Circle` is
+built from a name and nothing is selected, stored, published or read for one;
+a row of names cannot be chosen
+(`haven/test/lints/circle_names_preview_sites_test.dart`). The store is not
+asked while the logout-wipe marker is set — a logout sets it before anything
+else, and it is still set at a launch whose retry of the wipe failed — while no
+identity is loaded, or by a wiped circle service, and `main()` runs that retry
+and the storage reset before any widget exists. A store that knows of no circle
+shows nothing: only the list says there are no circles. The names are dropped
+the moment the list answers, with data or with a failure, and are not read
+again; they are scrubbed with the identity's other providers at a logout and a
+login. Residual: a logout whose wipe failed and whose marker could not be
+written either leaves a store nothing marks; the names then shown are those of
+the store the circle list itself is about to read
+(`INV-D-CIRCLE-NAMES-PREVIEW-SHOWN-ONLY-AS-NAMES`;
+`haven/test/providers/circle_names_preview_test.dart`,
+`haven/test/services/nostr_circle_service_names_preview_test.dart`,
+`haven/test/widgets/circles/circle_selector_names_preview_test.dart`).
+
 **Session open timings.** MDK times its own session open
 (`AccountDeviceSession::open_timings`): the whole open, the store open, the
 engine build and the group hydration, with an exact count of the groups it

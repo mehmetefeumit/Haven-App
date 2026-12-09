@@ -71,6 +71,8 @@ class NostrCircleService implements CircleService {
     bool Function()? isForegrounded,
     CircleChangeDriver? changeDriver,
     Future<void> Function()? settleForeground,
+    Future<CircleNamesPreviewFfi> Function({required String dataDir})?
+    circleNamesReader,
   }) : _relayService = relayService,
        _changeDriver =
            changeDriver ??
@@ -78,6 +80,7 @@ class NostrCircleService implements CircleService {
                ? relayService as CircleChangeDriver
                : null),
        _appInFront = appIsResumed,
+       _readCircleNames = circleNamesReader ?? frb_api.circleNamesPreview,
        _settleForeground = settleForeground,
        _sessionHandover = sessionHandover,
        _isSessionLive = isSessionLive,
@@ -136,6 +139,7 @@ class NostrCircleService implements CircleService {
        // this constructor's service never calls `initialize()` (the manager is
        // already open, and `releaseForHandoff` is never called on it).
        _isForegrounded = appIsForegrounded,
+       _readCircleNames = frb_api.circleNamesPreview,
        _manager = injectedManager,
        _initialized = true;
 
@@ -198,6 +202,10 @@ class NostrCircleService implements CircleService {
   /// every service that is not the UI isolate's own — see
   /// [_forceReleaseOrphanedSession] for why only that one may call it.
   final Future<ForceReleaseOutcomeFfi> Function()? _forceReleaseLiveSession;
+
+  /// Reads the circle names from the store, without the session.
+  final Future<CircleNamesPreviewFfi> Function({required String dataDir})
+  _readCircleNames;
 
   /// Whether the app is currently foregrounded. Consulted only while
   /// [_handedOff] holds — see [releaseForHandoff] for why the handoff must
@@ -1614,6 +1622,26 @@ class NostrCircleService implements CircleService {
     } on Object catch (e) {
       debugPrint('Failed to store the circle selection: ${e.runtimeType}');
       return CircleSelectionWrite.notStored;
+    }
+  }
+
+  @override
+  Future<CircleNamesPreview> circleNamesPreview() async {
+    // A wiped service names nothing: the store still on disk is being
+    // deleted, and may be the previous identity's.
+    if (_wiped) return const CircleNamesUnknown();
+    try {
+      // The store's key is read from the keyring; none is created there.
+      await _keyringInitializer();
+      final dataDir = await _dataDirectoryProvider.getDataDirectory();
+      if (_wiped) return const CircleNamesUnknown();
+      final preview = await _readCircleNames(dataDir: dataDir);
+      // Asked again: a logout can latch while the read is out.
+      if (_wiped || !preview.known) return const CircleNamesUnknown();
+      return CircleNamesKnown(preview.names, selected: preview.selected);
+    } on Object catch (e) {
+      debugPrint('Failed to preview the circle names: ${e.runtimeType}');
+      return const CircleNamesUnknown();
     }
   }
 

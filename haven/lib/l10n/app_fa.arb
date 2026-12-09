@@ -356,6 +356,7 @@
   "circleSelectorPlaceholder": "یک حلقه انتخاب کن",
   "circleSelectorNewCircle": "حلقهٔ جدید",
   "circleSelectorLoadError": "بارگذاری حلقه‌ها ناموفق بود",
+  "circleSelectorStillLoading": "Still loading…",
   "circleSelectorExpandedAnnouncement": "فهرست حلقه‌ها باز شد",
   "circleSelectorCollapsedAnnouncement": "فهرست حلقه‌ها بسته شد",
   "circleDetailsButtonTooltip": "جزئیات حلقه",

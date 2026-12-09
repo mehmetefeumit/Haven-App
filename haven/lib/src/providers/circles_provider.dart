@@ -12,7 +12,9 @@ import 'package:haven/src/providers/service_providers.dart';
 import 'package:haven/src/services/circle_service.dart';
 import 'package:haven/src/services/identity_service.dart';
 import 'package:haven/src/services/nostr_circle_service.dart';
+import 'package:haven/src/services/pending_mls_wipe_service.dart';
 import 'package:haven/src/utils/startup_timeline.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 /// Provider for the list of visible circles.
 ///
@@ -71,6 +73,76 @@ final circlesProvider = FutureProvider<List<Circle>>((ref) async {
     rethrow;
   }
 });
+
+/// The circle names shown while [circlesProvider] has never answered (W3.3):
+/// read once from the encrypted circle store, without the session the list
+/// waits for.
+///
+/// Names only — no id, no roster, no health — so nothing can be selected,
+/// published to or read for what it shows, and its one reader is the circle
+/// selector (`test/lints/circle_names_preview_sites_test.dart`).
+///
+/// Unknown until the read lands, and for good once the list answers: the list
+/// is then the only word on the user's circles, and the names are not read
+/// again. Unknown, without asking the store, while a logout wipe is still
+/// owed or no identity is loaded: the store on disk may then be the previous
+/// identity's.
+final circleNamesPreviewProvider =
+    NotifierProvider<CircleNamesPreviewNotifier, CircleNamesPreview>(
+      CircleNamesPreviewNotifier.new,
+    );
+
+/// Holds [circleNamesPreviewProvider]'s one read.
+class CircleNamesPreviewNotifier extends Notifier<CircleNamesPreview> {
+  @override
+  CircleNamesPreview build() {
+    var wanted = true;
+    ref.onDispose(() => wanted = false);
+    late final ProviderSubscription<AsyncValue<List<Circle>>> list;
+    list = ref.listen(circlesProvider, (_, circles) {
+      if (!wanted || !_answered(circles)) return;
+      wanted = false;
+      list.close();
+      state = const CircleNamesUnknown();
+    });
+    if (_answered(list.read())) {
+      wanted = false;
+      list.close();
+    } else {
+      unawaited(_read(() => wanted));
+    }
+    return const CircleNamesUnknown();
+  }
+
+  static bool _answered(AsyncValue<List<Circle>> list) =>
+      list.hasValue || list.hasError;
+
+  Future<void> _read(bool Function() wanted) async {
+    final preview = await _fromStore();
+    if (wanted()) state = preview;
+  }
+
+  Future<CircleNamesPreview> _fromStore() async {
+    try {
+      final circleService = ref.read(circleServiceProvider);
+      final identityService = ref.read(identityServiceProvider);
+      final wipe = PendingMlsWipeService(
+        prefs: await SharedPreferences.getInstance(),
+        circleService: circleService,
+      );
+      if (wipe.isPending) return const CircleNamesUnknown();
+      if (await identityService.getIdentity() == null) {
+        return const CircleNamesUnknown();
+      }
+      // Read again: a logout marks its wipe before anything else.
+      if (wipe.isPending) return const CircleNamesUnknown();
+      return await circleService.circleNamesPreview();
+    } on Object catch (e) {
+      debugPrint('Failed to preview the circle names: ${e.runtimeType}');
+      return const CircleNamesUnknown();
+    }
+  }
+}
 
 /// Whether storage says no identity is stored: `false` while it holds one or
 /// cannot say.

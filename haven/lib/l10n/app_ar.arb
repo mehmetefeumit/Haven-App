@@ -356,6 +356,7 @@
   "circleSelectorPlaceholder": "اختر دائرة",
   "circleSelectorNewCircle": "دائرة جديدة",
   "circleSelectorLoadError": "تعذّر تحميل الدوائر",
+  "circleSelectorStillLoading": "Still loading…",
   "circleSelectorExpandedAnnouncement": "قائمة الدوائر مفتوحة",
   "circleSelectorCollapsedAnnouncement": "قائمة الدوائر مطوية",
   "circleDetailsButtonTooltip": "تفاصيل الدائرة",

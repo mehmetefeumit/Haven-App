@@ -1458,6 +1458,9 @@ class AppLocalizationsRu extends AppLocalizations {
   String get circleSelectorLoadError => 'Не удалось загрузить круги';
 
   @override
+  String get circleSelectorStillLoading => 'Still loading…';
+
+  @override
   String get circleSelectorExpandedAnnouncement => 'Список кругов развёрнут';
 
   @override

@@ -8633,6 +8633,88 @@
       "note": "Added with the preview itself (docs/LAUNCH_RESPONSIVENESS_PROPOSAL.md W3, item 3, in the reduced form of one read-only read). The stamp it requires, PRAGMA user_version, did not exist on circles-v2.db before this change."
     },
     {
+      "id": "INV-D-CIRCLE-NAMES-PREVIEW-SHOWN-ONLY-AS-NAMES",
+      "title": "The app shows the launch preview of circle names only in the circle selector, only as names, and never while a logout wipe is owed or no identity is loaded",
+      "statement": "The Dart side of the circle names preview (the Rust side is INV-D-CIRCLE-NAMES-PREVIEW-WRITES-NOTHING). While the circle list has never answered, the circle selector shows the names the encrypted circle store holds, marked as still loading. The names are their own type, names and an index with no id, read through CircleService.circleNamesPreview by one provider that the circle selector alone reads: no Circle is built from a name, nothing is selected, stored, published or read for one, and a row of names cannot be chosen. The store is not asked while a logout wipe is still owed (the marker a logout sets before anything else, still set at a launch whose retry of the wipe failed), while no identity is loaded, or by a wiped circle service, and main() retries a failed wipe and runs the storage reset before any widget exists. A store that knows of no circle shows nothing: only the circle list says there are no circles. The names are dropped the moment the list answers, with data or with a failure, are not read again, and are scrubbed with the identity's other providers at a logout and at a login; names still being read for the previous identity are never shown. This becomes false if a second reader of the names appears, if the names type gains an id, if a name can be selected or published to, if the store is asked during a pending wipe or without a loaded identity, if a known-empty answer is shown as no circles, or if the names outlive the list's first answer. What this row does not hold: a logout whose wipe failed and whose marker could not be written either leaves a store that nothing marks, and the names then shown are those of the store the circle list itself is about to read.",
+      "status": "enforced",
+      "assertion_arb_keys": [],
+      "disclosure_arb_keys": [],
+      "non_arb_claims": [],
+      "doc_anchors": [
+        "haven-core/SECURITY.md#database-encryption"
+      ],
+      "symbols": [
+        {
+          "file": "haven/lib/src/providers/circles_provider.dart",
+          "symbol": "CircleNamesPreviewNotifier"
+        },
+        {
+          "file": "haven/lib/src/services/nostr_circle_service.dart",
+          "symbol": "circleNamesPreview"
+        },
+        {
+          "file": "haven/lib/src/services/circle_service.dart",
+          "symbol": "CircleNamesKnown"
+        }
+      ],
+      "tests": [
+        {
+          "file": "haven/test/lints/circle_names_preview_sites_test.dart",
+          "name": "the names carry names and an index, and nothing else"
+        },
+        {
+          "file": "haven/test/lints/circle_names_preview_sites_test.dart",
+          "name": "every mention of them, by file and declaration"
+        },
+        {
+          "file": "haven/test/lints/circle_names_preview_sites_test.dart",
+          "name": "the provider is read by the circle selector alone"
+        },
+        {
+          "file": "haven/test/lints/circle_names_preview_sites_test.dart",
+          "name": "no Circle is built where the names are held or shown"
+        },
+        {
+          "file": "haven/test/providers/circle_names_preview_test.dart",
+          "name": "a logout wipe still owed: unknown, and neither the identity nor the store is asked"
+        },
+        {
+          "file": "haven/test/providers/circle_names_preview_test.dart",
+          "name": "no identity loaded: unknown, and the store is not asked"
+        },
+        {
+          "file": "haven/test/providers/circle_names_preview_test.dart",
+          "name": "the names are dropped, and never read again"
+        },
+        {
+          "file": "haven/test/providers/circle_names_preview_test.dart",
+          "name": "names still being read for the last identity are never shown"
+        },
+        {
+          "file": "haven/test/providers/circle_names_preview_test.dart",
+          "name": "the names never become the list or the selection"
+        },
+        {
+          "file": "haven/test/services/nostr_circle_service_names_preview_test.dart",
+          "name": "a wiped service is unknown without asking the store"
+        },
+        {
+          "file": "haven/test/widgets/circles/circle_selector_names_preview_test.dart",
+          "name": "a tap on a name selects nothing and stores nothing"
+        },
+        {
+          "file": "haven/test/widgets/circles/circle_selector_names_preview_test.dart",
+          "name": "with no circles: only now does the selector say so"
+        },
+        {
+          "file": "haven/test/widgets/circles/circles_bottom_sheet_names_preview_test.dart",
+          "name": "a store that knows of no circle is never \"No Circles Yet\""
+        }
+      ],
+      "guards": [],
+      "note": "Added with the selector's use of the preview (docs/LAUNCH_RESPONSIVENESS_PROPOSAL.md W3, item 3)."
+    },
+    {
       "id": "INV-D-SCREENSHOTS-BLOCKED-ON-ANDROID",
       "title": "FLAG_SECURE covers every Activity in the Android process",
       "statement": "HavenApplication.onCreate registers an activity-lifecycle callback that SETS FLAG_SECURE in onActivityCreated, no Activity sets it per-Activity, and the manifest still names HavenApplication — so the block covers the photo-crop Activity and any future plugin Activity, not just MainActivity. This becomes false if any one of those four links is removed.",

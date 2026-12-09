@@ -356,6 +356,7 @@
   "circleSelectorPlaceholder": "サークルを選択",
   "circleSelectorNewCircle": "新しいサークル",
   "circleSelectorLoadError": "サークルを読み込めませんでした",
+  "circleSelectorStillLoading": "Still loading…",
   "circleSelectorExpandedAnnouncement": "サークルの一覧を開きました",
   "circleSelectorCollapsedAnnouncement": "サークルの一覧を閉じました",
   "circleDetailsButtonTooltip": "サークルの詳細",

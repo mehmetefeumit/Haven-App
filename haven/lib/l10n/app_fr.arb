@@ -305,6 +305,7 @@
   "circleSelectorPlaceholder": "Sélectionnez un cercle",
   "circleSelectorNewCircle": "Nouveau cercle",
   "circleSelectorLoadError": "Échec du chargement des cercles",
+  "circleSelectorStillLoading": "Still loading…",
   "circleSelectorExpandedAnnouncement": "Liste des cercles développée",
   "circleSelectorCollapsedAnnouncement": "Liste des cercles réduite",
   "circleDetailsButtonTooltip": "Détails du cercle",

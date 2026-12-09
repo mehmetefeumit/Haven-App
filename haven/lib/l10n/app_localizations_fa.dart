@@ -1426,6 +1426,9 @@ class AppLocalizationsFa extends AppLocalizations {
   String get circleSelectorLoadError => 'بارگذاری حلقه‌ها ناموفق بود';
 
   @override
+  String get circleSelectorStillLoading => 'Still loading…';
+
+  @override
   String get circleSelectorExpandedAnnouncement => 'فهرست حلقه‌ها باز شد';
 
   @override

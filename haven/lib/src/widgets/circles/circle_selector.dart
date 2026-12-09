@@ -97,16 +97,30 @@ class CircleSelector extends ConsumerWidget {
         selectedCircle: selectedCircle,
         isOpen: isOpen,
       ),
-      loading: () => const SizedBox(
-        height: 48,
-        child: Center(
-          child: SizedBox(
-            width: 20,
-            height: 20,
-            child: CircularProgressIndicator(strokeWidth: 2),
+      loading: () {
+        // The names stand in for a list that has never answered; once it
+        // has, there are none. No names is no answer: only the list itself
+        // says there are no circles.
+        final opening = ref.watch(circleNamesPreviewProvider);
+        if (opening is CircleNamesKnown && opening.names.isNotEmpty) {
+          return _DropdownBody(
+            circles: const [],
+            selectedCircle: null,
+            isOpen: isOpen,
+            opening: opening,
+          );
+        }
+        return const SizedBox(
+          height: 48,
+          child: Center(
+            child: SizedBox(
+              width: 20,
+              height: 20,
+              child: CircularProgressIndicator(strokeWidth: 2),
+            ),
           ),
-        ),
-      ),
+        );
+      },
       error: (error, _) => SizedBox(
         height: 48,
         child: Center(
@@ -127,11 +141,17 @@ class _DropdownBody extends ConsumerStatefulWidget {
     required this.circles,
     required this.selectedCircle,
     required this.isOpen,
+    this.opening,
   });
 
   final List<Circle> circles;
   final Circle? selectedCircle;
   final bool isOpen;
+
+  /// Non-null while the list is still opening: the names shown in its place.
+  /// The same widget carries the list when it arrives, so an open panel stays
+  /// open, mid-motion included, and its rows turn selectable where they are.
+  final CircleNamesKnown? opening;
 
   @override
   ConsumerState<_DropdownBody> createState() => _DropdownBodyState();
@@ -288,6 +308,7 @@ class _DropdownBodyState extends ConsumerState<_DropdownBody>
       children: [
         _TriggerRow(
           selectedCircle: widget.selectedCircle,
+          opening: widget.opening,
           isOpen: widget.isOpen,
           chevronAnimation: _chevronAnimation,
           onTap: () {
@@ -318,6 +339,7 @@ class _DropdownBodyState extends ConsumerState<_DropdownBody>
                 child: _ExpandedPanel(
                   circles: widget.circles,
                   selectedCircle: widget.selectedCircle,
+                  opening: widget.opening,
                   colorScheme: colorScheme,
                   needsAttention: _needsAttention,
                   onOpenDetails: _openDetails,
@@ -360,6 +382,7 @@ class _ExpandedPanel extends StatelessWidget {
   const _ExpandedPanel({
     required this.circles,
     required this.selectedCircle,
+    required this.opening,
     required this.colorScheme,
     required this.onSelected,
     required this.onNewCircle,
@@ -369,6 +392,7 @@ class _ExpandedPanel extends StatelessWidget {
 
   final List<Circle> circles;
   final Circle? selectedCircle;
+  final CircleNamesKnown? opening;
   final ColorScheme colorScheme;
   final void Function(Circle circle, {required bool isSelected}) onSelected;
   final VoidCallback onNewCircle;
@@ -377,6 +401,8 @@ class _ExpandedPanel extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final opening = this.opening;
+    final count = opening?.names.length ?? circles.length;
     return Column(
       mainAxisSize: MainAxisSize.min,
       children: [
@@ -392,12 +418,16 @@ class _ExpandedPanel extends StatelessWidget {
             constraints: const BoxConstraints(maxHeight: 300),
             child: ListView.builder(
               shrinkWrap: true,
-              physics: circles.length <= 8
-                  ? const NeverScrollableScrollPhysics()
-                  : null,
+              physics: count <= 8 ? const NeverScrollableScrollPhysics() : null,
               padding: EdgeInsets.zero,
-              itemCount: circles.length,
+              itemCount: count,
               itemBuilder: (context, index) {
+                if (opening != null) {
+                  return _OpeningCircleItem(
+                    name: opening.names[index],
+                    isSelected: index == opening.selected,
+                  );
+                }
                 final circle = circles[index];
                 final isSelected = circle == selectedCircle;
                 return _CircleListItem(
@@ -411,13 +441,16 @@ class _ExpandedPanel extends StatelessWidget {
             ),
           ),
         ),
-        Divider(
-          height: 1,
-          indent: HavenSpacing.base,
-          endIndent: HavenSpacing.base,
-          color: colorScheme.outlineVariant,
-        ),
-        _NewCircleTile(onTap: onNewCircle),
+        // A circle is created on the session the list is waiting for.
+        if (opening == null) ...[
+          Divider(
+            height: 1,
+            indent: HavenSpacing.base,
+            endIndent: HavenSpacing.base,
+            color: colorScheme.outlineVariant,
+          ),
+          _NewCircleTile(onTap: onNewCircle),
+        ],
       ],
     );
   }
@@ -426,6 +459,7 @@ class _ExpandedPanel extends StatelessWidget {
 class _TriggerRow extends StatelessWidget {
   const _TriggerRow({
     required this.selectedCircle,
+    required this.opening,
     required this.isOpen,
     required this.chevronAnimation,
     required this.onTap,
@@ -435,6 +469,10 @@ class _TriggerRow extends StatelessWidget {
   });
 
   final Circle? selectedCircle;
+
+  /// Non-null while the list is still opening. Its selected name is shown
+  /// as the last selection, never as a circle: it has no key and no details.
+  final CircleNamesKnown? opening;
   final bool isOpen;
   final Animation<double> chevronAnimation;
   final VoidCallback onTap;
@@ -456,6 +494,7 @@ class _TriggerRow extends StatelessWidget {
     final textTheme = Theme.of(context).textTheme;
 
     final circle = attentionCircle;
+    final openingName = opening?.selectedName;
     // The cue sits beside the trigger, not inside it: its own 48 dp target
     // and its own node, so one tap from the resting sheet opens that other
     // circle's details rather than the list.
@@ -483,7 +522,7 @@ class _TriggerRow extends StatelessWidget {
                         isLabelVisible: selectedNeedsAttention,
                         smallSize: 10,
                         backgroundColor: colorScheme.error,
-                        child: _CircleAvatar(circle: selectedCircle!),
+                        child: _CircleAvatar(name: selectedCircle!.displayName),
                       ),
                       const SizedBox(width: HavenSpacing.md),
                       Expanded(
@@ -494,6 +533,16 @@ class _TriggerRow extends StatelessWidget {
                         ),
                         child: Text(
                           selectedCircle!.displayName,
+                          style: textTheme.titleSmall,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                    ] else if (openingName != null) ...[
+                      _CircleAvatar(name: openingName),
+                      const SizedBox(width: HavenSpacing.md),
+                      Expanded(
+                        child: Text(
+                          openingName,
                           style: textTheme.titleSmall,
                           overflow: TextOverflow.ellipsis,
                         ),
@@ -512,13 +561,30 @@ class _TriggerRow extends StatelessWidget {
                       const SizedBox(width: HavenSpacing.md),
                       Expanded(
                         child: Text(
-                          l10n.circleSelectorPlaceholder,
+                          // Whether a circle is selected is the list's to
+                          // say.
+                          opening == null
+                              ? l10n.circleSelectorPlaceholder
+                              : l10n.circleSelectorStillLoading,
                           style: textTheme.titleSmall?.copyWith(
                             color: colorScheme.onSurfaceVariant,
                           ),
                           overflow: TextOverflow.ellipsis,
                         ),
                       ),
+                    ],
+                    if (opening != null) ...[
+                      SizedBox.square(
+                        dimension: 16,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2,
+                          // Beside a name; alone, the text has said it.
+                          semanticsLabel: openingName == null
+                              ? null
+                              : l10n.circleSelectorStillLoading,
+                        ),
+                      ),
+                      const SizedBox(width: HavenSpacing.sm),
                     ],
                     RotationTransition(
                       turns: chevronAnimation,
@@ -547,27 +613,26 @@ class _TriggerRow extends StatelessWidget {
 }
 
 class _CircleAvatar extends StatelessWidget {
-  const _CircleAvatar({required this.circle});
+  const _CircleAvatar({required this.name});
 
   static const double diameter = 32;
 
-  final Circle circle;
+  /// The circle's display name: all the avatar is drawn from.
+  final String name;
 
   @override
   Widget build(BuildContext context) {
     final colorScheme = Theme.of(context).colorScheme;
     // Desaturated HSL hue derived from the circle name keeps each circle
     // visually distinct without the loud Colors.primaries palette.
-    final hue = (circle.displayName.hashCode.abs() % 360).toDouble();
+    final hue = (name.hashCode.abs() % 360).toDouble();
     final tint = HSLColor.fromAHSL(1, hue, 0.30, 0.55).toColor();
 
     return CircleAvatar(
       radius: diameter / 2,
       backgroundColor: tint.withValues(alpha: 0.18),
       child: Text(
-        circle.displayName.isNotEmpty
-            ? circle.displayName.characters.first.toUpperCase()
-            : '?',
+        name.isNotEmpty ? name.characters.first.toUpperCase() : '?',
         style: TextStyle(
           fontSize: 14,
           fontWeight: FontWeight.bold,
@@ -614,7 +679,7 @@ class _CircleListItem extends StatelessWidget {
       type: MaterialType.transparency,
       child: ListTile(
         dense: true,
-        leading: _CircleAvatar(circle: circle),
+        leading: _CircleAvatar(name: circle.displayName),
         title: needsAttention
             ? Semantics(
                 label: AppLocalizations.of(
@@ -640,6 +705,32 @@ class _CircleListItem extends StatelessWidget {
               )
             : null,
         onTap: onTap,
+      ),
+    );
+  }
+}
+
+/// A circle known by name only, while the list is still opening: it says so,
+/// and cannot be selected.
+class _OpeningCircleItem extends StatelessWidget {
+  const _OpeningCircleItem({required this.name, required this.isSelected});
+
+  final String name;
+  final bool isSelected;
+
+  @override
+  Widget build(BuildContext context) {
+    return Material(
+      type: MaterialType.transparency,
+      child: ListTile(
+        dense: true,
+        enabled: false,
+        leading: _CircleAvatar(name: name),
+        title: Text(name),
+        subtitle: Text(AppLocalizations.of(context).circleSelectorStillLoading),
+        trailing: isSelected
+            ? Icon(LucideIcons.check, color: Theme.of(context).disabledColor)
+            : null,
       ),
     );
   }

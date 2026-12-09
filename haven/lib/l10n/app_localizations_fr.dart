@@ -1449,6 +1449,9 @@ class AppLocalizationsFr extends AppLocalizations {
   String get circleSelectorLoadError => 'Échec du chargement des cercles';
 
   @override
+  String get circleSelectorStillLoading => 'Still loading…';
+
+  @override
   String get circleSelectorExpandedAnnouncement =>
       'Liste des cercles développée';
 

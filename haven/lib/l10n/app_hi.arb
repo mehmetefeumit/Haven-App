@@ -356,6 +356,7 @@
   "circleSelectorPlaceholder": "कोई सर्कल चुनें",
   "circleSelectorNewCircle": "नया सर्कल",
   "circleSelectorLoadError": "सर्कल लोड नहीं हो सके",
+  "circleSelectorStillLoading": "Still loading…",
   "circleSelectorExpandedAnnouncement": "सर्कल सूची विस्तृत हुई",
   "circleSelectorCollapsedAnnouncement": "सर्कल सूची संक्षिप्त हुई",
   "circleDetailsButtonTooltip": "सर्कल विवरण",

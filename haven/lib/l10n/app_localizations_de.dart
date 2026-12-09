@@ -1443,6 +1443,9 @@ class AppLocalizationsDe extends AppLocalizations {
   String get circleSelectorLoadError => 'Kreise konnten nicht geladen werden';
 
   @override
+  String get circleSelectorStillLoading => 'Still loading…';
+
+  @override
   String get circleSelectorExpandedAnnouncement => 'Kreisliste ausgeklappt';
 
   @override

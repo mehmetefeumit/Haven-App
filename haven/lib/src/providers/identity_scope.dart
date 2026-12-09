@@ -53,6 +53,7 @@ final List<ProviderOrFamily> identityScopedProviders = [
   relayStatusProvider,
   // Circles.
   circlesProvider,
+  circleNamesPreviewProvider,
   circleEpochProvider,
   circleLocationExpiryProvider,
   selectedCircleIdProvider,
