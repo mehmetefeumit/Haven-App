@@ -1089,8 +1089,11 @@ class GeolocatorLocationService implements LocationService {
   /// [getLocationStream] returned, and no path here hands it to
   /// [getCurrentLocation]. A cached position has no age limit on Android (it
   /// is the system-wide last known position, possibly from before a reboot or
-  /// a flight), so it may be shown as provisional but must never be what a
-  /// circle is told. This method returns whatever the platform holds; the
+  /// a flight), so what this read returns may be shown as provisional but
+  /// must never be what a circle is told. That is a promise about this read,
+  /// not about the cache: [getCurrentLocation] already falls back on the
+  /// same cache, as the fix, when its one-shot fails, and this read leaves
+  /// that as it was. This method returns whatever the platform holds; the
   /// map page discards one older than `MapPage.provisionalMarkerMaxAge`
   /// where it reads it, so an old position is neither drawn nor centred on.
   ///

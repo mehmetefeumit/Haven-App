@@ -215,14 +215,17 @@ void main() {
       await tester.pump();
       final dragged = page.camera.center;
 
-      // Visible but not focused — a split-screen neighbour, say: the page
-      // stops its age timer, so nothing clears the position as it expires.
+      // Off screen: the page stops its age timer there (and only there — it
+      // runs on while the map is visible but not focused), so nothing clears
+      // the position as it expires.
       addTearDown(
         () => tester.binding.handleAppLifecycleStateChanged(
           AppLifecycleState.resumed,
         ),
       );
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
       await tester.pump(const Duration(minutes: 5));
 
       await tester.tap(find.byTooltip(page.l10n.mapControlsRecenter));
@@ -254,6 +257,41 @@ void main() {
     await tester.pump(const Duration(minutes: 2));
     await tester.pump();
     expect(find.bySemanticsLabel(RegExp('approximate')), findsNothing);
+  });
+
+  testWidgets('visible but not focused, the age keeps counting and the '
+      'marker goes when it passes the window', (tester) async {
+    final page = await pumpMapPage(
+      tester,
+      geolocator: _withCached(const Duration(minutes: 26)),
+    );
+    await settleAsync(tester);
+    expect(_provisional(page, 26), findsOneWidget);
+
+    addTearDown(
+      () => tester.binding.handleAppLifecycleStateChanged(
+        AppLifecycleState.resumed,
+      ),
+    );
+    // A split-screen neighbour has the focus: the map is still on screen.
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    await tester.pump(const Duration(minutes: 1));
+    await tester.pump();
+    expect(_provisional(page, 27), findsOneWidget);
+
+    // Off screen and back beside the neighbour, never focused: `resumed` is
+    // not reported on the way back.
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    await tester.pump(const Duration(minutes: 1));
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    await tester.pump();
+    expect(_provisional(page, 28), findsOneWidget);
+
+    await tester.pump(const Duration(minutes: 3));
+    await tester.pump();
+    expect(find.byType(ProvisionalUserLocationMarker), findsNothing);
   });
 
   testWidgets('the first fresh fix replaces it', (tester) async {

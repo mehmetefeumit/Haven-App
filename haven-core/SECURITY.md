@@ -3436,9 +3436,10 @@ MDK's own `tracing` event with the raw figures has no subscriber
 `every_stage_and_bucket_crosses_as_its_namesake`).
 
 Dart reads them once, when the app's circle manager first opens in the UI
-isolate, and marks each stage's bucket on the `dart:developer` timeline, which
-records nothing unless a trace is being taken. A mark is one of 28 string
-literals (`haven.startup.open.<stage>.<bucket>`) with no arguments; the buckets
+isolate, and marks each stage's bucket on the `dart:developer` timeline. A mark
+is one of 28 string literals (`haven.startup.open.<stage>.<bucket>`) with no
+arguments; where the VM records it, it stays in the VM's in-process timeline
+buffer and leaves the process only when someone takes a trace. The buckets
 reach no log and nothing else in Dart reads them
 (`INV-K-SESSION-OPEN-TIMINGS-REACH-ONLY-THE-TRACE-TIMELINE`;
 `haven/test/lints/startup_timeline_labels_test.dart`).

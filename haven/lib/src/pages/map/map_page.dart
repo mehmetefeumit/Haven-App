@@ -195,8 +195,10 @@ class _MapPageState extends ConsumerState<MapPage> with WidgetsBindingObserver {
   /// Deliberately a field of its own. It is never [_obfuscatedLocation], it
   /// never goes through [_updateLocationFromPosition] (which tells the rest
   /// of the app where the user is), and nothing here writes it to a provider,
-  /// a stream, the disk or the network — so there is no route from a cached
-  /// position to something a circle is sent. It is read only through
+  /// a stream, the disk or the network — so there is no route from what that
+  /// read returned to something a circle is sent. (The fix request has a
+  /// fallback of its own onto the same OS cache: see
+  /// [_updateLocationFromPosition].) It is read only through
   /// [_readSeed], which does not hold one older than
   /// [MapPage.provisionalMarkerMaxAge]; it is dropped when it passes that
   /// age, and with the fix when access is lost, and hidden by
@@ -207,7 +209,7 @@ class _MapPageState extends ConsumerState<MapPage> with WidgetsBindingObserver {
   /// Redraws the provisional marker when its age reaches the next whole
   /// minute, and drops [_seed] at the end of
   /// [MapPage.provisionalMarkerMaxAge]. Armed only while a seed is held and
-  /// the app is in front.
+  /// the page can be seen.
   Timer? _seedAgeTick;
 
   /// True when the user declined the location prominent-disclosure, so the
@@ -298,8 +300,8 @@ class _MapPageState extends ConsumerState<MapPage> with WidgetsBindingObserver {
   /// [_seed] while it is inside [MapPage.provisionalMarkerMaxAge], else null.
   ///
   /// [_seedAgeTick] drops an expired seed, but that timer is stopped while
-  /// the app is not in front, so the field can outlive the window until the
-  /// next resume. Nothing may act on it then: this is the read.
+  /// the page cannot be seen, so the field can outlive the window until it
+  /// can be again. Nothing may act on it then: this is the read.
   ({LatLng point, DateTime takenAt})? get _liveSeed {
     final age = _seedAge;
     return age != null && age <= MapPage.provisionalMarkerMaxAge ? _seed : null;
@@ -339,10 +341,13 @@ class _MapPageState extends ConsumerState<MapPage> with WidgetsBindingObserver {
   /// bought nothing, and both this page and `MapShell` observe the same resume
   /// — whichever ran first would have stamped the other out of its turn.
   ///
-  /// The provisional marker's age tick stops with it — a redraw nobody can
-  /// see is a wake for nothing — and is re-armed when the app is resumed,
-  /// with the age brought up to date and a seed that passed the window in
-  /// the meantime dropped.
+  /// The provisional marker's age tick stops only where the page cannot be
+  /// seen (`hidden`, `paused`) — a redraw nobody can see is a wake for
+  /// nothing — and is re-armed when it can be again, with the age brought up
+  /// to date and a seed that passed the window in the meantime dropped.
+  /// `inactive` is not such a state: a window beside a focused split-screen
+  /// neighbour reads `inactive` for as long as that lasts, on screen, and can
+  /// come back from `hidden` to it with no `resumed` at all.
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.paused ||
@@ -350,9 +355,14 @@ class _MapPageState extends ConsumerState<MapPage> with WidgetsBindingObserver {
         state == AppLifecycleState.hidden) {
       _prefetchDebounceTimer?.cancel();
       _prefetchService.cancel();
+    }
+    if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden) {
       _seedAgeTick?.cancel();
       _seedAgeTick = null;
-    } else if (state == AppLifecycleState.resumed && _seed != null) {
+    } else if ((state == AppLifecycleState.resumed ||
+            state == AppLifecycleState.inactive) &&
+        _seed != null) {
       setState(_armSeedAgeTick);
     }
   }
@@ -406,8 +416,11 @@ class _MapPageState extends ConsumerState<MapPage> with WidgetsBindingObserver {
     // AsyncLoading: a (re)subscribe is in flight; keep the current view.
   }
 
-  /// Processes a FRESH position from the location service — the one-shot's
-  /// answer or a stream fix. Never the cached position: see [_seed].
+  /// Processes a position the location service returned as a fix — a stream
+  /// fix, or the one-shot's answer, which is the service's own last-known
+  /// fallback when the one-shot fails
+  /// ([GeolocatorLocationService.getCurrentLocation]). Never the display
+  /// read's answer: see [_seed].
   void _updateLocationFromPosition(Position position) {
     if (!mounted) return;
 
@@ -638,7 +651,8 @@ class _MapPageState extends ConsumerState<MapPage> with WidgetsBindingObserver {
 
       // Display only, and beside the fix request rather than before it: the
       // cached position is on screen in milliseconds where a cold fix takes
-      // seconds, and it never becomes the fix (see [_seed]).
+      // seconds, and what this read returns never becomes the fix (see
+      // [_seed]).
       unawaited(_readSeed(locationService));
 
       final position = await locationService.getCurrentLocation();

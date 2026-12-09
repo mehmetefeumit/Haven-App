@@ -2314,15 +2314,15 @@
   },
   "mapGettingLocation": "Getting location...",
   "@mapGettingLocation": {
-    "description": "Loading-scrim label shown while a GPS fix is being acquired after the user accepted the location disclosure."
+    "description": "Label of the small status pill shown in the map's bottom-left corner, beside the map controls and never covering the map, while a GPS fix is being acquired after the user accepted the location disclosure."
   },
   "mapLocationOffTitle": "Location is off",
   "@mapLocationOffTitle": {
-    "description": "Title of the calm empty state shown when the user declined the location disclosure (an 'off' choice, not an error)."
+    "description": "Title of the calm banner shown in the map's bottom-left corner, never covering the map, when the user declined the location disclosure (an 'off' choice, not an error)."
   },
   "mapLocationErrorTitle": "Location Error",
   "@mapLocationErrorTitle": {
-    "description": "Title of the error empty state shown when a GPS or location-service failure occurs."
+    "description": "Title of the error banner shown in the map's bottom-left corner, never covering the map, when a GPS or location-service failure occurs."
   },
   "mapLocationUnavailable": "Location temporarily unavailable",
   "@mapLocationUnavailable": {

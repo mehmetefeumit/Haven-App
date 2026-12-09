@@ -2,8 +2,9 @@
 /// profile-mode trace shows where the time before the map goes
 /// (`docs/LAUNCH_RESPONSIVENESS_PROPOSAL.md`, W0).
 ///
-/// A timeline event is not a log line: nothing is recorded unless a trace is
-/// being taken. Every label is a string literal and no event carries
+/// A timeline event is not a log line: where the VM records one, it stays in
+/// the VM's in-process timeline buffer and leaves the process only when
+/// someone takes a trace. Every label is a string literal and no event carries
 /// arguments, so a trace taken from any build holds nothing about the user
 /// (Security Rule 15): `test/lints/startup_timeline_labels_test.dart` holds
 /// every `Timeline` call in `lib/` to that.

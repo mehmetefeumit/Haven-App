@@ -3075,19 +3075,19 @@ abstract class AppLocalizations {
   /// **'Turn on location to see yourself and your circles on the map.'**
   String get mapLocationOffMessage;
 
-  /// Loading-scrim label shown while a GPS fix is being acquired after the user accepted the location disclosure.
+  /// Label of the small status pill shown in the map's bottom-left corner, beside the map controls and never covering the map, while a GPS fix is being acquired after the user accepted the location disclosure.
   ///
   /// In en, this message translates to:
   /// **'Getting location...'**
   String get mapGettingLocation;
 
-  /// Title of the calm empty state shown when the user declined the location disclosure (an 'off' choice, not an error).
+  /// Title of the calm banner shown in the map's bottom-left corner, never covering the map, when the user declined the location disclosure (an 'off' choice, not an error).
   ///
   /// In en, this message translates to:
   /// **'Location is off'**
   String get mapLocationOffTitle;
 
-  /// Title of the error empty state shown when a GPS or location-service failure occurs.
+  /// Title of the error banner shown in the map's bottom-left corner, never covering the map, when a GPS or location-service failure occurs.
   ///
   /// In en, this message translates to:
   /// **'Location Error'**

@@ -1,8 +1,9 @@
 // Static guard: nothing about the user can reach the `dart:developer`
 // timeline (Security Rule 15).
 //
-// A timeline event is not a log line, and nothing is recorded unless a trace
-// is being taken — but a trace is a file somebody saves and shares. So every
+// A timeline event is not a log line: where the VM records one, it stays in
+// the VM's in-process timeline buffer until someone takes a trace — but a
+// trace is a file somebody saves and shares. So every
 // `Timeline` call in `lib/` passes its label as a plain string literal — no
 // interpolation, no variable, nothing computed — and passes nothing else: no
 // `arguments:` map, which is where an id, a name, a count or a coordinate

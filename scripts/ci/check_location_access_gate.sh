@@ -59,9 +59,12 @@
 #      answered. Observed in CI: a publish tick and a one-shot read raced with
 #      the permission revoked, and the loser hung for the rest of the process.
 #  10. The DISPLAY-ONLY read of the operating system's cached position
-#      (`lastKnownPositionForDisplay`, Android) is gated and cannot be
-#      published. The map draws it as a provisional own marker until the first
-#      fresh fix; it has no age limit, so it must never become that fix.
+#      (`lastKnownPositionForDisplay`, Android) is gated and its answer cannot
+#      be published. The map draws it as a provisional own marker until the
+#      first fresh fix; it has no age limit, so it must never become that fix.
+#      This is about that read's answer only: `getCurrentLocation`'s older
+#      fallback onto the same cache when its one-shot fails is not checked
+#      here and is unchanged by the display read.
 #      a. In the service it reads the permission (`checkPermission(`) BEFORE
 #         the cache, refuses without an affirmative grant, and never prompts:
 #         a drawing aid must not be what raises the OS permission sheet.
@@ -537,7 +540,7 @@ check_seed_service() {
   forbid_in "${SEED_READ}" "${body}" '_noteAccessLost\(|_platformStillPermitsLocation\(' \
     'An empty cache is normal after a reboot. Reading it as an access loss drops the warm stream fix the next publish is served from, and surfaces a "location is off" banner on a phone whose location is on.'
   forbid_in "${SEED_READ}" "${body}" '_lastStreamPosition|_outer|_answerNextFixWaiter\(' \
-    'The cached position has no age limit. Written to the stream cache or the stream it becomes a publish input: a circle would be told a position that may predate a reboot.'
+    'What this read returns has no age limit. Written to the stream cache or the stream it becomes a publish input: a circle would be told a position that may predate a reboot.'
   forbid_in "${SEED_READ}" "${body}" 'getCurrentLocation' \
     'The display read and the publish read must stay separate paths.'
 
