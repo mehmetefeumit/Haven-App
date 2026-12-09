@@ -343,7 +343,7 @@ pub(crate) trait NegSink: Sync {
     async fn take_in(&self, route: &NegRoute, events: Vec<(IngestClass, Event)>) -> bool;
 
     /// Whether the wake this sink serves still stands: read before the pass
-    /// dials, and before it fetches. The live plane's ends with its lifecycle.
+    /// dials, and before each fetch. The live plane's ends with its lifecycle.
     fn stands(&self) -> bool {
         true
     }
@@ -490,7 +490,7 @@ pub(crate) async fn reconcile_route(
         return coverage;
     }
     let _unread = UnreadHold::take(session, &route.group_id);
-    let fetched = fetch_asks(relays, route, asks, ends).await;
+    let fetched = fetch_asks(relays, route, asks, ends, sink).await;
     let now_secs = u64::try_from(chrono::Utc::now().timestamp()).unwrap_or(0);
     let (mut events, all_drained) = session.neg_memo().judge(route, fetched, now_secs);
     whole &= all_drained;
@@ -545,19 +545,21 @@ type Fetched<'a> = Vec<(&'a String, Vec<Event>, Option<Vec<EventId>>)>;
 /// it left out is asked for again, of that relay alone, until a finished
 /// answer brings none of it. An answer holds only ids it was asked for
 /// ([`super::catchup::fetch_ids`]), so each ask is a strict subset of the last
-/// and the asks end.
+/// and the asks end. Each ask, a re-ask included, is made only while `sink`'s
+/// wake stands: a pause that lands between two sends no more.
 async fn fetch_asks<'a>(
     relays: &RelayManager,
     route: &NegRoute,
     asks: Asks<'a>,
     ends: Instant,
+    sink: &dyn NegSink,
 ) -> Fetched<'a> {
     let routing_hex = hex::encode(route.routing_id);
     let asking = asks.into_iter().map(|(relay, mut asked)| {
         let routing_hex = routing_hex.as_str();
         async move {
             let mut served = Vec::new();
-            while Instant::now() < ends {
+            while Instant::now() < ends && sink.stands() {
                 let Some(outcome) = tokio::time::timeout_at(
                     ends,
                     super::catchup::fetch_ids(

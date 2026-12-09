@@ -80,6 +80,18 @@ impl SeededRelay {
         Self::with(RelayBuilder::default().query_policy(HeldQueries { open })).await
     }
 
+    /// A relay that sends at most `cap` events for any REQ, whether it names
+    /// a `limit` or not, newest first, and then ends the answer with `EOSE`:
+    /// strfry's `maxFilterLimit`.
+    async fn capped(cap: usize) -> Self {
+        Self::with(
+            RelayBuilder::default()
+                .max_filter_limit(cap)
+                .default_filter_limit(cap),
+        )
+        .await
+    }
+
     async fn with(builder: RelayBuilder) -> Self {
         let _ = allow_ws_loopback_for_test();
         let db = MemoryDatabase::with_opts(MemoryDatabaseOptions {
@@ -1339,6 +1351,30 @@ fn by_id_answers(wire: &NegWire) -> Vec<(HashSet<String>, String, HashSet<String
         .collect()
 }
 
+/// One commit of Alice's, held by `relay` alone under `cap + 1` newer junk
+/// events in each of more seconds than one sweep's pages descend at that cap
+/// (two pages a second: the page, then the step below a repeat), so the pager
+/// does not reach it and NIP-77 alone can. Returns the commit and the pile,
+/// once the wall clock is past both.
+async fn bury_past_a_cap(
+    pair: &Pair,
+    circle: &Joined,
+    relay: &SeededRelay,
+    urls: &[String],
+    cap: usize,
+) -> (Event, Vec<Event>) {
+    let commit = pair.commit(circle, urls).await;
+    let seconds = u64::try_from(CATCHUP_MAX_PAGES_PER_CIRCLE).unwrap() / 2 + 2;
+    let top = commit.created_at.as_secs() + seconds;
+    let pile: Vec<Event> = (commit.created_at.as_secs() + 1..=top)
+        .flat_map(|secs| junk(&circle.hex(), cap + 1, secs))
+        .collect();
+    relay.seed(&pile).await;
+    relay.seed(std::slice::from_ref(&commit)).await;
+    wait_until_after(top).await;
+    (commit, pile)
+}
+
 /// A relay that cuts every answer at fewer events than Haven asks for by id
 /// sends the newest it holds and ends the answer: what it left out is asked
 /// for again, by itself, of that relay alone, until an answer serves none of
@@ -1347,15 +1383,11 @@ fn by_id_answers(wire: &NegWire) -> Vec<(HashSet<String>, String, HashSet<String
 /// claimed only then. Each ask is the last one less what it brought back,
 /// names the circle and only ids that relay reported; the routing's other
 /// relay, which reports nothing, is asked for none of them.
-///
-/// The pile spans more seconds above the commit than one sweep's pages can
-/// descend at the cap (two pages a second: the page, then the step below a
-/// repeat), so the pager does not reach the commit and NIP-77 alone can.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[allow(clippy::too_many_lines)]
 async fn a_by_id_answer_cut_at_the_relays_cap_is_asked_again_until_it_serves_nothing() {
     const CAP: usize = 10;
-    let capped = SeededRelay::with(RelayBuilder::default().max_filter_limit(CAP)).await;
+    let capped = SeededRelay::capped(CAP).await;
     let other = SeededRelay::run().await;
     let capped_wire = NegWire::in_front_of(&capped.url, NegPolicy::Forward).await;
     let other_wire = NegWire::in_front_of(&other.url, NegPolicy::Forward).await;
@@ -1373,15 +1405,8 @@ async fn a_by_id_answer_cut_at_the_relays_cap_is_asked_again_until_it_serves_not
         .sign_with_keys(&Keys::generate())
         .unwrap();
     capped.seed(std::slice::from_ref(&expired)).await;
-    let commit = pair.commit(&circle, &urls).await;
-    let seconds = u64::try_from(CATCHUP_MAX_PAGES_PER_CIRCLE).unwrap() / 2 + 2;
-    let top = commit.created_at.as_secs() + seconds;
-    let pile: Vec<Event> = (commit.created_at.as_secs() + 1..=top)
-        .flat_map(|secs| junk(&circle.hex(), CAP + 1, secs))
-        .collect();
-    capped.seed(&pile).await;
-    capped.seed(std::slice::from_ref(&commit)).await;
-    wait_until_after(top.max(expiry_secs)).await;
+    let (commit, pile) = bury_past_a_cap(&pair, &circle, &capped, &urls, CAP).await;
+    wait_until_after(expiry_secs).await;
     let before = pair.bob_epoch(&circle).await;
     let mut at = start_clock(&pair.bob);
     let pool = RelayManager::new();
@@ -1446,6 +1471,113 @@ async fn a_by_id_answer_cut_at_the_relays_cap_is_asked_again_until_it_serves_not
         asks_before,
         "an id taken in or shown final was asked for again"
     );
+}
+
+/// The same cap, where the relay finishes its first by-id answer and never
+/// finishes the re-ask: what the re-ask named is judged final for nothing, so
+/// the window stays held and the cursor with it, and the next pass asks for
+/// the commit again and takes it in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_re_ask_left_unfinished_after_a_partial_answer_judges_nothing_final() {
+    const CAP: usize = 10;
+    let capped = SeededRelay::capped(CAP).await;
+    let wire = NegWire::in_front_of(&capped.url, NegPolicy::Forward).await;
+    let _never = wire.hold_by_id_answer_end(2);
+    let urls = vec![wire.url.clone()];
+    let pair = pair().await;
+    let circle = pair.circle(&urls).await;
+    let (commit, _) = bury_past_a_cap(&pair, &circle, &capped, &urls, CAP).await;
+    let stream = group_cursor_stream(&circle.hex());
+    let cursor = pair.bob.read_sync_cursor(&stream).expect("read");
+    let before = pair.bob_epoch(&circle).await;
+    let mut at = start_clock(&pair.bob);
+    let pool = RelayManager::new();
+
+    let first = run_catchup_all_circles(&pair.bob, &pool, 60).await;
+
+    let commit_hex = commit.id.to_hex();
+    let answers = by_id_answers(&wire);
+    assert!(
+        answers.len() == 2
+            && !answers[0].2.is_empty()
+            && !answers[0].2.contains(&commit_hex)
+            && answers[1].0.contains(&commit_hex),
+        "premise: the first answer served some ids, and the commit was re-asked"
+    );
+    assert_eq!(
+        first.windows_truncated, 1,
+        "a re-ask that never finished judged what it named final and claimed the window"
+    );
+    assert_eq!(
+        pair.bob.read_sync_cursor(&stream).expect("read"),
+        cursor,
+        "the cursor passed a commit no finished answer showed final"
+    );
+    assert_eq!(pair.bob_epoch(&circle).await, before, "premise");
+
+    step_pass_clock(&pair.bob, &mut at);
+    let _ = run_catchup_all_circles(&pair.bob, &pool, 60).await;
+    assert!(
+        by_id_answers(&wire)[2..]
+            .iter()
+            .any(|(asked, _, _)| asked.contains(&commit_hex)),
+        "the next pass did not ask for the commit again"
+    );
+    assert_eq!(
+        pair.bob_epoch(&circle).await,
+        before + 1,
+        "the next pass did not take the commit in"
+    );
+}
+
+/// A burst whose pause lands between a capped relay's first by-id answer and
+/// the re-ask it leaves due ends the pass there: no re-ask reaches the relay
+/// after the pause (the fence a pass reads before each fetch).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pause_between_a_partial_answer_and_its_re_ask_sends_no_re_ask() {
+    const CAP: usize = 10;
+    let capped = SeededRelay::capped(CAP).await;
+    let wire = NegWire::in_front_of(&capped.url, NegPolicy::Forward).await;
+    let urls = vec![wire.url.clone()];
+    let pair = pair().await;
+    let circle = pair.circle(&urls).await;
+    let core = paused_engine(&pair, &circle, &urls).await;
+    let _ = bury_past_a_cap(&pair, &circle, &capped, &urls, CAP).await;
+    let release = wire.hold_by_id_answer_end(1);
+
+    core.open_background_burst().await.expect("burst opens");
+    // The burst's pass runs inside its backlog wait, and waits there on the
+    // held answer while the pause lands; only then is the answer let through.
+    let pausing_mid_pass = async {
+        assert!(
+            poll_until(|| by_id_answers(&wire).len() == 1).await,
+            "premise: the burst's pass asked by id"
+        );
+        let during = core.lifecycle();
+        let releasing = async {
+            assert!(
+                poll_until(|| core.lifecycle() != during).await,
+                "premise: the pause ended the burst"
+            );
+            release.send_replace(true);
+        };
+        tokio::join!(core.pause_subscriptions(), releasing).0
+    };
+    let (_, paused) = tokio::join!(core.wait_backlog_settled(), pausing_mid_pass);
+    paused.expect("pause");
+
+    let answers = by_id_answers(&wire);
+    let (asked, _, served) = &answers[0];
+    assert!(
+        !served.is_empty() && served.len() < asked.len(),
+        "premise: the first answer served some of its ids and not all, so a re-ask was due"
+    );
+    assert_eq!(
+        answers.len(),
+        1,
+        "a re-ask reached the relay after the pause"
+    );
+    let _ = core.stop().await;
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
