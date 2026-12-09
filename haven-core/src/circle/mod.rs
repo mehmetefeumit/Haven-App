@@ -47,6 +47,7 @@ mod storage_profile_sync;
 mod storage_refused;
 mod storage_relay_floor;
 pub(crate) mod storage_relay_prefs;
+mod storage_selection;
 pub mod types;
 
 pub use contamination::ContaminationSource;
@@ -77,6 +78,7 @@ pub use storage_member_directory::{
 pub use storage_profile::{CachedProfileView, PROFILE_MISS_BACKOFF_SECS};
 pub use storage_profile_sync::{ProfileDebt, ProfilePendingState, ProfileSyncCommit};
 pub use storage_relay_prefs::{PublishedEventRecord, UserRelayRow};
+pub use storage_selection::CircleSelection;
 pub use types::{
     default_inbox_relays, default_relays, sanitize_circle_name, set_default_relays_for_test,
     Circle, CircleConfig, CircleEngineState, CircleMember, CircleMembership, CircleType,

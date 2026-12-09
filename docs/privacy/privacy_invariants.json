@@ -8353,6 +8353,52 @@
       "note": "Status stays 'enforced' under owner decision D8 (2026-08-28), which accepts the iOS backup posture unchanged. What this invariant checks is that the rows have NO SECOND HOME — no preferences entry, no secure-storage item, no sidecar file, no second Connection — and an iOS backup is not a second home Haven writes: it is the OS copying the one home wholesale, still inside SQLCipher, still keyed by a ThisDeviceOnly Keychain item. The rows are never outside the encrypted container, which is the claim as titled, so a downgrade would report Haven's storage discipline as partly enforced when it is not partly anything, and would spend the ratchet's signal on the event this row exists to catch: the day a real second home appears. What the backup DOES falsify is the corollary — 'deleting the file set destroys it' read as absolute — and that corollary is now scoped in the statement and registered as deviation IOS-BACKUP, whose forbidden_claim binds the copy. Status 'accepted_deviation' was not available: rule 9 requires a disclosure, and the member-directory disclosure (decision D6) has had no surface since the Settings → Privacy page was removed on 2026-08-29; a zero-disclosure accepted deviation is permitted since that date, so filing one is a deliberate act, not done here."
     },
     {
+      "id": "INV-D-CIRCLE-SELECTION-ENDS-WITH-ITS-CIRCLE",
+      "title": "The stored circle selection lives only in the encrypted circles-v2.db and never outlives its circle",
+      "statement": "The circle the user last selected (owner decision D1) is kept by Rust as at most one row of the SQLCipher-encrypted circles-v2.db and nowhere else: no row is never chosen, a row with no id is the choice of no circle, and otherwise the row holds the circle's MLS group id, which never leaves the device. A write naming no circle row stores nothing and is answered by a typed outcome. A trigger on the circle table deletes the row with its circle's row, whichever statement deletes that row, so the stored selection never names a circle that is gone, and the logout wipe deletes it with the file set. The id appears in no Debug rendering and no FFI error string. This becomes false if a deletion of a circle row can leave the selection naming it, if Rust gives the selection a second home, or if the bridge's selection types gain a derived Debug. What this row does not hold is the Dart side: that the app keeps the selection in no SharedPreferences entry is for the Dart tests of the code that reads it.",
+      "status": "enforced",
+      "assertion_arb_keys": [],
+      "disclosure_arb_keys": [],
+      "non_arb_claims": [],
+      "doc_anchors": [
+        "haven-core/SECURITY.md#database-encryption"
+      ],
+      "symbols": [
+        {
+          "file": "haven-core/src/circle/storage_selection.rs",
+          "symbol": "set_circle_selection"
+        },
+        {
+          "file": "haven/rust_builder/src/api.rs",
+          "symbol": "CircleSelectionFfi"
+        }
+      ],
+      "tests": [
+        {
+          "file": "haven-core/src/circle/storage_selection.rs",
+          "name": "a_deletion_no_writer_of_this_crate_makes_still_ends_the_selection"
+        },
+        {
+          "file": "haven-core/src/circle/storage_selection.rs",
+          "name": "an_id_that_names_no_circle_is_refused_and_nothing_is_stored"
+        },
+        {
+          "file": "haven-core/src/circle/storage_selection.rs",
+          "name": "circle_selection_debug_redacts_the_group_id"
+        },
+        {
+          "file": "haven/rust_builder/src/api.rs",
+          "name": "the_stored_circle_selection_is_typed_and_ends_with_its_circle"
+        },
+        {
+          "file": "haven/rust_builder/src/api.rs",
+          "name": "the_stored_circle_selection_debug_redacts_the_group_id"
+        }
+      ],
+      "guards": [],
+      "note": "Added with the selection itself (docs/LAUNCH_RESPONSIVENESS_PROPOSAL.md D1). The iOS backup posture of the circles-v2.db file set is INV-D-DIRECTORY-NEVER-LEAVES-SQLCIPHER's (accepted deviation IOS-BACKUP) and applies to this row's home unchanged."
+    },
+    {
       "id": "INV-D-SCREENSHOTS-BLOCKED-ON-ANDROID",
       "title": "FLAG_SECURE covers every Activity in the Android process",
       "statement": "HavenApplication.onCreate registers an activity-lifecycle callback that SETS FLAG_SECURE in onActivityCreated, no Activity sets it per-Activity, and the manifest still names HavenApplication — so the block covers the photo-crop Activity and any future plugin Activity, not just MainActivity. This becomes false if any one of those four links is removed.",

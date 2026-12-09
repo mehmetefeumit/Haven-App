@@ -959,6 +959,23 @@ impl CircleStorage {
                 is_muted INTEGER NOT NULL DEFAULT 0
             );
 
+            -- The circle the user last selected (`storage_selection`). At most
+            -- one row: none is 'never chosen', a NULL id is the choice of no
+            -- circle. A trigger, not a step of `delete_left_circle` and not a
+            -- foreign key: it ends the selection with its circle's row
+            -- whichever statement deletes that row, and whether or not this
+            -- connection enforces foreign keys (a compile-time default of the
+            -- bundled SQLite, set nowhere in this crate).
+            CREATE TABLE IF NOT EXISTS circle_selection (
+                id           INTEGER PRIMARY KEY CHECK (id = 1),
+                mls_group_id BLOB
+            );
+            CREATE TRIGGER IF NOT EXISTS circle_selection_ends_with_its_circle
+                AFTER DELETE ON circles
+            BEGIN
+                DELETE FROM circle_selection WHERE mls_group_id = OLD.mls_group_id;
+            END;
+
             -- Persistent last-known location cache (per circle, per sender).
             -- Survives app restarts and relay TTL so members can see each
             -- other's last known position while offline. Rows are deleted

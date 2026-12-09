@@ -3311,6 +3311,27 @@ The stores that builds before the MDK v0.10.4 migration wrote — `session.sqlit
 `circles.db.key`, `tiles.db.key` and `mdk.db.key.default` — are deleted with
 their keys by the storage reset below and never opened again.
 
+**The stored circle selection (owner decision D1).** `circles-v2.db` also holds
+the circle the user last selected, so a launch can restore it: at most one row
+(`circle_selection`), in three states — no row (never chosen), a row with no id
+(the user chose to have no circle selected) or a circle's MLS group id, which
+never leaves the device (Rule 4). Rust stores it nowhere else, and it crosses
+the bridge only through the typed pair `CircleManagerFfi::circle_selection` /
+`set_circle_selection`; a write that names no circle row stores nothing and is
+answered `CircleSelectionOutcomeFfi::UnknownCircle`. A trigger on `circles`
+(`circle_selection_ends_with_its_circle`) deletes the row with its circle's,
+whichever statement deletes that row — today the one in
+`CircleStorage::delete_left_circle`, reached from a leave's finalizer
+(`complete_leave`: a leave, a removal's or a disband's clean-up, a refused
+unconsented join) and from a create that abandons the group it founded — so
+the selection never names a circle that is gone; the logout wipe deletes it
+with the file. A trigger and not a foreign key: foreign keys are enforced on
+this connection only by the bundled SQLite's compile-time default. The id is
+in no `Debug` rendering, log line or FFI error string
+(`circle::storage_selection::tests`,
+`the_stored_circle_selection_is_typed_and_ends_with_its_circle`,
+`the_stored_circle_selection_debug_redacts_the_group_id`).
+
 All keys are 32 bytes of `OsRng` output. `circles-v2.db` and `tiles-v2.db` apply
 the key raw (`PRAGMA key = "x'<64-hex>'"`, KDF bypassed). The MLS
 `session-v2.sqlite` key is provisioned differently (security F5): the keyring stores the raw 32

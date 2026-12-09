@@ -29,7 +29,7 @@ mod upgrade_world;
 
 use std::path::{Path, PathBuf};
 
-use haven_core::circle::{CircleEngineState, RelayType, CIRCLES_DB_FILENAME};
+use haven_core::circle::{CircleEngineState, CircleSelection, RelayType, CIRCLES_DB_FILENAME};
 use haven_core::nostr::mls::storage::session_db_path;
 use haven_core::nostr::mls::types::GroupId;
 use nostr::{Event, Keys};
@@ -129,6 +129,18 @@ async fn carries_on_after_the_update(fixture: &Path) {
         circle.engine_state,
         CircleEngineState::Live,
         "the engine does not hold the circle live"
+    );
+    assert!(
+        member.circle_selection().expect("the selection is read") == CircleSelection::NeverChosen,
+        "a store written before a selection was kept does not read as never chosen"
+    );
+    member
+        .set_circle_selection(Some(&group))
+        .expect("the release's circle can be selected");
+    assert!(
+        member.circle_selection().expect("the selection is read")
+            == CircleSelection::Circle(group.clone()),
+        "the selection was not kept"
     );
     let mut listed: Vec<String> = circle.members.iter().map(|m| m.pubkey.clone()).collect();
     listed.sort();

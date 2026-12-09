@@ -2600,6 +2600,67 @@ pub struct CircleHealthFfi {
     pub last_peer_event_at_ms: Option<i64>,
 }
 
+/// Which of its three states the stored circle selection is in
+/// ([`CircleSelectionFfi`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CircleSelectionStateFfi {
+    /// Nothing was ever chosen, or the circle that was chosen is gone.
+    NeverChosen,
+    /// The user chose to have no circle selected.
+    NoCircle,
+    /// A circle: [`CircleSelectionFfi::mls_group_id`] names it.
+    Circle,
+}
+
+/// The circle the user last selected, as the encrypted circle store holds it
+/// (owner decision D1). Mirrors `haven_core::circle::CircleSelection`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct CircleSelectionFfi {
+    pub state: CircleSelectionStateFfi,
+    /// The selected circle's MLS group id: `Some` exactly when `state` is
+    /// [`CircleSelectionStateFfi::Circle`].
+    pub mls_group_id: Option<Vec<u8>>,
+}
+
+/// The state alone: the id names a circle (Security Rule 15).
+impl std::fmt::Debug for CircleSelectionFfi {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CircleSelectionFfi")
+            .field("state", &self.state)
+            .finish_non_exhaustive()
+    }
+}
+
+impl From<haven_core::circle::CircleSelection> for CircleSelectionFfi {
+    fn from(selection: haven_core::circle::CircleSelection) -> Self {
+        use haven_core::circle::CircleSelection;
+        match selection {
+            CircleSelection::NeverChosen => Self {
+                state: CircleSelectionStateFfi::NeverChosen,
+                mls_group_id: None,
+            },
+            CircleSelection::NoCircle => Self {
+                state: CircleSelectionStateFfi::NoCircle,
+                mls_group_id: None,
+            },
+            CircleSelection::Circle(id) => Self {
+                state: CircleSelectionStateFfi::Circle,
+                mls_group_id: Some(id.as_slice().to_vec()),
+            },
+        }
+    }
+}
+
+/// What [`CircleManagerFfi::set_circle_selection`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CircleSelectionOutcomeFfi {
+    /// The selection is stored.
+    Stored,
+    /// The id names no circle on this device: nothing was stored, and the
+    /// selection is as it was.
+    UnknownCircle,
+}
+
 /// A persisted last-known location for a circle member (FFI-friendly).
 ///
 /// Mirrors `haven_core::circle::LastKnownLocation`. Returned from
@@ -4199,6 +4260,48 @@ impl CircleManagerFfi {
             inner
                 .remove_last_known_circle(&ngid)
                 .map_err(|e| e.to_string())
+        })
+        .await
+    }
+
+    /// Reads the circle the user last selected (owner decision D1), which
+    /// lives only in the encrypted circle store.
+    ///
+    /// # Errors
+    ///
+    /// Returns a fixed error string if the store cannot be read.
+    pub async fn circle_selection(&self) -> Result<CircleSelectionFfi, String> {
+        let inner = self.inner.clone();
+        run_blocking(move || {
+            inner
+                .circle_selection()
+                .map(CircleSelectionFfi::from)
+                .map_err(|e| e.to_string())
+        })
+        .await
+    }
+
+    /// Stores the user's selection: the circle `mls_group_id` names, or, with
+    /// `None`, the choice of no circle. A selected circle's deletion returns
+    /// the selection to never chosen; nothing here can.
+    ///
+    /// # Errors
+    ///
+    /// Returns a fixed error string if the store cannot be written. An id
+    /// that names no circle is not an error: it is
+    /// [`CircleSelectionOutcomeFfi::UnknownCircle`].
+    pub async fn set_circle_selection(
+        &self,
+        mls_group_id: Option<Vec<u8>>,
+    ) -> Result<CircleSelectionOutcomeFfi, String> {
+        let inner = self.inner.clone();
+        run_blocking(move || {
+            let circle = mls_group_id.as_deref().map(GroupId::from_slice);
+            match inner.set_circle_selection(circle.as_ref()) {
+                Ok(()) => Ok(CircleSelectionOutcomeFfi::Stored),
+                Err(CoreCircleError::NotFound(_)) => Ok(CircleSelectionOutcomeFfi::UnknownCircle),
+                Err(e) => Err(e.to_string()),
+            }
         })
         .await
     }
@@ -15281,6 +15384,91 @@ mod maintenance_real_ffi_tests {
         assert_eq!(err, "could not resolve the session database");
     }
 
+    /// The stored circle selection across the bridge: three states told
+    /// apart by an enum, an unknown id answered by a typed outcome with
+    /// nothing stored, and the selection ended by its circle's leave.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_stored_circle_selection_is_typed_and_ends_with_its_circle() {
+        use super::{CircleSelectionOutcomeFfi as Outcome, CircleSelectionStateFfi as State};
+
+        let _keyring_guard = super::SHARED_KEYRING_TEST_LOCK.lock().await;
+        install_test_seams();
+        let keys = Keys::generate();
+        let dir = DataDir::new("circle_selection");
+        let manager = CircleManagerFfi::new(dir.as_str(), secret_bytes(&keys)).expect("open");
+        let circle = manager
+            .inner
+            .create_circle(
+                &keys,
+                vec![],
+                &haven_core::circle::CircleConfig::new("Selected")
+                    .with_relays(vec!["wss://group.example.com".to_string()]),
+            )
+            .await
+            .expect("a circle of one")
+            .circle
+            .mls_group_id
+            .as_slice()
+            .to_vec();
+        let read = || async { manager.circle_selection().await.expect("read") };
+
+        let never = read().await;
+        assert_eq!(
+            (never.state, never.mls_group_id),
+            (State::NeverChosen, None)
+        );
+
+        let unknown = manager.set_circle_selection(Some(vec![9; 32])).await;
+        assert_eq!(unknown, Ok(Outcome::UnknownCircle));
+        assert_eq!(read().await.state, State::NeverChosen, "nothing was stored");
+
+        let stored = manager.set_circle_selection(Some(circle.clone())).await;
+        assert_eq!(stored, Ok(Outcome::Stored));
+        let selected = read().await;
+        assert_eq!(
+            (selected.state, selected.mls_group_id),
+            (State::Circle, Some(circle.clone()))
+        );
+
+        assert_eq!(
+            manager.set_circle_selection(None).await,
+            Ok(Outcome::Stored)
+        );
+        let none = read().await;
+        assert_eq!((none.state, none.mls_group_id), (State::NoCircle, None));
+
+        assert_eq!(
+            manager.set_circle_selection(Some(circle.clone())).await,
+            Ok(Outcome::Stored)
+        );
+        manager
+            .complete_leave(circle)
+            .await
+            .expect("the leave ends");
+        let after = read().await;
+        assert_eq!(
+            (after.state, after.mls_group_id),
+            (State::NeverChosen, None),
+            "a selection never names a circle that is gone"
+        );
+
+        // The logout wipe deletes the store, and the choice of no circle
+        // with it: the next identity has never chosen.
+        assert_eq!(
+            manager.set_circle_selection(None).await,
+            Ok(Outcome::Stored)
+        );
+        drop(manager);
+        super::wipe_all_mls_state(dir.as_str()).await.expect("wipe");
+        let next = CircleManagerFfi::new(dir.as_str(), secret_bytes(&Keys::generate()))
+            .expect("the next identity opens");
+        let fresh = next.circle_selection().await.expect("read");
+        assert_eq!(
+            (fresh.state, fresh.mls_group_id),
+            (State::NeverChosen, None)
+        );
+    }
+
     /// No session installed yields `NoSession`, and a second call is still
     /// `NoSession` rather than an error.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -25717,6 +25905,21 @@ mod log_anonymity_tests {
             clock_rejected: Some(super::DeviceClockComplaintFfi::Unspecified),
             already_so: Some(true),
         }
+    }
+
+    #[test]
+    fn the_stored_circle_selection_debug_redacts_the_group_id() {
+        let selection = super::CircleSelectionFfi {
+            state: super::CircleSelectionStateFfi::Circle,
+            mls_group_id: Some(hex::decode(HEX_ID).expect("hex")),
+        };
+        assert_debug_redacted!(selection, "CircleSelectionFfi", NEEDLES);
+        // The id is bytes, which a derived `Debug` prints in decimal: no hex
+        // needle would see them.
+        assert_eq!(
+            format!("{selection:?}"),
+            "CircleSelectionFfi { state: Circle, .. }"
+        );
     }
 
     #[test]

@@ -5652,6 +5652,27 @@ impl CircleManager {
         }
     }
 
+    /// The circle the user last selected, as the store holds it
+    /// ([`CircleStorage::circle_selection`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database operation fails.
+    pub fn circle_selection(&self) -> Result<super::CircleSelection> {
+        self.storage.circle_selection()
+    }
+
+    /// Stores the user's selection: `Some` circle, or `None` for the choice
+    /// of no circle ([`CircleStorage::set_circle_selection`]).
+    ///
+    /// # Errors
+    ///
+    /// [`CircleError::NotFound`] when the id names no circle row, with
+    /// nothing stored; otherwise an error if the database operation fails.
+    pub fn set_circle_selection(&self, circle: Option<&GroupId>) -> Result<()> {
+        self.storage.set_circle_selection(circle)
+    }
+
     /// Reads a circle's epoch-rotation stamps.
     ///
     /// Test-only. A harness that steps a policy clock must compute what a
