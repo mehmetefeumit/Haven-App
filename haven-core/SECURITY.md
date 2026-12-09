@@ -3361,6 +3361,14 @@ both being the departing identity's. Until the user answers the one-time notice
 (`acknowledge_storage_reset`), no plane publishes a relay list (kind 10002/10050)
 or a KeyPackage, so the defaults the reset restored are never published before
 the user is told. The reset logs one boolean, never a path, a count or a key id.
+Its deletions run once per process and data directory: after a pass in which no
+removal failed, a later opener's pass skips them while no pre-migration file is
+on disk (a file found is deleted, with its notice, like the first), and still
+writes the markers and reports the notice as they stand at that call. The record
+of that pass is in memory only, keyed by the resolved directory; a directory
+that cannot be resolved, a pass with a failed removal and a pass that could not
+write its marker leave none, so the next opener runs the deletions in full, and
+so does every new process.
 
 Existing unencrypted `circles-v2.db` files are automatically migrated to encrypted
 storage on first access via SQLCipher's `sqlcipher_export()` function.

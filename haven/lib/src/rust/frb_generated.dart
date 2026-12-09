@@ -920,7 +920,7 @@ abstract class RustLibApi extends BaseApi {
     required String senderPubkey,
   });
 
-  bool crateApiResetPreV2Storage({required String dataDir});
+  Future<bool> crateApiResetPreV2Storage({required String dataDir});
 
   void crateApiRotateLogAliasSalt();
 
@@ -7713,17 +7713,18 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       );
 
   @override
-  bool crateApiResetPreV2Storage({required String dataDir}) {
-    return handler.executeSync(
-      SyncTask(
-        callFfi: () {
+  Future<bool> crateApiResetPreV2Storage({required String dataDir}) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_String(dataDir, serializer);
-          return pdeCallFfi(
+          pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
             funcId: 178,
-          )!;
+            port: port_,
+          );
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_bool,
