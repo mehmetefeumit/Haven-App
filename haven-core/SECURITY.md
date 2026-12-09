@@ -3350,7 +3350,9 @@ connection of its own that is closed before it returns. It cannot write: the
 file is opened only if it exists, with `SQLITE_OPEN_READ_ONLY` and without
 `CREATE`; the key is read from the keyring and never minted
 (`read_existing_circle_db_key`, which also leaves out the iOS access-policy
-migration, because that writes keyring entries); none of the opener's schema
+migration, because that writes keyring entries; on Android the keyring
+store's own read creates its Keystore wrapping key when that is missing, as
+the opener's read does, and no entry with it); none of the opener's schema
 steps run, nor its re-encryption of a plaintext file; no `LiveSessionGuard` is
 taken, no MLS database is opened and no identity secret is passed in. So it
 cannot re-create a store or a key a logout wipe removed. It answers only for a

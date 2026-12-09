@@ -1050,7 +1050,9 @@ fn get_or_create_circle_db_key() -> Result<zeroize::Zeroizing<String>, String> {
 ///
 /// For the read-only [`circle_names_preview`]: unlike
 /// [`get_or_create_circle_db_key`] it mints no key and runs no access-policy
-/// migration, so it writes nothing to the keyring. Every failure is `None`.
+/// migration, so it writes no keyring entry. On Android the keyring store's
+/// read makes its Keystore wrapping key when that is missing, as the opener's
+/// read does. Every failure is `None`.
 fn read_existing_circle_db_key() -> Option<zeroize::Zeroizing<String>> {
     let entry = keyring_core::Entry::new(CIRCLES_DB_SERVICE, CIRCLES_DB_KEY_ID).ok()?;
     let secret = zeroize::Zeroizing::new(entry.get_secret().ok()?);

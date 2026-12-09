@@ -443,6 +443,57 @@ fn a_store_held_exclusively_is_unknown_until_the_writer_lets_go() {
     assert_eq!(preview(dir.path()), known(&["Joined"], None));
 }
 
+/// A process killed while its write was reaching the store leaves it half
+/// written beside the rollback journal that undoes it. Rolling back is a
+/// write, so it is the opener's: the preview reads such a store as unknown
+/// and leaves both files as they are.
+#[test]
+fn a_store_a_writer_died_on_is_unknown_and_its_journal_is_left_for_the_opener() {
+    let dir = reset_dir();
+    let live = store(dir.path());
+    save(&live, 1, "Joined", 1_000, MembershipStatus::Accepted);
+    drop(live);
+    // A page cache too small for the write, so pages reach the store file,
+    // behind a synced journal, before the transaction ends.
+    let writer = raw_connection(dir.path(), Some(KEY));
+    writer
+        .execute_batch(
+            "PRAGMA cache_size = 1;
+             BEGIN IMMEDIATE;
+             UPDATE circles SET display_name = 'Renamed';
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 400)
+             INSERT INTO user_settings (key, value) SELECT 'k' || i, hex(zeroblob(2000)) FROM n;",
+        )
+        .unwrap();
+
+    // The files as the dead writer's process left them: no lock comes with a
+    // copy, so the journal beside the store is one nobody is still writing.
+    let died = reset_dir();
+    for (name, bytes) in on_disk(dir.path()) {
+        std::fs::write(died.path().join(name), bytes).unwrap();
+    }
+    let before = on_disk(died.path());
+    let journal = before
+        .iter()
+        .find(|(name, _)| name.ends_with("-journal"))
+        .expect("the writer's journal was not on disk to copy");
+    assert_ne!(
+        journal.1.first(),
+        Some(&0),
+        "the journal was never synced, so the store was never written behind it"
+    );
+
+    assert_eq!(preview(died.path()), CircleNamesPreview::Unknown);
+    assert_eq!(on_disk(died.path()), before);
+
+    drop(store(died.path()));
+    assert_eq!(
+        preview(died.path()),
+        known(&["Joined"], None),
+        "the opener rolls the dead write back, and the store reads again"
+    );
+}
+
 /// The preview's connection is gone when it returns: this process holds no
 /// descriptor on the store file afterwards.
 #[cfg(target_os = "linux")]
