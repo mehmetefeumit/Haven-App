@@ -493,6 +493,7 @@ class NostrCircleService implements CircleService {
       _initialized = true;
       _initCompleter = null;
       markStartup(StartupStage.sessionOpened);
+      markSessionOpenTimings(manager.sessionOpenTimings);
       completer.complete();
       _nextOpen?.complete();
       _nextOpen = null;

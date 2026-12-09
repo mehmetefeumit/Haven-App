@@ -6864,6 +6864,60 @@
       "note": "Added with the read itself (docs/LAUNCH_RESPONSIVENESS_PROPOSAL.md W0). MDK's own tracing event at the open carries the raw figures and has no subscriber: scripts/ci/check_no_tracing_sink.sh."
     },
     {
+      "id": "INV-K-SESSION-OPEN-TIMINGS-REACH-ONLY-THE-TRACE-TIMELINE",
+      "title": "Dart puts the session open's buckets on the developer timeline as fixed labels and nowhere else",
+      "statement": "The Dart side of the session open timings (the Rust side is INV-K-SESSION-OPEN-TIMINGS-ARE-BUCKETS-ONLY). When the app's circle manager opens for the first time in the UI isolate, the bucket each of the four stages fell in is marked on the dart:developer timeline, which records nothing unless a trace is being taken. Each mark is one of 28 string literals, one per stage and bucket, with no arguments; no label is put together at run time. The buckets are read at one site, the open itself, handed only to the start-up timeline helper, and that helper calls nothing but the timeline: they reach no log, no file, no provider and no network call. A later open in the same isolate is not read, and a read that fails marks nothing and does not fail the open. This becomes false if a label is built from data or carries an argument, if a second reader of the buckets appears, if the helper logs or stores what it is given, or if the labels stop being the enumerated set.",
+      "status": "enforced",
+      "assertion_arb_keys": [],
+      "disclosure_arb_keys": [],
+      "non_arb_claims": [],
+      "doc_anchors": [
+        "haven-core/SECURITY.md#database-encryption"
+      ],
+      "symbols": [
+        {
+          "file": "haven/lib/src/utils/startup_timeline.dart",
+          "symbol": "markSessionOpenTimings"
+        },
+        {
+          "file": "haven/lib/src/services/nostr_circle_service.dart",
+          "symbol": "markSessionOpenTimings"
+        }
+      ],
+      "tests": [
+        {
+          "file": "haven/test/lints/startup_timeline_labels_test.dart",
+          "name": "every Timeline call in lib/ passes one literal label and no arguments"
+        },
+        {
+          "file": "haven/test/lints/startup_timeline_labels_test.dart",
+          "name": "only the start-up helper marks the timeline"
+        },
+        {
+          "file": "haven/test/lints/startup_timeline_labels_test.dart",
+          "name": "a stage of the session open is marked by one label, made of the stage and its bucket and nothing else"
+        },
+        {
+          "file": "haven/test/lints/startup_timeline_labels_test.dart",
+          "name": "the helper calls the timeline and nothing that could carry a bucket elsewhere"
+        },
+        {
+          "file": "haven/test/lints/startup_timeline_labels_test.dart",
+          "name": "the buckets are read at one site and named nowhere but the helper"
+        },
+        {
+          "file": "haven/test/utils/startup_timeline_test.dart",
+          "name": "a failed read of the open timings does not fail the open, and no later open is read in its place"
+        },
+        {
+          "file": "haven/test/utils/startup_timeline_open_stages_test.dart",
+          "name": "every stage and bucket of the first open is marked, and a later open is not read"
+        }
+      ],
+      "guards": [],
+      "note": "Added when the buckets were put on the start-up timeline (docs/LAUNCH_RESPONSIVENESS_PROPOSAL.md W0). The timeline itself cannot be read from a unit test, so what a mark carries is held on the source."
+    },
+    {
       "id": "INV-K-M5-SELF-UPDATE-DISABLED",
       "title": "Leaf keys do not rotate on a timer (M5)",
       "statement": "No production file drives an MLS re-key on a schedule. The self-update provider that once did was a documented no-op and was DELETED with Unit E. A self-update is made in exactly two ways: the explicit Repair action, which any member may take, rate-limited to once per circle per 24 h and reachable only from the foreground service layer; and the one post-join self-update MDK records at a join, made once by a foreground full drive after catch-up. So MLS epoch keys advance on a real membership change, one's own join or an explicit user repair - never periodically.",

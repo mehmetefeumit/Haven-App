@@ -3424,6 +3424,14 @@ MDK's own `tracing` event with the raw figures has no subscriber
 `the_session_open_timings_cross_as_stages_and_buckets_only`,
 `every_stage_and_bucket_crosses_as_its_namesake`).
 
+Dart reads them once, when the app's circle manager first opens in the UI
+isolate, and marks each stage's bucket on the `dart:developer` timeline, which
+records nothing unless a trace is being taken. A mark is one of 28 string
+literals (`haven.startup.open.<stage>.<bucket>`) with no arguments; the buckets
+reach no log and nothing else in Dart reads them
+(`INV-K-SESSION-OPEN-TIMINGS-REACH-ONLY-THE-TRACE-TIMELINE`;
+`haven/test/lints/startup_timeline_labels_test.dart`).
+
 All keys are 32 bytes of `OsRng` output. `circles-v2.db` and `tiles-v2.db` apply
 the key raw (`PRAGMA key = "x'<64-hex>'"`, KDF bypassed). The MLS
 `session-v2.sqlite` key is provisioned differently (security F5): the keyring stores the raw 32
