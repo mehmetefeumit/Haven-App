@@ -804,7 +804,7 @@ released backwards. The floor declares one canary per `REQ` fault the
 schedule drew — from the fault, not the read, so a schedule that lost its read
 still owes it — caught only by a read that met it; an unmet one leaves the
 phase rc 3 (`driver::tests::a_req_fault_no_read_met_turns_the_walk_unusable_and_one_a_read_met_does_not`),
-and so does a read made that went around its fault
+and so does a read made only after its fault healed, which nothing can meet
 (`driver::tests::a_read_made_that_did_not_meet_its_fault_turns_the_walk_unusable`).
 The read heals its fault the moment it is met — at once when the resume met
 it, otherwise at the end of the entry pass, so at most the backlog wait and the

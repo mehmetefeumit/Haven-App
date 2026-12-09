@@ -1659,11 +1659,11 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_read_made_that_did_not_meet_its_fault_turns_the_walk_unusable() {
-        // A page cut to one event never holds both fixes, so none is released
-        // backwards; the second still arrives, fetched by id through the entry
-        // pass. The read is made and graded clean, and only its met check
-        // stands between the walk and rc 0. (A fault on a relay the reader
-        // never reads would lose the fixes, and rc 1 outranks rc 3.)
+        // The fault is healed on its own tick, so the read is made with
+        // nothing standing: every page carries everything on any interleaving,
+        // no refusal follows the read's own count of them, and only its met
+        // check stands between the walk and rc 0. (A fault on a relay the
+        // reader never reads would lose the fixes, and rc 1 outranks rc 3.)
         let shape = WorldShape {
             members: 2,
             circles: 1,
@@ -1671,17 +1671,15 @@ mod tests {
             account_relays: 1,
             profile_relays: 0,
         };
-        let faulted = |fault| ScheduledOp {
-            tick: 1,
-            op: Op::Fault {
-                relay: RelayTag::new(0),
-                fault,
-            },
-            heal_at: Some(2),
-        };
         let ops = vec![
-            faulted(Fault::ReversePages),
-            faulted(Fault::ClampLimit(crate::nemesis::types::RigCount::new(1))),
+            ScheduledOp {
+                tick: 1,
+                op: Op::Fault {
+                    relay: RelayTag::new(0),
+                    fault: Fault::Closed(crate::nemesis::types::ClosedPrefix::RateLimited),
+                },
+                heal_at: Some(1),
+            },
             ScheduledOp {
                 tick: 1,
                 op: Op::Read {
