@@ -546,12 +546,6 @@ the candidate. On a tag it is also packaged as
 `app-ios-simulator.zip` + `app-ios-simulator.zip.sha256` (sha256sum format)
 for the release.
 
-Flutter 3.50 builds iOS dev dependencies into every build mode, the shipped one
-included (flutter/flutter#163874), so the app carries patrol, which weak-links
-XCTest and is unused at run time; `check_ios_app_loadable.sh` allows exactly that
-one absent weak load (`WEAK_ABSENT_ALLOWED`), and the entry must be removed when
-#163874 lands.
-
 ### The legs
 
 `tooling/e2e/ci/run-launch-gate-ios.sh` runs them; the XCUITest bundle in

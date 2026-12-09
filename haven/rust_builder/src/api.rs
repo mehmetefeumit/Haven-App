@@ -6649,7 +6649,7 @@ pub fn default_relays() -> Vec<String> {
 ///
 /// Forwards to [`haven_core::circle::set_default_relays_for_test`] (debug
 /// builds) or returns an error in release builds. Intended to be called
-/// from a Patrol scenario's `setUpAll` before any service creation so every
+/// from an E2E scenario's `setUpAll` before any service creation so every
 /// Rust call site that touches the default relay list redirects to the
 /// local strfry.
 ///
@@ -6704,7 +6704,7 @@ pub fn discovery_relays() -> Vec<String> {
 ///
 /// Forwards to [`haven_core::relay::set_discovery_relays_for_test`] (debug
 /// builds) or returns an error in release builds. Intended to be called from
-/// a Patrol scenario's `setUpAll` (alongside [`set_default_relays_for_test`])
+/// an E2E scenario's `setUpAll` (alongside [`set_default_relays_for_test`])
 /// so every Rust discovery read redirects to the local strfry and the suite
 /// stays hermetic.
 ///
@@ -6739,8 +6739,8 @@ pub fn set_discovery_relays_for_test(_relays: Vec<String>) -> Result<(), String>
 /// Overrides the profile-plane relay pool for E2E tests.
 ///
 /// Forwards to [`haven_core::profile::set_profile_relays_for_test`] (debug
-/// builds) or returns an error in release builds. Intended to be called from a
-/// Patrol scenario's `setUpAll` (alongside [`set_default_relays_for_test`]) so
+/// builds) or returns an error in release builds. Intended to be called from an
+/// E2E scenario's `setUpAll` (alongside [`set_default_relays_for_test`]) so
 /// kind-0 traffic resolves to hermetic local relays instead of the curated
 /// public pool.
 ///
