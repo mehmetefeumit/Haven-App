@@ -232,7 +232,7 @@ jobs:
           case "${rc}" in
             0) [[ "${DRIVE_OUTCOME}" == success ]] || { echo "::error::iOS launch gate: rc 0 recorded but the drive step ended ${DRIVE_OUTCOME}"; exit 1; } ;;
             5) echo "No iOS predecessor build to upgrade from; the fresh and relaunch legs passed." ;;
-            *) echo "::error::iOS launch gate failed with rc ${rc} (1 product, 2 misuse or a malformed yanked list, 3 infrastructure, 4 upgrade source unusable)"; exit 1 ;;
+            *) echo "::error::iOS launch gate failed with rc ${rc} (1 product, 2 misuse, a malformed yanked list or a yanked baseline, 3 infrastructure, 4 upgrade source unusable)"; exit 1 ;;
           esac
 
       # The app's own XCTest bundle (haven/ios/RunnerTests): the scene, the one

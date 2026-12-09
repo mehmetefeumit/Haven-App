@@ -7,8 +7,11 @@
 /// holds both that and each option's value.
 library;
 
-// Every option that decides where the key lives or what happens to it is
-// spelled out, defaults included, so none moves with the plugin's defaults.
+// Every option that decides what happens to the key is spelled out, defaults
+// included, so none moves with the plugin's defaults. The ones that only name
+// where it lives (`accountName`, `preferencesKeyPrefix`, `storageNamespace`)
+// are left unset, since setting one can only relocate the data; the pinned
+// test holds what they emit.
 // ignore_for_file: avoid_redundant_argument_values
 
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';

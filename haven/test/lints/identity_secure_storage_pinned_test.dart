@@ -8,9 +8,11 @@
 //   deletes the stored data and reports success — which Haven read as "no
 //   identity" and replaced with a new key. A changed cipher default runs the
 //   plugin's algorithm migration, which re-encrypts every entry under a new
-//   wrapping key. On iOS the account name and accessibility class are part
-//   of the item's identity: a read under others misses the key; and with the
-//   Secure Enclave on, a read reports no key. A plugin bump that moves any of
+//   wrapping key. On iOS the account name is part of the item's identity: a
+//   read under another misses the key. The accessibility class decides when
+//   a key Haven writes is readable and that it stays on this device (a read
+//   under another class still finds it). With the Secure Enclave on, a read
+//   reports no key. A plugin bump that moves any of
 //   these fails here, before it ships. The Android data file's name, the key
 //   prefix's default, the wrapped-key file and the Keystore alias are native
 //   defaults, not options, so this map cannot hold them: the launch gates'

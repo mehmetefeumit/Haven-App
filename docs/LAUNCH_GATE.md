@@ -678,7 +678,8 @@ release before it is what iOS users upgrade from.
 
 A download that does not match its checksum (release-build.yml verified the
 pair before attaching it) and a simulator that refuses to install the build are
-infrastructure (rc 3). An asset that does not unpack to one simulator
+infrastructure (rc 3). A `.sha256` that is not one SHA-256 line naming
+`app-ios-simulator.zip` alone, an asset that does not unpack to one simulator
 `Runner.app` of Haven's bundle id, a tag whose ARB lacks a journey label, or a
 build that installs but does not onboard offline is rc 4 — upgrade source
 unusable: yank it for `ios`. If no eligible release carries the pair, the run
@@ -697,14 +698,15 @@ so the baseline leg is what keeps reading one. It is the upgrade leg again
 reset and salt), after the upgrade leg passed. It runs when the predecessor is
 newer than v0.1.19, so it is skipped, with a summary line saying why, while
 v0.1.19 *is* the previous release (true until the first 11.x release ships), on
-a candidate tag at or before it, and when there is no upgrade source.
+a candidate tag at or before it, and when there is no usable upgrade source.
 `check_release_launch_gated.sh` G14 holds the tag and the call.
 
 Its asset is fetched by tag with the predecessor's checks, before egress is
 blocked. A download that does not match its checksum is infrastructure (rc 3,
-before any leg runs). An asset that does not unpack to one simulator
-`Runner.app`, an ARB missing a journey label, or a build that does not onboard
-offline is rc 4, after the legs before it ran: re-pin `BASELINE_TAG` to an
+before any leg runs). A `.sha256` that does not name the zip alone, an asset
+that does not unpack to one simulator `Runner.app`, an ARB missing a journey
+label, or a build that does not onboard offline is rc 4, after the legs before
+it ran: re-pin `BASELINE_TAG` to an
 older release whose identity is still a darwin 0.2.0 item, never to a newer
 one. A baseline yanked for `ios` or `all` is rc 2.
 

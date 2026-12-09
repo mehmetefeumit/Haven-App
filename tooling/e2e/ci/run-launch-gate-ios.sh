@@ -283,7 +283,7 @@ print(max(carrying, key=lambda r: ver(r["tag_name"]))["tag_name"])
 
 # resolve_baseline — 0 with BASE_APP/BASE_ENV set; 5 no baseline leg, because
 # the upgrade leg already starts from BASELINE_TAG or a release before it, or
-# there is no upgrade source at all; 4 the baseline's build is unusable; 3 its
+# there is no usable upgrade source; 4 the baseline's build is unusable; 3 its
 # download failed; 2 it is yanked for iOS. After resolve_previous.
 resolve_baseline() { # <resolve_previous rc>
   local tag platform reason
@@ -293,6 +293,10 @@ resolve_baseline() { # <resolve_previous rc>
       return 2
     fi
   done <"${YANKED_LIST}"
+  if (( $1 == 4 )); then
+    note "baseline: skipped (the upgrade source ${PREV_TAG} is unusable)"
+    return 5
+  fi
   if (( $1 != 0 )); then
     note "baseline: skipped (no upgrade source)"
     return 5
@@ -881,7 +885,7 @@ for devs in json.load(sys.stdin)["devices"].values():
 # ---------------------------------------------------------------------------
 run_self_test() {
   local tmp ran=0 fail=0
-  local -r SELF_TEST_FIXTURES=75
+  local -r SELF_TEST_FIXTURES=76
   tmp="$(mktemp -d)"
   # shellcheck disable=SC2064
   trap "rm -rf '${tmp}' '${OUT_DIR}'" RETURN
@@ -1103,12 +1107,15 @@ with zipfile.ZipFile(sys.argv[1], "w") as z:
   _asset v0.1.21
   _asset v0.1.18 corrupt
   # The baseline's asset as a corrupt download, and with a checksum file that
-  # names another file.
+  # names another file; the predecessor's with such a checksum file.
   cp -R "${tmp}/assets" "${tmp}/assets-badbase"
   printf 'x' >>"${tmp}/assets-badbase/v0.1.19/${ASSET_ZIP}"
   cp -R "${tmp}/assets" "${tmp}/assets-badsum"
   sed -i.bak "s/${ASSET_ZIP}\$/other.zip/" "${tmp}/assets-badsum/v0.1.19/${ASSET_ZIP}.sha256"
   rm -f "${tmp}/assets-badsum/v0.1.19/${ASSET_ZIP}.sha256.bak"
+  cp -R "${tmp}/assets" "${tmp}/assets-badprev"
+  sed -i.bak "s/${ASSET_ZIP}\$/other.zip/" "${tmp}/assets-badprev/v0.1.20/${ASSET_ZIP}.sha256"
+  rm -f "${tmp}/assets-badprev/v0.1.20/${ASSET_ZIP}.sha256.bak"
   _releases() { # <json body>
     printf '%s' "$1" >"${tmp}/releases.json"
   }
@@ -1399,6 +1406,10 @@ EOF2
   _releases "${standard}"
   _run FAKE_XCB_MODE=fail FAKE_XCB_ONLY=testOnboardUpgradeSource
   _case "a predecessor that cannot onboard is rc 4" 4 'did not onboard offline: it cannot be the upgrade source'
+  _run FAKE_ASSETS="${tmp}/assets-badprev"
+  _case "an unusable predecessor build is rc 4, its baseline skipped as such" 4 '^leg fresh: PASS' \
+    "v0.1.20's checksum file does not name app-ios-simulator.zip alone" \
+    '^baseline: skipped \(the upgrade source v0.1.20 is unusable\)$'
 
   # (11c) The baseline: yanked for iOS it is refused before anything runs, for
   #       Android alone it still runs; a corrupt download is infrastructure
