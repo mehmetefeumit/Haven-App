@@ -12,6 +12,8 @@
 //!
 //! Every store opener runs it before opening (a background isolate may start
 //! first), and it is idempotent: once nothing old is left it deletes nothing.
+//! The read-only circle-names preview writes nothing, so it does not run it:
+//! it answers only once a pass has ended ([`deletions_done`]).
 //! The deletions cost a keyring round trip per retired entry, so once a pass
 //! has ended with no removal failed, later passes of the same process over the
 //! same directory skip them while no old file is on disk — nothing in this
@@ -171,6 +173,19 @@ pub fn reset_pre_v2_storage(data_dir: &Path) -> bool {
     }
     drop(done);
     !storage_reset_acknowledged(data_dir)
+}
+
+/// Whether this process has seen the deletions through for `data_dir`.
+///
+/// A read that must not run ahead of the reset asks this instead of running
+/// it. A pass under way is waited for.
+pub(crate) fn deletions_done(data_dir: &Path) -> bool {
+    std::fs::canonicalize(data_dir).is_ok_and(|dir| {
+        DELETIONS_DONE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&dir)
+    })
 }
 
 /// Whether no reset notice is waiting for the user.

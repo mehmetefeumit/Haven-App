@@ -6770,6 +6770,48 @@
       "guards": []
     },
     {
+      "id": "INV-K-SESSION-OPEN-TIMINGS-ARE-BUCKETS-ONLY",
+      "title": "The MLS session's open timings leave Rust only as stage and duration-bucket enums",
+      "statement": "MDK reports how long its session open took by stage, with an exact count of the groups it quarantined. Haven keeps, at the open, only the fixed bucket each stage's duration falls in, and exposes them through one bridge read as pairs of fieldless enums. No duration and no count is kept or crosses the bridge, the quarantined-group count is dropped rather than bucketed, and no Rust log line carries the buckets. This becomes false if the bridge type gains a field that can carry a number, if a stage's raw duration or the quarantined count is stored or returned, or if the timings are logged. What this row does not hold is what Dart does with the buckets it reads.",
+      "status": "enforced",
+      "assertion_arb_keys": [],
+      "disclosure_arb_keys": [],
+      "non_arb_claims": [],
+      "doc_anchors": [
+        "haven-core/SECURITY.md#database-encryption"
+      ],
+      "symbols": [
+        {
+          "file": "haven-core/src/nostr/mls/open_timings.rs",
+          "symbol": "bucketed"
+        },
+        {
+          "file": "haven/rust_builder/src/api.rs",
+          "symbol": "SessionOpenTimingFfi"
+        }
+      ],
+      "tests": [
+        {
+          "file": "haven-core/src/nostr/mls/open_timings.rs",
+          "name": "each_bucket_starts_at_its_lower_bound_and_ends_just_under_the_next"
+        },
+        {
+          "file": "haven-core/src/nostr/mls/open_timings.rs",
+          "name": "each_stage_keeps_its_own_bucket_and_the_quarantined_count_goes_nowhere"
+        },
+        {
+          "file": "haven/rust_builder/src/api.rs",
+          "name": "the_session_open_timings_cross_as_stages_and_buckets_only"
+        },
+        {
+          "file": "haven/rust_builder/src/api.rs",
+          "name": "every_stage_and_bucket_crosses_as_its_namesake"
+        }
+      ],
+      "guards": [],
+      "note": "Added with the read itself (docs/LAUNCH_RESPONSIVENESS_PROPOSAL.md W0). MDK's own tracing event at the open carries the raw figures and has no subscriber: scripts/ci/check_no_tracing_sink.sh."
+    },
+    {
       "id": "INV-K-M5-SELF-UPDATE-DISABLED",
       "title": "Leaf keys do not rotate on a timer (M5)",
       "statement": "No production file drives an MLS re-key on a schedule. The self-update provider that once did was a documented no-op and was DELETED with Unit E. A self-update is made in exactly two ways: the explicit Repair action, which any member may take, rate-limited to once per circle per 24 h and reachable only from the foreground service layer; and the one post-join self-update MDK records at a join, made once by a foreground full drive after catch-up. So MLS epoch keys advance on a real membership change, one's own join or an explicit user repair - never periodically.",
@@ -8351,6 +8393,134 @@
         "scripts/ci/check_member_directory_privacy.sh"
       ],
       "note": "Status stays 'enforced' under owner decision D8 (2026-08-28), which accepts the iOS backup posture unchanged. What this invariant checks is that the rows have NO SECOND HOME — no preferences entry, no secure-storage item, no sidecar file, no second Connection — and an iOS backup is not a second home Haven writes: it is the OS copying the one home wholesale, still inside SQLCipher, still keyed by a ThisDeviceOnly Keychain item. The rows are never outside the encrypted container, which is the claim as titled, so a downgrade would report Haven's storage discipline as partly enforced when it is not partly anything, and would spend the ratchet's signal on the event this row exists to catch: the day a real second home appears. What the backup DOES falsify is the corollary — 'deleting the file set destroys it' read as absolute — and that corollary is now scoped in the statement and registered as deviation IOS-BACKUP, whose forbidden_claim binds the copy. Status 'accepted_deviation' was not available: rule 9 requires a disclosure, and the member-directory disclosure (decision D6) has had no surface since the Settings → Privacy page was removed on 2026-08-29; a zero-disclosure accepted deviation is permitted since that date, so filing one is a deliberate act, not done here."
+    },
+    {
+      "id": "INV-D-CIRCLE-SELECTION-ENDS-WITH-ITS-CIRCLE",
+      "title": "The stored circle selection lives only in the encrypted circles-v2.db and never outlives its circle",
+      "statement": "The circle the user last selected (owner decision D1) is kept by Rust as at most one row of the SQLCipher-encrypted circles-v2.db and nowhere else: no row is never chosen, a row with no id is the choice of no circle, and otherwise the row holds the circle's MLS group id, which never leaves the device. A write naming no circle row stores nothing and is answered by a typed outcome. A trigger on the circle table deletes the row with its circle's row, whichever statement deletes that row, so the stored selection never names a circle that is gone, and the logout wipe deletes it with the file set. The id appears in no Debug rendering and no FFI error string. This becomes false if a deletion of a circle row can leave the selection naming it, if Rust gives the selection a second home, or if the bridge's selection types gain a derived Debug. What this row does not hold is the Dart side: that the app keeps the selection in no SharedPreferences entry is for the Dart tests of the code that reads it.",
+      "status": "enforced",
+      "assertion_arb_keys": [],
+      "disclosure_arb_keys": [],
+      "non_arb_claims": [],
+      "doc_anchors": [
+        "haven-core/SECURITY.md#database-encryption"
+      ],
+      "symbols": [
+        {
+          "file": "haven-core/src/circle/storage_selection.rs",
+          "symbol": "set_circle_selection"
+        },
+        {
+          "file": "haven/rust_builder/src/api.rs",
+          "symbol": "CircleSelectionFfi"
+        }
+      ],
+      "tests": [
+        {
+          "file": "haven-core/src/circle/storage_selection.rs",
+          "name": "a_deletion_no_writer_of_this_crate_makes_still_ends_the_selection"
+        },
+        {
+          "file": "haven-core/src/circle/storage_selection.rs",
+          "name": "an_id_that_names_no_circle_is_refused_and_nothing_is_stored"
+        },
+        {
+          "file": "haven-core/src/circle/storage_selection.rs",
+          "name": "circle_selection_debug_redacts_the_group_id"
+        },
+        {
+          "file": "haven/rust_builder/src/api.rs",
+          "name": "the_stored_circle_selection_is_typed_and_ends_with_its_circle"
+        },
+        {
+          "file": "haven/rust_builder/src/api.rs",
+          "name": "the_stored_circle_selection_debug_redacts_the_group_id"
+        }
+      ],
+      "guards": [],
+      "note": "Added with the selection itself (docs/LAUNCH_RESPONSIVENESS_PROPOSAL.md D1). The iOS backup posture of the circles-v2.db file set is INV-D-DIRECTORY-NEVER-LEAVES-SQLCIPHER's (accepted deviation IOS-BACKUP) and applies to this row's home unchanged."
+    },
+    {
+      "id": "INV-D-CIRCLE-NAMES-PREVIEW-WRITES-NOTHING",
+      "title": "The launch preview of circle names reads the encrypted circle store without writing, creating or logging anything",
+      "statement": "While the circle manager's open waits for the MLS session, circle_names_preview reads only the display names the circle list will show, and the position of the stored selection among them, from the SQLCipher-encrypted circles-v2.db. It opens the file read-only and only if it exists, reads the keyring key and never mints one, runs no schema step and no re-encryption, takes no session, opens no MLS database, and closes its connection before returning. It answers only for a store stamped with this build's schema version and only after the storage reset has finished its deletions for the directory in this process; every other case is one typed unknown, distinct from an empty list, with no error string. It names no held invitation and no left circle, carries no id, and nothing it reads reaches a log line or a Debug rendering. This becomes false if the preview can create a file, a key or a row, if it answers for a store another build wrote or ahead of the reset, if a failure is reported as an empty list, or if a name reaches a log. What this row does not hold is the Dart side: that the app shows a preview only for the loaded identity, only after the launch retry of a failed logout wipe, and never as a circle that can be published to.",
+      "status": "enforced",
+      "assertion_arb_keys": [],
+      "disclosure_arb_keys": [],
+      "non_arb_claims": [],
+      "doc_anchors": [
+        "haven-core/SECURITY.md#database-encryption"
+      ],
+      "symbols": [
+        {
+          "file": "haven-core/src/circle/names_preview.rs",
+          "symbol": "circle_names_preview"
+        },
+        {
+          "file": "haven/rust_builder/src/api.rs",
+          "symbol": "read_existing_circle_db_key"
+        },
+        {
+          "file": "haven/rust_builder/src/api.rs",
+          "symbol": "CircleNamesPreviewFfi"
+        }
+      ],
+      "tests": [
+        {
+          "file": "haven-core/tests/circle_names_preview.rs",
+          "name": "an_absent_store_is_unknown_and_nothing_is_created_or_read"
+        },
+        {
+          "file": "haven-core/tests/circle_names_preview.rs",
+          "name": "a_missing_or_wrong_key_is_unknown_and_the_store_is_untouched"
+        },
+        {
+          "file": "haven-core/tests/circle_names_preview.rs",
+          "name": "a_plaintext_store_is_unknown_and_is_not_migrated"
+        },
+        {
+          "file": "haven-core/tests/circle_names_preview.rs",
+          "name": "a_store_another_build_stamped_is_unknown_and_its_stamp_is_left_alone"
+        },
+        {
+          "file": "haven-core/tests/circle_names_preview.rs",
+          "name": "a_directory_whose_reset_has_not_run_is_unknown_and_its_key_is_never_read"
+        },
+        {
+          "file": "haven-core/tests/circle_names_preview.rs",
+          "name": "a_circle_that_is_not_an_accepted_membership_is_not_listed_nor_selected"
+        },
+        {
+          "file": "haven-core/tests/circle_names_preview.rs",
+          "name": "an_invitation_is_listed_only_once_accepted_and_as_the_full_list_names_it"
+        },
+        {
+          "file": "haven-core/tests/circle_names_preview.rs",
+          "name": "no_handle_on_the_store_outlives_the_preview"
+        },
+        {
+          "file": "haven-core/tests/circle_names_preview.rs",
+          "name": "no_name_and_no_path_reaches_a_log_line"
+        },
+        {
+          "file": "haven-core/src/circle/names_preview.rs",
+          "name": "the_preview_connection_cannot_write_and_gives_up_on_a_busy_store_early"
+        },
+        {
+          "file": "haven-core/src/circle/names_preview.rs",
+          "name": "circle_names_preview_debug_redacts_the_names_and_their_number"
+        },
+        {
+          "file": "haven/rust_builder/src/api.rs",
+          "name": "the_circle_names_preview_reads_the_managers_store_and_creates_nothing"
+        },
+        {
+          "file": "haven/rust_builder/src/api.rs",
+          "name": "the_circle_names_preview_debug_redacts_the_names_and_their_number"
+        }
+      ],
+      "guards": [],
+      "note": "Added with the preview itself (docs/LAUNCH_RESPONSIVENESS_PROPOSAL.md W3, item 3, in the reduced form of one read-only read). The stamp it requires, PRAGMA user_version, did not exist on circles-v2.db before this change."
     },
     {
       "id": "INV-D-SCREENSHOTS-BLOCKED-ON-ANDROID",

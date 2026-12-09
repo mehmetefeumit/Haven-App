@@ -3316,6 +3316,75 @@ The stores that builds before the MDK v0.10.4 migration wrote — `session.sqlit
 `circles.db.key`, `tiles.db.key` and `mdk.db.key.default` — are deleted with
 their keys by the storage reset below and never opened again.
 
+**The stored circle selection (owner decision D1).** `circles-v2.db` also holds
+the circle the user last selected, so a launch can restore it: at most one row
+(`circle_selection`), in three states — no row (never chosen), a row with no id
+(the user chose to have no circle selected) or a circle's MLS group id, which
+never leaves the device (Rule 4). Rust stores it nowhere else, and it crosses
+the bridge only through the typed pair `CircleManagerFfi::circle_selection` /
+`set_circle_selection`; a write that names no circle row stores nothing and is
+answered `CircleSelectionOutcomeFfi::UnknownCircle`. A trigger on `circles`
+(`circle_selection_ends_with_its_circle`) deletes the row with its circle's,
+whichever statement deletes that row — today the one in
+`CircleStorage::delete_left_circle`, reached from a leave's finalizer
+(`complete_leave`: a leave, a removal's or a disband's clean-up, a refused
+unconsented join) and from a create that abandons the group it founded — so
+the selection never names a circle that is gone; the logout wipe deletes it
+with the file. A trigger and not a foreign key: foreign keys are enforced on
+this connection only by the bundled SQLite's compile-time default. The id is
+in no `Debug` rendering, log line or FFI error string
+(`circle::storage_selection::tests`,
+`the_stored_circle_selection_is_typed_and_ends_with_its_circle`,
+`the_stored_circle_selection_debug_redacts_the_group_id`).
+
+**The circle names preview.** A launch can wait seconds for the process that
+holds the MLS session to hand it over (Rule 14), and the circle manager opens
+behind that wait. Meanwhile `circle_names_preview` (the FFI free function of
+the same name) reads from `circles-v2.db` the display names the circle list
+will show and where the stored selection falls among them — once, on a
+connection of its own that is closed before it returns. It cannot write: the
+file is opened only if it exists, with `SQLITE_OPEN_READ_ONLY` and without
+`CREATE`; the key is read from the keyring and never minted
+(`read_existing_circle_db_key`, which also leaves out the iOS access-policy
+migration, because that writes keyring entries); none of the opener's schema
+steps run, nor its re-encryption of a plaintext file; no `LiveSessionGuard` is
+taken, no MLS database is opened and no identity secret is passed in. So it
+cannot re-create a store or a key a logout wipe removed. It answers only for a
+store whose `PRAGMA user_version` is exactly this build's (`SCHEMA_VERSION`,
+which `CircleStorage::initialize_schema` writes last and only ever raises — a
+store last opened by a build from before the stamp is unknown until its next
+full open), and only once the storage reset below has finished its deletions
+for the directory in this process: it asks, and never runs the reset. Every
+other case — no file, no key, a wrong key, a plaintext file, another build's
+stamp, a store held exclusively for longer than 100 ms, any SQL error — is the
+one typed "unknown", which is not "no circles"; nothing is logged, and the
+bridge type's `Debug` shows only whether it answered. What it lists is what
+`CircleManager::get_visible_circles` lists from the same rows: circles with an
+accepted membership row, newest `updated_at` first, names normalized on read.
+A held invitation has no circle row and a left circle's row is deleted, so
+neither is named. It is names only — no id, roster or health — and can be
+briefly stale against the list the open produces: the open may end a leave or
+undo an unconsented join (the row goes), finish an accepted join (a row
+appears), and only the engine knows a circle was removed, disbanded or
+quarantined. It reads whatever store and key are on disk: a caller shows it
+only for the identity that is loaded, and only after the launch's retry of a
+failed logout wipe (`tests/circle_names_preview.rs`, `circle::names_preview::tests`,
+`the_circle_names_preview_reads_the_managers_store_and_creates_nothing`,
+`the_circle_names_preview_debug_redacts_the_names_and_their_number`).
+
+**Session open timings.** MDK times its own session open
+(`AccountDeviceSession::open_timings`): the whole open, the store open, the
+engine build and the group hydration, with an exact count of the groups it
+quarantined. At the open Haven keeps only the bucket each of the four durations
+falls in — under 10, 30, 100 or 300 ms, under 1 s, under 3 s, or 3 s and more —
+and neither a duration nor the count. One read,
+`CircleManagerFfi::session_open_timings`, hands them to Dart as pairs of
+fieldless enums, for ranking start-up work; nothing in Rust logs them, and
+MDK's own `tracing` event with the raw figures has no subscriber
+(`check_no_tracing_sink.sh`) (`nostr::mls::open_timings::tests`,
+`the_session_open_timings_cross_as_stages_and_buckets_only`,
+`every_stage_and_bucket_crosses_as_its_namesake`).
+
 All keys are 32 bytes of `OsRng` output. `circles-v2.db` and `tiles-v2.db` apply
 the key raw (`PRAGMA key = "x'<64-hex>'"`, KDF bypassed). The MLS
 `session-v2.sqlite` key is provisioned differently (security F5): the keyring stores the raw 32
