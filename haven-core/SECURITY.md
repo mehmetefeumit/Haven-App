@@ -1124,7 +1124,11 @@ lists them in the circle's own REQ, before it issues any, so they are asked
 from the cursor the start began with and belong to the coverage whose end of
 stored events moves it — never from a cursor the circle's current relays
 moved while another REQ of the start waited for its relays
-(`a_start_asks_a_circles_prior_relays_from_the_cursor_it_began_with`). The
+(`a_start_asks_a_circles_prior_relays_from_the_cursor_it_began_with`). Accepted
+residual: a start that cannot read a circle's prior routings (the circle store,
+or the circle's epoch) lists the current relays alone; if the follow at its end
+can read them, it adds them from the cursor as it stands by then, which a REQ
+of that start may already have moved. The
 session wakes its follow by itself at the first second the earliest prior
 routing no longer stands, so the REQ there ends when the day does and the
 relay, which no listed REQ then uses, is removed from the pool and its
