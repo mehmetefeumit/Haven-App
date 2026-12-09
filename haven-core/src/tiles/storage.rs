@@ -14,7 +14,8 @@
 //!    plaintext tile bytes spill to an unencrypted on-disk temp file.
 //! 3. **Two connections** (`read_conn`, `write_conn`) to the same file. `get`
 //!    uses `read_conn`; every write uses `write_conn`. With WAL they do not
-//!    block each other.
+//!    block each other, and `get`'s own write, the access-time bump, is made
+//!    only when `write_conn` is free.
 //!
 //! # Privacy
 //!
@@ -31,7 +32,7 @@
 #![allow(clippy::significant_drop_tightening)]
 
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Mutex, TryLockError};
 
 use rusqlite::{params, Connection, OptionalExtension};
 
@@ -252,7 +253,10 @@ impl TileCacheStorage {
     /// only when the stored value is older than [`COARSE_ACCESS_BUMP_MS`],
     /// keeping the read path free of write amplification while still preserving
     /// LRU ordering for daily-revisited tiles. The bump goes through
-    /// `write_conn` so the read connection stays read-only.
+    /// `write_conn` so the read connection stays read-only, and only when
+    /// `write_conn` is free: `evict` holds it for a whole transaction, and a
+    /// read never waits for that. A bump skipped then is made by the next read
+    /// that finds it free, the stored access time being as old as before.
     ///
     /// # Errors
     ///
@@ -297,16 +301,22 @@ impl TileCacheStorage {
 
         // Lazy, coarse LRU bump: only write when the stored access time is more
         // than COARSE_ACCESS_BUMP_MS stale. Never an UPDATE per read otherwise.
+        // Never a wait either: while a write holds the connection the bump is
+        // skipped, and the next read finds the access time just as stale.
         if now_ms.saturating_sub(accessed_at) > COARSE_ACCESS_BUMP_MS {
-            let write = self
-                .write_conn
-                .lock()
-                .map_err(|e| TileCacheError::Storage(format!("write lock poisoned: {e}")))?;
-            write.execute(
-                "UPDATE tile_blobs SET accessed_at = ?6
-                 WHERE style = ?1 AND z = ?2 AND x = ?3 AND y = ?4 AND retina = ?5",
-                params![style, z, x, y, i64::from(retina), now_ms],
-            )?;
+            match self.write_conn.try_lock() {
+                Ok(write) => {
+                    write.execute(
+                        "UPDATE tile_blobs SET accessed_at = ?6
+                         WHERE style = ?1 AND z = ?2 AND x = ?3 AND y = ?4 AND retina = ?5",
+                        params![style, z, x, y, i64::from(retina), now_ms],
+                    )?;
+                }
+                Err(TryLockError::WouldBlock) => {}
+                Err(TryLockError::Poisoned(e)) => {
+                    return Err(TileCacheError::Storage(format!("write lock poisoned: {e}")));
+                }
+            }
         }
 
         Ok(Some(TileEntry {
@@ -710,6 +720,37 @@ mod tests {
             .unwrap();
         assert_eq!(accessed, read_at, "accessed_at bumped to the read time");
         assert_eq!(fetched, put_at, "a read never moves the fetched_at anchor");
+    }
+
+    #[test]
+    fn get_never_waits_for_the_write_connection_to_bump_accessed_at() {
+        let (_dir, storage) = open_temp();
+        let put_at = 1_000_000;
+        storage
+            .put("s", 1, 0, 0, false, b"b", 1, None, None, put_at)
+            .unwrap();
+
+        // What `evict` holds for its whole transaction. Held by this thread, so
+        // a read that waited for it would never return.
+        let evicting = storage.write_conn.lock().unwrap();
+        let read_at = put_at + COARSE_ACCESS_BUMP_MS + 1;
+        let entry = storage.get("s", 1, 0, 0, false, read_at).unwrap();
+        drop(evicting);
+        assert_eq!(entry.expect("the tile is served").bytes, b"b");
+        assert_eq!(
+            storage.fetched_and_accessed("s", 1, 0, 0, false).unwrap(),
+            Some((put_at, put_at)),
+            "the bump was skipped, not queued"
+        );
+
+        // Still past the threshold, so the next read makes the bump.
+        let next_read_at = read_at + 1;
+        storage.get("s", 1, 0, 0, false, next_read_at).unwrap();
+        assert_eq!(
+            storage.fetched_and_accessed("s", 1, 0, 0, false).unwrap(),
+            Some((put_at, next_read_at)),
+            "a skipped bump is made by the next read that finds the connection free"
+        );
     }
 
     #[test]
