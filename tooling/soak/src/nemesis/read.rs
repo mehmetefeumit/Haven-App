@@ -17,7 +17,9 @@
 //! and every device dials its own: a `CLOSED` with the fault's prefix, both
 //! fixes written twice, or a page holding both released backwards, each
 //! towards the reader. The driver's floor counts a read only when its fault was
-//! met, so a read that went around the fault is rc 3, not a pass.
+//! met, so a read that went around the fault is rc 3, not a pass. Once met, the
+//! read heals the fault itself ([`heal`]), so the product's re-issue of what
+//! the fault refused finds the relay healed.
 //!
 //! # Graded at the slot's probe
 //!
@@ -29,7 +31,7 @@
 //! arrives is [`Finding::HeldEventLost`], one that arrives twice
 //! [`Finding::HeldEventRepeated`]. The arrivals are collected while the probe
 //! round runs, so that wait ends inside the round the budget prices; what
-//! comes before it — the pause, the resume, its entry and the met check — is
+//! comes before it — the pause, the resume, the met check and the entry pass — is
 //! priced on its own at [`cost`] (`tests/budget.rs`), and the peer's seal
 //! waits out a hold unpriced, as a send's does.
 
@@ -45,6 +47,7 @@ use tokio::time::{Instant, MissedTickBehavior};
 
 use crate::nemesis::types::{Fault, Op};
 use crate::oracle::{bounds, Finding, ProbeToken, Recovery, Verdict};
+use crate::relay::Ledger;
 use crate::rig::{
     poll_until, CircleTag, DeviceTag, LogDrain, RelayPlane, RelayTag, RigError, Step, TimelineSink,
 };
@@ -131,34 +134,28 @@ impl ForcedRead {
         if plane.store(&sealed).await? != sealed.len() {
             return Err(RigError::Core(Step::ApplyFault));
         }
-        let closed_before = refusals(&plane.ledger().closed_to(reader), fault);
+        let ledger = plane.ledger().clone();
+        let ids: Vec<EventId> = sealed.iter().map(|event| event.id).collect();
+        let closed_before = refusals(&ledger.closed_to(reader), fault);
+        let met_now = || met_on(&ledger, reader, fault, &ids, closed_before);
 
         let bus = world.device(reader)?.engine()?.bus().subscribe();
         let arrivals_due = Instant::now() + bound(fault);
         world.device_mut(reader)?.come_online().await?;
-        world.device(reader)?.take_in_replay().await?;
-
-        let ids: Vec<EventId> = sealed.iter().map(|event| event.id).collect();
-        let ledger = world
-            .relays()
-            .iter()
-            .find(|plane| plane.tag() == relay)
-            .ok_or(RigError::UnknownTarget)?
-            .ledger();
-        // Bounded, and in a run that meets the fault it ends at once: the
-        // frame was written before the product took in what it carried.
-        let met = poll_until(bounds::subscribe_ladder(), READ_POLL, || async {
-            Ok(match fault {
-                Fault::Closed(_) => refusals(&ledger.closed_to(reader), fault) > closed_before,
-                Fault::DoubleEveryEvent => {
-                    ids.iter().all(|id| ledger.deliveries_to(reader, id) >= 2)
-                }
-                Fault::ReversePages => ledger.reversed_to(reader, &ids),
-                _ => false,
-            })
+        // Bounded, and in a run whose resume meets the fault it ends at once.
+        let met_at_resume = poll_until(bounds::subscribe_ladder(), READ_POLL, || async {
+            Ok(met_now())
         })
         .await?
         .is_some();
+        if met_at_resume {
+            heal(world, relay).await?;
+        }
+        world.device(reader)?.take_in_replay().await?;
+        let met = met_at_resume || met_now();
+        if met && !met_at_resume {
+            heal(world, relay).await?;
+        }
 
         Ok(Some(Self {
             reader,
@@ -282,14 +279,55 @@ pub async fn sealed_unheld<T: TimelineSink, L: LogDrain>(
     }
 }
 
+/// Whether `ledger` shows `fault` met on `reader`'s own endpoint: a `CLOSED`
+/// with its prefix since `closed_before`, every fix written twice, or a page
+/// holding them released backwards.
+fn met_on(
+    ledger: &Ledger,
+    reader: DeviceTag,
+    fault: Fault,
+    ids: &[EventId],
+    closed_before: usize,
+) -> bool {
+    match fault {
+        Fault::Closed(_) => refusals(&ledger.closed_to(reader), fault) > closed_before,
+        Fault::DoubleEveryEvent => ids.iter().all(|id| ledger.deliveries_to(reader, id) >= 2),
+        Fault::ReversePages => ledger.reversed_to(reader, ids),
+        _ => false,
+    }
+}
+
+/// Heals `relay` the moment its read has met the fault, rather than at the
+/// slot's heal tick.
+///
+/// The product re-issues a REQ refused `rate-limited:` or `auth-required:` no
+/// sooner than [`bounds::throttled_backoff_floor`] after the refusal, and a
+/// fault still standing then refuses the re-issue too, putting the fixes a
+/// second backoff past their bound. Healed here, no later than the end of
+/// [`take_in_replay`](crate::rig::SimDevice::take_in_replay) after any
+/// refusal, every re-issue finds the relay healed. The heal tick then finds
+/// nothing standing and heals nothing.
+async fn heal<T: TimelineSink, L: LogDrain>(
+    world: &mut ScenarioWorld<T, L>,
+    relay: RelayTag,
+) -> Result<(), RigError> {
+    world
+        .relays_mut()
+        .iter_mut()
+        .find(|plane| plane.tag() == relay)
+        .ok_or(RigError::UnknownTarget)?
+        .apply(Fault::Heal)
+        .await
+}
+
 /// What one read costs outside the probe round it is graded beside, at the
 /// bounds of [`ForcedRead::make`]'s waits.
 ///
 /// The pause's settle (the window alone: the walk commits nothing, so the
 /// product's cap for commits that keep arriving is never reached), the
-/// resume's subscribe ladder, [`take_in_replay`](crate::rig::SimDevice::take_in_replay)'s
-/// backlog wait and entry pass, and the met check's poll, which a fault met
-/// ends at once.
+/// resume's subscribe ladder, the met check's poll, which a fault met ends at
+/// once, and [`take_in_replay`](crate::rig::SimDevice::take_in_replay)'s
+/// backlog wait and entry pass.
 #[must_use]
 pub fn cost() -> Duration {
     bounds::settle()
@@ -466,6 +504,19 @@ mod tests {
             bound(Fault::Closed(ClosedPrefix::AuthRequired)),
             bounds::round_trip(Recovery::Throttled),
             "a refusal is re-issued after the product's throttle backoff"
+        );
+    }
+
+    #[test]
+    fn a_met_fault_is_healed_before_the_product_can_re_issue_what_it_refused() {
+        // The resume's poll heals a refusal it sees at once; one it does not
+        // see came later, inside `take_in_replay`, which ends no later than
+        // its backlog wait and entry pass. Both must end before the soonest
+        // throttled re-issue, or that re-issue meets the fault again and the
+        // fixes land a second backoff past `bound`.
+        assert!(
+            bounds::burst_backlog_wait() + bounds::round_trip(Recovery::Undisturbed)
+                < bounds::throttled_backoff_floor()
         );
     }
 

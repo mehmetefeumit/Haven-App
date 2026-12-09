@@ -129,7 +129,7 @@ fn read_slots(spec: &ProfileSpec) -> u32 {
 /// one that outlives its bound fails the run's floor anyway.
 ///
 /// A read into a `REQ` fault waits for its fixes inside the slot's probe
-/// round, and pays its pause, resume, entry and met check before it
+/// round, and pays its pause, resume, met check and entry before it
 /// (`nemesis::read::cost`) — once for every slot that may draw one, its
 /// peer's seal unpriced as a send's is.
 ///

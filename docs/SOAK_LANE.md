@@ -804,6 +804,13 @@ released backwards. The floor declares one canary per `REQ` fault the
 schedule drew — from the fault, not the read, so a schedule that lost its read
 still owes it — caught only by a read that met it; an unmet one leaves the
 phase rc 3 (`driver::tests::a_req_fault_no_read_met_turns_the_walk_unusable_and_one_a_read_met_does_not`).
+The read heals its fault the moment it is met — at once when the resume met
+it, otherwise at the end of the entry pass, so at most the backlog wait and the
+entry pass (5 + 13 s) after any refusal — and the product re-issues a refused
+`REQ` no sooner than 22.5 s after the refusal, so the re-issue finds the relay
+healed (`nemesis::read`'s own test holds the inequality). Left to the slot's
+heal tick, the fault would stand through the resume's ladder, the backlog wait
+and the entry pass, up to 27 s, and the re-issue could be refused again.
 The outcome is graded beside the slot's probe round: every fix reaches the
 reader's application exactly once, within `round_trip(Throttled)` of the resume
 for a refusal (the product re-issues it after its throttle backoff, and Rule 12
@@ -826,9 +833,9 @@ it is collected beside it, and both read bounds sit inside the
 refusal slot's backoff, 22.5–37.5 s, falls inside it too. What comes before it
 is priced on its own (`nemesis::read::cost`): the pause's settle (8 s, the
 commit settle window, which the fault phase reaches only from the world's
-build), the resume's subscribe ladder (9 s), the backlog wait (5 s), the entry
-pass (`round_trip(Undisturbed)`, 13 s) and the met check (the 9 s ladder, spent
-only by a read that missed) — 44 s a read. Which slot draws a `REQ` fault is
+build), the resume's subscribe ladder (9 s), the met check (the 9 s ladder,
+spent only by a read whose resume did not meet the fault), the backlog wait
+(5 s) and the entry pass (`round_trip(Undisturbed)`, 13 s) — 44 s a read. Which slot draws a `REQ` fault is
 the seed's, so `tests/budget.rs` charges every slot that draws from
 `READ_FAULTS` — one per relay plane, and no seed draws more reads than that:
 44 s on `pr`, 88 s on the nightly and 132 s on the weekly. With them the priced
@@ -1546,7 +1553,7 @@ Three numbers that are easy to conflate, and are not the same thing:
 
 | Number | What it is |
 |---|---|
-| **1380 s** (`pr`) | the RUN budget: the work the profile TOML declares — the ARMS *and* the background nemesis phase the driver walks before them. `tests/budget.rs` proves Σ(derived deadline of every declared arm) + Σ(one graded round per scheduled probe, one connect and acknowledgement window per location sent into a fault, a read's pause, resume, entry and met check per slot that may read into a `REQ` fault, plus the teardown round) + margin fits it |
+| **1380 s** (`pr`) | the RUN budget: the work the profile TOML declares — the ARMS *and* the background nemesis phase the driver walks before them. `tests/budget.rs` proves Σ(derived deadline of every declared arm) + Σ(one graded round per scheduled probe, one connect and acknowledgement window per location sent into a fault, a read's pause, resume, met check and entry per slot that may read into a `REQ` fault, plus the teardown round) + margin fits it |
 | **24m** | the inner DEADLINE, the budget plus twice the margin so a hung run is killed with time left to finalise. `run-with-deadline.sh` prints which bound fired and its number, where a bare `timeout` would leave an anonymous 124 |
 | **26 / 65 min** | the drive step's cap and the job's |
 
