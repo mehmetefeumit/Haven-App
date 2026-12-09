@@ -1,6 +1,10 @@
 # Launch responsiveness: findings and proposal
 
-Status: PROPOSAL, not implemented. Investigated at commit `f2f84bd`.
+Status: implemented in part; section 12 records what was built, what was
+not, and where the build departs from the proposal. Sections 1 to 11 are
+the investigation at commit `f2f84bd` and the proposal as reviewed, left as
+written: their line numbers and "today" describe that commit, not the
+current tree.
 
 How to read the evidence:
 
@@ -916,3 +920,161 @@ only latitude and longitude onward
 position can be published as the current one. VERIFIED as far as those two
 sites; whether anything later bounds it was not traced. This proposal does
 not change it, and W2.2 must not widen it.
+
+## 12. Implementation record
+
+What follows was built from this proposal. **Nothing here ran on a device or
+an emulator, and no launch time was measured**: every gain is the removal of
+a wait read in the code, not a measured saving. Each item was implemented by
+one agent and checked by an independent reviewer; the reviewers' findings
+that changed the work are noted where they apply.
+
+Owner decisions taken: **D1** yes (restore the last-selected circle); **D2**
+keep today's visibility window; **D7** no (the iOS cached fix is not read
+for display). D3, D4, D5, D6 and D8 were not asked and nothing was built for
+them.
+
+### 12.1 Status of each item
+
+| Item | Status | Where |
+|---|---|---|
+| W0 timeline marks | Built | `haven/lib/src/utils/startup_timeline.dart`, `haven-core/src/nostr/mls/open_timings.rs` |
+| W0 device capture | **Not done** | needs a device |
+| W1 (all four parts) | Built | `providers/circles_provider.dart` and the consumers W1.3 names |
+| W2.1 scrim and error | Built | `pages/map/map_page.dart` |
+| W2.2 cached position | Built, Android only (D7) | `GeolocatorLocationService.lastKnownPositionForDisplay` |
+| W2.3 opening view | Built | `pages/map/map_page.dart` |
+| W2.4 restore selection | Built (D1) | `haven-core/src/circle/storage_selection.rs`, `CircleSelectionController` |
+| W2.5 names in one read | Built | `_withEffectiveNames` |
+| W2.6 visibility window | No change (D2) | |
+| W2.7 "Initializing…" | Built | `MapPage.displayPoint` |
+| W3.1 hand-back on request | Built | `services/mls_session_handover.dart`, `background_location_task.dart` |
+| W3.2 release by notification | Built | `wait_for_session_release` |
+| W3.3 list before the session | **Built differently** | 12.2 |
+| W3.4 early open | **Not built** | 12.2 |
+| W4.1 awaits together | **Not built** | 12.2 |
+| W4.2 identity probe | Built | `loadInitialOnboardingFlags` |
+| W4.3 reset latch | Built | `storage_reset.rs` |
+| W4.4 tile eviction and bump | Built | `utils/after_first_frame.dart`, the tile cache's read |
+| W4.5 one stream start | Built, Android only | `providers/background_location_provider.dart` |
+| W4.6 Baseline Profile | **Not done** | needs a device to record the profile |
+| W5.1 one lock hold | Built | `SessionManager::read_groups` |
+| W5.2 key derivation | Not asked (D4) | |
+| W5.3 upstream request | **Not done** | an ask of another project is the owner's to send |
+| W6.1 connect wait | Built, with a fix found in review | 12.3 |
+| W6.2 invitations | Built | 12.4 |
+| W6.3 first fix on Android | Not asked (D5) | |
+| W7 tests | Built with each item | |
+
+### 12.2 Where the build departs from the proposal
+
+- **W2.6 / D2.** There is no single "45 minutes" constant. A stored position
+  is fresh for 15 minutes in Rust (`LOCATION_FRESHNESS_TTL_SECS`) and stays
+  on the map for a further 30 in Dart
+  (`LocationSharingService.defaultCacheEvictionGrace`). Both are unchanged.
+- **W2.2.** The cached position is held to that same 30-minute grace for the
+  camera as well as the marker. The first build drew the marker only inside
+  the window but centred on a cached position of any age; the camera is
+  what asks the tile provider for tiles, so an old position would have told
+  that provider about a place Haven would otherwise never have asked about
+  (Rule 10). An over-age position is now dropped where it is read. The
+  accepted residual is recorded on `INV-L-ACCESS-GATE-PRECEDES-FIX`: a
+  cached position inside the window centres the map, so the tile provider
+  can receive requests for where the phone was up to 30 minutes ago.
+- **W2.7.** Section 5 calls the bridge call a pass-through. It is not: the
+  Rust constructor replaces a non-finite or out-of-range coordinate with
+  0.0. The rule is kept in Dart as `MapPage.displayPoint`.
+- **W3.3.** Not a two-phase open over one store handle. It is a read-only
+  preview of circle **names** (`haven-core/src/circle/names_preview.rs`): a
+  connection of its own, opened read-only and closed before the call
+  returns, that carries no id, roster or health, so nothing that publishes
+  or reads a position can be built on it. Consequences:
+  - the store gained a schema stamp (`PRAGMA user_version`, written last
+    and only ever raised), and the preview reads only a store stamped with
+    this build's value, so **the first launch after the upgrade previews
+    nothing** until the store's next full open;
+  - a store beside a hot rollback journal reads as unknown, and the journal
+    is left for the opener;
+  - only the selector shows the names, as rows that say "Still loading…"
+    and cannot be chosen. The circles sheet keeps its spinner;
+  - on Android the keyring store's own read can create its Keystore
+    wrapping key when that is missing, as the opener's read does. The
+    preview creates no keyring entry and no database key.
+  Invariants: `INV-D-CIRCLE-NAMES-PREVIEW-WRITES-NOTHING`,
+  `INV-D-CIRCLE-NAMES-PREVIEW-SHOWN-ONLY-AS-NAMES`.
+- **W3.4.** No early full open. `initialize()` cannot open without reaching
+  the stop-and-restart handover, and a second open path was ruled out. The
+  preview is the part that starts early.
+- **W3.1.** No new signal: the service answers the existing resumed signal.
+  The UI waits `sessionYieldTimeout` (5 s) for the release and only then
+  stops the service and waits `handoverTimeout` (20 s), so the worst case
+  is 25 s where it was 20. The launch gate's apply bound moved from 40 s to
+  45 s with it, and the API-34 lane's budget headroom is now 1 s. A cycle
+  that outlasts the service's drain bound keeps its manager, and that
+  resume falls back to the stop. Invariant:
+  `INV-K-ANDROID-SESSION-GIVEN-BACK-ONLY-BY-RELEASE-TO-A-FOREGROUND-IN-FRONT`.
+- **W4.1.** Not built. Its gain is unproven without W0's device capture
+  (several of those awaits are cached reads), and it reorders the one
+  sequence several guards and source-shape tests pin. Reordering it for an
+  unmeasured gain was not judged worth the risk.
+- **W4.4.** The eviction runs after the first frame or when 5 s pass with
+  none (`kFirstFrameFallback`), so a process that never paints still
+  enforces the retention.
+- **W0.** The proposal's "a no-op in release" for `dart:developer`
+  `Timeline` was not verified. The marks are fixed string literals with no
+  arguments either way (`INV-K-SESSION-OPEN-TIMINGS-ARE-BUCKETS-ONLY`,
+  `INV-K-SESSION-OPEN-TIMINGS-REACH-ONLY-THE-TRACE-TIMELINE`); MDK's exact
+  count of quarantined groups is dropped, not bucketed.
+- **D1.** The selection is three states (never chosen, the choice of no
+  circle, a circle) in a one-row table of the encrypted circle store, and a
+  trigger deletes it with its circle's row
+  (`INV-D-CIRCLE-SELECTION-ENDS-WITH-ITS-CIRCLE`). With nothing ever chosen
+  and exactly one circle, that circle is selected and not written back.
+  The owner-accepted consequence stands: a restored selection starts the
+  tile prefetch around that circle's members at every launch.
+
+### 12.3 W6.1: a defect the first build introduced, and its fix
+
+The first build issued each REQ when that REQ's own relays were up. A
+circle's REQ could then end, and move the circle's cursor, while the start
+was still waiting on another REQ's relay; the follow that ends the start
+then added the relays the circle had left within the day from that moved
+cursor, so what had been sent to those relays alone while the device was
+away was never asked for (Rule 12). The independent review found it. A
+start now lists each id on every relay it stands on, current and prior,
+before it issues anything, so the circle's first REQ covers both from the
+cursor the start began with.
+
+Two things follow and are recorded:
+
+- A circle with a dead relay among those it left within the day waits the
+  full 5 s for its own REQ, as a circle with a dead current relay does.
+- When a start cannot read a circle's prior routings and the follow can,
+  the follow adds them from the cursor as it stands by then
+  (`haven-core/SECURITY.md`, accepted residual).
+
+Finding F14 and row 7 of section 2 describe the wait on both pools, and F10
+a toggle that starts at false; both are true of `f2f84bd` only.
+
+### 12.4 W6.2: what was built and what was seen
+
+Gift wraps run on a handler chain of their own, so a replay of invitations
+no longer stands ahead of positions. F15's "seven days" is the replay with
+no inbox cursor; with one it is four.
+
+Seen while building it and **not changed**: every replayed wrap still
+crosses the bridge, with the identity secret, before Rust can say it was
+handled before, and a wrap that is not a resolved invitation is unwrapped
+again at every replay. Recognising a handled wrap before the bridge call,
+and keeping a record of the wraps that are not invitations, would remove
+that work. Both change the Rust intake and are possible follow-ups, not
+designed here.
+
+### 12.5 Not verified
+
+- Any behaviour on a device: the hand-back, the cached position, the
+  restored selection and the preview are proved by unit and widget tests
+  over injected clocks and fakes, and by Rust integration tests, not by a
+  run of the app.
+- Any launch time, before or after.
+- Everything in section 9 is still not determined.
