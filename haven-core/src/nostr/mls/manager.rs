@@ -605,6 +605,9 @@ pub struct SessionManager {
     /// background isolate) fails closed instead of hydrating a divergent epoch
     /// state. Held for the session's lifetime; never read after construction.
     _live_guard: LiveSessionGuard,
+    /// How long each stage of this session's open took, bucketed when MDK
+    /// reported it ([`Self::open_timings`]).
+    open_timings: super::open_timings::SessionOpenBuckets,
     /// Whether this session still owes the once-per-open recovery of what
     /// the engine handed back at the open ([`Self::take_open_recovery`]).
     open_recovery_owed: AtomicBool,
@@ -1475,6 +1478,7 @@ impl SessionManager {
         // MDK's pinned v1 (`SessionConfig::convergence_policy` doc), and `open`
         // refuses anything else.
         let session = AccountDeviceSession::open(config).map_err(map_mls_err)?;
+        let open_timings = super::open_timings::bucketed(session.open_timings());
         // Haven never enrols a circle in periodic self-update: key changes
         // happen on membership changes and explicit repair only, never on a
         // timer (MDK defaults to `EnabledForNewGroups`, and only its own
@@ -1558,6 +1562,7 @@ impl SessionManager {
             preview_peeler,
             message_store,
             _live_guard: live_guard,
+            open_timings,
             open_recovery_owed: AtomicBool::new(true),
             owed_advance: std::sync::Mutex::new(Vec::new()),
             #[cfg(any(test, feature = "test-utils"))]
@@ -1749,6 +1754,13 @@ impl SessionManager {
     #[must_use]
     pub const fn identity_pubkey(&self) -> PublicKey {
         self.identity_pubkey
+    }
+
+    /// How long each stage of this session's open took, to a fixed bucket
+    /// (`SessionOpenBuckets`): for ranking start-up work, never for a log.
+    #[must_use]
+    pub const fn open_timings(&self) -> super::open_timings::SessionOpenBuckets {
+        self.open_timings
     }
 
     /// The engine's stable member id for the local client (the account

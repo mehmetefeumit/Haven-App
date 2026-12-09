@@ -154,19 +154,19 @@ pub const COMMIT_SETTLE_WINDOW_SECS: u64 = 8;
 /// version where subscribe awaits relay confirmation.
 pub const RELAY_LIFECYCLE_OP_TIMEOUT_SECS: u64 = 10;
 
-/// Handshake grace (seconds) after `connect()` and before the first REQ.
+/// Handshake grace (seconds) after `connect()` and before a REQ.
 ///
 /// The engine waits this long for relay WebSocket handshakes to finish AFTER
 /// [`nostr_sdk::Client::connect`] (which only *spawns* per-relay connect tasks
-/// and returns immediately) and BEFORE issuing the first subscription REQ.
+/// and returns immediately) and BEFORE issuing a REQ: a start for each REQ's
+/// own relays and no other's, every other open for both pools together.
 ///
 /// `connect()` is fire-and-forget, so a REQ sent right after can hit a relay
-/// still mid-handshake; that relay's per-relay send then lands in the subscribe
-/// `Output.failed` set while the overall call still returns `Ok` — silently
-/// orphaning the subscription. This is a BOUNDED WAIT via
-/// [`nostr_sdk::Client::wait_for_connection`], which RETURNS EARLY as soon as the
-/// relays connect, giving the handshake time to complete so the first REQ has a
-/// live socket. It bounds a wait, NEVER the subscribe call itself — a bound on
+/// still mid-handshake: it lands in the subscribe `Output.failed` set while the
+/// call still returns `Ok`, or is only queued and the relay left out of the
+/// REQ's coverage. This is a BOUNDED WAIT on the pool's `wait_for_connection`
+/// (each relay's own, for a start), which RETURNS EARLY as soon as the relays
+/// connect. It bounds a wait, NEVER the subscribe call itself — a bound on
 /// the `verify_subscriptions` cold subscribe previously regressed engine start
 /// (run b7dba45) — so it cannot reintroduce that regression.
 ///

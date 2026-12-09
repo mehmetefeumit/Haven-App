@@ -2969,7 +2969,7 @@ fn the_live_planes_foreground_is_the_one_product_driver_and_the_open_repairs_a_r
             // A start into a burst is in the burst from before its first socket.
             && start
                 .find("ifburst{self.enter_burst(BurstKind::Background,ends)?;}")
-                .zip(start.find("self.connect_both().await;"))
+                .zip(start.find("self.dial_both().await;"))
                 .is_some_and(|(burst, connect)| burst < connect)
             && squash(fn_body(&core, "pub async fn start(").expect("start"))
                 == "{self.start_in(circles,inbox_relays,false,None).await}"

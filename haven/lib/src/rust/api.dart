@@ -6,9 +6,9 @@
 import 'frb_generated.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `acknowledged_by`, `answer_standing`, `answer`, `answer`, `answer`, `answer`, `ask_own_inbox_reads`, `build_relay_list_event_for`, `build_relay_list_unpublish_for`, `commit_event_to_json`, `convert_location_result`, `count`, `current_cache`, `current_picture_hash`, `delete_circles_db_files`, `delete_db_files`, `delete_mls_session_db_files`, `delete_tile_db_files`, `ensure_own_identity`, `failed`, `fetch_my_profile_at`, `foreground_claim`, `from_cached`, `from_report`, `from_state`, `get_or_create_circle_db_key`, `get_or_create_tiles_db_key`, `hex_to_npub`, `judge_key_packages`, `key_package_pass`, `keys_from_secret_bytes`, `leave_intent_stands`, `lifecycle_in`, `live_event_to_ffi`, `live_lifecycle_of`, `live_session_core`, `logscan_plant_token`, `lookup_relays`, `maintain_relay_list_category`, `maintenance_now_secs`, `mark_kp_slot_retirement_done`, `max_log_level`, `member_key_packages`, `mint_key_package`, `new`, `no_network`, `now_ms`, `now_secs`, `of`, `own_cached_view`, `own_profile_to_retract`, `own_relays_seeding_once`, `platform_init_keyring`, `profile_now_secs`, `profile_picture_delay`, `profile_stamp_lists`, `profile_view`, `pubkey_of`, `publish_and_promote`, `publishing`, `redact_directory_err`, `redact_profile_err`, `refusal_of`, `reinstall_after_timed_out_stop`, `relay_list_pass`, `relay_list_targets`, `relay_list_wire_kind`, `remove_circles_db_key`, `remove_file_strict`, `remove_keyring_entry`, `remove_keyring_key`, `remove_mls_session_db_key`, `remove_tiles_db_key`, `retain_own_events`, `retire_malformed_kp_slot`, `retract_kp_slots`, `run_blocking`, `serialized_event`, `since_timestamp`, `start_session_as`, `sync_reason_to_ffi`, `tile_err_to_string`, `unknown`, `usable_profile_pool`
+// These functions are ignored because they are not marked as `pub`: `acknowledged_by`, `answer_standing`, `answer`, `answer`, `answer`, `answer`, `ask_own_inbox_reads`, `build_relay_list_event_for`, `build_relay_list_unpublish_for`, `commit_event_to_json`, `convert_location_result`, `count`, `current_cache`, `current_picture_hash`, `delete_circles_db_files`, `delete_db_files`, `delete_mls_session_db_files`, `delete_tile_db_files`, `ensure_own_identity`, `failed`, `fetch_my_profile_at`, `foreground_claim`, `from_cached`, `from_report`, `from_state`, `get_or_create_circle_db_key`, `get_or_create_tiles_db_key`, `hex_to_npub`, `judge_key_packages`, `key_package_pass`, `keys_from_secret_bytes`, `leave_intent_stands`, `lifecycle_in`, `live_event_to_ffi`, `live_lifecycle_of`, `live_session_core`, `logscan_plant_token`, `lookup_relays`, `maintain_relay_list_category`, `maintenance_now_secs`, `mark_kp_slot_retirement_done`, `max_log_level`, `member_key_packages`, `mint_key_package`, `new`, `no_network`, `now_ms`, `now_secs`, `of`, `own_cached_view`, `own_profile_to_retract`, `own_relays_seeding_once`, `platform_init_keyring`, `profile_now_secs`, `profile_picture_delay`, `profile_stamp_lists`, `profile_view`, `pubkey_of`, `publish_and_promote`, `publishing`, `read_existing_circle_db_key`, `redact_directory_err`, `redact_profile_err`, `refusal_of`, `reinstall_after_timed_out_stop`, `relay_list_pass`, `relay_list_targets`, `relay_list_wire_kind`, `remove_circles_db_key`, `remove_file_strict`, `remove_keyring_entry`, `remove_keyring_key`, `remove_mls_session_db_key`, `remove_tiles_db_key`, `retain_own_events`, `retire_malformed_kp_slot`, `retract_kp_slots`, `run_blocking`, `serialized_event`, `since_timestamp`, `start_session_as`, `sync_reason_to_ffi`, `tile_err_to_string`, `unknown`, `usable_profile_pool`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `Driving`, `InMemoryStorage`, `KpMintPlan`, `KpRetirementInputs`, `KpRetirementTick`, `ProfileStampLists`, `StagedPublish`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `delete`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `exists`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `retrieve`, `store`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `delete`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `exists`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `retrieve`, `store`
 // These functions are ignored (category: IgnoreBecauseOwnerTyShouldIgnore): `default`, `default`
 
 /// Returns the per-process log handle for `value`, e.g. `circle#a91f3c`.
@@ -630,6 +630,43 @@ Future<SubscriptionHealthOutcomeFfi> maintainSubscriptionHealth({
 Future<bool> isSessionLive({required String dataDir}) =>
     RustLib.instance.api.crateApiIsSessionLive(dataDir: dataDir);
 
+/// Waits until no live MLS session is registered for `data_dir`
+/// ([`is_session_live`] reads `false`): `true` as soon as that is so, `false`
+/// when `timeout_ms` passes first. The release itself wakes the wait
+/// (`haven_core::nostr::mls::storage::wait_for_session_release`); nothing
+/// polls.
+///
+/// Async, with the timed wait in `haven-core`: a sync entry would hold a
+/// bridge worker thread for the whole wait.
+///
+/// Advisory, as [`is_session_live`] is: `true` does not make an open safe.
+///
+/// # Errors
+///
+/// Returns a fixed string if `data_dir` cannot be reduced to a canonical
+/// registry key — never `true`, which would be fail-open.
+Future<bool> waitForSessionRelease({
+  required String dataDir,
+  required int timeoutMs,
+}) => RustLib.instance.api.crateApiWaitForSessionRelease(
+  dataDir: dataDir,
+  timeoutMs: timeoutMs,
+);
+
+/// Reads the display names of `data_dir`'s circles from the encrypted circle
+/// store, once, without opening it for writing and without the MLS session
+/// (`haven_core::circle::circle_names_preview`).
+///
+/// It creates no file and no key, takes no part in the Rule-14 session
+/// handover, and can be called while another isolate holds the session.
+/// `known: false` covers every reason it cannot answer — the storage reset has
+/// not run in this process ([`reset_pre_v2_storage`]), no store or no key yet,
+/// a store another build wrote, a store busy past a short wait — and is never
+/// to be shown as "no circles". Infallible by type: there is no error string
+/// to inspect (Security Rule 8).
+Future<CircleNamesPreviewFfi> circleNamesPreview({required String dataDir}) =>
+    RustLib.instance.api.crateApiCircleNamesPreview(dataDir: dataDir);
+
 /// Force-stops and clears the process-global live-sync session so its
 /// `Arc<CoreCircleManager>` clones drop, letting another isolate acquire the
 /// Rule-14 [`LiveSessionGuard`] on the same `session.sqlite`.
@@ -818,6 +855,14 @@ abstract class CircleManagerFfi implements RustOpaqueInterface {
 
   /// Reads a circle's delivery-health timestamps.
   Future<CircleHealthFfi> circleHealth({required List<int> nostrGroupId});
+
+  /// Reads the circle the user last selected (owner decision D1), which
+  /// lives only in the encrypted circle store.
+  ///
+  /// # Errors
+  ///
+  /// Returns a fixed error string if the store cannot be read.
+  Future<CircleSelectionFfi> circleSelection();
 
   /// Removes the local circle row after a successful leave sequence, or
   /// for the `OrphanLocalOnly` plan.
@@ -1573,6 +1618,22 @@ abstract class CircleManagerFfi implements RustOpaqueInterface {
   /// `true` if seeding actually wrote rows; `false` if the sentinel was
   /// already set.
   Future<bool> seedRelayDefaultsIfUnseeded();
+
+  /// How long each stage of this manager's MLS session open took, to a
+  /// fixed bucket, the whole open first: for the start-up timeline, never
+  /// for a log. MDK's exact count of quarantined groups is not among it.
+  List<SessionOpenTimingFfi> sessionOpenTimings();
+
+  /// Stores the user's selection: the circle `mls_group_id` names, or, with
+  /// `None`, the choice of no circle. A selected circle's deletion returns
+  /// the selection to never chosen; nothing here can.
+  ///
+  /// # Errors
+  ///
+  /// Returns a fixed error string if the store cannot be written. An id
+  /// that names no circle is not an error: it is
+  /// [`CircleSelectionOutcomeFfi::UnknownCircle`].
+  Future<CircleSelectionOutcomeFfi> setCircleSelection({Uint8List? mlsGroupId});
 
   /// Sets or updates a contact.
   ///
@@ -3167,6 +3228,88 @@ class CircleMemberFfi {
           isAdmin == other.isAdmin;
 }
 
+/// The circle names a launch may show while the circle manager is still
+/// opening ([`circle_names_preview`]).
+///
+/// Names only: nothing here identifies a circle to any other call, so nothing
+/// can be published to, or read for, a row built from it.
+class CircleNamesPreviewFfi {
+  /// `false` when the store could not be read; `names` is then empty and
+  /// says nothing about how many circles there are.
+  final bool known;
+
+  /// One display name per circle the circle list will show, in its order.
+  final List<String> names;
+
+  /// The index in `names` of the stored circle selection, when it names a
+  /// listed circle.
+  final int? selected;
+
+  const CircleNamesPreviewFfi({
+    required this.known,
+    required this.names,
+    this.selected,
+  });
+
+  @override
+  int get hashCode => known.hashCode ^ names.hashCode ^ selected.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is CircleNamesPreviewFfi &&
+          runtimeType == other.runtimeType &&
+          known == other.known &&
+          names == other.names &&
+          selected == other.selected;
+}
+
+/// The circle the user last selected, as the encrypted circle store holds it
+/// (owner decision D1). Mirrors `haven_core::circle::CircleSelection`.
+class CircleSelectionFfi {
+  final CircleSelectionStateFfi state;
+
+  /// The selected circle's MLS group id: `Some` exactly when `state` is
+  /// [`CircleSelectionStateFfi::Circle`].
+  final Uint8List? mlsGroupId;
+
+  const CircleSelectionFfi({required this.state, this.mlsGroupId});
+
+  @override
+  int get hashCode => state.hashCode ^ mlsGroupId.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is CircleSelectionFfi &&
+          runtimeType == other.runtimeType &&
+          state == other.state &&
+          mlsGroupId == other.mlsGroupId;
+}
+
+/// What [`CircleManagerFfi::set_circle_selection`] did.
+enum CircleSelectionOutcomeFfi {
+  /// The selection is stored.
+  stored,
+
+  /// The id names no circle on this device: nothing was stored, and the
+  /// selection is as it was.
+  unknownCircle,
+}
+
+/// Which of its three states the stored circle selection is in
+/// ([`CircleSelectionFfi`]).
+enum CircleSelectionStateFfi {
+  /// Nothing was ever chosen, or the circle that was chosen is gone.
+  neverChosen,
+
+  /// The user chose to have no circle selected.
+  noCircle,
+
+  /// A circle: [`CircleSelectionFfi::mls_group_id`] names it.
+  circle,
+}
+
 /// Circle with its membership and member list (FFI-friendly).
 class CircleWithMembersFfi {
   /// The circle.
@@ -4490,6 +4633,31 @@ enum MemberLookupVerdictFfi {
   /// Some such relay did not answer in full: absence is unproven, so the
   /// lookup is worth retrying.
   lookupIncomplete,
+}
+
+/// The bucket a stage's duration fell in
+/// (`haven_core::nostr::mls::OpenDurationBucket`).
+enum OpenDurationBucketFfi {
+  /// Under 10 ms.
+  under10Ms,
+
+  /// 10 ms or more, under 30 ms.
+  under30Ms,
+
+  /// 30 ms or more, under 100 ms.
+  under100Ms,
+
+  /// 100 ms or more, under 300 ms.
+  under300Ms,
+
+  /// 300 ms or more, under 1 s.
+  under1S,
+
+  /// 1 s or more, under 3 s.
+  under3S,
+
+  /// 3 s or more.
+  atLeast3S,
 }
 
 /// How one own inbox relay answered the relay-list pass's read of this
@@ -5836,6 +6004,46 @@ enum SendHeldFfi {
 
   /// Nothing holds it.
   nothing,
+}
+
+/// A stage of the MLS session's open
+/// (`haven_core::nostr::mls::SessionOpenPhase`).
+enum SessionOpenPhaseFfi {
+  /// The whole open.
+  total,
+
+  /// Opening, keying and migrating the encrypted store.
+  storageOpen,
+
+  /// Building the engine.
+  engineBuild,
+
+  /// Listing and hydrating the stored groups.
+  groupHydration,
+}
+
+/// One stage of the session's open with the bucket its duration fell in
+/// ([`CircleManagerFfi::session_open_timings`]). Two fieldless enums: no
+/// duration and no count can cross here (Security Rule 15).
+class SessionOpenTimingFfi {
+  /// Which stage.
+  final SessionOpenPhaseFfi phase;
+
+  /// How long it took, bucketed.
+  final OpenDurationBucketFfi bucket;
+
+  const SessionOpenTimingFfi({required this.phase, required this.bucket});
+
+  @override
+  int get hashCode => phase.hashCode ^ bucket.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is SessionOpenTimingFfi &&
+          runtimeType == other.runtimeType &&
+          phase == other.phase &&
+          bucket == other.bucket;
 }
 
 /// Signed location event (FFI wrapper for outer event kind 445).
