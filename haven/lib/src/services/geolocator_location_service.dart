@@ -101,7 +101,7 @@ abstract class GeolocatorWrapper {
   });
 
   /// Gets the last known position — on Android from the platform
-  /// `LocationManager`, NEVER from Google Play Services. Both callers depend
+  /// `LocationManager`, NEVER from Google Play Services. Every caller depends
   /// on that route; see [DefaultGeolocatorWrapper.getLastKnownPosition].
   Future<geo.Position?> getLastKnownPosition();
 
@@ -1075,6 +1075,51 @@ class GeolocatorLocationService implements LocationService {
         'Please ensure location services are enabled.',
       );
     }
+  }
+
+  /// The position the operating system already has cached, for the map to
+  /// DRAW — a provisional "about here" until the first fresh fix — and for
+  /// nothing else. Android only; `null` on iOS, and `null` whenever there is
+  /// nothing to show.
+  ///
+  /// ## Never an input to a publish
+  ///
+  /// The answer is returned to the caller and kept nowhere in this service:
+  /// it is not written to [_lastStreamPosition], not added to the stream
+  /// [getLocationStream] returned, and no path here hands it to
+  /// [getCurrentLocation]. A cached position has no age limit on Android (it
+  /// is the system-wide last known position, possibly from before a reboot or
+  /// a flight), so it may be shown as provisional but must never be what a
+  /// circle is told.
+  ///
+  /// ## Reads the permission, never asks for it
+  ///
+  /// [GeolocatorWrapper.checkPermission] only — a drawing aid must not be
+  /// the thing that raises the OS prompt. Without the grant the cache is not
+  /// read at all. The caller owns the other half of the gate: the in-app
+  /// location disclosure must already be accepted (`MapPage._getLocation`),
+  /// which `scripts/ci/check_location_access_gate.sh` holds it to.
+  ///
+  /// ## An empty answer means nothing
+  ///
+  /// Deliberately NOT [_platformStillPermitsLocation], and it never calls
+  /// [_noteAccessLost]: that probe reads the same cache but treats `null` as
+  /// "access withdrawn" and drops the warm stream fix, which is right for a
+  /// publish about to be served and wrong here — a cache is legitimately
+  /// empty after a reboot, and looking at it must not cost a publish its fix
+  /// or put a "location is off" banner on a phone whose location is on.
+  Future<Position?> lastKnownPositionForDisplay() async {
+    // iOS has no display seed: its only stored fix is the native session's
+    // last Best fix, which is a publish input and stays one
+    // (`INV-L-IOS-PUBLISH-INPUT-BEST-PROFILE-ONLY`).
+    if (_isIOS) return null;
+    final permission = await _geolocator.checkPermission();
+    if (permission != geo.LocationPermission.whileInUse &&
+        permission != geo.LocationPermission.always) {
+      return null;
+    }
+    final position = await _geolocator.getLastKnownPosition();
+    return position == null ? null : _convertPosition(position);
   }
 
   /// Returns the single continuous position stream.
