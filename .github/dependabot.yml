@@ -170,9 +170,10 @@ updates:
       - dependency-name: "cgka-*"
       - dependency-name: "storage-sqlite"
       - dependency-name: "transport-nostr-*"
-      # nostr-relay-pool's async-wsocket resolves tokio-tungstenite 0.26, and
-      # haven-core and tooling/e2e/local-relay declare it only because that adds
-      # no crate; it moves with the nostr pool. Alone, a bump puts a second
+      # async-wsocket, under nostr-relay-pool (haven-core) and
+      # nostr-relay-builder (tooling/e2e/local-relay), resolves
+      # tokio-tungstenite 0.26; both roots declare it only because that adds no
+      # crate, so it moves with the nostr stack. Alone, a bump puts a second
       # tungstenite in the graph and breaks local-relay's error match (0.29's
       # `Error::Utf8(String)`). Cargo counts 0.y as the major: 0.27 on is held.
       - dependency-name: "tokio-tungstenite"
