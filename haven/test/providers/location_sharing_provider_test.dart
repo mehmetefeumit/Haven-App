@@ -24,6 +24,7 @@ import 'package:haven/src/services/circle_service.dart';
 import 'package:haven/src/services/identity_service.dart';
 import 'package:haven/src/services/location_service.dart';
 import 'package:haven/src/services/location_sharing_service.dart';
+import 'package:haven/src/services/profile_service.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../mocks/mock_circle_service.dart';
@@ -83,6 +84,7 @@ void main() {
     required Identity? identity,
     required List<MemberLocation> locations,
     Circle? circle,
+    MockProfileService? profiles,
   }) async {
     final mockIdentityService = _MockIdentityService(identity: identity);
     final selectedCircle = circle ?? TestCircleFactory.createCircle();
@@ -152,11 +154,14 @@ void main() {
         // resolves synchronously without waiting for circlesProvider.
         selectedCircleProvider.overrideWithValue(selectedCircle),
         // `_withEffectiveNames` (plan D6/F4) resolves each location's
-        // effective name via `ProfileService.getMemberProfile` whenever
-        // `publicProfilesEnabled` is on (the default) — override with a
-        // no-op mock so this self-exclusion test never reaches the real
-        // FFI-backed `NostrProfileService` (which needs a live keyring).
-        profileServiceProvider.overrideWithValue(MockProfileService()),
+        // effective name via `ProfileService.getCachedMemberProfiles`
+        // whenever `publicProfilesEnabled` is on (the default) — override
+        // with a mock (a no-op one unless the test supplies its own) so no
+        // test here reaches the real FFI-backed `NostrProfileService` (which
+        // needs a live keyring).
+        profileServiceProvider.overrideWithValue(
+          profiles ?? MockProfileService(),
+        ),
       ],
     );
     return container;
@@ -305,6 +310,134 @@ void main() {
       final result = await container.read(memberLocationsProvider.future);
 
       expect([for (final l in result) l.pubkey], [_otherPubkey]);
+    });
+  });
+
+  group('memberLocationsProvider — effective names', () {
+    Profile profile(String pubkey, {String? name, String? displayName}) =>
+        Profile(pubkeyHex: pubkey, name: name, displayName: displayName);
+
+    Future<Map<String, String?>> namesFor({
+      required MockProfileService profiles,
+      required Circle circle,
+    }) async {
+      final container = await buildContainer(
+        identity: null,
+        locations: [for (final m in circle.members) _makeLoc(m.pubkey)],
+        circle: circle,
+        profiles: profiles,
+      );
+      addTearDown(container.dispose);
+      final result = await container.read(memberLocationsProvider.future);
+      return {for (final l in result) l.pubkey: l.displayName};
+    }
+
+    test('one cached-profile read names every marker, however many members '
+        'the circle has', () async {
+      final profiles = MockProfileService()
+        ..memberProfiles[_selfPubkey] = profile(_selfPubkey, name: 'ana')
+        ..memberProfiles[_otherPubkey] = profile(_otherPubkey, name: 'ben')
+        ..memberProfiles[_anotherPubkey] = profile(_anotherPubkey, name: 'cy');
+      final circle = TestCircleFactory.createCircle(
+        members: [
+          TestCircleFactory.createMember(pubkey: _selfPubkey),
+          TestCircleFactory.createMember(pubkey: _otherPubkey),
+          TestCircleFactory.createMember(pubkey: _anotherPubkey),
+        ],
+      );
+
+      final names = await namesFor(profiles: profiles, circle: circle);
+
+      expect(names, {
+        _selfPubkey: 'ana',
+        _otherPubkey: 'ben',
+        _anotherPubkey: 'cy',
+      });
+      // One hop for the whole emission: the per-member read made the markers
+      // wait on one store round trip per person.
+      final reads = [
+        for (final call in profiles.methodCalls)
+          if (call.method == 'getCachedMemberProfiles' ||
+              call.method == 'getMemberProfile')
+            call,
+      ];
+      expect(
+        [for (final call in reads) call.method],
+        ['getCachedMemberProfiles'],
+      );
+      expect(
+        reads.single.args['pubkeyHexes'],
+        unorderedEquals([_selfPubkey, _otherPubkey, _anotherPubkey]),
+      );
+    });
+
+    test('a petname beats the profile, a display name beats the handle, and '
+        'a member with neither stays unnamed', () async {
+      final profiles = MockProfileService()
+        ..memberProfiles[_selfPubkey] = profile(
+          _selfPubkey,
+          name: 'handle',
+          displayName: 'Profile Name',
+        )
+        ..memberProfiles[_otherPubkey] = profile(
+          _otherPubkey,
+          name: 'handle',
+          displayName: 'Shown Name',
+        );
+      final circle = TestCircleFactory.createCircle(
+        members: [
+          TestCircleFactory.createMember(
+            pubkey: _selfPubkey,
+            displayName: 'Petname',
+          ),
+          TestCircleFactory.createMember(pubkey: _otherPubkey),
+          TestCircleFactory.createMember(pubkey: _anotherPubkey),
+        ],
+      );
+
+      final names = await namesFor(profiles: profiles, circle: circle);
+
+      expect(names, {
+        _selfPubkey: 'Petname',
+        _otherPubkey: 'Shown Name',
+        // No petname and no cached profile: the marker keeps its
+        // pubkey-derived fallback, never the raw pubkey as a name.
+        _anotherPubkey: null,
+      });
+    });
+
+    test('a profile cached under another letter case does not name the '
+        'marker — the key is matched exactly, as before', () async {
+      final upper = _otherPubkey.toUpperCase();
+      final profiles = MockProfileService()
+        ..memberProfiles[upper] = profile(upper, name: 'shouty');
+      final circle = TestCircleFactory.createCircle(
+        members: [TestCircleFactory.createMember(pubkey: _otherPubkey)],
+      );
+
+      final names = await namesFor(profiles: profiles, circle: circle);
+
+      expect(names, {_otherPubkey: null});
+    });
+
+    test('a cached-profile read that fails still draws every marker, with '
+        'the petnames it already had', () async {
+      final profiles = MockProfileService()
+        ..shouldThrowOnGetCachedMemberProfiles = true
+        ..memberProfiles[_otherPubkey] = profile(_otherPubkey, name: 'ben');
+      final circle = TestCircleFactory.createCircle(
+        members: [
+          TestCircleFactory.createMember(
+            pubkey: _selfPubkey,
+            displayName: 'Petname',
+          ),
+          TestCircleFactory.createMember(pubkey: _otherPubkey),
+        ],
+      );
+
+      final names = await namesFor(profiles: profiles, circle: circle);
+
+      expect(names, {_selfPubkey: 'Petname', _otherPubkey: null});
     });
   });
 
