@@ -171,10 +171,6 @@ Future<void> main() async {
   final showStorageResetNotice = await decideStorageResetNotice(dataDir);
   await clearCircleScopedPrefsIfResetOwes(prefs, dataDir);
 
-  // Computed once and reused by `loadInitialOnboardingFlags` below, so secure
-  // storage is read only once at startup.
-  final hasExistingIdentity = await _probeHasNostrIdentity();
-
   // One-time migration: destroy the legacy BuiltInMapCachingProvider plaintext
   // cache so its unencrypted tile files are removed from disk. Gated by a
   // SharedPreferences flag so this runs exactly once per install.
@@ -241,7 +237,7 @@ Future<void> main() async {
   }
 
   final initialFlags = await loadInitialOnboardingFlags(
-    hasIdentity: hasExistingIdentity,
+    hasIdentity: _probeHasNostrIdentity,
   );
   final initialThemeMode = await loadInitialThemeMode();
   final initialMapStyle = await loadInitialMapStyle();
@@ -346,7 +342,8 @@ Future<void> main() async {
 
 /// Probes secure storage directly for the presence of a saved Nostr
 /// identity, without constructing a full `NostrIdentityService` (there is
-/// no Riverpod container yet at this point in `main()`).
+/// no Riverpod container yet at this point in `main()`). Run only for an
+/// install with no onboarding flag stored: see [loadInitialOnboardingFlags].
 ///
 /// Best-effort: a read that fails is logged generically and answers "no
 /// identity", which routes an install with no onboarding flags to onboarding.
@@ -370,9 +367,13 @@ Future<bool> _probeHasNostrIdentity() async {
 /// Handles a one-time migration for users upgrading from versions that predate
 /// the onboarding feature: a genuine pre-onboarding install has an identity but
 /// has NEVER written any onboarding flag. If neither `completed` nor
-/// `intro_seen` is stored yet [hasIdentity] is `true`, the user already
+/// `intro_seen` is stored yet [hasIdentity] answers `true`, the user already
 /// onboarded before the feature existed and should skip straight to the main
 /// shell — all flags are flipped to `true`.
+///
+/// [hasIdentity] reads the identity secret from secure storage, and is asked
+/// only when neither flag is stored: with one stored its answer changes
+/// nothing, and every other launch would pay that read before its first frame.
 ///
 /// The `intro_seen == null` guard is load-bearing: a brand-new user on the
 /// current flow persists `intro_seen = true` before the create-identity screen
@@ -383,13 +384,15 @@ Future<bool> _probeHasNostrIdentity() async {
 /// display-name save, profile publish, relay seeding, and location disclosure.
 @visibleForTesting
 Future<OnboardingFlags> loadInitialOnboardingFlags({
-  required bool hasIdentity,
+  required Future<bool> Function() hasIdentity,
 }) async {
   final prefs = await SharedPreferences.getInstance();
 
   final storedCompleted = prefs.getBool(kOnboardingCompletedKey);
   final storedIntroSeen = prefs.getBool(kOnboardingIntroSeenKey);
-  if (storedCompleted == null && storedIntroSeen == null && hasIdentity) {
+  if (storedCompleted == null &&
+      storedIntroSeen == null &&
+      await hasIdentity()) {
     // Genuine pre-onboarding install (identity present, no onboarding flag
     // ever written) — flip every flag so they skip straight to the main shell.
     await prefs.setBool(kOnboardingIntroSeenKey, true);
@@ -398,10 +401,7 @@ Future<OnboardingFlags> loadInitialOnboardingFlags({
     // the user back into the old display-name step.
     await prefs.setBool(kOnboardingDisplayNameSetKey, true);
     await prefs.setBool(kOnboardingCompletedKey, true);
-    return const OnboardingFlags(
-      introSeen: true,
-      completed: true,
-    );
+    return const OnboardingFlags(introSeen: true, completed: true);
   }
 
   return OnboardingFlags(
