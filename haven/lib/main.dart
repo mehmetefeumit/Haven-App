@@ -17,6 +17,7 @@ import 'package:haven/src/constants/tile_cache_policy.dart';
 import 'package:haven/src/constants/tiles.dart';
 import 'package:haven/src/licenses/map_licenses.dart';
 import 'package:haven/src/network/pinned_tile_client.dart';
+import 'package:haven/src/providers/background_location_provider.dart';
 import 'package:haven/src/providers/debug_log_provider.dart';
 import 'package:haven/src/providers/locale_provider.dart';
 import 'package:haven/src/providers/map_style_provider.dart';
@@ -280,6 +281,9 @@ Future<void> main() async {
       (ref) => LocaleController(initialLocale),
     ),
     tileHttpClientProvider.overrideWithValue(tileHttpClient),
+    // Lets the background-sharing toggle start at the stored consent on
+    // Android, instead of `false` until its own load a turn later.
+    launchPreferencesProvider.overrideWithValue(prefs),
     tileCacheEnabledProvider.overrideWithValue(tileCacheEnabled),
     // Seeds whether MapShell owes the storage-reset notice this launch
     // (decided above, before any store was opened).

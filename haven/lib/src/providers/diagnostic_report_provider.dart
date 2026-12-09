@@ -485,7 +485,7 @@ Future<DiagnosticReport> _assemble(Ref ref) async {
     false => DisclosureState.notCurrent,
     null => DisclosureState.unknown,
   };
-  // Until loaded, the setting reads its initial `false`, not the user's
+  // Until loaded, the setting can read its initial `false`, not the user's
   // answer.
   await _orNull(ref.read(backgroundSharingLoadedProvider.future));
   final backgroundSharing = ref.read(backgroundSharingProvider);
