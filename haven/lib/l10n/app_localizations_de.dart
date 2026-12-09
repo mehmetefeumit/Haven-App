@@ -1443,7 +1443,7 @@ class AppLocalizationsDe extends AppLocalizations {
   String get circleSelectorLoadError => 'Kreise konnten nicht geladen werden';
 
   @override
-  String get circleSelectorStillLoading => 'Still loading…';
+  String get circleSelectorStillLoading => 'Wird noch geladen …';
 
   @override
   String get circleSelectorExpandedAnnouncement => 'Kreisliste ausgeklappt';
@@ -2471,9 +2471,11 @@ class AppLocalizationsDe extends AppLocalizations {
     String _temp0 = intl.Intl.pluralLogic(
       count,
       locale: localeName,
-      other: 'Dein ungefährer Standort, vor $countString Minuten',
-      one: 'Dein ungefährer Standort, vor 1 Minute',
-      zero: 'Dein ungefährer Standort, vor weniger als einer Minute',
+      other:
+          'Dein ungefährer Standort, zuletzt ermittelt vor $countString Minuten',
+      one: 'Dein ungefährer Standort, zuletzt ermittelt vor 1 Minute',
+      zero:
+          'Dein ungefährer Standort, zuletzt ermittelt vor weniger als einer Minute',
     );
     return '$_temp0';
   }

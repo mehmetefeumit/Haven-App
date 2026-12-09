@@ -1424,7 +1424,7 @@ class AppLocalizationsUr extends AppLocalizations {
   String get circleSelectorLoadError => 'حلقے لوڈ نہ ہو سکے';
 
   @override
-  String get circleSelectorStillLoading => 'Still loading…';
+  String get circleSelectorStillLoading => 'ابھی لوڈ ہو رہا ہے…';
 
   @override
   String get circleSelectorExpandedAnnouncement => 'حلقوں کی فہرست پھیلائی گئی';
@@ -2442,8 +2442,8 @@ class AppLocalizationsUr extends AppLocalizations {
       count,
       locale: localeName,
       other: 'آپ کا تخمینی مقام، $countString منٹ پہلے کا',
-      one: 'آپ کا تخمینی مقام، $countString منٹ پہلے کا',
-      zero: 'آپ کا تخمینی مقام، ایک منٹ سے بھی کم پہلے کا',
+      one: 'آپ کا تخمینی مقام، 1 منٹ پہلے کا',
+      zero: 'آپ کا تخمینی مقام، ایک منٹ سے کم پہلے کا',
     );
     return '$_temp0';
   }

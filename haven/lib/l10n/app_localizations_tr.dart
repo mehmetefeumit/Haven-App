@@ -1428,7 +1428,7 @@ class AppLocalizationsTr extends AppLocalizations {
   String get circleSelectorLoadError => 'Çevreler yüklenemedi';
 
   @override
-  String get circleSelectorStillLoading => 'Still loading…';
+  String get circleSelectorStillLoading => 'Hâlâ yükleniyor…';
 
   @override
   String get circleSelectorExpandedAnnouncement => 'Çevre listesi genişletildi';
@@ -2443,9 +2443,9 @@ class AppLocalizationsTr extends AppLocalizations {
     String _temp0 = intl.Intl.pluralLogic(
       count,
       locale: localeName,
-      other: 'Yaklaşık konumunuz, $countString dakika önce',
-      one: 'Yaklaşık konumunuz, 1 dakika önce',
-      zero: 'Yaklaşık konumunuz, bir dakikadan kısa süre önce',
+      other: 'Yaklaşık konumunuz, $countString dakika öncesine ait',
+      one: 'Yaklaşık konumunuz, 1 dakika öncesine ait',
+      zero: 'Yaklaşık konumunuz, bir dakikadan kısa süre öncesine ait',
     );
     return '$_temp0';
   }

@@ -1374,7 +1374,7 @@ class AppLocalizationsJa extends AppLocalizations {
   String get circleSelectorLoadError => 'サークルを読み込めませんでした';
 
   @override
-  String get circleSelectorStillLoading => 'Still loading…';
+  String get circleSelectorStillLoading => 'まだ読み込み中…';
 
   @override
   String get circleSelectorExpandedAnnouncement => 'サークルの一覧を開きました';

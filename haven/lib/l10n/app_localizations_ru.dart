@@ -1458,7 +1458,7 @@ class AppLocalizationsRu extends AppLocalizations {
   String get circleSelectorLoadError => 'Не удалось загрузить круги';
 
   @override
-  String get circleSelectorStillLoading => 'Still loading…';
+  String get circleSelectorStillLoading => 'Ещё загружается…';
 
   @override
   String get circleSelectorExpandedAnnouncement => 'Список кругов развёрнут';
@@ -2500,11 +2500,15 @@ class AppLocalizationsRu extends AppLocalizations {
     String _temp0 = intl.Intl.pluralLogic(
       count,
       locale: localeName,
-      other: 'Ваше примерное местоположение, $countString минуты назад',
-      many: 'Ваше примерное местоположение, $countString минут назад',
-      few: 'Ваше примерное местоположение, $countString минуты назад',
-      one: 'Ваше примерное местоположение, $countString минуту назад',
-      zero: 'Ваше примерное местоположение, меньше минуты назад',
+      other:
+          'Ваше примерное местоположение, определено $countString минуты назад',
+      many:
+          'Ваше примерное местоположение, определено $countString минут назад',
+      few:
+          'Ваше примерное местоположение, определено $countString минуты назад',
+      one:
+          'Ваше примерное местоположение, определено $countString минуту назад',
+      zero: 'Ваше примерное местоположение, определено меньше минуты назад',
     );
     return '$_temp0';
   }

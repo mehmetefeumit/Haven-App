@@ -1450,7 +1450,7 @@ class AppLocalizationsPt extends AppLocalizations {
   String get circleSelectorLoadError => 'Falha ao carregar os círculos';
 
   @override
-  String get circleSelectorStillLoading => 'Still loading…';
+  String get circleSelectorStillLoading => 'Ainda carregando…';
 
   @override
   String get circleSelectorExpandedAnnouncement =>
@@ -2491,10 +2491,10 @@ class AppLocalizationsPt extends AppLocalizations {
     String _temp0 = intl.Intl.pluralLogic(
       count,
       locale: localeName,
-      other: 'Sua localização aproximada, há $countString minutos',
-      many: 'Sua localização aproximada, há $countString de minutos',
-      one: 'Sua localização aproximada, há 1 minuto',
-      zero: 'Sua localização aproximada, há menos de um minuto',
+      other: 'Sua localização aproximada, obtida há $countString minutos',
+      many: 'Sua localização aproximada, obtida há $countString de minutos',
+      one: 'Sua localização aproximada, obtida há 1 minuto',
+      zero: 'Sua localização aproximada, obtida há menos de um minuto',
     );
     return '$_temp0';
   }

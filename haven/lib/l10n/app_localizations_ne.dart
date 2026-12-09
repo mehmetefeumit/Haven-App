@@ -1427,7 +1427,7 @@ class AppLocalizationsNe extends AppLocalizations {
   String get circleSelectorLoadError => 'सर्कलहरू लोड गर्न सकिएन';
 
   @override
-  String get circleSelectorStillLoading => 'Still loading…';
+  String get circleSelectorStillLoading => 'अझै लोड हुँदै छ…';
 
   @override
   String get circleSelectorExpandedAnnouncement => 'सर्कल सूची विस्तार गरियो';
@@ -2453,8 +2453,8 @@ class AppLocalizationsNe extends AppLocalizations {
       count,
       locale: localeName,
       other: 'तपाईंको अनुमानित स्थान, $countString मिनेट अघिको',
-      one: 'तपाईंको अनुमानित स्थान, $countString मिनेट अघिको',
-      zero: 'तपाईंको अनुमानित स्थान, एक मिनेटभन्दा कम अघिको',
+      one: 'तपाईंको अनुमानित स्थान, १ मिनेट अघिको',
+      zero: 'तपाईंको अनुमानित स्थान, एक मिनेटभन्दा कम समय अघिको',
     );
     return '$_temp0';
   }

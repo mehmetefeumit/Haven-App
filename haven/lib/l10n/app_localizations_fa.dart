@@ -1426,7 +1426,7 @@ class AppLocalizationsFa extends AppLocalizations {
   String get circleSelectorLoadError => 'بارگذاری حلقه‌ها ناموفق بود';
 
   @override
-  String get circleSelectorStillLoading => 'Still loading…';
+  String get circleSelectorStillLoading => 'هنوز در حال بارگذاری…';
 
   @override
   String get circleSelectorExpandedAnnouncement => 'فهرست حلقه‌ها باز شد';
@@ -2437,9 +2437,9 @@ class AppLocalizationsFa extends AppLocalizations {
     String _temp0 = intl.Intl.pluralLogic(
       count,
       locale: localeName,
-      other: 'موقعیت تقریبی تو، $countString دقیقه پیش',
-      one: 'موقعیت تقریبی تو، $countString دقیقه پیش',
-      zero: 'موقعیت تقریبی تو، کمتر از یک دقیقه پیش',
+      other: 'موقعیت تقریبی تو، مربوط به $countString دقیقه پیش',
+      one: 'موقعیت تقریبی تو، مربوط به $countString دقیقه پیش',
+      zero: 'موقعیت تقریبی تو، مربوط به کمتر از یک دقیقه پیش',
     );
     return '$_temp0';
   }

@@ -305,7 +305,7 @@
   "circleSelectorPlaceholder": "Selecciona un círculo",
   "circleSelectorNewCircle": "Nuevo círculo",
   "circleSelectorLoadError": "No se pudieron cargar los círculos",
-  "circleSelectorStillLoading": "Still loading…",
+  "circleSelectorStillLoading": "Aún cargando…",
   "circleSelectorExpandedAnnouncement": "Lista de círculos expandida",
   "circleSelectorCollapsedAnnouncement": "Lista de círculos contraída",
   "circleDetailsButtonTooltip": "Detalles del círculo",
