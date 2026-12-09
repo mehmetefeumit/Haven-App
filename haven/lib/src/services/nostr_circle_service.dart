@@ -370,9 +370,7 @@ class NostrCircleService implements CircleService {
   Future<void> initialize() {
     // M10: refuse to (re-)open after a logout wipe — see [_wiped].
     if (_wiped) {
-      return Future.error(
-        const CircleServiceException('circle service was wiped'),
-      );
+      return Future.error(const CircleServiceWipedException());
     }
     // The session belongs to the foreground service until we are foregrounded
     // again — see [releaseForHandoff]. Fail closed rather than re-opening: one
@@ -473,7 +471,7 @@ class NostrCircleService implements CircleService {
         _initCompleter = null;
         completer.completeError(
           _wiped
-              ? const CircleServiceException('circle service was wiped')
+              ? const CircleServiceWipedException()
               : const SessionHandedOffException(),
         );
         return;

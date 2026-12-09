@@ -8,7 +8,9 @@
 /// `onLocationsChanged` throwing. This file proves it for the router's
 /// OTHER injected
 /// dependencies: a failing `circlesSnapshot` (used to resolve the circle for
-/// both Location and GroupUpdate events), a `parseLocation` that throws
+/// both Location and GroupUpdate events; the circle service is asked in its
+/// place, and the event is dropped only when that fails too), a
+/// `parseLocation` that throws
 /// (rather than returning null), a failing `reconcileRoster`, a failing
 /// `onGroupUpdated`, and a failing `onStatus`.
 ///
@@ -26,8 +28,9 @@ import 'package:haven/src/rust/api.dart';
 import 'package:haven/src/services/circle_service.dart';
 import 'package:haven/src/services/subscription_service.dart';
 
-/// None of the scenarios below fire a Welcome event, so the router should
-/// never touch its [CircleService]. `noSuchMethod` makes an unexpected call
+/// None of the scenarios below fire a Welcome event, so the router touches
+/// its [CircleService] only to resolve a circle its snapshot could not, and
+/// only where a scenario says so. `noSuchMethod` makes an unexpected call
 /// fail the test loudly (an [UnimplementedError]) instead of silently
 /// returning a mock default — mirrors the `_FakeEngine` convention in
 /// `nostr_subscription_service_test.dart`.
@@ -35,6 +38,17 @@ class _UnusedCircleService implements CircleService {
   @override
   dynamic noSuchMethod(Invocation invocation) =>
       throw UnimplementedError('unexpected call: ${invocation.memberName}');
+}
+
+/// A circle service whose own read answers with [circles], or fails.
+class _ReadableCircleService extends _UnusedCircleService {
+  _ReadableCircleService(this.circles);
+
+  final List<Circle>? circles;
+
+  @override
+  Future<List<Circle>> getVisibleCircles() async =>
+      circles ?? (throw const CircleServiceException('storage unavailable'));
 }
 
 Circle _circle(List<int> nostrGroupId) => Circle(
@@ -62,13 +76,77 @@ void main() {
   group(
     'LiveEventRouter — every injected dependency is independently guarded',
     () {
-    test(
-      'a circlesSnapshot failure drops a Location event instead of throwing',
-      () async {
+      // The snapshot is the circle list the UI reads, which fails while the
+      // session cannot be opened and stays failed until it is read again. The
+      // router's own read of the circle service is the one that still answers.
+      test(
+        'a circlesSnapshot failure is asked of the circle service: the '
+        'Location is ingested',
+        () async {
+          final circle = _circle(const [1, 2, 3]);
+          final ingested = <Circle>[];
+          var locationsChangedCalls = 0;
+          final router = LiveEventRouter(
+            circleService: () => _ReadableCircleService([circle]),
+            circlesSnapshot: () async =>
+                throw StateError('storage unavailable'),
+            secretBytes: () async => const [],
+            parseLocation: (content, sender) async => _decrypted(sender),
+            ingestLocation: (circle, decrypted) async => ingested.add(circle),
+            reconcileRoster: (circle) async {},
+            onLocationsChanged: () => locationsChangedCalls++,
+            onGroupUpdated: (_) {},
+            onInvitationReceived: () {},
+            onStatus: (_) {},
+          );
+
+          await router.handleEvent(
+            FfiRelayEvent(
+              kind: FfiRelayEventKind.location,
+              nostrGroupId: Uint8List.fromList(const [1, 2, 3]),
+              senderPubkey: 'peer',
+              content: '{}',
+            ),
+          );
+
+          expect(ingested, [circle]);
+          expect(locationsChangedCalls, 1);
+        },
+      );
+
+      test('a circlesSnapshot failure is asked of the circle service: the '
+          'GroupUpdate reconciles the roster', () async {
+        final circle = _circle(const [1, 2, 3]);
+        final reconciled = <Circle>[];
+        final router = LiveEventRouter(
+          circleService: () => _ReadableCircleService([circle]),
+          circlesSnapshot: () async => throw StateError('storage unavailable'),
+          secretBytes: () async => const [],
+          parseLocation: (content, sender) async => null,
+          ingestLocation: (circle, decrypted) async {},
+          reconcileRoster: (circle) async => reconciled.add(circle),
+          onLocationsChanged: () {},
+          onGroupUpdated: (_) {},
+          onInvitationReceived: () {},
+          onStatus: (_) {},
+        );
+
+        await router.handleEvent(
+          FfiRelayEvent(
+            kind: FfiRelayEventKind.groupUpdate,
+            nostrGroupId: Uint8List.fromList(const [1, 2, 3]),
+          ),
+        );
+
+        expect(reconciled, [circle]);
+      });
+
+      test('with the snapshot and the circle service both failing, a Location '
+          'event is dropped instead of throwing', () async {
         var ingestCalls = 0;
         var locationsChangedCalls = 0;
         final router = LiveEventRouter(
-          circleService: _UnusedCircleService.new,
+          circleService: () => _ReadableCircleService(null),
           circlesSnapshot: () async => throw StateError('storage unavailable'),
           secretBytes: () async => const [],
           parseLocation: (content, sender) async => _decrypted(sender),
@@ -97,26 +175,27 @@ void main() {
           reason: 'circle resolution failed — there is nothing to ingest into',
         );
         expect(locationsChangedCalls, 0);
-      },
-    );
+      });
 
-    test(
-      'a circlesSnapshot failure drops a GroupUpdate event instead of throwing',
-      () async {
-        var reconcileCalls = 0;
-        var groupUpdatedCalls = 0;
-        final router = LiveEventRouter(
-          circleService: _UnusedCircleService.new,
-          circlesSnapshot: () async => throw StateError('storage unavailable'),
-          secretBytes: () async => const [],
-          parseLocation: (content, sender) async => null,
-          ingestLocation: (circle, decrypted) async {},
-          reconcileRoster: (circle) async => reconcileCalls++,
-          onLocationsChanged: () {},
-          onGroupUpdated: (_) => groupUpdatedCalls++,
-          onInvitationReceived: () {},
-          onStatus: (_) {},
-        );
+      test(
+        'with the snapshot and the circle service both failing, a GroupUpdate '
+        'event is dropped instead of throwing',
+        () async {
+          var reconcileCalls = 0;
+          var groupUpdatedCalls = 0;
+          final router = LiveEventRouter(
+            circleService: () => _ReadableCircleService(null),
+            circlesSnapshot: () async =>
+                throw StateError('storage unavailable'),
+            secretBytes: () async => const [],
+            parseLocation: (content, sender) async => null,
+            ingestLocation: (circle, decrypted) async {},
+            reconcileRoster: (circle) async => reconcileCalls++,
+            onLocationsChanged: () {},
+            onGroupUpdated: (_) => groupUpdatedCalls++,
+            onInvitationReceived: () {},
+            onStatus: (_) {},
+          );
 
         await expectLater(
           router.handleEvent(

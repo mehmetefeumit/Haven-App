@@ -659,7 +659,11 @@ class _SheetContent extends ConsumerWidget {
         // user can dismiss by tapping the dimmed area. The members case
         // uses sliver-level dim (no scrim — sliver-on-sliver overlay
         // would require a new dependency).
+        //
+        // A re-read that fails keeps the list on hand: the error is for a
+        // list that was never read, and the empty state for one read empty.
         circlesAsync.when(
+          skipError: true,
           data: (circles) => _buildContent(
             context,
             ref,

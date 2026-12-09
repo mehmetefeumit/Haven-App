@@ -1516,9 +1516,10 @@ No FFI change.
   pattern the debounce exists to absorb was exactly what stopped it running — so a user
   reopening the app BECAUSE peers had vanished routinely got no repair. Order on resume is now:
   end the handoff → `_invalidateHandoffWindowPoison()` → re-anchor → heal → debounce. That
-  poison sweep is asymmetric on purpose: `circlesProvider` swallows every failure to `[]` and
-  caches it as a SUCCESSFUL answer, so a read that lost the race with the Android handoff is
-  undetectable afterwards and is invalidated unconditionally, while
+  poison sweep is asymmetric on purpose: `circlesProvider` is the circle list's only re-read on
+  the resume path, so it is invalidated unconditionally (it once cached a failed read as `[]`, a
+  successful answer nothing could detect; since 2026-12-09 it caches the failure and keeps showing
+  the last list read), while
   `relayPreferencesServiceProvider` and every relay list (Inbox, KeyPackage, Profile — and the
   profile-pool status and relay status built from them) do cache an `AsyncError` nothing
   else retries but cost FFI reads (and two publish-toggle writes) to rebuild, so only a cached
@@ -1690,7 +1691,8 @@ history.)*
   keeps growing, and a banner frozen at "about 7 minutes" for an hour is a worse lie than none.
   `refresh()` carries a generation fence so a slow storage read cannot overwrite a newer verdict.
 - **What "Repair" does today** (`sharingRepairProvider`, one injectable callback so A/B/C extend
-  it in one place): invalidates `circlesProvider` (a failed open leaves it cached at `[]`),
+  it in one place): invalidates `circlesProvider` (a failed open leaves it failed, on the last
+  list it read, until it is read again),
   re-anchors the live-sync subscriptions via `resumeAfterBackground()` — the only repair the
   analysis found actually recovers a relay-dropped REQ — re-runs `locationPublisherProvider`, and
   re-derives the health verdict. The button keeps its label while running (a bare spinner left the

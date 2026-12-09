@@ -514,6 +514,42 @@ class MapShell extends ConsumerStatefulWidget {
     _ => true,
   };
 
+  /// The circles a burst's session is started over; throws while they cannot
+  /// be read.
+  ///
+  /// Never none in their place: the scheduler keeps the circles it last read,
+  /// so a session started over none would be sealed into for circles it had
+  /// received nothing for. A throw is the coordinator's failed start, which
+  /// publishes nothing and is counted.
+  ///
+  /// A failed read on hand is asked again first. Backgrounded, nothing else
+  /// re-reads it before a session opens, and this start is what opens one.
+  @visibleForTesting
+  static Future<List<Circle>> rosterForBurstStart(ProviderContainer container) {
+    if (container.read(circlesProvider) is AsyncError) {
+      container.invalidate(circlesProvider);
+    }
+    return container.read(circlesProvider.future);
+  }
+
+  /// The circles the live-sync re-subscriber is first built over: [roster],
+  /// or none while it cannot be read.
+  ///
+  /// A roster that cannot be read must not fail the install. The install is
+  /// what puts the roster's listener in place, and that listener hands the
+  /// re-subscriber the roster the moment it is read: 500 ms later the engine
+  /// is on the circles. An install that gave up instead would leave them to
+  /// the heal's next tick, 90 s or more away and doubling.
+  @visibleForTesting
+  static Future<List<Circle>> liveSyncSeed(Future<List<Circle>> roster) async {
+    try {
+      return await roster;
+    } on Object {
+      // The read logged its own failure.
+      return const [];
+    }
+  }
+
   /// Whether a shell mounted under [lifecycle] leaves the location service's
   /// foreground hint as it is. Not in an iOS process still reading the
   /// `detached` seed: one no scene has connected to is dispatched no pause,
@@ -1742,15 +1778,17 @@ class _MapShellState extends ConsumerState<MapShell>
 
   /// Installs (or returns) the re-subscriber that owns every engine start.
   ///
-  /// Idempotent and RETRYABLE — every heal tick re-attempts it, so a transient
-  /// failure to read the circle roster (the Android handoff window, an identity
-  /// that has not resolved yet) costs one tick rather than the process.
+  /// Idempotent and RETRYABLE — every heal tick re-attempts it, so a failed
+  /// install costs one tick rather than the process. A circle roster that
+  /// cannot be read (the Android handoff window, an identity that has not
+  /// resolved yet) does not fail it ([MapShell.liveSyncSeed]).
   ///
   /// The re-subscriber is built from the circle snapshot ALONE, before any
   /// session exists: its `_running` set is the set the engine is WANTED to run,
   /// and `ensureRunning`'s full restart performs the first start from it.
   ///
-  /// Returns `null` when the snapshot could not be read.
+  /// Returns `null` when the install failed, or the shell was unmounted under
+  /// it.
   Future<LiveSyncResubscriber?> _ensureLiveSyncInstalled() {
     final installed = _liveSyncResubscriber;
     if (installed != null) {
@@ -1770,7 +1808,9 @@ class _MapShellState extends ConsumerState<MapShell>
           _liveSync ??
           ref.read<SubscriptionService>(subscriptionServiceProvider);
       _liveSync = engine;
-      final circles = await ref.read(circlesProvider.future);
+      final circles = await MapShell.liveSyncSeed(
+        ref.read(circlesProvider.future),
+      );
       if (!mounted) return null;
       final resubscriber = LiveSyncResubscriber(
         engine: engine,
@@ -2072,7 +2112,9 @@ class _MapShellState extends ConsumerState<MapShell>
       return null;
     }
     final engine = ref.read(subscriptionServiceProvider);
-    final circles = await ref.read(circlesProvider.future);
+    final circles = await MapShell.rosterForBurstStart(
+      ProviderScope.containerOf(context, listen: false),
+    );
     if (!mounted) return null;
     final inboxRelays = await ref.read(inboxRelaysProvider.future);
     if (!mounted) return null;
@@ -2194,12 +2236,12 @@ class _MapShellState extends ConsumerState<MapShell>
   /// An unchanged set is a no-op there, and this runs only when a handoff was
   /// genuinely in effect.
   ///
-  /// This replay reads `circlesProvider` while it may still hold the `[]` a
-  /// failed open during the handoff cached, so it DEPENDS on
-  /// [_invalidateHandoffWindowPoison] running immediately after it: the fresh
-  /// roster re-fires the same listener and supersedes the empty snapshot inside
-  /// the re-subscriber's own 500 ms debounce, before it can apply as a
-  /// "remove every circle" delta.
+  /// The replay is over the last roster READ. A read that failed while the
+  /// handoff held is an error that keeps that roster — or holds none, and
+  /// nothing is replayed — never an empty one that would apply as a "remove
+  /// every circle" delta. [_invalidateHandoffWindowPoison], run next, re-reads
+  /// the roster, and what it finds re-fires the same listener; the
+  /// re-subscriber's 500 ms debounce coalesces the two.
   void _endMlsSessionHandoff() {
     final service = ref.read(circleServiceProvider);
     if (service is! NostrCircleService) return;
@@ -2223,13 +2265,13 @@ class _MapShellState extends ConsumerState<MapShell>
   /// closed by design — and the providers built on it do not all fail the same
   /// way:
   ///
-  ///   * `circlesProvider` swallows EVERY failure to `[]` and caches it as a
-  ///     SUCCESSFUL answer. A read that lost that race leaves an empty circle
-  ///     list and a bare map, with no error anywhere, until the session next
-  ///     opens — and a refused open is not one. Nothing can detect it after
-  ///     the fact, so it is always re-read.
-  ///   * the relay-preference service and every relay list DO cache their
-  ///     failure, as an `AsyncError` that nothing else ever retries — the inbox
+  ///   * `circlesProvider` caches its failure too, and shows the last list it
+  ///     read in the failure's place — or, with none read, an error where the
+  ///     circles belong — until the session next opens, and a refused open is
+  ///     not one. It is re-read whether or not it failed: this is the resume
+  ///     path's only re-read of the circle list.
+  ///   * the relay-preference service and every relay list cache theirs as
+  ///     an `AsyncError` that nothing else ever retries — the inbox
   ///     list is what a full engine restart re-subscribes the gift-wrap REQ
   ///     with, so a stuck error there costs invitations, and a stuck
   ///     KeyPackage or Profile list leaves the Relays page unable to show or

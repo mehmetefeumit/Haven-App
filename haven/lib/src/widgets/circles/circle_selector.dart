@@ -88,7 +88,10 @@ class CircleSelector extends ConsumerWidget {
     final selectedCircle = ref.watch(selectedCircleProvider);
     final isOpen = ref.watch(circleDropdownOpenProvider);
 
+    // A re-read that fails keeps the list on hand: the error row is for a
+    // list that was never read.
     return circlesAsync.when(
+      skipError: true,
       data: (circles) => _DropdownBody(
         circles: circles,
         selectedCircle: selectedCircle,

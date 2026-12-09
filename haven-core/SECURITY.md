@@ -5218,9 +5218,9 @@ with the mechanism, 2026-09-09).** It described the rotation as cleared by every
 circle past the first slice on a device that backgrounds often has an
 **unbounded** gap. The resets were fixed at the source: `_rotation` now outlives
 `stopScheduling()`/`startScheduling()` **and** outlives an emission reporting
-nothing eligible (`circlesProvider` degrades any roster-read failure to `[]`, so
-an empty emission is as often a transient FFI/keyring error as a real
-departure), so neither a backgrounding nor a failed roster read re-phases whose
+nothing eligible, and a roster read that fails is no emission at all
+(`circlesProvider` fails, and the scheduler keeps the roster it holds), so
+neither a backgrounding nor a failed roster read re-phases whose
 turn it is. Three tests in
 `haven/test/providers/location_publish_scheduler_provider_test.dart` hold it: `a
 deferred circle is not deferred again by every resume`, `a transient empty roster

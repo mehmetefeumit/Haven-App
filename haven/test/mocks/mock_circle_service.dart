@@ -50,7 +50,9 @@ class MockCircleService implements CircleService {
   final List<Invitation> _invitations;
 
   /// Whether [getVisibleCircles] should throw an exception.
-  final bool shouldThrowOnGetCircles;
+  ///
+  /// Settable so a test can fail a re-read of a list that was read.
+  bool shouldThrowOnGetCircles;
 
   /// Whether [leaveCircle] should throw an exception.
   ///

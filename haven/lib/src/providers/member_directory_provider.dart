@@ -12,6 +12,7 @@ library;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:haven/src/providers/circles_provider.dart';
 import 'package:haven/src/providers/service_providers.dart';
+import 'package:haven/src/services/circle_service.dart' show Circle;
 import 'package:haven/src/services/member_directory_service.dart';
 
 /// The local directory of current co-members, loaded when the picker opens.
@@ -26,14 +27,21 @@ import 'package:haven/src/services/member_directory_service.dart';
 /// second walk of every circle's roster.
 ///
 /// Never resolves to an error — [MemberDirectoryService.loadDirectory]
-/// degrades to [MemberDirectory.empty] or [MemberDirectory.readFailed] instead.
+/// degrades to [MemberDirectory.empty] or [MemberDirectory.readFailed] instead,
+/// and a circle list that cannot be read is [MemberDirectory.readFailed] too.
 final AutoDisposeFutureProvider<MemberDirectory> memberDirectoryProvider =
     FutureProvider.autoDispose<MemberDirectory>((ref) async {
-  final circles = await ref.watch(circlesProvider.future);
-  return ref
-      .watch(memberDirectoryServiceProvider)
-      .loadDirectory(circles: circles);
-});
+      final List<Circle> circles;
+      try {
+        circles = await ref.watch(circlesProvider.future);
+      } on Object {
+        // The circle list's read logged its own failure.
+        return MemberDirectory.readFailed;
+      }
+      return ref
+          .watch(memberDirectoryServiceProvider)
+          .loadDirectory(circles: circles);
+    });
 
 /// The directory filtered by the family argument `query`, in rank order.
 ///

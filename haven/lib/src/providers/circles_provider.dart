@@ -10,6 +10,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:haven/src/providers/service_providers.dart';
 import 'package:haven/src/services/circle_service.dart';
+import 'package:haven/src/services/identity_service.dart';
 import 'package:haven/src/services/nostr_circle_service.dart';
 
 /// Provider for the list of visible circles.
@@ -17,16 +18,23 @@ import 'package:haven/src/services/nostr_circle_service.dart';
 /// Fetches circles from [CircleService] and makes them available
 /// reactively throughout the app.
 ///
-/// Returns an empty list if the service fails to initialize (e.g., keyring
-/// not available on the platform). This allows the UI to display gracefully
-/// even when the backend is unavailable.
+/// A read that fails is a failure, never an empty list: Riverpod keeps the
+/// last list read beside the error, so a reader that takes `valueOrNull`, or
+/// `when(skipError: true)`, goes on showing the circles the user is in, and
+/// one with nothing to keep shows that the list could not be read. Awaiting
+/// `.future` throws either way.
 ///
-/// That empty list is cached as an answer, so a failed read re-reads itself
-/// the next time the circle session opens: on Android the resume's open can
-/// lose the Rule-14 guard to the foreground service, and nothing else would
-/// ask again until the process died.
+/// A failed read re-reads itself the next time the circle session opens: on
+/// Android the resume's open can lose the Rule-14 guard to the foreground
+/// service, and nothing else would ask again until the process died.
+///
+/// One failure is an answer. With the service wiped by a logout, or no
+/// identity stored, there are no circles, and the empty list is returned as
+/// data: only data replaces the list an error keeps, and one identity's
+/// circles must not stay beside the next one's failed read.
 final circlesProvider = FutureProvider<List<Circle>>((ref) async {
   final circleService = ref.read(circleServiceProvider);
+  final identityService = ref.read(identityServiceProvider);
   // Taken before the read, so an open that completes while it fails counts.
   final reopened = circleService is NostrCircleService
       ? circleService.nextSessionOpen
@@ -46,9 +54,25 @@ final circlesProvider = FutureProvider<List<Circle>>((ref) async {
         }),
       );
     }
-    return [];
+    // By type and by the identity service's own answer, never by what the
+    // error says (Rule 8).
+    if (e is CircleServiceWipedException ||
+        await _noIdentityStored(identityService)) {
+      return const [];
+    }
+    rethrow;
   }
 });
+
+/// Whether storage says no identity is stored: `false` while it holds one or
+/// cannot say.
+Future<bool> _noIdentityStored(IdentityService identityService) async {
+  try {
+    return !await identityService.hasIdentity();
+  } on Object {
+    return false;
+  }
+}
 
 /// The local MLS epoch for one circle, or `null` when it cannot be read.
 ///
@@ -143,16 +167,17 @@ final selectedCircleIdProvider = StateProvider<List<int>?>((ref) => null);
 /// list always notifies — that is what propagates a removal to the tree.
 ///
 /// Returns `null` when no circle is selected or when the selected
-/// circle is no longer in the visible list (e.g., after leaving).
+/// circle is no longer in the visible list (e.g., after leaving). A re-read
+/// in flight, or one that failed, leaves the selection on the last list read:
+/// it is not what deselects a circle and removes its markers.
 final selectedCircleProvider = Provider<Circle?>((ref) {
   final selectedId = ref.watch(selectedCircleIdProvider);
   if (selectedId == null) return null;
 
-  final circlesAsync = ref.watch(circlesProvider);
-  return circlesAsync.whenOrNull(
-    data: (circles) =>
-        circles.where((c) => listEquals(c.mlsGroupId, selectedId)).firstOrNull,
-  );
+  final circles = ref.watch(circlesProvider).valueOrNull;
+  return circles
+      ?.where((c) => listEquals(c.mlsGroupId, selectedId))
+      .firstOrNull;
 });
 
 /// Whether the circle dropdown selector is currently expanded.

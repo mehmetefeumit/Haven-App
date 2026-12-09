@@ -22,15 +22,66 @@ import 'dart:math' as math;
 
 import 'package:fake_async/fake_async.dart';
 import 'package:flutter/widgets.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:haven/src/constants/location.dart';
 import 'package:haven/src/pages/map_shell.dart';
+import 'package:haven/src/providers/circles_provider.dart';
+import 'package:haven/src/providers/service_providers.dart';
+import 'package:haven/src/rust/api.dart' show FfiGroupSpec;
+import 'package:haven/src/services/circle_service.dart';
+import 'package:haven/src/services/identity_service.dart';
 import 'package:haven/src/services/live_sync_resubscriber.dart';
+import 'package:haven/src/services/subscription_service.dart';
+
+import '../mocks/mock_circle_service.dart';
 
 // The AST detectors for `map_shell.dart` live next door; a second copy here
 // would be a second thing to keep correct about the same source.
 import 'map_shell_burst_collaborators_test.dart'
     show assignmentsTo, conditionalArms, methodSource, namedArgumentsOf;
+
+/// An identity is stored, so a failed circle read is a failure.
+class _StoredIdentity extends Fake implements IdentityService {
+  @override
+  Future<bool> hasIdentity() async => true;
+}
+
+/// An engine that cannot be started until the MLS session can be opened, as
+/// the real one cannot: its factory needs the circle manager.
+class _SessionGatedEngine extends Fake implements SubscriptionService {
+  _SessionGatedEngine(this._sessionOpens);
+
+  final Completer<void> _sessionOpens;
+
+  /// The group set of every start that succeeded, in order.
+  final List<List<FfiGroupSpec>> startedWith = [];
+
+  @override
+  bool isRunning = false;
+
+  @override
+  bool get isPaused => false;
+
+  @override
+  Future<void> start({
+    required List<FfiGroupSpec> groups,
+    required List<String> inboxRelays,
+  }) async {
+    if (!_sessionOpens.isCompleted) throw StateError('no session');
+    startedWith.add(groups);
+    isRunning = true;
+  }
+
+  @override
+  Future<LiveSyncStopOutcome> stop({Future<void>? givenUp}) async {
+    isRunning = false;
+    return LiveSyncStopOutcome.stopped;
+  }
+
+  @override
+  Future<void> claimForeground() async {}
+}
 
 void main() {
   group('MapShell.shouldReanchorOnResume', () {
@@ -894,6 +945,112 @@ void main() {
     });
   });
 
+  // The install used to be handed `[]` for a roster that could not be read,
+  // and the roster that was read later reached the engine through the
+  // listener installed with it. A read that fails now throws, and an install
+  // that gave up on it would leave live receive to the heal's back-off.
+  group('a roster that cannot be read yet does not hold up live receive', () {
+    test('liveSyncSeed is the roster when it is read', () async {
+      final circle = TestCircleFactory.createCircle();
+      expect(await MapShell.liveSyncSeed(Future.value([circle])), [circle]);
+    });
+
+    test('a first read that fails and then succeeds starts live receive for '
+        'the circle, with no heal tick in between', () {
+      fakeAsync((async) {
+        final circle = TestCircleFactory.createCircle(
+          mlsGroupId: const [7, 7, 7],
+          nostrGroupId: const [4, 5, 6],
+        );
+        // The session cannot be opened: the roster read fails, and so does
+        // an engine start.
+        final sessionOpens = Completer<void>();
+        final service = MockCircleService(circles: [circle])
+          ..shouldThrowOnGetCircles = true;
+        final engine = _SessionGatedEngine(sessionOpens);
+        final container = ProviderContainer(
+          overrides: [
+            circleServiceProvider.overrideWithValue(service),
+            identityServiceProvider.overrideWithValue(_StoredIdentity()),
+          ],
+        );
+        addTearDown(container.dispose);
+
+        // `_installLiveSync`, as it is written: seed, build, listen.
+        late final LiveSyncResubscriber resubscriber;
+        unawaited(() async {
+          final circles = await MapShell.liveSyncSeed(
+            container.read(circlesProvider.future),
+          );
+          resubscriber = LiveSyncResubscriber(
+            engine: engine,
+            inboxRelays: () async => const ['wss://inbox.test'],
+            initialCircles: circles,
+            sessionWanted: () => true,
+          );
+          container.listen<AsyncValue<List<Circle>>>(circlesProvider, (
+            _,
+            next,
+          ) {
+            next.whenData(resubscriber.onCirclesChanged);
+          }, fireImmediately: true);
+          // The heal's own start, which fails as the read did.
+          await resubscriber.ensureRunning();
+        }());
+        async.flushMicrotasks();
+        addTearDown(() => resubscriber.dispose());
+        expect(
+          container.read(circlesProvider).hasError,
+          isTrue,
+          reason: 'premise: the first read failed',
+        );
+        expect(engine.isRunning, isFalse, reason: 'premise: so did the start');
+
+        // The session opens, and the list re-reads itself
+        // (`circles_provider_session_open_test.dart`).
+        sessionOpens.complete();
+        service.shouldThrowOnGetCircles = false;
+        container.invalidate(circlesProvider);
+        // The re-subscriber's own debounce: nowhere near a heal tick.
+        const debounce = Duration(milliseconds: 500);
+        expect(
+          debounce,
+          lessThan(const Duration(seconds: LiveSyncHealBackstop.minSecs)),
+        );
+        async.elapse(debounce);
+
+        expect(engine.isRunning, isTrue);
+        expect(engine.startedWith.last.map((g) => g.nostrGroupId.toList()), [
+          circle.nostrGroupId,
+        ], reason: 'live receive for the circle waited for the heal back-off');
+      });
+    });
+
+    test('the install seeds through it and listens behind it', () {
+      final body = methodSource(
+        File('lib/src/pages/map_shell.dart').readAsStringSync(),
+        className: '_MapShellState',
+        method: '_installLiveSync',
+      ).replaceAll(RegExp(r'\s+'), ' ');
+      final seed = body.indexOf(
+        'final circles = await '
+        'MapShell.liveSyncSeed(ref.read(circlesProvider.future));',
+      );
+      expect(seed, isNonNegative);
+      expect(
+        'circlesProvider.future'.allMatches(body).length,
+        1,
+        reason: 'a second, unguarded read would fail the install again',
+      );
+      expect(
+        body.indexOf('_liveSyncCirclesSub = ref.listenManual'),
+        greaterThan(seed),
+      );
+      expect(body, contains('next.whenData(_onLiveSyncCirclesChanged);'));
+      expect(body, contains('fireImmediately: true'));
+    });
+  });
+
   group('resume repairs before the debounce', () {
     late String resumeBody;
 
@@ -965,8 +1122,8 @@ void main() {
       expect(heal, greaterThan(invalidate));
     });
 
-    test('circlesProvider is always re-read, because it hides its failures',
-        () {
+    test('circlesProvider is always re-read, whether or not its last read '
+        'failed', () {
       final source = File('lib/src/pages/map_shell.dart').readAsStringSync();
       const signature = 'void _invalidateHandoffWindowPoison() {';
       final start = source.indexOf(signature);
@@ -974,18 +1131,18 @@ void main() {
       final body = source.substring(start, source.indexOf('\n  }', start));
       // Anchored at the method's OPENING BRACE, not merely "somewhere in the
       // body": an earlier version of this assertion passed with the call
-      // wrapped in `if (…hasError)`, which is precisely the bug — a poisoned
-      // `[]` is cached as a SUCCESS, so `hasError` is false and the sweep would
-      // never fire for the one provider that needs it most.
+      // wrapped in `if (…hasError)`. This is the resume path's only re-read of
+      // the circle list, so a list that was read before the pause would then
+      // never be read again on a resume.
       final afterBrace = body.substring(signature.length);
       expect(
         RegExp(r'^\n    ref\.invalidate\(circlesProvider\);')
             .hasMatch(afterBrace),
         isTrue,
-        reason: 'the circlesProvider invalidate must be the first statement of '
-            'the method and unconditional: it swallows EVERY failure to `[]` '
-            'and caches it as a successful answer, so a poisoned read is '
-            'undetectable after the fact',
+        reason:
+            'the circlesProvider invalidate must be the first statement of '
+            'the method and unconditional: it is the only re-read of the '
+            'circle list a resume makes, failed read or not',
       );
       // What it drops is proved on the helper itself
       // (relay_preferences_provider_test.dart): every relay list, not only

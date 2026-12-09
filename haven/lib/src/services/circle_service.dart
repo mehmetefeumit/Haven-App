@@ -43,6 +43,16 @@ class SessionHandedOffException extends CircleServiceException {
     : super('MLS session handed off to the background service');
 }
 
+/// Thrown by a service a logout has wiped: it never opens its store again.
+///
+/// Its own type so the circle list can answer "none", which is true once the
+/// identity is gone, where every other failed read is a failure — without
+/// reading an error string.
+class CircleServiceWipedException extends CircleServiceException {
+  /// Creates a [CircleServiceWipedException].
+  const CircleServiceWipedException() : super('circle service was wiped');
+}
+
 /// Thrown when creating a circle or accepting an invitation would push the
 /// account past `kMaxCirclesPerAccount` (`publish_stagger.dart`).
 ///
