@@ -5652,6 +5652,13 @@ impl CircleManager {
         }
     }
 
+    /// How long each stage of this manager's session open took, to a fixed
+    /// bucket ([`SessionManager::open_timings`]).
+    #[must_use]
+    pub fn session_open_timings(&self) -> crate::nostr::mls::SessionOpenBuckets {
+        self.session.open_timings()
+    }
+
     /// The circle the user last selected, as the store holds it
     /// ([`CircleStorage::circle_selection`]).
     ///

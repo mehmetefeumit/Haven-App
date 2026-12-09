@@ -38,6 +38,7 @@ mod kept_input;
 #[cfg(test)]
 pub(crate) mod ledger_test_support;
 mod manager;
+mod open_timings;
 mod retention;
 mod signer;
 pub mod storage;
@@ -65,6 +66,7 @@ pub(crate) use manager::{
 };
 #[cfg(any(test, feature = "test-utils"))]
 pub use manager::{HandBackStop, StoreFault, ORDER_PANIC_FOR_TEST};
+pub use open_timings::{OpenDurationBucket, SessionOpenBuckets, SessionOpenPhase};
 pub use retention::{bounded_retention_secs, RetentionBoundPeeler};
 pub use signer::HavenIdentityProofSigner;
 pub use storage::StorageConfig;

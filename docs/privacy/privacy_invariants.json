@@ -6770,6 +6770,48 @@
       "guards": []
     },
     {
+      "id": "INV-K-SESSION-OPEN-TIMINGS-ARE-BUCKETS-ONLY",
+      "title": "The MLS session's open timings leave Rust only as stage and duration-bucket enums",
+      "statement": "MDK reports how long its session open took by stage, with an exact count of the groups it quarantined. Haven keeps, at the open, only the fixed bucket each stage's duration falls in, and exposes them through one bridge read as pairs of fieldless enums. No duration and no count is kept or crosses the bridge, the quarantined-group count is dropped rather than bucketed, and no Rust log line carries the buckets. This becomes false if the bridge type gains a field that can carry a number, if a stage's raw duration or the quarantined count is stored or returned, or if the timings are logged. What this row does not hold is what Dart does with the buckets it reads.",
+      "status": "enforced",
+      "assertion_arb_keys": [],
+      "disclosure_arb_keys": [],
+      "non_arb_claims": [],
+      "doc_anchors": [
+        "haven-core/SECURITY.md#database-encryption"
+      ],
+      "symbols": [
+        {
+          "file": "haven-core/src/nostr/mls/open_timings.rs",
+          "symbol": "bucketed"
+        },
+        {
+          "file": "haven/rust_builder/src/api.rs",
+          "symbol": "SessionOpenTimingFfi"
+        }
+      ],
+      "tests": [
+        {
+          "file": "haven-core/src/nostr/mls/open_timings.rs",
+          "name": "each_bucket_starts_at_its_lower_bound_and_ends_just_under_the_next"
+        },
+        {
+          "file": "haven-core/src/nostr/mls/open_timings.rs",
+          "name": "each_stage_keeps_its_own_bucket_and_the_quarantined_count_goes_nowhere"
+        },
+        {
+          "file": "haven/rust_builder/src/api.rs",
+          "name": "the_session_open_timings_cross_as_stages_and_buckets_only"
+        },
+        {
+          "file": "haven/rust_builder/src/api.rs",
+          "name": "every_stage_and_bucket_crosses_as_its_namesake"
+        }
+      ],
+      "guards": [],
+      "note": "Added with the read itself (docs/LAUNCH_RESPONSIVENESS_PROPOSAL.md W0). MDK's own tracing event at the open carries the raw figures and has no subscriber: scripts/ci/check_no_tracing_sink.sh."
+    },
+    {
       "id": "INV-K-M5-SELF-UPDATE-DISABLED",
       "title": "Leaf keys do not rotate on a timer (M5)",
       "statement": "No production file drives an MLS re-key on a schedule. The self-update provider that once did was a documented no-op and was DELETED with Unit E. A self-update is made in exactly two ways: the explicit Repair action, which any member may take, rate-limited to once per circle per 24 h and reachable only from the foreground service layer; and the one post-join self-update MDK records at a join, made once by a foreground full drive after catch-up. So MLS epoch keys advance on a real membership change, one's own join or an explicit user repair - never periodically.",

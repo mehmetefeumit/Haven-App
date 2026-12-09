@@ -3367,6 +3367,19 @@ failed logout wipe (`tests/circle_names_preview.rs`, `circle::names_preview::tes
 `the_circle_names_preview_reads_the_managers_store_and_creates_nothing`,
 `the_circle_names_preview_debug_redacts_the_names_and_their_number`).
 
+**Session open timings.** MDK times its own session open
+(`AccountDeviceSession::open_timings`): the whole open, the store open, the
+engine build and the group hydration, with an exact count of the groups it
+quarantined. At the open Haven keeps only the bucket each of the four durations
+falls in — under 10, 30, 100 or 300 ms, under 1 s, under 3 s, or 3 s and more —
+and neither a duration nor the count. One read,
+`CircleManagerFfi::session_open_timings`, hands them to Dart as pairs of
+fieldless enums, for ranking start-up work; nothing in Rust logs them, and
+MDK's own `tracing` event with the raw figures has no subscriber
+(`check_no_tracing_sink.sh`) (`nostr::mls::open_timings::tests`,
+`the_session_open_timings_cross_as_stages_and_buckets_only`,
+`every_stage_and_bucket_crosses_as_its_namesake`).
+
 All keys are 32 bytes of `OsRng` output. `circles-v2.db` and `tiles-v2.db` apply
 the key raw (`PRAGMA key = "x'<64-hex>'"`, KDF bypassed). The MLS
 `session-v2.sqlite` key is provisioned differently (security F5): the keyring stores the raw 32

@@ -4275,6 +4275,19 @@ impl CircleManagerFfi {
         .await
     }
 
+    /// How long each stage of this manager's MLS session open took, to a
+    /// fixed bucket, the whole open first: for the start-up timeline, never
+    /// for a log. MDK's exact count of quarantined groups is not among it.
+    #[flutter_rust_bridge::frb(sync)]
+    #[must_use]
+    pub fn session_open_timings(&self) -> Vec<SessionOpenTimingFfi> {
+        self.inner
+            .session_open_timings()
+            .into_iter()
+            .map(Into::into)
+            .collect()
+    }
+
     /// Reads the circle the user last selected (owner decision D1), which
     /// lives only in the encrypted circle store.
     ///
@@ -14314,6 +14327,84 @@ pub async fn wait_for_session_release(data_dir: String, timeout_ms: u32) -> Resu
     .map_err(|_| "could not resolve the session database".to_string())
 }
 
+/// A stage of the MLS session's open
+/// (`haven_core::nostr::mls::SessionOpenPhase`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionOpenPhaseFfi {
+    /// The whole open.
+    Total,
+    /// Opening, keying and migrating the encrypted store.
+    StorageOpen,
+    /// Building the engine.
+    EngineBuild,
+    /// Listing and hydrating the stored groups.
+    GroupHydration,
+}
+
+/// The bucket a stage's duration fell in
+/// (`haven_core::nostr::mls::OpenDurationBucket`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenDurationBucketFfi {
+    /// Under 10 ms.
+    Under10Ms,
+    /// 10 ms or more, under 30 ms.
+    Under30Ms,
+    /// 30 ms or more, under 100 ms.
+    Under100Ms,
+    /// 100 ms or more, under 300 ms.
+    Under300Ms,
+    /// 300 ms or more, under 1 s.
+    Under1S,
+    /// 1 s or more, under 3 s.
+    Under3S,
+    /// 3 s or more.
+    AtLeast3S,
+}
+
+/// One stage of the session's open with the bucket its duration fell in
+/// ([`CircleManagerFfi::session_open_timings`]). Two fieldless enums: no
+/// duration and no count can cross here (Security Rule 15).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionOpenTimingFfi {
+    /// Which stage.
+    pub phase: SessionOpenPhaseFfi,
+    /// How long it took, bucketed.
+    pub bucket: OpenDurationBucketFfi,
+}
+
+impl
+    From<(
+        haven_core::nostr::mls::SessionOpenPhase,
+        haven_core::nostr::mls::OpenDurationBucket,
+    )> for SessionOpenTimingFfi
+{
+    fn from(
+        (phase, bucket): (
+            haven_core::nostr::mls::SessionOpenPhase,
+            haven_core::nostr::mls::OpenDurationBucket,
+        ),
+    ) -> Self {
+        use haven_core::nostr::mls::{OpenDurationBucket as B, SessionOpenPhase as P};
+        Self {
+            phase: match phase {
+                P::Total => SessionOpenPhaseFfi::Total,
+                P::StorageOpen => SessionOpenPhaseFfi::StorageOpen,
+                P::EngineBuild => SessionOpenPhaseFfi::EngineBuild,
+                P::GroupHydration => SessionOpenPhaseFfi::GroupHydration,
+            },
+            bucket: match bucket {
+                B::Under10Ms => OpenDurationBucketFfi::Under10Ms,
+                B::Under30Ms => OpenDurationBucketFfi::Under30Ms,
+                B::Under100Ms => OpenDurationBucketFfi::Under100Ms,
+                B::Under300Ms => OpenDurationBucketFfi::Under300Ms,
+                B::Under1S => OpenDurationBucketFfi::Under1S,
+                B::Under3S => OpenDurationBucketFfi::Under3S,
+                B::AtLeast3S => OpenDurationBucketFfi::AtLeast3S,
+            },
+        }
+    }
+}
+
 /// The circle names a launch may show while the circle manager is still
 /// opening ([`circle_names_preview`]).
 ///
@@ -15545,6 +15636,79 @@ mod maintenance_real_ffi_tests {
             (fresh.state, fresh.mls_group_id),
             (State::NeverChosen, None)
         );
+    }
+
+    /// The open's timings cross the bridge as stages and buckets only: every
+    /// stage once, the whole first, and a type with room for nothing else.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_session_open_timings_cross_as_stages_and_buckets_only() {
+        use super::{
+            OpenDurationBucketFfi as Bucket, SessionOpenPhaseFfi as Phase, SessionOpenTimingFfi,
+        };
+
+        let _keyring_guard = super::SHARED_KEYRING_TEST_LOCK.lock().await;
+        install_test_seams();
+        let dir = DataDir::new("open_timings");
+        let manager =
+            CircleManagerFfi::new(dir.as_str(), secret_bytes(&Keys::generate())).expect("open");
+
+        let timings = manager.session_open_timings();
+        assert_eq!(
+            timings
+                .iter()
+                .map(|timing| timing.phase)
+                .collect::<Vec<_>>(),
+            [
+                Phase::Total,
+                Phase::StorageOpen,
+                Phase::EngineBuild,
+                Phase::GroupHydration
+            ]
+        );
+        assert_eq!(timings, manager.session_open_timings(), "captured once");
+
+        // Naming every field, so a third one stops this compiling; and a byte
+        // apiece, so neither can come to carry a duration or a count.
+        let SessionOpenTimingFfi { phase, bucket } = timings[0];
+        let (_, _): (Phase, Bucket) = (phase, bucket);
+        assert_eq!(size_of::<Phase>(), 1);
+        assert_eq!(size_of::<Bucket>(), 1);
+        assert_eq!(size_of::<SessionOpenTimingFfi>(), 2);
+    }
+
+    /// Each core stage and bucket crosses as the one of the same name.
+    #[test]
+    fn every_stage_and_bucket_crosses_as_its_namesake() {
+        use super::{
+            OpenDurationBucketFfi as Bucket, SessionOpenPhaseFfi as Phase, SessionOpenTimingFfi,
+        };
+        use haven_core::nostr::mls::{OpenDurationBucket as B, SessionOpenPhase as P};
+
+        for (phase, crossed) in [
+            (P::Total, Phase::Total),
+            (P::StorageOpen, Phase::StorageOpen),
+            (P::EngineBuild, Phase::EngineBuild),
+            (P::GroupHydration, Phase::GroupHydration),
+        ] {
+            assert_eq!(
+                SessionOpenTimingFfi::from((phase, B::Under10Ms)).phase,
+                crossed
+            );
+        }
+        for (bucket, crossed) in [
+            (B::Under10Ms, Bucket::Under10Ms),
+            (B::Under30Ms, Bucket::Under30Ms),
+            (B::Under100Ms, Bucket::Under100Ms),
+            (B::Under300Ms, Bucket::Under300Ms),
+            (B::Under1S, Bucket::Under1S),
+            (B::Under3S, Bucket::Under3S),
+            (B::AtLeast3S, Bucket::AtLeast3S),
+        ] {
+            assert_eq!(
+                SessionOpenTimingFfi::from((P::Total, bucket)).bucket,
+                crossed
+            );
+        }
     }
 
     /// The names preview across the bridge, over the store the real manager
