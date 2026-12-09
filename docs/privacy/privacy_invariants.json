@@ -348,7 +348,7 @@
     {
       "id": "INV-L-ACCESS-GATE-PRECEDES-FIX",
       "title": "No coordinate is produced after location access is withdrawn",
-      "statement": "getCurrentLocation and getCurrentLocationFresh call _ensureAccessOrThrow before they read the cached stream position, before getLastKnownPosition() and before getCurrentPosition(), and both stored-coordinate shortcuts sit inside the granted branch; reordering the gate below any of those reads — a one-line change that still compiles and still passes the unit tests — falsifies this. The gate reads the permission GRANT, which on Android cannot see an app-op denial (`cmd appops set --uid UID android:fine_location deny` withholds location while every read still answers 'granted, precise', and does not kill the process; the package-scoped form without --uid does NOT withhold it, because AppOpsService short-circuits on a non-default UID mode and the permission sync leaves that at 'foreground'), so the cache read is additionally corroborated by _platformStillPermitsLocation: serving a stored coordinate when the platform has stopped answering getLastKnownPosition() falsifies this too.",
+      "statement": "getCurrentLocation and getCurrentLocationFresh call _ensureAccessOrThrow before they read the cached stream position, before getLastKnownPosition() and before getCurrentPosition(), and both stored-coordinate shortcuts sit inside the granted branch; reordering the gate below any of those reads — a one-line change that still compiles and still passes the unit tests — falsifies this. The gate reads the permission GRANT, which on Android cannot see an app-op denial (`cmd appops set --uid UID android:fine_location deny` withholds location while every read still answers 'granted, precise', and does not kill the process; the package-scoped form without --uid does NOT withhold it, because AppOpsService short-circuits on a non-default UID mode and the permission sync leaves that at 'foreground'), so the cache read is additionally corroborated by _platformStillPermitsLocation: serving a stored coordinate when the platform has stopped answering getLastKnownPosition() falsifies this too. One read sits outside that gate on purpose and is held to its own: lastKnownPositionForDisplay (Android only; iOS returns nothing) hands the map page the operating system's cached position to draw as a provisional own marker until the first fresh fix. It is read only after the in-app location disclosure is accepted and only when the permission is already whileInUse or always, it never prompts, and an empty answer is not an access loss. It is never a fix: the page keeps it in its own field, drops it when a fresh fix lands or access is lost, and draws it only while it is younger than LocationSharingService.defaultCacheEvictionGrace. Reading it before the disclosure or without the grant, raising the permission prompt for it, treating its empty answer as an access loss, or letting it reach the stream cache, obfuscatedLocationProvider, the position stream, the publisher or disk falsifies this.",
       "status": "enforced",
       "assertion_arb_keys": [],
       "disclosure_arb_keys": [],
@@ -361,12 +361,48 @@
         {
           "file": "haven/lib/src/services/geolocator_location_service.dart",
           "symbol": "_platformStillPermitsLocation"
+        },
+        {
+          "file": "haven/lib/src/services/geolocator_location_service.dart",
+          "symbol": "lastKnownPositionForDisplay"
+        },
+        {
+          "file": "haven/lib/src/pages/map/map_page.dart",
+          "symbol": "_readSeed"
         }
       ],
       "tests": [
         {
           "file": "haven/test/pages/map/map_page_location_access_test.dart",
           "name": "a fix held from BEFORE the outage is NOT drawn"
+        },
+        {
+          "file": "haven/test/pages/map/map_page_seed_test.dart",
+          "name": "the cached position never enters the publish path"
+        },
+        {
+          "file": "haven/test/pages/map/map_page_seed_test.dart",
+          "name": "the cache is not read before the location disclosure is accepted, and is read once it is"
+        },
+        {
+          "file": "haven/test/pages/map/map_page_seed_test.dart",
+          "name": "a declined disclosure never reads the cache"
+        },
+        {
+          "file": "haven/test/pages/map/map_page_seed_test.dart",
+          "name": "without the permission the cache is not read, and the seed adds no prompt of its own"
+        },
+        {
+          "file": "haven/test/pages/map/map_page_seed_test.dart",
+          "name": "losing location access clears it, and regaining access does not bring it back"
+        },
+        {
+          "file": "haven/test/services/geolocator_location_service_test.dart",
+          "name": "an empty cache is not an access loss: the warm stream fix a publish would be served from survives it"
+        },
+        {
+          "file": "haven/test/services/geolocator_location_service_test.dart",
+          "name": "what it returns is kept nowhere a publish reads from"
         },
         {
           "file": "haven/test/services/geolocator_location_service_test.dart",

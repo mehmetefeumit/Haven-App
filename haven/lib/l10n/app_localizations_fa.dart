@@ -2443,6 +2443,22 @@ class AppLocalizationsFa extends AppLocalizations {
   String get userLocationMarkerSemantics => 'نشانگر موقعیت تو';
 
   @override
+  String userLocationMarkerApproximateSemantics(int count) {
+    final intl.NumberFormat countNumberFormat =
+        intl.NumberFormat.decimalPattern(localeName);
+    final String countString = countNumberFormat.format(count);
+
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: 'موقعیت تقریبی تو، $countString دقیقه پیش',
+      one: 'موقعیت تقریبی تو، $countString دقیقه پیش',
+      zero: 'موقعیت تقریبی تو، کمتر از یک دقیقه پیش',
+    );
+    return '$_temp0';
+  }
+
+  @override
   String memberMarkerMinutesShort(int count) {
     final intl.NumberFormat countNumberFormat =
         intl.NumberFormat.decimalPattern(localeName);

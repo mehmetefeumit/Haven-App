@@ -2540,6 +2540,25 @@ class AppLocalizationsAr extends AppLocalizations {
   String get userLocationMarkerSemantics => 'علامة موقعك';
 
   @override
+  String userLocationMarkerApproximateSemantics(int count) {
+    final intl.NumberFormat countNumberFormat =
+        intl.NumberFormat.decimalPattern(localeName);
+    final String countString = countNumberFormat.format(count);
+
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: 'موقعك التقريبي، قبل $countString دقيقة',
+      many: 'موقعك التقريبي، قبل $countString دقيقة',
+      few: 'موقعك التقريبي، قبل $countString دقائق',
+      two: 'موقعك التقريبي، قبل دقيقتين',
+      one: 'موقعك التقريبي، قبل دقيقة واحدة',
+      zero: 'موقعك التقريبي، قبل أقل من دقيقة',
+    );
+    return '$_temp0';
+  }
+
+  @override
   String memberMarkerMinutesShort(int count) {
     final intl.NumberFormat countNumberFormat =
         intl.NumberFormat.decimalPattern(localeName);

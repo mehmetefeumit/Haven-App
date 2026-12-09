@@ -601,6 +601,7 @@
   "mapControlsRecenterFab": "自分の位置を中央に表示",
   "mapAttributionCreditsButton": "地図のクレジットとライセンス",
   "userLocationMarkerSemantics": "あなたの位置マーカー",
+  "userLocationMarkerApproximateSemantics": "{count, plural, =0{あなたのおおよその位置、1分以内の情報} other{あなたのおおよその位置、{count}分前の情報}}",
   "memberMarkerMinutesShort": "{count}m",
   "memberMarkerMinutesAgoSemantics": "{count, plural, other{{count}分前}}",
   "memberMarkerNamedSemantics": "{name} のメンバーマーカー",

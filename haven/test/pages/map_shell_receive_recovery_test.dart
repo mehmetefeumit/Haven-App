@@ -10,8 +10,8 @@
 ///
 /// The decisions that CAN be pure are pure statics on [MapShell] and are tested
 /// behaviourally. The rest is lifecycle wiring inside a `ConsumerState` that
-/// per CLAUDE.md cannot be pumped without the Rust bridge (`MapPage` reaches
-/// FFI in `initState`), so it is pinned over the source — the same fallback
+/// per CLAUDE.md cannot be pumped without the Rust bridge (the shell's
+/// start-up reaches it), so it is pinned over the source — the same fallback
 /// `map_shell_detached_release_test.dart` uses. Those assertions are written to
 /// fail if the wiring is removed, reordered, or widened.
 library;

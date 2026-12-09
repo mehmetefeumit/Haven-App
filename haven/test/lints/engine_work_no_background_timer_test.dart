@@ -187,6 +187,12 @@ const _networkChange =
 /// The reviewed timer and delay sites in `lib/`, by `path#Member`, with how
 /// many each holds.
 const _allowedSites = <String, int>{
+  // The provisional own marker's age redraw: one `setState` when its age
+  // reaches the next whole minute or the end of its draw window. Armed only
+  // while the operating system's cached position is on the map, cancelled by
+  // the first fresh fix, an access loss, a pause and disposal; never the
+  // engine, the network or the disk.
+  'lib/src/pages/map/map_page.dart#_MapPageState._armSeedAgeTick': 1,
   'lib/src/pages/map/map_page.dart#_MapPageState.build': 1,
   // Onboarding's retry of the stored-name read while secure storage cannot
   // be read: on screen only, a storage read and a preference read, never
@@ -298,7 +304,7 @@ const _allowedSites = <String, int>{
 
 /// The sum of [_allowedSites]: a second pin, so an edit that moves a count
 /// from one site to another is still a visible change of this number.
-const _allowedTotal = 51;
+const _allowedTotal = 52;
 
 /// The sites of [_allowedSites] that reach the MLS or the live-sync engine,
 /// reviewed by hand: the existing wakes. A timer's callback reaches through

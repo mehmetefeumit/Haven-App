@@ -550,6 +550,7 @@
   "mapControlsRecenterFab": "Volver a centrar en mi ubicación",
   "mapAttributionCreditsButton": "Créditos y licencia del mapa",
   "userLocationMarkerSemantics": "Marcador de tu ubicación",
+  "userLocationMarkerApproximateSemantics": "{count, plural, =0{Tu ubicación aproximada, de hace menos de un minuto} one{Tu ubicación aproximada, de hace {count} minuto} many{Tu ubicación aproximada, de hace {count} minutos} other{Tu ubicación aproximada, de hace {count} minutos}}",
   "memberMarkerMinutesShort": "{count}m",
   "memberMarkerMinutesAgoSemantics": "{count, plural, one{hace {count} minuto} many{hace {count} minutos} other{hace {count} minutos}}",
   "memberMarkerNamedSemantics": "Marcador de miembro de {name}",

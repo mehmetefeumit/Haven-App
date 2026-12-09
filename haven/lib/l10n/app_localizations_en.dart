@@ -2435,6 +2435,22 @@ class AppLocalizationsEn extends AppLocalizations {
   String get userLocationMarkerSemantics => 'Your location marker';
 
   @override
+  String userLocationMarkerApproximateSemantics(int count) {
+    final intl.NumberFormat countNumberFormat =
+        intl.NumberFormat.decimalPattern(localeName);
+    final String countString = countNumberFormat.format(count);
+
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: 'Your approximate location, from $countString minutes ago',
+      one: 'Your approximate location, from 1 minute ago',
+      zero: 'Your approximate location, from less than a minute ago',
+    );
+    return '$_temp0';
+  }
+
+  @override
   String memberMarkerMinutesShort(int count) {
     final intl.NumberFormat countNumberFormat =
         intl.NumberFormat.decimalPattern(localeName);

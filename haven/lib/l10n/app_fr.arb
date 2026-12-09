@@ -550,6 +550,7 @@
   "mapControlsRecenterFab": "Recentrer sur ma position",
   "mapAttributionCreditsButton": "Crédits et licence de la carte",
   "userLocationMarkerSemantics": "Marqueur de votre position",
+  "userLocationMarkerApproximateSemantics": "{count, plural, =0{Votre position approximative, il y a moins d'une minute} one{Votre position approximative, il y a {count} minute} many{Votre position approximative, il y a {count} minutes} other{Votre position approximative, il y a {count} minutes}}",
   "memberMarkerMinutesShort": "{count}m",
   "memberMarkerMinutesAgoSemantics": "{count, plural, one{il y a {count} minute} many{il y a {count} minutes} other{il y a {count} minutes}}",
   "memberMarkerNamedSemantics": "Marqueur du membre {name}",

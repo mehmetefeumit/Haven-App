@@ -550,6 +550,7 @@
   "mapControlsRecenterFab": "Konumuma yeniden ortala",
   "mapAttributionCreditsButton": "Harita katkıları ve lisansı",
   "userLocationMarkerSemantics": "Konum işaretiniz",
+  "userLocationMarkerApproximateSemantics": "{count, plural, =0{Yaklaşık konumunuz, bir dakikadan kısa süre önce} one{Yaklaşık konumunuz, 1 dakika önce} other{Yaklaşık konumunuz, {count} dakika önce}}",
   "memberMarkerMinutesShort": "{count}m",
   "memberMarkerMinutesAgoSemantics": "{count, plural, one{1 dakika önce} other{{count} dakika önce}}",
   "memberMarkerNamedSemantics": "{name} üye işareti",

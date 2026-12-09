@@ -601,6 +601,7 @@
   "mapControlsRecenterFab": "मेरे स्थान पर फिर केंद्रित करें",
   "mapAttributionCreditsButton": "मानचित्र क्रेडिट और लाइसेंस",
   "userLocationMarkerSemantics": "आपके स्थान का मार्कर",
+  "userLocationMarkerApproximateSemantics": "{count, plural, =0{आपका अनुमानित स्थान, एक मिनट से भी कम पहले का} one{आपका अनुमानित स्थान, {count} मिनट पहले का} other{आपका अनुमानित स्थान, {count} मिनट पहले का}}",
   "memberMarkerMinutesShort": "{count}m",
   "memberMarkerMinutesAgoSemantics": "{count, plural, one{1 मिनट पहले} other{{count} मिनट पहले}}",
   "memberMarkerNamedSemantics": "{name} का सदस्य मार्कर",

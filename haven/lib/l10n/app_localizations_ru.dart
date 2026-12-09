@@ -2506,6 +2506,24 @@ class AppLocalizationsRu extends AppLocalizations {
   String get userLocationMarkerSemantics => 'Маркер вашего местоположения';
 
   @override
+  String userLocationMarkerApproximateSemantics(int count) {
+    final intl.NumberFormat countNumberFormat =
+        intl.NumberFormat.decimalPattern(localeName);
+    final String countString = countNumberFormat.format(count);
+
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: 'Ваше примерное местоположение, $countString минуты назад',
+      many: 'Ваше примерное местоположение, $countString минут назад',
+      few: 'Ваше примерное местоположение, $countString минуты назад',
+      one: 'Ваше примерное местоположение, $countString минуту назад',
+      zero: 'Ваше примерное местоположение, меньше минуты назад',
+    );
+    return '$_temp0';
+  }
+
+  @override
   String memberMarkerMinutesShort(int count) {
     final intl.NumberFormat countNumberFormat =
         intl.NumberFormat.decimalPattern(localeName);

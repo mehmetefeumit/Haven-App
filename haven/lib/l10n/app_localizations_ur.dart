@@ -2447,6 +2447,22 @@ class AppLocalizationsUr extends AppLocalizations {
   String get userLocationMarkerSemantics => 'آپ کے مقام کا نشان';
 
   @override
+  String userLocationMarkerApproximateSemantics(int count) {
+    final intl.NumberFormat countNumberFormat =
+        intl.NumberFormat.decimalPattern(localeName);
+    final String countString = countNumberFormat.format(count);
+
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: 'آپ کا تخمینی مقام، $countString منٹ پہلے کا',
+      one: 'آپ کا تخمینی مقام، $countString منٹ پہلے کا',
+      zero: 'آپ کا تخمینی مقام، ایک منٹ سے بھی کم پہلے کا',
+    );
+    return '$_temp0';
+  }
+
+  @override
   String memberMarkerMinutesShort(int count) {
     final intl.NumberFormat countNumberFormat =
         intl.NumberFormat.decimalPattern(localeName);

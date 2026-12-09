@@ -601,6 +601,7 @@
   "mapControlsRecenterFab": "إعادة التوسيط على موقعي",
   "mapAttributionCreditsButton": "حقوق الخريطة والترخيص",
   "userLocationMarkerSemantics": "علامة موقعك",
+  "userLocationMarkerApproximateSemantics": "{count, plural, zero{موقعك التقريبي، قبل أقل من دقيقة} one{موقعك التقريبي، قبل دقيقة واحدة} two{موقعك التقريبي، قبل دقيقتين} few{موقعك التقريبي، قبل {count} دقائق} many{موقعك التقريبي، قبل {count} دقيقة} other{موقعك التقريبي، قبل {count} دقيقة}}",
   "memberMarkerMinutesShort": "{count}m",
   "memberMarkerMinutesAgoSemantics": "{count, plural, zero{قبل أقل من دقيقة} one{قبل دقيقة واحدة} two{قبل دقيقتين} few{قبل {count} دقائق} many{قبل {count} دقيقة} other{قبل {count} دقيقة}}",
   "memberMarkerNamedSemantics": "علامة العضو {name}",

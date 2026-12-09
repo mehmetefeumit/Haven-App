@@ -1134,8 +1134,8 @@ class MapShell extends ConsumerStatefulWidget {
   /// `Align` re-loosens those constraints so the card still shrink-wraps at
   /// ordinary scales instead of stretching to fill the screen.
   ///
-  /// Extracted as a pure static because `MapPage` reaches the Rust bridge in
-  /// `initState` and cannot be pumped in `flutter test` (CLAUDE.md), so this is
+  /// Extracted as a pure static because `MapShell`'s start-up reaches the Rust
+  /// bridge and it cannot be pumped in `flutter test` (CLAUDE.md), so this is
   /// what lets a widget test compose the REAL banner over the REAL sheet at
   /// the REAL offsets and hit-test the result.
   @visibleForTesting

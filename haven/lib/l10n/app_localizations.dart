@@ -3663,6 +3663,12 @@ abstract class AppLocalizations {
   /// **'Your location marker'**
   String get userLocationMarkerSemantics;
 
+  /// Accessibility label for the user's own PROVISIONAL location marker: the phone's last known position, drawn as a hollow ring while a fresh fix is still being acquired and replaced by the ordinary marker (userLocationMarkerSemantics) when it arrives. It must say two things: that the position is approximate (where the phone last was, not a current reading), and how old it is. {count} is that age in whole minutes; 0 means under a minute. The visible marker shows the same age as a short pill (memberMarkerMinutesShort).
+  ///
+  /// In en, this message translates to:
+  /// **'{count, plural, =0{Your approximate location, from less than a minute ago} =1{Your approximate location, from 1 minute ago} other{Your approximate location, from {count} minutes ago}}'**
+  String userLocationMarkerApproximateSemantics(int count);
+
   /// Compact age pill on a member marker for minutes, e.g. '5m'. The 'm' suffix is intentionally English (a compact time abbreviation).
   ///
   /// In en, this message translates to:

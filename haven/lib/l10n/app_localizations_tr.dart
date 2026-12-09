@@ -2448,6 +2448,22 @@ class AppLocalizationsTr extends AppLocalizations {
   String get userLocationMarkerSemantics => 'Konum işaretiniz';
 
   @override
+  String userLocationMarkerApproximateSemantics(int count) {
+    final intl.NumberFormat countNumberFormat =
+        intl.NumberFormat.decimalPattern(localeName);
+    final String countString = countNumberFormat.format(count);
+
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: 'Yaklaşık konumunuz, $countString dakika önce',
+      one: 'Yaklaşık konumunuz, 1 dakika önce',
+      zero: 'Yaklaşık konumunuz, bir dakikadan kısa süre önce',
+    );
+    return '$_temp0';
+  }
+
+  @override
   String memberMarkerMinutesShort(int count) {
     final intl.NumberFormat countNumberFormat =
         intl.NumberFormat.decimalPattern(localeName);

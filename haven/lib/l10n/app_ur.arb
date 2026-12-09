@@ -550,6 +550,7 @@
   "mapControlsRecenterFab": "میرے مقام پر دوبارہ مرکوز کریں",
   "mapAttributionCreditsButton": "نقشے کے کریڈٹس اور لائسنس",
   "userLocationMarkerSemantics": "آپ کے مقام کا نشان",
+  "userLocationMarkerApproximateSemantics": "{count, plural, =0{آپ کا تخمینی مقام، ایک منٹ سے بھی کم پہلے کا} one{آپ کا تخمینی مقام، {count} منٹ پہلے کا} other{آپ کا تخمینی مقام، {count} منٹ پہلے کا}}",
   "memberMarkerMinutesShort": "{count}m",
   "memberMarkerMinutesAgoSemantics": "{count, plural, one{1 منٹ پہلے} other{{count} منٹ پہلے}}",
   "memberMarkerNamedSemantics": "{name} کے رکن کا نشان",
