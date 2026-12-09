@@ -10,7 +10,10 @@
 #            name kept, which is restored through the Keychain identity;
 #   upgrade  the previous release's simulator build (its GitHub Release asset)
 #            onboards in its own words, the candidate is installed over it with
-#            its data kept, and starts on the same screen with the same name.
+#            its data kept, and starts on the same screen with the same name;
+#   baseline the same upgrade from v0.1.19, the last release whose identity
+#            key is a flutter_secure_storage_darwin 0.2.0 Keychain item, when
+#            the previous release is newer than it.
 #
 # tooling/e2e/ci/run-launch-gate-ios.sh runs the legs and the XCUITest bundle
 # in tooling/e2e/ios-launch-gate drives them; neither is part of the app.
@@ -55,15 +58,16 @@ jobs:
     runs-on: xcode-27
     # The job cap clears every step cap it can run plus the uncapped work:
     #   scanner 10 + app 45 + UI tests 15 + load check 5 + SDK check 5
-    #   + SQLCipher probe 5 + package 5 + boot 15 + drive 115 + egress release 5
+    #   + SQLCipher probe 5 + package 5 + boot 15 + drive 183 + egress release 5
     #   + verdict 5 + XCTest build 35 + XCTest run 10 + XCTest report 5
-    #   + scan 5 = 285 + uncapped 4.6 = 289.6 -> 295.
+    #   + scan 5 = 353 + uncapped 4.6 = 357.6 -> 360, GitHub's limit for a job
+    #   on a hosted runner, so a further leg needs a job of its own.
     # The uncapped work (job wall time less its capped steps) took 140-271 s
     # on this job's four pull-request runs, the worst one saving the Flutter
     # cache; none was a tag's, so the rounding leaves room for the simulator
     # app's upload, which only a tag makes.
     # job-uncapped-minutes: 4.6 (4 runs, worst 47407483999)
-    timeout-minutes: 295
+    timeout-minutes: 360
     env:
       FLUTTER_SUPPRESS_ANALYTICS: "true"
       # The runner gates its summary through logscan-gate.sh with the scanner.
@@ -182,25 +186,25 @@ jobs:
         timeout-minutes: 15
         run: bash tooling/e2e/ci/boot-ios-sim.sh "iPhone 17"
 
-      # One attempt is three xcodebuild runs of at most 900 s each, their
-      # kill grace and crash-report settle, a failed run's sample and log read
-      # (25 s and a 2 s grace each), the probes and the unbounded-work
-      # allowance: 3 x (900 + 30 + 30 + 2 x 27 + 10) + 180 = 3252 s, under 55
-      # minutes.
+      # One attempt is five xcodebuild runs (fresh, and two for each of the
+      # upgrade and baseline legs) of at most 900 s each, their kill grace and
+      # crash-report settle, a failed run's sample and log read (25 s and a 2 s
+      # grace each), the probes and the unbounded-work allowance:
+      # 5 x (900 + 30 + 30 + 2 x 27 + 10) + 180 = 5300 s, under 89 minutes.
       # A second attempt runs only on rc 3 (retry_on_exit_code), and the runner
       # itself refuses it unless the first attempt started no test case.
       # continue-on-error: rc 5 (no iOS predecessor build yet) is a pass with
       # a notice; the Verdict step decides from the runner's recorded verdict.
       - name: Launch the candidate offline
         id: drive
-        timeout-minutes: 115
+        timeout-minutes: 183
         continue-on-error: true
         env:
           HAVEN_LAUNCH_GATE_CANDIDATE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
           GH_TOKEN: ${{ github.token }}
         uses: nick-fields/retry@v3
         with:
-          timeout_minutes: 55
+          timeout_minutes: 89
           max_attempts: 2
           retry_on_exit_code: 3
           command: bash tooling/e2e/ci/run-launch-gate-ios.sh ${{ steps.sim.outputs.udid }} "${CANDIDATE_APP}" "${XCTESTRUN}"

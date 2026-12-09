@@ -487,8 +487,9 @@
 #     and the gate's
 #     RunnerTests step must fail a failed or empty run and scan its summary
 #     before printing it. Nothing is built for a tag before its predecessors'
-#     upgrade fixtures are found in the tree, and haven-core-suite keeps
-#     running the mixed-version exchange.
+#     upgrade fixtures are found in the tree, haven-core-suite keeps
+#     running the mixed-version exchange, and the iOS gate keeps its v0.1.19
+#     baseline leg, the last upgrade from a darwin 0.2.0 Keychain item.
 #
 #   Upgrade fixture present           scripts/ci/check_upgrade_fixture_present.sh
 #     Only the self-test runs here; release-build.yml runs the check on the
@@ -2897,8 +2898,9 @@ jobs:
 
       # The iOS launch gate's runner, against stubbed simctl/xcodebuild/pf/gh:
       # each verdict keeps its own exit code (a crash, a hung test, a corrupt
-      # or yanked predecessor, egress that is not blocked, no test started),
-      # and nothing reaches the output before the log-privacy gate.
+      # or yanked predecessor or baseline, egress that is not blocked, no test
+      # started), the baseline leg runs only below the upgrade source, and
+      # nothing reaches the output before the log-privacy gate.
       - name: E2E harness self-test (iOS launch gate)
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         run: bash tooling/e2e/ci/run-launch-gate-ios.sh --self-test
