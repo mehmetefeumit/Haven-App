@@ -55,9 +55,10 @@
 #      helper that returns the request already in flight instead of starting a
 #      second. Android refuses a concurrent permission request and answers it
 #      with an empty grant result the plugin drops — having already overwritten
-#      its single result callback — so the caller that asked first is never
-#      answered. Observed in CI: a publish tick and a one-shot read raced with
-#      the permission revoked, and the loser hung for the rest of the process.
+#      its single result callback, which the drop clears — so neither caller is
+#      answered. Observed in CI on geolocator_android 5.2.1, which answered the
+#      last caller: a publish tick and a one-shot read raced with the
+#      permission revoked, and the loser hung for the rest of the process.
 #
 # Usage:
 #   check_location_access_gate.sh              # check the checked-in sources
@@ -250,7 +251,8 @@ check_service() {
   # cancellation. Android refuses it ("Can request only one set of permissions
   # at a time") with an empty grant result geolocator drops, and the plugin
   # keeps ONE result callback which the second caller has already overwritten
-  # — so the caller that asked FIRST is never answered at all. Both prompting
+  # and which that drop clears — so NEITHER caller is ever answered (before
+  # geolocator_android 5.3.0 only the one that asked FIRST). Both prompting
   # paths (this gate and the public requestPermission) must share one
   # in-flight request, which holds only while exactly one call site reaches
   # the platform.
@@ -260,7 +262,7 @@ check_service() {
   local direct helper
   direct="$(grep -cE '_geolocator\.requestPermission\(' <<<"$(code_view "${service}")")"
   if (( direct != 1 )); then
-    fail "${direct} call site(s) reach _geolocator.requestPermission( — there must be exactly ONE, inside the coalescing helper. Two callers prompting at once cancel each other on Android and the loser's future never completes, wedging whichever publish cycle or map read is awaiting it"
+    fail "${direct} call site(s) reach _geolocator.requestPermission( — there must be exactly ONE, inside the coalescing helper. Two callers prompting at once cancel each other on Android and neither future completes, wedging every publish cycle or map read awaiting one"
   else
     helper="$(fn_slice 'Future<geo.LocationPermission> _requestPermission()' "${service}")"
     if [[ -z "${helper}" ]]; then
