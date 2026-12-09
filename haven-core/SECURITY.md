@@ -3332,6 +3332,41 @@ in no `Debug` rendering, log line or FFI error string
 `the_stored_circle_selection_is_typed_and_ends_with_its_circle`,
 `the_stored_circle_selection_debug_redacts_the_group_id`).
 
+**The circle names preview.** A launch can wait seconds for the process that
+holds the MLS session to hand it over (Rule 14), and the circle manager opens
+behind that wait. Meanwhile `circle_names_preview` (the FFI free function of
+the same name) reads from `circles-v2.db` the display names the circle list
+will show and where the stored selection falls among them — once, on a
+connection of its own that is closed before it returns. It cannot write: the
+file is opened only if it exists, with `SQLITE_OPEN_READ_ONLY` and without
+`CREATE`; the key is read from the keyring and never minted
+(`read_existing_circle_db_key`, which also leaves out the iOS access-policy
+migration, because that writes keyring entries); none of the opener's schema
+steps run, nor its re-encryption of a plaintext file; no `LiveSessionGuard` is
+taken, no MLS database is opened and no identity secret is passed in. So it
+cannot re-create a store or a key a logout wipe removed. It answers only for a
+store whose `PRAGMA user_version` is exactly this build's (`SCHEMA_VERSION`,
+which `CircleStorage::initialize_schema` writes last and only ever raises — a
+store last opened by a build from before the stamp is unknown until its next
+full open), and only once the storage reset below has finished its deletions
+for the directory in this process: it asks, and never runs the reset. Every
+other case — no file, no key, a wrong key, a plaintext file, another build's
+stamp, a store held exclusively for longer than 100 ms, any SQL error — is the
+one typed "unknown", which is not "no circles"; nothing is logged, and the
+bridge type's `Debug` shows only whether it answered. What it lists is what
+`CircleManager::get_visible_circles` lists from the same rows: circles with an
+accepted membership row, newest `updated_at` first, names normalized on read.
+A held invitation has no circle row and a left circle's row is deleted, so
+neither is named. It is names only — no id, roster or health — and can be
+briefly stale against the list the open produces: the open may end a leave or
+undo an unconsented join (the row goes), finish an accepted join (a row
+appears), and only the engine knows a circle was removed, disbanded or
+quarantined. It reads whatever store and key are on disk: a caller shows it
+only for the identity that is loaded, and only after the launch's retry of a
+failed logout wipe (`tests/circle_names_preview.rs`, `circle::names_preview::tests`,
+`the_circle_names_preview_reads_the_managers_store_and_creates_nothing`,
+`the_circle_names_preview_debug_redacts_the_names_and_their_number`).
+
 All keys are 32 bytes of `OsRng` output. `circles-v2.db` and `tiles-v2.db` apply
 the key raw (`PRAGMA key = "x'<64-hex>'"`, KDF bypassed). The MLS
 `session-v2.sqlite` key is provisioned differently (security F5): the keyring stores the raw 32

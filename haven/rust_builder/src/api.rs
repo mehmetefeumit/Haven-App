@@ -1046,6 +1046,17 @@ fn get_or_create_circle_db_key() -> Result<zeroize::Zeroizing<String>, String> {
     Ok(key)
 }
 
+/// The circles.db key the keyring already holds, hex-encoded, or `None`.
+///
+/// For the read-only [`circle_names_preview`]: unlike
+/// [`get_or_create_circle_db_key`] it mints no key and runs no access-policy
+/// migration, so it writes nothing to the keyring. Every failure is `None`.
+fn read_existing_circle_db_key() -> Option<zeroize::Zeroizing<String>> {
+    let entry = keyring_core::Entry::new(CIRCLES_DB_SERVICE, CIRCLES_DB_KEY_ID).ok()?;
+    let secret = zeroize::Zeroizing::new(entry.get_secret().ok()?);
+    Some(zeroize::Zeroizing::new(hex::encode(&*secret)))
+}
+
 /// Removes one keyring entry, distinguishing "already gone" from a genuine
 /// failure.
 ///
@@ -14303,6 +14314,73 @@ pub async fn wait_for_session_release(data_dir: String, timeout_ms: u32) -> Resu
     .map_err(|_| "could not resolve the session database".to_string())
 }
 
+/// The circle names a launch may show while the circle manager is still
+/// opening ([`circle_names_preview`]).
+///
+/// Names only: nothing here identifies a circle to any other call, so nothing
+/// can be published to, or read for, a row built from it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct CircleNamesPreviewFfi {
+    /// `false` when the store could not be read; `names` is then empty and
+    /// says nothing about how many circles there are.
+    pub known: bool,
+    /// One display name per circle the circle list will show, in its order.
+    pub names: Vec<String>,
+    /// The index in `names` of the stored circle selection, when it names a
+    /// listed circle.
+    pub selected: Option<u32>,
+}
+
+/// Whether it answered, and nothing else: a name identifies a circle, and how
+/// many there are tells users apart (Security Rule 15).
+impl std::fmt::Debug for CircleNamesPreviewFfi {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CircleNamesPreviewFfi")
+            .field("known", &self.known)
+            .finish_non_exhaustive()
+    }
+}
+
+impl From<haven_core::circle::CircleNamesPreview> for CircleNamesPreviewFfi {
+    fn from(preview: haven_core::circle::CircleNamesPreview) -> Self {
+        match preview {
+            haven_core::circle::CircleNamesPreview::Unknown => Self {
+                known: false,
+                names: Vec::new(),
+                selected: None,
+            },
+            haven_core::circle::CircleNamesPreview::Known { names, selected } => Self {
+                known: true,
+                names,
+                selected: selected.and_then(|index| u32::try_from(index).ok()),
+            },
+        }
+    }
+}
+
+/// Reads the display names of `data_dir`'s circles from the encrypted circle
+/// store, once, without opening it for writing and without the MLS session
+/// (`haven_core::circle::circle_names_preview`).
+///
+/// It creates no file and no key, takes no part in the Rule-14 session
+/// handover, and can be called while another isolate holds the session.
+/// `known: false` covers every reason it cannot answer — the storage reset has
+/// not run in this process ([`reset_pre_v2_storage`]), no store or no key yet,
+/// a store another build wrote, a store busy past a short wait — and is never
+/// to be shown as "no circles". Infallible by type: there is no error string
+/// to inspect (Security Rule 8).
+pub async fn circle_names_preview(data_dir: String) -> CircleNamesPreviewFfi {
+    tokio::task::spawn_blocking(move || {
+        haven_core::circle::circle_names_preview(
+            std::path::Path::new(&data_dir),
+            read_existing_circle_db_key,
+        )
+    })
+    .await
+    .unwrap_or(haven_core::circle::CircleNamesPreview::Unknown)
+    .into()
+}
+
 /// Force-stops and clears the process-global live-sync session so its
 /// `Arc<CoreCircleManager>` clones drop, letting another isolate acquire the
 /// Rule-14 [`LiveSessionGuard`] on the same `session.sqlite`.
@@ -15466,6 +15544,76 @@ mod maintenance_real_ffi_tests {
         assert_eq!(
             (fresh.state, fresh.mls_group_id),
             (State::NeverChosen, None)
+        );
+    }
+
+    /// The names preview across the bridge, over the store the real manager
+    /// writes under the keyring's key: it answers while the manager holds the
+    /// session, and where there is no store or no key it is unknown and
+    /// leaves the directory and the keyring as it found them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_circle_names_preview_reads_the_managers_store_and_creates_nothing() {
+        let _keyring_guard = super::SHARED_KEYRING_TEST_LOCK.lock().await;
+        install_test_seams();
+        let keys = Keys::generate();
+        let dir = DataDir::new("names_preview");
+        let preview = || super::circle_names_preview(dir.as_str());
+        let unknown = super::CircleNamesPreviewFfi {
+            known: false,
+            names: Vec::new(),
+            selected: None,
+        };
+        let files = || {
+            std::fs::read_dir(&dir.0)
+                .expect("the directory lists")
+                .count()
+        };
+
+        let _ = super::reset_pre_v2_storage(dir.as_str());
+        super::remove_circles_db_key().expect("no key yet");
+        assert_eq!(preview().await, unknown);
+        assert_eq!(files(), 0, "no store was created");
+        assert!(
+            super::read_existing_circle_db_key().is_none(),
+            "no key was minted"
+        );
+
+        let manager = CircleManagerFfi::new(dir.as_str(), secret_bytes(&keys)).expect("open");
+        let circle = manager
+            .inner
+            .create_circle(
+                &keys,
+                vec![],
+                &haven_core::circle::CircleConfig::new("Previewed")
+                    .with_relays(vec!["wss://group.example.com".to_string()]),
+            )
+            .await
+            .expect("a circle of one")
+            .circle
+            .mls_group_id
+            .as_slice()
+            .to_vec();
+        let listed = preview().await;
+        assert!(listed.known);
+        assert_eq!(listed.names, ["Previewed"]);
+        assert_eq!(listed.selected, None);
+
+        manager
+            .set_circle_selection(Some(circle))
+            .await
+            .expect("the selection is stored");
+        assert_eq!(preview().await.selected, Some(0));
+        drop(manager);
+
+        // A store whose key is gone, as a logout wipe that removed the key
+        // and not the file leaves it.
+        super::remove_circles_db_key().expect("the key is removed");
+        let left = files();
+        assert_eq!(preview().await, unknown);
+        assert_eq!(files(), left);
+        assert!(
+            super::read_existing_circle_db_key().is_none(),
+            "a preview must never mint the key a later open would then trust"
         );
     }
 
@@ -25919,6 +26067,20 @@ mod log_anonymity_tests {
         assert_eq!(
             format!("{selection:?}"),
             "CircleSelectionFfi { state: Circle, .. }"
+        );
+    }
+
+    #[test]
+    fn the_circle_names_preview_debug_redacts_the_names_and_their_number() {
+        let preview = super::CircleNamesPreviewFfi {
+            known: true,
+            names: vec![NAME.to_string(), TEXT.to_string()],
+            selected: Some(1),
+        };
+        assert_debug_redacted!(preview, "CircleNamesPreviewFfi", NEEDLES);
+        assert_eq!(
+            format!("{preview:?}"),
+            "CircleNamesPreviewFfi { known: true, .. }"
         );
     }
 

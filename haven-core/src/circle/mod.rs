@@ -33,6 +33,7 @@ mod error;
 mod leave;
 pub(crate) mod location_pool;
 mod manager;
+mod names_preview;
 pub mod profile_sync;
 pub mod relay_prefs;
 pub mod rotation;
@@ -66,6 +67,7 @@ pub use manager::{
     StagedPostJoin, StagedRepair,
 };
 pub use manager::{CIRCLES_DB_FILENAME, CONSUMED_KEY_PACKAGE_HOLD_SECS};
+pub use names_preview::{circle_names_preview, CircleNamesPreview};
 pub use profile_sync::{ProfileSyncOutcome, ProfileSyncReport};
 pub use relay_prefs::RelayType;
 pub use rotation::{RotationDecision, RotationInputs, SkipReason};
