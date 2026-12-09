@@ -2075,27 +2075,11 @@ class AppLocalizationsPt extends AppLocalizations {
   String get avatarFullscreenLoadError => 'Não foi possível carregar a foto';
 
   @override
-  String get mapInitializing => 'Inicializando...';
-
-  @override
-  String get mapInitFailedTitle => 'Falha na inicialização';
-
-  @override
-  String get mapInitFailedMessage =>
-      'Falha ao inicializar os serviços de localização.';
-
-  @override
-  String get mapInitFailedRetry => 'Falha na inicialização. Tente de novo.';
-
-  @override
   String get mapLocationOffMessage =>
       'Ative a localização para ver você e seus círculos no mapa.';
 
   @override
   String get mapGettingLocation => 'Obtendo a localização...';
-
-  @override
-  String get mapLoadingMap => 'Carregando o mapa...';
 
   @override
   String get mapLocationOffTitle => 'A localização está desativada';

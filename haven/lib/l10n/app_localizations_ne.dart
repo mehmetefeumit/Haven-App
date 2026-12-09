@@ -2044,27 +2044,11 @@ class AppLocalizationsNe extends AppLocalizations {
   String get avatarFullscreenLoadError => 'फोटो लोड गर्न सकिएन';
 
   @override
-  String get mapInitializing => 'सुरु गर्दै...';
-
-  @override
-  String get mapInitFailedTitle => 'सुरुआत असफल भयो';
-
-  @override
-  String get mapInitFailedMessage => 'स्थान सेवाहरू सुरु गर्न सकिएन।';
-
-  @override
-  String get mapInitFailedRetry =>
-      'सुरुआत असफल भयो। कृपया फेरि प्रयास गर्नुहोस्।';
-
-  @override
   String get mapLocationOffMessage =>
       'नक्सामा आफूलाई र आफ्ना सर्कलहरूलाई देख्न स्थान सक्रिय गर्नुहोस्।';
 
   @override
   String get mapGettingLocation => 'स्थान प्राप्त गर्दै...';
-
-  @override
-  String get mapLoadingMap => 'नक्सा लोड गर्दै...';
 
   @override
   String get mapLocationOffTitle => 'स्थान निष्क्रिय छ';

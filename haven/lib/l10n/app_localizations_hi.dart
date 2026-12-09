@@ -2034,26 +2034,11 @@ class AppLocalizationsHi extends AppLocalizations {
   String get avatarFullscreenLoadError => 'फ़ोटो लोड नहीं हो सकी';
 
   @override
-  String get mapInitializing => 'आरंभ हो रहा है...';
-
-  @override
-  String get mapInitFailedTitle => 'आरंभ विफल';
-
-  @override
-  String get mapInitFailedMessage => 'स्थान सेवाएँ आरंभ करने में विफल।';
-
-  @override
-  String get mapInitFailedRetry => 'आरंभ विफल। कृपया फिर कोशिश करें।';
-
-  @override
   String get mapLocationOffMessage =>
       'मानचित्र पर खुद को और अपने सर्कलों को देखने के लिए स्थान चालू करें।';
 
   @override
   String get mapGettingLocation => 'स्थान लिया जा रहा है...';
-
-  @override
-  String get mapLoadingMap => 'मानचित्र लोड हो रहा है...';
 
   @override
   String get mapLocationOffTitle => 'स्थान बंद है';

@@ -67,15 +67,17 @@ class MapPage extends ConsumerStatefulWidget {
   }) => hasFix && !accessBlocked;
 
   /// How old the operating system's cached position may be and still be
-  /// DRAWN as the provisional own marker.
+  /// used at all — drawn as the provisional own marker, or to centre the map.
   ///
   /// Android puts no age limit on that position — it is the system-wide last
   /// known one, and can predate a reboot or a flight. The bound is the one
   /// Haven already applies to a circle member's last-known position:
   /// [LocationSharingService.defaultCacheEvictionGrace], how long a position
-  /// that is no longer fresh stays on the map. An older cached position may
-  /// still centre the camera (a rough "about here" beats a view of nowhere),
-  /// but it draws nothing: a marker is a claim about where the user is.
+  /// that is no longer fresh stays on the map. An older one is discarded
+  /// where it is read. A marker is a claim about where the user is; and the
+  /// camera is what asks the tile provider for tiles, so centring on a place
+  /// the phone was days ago would tell that provider about somewhere Haven
+  /// would otherwise never have asked it about.
   @visibleForTesting
   static const Duration provisionalMarkerMaxAge =
       LocationSharingService.defaultCacheEvictionGrace;
@@ -193,14 +195,18 @@ class _MapPageState extends ConsumerState<MapPage> with WidgetsBindingObserver {
   /// never goes through [_updateLocationFromPosition] (which tells the rest
   /// of the app where the user is), and nothing here writes it to a provider,
   /// a stream, the disk or the network — so there is no route from a cached
-  /// position, of any age, to something a circle is sent. It is read only
-  /// through [_readSeed], dropped with the fix when access is lost, and
-  /// hidden by [MapPage.showOwnLocationMarker] like any own marker.
+  /// position to something a circle is sent. It is read only through
+  /// [_readSeed], which does not hold one older than
+  /// [MapPage.provisionalMarkerMaxAge]; it is dropped when it passes that
+  /// age, and with the fix when access is lost, and hidden by
+  /// [MapPage.showOwnLocationMarker] like any own marker. Everything that
+  /// USES it reads [_liveSeed].
   ({LatLng point, DateTime takenAt})? _seed;
 
   /// Redraws the provisional marker when its age reaches the next whole
-  /// minute, or the end of [MapPage.provisionalMarkerMaxAge]. Armed only
-  /// while that marker can be on screen.
+  /// minute, and drops [_seed] at the end of
+  /// [MapPage.provisionalMarkerMaxAge]. Armed only while a seed is held and
+  /// the app is in front.
   Timer? _seedAgeTick;
 
   /// True when the user declined the location prominent-disclosure, so the
@@ -288,6 +294,16 @@ class _MapPageState extends ConsumerState<MapPage> with WidgetsBindingObserver {
     return age.isNegative ? Duration.zero : age;
   }
 
+  /// [_seed] while it is inside [MapPage.provisionalMarkerMaxAge], else null.
+  ///
+  /// [_seedAgeTick] drops an expired seed, but that timer is stopped while
+  /// the app is not in front, so the field can outlive the window until the
+  /// next resume. Nothing may act on it then: this is the read.
+  ({LatLng point, DateTime takenAt})? get _liveSeed {
+    final age = _seedAge;
+    return age != null && age <= MapPage.provisionalMarkerMaxAge ? _seed : null;
+  }
+
   @override
   void initState() {
     super.initState();
@@ -323,8 +339,9 @@ class _MapPageState extends ConsumerState<MapPage> with WidgetsBindingObserver {
   /// — whichever ran first would have stamped the other out of its turn.
   ///
   /// The provisional marker's age tick stops with it — a redraw nobody can
-  /// see is a wake for nothing — and is re-armed, with the age brought up to
-  /// date, when the app is resumed.
+  /// see is a wake for nothing — and is re-armed when the app is resumed,
+  /// with the age brought up to date and a seed that passed the window in
+  /// the meantime dropped.
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.paused ||
@@ -419,7 +436,8 @@ class _MapPageState extends ConsumerState<MapPage> with WidgetsBindingObserver {
   }
 
   /// Reads the operating system's cached position ONCE per attempt, for
-  /// display only, and keeps it in [_seed].
+  /// display only, and keeps it in [_seed] — unless it is older than
+  /// [MapPage.provisionalMarkerMaxAge], in which case it is not held at all.
   ///
   /// Called only from [_getLocation], after the location disclosure has been
   /// accepted and the device's location is on; the service method checks the
@@ -449,6 +467,13 @@ class _MapPageState extends ConsumerState<MapPage> with WidgetsBindingObserver {
         ref.read(locationAccessProvider).isBlocked) {
       return;
     }
+    // Too old to say where the user is, and so too old to draw or to move
+    // the camera to (see [MapPage.provisionalMarkerMaxAge]). A timestamp
+    // ahead of this device's clock is "just now".
+    if (clock.now().difference(cached.timestamp) >
+        MapPage.provisionalMarkerMaxAge) {
+      return;
+    }
 
     final seed = (
       point: MapPage.displayPoint(
@@ -472,14 +497,20 @@ class _MapPageState extends ConsumerState<MapPage> with WidgetsBindingObserver {
     setState(() => _seed = null);
   }
 
-  /// Arms [_seedAgeTick] for the next moment the provisional marker changes:
-  /// its age reaching the next whole minute, or passing the draw window.
+  /// Arms [_seedAgeTick] for the next moment the provisional marker changes
+  /// — its age reaching the next whole minute, or the end of the window —
+  /// and drops a seed that is already past it. Changes what is drawn, so it
+  /// is always called inside `setState`.
   void _armSeedAgeTick() {
     _seedAgeTick?.cancel();
     _seedAgeTick = null;
     final age = _seedAge;
-    // Past the window nothing is drawn, so there is nothing left to redraw.
-    if (age == null || age > MapPage.provisionalMarkerMaxAge) return;
+    if (age == null) return;
+    if (age > MapPage.provisionalMarkerMaxAge) {
+      // The marker goes; the camera stays where it is.
+      _seed = null;
+      return;
+    }
     var wait = Duration(minutes: age.inMinutes + 1) - age;
     final left = MapPage.provisionalMarkerMaxAge - age;
     if (left < wait) wait = left + const Duration(milliseconds: 1);
@@ -520,15 +551,13 @@ class _MapPageState extends ConsumerState<MapPage> with WidgetsBindingObserver {
     if (_pagePose != _poseOf(controller.camera)) return;
 
     final fix = _obfuscatedLocation;
-    final seed = _seed;
+    final seed = _liveSeed;
     if (fix != null) {
       if (_cameraSubject == _CameraSubject.fix) return;
       controller.move(fix, _defaultZoom);
       _cameraSubject = _CameraSubject.fix;
     } else if (seed != null) {
       if (_cameraSubject.index >= _CameraSubject.cachedPosition.index) return;
-      // Any age: too old to draw as a marker is still a better place to
-      // open than nowhere.
       controller.move(seed.point, _defaultZoom);
       _cameraSubject = _CameraSubject.cachedPosition;
     } else {
@@ -647,7 +676,7 @@ class _MapPageState extends ConsumerState<MapPage> with WidgetsBindingObserver {
     // blocked there is neither (both were cleared), so this degrades to a
     // re-check: the button becomes the user's manual "I fixed it, look again"
     // affordance.
-    final home = _obfuscatedLocation ?? _seed?.point;
+    final home = _obfuscatedLocation ?? _liveSeed?.point;
     if (home != null) {
       // Reset to the app's launch view: recenter on the user, restore the
       // default zoom, and clear any manual rotation back to north-up. This
@@ -668,7 +697,7 @@ class _MapPageState extends ConsumerState<MapPage> with WidgetsBindingObserver {
       _pagePose = _poseOf(_mapController.camera);
       _cameraSubject = _obfuscatedLocation != null
           ? _CameraSubject.fix
-          : _seed != null
+          : _liveSeed != null
           ? _CameraSubject.cachedPosition
           : _CameraSubject.peers;
     }

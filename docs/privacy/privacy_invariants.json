@@ -348,7 +348,7 @@
     {
       "id": "INV-L-ACCESS-GATE-PRECEDES-FIX",
       "title": "No coordinate is produced after location access is withdrawn",
-      "statement": "getCurrentLocation and getCurrentLocationFresh call _ensureAccessOrThrow before they read the cached stream position, before getLastKnownPosition() and before getCurrentPosition(), and both stored-coordinate shortcuts sit inside the granted branch; reordering the gate below any of those reads — a one-line change that still compiles and still passes the unit tests — falsifies this. The gate reads the permission GRANT, which on Android cannot see an app-op denial (`cmd appops set --uid UID android:fine_location deny` withholds location while every read still answers 'granted, precise', and does not kill the process; the package-scoped form without --uid does NOT withhold it, because AppOpsService short-circuits on a non-default UID mode and the permission sync leaves that at 'foreground'), so the cache read is additionally corroborated by _platformStillPermitsLocation: serving a stored coordinate when the platform has stopped answering getLastKnownPosition() falsifies this too. One read sits outside that gate on purpose and is held to its own: lastKnownPositionForDisplay (Android only; iOS returns nothing) hands the map page the operating system's cached position to draw as a provisional own marker until the first fresh fix. It is read only after the in-app location disclosure is accepted and only when the permission is already whileInUse or always, it never prompts, and an empty answer is not an access loss. It is never a fix: the page keeps it in its own field, drops it when a fresh fix lands or access is lost, and draws it only while it is younger than LocationSharingService.defaultCacheEvictionGrace. Reading it before the disclosure or without the grant, raising the permission prompt for it, treating its empty answer as an access loss, or letting it reach the stream cache, obfuscatedLocationProvider, the position stream, the publisher or disk falsifies this.",
+      "statement": "getCurrentLocation and getCurrentLocationFresh call _ensureAccessOrThrow before they read the cached stream position, before getLastKnownPosition() and before getCurrentPosition(), and both stored-coordinate shortcuts sit inside the granted branch; reordering the gate below any of those reads — a one-line change that still compiles and still passes the unit tests — falsifies this. The gate reads the permission GRANT, which on Android cannot see an app-op denial (`cmd appops set --uid UID android:fine_location deny` withholds location while every read still answers 'granted, precise', and does not kill the process; the package-scoped form without --uid does NOT withhold it, because AppOpsService short-circuits on a non-default UID mode and the permission sync leaves that at 'foreground'), so the cache read is additionally corroborated by _platformStillPermitsLocation: serving a stored coordinate when the platform has stopped answering getLastKnownPosition() falsifies this too. One read sits outside that gate on purpose and is held to its own: lastKnownPositionForDisplay (Android only; iOS returns nothing) hands the map page the operating system's cached position to draw as a provisional own marker until the first fresh fix. It is read only after the in-app location disclosure is accepted and only when the permission is already whileInUse or always, it never prompts, and an empty answer is not an access loss. It is never a fix: the page keeps it in its own field and drops it when a fresh fix lands or access is lost. A cached position older than LocationSharingService.defaultCacheEvictionGrace (30 minutes) is discarded where it is read, and a held one is dropped when it passes that age, so it can neither be drawn nor centre the map — the camera is what asks the tile provider for tiles, and an old position would tell that provider about a place the phone left long ago. The residual: a cached position inside that window does centre the map, so the tile provider can receive requests for where the phone was up to 30 minutes ago, shortly before it receives the ones for the fresh fix. Reading it before the disclosure or without the grant, raising the permission prompt for it, treating its empty answer as an access loss, holding one older than the window, or letting it reach the stream cache, obfuscatedLocationProvider, the position stream, the publisher or disk falsifies this.",
       "status": "enforced",
       "assertion_arb_keys": [],
       "disclosure_arb_keys": [],
@@ -387,6 +387,22 @@
         {
           "file": "haven/test/pages/map/map_page_seed_test.dart",
           "name": "a declined disclosure never reads the cache"
+        },
+        {
+          "file": "haven/test/pages/map/map_page_seed_test.dart",
+          "name": "the map stays on its opening view, nothing is drawn, and Recenter has nowhere to go"
+        },
+        {
+          "file": "haven/test/pages/map/map_page_seed_test.dart",
+          "name": "it does not take the camera from the circle's positions"
+        },
+        {
+          "file": "haven/test/pages/map/map_page_seed_test.dart",
+          "name": "one inside the window ages out of it: the marker goes, the camera is not moved back, and Recenter no longer returns to it"
+        },
+        {
+          "file": "haven/test/pages/map/map_page_seed_test.dart",
+          "name": "one that passes the window while the app is not in front is not used either, though its redraw timer is stopped"
         },
         {
           "file": "haven/test/pages/map/map_page_seed_test.dart",
@@ -5953,7 +5969,7 @@
     {
       "id": "INV-R-TILE-COORDS-CARRY-MEMBER-POSITIONS",
       "title": "Map tiles are prefetched around member positions, so member coordinates reach the tile provider",
-      "statement": "The tile prefetcher warms rings around the coordinates of visible circle members, not only around the viewport, so the map provider receives tile coordinates derived from where the user's circle is — not merely where the user is looking; it never receives a name, key or member list. Making the prefetch viewport-only would narrow the leak; removing the disclosure while keeping the prefetch would make the copy false.",
+      "statement": "The tile prefetcher warms rings around the coordinates of visible circle members, not only around the viewport, so the map provider receives tile coordinates derived from where the user's circle is — not merely where the user is looking; it never receives a name, key or member list. Where the user is looking itself opens on the user's own position: the fresh fix and, on Android until that fix lands, the operating system's cached position when it is at most 30 minutes old (INV-L-ACCESS-GATE-PRECEDES-FIX), so the provider can receive requests for where the phone was up to 30 minutes ago shortly before the ones for where it is. Making the prefetch viewport-only would narrow the leak; removing the disclosure while keeping the prefetch would make the copy false.",
       "status": "enforced",
       "assertion_arb_keys": [],
       "disclosure_arb_keys": [

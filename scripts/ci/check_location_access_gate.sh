@@ -78,6 +78,10 @@
 #         hands it to `_updateLocationFromPosition`, the shared position
 #         provider, the position stream or the publisher, and the fresh-fix
 #         path never reads it.
+#      f. A cached position older than `provisionalMarkerMaxAge` is discarded
+#         in `_readSeed` BEFORE it is held. Held, it centres the map, and the
+#         camera is what asks the tile provider for tiles: an old position
+#         would tell that provider about a place the phone left long ago.
 #
 # Usage:
 #   check_location_access_gate.sh              # check the checked-in sources
@@ -592,6 +596,19 @@ check_seed_page() {
   forbid_in "_readSeed" "${read}" 'getCurrentLocation|SharedPreferences|File\(' \
     'The cached position is display-only: never the publish read, never written to disk.'
 
+  # Too old is not held: the age is compared, and can refuse, before the
+  # field is written.
+  local aged held
+  aged="$(first_line_matching 'provisionalMarkerMaxAge' "${read}")"
+  held="$(first_line_matching '_seed *=[^=]' "${read}")"
+  if [[ -z "${held}" ]]; then
+    fail "_readSeed: never assigns _seed — the cached position is kept somewhere this guard has not reviewed"
+  elif [[ -z "${aged}" ]] || (( aged >= held )); then
+    fail "_readSeed: _seed is assigned without the position's age being compared to provisionalMarkerMaxAge first — a cached position of any age would centre the map, and the tile provider would be asked about a place the phone left long ago"
+  elif ! sed -n "${aged},${held}p" <<<"${read}" | grep -qE 'return *;'; then
+    fail "_readSeed: nothing returns between the age comparison and the _seed assignment — the age is looked at but cannot refuse"
+  fi
+
   # Disclosure before collection: the only call of _readSeed is in
   # _getLocation, after the disclosure gate, and the declined branch leaves.
   if (( $(grep -cE '_readSeed\(' <<<"${view}") != 2 )); then
@@ -860,6 +877,10 @@ class _MapPageState extends ConsumerState<MapPage> {
     if (service is! GeolocatorLocationService) return;
     final cached = await service.lastKnownPositionForDisplay();
     if (cached == null || !mounted) return;
+    if (clock.now().difference(cached.timestamp) >
+        MapPage.provisionalMarkerMaxAge) {
+      return;
+    }
     setState(() {
       _seed = (point: LatLng(cached.latitude, cached.longitude), takenAt: cached.timestamp);
     });
@@ -1203,6 +1224,26 @@ self_test() {
   _expect "the cached position kicking the publisher must fail" check_seed_page \
     "${GOOD_SEED_PAGE//if (cached == null || !mounted) return;/if (cached == null || !mounted) return;${nl}    ref.read(locationPublisherProvider);}" 1
 
+  # A cached position of any age held, and so free to centre the map.
+  _expect "a cached position held without an age check must fail" \
+    check_seed_page \
+    "$(sed -e '/^    if (clock.now().difference(cached.timestamp) >$/,/^    }$/d' \
+        <<<"${GOOD_SEED_PAGE}")" 1
+
+  _expect "an age check that cannot refuse must fail" check_seed_page \
+    "$(sed -e '/^    if (clock.now().difference(cached.timestamp) >$/,/^    }$/c\
+    final old = clock.now().difference(cached.timestamp) > MapPage.provisionalMarkerMaxAge;' \
+        <<<"${GOOD_SEED_PAGE}")" 1
+
+  # Held first, judged afterwards: the camera has already moved.
+  _expect "an age check AFTER the position is held must fail" check_seed_page \
+    "$(awk '
+        /^    if \(clock.now\(\).difference\(cached.timestamp\) >$/ { skip = 1 }
+        skip { held = held $0 "\n"; if ($0 ~ /^    \}$/) skip = 0; next }
+        { print }
+        /^    \}\);$/ && held != "" && !done { printf "%s", held; done = 1 }' \
+        <<<"${GOOD_SEED_PAGE}")" 1
+
   _expect "the fresh-fix path reading the cached position must fail" \
     check_seed_page \
     "${GOOD_SEED_PAGE//    final point = MapPage.displayPoint(/    final fallback = _seed?.point;${nl}    final point = MapPage.displayPoint(}" 1
@@ -1271,7 +1312,7 @@ main() {
       "${RED}" "${SCRIPT_NAME}" "${RESET}" >&2
     exit 1
   fi
-  printf '%sOK: the access gate precedes every coordinate-producing read; denials clear the cache; no background prompt; precision downgrade is seen; the publish chain is bounded; exactly one platform permission request is in flight at a time; the display-only cached position is read behind the disclosure and the permission, never prompts, and reaches no publish path.%s\n' \
+  printf '%sOK: the access gate precedes every coordinate-producing read; denials clear the cache; no background prompt; precision downgrade is seen; the publish chain is bounded; exactly one platform permission request is in flight at a time; the display-only cached position is read behind the disclosure and the permission, never prompts, reaches no publish path, and is discarded when older than the window.%s\n' \
     "${GREEN}" "${RESET}"
 }
 

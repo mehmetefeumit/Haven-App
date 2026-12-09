@@ -2062,28 +2062,11 @@ class AppLocalizationsDe extends AppLocalizations {
   String get avatarFullscreenLoadError => 'Foto konnte nicht geladen werden';
 
   @override
-  String get mapInitializing => 'Wird initialisiert …';
-
-  @override
-  String get mapInitFailedTitle => 'Initialisierung fehlgeschlagen';
-
-  @override
-  String get mapInitFailedMessage =>
-      'Standortdienste konnten nicht initialisiert werden.';
-
-  @override
-  String get mapInitFailedRetry =>
-      'Initialisierung fehlgeschlagen. Bitte versuche es erneut.';
-
-  @override
   String get mapLocationOffMessage =>
       'Schalte den Standort ein, um dich und deine Kreise auf der Karte zu sehen.';
 
   @override
   String get mapGettingLocation => 'Standort wird ermittelt …';
-
-  @override
-  String get mapLoadingMap => 'Karte wird geladen …';
 
   @override
   String get mapLocationOffTitle => 'Standort ist aus';

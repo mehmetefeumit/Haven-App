@@ -2076,28 +2076,11 @@ class AppLocalizationsFr extends AppLocalizations {
   String get avatarFullscreenLoadError => 'Impossible de charger la photo';
 
   @override
-  String get mapInitializing => 'Initialisation...';
-
-  @override
-  String get mapInitFailedTitle => 'Échec de l\'initialisation';
-
-  @override
-  String get mapInitFailedMessage =>
-      'Échec de l\'initialisation des services de localisation.';
-
-  @override
-  String get mapInitFailedRetry =>
-      'Échec de l\'initialisation. Veuillez réessayer.';
-
-  @override
   String get mapLocationOffMessage =>
       'Activez la localisation pour vous voir, vous et vos cercles, sur la carte.';
 
   @override
   String get mapGettingLocation => 'Obtention de la position...';
-
-  @override
-  String get mapLoadingMap => 'Chargement de la carte...';
 
   @override
   String get mapLocationOffTitle => 'La localisation est désactivée';

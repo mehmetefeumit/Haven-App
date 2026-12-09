@@ -2081,28 +2081,11 @@ class AppLocalizationsRu extends AppLocalizations {
   String get avatarFullscreenLoadError => 'Не удалось загрузить фото';
 
   @override
-  String get mapInitializing => 'Инициализация...';
-
-  @override
-  String get mapInitFailedTitle => 'Не удалось инициализировать';
-
-  @override
-  String get mapInitFailedMessage =>
-      'Не удалось инициализировать службы геолокации.';
-
-  @override
-  String get mapInitFailedRetry =>
-      'Инициализация не удалась. Пожалуйста, повторите попытку.';
-
-  @override
   String get mapLocationOffMessage =>
       'Включите местоположение, чтобы видеть себя и свои круги на карте.';
 
   @override
   String get mapGettingLocation => 'Определяем местоположение...';
-
-  @override
-  String get mapLoadingMap => 'Загрузка карты...';
 
   @override
   String get mapLocationOffTitle => 'Местоположение выключено';

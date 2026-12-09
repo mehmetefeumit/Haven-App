@@ -2116,26 +2116,11 @@ class AppLocalizationsAr extends AppLocalizations {
   String get avatarFullscreenLoadError => 'تعذّر تحميل الصورة';
 
   @override
-  String get mapInitializing => 'جارٍ التهيئة...';
-
-  @override
-  String get mapInitFailedTitle => 'فشلت التهيئة';
-
-  @override
-  String get mapInitFailedMessage => 'تعذّرت تهيئة خدمات الموقع.';
-
-  @override
-  String get mapInitFailedRetry => 'فشلت التهيئة. يُرجى إعادة المحاولة.';
-
-  @override
   String get mapLocationOffMessage =>
       'فعّل الموقع لترى نفسك ودوائرك على الخريطة.';
 
   @override
   String get mapGettingLocation => 'جارٍ تحديد الموقع...';
-
-  @override
-  String get mapLoadingMap => 'جارٍ تحميل الخريطة...';
 
   @override
   String get mapLocationOffTitle => 'الموقع مُعطّل';

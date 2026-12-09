@@ -2035,27 +2035,11 @@ class AppLocalizationsTr extends AppLocalizations {
   String get avatarFullscreenLoadError => 'Fotoğraf yüklenemedi';
 
   @override
-  String get mapInitializing => 'Başlatılıyor...';
-
-  @override
-  String get mapInitFailedTitle => 'Başlatma Başarısız';
-
-  @override
-  String get mapInitFailedMessage => 'Konum hizmetleri başlatılamadı.';
-
-  @override
-  String get mapInitFailedRetry =>
-      'Başlatma başarısız oldu. Lütfen tekrar deneyin.';
-
-  @override
   String get mapLocationOffMessage =>
       'Kendinizi ve çevrelerinizi haritada görmek için konumu açın.';
 
   @override
   String get mapGettingLocation => 'Konum alınıyor...';
-
-  @override
-  String get mapLoadingMap => 'Harita yükleniyor...';
 
   @override
   String get mapLocationOffTitle => 'Konum kapalı';

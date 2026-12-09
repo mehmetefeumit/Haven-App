@@ -9,6 +9,7 @@
 library;
 
 import 'dart:async';
+import 'dart:ui' show AppLifecycleState;
 
 import 'package:clock/clock.dart';
 import 'package:flutter/services.dart';
@@ -96,18 +97,145 @@ void main() {
     expect(page.access.refreshCalls, 0);
   });
 
-  testWidgets('a cached position older than the peer window centres the map '
-      'but draws no marker', (tester) async {
-    final page = await pumpMapPage(
-      tester,
-      geolocator: _withCached(const Duration(hours: 3)),
-    );
-    await settleAsync(tester);
+  group('a cached position older than the window is not held at all', () {
+    // The camera is what asks the tile provider for tiles. An old cached
+    // position — from before a flight, from days ago — moving it would tell
+    // that provider about a place Haven would otherwise never have asked
+    // about, so past the window the position is dropped where it is read.
+    ScriptedGeolocator withOldCacheHeldBack() =>
+        _withCached(const Duration(hours: 3))
+          ..lastKnownGate = Completer<void>();
 
-    expect(page.camera.center, _cachedAt);
-    expect(find.bySemanticsLabel(RegExp('approximate')), findsNothing);
-    expect(find.byType(UserLocationMarker), findsNothing);
-    _expectPublishPathUntouched(page);
+    testWidgets('the map stays on its opening view, nothing is drawn, and '
+        'Recenter has nowhere to go', (tester) async {
+      final geolocator = withOldCacheHeldBack();
+      final page = await pumpMapPage(tester, geolocator: geolocator);
+      await settleAsync(tester);
+      final opening = page.camera;
+      expect(opening.center, const LatLng(0, 0));
+      expect(opening.zoom, 3);
+
+      geolocator.lastKnownGate!.complete();
+      await settleAsync(tester);
+
+      expect(page.camera.center, opening.center);
+      expect(page.camera.zoom, opening.zoom);
+      expect(page.camera.rotation, opening.rotation);
+      expect(find.byType(ProvisionalUserLocationMarker), findsNothing);
+      expect(find.byType(UserLocationMarker), findsNothing);
+      expect(find.bySemanticsLabel(RegExp('approximate')), findsNothing);
+      // Still simply waiting for the fix, as with an empty cache.
+      expect(find.text(page.l10n.mapGettingLocation), findsOneWidget);
+      expect(geolocator.oneShots, hasLength(1));
+      _expectPublishPathUntouched(page);
+
+      // Recenter goes to the position the page holds; it holds none. The
+      // read it repeats finds the same old position and drops it again.
+      geolocator.lastKnownGate = null;
+      await tester.tap(find.byTooltip(page.l10n.mapControlsRecenter));
+      await settleAsync(tester);
+
+      expect(_asked(page).where((c) => c == 'getLastKnownPosition'), [
+        'getLastKnownPosition',
+        'getLastKnownPosition',
+      ]);
+      expect(page.camera.center, opening.center);
+      expect(page.camera.zoom, opening.zoom);
+      expect(find.byType(ProvisionalUserLocationMarker), findsNothing);
+      _expectPublishPathUntouched(page);
+    });
+
+    testWidgets("it does not take the camera from the circle's positions", (
+      tester,
+    ) async {
+      final geolocator = withOldCacheHeldBack();
+      final page = await pumpMapPage(
+        tester,
+        geolocator: geolocator,
+        peers: [peerAt(48.85, 2.35)],
+      );
+      await settleAsync(tester);
+      final framed = page.camera;
+      expect(framed.visibleBounds.contains(const LatLng(48.85, 2.35)), isTrue);
+      expect(framed.zoom, 15);
+
+      geolocator.lastKnownGate!.complete();
+      await settleAsync(tester);
+
+      expect(page.camera.center, framed.center);
+      expect(page.camera.zoom, framed.zoom);
+      expect(find.byType(ProvisionalUserLocationMarker), findsNothing);
+      _expectPublishPathUntouched(page);
+    });
+
+    testWidgets('one inside the window ages out of it: the marker goes, the '
+        'camera is not moved back, and Recenter no longer returns to it', (
+      tester,
+    ) async {
+      final page = await pumpMapPage(
+        tester,
+        geolocator: _withCached(const Duration(minutes: 28)),
+      );
+      await settleAsync(tester);
+      expect(_provisional(page, 28), findsOneWidget);
+      expect(page.camera.center, _cachedAt);
+
+      await tester.pump(const Duration(minutes: 3));
+      await tester.pump();
+      expect(find.byType(ProvisionalUserLocationMarker), findsNothing);
+      expect(page.camera.center, _cachedAt);
+      expect(page.camera.zoom, 15);
+
+      await tester.dragFrom(const Offset(200, 300), const Offset(80, 0));
+      await tester.pump(const Duration(seconds: 2));
+      await tester.pump();
+      final dragged = page.camera.center;
+      expect(dragged, isNot(_cachedAt));
+
+      await tester.tap(find.byTooltip(page.l10n.mapControlsRecenter));
+      await settleAsync(tester);
+
+      expect(page.camera.center, dragged);
+      expect(find.byType(ProvisionalUserLocationMarker), findsNothing);
+      _expectPublishPathUntouched(page);
+    });
+
+    testWidgets('one that passes the window while the app is not in front '
+        'is not used either, though its redraw timer is stopped', (
+      tester,
+    ) async {
+      final page = await pumpMapPage(
+        tester,
+        geolocator: _withCached(const Duration(minutes: 28)),
+      );
+      await settleAsync(tester);
+      expect(page.camera.center, _cachedAt);
+      await tester.dragFrom(const Offset(200, 300), const Offset(80, 0));
+      await tester.pump(const Duration(seconds: 2));
+      await tester.pump();
+      final dragged = page.camera.center;
+
+      // Visible but not focused — a split-screen neighbour, say: the page
+      // stops its age timer, so nothing clears the position as it expires.
+      addTearDown(
+        () => tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.resumed,
+        ),
+      );
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      await tester.pump(const Duration(minutes: 5));
+
+      await tester.tap(find.byTooltip(page.l10n.mapControlsRecenter));
+      await settleAsync(tester);
+
+      expect(page.camera.center, dragged);
+      _expectPublishPathUntouched(page);
+
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await settleAsync(tester);
+      expect(find.byType(ProvisionalUserLocationMarker), findsNothing);
+      expect(page.camera.center, dragged);
+    });
   });
 
   testWidgets('the age keeps counting, and the marker goes when it passes '

@@ -2026,28 +2026,11 @@ class AppLocalizationsFa extends AppLocalizations {
   String get avatarFullscreenLoadError => 'نتوانستیم عکس را بارگذاری کنیم';
 
   @override
-  String get mapInitializing => 'در حال راه‌اندازی...';
-
-  @override
-  String get mapInitFailedTitle => 'راه‌اندازی ناموفق بود';
-
-  @override
-  String get mapInitFailedMessage =>
-      'راه‌اندازی سرویس‌های موقعیت مکانی ناموفق بود.';
-
-  @override
-  String get mapInitFailedRetry =>
-      'راه‌اندازی ناموفق بود. لطفاً دوباره تلاش کن.';
-
-  @override
   String get mapLocationOffMessage =>
       'موقعیت مکانی را روشن کن تا خودت و حلقه‌هایت را روی نقشه ببینی.';
 
   @override
   String get mapGettingLocation => 'در حال دریافت موقعیت مکانی...';
-
-  @override
-  String get mapLoadingMap => 'در حال بارگذاری نقشه...';
 
   @override
   String get mapLocationOffTitle => 'موقعیت مکانی خاموش است';

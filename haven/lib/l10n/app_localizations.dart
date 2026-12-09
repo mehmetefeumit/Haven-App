@@ -3063,30 +3063,6 @@ abstract class AppLocalizations {
   /// **'Couldn\'t load photo'**
   String get avatarFullscreenLoadError;
 
-  /// Loading label shown on the map page while the Rust core is being initialized.
-  ///
-  /// In en, this message translates to:
-  /// **'Initializing...'**
-  String get mapInitializing;
-
-  /// Title of the error display shown when the map page fails to initialize.
-  ///
-  /// In en, this message translates to:
-  /// **'Initialization Failed'**
-  String get mapInitFailedTitle;
-
-  /// Default error message shown on the map page when initialization fails and no specific reason is available.
-  ///
-  /// In en, this message translates to:
-  /// **'Failed to initialize location services.'**
-  String get mapInitFailedMessage;
-
-  /// Error message stored when initializing the map page's core fails, prompting the user to retry.
-  ///
-  /// In en, this message translates to:
-  /// **'Initialization failed. Please try again.'**
-  String get mapInitFailedRetry;
-
   /// Empty-state message shown on the map when the user declined the location prominent disclosure.
   ///
   /// In en, this message translates to:
@@ -3098,12 +3074,6 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Getting location...'**
   String get mapGettingLocation;
-
-  /// Loading-scrim label shown on the map before the initial location attempt resolves.
-  ///
-  /// In en, this message translates to:
-  /// **'Loading map...'**
-  String get mapLoadingMap;
 
   /// Title of the calm empty state shown when the user declined the location disclosure (an 'off' choice, not an error).
   ///

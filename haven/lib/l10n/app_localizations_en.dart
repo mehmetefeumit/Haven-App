@@ -2023,26 +2023,11 @@ class AppLocalizationsEn extends AppLocalizations {
   String get avatarFullscreenLoadError => 'Couldn\'t load photo';
 
   @override
-  String get mapInitializing => 'Initializing...';
-
-  @override
-  String get mapInitFailedTitle => 'Initialization Failed';
-
-  @override
-  String get mapInitFailedMessage => 'Failed to initialize location services.';
-
-  @override
-  String get mapInitFailedRetry => 'Initialization failed. Please try again.';
-
-  @override
   String get mapLocationOffMessage =>
       'Turn on location to see yourself and your circles on the map.';
 
   @override
   String get mapGettingLocation => 'Getting location...';
-
-  @override
-  String get mapLoadingMap => 'Loading map...';
 
   @override
   String get mapLocationOffTitle => 'Location is off';

@@ -2032,28 +2032,11 @@ class AppLocalizationsUr extends AppLocalizations {
   String get avatarFullscreenLoadError => 'تصویر لوڈ نہ ہو سکی';
 
   @override
-  String get mapInitializing => 'ابتدائی تیاری ہو رہی ہے...';
-
-  @override
-  String get mapInitFailedTitle => 'ابتدائی تیاری ناکام';
-
-  @override
-  String get mapInitFailedMessage =>
-      'مقام کی سروسز کی ابتدائی تیاری میں ناکامی۔';
-
-  @override
-  String get mapInitFailedRetry =>
-      'ابتدائی تیاری ناکام۔ براہِ کرم دوبارہ کوشش کریں۔';
-
-  @override
   String get mapLocationOffMessage =>
       'خود کو اور اپنے حلقوں کو نقشے پر دیکھنے کے لیے مقام آن کریں۔';
 
   @override
   String get mapGettingLocation => 'مقام حاصل کیا جا رہا ہے...';
-
-  @override
-  String get mapLoadingMap => 'نقشہ لوڈ ہو رہا ہے...';
 
   @override
   String get mapLocationOffTitle => 'مقام بند ہے';
