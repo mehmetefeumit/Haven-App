@@ -159,7 +159,7 @@ pub const RELAY_LIFECYCLE_OP_TIMEOUT_SECS: u64 = 10;
 /// The engine waits this long for relay WebSocket handshakes to finish AFTER
 /// [`nostr_sdk::Client::connect`] (which only *spawns* per-relay connect tasks
 /// and returns immediately) and BEFORE issuing a REQ: a start for each REQ's
-/// own relays and no other's, every other open for both pools together.
+/// own relays alone, a re-open for both pools, one circle's REQ for its pool.
 ///
 /// `connect()` is fire-and-forget, so a REQ sent right after can hit a relay
 /// still mid-handshake: it lands in the subscribe `Output.failed` set while the

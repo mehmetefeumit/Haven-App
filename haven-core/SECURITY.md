@@ -1119,7 +1119,12 @@ than the write counts as the day over), and while an epoch that used them
 can still be fetched; past the day they are an address the circle's traffic
 is fetched at by id only, and the catch-up sweep asks them for the same day
 (decision 237; `a_relay_a_circle_left_keeps_its_standing_req_for_a_day_and_no_longer`,
-`catchup_sweeps_a_relay_the_circle_left_for_a_day_and_no_longer`). The
+`catchup_sweeps_a_relay_the_circle_left_for_a_day_and_no_longer`). A start
+lists them in the circle's own REQ, before it issues any, so they are asked
+from the cursor the start began with and belong to the coverage whose end of
+stored events moves it — never from a cursor the circle's current relays
+moved while another REQ of the start waited for its relays
+(`a_start_asks_a_circles_prior_relays_from_the_cursor_it_began_with`). The
 session wakes its follow by itself at the first second the earliest prior
 routing no longer stands, so the REQ there ends when the day does and the
 relay, which no listed REQ then uses, is removed from the pool and its

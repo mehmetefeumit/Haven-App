@@ -1578,9 +1578,11 @@ async fn a_collided_circles_later_leave_proposal_is_recorded_for_its_own_relays(
 }
 
 /// A routing id two rows name — a Welcome named another circle's — on
-/// distinct relays is listened for once, at both rows' relays: the first
-/// follow moves it once, and a follow that finds it so moves nothing: a listing per row would move its REQ from
-/// one row's relays to the other's at every follow.
+/// distinct relays is listened for once, at both rows' relays, from the
+/// start's own REQ: no follow moves it. A listing per row would move its REQ
+/// from one row's relays to the other's at every follow, and a start that
+/// listed it per row would ask the second row's relays from a cursor the
+/// first row's end of stored events may have moved (Security Rule 12).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_routing_id_two_rows_name_is_listed_once_at_both_rows_relays() {
     const GOOD: &str = "wss://rotation-canary8b3d.example.com";
@@ -1619,14 +1621,13 @@ async fn a_routing_id_two_rows_name_is_listed_once_at_both_rows_relays() {
         .collect();
     let _ = engine.stop().await;
     assert!(
-        first == 1
+        first == 0
             && again == 0
             && [GOOD, OWN]
                 .iter()
                 .all(|relay| pooled.iter().any(|pooled| pooled.starts_with(relay))),
-        "a routing id two rows name was moved more than once by one follow, or again by a follow \
-         that found it listed, or is not listened for at both rows' relays ({first} then {again} \
-         moved)",
+        "a routing id two rows name was not listed once at both rows' relays by the start: a \
+         follow moved it, or it is not listened for at both ({first} then {again} moved)",
     );
 }
 
