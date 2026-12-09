@@ -14175,6 +14175,31 @@ pub fn is_session_live(data_dir: String) -> Result<bool, String> {
     haven_core::nostr::mls::storage::is_session_live(&db).map_err(|e| e.to_string())
 }
 
+/// Waits until no live MLS session is registered for `data_dir`
+/// ([`is_session_live`] reads `false`): `true` as soon as that is so, `false`
+/// when `timeout_ms` passes first. The release itself wakes the wait
+/// (`haven_core::nostr::mls::storage::wait_for_session_release`); nothing
+/// polls.
+///
+/// Async, with the timed wait in `haven-core`: a sync entry would hold a
+/// bridge worker thread for the whole wait.
+///
+/// Advisory, as [`is_session_live`] is: `true` does not make an open safe.
+///
+/// # Errors
+///
+/// Returns a fixed string if `data_dir` cannot be reduced to a canonical
+/// registry key — never `true`, which would be fail-open.
+pub async fn wait_for_session_release(data_dir: String, timeout_ms: u32) -> Result<bool, String> {
+    let db = haven_core::nostr::mls::storage::session_db_path(std::path::Path::new(&data_dir));
+    haven_core::nostr::mls::storage::wait_for_session_release(
+        &db,
+        std::time::Duration::from_millis(u64::from(timeout_ms)),
+    )
+    .await
+    .map_err(|_| "could not resolve the session database".to_string())
+}
+
 /// Force-stops and clears the process-global live-sync session so its
 /// `Arc<CoreCircleManager>` clones drop, letting another isolate acquire the
 /// Rule-14 [`LiveSessionGuard`] on the same `session.sqlite`.
@@ -15210,6 +15235,50 @@ mod maintenance_real_ffi_tests {
             "a closed session must not leave the database looking permanently \
              busy — recovery would be unreachable for the life of the process"
         );
+    }
+
+    /// The FFI release wait over the real production path: it must watch the
+    /// database a manager on `data_dir` holds, or it would answer "released"
+    /// while the foreground service still has the session.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_release_wait_ends_when_the_manager_on_that_data_dir_drops() {
+        let _keyring_guard = super::SHARED_KEYRING_TEST_LOCK.lock().await;
+        install_test_seams();
+        let keys = Keys::generate();
+        let dir = DataDir::new("session_release_wait");
+        let wait =
+            |timeout_ms| super::wait_for_session_release(dir.as_str().to_owned(), timeout_ms);
+
+        assert!(
+            wait(0).await.expect("nothing open"),
+            "nothing holds the session yet"
+        );
+
+        let held = CircleManagerFfi::new(dir.as_str(), secret_bytes(&keys)).expect("open");
+        assert!(
+            !wait(0).await.expect("held"),
+            "a held session is not released, however short the bound"
+        );
+
+        // Bounded far beyond the test: only the drop can end this wait in
+        // time, and a wait on the wrong database would have returned `true`
+        // above.
+        let waiter = tokio::spawn(wait(600_000));
+        drop(held);
+        assert!(waiter.await.expect("join").expect("released"));
+    }
+
+    /// A data directory with no canonical registry key is an error in fixed
+    /// text, never "released" and never the path.
+    #[tokio::test]
+    async fn the_release_wait_fails_closed_without_naming_the_directory() {
+        let dir = DataDir::new("session_release_wait_missing");
+        let missing = format!("{}/does-not-exist", dir.as_str());
+
+        let err = super::wait_for_session_release(missing, 0)
+            .await
+            .expect_err("no canonical key: never `true`");
+        assert_eq!(err, "could not resolve the session database");
     }
 
     /// No session installed yields `NoSession`, and a second call is still
