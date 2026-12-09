@@ -8697,7 +8697,7 @@
     {
       "id": "INV-D-CIRCLE-NAMES-PREVIEW-WRITES-NOTHING",
       "title": "The launch preview of circle names reads the encrypted circle store without writing, creating or logging anything",
-      "statement": "While the circle manager's open waits for the MLS session, circle_names_preview reads only the display names the circle list will show, and the position of the stored selection among them, from the SQLCipher-encrypted circles-v2.db. It opens the file read-only and only if it exists, reads the keyring key and never mints one, runs no schema step and no re-encryption, takes no session, opens no MLS database, and closes its connection before returning. It answers only for a store stamped with this build's schema version and only after the storage reset has finished its deletions for the directory in this process; every other case is one typed unknown, distinct from an empty list, with no error string. It names no held invitation and no left circle, carries no id, and nothing it reads reaches a log line or a Debug rendering. This becomes false if the preview can create a file, a key or a row, if it answers for a store another build wrote or ahead of the reset, if a failure is reported as an empty list, or if a name reaches a log. What this row does not hold is the Dart side: that the app shows a preview only for the loaded identity, only after the launch retry of a failed logout wipe, and never as a circle that can be published to.",
+      "statement": "While the circle manager's open waits for the MLS session, circle_names_preview reads only the display names the circle list will show, and the position of the stored selection among them, from the SQLCipher-encrypted circles-v2.db. It opens the file read-only and only if it exists, reads the keyring key and never mints one or writes a keyring entry (on Android the keyring store's read creates its Keystore wrapping key when that is missing, as the opener's read does), runs no schema step and no re-encryption, takes no session, opens no MLS database, and closes its connection before returning. It answers only for a store stamped with this build's schema version and only after the storage reset has finished its deletions for the directory in this process; every other case is one typed unknown, distinct from an empty list, with no error string. It names no held invitation and no left circle, carries no id, and nothing it reads reaches a log line or a Debug rendering. This becomes false if the preview can create a file, a database key, a keyring entry or a row, if it answers for a store another build wrote or ahead of the reset, if a failure is reported as an empty list, or if a name reaches a log. What this row does not hold is the Dart side: that the app shows a preview only for the loaded identity, only after the launch retry of a failed logout wipe, and never as a circle that can be published to.",
       "status": "enforced",
       "assertion_arb_keys": [],
       "disclosure_arb_keys": [],
@@ -8727,6 +8727,10 @@
         {
           "file": "haven-core/tests/circle_names_preview.rs",
           "name": "a_missing_or_wrong_key_is_unknown_and_the_store_is_untouched"
+        },
+        {
+          "file": "haven-core/tests/circle_names_preview.rs",
+          "name": "a_store_a_writer_died_on_is_unknown_and_its_journal_is_left_for_the_opener"
         },
         {
           "file": "haven-core/tests/circle_names_preview.rs",

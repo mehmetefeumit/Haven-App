@@ -25,6 +25,8 @@ use super::storage_selection::{selection_in, CircleSelection};
 /// that is answered "unknown" long before the open the preview stands in for.
 const BUSY_TIMEOUT: Duration = Duration::from_millis(100);
 
+const KEY_PRAGMA_OPEN: &str = "PRAGMA key = \"x'";
+
 /// What the circle store says of the circle list, read without opening it.
 #[derive(Clone, PartialEq, Eq)]
 pub enum CircleNamesPreview {
@@ -96,7 +98,12 @@ fn open_read_only(path: &Path, hex_key: &str) -> Option<Connection> {
     // The store's own, so a sort never spills a name to a temp file.
     CircleStorage::apply_hardening_pragmas(&conn).ok()?;
     conn.busy_timeout(BUSY_TIMEOUT).ok()?;
-    let key_pragma = Zeroizing::new(format!("PRAGMA key = \"x'{hex_key}'\""));
+    // Sized up front: a buffer that grew would leave the key in the block it
+    // moved out of, which `Zeroizing` never sees.
+    let mut key_pragma = Zeroizing::new(String::with_capacity(KEY_PRAGMA_OPEN.len() + 64 + 2));
+    key_pragma.push_str(KEY_PRAGMA_OPEN);
+    key_pragma.push_str(hex_key);
+    key_pragma.push_str("'\"");
     conn.execute_batch(&key_pragma).ok()?;
     Some(conn)
 }

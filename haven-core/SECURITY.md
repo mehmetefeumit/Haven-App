@@ -1119,7 +1119,16 @@ than the write counts as the day over), and while an epoch that used them
 can still be fetched; past the day they are an address the circle's traffic
 is fetched at by id only, and the catch-up sweep asks them for the same day
 (decision 237; `a_relay_a_circle_left_keeps_its_standing_req_for_a_day_and_no_longer`,
-`catchup_sweeps_a_relay_the_circle_left_for_a_day_and_no_longer`). The
+`catchup_sweeps_a_relay_the_circle_left_for_a_day_and_no_longer`). A start
+lists them in the circle's own REQ, before it issues any, so they are asked
+from the cursor the start began with and belong to the coverage whose end of
+stored events moves it — never from a cursor the circle's current relays
+moved while another REQ of the start waited for its relays
+(`a_start_asks_a_circles_prior_relays_from_the_cursor_it_began_with`). Accepted
+residual: a start that cannot read a circle's prior routings (the circle store,
+or the circle's epoch) lists the current relays alone; if the follow at its end
+can read them, it adds them from the cursor as it stands by then, which a REQ
+of that start may already have moved. The
 session wakes its follow by itself at the first second the earliest prior
 routing no longer stands, so the REQ there ends when the day does and the
 relay, which no listed REQ then uses, is removed from the pool and its
@@ -3362,7 +3371,9 @@ connection of its own that is closed before it returns. It cannot write: the
 file is opened only if it exists, with `SQLITE_OPEN_READ_ONLY` and without
 `CREATE`; the key is read from the keyring and never minted
 (`read_existing_circle_db_key`, which also leaves out the iOS access-policy
-migration, because that writes keyring entries); none of the opener's schema
+migration, because that writes keyring entries; on Android the keyring
+store's own read creates its Keystore wrapping key when that is missing, as
+the opener's read does, and no entry with it); none of the opener's schema
 steps run, nor its re-encryption of a plaintext file; no `LiveSessionGuard` is
 taken, no MLS database is opened and no identity secret is passed in. So it
 cannot re-create a store or a key a logout wipe removed. It answers only for a
