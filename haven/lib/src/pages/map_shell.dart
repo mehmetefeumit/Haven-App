@@ -3214,7 +3214,10 @@ class _MapShellState extends ConsumerState<MapShell>
       // the service still reads "no foreground owner" is undone by that same
       // tick. The brief overlap with the UI stream restarted at the top of
       // this method coalesces at the provider to the tighter interval, which
-      // is the foreground policy anyway.
+      // is the foreground policy anyway. The same signal asks the service to
+      // give its MLS session back, which the hand-off ended below then opens
+      // without stopping it (`requestSessionHandover` asks again if it has
+      // not yet).
       BackgroundLocationManager.signalTask(kForegroundResumedSignal);
       // Wait briefly for any in-flight background publish cycle to
       // drain. The 60 s overlap guard provides defense-in-depth, but

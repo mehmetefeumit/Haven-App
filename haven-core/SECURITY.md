@@ -3941,6 +3941,35 @@ Nostr. Key security properties:
    same file (`SessionBusy`) and the stop answers `TimedOut`
    (`a_bounded_stop_beside_a_wedged_holder_leaves_no_second_session_and_no_confirm`,
    `a_stop_beside_a_wedged_holder_leaves_no_foreground_standing`).
+   On Android the UI isolate and the foreground service's isolate each open a
+   session of their own, never both at once, and the session moves between
+   them by release, never by sharing a handle. The pause releases the UI's
+   before it tells the service (`MapShell._handOffMlsSession`). The service
+   gives its own back when asked by the resumed signal, which the UI sends
+   only behind an awaited foreground-ownership stamp: at a resume, and from
+   an open that found the session held (`requestSessionHandover`,
+   `SessionYield`). It then waits for the cycle in flight, bounded by
+   `kBackgroundTeardownDrainBudget` — and keeps the manager a cycle that
+   outlasts the bound is still using — waits for every other driver entry
+   unbounded (Rule 13), re-reads the stamp strictly (never written, cleared,
+   stale or from the future all read as no foreground, so a paused app's
+   maintenance tick takes nothing from the service that owns publishing),
+   and only then disposes its manager, with nothing in flight and nothing
+   awaited in between. It uses none of the stop's one-way latches and lives
+   on: its openers refuse while the stamp is fresh, and the next cycle it
+   owns opens a session again. The UI waits on the registry's own release
+   (`wait_for_session_release`, which replaced a 250 ms poll of
+   `is_session_live`) for up to `sessionYieldTimeout` (5 s) and only then
+   stops the service and waits up to `handoverTimeout` (20 s), as before; an
+   app that leaves meanwhile sends no request and stops nothing. Neither
+   isolate is trusted for the invariant itself: every open on either side
+   goes through `LiveSessionGuard::acquire`, which refuses the second
+   session whatever the two believe. iOS has no second isolate and builds no
+   request (`BackgroundLocationManager.sessionYield`). Proved over one fake
+   registry that refuses a second holder
+   (`haven/test/services/background_session_hand_back_test.dart`,
+   `mls_session_handover_test.dart`); the timing across two real isolates is
+   a device's to show.
 6. **A circle is joined only by the user's accept — a confidentiality
    control**: the engine joins any Welcome it ingests, and a joined circle
    receives the user's location. Two independent layers keep a relay from

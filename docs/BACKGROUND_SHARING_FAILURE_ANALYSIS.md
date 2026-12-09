@@ -94,9 +94,13 @@ external crates are the pinned versions in `haven-core/Cargo.toml` / `haven/pubs
   every ~120 s). MapShell hands the MLS session to the FGS on pause
   (`_handOffMlsSession` → `NostrCircleService.releaseForHandoff`) — after up to 20 s when the
   pause came from Haven's own photo picker or crop editor (`kSystemActivityHandoffGrace`, from
-  the trip's first pause; a resume inside it hands nothing over) — and takes it back on resume
-  (`_endMlsSessionHandoff` → lazy reopen → `mls_session_handover.dart::requestSessionHandover`
-  stops the FGS, waits ≤ `handoverTimeout` (20 s), restarts it). WorkManager 15-min
+  the trip's first pause; a resume inside it hands nothing over) — and takes it back on resume:
+  the resumed signal, sent behind the awaited ownership stamp, asks the FGS to give the session
+  back (it finishes what is in flight, disposes its manager and lives on), and an open that
+  still finds it held (`_endMlsSessionHandoff` → lazy reopen →
+  `mls_session_handover.dart::requestSessionHandover`) asks again, waits ≤ `sessionYieldTimeout`
+  (5 s) on the registry's release, and only then stops the FGS, waits ≤ `handoverTimeout`
+  (20 s) and restarts it (Unit A, "Asked before it is stopped"). WorkManager 15-min
   receive-only floor.
 - **iOS background** = the main isolate kept alive by ONE Haven-owned CoreLocation session.
   Since power-plan phase P3 (2026-09-04) its owner is native — `HavenLocationStreamHandler.swift`,
@@ -918,6 +922,51 @@ FAILS when the promise breaks; no stubs; no weakened tests; stage only, never co
   acquisition, a wiring repair, the start-up bring-up; a reclaim never calls it) builds none and
   shuts, never installed, one whose open straddled the stop, and every session open
   (`_openCircleManager`, a reclaim's included) opens none and hands back one that straddled it.
+- **Asked before it is stopped (2026-12-09, launch responsiveness W3.1/W3.2).** Until this
+  change every resume after the FGS had published paid a stop, a 250 ms poll of the registry
+  and a restart inside the UI's first open. Now the FGS gives the session back without being
+  stopped, and the stop is the fallback.
+  - *The request.* `kForegroundResumedSignal`, and no second signal: MapShell's resume already
+    sends it behind an awaited `markForegroundActive(active: true)`, and
+    `requestSessionHandover` sends it the same way (`SessionYield`,
+    `BackgroundLocationManager.sessionYield`) when an open finds the guard held — the cold
+    launch, where the mount's stamp is not awaited. Order inside the handover: foreground? →
+    registry held? → foreground? → stamp (awaited) → foreground? → signal → wait for the
+    release ≤ `sessionYieldTimeout` → foreground? → stop → wait ≤ `handoverTimeout` → restart.
+    An app that left sends nothing and stops nothing (`backgrounded`); a stamp or a signal that
+    throws goes straight to the stop; iOS builds no request and runs the stop path unchanged.
+  - *The FGS side* (`_giveSessionBack`, single-flight in `_handingBack`): wait for the cycle in
+    flight, bounded by `teardownDrainBudget` — a cycle that outlasts it keeps its manager and
+    the hand-back gives up, leaving the UI's stop to end it — then for
+    `inFlightNonLocationDrives`, unbounded (Rule 13), then read the stamp with the STRICT
+    `BackgroundLocationManager.isForegroundActive()` (a stamp never written is no foreground;
+    the cycle's own gate reads that case the other way, to hold off). Everything after that
+    read is synchronous: stop owns the teardown (`_shuttingDown`), nothing may be in flight
+    (anything that started during the waits is waited for in its turn), then the sharing and
+    circle services are dropped and the manager disposed. No `_shutdownSignal`, no
+    `NostrRelayService.latch()`: the relay service stays and the next owned cycle re-opens
+    through step 3c's `_ensureSession`, which — like `_bringUpSession` and the watchdog —
+    still refuses while the stamp is fresh. A pause that lands during the waits has cleared
+    the stamp, so the session stays with the service that owns publishing again.
+  - *The bounds.* `sessionYieldTimeout` = `_teardownAfterDrainSecs` (5 s): what an idle service
+    needs between the request and the release. The drain is left out on purpose — a living
+    service cannot cut its stagger and GPS waits short the way a stopping one does, so past
+    5 s the stop ends the cycle sooner — and `handoverTimeout` is unchanged, so an open's
+    worst case is 5 + 20 s. Both waits are `wait_for_session_release`, the registry's own
+    notification; `kBackgroundIdleKey` keeps its meaning ("no cycle in flight") and nothing
+    waits on it for the session.
+  - *A free guard after a failed open.* The resume asks before any open, so the guard that
+    failed an open can be free by the time the handover reads it. Where a request exists
+    (Android) that verdict is `released` — one retry, nothing stopped — and `notHeld` stays
+    the verdict where no service could have given it back.
+  - *Residuals.* A request that arrives while `onStart`'s own open is still in flight finds no
+    manager and the open then adopts: the UI falls back to the stop after 5 s. When the holder
+    is not the FGS at all (the wedged live-sync core above), the open now waits those 5 s
+    before the stop it already made. The lanes that pin the worst case moved with it
+    (`APPLY_SECS` 40 → 45 s; the API-34 launch gate's budget headroom is 1 s).
+  - Tests: `background_session_hand_back_test.dart` (both sides over one fake registry that
+    refuses a second holder), `mls_session_handover_test.dart`. Not shown by any of them: the
+    timing across two real isolates and real `SharedPreferences`.
 - New CI guard `scripts/ci/check_teardown_drain_budget.sh` (+ `--self-test`, wired as two
   steps in `repo-guards.yml`) pins the Dart budget against `CONNECTION_TIMEOUT +
   DEFAULT_TIMEOUT` in `haven-core/src/relay/manager.rs` across the language boundary.
@@ -1919,7 +1968,7 @@ F above; the Android and clock halves are untouched.**
   NEXT departure — skipping leaves the previous circle in place and lets the next SLC delivery
   re-centre. The iOS-17 `CLMonitor` deprecation is noted at the call site (warnings only; no
   `SWIFT_TREAT_WARNINGS_AS_ERRORS`, deployment target 15.5 then, 15.0 since 2026-11-28). The resume re-assert documents that
-  it can land inside `requestSessionHandover`'s stop-then-poll window, bounded by unit A's
+  it can land inside `requestSessionHandover`'s stop-then-wait window, bounded by unit A's
   force-release-and-retry — narrowing it here would reintroduce the silently-dead FGS. The guard
   gained a real `--self-test` (19 fixtures, wired into `repo-guards.yml` as its own step) after
   the review found that `--self-test` was accepted and ignored, and check 4 now pins BOTH arms of

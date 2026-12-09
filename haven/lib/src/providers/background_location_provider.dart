@@ -558,7 +558,7 @@ final backgroundServiceLifecycleProvider = Provider<void>((ref) {
   //
   // Known interaction, bounded elsewhere: a resume also runs the MLS session
   // handover, and this re-assert can land inside `requestSessionHandover`'s
-  // stop-then-poll window — restarting the service it is waiting to see gone,
+  // stop-then-wait window — restarting the service it is waiting to see gone,
   // so the handover reports `timedOut` and the foreground open fails. The
   // recovery is the force-release-and-retry on that path (unit A), not a
   // narrower re-assert here: skipping the re-assert while a handover is in

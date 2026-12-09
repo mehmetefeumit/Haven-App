@@ -6918,6 +6918,96 @@
       "note": "Added when the buckets were put on the start-up timeline (docs/LAUNCH_RESPONSIVENESS_PROPOSAL.md W0). The timeline itself cannot be read from a unit test, so what a mark carries is held on the source."
     },
     {
+      "id": "INV-K-ANDROID-SESSION-GIVEN-BACK-ONLY-BY-RELEASE-TO-A-FOREGROUND-IN-FRONT",
+      "title": "On Android the MLS session moves between the app and its foreground service only by release, and only to an app that is in front",
+      "statement": "Security Rule 14 across Android's two isolates. The app and the foreground service each open a session of their own, never both at once: every open on either side is refused while the other's is live, and neither is handed the other's. When the app, in front, asks for the session - at a resume, or from an open that found it held - the service gives its own back without being stopped: it waits for the publish cycle in flight (and keeps its session if that cycle outlasts the teardown's drain bound), waits without a bound for every other send in flight so no commit or Welcome is cut off, and disposes its session only if the foreground-ownership stamp it reads at that moment is fresh, with nothing in flight. A stamp never written, cleared by a pause, stale or from the future is no foreground, so an app that is not in front takes nothing from the service that owns publishing; such an app also sends no request and stops nothing. The service uses none of its stop's one-way latches, opens no session while the stamp is fresh, and opens one again on the next cycle it owns, so background sharing is as alive afterwards as before. The app waits on the registry's own release for five seconds and only then stops the service, as before. iOS has no second isolate and sends no request. This becomes false if either side opens without the registry's refusal, if the service disposes under a cycle or a send in flight or on the signal's word without reading the stamp, if a request is sent or honoured for an app that is not in front, or if giving the session back leaves the service unable to open again.",
+      "status": "enforced",
+      "assertion_arb_keys": [],
+      "disclosure_arb_keys": [],
+      "non_arb_claims": [],
+      "doc_anchors": [
+        "haven-core/SECURITY.md#mls-security"
+      ],
+      "symbols": [
+        {
+          "file": "haven/lib/src/services/mls_session_handover.dart",
+          "symbol": "requestSessionHandover"
+        },
+        {
+          "file": "haven/lib/src/services/mls_session_handover.dart",
+          "symbol": "SessionYield"
+        },
+        {
+          "file": "haven/lib/src/services/background_location_manager.dart",
+          "symbol": "sessionYield"
+        },
+        {
+          "file": "haven/lib/src/services/background_location_task.dart",
+          "symbol": "_giveSessionBack"
+        }
+      ],
+      "tests": [
+        {
+          "file": "haven/test/services/background_session_hand_back_test.dart",
+          "name": "the UI opens while the service holds: the service is asked, gives the session back and is never stopped; after the pause it opens again and publishes"
+        },
+        {
+          "file": "haven/test/services/background_session_hand_back_test.dart",
+          "name": "a service that does not give it back within the bound is stopped, as before, and the session still has one holder"
+        },
+        {
+          "file": "haven/test/services/background_session_hand_back_test.dart",
+          "name": "while the foreground stays in front none of the three openers takes it back"
+        },
+        {
+          "file": "haven/test/services/background_session_hand_back_test.dart",
+          "name": "a cleared stamp — the app is paused — keeps the session"
+        },
+        {
+          "file": "haven/test/services/background_session_hand_back_test.dart",
+          "name": "a stamp never written keeps it: the request follows an awaited stamp, so its absence is no foreground at all"
+        },
+        {
+          "file": "haven/test/services/background_session_hand_back_test.dart",
+          "name": "a request that lands mid-publish waits for that publish, and the burst seals nothing after it"
+        },
+        {
+          "file": "haven/test/services/background_session_hand_back_test.dart",
+          "name": "a request that lands during a commit or Welcome drive waits for the drive, however long it takes"
+        },
+        {
+          "file": "haven/test/services/background_session_hand_back_test.dart",
+          "name": "a cycle that outlasts the drain bound keeps the manager it is using; a later request finds it done"
+        },
+        {
+          "file": "haven/test/services/background_session_hand_back_test.dart",
+          "name": "keeps the session with the service that owns publishing again, and that service publishes on"
+        },
+        {
+          "file": "haven/test/services/background_session_hand_back_test.dart",
+          "name": "a stop during a hand-back owns the teardown: the session is released once, by it"
+        },
+        {
+          "file": "haven/test/services/background_session_hand_back_test.dart",
+          "name": "on iOS nothing is stamped, signalled or waited for before the stop"
+        },
+        {
+          "file": "haven/test/services/mls_session_handover_test.dart",
+          "name": "an app that left while the stamp was written sends no request and stops nothing"
+        },
+        {
+          "file": "haven/test/services/mls_session_handover_test.dart",
+          "name": "a backgrounded open never touches the service"
+        },
+        {
+          "file": "haven/test/services/mls_session_handover_test.dart",
+          "name": "no request exists for iOS"
+        }
+      ],
+      "guards": [],
+      "note": "Added with the hand-back (docs/LAUNCH_RESPONSIVENESS_PROPOSAL.md W3.1/W3.2). Both sides run against one fake registry that refuses a second holder; the app's own open needs the bridge, so its side is the real handover behind the open-fail-recover-retry shape NostrCircleService gives it. The timing across two real isolates and real SharedPreferences is not shown by any of these tests."
+    },
+    {
       "id": "INV-K-M5-SELF-UPDATE-DISABLED",
       "title": "Leaf keys do not rotate on a timer (M5)",
       "statement": "No production file drives an MLS re-key on a schedule. The self-update provider that once did was a documented no-op and was DELETED with Unit E. A self-update is made in exactly two ways: the explicit Repair action, which any member may take, rate-limited to once per circle per 24 h and reachable only from the foreground service layer; and the one post-join self-update MDK records at a join, made once by a foreground full drive after catch-up. So MLS epoch keys advance on a real membership change, one's own join or an explicit user repair - never periodically.",

@@ -274,7 +274,6 @@ const _allowedSites = <String, int>{
   'lib/src/services/live_sync_resubscriber.dart#'
           'LiveSyncResubscriber.onCirclesChanged':
       1,
-  'lib/src/services/mls_session_handover.dart#_defaultDelay': 1,
   _networkChange: 1,
   // A photo-picker pause's handoff grace: armed only while paused inside
   // Haven's own picker or crop editor, once per stretch away, and it ends a
@@ -308,7 +307,7 @@ const _allowedSites = <String, int>{
 
 /// The sum of [_allowedSites]: a second pin, so an edit that moves a count
 /// from one site to another is still a visible change of this number.
-const _allowedTotal = 53;
+const _allowedTotal = 52;
 
 /// The sites of [_allowedSites] that reach the MLS or the live-sync engine,
 /// reviewed by hand: the existing wakes. A timer's callback reaches through
@@ -344,8 +343,6 @@ const _engineWakes = <String>{
   '$_task._attemptSessionReclaim',
   // The re-subscriber's debounce before an engine delta.
   _resubscribe,
-  // The session handover's wait for the other isolate's release.
-  'lib/src/services/mls_session_handover.dart#_defaultDelay',
   // A NEW wake, decided 2026-11-20 (`docs/POWER_EFFICIENCY_PLAN.md`): the
   // network-change re-dial's settle and its iOS floor. Armed only by a change
   // the platform reported while the app was in front, and cancelled at a
