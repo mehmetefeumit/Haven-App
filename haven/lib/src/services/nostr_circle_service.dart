@@ -43,6 +43,7 @@ import 'package:haven/src/services/nostr_relay_service.dart';
 import 'package:haven/src/services/publish_stagger.dart'
     show kMaxCirclesPerAccount;
 import 'package:haven/src/services/relay_service.dart';
+import 'package:haven/src/utils/startup_timeline.dart';
 
 /// Function type for keyring store initialization.
 ///
@@ -483,6 +484,7 @@ class NostrCircleService implements CircleService {
       _manager = manager;
       _initialized = true;
       _initCompleter = null;
+      markStartup(StartupStage.sessionOpened);
       completer.complete();
       _nextOpen?.complete();
       _nextOpen = null;

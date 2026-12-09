@@ -41,6 +41,7 @@ import 'package:haven/src/services/pending_mls_wipe_service.dart';
 import 'package:haven/src/theme/theme.dart';
 import 'package:haven/src/utils/after_first_frame.dart';
 import 'package:haven/src/utils/image_picker_config.dart';
+import 'package:haven/src/utils/startup_timeline.dart';
 import 'package:haven/src/widgets/app_router.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -88,6 +89,9 @@ Future<void> main() async {
     debugPrint('[UncaughtAsync] ${error.runtimeType}');
     return true;
   };
+  // The earliest a mark may go: nothing but the binding's own start may run
+  // before the silencer and both handlers are in place.
+  markStartup(StartupStage.mainEntered);
 
   configureImagePicker();
 
@@ -119,6 +123,7 @@ Future<void> main() async {
     ensureForegroundTaskComms();
   }
   await RustLib.init();
+  markStartup(StartupStage.bridgeInitialised);
 
   // ---------------------------------------------------------------------------
   // Encrypted tile cache — must complete before first render so the map never
@@ -172,6 +177,7 @@ Future<void> main() async {
   // any isolate's reset still owes the user its notice.
   final showStorageResetNotice = await decideStorageResetNotice(dataDir);
   await clearCircleScopedPrefsIfResetOwes(prefs, dataDir);
+  markStartup(StartupStage.resetDecided);
 
   // One-time migration: destroy the legacy BuiltInMapCachingProvider plaintext
   // cache so its unencrypted tile files are removed from disk. Gated by a
@@ -322,6 +328,10 @@ Future<void> main() async {
   // `ios_background_catchup.dart`). No-op on non-iOS platforms.
   registerIosBackgroundCatchupHandler(
     catchupService: container.read(catchupServiceProvider),
+  );
+
+  WidgetsBinding.instance.addPostFrameCallback(
+    (_) => markStartup(StartupStage.firstFrame),
   );
 
   if (kDebugMode) {

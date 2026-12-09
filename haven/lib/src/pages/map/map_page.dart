@@ -35,6 +35,7 @@ import 'package:haven/src/services/tile_prefetch_service.dart';
 import 'package:haven/src/theme/theme.dart';
 import 'package:haven/src/utils/map_focus.dart';
 import 'package:haven/src/utils/prefetch_scope.dart';
+import 'package:haven/src/utils/startup_timeline.dart';
 import 'package:haven/src/utils/tile_coordinates.dart';
 import 'package:haven/src/widgets/widgets.dart';
 import 'package:latlong2/latlong.dart';
@@ -426,6 +427,7 @@ class _MapPageState extends ConsumerState<MapPage> with WidgetsBindingObserver {
       _errorMessage = null;
       _locationDeclined = false;
     });
+    markStartup(StartupStage.ownFixDrawn);
 
     // Publish the fix so the circles sheet can recenter on the current user
     // without reaching into this widget's private state.

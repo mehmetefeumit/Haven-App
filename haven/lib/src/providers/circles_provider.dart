@@ -12,6 +12,7 @@ import 'package:haven/src/providers/service_providers.dart';
 import 'package:haven/src/services/circle_service.dart';
 import 'package:haven/src/services/identity_service.dart';
 import 'package:haven/src/services/nostr_circle_service.dart';
+import 'package:haven/src/utils/startup_timeline.dart';
 
 /// Provider for the list of visible circles.
 ///
@@ -42,7 +43,9 @@ final circlesProvider = FutureProvider<List<Circle>>((ref) async {
   var current = true;
   ref.onDispose(() => current = false);
   try {
-    return await circleService.getVisibleCircles();
+    final circles = await circleService.getVisibleCircles();
+    markStartup(StartupStage.circlesResolved);
+    return circles;
   } on Object catch (e) {
     // FFI errors may not extend Exception: keyring init failures, storage
     // errors, MLS errors and a refused open all land here.
