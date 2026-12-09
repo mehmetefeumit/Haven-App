@@ -137,9 +137,11 @@ class _InvitationCardState extends ConsumerState<InvitationCard> {
       );
 
       // Auto-select the accepted circle so the map immediately shows
-      // member locations without requiring a manual tap.
-      container.read(selectedCircleIdProvider.notifier).state =
-          acceptedCircle.mlsGroupId;
+      // member locations without requiring a manual tap. Stored as the user's
+      // choice: accepting it is what put it in front of them.
+      container
+          .read(circleSelectionControllerProvider)
+          .choose(acceptedCircle.mlsGroupId);
 
       // Invalidate providers to refresh UI and republish a fresh KeyPackage.
       // read() after invalidate() triggers execution for fire-and-forget

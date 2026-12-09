@@ -1356,6 +1356,69 @@ abstract class CircleService {
     Circle circle, {
     required String selfPubkeyHex,
   });
+
+  /// Reads the circle the user last selected (owner decision D1). It is kept
+  /// in the encrypted circle store and nowhere else.
+  ///
+  /// Never throws: a store that cannot be read, a wiped service included, is
+  /// [CircleSelectionUnknown].
+  Future<StoredCircleSelection> circleSelection();
+
+  /// Stores the user's selection in the encrypted circle store: the circle
+  /// [mlsGroupId] names, or, with `null`, the choice of no circle. A circle
+  /// that ends is forgotten by the store itself; nothing is written for it.
+  ///
+  /// Never throws: a write that could not be made is
+  /// [CircleSelectionWrite.notStored].
+  Future<CircleSelectionWrite> setCircleSelection(List<int>? mlsGroupId);
+}
+
+/// The circle the user last selected, as the encrypted circle store holds it.
+///
+/// Sealed: "could not be read" and "nothing was ever chosen" restore
+/// differently, and neither is the user's choice of no circle.
+@immutable
+sealed class StoredCircleSelection {
+  const StoredCircleSelection();
+}
+
+/// The store could not be read. Nothing is known, so nothing is restored.
+final class CircleSelectionUnknown extends StoredCircleSelection {
+  /// Creates the unreadable answer.
+  const CircleSelectionUnknown();
+}
+
+/// Nothing was ever chosen, or the circle that was chosen is gone.
+final class CircleNeverChosen extends StoredCircleSelection {
+  /// Creates the never-chosen answer.
+  const CircleNeverChosen();
+}
+
+/// The user chose to have no circle selected.
+final class NoCircleChosen extends StoredCircleSelection {
+  /// Creates the chose-none answer.
+  const NoCircleChosen();
+}
+
+/// The user chose the circle [mlsGroupId] names.
+final class CircleChosen extends StoredCircleSelection {
+  /// Creates the answer naming [mlsGroupId].
+  const CircleChosen(this.mlsGroupId);
+
+  /// The chosen circle's MLS group id. Never logged (Rule 15).
+  final List<int> mlsGroupId;
+}
+
+/// What [CircleService.setCircleSelection] did.
+enum CircleSelectionWrite {
+  /// The selection is stored.
+  stored,
+
+  /// The id names no circle on this device: nothing was stored.
+  unknownCircle,
+
+  /// The store could not be written: the stored selection is as it was.
+  notStored,
 }
 
 /// What [CircleService.repairCircleEpoch] did.

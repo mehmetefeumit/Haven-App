@@ -1579,6 +1579,45 @@ class NostrCircleService implements CircleService {
   }
 
   @override
+  Future<StoredCircleSelection> circleSelection() async {
+    try {
+      // A wiped service is refused here, by the latch.
+      final manager = await _ensureInitialized();
+      final stored = await manager.circleSelection();
+      final id = stored.mlsGroupId;
+      return switch (stored.state) {
+        CircleSelectionStateFfi.neverChosen => const CircleNeverChosen(),
+        CircleSelectionStateFfi.noCircle => const NoCircleChosen(),
+        CircleSelectionStateFfi.circle =>
+          id == null
+              ? const CircleSelectionUnknown()
+              : CircleChosen(id.toList()),
+      };
+    } on Object catch (e) {
+      debugPrint('Failed to read the circle selection: ${e.runtimeType}');
+      return const CircleSelectionUnknown();
+    }
+  }
+
+  @override
+  Future<CircleSelectionWrite> setCircleSelection(List<int>? mlsGroupId) async {
+    try {
+      final manager = await _ensureInitialized();
+      final outcome = await manager.setCircleSelection(
+        mlsGroupId: mlsGroupId == null ? null : Uint8List.fromList(mlsGroupId),
+      );
+      return switch (outcome) {
+        CircleSelectionOutcomeFfi.stored => CircleSelectionWrite.stored,
+        CircleSelectionOutcomeFfi.unknownCircle =>
+          CircleSelectionWrite.unknownCircle,
+      };
+    } on Object catch (e) {
+      debugPrint('Failed to store the circle selection: ${e.runtimeType}');
+      return CircleSelectionWrite.notStored;
+    }
+  }
+
+  @override
   Future<void> closeAndInvalidate() async {
     // M10: latch FIRST so any concurrent in-flight caller that reaches
     // `initialize()` after this point is refused a re-open (H1 race fix).

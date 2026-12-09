@@ -494,6 +494,15 @@ class _ThrowingCircleService implements CircleService {
   Future<void> resetAllSyncCursors() async {}
 
   @override
+  Future<StoredCircleSelection> circleSelection() async =>
+      const CircleSelectionUnknown();
+
+  @override
+  Future<CircleSelectionWrite> setCircleSelection(
+    List<int>? mlsGroupId,
+  ) async => CircleSelectionWrite.notStored;
+
+  @override
   Future<CircleRecoveryCause?> circleRecovery(Circle circle) async => null;
 
   @override
@@ -692,6 +701,15 @@ class _ThrowingErrorCircleService implements CircleService {
 
   @override
   Future<void> resetAllSyncCursors() async {}
+
+  @override
+  Future<StoredCircleSelection> circleSelection() async =>
+      const CircleSelectionUnknown();
+
+  @override
+  Future<CircleSelectionWrite> setCircleSelection(
+    List<int>? mlsGroupId,
+  ) async => CircleSelectionWrite.notStored;
 
   @override
   Future<CircleRecoveryCause?> circleRecovery(Circle circle) async => null;

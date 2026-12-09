@@ -56,6 +56,7 @@ final List<ProviderOrFamily> identityScopedProviders = [
   circleEpochProvider,
   circleLocationExpiryProvider,
   selectedCircleIdProvider,
+  circleSelectionControllerProvider,
   // Invitations and the KeyPackage.
   pendingInvitationsProvider,
   invitationPollerProvider,

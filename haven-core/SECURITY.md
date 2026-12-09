@@ -3332,6 +3332,27 @@ in no `Debug` rendering, log line or FFI error string
 `the_stored_circle_selection_is_typed_and_ends_with_its_circle`,
 `the_stored_circle_selection_debug_redacts_the_group_id`).
 
+On the Dart side the selection is read and written only through
+`CircleService.circleSelection` / `setCircleSelection`
+(`CircleSelectionController`, `haven/lib/src/providers/circles_provider.dart`):
+no SharedPreferences entry holds it. A choice the user makes — a tap on a
+circle, a deselect, the circle they create or accept — takes effect at once and
+is then written, and a write that fails does not undo it; a selection cleared
+because its circle ended is not written, the trigger above having already
+returned the store to never chosen. The first circle-list read of an identity
+restores the selection, once: a stored circle only when the list holds it, the
+choice of no circle as no circle, and never chosen as the only circle when
+there is exactly one — which is not written back, so a second circle does not
+inherit a choice nobody made. A store that cannot be read, a wiped service
+included, restores nothing and is asked again at the next list read. The
+controller is one of the identity's providers, so a logout and a login drop
+the selection held in memory. A restored selection starts the map-tile
+prefetch around that circle's members' last stored positions at every launch,
+where it used to follow a tap; the owner accepted that with D1
+(`INV-R-TILE-COORDS-CARRY-MEMBER-POSITIONS`,
+`INV-D-CIRCLE-SELECTION-RESTORED-FROM-THE-ENCRYPTED-STORE-ONLY`;
+`haven/test/providers/circle_selection_restore_test.dart`).
+
 **The circle names preview.** A launch can wait seconds for the process that
 holds the MLS session to hand it over (Rule 14), and the circle manager opens
 behind that wait. Meanwhile `circle_names_preview` (the FFI free function of

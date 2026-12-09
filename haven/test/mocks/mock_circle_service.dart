@@ -850,6 +850,53 @@ class MockCircleService implements CircleService {
     return Map<String, String>.of(contactDisplayNames);
   }
 
+  /// What [circleSelection] answers. A [setCircleSelection] that is stored
+  /// replaces it, as the encrypted circle store would.
+  StoredCircleSelection storedSelection = const CircleNeverChosen();
+
+  /// When non-null, [circleSelection] awaits this before answering, so a test
+  /// can act while the stored selection is being read.
+  Future<void>? circleSelectionGate;
+
+  /// Every id handed to [setCircleSelection], in call order; `null` is the
+  /// choice of no circle.
+  final List<List<int>?> selectionWrites = [];
+
+  /// What [setCircleSelection] answers. Anything but
+  /// [CircleSelectionWrite.stored] leaves [storedSelection] as it was.
+  CircleSelectionWrite selectionWriteOutcome = CircleSelectionWrite.stored;
+
+  /// When set, [setCircleSelection] throws it: a fake breaking the
+  /// interface's "never throws", which the caller must survive.
+  Object? selectionWriteThrows;
+
+  /// How many times [circleSelection] was asked. Counted here and not in
+  /// [methodCalls], whose exact contents many tests of other reads pin.
+  int selectionReads = 0;
+
+  @override
+  Future<StoredCircleSelection> circleSelection() async {
+    selectionReads++;
+    final gate = circleSelectionGate;
+    if (gate != null) await gate;
+    return storedSelection;
+  }
+
+  @override
+  Future<CircleSelectionWrite> setCircleSelection(List<int>? mlsGroupId) async {
+    selectionWrites.add(mlsGroupId);
+    final boom = selectionWriteThrows;
+    // Thrown as given: the test chose it.
+    // ignore: only_throw_errors
+    if (boom != null) throw boom;
+    if (selectionWriteOutcome == CircleSelectionWrite.stored) {
+      storedSelection = mlsGroupId == null
+          ? const NoCircleChosen()
+          : CircleChosen(mlsGroupId);
+    }
+    return selectionWriteOutcome;
+  }
+
   /// The (0-based) [decryptLocationResults] indices whose [ingestEvent]
   /// call answers held: the engine took the event in later.
   final Set<int> ingestHeld = {};

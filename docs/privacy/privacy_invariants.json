@@ -5969,7 +5969,7 @@
     {
       "id": "INV-R-TILE-COORDS-CARRY-MEMBER-POSITIONS",
       "title": "Map tiles are prefetched around member positions, so member coordinates reach the tile provider",
-      "statement": "The tile prefetcher warms rings around the coordinates of visible circle members, not only around the viewport, so the map provider receives tile coordinates derived from where the user's circle is — not merely where the user is looking; it never receives a name, key or member list. Where the user is looking itself opens on the user's own position: the fresh fix and, on Android until that fix lands, the operating system's cached position when it is at most 30 minutes old (INV-L-ACCESS-GATE-PRECEDES-FIX), so the provider can receive requests for where the phone was up to 30 minutes ago shortly before the ones for where it is. Making the prefetch viewport-only would narrow the leak; removing the disclosure while keeping the prefetch would make the copy false.",
+      "statement": "The tile prefetcher warms rings around the coordinates of visible circle members, not only around the viewport, so the map provider receives tile coordinates derived from where the user's circle is — not merely where the user is looking; it never receives a name, key or member list. Where the user is looking itself opens on the user's own position: the fresh fix and, on Android until that fix lands, the operating system's cached position when it is at most 30 minutes old (INV-L-ACCESS-GATE-PRECEDES-FIX), so the provider can receive requests for where the phone was up to 30 minutes ago shortly before the ones for where it is. The circle whose members are prefetched around is the selected one, and since owner decision D1 a launch restores the last-selected circle, or selects the only one (INV-D-CIRCLE-SELECTION-RESTORED-FROM-THE-ENCRYPTED-STORE-ONLY): the provider therefore receives requests around those members' last stored positions at every launch that restores a selection, where before it received them only after the user tapped a circle. Making the prefetch viewport-only would narrow the leak; removing the disclosure while keeping the prefetch would make the copy false.",
       "status": "enforced",
       "assertion_arb_keys": [],
       "disclosure_arb_keys": [
@@ -8491,6 +8491,64 @@
       ],
       "guards": [],
       "note": "Added with the selection itself (docs/LAUNCH_RESPONSIVENESS_PROPOSAL.md D1). The iOS backup posture of the circles-v2.db file set is INV-D-DIRECTORY-NEVER-LEAVES-SQLCIPHER's (accepted deviation IOS-BACKUP) and applies to this row's home unchanged."
+    },
+    {
+      "id": "INV-D-CIRCLE-SELECTION-RESTORED-FROM-THE-ENCRYPTED-STORE-ONLY",
+      "title": "The app keeps the circle selection only through the encrypted circle store, restores it once per identity, and writes no preference",
+      "statement": "The Dart side of the stored circle selection (owner decision D1; the Rust side is INV-D-CIRCLE-SELECTION-ENDS-WITH-ITS-CIRCLE). The app reads and writes the selection only through CircleService.circleSelection and setCircleSelection, which reach the encrypted circles-v2.db: no SharedPreferences entry and no other store holds it. A choice the user makes (a tap on a circle, a deselect, the circle they create or accept) takes effect at once and is then written; a write that fails does not undo it. A selection cleared because its circle ended is not written: the store forgot it with the circle's row, and the choice of no circle was never the user's. The first circle-list read of an identity restores the stored selection, once: a stored circle only when that list holds it, the stored choice of no circle as no circle, and never chosen as the only circle when there is exactly one, which is not written back, so a second circle does not inherit a choice nobody made. A store that cannot be read, a wiped service included, restores nothing and writes nothing, and is asked again at the next list read. The selection held in memory is dropped with the rest of the identity's providers at a logout and at a login, and a restore still in flight for the previous identity selects nothing in the next. This becomes false if the selection gains a second home on the Dart side, if a restore runs again after the user deselected, if an unreadable store is treated as never chosen, or if a logout leaves the selection in memory. What this row does not hold: the map-tile prefetch a restored selection starts at launch is INV-R-TILE-COORDS-CARRY-MEMBER-POSITIONS's.",
+      "status": "enforced",
+      "assertion_arb_keys": [],
+      "disclosure_arb_keys": [],
+      "non_arb_claims": [],
+      "doc_anchors": [
+        "haven-core/SECURITY.md#database-encryption"
+      ],
+      "symbols": [
+        {
+          "file": "haven/lib/src/providers/circles_provider.dart",
+          "symbol": "CircleSelectionController"
+        },
+        {
+          "file": "haven/lib/src/services/nostr_circle_service.dart",
+          "symbol": "setCircleSelection"
+        }
+      ],
+      "tests": [
+        {
+          "file": "haven/test/providers/circle_selection_restore_test.dart",
+          "name": "no preference is written by a restore, a choice or a deselect"
+        },
+        {
+          "file": "haven/test/providers/circle_selection_restore_test.dart",
+          "name": "never chosen with exactly one circle selects it, and stores nothing"
+        },
+        {
+          "file": "haven/test/providers/circle_selection_restore_test.dart",
+          "name": "a later list read restores nothing: a deselect stays"
+        },
+        {
+          "file": "haven/test/providers/circle_selection_restore_test.dart",
+          "name": "restores nothing and writes nothing"
+        },
+        {
+          "file": "haven/test/providers/circle_selection_restore_test.dart",
+          "name": "leaves nothing of the old selection in memory, and the next identity restores its own"
+        },
+        {
+          "file": "haven/test/providers/circle_selection_restore_test.dart",
+          "name": "a restore still in flight for the old identity selects nothing in the next"
+        },
+        {
+          "file": "haven/test/services/nostr_circle_service_selection_test.dart",
+          "name": "a wiped service answers unknown without reaching Rust"
+        },
+        {
+          "file": "haven/test/widgets/circles/leave_circle_test.dart",
+          "name": "a leave clears the selection in memory and stores no choice: the store forgets it with the circle"
+        }
+      ],
+      "guards": [],
+      "note": "Added with the restore (docs/LAUNCH_RESPONSIVENESS_PROPOSAL.md D1, W2.4)."
     },
     {
       "id": "INV-D-CIRCLE-NAMES-PREVIEW-WRITES-NOTHING",

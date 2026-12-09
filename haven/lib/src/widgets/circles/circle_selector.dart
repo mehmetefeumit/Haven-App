@@ -275,7 +275,7 @@ class _DropdownBodyState extends ConsumerState<_DropdownBody>
   /// details opened.
   void _openDetails(Circle circle) {
     ref.read(circleDropdownOpenProvider.notifier).state = false;
-    ref.read(selectedCircleIdProvider.notifier).state = circle.mlsGroupId;
+    ref.read(circleSelectionControllerProvider).choose(circle.mlsGroupId);
     unawaited(showCircleDetails(context, ref, circle));
   }
 
@@ -322,8 +322,11 @@ class _DropdownBodyState extends ConsumerState<_DropdownBody>
                   needsAttention: _needsAttention,
                   onOpenDetails: _openDetails,
                   onSelected: (circle, {required isSelected}) {
-                    ref.read(selectedCircleIdProvider.notifier).state =
-                        isSelected ? null : circle.mlsGroupId;
+                    // Both are the user's choice, and both are stored: a
+                    // deselect is honoured at the next launch too.
+                    ref
+                        .read(circleSelectionControllerProvider)
+                        .choose(isSelected ? null : circle.mlsGroupId);
                     ref.read(circleDropdownOpenProvider.notifier).state = false;
                     // §6.2: refresh member/own public profiles on
                     // circle-select (a no-op when re-selecting the same

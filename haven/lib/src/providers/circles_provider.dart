@@ -45,6 +45,11 @@ final circlesProvider = FutureProvider<List<Circle>>((ref) async {
   try {
     final circles = await circleService.getVisibleCircles();
     markStartup(StartupStage.circlesResolved);
+    // Awaited, so the list and the selection restored over it reach the
+    // screen together.
+    if (current) {
+      await ref.read(circleSelectionControllerProvider).restoreOver(circles);
+    }
     return circles;
   } on Object catch (e) {
     // FFI errors may not extend Exception: keyring init failures, storage
@@ -151,10 +156,98 @@ final AutoDisposeFutureProviderFamily<int?, Circle>
 
 /// Stores the MLS group ID of the currently selected circle.
 ///
-/// Write to this provider to change the selection. The full [Circle]
-/// object is derived by [selectedCircleProvider], which always reflects
-/// the latest member list from [circlesProvider].
+/// A choice the user makes is written through
+/// [CircleSelectionController.choose], which also stores it; a write made
+/// here directly is in memory only, which is right for a circle that ended.
+/// The full [Circle] object is derived by [selectedCircleProvider], which
+/// always reflects the latest member list from [circlesProvider].
 final selectedCircleIdProvider = StateProvider<List<int>?>((ref) => null);
+
+/// The user's choice of circle, and its restore at launch (owner decision D1).
+///
+/// The choice is stored in the encrypted circle store alone, through
+/// [CircleService.circleSelection] and [CircleService.setCircleSelection]:
+/// never in a preference or any other store. One per identity
+/// (`identityScopedProviders`), so nothing of an identity's selection
+/// outlives it and the next identity's first list read restores its own.
+final circleSelectionControllerProvider = Provider<CircleSelectionController>((
+  ref,
+) {
+  final controller = CircleSelectionController._(ref);
+  ref.onDispose(() => controller._disposed = true);
+  return controller;
+});
+
+/// See [circleSelectionControllerProvider].
+class CircleSelectionController {
+  CircleSelectionController._(this._ref);
+
+  final Ref _ref;
+  bool _disposed = false;
+
+  /// The stored selection was applied for this identity, or the user chose
+  /// first: nothing is restored after either.
+  bool _settled = false;
+
+  /// A choice the user made: the circle [mlsGroupId] names, or none with
+  /// `null`. It takes effect at once; storing it is not waited for, and a
+  /// store that cannot be written does not undo it.
+  void choose(List<int>? mlsGroupId) {
+    _settled = true;
+    _ref.read(selectedCircleIdProvider.notifier).state = mlsGroupId;
+    unawaited(_store(_ref.read(circleServiceProvider), mlsGroupId));
+  }
+
+  Future<void> _store(CircleService service, List<int>? mlsGroupId) async {
+    try {
+      final outcome = await service.setCircleSelection(mlsGroupId);
+      if (outcome != CircleSelectionWrite.stored) {
+        debugPrint('[CircleSelection] not stored: ${outcome.name}');
+      }
+    } on Object catch (e) {
+      debugPrint('[CircleSelection] store failed: ${e.runtimeType}');
+    }
+  }
+
+  /// Applies the stored selection over [circles], the list just read for
+  /// this identity. Once: a later list read restores nothing, so a user who
+  /// deselects stays deselected. Never throws.
+  ///
+  /// A store that cannot be read restores nothing and is asked again at the
+  /// next list read. A circle the user never chose is selected only when it
+  /// is the only one, and that is not stored: a second circle arriving later
+  /// must not inherit a choice nobody made.
+  Future<void> restoreOver(List<Circle> circles) async {
+    if (_settled || _disposed) return;
+    final StoredCircleSelection stored;
+    try {
+      stored = await _ref.read(circleServiceProvider).circleSelection();
+    } on Object catch (e) {
+      debugPrint('[CircleSelection] read failed: ${e.runtimeType}');
+      return;
+    }
+    // The identity ended, or the user chose, while the store was read.
+    if (_settled || _disposed) return;
+    final List<int>? restored;
+    switch (stored) {
+      case CircleSelectionUnknown():
+        return;
+      case NoCircleChosen():
+        restored = null;
+      case CircleChosen(:final mlsGroupId):
+        // Only a circle the list holds: every row of it is one a tap selects.
+        restored = circles.any((c) => listEquals(c.mlsGroupId, mlsGroupId))
+            ? mlsGroupId
+            : null;
+      case CircleNeverChosen():
+        restored = circles.length == 1 ? circles.single.mlsGroupId : null;
+    }
+    _settled = true;
+    final selected = _ref.read(selectedCircleIdProvider.notifier);
+    // A selection already made, however it was, is not replaced.
+    if (restored != null && selected.state == null) selected.state = restored;
+  }
+}
 
 /// Provider for the currently selected circle.
 ///

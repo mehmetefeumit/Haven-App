@@ -1255,6 +1255,8 @@ class _CircleDetailsSheetState extends ConsumerState<_CircleDetailsSheet> {
 
       if (!mounted) return;
 
+      // In memory only: the store forgot the selection with the circle's
+      // row, and "none" was never the user's choice.
       ref.read(selectedCircleIdProvider.notifier).state = null;
       ref.invalidate(circlesProvider);
 

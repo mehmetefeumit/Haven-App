@@ -32,6 +32,12 @@ import 'package:latlong2/latlong.dart' hide Circle;
 import '../../mocks/mock_circle_service.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 
+/// A circle service whose user chose to have no circle selected. With nothing
+/// ever chosen, a lone circle would be selected at launch (owner decision D1).
+MockCircleService _noneChosen(List<Circle> circles) =>
+    MockCircleService(circles: circles)
+      ..storedSelection = const NoCircleChosen();
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
@@ -97,7 +103,7 @@ void main() {
       final testCircles = [
         TestCircleFactory.createCircle(displayName: 'Family'),
       ];
-      final mockService = MockCircleService(circles: testCircles);
+      final mockService = _noneChosen(testCircles);
 
       await tester.pumpWidget(
         ProviderScope(
@@ -125,7 +131,7 @@ void main() {
       final testCircles = [
         TestCircleFactory.createCircle(displayName: 'Family'),
       ];
-      final mockService = MockCircleService(circles: testCircles);
+      final mockService = _noneChosen(testCircles);
       final sheetController = DraggableScrollableController();
       addTearDown(sheetController.dispose);
 
@@ -218,7 +224,7 @@ void main() {
       final testCircles = [
         TestCircleFactory.createCircle(displayName: 'Family'),
       ];
-      final mockService = MockCircleService(circles: testCircles);
+      final mockService = _noneChosen(testCircles);
       final sheetController = DraggableScrollableController();
       addTearDown(sheetController.dispose);
 
