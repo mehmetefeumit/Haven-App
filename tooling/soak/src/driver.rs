@@ -1657,6 +1657,65 @@ mod tests {
         }
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_read_made_that_did_not_meet_its_fault_turns_the_walk_unusable() {
+        // A page cut to one event never holds both fixes, so none is released
+        // backwards; the second still arrives, fetched by id through the entry
+        // pass. The read is made and graded clean, and only its met check
+        // stands between the walk and rc 0. (A fault on a relay the reader
+        // never reads would lose the fixes, and rc 1 outranks rc 3.)
+        let shape = WorldShape {
+            members: 2,
+            circles: 1,
+            relays: 1,
+            account_relays: 1,
+            profile_relays: 0,
+        };
+        let faulted = |fault| ScheduledOp {
+            tick: 1,
+            op: Op::Fault {
+                relay: RelayTag::new(0),
+                fault,
+            },
+            heal_at: Some(2),
+        };
+        let ops = vec![
+            faulted(Fault::ReversePages),
+            faulted(Fault::ClampLimit(crate::nemesis::types::RigCount::new(1))),
+            ScheduledOp {
+                tick: 1,
+                op: Op::Read {
+                    device: crate::rig::DeviceTag::new(1),
+                    circle: crate::rig::CircleTag::new(0),
+                },
+                heal_at: None,
+            },
+            ScheduledOp {
+                tick: 3,
+                op: Op::Probe,
+                heal_at: None,
+            },
+        ];
+        let dir = tempfile::TempDir::new().expect("an artifact directory");
+        let mut walked = bare_run(
+            SoakLogs::acquire(lease_bound())
+                .await
+                .expect("the capture lease"),
+            dir.path().to_path_buf(),
+            None,
+        );
+        walked
+            .nemesis_phase(&shape, Schedule::new(ops), &Timeline::in_memory())
+            .await
+            .expect("the walk returns");
+        assert!(
+            walked.verdicts.invariant() == Rc::Unusable,
+            "a read that went around its fault proves nothing about it"
+        );
+        drop(walked);
+        drop(dir);
+    }
+
     #[test]
     fn a_run_id_names_the_two_things_that_reproduce_a_run() {
         let id = run_id(ProfileName::Pr, 42);
