@@ -404,10 +404,14 @@ class _LocationSettingsPageState extends ConsumerState<LocationSettingsPage>
         : null;
     // Only "denied": Apple's backgroundRefreshStatus documentation says not
     // to warn the user when it is "restricted" (Screen Time or device
-    // management), because they cannot change it.
-    final iosRefreshOff =
-        iosPolicy?.backgroundRefresh == IosBackgroundRefresh.denied;
+    // management), because they cannot change it. Low Power Mode greys the
+    // switch out, and developers report the status reads "denied" then
+    // (Apple forums 133480): its own note says why, and this one would
+    // claim a setting the user left on is off.
     final iosLowPower = iosPolicy?.lowPowerMode ?? false;
+    final iosRefreshOff =
+        !iosLowPower &&
+        iosPolicy?.backgroundRefresh == IosBackgroundRefresh.denied;
     final androidRestrictions =
         sharingEnabled && ref.watch(platformIsAndroidProvider)
         ? ref.watch(androidSystemRestrictionsProvider).valueOrNull

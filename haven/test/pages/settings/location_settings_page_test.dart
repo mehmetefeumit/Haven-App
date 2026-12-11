@@ -2840,6 +2840,27 @@ void main() {
       );
     });
 
+    testWidgets('iOS: Low Power Mode with Background App Refresh read as '
+        'denied shows only the Low Power Mode advisory', (tester) async {
+      SharedPreferences.setMockInitialValues(sharingOn);
+      await pumpIos(
+        tester,
+        _FakeIosLaunch(
+          backgroundRefresh: IosBackgroundRefresh.denied,
+          lowPowerMode: true,
+        ),
+      );
+
+      expect(find.byKey(WidgetKeys.locationLowPowerNote), findsOneWidget);
+      expect(
+        find.byKey(WidgetKeys.locationBackgroundRefreshNote),
+        findsNothing,
+        reason:
+            'Low Power Mode greys the switch out; the refresh note would '
+            'say a setting the user left on is off',
+      );
+    });
+
     testWidgets('iOS: Low Power Mode off, or unreadable, shows nothing', (
       tester,
     ) async {
@@ -2916,13 +2937,19 @@ void main() {
         await tester.pumpAndSettle();
       }
 
-      launch
-        ..backgroundRefresh = IosBackgroundRefresh.denied
-        ..lowPowerMode = true;
+      launch.backgroundRefresh = IosBackgroundRefresh.denied;
       await awayAndBack();
       expect(
         find.byKey(WidgetKeys.locationBackgroundRefreshNote),
         findsOneWidget,
+      );
+      expect(find.byKey(WidgetKeys.locationLowPowerNote), findsNothing);
+
+      launch.lowPowerMode = true;
+      await awayAndBack();
+      expect(
+        find.byKey(WidgetKeys.locationBackgroundRefreshNote),
+        findsNothing,
       );
       expect(find.byKey(WidgetKeys.locationLowPowerNote), findsOneWidget);
 
@@ -3061,13 +3088,25 @@ void main() {
           isIOS: true,
           iosLaunch: _FakeIosLaunch(
             backgroundRefresh: IosBackgroundRefresh.denied,
-            lowPowerMode: true,
           ),
           textScaler: const TextScaler.linear(2),
         ),
       );
       await tester.pumpAndSettle();
       await expectReadable(WidgetKeys.locationBackgroundRefreshNote);
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      SharedPreferences.setMockInitialValues(sharingOn);
+      await tester.pumpWidget(
+        _buildApp(
+          ensurePermissions: _stubThatThrows(),
+          fakeDisclosure: _FakeDisclosureController(false),
+          isIOS: true,
+          iosLaunch: _FakeIosLaunch(lowPowerMode: true),
+          textScaler: const TextScaler.linear(2),
+        ),
+      );
+      await tester.pumpAndSettle();
       await expectReadable(WidgetKeys.locationLowPowerNote);
 
       await tester.pumpWidget(const SizedBox.shrink());

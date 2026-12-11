@@ -202,10 +202,11 @@ enum AndroidExitReason {
   /// Killed to reclaim memory.
   lowMemory,
 
-  /// Stopped by the user from the Task Manager (Android 13+).
+  /// The device user the app ran under was stopped (`REASON_USER_STOPPED`).
   userStopped,
 
-  /// Stopped at the user's request, such as Force stop in system settings.
+  /// Stopped at the user's request: Force stop in system settings, or Stop
+  /// in the Task Manager (Android 13+), which Android does not tell apart.
   userRequested,
 
   /// A crash, Java or native.
