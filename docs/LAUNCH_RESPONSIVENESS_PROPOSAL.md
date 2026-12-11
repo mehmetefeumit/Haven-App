@@ -1009,7 +1009,8 @@ them.
   The UI waits `sessionYieldTimeout` (5 s) for the release and only then
   stops the service and waits `handoverTimeout` (20 s), so the worst case
   is 25 s where it was 20. The launch gate's apply bound moved from 40 s to
-  45 s with it, and the API-34 lane's budget headroom is now 1 s. A cycle
+  45 s with it, and the budget headroom is now 1 s on both of its lanes
+  (API 34 and API 35). A cycle
   that outlasts the service's drain bound keeps its manager, and that
   resume falls back to the stop. Invariant:
   `INV-K-ANDROID-SESSION-GIVEN-BACK-ONLY-BY-RELEASE-TO-A-FOREGROUND-IN-FRONT`.

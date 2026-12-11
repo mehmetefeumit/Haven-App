@@ -1246,6 +1246,9 @@ class BackgroundLocationTaskHandler extends TaskHandler {
     _locationSharingService = null;
     _circleService = null;
     _circleManager = null;
+    // That session's drive named the wait; the foreground drives the stored
+    // records from here, so the next session's first drive is not held to it.
+    _driveNotBefore = null;
     try {
       manager.dispose();
     } on Object catch (_) {

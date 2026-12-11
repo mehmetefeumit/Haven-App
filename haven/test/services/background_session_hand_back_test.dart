@@ -163,13 +163,14 @@ class _Ui {
     }
   }
 
-  /// The pause as `MapShell` makes it: the session released, the stamp
-  /// cleared, and only then the service told.
+  /// The pause in `MapShell.handOffMlsSession`'s order: the stamp cleared,
+  /// then the session released, and only then the service told. (The engine
+  /// stop MapShell makes between the first two has no part here.)
   Future<void> pause() async {
     inFront = false;
+    await BackgroundLocationManager.markForegroundActive(active: false);
     manager?.dispose();
     manager = null;
-    await BackgroundLocationManager.markForegroundActive(active: false);
     await harness.signal(kForegroundPausedSignal);
   }
 }
@@ -312,6 +313,34 @@ void main() {
             'background sharing is exactly as alive after a hand-back as '
             'before it',
       );
+    });
+
+    test("a wait the old session's stored-record drive named does not hold "
+        'back the first drive of the session opened after it', () async {
+      // Before the hand-back a stop ended the isolate, and the wait with it.
+      // The foreground has held the session since: what its drives left
+      // stored is not what that wait was named for.
+      final relay = FakeNostrRelayService()
+        ..driveOutcome = ResumeOutcomeFfi(
+          withdrawn: const [],
+          requeued: const [],
+          replayed: const [],
+          errored: false,
+          retryAfterMs: BigInt.from(const Duration(hours: 1).inMilliseconds),
+        );
+      final harness = await holdingService(relay: relay);
+      expect(relay.drives, [false], reason: 'premise: it drove, and was told');
+      await _stampForeground();
+      await _askBack(harness);
+      expect(registry.released, ['service']);
+
+      // The pause: the stamp cleared, the service told.
+      makeDue(harness);
+      await BackgroundLocationManager.markForegroundActive(active: false);
+      await harness.signal(kForegroundPausedSignal);
+
+      expect(registry.opened, ['service', 'service']);
+      expect(relay.drives, [false, false]);
     });
 
     test('the line it logs for it names nothing', () async {

@@ -963,7 +963,8 @@ FAILS when the promise breaks; no stubs; no weakened tests; stage only, never co
     manager and the open then adopts: the UI falls back to the stop after 5 s. When the holder
     is not the FGS at all (the wedged live-sync core above), the open now waits those 5 s
     before the stop it already made. The lanes that pin the worst case moved with it
-    (`APPLY_SECS` 40 → 45 s; the API-34 launch gate's budget headroom is 1 s).
+    (`APPLY_SECS` 40 → 45 s; the launch gate's budget headroom is 1 s on both of its lanes,
+    API 34 and API 35).
   - Tests: `background_session_hand_back_test.dart` (both sides over one fake registry that
     refuses a second holder), `mls_session_handover_test.dart`. Not shown by any of them: the
     timing across two real isolates and real `SharedPreferences`.

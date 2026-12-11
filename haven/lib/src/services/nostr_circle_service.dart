@@ -555,8 +555,10 @@ class NostrCircleService implements CircleService {
   /// it would destroy live receive for a foreground that was working.
   ///
   /// Reads the registry again rather than trusting the handover's earlier
-  /// answer: that answer is a snapshot from before the service was stopped and
-  /// polled, and a lever this destructive is not spent on a stale one.
+  /// answer: that answer is a snapshot from before the service was asked for
+  /// the session (Android), then stopped, and the registry's release
+  /// notification waited on, and a lever this destructive is not spent on a
+  /// stale one.
   Future<bool> _forceReleaseOrphanedSession(String dataDir) async {
     final readRegistry = _isSessionLive;
     final forceRelease = _forceReleaseLiveSession;
