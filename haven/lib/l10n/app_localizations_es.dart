@@ -1460,6 +1460,9 @@ class AppLocalizationsEs extends AppLocalizations {
   String get circleSelectorLoadError => 'No se pudieron cargar los círculos';
 
   @override
+  String get circleSelectorStillLoading => 'Aún cargando…';
+
+  @override
   String get circleSelectorExpandedAnnouncement =>
       'Lista de círculos expandida';
 
@@ -2084,28 +2087,11 @@ class AppLocalizationsEs extends AppLocalizations {
   String get avatarFullscreenLoadError => 'No se pudo cargar la foto';
 
   @override
-  String get mapInitializing => 'Inicializando...';
-
-  @override
-  String get mapInitFailedTitle => 'Error de inicialización';
-
-  @override
-  String get mapInitFailedMessage =>
-      'No se pudieron inicializar los servicios de ubicación.';
-
-  @override
-  String get mapInitFailedRetry =>
-      'Error de inicialización. Inténtalo de nuevo.';
-
-  @override
   String get mapLocationOffMessage =>
       'Activa la ubicación para verte a ti y a tus círculos en el mapa.';
 
   @override
   String get mapGettingLocation => 'Obteniendo ubicación...';
-
-  @override
-  String get mapLoadingMap => 'Cargando mapa...';
 
   @override
   String get mapLocationOffTitle => 'La ubicación está desactivada';
@@ -2505,6 +2491,23 @@ class AppLocalizationsEs extends AppLocalizations {
 
   @override
   String get userLocationMarkerSemantics => 'Marcador de tu ubicación';
+
+  @override
+  String userLocationMarkerApproximateSemantics(int count) {
+    final intl.NumberFormat countNumberFormat =
+        intl.NumberFormat.decimalPattern(localeName);
+    final String countString = countNumberFormat.format(count);
+
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: 'Tu ubicación aproximada, de hace $countString minutos',
+      many: 'Tu ubicación aproximada, de hace $countString minutos',
+      one: 'Tu ubicación aproximada, de hace $countString minuto',
+      zero: 'Tu ubicación aproximada, de hace menos de un minuto',
+    );
+    return '$_temp0';
+  }
 
   @override
   String memberMarkerMinutesShort(int count) {

@@ -432,14 +432,15 @@ stop 20 s, an adb read 10 s) or in `photo-picker-lib.sh` (the gallery: 60 s
 for the shared storage to attach, then 60 s for both photos to be listed;
 tap → picker, picker → thumbnail, thumbnail → uCrop, uCrop → crop, crop →
 MainActivity 60 s each); nothing sleeps. After the crop the photo has
-`APPLY_SECS` = 40 s: the product's worst case, not its usual one — a crop that
+`APPLY_SECS` = 45 s: the product's worst case, not its usual one — a crop that
 outlasts the 20 s excursion grace hands the session over, and the save then
-waits up to `kHandoffEndWait` (10 s) and the open up to `handoverTimeout`
-(20 s) — plus 10 s; the self-test pins the sum to
-`mls_session_handover.dart`. A shorter bound would race a correct build's slow
+waits up to `kHandoffEndWait` (10 s) and the open up to `sessionYieldTimeout`
+(5 s) for the foreground service to give the session back and then up to
+`handoverTimeout` (20 s) for its stop — plus 10 s; the self-test pins the sum
+to `mls_session_handover.dart`. A shorter bound would race a correct build's slow
 path; the no-stall promise inside the grace is the Flutter fake_async tests'.
 `scripts/ci/check_e2e_lane_budget.sh --explain` sums them with the install
-barriers into each emulator step's 104-minute deadline (6229 s with the
+barriers into each emulator step's 104-minute deadline (6239 s with the
 allowance). A healthy run spends a few minutes in the emulator step.
 
 ### Running the pieces locally

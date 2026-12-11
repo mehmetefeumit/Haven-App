@@ -662,6 +662,23 @@ void main() {
         ]);
     });
 
+    test('a start that cannot be readied starts no session, publishes '
+        'nothing, and tells the health model', () async {
+      // The roster the start is made over could not be read: a session over
+      // no circle would receive nothing for the circles due, and they would
+      // be sealed for unread.
+      final env = build(
+        prepareStartIntoBurst: (_) async =>
+            throw const CircleServiceException('Failed to get circles'),
+      )..engine.lifecycleAnswer = LiveLifecycleFfi.noSession;
+
+      await tick(env, _circle('a', 1));
+
+      expect(env.engine.burstStarts, isEmpty);
+      expect(env.publisher.published, isEmpty);
+      expect(env.openOutcomes, [1]);
+    });
+
     test('a burst the foreground takes back while the start is readied '
         'starts nothing', () async {
       var foregrounded = false;

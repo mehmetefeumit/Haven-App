@@ -348,7 +348,7 @@
     {
       "id": "INV-L-ACCESS-GATE-PRECEDES-FIX",
       "title": "No coordinate is produced after location access is withdrawn",
-      "statement": "getCurrentLocation and getCurrentLocationFresh call _ensureAccessOrThrow before they read the cached stream position, before getLastKnownPosition() and before getCurrentPosition(), and both stored-coordinate shortcuts sit inside the granted branch; reordering the gate below any of those reads — a one-line change that still compiles and still passes the unit tests — falsifies this. The gate reads the permission GRANT, which on Android cannot see an app-op denial (`cmd appops set --uid UID android:fine_location deny` withholds location while every read still answers 'granted, precise', and does not kill the process; the package-scoped form without --uid does NOT withhold it, because AppOpsService short-circuits on a non-default UID mode and the permission sync leaves that at 'foreground'), so the cache read is additionally corroborated by _platformStillPermitsLocation: serving a stored coordinate when the platform has stopped answering getLastKnownPosition() falsifies this too.",
+      "statement": "getCurrentLocation and getCurrentLocationFresh call _ensureAccessOrThrow before they read the cached stream position, before getLastKnownPosition() and before getCurrentPosition(), and both stored-coordinate shortcuts sit inside the granted branch; reordering the gate below any of those reads — a one-line change that still compiles and still passes the unit tests — falsifies this. The gate reads the permission GRANT, which on Android cannot see an app-op denial (`cmd appops set --uid UID android:fine_location deny` withholds location while every read still answers 'granted, precise', and does not kill the process; the package-scoped form without --uid does NOT withhold it, because AppOpsService short-circuits on a non-default UID mode and the permission sync leaves that at 'foreground'), so the cache read is additionally corroborated by _platformStillPermitsLocation: serving a stored coordinate when the platform has stopped answering getLastKnownPosition() falsifies this too. One read sits outside that gate on purpose and is held to its own: lastKnownPositionForDisplay (Android only; iOS returns nothing) hands the map page the operating system's cached position to draw as a provisional own marker until the first fresh fix. It is read only after the in-app location disclosure is accepted and only when the permission is already whileInUse or always, it never prompts, and an empty answer is not an access loss. What that read returns is never a fix: the page keeps it in its own field and drops it when a fresh fix lands or access is lost. A cached position older than LocationSharingService.defaultCacheEvictionGrace (30 minutes) is discarded where it is read, and a held one is dropped when it passes that age, so it can neither be drawn nor centre the map — the camera is what asks the tile provider for tiles, and an old position would tell that provider about a place the phone left long ago. Two residuals. Inside the window: a cached position inside that window does centre the map, so the tile provider can receive requests for where the phone was up to 30 minutes ago, shortly before it receives the ones for the fresh fix; and its age is measured against the device clock, so a clock set back makes a cached position look younger than it is (a clock set forward fails safe). The fix fallback: when the one-shot fix fails, the fallback in getCurrentLocation returns the platform's last known position as the fix, on Android with no age bound, so the map can centre on (and the tile provider be asked about), and a circle be sent, a position older than the 30-minute window. That fallback predates the display read and is unchanged by it. Reading it before the disclosure or without the grant, raising the permission prompt for it, treating its empty answer as an access loss, holding one older than the window, or letting it reach the stream cache, obfuscatedLocationProvider, the position stream, the publisher or disk falsifies this.",
       "status": "enforced",
       "assertion_arb_keys": [],
       "disclosure_arb_keys": [],
@@ -361,12 +361,68 @@
         {
           "file": "haven/lib/src/services/geolocator_location_service.dart",
           "symbol": "_platformStillPermitsLocation"
+        },
+        {
+          "file": "haven/lib/src/services/geolocator_location_service.dart",
+          "symbol": "lastKnownPositionForDisplay"
+        },
+        {
+          "file": "haven/lib/src/pages/map/map_page.dart",
+          "symbol": "_readSeed"
         }
       ],
       "tests": [
         {
           "file": "haven/test/pages/map/map_page_location_access_test.dart",
           "name": "a fix held from BEFORE the outage is NOT drawn"
+        },
+        {
+          "file": "haven/test/pages/map/map_page_seed_test.dart",
+          "name": "the cached position never enters the publish path"
+        },
+        {
+          "file": "haven/test/pages/map/map_page_seed_test.dart",
+          "name": "the cache is not read before the location disclosure is accepted, and is read once it is"
+        },
+        {
+          "file": "haven/test/pages/map/map_page_seed_test.dart",
+          "name": "a declined disclosure never reads the cache"
+        },
+        {
+          "file": "haven/test/pages/map/map_page_seed_test.dart",
+          "name": "the map stays on its opening view, nothing is drawn, and Recenter has nowhere to go"
+        },
+        {
+          "file": "haven/test/pages/map/map_page_seed_test.dart",
+          "name": "it does not take the camera from the circle's positions"
+        },
+        {
+          "file": "haven/test/pages/map/map_page_seed_test.dart",
+          "name": "one inside the window ages out of it: the marker goes, the camera is not moved back, and Recenter no longer returns to it"
+        },
+        {
+          "file": "haven/test/pages/map/map_page_seed_test.dart",
+          "name": "one that passes the window while the app is not in front is not used either, though its redraw timer is stopped"
+        },
+        {
+          "file": "haven/test/pages/map/map_page_seed_test.dart",
+          "name": "visible but not focused, the age keeps counting and the marker goes when it passes the window"
+        },
+        {
+          "file": "haven/test/pages/map/map_page_seed_test.dart",
+          "name": "without the permission the cache is not read, and the seed adds no prompt of its own"
+        },
+        {
+          "file": "haven/test/pages/map/map_page_seed_test.dart",
+          "name": "losing location access clears it, and regaining access does not bring it back"
+        },
+        {
+          "file": "haven/test/services/geolocator_location_service_test.dart",
+          "name": "an empty cache is not an access loss: the warm stream fix a publish would be served from survives it"
+        },
+        {
+          "file": "haven/test/services/geolocator_location_service_test.dart",
+          "name": "what it returns is kept nowhere a publish reads from"
         },
         {
           "file": "haven/test/services/geolocator_location_service_test.dart",
@@ -3358,7 +3414,7 @@
         "scripts/ci/check_publish_rotation_fairness.sh",
         "tooling/e2e/ci/check-wire-correlation.sh#workflow=e2e-android.yml"
       ],
-      "residual": "The no-gap property this constant is sized for is a bound on the SCHEDULED gap, and it is bounded by the ROSTER at eleven circles — which is why the roster itself is bounded at TEN. kMaxCirclesPerAccount (owner decision, 2026-09-09) refuses circle creation and invitation accept once the account holds ten accepted circles, enforced in NostrCircleService because its two roster-growing calls are the only Dart callers of the only two core operations that CREATE a circles row: create_circle_with_config, which upserts through CircleStorage::save_circle, and record_processed_invitation, which runs its own INSERT INTO circles. 'CREATE' and not 'write' is the property, and the difference is load-bearing rather than pedantic: save_circle is an UPSERT with three further non-test callers (resync_circle_relays_from_mdk, add_members, remove_members), and record_processed_invitation is not among them; each of those three reads the row back with storage.get_circle first and returns early when there is none, so none of them can mint one. The gate is also enforced against CONCURRENCY, not only against call sites: _refuseIfRosterFull RESERVES the admitted slot (_reservedRosterSlots, released in the caller's finally), because the row only exists once the core write returns, so without the reservation simultaneous accepts would each read the same pre-growth roster and enough of them would carry it past kMaxCirclesPerBurst — the deferral the bound exists to eliminate. The call-site half is pinned by 'only the gated service grows the account roster' (haven/test/lints/circle_roster_bound_sites_test.dart), an AST inventory over all of lib minus lib/src/rust/ — main.dart included, with its own anti-vacuity assertion — which fails on a third call site rather than letting one land silently; the concurrency half by 'admit exactly one when only one slot is left' and its two slot-release siblings. A burst is therefore never handed more than ten circles and the deferral ladder below is UNREACHABLE in production. THE LADDER IS KEPT ON RECORD BECAUSE THE DEFERRAL CODE IS, and lifting the bound re-opens it verbatim: a burst publishes at most kMaxCirclesPerBurst (11) circles and defers the rest to the next tick, _takeBurstSlice is strict round-robin, so a DEFERRED circle's worst SERVICE PERIOD would be ceil(N / 11) bursts rather than two at every roster — N = 12..22 -> TWO sampled intervals (144 s best, 240 s mean, 336 s worst, and 366 s once the burst-position differential is added, because a circle may lead one burst and trail the one two ticks later, a whole kPublishStaggerMaxSpread apart); N = 23..33 -> three (216 / 360 / 504 s); N >= 34 -> four or more, where even the BEST case (288 s) exceeds the 228 s retention on EVERY publish rather than on some. Both halves stay PINNED rather than left as prose, so that a lifted bound cannot re-open them unmeasured: the round-robin period by 'a deferred circle waits ceil(N / kMaxCirclesPerBurst) bursts' (which drives real ticks through _takeBurstSlice, so it fails when the slice size or the rotate moves) and the seconds by 'and past the cap, the deferral ladder in SECONDS' (which reads them off the cadence constants, so it fails when the cadence moves). The two scope limits that used to matter go with it: a tick folding into a running iOS burst (BackgroundBurstCoordinator._joinable), and the 21-circle point where a one-shot's own spread outlasts kLocationPublishOverlapGuard, are both reachable only at N >= 12. WHAT THE BOUND DOES NOT CLOSE, and what this entry therefore does not promise. FIRST, the PROPAGATION MARGIN. Against the ACTUAL predecessor — per-circle schedulers, where the gap was each circle's own sampled interval, <= 168 s at every N, with no spread and no deferral — the full 60 s (2 x kTtlNetworkBufferSeconds) was margin; since PUB-COALESCE the burst spread spends one of the two, so this invariant runs on 30 s of propagation and clock-skew margin at every roster from TWO circles up. That halving is not a past-eleven effect and the roster bound does not touch it; it is recorded in the ratchet_override block for PUB-COALESCE, the change that caused it, so it sits in a reviewed diff and not only here. SECOND, the period is a period of TURNS, and a turn is a SELECTION rather than a publish: the rotation advances when the tick FIRES, ahead of the chain, the window and the sink, so a slice that loses its window (no identity, disclosure not accepted, a fix that timed out, a pause under it, an iOS coordinator that drops a queued burst) publishes nothing and waits a whole interval over again — up to 336 s against this 228 s retention, at every roster including a bounded one. The health model is told; the queue is not. THIRD, THREE REALIZED-gap terms sit outside this SCHEDULED bound, and two of them cross the retention at rosters the bound admits. The Android foreground service publishes on a platform delivery that arrives a TTFF late: on API 23-30 a cold acquisition reaches 248 s, i.e. 20 s past this 228 s, pinned by equality per API regime in haven/test/services/background_fix_request_test.dart. The iOS burst HEAD (connect, backlog wait and one-shot fix, up to 40 s) varies between bursts and so enters the realized gap as a differential on top of the spread: 168 + 40 + spread reaches 235 s at four circles and 238 s from five up, so iOS is inside 228 s only up to three circles. The THIRD is the only one that scales with N and coalescing introduced it: the pass is SERIAL and the stagger buys separation on top of each publish rather than inside it, so the foreground _pacedPublish — which measures the gap from the previous publish's START — spans sum(max(gap_i, dur_i)), while the background pass awaits the gap AFTER the previous publish returns and is strictly additive, sum(dur_i + gap_i+1); at one publish priced at kBurstPublishBudget (10 s) the realized span reaches about 100 s (foreground shape) or 130 s (background) against a SCHEDULED 30 s spread, and it lands twice — once in a realized gap and once in the duration-shaped circle-count estimator PUB-COALESCE records. So this entry is a promise about the SCHEDULE at every reachable roster, and must not be read as 'a peer's marker never expires': on iOS with background sharing on it CAN expire before the replacement lands, from FOUR circles up, which is an ordinary roster and not a corner. All three are stated on haven/lib/src/constants/location.dart, and their PROOF status differs, which is the reason to state it: only the Android 248 s is pinned, by equality per API regime (haven/test/services/background_fix_request_test.dart, 'a cold TTFF outruns the lead, and on API ≤ 30 it outruns the retention as well — the residual, exactly'). The iOS 235/238 s crossing and the 100/130 s serial span are arithmetic over kBurstConnectBudget, kBurstBacklogBudget, kBurstWindowBudget, kBurstPublishBudget and the stagger that NO test asserts — burstBound pins the composition of those budgets, never the seconds they add up to — so those two are DISCLOSED and not enforced, and moving a budget moves them silently. THE ROTATION FACTS THAT MAKE THE PERIOD ABSOLUTE ARE UNCHANGED and still worth stating, because they are what keeps a lost turn from compounding: _rotation outlives stopScheduling()/startScheduling() and outlives an emission reporting nothing eligible (circlesProvider degrades ANY roster-read failure to an empty list, so an empty emission is at least as often a transient FFI/keyring error as a real departure), so neither a backgrounding nor a failed roster read re-phases whose turn it is — pinned by 'a deferred circle is not deferred again by every resume', 'a transient empty roster emission does not re-phase whose turn it is' and 'a roster change keeps survivors' places in the queue', and structurally by scripts/ci/check_publish_rotation_fairness.sh, which pins _rotation.clear() to exactly ONE site inside build() and the survivor merge to below the _circles.isEmpty guard. What DOES rewind the queue is build() — a fresh container, or the invalidate in IdentityNotifier.deleteIdentity — and a process restart, which does not persist it; and because the roster keeps filterPublishEligibleCircles order (getVisibleCircles() orders by updated_at DESC) a rewind returns to the SAME head and re-serves the same first slice, a deterministic re-service and not a re-phase. At a bounded roster the first slice IS the roster, so a rewind serves all of it."
+      "residual": "The no-gap property this constant is sized for is a bound on the SCHEDULED gap, and it is bounded by the ROSTER at eleven circles — which is why the roster itself is bounded at TEN. kMaxCirclesPerAccount (owner decision, 2026-09-09) refuses circle creation and invitation accept once the account holds ten accepted circles, enforced in NostrCircleService because its two roster-growing calls are the only Dart callers of the only two core operations that CREATE a circles row: create_circle_with_config, which upserts through CircleStorage::save_circle, and record_processed_invitation, which runs its own INSERT INTO circles. 'CREATE' and not 'write' is the property, and the difference is load-bearing rather than pedantic: save_circle is an UPSERT with three further non-test callers (resync_circle_relays_from_mdk, add_members, remove_members), and record_processed_invitation is not among them; each of those three reads the row back with storage.get_circle first and returns early when there is none, so none of them can mint one. The gate is also enforced against CONCURRENCY, not only against call sites: _refuseIfRosterFull RESERVES the admitted slot (_reservedRosterSlots, released in the caller's finally), because the row only exists once the core write returns, so without the reservation simultaneous accepts would each read the same pre-growth roster and enough of them would carry it past kMaxCirclesPerBurst — the deferral the bound exists to eliminate. The call-site half is pinned by 'only the gated service grows the account roster' (haven/test/lints/circle_roster_bound_sites_test.dart), an AST inventory over all of lib minus lib/src/rust/ — main.dart included, with its own anti-vacuity assertion — which fails on a third call site rather than letting one land silently; the concurrency half by 'admit exactly one when only one slot is left' and its two slot-release siblings. A burst is therefore never handed more than ten circles and the deferral ladder below is UNREACHABLE in production. THE LADDER IS KEPT ON RECORD BECAUSE THE DEFERRAL CODE IS, and lifting the bound re-opens it verbatim: a burst publishes at most kMaxCirclesPerBurst (11) circles and defers the rest to the next tick, _takeBurstSlice is strict round-robin, so a DEFERRED circle's worst SERVICE PERIOD would be ceil(N / 11) bursts rather than two at every roster — N = 12..22 -> TWO sampled intervals (144 s best, 240 s mean, 336 s worst, and 366 s once the burst-position differential is added, because a circle may lead one burst and trail the one two ticks later, a whole kPublishStaggerMaxSpread apart); N = 23..33 -> three (216 / 360 / 504 s); N >= 34 -> four or more, where even the BEST case (288 s) exceeds the 228 s retention on EVERY publish rather than on some. Both halves stay PINNED rather than left as prose, so that a lifted bound cannot re-open them unmeasured: the round-robin period by 'a deferred circle waits ceil(N / kMaxCirclesPerBurst) bursts' (which drives real ticks through _takeBurstSlice, so it fails when the slice size or the rotate moves) and the seconds by 'and past the cap, the deferral ladder in SECONDS' (which reads them off the cadence constants, so it fails when the cadence moves). The two scope limits that used to matter go with it: a tick folding into a running iOS burst (BackgroundBurstCoordinator._joinable), and the 21-circle point where a one-shot's own spread outlasts kLocationPublishOverlapGuard, are both reachable only at N >= 12. WHAT THE BOUND DOES NOT CLOSE, and what this entry therefore does not promise. FIRST, the PROPAGATION MARGIN. Against the ACTUAL predecessor — per-circle schedulers, where the gap was each circle's own sampled interval, <= 168 s at every N, with no spread and no deferral — the full 60 s (2 x kTtlNetworkBufferSeconds) was margin; since PUB-COALESCE the burst spread spends one of the two, so this invariant runs on 30 s of propagation and clock-skew margin at every roster from TWO circles up. That halving is not a past-eleven effect and the roster bound does not touch it; it is recorded in the ratchet_override block for PUB-COALESCE, the change that caused it, so it sits in a reviewed diff and not only here. SECOND, the period is a period of TURNS, and a turn is a SELECTION rather than a publish: the rotation advances when the tick FIRES, ahead of the chain, the window and the sink, so a slice that loses its window (no identity, disclosure not accepted, a fix that timed out, a pause under it, an iOS coordinator that drops a queued burst) publishes nothing and waits a whole interval over again — up to 336 s against this 228 s retention, at every roster including a bounded one. The health model is told; the queue is not. THIRD, THREE REALIZED-gap terms sit outside this SCHEDULED bound, and two of them cross the retention at rosters the bound admits. The Android foreground service publishes on a platform delivery that arrives a TTFF late: on API 23-30 a cold acquisition reaches 248 s, i.e. 20 s past this 228 s, pinned by equality per API regime in haven/test/services/background_fix_request_test.dart. The iOS burst HEAD (connect, backlog wait and one-shot fix, up to 40 s) varies between bursts and so enters the realized gap as a differential on top of the spread: 168 + 40 + spread reaches 235 s at four circles and 238 s from five up, so iOS is inside 228 s only up to three circles. The THIRD is the only one that scales with N and coalescing introduced it: the pass is SERIAL and the stagger buys separation on top of each publish rather than inside it, so the foreground _pacedPublish — which measures the gap from the previous publish's START — spans sum(max(gap_i, dur_i)), while the background pass awaits the gap AFTER the previous publish returns and is strictly additive, sum(dur_i + gap_i+1); at one publish priced at kBurstPublishBudget (10 s) the realized span reaches about 100 s (foreground shape) or 130 s (background) against a SCHEDULED 30 s spread, and it lands twice — once in a realized gap and once in the duration-shaped circle-count estimator PUB-COALESCE records. So this entry is a promise about the SCHEDULE at every reachable roster, and must not be read as 'a peer's marker never expires': on iOS with background sharing on it CAN expire before the replacement lands, from FOUR circles up, which is an ordinary roster and not a corner. All three are stated on haven/lib/src/constants/location.dart, and their PROOF status differs, which is the reason to state it: only the Android 248 s is pinned, by equality per API regime (haven/test/services/background_fix_request_test.dart, 'a cold TTFF outruns the lead, and on API ≤ 30 it outruns the retention as well — the residual, exactly'). The iOS 235/238 s crossing and the 100/130 s serial span are arithmetic over kBurstConnectBudget, kBurstBacklogBudget, kBurstWindowBudget, kBurstPublishBudget and the stagger that NO test asserts — burstBound pins the composition of those budgets, never the seconds they add up to — so those two are DISCLOSED and not enforced, and moving a budget moves them silently. THE ROTATION FACTS THAT MAKE THE PERIOD ABSOLUTE ARE UNCHANGED and still worth stating, because they are what keeps a lost turn from compounding: _rotation outlives stopScheduling()/startScheduling() and outlives an emission reporting nothing eligible, and a roster read that fails is no emission at all (circlesProvider fails, and the scheduler keeps the roster it holds), so neither a backgrounding nor a failed roster read re-phases whose turn it is — pinned by 'a deferred circle is not deferred again by every resume', 'a transient empty roster emission does not re-phase whose turn it is', 'a failed roster read leaves the roster, the armed tick and whose turn it is alone' and 'a roster change keeps survivors' places in the queue', and structurally by scripts/ci/check_publish_rotation_fairness.sh, which pins _rotation.clear() to exactly ONE site inside build() and the survivor merge to below the _circles.isEmpty guard. What DOES rewind the queue is build() — a fresh container, or the invalidate in IdentityNotifier.deleteIdentity — and a process restart, which does not persist it; and because the roster keeps filterPublishEligibleCircles order (getVisibleCircles() orders by updated_at DESC) a rewind returns to the SAME head and re-serves the same first slice, a deterministic re-service and not a re-phase. At a bounded roster the first slice IS the roster, so a rewind serves all of it."
     },
     {
       "id": "INV-W-GROUP-TAG-PSEUDONYMOUS-AND-STABLE",
@@ -5917,7 +5973,7 @@
     {
       "id": "INV-R-TILE-COORDS-CARRY-MEMBER-POSITIONS",
       "title": "Map tiles are prefetched around member positions, so member coordinates reach the tile provider",
-      "statement": "The tile prefetcher warms rings around the coordinates of visible circle members, not only around the viewport, so the map provider receives tile coordinates derived from where the user's circle is — not merely where the user is looking; it never receives a name, key or member list. Making the prefetch viewport-only would narrow the leak; removing the disclosure while keeping the prefetch would make the copy false.",
+      "statement": "The tile prefetcher warms rings around the coordinates of visible circle members, not only around the viewport, so the map provider receives tile coordinates derived from where the user's circle is — not merely where the user is looking; it never receives a name, key or member list. Where the user is looking itself opens on the user's own position: the fix and, on Android until that fix lands, the operating system's cached position when the display read finds it at most 30 minutes old (INV-L-ACCESS-GATE-PRECEDES-FIX), so the provider can receive requests for where the phone was up to 30 minutes ago shortly before the ones for where it is. That age is measured against the device clock, so a clock set back makes a cached position look younger than it is. A second residual, older than the display read and unchanged by it: when the one-shot fix fails, getCurrentLocation returns the platform's last known position as the fix, on Android with no age bound, so the map can centre on, and the provider be asked about, a position older than 30 minutes. The circle whose members are prefetched around is the selected one, and since owner decision D1 a launch restores the last-selected circle, or selects the only one (INV-D-CIRCLE-SELECTION-RESTORED-FROM-THE-ENCRYPTED-STORE-ONLY): the provider therefore receives requests around those members' last stored positions with no tap — at a launch that restores a selection with the app in front, or at the moment a process started in the background is brought to the front — where before it received them only after the user tapped a circle. Never while nobody is looking: unless the lifecycle reads resumed the map page neither frames those members (the camera is what asks for tiles) nor schedules or runs the prefetch around them, so a process iOS relaunched for a location event, which no scene may ever enter, asks the provider about no member; framing them or prefetching around them there falsifies this. In a build with HAVEN_LIVE_SYNC=false a restored selection also makes memberLocationsProvider issue that circle's relay fetch at launch and on its 30 s timer without a tap; the default build reads the cache only. Making the prefetch viewport-only would narrow the leak; removing the disclosure while keeping the prefetch would make the copy false.",
       "status": "enforced",
       "assertion_arb_keys": [],
       "disclosure_arb_keys": [
@@ -5928,6 +5984,10 @@
         {
           "file": "haven/lib/src/services/tile_prefetch_service.dart",
           "symbol": "TilePrefetchService"
+        },
+        {
+          "file": "haven/lib/src/pages/map/map_page.dart",
+          "symbol": "_showPeers"
         }
       ],
       "tests": [
@@ -5942,6 +6002,18 @@
         {
           "file": "haven/test/services/tile_prefetch_service_test.dart",
           "name": "empty points list → 0 HTTP requests"
+        },
+        {
+          "file": "haven/test/pages/map/map_page_peers_in_front_test.dart",
+          "name": "mounted with nobody looking, the page neither frames the restored circle's members nor prefetches around them, however long the clock runs"
+        },
+        {
+          "file": "haven/test/pages/map/map_page_peers_in_front_test.dart",
+          "name": "when the app comes to the front, the members are framed and prefetched around once, without a tap"
+        },
+        {
+          "file": "haven/test/pages/map/map_page_peers_in_front_test.dart",
+          "name": "the shell's own re-read of the positions at that resume does not make a second burst"
         }
       ],
       "guards": [
@@ -6768,6 +6840,192 @@
         }
       ],
       "guards": []
+    },
+    {
+      "id": "INV-K-SESSION-OPEN-TIMINGS-ARE-BUCKETS-ONLY",
+      "title": "The MLS session's open timings leave Rust only as stage and duration-bucket enums",
+      "statement": "MDK reports how long its session open took by stage, with an exact count of the groups it quarantined. Haven keeps, at the open, only the fixed bucket each stage's duration falls in, and exposes them through one bridge read as pairs of fieldless enums. No duration and no count is kept or crosses the bridge, the quarantined-group count is dropped rather than bucketed, and no Rust log line carries the buckets. This becomes false if the bridge type gains a field that can carry a number, if a stage's raw duration or the quarantined count is stored or returned, or if the timings are logged. What this row does not hold is what Dart does with the buckets it reads.",
+      "status": "enforced",
+      "assertion_arb_keys": [],
+      "disclosure_arb_keys": [],
+      "non_arb_claims": [],
+      "doc_anchors": [
+        "haven-core/SECURITY.md#database-encryption"
+      ],
+      "symbols": [
+        {
+          "file": "haven-core/src/nostr/mls/open_timings.rs",
+          "symbol": "bucketed"
+        },
+        {
+          "file": "haven/rust_builder/src/api.rs",
+          "symbol": "SessionOpenTimingFfi"
+        }
+      ],
+      "tests": [
+        {
+          "file": "haven-core/src/nostr/mls/open_timings.rs",
+          "name": "each_bucket_starts_at_its_lower_bound_and_ends_just_under_the_next"
+        },
+        {
+          "file": "haven-core/src/nostr/mls/open_timings.rs",
+          "name": "each_stage_keeps_its_own_bucket_and_the_quarantined_count_goes_nowhere"
+        },
+        {
+          "file": "haven/rust_builder/src/api.rs",
+          "name": "the_session_open_timings_cross_as_stages_and_buckets_only"
+        },
+        {
+          "file": "haven/rust_builder/src/api.rs",
+          "name": "every_stage_and_bucket_crosses_as_its_namesake"
+        }
+      ],
+      "guards": [],
+      "note": "Added with the read itself (docs/LAUNCH_RESPONSIVENESS_PROPOSAL.md W0). MDK's own tracing event at the open carries the raw figures and has no subscriber: scripts/ci/check_no_tracing_sink.sh."
+    },
+    {
+      "id": "INV-K-SESSION-OPEN-TIMINGS-REACH-ONLY-THE-TRACE-TIMELINE",
+      "title": "Dart puts the session open's buckets on the developer timeline as fixed labels and nowhere else",
+      "statement": "The Dart side of the session open timings (the Rust side is INV-K-SESSION-OPEN-TIMINGS-ARE-BUCKETS-ONLY). When the app's circle manager opens for the first time in the UI isolate, the bucket each of the four stages fell in is marked on the dart:developer timeline. Each mark is one of 28 string literals, one per stage and bucket, with no arguments; no label is put together at run time. Where the VM records a mark, it stays in the VM's in-process timeline buffer and leaves the process only when someone takes a trace. The buckets are read at one site, the open itself, handed only to the start-up timeline helper, and that helper calls nothing but the timeline: they reach no log, no file, no provider and no network call. A later open in the same isolate is not read, and a read that fails marks nothing and does not fail the open. This becomes false if a label is built from data or carries an argument, if a second reader of the buckets appears, if the helper logs or stores what it is given, or if the labels stop being the enumerated set.",
+      "status": "enforced",
+      "assertion_arb_keys": [],
+      "disclosure_arb_keys": [],
+      "non_arb_claims": [],
+      "doc_anchors": [
+        "haven-core/SECURITY.md#database-encryption"
+      ],
+      "symbols": [
+        {
+          "file": "haven/lib/src/utils/startup_timeline.dart",
+          "symbol": "markSessionOpenTimings"
+        },
+        {
+          "file": "haven/lib/src/services/nostr_circle_service.dart",
+          "symbol": "markSessionOpenTimings"
+        }
+      ],
+      "tests": [
+        {
+          "file": "haven/test/lints/startup_timeline_labels_test.dart",
+          "name": "every Timeline call in lib/ passes one literal label and no arguments"
+        },
+        {
+          "file": "haven/test/lints/startup_timeline_labels_test.dart",
+          "name": "only the start-up helper marks the timeline"
+        },
+        {
+          "file": "haven/test/lints/startup_timeline_labels_test.dart",
+          "name": "a stage of the session open is marked by one label, made of the stage and its bucket and nothing else"
+        },
+        {
+          "file": "haven/test/lints/startup_timeline_labels_test.dart",
+          "name": "the helper calls the timeline and nothing that could carry a bucket elsewhere"
+        },
+        {
+          "file": "haven/test/lints/startup_timeline_labels_test.dart",
+          "name": "the buckets are read at one site and named nowhere but the helper"
+        },
+        {
+          "file": "haven/test/utils/startup_timeline_test.dart",
+          "name": "a failed read of the open timings does not fail the open, and no later open is read in its place"
+        },
+        {
+          "file": "haven/test/utils/startup_timeline_open_stages_test.dart",
+          "name": "every stage and bucket of the first open is marked, and a later open is not read"
+        }
+      ],
+      "guards": [],
+      "note": "Added when the buckets were put on the start-up timeline (docs/LAUNCH_RESPONSIVENESS_PROPOSAL.md W0). The timeline itself cannot be read from a unit test, so what a mark carries is held on the source."
+    },
+    {
+      "id": "INV-K-ANDROID-SESSION-GIVEN-BACK-ONLY-BY-RELEASE-TO-A-FOREGROUND-IN-FRONT",
+      "title": "On Android the MLS session moves between the app and its foreground service only by release, and only to an app that is in front",
+      "statement": "Security Rule 14 across Android's two isolates. The app and the foreground service each open a session of their own, never both at once: every open on either side is refused while the other's is live, and neither is handed the other's. When the app, in front, asks for the session - at a resume, or from an open that found it held - the service gives its own back without being stopped: it waits for the publish cycle in flight (and keeps its session if that cycle outlasts the teardown's drain bound), waits without a bound for every other send in flight so no commit or Welcome is cut off, and disposes its session only if the foreground-ownership stamp it reads at that moment is fresh, with nothing in flight. A stamp never written, cleared by a pause, stale or from the future is no foreground, so an app that is not in front takes nothing from the service that owns publishing; such an app also sends no request and stops nothing. The service uses none of its stop's one-way latches, opens no session while the stamp is fresh, and opens one again on the next cycle it owns, so background sharing is as alive afterwards as before. The app waits on the registry's own release for five seconds and only then stops the service, as before. iOS has no second isolate and sends no request. This becomes false if either side opens without the registry's refusal, if the service disposes under a cycle or a send in flight or on the signal's word without reading the stamp, if a request is sent or honoured for an app that is not in front, or if giving the session back leaves the service unable to open again.",
+      "status": "enforced",
+      "assertion_arb_keys": [],
+      "disclosure_arb_keys": [],
+      "non_arb_claims": [],
+      "doc_anchors": [
+        "haven-core/SECURITY.md#mls-security"
+      ],
+      "symbols": [
+        {
+          "file": "haven/lib/src/services/mls_session_handover.dart",
+          "symbol": "requestSessionHandover"
+        },
+        {
+          "file": "haven/lib/src/services/mls_session_handover.dart",
+          "symbol": "SessionYield"
+        },
+        {
+          "file": "haven/lib/src/services/background_location_manager.dart",
+          "symbol": "sessionYield"
+        },
+        {
+          "file": "haven/lib/src/services/background_location_task.dart",
+          "symbol": "_giveSessionBack"
+        }
+      ],
+      "tests": [
+        {
+          "file": "haven/test/services/background_session_hand_back_test.dart",
+          "name": "the UI opens while the service holds: the service is asked, gives the session back and is never stopped; after the pause it opens again and publishes"
+        },
+        {
+          "file": "haven/test/services/background_session_hand_back_test.dart",
+          "name": "a service that does not give it back within the bound is stopped, as before, and the session still has one holder"
+        },
+        {
+          "file": "haven/test/services/background_session_hand_back_test.dart",
+          "name": "while the foreground stays in front none of the three openers takes it back"
+        },
+        {
+          "file": "haven/test/services/background_session_hand_back_test.dart",
+          "name": "a cleared stamp — the app is paused — keeps the session"
+        },
+        {
+          "file": "haven/test/services/background_session_hand_back_test.dart",
+          "name": "a stamp never written keeps it: the request follows an awaited stamp, so its absence is no foreground at all"
+        },
+        {
+          "file": "haven/test/services/background_session_hand_back_test.dart",
+          "name": "a request that lands mid-publish waits for that publish, and the burst seals nothing after it"
+        },
+        {
+          "file": "haven/test/services/background_session_hand_back_test.dart",
+          "name": "a request that lands during a commit or Welcome drive waits for the drive, however long it takes"
+        },
+        {
+          "file": "haven/test/services/background_session_hand_back_test.dart",
+          "name": "a cycle that outlasts the drain bound keeps the manager it is using; a later request finds it done"
+        },
+        {
+          "file": "haven/test/services/background_session_hand_back_test.dart",
+          "name": "keeps the session with the service that owns publishing again, and that service publishes on"
+        },
+        {
+          "file": "haven/test/services/background_session_hand_back_test.dart",
+          "name": "a stop during a hand-back owns the teardown: the session is released once, by it"
+        },
+        {
+          "file": "haven/test/services/background_session_hand_back_test.dart",
+          "name": "on iOS nothing is stamped, signalled or waited for before the stop"
+        },
+        {
+          "file": "haven/test/services/mls_session_handover_test.dart",
+          "name": "an app that left while the stamp was written sends no request and stops nothing"
+        },
+        {
+          "file": "haven/test/services/mls_session_handover_test.dart",
+          "name": "a backgrounded open never touches the service"
+        },
+        {
+          "file": "haven/test/services/mls_session_handover_test.dart",
+          "name": "no request exists for iOS"
+        }
+      ],
+      "guards": [],
+      "note": "Added with the hand-back (docs/LAUNCH_RESPONSIVENESS_PROPOSAL.md W3.1/W3.2). Both sides run against one fake registry that refuses a second holder; the app's own open needs the bridge, so its side is the real handover behind the open-fail-recover-retry shape NostrCircleService gives it. The timing across two real isolates and real SharedPreferences is not shown by any of these tests."
     },
     {
       "id": "INV-K-M5-SELF-UPDATE-DISABLED",
@@ -8351,6 +8609,282 @@
         "scripts/ci/check_member_directory_privacy.sh"
       ],
       "note": "Status stays 'enforced' under owner decision D8 (2026-08-28), which accepts the iOS backup posture unchanged. What this invariant checks is that the rows have NO SECOND HOME — no preferences entry, no secure-storage item, no sidecar file, no second Connection — and an iOS backup is not a second home Haven writes: it is the OS copying the one home wholesale, still inside SQLCipher, still keyed by a ThisDeviceOnly Keychain item. The rows are never outside the encrypted container, which is the claim as titled, so a downgrade would report Haven's storage discipline as partly enforced when it is not partly anything, and would spend the ratchet's signal on the event this row exists to catch: the day a real second home appears. What the backup DOES falsify is the corollary — 'deleting the file set destroys it' read as absolute — and that corollary is now scoped in the statement and registered as deviation IOS-BACKUP, whose forbidden_claim binds the copy. Status 'accepted_deviation' was not available: rule 9 requires a disclosure, and the member-directory disclosure (decision D6) has had no surface since the Settings → Privacy page was removed on 2026-08-29; a zero-disclosure accepted deviation is permitted since that date, so filing one is a deliberate act, not done here."
+    },
+    {
+      "id": "INV-D-CIRCLE-SELECTION-ENDS-WITH-ITS-CIRCLE",
+      "title": "The stored circle selection lives only in the encrypted circles-v2.db and never outlives its circle",
+      "statement": "The circle the user last selected (owner decision D1) is kept by Rust as at most one row of the SQLCipher-encrypted circles-v2.db and nowhere else: no row is never chosen, a row with no id is the choice of no circle, and otherwise the row holds the circle's MLS group id, which never leaves the device. A write naming no circle row stores nothing and is answered by a typed outcome. A trigger on the circle table deletes the row with its circle's row, whichever statement deletes that row, so the stored selection never names a circle that is gone, and the logout wipe deletes it with the file set. The id appears in no Debug rendering and no FFI error string. This becomes false if a deletion of a circle row can leave the selection naming it, if Rust gives the selection a second home, or if the bridge's selection types gain a derived Debug. What this row does not hold is the Dart side: that the app keeps the selection in no SharedPreferences entry is for the Dart tests of the code that reads it.",
+      "status": "enforced",
+      "assertion_arb_keys": [],
+      "disclosure_arb_keys": [],
+      "non_arb_claims": [],
+      "doc_anchors": [
+        "haven-core/SECURITY.md#database-encryption"
+      ],
+      "symbols": [
+        {
+          "file": "haven-core/src/circle/storage_selection.rs",
+          "symbol": "set_circle_selection"
+        },
+        {
+          "file": "haven/rust_builder/src/api.rs",
+          "symbol": "CircleSelectionFfi"
+        }
+      ],
+      "tests": [
+        {
+          "file": "haven-core/src/circle/storage_selection.rs",
+          "name": "a_deletion_no_writer_of_this_crate_makes_still_ends_the_selection"
+        },
+        {
+          "file": "haven-core/src/circle/storage_selection.rs",
+          "name": "an_id_that_names_no_circle_is_refused_and_nothing_is_stored"
+        },
+        {
+          "file": "haven-core/src/circle/storage_selection.rs",
+          "name": "circle_selection_debug_redacts_the_group_id"
+        },
+        {
+          "file": "haven/rust_builder/src/api.rs",
+          "name": "the_stored_circle_selection_is_typed_and_ends_with_its_circle"
+        },
+        {
+          "file": "haven/rust_builder/src/api.rs",
+          "name": "the_stored_circle_selection_debug_redacts_the_group_id"
+        }
+      ],
+      "guards": [],
+      "note": "Added with the selection itself (docs/LAUNCH_RESPONSIVENESS_PROPOSAL.md D1). The iOS backup posture of the circles-v2.db file set is INV-D-DIRECTORY-NEVER-LEAVES-SQLCIPHER's (accepted deviation IOS-BACKUP) and applies to this row's home unchanged."
+    },
+    {
+      "id": "INV-D-CIRCLE-SELECTION-RESTORED-FROM-THE-ENCRYPTED-STORE-ONLY",
+      "title": "The app keeps the circle selection only through the encrypted circle store, restores it once per identity, and writes no preference",
+      "statement": "The Dart side of the stored circle selection (owner decision D1; the Rust side is INV-D-CIRCLE-SELECTION-ENDS-WITH-ITS-CIRCLE). The app reads and writes the selection only through CircleService.circleSelection and setCircleSelection, which reach the encrypted circles-v2.db: no SharedPreferences entry and no other store holds it. A choice the user makes (a tap on a circle, a deselect, the circle they create or accept) takes effect at once and is then written, choices in the order they were made; a write that fails does not undo it or hold back the next. A selection cleared because its circle ended is not written: the store forgot it with the circle's row, and the choice of no circle was never the user's. The first circle-list read of an identity restores the stored selection, once: a stored circle only when that list holds it, the stored choice of no circle as no circle, and never chosen as the only circle when there is exactly one, which is not written back, so a second circle does not inherit a choice nobody made. A store that cannot be read, a wiped service included, restores nothing and writes nothing, and is asked again at the next list read. The selection held in memory is dropped with the rest of the identity's providers at a logout and at a login, and a restore still in flight for the previous identity selects nothing in the next. This becomes false if the selection gains a second home on the Dart side, if a restore runs again after the user deselected, if an unreadable store is treated as never chosen, or if a logout leaves the selection in memory. What this row does not hold: the map-tile prefetch a restored selection starts at launch is INV-R-TILE-COORDS-CARRY-MEMBER-POSITIONS's.",
+      "status": "enforced",
+      "assertion_arb_keys": [],
+      "disclosure_arb_keys": [],
+      "non_arb_claims": [],
+      "doc_anchors": [
+        "haven-core/SECURITY.md#database-encryption"
+      ],
+      "symbols": [
+        {
+          "file": "haven/lib/src/providers/circles_provider.dart",
+          "symbol": "CircleSelectionController"
+        },
+        {
+          "file": "haven/lib/src/services/nostr_circle_service.dart",
+          "symbol": "setCircleSelection"
+        }
+      ],
+      "tests": [
+        {
+          "file": "haven/test/providers/circle_selection_restore_test.dart",
+          "name": "no preference is written by a restore, a choice or a deselect"
+        },
+        {
+          "file": "haven/test/providers/circle_selection_restore_test.dart",
+          "name": "never chosen with exactly one circle selects it, and stores nothing"
+        },
+        {
+          "file": "haven/test/providers/circle_selection_restore_test.dart",
+          "name": "a later list read restores nothing: a deselect stays"
+        },
+        {
+          "file": "haven/test/providers/circle_selection_restore_test.dart",
+          "name": "two made close together are stored in the order they were made, whichever write would answer first"
+        },
+        {
+          "file": "haven/test/providers/circle_selection_restore_test.dart",
+          "name": "restores nothing and writes nothing"
+        },
+        {
+          "file": "haven/test/providers/circle_selection_restore_test.dart",
+          "name": "leaves nothing of the old selection in memory, and the next identity restores its own"
+        },
+        {
+          "file": "haven/test/providers/circle_selection_restore_test.dart",
+          "name": "a restore still in flight for the old identity selects nothing in the next"
+        },
+        {
+          "file": "haven/test/services/nostr_circle_service_selection_test.dart",
+          "name": "a wiped service answers unknown without reaching Rust"
+        },
+        {
+          "file": "haven/test/widgets/circles/leave_circle_test.dart",
+          "name": "a leave clears the selection in memory and stores no choice: the store forgets it with the circle"
+        }
+      ],
+      "guards": [],
+      "note": "Added with the restore (docs/LAUNCH_RESPONSIVENESS_PROPOSAL.md D1, W2.4)."
+    },
+    {
+      "id": "INV-D-CIRCLE-NAMES-PREVIEW-WRITES-NOTHING",
+      "title": "The launch preview of circle names reads the encrypted circle store without writing, creating or logging anything",
+      "statement": "While the circle manager's open waits for the MLS session, circle_names_preview reads only the display names the circle list will show, and the position of the stored selection among them, from the SQLCipher-encrypted circles-v2.db. It opens the file read-only and only if it exists, reads the keyring key and never mints one or writes a keyring entry (on Android the keyring store's read creates its Keystore wrapping key when that is missing, as the opener's read does), runs no schema step and no re-encryption, takes no session, opens no MLS database, and closes its connection before returning. It answers only for a store stamped with this build's schema version and only after the storage reset has finished its deletions for the directory in this process; every other case is one typed unknown, distinct from an empty list, with no error string. It names no held invitation and no left circle, carries no id, and nothing it reads reaches a log line or a Debug rendering. This becomes false if the preview can create a file, a database key, a keyring entry or a row, if it answers for a store another build wrote or ahead of the reset, if a failure is reported as an empty list, or if a name reaches a log. What this row does not hold is the Dart side: that the app shows a preview only for the loaded identity, only after the launch retry of a failed logout wipe, and never as a circle that can be published to.",
+      "status": "enforced",
+      "assertion_arb_keys": [],
+      "disclosure_arb_keys": [],
+      "non_arb_claims": [],
+      "doc_anchors": [
+        "haven-core/SECURITY.md#database-encryption"
+      ],
+      "symbols": [
+        {
+          "file": "haven-core/src/circle/names_preview.rs",
+          "symbol": "circle_names_preview"
+        },
+        {
+          "file": "haven/rust_builder/src/api.rs",
+          "symbol": "read_existing_circle_db_key"
+        },
+        {
+          "file": "haven/rust_builder/src/api.rs",
+          "symbol": "CircleNamesPreviewFfi"
+        }
+      ],
+      "tests": [
+        {
+          "file": "haven-core/tests/circle_names_preview.rs",
+          "name": "an_absent_store_is_unknown_and_nothing_is_created_or_read"
+        },
+        {
+          "file": "haven-core/tests/circle_names_preview.rs",
+          "name": "a_missing_or_wrong_key_is_unknown_and_the_store_is_untouched"
+        },
+        {
+          "file": "haven-core/tests/circle_names_preview.rs",
+          "name": "a_store_a_writer_died_on_is_unknown_and_its_journal_is_left_for_the_opener"
+        },
+        {
+          "file": "haven-core/tests/circle_names_preview.rs",
+          "name": "a_plaintext_store_is_unknown_and_is_not_migrated"
+        },
+        {
+          "file": "haven-core/tests/circle_names_preview.rs",
+          "name": "a_store_another_build_stamped_is_unknown_and_its_stamp_is_left_alone"
+        },
+        {
+          "file": "haven-core/tests/circle_names_preview.rs",
+          "name": "a_directory_whose_reset_has_not_run_is_unknown_and_its_key_is_never_read"
+        },
+        {
+          "file": "haven-core/tests/circle_names_preview.rs",
+          "name": "a_circle_that_is_not_an_accepted_membership_is_not_listed_nor_selected"
+        },
+        {
+          "file": "haven-core/tests/circle_names_preview.rs",
+          "name": "an_invitation_is_listed_only_once_accepted_and_as_the_full_list_names_it"
+        },
+        {
+          "file": "haven-core/tests/circle_names_preview.rs",
+          "name": "no_handle_on_the_store_outlives_the_preview"
+        },
+        {
+          "file": "haven-core/tests/circle_names_preview.rs",
+          "name": "no_name_and_no_path_reaches_a_log_line"
+        },
+        {
+          "file": "haven-core/src/circle/names_preview.rs",
+          "name": "the_preview_connection_cannot_write_and_gives_up_on_a_busy_store_early"
+        },
+        {
+          "file": "haven-core/src/circle/names_preview.rs",
+          "name": "circle_names_preview_debug_redacts_the_names_and_their_number"
+        },
+        {
+          "file": "haven/rust_builder/src/api.rs",
+          "name": "the_circle_names_preview_reads_the_managers_store_and_creates_nothing"
+        },
+        {
+          "file": "haven/rust_builder/src/api.rs",
+          "name": "the_circle_names_preview_debug_redacts_the_names_and_their_number"
+        }
+      ],
+      "guards": [],
+      "note": "Added with the preview itself (docs/LAUNCH_RESPONSIVENESS_PROPOSAL.md W3, item 3, in the reduced form of one read-only read). The stamp it requires, PRAGMA user_version, did not exist on circles-v2.db before this change."
+    },
+    {
+      "id": "INV-D-CIRCLE-NAMES-PREVIEW-SHOWN-ONLY-AS-NAMES",
+      "title": "The app shows the launch preview of circle names only in the circle selector, only as names, and never while a logout wipe is owed or no identity is loaded",
+      "statement": "The Dart side of the circle names preview (the Rust side is INV-D-CIRCLE-NAMES-PREVIEW-WRITES-NOTHING). While the circle list has never answered, the circle selector shows the names the encrypted circle store holds, marked as still loading. The names are their own type, names and an index with no id, read through CircleService.circleNamesPreview by one provider that the circle selector alone reads: no Circle is built from a name, nothing is selected, stored, published or read for one, and a row of names cannot be chosen. The store is not asked while a logout wipe is still owed (the marker a logout sets before anything else, still set at a launch whose retry of the wipe failed), while no identity is loaded, or by a wiped circle service, and main() retries a failed wipe and runs the storage reset before any widget exists. A store that knows of no circle shows nothing: only the circle list says there are no circles. The names are dropped the moment the list answers, with data or with a failure, are not read again, and are scrubbed with the identity's other providers at a logout and at a login; names still being read for the previous identity are never shown. This becomes false if a second reader of the names appears, if the names type gains an id, if a name can be selected or published to, if the store is asked during a pending wipe or without a loaded identity, if a known-empty answer is shown as no circles, or if the names outlive the list's first answer. What this row does not hold: a logout whose wipe failed and whose marker could not be written either leaves a store that nothing marks, and the names then shown are those of the store the circle list itself is about to read.",
+      "status": "enforced",
+      "assertion_arb_keys": [],
+      "disclosure_arb_keys": [],
+      "non_arb_claims": [],
+      "doc_anchors": [
+        "haven-core/SECURITY.md#database-encryption"
+      ],
+      "symbols": [
+        {
+          "file": "haven/lib/src/providers/circles_provider.dart",
+          "symbol": "CircleNamesPreviewNotifier"
+        },
+        {
+          "file": "haven/lib/src/services/nostr_circle_service.dart",
+          "symbol": "circleNamesPreview"
+        },
+        {
+          "file": "haven/lib/src/services/circle_service.dart",
+          "symbol": "CircleNamesKnown"
+        }
+      ],
+      "tests": [
+        {
+          "file": "haven/test/lints/circle_names_preview_sites_test.dart",
+          "name": "the names carry names and an index, and nothing else"
+        },
+        {
+          "file": "haven/test/lints/circle_names_preview_sites_test.dart",
+          "name": "every mention of them, by file and declaration"
+        },
+        {
+          "file": "haven/test/lints/circle_names_preview_sites_test.dart",
+          "name": "the provider is read by the circle selector alone"
+        },
+        {
+          "file": "haven/test/lints/circle_names_preview_sites_test.dart",
+          "name": "no Circle is built where the names are held or shown"
+        },
+        {
+          "file": "haven/test/providers/circle_names_preview_test.dart",
+          "name": "a logout wipe still owed: unknown, and neither the identity nor the store is asked"
+        },
+        {
+          "file": "haven/test/providers/circle_names_preview_test.dart",
+          "name": "no identity loaded: unknown, and the store is not asked"
+        },
+        {
+          "file": "haven/test/providers/circle_names_preview_test.dart",
+          "name": "the names are dropped, and never read again"
+        },
+        {
+          "file": "haven/test/providers/circle_names_preview_test.dart",
+          "name": "names still being read for the last identity are never shown"
+        },
+        {
+          "file": "haven/test/providers/circle_names_preview_test.dart",
+          "name": "the names never become the list or the selection"
+        },
+        {
+          "file": "haven/test/services/nostr_circle_service_names_preview_test.dart",
+          "name": "a wiped service is unknown without asking the store"
+        },
+        {
+          "file": "haven/test/widgets/circles/circle_selector_names_preview_test.dart",
+          "name": "a tap on a name selects nothing and stores nothing"
+        },
+        {
+          "file": "haven/test/widgets/circles/circle_selector_names_preview_test.dart",
+          "name": "with no circles: only now does the selector say so"
+        },
+        {
+          "file": "haven/test/widgets/circles/circles_bottom_sheet_names_preview_test.dart",
+          "name": "a store that knows of no circle is never \"No Circles Yet\""
+        }
+      ],
+      "guards": [],
+      "note": "Added with the selector's use of the preview (docs/LAUNCH_RESPONSIVENESS_PROPOSAL.md W3, item 3)."
     },
     {
       "id": "INV-D-SCREENSHOTS-BLOCKED-ON-ANDROID",

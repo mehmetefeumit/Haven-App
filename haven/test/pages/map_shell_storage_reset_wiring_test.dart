@@ -1,7 +1,7 @@
 /// MapShell runs the storage-reset notice at startup.
 ///
-/// `MapShell` cannot be pumped in `flutter test` (`MapPage` reaches the Rust
-/// bridge in `initState`), so what the notice does is tested on
+/// `MapShell` cannot be pumped in `flutter test` (its start-up reaches the
+/// Rust bridge), so what the notice does is tested on
 /// `showStorageResetNoticeIfOwed` (`storage_reset_notice_provider_test.dart`)
 /// and this pins only that the shell's startup calls it, and that the shell
 /// re-takes the user's own name after the reset — by reading, never

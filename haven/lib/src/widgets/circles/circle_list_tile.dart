@@ -15,8 +15,9 @@ import 'package:haven/src/utils/profile_refresh_trigger.dart';
 /// A list tile displaying a circle.
 ///
 /// Shows the circle name, member count, and indicates encryption status.
-/// Selecting this tile updates [selectedCircleIdProvider] to show the
-/// circle's members in the bottom sheet.
+/// Selecting this tile is the user's choice of circle
+/// ([CircleSelectionController.choose]), which shows the circle's members in
+/// the bottom sheet.
 class CircleListTile extends ConsumerWidget {
   /// Creates a [CircleListTile] for the given circle.
   const CircleListTile({required this.circle, super.key});
@@ -47,8 +48,7 @@ class CircleListTile extends ConsumerWidget {
       title: Text(circle.displayName),
       subtitle: Text(memberText),
       onTap: () {
-        // Set the selected circle in the provider
-        ref.read(selectedCircleIdProvider.notifier).state = circle.mlsGroupId;
+        ref.read(circleSelectionControllerProvider).choose(circle.mlsGroupId);
         // §6.2: refresh member/own public profiles on circle-select — the
         // strongest signal that the user is about to look at these members.
         triggerProfileRefresh(ref, maxAge: profileInteractiveMaxAge);

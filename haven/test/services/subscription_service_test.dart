@@ -311,6 +311,19 @@ void main() {
       );
     });
 
+    test('a Welcome is only handed over to be held: joining waits for the '
+        'user', () async {
+      // No circle exists until the user accepts, so no event of a circle can
+      // be waiting on a gift wrap's handler.
+      await buildRouter().handleEvent(
+        const FfiRelayEvent(
+          kind: FfiRelayEventKind.welcome,
+          giftWrapJson: '{"kind":1059}',
+        ),
+      );
+      expect(circleService.methodCalls, ['processGiftWrappedInvitation']);
+    });
+
     test('Welcome zeroizes the identity secret after use (Rule 9)', () async {
       await buildRouter().handleEvent(
         const FfiRelayEvent(

@@ -1426,6 +1426,9 @@ class AppLocalizationsFa extends AppLocalizations {
   String get circleSelectorLoadError => 'بارگذاری حلقه‌ها ناموفق بود';
 
   @override
+  String get circleSelectorStillLoading => 'هنوز در حال بارگذاری…';
+
+  @override
   String get circleSelectorExpandedAnnouncement => 'فهرست حلقه‌ها باز شد';
 
   @override
@@ -2026,28 +2029,11 @@ class AppLocalizationsFa extends AppLocalizations {
   String get avatarFullscreenLoadError => 'نتوانستیم عکس را بارگذاری کنیم';
 
   @override
-  String get mapInitializing => 'در حال راه‌اندازی...';
-
-  @override
-  String get mapInitFailedTitle => 'راه‌اندازی ناموفق بود';
-
-  @override
-  String get mapInitFailedMessage =>
-      'راه‌اندازی سرویس‌های موقعیت مکانی ناموفق بود.';
-
-  @override
-  String get mapInitFailedRetry =>
-      'راه‌اندازی ناموفق بود. لطفاً دوباره تلاش کن.';
-
-  @override
   String get mapLocationOffMessage =>
       'موقعیت مکانی را روشن کن تا خودت و حلقه‌هایت را روی نقشه ببینی.';
 
   @override
   String get mapGettingLocation => 'در حال دریافت موقعیت مکانی...';
-
-  @override
-  String get mapLoadingMap => 'در حال بارگذاری نقشه...';
 
   @override
   String get mapLocationOffTitle => 'موقعیت مکانی خاموش است';
@@ -2441,6 +2427,22 @@ class AppLocalizationsFa extends AppLocalizations {
 
   @override
   String get userLocationMarkerSemantics => 'نشانگر موقعیت تو';
+
+  @override
+  String userLocationMarkerApproximateSemantics(int count) {
+    final intl.NumberFormat countNumberFormat =
+        intl.NumberFormat.decimalPattern(localeName);
+    final String countString = countNumberFormat.format(count);
+
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: 'موقعیت تقریبی تو، مربوط به $countString دقیقه پیش',
+      one: 'موقعیت تقریبی تو، مربوط به $countString دقیقه پیش',
+      zero: 'موقعیت تقریبی تو، مربوط به کمتر از یک دقیقه پیش',
+    );
+    return '$_temp0';
+  }
 
   @override
   String memberMarkerMinutesShort(int count) {

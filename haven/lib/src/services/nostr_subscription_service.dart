@@ -17,7 +17,8 @@ import 'package:haven/src/services/subscription_service.dart';
 /// `GroupUpdate` roster reconcile can never interleave with a concurrent
 /// `Location` ingest for the same circle — matching the pollers' one-at-a-time
 /// processing. The engine bus already delivers in order; this preserves that
-/// order through the async handlers.
+/// order through the async handlers. Gift wraps alone are chained apart
+/// ([_unwrapping]), one after another too.
 class NostrSubscriptionService implements SubscriptionService {
   /// Creates the service over a [LiveEventRouter] and an engine factory
   /// (`LiveSyncFfi.newInstance(...)`); the factory is injected so the FFI build
@@ -102,6 +103,14 @@ class NostrSubscriptionService implements SubscriptionService {
   /// Serializes the async event handlers: each [LiveEventRouter.handleEvent] is
   /// chained after the previous one completes.
   Future<void> _processing = Future<void>.value();
+
+  /// The same, for gift wraps alone. The inbox REQ replays days of them at
+  /// every start, each relay its own copy, and each handler crosses the
+  /// bridge: on [_processing] they would stand ahead of the positions the
+  /// user is waiting for. A gift wrap names no circle, and its handler only
+  /// holds an invitation for the user's answer: no circle exists until they
+  /// accept, so its order against any other event's handler changes nothing.
+  Future<void> _unwrapping = Future<void>.value();
 
   @override
   bool get isRunning {
@@ -349,18 +358,24 @@ class NostrSubscriptionService implements SubscriptionService {
     unawaited(_stopFor());
   }
 
-  /// Chains the next event's handler after the in-flight one (serialized). The
-  /// router never throws (every side effect is guarded), but the `catchError`
-  /// is a defensive backstop so a stray error can never break the chain.
+  /// Chains the next event's handler after the in-flight one of its chain
+  /// (serialized). The router never throws (every side effect is guarded),
+  /// but the `catchError` is a defensive backstop so a stray error can never
+  /// break the chain.
   void _enqueue(FfiRelayEvent event) {
     final identityEnded = _router.identityEndedSince();
-    _processing = _processing
+    Future<void> after(Future<void> previous) => previous
         .then(
           (_) => _router.handleEvent(event, identityEnded: identityEnded),
         )
         .catchError((Object e) {
           debugPrint('[Subscription] event handler error: ${e.runtimeType}');
         });
+    if (event.kind == FfiRelayEventKind.welcome) {
+      _unwrapping = after(_unwrapping);
+    } else {
+      _processing = after(_processing);
+    }
   }
 
   @override
@@ -703,10 +718,11 @@ class NostrSubscriptionService implements SubscriptionService {
     LiveSyncFfi? built,
     LiveSyncStopOutcome? interrupted,
   }) async {
-    // Reset the serialized chain so a subsequent start() begins clean: any old
+    // Reset the serialized chains so a subsequent start() begins clean: any old
     // in-flight handlers still run to completion on their own reference, but the
     // NEXT session's events do not chain behind the previous session's.
     _processing = Future<void>.value();
+    _unwrapping = Future<void>.value();
     final engine = _engine;
     _engine = null;
     // ORDERING IS LOAD-BEARING: stopSession() MUST run before _sub.cancel().

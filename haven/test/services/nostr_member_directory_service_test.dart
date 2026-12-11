@@ -398,9 +398,9 @@ void main() {
 
     test('an empty (or non-collision-relevant) circles list costs only the '
         'disambiguator, never a co-members row', () async {
-      // What upstream degradation looks like from here: `circlesProvider`
-      // never throws (it degrades to `[]`), so this service never sees a
-      // circles-list failure — only, at worst, an empty list.
+      // A circles-list failure never reaches this service: its provider
+      // answers one with a failed read of its own. What does reach it, at
+      // worst, is an empty list.
       final directory = await _service(
         circleService: MockCircleService()
           ..directoryEntries = [_entry(_alice), _entry(_bob)],

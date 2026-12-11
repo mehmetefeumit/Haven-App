@@ -20,7 +20,8 @@
 /// [kBackgroundRepeatInterval] repeat all reach `_publishCycle` and nothing
 /// else. That is what keeps every registration below the consent, ownership
 /// and disclosure gates — `_ensureRegistration` is reachable from the cycle
-/// alone.
+/// alone. The resumed signal also has the isolate give its MLS session back
+/// to the foreground, which registers and opens nothing.
 /// The repeat is a WATCHDOG, not the cadence: it acts only when no delivery
 /// can arrive (nothing registered, the registration went silent past
 /// [kStreamPositionMaxAge], or it errored), which indoors on a GNSS-only
@@ -1162,7 +1163,8 @@ class BackgroundLocationTaskHandler extends TaskHandler {
     // authorisations: the paused one runs the ordinary cycle, which reloads
     // preferences and re-runs every gate before it registers or collects, so
     // a signal that arrives while the ownership stamp is still fresh does
-    // nothing. The resumed one only ever REMOVES capability.
+    // nothing. The resumed one only ever REMOVES capability, and the session
+    // it gives back goes only to a foreground the stamp says is in front.
     if (data == kForegroundPausedSignal) {
       if (_inFlightPublish != null) return;
       debugPrint('[BackgroundTask] cycle trigger=paused-signal');
@@ -1181,10 +1183,78 @@ class BackgroundLocationTaskHandler extends TaskHandler {
       // capability, so doing it twice costs nothing.
       final cycle = _inFlightPublish;
       if (cycle != null) unawaited(cycle.whenComplete(_cancelRegistration));
+      // And the MLS session, so the UI's open need not stop this service to
+      // have it. A second signal joins the hand-back already under way.
+      _handingBack ??= _giveSessionBack().whenComplete(
+        () => _handingBack = null,
+      );
       return;
     }
 
     debugPrint('[BackgroundTask] unrouted task data: ${data.runtimeType}');
+  }
+
+  /// The hand-back a resumed signal started, until it ends.
+  Future<void>? _handingBack;
+
+  /// Gives the MLS session back to a foreground that is in front, and lives
+  /// on: `onDestroy`'s drain and handback without its one-way latches, so the
+  /// next cycle this isolate owns opens a session again (step 3c).
+  ///
+  /// Nothing is cut off for it. The cycle in flight is waited for, bounded as
+  /// the teardown bounds it — and one that outlasts the bound still holds the
+  /// manager, so nothing is given back and the UI's stop ends it instead.
+  /// Then every other driver entry, unbounded, as there (Rule 13).
+  ///
+  /// The ownership stamp is read last, and everything after that read is
+  /// synchronous: a session is given back only to a foreground whose stamp is
+  /// fresh at that moment, with nothing in flight. A pause that landed during
+  /// the waits has cleared the stamp, and its cycle keeps the session.
+  Future<void> _giveSessionBack() async {
+    for (;;) {
+      final cycle = _inFlightPublish;
+      if (cycle != null) {
+        try {
+          await cycle.timeout(teardownDrainBudget);
+        } on TimeoutException {
+          return;
+        } on Object catch (_) {
+          // Handled inside the cycle.
+        }
+      }
+      final drives = _relayService?.inFlightNonLocationDrives;
+      if (drives != null) {
+        try {
+          await drives;
+        } on Object catch (_) {
+          // Handled per circle inside the cycle.
+        }
+      }
+      // The strict read: a stamp never written is no foreground in front.
+      final foregroundInFront =
+          await BackgroundLocationManager.isForegroundActive();
+      // A stop owns the teardown from its first line.
+      if (_shuttingDown || !foregroundInFront) return;
+      // Whatever started during those waits is waited for in its turn.
+      if (_inFlightPublish == null &&
+          _relayService?.inFlightNonLocationDrives == null) {
+        break;
+      }
+    }
+    final manager = _circleManager;
+    if (manager == null) return;
+    _locationSharingService = null;
+    _circleService = null;
+    _circleManager = null;
+    // That session's drive named the wait; the foreground drives the stored
+    // records from here, so the next session's first drive is not held to it.
+    _driveNotBefore = null;
+    try {
+      manager.dispose();
+    } on Object catch (_) {
+      // Best-effort, as at the teardown.
+    }
+    debugPrint('[BackgroundTask] session given back to the foreground');
   }
 
   @override
@@ -2460,6 +2530,11 @@ class BackgroundLocationTaskHandler extends TaskHandler {
   /// real entry point instead of pumping the event queue and hoping.
   @visibleForTesting
   Future<void>? get inFlightPublishForTest => _inFlightPublish;
+
+  /// The hand-back a resumed signal started, so a test can await it instead
+  /// of pumping the event queue and hoping. `null` once it has ended.
+  @visibleForTesting
+  Future<void>? get handingBackForTest => _handingBack;
 
   /// The per-circle schedule (keyed by hex `nostrGroupId`): what the cycle
   /// seeded, re-armed, or cleared.

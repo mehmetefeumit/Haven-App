@@ -485,14 +485,14 @@ Future<DiagnosticReport> _assemble(Ref ref) async {
     false => DisclosureState.notCurrent,
     null => DisclosureState.unknown,
   };
-  // Until loaded, the setting reads its initial `false`, not the user's
+  // Until loaded, the setting can read its initial `false`, not the user's
   // answer.
   await _orNull(ref.read(backgroundSharingLoadedProvider.future));
   final backgroundSharing = ref.read(backgroundSharingProvider);
 
   // Read from the service, not `circlesProvider`: that provider caches its
-  // answer and turns a failed read into an empty list, which would report
-  // `none` for a list that could not be read.
+  // answer, a failed one included, and the report is of the store as it
+  // reads now.
   final circles = await _orNull(circleService.getVisibleCircles());
   final joined = [
     ...?circles?.where((c) => c.membershipStatus == MembershipStatus.accepted),
