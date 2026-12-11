@@ -608,8 +608,11 @@ kill; does NOT enter stopped state; jobs survive).
   update and after a reboot with it, the notice again with it revoked — after the reboot, or before
   it when the revoke's kill had its sticky restart refused, and then the boot starts nothing — and a
   sticky restart after a SIGKILL with the battery-optimisation exemption; then Task Manager's Stop,
-  after which a force-run of the resume watchdog's job restarts the service with the exemption, and
-  without it posts the notice once across two refused runs). **Correction (2026-08-01):** this line
+  after which a force-run of the resume watchdog's job restarts the service with the exemption — a
+  SYSTEM start that passes the gate and brings its session up, with no notice and no Haven activity —
+  and without it posts the notice once across two refused runs; WorkManager never runs a periodic
+  worker before it is due, so each forced run is made due by moving the guest clock forward, and
+  the clock is put back when W2 ends; W asserts no publish, the clock being ahead of the relay's). **Correction (2026-08-01):** this line
   previously said `pm grant` "cannot grant [ACCESS_BACKGROUND_LOCATION] on API 30+". That is false.
   The permission is `hardRestricted` in AOSP, but `adb install` sets
   `INSTALL_ALL_WHITELIST_RESTRICTED_PERMISSIONS` by default (only `--restrict-permissions` clears
@@ -1375,7 +1378,7 @@ opt-out remains enforced even on stale builds.
 | BootResumeReceiver resolvable for BOOT_COMPLETED + MY_PACKAGE_REPLACED, plugin RebootReceiver absent | Phase B query-receivers + guard 14c + `check_apk_resume_wiring.sh` (release APK) |
 | A reboot/update resumes the FGS only under the resume rule, else one notice | `e2e-android-resume.yml` legs U1 U2 B1 B2 U3 + `BootResumeTest.kt` + `background_resume_gate_test.dart` |
 | A sticky restart after a kill passes the same gate | lane leg K (with the background grant + battery exemption only) + gate unit tests |
-| After Task Manager's Stop the resume watchdog restarts sharing (battery exemption) or posts the notice once per stop | lane legs W and W2 + `BootResumeTest.kt` + guard 14p |
+| After Task Manager's Stop the resume watchdog restarts the sharing service under the resume rule (battery exemption) or posts the notice once per stop | lane legs W (a SYSTEM start that passes the gate and brings its session up; its publish is not asserted — a system start's publish is U2/B1/U3/K's) and W2 (the notice once across two refused runs) + `BootResumeTest.kt` + guard 14p |
 | An iOS location launch (since 2026-11-28, D4: the first location event in a process no scene has brought to the front) resumes sharing only under Always + the current consent (v3 on iPhone) | host tests (incl. `foreground_start_up_gate_test.dart`'s `locationLaunch` re-read) + `check_ios_background_publish.sh` 4d/6d/9b/9c/20 + `RunnerTests` (the launch rule's truth table, and no launch after the foreground); device: §6 items 2–2l and 2m–2r (DEFERRED) |
 | FGS-vs-worker & authoring-vs-sweep exclusion | Rust tests `write_lock.rs:128` / `manager.rs:9765` + gates 3–4 |
 | iOS mirror true + Swift handlers reachable | D7 sim target + plist assert |

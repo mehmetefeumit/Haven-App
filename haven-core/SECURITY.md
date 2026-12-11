@@ -3739,7 +3739,8 @@ From the background Android 12+ lets it start the service only with the
 battery-optimisation exemption; without it the run posts the notice, once per
 stop. It cancels itself once sharing is off or the status reads `API_STOP`, and
 the opt-out's and identity deletion's `Workmanager().cancelAll()` cancel it
-(leg W restarts the service after `cmd activity stop-app` with the exemption,
+(leg W restarts the service after `cmd activity stop-app` with the exemption —
+the gate passed and the session up, its publish not asserted —
 leg W2 posts the notice once across two refused runs without it). After a
 force-stop nothing of Haven's runs until the user opens it: a force stop removes
 the watchdog's job with every other.

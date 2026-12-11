@@ -13,8 +13,11 @@ import android.os.Build
  */
 fun systemRestrictions(context: Context): Map<String, Any?> {
     val manager = context.getSystemService(ActivityManager::class.java)
-    val exit = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-        manager?.getHistoricalProcessExitReasons(context.packageName, 0, 1)?.firstOrNull()
+    // Read inside the guard: ApplicationExitInfo is API 30 (Lint NewApi).
+    val lastExit = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        manager?.getHistoricalProcessExitReasons(context.packageName, 0, 1)?.firstOrNull()?.let {
+            exitReasonToken(it.reason) to ageSecs(System.currentTimeMillis(), it.timestamp)
+        }
     } else {
         null
     }
@@ -24,8 +27,8 @@ fun systemRestrictions(context: Context): Map<String, Any?> {
         } else {
             null
         },
-        "lastExitReason" to exit?.let { exitReasonToken(it.reason) },
-        "lastExitAgeSecs" to exit?.let { ageSecs(System.currentTimeMillis(), it.timestamp) },
+        "lastExitReason" to lastExit?.first,
+        "lastExitAgeSecs" to lastExit?.second,
         "forceStopped" to if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
             manager?.getHistoricalProcessStartReasons(1)?.firstOrNull()?.wasForceStopped()
         } else {

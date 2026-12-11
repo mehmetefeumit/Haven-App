@@ -391,8 +391,8 @@ publish */wait_for_publish#1/sleep:2#1 charge RESUME_TIMEOUT + 2
 restart-off */restart_guest#1/sleep:2#1 charge SHUTDOWN_TIMEOUT + 2
 boot-read */wait_for_boot#1/timeout:ADB_READ_SECS#1 within boot each read runs inside the boot loop's own window, which charges the last one
 boot */wait_for_boot#1/sleep:2#1 charge BOOT_TIMEOUT + ADB_READ_SECS + 2
-root-read */become_root#1/timeout:ADB_READ_SECS#2 within root each read runs inside the root loop's own window, which charges the last one
-root */become_root#1/sleep:1#1 charge ADB_READ_SECS + ADB_READ_SECS + 1
+root-read */become_root#*/timeout:ADB_READ_SECS#2 within root each read runs inside the root loop's own window, which charges the last one
+root */become_root#*/sleep:1#1 charge ADB_READ_SECS + ADB_READ_SECS + 1
 persist-read */revoke_background_persisted#1/timeout:ADB_READ_SECS#4 within persist each read runs inside the persist loop's own window, which charges the last one
 persist */revoke_background_persisted#1/sleep:1#2 charge PERSIST_TIMEOUT + ADB_READ_SECS + 1
 # The one second that keeps the revoke's write out of the second read before it.
@@ -411,7 +411,8 @@ force */force_run_watchdog#*/sleep:FORCE_RUN_ROUND_SECS#1 charge WATCHDOG_TIMEOU
 # One bounded adb read each: the service, the grant, the notice, the crash
 # buffer, the AVD name, the power-off, the process id, adbd's restart as root,
 # the permission store's path, its first modification time and the revoke, the
-# stop, the watchdog's job, the notice's record and the notice latch.
+# stop, the watchdog's job, the notice's record and the notice latch, the guest
+# clock's reads and sets, auto time's read and writes, and the activity dump.
 adb-read */timeout:ADB_READ_SECS#* charge ADB_READ_SECS
 
 # ---------------------------------------------------------------------------

@@ -30,13 +30,20 @@
 #          restart, and the copy says so.
 #   W      Task Manager's Stop (`cmd activity stop-app`: the process and the
 #          service gone, the app's jobs kept), the exemption still granted:
-#          the resume watchdog's job (ResumeWatchdog.kt), force-run, restarts
-#          the service as a SYSTEM start, which passes the gate and publishes;
-#          no notice.
+#          the resume watchdog's job (ResumeWatchdog.kt), made due and
+#          force-run, restarts the service as a SYSTEM start that passes the
+#          gate and brings its session up; no notice, no Haven activity. No
+#          publish is asserted: the guest clock runs ahead of the relay's.
 #   W2     the exemption removed, stopped again: Android refuses the
 #          watchdog's background start, so its run posts the resume notice and
-#          records it; a second run, proven by Android's second refusal, does
-#          not post it again.
+#          records it; a second due run, proven by Android's second refusal,
+#          does not post it again.
+#
+# WorkManager runs a periodic worker only once it is due (a forced run before
+# then is rescheduled, docs/E2E_TROUBLESHOOTING.md), so before each forced run
+# W and W2 move the guest clock SKEW_STEP_SECS past its current reading, auto
+# time off; the clock only moves forward until W2 ends, then it and auto time
+# are put back, on every exit path too (cleanup). Nothing after W2 runs.
 #
 # Every wait is a bounded poll. The host feeds the emulator's GPS with the
 # Alice sentinel fix (host-needles.sh) while a leg waits for a publish.
@@ -100,6 +107,12 @@ readonly WATCHDOG_TIMEOUT="${RESUME_WATCHDOG_TIMEOUT:-120}"
 # Shorter than the app freezer's ~10 s, so the round after ForceStopRunnable's
 # lands in the process it initialised (run-m7-background-catchup.sh).
 readonly FORCE_RUN_ROUND_SECS=4
+# Past a periodic run's next run time from any run at or before the guest's
+# current reading: WorkManager's 15-minute interval plus a flex of up to the
+# whole interval, and a minute.
+readonly SKEW_STEP_SECS=$(( 31 * 60 ))
+# How close a read-back of the guest clock must be to the time set.
+readonly CLOCK_TOLERANCE_SECS=60
 readonly GEO_SECS=5
 
 # The service's own markers (background_location_task.dart,
@@ -111,6 +124,8 @@ readonly MARK_SYSTEM_START='[BackgroundTask] onStart (starter=TaskStarter.system
 # a fixed-string match on the prefix would pass a resume that never sent a fix.
 readonly MARK_PUBLISHED_RE='\[BackgroundTask\] Published to (1|2-4|5\+)/'
 readonly MARK_REFUSED='[BackgroundTask] system start refused'
+# Logged only once the gate passed and the session came up, with no relay.
+readonly MARK_INITIALIZED='[BackgroundTask] Initialized (identity=loaded,'
 # ResumeNotice.kt: its fixed id and channel, as `dumpsys notification` keys it.
 readonly NOTICE_KEY="|${PKG}|4832|"
 readonly NOTICE_CHANNEL="channel=haven_resume_v1"
@@ -172,6 +187,20 @@ notice_record_in() {
 # background start of the sharing service.
 refused_starts_in() {
   grep -aF -- "${FGS_REFUSED}" "$1" 2>/dev/null | grep -cF -- "${FGS_CLASS}" || true
+}
+
+# toybox_set_arg <epoch-secs> — the UTC SET argument toybox `date -u` takes
+# (MMDDhhmmCCYY.ss).
+toybox_set_arg() {
+  date -u -d "@$1" +%m%d%H%M%Y.%S
+}
+
+# near <a> <b> — both whole numbers, at most CLOCK_TOLERANCE_SECS apart.
+near() {
+  [[ "$1" =~ ^[0-9]+$ && "$2" =~ ^[0-9]+$ ]] || return 1
+  local d=$(( $1 - $2 ))
+  (( d < 0 )) && d=$(( -d ))
+  (( d <= CLOCK_TOLERANCE_SECS ))
 }
 
 # --self-test — hermetic: no device, no relay. The wiring, read from this file
@@ -270,6 +299,16 @@ ${rec}")"
     fail=1
   fi
 
+  got="$(toybox_set_arg 1796947200)"
+  if [[ "${got}" != '121100002026.00' ]]; then
+    echo "SELF-TEST FAIL (clock): toybox SET for 2026-12-11T00:00:00Z read '${got}', want 121100002026.00" >&2
+    fail=1
+  fi
+  if ! near 1000 1060 || near 1000 1061 || near 1061 1000 || near '' 1000 || near x 1000; then
+    echo "SELF-TEST FAIL (clock): near must hold within ${CLOCK_TOLERANCE_SECS}s only, for whole numbers only" >&2
+    fail=1
+  fi
+
   real_run="$(grep -v '^[[:space:]]*#' "${BASH_SOURCE[0]}" | sed '/^run_self_test() {/,/^}/d')"
   if ! grep -qE '^source .*/logscan-gate\.sh"$' <<<"${real_run}"; then
     echo "SELF-TEST FAIL (wiring): logscan-gate.sh is no longer sourced" >&2
@@ -278,6 +317,10 @@ ${rec}")"
   body="$(sed -n '/^cleanup() {/,/^}/p' <<<"${real_run}")"
   if ! grep -qF 'logscan_gate_dir host "${NEEDLE_DIR}" "${LOG_DIR}" "${LOGSCAN_REPORT}"' <<<"${body}"; then
     echo "SELF-TEST FAIL (wiring): the EXIT trap no longer gates LOG_DIR through logscan_gate_dir" >&2
+    fail=1
+  fi
+  if ! grep -qF 'restore_clock' <<<"${body}"; then
+    echo "SELF-TEST FAIL (wiring): the EXIT trap no longer puts the guest clock back" >&2
     fail=1
   fi
   for fn in echo_log_tail drive_target; do
@@ -333,12 +376,14 @@ ${rec}")"
   # W runs on K's state (the exemption granted); W2 removes it before its stop,
   # and proves a second refused run before it reads the notice unchanged.
   prev=0
-  for step in 'expect_resumed K ' 'stop_app W' 'force_run_watchdog W ' 'expect_resumed W ' \
-    'whitelist "-${PKG}"' 'stop_app W2' 'force_run_watchdog W2 notice_posted' \
-    'force_run_watchdog W2 second_refusal' '[[ "${second}" == "${first}" ]]'; do
+  for step in 'expect_resumed K ' 'become_root || fail "W:' 'start_logcat "${W_LOG}"' 'stop_app W' \
+    'advance_clock W "its run"' 'force_run_watchdog W ' 'expect_restarted W ' \
+    'whitelist "-${PKG}"' 'stop_app W2' 'advance_clock W2 "the first run"' 'force_run_watchdog W2 notice_posted' \
+    'advance_clock W2 "the second run"' 'force_run_watchdog W2 second_refusal' '[[ "${second}" == "${first}" ]]' \
+    'restore_clock || fail'; do
     at="$(grep -nF -- "${step}" <<<"${body}" | cut -d: -f1 | head -n 1 || true)"
     if [[ -z "${at}" ]] || (( at <= prev )); then
-      echo "SELF-TEST FAIL (wiring): W and W2 must run after K, in order; '${step}' is missing or out of order" >&2
+      echo "SELF-TEST FAIL (wiring): W and W2 must run after K, in order, each forced run made due first and the clock put back at the end; '${step}' is missing or out of order" >&2
       fail=1
       break
     fi
@@ -355,7 +400,7 @@ ${rec}")"
     echo "run-android-resume.sh: self-test FAILED" >&2
     return 1
   fi
-  echo "run-android-resume.sh: self-test passed (a cycle that published nothing is no publish; echo_log_tail withholds a tail the gate refuses; the gate library is sourced, the EXIT trap gates LOG_DIR, every echo of a captured log goes through the gate first, the manifest is sealed before the trap, no adb wait-for-device, the restart boots the AVD with the workflow's own options, B2's revoke is waited onto the permission store and read back after the boot, the watchdog's job is told apart in either id form, the notice's record and Android's refusals are read, and W and W2 run after K in order)."
+  echo "run-android-resume.sh: self-test passed (a cycle that published nothing is no publish; echo_log_tail withholds a tail the gate refuses; the gate library is sourced, the EXIT trap gates LOG_DIR, every echo of a captured log goes through the gate first, the manifest is sealed before the trap, no adb wait-for-device, the restart boots the AVD with the workflow's own options, B2's revoke is waited onto the permission store and read back after the boot, the watchdog's job is told apart in either id form, the notice's record and Android's refusals are read, the clock helpers hold, the EXIT trap puts the clock back, and W and W2 run after K in order, each forced run made due first)."
 }
 
 if [[ "${1:-}" == "--self-test" ]]; then
@@ -375,6 +420,10 @@ cleanup() {
   stop_geo
   if [[ -n "${LOGCAT_PID}" ]] && kill -0 "${LOGCAT_PID}" 2>/dev/null; then
     kill "${LOGCAT_PID}" 2>/dev/null || true
+  fi
+  if ! restore_clock; then
+    echo "ERROR: the guest clock could not be put back after W/W2 moved it." >&2
+    rc=1
   fi
   echo "== Log-privacy gate over ${LOG_DIR} (Security Rules 6 and 15) =="
   if ! logscan_gate_dir host "${NEEDLE_DIR}" "${LOG_DIR}" "${LOGSCAN_REPORT}"; then
@@ -679,6 +728,75 @@ notice_latched() {
     | grep -qE '<boolean name="notice_posted" value="true" ?/>'
 }
 
+guest_epoch() {
+  timeout "${ADB_READ_SECS}" adb -s "${DEVICE}" shell date +%s 2>/dev/null | tr -d '\r' || true
+}
+
+# set_guest_time <epoch-secs> — AlarmManager's shell command, else toybox
+# `date` (adbd is root for W and W2); the read-back is the verdict.
+set_guest_time() {
+  local secs="$1"
+  timeout "${ADB_READ_SECS}" adb -s "${DEVICE}" shell cmd alarm set-time "$(( secs * 1000 ))" >/dev/null 2>&1 || true
+  near "$(guest_epoch)" "${secs}" && return 0
+  timeout "${ADB_READ_SECS}" adb -s "${DEVICE}" shell date -u "$(toybox_set_arg "${secs}")" >/dev/null 2>&1 || true
+  near "$(guest_epoch)" "${secs}"
+}
+
+CLOCK_SKEWED=0
+SAVED_AUTO_TIME=""
+# advance_clock <leg> <which> — the watchdog's next run made due: auto time off
+# (once), the guest clock SKEW_STEP_SECS past its own reading.
+advance_clock() {
+  local leg="$1" which="$2" at
+  if (( ! CLOCK_SKEWED )); then
+    SAVED_AUTO_TIME="$(timeout "${ADB_READ_SECS}" adb -s "${DEVICE}" shell settings get global auto_time 2>/dev/null | tr -d '\r' || true)"
+    CLOCK_SKEWED=1
+    timeout "${ADB_READ_SECS}" adb -s "${DEVICE}" shell settings put global auto_time 0 >/dev/null 2>&1 \
+      || fail "${leg}: could not turn automatic time off."
+  fi
+  at="$(guest_epoch)"
+  [[ "${at}" =~ ^[0-9]+$ ]] || fail "${leg}: the guest clock is unreadable."
+  set_guest_time "$(( at + SKEW_STEP_SECS ))" \
+    || fail "${leg}: could not move the guest clock ahead to make ${which} due."
+  echo "[${leg}] guest clock moved ${SKEW_STEP_SECS}s ahead for ${which}."
+}
+
+# restore_clock — the host's time and the saved auto-time setting back on the
+# guest; a no-op when nothing moved them.
+restore_clock() {
+  (( CLOCK_SKEWED )) || return 0
+  set_guest_time "$(date +%s)" || return 1
+  if [[ "${SAVED_AUTO_TIME}" =~ ^[01]$ ]]; then
+    timeout "${ADB_READ_SECS}" adb -s "${DEVICE}" shell settings put global auto_time "${SAVED_AUTO_TIME}" >/dev/null 2>&1 || return 1
+  else
+    timeout "${ADB_READ_SECS}" adb -s "${DEVICE}" shell settings delete global auto_time >/dev/null 2>&1 || return 1
+  fi
+  CLOCK_SKEWED=0
+}
+
+haven_activity_shown() {
+  timeout "${ADB_READ_SECS}" adb -s "${DEVICE}" shell dumpsys activity activities 2>/dev/null \
+    | grep -F 'ActivityRecord{' | grep -qF " ${PKG}/"
+}
+
+# A watchdog restart under a clock ahead of the relay's: a SYSTEM start that
+# passed the gate and brought its session up, foreground, with no notice and
+# no Haven activity. A publish is not asserted (its created_at is ahead).
+expect_restarted() {
+  local leg="$1" log="$2"
+  if ! wait_for_marker "${log}" "${MARK_INITIALIZED}" "${RESUME_TIMEOUT}"; then
+    echo_log_tail "${log}"
+    fail "${leg}: the restarted service did not bring its session up within ${RESUME_TIMEOUT}s."
+  fi
+  grep -aqF -- "${MARK_SYSTEM_START}" "${log}" || fail "${leg}: the service ran, but not as a SYSTEM start."
+  grep -aqF -- "${MARK_REFUSED}" "${log}" && fail "${leg}: the gate refused a start the resume rule allows."
+  service_foreground || fail "${leg}: the service is up but not a foreground service."
+  notice_posted && fail "${leg}: the resume notice is posted although sharing restarted."
+  haven_activity_shown && fail "${leg}: a Haven activity is shown; the restart launched UI."
+  assert_no_crash "${leg}"
+  echo "[${leg}] PASS: system start, gate passed, session up, foreground; no notice, no UI."
+}
+
 restart_guest() {
   local emulator="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}/emulator/emulator" avd
   local port="${DEVICE#emulator-}"
@@ -809,6 +927,8 @@ main() {
   expect_resumed K "${LOG_DIR}/logcat.k.log"
 
   echo "=== W: Task Manager's Stop, battery optimisation off: the watchdog restarts sharing ==="
+  # Root before the capture: adbd's restart ends a running logcat.
+  become_root || fail "W: adbd did not come back as root within ${ADB_READ_SECS}s."
   local wid
   wid="$(watchdog_job_id)" || fail "W: more than one unconstrained WorkManager job (${wid}); the watchdog's is not identifiable."
   [[ -n "${wid}" ]] || fail "W: the resume watchdog's job is not registered while sharing runs."
@@ -819,11 +939,12 @@ main() {
   # Nothing but the watchdog may start the service from here; a start already
   # in the capture would be someone else's.
   grep -aqF -- "${MARK_SYSTEM_START}" "${W_LOG}" && fail "W: the service started again before the watchdog ran."
+  advance_clock W "its run"
   if ! force_run_watchdog W watchdog_restarted; then
     echo_log_tail "${W_LOG}"
     fail "W: the watchdog's runs did not restart the service within ${WATCHDOG_TIMEOUT}s."
   fi
-  expect_resumed W "${W_LOG}"
+  expect_restarted W "${W_LOG}"
 
   echo "=== W2: Task Manager's Stop, battery optimisation on: one notice per stop ==="
   adb -s "${DEVICE}" shell cmd deviceidle whitelist "-${PKG}" >/dev/null 2>&1 \
@@ -831,6 +952,7 @@ main() {
   start_logcat "${W2_LOG}"
   stop_app W2
   notice_posted && fail "W2: the resume notice is posted before the watchdog ran."
+  advance_clock W2 "the first run"
   if ! force_run_watchdog W2 notice_posted; then
     echo_log_tail "${W2_LOG}"
     service_foreground && fail "W2: Android let the watchdog start the service without the exemption; this leg's premise does not hold."
@@ -842,6 +964,7 @@ main() {
   local first second
   first="$(notice_record)"
   [[ -n "${first}" ]] || fail "W2: the resume notice's record is unreadable."
+  advance_clock W2 "the second run"
   if ! force_run_watchdog W2 second_refusal; then
     echo_log_tail "${W2_LOG}"
     fail "W2: no second watchdog run reached Android's refusal within ${WATCHDOG_TIMEOUT}s."
@@ -850,6 +973,7 @@ main() {
   [[ "${second}" == "${first}" ]] || fail "W2: the second run posted the resume notice again (${first:-none} -> ${second:-none})."
   service_foreground && fail "W2: a service runs although Android refused the watchdog's start."
   assert_no_crash W2
+  restore_clock || fail "W2: the guest clock could not be put back."
   echo "[W2] PASS: Android refused both runs' start; the notice was posted once."
 
   echo "Android resume lane: ALL LEGS PASSED (U1 U2 B1 B2 U3 K W W2)"
