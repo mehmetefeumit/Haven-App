@@ -389,6 +389,40 @@ void main() {
       expect(find.byType(CircularProgressIndicator), findsNothing);
     });
 
+    testWidgets('with a failure while the panel of names is open: the panel '
+        'is closed, and is not open again when the list arrives', (
+      tester,
+    ) async {
+      final service = opening(names)..shouldThrowOnGetCircles = true;
+      final container = await pumpSelector(tester, service);
+      await openPanel(tester);
+      expect(container.read(circleDropdownOpenProvider), isTrue);
+
+      await listAnswers(tester);
+      await tester.pump();
+
+      expect(find.text('Failed to load circles'), findsOneWidget);
+      expect(
+        container.read(circleDropdownOpenProvider),
+        isFalse,
+        reason:
+            'no trigger is left on screen to close it, and the sheet dims '
+            'its content for as long as it is open',
+      );
+
+      service
+        ..shouldThrowOnGetCircles = false
+        ..getVisibleCirclesGate = null;
+      container.invalidate(circlesProvider);
+      await tester.pump();
+      await tester.idle();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+
+      expect(find.byIcon(LucideIcons.chevronDown), findsOneWidget);
+      expect(find.text('New Circle'), findsNothing);
+    });
+
     testWidgets('a re-read that fails keeps the list, and the names are not '
         'read again', (tester) async {
       final service = opening(names)

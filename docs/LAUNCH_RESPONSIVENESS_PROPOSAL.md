@@ -1030,8 +1030,16 @@ them.
   trigger deletes it with its circle's row
   (`INV-D-CIRCLE-SELECTION-ENDS-WITH-ITS-CIRCLE`). With nothing ever chosen
   and exactly one circle, that circle is selected and not written back.
-  The owner-accepted consequence stands: a restored selection starts the
-  tile prefetch around that circle's members at every launch.
+  The owner-accepted consequence stands, narrowed after review: a restored
+  selection starts the tile prefetch around that circle's members without a
+  tap at a launch in which the app is in front, or the moment a process
+  started in the background is brought to the front, and never while nobody
+  is looking. The first build also did it in a process iOS had relaunched
+  for a location event; the map page now holds the framing and the prefetch
+  back until the lifecycle reads `resumed`. In a build with
+  `HAVEN_LIVE_SYNC=false` a restored selection also makes
+  `memberLocationsProvider` issue that circle's relay fetch at launch and on
+  its 30 s timer without a tap; the default build reads the cache only.
 
 ### 12.3 W6.1: a defect the first build introduced, and its fix
 

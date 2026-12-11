@@ -261,13 +261,21 @@ class CircleSelectionController {
   /// first: nothing is restored after either.
   bool _settled = false;
 
+  /// The store writes, one behind the other: each is a bridge call of its
+  /// own, and two in flight together could reach the store in either order,
+  /// leaving the older choice for the next launch to restore.
+  Future<void> _writes = Future<void>.value();
+
   /// A choice the user made: the circle [mlsGroupId] names, or none with
   /// `null`. It takes effect at once; storing it is not waited for, and a
-  /// store that cannot be written does not undo it.
+  /// store that cannot be written does not undo it. Choices are stored in
+  /// the order they were made.
   void choose(List<int>? mlsGroupId) {
     _settled = true;
     _ref.read(selectedCircleIdProvider.notifier).state = mlsGroupId;
-    unawaited(_store(_ref.read(circleServiceProvider), mlsGroupId));
+    final service = _ref.read(circleServiceProvider);
+    // [_store] never throws, so a failed write does not stop the next.
+    _writes = _writes.then((_) => _store(service, mlsGroupId));
   }
 
   Future<void> _store(CircleService service, List<int>? mlsGroupId) async {

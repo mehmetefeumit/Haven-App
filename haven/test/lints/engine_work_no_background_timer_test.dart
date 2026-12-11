@@ -193,7 +193,7 @@ const _allowedSites = <String, int>{
   // the first fresh fix, an access loss, a pause and disposal; never the
   // engine, the network or the disk.
   'lib/src/pages/map/map_page.dart#_MapPageState._armSeedAgeTick': 1,
-  'lib/src/pages/map/map_page.dart#_MapPageState.build': 1,
+  'lib/src/pages/map/map_page.dart#_MapPageState._showPeers': 1,
   // Onboarding's retry of the stored-name read while secure storage cannot
   // be read: on screen only, a storage read and a preference read, never
   // the engine; it stops at an answer, an edit, a tap's create or disposal.

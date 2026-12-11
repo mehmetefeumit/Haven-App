@@ -88,6 +88,15 @@ class CircleSelector extends ConsumerWidget {
     final selectedCircle = ref.watch(selectedCircleProvider);
     final isOpen = ref.watch(circleDropdownOpenProvider);
 
+    // The error row has no trigger. A panel of names left open when the
+    // first read fails could not be closed, would dim the sheet's own error
+    // until tapped, and would be open again when the list arrived.
+    ref.listen(circlesProvider, (_, next) {
+      if (next.hasError && !next.hasValue) {
+        ref.read(circleDropdownOpenProvider.notifier).state = false;
+      }
+    });
+
     // A re-read that fails keeps the list on hand: the error row is for a
     // list that was never read.
     return circlesAsync.when(

@@ -5973,7 +5973,7 @@
     {
       "id": "INV-R-TILE-COORDS-CARRY-MEMBER-POSITIONS",
       "title": "Map tiles are prefetched around member positions, so member coordinates reach the tile provider",
-      "statement": "The tile prefetcher warms rings around the coordinates of visible circle members, not only around the viewport, so the map provider receives tile coordinates derived from where the user's circle is — not merely where the user is looking; it never receives a name, key or member list. Where the user is looking itself opens on the user's own position: the fix and, on Android until that fix lands, the operating system's cached position when the display read finds it at most 30 minutes old (INV-L-ACCESS-GATE-PRECEDES-FIX), so the provider can receive requests for where the phone was up to 30 minutes ago shortly before the ones for where it is. That age is measured against the device clock, so a clock set back makes a cached position look younger than it is. A second residual, older than the display read and unchanged by it: when the one-shot fix fails, getCurrentLocation returns the platform's last known position as the fix, on Android with no age bound, so the map can centre on, and the provider be asked about, a position older than 30 minutes. The circle whose members are prefetched around is the selected one, and since owner decision D1 a launch restores the last-selected circle, or selects the only one (INV-D-CIRCLE-SELECTION-RESTORED-FROM-THE-ENCRYPTED-STORE-ONLY): the provider therefore receives requests around those members' last stored positions at every launch that restores a selection, where before it received them only after the user tapped a circle. Making the prefetch viewport-only would narrow the leak; removing the disclosure while keeping the prefetch would make the copy false.",
+      "statement": "The tile prefetcher warms rings around the coordinates of visible circle members, not only around the viewport, so the map provider receives tile coordinates derived from where the user's circle is — not merely where the user is looking; it never receives a name, key or member list. Where the user is looking itself opens on the user's own position: the fix and, on Android until that fix lands, the operating system's cached position when the display read finds it at most 30 minutes old (INV-L-ACCESS-GATE-PRECEDES-FIX), so the provider can receive requests for where the phone was up to 30 minutes ago shortly before the ones for where it is. That age is measured against the device clock, so a clock set back makes a cached position look younger than it is. A second residual, older than the display read and unchanged by it: when the one-shot fix fails, getCurrentLocation returns the platform's last known position as the fix, on Android with no age bound, so the map can centre on, and the provider be asked about, a position older than 30 minutes. The circle whose members are prefetched around is the selected one, and since owner decision D1 a launch restores the last-selected circle, or selects the only one (INV-D-CIRCLE-SELECTION-RESTORED-FROM-THE-ENCRYPTED-STORE-ONLY): the provider therefore receives requests around those members' last stored positions with no tap — at a launch that restores a selection with the app in front, or at the moment a process started in the background is brought to the front — where before it received them only after the user tapped a circle. Never while nobody is looking: unless the lifecycle reads resumed the map page neither frames those members (the camera is what asks for tiles) nor schedules or runs the prefetch around them, so a process iOS relaunched for a location event, which no scene may ever enter, asks the provider about no member; framing them or prefetching around them there falsifies this. In a build with HAVEN_LIVE_SYNC=false a restored selection also makes memberLocationsProvider issue that circle's relay fetch at launch and on its 30 s timer without a tap; the default build reads the cache only. Making the prefetch viewport-only would narrow the leak; removing the disclosure while keeping the prefetch would make the copy false.",
       "status": "enforced",
       "assertion_arb_keys": [],
       "disclosure_arb_keys": [
@@ -5984,6 +5984,10 @@
         {
           "file": "haven/lib/src/services/tile_prefetch_service.dart",
           "symbol": "TilePrefetchService"
+        },
+        {
+          "file": "haven/lib/src/pages/map/map_page.dart",
+          "symbol": "_showPeers"
         }
       ],
       "tests": [
@@ -5998,6 +6002,18 @@
         {
           "file": "haven/test/services/tile_prefetch_service_test.dart",
           "name": "empty points list → 0 HTTP requests"
+        },
+        {
+          "file": "haven/test/pages/map/map_page_peers_in_front_test.dart",
+          "name": "mounted with nobody looking, the page neither frames the restored circle's members nor prefetches around them, however long the clock runs"
+        },
+        {
+          "file": "haven/test/pages/map/map_page_peers_in_front_test.dart",
+          "name": "when the app comes to the front, the members are framed and prefetched around once, without a tap"
+        },
+        {
+          "file": "haven/test/pages/map/map_page_peers_in_front_test.dart",
+          "name": "the shell's own re-read of the positions at that resume does not make a second burst"
         }
       ],
       "guards": [
@@ -8643,7 +8659,7 @@
     {
       "id": "INV-D-CIRCLE-SELECTION-RESTORED-FROM-THE-ENCRYPTED-STORE-ONLY",
       "title": "The app keeps the circle selection only through the encrypted circle store, restores it once per identity, and writes no preference",
-      "statement": "The Dart side of the stored circle selection (owner decision D1; the Rust side is INV-D-CIRCLE-SELECTION-ENDS-WITH-ITS-CIRCLE). The app reads and writes the selection only through CircleService.circleSelection and setCircleSelection, which reach the encrypted circles-v2.db: no SharedPreferences entry and no other store holds it. A choice the user makes (a tap on a circle, a deselect, the circle they create or accept) takes effect at once and is then written; a write that fails does not undo it. A selection cleared because its circle ended is not written: the store forgot it with the circle's row, and the choice of no circle was never the user's. The first circle-list read of an identity restores the stored selection, once: a stored circle only when that list holds it, the stored choice of no circle as no circle, and never chosen as the only circle when there is exactly one, which is not written back, so a second circle does not inherit a choice nobody made. A store that cannot be read, a wiped service included, restores nothing and writes nothing, and is asked again at the next list read. The selection held in memory is dropped with the rest of the identity's providers at a logout and at a login, and a restore still in flight for the previous identity selects nothing in the next. This becomes false if the selection gains a second home on the Dart side, if a restore runs again after the user deselected, if an unreadable store is treated as never chosen, or if a logout leaves the selection in memory. What this row does not hold: the map-tile prefetch a restored selection starts at launch is INV-R-TILE-COORDS-CARRY-MEMBER-POSITIONS's.",
+      "statement": "The Dart side of the stored circle selection (owner decision D1; the Rust side is INV-D-CIRCLE-SELECTION-ENDS-WITH-ITS-CIRCLE). The app reads and writes the selection only through CircleService.circleSelection and setCircleSelection, which reach the encrypted circles-v2.db: no SharedPreferences entry and no other store holds it. A choice the user makes (a tap on a circle, a deselect, the circle they create or accept) takes effect at once and is then written, choices in the order they were made; a write that fails does not undo it or hold back the next. A selection cleared because its circle ended is not written: the store forgot it with the circle's row, and the choice of no circle was never the user's. The first circle-list read of an identity restores the stored selection, once: a stored circle only when that list holds it, the stored choice of no circle as no circle, and never chosen as the only circle when there is exactly one, which is not written back, so a second circle does not inherit a choice nobody made. A store that cannot be read, a wiped service included, restores nothing and writes nothing, and is asked again at the next list read. The selection held in memory is dropped with the rest of the identity's providers at a logout and at a login, and a restore still in flight for the previous identity selects nothing in the next. This becomes false if the selection gains a second home on the Dart side, if a restore runs again after the user deselected, if an unreadable store is treated as never chosen, or if a logout leaves the selection in memory. What this row does not hold: the map-tile prefetch a restored selection starts at launch is INV-R-TILE-COORDS-CARRY-MEMBER-POSITIONS's.",
       "status": "enforced",
       "assertion_arb_keys": [],
       "disclosure_arb_keys": [],
@@ -8673,6 +8689,10 @@
         {
           "file": "haven/test/providers/circle_selection_restore_test.dart",
           "name": "a later list read restores nothing: a deselect stays"
+        },
+        {
+          "file": "haven/test/providers/circle_selection_restore_test.dart",
+          "name": "two made close together are stored in the order they were made, whichever write would answer first"
         },
         {
           "file": "haven/test/providers/circle_selection_restore_test.dart",

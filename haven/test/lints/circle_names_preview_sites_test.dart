@@ -47,6 +47,8 @@ const Set<String> _watched = {
   'CircleNamesKnown',
   'CircleNamesUnknown',
   'CircleNamesPreviewFfi',
+  // The generated API object's entry behind the bridge function.
+  'crateApiCircleNamesPreview',
 };
 
 /// One mention in code: the top-level declaration it sits in, and the name.
@@ -197,6 +199,18 @@ final a = frb.circleNamesPreview(dataDir: d);
 final List<CircleNamesKnown> kept = [];
 ''').map((m) => m.name),
         ['circleNamesPreview', 'circleNamesPreview', 'CircleNamesKnown'],
+      );
+    });
+
+    test("the generated bridge's own entry is a mention", () {
+      // The store read reached past the bridge function, straight on the
+      // generated API object.
+      expect(
+        mentionsIn('''
+final a = RustLib.instance.api.crateApiCircleNamesPreview(dataDir: d);
+final read = RustLib.instance.api.crateApiCircleNamesPreview;
+''').map((m) => m.name),
+        ['crateApiCircleNamesPreview', 'crateApiCircleNamesPreview'],
       );
     });
 

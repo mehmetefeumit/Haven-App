@@ -30,6 +30,8 @@ import 'package:haven/src/rust/api.dart' show tileCacheEvict;
 import 'package:haven/src/services/geolocator_location_service.dart';
 import 'package:haven/src/services/location_service.dart';
 import 'package:haven/src/services/location_sharing_service.dart';
+import 'package:haven/src/services/mls_session_handover.dart'
+    show appIsForegrounded;
 import 'package:haven/src/services/tile_key.dart';
 import 'package:haven/src/services/tile_prefetch_service.dart';
 import 'package:haven/src/theme/theme.dart';
@@ -348,6 +350,12 @@ class _MapPageState extends ConsumerState<MapPage> with WidgetsBindingObserver {
   /// `inactive` is not such a state: a window beside a focused split-screen
   /// neighbour reads `inactive` for as long as that lasts, on screen, and can
   /// come back from `hidden` to it with no `resumed` at all.
+  ///
+  /// At `resumed` the circle's positions are shown as if they had just
+  /// arrived: whatever [_showPeers] held back while nobody was looking — the
+  /// whole of a launch no scene had entered — happens now. Nothing else is
+  /// certain to re-deliver them: the shell's resume re-reads them only
+  /// outside its debounce, and only if it gets that far.
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.paused ||
@@ -364,6 +372,9 @@ class _MapPageState extends ConsumerState<MapPage> with WidgetsBindingObserver {
             state == AppLifecycleState.inactive) &&
         _seed != null) {
       setState(_armSeedAgeTick);
+    }
+    if (state == AppLifecycleState.resumed) {
+      _showPeers(ref.read(memberLocationsProvider));
     }
   }
 
@@ -577,6 +588,9 @@ class _MapPageState extends ConsumerState<MapPage> with WidgetsBindingObserver {
       _cameraSubject = _CameraSubject.cachedPosition;
     } else {
       if (_cameraSubject.index >= _CameraSubject.peers.index) return;
+      // Framing the members asks the tile provider about them: see
+      // [_showPeers].
+      if (!appIsForegrounded()) return;
       final peers = ref.read(memberLocationsProvider).valueOrNull;
       if (peers == null || peers.isEmpty) return;
       final view = MediaQuery.of(context);
@@ -602,6 +616,50 @@ class _MapPageState extends ConsumerState<MapPage> with WidgetsBindingObserver {
       _cameraSubject = _CameraSubject.peers;
     }
     _pagePose = _poseOf(controller.camera);
+  }
+
+  /// Frames the selected circle's stored positions and schedules the tile
+  /// prefetch around them — only while the app is in front.
+  ///
+  /// Both ask the tile provider about where the circle's members are (the
+  /// camera is what requests tiles). The last-selected circle is restored at
+  /// launch, so a process nobody is looking at — one iOS started for a
+  /// location event, which no scene may ever connect to — has a selection
+  /// and its positions too, and must ask for neither (Security Rule 10).
+  /// [appIsForegrounded] is `resumed` and nothing else on a device, whose
+  /// lifecycle is the engine's `detached` seed until the platform reports
+  /// one; only a host test binding has none. [didChangeAppLifecycleState]
+  /// calls this again at `resumed`, so what was held back happens when the
+  /// app comes to the front, whether or not anything re-delivers the
+  /// positions then.
+  void _showPeers(AsyncValue<List<MemberLocation>> peers) {
+    if (!appIsForegrounded()) return;
+
+    // The circle's stored positions are somewhere to open the map while
+    // nothing is known about the user — never a move once the user, a
+    // fix or a cached position has the camera (see [_followCamera]).
+    _followCamera();
+
+    final locations = peers.valueOrNull;
+    if (locations == null || locations.isEmpty) return;
+
+    final circle = ref.read(selectedCircleProvider);
+    if (circle == null) return;
+
+    // Skip if we already prefetched for this circle (poll-refresh no-op).
+    final lastId = _lastPrefetchedCircleId;
+    if (lastId != null && listEquals(lastId, circle.mlsGroupId)) {
+      return;
+    }
+
+    // Cancel any pending debounce from a previous circle-switch.
+    _prefetchDebounceTimer?.cancel();
+    _prefetchService.cancel();
+
+    _prefetchDebounceTimer = Timer(kPrefetchDebounce, () {
+      if (!mounted) return;
+      _triggerPrefetch(locations, circle.mlsGroupId);
+    });
   }
 
   /// Gets the current location once.
@@ -850,36 +908,10 @@ class _MapPageState extends ConsumerState<MapPage> with WidgetsBindingObserver {
     // Pattern mirrors the locationStreamProvider listener above: one
     // `ref.listen` per provider, no `addPostFrameCallback`, `AsyncData`-gated.
     // ignore: cascade_invocations — ref.listen returns void, cascade not valid.
-    ref.listen<AsyncValue<List<MemberLocation>>>(memberLocationsProvider, (
-      previous,
-      next,
-    ) {
-      // The circle's stored positions are somewhere to open the map while
-      // nothing is known about the user — never a move once the user, a
-      // fix or a cached position has the camera (see [_followCamera]).
-      _followCamera();
-
-      final locations = next.valueOrNull;
-      if (locations == null || locations.isEmpty) return;
-
-      final circle = ref.read(selectedCircleProvider);
-      if (circle == null) return;
-
-      // Skip if we already prefetched for this circle (poll-refresh no-op).
-      final lastId = _lastPrefetchedCircleId;
-      if (lastId != null && listEquals(lastId, circle.mlsGroupId)) {
-        return;
-      }
-
-      // Cancel any pending debounce from a previous circle-switch.
-      _prefetchDebounceTimer?.cancel();
-      _prefetchService.cancel();
-
-      _prefetchDebounceTimer = Timer(kPrefetchDebounce, () {
-        if (!mounted) return;
-        _triggerPrefetch(locations, circle.mlsGroupId);
-      });
-    });
+    ref.listen<AsyncValue<List<MemberLocation>>>(
+      memberLocationsProvider,
+      (previous, next) => _showPeers(next),
+    );
 
     // Make the map extend behind the system status bar
     return AnnotatedRegion<SystemUiOverlayStyle>(
@@ -1146,6 +1178,8 @@ class _MapPageState extends ConsumerState<MapPage> with WidgetsBindingObserver {
   void _triggerPrefetch(List<MemberLocation> locations, List<int> circleId) {
     if (!mounted) return;
     if (!_mapReady) return;
+    // Asked again where the request is made: see [_showPeers].
+    if (!appIsForegrounded()) return;
 
     final tileConfig = ref.read(
       tileProviderConfigProvider(Theme.of(context).brightness),

@@ -22,9 +22,12 @@ import 'package:haven/src/providers/location_access_provider.dart';
 import 'package:haven/src/providers/location_sharing_provider.dart';
 import 'package:haven/src/providers/map_controller_provider.dart';
 import 'package:haven/src/providers/service_providers.dart';
+import 'package:haven/src/providers/tile_prefetch_provider.dart';
 import 'package:haven/src/services/background_location_manager.dart';
+import 'package:haven/src/services/circle_service.dart';
 import 'package:haven/src/services/geolocator_location_service.dart';
 import 'package:haven/src/services/location_sharing_service.dart';
+import 'package:haven/src/services/tile_prefetch_service.dart';
 import 'package:haven/src/utils/map_focus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -214,7 +217,9 @@ class MapPageHarness {
 /// is the theme platform; iOS makes an on-screen peer marker tappable (it
 /// offers "Open in Apple Maps"), which is how a test proves a pointer reaches
 /// the marker layer. [overlay] is stacked above the page, for a test-owned
-/// control.
+/// control. [selectedCircle] is the circle [peers] belong to, and [prefetch]
+/// stands in for the tile prefetcher: the page prefetches only around a
+/// selected circle's members.
 Future<MapPageHarness> pumpMapPage(
   WidgetTester tester, {
   bool disclosed = true,
@@ -222,6 +227,8 @@ Future<MapPageHarness> pumpMapPage(
   List<MemberLocation> peers = const [],
   TargetPlatform platform = TargetPlatform.android,
   Widget? overlay,
+  Circle? selectedCircle,
+  TilePrefetchService? prefetch,
 }) async {
   SharedPreferences.setMockInitialValues({
     if (disclosed) kLocationDisclosureAcceptedKey: true,
@@ -252,7 +259,9 @@ Future<MapPageHarness> pumpMapPage(
         locationAccessProvider.overrideWith(() => harness.access),
         backgroundSharingProvider.overrideWith((_) => _OffBackgroundSharing()),
         profileServiceProvider.overrideWithValue(MockProfileService()),
-        selectedCircleProvider.overrideWithValue(null),
+        selectedCircleProvider.overrideWithValue(selectedCircle),
+        if (prefetch != null)
+          tilePrefetchServiceProvider.overrideWithValue(prefetch),
         peersProvider.overrideWith((_) => peers),
         memberLocationsProvider.overrideWith(
           (ref) async => ref.watch(peersProvider),

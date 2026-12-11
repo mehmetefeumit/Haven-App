@@ -3346,7 +3346,8 @@ On the Dart side the selection is read and written only through
 (`CircleSelectionController`, `haven/lib/src/providers/circles_provider.dart`):
 no SharedPreferences entry holds it. A choice the user makes — a tap on a
 circle, a deselect, the circle they create or accept — takes effect at once and
-is then written, and a write that fails does not undo it; a selection cleared
+is then written, choices in the order they were made, and a write that fails
+does not undo it; a selection cleared
 because its circle ended is not written, the trigger above having already
 returned the store to never chosen. The first circle-list read of an identity
 restores the selection, once: a stored circle only when the list holds it, the
@@ -3356,11 +3357,20 @@ inherit a choice nobody made. A store that cannot be read, a wiped service
 included, restores nothing and is asked again at the next list read. The
 controller is one of the identity's providers, so a logout and a login drop
 the selection held in memory. A restored selection starts the map-tile
-prefetch around that circle's members' last stored positions at every launch,
-where it used to follow a tap; the owner accepted that with D1
+prefetch around that circle's members' last stored positions without a tap,
+where it used to follow one; the owner accepted that with D1. It does so only
+with the app in front — at a launch the user makes, or at the moment a process
+started in the background is brought to the front — and never while nobody is
+looking: unless the lifecycle reads `resumed` the map page neither frames
+those members nor schedules or runs the prefetch around them, so a process iOS
+relaunched for a location event asks the tile provider about no member. In a
+build with `HAVEN_LIVE_SYNC=false` a restored selection also makes
+`memberLocationsProvider` issue that circle's relay fetch at launch and on its
+30 s timer without a tap; the default build reads the cache only
 (`INV-R-TILE-COORDS-CARRY-MEMBER-POSITIONS`,
 `INV-D-CIRCLE-SELECTION-RESTORED-FROM-THE-ENCRYPTED-STORE-ONLY`;
-`haven/test/providers/circle_selection_restore_test.dart`).
+`haven/test/providers/circle_selection_restore_test.dart`,
+`haven/test/pages/map/map_page_peers_in_front_test.dart`).
 
 **The circle names preview.** A launch can wait seconds for the process that
 holds the MLS session to hand it over (Rule 14), and the circle manager opens

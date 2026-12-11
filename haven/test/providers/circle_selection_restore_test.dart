@@ -29,6 +29,33 @@ Circle _circle(List<int> id, String name) => TestCircleFactory.createCircle(
   displayName: name,
 );
 
+/// A store whose writes each land when the test lets them: every write is a
+/// bridge call of its own, and two in flight at once can answer in either
+/// order.
+class _GatedWrites extends MockCircleService {
+  _GatedWrites({super.circles});
+
+  /// One per write that reached the store, in the order they reached it.
+  final List<Completer<void>> gates = [];
+
+  @override
+  Future<CircleSelectionWrite> setCircleSelection(List<int>? mlsGroupId) async {
+    final gate = Completer<void>();
+    gates.add(gate);
+    await gate.future;
+    return super.setCircleSelection(mlsGroupId);
+  }
+
+  /// Lets every write that is waiting land, the newest first, until none is.
+  Future<void> landNewestFirst() async {
+    await pumpEventQueue();
+    while (gates.any((gate) => !gate.isCompleted)) {
+      gates.lastWhere((gate) => !gate.isCompleted).complete();
+      await pumpEventQueue();
+    }
+  }
+}
+
 /// Runs [invalidateIdentityScope], which only a provider's `Ref` can.
 final _endIdentity = Provider<void Function()>(
   (ref) =>
@@ -300,6 +327,49 @@ void main() {
 
       // The next launch: a new process over the same store.
       expect(await launch(containerOver(() => store)), isNull);
+    });
+
+    test('two made close together are stored in the order they were made, '
+        'whichever write would answer first', () async {
+      final store = _GatedWrites(
+        circles: [_circle(_a, 'Family'), _circle(_b, 'Friends')],
+      );
+      final container = containerOver(() => store);
+      expect(await launch(container), isNull);
+
+      container.read(circleSelectionControllerProvider)
+        ..choose(_a)
+        ..choose(_b);
+      expect(container.read(selectedCircleProvider)?.mlsGroupId, _b);
+      await store.landNewestFirst();
+
+      expect(store.selectionWrites, [_a, _b]);
+      expect(
+        store.storedSelection,
+        isA<CircleChosen>().having((c) => c.mlsGroupId, 'mlsGroupId', _b),
+        reason: 'the next launch would restore the older choice',
+      );
+    });
+
+    test('one whose write fails does not hold back the next', () async {
+      final store = _GatedWrites(
+        circles: [_circle(_a, 'Family'), _circle(_b, 'Friends')],
+      );
+      final container = containerOver(() => store);
+      expect(await launch(container), isNull);
+
+      container.read(circleSelectionControllerProvider)
+        ..choose(_a)
+        ..choose(_b);
+      await pumpEventQueue();
+      store.gates.first.completeError(StateError('store busy'));
+      await store.landNewestFirst();
+
+      expect(store.selectionWrites, [_b]);
+      expect(
+        store.storedSelection,
+        isA<CircleChosen>().having((c) => c.mlsGroupId, 'mlsGroupId', _b),
+      );
     });
 
     for (final (name, fail) in <(String, void Function(MockCircleService))>[
