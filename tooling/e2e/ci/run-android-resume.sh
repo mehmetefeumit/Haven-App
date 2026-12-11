@@ -106,7 +106,7 @@ readonly BG_PERM="android.permission.ACCESS_BACKGROUND_LOCATION"
 # echo_log_tail <captured-log> [<lines>] — the ONLY way a captured log reaches
 # the world-readable job log: the gate over that one file first, and only when
 # it passes the leg's context lines (LEG_CONTEXT_RE, the last LEG_CONTEXT_MAX)
-# and then the tail.
+# and then the tail (none for <lines> 0).
 echo_log_tail() {
   local log="$1" lines="${2:-60}" rc=0
   logscan_gate host "${NEEDLE_DIR}" -- --sink "logcat=${log}" --report "${LOGSCAN_REPORT}" || rc=$?
@@ -116,6 +116,7 @@ echo_log_tail() {
   fi
   echo "--- ${log##*/}: the service's lines and the platform's answers ---" >&2
   grep -aE -- "${LEG_CONTEXT_RE}" "${log}" | tail -n "${LEG_CONTEXT_MAX}" >&2 || true
+  (( lines > 0 )) || return 0
   echo "--- ${log##*/}: the last ${lines} lines ---" >&2
   tail -n "${lines}" "${log}" >&2 || true
 }
@@ -479,6 +480,9 @@ expect_resumed() {
     fail "${leg}: no system start of the service within ${RESUME_TIMEOUT}s."
   fi
   if ! wait_for_publish "${log}" "${RESUME_TIMEOUT}"; then
+    # U2's capture first, the leg that publishes before any restart, to read
+    # this one against.
+    [[ "${leg}" == U2 ]] || echo_log_tail "${LOG_DIR}/logcat.u2.log" 0
     echo_log_tail "${log}"
     fail "${leg}: the resumed service did not publish within ${RESUME_TIMEOUT}s."
   fi
