@@ -1449,6 +1449,9 @@ class AppLocalizationsFr extends AppLocalizations {
   String get circleSelectorLoadError => 'Échec du chargement des cercles';
 
   @override
+  String get circleSelectorStillLoading => 'Chargement en cours…';
+
+  @override
   String get circleSelectorExpandedAnnouncement =>
       'Liste des cercles développée';
 
@@ -2076,28 +2079,11 @@ class AppLocalizationsFr extends AppLocalizations {
   String get avatarFullscreenLoadError => 'Impossible de charger la photo';
 
   @override
-  String get mapInitializing => 'Initialisation...';
-
-  @override
-  String get mapInitFailedTitle => 'Échec de l\'initialisation';
-
-  @override
-  String get mapInitFailedMessage =>
-      'Échec de l\'initialisation des services de localisation.';
-
-  @override
-  String get mapInitFailedRetry =>
-      'Échec de l\'initialisation. Veuillez réessayer.';
-
-  @override
   String get mapLocationOffMessage =>
       'Activez la localisation pour vous voir, vous et vos cercles, sur la carte.';
 
   @override
   String get mapGettingLocation => 'Obtention de la position...';
-
-  @override
-  String get mapLoadingMap => 'Chargement de la carte...';
 
   @override
   String get mapLocationOffTitle => 'La localisation est désactivée';
@@ -2496,6 +2482,24 @@ class AppLocalizationsFr extends AppLocalizations {
 
   @override
   String get userLocationMarkerSemantics => 'Marqueur de votre position';
+
+  @override
+  String userLocationMarkerApproximateSemantics(int count) {
+    final intl.NumberFormat countNumberFormat =
+        intl.NumberFormat.decimalPattern(localeName);
+    final String countString = countNumberFormat.format(count);
+
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other:
+          'Votre position approximative, relevée il y a $countString minutes',
+      many: 'Votre position approximative, relevée il y a $countString minutes',
+      one: 'Votre position approximative, relevée il y a $countString minute',
+      zero: 'Votre position approximative, relevée il y a moins d\'une minute',
+    );
+    return '$_temp0';
+  }
 
   @override
   String memberMarkerMinutesShort(int count) {

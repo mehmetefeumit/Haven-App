@@ -33,7 +33,8 @@ import 'package:haven/src/rust/api.dart'
     show BacklogOutcomeFfi, BurstOpenFfi, FfiGroupSpec, LiveLifecycleFfi;
 import 'package:haven/src/services/background_burst_coordinator.dart';
 import 'package:haven/src/services/circle_health_service.dart';
-import 'package:haven/src/services/circle_service.dart' show Circle;
+import 'package:haven/src/services/circle_service.dart'
+    show Circle, CircleServiceException;
 import 'package:haven/src/services/identity_service.dart';
 import 'package:haven/src/services/location_sharing_service.dart';
 import 'package:haven/src/services/publish_stagger.dart';
@@ -105,6 +106,12 @@ String _rustPauseBody(String session) {
   return wrapper.substring(0, call) +
       _rustFnBody(session, 'async fn pause_locked(') +
       wrapper.substring(call);
+}
+
+/// Storage that holds an identity, so a failed circle read is a failure.
+class _StoredIdentity extends Fake implements IdentityService {
+  @override
+  Future<bool> hasIdentity() async => true;
 }
 
 /// Records the two teardown links the opt-out must always reach.
@@ -546,6 +553,101 @@ void main() {
         contains('engine.startIntoBurst(groups: groups, '
             'inboxRelays: inboxRelays, budget: budget)'),
       );
+    });
+
+    // The start subscribes the circles the burst then seals for. A roster
+    // that cannot be read is therefore a failed start, never an empty roster:
+    // the scheduler keeps the circles it last read, and a session over none
+    // would seal for them without having received for them.
+    group('is made over a roster that was read', () {
+      ProviderContainer containerOver(MockCircleService service) {
+        final container = ProviderContainer(
+          overrides: [
+            circleServiceProvider.overrideWithValue(service),
+            identityServiceProvider.overrideWithValue(_StoredIdentity()),
+          ],
+        );
+        addTearDown(container.dispose);
+        return container;
+      }
+
+      Future<void> failRead(ProviderContainer container) => expectLater(
+        container.read(circlesProvider.future),
+        throwsA(isA<CircleServiceException>()),
+        reason: 'premise: the read on hand failed',
+      );
+
+      test('a roster whose last read failed is asked for again', () async {
+        // Nothing else re-reads it while backgrounded until a session opens,
+        // and this start is what opens one.
+        final circle = TestCircleFactory.createCircle();
+        final service = MockCircleService(circles: [circle])
+          ..shouldThrowOnGetCircles = true;
+        final container = containerOver(service);
+        await failRead(container);
+
+        service.shouldThrowOnGetCircles = false;
+        expect(await MapShell.rosterForBurstStart(container), [circle]);
+      });
+
+      test('one that still cannot be read throws, after one read', () async {
+        final service = MockCircleService(shouldThrowOnGetCircles: true);
+        final container = containerOver(service);
+        await failRead(container);
+        service.methodCalls.clear();
+
+        await expectLater(
+          MapShell.rosterForBurstStart(container),
+          throwsA(isA<CircleServiceException>()),
+        );
+        expect(service.methodCalls, ['getVisibleCircles']);
+      });
+
+      test('one that was read is not read again', () async {
+        final circle = TestCircleFactory.createCircle();
+        final service = MockCircleService(circles: [circle]);
+        final container = containerOver(service);
+        await container.read(circlesProvider.future);
+        service.methodCalls.clear();
+
+        expect(await MapShell.rosterForBurstStart(container), [circle]);
+        expect(service.methodCalls, isEmpty);
+      });
+
+      test('a re-read already in flight is joined, not started over', () async {
+        final circle = TestCircleFactory.createCircle();
+        final gate = Completer<void>();
+        final service = MockCircleService(circles: [circle])
+          ..getVisibleCirclesGate = gate.future;
+        final container = containerOver(service);
+        final first = container.read(circlesProvider.future);
+
+        final roster = MapShell.rosterForBurstStart(container);
+        gate.complete();
+
+        expect(await roster, [circle]);
+        await first;
+        expect(service.methodCalls, ['getVisibleCircles']);
+      });
+
+      test('the start is made over it, and what it throws is the '
+          "coordinator's failed start", () {
+        final start = flat('_prepareStartIntoBurst');
+        expect(
+          start,
+          contains(
+            'final circles = await '
+            'MapShell.rosterForBurstStart(ProviderScope.containerOf(context, '
+            'listen: false));',
+          ),
+        );
+        expect(
+          start,
+          isNot(contains('circlesProvider')),
+          reason: 'a second read of the roster, past the one that asks again',
+        );
+        expect(start, isNot(contains('catch')));
+      });
     });
 
     test('starts one only where a live session is wanted, read once the '

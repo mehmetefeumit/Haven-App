@@ -21,8 +21,8 @@
 /// ## Why a source guard
 ///
 /// `_MapShellState`, `_onPaused` and the watchdog handle are all private, and
-/// per CLAUDE.md `MapShell` cannot be pumped in `flutter test` — `MapPage`
-/// reaches the Rust bridge in `initState`. The behaviour of `suspend()` itself
+/// per CLAUDE.md `MapShell` cannot be pumped in `flutter test` — its start-up
+/// reaches the Rust bridge. The behaviour of `suspend()` itself
 /// is covered at the unit level in `location_access_provider_test.dart`
 /// ("suspend() stops probing until something re-arms it"); what only the shell
 /// can answer is whether the pause path calls it, and whether the resume path
@@ -1404,8 +1404,8 @@ class _MapShellState {
     // while the foreground-service notification still says Haven is sending.
     // Position cannot see the difference; only reachability can.
     //
-    // `_MapShellState` is private and `MapShell` cannot be pumped (`MapPage`
-    // reaches the Rust bridge in `initState`, CLAUDE.md), so reachability is
+    // `_MapShellState` is private and `MapShell` cannot be pumped (its
+    // start-up reaches the Rust bridge, CLAUDE.md), so reachability is
     // asserted structurally: the restarts are statements of the method body
     // itself, and the only `return` that may precede them is the liveness
     // check every Flutter `State` needs.
@@ -1746,8 +1746,8 @@ class _MapShellState {
     // rebuild into a frame, so a release expressed as a watch or an invalidate
     // lands at RESUME — i.e. never, for the window that matters.
     //
-    // `MapShell` cannot be pumped (`MapPage` reaches the Rust bridge in
-    // `initState`, CLAUDE.md), so this drives the same production pieces the
+    // `MapShell` cannot be pumped (its start-up reaches the Rust bridge,
+    // CLAUDE.md), so this drives the same production pieces the
     // pause path drives — the keep rule and the service gate — against a real
     // provider graph. That `_onPaused` calls them in that order is the source
     // family above.

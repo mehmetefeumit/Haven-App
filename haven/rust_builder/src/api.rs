@@ -1046,6 +1046,19 @@ fn get_or_create_circle_db_key() -> Result<zeroize::Zeroizing<String>, String> {
     Ok(key)
 }
 
+/// The circles.db key the keyring already holds, hex-encoded, or `None`.
+///
+/// For the read-only [`circle_names_preview`]: unlike
+/// [`get_or_create_circle_db_key`] it mints no key and runs no access-policy
+/// migration, so it writes no keyring entry. On Android the keyring store's
+/// read makes its Keystore wrapping key when that is missing, as the opener's
+/// read does. Every failure is `None`.
+fn read_existing_circle_db_key() -> Option<zeroize::Zeroizing<String>> {
+    let entry = keyring_core::Entry::new(CIRCLES_DB_SERVICE, CIRCLES_DB_KEY_ID).ok()?;
+    let secret = zeroize::Zeroizing::new(entry.get_secret().ok()?);
+    Some(zeroize::Zeroizing::new(hex::encode(&*secret)))
+}
+
 /// Removes one keyring entry, distinguishing "already gone" from a genuine
 /// failure.
 ///
@@ -1247,11 +1260,12 @@ pub async fn wipe_all_mls_state(data_dir: String) -> Result<(), String> {
 /// notice is owed — `true` from the first pass that deleted a pre-migration
 /// store, in any isolate, until [`acknowledge_storage_reset`].
 ///
-/// Sync, so `main.dart` decides the notice before `runApp`. The store openers
-/// (`CircleManager::new` and [`tile_cache_init`]) also run it, because a
-/// background isolate may open first; it is idempotent. A fresh install has no
-/// pre-migration circle data and is never shown the notice.
-#[flutter_rust_bridge::frb(sync)]
+/// Not sync: the process's first pass makes a keyring round trip per retired
+/// entry, which must not run on the Dart UI thread; `main.dart` awaits it
+/// before `runApp`. The store openers (`CircleManager::new` and
+/// [`tile_cache_init`]) also run it, because a background isolate may open
+/// first; it is idempotent, and its deletions run once per process. A fresh
+/// install has no pre-migration circle data and is never shown the notice.
 #[must_use]
 pub fn reset_pre_v2_storage(data_dir: String) -> bool {
     // The reset destroys keyring entries, so the platform store must exist
@@ -2597,6 +2611,67 @@ pub struct CircleHealthFfi {
     pub last_publish_acked_at_ms: Option<i64>,
     /// When a peer's location for this circle was last persisted (ms).
     pub last_peer_event_at_ms: Option<i64>,
+}
+
+/// Which of its three states the stored circle selection is in
+/// ([`CircleSelectionFfi`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CircleSelectionStateFfi {
+    /// Nothing was ever chosen, or the circle that was chosen is gone.
+    NeverChosen,
+    /// The user chose to have no circle selected.
+    NoCircle,
+    /// A circle: [`CircleSelectionFfi::mls_group_id`] names it.
+    Circle,
+}
+
+/// The circle the user last selected, as the encrypted circle store holds it
+/// (owner decision D1). Mirrors `haven_core::circle::CircleSelection`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct CircleSelectionFfi {
+    pub state: CircleSelectionStateFfi,
+    /// The selected circle's MLS group id: `Some` exactly when `state` is
+    /// [`CircleSelectionStateFfi::Circle`].
+    pub mls_group_id: Option<Vec<u8>>,
+}
+
+/// The state alone: the id names a circle (Security Rule 15).
+impl std::fmt::Debug for CircleSelectionFfi {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CircleSelectionFfi")
+            .field("state", &self.state)
+            .finish_non_exhaustive()
+    }
+}
+
+impl From<haven_core::circle::CircleSelection> for CircleSelectionFfi {
+    fn from(selection: haven_core::circle::CircleSelection) -> Self {
+        use haven_core::circle::CircleSelection;
+        match selection {
+            CircleSelection::NeverChosen => Self {
+                state: CircleSelectionStateFfi::NeverChosen,
+                mls_group_id: None,
+            },
+            CircleSelection::NoCircle => Self {
+                state: CircleSelectionStateFfi::NoCircle,
+                mls_group_id: None,
+            },
+            CircleSelection::Circle(id) => Self {
+                state: CircleSelectionStateFfi::Circle,
+                mls_group_id: Some(id.as_slice().to_vec()),
+            },
+        }
+    }
+}
+
+/// What [`CircleManagerFfi::set_circle_selection`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CircleSelectionOutcomeFfi {
+    /// The selection is stored.
+    Stored,
+    /// The id names no circle on this device: nothing was stored, and the
+    /// selection is as it was.
+    UnknownCircle,
 }
 
 /// A persisted last-known location for a circle member (FFI-friendly).
@@ -4198,6 +4273,61 @@ impl CircleManagerFfi {
             inner
                 .remove_last_known_circle(&ngid)
                 .map_err(|e| e.to_string())
+        })
+        .await
+    }
+
+    /// How long each stage of this manager's MLS session open took, to a
+    /// fixed bucket, the whole open first: for the start-up timeline, never
+    /// for a log. MDK's exact count of quarantined groups is not among it.
+    #[flutter_rust_bridge::frb(sync)]
+    #[must_use]
+    pub fn session_open_timings(&self) -> Vec<SessionOpenTimingFfi> {
+        self.inner
+            .session_open_timings()
+            .into_iter()
+            .map(Into::into)
+            .collect()
+    }
+
+    /// Reads the circle the user last selected (owner decision D1), which
+    /// lives only in the encrypted circle store.
+    ///
+    /// # Errors
+    ///
+    /// Returns a fixed error string if the store cannot be read.
+    pub async fn circle_selection(&self) -> Result<CircleSelectionFfi, String> {
+        let inner = self.inner.clone();
+        run_blocking(move || {
+            inner
+                .circle_selection()
+                .map(CircleSelectionFfi::from)
+                .map_err(|e| e.to_string())
+        })
+        .await
+    }
+
+    /// Stores the user's selection: the circle `mls_group_id` names, or, with
+    /// `None`, the choice of no circle. A selected circle's deletion returns
+    /// the selection to never chosen; nothing here can.
+    ///
+    /// # Errors
+    ///
+    /// Returns a fixed error string if the store cannot be written. An id
+    /// that names no circle is not an error: it is
+    /// [`CircleSelectionOutcomeFfi::UnknownCircle`].
+    pub async fn set_circle_selection(
+        &self,
+        mls_group_id: Option<Vec<u8>>,
+    ) -> Result<CircleSelectionOutcomeFfi, String> {
+        let inner = self.inner.clone();
+        run_blocking(move || {
+            let circle = mls_group_id.as_deref().map(GroupId::from_slice);
+            match inner.set_circle_selection(circle.as_ref()) {
+                Ok(()) => Ok(CircleSelectionOutcomeFfi::Stored),
+                Err(CoreCircleError::NotFound(_)) => Ok(CircleSelectionOutcomeFfi::UnknownCircle),
+                Err(e) => Err(e.to_string()),
+            }
         })
         .await
     }
@@ -14174,6 +14304,176 @@ pub fn is_session_live(data_dir: String) -> Result<bool, String> {
     haven_core::nostr::mls::storage::is_session_live(&db).map_err(|e| e.to_string())
 }
 
+/// Waits until no live MLS session is registered for `data_dir`
+/// ([`is_session_live`] reads `false`): `true` as soon as that is so, `false`
+/// when `timeout_ms` passes first. The release itself wakes the wait
+/// (`haven_core::nostr::mls::storage::wait_for_session_release`); nothing
+/// polls.
+///
+/// Async, with the timed wait in `haven-core`: a sync entry would hold a
+/// bridge worker thread for the whole wait.
+///
+/// Advisory, as [`is_session_live`] is: `true` does not make an open safe.
+///
+/// # Errors
+///
+/// Returns a fixed string if `data_dir` cannot be reduced to a canonical
+/// registry key — never `true`, which would be fail-open.
+pub async fn wait_for_session_release(data_dir: String, timeout_ms: u32) -> Result<bool, String> {
+    let db = haven_core::nostr::mls::storage::session_db_path(std::path::Path::new(&data_dir));
+    haven_core::nostr::mls::storage::wait_for_session_release(
+        &db,
+        std::time::Duration::from_millis(u64::from(timeout_ms)),
+    )
+    .await
+    .map_err(|_| "could not resolve the session database".to_string())
+}
+
+/// A stage of the MLS session's open
+/// (`haven_core::nostr::mls::SessionOpenPhase`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionOpenPhaseFfi {
+    /// The whole open.
+    Total,
+    /// Opening, keying and migrating the encrypted store.
+    StorageOpen,
+    /// Building the engine.
+    EngineBuild,
+    /// Listing and hydrating the stored groups.
+    GroupHydration,
+}
+
+/// The bucket a stage's duration fell in
+/// (`haven_core::nostr::mls::OpenDurationBucket`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenDurationBucketFfi {
+    /// Under 10 ms.
+    Under10Ms,
+    /// 10 ms or more, under 30 ms.
+    Under30Ms,
+    /// 30 ms or more, under 100 ms.
+    Under100Ms,
+    /// 100 ms or more, under 300 ms.
+    Under300Ms,
+    /// 300 ms or more, under 1 s.
+    Under1S,
+    /// 1 s or more, under 3 s.
+    Under3S,
+    /// 3 s or more.
+    AtLeast3S,
+}
+
+/// One stage of the session's open with the bucket its duration fell in
+/// ([`CircleManagerFfi::session_open_timings`]). Two fieldless enums: no
+/// duration and no count can cross here (Security Rule 15).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionOpenTimingFfi {
+    /// Which stage.
+    pub phase: SessionOpenPhaseFfi,
+    /// How long it took, bucketed.
+    pub bucket: OpenDurationBucketFfi,
+}
+
+impl
+    From<(
+        haven_core::nostr::mls::SessionOpenPhase,
+        haven_core::nostr::mls::OpenDurationBucket,
+    )> for SessionOpenTimingFfi
+{
+    fn from(
+        (phase, bucket): (
+            haven_core::nostr::mls::SessionOpenPhase,
+            haven_core::nostr::mls::OpenDurationBucket,
+        ),
+    ) -> Self {
+        use haven_core::nostr::mls::{OpenDurationBucket as B, SessionOpenPhase as P};
+        Self {
+            phase: match phase {
+                P::Total => SessionOpenPhaseFfi::Total,
+                P::StorageOpen => SessionOpenPhaseFfi::StorageOpen,
+                P::EngineBuild => SessionOpenPhaseFfi::EngineBuild,
+                P::GroupHydration => SessionOpenPhaseFfi::GroupHydration,
+            },
+            bucket: match bucket {
+                B::Under10Ms => OpenDurationBucketFfi::Under10Ms,
+                B::Under30Ms => OpenDurationBucketFfi::Under30Ms,
+                B::Under100Ms => OpenDurationBucketFfi::Under100Ms,
+                B::Under300Ms => OpenDurationBucketFfi::Under300Ms,
+                B::Under1S => OpenDurationBucketFfi::Under1S,
+                B::Under3S => OpenDurationBucketFfi::Under3S,
+                B::AtLeast3S => OpenDurationBucketFfi::AtLeast3S,
+            },
+        }
+    }
+}
+
+/// The circle names a launch may show while the circle manager is still
+/// opening ([`circle_names_preview`]).
+///
+/// Names only: nothing here identifies a circle to any other call, so nothing
+/// can be published to, or read for, a row built from it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct CircleNamesPreviewFfi {
+    /// `false` when the store could not be read; `names` is then empty and
+    /// says nothing about how many circles there are.
+    pub known: bool,
+    /// One display name per circle the circle list will show, in its order.
+    pub names: Vec<String>,
+    /// The index in `names` of the stored circle selection, when it names a
+    /// listed circle.
+    pub selected: Option<u32>,
+}
+
+/// Whether it answered, and nothing else: a name identifies a circle, and how
+/// many there are tells users apart (Security Rule 15).
+impl std::fmt::Debug for CircleNamesPreviewFfi {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CircleNamesPreviewFfi")
+            .field("known", &self.known)
+            .finish_non_exhaustive()
+    }
+}
+
+impl From<haven_core::circle::CircleNamesPreview> for CircleNamesPreviewFfi {
+    fn from(preview: haven_core::circle::CircleNamesPreview) -> Self {
+        match preview {
+            haven_core::circle::CircleNamesPreview::Unknown => Self {
+                known: false,
+                names: Vec::new(),
+                selected: None,
+            },
+            haven_core::circle::CircleNamesPreview::Known { names, selected } => Self {
+                known: true,
+                names,
+                selected: selected.and_then(|index| u32::try_from(index).ok()),
+            },
+        }
+    }
+}
+
+/// Reads the display names of `data_dir`'s circles from the encrypted circle
+/// store, once, without opening it for writing and without the MLS session
+/// (`haven_core::circle::circle_names_preview`).
+///
+/// It creates no file and no key, takes no part in the Rule-14 session
+/// handover, and can be called while another isolate holds the session.
+/// `known: false` covers every reason it cannot answer — the storage reset has
+/// not run in this process ([`reset_pre_v2_storage`]), no store or no key yet,
+/// a store another build wrote, a store busy past a short wait — and is never
+/// to be shown as "no circles". Infallible by type: there is no error string
+/// to inspect (Security Rule 8).
+pub async fn circle_names_preview(data_dir: String) -> CircleNamesPreviewFfi {
+    tokio::task::spawn_blocking(move || {
+        haven_core::circle::circle_names_preview(
+            std::path::Path::new(&data_dir),
+            read_existing_circle_db_key,
+        )
+    })
+    .await
+    .unwrap_or(haven_core::circle::CircleNamesPreview::Unknown)
+    .into()
+}
+
 /// Force-stops and clears the process-global live-sync session so its
 /// `Arc<CoreCircleManager>` clones drop, letting another isolate acquire the
 /// Rule-14 [`LiveSessionGuard`] on the same `session.sqlite`.
@@ -15208,6 +15508,278 @@ mod maintenance_real_ffi_tests {
             !super::is_session_live(dir.as_str()).expect("query after drop"),
             "a closed session must not leave the database looking permanently \
              busy — recovery would be unreachable for the life of the process"
+        );
+    }
+
+    /// The FFI release wait over the real production path: it must watch the
+    /// database a manager on `data_dir` holds, or it would answer "released"
+    /// while the foreground service still has the session.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_release_wait_ends_when_the_manager_on_that_data_dir_drops() {
+        let _keyring_guard = super::SHARED_KEYRING_TEST_LOCK.lock().await;
+        install_test_seams();
+        let keys = Keys::generate();
+        let dir = DataDir::new("session_release_wait");
+        let wait =
+            |timeout_ms| super::wait_for_session_release(dir.as_str().to_owned(), timeout_ms);
+
+        assert!(
+            wait(0).await.expect("nothing open"),
+            "nothing holds the session yet"
+        );
+
+        let held = CircleManagerFfi::new(dir.as_str(), secret_bytes(&keys)).expect("open");
+        assert!(
+            !wait(0).await.expect("held"),
+            "a held session is not released, however short the bound"
+        );
+
+        // Bounded far beyond the test: only the drop can end this wait in
+        // time, and a wait on the wrong database would have returned `true`
+        // above.
+        let waiter = tokio::spawn(wait(600_000));
+        drop(held);
+        assert!(waiter.await.expect("join").expect("released"));
+    }
+
+    /// A data directory with no canonical registry key is an error in fixed
+    /// text, never "released" and never the path.
+    #[tokio::test]
+    async fn the_release_wait_fails_closed_without_naming_the_directory() {
+        let dir = DataDir::new("session_release_wait_missing");
+        let missing = format!("{}/does-not-exist", dir.as_str());
+
+        let err = super::wait_for_session_release(missing, 0)
+            .await
+            .expect_err("no canonical key: never `true`");
+        assert_eq!(err, "could not resolve the session database");
+    }
+
+    /// The stored circle selection across the bridge: three states told
+    /// apart by an enum, an unknown id answered by a typed outcome with
+    /// nothing stored, and the selection ended by its circle's leave.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_stored_circle_selection_is_typed_and_ends_with_its_circle() {
+        use super::{CircleSelectionOutcomeFfi as Outcome, CircleSelectionStateFfi as State};
+
+        let _keyring_guard = super::SHARED_KEYRING_TEST_LOCK.lock().await;
+        install_test_seams();
+        let keys = Keys::generate();
+        let dir = DataDir::new("circle_selection");
+        let manager = CircleManagerFfi::new(dir.as_str(), secret_bytes(&keys)).expect("open");
+        let circle = manager
+            .inner
+            .create_circle(
+                &keys,
+                vec![],
+                &haven_core::circle::CircleConfig::new("Selected")
+                    .with_relays(vec!["wss://group.example.com".to_string()]),
+            )
+            .await
+            .expect("a circle of one")
+            .circle
+            .mls_group_id
+            .as_slice()
+            .to_vec();
+        let read = || async { manager.circle_selection().await.expect("read") };
+
+        let never = read().await;
+        assert_eq!(
+            (never.state, never.mls_group_id),
+            (State::NeverChosen, None)
+        );
+
+        let unknown = manager.set_circle_selection(Some(vec![9; 32])).await;
+        assert_eq!(unknown, Ok(Outcome::UnknownCircle));
+        assert_eq!(read().await.state, State::NeverChosen, "nothing was stored");
+
+        let stored = manager.set_circle_selection(Some(circle.clone())).await;
+        assert_eq!(stored, Ok(Outcome::Stored));
+        let selected = read().await;
+        assert_eq!(
+            (selected.state, selected.mls_group_id),
+            (State::Circle, Some(circle.clone()))
+        );
+
+        assert_eq!(
+            manager.set_circle_selection(None).await,
+            Ok(Outcome::Stored)
+        );
+        let none = read().await;
+        assert_eq!((none.state, none.mls_group_id), (State::NoCircle, None));
+
+        assert_eq!(
+            manager.set_circle_selection(Some(circle.clone())).await,
+            Ok(Outcome::Stored)
+        );
+        manager
+            .complete_leave(circle)
+            .await
+            .expect("the leave ends");
+        let after = read().await;
+        assert_eq!(
+            (after.state, after.mls_group_id),
+            (State::NeverChosen, None),
+            "a selection never names a circle that is gone"
+        );
+
+        // The logout wipe deletes the store, and the choice of no circle
+        // with it: the next identity has never chosen.
+        assert_eq!(
+            manager.set_circle_selection(None).await,
+            Ok(Outcome::Stored)
+        );
+        drop(manager);
+        super::wipe_all_mls_state(dir.as_str()).await.expect("wipe");
+        let next = CircleManagerFfi::new(dir.as_str(), secret_bytes(&Keys::generate()))
+            .expect("the next identity opens");
+        let fresh = next.circle_selection().await.expect("read");
+        assert_eq!(
+            (fresh.state, fresh.mls_group_id),
+            (State::NeverChosen, None)
+        );
+    }
+
+    /// The open's timings cross the bridge as stages and buckets only: every
+    /// stage once, the whole first, and a type with room for nothing else.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_session_open_timings_cross_as_stages_and_buckets_only() {
+        use super::{
+            OpenDurationBucketFfi as Bucket, SessionOpenPhaseFfi as Phase, SessionOpenTimingFfi,
+        };
+
+        let _keyring_guard = super::SHARED_KEYRING_TEST_LOCK.lock().await;
+        install_test_seams();
+        let dir = DataDir::new("open_timings");
+        let manager =
+            CircleManagerFfi::new(dir.as_str(), secret_bytes(&Keys::generate())).expect("open");
+
+        let timings = manager.session_open_timings();
+        assert_eq!(
+            timings
+                .iter()
+                .map(|timing| timing.phase)
+                .collect::<Vec<_>>(),
+            [
+                Phase::Total,
+                Phase::StorageOpen,
+                Phase::EngineBuild,
+                Phase::GroupHydration
+            ]
+        );
+        assert_eq!(timings, manager.session_open_timings(), "captured once");
+
+        // Naming every field, so a third one stops this compiling; and a byte
+        // apiece, so neither can come to carry a duration or a count.
+        let SessionOpenTimingFfi { phase, bucket } = timings[0];
+        let (_, _): (Phase, Bucket) = (phase, bucket);
+        assert_eq!(size_of::<Phase>(), 1);
+        assert_eq!(size_of::<Bucket>(), 1);
+        assert_eq!(size_of::<SessionOpenTimingFfi>(), 2);
+    }
+
+    /// Each core stage and bucket crosses as the one of the same name.
+    #[test]
+    fn every_stage_and_bucket_crosses_as_its_namesake() {
+        use super::{
+            OpenDurationBucketFfi as Bucket, SessionOpenPhaseFfi as Phase, SessionOpenTimingFfi,
+        };
+        use haven_core::nostr::mls::{OpenDurationBucket as B, SessionOpenPhase as P};
+
+        for (phase, crossed) in [
+            (P::Total, Phase::Total),
+            (P::StorageOpen, Phase::StorageOpen),
+            (P::EngineBuild, Phase::EngineBuild),
+            (P::GroupHydration, Phase::GroupHydration),
+        ] {
+            assert_eq!(
+                SessionOpenTimingFfi::from((phase, B::Under10Ms)).phase,
+                crossed
+            );
+        }
+        for (bucket, crossed) in [
+            (B::Under10Ms, Bucket::Under10Ms),
+            (B::Under30Ms, Bucket::Under30Ms),
+            (B::Under100Ms, Bucket::Under100Ms),
+            (B::Under300Ms, Bucket::Under300Ms),
+            (B::Under1S, Bucket::Under1S),
+            (B::Under3S, Bucket::Under3S),
+            (B::AtLeast3S, Bucket::AtLeast3S),
+        ] {
+            assert_eq!(
+                SessionOpenTimingFfi::from((P::Total, bucket)).bucket,
+                crossed
+            );
+        }
+    }
+
+    /// The names preview across the bridge, over the store the real manager
+    /// writes under the keyring's key: it answers while the manager holds the
+    /// session, and where there is no store or no key it is unknown and
+    /// leaves the directory and the keyring as it found them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_circle_names_preview_reads_the_managers_store_and_creates_nothing() {
+        let _keyring_guard = super::SHARED_KEYRING_TEST_LOCK.lock().await;
+        install_test_seams();
+        let keys = Keys::generate();
+        let dir = DataDir::new("names_preview");
+        let preview = || super::circle_names_preview(dir.as_str());
+        let unknown = super::CircleNamesPreviewFfi {
+            known: false,
+            names: Vec::new(),
+            selected: None,
+        };
+        let files = || {
+            std::fs::read_dir(&dir.0)
+                .expect("the directory lists")
+                .count()
+        };
+
+        let _ = super::reset_pre_v2_storage(dir.as_str());
+        super::remove_circles_db_key().expect("no key yet");
+        assert_eq!(preview().await, unknown);
+        assert_eq!(files(), 0, "no store was created");
+        assert!(
+            super::read_existing_circle_db_key().is_none(),
+            "no key was minted"
+        );
+
+        let manager = CircleManagerFfi::new(dir.as_str(), secret_bytes(&keys)).expect("open");
+        let circle = manager
+            .inner
+            .create_circle(
+                &keys,
+                vec![],
+                &haven_core::circle::CircleConfig::new("Previewed")
+                    .with_relays(vec!["wss://group.example.com".to_string()]),
+            )
+            .await
+            .expect("a circle of one")
+            .circle
+            .mls_group_id
+            .as_slice()
+            .to_vec();
+        let listed = preview().await;
+        assert!(listed.known);
+        assert_eq!(listed.names, ["Previewed"]);
+        assert_eq!(listed.selected, None);
+
+        manager
+            .set_circle_selection(Some(circle))
+            .await
+            .expect("the selection is stored");
+        assert_eq!(preview().await.selected, Some(0));
+        drop(manager);
+
+        // A store whose key is gone, as a logout wipe that removed the key
+        // and not the file leaves it.
+        super::remove_circles_db_key().expect("the key is removed");
+        let left = files();
+        assert_eq!(preview().await, unknown);
+        assert_eq!(files(), left);
+        assert!(
+            super::read_existing_circle_db_key().is_none(),
+            "a preview must never mint the key a later open would then trust"
         );
     }
 
@@ -25647,6 +26219,35 @@ mod log_anonymity_tests {
             clock_rejected: Some(super::DeviceClockComplaintFfi::Unspecified),
             already_so: Some(true),
         }
+    }
+
+    #[test]
+    fn the_stored_circle_selection_debug_redacts_the_group_id() {
+        let selection = super::CircleSelectionFfi {
+            state: super::CircleSelectionStateFfi::Circle,
+            mls_group_id: Some(hex::decode(HEX_ID).expect("hex")),
+        };
+        assert_debug_redacted!(selection, "CircleSelectionFfi", NEEDLES);
+        // The id is bytes, which a derived `Debug` prints in decimal: no hex
+        // needle would see them.
+        assert_eq!(
+            format!("{selection:?}"),
+            "CircleSelectionFfi { state: Circle, .. }"
+        );
+    }
+
+    #[test]
+    fn the_circle_names_preview_debug_redacts_the_names_and_their_number() {
+        let preview = super::CircleNamesPreviewFfi {
+            known: true,
+            names: vec![NAME.to_string(), TEXT.to_string()],
+            selected: Some(1),
+        };
+        assert_debug_redacted!(preview, "CircleNamesPreviewFfi", NEEDLES);
+        assert_eq!(
+            format!("{preview:?}"),
+            "CircleNamesPreviewFfi { known: true, .. }"
+        );
     }
 
     #[test]

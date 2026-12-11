@@ -1443,6 +1443,9 @@ class AppLocalizationsDe extends AppLocalizations {
   String get circleSelectorLoadError => 'Kreise konnten nicht geladen werden';
 
   @override
+  String get circleSelectorStillLoading => 'Wird noch geladen …';
+
+  @override
   String get circleSelectorExpandedAnnouncement => 'Kreisliste ausgeklappt';
 
   @override
@@ -2062,28 +2065,11 @@ class AppLocalizationsDe extends AppLocalizations {
   String get avatarFullscreenLoadError => 'Foto konnte nicht geladen werden';
 
   @override
-  String get mapInitializing => 'Wird initialisiert …';
-
-  @override
-  String get mapInitFailedTitle => 'Initialisierung fehlgeschlagen';
-
-  @override
-  String get mapInitFailedMessage =>
-      'Standortdienste konnten nicht initialisiert werden.';
-
-  @override
-  String get mapInitFailedRetry =>
-      'Initialisierung fehlgeschlagen. Bitte versuche es erneut.';
-
-  @override
   String get mapLocationOffMessage =>
       'Schalte den Standort ein, um dich und deine Kreise auf der Karte zu sehen.';
 
   @override
   String get mapGettingLocation => 'Standort wird ermittelt …';
-
-  @override
-  String get mapLoadingMap => 'Karte wird geladen …';
 
   @override
   String get mapLocationOffTitle => 'Standort ist aus';
@@ -2475,6 +2461,24 @@ class AppLocalizationsDe extends AppLocalizations {
 
   @override
   String get userLocationMarkerSemantics => 'Markierung deines Standorts';
+
+  @override
+  String userLocationMarkerApproximateSemantics(int count) {
+    final intl.NumberFormat countNumberFormat =
+        intl.NumberFormat.decimalPattern(localeName);
+    final String countString = countNumberFormat.format(count);
+
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other:
+          'Dein ungefährer Standort, zuletzt ermittelt vor $countString Minuten',
+      one: 'Dein ungefährer Standort, zuletzt ermittelt vor 1 Minute',
+      zero:
+          'Dein ungefährer Standort, zuletzt ermittelt vor weniger als einer Minute',
+    );
+    return '$_temp0';
+  }
 
   @override
   String memberMarkerMinutesShort(int count) {

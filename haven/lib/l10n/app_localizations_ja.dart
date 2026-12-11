@@ -1374,6 +1374,9 @@ class AppLocalizationsJa extends AppLocalizations {
   String get circleSelectorLoadError => 'サークルを読み込めませんでした';
 
   @override
+  String get circleSelectorStillLoading => 'まだ読み込み中…';
+
+  @override
   String get circleSelectorExpandedAnnouncement => 'サークルの一覧を開きました';
 
   @override
@@ -1957,25 +1960,10 @@ class AppLocalizationsJa extends AppLocalizations {
   String get avatarFullscreenLoadError => '写真を読み込めませんでした';
 
   @override
-  String get mapInitializing => '初期化しています...';
-
-  @override
-  String get mapInitFailedTitle => '初期化に失敗しました';
-
-  @override
-  String get mapInitFailedMessage => '位置情報サービスを初期化できませんでした。';
-
-  @override
-  String get mapInitFailedRetry => '初期化に失敗しました。もう一度お試しください。';
-
-  @override
   String get mapLocationOffMessage => '位置情報をオンにすると、地図上で自分とサークルのメンバーを確認できます。';
 
   @override
   String get mapGettingLocation => '位置情報を取得しています...';
-
-  @override
-  String get mapLoadingMap => '地図を読み込んでいます...';
 
   @override
   String get mapLocationOffTitle => '位置情報がオフです';
@@ -2348,6 +2336,21 @@ class AppLocalizationsJa extends AppLocalizations {
 
   @override
   String get userLocationMarkerSemantics => 'あなたの位置マーカー';
+
+  @override
+  String userLocationMarkerApproximateSemantics(int count) {
+    final intl.NumberFormat countNumberFormat =
+        intl.NumberFormat.decimalPattern(localeName);
+    final String countString = countNumberFormat.format(count);
+
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: 'あなたのおおよその位置、$countString分前の情報',
+      zero: 'あなたのおおよその位置、1分以内の情報',
+    );
+    return '$_temp0';
+  }
 
   @override
   String memberMarkerMinutesShort(int count) {
