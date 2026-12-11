@@ -50,7 +50,9 @@
 #                            store (default 30).
 #
 # Writes /tmp/resume-logs/ (per-leg logcat and the drive log, uploaded), every
-# file of it through the log-privacy gate first.
+# file of it through the log-privacy gate first; and, not uploaded,
+# /tmp/resume-location-state/ (the platform's location state as each publishing
+# leg ended), which a failure prints through the same gate.
 
 set -Eeuo pipefail
 
@@ -95,21 +97,33 @@ readonly MARK_PUBLISHED_RE='\[BackgroundTask\] Published to (1|2-4|5\+)/'
 readonly MARK_REFUSED='[BackgroundTask] system start refused'
 # What says where a leg stopped: the service's own lines, the location plugin's,
 # and what the platform answered them. A raw tail is other processes' lines.
-readonly LEG_CONTEXT_RE=' flutter : |FlutterGeolocator|opStatusCode|oblivioustech.*(died|Killing|[Ff]oreground)|gms\.persistent.*(died|Killing)'
+readonly LEG_CONTEXT_RE=' flutter : |FlutterGeolocator|opStatusCode|oblivioustech.*(died|Killing|[Ff]oreground)|gms\.persistent.*(died|Killing)|Start proc [0-9]+:com\.google\.android\.gms\.persistent'
 readonly LEG_CONTEXT_MAX=200
+# What the platform holds about location when a publishing leg ends, read by
+# save_location_state: the app's location app-ops, and the location service's
+# lines for its providers (who serves each, what is asked of it, each
+# registration, its event log). Never a verdict. Kept OUTSIDE LOG_DIR, so it is
+# not uploaded and reaches the job log only through echo_log_tail, on a failure.
+readonly STATE_DIR="/tmp/resume-location-state"
+readonly STATE_READ_SECS=10
+readonly STATE_KEEP_RE="provider|Provider|listeners:|service[:=]|enabled=|allowed=|identity=|connected|[Tt]hrottl|LOCATION|${PKG}|com\.google\.android\.gms"
+# A line that carries a position is dropped at the read.
+readonly STATE_DROP_RE='Location\[|[0-9]\.[0-9]{4,}'
+readonly STATE_MAX=400
 # ResumeNotice.kt: its fixed id and channel, as `dumpsys notification` keys it.
 readonly NOTICE_KEY="|${PKG}|4832|"
 readonly NOTICE_CHANNEL="channel=haven_resume_v1"
 readonly FGS_CLASS="com.pravera.flutter_foreground_task.service.ForegroundService"
 readonly BG_PERM="android.permission.ACCESS_BACKGROUND_LOCATION"
 
-# echo_log_tail <captured-log> [<lines>] — the ONLY way a captured log reaches
-# the world-readable job log: the gate over that one file first, and only when
-# it passes the leg's context lines (LEG_CONTEXT_RE, the last LEG_CONTEXT_MAX)
-# and then the tail (none for <lines> 0).
+# echo_log_tail <captured-log> [<lines> [<sink class>]] — the ONLY way a
+# captured log reaches the world-readable job log: the gate over that one file
+# first, and only when it passes the leg's context lines (LEG_CONTEXT_RE, the
+# last LEG_CONTEXT_MAX) and then the tail (none for <lines> 0). A file that is
+# not a logcat capture is gated as `diag`, the class no rule is scoped out of.
 echo_log_tail() {
-  local log="$1" lines="${2:-60}" rc=0
-  logscan_gate host "${NEEDLE_DIR}" -- --sink "logcat=${log}" --report "${LOGSCAN_REPORT}" || rc=$?
+  local log="$1" lines="${2:-60}" class="${3:-logcat}" rc=0
+  logscan_gate host "${NEEDLE_DIR}" -- --sink "${class}=${log}" --report "${LOGSCAN_REPORT}" || rc=$?
   if (( rc != 0 )); then
     echo "(tail of ${log##*/} withheld: log-privacy gate rc ${rc})" >&2
     return 0
@@ -119,6 +133,27 @@ echo_log_tail() {
   (( lines > 0 )) || return 0
   echo "--- ${log##*/}: the last ${lines} lines ---" >&2
   tail -n "${lines}" "${log}" >&2 || true
+}
+
+# location_state_lines — stdin save_location_state's reads, stdout what is kept.
+location_state_lines() {
+  tr -d '\r' | grep -aE -- "${STATE_KEEP_RE}" | grep -avE -- "${STATE_DROP_RE}" || true
+}
+
+# save_location_state <leg> — one bounded read; one that fails leaves a short
+# or empty file. The app-ops first: the location service's event log is the tail.
+save_location_state() {
+  local out="${STATE_DIR}/location-state.${1,,}.log"
+  mkdir -p "${STATE_DIR}"
+  { timeout "${STATE_READ_SECS}" adb -s "${DEVICE}" shell "cmd appops get ${PKG}; dumpsys location" 2>/dev/null || true
+  } | location_state_lines > "${out}" || true
+}
+
+# echo_leg_state <leg> — a publishing leg's capture, context lines only, and
+# the platform state it ended in.
+echo_leg_state() {
+  echo_log_tail "${LOG_DIR}/logcat.${1,,}.log" 0
+  echo_log_tail "${STATE_DIR}/location-state.${1,,}.log" "${STATE_MAX}" diag
 }
 
 # published_in <log> — whether <log> holds a cycle that published at least once.
@@ -189,7 +224,20 @@ run_self_test() {
 1|[BackgroundTask] Published to 5+/5+ due circle(s)
 FIXTURES
 
+  local state_got
+  state_got="$(printf '%s\r\n' '  fused provider:' '    last location=Location[fused 1.5,2.5 hAcc=5.0]' \
+    '    enabled=true' '    provider accuracy (m): 5.000001' '  Antenna Infos: []' | location_state_lines)"
+  if [[ "${state_got}" != $'  fused provider:\n    enabled=true' ]]; then
+    echo "SELF-TEST FAIL (location state): a provider's lines must be kept without their line ends, and a line that carries a position or is about nothing kept must be dropped" >&2
+    fail=1
+  fi
+
   real_run="$(grep -v '^[[:space:]]*#' "${BASH_SOURCE[0]}" | sed '/^run_self_test() {/,/^}/d')"
+  if ! grep -qF 'echo_log_tail "${STATE_DIR}/' <<<"${real_run}" \
+     || grep -F 'echo_log_tail "${STATE_DIR}/' <<<"${real_run}" | grep -qvE ' diag$'; then
+    echo "SELF-TEST FAIL (wiring): the platform's location state must be echoed, and only as a \`diag\` sink, the class no rule is scoped out of" >&2
+    fail=1
+  fi
   if ! grep -qE '^source .*/logscan-gate\.sh"$' <<<"${real_run}"; then
     echo "SELF-TEST FAIL (wiring): logscan-gate.sh is no longer sourced" >&2
     fail=1
@@ -260,7 +308,7 @@ FIXTURES
     echo "run-android-resume.sh: self-test FAILED" >&2
     return 1
   fi
-  echo "run-android-resume.sh: self-test passed (a cycle that published nothing is no publish; echo_log_tail withholds a tail the gate refuses; the gate library is sourced, the EXIT trap gates LOG_DIR, every echo of a captured log goes through the gate first, the manifest is sealed before the trap, no adb wait-for-device, the restart boots the AVD with the workflow's own options, and B2's revoke is waited onto the permission store and read back after the boot)."
+  echo "run-android-resume.sh: self-test passed (a cycle that published nothing is no publish; echo_log_tail withholds a tail the gate refuses; the location state keeps no line that carries a position and is gated as diag; the gate library is sourced, the EXIT trap gates LOG_DIR, every echo of a captured log goes through the gate first, the manifest is sealed before the trap, no adb wait-for-device, the restart boots the AVD with the workflow's own options, and B2's revoke is waited onto the permission store and read back after the boot)."
 }
 
 if [[ "${1:-}" == "--self-test" ]]; then
@@ -479,11 +527,18 @@ expect_resumed() {
     echo_log_tail "${log}"
     fail "${leg}: no system start of the service within ${RESUME_TIMEOUT}s."
   fi
-  if ! wait_for_publish "${log}" "${RESUME_TIMEOUT}"; then
-    # U2's capture first, the leg that publishes before any restart, to read
-    # this one against.
-    [[ "${leg}" == U2 ]] || echo_log_tail "${LOG_DIR}/logcat.u2.log" 0
+  local published=1
+  wait_for_publish "${log}" "${RESUME_TIMEOUT}" || published=0
+  save_location_state "${leg}"
+  if (( ! published )); then
+    # Every publishing leg before this one first, to read this one against.
+    case "${leg}" in
+      B1) echo_leg_state U2 ;;
+      U3) echo_leg_state U2; echo_leg_state B1 ;;
+      K) echo_leg_state U2; echo_leg_state B1; echo_leg_state U3 ;;
+    esac
     echo_log_tail "${log}"
+    echo_log_tail "${STATE_DIR}/location-state.${leg,,}.log" "${STATE_MAX}" diag
     fail "${leg}: the resumed service did not publish within ${RESUME_TIMEOUT}s."
   fi
   stop_geo
