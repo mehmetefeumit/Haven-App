@@ -4,7 +4,7 @@
 # an app update, a reboot and a process kill — and that, when the resume rule
 # refuses (no "Allow all the time" on Android 11+), Haven posts the one resume
 # notice instead of a silently broken service — and that the resume watchdog
-# restarts it after Task Manager's Stop. The legs (U1 U2 B1 B2 U3 K W W2) and
+# honours Task Manager's Stop, through a reboot. The legs (U1 U2 B1 B2 U3 K W W2) and
 # what each asserts are in tooling/e2e/ci/run-android-resume.sh's header.
 #
 # # Why a SEPARATE workflow
@@ -191,10 +191,12 @@ jobs:
       # BOUNDS, innermost first: the drive's own timeout and every poll's
       # (run-android-resume.sh's constants); the DEADLINE below, which
       # check_e2e_lane_budget.sh holds to the sum of every wait the runner can
-      # reach — 7909 s with its 180 s allowance (`--explain`), so 132m (7920 s);
-      # it was 97m until W and W2 (the stops, three force-run windows of
-      # the watchdog's job, the guest-clock moves that make each run due and
-      # their restore, the wait for W2's first run to end, and adbd as root again: 2135 s);
+      # reach — 7327 s with its 180 s allowance (`--explain`), within 132m
+      # (7920 s), sized at 7909 s when W2 ran the watchdog twice more without
+      # the exemption; it was 97m until W and W2 (now W's stop, one force-run
+      # window of the watchdog's job, the guest-clock move that makes its run
+      # due and its restore, adbd as root again, and W2's reboot and the window
+      # in which that boot must start nothing: 1553 s; first 2135 s);
       # it was 89m until B2 began waiting for its revoke to reach the
       # permission store (adbd's restart as root, the store's write, the
       # post-boot grant read and the refused-before-reboot branch: 325 s), and

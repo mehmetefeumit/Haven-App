@@ -3559,8 +3559,8 @@ the OS runs at most every ~15 minutes (subject to Doze/battery); **iOS** —
 Significant-Location-Change or region-exit relaunch (200 m, or 500 m without the
 current background consent; movement-triggered), a visit relaunch (arrival at or
 departure from a place; monitored only under the current background consent),
-plus a `BGAppRefreshTask` floor and a `BGProcessingTask` that iOS runs only
-while the device is idle (both OS-discretionary timing). No push/FCM/APNs is used —
+plus a `BGAppRefreshTask` floor and a `BGProcessingTask`, requested only under
+the current background consent, that iOS runs only while the device is idle (both OS-discretionary timing). No push/FCM/APNs is used —
 that is an intentional privacy choice (a push gateway learning every peer's
 wake timing is strictly more metadata than a relay; the M7 architecture rejects
 it, enforced by a CI guard).
@@ -3596,7 +3596,8 @@ Each wake **receives first, makes no commit, and is consent-gated**:
   different from what was written.
 - Background wakes run only while the user's durable background-sharing consent
   is set: the intent is re-checked at every wake (the Android worker's gate
-  chain / the iOS `isEnabled()` predicate) and again inside
+  chain / the iOS `isEnabled()` predicate, and for the processing task
+  `resumeConsented()`) and again inside
   `CatchupService.runCatchup(isBackgroundWake: true)` before any relay contact;
   a wake with consent off (or no identity) makes zero relay connections. The
   compile-time `backgroundCatchupEnabled` flag is additionally re-checked first
@@ -3730,20 +3731,36 @@ disabled. A `START_STICKY` restart after a kill is proven on a device only with
 refuse it, and on 14+ without the background grant the plugin's start fails
 before any Dart runs, posting no notice. `ResumeWatchdog`, WorkManager periodic
 work at its 15-minute minimum with no constraint, armed at every start of the
-sharing task, runs the same `decideResume` on the device for a service stopped
-with no callback (Task Manager's Stop, `REASON_USER_REQUESTED`): it reads
-what the receiver reads plus one boolean in Haven's own `haven_resume_state`
-preferences — whether this stop's notice was already posted, set only once one
-was, cleared at every task start — sends nothing and logs nothing (14l, 14p).
-From the background Android 12+ lets it start the service only with the
+sharing task, runs the same `decideResume` on the device for a service killed
+with no restart. Every task start records, in one commit to Haven's own
+`haven_resume_state` preferences, its pid and wall-clock instant and clears two
+latches: whether this kill's notice was already posted (set only once one was)
+and whether the user stopped Haven. **The user's stop is final** (owner-directed
+2026-12-11): the receiver and the watchdog read Android's newest exit record for
+that pid, and `REASON_USER_REQUESTED` at or after the recorded start — Task
+Manager's Stop or a force stop — is the user's stop. Android 11–13 record an
+app update's kill the same way (AOSP `PackageFreezer`; Android 14+ records
+`REASON_PACKAGE_UPDATED`), so there it counts only for a process started at or
+after the installed version's `PackageInfo.lastUpdateTime`. The first run that
+reads it latches it, since Android writes exit records to disk up to 30 minutes
+late (`AppExitInfoTracker`) and a reboot can lose an unwritten one; from then on
+no boot, update or watchdog run starts sharing or posts a notice, and the
+watchdog cancels itself, until a task start (the user opening Haven) clears the
+latch. No public API tells an OEM swipe-kill reported as `REASON_USER_REQUESTED`
+from a Stop, so it is honoured as one; on AOSP a swipe never kills a process
+that has a foreground service. Residuals: a reboot after a Stop and before any
+run read its record, or on Android 11–13 an update in that window, can resume
+sharing. The watchdog sends nothing and logs nothing (14l, 14p). From the
+background Android 12+ lets it start the service only with the
 battery-optimisation exemption; without it the run posts the notice, once per
-stop. It cancels itself once sharing is off or the status reads `API_STOP`, and
-the opt-out's and identity deletion's `Workmanager().cancelAll()` cancel it
-(leg W restarts the service after `cmd activity stop-app` with the exemption —
-the gate passed and the session up, its publish not asserted —
-leg W2 posts the notice once across two refused runs without it). After a
-force-stop nothing of Haven's runs until the user opens it: a force stop removes
-the watchdog's job with every other.
+kill. It cancels itself once sharing is off, the status reads `API_STOP` or the
+user stopped Haven, and the opt-out's and identity deletion's
+`Workmanager().cancelAll()` cancel it (leg W: after `cmd activity stop-app`,
+with the exemption, a forced run latches the stop and starts nothing — no
+service, no notice, no Haven activity; leg W2: a reboot after it starts nothing,
+keeps the latch and schedules no watchdog). After a force-stop nothing of
+Haven's runs until the user opens it: a force stop removes the watchdog's job
+with every other.
 
 Per-wake relay connections here are short-lived (one sweep, then shutdown) —
 this is the **no-foreground-service** background path (OS wakes that receive

@@ -7,6 +7,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.os.Process
 import android.provider.Settings
 import androidx.core.app.ActivityCompat
 import com.pravera.flutter_foreground_task.FlutterForegroundTaskLifecycleListener
@@ -124,8 +125,11 @@ class BackgroundLocation(private val activity: Activity) : MethodChannel.MethodC
      * system-start gate, `postResumeNotice` for a start it refuses and
      * `repaintSharing` for one it lets run. Registered from [HavenApplication]
      * because that engine is created without an activity (boot, sticky
-     * restart). Every task start, a refused one included, also clears the
-     * notice latch and arms [ResumeWatchdog].
+     * restart). Every task start, a refused one included, also records the
+     * start, which clears the notice and user-stop latches, and arms
+     * [ResumeWatchdog]. Clearing the user-stop latch at any start is safe:
+     * Haven makes a system start only while it is clear, and Android restarts
+     * no service the user stopped, so the start is the user opening Haven.
      */
     object ServiceEngine :
         FlutterForegroundTaskLifecycleListener,
@@ -162,7 +166,11 @@ class BackgroundLocation(private val activity: Activity) : MethodChannel.MethodC
         // after it, so a refused start's notice is recorded after the clear.
         override fun onTaskStart(starter: FlutterForegroundTaskStarter) {
             val ctx = context ?: return
-            ResumeState.setNoticePosted(ResumeState.open(ctx), false)
+            ResumeState.recordTaskStart(
+                ResumeState.open(ctx),
+                Process.myPid(),
+                System.currentTimeMillis(),
+            )
             ResumeWatchdog.arm(ctx)
         }
 

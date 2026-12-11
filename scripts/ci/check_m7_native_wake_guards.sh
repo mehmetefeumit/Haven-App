@@ -108,7 +108,8 @@
 # Android boot/update resume (owner-directed 2026-11-26, OD-R2/OD-R3):
 # BootResumeReceiver in place of the plugin's RebootReceiver, the resume rule's
 # preference keys, the notice's fixed text, and the system-start gate ahead of
-# every bit of work in the foreground-service task, and the resume watchdog. `liveSyncEnabled`
+# every bit of work in the foreground-service task, and the resume watchdog,
+# which honours the user's Stop (14p). `liveSyncEnabled`
 # defaults to `true` since M11 Phase B (the persistent live-sync engine is LIVE
 # in production) and is pinned by 14b — a `bool.fromEnvironment('HAVEN_LIVE_SYNC',
 # defaultValue: true)` const.
@@ -2022,8 +2023,12 @@ grep -A1 -F 'if (!isRunning) {' <<<"$stop_dart" | grep -qF 'await _markStopped()
 
 # 14p. The resume watchdog restarts sharing by the boot path's own rule, is
 #      armed at every start of the sharing task, and waits on no constraint (a
-#      constraint only delays the restart). A task start clears the notice
-#      latch before it arms, so each stop owes the user one notice again.
+#      constraint only delays the restart). A task start records itself (its
+#      pid and instant, clearing the notice and user-stop latches) before it
+#      arms, so each stop owes the user one notice again. The user's Stop is
+#      honoured (owner-directed 2026-12-11): decideResume's first arm answers
+#      NOTHING for it, the watchdog DISARMs on it, and BootResume hands both
+#      the value it read, never a constant.
 watch_kt="$(fn_slice 'override suspend fun doWork()' "$RESUME_WATCHDOG_KT")"
 grep -qF 'if (!BootResume.watch(applicationContext)) {' <<<"$watch_kt" &&
   grep -qF 'cancelUniqueWork(UNIQUE_NAME)' <<<"$watch_kt" ||
@@ -2033,10 +2038,32 @@ code_has 'ExistingPeriodicWorkPolicy.KEEP' "$RESUME_WATCHDOG_KT" ||
 code_has 'setConstraints' "$RESUME_WATCHDOG_KT" &&
   fail "14p: ResumeWatchdog sets a constraint — a restart owed now would wait on it"
 task_start="$(fn_slice 'override fun onTaskStart(' "$BG_LOCATION_KT")"
-clear_line="$(grep -nF 'ResumeState.setNoticePosted(ResumeState.open(ctx), false)' <<<"$task_start" | head -1 | cut -d: -f1)"
+record_line="$(grep -nF 'ResumeState.recordTaskStart(' <<<"$task_start" | head -1 | cut -d: -f1)"
 arm_line="$(grep -nF 'ResumeWatchdog.arm(ctx)' <<<"$task_start" | head -1 | cut -d: -f1)"
-[[ -n "$clear_line" && -n "$arm_line" && "$clear_line" -lt "$arm_line" ]] ||
-  fail "14p: BackgroundLocation.kt onTaskStart no longer clears the notice latch and then arms ResumeWatchdog"
+[[ -n "$record_line" && -n "$arm_line" && "$record_line" -lt "$arm_line" ]] &&
+  grep -qF 'Process.myPid()' <<<"$task_start" && grep -qF 'System.currentTimeMillis()' <<<"$task_start" ||
+  fail "14p: BackgroundLocation.kt onTaskStart no longer records the start (ResumeState.recordTaskStart with Process.myPid() and System.currentTimeMillis()) and then arms ResumeWatchdog"
+decide_kt="$(fn_slice 'fun decideResume(' "$RESUME_RULE_KT")"
+first_arm="$(grep -F -- '->' <<<"$decide_kt" | head -1)"
+grep -qE '^[[:space:]]*userStopped([[:space:]]*\|\|.*)?[[:space:]]*->[[:space:]]*ResumeDecision\.NOTHING[[:space:]]*$' <<<"$first_arm" ||
+  fail "14p: decideResume's first arm no longer answers NOTHING for userStopped — a resume could override the user's Stop: ${first_arm:-absent}"
+action_kt="$(fn_slice 'fun resumeAction(' "$RESUME_RULE_KT")"
+disarm_arm="$(grep -F -- '-> ResumeAction.DISARM' <<<"$action_kt" | head -1)"
+grep -qE '^[[:space:]]*watchdog && \(.*\buserStopped\b.*\)[[:space:]]*->' <<<"$disarm_arm" ||
+  fail "14p: resumeAction no longer DISARMs the watchdog on userStopped — it would keep running against the user's Stop: ${disarm_arm:-absent}"
+resume_kt="$(fn_slice 'private fun resume(context: Context, watchdog: Boolean)' "$BOOT_RESUME_KT")"
+grep -qF 'val userStopped = userStopped(context, state)' <<<"$resume_kt" &&
+  grep -qF 'userStopped = userStopped,' <<<"$resume_kt" &&
+  grep -qF 'resumeAction(decision, watchdog, sharingOn, serviceStopped, userStopped, noticePosted)' <<<"$resume_kt" ||
+  fail "14p: BootResume.resume no longer reads the user's stop and hands it to both decideResume and resumeAction"
+# Android 11-13 record an app update's kill as REASON_USER_REQUESTED, so below
+# 14 only the install instant tells it from the user's Stop; claiming the
+# update is recorded apart on every SDK would read each update there as a Stop.
+stopped_kt="$(fn_slice 'private fun userStopped(context: Context, state: SharedPreferences)' "$BOOT_RESUME_KT")"
+grep -qF 'val updateRecordedApart = Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE' <<<"$stopped_kt" &&
+  grep -qF 'installedAtMs = if (updateRecordedApart) null else installedAt(context),' <<<"$stopped_kt" &&
+  grep -qF 'updateRecordedApart = updateRecordedApart,' <<<"$stopped_kt" ||
+  fail "14p: BootResume.userStopped no longer takes an update as recorded apart only on Android 14+ and reads the install instant below it — an app update on Android 11-13 would read as the user's Stop"
 
 # ---------------------------------------------------------------------------
 if [[ "$FAILED" -ne 0 ]]; then

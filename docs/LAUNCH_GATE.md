@@ -650,6 +650,7 @@ fresh install. It proves what UIKit wires and only a run shows:
 | `testABackgroundStartIsKeptOnlyUnderTheCurrentConsentAndClearedAtOptOut` | the diagnostic record of background starts (`HavenBackgroundStarts`) is written only while the resume consent holds and is gone after the opt-out's `stopMonitoring()` |
 | `testABackgroundStartAgeIsWholeSecondsAndNeverNegative` | a recorded start reads as whole seconds, and a clock set back reads 0, never negative |
 | `testDevicePolicyReportsBackgroundAppRefreshAndLowPowerMode` | `devicePolicy` answers the Background App Refresh token and the Low Power Mode flag the Dart reader expects |
+| `testTheProcessingTaskIsRequestedOnlyUnderTheResumeConsent` | `HavenBGTaskHandler.requestedIdentifiers` asks for nothing with sharing off, the refresh task alone without the current background consent, and the processing task only with it |
 | `testBothBGTaskIdentifiersAndTheirBackgroundModesAreDeclared` | the refresh and processing identifiers are permitted in the built `Info.plist` and its background modes name `fetch` and `processing` |
 | `testTheSLCHandlerAnswersEveryRelaunchDelivery` | the SLC handler implements the significant-change, region-exit and visit delegate callbacks (a `CLVisit` cannot be built, so the visit path's shape is held by `check_ios_background_publish.sh`) |
 

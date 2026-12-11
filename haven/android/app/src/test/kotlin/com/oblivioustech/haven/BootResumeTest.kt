@@ -1,5 +1,6 @@
 package com.oblivioustech.haven
 
+import android.app.ApplicationExitInfo
 import android.content.SharedPreferences
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -18,6 +19,7 @@ class BootResumeTest {
         uiVisible: Boolean = false,
         serviceRunning: Boolean = false,
         serviceStopped: Boolean = false,
+        userStopped: Boolean = false,
         sharingOn: Boolean = true,
         disclosureCurrent: Boolean = true,
         locationGranted: Boolean = true,
@@ -27,6 +29,7 @@ class BootResumeTest {
         uiVisible = uiVisible,
         serviceRunning = serviceRunning,
         serviceStopped = serviceStopped,
+        userStopped = userStopped,
         sharingOn = sharingOn,
         disclosureCurrent = disclosureCurrent,
         locationGranted = locationGranted,
@@ -56,6 +59,29 @@ class BootResumeTest {
             ResumeDecision.NOTHING,
             decide(serviceStopped = true, backgroundGranted = false),
         )
+    }
+
+    @Test
+    fun aUserStopIsNeverUndoneWhateverElseHolds() {
+        // Every combination of the other eight inputs: none starts or notifies.
+        for (bits in 0 until (1 shl 8)) {
+            val bit = { i: Int -> bits and (1 shl i) != 0 }
+            assertEquals(
+                "inputs $bits",
+                ResumeDecision.NOTHING,
+                decide(
+                    uiVisible = bit(0),
+                    serviceRunning = bit(1),
+                    serviceStopped = bit(2),
+                    userStopped = true,
+                    sharingOn = bit(3),
+                    disclosureCurrent = bit(4),
+                    locationGranted = bit(5),
+                    backgroundRequired = bit(6),
+                    backgroundGranted = bit(7),
+                ),
+            )
+        }
     }
 
     @Test
@@ -165,8 +191,9 @@ class BootResumeTest {
         watchdog: Boolean = true,
         sharingOn: Boolean = true,
         serviceStopped: Boolean = false,
+        userStopped: Boolean = false,
         noticePosted: Boolean = false,
-    ) = resumeAction(decision, watchdog, sharingOn, serviceStopped, noticePosted)
+    ) = resumeAction(decision, watchdog, sharingOn, serviceStopped, userStopped, noticePosted)
 
     @Test
     fun theBootPathActsOnEveryDecisionItOwes() {
@@ -216,6 +243,44 @@ class BootResumeTest {
     }
 
     @Test
+    fun theWatchdogCancelsItselfWhenTheUserStoppedHaven() {
+        // Inputs that would otherwise start sharing, or post a notice.
+        assertEquals(
+            ResumeAction.DISARM,
+            action(decide(userStopped = true), userStopped = true),
+        )
+        assertEquals(
+            ResumeAction.DISARM,
+            action(decide(userStopped = true, backgroundGranted = false), userStopped = true),
+        )
+    }
+
+    @Test
+    fun aBootAfterTheUserStoppedHavenStartsNothingAndPostsNoNotice() {
+        for (noticePosted in listOf(false, true)) {
+            assertEquals(
+                ResumeAction.NOTHING,
+                action(
+                    decide(userStopped = true),
+                    watchdog = false,
+                    userStopped = true,
+                    noticePosted = noticePosted,
+                ),
+            )
+            // Without "Allow all the time" the boot would otherwise notify.
+            assertEquals(
+                ResumeAction.NOTHING,
+                action(
+                    decide(userStopped = true, backgroundGranted = false),
+                    watchdog = false,
+                    userStopped = true,
+                    noticePosted = noticePosted,
+                ),
+            )
+        }
+    }
+
+    @Test
     fun aVisibleUiOrARunningServiceIsNotNowNotNever() {
         assertEquals(ResumeAction.NOTHING, action(decide(uiVisible = true)))
         assertEquals(ResumeAction.NOTHING, action(decide(serviceRunning = true)))
@@ -232,12 +297,127 @@ class BootResumeTest {
     fun theNoticeLatchIsHavensOwnBooleanAndReadsFalseUntilSet() {
         val prefs = FakePrefs(emptyMap())
         assertFalse(ResumeState.noticePosted(prefs))
-        ResumeState.setNoticePosted(prefs, true)
+        ResumeState.setNoticePosted(prefs)
         assertTrue(ResumeState.noticePosted(prefs))
         assertEquals(mapOf("notice_posted" to true), prefs.all)
-        ResumeState.setNoticePosted(prefs, false)
-        assertFalse(ResumeState.noticePosted(prefs))
+        assertEquals(1, prefs.commits)
         assertFalse(ResumeState.noticePosted(FakePrefs(mapOf("notice_posted" to "true"))))
+    }
+
+    // --- The user's stop (Task Manager's Stop, a force stop). ---
+
+    private val userRequested = ApplicationExitInfo.REASON_USER_REQUESTED
+
+    /** Android 14+: an update's kill is recorded under a reason of its own. */
+    private fun stoppedOn14(reason: Int?, exitAtMs: Long?, startedAtMs: Long?) =
+        userStoppedSharing(reason, exitAtMs, startedAtMs, installedAtMs = null, updateRecordedApart = true)
+
+    @Test
+    fun aUserRequestedExitAtOrAfterTheStartIsTheUsersStop() {
+        assertTrue(stoppedOn14(userRequested, exitAtMs = 5_000L, startedAtMs = 1_000L))
+        assertTrue(stoppedOn14(userRequested, exitAtMs = 1_000L, startedAtMs = 1_000L))
+    }
+
+    @Test
+    fun aUserRequestedExitBeforeTheStartIsAnOlderRecordOfTheSamePid() {
+        assertFalse(stoppedOn14(userRequested, exitAtMs = 999L, startedAtMs = 1_000L))
+    }
+
+    @Test
+    fun anUnknownExitOrStartIsNoStop() {
+        assertFalse(stoppedOn14(userRequested, exitAtMs = 5_000L, startedAtMs = null))
+        assertFalse(stoppedOn14(userRequested, exitAtMs = null, startedAtMs = 1_000L))
+        assertFalse(stoppedOn14(null, exitAtMs = null, startedAtMs = 1_000L))
+        assertFalse(stoppedOn14(null, exitAtMs = 5_000L, startedAtMs = 1_000L))
+    }
+
+    @Test
+    fun everyOtherExitReasonIsNoStop() {
+        for (reason in listOf(
+            ApplicationExitInfo.REASON_LOW_MEMORY,
+            ApplicationExitInfo.REASON_SIGNALED,
+            ApplicationExitInfo.REASON_CRASH,
+            ApplicationExitInfo.REASON_CRASH_NATIVE,
+            ApplicationExitInfo.REASON_ANR,
+            ApplicationExitInfo.REASON_PACKAGE_UPDATED,
+            ApplicationExitInfo.REASON_PERMISSION_CHANGE,
+            ApplicationExitInfo.REASON_OTHER,
+            ApplicationExitInfo.REASON_USER_STOPPED,
+        )) {
+            assertFalse("reason $reason", stoppedOn14(reason, exitAtMs = 5_000L, startedAtMs = 1_000L))
+            assertFalse(
+                "reason $reason before 14",
+                userStoppedSharing(reason, 5_000L, 2_000L, installedAtMs = 1_000L, updateRecordedApart = false),
+            )
+        }
+    }
+
+    // Android 11-13 record an update's kill as REASON_USER_REQUESTED too.
+
+    @Test
+    fun beforeAndroid14AStopOfAProcessStartedSinceTheInstallIsTheUsersStop() {
+        assertTrue(userStoppedSharing(userRequested, 5_000L, 2_000L, installedAtMs = 1_000L, updateRecordedApart = false))
+        assertTrue(userStoppedSharing(userRequested, 5_000L, 1_000L, installedAtMs = 1_000L, updateRecordedApart = false))
+    }
+
+    @Test
+    fun beforeAndroid14TheExitOfAProcessOlderThanTheInstallIsTakenAsTheUpdates() {
+        // Started at 1 000, the update installed at 3 000 and killed it.
+        assertFalse(userStoppedSharing(userRequested, 2_900L, 1_000L, installedAtMs = 3_000L, updateRecordedApart = false))
+        assertFalse(userStoppedSharing(userRequested, 3_100L, 1_000L, installedAtMs = 3_000L, updateRecordedApart = false))
+        // Android 14+ records that kill apart, so the same record is a stop there.
+        assertTrue(userStoppedSharing(userRequested, 2_900L, 1_000L, installedAtMs = 3_000L, updateRecordedApart = true))
+    }
+
+    @Test
+    fun beforeAndroid14AnUnknownInstallInstantIsNoStop() {
+        assertFalse(userStoppedSharing(userRequested, 5_000L, 2_000L, installedAtMs = null, updateRecordedApart = false))
+    }
+
+    @Test
+    fun aTaskStartClearsBothLatchesAndRecordsItselfInOneCommit() {
+        val prefs = FakePrefs(
+            mapOf(
+                "notice_posted" to true,
+                "user_stopped" to true,
+                "sharing_pid" to 111,
+                "sharing_started_at" to 1L,
+            ),
+        )
+        ResumeState.recordTaskStart(prefs, pid = 4321, nowMs = 1_700_000_000_000L)
+        assertEquals(1, prefs.commits)
+        assertEquals(
+            mapOf(
+                "notice_posted" to false,
+                "user_stopped" to false,
+                "sharing_pid" to 4321,
+                "sharing_started_at" to 1_700_000_000_000L,
+            ),
+            prefs.all,
+        )
+        assertFalse(ResumeState.noticePosted(prefs))
+        assertFalse(ResumeState.userStopped(prefs))
+        assertEquals(4321, ResumeState.sharingPid(prefs))
+        assertEquals(1_700_000_000_000L, ResumeState.sharingStartedAt(prefs))
+    }
+
+    @Test
+    fun theUserStopLatchIsCommittedAndReadsFalseUntilSet() {
+        val prefs = FakePrefs(emptyMap())
+        assertFalse(ResumeState.userStopped(prefs))
+        ResumeState.setUserStopped(prefs)
+        assertTrue(ResumeState.userStopped(prefs))
+        assertEquals(mapOf("user_stopped" to true), prefs.all)
+        assertEquals(1, prefs.commits)
+    }
+
+    @Test
+    fun aStartRecordOfTheWrongTypeOrMissingReadsUnknown() {
+        assertNull(ResumeState.sharingPid(FakePrefs(emptyMap())))
+        assertNull(ResumeState.sharingStartedAt(FakePrefs(emptyMap())))
+        assertNull(ResumeState.sharingPid(FakePrefs(mapOf("sharing_pid" to 4321L))))
+        assertNull(ResumeState.sharingStartedAt(FakePrefs(mapOf("sharing_started_at" to 5))))
+        assertFalse(ResumeState.userStopped(FakePrefs(mapOf("user_stopped" to "true"))))
     }
 
     // --- The Diagnostic report's systemRestrictions tokens. ---
@@ -288,10 +468,13 @@ class BootResumeTest {
 
 /**
  * Typed reads throw on a type mismatch, as Android's implementation does; an
- * edit writes booleans, which is all the native side writes.
+ * edit writes booleans, ints and longs, which is all the native side writes,
+ * and [commits] counts the edits committed (an applied one is not counted).
  */
 private class FakePrefs(initial: Map<String, Any>) : SharedPreferences {
     private val values = initial.toMutableMap()
+    var commits = 0
+        private set
 
     override fun getAll(): Map<String, *> = values
 
@@ -323,30 +506,37 @@ private class FakePrefs(initial: Map<String, Any>) : SharedPreferences {
     ) = Unit
 
     private inner class Editor : SharedPreferences.Editor {
-        private val pending = mutableMapOf<String, Boolean>()
+        private val pending = mutableMapOf<String, Any>()
 
         override fun putBoolean(key: String, value: Boolean): SharedPreferences.Editor {
             pending[key] = value
             return this
         }
 
+        override fun putInt(key: String, value: Int): SharedPreferences.Editor {
+            pending[key] = value
+            return this
+        }
+
+        override fun putLong(key: String, value: Long): SharedPreferences.Editor {
+            pending[key] = value
+            return this
+        }
+
         override fun commit(): Boolean {
             values.putAll(pending)
+            commits += 1
             return true
         }
 
         override fun apply() {
-            commit()
+            values.putAll(pending)
         }
 
         override fun putString(key: String, value: String?) = throw UnsupportedOperationException()
 
         override fun putStringSet(key: String, value: Set<String>?) =
             throw UnsupportedOperationException()
-
-        override fun putInt(key: String, value: Int) = throw UnsupportedOperationException()
-
-        override fun putLong(key: String, value: Long) = throw UnsupportedOperationException()
 
         override fun putFloat(key: String, value: Float) = throw UnsupportedOperationException()
 

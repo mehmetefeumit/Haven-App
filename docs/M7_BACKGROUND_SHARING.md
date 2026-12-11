@@ -608,12 +608,10 @@ kill; does NOT enter stopped state; jobs survive).
   update and after a reboot with it, the notice again with it revoked — after the reboot, or before
   it when the revoke's kill had its sticky restart refused, and then the boot starts nothing — and a
   sticky restart after a SIGKILL with the battery-optimisation exemption; then Task Manager's Stop,
-  after which a force-run of the resume watchdog's job restarts the service with the exemption — a
-  SYSTEM start that passes the gate and brings its session up, with no notice and no Haven activity —
-  and without it posts the notice once across two refused runs; WorkManager never runs a periodic
-  worker before it is due, so each forced run is made due by moving the guest clock forward — W2's
-  second only once JobScheduler no longer runs the first, whose reset of its next run time comes
-  before that — and the clock is put back when W2 ends; W asserts no publish, the clock being ahead of the relay's). **Correction (2026-08-01):** this line
+  after which a force-run of the resume watchdog's job, with the exemption, latches the user's stop
+  and starts nothing — no service, no notice, no Haven activity — (WorkManager never runs a periodic
+  worker before it is due, so the run is made due by moving the guest clock forward, put back after
+  W), and a reboot after it (W2) starts nothing, keeps the latch and schedules no watchdog). **Correction (2026-08-01):** this line
   previously said `pm grant` "cannot grant [ACCESS_BACKGROUND_LOCATION] on API 30+". That is false.
   The permission is `hardRestricted` in AOSP, but `adb install` sets
   `INSTALL_ALL_WHITELIST_RESTRICTED_PERMISSIONS` by default (only `--restrict-permissions` clears
@@ -1117,7 +1115,9 @@ row per tier and says which, and item 2r works under either.
    ```
    **Expected:** clean expiration (`setTaskCompleted`), no crash, no watchdog kill.
    **Processing task (added 2026-12-11).** Repeat both commands with `app.haven.resume` (the
-   `BGProcessingTaskRequest` the same `scheduleNextCatchup()` submits, needing a network).
+   `BGProcessingTaskRequest` `scheduleNextCatchup()` submits only while `resumeConsented()` holds,
+   needing a network; with an older acceptance none is pending, and a simulated launch completes at
+   once with no catch-up and no processing start).
    **Expected:** the same handler runs the same catch-up, and the Diagnostic report's processing start
    reads under a minute; the refresh start does not move.
 2. **SLC relaunch after termination — and a publish lands (amended 2026-11-26, OD-R1).**
@@ -1379,7 +1379,7 @@ opt-out remains enforced even on stale builds.
 | BootResumeReceiver resolvable for BOOT_COMPLETED + MY_PACKAGE_REPLACED, plugin RebootReceiver absent | Phase B query-receivers + guard 14c + `check_apk_resume_wiring.sh` (release APK) |
 | A reboot/update resumes the FGS only under the resume rule, else one notice | `e2e-android-resume.yml` legs U1 U2 B1 B2 U3 + `BootResumeTest.kt` + `background_resume_gate_test.dart` |
 | A sticky restart after a kill passes the same gate | lane leg K (with the background grant + battery exemption only) + gate unit tests |
-| After Task Manager's Stop the resume watchdog restarts the sharing service under the resume rule (battery exemption) or posts the notice once per stop | lane legs W (a SYSTEM start that passes the gate and brings its session up; its publish is not asserted — a system start's publish is U2/B1/U3/K's) and W2 (the notice once across two refused runs) + `BootResumeTest.kt` + guard 14p |
+| After Task Manager's Stop nothing restarts sharing or posts a notice until the user opens Haven, a reboot included, and the watchdog cancels itself (owner-directed 2026-12-11) | lane legs W (a forced watchdog run latches the stop; no service, notice or UI) and W2 (a reboot starts nothing, the latch kept, no watchdog job) + `BootResumeTest.kt` + guard 14p |
 | An iOS location launch (since 2026-11-28, D4: the first location event in a process no scene has brought to the front) resumes sharing only under Always + the current consent (v3 on iPhone) | host tests (incl. `foreground_start_up_gate_test.dart`'s `locationLaunch` re-read) + `check_ios_background_publish.sh` 4d/6d/9b/9c/20 + `RunnerTests` (the launch rule's truth table, and no launch after the foreground); device: §6 items 2–2l and 2m–2r (DEFERRED) |
 | FGS-vs-worker & authoring-vs-sweep exclusion | Rust tests `write_lock.rs:128` / `manager.rs:9765` + gates 3–4 |
 | iOS mirror true + Swift handlers reachable | D7 sim target + plist assert |
@@ -1904,3 +1904,19 @@ nostr_group_id_hex=?` in the `delete_circle` cascade (`storage.rs:824-877`) = wi
   its job by design, so a force-stopped Haven stays stopped until the user opens it. A permitted
   sticky restart now repaints the service notification's text natively (`repaintSharing`).
   Guards: `check_m7_native_wake_guards.sh` 14l (both new files) and 14p; lane legs W and W2.
+- 2026-12-11 — **User choice is final (owner-directed; supersedes the two entries above where they
+  differ).** Android: the resume watchdog no longer restarts sharing, or posts a notice, after the
+  user's Task Manager Stop. Every task start records its pid and instant (`ResumeState.recordTaskStart`);
+  `REASON_USER_REQUESTED` in Android's newest exit record for that pid, at or after that instant, is
+  the user's stop (on Android 11–13, where an update's kill is recorded the same way, only for a
+  process started since the installed version's `lastUpdateTime`), latched by the first run that
+  reads it because Android writes exit records to disk up to 30 minutes late; then no boot, update or
+  watchdog run starts sharing or notifies, and the watchdog cancels itself, until the user opens
+  Haven. Residuals: a reboot after a Stop and before any run read its record — or, on Android 11–13,
+  an update in that window — can resume sharing; an OEM swipe-kill Android reports as
+  `REASON_USER_REQUESTED` is honoured as a stop (AOSP never kills a process with a foreground service
+  on a swipe). iOS: the `BGProcessingTask` is requested only while `resumeConsented()` holds and
+  cancelled at the next arm otherwise, and a processing launch without the consent completes at once
+  (`HavenBGTaskHandler.requestedIdentifiers`, RunnerTests
+  `testTheProcessingTaskIsRequestedOnlyUnderTheResumeConsent`, guard `check_ios_background_publish.sh`
+  9f). Lane legs W and W2 rewritten; guard 14p extended.

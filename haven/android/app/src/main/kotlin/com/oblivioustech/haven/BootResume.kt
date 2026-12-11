@@ -2,9 +2,11 @@ package com.oblivioustech.haven
 
 import android.Manifest
 import android.app.Activity
+import android.app.ActivityManager
 import android.app.Application
 import android.content.Context
 import android.content.Intent
+import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
@@ -48,18 +50,22 @@ object BootResume {
         val prefs = HavenPrefs.open(context)
         val sharingOn = HavenPrefs.sharingOn(prefs)
         val serviceStopped = ForegroundServiceStatus.getData(context).isCorrectlyStopped()
+        val state = ResumeState.open(context)
+        val userStopped = userStopped(context, state)
         val decision = decideResume(
             uiVisible = UiVisibility.visible,
             serviceRunning = ForegroundService.isRunningServiceState.value,
             serviceStopped = serviceStopped,
+            userStopped = userStopped,
             sharingOn = sharingOn,
             disclosureCurrent = HavenPrefs.resumeDisclosureAccepted(prefs),
             locationGranted = LocationGrants.foreground(context),
             backgroundRequired = LocationGrants.backgroundRequired,
             backgroundGranted = LocationGrants.background(context),
         )
-        val noticePosted = ResumeState.noticePosted(ResumeState.open(context))
-        when (resumeAction(decision, watchdog, sharingOn, serviceStopped, noticePosted)) {
+        val noticePosted = ResumeState.noticePosted(state)
+        val action = resumeAction(decision, watchdog, sharingOn, serviceStopped, userStopped, noticePosted)
+        when (action) {
             ResumeAction.START -> start(context, noticeOwed(watchdog, noticePosted))
             ResumeAction.NOTIFY -> postNotice(context)
             ResumeAction.NOTHING -> Unit
@@ -68,10 +74,55 @@ object BootResume {
         return true
     }
 
+    /**
+     * Whether the user stopped sharing: latched by an earlier run, or read now
+     * from Android's exit record of the process that last started the task,
+     * and then latched. No callback reaches Haven at the stop, and Android
+     * writes exit records to disk up to 30 minutes late, so a reboot soon after
+     * it can lose the record; the latch keeps what a run before it saw. A
+     * failed read counts as no stop.
+     */
+    private fun userStopped(context: Context, state: SharedPreferences): Boolean {
+        if (ResumeState.userStopped(state)) return true
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return false
+        val pid = ResumeState.sharingPid(state) ?: return false
+        val exit = try {
+            context.getSystemService(ActivityManager::class.java)
+                ?.getHistoricalProcessExitReasons(context.packageName, pid, 1)
+                ?.firstOrNull()
+        } catch (_: RuntimeException) {
+            return false
+        }
+        val updateRecordedApart = Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE
+        val stopped = userStoppedSharing(
+            exitReason = exit?.reason,
+            exitAtMs = exit?.timestamp,
+            startedAtMs = ResumeState.sharingStartedAt(state),
+            installedAtMs = if (updateRecordedApart) null else installedAt(context),
+            updateRecordedApart = updateRecordedApart,
+        )
+        if (!stopped) return false
+        ResumeState.setUserStopped(state)
+        return true
+    }
+
+    /** When the installed version was installed, or null when unreadable. */
+    private fun installedAt(context: Context): Long? = try {
+        val pm = context.packageManager
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            pm.getPackageInfo(context.packageName, PackageManager.PackageInfoFlags.of(0))
+        } else {
+            @Suppress("DEPRECATION")
+            pm.getPackageInfo(context.packageName, 0)
+        }.lastUpdateTime
+    } catch (_: PackageManager.NameNotFoundException) {
+        null
+    }
+
     /** Posts the resume notice and, when it was posted, records it for this stop. */
     fun postNotice(context: Context) {
         if (ResumeNotice.post(context)) {
-            ResumeState.setNoticePosted(ResumeState.open(context), true)
+            ResumeState.setNoticePosted(ResumeState.open(context))
         }
     }
 

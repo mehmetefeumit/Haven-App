@@ -12,18 +12,21 @@ import kotlinx.coroutines.withContext
 
 /**
  * Restarts background sharing that should be running and is not, by the boot
- * path's rule ([BootResume.watch]): after a stop Android gives Haven no
- * callback for (Android 13+'s Task Manager "Stop"), or a kill Android does not
- * follow with a restart.
+ * path's rule ([BootResume.watch]): after a kill Android does not follow with
+ * a restart. A user's stop is honoured, never undone: Android 13+'s Task
+ * Manager "Stop" gives Haven no callback and keeps this job, so the run that
+ * reads the stop from Android's exit record latches it, posts no notice and
+ * cancels its own work.
  *
  * Periodic work at WorkManager's 15-minute minimum and with no constraint: the
  * restart needs none, and one would only delay it. Armed at every start of the
  * sharing task ([BackgroundLocation.ServiceEngine]); cancelled by the opt-out's
  * and the identity deletion's `Workmanager().cancelAll()`, and by its own run
- * once sharing is off or the plugin status reads API_STOP (a stop Haven made,
- * the gate's refusal of a system start included). From the background,
- * Android 12+ lets it start the service only with the battery-optimization
- * exemption; without it the run posts the resume notice, once per stop. A force stop removes its job with every other, by design.
+ * once sharing is off, the plugin status reads API_STOP (a stop Haven made,
+ * the gate's refusal of a system start included) or the user stopped Haven.
+ * From the background, Android 12+ lets it start the service only with the
+ * battery-optimization exemption; without it the run posts the resume notice,
+ * once per kill. A force stop removes its job with every other, by design.
  * Logs nothing (Security Rule 15).
  */
 class ResumeWatchdog(context: Context, params: WorkerParameters) :

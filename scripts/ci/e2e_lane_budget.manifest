@@ -383,9 +383,9 @@ geo */start_geo#1/sleep:GEO_SECS#1 concurrent
 # whole bound, as can one more tick.
 notice-read */wait_for_notice#1/notice_posted#1/timeout:ADB_READ_SECS#1 within notice each read runs inside the notice loop's own window, which charges the last one
 notice */wait_for_notice#1/sleep:2#1 charge NOTICE_TIMEOUT + ADB_READ_SECS + 2
-# B2 after a sticky restart was refused before the reboot: the window in which
-# the boot must NOT start the service.
-marker-absent main#1/wait_for_marker#1/sleep:2#1 charge NOTICE_TIMEOUT + 2
+# B2 after a sticky restart was refused before the reboot, and W2 after the
+# user's Stop: the window in which the boot must NOT start the service.
+marker-absent main#1/wait_for_marker#*/sleep:2#1 charge NOTICE_TIMEOUT + 2
 marker */wait_for_marker#*/sleep:2#1 charge RESUME_TIMEOUT + 2
 publish */wait_for_publish#1/sleep:2#1 charge RESUME_TIMEOUT + 2
 restart-off */restart_guest#1/sleep:2#1 charge SHUTDOWN_TIMEOUT + 2
@@ -397,7 +397,7 @@ persist-read */revoke_background_persisted#1/timeout:ADB_READ_SECS#4 within pers
 persist */revoke_background_persisted#1/sleep:1#2 charge PERSIST_TIMEOUT + ADB_READ_SECS + 1
 # The one second that keeps the revoke's write out of the second read before it.
 persist-gap */revoke_background_persisted#1/sleep:1#1 charge 1
-# W and W2: after Task Manager's Stop, a wall-clock wait for the service to go.
+# W: after Task Manager's Stop, a wall-clock wait for the service to go.
 stop-read */stop_app#*/service_foreground#1/timeout:ADB_READ_SECS#1 within stop each read runs inside the stop loop's own window, which charges the last one
 stop */stop_app#*/sleep:2#1 charge STOP_TIMEOUT + ADB_READ_SECS + 2
 # Force-run rounds in a wall-clock window. A round is the check the caller
@@ -408,15 +408,11 @@ stop */stop_app#*/sleep:2#1 charge STOP_TIMEOUT + ADB_READ_SECS + 2
 # the one after the window in the gap's charge.
 force-read */force_run_watchdog#*/*/timeout:ADB_READ_SECS#* charge ADB_READ_SECS once the window holds every round but the last, whose reads these are
 force */force_run_watchdog#*/sleep:FORCE_RUN_ROUND_SECS#1 charge WATCHDOG_TIMEOUT + FORCE_RUN_ROUND_SECS + 2 * ADB_READ_SECS
-# W2: a wall-clock wait for the first forced run to end before the clock moves
-# for the second.
-finish-read */await_run_finished#*/watchdog_run_finished#1/timeout:ADB_READ_SECS#1 within finish each read runs inside the finish loop's own window, which charges the last one
-finish */await_run_finished#*/sleep:1#1 charge RUN_FINISH_SECS + ADB_READ_SECS + 1
 # One bounded adb read each: the service, the grant, the notice, the crash
 # buffer, the AVD name, the power-off, the process id, adbd's restart as root,
 # the permission store's path, its first modification time and the revoke, the
-# stop, the watchdog's job, the notice's record and the notice latch, the guest
-# clock's reads and sets, auto time's read and writes, and the activity dump.
+# stop, the watchdog's job, the user-stop latch, the guest clock's reads and
+# sets, auto time's read and writes, and the activity dump.
 adb-read */timeout:ADB_READ_SECS#* charge ADB_READ_SECS
 
 # ---------------------------------------------------------------------------
