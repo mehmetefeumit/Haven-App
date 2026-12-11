@@ -105,16 +105,28 @@
 #   - Writes /tmp/b4-ios-real-gps.log (uploaded as a CI failure artifact).
 #   - Leaves the app installed, granted, and the simulator location seeded.
 #
+# Retry discipline: this script reads the delegate's retry gate before its
+# build, and its EXIT trap records any failure of its own that left no verdict,
+# so attempt 2 runs only after the one admitted stall (ios-flake-lib.sh). Before
+# installing it checks the simulator is still Booted; only the job's first such
+# check may boot it again (ios-sim-lib.sh).
+#
 # Exit status:
 #   0  a real CoreLocation fix reached a peer, decrypted, unchanged
 #   1  the drive failed, or it exited 0 without reaching its proof
 #   2  usage / harness misconfiguration (including: this Xcode cannot set a
 #      simulated location or grant location privacy, so the lane cannot run)
+#   3  IOS-SIM-INFRA: the simulator was lost before any app ran on it and
+#      could not be booted again (tooling/e2e/ci/ios-sim-lib.sh)
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly SCRIPT_DIR
+# shellcheck source=tooling/e2e/ci/ios-flake-lib.sh
+source "${SCRIPT_DIR}/ios-flake-lib.sh"
+# shellcheck source=tooling/e2e/ci/ios-sim-lib.sh
+source "${SCRIPT_DIR}/ios-sim-lib.sh"
 
 # The drive target, relative to haven/ (the shared runner resolves it there).
 readonly SCENARIO_FILE="integration_test/b4_ios_real_gps_test.dart"
@@ -364,17 +376,38 @@ Usage: simctl privacy <device> <action> <service> [<bundle identifier>]
     && (( floor >= 1 && floor <= skeleton )) || rc=1
   _check "G2 the sealed drive floor stays within the shared runner's host skeleton" 0 "${rc}"
 
+  # --- (G3) Attempt 2 is gated here too: the gate before the build, and the
+  #     exit trap before anything else can exit, so a drive that passed without
+  #     its proof marker cannot be re-rolled into a green.
+  rc=0
+  ios_wrapper_wiring_ok "${BASH_SOURCE[0]}" || rc=1
+  _check "G3 the retry gate precedes the build and the exit trap precedes every exit" 0 "${rc}"
+
+  # --- (G4) The simulator is checked before anything touches it — the
+  #     uninstall, install, grant and location seed — and a lost one ends the
+  #     run with the checkpoint's own rc.
+  local real ckpt_n first_sim_n
+  real="$(sed -n '/^# Real run$/,$p' "${BASH_SOURCE[0]}" | grep -v '^[[:space:]]*#')"
+  ckpt_n="$(grep -nxF 'ios_sim_checkpoint "${SIM_UDID}" || exit $?' <<<"${real}" | head -n 1 | cut -d: -f1 || true)"
+  first_sim_n="$(grep -nE '^(if ! )?xcrun simctl (uninstall|install|privacy|location)' <<<"${real}" \
+                   | head -n 1 | cut -d: -f1 || true)"
+  rc=0
+  [[ -n "${ckpt_n}" && -n "${first_sim_n}" ]] && (( ckpt_n < first_sim_n )) || rc=1
+  _check "G4 the simulator is checked before uninstall, install, grant and seed" 0 "${rc}"
+
   if (( fail != 0 )); then
     echo "run-b4-ios-real-gps.sh --self-test: FAILED" >&2
     return 1
   fi
-  echo "run-b4-ios-real-gps.sh --self-test: all 19 fixtures passed (simctl" \
+  echo "run-b4-ios-real-gps.sh --self-test: all 22 fixtures passed (simctl" \
        "location/privacy support is probed not assumed and the two failure" \
        "modes are distinguished; coordinate seeds are range- and type-checked" \
        "and the null island is refused; a run that exits 0 without" \
        "reaching its proof is refused; the seeded position is handed to" \
-       "the delegate's log-privacy seal as a needle; and this lane's drive" \
-       "floor stays within the shared runner's host skeleton)."
+       "the delegate's log-privacy seal as a needle; this lane's drive" \
+       "floor stays within the shared runner's host skeleton; attempt 2 is" \
+       "gated before the build with every exit trapped; and the simulator is" \
+       "checked before it is touched)."
   return 0
 }
 
@@ -392,6 +425,11 @@ if [[ -z "${SIM_UDID}" || $# -gt 1 ]]; then
   echo "ERROR: usage: $0 <simulator-udid>  |  $0 --self-test" >&2
   exit 2
 fi
+
+VERDICT_FILE="$(ios_retry_verdict_file "${SCENARIO_FILE}")"
+readonly VERDICT_FILE
+ios_wrapper_gate "${VERDICT_FILE}" || exit $?
+trap 'ios_wrapper_exit_verdict "${VERDICT_FILE}" $?' EXIT
 
 readonly RELAY_URL="${HAVEN_E2E_RELAY:-ws://localhost:7777}"
 
@@ -556,6 +594,8 @@ echo "B4 — built ${APP_PATH}"
 # (a stale, differently-keyed haven_mdk.db in the data container fails every
 # scenario deterministically); doing it HERE, before the grant, is what lets the
 # grant survive to first launch.
+ios_sim_checkpoint "${SIM_UDID}" || exit $?
+
 xcrun simctl uninstall "${SIM_UDID}" "${BUNDLE_ID}" >/dev/null 2>&1 || true
 
 if ! xcrun simctl install "${SIM_UDID}" "${APP_PATH}"; then

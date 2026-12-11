@@ -344,6 +344,12 @@
 # Everything else — the first-test watchdog, the narrowed retry gate, the
 # log-privacy gate — is inherited by delegating the drive to
 # `run-ios-sim-scenario.sh` rather than reimplementing `flutter test` here.
+# This script reads that same gate before its build, and its EXIT trap records
+# any failure of its own that left no verdict — a kind-445 inside P3's settle
+# window after a drive that passed, above all — so attempt 2 runs only after
+# the one admitted stall (ios-flake-lib.sh). Before installing it checks the
+# simulator is still Booted; only the job's first such check may boot it again
+# (ios-sim-lib.sh).
 #
 # Usage:
 #   run-ios-bg-publish.sh <simulator-udid>
@@ -392,6 +398,8 @@
 #   2  usage / harness misconfiguration (including: this Xcode cannot grant
 #      location privacy or seed a simulated location, or there is no `dart` to
 #      run P3's wire oracle with, or that oracle fails its own self-test here)
+#   3  IOS-SIM-INFRA: the simulator was lost before any app ran on it and
+#      could not be booted again (tooling/e2e/ci/ios-sim-lib.sh)
 
 set -euo pipefail
 
@@ -401,6 +409,10 @@ readonly SCRIPT_DIR
 # call, one verdict (Security Rules 6 and 15).
 # shellcheck source=tooling/e2e/ci/logscan-gate.sh
 source "${SCRIPT_DIR}/logscan-gate.sh"
+# shellcheck source=tooling/e2e/ci/ios-flake-lib.sh
+source "${SCRIPT_DIR}/ios-flake-lib.sh"
+# shellcheck source=tooling/e2e/ci/ios-sim-lib.sh
+source "${SCRIPT_DIR}/ios-sim-lib.sh"
 
 # The drive target, relative to haven/ (the shared runner resolves it there).
 readonly SCENARIO_FILE="integration_test/ios_bg_publish_test.dart"
@@ -1285,7 +1297,7 @@ run_self_test() {
   # check_ios_background_publish.sh's SELF_TEST_FIXTURES enforces). A count in
   # the summary line alone reports whatever ran: a fixture deleted with the
   # code it covered would print a smaller number and still say "all passed".
-  local -r SELF_TEST_FIXTURES=114
+  local -r SELF_TEST_FIXTURES=116
   tmp="$(mktemp -d)"
   # shellcheck disable=SC2064
   trap "rm -rf '${tmp}'" RETURN
@@ -2019,7 +2031,8 @@ Usage: simctl location <device> <action> [<arguments>]
   # whole-file grep would match them and pass over a deleted trap.
   body="$(sed -n '/^# Real run$/,$p' "${BASH_SOURCE[0]}" \
             | grep -v '^[[:space:]]*#')"
-  grep -qF 'trap bgp_stop_drip EXIT' <<<"${body}" || rc=1
+  grep -qxF "trap 'ios_wrapper_exit_verdict \"\${VERDICT_FILE}\" \$?; bgp_stop_drip' EXIT" \
+    <<<"${body}" || rc=1
   _check "H6 the location drip moves, starts before the drive and is reaped" \
     0 "${rc}"
 
@@ -2331,6 +2344,30 @@ ${DISARMED_MARKER}")"
   grep -qF 'if (( P3_PROVEN_BY_HOST == 1 )); then' <<<"${body}" || rc=1
   _check "H14 every verdict but 'holds' has its own non-zero exit" 0 "${rc}"
 
+  # --- (H16) STRUCTURAL: attempt 2 is gated here too — the gate before the
+  #     build, the exit trap before anything else can exit. Without it a
+  #     kind-445 inside P3's window after a drive that PASSED (WIRE_LEAK, a
+  #     Rule 10 defect) left no verdict, and attempt 2 could re-roll a leak
+  #     that shows only on some runs into a green.
+  rc=0
+  ios_wrapper_wiring_ok "${BASH_SOURCE[0]}" || rc=1
+  _check "H16 the retry gate precedes the build and the exit trap precedes every exit" \
+    0 "${rc}"
+
+  # --- (H17) STRUCTURAL: the simulator is checked before anything touches it
+  #     — the uninstall, install, grant and seed — and a lost one ends the run
+  #     with the checkpoint's own rc.
+  local real ckpt_n first_sim_n
+  real="$(sed -n '/^# Real run$/,$p' "${BASH_SOURCE[0]}" | grep -v '^[[:space:]]*#')"
+  ckpt_n="$(grep -nxF 'ios_sim_checkpoint "${SIM_UDID}" || exit $?' <<<"${real}" \
+              | head -n 1 | cut -d: -f1 || true)"
+  first_sim_n="$(grep -nE '^(if ! )?xcrun simctl (uninstall|install|privacy|location)' \
+                   <<<"${real}" | head -n 1 | cut -d: -f1 || true)"
+  rc=0
+  [[ -n "${ckpt_n}" && -n "${first_sim_n}" ]] && (( ckpt_n < first_sim_n )) || rc=1
+  _check "H17 the simulator is checked before uninstall, install, grant and seed" \
+    0 "${rc}"
+
   # --- (G1-G3) The flag-off arm CONTAINS. The workflow uploads this lane's
   #     log `if: failure()` and a leak is a failure, so unless the gate removes
   #     what it flagged the lane publishes the line it went red on. Driven
@@ -2488,7 +2525,8 @@ ${DISARMED_MARKER}")"
        "window the wire verdict measures, the probe's own preflight" \
        "self-test, the single source of that excuse, the own non-zero exit" \
        "every verdict but 'holds' has, and the" \
-       "moving location drip are" \
+       "moving location drip, the retry gate read before the build with every" \
+       "exit trapped, and the simulator checked before it is touched are" \
        "structurally pinned; and the log-privacy gate is the floor alone when" \
        "HAVEN_LOGSCAN is unset, removing what it flags and nothing else, sits" \
        "between the log's preservation and the drive's exit with no echo of" \
@@ -2513,6 +2551,18 @@ if [[ -z "${SIM_UDID}" || $# -gt 1 ]]; then
   echo "ERROR: usage: $0 <simulator-udid>  |  $0 --self-test" >&2
   exit 2
 fi
+
+VERDICT_FILE="$(ios_retry_verdict_file "${SCENARIO_FILE}")"
+readonly VERDICT_FILE
+ios_wrapper_gate "${VERDICT_FILE}" || exit $?
+# The drip below is started later, but it must be reaped on every exit, so its
+# stop shares the trap installed here.
+DRIP_PID=""
+bgp_stop_drip() {
+  [[ -n "${DRIP_PID}" ]] && kill "${DRIP_PID}" >/dev/null 2>&1
+  return 0
+}
+trap 'ios_wrapper_exit_verdict "${VERDICT_FILE}" $?; bgp_stop_drip' EXIT
 
 readonly RELAY_URL="${HAVEN_E2E_RELAY:-ws://localhost:7777}"
 
@@ -2702,6 +2752,8 @@ echo "bg-publish — built ${APP_PATH}"
 # (a stale, differently-keyed haven_mdk.db in the data container fails every
 # scenario deterministically); doing it HERE, before the grant, is what lets
 # the grant survive to first launch.
+ios_sim_checkpoint "${SIM_UDID}" || exit $?
+
 xcrun simctl uninstall "${SIM_UDID}" "${BUNDLE_ID}" >/dev/null 2>&1 || true
 
 if ! xcrun simctl install "${SIM_UDID}" "${APP_PATH}"; then
@@ -2817,13 +2869,6 @@ bgp_location_drip() {
     fi
   done
 }
-
-DRIP_PID=""
-bgp_stop_drip() {
-  [[ -n "${DRIP_PID}" ]] && kill "${DRIP_PID}" >/dev/null 2>&1
-  return 0
-}
-trap bgp_stop_drip EXIT
 
 # Start the drip BEFORE the drive: the app's position stream must already be
 # receiving deliveries when it is backgrounded, not start receiving them

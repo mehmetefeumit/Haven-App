@@ -1,0 +1,465 @@
+#!/usr/bin/env bash
+#
+# iOS simulator checkpoint — is the job's booted simulator still Booted, and
+# may this lane bring it back?
+#
+# ## Why this exists
+#
+# Twice on one runner image the simulator died during a lane's first post-boot
+# `flutter build ios`, before any app had run on it: B7 auth tier (job
+# 148051403237) and B4 real GPS (job 141021681153). The install that followed
+# failed with CoreSimulator error 405, "current state: Shutdown", and nothing
+# booted it again — boot-ios-sim.sh is the job's only boot — so attempt 1 and
+# its retry were both spent on a device that was gone.
+#
+# ## What it decides
+#
+# The three wrappers that build on the host before they install
+# (run-b7-ios-auth-tier.sh, run-b4-ios-real-gps.sh, run-ios-bg-publish.sh) call
+# `ios_sim_checkpoint` between that build and the install. At the JOB's first
+# checkpoint nothing of ours has run on the simulator, so one that is not
+# Booted is infrastructure: it is booted again, once per job, with every step
+# bounded by wall clock and the sum priced into the lanes' overhead
+# (SIM_CKPT_PRICE_SECS). At every later checkpoint an app may have run on it,
+# so a dead simulator is reported and never repaired: re-booting it would
+# re-roll an app that killed its own simulator into a green.
+#
+#   0  Booted (after the one re-boot, if this was the first checkpoint)
+#   1  IOS-SIM-LOST: not Booted at a later checkpoint, after an app may have
+#      run on it
+#   3  IOS-SIM-INFRA: the re-boot failed, or the device is gone
+#
+# Neither failure is retryable: the wrapper's exit trap records it
+# (ios-flake-lib.sh), and a failed re-boot is a human's re-run on a fresh
+# runner.
+#
+# Nothing here prints the device's UDID (Security Rule 15); the self-test
+# asserts it.
+#
+# ## Usage
+#
+#   source "$(dirname "${BASH_SOURCE[0]}")/ios-sim-lib.sh"
+#   ios_sim_checkpoint "${SIM_UDID}" || exit $?
+#
+#   bash tooling/e2e/ci/ios-sim-lib.sh --self-test   # stubbed xcrun; no Xcode
+#
+# Written for bash 3.2 (macOS's /bin/bash). Sets no shell options when sourced,
+# for the reason ios-flake-lib.sh gives.
+
+if [[ -n "${_HAVEN_IOS_SIM_LIB_SOURCED:-}" ]]; then
+  return 0 2>/dev/null || exit 0
+fi
+_HAVEN_IOS_SIM_LIB_SOURCED=1
+
+# Wall-clock bounds on the re-boot path, in seconds. Not readonly only so the
+# self-test can shorten one inside a subshell.
+#
+# The boot and its wait: measured boots of the whole boot step are 136-215 s,
+# and that step also chooses a runtime and may create the device. A re-boot of
+# a device that has already booted once does neither, so the worst boot ever
+# seen bounds its wait. The boot step's own cap is ~4x that, for a cold first
+# boot; spending 4x here would cost every attempt of these lanes 10 more
+# minutes of priced overhead for a re-boot that has never been measured slower.
+SIM_CKPT_BOOT_SECS=30
+SIM_CKPT_BOOTSTATUS_SECS=215
+# `simctl list` answers in about a second; after a CoreSimulatorService crash
+# its first call also relaunches the service.
+SIM_CKPT_READ_SECS=20
+SIM_CKPT_LOG_CONFIG_SECS=15
+# The two diagnostics: the service's PIDs and the host's free memory.
+SIM_CKPT_PROBE_SECS=5
+# What the whole re-boot path may cost, which the lanes' timeouts are sized
+# for: check 15 of scripts/ci/check_ios_background_publish.sh reads it into
+# that lane's per-attempt overhead. The self-test holds the bounds above, plus
+# one poll tick of overrun for each of the six bounded calls, inside it.
+SIM_CKPT_PRICE_SECS=300
+
+readonly SIM_CKPT_SELF_TEST_FIXTURES=13
+
+# Overridable ONLY so the self-test runs hermetically, as ios_retry_state_dir.
+ios_sim_state_dir() {
+  echo "${HAVEN_IOS_SIM_STATE_DIR:-/tmp/haven-ios-sim}"
+}
+
+# ios_sim_bounded <secs> <command...> — run it, and stop it and everything it
+# started once <secs> of wall clock have passed (macOS has no coreutils
+# `timeout`). Returns the command's status, or 124 when the bound fired.
+ios_sim_bounded() {
+  local secs="$1" pid deadline
+  shift
+  "$@" &
+  pid=$!
+  deadline=$(( SECONDS + secs ))
+  while kill -0 "${pid}" 2>/dev/null; do
+    if (( SECONDS >= deadline )); then
+      _ios_sim_kill_tree "${pid}"
+      wait "${pid}" 2>/dev/null || true
+      return 124
+    fi
+    sleep 1
+  done
+  wait "${pid}"
+}
+
+# Stopped first, so nothing in the tree can fork while it is being walked;
+# killing only the top would orphan `xcrun`'s own child.
+_ios_sim_kill_tree() {
+  local pid="$1" child
+  kill -STOP "${pid}" 2>/dev/null || return 0
+  for child in $(ps -A -o pid= -o ppid= | awk -v p="${pid}" '$2 == p { print $1 }'); do
+    _ios_sim_kill_tree "${child}"
+  done
+  kill -KILL "${pid}" 2>/dev/null || true
+}
+
+# The state simctl reports for <udid> — `absent` when no runtime lists it. A
+# value of an unexpected shape is reported as `unknown`, never echoed raw.
+_ios_sim_state_read() {
+  xcrun simctl list devices --json | python3 -I -c '
+import json, re, sys
+for devs in json.load(sys.stdin)["devices"].values():
+    for d in devs:
+        if d.get("udid") == sys.argv[1]:
+            s = d.get("state") or ""
+            print(s if re.fullmatch(r"[A-Za-z ]{1,32}", s) else "unknown")
+            sys.exit(0)
+print("absent")
+' "$1"
+}
+
+# ios_sim_state <udid> — Booted, Shutdown, …, `absent`, or `unknown` when it
+# could not be read in time.
+ios_sim_state() {
+  local state
+  state="$(ios_sim_bounded "${SIM_CKPT_READ_SECS}" _ios_sim_state_read "$1" 2>/dev/null)" \
+    || state=""
+  echo "${state:-unknown}"
+}
+
+# Haven's own oslog subsystem made persistent; boot-ios-sim.sh says why, and a
+# re-booted device has lost it.
+ios_sim_persist_log_config() {
+  xcrun simctl spawn "$1" log config --subsystem frb_user \
+    --mode "level:debug,persist:debug"
+}
+
+ios_sim_service_pids() {
+  { pgrep -f com.apple.CoreSimulator.CoreSimulatorService 2>/dev/null || true; } \
+    | sort -n | tr '\n' ' '
+}
+
+# ios_sim_state_reset — a fresh, owner-only state dir holding the service PIDs
+# at boot. Called by boot-ios-sim.sh once the device is Booted, so a later
+# checkpoint can say whether CoreSimulatorService was restarted under it.
+ios_sim_state_reset() {
+  local dir
+  dir="$(ios_sim_state_dir)"
+  rm -rf "${dir}"
+  mkdir -m 0700 "${dir}"
+  ios_sim_service_pids > "${dir}/service-pids"
+}
+
+# yes / no / unknown: is the CoreSimulatorService running now not the one
+# that was running at boot?
+ios_sim_service_restarted() {
+  local file now then_
+  file="$(ios_sim_state_dir)/service-pids"
+  then_="$(cat "${file}" 2>/dev/null || true)"
+  now="$(ios_sim_bounded "${SIM_CKPT_PROBE_SECS}" ios_sim_service_pids)" || now=""
+  if [[ -z "${then_// /}" || -z "${now// /}" ]]; then
+    echo unknown
+  elif [[ "${now}" == "${then_}" ]]; then
+    echo no
+  else
+    echo yes
+  fi
+}
+
+# The host's free memory, in percent, or `unknown`.
+ios_sim_memory_free() {
+  local pct
+  pct="$(ios_sim_bounded "${SIM_CKPT_PROBE_SECS}" memory_pressure 2>/dev/null \
+           | sed -n 's/.*memory free percentage: \([0-9][0-9]*\)%.*/\1/p')" || pct=""
+  if [[ -n "${pct}" ]]; then echo "${pct}%"; else echo unknown; fi
+}
+
+# ios_sim_checkpoint <udid> — see the header.
+ios_sim_checkpoint() {
+  local udid="$1" dir first state restarted free
+  dir="$(ios_sim_state_dir)"
+  first="${dir}/first-checkpoint"
+  state="$(ios_sim_state "${udid}")"
+
+  if [[ -f "${first}" ]]; then
+    case "${state}" in
+      Booted) return 0 ;;
+      absent)
+        echo "::error::IOS-SIM-INFRA: the simulator this job booted is no longer" \
+             "listed by CoreSimulator. Not retryable on this runner." >&2
+        return 3
+        ;;
+    esac
+    if [[ "$(cat "${first}")" == handed ]]; then
+      echo "::error::IOS-SIM-LOST: the simulator is '${state}', not Booted, and" \
+           "an app has run on it since the job's first checkpoint, so its loss" \
+           "is not attributed to infrastructure and it is not booted again." >&2
+      return 1
+    fi
+    echo "::error::IOS-SIM-INFRA: the simulator is '${state}', not Booted, and" \
+         "the job's one re-boot was already spent. Not retryable on this runner." >&2
+    return 3
+  fi
+
+  [[ -d "${dir}" ]] || mkdir -m 0700 "${dir}"
+  echo used > "${first}"
+  case "${state}" in
+    Booted) echo handed > "${first}"; return 0 ;;
+    absent)
+      echo "::error::IOS-SIM-INFRA: the simulator this job booted is no longer" \
+           "listed by CoreSimulator. Not retryable on this runner." >&2
+      return 3
+      ;;
+  esac
+
+  restarted="$(ios_sim_service_restarted)"
+  free="$(ios_sim_memory_free)"
+  # `boot` refuses a device that is already booting; the wait below decides.
+  ios_sim_bounded "${SIM_CKPT_BOOT_SECS}" xcrun simctl boot "${udid}" >/dev/null 2>&1 || true
+  # Its output names the device, so none of it reaches the log.
+  if ! ios_sim_bounded "${SIM_CKPT_BOOTSTATUS_SECS}" \
+         xcrun simctl bootstatus "${udid}" -b >/dev/null 2>&1; then
+    echo "::error::IOS-SIM-INFRA: the simulator was '${state}' at the job's first" \
+         "checkpoint, before any app ran on it, and did not boot again within" \
+         "${SIM_CKPT_BOOTSTATUS_SECS}s (service restarted since boot: ${restarted};" \
+         "host memory free: ${free}). Not retryable on this runner: re-run the job." >&2
+    return 3
+  fi
+  if ! ios_sim_bounded "${SIM_CKPT_LOG_CONFIG_SECS}" \
+         ios_sim_persist_log_config "${udid}" >/dev/null 2>&1; then
+    echo "WARNING: could not mark the frb_user oslog subsystem persistent again" \
+         "after the re-boot; the runtime log scanner's Rust plant may be evicted." >&2
+  fi
+  echo "::warning::IOS-SIM-INFRA: the simulator was '${state}' at the job's first" \
+       "checkpoint, before any app ran on it, and was booted again (service" \
+       "restarted since boot: ${restarted}; host memory free: ${free})."
+  echo handed > "${first}"
+  return 0
+}
+
+# ---------------------------------------------------------------------------
+# --self-test: a stub xcrun, pgrep and memory_pressure on PATH; the stub
+# records every boot, wait and log-config call.
+# ---------------------------------------------------------------------------
+ios_sim_lib_self_test() {
+  local tmp ran=0 fail=0 real_pgrep
+  tmp="$(mktemp -d)"
+  # shellcheck disable=SC2064
+  trap "rm -rf '${tmp}'" RETURN
+  mkdir -p "${tmp}/bin"
+  # Realistic, so the no-UDID assertion below has something to find; joined at
+  # run time because check_no_committed_secrets.sh refuses a UUID literal.
+  local target other
+  target="$(printf '%s-%s' 5D6C2A1E-93B4-4F0A-8C11 2E7A9B3D4F60)"
+  other="$(printf '%s-%s' 0B1C2D3E-4F50-4617-8293 A4B5C6D7E8F9)"
+
+  cat > "${tmp}/bin/xcrun" <<'STUB'
+#!/usr/bin/env bash
+[[ "$1" == simctl ]] || exit 1
+shift
+case "$1" in
+  list) cat "${FAKE_SIM}/devices.json" ;;
+  boot) echo boot >> "${FAKE_SIM}/events"; exit "${FAKE_BOOT_RC:-0}" ;;
+  bootstatus)
+    echo bootstatus >> "${FAKE_SIM}/events"
+    echo "Monitoring boot status for iPhone 17 ($2)."
+    if [[ "${FAKE_BOOTSTATUS:-}" == hang ]]; then
+      echo $$ > "${FAKE_SIM}/stub.pid"
+      sleep 600 &
+      echo $! > "${FAKE_SIM}/sleep.pid"
+      wait
+    fi
+    exit "${FAKE_BOOTSTATUS_RC:-0}"
+    ;;
+  spawn) echo "log-config $3 $4 $5 $6 $7 $8" >> "${FAKE_SIM}/events" ;;
+  *) exit 1 ;;
+esac
+STUB
+  real_pgrep="$(command -v pgrep || echo false)"
+  cat > "${tmp}/bin/pgrep" <<STUB
+#!/usr/bin/env bash
+if [[ "\$1" == -f ]]; then cat "\${FAKE_SIM}/pids" 2>/dev/null; exit 0; fi
+exec "${real_pgrep}" "\$@"
+STUB
+  cat > "${tmp}/bin/memory_pressure" <<'STUB'
+#!/usr/bin/env bash
+echo "System-wide memory free percentage: 41%"
+STUB
+  chmod +x "${tmp}/bin/xcrun" "${tmp}/bin/pgrep" "${tmp}/bin/memory_pressure"
+
+  dev() { printf '{"name":"iPhone 17","udid":"%s","state":"%s","isAvailable":true}' "$1" "$2"; }
+  # fixture <devices object body> — fresh stub state, and a state dir as
+  # boot-ios-sim.sh leaves it (service PID 4242).
+  fixture() {
+    rm -rf "${tmp}/sim" "${tmp}/state"
+    mkdir -p "${tmp}/sim"
+    printf '{"devices":{%s}}' "$1" > "${tmp}/sim/devices.json"
+    : > "${tmp}/sim/events"
+    echo 4242 > "${tmp}/sim/pids"
+    FAKE_SIM="${tmp}/sim" PATH="${tmp}/bin:${PATH}" HAVEN_IOS_SIM_STATE_DIR="${tmp}/state" \
+      ios_sim_state_reset
+  }
+  # check <desc> <want rc> <want events, ;-joined> <ERE the output must hold, or ->
+  # [env assignments ...] — runs one checkpoint and judges it.
+  local out_all="${tmp}/all-output"
+  : > "${out_all}"
+  check() {
+    local desc="$1" want_rc="$2" want_events="$3" want_out="$4" rc=0 out events
+    shift 4
+    ran=$(( ran + 1 ))
+    out="$(env "$@" FAKE_SIM="${tmp}/sim" PATH="${tmp}/bin:${PATH}" \
+             HAVEN_IOS_SIM_STATE_DIR="${tmp}/state" \
+             bash -c 'source "$1"
+               [[ -z "${TEST_BOOTSTATUS_SECS:-}" ]] || SIM_CKPT_BOOTSTATUS_SECS="${TEST_BOOTSTATUS_SECS}"
+               ios_sim_checkpoint "$2"' _ "${BASH_SOURCE[0]}" "${target}" 2>&1)" \
+      || rc=$?
+    printf '%s\n' "${out}" >> "${out_all}"
+    events="$(tr '\n' ';' < "${tmp}/sim/events")"
+    if (( rc != want_rc )) || [[ "${events}" != "${want_events}" ]] \
+       || { [[ "${want_out}" != - ]] && ! grep -qE -- "${want_out}" <<<"${out}"; }; then
+      printf 'SELF-TEST FAIL: %s: rc %s (want %s), events "%s" (want "%s")\n%s\n' \
+        "${desc}" "${rc}" "${want_rc}" "${events}" "${want_events}" "${out}" >&2
+      fail=1
+      return
+    fi
+    printf '  PASS %s\n' "${desc}"
+  }
+
+  # (1) Booted: nothing to do, and the first checkpoint is spent.
+  fixture "\"rt.27-2\":[$(dev "${target}" Booted)]"
+  check "a Booted simulator passes untouched" 0 "" -
+  # (2) …so a later checkpoint that finds it Shutdown never re-boots it: an
+  #     app has run on it.
+  sed -i.bak 's/"Booted"/"Shutdown"/' "${tmp}/sim/devices.json"
+  check "a later checkpoint after an app ran is IOS-SIM-LOST, never re-booted" 1 "" \
+    '^::error::IOS-SIM-LOST'
+
+  # (3) THE INCIDENT: Shutdown at the job's first checkpoint. Boot, wait, then
+  #     the log config, in that order, and one warning with both diagnostics.
+  fixture "\"rt.27-2\":[$(dev "${target}" Shutdown)]"
+  echo 5151 > "${tmp}/sim/pids"
+  check "a Shutdown simulator at the first checkpoint is re-booted, in order" 0 \
+    "boot;bootstatus;log-config log config --subsystem frb_user --mode level:debug,persist:debug;" \
+    "^::warning::IOS-SIM-INFRA: .*'Shutdown'.*service restarted since boot: yes; host memory free: 41%"
+  # (4) …and only once per job: the next checkpoint finds it handed.
+  check "the re-boot is spent: a later Shutdown is IOS-SIM-LOST" 1 \
+    "boot;bootstatus;log-config log config --subsystem frb_user --mode level:debug,persist:debug;" '^::error::IOS-SIM-LOST'
+
+  # (5) A re-boot that does not come back is IOS-SIM-INFRA, rc 3, and spends
+  #     the first checkpoint without handing the device over.
+  fixture "\"rt.27-2\":[$(dev "${target}" Shutdown)]"
+  check "a failed re-boot is IOS-SIM-INFRA" 3 "boot;bootstatus;" \
+    '^::error::IOS-SIM-INFRA: .*did not boot again.*service restarted since boot: no' \
+    FAKE_BOOT_RC=1 FAKE_BOOTSTATUS_RC=1
+  check "after a failed re-boot a later checkpoint is IOS-SIM-INFRA, not booted" 3 \
+    "boot;bootstatus;" "^::error::IOS-SIM-INFRA: .*one re-boot was already spent"
+
+  # (6) A HUNG wait is cut at its bound, and nothing it started survives.
+  fixture "\"rt.27-2\":[$(dev "${target}" Shutdown)]"
+  check "a hung bootstatus is bounded" 3 "boot;bootstatus;" '^::error::IOS-SIM-INFRA' \
+    FAKE_BOOTSTATUS=hang TEST_BOOTSTATUS_SECS=2
+  local p stat
+  for p in "$(cat "${tmp}/sim/stub.pid" 2>/dev/null)" "$(cat "${tmp}/sim/sleep.pid" 2>/dev/null)"; do
+    stat="$(ps -o stat= -p "${p:-0}" 2>/dev/null || true)"
+    if [[ -z "${p}" ]] || { [[ -n "${stat}" ]] && [[ "${stat}" != Z* ]]; }; then
+      echo "SELF-TEST FAIL: a hung bootstatus left a live process behind (pid '${p}')" >&2
+      fail=1
+    fi
+  done
+
+  # (7) A device CoreSimulator no longer lists cannot be booted: rc 3.
+  fixture "\"rt.27-2\":[$(dev "${other}" Booted)]"
+  check "an absent device is IOS-SIM-INFRA" 3 "" '^::error::IOS-SIM-INFRA: .*no longer'
+
+  # (8) The parse picks the target among several runtimes and devices.
+  fixture "\"rt.27-0\":[$(dev "${other}" Booted)],\"rt.27-2\":[$(dev "${other}" Booted),$(dev "${target}" Shutting\ Down)]"
+  ran=$(( ran + 1 ))
+  local got
+  got="$(FAKE_SIM="${tmp}/sim" PATH="${tmp}/bin:${PATH}" ios_sim_state "${target}")"
+  if [[ "${got}" != "Shutting Down" ]]; then
+    echo "SELF-TEST FAIL: the target's state was read as '${got}'" >&2; fail=1
+  else
+    printf '  PASS the parse reads the target among several runtimes\n'
+  fi
+
+  # (9) The service-restart diagnostic: same PIDs, other PIDs, nothing
+  #     recorded at boot, nothing running now.
+  ran=$(( ran + 1 ))
+  local spec want case_pids case_rec results=""
+  for spec in 'no|4242|4242' 'yes|5151|4242' 'unknown|4242|' 'unknown||4242'; do
+    IFS='|' read -r want case_pids case_rec <<<"${spec}"
+    echo "${case_rec}" > "${tmp}/sim/pids"
+    FAKE_SIM="${tmp}/sim" PATH="${tmp}/bin:${PATH}" ios_sim_service_pids > "${tmp}/state/service-pids"
+    echo "${case_pids}" > "${tmp}/sim/pids"
+    got="$(FAKE_SIM="${tmp}/sim" PATH="${tmp}/bin:${PATH}" HAVEN_IOS_SIM_STATE_DIR="${tmp}/state" \
+             ios_sim_service_restarted)"
+    [[ "${got}" == "${want}" ]] || results="${results} ${spec}->${got}"
+  done
+  if [[ -n "${results}" ]]; then
+    echo "SELF-TEST FAIL: the service-restart diagnostic misread:${results}" >&2; fail=1
+  else
+    printf '  PASS the service-restart diagnostic reads yes, no and unknown\n'
+  fi
+
+  # (10) boot-ios-sim.sh's reset: fresh, owner-only, the PIDs recorded.
+  ran=$(( ran + 1 ))
+  mkdir -p "${tmp}/state"; echo handed > "${tmp}/state/first-checkpoint"
+  echo 4242 > "${tmp}/sim/pids"
+  FAKE_SIM="${tmp}/sim" PATH="${tmp}/bin:${PATH}" HAVEN_IOS_SIM_STATE_DIR="${tmp}/state" \
+    ios_sim_state_reset
+  if [[ -e "${tmp}/state/first-checkpoint" || "$(cat "${tmp}/state/service-pids")" != "4242 " ]] \
+     || [[ "$(ls -ld "${tmp}/state" | cut -c1-10)" != drwx------ ]]; then
+    echo "SELF-TEST FAIL: the state reset left a stale checkpoint, lost the PIDs" \
+         "or is not owner-only" >&2
+    fail=1
+  else
+    printf '  PASS the state reset is fresh, owner-only and records the service\n'
+  fi
+
+  # (11) The price covers every bound on the re-boot path, one 1 s poll tick
+  #      of overrun each (read, two probes, boot, wait, log config).
+  ran=$(( ran + 1 ))
+  local sum=$(( SIM_CKPT_READ_SECS + 2 * SIM_CKPT_PROBE_SECS + SIM_CKPT_BOOT_SECS \
+                + SIM_CKPT_BOOTSTATUS_SECS + SIM_CKPT_LOG_CONFIG_SECS + 6 ))
+  if (( sum > SIM_CKPT_PRICE_SECS )); then
+    echo "SELF-TEST FAIL: the re-boot path can take ${sum}s, over its price of" \
+         "${SIM_CKPT_PRICE_SECS}s; raise the price and the lanes' overhead together" >&2
+    fail=1
+  else
+    printf '  PASS the re-boot path (%ss) fits its price (%ss)\n' "${sum}" "${SIM_CKPT_PRICE_SECS}"
+  fi
+
+  # (12) No line any checkpoint printed names a device (Security Rule 15).
+  ran=$(( ran + 1 ))
+  if grep -qiE '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}' "${out_all}"; then
+    echo "SELF-TEST FAIL: a checkpoint printed a UDID" >&2; fail=1
+  else
+    printf '  PASS no checkpoint output names a device\n'
+  fi
+
+  if (( ran != SIM_CKPT_SELF_TEST_FIXTURES )); then
+    echo "SELF-TEST FAIL: ran ${ran} fixtures, expected ${SIM_CKPT_SELF_TEST_FIXTURES}" >&2
+    fail=1
+  fi
+  if (( fail )); then echo "ios-sim-lib.sh --self-test: FAILED" >&2; return 1; fi
+  echo "ios-sim-lib.sh --self-test: all ${ran} fixtures passed"
+}
+
+if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+  set -euo pipefail
+  if [[ "${1:-}" == "--self-test" ]]; then
+    ios_sim_lib_self_test
+    exit $?
+  fi
+  echo "ios-sim-lib.sh is a sourced library; pass --self-test to verify it." >&2
+  exit 2
+fi

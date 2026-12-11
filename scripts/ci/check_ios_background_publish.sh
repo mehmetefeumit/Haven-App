@@ -1622,7 +1622,7 @@ check_bg_publish_drive() { # <ios_bg_publish_test.dart>
 # Since OD4-d the lane runs three legs over two receive planes, and the planes
 # do not cost the same — so BOTH ends of the ladder are per-leg expressions:
 # `Timeout(Duration(minutes: liveSyncEnabled ? 40 : 37))` in the drive,
-# `timeout_minutes: ${{ matrix.live_sync == 'true' && 65 || 62 }}` in the
+# `timeout_minutes: ${{ matrix.live_sync == 'true' && 70 || 67 }}` in the
 # workflow. This check reads every value each side declares, in source order,
 # and requires the SAME COUNT and the overhead clearance on each pair. Both
 # halves matter:
@@ -1646,7 +1646,7 @@ check_bg_publish_drive() { # <ios_bg_publish_test.dart>
 # parser. Without it an inversion on either end (`matrix.live_sync != 'true'`,
 # or a negated Dart condition) leaves both lists the same length with every pair
 # still clearing the overhead, while each leg is bounded by the OTHER leg's
-# deadline: 65-37=28 and 62-40=22 both pass, and the live-sync leg ends up
+# deadline: 70-37=33 and 67-40=27 both pass, and the live-sync leg ends up
 # holding the cheap leg's 37 m Timeout against its own ~38 m phase sum.
 check_bg_publish_timeout_ladder() { # <ios_bg_publish_test.dart> <workflow yml>
   local drive="$1" workflow="$2"
@@ -1656,11 +1656,21 @@ check_bg_publish_timeout_ladder() { # <ios_bg_publish_test.dart> <workflow yml>
   # + aarch64-Rust build before the drive, priced cold (~15) though the job's
   # pre-build step makes it incremental, `flutter
   # test`'s incremental rebuild (~3), install/grant/seed + launch/attach (~2)
-  # and teardown (~2). Raising a drive Timeout by N minutes therefore costs
-  # N minutes of that leg's retry deadline, and this is the sum that must
-  # survive it. Shared by every leg: none of those four terms depends on the
-  # receive plane.
-  local -r overhead=22
+  # and teardown (~2), plus the one simulator re-boot the wrapper's checkpoint
+  # may make, read from where its bounds are summed (tooling/e2e/ci/
+  # ios-sim-lib.sh's SIM_CKPT_PRICE_SECS, rounded up to minutes) so a raised
+  # bound cannot outgrow this ladder. Raising a drive Timeout by N minutes
+  # therefore costs N minutes of that leg's retry deadline, and this is the
+  # sum that must survive it. Shared by every leg: none of those five terms
+  # depends on the receive plane.
+  local reboot_secs
+  reboot_secs="$(sed -n -E 's/^SIM_CKPT_PRICE_SECS=([0-9]+)$/\1/p' \
+    "${REPO_ROOT}/tooling/e2e/ci/ios-sim-lib.sh" 2>/dev/null || true)"
+  if [[ -z "$reboot_secs" ]]; then
+    lfail "tooling/e2e/ci/ios-sim-lib.sh declares no \`SIM_CKPT_PRICE_SECS=<n>\` — the simulator re-boot the wrapper may make before its install has no price, so this ladder cannot say whether an attempt still has room for it"
+    return "$_lf"
+  fi
+  local -r overhead=$(( 22 + (reboot_secs + 59) / 60 ))
   # Every integer inside the drive's `Timeout(Duration(minutes: …))`, in source
   # order — one on a scalar declaration, two on the `liveSyncEnabled ? A : B`
   # form. The `Timeout(` anchor is what keeps an unrelated `Duration(minutes:)`
@@ -5722,13 +5732,13 @@ EOF
 }'
   local ladder_wf='jobs:
   e2e_ios_bg_publish:
-    timeout-minutes: 175
+    timeout-minutes: 230
     steps:
       - name: Run the lane
-        timeout-minutes: 135
+        timeout-minutes: 145
         uses: nick-fields/retry@v3
         with:
-          timeout_minutes: 65
+          timeout_minutes: 70
           max_attempts: 2'
   _ladder() { # <label> <want-rc> <drive text> <workflow text>
     local got=0
@@ -5739,7 +5749,7 @@ EOF
       >/dev/null 2>&1 || got=$?
     _record "$1" "$2" "${got}"
   }
-  _ladder 'ladder: 40m drive inside a 65m attempt passes' 0 \
+  _ladder 'ladder: 40m drive inside a 70m attempt passes' 0 \
     "${ladder_drive}" "${ladder_wf}"
   # The unpaired raise this check exists for: a new phase widens the drive's
   # Timeout and the attempt deadline stays put, so the retry kills the attempt
@@ -5749,21 +5759,21 @@ EOF
   # …and the mirror image: the attempt deadline cut under a drive that did not
   # move.
   _ladder 'ladder: the attempt deadline cut under an unchanged drive' 1 \
-    "${ladder_drive}" "${ladder_wf/timeout_minutes: 65/timeout_minutes: 55}"
+    "${ladder_drive}" "${ladder_wf/timeout_minutes: 70/timeout_minutes: 55}"
   # Exactly at the overhead is the passing edge — the bound is "clears it",
   # not "clears it comfortably", and a fixture on the edge is what stops the
   # constant drifting on feel.
   _ladder 'ladder: exactly the derived overhead passes' 0 \
-    "${ladder_drive}" "${ladder_wf/timeout_minutes: 65/timeout_minutes: 62}"
+    "${ladder_drive}" "${ladder_wf/timeout_minutes: 70/timeout_minutes: 67}"
   _ladder 'ladder: one minute inside the derived overhead is REFUSED' 1 \
-    "${ladder_drive}" "${ladder_wf/timeout_minutes: 65/timeout_minutes: 61}"
+    "${ladder_drive}" "${ladder_wf/timeout_minutes: 70/timeout_minutes: 66}"
   # Fail CLOSED on either end going missing: a drive with no Timeout inherits
   # flutter_test's 30 s default, and a retry step with no deadline bounds
   # nothing at all.
   _ladder 'ladder: a drive with no Timeout is REFUSED' 1 \
     'void main() { testWidgets("bg publish", (tester) async {}); }' "${ladder_wf}"
   _ladder 'ladder: a retry step with no timeout_minutes is REFUSED' 1 \
-    "${ladder_drive}" "${ladder_wf/          timeout_minutes: 65
+    "${ladder_drive}" "${ladder_wf/          timeout_minutes: 70
 /}"
   # Non-vacuity for the parser: a Timeout that lives only in a COMMENT is not
   # a Timeout. `code_view` is what makes that true, and nothing else here
@@ -5786,13 +5796,13 @@ EOF
   # numbers — a fixture passing for the wrong reason.
   local ladder_wf_legs='jobs:
   e2e_ios_bg_publish:
-    timeout-minutes: ${{ matrix.live_sync == '"'"'true'"'"' && 175 || 169 }}
+    timeout-minutes: ${{ matrix.live_sync == '"'"'true'"'"' && 230 || 224 }}
     steps:
       - name: Run the lane
-        timeout-minutes: ${{ matrix.live_sync == '"'"'true'"'"' && 135 || 129 }}
+        timeout-minutes: ${{ matrix.live_sync == '"'"'true'"'"' && 145 || 139 }}
         uses: nick-fields/retry@v3
         with:
-          timeout_minutes: ${{ matrix.live_sync == '"'"'true'"'"' && 65 || 62 }}
+          timeout_minutes: ${{ matrix.live_sync == '"'"'true'"'"' && 70 || 67 }}
           max_attempts: 2'
   _ladder 'ladder: the per-leg form passes on BOTH legs' 0 \
     "${ladder_drive_legs}" "${ladder_wf_legs}"
@@ -5810,8 +5820,8 @@ EOF
   _ladder 'ladder: scalar drive against per-leg attempt deadlines is REFUSED' 1 \
     "${ladder_drive}" "${ladder_wf_legs}"
   # --- …and the POLARITY the positional pairing rests on. Both fixtures keep
-  #     every arithmetic pair clearing the overhead (65-40 and 62-37, or 65-37
-  #     and 62-40 — 25/25 and 28/22), so the ONLY thing that can red them is the
+  #     every arithmetic pair clearing the overhead (70-40 and 67-37, or 70-37
+  #     and 67-40 — 30/30 and 33/27), so the ONLY thing that can red them is the
   #     condition. This is the hole the count check leaves: equal counts with
   #     inverted conditions means each leg is bounded by the other leg's
   #     deadline, and the live-sync leg ends up holding the poll leg's 37 m
@@ -5825,13 +5835,13 @@ EOF
   # itself rather than off any `matrix.live_sync == 'true'` in the file.
   local ladder_wf_legs_flipped='jobs:
   e2e_ios_bg_publish:
-    timeout-minutes: ${{ matrix.live_sync == '"'"'true'"'"' && 175 || 169 }}
+    timeout-minutes: ${{ matrix.live_sync == '"'"'true'"'"' && 230 || 224 }}
     steps:
       - name: Run the lane
-        timeout-minutes: ${{ matrix.live_sync == '"'"'true'"'"' && 135 || 129 }}
+        timeout-minutes: ${{ matrix.live_sync == '"'"'true'"'"' && 145 || 139 }}
         uses: nick-fields/retry@v3
         with:
-          timeout_minutes: ${{ matrix.live_sync != '"'"'true'"'"' && 65 || 62 }}
+          timeout_minutes: ${{ matrix.live_sync != '"'"'true'"'"' && 70 || 67 }}
           max_attempts: 2'
   _ladder 'ladder: the retry deadline condition negated is REFUSED' 1 \
     "${ladder_drive_legs}" "${ladder_wf_legs_flipped}"

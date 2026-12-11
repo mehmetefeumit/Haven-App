@@ -177,15 +177,19 @@ jobs:
       # delegated to run-ios-sim-scenario.sh, whose retry gate refuses a second
       # attempt unless the previous one was classified as the single admitted
       # infrastructure signature (a post-build, pre-first-test launch/attach
-      # stall). A genuine assertion failure, a refused `simctl` grant, or a
-      # drive that exited 0 without printing its proof marker all stop on
+      # stall). The wrapper reads that same gate before its build, and its exit
+      # trap records any failure of its own that left no verdict as not
+      # retryable, so a genuine assertion failure, a refused `simctl` grant, or
+      # a drive that exited 0 without printing its proof marker all stop on
       # attempt 1 with their own exit code.
       #
       # 35 min/attempt was sized for a COLD run: one full Xcode+pods+aarch64-Rust
       # build (then ~15 min, done ONCE by the harness), one incremental rebuild
       # inside the delegated `flutter test`, and a single ~5 min drive. The
       # pre-build step above now makes the harness's build incremental too; the
-      # cold-build share is headroom. The step cap (75)
+      # cold-build share is headroom, and it also covers the one simulator
+      # re-boot the wrapper's checkpoint may make (at most 5 min, every step
+      # bounded: tooling/e2e/ci/ios-sim-lib.sh). The step cap (75)
       # must exceed max_attempts x timeout_minutes (2 x 35 = 70) plus slack, or
       # the step reaper fires mid-second-attempt and the retry buys nothing.
       #

@@ -615,19 +615,91 @@ ios_retry_gate() {
       return 0
       ;;
     *)
-      # Normalise: 0 would read as success, and a non-numeric rc as a bash error.
-      [[ "${rc}" =~ ^[1-9][0-9]*$ ]] || rc=1
-      (( rc > 255 )) && rc=1
-      echo "ERROR: refusing to retry the iOS scenario. The previous attempt's" \
-           "verdict is '${word}' (${reason}), which is NOT the one retryable" \
-           "signature (a post-build, pre-first-test simulator launch/attach" \
-           "stall). Retrying anything else is how a reproducible failure" \
-           "becomes a green on the second attempt — see" \
-           "tooling/e2e/ci/ios-flake-lib.sh." >&2
-      echo "       Failing immediately with the original exit code ${rc}." >&2
-      return "${rc}"
+      _ios_retry_refuse "${word}" "${rc}" "${reason}"
       ;;
   esac
+}
+
+# _ios_retry_refuse <word> <rc> <reason> — say why attempt 2 may not run, and
+# return the exit code it must exit with.
+_ios_retry_refuse() {
+  local word="$1" rc="$2" reason="$3"
+  # Normalise: 0 would read as success, and a non-numeric rc as a bash error.
+  [[ "${rc}" =~ ^[1-9][0-9]*$ ]] || rc=1
+  (( rc > 255 )) && rc=1
+  echo "ERROR: refusing to retry the iOS scenario. The previous attempt's" \
+       "verdict is '${word}' (${reason}), which is NOT the one retryable" \
+       "signature (a post-build, pre-first-test simulator launch/attach" \
+       "stall). Retrying anything else is how a reproducible failure" \
+       "becomes a green on the second attempt — see" \
+       "tooling/e2e/ci/ios-flake-lib.sh." >&2
+  echo "       Failing immediately with the original exit code ${rc}." >&2
+  return "${rc}"
+}
+
+# ---------------------------------------------------------------------------
+# Lane wrappers (run-b7-ios-auth-tier.sh, run-b4-ios-real-gps.sh,
+# run-ios-bg-publish.sh) delegate their drive to run-ios-sim-scenario.sh, whose
+# gate guards only the drive. Their own checks run after a drive that PASSED
+# and cleared its verdict — B7's tier discrimination, a missing proof marker,
+# bg-publish's wire probe seeing a kind-445 after consent was withdrawn — or
+# before the drive ever ran (build, install, grant). Either way attempt 1 left
+# no verdict, and `nick-fields/retry` ran attempt 2, which could go green.
+# ---------------------------------------------------------------------------
+
+# ios_wrapper_gate <verdict-file> — the wrapper's gate, called before its
+# build. It only READS: the delegate's own ios_retry_gate stamps `unproven` and
+# consumes `retryable`, so a wrapper that consumed it first would leave the
+# delegate refusing the one sanctioned retry.
+ios_wrapper_gate() {
+  local file="$1" word
+  word="$(ios_retry_verdict_field "${file}" 1)"
+  case "${word}" in
+    absent|retryable) return 0 ;;
+  esac
+  _ios_retry_refuse "${word}" "$(ios_retry_verdict_field "${file}" 2)" \
+    "$(ios_retry_verdict_field "${file}" 3)"
+}
+
+# ios_wrapper_exit_verdict <verdict-file> <rc> — the wrapper's EXIT trap. A
+# failure that left no verdict is recorded as not retryable; a verdict the
+# delegate left is its classification of this attempt's drive, and is kept.
+# rc 3 is the lanes' IOS-SIM-INFRA (tooling/e2e/ci/ios-sim-lib.sh), recorded
+# under its own word so attempt 2's refusal names it.
+ios_wrapper_exit_verdict() {
+  local file="$1" rc="$2"
+  (( rc != 0 )) && [[ ! -f "${file}" ]] || return 0
+  if (( rc == 3 )); then
+    ios_retry_record "${file}" infrastructure 3 \
+      "IOS-SIM-INFRA: the simulator was lost and could not be recovered on this runner"
+  else
+    ios_retry_record "${file}" genuine "${rc}" \
+      "the lane's own checks failed outside a retryable drive (rc=${rc})"
+  fi
+}
+
+# ios_wrapper_wiring_ok <wrapper> — do the wrapper's own lines call the gate
+# before its build, and install the exit trap before anything else can exit?
+# Read from the source, below its `# Real run` banner with comments stripped,
+# because a trap that is missing or late has no runtime signal until the
+# re-roll it lets through. The trap must read `$?` before anything it runs
+# beside it can change it.
+ios_wrapper_wiring_ok() {
+  local run usage_n fi_n gate_n trap_n build_n
+  local gate='ios_wrapper_gate "${VERDICT_FILE}" || exit $?'
+  run="$(sed -n '/^# Real run$/,$p' "$1" | grep -v '^[[:space:]]*#')"
+  usage_n="$(grep -nF 'SIM_UDID="${1:-}"' <<<"${run}" | head -n 1 | cut -d: -f1 || true)"
+  [[ -n "${usage_n}" ]] || return 1
+  fi_n="$(sed -n "${usage_n},\$p" <<<"${run}" | grep -nx 'fi' | head -n 1 | cut -d: -f1 || true)"
+  [[ -n "${fi_n}" ]] || return 1
+  fi_n=$(( usage_n + fi_n - 1 ))
+  gate_n="$(grep -nxF "${gate}" <<<"${run}" | head -n 1 | cut -d: -f1 || true)"
+  trap_n="$(grep -nxE "trap 'ios_wrapper_exit_verdict \"\\\$\\{VERDICT_FILE\\}\" \\\$\\?(; [a-z_]+)*' EXIT" \
+              <<<"${run}" | head -n 1 | cut -d: -f1 || true)"
+  build_n="$(grep -n '^flutter build ios' <<<"${run}" | head -n 1 | cut -d: -f1 || true)"
+  [[ -n "${gate_n}" && -n "${trap_n}" && -n "${build_n}" ]] || return 1
+  (( fi_n < gate_n && gate_n < trap_n && trap_n < build_n )) || return 1
+  ! sed -n "$(( fi_n + 1 )),$(( trap_n - 1 ))p" <<<"${run}" | grep -vxF "${gate}" | grep -q 'exit'
 }
 
 # ---------------------------------------------------------------------------
@@ -1319,6 +1391,153 @@ ios_flake_lib_self_test() {
     fi
   done
 
+  # (W1) THE WRAPPER GATE ONLY READS. Attempt 1 finds no verdict and must
+  #      proceed WITHOUT stamping one: the delegate's own gate stamps it, and a
+  #      wrapper-made `unproven` would be indistinguishable from a dead drive.
+  ios_retry_clear "${vf}"
+  gate_rc=0
+  ios_wrapper_gate "${vf}" >/dev/null 2>&1 || gate_rc=$?
+  if (( gate_rc != 0 )) || [[ -f "${vf}" ]]; then
+    echo "SELF-TEST FAIL (W1): the wrapper gate blocked attempt 1 or wrote a" \
+         "verdict (rc=${gate_rc})" >&2
+    fail=1
+  fi
+
+  # (W2) A classified stall proceeds and is left for the delegate's gate to
+  #      consume — byte for byte, or the one sanctioned retry is refused there.
+  ios_retry_record "${vf}" retryable 1 "post-build, pre-first-test stall"
+  local before
+  before="$(cat "${vf}")"
+  gate_rc=0
+  ios_wrapper_gate "${vf}" >/dev/null 2>&1 || gate_rc=$?
+  if (( gate_rc != 0 )) || [[ "$(cat "${vf}")" != "${before}" ]]; then
+    echo "SELF-TEST FAIL (W2): the wrapper gate refused or rewrote a retryable" \
+         "verdict (rc=${gate_rc})" >&2
+    fail=1
+  fi
+
+  # (W3) Everything else is refused with the recorded rc, never 0.
+  local word
+  for word in genuine unproven infrastructure malformed; do
+    if [[ "${word}" == malformed ]]; then
+      : > "${vf}"
+    else
+      ios_retry_record "${vf}" "${word}" 7 "fixture"
+    fi
+    gate_rc=0
+    ios_wrapper_gate "${vf}" >/dev/null 2>&1 || gate_rc=$?
+    if (( gate_rc == 0 )) || { [[ "${word}" != malformed ]] && (( gate_rc != 7 )); }; then
+      echo "SELF-TEST FAIL (W3): the wrapper gate let a '${word}' verdict run" \
+           "or lost its rc (rc=${gate_rc})" >&2
+      fail=1
+    fi
+  done
+
+  # (T1) THE RE-ROLL THIS TRAP EXISTS FOR, run as a real EXIT trap in a wrapper
+  #      shaped child: the drive passed and cleared its verdict, then the
+  #      wrapper's own check failed (B7's discrimination, bg-publish's
+  #      WIRE_LEAK). Attempt 2 must be refused with that rc, and the trap must
+  #      not change the exit status the step reports.
+  _ios_wrapper_child() { # <verdict-file> <rc>
+    bash -c 'set -euo pipefail
+      source "$1"
+      trap '"'"'ios_wrapper_exit_verdict "$2" $?'"'"' EXIT
+      exit "$3"' _ "${BASH_SOURCE[0]}" "$1" "$2"
+  }
+  local child_rc
+  ios_retry_clear "${vf}"
+  child_rc=0
+  _ios_wrapper_child "${vf}" 1 || child_rc=$?
+  gate_rc=0
+  ios_wrapper_gate "${vf}" >/dev/null 2>&1 || gate_rc=$?
+  if (( child_rc != 1 || gate_rc != 1 )) \
+     || [[ "$(ios_retry_verdict_field "${vf}" 1)" != genuine ]]; then
+    echo "SELF-TEST FAIL (T1): a wrapper failure with no verdict was not" \
+         "recorded non-retryable (exit ${child_rc}, next gate ${gate_rc})" >&2
+    fail=1
+  fi
+  # …and the delegate's own gate refuses it too, so no path re-rolls it.
+  gate_rc=0
+  ios_retry_gate "${vf}" >/dev/null 2>&1 || gate_rc=$?
+  if (( gate_rc != 1 )); then
+    echo "SELF-TEST FAIL (T1): the delegate's gate let the wrapper's failure retry" >&2
+    fail=1
+  fi
+
+  # (T2) A verdict the delegate left is its classification and is kept: the
+  #      admitted stall stays retryable through the wrapper's exit, and a
+  #      genuine one is not overwritten.
+  for word in retryable genuine; do
+    ios_retry_record "${vf}" "${word}" 1 "delegate's classification"
+    before="$(cat "${vf}")"
+    child_rc=0
+    _ios_wrapper_child "${vf}" 1 || child_rc=$?
+    if (( child_rc != 1 )) || [[ "$(cat "${vf}")" != "${before}" ]]; then
+      echo "SELF-TEST FAIL (T2): the wrapper's exit replaced the delegate's" \
+           "'${word}' verdict" >&2
+      fail=1
+    fi
+  done
+
+  # (T3) A passing wrapper records nothing.
+  ios_retry_clear "${vf}"
+  child_rc=0
+  _ios_wrapper_child "${vf}" 0 || child_rc=$?
+  if (( child_rc != 0 )) || [[ -f "${vf}" ]]; then
+    echo "SELF-TEST FAIL (T3): a passing wrapper left a verdict behind" >&2
+    fail=1
+  fi
+
+  # (T4) rc 3, the simulator lost before any app ran, is recorded under its
+  #      own word and still refused.
+  ios_retry_clear "${vf}"
+  _ios_wrapper_child "${vf}" 3 || true
+  gate_rc=0
+  ios_wrapper_gate "${vf}" >/dev/null 2>&1 || gate_rc=$?
+  if (( gate_rc != 3 )) \
+     || [[ "$(ios_retry_verdict_field "${vf}" 1)" != infrastructure ]]; then
+    echo "SELF-TEST FAIL (T4): rc 3 was not recorded as a refused" \
+         "'infrastructure' verdict (next gate ${gate_rc})" >&2
+    fail=1
+  fi
+
+  # (T5) THE WIRING the trap needs, read from a wrapper's source: the passing
+  #      shape, and each way of getting it wrong that no run would report.
+  _ios_wrapper_shape() { # <gate line> <trap line> <line between them>
+    printf '%s\n' '# Real run' 'SIM_UDID="${1:-}"' 'if [[ -z "${SIM_UDID}" ]]; then' \
+      '  exit 2' 'fi' 'VERDICT_FILE="$(ios_retry_verdict_file "${SCENARIO_FILE}")"' \
+      "$1" "$3" "$2" '[[ -n "${HAVEN_LIVE_SYNC:-}" ]] || exit 2' 'flutter build ios \' \
+      > "${tmp}/wrapper.sh"
+  }
+  local gate_line trap_line between
+  local good_gate='ios_wrapper_gate "${VERDICT_FILE}" || exit $?'
+  local good_trap="trap 'ios_wrapper_exit_verdict \"\${VERDICT_FILE}\" \$?' EXIT"
+  local shape want got
+  for shape in \
+    "pass~${good_gate}~${good_trap}~DRIP_PID=" \
+    "pass~${good_gate}~trap 'ios_wrapper_exit_verdict \"\${VERDICT_FILE}\" \$?; bgp_stop_drip' EXIT~DRIP_PID=" \
+    "fail~${good_gate}~${good_trap}~[[ -n \"\${X:-}\" ]] || exit 2" \
+    "fail~${good_gate}~trap 'bgp_stop_drip; ios_wrapper_exit_verdict \"\${VERDICT_FILE}\" \$?' EXIT~DRIP_PID=" \
+    "fail~${good_gate}~trap bgp_stop_drip EXIT~DRIP_PID=" \
+    "fail~ios_wrapper_gate \"\${VERDICT_FILE}\" || true~${good_trap}~DRIP_PID="; do
+    IFS='~' read -r want gate_line trap_line between <<<"${shape}"
+    _ios_wrapper_shape "${gate_line}" "${trap_line}" "${between}"
+    got=pass
+    ios_wrapper_wiring_ok "${tmp}/wrapper.sh" || got=fail
+    if [[ "${got}" != "${want}" ]]; then
+      echo "SELF-TEST FAIL (T5): the wiring check said ${got} for: ${gate_line} /" \
+           "${between} / ${trap_line}" >&2
+      fail=1
+    fi
+  done
+  # …and the gate after the build is refused.
+  printf '%s\n' '# Real run' 'SIM_UDID="${1:-}"' 'if [[ -z "${SIM_UDID}" ]]; then' 'fi' \
+    'flutter build ios \' "${good_gate}" "${good_trap}" > "${tmp}/wrapper.sh"
+  if ios_wrapper_wiring_ok "${tmp}/wrapper.sh"; then
+    echo "SELF-TEST FAIL (T5): a gate read after the build was accepted" >&2
+    fail=1
+  fi
+
   # (G7) Per-SCENARIO isolation: e2e-ios.yml runs two scenarios in one job, and
   #      the first one's leftover verdict must not gate the second.
   local vf2
@@ -1338,13 +1557,15 @@ ios_flake_lib_self_test() {
     echo "ios-flake-lib.sh --self-test: FAILED" >&2
     return 1
   fi
-  echo "ios-flake-lib.sh --self-test: all 31 predicate + 8 gate + 9 recording fixtures passed" \
+  echo "ios-flake-lib.sh --self-test: all 31 predicate + 8 gate + 9 recording + 18 wrapper fixtures passed" \
        "(the one admitted stall retries in each of its spellings — our watchdog's," \
        "flutter_tools' own failed attach and flutter test's VM-service timeout," \
        "the last only while nothing else reports a failure and failing closed when it cannot be judged — including when the transcript" \
        "opens with the reporter's pre-build suite load; genuine failures," \
        "vacuous suites, build failures, a started suite, empty/absent logs and" \
-       "unattributed silence do not)."
+       "unattributed silence do not; a lane wrapper's gate only reads, and its" \
+       "exit trap makes any failure that left no verdict non-retryable while" \
+       "keeping the delegate's own, wired before the build and before any exit)."
   return 0
 }
 

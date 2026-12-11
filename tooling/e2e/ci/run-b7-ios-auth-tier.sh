@@ -107,6 +107,11 @@
 # Everything else — the first-test watchdog, the narrowed retry gate, the
 # secret-leak scan — is inherited by delegating each run to
 # `run-ios-sim-scenario.sh` rather than reimplementing `flutter test` here.
+# This script reads that same gate before its build, and its EXIT trap records
+# any failure of its own that left no verdict — the discrimination gate, a
+# missing proof — so attempt 2 runs only after the one admitted stall
+# (ios-flake-lib.sh). Each tier run checks the simulator is still Booted before
+# installing; only the job's first check may boot it again (ios-sim-lib.sh).
 #
 # # Scope boundary (stated so nobody over-reads a green)
 #
@@ -135,15 +140,22 @@
 #
 # Exit status:
 #   0  both tiers were granted, observed and behaved honestly
-#   1  a drive run failed, the two runs did not discriminate the tiers, or a
-#      drive exited 0 without printing both of its terminal proofs
+#   1  a drive run failed, the two runs did not discriminate the tiers, a
+#      drive exited 0 without printing both of its terminal proofs, or the
+#      simulator was lost after an app ran on it (IOS-SIM-LOST)
 #   2  usage / harness misconfiguration (including: this Xcode cannot grant
 #      `location-always`, so the lane cannot be run at all)
+#   3  IOS-SIM-INFRA: the simulator was lost before any app ran on it and
+#      could not be booted again (tooling/e2e/ci/ios-sim-lib.sh)
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly SCRIPT_DIR
+# shellcheck source=tooling/e2e/ci/ios-flake-lib.sh
+source "${SCRIPT_DIR}/ios-flake-lib.sh"
+# shellcheck source=tooling/e2e/ci/ios-sim-lib.sh
+source "${SCRIPT_DIR}/ios-sim-lib.sh"
 
 # The drive target, relative to haven/ (the shared runner resolves it there).
 readonly SCENARIO_FILE="integration_test/b7_ios_auth_tier_test.dart"
@@ -512,17 +524,38 @@ Usage: simctl privacy <device> <action> <service> [<bundle identifier>]
     && (( floor >= 1 && floor <= skeleton )) || rc=1
   _check "H2 the sealed drive floor stays within the shared runner's host skeleton" 0 "${rc}"
 
+  # --- (H3) STRUCTURAL: attempt 2 is gated here too. The gate is read before
+  #     the build, and the exit trap is installed with it, before anything else
+  #     can exit, so a failure of this script's own (the discrimination gate, a
+  #     missing proof) leaves a verdict that refuses attempt 2 instead of
+  #     letting it re-roll a green.
+  rc=0
+  ios_wrapper_wiring_ok "${BASH_SOURCE[0]}" || rc=1
+  _check "H3 the retry gate precedes the build and the exit trap precedes every exit" 0 "${rc}"
+
+  # --- (H4) STRUCTURAL: each tier run checks the simulator before touching
+  #     it, and a lost simulator ends the run with the checkpoint's own rc.
+  body="$(sed -n '/^run_tier() {/,/^}/p' "${BASH_SOURCE[0]}" | grep -v '^[[:space:]]*#')"
+  local ckpt_n first_sim_n
+  ckpt_n="$(grep -nxF '  ios_sim_checkpoint "${SIM_UDID}" || return $?' <<<"${body}" | cut -d: -f1 || true)"
+  first_sim_n="$(grep -nE 'xcrun simctl (uninstall|install|privacy)' <<<"${body}" | head -n 1 | cut -d: -f1 || true)"
+  rc=0
+  [[ -n "${ckpt_n}" && -n "${first_sim_n}" ]] && (( ckpt_n < first_sim_n )) || rc=1
+  _check "H4 run_tier checks the simulator before uninstall, install and grant" 0 "${rc}"
+
   if (( fail != 0 )); then
     echo "run-b7-ios-auth-tier.sh --self-test: FAILED" >&2
     return 1
   fi
-  echo "run-b7-ios-auth-tier.sh --self-test: all 25 fixtures passed (simctl" \
+  echo "run-b7-ios-auth-tier.sh --self-test: all 27 fixtures passed (simctl" \
        "support is probed not assumed; the tier parser reports missing and" \
        "conflict distinctly; the discrimination gate rejects identical," \
        "swapped and absent observations; the completion gate refuses a" \
        "run that exited 0 without printing both terminal proofs in BOTH tier" \
-       "logs; each tier run resets the relay as well as the device; and this" \
-       "lane's drive floor stays within the shared runner's host skeleton)."
+       "logs; each tier run resets the relay as well as the device; this" \
+       "lane's drive floor stays within the shared runner's host skeleton;" \
+       "attempt 2 is gated before the build with every exit trapped; and each" \
+       "tier run checks the simulator before installing)."
   return 0
 }
 
@@ -540,6 +573,11 @@ if [[ -z "${SIM_UDID}" || $# -gt 1 ]]; then
   echo "ERROR: usage: $0 <simulator-udid>  |  $0 --self-test" >&2
   exit 2
 fi
+
+VERDICT_FILE="$(ios_retry_verdict_file "${SCENARIO_FILE}")"
+readonly VERDICT_FILE
+ios_wrapper_gate "${VERDICT_FILE}" || exit $?
+trap 'ios_wrapper_exit_verdict "${VERDICT_FILE}" $?' EXIT
 
 readonly RELAY_URL="${HAVEN_E2E_RELAY:-ws://localhost:7777}"
 
@@ -678,6 +716,8 @@ run_tier() {
     echo "       tier against the previous tier's leftover events." >&2
     return 2
   fi
+
+  ios_sim_checkpoint "${SIM_UDID}" || return $?
 
   xcrun simctl uninstall "${SIM_UDID}" "${BUNDLE_ID}" >/dev/null 2>&1 || true
 
