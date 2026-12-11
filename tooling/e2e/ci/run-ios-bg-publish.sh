@@ -346,10 +346,10 @@
 # `run-ios-sim-scenario.sh` rather than reimplementing `flutter test` here.
 # This script reads that same gate before its build, and its EXIT trap records
 # any failure of its own that left no verdict — a kind-445 inside P3's settle
-# window after a drive that passed, above all — so attempt 2 runs only after
-# the one admitted stall (ios-flake-lib.sh). Before installing it checks the
-# simulator is still Booted; only the job's first such check may boot it again
-# (ios-sim-lib.sh).
+# window after a drive that passed, above all, and a timeout's SIGTERM — so
+# attempt 2 runs only after the one admitted stall (ios-flake-lib.sh). Before
+# installing it checks the simulator is still Booted; only the job's first such
+# check may boot it again (ios-sim-lib.sh).
 #
 # Usage:
 #   run-ios-bg-publish.sh <simulator-udid>
@@ -2351,7 +2351,7 @@ ${DISARMED_MARKER}")"
   #     that shows only on some runs into a green.
   rc=0
   ios_wrapper_wiring_ok "${BASH_SOURCE[0]}" || rc=1
-  _check "H16 the retry gate precedes the build and the exit trap precedes every exit" \
+  _check "H16 the retry gate precedes the build and the exit and signal traps precede every exit" \
     0 "${rc}"
 
   # --- (H17) STRUCTURAL: the simulator is checked before anything touches it
@@ -2563,6 +2563,8 @@ bgp_stop_drip() {
   return 0
 }
 trap 'ios_wrapper_exit_verdict "${VERDICT_FILE}" $?; bgp_stop_drip' EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
 
 readonly RELAY_URL="${HAVEN_E2E_RELAY:-ws://localhost:7777}"
 

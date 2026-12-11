@@ -109,9 +109,10 @@
 # `run-ios-sim-scenario.sh` rather than reimplementing `flutter test` here.
 # This script reads that same gate before its build, and its EXIT trap records
 # any failure of its own that left no verdict — the discrimination gate, a
-# missing proof — so attempt 2 runs only after the one admitted stall
-# (ios-flake-lib.sh). Each tier run checks the simulator is still Booted before
-# installing; only the job's first check may boot it again (ios-sim-lib.sh).
+# missing proof, a timeout's SIGTERM — so attempt 2 runs only after the one
+# admitted stall (ios-flake-lib.sh). Each tier run checks the simulator is
+# still Booted before installing; only the job's first check may boot it again
+# (ios-sim-lib.sh).
 #
 # # Scope boundary (stated so nobody over-reads a green)
 #
@@ -531,7 +532,7 @@ Usage: simctl privacy <device> <action> <service> [<bundle identifier>]
   #     letting it re-roll a green.
   rc=0
   ios_wrapper_wiring_ok "${BASH_SOURCE[0]}" || rc=1
-  _check "H3 the retry gate precedes the build and the exit trap precedes every exit" 0 "${rc}"
+  _check "H3 the retry gate precedes the build and the exit and signal traps precede every exit" 0 "${rc}"
 
   # --- (H4) STRUCTURAL: each tier run checks the simulator before touching
   #     it, and a lost simulator ends the run with the checkpoint's own rc.
@@ -578,6 +579,8 @@ VERDICT_FILE="$(ios_retry_verdict_file "${SCENARIO_FILE}")"
 readonly VERDICT_FILE
 ios_wrapper_gate "${VERDICT_FILE}" || exit $?
 trap 'ios_wrapper_exit_verdict "${VERDICT_FILE}" $?' EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
 
 readonly RELAY_URL="${HAVEN_E2E_RELAY:-ws://localhost:7777}"
 

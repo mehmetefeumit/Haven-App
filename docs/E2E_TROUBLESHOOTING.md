@@ -2266,7 +2266,7 @@ What it cannot see is listed in the script's header: lookups netd makes on the
 app's behalf (the connection to the address they return is counted), UIDs the
 app hands work to, and a send the kernel refuses for want of a route.
 
-## Failure mode 30 — iOS `IOS-SIM-INFRA` / `IOS-SIM-LOST`
+## Failure mode 30 — iOS `IOS-SIM-INFRA` / `IOS-SIM-UNREAD` / `IOS-SIM-LOST`
 
 The B7 auth-tier, B4 real-GPS and background-publish lanes build on the host
 and then install on the simulator `boot-ios-sim.sh` booted. Twice the simulator
@@ -2280,6 +2280,7 @@ its install:
 |---|---|---|
 | `::warning::IOS-SIM-INFRA: the simulator was '<state>' at the job's first checkpoint … and was booted again` | the job's first checkpoint found it dead before any app ran, and the one re-boot a job gets succeeded (each step bounded, 300 s in all, priced into the lanes' overhead); the lane went on | nothing; the `service restarted since boot` and `host memory free` fields are the evidence if it recurs |
 | `::error::IOS-SIM-INFRA: … did not boot again within …` or `… one re-boot was already spent` or `… is no longer listed by CoreSimulator`, rc 3 | the re-boot failed, the one re-boot was already used, or the device is gone | infrastructure: a human re-runs the job, which gets a fresh runner. Attempt 2 is refused (the wrapper's exit trap records the failure) |
+| `::warning::IOS-SIM-UNREAD: the simulator's state could not be read …` | `simctl list` did not answer within 20 s, or answered in a shape that did not parse | nothing is judged and the lane goes on; if the device really is gone, the install fails on its own, as before this check existed |
 | `::error::IOS-SIM-LOST: the simulator is '<state>', not Booted …`, rc 1 | a later checkpoint (B7's second tier, or attempt 2) found it dead after an app may have run on it | treat it as a product failure first: an app that kills its own simulator is never re-booted into a green. Read the previous drive's transcript |
 
 A drive that fails also prints `iOS E2E — the simulator after the failed drive:
@@ -2289,8 +2290,11 @@ Since the same change, these three lanes keep their own verdict: a failure
 their wrapper finds after the drive (B7's tier discrimination, B4's proof
 marker, the background-publish wire probe's `WIRE_LEAK`) is recorded
 non-retryable by the wrapper's exit trap, so attempt 2 refuses it instead of
-re-rolling it. Only the launch/attach stall `ios-flake-lib.sh` admits is still
-retried.
+re-rolling it. That includes an attempt `nick-fields/retry` killed at its
+timeout: its SIGTERM becomes exit 143 through the wrapper's TERM trap, and an
+attempt that ended before it could record (the next one starts 10 s after the
+kill, without waiting) is refused by the running mark its gate left. Only the
+launch/attach stall `ios-flake-lib.sh` admits is still retried.
 
 ## Known coverage gaps
 

@@ -22,9 +22,12 @@
 # bounded by wall clock and the sum priced into the lanes' overhead
 # (SIM_CKPT_PRICE_SECS). At every later checkpoint an app may have run on it,
 # so a dead simulator is reported and never repaired: re-booting it would
-# re-roll an app that killed its own simulator into a green.
+# re-roll an app that killed its own simulator into a green. A state that
+# could not be read is never judged, at either kind of checkpoint: a slow
+# `simctl list` is not a lost device.
 #
-#   0  Booted (after the one re-boot, if this was the first checkpoint)
+#   0  Booted (after the one re-boot, if this was the first checkpoint), or
+#      not read (IOS-SIM-UNREAD, a warning)
 #   1  IOS-SIM-LOST: not Booted at a later checkpoint, after an app may have
 #      run on it
 #   3  IOS-SIM-INFRA: the re-boot failed, or the device is gone
@@ -74,7 +77,7 @@ SIM_CKPT_PROBE_SECS=5
 # one poll tick of overrun for each of the six bounded calls, inside it.
 SIM_CKPT_PRICE_SECS=300
 
-readonly SIM_CKPT_SELF_TEST_FIXTURES=13
+readonly SIM_CKPT_SELF_TEST_FIXTURES=17
 
 # Overridable ONLY so the self-test runs hermetically, as ios_retry_state_dir.
 ios_sim_state_dir() {
@@ -183,6 +186,14 @@ ios_sim_memory_free() {
   if [[ -n "${pct}" ]]; then echo "${pct}%"; else echo unknown; fi
 }
 
+# A state that could not be read judges nothing: the install that follows
+# fails on its own if the device is really gone, as it did before this check.
+_ios_sim_unread() {
+  echo "::warning::IOS-SIM-UNREAD: the simulator's state could not be read" \
+       "(no answer within ${SIM_CKPT_READ_SECS}s, or one that did not parse);" \
+       "not judged here, and the install goes ahead."
+}
+
 # ios_sim_checkpoint <udid> — see the header.
 ios_sim_checkpoint() {
   local udid="$1" dir first state restarted free
@@ -193,6 +204,7 @@ ios_sim_checkpoint() {
   if [[ -f "${first}" ]]; then
     case "${state}" in
       Booted) return 0 ;;
+      unknown) _ios_sim_unread; return 0 ;;
       absent)
         echo "::error::IOS-SIM-INFRA: the simulator this job booted is no longer" \
              "listed by CoreSimulator. Not retryable on this runner." >&2
@@ -214,6 +226,9 @@ ios_sim_checkpoint() {
   echo used > "${first}"
   case "${state}" in
     Booted) echo handed > "${first}"; return 0 ;;
+    # Handed over unjudged: an app runs on it next, so no later checkpoint may
+    # re-boot it.
+    unknown) echo handed > "${first}"; _ios_sim_unread; return 0 ;;
     absent)
       echo "::error::IOS-SIM-INFRA: the simulator this job booted is no longer" \
            "listed by CoreSimulator. Not retryable on this runner." >&2
@@ -267,7 +282,10 @@ ios_sim_lib_self_test() {
 [[ "$1" == simctl ]] || exit 1
 shift
 case "$1" in
-  list) cat "${FAKE_SIM}/devices.json" ;;
+  list)
+    [[ "${FAKE_LIST:-}" != hang ]] || exec sleep 600
+    cat "${FAKE_SIM}/devices.json"
+    ;;
   boot) echo boot >> "${FAKE_SIM}/events"; exit "${FAKE_BOOT_RC:-0}" ;;
   bootstatus)
     echo bootstatus >> "${FAKE_SIM}/events"
@@ -320,6 +338,7 @@ STUB
              HAVEN_IOS_SIM_STATE_DIR="${tmp}/state" \
              bash -c 'source "$1"
                [[ -z "${TEST_BOOTSTATUS_SECS:-}" ]] || SIM_CKPT_BOOTSTATUS_SECS="${TEST_BOOTSTATUS_SECS}"
+               [[ -z "${TEST_READ_SECS:-}" ]] || SIM_CKPT_READ_SECS="${TEST_READ_SECS}"
                ios_sim_checkpoint "$2"' _ "${BASH_SOURCE[0]}" "${target}" 2>&1)" \
       || rc=$?
     printf '%s\n' "${out}" >> "${out_all}"
@@ -363,18 +382,62 @@ STUB
   check "after a failed re-boot a later checkpoint is IOS-SIM-INFRA, not booted" 3 \
     "boot;bootstatus;" "^::error::IOS-SIM-INFRA: .*one re-boot was already spent"
 
-  # (6) A HUNG wait is cut at its bound, and nothing it started survives.
+  # (6) A HUNG wait is cut at its bound, and nothing it started survives. The
+  #     bound may fire before the stub has recorded its PIDs, so an unrecorded
+  #     one is not a failure here; (6b) proves the tree kill on a tree known
+  #     to exist.
   fixture "\"rt.27-2\":[$(dev "${target}" Shutdown)]"
   check "a hung bootstatus is bounded" 3 "boot;bootstatus;" '^::error::IOS-SIM-INFRA' \
     FAKE_BOOTSTATUS=hang TEST_BOOTSTATUS_SECS=2
   local p stat
+  _ios_sim_dead() { # <pid>
+    stat="$(ps -o stat= -p "$1" 2>/dev/null || true)"
+    [[ -z "${stat}" || "${stat}" == Z* ]]
+  }
   for p in "$(cat "${tmp}/sim/stub.pid" 2>/dev/null)" "$(cat "${tmp}/sim/sleep.pid" 2>/dev/null)"; do
-    stat="$(ps -o stat= -p "${p:-0}" 2>/dev/null || true)"
-    if [[ -z "${p}" ]] || { [[ -n "${stat}" ]] && [[ "${stat}" != Z* ]]; }; then
-      echo "SELF-TEST FAIL: a hung bootstatus left a live process behind (pid '${p}')" >&2
+    if [[ -n "${p}" ]] && ! _ios_sim_dead "${p}"; then
+      echo "SELF-TEST FAIL: a hung bootstatus left a live process behind" >&2
       fail=1
     fi
   done
+
+  # (6b) The tree kill reaches a grandchild. The tree says it exists through a
+  #      FIFO before it is killed; the read's ceiling bounds a failure only.
+  ran=$(( ran + 1 ))
+  local top grandchild=""
+  mkfifo "${tmp}/tree-ready"
+  exec 3<>"${tmp}/tree-ready"
+  bash -c 'sleep 600 & echo "$!" > "$1"; wait' _ "${tmp}/tree-ready" &
+  top=$!
+  read -r -t 60 -u 3 grandchild || true
+  exec 3>&-
+  if [[ -z "${grandchild}" ]]; then
+    kill -KILL "${top}" 2>/dev/null || true
+    wait "${top}" 2>/dev/null || true
+    echo "SELF-TEST FAIL: the tree to kill never started" >&2; fail=1
+  else
+    _ios_sim_kill_tree "${top}"
+    wait "${top}" 2>/dev/null || true
+    if _ios_sim_dead "${top}" && _ios_sim_dead "${grandchild}"; then
+      printf '  PASS the tree kill reaches a grandchild\n'
+    else
+      echo "SELF-TEST FAIL: the tree kill left a process of the tree alive" >&2; fail=1
+      kill -KILL "${grandchild}" 2>/dev/null || true
+    fi
+  fi
+
+  # (U) A state that could not be read is never judged. At the first
+  #     checkpoint the device is handed over without a re-boot, so a later
+  #     loss is IOS-SIM-LOST; at a later one, a slow read is not a loss.
+  fixture "\"rt.27-2\":[$(dev "${target}" Shutdown)]"
+  printf '{"devices":' > "${tmp}/sim/devices.json"
+  check "an unparseable state at the first checkpoint proceeds, unjudged" 0 "" \
+    '^::warning::IOS-SIM-UNREAD'
+  check "a state read that hangs at a later checkpoint proceeds, unjudged" 0 "" \
+    '^::warning::IOS-SIM-UNREAD' FAKE_LIST=hang TEST_READ_SECS=1
+  printf '{"devices":{"rt.27-2":[%s]}}' "$(dev "${target}" Shutdown)" > "${tmp}/sim/devices.json"
+  check "after an unread first checkpoint a later loss is IOS-SIM-LOST" 1 "" \
+    '^::error::IOS-SIM-LOST'
 
   # (7) A device CoreSimulator no longer lists cannot be booted: rc 3.
   fixture "\"rt.27-2\":[$(dev "${other}" Booted)]"

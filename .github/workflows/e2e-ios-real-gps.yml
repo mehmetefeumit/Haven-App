@@ -181,7 +181,11 @@ jobs:
       # trap records any failure of its own that left no verdict as not
       # retryable, so a genuine assertion failure, a refused `simctl` grant, or
       # a drive that exited 0 without printing its proof marker all stop on
-      # attempt 1 with their own exit code.
+      # attempt 1 with their own exit code. A timeout kills the attempt with
+      # SIGTERM (not SIGKILL), which the wrapper's TERM trap turns into exit 143
+      # for that exit trap; an attempt that ends before it could record — still
+      # dying when attempt 2 starts, 10 s later — is refused by the running mark
+      # its gate left (tooling/e2e/ci/ios-flake-lib.sh).
       #
       # 35 min/attempt was sized for a COLD run: one full Xcode+pods+aarch64-Rust
       # build (then ~15 min, done ONCE by the harness), one incremental rebuild

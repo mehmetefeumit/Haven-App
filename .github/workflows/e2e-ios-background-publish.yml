@@ -490,7 +490,11 @@ jobs:
       # assertion failure, a refused `simctl` grant, a failed handshake, a
       # drive that exited 0 without its leg's full proof set, and a kind-445
       # the wire probe saw inside P3's window after a drive that passed all
-      # stop on attempt 1 with their own exit code.
+      # stop on attempt 1 with their own exit code. A timeout kills the attempt
+      # with SIGTERM (not SIGKILL), which the wrapper's TERM trap turns into
+      # exit 143 for that exit trap; an attempt that ends before it could
+      # record — still dying when attempt 2 starts, 10 s later — is refused by
+      # the running mark its gate left (tooling/e2e/ci/ios-flake-lib.sh).
       #
       # Timeout arithmetic, worst case per attempt, and it is PER LEG because
       # the receive planes do not cost the same. Every drive term below is an

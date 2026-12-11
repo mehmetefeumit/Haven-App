@@ -107,9 +107,9 @@
 #
 # Retry discipline: this script reads the delegate's retry gate before its
 # build, and its EXIT trap records any failure of its own that left no verdict,
-# so attempt 2 runs only after the one admitted stall (ios-flake-lib.sh). Before
-# installing it checks the simulator is still Booted; only the job's first such
-# check may boot it again (ios-sim-lib.sh).
+# a timeout's SIGTERM included, so attempt 2 runs only after the one admitted
+# stall (ios-flake-lib.sh). Before installing it checks the simulator is still
+# Booted; only the job's first such check may boot it again (ios-sim-lib.sh).
 #
 # Exit status:
 #   0  a real CoreLocation fix reached a peer, decrypted, unchanged
@@ -381,7 +381,7 @@ Usage: simctl privacy <device> <action> <service> [<bundle identifier>]
   #     its proof marker cannot be re-rolled into a green.
   rc=0
   ios_wrapper_wiring_ok "${BASH_SOURCE[0]}" || rc=1
-  _check "G3 the retry gate precedes the build and the exit trap precedes every exit" 0 "${rc}"
+  _check "G3 the retry gate precedes the build and the exit and signal traps precede every exit" 0 "${rc}"
 
   # --- (G4) The simulator is checked before anything touches it — the
   #     uninstall, install, grant and location seed — and a lost one ends the
@@ -430,6 +430,8 @@ VERDICT_FILE="$(ios_retry_verdict_file "${SCENARIO_FILE}")"
 readonly VERDICT_FILE
 ios_wrapper_gate "${VERDICT_FILE}" || exit $?
 trap 'ios_wrapper_exit_verdict "${VERDICT_FILE}" $?' EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
 
 readonly RELAY_URL="${HAVEN_E2E_RELAY:-ws://localhost:7777}"
 
