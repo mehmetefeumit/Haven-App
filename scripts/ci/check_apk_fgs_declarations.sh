@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# CI guard: the foreground-service types and permissions that ship are a
-# decision, not a side effect of a dependency bump.
+# CI guard: the foreground-service permissions, and which services are typed
+# location, that ship are a decision, not a side effect of a dependency bump.
 #
 # workmanager_android 0.10.x declares FOREGROUND_SERVICE_SHORT_SERVICE and
 # types WorkManager's SystemForegroundService `shortService`, for expedited

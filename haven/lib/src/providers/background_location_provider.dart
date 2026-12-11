@@ -575,8 +575,8 @@ final backgroundServiceLifecycleProvider = Provider<void>((ref) {
 
   // M7-C: register the WorkManager periodic catch-up floor alongside the FGS:
   // the ~15-min periodic task that fires only when the FGS is dead (floor,
-  // not replacement). registerBackgroundCatchup() self-no-ops only if the
-  // compile-time backgroundCatchupEnabled is false.
+  // not replacement). registerBackgroundCatchup() self-no-ops when the
+  // compile-time backgroundCatchupEnabled is false, and off Android.
   // Fire-and-forget: WorkManager registration is idempotent
   // (ExistingPeriodicWorkPolicy.keep) and does not need to complete before
   // the provider returns.
