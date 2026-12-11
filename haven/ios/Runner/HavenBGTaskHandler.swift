@@ -40,6 +40,12 @@ private let HAVEN_BGTASK_LOG = OSLog(subsystem: "haven_ios", category: "bgtask")
 /// significant-change monitoring in `didFinishLaunching`, which is what makes
 /// it a location launch (D4); this class adds no resume path of its own.
 ///
+/// The processing task exists only to relaunch Haven so sharing can resume,
+/// which needs the user's explicit resume consent
+/// (`HavenBackgroundSessionHandler.resumeConsented()`): it is requested only
+/// under that consent, cancelled at the next arm once the consent is gone, and
+/// a processing launch without it completes at once, running nothing.
+///
 /// ## Registration contract (Apple requirement)
 ///
 /// `BGTaskScheduler.register(forTaskWithIdentifier:)` MUST be called before
@@ -54,11 +60,14 @@ private let HAVEN_BGTASK_LOG = OSLog(subsystem: "haven_ios", category: "bgtask")
 ///
 /// ## LIVE since M7-E (gated per call)
 ///
-/// `scheduleNextCatchup()` submits both requests, and is a no-op unless BOTH:
+/// `scheduleNextCatchup()` submits what `requestedIdentifiers` returns: nothing
+/// unless BOTH
 ///   1. The user has enabled background sharing (`haven.background_sharing`
 ///      in UserDefaults/SharedPreferences), AND
 ///   2. `backgroundCatchupEnabled` is mirrored as true in UserDefaults
-///      (`flutter.background_catchup_enabled`).
+///      (`flutter.background_catchup_enabled`);
+/// then the refresh request, and the processing request only while
+/// `resumeConsented()` holds.
 ///
 /// Since M7-E, Dart writes `true` to `flutter.background_catchup_enabled` at
 /// startup, so tasks are submitted once the user enables background sharing.
@@ -91,8 +100,9 @@ private let HAVEN_BGTASK_LOG = OSLog(subsystem: "haven_ios", category: "bgtask")
 ///   - BGTask fires after ~15+ min (OS-discretionary).
 ///   - Channel call reaches Dart handler.
 ///   - No task is submitted when either flag is false (privacy inert).
+///   - No processing task is pending or run without resume consent.
 ///   - Simulator submit() error is swallowed (CI safe).
-final class HavenBGTaskHandler {
+final class HavenBGTaskHandler: NSObject {
   /// The BGTaskScheduler identifier. Must match
   /// `Info.plist → BGTaskSchedulerPermittedIdentifiers → app.haven.catchup`.
   static let taskIdentifier = "app.haven.catchup"
@@ -130,9 +140,6 @@ final class HavenBGTaskHandler {
 
   /// Strong reference to the catch-up trigger channel. Must NOT be weak.
   private var channel: FlutterMethodChannel?
-
-  /// Creates the BGTask handler.
-  init() {}
 
   // MARK: - Registration (unconditional — Apple contract)
 
@@ -214,8 +221,34 @@ final class HavenBGTaskHandler {
 
   // MARK: - Scheduling
 
-  /// Submits the refresh and the processing request when the enable
-  /// predicate holds.
+  /// The requests `scheduleNextCatchup()` submits: none unless the enable
+  /// predicate holds, then the refresh floor, and the processing request only
+  /// under the user's resume consent, since resuming sharing is all it is for.
+  /// `@objc`: RunnerTests drives it through the runtime.
+  @objc(requestedIdentifiersEnabled:resumeConsented:)
+  static func requestedIdentifiers(enabled: Bool, resumeConsented: Bool) -> [String] {
+    guard enabled else { return [] }
+    return resumeConsented ? [taskIdentifier, processingTaskIdentifier] : [taskIdentifier]
+  }
+
+  private static func makeRequest(for identifier: String) -> BGTaskRequest {
+    guard identifier == processingTaskIdentifier else {
+      return BGAppRefreshTaskRequest(identifier: identifier)
+    }
+    let processing = BGProcessingTaskRequest(identifier: identifier)
+    // The launch exists to resume sharing, which publishes: a run with no
+    // network would only spend the idle window.
+    processing.requiresNetworkConnectivity = true
+    // An idle phone left unplugged is the one Haven may have been closed on
+    // longest; requiring power would skip exactly that night.
+    processing.requiresExternalPower = false
+    return processing
+  }
+
+  /// Submits what `requestedIdentifiers` returns for the current predicate
+  /// and consent, and cancels a pending processing request it does not
+  /// return, so a consent withdrawn since the last arm takes back the
+  /// relaunch it allowed.
   ///
   /// Safe to call multiple times — `BGTaskScheduler.submit` with the same
   /// identifier replaces any pending request.
@@ -223,25 +256,17 @@ final class HavenBGTaskHandler {
   /// In the Simulator `submit()` throws `BGTaskScheduler.Error.notPermitted`;
   /// this is swallowed so CI (e2e-ios) does not fail.
   func scheduleNextCatchup() {
-    guard isEnabled() else {
-      // Background sharing off (or a rolled-back build wrote a false
-      // mirror) → submit nothing.
-      return
+    let identifiers = Self.requestedIdentifiers(
+      enabled: isEnabled(),
+      resumeConsented: HavenBackgroundSessionHandler.resumeConsented()
+    )
+    if !identifiers.contains(Self.processingTaskIdentifier) {
+      BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: Self.processingTaskIdentifier)
     }
 
-    let refresh = BGAppRefreshTaskRequest(identifier: Self.taskIdentifier)
-    refresh.earliestBeginDate = Date(timeIntervalSinceNow: Self.minimumFetchInterval)
-    let processing = BGProcessingTaskRequest(identifier: Self.processingTaskIdentifier)
-    processing.earliestBeginDate = Date(timeIntervalSinceNow: Self.minimumFetchInterval)
-    // The launch exists to resume sharing, which publishes: a run with no
-    // network would only spend the idle window.
-    processing.requiresNetworkConnectivity = true
-    // An idle phone left unplugged is the one Haven may have been closed on
-    // longest; requiring power would skip exactly that night.
-    processing.requiresExternalPower = false
-
-    let requests: [BGTaskRequest] = [refresh, processing]
-    for request in requests {
+    for identifier in identifiers {
+      let request = Self.makeRequest(for: identifier)
+      request.earliestBeginDate = Date(timeIntervalSinceNow: Self.minimumFetchInterval)
       do {
         try BGTaskScheduler.shared.submit(request)
         debugLog("BGTask scheduled")
@@ -263,7 +288,8 @@ final class HavenBGTaskHandler {
   ///   1. Reschedule the next task first so the floor persists even if the
   ///      handler is killed by the OS before completion.
   ///   2. Set the expiration handler so `setTaskCompleted` is always called.
-  ///   3. Re-check the enable predicate (C2 durable-intent re-check).
+  ///   3. Re-check the enable predicate (C2 durable-intent re-check), and for
+  ///      a processing launch the resume consent it was requested under.
   ///   4. Record the start for the diagnostic report.
   ///   5. Trigger Dart catch-up via MethodChannel.
   ///   6. Call `setTaskCompleted(success:)`.
@@ -279,6 +305,12 @@ final class HavenBGTaskHandler {
 
     // 3. Durable-intent re-check (C2).
     guard isEnabled() else {
+      task.setTaskCompleted(success: true)
+      return
+    }
+    // A processing request pending from before the consent was withdrawn
+    // still launches once; it may only resume what the user agreed to.
+    guard !(task is BGProcessingTask) || HavenBackgroundSessionHandler.resumeConsented() else {
       task.setTaskCompleted(success: true)
       return
     }

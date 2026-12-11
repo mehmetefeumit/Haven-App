@@ -183,9 +183,10 @@ private let HAVEN_RUNNER_LOG = OSLog(subsystem: "haven_ios", category: "runner")
     // for a significant-change, region or visit event, or for a background
     // refresh or processing task. Monitoring restarts on every launch, so
     // CoreLocation delivers a fix to the SLC delegate (which triggers the
-    // Dart catch-up and noteLocationLaunch), and both BGTasks stay scheduled
-    // on such a launch too. Both calls are no-ops while either UserDefaults
-    // flag is false.
+    // Dart catch-up and noteLocationLaunch), the refresh task stays scheduled
+    // on such a launch too, and the processing task while the resume consent
+    // holds. Neither call schedules anything while either UserDefaults flag is
+    // false.
     slcHandler.startMonitoring()
     bgTaskHandler.scheduleNextCatchup()
 

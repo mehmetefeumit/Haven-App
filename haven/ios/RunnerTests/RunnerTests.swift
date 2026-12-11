@@ -284,6 +284,27 @@ final class RunnerTests: XCTestCase {
     XCTAssertTrue(modes.isSuperset(of: ["location", "fetch", "processing"]))
   }
 
+  /// What the BGTask arm requests: nothing without background sharing, the
+  /// refresh floor with it, and the processing task, which exists only to
+  /// relaunch Haven so sharing can resume, only under the resume consent.
+  func testTheProcessingTaskIsRequestedOnlyUnderTheResumeConsent() throws {
+    let handler = try XCTUnwrap(NSClassFromString("Runner.HavenBGTaskHandler"))
+    let rule = NSSelectorFromString("requestedIdentifiersEnabled:resumeConsented:")
+    let method = try XCTUnwrap(class_getClassMethod(handler, rule))
+    typealias Rule = @convention(c) (AnyObject, Selector, ObjCBool, ObjCBool) -> NSArray
+    let call = unsafeBitCast(method_getImplementation(method), to: Rule.self)
+    func requested(enabled: Bool, resumeConsented: Bool) throws -> [String] {
+      let identifiers = call(handler as AnyObject, rule, ObjCBool(enabled), ObjCBool(resumeConsented))
+      return try XCTUnwrap(identifiers as? [String])
+    }
+
+    XCTAssertEqual(try requested(enabled: false, resumeConsented: false), [])
+    XCTAssertEqual(try requested(enabled: false, resumeConsented: true), [])
+    XCTAssertEqual(try requested(enabled: true, resumeConsented: false), ["app.haven.catchup"])
+    XCTAssertEqual(
+      try requested(enabled: true, resumeConsented: true), ["app.haven.catchup", "app.haven.resume"])
+  }
+
   /// CoreLocation reaches each relaunch delivery through its Objective-C
   /// selector, so a delegate method whose Swift name drifts from the
   /// protocol's compiles and is never called: the visit, the region exit and

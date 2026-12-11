@@ -2547,17 +2547,31 @@ check_bgtask_main_queue() { # <HavenBGTaskHandler.swift>
 # 9f. The second BGTask, a BGProcessingTask (2026-12-11): an independent
 #     launch source iOS runs only while the device is idle, and the one an
 #     Apple DTS engineer says can still run after a force-quit (undocumented).
-#     The one handler is registered for both identifiers, handles any BGTask
-#     (a handler narrowed to BGAppRefreshTask completes a processing task
-#     without running it), and scheduleNextCatchup() submits the processing
-#     request behind the same enable predicate as the refresh one, needing a
-#     network (the launch exists to publish). It adds no resume path: the
-#     launch is a location launch through the significant-change fix
-#     didFinishLaunching's restart delivers (D4).
+#     The one handler is registered for both identifiers and handles any
+#     BGTask (a handler narrowed to BGAppRefreshTask completes a processing
+#     task without running it). It adds no resume path: the launch is a
+#     location launch through the significant-change fix didFinishLaunching's
+#     restart delivers (D4).
+#
+#     It exists only to relaunch Haven so sharing can resume, which needs the
+#     user's explicit consent (owner-directed 2026-12-11: every permission
+#     explicit), so: requestedIdentifiers, the pure rule RunnerTests drives by
+#     its Objective-C name, gives nothing without the enable predicate, the
+#     refresh floor with it, and the processing request only under
+#     resumeConsented(); scheduleNextCatchup() feeds it the live predicate and
+#     the live consent, submits exactly what it returns (the one submit site,
+#     the one place a processing request is built, needing a network and not
+#     external power), and, at its own statement depth, cancels a pending
+#     processing request it did not return, so a consent withdrawn takes the
+#     request back at the next arm; and handleBGTask completes a processing
+#     launch without resumeConsented() at once, after its enable re-check and
+#     before it records a start or invokes the catch-up, since a request
+#     submitted before the withdrawal still launches once.
 check_bgtask_sources() { # <HavenBGTaskHandler.swift>
   local bgt="$1"
   _lf=0
-  local view reg sched enabled_line request_line
+  local view reg rule make sched handler n
+  local consent_line cancel_line loop_line guard_line gate_line rec_line run_line
   view="$(code_view "$bgt")"
   grep -qE '^ *static let processingTaskIdentifier = "app\.haven\.resume"$' <<<"$view" ||
     lfail "$(basename "$bgt") no longer declares 'static let processingTaskIdentifier = \"app.haven.resume\"' — the identifier Info.plist permits"
@@ -2566,15 +2580,47 @@ check_bgtask_sources() { # <HavenBGTaskHandler.swift>
     ! grep -qF 'self.handleBGTask(task)' <<<"$reg" || grep -qF 'as? BGAppRefreshTask' <<<"$view"; then
     lfail "registerBGTask() no longer registers the one handler for both identifiers and hands it every BGTask — an identifier permitted without a handler is an Apple contract breach, and a handler narrowed to BGAppRefreshTask completes the processing launch without its catch-up"
   fi
+
+  rule="$(fn_slice 'static func requestedIdentifiers(enabled: Bool, resumeConsented: Bool) -> [String] {' "$bgt" | flat_code)"
+  grep -qE '^ *@objc\(requestedIdentifiersEnabled:resumeConsented:\)$' <<<"$view" &&
+    [[ "$rule" == ' static func requestedIdentifiers(enabled: Bool, resumeConsented: Bool) -> [String] { guard enabled else { return [] } return resumeConsented ? [taskIdentifier, processingTaskIdentifier] : [taskIdentifier] } ' ]] ||
+    lfail "requestedIdentifiers(enabled:resumeConsented:) is no longer exactly '@objc(requestedIdentifiersEnabled:resumeConsented:)', [] without the enable predicate, else [refresh, processing] under the resume consent and [refresh] without it — the processing task relaunches Haven only to resume sharing, which the user must have agreed to, and RunnerTests reaches the rule by that name"
+
+  make="$(fn_slice 'private static func makeRequest(for identifier: String) -> BGTaskRequest {' "$bgt")"
+  if [[ "$(grep -oF 'BGProcessingTaskRequest(' <<<"$view" | wc -l | tr -d ' ')" != "1" ]] ||
+    ! grep -qE '^ *let processing = BGProcessingTaskRequest\(identifier: identifier\)$' <<<"$make" ||
+    ! grep -qE '^ *processing\.requiresNetworkConnectivity = true$' <<<"$make" ||
+    ! grep -qE '^ *processing\.requiresExternalPower = false$' <<<"$make" ||
+    ! grep -qF 'guard identifier == processingTaskIdentifier else { return BGAppRefreshTaskRequest(identifier: identifier) }' <<<"$(flat_code <<<"$make")"; then
+    lfail "makeRequest(for:) is no longer the one place a BGProcessingTaskRequest is built, for the processing identifier only, needing a network and not external power — the processing launch would run with no network to publish on, or a second construction site could submit it outside the consent rule"
+  fi
+
   sched="$(fn_slice 'func scheduleNextCatchup()' "$bgt")"
-  enabled_line="$(code_line_of 'guard isEnabled\(\) else' <<<"$sched")"
-  request_line="$(code_line_of 'BGProcessingTaskRequest\(identifier: Self\.processingTaskIdentifier\)' <<<"$sched")"
-  if [[ -z "$enabled_line" || -z "$request_line" ]] || (( enabled_line >= request_line )) ||
-    ! grep -qE '^ *processing\.requiresNetworkConnectivity = true$' <<<"$sched" ||
-    ! grep -qE '^ *processing\.requiresExternalPower = false$' <<<"$sched" ||
-    ! grep -qE '^ *let requests: \[BGTaskRequest\] = \[refresh, processing\]$' <<<"$sched" ||
-    ! grep -qF 'try BGTaskScheduler.shared.submit(request)' <<<"$(brace_block 'for request in requests {' <<<"$sched")"; then
-    lfail "scheduleNextCatchup() no longer submits, behind its isEnabled() guard, a BGProcessingTaskRequest for processingTaskIdentifier that needs a network and not external power, beside the refresh request — the processing launch would be lost, run with no network to publish on, or be submitted without background sharing on"
+  n="$(grep -oF 'BGTaskScheduler.shared.submit(' <<<"$view" | wc -l | tr -d ' ')"
+  if [[ "$n" != "1" ]] ||
+    ! grep -qF ' let identifiers = Self.requestedIdentifiers( enabled: isEnabled(), resumeConsented: HavenBackgroundSessionHandler.resumeConsented() ) ' <<<"$(flat_code <<<"$sched")" ||
+    ! grep -qF '{ let request = Self.makeRequest(for: identifier) request.earliestBeginDate = Date(timeIntervalSinceNow: Self.minimumFetchInterval) do { try BGTaskScheduler.shared.submit(request)' <<<"$(brace_block 'for identifier in identifiers {' <<<"$sched" | flat_code)"; then
+    lfail "scheduleNextCatchup() no longer submits, at the one submit site, exactly what requestedIdentifiers returns for isEnabled() and HavenBackgroundSessionHandler.resumeConsented() (${n} submit site(s)) — a processing request submitted outside that rule relaunches Haven to resume sharing the user never agreed to"
+  fi
+  sched="$(stmt_lines <<<"$sched")"
+  consent_line="$(stmt_at 'let identifiers = Self\.requestedIdentifiers\($' <<<"$sched")"
+  cancel_line="$(stmt_at 'if !identifiers\.contains\(Self\.processingTaskIdentifier\) \{$' <<<"$sched")"
+  loop_line="$(stmt_at 'for identifier in identifiers \{$' <<<"$sched")"
+  if [[ -z "$consent_line" || -z "$cancel_line" || -z "$loop_line" ]] ||
+    (( consent_line >= cancel_line || cancel_line >= loop_line )) ||
+    [[ "$(brace_block 'if !identifiers.contains(Self.processingTaskIdentifier) {' <<<"$(fn_slice 'func scheduleNextCatchup()' "$bgt")" | flat_code)" != '{ BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: Self.processingTaskIdentifier) } ' ]]; then
+    lfail "scheduleNextCatchup() no longer, at its own statement depth between reading the rule and submitting, cancels the pending processing request whenever the rule did not return it (rule line ${consent_line:-none}, cancel ${cancel_line:-none}, submit loop ${loop_line:-none}) — a request submitted under a consent since withdrawn would still relaunch Haven to resume sharing"
+  fi
+
+  handler="$(fn_slice 'private func handleBGTask(_ task: BGTask) {' "$bgt" | stmt_lines)"
+  guard_line="$(stmt_at 'guard isEnabled\(\) else \{$' <<<"$handler")"
+  gate_line="$(stmt_at 'guard !\(task is BGProcessingTask\) \|\| HavenBackgroundSessionHandler\.resumeConsented\(\) else \{$' <<<"$handler")"
+  rec_line="$(stmt_at 'HavenBackgroundStarts\.record\(' <<<"$handler")"
+  run_line="$(stmt_at 'channel\.invokeMethod\("runCatchup"' <<<"$handler")"
+  if [[ -z "$guard_line" || -z "$gate_line" || -z "$rec_line" || -z "$run_line" ]] ||
+    (( guard_line >= gate_line || gate_line >= rec_line || gate_line >= run_line )) ||
+    [[ "$(brace_block 'guard !(task is BGProcessingTask) || HavenBackgroundSessionHandler.resumeConsented() else {' <<<"$(fn_slice 'private func handleBGTask(_ task: BGTask) {' "$bgt")" | flat_code)" != '{ task.setTaskCompleted(success: true) return } ' ]]; then
+    lfail "handleBGTask no longer, at its own statement depth after the enable re-check and before it records a start or invokes runCatchup, completes a processing launch without resumeConsented() at once (enable line ${guard_line:-none}, consent ${gate_line:-none}, record ${rec_line:-none}, catch-up ${run_line:-none}) — a processing request submitted before the consent was withdrawn would still run the catch-up"
   fi
   return "$_lf"
 }
@@ -2983,8 +3029,8 @@ check_scene_hops "$SCENE_DELEGATE" "$APP_DELEGATE" || FAILED=1
 check_one_engine "$RUNNER_DIR" "$PLIST" "$PBXPROJ" || FAILED=1
 # 9e. The BGTask launch handler runs on the main queue.
 check_bgtask_main_queue "$BGTASK_HANDLER" || FAILED=1
-# 9f. The BGProcessingTask: both identifiers on the one handler, submitted
-#     behind the same predicate, needing a network.
+# 9f. The BGProcessingTask: both identifiers on the one handler, requested,
+#     kept pending and run only under the resume consent, needing a network.
 check_bgtask_sources "$BGTASK_HANDLER" || FAILED=1
 # 9g. The diagnostic record of background starts, consent-gated and cleared
 #     at opt-out.
@@ -3241,7 +3287,7 @@ fi
 # hide under the slack.
 # ---------------------------------------------------------------------------
 self_test() {
-  local -r SELF_TEST_FIXTURES=405
+  local -r SELF_TEST_FIXTURES=419
   local tmp fails=0 checked=0
   tmp="$(mktemp -d)"
   # shellcheck disable=SC2064
@@ -7162,7 +7208,7 @@ P3_PROVEN_BY_HOST=1" "${p3_probe}" "${p3_drive}" "${p3_constants}"
   func registerBGTask() {')"
 
   # --- check_bgtask_sources (9f) ---------------------------------------------
-  local fx_src='final class HavenBGTaskHandler {
+  local fx_src='final class HavenBGTaskHandler: NSObject {
   static let taskIdentifier = "app.haven.catchup"
   static let processingTaskIdentifier = "app.haven.resume"
 
@@ -7181,20 +7227,58 @@ P3_PROVEN_BY_HOST=1" "${p3_probe}" "${p3_drive}" "${p3_constants}"
     }
   }
 
-  func scheduleNextCatchup() {
-    guard isEnabled() else {
-      return
+  @objc(requestedIdentifiersEnabled:resumeConsented:)
+  static func requestedIdentifiers(enabled: Bool, resumeConsented: Bool) -> [String] {
+    guard enabled else { return [] }
+    return resumeConsented ? [taskIdentifier, processingTaskIdentifier] : [taskIdentifier]
+  }
+
+  private static func makeRequest(for identifier: String) -> BGTaskRequest {
+    guard identifier == processingTaskIdentifier else {
+      return BGAppRefreshTaskRequest(identifier: identifier)
     }
-    let refresh = BGAppRefreshTaskRequest(identifier: Self.taskIdentifier)
-    let processing = BGProcessingTaskRequest(identifier: Self.processingTaskIdentifier)
+    let processing = BGProcessingTaskRequest(identifier: identifier)
     processing.requiresNetworkConnectivity = true
     processing.requiresExternalPower = false
-    let requests: [BGTaskRequest] = [refresh, processing]
-    for request in requests {
+    return processing
+  }
+
+  func scheduleNextCatchup() {
+    let identifiers = Self.requestedIdentifiers(
+      enabled: isEnabled(),
+      resumeConsented: HavenBackgroundSessionHandler.resumeConsented()
+    )
+    if !identifiers.contains(Self.processingTaskIdentifier) {
+      BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: Self.processingTaskIdentifier)
+    }
+
+    for identifier in identifiers {
+      let request = Self.makeRequest(for: identifier)
+      request.earliestBeginDate = Date(timeIntervalSinceNow: Self.minimumFetchInterval)
       do {
         try BGTaskScheduler.shared.submit(request)
       } catch {
       }
+    }
+  }
+
+  private func handleBGTask(_ task: BGTask) {
+    scheduleNextCatchup()
+    guard isEnabled() else {
+      task.setTaskCompleted(success: true)
+      return
+    }
+    guard !(task is BGProcessingTask) || HavenBackgroundSessionHandler.resumeConsented() else {
+      task.setTaskCompleted(success: true)
+      return
+    }
+    HavenBackgroundStarts.record(task is BGProcessingTask ? "processing" : "refresh")
+    guard let channel = self.channel else {
+      task.setTaskCompleted(success: false)
+      return
+    }
+    channel.invokeMethod("runCatchup", arguments: nil) { [weak task] result in
+      task?.setTaskCompleted(success: true)
     }
   }
 }'
@@ -7205,23 +7289,82 @@ P3_PROVEN_BY_HOST=1" "${p3_probe}" "${p3_drive}" "${p3_constants}"
     ( check_bgtask_sources "${tmp}/HavenBGTaskHandler.swift" ) >/dev/null 2>&1 || got=$?
     _record "$1" "$2" "${got}"
   }
+  local fx_src_gate='    guard !(task is BGProcessingTask) || HavenBackgroundSessionHandler.resumeConsented() else {
+      task.setTaskCompleted(success: true)
+      return
+    }
+'
+  local fx_src_cancel='    if !identifiers.contains(Self.processingTaskIdentifier) {
+      BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: Self.processingTaskIdentifier)
+    }
+'
   _src 'BGTask sources: today'"'"'s tree passes' 0 "${fx_src}"
   _src 'BGTask sources: the processing identifier drifts from Info.plist' 1 \
     "$(_lit "${fx_src}" '"app.haven.resume"' '"app.haven.process"')"
   _src 'BGTask sources: only the refresh identifier registered' 1 \
-    "$(_lit "${fx_src}" '[Self.taskIdentifier, Self.processingTaskIdentifier]' '[Self.taskIdentifier]')"
+    "$(_lit "${fx_src}" '[Self.taskIdentifier, Self.processingTaskIdentifier] {' '[Self.taskIdentifier] {')"
   _src 'BGTask sources: the handler narrowed to a refresh task' 1 \
     "$(_lit "$(_lit "${fx_src}" '        guard let self = self else {' '        guard let self = self, let refreshTask = task as? BGAppRefreshTask else {')" '        self.handleBGTask(task)' '        self.handleBGTask(refreshTask)')"
-  _src 'BGTask sources: the processing request built ahead of the enable guard' 1 \
-    "$(_lit "$(_lit "${fx_src}" '    let processing = BGProcessingTaskRequest(identifier: Self.processingTaskIdentifier)
-' '')" '    guard isEnabled() else {' '    let processing = BGProcessingTaskRequest(identifier: Self.processingTaskIdentifier)
-    guard isEnabled() else {')"
   _src 'BGTask sources: the processing task runs with no network' 1 \
     "$(_lit "${fx_src}" 'requiresNetworkConnectivity = true' 'requiresNetworkConnectivity = false')"
   _src 'BGTask sources: the processing task waits for external power' 1 \
     "$(_lit "${fx_src}" 'requiresExternalPower = false' 'requiresExternalPower = true')"
-  _src 'BGTask sources: the processing request never submitted' 1 \
-    "$(_lit "${fx_src}" '= [refresh, processing]' '= [refresh]')"
+  _src 'BGTask sources: the rule requests the processing task without the consent' 1 \
+    "$(_lit "${fx_src}" 'return resumeConsented ? [taskIdentifier, processingTaskIdentifier] : [taskIdentifier]' 'return [taskIdentifier, processingTaskIdentifier]')"
+  _src 'BGTask sources: the rule requests something without the enable predicate' 1 \
+    "$(_lit "${fx_src}" '    guard enabled else { return [] }
+' '')"
+  _src 'BGTask sources: the rule lost the name RunnerTests reaches it by' 1 \
+    "$(_lit "${fx_src}" '  @objc(requestedIdentifiersEnabled:resumeConsented:)
+' '')"
+  _src 'BGTask sources: the arm hands the rule a consent the user never gave' 1 \
+    "$(_lit "${fx_src}" 'resumeConsented: HavenBackgroundSessionHandler.resumeConsented()
+    )' 'resumeConsented: true
+    )')"
+  _src 'BGTask sources: the arm submits both requests unconditionally' 1 \
+    "$(_lit "${fx_src}" '    for identifier in identifiers {' '    for identifier in [Self.taskIdentifier, Self.processingTaskIdentifier] {')"
+  _src 'BGTask sources: a second submit site outside the rule' 1 \
+    "$(_lit "${fx_src}" '    if !identifiers.contains(' '    try? BGTaskScheduler.shared.submit(Self.makeRequest(for: Self.processingTaskIdentifier))
+    if !identifiers.contains(')"
+  _src 'BGTask sources: a processing request built outside makeRequest' 1 \
+    "$(_lit "${fx_src}" '    if !identifiers.contains(' '    let extra = BGProcessingTaskRequest(identifier: Self.processingTaskIdentifier)
+    if !identifiers.contains(')"
+  _src 'BGTask sources: no cancel when the rule drops the processing request' 1 \
+    "$(_lit "${fx_src}" "${fx_src_cancel}" '')"
+  _src 'BGTask sources: the cancel takes back the refresh request instead' 1 \
+    "$(_lit "${fx_src}" 'cancel(taskRequestWithIdentifier: Self.processingTaskIdentifier)' 'cancel(taskRequestWithIdentifier: Self.taskIdentifier)')"
+  _src 'BGTask sources: the cancel only behind a further condition' 1 \
+    "$(_lit "${fx_src}" '    if !identifiers.contains(Self.processingTaskIdentifier) {' '    if !identifiers.contains(Self.processingTaskIdentifier) && identifiers.isEmpty {')"
+  _src 'BGTask sources: the cancel after the submit loop' 1 \
+    "$(_lit "$(_lit "${fx_src}" "${fx_src_cancel}" '')" '  private func handleBGTask(' "  func later() {
+${fx_src_cancel}  }
+
+  private func handleBGTask(")"
+  _src 'BGTask sources: a processing launch not gated on the consent' 1 \
+    "$(_lit "${fx_src}" "${fx_src_gate}" '')"
+  _src 'BGTask sources: the consent gate after the start is recorded' 1 \
+    "$(_lit "$(_lit "${fx_src}" "${fx_src_gate}" '')" '    guard let channel = self.channel else {' "${fx_src_gate}    guard let channel = self.channel else {")"
+  _src 'BGTask sources: the consent gate after the catch-up is invoked' 1 \
+    "$(_lit "$(_lit "${fx_src}" "${fx_src_gate}" '')" '    channel.invokeMethod("runCatchup", arguments: nil) { [weak task] result in
+      task?.setTaskCompleted(success: true)
+    }
+' '    channel.invokeMethod("runCatchup", arguments: nil) { [weak task] result in
+      task?.setTaskCompleted(success: true)
+    }
+'"${fx_src_gate}")"
+  _src 'BGTask sources: the consent gate runs the catch-up anyway' 1 \
+    "$(_lit "${fx_src}" '      task.setTaskCompleted(success: true)
+      return
+    }
+    HavenBackgroundStarts.record(' '      channel?.invokeMethod("runCatchup", arguments: nil)
+      task.setTaskCompleted(success: true)
+      return
+    }
+    HavenBackgroundStarts.record(')"
+  _src 'BGTask sources: the consent gate inside a further condition' 1 \
+    "$(_lit "${fx_src}" "${fx_src_gate}" "    if task is BGProcessingTask {
+${fx_src_gate}    }
+")"
 
   # --- check_background_starts (9g) ------------------------------------------
   local fx_st_sh='final class HavenBackgroundSessionHandler: NSObject {
@@ -7544,4 +7687,4 @@ if [[ "$FAILED" -ne 0 ]]; then
   echo "iOS background publish guard FAILED — see failures above." >&2
   exit 1
 fi
-echo "OK: iOS background publish invariants hold (plist mode, one stream boundary per platform, toggle-keyed iOS route with a background branch that cannot fall through to the one-shot, native owner's session shape + two accuracy tiers + sink-only refusals + transient-error filter + only-Best cache in all three copies, bounded anchor staleness in both the controller and the serving path, fail-closed background-launch provider guard, C4 watcher + its opt-out release issued on every path, burst plane entered only from the running process and native wakes with one receive-only door into Dart, presence-only logs, tier-based session/indicator policy with a session-scoped confirmation and an unconditional disarm, AppDelegate wiring order on the one engine's messenger every launch reaches, scene callbacks routed to the app delegate with super, one engine and one kept controller with no storyboard and one scene, a main-queue BGTask handler registered for both identifiers with a networked processing request behind the same predicate, a consent-gated record of background starts cleared at opt-out, unfaked bg-publish drive, background-capable stream established before the drive backgrounds the app, P2c's receive oracle read from the subscription count and never from the paused flag and P2d's from the persisted last-known store, each with its terminal proof printed after the assertion it stands for, relaunch region coupled to SLC at 200 m (500 m without the current consent) and visits coupled to it under the current consent with the visit never read with a monotonic five-minute catch-up floor stamped only when Dart answered, a background-launch start gate refusing every background start but a location launch's — the first location event before any scene came to the front, once per process — under Always and the current disclosure, with one Dart start site and one consent predicate across Swift and Dart, stream and network-change handlers and the scene delegate compiled into the Xcode project, every leg's drive Timeout inside its own per-attempt retry deadline, one poll-path receive cadence across the product and the drive, the poll path's sweep declaring itself a background wake so the C3 consent chokepoint applies, every poll leg held at the when-in-use grant P2d's attribution depends on, and P3's settle window measured by the same numbers from both sides with a host-side wire oracle that outlives the app, two controls it cannot read nothing through — one that the relay answers at all, one that it still serves the kind the window is read for — and a completion-gate excuse of exactly two markers from exactly one source)."
+echo "OK: iOS background publish invariants hold (plist mode, one stream boundary per platform, toggle-keyed iOS route with a background branch that cannot fall through to the one-shot, native owner's session shape + two accuracy tiers + sink-only refusals + transient-error filter + only-Best cache in all three copies, bounded anchor staleness in both the controller and the serving path, fail-closed background-launch provider guard, C4 watcher + its opt-out release issued on every path, burst plane entered only from the running process and native wakes with one receive-only door into Dart, presence-only logs, tier-based session/indicator policy with a session-scoped confirmation and an unconditional disarm, AppDelegate wiring order on the one engine's messenger every launch reaches, scene callbacks routed to the app delegate with super, one engine and one kept controller with no storyboard and one scene, a main-queue BGTask handler registered for both identifiers with a networked processing request requested, kept pending and run only under the resume consent, a consent-gated record of background starts cleared at opt-out, unfaked bg-publish drive, background-capable stream established before the drive backgrounds the app, P2c's receive oracle read from the subscription count and never from the paused flag and P2d's from the persisted last-known store, each with its terminal proof printed after the assertion it stands for, relaunch region coupled to SLC at 200 m (500 m without the current consent) and visits coupled to it under the current consent with the visit never read with a monotonic five-minute catch-up floor stamped only when Dart answered, a background-launch start gate refusing every background start but a location launch's — the first location event before any scene came to the front, once per process — under Always and the current disclosure, with one Dart start site and one consent predicate across Swift and Dart, stream and network-change handlers and the scene delegate compiled into the Xcode project, every leg's drive Timeout inside its own per-attempt retry deadline, one poll-path receive cadence across the product and the drive, the poll path's sweep declaring itself a background wake so the C3 consent chokepoint applies, every poll leg held at the when-in-use grant P2d's attribution depends on, and P3's settle window measured by the same numbers from both sides with a host-side wire oracle that outlives the app, two controls it cannot read nothing through — one that the relay answers at all, one that it still serves the kind the window is read for — and a completion-gate excuse of exactly two markers from exactly one source)."
