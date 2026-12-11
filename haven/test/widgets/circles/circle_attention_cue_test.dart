@@ -82,6 +82,7 @@ Future<void> _pump(
   double scale = 1,
   ThemeData? theme,
   Size size = const Size(390, 844),
+  MockCircleService? circleService,
 }) async {
   tester.view
     ..devicePixelRatio = 1
@@ -94,7 +95,7 @@ Future<void> _pump(
         ...sheetHealthOverrides(notices: notices),
         sharingHealthProvider.overrideWith(() => _Health(health)),
         circleServiceProvider.overrideWithValue(
-          MockCircleService(circles: [_home, _work]),
+          circleService ?? MockCircleService(circles: [_home, _work]),
         ),
         circlesProvider.overrideWith((ref) async => [_home, _work]),
         selectedCircleProvider.overrideWith((ref) {
@@ -347,6 +348,22 @@ void main() {
       findsOneWidget,
       reason: 'the circle that needed attention was selected and opened',
     );
+  });
+
+  testWidgets("a cue's tap is the user's choice of its circle, and is stored", (
+    tester,
+  ) async {
+    final service = MockCircleService(circles: [_home, _work]);
+    final notices = FakeNoticeManager()
+      ..notesFor = (id) => listEquals(id, _work.mlsGroupId)
+          ? const [ChangeNoteFfi.changeUndone]
+          : const [];
+    await _pump(tester, notices: notices, circleService: service);
+
+    await tester.tap(find.byKey(WidgetKeys.circleAttentionCue));
+    await tester.pumpAndSettle();
+
+    expect(service.selectionWrites, [_work.mlsGroupId]);
   });
 
   for (final (name, theme) in <(String, ThemeData)>[

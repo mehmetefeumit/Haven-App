@@ -91,9 +91,11 @@ final appForegroundProvider = StateProvider<bool>((_) {
 /// session while foregrounded, as iOS requires — and the native owner refuses
 /// such a start from the background outright. A disable-while-paused
 /// rebuild only ever downgrades (removes the keep-alive), which is safe.
-/// Note: `BackgroundSharingNotifier` rebuilds start at `false` until the
-/// persisted value loads — a momentary extra rebuild while foregrounded,
-/// harmless by design (fail-closed toward no background capability).
+/// Note: on iOS `BackgroundSharingNotifier` starts at `false` until the
+/// persisted value loads (it arms the native session first) — a momentary
+/// extra rebuild while foregrounded, harmless by design (fail-closed toward
+/// no background capability). On Android it starts at the stored consent, so
+/// a launch starts the platform stream once.
 ///
 /// On the disabled rebuild the service's cached stream position is cleared,
 /// so plaintext coordinates never outlive the consent that produced them.

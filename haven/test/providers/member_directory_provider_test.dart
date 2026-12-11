@@ -150,6 +150,32 @@ void main() {
       expect(service.methodCalls.single.method, equals('loadDirectory'));
     });
 
+    test('a circle list that cannot be read is a failed read, not an error '
+        'and not an empty directory', () async {
+      final service = MockMemberDirectoryService(directory: _threePeople());
+      final container = ProviderContainer(
+        overrides: [
+          memberDirectoryServiceProvider.overrideWithValue(service),
+          circlesProvider.overrideWith(
+            (ref) => Future<List<Circle>>.error(StateError('no session')),
+          ),
+        ],
+      );
+      addTearDown(container.dispose);
+      final sub = container.listen(
+        memberDirectoryProvider,
+        (_, _) {},
+        fireImmediately: true,
+      );
+      addTearDown(sub.close);
+
+      expect(
+        await container.read(memberDirectoryProvider.future),
+        MemberDirectory.readFailed,
+      );
+      expect(container.read(memberDirectoryProvider).hasError, isFalse);
+    });
+
     test('re-reads on the next open, so a new co-member appears', () async {
       // autoDispose: the directory is screen-scoped, not a process cache, so
       // closing the picker releases it and re-opening asks again.

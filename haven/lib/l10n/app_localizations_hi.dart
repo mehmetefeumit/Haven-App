@@ -1427,6 +1427,9 @@ class AppLocalizationsHi extends AppLocalizations {
   String get circleSelectorLoadError => 'सर्कल लोड नहीं हो सके';
 
   @override
+  String get circleSelectorStillLoading => 'अभी लोड हो रहा है…';
+
+  @override
   String get circleSelectorExpandedAnnouncement => 'सर्कल सूची विस्तृत हुई';
 
   @override
@@ -2034,26 +2037,11 @@ class AppLocalizationsHi extends AppLocalizations {
   String get avatarFullscreenLoadError => 'फ़ोटो लोड नहीं हो सकी';
 
   @override
-  String get mapInitializing => 'आरंभ हो रहा है...';
-
-  @override
-  String get mapInitFailedTitle => 'आरंभ विफल';
-
-  @override
-  String get mapInitFailedMessage => 'स्थान सेवाएँ आरंभ करने में विफल।';
-
-  @override
-  String get mapInitFailedRetry => 'आरंभ विफल। कृपया फिर कोशिश करें।';
-
-  @override
   String get mapLocationOffMessage =>
       'मानचित्र पर खुद को और अपने सर्कलों को देखने के लिए स्थान चालू करें।';
 
   @override
   String get mapGettingLocation => 'स्थान लिया जा रहा है...';
-
-  @override
-  String get mapLoadingMap => 'मानचित्र लोड हो रहा है...';
 
   @override
   String get mapLocationOffTitle => 'स्थान बंद है';
@@ -2445,6 +2433,22 @@ class AppLocalizationsHi extends AppLocalizations {
 
   @override
   String get userLocationMarkerSemantics => 'आपके स्थान का मार्कर';
+
+  @override
+  String userLocationMarkerApproximateSemantics(int count) {
+    final intl.NumberFormat countNumberFormat =
+        intl.NumberFormat.decimalPattern(localeName);
+    final String countString = countNumberFormat.format(count);
+
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: 'आपका अनुमानित स्थान, $countString मिनट पहले का',
+      one: 'आपका अनुमानित स्थान, 1 मिनट पहले का',
+      zero: 'आपका अनुमानित स्थान, एक मिनट से कम पहले का',
+    );
+    return '$_temp0';
+  }
 
   @override
   String memberMarkerMinutesShort(int count) {

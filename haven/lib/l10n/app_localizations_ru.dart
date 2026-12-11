@@ -1458,6 +1458,9 @@ class AppLocalizationsRu extends AppLocalizations {
   String get circleSelectorLoadError => 'Не удалось загрузить круги';
 
   @override
+  String get circleSelectorStillLoading => 'Ещё загружается…';
+
+  @override
   String get circleSelectorExpandedAnnouncement => 'Список кругов развёрнут';
 
   @override
@@ -2081,28 +2084,11 @@ class AppLocalizationsRu extends AppLocalizations {
   String get avatarFullscreenLoadError => 'Не удалось загрузить фото';
 
   @override
-  String get mapInitializing => 'Инициализация...';
-
-  @override
-  String get mapInitFailedTitle => 'Не удалось инициализировать';
-
-  @override
-  String get mapInitFailedMessage =>
-      'Не удалось инициализировать службы геолокации.';
-
-  @override
-  String get mapInitFailedRetry =>
-      'Инициализация не удалась. Пожалуйста, повторите попытку.';
-
-  @override
   String get mapLocationOffMessage =>
       'Включите местоположение, чтобы видеть себя и свои круги на карте.';
 
   @override
   String get mapGettingLocation => 'Определяем местоположение...';
-
-  @override
-  String get mapLoadingMap => 'Загрузка карты...';
 
   @override
   String get mapLocationOffTitle => 'Местоположение выключено';
@@ -2504,6 +2490,28 @@ class AppLocalizationsRu extends AppLocalizations {
 
   @override
   String get userLocationMarkerSemantics => 'Маркер вашего местоположения';
+
+  @override
+  String userLocationMarkerApproximateSemantics(int count) {
+    final intl.NumberFormat countNumberFormat =
+        intl.NumberFormat.decimalPattern(localeName);
+    final String countString = countNumberFormat.format(count);
+
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other:
+          'Ваше примерное местоположение, определено $countString минуты назад',
+      many:
+          'Ваше примерное местоположение, определено $countString минут назад',
+      few:
+          'Ваше примерное местоположение, определено $countString минуты назад',
+      one:
+          'Ваше примерное местоположение, определено $countString минуту назад',
+      zero: 'Ваше примерное местоположение, определено меньше минуты назад',
+    );
+    return '$_temp0';
+  }
 
   @override
   String memberMarkerMinutesShort(int count) {

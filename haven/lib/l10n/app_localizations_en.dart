@@ -1419,6 +1419,9 @@ class AppLocalizationsEn extends AppLocalizations {
   String get circleSelectorLoadError => 'Failed to load circles';
 
   @override
+  String get circleSelectorStillLoading => 'Still loading…';
+
+  @override
   String get circleSelectorExpandedAnnouncement => 'Circle list expanded';
 
   @override
@@ -2023,26 +2026,11 @@ class AppLocalizationsEn extends AppLocalizations {
   String get avatarFullscreenLoadError => 'Couldn\'t load photo';
 
   @override
-  String get mapInitializing => 'Initializing...';
-
-  @override
-  String get mapInitFailedTitle => 'Initialization Failed';
-
-  @override
-  String get mapInitFailedMessage => 'Failed to initialize location services.';
-
-  @override
-  String get mapInitFailedRetry => 'Initialization failed. Please try again.';
-
-  @override
   String get mapLocationOffMessage =>
       'Turn on location to see yourself and your circles on the map.';
 
   @override
   String get mapGettingLocation => 'Getting location...';
-
-  @override
-  String get mapLoadingMap => 'Loading map...';
 
   @override
   String get mapLocationOffTitle => 'Location is off';
@@ -2433,6 +2421,22 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get userLocationMarkerSemantics => 'Your location marker';
+
+  @override
+  String userLocationMarkerApproximateSemantics(int count) {
+    final intl.NumberFormat countNumberFormat =
+        intl.NumberFormat.decimalPattern(localeName);
+    final String countString = countNumberFormat.format(count);
+
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: 'Your approximate location, from $countString minutes ago',
+      one: 'Your approximate location, from 1 minute ago',
+      zero: 'Your approximate location, from less than a minute ago',
+    );
+    return '$_temp0';
+  }
 
   @override
   String memberMarkerMinutesShort(int count) {

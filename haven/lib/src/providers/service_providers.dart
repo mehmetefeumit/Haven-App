@@ -231,6 +231,14 @@ final Provider<CircleService> circleServiceProvider = Provider<CircleService>((
       // errors interpolate remote-authored text, so classifying them would
       // let a circle admin stop the user's background service at will.
       isSessionLive: (dir) => isSessionLive(dataDir: dir),
+      // The registry's own release notification, bounded in Rust.
+      waitForRelease: (dir, bound) =>
+          waitForSessionRelease(dataDir: dir, timeoutMs: bound.inMilliseconds),
+      // Asked first, on Android: a service that gives the session back is
+      // not stopped and restarted for this open.
+      yieldRequest: BackgroundLocationManager.sessionYield(
+        isAndroid: defaultTargetPlatform == TargetPlatform.android,
+      ),
       stopService: BackgroundLocationManager.stopService,
       restartService: () => BackgroundLocationManager.startService(
         callback: backgroundCallback,

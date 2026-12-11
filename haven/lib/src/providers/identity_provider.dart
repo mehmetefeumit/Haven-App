@@ -9,6 +9,7 @@ import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:haven/src/providers/circles_provider.dart';
 import 'package:haven/src/providers/identity_scope.dart';
 import 'package:haven/src/providers/live_sync_provider.dart';
 import 'package:haven/src/providers/location_publish_scheduler_provider.dart';
@@ -614,6 +615,17 @@ class IdentityNotifier extends AsyncNotifier<Identity?> {
     // reads the latched circle service and fails closed.
     invalidateIdentityScope(ref);
     ref.invalidate(identityProvider);
+    // The circle list is read here, not left to its next reader. A failed
+    // read keeps the last list read, only a read that answers replaces it,
+    // and a provider nobody watches is not re-read until asked: left alone,
+    // this identity's circles would be what the next identity's first failed
+    // read kept on screen. The latched service answers at once, with none.
+    try {
+      await ref.read(circlesProvider.future);
+    } on Object {
+      // The read logged its own failure, and the key is already deleted: the
+      // logout is not failed by it.
+    }
   }
 
   /// Shuts the process-lifetime publish pool: the next publish or fetch opens

@@ -1586,6 +1586,15 @@ void main() {
       );
     }
 
+    /// What the selector and the sheet draw for [state]: its list, or `null`
+    /// where they draw the spinner or the error instead.
+    List<Circle>? shownBy(AsyncValue<List<Circle>> state) => state.when(
+      skipError: true,
+      data: (circles) => circles,
+      loading: () => null,
+      error: (_, _) => null,
+    );
+
     test("the second identity's inbox REQ is issued on its own relay list",
         () async {
       final (:container, :circleServices, identity: _) = scope();
@@ -1637,21 +1646,26 @@ void main() {
         reason: 'the service that cached the deleted pubkey is still the one '
             'in use',
       );
-      // Settled values only: the refresh the logout's invalidation began
-      // carries the previous list until the wiped service answers.
-      final yielded = <List<Circle>>[];
+      // Everything a reader can take from the provider once the logout has
+      // returned, whichever way it reads: nothing was listening, so nothing
+      // but the logout itself can have re-read the list.
+      final yielded = <List<Circle>?>[
+        container.read(circlesProvider).valueOrNull,
+        shownBy(container.read(circlesProvider)),
+      ];
       container.listen<AsyncValue<List<Circle>>>(circlesProvider, (_, next) {
-        if (next is AsyncData<List<Circle>> && !next.isLoading) {
-          yielded.add(next.value);
-        }
+        yielded
+          ..add(next.valueOrNull)
+          ..add(shownBy(next));
       }, fireImmediately: true);
       yielded.add(await container.read(circlesProvider.future));
       expect(
-        yielded.where((circles) => circles.contains(held)),
+        yielded.where((circles) => circles?.contains(held) ?? false),
         isEmpty,
         reason: "the deleted identity's circle list was served after the "
             'logout',
       );
+      expect(container.read(circlesProvider).valueOrNull, isEmpty);
       expect(
         (circleServices.single as _WipedCircleService).readsAfterWipe,
         isPositive,
@@ -1665,6 +1679,68 @@ void main() {
             'stays as the wiped, latched instance until a login',
       );
     });
+
+    // A failed read keeps the last list read beside its error, and only a
+    // read that answers replaces it: the next identity's first read failing
+    // must find nothing of the last identity's there to keep.
+    for (final watched in [true, false]) {
+      test("the next identity's failed first read shows none of the last "
+          "one's circles (the list ${watched ? '' : 'not '}watched at the "
+          'logout)', () async {
+        final held = TestCircleFactory.createCircle(
+          nostrGroupId: const [4, 5, 6],
+          mlsGroupId: const [7, 7, 7],
+        );
+        var built = 0;
+        final (:container, :circleServices, identity: _) = scope(
+          circleService: () => built++ == 0
+              ? _WipedCircleService(held)
+              : MockCircleService(shouldThrowOnGetCircles: true),
+        );
+        final notifier = container.read(identityNotifierProvider.notifier);
+        final yielded = <List<Circle>?>[];
+        var loggedOut = false;
+        if (watched) {
+          container.listen<AsyncValue<List<Circle>>>(circlesProvider, (
+            _,
+            next,
+          ) {
+            // Once the logout has returned: until then the list is still
+            // the identity's own, carried by the re-read the logout began.
+            if (!loggedOut) return;
+            yielded
+              ..add(next.valueOrNull)
+              ..add(shownBy(next));
+          });
+        }
+        expect(
+          await container.read(circlesProvider.future),
+          [held],
+          reason: "premise: the identity's circle list was read",
+        );
+
+        await notifier.deleteIdentity();
+        loggedOut = true;
+        await notifier.createIdentity();
+
+        await expectLater(
+          container.read(circlesProvider.future),
+          throwsA(isA<CircleServiceException>()),
+          reason: "premise: the new identity's first read failed",
+        );
+        expect(circleServices, hasLength(2), reason: 'on its own service');
+        final state = container.read(circlesProvider);
+        yielded
+          ..add(state.valueOrNull)
+          ..add(shownBy(state));
+        expect(
+          yielded.where((circles) => circles?.contains(held) ?? false),
+          isEmpty,
+          reason: "the deleted identity's circles were shown under the next "
+              'identity',
+        );
+      });
+    }
 
     test('a location still in its handler at the logout reaches no cache, '
         'then or after the login', () async {
@@ -2896,8 +2972,10 @@ class _SpyPrefetchService implements TilePrefetchService {
 // M10.1 test helpers
 // =============================================================================
 
-/// A [CircleService] holding one circle until its [wipeAllMlsState] and
-/// nothing after it, counting the circle reads made after the wipe.
+/// A [CircleService] holding one circle until the logout latches it
+/// ([closeAndInvalidate]), and refusing every read after that as the real
+/// service does: with the wipe's own exception, never with an empty list.
+/// Counts the circle reads made after the latch.
 class _WipedCircleService extends MockCircleService {
   _WipedCircleService(Circle circle) : super(circles: [circle]);
 
@@ -2911,13 +2989,13 @@ class _WipedCircleService extends MockCircleService {
     if (!_wiped) return super.getVisibleCircles();
     methodCalls.add('getVisibleCircles');
     readsAfterWipe++;
-    return const [];
+    throw const CircleServiceWipedException();
   }
 
   @override
-  Future<void> wipeAllMlsState() async {
+  Future<void> closeAndInvalidate() async {
     _wiped = true;
-    return super.wipeAllMlsState();
+    return super.closeAndInvalidate();
   }
 }
 
