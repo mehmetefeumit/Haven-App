@@ -11,9 +11,22 @@ Secure, privacy-first location sharing app using Marmot Protocol (MLS + Nostr) f
 These pillars are never traded off, never "temporarily" degraded, and never
 deferred to a follow-up:
 
-**privacy · security · log anonymity · performance · user experience ·
+**user choice · privacy · security · log anonymity · performance · user experience ·
 responsiveness to input · documentation accuracy (user-visible AND internal) ·
 accessibility · code quality · simplicity · test coverage · test reliability**
+
+### User choice is final (owner-directed 2026-12-11)
+
+An explicit approval, rejection or change the user makes is never overridden,
+worked around or ignored — whether they make it in Haven (a toggle, a dialog,
+"Not now") or through the OS acting on Haven (a permission denied or revoked,
+Android's Task Manager "Stop" or Force stop, a notification or background
+setting turned off). No code path undoes it, acts as if it had not happened, or
+waits it out; what Haven does by itself afterwards stays inside what the user's
+current choices allow, until the user changes them. Persistence and reliability
+work toward what the user chose, never against it. Where the platform cannot
+tell Haven what the user chose, the change says so to the owner instead of
+guessing. The proof is a test that makes the choice and asserts it held.
 
 ### Responsiveness to input (owner-directed 2026-11-12)
 
