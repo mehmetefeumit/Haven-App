@@ -185,6 +185,18 @@ notice_record_in() {
     | grep -oE 'NotificationRecord\(0x[0-9a-f]+' | head -n 1 || true
 }
 
+# job_state_ended_in — reads `cmd jobscheduler get-job-state` on stdin: true
+# for a state JobScheduler printed (JobSchedulerService.getJobState) that is not
+# `active`, or for a job it no longer has; an answer it did not print (an adb
+# error, an unknown option, nothing) is not an end.
+job_state_ended_in() {
+  local out
+  out="$(cat)"
+  grep -qw 'active' <<<"${out}" && return 1
+  grep -qF 'unknown(' <<<"${out}" && return 0
+  grep -qwE 'pending|ready|waiting|no-component|backing-up|user-stopped|source-user-stopped' <<<"${out}"
+}
+
 # refused_starts_in <log> — how many times <log> shows Android refusing a
 # background start of the sharing service.
 refused_starts_in() {
@@ -301,6 +313,14 @@ ${rec}")"
     fail=1
   fi
 
+  local state
+  for state in 'waiting' 'pending' 'ready' $'unknown(u0a190/jid7)\nCould not find job 7 in package app.haven / namespace ns / user 0'; do
+    job_state_ended_in <<<"${state}" || { echo "SELF-TEST FAIL (job state): '${state}' read as still running" >&2; fail=1; }
+  done
+  for state in 'active' 'pending active' 'error: closed' 'error: device offline' "Error: unknown option '-n'" ''; do
+    job_state_ended_in <<<"${state}" && { echo "SELF-TEST FAIL (job state): '${state}' read as ended" >&2; fail=1; }
+  done
+
   got="$(toybox_set_arg 1796947200)"
   if [[ "${got}" != '121100002026.00' ]]; then
     echo "SELF-TEST FAIL (clock): toybox SET for 2026-12-11T00:00:00Z read '${got}', want 121100002026.00" >&2
@@ -402,7 +422,7 @@ ${rec}")"
     echo "run-android-resume.sh: self-test FAILED" >&2
     return 1
   fi
-  echo "run-android-resume.sh: self-test passed (a cycle that published nothing is no publish; echo_log_tail withholds a tail the gate refuses; the gate library is sourced, the EXIT trap gates LOG_DIR, every echo of a captured log goes through the gate first, the manifest is sealed before the trap, no adb wait-for-device, the restart boots the AVD with the workflow's own options, B2's revoke is waited onto the permission store and read back after the boot, the watchdog's job is told apart in either id form, the notice's record and Android's refusals are read, the clock helpers hold, the EXIT trap puts the clock back, and W and W2 run after K in order, each forced run made due first and W2's second only once its first has ended)."
+  echo "run-android-resume.sh: self-test passed (a cycle that published nothing is no publish; echo_log_tail withholds a tail the gate refuses; the gate library is sourced, the EXIT trap gates LOG_DIR, every echo of a captured log goes through the gate first, the manifest is sealed before the trap, no adb wait-for-device, the restart boots the AVD with the workflow's own options, B2's revoke is waited onto the permission store and read back after the boot, the watchdog's job is told apart in either id form, the notice's record, Android's refusals and a job's state are read, the clock helpers hold, the EXIT trap puts the clock back, and W and W2 run after K in order, each forced run made due first and W2's second only once its first has ended)."
 }
 
 if [[ "${1:-}" == "--self-test" ]]; then
@@ -717,13 +737,10 @@ force_run_watchdog() {
 }
 
 # watchdog_run_finished <id> — JobScheduler no longer runs job <id> (gone or
-# rescheduled counts as ended); an unreadable answer is not an end.
+# rescheduled counts as ended).
 watchdog_run_finished() {
-  local out
-  out="$(timeout "${ADB_READ_SECS}" adb -s "${DEVICE}" shell cmd jobscheduler get-job-state -n "${JOB_NAMESPACE}" "${PKG}" "$1" 2>&1 || true)"
-  [[ -n "${out}" ]] || return 1
-  grep -qiE 'unknown option|exception' <<<"${out}" && return 1
-  ! grep -qw 'active' <<<"${out}"
+  timeout "${ADB_READ_SECS}" adb -s "${DEVICE}" shell cmd jobscheduler get-job-state -n "${JOB_NAMESPACE}" "${PKG}" "$1" 2>&1 \
+    | job_state_ended_in
 }
 
 # await_run_finished <leg> <which> — the last forced run has ended. WorkManager
