@@ -16,6 +16,7 @@ import 'package:haven/src/providers/member_removal_provider.dart';
 import 'package:haven/src/providers/service_providers.dart';
 import 'package:haven/src/providers/sharing_health_provider.dart';
 import 'package:haven/src/services/circle_service.dart';
+import 'package:haven/src/services/identity_service.dart';
 import 'package:haven/src/services/location_sharing_service.dart';
 
 import '../mocks/mock_circle_service.dart';
@@ -223,6 +224,35 @@ void main() {
       expect(outcome, MemberRemovalOutcome.removed);
     });
 
+    test(
+      'a roster re-read that fails does not un-report the removal',
+      () async {
+        // The same commit, as applied: only the list behind the message is
+        // late, and it is read again when the session next opens.
+        circleService.shouldThrowOnGetCircles = true;
+        final stored = ProviderContainer(
+          overrides: [
+            circleServiceProvider.overrideWithValue(circleService),
+            locationSharingServiceProvider.overrideWithValue(locationService),
+            identityServiceProvider.overrideWithValue(_StoredIdentity()),
+          ],
+        );
+        addTearDown(stored.dispose);
+
+        final outcome = await stored
+            .read(memberRemovalProvider.notifier)
+            .remove(circle: _circleWithBob(), memberPubkeyHex: _bobPubkey);
+
+        expect(outcome, MemberRemovalOutcome.removed);
+        expect(
+          circleService.methodCalls,
+          contains('getVisibleCircles'),
+          reason: 'premise: the roster was re-read, and that read failed',
+        );
+        expect(stored.read(memberRemovalProvider), isNull);
+      },
+    );
+
     test('a failed removal leaves the roster and the caches alone', () async {
       circleService.shouldThrowOnRemoveMember = true;
 
@@ -243,6 +273,12 @@ void main() {
       );
     });
   });
+}
+
+/// Storage that holds an identity, so a failed circle read is a failure.
+class _StoredIdentity extends Fake implements IdentityService {
+  @override
+  Future<bool> hasIdentity() async => true;
 }
 
 /// Records the circles whose deferred-send cause a flow recorded.

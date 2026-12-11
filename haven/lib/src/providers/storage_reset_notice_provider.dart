@@ -83,18 +83,20 @@ Future<void> openRelaySettingsForNotice(
 /// Runs the one-time storage reset for [dataDir] and returns whether its
 /// notice is owed.
 ///
-/// [reset] is the Rust `reset_pre_v2_storage` in production. When it throws,
-/// the answer falls back to [owed] — whether a marker some other opener's
-/// reset wrote still stands — because the core holds relay-list publishing
-/// for as long as the marker does, and a notice that is never shown would
-/// hold it with nothing on screen to release it.
-bool decideStorageResetNotice(
+/// [reset] is the Rust `reset_pre_v2_storage` in production, awaited: its
+/// first pass in a process makes a keyring round trip per retired entry, and
+/// runs off the UI thread. When it fails, the answer falls back to [owed] —
+/// whether a marker some other opener's reset wrote still stands — because
+/// the core holds relay-list publishing for as long as the marker does, and
+/// a notice that is never shown would hold it with nothing on screen to
+/// release it.
+Future<bool> decideStorageResetNotice(
   String dataDir, {
-  bool Function(String dataDir) reset = _ffiReset,
+  Future<bool> Function(String dataDir) reset = _ffiReset,
   bool Function(String dataDir) owed = _ffiOwed,
-}) {
+}) async {
   try {
-    return reset(dataDir);
+    return await reset(dataDir);
   } on Object catch (e) {
     debugPrint('[Haven] storage reset failed: ${e.runtimeType}');
   }
@@ -214,7 +216,8 @@ Future<bool> reseedOwnNameIfOwed({
   return served;
 }
 
-bool _ffiReset(String dataDir) => frb_api.resetPreV2Storage(dataDir: dataDir);
+Future<bool> _ffiReset(String dataDir) =>
+    frb_api.resetPreV2Storage(dataDir: dataDir);
 
 bool _ffiOwed(String dataDir) =>
     frb_api.storageResetNoticeOwed(dataDir: dataDir);

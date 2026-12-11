@@ -255,13 +255,11 @@ void main() {
       // The platform behaviour these tests are written against: Android's
       // `Activity.requestPermissions` refuses a second request while one is
       // pending — it logs "Can request only one set of permissions at a
-      // time" and dispatches an EMPTY grant result, which geolocator drops
-      // without invoking any callback. The second call has already
-      // overwritten the plugin's single result-callback slot, so the first
-      // caller's Dart future is never completed; since `geolocator_android`
-      // 5.3.0 the empty result also clears the slot, so the real answer
-      // reaches nobody and the second caller's future never completes
-      // either (on 5.2.1 the last caller was still answered).
+      // time" and dispatches an EMPTY grant result. The second call has
+      // already overwritten the plugin's single result-callback slot, and
+      // geolocator clears that slot as it drops the empty result without
+      // invoking any callback, so the real answer reaches no caller and
+      // neither Dart future is ever completed.
       //
       // Two callers racing is the normal case, not a corner: a publish tick
       // and a map read both run the access gate, and onboarding calls the
@@ -297,8 +295,8 @@ void main() {
         () async {
           stubDeniedRead();
 
-          // Faithful model of the plugin: one callback slot, so only the
-          // caller that registered LAST is ever answered.
+          // Model of the plugin's one callback slot: at most the caller
+          // that registered LAST is ever answered.
           final pending = <Completer<geo.LocationPermission>>[];
           when(mockGeolocator.requestPermission()).thenAnswer((_) {
             final completer = Completer<geo.LocationPermission>();
@@ -4143,6 +4141,119 @@ void main() {
           },
         );
       });
+
+      group('the display-only cached position', () {
+        void stubLastKnown(geo.Position? position) {
+          when(
+            mockGeolocator.getLastKnownPosition(),
+          ).thenAnswer((_) async => position);
+        }
+
+        for (final permission in [
+          geo.LocationPermission.whileInUse,
+          geo.LocationPermission.always,
+        ]) {
+          test('is the platform cache when the permission is '
+              '${permission.name}, read without a prompt', () async {
+            stubPermission(permission);
+            stubLastKnown(lastKnownFix());
+            final service = serviceFor(isIOS: false);
+
+            final position = await service.lastKnownPositionForDisplay();
+
+            expect(position?.latitude, 30);
+            expect(position?.longitude, 40);
+            verifyInOrder([
+              mockGeolocator.checkPermission(),
+              mockGeolocator.getLastKnownPosition(),
+            ]);
+            verifyNever(mockGeolocator.requestPermission());
+          });
+        }
+
+        for (final permission in [
+          geo.LocationPermission.denied,
+          geo.LocationPermission.deniedForever,
+          geo.LocationPermission.unableToDetermine,
+        ]) {
+          test('is nothing, and the cache is not read, when the permission '
+              'is ${permission.name} — and it does not ask for it', () async {
+            stubPermission(permission);
+            final service = serviceFor(isIOS: false);
+
+            expect(await service.lastKnownPositionForDisplay(), isNull);
+
+            verifyNever(mockGeolocator.getLastKnownPosition());
+            verifyNever(mockGeolocator.requestPermission());
+          });
+        }
+
+        test('an empty cache is not an access loss: the warm stream fix a '
+            'publish would be served from survives it', () async {
+          final service = await serviceWithWarmCache(isIOS: false);
+          expect(service.hasFreshStreamFix(), isTrue);
+          stubPermission(geo.LocationPermission.whileInUse);
+          // The answer after a reboot — and the one the app-op probe reads as
+          // "access withdrawn" before dropping the cache.
+          stubLastKnown(null);
+
+          expect(await service.lastKnownPositionForDisplay(), isNull);
+
+          expect(
+            service.hasFreshStreamFix(),
+            isTrue,
+            reason:
+                'looking at an empty cache to draw a marker dropped the '
+                'fix the next publish would have been served from',
+          );
+        });
+
+        test('what it returns is kept nowhere a publish reads from', () async {
+          stubAccessGranted();
+          stubLastKnown(lastKnownFix());
+          stubOneShot(oneShotFix);
+          final service = serviceFor(isIOS: false);
+          final plugin = StreamController<geo.Position>();
+          addTearDown(plugin.close);
+          when(
+            mockGeolocator.getPositionStream(
+              locationSettings: anyNamed('locationSettings'),
+            ),
+          ).thenAnswer((_) => plugin.stream);
+          final streamed = <Position>[];
+          final subscription = service.getLocationStream().listen(streamed.add);
+          addTearDown(subscription.cancel);
+
+          final shown = await service.lastKnownPositionForDisplay();
+          await Future<void>.delayed(Duration.zero);
+
+          expect(shown?.latitude, 30);
+          // Not the stream the motion trigger and the map's fix listen to.
+          expect(streamed, isEmpty);
+          // Not the stream cache.
+          expect(service.hasFreshStreamFix(), isFalse);
+          // So the publish path's own read still goes to the platform for a
+          // fresh fix, and gets that one.
+          final published = await service.getCurrentLocation();
+          expect(published.latitude, oneShotFix.latitude);
+          expect(published.longitude, oneShotFix.longitude);
+        });
+
+        test('is nothing on iOS, and touches neither the plugin nor the '
+            'native session', () async {
+          final service = serviceFor();
+          // The iOS session's stored Best fix is a publish input; a fresh one
+          // sitting there must not come back as a display seed.
+          fakeIos.nativeLastBestFix = asPosition(lastKnownFix());
+          stubPermission(geo.LocationPermission.always);
+
+          expect(await service.lastKnownPositionForDisplay(), isNull);
+
+          verifyNever(mockGeolocator.checkPermission());
+          verifyNever(mockGeolocator.getLastKnownPosition());
+          verifyNever(mockGeolocator.requestPermission());
+        });
+      });
     });
 
     group('position conversion', () {
@@ -4439,6 +4550,23 @@ void main() {
         );
       },
     );
+
+    test('the display-only cached position takes that route too', () async {
+      final platform = _RoutingRecorderPlatform(lastKnown: fixAt(30));
+      final service = serviceOn(platform);
+
+      final shown = await service.lastKnownPositionForDisplay();
+
+      expect(shown?.latitude, 30);
+      expect(
+        platform.lastKnownRoutes,
+        [true],
+        reason:
+            'the provisional marker was read from the GMS fused client: '
+            'a location request to Google that the rest of this service '
+            'deliberately never makes',
+      );
+    });
 
     test('the cold-chain fallback takes that route too', () async {
       final platform = _RoutingRecorderPlatform(lastKnown: fixAt(30));

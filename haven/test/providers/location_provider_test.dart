@@ -114,6 +114,39 @@ void main() {
     SharedPreferences.setMockInitialValues({});
   });
 
+  test('an Android launch with background sharing on starts the position '
+      'stream once', () async {
+    // The stream watches the toggle. Started at `false` and turned on by its
+    // load a turn later, the toggle made every such launch start the platform
+    // stream, cancel it and start it again.
+    SharedPreferences.setMockInitialValues({
+      kBackgroundSharingKey: true,
+      kLocationDisclosureBackgroundAcceptedKey: true,
+    });
+    final service = _FakeLocationService();
+    final container = ProviderContainer(
+      overrides: [
+        platformIsAndroidProvider.overrideWithValue(true),
+        // As `main()` supplies them: loaded before anything is built.
+        launchPreferencesProvider.overrideWithValue(
+          await SharedPreferences.getInstance(),
+        ),
+        locationServiceProvider.overrideWithValue(service),
+      ],
+    );
+    addTearDown(container.dispose);
+    // Listened, as the map watches it, so it rebuilds when its inputs change.
+    container.listen(locationStreamProvider, (_, _) {});
+    expect(service.streamCalls, 1, reason: 'premise: the first build');
+
+    await container.read(backgroundSharingProvider.notifier).loaded;
+    await pumpEventQueue();
+    // A read flushes a rebuild the load would have scheduled.
+    container.read(locationStreamProvider);
+
+    expect(service.streamCalls, 1);
+  });
+
   group('locationStreamProvider unified-stream wiring', () {
     late MockGeolocatorWrapper mockGeolocator;
     late FakeIosLocationSource fakeIos;

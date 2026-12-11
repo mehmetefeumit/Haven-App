@@ -28,6 +28,16 @@ use super::types::{
 };
 use crate::nostr::mls::types::{GroupId, GroupIdExt};
 
+/// The `user_version` a store carries once this build has opened it.
+///
+/// [`super::circle_names_preview`] reads a store without opening it for
+/// writing, so it runs none of the steps of `initialize_schema` and reads only
+/// a store stamped with exactly this value. Raise it with any change to what
+/// that read depends on — the `circles`, `circle_memberships` and
+/// `circle_selection` tables, or which rows the circle list shows
+/// (`the_tables_the_preview_reads_are_the_ones_this_version_names`).
+pub(super) const SCHEMA_VERSION: i64 = 1;
+
 /// `SQLite`-based storage for circle data.
 ///
 /// Thread-safe wrapper around a `SQLite` connection for storing
@@ -707,7 +717,7 @@ impl CircleStorage {
     ///
     /// A failure to apply them is surfaced so the caller fails closed rather
     /// than running with weaker guarantees.
-    fn apply_hardening_pragmas(conn: &Connection) -> Result<()> {
+    pub(super) fn apply_hardening_pragmas(conn: &Connection) -> Result<()> {
         // Off in debug so a test process's `circles.db` never turns the
         // process-wide setting on (doc comment, "Debug/release split").
         #[cfg(debug_assertions)]
@@ -958,6 +968,23 @@ impl CircleStorage {
                 pin_order INTEGER,
                 is_muted INTEGER NOT NULL DEFAULT 0
             );
+
+            -- The circle the user last selected (`storage_selection`). At most
+            -- one row: none is 'never chosen', a NULL id is the choice of no
+            -- circle. A trigger, not a step of `delete_left_circle` and not a
+            -- foreign key: it ends the selection with its circle's row
+            -- whichever statement deletes that row, and whether or not this
+            -- connection enforces foreign keys (a compile-time default of the
+            -- bundled SQLite, set nowhere in this crate).
+            CREATE TABLE IF NOT EXISTS circle_selection (
+                id           INTEGER PRIMARY KEY CHECK (id = 1),
+                mls_group_id BLOB
+            );
+            CREATE TRIGGER IF NOT EXISTS circle_selection_ends_with_its_circle
+                AFTER DELETE ON circles
+            BEGIN
+                DELETE FROM circle_selection WHERE mls_group_id = OLD.mls_group_id;
+            END;
 
             -- Persistent last-known location cache (per circle, per sender).
             -- Survives app restarts and relay TTL so members can see each
@@ -1569,6 +1596,14 @@ impl CircleStorage {
             )?;
         }
 
+        // Last, so the stamp says every step above ran. Raised only: a store a
+        // later build stamped keeps its stamp, and this build's read-only
+        // preview answers "unknown" for it.
+        let stamped: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if stamped < SCHEMA_VERSION {
+            conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
+        }
+
         Ok(())
     }
 
@@ -1995,7 +2030,12 @@ impl CircleStorage {
             .conn
             .lock()
             .map_err(|e| CircleError::Storage(format!("Failed to acquire database lock: {e}")))?;
+        Self::all_circles_in(&conn)
+    }
 
+    /// [`Self::get_all_circles`] over a connection the caller holds, so the
+    /// read-only preview lists by the same statement and decoding.
+    pub(super) fn all_circles_in(conn: &Connection) -> Result<Vec<Circle>> {
         let mut stmt = conn.prepare(
             r"
             SELECT mls_group_id, nostr_group_id, display_name, circle_type, relays, created_at, updated_at
@@ -2490,7 +2530,14 @@ impl CircleStorage {
             .conn
             .lock()
             .map_err(|e| CircleError::Storage(format!("Failed to acquire database lock: {e}")))?;
+        Self::membership_in(&conn, mls_group_id)
+    }
 
+    /// [`Self::get_membership`] over a connection the caller holds.
+    pub(super) fn membership_in(
+        conn: &Connection,
+        mls_group_id: &GroupId,
+    ) -> Result<Option<CircleMembership>> {
         let result = conn
             .query_row(
                 r"

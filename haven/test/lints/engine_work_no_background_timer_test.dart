@@ -187,7 +187,13 @@ const _networkChange =
 /// The reviewed timer and delay sites in `lib/`, by `path#Member`, with how
 /// many each holds.
 const _allowedSites = <String, int>{
-  'lib/src/pages/map/map_page.dart#_MapPageState.build': 1,
+  // The provisional own marker's age redraw: one `setState` when its age
+  // reaches the next whole minute or the end of its draw window. Armed only
+  // while the operating system's cached position is on the map, cancelled by
+  // the first fresh fix, an access loss, a pause and disposal; never the
+  // engine, the network or the disk.
+  'lib/src/pages/map/map_page.dart#_MapPageState._armSeedAgeTick': 1,
+  'lib/src/pages/map/map_page.dart#_MapPageState._showPeers': 1,
   // Onboarding's retry of the stored-name read while secure storage cannot
   // be read: on screen only, a storage read and a preference read, never
   // the engine; it stops at an answer, an edit, a tap's create or disposal.
@@ -268,7 +274,6 @@ const _allowedSites = <String, int>{
   'lib/src/services/live_sync_resubscriber.dart#'
           'LiveSyncResubscriber.onCirclesChanged':
       1,
-  'lib/src/services/mls_session_handover.dart#_defaultDelay': 1,
   _networkChange: 1,
   // A photo-picker pause's handoff grace: armed only while paused inside
   // Haven's own picker or crop editor, once per stretch away, and it ends a
@@ -279,6 +284,10 @@ const _allowedSites = <String, int>{
   'lib/src/services/tile_prefetch_service.dart#'
           'TilePrefetchServiceImpl._fetchOne':
       2,
+  // The bound on start-up work held for the first frame: one shot, cancelled
+  // by that frame, and what `main()` hands it is the tile cache's eviction,
+  // never the engine.
+  'lib/src/utils/after_first_frame.dart#bound': 1,
   'lib/src/widgets/circles/member_picker.dart#'
           '_MemberPickerResultsState._scheduleAnnouncement':
       1,
@@ -298,7 +307,7 @@ const _allowedSites = <String, int>{
 
 /// The sum of [_allowedSites]: a second pin, so an edit that moves a count
 /// from one site to another is still a visible change of this number.
-const _allowedTotal = 51;
+const _allowedTotal = 52;
 
 /// The sites of [_allowedSites] that reach the MLS or the live-sync engine,
 /// reviewed by hand: the existing wakes. A timer's callback reaches through
@@ -334,8 +343,6 @@ const _engineWakes = <String>{
   '$_task._attemptSessionReclaim',
   // The re-subscriber's debounce before an engine delta.
   _resubscribe,
-  // The session handover's wait for the other isolate's release.
-  'lib/src/services/mls_session_handover.dart#_defaultDelay',
   // A NEW wake, decided 2026-11-20 (`docs/POWER_EFFICIENCY_PLAN.md`): the
   // network-change re-dial's settle and its iOS floor. Armed only by a change
   // the platform reported while the app was in front, and cancelled at a

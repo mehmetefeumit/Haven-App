@@ -43,6 +43,16 @@ class SessionHandedOffException extends CircleServiceException {
     : super('MLS session handed off to the background service');
 }
 
+/// Thrown by a service a logout has wiped: it never opens its store again.
+///
+/// Its own type so the circle list can answer "none", which is true once the
+/// identity is gone, where every other failed read is a failure — without
+/// reading an error string.
+class CircleServiceWipedException extends CircleServiceException {
+  /// Creates a [CircleServiceWipedException].
+  const CircleServiceWipedException() : super('circle service was wiped');
+}
+
 /// Thrown when creating a circle or accepting an invitation would push the
 /// account past `kMaxCirclesPerAccount` (`publish_stagger.dart`).
 ///
@@ -1346,6 +1356,123 @@ abstract class CircleService {
     Circle circle, {
     required String selfPubkeyHex,
   });
+
+  /// Reads the circle the user last selected (owner decision D1). It is kept
+  /// in the encrypted circle store and nowhere else.
+  ///
+  /// Never throws: a store that cannot be read, a wiped service included, is
+  /// [CircleSelectionUnknown].
+  Future<StoredCircleSelection> circleSelection();
+
+  /// Stores the user's selection in the encrypted circle store: the circle
+  /// [mlsGroupId] names, or, with `null`, the choice of no circle. A circle
+  /// that ends is forgotten by the store itself; nothing is written for it.
+  ///
+  /// Never throws: a write that could not be made is
+  /// [CircleSelectionWrite.notStored].
+  Future<CircleSelectionWrite> setCircleSelection(List<int>? mlsGroupId);
+
+  /// Reads the names of the user's circles from the encrypted circle store,
+  /// once, without the session the circle list waits for — to be shown, and
+  /// nothing else, while that list is still opening.
+  ///
+  /// Never throws: a store that cannot be read, and a wiped service without
+  /// asking the store, is [CircleNamesUnknown].
+  Future<CircleNamesPreview> circleNamesPreview();
+}
+
+/// The names of the user's circles, read ahead of the circle list.
+///
+/// Names only: nothing here identifies a circle to any other call, so no
+/// [Circle] can be built from it and nothing can be selected, published to or
+/// read for what it shows. Sealed: "could not be read" is never "no circles".
+@immutable
+sealed class CircleNamesPreview {
+  const CircleNamesPreview();
+}
+
+/// The store could not say. Not "no circles".
+final class CircleNamesUnknown extends CircleNamesPreview {
+  /// Creates the unreadable answer.
+  const CircleNamesUnknown();
+}
+
+/// The names the circle list is expected to show, in its order. The list
+/// itself may still differ, and is the only word on the user's circles.
+final class CircleNamesKnown extends CircleNamesPreview {
+  /// Creates the answer [names], with [selected] the index of the circle the
+  /// user last selected. An index outside [names] selects nothing.
+  CircleNamesKnown(List<String> names, {int? selected})
+    : names = List.unmodifiable(names),
+      selected = selected != null && selected >= 0 && selected < names.length
+          ? selected
+          : null;
+
+  /// One display name per circle. Never logged (Rule 15).
+  final List<String> names;
+
+  /// The index in [names] of the circle last selected, if it is listed.
+  final int? selected;
+
+  /// The name of the circle last selected, if it is listed.
+  String? get selectedName => selected == null ? null : names[selected!];
+
+  @override
+  bool operator ==(Object other) =>
+      other is CircleNamesKnown &&
+      other.selected == selected &&
+      listEquals(other.names, names);
+
+  @override
+  int get hashCode => Object.hash(Object.hashAll(names), selected);
+}
+
+/// The circle the user last selected, as the encrypted circle store holds it.
+///
+/// Sealed: "could not be read" and "nothing was ever chosen" restore
+/// differently, and neither is the user's choice of no circle.
+@immutable
+sealed class StoredCircleSelection {
+  const StoredCircleSelection();
+}
+
+/// The store could not be read. Nothing is known, so nothing is restored.
+final class CircleSelectionUnknown extends StoredCircleSelection {
+  /// Creates the unreadable answer.
+  const CircleSelectionUnknown();
+}
+
+/// Nothing was ever chosen, or the circle that was chosen is gone.
+final class CircleNeverChosen extends StoredCircleSelection {
+  /// Creates the never-chosen answer.
+  const CircleNeverChosen();
+}
+
+/// The user chose to have no circle selected.
+final class NoCircleChosen extends StoredCircleSelection {
+  /// Creates the chose-none answer.
+  const NoCircleChosen();
+}
+
+/// The user chose the circle [mlsGroupId] names.
+final class CircleChosen extends StoredCircleSelection {
+  /// Creates the answer naming [mlsGroupId].
+  const CircleChosen(this.mlsGroupId);
+
+  /// The chosen circle's MLS group id. Never logged (Rule 15).
+  final List<int> mlsGroupId;
+}
+
+/// What [CircleService.setCircleSelection] did.
+enum CircleSelectionWrite {
+  /// The selection is stored.
+  stored,
+
+  /// The id names no circle on this device: nothing was stored.
+  unknownCircle,
+
+  /// The store could not be written: the stored selection is as it was.
+  notStored,
 }
 
 /// What [CircleService.repairCircleEpoch] did.

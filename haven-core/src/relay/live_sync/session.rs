@@ -23,6 +23,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use futures::stream::{FuturesUnordered, StreamExt};
 use nostr::{Filter, PublicKey, RelayUrl, SubscriptionId};
 use nostr_sdk::pool::monitor::{Monitor, MonitorNotification};
 use nostr_sdk::pool::relay::RelayNotification;
@@ -476,7 +477,7 @@ const RELAY_LIFECYCLE_OP_TIMEOUT: Duration = Duration::from_secs(RELAY_LIFECYCLE
 /// condition [`run_monitor`] handles for free.
 const RELAY_TERMINATE_ROUNDS: u8 = 3;
 
-/// Handshake grace after `connect()` before the first REQ (see
+/// Handshake grace after `connect()` before a REQ (see
 /// [`SUBSCRIBE_CONNECT_WAIT_SECS`]).
 const SUBSCRIBE_CONNECT_WAIT: Duration = Duration::from_secs(SUBSCRIBE_CONNECT_WAIT_SECS);
 
@@ -946,6 +947,21 @@ async fn connected(client: &Client, relay_url: &RelayUrl) -> bool {
         .relay(relay_url)
         .await
         .is_ok_and(|relay| relay.status() == RelayStatus::Connected)
+}
+
+/// Waits until `client`'s pool holds each of `relays` connected, and no later
+/// than `by`. The pool's own per-relay wait, which ends as well for a relay
+/// that will not connect (terminated, banned). Bounds a WAIT, never a
+/// subscribe call.
+async fn connected_by(client: &Client, relays: &[String], by: tokio::time::Instant) {
+    let mut held = Vec::with_capacity(relays.len());
+    for relay in relays {
+        if let Ok(relay) = client.relay(relay.as_str()).await {
+            held.push(relay);
+        }
+    }
+    let left = by.saturating_duration_since(tokio::time::Instant::now());
+    futures::future::join_all(held.iter().map(|relay| relay.wait_for_connection(left))).await;
 }
 
 /// What `client`'s pool holds: its subscriptions, and its relays connected.
@@ -1446,9 +1462,11 @@ impl LiveSyncCore {
             self.enter_burst(BurstKind::Background, ends)?;
         }
         // A follow a kill or an error missed is made before anything is
-        // issued; the follow at the end of the start lists where it led.
+        // issued, and each listed id is put on every relay it stands on: a
+        // relay set it left is asked by the start's own REQ. The follow at
+        // the end of the start lists what the app did not.
         self.circle.reconcile_routing().await;
-        let circles = &followed(&self.circle, circles).await;
+        let circles = &self.repair_plane().listing(circles).await;
         let now = i64::try_from(nostr::Timestamp::now().as_secs()).unwrap_or(i64::MAX);
         let inbox_phase = self.seed_cursors(circles, inbox_relays, now);
 
@@ -1457,11 +1475,10 @@ impl LiveSyncCore {
             build_relay_set_subscriptions(&self.salt, &own_pk_bytes, circles, inbox_relays);
 
         // Connect every relay (group ∪ inbox) once.
-        let mut all_relays: HashSet<String> = HashSet::new();
+        let mut all_relays: HashSet<String> = inbox_sub.relays.iter().cloned().collect();
         for g in &group_subs {
             all_relays.extend(g.relays.iter().cloned());
         }
-        all_relays.extend(inbox_sub.relays.iter().cloned());
 
         // WSS-only gate (mirrors `RelayManager::validate_relay_urls`): the
         // always-on engine must NOT open a plaintext `ws://` standing
@@ -1487,10 +1504,13 @@ impl LiveSyncCore {
         // Before the dial, so a relay that challenges on connect is read from
         // its first frame.
         let watched = self.inbox_relay_notifications().await;
-        self.connect_both().await;
+        // Dialled and not waited for: each REQ below waits for its own relays
+        // (`register_and_subscribe`), so the handshakes run beside the
+        // open-time advance.
+        self.dial_both().await;
 
-        // Interruptible: a concurrent `stop` may have raised `shutdown` during the
-        // connect wait above. Bail BEFORE spawning the supervisor / issuing any REQ
+        // Interruptible: a concurrent `stop` may have raised `shutdown` since
+        // the check above. Bail BEFORE spawning the supervisor / issuing any REQ
         // so the lifecycle lock is released promptly for the waiting stop, tearing
         // down what we opened (add_relay + connect) via the non-locking inner stop
         // (idempotent with the concurrent stop's own `stop_inner`). Fail closed —
@@ -1536,6 +1556,10 @@ impl LiveSyncCore {
             } else {
                 inbox_sub.clone()
             };
+        // The connect wait is counted from here and not from the dial: the
+        // open-time advance and the supervisor, which no REQ may precede, are
+        // behind it, so every relay has had the whole wait to be connected
+        // by the time a REQ of its own goes out at the wait's end.
         match self
             .register_and_subscribe(
                 &group_subs,
@@ -1543,6 +1567,7 @@ impl LiveSyncCore {
                 now,
                 SubscribePhase::Initial,
                 inbox_phase,
+                Some(tokio::time::Instant::now() + SUBSCRIBE_CONNECT_WAIT),
             )
             .await
         {
@@ -1577,9 +1602,10 @@ impl LiveSyncCore {
         self.bus.send(LiveSyncEvent::Status {
             reason: SyncStatusReason::Connected,
         });
-        // The app lists each circle by its routing id now; a prior routing
-        // still standing — a rotated id's prior, a relay set it left — is
-        // listed here, not at the next routing move.
+        // The app lists each circle by its routing id now; a rotated id's
+        // prior that still stands is listed here, not at the next routing
+        // move. (A relay set a listed id left was listed before the first
+        // REQ: `RepairPlane::listing`.)
         self.repair_plane().follow_routing_locked().await;
         // A session STARTS in no burst and in nobody's foreground: `start`
         // cannot tell a foreground launch from a background wake that
@@ -1791,13 +1817,20 @@ impl LiveSyncCore {
         [&self.client, &self.inbox]
     }
 
-    /// Dials both pools, then gives their handshakes one bounded,
-    /// early-returning grace together: `connect()` only SPAWNS the per-relay
-    /// connect tasks, and a REQ issued before a socket is up drops into
-    /// `Output.failed`. Bounds a WAIT, not the subscribe call itself.
-    async fn connect_both(&self) {
+    /// Dials both pools and waits for neither: `connect()` only SPAWNS the
+    /// per-relay connect tasks.
+    async fn dial_both(&self) {
         self.client.connect().await;
         self.inbox.connect().await;
+    }
+
+    /// Dials both pools, then gives their handshakes one bounded,
+    /// early-returning grace together: a REQ issued before a socket is up
+    /// drops into `Output.failed`, or is only queued. Bounds a WAIT, not the
+    /// subscribe call itself. Every re-open's; a start waits for each REQ's
+    /// own relays instead ([`Self::register_and_subscribe`]).
+    async fn connect_both(&self) {
+        self.dial_both().await;
         tokio::join!(
             self.client.wait_for_connection(SUBSCRIBE_CONNECT_WAIT),
             self.inbox.wait_for_connection(SUBSCRIBE_CONNECT_WAIT),
@@ -1868,6 +1901,13 @@ impl LiveSyncCore {
     /// last heard an EOSE", which the PERSISTED cursor answers across process
     /// lifetimes. So a fresh core over a known inbox cursor is a group `Initial`
     /// and an inbox `Resubscribe`.
+    ///
+    /// `connect_by` is `None` for an open whose pools have had their wait
+    /// together ([`Self::connect_both`]): every REQ goes out at once, the
+    /// groups' in order and then the inbox's. A start, whose sockets are only
+    /// dialled, passes the instant its connect wait ends
+    /// ([`SUBSCRIBE_CONNECT_WAIT`]): each REQ then waits for its own relays,
+    /// and for no other REQ's.
     async fn register_and_subscribe(
         &self,
         group_subs: &[GroupSubscription],
@@ -1875,6 +1915,7 @@ impl LiveSyncCore {
         now: i64,
         phase: SubscribePhase,
         inbox_phase: SubscribePhase,
+        connect_by: Option<tokio::time::Instant>,
     ) -> LiveSyncResult<Vec<RepairKey>> {
         // Diagnostic (M11 e2e triage): HOW MANY circles this (re)subscribe anchors
         // onto, bucketed. It used to join one alias handle per circle, which made
@@ -1898,26 +1939,74 @@ impl LiveSyncCore {
         // connected can never make a burst spend its whole backlog budget, and
         // a burst that issued no inbox REQ expects no inbox endpoint.
         let mut opened: Vec<RepairKey> = Vec::new();
-        for g in group_subs {
+        // Each group REQ, and `None` for the inbox's.
+        let reqs = group_subs.iter().map(Some).chain(std::iter::once(None));
+        let Some(connect_by) = connect_by else {
+            for req in reqs {
+                opened.extend(
+                    self.issue(&ctx, req, inbox_sub, now, phase, inbox_phase)
+                        .await?,
+                );
+            }
+            return Ok(opened);
+        };
+        // Each REQ goes out once its OWN relays are connected, or at
+        // `connect_by` for one that is not, so a relay holds back only the
+        // REQs it is asked and never the other pool's. A REQ still waits for
+        // the SLOWEST of its relays, never the first: a relay still
+        // connecting when the REQ goes out has it only queued, is left out
+        // of the REQ's coverage, and what it then replays is taken in
+        // unordered (Security Rule 12). One REQ is issued at a time, in the
+        // order the waits end.
+        let mut connected: FuturesUnordered<_> = reqs
+            .map(|req| async move {
+                match req {
+                    Some(g) => connected_by(&self.client, &g.relays, connect_by).await,
+                    None => connected_by(&self.inbox, &inbox_sub.relays, connect_by).await,
+                }
+                req
+            })
+            .collect();
+        while let Some(req) = connected.next().await {
+            // Interruptible: a `stop` raised during the wait is honoured
+            // before anything of this REQ is recorded or issued.
+            if self.shutdown.load(Ordering::Acquire) {
+                return Err(LiveSyncError::NoSession);
+            }
             opened.extend(
-                ctx.issue_group(&g.relays, &g.sub_id, &g.group_ids_hex, phase, now)
+                self.issue(&ctx, req, inbox_sub, now, phase, inbox_phase)
                     .await?,
             );
         }
+        Ok(opened)
+    }
 
+    /// Issues one REQ of an open: a group REQ, or for `None` the inbox's,
+    /// which an open with no inbox relays does not issue.
+    async fn issue(
+        &self,
+        ctx: &SubscribeCtx<'_>,
+        req: Option<&GroupSubscription>,
+        inbox_sub: &InboxSubscription,
+        now: i64,
+        phase: SubscribePhase,
+        inbox_phase: SubscribePhase,
+    ) -> LiveSyncResult<Vec<RepairKey>> {
+        if let Some(g) = req {
+            return ctx
+                .issue_group(&g.relays, &g.sub_id, &g.group_ids_hex, phase, now)
+                .await;
+        }
         // What the health probe may expect on the wire: an inbox REQ this open
         // did not issue is not a REQ a relay deleted.
         self.inbox_req_open
             .store(!inbox_sub.relays.is_empty(), Ordering::Release);
         if inbox_sub.relays.is_empty() {
-            return Ok(opened);
+            return Ok(Vec::new());
         }
         self.processor.forget_unrecorded_inbox_floors();
-        opened.extend(
-            ctx.issue_inbox(&inbox_sub.relays, &inbox_sub.sub_id, inbox_phase, now)
-                .await?,
-        );
-        Ok(opened)
+        ctx.issue_inbox(&inbox_sub.relays, &inbox_sub.sub_id, inbox_phase, now)
+            .await
     }
 
     /// See [`SubscribeCtx::subscribe_bucket`].
@@ -2591,6 +2680,7 @@ impl LiveSyncCore {
                     now,
                     SubscribePhase::Resubscribe,
                     SubscribePhase::Resubscribe,
+                    None,
                 )
                 .await
             {
@@ -4029,6 +4119,38 @@ impl RepairPlane {
             .collect();
         drop(guard);
         Some(listed)
+    }
+
+    /// What a start lists for `specs`, the app's listing: each circle a
+    /// receive plane follows ([`followed`]), its routing id on every relay
+    /// the id stands on ([`Self::standing_by_circle`]) — where a follow
+    /// would move its REQ. An id no standing routing names stays as the app
+    /// listed it, for the follow.
+    ///
+    /// The relays a circle left within the day are so asked by the start's
+    /// own REQ, from the cursor the start began with, and are in the
+    /// coverage whose end of stored events moves that cursor. Asked only by
+    /// the follow that ends the start, they would be asked from a cursor the
+    /// circle's current relays had moved meanwhile, and never for what was
+    /// sent to them alone before it (Security Rule 12).
+    async fn listing(&self, specs: &[CircleSpec]) -> Vec<CircleSpec> {
+        let mut specs = followed(&self.circle, specs).await;
+        let Ok(circles) = self.circle.routable_circles().await else {
+            return specs;
+        };
+        let now = chrono::Utc::now().timestamp();
+        let standing: HashMap<String, Vec<String>> = self
+            .standing_by_circle(&circles, now)
+            .await
+            .into_iter()
+            .flatten()
+            .collect();
+        for spec in &mut specs {
+            if let Some(on) = standing.get(&spec.group_id_hex).filter(|on| !on.is_empty()) {
+                spec.relays.clone_from(on);
+            }
+        }
+        specs
     }
 
     /// Each of `circles`' standing routings ([`CircleManager::standing_routings`])
@@ -11191,5 +11313,548 @@ mod tests {
             "and so must a fanout send",
         );
         assert_eq!(core.drive_pool_connected_relays().await, Some(1));
+    }
+
+    // ============ A start's REQ waits for its own relays, and no other ============
+
+    /// A transport with no socket under it, so that when a relay comes up is
+    /// a fact of tokio's paused clock and never of a handshake: a relay given
+    /// [`Self::up_after`] answers its dial that long after it is made, any
+    /// other relay never answers one, and every `REQ` the pool writes to a
+    /// relay is recorded with the instant it was written and the `since` it
+    /// asks from. A relay given [`Self::ending_stored_events`] answers each
+    /// `REQ` with its end of stored events, and no relay sends anything
+    /// else.
+    #[derive(Debug, Clone, Default)]
+    struct ScriptedDial {
+        up_after: Arc<StdMutex<HashMap<String, Duration>>>,
+        ending: Arc<StdMutex<HashSet<String>>>,
+        reqs: Arc<StdMutex<Vec<ScriptedReq>>>,
+    }
+
+    /// A `REQ` a scripted relay was written: the relay's host, when, and the
+    /// `since` of its filter.
+    type ScriptedReq = (String, tokio::time::Instant, Option<i64>);
+
+    /// The pool's frame type, which this crate can name only as what the
+    /// transport's stream carries.
+    type Frame = <<nostr_sdk::pool::transport::websocket::WebSocketStream as futures::Stream>::Item as Carrying>::Carried;
+
+    trait Carrying {
+        type Carried;
+    }
+
+    impl<T, E> Carrying for Result<T, E> {
+        type Carried = T;
+    }
+
+    impl ScriptedDial {
+        fn up_after(self, host: &str, delay: Duration) -> Self {
+            self.up_after
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(host.to_owned(), delay);
+            self
+        }
+
+        fn ending_stored_events(self, host: &str) -> Self {
+            self.ending
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(host.to_owned());
+            self
+        }
+
+        /// The `since` of each `REQ` written to `host`, once the pool has
+        /// written every frame it was handed.
+        async fn asked_since(&self, host: &str) -> Vec<Option<i64>> {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            self.reqs
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .iter()
+                .filter(|(to, ..)| to == host)
+                .map(|(.., since)| *since)
+                .collect()
+        }
+
+        /// When each `REQ` written to `host` was, counted from `began`, once
+        /// the pool has written every frame it was handed: the paused clock
+        /// moves only when no task can run, so the instants read are those
+        /// the frames were handed over at.
+        async fn reqs_to(&self, host: &str, began: tokio::time::Instant) -> Vec<Duration> {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            self.reqs
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .iter()
+                .filter(|(to, ..)| to == host)
+                .map(|(_, at, _)| at.duration_since(began))
+                .collect()
+        }
+    }
+
+    impl nostr_sdk::pool::transport::websocket::WebSocketTransport for ScriptedDial {
+        fn support_ping(&self) -> bool {
+            false
+        }
+
+        fn connect<'a>(
+            &'a self,
+            url: &'a nostr::Url,
+            _mode: &'a nostr_sdk::pool::ConnectionMode,
+            _timeout: Duration,
+        ) -> nostr::util::BoxedFuture<
+            'a,
+            Result<
+                (
+                    nostr_sdk::pool::transport::websocket::WebSocketSink,
+                    nostr_sdk::pool::transport::websocket::WebSocketStream,
+                ),
+                nostr_sdk::pool::transport::error::TransportError,
+            >,
+        > {
+            Box::pin(async move {
+                let host = url.host_str().unwrap_or_default().to_owned();
+                let delay = self
+                    .up_after
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .get(&host)
+                    .copied();
+                match delay {
+                    None => std::future::pending::<()>().await,
+                    Some(delay) if delay.is_zero() => {}
+                    Some(delay) => tokio::time::sleep(delay).await,
+                }
+                // What the relay sends: nothing while the socket's sender
+                // sends nothing, and it never ends.
+                let (answers, sent) = futures::channel::mpsc::unbounded();
+                let ends_stored_events = self
+                    .ending
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .contains(&host);
+                let socket = ScriptedSocket {
+                    host,
+                    reqs: Arc::clone(&self.reqs),
+                    answers,
+                    ends_stored_events,
+                };
+                Ok((
+                    Box::new(socket) as nostr_sdk::pool::transport::websocket::WebSocketSink,
+                    Box::pin(sent) as nostr_sdk::pool::transport::websocket::WebSocketStream,
+                ))
+            })
+        }
+    }
+
+    /// A scripted relay's socket: it takes every frame, records a `REQ`, and
+    /// answers it with its end of stored events when its relay does.
+    struct ScriptedSocket {
+        host: String,
+        reqs: Arc<StdMutex<Vec<ScriptedReq>>>,
+        answers: futures::channel::mpsc::UnboundedSender<
+            Result<Frame, nostr_sdk::pool::transport::error::TransportError>,
+        >,
+        ends_stored_events: bool,
+    }
+
+    impl futures::Sink<Frame> for ScriptedSocket {
+        type Error = nostr_sdk::pool::transport::error::TransportError;
+
+        fn poll_ready(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn start_send(self: std::pin::Pin<&mut Self>, frame: Frame) -> Result<(), Self::Error> {
+            let Frame::Text(text) = frame else {
+                return Ok(());
+            };
+            let Ok(serde_json::Value::Array(parts)) = serde_json::from_str(&text) else {
+                return Ok(());
+            };
+            let [verb, sub_id, filter] = parts.as_slice() else {
+                return Ok(());
+            };
+            if verb != "REQ" {
+                return Ok(());
+            }
+            self.reqs
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push((
+                    self.host.clone(),
+                    tokio::time::Instant::now(),
+                    filter["since"].as_i64(),
+                ));
+            if self.ends_stored_events {
+                let eose = serde_json::json!(["EOSE", sub_id]).to_string();
+                let _ = self.answers.unbounded_send(Ok(Frame::Text(eose)));
+            }
+            Ok(())
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// A core whose two pools dial through `dial` in a socket's place.
+    fn dialling_through(dial: &ScriptedDial) -> (LiveSyncCore, TempDir) {
+        let (mut core, dir) = build_core();
+        dial_through(&mut core, dial);
+        (core, dir)
+    }
+
+    /// Has `core`'s two pools dial through `dial` in a socket's place.
+    fn dial_through(core: &mut LiveSyncCore, dial: &ScriptedDial) {
+        let pool = || {
+            let builder = Client::builder(); // test witness
+            builder
+                .websocket_transport(dial.clone())
+                .monitor(Monitor::new(64))
+                .build()
+        };
+        core.client = pool();
+        core.inbox = pool();
+    }
+
+    /// The circle `[byte; 32]`, on the relays at `hosts`.
+    fn circle_on(byte: u8, hosts: &[&str]) -> CircleSpec {
+        CircleSpec {
+            group_id_hex: hex::encode([byte; 32]),
+            relays: hosts.iter().map(|host| format!("wss://{host}")).collect(),
+        }
+    }
+
+    /// The endpoint of the relay at `host` under the REQ a started `core`
+    /// lists the circle `[byte; 32]` on.
+    async fn endpoint_of(core: &LiveSyncCore, byte: u8, host: &str) -> RepairKey {
+        let hex = hex::encode([byte; 32]);
+        let sub_id = core
+            .active
+            .read()
+            .await
+            .as_ref()
+            .expect("a session")
+            .group_subs
+            .iter()
+            .find(|sub| sub.group_ids_hex.contains(&hex))
+            .expect("the circle is listed")
+            .sub_id
+            .clone();
+        endpoint(&format!("wss://{host}"), &sub_id)
+    }
+
+    /// How many REQs `core`'s engine pool holds for the relay at `host`:
+    /// those it sent, and those it only queued.
+    async fn reqs_held_for(core: &LiveSyncCore, host: &str) -> usize {
+        let url = format!("wss://{host}");
+        core.client
+            .relay(url.as_str())
+            .await
+            .expect("the relay is in the pool")
+            .subscriptions()
+            .await
+            .len()
+    }
+
+    /// An inbox relay that never connects holds back no circle's REQ: the
+    /// circle's own relay is up, so its REQ goes out at once, and only the
+    /// inbox REQ waits the connect wait out, as it did.
+    #[tokio::test(start_paused = true)]
+    async fn an_inbox_relay_that_never_connects_holds_back_no_circles_req() {
+        let dial = ScriptedDial::default().up_after("circle.test", Duration::ZERO);
+        let (core, _dir) = dialling_through(&dial);
+        keep_rows(&core, &[0xaa]);
+        let began = tokio::time::Instant::now();
+
+        core.start(
+            &[circle_on(0xaa, &["circle.test"])],
+            &["wss://inbox.test".to_owned()],
+        )
+        .await
+        .expect("session starts");
+        let took = began.elapsed();
+
+        assert_eq!(
+            dial.reqs_to("circle.test", began).await,
+            [Duration::ZERO],
+            "a circle whose own relay was up waited for the inbox pool's",
+        );
+        assert_eq!(
+            took, SUBSCRIBE_CONNECT_WAIT,
+            "the inbox REQ did not wait the connect wait out for its own relay",
+        );
+        assert!(
+            core.circle.inbox_floor("wss://inbox.test").is_some(),
+            "the inbox relay was not issued its REQ once the wait was over",
+        );
+        let _ = core.stop().await;
+    }
+
+    /// A circle whose relay never connects holds back neither another
+    /// circle's REQ nor the inbox's, and is itself served as it was: its REQ
+    /// goes out when the connect wait is over and no sooner, and the relay,
+    /// which the pool only queued it for, is left out of its coverage owing
+    /// the circle its history.
+    #[tokio::test(start_paused = true)]
+    async fn a_circle_whose_relay_never_connects_holds_back_no_other_req() {
+        let dial = ScriptedDial::default()
+            .up_after("live.test", Duration::ZERO)
+            .up_after("inbox.test", Duration::ZERO);
+        let (core, _dir) = dialling_through(&dial);
+        keep_rows(&core, &[0xaa, 0xbb]);
+        let circles = [
+            circle_on(0xaa, &["dead.test"]),
+            circle_on(0xbb, &["live.test"]),
+        ];
+        let inbox = ["wss://inbox.test".to_owned()];
+        let began = tokio::time::Instant::now();
+
+        let start = core.start(&circles, &inbox);
+        tokio::pin!(start);
+        let short_of_the_wait = SUBSCRIBE_CONNECT_WAIT
+            .checked_sub(Duration::from_millis(1))
+            .expect("the wait is longer than that");
+        assert!(
+            tokio::time::timeout(short_of_the_wait, &mut start)
+                .await
+                .is_err(),
+            "the start did not wait for the relay that never connects",
+        );
+        assert_eq!(
+            reqs_held_for(&core, "dead.test").await,
+            0,
+            "a REQ went to a relay still connecting before the connect wait was over",
+        );
+        start.await.expect("session starts");
+        let took = began.elapsed();
+
+        assert_eq!(
+            (
+                dial.reqs_to("live.test", began).await,
+                dial.reqs_to("inbox.test", began).await
+            ),
+            (vec![Duration::ZERO], vec![Duration::ZERO]),
+            "a REQ whose own relay was up waited for another circle's",
+        );
+        assert_eq!(took, SUBSCRIBE_CONNECT_WAIT);
+        let dead = endpoint_of(&core, 0xaa, "dead.test").await;
+        assert!(
+            reqs_held_for(&core, "dead.test").await == 1
+                && core.processor.last_delivery_secs(&dead).is_some()
+                && core
+                    .circle
+                    .relay_floor(&hex::encode([0xaa; 32]), dead.relay_url.as_str())
+                    .is_some()
+                && !core.processor.in_stored_replay(&dead),
+            "the relay that never connected was not issued the REQ and left out of its \
+             coverage owing, as it was before",
+        );
+        let opened: HashSet<RepairKey> = open_endpoints(&core)
+            .await
+            .expect("the start's window is open")
+            .into_iter()
+            .collect();
+        let inbox_sub_id = core
+            .active
+            .read()
+            .await
+            .as_ref()
+            .expect("a session")
+            .inbox_sub_id
+            .clone();
+        assert!(
+            opened
+                == HashSet::from([
+                    endpoint_of(&core, 0xbb, "live.test").await,
+                    endpoint("wss://inbox.test", &inbox_sub_id),
+                ]),
+            "the start vouches for an endpoint it did not open, or not for one it did",
+        );
+        let _ = core.stop().await;
+    }
+
+    /// The Rule 12 pin. A REQ does not go out at the first of its relays to
+    /// connect: it waits for the slowest, which is then connected when it
+    /// takes the REQ, is in the REQ's coverage, and has its stored replay
+    /// held and ordered. A relay still connecting when the REQ went out
+    /// would have it only queued, and what it then replayed would be taken in
+    /// as it came — a commit before its proposal among it, which MDK drops
+    /// for good.
+    #[tokio::test(start_paused = true)]
+    async fn a_req_waits_for_the_slowest_of_its_own_relays_and_covers_it() {
+        let slow = Duration::from_secs(2);
+        let dial = ScriptedDial::default()
+            .up_after("fast.test", Duration::ZERO)
+            .up_after("slow.test", slow);
+        let (core, _dir) = dialling_through(&dial);
+        keep_rows(&core, &[0xaa]);
+        let began = tokio::time::Instant::now();
+
+        core.start(&[circle_on(0xaa, &["fast.test", "slow.test"])], &[])
+            .await
+            .expect("session starts");
+
+        assert_eq!(
+            (
+                dial.reqs_to("fast.test", began).await,
+                dial.reqs_to("slow.test", began).await
+            ),
+            (vec![slow], vec![slow]),
+            "the REQ went out before the slowest of its relays had connected, or after it",
+        );
+        let (fast, slow) = (
+            endpoint_of(&core, 0xaa, "fast.test").await,
+            endpoint_of(&core, 0xaa, "slow.test").await,
+        );
+        assert!(
+            core.processor.in_stored_replay(&slow)
+                && core
+                    .circle
+                    .relay_floor(&hex::encode([0xaa; 32]), slow.relay_url.as_str())
+                    .is_none(),
+            "a relay that connected within the wait was left out of its REQ's coverage: its \
+             stored replay would be taken in unordered",
+        );
+        let opened: HashSet<RepairKey> = open_endpoints(&core)
+            .await
+            .expect("the start's window is open")
+            .into_iter()
+            .collect();
+        assert!(
+            opened == HashSet::from([fast, slow]),
+            "the start does not vouch for both relays of the REQ",
+        );
+        let _ = core.stop().await;
+    }
+
+    /// A stop that lands while a start waits for a REQ's relays ends the
+    /// start as the first such wait ends, with nothing issued behind it: no
+    /// REQ, and no floor — which an inbox REQ records before it goes out.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_during_the_wait_for_a_reqs_relays_ends_the_start_with_nothing_issued() {
+        let (first, last) = (Duration::from_secs(2), Duration::from_secs(3));
+        let dial = ScriptedDial::default()
+            .up_after("inbox.test", first)
+            .up_after("circle.test", last);
+        let (core, _dir) = dialling_through(&dial);
+        keep_rows(&core, &[0xaa]);
+        let circles = [circle_on(0xaa, &["circle.test"])];
+        let inbox = ["wss://inbox.test".to_owned()];
+        let began = tokio::time::Instant::now();
+
+        let start = core.start(&circles, &inbox);
+        tokio::pin!(start);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), &mut start)
+                .await
+                .is_err(),
+            "premise: the start is waiting for its relays",
+        );
+        let ((started, took), stopped) =
+            tokio::join!(async { ((&mut start).await, began.elapsed()) }, core.stop());
+
+        assert!(
+            matches!(started, Err(LiveSyncError::NoSession)),
+            "a start a stop overtook did not fail closed: {started:?}",
+        );
+        assert!(
+            took == first && stopped != StopOutcome::TimedOut,
+            "the start outlived the wait the stop found it in, or left a task behind",
+        );
+        assert!(
+            dial.reqs_to("inbox.test", began).await.is_empty()
+                && dial.reqs_to("circle.test", began).await.is_empty()
+                && core.circle.inbox_floor("wss://inbox.test").is_none(),
+            "a REQ was issued, or a floor recorded for one, behind a stop",
+        );
+    }
+
+    /// A start asks the relays a circle left within the day from the cursor
+    /// the circle had when the start began, whatever else of the start is
+    /// slow: the circle's own REQ ends, and its cursor moves to the start,
+    /// while another REQ still waits for a relay that never connects, and a
+    /// prior relay asked only after that would be asked from the moved
+    /// cursor — never for what was sent to it alone while this device was
+    /// away (Security Rule 12).
+    #[tokio::test(start_paused = true)]
+    async fn a_start_asks_a_circles_prior_relays_from_the_cursor_it_began_with() {
+        let dial = ScriptedDial::default()
+            .up_after("current.test", Duration::ZERO)
+            .up_after("prior.test", Duration::ZERO)
+            .ending_stored_events("current.test")
+            .ending_stored_events("prior.test");
+        let dir = TempDir::new().unwrap();
+        let keys = Keys::generate();
+        let circle = Arc::new(CircleManager::new_unencrypted(dir.path(), &keys).unwrap());
+        let config = crate::circle::CircleConfig::new("Circle").with_relays(["wss://prior.test"]);
+        let made = circle
+            .create_circle(&keys, Vec::new(), &config)
+            .await
+            .expect("the circle is made")
+            .circle;
+        circle
+            .update_relays_for_test(&made.mls_group_id, &["wss://current.test".to_string()])
+            .await
+            .expect("the circle moves to other relays");
+        let hex = hex::encode(made.nostr_group_id);
+        // The device was last caught up an hour ago.
+        let began_at = chrono::Utc::now().timestamp() - 3_600;
+        circle
+            .advance_sync_cursor(&group_cursor_stream(&hex), began_at * 1_000)
+            .expect("the cursor is written");
+        let mut core = LiveSyncCore::new_local(circle, Arc::new(RelayManager::new()));
+        dial_through(&mut core, &dial);
+
+        let listed = CircleSpec {
+            group_id_hex: hex.clone(),
+            relays: vec!["wss://current.test".to_string()],
+        };
+        let began = tokio::time::Instant::now();
+        core.start(&[listed], &["wss://inbox.test".to_string()])
+            .await
+            .expect("the start issues the circle's REQ");
+        assert_eq!(
+            began.elapsed(),
+            SUBSCRIBE_CONNECT_WAIT,
+            "premise: the inbox relay never connects, so the start waited the connect wait out",
+        );
+        assert!(
+            core.circle
+                .read_sync_cursor(&group_cursor_stream(&hex))
+                .unwrap()
+                .is_some_and(|cursor| cursor > began_at * 1_000),
+            "premise: the circle's REQ ended within the start and moved its cursor",
+        );
+
+        assert_eq!(
+            dial.asked_since("prior.test").await,
+            [Some(
+                began_at - crate::relay::cursor::GROUP_INITIAL_BUFFER_SECS
+            )],
+            "a relay the circle left was asked from a cursor this start's own end of stored \
+             events had moved: what was sent to it alone before the start is never asked for",
+        );
+        assert_eq!(
+            dial.reqs_to("prior.test", began).await,
+            [Duration::ZERO],
+            "the relay the circle left was not asked by the start's own REQ",
+        );
     }
 }

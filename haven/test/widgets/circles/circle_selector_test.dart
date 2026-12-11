@@ -14,6 +14,8 @@
 /// - Emoji / non-Latin circle names show correct grapheme in the avatar
 library;
 
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -23,10 +25,23 @@ import 'package:haven/src/pages/circles/create_circle_page.dart';
 import 'package:haven/src/providers/circles_provider.dart';
 import 'package:haven/src/providers/service_providers.dart';
 import 'package:haven/src/services/circle_service.dart';
+import 'package:haven/src/services/identity_service.dart';
 import 'package:haven/src/widgets/circles/circle_selector.dart';
 
 import '../../mocks/mock_circle_service.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
+
+/// An identity is stored, so a failed circle read is a failure.
+class _StoredIdentity extends Fake implements IdentityService {
+  @override
+  Future<bool> hasIdentity() async => true;
+}
+
+/// A circle service whose user chose to have no circle selected. With nothing
+/// ever chosen, a lone circle would be selected at launch (owner decision D1).
+MockCircleService _noneChosen(List<Circle> circles) =>
+    MockCircleService(circles: circles)
+      ..storedSelection = const NoCircleChosen();
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -61,7 +76,7 @@ void main() {
       final testCircles = [
         TestCircleFactory.createCircle(displayName: 'Family'),
       ];
-      final mockService = MockCircleService(circles: testCircles);
+      final mockService = _noneChosen(testCircles);
 
       await tester.pumpWidget(
         ProviderScope(
@@ -229,7 +244,7 @@ void main() {
       final testCircles = [
         TestCircleFactory.createCircle(displayName: 'Family'),
       ];
-      final mockService = MockCircleService(circles: testCircles);
+      final mockService = _noneChosen(testCircles);
 
       await tester.pumpWidget(
         ProviderScope(
@@ -263,7 +278,7 @@ void main() {
       tester,
     ) async {
       final testCircle = TestCircleFactory.createCircle(displayName: 'Family');
-      final mockService = MockCircleService(circles: [testCircle]);
+      final mockService = _noneChosen([testCircle]);
 
       late WidgetRef testRef;
 
@@ -373,34 +388,136 @@ void main() {
       expect(find.byType(CreateCirclePage), findsOneWidget);
     });
 
-    testWidgets('shows error state when service fails', (tester) async {
-      final mockService = MockCircleService(
-        shouldThrowOnGetCircles: true,
-        errorMessage: 'Network error',
-      );
-
-      await tester.pumpWidget(
-        ProviderScope(
-          overrides: [circleServiceProvider.overrideWithValue(mockService)],
-          child: const MaterialApp(
-            localizationsDelegates: AppLocalizations.localizationsDelegates,
-            supportedLocales: AppLocalizations.supportedLocales,
-            home: Scaffold(body: CircleSelector()),
+    group('a list that cannot be read', () {
+      // What the user must never see is "Select a circle" over an empty
+      // dropdown while the circles they are in merely could not be read.
+      Future<ProviderContainer> pumpSelector(
+        WidgetTester tester,
+        MockCircleService service,
+      ) async {
+        final container = ProviderContainer(
+          overrides: [
+            circleServiceProvider.overrideWithValue(service),
+            identityServiceProvider.overrideWithValue(_StoredIdentity()),
+          ],
+        );
+        addTearDown(container.dispose);
+        await tester.pumpWidget(
+          UncontrolledProviderScope(
+            container: container,
+            child: const MaterialApp(
+              localizationsDelegates: AppLocalizations.localizationsDelegates,
+              supportedLocales: AppLocalizations.supportedLocales,
+              home: Scaffold(body: CircleSelector()),
+            ),
           ),
-        ),
-      );
-      await tester.pumpAndSettle();
+        );
+        await tester.pumpAndSettle();
+        return container;
+      }
 
-      // With graceful degradation, circlesProvider returns empty list on error,
-      // so the trigger row with placeholder should appear
-      expect(find.text('Select a circle'), findsOneWidget);
+      testWidgets('a first read that fails says so, in fixed copy', (
+        tester,
+      ) async {
+        await pumpSelector(
+          tester,
+          MockCircleService(
+            shouldThrowOnGetCircles: true,
+            errorMessage: 'Network error',
+          ),
+        );
+
+        expect(find.text('Failed to load circles'), findsOneWidget);
+        expect(
+          find.text('Select a circle'),
+          findsNothing,
+          reason: 'a list that could not be read was offered as an empty one',
+        );
+        expect(find.textContaining('Network error'), findsNothing);
+      });
+
+      testWidgets('the failure stays up through the re-read behind it', (
+        tester,
+      ) async {
+        final service = MockCircleService(shouldThrowOnGetCircles: true);
+        final container = await pumpSelector(tester, service);
+
+        final gate = Completer<void>();
+        service.getVisibleCirclesGate = gate.future;
+        container.invalidate(circlesProvider);
+        await tester.pump();
+
+        expect(container.read(circlesProvider).isLoading, isTrue);
+        expect(find.text('Failed to load circles'), findsOneWidget);
+        expect(find.byType(CircularProgressIndicator), findsNothing);
+
+        service.shouldThrowOnGetCircles = false;
+        gate.complete();
+        await tester.pumpAndSettle();
+        expect(find.text('Select a circle'), findsOneWidget);
+      });
+
+      testWidgets('a re-read that fails keeps the circles and the selection', (
+        tester,
+      ) async {
+        final family = TestCircleFactory.createCircle(displayName: 'Family');
+        final service = MockCircleService(circles: [family]);
+        final container = await pumpSelector(tester, service);
+        container.read(selectedCircleIdProvider.notifier).state =
+            family.mlsGroupId;
+        await tester.pumpAndSettle();
+        expect(find.text('Family'), findsOneWidget);
+
+        service.shouldThrowOnGetCircles = true;
+        container.invalidate(circlesProvider);
+        await tester.pumpAndSettle();
+
+        expect(container.read(circlesProvider).hasError, isTrue);
+        expect(
+          find.text('Family'),
+          findsOneWidget,
+          reason: 'the selected circle left the trigger on a failed re-read',
+        );
+        expect(find.text('Select a circle'), findsNothing);
+        expect(find.text('Failed to load circles'), findsNothing);
+
+        // And the dropdown it opens still lists it.
+        await tester.tap(find.text('Family'));
+        await tester.pumpAndSettle();
+        expect(find.text('New Circle'), findsOneWidget);
+        expect(find.text('Family'), findsNWidgets(2));
+      });
+
+      testWidgets('a re-read in flight keeps the circles and the selection', (
+        tester,
+      ) async {
+        final family = TestCircleFactory.createCircle(displayName: 'Family');
+        final service = MockCircleService(circles: [family]);
+        final container = await pumpSelector(tester, service);
+        container.read(selectedCircleIdProvider.notifier).state =
+            family.mlsGroupId;
+        await tester.pumpAndSettle();
+
+        final gate = Completer<void>();
+        service.getVisibleCirclesGate = gate.future;
+        container.invalidate(circlesProvider);
+        await tester.pump();
+
+        expect(container.read(circlesProvider).isLoading, isTrue);
+        expect(find.text('Family'), findsOneWidget);
+        expect(find.text('Select a circle'), findsNothing);
+        expect(find.byType(CircularProgressIndicator), findsNothing);
+
+        gate.complete();
+        await tester.pumpAndSettle();
+      });
     });
 
     testWidgets('arrow icon rotates when dropdown is open', (tester) async {
       final testCircles = [
         TestCircleFactory.createCircle(displayName: 'Family'),
       ];
-      final mockService = MockCircleService(circles: testCircles);
+      final mockService = _noneChosen(testCircles);
 
       await tester.pumpWidget(
         ProviderScope(
@@ -477,7 +594,7 @@ void main() {
       final testCircles = [
         TestCircleFactory.createCircle(displayName: 'Family'),
       ];
-      final mockService = MockCircleService(circles: testCircles);
+      final mockService = _noneChosen(testCircles);
 
       await tester.pumpWidget(
         ProviderScope(
@@ -513,7 +630,7 @@ void main() {
         final testCircles = [
           TestCircleFactory.createCircle(displayName: 'Family'),
         ];
-        final mockService = MockCircleService(circles: testCircles);
+        final mockService = _noneChosen(testCircles);
 
         await tester.pumpWidget(
           ProviderScope(
@@ -550,7 +667,7 @@ void main() {
       final testCircles = [
         TestCircleFactory.createCircle(displayName: 'Family'),
       ];
-      final mockService = MockCircleService(circles: testCircles);
+      final mockService = _noneChosen(testCircles);
 
       // Capture HapticFeedback platform calls. The helper goes through
       // SystemChannels.platform with method "HapticFeedback.vibrate" and
@@ -586,6 +703,122 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(hapticTypes, contains('HapticFeedbackType.selectionClick'));
+    });
+  });
+
+  group('the selection is restored at launch and stored (D1)', () {
+    final family = TestCircleFactory.createCircle(
+      mlsGroupId: [1, 1],
+      nostrGroupId: [1, 9],
+      displayName: 'Family',
+    );
+    final friends = TestCircleFactory.createCircle(
+      mlsGroupId: [2, 2],
+      nostrGroupId: [2, 9],
+      displayName: 'Friends',
+    );
+
+    Future<ProviderContainer> pumpSelector(
+      WidgetTester tester,
+      MockCircleService service, {
+      bool open = false,
+    }) async {
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            circleServiceProvider.overrideWithValue(service),
+            if (open) circleDropdownOpenProvider.overrideWith((ref) => true),
+          ],
+          child: const MaterialApp(
+            localizationsDelegates: AppLocalizations.localizationsDelegates,
+            supportedLocales: AppLocalizations.supportedLocales,
+            home: Scaffold(body: CircleSelector()),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      return ProviderScope.containerOf(
+        tester.element(find.byType(CircleSelector)),
+      );
+    }
+
+    testWidgets('with nothing ever chosen, the only circle is selected', (
+      tester,
+    ) async {
+      final service = MockCircleService(circles: [family]);
+
+      await pumpSelector(tester, service);
+
+      expect(find.text('Family'), findsOneWidget);
+      expect(find.text('Select a circle'), findsNothing);
+      expect(service.selectionWrites, isEmpty);
+    });
+
+    testWidgets('the stored circle is selected, among several', (tester) async {
+      final service = MockCircleService(circles: [family, friends])
+        ..storedSelection = CircleChosen(friends.mlsGroupId);
+
+      await pumpSelector(tester, service);
+
+      expect(find.text('Friends'), findsOneWidget);
+      expect(find.text('Select a circle'), findsNothing);
+    });
+
+    testWidgets('with nothing ever chosen, several circles select none', (
+      tester,
+    ) async {
+      await pumpSelector(tester, MockCircleService(circles: [family, friends]));
+
+      expect(find.text('Select a circle'), findsOneWidget);
+    });
+
+    testWidgets('a tap on a circle selects it at once and stores it', (
+      tester,
+    ) async {
+      final service = MockCircleService(circles: [family, friends]);
+      final container = await pumpSelector(tester, service, open: true);
+
+      await tester.tap(find.text('Friends'));
+      // Before any frame: the store has not answered.
+      expect(container.read(selectedCircleIdProvider), friends.mlsGroupId);
+      await tester.pumpAndSettle();
+
+      expect(service.selectionWrites, [friends.mlsGroupId]);
+      expect(find.text('Friends'), findsOneWidget);
+    });
+
+    testWidgets(
+      'a tap on the selected circle deselects it and stores the choice of no '
+      'circle',
+      (tester) async {
+        final service = MockCircleService(circles: [family, friends])
+          ..storedSelection = CircleChosen(friends.mlsGroupId);
+        final container = await pumpSelector(tester, service, open: true);
+
+        // The name is on the trigger and on its row; the row is the last.
+        await tester.tap(find.text('Friends').last);
+        await tester.pumpAndSettle();
+
+        expect(container.read(selectedCircleIdProvider), isNull);
+        expect(service.selectionWrites, [null]);
+        expect(service.storedSelection, isA<NoCircleChosen>());
+        expect(find.text('Select a circle'), findsOneWidget);
+      },
+    );
+
+    testWidgets('a tap selects although the store cannot be written', (
+      tester,
+    ) async {
+      final service = MockCircleService(circles: [family, friends])
+        ..selectionWriteOutcome = CircleSelectionWrite.notStored;
+      final container = await pumpSelector(tester, service, open: true);
+
+      await tester.tap(find.text('Friends'));
+      await tester.pumpAndSettle();
+
+      expect(container.read(selectedCircleIdProvider), friends.mlsGroupId);
+      expect(find.text('Friends'), findsOneWidget);
+      expect(find.text('Select a circle'), findsNothing);
     });
   });
 
@@ -656,7 +889,7 @@ void main() {
       'Cyrillic circle name shows uppercased first Cyrillic letter in avatar',
       (tester) async {
         final testCircle = TestCircleFactory.createCircle(displayName: 'Семья');
-        final mockService = MockCircleService(circles: [testCircle]);
+        final mockService = _noneChosen([testCircle]);
 
         await tester.pumpWidget(
           ProviderScope(

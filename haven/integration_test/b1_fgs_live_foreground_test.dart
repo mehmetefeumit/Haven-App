@@ -370,10 +370,11 @@ const String kHandoffConfirmedMarker = '[b1] HANDOFF_CONFIRMED';
 /// stayed alive to do so — belongs to the window from the FGS's own
 /// `[BackgroundTask] session acquired` line (after [kPauseDeliveredMarker];
 /// [kHandoffConfirmedMarker] only in the onStart-acquire variant) up to
-/// `kHoldCompleteMarker`. After it, teardown legitimately destroys the service
-/// twice over: `_onResumed()` takes the MLS session back (stopping the service
-/// to get it), and `flutter_test`'s post-test unmount disposes the
-/// `ProviderScope`, whose `onDispose` stops it again. Both emit
+/// `kHoldCompleteMarker`. After it, teardown legitimately destroys the service,
+/// up to twice: `_onResumed()` takes the MLS session back (stopping the service
+/// to get it when the service has not given it back in time), and
+/// `flutter_test`'s post-test unmount disposes the
+/// `ProviderScope`, whose `onDispose` stops it. Both emit
 /// `[BackgroundTask] onDestroy`, which an EOF-bounded window reads as the
 /// service dying inside the window it was supposed to publish in.
 const String kHoldCompleteMarker = '[b1] HOLD_COMPLETE';
@@ -886,13 +887,13 @@ void main() {
         debugPrint(kIdlePhaseEndMarker);
       } finally {
         // Backstop: a hold that threw must still close the window rather than
-        // leaving it open to EOF, where teardown's two legitimate service stops
+        // leaving it open to EOF, where teardown's legitimate service stops
         // read as the service dying mid-proof. Restoring `resumed` below runs
         // the production `_onResumed()`, which takes the MLS session back from
-        // the foreground service; on Android that means STOPPING the service
-        // (`mls_session_handover.dart`), which emits
-        // `[BackgroundTask] onDestroy`, and the framework's post-test unmount
-        // then stops it a second time.
+        // the foreground service; on Android that can mean STOPPING the
+        // service (`mls_session_handover.dart`, when it has not given the
+        // session back in time), which emits `[BackgroundTask] onDestroy`, and
+        // the framework's post-test unmount then stops it.
         closeHoldWindow();
 
         // Restore the lifecycle state before returning. This is NOT cosmetic.

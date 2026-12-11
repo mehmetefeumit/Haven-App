@@ -877,17 +877,12 @@ void main() {
       // Act: close + latch.
       await service.closeAndInvalidate();
 
-      // Assert: initialize() now fails CLOSED with a generic wiped error and
-      // does NOT touch the keyring (i.e. does not begin a re-open).
+      // Assert: initialize() now fails CLOSED with the wipe's own type — what
+      // the circle list reads to answer "none" — and does NOT touch the
+      // keyring (i.e. does not begin a re-open).
       await expectLater(
         service.initialize(),
-        throwsA(
-          isA<CircleServiceException>().having(
-            (e) => e.message,
-            'message',
-            contains('wiped'),
-          ),
-        ),
+        throwsA(isA<CircleServiceWipedException>()),
       );
       expect(
         keyringCallCount,
@@ -977,13 +972,14 @@ void main() {
 
       await expectLater(
         service.pruneProcessedGiftWraps(),
-        throwsA(
-          isA<CircleServiceException>().having(
-            (e) => e.message,
-            'message',
-            contains('wiped'),
-          ),
-        ),
+        throwsA(isA<CircleServiceWipedException>()),
+      );
+      await expectLater(
+        service.getVisibleCircles(),
+        throwsA(isA<CircleServiceWipedException>()),
+        reason:
+            'the circle list tells a logout from a failed read by this '
+            'type alone',
       );
       expect(
         keyringCallCount,
