@@ -93,6 +93,10 @@ readonly MARK_SYSTEM_START='[BackgroundTask] onStart (starter=TaskStarter.system
 # a fixed-string match on the prefix would pass a resume that never sent a fix.
 readonly MARK_PUBLISHED_RE='\[BackgroundTask\] Published to (1|2-4|5\+)/'
 readonly MARK_REFUSED='[BackgroundTask] system start refused'
+# What says where a leg stopped: the service's own lines, the location plugin's,
+# and what the platform answered them. A raw tail is other processes' lines.
+readonly LEG_CONTEXT_RE=' flutter : |FlutterGeolocator|opStatusCode|oblivioustech.*(died|Killing|[Ff]oreground)|gms\.persistent.*(died|Killing)'
+readonly LEG_CONTEXT_MAX=200
 # ResumeNotice.kt: its fixed id and channel, as `dumpsys notification` keys it.
 readonly NOTICE_KEY="|${PKG}|4832|"
 readonly NOTICE_CHANNEL="channel=haven_resume_v1"
@@ -100,8 +104,9 @@ readonly FGS_CLASS="com.pravera.flutter_foreground_task.service.ForegroundServic
 readonly BG_PERM="android.permission.ACCESS_BACKGROUND_LOCATION"
 
 # echo_log_tail <captured-log> [<lines>] — the ONLY way a captured log reaches
-# the world-readable job log: the gate over that one file first, and the tail
-# only when it passes.
+# the world-readable job log: the gate over that one file first, and only when
+# it passes the leg's context lines (LEG_CONTEXT_RE, the last LEG_CONTEXT_MAX)
+# and then the tail.
 echo_log_tail() {
   local log="$1" lines="${2:-60}" rc=0
   logscan_gate host "${NEEDLE_DIR}" -- --sink "logcat=${log}" --report "${LOGSCAN_REPORT}" || rc=$?
@@ -109,6 +114,9 @@ echo_log_tail() {
     echo "(tail of ${log##*/} withheld: log-privacy gate rc ${rc})" >&2
     return 0
   fi
+  echo "--- ${log##*/}: the service's lines and the platform's answers ---" >&2
+  grep -aE -- "${LEG_CONTEXT_RE}" "${log}" | tail -n "${LEG_CONTEXT_MAX}" >&2 || true
+  echo "--- ${log##*/}: the last ${lines} lines ---" >&2
   tail -n "${lines}" "${log}" >&2 || true
 }
 
@@ -143,6 +151,22 @@ run_self_test() {
     echo_log_tail "${tmp}/logcat.x.log" > "${tmp}/out" 2>&1 || rc=$?
   if (( rc != 0 )) || ! grep -qF 'line two' "${tmp}/out"; then
     echo "SELF-TEST FAIL (echo_log_tail): a clean gate must print the tail (rc ${rc})" >&2
+    fail=1
+  fi
+  { printf '%s\n' '12-11 10:00:00.000  1  1 I flutter : [BackgroundTask] early line'
+    printf 'filler %s\n' {1..80}; } > "${tmp}/logcat.y.log"
+  rc=0
+  HAVEN_LOGSCAN= SECRET_SCAN="${fake}" FAKE_SCAN_RC=0 \
+    echo_log_tail "${tmp}/logcat.y.log" > "${tmp}/out" 2>&1 || rc=$?
+  if (( rc != 0 )) || ! grep -qF 'early line' "${tmp}/out" || grep -qxF 'filler 1' "${tmp}/out"; then
+    echo "SELF-TEST FAIL (echo_log_tail): a clean gate must print the service's lines from before the tail, and no other line from there (rc ${rc})" >&2
+    fail=1
+  fi
+  rc=0
+  HAVEN_LOGSCAN= SECRET_SCAN="${fake}" FAKE_SCAN_RC=3 \
+    echo_log_tail "${tmp}/logcat.y.log" > "${tmp}/out" 2>&1 || rc=$?
+  if (( rc != 0 )) || grep -qF 'early line' "${tmp}/out"; then
+    echo "SELF-TEST FAIL (echo_log_tail): a refusing gate must withhold the service's lines with the tail (rc ${rc})" >&2
     fail=1
   fi
 
