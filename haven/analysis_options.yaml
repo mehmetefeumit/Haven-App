@@ -13,9 +13,6 @@ analyzer:
     # third-party code, exercised functionally by every build/E2E lane that
     # compiles the Rust core through cargokit — not part of Haven's lint scope.
     - rust_builder/cargokit/**
-    - build/**
-    - android/**
-    - ios/**
 
 linter:
   rules:
