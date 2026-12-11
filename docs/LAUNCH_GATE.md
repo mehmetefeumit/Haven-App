@@ -647,6 +647,11 @@ fresh install. It proves what UIKit wires and only a run shows:
 | `testALocationEventAfterTheForegroundIsNoLocationLaunch` | a location event in a process whose scene came to the front does not make it a location launch (OD-R1, D4) |
 | `testOnlyTheFirstLocationEventBeforeAnyForegroundIsALocationLaunch` | the launch rule's truth table (`AppDelegate.startsLocationLaunch`): only a first location event before any scene came to the front starts a location launch (D4) |
 | `testSceneManifestNamesHavenSceneDelegateAndNoStoryboard` | `UIApplicationSceneManifest` names Haven's delegate, one scene, no storyboard |
+| `testABackgroundStartIsKeptOnlyUnderTheCurrentConsentAndClearedAtOptOut` | the diagnostic record of background starts (`HavenBackgroundStarts`) is written only while the resume consent holds and is gone after the opt-out's `stopMonitoring()` |
+| `testABackgroundStartAgeIsWholeSecondsAndNeverNegative` | a recorded start reads as whole seconds, and a clock set back reads 0, never negative |
+| `testDevicePolicyReportsBackgroundAppRefreshAndLowPowerMode` | `devicePolicy` answers the Background App Refresh token and the Low Power Mode flag the Dart reader expects |
+| `testBothBGTaskIdentifiersAndTheirBackgroundModesAreDeclared` | the refresh and processing identifiers are permitted in the built `Info.plist` and its background modes name `fetch` and `processing` |
+| `testTheSLCHandlerAnswersEveryRelaunchDelivery` | the SLC handler implements the significant-change, region-exit and visit delegate callbacks (a `CLVisit` cannot be built, so the visit path's shape is held by `check_ios_background_publish.sh`) |
 
 The build is arm64 alone, as the candidate's is: Flutter's CocoaPods helper
 turns `ONLY_ACTIVE_ARCH` off for every pod in Debug, so without `ARCHS=arm64`
