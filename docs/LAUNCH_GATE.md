@@ -126,6 +126,24 @@ violation is rc 1; an input that proves nothing is rc 2. `repo-guards.yml` runs
 its `--self-test`. What the receiver then DOES on a device is the
 `e2e-android-resume.yml` lane's.
 
+### 1d. Foreground-service declarations — `scripts/ci/check_apk_fgs_declarations.sh`
+
+Added with workmanager 0.10.10, whose `workmanager_android` declares
+`FOREGROUND_SERVICE_SHORT_SERVICE` and types WorkManager's
+`SystemForegroundService` `shortService` for expedited and long-running
+workers. Haven runs neither, so the app manifest removes the permission
+(`tools:node="remove"`) and the type (`tools:remove`). The same step reads
+every release APK's merged manifest and checks: M1, the `FOREGROUND_SERVICE*`
+permissions, matched by name, are exactly `FOREGROUND_SERVICE` and
+`FOREGROUND_SERVICE_LOCATION`; M2, the location-typed services are exactly
+`flutter_foreground_task`'s `ForegroundService` and geolocator's
+`GeolocatorLocationService`, and `SystemForegroundService` carries no
+`foregroundServiceType`. A violation is rc 1; a dump with no service is rc 2.
+`repo-guards.yml` runs the static check (both removals are in the source
+manifest) and `--self-test`, over a real aapt2 dump of v0.1.19's release APK
+and mutations of it that plant the permission, the `shortService` type and a
+third location service, or drop one.
+
 ### 2. The launch — `tooling/e2e/ci/run-launch-gate-android.sh`
 
 On an api-34 `default` (AOSP, no Google Play services) and an api-35

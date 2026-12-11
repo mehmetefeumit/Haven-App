@@ -527,6 +527,15 @@
 #     Self-test on the same v0.1.13/v0.1.14 dumps, which shipped ML Kit; the
 #     real run is on every APK the Android launch gate tests.
 #
+#   Foreground-service declarations   scripts/ci/check_apk_fgs_declarations.sh
+#     workmanager_android declares FOREGROUND_SERVICE_SHORT_SERVICE and types
+#     WorkManager's SystemForegroundService shortService; Haven runs no
+#     expedited or foreground worker, and the manifest removes both. Static
+#     here: the source manifest keeps both removals. Self-test on a real aapt2
+#     dump of v0.1.19's release APK; the real run is on every APK the Android
+#     launch gate tests, whose FOREGROUND_SERVICE* permissions and
+#     location-typed services must be exactly the listed ones.
+#
 #   Vendored packages current         scripts/ci/check_vendored_current.sh
 #     A vendored copy (third_party/geolocator_android) is invisible to
 #     Dependabot. --static here: the copy, its HAVEN_PATCH.md and pubspec.lock
@@ -1161,6 +1170,14 @@ jobs:
         run: |
           bash scripts/ci/check_ucrop_runtime_deps.sh --self-test
           bash scripts/ci/check_ucrop_runtime_deps.sh
+
+      # The release manifest half runs in the Android launch gate, on the APK
+      # it launched.
+      - name: Foreground-service declarations (static + self-test)
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: |
+          bash scripts/ci/check_apk_fgs_declarations.sh --self-test
+          bash scripts/ci/check_apk_fgs_declarations.sh
 
       # The guard above is four greps and a brace-slicer over Kotlin, so its
       # fixtures pin one mutation per link — a registration moved out of
