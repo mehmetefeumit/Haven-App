@@ -1428,6 +1428,9 @@ class AppLocalizationsTr extends AppLocalizations {
   String get circleSelectorLoadError => 'Çevreler yüklenemedi';
 
   @override
+  String get circleSelectorStillLoading => 'Hâlâ yükleniyor…';
+
+  @override
   String get circleSelectorExpandedAnnouncement => 'Çevre listesi genişletildi';
 
   @override
@@ -2035,27 +2038,11 @@ class AppLocalizationsTr extends AppLocalizations {
   String get avatarFullscreenLoadError => 'Fotoğraf yüklenemedi';
 
   @override
-  String get mapInitializing => 'Başlatılıyor...';
-
-  @override
-  String get mapInitFailedTitle => 'Başlatma Başarısız';
-
-  @override
-  String get mapInitFailedMessage => 'Konum hizmetleri başlatılamadı.';
-
-  @override
-  String get mapInitFailedRetry =>
-      'Başlatma başarısız oldu. Lütfen tekrar deneyin.';
-
-  @override
   String get mapLocationOffMessage =>
       'Kendinizi ve çevrelerinizi haritada görmek için konumu açın.';
 
   @override
   String get mapGettingLocation => 'Konum alınıyor...';
-
-  @override
-  String get mapLoadingMap => 'Harita yükleniyor...';
 
   @override
   String get mapLocationOffTitle => 'Konum kapalı';
@@ -2446,6 +2433,22 @@ class AppLocalizationsTr extends AppLocalizations {
 
   @override
   String get userLocationMarkerSemantics => 'Konum işaretiniz';
+
+  @override
+  String userLocationMarkerApproximateSemantics(int count) {
+    final intl.NumberFormat countNumberFormat =
+        intl.NumberFormat.decimalPattern(localeName);
+    final String countString = countNumberFormat.format(count);
+
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: 'Yaklaşık konumunuz, $countString dakika öncesine ait',
+      one: 'Yaklaşık konumunuz, 1 dakika öncesine ait',
+      zero: 'Yaklaşık konumunuz, bir dakikadan kısa süre öncesine ait',
+    );
+    return '$_temp0';
+  }
 
   @override
   String memberMarkerMinutesShort(int count) {

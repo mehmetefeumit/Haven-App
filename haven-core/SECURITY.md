@@ -1133,7 +1133,16 @@ than the write counts as the day over), and while an epoch that used them
 can still be fetched; past the day they are an address the circle's traffic
 is fetched at by id only, and the catch-up sweep asks them for the same day
 (decision 237; `a_relay_a_circle_left_keeps_its_standing_req_for_a_day_and_no_longer`,
-`catchup_sweeps_a_relay_the_circle_left_for_a_day_and_no_longer`). The
+`catchup_sweeps_a_relay_the_circle_left_for_a_day_and_no_longer`). A start
+lists them in the circle's own REQ, before it issues any, so they are asked
+from the cursor the start began with and belong to the coverage whose end of
+stored events moves it — never from a cursor the circle's current relays
+moved while another REQ of the start waited for its relays
+(`a_start_asks_a_circles_prior_relays_from_the_cursor_it_began_with`). Accepted
+residual: a start that cannot read a circle's prior routings (the circle store,
+or the circle's epoch) lists the current relays alone; if the follow at its end
+can read them, it adds them from the cursor as it stands by then, which a REQ
+of that start may already have moved. The
 session wakes its follow by itself at the first second the earliest prior
 routing no longer stands, so the REQ there ends when the day does and the
 relay, which no listed REQ then uses, is removed from the pool and its
@@ -3325,6 +3334,140 @@ The stores that builds before the MDK v0.10.4 migration wrote — `session.sqlit
 `circles.db.key`, `tiles.db.key` and `mdk.db.key.default` — are deleted with
 their keys by the storage reset below and never opened again.
 
+**The stored circle selection (owner decision D1).** `circles-v2.db` also holds
+the circle the user last selected, so a launch can restore it: at most one row
+(`circle_selection`), in three states — no row (never chosen), a row with no id
+(the user chose to have no circle selected) or a circle's MLS group id, which
+never leaves the device (Rule 4). Rust stores it nowhere else, and it crosses
+the bridge only through the typed pair `CircleManagerFfi::circle_selection` /
+`set_circle_selection`; a write that names no circle row stores nothing and is
+answered `CircleSelectionOutcomeFfi::UnknownCircle`. A trigger on `circles`
+(`circle_selection_ends_with_its_circle`) deletes the row with its circle's,
+whichever statement deletes that row — today the one in
+`CircleStorage::delete_left_circle`, reached from a leave's finalizer
+(`complete_leave`: a leave, a removal's or a disband's clean-up, a refused
+unconsented join) and from a create that abandons the group it founded — so
+the selection never names a circle that is gone; the logout wipe deletes it
+with the file. A trigger and not a foreign key: foreign keys are enforced on
+this connection only by the bundled SQLite's compile-time default. The id is
+in no `Debug` rendering, log line or FFI error string
+(`circle::storage_selection::tests`,
+`the_stored_circle_selection_is_typed_and_ends_with_its_circle`,
+`the_stored_circle_selection_debug_redacts_the_group_id`).
+
+On the Dart side the selection is read and written only through
+`CircleService.circleSelection` / `setCircleSelection`
+(`CircleSelectionController`, `haven/lib/src/providers/circles_provider.dart`):
+no SharedPreferences entry holds it. A choice the user makes — a tap on a
+circle, a deselect, the circle they create or accept — takes effect at once and
+is then written, choices in the order they were made, and a write that fails
+does not undo it; a selection cleared
+because its circle ended is not written, the trigger above having already
+returned the store to never chosen. The first circle-list read of an identity
+restores the selection, once: a stored circle only when the list holds it, the
+choice of no circle as no circle, and never chosen as the only circle when
+there is exactly one — which is not written back, so a second circle does not
+inherit a choice nobody made. A store that cannot be read, a wiped service
+included, restores nothing and is asked again at the next list read. The
+controller is one of the identity's providers, so a logout and a login drop
+the selection held in memory. A restored selection starts the map-tile
+prefetch around that circle's members' last stored positions without a tap,
+where it used to follow one; the owner accepted that with D1. It does so only
+with the app in front — at a launch the user makes, or at the moment a process
+started in the background is brought to the front — and never while nobody is
+looking: unless the lifecycle reads `resumed` the map page neither frames
+those members nor schedules or runs the prefetch around them, so a process iOS
+relaunched for a location event asks the tile provider about no member. In a
+build with `HAVEN_LIVE_SYNC=false` a restored selection also makes
+`memberLocationsProvider` issue that circle's relay fetch at launch and on its
+30 s timer without a tap; the default build reads the cache only
+(`INV-R-TILE-COORDS-CARRY-MEMBER-POSITIONS`,
+`INV-D-CIRCLE-SELECTION-RESTORED-FROM-THE-ENCRYPTED-STORE-ONLY`;
+`haven/test/providers/circle_selection_restore_test.dart`,
+`haven/test/pages/map/map_page_peers_in_front_test.dart`).
+
+**The circle names preview.** A launch can wait seconds for the process that
+holds the MLS session to hand it over (Rule 14), and the circle manager opens
+behind that wait. Meanwhile `circle_names_preview` (the FFI free function of
+the same name) reads from `circles-v2.db` the display names the circle list
+will show and where the stored selection falls among them — once, on a
+connection of its own that is closed before it returns. It cannot write: the
+file is opened only if it exists, with `SQLITE_OPEN_READ_ONLY` and without
+`CREATE`; the key is read from the keyring and never minted
+(`read_existing_circle_db_key`, which also leaves out the iOS access-policy
+migration, because that writes keyring entries; on Android the keyring
+store's own read creates its Keystore wrapping key when that is missing, as
+the opener's read does, and no entry with it); none of the opener's schema
+steps run, nor its re-encryption of a plaintext file; no `LiveSessionGuard` is
+taken, no MLS database is opened and no identity secret is passed in. So it
+cannot re-create a store or a key a logout wipe removed. It answers only for a
+store whose `PRAGMA user_version` is exactly this build's (`SCHEMA_VERSION`,
+which `CircleStorage::initialize_schema` writes last and only ever raises — a
+store last opened by a build from before the stamp is unknown until its next
+full open), and only once the storage reset below has finished its deletions
+for the directory in this process: it asks, and never runs the reset. Every
+other case — no file, no key, a wrong key, a plaintext file, another build's
+stamp, a store held exclusively for longer than 100 ms, any SQL error — is the
+one typed "unknown", which is not "no circles"; nothing is logged, and the
+bridge type's `Debug` shows only whether it answered. What it lists is what
+`CircleManager::get_visible_circles` lists from the same rows: circles with an
+accepted membership row, newest `updated_at` first, names normalized on read.
+A held invitation has no circle row and a left circle's row is deleted, so
+neither is named. It is names only — no id, roster or health — and can be
+briefly stale against the list the open produces: the open may end a leave or
+undo an unconsented join (the row goes), finish an accepted join (a row
+appears), and only the engine knows a circle was removed, disbanded or
+quarantined. It reads whatever store and key are on disk: a caller shows it
+only for the identity that is loaded, and only after the launch's retry of a
+failed logout wipe (`tests/circle_names_preview.rs`, `circle::names_preview::tests`,
+`the_circle_names_preview_reads_the_managers_store_and_creates_nothing`,
+`the_circle_names_preview_debug_redacts_the_names_and_their_number`).
+
+On the Dart side the names have one use: the circle selector shows them, marked
+as still loading, while the circle list has never answered. They are a type of
+their own (`CircleNamesKnown`: names and an index, no id), read through
+`CircleService.circleNamesPreview` by one provider
+(`circleNamesPreviewProvider`) that the selector alone reads, so no `Circle` is
+built from a name and nothing is selected, stored, published or read for one;
+a row of names cannot be chosen
+(`haven/test/lints/circle_names_preview_sites_test.dart`). The store is not
+asked while the logout-wipe marker is set — a logout sets it before anything
+else, and it is still set at a launch whose retry of the wipe failed — while no
+identity is loaded, or by a wiped circle service, and `main()` runs that retry
+and the storage reset before any widget exists. A store that knows of no circle
+shows nothing: only the list says there are no circles. The names are dropped
+the moment the list answers, with data or with a failure, and are not read
+again; they are scrubbed with the identity's other providers at a logout and a
+login. Residual: a logout whose wipe failed and whose marker could not be
+written either leaves a store nothing marks; the names then shown are those of
+the store the circle list itself is about to read
+(`INV-D-CIRCLE-NAMES-PREVIEW-SHOWN-ONLY-AS-NAMES`;
+`haven/test/providers/circle_names_preview_test.dart`,
+`haven/test/services/nostr_circle_service_names_preview_test.dart`,
+`haven/test/widgets/circles/circle_selector_names_preview_test.dart`).
+
+**Session open timings.** MDK times its own session open
+(`AccountDeviceSession::open_timings`): the whole open, the store open, the
+engine build and the group hydration, with an exact count of the groups it
+quarantined. At the open Haven keeps only the bucket each of the four durations
+falls in — under 10, 30, 100 or 300 ms, under 1 s, under 3 s, or 3 s and more —
+and neither a duration nor the count. One read,
+`CircleManagerFfi::session_open_timings`, hands them to Dart as pairs of
+fieldless enums, for ranking start-up work; nothing in Rust logs them, and
+MDK's own `tracing` event with the raw figures has no subscriber
+(`check_no_tracing_sink.sh`) (`nostr::mls::open_timings::tests`,
+`the_session_open_timings_cross_as_stages_and_buckets_only`,
+`every_stage_and_bucket_crosses_as_its_namesake`).
+
+Dart reads them once, when the app's circle manager first opens in the UI
+isolate, and marks each stage's bucket on the `dart:developer` timeline. A mark
+is one of 28 string literals (`haven.startup.open.<stage>.<bucket>`) with no
+arguments; where the VM records it, it stays in the VM's in-process timeline
+buffer and leaves the process only when someone takes a trace. The buckets
+reach no log and nothing else in Dart reads them
+(`INV-K-SESSION-OPEN-TIMINGS-REACH-ONLY-THE-TRACE-TIMELINE`;
+`haven/test/lints/startup_timeline_labels_test.dart`).
+
 All keys are 32 bytes of `OsRng` output. `circles-v2.db` and `tiles-v2.db` apply
 the key raw (`PRAGMA key = "x'<64-hex>'"`, KDF bypassed). The MLS
 `session-v2.sqlite` key is provisioned differently (security F5): the keyring stores the raw 32
@@ -3375,6 +3518,14 @@ both being the departing identity's. Until the user answers the one-time notice
 (`acknowledge_storage_reset`), no plane publishes a relay list (kind 10002/10050)
 or a KeyPackage, so the defaults the reset restored are never published before
 the user is told. The reset logs one boolean, never a path, a count or a key id.
+Its deletions run once per process and data directory: after a pass in which no
+removal failed, a later opener's pass skips them while no pre-migration file is
+on disk (a file found is deleted, with its notice, like the first), and still
+writes the markers and reports the notice as they stand at that call. The record
+of that pass is in memory only, keyed by the resolved directory; a directory
+that cannot be resolved, a pass with a failed removal and a pass that could not
+write its marker leave none, so the next opener runs the deletions in full, and
+so does every new process.
 
 Existing unencrypted `circles-v2.db` files are automatically migrated to encrypted
 storage on first access via SQLCipher's `sqlcipher_export()` function.
@@ -3826,6 +3977,35 @@ Nostr. Key security properties:
    same file (`SessionBusy`) and the stop answers `TimedOut`
    (`a_bounded_stop_beside_a_wedged_holder_leaves_no_second_session_and_no_confirm`,
    `a_stop_beside_a_wedged_holder_leaves_no_foreground_standing`).
+   On Android the UI isolate and the foreground service's isolate each open a
+   session of their own, never both at once, and the session moves between
+   them by release, never by sharing a handle. The pause releases the UI's
+   before it tells the service (`MapShell._handOffMlsSession`). The service
+   gives its own back when asked by the resumed signal, which the UI sends
+   only behind an awaited foreground-ownership stamp: at a resume, and from
+   an open that found the session held (`requestSessionHandover`,
+   `SessionYield`). It then waits for the cycle in flight, bounded by
+   `kBackgroundTeardownDrainBudget` — and keeps the manager a cycle that
+   outlasts the bound is still using — waits for every other driver entry
+   unbounded (Rule 13), re-reads the stamp strictly (never written, cleared,
+   stale or from the future all read as no foreground, so a paused app's
+   maintenance tick takes nothing from the service that owns publishing),
+   and only then disposes its manager, with nothing in flight and nothing
+   awaited in between. It uses none of the stop's one-way latches and lives
+   on: its openers refuse while the stamp is fresh, and the next cycle it
+   owns opens a session again. The UI waits on the registry's own release
+   (`wait_for_session_release`, which replaced a 250 ms poll of
+   `is_session_live`) for up to `sessionYieldTimeout` (5 s) and only then
+   stops the service and waits up to `handoverTimeout` (20 s), as before; an
+   app that leaves meanwhile sends no request and stops nothing. Neither
+   isolate is trusted for the invariant itself: every open on either side
+   goes through `LiveSessionGuard::acquire`, which refuses the second
+   session whatever the two believe. iOS has no second isolate and builds no
+   request (`BackgroundLocationManager.sessionYield`). Proved over one fake
+   registry that refuses a second holder
+   (`haven/test/services/background_session_hand_back_test.dart`,
+   `mls_session_handover_test.dart`); the timing across two real isolates is
+   a device's to show.
 6. **A circle is joined only by the user's accept — a confidentiality
    control**: the engine joins any Welcome it ingests, and a joined circle
    receives the user's location. Two independent layers keep a relay from
@@ -5232,9 +5412,9 @@ with the mechanism, 2026-09-09).** It described the rotation as cleared by every
 circle past the first slice on a device that backgrounds often has an
 **unbounded** gap. The resets were fixed at the source: `_rotation` now outlives
 `stopScheduling()`/`startScheduling()` **and** outlives an emission reporting
-nothing eligible (`circlesProvider` degrades any roster-read failure to `[]`, so
-an empty emission is as often a transient FFI/keyring error as a real
-departure), so neither a backgrounding nor a failed roster read re-phases whose
+nothing eligible, and a roster read that fails is no emission at all
+(`circlesProvider` fails, and the scheduler keeps the roster it holds), so
+neither a backgrounding nor a failed roster read re-phases whose
 turn it is. Three tests in
 `haven/test/providers/location_publish_scheduler_provider_test.dart` hold it: `a
 deferred circle is not deferred again by every resume`, `a transient empty roster

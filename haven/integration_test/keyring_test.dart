@@ -78,20 +78,20 @@ void main() {
         file.writeAsBytesSync(List<int>.generate(64, (i) => (i * 37) & 0xff));
       }
 
-      expect(decideStorageResetNotice(dir.path), isTrue);
+      expect(await decideStorageResetNotice(dir.path), isTrue);
       expect(
         planted.where((file) => file.existsSync()).map((file) => file.path),
         isEmpty,
         reason: 'no pre-migration store may survive to be opened',
       );
       expect(
-        decideStorageResetNotice(dir.path),
+        await decideStorageResetNotice(dir.path),
         isTrue,
         reason: 'an unanswered notice is owed again on the next launch',
       );
 
       acknowledgeStorageReset(dataDir: dir.path);
-      expect(decideStorageResetNotice(dir.path), isFalse);
+      expect(await decideStorageResetNotice(dir.path), isFalse);
     });
 
     testWidgets('a fresh install owes no notice', (tester) async {
@@ -99,7 +99,7 @@ void main() {
       await initKeyringStore();
       final dir = await dataDir();
 
-      expect(decideStorageResetNotice(dir.path), isFalse);
+      expect(await decideStorageResetNotice(dir.path), isFalse);
     });
   });
 }

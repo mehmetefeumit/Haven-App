@@ -2193,6 +2193,12 @@ abstract class AppLocalizations {
   /// **'Failed to load circles'**
   String get circleSelectorLoadError;
 
+  /// Shown in the circle selector just after the app starts, while the list of circles is still being opened. It appears under each circle name already known from the last time the app ran (such a row cannot be chosen yet), and in place of the selected circle's name when that is not known yet. A screen reader reads it right after the circle's name. Keep it short; it must not say that there are no circles or that something failed.
+  ///
+  /// In en, this message translates to:
+  /// **'Still loading…'**
+  String get circleSelectorStillLoading;
+
   /// Accessibility announcement when the circle-selector dropdown opens.
   ///
   /// In en, this message translates to:
@@ -3063,55 +3069,25 @@ abstract class AppLocalizations {
   /// **'Couldn\'t load photo'**
   String get avatarFullscreenLoadError;
 
-  /// Loading label shown on the map page while the Rust core is being initialized.
-  ///
-  /// In en, this message translates to:
-  /// **'Initializing...'**
-  String get mapInitializing;
-
-  /// Title of the error display shown when the map page fails to initialize.
-  ///
-  /// In en, this message translates to:
-  /// **'Initialization Failed'**
-  String get mapInitFailedTitle;
-
-  /// Default error message shown on the map page when initialization fails and no specific reason is available.
-  ///
-  /// In en, this message translates to:
-  /// **'Failed to initialize location services.'**
-  String get mapInitFailedMessage;
-
-  /// Error message stored when initializing the map page's core fails, prompting the user to retry.
-  ///
-  /// In en, this message translates to:
-  /// **'Initialization failed. Please try again.'**
-  String get mapInitFailedRetry;
-
   /// Empty-state message shown on the map when the user declined the location prominent disclosure.
   ///
   /// In en, this message translates to:
   /// **'Turn on location to see yourself and your circles on the map.'**
   String get mapLocationOffMessage;
 
-  /// Loading-scrim label shown while a GPS fix is being acquired after the user accepted the location disclosure.
+  /// Label of the small status pill shown in the map's bottom-left corner, beside the map controls and never covering the map, while a GPS fix is being acquired after the user accepted the location disclosure.
   ///
   /// In en, this message translates to:
   /// **'Getting location...'**
   String get mapGettingLocation;
 
-  /// Loading-scrim label shown on the map before the initial location attempt resolves.
-  ///
-  /// In en, this message translates to:
-  /// **'Loading map...'**
-  String get mapLoadingMap;
-
-  /// Title of the calm empty state shown when the user declined the location disclosure (an 'off' choice, not an error).
+  /// Title of the calm banner shown in the map's bottom-left corner, never covering the map, when the user declined the location disclosure (an 'off' choice, not an error).
   ///
   /// In en, this message translates to:
   /// **'Location is off'**
   String get mapLocationOffTitle;
 
-  /// Title of the error empty state shown when a GPS or location-service failure occurs.
+  /// Title of the error banner shown in the map's bottom-left corner, never covering the map, when a GPS or location-service failure occurs.
   ///
   /// In en, this message translates to:
   /// **'Location Error'**
@@ -3662,6 +3638,12 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Your location marker'**
   String get userLocationMarkerSemantics;
+
+  /// Accessibility label for the user's own PROVISIONAL location marker: the phone's last known position, drawn as a hollow ring while a fresh fix is still being acquired and replaced by the ordinary marker (userLocationMarkerSemantics) when it arrives. It must say two things: that the position is approximate (where the phone last was, not a current reading), and how old it is. {count} is that age in whole minutes; 0 means under a minute. The visible marker shows the same age as a short pill (memberMarkerMinutesShort).
+  ///
+  /// In en, this message translates to:
+  /// **'{count, plural, =0{Your approximate location, from less than a minute ago} =1{Your approximate location, from 1 minute ago} other{Your approximate location, from {count} minutes ago}}'**
+  String userLocationMarkerApproximateSemantics(int count);
 
   /// Compact age pill on a member marker for minutes, e.g. '5m'. The 'm' suffix is intentionally English (a compact time abbreviation).
   ///

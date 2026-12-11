@@ -17,6 +17,7 @@ import 'package:haven/src/constants/tile_cache_policy.dart';
 import 'package:haven/src/constants/tiles.dart';
 import 'package:haven/src/licenses/map_licenses.dart';
 import 'package:haven/src/network/pinned_tile_client.dart';
+import 'package:haven/src/providers/background_location_provider.dart';
 import 'package:haven/src/providers/debug_log_provider.dart';
 import 'package:haven/src/providers/locale_provider.dart';
 import 'package:haven/src/providers/map_style_provider.dart';
@@ -38,7 +39,9 @@ import 'package:haven/src/services/nostr_circle_service.dart';
 import 'package:haven/src/services/nostr_relay_service.dart';
 import 'package:haven/src/services/pending_mls_wipe_service.dart';
 import 'package:haven/src/theme/theme.dart';
+import 'package:haven/src/utils/after_first_frame.dart';
 import 'package:haven/src/utils/image_picker_config.dart';
+import 'package:haven/src/utils/startup_timeline.dart';
 import 'package:haven/src/widgets/app_router.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -86,6 +89,9 @@ Future<void> main() async {
     debugPrint('[UncaughtAsync] ${error.runtimeType}');
     return true;
   };
+  // The earliest a mark may go: nothing but the binding's own start may run
+  // before the silencer and both handlers are in place.
+  markStartup(StartupStage.mainEntered);
 
   configureImagePicker();
 
@@ -117,6 +123,7 @@ Future<void> main() async {
     ensureForegroundTaskComms();
   }
   await RustLib.init();
+  markStartup(StartupStage.bridgeInitialised);
 
   // ---------------------------------------------------------------------------
   // Encrypted tile cache — must complete before first render so the map never
@@ -168,12 +175,9 @@ Future<void> main() async {
   // Every Rust store opener runs the same idempotent reset, because a
   // background isolate may open a store first; the answer here says whether
   // any isolate's reset still owes the user its notice.
-  final showStorageResetNotice = decideStorageResetNotice(dataDir);
+  final showStorageResetNotice = await decideStorageResetNotice(dataDir);
   await clearCircleScopedPrefsIfResetOwes(prefs, dataDir);
-
-  // Computed once and reused by `loadInitialOnboardingFlags` below, so secure
-  // storage is read only once at startup.
-  final hasExistingIdentity = await _probeHasNostrIdentity();
+  markStartup(StartupStage.resetDecided);
 
   // One-time migration: destroy the legacy BuiltInMapCachingProvider plaintext
   // cache so its unencrypted tile files are removed from disk. Gated by a
@@ -224,24 +228,29 @@ Future<void> main() async {
     );
   }
 
-  // Startup eviction: purge stale/over-budget tiles on cold start.
+  // Startup eviction: purge stale/over-budget tiles on cold start — after the
+  // first frame, so it does not run beside the work that draws it, and at a
+  // bound in a process that draws none: this call is what enforces the tile
+  // retention there (an iOS location relaunch runs `main()` with no scene).
   // M-D: warm-resume eviction is wired in _MapPageState (lifecycle handler).
   // (map_page.dart) via _runEviction(), mirroring HavenImageCacheGuard.
   if (tileCacheEnabled) {
-    unawaited(
-      tileCacheEvict(
-        maxBytes: kTileCacheMaxBytes,
-        idleAgeSecs: kTileIdlePurgeAge.inSeconds,
-        maxRetentionSecs: kTileMaxRetention.inSeconds,
-        // Swallow a cache-eviction failure (lock poisoned / SQLite error) so it
-        // never surfaces as an unhandled zone error; matches _runEviction in
-        // map_page.dart.
-      ).catchError((Object _) => BigInt.zero),
+    runAfterFirstFrame(
+      () => unawaited(
+        tileCacheEvict(
+          maxBytes: kTileCacheMaxBytes,
+          idleAgeSecs: kTileIdlePurgeAge.inSeconds,
+          maxRetentionSecs: kTileMaxRetention.inSeconds,
+          // Swallow a cache-eviction failure (lock poisoned / SQLite error) so
+          // it never surfaces as an unhandled zone error; matches _runEviction
+          // in map_page.dart.
+        ).catchError((Object _) => BigInt.zero),
+      ),
     );
   }
 
   final initialFlags = await loadInitialOnboardingFlags(
-    hasIdentity: hasExistingIdentity,
+    hasIdentity: _probeHasNostrIdentity,
   );
   final initialThemeMode = await loadInitialThemeMode();
   final initialMapStyle = await loadInitialMapStyle();
@@ -278,6 +287,9 @@ Future<void> main() async {
       (ref) => LocaleController(initialLocale),
     ),
     tileHttpClientProvider.overrideWithValue(tileHttpClient),
+    // Lets the background-sharing toggle start at the stored consent on
+    // Android, instead of `false` until its own load a turn later.
+    launchPreferencesProvider.overrideWithValue(prefs),
     tileCacheEnabledProvider.overrideWithValue(tileCacheEnabled),
     // Seeds whether MapShell owes the storage-reset notice this launch
     // (decided above, before any store was opened).
@@ -318,6 +330,10 @@ Future<void> main() async {
     catchupService: container.read(catchupServiceProvider),
   );
 
+  WidgetsBinding.instance.addPostFrameCallback(
+    (_) => markStartup(StartupStage.firstFrame),
+  );
+
   if (kDebugMode) {
     runZoned(
       () => runApp(
@@ -346,7 +362,8 @@ Future<void> main() async {
 
 /// Probes secure storage directly for the presence of a saved Nostr
 /// identity, without constructing a full `NostrIdentityService` (there is
-/// no Riverpod container yet at this point in `main()`).
+/// no Riverpod container yet at this point in `main()`). Run only for an
+/// install with no onboarding flag stored: see [loadInitialOnboardingFlags].
 ///
 /// Best-effort: a read that fails is logged generically and answers "no
 /// identity", which routes an install with no onboarding flags to onboarding.
@@ -370,9 +387,13 @@ Future<bool> _probeHasNostrIdentity() async {
 /// Handles a one-time migration for users upgrading from versions that predate
 /// the onboarding feature: a genuine pre-onboarding install has an identity but
 /// has NEVER written any onboarding flag. If neither `completed` nor
-/// `intro_seen` is stored yet [hasIdentity] is `true`, the user already
+/// `intro_seen` is stored yet [hasIdentity] answers `true`, the user already
 /// onboarded before the feature existed and should skip straight to the main
 /// shell — all flags are flipped to `true`.
+///
+/// [hasIdentity] reads the identity secret from secure storage, and is asked
+/// only when neither flag is stored: with one stored its answer changes
+/// nothing, and every other launch would pay that read before its first frame.
 ///
 /// The `intro_seen == null` guard is load-bearing: a brand-new user on the
 /// current flow persists `intro_seen = true` before the create-identity screen
@@ -383,13 +404,15 @@ Future<bool> _probeHasNostrIdentity() async {
 /// display-name save, profile publish, relay seeding, and location disclosure.
 @visibleForTesting
 Future<OnboardingFlags> loadInitialOnboardingFlags({
-  required bool hasIdentity,
+  required Future<bool> Function() hasIdentity,
 }) async {
   final prefs = await SharedPreferences.getInstance();
 
   final storedCompleted = prefs.getBool(kOnboardingCompletedKey);
   final storedIntroSeen = prefs.getBool(kOnboardingIntroSeenKey);
-  if (storedCompleted == null && storedIntroSeen == null && hasIdentity) {
+  if (storedCompleted == null &&
+      storedIntroSeen == null &&
+      await hasIdentity()) {
     // Genuine pre-onboarding install (identity present, no onboarding flag
     // ever written) — flip every flag so they skip straight to the main shell.
     await prefs.setBool(kOnboardingIntroSeenKey, true);
@@ -398,10 +421,7 @@ Future<OnboardingFlags> loadInitialOnboardingFlags({
     // the user back into the old display-name step.
     await prefs.setBool(kOnboardingDisplayNameSetKey, true);
     await prefs.setBool(kOnboardingCompletedKey, true);
-    return const OnboardingFlags(
-      introSeen: true,
-      completed: true,
-    );
+    return const OnboardingFlags(introSeen: true, completed: true);
   }
 
   return OnboardingFlags(

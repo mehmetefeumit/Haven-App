@@ -408,6 +408,20 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   CircleMemberFfi dco_decode_circle_member_ffi(dynamic raw);
 
   @protected
+  CircleNamesPreviewFfi dco_decode_circle_names_preview_ffi(dynamic raw);
+
+  @protected
+  CircleSelectionFfi dco_decode_circle_selection_ffi(dynamic raw);
+
+  @protected
+  CircleSelectionOutcomeFfi dco_decode_circle_selection_outcome_ffi(
+    dynamic raw,
+  );
+
+  @protected
+  CircleSelectionStateFfi dco_decode_circle_selection_state_ffi(dynamic raw);
+
+  @protected
   CircleWithMembersFfi dco_decode_circle_with_members_ffi(dynamic raw);
 
   @protected
@@ -574,6 +588,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   List<RequeuedRemovalFfi> dco_decode_list_requeued_removal_ffi(dynamic raw);
 
   @protected
+  List<SessionOpenTimingFfi> dco_decode_list_session_open_timing_ffi(
+    dynamic raw,
+  );
+
+  @protected
   List<WithdrawnChangeFfi> dco_decode_list_withdrawn_change_ffi(dynamic raw);
 
   @protected
@@ -601,6 +620,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   MemberLookupVerdictFfi dco_decode_member_lookup_verdict_ffi(dynamic raw);
+
+  @protected
+  OpenDurationBucketFfi dco_decode_open_duration_bucket_ffi(dynamic raw);
 
   @protected
   String? dco_decode_opt_String(dynamic raw);
@@ -832,6 +854,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   SendHeldFfi dco_decode_send_held_ffi(dynamic raw);
+
+  @protected
+  SessionOpenPhaseFfi dco_decode_session_open_phase_ffi(dynamic raw);
+
+  @protected
+  SessionOpenTimingFfi dco_decode_session_open_timing_ffi(dynamic raw);
 
   @protected
   SignedLocationEventFfi dco_decode_signed_location_event_ffi(dynamic raw);
@@ -1261,6 +1289,26 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   CircleMemberFfi sse_decode_circle_member_ffi(SseDeserializer deserializer);
 
   @protected
+  CircleNamesPreviewFfi sse_decode_circle_names_preview_ffi(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  CircleSelectionFfi sse_decode_circle_selection_ffi(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  CircleSelectionOutcomeFfi sse_decode_circle_selection_outcome_ffi(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  CircleSelectionStateFfi sse_decode_circle_selection_state_ffi(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   CircleWithMembersFfi sse_decode_circle_with_members_ffi(
     SseDeserializer deserializer,
   );
@@ -1481,6 +1529,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  List<SessionOpenTimingFfi> sse_decode_list_session_open_timing_ffi(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   List<WithdrawnChangeFfi> sse_decode_list_withdrawn_change_ffi(
     SseDeserializer deserializer,
   );
@@ -1516,6 +1569,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   MemberLookupVerdictFfi sse_decode_member_lookup_verdict_ffi(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  OpenDurationBucketFfi sse_decode_open_duration_bucket_ffi(
     SseDeserializer deserializer,
   );
 
@@ -1813,6 +1871,16 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   SendHeldFfi sse_decode_send_held_ffi(SseDeserializer deserializer);
+
+  @protected
+  SessionOpenPhaseFfi sse_decode_session_open_phase_ffi(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  SessionOpenTimingFfi sse_decode_session_open_timing_ffi(
+    SseDeserializer deserializer,
+  );
 
   @protected
   SignedLocationEventFfi sse_decode_signed_location_event_ffi(
@@ -2336,6 +2404,30 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_circle_names_preview_ffi(
+    CircleNamesPreviewFfi self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_circle_selection_ffi(
+    CircleSelectionFfi self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_circle_selection_outcome_ffi(
+    CircleSelectionOutcomeFfi self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_circle_selection_state_ffi(
+    CircleSelectionStateFfi self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_circle_with_members_ffi(
     CircleWithMembersFfi self,
     SseSerializer serializer,
@@ -2615,6 +2707,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_list_session_open_timing_ffi(
+    List<SessionOpenTimingFfi> self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_list_withdrawn_change_ffi(
     List<WithdrawnChangeFfi> self,
     SseSerializer serializer,
@@ -2665,6 +2763,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_member_lookup_verdict_ffi(
     MemberLookupVerdictFfi self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_open_duration_bucket_ffi(
+    OpenDurationBucketFfi self,
     SseSerializer serializer,
   );
 
@@ -3046,6 +3150,18 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_send_held_ffi(SendHeldFfi self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_session_open_phase_ffi(
+    SessionOpenPhaseFfi self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_session_open_timing_ffi(
+    SessionOpenTimingFfi self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_signed_location_event_ffi(

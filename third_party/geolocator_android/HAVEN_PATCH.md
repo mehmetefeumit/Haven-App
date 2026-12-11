@@ -1,7 +1,7 @@
-# geolocator_android 5.2.1, patched for Haven
+# geolocator_android 5.3.0, patched for Haven
 
-Upstream: pub.dev `geolocator_android` 5.2.1 (MIT, Baseflow), archive
-sha256 `e67583809a1fab5f4a2255902978e2bc095ace9451fde0d9624e54facd0a5c22`.
+Upstream: pub.dev `geolocator_android` 5.3.0 (MIT, Baseflow), archive
+sha256 `3480fe3fb5511872b9522da4a5296869d14e3d84a9bd970058f5c05439a326c8`.
 `haven/pubspec.yaml` selects this copy through `dependency_overrides`, and
 `scripts/ci/check_vendored_current.sh` fails the dependency audit (every CI
 run, and weekly) once pub.dev publishes a newer version.
@@ -108,9 +108,9 @@ diff -ru upstream/pubspec.yaml ./pubspec.yaml
 @@ -3,6 +3,7 @@
  repository: https://github.com/baseflow/flutter-geolocator/tree/main/geolocator_android
  issue_tracker: https://github.com/baseflow/flutter-geolocator/issues?q=is%3Aissue+is%3Aopen
- version: 5.2.1
+ version: 5.3.0
 +publish_to: none
  
  environment:
-   sdk: ^3.5.0
+   sdk: ^3.12.0
 ```

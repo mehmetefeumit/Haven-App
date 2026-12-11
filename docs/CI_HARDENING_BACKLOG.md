@@ -2172,6 +2172,10 @@ against them:
     are tested: `showLoadingScrim` treats blocked as *not* loading (otherwise
     clearing the marker drops the map behind an eternal "Loading map…"), and
     the full-screen error is suppressed so the banner is the single surface.
+    (Neither full-screen surface exists any more — the map is never covered,
+    `docs/LAUNCH_RESPONSIVENESS_PROPOSAL.md` W2.1. The same two rules now sit
+    on what replaced them: `MapPage.showLocatingIndicator` and
+    `MapPage.showLocationErrorBanner`, both false while access is blocked.)
 
   12 mutations, 0 survivors — but **M1 initially SURVIVED, and that was a real
   defect in the test**: with the watchdog running, the `AsyncError` assertion

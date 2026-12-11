@@ -71,7 +71,8 @@ class MemberRemovalController extends Notifier<String?> {
   /// A success returns, and the row's in-flight marker clears, only once the
   /// roster has been re-read: before that the list still holds the removed
   /// member, and would show them, with Remove offered again, beside the
-  /// message that they are gone.
+  /// message that they are gone. A re-read that fails is still a success,
+  /// and leaves that list up until the roster is next read.
   Future<MemberRemovalOutcome> remove({
     required Circle circle,
     required String memberPubkeyHex,
@@ -101,7 +102,13 @@ class MemberRemovalController extends Notifier<String?> {
           ref
             ..invalidate(circlesProvider)
             ..invalidate(memberLocationsProvider);
-          await ref.read(circlesProvider.future);
+          try {
+            await ref.read(circlesProvider.future);
+          } on Object {
+            // The commit is applied whether or not the roster can be read
+            // back: reporting a failure would invite a second removal of
+            // someone already gone. The read logged its own failure.
+          }
           return MemberRemovalOutcome.removed;
       }
     } on Object catch (e) {

@@ -13,6 +13,7 @@ import 'package:haven/src/providers/locale_provider.dart'
     show resolveAppLocalizations;
 import 'package:haven/src/services/background_catchup_worker.dart';
 import 'package:haven/src/services/ios_background_catchup.dart';
+import 'package:haven/src/services/mls_session_handover.dart' show SessionYield;
 import 'package:shared_preferences/shared_preferences.dart';
 
 /// Result returned by [BackgroundLocationManager.ensurePermissions].
@@ -408,6 +409,20 @@ class BackgroundLocationManager {
   /// nothing to prompt.
   static void signalTask(String signal) =>
       FlutterForegroundTask.sendDataToTask(signal);
+
+  /// The request that asks the foreground-service task to give the MLS
+  /// session back without being stopped, or null off Android: only there does
+  /// a second isolate hold a session of its own.
+  ///
+  /// The signal is the resume's ([kForegroundResumedSignal]): the task
+  /// answers both the same way, and gives nothing back unless the stamp it
+  /// reads then is fresh.
+  static SessionYield? sessionYield({required bool isAndroid}) => isAndroid
+      ? SessionYield(
+          stampForeground: () => markForegroundActive(active: true),
+          signal: () => signalTask(kForegroundResumedSignal),
+        )
+      : null;
 
   /// Stops the background location sharing service.
   static Future<void> stopService() => _serialized(_stopService);

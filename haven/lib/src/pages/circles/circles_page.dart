@@ -99,6 +99,16 @@ class CirclesPage extends ConsumerWidget {
   }) {
     final circles = circlesAsync.valueOrNull ?? [];
 
+    // A list that was never read is not an empty one.
+    if (circlesAsync.hasError && !circlesAsync.hasValue) {
+      return Center(
+        child: Text(
+          AppLocalizations.of(context).circlesLoadError,
+          style: TextStyle(color: Theme.of(context).colorScheme.error),
+        ),
+      );
+    }
+
     if (circles.isEmpty && !circlesAsync.isLoading) {
       return const _CirclesEmptyState();
     }
