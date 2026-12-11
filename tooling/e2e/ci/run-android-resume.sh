@@ -108,9 +108,11 @@ readonly WATCHDOG_TIMEOUT="${RESUME_WATCHDOG_TIMEOUT:-120}"
 # lands in the process it initialised (run-m7-background-catchup.sh).
 readonly FORCE_RUN_ROUND_SECS=4
 # Past a periodic run's next run time from any run at or before the guest's
-# current reading: WorkManager's 15-minute interval plus a flex of up to the
-# whole interval, and a minute.
+# current reading: WorkManager's 15-minute interval (the request sets no flex),
+# as much again in margin, and a minute.
 readonly SKEW_STEP_SECS=$(( 31 * 60 ))
+# How long a forced run that has had its effect may take to end.
+readonly RUN_FINISH_SECS=15
 # How close a read-back of the guest clock must be to the time set.
 readonly CLOCK_TOLERANCE_SECS=60
 readonly GEO_SECS=5
@@ -379,11 +381,11 @@ ${rec}")"
   for step in 'expect_resumed K ' 'become_root || fail "W:' 'start_logcat "${W_LOG}"' 'stop_app W' \
     'advance_clock W "its run"' 'force_run_watchdog W ' 'expect_restarted W ' \
     'whitelist "-${PKG}"' 'stop_app W2' 'advance_clock W2 "the first run"' 'force_run_watchdog W2 notice_posted' \
-    'advance_clock W2 "the second run"' 'force_run_watchdog W2 second_refusal' '[[ "${second}" == "${first}" ]]' \
+    'await_run_finished W2 "the first run"' 'advance_clock W2 "the second run"' 'force_run_watchdog W2 second_refusal' '[[ "${second}" == "${first}" ]]' \
     'restore_clock || fail'; do
     at="$(grep -nF -- "${step}" <<<"${body}" | cut -d: -f1 | head -n 1 || true)"
     if [[ -z "${at}" ]] || (( at <= prev )); then
-      echo "SELF-TEST FAIL (wiring): W and W2 must run after K, in order, each forced run made due first and the clock put back at the end; '${step}' is missing or out of order" >&2
+      echo "SELF-TEST FAIL (wiring): W and W2 must run after K, in order, each forced run made due first, the second only once the first has ended, and the clock put back at the end; '${step}' is missing or out of order" >&2
       fail=1
       break
     fi
@@ -400,7 +402,7 @@ ${rec}")"
     echo "run-android-resume.sh: self-test FAILED" >&2
     return 1
   fi
-  echo "run-android-resume.sh: self-test passed (a cycle that published nothing is no publish; echo_log_tail withholds a tail the gate refuses; the gate library is sourced, the EXIT trap gates LOG_DIR, every echo of a captured log goes through the gate first, the manifest is sealed before the trap, no adb wait-for-device, the restart boots the AVD with the workflow's own options, B2's revoke is waited onto the permission store and read back after the boot, the watchdog's job is told apart in either id form, the notice's record and Android's refusals are read, the clock helpers hold, the EXIT trap puts the clock back, and W and W2 run after K in order, each forced run made due first)."
+  echo "run-android-resume.sh: self-test passed (a cycle that published nothing is no publish; echo_log_tail withholds a tail the gate refuses; the gate library is sourced, the EXIT trap gates LOG_DIR, every echo of a captured log goes through the gate first, the manifest is sealed before the trap, no adb wait-for-device, the restart boots the AVD with the workflow's own options, B2's revoke is waited onto the permission store and read back after the boot, the watchdog's job is told apart in either id form, the notice's record and Android's refusals are read, the clock helpers hold, the EXIT trap puts the clock back, and W and W2 run after K in order, each forced run made due first and W2's second only once its first has ended)."
 }
 
 if [[ "${1:-}" == "--self-test" ]]; then
@@ -705,15 +707,45 @@ force_run_watchdog() {
     round=$(( round + 1 ))
     id="$(watchdog_job_id)" || fail "${leg}: more than one unconstrained WorkManager job (${id}); the watchdog's is not identifiable."
     echo "[${leg}] force-run round ${round}: job ${id:-<rescheduling>}"
-    [[ -n "${id}" ]] && run_watchdog_job "${id}"
+    if [[ -n "${id}" ]]; then
+      WATCHDOG_RAN_ID="${id}"
+      run_watchdog_job "${id}"
+    fi
     sleep "${FORCE_RUN_ROUND_SECS}"
   done
   "$@"
 }
 
+# watchdog_run_finished <id> — JobScheduler no longer runs job <id> (gone or
+# rescheduled counts as ended); an unreadable answer is not an end.
+watchdog_run_finished() {
+  local out
+  out="$(timeout "${ADB_READ_SECS}" adb -s "${DEVICE}" shell cmd jobscheduler get-job-state -n "${JOB_NAMESPACE}" "${PKG}" "$1" 2>&1 || true)"
+  [[ -n "${out}" ]] || return 1
+  grep -qiE 'unknown option|exception' <<<"${out}" && return 1
+  ! grep -qw 'active' <<<"${out}"
+}
+
+# await_run_finished <leg> <which> — the last forced run has ended. WorkManager
+# writes a periodic run's next run time before it tells JobScheduler the run is
+# over (WorkerWrapper.launch, then Processor.onExecuted), so a clock moved after
+# this makes the next run due; moved before it, the run's reset could land past
+# the move and every later round would run before schedule.
+await_run_finished() {
+  local leg="$1" which="$2"
+  [[ -n "${WATCHDOG_RAN_ID}" ]] || fail "${leg}: no watchdog job was run for ${which}."
+  local deadline=$(( SECONDS + RUN_FINISH_SECS ))
+  while (( SECONDS < deadline )); do
+    watchdog_run_finished "${WATCHDOG_RAN_ID}" && return 0
+    sleep 1
+  done
+  fail "${leg}: JobScheduler still runs the watchdog's job ${RUN_FINISH_SECS}s after ${which} had its effect."
+}
+
 W_LOG="${LOG_DIR}/logcat.w.log"
 W2_LOG="${LOG_DIR}/logcat.w2.log"
 W2_REFUSALS=0
+WATCHDOG_RAN_ID=""
 watchdog_restarted() {
   grep -aqF -- "${MARK_SYSTEM_START}" "${W_LOG}" 2>/dev/null || service_foreground
 }
@@ -964,6 +996,7 @@ main() {
   local first second
   first="$(notice_record)"
   [[ -n "${first}" ]] || fail "W2: the resume notice's record is unreadable."
+  await_run_finished W2 "the first run"
   advance_clock W2 "the second run"
   if ! force_run_watchdog W2 second_refusal; then
     echo_log_tail "${W2_LOG}"

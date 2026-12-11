@@ -408,6 +408,10 @@ stop */stop_app#*/sleep:2#1 charge STOP_TIMEOUT + ADB_READ_SECS + 2
 # the one after the window in the gap's charge.
 force-read */force_run_watchdog#*/*/timeout:ADB_READ_SECS#* charge ADB_READ_SECS once the window holds every round but the last, whose reads these are
 force */force_run_watchdog#*/sleep:FORCE_RUN_ROUND_SECS#1 charge WATCHDOG_TIMEOUT + FORCE_RUN_ROUND_SECS + 2 * ADB_READ_SECS
+# W2: a wall-clock wait for the first forced run to end before the clock moves
+# for the second.
+finish-read */await_run_finished#*/watchdog_run_finished#1/timeout:ADB_READ_SECS#1 within finish each read runs inside the finish loop's own window, which charges the last one
+finish */await_run_finished#*/sleep:1#1 charge RUN_FINISH_SECS + ADB_READ_SECS + 1
 # One bounded adb read each: the service, the grant, the notice, the crash
 # buffer, the AVD name, the power-off, the process id, adbd's restart as root,
 # the permission store's path, its first modification time and the revoke, the

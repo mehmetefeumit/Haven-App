@@ -611,8 +611,9 @@ kill; does NOT enter stopped state; jobs survive).
   after which a force-run of the resume watchdog's job restarts the service with the exemption — a
   SYSTEM start that passes the gate and brings its session up, with no notice and no Haven activity —
   and without it posts the notice once across two refused runs; WorkManager never runs a periodic
-  worker before it is due, so each forced run is made due by moving the guest clock forward, and
-  the clock is put back when W2 ends; W asserts no publish, the clock being ahead of the relay's). **Correction (2026-08-01):** this line
+  worker before it is due, so each forced run is made due by moving the guest clock forward — W2's
+  second only once JobScheduler no longer runs the first, whose reset of its next run time comes
+  before that — and the clock is put back when W2 ends; W asserts no publish, the clock being ahead of the relay's). **Correction (2026-08-01):** this line
   previously said `pm grant` "cannot grant [ACCESS_BACKGROUND_LOCATION] on API 30+". That is false.
   The permission is `hardRestricted` in AOSP, but `adb install` sets
   `INSTALL_ALL_WHITELIST_RESTRICTED_PERMISSIONS` by default (only `--restrict-permissions` clears
