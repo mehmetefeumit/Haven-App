@@ -14,6 +14,7 @@ import com.pravera.flutter_foreground_task.models.ForegroundServiceAction
 import com.pravera.flutter_foreground_task.models.ForegroundServiceStatus
 import com.pravera.flutter_foreground_task.models.NotificationContent
 import com.pravera.flutter_foreground_task.service.ForegroundService
+import com.pravera.flutter_foreground_task.service.ForegroundServiceManager
 
 /** The location grants the resume rule reads, live from the OS. */
 object LocationGrants {
@@ -34,24 +35,43 @@ object LocationGrants {
             PackageManager.PERMISSION_GRANTED
 }
 
-/** Applies [decideResume] at a boot or an app update. */
+/** Applies [decideResume] at a boot or an app update, and at every [ResumeWatchdog] run. */
 object BootResume {
     fun run(context: Context) {
+        resume(context, watchdog = false)
+    }
+
+    /** One watchdog run; false when the watchdog should cancel its own work. */
+    fun watch(context: Context): Boolean = resume(context, watchdog = true)
+
+    private fun resume(context: Context, watchdog: Boolean): Boolean {
         val prefs = HavenPrefs.open(context)
+        val sharingOn = HavenPrefs.sharingOn(prefs)
+        val serviceStopped = ForegroundServiceStatus.getData(context).isCorrectlyStopped()
         val decision = decideResume(
             uiVisible = UiVisibility.visible,
             serviceRunning = ForegroundService.isRunningServiceState.value,
-            serviceStopped = ForegroundServiceStatus.getData(context).isCorrectlyStopped(),
-            sharingOn = HavenPrefs.sharingOn(prefs),
+            serviceStopped = serviceStopped,
+            sharingOn = sharingOn,
             disclosureCurrent = HavenPrefs.resumeDisclosureAccepted(prefs),
             locationGranted = LocationGrants.foreground(context),
             backgroundRequired = LocationGrants.backgroundRequired,
             backgroundGranted = LocationGrants.background(context),
         )
-        when (decision) {
-            ResumeDecision.START -> start(context)
-            ResumeDecision.NOTIFY -> ResumeNotice.post(context)
-            ResumeDecision.NOTHING -> Unit
+        val noticePosted = ResumeState.noticePosted(ResumeState.open(context))
+        when (resumeAction(decision, watchdog, sharingOn, serviceStopped, noticePosted)) {
+            ResumeAction.START -> start(context, noticeOwed(watchdog, noticePosted))
+            ResumeAction.NOTIFY -> postNotice(context)
+            ResumeAction.NOTHING -> Unit
+            ResumeAction.DISARM -> return false
+        }
+        return true
+    }
+
+    /** Posts the resume notice and, when it was posted, records it for this stop. */
+    fun postNotice(context: Context) {
+        if (ResumeNotice.post(context)) {
+            ResumeState.setNoticePosted(ResumeState.open(context), true)
         }
     }
 
@@ -68,38 +88,61 @@ object BootResume {
     }
 
     /**
-     * The plugin's own `RebootReceiver` start, so the task sees
-     * `TaskStarter.system`. The stored notification text is repainted first:
-     * the last one saved may read "Haven is open" or "paused", both false for
-     * a service nobody opened.
+     * Repaints a running service's notification with the "sharing" text, for
+     * a system start the gate let run. A sticky restart shows the last text
+     * saved, which may read "Haven is open" or "paused", both false for a
+     * service nobody opened; a boot or watchdog start already wrote this text
+     * ([start]), and the same text is not redrawn.
      */
-    private fun start(context: Context) {
-        // An older notice is about a stop this start ends.
-        ResumeNotice.cancel(context)
+    fun repaintSharing(context: Context) {
+        val text = sharingText(context)
+        if (NotificationContent.getData(context).text == text) return
+        try {
+            ForegroundServiceManager().update(
+                context,
+                mapOf(PreferencesKey.NOTIFICATION_CONTENT_TEXT to text),
+            )
+        } catch (_: Exception) {
+            // The service stopped meanwhile: there is nothing left to repaint.
+        }
+    }
+
+    private fun sharingText(context: Context): String =
+        ResumeNotice.localized(context).getString(R.string.fgs_notification_sharing)
+
+    /**
+     * The plugin's own `RebootReceiver` start, so the task sees
+     * `TaskStarter.system`. The stored notification text is repainted first,
+     * for the reason [repaintSharing] gives.
+     */
+    private fun start(context: Context, noticeOwed: Boolean) {
         try {
             NotificationContent.updateData(
                 context,
-                mapOf(
-                    PreferencesKey.NOTIFICATION_CONTENT_TEXT to
-                        ResumeNotice.localized(context).getString(R.string.fgs_notification_sharing),
-                ),
+                mapOf(PreferencesKey.NOTIFICATION_CONTENT_TEXT to sharingText(context)),
             )
             ForegroundServiceStatus.setData(context, ForegroundServiceAction.REBOOT)
             ContextCompat.startForegroundService(
                 context,
                 Intent(context, ForegroundService::class.java),
             )
+            // An older notice is about a stop this start ends. Cancelled only
+            // once the start is made, so a refused one leaves it in place.
+            ResumeNotice.cancel(context)
         } catch (_: Exception) {
-            // A restricted battery bucket or an OEM refusal: tell the user
-            // rather than leave sharing silently stopped.
-            ResumeNotice.post(context)
+            // A restricted battery bucket, Android 12+'s background-start
+            // limit (a watchdog run without the battery-optimization
+            // exemption) or an OEM refusal: tell the user rather than leave
+            // sharing silently stopped.
+            if (noticeOwed) postNotice(context)
         }
     }
 }
 
 /**
  * Whether any Haven activity is started (visible). Counted on the main looper,
- * where the boot receiver also runs, so the count needs no synchronization.
+ * where the boot receiver and the watchdog's decision also run, so the count
+ * needs no synchronization.
  */
 object UiVisibility : Application.ActivityLifecycleCallbacks {
     private var started = 0

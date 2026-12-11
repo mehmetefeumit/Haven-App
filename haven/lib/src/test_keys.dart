@@ -329,6 +329,20 @@ abstract final class WidgetKeys {
   /// Location settings advisory (Android 11+): no "Allow all the time".
   static const Key locationAllTimeNote = Key('location_all_time_note');
 
+  /// Location settings advisory (Android 9+): Android restricts Haven's
+  /// background work.
+  static const Key locationBackgroundRestrictedNote = Key(
+    'location_background_restricted_note',
+  );
+
+  /// Location settings advisory (iOS): Background App Refresh is off.
+  static const Key locationBackgroundRefreshNote = Key(
+    'location_background_refresh_note',
+  );
+
+  /// Location settings advisory (iOS): Low Power Mode is on.
+  static const Key locationLowPowerNote = Key('location_low_power_note');
+
   // ---------------------------------------------------------------------------
   // Settings — diagnostic report
   // ---------------------------------------------------------------------------

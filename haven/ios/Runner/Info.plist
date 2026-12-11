@@ -80,7 +80,7 @@
 	     While-Using limit; see test/lints/background_claim_accuracy_test.dart,
 	     which states why and enforces it here. -->
 	<key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
-	<string>Haven shares your location with your trusted circles while it runs in the background. With &apos;Always&apos;, sharing can start again by itself after Haven is closed, even if you have not moved; iOS decides when, so it is not guaranteed. iOS can wake Haven after you have moved a few hundred metres, and also when it refreshes apps in the background. With &apos;While Using the App&apos;, sharing stops when Haven is closed and stays stopped until you open it again. Your location is always end-to-end encrypted.</string>
+	<string>Haven shares your location with your trusted circles while it runs in the background. With &apos;Always&apos;, sharing can start again by itself after Haven is closed, even if you have not moved; iOS decides when, so it is not guaranteed. iOS can wake Haven after you have moved a few hundred metres, and also when it refreshes apps in the background. If you swipe Haven away, sharing can still start again by itself, but iOS usually waits until you have moved a few hundred metres. With &apos;While Using the App&apos;, sharing stops when Haven is closed and stays stopped until you open it again. Your location is always end-to-end encrypted.</string>
 	<key>NSCameraUsageDescription</key>
 	<string>Haven uses the camera only to scan a QR code when you add someone to a circle. No photos or video are taken or stored.</string>
 	<key>NSPhotoLibraryUsageDescription</key>
@@ -91,12 +91,18 @@
 		     Must match HavenBGTaskHandler.taskIdentifier = "app.haven.catchup".
 		     A mismatch causes a crash on device (not on Simulator). -->
 		<string>app.haven.catchup</string>
+		<!-- BGProcessingTask identifier: a second launch source, run only while
+		     the device is idle. Must match
+		     HavenBGTaskHandler.processingTaskIdentifier = "app.haven.resume". -->
+		<string>app.haven.resume</string>
 	</array>
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>location</string>
 		<!-- M7-D: Required for BGAppRefreshTask (BGTaskScheduler). -->
 		<string>fetch</string>
+		<!-- Required for BGProcessingTask (BGTaskScheduler). -->
+		<string>processing</string>
 	</array>
 	<key>NSAppTransportSecurity</key>
 	<dict>

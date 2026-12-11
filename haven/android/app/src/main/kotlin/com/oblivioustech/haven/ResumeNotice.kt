@@ -24,9 +24,10 @@ object ResumeNotice {
     const val NOTIFICATION_ID = 4832
     const val CHANNEL_ID = "haven_resume_v1"
 
-    fun post(context: Context) {
-        val manager = context.getSystemService(NotificationManager::class.java) ?: return
-        if (!manager.areNotificationsEnabled()) return
+    /** Whether the notice was posted: the watchdog records only one that was. */
+    fun post(context: Context): Boolean {
+        val manager = context.getSystemService(NotificationManager::class.java) ?: return false
+        if (!manager.areNotificationsEnabled()) return false
         val text = localized(context)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             // Importance is locked at creation; a change needs a new id.
@@ -39,7 +40,7 @@ object ResumeNotice {
         }
         val launch = context.packageManager.getLaunchIntentForPackage(context.packageName)
             ?.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            ?: return
+            ?: return false
         val tap = PendingIntent.getActivity(
             context,
             NOTIFICATION_ID,
@@ -61,10 +62,12 @@ object ResumeNotice {
             .setContentIntent(tap)
             .setAutoCancel(true)
             .build()
-        try {
+        return try {
             manager.notify(NOTIFICATION_ID, notification)
+            true
         } catch (_: SecurityException) {
             // POST_NOTIFICATIONS revoked between the check and the post.
+            false
         }
     }
 

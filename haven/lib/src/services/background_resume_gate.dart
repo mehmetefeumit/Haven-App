@@ -120,6 +120,16 @@ class BackgroundResumeChannel {
       debugPrint('[BackgroundResume] notice failed: ${e.runtimeType}');
     }
   }
+
+  /// Repaints the service's notification with the native "sharing" text
+  /// (`BootResume.repaintSharing`), which this isolate cannot localize.
+  Future<void> repaintSharing() async {
+    try {
+      await _channel.invokeMethod<void>('repaintSharing');
+    } on Object catch (e) {
+      debugPrint('[BackgroundResume] repaint failed: ${e.runtimeType}');
+    }
+  }
 }
 
 /// Why a system start was refused; each logs one fixed line.
@@ -147,7 +157,7 @@ class SystemStartGate {
   /// Whether an identity is stored (presence only; nothing is decoded).
   final Future<bool> Function() identityStored;
 
-  /// The grants and the notice.
+  /// The grants, the notice and the repaint.
   final BackgroundResumeChannel channel;
 
   /// Stops the service this task runs in.
@@ -159,10 +169,17 @@ class SystemStartGate {
 
   /// Returns the refusal for a start by [starter], having already posted the
   /// notice (when owed) and asked the service to stop; `null` lets it run.
+  ///
+  /// A system start it lets run first has its notification repainted: a
+  /// sticky restart shows the last text the UI saved, "Haven is open" or
+  /// "paused", both false for a service nobody opened.
   Future<SystemStartRefusal?> check(TaskStarter starter) async {
     if (starter != TaskStarter.system) return null;
     final refusal = await _refusal();
-    if (refusal == null) return null;
+    if (refusal == null) {
+      await channel.repaintSharing();
+      return null;
+    }
     debugPrint(switch (refusal) {
       SystemStartRefusal.sharingOff =>
         '[BackgroundTask] system start refused: sharing off',

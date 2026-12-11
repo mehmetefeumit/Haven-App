@@ -8,7 +8,8 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * The boot/update resume rule (owner-directed 2026-11-26, OD-R2/OD-R3). Named
+ * The boot/update resume rule (owner-directed 2026-11-26, OD-R2/OD-R3), the
+ * watchdog's reading of it and the Diagnostic report's exit tokens. Named
  * cases only: each is a promise to the user, and each fails when it breaks.
  */
 class BootResumeTest {
@@ -157,6 +158,126 @@ class BootResumeTest {
         assertFalse(HavenPrefs.sharingOn(FakePrefs(emptyMap())))
     }
 
+    // --- The watchdog's reading of the rule (ResumeWatchdog). ---
+
+    private fun action(
+        decision: ResumeDecision,
+        watchdog: Boolean = true,
+        sharingOn: Boolean = true,
+        serviceStopped: Boolean = false,
+        noticePosted: Boolean = false,
+    ) = resumeAction(decision, watchdog, sharingOn, serviceStopped, noticePosted)
+
+    @Test
+    fun theBootPathActsOnEveryDecisionItOwes() {
+        assertEquals(ResumeAction.START, action(ResumeDecision.START, watchdog = false))
+        assertEquals(
+            ResumeAction.NOTIFY,
+            action(ResumeDecision.NOTIFY, watchdog = false, noticePosted = true),
+        )
+        // A boot never cancels the watchdog: only its own run does.
+        assertEquals(
+            ResumeAction.NOTHING,
+            action(decide(sharingOn = false), watchdog = false, sharingOn = false),
+        )
+    }
+
+    @Test
+    fun theWatchdogRestartsWhatTheBootPathWould() {
+        assertEquals(ResumeAction.START, action(decide()))
+        // A notice posted earlier in this stop never blocks a start.
+        assertEquals(ResumeAction.START, action(decide(), noticePosted = true))
+    }
+
+    @Test
+    fun theWatchdogPostsTheNoticeOncePerStop() {
+        assertEquals(ResumeAction.NOTIFY, action(decide(backgroundGranted = false)))
+        assertEquals(
+            ResumeAction.NOTHING,
+            action(decide(backgroundGranted = false), noticePosted = true),
+        )
+    }
+
+    @Test
+    fun theWatchdogCancelsItselfOnlyForADeliberateStop() {
+        assertEquals(
+            ResumeAction.DISARM,
+            action(decide(sharingOn = false), sharingOn = false),
+        )
+        assertEquals(
+            ResumeAction.DISARM,
+            action(decide(serviceStopped = true), serviceStopped = true),
+        )
+        // Identity deletion stops the service with the sharing preference on.
+        assertEquals(
+            ResumeAction.DISARM,
+            action(decide(uiVisible = true, serviceStopped = true), serviceStopped = true),
+        )
+    }
+
+    @Test
+    fun aVisibleUiOrARunningServiceIsNotNowNotNever() {
+        assertEquals(ResumeAction.NOTHING, action(decide(uiVisible = true)))
+        assertEquals(ResumeAction.NOTHING, action(decide(serviceRunning = true)))
+    }
+
+    @Test
+    fun aRefusedStartOwesItsNoticeOncePerStopFromTheWatchdog() {
+        assertTrue(noticeOwed(watchdog = false, noticePosted = true))
+        assertTrue(noticeOwed(watchdog = true, noticePosted = false))
+        assertFalse(noticeOwed(watchdog = true, noticePosted = true))
+    }
+
+    @Test
+    fun theNoticeLatchIsHavensOwnBooleanAndReadsFalseUntilSet() {
+        val prefs = FakePrefs(emptyMap())
+        assertFalse(ResumeState.noticePosted(prefs))
+        ResumeState.setNoticePosted(prefs, true)
+        assertTrue(ResumeState.noticePosted(prefs))
+        assertEquals(mapOf("notice_posted" to true), prefs.all)
+        ResumeState.setNoticePosted(prefs, false)
+        assertFalse(ResumeState.noticePosted(prefs))
+        assertFalse(ResumeState.noticePosted(FakePrefs(mapOf("notice_posted" to "true"))))
+    }
+
+    // --- The Diagnostic report's systemRestrictions tokens. ---
+
+    @Test
+    fun everyExitReasonMapsToItsClosedToken() {
+        val expected = mapOf(
+            0 to "other", // REASON_UNKNOWN
+            1 to "exit-self",
+            2 to "signaled",
+            3 to "low-memory",
+            4 to "crash",
+            5 to "crash", // REASON_CRASH_NATIVE
+            6 to "anr",
+            7 to "other", // REASON_INITIALIZATION_FAILURE
+            8 to "permission-change",
+            9 to "excessive-resource-usage",
+            10 to "user-requested", // force stop and the Task Manager's Stop
+            11 to "user-stopped",
+            12 to "other", // REASON_DEPENDENCY_DIED
+            13 to "other",
+            14 to "freezer",
+            15 to "package-updated", // REASON_PACKAGE_STATE_CHANGE
+            16 to "package-updated",
+            17 to "other", // REASON_MEMORY_LIMITER
+            18 to "other", // REASON_ANOMALY
+            99 to "other",
+        )
+        for ((reason, token) in expected) {
+            assertEquals("reason $reason", token, exitReasonToken(reason))
+        }
+    }
+
+    @Test
+    fun anExitAgeIsWholeSecondsAndNeverNegative() {
+        assertEquals(0L, ageSecs(nowMs = 10_999L, thenMs = 10_001L))
+        assertEquals(90L, ageSecs(nowMs = 100_000L, thenMs = 10_000L))
+        assertEquals(0L, ageSecs(nowMs = 10_000L, thenMs = 100_000L))
+    }
+
     @Test
     fun theLanguageOverrideIsReadOnlyWhenSet() {
         assertEquals("de", HavenPrefs.localeTag(FakePrefs(mapOf("flutter.haven.locale.tag" to "de"))))
@@ -165,8 +286,13 @@ class BootResumeTest {
     }
 }
 
-/** Typed reads throw on a type mismatch, as Android's implementation does. */
-private class FakePrefs(private val values: Map<String, Any>) : SharedPreferences {
+/**
+ * Typed reads throw on a type mismatch, as Android's implementation does; an
+ * edit writes booleans, which is all the native side writes.
+ */
+private class FakePrefs(initial: Map<String, Any>) : SharedPreferences {
+    private val values = initial.toMutableMap()
+
     override fun getAll(): Map<String, *> = values
 
     override fun getString(key: String, defValue: String?): String? =
@@ -186,7 +312,7 @@ private class FakePrefs(private val values: Map<String, Any>) : SharedPreference
 
     override fun contains(key: String): Boolean = values.containsKey(key)
 
-    override fun edit(): SharedPreferences.Editor = throw UnsupportedOperationException()
+    override fun edit(): SharedPreferences.Editor = Editor()
 
     override fun registerOnSharedPreferenceChangeListener(
         listener: SharedPreferences.OnSharedPreferenceChangeListener,
@@ -195,4 +321,37 @@ private class FakePrefs(private val values: Map<String, Any>) : SharedPreference
     override fun unregisterOnSharedPreferenceChangeListener(
         listener: SharedPreferences.OnSharedPreferenceChangeListener,
     ) = Unit
+
+    private inner class Editor : SharedPreferences.Editor {
+        private val pending = mutableMapOf<String, Boolean>()
+
+        override fun putBoolean(key: String, value: Boolean): SharedPreferences.Editor {
+            pending[key] = value
+            return this
+        }
+
+        override fun commit(): Boolean {
+            values.putAll(pending)
+            return true
+        }
+
+        override fun apply() {
+            commit()
+        }
+
+        override fun putString(key: String, value: String?) = throw UnsupportedOperationException()
+
+        override fun putStringSet(key: String, value: Set<String>?) =
+            throw UnsupportedOperationException()
+
+        override fun putInt(key: String, value: Int) = throw UnsupportedOperationException()
+
+        override fun putLong(key: String, value: Long) = throw UnsupportedOperationException()
+
+        override fun putFloat(key: String, value: Float) = throw UnsupportedOperationException()
+
+        override fun remove(key: String) = throw UnsupportedOperationException()
+
+        override fun clear() = throw UnsupportedOperationException()
+    }
 }

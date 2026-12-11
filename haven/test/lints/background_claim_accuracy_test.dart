@@ -35,6 +35,15 @@
 //   sharing starts again only once the user has moved: since D4 that promise
 //   is false in the reassuring direction.
 //
+//   THE SWIPE EXCEPTION (owner decision 2026-12-11): after a user swipes Haven
+//   away, iOS normally blocks background launches except a region exit, which
+//   needs movement (a background processing task may still run, undocumented).
+//   So one sentence may name a swipe-away without the whole condition, and it
+//   must then say both that sharing can STILL start again by itself and that
+//   iOS usually waits until the user has moved. That sentence is the only one
+//   that may state the wait; and no iOS sentence may say a swipe-away stops
+//   sharing, the dangerous direction.
+//
 // Stated that way it cannot be dodged by changing the verb ("keeps updated" →
 // "stays in sync" → "continues"), which a literal-substring guard would miss.
 //
@@ -139,6 +148,45 @@ final Map<String, RegExp> _resumeCondition = {
   'says iOS decides': RegExp(r'\b(not guaranteed|ios decides|ios allows)\b'),
 };
 
+/// A swipe-away: the one closed state after which iOS normally relaunches
+/// Haven only for movement (THE SWIPE EXCEPTION).
+final RegExp _swipedAway = _anyOf([
+  'swip(e|ed|es|ing) (it |haven |the app )?away',
+  'swipe.kill',
+  'force.?quit',
+]);
+
+/// The swipe sentence's two halves: sharing can still start again by itself,
+/// and iOS usually waits for movement.
+final RegExp _stillResumes = RegExp(r'\bstill start again by itself\b');
+final RegExp _usualMovementWait = RegExp(
+  r'\b(usually|normally) waits? until you (have )?(moved?|move)\b',
+);
+
+/// Any statement that sharing waits for movement, the swipe sentence's
+/// hedged one included.
+final RegExp _movementWait = RegExp(
+  r'\bwaits? until you (have )?(moved?|move)\b',
+);
+
+/// A swipe-away stated as stopping sharing: the opposite of what Haven does.
+final RegExp _swipeStops = _anyOf([
+  'stops',
+  'stopped',
+  'stop sharing',
+  'ends sharing',
+  'turns? (background )?sharing off',
+  'will not start (it |sharing )?again',
+  'won.t start (it |sharing )?again',
+  'does(n.t| not) start (it |sharing )?again',
+]);
+
+/// Whether [sentence] is the swipe-away disclosure in full.
+bool _isSwipeDisclosure(String sentence) =>
+    _swipedAway.hasMatch(sentence) &&
+    _stillResumes.hasMatch(sentence) &&
+    _usualMovementWait.hasMatch(sentence);
+
 /// The pre-D4 promise that sharing starts again only once the user has moved:
 /// false since a background app refresh resumes it without movement.
 final RegExp _movementOnly = RegExp(
@@ -196,6 +244,10 @@ final Map<String, RegExp> _resumeClaim = {
   'names the background refresh that wakes Haven': RegExp(
     r'\brefresh(es)? apps in the background\b',
   ),
+  'says a swipe-away can still resume, usually after movement': RegExp(
+    r'\bswipe[^.]*\bstill start again by itself\b[^.]*\b(usually|normally) '
+    r'waits? until you (have )?moved\b',
+  ),
   'names the first unlock after a restart': RegExp(r'\bunlocked?\b'),
   'says While Using waits for an open': RegExp(
     r'\bwhile using\b[^.]*\b(until you open|when you open)\b',
@@ -237,7 +289,8 @@ List<BackgroundClaimViolation> findUnqualifiedClosedAppClaims(
   for (final sentence in _sentences(text)) {
     final qualified =
         _statesTheStop.hasMatch(sentence) ||
-        _resumeCondition.values.every((r) => r.hasMatch(sentence));
+        _resumeCondition.values.every((r) => r.hasMatch(sentence)) ||
+        _isSwipeDisclosure(sentence);
     if (_notRunning.hasMatch(sentence) && !qualified) {
       violations.add(
         BackgroundClaimViolation(source: source, sentence: sentence),
@@ -266,13 +319,30 @@ List<BackgroundClaimViolation> findResumeClaimsWithoutWhileUsingLimit(
 }
 
 /// Returns every sentence in [text] that says sharing starts again only once
-/// the user has moved — the claim owner decision D4 made false on 2026-11-28.
+/// the user has moved — the claim owner decision D4 made false on 2026-11-28
+/// — or that it waits for movement anywhere but the swipe sentence.
 List<BackgroundClaimViolation> findMovementOnlyClaims(
   String text, {
   required String source,
 }) => [
   for (final sentence in _sentences(text))
-    if (_movementOnly.hasMatch(sentence))
+    if (_movementOnly.hasMatch(sentence) ||
+        (_movementWait.hasMatch(sentence) && !_isSwipeDisclosure(sentence)))
+      BackgroundClaimViolation(source: source, sentence: sentence),
+];
+
+/// Returns every sentence in [text] that says a swipe-away stops sharing.
+/// Under While Using it does, so a sentence naming that authorization is not
+/// judged here.
+List<BackgroundClaimViolation> findSwipeStopsClaims(
+  String text, {
+  required String source,
+}) => [
+  for (final sentence in _sentences(text))
+    if (_swipedAway.hasMatch(sentence) &&
+        _swipeStops.hasMatch(sentence) &&
+        !_stillResumes.hasMatch(sentence) &&
+        !sentence.contains('while using'))
       BackgroundClaimViolation(source: source, sentence: sentence),
 ];
 
@@ -295,6 +365,7 @@ List<BackgroundClaimViolation> findAllViolations(
   ...findUnqualifiedClosedAppClaims(text, source: source),
   ...findResumeClaimsWithoutWhileUsingLimit(text, source: source),
   ...findMovementOnlyClaims(text, source: source),
+  ...findSwipeStopsClaims(text, source: source),
   ...findReceiveOnlyWording(text, source: source),
 ];
 
@@ -371,6 +442,20 @@ const _oldIosConsentSentence =
     'Haven is in the background and you are not using it. If iOS closes Haven, '
     'sharing stops until you open it again — Haven may still wake up to fetch '
     'your circles’ locations, but never to send yours.';
+
+/// The iPhone copy of 2026-11-28 to 2026-12-11: true about a normal
+/// background termination, but it said a swipe-away ("even by you") resumes
+/// without movement too, and named no usual wait after one.
+const _preSwipeConsentSentence =
+    'This app uses location data to enable sharing with your circles even when '
+    'Haven is in the background and you are not using it. If location is set '
+    "to 'Always', sharing can start again by itself after Haven is closed, "
+    'even by you, and even if you have not moved; iOS decides when, so it is '
+    'not guaranteed. iOS can wake Haven after you have moved a few hundred '
+    'metres, and also when it refreshes apps in the background. After a '
+    'restart, this happens only once you have also unlocked your phone. With '
+    "'While Using the App', sharing stops when Haven is closed and stays "
+    'stopped until you open it again.';
 
 /// The Always usage description as it shipped before 2026-11-26.
 const _oldAlwaysDescription =
@@ -537,6 +622,79 @@ void main() {
       }
     });
 
+    test('the swipe sentence is permitted only whole: both halves, about a '
+        'swipe', () {
+      const swipe =
+          'If you swipe Haven away, sharing can still start again by itself, '
+          'but iOS usually waits until you have moved a few hundred metres.';
+      // Alone it lacks the While-Using limit, which its surface states in
+      // another sentence; every per-sentence rule passes it.
+      expect(findUnqualifiedClosedAppClaims(swipe, source: 'x'), isEmpty);
+      expect(findMovementOnlyClaims(swipe, source: 'x'), isEmpty);
+      expect(findSwipeStopsClaims(swipe, source: 'x'), isEmpty);
+      // The wait dropped: names a swipe without the whole condition.
+      const waitDropped =
+          'If you swipe Haven away, sharing can still start again by itself.';
+      // The resume dropped: a swipe that only waits, read as a stop.
+      const resumeDropped =
+          'If you swipe Haven away, iOS usually waits until you have moved a '
+          'few hundred metres.';
+      for (final broken in [waitDropped, resumeDropped]) {
+        expect(
+          findUnqualifiedClosedAppClaims(broken, source: 'x'),
+          hasLength(1),
+          reason: broken,
+        );
+      }
+    });
+
+    test('the usual wait is caught outside the swipe sentence', () {
+      const butWaits =
+          "With 'Always', sharing can start again by itself after Haven is "
+          'closed, but iOS usually waits until you have moved.';
+      const waits =
+          'Sharing starts again by itself, but iOS waits until you move.';
+      for (final general in [butWaits, waits]) {
+        expect(
+          findMovementOnlyClaims(general, source: 'x'),
+          hasLength(1),
+          reason: general,
+        );
+      }
+    });
+
+    test('a swipe-away that stops sharing is caught, the While-Using truth '
+        'is not', () {
+      for (final stops in [
+        'If you swipe Haven away, sharing stops.',
+        'Swiping Haven away stops sharing until you open it again.',
+        'If you force-quit Haven, sharing will not start again by itself.',
+        'Swiping Haven away turns sharing off.',
+      ]) {
+        expect(
+          findSwipeStopsClaims(stops, source: 'x'),
+          hasLength(1),
+          reason: stops,
+        );
+      }
+      expect(
+        findSwipeStopsClaims(
+          "With 'While Using the App', swiping Haven away stops sharing until "
+          'you open it again.',
+          source: 'x',
+        ),
+        isEmpty,
+      );
+      expect(
+        findSwipeStopsClaims(
+          'Swiping Haven away does not turn this setting off; only the switch '
+          'below does.',
+          source: 'x',
+        ),
+        isEmpty,
+      );
+    });
+
     test('permits naming the closed state when the stop is stated', () {
       const honest =
           'If iOS closes Haven, sharing stops until you open it again.';
@@ -677,6 +835,9 @@ void main() {
       for (final wake in [
         'names the movement that wakes Haven',
         'names the background refresh that wakes Haven',
+        // Narrowed 2026-12-11 with the two ARB keys: the prompt also tells the
+        // user that after a swipe-away iOS usually waits for movement.
+        'says a swipe-away can still resume, usually after movement',
       ]) {
         expect(
           _resumeClaim[wake]!.hasMatch(always),
@@ -891,6 +1052,10 @@ void main() {
           en.locationSettingsIosLimitedNote,
           source: 'locationSettingsIosLimitedNote',
         ),
+        ...findSwipeStopsClaims(
+          en.locationSettingsIosLimitedNote,
+          source: 'locationSettingsIosLimitedNote',
+        ),
       ];
       expect(offenders, isEmpty, reason: offenders.join('\n'));
     });
@@ -965,6 +1130,18 @@ void main() {
       );
       expect(profile['says no movement is needed'], isFalse);
       expect(profile['names the background refresh that wakes Haven'], isFalse);
+    });
+
+    test('the consent sentence before the swipe narrowing fails the resume '
+        'claim', () {
+      final profile = resumeClaimProfile(_preSwipeConsentSentence);
+      expect(
+        profile['says a swipe-away can still resume, usually after movement'],
+        isFalse,
+      );
+      expect(profile.entries.where((e) => !e.value).map((e) => e.key), [
+        'says a swipe-away can still resume, usually after movement',
+      ], reason: 'it differed from the current claim in that one point only');
     });
 
     test('the old receive-only consent sentence fails the resume claim', () {

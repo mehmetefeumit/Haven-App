@@ -3557,8 +3557,10 @@ can catch up on missed circle updates without a foreground session. The wake
 triggers differ per platform: **Android** — a WorkManager periodic task, which
 the OS runs at most every ~15 minutes (subject to Doze/battery); **iOS** —
 Significant-Location-Change or region-exit relaunch (200 m, or 500 m without the
-current background consent; movement-triggered) plus a
-`BGAppRefreshTask` floor (OS-discretionary timing). No push/FCM/APNs is used —
+current background consent; movement-triggered), a visit relaunch (arrival at or
+departure from a place; monitored only under the current background consent),
+plus a `BGAppRefreshTask` floor and a `BGProcessingTask` that iOS runs only
+while the device is idle (both OS-discretionary timing). No push/FCM/APNs is used —
 that is an intentional privacy choice (a push gateway learning every peer's
 wake timing is strictly more metadata than a relay; the M7 architecture rejects
 it, enforced by a CI guard).
@@ -3612,8 +3614,11 @@ Each wake **receives first, makes no commit, and is consent-gated**:
 process iOS launches into the background that then receives a location event
 (owner decision 2026-11-28, D4: any location event) — a significant change,
 including the fix iOS delivers at once whenever significant-change monitoring
-(re)starts, so a background-refresh (BGTask) launch with sharing on becomes one
-too, or leaving the relaunch region centred on the last
+(re)starts, so a background-refresh or background-processing (BGTask) launch
+with sharing on becomes one too, a visit (monitored only while
+`resumeConsented()` holds, for the reason the region below shrinks only for
+those users, and its coordinate and times never read), or leaving the
+relaunch region centred on the last
 fix (`relaunchRegionRadiusMeters`, 200 m, smaller than the earlier 500 m so a
 terminated Haven needs less movement to come back — but only for a user
 `resumeConsented()` holds for; everyone else keeps 500 m,
@@ -3661,22 +3666,30 @@ most `kOneShotLocationTimeout` for that session's next fix
 (`_awaitNextBackgroundFix`), and otherwise refuses; the plugin one-shot stays
 unreachable from the background. A location seal is an application message,
 not a commit: the burst runs the same receive-before-seal, holds and pause
-teardown as any other, and Rule 13 is untouched. Both wake kinds share one Dart
-catch-up floor per process — five minutes on the monotonic clock
+teardown as any other, and Rule 13 is untouched. The three location wakes
+(significant change, region exit, visit) share one Dart catch-up floor per
+process — five minutes on the monotonic clock
 (`catchupDue`), stamped only by a catch-up Dart answered, so a wake that found
 Dart not ready and fell back to a BGTask is not counted — while the region
 always re-centres. Only the launch's first pause starts a session: a later
-significant-change or region wake of a relaunched process that iOS has
+significant-change, region or visit wake of a relaunched process that iOS has
 suspended again opens no launch window, its handler runs the receive-only
 sweep, and nothing here claims whether that wake publishes (M7 §6 item 2j). What a relay of the user's circles can now
 see is this device's kind-445 after Haven was closed, at a time set by the
-user's movement and by iOS — a background refresh included, with no movement —
+user's movement and by iOS — a background refresh or an idle-time processing
+task included, with no movement —
 rather than by the app being open — the owner's
 decision, disclosed in the consent dialog and the settings intro. Whether iOS
 relaunches an app the user force-quit, how long a session started from the
 background keeps the process executable, and what a relaunch costs in battery
-are device-only and DEFERRED (`docs/M7_BACKGROUND_SHARING.md` §6 items 2–2r;
-the cost is ESTIMATED in `docs/POWER_EFFICIENCY_PLAN.md` §6.5a).
+are device-only and DEFERRED (`docs/M7_BACKGROUND_SHARING.md` §6 items 2–2u;
+the cost is ESTIMATED in `docs/POWER_EFFICIENCY_PLAN.md` §6.5a). On the
+force-quit question, Apple documents nothing: Apple staff say a swipe-away
+sets a flag that blocks background launches until the user opens the app
+(developer forums thread 685525), that region monitoring relaunches the app
+anyway, throttled to one launch per 3–5 minutes (thread 818908), and that a
+`BGProcessingTask` can still run while a `BGAppRefreshTask` never does (thread
+793189) — implementation details Apple says have changed and may change again.
 
 **Android: resume after a reboot or an app update (owner-directed 2026-11-26,
 OD-R2/OD-R3).** Haven's own `BootResumeReceiver` (not exported;
@@ -3715,8 +3728,21 @@ disabled. A `START_STICKY` restart after a kill is proven on a device only with
 "Allow all the time" and the battery-optimisation exemption (the
 `e2e-android-resume.yml` lane's leg K); without the exemption Android 12+ may
 refuse it, and on 14+ without the background grant the plugin's start fails
-before any Dart runs, posting no notice. After a force-stop nothing of Haven's
-runs until the user opens it.
+before any Dart runs, posting no notice. `ResumeWatchdog`, WorkManager periodic
+work at its 15-minute minimum with no constraint, armed at every start of the
+sharing task, runs the same `decideResume` on the device for a service stopped
+with no callback (Task Manager's Stop, `REASON_USER_REQUESTED`): it reads
+what the receiver reads plus one boolean in Haven's own `haven_resume_state`
+preferences — whether this stop's notice was already posted, set only once one
+was, cleared at every task start — sends nothing and logs nothing (14l, 14p).
+From the background Android 12+ lets it start the service only with the
+battery-optimisation exemption; without it the run posts the notice, once per
+stop. It cancels itself once sharing is off or the status reads `API_STOP`, and
+the opt-out's and identity deletion's `Workmanager().cancelAll()` cancel it
+(leg W restarts the service after `cmd activity stop-app` with the exemption,
+leg W2 posts the notice once across two refused runs without it). After a
+force-stop nothing of Haven's runs until the user opens it: a force stop removes
+the watchdog's job with every other.
 
 Per-wake relay connections here are short-lived (one sweep, then shutdown) —
 this is the **no-foreground-service** background path (OS wakes that receive

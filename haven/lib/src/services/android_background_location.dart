@@ -7,6 +7,10 @@
 /// The channel requests that permission alone — the documented shape — and
 /// reports the OS's own localized label for the option, which the disclosure
 /// quotes verbatim.
+///
+/// The same channel reports the system's restrictions on Haven's background
+/// work and how its process last ended ([readAndroidSystemRestrictions]),
+/// for the Diagnostic report and the location settings advisory.
 library;
 
 import 'package:flutter/foundation.dart';
@@ -175,4 +179,188 @@ final androidBackgroundLocationProvider = Provider<AndroidBackgroundLocation>(
 final backgroundLocationStatusProvider =
     FutureProvider<BackgroundLocationStatus>(
       (ref) => ref.watch(androidBackgroundLocationProvider).status(),
+    );
+
+/// A yes/no the platform reports only on some Android versions.
+enum AndroidSystemFlag {
+  /// It holds.
+  yes,
+
+  /// It does not hold.
+  no,
+
+  /// This Android version does not report it.
+  notApplicable,
+
+  /// The channel did not answer, or answered outside the contract.
+  unknown,
+}
+
+/// Why Android last ended Haven's process (`ApplicationExitInfo`, API 30+),
+/// as the closed token set the Kotlin side maps it to.
+enum AndroidExitReason {
+  /// Killed to reclaim memory.
+  lowMemory,
+
+  /// Stopped by the user from the Task Manager (Android 13+).
+  userStopped,
+
+  /// Stopped at the user's request, such as Force stop in system settings.
+  userRequested,
+
+  /// A crash, Java or native.
+  crash,
+
+  /// The app stopped responding.
+  anr,
+
+  /// Killed by a signal.
+  signaled,
+
+  /// Killed for using too many resources.
+  excessiveResourceUsage,
+
+  /// Killed because a permission changed.
+  permissionChange,
+
+  /// Killed because the package was updated or its state changed.
+  packageUpdated,
+
+  /// Killed while frozen.
+  freezer,
+
+  /// The process exited by itself.
+  exitSelf,
+
+  /// Any other reason Android reports.
+  other,
+
+  /// Android has recorded no exit, or this version does not report one.
+  none,
+
+  /// The channel did not answer, or answered outside the contract.
+  unknown,
+}
+
+/// What Android reports about restrictions on Haven's background work and
+/// how its process last ended.
+@immutable
+class AndroidSystemRestrictions {
+  /// Creates a reading.
+  const AndroidSystemRestrictions({
+    required this.backgroundRestricted,
+    required this.lastExitReason,
+    required this.lastExitAge,
+    required this.forceStopped,
+  });
+
+  /// What an unreadable channel reports.
+  static const AndroidSystemRestrictions unknown = AndroidSystemRestrictions(
+    backgroundRestricted: AndroidSystemFlag.unknown,
+    lastExitReason: AndroidExitReason.unknown,
+    lastExitAge: null,
+    forceStopped: AndroidSystemFlag.unknown,
+  );
+
+  /// Off Android: nothing applies.
+  static const AndroidSystemRestrictions notApplicable =
+      AndroidSystemRestrictions(
+        backgroundRestricted: AndroidSystemFlag.notApplicable,
+        lastExitReason: AndroidExitReason.none,
+        lastExitAge: null,
+        forceStopped: AndroidSystemFlag.notApplicable,
+      );
+
+  /// Whether the user or the system restricts Haven's background work
+  /// (`ActivityManager.isBackgroundRestricted`, API 28+).
+  final AndroidSystemFlag backgroundRestricted;
+
+  /// Why Haven's process last ended.
+  final AndroidExitReason lastExitReason;
+
+  /// How long ago it ended; `null` when no exit, or no valid age, was read.
+  final Duration? lastExitAge;
+
+  /// Whether Haven was force-stopped before its last start (API 35+).
+  final AndroidSystemFlag forceStopped;
+}
+
+/// Reads [AndroidSystemRestrictions]. Never throws: a failure reads as
+/// unknown.
+typedef AndroidSystemRestrictionsReadFn =
+    Future<AndroidSystemRestrictions> Function();
+
+/// Reads [AndroidSystemRestrictions] from the `haven.app/background_location`
+/// channel (Android). Each field falls to unknown on its own when its value
+/// is outside the contract. [channel] is a test seam.
+Future<AndroidSystemRestrictions> readAndroidSystemRestrictions({
+  MethodChannel channel = const MethodChannel(
+    MethodChannelAndroidBackgroundLocation.channelName,
+  ),
+}) async {
+  final Object? raw;
+  try {
+    raw = await channel.invokeMethod<Object?>('systemRestrictions');
+  } on PlatformException catch (e) {
+    debugPrint('[BackgroundLocation] systemRestrictions failed: ${e.code}');
+    return AndroidSystemRestrictions.unknown;
+  } on MissingPluginException {
+    debugPrint('[BackgroundLocation] systemRestrictions: no native handler');
+    return AndroidSystemRestrictions.unknown;
+  }
+  if (raw is! Map) return AndroidSystemRestrictions.unknown;
+  final reason = _exitReason(raw['lastExitReason']);
+  final age = raw['lastExitAgeSecs'];
+  return AndroidSystemRestrictions(
+    backgroundRestricted: _flag(raw['backgroundRestricted']),
+    lastExitReason: reason,
+    lastExitAge:
+        age is int &&
+            age >= 0 &&
+            reason != AndroidExitReason.none &&
+            reason != AndroidExitReason.unknown
+        ? Duration(seconds: age)
+        : null,
+    forceStopped: _flag(raw['forceStopped']),
+  );
+}
+
+AndroidSystemFlag _flag(Object? value) => switch (value) {
+  true => AndroidSystemFlag.yes,
+  false => AndroidSystemFlag.no,
+  null => AndroidSystemFlag.notApplicable,
+  _ => AndroidSystemFlag.unknown,
+};
+
+AndroidExitReason _exitReason(Object? token) => switch (token) {
+  null => AndroidExitReason.none,
+  'low-memory' => AndroidExitReason.lowMemory,
+  'user-stopped' => AndroidExitReason.userStopped,
+  'user-requested' => AndroidExitReason.userRequested,
+  'crash' => AndroidExitReason.crash,
+  'anr' => AndroidExitReason.anr,
+  'signaled' => AndroidExitReason.signaled,
+  'excessive-resource-usage' => AndroidExitReason.excessiveResourceUsage,
+  'permission-change' => AndroidExitReason.permissionChange,
+  'package-updated' => AndroidExitReason.packageUpdated,
+  'freezer' => AndroidExitReason.freezer,
+  'exit-self' => AndroidExitReason.exitSelf,
+  'other' => AndroidExitReason.other,
+  _ => AndroidExitReason.unknown,
+};
+
+/// The platform's system-restrictions read; off Android, nothing applies.
+final androidSystemRestrictionsReadProvider =
+    Provider<AndroidSystemRestrictionsReadFn>(
+      (ref) => ref.watch(platformIsAndroidProvider)
+          ? readAndroidSystemRestrictions
+          : () async => AndroidSystemRestrictions.notApplicable,
+    );
+
+/// The current system-restrictions reading. Invalidated on every return to
+/// the foreground by the screens that show it: a restriction changed in
+/// system settings does not restart the process.
+final androidSystemRestrictionsProvider =
+    FutureProvider<AndroidSystemRestrictions>(
+      (ref) => ref.watch(androidSystemRestrictionsReadProvider)(),
     );

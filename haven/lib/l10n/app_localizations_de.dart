@@ -585,6 +585,18 @@ class AppLocalizationsDe extends AppLocalizations {
       'Die Akkuoptimierung ist für Haven weiterhin aktiviert. Manche Telefone stoppen damit ohne Vorwarnung das Teilen im Hintergrund. Schließe Haven davon aus, damit das Teilen zuverlässig bleibt.';
 
   @override
+  String get locationSettingsAndroidBackgroundRestrictedNote =>
+      'Android schränkt die Akkunutzung von Haven im Hintergrund ein, daher kann das Teilen stoppen und startet dann möglicherweise nicht von selbst wieder. Du kannst das in den App-Einstellungen von Haven unter „Akku“ ändern.';
+
+  @override
+  String get locationSettingsIosBackgroundRefreshNote =>
+      'Die Hintergrundaktualisierung ist für Haven deaktiviert, daher startet iOS Haven nach dem Schließen möglicherweise nicht wieder im Hintergrund.';
+
+  @override
+  String get locationSettingsIosLowPowerNote =>
+      'Der Stromsparmodus ist aktiviert. Er pausiert die Hintergrundaktualisierung, daher startet iOS Haven möglicherweise nicht wieder im Hintergrund, bis der Stromsparmodus ausgeschaltet ist.';
+
+  @override
   String get locationSettingsErrorSnack => 'Etwas ist schiefgelaufen';
 
   @override
@@ -597,7 +609,7 @@ class AppLocalizationsDe extends AppLocalizations {
 
   @override
   String get locationSettingsIntroIos =>
-      'Ist der Standortzugriff auf „Immer“ gesetzt, kann das Teilen von selbst wieder starten, nachdem Haven geschlossen wurde, auch wenn du dich nicht bewegt hast; iOS entscheidet, wann das geschieht, daher ist es nicht garantiert. iOS kann Haven aufwecken, nachdem du dich ein paar hundert Meter bewegt hast, und auch dann, wenn iOS Apps im Hintergrund aktualisiert. Nach einem Neustart deines Telefons geschieht das erst, wenn du es auch entsperrt hast. Mit „Beim Verwenden der App“ stoppt das Teilen, wenn Haven geschlossen wird, und startet wieder, wenn du die App öffnest.';
+      'Ist der Standortzugriff auf „Immer“ gesetzt, kann das Teilen von selbst wieder starten, nachdem Haven geschlossen wurde, auch wenn du dich nicht bewegt hast; iOS entscheidet, wann das geschieht, daher ist es nicht garantiert. iOS kann Haven aufwecken, nachdem du dich ein paar hundert Meter bewegt hast, und auch dann, wenn iOS Apps im Hintergrund aktualisiert. Wenn du Haven wegwischst, kann das Teilen trotzdem von selbst wieder starten, aber iOS wartet meist, bis du dich ein paar hundert Meter bewegt hast. Nach einem Neustart deines Telefons geschieht das erst, wenn du es auch entsperrt hast. Mit „Beim Verwenden der App“ stoppt das Teilen, wenn Haven geschlossen wird, und startet wieder, wenn du die App öffnest.';
 
   @override
   String get locationSettingsToggleTitle => 'Im Hintergrund teilen';
@@ -677,7 +689,7 @@ class AppLocalizationsDe extends AppLocalizations {
 
   @override
   String get locationDisclosureBackgroundIos =>
-      'Diese App nutzt Standortdaten, um das Teilen mit deinen Kreisen zu ermöglichen, auch wenn Haven im Hintergrund läuft und du die App gerade nicht benutzt. Ist der Standortzugriff auf „Immer“ gesetzt und wird Haven geschlossen, auch von dir, kann das Teilen von selbst wieder starten, auch wenn du dich nicht bewegt hast; iOS entscheidet, wann das geschieht, daher ist es nicht garantiert. iOS kann Haven aufwecken, nachdem du dich ein paar hundert Meter bewegt hast, und auch dann, wenn iOS Apps im Hintergrund aktualisiert. Nach einem Neustart geschieht das erst, wenn du dein Telefon auch entsperrt hast. Mit „Beim Verwenden der App“ stoppt das Teilen, wenn Haven geschlossen wird, und bleibt gestoppt, bis du die App wieder öffnest.';
+      'Diese App nutzt Standortdaten, um das Teilen mit deinen Kreisen zu ermöglichen, auch wenn Haven im Hintergrund läuft und du die App gerade nicht benutzt. Ist der Standortzugriff auf „Immer“ gesetzt, kann das Teilen von selbst wieder starten, nachdem Haven geschlossen wurde, auch wenn du dich nicht bewegt hast; iOS entscheidet, wann das geschieht, daher ist es nicht garantiert. iOS kann Haven aufwecken, nachdem du dich ein paar hundert Meter bewegt hast, und auch dann, wenn iOS Apps im Hintergrund aktualisiert. Wenn du Haven wegwischst, kann das Teilen trotzdem von selbst wieder starten, aber iOS wartet meist, bis du dich ein paar hundert Meter bewegt hast. Nach einem Neustart geschieht das erst, wenn du dein Telefon auch entsperrt hast. Mit „Beim Verwenden der App“ stoppt das Teilen, wenn Haven geschlossen wird, und bleibt gestoppt, bis du die App wieder öffnest.';
 
   @override
   String get locationDisclosureManage =>

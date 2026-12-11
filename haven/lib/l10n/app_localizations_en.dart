@@ -575,6 +575,18 @@ class AppLocalizationsEn extends AppLocalizations {
       'Battery optimization is still on for Haven. Some phones use it to stop background sharing without warning. Exclude Haven to keep sharing reliable.';
 
   @override
+  String get locationSettingsAndroidBackgroundRestrictedNote =>
+      'Android is restricting Haven\'s battery use in the background, so sharing may stop and may not start again by itself. You can change this in Haven\'s app settings, under battery.';
+
+  @override
+  String get locationSettingsIosBackgroundRefreshNote =>
+      'Background App Refresh is off for Haven, so iOS may not start Haven again in the background after it has been closed.';
+
+  @override
+  String get locationSettingsIosLowPowerNote =>
+      'Low Power Mode is on. It pauses Background App Refresh, so iOS may not start Haven again in the background until Low Power Mode is off.';
+
+  @override
   String get locationSettingsErrorSnack => 'Something went wrong';
 
   @override
@@ -587,7 +599,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get locationSettingsIntroIos =>
-      'With location set to \'Always\', sharing can start again by itself after Haven is closed, even if you have not moved; iOS decides when, so it is not guaranteed. iOS can wake Haven after you have moved a few hundred metres, and also when it refreshes apps in the background. After your phone restarts, this happens only once you have also unlocked it. With \'While Using the App\', sharing stops when Haven is closed and starts again when you open it.';
+      'With location set to \'Always\', sharing can start again by itself after Haven is closed, even if you have not moved; iOS decides when, so it is not guaranteed. iOS can wake Haven after you have moved a few hundred metres, and also when it refreshes apps in the background. If you swipe Haven away, sharing can still start again by itself, but iOS usually waits until you have moved a few hundred metres. After your phone restarts, this happens only once you have also unlocked it. With \'While Using the App\', sharing stops when Haven is closed and starts again when you open it.';
 
   @override
   String get locationSettingsToggleTitle => 'Share in background';
@@ -666,7 +678,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get locationDisclosureBackgroundIos =>
-      'This app uses location data to enable sharing with your circles even when Haven is in the background and you are not using it. If location is set to \'Always\', sharing can start again by itself after Haven is closed, even by you, and even if you have not moved; iOS decides when, so it is not guaranteed. iOS can wake Haven after you have moved a few hundred metres, and also when it refreshes apps in the background. After a restart, this happens only once you have also unlocked your phone. With \'While Using the App\', sharing stops when Haven is closed and stays stopped until you open it again.';
+      'This app uses location data to enable sharing with your circles even when Haven is in the background and you are not using it. If location is set to \'Always\', sharing can start again by itself after Haven is closed, even if you have not moved; iOS decides when, so it is not guaranteed. iOS can wake Haven after you have moved a few hundred metres, and also when it refreshes apps in the background. If you swipe Haven away, sharing can still start again by itself, but iOS usually waits until you have moved a few hundred metres. After a restart, this happens only once you have also unlocked your phone. With \'While Using the App\', sharing stops when Haven is closed and stays stopped until you open it again.';
 
   @override
   String get locationDisclosureManage =>

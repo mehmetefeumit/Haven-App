@@ -580,6 +580,18 @@ class AppLocalizationsTr extends AppLocalizations {
       'Haven için pil optimizasyonu hâlâ açık. Bazı telefonlar, arka planda paylaşımı uyarmadan durdurmak için bu ayarı kullanır. Paylaşımın güvenilir kalması için Haven\'ı hariç tutun.';
 
   @override
+  String get locationSettingsAndroidBackgroundRestrictedNote =>
+      'Android, Haven\'ın arka planda pil kullanımını kısıtlıyor; bu yüzden paylaşım durabilir ve kendiliğinden yeniden başlamayabilir. Bunu Haven\'ın uygulama ayarlarındaki pil bölümünden değiştirebilirsiniz.';
+
+  @override
+  String get locationSettingsIosBackgroundRefreshNote =>
+      'Haven için Arka Planda Uygulama Yenileme kapalı; bu yüzden Haven kapatıldıktan sonra iOS onu arka planda yeniden başlatmayabilir.';
+
+  @override
+  String get locationSettingsIosLowPowerNote =>
+      'Düşük Güç Modu açık. Bu mod Arka Planda Uygulama Yenileme\'yi duraklatır; bu yüzden Düşük Güç Modu kapatılana kadar iOS, Haven\'ı arka planda yeniden başlatmayabilir.';
+
+  @override
   String get locationSettingsErrorSnack => 'Bir sorun oluştu';
 
   @override
@@ -592,7 +604,7 @@ class AppLocalizationsTr extends AppLocalizations {
 
   @override
   String get locationSettingsIntroIos =>
-      'Konum \"Her Zaman\" olarak ayarlıysa paylaşım, Haven kapatıldıktan sonra hiç hareket etmemiş olsanız bile kendiliğinden yeniden başlayabilir; bunun ne zaman olacağına iOS karar verir, bu yüzden garanti değildir. iOS, siz birkaç yüz metre hareket ettikten sonra ve ayrıca uygulamaları arka planda yenilediğinde Haven\'ı uyandırabilir. Telefonunuz yeniden başladıktan sonra bu, ancak telefonunuzun kilidini de açtığınızda gerçekleşir. \"Uygulamayı Kullanırken\" seçiliyse paylaşım, Haven kapatıldığında durur ve uygulamayı açtığınızda yeniden başlar.';
+      'Konum \"Her Zaman\" olarak ayarlıysa paylaşım, Haven kapatıldıktan sonra hiç hareket etmemiş olsanız bile kendiliğinden yeniden başlayabilir; bunun ne zaman olacağına iOS karar verir, bu yüzden garanti değildir. iOS, siz birkaç yüz metre hareket ettikten sonra ve ayrıca uygulamaları arka planda yenilediğinde Haven\'ı uyandırabilir. Haven\'ı kaydırarak kapatırsanız paylaşım yine de kendiliğinden yeniden başlayabilir, ancak iOS genellikle siz birkaç yüz metre hareket edene kadar bekler. Telefonunuz yeniden başladıktan sonra bu, ancak telefonunuzun kilidini de açtığınızda gerçekleşir. \"Uygulamayı Kullanırken\" seçiliyse paylaşım, Haven kapatıldığında durur ve uygulamayı açtığınızda yeniden başlar.';
 
   @override
   String get locationSettingsToggleTitle => 'Arka planda paylaş';
@@ -672,7 +684,7 @@ class AppLocalizationsTr extends AppLocalizations {
 
   @override
   String get locationDisclosureBackgroundIos =>
-      'Bu uygulama, Haven arka plandayken ve siz onu kullanmıyorken bile çevrelerinizle paylaşımı sağlamak için konum verilerini kullanır. Konum \"Her Zaman\" olarak ayarlıysa paylaşım, Haven kapatıldıktan sonra, onu siz kapatmış ve hiç hareket etmemiş olsanız bile kendiliğinden yeniden başlayabilir; bunun ne zaman olacağına iOS karar verir, bu yüzden garanti değildir. iOS, siz birkaç yüz metre hareket ettikten sonra ve ayrıca uygulamaları arka planda yenilediğinde Haven\'ı uyandırabilir. Telefonunuz yeniden başladıktan sonra bu, ancak telefonunuzun kilidini de açtığınızda gerçekleşir. \"Uygulamayı Kullanırken\" seçiliyse paylaşım, Haven kapatıldığında durur ve siz uygulamayı yeniden açana kadar durmuş olarak kalır.';
+      'Bu uygulama, Haven arka plandayken ve siz onu kullanmıyorken bile çevrelerinizle paylaşımı sağlamak için konum verilerini kullanır. Konum \"Her Zaman\" olarak ayarlıysa paylaşım, Haven kapatıldıktan sonra hiç hareket etmemiş olsanız bile kendiliğinden yeniden başlayabilir; bunun ne zaman olacağına iOS karar verir, bu yüzden garanti değildir. iOS, siz birkaç yüz metre hareket ettikten sonra ve ayrıca uygulamaları arka planda yenilediğinde Haven\'ı uyandırabilir. Haven\'ı kaydırarak kapatırsanız paylaşım yine de kendiliğinden yeniden başlayabilir, ancak iOS genellikle siz birkaç yüz metre hareket edene kadar bekler. Telefonunuz yeniden başladıktan sonra bu, ancak telefonunuzun kilidini de açtığınızda gerçekleşir. \"Uygulamayı Kullanırken\" seçiliyse paylaşım, Haven kapatıldığında durur ve siz uygulamayı yeniden açana kadar durmuş olarak kalır.';
 
   @override
   String get locationDisclosureManage =>

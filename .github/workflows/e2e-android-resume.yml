@@ -3,7 +3,8 @@
 # Proves on a device that background sharing comes back with NO UI launch after
 # an app update, a reboot and a process kill — and that, when the resume rule
 # refuses (no "Allow all the time" on Android 11+), Haven posts the one resume
-# notice instead of a silently broken service. The legs (U1 U2 B1 B2 U3 K) and
+# notice instead of a silently broken service — and that the resume watchdog
+# restarts it after Task Manager's Stop. The legs (U1 U2 B1 B2 U3 K W W2) and
 # what each asserts are in tooling/e2e/ci/run-android-resume.sh's header.
 #
 # # Why a SEPARATE workflow
@@ -28,12 +29,12 @@ jobs:
     # The job cap must clear the SUM of the step caps (e2e-android.yml states
     # the rule): Build the runtime log scanner 10 + Fetch 7 and Install 2 this
     # run's Gradle dependencies + Build the resume test APK 30 + Provision the
-    # Android SDK 11 + the emulator step 107 (derived there) + the uncapped
-    # work below = 170.6 -> 171. That 3.6 is
+    # Android SDK 11 + the emulator step 134 (derived there) + the uncapped
+    # work below = 197.6 -> 198. That 3.6 is
     # e2e-background-catchup's measured worst, which runs the same uncapped
     # steps; re-derive it from this lane's own runs once it has them.
     # job-uncapped-minutes: 3.6 (52 runs, worst 34488512808)
-    timeout-minutes: 171
+    timeout-minutes: 198
     env:
       HAVEN_E2E_RELAY: ws://10.0.2.2:7777
       # Receive path, DECLARED — not inherited. `liveSyncEnabled` defaults to
@@ -190,7 +191,9 @@ jobs:
       # BOUNDS, innermost first: the drive's own timeout and every poll's
       # (run-android-resume.sh's constants); the DEADLINE below, which
       # check_e2e_lane_budget.sh holds to the sum of every wait the runner can
-      # reach — 5774 s with its 180 s allowance (`--explain`), so 97m (5820 s);
+      # reach — 7434 s with its 180 s allowance (`--explain`), so 124m (7440 s);
+      # it was 97m until W and W2 (the stops, three force-run windows of
+      # the watchdog's job and W's resumed-service proof: 1660 s);
       # it was 89m until B2 began waiting for its revoke to reach the
       # permission store (adbd's restart as root, the store's write, the
       # post-boot grant read and the refused-before-reboot branch: 325 s), and
@@ -198,7 +201,7 @@ jobs:
       # this step's cap = DEADLINE + 1 (kill grace) + 7 (emulator-boot-timeout)
       # + 2 (the action's own setup and teardown, as the M7 lane measured).
       - name: Run the resume legs on the emulator
-        timeout-minutes: 107
+        timeout-minutes: 134
         uses: reactivecircus/android-emulator-runner@v2
         env:
           RESUME_EMULATOR_OPTIONS: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
@@ -212,7 +215,7 @@ jobs:
           disable-animations: true
           emulator-boot-timeout: 420
           pre-emulator-launch-script: bash tooling/e2e/ci/require-adb.sh
-          script: bash tooling/e2e/ci/run-with-deadline.sh 97m "e2e-android-resume legs" -- bash tooling/e2e/ci/run-android-resume.sh /tmp/integration-apks/android_resume_setup_test.apk
+          script: bash tooling/e2e/ci/run-with-deadline.sh 124m "e2e-android-resume legs" -- bash tooling/e2e/ci/run-android-resume.sh /tmp/integration-apks/android_resume_setup_test.apk
 
       # `if: always()` and `.log`, not `.txt`: the scan step below runs on every
       # outcome short of a cancellation and refuses an absent file, and the

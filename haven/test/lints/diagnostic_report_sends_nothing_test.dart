@@ -1,8 +1,8 @@
 // The diagnostic report's promise "Haven never sends it anywhere", held in
 // the source: the page and its assembler — the only files that exist for the
 // feature — import no I/O, network, share, launcher or file API and no FFI,
-// read only the providers listed here, and call only typed reads on the two
-// services they hold. What the page does on screen is
+// read only the providers listed here, and call only typed reads on the
+// services and readers they hold. What the page does on screen is
 // `diagnostic_report_page_test.dart` (every platform message, on every
 // channel, across open, build and copy).
 //
@@ -47,7 +47,7 @@ class _Facts extends RecursiveAstVisitor<void> {
   /// the Riverpod provider classes left out.
   final Set<String> providers = {};
 
-  /// Locals bound to `ref.read(<service provider>)`, by name.
+  /// Locals bound to `ref.read(<service or reader provider>)`, by name.
   final Map<String, String> services = {};
 
   /// `<local>.<method>` for every method called on such a local.
@@ -93,7 +93,9 @@ class _Facts extends RecursiveAstVisitor<void> {
         init.methodName.name == 'read' &&
         init.argumentList.arguments.length == 1) {
       final arg = init.argumentList.arguments.single.toSource();
-      if (arg.endsWith('ServiceProvider')) services[node.name.lexeme] = arg;
+      if (arg.endsWith('ServiceProvider') || arg.endsWith('ReaderProvider')) {
+        services[node.name.lexeme] = arg;
+      }
     }
     super.visitVariableDeclaration(node);
   }
@@ -182,6 +184,7 @@ void main() {
         'package:haven/src/services/android_background_location.dart',
         'package:haven/src/services/circle_service.dart',
         'package:haven/src/services/clock_skew_detector.dart',
+        'package:haven/src/services/ios_background_session_service.dart',
         'package:haven/src/services/ios_location_auth_service.dart',
         'package:haven/src/services/relay_service.dart show InboxRead',
         'package:haven/src/utils/log_alias.dart show magnitudeBucket',
@@ -195,6 +198,7 @@ void main() {
       'or sync service', () {
     expect(
       _closedDiff(_factsOf(_provider).providers, {
+        'androidSystemRestrictionsReadProvider',
         'backgroundDisclosureCurrentProvider',
         'backgroundLocationStatusProvider',
         'backgroundSharingLoadedProvider',
@@ -205,6 +209,7 @@ void main() {
         'clockSkewProvider',
         'diagnosticReportClockProvider',
         'inboxRelaysProvider',
+        'iosBackgroundLaunchReaderProvider',
         'iosLocationPermissionProvider',
         'isIOSProvider',
         'keyPackageRelaysProvider',
@@ -219,12 +224,14 @@ void main() {
     );
   });
 
-  test('on the two services it holds, the assembler calls only reads', () {
+  test('on the services and reader it holds, the assembler calls only '
+      'reads', () {
     final facts = _factsOf(_provider);
     expect(
       _closedDiff(_bindings(facts), {
         'circleService = ref.read(circleServiceProvider)',
         'health = ref.read(circleHealthServiceProvider)',
+        'reader = ref.read(iosBackgroundLaunchReaderProvider)',
       }),
       isEmpty,
       reason: _changed('held services', _provider),
@@ -234,6 +241,8 @@ void main() {
         'circleService.getVisibleCircles',
         'circleService.circleRecovery',
         'health.read',
+        'reader.devicePolicy',
+        'reader.backgroundStarts',
       }),
       isEmpty,
       reason: _changed('service calls', _provider),

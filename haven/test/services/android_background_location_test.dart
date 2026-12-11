@@ -209,6 +209,150 @@ void main() {
     });
   });
 
+  group('systemRestrictions', () {
+    test('reads every field of the contract', () async {
+      answer(
+        (_) => <String, Object?>{
+          'backgroundRestricted': true,
+          'lastExitReason': 'user-stopped',
+          'lastExitAgeSecs': 3725,
+          'forceStopped': false,
+        },
+      );
+      final read = await readAndroidSystemRestrictions();
+      expect(read.backgroundRestricted, AndroidSystemFlag.yes);
+      expect(read.lastExitReason, AndroidExitReason.userStopped);
+      expect(read.lastExitAge, const Duration(seconds: 3725));
+      expect(read.forceStopped, AndroidSystemFlag.no);
+      expect(calls, ['systemRestrictions']);
+    });
+
+    test('every token of the closed exit set has its own reason', () async {
+      const tokens = {
+        'low-memory': AndroidExitReason.lowMemory,
+        'user-stopped': AndroidExitReason.userStopped,
+        'user-requested': AndroidExitReason.userRequested,
+        'crash': AndroidExitReason.crash,
+        'anr': AndroidExitReason.anr,
+        'signaled': AndroidExitReason.signaled,
+        'excessive-resource-usage': AndroidExitReason.excessiveResourceUsage,
+        'permission-change': AndroidExitReason.permissionChange,
+        'package-updated': AndroidExitReason.packageUpdated,
+        'freezer': AndroidExitReason.freezer,
+        'exit-self': AndroidExitReason.exitSelf,
+        'other': AndroidExitReason.other,
+      };
+      for (final MapEntry(key: token, value: reason) in tokens.entries) {
+        answer((_) => <String, Object?>{'lastExitReason': token});
+        expect(
+          (await readAndroidSystemRestrictions()).lastExitReason,
+          reason,
+          reason: token,
+        );
+      }
+      expect(
+        tokens.values.toSet(),
+        AndroidExitReason.values.toSet()
+          ..remove(AndroidExitReason.none)
+          ..remove(AndroidExitReason.unknown),
+        reason: 'every reason but none and unknown comes from a token',
+      );
+    });
+
+    test('below the APIs that report them: n-a, and no exit', () async {
+      answer(
+        (_) => <String, Object?>{
+          'backgroundRestricted': null,
+          'lastExitReason': null,
+          'lastExitAgeSecs': null,
+          'forceStopped': null,
+        },
+      );
+      final read = await readAndroidSystemRestrictions();
+      expect(read.backgroundRestricted, AndroidSystemFlag.notApplicable);
+      expect(read.lastExitReason, AndroidExitReason.none);
+      expect(read.lastExitAge, isNull);
+      expect(read.forceStopped, AndroidSystemFlag.notApplicable);
+    });
+
+    test('a value outside the contract is unknown, field by field, and '
+        'never carried', () async {
+      answer(
+        (_) => <String, Object?>{
+          'backgroundRestricted': 'yes',
+          'lastExitReason': 'wss://planted.relay.example',
+          'lastExitAgeSecs': 60,
+          'forceStopped': true,
+        },
+      );
+      final read = await readAndroidSystemRestrictions();
+      expect(read.backgroundRestricted, AndroidSystemFlag.unknown);
+      expect(read.lastExitReason, AndroidExitReason.unknown);
+      expect(
+        read.lastExitAge,
+        isNull,
+        reason: 'an age is only that of an exit Haven could read',
+      );
+      expect(read.forceStopped, AndroidSystemFlag.yes);
+
+      answer(
+        (_) => <String, Object?>{
+          'lastExitReason': 'crash',
+          'lastExitAgeSecs': -5,
+        },
+      );
+      expect((await readAndroidSystemRestrictions()).lastExitAge, isNull);
+    });
+
+    test('a failed, missing or malformed answer reads unknown', () async {
+      Future<void> expectUnknown() async {
+        final read = await readAndroidSystemRestrictions();
+        expect(read.backgroundRestricted, AndroidSystemFlag.unknown);
+        expect(read.lastExitReason, AndroidExitReason.unknown);
+        expect(read.lastExitAge, isNull);
+        expect(read.forceStopped, AndroidSystemFlag.unknown);
+      }
+
+      answer((_) => throw PlatformException(code: 'boom'));
+      await expectUnknown();
+      answer((_) => 'not a map');
+      await expectUnknown();
+      answer((_) => null);
+      await expectUnknown();
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, null);
+      await expectUnknown();
+    });
+
+    test('off Android: n-a, and no channel is called', () async {
+      answer((_) => fail('the channel was called off Android'));
+      final container = ProviderContainer(
+        overrides: [platformIsAndroidProvider.overrideWithValue(false)],
+      );
+      addTearDown(container.dispose);
+      final read = await container.read(
+        androidSystemRestrictionsProvider.future,
+      );
+      expect(read.backgroundRestricted, AndroidSystemFlag.notApplicable);
+      expect(read.forceStopped, AndroidSystemFlag.notApplicable);
+      expect(read.lastExitReason, AndroidExitReason.none);
+      expect(calls, isEmpty);
+    });
+
+    test('on Android the reading comes from the channel', () async {
+      answer((_) => <String, Object?>{'backgroundRestricted': true});
+      final container = ProviderContainer(
+        overrides: [platformIsAndroidProvider.overrideWithValue(true)],
+      );
+      addTearDown(container.dispose);
+      final read = await container.read(
+        androidSystemRestrictionsProvider.future,
+      );
+      expect(read.backgroundRestricted, AndroidSystemFlag.yes);
+      expect(calls, ['systemRestrictions']);
+    });
+  });
+
   // Rule 15: a failure is logged by its code alone, never by the platform's
   // message or details, which a native layer may fill with anything.
   test('a failed call logs its code and nothing the platform said', () async {
@@ -223,8 +367,10 @@ void main() {
     await api.status();
     await api.request();
     await api.openAppSettings();
+    await readAndroidSystemRestrictions();
     logs
       ..assertContains('[BackgroundLocation] status failed: boom')
+      ..assertContains('[BackgroundLocation] systemRestrictions failed: boom')
       ..assertNoNeedles([
         'npub1plantedmessage0000000000000000000000000000000',
         'wss://planted.relay.example',

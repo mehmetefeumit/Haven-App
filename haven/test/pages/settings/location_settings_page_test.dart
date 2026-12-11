@@ -30,6 +30,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:geolocator/geolocator.dart' show GeolocatorPlatform;
 import 'package:haven/l10n/app_localizations.dart';
 import 'package:haven/src/constants/location.dart';
 import 'package:haven/src/pages/settings/location_settings_page.dart';
@@ -44,6 +45,7 @@ import 'package:haven/src/services/ios_location_auth_service.dart';
 import 'package:haven/src/test_keys.dart';
 import 'package:haven/src/theme/theme.dart';
 import 'package:haven/src/widgets/common/long_message_snack_bar.dart';
+import 'package:plugin_platform_interface/plugin_platform_interface.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../helpers/log_capture.dart';
@@ -126,6 +128,7 @@ class _FakeAllTime implements AndroidBackgroundLocation {
   final bool grantOnRequest;
   int requests = 0;
   int statusReads = 0;
+  int settingsOpened = 0;
 
   /// Called on every [request], before it answers: a test's probe of what
   /// had already happened by then.
@@ -161,7 +164,49 @@ class _FakeAllTime implements AndroidBackgroundLocation {
   }
 
   @override
-  Future<void> openAppSettings() async {}
+  Future<void> openAppSettings() async => settingsOpened++;
+}
+
+// =============================================================================
+// Fake iOS background-launch settings
+// =============================================================================
+
+/// The Background App Refresh and Low Power Mode reading; mutable, as a
+/// change made in Settings or Control Center while the page is away.
+class _FakeIosLaunch implements IosBackgroundLaunchReader {
+  _FakeIosLaunch({
+    this.backgroundRefresh = IosBackgroundRefresh.available,
+    this.lowPowerMode = false,
+  });
+
+  IosBackgroundRefresh backgroundRefresh;
+  bool? lowPowerMode;
+  int policyReads = 0;
+
+  @override
+  Future<IosDevicePolicy> devicePolicy() async {
+    policyReads++;
+    return IosDevicePolicy(
+      backgroundRefresh: backgroundRefresh,
+      lowPowerMode: lowPowerMode,
+    );
+  }
+
+  @override
+  Future<IosBackgroundStarts?> backgroundStarts() async => null;
+}
+
+/// Records the geolocator plugin's open-settings call, the path both iOS
+/// advisories with an action take.
+class _SettingsOpener extends GeolocatorPlatform
+    with MockPlatformInterfaceMixin {
+  int opened = 0;
+
+  @override
+  Future<bool> openAppSettings() async {
+    opened++;
+    return true;
+  }
 }
 
 // =============================================================================
@@ -322,6 +367,8 @@ Widget _buildApp({
   TextScaler textScaler = TextScaler.noScaling,
   AndroidBackgroundLocation? allTime,
   bool? isIOS,
+  _FakeIosLaunch? iosLaunch,
+  AndroidSystemRestrictionsReadFn? androidRestrictions,
 }) {
   final auth = iosAuth ?? _FakeIosLocationAuth(iosAuthStatus);
   return ProviderScope(
@@ -357,6 +404,20 @@ Widget _buildApp({
             (isAndroid
                 ? _FakeAllTime.granted()
                 : const NotRequiredBackgroundLocation()),
+      ),
+      // Nothing restricted unless a test says otherwise: the background-start
+      // advisories are their own tests' subject.
+      iosBackgroundLaunchReaderProvider.overrideWithValue(
+        iosLaunch ?? _FakeIosLaunch(),
+      ),
+      androidSystemRestrictionsReadProvider.overrideWithValue(
+        androidRestrictions ??
+            () async => const AndroidSystemRestrictions(
+              backgroundRestricted: AndroidSystemFlag.no,
+              lastExitReason: AndroidExitReason.none,
+              lastExitAge: null,
+              forceStopped: AndroidSystemFlag.no,
+            ),
       ),
       if (batteryOptProbe != null)
         batteryOptimizationProbeProvider.overrideWithValue(batteryOptProbe),
@@ -2613,6 +2674,420 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.byType(AlertDialog), findsNothing);
       expect(allTime.requests, 1);
+    });
+  });
+
+  // ---------------------------------------------------------------------------
+  // The background-start advisories: the settings that decide whether the OS
+  // may start Haven again in the background. Each shows only on its own
+  // platform, only while background sharing is on, and only on a reading
+  // that says so — an unknown reading claims nothing.
+  // ---------------------------------------------------------------------------
+  group('background-start advisories', () {
+    const sharingOn = <String, Object>{
+      kBackgroundSharingKey: true,
+      kLocationDisclosureBackgroundAcceptedKey: true,
+      kLocationDisclosureBackgroundVersionKey: kBackgroundDisclosureVersion,
+    };
+
+    AppLocalizations l10nOf(WidgetTester tester) =>
+        AppLocalizations.of(tester.element(find.byType(LocationSettingsPage)));
+
+    Finder inNote(Key note, Finder finder) =>
+        find.descendant(of: find.byKey(note), matching: finder);
+
+    late GeolocatorPlatform originalGeolocator;
+    late _SettingsOpener opener;
+    setUp(() {
+      originalGeolocator = GeolocatorPlatform.instance;
+      opener = _SettingsOpener();
+      GeolocatorPlatform.instance = opener;
+    });
+    tearDown(() => GeolocatorPlatform.instance = originalGeolocator);
+
+    /// Tall enough that every advisory is built: the page is a ListView, and
+    /// the intro alone pushes a second note below a default test viewport.
+    /// Also unmounts any earlier page, so the next pump builds a fresh
+    /// ProviderScope rather than reusing the previous one's cached readings.
+    Future<void> freshTallView(WidgetTester tester) async {
+      await tester.pumpWidget(const SizedBox.shrink());
+      tester.view.devicePixelRatio = 1.0;
+      tester.view.physicalSize = const Size(800, 2400);
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+    }
+
+    Future<void> pumpIos(WidgetTester tester, _FakeIosLaunch launch) async {
+      await freshTallView(tester);
+      await tester.pumpWidget(
+        _buildApp(
+          ensurePermissions: _stubThatThrows(),
+          fakeDisclosure: _FakeDisclosureController(false),
+          isIOS: true,
+          iosLaunch: launch,
+        ),
+      );
+      await tester.pumpAndSettle();
+    }
+
+    Future<void> pumpAndroid(
+      WidgetTester tester,
+      AndroidSystemFlag restricted, {
+      bool isAndroid = true,
+      _FakeAllTime? allTime,
+    }) async {
+      await freshTallView(tester);
+      await tester.pumpWidget(
+        _buildApp(
+          ensurePermissions: _stubThatThrows(),
+          fakeDisclosure: _FakeDisclosureController(false),
+          isAndroid: isAndroid,
+          allTime: allTime,
+          androidRestrictions: () async => AndroidSystemRestrictions(
+            backgroundRestricted: restricted,
+            lastExitReason: AndroidExitReason.none,
+            lastExitAge: null,
+            forceStopped: AndroidSystemFlag.no,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+    }
+
+    testWidgets('iOS: Background App Refresh turned off shows its advisory, '
+        'with the iOS copy and an Open settings action', (tester) async {
+      SharedPreferences.setMockInitialValues(sharingOn);
+      await pumpIos(
+        tester,
+        _FakeIosLaunch(backgroundRefresh: IosBackgroundRefresh.denied),
+      );
+
+      const note = WidgetKeys.locationBackgroundRefreshNote;
+      expect(find.byKey(note), findsOneWidget);
+      expect(
+        inNote(
+          note,
+          find.text(l10nOf(tester).locationSettingsIosBackgroundRefreshNote),
+        ),
+        findsOneWidget,
+      );
+      expect(inNote(note, find.text('Open settings')), findsOneWidget);
+    });
+
+    // Apple's backgroundRefreshStatus documentation: do not warn the user
+    // when it is restricted (Screen Time or device management); they cannot
+    // change it. Unreadable shows nothing because "off" may be false.
+    testWidgets('iOS: Background App Refresh available, restricted, or '
+        'unreadable, shows nothing', (tester) async {
+      for (final refresh in [
+        IosBackgroundRefresh.available,
+        IosBackgroundRefresh.restricted,
+        IosBackgroundRefresh.unknown,
+      ]) {
+        SharedPreferences.setMockInitialValues(sharingOn);
+        final launch = _FakeIosLaunch(backgroundRefresh: refresh);
+        await pumpIos(tester, launch);
+
+        expect(launch.policyReads, greaterThan(0));
+        expect(
+          find.byKey(WidgetKeys.locationBackgroundRefreshNote),
+          findsNothing,
+          reason: '$refresh',
+        );
+      }
+    });
+
+    testWidgets("iOS: the Background App Refresh action opens Haven's page "
+        'in Settings', (tester) async {
+      SharedPreferences.setMockInitialValues(sharingOn);
+      await pumpIos(
+        tester,
+        _FakeIosLaunch(backgroundRefresh: IosBackgroundRefresh.denied),
+      );
+
+      final action = inNote(
+        WidgetKeys.locationBackgroundRefreshNote,
+        find.text('Open settings'),
+      );
+      await tester.ensureVisible(action);
+      await tester.pumpAndSettle();
+      await tester.tap(action);
+      await tester.pumpAndSettle();
+
+      expect(opener.opened, 1);
+    });
+
+    testWidgets('iOS: Low Power Mode on shows its advisory, with no action', (
+      tester,
+    ) async {
+      SharedPreferences.setMockInitialValues(sharingOn);
+      await pumpIos(tester, _FakeIosLaunch(lowPowerMode: true));
+
+      const note = WidgetKeys.locationLowPowerNote;
+      expect(find.byKey(note), findsOneWidget);
+      expect(
+        inNote(note, find.text(l10nOf(tester).locationSettingsIosLowPowerNote)),
+        findsOneWidget,
+      );
+      expect(
+        inNote(note, find.byType(TextButton)),
+        findsNothing,
+        reason: 'iOS gives apps no way to open the Low Power Mode setting',
+      );
+      expect(
+        find.byKey(WidgetKeys.locationBackgroundRefreshNote),
+        findsNothing,
+      );
+    });
+
+    testWidgets('iOS: Low Power Mode off, or unreadable, shows nothing', (
+      tester,
+    ) async {
+      for (final lowPower in [false, null]) {
+        SharedPreferences.setMockInitialValues(sharingOn);
+        await pumpIos(tester, _FakeIosLaunch(lowPowerMode: lowPower));
+        expect(
+          find.byKey(WidgetKeys.locationLowPowerNote),
+          findsNothing,
+          reason: '$lowPower',
+        );
+      }
+    });
+
+    testWidgets('iOS: nothing is read or shown while background sharing is '
+        'off', (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      final launch = _FakeIosLaunch(
+        backgroundRefresh: IosBackgroundRefresh.denied,
+        lowPowerMode: true,
+      );
+      await pumpIos(tester, launch);
+
+      expect(
+        find.byKey(WidgetKeys.locationBackgroundRefreshNote),
+        findsNothing,
+      );
+      expect(find.byKey(WidgetKeys.locationLowPowerNote), findsNothing);
+      expect(launch.policyReads, 0);
+    });
+
+    testWidgets('off iOS, the iOS settings are neither read nor shown', (
+      tester,
+    ) async {
+      SharedPreferences.setMockInitialValues(sharingOn);
+      final launch = _FakeIosLaunch(
+        backgroundRefresh: IosBackgroundRefresh.denied,
+        lowPowerMode: true,
+      );
+      await tester.pumpWidget(
+        _buildApp(
+          ensurePermissions: _stubThatThrows(),
+          fakeDisclosure: _FakeDisclosureController(false),
+          isAndroid: true,
+          iosLaunch: launch,
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(
+        find.byKey(WidgetKeys.locationBackgroundRefreshNote),
+        findsNothing,
+      );
+      expect(find.byKey(WidgetKeys.locationLowPowerNote), findsNothing);
+      expect(launch.policyReads, 0);
+    });
+
+    testWidgets('iOS: both advisories follow a change made away from Haven, '
+        'on the return to the foreground', (tester) async {
+      SharedPreferences.setMockInitialValues(sharingOn);
+      final launch = _FakeIosLaunch();
+      await pumpIos(tester, launch);
+      expect(
+        find.byKey(WidgetKeys.locationBackgroundRefreshNote),
+        findsNothing,
+      );
+      expect(find.byKey(WidgetKeys.locationLowPowerNote), findsNothing);
+
+      Future<void> awayAndBack() async {
+        tester.binding
+          ..handleAppLifecycleStateChanged(AppLifecycleState.inactive)
+          ..handleAppLifecycleStateChanged(AppLifecycleState.paused)
+          ..handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+        await tester.pumpAndSettle();
+      }
+
+      launch
+        ..backgroundRefresh = IosBackgroundRefresh.denied
+        ..lowPowerMode = true;
+      await awayAndBack();
+      expect(
+        find.byKey(WidgetKeys.locationBackgroundRefreshNote),
+        findsOneWidget,
+      );
+      expect(find.byKey(WidgetKeys.locationLowPowerNote), findsOneWidget);
+
+      launch
+        ..backgroundRefresh = IosBackgroundRefresh.available
+        ..lowPowerMode = false;
+      await awayAndBack();
+      expect(
+        find.byKey(WidgetKeys.locationBackgroundRefreshNote),
+        findsNothing,
+      );
+      expect(find.byKey(WidgetKeys.locationLowPowerNote), findsNothing);
+    });
+
+    testWidgets('Android: a background restriction shows its advisory, whose '
+        "action opens Haven's app settings", (tester) async {
+      SharedPreferences.setMockInitialValues(sharingOn);
+      final allTime = _FakeAllTime.granted();
+      await pumpAndroid(tester, AndroidSystemFlag.yes, allTime: allTime);
+
+      const note = WidgetKeys.locationBackgroundRestrictedNote;
+      expect(find.byKey(note), findsOneWidget);
+      expect(
+        inNote(
+          note,
+          find.text(
+            l10nOf(tester).locationSettingsAndroidBackgroundRestrictedNote,
+          ),
+        ),
+        findsOneWidget,
+      );
+
+      final action = inNote(note, find.text('Open settings'));
+      await tester.ensureVisible(action);
+      await tester.pumpAndSettle();
+      await tester.tap(action);
+      await tester.pumpAndSettle();
+      expect(allTime.settingsOpened, 1);
+      expect(opener.opened, 0);
+    });
+
+    testWidgets('Android: no restriction, an Android too old to report one, '
+        'or an unreadable answer shows nothing', (tester) async {
+      for (final flag in [
+        AndroidSystemFlag.no,
+        AndroidSystemFlag.notApplicable,
+        AndroidSystemFlag.unknown,
+      ]) {
+        SharedPreferences.setMockInitialValues(sharingOn);
+        await pumpAndroid(tester, flag);
+        expect(
+          find.byKey(WidgetKeys.locationBackgroundRestrictedNote),
+          findsNothing,
+          reason: '$flag',
+        );
+      }
+    });
+
+    testWidgets('Android: nothing shows while background sharing is off, or '
+        'off Android', (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      await pumpAndroid(tester, AndroidSystemFlag.yes);
+      expect(
+        find.byKey(WidgetKeys.locationBackgroundRestrictedNote),
+        findsNothing,
+      );
+
+      SharedPreferences.setMockInitialValues(sharingOn);
+      await pumpAndroid(tester, AndroidSystemFlag.yes, isAndroid: false);
+      expect(
+        find.byKey(WidgetKeys.locationBackgroundRestrictedNote),
+        findsNothing,
+      );
+    });
+
+    testWidgets('Android: the advisory follows a restriction lifted away from '
+        'Haven, on the return to the foreground', (tester) async {
+      SharedPreferences.setMockInitialValues(sharingOn);
+      var restricted = AndroidSystemFlag.yes;
+      await tester.pumpWidget(
+        _buildApp(
+          ensurePermissions: _stubThatThrows(),
+          fakeDisclosure: _FakeDisclosureController(false),
+          isAndroid: true,
+          androidRestrictions: () async => AndroidSystemRestrictions(
+            backgroundRestricted: restricted,
+            lastExitReason: AndroidExitReason.none,
+            lastExitAge: null,
+            forceStopped: AndroidSystemFlag.no,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(WidgetKeys.locationBackgroundRestrictedNote),
+        findsOneWidget,
+      );
+
+      restricted = AndroidSystemFlag.no;
+      tester.binding
+        ..handleAppLifecycleStateChanged(AppLifecycleState.inactive)
+        ..handleAppLifecycleStateChanged(AppLifecycleState.paused)
+        ..handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(WidgetKeys.locationBackgroundRestrictedNote),
+        findsNothing,
+      );
+    });
+
+    testWidgets('every background-start advisory stays readable at a 200% '
+        'text scale on the smallest phone', (tester) async {
+      const viewport = Size(320, 568);
+      tester.view.devicePixelRatio = 1.0;
+      tester.view.physicalSize = viewport;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      Future<void> expectReadable(Key note) async {
+        final finder = find.byKey(note);
+        await tester.scrollUntilVisible(finder, 120);
+        await tester.pumpAndSettle();
+        expect(finder, findsOneWidget);
+        expect(
+          tester.takeException(),
+          isNull,
+          reason: '$note must not overflow at a 200% text scale',
+        );
+      }
+
+      SharedPreferences.setMockInitialValues(sharingOn);
+      await tester.pumpWidget(
+        _buildApp(
+          ensurePermissions: _stubThatThrows(),
+          fakeDisclosure: _FakeDisclosureController(false),
+          isIOS: true,
+          iosLaunch: _FakeIosLaunch(
+            backgroundRefresh: IosBackgroundRefresh.denied,
+            lowPowerMode: true,
+          ),
+          textScaler: const TextScaler.linear(2),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await expectReadable(WidgetKeys.locationBackgroundRefreshNote);
+      await expectReadable(WidgetKeys.locationLowPowerNote);
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      SharedPreferences.setMockInitialValues(sharingOn);
+      await tester.pumpWidget(
+        _buildApp(
+          ensurePermissions: _stubThatThrows(),
+          fakeDisclosure: _FakeDisclosureController(false),
+          isAndroid: true,
+          androidRestrictions: () async => const AndroidSystemRestrictions(
+            backgroundRestricted: AndroidSystemFlag.yes,
+            lastExitReason: AndroidExitReason.none,
+            lastExitAge: null,
+            forceStopped: AndroidSystemFlag.no,
+          ),
+          textScaler: const TextScaler.linear(2),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await expectReadable(WidgetKeys.locationBackgroundRestrictedNote);
     });
   });
 }

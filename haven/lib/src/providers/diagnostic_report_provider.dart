@@ -33,6 +33,7 @@ import 'package:haven/src/providers/service_providers.dart';
 import 'package:haven/src/services/android_background_location.dart';
 import 'package:haven/src/services/circle_service.dart';
 import 'package:haven/src/services/clock_skew_detector.dart';
+import 'package:haven/src/services/ios_background_session_service.dart';
 import 'package:haven/src/services/ios_location_auth_service.dart';
 import 'package:haven/src/services/relay_service.dart' show InboxRead;
 import 'package:haven/src/utils/log_alias.dart' show magnitudeBucket;
@@ -83,9 +84,11 @@ enum AgeBucket {
 }
 
 /// The [AgeBucket] of [at] read at [now].
-AgeBucket ageBucketOf(DateTime? at, DateTime now) {
-  if (at == null) return AgeBucket.never;
-  final age = now.difference(at);
+AgeBucket ageBucketOf(DateTime? at, DateTime now) =>
+    at == null ? AgeBucket.never : elapsedBucketOf(now.difference(at));
+
+/// The [AgeBucket] of something that happened [age] ago.
+AgeBucket elapsedBucketOf(Duration age) {
   if (age.isNegative) return AgeBucket.aheadOfClock;
   if (age < const Duration(minutes: 5)) return AgeBucket.underFiveMinutes;
   if (age < const Duration(hours: 1)) return AgeBucket.underAnHour;
@@ -153,6 +156,64 @@ enum BatteryOptimization {
   notApplicable,
 }
 
+/// What decides, and what last caused, Haven's background starts on iOS.
+///
+/// Each age is `null` when unknown and [AgeBucket.never] when no start of
+/// that kind is recorded, which renders `none`: the record is cleared when
+/// background sharing is turned off, so it cannot say "never".
+@immutable
+class IosBackgroundLaunches {
+  /// Creates the iOS section.
+  const IosBackgroundLaunches({
+    required this.backgroundRefresh,
+    required this.lowPowerMode,
+    required this.lastLocationStart,
+    required this.lastRefreshStart,
+    required this.lastProcessingStart,
+  });
+
+  /// The Background App Refresh setting.
+  final IosBackgroundRefresh backgroundRefresh;
+
+  /// Whether Low Power Mode is on; `null` when unknown.
+  final bool? lowPowerMode;
+
+  /// The last location launch.
+  final AgeBucket? lastLocationStart;
+
+  /// The last background app refresh task.
+  final AgeBucket? lastRefreshStart;
+
+  /// The last background processing task.
+  final AgeBucket? lastProcessingStart;
+}
+
+/// Android's restrictions on Haven's background work and how its process
+/// last ended.
+@immutable
+class AndroidSystemState {
+  /// Creates the Android section.
+  const AndroidSystemState({
+    required this.backgroundRestricted,
+    required this.lastExit,
+    required this.lastExitAge,
+    required this.forceStopped,
+  });
+
+  /// Whether Android restricts Haven's background work.
+  final AndroidSystemFlag backgroundRestricted;
+
+  /// Why Haven's process last ended.
+  final AndroidExitReason lastExit;
+
+  /// How long ago, `null` when unknown and [AgeBucket.never] when no exit is
+  /// recorded.
+  final AgeBucket? lastExitAge;
+
+  /// Whether Haven was force-stopped before its last start.
+  final AndroidSystemFlag forceStopped;
+}
+
 /// What the report says, all of it coarse and typed.
 @immutable
 class DiagnosticReport {
@@ -168,6 +229,8 @@ class DiagnosticReport {
     required this.backgroundDisclosure,
     required this.batteryOptimization,
     required this.reachability,
+    required this.iosBackground,
+    required this.androidSystem,
     required this.circles,
     required this.invitations,
     required this.circleCauses,
@@ -209,6 +272,12 @@ class DiagnosticReport {
 
   /// Whether others can invite this account.
   final OwnReachability reachability;
+
+  /// iOS only: what decides, and what last caused, background starts.
+  final IosBackgroundLaunches? iosBackground;
+
+  /// Android only: background restrictions and the last process exit.
+  final AndroidSystemState? androidSystem;
 
   /// The circles this device has joined; `null` when the list could not be
   /// read.
@@ -260,6 +329,19 @@ class DiagnosticReport {
       'background-sharing: ${_onOff(backgroundSharing)}',
       'background-disclosure: ${_disclosure(backgroundDisclosure)}',
       'battery-optimization: ${_battery(batteryOptimization)}',
+      if (iosBackground case final ios?) ...[
+        'background-refresh: ${_refresh(ios.backgroundRefresh)}',
+        'low-power-mode: ${_onOffOrUnknown(ios.lowPowerMode)}',
+        'background-start.location: ${_recorded(ios.lastLocationStart)}',
+        'background-start.refresh: ${_recorded(ios.lastRefreshStart)}',
+        'background-start.processing: ${_recorded(ios.lastProcessingStart)}',
+      ],
+      if (androidSystem case final android?) ...[
+        'background-restricted: ${_flag(android.backgroundRestricted)}',
+        'last-exit: ${_exit(android.lastExit)}',
+        'last-exit-age: ${_recorded(android.lastExitAge)}',
+        'force-stopped: ${_flag(android.forceStopped)}',
+      ],
       'reachability: ${_reachability(reachability)}',
       'circles: ${_countOrUnknown(circles)}',
       'invitations: ${_countOrUnknown(invitations)}',
@@ -306,6 +388,47 @@ String _countOrUnknown(CountBucket? bucket) =>
     bucket == null ? 'unknown' : _count(bucket);
 
 String _onOff(bool value) => value ? 'on' : 'off';
+
+String _onOffOrUnknown(bool? value) =>
+    value == null ? 'unknown' : _onOff(value);
+
+/// An age whose record native clears, so its absence is `none`, not `never`.
+String _recorded(AgeBucket? age) => switch (age) {
+  null => 'unknown',
+  AgeBucket.never => 'none',
+  final age => _age(age),
+};
+
+String _refresh(IosBackgroundRefresh refresh) => switch (refresh) {
+  IosBackgroundRefresh.available => 'available',
+  IosBackgroundRefresh.denied => 'denied',
+  IosBackgroundRefresh.restricted => 'restricted',
+  IosBackgroundRefresh.unknown => 'unknown',
+};
+
+String _flag(AndroidSystemFlag flag) => switch (flag) {
+  AndroidSystemFlag.yes => 'yes',
+  AndroidSystemFlag.no => 'no',
+  AndroidSystemFlag.notApplicable => 'n-a',
+  AndroidSystemFlag.unknown => 'unknown',
+};
+
+String _exit(AndroidExitReason reason) => switch (reason) {
+  AndroidExitReason.lowMemory => 'low-memory',
+  AndroidExitReason.userStopped => 'user-stopped',
+  AndroidExitReason.userRequested => 'user-requested',
+  AndroidExitReason.crash => 'crash',
+  AndroidExitReason.anr => 'anr',
+  AndroidExitReason.signaled => 'signaled',
+  AndroidExitReason.excessiveResourceUsage => 'excessive-resource-usage',
+  AndroidExitReason.permissionChange => 'permission-change',
+  AndroidExitReason.packageUpdated => 'package-updated',
+  AndroidExitReason.freezer => 'freezer',
+  AndroidExitReason.exitSelf => 'exit-self',
+  AndroidExitReason.other => 'other',
+  AndroidExitReason.none => 'none',
+  AndroidExitReason.unknown => 'unknown',
+};
 
 String _count(CountBucket bucket) => switch (bucket) {
   CountBucket.none => 'none',
@@ -477,6 +600,12 @@ Future<DiagnosticReport> _assemble(Ref ref) async {
           false => BatteryOptimization.notApplied,
         }
       : BatteryOptimization.notApplicable;
+  // Read afresh like the permissions above, and only on their own platform.
+  // The readers never throw: a failure reads as unknown.
+  final iosBackground = ios ? await _iosBackground(ref) : null;
+  final androidSystem = android
+      ? _androidSystem(await ref.read(androidSystemRestrictionsReadProvider)())
+      : null;
   // Refreshed too: not every path that records an acceptance invalidates it.
   final disclosure = switch (await _orNull(
     ref.refresh(backgroundDisclosureCurrentProvider.future),
@@ -558,6 +687,8 @@ Future<DiagnosticReport> _assemble(Ref ref) async {
     backgroundDisclosure: disclosure,
     batteryOptimization: battery,
     reachability: reachability,
+    iosBackground: iosBackground,
+    androidSystem: androidSystem,
     circles: circles == null ? null : countBucketOf(joined.length),
     invitations: circles == null
         ? null
@@ -588,6 +719,39 @@ Future<T?> _orNull<T>(Future<T> future) async {
     return null;
   }
 }
+
+Future<IosBackgroundLaunches> _iosBackground(Ref ref) async {
+  final reader = ref.read(iosBackgroundLaunchReaderProvider);
+  final policy = await reader.devicePolicy();
+  final starts = await reader.backgroundStarts();
+  AgeBucket? started(Duration? age) => starts == null
+      ? null
+      : age == null
+      ? AgeBucket.never
+      : elapsedBucketOf(age);
+  return IosBackgroundLaunches(
+    backgroundRefresh: policy.backgroundRefresh,
+    lowPowerMode: policy.lowPowerMode,
+    lastLocationStart: started(starts?.location),
+    lastRefreshStart: started(starts?.refresh),
+    lastProcessingStart: started(starts?.processing),
+  );
+}
+
+AndroidSystemState _androidSystem(AndroidSystemRestrictions read) =>
+    AndroidSystemState(
+      backgroundRestricted: read.backgroundRestricted,
+      lastExit: read.lastExitReason,
+      lastExitAge: switch (read.lastExitReason) {
+        AndroidExitReason.unknown => null,
+        AndroidExitReason.none => AgeBucket.never,
+        _ => switch (read.lastExitAge) {
+          final age? => elapsedBucketOf(age),
+          null => null,
+        },
+      },
+      forceStopped: read.forceStopped,
+    );
 
 LocationPermissionTier _androidTier(BackgroundLocationStatus? status) {
   if (status == null ||

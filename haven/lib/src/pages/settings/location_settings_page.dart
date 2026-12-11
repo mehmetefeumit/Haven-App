@@ -18,6 +18,7 @@ import 'package:haven/src/providers/location_provider.dart';
 import 'package:haven/src/providers/service_providers.dart';
 import 'package:haven/src/services/android_background_location.dart';
 import 'package:haven/src/services/background_location_manager.dart';
+import 'package:haven/src/services/ios_background_session_service.dart';
 import 'package:haven/src/services/ios_location_auth_service.dart';
 import 'package:haven/src/test_keys.dart';
 import 'package:haven/src/theme/theme.dart';
@@ -75,14 +76,18 @@ class _LocationSettingsPageState extends ConsumerState<LocationSettingsPage>
   ///
   /// Android's background-location grant, too: a grant or revoke made in
   /// system settings does not restart the process, and the all-time advisory
-  /// must clear (or appear) on the way back.
+  /// must clear (or appear) on the way back. The same holds for the settings
+  /// behind the background-start advisories: Background App Refresh and Low
+  /// Power Mode on iOS, the background restriction on Android.
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state != AppLifecycleState.resumed) return;
     ref
       ..invalidate(iosLocationPermissionProvider)
       ..invalidate(iosIndicatorSentenceProvider)
-      ..invalidate(backgroundLocationStatusProvider);
+      ..invalidate(backgroundLocationStatusProvider)
+      ..invalidate(iosDevicePolicyProvider)
+      ..invalidate(androidSystemRestrictionsProvider);
   }
 
   /// Shows this page's outcome, replacing only its own previous one: the
@@ -390,6 +395,26 @@ class _LocationSettingsPageState extends ConsumerState<LocationSettingsPage>
     final allTimeMissing =
         sharingEnabled && !resumeConsentOwed && (allTime?.missing ?? false);
 
+    // The settings that decide whether the OS may start Haven again in the
+    // background, read only on their own platform and only while sharing is
+    // on. An unknown reading shows nothing: telling the user a setting is off
+    // when it may not be is a false statement, not caution.
+    final iosPolicy = sharingEnabled && ref.watch(isIOSProvider)
+        ? ref.watch(iosDevicePolicyProvider).valueOrNull
+        : null;
+    // Only "denied": Apple's backgroundRefreshStatus documentation says not
+    // to warn the user when it is "restricted" (Screen Time or device
+    // management), because they cannot change it.
+    final iosRefreshOff =
+        iosPolicy?.backgroundRefresh == IosBackgroundRefresh.denied;
+    final iosLowPower = iosPolicy?.lowPowerMode ?? false;
+    final androidRestrictions =
+        sharingEnabled && ref.watch(platformIsAndroidProvider)
+        ? ref.watch(androidSystemRestrictionsProvider).valueOrNull
+        : null;
+    final androidRestricted =
+        androidRestrictions?.backgroundRestricted == AndroidSystemFlag.yes;
+
     return Scaffold(
       appBar: AppBar(title: Text(l10n.locationSettingsTitle)),
       body: ListView(
@@ -476,6 +501,41 @@ class _LocationSettingsPageState extends ConsumerState<LocationSettingsPage>
             ),
           ],
 
+          if (androidRestricted) ...[
+            const SizedBox(height: HavenSpacing.base),
+            _ActionableNote(
+              key: WidgetKeys.locationBackgroundRestrictedNote,
+              icon: LucideIcons.batteryWarning,
+              message: l10n.locationSettingsAndroidBackgroundRestrictedNote,
+              actionLabel: l10n.commonOpenSettings,
+              onAction: ref
+                  .read(androidBackgroundLocationProvider)
+                  .openAppSettings,
+            ),
+          ],
+
+          if (iosRefreshOff) ...[
+            const SizedBox(height: HavenSpacing.base),
+            _ActionableNote(
+              key: WidgetKeys.locationBackgroundRefreshNote,
+              icon: LucideIcons.refreshCwOff,
+              message: l10n.locationSettingsIosBackgroundRefreshNote,
+              actionLabel: l10n.commonOpenSettings,
+              onAction: geo.Geolocator.openAppSettings,
+            ),
+          ],
+
+          // No action: iOS gives apps no way to open the Low Power Mode
+          // setting.
+          if (iosLowPower) ...[
+            const SizedBox(height: HavenSpacing.base),
+            _ActionableNote(
+              key: WidgetKeys.locationLowPowerNote,
+              icon: LucideIcons.batteryLow,
+              message: l10n.locationSettingsIosLowPowerNote,
+            ),
+          ],
+
           // Platform-specific reliability guidance.
           // IMPORTANT: Android strings ('notification', 'battery
           // optimization', etc.) are inside `if (Platform.isAndroid)` so
@@ -554,7 +614,8 @@ String _indicatorSentence(AppLocalizations l10n, IosIndicatorSentence which) =>
       IosIndicatorSentence.bar => l10n.locationSettingsIosIndicatorBar,
     };
 
-/// A warning note with one action, laid out so it survives a 200 % text scale.
+/// A warning note with at most one action, laid out so it survives a 200 %
+/// text scale.
 ///
 /// NOT a `ListTile` with a `trailing:` button, which is what both of these
 /// notes used to be: `ListTile` gives the trailing widget its intrinsic width
@@ -567,8 +628,8 @@ class _ActionableNote extends StatelessWidget {
   const _ActionableNote({
     required this.icon,
     required this.message,
-    required this.actionLabel,
-    required this.onAction,
+    this.actionLabel,
+    this.onAction,
     this.iconColor = HavenSecurityColors.warning,
     super.key,
   });
@@ -576,7 +637,9 @@ class _ActionableNote extends StatelessWidget {
   final IconData icon;
   final Color iconColor;
   final String message;
-  final String actionLabel;
+
+  /// Null for a note with nothing to act on: no button is shown.
+  final String? actionLabel;
 
   /// Null while the page is busy, which disables the button.
   final VoidCallback? onAction;
@@ -597,10 +660,11 @@ class _ActionableNote extends StatelessWidget {
                 Expanded(child: Text(message)),
               ],
             ),
-            Align(
-              alignment: AlignmentDirectional.centerEnd,
-              child: TextButton(onPressed: onAction, child: Text(actionLabel)),
-            ),
+            if (actionLabel case final label?)
+              Align(
+                alignment: AlignmentDirectional.centerEnd,
+                child: TextButton(onPressed: onAction, child: Text(label)),
+              ),
           ],
         ),
       ),

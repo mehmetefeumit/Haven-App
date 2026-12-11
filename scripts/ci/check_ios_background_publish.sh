@@ -90,8 +90,9 @@
 # is why check 11 exists. Jetsam, the SLC relaunch and BGTaskScheduler remain
 # physical-iPhone owner checks (docs/M7_BACKGROUND_SHARING.md §6).
 #
-# NOTHING runs Swift unit tests in CI (build-check.yml builds only;
-# RunnerTests.swift is never executed), so for the two native handlers these
+# The only Swift unit tests CI runs are RunnerTests, in the iOS launch gate
+# (G11), inside one foregrounded simulator process that is never suspended,
+# terminated or relaunched, so for the native handlers' background paths these
 # static checks are the ONLY thing standing between a silent edit and a shipped
 # regression. They are written to work on source TEXT with comments stripped,
 # so prose can never satisfy a rule, and every one of them has a fixture that
@@ -1184,6 +1185,38 @@ check_relaunch_region() { # <HavenSLCHandler.swift>
       lfail "didExitRegion no longer routes through triggerDartCatchup() — the region wake must reuse the receive-only runCatchup channel, never a new path"
   fi
 
+  # Visits, Apple's third relaunch service: started with SLC, after its
+  # gates, only while resumeConsented() holds and stopped otherwise (Rule 10,
+  # as the 500 m circle), released unconditionally at opt-out, and its wake
+  # the same receive-only sweep with the visit unnamed, so neither its
+  # coordinate nor its times can be read.
+  local consent_anchor='if HavenBackgroundSessionHandler.resumeConsented() {'
+  local visits_on visits_rest always_line consent_line visit_body
+  visits_on="$(brace_block "$consent_anchor" <<<"$slc_start")"
+  visits_rest="$(after_block "$consent_anchor" <<<"$slc_start" | flat_code)"
+  always_line="$(code_line_of 'authorizationStatus == \.authorizedAlways' <<<"$slc_start")"
+  consent_line="$(code_line_of "$(sed 's/[.(){]/\\&/g' <<<"$consent_anchor")" <<<"$slc_start")"
+  if ! grep -qF 'locationManager.startMonitoringVisits()' <<<"$visits_on" ||
+    ! grep -qE '^ ?else \{ locationManager\.stopMonitoringVisits\(\) \}' <<<"$visits_rest" ||
+    [[ "$(code_view "$slc" | grep -cF 'startMonitoringVisits()' || true)" != "1" ]] ||
+    [[ -z "$always_line" || -z "$consent_line" ]] || (( always_line >= consent_line )); then
+    lfail "HavenSLCHandler.startMonitoring() no longer, after its Always guard, starts visit monitoring (once, there) only when resumeConsented() holds and stops it in the else — a visit relaunch for a user whose relaunch is receive-only only adds relay contact (Rule 10), and one left running after consent lapsed keeps doing so"
+  fi
+  fn_body <<<"$slc_stop" | has_unconditional 'locationManager.stopMonitoringVisits()' ||
+    lfail "HavenSLCHandler.stopMonitoring() no longer stops visit monitoring unconditionally — visits survive termination, so one left on after opt-out keeps relaunching the app (privacy Rule 10)"
+  visit_body="$(fn_slice 'didVisit _: CLVisit) {' "$slc")"
+  if [[ -z "$visit_body" ]]; then
+    lfail "HavenSLCHandler has no 'locationManager(_ manager: CLLocationManager, didVisit _: CLVisit)' delegate with the visit unnamed — a visit relaunch would wake the app to do nothing, and a named visit can be read"
+  else
+    grep -qF 'isEnabled()' <<<"$visit_body" ||
+      lfail "didVisit no longer re-checks the durable consent on the wake itself"
+    grep -qF 'triggerDartCatchup()' <<<"$visit_body" ||
+      lfail "didVisit no longer routes through triggerDartCatchup() — the visit wake must reuse the receive-only runCatchup channel, never a new path"
+  fi
+  if code_view "$slc" | grep -qE 'didVisit +([A-Za-z][A-Za-z0-9_]*|_[A-Za-z0-9_]+) *:|\.(arrivalDate|departureDate)\b'; then
+    lfail "HavenSLCHandler names the visit or reads its arrival or departure — a visit is where and when the user stopped, and nothing here needs more than the fact that one arrived"
+  fi
+
   local region_leaks
   region_leaks="$(grep -nE 'debugLog\(.*(coordinate|latitude|longitude|\\\(location|\\\(region)' <<<"$(code_view "$slc")" || true)"
   if [[ -n "$region_leaks" ]]; then
@@ -2244,7 +2277,8 @@ stmt_at() { grep -E -- "^[0-9]+: $1" | head -n1 | cut -d: -f1; }
 #     hook, wired unconditionally at launch), the hook's two call sites (after
 #     the enable check, before the catch-up floor that would hide a delivery),
 #     the clear at the scene's first foreground, and the BGTask floor kept on
-#     every launch.
+#     every launch. Three delivery callbacks since 2026-12-11: a significant
+#     change, a region exit and a visit.
 check_appdelegate_relaunch() { # <Runner dir>
   local dir="$1"
   local ad="${dir}/AppDelegate.swift" slc="${dir}/HavenSLCHandler.swift"
@@ -2291,9 +2325,9 @@ check_appdelegate_relaunch() { # <Runner dir>
   [[ "$n" == "1" ]] ||
     lfail "onLocationEvent is assigned ${n} time(s) across the Runner sources, want exactly once (the launch-time wiring) — a second assignment replaces or clears the hook"
 
-  # The hook's two call sites in the SLC handler.
+  # The hook's three call sites in the SLC handler.
   local sig body call_line enabled_line floor_line
-  for sig in 'didUpdateLocations locations: [CLLocation]) {' 'didExitRegion region: CLRegion) {'; do
+  for sig in 'didUpdateLocations locations: [CLLocation]) {' 'didExitRegion region: CLRegion) {' 'didVisit _: CLVisit) {'; do
     body="$(fn_slice "$sig" "$slc")"
     call_line="$(stmt_lines <<<"$body" | stmt_at 'onLocationEvent\?\(\)$')"
     enabled_line="$(stmt_lines <<<"$body" | stmt_at 'guard isEnabled\(\)')"
@@ -2305,8 +2339,8 @@ check_appdelegate_relaunch() { # <Runner dir>
     fi
   done
   n="$(code_view "$slc" | grep -cF 'onLocationEvent?()' || true)"
-  [[ "$n" == "2" ]] ||
-    lfail "$(basename "$slc") calls onLocationEvent?() ${n} time(s), want 2, one per delivery callback — every call is a location event to the launch rule"
+  [[ "$n" == "3" ]] ||
+    lfail "$(basename "$slc") calls onLocationEvent?() ${n} time(s), want 3, one per delivery callback — every call is a location event to the launch rule"
 
   # No second derivation.
   if grep -qE '\.location\]' <<<"$view" ||
@@ -2497,15 +2531,102 @@ check_one_engine() { # <Runner dir> <Info.plist> <project.pbxproj>
 
 # 9e. The BGTask launch handler runs on the main queue: it calls a Flutter
 #     channel, which must be called on the platform thread, and a nil queue
-#     runs the handler on a background one.
+#     runs the handler on a background one. One registration site, which
+#     9f holds to both identifiers.
 check_bgtask_main_queue() { # <HavenBGTaskHandler.swift>
   local view
   _lf=0
   view="$(code_view "$1" | flat_code)"
   if [[ "$(grep -oF 'BGTaskScheduler.shared.register(' <<<"$view" | wc -l | tr -d ' ')" != "1" ]] ||
     ! grep -qE 'BGTaskScheduler\.shared\.register\( ?forTaskWithIdentifier: [^,]+, using: \.main ?\)' <<<"$view"; then
-    lfail "$(basename "$1") must register its one BGTask launch handler 'using: .main' — the handler invokes the Flutter catch-up channel, which off the platform thread is undefined behaviour"
+    lfail "$(basename "$1") must register its BGTask launch handler at one site, 'using: .main' — the handler invokes the Flutter catch-up channel, which off the platform thread is undefined behaviour"
   fi
+  return "$_lf"
+}
+
+# 9f. The second BGTask, a BGProcessingTask (2026-12-11): an independent
+#     launch source iOS runs only while the device is idle, and the one an
+#     Apple DTS engineer says can still run after a force-quit (undocumented).
+#     The one handler is registered for both identifiers, handles any BGTask
+#     (a handler narrowed to BGAppRefreshTask completes a processing task
+#     without running it), and scheduleNextCatchup() submits the processing
+#     request behind the same enable predicate as the refresh one, needing a
+#     network (the launch exists to publish). It adds no resume path: the
+#     launch is a location launch through the significant-change fix
+#     didFinishLaunching's restart delivers (D4).
+check_bgtask_sources() { # <HavenBGTaskHandler.swift>
+  local bgt="$1"
+  _lf=0
+  local view reg sched enabled_line request_line
+  view="$(code_view "$bgt")"
+  grep -qE '^ *static let processingTaskIdentifier = "app\.haven\.resume"$' <<<"$view" ||
+    lfail "$(basename "$bgt") no longer declares 'static let processingTaskIdentifier = \"app.haven.resume\"' — the identifier Info.plist permits"
+  reg="$(fn_slice 'func registerBGTask()' "$bgt" | flat_code)"
+  if ! grep -qF 'for identifier in [Self.taskIdentifier, Self.processingTaskIdentifier] { BGTaskScheduler.shared.register( forTaskWithIdentifier: identifier,' <<<"$reg" ||
+    ! grep -qF 'self.handleBGTask(task)' <<<"$reg" || grep -qF 'as? BGAppRefreshTask' <<<"$view"; then
+    lfail "registerBGTask() no longer registers the one handler for both identifiers and hands it every BGTask — an identifier permitted without a handler is an Apple contract breach, and a handler narrowed to BGAppRefreshTask completes the processing launch without its catch-up"
+  fi
+  sched="$(fn_slice 'func scheduleNextCatchup()' "$bgt")"
+  enabled_line="$(code_line_of 'guard isEnabled\(\) else' <<<"$sched")"
+  request_line="$(code_line_of 'BGProcessingTaskRequest\(identifier: Self\.processingTaskIdentifier\)' <<<"$sched")"
+  if [[ -z "$enabled_line" || -z "$request_line" ]] || (( enabled_line >= request_line )) ||
+    ! grep -qE '^ *processing\.requiresNetworkConnectivity = true$' <<<"$sched" ||
+    ! grep -qE '^ *processing\.requiresExternalPower = false$' <<<"$sched" ||
+    ! grep -qE '^ *let requests: \[BGTaskRequest\] = \[refresh, processing\]$' <<<"$sched" ||
+    ! grep -qF 'try BGTaskScheduler.shared.submit(request)' <<<"$(brace_block 'for request in requests {' <<<"$sched")"; then
+    lfail "scheduleNextCatchup() no longer submits, behind its isEnabled() guard, a BGProcessingTaskRequest for processingTaskIdentifier that needs a network and not external power, beside the refresh request — the processing launch would be lost, run with no network to publish on, or be submitted without background sharing on"
+  fi
+  return "$_lf"
+}
+
+# 9g. The diagnostic record of background starts (2026-12-11), answered on
+#     the session channel as `backgroundStarts`, beside `devicePolicy`. A
+#     start is kept only while resumeConsented() holds, by one writer, in
+#     Haven's own UserDefaults keys; the two record sites are the location
+#     launch (behind the launch rule's guard) and the BGTask handler (behind
+#     its enable re-check); the opt-out's stopMonitoring() forgets every kind
+#     unconditionally; what leaves is a clamped age, never the instant; and
+#     the file that holds the store logs nothing.
+check_background_starts() { # <Runner dir>
+  local dir="$1"
+  _lf=0
+  local sh="${dir}/HavenBackgroundSessionHandler.swift" ad="${dir}/AppDelegate.swift"
+  local bgt="${dir}/HavenBGTaskHandler.swift" slc="${dir}/HavenSLCHandler.swift"
+  local all view rec note handler n guard_line rec_line
+  all="$(for f in "$dir"/*.swift; do code_view "$f"; done)"
+  view="$(code_view "$sh")"
+
+  rec="$(fn_slice '@objc static func record(_ kind: String) {' "$sh" | stmt_lines | sed -E 's/^[0-9]+: //')"
+  [[ "$(head -n1 <<<"$rec")" == 'guard HavenBackgroundSessionHandler.resumeConsented() else { return }' ]] &&
+    grep -qxF 'UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: key(kind))' <<<"$rec" ||
+    lfail "HavenBackgroundStarts.record no longer starts with the resumeConsented() guard before its one write — a start the user has not agreed may resume sharing would be kept"
+  n="$(grep -cF 'haven.background_start.' <<<"$all" || true)"
+  [[ "$n" == "1" ]] && grep -qF '"haven.background_start.' <<<"$view" ||
+    lfail "the background-start key prefix appears ${n} time(s) across the Runner sources, want once, in HavenBackgroundStarts — a second writer bypasses the consent guard and the opt-out clear"
+  n="$(grep -cF 'HavenBackgroundStarts.record(' <<<"$all" || true)"
+  [[ "$n" == "2" ]] ||
+    lfail "HavenBackgroundStarts.record( is called ${n} time(s) across the Runner sources, want 2: the location launch and the BGTask handler"
+  note="$(fn_slice 'func noteLocationLaunch()' "$ad" | stmt_lines)"
+  guard_line="$(stmt_at 'guard Self\.startsLocationLaunch\(' <<<"$note")"
+  rec_line="$(stmt_at 'HavenBackgroundStarts\.record\("location"\)$' <<<"$note")"
+  if [[ -z "$guard_line" || -z "$rec_line" ]] || (( guard_line >= rec_line )); then
+    lfail "noteLocationLaunch() no longer records \"location\" at its own statement depth after the launch rule's guard (guard line ${guard_line:-none}, record ${rec_line:-none}) — every later location event of the process would read as a new launch"
+  fi
+  handler="$(fn_slice 'private func handleBGTask(_ task: BGTask) {' "$bgt" | stmt_lines)"
+  guard_line="$(stmt_at 'guard isEnabled\(\) else' <<<"$handler")"
+  rec_line="$(stmt_at 'HavenBackgroundStarts\.record\(task is BGProcessingTask \? "processing" : "refresh"\)$' <<<"$handler")"
+  if [[ -z "$guard_line" || -z "$rec_line" ]] || (( guard_line >= rec_line )); then
+    lfail "handleBGTask no longer records the task's kind (processing or refresh, by its class) at its own statement depth after its isEnabled() re-check (guard line ${guard_line:-none}, record ${rec_line:-none})"
+  fi
+  fn_slice 'func stopMonitoring()' "$slc" | fn_body | has_unconditional 'HavenBackgroundStarts.clear()' ||
+    lfail "HavenSLCHandler.stopMonitoring() no longer forgets the background starts unconditionally — the record would outlive the opt-out it describes"
+  grep -qF 'ages[kind] = max(0, Int(now - at))' <<<"$view" ||
+    lfail "HavenBackgroundStarts.ages() no longer answers max(0, Int(now - at)) — an instant, or a negative age after the clock was set back, would leave the device"
+  grep -qE '^ *case "backgroundStarts":$' <<<"$view" && grep -qE '^ *result\(HavenBackgroundStarts\.ages\(\)\)$' <<<"$view" &&
+    grep -qE '^ *case "devicePolicy":$' <<<"$view" && grep -qE '^ *result\(Self\.devicePolicy\(\)\)$' <<<"$view" ||
+    lfail "$(basename "$sh") no longer answers backgroundStarts with HavenBackgroundStarts.ages() and devicePolicy with devicePolicy() — the diagnostic report's channel contract"
+  grep -qE '\b(os_log|NSLog|print|debugPrint|dump|debugLog|Logger)\(' <<<"$view" &&
+    lfail "$(basename "$sh") logs — the background starts and the device policy never reach a log (Rule 15)"
   return "$_lf"
 }
 
@@ -2513,8 +2634,9 @@ check_bgtask_main_queue() { # <HavenBGTaskHandler.swift>
 #      (HavenSLCHandler.swift): 200 m only for a user resumeConsented() holds
 #      for and 500 m for everyone else (Rule 10: a receive-only relaunch must
 #      not gain relay contact), a five-minute floor on the monotonic
-#      clock applied after the region re-centres and before the sweep, and a
-#      floor stamped only when Dart answered.
+#      clock applied after the region re-centres and before the sweep, in
+#      each of the three delivery callbacks, and a floor stamped only when
+#      Dart answered.
 check_catchup_floor() { # <HavenSLCHandler.swift>
   local slc="$1"
   _lf=0
@@ -2534,7 +2656,7 @@ check_catchup_floor() { # <HavenSLCHandler.swift>
   grep -qF 'CLOCK_MONOTONIC' <<<"$(fn_slice 'private func catchupDue()' "$slc")" ||
     lfail "catchupDue() no longer reads CLOCK_MONOTONIC — a wall clock set back would stretch the floor"
   local sig body region_line guard_line trig_line
-  for sig in 'didUpdateLocations locations: [CLLocation]) {' 'didExitRegion region: CLRegion) {'; do
+  for sig in 'didUpdateLocations locations: [CLLocation]) {' 'didExitRegion region: CLRegion) {' 'didVisit _: CLVisit) {'; do
     body="$(fn_slice "$sig" "$slc")"
     region_line="$(code_line_of 'refreshRelaunchRegion\(' <<<"$body")"
     guard_line="$(code_line_of 'guard catchupDue\(\) else \{ return \}' <<<"$body")"
@@ -2861,6 +2983,12 @@ check_scene_hops "$SCENE_DELEGATE" "$APP_DELEGATE" || FAILED=1
 check_one_engine "$RUNNER_DIR" "$PLIST" "$PBXPROJ" || FAILED=1
 # 9e. The BGTask launch handler runs on the main queue.
 check_bgtask_main_queue "$BGTASK_HANDLER" || FAILED=1
+# 9f. The BGProcessingTask: both identifiers on the one handler, submitted
+#     behind the same predicate, needing a network.
+check_bgtask_sources "$BGTASK_HANDLER" || FAILED=1
+# 9g. The diagnostic record of background starts, consent-gated and cleared
+#     at opt-out.
+check_background_starts "$RUNNER_DIR" || FAILED=1
 
 # ---------------------------------------------------------------------------
 # 10. BackgroundSharingNotifier: the Dart side must AWAIT arm() (the awaited
@@ -2937,7 +3065,7 @@ code_has 'MethodChannelIosBackgroundSessionService().disarm()' "$CATCHUP_SVC" ||
 check_bg_publish_drive "$BG_PUBLISH_DRIVE" || FAILED=1
 
 # ---------------------------------------------------------------------------
-# 13. The relaunch region must live and die with SLC.
+# 13. The relaunch region, and visits, must live and die with SLC.
 #
 #     SLC is driven by cell-tower transitions, so a terminated app in a
 #     tower-sparse area can travel a long way before the OS calls anything
@@ -3113,7 +3241,7 @@ fi
 # hide under the slack.
 # ---------------------------------------------------------------------------
 self_test() {
-  local -r SELF_TEST_FIXTURES=370
+  local -r SELF_TEST_FIXTURES=405
   local tmp fails=0 checked=0
   tmp="$(mktemp -d)"
   # shellcheck disable=SC2064
@@ -4842,11 +4970,18 @@ class BackgroundBurstCoordinator implements BurstSink {
   # --- check_relaunch_region ------------------------------------------------
   local swift_start='  func startMonitoring() {
     guard isEnabled() else { return }
+    guard locationManager.authorizationStatus == .authorizedAlways else { return }
     locationManager.startMonitoringSignificantLocationChanges()
+    if HavenBackgroundSessionHandler.resumeConsented() {
+      locationManager.startMonitoringVisits()
+    } else {
+      locationManager.stopMonitoringVisits()
+    }
     refreshRelaunchRegion(around: locationManager.location)
   }'
   local swift_stop='  func stopMonitoring() {
     locationManager.stopMonitoringSignificantLocationChanges()
+    locationManager.stopMonitoringVisits()
     stopRelaunchRegion()
     endBackgroundTask()
   }'
@@ -4869,11 +5004,17 @@ class BackgroundBurstCoordinator implements BurstSink {
   local swift_log='  private func debugLog(_ message: String) {
     NSLog("[HavenSLC] %@", message)
   }'
+  local swift_visit='  func locationManager(_ manager: CLLocationManager, didVisit _: CLVisit) {
+    guard isEnabled() else { return }
+    refreshRelaunchRegion(around: manager.location)
+    beginCatchupWindow()
+    triggerDartCatchup()
+  }'
 
-  _swift() { # <label> <want-rc> <start> <stop> <arm> <exit> <log>
+  _swift() { # <label> <want-rc> <start> <stop> <arm> <exit> <log> [<visit>]
     local got=0
-    printf 'final class HavenSLCHandler {\n%s\n%s\n%s\n%s\n%s\n}\n' \
-      "$3" "$4" "$5" "$6" "$7" >"${tmp}/HavenSLCHandler.swift"
+    printf 'final class HavenSLCHandler {\n%s\n%s\n%s\n%s\n%s\n%s\n}\n' \
+      "$3" "$4" "$5" "$6" "$7" "${8-$swift_visit}" >"${tmp}/HavenSLCHandler.swift"
     ( check_relaunch_region "${tmp}/HavenSLCHandler.swift" ) >/dev/null 2>&1 || got=$?
     _record "$1" "$2" "${got}"
   }
@@ -4881,15 +5022,11 @@ class BackgroundBurstCoordinator implements BurstSink {
   _swift 'region: today'"'"'s tree passes' 0 \
     "${swift_start}" "${swift_stop}" "${swift_arm}" "${swift_exit}" "${swift_log}"
   _swift 'region: startMonitoring stops arming it' 1 \
-    '  func startMonitoring() {
-    guard isEnabled() else { return }
-    locationManager.startMonitoringSignificantLocationChanges()
-  }' "${swift_stop}" "${swift_arm}" "${swift_exit}" "${swift_log}"
+    "${swift_start/    refreshRelaunchRegion(around: locationManager.location)
+/}" "${swift_stop}" "${swift_arm}" "${swift_exit}" "${swift_log}"
   _swift 'region: stopMonitoring stops releasing it (survives opt-out)' 1 \
-    "${swift_start}" '  func stopMonitoring() {
-    locationManager.stopMonitoringSignificantLocationChanges()
-    endBackgroundTask()
-  }' "${swift_arm}" "${swift_exit}" "${swift_log}"
+    "${swift_start}" "${swift_stop/    stopRelaunchRegion()
+/}" "${swift_arm}" "${swift_exit}" "${swift_log}"
   _swift 'region: arming no longer re-reads the consent predicate' 1 \
     "${swift_start}" "${swift_stop}" '  private func refreshRelaunchRegion(around location: CLLocation?) {
     guard locationManager.authorizationStatus == .authorizedAlways,
@@ -4935,6 +5072,50 @@ class BackgroundBurstCoordinator implements BurstSink {
     '  private func debugLog(_ message: String) {
     debugLog("exited at \(location.coordinate)")
   }'
+  local visit_on='    if HavenBackgroundSessionHandler.resumeConsented() {
+      locationManager.startMonitoringVisits()
+    } else {
+      locationManager.stopMonitoringVisits()
+    }
+'
+  _swift 'visits: started for every user, consented or not' 1 \
+    "${swift_start/"${visit_on}"/    locationManager.startMonitoringVisits()
+}" "${swift_stop}" "${swift_arm}" "${swift_exit}" "${swift_log}"
+  _swift 'visits: left running when the consent is gone' 1 \
+    "${swift_start/    \} else \{
+      locationManager.stopMonitoringVisits()
+    \}/    \}}" "${swift_stop}" "${swift_arm}" "${swift_exit}" "${swift_log}"
+  _swift 'visits: never started' 1 \
+    "${swift_start/"${visit_on}"/}" "${swift_stop}" "${swift_arm}" "${swift_exit}" "${swift_log}"
+  _swift 'visits: started ahead of the Always guard' 1 \
+    "$(_lit "$(_lit "${swift_start}" "${visit_on}" '')" '    guard locationManager.authorizationStatus' "${visit_on}"'    guard locationManager.authorizationStatus')" \
+    "${swift_stop}" "${swift_arm}" "${swift_exit}" "${swift_log}"
+  _swift 'visits: started at a second site' 1 \
+    "${swift_start}" "${swift_stop}" "${swift_arm}" "${swift_exit}" "${swift_log}" \
+    "${swift_visit/    guard isEnabled() else \{ return \}/    guard isEnabled() else \{ return \}
+    manager.startMonitoringVisits()}"
+  _swift 'visits: stopMonitoring leaves them running (survive opt-out)' 1 \
+    "${swift_start}" "${swift_stop/    locationManager.stopMonitoringVisits()
+/}" "${swift_arm}" "${swift_exit}" "${swift_log}"
+  _swift 'visits: stopMonitoring stops them only in a branch' 1 \
+    "${swift_start}" "${swift_stop/    locationManager.stopMonitoringVisits()/    if isEnabled() \{ locationManager.stopMonitoringVisits() \}}" \
+    "${swift_arm}" "${swift_exit}" "${swift_log}"
+  _swift 'visits: no didVisit delegate at all' 1 \
+    "${swift_start}" "${swift_stop}" "${swift_arm}" "${swift_exit}" "${swift_log}" ''
+  _swift 'visits: the visit named, so it can be read' 1 \
+    "${swift_start}" "${swift_stop}" "${swift_arm}" "${swift_exit}" "${swift_log}" \
+    "${swift_visit/didVisit _: CLVisit/didVisit visit: CLVisit}"
+  _swift 'visits: its arrival read' 1 \
+    "${swift_start}" "${swift_stop}" "${swift_arm}" "${swift_exit}" "${swift_log}" \
+    "${swift_visit}
+  private var lastArrival: Date? { manager.lastVisit?.arrivalDate }"
+  _swift 'visits: the wake no longer re-checks the consent' 1 \
+    "${swift_start}" "${swift_stop}" "${swift_arm}" "${swift_exit}" "${swift_log}" \
+    "${swift_visit/    guard isEnabled() else \{ return \}
+/}"
+  _swift 'visits: the wake bypasses the receive-only Dart channel' 1 \
+    "${swift_start}" "${swift_stop}" "${swift_arm}" "${swift_exit}" "${swift_log}" \
+    "${swift_visit/    triggerDartCatchup()/    publishLocationDirectly()}"
 
   # --- check_arm_tier_policy ------------------------------------------------
   #
@@ -6547,6 +6728,7 @@ P3_PROVEN_BY_HOST=1" "${p3_probe}" "${p3_drive}" "${p3_constants}"
     locationStreamHandler.launchedForLocation = true
     locationStreamHandler.beginLaunchWindow()
     locationStreamHandler.notifyLocationLaunch()
+    HavenBackgroundStarts.record("location")
   }
 
   @objc(startsLocationLaunchWithForegroundSeen:noted:)
@@ -6579,6 +6761,14 @@ P3_PROVEN_BY_HOST=1" "${p3_probe}" "${p3_drive}" "${p3_constants}"
 
   func locationManager(_ manager: CLLocationManager, didExitRegion region: CLRegion) {
     guard isEnabled(), region.identifier == Self.relaunchRegionIdentifier else { return }
+    onLocationEvent?()
+    refreshRelaunchRegion(around: manager.location)
+    guard catchupDue() else { return }
+    triggerDartCatchup()
+  }
+
+  func locationManager(_ manager: CLLocationManager, didVisit _: CLVisit) {
+    guard isEnabled() else { return }
     onLocationEvent?()
     refreshRelaunchRegion(around: manager.location)
     guard catchupDue() else { return }
@@ -6755,6 +6945,11 @@ P3_PROVEN_BY_HOST=1" "${p3_probe}" "${p3_drive}" "${p3_constants}"
   _relaunch 'location launch: a region exit no longer reported' 1 "${fx_ad}" \
     "$(_lit "${fx_slc}" '    onLocationEvent?()
     refreshRelaunchRegion(around: manager.location)' '    refreshRelaunchRegion(around: manager.location)')"
+  _relaunch 'location launch: a visit no longer reported' 1 "${fx_ad}" \
+    "$(_lit "${fx_slc}" '    guard isEnabled() else { return }
+    onLocationEvent?()
+    refreshRelaunchRegion(around: manager.location)' '    guard isEnabled() else { return }
+    refreshRelaunchRegion(around: manager.location)')"
   _relaunch 'location launch: reported before the enable check' 1 "${fx_ad}" \
     "$(_lit "${fx_slc}" '    guard isEnabled() else { return }
     onLocationEvent?()' '    onLocationEvent?()
@@ -6966,6 +7161,171 @@ P3_PROVEN_BY_HOST=1" "${p3_probe}" "${p3_drive}" "${p3_constants}"
 
   func registerBGTask() {')"
 
+  # --- check_bgtask_sources (9f) ---------------------------------------------
+  local fx_src='final class HavenBGTaskHandler {
+  static let taskIdentifier = "app.haven.catchup"
+  static let processingTaskIdentifier = "app.haven.resume"
+
+  func registerBGTask() {
+    for identifier in [Self.taskIdentifier, Self.processingTaskIdentifier] {
+      BGTaskScheduler.shared.register(
+        forTaskWithIdentifier: identifier,
+        using: .main
+      ) { [weak self] task in
+        guard let self = self else {
+          task.setTaskCompleted(success: false)
+          return
+        }
+        self.handleBGTask(task)
+      }
+    }
+  }
+
+  func scheduleNextCatchup() {
+    guard isEnabled() else {
+      return
+    }
+    let refresh = BGAppRefreshTaskRequest(identifier: Self.taskIdentifier)
+    let processing = BGProcessingTaskRequest(identifier: Self.processingTaskIdentifier)
+    processing.requiresNetworkConnectivity = true
+    processing.requiresExternalPower = false
+    let requests: [BGTaskRequest] = [refresh, processing]
+    for request in requests {
+      do {
+        try BGTaskScheduler.shared.submit(request)
+      } catch {
+      }
+    }
+  }
+}'
+  _bgq 'BGTask queue: one site looping over both identifiers passes' 0 "${fx_src}"
+  _src() { # <label> <want-rc> <HavenBGTaskHandler.swift>
+    local got=0
+    printf '%s\n' "$3" >"${tmp}/HavenBGTaskHandler.swift"
+    ( check_bgtask_sources "${tmp}/HavenBGTaskHandler.swift" ) >/dev/null 2>&1 || got=$?
+    _record "$1" "$2" "${got}"
+  }
+  _src 'BGTask sources: today'"'"'s tree passes' 0 "${fx_src}"
+  _src 'BGTask sources: the processing identifier drifts from Info.plist' 1 \
+    "$(_lit "${fx_src}" '"app.haven.resume"' '"app.haven.process"')"
+  _src 'BGTask sources: only the refresh identifier registered' 1 \
+    "$(_lit "${fx_src}" '[Self.taskIdentifier, Self.processingTaskIdentifier]' '[Self.taskIdentifier]')"
+  _src 'BGTask sources: the handler narrowed to a refresh task' 1 \
+    "$(_lit "$(_lit "${fx_src}" '        guard let self = self else {' '        guard let self = self, let refreshTask = task as? BGAppRefreshTask else {')" '        self.handleBGTask(task)' '        self.handleBGTask(refreshTask)')"
+  _src 'BGTask sources: the processing request built ahead of the enable guard' 1 \
+    "$(_lit "$(_lit "${fx_src}" '    let processing = BGProcessingTaskRequest(identifier: Self.processingTaskIdentifier)
+' '')" '    guard isEnabled() else {' '    let processing = BGProcessingTaskRequest(identifier: Self.processingTaskIdentifier)
+    guard isEnabled() else {')"
+  _src 'BGTask sources: the processing task runs with no network' 1 \
+    "$(_lit "${fx_src}" 'requiresNetworkConnectivity = true' 'requiresNetworkConnectivity = false')"
+  _src 'BGTask sources: the processing task waits for external power' 1 \
+    "$(_lit "${fx_src}" 'requiresExternalPower = false' 'requiresExternalPower = true')"
+  _src 'BGTask sources: the processing request never submitted' 1 \
+    "$(_lit "${fx_src}" '= [refresh, processing]' '= [refresh]')"
+
+  # --- check_background_starts (9g) ------------------------------------------
+  local fx_st_sh='final class HavenBackgroundSessionHandler: NSObject {
+  func register(with messenger: FlutterBinaryMessenger) {
+    channel.setMethodCallHandler { [weak self] call, result in
+      switch call.method {
+      case "devicePolicy":
+        result(Self.devicePolicy())
+      case "backgroundStarts":
+        result(HavenBackgroundStarts.ages())
+      default:
+        result(FlutterMethodNotImplemented)
+      }
+    }
+  }
+}
+
+@objc(HavenBackgroundStarts)
+final class HavenBackgroundStarts: NSObject {
+  private static func key(_ kind: String) -> String {
+    "haven.background_start.\(kind)"
+  }
+
+  @objc static func record(_ kind: String) {
+    guard HavenBackgroundSessionHandler.resumeConsented() else { return }
+    UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: key(kind))
+  }
+
+  @objc static func ages() -> [String: Any] {
+    let now = Date().timeIntervalSince1970
+    var ages: [String: Any] = [:]
+    for kind in kinds {
+      if let at = UserDefaults.standard.object(forKey: key(kind)) as? Double {
+        ages[kind] = max(0, Int(now - at))
+      } else {
+        ages[kind] = NSNull()
+      }
+    }
+    return ages
+  }
+}'
+  local fx_st_bgt='final class HavenBGTaskHandler {
+  private func handleBGTask(_ task: BGTask) {
+    scheduleNextCatchup()
+    guard isEnabled() else {
+      task.setTaskCompleted(success: true)
+      return
+    }
+    HavenBackgroundStarts.record(task is BGProcessingTask ? "processing" : "refresh")
+    triggerDartCatchup()
+  }
+}'
+  local fx_st_slc='final class HavenSLCHandler: NSObject, CLLocationManagerDelegate {
+  func stopMonitoring() {
+    locationManager.stopMonitoringSignificantLocationChanges()
+    HavenBackgroundStarts.clear()
+  }
+}'
+  _starts() { # <label> <want-rc> [<session handler>] [<BGTask handler>] [<SLC handler>] [<AppDelegate>]
+    local got=0 d="${tmp}/runner9g"
+    rm -rf "$d"
+    mkdir -p "$d"
+    printf '%s\n' "${3:-$fx_st_sh}" >"$d/HavenBackgroundSessionHandler.swift"
+    printf '%s\n' "${4:-$fx_st_bgt}" >"$d/HavenBGTaskHandler.swift"
+    printf '%s\n' "${5:-$fx_st_slc}" >"$d/HavenSLCHandler.swift"
+    printf '%s\n' "${6:-$fx_ad}" >"$d/AppDelegate.swift"
+    ( check_background_starts "$d" ) >/dev/null 2>&1 || got=$?
+    _record "$1" "$2" "${got}"
+  }
+  _starts 'background starts: today'"'"'s tree passes' 0
+  _starts 'background starts: kept without the consent' 1 \
+    "$(_lit "${fx_st_sh}" '    guard HavenBackgroundSessionHandler.resumeConsented() else { return }
+' '')"
+  _starts 'background starts: a second writer of the key' 1 "" "" "" \
+    "$(_lit "${fx_ad}" '    HavenBackgroundStarts.record("location")' '    HavenBackgroundStarts.record("location")
+    UserDefaults.standard.set(0, forKey: "haven.background_start.location")')"
+  _starts 'background starts: the location launch recorded above its guard' 1 "" "" "" \
+    "$(_lit "$(_lit "${fx_ad}" '    HavenBackgroundStarts.record("location")
+' '')" '    guard Self.startsLocationLaunch(' '    HavenBackgroundStarts.record("location")
+    guard Self.startsLocationLaunch(')"
+  _starts 'background starts: the location launch not recorded' 1 "" "" "" \
+    "$(_lit "${fx_ad}" '    HavenBackgroundStarts.record("location")
+' '')"
+  _starts 'background starts: a BGTask recorded ahead of the enable re-check' 1 "" \
+    "$(_lit "$(_lit "${fx_st_bgt}" '    HavenBackgroundStarts.record(task is BGProcessingTask ? "processing" : "refresh")
+' '')" '    guard isEnabled() else {' '    HavenBackgroundStarts.record(task is BGProcessingTask ? "processing" : "refresh")
+    guard isEnabled() else {')"
+  _starts 'background starts: every BGTask recorded as a refresh' 1 "" \
+    "$(_lit "${fx_st_bgt}" '(task is BGProcessingTask ? "processing" : "refresh")' '("refresh")')"
+  _starts 'background starts: kept past the opt-out' 1 "" "" \
+    "$(_lit "${fx_st_slc}" '    HavenBackgroundStarts.clear()
+' '')"
+  _starts 'background starts: cleared at opt-out only in a branch' 1 "" "" \
+    "$(_lit "${fx_st_slc}" '    HavenBackgroundStarts.clear()' '    if isEnabled() { HavenBackgroundStarts.clear() }')"
+  _starts 'background starts: the instant answered instead of the age' 1 \
+    "$(_lit "${fx_st_sh}" '        ages[kind] = max(0, Int(now - at))' '        ages[kind] = at')"
+  _starts 'background starts: the channel no longer answers them' 1 \
+    "$(_lit "${fx_st_sh}" '      case "backgroundStarts":
+        result(HavenBackgroundStarts.ages())
+' '')"
+  _starts 'background starts: the store logs' 1 \
+    "$(_lit "${fx_st_sh}" '    UserDefaults.standard.set(Date()' '    print(kind)
+    UserDefaults.standard.set(Date()')"
+
   # --- check_catchup_floor (13b) ---------------------------------------------
   local cf_body='  private static let relaunchRegionRadiusMeters: CLLocationDistance = 200
   private static let receiveOnlyRegionRadiusMeters: CLLocationDistance = 500
@@ -6990,6 +7350,14 @@ P3_PROVEN_BY_HOST=1" "${p3_probe}" "${p3_drive}" "${p3_constants}"
 
   func locationManager(_ manager: CLLocationManager, didExitRegion region: CLRegion) {
     guard isEnabled(), region.identifier == Self.relaunchRegionIdentifier else { return }
+    refreshRelaunchRegion(around: manager.location)
+    guard catchupDue() else { return }
+    beginCatchupWindow()
+    triggerDartCatchup()
+  }
+
+  func locationManager(_ manager: CLLocationManager, didVisit _: CLVisit) {
+    guard isEnabled() else { return }
     refreshRelaunchRegion(around: manager.location)
     guard catchupDue() else { return }
     beginCatchupWindow()
@@ -7031,6 +7399,11 @@ P3_PROVEN_BY_HOST=1" "${p3_probe}" "${p3_drive}" "${p3_constants}"
     "${cf_body/    refreshRelaunchRegion(around: manager.location)
     guard catchupDue() else \{ return \}/    guard catchupDue() else \{ return \}
     refreshRelaunchRegion(around: manager.location)}"
+  _floor 'catch-up floor: the visit wake sweeps unthrottled' 1 \
+    "$(_lit "${cf_body}" '    guard isEnabled() else { return }
+    refreshRelaunchRegion(around: manager.location)
+    guard catchupDue() else { return }' '    guard isEnabled() else { return }
+    refreshRelaunchRegion(around: manager.location)')"
   _floor 'catch-up floor: the SLC wake sweeps unthrottled' 1 \
     "${cf_body/    refreshRelaunchRegion(around: locations.last)
     guard catchupDue() else \{ return \}/    refreshRelaunchRegion(around: locations.last)}"
@@ -7171,4 +7544,4 @@ if [[ "$FAILED" -ne 0 ]]; then
   echo "iOS background publish guard FAILED — see failures above." >&2
   exit 1
 fi
-echo "OK: iOS background publish invariants hold (plist mode, one stream boundary per platform, toggle-keyed iOS route with a background branch that cannot fall through to the one-shot, native owner's session shape + two accuracy tiers + sink-only refusals + transient-error filter + only-Best cache in all three copies, bounded anchor staleness in both the controller and the serving path, fail-closed background-launch provider guard, C4 watcher + its opt-out release issued on every path, burst plane entered only from the running process and native wakes with one receive-only door into Dart, presence-only logs, tier-based session/indicator policy with a session-scoped confirmation and an unconditional disarm, AppDelegate wiring order on the one engine's messenger every launch reaches, scene callbacks routed to the app delegate with super, one engine and one kept controller with no storyboard and one scene, a main-queue BGTask handler, unfaked bg-publish drive, background-capable stream established before the drive backgrounds the app, P2c's receive oracle read from the subscription count and never from the paused flag and P2d's from the persisted last-known store, each with its terminal proof printed after the assertion it stands for, relaunch region coupled to SLC at 200 m (500 m without the current consent) with a monotonic five-minute catch-up floor stamped only when Dart answered, a background-launch start gate refusing every background start but a location launch's — the first location event before any scene came to the front, once per process — under Always and the current disclosure, with one Dart start site and one consent predicate across Swift and Dart, stream and network-change handlers and the scene delegate compiled into the Xcode project, every leg's drive Timeout inside its own per-attempt retry deadline, one poll-path receive cadence across the product and the drive, the poll path's sweep declaring itself a background wake so the C3 consent chokepoint applies, every poll leg held at the when-in-use grant P2d's attribution depends on, and P3's settle window measured by the same numbers from both sides with a host-side wire oracle that outlives the app, two controls it cannot read nothing through — one that the relay answers at all, one that it still serves the kind the window is read for — and a completion-gate excuse of exactly two markers from exactly one source)."
+echo "OK: iOS background publish invariants hold (plist mode, one stream boundary per platform, toggle-keyed iOS route with a background branch that cannot fall through to the one-shot, native owner's session shape + two accuracy tiers + sink-only refusals + transient-error filter + only-Best cache in all three copies, bounded anchor staleness in both the controller and the serving path, fail-closed background-launch provider guard, C4 watcher + its opt-out release issued on every path, burst plane entered only from the running process and native wakes with one receive-only door into Dart, presence-only logs, tier-based session/indicator policy with a session-scoped confirmation and an unconditional disarm, AppDelegate wiring order on the one engine's messenger every launch reaches, scene callbacks routed to the app delegate with super, one engine and one kept controller with no storyboard and one scene, a main-queue BGTask handler registered for both identifiers with a networked processing request behind the same predicate, a consent-gated record of background starts cleared at opt-out, unfaked bg-publish drive, background-capable stream established before the drive backgrounds the app, P2c's receive oracle read from the subscription count and never from the paused flag and P2d's from the persisted last-known store, each with its terminal proof printed after the assertion it stands for, relaunch region coupled to SLC at 200 m (500 m without the current consent) and visits coupled to it under the current consent with the visit never read with a monotonic five-minute catch-up floor stamped only when Dart answered, a background-launch start gate refusing every background start but a location launch's — the first location event before any scene came to the front, once per process — under Always and the current disclosure, with one Dart start site and one consent predicate across Swift and Dart, stream and network-change handlers and the scene delegate compiled into the Xcode project, every leg's drive Timeout inside its own per-attempt retry deadline, one poll-path receive cadence across the product and the drive, the poll path's sweep declaring itself a background wake so the C3 consent chokepoint applies, every poll leg held at the when-in-use grant P2d's attribution depends on, and P3's settle window measured by the same numbers from both sides with a host-side wire oracle that outlives the app, two controls it cannot read nothing through — one that the relay answers at all, one that it still serves the kind the window is read for — and a completion-gate excuse of exactly two markers from exactly one source)."

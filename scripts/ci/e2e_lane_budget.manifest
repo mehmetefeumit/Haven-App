@@ -397,9 +397,21 @@ persist-read */revoke_background_persisted#1/timeout:ADB_READ_SECS#4 within pers
 persist */revoke_background_persisted#1/sleep:1#2 charge PERSIST_TIMEOUT + ADB_READ_SECS + 1
 # The one second that keeps the revoke's write out of the second read before it.
 persist-gap */revoke_background_persisted#1/sleep:1#1 charge 1
+# W and W2: after Task Manager's Stop, a wall-clock wait for the service to go.
+stop-read */stop_app#*/service_foreground#1/timeout:ADB_READ_SECS#1 within stop each read runs inside the stop loop's own window, which charges the last one
+stop */stop_app#*/sleep:2#1 charge STOP_TIMEOUT + ADB_READ_SECS + 2
+# Force-run rounds in a wall-clock window. A round is the check the caller
+# hands in (one read at most, which this analysis cannot follow through "$@"),
+# the job read, the run and its plain-form retry, and the gap. Every round but
+# the last falls inside the window; the last can start just before its bound
+# and run whole, so its three reads are charged once each and its check and
+# the one after the window in the gap's charge.
+force-read */force_run_watchdog#*/*/timeout:ADB_READ_SECS#* charge ADB_READ_SECS once the window holds every round but the last, whose reads these are
+force */force_run_watchdog#*/sleep:FORCE_RUN_ROUND_SECS#1 charge WATCHDOG_TIMEOUT + FORCE_RUN_ROUND_SECS + 2 * ADB_READ_SECS
 # One bounded adb read each: the service, the grant, the notice, the crash
 # buffer, the AVD name, the power-off, the process id, adbd's restart as root,
-# and the permission store's path, its first modification time and the revoke.
+# the permission store's path, its first modification time and the revoke, the
+# stop, the watchdog's job, the notice's record and the notice latch.
 adb-read */timeout:ADB_READ_SECS#* charge ADB_READ_SECS
 
 # ---------------------------------------------------------------------------

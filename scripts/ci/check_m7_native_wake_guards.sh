@@ -104,11 +104,11 @@
 # red. On an intentional M7-E rollback (plan §7) checks 14a/14f/14g/14h/14i are
 # reverted together with the code they pin; on an intentional live-sync
 # rollback (M11 plan §8) 14b is reverted with the `defaultValue: false` it
-# pins. 14d is rollback-independent. Checks 14c, 14e and 14j-14o pin the
+# pins. 14d is rollback-independent. Checks 14c, 14e and 14j-14p pin the
 # Android boot/update resume (owner-directed 2026-11-26, OD-R2/OD-R3):
 # BootResumeReceiver in place of the plugin's RebootReceiver, the resume rule's
 # preference keys, the notice's fixed text, and the system-start gate ahead of
-# every bit of work in the foreground-service task. `liveSyncEnabled`
+# every bit of work in the foreground-service task, and the resume watchdog. `liveSyncEnabled`
 # defaults to `true` since M11 Phase B (the persistent live-sync engine is LIVE
 # in production) and is pinned by 14b — a `bool.fromEnvironment('HAVEN_LIVE_SYNC',
 # defaultValue: true)` const.
@@ -156,6 +156,8 @@ RESUME_RULE_KT="${KOTLIN_DIR}/ResumeRule.kt"
 BOOT_RECEIVER_KT="${KOTLIN_DIR}/BootResumeReceiver.kt"
 RESUME_NOTICE_KT="${KOTLIN_DIR}/ResumeNotice.kt"
 BG_LOCATION_KT="${KOTLIN_DIR}/BackgroundLocation.kt"
+RESUME_WATCHDOG_KT="${KOTLIN_DIR}/ResumeWatchdog.kt"
+SYSTEM_RESTRICTIONS_KT="${KOTLIN_DIR}/SystemRestrictions.kt"
 RESUME_GATE_DART="${REPO_ROOT}/haven/lib/src/services/background_resume_gate.dart"
 TASK_DART="${REPO_ROOT}/haven/lib/src/services/background_location_task.dart"
 LOCATION_CONSTS="${REPO_ROOT}/haven/lib/src/constants/location.dart"
@@ -1595,19 +1597,33 @@ for f in "$SLC" "$BGT"; do
 done
 
 # ---------------------------------------------------------------------------
-# 5. BGTask identifier parity: HavenBGTaskHandler.taskIdentifier MUST equal an
-#    Info.plist BGTaskSchedulerPermittedIdentifiers entry (xmllint = XML-comment
-#    safe; fixed-string compare = no regex-metachar leniency).
+# 5. BGTask identifier parity: HavenBGTaskHandler.taskIdentifier (the refresh
+#    task) and .processingTaskIdentifier (the processing task, 2026-12-11) are
+#    EXACTLY the Info.plist BGTaskSchedulerPermittedIdentifiers entries, and
+#    UIBackgroundModes names `fetch` and `processing`, the modes they need
+#    (xmllint = XML-comment safe; whole-line fixed-string compare = no
+#    regex-metachar or substring leniency). A permitted identifier with no
+#    handler, or a registered one not permitted, breaks Apple's contract.
 # ---------------------------------------------------------------------------
-swift_id="$(swift_str_value 'static let taskIdentifier' "$BGT")"
-if [[ -z "$swift_id" ]]; then
-  fail "could not extract HavenBGTaskHandler.taskIdentifier from $BGT"
-else
-  plist_ids="$(xmllint --nonet --xpath "//key[text()='BGTaskSchedulerPermittedIdentifiers']/following-sibling::array[1]/string/text()" "$PLIST" 2>/dev/null)"
-  if ! grep -qF -- "$swift_id" <<<"$plist_ids"; then
-    fail "BGTask identifier \"$swift_id\" (Swift) is NOT in Info.plist BGTaskSchedulerPermittedIdentifiers (comment-safe check) — a launch crash on device"
+plist_ids="$(xmllint --nonet --xpath "//key[text()='BGTaskSchedulerPermittedIdentifiers']/following-sibling::array[1]/string/text()" "$PLIST" 2>/dev/null)"
+swift_ids=""
+for decl in 'static let taskIdentifier' 'static let processingTaskIdentifier'; do
+  swift_id="$(swift_str_value "$decl" "$BGT")"
+  if [[ -z "$swift_id" ]]; then
+    fail "could not extract HavenBGTaskHandler.${decl#static let } from $BGT"
+  else
+    swift_ids+="${swift_id}"$'\n'
+    grep -qxF -- "$swift_id" <<<"$plist_ids" ||
+      fail "BGTask identifier \"$swift_id\" (Swift) is NOT in Info.plist BGTaskSchedulerPermittedIdentifiers (comment-safe check) — a launch crash on device"
   fi
-fi
+done
+[[ "$(sort <<<"$plist_ids")" == "$(sed '/^$/d' <<<"$swift_ids" | sort)" ]] ||
+  fail "Info.plist BGTaskSchedulerPermittedIdentifiers ($(tr '\n' ' ' <<<"$plist_ids")) is not exactly the two HavenBGTaskHandler identifiers — every permitted identifier needs a registered handler"
+plist_modes="$(xmllint --nonet --xpath "//key[text()='UIBackgroundModes']/following-sibling::array[1]/string/text()" "$PLIST" 2>/dev/null)"
+for mode in fetch processing; do
+  grep -qxF -- "$mode" <<<"$plist_modes" ||
+    fail "Info.plist UIBackgroundModes lacks '${mode}' — the $([[ "$mode" == fetch ]] && echo 'refresh' || echo 'processing') task never runs (found: $(tr '\n' ' ' <<<"${plist_modes:-none}"))"
+done
 
 # ---------------------------------------------------------------------------
 # 6. SLC + BGTask teardown channels bound (by VALUE) to their OWN distinct
@@ -1946,7 +1962,8 @@ fi
 # 14l. The resume path logs nothing (Rule 15) and the notice shows fixed text:
 #      every title/text the builder sets is a R.string resource, never a value
 #      assembled at runtime.
-for f in "$BOOT_RESUME_KT" "$RESUME_RULE_KT" "$BOOT_RECEIVER_KT" "$RESUME_NOTICE_KT" "$BG_LOCATION_KT"; do
+for f in "$BOOT_RESUME_KT" "$RESUME_RULE_KT" "$BOOT_RECEIVER_KT" "$RESUME_NOTICE_KT" "$BG_LOCATION_KT" \
+  "$RESUME_WATCHDOG_KT" "$SYSTEM_RESTRICTIONS_KT"; do
   if [[ ! -f "$f" ]]; then
     fail "14l: expected file not found: $f"
     continue
@@ -2003,9 +2020,27 @@ stop_dart="$(fn_slice 'static Future<void> _stopService() async {' "$MGR")"
 grep -A1 -F 'if (!isRunning) {' <<<"$stop_dart" | grep -qF 'await _markStopped();' ||
   fail "14o: $(basename "$MGR") _stopService no longer records the stop when no service is running"
 
+# 14p. The resume watchdog restarts sharing by the boot path's own rule, is
+#      armed at every start of the sharing task, and waits on no constraint (a
+#      constraint only delays the restart). A task start clears the notice
+#      latch before it arms, so each stop owes the user one notice again.
+watch_kt="$(fn_slice 'override suspend fun doWork()' "$RESUME_WATCHDOG_KT")"
+grep -qF 'if (!BootResume.watch(applicationContext)) {' <<<"$watch_kt" &&
+  grep -qF 'cancelUniqueWork(UNIQUE_NAME)' <<<"$watch_kt" ||
+  fail "14p: ResumeWatchdog.doWork no longer applies BootResume.watch and cancels itself when it says the service was stopped on purpose"
+code_has 'ExistingPeriodicWorkPolicy.KEEP' "$RESUME_WATCHDOG_KT" ||
+  fail "14p: ResumeWatchdog is not enqueued with KEEP — re-arming at every task start would push its next run back"
+code_has 'setConstraints' "$RESUME_WATCHDOG_KT" &&
+  fail "14p: ResumeWatchdog sets a constraint — a restart owed now would wait on it"
+task_start="$(fn_slice 'override fun onTaskStart(' "$BG_LOCATION_KT")"
+clear_line="$(grep -nF 'ResumeState.setNoticePosted(ResumeState.open(ctx), false)' <<<"$task_start" | head -1 | cut -d: -f1)"
+arm_line="$(grep -nF 'ResumeWatchdog.arm(ctx)' <<<"$task_start" | head -1 | cut -d: -f1)"
+[[ -n "$clear_line" && -n "$arm_line" && "$clear_line" -lt "$arm_line" ]] ||
+  fail "14p: BackgroundLocation.kt onTaskStart no longer clears the notice latch and then arms ResumeWatchdog"
+
 # ---------------------------------------------------------------------------
 if [[ "$FAILED" -ne 0 ]]; then
   echo "M7 native-wake guard FAILED — see failures above." >&2
   exit 1
 fi
-echo "OK: M7 native-wake structural invariants hold (13 checks + the 9b dependency-surface scan + 9 released-state pins + 6 Android resume pins)."
+echo "OK: M7 native-wake structural invariants hold (13 checks + the 9b dependency-surface scan + 9 released-state pins + 7 Android resume pins)."

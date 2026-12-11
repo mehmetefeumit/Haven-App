@@ -13,8 +13,10 @@ import 'package:haven/src/providers/live_sync_provider.dart';
 import 'package:haven/src/providers/location_access_provider.dart';
 import 'package:haven/src/providers/own_reachability_provider.dart';
 import 'package:haven/src/providers/relay_status_provider.dart';
+import 'package:haven/src/services/android_background_location.dart';
 import 'package:haven/src/services/circle_service.dart';
 import 'package:haven/src/services/clock_skew_detector.dart';
+import 'package:haven/src/services/ios_background_session_service.dart';
 import 'package:haven/src/services/relay_service.dart' show InboxRead;
 
 import '../helpers/diagnostic_report_vocabulary.dart';
@@ -30,6 +32,8 @@ DiagnosticReport report({
   DisclosureState backgroundDisclosure = DisclosureState.current,
   BatteryOptimization batteryOptimization = BatteryOptimization.notApplied,
   OwnReachability reachability = OwnReachability.ready,
+  IosBackgroundLaunches? iosBackground,
+  AndroidSystemState? androidSystem,
   CountBucket? circles = CountBucket.aFew,
   CountBucket? invitations = CountBucket.none,
   Map<CircleRecoveryCause, CountBucket> circleCauses = const {},
@@ -51,6 +55,8 @@ DiagnosticReport report({
   backgroundDisclosure: backgroundDisclosure,
   batteryOptimization: batteryOptimization,
   reachability: reachability,
+  iosBackground: iosBackground,
+  androidSystem: androidSystem,
   circles: circles,
   invitations: invitations,
   circleCauses: circleCauses,
@@ -61,6 +67,32 @@ DiagnosticReport report({
   relayHolds: relayHolds,
   relayCells: relayCells,
   inboxReads: inboxReads,
+);
+
+IosBackgroundLaunches ios({
+  IosBackgroundRefresh backgroundRefresh = IosBackgroundRefresh.available,
+  bool? lowPowerMode = false,
+  AgeBucket? lastLocationStart = AgeBucket.underAnHour,
+  AgeBucket? lastRefreshStart = AgeBucket.underADay,
+  AgeBucket? lastProcessingStart = AgeBucket.never,
+}) => IosBackgroundLaunches(
+  backgroundRefresh: backgroundRefresh,
+  lowPowerMode: lowPowerMode,
+  lastLocationStart: lastLocationStart,
+  lastRefreshStart: lastRefreshStart,
+  lastProcessingStart: lastProcessingStart,
+);
+
+AndroidSystemState androidSystem({
+  AndroidSystemFlag backgroundRestricted = AndroidSystemFlag.no,
+  AndroidExitReason lastExit = AndroidExitReason.userStopped,
+  AgeBucket? lastExitAge = AgeBucket.underAnHour,
+  AndroidSystemFlag forceStopped = AndroidSystemFlag.no,
+}) => AndroidSystemState(
+  backgroundRestricted: backgroundRestricted,
+  lastExit: lastExit,
+  lastExitAge: lastExitAge,
+  forceStopped: forceStopped,
 );
 
 /// The one line of [text] whose key is [key].
@@ -162,6 +194,87 @@ void main() {
       }
     });
 
+    test('iOS background launches', () {
+      for (final v in IosBackgroundRefresh.values) {
+        expect(
+          valueOf(
+            report(iosBackground: ios(backgroundRefresh: v)).render(),
+            'background-refresh',
+          ),
+          tokenFor(diagBackgroundRefresh, v),
+        );
+      }
+      for (final (v, token) in [
+        (true, 'on'),
+        (false, 'off'),
+        (null, 'unknown'),
+      ]) {
+        expect(
+          valueOf(
+            report(iosBackground: ios(lowPowerMode: v)).render(),
+            'low-power-mode',
+          ),
+          token,
+        );
+      }
+      // A start record native clears at opt-out: its absence is `none`.
+      final starts = <AgeBucket?, String>{
+        for (final age in AgeBucket.values)
+          age: age == AgeBucket.never ? 'none' : tokenFor(diagAges, age),
+        null: 'unknown',
+      };
+      for (final MapEntry(key: age, value: token) in starts.entries) {
+        final text = report(
+          iosBackground: ios(
+            lastLocationStart: age,
+            lastRefreshStart: age,
+            lastProcessingStart: age,
+          ),
+        ).render();
+        for (final kind in ['location', 'refresh', 'processing']) {
+          expect(valueOf(text, 'background-start.$kind'), token);
+        }
+      }
+    });
+
+    test('Android system state', () {
+      for (final v in AndroidSystemFlag.values) {
+        final text = report(
+          androidSystem: androidSystem(
+            backgroundRestricted: v,
+            forceStopped: v,
+          ),
+        ).render();
+        expect(
+          valueOf(text, 'background-restricted'),
+          tokenFor(diagAndroidFlags, v),
+        );
+        expect(valueOf(text, 'force-stopped'), tokenFor(diagAndroidFlags, v));
+      }
+      for (final v in AndroidExitReason.values) {
+        expect(
+          valueOf(
+            report(androidSystem: androidSystem(lastExit: v)).render(),
+            'last-exit',
+          ),
+          tokenFor(diagExitReasons, v),
+        );
+      }
+      for (final age in [...AgeBucket.values, null]) {
+        expect(
+          valueOf(
+            report(androidSystem: androidSystem(lastExitAge: age)).render(),
+            'last-exit-age',
+          ),
+          switch (age) {
+            null => 'unknown',
+            AgeBucket.never => 'none',
+            final age => tokenFor(diagAges, age),
+          },
+        );
+      }
+    });
+
     test('every circle recovery cause', () {
       for (final cause in CircleRecoveryCause.values) {
         final text = report(circleCauses: {cause: CountBucket.one}).render();
@@ -209,6 +322,10 @@ void main() {
 
   test('a fully populated report is closed vocabulary only', () {
     final text = report(
+      // Both platforms' sections at once, which no device assembles, so
+      // every line is counted.
+      iosBackground: ios(),
+      androidSystem: androidSystem(),
       circleCauses: {
         for (final cause in CircleRecoveryCause.values) cause: CountBucket.many,
       },
@@ -229,8 +346,9 @@ void main() {
 
     expectClosedVocabulary(text);
     // The report's fixed fields: header and version, ten device and engine
-    // lines, the circle and invitation totals, and the two ages.
-    const fieldLines = 2 + 10 + 2 + 2;
+    // lines, five iOS and four Android lines, the circle and invitation
+    // totals, and the two ages.
+    const fieldLines = 2 + 10 + 5 + 4 + 2 + 2;
     expect(
       text.split('\n'),
       hasLength(
@@ -247,6 +365,29 @@ void main() {
           'fieldLines here and its key in '
           'test/helpers/diagnostic_report_vocabulary.dart',
     );
+  });
+
+  test('each platform section renders only when assembled for it', () {
+    const iosKeys = [
+      'background-refresh',
+      'low-power-mode',
+      'background-start.',
+    ];
+    const androidKeys = ['background-restricted', 'last-exit', 'force-stopped'];
+    final neither = report().render();
+    final iosOnly = report(iosBackground: ios()).render();
+    final androidOnly = report(androidSystem: androidSystem()).render();
+    for (final key in [...iosKeys, ...androidKeys]) {
+      expect(neither, isNot(contains('\n$key')), reason: key);
+    }
+    for (final key in iosKeys) {
+      expect(iosOnly, contains('\n$key'), reason: key);
+      expect(androidOnly, isNot(contains('\n$key')), reason: key);
+    }
+    for (final key in androidKeys) {
+      expect(androidOnly, contains('\n$key'), reason: key);
+      expect(iosOnly, isNot(contains('\n$key')), reason: key);
+    }
   });
 
   test('a zero count is left out, so no line says how many are absent', () {

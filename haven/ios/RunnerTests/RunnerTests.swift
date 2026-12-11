@@ -146,4 +146,156 @@ final class RunnerTests: XCTestCase {
     XCTAssertEqual(roles[0]["UISceneDelegateClassName"] as? String, "Runner.SceneDelegate")
     XCTAssertNil(roles[0]["UISceneStoryboardFile"])
   }
+
+  // MARK: - Background launch sources and their diagnostics
+
+  /// The keys `HavenBackgroundSessionHandler.resumeConsented()` reads, and
+  /// the store's own: the tests below write them in the live app, so each
+  /// puts them back as it found them.
+  private static let consentKeys = [
+    "flutter.haven.background_sharing",
+    "flutter.haven.location.disclosure_accepted",
+    "flutter.haven.location.disclosure_background_accepted",
+    "flutter.haven.location.disclosure_background_version",
+  ]
+  private static let startKeys = ["location", "refresh", "processing"].map {
+    "haven.background_start.\($0)"
+  }
+
+  private struct DefaultsSnapshot {
+    let values: [String: Any?]
+
+    init(_ keys: [String]) {
+      values = Dictionary(uniqueKeysWithValues: keys.map { ($0, UserDefaults.standard.object(forKey: $0)) })
+    }
+
+    func restore() {
+      for (key, value) in values {
+        if let value = value {
+          UserDefaults.standard.set(value, forKey: key)
+        } else {
+          UserDefaults.standard.removeObject(forKey: key)
+        }
+      }
+    }
+  }
+
+  private func setResumeConsent(disclosureVersion: Int) {
+    let defaults = UserDefaults.standard
+    defaults.set(true, forKey: "flutter.haven.background_sharing")
+    defaults.set(true, forKey: "flutter.haven.location.disclosure_accepted")
+    defaults.set(true, forKey: "flutter.haven.location.disclosure_background_accepted")
+    defaults.set(disclosureVersion, forKey: "flutter.haven.location.disclosure_background_version")
+  }
+
+  private func backgroundStarts() throws -> NSObject.Type {
+    try XCTUnwrap(NSClassFromString("HavenBackgroundStarts") as? NSObject.Type)
+  }
+
+  /// What the `backgroundStarts` channel method answers.
+  private func startAges() throws -> [String: Any] {
+    let ages = try backgroundStarts().perform(NSSelectorFromString("ages"))?.takeUnretainedValue()
+    return try XCTUnwrap(ages as? [String: Any])
+  }
+
+  /// A start is kept only while the current consent would let it resume
+  /// sharing — the toggle, both disclosures, the background one at version 3
+  /// — and the opt-out's clear forgets every kind. What is answered for a
+  /// kind is an age in whole seconds, or null when none is kept.
+  func testABackgroundStartIsKeptOnlyUnderTheCurrentConsentAndClearedAtOptOut() throws {
+    let snapshot = DefaultsSnapshot(Self.consentKeys + Self.startKeys)
+    defer { snapshot.restore() }
+    let starts = try backgroundStarts()
+    let record = NSSelectorFromString("record:")
+    _ = starts.perform(NSSelectorFromString("clear"))
+
+    UserDefaults.standard.removeObject(forKey: "flutter.haven.background_sharing")
+    _ = starts.perform(record, with: "refresh")
+    XCTAssertTrue(try startAges()["refresh"] is NSNull)
+
+    setResumeConsent(disclosureVersion: 2)
+    _ = starts.perform(record, with: "processing")
+    XCTAssertTrue(try startAges()["processing"] is NSNull)
+
+    setResumeConsent(disclosureVersion: 3)
+    _ = starts.perform(record, with: "refresh")
+    let ages = try startAges()
+    XCTAssertEqual(Set(ages.keys), ["location", "refresh", "processing"])
+    let refresh = try XCTUnwrap(ages["refresh"] as? Int)
+    XCTAssertGreaterThanOrEqual(refresh, 0)
+    XCTAssertTrue(ages["location"] is NSNull)
+    XCTAssertTrue(ages["processing"] is NSNull)
+
+    _ = starts.perform(record, with: "location")
+    _ = starts.perform(record, with: "processing")
+    _ = starts.perform(NSSelectorFromString("clear"))
+    for (kind, age) in try startAges() {
+      XCTAssertTrue(age is NSNull, "\(kind) survived the clear")
+    }
+  }
+
+  /// The age is measured on the wall clock the record was taken on: one
+  /// taken two minutes ago reads at least 120 s, and one the clock has since
+  /// been set back past reads 0, never a negative age.
+  func testABackgroundStartAgeIsWholeSecondsAndNeverNegative() throws {
+    let snapshot = DefaultsSnapshot(Self.startKeys)
+    defer { snapshot.restore() }
+    let now = Date().timeIntervalSince1970
+    UserDefaults.standard.set(now - 120, forKey: "haven.background_start.refresh")
+    UserDefaults.standard.set(now + 3_600, forKey: "haven.background_start.location")
+
+    let ages = try startAges()
+    XCTAssertGreaterThanOrEqual(try XCTUnwrap(ages["refresh"] as? Int), 120)
+    XCTAssertEqual(try XCTUnwrap(ages["location"] as? Int), 0)
+  }
+
+  /// The `devicePolicy` channel method answers the two settings exactly as
+  /// the device reports them: Low Power Mode as a boolean, and Background App
+  /// Refresh as one of its three names.
+  func testDevicePolicyReportsBackgroundAppRefreshAndLowPowerMode() throws {
+    let handler = try XCTUnwrap(
+      NSClassFromString("Runner.HavenBackgroundSessionHandler") as? NSObject.Type)
+    let raw = handler.perform(NSSelectorFromString("devicePolicy"))?.takeUnretainedValue()
+    let policy = try XCTUnwrap(raw as? [String: Any])
+    XCTAssertEqual(Set(policy.keys), ["backgroundRefresh", "lowPowerMode"])
+
+    let lowPower = try XCTUnwrap(policy["lowPowerMode"] as? NSNumber)
+    XCTAssertEqual(CFGetTypeID(lowPower), CFBooleanGetTypeID())
+    XCTAssertEqual(lowPower.boolValue, ProcessInfo.processInfo.isLowPowerModeEnabled)
+
+    let expected: String
+    switch UIApplication.shared.backgroundRefreshStatus {
+    case .available: expected = "available"
+    case .denied: expected = "denied"
+    case .restricted: expected = "restricted"
+    @unknown default: return XCTFail("a Background App Refresh status this test cannot name")
+    }
+    XCTAssertEqual(policy["backgroundRefresh"] as? String, expected)
+  }
+
+  /// Both BGTask identifiers are permitted, and the modes they need are
+  /// declared: an identifier registered but not permitted crashes the launch
+  /// on a device, and a task without its mode never runs.
+  func testBothBGTaskIdentifiersAndTheirBackgroundModesAreDeclared() throws {
+    let info = try XCTUnwrap(Bundle.main.infoDictionary)
+    let identifiers = try XCTUnwrap(info["BGTaskSchedulerPermittedIdentifiers"] as? [String])
+    XCTAssertEqual(Set(identifiers), ["app.haven.catchup", "app.haven.resume"])
+    let modes = Set(try XCTUnwrap(info["UIBackgroundModes"] as? [String]))
+    XCTAssertTrue(modes.isSuperset(of: ["location", "fetch", "processing"]))
+  }
+
+  /// CoreLocation reaches each relaunch delivery through its Objective-C
+  /// selector, so a delegate method whose Swift name drifts from the
+  /// protocol's compiles and is never called: the visit, the region exit and
+  /// the significant change must each answer.
+  func testTheSLCHandlerAnswersEveryRelaunchDelivery() throws {
+    let handler = try XCTUnwrap(NSClassFromString("Runner.HavenSLCHandler") as? NSObject.Type)
+    for selector in [
+      "locationManager:didUpdateLocations:",
+      "locationManager:didExitRegion:",
+      "locationManager:didVisit:",
+    ] {
+      XCTAssertTrue(handler.instancesRespond(to: NSSelectorFromString(selector)), selector)
+    }
+  }
 }

@@ -180,11 +180,12 @@ private let HAVEN_RUNNER_LOG = OSLog(subsystem: "haven_ios", category: "runner")
     // once Dart has written the mirror (A3).
     //
     // Location launch (D4): iOS starts a terminated Haven in the background
-    // for a significant-change or region event, or for a background refresh.
-    // Monitoring restarts on every launch, so CoreLocation delivers a fix to
-    // the SLC delegate (which triggers the Dart catch-up and
-    // noteLocationLaunch), and the BGTask floor stays scheduled on such a
-    // launch too. Both are no-ops while either UserDefaults flag is false.
+    // for a significant-change, region or visit event, or for a background
+    // refresh or processing task. Monitoring restarts on every launch, so
+    // CoreLocation delivers a fix to the SLC delegate (which triggers the
+    // Dart catch-up and noteLocationLaunch), and both BGTasks stay scheduled
+    // on such a launch too. Both calls are no-ops while either UserDefaults
+    // flag is false.
     slcHandler.startMonitoring()
     bgTaskHandler.scheduleNextCatchup()
 
@@ -218,10 +219,11 @@ private let HAVEN_RUNNER_LOG = OSLog(subsystem: "haven_ios", category: "runner")
   // the front. Under scenes UIKit passes no launch options and every launch
   // starts in .background, so the event is the only witness; iOS delivers one
   // at every start of significant-change monitoring, so a background-refresh
-  // launch counts too, as the owner accepted. Once per process. On a user's
-  // cold launch that first fix can land before the scene's foreground:
-  // sceneWillEnterForeground clears it, and Dart heals at its first lifecycle
-  // message. `@objc`: RunnerTests calls it through the runtime.
+  // or processing launch counts too, as the owner accepted. Once per process.
+  // On a user's cold launch that first fix can land before the scene's
+  // foreground: sceneWillEnterForeground clears it, and Dart heals at its
+  // first lifecycle message (the diagnostic record of the start stays).
+  // `@objc`: RunnerTests calls it through the runtime.
   @objc func noteLocationLaunch() {
     let noted = locationStreamHandler.launchedForLocation
     guard Self.startsLocationLaunch(foregroundSeen: foregroundSeen, noted: noted) else { return }
@@ -232,6 +234,7 @@ private let HAVEN_RUNNER_LOG = OSLog(subsystem: "haven_ios", category: "runner")
     locationStreamHandler.beginLaunchWindow()
     // Dart may already have read status() and settled its start-up on it.
     locationStreamHandler.notifyLocationLaunch()
+    HavenBackgroundStarts.record("location")
   }
 
   // noteLocationLaunch()'s rule apart from the process state it reads, so

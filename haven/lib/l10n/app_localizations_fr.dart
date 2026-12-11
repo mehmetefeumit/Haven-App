@@ -588,6 +588,18 @@ class AppLocalizationsFr extends AppLocalizations {
       'L\'optimisation de la batterie est encore active pour Haven. Certains téléphones s\'en servent pour interrompre le partage en arrière-plan sans prévenir. Excluez Haven pour que le partage reste fiable.';
 
   @override
+  String get locationSettingsAndroidBackgroundRestrictedNote =>
+      'Android restreint l\'utilisation de la batterie par Haven en arrière-plan : le partage peut donc s\'arrêter et ne pas reprendre tout seul. Vous pouvez modifier cela dans les paramètres de l\'application Haven, dans la section batterie.';
+
+  @override
+  String get locationSettingsIosBackgroundRefreshNote =>
+      'L\'actualisation en arrière-plan est désactivée pour Haven : iOS pourrait donc ne pas relancer Haven en arrière-plan après sa fermeture.';
+
+  @override
+  String get locationSettingsIosLowPowerNote =>
+      'Le mode Économie d\'énergie est activé. Il suspend l\'actualisation en arrière-plan : iOS pourrait donc ne pas relancer Haven en arrière-plan tant que ce mode n\'est pas désactivé.';
+
+  @override
   String get locationSettingsErrorSnack => 'Un problème est survenu';
 
   @override
@@ -600,7 +612,7 @@ class AppLocalizationsFr extends AppLocalizations {
 
   @override
   String get locationSettingsIntroIos =>
-      'Si l\'accès à la position est réglé sur « Toujours », le partage peut reprendre tout seul après la fermeture de Haven, même si vous n\'avez pas bougé ; c\'est iOS qui décide du moment, ce n\'est donc pas garanti. iOS peut réveiller Haven après un déplacement de quelques centaines de mètres, et aussi pendant l\'actualisation des applications en arrière-plan. Après un redémarrage du téléphone, cela ne se produit qu\'une fois que vous l\'avez aussi déverrouillé. Avec « Lorsque l\'app est active », le partage s\'arrête quand Haven est fermé et reprend quand vous l\'ouvrez.';
+      'Si l\'accès à la position est réglé sur « Toujours », le partage peut reprendre tout seul après la fermeture de Haven, même si vous n\'avez pas bougé ; c\'est iOS qui décide du moment, ce n\'est donc pas garanti. iOS peut réveiller Haven après un déplacement de quelques centaines de mètres, et aussi pendant l\'actualisation des applications en arrière-plan. Si vous balayez Haven pour le fermer, le partage peut quand même reprendre tout seul, mais iOS attend généralement un déplacement de quelques centaines de mètres. Après un redémarrage du téléphone, cela ne se produit qu\'une fois que vous l\'avez aussi déverrouillé. Avec « Lorsque l\'app est active », le partage s\'arrête quand Haven est fermé et reprend quand vous l\'ouvrez.';
 
   @override
   String get locationSettingsToggleTitle => 'Partager en arrière-plan';
@@ -680,7 +692,7 @@ class AppLocalizationsFr extends AppLocalizations {
 
   @override
   String get locationDisclosureBackgroundIos =>
-      'Cette application utilise les données de localisation pour permettre le partage avec vos cercles, même lorsque Haven est en arrière-plan et que vous ne l\'utilisez pas. Si l\'accès à la position est réglé sur « Toujours », le partage peut reprendre tout seul après que Haven a été fermé, même par vous, et même si vous n\'avez pas bougé ; c\'est iOS qui décide du moment, ce n\'est donc pas garanti. iOS peut réveiller Haven après un déplacement de quelques centaines de mètres, et aussi pendant l\'actualisation des applications en arrière-plan. Après un redémarrage, cela ne se produit qu\'une fois que vous avez aussi déverrouillé votre téléphone. Avec « Lorsque l\'app est active », le partage s\'arrête quand Haven est fermé et reste arrêté jusqu\'à ce que vous le rouvriez.';
+      'Cette application utilise les données de localisation pour permettre le partage avec vos cercles, même lorsque Haven est en arrière-plan et que vous ne l\'utilisez pas. Si l\'accès à la position est réglé sur « Toujours », le partage peut reprendre tout seul après la fermeture de Haven, même si vous n\'avez pas bougé ; c\'est iOS qui décide du moment, ce n\'est donc pas garanti. iOS peut réveiller Haven après un déplacement de quelques centaines de mètres, et aussi pendant l\'actualisation des applications en arrière-plan. Si vous balayez Haven pour le fermer, le partage peut quand même reprendre tout seul, mais iOS attend généralement un déplacement de quelques centaines de mètres. Après un redémarrage, cela ne se produit qu\'une fois que vous avez aussi déverrouillé votre téléphone. Avec « Lorsque l\'app est active », le partage s\'arrête quand Haven est fermé et reste arrêté jusqu\'à ce que vous le rouvriez.';
 
   @override
   String get locationDisclosureManage =>

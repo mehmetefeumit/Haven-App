@@ -588,6 +588,18 @@ class AppLocalizationsPt extends AppLocalizations {
       'A otimização de bateria continua ativada para o Haven. Alguns celulares a usam para interromper o compartilhamento em segundo plano sem avisar. Exclua o Haven da otimização para manter o compartilhamento confiável.';
 
   @override
+  String get locationSettingsAndroidBackgroundRestrictedNote =>
+      'O Android está restringindo o uso de bateria do Haven em segundo plano, então o compartilhamento pode ser interrompido e talvez não volte sozinho. Você pode mudar isso nas configurações do app Haven, na opção de bateria.';
+
+  @override
+  String get locationSettingsIosBackgroundRefreshNote =>
+      'A Atualização em 2º Plano está desativada para o Haven, então o iOS pode não iniciar o Haven de novo em segundo plano depois que ele for fechado.';
+
+  @override
+  String get locationSettingsIosLowPowerNote =>
+      'O Modo de Pouca Energia está ativado. Ele pausa a Atualização em 2º Plano, então o iOS pode não iniciar o Haven de novo em segundo plano até que o Modo de Pouca Energia seja desativado.';
+
+  @override
   String get locationSettingsErrorSnack => 'Algo deu errado';
 
   @override
@@ -600,7 +612,7 @@ class AppLocalizationsPt extends AppLocalizations {
 
   @override
   String get locationSettingsIntroIos =>
-      'Com a localização definida como \"Sempre\", o compartilhamento pode voltar sozinho depois que o Haven é fechado, mesmo que você não tenha se deslocado; é o iOS que decide quando, então não é garantido. O iOS pode despertar o Haven depois que você se deslocar algumas centenas de metros e também quando atualiza os apps em segundo plano. Depois que o telefone reinicia, isso só acontece quando você também o tiver desbloqueado. Com \"Durante o Uso do App\", o compartilhamento é interrompido quando o Haven é fechado e volta quando você abre o app.';
+      'Com a localização definida como \"Sempre\", o compartilhamento pode voltar sozinho depois que o Haven é fechado, mesmo que você não tenha se deslocado; é o iOS que decide quando, então não é garantido. O iOS pode despertar o Haven depois que você se deslocar algumas centenas de metros e também quando atualiza os apps em segundo plano. Se você deslizar o Haven para fechá-lo, o compartilhamento ainda pode voltar sozinho, mas o iOS costuma esperar até você se deslocar algumas centenas de metros. Depois que o telefone reinicia, isso só acontece quando você também o tiver desbloqueado. Com \"Durante o Uso do App\", o compartilhamento é interrompido quando o Haven é fechado e volta quando você abre o app.';
 
   @override
   String get locationSettingsToggleTitle => 'Compartilhar em segundo plano';
@@ -680,7 +692,7 @@ class AppLocalizationsPt extends AppLocalizations {
 
   @override
   String get locationDisclosureBackgroundIos =>
-      'Este app usa dados de localização para permitir o compartilhamento com seus círculos mesmo quando o Haven está em segundo plano e você não está usando o app. Se a localização estiver definida como \"Sempre\", o compartilhamento pode voltar sozinho depois que o Haven for fechado, mesmo por você, e mesmo que você não tenha se deslocado; o iOS decide quando, então não é garantido. O iOS pode despertar o Haven depois que você se deslocar algumas centenas de metros e também quando atualiza os apps em segundo plano. Depois de uma reinicialização, isso só acontece quando você também tiver desbloqueado o telefone. Com \"Durante o Uso do App\", o compartilhamento é interrompido quando o Haven é fechado e continua assim até você abrir o app de novo.';
+      'Este app usa dados de localização para permitir o compartilhamento com seus círculos mesmo quando o Haven está em segundo plano e você não está usando o app. Se a localização estiver definida como \"Sempre\", o compartilhamento pode voltar sozinho depois que o Haven for fechado, mesmo que você não tenha se deslocado; o iOS decide quando, então não é garantido. O iOS pode despertar o Haven depois que você se deslocar algumas centenas de metros e também quando atualiza os apps em segundo plano. Se você deslizar o Haven para fechá-lo, o compartilhamento ainda pode voltar sozinho, mas o iOS costuma esperar até você se deslocar algumas centenas de metros. Depois de uma reinicialização, isso só acontece quando você também tiver desbloqueado o telefone. Com \"Durante o Uso do App\", o compartilhamento é interrompido quando o Haven é fechado e continua assim até você abrir o app de novo.';
 
   @override
   String get locationDisclosureManage =>

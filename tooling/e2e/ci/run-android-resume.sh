@@ -28,6 +28,15 @@
 #          sticky service, which passes the gate and publishes. Proven for that
 #          condition only — without the exemption Android 12+ may refuse the
 #          restart, and the copy says so.
+#   W      Task Manager's Stop (`cmd activity stop-app`: the process and the
+#          service gone, the app's jobs kept), the exemption still granted:
+#          the resume watchdog's job (ResumeWatchdog.kt), force-run, restarts
+#          the service as a SYSTEM start, which passes the gate and publishes;
+#          no notice.
+#   W2     the exemption removed, stopped again: Android refuses the
+#          watchdog's background start, so its run posts the resume notice and
+#          records it; a second run, proven by Android's second refusal, does
+#          not post it again.
 #
 # Every wait is a bounded poll. The host feeds the emulator's GPS with the
 # Alice sentinel fix (host-needles.sh) while a leg waits for a publish.
@@ -48,6 +57,10 @@
 #   RESUME_BOOT_TIMEOUT      seconds for a restarted guest's boot (default 300).
 #   RESUME_PERSIST_TIMEOUT   seconds for B2's revoke to reach the permission
 #                            store (default 30).
+#   RESUME_STOP_TIMEOUT      seconds for a stopped app's service to go (default 30).
+#   RESUME_WATCHDOG_TIMEOUT  seconds of force-run rounds for one watchdog run's
+#                            effect (default 120: the first round after a stop
+#                            is ForceStopRunnable's, run-m7-background-catchup.sh).
 #
 # Writes /tmp/resume-logs/ (per-leg logcat and the drive log, uploaded), every
 # file of it through the log-privacy gate first.
@@ -82,6 +95,11 @@ readonly BOOT_TIMEOUT="${RESUME_BOOT_TIMEOUT:-300}"
 readonly SHUTDOWN_TIMEOUT="${RESUME_SHUTDOWN_TIMEOUT:-120}"
 readonly ADB_READ_SECS="${RESUME_ADB_READ_SECS:-20}"
 readonly PERSIST_TIMEOUT="${RESUME_PERSIST_TIMEOUT:-30}"
+readonly STOP_TIMEOUT="${RESUME_STOP_TIMEOUT:-30}"
+readonly WATCHDOG_TIMEOUT="${RESUME_WATCHDOG_TIMEOUT:-120}"
+# Shorter than the app freezer's ~10 s, so the round after ForceStopRunnable's
+# lands in the process it initialised (run-m7-background-catchup.sh).
+readonly FORCE_RUN_ROUND_SECS=4
 readonly GEO_SECS=5
 
 # The service's own markers (background_location_task.dart,
@@ -98,6 +116,12 @@ readonly NOTICE_KEY="|${PKG}|4832|"
 readonly NOTICE_CHANNEL="channel=haven_resume_v1"
 readonly FGS_CLASS="com.pravera.flutter_foreground_task.service.ForegroundService"
 readonly BG_PERM="android.permission.ACCESS_BACKGROUND_LOCATION"
+readonly JOB_NAMESPACE="androidx.work.systemjobscheduler"
+readonly SYSTEMJOB_COMPONENT="${PKG}/androidx.work.impl.background.systemjob.SystemJobService"
+# ActivityManager's warning when Android 12+ refuses a background
+# startForegroundService; one per refused start, so it counts watchdog runs.
+readonly FGS_REFUSED='startForegroundService() not allowed'
+readonly RESUME_PREFS="shared_prefs/haven_resume_state.xml"
 
 # echo_log_tail <captured-log> [<lines>] — the ONLY way a captured log reaches
 # the world-readable job log: the gate over that one file first, and the tail
@@ -117,12 +141,47 @@ published_in() {
   grep -aqE -- "${MARK_PUBLISHED_RE}" "$1" 2>/dev/null
 }
 
+# watchdog_job_ids_in — reads `dumpsys jobscheduler` on stdin and prints the
+# id of every registered WorkManager job of Haven's whose required constraints
+# name neither CONNECTIVITY nor BATTERY_NOT_LOW: the resume watchdog has none,
+# the catch-up worker both. The id is printed in either unique-id form, `#u0aN/`
+# or a namespace's `<ns>:u0aN/`.
+watchdog_job_ids_in() {
+  awk -v comp="${SYSTEMJOB_COMPONENT}" '
+    function flush() { if (ours && !constrained && id != "") print id; ours = 0 }
+    /^[ \t]*JOB [^ ]*u[0-9]+a[0-9]+\/[0-9]+:/ {
+      flush()
+      ours = index($0, comp) > 0; constrained = 0
+      id = $0; sub(/^[ \t]*JOB [^ ]*u[0-9]+a[0-9]+\//, "", id); sub(/:.*/, "", id)
+      next
+    }
+    /^[^ \t]/ { flush() }
+    ours && /Required constraints:/ && /CONNECTIVITY|BATTERY_NOT_LOW/ { constrained = 1 }
+    END { flush() }' | sort -un
+}
+
+# notice_record_in — reads `dumpsys notification` on stdin and prints the
+# resume notice's record identity: every post makes a new NotificationRecord,
+# so an unchanged identity is a notice not posted again.
+notice_record_in() {
+  grep -F -- "${NOTICE_KEY}" | grep -F -- "${NOTICE_CHANNEL}" \
+    | grep -oE 'NotificationRecord\(0x[0-9a-f]+' | head -n 1 || true
+}
+
+# refused_starts_in <log> — how many times <log> shows Android refusing a
+# background start of the sharing service.
+refused_starts_in() {
+  grep -aF -- "${FGS_REFUSED}" "$1" 2>/dev/null | grep -cF -- "${FGS_CLASS}" || true
+}
+
 # --self-test — hermetic: no device, no relay. The wiring, read from this file
 # with comments stripped: the gate library is sourced; the EXIT trap gates
 # LOG_DIR; every echo of a captured log goes through echo_log_tail or
 # drive_target, each gating before its one echo; the manifest is sealed before
 # the trap; no `adb wait-for-device`; and the restart passes the workflow's own
-# emulator options. Plus the helper itself: a refusing gate withholds a tail.
+# emulator options; W and W2 run after K in order. Plus the helpers: a refusing
+# gate withholds a tail, the watchdog's job is told from the catch-up worker's,
+# the notice's record identity is read, and Android's refusals are counted.
 run_self_test() {
   local tmp fail=0 rc real_run body fn gate_line echo_line fake
   tmp="$(mktemp -d)"
@@ -163,6 +222,53 @@ run_self_test() {
 1|[BackgroundTask] Published to 2-4/5+ due circle(s)
 1|[BackgroundTask] Published to 5+/5+ due circle(s)
 FIXTURES
+
+  # The watchdog's job among Haven's: unconstrained, in either id form; the
+  # catch-up worker's, another app's and a non-job line are never it.
+  local dump
+  dump_job() { # <unique-id> <component> <required constraints>
+    printf '  JOB %s: 6412553 %s\n    JobInfo:\n      Requires: charging=false batteryNotLow=false\n    Required constraints: %s [0x90000000]\n' "$1" "$2" "$3"
+  }
+  dump="Registered 4 jobs:
+$(dump_job '#u0a190/7' "${SYSTEMJOB_COMPONENT}" 'TIMING_DELAY CONNECTIVITY BATTERY_NOT_LOW')
+$(dump_job '#u0a190/8' "${SYSTEMJOB_COMPONENT}" 'TIMING_DELAY')
+$(dump_job '#u0a172/9' 'com.other.app/androidx.work.impl.background.systemjob.SystemJobService' 'TIMING_DELAY')
+$(dump_job '#u0a190/10' "${SYSTEMJOB_COMPONENT}" 'TIMING_DELAY BATTERY_NOT_LOW')
+Job history:
+     -1m2s   START: #u0a190/7 ${SYSTEMJOB_COMPONENT}"
+  got="$(watchdog_job_ids_in <<<"${dump}" | tr '\n' ' ')"
+  if [[ "${got}" != "8 " ]]; then
+    echo "SELF-TEST FAIL (watchdog job): read '${got}' from the '#' form, want '8 '" >&2
+    fail=1
+  fi
+  dump="$(dump_job "${JOB_NAMESPACE}:u0a190/11" "${SYSTEMJOB_COMPONENT}" 'TIMING_DELAY')
+$(dump_job "${JOB_NAMESPACE}:u0a190/12" "${SYSTEMJOB_COMPONENT}" 'TIMING_DELAY CONNECTIVITY')"
+  got="$(watchdog_job_ids_in <<<"${dump}" | tr '\n' ' ')"
+  if [[ "${got}" != "11 " ]]; then
+    echo "SELF-TEST FAIL (watchdog job): read '${got}' from the namespace form, want '11 '" >&2
+    fail=1
+  fi
+  got="$(watchdog_job_ids_in <<<"Registered 0 jobs:" | tr '\n' ' ')"
+  if [[ -n "${got}" ]]; then
+    echo "SELF-TEST FAIL (watchdog job): read '${got}' with no job registered" >&2
+    fail=1
+  fi
+  # The notice's record identity, and nothing from another notification.
+  local rec="NotificationRecord(0x0a1b2c3d: pkg=${PKG} user=UserHandle{0} id=4832 tag=null importance=3 key=0${NOTICE_KEY}null|10190: Notification(${NOTICE_CHANNEL} flags=0x10))"
+  got="$(notice_record_in <<<"NotificationRecord(0x0000beef: pkg=${PKG} id=1 key=0|${PKG}|1|null|10190: Notification(channel=fgs))
+${rec}")"
+  if [[ "${got}" != 'NotificationRecord(0x0a1b2c3d' ]]; then
+    echo "SELF-TEST FAIL (notice record): read '${got}', want the resume notice's identity" >&2
+    fail=1
+  fi
+  printf '%s\n' "W ActivityManager: ${FGS_REFUSED} due to mAllowStartForeground false: service ${PKG}/${FGS_CLASS}" \
+    "W ActivityManager: ${FGS_REFUSED} due to mAllowStartForeground false: service com.other.app/.Svc" \
+    "W ActivityManager: ${FGS_REFUSED} due to mAllowStartForeground false: service ${PKG}/${FGS_CLASS}" > "${tmp}/refused.log"
+  got="$(refused_starts_in "${tmp}/refused.log")"
+  if [[ "${got}" != 2 ]]; then
+    echo "SELF-TEST FAIL (refused starts): counted '${got}', want 2" >&2
+    fail=1
+  fi
 
   real_run="$(grep -v '^[[:space:]]*#' "${BASH_SOURCE[0]}" | sed '/^run_self_test() {/,/^}/d')"
   if ! grep -qE '^source .*/logscan-gate\.sh"$' <<<"${real_run}"; then
@@ -224,6 +330,20 @@ FIXTURES
     echo "SELF-TEST FAIL (wiring): main revokes a permission without waiting for the write to reach the store" >&2
     fail=1
   fi
+  # W runs on K's state (the exemption granted); W2 removes it before its stop,
+  # and proves a second refused run before it reads the notice unchanged.
+  prev=0
+  for step in 'expect_resumed K ' 'stop_app W' 'force_run_watchdog W ' 'expect_resumed W ' \
+    'whitelist "-${PKG}"' 'stop_app W2' 'force_run_watchdog W2 notice_posted' \
+    'force_run_watchdog W2 second_refusal' '[[ "${second}" == "${first}" ]]'; do
+    at="$(grep -nF -- "${step}" <<<"${body}" | cut -d: -f1 | head -n 1 || true)"
+    if [[ -z "${at}" ]] || (( at <= prev )); then
+      echo "SELF-TEST FAIL (wiring): W and W2 must run after K, in order; '${step}' is missing or out of order" >&2
+      fail=1
+      break
+    fi
+    prev="${at}"
+  done
   local workflow="${SCRIPT_DIR}/../../../.github/workflows/e2e-android-resume.yml" launched passed
   launched="$(grep -m1 -E '^[[:space:]]+emulator-options: -no-snapshot-save' "${workflow}" | sed -E 's/^[[:space:]]+emulator-options: //')"
   passed="$(grep -m1 -E '^[[:space:]]+RESUME_EMULATOR_OPTIONS: ' "${workflow}" | sed -E 's/^[[:space:]]+RESUME_EMULATOR_OPTIONS: //')"
@@ -235,7 +355,7 @@ FIXTURES
     echo "run-android-resume.sh: self-test FAILED" >&2
     return 1
   fi
-  echo "run-android-resume.sh: self-test passed (a cycle that published nothing is no publish; echo_log_tail withholds a tail the gate refuses; the gate library is sourced, the EXIT trap gates LOG_DIR, every echo of a captured log goes through the gate first, the manifest is sealed before the trap, no adb wait-for-device, the restart boots the AVD with the workflow's own options, and B2's revoke is waited onto the permission store and read back after the boot)."
+  echo "run-android-resume.sh: self-test passed (a cycle that published nothing is no publish; echo_log_tail withholds a tail the gate refuses; the gate library is sourced, the EXIT trap gates LOG_DIR, every echo of a captured log goes through the gate first, the manifest is sealed before the trap, no adb wait-for-device, the restart boots the AVD with the workflow's own options, B2's revoke is waited onto the permission store and read back after the boot, the watchdog's job is told apart in either id form, the notice's record and Android's refusals are read, and W and W2 run after K in order)."
 }
 
 if [[ "${1:-}" == "--self-test" ]]; then
@@ -482,6 +602,83 @@ expect_notice() {
   echo "[${leg}] PASS: the resume notice is posted, no service runs."
 }
 
+# stop_app <leg> — Task Manager's Stop (Android 13+): the process and the
+# service go, the app's jobs stay (developer.android.com, "Handle user-initiated
+# stopping of apps running foreground services").
+stop_app() {
+  local leg="$1"
+  timeout "${ADB_READ_SECS}" adb -s "${DEVICE}" shell cmd activity stop-app "${PKG}" >/dev/null 2>&1 \
+    || fail "${leg}: cmd activity stop-app did not complete."
+  local deadline=$(( SECONDS + STOP_TIMEOUT ))
+  while (( SECONDS < deadline )); do
+    service_foreground || return 0
+    sleep 2
+  done
+  fail "${leg}: the service still runs ${STOP_TIMEOUT}s after the app was stopped."
+}
+
+watchdog_job_ids() {
+  timeout "${ADB_READ_SECS}" adb -s "${DEVICE}" shell dumpsys jobscheduler 2>/dev/null | watchdog_job_ids_in || true
+}
+
+# The one watchdog job, or nothing while ForceStopRunnable reschedules it.
+# Two unconstrained jobs cannot be told apart: it prints them and returns 1, for
+# the caller to fail outside its command substitution.
+watchdog_job_id() {
+  local ids
+  ids="$(watchdog_job_ids | tr '\n' ' ')"
+  echo "${ids% }"
+  (( $(wc -w <<<"${ids}") <= 1 ))
+}
+
+# The namespace WorkManager 2.10 schedules into on API 34+, with the plain form
+# for an image whose `cmd jobscheduler` has no `-n` (run_one_job in
+# run-m7-background-catchup.sh). The caller's effect poll is the verdict.
+run_watchdog_job() {
+  local id="$1" out
+  out="$(timeout "${ADB_READ_SECS}" adb -s "${DEVICE}" shell cmd jobscheduler run -f -n "${JOB_NAMESPACE}" "${PKG}" "${id}" 2>&1 || true)"
+  if grep -qiE 'error|unknown option|invalid|no such|not found|could not find' <<<"${out}"; then
+    timeout "${ADB_READ_SECS}" adb -s "${DEVICE}" shell cmd jobscheduler run -f "${PKG}" "${id}" >/dev/null 2>&1 || true
+  fi
+}
+
+# force_run_watchdog <leg> <check...> — force-runs the watchdog's job, a round
+# every FORCE_RUN_ROUND_SECS, until <check> holds: after a stop the first run
+# lands in a fresh process whose ForceStopRunnable interrupts and reschedules
+# it, and a later round runs it. Stops at the first round <check> holds, so a
+# run never follows the one that had the effect.
+force_run_watchdog() {
+  local leg="$1" round=0 id
+  shift
+  local deadline=$(( SECONDS + WATCHDOG_TIMEOUT ))
+  while (( SECONDS < deadline )); do
+    "$@" && return 0
+    round=$(( round + 1 ))
+    id="$(watchdog_job_id)" || fail "${leg}: more than one unconstrained WorkManager job (${id}); the watchdog's is not identifiable."
+    echo "[${leg}] force-run round ${round}: job ${id:-<rescheduling>}"
+    [[ -n "${id}" ]] && run_watchdog_job "${id}"
+    sleep "${FORCE_RUN_ROUND_SECS}"
+  done
+  "$@"
+}
+
+W_LOG="${LOG_DIR}/logcat.w.log"
+W2_LOG="${LOG_DIR}/logcat.w2.log"
+W2_REFUSALS=0
+watchdog_restarted() {
+  grep -aqF -- "${MARK_SYSTEM_START}" "${W_LOG}" 2>/dev/null || service_foreground
+}
+second_refusal() {
+  (( $(refused_starts_in "${W2_LOG}") > W2_REFUSALS ))
+}
+notice_record() {
+  timeout "${ADB_READ_SECS}" adb -s "${DEVICE}" shell dumpsys notification --noredact 2>/dev/null | notice_record_in || true
+}
+notice_latched() {
+  timeout "${ADB_READ_SECS}" adb -s "${DEVICE}" shell run-as "${PKG}" cat "${RESUME_PREFS}" 2>/dev/null \
+    | grep -qE '<boolean name="notice_posted" value="true" ?/>'
+}
+
 restart_guest() {
   local emulator="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}/emulator/emulator" avd
   local port="${DEVICE#emulator-}"
@@ -611,7 +808,51 @@ main() {
   adb -s "${DEVICE}" shell run-as "${PKG}" kill -9 "${pid}" >/dev/null 2>&1 || fail "K: could not kill ${PKG}."
   expect_resumed K "${LOG_DIR}/logcat.k.log"
 
-  echo "Android resume lane: ALL LEGS PASSED (U1 U2 B1 B2 U3 K)"
+  echo "=== W: Task Manager's Stop, battery optimisation off: the watchdog restarts sharing ==="
+  local wid
+  wid="$(watchdog_job_id)" || fail "W: more than one unconstrained WorkManager job (${wid}); the watchdog's is not identifiable."
+  [[ -n "${wid}" ]] || fail "W: the resume watchdog's job is not registered while sharing runs."
+  start_logcat "${W_LOG}"
+  stop_app W
+  wid="$(watchdog_job_id)" || fail "W: more than one unconstrained WorkManager job (${wid}); the watchdog's is not identifiable."
+  [[ -n "${wid}" ]] || fail "W: the stop removed the resume watchdog's job."
+  # Nothing but the watchdog may start the service from here; a start already
+  # in the capture would be someone else's.
+  grep -aqF -- "${MARK_SYSTEM_START}" "${W_LOG}" && fail "W: the service started again before the watchdog ran."
+  if ! force_run_watchdog W watchdog_restarted; then
+    echo_log_tail "${W_LOG}"
+    fail "W: the watchdog's runs did not restart the service within ${WATCHDOG_TIMEOUT}s."
+  fi
+  expect_resumed W "${W_LOG}"
+
+  echo "=== W2: Task Manager's Stop, battery optimisation on: one notice per stop ==="
+  adb -s "${DEVICE}" shell cmd deviceidle whitelist "-${PKG}" >/dev/null 2>&1 \
+    || fail "W2: could not remove ${PKG}'s battery-optimisation exemption."
+  start_logcat "${W2_LOG}"
+  stop_app W2
+  notice_posted && fail "W2: the resume notice is posted before the watchdog ran."
+  if ! force_run_watchdog W2 notice_posted; then
+    echo_log_tail "${W2_LOG}"
+    service_foreground && fail "W2: Android let the watchdog start the service without the exemption; this leg's premise does not hold."
+    fail "W2: the watchdog's runs posted no resume notice within ${WATCHDOG_TIMEOUT}s."
+  fi
+  W2_REFUSALS="$(refused_starts_in "${W2_LOG}")"
+  (( W2_REFUSALS >= 1 )) || fail "W2: the notice came without Android refusing the watchdog's start (no '${FGS_REFUSED}' for the service)."
+  notice_latched || fail "W2: the notice is posted but ${RESUME_PREFS} does not record it."
+  local first second
+  first="$(notice_record)"
+  [[ -n "${first}" ]] || fail "W2: the resume notice's record is unreadable."
+  if ! force_run_watchdog W2 second_refusal; then
+    echo_log_tail "${W2_LOG}"
+    fail "W2: no second watchdog run reached Android's refusal within ${WATCHDOG_TIMEOUT}s."
+  fi
+  second="$(notice_record)"
+  [[ "${second}" == "${first}" ]] || fail "W2: the second run posted the resume notice again (${first:-none} -> ${second:-none})."
+  service_foreground && fail "W2: a service runs although Android refused the watchdog's start."
+  assert_no_crash W2
+  echo "[W2] PASS: Android refused both runs' start; the notice was posted once."
+
+  echo "Android resume lane: ALL LEGS PASSED (U1 U2 B1 B2 U3 K W W2)"
 }
 
 main "$@"

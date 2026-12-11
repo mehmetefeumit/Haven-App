@@ -36,7 +36,8 @@ private fun status(context: Context): Map<String, Any?> = mapOf(
 /**
  * `haven.app/background_location` on the UI engine: `status`, `request` (the
  * background permission alone, owner-directed 2026-11-26, OD-R2),
- * `openAppSettings`, and `markStopped` (`BootResume.markStopped`).
+ * `openAppSettings`, `markStopped` (`BootResume.markStopped`) and
+ * `systemRestrictions` (the Diagnostic report's, [systemRestrictions]).
  *
  * `request` answers whether the OS showed its page. Android gives no direct
  * signal, so the answer is read from `shouldShowRequestPermissionRationale`
@@ -81,6 +82,7 @@ class BackgroundLocation(private val activity: Activity) : MethodChannel.MethodC
                 BootResume.markStopped(activity)
                 result.success(null)
             }
+            "systemRestrictions" -> result.success(systemRestrictions(activity))
             else -> result.notImplemented()
         }
     }
@@ -119,9 +121,11 @@ class BackgroundLocation(private val activity: Activity) : MethodChannel.MethodC
 
     /**
      * The same channel on the foreground-service engine: `status` for the
-     * system-start gate, and `postResumeNotice` for a start it refuses.
-     * Registered from [HavenApplication] because that engine is created
-     * without an activity (boot, sticky restart).
+     * system-start gate, `postResumeNotice` for a start it refuses and
+     * `repaintSharing` for one it lets run. Registered from [HavenApplication]
+     * because that engine is created without an activity (boot, sticky
+     * restart). Every task start, a refused one included, also clears the
+     * notice latch and arms [ResumeWatchdog].
      */
     object ServiceEngine :
         FlutterForegroundTaskLifecycleListener,
@@ -142,14 +146,25 @@ class BackgroundLocation(private val activity: Activity) : MethodChannel.MethodC
             when (call.method) {
                 "status" -> result.success(status(ctx))
                 "postResumeNotice" -> {
-                    ResumeNotice.post(ctx)
+                    BootResume.postNotice(ctx)
+                    result.success(null)
+                }
+                "repaintSharing" -> {
+                    BootResume.repaintSharing(ctx)
                     result.success(null)
                 }
                 else -> result.notImplemented()
             }
         }
 
-        override fun onTaskStart(starter: FlutterForegroundTaskStarter) = Unit
+        // The plugin calls this on the main looper just after it sends the
+        // task's `onStart`; the gate's calls back are handled on that looper
+        // after it, so a refused start's notice is recorded after the clear.
+        override fun onTaskStart(starter: FlutterForegroundTaskStarter) {
+            val ctx = context ?: return
+            ResumeState.setNoticePosted(ResumeState.open(ctx), false)
+            ResumeWatchdog.arm(ctx)
+        }
 
         override fun onTaskRepeatEvent() = Unit
 
