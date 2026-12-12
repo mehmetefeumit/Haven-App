@@ -76,7 +76,7 @@ library;
 // plugin implementations in the headless isolate so SharedPreferences,
 // flutter_secure_storage, flutter_foreground_task, etc. are accessible.
 import 'dart:convert' show base64Decode;
-import 'dart:io' show Platform;
+import 'dart:io' show Directory, File, FileSystemException, Platform;
 import 'dart:ui' show DartPluginRegistrant, PlatformDispatcher;
 
 import 'package:flutter/foundation.dart' show kReleaseMode;
@@ -354,8 +354,9 @@ Future<bool> runBackgroundCatchupTask({
 ///      setup before the task body runs.
 ///   3. Run the gate chain via [runBackgroundCatchupTask] (flag → consent →
 ///      pending-wipe → FGS-alive → foreground-active → sweep).
-///   4. `Workmanager().executeTask(...)` — bridges the Dart task body back
-///      to WorkManager's native side to signal completion.
+///   4. [executeWakeTask] — `Workmanager().executeTask(...)`, which bridges
+///      the Dart task body back to WorkManager's native side to signal
+///      completion, then deletes the plugin's wake-time file.
 ///
 /// Steps 1–2 happen BEFORE `executeTask` so the SharedPreferences channel
 /// and flutter_foreground_task channel are ready by the time the task body
@@ -387,9 +388,28 @@ void callbackDispatcher() {
   DartPluginRegistrant.ensureInitialized();
 
   // (3+4) Execute the task body.
-  Workmanager().executeTask(
-    (taskName, inputData) => runBackgroundCatchupWake(),
-  );
+  executeWakeTask((taskName, inputData) => runBackgroundCatchupWake());
+}
+
+/// The file workmanager (0.9.0+4 and later) writes, with the local time, under
+/// the isolate's temp directory (`code_cache/` on Android) at every
+/// `executeTask`. Nothing reads it, and when each wake ran is not Haven's to
+/// keep on disk, so [executeWakeTask] deletes it.
+const String _kWorkmanagerWakeFile = 'wm_execute_task_marker';
+
+/// `Workmanager().executeTask(handler)` for every WorkManager dispatcher,
+/// production and CI alike, followed by deleting [_kWorkmanagerWakeFile].
+///
+/// The plugin writes the file synchronously before its first `await`, so it
+/// exists once `executeTask` returns and the delete cannot race it. Nothing is
+/// logged: a missing file is the outcome wanted.
+void executeWakeTask(BackgroundTaskHandler handler) {
+  Workmanager().executeTask(handler);
+  try {
+    File('${Directory.systemTemp.path}/$_kWorkmanagerWakeFile').deleteSync();
+  } on FileSystemException {
+    // Already absent: the plugin swallows a failed write.
+  }
 }
 
 /// The production wake body: the gate chain of [runBackgroundCatchupTask]

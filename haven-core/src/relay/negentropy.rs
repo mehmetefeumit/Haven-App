@@ -136,7 +136,8 @@ pub(crate) struct NegMemo {
     /// Haven's screen before authentication.
     resolved: HashMap<[u8; 32], HashMap<EventId, u64>>,
     /// Per routing id and relay: ids that relay reported and did not serve
-    /// when asked by id, in an answer it finished.
+    /// when asked by id, in a finished answer that served none of the ids it
+    /// was asked for.
     unserved: HashMap<([u8; 32], String), HashSet<EventId>>,
 }
 
@@ -234,29 +235,28 @@ impl NegMemo {
     }
 
     /// What the by-id answers in `fetched` bring for the engine, and whether
-    /// every relay finished its answer in time. An id a relay was asked for
-    /// and left out of an answer it finished is that relay's unserved id; an
-    /// event Haven's screen refuses is judged here and not handed on.
+    /// every relay finished its answers in time. The ids [`fetch_asks`] found
+    /// a relay does not serve are that relay's unserved ids; an event Haven's
+    /// screen refuses is judged here and not handed on.
     fn judge(
         &mut self,
         route: &NegRoute,
-        fetched: Vec<(&String, Vec<EventId>, Option<super::RelayFetchOutcome>)>,
+        fetched: Fetched<'_>,
         now_secs: u64,
     ) -> (Vec<Event>, bool) {
         let mut events: Vec<Event> = Vec::new();
         let mut drained = true;
-        for (relay, asked, outcome) in fetched {
-            let Some(outcome) = outcome.filter(|outcome| outcome.drained) else {
-                drained = false;
-                continue;
-            };
-            let served: HashSet<EventId> = outcome.events.iter().map(|event| event.id).collect();
-            self.unserved
-                .entry((route.routing_id, relay_key(relay)))
-                .or_default()
-                .extend(asked.iter().filter(|id| !served.contains(id)));
-            for event in outcome.events {
-                if !asked.contains(&event.id) || events.iter().any(|kept| kept.id == event.id) {
+        for (relay, served, unserved) in fetched {
+            match unserved {
+                Some(unserved) => self
+                    .unserved
+                    .entry((route.routing_id, relay_key(relay)))
+                    .or_default()
+                    .extend(unserved),
+                None => drained = false,
+            }
+            for event in served {
+                if events.iter().any(|kept| kept.id == event.id) {
                     continue;
                 }
                 if SessionManager::passes_screen(&event) {
@@ -320,9 +320,9 @@ pub(crate) struct NegCoverage {
     pub until_secs: i64,
     /// Every relay of the routing answered in full and under the limit,
     /// every id any of them reported and this device lacked was asked of the
-    /// relay that reported it in an answer that relay finished, and the
-    /// engine now holds, or the refused ledger owes, everything that came
-    /// back.
+    /// relay that reported it until a finished answer served none of what was
+    /// left, and the engine now holds, or the refused ledger owes, everything
+    /// that came back.
     pub whole: bool,
 }
 
@@ -343,7 +343,7 @@ pub(crate) trait NegSink: Sync {
     async fn take_in(&self, route: &NegRoute, events: Vec<(IngestClass, Event)>) -> bool;
 
     /// Whether the wake this sink serves still stands: read before the pass
-    /// dials, and before it fetches. The live plane's ends with its lifecycle.
+    /// dials, and before each fetch. The live plane's ends with its lifecycle.
     fn stands(&self) -> bool {
         true
     }
@@ -490,7 +490,7 @@ pub(crate) async fn reconcile_route(
         return coverage;
     }
     let _unread = UnreadHold::take(session, &route.group_id);
-    let fetched = fetch_asks(relays, route, asks, ends).await;
+    let fetched = fetch_asks(relays, route, asks, ends, sink).await;
     let now_secs = u64::try_from(chrono::Utc::now().timestamp()).unwrap_or(0);
     let (mut events, all_drained) = session.neg_memo().judge(route, fetched, now_secs);
     whole &= all_drained;
@@ -533,31 +533,56 @@ fn batches<'a>(
     (asks, slowest.or(furthest), slowest.is_none())
 }
 
-/// Asks each relay for its batch, by id, under the route's deadline; each
-/// relay's answer, `None` when it did not come in time.
+/// Each relay's by-id answers: the events it served, and the ids it does not
+/// serve — `None` unless it finished every answer in time.
+type Fetched<'a> = Vec<(&'a String, Vec<Event>, Option<Vec<EventId>>)>;
+
+/// Asks each relay for its batch, by id, under the route's deadline.
+///
+/// A finished answer that brought some of the ids it was asked for proves
+/// nothing about the rest: a relay may cut it at a cap of its own below the
+/// `limit` asked (strfry's `maxFilterLimit`) and still end it with `EOSE`. What
+/// it left out is asked for again, of that relay alone, until a finished
+/// answer brings none of it. An answer holds only ids it was asked for
+/// ([`super::catchup::fetch_ids`]), so each ask is a strict subset of the last
+/// and the asks end. Each ask, a re-ask included, is made only while `sink`'s
+/// wake stands: a pause that lands between two sends no more.
 async fn fetch_asks<'a>(
     relays: &RelayManager,
     route: &NegRoute,
     asks: Asks<'a>,
     ends: Instant,
-) -> Vec<(&'a String, Vec<EventId>, Option<super::RelayFetchOutcome>)> {
+    sink: &dyn NegSink,
+) -> Fetched<'a> {
     let routing_hex = hex::encode(route.routing_id);
-    let asking = asks.into_iter().map(|(relay, asked)| {
+    let asking = asks.into_iter().map(|(relay, mut asked)| {
         let routing_hex = routing_hex.as_str();
         async move {
-            let outcome = tokio::time::timeout_at(
-                ends,
-                super::catchup::fetch_ids(
-                    relays,
-                    &asked,
-                    Some(routing_hex),
-                    std::slice::from_ref(relay),
-                ),
-            )
-            .await
-            .ok()
-            .and_then(|outcomes| outcomes.into_iter().next());
-            (relay, asked, outcome)
+            let mut served = Vec::new();
+            while Instant::now() < ends && sink.stands() {
+                let Some(outcome) = tokio::time::timeout_at(
+                    ends,
+                    super::catchup::fetch_ids(
+                        relays,
+                        &asked,
+                        Some(routing_hex),
+                        std::slice::from_ref(relay),
+                    ),
+                )
+                .await
+                .ok()
+                .and_then(|outcomes| outcomes.into_iter().next())
+                .filter(|outcome| outcome.drained) else {
+                    break;
+                };
+                let before = asked.len();
+                asked.retain(|id| !outcome.events.iter().any(|event| event.id == *id));
+                served.extend(outcome.events);
+                if asked.is_empty() || asked.len() == before {
+                    return (relay, served, Some(asked));
+                }
+            }
+            (relay, served, None)
         }
     });
     futures::future::join_all(asking).await

@@ -573,11 +573,10 @@ final backgroundServiceLifecycleProvider = Provider<void>((ref) {
   WidgetsBinding.instance.addObserver(resumeReassert);
   ref.onDispose(() => WidgetsBinding.instance.removeObserver(resumeReassert));
 
-  // M7-C: register the WorkManager periodic catch-up floor alongside the FGS.
-  // registerBackgroundCatchup() self-no-ops when backgroundCatchupEnabled is
-  // false (compile-time const), so this call is INERT on the current build.
-  // When the flag flips in M7-E, this registers the ~15-min periodic task
-  // that fires only when the FGS is dead (floor, not replacement).
+  // M7-C: register the WorkManager periodic catch-up floor alongside the FGS:
+  // the ~15-min periodic task that fires only when the FGS is dead (floor,
+  // not replacement). registerBackgroundCatchup() self-no-ops when the
+  // compile-time backgroundCatchupEnabled is false, and off Android.
   // Fire-and-forget: WorkManager registration is idempotent
   // (ExistingPeriodicWorkPolicy.keep) and does not need to complete before
   // the provider returns.
