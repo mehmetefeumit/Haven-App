@@ -363,9 +363,10 @@ is_emulator_step() {
 # `--self-test` is excluded because repo-guards.yml invokes the SAME harness
 # scripts hermetically — no simulator, no device, seconds long. Demanding an
 # emulator budget from a step that never boots one would be noise, and noise in
-# a guard is how guards get disabled.
+# a guard is how guards get disabled. The launch gate's `--release-egress` and
+# `--runner-cancel-cause` touch no simulator either.
 is_simulator_body() {
-  [[ "$1" == *"--self-test"* || "$1" == *"--release-egress"* ]] && return 1
+  [[ "$1" == *"--self-test"* || "$1" == *"--release-egress"* || "$1" == *"--runner-cancel-cause"* ]] && return 1
   [[ "$1" == *"run-ios-sim-scenario.sh"* || "$1" == *"boot-ios-sim.sh"* \
      || "$1" == *"run-b7-ios-auth-tier.sh"* \
      || "$1" == *"run-b4-ios-real-gps.sh"* \

@@ -18,12 +18,23 @@
 # script installs, blocks egress, picks which test method each xcodebuild run
 # executes (-only-testing) and classifies what came back.
 #
-# Offline, because a release build knows only production relays: pf blocks new
+# Offline, because a release build knows only production relays: pf drops new
 # TCP 80/443 and UDP 443 from the host the simulator shares (an anchor under
 # com.apple, a pf enable token kept and released, the rules and the anchor's
-# reach asserted). A probe that should be refused must fail before the first
-# leg and after the last, and the block is released on every exit (and again by
-# the workflow's `if: always()` step through --release-egress).
+# reach asserted). A probe that must not connect must fail before the first leg
+# and after the last, and the block is released on every exit (and again by the
+# workflow's `if: always()` step through --release-egress).
+#
+# Dropped, not refused: the Actions runner shares this host, and its Listener
+# cancels the job when a run-service lease renewal fails after a good one
+# (actions/runner#4635: a null dereference in the retry path) or its broker
+# poll fails ten times running. A refused connect fails each attempt at once,
+# so the renewal gives up 20-60 s into a refusal. A dropped SYN hangs each
+# attempt for a minute or more, so the renewal needs about 320 s of unbroken
+# block and the broker about 13 min, where a passing run's whole drive takes
+# 4-8 min: a slow run can still be cancelled, far more rarely, and
+# --runner-cancel-cause names which path did it. Revert to `block return` once
+# hosted runners ship the fix for #4635.
 #
 # The predecessor is the newest by version of the non-draft, non-prerelease
 # releases with a plain vMAJOR.MINOR.PATCH tag below the candidate's (a pull
@@ -37,6 +48,9 @@
 # Usage:
 #   run-launch-gate-ios.sh <simulator-udid> <candidate Runner.app> <.xctestrun>
 #   run-launch-gate-ios.sh --release-egress   undo a block a killed run left
+#   run-launch-gate-ios.sh --runner-cancel-cause
+#                                             whether the runner's own log shows
+#                                             either cancel path; one fixed line
 #   run-launch-gate-ios.sh --self-test        hermetic; no simulator, no Xcode
 #
 # Environment:
@@ -176,8 +190,9 @@ sys.stdout.write("".join(v + "\0" for v in out))
 # Egress
 # ---------------------------------------------------------------------------
 
-# 0 when the probe was REFUSED, which is what a block must do.
-probe_refused() { # <url>
+# 0 when the probe did not connect, which is what a block must do. A dropped
+# SYN is never answered: curl gives up at PROBE_SECS.
+probe_blocked() { # <url>
   ! curl -sS --max-time "${PROBE_SECS}" -o /dev/null "$1" >/dev/null 2>&1
 }
 
@@ -188,16 +203,16 @@ block_egress_pf() {
   [[ -n "${token}" ]] || { GATE_REASON="pfctl -E returned no enable token"; return 3; }
   printf '%s\n' "${token}" >"${STATE_DIR}/pf.token"
   printf '%s\n' \
-    'block return out quick proto tcp from any to any port 443 flags S/SA' \
-    'block return out quick proto tcp from any to any port 80 flags S/SA' \
-    'block return out quick proto udp from any to any port 443' \
+    'block drop out quick proto tcp from any to any port 443 flags S/SA' \
+    'block drop out quick proto tcp from any to any port 80 flags S/SA' \
+    'block drop out quick proto udp from any to any port 443' \
     | sudo pfctl -a "${PF_ANCHOR}" -f - >/dev/null 2>&1 \
     || { GATE_REASON="pf refused the anchor's rules"; return 3; }
   rules="$(sudo pfctl -a "${PF_ANCHOR}" -sr 2>/dev/null)" || rules=""
-  grep -qE '^block return out quick proto tcp .*port = (443|https) flags S/SA' <<<"${rules}" \
-    && grep -qE '^block return out quick proto tcp .*port = (80|http|www) flags S/SA' <<<"${rules}" \
-    && grep -qE '^block return out quick proto udp .*port = (443|https)' <<<"${rules}" \
-    || { GATE_REASON="the pf anchor does not hold the three block rules"; return 3; }
+  grep -qE '^block drop out quick proto tcp .*port = (443|https) flags S/SA' <<<"${rules}" \
+    && grep -qE '^block drop out quick proto tcp .*port = (80|http|www) flags S/SA' <<<"${rules}" \
+    && grep -qE '^block drop out quick proto udp .*port = (443|https)' <<<"${rules}" \
+    || { GATE_REASON="the pf anchor does not hold the three drop rules"; return 3; }
   info="$(sudo pfctl -s info 2>/dev/null)" || info=""
   grep -q '^Status: Enabled' <<<"${info}" || { GATE_REASON="pf is not enabled"; return 3; }
   # Rules in an anchor the main ruleset never evaluates block nothing.
@@ -211,11 +226,11 @@ block_egress() {
   chmod 0700 "${STATE_DIR}"
   block_egress_pf || return $?
   egress_still_blocked || return $?
-  note "egress: blocked (pf); a probe that should be refused was refused"
+  note "egress: blocked (pf); a probe that must not connect did not"
 }
 
 egress_still_blocked() {
-  probe_refused https://github.com/ || { GATE_REASON="egress is not blocked: the probe connected"; return 3; }
+  probe_blocked https://github.com/ || { GATE_REASON="egress is not blocked: the probe connected"; return 3; }
 }
 
 release_egress() {
@@ -223,6 +238,56 @@ release_egress() {
     sudo pfctl -a "${PF_ANCHOR}" -F all >/dev/null 2>&1 || true
     sudo pfctl -X "$(cat "${STATE_DIR}/pf.token")" >/dev/null 2>&1 || true
     rm -f "${STATE_DIR}/pf.token"
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# The runner's own cancel
+# ---------------------------------------------------------------------------
+
+# What the Listener (actions/runner v2.338.2) writes to its diagnostic log on
+# each path that cancels a job whose new connections fail, before the Worker
+# runs the job's always() steps (what it writes later, this step cannot see):
+# a run-service lease renewal failing after a good one, whose retry then
+# dereferences null (JobDispatcher.cs:793-810, #4635), and a broker poll given
+# up at its tenth error (BrokerMessageListener.cs:369-371), whose message-loop
+# exit shuts the dispatcher down (Runner.cs:852-857, JobDispatcher.cs:217). The
+# hex digit leaves out the legacy overload's "jobrequest", which retries until
+# the lease ends.
+readonly RENEWAL_FAILED_ERE='Catch exception during renew runner job [0-9a-f]'
+readonly LOOP_SHUTDOWN_TEXT='run to finish, cancel any running job.'
+
+# One fixed line, never a path, a count or log text (Security Rule 15). A log
+# that cannot be found or read is "not found", never "not seen".
+runner_cancel_cause() {
+  local pid root="" renewal=seen loop=seen rc
+  pid="$(pgrep -x Runner.Listener 2>/dev/null)" || pid=""
+  pid="${pid%%$'\n'*}"
+  if [[ -n "${pid}" ]]; then
+    root="$({ lsof -a -p "${pid}" -d txt -Fn 2>/dev/null || true; } \
+      | sed -n -e '\|^n/.*/bin/Runner\.Listener$|{' -e 's|^n\(/.*\)/bin/Runner\.Listener$|\1|p' -e q -e '}')"
+  fi
+  # Every page: the Listener starts a new one at 8 MB.
+  local -a logs=()
+  if [[ -n "${root}" ]]; then
+    shopt -s nullglob
+    logs=("${root}/_diag/Runner_"*.log)
+    shopt -u nullglob
+  fi
+  if (( ${#logs[@]} == 0 )); then
+    echo "runner diag: not found"
+    return 0
+  fi
+  rc=0; grep -qE -- "${RENEWAL_FAILED_ERE}" "${logs[@]}" 2>/dev/null || rc=$?
+  (( rc == 0 )) || renewal="not seen"
+  (( rc < 2 )) || { echo "runner diag: not found"; return 0; }
+  rc=0; grep -qF -- "${LOOP_SHUTDOWN_TEXT}" "${logs[@]}" 2>/dev/null || rc=$?
+  (( rc == 0 )) || loop="not seen"
+  (( rc < 2 )) || { echo "runner diag: not found"; return 0; }
+  if [[ "${renewal}" == seen || "${loop}" == seen ]]; then
+    echo "::warning::runner diag: lease renewal failure ${renewal}, message loop shutdown ${loop}"
+  else
+    echo "runner diag: lease renewal failure ${renewal}, message loop shutdown ${loop}"
   fi
 }
 
@@ -885,7 +950,7 @@ for devs in json.load(sys.stdin)["devices"].values():
 # ---------------------------------------------------------------------------
 run_self_test() {
   local tmp ran=0 fail=0
-  local -r SELF_TEST_FIXTURES=76
+  local -r SELF_TEST_FIXTURES=87
   tmp="$(mktemp -d)"
   # shellcheck disable=SC2064
   trap "rm -rf '${tmp}' '${OUT_DIR}'" RETURN
@@ -920,9 +985,15 @@ case "$1" in
   *) exit 9 ;;
 esac
 EOF
-  # FAKE_APP_PID: the pid a running simulator app answers with.
+  # FAKE_APP_PID: the pid a running simulator app answers with;
+  # FAKE_LISTENER_PID: the runner's Listener, found by its whole name only.
   cat >"${tmp}/bin/pgrep" <<'EOF'
 #!/usr/bin/env bash
+if [[ "$1" == -x ]]; then
+  [[ "$2" == Runner.Listener && -n "${FAKE_LISTENER_PID:-}" ]] || exit 1
+  echo "${FAKE_LISTENER_PID}"
+  exit 0
+fi
 echo "pgrep $*" >>"${FAKE_SIM}/events"
 [[ -n "${FAKE_APP_PID:-}" ]] || exit 1
 echo "${FAKE_APP_PID}"
@@ -1004,7 +1075,16 @@ case "$*" in
   *) exit 9 ;;
 esac
 EOF
-  # FAKE_CURL_LEAK=always connects every probe; =late every probe after the first.
+  # The Listener's open files: the loader, then its executable under the
+  # runner's root.
+  cat >"${tmp}/bin/lsof" <<'EOF'
+#!/usr/bin/env bash
+[[ -n "${FAKE_LISTENER_PID:-}" && "$*" == "-a -p ${FAKE_LISTENER_PID} -d txt -Fn" ]] || exit 1
+printf 'p%s\nftxt\nn/usr/lib/dyld\nftxt\nn%s/bin/Runner.Listener\n' "${FAKE_LISTENER_PID}" "${FAKE_RUNNER_ROOT}"
+EOF
+  # FAKE_CURL_LEAK=always connects every probe; =late every probe after the
+  # first. A blocked probe times out (28), as at a dropped SYN; one without its
+  # own bound would wait on that SYN past the step, so it counts as connected.
   cat >"${tmp}/bin/curl" <<'EOF'
 #!/usr/bin/env bash
 echo probe >>"${FAKE_SIM}/probes"
@@ -1012,7 +1092,8 @@ case "${FAKE_CURL_LEAK:-}" in
   always) exit 0 ;;
   late) [[ "$(wc -l <"${FAKE_SIM}/probes")" -gt 1 ]] && exit 0 ;;
 esac
-[[ -e "${FAKE_SIM}/blocked" ]] && exit 7
+[[ " $* " == *" --max-time 10 "* ]] || exit 0
+[[ -e "${FAKE_SIM}/blocked" ]] && exit 28
 exit 0
 EOF
   cat >"${tmp}/bin/gh" <<'EOF'
@@ -1231,6 +1312,18 @@ EOF2
     printf '  PASS each build is driven in its own ARB labels, the digest carried across\n'
   else
     printf 'SELF-TEST FAIL: the upgrade legs were not handed the right labels\n' >&2; fail=1
+  fi
+
+  # (1a) The anchor holds the three drop rules and nothing else: a refused
+  #      connect is what cancels the runner's job (the header).
+  ran=$((ran + 1))
+  if [[ "$(cat "${tmp}/sim/pf.rules")" == "$(printf '%s\n' \
+       'block drop out quick proto tcp from any to any port = 443 flags S/SA' \
+       'block drop out quick proto tcp from any to any port = 80 flags S/SA' \
+       'block drop out quick proto udp from any to any port = 443')" ]]; then
+    printf '  PASS the anchor drops new TCP 443 and 80 and UDP 443, and does nothing else\n'
+  else
+    printf 'SELF-TEST FAIL: the anchor does not hold exactly the three drop rules\n' >&2; fail=1
   fi
 
   # (2) THE PIN (check_logscan_wired_everywhere.sh RUNNER_PINS).
@@ -1484,6 +1577,56 @@ EOF2
     bash "${BASH_SOURCE[0]}" --release-egress 2>&1)" || RC=$?
   _case "--release-egress releases a block a killed run left" 0 '^flushed$' '^released 4242$'
 
+  # (17) The runner's own cancel: one fixed line whatever its log holds. The
+  #      root's name and the log lines plant an address, a host and a job id.
+  local root="${tmp}/runner-203.0.113.77-pipelines.plant.invalid"
+  local job='0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0'
+  mkdir -p "${root}/_diag"
+  _cause() { # [env assignments...] — sets OUT and RC
+    RC=0
+    OUT="$(env PATH="${tmp}/bin:${PATH}" FAKE_SIM="${tmp}/sim" FAKE_RUNNER_ROOT="${root}" \
+      "$@" bash "${BASH_SOURCE[0]}" --runner-cancel-cause 2>&1)" || RC=$?
+  }
+  _one_line() { # <label> <the whole output it must be>
+    ran=$((ran + 1))
+    if [[ "${RC}" == 0 && "${OUT}" == "$2" ]]; then printf '  PASS %s\n' "$1"
+    else printf 'SELF-TEST FAIL: %s (rc %s)\n%s\n' "$1" "${RC}" "${OUT}" >&2; fail=1; fi
+  }
+  _cause
+  _one_line "no runner listener is not found" 'runner diag: not found'
+  _cause FAKE_LISTENER_PID=4343
+  _one_line "a listener with no diagnostic log is not found" 'runner diag: not found'
+  # An older page and the newest; the legacy overload's renewal line counts for nothing.
+  { printf '[2026-12-12 10:00:00Z INFO JobDispatcher] Start renew job request 42 for job %s.\n' "${job}"
+    printf '[2026-12-12 10:01:00Z ERR  JobDispatcher] Catch exception during renew runner jobrequest 42.\n'
+    printf '[2026-12-12 10:01:00Z ERR  JobDispatcher] System.Net.Http.HttpRequestException: Connection refused (pipelines.plant.invalid:443) 203.0.113.77\n'
+  } >"${root}/_diag/Runner_20261212-100000-utc.log"
+  printf '[2026-12-12 10:02:00Z INFO Runner] Listening for Jobs\n' >"${root}/_diag/Runner_20261212-100200-utc.log"
+  _cause FAKE_LISTENER_PID=4343
+  _one_line "a log with neither path is not seen, the legacy renewal left out" \
+    'runner diag: lease renewal failure not seen, message loop shutdown not seen'
+  printf '[2026-12-12 10:01:30Z ERR  JobDispatcher] Catch exception during renew runner job %s.\n' "${job}" \
+    >>"${root}/_diag/Runner_20261212-100000-utc.log"
+  _cause FAKE_LISTENER_PID=4343
+  _one_line "a renewal failure on an older page is seen" \
+    '::warning::runner diag: lease renewal failure seen, message loop shutdown not seen'
+  printf '[2026-12-12 10:09:00Z INFO JobDispatcher] Ensure WorkerDispatcher for job %s run to finish, cancel any running job.\n' "${job}" \
+    >>"${root}/_diag/Runner_20261212-100200-utc.log"
+  _cause FAKE_LISTENER_PID=4343
+  _one_line "both paths are seen" '::warning::runner diag: lease renewal failure seen, message loop shutdown seen'
+  _absent "the cause names no address the log holds" '203.0.113.77'
+  _absent "the cause names no host or path the log or root holds" 'plant.invalid'
+  _absent "the cause names no job id" "${job}"
+  mv "${root}/_diag/Runner_20261212-100000-utc.log" "${tmp}/older-page.log"
+  _cause FAKE_LISTENER_PID=4343
+  _one_line "a message loop shutdown alone is seen" \
+    '::warning::runner diag: lease renewal failure not seen, message loop shutdown seen'
+  # A log that cannot be read is not found, never not seen.
+  rm -f "${root}/_diag/Runner_20261212-100200-utc.log"
+  mkdir "${root}/_diag/Runner_20261212-101000-utc.log"
+  _cause FAKE_LISTENER_PID=4343
+  _one_line "a log that cannot be read is not found" 'runner diag: not found'
+
   if (( ran != SELF_TEST_FIXTURES )); then
     printf 'SELF-TEST FAIL: ran %d fixtures, pinned %d\n' "${ran}" "${SELF_TEST_FIXTURES}" >&2
     fail=1
@@ -1495,5 +1638,6 @@ EOF2
 case "${1:-}" in
   --self-test) run_self_test ;;
   --release-egress) release_egress ;;
+  --runner-cancel-cause) runner_cancel_cause ;;
   *) main "$@" ;;
 esac

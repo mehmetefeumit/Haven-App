@@ -5006,3 +5006,39 @@ before touching anything; and `Swatinem/rust-cache` covers `haven-core` and
 `tooling/logscan` workspaces only, not the directory cargokit builds into, so
 the Rust cross-compile is repeated on every runner. Either could take several
 minutes off every Android lane. Neither is a correctness issue.
+
+## The iOS launch gate cancelled mid-drive by the runner itself — MITIGATED 2026-12-12
+
+7 of about 55 iOS launch-gate runs ended in the drive step with "The operation
+was canceled." alone: no shutdown line, no annotation, no workflow cancel, and
+the Verdict step's "the runner recorded no verdict". All seven ran runner
+2.338.2. The cause, read from the actions/runner source and an upstream
+reproduction, is the runner's own: its Listener cancels the job when a
+run-service lease renewal fails after a good one (a null dereference in the
+retry, actions/runner#4635, fixes #4671 and #4806 unmerged) or when its broker
+poll fails ten times running. The gate's host-wide pf block refused the
+Listener's new TCP 443 connections, so a renewal that needed one gave up 20–60
+s later. That chain is inferred for these seven runs, not observed in them.
+
+What landed: the three rules drop instead of refusing, which costs the renewal
+about 320 s of unbroken block and the broker path about 13 min, against a
+4–8 min passing drive, and exempts nothing (`docs/LAUNCH_GATE.md` "Offline");
+and the step "Read the runner's cancel cause", which reads the Listener's own
+diagnostic log and prints one fixed line naming either path, so a residual
+cancel is no longer anonymous. Both are pinned by `run-launch-gate-ios.sh
+--self-test` (repo-guards).
+
+Open:
+
+- **Accept on CI.** One gate run must show every leg reaching its usual
+  terminal screen in its usual time with the probe failing at both ends, and
+  the cause step finding the Listener's log (`not seen` on a green run, never
+  `not found`). After that, 23 runs in a row with no isolated cancel would be
+  under 5% likely at the old 13% rate; a cancel for which the cause step reads
+  `not seen` on both paths points to another cause.
+- **Sunset.** Revert to `block return` once hosted runners ship a release with
+  the #4635 fix.
+- **Android, on hold (owner decision 2026-12-12).** `setup-network-guard.sh`
+  REJECTs TCP 80/443 host-wide with a reset, the same trigger, but its observed
+  cancel rate is at least an order of magnitude lower. Nothing changes there
+  until a cancel on an Android lane is classified by the same reading.

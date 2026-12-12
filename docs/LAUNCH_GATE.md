@@ -735,13 +735,46 @@ The simulator shares the runner's network, and a release-native build knows
 only production relays, so the run must be offline:
 
 `sudo pfctl -E` (token kept, released with `-X`), three rules in the anchor
-`com.apple/haven-launch-gate` — `block return out quick` for new TCP 443 and 80
+`com.apple/haven-launch-gate` — `block drop out quick` for new TCP 443 and 80
 (`flags S/SA`) and UDP 443 — asserted present, pf asserted enabled, and the
 main ruleset asserted to evaluate `com.apple/*`. The main ruleset is never
-reloaded. A probe to github.com must be refused before the first leg and again
-after the last leg that ran, whatever the verdict (a pass, rc 4 or rc 5 is
-offline only if the block held), and the block is released on every exit the
-runner sees and again by the workflow's `if: always()` step.
+reloaded. A probe to github.com must fail to connect within its 10 s bound
+before the first leg and again after the last leg that ran, whatever the
+verdict (a pass, rc 4 or rc 5 is offline only if the block held); a probe that
+connects is rc 3. The block is released on every exit the runner sees and
+again by the workflow's `if: always()` step.
+
+The rules drop, not refuse, because the Actions runner shares the host. Its
+Listener cancels the job when its own new connections fail: a run-service lease
+renewal that fails after a good one dereferences null in its retry
+([actions/runner#4635](https://github.com/actions/runner/issues/4635); the
+fixes, #4671 and #4806, were unmerged at 2026-12-12), and a broker poll that
+fails ten times running ends the message loop, which cancels the job. Either
+ends the drive step with "The operation was canceled." alone and no verdict. A
+refused connect fails each attempt at once, so under `block return` the renewal
+gave up 20–60 s into a refusal; 7 of about 55 gate runs were cancelled
+mid-drive, which the runner's source explains and those runs' logs cannot
+confirm. A dropped SYN hangs each attempt for a minute or more (60 s in the
+upstream report's measurement), so the renewal needs about 320 s of unbroken
+block and the broker path about 13 min, while a passing run's whole drive takes
+4–8 min: a slow run can still be cancelled, far more rarely. What the app meets
+offline changes from a refused connect to one that is never answered; nothing
+is exempted from the block. Revert to `block return` once hosted runners ship a
+release with the fix for #4635.
+
+A cancel still names its cause: after the egress release, `if: always()`, the
+step "Read the runner's cancel cause" (`--runner-cancel-cause`) finds the
+running Listener's `_diag` from its executable's path and reads every
+`Runner_*.log` page for the two lines the Listener writes on those paths before
+the Worker runs the job's last steps — `Catch exception during renew runner job
+<id>` (actions/runner v2.338.2 `JobDispatcher.cs:793`) and `… run to finish,
+cancel any running job.` (`JobDispatcher.cs:217`, reached from
+`Runner.cs:852-857`). It prints one fixed line, `runner diag: lease renewal
+failure seen|not seen, message loop shutdown seen|not seen` (an annotation when
+either is seen), or `runner diag: not found` when there is no Listener, no log
+or a log it cannot read — never a path, a count or log text (Security Rule 15).
+It never fails the job. That the Listener and its `_diag` can be found and read
+from a step on a hosted macOS runner is proven only by its first run there.
 
 ### Verdicts, retries, logs
 
