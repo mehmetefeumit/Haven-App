@@ -93,6 +93,12 @@ struct Edits {
     /// Whether the relay's `EOSE` for a by-id REQ is withheld: the answer
     /// never finishes.
     unfinished_by_id: bool,
+    /// Every by-id REQ's subscription, across connections, in the order the
+    /// client sent them.
+    by_id_order: Vec<serde_json::Value>,
+    /// The `EOSE` of the n-th by-id REQ (from 1) is held until its switch
+    /// reads `true`.
+    held_ends: Vec<(usize, tokio::sync::watch::Receiver<bool>)>,
 }
 
 /// The endpoint. It stops serving new connections when dropped.
@@ -241,6 +247,20 @@ impl NegWire {
             .unfinished_by_id = true;
     }
 
+    /// Holds the relay's `EOSE` for the `n`-th by-id REQ from here on (from
+    /// 1, across connections) until the returned switch is set `true`; the
+    /// connection's other frames pass meanwhile. Never set, that answer
+    /// never finishes.
+    pub fn hold_by_id_answer_end(&self, n: usize) -> tokio::sync::watch::Sender<bool> {
+        let (release, released) = tokio::sync::watch::channel(false);
+        self.edits
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .held_ends
+            .push((n, released));
+        release
+    }
+
     /// The connections whose client socket has closed.
     pub fn closed_conns(&self) -> Vec<usize> {
         self.closed
@@ -270,7 +290,11 @@ fn forged(edits: &Mutex<Edits>, text: &str) -> Option<String> {
 }
 
 /// Remembers the subscription a by-id REQ opened.
-fn note_by_id_ask(by_id_subs: &Mutex<Vec<serde_json::Value>>, frame: &[serde_json::Value]) {
+fn note_by_id_ask(
+    by_id_subs: &Mutex<Vec<serde_json::Value>>,
+    edits: &Mutex<Edits>,
+    frame: &[serde_json::Value],
+) {
     if frame.first().and_then(|verb| verb.as_str()) == Some("REQ")
         && frame.get(2).and_then(|filter| filter.get("ids")).is_some()
     {
@@ -278,7 +302,32 @@ fn note_by_id_ask(by_id_subs: &Mutex<Vec<serde_json::Value>>, frame: &[serde_jso
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(frame[1].clone());
+        edits
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .by_id_order
+            .push(frame[1].clone());
     }
+}
+
+/// The switch this relay frame waits for, when it is the `EOSE` of a by-id
+/// REQ [`NegWire::hold_by_id_answer_end`] holds.
+fn held_end(edits: &Mutex<Edits>, text: &str) -> Option<tokio::sync::watch::Receiver<bool>> {
+    let frame = serde_json::from_str::<Vec<serde_json::Value>>(text).ok()?;
+    if frame.first().and_then(|verb| verb.as_str()) != Some("EOSE") {
+        return None;
+    }
+    let edits = edits.lock().unwrap_or_else(PoisonError::into_inner);
+    let n = edits
+        .by_id_order
+        .iter()
+        .position(|sub| Some(sub) == frame.get(1))?
+        + 1;
+    edits
+        .held_ends
+        .iter()
+        .find(|(held, _)| *held == n)
+        .map(|(_, released)| released.clone())
 }
 
 /// What this endpoint does with one client frame in the relay's place.
@@ -373,6 +422,8 @@ async fn serve(
     let unanswered = Arc::clone(&by_id_subs);
 
     let relay_frames = Arc::clone(&frames);
+    let client_edits = Arc::clone(&edits);
+    let late_tx = reply_tx.clone();
     let to_client_task = tokio::spawn(async move {
         loop {
             tokio::select! {
@@ -380,6 +431,15 @@ async fn serve(
                     let Some(Ok(mut message)) = from else { break };
                     if let Message::Text(text) = &message {
                         if withheld_eose(&edits, &unanswered, text.as_str()) {
+                            continue;
+                        }
+                        if let Some(mut released) = held_end(&edits, text.as_str()) {
+                            let (late, text) = (late_tx.clone(), text.to_string());
+                            tokio::spawn(async move {
+                                if released.wait_for(|open| *open).await.is_ok() {
+                                    let _ = late.send(text);
+                                }
+                            });
                             continue;
                         }
                         if let Some(forged) = forged(&edits, text.as_str()) {
@@ -409,7 +469,7 @@ async fn serve(
         if let Message::Text(text) = &message {
             record(&frames, conn, Dir::ToRelay, text.as_str());
             if let Ok(frame) = serde_json::from_str::<Vec<serde_json::Value>>(text.as_str()) {
-                note_by_id_ask(&by_id_subs, &frame);
+                note_by_id_ask(&by_id_subs, &client_edits, &frame);
                 let policy = policy
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)

@@ -15,7 +15,9 @@
 # would boot whichever simctl happens to list first.
 #
 # Emits `udid=<udid>` to $GITHUB_OUTPUT (for `${{ steps.<id>.outputs.udid }}`)
-# and to stdout. Uses python3 (preinstalled on GitHub macOS runners) to parse
+# and to stdout. Once the device is Booted it resets ios-sim-lib.sh's state
+# dir, so the lanes' simulator checkpoint starts the job fresh and can tell
+# whether CoreSimulatorService was restarted since this boot. Uses python3 (preinstalled on GitHub macOS runners) to parse
 # `simctl ... --json`, which is far less brittle than scraping the text table.
 # Written for bash 3.2, macOS's /bin/bash.
 #
@@ -24,9 +26,12 @@
 
 set -euo pipefail
 
+# shellcheck source=tooling/e2e/ci/ios-sim-lib.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/ios-sim-lib.sh"
+
 # How many fixtures --self-test runs. Pinned, because a fixture that stops
 # running is the one way a deleted check reports success.
-readonly SELF_TEST_FIXTURES=10
+readonly SELF_TEST_FIXTURES=11
 
 # The chosen runtime's identifier; rc 0 with no output when none is available.
 newest_runtime() {  # $1 = preferred device name
@@ -104,6 +109,7 @@ boot() {
   xcrun simctl bootstatus "${udid}" -b
 
   echo "Simulator booted: ${udid} (${devname}, ${runtime})"
+  ios_sim_state_reset
 
   # Persist Haven's OWN oslog subsystem, and nothing else.
   #
@@ -121,8 +127,7 @@ boot() {
   # Best-effort and loud: a runner image whose `log config` refuses leaves the
   # plant duration-dependent again, which the scanner reports as the missed
   # control it is (rc 3) rather than as a pass.
-  if ! xcrun simctl spawn "${udid}" log config --subsystem frb_user \
-       --mode "level:debug,persist:debug" 2>/dev/null; then
+  if ! ios_sim_persist_log_config "${udid}" 2>/dev/null; then
     echo "WARNING: could not mark the frb_user oslog subsystem persistent; the" \
          "runtime log scanner's Rust plant may be evicted before 'log collect'" >&2
   fi
@@ -158,7 +163,8 @@ case "$1 ${2:-}" in
   *) exit 1 ;;
 esac
 STUB
-  chmod +x "${tmp}/bin/xcrun"
+  printf '%s\n' '#!/usr/bin/env bash' 'cat "${FAKE_SIM}/pids"' > "${tmp}/bin/pgrep"
+  chmod +x "${tmp}/bin/xcrun" "${tmp}/bin/pgrep"
 
   # rt <id> <version> <build> <available> <type name>... — one runtime entry.
   rt() {
@@ -177,17 +183,18 @@ STUB
   }
   # fixture <runtimes, comma-joined> <devices object body>
   fixture() {
-    rm -rf "${tmp}/sim"; mkdir -p "${tmp}/sim"
+    rm -rf "${tmp}/sim" "${tmp}/state"; mkdir -p "${tmp}/sim"
     printf '{"runtimes":[%s]}' "$1" >"${tmp}/sim/runtimes.json"
     printf '{"devices":{%s}}' "$2" >"${tmp}/sim/devices.json"
     : >"${tmp}/sim/events"
+    echo 4242 >"${tmp}/sim/pids"
   }
   # case_ <desc> <want rc> <want udid or -> <want create or -> [<ere stdout must hold>]
   case_() {
     local desc="$1" want_rc="$2" want_udid="$3" want_create="$4" want_out="${5:-}" rc=0 out got_create
     ran=$((ran + 1))
     out="$(FAKE_SIM="${tmp}/sim" PATH="${tmp}/bin:${PATH}" GITHUB_OUTPUT= \
-      bash "${BASH_SOURCE[0]}" "iPhone 17" 2>&1)" || rc=$?
+      HAVEN_IOS_SIM_STATE_DIR="${tmp}/state" bash "${BASH_SOURCE[0]}" "iPhone 17" 2>&1)" || rc=$?
     got_create="$(grep '^create ' "${tmp}/sim/events" || true)"
     if (( rc != want_rc )); then
       printf 'SELF-TEST FAIL: %s: rc %s, want %s\n%s\n' "${desc}" "${rc}" "${want_rc}" "${out}" >&2; fail=1; return
@@ -254,6 +261,17 @@ STUB
   # (10) A runtime entry without supportedDeviceTypes cannot vouch for a type.
   fixture '{"identifier":"rt.bare","name":"iOS 27.2","version":"27.2","buildversion":"24C52","isAvailable":true}' '"rt.bare":[]'
   case_ "a runtime that lists no supported types fails" 1 - - 'supports no iPhone device type'
+
+  # (11) A boot leaves the checkpoint's state dir fresh — a previous job's
+  #      spent first checkpoint gone — and owner-only, with the service PID
+  #      that was running at boot.
+  fixture "${r272}" "\"rt.27-2\":[$(dev "iPhone 17" NEW-RT-UDID true)]"
+  mkdir -p "${tmp}/state"; echo handed >"${tmp}/state/first-checkpoint"
+  case_ "the boot resets the checkpoint state" 0 NEW-RT-UDID -
+  if [[ -e "${tmp}/state/first-checkpoint" || "$(cat "${tmp}/state/service-pids" 2>/dev/null)" != "4242 " ]] \
+     || [[ "$(find "${tmp}/state" -maxdepth 0 -perm 700 2>/dev/null)" != "${tmp}/state" ]]; then
+    printf 'SELF-TEST FAIL: the boot did not reset the checkpoint state\n' >&2; fail=1
+  fi
 
   if (( ran != SELF_TEST_FIXTURES )); then
     echo "SELF-TEST FAIL: ran ${ran} fixtures, expected ${SELF_TEST_FIXTURES}" >&2; fail=1

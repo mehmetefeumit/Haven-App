@@ -20,8 +20,9 @@
 
 use std::time::Duration;
 
-use haven_soak::nemesis::generator::Generator;
-use haven_soak::nemesis::types::Op;
+use haven_soak::nemesis::generator::{Generator, READ_FAULTS};
+use haven_soak::nemesis::read;
+use haven_soak::nemesis::types::{Op, Schedule};
 use haven_soak::oracle::{bounds, Recovery};
 use haven_soak::profiles::{ProfileName, ProfileSpec};
 use haven_soak::scenarios::{registry, Scenario};
@@ -90,6 +91,29 @@ fn scheduled_sends(spec: &ProfileSpec) -> u32 {
     .unwrap_or(u32::MAX)
 }
 
+/// How many slots of the schedule draw their fault from `READ_FAULTS`, each of
+/// which places a read when its draw is a `REQ` fault.
+///
+/// The slots, not the reads: which slot draws a `REQ` fault is the seed's, and
+/// a budget priced off one draw would not hold for another.
+fn read_slots_of(schedule: &Schedule) -> u32 {
+    u32::try_from(
+        schedule
+            .ops()
+            .iter()
+            .filter(|scheduled| {
+                matches!(scheduled.op, Op::Fault { fault, .. } if READ_FAULTS.contains(&fault))
+            })
+            .count(),
+    )
+    .unwrap_or(u32::MAX)
+}
+
+/// [`read_slots_of`] the profile's priced schedule.
+fn read_slots(spec: &ProfileSpec) -> u32 {
+    read_slots_of(&Generator::new(spec.clone(), PRICING_SEED).schedule(&spec.world))
+}
+
 /// What the NEMESIS phase costs, priced the way an arm is priced.
 ///
 /// The driver walks the schedule before it runs a single arm, and that walk is
@@ -104,12 +128,18 @@ fn scheduled_sends(spec: &ProfileSpec) -> u32 {
 /// own pre-seal waits are: on a loopback relay it ends when a replay does, and
 /// one that outlives its bound fails the run's floor anyway.
 ///
+/// A read into a `REQ` fault waits for its fixes inside the slot's probe
+/// round, and pays its pause, resume, met check and entry before it
+/// (`nemesis::read::cost`) — once for every slot that may draw one, its
+/// peer's seal unpriced as a send's is.
+///
 /// One round-trip budget per ROUND, which is exactly the model
 /// `Arm::deadline` uses — the two halves of a run have to be priced in the same
 /// units or the sum means nothing.
 fn nemesis_cost(spec: &ProfileSpec) -> Duration {
     bounds::round_trip(Recovery::Reconnect) * scheduled_probes(spec)
         + bounds::faulted_location_send() * scheduled_sends(spec)
+        + read::cost() * read_slots(spec)
         + bounds::quiescence(Recovery::Reconnect, tick(spec))
         + bounds::round_trip(Recovery::Reconnect)
 }
@@ -148,15 +178,36 @@ fn the_nemesis_phase_is_priced_from_the_schedule_the_run_walks() {
             sends > 0,
             "a schedule that sends nothing into a fault faults an idle world"
         );
+        let read_slots = read_slots(&spec);
+        assert!(
+            read_slots > 0,
+            "a schedule with no slot that may read leaves every REQ fault unmet"
+        );
         assert!(
             nemesis_cost(&spec)
                 == bounds::round_trip(Recovery::Reconnect) * probes
                     + bounds::faulted_location_send() * sends
+                    + read::cost() * read_slots
                     + bounds::quiescence(Recovery::Reconnect, tick(&spec))
                     + bounds::round_trip(Recovery::Reconnect),
-            "the phase's price is its probe rounds, its sends into a fault and \
-             its teardown round, and nothing else"
+            "the phase's price is its probe rounds, its sends into a fault, its \
+             reads and its teardown round, and nothing else"
         );
+        // The reads a draw makes are the seed's; the slots that may make one
+        // are the world's, and pay for every draw.
+        for seed in 0..256 {
+            let schedule = Generator::new(spec.clone(), seed).schedule(&spec.world);
+            let reads = schedule
+                .ops()
+                .iter()
+                .filter(|scheduled| matches!(scheduled.op, Op::Read { .. }))
+                .count();
+            assert!(
+                read_slots_of(&schedule) == read_slots
+                    && reads <= usize::try_from(read_slots).unwrap_or(usize::MAX),
+                "a seed draws more reads than the slots the budget prices"
+            );
+        }
     }
     // Seed-independent: the slot count is a property of the world's shape, so a
     // budget derived from one seed prices every run of that profile.

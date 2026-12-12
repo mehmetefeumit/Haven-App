@@ -335,6 +335,9 @@ pub struct TickReport {
     /// The location send the schedule asked for on this tick, after the
     /// fault it is to meet: who sends, and for which circle.
     pub send_requested: Option<(DeviceTag, CircleTag)>,
+    /// The read the schedule asked for on this tick, after the fault it is to
+    /// meet: who reads, and which circle.
+    pub read_requested: Option<(DeviceTag, CircleTag)>,
 }
 
 // Bucketed: how much a world did is a magnitude of its behaviour.
@@ -347,6 +350,7 @@ impl fmt::Debug for TickReport {
             .field("delivered", &sim_magnitude(self.delivered))
             .field("probe_requested", &self.probe_requested)
             .field("send_requested", &self.send_requested)
+            .field("read_requested", &self.read_requested)
             .finish()
     }
 }
@@ -999,6 +1003,7 @@ impl<R: RelayPlane, T: TimelineSink, L: LogDrain> SimWorld<R, T, L> {
             delivered: 0,
             probe_requested: false,
             send_requested: None,
+            read_requested: None,
         };
 
         for scheduled in firing {
@@ -1022,6 +1027,7 @@ impl<R: RelayPlane, T: TimelineSink, L: LogDrain> SimWorld<R, T, L> {
                 Op::Device { device, op } => self.apply_device_op(tick, device, op).await?,
                 Op::Probe => report.probe_requested = true,
                 Op::Send { device, circle } => report.send_requested = Some((device, circle)),
+                Op::Read { device, circle } => report.read_requested = Some((device, circle)),
             }
             self.timeline.record(TimelineRecord::Applied {
                 tick,
@@ -1037,7 +1043,7 @@ impl<R: RelayPlane, T: TimelineSink, L: LogDrain> SimWorld<R, T, L> {
                 // Only a fault can be healed; a schedule that asked to heal a
                 // restart is a generator bug, and silently ignoring it would
                 // leave a bound derived from a heal that never happened.
-                Op::Device { .. } | Op::Probe | Op::Send { .. } => {
+                Op::Device { .. } | Op::Probe | Op::Send { .. } | Op::Read { .. } => {
                     return Err(RigError::Unhealable)
                 }
             };
@@ -2700,6 +2706,7 @@ mod tests {
                 delivered: 9,
                 probe_requested: true,
                 send_requested: Some((DeviceTag::new(1), CircleTag::new(2))),
+                read_requested: Some((DeviceTag::new(3), CircleTag::new(0))),
             }
         );
         assert!(rendered.contains("2-4"), "{rendered}");
@@ -2712,6 +2719,10 @@ mod tests {
         assert!(
             rendered.contains("simdev#1") && rendered.contains("simcircle#2"),
             "a send is named by the rig's own handles: {rendered}"
+        );
+        assert!(
+            rendered.contains("simdev#3") && rendered.contains("simcircle#0"),
+            "a read is named by the rig's own handles: {rendered}"
         );
     }
 }

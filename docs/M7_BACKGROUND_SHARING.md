@@ -583,7 +583,7 @@ kill; does NOT enter stopped state; jobs survive).
   drive the setup target → HOME + `am kill` → assert job present in `dumpsys jobscheduler` (job line
   existing = "registration now actually registers") → extract job id(s) → `logcat -c` → force-run
   (A4: `adb shell cmd jobscheduler run -f -n androidx.work.systemjobscheduler com.oblivioustech.haven
-  <id>`; androidx.work 2.10.x uses that JobScheduler namespace on API 34+; id extraction is
+  <id>`; androidx.work 2.10 and later use that JobScheduler namespace on API 34+; id extraction is
   namespace-tolerant) → poll streamed logcat (bounded 120 s) for `[CatchupWorker] bootstrap ok` then
   `[CatchupWorker] sweep complete:` → parse counters, assert `circles>=1 && locations>=1 &&
   relayErrors=0` (full relay→MLS-decrypt pipeline inside the worker isolate). *Counter expectations

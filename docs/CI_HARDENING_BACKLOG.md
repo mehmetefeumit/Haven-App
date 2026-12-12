@@ -1565,7 +1565,7 @@ retrying it hides it.
 it re-runs: a per-scenario verdict file, stamped `unproven` **before** the suite
 starts and upgraded to `retryable` only by an attempt that reached classification
 and proved the stall. Anything else — a genuine failure, a crash, an
-outer-timeout SIGKILL, an unparseable verdict — makes attempt 2 exit immediately
+outer-timeout kill, an unparseable verdict — makes attempt 2 exit immediately
 with the original code. Fails closed: absence of evidence is not evidence of a
 flake, which is A4's lesson pointed the other way.
 
@@ -1576,6 +1576,26 @@ classifier, so the marker one writes and the marker the other requires cannot
 drift apart. Mutation-tested: 16 of 18 mutations are caught, and the 2 survivors
 are the deliberately-redundant pair of activity checks inside one loop iteration
 — removing BOTH is caught, and no hermetic fixture can separate them.
+
+*Amended 2026-12-11: three wrappers re-rolled their own failures.* The B7
+auth-tier, B4 real-GPS and background-publish wrappers delegate their drive to
+`run-ios-sim-scenario.sh`, whose gate clears the verdict on a passing drive. A
+check the wrapper ran after that drive (B7's tier discrimination, B4's proof
+marker, the wire probe's `WIRE_LEAK` — a Rule 10 privacy finding) failed with no
+verdict on file, and attempt 2 ran as if attempt 1 never had. Each wrapper now
+reads the gate itself (`ios_wrapper_gate`, which never writes the verdict) and
+installs an exit trap right after its argument check
+(`ios_wrapper_exit_verdict`): a non-zero exit that left no verdict records
+`genuine` (or `infrastructure` for rc 3), and one that left a verdict keeps it,
+so the admitted stall still retries. A timeout
+kills the attempt with SIGTERM, not SIGKILL; each wrapper's TERM trap turns it
+into exit 143 (without one, bash runs the exit trap with `$?` = 0), and since
+`nick-fields/retry` starts attempt 2 ten seconds later without waiting, the gate
+also leaves a running mark that the trap removes: a mark with no verdict is an
+attempt that ended unrecorded, and is refused. CI is stricter: a
+harness-level failure in these lanes no longer gets a second attempt. The same change adds the simulator checkpoint (`ios-sim-lib.sh`,
+failure mode 30 in `docs/E2E_TROUBLESHOOTING.md`), which re-boots a dead
+simulator only at a job's first checkpoint.
 
 ---
 

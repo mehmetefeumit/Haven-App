@@ -5101,7 +5101,7 @@ async fn run_drive(
 /// it. A stop does NOT wait on the count: what ends a foreground pass at a
 /// stop is the cancel `select!` around it in [`run_drive`], which drops it
 /// where it stands — the one line between `neg_prepare` and the fetch, where
-/// no fence is read. The fences: before it dials, before it fetches and
+/// no fence is read. The fences: before it dials, before each fetch and
 /// before each ingest the pass reads whether the session still serves
 /// `serves` ([`EngineProcessor::still_serves`]), so a pass a pause overtook
 /// dials, fetches and ingests nothing more.

@@ -11,10 +11,11 @@
 # constants by `tests/budget.rs`. It is a CEILING, not an expectation: a healthy
 # run measures about seventy seconds, because a bound is only paid when
 # something fails to happen. The four scenarios cost about 261 s of bound and
-# the background schedule about 1 026 s (one graded round per scheduled probe
-# at the pool's reconnect ladder, one location sent into a fault, plus the
-# teardown sweep), so 1 320 s is the smallest whole minute that holds the
-# priced run plus the margin.
+# the background schedule about 1 070 s (one graded round per scheduled probe
+# at the pool's reconnect ladder, one location sent into a fault, the read its
+# one read slot may make into a `REQ` fault, plus the teardown sweep), so
+# 1 380 s is the smallest whole minute that holds the priced run plus the
+# margin.
 #
 # `deadline_secs` is the timeout the lane arms above it — the budget plus twice
 # the margin, as every profile here does — so a hung run is killed with time
@@ -22,8 +23,8 @@
 # wider ceiling costs is how long a HUNG run blocks a pull request before it is
 # reaped; it costs a healthy one nothing.
 name = "pr"
-run_budget_secs = 1320
-deadline_secs = 1380
+run_budget_secs = 1380
+deadline_secs = 1440
 margin_secs = 30
 duration_secs = 120
 tick_ms = 250

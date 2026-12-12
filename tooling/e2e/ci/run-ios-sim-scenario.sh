@@ -129,6 +129,8 @@ source "${SCRIPT_DIR}/ios-flake-lib.sh"
 # call, one verdict (Security Rules 6 and 15).
 # shellcheck source=tooling/e2e/ci/logscan-gate.sh
 source "${SCRIPT_DIR}/logscan-gate.sh"
+# shellcheck source=tooling/e2e/ci/ios-sim-lib.sh
+source "${SCRIPT_DIR}/ios-sim-lib.sh"
 
 # How long after the Xcode build finishes the on-device suite has to START A
 # TEST before the watchdog calls it a launch/attach stall. Measured over 164 real
@@ -513,7 +515,7 @@ scenario_transcript() {
 # over a case somebody deleted, which is how the floor cases added in
 # 2026-09 went in with nothing pinning them.
 # ---------------------------------------------------------------------------
-readonly IOS_SIM_SELF_TEST_FIXTURES=37
+readonly IOS_SIM_SELF_TEST_FIXTURES=38
 readonly IOS_SIM_WATCHDOG_CASES=12
 
 run_self_test() {
@@ -1047,6 +1049,23 @@ run_self_test() {
     fail=1
   fi
 
+  ran=$(( ran + 1 ))
+  # (S5) THE SIMULATOR'S STATE beside a failed drive is evidence and decides
+  #      nothing: the block that prints it holds that one line, sits between
+  #      the drive and the gate, and names the device only to ios_sim_state,
+  #      which never prints it.
+  local evidence
+  evidence="$(grep -A 4 -xF 'TEST_RC=${ios_test_rc}' <<<"${real_run}" || true)"
+  if [[ "${evidence}" != 'TEST_RC=${ios_test_rc}
+set -e
+if (( TEST_RC != 0 )); then
+  echo "iOS E2E — the simulator after the failed drive: $(ios_sim_state "${SIM_UDID}")"
+fi' ]]; then
+    echo "SELF-TEST FAIL (S5): the simulator-state line after a failed drive is" \
+         "missing, moved, or no longer evidence only" >&2
+    fail=1
+  fi
+
   # (S3) THE FLAG-ON CALL SITE. The library's own --self-test proves what
   #      logscan_gate does with its arguments; what only this file can prove
   #      is which arguments it is handed. A recording stub in place of the
@@ -1371,8 +1390,8 @@ run_self_test() {
     return 1
   fi
   echo "run-ios-sim-scenario.sh --self-test: all ${ran} cases passed" \
-       "(${IOS_SIM_WATCHDOG_CASES} watchdog," \
-       "$(( IOS_SIM_SELF_TEST_FIXTURES - IOS_SIM_WATCHDOG_CASES ))" \
+       "(${IOS_SIM_WATCHDOG_CASES} watchdog, 1 simulator-evidence," \
+       "$(( IOS_SIM_SELF_TEST_FIXTURES - IOS_SIM_WATCHDOG_CASES - 1 ))" \
        "log-privacy-gate)" \
        "(a post-build stall is caught, marked and accepted by the classifier," \
        "over a transcript that opens the way a real one does — with the" \
@@ -1394,7 +1413,8 @@ run_self_test() {
        "while scanning and containing a capture that does exist whatever that" \
        "floor says, infers proxy from either recorder" \
        "export and host from neither when no profile is stated, and refuses a" \
-       "mistyped profile before the build)."
+       "mistyped profile before the build; and the simulator's state is" \
+       "printed beside a failed drive and decides nothing)."
   return 0
 }
 
@@ -1656,6 +1676,11 @@ set +e
 run_ios_test_with_watchdog "${LOG_FILE}"
 TEST_RC=${ios_test_rc}
 set -e
+# Evidence only, never a verdict: a simulator that died under the drive shows
+# in the transcript as some other failure (CI jobs 148051403237, 141021681153).
+if (( TEST_RC != 0 )); then
+  echo "iOS E2E — the simulator after the failed drive: $(ios_sim_state "${SIM_UDID}")"
+fi
 
 # ---------------------------------------------------------------------------
 # Security Rules 6 and 15: no key material and no identifier may reach CI logs.
