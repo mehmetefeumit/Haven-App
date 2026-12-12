@@ -1825,10 +1825,12 @@ arm's aim (1 s of slop each way); that cycle publishes nothing (true for the lan
 one circle — with several, a burst that defers a circle due at the aim re-aims while
 publishing, host-tested); two markers need a publish or a stream disturbance between
 them; and a `trigger=delivery` cycle past the slack that publishes nothing, arms
-nothing and prints no marker is the `KEPT` finding above. What the lane cannot see —
-the ask measured from the delivery, and the predicate read on the FGS's clock rather
-than the fix's — the host tests prove (`background_fix_request_test.dart`,
-`background_location_task_delivery_cycle_test.dart`).
+nothing and prints no marker is the `KEPT` finding above. What the lane cannot see,
+the host tests prove: the ask measured from the delivery (`nextFixRequestInterval`'s
+anchor in `background_fix_request_test.dart`, and the handler passing it in
+`background_location_task_delivery_cycle_test.dart`'s first re-aim case, whose plan
+runs 6 s after its delivery and still asks 37 s from it), and the predicate read on
+the FGS's clock rather than the fix's (that file's ±6 h skew case).
 
 **One shape is deliberately NOT carved out**, so it is not rediscovered as a
 regression: a *watchdog* re-aim on a suspect registration with nothing due asks for

@@ -2020,12 +2020,14 @@ takes the same path; that phones anchor the same way is ASSUMED.
   `docs/E2E_TROUBLESHOOTING.md` failure mode 19.
 - **Tests** (`background_location_task_delivery_cycle_test.dart`, group "a registration that delivered off its arm is
   re-aimed"; `background_fix_request_test.dart`, group "nextFixRequestInterval measured from an anchor"): the
-  reproduced CI shape re-aims to 31 s with no publish and no one-shot, and the re-aim's delivery publishes; a
+  reproduced CI shape, its plan 6 s after the delivery, re-aims to the floor measured from the delivery (37 s,
+  where a plan-anchored ask would read 31 s and hold the platform only 25 s) with no publish and no one-shot, and
+  the re-aim's delivery publishes — the handler's half of the anchor; a
   delivery 5–20 s before the aim still publishes with no marker; the re-aim's replay costs no cycle; the boundary is
   kept at +5 s and re-aimed at +6 s; no planted name, relay, id or coordinate reaches the log; a fix clock ±6 h off
-  changes nothing; a stop before the re-aim prints nothing; the multi-circle defer; and the anchored interval equals
-  the unanchored one at `anchor == now` over the whole sweep, lands on the aim from an earlier anchor and clamps a
-  later one.
+  changes nothing; a stop before the re-aim prints nothing; the multi-circle defer; and the function's half: the anchored
+  interval equals the unanchored one at `anchor == now` over the whole sweep, lands on the aim from an earlier anchor
+  and clamps a later one.
 - **Power:** ESTIMATED in §6.5a — at most one more hot acquisition per reap, and no wake.
 
 ### 5.3 Phase P3 — iOS native location owner with accuracy profiles + tier-based indicator/session policy + copy/l10n (D1, D2) [OD1]
@@ -3940,8 +3942,14 @@ after a Play-services reap whose restarted provider measured from an older fix, 
 that deferred one due at the kept aim. Its delivery wakes the process for the publish the watchdog's tick would
 otherwise have made, so E-A2's count is unchanged. What it can add is one hot fix: ≈ 5 s (E-I3) at 60–85 mA (E-I1) ≈
 0.08–0.12 mAh ≈ **0.002–0.003 % per reap, ESTIMATED** (E-P1). It is an addition, not a swap: the watchdog's publish
-it replaces sealed the cached early fix and acquired nothing. How often Play services reaps its process on a phone is
-unobserved, so no %/h follows, and `docs/POWER_MEASUREMENT.md` gets no row.
+it replaces sealed the cached early fix and acquired nothing. Two tails, both ESTIMATED. (a) The re-aim's platform
+delay is at least `31 s − δ`, δ the time from the platform taking the fix to the FGS receiving it; where δ exceeds 1 s
+the delay drops under `MIN_REQUEST_DELAY_MS` (30 s) and the request runs continuously at HIGH_ACCURACY until its
+delivery, up to ≈ 29 s once per reap: ≈ 29 s × 60–85 mA (E-I1) ≈ 0.48–0.68 mAh ≈ **0.011–0.015 % per reap** (E-P1).
+δ ≤ 1 s is ASSUMED for the fused provider, and no build logs it. (b) A defer re-aims once per defer, not per reap:
+with two or more circles, each burst that defers a circle due at the kept aim costs one such acquisition. How often
+Play services reaps its process on a phone, and how often a burst defers, are unobserved, so no %/h follows, and
+`docs/POWER_MEASUREMENT.md` gets no row.
 
 **Three findings the model itself produces**, each worth acting on and none of which needed a phone:
 1. **Most of the Android GNSS win is P1's, not P2a's.** Releasing the never-cancelled 1 Hz UI stream at pause takes

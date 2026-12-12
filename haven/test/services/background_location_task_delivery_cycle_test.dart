@@ -1243,7 +1243,7 @@ void main() {
     // remainder, and the restarted provider measured that registration from
     // the fix taken BEFORE the reap — delivering at fix + ask + TTFF, 24 s
     // before the aim. Nothing was due inside the horizon, the aim had not
-    // moved, so the registration was kept; its next delivery was a whole
+    // moved, so the registration was kept; its next delivery was 90 % of an
     // interval past that early fix, and the circle waited for the watchdog.
     const reAimed = '[BackgroundTask] registration re-aimed (delivered ';
 
@@ -1301,9 +1301,14 @@ void main() {
       final (harness, clock, base) = await reapedHarness();
       final log = _captureDebugPrint();
 
+      // The cycle's work before its plan takes time, so the plan is not the
+      // delivery: each roster read here costs 3 s, and the cycle makes two.
+      harness.manager.onRosterRead = () =>
+          clock.now = clock.now.add(const Duration(seconds: 3));
       // fix (base) + ask (64 s from +26) + a 2 s TTFF: 24 s before the aim,
       // so the due (+100 s) is 34 s out — outside the 30 s horizon.
       await deliverAt(harness, clock, base, const Duration(seconds: 66));
+      harness.manager.onRosterRead = null;
 
       expect(
         harness.manager.sealCalls,
@@ -1321,10 +1326,12 @@ void main() {
       );
       expect(
         registeredInterval(harness, 2),
-        kMinFixRequestInterval,
+        kMinFixRequestInterval + const Duration(seconds: 6),
         reason:
-            'the aim is 24 s away, so the platform floor applies — '
-            'measured from the delivery, where the platform measures it',
+            'the aim is 24 s away, so the platform floor applies, 31 s past '
+            'the plan at +72 s — asked from the delivery at +66 s, where the '
+            'platform measures it from; asked from the plan, the platform '
+            'would hold it back only 25 s, under MIN_REQUEST_DELAY_MS',
       );
       final marker = log.indexOf(
         '[BackgroundTask] registration re-aimed (delivered 40s after the arm)',
@@ -1336,16 +1343,16 @@ void main() {
       );
       expect(
         log[marker + 1],
-        '[BackgroundTask] registration armed (31s, fix 0s)',
+        '[BackgroundTask] registration armed (37s, fix -6s)',
         reason: 'the marker is bound to the arm it licenses, in the same cycle',
       );
 
-      // The re-aimed request delivers at its fix + 31 s + a 3 s TTFF: the due.
+      // The re-aimed request delivers at its fix + 37 s.
       await deliverAt(
         harness,
         clock,
         base,
-        const Duration(seconds: 100),
+        const Duration(seconds: 103),
         latitude: 40.7128,
       );
 

@@ -1224,6 +1224,9 @@ delivery_gaps_after_registration() {
 #      the predicate the FGS itself applies — and while that arm's aim was
 #      still more than kRegistrationSlack away (plus 1 s): a delivery later
 #      than that finds the circle due inside the horizon, which moves the aim.
+#      Known, improbable and left red: a mid-cycle fix dropped as not due, then
+#      a failed publish's retry aim within the slack of it (or a duplicated
+#      paused-signal) re-aims outside a delivery cycle — TRIGGER/LOWER/UPPER.
 #   O3 PUBLISHED  the cycle publishes nothing. A re-aim keeps an aim nothing in
 #      the cycle moved; with the lane's ONE circle a publish always moves it.
 #      (With several, a burst that defers a circle due at the kept aim
@@ -1242,9 +1245,11 @@ delivery_gaps_after_registration() {
 #   GRAMMAR  a marker that does not read `(delivered <N>s after the arm)`.
 #
 # What the lane cannot see, and the host tests are the proof of: the re-aim's
-# ask measured from the delivery (`nextFixRequestInterval`'s anchor), and the
-# predicate read on the FGS's clock rather than the fix's — a skewed clock and
-# a 1 s latency both look the same here.
+# ask measured from the delivery — `nextFixRequestInterval`'s anchor in
+# background_fix_request_test.dart, and the handler passing it in the delivery
+# cycle test's first re-aim case, whose plan runs 6 s after its delivery — and
+# the predicate read on the FGS's clock rather than the fix's (its skew case):
+# a skewed clock and a 1 s latency both look the same here.
 #
 # Output: `<code>|<a>|<b>|<line>`, nothing when every marker holds.
 _reaim_findings() {

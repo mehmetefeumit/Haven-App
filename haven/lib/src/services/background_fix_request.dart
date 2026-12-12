@@ -63,10 +63,12 @@ import 'package:haven/src/constants/location.dart';
 /// (`LocationProviderManager.calculateRequestDelayMillis`). The aim and the
 /// floor are both instants from [now], and the interval is measured from the
 /// anchor to them, so the delivery still lands on the aim and the delay stays
-/// over `MIN_REQUEST_DELAY_MS` — floored from [now] alone it would sit under
-/// it, a continuous HIGH_ACCURACY request. Clamped to [now], because the wall
-/// clock can step back between the delivery and the plan. Omitted, the result
-/// is exactly what it was without it.
+/// over `MIN_REQUEST_DELAY_MS` while the fix reached the caller within 1 s of
+/// being taken (the platform's anchor is the fix, the caller's its arrival) —
+/// floored from [now] alone it would sit under it whenever planning took over
+/// a second, a continuous HIGH_ACCURACY request. Clamped to [now], because
+/// the wall clock can step back between the delivery and the plan. Omitted,
+/// the result is exactly what it was without it.
 Duration nextFixRequestInterval({
   required DateTime earliestDue,
   required DateTime now,
