@@ -98,9 +98,9 @@ dependencies {
     // zxing-cpp's own Android build to decode them on the device. Replaces
     // mobile_scanner, whose ML Kit decoder brought Google Play services and
     // Firebase into the APK (scripts/ci/check_no_google_services.sh).
-    implementation("androidx.camera:camera-camera2:1.6.2")
-    implementation("androidx.camera:camera-lifecycle:1.6.2")
-    implementation("androidx.camera:camera-view:1.6.2")
+    implementation("androidx.camera:camera-camera2:1.7.0")
+    implementation("androidx.camera:camera-lifecycle:1.7.0")
+    implementation("androidx.camera:camera-view:1.7.0")
     implementation("io.github.zxing-cpp:android:3.1.1")
     // JVM unit tests of the boot/update resume rule (BootResumeTest.kt), run
     // by build-check.yml. Test-only: nothing of it reaches the APK, and JUnit
