@@ -1780,6 +1780,7 @@ closed`; all three are in the CONTEXT block):
 | What the capture shows | Verdict |
 |---|---|
 | a disturbance, then `cycle trigger=stream-error` within ~5 s, and still no delivery-driven publish | the recovery ran and the platform still did not deliver — look at the emulator's GNSS feed and at `dumpsys location`, not at the FGS |
+| a disturbance, the `stream-error` cycle, then a `trigger=delivery` cycle more than `kRegistrationSlack` (5 s) after its arm that publishes nothing and prints NO `registration re-aimed (delivered Ns after the arm)` (the lane's `KEPT` finding) | the PR #112/#113 shape, a product defect, never infrastructure and never re-run to green: the restarted provider measured the recovery's registration from the fix taken before the reap and delivered it before anything was due, and the FGS kept it. `_ensureRegistration`'s off-arm re-aim did not run — start there |
 | a disturbance and NO `stream-error` cycle after it | the recovery did not run. Check `_scheduleStreamErrorRearm`'s two callers, the one-per-registration allowance (`_streamErrorRearmSpent`, restored only by a NEW fix) and whether `onDestroy` had already started |
 | two `stream-error` cycles under `kMinFixRequestInterval` apart (step 7 fails on this by itself) | a re-arm loop, or an allowance being restored by something other than a delivery |
 | no disturbance at all (the CONTEXT block says so explicitly) | the provider was up throughout, so this is a cadence defect in the FGS itself — start at the `registration armed (Ns, fix …)` lines and the interval they asked for |
@@ -1790,9 +1791,9 @@ per sample, **by the cycle that ARMED the request** — not by whichever cycle w
 running when the sample was taken. A registration outlives its cycle: a delivery
 landing more than `kBackgroundFixHorizon − kBackgroundFixLeadTime` before the aim
 publishes nothing and re-arms nothing, so a recovery's request is still the live one
-under later `trigger=delivery` cycles (the red capture's own shape, harmless there
-only because the request was 128 s). Below 62 s is allowed only for a
-`stream-error`-armed request, never below `kMinFixRequestInterval` (31 s), and the
+under a later `trigger=delivery` cycle — but only one within `kRegistrationSlack`
+of the arm, the registration's own first fix. Below 62 s is allowed only for a
+`stream-error`-armed or a `re-aimed`-armed request (next paragraph), never below `kMinFixRequestInterval` (31 s), and the
 delivery after such a registration is measured against 90 % of what THAT
 registration asked for, counted from the fix it followed rather than from the arm,
 and never above 55 s. On S+ the platform measures a new request's first delivery
@@ -1809,6 +1810,25 @@ floor the platform does not apply. On every other cycle the 62 s / 55 s floors a
 including the 40 s registration run 34511084722 produced from a delivery-driven
 cycle, which stays a failure even with a fix age on its line (self-test fixtures
 `(34c)`, `(34e)`, `(70)`, `(71e)`, `(71q)`; the recovery's anchor is `(71m)`–`(71p)`).
+
+**A re-aimed registration is the other short one.** A disabled provider's restart
+can measure the recovery's registration from the fix taken before the reap
+(`LocationProviderManager`'s delay is `interval − age(last location)`), so it
+delivers before the aim with nothing due. The FGS therefore keeps a registration
+only while its last delivery came within `kRegistrationSlack` of its arm, on its own
+clock; a later one prints `[BackgroundTask] registration re-aimed (delivered Ns after
+the arm)` and re-registers from that delivery — 31 s when the aim is near. The marker
+licenses the arm of ITS cycle only, and steps (5) and (7) hold it to four rules (self-test
+fixtures `(96)`–`(96n)`): it appears only in a `trigger=delivery` cycle that started
+between `kRegistrationSlack` after the live arm and `kRegistrationSlack` before that
+arm's aim (1 s of slop each way); that cycle publishes nothing (true for the lane's
+one circle — with several, a burst that defers a circle due at the aim re-aims while
+publishing, host-tested); two markers need a publish or a stream disturbance between
+them; and a `trigger=delivery` cycle past the slack that publishes nothing, arms
+nothing and prints no marker is the `KEPT` finding above. What the lane cannot see —
+the ask measured from the delivery, and the predicate read on the FGS's clock rather
+than the fix's — the host tests prove (`background_fix_request_test.dart`,
+`background_location_task_delivery_cycle_test.dart`).
 
 **One shape is deliberately NOT carved out**, so it is not rediscovered as a
 regression: a *watchdog* re-aim on a suspect registration with nothing due asks for

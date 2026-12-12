@@ -463,7 +463,8 @@ pins `gateAt < indexOf('getCurrentLocation(')`). (iii) **Interval formula**
 historical-delivery / delayed-register regime applies; `I = 0` would be a continuous HIGH_ACCURACY request with
 NO historical delivery, and a 72 s floor anchored at the last publish would starve a second circle due 31–71 s
 later by up to 41 s → 219–239 s realized gap, a TTL breach); `kRegistrationSlack = 5 s` (an aligned
-registration is never re-issued — the loop breaker against historical re-delivery); registered at the START of
+registration is not re-issued — the loop breaker against historical re-delivery — unless its last delivery came
+more than the slack after its arm, FIELD FIX 2026-12-12); registered at the START of
 the cycle with pre-sampled jitter. **The initial `I` is never 0, and the handoff costs no one-shot on S+:** the FGS isolate's
 `GeolocatorLocationService` is a SEPARATE instance (`:668`) with an EMPTY cache — the UI's warm fix is not there —
 so the first cycle registers first (the registration precedes `getCurrentLocation()` by design) and then awaits the
@@ -1658,7 +1659,8 @@ fixed" after P2a is reading it wrong, and §6.5a's table says so per term.
   `finally`: release lock, then if `_deliveryPending` and something is due within the horizon → one follow-up cycle.
 - **`_ensureRegistration(target)`:** if a registration exists and `|registeredTarget − target| ≤ kRegistrationSlack`
   (5 s) keep it (loop breaker: a re-registration re-delivers the historical fix, dropped by the timestamp dedupe; an
-  aligned target is never re-registered); else cancel the subscription (if any) and
+  aligned target is not re-registered while the last delivery came within the slack of the arm — FIELD FIX
+  2026-12-12); else cancel the subscription (if any) and
   `getLocationStream(profile: backgroundService(interval: nextFixRequestInterval(...)))` — never below
   `kMinFixRequestInterval` (31 s) — on the isolate's own `GeolocatorLocationService` (`_locationService`, built at
   `:668`); the subscription's data callback is `delivery`. `onDestroy` cancels it first (before the drain at `:525`);
@@ -1947,8 +1949,9 @@ named below rather than the Design.
   same rule itself. **Attributed by the ARMING CYCLE and never by proximity or by the interval alone**,
   and both halves of that matter. By proximity, because a registration OUTLIVES the cycle that armed it — a delivery
   landing more than `kBackgroundFixHorizon − kBackgroundFixLeadTime` before the aim publishes nothing and re-arms
-  nothing (`registrationIsAligned`), which is the red capture's own shape at a harmless 128 s and would red a
-  CORRECT build at 39 s. By interval, because run 34511084722's 40 s registration — armed by a delivery-driven cycle
+  nothing (`registrationIsAligned`), which is the red capture's own shape at 128 s and would red a CORRECT build
+  at 39 s. (Not harmless at 128 s: a delivery that early came off its arm, and the registration kept for it next
+  delivers 90 % of its interval after it — the FIELD FIX of 2026-12-12 below.) By interval, because run 34511084722's 40 s registration — armed by a delivery-driven cycle
   through the overdue-planning defect, delivering at 45 s — has to stay the failure it is. Self-test fixtures (34e),
   (70) and (71e) pin the three readings against each other. The interval-0 carve-out gains `stream-error` beside
   `watchdog` and stays keyed on PROXIMITY, because a one-shot is taken inside the cycle that needs it.
@@ -1987,6 +1990,43 @@ permission) errors before `requestLocationUpdates`, so a spent attempt costs no 
 (`suspend()` cancels a pending re-arm; the resume handler's `resumeStream()` replaces a faulted subscription), never
 past a blocked verdict, and never on iOS, where a CoreLocation error leaves the session running. Tests:
 `location_access_provider_test.dart`, group "stream re-arm".
+
+**FIELD FIX — 2026-12-12: a registration that delivered off its arm is re-aimed.** The recovery above restored the
+delivery-driven cadence only when the restarted provider measured its registration from the arm. On the CI runs of
+PRs #112 and #113 it measured from the fix taken before the reap (`fix + ask + TTFF`: 07:59:51.1 = 07:57:41.3 +
+125.5 + ~4.3 s), so the recovery's registration delivered 22–25 s before its aim, nothing was due inside
+`kBackgroundFixHorizon`, `registrationIsAligned` kept the registration, and AOSP's fastest-interval gate
+(`LocationProviderManager:885-899`; geolocator sets `minUpdateInterval = interval`) held its next delivery to 90 % of
+the interval after that early fix. The circle waited for the watchdog, up to `kBackgroundRepeatInterval` late. On a
+Play-services phone any `fused`-only disable (an update, the config-reload reaper, LMK) that lands mid-interval
+takes the same path; that phones anchor the same way is ASSUMED.
+- **What ships.** `_ensureRegistration` keeps an aligned registration only while `_lastDeliveryAt − _registeredAt ≤
+  kRegistrationSlack`, both on the FGS's own clock — never on `Position.timestamp`, whose clock is the device's. A
+  later delivery re-registers, and `nextFixRequestInterval(anchor:)` measures the ask from that delivery (clamped to
+  `now`), so it lands on the aim or, at the floor, `kMinFixRequestInterval` after the fix the platform measures
+  from. It prints `[BackgroundTask] registration re-aimed (delivered Ns after the arm)` — fixed words and an offset
+  (Rule 15). It cannot loop: it fires at most once per NEW delivery, a replay is de-duplicated before it sets
+  `_lastDeliveryAt`, NEW deliveries on one registration are ≥ 27.9 s apart, and a fresh registration's ungated first
+  fix lands within the slack. A fix that lands mid-cycle after the cycle's own arm is not re-aimed; its successor is
+  late by at most the rest of that cycle. `check_android_location_power.sh` check (5) still reads two call sites.
+- **With two or more circles** a burst that defers a circle due at the kept aim also re-aims, at the floor, inside a
+  publishing cycle — the deferred circle then publishes on the re-aim's delivery instead of the watchdog's.
+- **Lane.** The B1 runner accepts a `re-aimed` arm beside a `stream-error` one (step 5's 31 s floor; step 7's
+  `min(55 s, 0.9·ask − fix age)`), bound to the arm of the marker's own cycle, and holds the marker to the capture:
+  only in a `trigger=delivery` cycle between the slack after the live arm and the slack before its aim, in a cycle
+  that published nothing (the lane's one circle), never twice without a publish or a stream disturbance between —
+  and a `trigger=delivery` cycle past the slack that publishes, arms and marks nothing is a finding of its own
+  (`KEPT`), so the PR #112/#113 window is a deterministic red. Self-test fixtures (96)–(96n);
+  `docs/E2E_TROUBLESHOOTING.md` failure mode 19.
+- **Tests** (`background_location_task_delivery_cycle_test.dart`, group "a registration that delivered off its arm is
+  re-aimed"; `background_fix_request_test.dart`, group "nextFixRequestInterval measured from an anchor"): the
+  reproduced CI shape re-aims to 31 s with no publish and no one-shot, and the re-aim's delivery publishes; a
+  delivery 5–20 s before the aim still publishes with no marker; the re-aim's replay costs no cycle; the boundary is
+  kept at +5 s and re-aimed at +6 s; no planted name, relay, id or coordinate reaches the log; a fix clock ±6 h off
+  changes nothing; a stop before the re-aim prints nothing; the multi-circle defer; and the anchored interval equals
+  the unanchored one at `anchor == now` over the whole sweep, lands on the aim from an earlier anchor and clamps a
+  later one.
+- **Power:** ESTIMATED in §6.5a — at most one more hot acquisition per reap, and no wake.
 
 ### 5.3 Phase P3 — iOS native location owner with accuracy profiles + tier-based indicator/session policy + copy/l10n (D1, D2) [OD1]
 
@@ -3893,6 +3933,15 @@ background keeps the process executable (M7 §6 item 2j, DEFERRED), a refresh la
 sharing for as long as the process stays executable, priced by the third row and not by this ceiling. How often iOS
 actually grants a refresh launch is iOS's decision and unobserved (M7 §6 item 2n, DEFERRED). `docs/POWER_MEASUREMENT.md`
 gets no row. → L-141.
+
+**The off-arm re-aim (FIELD FIX 2026-12-12) adds no wake and no timer, and at most one acquisition per reap,
+ESTIMATED.** It runs only after a delivery that came off its registration's arm — on a phone, the first delivery
+after a Play-services reap whose restarted provider measured from an older fix, or a burst with two or more circles
+that deferred one due at the kept aim. Its delivery wakes the process for the publish the watchdog's tick would
+otherwise have made, so E-A2's count is unchanged. What it can add is one hot fix: ≈ 5 s (E-I3) at 60–85 mA (E-I1) ≈
+0.08–0.12 mAh ≈ **0.002–0.003 % per reap, ESTIMATED** (E-P1). It is an addition, not a swap: the watchdog's publish
+it replaces sealed the cached early fix and acquired nothing. How often Play services reaps its process on a phone is
+unobserved, so no %/h follows, and `docs/POWER_MEASUREMENT.md` gets no row.
 
 **Three findings the model itself produces**, each worth acting on and none of which needed a phone:
 1. **Most of the Android GNSS win is P1's, not P2a's.** Releasing the never-cancelled 1 Hz UI stream at pause takes

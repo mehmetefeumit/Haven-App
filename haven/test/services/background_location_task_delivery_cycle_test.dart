@@ -23,8 +23,10 @@
 ///    publish, overdue or not, it is never closer than
 ///    `kLocationPublishMinInterval − kBackgroundFixLeadTime`;
 ///  * a re-registration's historical re-delivery of the fix just consumed
-///    starts no second cycle, and an aligned aim is never re-registered — the
-///    two halves of the loop breaker;
+///    starts no second cycle, and an aligned aim is not re-registered — the
+///    two halves of the loop breaker — unless the registration delivered a new
+///    fix more than `kRegistrationSlack` after it was armed, which moves the
+///    platform's own anchor off the aim it would be kept for;
 ///  * a fix that lands mid-cycle is published by a follow-up cycle, never
 ///    dropped;
 ///  * displacement triggers NOTHING: the service has no motion awareness and
@@ -44,11 +46,12 @@ import 'dart:math';
 import 'package:flutter/foundation.dart' show debugPrint;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:haven/src/constants/location.dart';
+import 'package:haven/src/rust/api.dart';
 import 'package:haven/src/services/background_location_manager.dart';
 import 'package:haven/src/services/background_location_task.dart';
 import 'package:haven/src/services/geolocator_location_service.dart';
 import 'package:haven/src/services/location_service.dart'
-    show LocationServiceException;
+    show LocationServiceException, Position;
 import 'package:haven/src/services/publish_stagger.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -111,6 +114,15 @@ class _SwitchableStagger extends PublishStagger {
 
   @override
   Duration sampleGap({int totalPublishes = 2}) => gap;
+}
+
+/// A clock a test moves by hand, for the handler and the platform alike.
+class _ManualClock {
+  _ManualClock(this.now);
+
+  DateTime now;
+
+  DateTime call() => now;
 }
 
 /// The markers `_publishCycle` prints around a platform read, VERBATIM.
@@ -1221,6 +1233,450 @@ void main() {
       expect(
         kStreamErrorRearmDelay * 10,
         lessThanOrEqualTo(kBackgroundRepeatInterval),
+      );
+    });
+  });
+
+  group('a registration that delivered off its arm is re-aimed', () {
+    // The shape of the FGS lane's red runs on PRs #112 and #113: Play services
+    // reaped the provider 26 s into a 90 s ask, the recovery re-armed the 64 s
+    // remainder, and the restarted provider measured that registration from
+    // the fix taken BEFORE the reap — delivering at fix + ask + TTFF, 24 s
+    // before the aim. Nothing was due inside the horizon, the aim had not
+    // moved, so the registration was kept; its next delivery was a whole
+    // interval past that early fix, and the circle waited for the watchdog.
+    const reAimed = '[BackgroundTask] registration re-aimed (delivered ';
+
+    /// The handoff at `base` (the circle published, due again at +100 s, the
+    /// registration asking 90 s), then the reap at +26 s and its recovery.
+    ///
+    /// [skew] stamps every fix that far off the handler's clock, as a device
+    /// whose wall clock is set wrong does: the platform's freshness is judged
+    /// in the fix's frame, the handler's decisions in its own.
+    Future<(BackgroundTaskHarness, _ManualClock, DateTime)> reapedHarness({
+      Duration skew = Duration.zero,
+      List<CircleWithMembersFfi>? circles,
+    }) async {
+      final clock = _ManualClock(DateTime.now());
+      final base = clock.now;
+      final harness = await BackgroundTaskHarness.start(
+        circles: circles ?? [circleFixture(seed: 1)],
+        events: FakeLocationEventService(jitteredSecs: 100),
+      );
+      harness.handler.clockForTest = clock.call;
+      harness.location.clock = () => clock.now.add(skew);
+      harness.location.historicalFix = freshFix(at: base.add(skew));
+      await harness.tick(base);
+      expect(harness.manager.sealCalls, hasLength(1));
+      expect(registeredInterval(harness, 0), const Duration(seconds: 90));
+
+      clock.now = base.add(const Duration(seconds: 26));
+      harness.location.failStream(Exception('provider process died'));
+      await _settleRearm(harness);
+      expect(
+        registeredInterval(harness, 1),
+        const Duration(seconds: 64),
+        reason: 'the recovery re-aims at the same due, asking the remainder',
+      );
+      return (harness, clock, base);
+    }
+
+    /// Delivers a fix taken now (in the fix's own frame) at [at] past [base].
+    Future<void> deliverAt(
+      BackgroundTaskHarness harness,
+      _ManualClock clock,
+      DateTime base,
+      Duration at, {
+      Duration skew = Duration.zero,
+      double latitude = 51.5074,
+    }) {
+      clock.now = base.add(at);
+      return harness.deliverFix(
+        freshFix(at: clock.now.add(skew), latitude: latitude),
+      );
+    }
+
+    test('an early delivery with nothing due re-aims the registration from '
+        'that delivery, and the circle publishes on the next one', () async {
+      final (harness, clock, base) = await reapedHarness();
+      final log = _captureDebugPrint();
+
+      // fix (base) + ask (64 s from +26) + a 2 s TTFF: 24 s before the aim,
+      // so the due (+100 s) is 34 s out — outside the 30 s horizon.
+      await deliverAt(harness, clock, base, const Duration(seconds: 66));
+
+      expect(
+        harness.manager.sealCalls,
+        hasLength(1),
+        reason: 'nothing is due within the horizon of an early fix',
+      );
+      expect(harness.location.oneShotRequests, 0);
+      expect(
+        harness.location.capturedProfiles,
+        hasLength(3),
+        reason:
+            'kept, this registration next delivers a whole 0.9 x 64 s '
+            'after the fix just delivered — 30 s past the due — and the '
+            'circle waits for the watchdog',
+      );
+      expect(
+        registeredInterval(harness, 2),
+        kMinFixRequestInterval,
+        reason:
+            'the aim is 24 s away, so the platform floor applies — '
+            'measured from the delivery, where the platform measures it',
+      );
+      final marker = log.indexOf(
+        '[BackgroundTask] registration re-aimed (delivered 40s after the arm)',
+      );
+      expect(
+        marker,
+        isNot(-1),
+        reason: 'the B1 oracle binds the short arm to it',
+      );
+      expect(
+        log[marker + 1],
+        '[BackgroundTask] registration armed (31s, fix 0s)',
+        reason: 'the marker is bound to the arm it licenses, in the same cycle',
+      );
+
+      // The re-aimed request delivers at its fix + 31 s + a 3 s TTFF: the due.
+      await deliverAt(
+        harness,
+        clock,
+        base,
+        const Duration(seconds: 100),
+        latitude: 40.7128,
+      );
+
+      expect(
+        harness.manager.sealCalls,
+        hasLength(2),
+        reason:
+            'no tick was fired: the delivery the re-aim bought is what '
+            'published, not the watchdog',
+      );
+      expect(harness.manager.sealCalls.last.latitude, 40.7128);
+      expect(harness.location.oneShotRequests, 0);
+    });
+
+    test(
+      'a delivery the horizon serves publishes and is not a re-aim',
+      () async {
+        // 20 s and 5 s before the aim: early, but the circle is due inside the
+        // horizon, so the aim moves and the re-registration is the ordinary
+        // one.
+        for (final (early, ask) in const [(20, 120), (5, 105)]) {
+          final clock = _ManualClock(DateTime.now());
+          final base = clock.now;
+          final harness = await BackgroundTaskHarness.start(
+            circles: [circleFixture(seed: 1)],
+            events: FakeLocationEventService(jitteredSecs: 100),
+          );
+          harness.handler.clockForTest = clock.call;
+          harness.location.clock = clock.call;
+          harness.location.historicalFix = freshFix(at: base);
+          await harness.tick(base);
+          final log = _captureDebugPrint();
+
+          clock.now = base.add(Duration(seconds: 90 - early));
+          // The cycle waits for the circle's slot before it publishes; the
+          // clock is moved there at the fix read instead of slept through.
+          harness.location.onGetCurrentLocation = () =>
+              clock.now = base.add(const Duration(seconds: 100));
+          await harness.deliverFix(freshFix(at: clock.now));
+
+          expect(harness.manager.sealCalls, hasLength(2), reason: '${early}s');
+          expect(
+            log,
+            contains('[BackgroundTask] registration armed (${ask}s, fix 0s)'),
+            reason: '${early}s before the aim',
+          );
+          expect(
+            log.where((l) => l?.startsWith(reAimed) ?? false),
+            isEmpty,
+            reason:
+                'an aim that moved is re-registered for that reason alone '
+                '(${early}s before the aim)',
+          );
+        }
+      },
+    );
+
+    test("the re-aim's replay of the fix just consumed costs no cycle and no "
+        'registration', () async {
+      final (harness, clock, base) = await reapedHarness();
+      final log = _captureDebugPrint();
+      bool isCycle(String? line) =>
+          line?.startsWith('[BackgroundTask] cycle trigger=') ?? false;
+      final early = freshFix(at: base.add(const Duration(seconds: 66)));
+      clock.now = base.add(const Duration(seconds: 66));
+      await harness.deliverFix(early);
+      expect(harness.location.capturedProfiles, hasLength(3));
+      expect(
+        log.where(isCycle),
+        hasLength(1),
+        reason:
+            'one delivery, one cycle — the replay the re-aim drew landed '
+            'inside it and was deduped',
+      );
+      final reads = harness.manager.rosterReads;
+
+      clock.now = base.add(const Duration(seconds: 67));
+      await harness.deliverFix(early);
+
+      expect(log.where(isCycle), hasLength(1));
+      expect(harness.manager.rosterReads, reads);
+      expect(
+        harness.location.capturedProfiles,
+        hasLength(3),
+        reason:
+            'a replay sets no delivery instant, so it can never re-aim: '
+            'the loop breaker still holds',
+      );
+    });
+
+    test('a delivery exactly kRegistrationSlack after the arm keeps the '
+        'registration, and one a second later re-aims it', () async {
+      final clock = _ManualClock(DateTime.now());
+      final base = clock.now;
+      final harness = await deliveringHarness();
+      harness.handler.clockForTest = clock.call;
+      harness.location.clock = clock.call;
+      harness.location.historicalFix = freshFix(at: base);
+      await harness.tick(base);
+      final log = _captureDebugPrint();
+
+      clock.now = base.add(kRegistrationSlack);
+      await harness.deliverFix(freshFix(at: clock.now));
+      expect(
+        harness.location.capturedProfiles,
+        hasLength(1),
+        reason:
+            'inclusive, like registrationIsAligned: a fresh registration '
+            'delivers its one ungated fix within it, and re-aiming that would '
+            'loop',
+      );
+      expect(log.where((l) => l?.startsWith(reAimed) ?? false), isEmpty);
+
+      clock.now = base.add(kRegistrationSlack + const Duration(seconds: 1));
+      await harness.deliverFix(freshFix(at: clock.now));
+      expect(harness.location.capturedProfiles, hasLength(2));
+      expect(
+        registeredInterval(harness, 1),
+        const Duration(seconds: 84),
+        reason: 'the unchanged aim (+90 s), measured from the delivery (+6 s)',
+      );
+      expect(
+        log,
+        contains(
+          '[BackgroundTask] registration re-aimed (delivered 6s after the arm)',
+        ),
+      );
+    });
+
+    test('the marker is fixed words and an offset, and no identifier reaches '
+        'the log of the cycle that prints it', () async {
+      const name = 'Planted Petname Circle';
+      const relay = 'wss://planted-relay.example';
+      final fixture = circleFixture(seed: 1, routedAs: 0xd7);
+      final planted = CircleWithMembersFfi(
+        circle: CircleFfi(
+          mlsGroupId: fixture.circle.mlsGroupId,
+          nostrGroupId: fixture.circle.nostrGroupId,
+          displayName: name,
+          circleType: fixture.circle.circleType,
+          relays: const [relay],
+          createdAt: fixture.circle.createdAt,
+          updatedAt: fixture.circle.updatedAt,
+        ),
+        membershipStatus: fixture.membershipStatus,
+        members: fixture.members,
+        engineState: fixture.engineState,
+      );
+      final (harness, clock, base) = await reapedHarness(circles: [planted]);
+      final log = _captureDebugPrint();
+
+      clock.now = base.add(const Duration(seconds: 66));
+      await harness.deliverFix(
+        Position(
+          latitude: 37.4219983,
+          longitude: -122.0840575,
+          timestamp: clock.now,
+        ),
+      );
+
+      expect(
+        log,
+        contains(
+          '[BackgroundTask] registration re-aimed '
+          '(delivered 40s after the arm)',
+        ),
+      );
+      final needles = <String>[
+        name,
+        relay,
+        hexOf(planted.circle.mlsGroupId),
+        hexOf(planted.circle.nostrGroupId),
+        planted.members.single.pubkey,
+        planted.members.single.npub,
+        '37.42',
+        '122.08',
+      ];
+      for (final line in log) {
+        for (final needle in needles) {
+          expect(
+            line,
+            isNot(contains(needle)),
+            reason: 'Rule 15: an identifier reached the re-aim cycle log',
+          );
+        }
+      }
+    });
+
+    test('a device clock hours off changes nothing: the instants are the '
+        "handler's own, never the fix's", () async {
+      for (final skew in const [Duration(hours: 6), Duration(hours: -6)]) {
+        final (harness, clock, base) = await reapedHarness(skew: skew);
+        final log = _captureDebugPrint();
+
+        await deliverAt(
+          harness,
+          clock,
+          base,
+          const Duration(seconds: 27),
+          skew: skew,
+        );
+        expect(
+          harness.location.capturedProfiles,
+          hasLength(2),
+          reason:
+              'a delivery 1 s after the arm is on it, whatever the fix '
+              'says the time is (skew $skew)',
+        );
+
+        await deliverAt(
+          harness,
+          clock,
+          base,
+          const Duration(seconds: 66),
+          skew: skew,
+        );
+        expect(
+          harness.location.capturedProfiles,
+          hasLength(3),
+          reason: 'skew $skew',
+        );
+        expect(
+          registeredInterval(harness, 2),
+          kMinFixRequestInterval,
+          reason:
+              'measured from the delivery on the handler clock: from the '
+              "fix's own stamp it would be hours, or under the floor "
+              '(skew $skew)',
+        );
+        expect(
+          log,
+          contains(
+            '[BackgroundTask] registration re-aimed (delivered 40s after the '
+            'arm)',
+          ),
+        );
+      }
+    });
+
+    test('a stop between the delivery and the re-aim prints no marker and '
+        'arms nothing', () async {
+      final (harness, clock, base) = await reapedHarness();
+      final log = _captureDebugPrint();
+      Future<void>? teardown;
+      harness.location.onRegistrationCancelled = () {
+        harness.location.onRegistrationCancelled = null;
+        teardown = harness.handler.onDestroy(clock.now, false);
+      };
+
+      await deliverAt(harness, clock, base, const Duration(seconds: 66));
+      expect(
+        teardown,
+        isNotNull,
+        reason:
+            "the stop must land inside the re-aim's cancel, or this "
+            'proves nothing about the order of the marker and the stop check',
+      );
+      await teardown;
+
+      expect(
+        log.where((l) => l?.startsWith(reAimed) ?? false),
+        isEmpty,
+        reason:
+            'the B1 oracle binds a marker to the arm after it; one with '
+            'no arm would license whatever arm came next',
+      );
+      expect(harness.location.capturedProfiles, hasLength(2));
+      expect(harness.location.streamListeners, 0);
+    });
+
+    test('a burst that defers a circle due at the kept aim re-aims at the '
+        'floor, and the deferred circle publishes on its delivery', () async {
+      // Two circles due at the same instant, and a burst budget that fits
+      // only one. The deferred one keeps the aim where it was, so today's
+      // registration — delivered at its aim, 90 s after its arm — would be
+      // kept and the deferred circle would wait for the watchdog.
+      final clock = _ManualClock(DateTime.now());
+      final base = clock.now;
+      final stagger = _SwitchableStagger();
+      final harness = await BackgroundTaskHarness.start(
+        circles: [circleFixture(seed: 1), circleFixture(seed: 2)],
+        events: FakeLocationEventService(jitteredSecs: 100),
+        stagger: stagger,
+      );
+      harness.handler.clockForTest = clock.call;
+      harness.location.clock = clock.call;
+      harness.location.historicalFix = freshFix(at: base);
+      await harness.tick(base);
+      expect(harness.manager.sealCalls, hasLength(2));
+      expect(registeredInterval(harness, 0), const Duration(seconds: 90));
+      stagger.gap = kPublishStaggerMaxSpread + const Duration(seconds: 1);
+      final log = _captureDebugPrint();
+
+      clock.now = base.add(const Duration(seconds: 90));
+      harness.location.onGetCurrentLocation = () =>
+          clock.now = base.add(const Duration(seconds: 100));
+      await harness.deliverFix(freshFix(at: clock.now));
+
+      expect(harness.manager.sealCalls, hasLength(3));
+      expect(
+        log,
+        contains(
+          '[BackgroundTask] registration re-aimed '
+          '(delivered 90s after the arm)',
+        ),
+      );
+      expect(harness.location.capturedProfiles, hasLength(2));
+      expect(
+        registeredInterval(harness, 1),
+        kMinFixRequestInterval,
+        reason:
+            'the deferred circle wants a fix as soon as the platform will '
+            'schedule one',
+      );
+      final published = hexOf(harness.manager.sealCalls.last.mlsGroupId);
+
+      harness.location.onGetCurrentLocation = null;
+      await harness.deliverFix(
+        freshFix(at: clock.now = base.add(const Duration(seconds: 121))),
+      );
+
+      expect(
+        harness.manager.sealCalls,
+        hasLength(4),
+        reason:
+            'no tick was fired: the re-aim delivery served the deferred '
+            'circle',
+      );
+      expect(
+        hexOf(harness.manager.sealCalls.last.mlsGroupId),
+        isNot(published),
       );
     });
   });
