@@ -722,7 +722,7 @@ main() {
 
 # Pinned by equality against the fixtures that actually ran, because a fixture
 # that stops running is the one way a deleted fixture reports success.
-readonly SELF_TEST_FIXTURES=88
+readonly SELF_TEST_FIXTURES=89
 
 # The shutdown line below is the ONLY re-typed copy of the signature in this
 # repository, and it is re-typed on purpose: these are the bytes CI run
@@ -1944,6 +1944,7 @@ _workflow_fixtures() { # <tmp>
     '(W5) …and Soak Nightly holds none, so its file-issue can never vouch for a candidate'
     '(W6) verdict losing its need on a gate fails W5'
     '(W7) a called workflow gaining an always() job fails W5'
+    '(W7b) a declared step two calls deep still binds verdict'
     '(W8) the trigger runs for a cancelled run, with the token b3 reads annotations with'
     '(W8) …and a trigger narrowed back to failure fails it'
   )
@@ -1988,6 +1989,10 @@ _workflow_fixtures() { # <tmp>
   _w problem "${labels[6]}" "${m}" b2 "verdict: can run past a cancellation and does not need 'launch-gate-ios'"
   _mutant e2e-profile.yml 's.replace("\n    runs-on:", "\n    if: always()\n    runs-on:", 1)'
   _w problem "${labels[7]}" "${m}" b2 "e2e-profile.yml:.*a called workflow's job can run past a cancellation"
+  _mutant ci.yml 's.replace("uses: ./.github/workflows/e2e-location-provider-toggle.yml", "uses: ./.github/workflows/nest.yml", 1).replace("      - e2e-location-provider-toggle\n", "", 1)'
+  printf 'name: Nest\non:\n  workflow_call:\njobs:\n  inner:\n    uses: ./.github/workflows/e2e-location-provider-toggle.yml\n' \
+    >"${m}/.github/workflows/nest.yml"
+  _w problem "${labels[8]}" "${m}" b2 "verdict: can run past a cancellation and does not need 'e2e-location-provider-toggle'"
   _trigger() { # <root> — 0 when the trigger admits both conclusions and grants checks: read
     local f="$1/.github/workflows/rerun-runner-losses.yml" body
     body="$(grep -v '^[[:space:]]*#' "${f}")" || return 1
@@ -1995,9 +2000,9 @@ _workflow_fixtures() { # <tmp>
       && grep -qE "^    if: .*conclusion == 'cancelled'" <<<"${body}" \
       && grep -qE '^      checks: read$' <<<"${body}"
   }
-  _ok "$(_trigger "${root}" && echo 0 || echo 1)" "${labels[8]}"
+  _ok "$(_trigger "${root}" && echo 0 || echo 1)" "${labels[9]}"
   _mutant rerun-runner-losses.yml "s.replace(\" || github.event.workflow_run.conclusion == 'cancelled'\", '', 1)"
-  _ok "$(_trigger "${m}" && echo 1 || echo 0)" "${labels[9]}"
+  _ok "$(_trigger "${m}" && echo 1 || echo 0)" "${labels[10]}"
   return "${fails}"
 }
 
