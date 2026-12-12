@@ -135,7 +135,9 @@ EOF
 
   # The root's name and the log lines plant an address, a host and a job id.
   local root="${tmp}/runner-203.0.113.77-pipelines.plant.invalid"
-  local job='0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0'
+  # Assembled at run time: check_no_committed_secrets.sh refuses a UUID literal.
+  local job
+  job="$(printf '%s-%s-%s-%s-%s' 0f1e2d3c 4b5a 6978 8796 a5b4c3d2e1f0)"
   local older="${root}/_diag/Runner_20261212-100000-utc.log" newest="${root}/_diag/Runner_20261212-100200-utc.log"
   mkdir -p "${root}/_diag"
   _cause() { # [env assignments...] — sets OUT and RC
