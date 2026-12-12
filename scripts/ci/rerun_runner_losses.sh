@@ -449,7 +449,7 @@ judge_cancellation_shape() {
     return 1
   fi
   if ((elapsed >= (cap - 1) * 60)); then
-    printf 'not-proven\tit ran for its whole job budget, which is a result\n'
+    printf 'not-proven\tit ran to within a minute of the smallest job cap for this step, so a job timeout is not ruled out\n'
     return 1
   fi
   return 0
@@ -747,8 +747,9 @@ main() {
   summary "Failed jobs are re-run only when the log carries \`${RUNNER_SHUTDOWN_SIGNATURE}\`."
   summary "Cancelled jobs are re-run only when the job is the attempt's one cancelled job," \
           'a job queued or running when it ended went on to a result, its first cancelled' \
-          'step is a declared egress-blocked step, its annotations carry the runner'\''s' \
-          "\`${RUNNER_CANCEL_MESSAGE}\` and no concurrency or user cancel, and its log carries" \
+          'step is a declared egress-blocked step, it ended more than a minute short of the' \
+          'smallest job cap for that step, its annotations carry the runner'\''s' \
+          "\`${RUNNER_CANCEL_MESSAGE}\` and no concurrency, user or timeout annotation, and its log carries" \
           "\`${RUNNER_CANCEL_LINE}\` and no timeout line."
   summary 'Neither is re-run while a newer run for the same ref exists.'
   summary ''
@@ -783,7 +784,7 @@ main() {
 
 # Pinned by equality against the fixtures that actually ran, because a fixture
 # that stops running is the one way a deleted fixture reports success.
-readonly SELF_TEST_FIXTURES=102
+readonly SELF_TEST_FIXTURES=103
 
 # The shutdown line below is the ONLY re-typed copy of the signature in this
 # repository, and it is re-typed on purpose: these are the bytes CI run
@@ -1557,7 +1558,7 @@ JSON
     'if .id == 146268482034 then .started_at = "2026-12-07T03:31:45Z" else . end'
   _k "${d}/k5f.json"
   _check "$([[ "${rc}" == 0 && ! -s "${reruns}" ]] \
-            && grep -q 'upgrade — it ran for its whole job budget, which is a result' "${sum}" \
+            && grep -q 'upgrade — it ran to within a minute of the smallest job cap for this step, so a job timeout is not ruled out' "${sum}" \
             && echo 0 || echo 1)" \
          '(K5f) the cap: a job that reached its last minute is left red'
   _variant "${d}/k1.json" "${d}/k5g.json" \
@@ -1747,7 +1748,9 @@ JSON
 
   # K19 — run 47677569845: the one loss outside a launch gate, E2E Core Flow
   # (Android) in its drive under setup-network-guard.sh. The block, not the
-  # gate, is what is declared.
+  # gate, is what is declared. Its supersession answer is stubbed as current:
+  # the real run now names no pull request (PR 110 merged before it ended), so
+  # it is R5's case and is left red.
   _steps_json >"${d}/e2e-steps.json" <<'STEPS'
 1|Set up job|success
 2|Checkout|success
@@ -1810,7 +1813,7 @@ EOF2
 JSON
   _k "${d}/k19.json"
   _check "$([[ "${rc}" == 0 ]] && _rerun_is 146192849652 && echo 0 || echo 1)" \
-         '(K19) run 47677569845: E2E Core Flow (Android), lost under the same block, is re-run'
+         '(K19) run 47677569845'\''s jobs and annotations admit E2E Core Flow (Android), its supersession stubbed as current'
 
   # R1-R7 — a superseded run is never re-run, whichever class admitted the job.
   # K1 is the admitted case throughout, except R1b, the shutdown class.
@@ -2082,6 +2085,7 @@ _workflow_fixtures() { # <tmp>
     '(W9) each declared step'\''s job cap is the smallest cap of the jobs holding it'
     '(W9) …and a job cap changed in its workflow fails it'
     '(W9) …and a job cap this check cannot bound fails it'
+    '(W9) …and the smallest cap is taken across jobs, not the last one parsed'
   )
   root="$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel 2>/dev/null)" || root=""
   if [[ -z "${root}" ]] || ! command -v python3 >/dev/null 2>&1; then
@@ -2146,6 +2150,9 @@ _workflow_fixtures() { # <tmp>
   # shellcheck disable=SC2016 # a workflow expression, not a shell one
   _mutant e2e-profile.yml 's.replace("\n    timeout-minutes: 113\n", "\n    timeout-minutes: ${{ inputs.cap }}\n", 1)'
   _w problem "${labels[14]}" "${m}" caps "e2e-profile.yml:e2e_profile_android: its job timeout-minutes is not an integer this check can bound"
+  # API 34's job is parsed before API 35's (164): below it, it must win.
+  _mutant launch-gate-android.yml 's.replace("\n    timeout-minutes: 179\n", "\n    timeout-minutes: 150\n", 1)'
+  _w problem "${labels[15]}" "${m}" caps "'Run the launch gate on the emulator' a job cap of 164; the smallest job holding it has 150"
   return "${fails}"
 }
 

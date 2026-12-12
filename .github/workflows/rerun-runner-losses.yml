@@ -53,7 +53,7 @@ jobs:
       # For actions/checkout, and for nothing else.
       contents: read
       # The check-run annotations of a cancelled job (a job is its check run),
-      # which the cancelled class reads to veto a concurrency or user cancel;
+      # which the cancelled class reads to veto a concurrency, user or timeout cancel;
       # without it every such job is left red and the step fails loudly.
       checks: read
     steps:
