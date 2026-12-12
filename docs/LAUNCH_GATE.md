@@ -762,19 +762,38 @@ offline changes from a refused connect to one that is never answered; nothing
 is exempted from the block. Revert to `block return` once hosted runners ship a
 release with the fix for #4635.
 
-A cancel still names its cause: after the egress release, `if: always()`, the
-step "Read the runner's cancel cause" (`--runner-cancel-cause`) finds the
-running Listener's `_diag` from its executable's path and reads every
-`Runner_*.log` page for the two lines the Listener writes on those paths before
-the Worker runs the job's last steps — `Catch exception during renew runner job
-<id>` (actions/runner v2.338.2 `JobDispatcher.cs:793`) and `… run to finish,
-cancel any running job.` (`JobDispatcher.cs:217`, reached from
-`Runner.cs:852-857`). It prints one fixed line, `runner diag: lease renewal
-failure seen|not seen, message loop shutdown seen|not seen` (an annotation when
-either is seen), or `runner diag: not found` when there is no Listener, no log
-or a log it cannot read — never a path, a count or log text (Security Rule 15).
-It never fails the job. That the Listener and its `_diag` can be found and read
-from a step on a hosted macOS runner is proven only by its first run there.
+A cancel still leaves a reading of its cause: after the egress release, `if:
+always()`, the step "Read the runner's cancel cause" runs
+`tooling/e2e/ci/runner-cancel-cause.sh`, shared with any lane that blocks the
+host's egress. It finds the running Listener, takes the runner's root from its
+executable's path (`lsof` on macOS, `/proc` on Linux; `bin` or a self-updated
+runner's `bin.<version>`) and reads every `_diag/Runner_*.log` page for three
+lines the Listener writes before the Worker runs the job's last steps
+(actions/runner v2.338.2):
+
+- `Catch exception during renew runner job <id>` (`JobDispatcher.cs:793`): a
+  run-service lease renewal failed. It is written for the retries before the
+  job's first good renewal too, which cancel nothing; after a good one it is
+  the #4635 path.
+- `… run to finish, cancel any running job.` (`JobDispatcher.cs:217`): the
+  dispatcher began shutting down with a job running, which cancels it. The
+  message loop shuts it down whenever the loop ends (`Runner.cs:857`), a broker
+  poll given up at its tenth error among the ways.
+- `RunServer] Catch exception during request` (`RunnerService.cs:103`): a
+  run-service request failed and another attempt followed. In the Listener that
+  request is a lease renewal, the job message's fetch at the job's start, or a
+  forced failure report, so the line alone does not say which. With no renewal
+  failure beside it, no renewal ran out of attempts: a renewal that met the
+  block and outlasted it leaves exactly this.
+
+It prints one fixed line, `runner diag: lease renewal failure seen|not seen,
+message loop shutdown seen|not seen, run-service request retry seen|not seen`
+(an annotation when either of the first two is seen), or `runner diag: not
+found` when there is no Listener, no log or a log it cannot read — never a
+path, a count or log text (Security Rule 15). It says which lines the log
+holds, not which one cancelled the job. It never fails the job. That the
+Listener and its `_diag` can be found and read from a step on a hosted macOS
+runner is proven only by its first run there.
 
 ### Verdicts, retries, logs
 

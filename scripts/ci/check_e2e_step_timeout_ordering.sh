@@ -363,14 +363,17 @@ is_emulator_step() {
 # `--self-test` is excluded because repo-guards.yml invokes the SAME harness
 # scripts hermetically — no simulator, no device, seconds long. Demanding an
 # emulator budget from a step that never boots one would be noise, and noise in
-# a guard is how guards get disabled. The launch gate's `--release-egress` and
-# `--runner-cancel-cause` touch no simulator either.
+# a guard is how guards get disabled. The launch gate's egress release touches
+# no simulator either; only its own one-command `run:` is taken out of the body,
+# so a step that also drives the gate is still a simulator step.
 is_simulator_body() {
-  [[ "$1" == *"--self-test"* || "$1" == *"--release-egress"* || "$1" == *"--runner-cancel-cause"* ]] && return 1
-  [[ "$1" == *"run-ios-sim-scenario.sh"* || "$1" == *"boot-ios-sim.sh"* \
-     || "$1" == *"run-b7-ios-auth-tier.sh"* \
-     || "$1" == *"run-b4-ios-real-gps.sh"* \
-     || "$1" == *"run-launch-gate-ios.sh"* ]]
+  local b="$1" release=' run: bash tooling/e2e/ci/run-launch-gate-ios.sh --release-egress'
+  [[ "${b}" == *"--self-test"* ]] && return 1
+  b="${b/"${release}"/}"
+  [[ "${b}" == *"run-ios-sim-scenario.sh"* || "${b}" == *"boot-ios-sim.sh"* \
+     || "${b}" == *"run-b7-ios-auth-tier.sh"* \
+     || "${b}" == *"run-b4-ios-real-gps.sh"* \
+     || "${b}" == *"run-launch-gate-ios.sh"* ]]
 }
 # The SOAK lane runs on a plain `ubuntu-latest` `run:` step: no emulator action
 # to recognise, no simulator harness in the body. Before this predicate existed
@@ -838,7 +841,7 @@ self_test() {
   # cases)" in the closing line is how a deleted fixture reports "all passed"
   # while running one check fewer — the exact rot this whole self-test exists to
   # prevent in the checks it covers.
-  local -r SELF_TEST_CASES=50
+  local -r SELF_TEST_CASES=52
   local tmp failures=0 cases=0
   tmp="$(mktemp -d)"
   # shellcheck disable=SC2064
@@ -1094,6 +1097,24 @@ self_test() {
 '      - name: E2E harness self-test (iOS first-test watchdog)' \
 '        run: bash tooling/e2e/ci/run-ios-sim-scenario.sh --self-test'
   _expect "a hermetic --self-test step is not a simulator lane" "${l}" 0
+
+  # --- Fixture L2: the launch gate's egress release boots nothing and needs
+  #     no inner deadline; a body that also drives the gate is still a drive.
+  local l2="${tmp}/l2"; mkdir -p "${l2}"
+  write_fixture "${l2}/gate.yml" \
+'jobs:' \
+'  gate:' \
+'    runs-on: macos-latest' \
+'    timeout-minutes: 20' \
+'    steps:' \
+'      - name: Release the egress block' \
+'        timeout-minutes: 5' \
+'        run: bash tooling/e2e/ci/run-launch-gate-ios.sh --release-egress'
+  _expect "the launch gate's egress release is not a simulator lane" "${l2}" 0
+  local l3="${tmp}/l3"; mkdir -p "${l3}"
+  sed 's|--release-egress$|--release-egress; bash tooling/e2e/ci/run-launch-gate-ios.sh UDID app run|' \
+    "${l2}/gate.yml" >"${l3}/gate.yml"
+  _expect "a body that releases egress and drives the gate is a simulator lane" "${l3}" 1 "NO inner deadline"
 
   # --- The vacuity check itself. It replaced a hardcoded floor (>=10 steps,
   #     >=8 drives) that the repo had outgrown by 3.5x, so these fixtures exist

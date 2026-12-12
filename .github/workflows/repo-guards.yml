@@ -2922,6 +2922,16 @@ jobs:
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         run: bash tooling/e2e/ci/run-launch-gate-ios.sh --self-test
 
+      # The runner's own log, read after an egress block, against stubbed
+      # pgrep/uname/lsof/readlink: the Listener found through lsof on macOS and
+      # /proc on Linux, bin.<version> included; each line seen on any page and
+      # the legacy and other services' lookalikes not; no Listener, no log or an
+      # unreadable one "not found"; and an address, host and job id planted in
+      # the root and the log absent from the one line it prints.
+      - name: E2E harness self-test (runner cancel cause)
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash tooling/e2e/ci/runner-cancel-cause.sh --self-test
+
       # Against a stubbed xcrun: the newest runtime (of two of one version, the
       # one supporting the preferred type, then the higher build), a device on
       # THAT runtime, and a type it supports, with a warning on the fallback;

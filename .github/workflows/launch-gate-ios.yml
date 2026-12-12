@@ -218,13 +218,14 @@ jobs:
         run: bash tooling/e2e/ci/run-launch-gate-ios.sh --release-egress
 
       # A drive the runner cancelled under the block ends "The operation was
-      # canceled." and nothing else; this names which of the runner's two
-      # cancel paths its own log shows, in one fixed line (docs/LAUNCH_GATE.md
+      # canceled." and nothing else. This reports, in one fixed line, which of
+      # the lines the runner's Listener writes on its cancel paths, and on a
+      # retried run-service request, its own log holds (docs/LAUNCH_GATE.md
       # "Offline"). It only reads, so it never fails the job.
       - name: Read the runner's cancel cause
         if: always()
         timeout-minutes: 1
-        run: bash tooling/e2e/ci/run-launch-gate-ios.sh --runner-cancel-cause
+        run: bash tooling/e2e/ci/runner-cancel-cause.sh
 
       - name: Verdict
         if: always()
