@@ -97,6 +97,21 @@ pub const READ_FAULTS: [Fault; 6] = [
     Fault::ReversePages,
 ];
 
+/// The faults of [`READ_FAULTS`] a read is placed into.
+///
+/// The ones that act on a `REQ` or the page served to one, which a slot ticks
+/// through in microseconds with nothing subscribing, so without a read of
+/// their own nothing meets them.
+///
+/// `WipeStore` and `Notice` act at their apply — the store is gone, the frame
+/// is on every live socket — and need none.
+pub const REQ_FAULTS: [Fault; 4] = [
+    Fault::Closed(ClosedPrefix::RateLimited),
+    Fault::Closed(ClosedPrefix::AuthRequired),
+    Fault::DoubleEveryEvent,
+    Fault::ReversePages,
+];
+
 /// The device events a schedule may carry.
 ///
 /// [`DeviceOp::ComeOnline`] is absent because the generator emits it as the
@@ -199,10 +214,23 @@ impl Generator {
                 ops.push(fault);
                 // On the fault's own tick and after it in the list, so the
                 // world applies the fault first and nothing heals it before
-                // the send is made: traffic meets the fault, not the
+                // the send or read is made: traffic meets the fault, not the
                 // recovered world the slot's probe grades.
                 if sends {
-                    ops.push(self.send_during(shape, fault.tick));
+                    ops.push(
+                        self.traffic_during(shape, fault.tick, |device, circle| Op::Send {
+                            device,
+                            circle,
+                        }),
+                    );
+                } else if matches!(fault.op, Op::Fault { fault, .. } if REQ_FAULTS.contains(&fault))
+                {
+                    ops.push(
+                        self.traffic_during(shape, fault.tick, |device, circle| Op::Read {
+                            device,
+                            circle,
+                        }),
+                    );
                 }
             } else {
                 ops.extend(self.device_event_in_slot(shape, base, span));
@@ -258,17 +286,21 @@ impl Generator {
         }
     }
 
-    /// One location send on `tick`, from a device and for a circle the world
-    /// has.
-    fn send_during(&mut self, shape: &WorldShape, tick: u64) -> ScheduledOp {
+    /// One send or read on `tick`, by a device and for a circle the world has.
+    fn traffic_during(
+        &mut self,
+        shape: &WorldShape,
+        tick: u64,
+        op: fn(DeviceTag, CircleTag) -> Op,
+    ) -> ScheduledOp {
         let device = self.rng.gen_range(0..shape.members);
         let circle = self.rng.gen_range(0..shape.circles);
         ScheduledOp {
             tick,
-            op: Op::Send {
-                device: DeviceTag::new(u32::try_from(device).unwrap_or(0)),
-                circle: CircleTag::new(u32::try_from(circle).unwrap_or(0)),
-            },
+            op: op(
+                DeviceTag::new(u32::try_from(device).unwrap_or(0)),
+                CircleTag::new(u32::try_from(circle).unwrap_or(0)),
+            ),
             heal_at: None,
         }
     }
@@ -316,7 +348,7 @@ const MIN_SLOT_TICKS: u64 = 4;
 
 #[cfg(test)]
 mod tests {
-    use super::{Generator, FAULT_PALETTE, MIN_SLOT_TICKS, READ_FAULTS, WRITE_FAULTS};
+    use super::{Generator, FAULT_PALETTE, MIN_SLOT_TICKS, READ_FAULTS, REQ_FAULTS, WRITE_FAULTS};
     use crate::nemesis::types::{DeviceOp, Fault, Op};
     use crate::profiles::{ProfileName, ProfileSpec, WorldShape};
 
@@ -359,7 +391,7 @@ mod tests {
                 // Only a fault can be healed: the world refuses anything else,
                 // and a heal that quietly did not happen leaves every bound
                 // derived from it a fiction.
-                Op::Device { .. } | Op::Probe | Op::Send { .. } => {
+                Op::Device { .. } | Op::Probe | Op::Send { .. } | Op::Read { .. } => {
                     assert_eq!(scheduled.heal_at, None);
                 }
                 // Arm-applied only: a schedule that partitioned one device
@@ -437,10 +469,10 @@ mod tests {
                     (device.ordinal() as usize) < shape.members,
                     "an event named a device the world lacks"
                 ),
-                Op::Send { device, circle } => assert!(
+                Op::Send { device, circle } | Op::Read { device, circle } => assert!(
                     (device.ordinal() as usize) < shape.members
                         && (circle.ordinal() as usize) < shape.circles,
-                    "a send named a device or a circle the world lacks"
+                    "a send or a read named a device or a circle the world lacks"
                 ),
                 Op::Probe => {}
                 Op::DeviceFault { .. } => panic!("the generator mints no per-device fault"),
@@ -689,6 +721,50 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn every_req_fault_is_read_while_it_stands_and_no_other_fault_is() {
+        // The read is what makes a REQ fault bite: the driver's floor counts
+        // one per read, so a REQ fault without one is a fault nothing met, and
+        // a read beside any other fault would count traffic that met nothing.
+        let mut reads = 0;
+        for name in ProfileName::ALL {
+            let spec = ProfileSpec::embedded(name).expect("an embedded profile");
+            for seed in 0..16 {
+                let schedule = Generator::new(spec.clone(), seed).schedule(&spec.world);
+                let ops = schedule.ops();
+                for (index, scheduled) in ops.iter().enumerate() {
+                    let read_next = ops
+                        .get(index + 1)
+                        .is_some_and(|next| matches!(next.op, Op::Read { .. }));
+                    match scheduled.op {
+                        Op::Fault { fault, .. } => assert!(
+                            read_next == REQ_FAULTS.contains(&fault),
+                            "a REQ fault is followed by its read, and no other fault is"
+                        ),
+                        Op::Read { .. } => {
+                            reads += 1;
+                            let fault = index
+                                .checked_sub(1)
+                                .map(|before| ops[before])
+                                .expect("a read follows its fault");
+                            assert!(
+                                fault.tick == scheduled.tick
+                                    && fault.heal_at.is_some_and(|heal| heal > fault.tick),
+                                "a read is placed on its fault's tick, after it, before its heal"
+                            );
+                        }
+                        _ => assert!(!read_next, "a read follows nothing but its fault"),
+                    }
+                }
+            }
+        }
+        assert!(reads > 0, "no seed drew a REQ fault, so nothing was proven");
+        assert!(
+            REQ_FAULTS.iter().all(|fault| READ_FAULTS.contains(fault)),
+            "only a read fault is given a read"
+        );
     }
 
     #[test]

@@ -1007,11 +1007,15 @@ async fn deliver(
                 }
                 RelayMessage::EndOfStoredEvents(subscription_id) => {
                     endpoint.page_ended(subscription_id.as_ref());
-                    for (bytes, event_id, class) in release(held, subscription_id.as_ref(), faults)
-                    {
+                    let page = release(held, subscription_id.as_ref(), faults);
+                    let ids: Vec<EventId> = page.iter().map(|(_, event_id, _)| *event_id).collect();
+                    for (bytes, event_id, class) in page {
                         if !write_event(to_client, &bytes, (event_id, class), endpoint).await {
                             return false;
                         }
+                    }
+                    if faults.reverse_pages {
+                        ledger.note_reversed(endpoint.device, ids);
                     }
                     if faults.withhold_eose {
                         ledger.note_withheld_eose();
@@ -1027,7 +1031,7 @@ async fn deliver(
                     if !write(to_client, frame.bytes()).await {
                         return false;
                     }
-                    ledger.note_closed(message.into_owned());
+                    ledger.note_closed(endpoint.device, message.into_owned());
                     return true;
                 }
                 RelayMessage::Notice(text) => {
@@ -1099,7 +1103,9 @@ async fn write_forged(json: &str, to_client: &mut OwnedWriteHalf, endpoint: Endp
         return false;
     }
     match message {
-        Some(RelayMessage::Closed { message, .. }) => ledger.note_closed(message.into_owned()),
+        Some(RelayMessage::Closed { message, .. }) => {
+            ledger.note_closed(endpoint.device, message.into_owned());
+        }
         Some(RelayMessage::Notice(text)) => ledger.note_notice(text.into_owned()),
         Some(RelayMessage::EndOfStoredEvents(_)) => ledger.note_eose(),
         Some(RelayMessage::Ok {

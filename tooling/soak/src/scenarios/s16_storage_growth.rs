@@ -422,7 +422,9 @@ async fn outsider_flood<T: TimelineSink, L: LogDrain>(
     inject(world, plane, Forgery::OutsiderSeal { group_id: routing }).await?;
     let injected = last_injected(world, plane).ok_or(RigError::Core(Step::ApplyFault))?;
     let carried = await_condition(bound, || async {
-        Ok(relay_of(world, plane)?.ledger().delivered(&injected) >= 1)
+        Ok(relay_of(world, plane)?
+            .ledger()
+            .delivered_to(victim, &injected))
     })
     .await?;
     let delivered = matched_positive(world, publisher, victim, circle_tag, 1).await?;
@@ -540,7 +542,9 @@ async fn member_future_header_flood<T: TimelineSink, L: LogDrain>(
         .await?;
         let injected = last_injected(world, plane).ok_or(RigError::Core(Step::ApplyFault))?;
         let carried = await_condition(bound, || async {
-            Ok(relay_of(world, plane)?.ledger().delivered(&injected) >= 1)
+            Ok(relay_of(world, plane)?
+                .ledger()
+                .delivered_to(victim, &injected))
         })
         .await?;
         let delivered = matched_positive(world, sealer, victim, circle_tag, 1).await?;
