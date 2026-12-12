@@ -4125,15 +4125,44 @@ This is deliberately not a retry, and the distinction is the whole safety
 argument — see the same rule stated for the iOS lane in
 `tooling/e2e/ci/ios-flake-lib.sh`. The admitted literal is defined in exactly
 one file (a fixture re-derives that by scanning the tree, which is why this
-entry does not quote it), and the 23 hermetic fixtures include the six
+entry does not quote it), and the hermetic fixtures include the six
 adversarial negatives above plus an end-to-end drive of the orchestrator with
-`gh` and `curl` stubbed. They run in `repo-guards.yml`.
+`gh` and `curl` stubbed. They run in `repo-guards.yml`, and their count is
+pinned by equality in the script.
 
 *Unproven until it fires.* A `workflow_run` event cannot be raised locally, so
 the trigger wiring, the `actions: write` token and the re-run POST itself are
 verified only by a dry run against this incident's real run with the mutating
 call intercepted — the listing, the log fetch and the classification are proven
 against live data; the POST is not.
+
+*Widened 2026-12-12, owner decision: a second admitted class.* A host-wide
+egress block (the iOS launch gate's pf block, `setup-network-guard.sh
+install`) starves the runner's own job-lock renewal, and the job ends
+`cancelled` in the blocked step with no verdict. This happened to 19 jobs in
+the 282 CI runs created 2026-11-14 to 2026-12-09: 16 iOS launch gates, 2
+Android launch gates and one E2E Core Flow (Android). The first was on
+2026-11-16. Such a job is now re-run once, on structural evidence from the
+attempt's job list:
+
+* it is the attempt's only cancelled job;
+* a job created before it ended finished with a result after it;
+* its first cancelled step is a declared egress-blocked step;
+* its annotations must be readable and carry no concurrency or user cancel;
+* its log carries no timeout line.
+
+The trigger now also fires for runs that concluded `cancelled`, because 11 of
+the 18 launch-gate cases did. No run is re-run while a newer run of the same
+workflow, event and branch exists, in either class. That guard comes from
+GitHub's documented re-run and concurrency semantics, not from an
+observation. docs/LAUNCH_GATE.md, "When the runner loses the job inside the
+egress block", holds the evidence, the scope, the residuals and what is
+unproven.
+
+As before, a `workflow_run` cannot be raised locally. The new path's
+listing, annotation and log reads and its classification were run against
+the real runs with every write intercepted. The POST and the `checks: read`
+grant are proven only when the trigger first fires.
 
 ## CI run 34511084722 — the fresh-install relaunch race, one barrier for every Android lane — 2026-09-10
 

@@ -826,6 +826,119 @@ Before external distribution, install the TestFlight build on a physical
 iPhone: fresh install, onboarding, cold relaunch, and an upgrade over the
 previous TestFlight build with its data kept.
 
+## When the runner loses the job inside the egress block
+
+Both gates block the runner host's own outbound 80/443: the iOS gate with pf
+(`run-launch-gate-ios.sh`), the Android gates with `setup-network-guard.sh
+install`, whose REJECT on the host's OUTPUT chain covers every uid. The runner
+agent is on that host. Its listener renews the job's lock over a new HTTPS
+connection every 60 s, and when the block starves one renewal, actions/runner
+v2.338.2's run-service `RenewJobRequestAsync` (`src/Runner.Listener/JobDispatcher.cs`)
+reads `request.LockedUntil` from a `request` it never assigns. The renewal
+task faults, the listener abandons the job, and the job ends `cancelled` in
+the blocked step, with the runner's `The operation was canceled.` and no
+verdict. That chain is read from the runner's source and from correlation; no
+runner log has shown it yet.
+
+**Measured.** Over the 282 CI runs created 2026-11-14 to 2026-12-09, 19 jobs
+ended this way, each in a step that installs a host-wide block: 16 iOS launch
+gates, 2 Android launch gates (API 34) and one `E2E Core Flow (Android)`. The
+first was on 2026-11-16. What the run reports depends on what finished first.
+An attempt concludes `cancelled` when the run was cancelled, and also when its
+first non-success job to finish was a cancelled one. Of the 18 launch-gate
+cases, 11 concluded `cancelled`. The other 7 concluded `failure`, because a
+genuine failure finished first.
+
+**What happens now.** `rerun-runner-losses.yml` fires for a CI run that
+concluded `failure` or `cancelled`. `scripts/ci/rerun_runner_losses.sh` re-runs
+such a job once, on the run's first attempt only, when every one of these
+holds:
+
+* the job is the attempt's only `cancelled` job;
+* another job, created before it ended, finished `success` or `failure`
+  strictly after it;
+* its first cancelled step is one of the six declared below;
+* its check-run annotations are readable, carry the runner's cancellation and
+  carry neither a concurrency cancel nor a user cancel;
+* its log carries the runner's anchored cancellation line and no timeout line;
+* no later run exists for the same workflow, event and branch (for a
+  pull_request run, for the same pull request).
+
+Anything else stays red, and the run summary names both sets. A job's re-run
+also re-runs ci.yml's `verdict`, which needs it.
+
+The admitting evidence is the job list:
+
+* A concurrency cancel or a human cancels every job in progress or queued. A
+  lone cancelled job beside a job that went on to a result is neither.
+* Over the survey, those two rules alone admit all 19 cases.
+* They refuse all six run-level cancels that could pass for one: one
+  cancelled the API 35 gate mid-step, beside ten other jobs; five left a
+  single cancelled job, each under a concurrency or a user annotation.
+* The annotation check only ever refuses. If GitHub reworded those
+  annotations, it alone would admit what it should refuse, so it is never
+  what admits.
+
+The script's self-test runs these on the real job lists.
+
+**Scope is by mechanism.** The cancelled class admits a step only when it is
+listed in `HOST_BLOCKED_STEPS` in `scripts/ci/rerun_runner_losses.sh`. A
+fixture there derives, from the workflow files, the steps that install a
+host-wide block, and requires the two sets to be equal in both directions.
+The six steps are:
+
+| Step | Workflow |
+|---|---|
+| `Launch the candidate offline` | `launch-gate-ios.yml` |
+| `Run the launch gate on the emulator` | `launch-gate-android.yml`, both API levels |
+| `Run e2e_combined on the emulator` | `e2e-android.yml`: core flow, poll and live-sync |
+| `Run the provider-toggle proof on the emulator` | `e2e-location-provider-toggle.yml` |
+| `Run e2e_profile_sharing on the emulator` | `e2e-profile.yml` |
+| `Run e2e_profile_ui_photo on the emulator` | `e2e-profile.yml` |
+
+`e2e-ios.yml` installs no guard, and an in-guest or single-port block
+(`app-egress-gate.sh`, `run-b9-network-reconnect.sh`) leaves the runner its
+network, so none of them is listed. To narrow the class back to the launch
+gates, mark the last four rows `leave`. That is one list, and the fixture
+keeps holding.
+
+**Diagnostic counts.** After the block is released, and only when the blocked
+step was cancelled, the launch-gate jobs run `tooling/e2e/ci/runner-diag-counts.sh`.
+It prints how many lines in the listener's `_diag/Runner_*.log` match each of
+the following, and nothing else:
+
+* `Successfully renew job`
+* `Catch exception during renew runner job`
+* `NullReferenceException`
+* `Retrying lock renewal`
+* `with result: Abandoned`
+
+The runner's source predicts a `Catch` with no `Retrying` line. The step
+decides nothing. The re-run does not read it, and it carries
+`continue-on-error`. The other blocked lanes are covered by the re-run but
+carry no diagnostic step.
+
+**Still red, for a person:**
+
+* the gate was the last job running, so no job outlived it to witness the
+  run;
+* the gate was cancelled again on the re-run: attempt 2 is never considered;
+* a newer run for the same ref exists, because a re-run would join its
+  concurrency group and cancel it;
+* a run created between that check and the re-run request is not seen.
+
+**Unproven:**
+
+* The fault chain above has not been seen in a runner's own `_diag`.
+* Whether a hosted runner's `_diag` can be read from a step at all, until the
+  counts step first runs on a cancelled gate.
+* Why macOS gates are hit so much more often than Linux ones.
+* Whether hosted runners take the run-service branch every time.
+* The job-level timeout line. No job in the survey ran out its job cap, so
+  that literal is not measured. A step that runs out its own cap concludes
+  `failure`, not `cancelled` (job 145314202302), so the cancelled class never
+  sees one.
+
 ## Upgrade from the previous release's state
 
 Both gates' upgrade legs run offline and read back only the screen, the

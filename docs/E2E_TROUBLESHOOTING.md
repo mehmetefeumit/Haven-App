@@ -2149,6 +2149,7 @@ log-privacy gate vouched for and the workflow scanned again — never the
 | infrastructure (3), egress | pf could not be armed (no enable token, the `com.apple/*` anchor is not evaluated) or a probe connected, before the first leg or after the last | re-run; if it repeats, the runner image changed pf — read the summary's egress line |
 | upgrade source unusable (4) | the previous release's simulator asset does not unpack to one simulator `Runner.app`, its ARB lacks a journey label, or it installs but does not onboard offline | yank the tag for `ios` in `scripts/ci/launch_gate_yanked_releases.txt` with a reason |
 | RunnerTests (`Report the app's XCTest bundle` is red) | the report's `RunnerTests: build <outcome>, run <outcome>, …` line says which step did not succeed: a build that failed shows its `: error:` lines, one killed at its 35-minute cap whatever it printed before; a run that failed shows each case, and one killed at its 10-minute cap ends on a case that started and never passed or failed | a failed case or a compile error is product; a cap reached is a budget to re-measure from the step durations (docs/LAUNCH_GATE.md "The app's XCTest bundle"), never a retry |
+| cancelled (no rc: `Launch the candidate offline` is `cancelled`, the runner's `The operation was canceled.`) | the runner lost the job inside the pf block, not a verdict (failure mode 31) | read the `Re-run Runner Losses` run: it re-runs the job once when the evidence holds |
 | no predecessor (5, job GREEN with a `::notice::`) | no eligible release carries `app-ios-simulator.zip` and its `.sha256` yet | expected until the first release that attaches them; the fresh and relaunch legs still ran |
 
 Reading a product line: a wait that timed out or met a wrong screen ends
@@ -2295,6 +2296,34 @@ timeout: its SIGTERM becomes exit 143 through the wrapper's TERM trap, and an
 attempt that ended before it could record (the next one starts 10 s after the
 kill, without waiting) is refused by the running mark its gate left. Only the
 launch/attach stall `ios-flake-lib.sh` admits is still retried.
+
+## Failure mode 31 — a lane inside a host-wide egress block ends `cancelled`, no verdict
+
+**Symptom.** The step that holds the runner host offline is `cancelled`, not
+failed. The steps affected are the iOS gate's `Launch the candidate offline`,
+the Android gates' `Run the launch gate on the emulator`, and the other
+emulator steps that run `setup-network-guard.sh install`. The job shows the
+runner's `##[error]The operation was canceled.` and no rc. Nothing else in the
+run was cancelled, and the run may conclude `cancelled` or `failure`.
+
+**Cause.** The runner agent shares the host the block covers. A starved
+job-lock renewal makes the listener abandon the job. The mechanism, what was
+measured (19 jobs from 2026-11-16 on) and what is still unproven are in
+docs/LAUNCH_GATE.md, "When the runner loses the job inside the egress block".
+
+**What to do.**
+
+* Read the `Re-run Runner Losses` run for that CI run. It re-runs such a job
+  once, on attempt 1, and names every job it left red, with the reason.
+* A launch-gate job prints `runner _diag:` counts after its block is released.
+  `renewal threw with no retry logged: yes` is the predicted signature. `no`,
+  or no readable log, is evidence for the issue, never a reason to re-run.
+* If a newer run for the same ref exists, read that run instead. Re-running
+  this one would join the newer run's concurrency group and cancel it.
+* If the job was left red because a second cancellation followed, or because
+  no other job outlived it, a person decides.
+* Never widen `HOST_BLOCKED_STEPS` to a step that installs no host-wide block.
+  Its fixture fails if you do.
 
 ## Known coverage gaps
 
