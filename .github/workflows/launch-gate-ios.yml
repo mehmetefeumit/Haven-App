@@ -59,9 +59,10 @@ jobs:
     # The job cap clears every step cap it can run plus the uncapped work:
     #   scanner 10 + app 45 + UI tests 15 + load check 5 + SDK check 5
     #   + SQLCipher probe 5 + package 5 + boot 15 + drive 183 + egress release 5
-    #   + verdict 5 + XCTest build 35 + XCTest run 10 + XCTest report 5
-    #   + scan 5 = 353 + uncapped 4.6 = 357.6 -> 360, GitHub's limit for a job
-    #   on a hosted runner, so a further leg needs a job of its own.
+    #   + runner counts 1 + verdict 5 + XCTest build 35 + XCTest run 10
+    #   + XCTest report 5 + scan 5 = 354 + uncapped 4.6 = 358.6 -> 360,
+    #   GitHub's limit for a job on a hosted runner, so a further leg needs a
+    #   job of its own.
     # The uncapped work (job wall time less its capped steps) took 140-271 s
     # on this job's four pull-request runs, the worst one saving the Flutter
     # cache; none was a tag's, so the rounding leaves room for the simulator
@@ -215,6 +216,17 @@ jobs:
         if: always()
         timeout-minutes: 5
         run: bash tooling/e2e/ci/run-launch-gate-ios.sh --release-egress
+
+      # Evidence for a human, never a verdict: the runner listener's own counts
+      # of the lock-renewal lines its source predicts for a job the pf block
+      # cost it (docs/LAUNCH_GATE.md). Only after the block is released, and
+      # only when the drive was cancelled; counts only, no log line.
+      # rerun_runner_losses.sh decides without it.
+      - name: Count the runner's lock-renewal lines
+        if: always() && steps.drive.outcome == 'cancelled'
+        continue-on-error: true
+        timeout-minutes: 1
+        run: bash tooling/e2e/ci/runner-diag-counts.sh
 
       - name: Verdict
         if: always()
