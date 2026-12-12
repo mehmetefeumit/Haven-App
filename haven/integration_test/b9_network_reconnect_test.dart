@@ -387,7 +387,8 @@ const String kRedialSettledMarker = '[b9] REDIAL_SETTLED';
 
 /// The negative twin, with `heard=<bool> resumed=<bool>`: whether a change
 /// was heard after the cue at all, and whether the app read `resumed` when
-/// [_redialHoldBudget] ran out. The shell scores it; it is never a pass.
+/// [_redialHoldBudget] ran out. The shell scores it as a finding when no
+/// re-dial line follows the cue, and as a note beside one.
 const String kRedialNotSettledMarker = '[b9] REDIAL_NOT_SETTLED';
 
 /// Closes the capture. Printed unconditionally, before the final assertion,
@@ -494,7 +495,9 @@ const Duration _recoveryBudget = Duration(seconds: 330);
 /// The settle (3 s), the pause's four bounded steps (4 × 10 s), one
 /// leftover-REQ sweep step (10 s) and the open's connect wait (5 s) are 58 s.
 /// Not priced: the Rule-13 drain the re-dial waits behind, which is uncapped,
-/// and a trailing re-dial; either running out is [kRedialNotSettledMarker].
+/// the open's `reconcile_routing`, `rebuild_stalled_relays` and
+/// `register_and_subscribe`, and a trailing re-dial; any of them running out
+/// is [kRedialNotSettledMarker].
 const Duration _redialHoldBudget = Duration(seconds: 60);
 
 /// Spacing between Carol's post-restore re-publishes.
@@ -1005,7 +1008,8 @@ void main() {
       // ===================================================================
       // Phase 3 — the shell restores the network.
       // ===================================================================
-      // The enable is a loss with no new network, so it is heard as nothing.
+      // A change the drop set off is heard before the cue, so it is not
+      // counted.
       final heardAtCue = NetworkChangeReconnector.changesHeard;
       debugPrint(kAwaitingUpMarker);
       final upStart = DateTime.now();

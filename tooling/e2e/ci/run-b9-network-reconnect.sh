@@ -141,7 +141,9 @@
 #      REDIAL_SETTLED                   read first: the drive held the session
 #                                       until the change it heard after the
 #                                       restore cue had been re-dialled
-#                                       (b9_redial_hold)
+#                                       (b9_redial_hold); one that did not
+#                                       settle is scored only where no
+#                                       re-dial line follows the cue
 #
 # Step 11 is read off the logcat, not the drive: it is the Rust re-dial's own
 # line (`LiveSyncCore::reconnect_after_network_change`), timed on the one
@@ -153,10 +155,12 @@
 # all exist, and only the line says which one ran. The line is readable only
 # behind the drive's hold: `MapShell.dispose` cancels a settle still pending
 # without a trace, so the drive waits up to 60 s for the change it heard after
-# the restore cue to be re-dialled. A hold that is missing or did not settle
-# (REDIAL_NOT_SETTLED heard=<bool> resumed=<bool>) is its own finding, in
-# place of step 11's; behind a settled hold, no re-dial line means the call
-# was refused before the lifecycle lock. The engine is expected to
+# the restore cue to be re-dialled. A missing hold is its own finding. One that
+# did not settle (REDIAL_NOT_SETTLED heard=<bool> resumed=<bool>) is a finding
+# in place of step 11's when no re-dial line follows the cue, and a note beside
+# one, since a later change can outrun the hold after the re-dial was seen;
+# behind a settled hold, no re-dial line means the call was refused before the
+# lifecycle lock. The engine is expected to
 # survive the outage — nothing on a network loss stops the session of an app
 # in front — so ENGINE_DURING_OUTAGE running=false is a finding too: with no
 # session there is nothing to re-dial, and the proof would be vacuous.
@@ -432,6 +436,41 @@ b9_after_cue() {
     index($0, up) { cued = 1; next }
     cued && index($0, m) { found = 1; exit }
     END { exit !found }' "${logfile}"
+}
+
+# b9_unsettled_reason <logfile> <heard> <resumed> — echoes why the drive's
+# re-dial hold did not settle, read off its flags; unreadable flags say so.
+b9_unsettled_reason() {
+  local logfile="${1:-}" heard="${2:-}" resumed="${3:-}"
+  if [[ ! "${heard}" =~ ^(true|false)$ || ! "${resumed}" =~ ^(true|false)$ ]]; then
+    echo "the drive's re-dial hold did not settle, and its flags \
+cannot be read (${MARK_REDIAL_NOT_SETTLED} heard=${heard:-<unread>} \
+resumed=${resumed:-<unread>}), so why no re-dial was seen is unknown."
+  elif [[ "${heard}" == false ]]; then
+    echo "THE RESTORE WAS NOT HEARD AS A NETWORK CHANGE \
+(${MARK_REDIAL_NOT_SETTLED} heard=false): no default-network change reached \
+a listening NetworkChangeReconnector within the drive's hold. Either the \
+native callback did not fire or was not registered (NetworkChangeStream.kt), \
+the OS kept the default network through airplane mode, or the reconnector was \
+not listening: it is armed at mount only in an app that reads resumed, and \
+stopped at a pause or a detach."
+  elif [[ "${resumed}" == false ]]; then
+    echo "a default-network change was heard after the restore cue, \
+but the app was not resumed when the drive's hold ran out \
+(${MARK_REDIAL_NOT_SETTLED} heard=true resumed=false): the change is owed to \
+a resume that never came, because the activity left resumed."
+  elif b9_after_cue "${logfile}" "${MARK_REDIAL_BEGAN}"; then
+    echo "a re-dial began after the restore cue \
+('${MARK_REDIAL_BEGAN}'), and the last change heard was not re-dialled \
+within the drive's hold (${MARK_REDIAL_NOT_SETTLED} heard=true \
+resumed=true): either it waited on the lifecycle lock, behind the Rule-13 \
+drain, which is uncapped, or its bounded pause or open ran long."
+  else
+    echo "a default-network change was heard after the restore cue \
+and never re-dialled (${MARK_REDIAL_NOT_SETTLED} heard=true resumed=true, \
+and no '${MARK_REDIAL_BEGAN}' after the cue): either a stop forgot it, or \
+changes kept arriving faster than the settle."
+  fi
 }
 
 # b9_event_id <file> — echoes the 64-hex `id` of the Nostr event in <file>.
@@ -752,8 +791,11 @@ $(b9_marker_number "${log}" "${MARK_RESUMED}" 'republishes') re-publish(es)."
   #
   #     The re-dial line is readable only behind the drive's hold:
   #     `MapShell.dispose` stops the reconnector and cancels a settle still
-  #     pending without a trace, so a hold that did not settle replaces the
-  #     verdict. A run that never restored carries its own finding at (5).
+  #     pending without a trace, so a missing hold is a finding, and one that
+  #     did not settle replaces the verdict when no re-dial line follows the
+  #     cue. Beside a line it is a note: a later change (Wi-Fi taking the
+  #     default after cellular) can outrun the hold after the restore's re-dial
+  #     has been seen. A run that never restored carries its own finding at (5).
   local redial engine_survived hold='' heard resumed
   redial="$(b9_redial_verdict "${log}")"
   engine_survived="$(b9_marker_flag "${log}" "${MARK_ENGINE_OUTAGE}" 'running')"
@@ -775,37 +817,14 @@ what stopped the engine."
 '${MARK_RESTORED}': the drive tore the session down without waiting for the \
 re-dial the restore set off, and MapShell.dispose cancels a settle still \
 pending, so an absent '${MARK_REDIAL}' line cannot be read on this run."
-  elif [[ "${hold}" == not_settled ]]; then
-    if [[ ! "${heard}" =~ ^(true|false)$ || ! "${resumed}" =~ ^(true|false)$ ]]; then
-      b9_finding "the drive's re-dial hold did not settle, and its flags \
-cannot be read (${MARK_REDIAL_NOT_SETTLED} heard=${heard:-<unread>} \
-resumed=${resumed:-<unread>}), so why no re-dial was seen is unknown."
-    elif [[ "${heard}" == false ]]; then
-      b9_finding "THE RESTORE WAS NOT HEARD AS A NETWORK CHANGE \
-(${MARK_REDIAL_NOT_SETTLED} heard=false): no default-network change reached \
-a listening NetworkChangeReconnector within the drive's hold. Either the \
-native callback did not fire or was not registered (NetworkChangeStream.kt), \
-the OS kept the default network through airplane mode, or the reconnector was \
-not listening: it is armed at mount only in an app that reads resumed, and \
-stopped at a pause or a detach."
-    elif [[ "${resumed}" == false ]]; then
-      b9_finding "a default-network change was heard after the restore cue, \
-but the app was not resumed when the drive's hold ran out \
-(${MARK_REDIAL_NOT_SETTLED} heard=true resumed=false): the change is owed to \
-a resume that never came, because the activity left resumed."
-    elif b9_after_cue "${log}" "${MARK_REDIAL_BEGAN}"; then
-      b9_finding "a re-dial began after the restore cue \
-('${MARK_REDIAL_BEGAN}'), and the last change heard was not re-dialled \
-within the drive's hold (${MARK_REDIAL_NOT_SETTLED} heard=true \
-resumed=true): either it waited on the lifecycle lock, behind the Rule-13 \
-drain, which is uncapped, or its bounded pause or open ran long."
-    else
-      b9_finding "a default-network change was heard after the restore cue \
-and never re-dialled (${MARK_REDIAL_NOT_SETTLED} heard=true resumed=true, \
-and no '${MARK_REDIAL_BEGAN}' after the cue): either a stop forgot it, or \
-changes kept arriving faster than the settle."
-    fi
+  elif [[ "${hold}" == not_settled && "${redial}" == absent ]]; then
+    b9_finding "$(b9_unsettled_reason "${log}" "${heard}" "${resumed}")"
   else
+    if [[ "${hold}" == not_settled ]]; then
+      b9_note "the drive's re-dial hold did not settle, but a \
+'${MARK_REDIAL}' line follows the restore cue, so the verdict below stands: \
+$(b9_unsettled_reason "${log}" "${heard}" "${resumed}")"
+    fi
     case "${redial}" in
       ms=*)
         if (( ${redial#ms=} <= REDIAL_BUDGET_MS )); then
@@ -1796,6 +1815,34 @@ prescan=0 postscan=1}"
   printf '%s\n' "I/flutter ( 40): ${MARK_REDIAL_BEGAN}" > "${tmp}/twin7.log"
   rc=0; b9_has_marker "${tmp}/twin7.log" "${MARK_REDIAL}" || rc=1
   _case "the Dart re-dial line is not the engine's" 1 "${rc}"
+
+  # (54) A proven re-dial, then a later change that outran the hold: the
+  #      verdict stands and the hold is a note, never a red lane.
+  _fixture_full "${tmp}/provenunsettled.log"
+  sed -i 's/REDIAL_SETTLED/REDIAL_NOT_SETTLED heard=true resumed=true/' \
+    "${tmp}/provenunsettled.log"
+  rc=0
+  redial_notes="$(b9_run_oracle "${tmp}/provenunsettled.log" "${tmp}/host.log")" || rc=1
+  _case "a proven re-dial beside an unsettled hold passes" 0 "${rc}"
+  if [[ "${redial_notes}" != *"[b9] NETWORK_REDIALED ms=9430"* \
+      || "${redial_notes}" != *"hold did not settle"*"waited on the lifecycle lock"* ]]; then
+    printf '  \033[1;31mFAIL\033[0m a proven re-dial beside an unsettled hold is not noted with both\n' >&2
+    fails=1
+  fi
+
+  # (55) The same beside an early verdict: green, with both notes.
+  _fixture_full "${tmp}/earlyunsettled.log"
+  sed -i -e 's/12:01:35\.000/12:01:50.000/' \
+    -e 's/REDIAL_SETTLED/REDIAL_NOT_SETTLED heard=true resumed=true/' \
+    "${tmp}/earlyunsettled.log"
+  rc=0
+  redial_notes="$(b9_run_oracle "${tmp}/earlyunsettled.log" "${tmp}/host.log")" || rc=1
+  _case "an early re-dial beside an unsettled hold passes" 0 "${rc}"
+  if [[ "${redial_notes}" != *"re-dial claim is UNPROVEN"* \
+      || "${redial_notes}" != *"hold did not settle"* ]]; then
+    printf '  \033[1;31mFAIL\033[0m an early re-dial beside an unsettled hold is not noted with both\n' >&2
+    fails=1
+  fi
 
 
   # --- log-privacy gate wiring ---------------------------------------------

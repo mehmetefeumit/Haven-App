@@ -1755,8 +1755,10 @@ line — through (1) or (3) — is a finding, because only the line says which
 path ran; one whose re-dial lines all follow it is an UNPROVEN note (the pool's
 own reconnect got there first). The drive holds the session until the change
 heard after the restore cue has been re-dialled (`[b9] REDIAL_SETTLED`), since
-a settle still pending at the teardown is cancelled without a trace, and a hold
-that is missing or did not settle is its own finding. So is an engine down at the end of the outage
+a settle still pending at the teardown is cancelled without a trace. A missing
+hold is its own finding; one that did not settle is a finding in place of the
+re-dial verdict only when no re-dial line follows the cue, and a note beside
+one, since a later change can outrun the hold after the re-dial was seen. So is an engine down at the end of the outage
 (`ENGINE_DURING_OUTAGE running=false`): the session reads not running only
 once stopped or its worker died, nothing on a network loss does either while
 the app stays in front, and with no session the re-dial proof would be
