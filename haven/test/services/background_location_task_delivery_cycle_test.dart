@@ -1243,7 +1243,7 @@ void main() {
     // remainder, and the restarted provider measured that registration from
     // the fix taken BEFORE the reap — delivering at fix + ask + TTFF, 24 s
     // before the aim. Nothing was due inside the horizon, the aim had not
-    // moved, so the registration was kept; its next delivery was 90 % of an
+    // moved, so the registration was kept; its next delivery was a whole
     // interval past that early fix, and the circle waited for the watchdog.
     const reAimed = '[BackgroundTask] registration re-aimed (delivered ';
 
@@ -1320,7 +1320,7 @@ void main() {
         harness.location.capturedProfiles,
         hasLength(3),
         reason:
-            'kept, this registration next delivers a whole 0.9 x 64 s '
+            'kept, this registration next delivers a whole 64 s '
             'after the fix just delivered — 30 s past the due — and the '
             'circle waits for the watchdog',
       );
