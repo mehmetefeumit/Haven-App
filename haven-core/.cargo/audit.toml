@@ -65,21 +65,26 @@ ignore = [
   # The 5.x copy (x25519-dalek 3 ← x-wing ← hpke-rs-rust-crypto) is locked at
   # 5.1.0. The 4.1.3 copy stays: ed25519-dalek 2.2 (openmls_basic_credential /
   # openmls_rust_crypto) and x25519-dalek 2.0 (hpke-rs-rust-crypto ←
-  # openmls_rust_crypto), all under cgka-engine, require curve25519-dalek ^4,
-  # and no 4.x release is patched.
-  # Risk: none in any Haven build — per the advisory, 4.0.0–4.1.3 selects the
-  # AVX-512 backend only when compiled with a NIGHTLY rustc (and run on an
-  # avx512ifma+avx512vl x86_64 CPU). Every Haven build is stable: no
-  # rust-toolchain file, every workflow installs a stable toolchain
-  # (dtolnay/rust-toolchain@stable, or coverage.yml's pinned stable
-  # HAVEN_COVERAGE_RUST_TOOLCHAIN), and cargokit builds the app's Rust with its
-  # default `stable` toolchain (haven/rust_builder/cargokit.yaml names none).
-  # The x86_64 Android APK does ship (Intel Chromebooks, emulators) and is
-  # covered only by that stable build. Worst case if the backend were selected:
-  # x25519 is unaffected, and ed25519 could reject a valid signature under an
-  # attacker-chosen key (never accept a forged one).
-  # Lift when: MDK/openmls move to ed25519-dalek/x25519-dalek on
-  # curve25519-dalek ≥5.1.0. MUST RE-AUDIT if any build — the coverage pin
-  # included — switches to nightly or sets a curve25519_dalek_backend cfg.
+  # openmls_rust_crypto), all under cgka-engine and the OpenMLS fork rev MDK
+  # v0.10.4 requires, need curve25519-dalek ^4, and no 4.x release is patched.
+  # Risk: none in any Haven build — 4.0.0–4.1.3 compiles the AVX-512 backend
+  # only under `cfg(nightly)`, which its build.rs sets only for a NIGHTLY rustc
+  # (and selects it at run time only on an avx512ifma+avx512vl x86_64 CPU).
+  # Every Haven build is stable: no rust-toolchain file, every workflow installs
+  # a stable toolchain (dtolnay/rust-toolchain@stable, or coverage.yml's pinned
+  # stable HAVEN_COVERAGE_RUST_TOOLCHAIN), and cargokit builds the app's Rust
+  # with its default `stable` toolchain (haven/rust_builder/cargokit.yaml names
+  # none). The x86_64 Android APK does ship (Intel Chromebooks, emulators) and
+  # is covered only by that stable build. check_dalek_avx512_unreachable.sh
+  # (repo-guards.yml) fails on a toolchain file, a nightly selection, a stable
+  # compiler unlocked for nightly features, a nightly cfg, or a 5.x below 5.1
+  # (which this id would also silence). Worst case if the backend were
+  # selected: x25519 is unaffected, and ed25519 could reject a valid signature
+  # under an attacker-chosen key (never accept a forged one).
+  # Lift when: MDK leaves the OpenMLS fork (MDK 0.16.0, per its CHANGELOG,
+  # moved to upstream OpenMLS, whose ed25519-dalek 3 / hpke-rs-rust-crypto 0.8
+  # resolve 5.1.0; tracker T-OPENMLS-FORK). MUST RE-AUDIT if any build — the
+  # coverage pin included — switches to nightly or sets a
+  # curve25519_dalek_backend cfg.
   "RUSTSEC-2026-0620",
 ]
