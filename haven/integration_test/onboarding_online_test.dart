@@ -230,8 +230,8 @@ void main() {
       }
 
       // The flags as main() loads them before runApp.
-      Future<OnboardingFlags> launchFlags() async =>
-          loadInitialOnboardingFlags(hasIdentity: await _identityStored());
+      Future<OnboardingFlags> launchFlags() =>
+          loadInitialOnboardingFlags(hasIdentity: _identityStored);
 
       Widget app(OnboardingFlags flags) {
         return ProviderScope(

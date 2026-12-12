@@ -617,7 +617,9 @@ const String kForegroundPausedSignal = 'haven.foreground.paused';
 ///
 /// Presence-only for the same reason as [kForegroundPausedSignal]. It only
 /// ever REMOVES capability: the task cancels its platform location request the
-/// moment it arrives, so the two isolates never hold one at the same time.
+/// moment it arrives, so the two isolates never hold one at the same time,
+/// and gives its MLS session back once nothing is in flight — to a foreground
+/// whose ownership stamp it reads as fresh then, never on the signal's word.
 const String kForegroundResumedSignal = 'haven.foreground.resumed';
 
 // ---------------------------------------------------------------------------

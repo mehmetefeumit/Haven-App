@@ -16,8 +16,8 @@
 /// ## Why a source guard
 ///
 /// `_MapShellState` and `_onResumed` are private, and per CLAUDE.md `MapShell`
-/// cannot be pumped in `flutter test` — `MapPage` reaches the Rust bridge in
-/// `initState`. The throttle's own arithmetic is unit-tested in
+/// cannot be pumped in `flutter test` — its start-up reaches the Rust
+/// bridge. The throttle's own arithmetic is unit-tested in
 /// `test/providers/resume_extras_provider_test.dart`; what only the shell can
 /// answer is WHICH work sits behind it. The analysis is AST-based and scoped to
 /// the brace-balanced gated block, so neither prose nor a call elsewhere in a

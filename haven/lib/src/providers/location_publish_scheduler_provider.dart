@@ -78,12 +78,12 @@
 /// rather than recorded as starvation. `_rotation` now survives
 /// `stopScheduling`/`startScheduling`, so a backgrounding resumes the queue
 /// instead of rewinding it, and it survives an emission that reports nothing
-/// eligible — `circlesProvider` degrades ANY roster-read failure to `[]` and is
-/// invalidated from sixteen call sites, so an empty emission is at least as
-/// often a transient FFI/keyring error as a real departure. Rebuilding the
-/// queue after one is not a re-phase either: `getVisibleCircles` orders by
-/// `updated_at DESC`, so a rebuild rewinds to the SAME head and re-serves the
-/// same first slice, starving the tail deterministically.
+/// eligible. A roster read that FAILS is not such an emission — it is an error
+/// this notifier ignores, keeping the roster it holds — but the queue is left
+/// standing through a real one too. Rebuilding the queue after one is not a
+/// re-phase either: `getVisibleCircles` orders by `updated_at DESC`, so a
+/// rebuild rewinds to the SAME head and re-serves the same first slice,
+/// starving the tail deterministically.
 ///
 /// What DOES rewind the queue is `build` — a fresh container or the invalidate
 /// in `IdentityNotifier.deleteIdentity` — and a process restart, which does not
@@ -330,19 +330,17 @@ class LocationPublishSchedulerNotifier extends Notifier<void>
       // Nothing to publish: hold no timer at all rather than wake to find that
       // out. A circle arriving later re-arms through this same listener.
       //
-      // [_rotation] is deliberately left standing. An emission of nothing
-      // eligible is as often a transient roster-read failure as a real
-      // departure (`circlesProvider` degrades every failure to `[]`), and
-      // reconciling against it would empty the queue and let the next healthy
-      // emission rebuild it from the roster's own order — the same head, the
-      // same first slice, the tail starved. Stale keys cannot be published:
-      // there is no armed timer here, and the next non-empty emission prunes
-      // them below.
+      // [_rotation] is deliberately left standing. Reconciling against an
+      // emission of nothing eligible would empty the queue and let the next
+      // emission that has a circle rebuild it from the roster's own order —
+      // the same head, the same first slice, the tail starved. Stale keys
+      // cannot be published: there is no armed timer here, and the next
+      // non-empty emission prunes them below. (A roster read that fails never
+      // gets here: it is an error, not an emission, and the roster stands.)
       //
       // What it still costs in the foreground, because the queue is the only
-      // part this repairs: the disarm means the next healthy emission builds a
-      // NEW [JitteredScheduler] and samples a fresh 72-168 s — a transient read
-      // failure spends up to one whole interval of freshness.
+      // part this repairs: the disarm means the next emission that has a
+      // circle builds a NEW [JitteredScheduler] and samples a fresh 72-168 s.
       //
       // Behind a tick sink (backgrounded on iOS) the armed tick is KEPT. There
       // it is the only wake there is: every other `circlesProvider` refresh

@@ -1798,6 +1798,162 @@ void main() {
       expect(l.fgs.running, isFalse);
     });
   });
+
+  // On Android the stored consent is the notifier's first state when `main()`
+  // supplied the preferences it had loaded, so nothing built in the same turn
+  // (the position stream) sees a `false` that the load then turns on.
+  group('backgroundSharingProvider — started at the stored consent on '
+      'Android', () {
+    Future<ProviderContainer> launch({
+      required Map<String, Object> stored,
+      bool isAndroid = true,
+      bool launchPreferences = true,
+    }) async {
+      SharedPreferences.setMockInitialValues(stored);
+      final prefs = await SharedPreferences.getInstance();
+      final container = ProviderContainer(
+        overrides: [
+          platformIsAndroidProvider.overrideWithValue(isAndroid),
+          if (launchPreferences)
+            launchPreferencesProvider.overrideWithValue(prefs),
+        ],
+      );
+      addTearDown(container.dispose);
+      return container;
+    }
+
+    for (final (stored, consent) in <(Map<String, Object>, bool)>[
+      (
+        {
+          kBackgroundSharingKey: true,
+          kLocationDisclosureBackgroundAcceptedKey: true,
+        },
+        true,
+      ),
+      // Sharing stored on without the background disclosure: the load turns
+      // it off, so it must never have read on.
+      ({kBackgroundSharingKey: true}, false),
+      (
+        {
+          kBackgroundSharingKey: true,
+          kLocationDisclosureBackgroundAcceptedKey: false,
+        },
+        false,
+      ),
+      (
+        {
+          kBackgroundSharingKey: false,
+          kLocationDisclosureBackgroundAcceptedKey: true,
+        },
+        false,
+      ),
+      ({kLocationDisclosureBackgroundAcceptedKey: true}, false),
+      (<String, Object>{}, false),
+    ]) {
+      test('with $stored stored it starts at $consent, where the load '
+          'leaves it', () async {
+        final container = await launch(stored: stored);
+
+        expect(container.read(backgroundSharingProvider), consent);
+
+        await container.read(backgroundSharingProvider.notifier).loaded;
+        expect(container.read(backgroundSharingProvider), consent);
+      });
+    }
+
+    test(
+      'the load turns nothing on or off, so nothing watching is rebuilt',
+      () async {
+        final container = await launch(
+          stored: {
+            kBackgroundSharingKey: true,
+            kLocationDisclosureBackgroundAcceptedKey: true,
+          },
+        );
+        final seen = <bool>[];
+        container.listen<bool>(
+          backgroundSharingProvider,
+          (_, next) => seen.add(next),
+          fireImmediately: true,
+        );
+
+        await container.read(backgroundSharingProvider.notifier).loaded;
+        await pumpEventQueue();
+
+        expect(seen, [true]);
+      },
+    );
+
+    test(
+      'not on another platform: it starts off and the load turns it on',
+      () async {
+        // iOS must hold the native session before the state reads on, which
+        // only the load does.
+        final container = await launch(
+          stored: {
+            kBackgroundSharingKey: true,
+            kLocationDisclosureBackgroundAcceptedKey: true,
+          },
+          isAndroid: false,
+        );
+
+        expect(container.read(backgroundSharingProvider), isFalse);
+
+        await container.read(backgroundSharingProvider.notifier).loaded;
+        expect(container.read(backgroundSharingProvider), isTrue);
+      },
+    );
+
+    test('not without the launch preferences: it starts off', () async {
+      // An entrypoint that builds the app without running `main()`.
+      final container = await launch(
+        stored: {
+          kBackgroundSharingKey: true,
+          kLocationDisclosureBackgroundAcceptedKey: true,
+        },
+        launchPreferences: false,
+      );
+
+      expect(container.read(backgroundSharingProvider), isFalse);
+
+      await container.read(backgroundSharingProvider.notifier).loaded;
+      expect(container.read(backgroundSharingProvider), isTrue);
+    });
+
+    test('a stored value that cannot be read starts it off, and leaves it '
+        'off', () async {
+      final container = await launch(
+        stored: {
+          kBackgroundSharingKey: 'on',
+          kLocationDisclosureBackgroundAcceptedKey: true,
+        },
+      );
+
+      expect(container.read(backgroundSharingProvider), isFalse);
+
+      await container.read(backgroundSharingProvider.notifier).loaded;
+      expect(container.read(backgroundSharingProvider), isFalse);
+    });
+
+    test(
+      'a load that fails leaves the consent off, whatever it started at',
+      () async {
+        // The stored value cannot be read, so the load fails; the notifier was
+        // started on, as from a read the load can no longer confirm.
+        SharedPreferences.setMockInitialValues({kBackgroundSharingKey: 'on'});
+        final notifier = BackgroundSharingNotifier(
+          ensurePermissions: stubThatThrows(),
+          seed: true,
+        );
+        addTearDown(notifier.dispose);
+        expect(notifier.state, isTrue, reason: 'premise');
+
+        await notifier.loaded;
+
+        expect(notifier.state, isFalse);
+      },
+    );
+  });
 }
 
 /// An iOS background session whose arm answers only when [answer] does.

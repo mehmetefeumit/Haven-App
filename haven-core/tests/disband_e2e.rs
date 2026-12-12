@@ -113,6 +113,37 @@ async fn a_crash_after_disband_before_projection_still_stops_routing_on_next_ope
     );
 }
 
+/// The list reads a disbanded circle as the single read does, with no roster,
+/// before and after a restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_circle_list_reads_a_disbanded_circle_as_the_single_read_does() {
+    let relay = ScriptedRelay::start();
+    let fx = setup_circle(2, &[relay.url()]).await;
+    let (admin, mut others, group) = split(fx);
+    let mut member = others.remove(0);
+    let commit = disband(&admin, &group).await;
+    take_in_disband(&member, &group, &commit).await;
+    for restart in [false, true] {
+        if restart {
+            member = member.reopen();
+        }
+        let listed = member.circle.get_circles().await.expect("the list");
+        let row = listed
+            .iter()
+            .find(|circle| circle.circle.mls_group_id == group)
+            .expect("the circle is listed");
+        assert_eq!(
+            (row.engine_state, state_of(&member, &group).await),
+            (CircleEngineState::Disbanded, CircleEngineState::Disbanded),
+            "the list and the single read disagree (restart: {restart})"
+        );
+        assert!(
+            row.members.is_empty(),
+            "a disbanded circle lists no members"
+        );
+    }
+}
+
 /// A disband takes everyone out at once, and is no removal: the member's
 /// directory neither keeps the admin current for ever nor deletes them as a
 /// person who removed the member — they age out as after a leave.

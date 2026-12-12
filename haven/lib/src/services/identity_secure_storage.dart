@@ -7,8 +7,11 @@
 /// holds both that and each option's value.
 library;
 
-// Every option that decides where the key lives or what happens to it is
-// spelled out, defaults included, so none moves with the plugin's defaults.
+// Every option that decides what happens to the key is spelled out, defaults
+// included, so none moves with the plugin's defaults. The ones that only name
+// where it lives (`accountName`, `preferencesKeyPrefix`, `storageNamespace`)
+// are left unset, since setting one can only relocate the data; the pinned
+// test holds what they emit.
 // ignore_for_file: avoid_redundant_argument_values
 
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
@@ -23,19 +26,29 @@ const String identityStorageKey = 'haven.nostr.identity';
 /// it) and reporting success, which Haven would read as "no identity" and
 /// replace with a new key. The ciphers are pinned at the plugin's current
 /// defaults, which the stored key is encrypted under: a changed default would
-/// run the plugin's algorithm migration, which deletes the old wrapping key
-/// before re-encrypting.
+/// run the plugin's algorithm migration, which rewrites every entry under a
+/// new wrapping key (it deletes the old one only under a storage namespace,
+/// which is never set). `migrateWithBackup` stays off.
 ///
 /// iOS: readable from first unlock until reboot, never synchronised, never
-/// restored onto another device.
+/// restored onto another device. The Secure Enclave stays off: with it on,
+/// the plugin looks for a wrapped companion item, finds none and reports no
+/// key.
+///
+/// The data file's name (`FlutterSecureStorage`), the key prefix's default,
+/// the wrapped-key file and the Keystore alias are native defaults in 11.x,
+/// not Dart options, so `identity_secure_storage_pinned_test.dart` cannot
+/// hold them; the launch gates' upgrade legs do.
 const FlutterSecureStorage identitySecureStorage = FlutterSecureStorage(
   iOptions: IOSOptions(
     accessibility: KeychainAccessibility.first_unlock_this_device,
     synchronizable: false,
+    useSecureEnclave: false,
   ),
   aOptions: AndroidOptions(
     resetOnError: false,
     migrateOnAlgorithmChange: true,
+    migrateWithBackup: false,
     enforceBiometrics: false,
     keyCipherAlgorithm:
         KeyCipherAlgorithm.RSA_ECB_OAEPwithSHA_256andMGF1Padding,

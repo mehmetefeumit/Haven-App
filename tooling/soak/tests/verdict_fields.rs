@@ -146,6 +146,7 @@ fn every_finding() -> Vec<Finding> {
         Finding::UnaskedHandshake { circle },
         Finding::SilentRelayStalled { device, circle },
         Finding::HeldEventLost { device, circle },
+        Finding::HeldEventRepeated { device, circle },
         Finding::ResubscribeUnbounded { device },
         Finding::SendRefused {
             device,
@@ -191,7 +192,7 @@ fn every_finding() -> Vec<Finding> {
 }
 
 /// The number of `Finding` variants, pinned.
-const FINDING_VARIANTS: usize = 38;
+const FINDING_VARIANTS: usize = 39;
 
 /// A distinct ordinal per `Finding` variant.
 ///
@@ -240,6 +241,7 @@ const fn variant_index(finding: &Finding) -> usize {
         Finding::PlaneUnknownFrame { .. } => 35,
         Finding::PlaneRecordFull { .. } => 36,
         Finding::PlaneUnobserved { .. } => 37,
+        Finding::HeldEventRepeated { .. } => 38,
     }
 }
 

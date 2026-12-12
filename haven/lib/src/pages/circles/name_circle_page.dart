@@ -365,9 +365,11 @@ class _NameCirclePageState extends ConsumerState<NameCirclePage> {
       final sentCount = result.welcomesSent;
 
       // Auto-select the newly created circle so the map immediately
-      // shows member locations without requiring a manual tap.
-      ref.read(selectedCircleIdProvider.notifier).state =
-          result.circle.mlsGroupId;
+      // shows member locations without requiring a manual tap. Stored as the
+      // user's choice: creating it is what put it in front of them.
+      ref
+          .read(circleSelectionControllerProvider)
+          .choose(result.circle.mlsGroupId);
 
       // Refresh circle list and trigger immediate location publishing.
       // read() after invalidate() is required for fire-and-forget

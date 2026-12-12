@@ -11,6 +11,8 @@
 #            app-ios-simulator.zip + .sha256), onboarded in its own words;
 #            the candidate installed over it with its data kept; the same
 #            terminal screen and the same name.
+#   baseline the upgrade leg from a fixed older release (BASELINE_TAG), run
+#            when the previous release is newer than it.
 #
 # The XCUITest bundle (tooling/e2e/ios-launch-gate) does the driving; this
 # script installs, blocks egress, picks which test method each xcodebuild run
@@ -29,7 +31,8 @@
 # scripts/ci/launch_gate_yanked_releases.txt, that carries app-ios-simulator.zip
 # and its .sha256: a release whose iOS gate failed never reached TestFlight, so
 # the release before it is what iOS users upgrade from. It is looked up and
-# downloaded before egress is blocked.
+# downloaded before egress is blocked, as is the baseline's build, fetched by
+# its tag with the same checksum and unpacking checks.
 #
 # Usage:
 #   run-launch-gate-ios.sh <simulator-udid> <candidate Runner.app> <.xctestrun>
@@ -52,10 +55,11 @@
 #
 # Exit: 0 every leg passed; 1 the candidate failed (product); 3 infrastructure
 # (a second attempt runs only when this one started no test case); 4 the
-# previous release's build cannot serve as the upgrade source (yank it); 5 the
-# fresh legs passed and no iOS predecessor build exists to upgrade from; 2
-# misuse, or a missing or malformed yanked-release list. Written for bash 3.2,
-# macOS's /bin/bash, whichever bash PATH resolves.
+# previous release's build cannot serve as the upgrade source (yank it), or the
+# baseline's (re-pin it); 5 the fresh legs passed and no iOS predecessor build
+# exists to upgrade from; 2 misuse, a missing or malformed yanked-release list,
+# or a yanked baseline. Written for bash 3.2, macOS's /bin/bash, whichever bash
+# PATH resolves.
 
 set -euo pipefail
 
@@ -70,6 +74,12 @@ readonly BUNDLE_ID='com.oblivioustech.haven'
 readonly TEST_TARGET='LaunchGateUITests/LaunchGateUITests'
 readonly ASSET_ZIP='app-ios-simulator.zip'
 readonly PF_ANCHOR='com.apple/haven-launch-gate'
+# The last release whose iOS build stored the identity key through
+# flutter_secure_storage_darwin 0.2.0. Every later build reads such a Keychain
+# item only through darwin's legacy fallback, and once the previous release is
+# itself an 11.x build the upgrade leg no longer stores one
+# (check_release_launch_gated.sh G14).
+readonly BASELINE_TAG='v0.1.19'
 readonly NEEDLE_DIR=/tmp/haven-soak/needles
 readonly OUT_DIR=/tmp/launch-gate-ios
 readonly SUMMARY_LOG=/tmp/launch-gate-ios/launch-gate-summary.log
@@ -217,19 +227,21 @@ release_egress() {
 }
 
 # ---------------------------------------------------------------------------
-# The previous release's simulator build
+# The previous release's simulator build, and the baseline's
 # ---------------------------------------------------------------------------
 
 PREV_TAG=""
 PREV_APP=""
+BASE_APP=""
 declare -a PREV_ENV=()
+declare -a BASE_ENV=()
 declare -a CAND_ENV=()
 
 # resolve_previous — 0 with PREV_TAG/PREV_APP/PREV_ENV set; 5 no predecessor
 # build; 4 the predecessor's build is unusable; 3 the lookup failed; 2 the
 # yanked list is missing or malformed.
 resolve_previous() {
-  local releases yanked="" tag reason rc=0 dl="${WORK}/previous" line
+  local releases yanked="" tag reason rc=0
   [[ -f "${YANKED_LIST}" ]] || { GATE_REASON="the yanked-release list is missing"; return 2; }
   local platform
   while read -r tag platform reason; do
@@ -263,6 +275,63 @@ print(max(carrying, key=lambda r: ver(r["tag_name"]))["tag_name"])
     *) GATE_REASON="the predecessor could not be chosen"; return 3 ;;
   esac
   PREV_TAG="${tag}"
+  fetch_source "${tag}" previous || return $?
+  PREV_APP="${SOURCE_APP}"
+  PREV_ENV=("${LOADED_ENV[@]}")
+  note "upgrade: source ${tag}"
+}
+
+# resolve_baseline — 0 with BASE_APP/BASE_ENV set; 5 no baseline leg, because
+# the upgrade leg already starts from BASELINE_TAG or a release before it, or
+# there is no usable upgrade source; 4 the baseline's build is unusable; 3 its
+# download failed; 2 it is yanked for iOS. After resolve_previous.
+resolve_baseline() { # <resolve_previous rc>
+  local tag platform reason
+  while read -r tag platform reason; do
+    if [[ "${tag}" == "${BASELINE_TAG}" && "${platform}" =~ ^(ios|all)$ ]]; then
+      GATE_REASON="the baseline ${BASELINE_TAG} is yanked for iOS: re-pin BASELINE_TAG"
+      return 2
+    fi
+  done <"${YANKED_LIST}"
+  if (( $1 == 4 )); then
+    note "baseline: skipped (the upgrade source ${PREV_TAG} is unusable)"
+    return 5
+  fi
+  if (( $1 != 0 )); then
+    note "baseline: skipped (no upgrade source)"
+    return 5
+  fi
+  if [[ "${PREV_TAG}" == "${BASELINE_TAG}" ]]; then
+    note "baseline: skipped (${BASELINE_TAG} is the previous release: the upgrade leg covers it)"
+    return 5
+  fi
+  if ! version_above "${PREV_TAG}" "${BASELINE_TAG}"; then
+    note "baseline: skipped (${BASELINE_TAG} is not older than the upgrade source ${PREV_TAG})"
+    return 5
+  fi
+  fetch_source "${BASELINE_TAG}" baseline || return $?
+  BASE_APP="${SOURCE_APP}"
+  BASE_ENV=("${LOADED_ENV[@]}")
+  note "upgrade: baseline ${BASELINE_TAG}"
+}
+
+# version_above <vA.B.C> <vX.Y.Z> — 0 when the first is the later version.
+version_above() {
+  local IFS=. i
+  local -a a b
+  read -r -a a <<<"${1#v}"
+  read -r -a b <<<"${2#v}"
+  for i in 0 1 2; do
+    (( a[i] == b[i] )) || { (( a[i] > b[i] )); return; }
+  done
+  return 1
+}
+
+# fetch_source <tag> <name> — 0 with SOURCE_APP and LOADED_ENV set from <tag>'s
+# simulator asset and English ARB; 4 the build is unusable; 3 a download failed.
+SOURCE_APP=""
+fetch_source() {
+  local tag="$1" dl="${WORK}/$2" line
   mkdir -p "${dl}"
   gh release download "${tag}" --repo "${GITHUB_REPOSITORY}" --dir "${dl}" \
     --pattern "${ASSET_ZIP}" --pattern "${ASSET_ZIP}.sha256" >/dev/null 2>&1 \
@@ -276,16 +345,14 @@ print(max(carrying, key=lambda r: ver(r["tag_name"]))["tag_name"])
     || { GATE_REASON="${tag}'s ${ASSET_ZIP} does not match its checksum as downloaded"; return 3; }
   ditto -x -k "${dl}/${ASSET_ZIP}" "${dl}/x" >/dev/null 2>&1 \
     || { GATE_REASON="${tag}'s ${ASSET_ZIP} does not unpack"; return 4; }
-  PREV_APP="${dl}/x/Runner.app"
-  [[ "$(cd "${dl}/x" && ls)" == "Runner.app" ]] && simulator_app_ok "${PREV_APP}" \
+  SOURCE_APP="${dl}/x/Runner.app"
+  [[ "$(cd "${dl}/x" && ls)" == "Runner.app" ]] && simulator_app_ok "${SOURCE_APP}" \
     || { GATE_REASON="${tag}'s ${ASSET_ZIP} is not one simulator Runner.app"; return 4; }
   git -C "${REPO_ROOT}" fetch --quiet --depth=1 origin "+refs/tags/${tag}:refs/tags/${tag}" >/dev/null 2>&1 \
-    && git -C "${REPO_ROOT}" show "${tag}:haven/lib/l10n/app_en.arb" >"${WORK}/previous.arb" 2>/dev/null \
+    && git -C "${REPO_ROOT}" show "${tag}:haven/lib/l10n/app_en.arb" >"${dl}.arb" 2>/dev/null \
     || { GATE_REASON="${tag}'s English ARB could not be read"; return 3; }
-  load_env "${WORK}/previous.arb" \
+  load_env "${dl}.arb" \
     || { GATE_REASON="${tag}'s ARB lacks a label the journey needs"; return 4; }
-  PREV_ENV=("${LOADED_ENV[@]}")
-  note "upgrade: source ${tag}"
 }
 
 # simulator_app_ok <Runner.app> — Haven's bundle id, built for the simulator.
@@ -661,42 +728,44 @@ leg_fresh() {
   return "${rc}"
 }
 
+# leg_upgrade <leg> <source tag> <source Runner.app> [<source env>...] — the
+# source onboarded as test run <leg>-source, then the candidate over it as <leg>.
 leg_upgrade() {
-  local rc=0 terminal digest salt want got
+  local leg="$1" tag="$2" app="$3" rc=0 terminal digest salt want got
+  shift 3
   uninstall_app "${UDID}" || return 3
-  xcrun simctl install "${UDID}" "${PREV_APP}" >/dev/null 2>&1 \
-    || { GATE_REASON="the simulator refused to install ${PREV_TAG}'s build"; return 3; }
+  xcrun simctl install "${UDID}" "${app}" >/dev/null 2>&1 \
+    || { GATE_REASON="the simulator refused to install ${tag}'s build"; return 3; }
   xcrun simctl privacy "${UDID}" grant location "${BUNDLE_ID}" >/dev/null 2>&1 \
     || { GATE_REASON="the location grant for the upgrade source failed"; return 3; }
   salt="$(openssl rand -hex 16)" || salt=""
   [[ "${salt}" =~ ^[0-9a-f]{32}$ ]] || { GATE_REASON="no salt could be drawn"; return 3; }
-  run_test upgrade-source testOnboardUpgradeSource \
-    ${PREV_ENV[@]+"${PREV_ENV[@]}"} "TEST_RUNNER_GATE_NAME_SALT=${salt}" || rc=$?
+  run_test "${leg}-source" testOnboardUpgradeSource "$@" "TEST_RUNNER_GATE_NAME_SALT=${salt}" || rc=$?
   case "${rc}" in
     0) ;;
     3) GATE_REASON="the upgrade source's test never started"; return 3 ;;
-    *) GATE_REASON="${PREV_TAG}'s build did not onboard offline: it cannot be the upgrade source"; return 4 ;;
+    *) GATE_REASON="${tag}'s build did not onboard offline: it cannot be the upgrade source"; return 4 ;;
   esac
-  terminal="$(marker upgrade-source TERMINAL)"
-  digest="$(marker upgrade-source NAME-DIGEST)"
+  terminal="$(marker "${leg}-source" TERMINAL)"
+  digest="$(marker "${leg}-source" NAME-DIGEST)"
   [[ "${terminal}" =~ ^(SETUP_HELD|MAP)$ && "${digest}" =~ ^[0-9a-f]{64}$ ]] \
     || { GATE_REASON="the upgrade source's test passed without reporting its terminal and digest"; return 1; }
-  note "leg upgrade-source: PASS (${PREV_TAG}, terminal ${terminal})"
+  note "leg ${leg}-source: PASS (${tag}, terminal ${terminal})"
 
   xcrun simctl install "${UDID}" "${CANDIDATE}" >/dev/null 2>&1 \
-    || { GATE_REASON="the simulator refused to install the candidate over ${PREV_TAG}"; return 1; }
+    || { GATE_REASON="the simulator refused to install the candidate over ${tag}"; return 1; }
   want="$(shasum -a 256 "${CANDIDATE}/$(bundle_executable "${CANDIDATE}")" | cut -d' ' -f1)"
   got="$(installed_executable_sha "${UDID}")" || got=""
   [[ -n "${got}" && "${got}" == "${want}" ]] \
     || { GATE_REASON="after the upgrade the simulator does not run the candidate's executable"; return 1; }
   rc=0
-  run_test upgrade testUpgradedCandidateRelaunch ${CAND_ENV[@]+"${CAND_ENV[@]}"} \
+  run_test "${leg}" testUpgradedCandidateRelaunch ${CAND_ENV[@]+"${CAND_ENV[@]}"} \
     "TEST_RUNNER_GATE_NAME_SALT=${salt}" "TEST_RUNNER_GATE_EXPECT_TERMINAL=${terminal}" \
     "TEST_RUNNER_GATE_EXPECT_NAME_DIGEST=${digest}" || rc=$?
   case "${rc}" in
-    0) note "leg upgrade: PASS (over ${PREV_TAG}: terminal ${terminal} and the name kept)" ;;
+    0) note "leg ${leg}: PASS (over ${tag}: terminal ${terminal} and the name kept)" ;;
     3) GATE_REASON="the upgraded candidate's test never started" ;;
-    *) GATE_REASON="the candidate failed after the upgrade from ${PREV_TAG}" ;;
+    *) GATE_REASON="the candidate failed after the upgrade from ${tag}" ;;
   esac
   return "${rc}"
 }
@@ -783,9 +852,11 @@ for devs in json.load(sys.stdin)["devices"].values():
     || { GATE_REASON="the candidate's ARB lacks a label the journey needs: update the gate with the product"; return 1; }
   CAND_ENV=("${LOADED_ENV[@]}")
 
-  local prev_rc=0
+  local prev_rc=0 base_rc=0
   resolve_previous || prev_rc=$?
   if (( prev_rc == 2 || prev_rc == 3 )); then return "${prev_rc}"; fi
+  resolve_baseline "${prev_rc}" || base_rc=$?
+  if (( base_rc == 2 || base_rc == 3 )); then return "${base_rc}"; fi
 
   block_egress || return $?
 
@@ -793,11 +864,18 @@ for devs in json.load(sys.stdin)["devices"].values():
   leg_fresh || rc=$?
   (( rc == 0 )) || return "${rc}"
   if (( prev_rc == 0 )); then
-    leg_upgrade || rc=$?
+    leg_upgrade upgrade "${PREV_TAG}" "${PREV_APP}" ${PREV_ENV[@]+"${PREV_ENV[@]}"} || rc=$?
+    (( rc == 0 )) || return "${rc}"
+  fi
+  if (( base_rc == 0 )); then
+    leg_upgrade baseline "${BASELINE_TAG}" "${BASE_APP}" ${BASE_ENV[@]+"${BASE_ENV[@]}"} || rc=$?
     (( rc == 0 )) || return "${rc}"
   fi
   # A pass, or rc 4/5, is offline only if the block held to the end.
   egress_still_blocked || return 3
+  # An unusable baseline build, like an unusable predecessor, is named after
+  # the legs that could run.
+  (( base_rc != 4 )) || return 4
   return "${prev_rc}"
 }
 
@@ -807,7 +885,7 @@ for devs in json.load(sys.stdin)["devices"].values():
 # ---------------------------------------------------------------------------
 run_self_test() {
   local tmp ran=0 fail=0
-  local -r SELF_TEST_FIXTURES=61
+  local -r SELF_TEST_FIXTURES=76
   tmp="$(mktemp -d)"
   # shellcheck disable=SC2064
   trap "rm -rf '${tmp}' '${OUT_DIR}'" RETURN
@@ -867,6 +945,11 @@ echo "xcodebuild ${method} on ${which}" >>"${FAKE_SIM}/events"
 mode="${FAKE_XCB_MODE:-pass}"
 [[ "${FAKE_XCB_ONLY:-${method}}" == "${method}" ]] || mode=pass
 [[ "${method}" == testUpgradedCandidateRelaunch && -n "${FAKE_XCB_UPGRADE_MODE:-}" ]] && mode="${FAKE_XCB_UPGRADE_MODE}"
+# FAKE_XCB_FAIL_ON: fail while that source is installed; FAKE_XCB_FAIL_OVER:
+# fail the candidate's relaunch over that source.
+over="$(sed -n 's/^install \(previous-.*\)$/\1/p' "${FAKE_SIM}/events" | tail -n 1)"
+[[ -n "${FAKE_XCB_FAIL_ON:-}" && "${which}" == "${FAKE_XCB_FAIL_ON}" ]] && mode=fail
+[[ -n "${FAKE_XCB_FAIL_OVER:-}" && "${method}" == testUpgradedCandidateRelaunch && "${over}" == "${FAKE_XCB_FAIL_OVER}" ]] && mode=fail
 case "${mode}" in
   nostart)
     printf 'Testing failed:\n\tTest runner never began executing tests after launching.  Check device logs for (%s-EF0123456789)\n** TEST EXECUTE FAILED **\n' 'ABCDEF01-2345-6789-ABCD'
@@ -1018,9 +1101,21 @@ with zipfile.ZipFile(sys.argv[1], "w") as z:
     (cd "${d}" && shasum -a 256 "${ASSET_ZIP}" >"${ASSET_ZIP}.sha256")
     [[ -z "${2:-}" ]] || printf 'x' >>"${d}/${ASSET_ZIP}"
   }
+  _asset v0.1.17
+  _asset v0.1.19
   _asset v0.1.20
   _asset v0.1.21
-  _asset v0.1.19 corrupt
+  _asset v0.1.18 corrupt
+  # The baseline's asset as a corrupt download, and with a checksum file that
+  # names another file; the predecessor's with such a checksum file.
+  cp -R "${tmp}/assets" "${tmp}/assets-badbase"
+  printf 'x' >>"${tmp}/assets-badbase/v0.1.19/${ASSET_ZIP}"
+  cp -R "${tmp}/assets" "${tmp}/assets-badsum"
+  sed -i.bak "s/${ASSET_ZIP}\$/other.zip/" "${tmp}/assets-badsum/v0.1.19/${ASSET_ZIP}.sha256"
+  rm -f "${tmp}/assets-badsum/v0.1.19/${ASSET_ZIP}.sha256.bak"
+  cp -R "${tmp}/assets" "${tmp}/assets-badprev"
+  sed -i.bak "s/${ASSET_ZIP}\$/other.zip/" "${tmp}/assets-badprev/v0.1.20/${ASSET_ZIP}.sha256"
+  rm -f "${tmp}/assets-badprev/v0.1.20/${ASSET_ZIP}.sha256.bak"
   _releases() { # <json body>
     printf '%s' "$1" >"${tmp}/releases.json"
   }
@@ -1029,6 +1124,7 @@ with zipfile.ZipFile(sys.argv[1], "w") as z:
     {"tag_name":"v0.1.22","draft":false,"prerelease":true,"published_at":"2026-11-10T00:00:00Z","assets":'"${z}"'},
     {"tag_name":"v0.1.20","draft":false,"prerelease":false,"published_at":"2026-11-01T00:00:00Z","assets":'"${z}"'},
     {"tag_name":"v0.1.21","draft":false,"prerelease":false,"published_at":"2026-11-05T00:00:00Z","assets":'"${z}"'},
+    {"tag_name":"v0.1.19","draft":false,"prerelease":false,"published_at":"2026-10-28T00:00:00Z","assets":'"${z}"'},
     {"tag_name":"v0.1.13","draft":false,"prerelease":false,"published_at":"2026-10-01T00:00:00Z","assets":[]}]'
   # v0.1.21 (ios) is out; v0.1.20 (android only) stays in.
   _yank() { printf '# <tag> <platform> <reason>\n%s\n' "$@" >"${tmp}/yanked.txt"; }
@@ -1099,14 +1195,23 @@ EOF2
   #     over the source, and each build is driven in its own labels.
   _releases "${standard}"
   _run
-  _case "fresh, relaunch and upgrade pass" 0 \
+  _case "fresh, relaunch, upgrade and baseline pass" 0 \
     '^leg fresh: PASS \(terminal SETUP_HELD' '^upgrade: source v0.1.20$' \
     '^leg upgrade: PASS \(over v0.1.20' 'install previous-v0.1.20' \
     'xcodebuild testOnboardUpgradeSource on previous-v0.1.20' \
     'xcodebuild testUpgradedCandidateRelaunch on candidate' 'privacy grant location' \
+    '^upgrade: baseline v0.1.19$' '^leg baseline-source: PASS \(v0.1.19, terminal SETUP_HELD\)$' \
+    '^leg baseline: PASS \(over v0.1.19: terminal SETUP_HELD and the name kept\)$' \
+    'xcodebuild testOnboardUpgradeSource on previous-v0.1.19' \
     '^egress: blocked \(pf\)' 'released 18446744073709551'
   ran=$((ran + 1))
-  if [[ "$(grep -c '^keychain reset$' "${tmp}/sim/events")" == 2 ]]; then
+  if [[ "$(grep -E '^(install|xcodebuild) ' "${tmp}/sim/events" | tr '\n' '|')" == "install candidate|xcodebuild testFreshInstallThenColdRelaunch on candidate|install previous-v0.1.20|xcodebuild testOnboardUpgradeSource on previous-v0.1.20|install candidate|xcodebuild testUpgradedCandidateRelaunch on candidate|install previous-v0.1.19|xcodebuild testOnboardUpgradeSource on previous-v0.1.19|install candidate|xcodebuild testUpgradedCandidateRelaunch on candidate|" ]]; then
+    printf '  PASS the baseline is its own upgrade, after the previous release'"'"'s\n'
+  else
+    printf 'SELF-TEST FAIL: the baseline is its own upgrade, after the previous release'"'"'s\n' >&2; fail=1
+  fi
+  ran=$((ran + 1))
+  if [[ "$(grep -c '^keychain reset$' "${tmp}/sim/events")" == 3 ]]; then
     printf '  PASS each leg starts from a reset keychain\n'
   else
     printf 'SELF-TEST FAIL: each leg starts from a reset keychain\n' >&2; fail=1
@@ -1243,10 +1348,23 @@ EOF2
   _case "no predecessor asset is rc 5 after the fresh legs" 5 '^leg fresh: PASS' \
     'no iOS predecessor build \(no eligible release carries app-ios-simulator.zip and its checksum\)' '::notice::iOS launch gate'
 
-  # (10) The candidate's own tag and later versions are never the source.
+  # (10) The candidate's own tag and later versions are never the source, and
+  #      the baseline runs only below the upgrade source.
   _releases "${standard}"
   CAND_TAG=v0.1.20 _run
-  _case "a release run never upgrades from itself" 5 'no iOS predecessor build'
+  _case "a release run never upgrades from itself" 0 '^upgrade: source v0.1.19$' \
+    '^baseline: skipped \(v0.1.19 is the previous release: the upgrade leg covers it\)$' '^leg upgrade: PASS \(over v0.1.19'
+  _absent "a baseline that is the previous release is not run twice" 'leg baseline'
+  CAND_TAG=v0.1.19 _run
+  _case "a candidate at the baseline neither upgrades from itself nor runs it" 5 'no iOS predecessor build' \
+    '^baseline: skipped \(no upgrade source\)$'
+  _releases '[{"tag_name":"v0.1.19","draft":false,"prerelease":false,"published_at":"2026-10-28T00:00:00Z","assets":'"${z}"'},
+    {"tag_name":"v0.1.17","draft":false,"prerelease":false,"published_at":"2026-10-20T00:00:00Z","assets":'"${z}"'}]'
+  CAND_TAG=v0.1.19 _run
+  _case "a source older than the baseline runs no baseline" 0 '^upgrade: source v0.1.17$' \
+    '^baseline: skipped \(v0.1.19 is not older than the upgrade source v0.1.17\)$'
+  _absent "no baseline leg below its tag" 'leg baseline'
+  _releases "${standard}"
 
   # (10b) The yanked list: ios and all exclude, android does not; a line
   #       without a platform or a reason, or no list at all, is refused before
@@ -1272,9 +1390,9 @@ EOF2
   # (11) A download that does not match its checksum is infrastructure; a
   #      build that fails its own onboarding is rc 4 — after the candidate's
   #      fresh legs passed.
-  _releases '[{"tag_name":"v0.1.19","draft":false,"prerelease":false,"published_at":"2026-11-01T00:00:00Z","assets":'"${z}"'}]'
+  _releases '[{"tag_name":"v0.1.18","draft":false,"prerelease":false,"published_at":"2026-11-01T00:00:00Z","assets":'"${z}"'}]'
   _run
-  _case "a corrupt predecessor download is infrastructure" 3 'does not match its checksum as downloaded'
+  _case "a corrupt predecessor download is infrastructure" 3 "v0.1.18's app-ios-simulator.zip does not match its checksum as downloaded"
   _releases "${standard}"
   # (11b) The source is the newest eligible release CARRYING the pair: a newer
   #       one without it, or with half of it, is passed over, not rc 5.
@@ -1288,6 +1406,37 @@ EOF2
   _releases "${standard}"
   _run FAKE_XCB_MODE=fail FAKE_XCB_ONLY=testOnboardUpgradeSource
   _case "a predecessor that cannot onboard is rc 4" 4 'did not onboard offline: it cannot be the upgrade source'
+  _run FAKE_ASSETS="${tmp}/assets-badprev"
+  _case "an unusable predecessor build is rc 4, its baseline skipped as such" 4 '^leg fresh: PASS' \
+    "v0.1.20's checksum file does not name app-ios-simulator.zip alone" \
+    '^baseline: skipped \(the upgrade source v0.1.20 is unusable\)$'
+
+  # (11c) The baseline: yanked for iOS it is refused before anything runs, for
+  #       Android alone it still runs; a corrupt download is infrastructure
+  #       before any leg; an unusable build, or one that cannot onboard, is rc
+  #       4 after the upgrade leg passed; the candidate failing over it is a
+  #       product failure.
+  _yank 'v0.1.21 ios crashed at every process start' 'v0.1.19 ios a bad baseline'
+  _run
+  _case "a baseline yanked for iOS is refused" 2 'the baseline v0.1.19 is yanked for iOS: re-pin BASELINE_TAG'
+  _absent "a yanked baseline runs no leg" 'leg fresh'
+  _yank 'v0.1.21 ios crashed at every process start' 'v0.1.19 android crashed on Android only'
+  _run
+  _case "a baseline yanked for Android alone still runs on iOS" 0 '^leg baseline: PASS \(over v0.1.19'
+  _yank 'v0.1.21 ios crashed at every process start' 'v0.1.20 android crashed at every Android start'
+  _run FAKE_ASSETS="${tmp}/assets-badbase"
+  _case "a corrupt baseline download is infrastructure" 3 "v0.1.19's app-ios-simulator.zip does not match its checksum as downloaded"
+  _absent "a corrupt baseline download runs no leg" 'leg fresh'
+  _run FAKE_ASSETS="${tmp}/assets-badsum"
+  _case "an unusable baseline build is rc 4, after the legs before it" 4 '^leg upgrade: PASS \(over v0.1.20' \
+    "v0.1.19's checksum file does not name app-ios-simulator.zip alone" 'released 18446744073709551'
+  _run FAKE_XCB_FAIL_ON=previous-v0.1.19
+  _case "a baseline that cannot onboard is rc 4" 4 '^leg upgrade: PASS \(over v0.1.20' \
+    "v0.1.19's build did not onboard offline: it cannot be the upgrade source"
+  _run FAKE_XCB_FAIL_OVER=previous-v0.1.19
+  _case "a candidate failing over the baseline is a product failure" 1 '^leg upgrade: PASS \(over v0.1.20' \
+    'failed after the upgrade from v0.1.19'
+  _absent "a failed baseline leg is not called a pass" 'leg baseline: PASS'
 
   # (12) The upgrade must put the candidate's bytes on the simulator.
   _run FAKE_INSTALL_SKEW=1

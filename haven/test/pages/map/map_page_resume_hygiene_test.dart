@@ -6,20 +6,20 @@
 ///    disk scan plus deletes; ten shade-pull glances an hour used to be ten of
 ///    them. It now rides the ONE resume-extras decision `MapShell` takes, so
 ///    the map and the shell cannot throttle each other out of their turn.
-/// 2. A GPS fix that arrives while the app is not foregrounded no longer
-///    crosses the FFI to be obfuscated, nor rebuilds a map nobody is looking
+/// 2. A GPS fix that arrives while the app is not foregrounded is no longer
+///    applied, and so no longer rebuilds a map nobody is looking
 ///    at. On iOS with background sharing on, that stream keeps delivering for
 ///    the whole background window.
 ///
 /// ## Why source guards
 ///
-/// `MapPage.initState` calls `HavenCore.newInstance()` across the Rust bridge,
-/// so the widget cannot be pumped in `flutter test` (see
-/// `map_page_prefetch_test.dart`). `_onPositionStreamEvent`, `_runEviction`
-/// and the lifecycle callback are all private. What only the page can answer
-/// is whether the wiring is there; the analysis is AST-based and scoped to one
-/// method body, so a comment or an unrelated call site cannot satisfy it —
-/// both dodges are self-tested below.
+/// `_onPositionStreamEvent`, `_runEviction` and the lifecycle callback are all
+/// private, and what is promised is work that does NOT happen — a sweep not
+/// run, a fix not applied — in an order inside one method body. The pumped
+/// page (`map_page_harness.dart`) shows what the user sees; whether the
+/// wiring is there is read from the source. The analysis is AST-based and
+/// scoped to one method body, so a comment or an unrelated call site cannot
+/// satisfy it — both dodges are self-tested below.
 @TestOn('vm')
 library;
 
@@ -278,13 +278,13 @@ class _MapPageState {
       );
     });
 
-    test('a fix arriving while backgrounded RETURNS before the FFI', () {
+    test('a fix arriving while backgrounded RETURNS before it is applied', () {
       // Containment again: `gateAt < applyAt` is equally true of
       //
       //   if (!ref.read(appForegroundProvider)) debugPrint('…');
       //   _updateLocationFromPosition(next.value);
       //
-      // which obfuscates and rebuilds for every background fix — the whole
+      // which applies and rebuilds for every background fix — the whole
       // cost this gate exists to avoid, on the platform (iOS with background
       // sharing on) where the stream keeps delivering for hours.
       final body = methodBodyNode(
@@ -312,8 +312,8 @@ class _MapPageState {
       expect(
         apply,
         greaterThan(gate.end),
-        reason: 'the FFI obfuscation and the setState must sit AFTER the '
-            'gate, where the early return can actually prevent them',
+        reason: 'applying the fix (its setState) must sit AFTER the '
+            'gate, where the early return can actually prevent it',
       );
     });
 

@@ -866,16 +866,67 @@ void main() {
       );
     });
 
+    test('a failed roster read leaves the roster, the armed tick and whose '
+        'turn it is alone', () async {
+      // A read that fails is an error to this notifier, not a roster: the
+      // circles it holds stand, so sharing does not stop for a transient
+      // keyring or FFI failure and the cadence is not re-sampled after one.
+      const roster = kMaxCirclesPerBurst + 2;
+      final env = build([
+        for (var i = 1; i <= roster; i++)
+          TestCircleFactory.createCircle(
+            mlsGroupId: [i],
+            nostrGroupId: [i],
+            members: [TestCircleFactory.createMember(pubkey: _selfPubkey)],
+          ),
+      ]);
+      final notifier = await ready(env.container);
+      final armed = notifier.armedSchedulerForTest;
+      final held = notifier.eligibleKeysForTest.toSet();
+      expect(held, hasLength(roster));
+
+      await notifier.triggerTickForTest();
+      final first = env.mock.encryptedMlsGroupIds.map(_hex).toSet();
+      expect(first, hasLength(kMaxCirclesPerBurst));
+
+      env.mock.failNextRead = true;
+      env.container.invalidate(circlesProvider);
+      await expectLater(
+        env.container.read(circlesProvider.future),
+        throwsA(isA<CircleServiceException>()),
+        reason: 'anti-vacuity: the read must actually fail',
+      );
+      await pumpEventQueue();
+      expect(notifier.eligibleKeysForTest, held);
+      expect(
+        notifier.armedSchedulerForTest,
+        same(armed),
+        reason:
+            'a new scheduler samples a fresh interval: a failed read '
+            'would spend up to one whole interval of freshness',
+      );
+
+      final before = env.mock.encryptedMlsGroupIds.length;
+      await notifier.triggerTickForTest();
+      expect(
+        env.mock.encryptedMlsGroupIds.skip(before).map(_hex).toSet(),
+        containsAll(
+          {
+            for (var i = 1; i <= roster; i++) _hex([i]),
+          }.difference(first),
+        ),
+        reason:
+            'the burst after the failed read publishes, and what the '
+            'first burst deferred leads it',
+      );
+    });
+
     test('a transient empty roster emission does not re-phase whose turn it is',
         () async {
-      // `circlesProvider` answers ANY `getVisibleCircles` failure with an EMPTY
-      // list — deliberate graceful degradation, reachable from all sixteen of
-      // its invalidation sites — so a transient keyring or FFI error reaches
-      // this notifier as "nothing is eligible" followed by the unchanged roster
-      // coming back. That is an error branch, not a roster change: if it
-      // reconciled the queue, the healthy emission would rebuild it from
-      // `updated_at DESC` and the deferred tail would be deferred again, inside
-      // one continuous run, with nothing in the logs to show it.
+      // The queue outlives an emptied roster: reconciled against one, the
+      // emission that brings the roster back would rebuild it from
+      // `updated_at DESC` and the deferred tail would be deferred again,
+      // inside one continuous run, with nothing in the logs to show it.
       const roster = kMaxCirclesPerBurst + 2;
       final env = build([
         for (var i = 1; i <= roster; i++)
@@ -891,21 +942,19 @@ void main() {
       final first = env.mock.encryptedMlsGroupIds.map(_hex).toSet();
       expect(first, hasLength(kMaxCirclesPerBurst));
 
-      env.mock.failNextRead = true;
+      env.mock.emptyNextRead = true;
       env.container.invalidate(circlesProvider);
       expect(
         await env.container.read(circlesProvider.future),
         isEmpty,
-        reason: 'anti-vacuity: the failed read must actually reach the '
-            'notifier as an empty emission, which is what circlesProvider '
-            'degrades a failure to',
+        reason: 'anti-vacuity: the read must actually reach the notifier as '
+            'an empty emission',
       );
       await pumpEventQueue();
       expect(
         notifier.eligibleKeysForTest,
         isEmpty,
-        reason: 'and the roster must genuinely empty — a circle cannot be sent '
-            'to while the app cannot even read whether it still exists',
+        reason: 'and the roster must genuinely empty',
       );
 
       env.container.invalidate(circlesProvider);
@@ -922,9 +971,9 @@ void main() {
       expect(
         second,
         isNot(first),
-        reason: 'the burst after a failed roster read served the same slice '
+        reason: 'the burst after an emptied roster served the same slice '
             'again — that is the REWIND shape, and only build() may do '
-            'it, so a failed read must not be enough to reset whose turn '
+            'it, so an empty emission must not be enough to reset whose turn '
             'it is',
       );
       expect(
@@ -933,7 +982,7 @@ void main() {
           {for (var i = 1; i <= roster; i++) _hex([i])}.difference(first),
         ),
         reason: 'and precisely: whatever the first burst deferred must LEAD '
-            'the next one, exactly as it would have without the failure',
+            'the next one, exactly as it would have without the emptying',
       );
     });
 
@@ -1086,7 +1135,7 @@ void main() {
 
     test('a tick with nothing publishable opens no window and cannot wedge the '
         'plane', () async {
-      // Between a failed roster read and the next healthy emission the queue
+      // Between an emission of no circle and the next that has one the queue
       // and the roster disagree by design (the queue outlives the emptied
       // roster). A tick landing in that gap has to survive it twice over: it
       // must not dereference the missing circle — a throw is swallowed and
@@ -1114,7 +1163,7 @@ void main() {
       );
       expect(gps.fixes, 1, reason: 'one window for the burst, not one each');
 
-      env.mock.failNextRead = true;
+      env.mock.emptyNextRead = true;
       env.container.invalidate(circlesProvider);
       await env.container.read(circlesProvider.future);
       await pumpEventQueue();
@@ -1135,8 +1184,7 @@ void main() {
       expect(
         env.mock.encryptedMlsGroupIds,
         unorderedEquals(<List<int>>[const [1], const [2]]),
-        reason: 'nothing new: a circle cannot be sent to while the app cannot '
-            'even read whether it still exists',
+        reason: 'nothing new: the roster holds no circle to send to',
       );
       expect(
         gps.fixes,
@@ -1414,9 +1462,9 @@ void main() {
     group('a roster that empties behind the sink', () {
       // Backgrounded on iOS the scheduler's tick is the only wake there is:
       // every other `circlesProvider` refresh rides an inbound peer event, and
-      // peer events arrive only inside the bursts these ticks start. A failed
-      // roster read — which `circlesProvider` turns into `[]` — used to disarm
-      // that tick, and nothing could re-arm it until the app came back.
+      // peer events arrive only inside the bursts these ticks start. A roster
+      // read that answered with no circle used to disarm that tick, and
+      // nothing could re-arm it until the app came back.
 
       int reads(_FlakyCircleService mock) =>
           mock.methodCalls.where((c) => c == 'getVisibleCircles').length;
@@ -1433,8 +1481,8 @@ void main() {
           ..read(circlesProvider.future).ignore();
       }
 
-      test('a failed read keeps the wake, whose tick re-reads the roster and '
-          'bursts once the circle is back', () {
+      test('a failed read empties nothing: the next tick bursts for the '
+          'circle', () {
         fakeAsync((async) {
           final env = build([circleA()]); // ticks every 120 s
           final sink = _RecordingSink();
@@ -1449,10 +1497,49 @@ void main() {
           reread(env.container);
           async.flushMicrotasks();
           expect(
+            env.container.read(circlesProvider).hasError,
+            isTrue,
+            reason: 'anti-vacuity: the read failed',
+          );
+          expect(notifier.eligibleKeysForTest, {
+            _hex(const [1]),
+          });
+          expect(notifier.armedSchedulerForTest, same(armed));
+
+          async.elapse(const Duration(seconds: 121));
+          expect(
+            sink.ticks,
+            [
+              _hex(const [1]),
+            ],
+            reason:
+                'a roster that could not be re-read is still the roster: '
+                'a tick lost here is a gap in sharing nothing else wakes for',
+          );
+        });
+      });
+
+      test('an empty read keeps the wake, whose tick re-reads the roster and '
+          'bursts once the circle is back', () {
+        fakeAsync((async) {
+          final env = build([circleA()]); // ticks every 120 s
+          final sink = _RecordingSink();
+          final notifier = env.container.read(
+            locationPublishSchedulerProvider.notifier,
+          )..setTickSink(sink);
+          async.flushMicrotasks();
+          final armed = notifier.armedSchedulerForTest;
+          expect(armed, isNotNull);
+
+          env.mock.emptyNextRead = true;
+          reread(env.container);
+          async.flushMicrotasks();
+          expect(
             notifier.eligibleKeysForTest,
             isEmpty,
-            reason: 'anti-vacuity: the failed read reached the scheduler as '
-                'an empty roster',
+            reason:
+                'anti-vacuity: the read reached the scheduler as an '
+                'empty roster',
           );
           expect(
             notifier.armedSchedulerForTest,
@@ -1526,7 +1613,7 @@ void main() {
             locationPublishSchedulerProvider.notifier,
           )..setTickSink(sink);
           async.flushMicrotasks();
-          env.mock.failNextRead = true;
+          env.mock.emptyNextRead = true;
           reread(env.container);
           async.flushMicrotasks();
           expect(
@@ -1792,13 +1879,12 @@ void main() {
   });
 }
 
-/// A [MockCircleService] whose NEXT roster read fails, once.
+/// A [MockCircleService] whose NEXT roster read fails, or answers with no
+/// circle, once.
 ///
-/// `circlesProvider` answers any `getVisibleCircles` failure with an EMPTY list
-/// — documented graceful degradation — so what a transient keyring or FFI error
-/// actually delivers to a listener is one empty emission followed by a healthy
-/// one. [MockCircleService.shouldThrowOnGetCircles] cannot express that: it is
-/// final and fails for the container's whole life.
+/// A failed read is an error to `circlesProvider`'s listeners, who keep the
+/// roster they hold; a read that answers with none is an emission, and what
+/// follows it is the roster coming back.
 class _FlakyCircleService extends MockCircleService {
   _FlakyCircleService({required List<Circle> circles})
       : super(circles: circles);
@@ -1807,8 +1893,17 @@ class _FlakyCircleService extends MockCircleService {
   /// the read after it is healthy.
   bool failNextRead = false;
 
+  /// Set to make exactly the next [getVisibleCircles] answer with no circle.
+  /// Self-clearing, so the read after it is the roster again.
+  bool emptyNextRead = false;
+
   @override
   Future<List<Circle>> getVisibleCircles() async {
+    if (emptyNextRead) {
+      emptyNextRead = false;
+      methodCalls.add('getVisibleCircles');
+      return const [];
+    }
     if (failNextRead) {
       failNextRead = false;
       throw const CircleServiceException('transient roster read failure');

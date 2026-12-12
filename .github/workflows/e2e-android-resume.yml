@@ -199,8 +199,8 @@ jobs:
       # BOUNDS, innermost first: the drive's own timeout and every poll's
       # (resume-lane-lib.sh's constants); the DEADLINE below, which
       # check_e2e_lane_budget.sh holds to the sum of every wait the runner can
-      # reach — 7956 s with its 180 s allowance (`--explain`), within 135m
-      # (8100 s, 144 s spare). Until the split (2026-12-12) one job ran U1 U2
+      # reach — 7986 s with its 180 s allowance (`--explain`), within 135m
+      # (8100 s, 114 s spare). Until the split (2026-12-12) one job ran U1 U2
       # B1 B2 U3 K W W2 in 7327 s; K, W and W2 moved to the stop job, and R,
       # WU, F and the reopens before B2 and F came in. This step's cap = DEADLINE + 1 (kill grace) + 7
       # (emulator-boot-timeout) + 2 (the action's own setup and teardown, as
@@ -492,8 +492,8 @@ jobs:
       # BOUNDS, innermost first: the drive's own timeout and every poll's
       # (resume-lane-lib.sh's constants); the DEADLINE below, which
       # check_e2e_lane_budget.sh holds to the sum of every wait the runner can
-      # reach — 8560 s with its 180 s allowance (`--explain`), within 145m
-      # (8700 s, 140 s spare). Split from e2e_android_resume on 2026-12-12
+      # reach — 8570 s with its 180 s allowance (`--explain`), within 145m
+      # (8700 s, 130 s spare). Split from e2e_android_resume on 2026-12-12
       # with K, W and W2; S, N, C, K's forced catch-up run (the positive
       # control for C), the settle windows after each latch and the reopens
       # before N, W and C came in. The host's

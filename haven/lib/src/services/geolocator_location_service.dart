@@ -101,7 +101,7 @@ abstract class GeolocatorWrapper {
   });
 
   /// Gets the last known position — on Android from the platform
-  /// `LocationManager`, NEVER from Google Play Services. Both callers depend
+  /// `LocationManager`, NEVER from Google Play Services. Every caller depends
   /// on that route; see [DefaultGeolocatorWrapper.getLastKnownPosition].
   Future<geo.Position?> getLastKnownPosition();
 
@@ -516,17 +516,18 @@ class GeolocatorLocationService implements LocationService {
   /// The platform permission request currently in flight, if any.
   ///
   /// Exactly one may exist at a time, because a SECOND simultaneous request
-  /// strands a caller forever. Android's `Activity.requestPermissions`
+  /// strands both callers forever. Android's `Activity.requestPermissions`
   /// refuses one while another is pending — it logs "Can request only one
-  /// set of permissions at a time" and dispatches an EMPTY grant result,
-  /// which geolocator's `PermissionManager.onRequestPermissionsResult`
-  /// drops without invoking either callback. The second call has meanwhile
-  /// overwritten the single `resultCallback` slot the plugin keeps, so when
-  /// the real answer arrives it goes to the LAST caller and the first
-  /// caller's `FlutterResult` is never invoked: its Dart future never
-  /// completes. Observed in CI — a publish tick and a one-shot read raced
-  /// with the permission revoked, and the loser hung for the rest of the
-  /// process while the winner got its answer.
+  /// set of permissions at a time" and dispatches an EMPTY grant result.
+  /// The second call has meanwhile overwritten the single `resultCallback`
+  /// slot the plugin keeps, and geolocator's
+  /// `PermissionManager.onRequestPermissionsResult` clears that slot before
+  /// dropping the empty result without invoking either callback, so the
+  /// real answer reaches no caller: neither `FlutterResult` is invoked and
+  /// neither Dart future completes. Observed in CI on `geolocator_android`
+  /// 5.2.1, which did not yet clear the slot and so answered the LAST
+  /// caller — a publish tick and a one-shot read raced with the permission
+  /// revoked, and the loser hung for the rest of the process.
   ///
   /// Coalescing is also the only bound that stays honest with a REAL
   /// prompt on screen: a user who has not answered yet must keep every
@@ -1075,6 +1076,56 @@ class GeolocatorLocationService implements LocationService {
         'Please ensure location services are enabled.',
       );
     }
+  }
+
+  /// The position the operating system already has cached, for the map to
+  /// DRAW — a provisional "about here" until the first fresh fix — and for
+  /// nothing else. Android only; `null` on iOS, and `null` whenever there is
+  /// nothing to show.
+  ///
+  /// ## Never an input to a publish
+  ///
+  /// The answer is returned to the caller and kept nowhere in this service:
+  /// it is not written to [_lastStreamPosition], not added to the stream
+  /// [getLocationStream] returned, and no path here hands it to
+  /// [getCurrentLocation]. A cached position has no age limit on Android (it
+  /// is the system-wide last known position, possibly from before a reboot or
+  /// a flight), so what this read returns may be shown as provisional but
+  /// must never be what a circle is told. That is a promise about this read,
+  /// not about the cache: [getCurrentLocation] already falls back on the
+  /// same cache, as the fix, when its one-shot fails, and this read leaves
+  /// that as it was. This method returns whatever the platform holds; the
+  /// map page discards one older than `MapPage.provisionalMarkerMaxAge`
+  /// where it reads it, so an old position is neither drawn nor centred on.
+  ///
+  /// ## Reads the permission, never asks for it
+  ///
+  /// [GeolocatorWrapper.checkPermission] only — a drawing aid must not be
+  /// the thing that raises the OS prompt. Without the grant the cache is not
+  /// read at all. The caller owns the other half of the gate: the in-app
+  /// location disclosure must already be accepted (`MapPage._getLocation`),
+  /// which `scripts/ci/check_location_access_gate.sh` holds it to.
+  ///
+  /// ## An empty answer means nothing
+  ///
+  /// Deliberately NOT [_platformStillPermitsLocation], and it never calls
+  /// [_noteAccessLost]: that probe reads the same cache but treats `null` as
+  /// "access withdrawn" and drops the warm stream fix, which is right for a
+  /// publish about to be served and wrong here — a cache is legitimately
+  /// empty after a reboot, and looking at it must not cost a publish its fix
+  /// or put a "location is off" banner on a phone whose location is on.
+  Future<Position?> lastKnownPositionForDisplay() async {
+    // iOS has no display seed: its only stored fix is the native session's
+    // last Best fix, which is a publish input and stays one
+    // (`INV-L-IOS-PUBLISH-INPUT-BEST-PROFILE-ONLY`).
+    if (_isIOS) return null;
+    final permission = await _geolocator.checkPermission();
+    if (permission != geo.LocationPermission.whileInUse &&
+        permission != geo.LocationPermission.always) {
+      return null;
+    }
+    final position = await _geolocator.getLastKnownPosition();
+    return position == null ? null : _convertPosition(position);
   }
 
   /// Returns the single continuous position stream.

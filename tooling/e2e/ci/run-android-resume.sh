@@ -63,7 +63,9 @@
 #   RESUME_STOP_TIMEOUT      seconds for a stopped app's service to go (default 30).
 #
 # Writes /tmp/resume-logs/ (per-leg logcat and the drive log, uploaded), every
-# file of it through the log-privacy gate first.
+# file of it through the log-privacy gate first; and, not uploaded,
+# /tmp/resume-location-state/ (the platform's location state as each publishing
+# leg ended), which a failure prints through the same gate.
 
 set -Eeuo pipefail
 
@@ -85,17 +87,30 @@ readonly TARGET_SETUP="integration_test/android_resume_setup_test.dart"
 readonly DRIVE_TIMEOUT="${HAVEN_DRIVE_TIMEOUT:-10m}"
 readonly DRIVE_KILL_AFTER_SECS=30
 
-# echo_log_tail <captured-log> [<lines>] — the ONLY way a captured log reaches
-# the world-readable job log: the gate over that one file first, and the tail
-# only when it passes.
+# echo_log_tail <captured-log> [<lines> [<sink class>]] — the ONLY way a
+# captured log reaches the world-readable job log: the gate over that one file
+# first, and only when it passes the leg's context lines (LEG_CONTEXT_RE, the
+# last LEG_CONTEXT_MAX) and then the tail (none for <lines> 0). A file that is
+# not a logcat capture is gated as `diag`, the class no rule is scoped out of.
 echo_log_tail() {
-  local log="$1" lines="${2:-60}" rc=0
-  logscan_gate host "${NEEDLE_DIR}" -- --sink "logcat=${log}" --report "${LOGSCAN_REPORT}" || rc=$?
+  local log="$1" lines="${2:-60}" class="${3:-logcat}" rc=0
+  logscan_gate host "${NEEDLE_DIR}" -- --sink "${class}=${log}" --report "${LOGSCAN_REPORT}" || rc=$?
   if (( rc != 0 )); then
     echo "(tail of ${log##*/} withheld: log-privacy gate rc ${rc})" >&2
     return 0
   fi
+  echo "--- ${log##*/}: the service's lines and the platform's answers ---" >&2
+  grep -aE -- "${LEG_CONTEXT_RE}" "${log}" | tail -n "${LEG_CONTEXT_MAX}" >&2 || true
+  (( lines > 0 )) || return 0
+  echo "--- ${log##*/}: the last ${lines} lines ---" >&2
   tail -n "${lines}" "${log}" >&2 || true
+}
+
+# echo_leg_state <leg> — a publishing leg's capture, context lines only, and
+# the platform state it ended in.
+echo_leg_state() {
+  echo_log_tail "${LOG_DIR}/logcat.${1,,}.log" 0
+  echo_log_tail "${STATE_DIR}/location-state.${1,,}.log" "${STATE_MAX}" diag
 }
 
 drive_target() {
@@ -145,11 +160,32 @@ run_self_test() {
     echo "SELF-TEST FAIL (echo_log_tail): a clean gate must print the tail (rc ${rc})" >&2
     fail=1
   fi
+  { printf '%s\n' '12-11 10:00:00.000  1  1 I flutter : [BackgroundTask] early line'
+    printf 'filler %s\n' {1..80}; } > "${tmp}/logcat.y.log"
+  rc=0
+  HAVEN_LOGSCAN= SECRET_SCAN="${fake}" FAKE_SCAN_RC=0 \
+    echo_log_tail "${tmp}/logcat.y.log" > "${tmp}/out" 2>&1 || rc=$?
+  if (( rc != 0 )) || ! grep -qF 'early line' "${tmp}/out" || grep -qxF 'filler 1' "${tmp}/out"; then
+    echo "SELF-TEST FAIL (echo_log_tail): a clean gate must print the service's lines from before the tail, and no other line from there (rc ${rc})" >&2
+    fail=1
+  fi
+  rc=0
+  HAVEN_LOGSCAN= SECRET_SCAN="${fake}" FAKE_SCAN_RC=3 \
+    echo_log_tail "${tmp}/logcat.y.log" > "${tmp}/out" 2>&1 || rc=$?
+  if (( rc != 0 )) || grep -qF 'early line' "${tmp}/out"; then
+    echo "SELF-TEST FAIL (echo_log_tail): a refusing gate must withhold the service's lines with the tail (rc ${rc})" >&2
+    fail=1
+  fi
   rm -rf "${tmp}"
 
   resume_lane_lib_self_test || fail=1
 
   real_run="$(grep -v '^[[:space:]]*#' "${BASH_SOURCE[0]}" | sed '/^run_self_test() {/,/^}/d')"
+  if ! grep -qF 'echo_log_tail "${STATE_DIR}/' <<<"${real_run}" \
+     || grep -F 'echo_log_tail "${STATE_DIR}/' <<<"${real_run}" | grep -qvE ' diag$'; then
+    echo "SELF-TEST FAIL (wiring): the platform's location state must be echoed, and only as a \`diag\` sink, the class no rule is scoped out of" >&2
+    fail=1
+  fi
   if ! grep -qE '^source .*/logscan-gate\.sh"$' <<<"${real_run}" || ! grep -qE '^source .*/resume-lane-lib\.sh"$' <<<"${real_run}"; then
     echo "SELF-TEST FAIL (wiring): logscan-gate.sh or resume-lane-lib.sh is no longer sourced" >&2
     fail=1
@@ -159,8 +195,10 @@ run_self_test() {
     echo "SELF-TEST FAIL (wiring): the EXIT trap no longer gates LOG_DIR through logscan_gate_dir" >&2
     fail=1
   fi
-  if ! grep -qF 'restore_clock' <<<"${body}" || ! grep -qF 'echo_log_tail "${RL_FAIL_LOG}"' <<<"${body}"; then
-    echo "SELF-TEST FAIL (wiring): the EXIT trap no longer puts the guest clock back, or no longer shows a failing leg's log through the gate" >&2
+  if ! grep -qF 'restore_clock' <<<"${body}" || ! grep -qF 'echo_log_tail "${RL_FAIL_LOG}"' <<<"${body}" \
+     || ! grep -qF 'U3) echo_leg_state U2; echo_leg_state B1 ;;' <<<"${body}" \
+     || ! grep -qF 'echo_log_tail "${STATE_DIR}/location-state.${RL_FAIL_STATE,,}.log" "${STATE_MAX}" diag' <<<"${body}"; then
+    echo "SELF-TEST FAIL (wiring): the EXIT trap no longer puts the guest clock back, or no longer shows a failing leg's log, the publishing legs before it and its location state through the gate" >&2
     fail=1
   fi
   for fn in echo_log_tail drive_target; do
@@ -223,7 +261,7 @@ run_self_test() {
     echo "run-android-resume.sh: self-test FAILED" >&2
     return 1
   fi
-  echo "run-android-resume.sh: self-test passed (echo_log_tail withholds a tail the gate refuses; resume-lane-lib.sh's parsers, network toggle and prefs readers hold against fixtures and a stubbed guest; the gate and the library are sourced, the EXIT trap gates LOG_DIR, puts the clock back and shows a failing leg's log only through the gate, every echo of a captured log is gated first, the manifest is sealed before the trap, and job A's legs run in order: setup U1 R U2 B1 B2 U3 WU F, both restarts normal)."
+  echo "run-android-resume.sh: self-test passed (echo_log_tail withholds a tail the gate refuses and prints the service's lines before it; the location state keeps no line that carries a position and is echoed only as diag; resume-lane-lib.sh's parsers, network toggle and prefs readers hold against fixtures and a stubbed guest; the gate and the library are sourced, the EXIT trap gates LOG_DIR, puts the clock back and shows a failing leg's log only through the gate, every echo of a captured log is gated first, the manifest is sealed before the trap, and job A's legs run in order: setup U1 R U2 B1 B2 U3 WU F, both restarts normal)."
 }
 
 if [[ "${1:-}" == "--self-test" ]]; then
@@ -244,8 +282,17 @@ cleanup() {
     echo "ERROR: the guest clock could not be put back." >&2
     rc=1
   fi
+  # A leg that never published: the publishing legs before it first, to read
+  # it against, then its log, then the location state it ended in.
+  case "${RL_FAIL_STATE}" in
+    B1) echo_leg_state U2 ;;
+    U3) echo_leg_state U2; echo_leg_state B1 ;;
+  esac
   if [[ -n "${RL_FAIL_LOG}" && -f "${RL_FAIL_LOG}" ]]; then
     echo_log_tail "${RL_FAIL_LOG}"
+  fi
+  if [[ -n "${RL_FAIL_STATE}" ]]; then
+    echo_log_tail "${STATE_DIR}/location-state.${RL_FAIL_STATE,,}.log" "${STATE_MAX}" diag
   fi
   echo "== Log-privacy gate over ${LOG_DIR} (Security Rules 6 and 15) =="
   if ! logscan_gate_dir host "${NEEDLE_DIR}" "${LOG_DIR}" "${LOGSCAN_REPORT}"; then

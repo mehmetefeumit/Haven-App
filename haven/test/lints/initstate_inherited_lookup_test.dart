@@ -120,7 +120,7 @@ class _S extends State<W> {
       await getLocation();
     } on Exception {
       if (!mounted) return;
-      final m = AppLocalizations.of(context).mapInitFailedRetry;
+      final m = AppLocalizations.of(context).mapLocationUnavailable;
     }
   }
 }

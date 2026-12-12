@@ -237,7 +237,9 @@ class NostrIdentityService implements IdentityService {
   ///
   /// Refuses when storage holds a key or cannot say: the read before this
   /// returned nothing, but that is not proof (see [_ensureInitialized]), and
-  /// an iOS write over an existing item that fails to update it deletes it.
+  /// an iOS write over an existing item that fails to update it deletes it —
+  /// always, for a key stored before 11.x, whose item the plugin's update
+  /// query never matches.
   Future<void> _storeNewKey(NostrIdentityManager manager) async {
     try {
       final bool occupied;

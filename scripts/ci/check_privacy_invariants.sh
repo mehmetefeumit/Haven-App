@@ -1253,11 +1253,14 @@ judgement; it has to be written down to be reviewable."
 
 # Every ARB key whose ENGLISH value carries claim language. Key names are a
 # convention and conventions drift; the sentence the user reads does not.
+# The copy spells a contraction with ’ about as often as with ', so ’ is read
+# as ' before matching: otherwise `can't see` misses "can’t see".
 claim_language_keys() { # claim_language_keys <arb>
   local joined
   printf -v joined '%s\037' "${CLAIM_LANGUAGE[@]}"
   jq -r 'to_entries[] | select(.key | startswith("@") | not)
-         | [.key, (if (.value | type) == "string" then .value else (.value | tostring) end)]
+         | [.key, (if (.value | type) == "string" then .value else (.value | tostring) end
+                   | gsub("\u2019"; "\u0027"))]
          | @tsv' "$1" \
     | awk -F'\t' -v phrases="${joined}" '
         BEGIN { np = split(phrases, P, "\037") }
@@ -1995,7 +1998,7 @@ run_all_checks() { # run_all_checks <repo-root> <manifest>
 # ---------------------------------------------------------------------------
 FIXTURES=0
 SELFTEST_FAILS=0
-EXPECTED_FIXTURES=106
+EXPECTED_FIXTURES=107
 
 _expect() { # _expect <label> <want-rc> <want-tag-or-'-'> <command...>
   local label="$1" want="$2" tag="$3" got=0 err
@@ -2630,6 +2633,8 @@ self_test() {
   # trust the app at all — landed unclassified and green.
   _fixture "*** a claim under a non-privacy* key must be classified ***" 1 '[rule 12]' "" \
     "jq '.onboardingWeNeverSeeYourLocation = \"We never see your location. Ever.\"' haven/lib/l10n/app_en.arb > a && mv a haven/lib/l10n/app_en.arb"
+  _fixture "*** a claim spelled with a typographic apostrophe must be classified ***" 1 '[rule 12]' "" \
+    "jq '.onboardingRelaysCantSee = \"Relays can’t see your location.\"' haven/lib/l10n/app_en.arb > a && mv a haven/lib/l10n/app_en.arb"
   _fixture "...while a plain UI string under a new key needs no classification" 0 - "" \
     "jq '.settingsSaveLabel = \"Save changes\"' haven/lib/l10n/app_en.arb > a && mv a haven/lib/l10n/app_en.arb"
   _expect "a gutted claim-language phrase list fails" 1 '[rule 12]' \

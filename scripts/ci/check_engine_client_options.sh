@@ -895,8 +895,9 @@ check_ffi_sync_reads_cannot_panic() { # <api.rs>
 #         and every `Self { client … }` there is `client: verified_client(…)`,
 #         so `self.client` has one origin.
 #
-#     A test that needs a client of its own — a publisher, or a witness of what
-#     a relay broadcasts — declares it with a trailing `// test witness`. The
+#     A test that needs a client of its own — a publisher, a witness of what a
+#     relay broadcasts, or a pool whose scripted transport opens no socket —
+#     declares it with a trailing `// test witness`. The
 #     allowlist is a LOCATION and a count, not a count alone: each file that
 #     may carry the marker is named below with how many lines carry it, pinned
 #     by EQUALITY like the other allowlists here, and in haven-core and the FFI
@@ -948,7 +949,7 @@ readonly TEST_WITNESS_MARKER='// test witness'
 # <tree>:<path under that tree's src>:<marked lines>. `core` and `ffi` entries
 # must also sit inside a top-level `#[cfg(test)] mod`.
 readonly -a TEST_WITNESS_FILES=(
-  'core:relay/live_sync/session.rs:2'
+  'core:relay/live_sync/session.rs:3'
   'ffi:api.rs:1'
   'soak:rig/doubles.rs:1'
   'soak:scenarios/s09_cursor_poisoning.rs:1'
@@ -1683,6 +1684,11 @@ mod tests {
         let publisher = Client::builder().build(); // test witness
         let _ = publisher.add_relay(url.as_str()).await;
     }
+
+    fn dialling_through(dial: &ScriptedDial) -> Client {
+        let builder = Client::builder(); // test witness
+        builder.websocket_transport(dial.clone()).build()
+    }
 }
 RS
 
@@ -2250,7 +2256,7 @@ RS
   _fixture 'a marker moved onto a product client in the same file fails' 1 'outside a top-level #[cfg(test)] mod' \
     _spend_a_marker_in "${session}"
 
-  _fixture 'a marker moved onto a product client in another file fails' 1 'session.rs carries 1 '"'"'// test witness'"'"' marker(s), expected exactly 2' \
+  _fixture 'a marker moved onto a product client in another file fails' 1 'session.rs carries 2 '"'"'// test witness'"'"' marker(s), expected exactly 3' \
     _spend_a_marker_in "${manager}"
 
   _fixture 'a witness file that is gone fails' 1 'rig/doubles.rs carries no '"'"'// test witness'"'"' marker' \

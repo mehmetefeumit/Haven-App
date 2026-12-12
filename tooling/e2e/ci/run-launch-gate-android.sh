@@ -194,11 +194,13 @@ readonly SETTLE_SECS="${LAUNCH_GATE_SETTLE_SECS:-30}"
 # From MainActivity resumed after a crop to the photo on screen: the product's
 # worst case, not its usual one. A crop that outlasts the 20 s excursion grace
 # hands the session over; the save then waits up to kHandoffEndWait (10 s) for
-# the resume to end the hand-off and the open up to handoverTimeout (15 + 5 s,
-# haven/lib/src/services/mls_session_handover.dart), + 10 s of margin. A
-# shorter bound would race a correct build's slow path; the no-stall promise
-# inside the grace is the Flutter fake_async tests'. The self-test pins the sum.
-readonly APPLY_SECS="${LAUNCH_GATE_APPLY_SECS:-40}"
+# the resume to end the hand-off, and the open up to sessionYieldTimeout (5 s)
+# for the service to give the session back, then up to handoverTimeout
+# (15 + 5 s) for it to stop (haven/lib/src/services/mls_session_handover.dart),
+# + 10 s of margin. A shorter bound would race a correct build's slow path;
+# the no-stall promise inside the grace is the Flutter fake_async tests'. The
+# self-test pins the sum.
+readonly APPLY_SECS="${LAUNCH_GATE_APPLY_SECS:-45}"
 # Settings > Location > the toggle > Agree > back to Settings, a window each.
 readonly SETTINGS_SECS=$(( 5 * SCREEN_SECS ))
 # Intro -> create screen settled, before the onboarding photo round.
@@ -2023,15 +2025,18 @@ print(json.dumps({k[0]: "Get Started", k[1]: "Create My Identity", k[2]: "Not no
   # The bound after a crop is the product's worst case, pinned to the Dart
   # constants it is derived from.
   ran=$(( ran + 1 ))
-  local handover drain after endwait
+  local handover drain after endwait yield
   handover="${SCRIPT_DIR}/../../../haven/lib/src/services/mls_session_handover.dart"
   drain="$(sed -nE 's/^const int _teardownDrainBudgetSecs = ([0-9]+);/\1/p' "${handover}")"
   after="$(sed -nE 's/^const int _teardownAfterDrainSecs = ([0-9]+);/\1/p' "${handover}")"
   endwait="$(sed -nE 's/^const Duration kHandoffEndWait = Duration\(seconds: ([0-9]+)\);/\1/p' "${handover}")"
-  if [[ -n "${drain}" && -n "${after}" && -n "${endwait}" ]] && (( ${LAUNCH_GATE_APPLY_SECS:-40} == drain + after + endwait + 10 )); then
-    echo "  PASS APPLY_SECS is handoverTimeout + kHandoffEndWait + 10 s, read from mls_session_handover.dart"
+  # The yield wait is the after-drain seconds again, and must stay written so.
+  yield=""
+  if grep -qxF 'const Duration sessionYieldTimeout = Duration(seconds: _teardownAfterDrainSecs);' "${handover}"; then yield="${after}"; fi
+  if [[ -n "${drain}" && -n "${after}" && -n "${endwait}" && -n "${yield}" ]] && (( ${LAUNCH_GATE_APPLY_SECS:-45} == yield + drain + after + endwait + 10 )); then
+    echo "  PASS APPLY_SECS is sessionYieldTimeout + handoverTimeout + kHandoffEndWait + 10 s, read from mls_session_handover.dart"
   else
-    echo "  FAIL APPLY_SECS (${LAUNCH_GATE_APPLY_SECS:-40}) is not handoverTimeout (${drain:-?} + ${after:-?}) + kHandoffEndWait (${endwait:-?}) + 10" >&2; fails=1
+    echo "  FAIL APPLY_SECS (${LAUNCH_GATE_APPLY_SECS:-45}) is not sessionYieldTimeout (${yield:-?}) + handoverTimeout (${drain:-?} + ${after:-?}) + kHandoffEndWait (${endwait:-?}) + 10" >&2; fails=1
   fi
   _scenario "a photo save refused after the crop is a product failure (root cause A)" 1 setup-held map STUB_PHOTO_REFUSED=1
   _has "…named as the hand-off class" "the photo save was refused after the crop (avatarPickerUpdateError)"

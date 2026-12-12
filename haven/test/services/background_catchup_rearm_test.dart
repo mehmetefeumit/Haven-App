@@ -29,7 +29,8 @@ const _planted =
 /// Records what reaches the WorkManager plugin.
 class _RecordingWorkmanager extends WorkmanagerPlatform {
   final List<String> calls = [];
-  final List<(String, ExistingPeriodicWorkPolicy?)> periodic = [];
+  final List<(String, ExistingPeriodicWorkPolicy?, ForegroundServiceConfig?)>
+  periodic = [];
 
   @override
   Future<void> initialize(
@@ -50,9 +51,10 @@ class _RecordingWorkmanager extends WorkmanagerPlatform {
     BackoffPolicy? backoffPolicy,
     Duration? backoffPolicyDelay,
     String? tag,
+    ForegroundServiceConfig? foregroundServiceConfig,
   }) async {
     calls.add('registerPeriodicTask');
-    periodic.add((uniqueName, existingWorkPolicy));
+    periodic.add((uniqueName, existingWorkPolicy, foregroundServiceConfig));
   }
 }
 
@@ -178,6 +180,9 @@ void main() {
     late _RecordingWorkmanager plugin;
 
     setUp(() {
+      // The facade picks the host's platform once, at its first
+      // construction; built first, it can no longer replace the recorder.
+      Workmanager();
       original = WorkmanagerPlatform.instance;
       plugin = _RecordingWorkmanager();
       WorkmanagerPlatform.instance = plugin;
@@ -190,7 +195,8 @@ void main() {
 
       expect(plugin.calls, ['registerPeriodicTask']);
       expect(plugin.periodic, [
-        (kBackgroundCatchupTaskName, ExistingPeriodicWorkPolicy.keep),
+        // No foreground-service config: Haven runs no long-running worker.
+        (kBackgroundCatchupTaskName, ExistingPeriodicWorkPolicy.keep, null),
       ]);
     });
 

@@ -65,7 +65,7 @@ import 'package:haven/src/rust/api.dart' show setDiscoveryRelaysForTest;
 import 'package:haven/src/services/background_location_manager.dart'
     show BackgroundLocationManager;
 import 'package:haven/src/services/mls_session_handover.dart'
-    show handoverTimeout, kHandoffEndWait;
+    show handoverTimeout, kHandoffEndWait, sessionYieldTimeout;
 import 'package:haven/src/services/nostr_circle_service.dart'
     show NostrCircleService;
 import 'package:haven/src/test_keys.dart' show WidgetKeys;
@@ -153,10 +153,14 @@ Finder _avatarButton(String name) =>
 /// From the resume to the photo on screen: the product's worst case, not its
 /// usual one. A crop that outlasts the excursion grace hands the session
 /// over; the save then waits up to [kHandoffEndWait] for the resume to end the
-/// hand-off and the open up to [handoverTimeout]. The no-stall promise inside
-/// the grace is the Flutter fake_async tests' to keep.
+/// hand-off and the open up to [sessionYieldTimeout] for the service to give
+/// the session back, then up to [handoverTimeout] for its stop. The no-stall
+/// promise inside the grace is the Flutter fake_async tests' to keep.
 final Duration _applyBound =
-    kHandoffEndWait + handoverTimeout + const Duration(seconds: 10);
+    kHandoffEndWait +
+    sessionYieldTimeout +
+    handoverTimeout +
+    const Duration(seconds: 10);
 
 // =============================================================================
 // Hermetic hosts

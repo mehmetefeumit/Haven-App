@@ -86,6 +86,22 @@ readonly NOTICE_KEY="|${PKG}|4832|"
 readonly NOTICE_CHANNEL="channel=haven_resume_v1"
 readonly FGS_CLASS="com.pravera.flutter_foreground_task.service.ForegroundService"
 readonly BG_PERM="android.permission.ACCESS_BACKGROUND_LOCATION"
+# What says where a leg stopped: the service's own lines, the location plugin's,
+# and what the platform answered them. A raw tail is other processes' lines.
+# The runners' echo_log_tail prints these first.
+readonly LEG_CONTEXT_RE=' flutter : |FlutterGeolocator|opStatusCode|oblivioustech.*(died|Killing|[Ff]oreground)|gms\.persistent.*(died|Killing)|Start proc [0-9]+:com\.google\.android\.gms\.persistent'
+readonly LEG_CONTEXT_MAX=200
+# What the platform holds about location when a publishing leg ends, read by
+# save_location_state: the app's location app-ops, and the location service's
+# lines for its providers (who serves each, what is asked of it, each
+# registration, its event log). Never a verdict. Kept OUTSIDE LOG_DIR, so it is
+# not uploaded and reaches the job log only through echo_log_tail, on a failure.
+readonly STATE_DIR="${RESUME_STATE_DIR:-/tmp/resume-location-state}"
+readonly STATE_READ_SECS=10
+readonly STATE_KEEP_RE="provider|Provider|listeners:|service[:=]|enabled=|allowed=|identity=|connected|[Tt]hrottl|LOCATION|${PKG}|com\.google\.android\.gms"
+# A line that carries a position is dropped at the read.
+readonly STATE_DROP_RE='Location\[|[0-9]\.[0-9]{4,}'
+readonly STATE_MAX=400
 readonly JOB_NAMESPACE="androidx.work.systemjobscheduler"
 readonly SYSTEMJOB_COMPONENT="${PKG}/androidx.work.impl.background.systemjob.SystemJobService"
 readonly RESUME_PREFS="shared_prefs/haven_resume_state.xml"
@@ -107,6 +123,9 @@ NET_OFF=0
 SYN_RULE=0
 REOPENED_AT=""
 RL_FAIL_LOG=""
+# A publishing leg that did not publish: the runner's EXIT trap shows the
+# location state it ended in, beside the publishing legs before it.
+RL_FAIL_STATE=""
 
 fail() {
   echo "RESUME-LANE-FAIL: $*" >&2
@@ -125,6 +144,11 @@ fail_with_log() {
 # published_in <log> — whether <log> holds a cycle that published at least once.
 published_in() {
   grep -aqE -- "${MARK_PUBLISHED_RE}" "$1" 2>/dev/null
+}
+
+# location_state_lines — stdin save_location_state's reads, stdout what is kept.
+location_state_lines() {
+  tr -d '\r' | grep -aE -- "${STATE_KEEP_RE}" | grep -avE -- "${STATE_DROP_RE}" || true
 }
 
 # haven_job_ids_in <constrained> — reads `dumpsys jobscheduler` on stdin and
@@ -470,14 +494,28 @@ app_pid() {
   timeout "${ADB_READ_SECS}" adb -s "${DEVICE}" shell pidof "${PKG}" 2>/dev/null | tr -d '\r' || true
 }
 
-# A resumed service: a SYSTEM start, then a publish, then no notice.
+# save_location_state <leg> — one bounded read; one that fails leaves a short
+# or empty file. The app-ops first: the location service's event log is the tail.
+save_location_state() {
+  local out="${STATE_DIR}/location-state.${1,,}.log"
+  mkdir -p "${STATE_DIR}"
+  { timeout "${STATE_READ_SECS}" adb -s "${DEVICE}" shell "cmd appops get ${PKG}; dumpsys location" 2>/dev/null || true
+  } | location_state_lines > "${out}" || true
+}
+
+# A resumed service: a SYSTEM start, then a publish, then no notice. The
+# platform's location state is saved as the publish wait ends, either way.
 expect_resumed() {
-  local leg="$1" log="$2"
+  local leg="$1" log="$2" published=1
   start_geo
   wait_for_marker "${log}" "${MARK_SYSTEM_START}" \
     || fail_with_log "${log}" "${leg}: no system start of the service within ${RESUME_TIMEOUT}s."
-  wait_for_publish "${log}" \
-    || fail_with_log "${log}" "${leg}: the resumed service did not publish within ${RESUME_TIMEOUT}s."
+  wait_for_publish "${log}" || published=0
+  save_location_state "${leg}"
+  if (( ! published )); then
+    RL_FAIL_STATE="${leg}"
+    fail_with_log "${log}" "${leg}: the resumed service did not publish within ${RESUME_TIMEOUT}s."
+  fi
   stop_geo
   service_foreground || fail "${leg}: the service published but is not a foreground service."
   if grep -aqF -- "${MARK_REFUSED}" "${log}"; then
@@ -938,6 +976,7 @@ case "${args}" in
   *'shell dumpsys notification'*) cat "${d}/notification" 2>/dev/null ;;
   *'shell dumpsys activity services'*) cat "${d}/services" 2>/dev/null ;;
   *'shell dumpsys activity activities'*) cat "${d}/activities" 2>/dev/null ;;
+  *'dumpsys location'*) cat "${d}/location" 2>/dev/null ;;
   *) ;;
 esac
 exit 0
@@ -965,6 +1004,13 @@ resume_lane_lib_self_test() {
 1|[BackgroundTask] Published to 2-4/5+ due circle(s)
 1|[BackgroundTask] Published to 5+/5+ due circle(s)
 FIXTURES
+
+  got="$(printf '%s\r\n' '  fused provider:' '    last location=Location[fused 1.5,2.5 hAcc=5.0]' \
+    '    enabled=true' '    provider accuracy (m): 5.000001' '  Antenna Infos: []' | location_state_lines)"
+  if [[ "${got}" != $'  fused provider:\n    enabled=true' ]]; then
+    echo "SELF-TEST FAIL (location state): a provider's lines must be kept without their line ends, and a line that carries a position or is about nothing kept must be dropped" >&2
+    fail=1
+  fi
 
   # Haven's jobs told apart: the watchdog unconstrained, the catch-up with
   # either constraint, in either id form; another app's and a non-job line
@@ -1158,6 +1204,29 @@ FIXTURES
   printf 'I flutter : %s\n' "${MARK_CI_LOOPBACK}" >> "${tmp}/wake.log"
   log_has "${tmp}/wake.log" "${MARK_CATCHUP_FGS_SKIP}" "${MARK_CI_LOOPBACK}" \
     || { echo "SELF-TEST FAIL (K control): both markers present read as missing" >&2; fail=1; }
+
+  # expect_resumed saves the platform's location state as its publish wait
+  # ends, either way, and names a leg that did not publish for the EXIT trap.
+  _rl_resumed() { # <log> — expect_resumed on the stub; prints rc, the leg named and the saved state
+    local rc=0 out
+    out="$(RESUME_PUBLISH_TIMEOUT=3 RESUME_STATE_DIR="${tmp}/state" PATH="${stub}:${PATH}" \
+      bash -c 'set -euo pipefail; source "$1"
+        trap '\''echo "failed=${RL_FAIL_STATE}"'\'' EXIT
+        expect_resumed T "$2"' _ "${BASH_SOURCE[0]}" "$1" 2>/dev/null)" || rc=$?
+    printf 'rc=%s %s state=%s' "${rc}" "${out##*$'\n'}" "$(cat "${tmp}/state/location-state.t.log" 2>/dev/null)"
+  }
+  printf '%s\n' '  gps provider:' '    last location=Location[gps 1.5,2.5]' '    enabled=true' > "${stub}/location"
+  printf 'I flutter : %s\n' "${MARK_SYSTEM_START}" > "${tmp}/resumed.log"
+  got="$(_rl_resumed "${tmp}/resumed.log")"
+  [[ "${got}" == $'rc=1 failed=T state=  gps provider:\n    enabled=true' ]] \
+    || { echo "SELF-TEST FAIL (expect_resumed): a leg that never published must fail, be named, and leave the location state it ended in without a position (${got})" >&2; fail=1; }
+  rm -rf "${tmp}/state"
+  printf 'I flutter : %s\n' '[BackgroundTask] Published to 1/1 due circle(s)' >> "${tmp}/resumed.log"
+  printf '  * ServiceRecord{9f u0 %s/%s}\n    isForeground=true foregroundId=1\n' "${PKG}" "${FGS_CLASS}" > "${stub}/services"
+  got="$(_rl_resumed "${tmp}/resumed.log")"
+  [[ "${got}" == $'rc=0 failed= state=  gps provider:\n    enabled=true' ]] \
+    || { echo "SELF-TEST FAIL (expect_resumed): a leg that published must pass, be named for nothing, and still leave its location state (${got})" >&2; fail=1; }
+  : > "${stub}/services"
 
   # This library's own wiring, comments and the self-test stripped.
   lib_code="$(grep -v '^[[:space:]]*#' "${BASH_SOURCE[0]}" | sed '/^_rl_stub_adb() {/,/^}/d; /^resume_lane_lib_self_test() {/,/^}/d')"

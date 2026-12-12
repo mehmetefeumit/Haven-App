@@ -38,6 +38,9 @@ class _SpyRouter extends LiveEventRouter {
 
   final List<FfiSyncStatusReason?> seen = [];
 
+  /// Every event handed over, with the identity fence it came with.
+  final List<(FfiRelayEvent, bool Function()?)> handed = [];
+
   /// When set, [handleEvent] awaits it before returning (to hold a handler
   /// in-flight while the test drives stop()/start()).
   Completer<void>? gate;
@@ -48,6 +51,7 @@ class _SpyRouter extends LiveEventRouter {
     bool Function()? identityEnded,
   }) async {
     seen.add(event.statusReason);
+    handed.add((event, identityEnded));
     final g = gate;
     if (g != null) await g.future;
   }
@@ -102,6 +106,57 @@ FfiRelayEvent _location(String sender) => FfiRelayEvent(
 
 FfiRelayEvent _status(FfiSyncStatusReason reason) =>
     FfiRelayEvent(kind: FfiRelayEventKind.status, statusReason: reason);
+
+FfiRelayEvent _giftWrap(String json) =>
+    FfiRelayEvent(kind: FfiRelayEventKind.welcome, giftWrapJson: json);
+
+FfiRelayEvent _groupUpdate() => FfiRelayEvent(
+  kind: FfiRelayEventKind.groupUpdate,
+  nostrGroupId: Uint8List.fromList(const [1, 2, 3]),
+);
+
+/// A real [LiveEventRouter] over [circleService] that logs, as they happen,
+/// each location ingested, roster reconciled and status reported for the one
+/// circle it knows. Its location parse waits for [parsing] when one is given.
+LiveEventRouter _loggingRouter(
+  List<String> log, {
+  required MockCircleService circleService,
+  Completer<void>? parsing,
+}) => LiveEventRouter(
+  circleService: () => circleService,
+  circlesSnapshot: () async => [
+    Circle(
+      mlsGroupId: const [9, 9, 9],
+      nostrGroupId: const [1, 2, 3],
+      displayName: 'Test',
+      circleType: CircleType.locationSharing,
+      relays: const ['wss://relay.test'],
+      membershipStatus: MembershipStatus.accepted,
+      members: const [],
+      createdAt: DateTime(2026),
+      updatedAt: DateTime(2026),
+    ),
+  ],
+  secretBytes: () async => List<int>.filled(32, 7),
+  parseLocation: (_, sender) async {
+    await parsing?.future;
+    return DecryptedLocation(
+      senderPubkey: sender,
+      latitude: 1,
+      longitude: 2,
+      geohash: 'g',
+      timestamp: DateTime(2026),
+      expiresAt: DateTime(2026, 1, 2),
+    );
+  },
+  ingestLocation: (_, decrypted) async =>
+      log.add('location ${decrypted.senderPubkey}'),
+  reconcileRoster: (_) async => log.add('roster'),
+  onLocationsChanged: () {},
+  onGroupUpdated: (_) {},
+  onInvitationReceived: () {},
+  onStatus: (reason) => log.add('status ${reason.name}'),
+);
 
 void main() {
   group('NostrSubscriptionService', () {
@@ -400,6 +455,196 @@ void main() {
         await service.stop();
       },
     );
+  });
+
+  group('gift wraps are queued apart from every other event', () {
+    // The inbox REQ replays days of gift wraps at each engine start, and each
+    // is unwrapped through the bridge. A position must not wait for them.
+    late MockCircleService circleService;
+    late List<String> log;
+
+    setUp(() {
+      circleService = MockCircleService();
+      log = [];
+    });
+
+    test('a gift wrap still in its handler does not delay a location',
+        () async {
+      final unwrapping = Completer<Invitation?>();
+      circleService.processGiftWrappedInvitationHandler =
+          (_) => unwrapping.future;
+      final engine = _FakeEngine();
+      final service = NostrSubscriptionService(
+        router: _loggingRouter(log, circleService: circleService),
+        engineFactory: () async => engine,
+      );
+      await service.start(groups: const [], inboxRelays: const []);
+      engine.controller
+        ..add(_giftWrap('a'))
+        ..add(_location('peer'));
+      await pumpEventQueue();
+
+      expect(
+        circleService.methodCalls,
+        ['processGiftWrappedInvitation'],
+        reason: 'the gift wrap is not in its handler',
+      );
+      expect(
+        log,
+        ['location peer'],
+        reason: 'a position waited behind a replayed gift wrap',
+      );
+
+      unwrapping.complete(null);
+      await service.stop();
+    });
+
+    test("a circle's events keep the order they arrived in, whatever a gift "
+        'wrap is doing', () async {
+      // A roster reconcile that overtook the location ahead of it would evict
+      // a member and then draw them again.
+      final unwrapping = Completer<Invitation?>();
+      circleService.processGiftWrappedInvitationHandler =
+          (_) => unwrapping.future;
+      final parsing = Completer<void>();
+      final engine = _FakeEngine();
+      final service = NostrSubscriptionService(
+        router: _loggingRouter(
+          log,
+          circleService: circleService,
+          parsing: parsing,
+        ),
+        engineFactory: () async => engine,
+      );
+      await service.start(groups: const [], inboxRelays: const []);
+      engine.controller
+        ..add(_location('first'))
+        ..add(_giftWrap('a'))
+        ..add(_groupUpdate())
+        ..add(_giftWrap('b'))
+        ..add(_location('second'))
+        ..add(_status(FfiSyncStatusReason.connected));
+      await pumpEventQueue();
+      expect(
+        log,
+        isEmpty,
+        reason: 'an event overtook the location still in its handler',
+      );
+
+      parsing.complete();
+      await pumpEventQueue();
+      expect(log, [
+        'location first',
+        'roster',
+        'location second',
+        'status connected',
+      ]);
+
+      unwrapping.complete(null);
+      await service.stop();
+    });
+
+    test('gift wraps are unwrapped one at a time, in the order they arrived',
+        () async {
+      // Two copies of one wrap, unwrapped at once, would each find it new.
+      final started = <String>[];
+      final unwrapping = {
+        for (final json in ['a', 'b']) json: Completer<Invitation?>(),
+      };
+      circleService.processGiftWrappedInvitationHandler = (json) {
+        started.add(json);
+        return unwrapping[json]!.future;
+      };
+      final engine = _FakeEngine();
+      final service = NostrSubscriptionService(
+        router: _loggingRouter(log, circleService: circleService),
+        engineFactory: () async => engine,
+      );
+      await service.start(groups: const [], inboxRelays: const []);
+      engine.controller
+        ..add(_giftWrap('a'))
+        ..add(_giftWrap('b'));
+      await pumpEventQueue();
+      expect(started, ['a']);
+
+      unwrapping['a']!.complete(null);
+      await pumpEventQueue();
+      expect(started, ['a', 'b']);
+
+      unwrapping['b']!.complete(null);
+      await service.stop();
+    });
+
+    test('every event carries the identity it ARRIVED under, one queued '
+        'behind a gift wrap included', () async {
+      // Each is taken into its queue as it arrives, whatever is still in a
+      // handler: that is when the identity fence is read.
+      final router = _SpyRouter()..gate = Completer<void>();
+      final engine = _FakeEngine();
+      final service = NostrSubscriptionService(
+        router: router,
+        engineFactory: () async => engine,
+      );
+      await service.start(groups: const [], inboxRelays: const []);
+      engine.controller
+        ..add(_giftWrap('a'))
+        ..add(_giftWrap('b'))
+        ..add(_status(FfiSyncStatusReason.connecting))
+        ..add(_status(FfiSyncStatusReason.connected));
+      await pumpEventQueue();
+
+      router.forgetIdentity();
+      engine.controller
+        ..add(_giftWrap('c'))
+        ..add(_status(FfiSyncStatusReason.paused));
+      router.gate!.complete();
+      await pumpEventQueue();
+
+      expect(
+        {
+          for (final (event, identityEnded) in router.handed)
+            event.giftWrapJson ?? event.statusReason!.name: identityEnded!(),
+        },
+        {
+          'a': true,
+          'b': true,
+          'connecting': true,
+          'connected': true,
+          'c': false,
+          'paused': false,
+        },
+      );
+      await service.stop();
+    });
+
+    test('a gift wrap stuck in its handler does not hold up the next '
+        "session's", () async {
+      final started = <String>[];
+      final stuck = Completer<Invitation?>();
+      circleService.processGiftWrappedInvitationHandler = (json) {
+        started.add(json);
+        return json == 'a' ? stuck.future : Future.value();
+      };
+      final first = _FakeEngine();
+      final second = _FakeEngine();
+      var built = 0;
+      final service = NostrSubscriptionService(
+        router: _loggingRouter(log, circleService: circleService),
+        engineFactory: () async => built++ == 0 ? first : second,
+      );
+      await service.start(groups: const [], inboxRelays: const []);
+      first.controller.add(_giftWrap('a'));
+      await pumpEventQueue();
+
+      await service.stop();
+      await service.start(groups: const [], inboxRelays: const []);
+      second.controller.add(_giftWrap('b'));
+      await pumpEventQueue();
+      expect(started, ['a', 'b']);
+
+      stuck.complete(null);
+      await service.stop();
+    });
   });
 
   group('a failed start does not strand the Rule-14 guard', () {

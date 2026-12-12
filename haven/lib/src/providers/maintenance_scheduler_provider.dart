@@ -520,6 +520,8 @@ class MaintenanceSchedulerNotifier extends Notifier<void>
       final selected = ref.read(selectedCircleIdProvider);
       if (selected != null &&
           carried.left.any((c) => listEquals(c.mlsGroupId, selected))) {
+        // In memory only: the store forgot the selection with the circle's
+        // row, and "none" was never the user's choice.
         ref.read(selectedCircleIdProvider.notifier).state = null;
       }
       ref.invalidate(circlesProvider);

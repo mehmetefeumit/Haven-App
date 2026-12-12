@@ -1253,7 +1253,8 @@ typedef SharingRepair = Future<EpochRepairResult?> Function();
 /// every test that pins the button keeps working.
 ///
 /// What it does TODAY is the set of repair paths that already exist: re-read
-/// the circle roster (a failed open leaves `circlesProvider` cached at `[]`),
+/// the circle roster (a failed open leaves `circlesProvider` failed, on the
+/// last list it read, until it is read again),
 /// re-run the publish burst, and re-anchor the live-sync subscriptions — the
 /// same call `MapShell` makes on resume, which is the one repair the analysis
 /// found actually recovers a relay-dropped REQ.

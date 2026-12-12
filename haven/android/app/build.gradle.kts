@@ -105,10 +105,10 @@ dependencies {
     // The resume watchdog (ResumeWatchdog.kt), a CoroutineWorker on the main
     // dispatcher, and WorkManager's configuration with CatchupStopGate.kt's
     // worker factory (HavenApplication.kt). Both libraries at the versions
-    // the graph already resolves: workmanager_android 0.9.0+2 builds on
-    // work-runtime 2.10.2, and flutter_foreground_task 9.2.2 on
+    // the graph already resolves: workmanager_android 0.10.9 builds on
+    // work-runtime 2.11.2, and flutter_foreground_task 9.2.2 on
     // kotlinx-coroutines-android 1.9.0.
-    implementation("androidx.work:work-runtime:2.10.2")
+    implementation("androidx.work:work-runtime:2.11.2")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     // JVM unit tests of the boot/update resume rule and the user's-Stop
     // verdict (BootResumeTest.kt, UserStopTest.kt), run by build-check.yml.

@@ -18,7 +18,7 @@
 # # The cron
 #
 # `47 9 * * 0`: Sunday, the one day soak-nightly.yml does not run, off the
-# hour, and after e2e-nightly.yml's 03:00 start; nothing else is scheduled on a
+# hour, and after e2e-nightly.yml's 03:17 start; nothing else is scheduled on a
 # Sunday. check_soak_lane_reachable.sh L8 reds a (minute, hour) shared with any
 # other `- cron:` in the tree.
 #

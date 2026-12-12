@@ -19,6 +19,13 @@
 /// manager rather than leaving it to a GC in a dying isolate), so stopping the
 /// service is a real fix rather than a hope.
 ///
+/// # Asked before it is stopped
+///
+/// On Android the service is first asked to give the session back
+/// ([SessionYield]): it finishes what is in flight, disposes its manager and
+/// lives on, so the common open costs no stop and no restart. The stop is the
+/// fallback for a service that has not let go within [sessionYieldTimeout].
+///
 /// # Why this direction is not the reclaim in reverse
 ///
 /// The background service's reclaim has to infer that the UI isolate is gone,
@@ -106,13 +113,23 @@ const int _teardownAfterDrainSecs = 5;
 /// number having to be big enough to cover the worst one.
 ///
 /// The common case does not pay for any of it — an idle service destroys in
-/// milliseconds and the poll below exits as soon as the guard clears.
+/// milliseconds and the wait ends the moment the guard clears.
 const Duration handoverTimeout = Duration(
   seconds: _teardownDrainBudgetSecs + _teardownAfterDrainSecs,
 );
 
-/// Gap between guard re-checks while waiting for the service to let go.
-const Duration handoverPollInterval = Duration(milliseconds: 250);
+/// How long the UI waits for a service it asked to give the session back
+/// ([SessionYield]) before it stops that service instead.
+///
+/// [_teardownAfterDrainSecs] and no more: what a service with nothing in
+/// flight spends between the request and the release — the signal's trip, one
+/// read of the ownership stamp and the `dispose()`. The drain is deliberately
+/// left out. A service asked mid-cycle cannot cut its waits short the way a
+/// stopping one does (the shutdown signal is one-way, and it lives on), so
+/// past this bound the stop ends the cycle sooner than waiting it out would,
+/// and [handoverTimeout] already covers that drain. The worst case of an
+/// open is therefore this plus [handoverTimeout].
+const Duration sessionYieldTimeout = Duration(seconds: _teardownAfterDrainSecs);
 
 /// How long a save the user just made waits for the resume to end the
 /// pause-time handoff: twice the resume's idle wait for the service
@@ -172,18 +189,40 @@ bool appIsResumed() {
   }
 }
 
+/// How the UI asks the Android foreground service to give the MLS session
+/// back without being stopped.
+///
+/// Both halves are needed, in this order: the service gives nothing back
+/// unless the foreground-ownership stamp it reads is fresh, and the stamp a
+/// mount writes is not awaited.
+@immutable
+class SessionYield {
+  /// Creates the request from its two platform calls.
+  const SessionYield({required this.stampForeground, required this.signal});
+
+  /// Writes the foreground-ownership stamp; completes once it is stored.
+  final Future<void> Function() stampForeground;
+
+  /// Sends the request itself. Presence-only, and dropped when no service is
+  /// running.
+  final void Function() signal;
+}
+
 /// Why a handover did or did not happen. Returned rather than a bare `bool` so
 /// callers and tests can tell "nothing to do" from "tried and failed".
 enum HandoverOutcome {
-  /// The guard was not held; the open failed for some other reason and
-  /// stopping the service would have achieved nothing.
+  /// The guard was not held and no service could have given it back; the
+  /// open failed for some other reason and stopping the service would have
+  /// achieved nothing.
   notHeld,
 
-  /// The service released the guard within the timeout.
+  /// The service released the guard within the timeout: it gave the session
+  /// back when asked, or it was stopped. Also a guard found free where the
+  /// service can be asked, which may have given it back a moment earlier.
   released,
 
-  /// The service was asked to stop but the guard was still held when the
-  /// timeout elapsed.
+  /// The service was stopped but the guard was still held when the timeout
+  /// elapsed.
   timedOut,
 
   /// Stopping the service failed outright.
@@ -196,7 +235,9 @@ enum HandoverOutcome {
   backgrounded,
 }
 
-/// Asks the foreground service to stop and waits for the MLS guard to clear.
+/// Takes the MLS guard back from the foreground service: asks it to give the
+/// session back where [yieldRequest] can, stops it otherwise, and waits for
+/// the guard to clear.
 ///
 /// Every dependency is injected so this is exercisable without the plugin, the
 /// Rust bridge, or a real service.
@@ -207,19 +248,29 @@ enum HandoverOutcome {
 /// so a remote party could otherwise make this stop the user's background
 /// service at will.
 ///
-/// [restartService] is invoked when [backgroundSharingEnabled] is true,
-/// regardless of whether the guard was released — the user's setting is not
-/// this function's to change.
+/// [waitForRelease] answers whether the registry held no session for
+/// [dataDir] within the bound it is given — at once when it holds none. It is
+/// the registry's own notification, not a poll, and one that throws has not
+/// said the guard is free.
+///
+/// [yieldRequest] is null where no other isolate can hold the session (iOS):
+/// nothing is stamped, signalled or waited for there before the stop.
+///
+/// [restartService] is invoked after a stop when [backgroundSharingEnabled] is
+/// true, regardless of whether the guard was released — the user's setting is
+/// not this function's to change. A service that gave the session back was
+/// never stopped, so it is not restarted.
 Future<HandoverOutcome> requestSessionHandover({
   required String dataDir,
   required Future<bool> Function(String dataDir) isSessionLive,
+  required Future<bool> Function(String dataDir, Duration bound) waitForRelease,
   required Future<void> Function() stopService,
   required Future<void> Function() restartService,
   required bool backgroundSharingEnabled,
+  SessionYield? yieldRequest,
   bool Function() isForegrounded = appIsForegrounded,
   Duration timeout = handoverTimeout,
-  Duration pollInterval = handoverPollInterval,
-  Future<void> Function(Duration) delay = _defaultDelay,
+  Duration yieldTimeout = sessionYieldTimeout,
 }) async {
   // Only recover for the FOREGROUND. This exists because a user opening the
   // app finds no circles, no map and no location — a total, visible failure
@@ -236,10 +287,27 @@ Future<HandoverOutcome> requestSessionHandover({
   // something else — a locked keyring, a full disk — that stopping the service
   // cannot fix, and stopping it would cost the user background sharing for
   // nothing.
-  if (!await isSessionLive(dataDir)) return HandoverOutcome.notHeld;
+  if (!await isSessionLive(dataDir)) {
+    // Unless the service can be asked: the resume asks it before any open, so
+    // a guard that is free now may be one it gave back since this open
+    // failed. That is worth the caller's one retry, and nothing else.
+    return yieldRequest == null
+        ? HandoverOutcome.notHeld
+        : HandoverOutcome.released;
+  }
   // Again after that await: an app that went away meanwhile is the same
   // background maintenance the first check refuses.
   if (!isForegrounded()) return HandoverOutcome.backgrounded;
+
+  if (yieldRequest != null) {
+    if (await _askedBack(yieldRequest, isForegrounded: isForegrounded) &&
+        await _released(waitForRelease, dataDir, yieldTimeout)) {
+      return HandoverOutcome.released;
+    }
+    // The stamp's write and the wait both take time, and the stop below is
+    // the foreground's alone.
+    if (!isForegrounded()) return HandoverOutcome.backgrounded;
+  }
 
   try {
     await stopService();
@@ -248,26 +316,12 @@ Future<HandoverOutcome> requestSessionHandover({
     return HandoverOutcome.stopFailed;
   }
 
-  var outcome = HandoverOutcome.timedOut;
-  var waited = Duration.zero;
-  while (waited < timeout) {
-    // Poll rather than trust the stop call's completion: the guard is released
-    // by the service's `onDestroy` disposing its manager, which runs after the
-    // stop request returns and after it drains an in-flight publish.
-    await delay(pollInterval);
-    waited += pollInterval;
-    try {
-      if (!await isSessionLive(dataDir)) {
-        outcome = HandoverOutcome.released;
-        break;
-      }
-    } on Object catch (e) {
-      // A query that cannot answer is not evidence the guard is free.
-      debugPrint('[Handover] guard re-check failed: ${e.runtimeType}');
-      outcome = HandoverOutcome.timedOut;
-      break;
-    }
-  }
+  // Wait rather than trust the stop call's completion: the guard is released
+  // by the service's `onDestroy` disposing its manager, which runs after the
+  // stop request returns and after it drains an in-flight publish.
+  final outcome = await _released(waitForRelease, dataDir, timeout)
+      ? HandoverOutcome.released
+      : HandoverOutcome.timedOut;
 
   if (backgroundSharingEnabled) {
     try {
@@ -283,4 +337,38 @@ Future<HandoverOutcome> requestSessionHandover({
   return outcome;
 }
 
-Future<void> _defaultDelay(Duration d) => Future<void>.delayed(d);
+/// Sends [request] behind its awaited stamp, and answers whether it was sent.
+///
+/// Not sent for an app that left during the stamp's write: the service acts on
+/// the stamp it reads, and a pause that followed this write has already
+/// cleared it. A stamp that could not be written sends nothing either — the
+/// service would refuse — and the caller goes on to the stop.
+Future<bool> _askedBack(
+  SessionYield request, {
+  required bool Function() isForegrounded,
+}) async {
+  try {
+    await request.stampForeground();
+    if (!isForegrounded()) return false;
+    request.signal();
+    return true;
+  } on Object catch (e) {
+    debugPrint('[Handover] yield request failed: ${e.runtimeType}');
+    return false;
+  }
+}
+
+/// Whether the guard cleared within [bound]. A wait that cannot answer is not
+/// evidence the guard is free.
+Future<bool> _released(
+  Future<bool> Function(String dataDir, Duration bound) waitForRelease,
+  String dataDir,
+  Duration bound,
+) async {
+  try {
+    return await waitForRelease(dataDir, bound);
+  } on Object catch (e) {
+    debugPrint('[Handover] release wait failed: ${e.runtimeType}');
+    return false;
+  }
+}

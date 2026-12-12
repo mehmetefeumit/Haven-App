@@ -459,9 +459,11 @@ readonly MARK_HANDOFF_OK='[b1] HANDOFF_CONFIRMED'
 # BEFORE it restores `resumed`, so everything after it is teardown. That
 # distinction is load-bearing rather than tidy: resuming runs the production
 # `_onResumed()`, which takes the MLS session back — and on Android taking it
-# back means STOPPING the foreground service (mls_session_handover.dart), which
-# emits `onDestroy`. flutter_test's post-test unmount then stops it again. An
-# EOF-bounded window sees those two legitimate stops as "the service died inside
+# back can mean STOPPING the foreground service (mls_session_handover.dart: the
+# fallback when the service has not given the session back within
+# `sessionYieldTimeout`), which emits `onDestroy`. flutter_test's post-test
+# unmount then stops it. An EOF-bounded window sees those legitimate stops as
+# "the service died inside
 # the window it was supposed to publish in" and fails a passing lane. MUST match
 # `kHoldCompleteMarker` in the drive target VERBATIM.
 readonly MARK_HOLD_DONE='[b1] HOLD_COMPLETE'

@@ -493,6 +493,39 @@ void main() {
     );
 
     testWidgets(
+      "the created circle is selected, and stored as the user's choice",
+      (tester) async {
+        final created = TestCircleFactory.createCircle(
+          mlsGroupId: [4, 2],
+          displayName: 'Weekend Trip',
+        );
+        final mockCircle = MockCircleService()
+          ..createCircleResult = CircleCreationResult(
+            circle: created,
+            welcomesSent: 1,
+            welcomesTotal: 1,
+          );
+        final container = ProviderContainer(
+          overrides: _overrides(mockCircle: mockCircle),
+        );
+        addTearDown(container.dispose);
+        await tester.pumpWidget(
+          _buildNavApp(
+            container: container,
+            observer: _PopCountingNavigatorObserver(),
+            memberKeyPackages: [_invitee('a')],
+          ),
+        );
+
+        await _createCircle(tester, name: 'Weekend Trip');
+        container.read(joinWatcherProvider.notifier).cancel();
+
+        expect(container.read(selectedCircleIdProvider), created.mlsGroupId);
+        expect(mockCircle.selectionWrites, [created.mlsGroupId]);
+      },
+    );
+
+    testWidgets(
       'partial sending: snackbar tells the truth (N of M sent), never '
       'claims every invitation was sent',
       (tester) async {

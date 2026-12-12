@@ -28,7 +28,7 @@ use haven_core::storage_reset::{
 use nostr::{Keys, Metadata};
 use tempfile::TempDir;
 
-use helpers::{assert_no_needles, capture_haven_log, haven_core_lines};
+use helpers::{assert_no_needles, capture_haven_log, capture_haven_log_here, haven_core_lines};
 
 static KEYRING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -92,6 +92,16 @@ fn plant_old_keys() {
             .set_secret(&[0x42; 32])
             .expect("plant an old keyring key");
     }
+}
+
+/// The retired keyring entries still present. A pass that runs the deletions
+/// destroys every one, so entries planted behind an earlier pass's back are
+/// the witness of whether a later pass ran them.
+fn old_keys_left() -> Vec<String> {
+    old_key_entries()
+        .into_iter()
+        .filter(|key_id| key_present(key_id))
+        .collect()
 }
 
 fn old_files_left(dir: &Path) -> Vec<String> {
@@ -474,6 +484,212 @@ async fn a_marker_a_failed_removal_left_behind_owes_nothing_once_clearing_is_rec
         "the leftover marker goes with the identity, or the next one is owed a \
          clear of preferences it has only just made"
     );
+}
+
+/// Three store openers run the reset in every launch, and each deletion is a
+/// keyring round trip: one pass that left nothing behind is enough for the
+/// process, because nothing in this build writes a retired name.
+#[tokio::test]
+async fn the_deletions_run_once_per_process_for_a_data_directory() {
+    let _keyring = KEYRING.lock().await;
+    install_fake_keyring();
+    let dir = TempDir::new().expect("temp dir");
+    plant_pre_v2_state(dir.path());
+    assert!(reset_pre_v2_storage(dir.path()));
+    assert!(
+        old_files_left(dir.path()).is_empty() && old_keys_left().is_empty(),
+        "the first pass deletes everything"
+    );
+
+    plant_old_keys();
+    let lines = capture_haven_log_here(async {
+        assert!(
+            reset_pre_v2_storage(dir.path()),
+            "a pass that deletes nothing still answers"
+        );
+        CircleManager::new(dir.path(), &Keys::generate(), Some(CIRCLES_KEY_HEX))
+            .expect("another store opener");
+        assert!(reset_pre_v2_storage(dir.path()));
+    })
+    .await;
+    assert_eq!(
+        old_keys_left(),
+        old_key_entries(),
+        "no later opener of this process repeats the deletions"
+    );
+    assert!(
+        !haven_core_lines(&lines)
+            .iter()
+            .any(|l| l.message.contains("storage reset ran")),
+        "a pass that ran no deletion says nothing"
+    );
+
+    let other = TempDir::new().expect("temp dir");
+    assert!(!reset_pre_v2_storage(other.path()));
+    assert!(
+        old_keys_left().is_empty(),
+        "another data directory is owed a pass of its own"
+    );
+}
+
+/// An old store that turns up after the pass is deleted like the first, with
+/// its notice: the pass that skips looks for the files first.
+#[tokio::test]
+async fn an_old_store_found_after_the_first_pass_is_still_deleted() {
+    let _keyring = KEYRING.lock().await;
+    install_fake_keyring();
+    let dir = TempDir::new().expect("temp dir");
+    assert!(!reset_pre_v2_storage(dir.path()));
+
+    for user_store in [true, false] {
+        if user_store {
+            plant_pre_v2_state(dir.path());
+        } else {
+            plant_old_keys();
+            std::fs::write(dir.path().join("tiles.db-wal"), b"cache pages").expect("plant");
+        }
+        assert_eq!(
+            reset_pre_v2_storage(dir.path()),
+            user_store,
+            "only the user's data owes the notice"
+        );
+        assert!(
+            old_files_left(dir.path()).is_empty() && old_keys_left().is_empty(),
+            "user store {user_store}: the store and every retired key are gone"
+        );
+        acknowledge_storage_reset(dir.path()).expect("acknowledge");
+    }
+}
+
+#[tokio::test]
+async fn a_pass_with_a_failed_removal_is_repeated_by_the_next_opener() {
+    let _keyring = KEYRING.lock().await;
+    let dir = TempDir::new().expect("temp dir");
+    // No keyring store: no retired key can be proven gone.
+    keyring_core::unset_default_store();
+    let lines = capture_haven_log(async {
+        assert!(!reset_pre_v2_storage(dir.path()));
+    })
+    .await;
+    assert!(
+        haven_core_lines(&lines)
+            .iter()
+            .any(|l| l.message.contains("storage reset ran; complete=false")),
+        "anti-vacuity: the pass failed"
+    );
+
+    install_fake_keyring();
+    plant_old_keys();
+    assert!(!reset_pre_v2_storage(dir.path()));
+    assert!(
+        old_keys_left().is_empty(),
+        "the failed pass left the deletions owed"
+    );
+
+    plant_old_keys();
+    assert!(!reset_pre_v2_storage(dir.path()));
+    assert_eq!(
+        old_keys_left(),
+        old_key_entries(),
+        "the pass that failed nothing is the one that ends them"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_pass_that_could_not_record_the_notice_leaves_the_deletions_owed() {
+    let _keyring = KEYRING.lock().await;
+    install_fake_keyring();
+    let dir = TempDir::new().expect("temp dir");
+    plant_pre_v2_state(dir.path());
+    let marker = dir.path().join(STORAGE_RESET_NOTICE_MARKER);
+    std::os::unix::fs::symlink(dir.path().join("missing").join("marker"), &marker)
+        .expect("plant an unwritable marker path");
+    assert!(reset_pre_v2_storage(dir.path()));
+    assert_eq!(
+        old_keys_left(),
+        old_key_entries(),
+        "precondition: it deleted nothing"
+    );
+
+    // The files go some other way, so only this process's own record could
+    // keep the next pass from the keys.
+    for file in old_files_left(dir.path()) {
+        std::fs::remove_file(dir.path().join(file)).expect("remove an old store file");
+    }
+    std::fs::remove_file(&marker).expect("clear the unwritable marker");
+    assert!(!reset_pre_v2_storage(dir.path()));
+    assert!(
+        old_keys_left().is_empty(),
+        "a pass that stopped short counts for nothing"
+    );
+}
+
+#[tokio::test]
+async fn a_pass_that_skips_the_deletions_still_reports_the_notice_as_it_stands() {
+    let _keyring = KEYRING.lock().await;
+    install_fake_keyring();
+    let dir = TempDir::new().expect("temp dir");
+    plant_pre_v2_state(dir.path());
+    assert!(reset_pre_v2_storage(dir.path()));
+    assert!(
+        reset_pre_v2_storage(dir.path()),
+        "owed for as long as the marker stands"
+    );
+
+    acknowledge_storage_reset(dir.path()).expect("the user answers");
+    assert!(
+        !reset_pre_v2_storage(dir.path()),
+        "the acknowledgement is read, never remembered"
+    );
+
+    // What a pass in another process leaves.
+    std::fs::write(dir.path().join(STORAGE_RESET_NOTICE_MARKER), []).expect("marker");
+    assert!(reset_pre_v2_storage(dir.path()));
+}
+
+/// The directory is what a pass covered, however it is spelled; a directory
+/// that cannot be resolved is never counted as covered.
+#[tokio::test]
+async fn one_pass_covers_a_directory_under_every_spelling_and_no_other() {
+    let _keyring = KEYRING.lock().await;
+    install_fake_keyring();
+    let parent = TempDir::new().expect("temp dir");
+    let dir = parent.path().join("data");
+    std::fs::create_dir(&dir).expect("data dir");
+    assert!(!reset_pre_v2_storage(&dir));
+
+    plant_old_keys();
+    assert!(!reset_pre_v2_storage(&dir.join("..").join("data")));
+    #[cfg(unix)]
+    {
+        let link = parent.path().join("link");
+        std::os::unix::fs::symlink(&dir, &link).expect("a second name for the directory");
+        assert!(!reset_pre_v2_storage(&link));
+    }
+    assert_eq!(
+        old_keys_left(),
+        old_key_entries(),
+        "another spelling of a covered directory is covered"
+    );
+
+    let sibling = parent.path().join("data2");
+    std::fs::create_dir(&sibling).expect("sibling dir");
+    assert!(!reset_pre_v2_storage(&sibling));
+    assert!(
+        old_keys_left().is_empty(),
+        "a directory whose name only begins the same is another directory"
+    );
+
+    let missing = parent.path().join("missing");
+    for _ in 0..2 {
+        plant_old_keys();
+        assert!(!reset_pre_v2_storage(&missing));
+        assert!(
+            old_keys_left().is_empty(),
+            "a directory that cannot be resolved gets every pass in full"
+        );
+    }
 }
 
 fn sample_jpeg() -> Vec<u8> {

@@ -287,6 +287,32 @@ void main() {
       expect(find.widgetWithText(OutlinedButton, 'Leave Circle'), findsNothing);
     });
 
+    testWidgets('a leave clears the selection in memory and stores no choice: '
+        'the store forgets it with the circle', (tester) async {
+      setTallViewport(tester);
+      await tester.pumpWidget(
+        _buildTestWidget(mockService: mockService, selectedCircle: testCircle),
+      );
+      await tester.pumpAndSettle();
+      final container = ProviderScope.containerOf(
+        tester.element(find.byType(CirclesBottomSheet)),
+      );
+      container.read(selectedCircleIdProvider.notifier).state =
+          testCircle.mlsGroupId;
+
+      await openLeaveCircleDialog(tester);
+      await tester.tap(find.text('Leave'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('Left circle successfully'), findsOneWidget);
+      expect(container.read(selectedCircleIdProvider), isNull);
+      expect(
+        mockService.selectionWrites,
+        isEmpty,
+        reason: '"no circle" was stored as a choice the user never made',
+      );
+    });
+
     testWidgets('a leave a carry-on ended closes the open circle sheet',
         (tester) async {
       setTallViewport(tester);

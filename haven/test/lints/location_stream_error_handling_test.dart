@@ -22,10 +22,10 @@
 //
 // A banner that exists, is unit-tested, and is rendered by nothing is the same
 // defect in a new costume. `MapShell` cannot be pumped in `flutter test` (its
-// `MapPage` child calls `HavenCore.newInstance()` across the Rust FFI in
-// `initState`), so runtime proof of the composed tree lives in the integration
-// lane (`integration_test/b6_location_provider_toggle_test.dart`). This guard
-// is the fast half: it fails if `_MapShellState.build` stops constructing the
+// start-up reaches the Rust bridge), so runtime proof of the composed tree
+// lives in the integration lane
+// (`integration_test/b6_location_provider_toggle_test.dart`). This guard is
+// the fast half: it fails if `_MapShellState.build` stops constructing the
 // banner at all.
 //
 // Both detectors are self-tested below against known-bad and known-good
