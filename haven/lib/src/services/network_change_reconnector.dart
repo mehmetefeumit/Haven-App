@@ -69,6 +69,20 @@ class NetworkChangeReconnector {
   bool _inFlight = false;
   Stopwatch? _sinceLastRun;
 
+  static int _heard = 0;
+  static int _redialled = 0;
+
+  /// Changes heard by a listening reconnector in this process.
+  @visibleForTesting
+  static int get changesHeard => _heard;
+
+  /// Whether a change heard after the first [heardBefore] has been re-dialled:
+  /// a re-dial that began after the last change heard has ended, however it
+  /// ended. A change a [stop] forgot is never re-dialled.
+  @visibleForTesting
+  static bool redialledSince(int heardBefore) =>
+      _heard > heardBefore && _redialled == _heard;
+
   /// Whether a re-dial is settling, owed to the next resume, or running.
   ///
   /// It re-anchors every REQ, so a resume that finds one due has its own
@@ -106,6 +120,7 @@ class NetworkChangeReconnector {
   }
 
   void _onChange() {
+    _heard++;
     _owed = true;
     _arm();
   }
@@ -137,6 +152,7 @@ class NetworkChangeReconnector {
 
   Future<void> _run() async {
     _owed = false;
+    final taken = _heard;
     _inFlight = true;
     _sinceLastRun = _stopwatch()..start();
     debugPrint('[NetworkChange] the default network changed: re-dialling');
@@ -147,6 +163,7 @@ class NetworkChangeReconnector {
       debugPrint('[NetworkChange] re-dial failed: ${e.runtimeType}');
     } finally {
       _inFlight = false;
+      _redialled = taken;
     }
     _runIfDue();
   }

@@ -138,6 +138,10 @@
 #                                       and the peer event decrypted within
 #                                       30 s of the last such line before it
 #                                       (b9_redial_verdict)
+#      REDIAL_SETTLED                   read first: the drive held the session
+#                                       until the change it heard after the
+#                                       restore cue had been re-dialled
+#                                       (b9_redial_hold)
 #
 # Step 11 is read off the logcat, not the drive: it is the Rust re-dial's own
 # line (`LiveSyncCore::reconnect_after_network_change`), timed on the one
@@ -146,7 +150,13 @@
 # it 3 s later (`NetworkChangeReconnector`); before that, recovery waited on
 # the pool's 55 s ping or the 90-150 s heal. A receive that came back with no
 # re-dial line — through the heal or the pool — is a FINDING: the paths above
-# all exist, and only the line says which one ran. The engine is expected to
+# all exist, and only the line says which one ran. The line is readable only
+# behind the drive's hold: `MapShell.dispose` cancels a settle still pending
+# without a trace, so the drive waits up to 60 s for the change it heard after
+# the restore cue to be re-dialled. A hold that is missing or did not settle
+# (REDIAL_NOT_SETTLED heard=<bool> resumed=<bool>) is its own finding, in
+# place of step 11's; behind a settled hold, no re-dial line means the call
+# was refused before the lifecycle lock. The engine is expected to
 # survive the outage — nothing on a network loss stops the session of an app
 # in front — so ENGINE_DURING_OUTAGE running=false is a finding too: with no
 # session there is nothing to re-dial, and the proof would be vacuous.
@@ -263,6 +273,8 @@ readonly MARK_BACKLOG_REPLAYED='[b9] BACKLOG_REPLAYED'
 readonly MARK_BACKLOG_MISSED='[b9] BACKLOG_MISSED'
 readonly MARK_PUBLISH_IDLE='[b9] PUBLISH_AFTER_IDLE_OK'
 readonly MARK_PUBLISH_IDLE_DEAD='[b9] PUBLISH_AFTER_IDLE_DEAD'
+readonly MARK_REDIAL_SETTLED='[b9] REDIAL_SETTLED'
+readonly MARK_REDIAL_NOT_SETTLED='[b9] REDIAL_NOT_SETTLED'
 readonly MARK_COMPLETE='[b9] SEQUENCE_COMPLETE'
 
 # NOT a drive marker: the Rust engine's own line, printed by
@@ -270,6 +282,10 @@ readonly MARK_COMPLETE='[b9] SEQUENCE_COMPLETE'
 # (haven-core/src/relay/live_sync/session.rs) — change both together. Read
 # from the logcat only; the drive never prints it.
 readonly MARK_REDIAL='[live_sync] the network changed'
+# NOT a drive marker either: the fieldless line `NetworkChangeReconnector`
+# (haven/lib/src/services/network_change_reconnector.dart) prints as a re-dial
+# begins, before the engine is called — change both together.
+readonly MARK_REDIAL_BEGAN='[NetworkChange] the default network changed: re-dialling'
 # How long after the re-dial line the peer event may take to surface.
 readonly REDIAL_BUDGET_MS=30000
 
@@ -391,6 +407,31 @@ b9_redial_verdict() {
       if (best == "") { print "early"; exit }
       print "ms=" (rms - best)
     }' "${logfile}" 2>/dev/null || echo untimed
+}
+
+# b9_redial_hold <logfile> — echoes `settled`, `not_settled` or `missing`:
+# whether the drive held the session until the change it heard after the
+# restore cue had been re-dialled. A NOT_SETTLED line outranks a SETTLED one.
+b9_redial_hold() {
+  local logfile="${1:-}"
+  if b9_has_marker "${logfile}" "${MARK_REDIAL_NOT_SETTLED}"; then
+    echo not_settled
+  elif b9_has_marker "${logfile}" "${MARK_REDIAL_SETTLED}"; then
+    echo settled
+  else
+    echo missing
+  fi
+}
+
+# b9_after_cue <logfile> <marker> — 0 (true) when <marker> appears on a line
+# after the restore cue.
+b9_after_cue() {
+  local logfile="${1:-}" marker="${2:-}"
+  [[ -f "${logfile}" ]] || return 1
+  LC_ALL=C awk -v up="${MARK_AWAIT_UP}" -v m="${marker}" '
+    index($0, up) { cued = 1; next }
+    cued && index($0, m) { found = 1; exit }
+    END { exit !found }' "${logfile}"
 }
 
 # b9_event_id <file> — echoes the 64-hex `id` of the Nostr event in <file>.
@@ -708,9 +749,19 @@ $(b9_marker_number "${log}" "${MARK_RESUMED}" 'republishes') re-publish(es)."
   #     so no pause stops it. An engine down at the end of the outage is
   #     therefore a FINDING, never a quiet pass: read as "unproven", it would
   #     make this proof vacuous on every run where it happened.
-  local redial engine_survived
+  #
+  #     The re-dial line is readable only behind the drive's hold:
+  #     `MapShell.dispose` stops the reconnector and cancels a settle still
+  #     pending without a trace, so a hold that did not settle replaces the
+  #     verdict. A run that never restored carries its own finding at (5).
+  local redial engine_survived hold='' heard resumed
   redial="$(b9_redial_verdict "${log}")"
   engine_survived="$(b9_marker_flag "${log}" "${MARK_ENGINE_OUTAGE}" 'running')"
+  if b9_has_marker "${log}" "${MARK_RESTORED}"; then
+    hold="$(b9_redial_hold "${log}")"
+  fi
+  heard="$(b9_marker_flag "${log}" "${MARK_REDIAL_NOT_SETTLED}" 'heard')"
+  resumed="$(b9_marker_flag "${log}" "${MARK_REDIAL_NOT_SETTLED}" 'resumed')"
   if [[ "${engine_survived}" != "true" ]]; then
     b9_finding "the live-sync engine was NOT running at the end of a \
 foreground outage (${MARK_ENGINE_OUTAGE} running=${engine_survived:-<unread>}). \
@@ -718,6 +769,42 @@ Nothing on a network loss stops the session of an app in front, so something \
 else did — and with no session the network change had nothing to re-dial, \
 which leaves the re-dial proof (${MARK_REDIAL}) VACUOUS on this run. Find \
 what stopped the engine."
+  elif [[ "${hold}" == missing ]]; then
+    b9_finding "THE DRIVE DID NOT HOLD FOR THE RE-DIAL. Neither \
+'${MARK_REDIAL_SETTLED}' nor '${MARK_REDIAL_NOT_SETTLED}' follows \
+'${MARK_RESTORED}': the drive tore the session down without waiting for the \
+re-dial the restore set off, and MapShell.dispose cancels a settle still \
+pending, so an absent '${MARK_REDIAL}' line cannot be read on this run."
+  elif [[ "${hold}" == not_settled ]]; then
+    if [[ ! "${heard}" =~ ^(true|false)$ || ! "${resumed}" =~ ^(true|false)$ ]]; then
+      b9_finding "the drive's re-dial hold did not settle, and its flags \
+cannot be read (${MARK_REDIAL_NOT_SETTLED} heard=${heard:-<unread>} \
+resumed=${resumed:-<unread>}), so why no re-dial was seen is unknown."
+    elif [[ "${heard}" == false ]]; then
+      b9_finding "THE RESTORE WAS NOT HEARD AS A NETWORK CHANGE \
+(${MARK_REDIAL_NOT_SETTLED} heard=false): no default-network change reached \
+a listening NetworkChangeReconnector within the drive's hold. Either the \
+native callback did not fire or was not registered (NetworkChangeStream.kt), \
+the OS kept the default network through airplane mode, or the reconnector was \
+not listening: it is armed at mount only in an app that reads resumed, and \
+stopped at a pause or a detach."
+    elif [[ "${resumed}" == false ]]; then
+      b9_finding "a default-network change was heard after the restore cue, \
+but the app was not resumed when the drive's hold ran out \
+(${MARK_REDIAL_NOT_SETTLED} heard=true resumed=false): the change is owed to \
+a resume that never came, because the activity left resumed."
+    elif b9_after_cue "${log}" "${MARK_REDIAL_BEGAN}"; then
+      b9_finding "a re-dial began after the restore cue \
+('${MARK_REDIAL_BEGAN}'), and the last change heard was not re-dialled \
+within the drive's hold (${MARK_REDIAL_NOT_SETTLED} heard=true \
+resumed=true): either it waited on the lifecycle lock, behind the Rule-13 \
+drain, which is uncapped, or its bounded pause or open ran long."
+    else
+      b9_finding "a default-network change was heard after the restore cue \
+and never re-dialled (${MARK_REDIAL_NOT_SETTLED} heard=true resumed=true, \
+and no '${MARK_REDIAL_BEGAN}' after the cue): either a stop forgot it, or \
+changes kept arriving faster than the settle."
+    fi
   else
     case "${redial}" in
       ms=*)
@@ -738,11 +825,22 @@ surfaced before any '${MARK_REDIAL}' line, so the pool's own reconnect got \
 there first and the re-dial followed it."
         ;;
       absent)
-        b9_finding "THE NETWORK CHANGE DID NOT RE-DIAL. No \
+        if [[ "${hold}" == settled ]]; then
+          b9_finding "THE NETWORK CHANGE DID NOT RE-DIAL. No \
+'${MARK_REDIAL}' line follows '${MARK_AWAIT_UP}' in the logcat, though the \
+engine survived the outage and the drive's hold settled \
+('${MARK_REDIAL_SETTLED}'): the reconnector ran and its re-dial ended, so the \
+call was refused before the lifecycle lock, either with no session (no \
+engine, or the FFI's 'no active live-sync session') or as not in the \
+foreground (NotForeground). The logcat's '${MARK_REDIAL_BEGAN}' and \
+'[Subscription] network re-dial failed' lines say which."
+        else
+          b9_finding "THE NETWORK CHANGE DID NOT RE-DIAL. No \
 '${MARK_REDIAL}' line follows '${MARK_AWAIT_UP}' in the logcat, though the \
 engine survived the outage: whatever brought receive back, it was not the \
 re-dial. Check that MapShell's NetworkChangeReconnector was listening (armed \
 at mount, app resumed) and that the native default-network callback fired."
+        fi
         ;;
       unresumed)
         b9_finding "the network change re-dialled the engine \
@@ -937,6 +1035,7 @@ run_self_test() {
       "11-20 12:01:27.000    40    41 ${f}${MARK_ENGINE_OUTAGE} running=true" \
       "11-20 12:01:28.000    40    41 ${f}${MARK_BACKLOG_STAGED} offline=true path=${dev_path}" \
       "11-20 12:01:29.000    40    41 ${f}${MARK_AWAIT_UP}" \
+      "11-20 12:01:34.990    40    41 ${f}${MARK_REDIAL_BEGAN}" \
       "11-20 12:01:35.000    40    52 I haven_core::relay::live_sync::session: ${MARK_REDIAL}: re-dialling every live socket" \
       "11-20 12:01:36.030    40    41 ${f}${MARK_RESTORED} ms=6030" \
       "11-20 12:01:37.000    40    41 ${f}${MARK_BACKLOG_ON_RELAY} served=true" \
@@ -945,6 +1044,7 @@ run_self_test() {
       "${back}" \
       "11-20 12:01:53.000    40    41 ${f}${MARK_ENGINE_RECOVERED} running=true" \
       "11-20 12:01:54.000    40    41 ${f}${MARK_PUBLISH_IDLE} accepted=1" \
+      "11-20 12:01:54.500    40    41 ${f}${MARK_REDIAL_SETTLED}" \
       "11-20 12:01:55.000    40    41 ${f}${MARK_COMPLETE}" \
       > "${out}"
   }
@@ -1602,6 +1702,101 @@ prescan=0 postscan=1}"
   _eq_case "a midnight between the lines is unwrapped" "ms=9430" \
     "$(b9_redial_verdict "${tmp}/midnight.log")"
 
+  # --- the drive's re-dial hold --------------------------------------------
+  # (48) THE SHAPE OF JOB 150334247039: receive back 3238 ms after the
+  #      restore, no re-dial line, and the drive tore down without holding.
+  #      The finding is the missing hold, never a re-dial that did not happen.
+  local hold_receive="11-20 12:01:52.000    40    41 I flutter : ${MARK_RESUMED} ms=3238 republishes=0"
+  _fixture_full "${tmp}/nohold.log" "${hold_receive}"
+  sed -i -e '/the network changed/d' -e '/REDIAL_SETTLED/d' "${tmp}/nohold.log"
+  _eq_case "a capture with no hold marker reads missing" "missing" \
+    "$(b9_redial_hold "${tmp}/nohold.log")"
+  rc=0; b9_run_oracle "${tmp}/nohold.log" "${tmp}/host.log" >/dev/null || rc=1
+  _case "a drive that did not hold for the re-dial fails the lane" 1 "${rc}"
+  if (( rc == 1 )) && [[ "${B9_FINDINGS[*]}" != *"DID NOT HOLD FOR THE RE-DIAL"* \
+      || "${B9_FINDINGS[*]}" == *"DID NOT RE-DIAL"* ]]; then
+    printf '  \033[1;31mFAIL\033[0m a missing hold is not named in place of the re-dial verdict\n' >&2
+    fails=1
+  fi
+
+  # (49) The same run as the hold makes it: the pool's reconnect won, the
+  #      re-dial settled and logged after the surfacing. Unproven, noted, green.
+  _fixture_full "${tmp}/heldearly.log" "${hold_receive}"
+  sed -i 's/12:01:35\.000/12:01:40.000/' "${tmp}/heldearly.log"
+  _eq_case "a settled hold behind a late re-dial line is early" "early" \
+    "$(b9_redial_verdict "${tmp}/heldearly.log")"
+  rc=0
+  redial_notes="$(b9_run_oracle "${tmp}/heldearly.log" "${tmp}/host.log")" || rc=1
+  _case "a settled hold with an early receive passes" 0 "${rc}"
+  if [[ "${redial_notes}" != *"re-dial claim is UNPROVEN"* ]]; then
+    printf '  \033[1;31mFAIL\033[0m a settled early receive is not noted as unproven\n' >&2
+    fails=1
+  fi
+
+  # (50a-e) A hold that did not settle: one finding per reason, each in place
+  #      of the re-dial verdict, so two swapped branches fail here.
+  _hold_case() { # _hold_case <label> <fixture> <flags> <needle> [began-before-cue]
+    local label="$1" out="${tmp}/$2.log" flags="$3" needle="$4"
+    _fixture_full "${out}"
+    sed -i -e '/the network changed/d' \
+      -e "s/REDIAL_SETTLED/REDIAL_NOT_SETTLED${flags}/" "${out}"
+    if [[ -n "${5:-}" ]]; then
+      sed -i -e '/the default network changed/d' \
+        -e "1i 11-20 11:59:59.000    40    41 I flutter : ${MARK_REDIAL_BEGAN}" "${out}"
+    fi
+    rc=0; b9_run_oracle "${out}" "${tmp}/host.log" >/dev/null || rc=1
+    _case "${label} fails the lane" 1 "${rc}"
+    if (( rc == 1 )) && [[ "${B9_FINDINGS[*]}" != *"${needle}"* \
+        || "${B9_FINDINGS[*]}" == *"DID NOT RE-DIAL"* ]]; then
+      printf '  \033[1;31mFAIL\033[0m %s is not named in place of the re-dial verdict\n' \
+        "${label}" >&2
+      fails=1
+    fi
+  }
+  _hold_case "(50a) a restore heard as no change" heardnot \
+    ' heard=false resumed=true' "NOT HEARD AS A NETWORK CHANGE"
+  _hold_case "(50b) a change owed to a resume that never came" unresumedhold \
+    ' heard=true resumed=false' "owed to a resume that never came"
+  _hold_case "(50c) a re-dial that began and did not end in the hold" slowhold \
+    ' heard=true resumed=true' "waited on the lifecycle lock"
+  _hold_case "(50d) a change heard and never re-dialled" neverbegan \
+    ' heard=true resumed=true' "a stop forgot it" before-cue
+  _hold_case "(50e) a hold whose flags cannot be read" unreadhold \
+    ' heard=maybe' "flags cannot be read"
+
+  # (51) The hold settled and no engine line followed it: the reconnector ran
+  #      and ended, so the call was refused before the lifecycle lock.
+  _fixture_full "${tmp}/refused.log"
+  sed -i '/the network changed/d' "${tmp}/refused.log"
+  rc=0; b9_run_oracle "${tmp}/refused.log" "${tmp}/host.log" >/dev/null || rc=1
+  _case "a settled hold with no re-dial line fails the lane" 1 "${rc}"
+  if (( rc == 1 )) && [[ "${B9_FINDINGS[*]}" != *"refused before the lifecycle lock"* ]]; then
+    printf '  \033[1;31mFAIL\033[0m a refused re-dial is not named as refused before the lock\n' >&2
+    fails=1
+  fi
+
+  # (52) A run that never restored has its own harness finding; no hold was
+  #      owed, so none is reported.
+  _fixture_full "${tmp}/norestorehold.log"
+  sed -i -e 's/NETWORK_RESTORED ms=6030/NETWORK_NOT_RESTORED/' \
+    -e '/REDIAL_SETTLED/d' "${tmp}/norestorehold.log"
+  b9_run_oracle "${tmp}/norestorehold.log" "${tmp}/host.log" >/dev/null || true
+  rc=0; [[ "${B9_FINDINGS[*]}" == *"DID NOT HOLD"* ]] && rc=1
+  _case "an unrestored run is owed no hold" 0 "${rc}"
+
+  # (53) THE TWINS: neither hold marker satisfies a search for the other, and
+  #      the Dart line a re-dial begins with is not the engine's line.
+  printf '%s\n' "I/flutter ( 40): ${MARK_REDIAL_NOT_SETTLED} heard=true resumed=true" \
+    > "${tmp}/twin5.log"
+  rc=0; b9_has_marker "${tmp}/twin5.log" "${MARK_REDIAL_SETTLED}" || rc=1
+  _case "negative twin does not satisfy its positive (re-dial hold)" 1 "${rc}"
+  printf '%s\n' "I/flutter ( 40): ${MARK_REDIAL_SETTLED}" > "${tmp}/twin6.log"
+  rc=0; b9_has_marker "${tmp}/twin6.log" "${MARK_REDIAL_NOT_SETTLED}" || rc=1
+  _case "positive does not satisfy its negative twin (re-dial hold)" 1 "${rc}"
+  printf '%s\n' "I/flutter ( 40): ${MARK_REDIAL_BEGAN}" > "${tmp}/twin7.log"
+  rc=0; b9_has_marker "${tmp}/twin7.log" "${MARK_REDIAL}" || rc=1
+  _case "the Dart re-dial line is not the engine's" 1 "${rc}"
+
 
   # --- log-privacy gate wiring ---------------------------------------------
   # Source pins in the shape of run-single-avd-scenario.sh's (9b): the gate
@@ -1730,7 +1925,8 @@ readonly TARGET="${2:-integration_test/b9_network_reconnect_test.dart}"
 # Sizing: the drive target's own budget is arming (~90s under emulator mlock
 # pressure) + up to 75s for the baseline receive + up to 120s waiting for the
 # drop + the 75s outage hold + up to 120s waiting for the restore + up to
-# 330s for recovery = ~13 min worst case, against a 16-minute in-test
+# 330s for recovery + up to 60s holding for the re-dial = ~14 min worst case,
+# against a 16-minute in-test
 # `Timeout`. 20m leaves headroom for a slow cold start without letting a
 # wedge run anonymously to the outer deadline.
 readonly DRIVE_TIMEOUT="${B9_DRIVE_TIMEOUT:-20m}"
