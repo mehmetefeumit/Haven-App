@@ -31,8 +31,9 @@
 # poll fails ten times running. A refused connect fails each attempt at once,
 # so the renewal gives up 20-60 s into a refusal. A dropped SYN hangs each
 # attempt for a minute or more, so the renewal needs about 320 s of unbroken
-# block and the broker about 13 min, where a passing run's whole drive takes
-# 4-8 min: a slow run can still be cancelled, far more rarely. The workflow then
+# block and the broker close to an hour (each of its ten errors is five
+# attempts), where a passing run's whole drive takes 4-8 min: a slow run can
+# still be cancelled, far more rarely. The workflow then
 # reads the runner's own log with runner-cancel-cause.sh, which reports which of
 # the lines those paths write it holds. Revert to `block return` once hosted
 # runners ship the fix for #4635.
