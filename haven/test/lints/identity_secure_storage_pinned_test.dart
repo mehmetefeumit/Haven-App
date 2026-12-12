@@ -7,10 +7,16 @@
 //   `resetOnError` defaults to true, and then any failed read or decrypt
 //   deletes the stored data and reports success — which Haven read as "no
 //   identity" and replaced with a new key. A changed cipher default runs the
-//   plugin's algorithm migration, which deletes the old wrapping key before
-//   re-encrypting. On iOS the account name and accessibility class are part
-//   of the item's identity: a read under others misses the key. A plugin bump
-//   that moves any of these fails here, before it ships.
+//   plugin's algorithm migration, which re-encrypts every entry under a new
+//   wrapping key. On iOS the account name is part of the item's identity: a
+//   read under another misses the key. The accessibility class decides when
+//   a key Haven writes is readable and that it stays on this device (a read
+//   under another class still finds it). With the Secure Enclave on, a read
+//   reports no key. A plugin bump that moves any of
+//   these fails here, before it ships. The Android data file's name, the key
+//   prefix's default, the wrapped-key file and the Keystore alias are native
+//   defaults, not options, so this map cannot hold them: the launch gates'
+//   upgrade legs, which read a key an older release stored, do.
 // * Every site: in `lib/` and `integration_test/` no code but that file
 //   - builds, tears off, extends, implements, mixes in or aliases
 //     `FlutterSecureStorage`, under any import prefix;
@@ -134,16 +140,20 @@ void main() {
   group('the identity storage options', () {
     test("Android: no reset on error, ciphers at the stored key's", () {
       expect(identitySecureStorage.aOptions.toMap(), {
-        'encryptedSharedPreferences': 'false',
         'resetOnError': 'false',
         'migrateOnAlgorithmChange': 'true',
+        'migrateWithBackup': 'false',
         'enforceBiometrics': 'false',
+        'requireBiometricsPerOperation': 'false',
         'keyCipherAlgorithm': 'RSA_ECB_OAEPwithSHA_256andMGF1Padding',
         'storageCipherAlgorithm': 'AES_GCM_NoPadding',
-        'sharedPreferencesName': '',
+        'biometricType': 'biometricOrDeviceCredential',
+        'requireBiometricConfirmation': 'true',
         'preferencesKeyPrefix': '',
+        'storageNamespace': '',
         'biometricPromptTitle': 'Authenticate to access',
         'biometricPromptSubtitle': 'Use biometrics or device credentials',
+        'biometricPromptNegativeButton': 'Cancel',
       });
     });
 
@@ -152,6 +162,7 @@ void main() {
         'accountName': 'flutter_secure_storage_service',
         'accessibility': 'first_unlock_this_device',
         'synchronizable': 'false',
+        'useSecureEnclave': 'false',
       });
     });
 
