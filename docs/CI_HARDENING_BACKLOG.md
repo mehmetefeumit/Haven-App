@@ -4148,7 +4148,10 @@ attempt's job list:
 * it is the attempt's only cancelled job;
 * a job created before it ended finished with a result after it;
 * its first cancelled step is a declared egress-blocked step;
-* its annotations must be readable and carry no concurrency or user cancel;
+* it ran less than its job cap minus one minute, because a job timeout also
+  ends `cancelled` and its wording is not observed here;
+* its annotations must be readable and carry no concurrency cancel, user
+  cancel or timeout;
 * its log carries no timeout line.
 
 The trigger now also fires for runs that concluded `cancelled`, because 11 of

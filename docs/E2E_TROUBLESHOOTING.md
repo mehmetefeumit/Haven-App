@@ -2320,8 +2320,13 @@ docs/LAUNCH_GATE.md, "When the runner loses the job inside the egress block".
   or no readable log, is evidence for the issue, never a reason to re-run.
 * If a newer run for the same ref exists, read that run instead. Re-running
   this one would join the newer run's concurrency group and cancel it.
-* If the job was left red because a second cancellation followed, or because
-  no other job outlived it, a person decides.
+* If the job was left red because another job of the same attempt was also
+  cancelled, because the gate was cancelled again on its own re-run (attempt 2
+  is never considered), or because no other job outlived it, a person
+  decides.
+* `the run names no single open pull request` means the pull request was
+  merged or closed before the run completed, or comes from a fork. The
+  Re-run Runner Losses job is red for it on purpose; a person decides.
 * Never widen `HOST_BLOCKED_STEPS` to a step that installs no host-wide block.
   Its fixture fails if you do.
 

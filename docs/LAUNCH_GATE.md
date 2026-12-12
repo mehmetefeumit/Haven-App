@@ -858,14 +858,20 @@ holds:
 * another job, created before it ended, finished `success` or `failure`
   strictly after it;
 * its first cancelled step is one of the six declared below;
+* it ran for less than its job cap minus one minute, the cap being the
+  smallest `timeout-minutes` among the jobs holding that step;
 * its check-run annotations are readable, carry the runner's cancellation and
-  carry neither a concurrency cancel nor a user cancel;
+  carry no concurrency cancel, no user cancel and no timeout;
 * its log carries the runner's anchored cancellation line and no timeout line;
 * no later run exists for the same workflow, event and branch (for a
   pull_request run, for the same pull request).
 
-Anything else stays red, and the run summary names both sets. A job's re-run
-also re-runs ci.yml's `verdict`, which needs it.
+Anything else stays red. The run summary lists each judged job under
+`Re-run` or `Left red`, with its reason. When the attempt has more than one
+cancelled job, or the listing holds jobs of another attempt, it prints one
+line saying no cancelled job was considered and why, and lists none of them;
+failed jobs are still listed. A job's re-run also re-runs ci.yml's `verdict`,
+which needs it.
 
 The admitting evidence is the job list:
 
@@ -878,6 +884,12 @@ The admitting evidence is the job list:
 * The annotation check only ever refuses. If GitHub reworded those
   annotations, it alone would admit what it should refuse, so it is never
   what admits.
+* A job that runs out its job-level `timeout-minutes` also ends `cancelled`.
+  What GitHub writes for it is not observed here and is believed to be an
+  annotation, not a log line, so the wording is not relied on: the elapsed
+  time against the job cap refuses it whatever it says. The cost is on the
+  safe side: a real loss in the last minute of a job's budget stays red. A
+  fixture derives each step's cap from the workflow files.
 
 The script's self-test runs these on the real job lists.
 
@@ -918,14 +930,30 @@ decides nothing. The re-run does not read it, and it carries
 `continue-on-error`. The other blocked lanes are covered by the re-run but
 carry no diagnostic step.
 
-**Still red, for a person:**
+**Real losses still left red, for a person:**
 
+* two declared jobs were lost in the same attempt: neither is the only
+  cancelled job;
 * the gate was the last job running, so no job outlived it to witness the
   run;
-* the gate was cancelled again on the re-run: attempt 2 is never considered;
+* the loss came in a step that is not declared, such as the Android gates'
+  `Report egress observations`, which runs while the guard is still installed;
+* the loss came in the last minute of the job's budget (for the Android gate,
+  of the smaller of its two job caps);
+* the job's annotations carry no runner cancellation;
+* someone re-ran a job of the run before the workflow fired, so the listing
+  holds another attempt;
 * a newer run for the same ref exists, because a re-run would join its
   concurrency group and cancel it;
-* a run created between that check and the re-run request is not seen.
+* the pull request was merged or closed before the run completed (or comes
+  from a fork), so the run names no open pull request and supersession cannot
+  be checked. The Re-run Runner Losses job goes red then. One of the 19 cases,
+  47677569845, was in this state;
+* the gate was cancelled again on its re-run: attempt 2 is never considered.
+
+One hazard is not a red. A run created between the supersession check and
+the re-run request is not seen, so the re-run goes ahead and can cancel that
+newer run.
 
 **Unproven:**
 
@@ -934,10 +962,14 @@ carry no diagnostic step.
   counts step first runs on a cancelled gate.
 * Why macOS gates are hit so much more often than Linux ones.
 * Whether hosted runners take the run-service branch every time.
-* The job-level timeout line. No job in the survey ran out its job cap, so
-  that literal is not measured. A step that runs out its own cap concludes
-  `failure`, not `cancelled` (job 145314202302), so the cancelled class never
-  sees one.
+* What a job-level timeout records. No job in the survey ran out its job
+  cap. actions/runner v2.338.2's sources do not contain the phrase
+  `has exceeded the maximum execution time`, so it is believed to be a
+  server-written annotation, and the log to carry only the runner's
+  cancellation line. The log and annotation checks refuse the phrase wherever
+  it appears; the elapsed-time refusal is what holds. A step that runs out
+  its own cap concludes `failure`, not `cancelled` (job 145314202302), so the
+  cancelled class never sees one.
 
 ## Upgrade from the previous release's state
 
