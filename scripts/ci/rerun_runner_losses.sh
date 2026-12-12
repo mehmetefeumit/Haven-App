@@ -85,26 +85,31 @@
 #      `failure` strictly after it: a run-level cancel would have cancelled it.
 #      A dependent job is created only once its needs complete, so a `verdict`
 #      that runs after anything is excluded by `created_at` without being
-#      named; equal timestamps (one-second resolution) never qualify. b2 RESTS
-#      on one property of the watched workflows, pinned by fixture W5: every
-#      job whose `if:` can run past a cancellation (`always()`, `cancelled()`,
-#      `failure()`) needs every job that holds a declared step, so it cannot
-#      exist before such a job ends;
+#      named; equal timestamps (one-second resolution) never qualify (K5b,
+#      K5d). b2 RESTS on one property of the watched workflows, pinned by
+#      fixtures W5-W7c: every job whose `if:` can run past a cancellation
+#      (`always()`, `cancelled()`, `failure()`) needs, directly, every job that
+#      holds a declared step, so it cannot exist before such a job ends;
 #   c  its FIRST cancelled step is a HOST_BLOCKED_STEPS entry marked `rerun`,
 #      by the step name the API reports — a name fixtures W1-W4 derive from
 #      the workflow files in both directions;
+#   e  it ran less than its job cap minus one minute (K5e-K5g, the cap pinned
+#      to the workflow files by W9): a job that ran out its job-level
+#      `timeout-minutes` ends `cancelled` too, and that refusal holds whatever
+#      the timeout's wording;
 #   d  its log carries the runner's anchored `The operation was canceled.` and
-#      no anchored job- or step-timeout line: a lane that ran out its budget
-#      produced a result. (No job-level timeout occurs in the survey; that
-#      literal rests on fixture 3.)
+#      no anchored job- or step-timeout line. The step line is observed (fixture
+#      4); the job line is not, and is believed to be written only as an
+#      annotation, so this check refuses it if it ever appears and nothing
+#      relies on it.
 #
 # and a VETO that can only refuse, b3: the job's check-run annotations must be
 # fetched and parsed, must carry the runner's `The operation was canceled.`
-# (proof the list is populated), and must carry neither a concurrency cancel
-# nor a user cancel. Rot direction, honestly: if GitHub reworded either of those
-# annotations, b3 alone would admit what it should refuse — the UNSAFE way —
-# which is why b1 and b2 are the evidence that admits and b3 only ever adds a
-# refusal. Over that survey b1+b2 alone already split the cases exactly: they
+# (proof the list is populated), and must carry no concurrency cancel, no user
+# cancel and no timeout. Rot direction, honestly: if GitHub reworded any of
+# those annotations, b3 alone would admit what it should refuse — the UNSAFE
+# way — which is why b1, b2 and e are the evidence that admits and b3 only
+# ever adds a refusal. Over that survey b1+b2 alone already split the cases exactly: they
 # admit all 19, and refuse all six run-level cancels whose one cancelled job,
 # or whose launch gate cancelled mid-step, could otherwise pass for one.
 #
@@ -124,8 +129,22 @@
 # job is re-run while a later run of the same workflow, event and branch exists
 # (for a pull_request run, of the same pull request), and an answer that cannot
 # be had re-runs nothing. Both classes pass through it — the shutdown class had
-# the same hazard before. RESIDUAL: a run created between that check and the
-# re-run request is not seen.
+# the same hazard before. A pull_request run that names no single open pull
+# request (merged or closed before the run completed, or a fork's) cannot be
+# placed: it is left red and the step exits 2 (R5). RESIDUAL HAZARD, not a red:
+# a run created between that check and the re-run request is not seen, so the
+# re-run goes ahead and can cancel it.
+#
+# ## Real losses this leaves red, for a person
+#
+# Two declared jobs lost in one attempt (b1); a loss with no job left running to
+# outlive it (b2); a loss inside a step that is not declared — the Android
+# gates' `Report egress observations` runs while the guard is still installed
+# (c); a loss in the last minute of a job's budget, or of the smaller cap where
+# two jobs share a step (e); a missing runner cancellation annotation (b3); a
+# run in which someone re-ran a job before this fired (the listing holds
+# another attempt); a superseded or unplaceable run (above); and the gate
+# cancelled again on its own re-run (attempt 2 is never considered).
 
 # ## Loop safety
 #
@@ -190,8 +209,9 @@
 # Exit codes:
 #   0  every failed and cancelled job was judged and the decisions were reported
 #   1  --classify only: this log is NOT a runner loss (leave the job red)
-#   2  misconfiguration, or the API refused a request this script had to make;
-#      every decision is reported first, and nothing it could not judge is re-run
+#   2  misconfiguration, the API refused a request this script had to make, or
+#      a pull_request run names no single open pull request; every decision is
+#      reported first, and nothing it could not judge is re-run
 
 set -euo pipefail
 
@@ -297,13 +317,20 @@ rerun_attempt_allowed() { [[ "${1:-}" == "1" ]]; }
 # than switching a lane on or off unseen. The scope is the block, not the
 # launch gate (docs/LAUNCH_GATE.md); narrowing it back to the two gates is
 # marking the last four rows `leave`.
+#
+# The middle field is the SMALLEST job `timeout-minutes` among the jobs holding
+# that step (fixture W9 derives it), because a job that ran out its job cap
+# ends `cancelled` too, and what the server writes for that is not shown to
+# reach the log: a cancelled job that ran within a minute of the cap is left
+# red. The error is on the safe side — a real loss in the last minute of a
+# job's budget, or of the smaller cap where two jobs share a step, stays red.
 readonly -a HOST_BLOCKED_STEPS=(
-  'rerun|Launch the candidate offline'                   # launch-gate-ios.yml
-  'rerun|Run the launch gate on the emulator'            # launch-gate-android.yml, API 34 and API 35
-  'rerun|Run e2e_combined on the emulator'               # e2e-android.yml, poll and live-sync
-  'rerun|Run the provider-toggle proof on the emulator'  # e2e-location-provider-toggle.yml
-  'rerun|Run e2e_profile_sharing on the emulator'        # e2e-profile.yml
-  'rerun|Run e2e_profile_ui_photo on the emulator'       # e2e-profile.yml
+  'rerun|360|Launch the candidate offline'                   # launch-gate-ios.yml
+  'rerun|164|Run the launch gate on the emulator'            # launch-gate-android.yml, API 34 179, API 35 164
+  'rerun|136|Run e2e_combined on the emulator'               # e2e-android.yml, poll 136, live-sync 152
+  'rerun|101|Run the provider-toggle proof on the emulator'  # e2e-location-provider-toggle.yml
+  'rerun|113|Run e2e_profile_sharing on the emulator'        # e2e-profile.yml
+  'rerun|129|Run e2e_profile_ui_photo on the emulator'       # e2e-profile.yml
 )
 
 # What installs such a block, as a step spells it: Python regular expressions,
@@ -323,10 +350,16 @@ readonly -a HOST_BLOCK_INSTALLERS=(
 readonly RUNNER_CANCEL_MESSAGE='The operation was canceled.'
 readonly RUNNER_CANCEL_LINE="##[error]${RUNNER_CANCEL_MESSAGE}"
 
-# Refused anywhere after an anchored `##[error]`, so a reworded opening still
-# refuses: these only ever refuse, and matching more is the safe direction.
-# The step literal is GitHub's (job 145314202302, fixture 4); no job-level
-# timeout occurs in the survey, so that one rests on fixture 3.
+# These only ever refuse, and matching more is the safe direction. The step
+# literal is GitHub's (job 145314202302, fixture 4), in the job log. The job
+# literal is NOT observed in this repository: no job in the survey ran out its
+# job cap, and actions/runner v2.338.2's sources do not contain it, so it is
+# believed to be a server-written annotation, with the log carrying only the
+# runner's `The operation was canceled.`. Both are therefore refused anywhere
+# after an anchored `##[error]` in the log (fixtures 3, 4, K8, K9) AND anywhere
+# in an annotation (K14b); neither is what the second class relies on for a
+# job timeout — the elapsed-time refusal in HOST_BLOCKED_STEPS is, because a
+# reworded message would slip past both.
 readonly JOB_TIMEOUT_PHRASE='has exceeded the maximum execution time'
 readonly STEP_TIMEOUT_PHRASE='has timed out after'
 
@@ -344,9 +377,10 @@ _anchored_error_re() { # <ERE for what follows `##[error]`>
 # fields split by US (0x1f), because a job with no cancelled step has an empty
 # field that a whitespace IFS would swallow: id, name, its first cancelled step, how many jobs of the attempt were cancelled
 # (b1), how many other jobs prove the run was not cancelled when it ended (b2),
-# and how many jobs of the listing belong to another attempt. A timestamp in
-# any other shape than the API's is not compared: string order is time order
-# only for that one shape.
+# how many seconds it ran (-1 when that cannot be read), and how many jobs of
+# the listing belong to another attempt. A timestamp in any other shape than
+# the API's is not compared: string order is time order only for that one
+# shape.
 cancelled_jobs_rows() {
   jq -r --arg attempt "$2" '
     def ts: type == "string" and test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$");
@@ -364,32 +398,37 @@ cancelled_jobs_rows() {
               and .created_at < $j.completed_at and .completed_at > $j.completed_at)]
            | length
          else 0 end),
+        (if ($j.started_at | ts) and ($j.completed_at | ts) then
+           ($j.completed_at | fromdateiso8601) - ($j.started_at | fromdateiso8601)
+         else -1 end),
         $foreign ]
     | map(tostring) | join("\u001f")' "$1"
 }
 
-# blocked_step_decision <step> — prints the row's decision for a listed step.
+# blocked_step_decision <step> — prints `<decision> <job-cap-minutes>` for a
+# listed step.
 blocked_step_decision() {
-  local row
+  local row rest
   for row in "${HOST_BLOCKED_STEPS[@]}"; do
-    if [[ "${row#*|}" == "$1" ]]; then
-      printf '%s\n' "${row%%|*}"
+    rest="${row#*|}"
+    if [[ "${rest#*|}" == "$1" ]]; then
+      printf '%s %s\n' "${row%%|*}" "${rest%%|*}"
       return 0
     fi
   done
   return 1
 }
 
-# judge_cancellation_shape <first-cancelled-step> <b2-count> — c, then b2; b1
-# is judged once per attempt by main. Every judge_* prints
+# judge_cancellation_shape <first-cancelled-step> <b2-count> <elapsed-s> — c,
+# b2, then the job cap; b1 is judged once per attempt by main. Every judge_* prints
 # `<verdict><TAB><reason>` like classify_log, and returns 0 only to admit.
 judge_cancellation_shape() {
-  local step="$1" overlap="$2" decision=''
+  local step="$1" overlap="$2" elapsed="$3" decision='' cap=''
   if [[ -z "${step}" ]]; then
     printf 'not-proven\tno step of it was cancelled, so no blocked step was cut short\n'
     return 1
   fi
-  decision="$(blocked_step_decision "${step}")" || decision=''
+  read -r decision cap < <(blocked_step_decision "${step}" || true) || true
   case "${decision}" in
     rerun) ;;
     leave)
@@ -403,6 +442,14 @@ judge_cancellation_shape() {
   esac
   if [[ ! "${overlap}" =~ ^[1-9][0-9]*$ ]]; then
     printf 'not-proven\tno job queued or running when it ended went on to a result, so a run-level cancel is not ruled out\n'
+    return 1
+  fi
+  if [[ ! "${elapsed}" =~ ^[0-9]+$ ]]; then
+    printf 'not-proven\tits start or end time could not be read, so a job timeout is not ruled out\n'
+    return 1
+  fi
+  if ((elapsed >= (cap - 1) * 60)); then
+    printf 'not-proven\tit ran for its whole job budget, which is a result\n'
     return 1
   fi
   return 0
@@ -419,10 +466,12 @@ judge_cancel_annotations() {
     return 3
   fi
   found="$(jq -r --arg cancel "${RUNNER_CANCEL_MESSAGE}" \
-              --arg conc "${CONCURRENCY_CANCEL_PREFIX}" --arg user "${USER_CANCEL_PREFIX}" '
+              --arg conc "${CONCURRENCY_CANCEL_PREFIX}" --arg user "${USER_CANCEL_PREFIX}" \
+              --arg jt "${JOB_TIMEOUT_PHRASE}" --arg st "${STEP_TIMEOUT_PHRASE}" '
     [.[][] | .message | strings] as $m
     | if ($m | any(startswith($conc))) then "concurrency"
       elif ($m | any(startswith($user))) then "user"
+      elif ($m | any(contains($jt) or contains($st))) then "timeout"
       elif ($m | any(. == $cancel)) then "runner"
       else "none" end' "${f}" 2>/dev/null)" || found=''
   case "${found}" in
@@ -432,6 +481,9 @@ judge_cancel_annotations() {
       return 1 ;;
     user)
       printf 'not-proven\tits annotations record a user cancelling the run\n'
+      return 1 ;;
+    timeout)
+      printf 'not-proven\tits annotations record a timeout, which is a result\n'
       return 1 ;;
     none)
       # shellcheck disable=SC2016 # Markdown backticks, not an expansion
@@ -534,7 +586,10 @@ fetch_annotations() {
 
 # run_supersession <repo> <run-id> <work-dir> — 0 when no later run of the same
 # workflow, event and branch exists (for a pull_request run, of the same pull
-# request), 1 when one does, 2 when that cannot be established. Branch names
+# request), 1 when one does, 2 when the API did not answer, 3 when a
+# pull_request run names no single open pull request — the API lists only open
+# ones, so a pull request merged or closed before the run completed, or a
+# fork's, leaves nothing to compare. Branch names
 # repeat across pull requests here (one branch has carried three), so a
 # pull_request run must name exactly one pull request, and a later run on the
 # branch that names none — a closed pull request's — counts as possibly the
@@ -550,7 +605,7 @@ run_supersession() {
   [[ "${wf}" =~ ^[0-9]+$ && "${number}" =~ ^[0-9]+$ && -n "${event}" && -n "${branch}" ]] \
     || return 2
   if [[ "${event}" == pull_request && ! "${prs}" =~ ^[0-9]+$ ]]; then
-    return 2
+    return 3
   fi
   gh api -X GET "repos/${repo}/actions/workflows/${wf}/runs" \
     -f branch="${branch}" -f event="${event}" -f per_page=100 \
@@ -611,8 +666,8 @@ main() {
   # `admit` holds `id<TAB>name<TAB>reason` until the supersession check below
   # has answered for the whole run.
   local -a admit=() rerun=() left=()
-  local id name verdict log ann step ncancelled overlap foreign rc
-  local refused=0 unanswered=0 not_considered=''
+  local id name verdict log ann step ncancelled overlap elapsed foreign rc
+  local refused=0 unanswered=0 unplaced=0 not_considered=''
   while IFS=$'\t' read -r id name; do
     [[ -n "${id}" ]] || continue
     log="${work}/${id}.log"
@@ -624,7 +679,7 @@ main() {
     fi
   done <"${work}/failed.tsv"
 
-  while IFS=$'\x1f' read -r id name step ncancelled overlap foreign; do
+  while IFS=$'\x1f' read -r id name step ncancelled overlap elapsed foreign; do
     [[ -n "${id}" ]] || continue
     # Judged for the attempt, not per job, and said once: a run-level cancel
     # leaves dozens of cancelled jobs, and one line each would bury the rest.
@@ -636,7 +691,7 @@ main() {
       not_considered="No cancelled job considered: ${ncancelled} jobs of this attempt were cancelled, which is what a run-level cancel (concurrency or a human) leaves."
       break
     fi
-    if ! verdict="$(judge_cancellation_shape "${step}" "${overlap}")"; then
+    if ! verdict="$(judge_cancellation_shape "${step}" "${overlap}" "${elapsed}")"; then
       left+=("${name} — ${verdict#*$'\t'}")
       continue
     fi
@@ -678,6 +733,10 @@ main() {
       1)
         left+=("${name} — classified as a runner loss, but a newer run for the same ref exists, and a re-run would join its concurrency group")
         ;;
+      3)
+        left+=("${name} — classified as a runner loss, but the run names no single open pull request, so whether a newer run for the same pull request exists cannot be established, and it was not re-run")
+        unplaced=1
+        ;;
       *)
         left+=("${name} — classified as a runner loss, but whether a newer run for the same ref exists could not be established, so it was not re-run")
         unanswered=1
@@ -714,6 +773,8 @@ main() {
   ((refused == 0)) || misconfig 'a sanctioned re-run was refused by the API'
   ((unanswered == 0)) \
     || misconfig 'the API did not answer a request a judgement needed; what it blocked was left red'
+  ((unplaced == 0)) \
+    || misconfig 'a runner loss in a pull_request run that names no single open pull request was left red: whether a newer run for the same pull request exists cannot be established'
 }
 
 # ---------------------------------------------------------------------------
@@ -722,7 +783,7 @@ main() {
 
 # Pinned by equality against the fixtures that actually ran, because a fixture
 # that stops running is the one way a deleted fixture reports success.
-readonly SELF_TEST_FIXTURES=89
+readonly SELF_TEST_FIXTURES=102
 
 # The shutdown line below is the ONLY re-typed copy of the signature in this
 # repository, and it is re-typed on purpose: these are the bytes CI run
@@ -789,11 +850,11 @@ self_test() {
     >"${tmp}/test-failure.log"
   _expect 1 '(2) a genuine test failure is left red' "${tmp}/test-failure.log"
 
-  # (3) A JOB-LEVEL TIMEOUT. `timeout-minutes` elapsed, so the runner cancels
-  #     the job and the tail reads like a runner loss to a careless eye — same
-  #     `The operation was canceled.`, same cancelled/skipped steps — and is
-  #     nothing of the sort. A lane that cannot finish inside its budget has
-  #     produced a result; re-running it hides that for another 45 minutes.
+  # (3) A JOB-LEVEL TIMEOUT line in the log. A lane that cannot finish inside
+  #     its budget has produced a result; re-running it hides that for another
+  #     45 minutes. This line's place in the log is NOT observed — the job
+  #     timeout is believed to be a server-written annotation — so this pins
+  #     only that the line, if it appears, refuses.
   printf '%s\n' \
     '2026-08-23T23:50:00.1000000Z Phase 4/4 — Driving test on emulator-5554' \
     '2026-08-23T23:51:00.2000000Z ##[error]The job running on runner GitHub Actions 5 has exceeded the maximum execution time of 45 minutes.' \
@@ -1478,6 +1539,33 @@ JSON
   _k "${d}/k5b.json"
   _check "$([[ "${rc}" == 0 && ! -s "${reruns}" ]] && echo 0 || echo 1)" \
          '(K5b) b2: an equal timestamp never qualifies'
+  # K5d — a job created in the second the gate ended was created by its end:
+  # the shape of a `verdict` that needs it (run 47413758834).
+  _variant "${d}/k1.json" "${d}/k5d.json" \
+    'if .id == 146268482065 then .created_at = "2026-12-07T09:30:45Z" else . end'
+  _k "${d}/k5d.json"
+  _check "$([[ "${rc}" == 0 && ! -s "${reruns}" ]] && echo 0 || echo 1)" \
+         '(K5d) b2: a job created in the second the gate ended never qualifies'
+  # K5e-K5g — the job cap, 360 for this step: a cancelled job that ran within a
+  # minute of it may have been the job timeout, whose wording is not relied on.
+  _variant "${d}/k1.json" "${d}/k5e.json" \
+    'if .id == 146268482034 then .started_at = "2026-12-07T03:31:46Z" else . end'
+  _k "${d}/k5e.json"
+  _check "$([[ "${rc}" == 0 ]] && _rerun_is 146268482034 && echo 0 || echo 1)" \
+         '(K5e) the cap: a second short of its last minute is still re-run'
+  _variant "${d}/k1.json" "${d}/k5f.json" \
+    'if .id == 146268482034 then .started_at = "2026-12-07T03:31:45Z" else . end'
+  _k "${d}/k5f.json"
+  _check "$([[ "${rc}" == 0 && ! -s "${reruns}" ]] \
+            && grep -q 'upgrade — it ran for its whole job budget, which is a result' "${sum}" \
+            && echo 0 || echo 1)" \
+         '(K5f) the cap: a job that reached its last minute is left red'
+  _variant "${d}/k1.json" "${d}/k5g.json" \
+    'if .id == 146268482034 then .started_at = "2026-12-07 09:00:10" else . end'
+  _k "${d}/k5g.json"
+  _check "$([[ "${rc}" == 0 && ! -s "${reruns}" ]] \
+            && grep -q 'its start or end time could not be read' "${sum}" && echo 0 || echo 1)" \
+         '(K5g) the cap: a start time that cannot be read is left red'
   # K5c — the one job that outlived the gate ended `skipped`: not a result, so
   # it proves nothing about the run being alive.
   _variant "${d}/k1.json" "${d}/k5c.json" \
@@ -1498,8 +1586,8 @@ JSON
   # K6b — c's `leave` rows, the one edit that narrows the class: such a step is
   # left red with its own reason.
   local leave_out="${d}/leave.out" leave_rc=0
-  ( blocked_step_decision() { printf 'leave\n'; }
-    judge_cancellation_shape 'Launch the candidate offline' 3 ) >"${leave_out}" || leave_rc=$?
+  ( blocked_step_decision() { printf 'leave 360\n'; }
+    judge_cancellation_shape 'Launch the candidate offline' 3 414 ) >"${leave_out}" || leave_rc=$?
   _ok "$([[ "${leave_rc}" == 1 ]] && grep -q 'a blocked step left to a human' "${leave_out}" \
           && echo 0 || echo 1)" "(K6b) c: a step marked \`leave\` is left red" "${leave_out}"
 
@@ -1514,6 +1602,16 @@ JSON
   mkdir -p "${kl}"
   grep -v 'The operation was canceled' "${d}/logs/146268482034.log" >"${kl}/146268482034.log"
   _k_log '(K7) d: no runner-written cancellation line — nothing re-run' 'no runner-written cancellation line'
+  # K7b/K7c — the line only QUOTED, as fixtures 7 and 7b for the shutdown class:
+  # mid-line in a step's echo, and a captured runner log a step printed.
+  { grep -v 'The operation was canceled' "${d}/logs/146268482034.log"
+    printf '%s\n' "2026-12-07T09:29:58.1191720Z ##[group]Run grep -c '${RUNNER_CANCEL_LINE}' /tmp/job.log"
+  } >"${kl}/146268482034.log"
+  _k_log '(K7b) d: the cancellation line quoted mid-line — nothing re-run' 'no runner-written cancellation line'
+  { grep -v 'The operation was canceled' "${d}/logs/146268482034.log"
+    printf '%s\n' "2026-12-07T09:29:58.1191720Z 2026-12-07T09:29:58.1191720Z ${RUNNER_CANCEL_LINE}"
+  } >"${kl}/146268482034.log"
+  _k_log '(K7c) d: a captured runner log printed by a step — nothing re-run' 'no runner-written cancellation line'
   { cat "${d}/logs/146268482034.log"
     printf '%s\n' '2026-08-23T23:51:00.2000000Z ##[error]The job running on runner GitHub Actions 5 has exceeded the maximum execution time of 45 minutes.'
   } >"${kl}/146268482034.log"
@@ -1550,6 +1648,17 @@ JSON
     "${d}/ann/146268482034.json" >"${ka}/146268482034.json"
   _k_ann '(K14) b3: no runner cancellation annotation — the list is not shown complete' 0 \
          'carry no runner'
+  # K14b-K14d — a timeout recorded as an annotation, matched anywhere in the
+  # message. The two job wordings are unverified examples, not observed here;
+  # the step one is job 145314202302's.
+  local tw
+  for tw in 'The job running on runner GitHub Actions 1000000123 has exceeded the maximum execution time of 360 minutes.' \
+            'The job has exceeded the maximum execution time of 6h0m0s' \
+            "The action 'Launch the candidate offline' has timed out after 183 minutes."; do
+    jq --arg m "${tw}" '[[.[0][], {"path":".github","start_line":1,"end_line":1,"annotation_level":"failure","title":"","message":$m}]]' \
+      "${d}/ann/146268482034.json" >"${ka}/146268482034.json"
+    _k_ann "(K14b) b3: a timeout annotation vetoes (${tw:0:24}…)" 0 'record a timeout'
+  done
   printf '%s\n' '<html>rate limited</html>' >"${ka}/146268482034.json"
   _k_ann '(K15) b3: annotations that do not parse re-run nothing, and exit 2' 2 'did not parse'
 
@@ -1745,8 +1854,11 @@ JSON
          '(R4) a newer run on the branch naming no pull request may be the same one: not re-run'
   jq '.pull_requests = []' "${tmp}/run.json" >"${d}/run-no-pr.json"
   _k "${d}/k1.json" "STUB_RUN_JSON=${d}/run-no-pr.json"
-  _check "$([[ "${rc}" == 2 && ! -s "${reruns}" ]] && echo 0 || echo 1)" \
-         '(R5) a pull_request run that names no pull request cannot be placed: nothing re-run, exit 2'
+  _check "$([[ "${rc}" == 2 && ! -s "${reruns}" ]] \
+            && grep -q 'the run names no single open pull request, so whether a newer run for the same pull request exists cannot be established' "${sum}" \
+            && grep -q 'a runner loss in a pull_request run that names no single open pull request was left red' "${out}" \
+            && ! grep -q 'the API did not answer' "${out}" && echo 0 || echo 1)" \
+         '(R5) a pull_request run that names no pull request cannot be placed: nothing re-run, exit 2, and said so'
   _runs "${d}/runs-page-without-self.json" \
     '[{"id":32672239999,"run_number":199,"event":"pull_request","head_branch":"feature","pull_requests":[{"number":83}]}]'
   _k "${d}/k1.json" "STUB_WF_RUNS_JSON=${d}/runs-page-without-self.json"
@@ -1777,10 +1889,10 @@ _workflow_check() { # <root> <mode> <py-file>
 import os, re, sys
 
 root, mode = sys.argv[1], sys.argv[2]
-rows = [r.split("|", 1) for r in os.environ["W_BLOCKED"].split("\n") if r]
+rows = [r.split("|", 2) for r in os.environ["W_BLOCKED"].split("\n") if r]
 installers = [re.compile(p) for p in os.environ["W_INSTALLERS"].split("\n") if p]
-declared = {name for _, name in rows}
-rerun = {name for decision, name in rows if decision == "rerun"}
+declared = {name for _, _, name in rows}
+rerun = {name for decision, _, name in rows if decision == "rerun"}
 wfdir = os.path.join(root, ".github", "workflows")
 problems, notes = [], []
 
@@ -1803,7 +1915,8 @@ def parse(path):
             continue
         m = re.match(r"^  ([A-Za-z0-9_-]+):\s*$", line)
         if m:
-            job = jobs.setdefault(m.group(1), {"name": None, "uses": None, "if": "", "needs": [], "steps": []})
+            job = jobs.setdefault(m.group(1), {"name": None, "uses": None, "if": "", "needs": [],
+                                               "timeout": None, "steps": []})
             field, step = None, None
             continue
         if job is None:
@@ -1817,6 +1930,8 @@ def parse(path):
                 job["uses"] = unq(val)
             elif field == "if":
                 job["if"] = val
+            elif field == "timeout-minutes":
+                job["timeout"] = unq(val)
             elif field == "needs" and val.strip():
                 job["needs"] = [unq(x) for x in val.strip().strip("[]").split(",") if x.strip()]
             continue
@@ -1917,14 +2032,30 @@ elif mode == "b2":
             if wf != f:
                 problems.append(f"{wf}:{key}: a called workflow's job can run past a cancellation; b2's proof covers only {f}'s own jobs")
                 continue
-            seen, todo = set(), list(jobs[key]["needs"])
-            while todo:
-                k = todo.pop()
-                if k not in seen:
-                    seen.add(k)
-                    todo += jobs.get(k, {}).get("needs", [])
-            for h in sorted(holders - seen):
+            # Direct needs only: nothing in the tree needs more, and it is stricter.
+            for h in sorted(holders - set(jobs[key]["needs"])):
                 problems.append(f"{f}:{key}: can run past a cancellation and does not need '{h}', which holds a declared step")
+
+elif mode == "caps":
+    # A cap is an integer, or `${{ <input> && N || M }}`, which can only be N
+    # or M; anything else cannot be bounded here.
+    caps = {}
+    for f, jobs in model.items():
+        for key, job in jobs.items():
+            if not any(st["name"] in declared for st in job["steps"]):
+                continue
+            t = job["timeout"] or ""
+            m = re.fullmatch(r"(\d+)", t) or re.fullmatch(r"\$\{\{\s*[\w.]+\s*&&\s*(\d+)\s*\|\|\s*(\d+)\s*\}\}", t)
+            if not m:
+                problems.append(f"{f}:{key}: its job timeout-minutes is not an integer this check can bound")
+                continue
+            low = min(int(x) for x in m.groups())
+            for st in job["steps"]:
+                if st["name"] in declared:
+                    caps[st["name"]] = min(caps.get(st["name"], low), low)
+    for _, cap, name in rows:
+        if name in caps and str(caps[name]) != cap:
+            problems.append(f"HOST_BLOCKED_STEPS gives '{name}' a job cap of {cap}; the smallest job holding it has {caps[name]}")
 
 print("\n".join(problems + notes))
 PY
@@ -1947,6 +2078,10 @@ _workflow_fixtures() { # <tmp>
     '(W7b) a declared step two calls deep still binds verdict'
     '(W8) the trigger runs for a cancelled run, with the token b3 reads annotations with'
     '(W8) …and a trigger narrowed back to failure fails it'
+    '(W7c) a called workflow gaining a failure() job fails W5'
+    '(W9) each declared step'\''s job cap is the smallest cap of the jobs holding it'
+    '(W9) …and a job cap changed in its workflow fails it'
+    '(W9) …and a job cap this check cannot bound fails it'
   )
   root="$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel 2>/dev/null)" || root=""
   if [[ -z "${root}" ]] || ! command -v python3 >/dev/null 2>&1; then
@@ -2003,6 +2138,14 @@ _workflow_fixtures() { # <tmp>
   _ok "$(_trigger "${root}" && echo 0 || echo 1)" "${labels[9]}"
   _mutant rerun-runner-losses.yml "s.replace(\" || github.event.workflow_run.conclusion == 'cancelled'\", '', 1)"
   _ok "$(_trigger "${m}" && echo 1 || echo 0)" "${labels[10]}"
+  _mutant e2e-profile.yml 's.replace("\n    runs-on:", "\n    if: failure()\n    runs-on:", 1)'
+  _w problem "${labels[11]}" "${m}" b2 "e2e-profile.yml:.*a called workflow's job can run past a cancellation"
+  _w clean "${labels[12]}" "${root}" caps
+  _mutant launch-gate-ios.yml 's.replace("\n    timeout-minutes: 360\n", "\n    timeout-minutes: 359\n", 1)'
+  _w problem "${labels[13]}" "${m}" caps "'Launch the candidate offline' a job cap of 360; the smallest job holding it has 359"
+  # shellcheck disable=SC2016 # a workflow expression, not a shell one
+  _mutant e2e-profile.yml 's.replace("\n    timeout-minutes: 113\n", "\n    timeout-minutes: ${{ inputs.cap }}\n", 1)'
+  _w problem "${labels[14]}" "${m}" caps "e2e-profile.yml:e2e_profile_android: its job timeout-minutes is not an integer this check can bound"
   return "${fails}"
 }
 

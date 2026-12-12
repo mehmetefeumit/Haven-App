@@ -1037,16 +1037,19 @@
 #     and a cancelled job a host-wide egress block cost its runner
 #     (docs/LAUNCH_GATE.md). The subject is another workflow's behaviour, so
 #     the fixtures are the proof, and they are adversarial by design: a
-#     genuine test failure, a job-level timeout, a step-level timeout, a
-#     concurrency cancellation, a human's cancellation, an unreadable log or
-#     annotation list and the signature merely QUOTED in a step's output must
-#     each stay red, the signature must exist in exactly one file, a run a
+#     genuine test failure, a step-level timeout, a job that ran to within a
+#     minute of its job cap (whatever the timeout's wording, which is not
+#     observed here), a timeout line or annotation, a concurrency
+#     cancellation, a human's cancellation, an unreadable log or annotation
+#     list and a runner line merely QUOTED in a step's output must each stay
+#     red, the signature must exist in exactly one file, a run a
 #     newer one superseded is never re-run, and driving the orchestrator with
 #     stubbed `gh`/`curl` over real job lists must re-run the runner's loss out
 #     of a mixed run and not the genuine failure. What the tree CAN hold, it
 #     does: the declared egress-blocked steps are exactly the steps that
-#     install a host-wide block, and every job that can run past a
-#     cancellation needs every job holding one. Widening any of that turns a
+#     install a host-wide block, each with the smallest job cap among the jobs
+#     holding it, and every job that can run past a cancellation needs every
+#     job holding one. Widening any of that turns a
 #     bounded re-run into the blanket retry tooling/e2e/ci/ios-flake-lib.sh
 #     exists to refuse.
 #
