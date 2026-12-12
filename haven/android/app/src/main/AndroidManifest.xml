@@ -30,6 +30,13 @@
     <uses-permission
         android:name="android.permission.FOREGROUND_SERVICE_LOCATION"
         android:minSdkVersion="29" />
+    <!-- workmanager_android declares this and types WorkManager's
+         SystemForegroundService (below) shortService for expedited and
+         long-running workers. Haven runs neither, so neither ships
+         (scripts/ci/check_apk_fgs_declarations.sh). -->
+    <uses-permission
+        android:name="android.permission.FOREGROUND_SERVICE_SHORT_SERVICE"
+        tools:node="remove" />
     <!-- Notification permission (Android 13+ / API 33) -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
@@ -170,6 +177,9 @@
         <service
             android:name="com.google.android.gms.metadata.ModuleDependencies"
             tools:node="remove" />
+        <service
+            android:name="androidx.work.impl.foreground.SystemForegroundService"
+            tools:remove="android:foregroundServiceType" />
         <!-- Don't delete the meta-data below.
              This is used by the Flutter tool to generate GeneratedPluginRegistrant.java -->
         <meta-data

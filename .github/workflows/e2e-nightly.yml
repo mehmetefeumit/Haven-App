@@ -25,8 +25,9 @@ name: E2E Nightly
 on:
   workflow_dispatch:
   schedule:
-    # Nightly at 03:00 UTC.
-    - cron: '0 3 * * *'
+    # Nightly at 03:17 UTC: off the hour, where scheduled runs queue
+    # hardest, and after soak-nightly.yml's job cap ends (that file's header).
+    - cron: '17 3 * * *'
 
 jobs:
   # The run's Android Gradle dependency set, which every Android lane needs and

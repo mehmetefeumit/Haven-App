@@ -494,8 +494,9 @@
 #     and the gate's
 #     RunnerTests step must fail a failed or empty run and scan its summary
 #     before printing it. Nothing is built for a tag before its predecessors'
-#     upgrade fixtures are found in the tree, and haven-core-suite keeps
-#     running the mixed-version exchange.
+#     upgrade fixtures are found in the tree, haven-core-suite keeps
+#     running the mixed-version exchange, and the iOS gate keeps its v0.1.19
+#     baseline leg, the last upgrade from a darwin 0.2.0 Keychain item.
 #
 #   Upgrade fixture present           scripts/ci/check_upgrade_fixture_present.sh
 #     Only the self-test runs here; release-build.yml runs the check on the
@@ -533,6 +534,15 @@
 #     and the app manifest removes image_picker's Play Services marker.
 #     Self-test on the same v0.1.13/v0.1.14 dumps, which shipped ML Kit; the
 #     real run is on every APK the Android launch gate tests.
+#
+#   Foreground-service declarations   scripts/ci/check_apk_fgs_declarations.sh
+#     workmanager_android declares FOREGROUND_SERVICE_SHORT_SERVICE and types
+#     WorkManager's SystemForegroundService shortService; Haven runs no
+#     expedited or foreground worker, and the manifest removes both. Static
+#     here: the source manifest keeps both removals. Self-test on a real aapt2
+#     dump of v0.1.19's release APK; the real run is on every APK the Android
+#     launch gate tests, whose FOREGROUND_SERVICE* permissions and
+#     location-typed services must be exactly the listed ones.
 #
 #   Vendored packages current         scripts/ci/check_vendored_current.sh
 #     A vendored copy (third_party/geolocator_android) is invisible to
@@ -1168,6 +1178,14 @@ jobs:
         run: |
           bash scripts/ci/check_ucrop_runtime_deps.sh --self-test
           bash scripts/ci/check_ucrop_runtime_deps.sh
+
+      # The release manifest half runs in the Android launch gate, on the APK
+      # it launched.
+      - name: Foreground-service declarations (static + self-test)
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: |
+          bash scripts/ci/check_apk_fgs_declarations.sh --self-test
+          bash scripts/ci/check_apk_fgs_declarations.sh
 
       # The guard above is four greps and a brace-slicer over Kotlin, so its
       # fixtures pin one mutation per link — a registration moved out of
@@ -2912,8 +2930,9 @@ jobs:
 
       # The iOS launch gate's runner, against stubbed simctl/xcodebuild/pf/gh:
       # each verdict keeps its own exit code (a crash, a hung test, a corrupt
-      # or yanked predecessor, egress that is not blocked, no test started),
-      # and nothing reaches the output before the log-privacy gate.
+      # or yanked predecessor or baseline, egress that is not blocked, no test
+      # started), the baseline leg runs only below the upgrade source, and
+      # nothing reaches the output before the log-privacy gate.
       - name: E2E harness self-test (iOS launch gate)
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         run: bash tooling/e2e/ci/run-launch-gate-ios.sh --self-test
@@ -2925,6 +2944,16 @@ jobs:
       - name: E2E harness self-test (iOS simulator boot)
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         run: bash tooling/e2e/ci/boot-ios-sim.sh --self-test
+
+      # The lanes' simulator checkpoint, against a stubbed xcrun: a Booted
+      # device passes untouched; one found down at the job's FIRST checkpoint
+      # (CI jobs 148051403237, 141021681153) is booted again once, in order,
+      # with a hung wait cut at its bound and nothing it started left alive;
+      # one found down at any later checkpoint is never repaired; and no line
+      # names the device.
+      - name: E2E harness self-test (iOS simulator checkpoint)
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash tooling/e2e/ci/ios-sim-lib.sh --self-test
 
       # The Android launch gate's runner against a stubbed adb: a crash at
       # launch, a restart or ANR mid-journey, Intro after a relaunch, a name

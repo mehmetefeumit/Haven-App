@@ -624,9 +624,11 @@ delivered). `ungated_control` runs the arm with no gate: the gate never fires
 and the second Welcome is delivered, so the arm is rc 3. Both run on every
 push as `tests/oracles.rs` (`s27_gated_inbox_welcome_holds`,
 `s27_an_inbox_nothing_gates_proves_nothing`, the `soak-tooling` job). The arm
-is `weekly`-only, by price: priced in the nightly it is 6 266.75 s of 6 240,
-and the next whole minute would move the nightly job cap to 157 minutes, onto
-`e2e-nightly.yml`'s 03:00 start (`soak-nightly.yml`). Returning it to the
+is `weekly`-only. It went there by price: in the nightly it was 6 266.75 s of
+6 240, and the next whole minute would have moved the nightly job cap onto
+`e2e-nightly.yml`'s start. Since the random phase's reads were priced the
+nightly's budget is 6 360 s, and the arm (35.75 s at the nightly's tick) would
+make the priced nightly 6 354.75 s of it, with no raise. Returning it to the
 nightly is the owner's call. O7 judges an invitee's inbox by the list the
 device holds, which an arm may widen (`oracle/planes.rs`).
 
@@ -673,11 +675,13 @@ Add is confirmed in its own call, nothing is held, rc 3. Each arm pays one
 round trip per bounded wait it makes — the Welcome, every member reaching the
 joiner's epoch, the closing round, and the absent member's own catch-up —
 so the derived bounds at the weekly's tick are 72.75 s, 74.75 s and 96.75 s
-(244.25 s in all). The three are `weekly`-only, by price: the nightly has 9 s
-of slack, below even the cheapest of them, and the nightly's budget cannot
-rise a minute without moving its job cap onto `e2e-nightly.yml`'s 03:00 start
-(`soak-nightly.yml`), and the PR lane has 3 s; returning any to the nightly
-is the owner's call, as S27's is. Swept on every push by `tests/oracles.rs`.
+(244.25 s in all), the same at the nightly's. The three are `weekly`-only, by
+price: the nightly has 41 s of slack, below even the cheapest of them, and the
+PR lane 19.25 s. A minute more of nightly budget (6 420 s) would hold the
+cheapest and four (6 600 s) all three, moving the job cap with it to 159 or 162
+minutes — a run started at 00:23 then ends by 03:02 or 03:05, before
+`e2e-nightly.yml`'s 03:17 (`soak-nightly.yml`). Returning any to the nightly is
+the owner's call, as S27's is. Swept on every push by `tests/oracles.rs`.
 
 ### S29: a circle of fifty
 
@@ -771,13 +775,78 @@ is charged one connect and one acknowledgement window, haven-core's
 provoke (`bounds::faulted_location_send`, 10 s); the wait on a held seal is
 unpriced, as the probe's identical waits are, because on a loopback relay it
 ends when a replay does. One per relay rather than one per fault, because
-that is what the nightly's slack held (29 s, 9 s after); a send per fault
-would raise the nightly's budget, which the 03:00 `e2e-nightly.yml` start
-leaves to the owner. The slots without a send draw from the rest of the
+that is what the nightly's slack held when sends were priced (29 s, 9 s
+after). The slots without a send draw from the rest of the
 palette (`generator::READ_FAULTS`: a store wipe, a forged `CLOSED`, a notice,
 doubled events, reversed pages), so every schedule of two or more faults
 carries a write fault with its send and a read fault, the `pr` profile's
 included.
+
+A read fault needs reading, and the slot gave it none until 2026-12-06: a slot
+ticks from a fault to its heal in microseconds with nothing subscribing, so a
+forged `CLOSED` (either prefix), doubled events and reversed pages were applied
+and healed with no `REQ` and no page in between. Measured on the nightly with
+the faulted plane's ledger read at apply and at heal (seeds 1, 2, 3 and 5):
+`REQ`s, `CLOSED`s, `EOSE`s and `EVENT` frames identical across each of the
+four, where a swallowed `OK` beside them carried its send. A store wipe and a
+notice act at their apply — the store is gone, the frame is on every live
+socket, and the apply fails if no socket took it — and need no read. So each of
+the four (`generator::REQ_FAULTS`) carries a read (`Op::Read`, drawn device and
+world circle) on its tick, after it in the op list, which the driver makes
+before a later tick can heal anything (`nemesis::read`): the reader pauses,
+two fixes a peer seals are stored on the faulted relay ALONE, and the reader
+resumes and takes in its replay as a scheduled `come-online` does — S19's and
+S25's move, through the product's own receive plane and foreground entry. No
+other relay holds the fixes, so whatever brings them in went through the fault.
+Met is read off the reader's own endpoint in the plane's ledger: a `CLOSED`
+with the fault's prefix, both fixes written twice, or one page holding both
+released backwards. The floor declares one canary per `REQ` fault the
+schedule drew — from the fault, not the read, so a schedule that lost its read
+still owes it — caught only by a read that met it; an unmet one leaves the
+phase rc 3 (`driver::tests::a_req_fault_no_read_met_turns_the_walk_unusable_and_one_a_read_met_does_not`),
+and so does a read made only after its fault healed, which nothing can meet
+(`driver::tests::a_read_made_that_did_not_meet_its_fault_turns_the_walk_unusable`).
+The read heals its fault the moment it is met — at once when the resume met
+it, otherwise at the end of the entry pass, so at most the backlog wait and the
+entry pass (5 + 13 s) after any refusal — and the product re-issues a refused
+`REQ` no sooner than 22.5 s after the refusal, so the re-issue finds the relay
+healed (`nemesis::read`'s own test holds the inequality). Left to the slot's
+heal tick, the fault would stand through the resume's ladder, the backlog wait
+and the entry pass, up to 27 s, and the re-issue could be refused again.
+The outcome is graded beside the slot's probe round: every fix reaches the
+reader's application exactly once, within `round_trip(Throttled)` of the resume
+for a refusal (the product re-issues it after its throttle backoff, and Rule 12
+makes the refused relay owe what it held) and S19's reordering bound
+(`round_trip(Undisturbed)` plus the subscribe ladder) for a doubled or reversed
+page; a fix that never arrives is `held-event-lost` and one that arrives twice
+`held-event-repeated`, both rc 1. Which of Rule 12's mechanisms delivers a
+refused relay's fixes — the re-issued `REQ` from its floor or the entry pass's
+refetch by id — is not told apart here; S25 and S17 grade the floor and the
+backoff themselves. The peer seals its fixes before the reader pauses and,
+as a send does, waits out a hold on unread input first (bounded at
+`round_trip(Reconnect)`, unpriced as the send's and the probe's identical waits
+are); a hold that outlives the bound leaves the read unmade, the reader
+untouched and its fault unmet, so the phase is rc 3 — what never ends there is
+O2's to grade at the teardown round, over every device.
+
+**The read is priced.** Its arrival wait runs inside the slot's probe round:
+it is collected beside it, and both read bounds sit inside the
+`round_trip(Reconnect)` that round is priced at (`nemesis::read`'s own test); a
+refusal slot's backoff, 22.5–37.5 s, falls inside it too. What comes before it
+is priced on its own (`nemesis::read::cost`): the pause's settle (8 s, the
+commit settle window, which the fault phase reaches only from the world's
+build), the resume's subscribe ladder (9 s), the met check (the 9 s ladder,
+spent only by a read whose resume did not meet the fault), the backlog wait
+(5 s) and the entry pass (`round_trip(Undisturbed)`, 13 s) — 44 s a read. Which slot draws a `REQ` fault is
+the seed's, so `tests/budget.rs` charges every slot that draws from
+`READ_FAULTS` — one per relay plane, and no seed draws more reads than that:
+44 s on `pr`, 88 s on the nightly and 132 s on the weekly. With them the priced
+work plus margin is 1 360.75 s on `pr` and 6 319 s on the nightly, so each
+budget rose to the next whole minute, 1 380 s and 6 360 s, and its deadline,
+drive step cap and job cap with it (`soak-core.yml`: 24 m and 26 on `pr`, whose
+job cap of 65 already sits above its 61 minutes of step caps; 116 m, 120 and
+158 on the nightly). The weekly's 16 200 s holds its 11 354.75 s unchanged. The
+peer's wait on a held seal stays unpriced, as a send's is.
 
 A COMMIT during a random fault is not scheduled. Its outcome is a function of
 the fault class — rolled back on a proven refusal, pending and re-sent on the
@@ -936,11 +1005,12 @@ and `relay_health()` reports every expected REQ live. It is swept, and it runs
 in the NIGHTLY as the burial arm's control — the same world and every step but
 the cap, so a night that holds it says the live plane serves a commit under
 forgeries at all, which is the premise the burial arm rests on. The priced
-nightly plus its margin is 6 191 s of 6 240 (`tests/budget.rs` is the gate;
+nightly plus its margin is 6 319 s of 6 360 (`tests/budget.rs` is the gate;
 the budget was raised from 4 800 when S16 `processed-ids-growth` joined, from
 4 860 when R4 returned the burial to the nightly beside the recorded arm and
-S20's two pile-ups, and from 5 100 when S26 joined, with the deadline, the step
-cap and the job cap that move with it: 114 m, 118, 156; W9p's re-pricing onto
+S20's two pile-ups, from 5 100 when S26 joined, and from 6 240 when the random
+phase's reads were priced, with the deadline, the step cap and the job cap that
+move with it: 116 m, 120, 158; W9p's re-pricing onto
 the driver's own waits lowered the run and left the budget, which moves only
 when the run outgrows it).
 Measured 2026-10-26 in `cargo test`, ten runs each, all green: the burial
@@ -1485,30 +1555,31 @@ Three numbers that are easy to conflate, and are not the same thing:
 
 | Number | What it is |
 |---|---|
-| **1320 s** (`pr`) | the RUN budget: the work the profile TOML declares — the ARMS *and* the background nemesis phase the driver walks before them. `tests/budget.rs` proves Σ(derived deadline of every declared arm) + Σ(one graded round per scheduled probe, one connect and acknowledgement window per location sent into a fault, plus the teardown round) + margin fits it |
-| **23m** | the inner DEADLINE, the budget plus twice the margin so a hung run is killed with time left to finalise. `run-with-deadline.sh` prints which bound fired and its number, where a bare `timeout` would leave an anonymous 124 |
-| **25 / 65 min** | the drive step's cap and the job's |
+| **1380 s** (`pr`) | the RUN budget: the work the profile TOML declares — the ARMS *and* the background nemesis phase the driver walks before them. `tests/budget.rs` proves Σ(derived deadline of every declared arm) + Σ(one graded round per scheduled probe, one connect and acknowledgement window per location sent into a fault, a read's pause, resume, met check and entry per slot that may read into a `REQ` fault, plus the teardown round) + margin fits it |
+| **24m** | the inner DEADLINE, the budget plus twice the margin so a hung run is killed with time left to finalise. `run-with-deadline.sh` prints which bound fired and its number, where a bare `timeout` would leave an anonymous 124 |
+| **26 / 65 min** | the drive step's cap and the job's |
 
 **Why the ceiling sits so far above the measured run (D4).** A healthy `pr` run
-measures about **seventy seconds** (the CI step, 71 s, 2026-11-29); the budget above is **1 320**. The two are
+measures about **seventy seconds** (the CI step, 71 s, 2026-11-29); the budget above is **1 380**. The two are
 not in tension, because a derived bound is only ever PAID when something fails
-to happen. The arms cost ~261 s of bound and the background schedule ~1 026 s —
+to happen. The arms cost ~261 s of bound and the background schedule ~1 070 s —
 five graded probe rounds at the pool's own 123-second reconnect ladder, one
-location sent into a fault (10 s) and the teardown sweep — and every one of those seconds is a ceiling on a wait that
+location sent into a fault (10 s), one read into a `REQ` fault (44 s) and the
+teardown sweep — and every one of those seconds is a ceiling on a wait that
 normally returns in milliseconds. Pricing the phase at anything less would be
 asserting a bound the product does not have, which is the one thing this table
 may not do.
 
 The cost of the wider ceiling is therefore not lane time. It is **how long a
-HUNG run blocks a pull request before it is reaped**: 23 minutes instead of 6.
+HUNG run blocks a pull request before it is reaped**: 24 minutes instead of 6.
 Nothing else changes — the p95 stays at build + ~70 s, and what names WHAT went
 wrong is still the rig's rc taxonomy, never the deadline.
 
 **Recorded, for the lane's owner:** the `pr` job cap sits at **65**, above the
-sum of its step caps (10 scanner + 25 rig build + 25 drive = 60), so the
-drive's own 23-minute deadline is what reaps a hung run rather than the job's
+sum of its step caps (10 scanner + 25 rig build + 26 drive = 61), so the
+drive's own 24-minute deadline is what reaps a hung run rather than the job's
 anonymous timeout — which is the outcome the ordering rules exist to prevent.
-The other two jobs are the same shape (156 against 153, 355 against 340). What
+The other two jobs are the same shape (158 against 155, 355 against 340). What
 is still missing is C6's other term: job cap ≥ Σ step caps **+ declared
 uncapped minutes**, and that declaration has to be MEASURED. C6 therefore
 deliberately does not cover the soak jobs yet (see "Two decisions inside those
@@ -1524,9 +1595,9 @@ can finalise — reads as an anonymous timeout.
 `timeout` around the rig itself. `check_e2e_lane_budget.sh` prices a lane as
 (the sum of its bounded waits + a flat 180 s unbounded-work allowance it
 declares once for every lane) and refuses a deadline below that, so an inner
-bound large enough to let a healthy run finish — the 1320 s budget — cannot sit
-under the 1380 s deadline: with the allowance it prices the lane at 1500 s and
-would force the deadline to about 25 m for no diagnostic gain, since the rig's
+bound large enough to let a healthy run finish — the 1380 s budget — cannot sit
+under the 1440 s deadline: with the allowance it prices the lane at 1560 s and
+would force the deadline to about 26 m for no diagnostic gain, since the rig's
 own rc taxonomy is what names WHAT went wrong and a deadline only ever names
 THAT it hung. The
 `cargo run` is unbounded work that is not a wait, so the budget guard prices it

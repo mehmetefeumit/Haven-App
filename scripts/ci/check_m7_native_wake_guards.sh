@@ -1548,11 +1548,12 @@ done
 # ---------------------------------------------------------------------------
 wfb="$(first_code_line 'WidgetsFlutterBinding.ensureInitialized()' "$WORKER")"
 dpr="$(first_code_line 'DartPluginRegistrant.ensureInitialized()' "$WORKER")"
-exec_task="$(first_code_line 'Workmanager().executeTask' "$WORKER")"
+# A call, never the helper's own `void executeWakeTask(` definition line.
+exec_task="$(first_code_line_e '^[[:space:]]*executeWakeTask\(' "$WORKER")"
 if [[ -z "$wfb" || -z "$dpr" || -z "$exec_task" ]]; then
-  fail "callbackDispatcher missing (in code) WidgetsFlutterBinding (${wfb:-absent}) / DartPluginRegistrant (${dpr:-absent}) / executeTask (${exec_task:-absent}) (reverted-draft bug #1)"
+  fail "callbackDispatcher missing (in code) WidgetsFlutterBinding (${wfb:-absent}) / DartPluginRegistrant (${dpr:-absent}) / executeWakeTask (${exec_task:-absent}) (reverted-draft bug #1)"
 elif ! { [[ "$wfb" -le "$dpr" ]] && [[ "$dpr" -le "$exec_task" ]]; }; then
-  fail "callbackDispatcher order wrong: WidgetsFlutterBinding(L$wfb) -> DartPluginRegistrant(L$dpr) -> executeTask(L$exec_task) must be non-decreasing (bug #1)"
+  fail "callbackDispatcher order wrong: WidgetsFlutterBinding(L$wfb) -> DartPluginRegistrant(L$dpr) -> executeWakeTask(L$exec_task) must be non-decreasing (bug #1)"
 fi
 
 # ---------------------------------------------------------------------------

@@ -130,7 +130,7 @@ platform secure storage:
 | `rusqlite` | 0.40.1 | SQLite bindings | https://github.com/rusqlite/rusqlite |
 | `libsqlite3-sys` | 0.38.1, git `5ae7fdf` | SQLCipher 4.17 (bundled, vendored OpenSSL) | https://github.com/rusqlite/rusqlite |
 | `nostr` / `nostr-sdk` | 0.44 | Nostr keys, NIP-44, NIP-59 | https://github.com/rust-nostr/nostr |
-| `flutter_secure_storage` | ≥10.0.0 | OS-backed secret storage (Dart) | https://github.com/juliansteenbakker/flutter_secure_storage |
+| `flutter_secure_storage` | 11.2.x (iOS implementation `flutter_secure_storage_darwin` ≥0.4.3) | OS-backed secret storage (Dart) | https://github.com/juliansteenbakker/flutter_secure_storage |
 
 ## 7. iOS export-compliance declaration
 

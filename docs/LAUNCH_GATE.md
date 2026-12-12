@@ -126,6 +126,24 @@ violation is rc 1; an input that proves nothing is rc 2. `repo-guards.yml` runs
 its `--self-test`. What the receiver then DOES on a device is the
 `e2e-android-resume.yml` lane's.
 
+### 1d. Foreground-service declarations — `scripts/ci/check_apk_fgs_declarations.sh`
+
+Added with workmanager 0.10.10, whose `workmanager_android` declares
+`FOREGROUND_SERVICE_SHORT_SERVICE` and types WorkManager's
+`SystemForegroundService` `shortService` for expedited and long-running
+workers. Haven runs neither, so the app manifest removes the permission
+(`tools:node="remove"`) and the type (`tools:remove`). The same step reads
+every release APK's merged manifest and checks: M1, the `FOREGROUND_SERVICE*`
+permissions, matched by name, are exactly `FOREGROUND_SERVICE` and
+`FOREGROUND_SERVICE_LOCATION`; M2, the location-typed services are exactly
+`flutter_foreground_task`'s `ForegroundService` and geolocator's
+`GeolocatorLocationService`, and `SystemForegroundService` carries no
+`foregroundServiceType`. A violation is rc 1; a dump with no service is rc 2.
+`repo-guards.yml` runs the static check (both removals are in the source
+manifest) and `--self-test`, over a real aapt2 dump of v0.1.19's release APK
+and mutations of it that plant the permission, the `shortService` type and a
+third location service, or drop one.
+
 ### 2. The launch — `tooling/e2e/ci/run-launch-gate-android.sh`
 
 On an api-34 `default` (AOSP, no Google Play services) and an api-35
@@ -565,6 +583,7 @@ runs is the candidate started by the OS through its production `main()`.
 | fresh | `testFreshInstallThenColdRelaunch` | uninstall, simulator keychain reset, install; Intro → Create → a terminal screen; `terminate()` + `launch()` returns to the same terminal (never Intro) and, when setup is held, the create screen restores the display name the first run saved |
 | upgrade source | `testOnboardUpgradeSource` | after another uninstall and keychain reset (so it creates its own identity), the previous release's simulator build onboards offline in its own words |
 | upgrade | `testUpgradedCandidateRelaunch` | the candidate installed over it (the installed executable's sha256 equals the candidate's) opens on the same terminal screen with the same name |
+| baseline source, baseline | `testOnboardUpgradeSource`, `testUpgradedCandidateRelaunch` | the same two runs from [the baseline](#the-baseline), v0.1.19, when the previous release is newer than it |
 
 The journey is a state machine over labels read from the ARB of the build being
 driven (`TEST_RUNNER_GATE_*`): the candidate's from the checked-out
@@ -678,12 +697,37 @@ release before it is what iOS users upgrade from.
 
 A download that does not match its checksum (release-build.yml verified the
 pair before attaching it) and a simulator that refuses to install the build are
-infrastructure (rc 3). An asset that does not unpack to one simulator
+infrastructure (rc 3). A `.sha256` that is not one SHA-256 line naming
+`app-ios-simulator.zip` alone, an asset that does not unpack to one simulator
 `Runner.app` of Haven's bundle id, a tag whose ARB lacks a journey label, or a
 build that installs but does not onboard offline is rc 4 — upgrade source
 unusable: yank it for `ios`. If no eligible release carries the pair, the run
 ends rc 5 after the fresh legs passed and the job succeeds with a notice:
 expected until the first release that publishes the asset.
+
+### The baseline
+
+`BASELINE_TAG` in the runner, v0.1.19: the last release whose iOS build stored
+the identity key through flutter_secure_storage_darwin 0.2.0. Every build since
+the move to flutter_secure_storage 11.x finds such a Keychain item only through
+darwin's legacy `kSecAttrAccessControl` fallback (0.4.1+), and once the
+previous release is itself an 11.x build the upgrade leg stores no such item,
+so the baseline leg is what keeps reading one. It is the upgrade leg again
+(`baseline-source`, then `baseline`, each from its own uninstall, keychain
+reset and salt), after the upgrade leg passed. It runs when the predecessor is
+newer than v0.1.19, so it is skipped, with a summary line saying why, while
+v0.1.19 *is* the previous release (true until the first 11.x release ships), on
+a candidate tag at or before it, and when there is no usable upgrade source.
+`check_release_launch_gated.sh` G14 holds the tag and the call.
+
+Its asset is fetched by tag with the predecessor's checks, before egress is
+blocked. A download that does not match its checksum is infrastructure (rc 3,
+before any leg runs). A `.sha256` that does not name the zip alone, an asset
+that does not unpack to one simulator `Runner.app`, an ARB missing a journey
+label, or a build that does not onboard offline is rc 4, after the legs before
+it ran: re-pin `BASELINE_TAG` to an
+older release whose identity is still a darwin 0.2.0 item, never to a newer
+one. A baseline yanked for `ios` or `all` is rc 2.
 
 ### Offline
 
@@ -705,9 +749,9 @@ runner sees and again by the workflow's `if: always()` step.
 |---|---|---|
 | 0 | every leg passed | green |
 | 1 | the candidate failed (product); also a leak the log-privacy gate contained | red |
-| 2 | misuse, or a missing or malformed yanked-release list | red |
+| 2 | misuse, a missing or malformed yanked-release list, or a baseline yanked for iOS | red |
 | 3 | infrastructure | red, after at most one retry |
-| 4 | the predecessor cannot be the upgrade source | red |
+| 4 | the predecessor, or the baseline, cannot be the upgrade source | red |
 | 5 | fresh legs passed; no iOS predecessor build | green, with a notice |
 
 A second attempt runs only on rc 3 and only when the first attempt's

@@ -58,6 +58,12 @@
 #      transcript, before that transcript's scan, in a step that is neither
 #      conditional nor continue-on-error: the exchange is no cargo test, so
 #      nothing else notices a step that stops running it.
+#   G14 the iOS gate's runner pins its baseline at v0.1.19 — the last release
+#      whose iOS build stored the identity key through
+#      flutter_secure_storage_darwin 0.2.0, which every later build reads only
+#      through darwin's legacy Keychain fallback — in one uncommented
+#      `readonly BASELINE_TAG='v0.1.19'`, and its main() runs the baseline leg
+#      once: after the first 11.x release the upgrade leg stores no such item.
 #
 # G4 and G9 read a script only from a step's `run:` line whose whole command is
 # `bash <script> <args>` (no prefix, and no `||`, `&&`, `;`, pipe, subshell or
@@ -81,11 +87,12 @@ readonly LAUNCH_GATE_IOS_REL='.github/workflows/launch-gate-ios.yml'
 readonly SDK_CHECK_REL='scripts/ci/check_ios_app_sdk.sh'
 readonly BUILD_CHECK_REL='.github/workflows/build-check.yml'
 readonly RUST_CHECK_REL='.github/workflows/rust-check.yml'
+readonly IOS_RUNNER_REL='tooling/e2e/ci/run-launch-gate-ios.sh'
 # What makes a job an Apple-toolchain job (G10): it builds for iOS or boots a
 # simulator. Read from lines that are neither comments nor a --self-test.
 export APPLE_BUILD_ERE='boot-ios-sim\.sh|flutter build (ios|ipa)|build_release\.sh ipa|xcodebuild|aarch64-apple-ios'
 # Pinned, because a mutation that stops running is a deleted check.
-readonly SELF_TEST_MUTATIONS=85
+readonly SELF_TEST_MUTATIONS=91
 
 # The block of one top-level job (`  <key>:` up to the next one).
 job_block() { # <workflow> <job key>
@@ -184,11 +191,11 @@ toolchain_of() { # <workflow> <job key>
 check() { # <root>
   local root="$1" rel="$1/${RELEASE_REL}" ci="$1/${CI_REL}" verdict="$1/${VERDICT_REL}"
   local lg="$1/${LAUNCH_GATE_IOS_REL}" sdk="$1/${SDK_CHECK_REL}" bc="$1/${BUILD_CHECK_REL}"
-  local rc="$1/${RUST_CHECK_REL}"
+  local rc="$1/${RUST_CHECK_REL}" ios_runner="$1/${IOS_RUNNER_REL}"
   local f errs=0 key publishers ios_jobs writers builders roots
   local upload='^[[:space:]]*(-[[:space:]]+)?run:[[:space:]]+bundle exec fastlane ios upload'
   local drive='^[[:space:]]*command:[[:space:]]+bash tooling/e2e/ci/run-launch-gate-ios\.sh '
-  for f in "${rel}" "${ci}" "${verdict}" "${lg}" "${sdk}" "${bc}" "${rc}"; do
+  for f in "${rel}" "${ci}" "${verdict}" "${lg}" "${sdk}" "${bc}" "${rc}" "${ios_runner}"; do
     [[ -r "${f}" ]] || { echo "ERROR: ${f#"${root}"/} not found" >&2; return 2; }
   done
   err() { echo "FAIL $1" >&2; errs=$((errs + 1)); }
@@ -409,8 +416,18 @@ check() { # <root>
     END { exit !(p && r && s && p < r && r < s) }' <<<"${suite}" \
     || err "G13: haven-core-suite must build the release peers, then run the exchange, then scan the transcript"
 
+  [[ "$(grep -E '^[[:space:]]*readonly[[:space:]]+BASELINE_TAG=' "${ios_runner}")" == "readonly BASELINE_TAG='v0.1.19'" ]] \
+    && [[ "$(grep -cE '(^|[^#[:alnum:]_])BASELINE_TAG=' "${ios_runner}")" == 1 ]] \
+    || err "G14: run-launch-gate-ios.sh must pin its baseline in exactly one line, readonly BASELINE_TAG='v0.1.19'"
+  awk '
+    /^main\(\) \{/ { m = 1; next }
+    m && /^}/ { m = 0 }
+    m && /^[[:space:]]+leg_upgrade baseline "\$\{BASELINE_TAG\}" / { n++ }
+    END { exit n != 1 }' "${ios_runner}" \
+    || err "G14: run-launch-gate-ios.sh main() must run leg_upgrade baseline from BASELINE_TAG once"
+
   (( errs == 0 )) || return 1
-  echo "release launch gates wired (G1-G13)"
+  echo "release launch gates wired (G1-G14)"
 }
 
 self_test() {
@@ -421,6 +438,8 @@ self_test() {
     cp "${REPO_ROOT}"/.github/workflows/*.yml "${tmp}/r/.github/workflows/"
     cp "${REPO_ROOT}/${VERDICT_REL}" "${tmp}/r/${VERDICT_REL}"
     cp "${REPO_ROOT}/${SDK_CHECK_REL}" "${tmp}/r/${SDK_CHECK_REL}"
+    mkdir -p "${tmp}/r/$(dirname "${IOS_RUNNER_REL}")"
+    cp "${REPO_ROOT}/${IOS_RUNNER_REL}" "${tmp}/r/${IOS_RUNNER_REL}"
   }
   expect() { # <label> <want rc> <file rel> <sed program or ''>
     fresh
@@ -513,6 +532,12 @@ self_test() {
   expect "the exchange writes a transcript nothing scans" 1 "${RUST_CHECK_REL}" 's/(mixed_version_exchange\.sh run .*)haven-core-suite-cargo-test\.log"$/\1other.log"/'
   expect "the scan reads another transcript" 1 "${RUST_CHECK_REL}" 's/--sink rust-test="\$\{RUNNER_TEMP\}\/haven-core-suite-cargo-test\.log"/--sink rust-test="${RUNNER_TEMP}\/elsewhere.log"/'
   expect "the exchange runs after the scan" 1 "${RUST_CHECK_REL}" '/^      - name: Mixed-version exchange$/,/mixed_version_exchange\.sh run /{H;d}; /--sink rust-test="\$\{RUNNER_TEMP\}\/haven-core-suite-cargo-test\.log"$/G'
+  expect "the iOS baseline is re-pinned" 1 "${IOS_RUNNER_REL}" "s/^readonly BASELINE_TAG='v0\.1\.19'$/readonly BASELINE_TAG='v0.1.20'/"
+  expect "the iOS baseline pin is dropped" 1 "${IOS_RUNNER_REL}" '/^readonly BASELINE_TAG=/d'
+  expect "the iOS baseline is overridden later" 1 "${IOS_RUNNER_REL}" "s/^(readonly PF_ANCHOR=.*)$/\1\nBASELINE_TAG='v0.1.20'/"
+  expect "the iOS baseline yields to the environment" 1 "${IOS_RUNNER_REL}" "s/^readonly BASELINE_TAG='v0\.1\.19'$/readonly BASELINE_TAG=\"\$\{HAVEN_BASELINE:-v0.1.19\}\"/"
+  expect "the iOS baseline leg is commented out" 1 "${IOS_RUNNER_REL}" 's/^(    )(leg_upgrade baseline )/\1# \2/'
+  expect "the iOS baseline leg is dropped" 1 "${IOS_RUNNER_REL}" '/^    leg_upgrade baseline /d'
   expect "the peer is built after the exchange" 1 "${RUST_CHECK_REL}" '/^      - name: Build the release peer$/,/mixed_version_exchange\.sh peers /{H;d}; /mixed_version_exchange\.sh run /G'
   # A mutation whose sed matches nothing leaves rc 0 and fails above; this
   # catches a case that stopped running at all.
