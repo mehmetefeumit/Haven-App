@@ -170,6 +170,14 @@ updates:
       - dependency-name: "cgka-*"
       - dependency-name: "storage-sqlite"
       - dependency-name: "transport-nostr-*"
+      # async-wsocket, under nostr-relay-pool (haven-core) and
+      # nostr-relay-builder (tooling/e2e/local-relay), resolves
+      # tokio-tungstenite 0.26; both roots declare it only because that adds no
+      # crate, so it moves with the nostr stack. Alone, a bump puts a second
+      # tungstenite in the graph and breaks local-relay's error match (0.29's
+      # `Error::Utf8(String)`). Cargo counts 0.y as the major: 0.27 on is held.
+      - dependency-name: "tokio-tungstenite"
+        update-types: ["version-update:semver-major"]
       # Majors that need a code migration Dependabot cannot write: ignored
       # until a human migrates them. Remove an entry once its migration lands.
       #   keyring 1.x: the store constructors and CredentialStoreApi changed
@@ -237,6 +245,9 @@ updates:
         update-types: ["version-update:semver-major"]
       - dependency-name: "very_good_analysis"
         update-types: ["version-update:semver-major"]
+      #   latlong2 is 0.x and pub, unlike cargo, has no 0.y rule: this holds
+      #   back 1.0, not 0.10 (dependabot-core common/lib/dependabot/version.rb
+      #   `ignored_major_versions`, which pub's Version does not override).
       - dependency-name: "latlong2"
         update-types: ["version-update:semver-major"]
       # Moves with its Rust crate through ./scripts/regenerate_frb.sh; see the

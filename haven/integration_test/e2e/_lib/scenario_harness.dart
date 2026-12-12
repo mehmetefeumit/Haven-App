@@ -14,7 +14,7 @@ import 'package:integration_test/integration_test.dart';
 import 'test_relay.dart';
 import 'test_user.dart';
 
-/// Which role this Patrol process is driving in a multi-instance scenario.
+/// Which role this test process is driving in a multi-instance scenario.
 ///
 /// Set by `--dart-define=HAVEN_E2E_ROLE=alice|bob|carol|solo` when
 /// launching the scenario. Single-process scenarios use [solo].
@@ -118,7 +118,7 @@ abstract final class ScenarioHarness {
     return ScenarioContext._(role: role, relay: relay);
   }
 
-  /// Default test timeout — overrides Patrol's overly generous 5-min default.
-  /// Use as the `timeout:` argument on `patrolTest` / `testWidgets`.
+  /// Default test timeout; the integration_test binding's own default is none.
+  /// Use as the `timeout:` argument on `testWidgets`.
   static const Timeout defaultTimeout = Timeout(Duration(minutes: 3));
 }
