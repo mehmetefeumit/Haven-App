@@ -1846,7 +1846,7 @@ echo "Phase 4/4 — Driving test on ${DEVICE} (timeout ${DRIVE_TIMEOUT}," \
 # `--no-pub`: skip the implicit `flutter pub get` that `flutter drive`
 # runs first. In CI the deps are already resolved (the workflow's "Get
 # Flutter dependencies" step AND the APK build both ran `pub get`), and
-# the network-egress guard rejects outbound :443 — so the implicit pub
+# the network-egress guard blocks outbound :443 — so the implicit pub
 # get's pub.dev advisory fetch
 # (https://pub.dev/api/packages/archive/advisories) fails with "Network
 # is unreachable" and aborts the entire drive BEFORE the app launches

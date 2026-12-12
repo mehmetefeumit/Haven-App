@@ -140,10 +140,13 @@ guest_can_route_to() {
 # -----------------------------------------------------------------
 # THE SETTLED GUEST NETWORK: one network is not yet a network that stays.
 #
-# The egress guard (setup-network-guard.sh) REJECTs the host's outbound TCP
+# The egress guard (setup-network-guard.sh) blocks the host's outbound TCP
 # 80/443, and SLIRP carries the guest's traffic through host sockets, so once
 # it is installed (after boot, when cellular has already validated) every
-# NetworkMonitor probe fails and the network drops to unvalidated. Telephony's
+# NetworkMonitor probe fails and the network drops to unvalidated. The runs
+# below were refused with a reset; since 2026-12-12 the guard drops, so each
+# probe fails only at its own timeout and the ninth failure comes later still,
+# the same escalation more slowly. Telephony's
 # DataStallRecoveryManager reads a validated mobile network going unvalidated
 # as a data stall and escalates: a data-call refresh at once, then, at the first
 # validation failure 180 s or more later, a CLEANUP that tears the data network
