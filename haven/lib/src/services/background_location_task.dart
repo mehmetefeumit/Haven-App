@@ -55,6 +55,8 @@ import 'package:haven/src/providers/location_publish_scheduler_provider.dart'
     show filterPublishEligibleCircles;
 import 'package:haven/src/rust/api.dart';
 import 'package:haven/src/rust/frb_generated.dart';
+import 'package:haven/src/services/background_catchup_worker.dart'
+    show armBackgroundCatchup;
 import 'package:haven/src/services/background_fix_request.dart';
 import 'package:haven/src/services/background_identity_service.dart';
 import 'package:haven/src/services/background_location_manager.dart';
@@ -513,6 +515,10 @@ class BackgroundLocationTaskHandler extends TaskHandler {
   @visibleForTesting
   SystemStartGate? overrideSystemStartGate;
 
+  /// Test-only stand-in for [armBackgroundCatchup].
+  @visibleForTesting
+  Future<void> Function()? overrideArmBackgroundCatchup;
+
   /// Test-only hook run once the bridge is up in this isolate. The resume
   /// lane's process starts with no debug `ws://` relay opt-in (it has no
   /// on-disk form), and the bridge cannot be initialised twice, so the opt-in
@@ -535,6 +541,11 @@ class BackgroundLocationTaskHandler extends TaskHandler {
       if (!_shutdownSignal.isCompleted) _shutdownSignal.complete();
       return;
     }
+
+    // Only a start the gate let run re-arms the catch-up, which a run that
+    // read the user's Stop cancelled; ahead of the bridge, so a failed
+    // bring-up still re-arms it.
+    unawaited(_armCatchup());
 
     // Clear the idle flag — the background isolate is now active.
     await _setIdle(false);
@@ -598,6 +609,14 @@ class BackgroundLocationTaskHandler extends TaskHandler {
       );
     } on Object catch (e) {
       debugPrint('[BackgroundTask] onStart FAILED: ${e.runtimeType}');
+    }
+  }
+
+  Future<void> _armCatchup() async {
+    try {
+      await (overrideArmBackgroundCatchup ?? armBackgroundCatchup)();
+    } on Object catch (e) {
+      debugPrint('[BackgroundTask] catch-up arm failed: ${e.runtimeType}');
     }
   }
 

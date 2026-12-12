@@ -578,7 +578,11 @@ class AppLocalizationsJa extends AppLocalizations {
 
   @override
   String get locationSettingsIntroAndroid =>
-      'Haven をスワイプして最近使ったアプリの一覧から消しても、共有は続きます。端末の再起動や Haven のアップデートのあと、Haven に位置情報の利用を常に許可している場合（Android 10 以前では、位置情報の利用を許可している場合）は、共有が自動的に再開されます。そうでない場合は Haven が通知を表示し、その通知をタップすると共有を再開できます。Haven が強制停止された場合は、Haven を開くまで共有は停止したままです。';
+      'Haven をスワイプして最近使ったアプリの一覧から消しても、共有は続きます。端末が正常に再起動したあとや Haven がアップデートされたあと、Haven に位置情報の利用を常に許可している場合（Android 10 以前では、位置情報の利用を許可している場合）は、共有が自動的に再開されます。許可していない場合や、端末の電源が突然切れたり端末がクラッシュしたりした場合は、共有は停止したままになり、Haven が通知を表示します。その通知をタップすると共有を再開できます。Haven がこの通知を表示するのは理由ごとに一度だけで、毎回表示するわけではありません。Android の「停止」または「強制停止」で Haven を止めた場合は、Haven を開くまで共有は停止したままです。';
+
+  @override
+  String get locationSettingsIntroAndroidNoUpdateResume =>
+      'Haven をスワイプして最近使ったアプリの一覧から消しても、共有は続きます。端末が正常に再起動したあと、Haven に位置情報の利用を常に許可している場合は、共有が自動的に再開されます。許可していない場合や、Haven がアップデートされた場合、端末の電源が突然切れたり端末がクラッシュしたりした場合は、共有は停止したままになり、Haven が通知を表示します。その通知をタップすると共有を再開できます。Haven がこの通知を表示するのは理由ごとに一度だけで、毎回表示するわけではありません。Android の「停止」または「強制停止」で Haven を止めた場合は、Haven を開くまで共有は停止したままです。';
 
   @override
   String get locationSettingsIntroIos =>
@@ -603,7 +607,7 @@ class AppLocalizationsJa extends AppLocalizations {
 
   @override
   String locationSettingsAndroidAllTimeNote(String optionLabel) {
-    return 'Haven の位置情報の権限が「$optionLabel」になっていないため、端末の再起動や Haven のアップデートのあと、共有は自動的には再開されません。その代わりに Haven が通知を表示し、その通知をタップすると共有を再開できます。';
+    return 'Haven の位置情報の権限が「$optionLabel」になっていないため、端末の再起動や Haven のアップデートのあと、共有は自動的には再開されません。その場合、Haven を開くまで共有は停止したままです。Haven が通知で知らせるのは最初の一度だけです。';
   }
 
   @override
@@ -677,7 +681,7 @@ class AppLocalizationsJa extends AppLocalizations {
 
   @override
   String locationBackgroundAllTimeStep(String optionLabel) {
-    return '次に、Android が開く画面で、Haven の位置情報の権限を「$optionLabel」に設定してください。そうすると、端末の再起動や Haven のアップデートのあとに、共有が自動的に再開されます。設定しない場合、共有は端末の再起動や Haven のアップデートまでは続き、その後は Haven が通知を表示します。その通知をタップすると共有を再開できます。';
+    return '次に、Android が開く画面で、Haven の位置情報の権限を「$optionLabel」に設定してください。そうすると、端末の再起動後に、また Android 14 以降では Haven のアップデート後にも、共有を自動的に再開できるようになります。設定しない場合、共有は端末の再起動や Haven のアップデートまでは続きますが、その後は Haven を開くまで停止したままになります。';
   }
 
   @override

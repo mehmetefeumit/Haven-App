@@ -349,9 +349,14 @@ class _LocationSettingsPageState extends ConsumerState<LocationSettingsPage>
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
     final sharingEnabled = ref.watch(backgroundSharingProvider);
+    final allTime = ref.watch(backgroundLocationStatusProvider).valueOrNull;
+    // Only the platform's own `false` drops the update promise; a status not
+    // yet read, or unreadable, keeps it (`resumesAfterUpdate` says why).
     final platformIntro = ref.watch(isIOSProvider)
         ? l10n.locationSettingsIntroIos
-        : l10n.locationSettingsIntroAndroid;
+        : (allTime?.resumesAfterUpdate ?? true)
+        ? l10n.locationSettingsIntroAndroid
+        : l10n.locationSettingsIntroAndroidNoUpdateResume;
 
     // iOS only. Reports always (not limited) on non-iOS, so neither the note
     // nor the guidance card below can show there.
@@ -391,7 +396,6 @@ class _LocationSettingsPageState extends ConsumerState<LocationSettingsPage>
     // Android 11+ only, and only for a user at the current disclosure: an
     // older acceptance is asked through the notice above, which carries this
     // step. Off Android the status is never missing.
-    final allTime = ref.watch(backgroundLocationStatusProvider).valueOrNull;
     final allTimeMissing =
         sharingEnabled && !resumeConsentOwed && (allTime?.missing ?? false);
 

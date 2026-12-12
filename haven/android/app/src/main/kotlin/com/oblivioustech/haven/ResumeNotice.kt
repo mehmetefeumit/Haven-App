@@ -13,7 +13,9 @@ import java.util.Locale
 
 /**
  * The one "Tap to resume sharing" notification, posted when sharing was on but
- * a system start is not allowed (owner-directed 2026-11-26, OD-R2).
+ * a system start is not allowed (owner-directed 2026-11-26, OD-R2), or Haven
+ * cannot tell whether the user stopped it, once for each cause
+ * ([ResumeState.claimNotice], owner-directed 2026-12-12).
  *
  * Fixed text from string resources and nothing else: no name, count, circle or
  * time (Security Rule 15). The resources ship in the APK, so the very first
@@ -24,7 +26,7 @@ object ResumeNotice {
     const val NOTIFICATION_ID = 4832
     const val CHANNEL_ID = "haven_resume_v1"
 
-    /** Whether the notice was posted: the watchdog records only one that was. */
+    /** Whether the notice was posted: only one that was is recorded ([ResumeState.claimNotice]). */
     fun post(context: Context): Boolean {
         val manager = context.getSystemService(NotificationManager::class.java) ?: return false
         if (!manager.areNotificationsEnabled()) return false

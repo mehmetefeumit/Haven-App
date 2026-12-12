@@ -600,7 +600,11 @@ class AppLocalizationsTr extends AppLocalizations {
 
   @override
   String get locationSettingsIntroAndroid =>
-      'Haven\'ı kaydırarak kapattığınızda paylaşım devam eder. Telefonunuz yeniden başladıktan veya Haven güncellendikten sonra, Haven\'ın konumunuzu her zaman kullanmasına izin verdiyseniz (Android 10 veya daha eski sürümlerde herhangi bir konum izni vermiş olmanız yeterlidir) paylaşım kendiliğinden yeniden başlar. Aksi halde Haven, paylaşımı sürdürmek için dokunabileceğiniz bir bildirim gösterir. Haven durmaya zorlanırsa, siz uygulamayı açana kadar paylaşım durmuş olarak kalır.';
+      'Haven\'ı kaydırarak kapattığınızda paylaşım devam eder. Telefonunuz normal şekilde yeniden başladıktan veya Haven güncellendikten sonra, Haven\'ın konumunuzu her zaman kullanmasına izin verdiyseniz (Android 10 veya daha eski sürümlerde herhangi bir konum izni vermiş olmanız yeterlidir) paylaşım kendiliğinden yeniden başlar. İzin vermediyseniz ya da telefonunuz aniden kapandıysa veya çöktüyse, paylaşım durmuş olarak kalır ve Haven, paylaşımı sürdürmek için dokunabileceğiniz bir bildirim gösterir. Haven bu bildirimi her seferinde değil, her neden için yalnızca bir kez gösterir. Android\'in \"Durdur\" veya \"Durmaya zorla\" düğmesini Haven için kullanırsanız, siz Haven\'ı açana kadar paylaşım durmuş olarak kalır.';
+
+  @override
+  String get locationSettingsIntroAndroidNoUpdateResume =>
+      'Haven\'ı kaydırarak kapattığınızda paylaşım devam eder. Telefonunuz normal şekilde yeniden başladıktan sonra, Haven\'ın konumunuzu her zaman kullanmasına izin verdiyseniz paylaşım kendiliğinden yeniden başlar. İzin vermediyseniz, Haven güncellendiyse ya da telefonunuz aniden kapandıysa veya çöktüyse, paylaşım durmuş olarak kalır ve Haven, paylaşımı sürdürmek için dokunabileceğiniz bir bildirim gösterir. Haven bu bildirimi her seferinde değil, her neden için yalnızca bir kez gösterir. Android\'in \"Durdur\" veya \"Durmaya zorla\" düğmesini Haven için kullanırsanız, siz Haven\'ı açana kadar paylaşım durmuş olarak kalır.';
 
   @override
   String get locationSettingsIntroIos =>
@@ -626,7 +630,7 @@ class AppLocalizationsTr extends AppLocalizations {
 
   @override
   String locationSettingsAndroidAllTimeNote(String optionLabel) {
-    return 'Haven\'ın konum izni \"$optionLabel\" olarak ayarlı değil; bu yüzden telefonunuz yeniden başladıktan veya Haven güncellendikten sonra paylaşım kendiliğinden yeniden başlamaz. Bunun yerine Haven, paylaşımı sürdürmek için dokunabileceğiniz bir bildirim gösterir.';
+    return 'Haven\'ın konum izni \"$optionLabel\" olarak ayarlı değil; bu yüzden telefonunuz yeniden başladıktan veya Haven güncellendikten sonra paylaşım kendiliğinden yeniden başlamaz. Paylaşım, siz Haven\'ı açana kadar durmuş olarak kalır. Haven bunu size yalnızca ilk seferde bir bildirimle hatırlatır.';
   }
 
   @override
@@ -702,7 +706,7 @@ class AppLocalizationsTr extends AppLocalizations {
 
   @override
   String locationBackgroundAllTimeStep(String optionLabel) {
-    return 'Ardından, Android\'in açacağı ekranda Haven\'ın konum iznini \"$optionLabel\" olarak ayarlayın; böylece telefonunuz yeniden başladıktan veya Haven güncellendikten sonra paylaşım kendiliğinden yeniden başlar. Bunu yapmazsanız paylaşım, telefonunuz yeniden başlayana veya Haven güncellenene kadar çalışmaya devam eder; sonrasında Haven, paylaşımı sürdürmek için dokunabileceğiniz bir bildirim gösterir.';
+    return 'Ardından, Android\'in açacağı ekranda Haven\'ın konum iznini \"$optionLabel\" olarak ayarlayın; böylece paylaşım, telefonunuz yeniden başladıktan sonra ve Android 14 veya daha yeni sürümlerde Haven güncellendikten sonra kendiliğinden yeniden başlayabilir. Bunu yapmazsanız paylaşım, telefonunuz yeniden başlayana veya Haven güncellenene kadar çalışmaya devam eder; sonrasında siz Haven\'ı açana kadar durmuş olarak kalır.';
   }
 
   @override

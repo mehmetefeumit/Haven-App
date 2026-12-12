@@ -8,6 +8,12 @@
 /// Dart runtime. The safeguards that keep a wake privacy-safe and
 /// fork-safe, in gate order (docs/M7_BACKGROUND_SHARING.md D2 + A1):
 ///
+///   - **The user's Stop (native, owner-directed 2026-12-12):** ahead of
+///      every gate below, WorkManager's worker factory (`CatchupStopGate.kt`)
+///      declines the wake before any engine starts once the user stopped
+///      Haven, or wherever Haven cannot tell, and a latched verdict cancels
+///      the task; [armBackgroundCatchup] registers it again at the next
+///      start of the sharing task.
 ///   0. **Compile-time flag (rollback gate, A1):** `backgroundCatchupEnabled`
 ///      is re-checked FIRST on every wake, so flipping the const back to
 ///      `false` re-inerts even devices that already hold a live JobScheduler
@@ -45,8 +51,10 @@
 /// `backgroundCatchupEnabled == true` (compile-time const in
 /// `live_sync_provider.dart`, flipped at M7-E — see
 /// `docs/M7_BACKGROUND_SHARING.md`). [registerBackgroundCatchup] registers the
-/// ~15-min WorkManager periodic task from the FGS enable path, and each wake
-/// runs [_runCatchupViaWorkerBootstrap] when every gate passes.
+/// ~15-min WorkManager periodic task from the FGS enable path, and
+/// [armBackgroundCatchup] again at every start of the sharing task the
+/// system-start gate lets run; each wake runs [_runCatchupViaWorkerBootstrap]
+/// when every gate passes.
 ///
 /// **Rollback = flip the const back to `false`** (plan §7): registration
 /// stops, and gate 0 above makes every already-queued wake a clean no-op.
@@ -683,19 +691,39 @@ Future<void> registerBackgroundCatchup() async {
 
   await Workmanager().initialize(callbackDispatcher);
 
-  await Workmanager().registerPeriodicTask(
-    kBackgroundCatchupTaskName,
-    kBackgroundCatchupTaskName,
-    // 15 min is the Android minimum; passing the Duration explicitly is
-    // equivalent to passing null (defaults to 15 min) but more explicit.
-    frequency: const Duration(minutes: 15),
-    existingWorkPolicy: ExistingPeriodicWorkPolicy.keep,
-    constraints: Constraints(
-      networkType: NetworkType.connected,
-      requiresBatteryNotLow: true,
-    ),
-  );
+  await _registerCatchupTask();
 }
+
+/// Re-registers the catch-up task without `Workmanager().initialize`, from
+/// every start of the sharing task: a catch-up run that reads the user's Stop
+/// cancels it, and [registerBackgroundCatchup] may not run again in the UI
+/// isolate, so a task start must re-arm it as it re-arms the watchdog.
+///
+/// Never initializes: the plugin reads the dispatcher handle the UI isolate
+/// stored, and overwriting it from here would replace the
+/// `e2e-background-catchup` lane's own dispatcher. [catchupEnabled] and
+/// [isAndroid] are test seams.
+Future<void> armBackgroundCatchup({
+  bool catchupEnabled = backgroundCatchupEnabled,
+  bool? isAndroid,
+}) async {
+  if (!catchupEnabled) return;
+  if (!(isAndroid ?? Platform.isAndroid)) return;
+  await _registerCatchupTask();
+}
+
+Future<void> _registerCatchupTask() => Workmanager().registerPeriodicTask(
+  kBackgroundCatchupTaskName,
+  kBackgroundCatchupTaskName,
+  // 15 min is the Android minimum; passing the Duration explicitly is
+  // equivalent to passing null (defaults to 15 min) but more explicit.
+  frequency: const Duration(minutes: 15),
+  existingWorkPolicy: ExistingPeriodicWorkPolicy.keep,
+  constraints: Constraints(
+    networkType: NetworkType.connected,
+    requiresBatteryNotLow: true,
+  ),
+);
 
 /// Cancels the WorkManager periodic catch-up task.
 ///

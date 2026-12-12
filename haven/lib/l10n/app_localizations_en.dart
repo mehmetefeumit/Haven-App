@@ -595,7 +595,11 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get locationSettingsIntroAndroid =>
-      'Sharing keeps going when you swipe Haven away. After your phone restarts or Haven updates, sharing starts again by itself if Haven may use your location all the time (on Android 10 or older, if Haven may use your location at all). Otherwise, Haven shows a notification you can tap to resume. If Haven is force-stopped, sharing stays stopped until you open it.';
+      'Sharing keeps going when you swipe Haven away. After your phone restarts normally or Haven updates, sharing starts again by itself if Haven may use your location all the time (on Android 10 or older, if Haven may use your location at all). If it may not, or if your phone switched off suddenly or crashed, sharing stays stopped and Haven shows a notification you can tap to resume. Haven shows that notification only once for each reason, not every time. If you use Android\'s Stop or Force stop on Haven, sharing stays stopped until you open it.';
+
+  @override
+  String get locationSettingsIntroAndroidNoUpdateResume =>
+      'Sharing keeps going when you swipe Haven away. After your phone restarts normally, sharing starts again by itself if Haven may use your location all the time. If it may not, if Haven updates, or if your phone switched off suddenly or crashed, sharing stays stopped and Haven shows a notification you can tap to resume. Haven shows that notification only once for each reason, not every time. If you use Android\'s Stop or Force stop on Haven, sharing stays stopped until you open it.';
 
   @override
   String get locationSettingsIntroIos =>
@@ -621,7 +625,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String locationSettingsAndroidAllTimeNote(String optionLabel) {
-    return 'Haven\'s location permission is not set to \'$optionLabel\', so sharing will not start again by itself after your phone restarts or Haven updates. Instead, Haven will show a notification you can tap to resume.';
+    return 'Haven\'s location permission is not set to \'$optionLabel\', so sharing will not start again by itself after your phone restarts or Haven updates. It stays stopped until you open Haven. Haven reminds you with a notification only the first time.';
   }
 
   @override
@@ -696,7 +700,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String locationBackgroundAllTimeStep(String optionLabel) {
-    return 'Next, on the screen Android opens, set Haven\'s location permission to \'$optionLabel\' so sharing starts again by itself after your phone restarts or Haven updates. If you don\'t, sharing keeps working until your phone restarts or Haven updates, and then Haven shows a notification you can tap to resume.';
+    return 'Next, on the screen Android opens, set Haven\'s location permission to \'$optionLabel\' so sharing can start again by itself after your phone restarts, and on Android 14 or newer after Haven updates. If you don\'t, sharing keeps working until your phone restarts or Haven updates, and then it stays stopped until you open Haven.';
   }
 
   @override

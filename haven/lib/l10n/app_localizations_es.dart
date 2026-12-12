@@ -611,7 +611,11 @@ class AppLocalizationsEs extends AppLocalizations {
 
   @override
   String get locationSettingsIntroAndroid =>
-      'El uso compartido continúa aunque deslices Haven fuera del selector de apps. Después de que el teléfono se reinicie o Haven se actualice, el uso compartido vuelve a empezar por sí solo si Haven puede usar tu ubicación todo el tiempo (en Android 10 o versiones anteriores, basta con que pueda usar tu ubicación). De lo contrario, Haven muestra una notificación que puedes tocar para reanudarlo. Si se fuerza la detención de Haven, el uso compartido sigue detenido hasta que lo abras.';
+      'El uso compartido continúa aunque deslices Haven fuera del selector de apps. Después de que el teléfono se reinicie con normalidad o Haven se actualice, el uso compartido vuelve a empezar por sí solo si Haven puede usar tu ubicación todo el tiempo (en Android 10 o versiones anteriores, basta con que pueda usar tu ubicación). Si no puede, o si el teléfono se apaga de repente o sufre un fallo, el uso compartido sigue detenido y Haven muestra una notificación que puedes tocar para reanudarlo. Haven muestra esa notificación solo una vez por cada motivo, no todas las veces. Si usas en Haven las opciones «Detener» o «Forzar detención» de Android, el uso compartido sigue detenido hasta que abras Haven.';
+
+  @override
+  String get locationSettingsIntroAndroidNoUpdateResume =>
+      'El uso compartido continúa aunque deslices Haven fuera del selector de apps. Después de que el teléfono se reinicie con normalidad, el uso compartido vuelve a empezar por sí solo si Haven puede usar tu ubicación todo el tiempo. Si no puede, si Haven se actualiza o si el teléfono se apaga de repente o sufre un fallo, el uso compartido sigue detenido y Haven muestra una notificación que puedes tocar para reanudarlo. Haven muestra esa notificación solo una vez por cada motivo, no todas las veces. Si usas en Haven las opciones «Detener» o «Forzar detención» de Android, el uso compartido sigue detenido hasta que abras Haven.';
 
   @override
   String get locationSettingsIntroIos =>
@@ -637,7 +641,7 @@ class AppLocalizationsEs extends AppLocalizations {
 
   @override
   String locationSettingsAndroidAllTimeNote(String optionLabel) {
-    return 'El permiso de ubicación de Haven no está configurado como «$optionLabel», así que el uso compartido no volverá a empezar por sí solo después de que el teléfono se reinicie o Haven se actualice. En su lugar, Haven mostrará una notificación que puedes tocar para reanudarlo.';
+    return 'El permiso de ubicación de Haven no está configurado como «$optionLabel», así que el uso compartido no volverá a empezar por sí solo después de que el teléfono se reinicie o Haven se actualice. En ese caso, seguirá detenido hasta que abras Haven. Haven te lo recordará con una notificación solo la primera vez.';
   }
 
   @override
@@ -714,7 +718,7 @@ class AppLocalizationsEs extends AppLocalizations {
 
   @override
   String locationBackgroundAllTimeStep(String optionLabel) {
-    return 'A continuación, en la pantalla que abra Android, configura el permiso de ubicación de Haven como «$optionLabel» para que el uso compartido vuelva a empezar por sí solo después de que el teléfono se reinicie o Haven se actualice. Si no lo haces, el uso compartido seguirá funcionando hasta que el teléfono se reinicie o Haven se actualice, y entonces Haven mostrará una notificación que puedes tocar para reanudarlo.';
+    return 'A continuación, en la pantalla que abra Android, configura el permiso de ubicación de Haven como «$optionLabel» para que el uso compartido pueda volver a empezar por sí solo después de que el teléfono se reinicie y, en Android 14 o versiones posteriores, después de que Haven se actualice. Si no lo haces, el uso compartido seguirá funcionando hasta que el teléfono se reinicie o Haven se actualice, y a partir de entonces quedará detenido hasta que abras Haven.';
   }
 
   @override

@@ -608,7 +608,11 @@ class AppLocalizationsFr extends AppLocalizations {
 
   @override
   String get locationSettingsIntroAndroid =>
-      'Le partage continue quand vous balayez Haven hors du sélecteur d\'applications. Après un redémarrage du téléphone ou une mise à jour de Haven, le partage reprend tout seul si Haven peut accéder à votre position en permanence (sur Android 10 ou version antérieure, il suffit que Haven ait accès à votre position). Sinon, Haven affiche une notification sur laquelle vous pouvez appuyer pour reprendre le partage. Si vous forcez l\'arrêt de Haven, le partage reste arrêté jusqu\'à ce que vous rouvriez l\'application.';
+      'Le partage continue quand vous balayez Haven hors du sélecteur d\'applications. Après un redémarrage normal du téléphone ou une mise à jour de Haven, le partage reprend tout seul si Haven peut accéder à votre position en permanence (sur Android 10 ou version antérieure, il suffit que Haven ait accès à votre position). Si ce n\'est pas le cas, ou si votre téléphone s\'est éteint brusquement ou a planté, le partage reste arrêté et Haven affiche une notification sur laquelle vous pouvez appuyer pour le reprendre. Haven n\'affiche cette notification qu\'une seule fois pour chaque raison, pas à chaque fois. Si vous utilisez la commande « Arrêter » ou « Forcer l\'arrêt » d\'Android sur Haven, le partage reste arrêté jusqu\'à ce que vous ouvriez Haven.';
+
+  @override
+  String get locationSettingsIntroAndroidNoUpdateResume =>
+      'Le partage continue quand vous balayez Haven hors du sélecteur d\'applications. Après un redémarrage normal du téléphone, le partage reprend tout seul si Haven peut accéder à votre position en permanence. Si ce n\'est pas le cas, si Haven est mis à jour, ou si votre téléphone s\'est éteint brusquement ou a planté, le partage reste arrêté et Haven affiche une notification sur laquelle vous pouvez appuyer pour le reprendre. Haven n\'affiche cette notification qu\'une seule fois pour chaque raison, pas à chaque fois. Si vous utilisez la commande « Arrêter » ou « Forcer l\'arrêt » d\'Android sur Haven, le partage reste arrêté jusqu\'à ce que vous ouvriez Haven.';
 
   @override
   String get locationSettingsIntroIos =>
@@ -634,7 +638,7 @@ class AppLocalizationsFr extends AppLocalizations {
 
   @override
   String locationSettingsAndroidAllTimeNote(String optionLabel) {
-    return 'L\'accès de Haven à votre position n\'est pas réglé sur « $optionLabel » : le partage ne reprendra donc pas tout seul après un redémarrage du téléphone ou une mise à jour de Haven. À la place, Haven affichera une notification sur laquelle vous pourrez appuyer pour reprendre le partage.';
+    return 'L\'accès de Haven à votre position n\'est pas réglé sur « $optionLabel » : le partage ne reprendra donc pas tout seul après un redémarrage du téléphone ou une mise à jour de Haven. Il restera alors arrêté jusqu\'à ce que vous ouvriez Haven. Haven ne vous le rappelle par une notification que la première fois.';
   }
 
   @override
@@ -710,7 +714,7 @@ class AppLocalizationsFr extends AppLocalizations {
 
   @override
   String locationBackgroundAllTimeStep(String optionLabel) {
-    return 'Ensuite, sur l\'écran qu\'Android ouvre, réglez l\'accès de Haven à votre position sur « $optionLabel » pour que le partage reprenne tout seul après un redémarrage du téléphone ou une mise à jour de Haven. Sinon, le partage continue de fonctionner jusqu\'au prochain redémarrage du téléphone ou à la prochaine mise à jour de Haven, puis Haven affiche une notification sur laquelle vous pouvez appuyer pour reprendre le partage.';
+    return 'Ensuite, sur l\'écran qu\'Android ouvre, réglez l\'accès de Haven à votre position sur « $optionLabel » pour que le partage puisse reprendre tout seul après un redémarrage du téléphone et, sur Android 14 ou version ultérieure, après une mise à jour de Haven. Si vous ne le faites pas, le partage continue de fonctionner jusqu\'au prochain redémarrage du téléphone ou à la prochaine mise à jour de Haven, puis il reste arrêté jusqu\'à ce que vous ouvriez Haven.';
   }
 
   @override

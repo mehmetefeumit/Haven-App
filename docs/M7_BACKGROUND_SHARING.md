@@ -539,7 +539,7 @@ xmllint checks:
 | 14b | `liveSyncEnabled` defaults to `true`: `defaultValue: true` within 3 lines of the `bool.fromEnvironment` declaration (`check_m7_native_wake_guards.sh`, check 14b). At M7-E this pinned `= false`; M11 Phase B flipped the flag and updated the check with it |
 | 14c | RebootReceiver `android:enabled="true"` — *rewritten 2026-11-26 (OD-R2): the plugin RebootReceiver is `tools:node="remove"` and `.BootResumeReceiver` is `exported="false"` filtering exactly BOOT_COMPLETED and MY_PACKAGE_REPLACED* |
 | 14d | RestartReceiver STILL `android:enabled="false"` AND carries `tools:node="replace"` |
-| 14e | `autoRunOnBoot: true` present in executable code of `background_location_manager.dart` — *rewritten 2026-11-26: `autoRunOnBoot` and `autoRunOnMyPackageReplaced` are ABSENT; checks 14j–14n (no `stopWithTask`, the resume rule's keys, the notice's fixed text and silent logging, the plugin version pin, the system-start gate first in `onStart`) were added with it, and 14o (a stop Haven makes is recorded natively even when no service runs) in the review round* |
+| 14e | `autoRunOnBoot: true` present in executable code of `background_location_manager.dart` — *rewritten 2026-11-26: `autoRunOnBoot` and `autoRunOnMyPackageReplaced` are ABSENT; checks 14j–14n (no `stopWithTask`, the resume rule's keys, the notice's fixed text and silent logging, the plugin version pin, the system-start gate first in `onStart`) were added with it, and 14o (a stop Haven makes is recorded natively even when no service runs) in the review round; 14p (the watchdog, and the user's Stop in every run) was added 2026-12-11, and 14q–14t (the shutdown proof, the catch-up's native refusal, the notice's one way out, the catch-up's re-arm at a task start) 2026-12-12* |
 | 14f | Worker terminates in the chokepoint: `runCatchup(isBackgroundWake: true` in executable worker code (stub gone) |
 | 14g | Pending-wipe gate present: `kPendingMlsWipeKey` read in executable worker code, positioned BEFORE the `runCatchup(` line |
 | 14h | (A8) pin `writeCatchupEnabledMirror()` + `registerIosBackgroundCatchupHandler(` call-sites in executable `main.dart` |
@@ -603,15 +603,25 @@ kill; does NOT enter stopped state; jobs survive).
   `RebootReceiver` ABSENT from the installed package (`tools:node="remove"`, owner-directed
   2026-11-26, OD-R2) → `logcat -c` → force-run → assert `sweep complete` (post-boot cold wake works).
   *The FGS restart itself is not asserted here*: since 2026-11-26 it is the separate
-  `e2e-android-resume.yml` lane (`tooling/e2e/ci/run-android-resume.sh`, legs U1 U2 B1 B2 U3 K W W2: the
-  resume notice after an update without "Allow all the time", a SYSTEM start that publishes after an
-  update and after a reboot with it, the notice again with it revoked — after the reboot, or before
-  it when the revoke's kill had its sticky restart refused, and then the boot starts nothing — and a
-  sticky restart after a SIGKILL with the battery-optimisation exemption; then Task Manager's Stop,
-  after which a force-run of the resume watchdog's job, with the exemption, latches the user's stop
-  and starts nothing — no service, no notice, no Haven activity — (WorkManager never runs a periodic
-  worker before it is due, so the run is made due by moving the guest clock forward, put back after
-  W), and a reboot after it (W2) starts nothing, keeps the latch and schedules no watchdog). **Correction (2026-08-01):** this line
+  `e2e-android-resume.yml` lane, two jobs since 2026-12-12, each on its own emulator. Job
+  `e2e_android_resume` (`tooling/e2e/ci/run-android-resume.sh`, legs U1 R U2 B1 B2 U3 WU F): the
+  resume notice after an update without "Allow all the time", and no second one after a second
+  update (once per cause); a SYSTEM start that publishes after an update and after a normal restart
+  (`svc power shutdown`, whose `ACTION_SHUTDOWN` the shutdown proof needs) with it; the notice
+  exactly once with it revoked — after the restart, or before it when the revoke's kill had its
+  sticky restart refused, and then the boot posts nothing; publishing again once it is granted; and
+  Task Manager's Stop (WU) or a force stop (F) followed by an update: nothing starts and no notice.
+  Job `e2e_android_resume_stop` (`tooling/e2e/ci/run-android-resume-stop.sh`, legs K S N W W2 C): a
+  sticky restart after a SIGKILL with the battery-optimisation exemption; a Stop and then at once a
+  normal restart (S) latches a stop verdict and starts nothing, with no notice after `user_stopped`
+  and one after `stop_unproven`; a sudden power-off (N, `reboot -p`, no `ACTION_SHUTDOWN`) starts
+  nothing and posts one notice; after a Stop, with the network off, a force-run of the resume
+  watchdog's job (W) latches the stop and starts nothing — no service, no notice, no Haven activity,
+  both jobs cancelled — and a normal restart after it (W2) starts nothing, keeps the latch and
+  schedules neither job again; after a Stop a force-run of the catch-up's job (C) is declined
+  natively before any Dart, both jobs cancelled, and the relay sees no new connection. WorkManager
+  never runs a periodic worker before it is due, so W and C make the run due by moving the guest
+  clock forward and put it back after. **Correction (2026-08-01):** this line
   previously said `pm grant` "cannot grant [ACCESS_BACKGROUND_LOCATION] on API 30+". That is false.
   The permission is `hardRestricted` in AOSP, but `adb install` sets
   `INSTALL_ALL_WHITELIST_RESTRICTED_PERMISSIONS` by default (only `--restrict-permissions` clears
@@ -888,7 +898,10 @@ bash ../tooling/e2e/ci/scan-logs-for-secrets.sh /tmp/local-m7-logs/
 #    disclosure with the "Allow all the time" step and then, on Android 11+, requests
 #    ACCESS_BACKGROUND_LOCATION alone over haven.app/background_location (Android opens its
 #    permission page; after repeated denials Haven opens its app-details page instead).
-#    Verify the FGS notification, `adb reboot` (or `adb install -r` for MY_PACKAGE_REPLACED),
+#    Verify the FGS notification, `adb shell svc power reboot` (a framework shutdown, whose
+#    ACTION_SHUTDOWN the running service's shutdown proof needs; a bare `adb reboot` may skip it,
+#    and the boot then starts nothing and posts the notice once) or `adb install -r` for
+#    MY_PACKAGE_REPLACED (on API 30-33 an update starts nothing and posts the notice once),
 #    wait for boot, then:
 adb shell dumpsys activity services com.oblivioustech.haven | grep -i foreground
 adb shell dumpsys notification | grep '|com.oblivioustech.haven|4832|'
@@ -896,7 +909,11 @@ adb shell dumpsys notification | grep '|com.oblivioustech.haven|4832|'
 #    foreground grant) → the service runs and logcat shows
 #    `[BackgroundTask] onStart (starter=TaskStarter.system)`, no notice; not granted, or the
 #    updated background disclosure not accepted → no service, and the resume notice (id 4832,
-#    channel haven_resume_v1) is posted; sharing off or toggled off in Haven → neither.
+#    channel haven_resume_v1) is posted, once for each cause; sharing off or toggled off in
+#    Haven → neither; Task Manager's Stop / a force stop before the reboot or update →
+#    no service, and no notice once Haven has read the Stop; where it cannot tell (a reboot
+#    before Android wrote the Stop's exit record, or on Android 11–13 an update) the resume
+#    notice is posted once (cause UNKNOWN).
 
 # 8. `adb root` BOOT_COMPLETED injection (optional faster iteration on google_apis images).
 #    BootResumeReceiver is exported="false", so only a root shell's broadcast reaches it;
@@ -1377,9 +1394,10 @@ opt-out remains enforced even on stale builds.
 | Gate order flag→consent→wipe→fgs→foreground | single order unit test + guard 14g |
 | Job survives reboot (WorkManager persistence) | Phase B dumpsys-after-boot (bounded poll, A6) |
 | BootResumeReceiver resolvable for BOOT_COMPLETED + MY_PACKAGE_REPLACED, plugin RebootReceiver absent | Phase B query-receivers + guard 14c + `check_apk_resume_wiring.sh` (release APK) |
-| A reboot/update resumes the FGS only under the resume rule, else one notice | `e2e-android-resume.yml` legs U1 U2 B1 B2 U3 + `BootResumeTest.kt` + `background_resume_gate_test.dart` |
-| A sticky restart after a kill passes the same gate | lane leg K (with the background grant + battery exemption only) + gate unit tests |
-| After Task Manager's Stop nothing restarts sharing or posts a notice until the user opens Haven, a reboot included, and the watchdog cancels itself (owner-directed 2026-12-11) | lane legs W (a forced watchdog run latches the stop; no service, notice or UI) and W2 (a reboot starts nothing, the latch kept, no watchdog job) + `BootResumeTest.kt` + guard 14p |
+| A reboot/update resumes the FGS only under the resume rule, else the notice, once for each cause | `e2e-android-resume.yml` job `e2e_android_resume`, legs U1 R U2 B1 B2 U3 + `BootResumeTest.kt` + `background_resume_gate_test.dart` + guard 14s |
+| A sticky restart after a kill passes the same gate; a catch-up run forced while it shares reaches the Dart worker (the control that makes leg C's no-Dart check able to fail) and leaves both jobs enqueued | lane leg K (with the background grant + battery exemption only) + gate unit tests |
+| After the user's Stop nothing restarts sharing or connects until the user opens Haven — no reboot, update, watchdog run or catch-up run — and both jobs are cancelled; no notice is posted once Haven has read the Stop, and where it cannot tell, the one UNKNOWN notice of the next row (owner-directed 2026-12-11/12) | lane legs WU and F (job `e2e_android_resume`), S, W, W2 and C (job `e2e_android_resume_stop`) + `UserStopTest.kt` + `BootResumeTest.kt` + guards 14p, 14r, 14t |
+| A reboot with no proof the task outlived its boot (no framework shutdown), or an Android 11–13 update, starts nothing and posts the notice once (cause UNKNOWN) | lane legs N and S + `UserStopTest.kt` (the verdict on every SDK, 11–13 included) + guards 14q, 14r (the real SDK reaches the verdict); no lane runs API 30–33 |
 | An iOS location launch (since 2026-11-28, D4: the first location event in a process no scene has brought to the front) resumes sharing only under Always + the current consent (v3 on iPhone) | host tests (incl. `foreground_start_up_gate_test.dart`'s `locationLaunch` re-read) + `check_ios_background_publish.sh` 4d/6d/9b/9c/20 + `RunnerTests` (the launch rule's truth table, and no launch after the foreground); device: §6 items 2–2l and 2m–2r (DEFERRED) |
 | FGS-vs-worker & authoring-vs-sweep exclusion | Rust tests `write_lock.rs:128` / `manager.rs:9765` + gates 3–4 |
 | iOS mirror true + Swift handlers reachable | D7 sim target + plist assert |
@@ -1920,3 +1938,41 @@ nostr_group_id_hex=?` in the `delete_circle` cascade (`storage.rs:824-877`) = wi
   (`HavenBGTaskHandler.requestedIdentifiers`, RunnerTests
   `testTheProcessingTaskIsRequestedOnlyUnderTheResumeConsent`, guard `check_ios_background_publish.sh`
   9f). Lane legs W and W2 rewritten; guard 14p extended.
+- 2026-12-12 — **The user's Stop holds at all times (owner-directed; supersedes the two 2026-12-11
+  Android entries above where they differ).** One verdict, `stopVerdict` (`ResumeRule.kt`), read
+  through `UserStop` by every boot, update, watchdog and catch-up run, answers NONE, STOPPED or
+  UNKNOWN ("cannot tell"); where Haven cannot tell, it starts nothing. Every task start records its
+  pid, instant, `Settings.Global.BOOT_COUNT` and the keys of the package's existing exit records
+  (`known_exits`, from `getHistoricalProcessExitReasons(package, 0, 0)`), so "a new record" no
+  longer compares clocks. A task from an earlier boot is NONE only with a proof that it outlived
+  its boot — `alive_at_shutdown`, written by `ShutdownProof` (a not-exported `ACTION_SHUTDOWN`
+  receiver registered at every task start, for its own task only), or `ended_by_system_boot` (a
+  non-user exit of the task's own pid read in that boot) — else STOPPED with a persisted Stop record
+  and UNKNOWN without, on every SDK: while both boot counts are readable, this closes the 2026-12-11
+  residual of a reboot after a Stop whose record was not yet written. Both proofs are used up by every bring-up of the service
+  (`onEngineCreate`, `BootResume.start` after `startForegroundService`, the task start's record). On
+  Android 11–13, which record an update's kill as the user's Stop, a task older than the installed
+  version is UNKNOWN — always with a new Stop record, and without one unless a new record shows its
+  own process ended for another reason — so an update there starts nothing unless the task had
+  already ended so (closing the other 2026-12-11
+  residual); a read that throws is
+  UNKNOWN, not latched. A latched verdict also cancels `haven.background_catchup` and
+  `haven.resume_watchdog`; the catch-up is declined natively by `CatchupStopGate`, WorkManager's
+  worker factory (the default initializer removed; documented throw from `createWorker`), before
+  any engine starts, whenever the verdict is not NONE; the Dart task's `onStart` re-registers it
+  once the start gate lets a start run (`armBackgroundCatchup`, never `initialize`). The resume
+  notice is owed once for each cause (`notice_causes`, replacing `notice_posted`, which is no
+  longer read): consent, location, background, a refused start (owed again after each task start),
+  and UNKNOWN, which only a boot or update run posts. The
+  settings intro has an Android 11–13 variant, chosen by the native `resumesAfterUpdate` status
+  flag, and the all-time step was reworded without a disclosure-version bump. Residuals: an abrupt
+  power loss, a crash or a reboot that skips the framework's shutdown leaves no proof (nothing
+  resumes; the notice once); another app's `killBackgroundProcesses` of a cached Haven process reads
+  as a Stop; a start an older version recorded, or whose exit records could not be read then, falls
+  back to "a record at or after the start" and, from an older version, to the same-boot rules (once,
+  at the upgrade); an unreadable `BOOT_COUNT` falls back to the same-boot rules; on a device whose
+  exit-record read always fails the watchdog never restarts sharing after a kill and an update never
+  resumes it. iOS unchanged. Guards `check_m7_native_wake_guards.sh` 14p extended, 14q–14t added,
+  `check_ucrop_runtime_deps.sh` (WorkManager's initializer stays out of the APK); JVM
+  `UserStopTest.kt` and `BootResumeTest.kt`; the lane split into two jobs, legs U1 R U2 B1 B2 U3 WU F
+  and K S N W W2 C; `INV-L-ANDROID-USER-STOP-HOLDS`.

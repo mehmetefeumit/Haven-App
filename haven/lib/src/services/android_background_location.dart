@@ -27,6 +27,7 @@ class BackgroundLocationStatus {
     required this.granted,
     this.optionLabel,
     this.foregroundGranted = true,
+    this.resumesAfterUpdate = true,
   });
 
   /// Off Android, and on Android 10 and below: nothing to ask for.
@@ -56,6 +57,13 @@ class BackgroundLocationStatus {
   /// background page only on top of one; without it a request falls through
   /// to the App info page.
   final bool foregroundGranted;
+
+  /// Whether an update of Haven can start sharing again by itself: not on
+  /// Android 11-13, which record an update's kill as they record the user's
+  /// Stop. Only the platform's own `false` says otherwise: copy that wrongly
+  /// says sharing stays stopped is the dangerous error, while the opposite
+  /// one is followed by the resume notice.
+  final bool resumesAfterUpdate;
 
   /// Whether Haven still has to ask.
   bool get missing => required && !granted;
@@ -104,6 +112,7 @@ class MethodChannelAndroidBackgroundLocation
         granted: granted || !required,
         optionLabel: label is String && label.isNotEmpty ? label : null,
         foregroundGranted: raw['foregroundGranted'] == true,
+        resumesAfterUpdate: raw['resumesAfterUpdate'] != false,
       );
     } on PlatformException catch (e) {
       debugPrint('[BackgroundLocation] status failed: ${e.code}');

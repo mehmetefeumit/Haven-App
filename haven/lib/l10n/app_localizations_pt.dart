@@ -608,7 +608,11 @@ class AppLocalizationsPt extends AppLocalizations {
 
   @override
   String get locationSettingsIntroAndroid =>
-      'O compartilhamento continua quando você desliza o Haven para fora da lista de apps recentes. Depois que o telefone reinicia ou o Haven é atualizado, o compartilhamento volta sozinho se o Haven puder usar sua localização o tempo todo (no Android 10 ou anterior, basta que o Haven possa usar sua localização). Caso contrário, o Haven mostra uma notificação que você pode tocar para retomar. Se o Haven for forçado a parar, o compartilhamento continua interrompido até você abrir o app.';
+      'O compartilhamento continua quando você desliza o Haven para fora da lista de apps recentes. Depois que o telefone reinicia normalmente ou o Haven é atualizado, o compartilhamento volta sozinho se o Haven puder usar sua localização o tempo todo (no Android 10 ou anterior, basta que o Haven possa usar sua localização). Se não puder, ou se o telefone desligar de repente ou travar, o compartilhamento continua interrompido e o Haven mostra uma notificação que você pode tocar para retomar. O Haven mostra essa notificação só uma vez para cada motivo, não toda vez. Se você usar as opções \"Parar\" ou \"Forçar fechamento\" do próprio Android no Haven, o compartilhamento continua interrompido até você abrir o app.';
+
+  @override
+  String get locationSettingsIntroAndroidNoUpdateResume =>
+      'O compartilhamento continua quando você desliza o Haven para fora da lista de apps recentes. Depois que o telefone reinicia normalmente, o compartilhamento volta sozinho se o Haven puder usar sua localização o tempo todo. Se não puder, se o Haven for atualizado ou se o telefone desligar de repente ou travar, o compartilhamento continua interrompido e o Haven mostra uma notificação que você pode tocar para retomar. O Haven mostra essa notificação só uma vez para cada motivo, não toda vez. Se você usar as opções \"Parar\" ou \"Forçar fechamento\" do próprio Android no Haven, o compartilhamento continua interrompido até você abrir o app.';
 
   @override
   String get locationSettingsIntroIos =>
@@ -634,7 +638,7 @@ class AppLocalizationsPt extends AppLocalizations {
 
   @override
   String locationSettingsAndroidAllTimeNote(String optionLabel) {
-    return 'A permissão de localização do Haven não está definida como \"$optionLabel\", então o compartilhamento não vai voltar sozinho depois que o telefone reiniciar ou o Haven for atualizado. Em vez disso, o Haven vai mostrar uma notificação que você pode tocar para retomar.';
+    return 'A permissão de localização do Haven não está definida como \"$optionLabel\", então o compartilhamento não vai voltar sozinho depois que o telefone reiniciar ou o Haven for atualizado. Nesse caso, ele fica interrompido até você abrir o Haven. O Haven só mostra uma notificação de lembrete na primeira vez.';
   }
 
   @override
@@ -710,7 +714,7 @@ class AppLocalizationsPt extends AppLocalizations {
 
   @override
   String locationBackgroundAllTimeStep(String optionLabel) {
-    return 'Em seguida, na tela que o Android abrir, defina a permissão de localização do Haven como \"$optionLabel\" para que o compartilhamento volte sozinho depois que o telefone reiniciar ou o Haven for atualizado. Se você não fizer isso, o compartilhamento continua funcionando até o telefone reiniciar ou o Haven ser atualizado, e então o Haven mostra uma notificação que você pode tocar para retomar.';
+    return 'Em seguida, na tela que o Android abrir, defina a permissão de localização do Haven como \"$optionLabel\" para que o compartilhamento possa voltar sozinho depois que o telefone reiniciar e, no Android 14 ou mais recente, depois que o Haven for atualizado. Se você não fizer isso, o compartilhamento continua funcionando até o telefone reiniciar ou o Haven ser atualizado e, a partir daí, fica interrompido até você abrir o Haven.';
   }
 
   @override

@@ -365,10 +365,10 @@ void main() {
         'after it has stopped, it stays stopped until you open Haven.';
     String allTimeStep(String label) =>
         "Next, on the screen Android opens, set Haven's location permission "
-        "to '$label' so sharing starts again by itself after your phone "
-        "restarts or Haven updates. If you don't, sharing keeps working until "
-        'your phone restarts or Haven updates, and then Haven shows a '
-        'notification you can tap to resume.';
+        "to '$label' so sharing can start again by itself after your phone "
+        'restarts, and on Android 14 or newer after Haven updates. If you '
+        "don't, sharing keeps working until your phone restarts or Haven "
+        'updates, and then it stays stopped until you open Haven.';
     const manage =
         'You can turn background sharing off at any time in '
         'Settings → Location.';

@@ -2132,43 +2132,127 @@ void main() {
   });
 
   // The intro states what happens after Haven is closed, which differs by
-  // platform: each reader gets the common sentences and their own platform's,
-  // never the other phone's.
+  // platform and, on Android, by version: each reader gets the common
+  // sentences and the one paragraph true of their phone, never another.
   group('the intro', () {
-    for (final ios in [false, true]) {
-      testWidgets(
-        ios
-            ? 'on iPhone: the iPhone sentences only'
-            : 'on Android: '
-                  'the Android sentences only',
-        (tester) async {
-          SharedPreferences.setMockInitialValues({});
-          await tester.pumpWidget(
-            _buildApp(
-              ensurePermissions: _stubThatThrows(),
-              fakeDisclosure: _FakeDisclosureController(false),
-              isIOS: ios,
+    String intro(AppLocalizations l10n, String own) =>
+        '${l10n.locationSettingsIntro} $own';
+
+    // Every platform paragraph, so a case can assert all but its own absent.
+    List<String> paragraphs(AppLocalizations l10n) => [
+      l10n.locationSettingsIntroIos,
+      l10n.locationSettingsIntroAndroid,
+      l10n.locationSettingsIntroAndroidNoUpdateResume,
+    ];
+
+    for (final (label, ios, status, pick)
+        in <
+          (
+            String,
+            bool,
+            BackgroundLocationStatus?,
+            String Function(AppLocalizations),
+          )
+        >[
+          (
+            'on iPhone: the iPhone sentences only',
+            true,
+            null,
+            (l10n) => l10n.locationSettingsIntroIos,
+          ),
+          (
+            'on Android 10 or older and 14+: an update resumes sharing',
+            false,
+            const BackgroundLocationStatus(required: true, granted: true),
+            (l10n) => l10n.locationSettingsIntroAndroid,
+          ),
+          (
+            'on Android 11-13: an update leaves sharing stopped',
+            false,
+            const BackgroundLocationStatus(
+              required: true,
+              granted: true,
+              resumesAfterUpdate: false,
             ),
-          );
-          await tester.pumpAndSettle();
-          final l10n = AppLocalizations.of(
-            tester.element(find.byType(LocationSettingsPage)),
-          );
-          final own = ios
-              ? l10n.locationSettingsIntroIos
-              : l10n.locationSettingsIntroAndroid;
-          final other = ios
-              ? l10n.locationSettingsIntroAndroid
-              : l10n.locationSettingsIntroIos;
-          expect(
-            find.text('${l10n.locationSettingsIntro} $own'),
-            findsOneWidget,
-            reason: 'one paragraph, so a screen reader reads it as one',
-          );
+            (l10n) => l10n.locationSettingsIntroAndroidNoUpdateResume,
+          ),
+          (
+            'on Android, an unreadable status never says an update leaves '
+                'sharing stopped',
+            false,
+            BackgroundLocationStatus.failClosed,
+            (l10n) => l10n.locationSettingsIntroAndroid,
+          ),
+        ]) {
+      testWidgets(label, (tester) async {
+        SharedPreferences.setMockInitialValues({});
+        await tester.pumpWidget(
+          _buildApp(
+            ensurePermissions: _stubThatThrows(),
+            fakeDisclosure: _FakeDisclosureController(false),
+            isIOS: ios,
+            allTime: status == null ? null : _FakeAllTime(status),
+          ),
+        );
+        await tester.pumpAndSettle();
+        final l10n = AppLocalizations.of(
+          tester.element(find.byType(LocationSettingsPage)),
+        );
+        final own = pick(l10n);
+        expect(
+          find.text(intro(l10n, own)),
+          findsOneWidget,
+          reason: 'one paragraph, so a screen reader reads it as one',
+        );
+        for (final other in paragraphs(l10n).where((p) => p != own)) {
           expect(find.textContaining(other), findsNothing);
-        },
-      );
+        }
+      });
     }
+
+    testWidgets('on Android, while the status is still being read, sharing '
+        'is never said to stay stopped after an update; once Android 11-13 '
+        'says so, it is', (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      final allTime = _FakeAllTime(
+        const BackgroundLocationStatus(
+          required: true,
+          granted: true,
+          resumesAfterUpdate: false,
+        ),
+      )..statusGate = Completer<void>();
+      await tester.pumpWidget(
+        _buildApp(
+          ensurePermissions: _stubThatThrows(),
+          fakeDisclosure: _FakeDisclosureController(false),
+          isIOS: false,
+          allTime: allTime,
+        ),
+      );
+      await tester.pump();
+      final l10n = AppLocalizations.of(
+        tester.element(find.byType(LocationSettingsPage)),
+      );
+      expect(
+        find.text(intro(l10n, l10n.locationSettingsIntroAndroid)),
+        findsOneWidget,
+      );
+      expect(
+        find.textContaining(l10n.locationSettingsIntroAndroidNoUpdateResume),
+        findsNothing,
+      );
+
+      allTime.statusGate!.complete();
+      await tester.pumpAndSettle();
+      expect(
+        find.text(intro(l10n, l10n.locationSettingsIntroAndroidNoUpdateResume)),
+        findsOneWidget,
+      );
+      expect(
+        find.textContaining(l10n.locationSettingsIntroAndroid),
+        findsNothing,
+      );
+    });
   });
 
   // OD-R3: a user with background sharing on whose acceptance predates
@@ -2438,8 +2522,8 @@ void main() {
         find.text(
           "Haven's location permission is not set to 'Allow all the time', "
           'so sharing will not start again by itself after your phone '
-          'restarts or Haven updates. Instead, Haven will show a notification '
-          'you can tap to resume.',
+          'restarts or Haven updates. It stays stopped until you open Haven. '
+          'Haven reminds you with a notification only the first time.',
         ),
         findsOneWidget,
       );

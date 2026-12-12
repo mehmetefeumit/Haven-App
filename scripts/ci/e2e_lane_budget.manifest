@@ -121,6 +121,92 @@ lib tooling/e2e/ci/location-ready-lib.sh
 ready-read location_ready/timeout:LR_ADB_SECS#1 within ready each read runs inside the window, which charges the last one
 ready location_ready/sleep:1#1 charge LR_READY_SECS + LR_ADB_SECS + 1
 
+lib tooling/e2e/ci/resume-lane-lib.sh
+# The Android resume lane's device helpers (both jobs). The GPS feed runs
+# beside a leg's marker waits and is killed when they end.
+geo */start_geo#1/sleep:GEO_SECS#1 concurrent
+# Log-marker windows: no read inside, one tick past the bound.
+marker */wait_for_marker#*/sleep:2#1 charge RESUME_TIMEOUT + 2
+markers */wait_for_markers#1/sleep:2#1 charge REOPEN_TIMEOUT + 2
+publish */wait_for_publish#1/sleep:2#1 charge RESUME_TIMEOUT + 2
+# Wall-clock loops (SECONDS < deadline): each read inside one falls inside its
+# window, and the last pass can start just before the deadline and run its
+# reads whole, as can one more tick.
+notice-read */wait_for_notice#1/notice_posted#1/timeout:ADB_READ_SECS#1 within notice each read runs inside the notice loop's own window, which charges the last one
+notice */wait_for_notice#1/sleep:2#1 charge NOTICE_TIMEOUT + ADB_READ_SECS + 2
+gone-read wait_for_notice_gone/notice_posted#1/timeout:ADB_READ_SECS#1 within gone each read runs inside the loop's own window, which charges the last one
+gone wait_for_notice_gone/sleep:2#1 charge NOTICE_TIMEOUT + ADB_READ_SECS + 2
+# Two reads a pass: every pass but the last falls inside the window, and the
+# last can start just before its bound and run both reads whole — the first in
+# the window's charge, the second charged once on its own.
+# The absence window: a pass reads the service and the notice.
+quiet-service expect_quiet/service_foreground#1/timeout:ADB_READ_SECS#1 within quiet each read runs inside the window, which charges the last one
+quiet-notice expect_quiet/notice_posted#1/timeout:ADB_READ_SECS#1 charge ADB_READ_SECS once the window holds every pass but the last, whose second read this is
+quiet expect_quiet/sleep:2#1 charge NOTICE_TIMEOUT + ADB_READ_SECS + 2
+# After a stop latch, the short window in which the run that latched it
+# finishes: the service and the notice read once a pass, as in expect_quiet.
+settle-service *expect_settled*/service_foreground#1/timeout:ADB_READ_SECS#1 within settle each read runs inside the window, which charges the last one
+settle-notice *expect_settled*/notice_posted#1/timeout:ADB_READ_SECS#1 charge ADB_READ_SECS once the window holds every pass but the last, whose second read this is
+settle *expect_settled*/sleep:2#1 charge SETTLE_SECS + ADB_READ_SECS + 2
+# The prefs file read through run-as, once a pass.
+cause-read wait_for_cause/resume_prefs#1/timeout:ADB_READ_SECS#1 within cause each read runs inside the loop's own window, which charges the last one
+cause wait_for_cause/sleep:2#1 charge NOTICE_TIMEOUT + ADB_READ_SECS + 2
+latch-read wait_for_stop_latch/resume_prefs#1/timeout:ADB_READ_SECS#1 within latch each read runs inside the loop's own window, which charges the last one
+latch wait_for_stop_latch/sleep:2#1 charge NOTICE_TIMEOUT + ADB_READ_SECS + 2
+user-stop-read wait_for_user_stop/resume_prefs#1/timeout:ADB_READ_SECS#1 within user-stop each read runs inside the loop's own window, which charges the last one
+user-stop wait_for_user_stop/sleep:2#1 charge NOTICE_TIMEOUT + ADB_READ_SECS + 2
+unproven-read wait_for_unproven/resume_prefs#1/timeout:ADB_READ_SECS#1 within unproven each read runs inside the loop's own window, which charges the last one
+unproven wait_for_unproven/sleep:2#1 charge NOTICE_TIMEOUT + ADB_READ_SECS + 2
+# The job dump, twice a pass (each kind).
+both-read wait_for_both_jobs/job_ids#1/timeout:ADB_READ_SECS#1 within both each read runs inside the window, which charges the last one
+both-read2 wait_for_both_jobs/job_ids#2/timeout:ADB_READ_SECS#1 charge ADB_READ_SECS once the window holds every pass but the last, whose second read this is
+both wait_for_both_jobs/sleep:2#1 charge NOTICE_TIMEOUT + ADB_READ_SECS + 2
+none-read wait_for_no_jobs/job_ids#1/timeout:ADB_READ_SECS#1 within none each read runs inside the window, which charges the last one
+none-read2 wait_for_no_jobs/job_ids#2/timeout:ADB_READ_SECS#1 charge ADB_READ_SECS once the window holds every pass but the last, whose second read this is
+none wait_for_no_jobs/sleep:2#1 charge NOTICE_TIMEOUT + ADB_READ_SECS + 2
+# C's precondition: the job dump and the guest clock, once a pass.
+rearm-dump wait_for_watchdog_rearmed/timeout:ADB_READ_SECS#1 within rearm each read runs inside the window, which charges the last one
+rearm-clock wait_for_watchdog_rearmed/guest_epoch#1/timeout:ADB_READ_SECS#1 charge ADB_READ_SECS once the window holds every pass but the last, whose second read this is
+rearm wait_for_watchdog_rearmed/sleep:2#1 charge WATCHDOG_TIMEOUT + ADB_READ_SECS + 2
+# B2: the revoke's kill settled — no record of the service left.
+no-service-read wait_for_no_service/timeout:ADB_READ_SECS#1 within no-service each read runs inside the loop's own window, which charges the last one
+no-service wait_for_no_service/sleep:2#1 charge RESUME_TIMEOUT + ADB_READ_SECS + 2
+# The guest's network off, then back: the two switches, then the summary read
+# once a pass.
+net-off-read network_off/net_summary#1/timeout:ADB_READ_SECS#1 within net-off each read runs inside the loop's own window, which charges the last one
+net-off network_off/sleep:2#1 charge NET_TIMEOUT + ADB_READ_SECS + 2
+net-on-read network_restore/net_summary#1/timeout:ADB_READ_SECS#1 within net-on each read runs inside the loop's own window, which charges the last one
+net-on network_restore/sleep:2#1 charge NET_TIMEOUT + ADB_READ_SECS + 2
+root-read become_root/timeout:ADB_READ_SECS#2 within root each read runs inside the root loop's own window, which charges the last one
+root become_root/sleep:1#1 charge ADB_READ_SECS + ADB_READ_SECS + 1
+persist-read revoke_background_persisted/timeout:ADB_READ_SECS#4 within persist each read runs inside the persist loop's own window, which charges the last one
+persist revoke_background_persisted/sleep:1#2 charge PERSIST_TIMEOUT + ADB_READ_SECS + 1
+# The one second that keeps the revoke's write out of the second read before it.
+persist-gap revoke_background_persisted/sleep:1#1 charge 1
+# After Task Manager's Stop, a wall-clock wait for the service to go.
+stop-read stop_app/service_foreground#1/timeout:ADB_READ_SECS#1 within stop each read runs inside the stop loop's own window, which charges the last one
+stop stop_app/sleep:2#1 charge STOP_TIMEOUT + ADB_READ_SECS + 2
+# Force-run rounds in a wall-clock window. A round is the check the caller
+# hands in (one read at most, which this analysis cannot follow through "$@"),
+# the job read, the run and its plain-form retry, and the gap. Every round but
+# the last falls inside the window; the last can start just before its bound
+# and run whole, so its three reads are charged once each and its check and
+# the one after the window in the gap's charge.
+force-read force_run_job/*/timeout:ADB_READ_SECS#* charge ADB_READ_SECS once the window holds every round but the last, whose reads these are
+force force_run_job/sleep:FORCE_RUN_ROUND_SECS#1 charge WATCHDOG_TIMEOUT + FORCE_RUN_ROUND_SECS + 2 * ADB_READ_SECS
+# A restart: the AVD-name read, the power-off, then the wait for the powered-off
+# guest's emulator to exit (one tick past its bound) and the boot loop.
+restart-off */restart_guest#1/sleep:2#1 charge SHUTDOWN_TIMEOUT + 2
+boot-read */wait_for_boot#1/timeout:ADB_READ_SECS#1 within boot each read runs inside the boot loop's own window, which charges the last one
+boot */wait_for_boot#1/sleep:2#1 charge BOOT_TIMEOUT + ADB_READ_SECS + 2
+# One bounded adb read each: the service, the grants, the notice, the prefs,
+# the crash buffer, the package and activity dumps, the job dump, the AVD name,
+# the power-off, the process id, adbd's restart as root, the permission store's
+# path, its first modification time and the revoke, the stop and the force
+# stop, the launch and the home key, the network switches, the guest clock's
+# reads and sets, and auto time's read and writes.
+adb-read */timeout:ADB_READ_SECS#* charge ADB_READ_SECS
+
 lib tooling/e2e/ci/logscan-gate.sh
 # The log-privacy gate: the key-material floor and the identifier scanner over
 # files already on disk — no wait of its own, so its budget is the wrapper's,
@@ -370,50 +456,22 @@ rearm-marker main#1/phase_b#1/wait_for_marker#1/sleep:2#1 charge JOB_REARM_TIMEO
 negative-settle main#1/run_negative_phase#?/sleep:5#1 charge 5
 
 unit tooling/e2e/ci/run-android-resume.sh
-# The log-privacy gate over the drive log, over a logcat before any tail of it,
-# and over the whole evidence directory in the EXIT trap.
+# Job A. The log-privacy gate over the drive log, over a logcat before any tail
+# of it, and over the whole evidence directory in the EXIT trap.
 logscan */lib:logscan_gate*#* charge @
 install */lib:install_*#* charge @
 location-ready main#1/lib:location_ready#1 charge @
 drive */drive_target#1/timeout:DRIVE_TIMEOUT#1 charge DRIVE_TIMEOUT + DRIVE_KILL_AFTER_SECS
-# The GPS feed runs beside a leg's marker waits and is killed when they end.
-geo */start_geo#1/sleep:GEO_SECS#1 concurrent
-# Wall-clock loops (SECONDS < deadline): each read inside one falls inside its
-# window, and the last read can start just before the deadline and run its
-# whole bound, as can one more tick.
-notice-read */wait_for_notice#1/notice_posted#1/timeout:ADB_READ_SECS#1 within notice each read runs inside the notice loop's own window, which charges the last one
-notice */wait_for_notice#1/sleep:2#1 charge NOTICE_TIMEOUT + ADB_READ_SECS + 2
-# B2 after a sticky restart was refused before the reboot, and W2 after the
-# user's Stop: the window in which the boot must NOT start the service.
-marker-absent main#1/wait_for_marker#*/sleep:2#1 charge NOTICE_TIMEOUT + 2
-marker */wait_for_marker#*/sleep:2#1 charge RESUME_TIMEOUT + 2
-publish */wait_for_publish#1/sleep:2#1 charge RESUME_TIMEOUT + 2
-restart-off */restart_guest#1/sleep:2#1 charge SHUTDOWN_TIMEOUT + 2
-boot-read */wait_for_boot#1/timeout:ADB_READ_SECS#1 within boot each read runs inside the boot loop's own window, which charges the last one
-boot */wait_for_boot#1/sleep:2#1 charge BOOT_TIMEOUT + ADB_READ_SECS + 2
-root-read */become_root#*/timeout:ADB_READ_SECS#2 within root each read runs inside the root loop's own window, which charges the last one
-root */become_root#*/sleep:1#1 charge ADB_READ_SECS + ADB_READ_SECS + 1
-persist-read */revoke_background_persisted#1/timeout:ADB_READ_SECS#4 within persist each read runs inside the persist loop's own window, which charges the last one
-persist */revoke_background_persisted#1/sleep:1#2 charge PERSIST_TIMEOUT + ADB_READ_SECS + 1
-# The one second that keeps the revoke's write out of the second read before it.
-persist-gap */revoke_background_persisted#1/sleep:1#1 charge 1
-# W: after Task Manager's Stop, a wall-clock wait for the service to go.
-stop-read */stop_app#*/service_foreground#1/timeout:ADB_READ_SECS#1 within stop each read runs inside the stop loop's own window, which charges the last one
-stop */stop_app#*/sleep:2#1 charge STOP_TIMEOUT + ADB_READ_SECS + 2
-# Force-run rounds in a wall-clock window. A round is the check the caller
-# hands in (one read at most, which this analysis cannot follow through "$@"),
-# the job read, the run and its plain-form retry, and the gap. Every round but
-# the last falls inside the window; the last can start just before its bound
-# and run whole, so its three reads are charged once each and its check and
-# the one after the window in the gap's charge.
-force-read */force_run_watchdog#*/*/timeout:ADB_READ_SECS#* charge ADB_READ_SECS once the window holds every round but the last, whose reads these are
-force */force_run_watchdog#*/sleep:FORCE_RUN_ROUND_SECS#1 charge WATCHDOG_TIMEOUT + FORCE_RUN_ROUND_SECS + 2 * ADB_READ_SECS
-# One bounded adb read each: the service, the grant, the notice, the crash
-# buffer, the AVD name, the power-off, the process id, adbd's restart as root,
-# the permission store's path, its first modification time and the revoke, the
-# stop, the watchdog's job, the user-stop latch, the guest clock's reads and
-# sets, auto time's read and writes, and the activity dump.
-adb-read */timeout:ADB_READ_SECS#* charge ADB_READ_SECS
+# Every leg's waits are resume-lane-lib.sh's, each call its own budget.
+resume */lib:*#* charge @
+
+unit tooling/e2e/ci/run-android-resume-stop.sh
+# Job B, the same shape as job A.
+logscan */lib:logscan_gate*#* charge @
+install */lib:install_*#* charge @
+location-ready main#1/lib:location_ready#1 charge @
+drive */drive_target#1/timeout:DRIVE_TIMEOUT#1 charge DRIVE_TIMEOUT + DRIVE_KILL_AFTER_SECS
+resume */lib:*#* charge @
 
 # ---------------------------------------------------------------------------
 # macOS lanes: `nick-fields/retry` bounds each attempt, and `flutter test`

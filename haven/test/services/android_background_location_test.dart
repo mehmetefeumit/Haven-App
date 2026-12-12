@@ -114,6 +114,34 @@ void main() {
       },
     );
 
+    test("reads whether an update resumes sharing; only the platform's "
+        'own false says it does not', () async {
+      // Copy saying sharing stays stopped when it restarts is the dangerous
+      // error, so nothing but Android 11-13's explicit false selects it.
+      for (final (value, resumes) in <(Object?, bool)>[
+        (true, true),
+        (false, false),
+        (null, true),
+        ('true', true),
+      ]) {
+        answer(
+          (_) => <String, Object?>{
+            'required': true,
+            'granted': true,
+            'resumesAfterUpdate': ?value,
+          },
+        );
+        expect(
+          (await api.status()).resumesAfterUpdate,
+          resumes,
+          reason: '$value',
+        );
+      }
+      answer((_) => throw PlatformException(code: 'boom'));
+      expect((await api.status()).resumesAfterUpdate, isTrue);
+      expect(BackgroundLocationStatus.notRequired.resumesAfterUpdate, isTrue);
+    });
+
     test('an empty label is no label', () async {
       answer(
         (_) => <String, Object?>{

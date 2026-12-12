@@ -14,20 +14,22 @@ import kotlinx.coroutines.withContext
  * Restarts background sharing that should be running and is not, by the boot
  * path's rule ([BootResume.watch]): after a kill Android does not follow with
  * a restart. A user's stop is honoured, never undone: Android 13+'s Task
- * Manager "Stop" gives Haven no callback and keeps this job, so the run that
- * reads the stop from Android's exit record latches it, posts no notice and
- * cancels its own work.
+ * Manager "Stop" gives Haven no callback and keeps this job, so the first run
+ * of any Haven component that reads the stop ([UserStop]) latches it and
+ * cancels this work and the background catch-up; this run then posts nothing.
+ * Where Haven cannot tell whether the user stopped it, it starts nothing
+ * either and leaves the notice to the next boot or update run.
  *
  * Periodic work at WorkManager's 15-minute minimum and with no constraint: the
  * restart needs none, and one would only delay it. Armed at every start of the
  * sharing task ([BackgroundLocation.ServiceEngine]); cancelled by the opt-out's
- * and the identity deletion's `Workmanager().cancelAll()`, and by its own run
- * once sharing is off, the plugin status reads API_STOP (a stop Haven made,
- * the gate's refusal of a system start included) or the user stopped Haven.
+ * and the identity deletion's `Workmanager().cancelAll()`, by a latched stop
+ * verdict, and by its own run once sharing is off or the plugin status reads
+ * API_STOP (a stop Haven made, the gate's refusal of a system start included).
  * From the background, Android 12+ lets it start the service only with the
  * battery-optimization exemption; without it the run posts the resume notice,
- * once per kill. A force stop removes its job with every other, by design.
- * Logs nothing (Security Rule 15).
+ * once until sharing next starts. A force stop removes its job with every
+ * other, by design. Logs nothing (Security Rule 15).
  */
 class ResumeWatchdog(context: Context, params: WorkerParameters) :
     CoroutineWorker(context, params) {
