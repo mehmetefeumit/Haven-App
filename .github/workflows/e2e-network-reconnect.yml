@@ -285,10 +285,11 @@ jobs:
       #                                                      = 27m05s -> 28m.
       # It was 27m — the drive plus 7 for everything else, which the install
       # barrier overran by 5 s.
-      # Sizing evidence: the drive target's own worst case is ~13 min (arming
+      # Sizing evidence: the drive target's own worst case is ~14 min (arming
       # + a 75s baseline receive + a 120s wait for the drop + the 75s outage
       # hold + a 120s wait for the restore + a 330s recovery budget sized to
-      # MapShell's 90-150s self-heal with one doubled retry) under a
+      # MapShell's 90-150s self-heal with one doubled retry + a 60s hold for
+      # the re-dial the restore set off) under a
       # 16-minute in-test Timeout; revise against p95 once this lane has
       # green history.
       #
