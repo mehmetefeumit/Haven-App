@@ -1,12 +1,15 @@
 # Re-run the jobs a hosted-runner loss killed — and nothing else.
 #
-# This file is the trigger and nothing more. Every decision — which signature is
-# admitted, that each failed job is judged on its own, that an unreadable log is
-# never re-run, that only a first attempt is ever considered — lives in
-# scripts/ci/rerun_runner_losses.sh, whose `--self-test` runs in repo-guards.yml
-# and whose fixtures are the proof. A gate restated here would be a gate that
-# can disagree with itself, so nothing here restates one; not even the signature
-# string, which the script writes into the run summary itself.
+# This file is the trigger and nothing more. Every decision — the two classes
+# admitted (a failed job carrying the runner's shutdown signature, and a
+# cancelled job a host-wide egress block cost its runner), that each job is
+# judged on its own, that evidence which cannot be read is never re-run, that
+# only a first attempt is ever considered, that a run a newer one superseded is
+# never re-run — lives in scripts/ci/rerun_runner_losses.sh, whose
+# `--self-test` runs in repo-guards.yml and whose fixtures are the proof. A gate
+# restated here would be a gate that can disagree with itself, so nothing here
+# restates one; not even the signature string, which the script writes into the
+# run summary itself.
 #
 # Scope is the CI orchestrator and Soak Nightly, each a decision someone took,
 # never a default that crept in. Soak Nightly was owner decision OD-C1: a slot
@@ -15,9 +18,10 @@
 # itself failed never is. The classifier needed no change for it — it reads the
 # runner's line, never a job name — and the script's header records what a
 # re-run drags along (`file-issue` is the first dependent job in this repo).
-# `workflow_run` fires for a scheduled run like any other: it keys on the run
-# completing, not on how it started. Widening further is a one-line addition
-# below, and should be taken the same way.
+# Soak Nightly holds no egress-blocked step, so the cancelled class never
+# re-runs anything there. `workflow_run` fires for a scheduled run like any
+# other: it keys on the run completing, not on how it started. Widening further
+# is a one-line addition below, and should be taken the same way.
 
 name: Re-run Runner Losses
 
@@ -31,9 +35,15 @@ permissions: {}
 jobs:
   rerun:
     name: Re-run runner losses
-    # Pure cost control, NOT a safety gate: for a run with no failed jobs the
-    # script is already a no-op, because it re-derives every candidate itself.
-    if: ${{ github.event.workflow_run.conclusion == 'failure' }}
+    # Pure cost control, NOT a safety gate: the script re-derives every
+    # candidate from the job list itself. `cancelled` is admitted because a run
+    # whose first non-success job to finish was an egress-cancelled launch gate
+    # concludes `cancelled` (11 of the 18 launch-gate cases, docs/LAUNCH_GATE.md).
+    # Its cost: one short ubuntu job per cancelled CI or Soak Nightly run —
+    # every superseded push among them — that lists the run's jobs once, and
+    # fetches annotations and a log only for a lone cancelled job in a declared
+    # step. Script fixture W8 holds both conclusions here.
+    if: ${{ github.event.workflow_run.conclusion == 'failure' || github.event.workflow_run.conclusion == 'cancelled' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -42,6 +52,10 @@ jobs:
       actions: write
       # For actions/checkout, and for nothing else.
       contents: read
+      # The check-run annotations of a cancelled job (a job is its check run),
+      # which the cancelled class reads to veto a concurrency or user cancel;
+      # without it every such job is left red and the step fails loudly.
+      checks: read
     steps:
       # No `ref:` on purpose. A workflow_run job carries a write token even when
       # the run that triggered it did not, so it must execute the DEFAULT
@@ -51,7 +65,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
-      - name: Classify failed jobs and re-run only runner losses
+      - name: Classify failed and cancelled jobs and re-run only runner losses
         env:
           GH_TOKEN: ${{ github.token }}
           HAVEN_RERUN_RUN_ID: ${{ github.event.workflow_run.id }}
