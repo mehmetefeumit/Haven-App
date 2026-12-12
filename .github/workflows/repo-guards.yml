@@ -2930,6 +2930,16 @@ jobs:
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         run: bash tooling/e2e/ci/boot-ios-sim.sh --self-test
 
+      # The lanes' simulator checkpoint, against a stubbed xcrun: a Booted
+      # device passes untouched; one found down at the job's FIRST checkpoint
+      # (CI jobs 148051403237, 141021681153) is booted again once, in order,
+      # with a hung wait cut at its bound and nothing it started left alive;
+      # one found down at any later checkpoint is never repaired; and no line
+      # names the device.
+      - name: E2E harness self-test (iOS simulator checkpoint)
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash tooling/e2e/ci/ios-sim-lib.sh --self-test
+
       # The Android launch gate's runner against a stubbed adb: a crash at
       # launch, a restart or ANR mid-journey, Intro after a relaunch, a name
       # that did not survive, an unusable upgrade source and an offline device

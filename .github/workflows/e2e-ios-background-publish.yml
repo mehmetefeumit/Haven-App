@@ -345,7 +345,7 @@ jobs:
     #   scanner build step cap                                          10m
     #   pre-build step cap                                              35m
     #   boot step cap                                                   15m
-    #   drive step cap                                       135m / poll 129m
+    #   drive step cap                                       145m / poll 139m
     #   diagnostics + artifact upload, UNCAPPED: a `log collect` of a
     #     multi-GB .logarchive, then (since 2026-09-12) two `log show`
     #     passes over it — three since 2026-09-18, the added one
@@ -358,7 +358,7 @@ jobs:
     #     killed a diagnostic would turn a green run red, which is the
     #     failure this whole ladder exists to avoid; and a job-cap death
     #     skips the upload, so nothing unscanned can be published  <= 10m
-    #                                                       = 220m / poll 214m
+    #                                                       = 230m / poll 224m
     # This was 155 while the same header sized setup at 10-15m, so by its own
     # numbers the worst case was 160-165m and the cap could fire first. The
     # drive step's own cap is still the bound that should fire on a wedged run;
@@ -369,7 +369,7 @@ jobs:
     # own inner bounds can never reach, which is the inoperative-bound shape C3
     # exists to name.
     # job-uncapped-minutes: 6.7 (19 runs, worst 34488512808)
-    timeout-minutes: ${{ matrix.live_sync == 'true' && 220 || 214 }}
+    timeout-minutes: ${{ matrix.live_sync == 'true' && 230 || 224 }}
     env:
       HAVEN_E2E_RELAY: ws://localhost:7777
       FLUTTER_SUPPRESS_ANALYTICS: "true"
@@ -484,10 +484,17 @@ jobs:
       # drive is delegated (via the wrapper) to run-ios-sim-scenario.sh,
       # whose retry gate refuses a second attempt unless the previous one was
       # classified as the single admitted infrastructure signature (a
-      # post-build, pre-first-test launch/attach stall). A genuine assertion
-      # failure, a refused `simctl` grant, a failed handshake, or a drive
-      # that exited 0 without its leg's full proof set all stop on attempt 1
-      # with their own exit code.
+      # post-build, pre-first-test launch/attach stall). The wrapper reads
+      # that same gate before its build, and its exit trap records any failure
+      # of its own that left no verdict as not retryable. So a genuine
+      # assertion failure, a refused `simctl` grant, a failed handshake, a
+      # drive that exited 0 without its leg's full proof set, and a kind-445
+      # the wire probe saw inside P3's window after a drive that passed all
+      # stop on attempt 1 with their own exit code. A timeout kills the attempt
+      # with SIGTERM (not SIGKILL), which the wrapper's TERM trap turns into
+      # exit 143 for that exit trap; an attempt that ends before it could
+      # record — still dying when attempt 2 starts, 10 s later — is refused by
+      # the running mark its gate left (tooling/e2e/ci/ios-flake-lib.sh).
       #
       # Timeout arithmetic, worst case per attempt, and it is PER LEG because
       # the receive planes do not cost the same. Every drive term below is an
@@ -500,10 +507,14 @@ jobs:
       #     since the pre-build step, but the overhead check 15 pins stays)
       #   incremental rebuild in `flutter test` ~3m
       #   install/grant/seed + launch/attach    ~2m
-      #   teardown                              ~2m               = 22m
-      # and that 22m of fixed overhead is what `check_ios_background_publish.sh`
+      #   teardown                              ~2m
+      #   the one simulator re-boot the wrapper's checkpoint may make before
+      #     its install, every step of it bounded (ios-sim-lib.sh's
+      #     SIM_CKPT_PRICE_SECS, 300 s)          5m               = 27m
+      # and that 27m of fixed overhead is what `check_ios_background_publish.sh`
       # check 15 pins against the drive's own Timeout, branch by branch, so
-      # neither side of either pair can move alone.
+      # neither side of either pair can move alone; it reads the re-boot's
+      # price from the library itself.
       #
       # LIVE-SYNC legs. drive: in-test setup ~5m (its CoreLocation auth wait is
       #          90s of it)
@@ -530,9 +541,9 @@ jobs:
       #   headroom, not a comfortable margin; it is enough because every term
       #   above is a ceiling reached only on a run that is already failing, and
       #   the drive's own comment argues the same way for not raising it. So the
-      #   per-attempt deadline must clear 22m of overhead + that 40m = 62m, or
+      #   per-attempt deadline must clear 27m of overhead + that 40m = 67m, or
       #   the retry would cut the bound that produces the better red.
-      #     -> 65 min/attempt.
+      #     -> 70 min/attempt.
       #
       # POLL leg. Same setup, handshake, P2a, P2b and P3, but:
       #          + P1 ~1m instead of ~4m — no confirmed-Always poll (this leg
@@ -551,8 +562,8 @@ jobs:
       #      headroom than the live-sync
       #      legs have, because the rounding is coarser at this scale and the
       #      next honest number down would sit inside the seconds-level sum.
-      #      Then a per-attempt deadline that clears 22 + 37 = 59m
-      #      -> 62 min/attempt, and 62 - 37 = 25 >= 22 keeps check 15 green on
+      #      Then a per-attempt deadline that clears 27 + 37 = 64m
+      #      -> 67 min/attempt, and 67 - 37 = 30 >= 27 keeps check 15 green on
       #      this branch too.
       #
       # P2b's profile poll adds nothing to either sum: it is bounded by an
@@ -562,7 +573,7 @@ jobs:
       #
       # The step cap must exceed max_attempts x timeout_minutes plus slack, or
       # the step reaper fires mid-second-attempt and the retry buys nothing:
-      # 2 x 65 = 130 -> 135 on the live-sync legs, 2 x 62 = 124 -> 129 on the
+      # 2 x 70 = 140 -> 145 on the live-sync legs, 2 x 67 = 134 -> 139 on the
       # poll one. Each stays below its own job cap, keeping that the outer
       # backstop, and both branches of every expression here key on the SAME
       # condition in the same order, because check_e2e_step_timeout_ordering.sh
@@ -587,10 +598,10 @@ jobs:
           rm -f /tmp/haven-soak/needles/*.needles.decl /tmp/haven-soak/needles/*.needles.json /tmp/haven-soak/needles/*.canaries.json
 
       - name: Run the iOS background-publish lane (${{ matrix.leg }})
-        timeout-minutes: ${{ matrix.live_sync == 'true' && 135 || 129 }}
+        timeout-minutes: ${{ matrix.live_sync == 'true' && 145 || 139 }}
         uses: nick-fields/retry@v3
         with:
-          timeout_minutes: ${{ matrix.live_sync == 'true' && 65 || 62 }}
+          timeout_minutes: ${{ matrix.live_sync == 'true' && 70 || 67 }}
           max_attempts: 2
           command: >-
             test -f tooling/e2e/ci/run-ios-sim-scenario.sh &&

@@ -149,13 +149,23 @@ jobs:
       # two per-tier runs is delegated to run-ios-sim-scenario.sh, whose retry
       # gate refuses a second attempt unless the previous one was classified as
       # the single admitted infrastructure signature (a post-build,
-      # pre-first-test launch/attach stall). A genuine assertion failure — or a
-      # failed discrimination gate — stops on attempt 1 with its own exit code.
+      # pre-first-test launch/attach stall). The wrapper reads that same gate
+      # before its build, and its exit trap records any failure of its own that
+      # left no verdict as not retryable, so a genuine assertion failure, a
+      # failed discrimination gate or a missing proof marker stops on attempt 1
+      # with its own exit code. A timeout kills the attempt with SIGTERM (not
+      # SIGKILL), which the wrapper's TERM trap turns into exit 143 for that
+      # exit trap; an attempt that ends before it could record — still dying
+      # when attempt 2 starts, 10 s later — is refused by the running mark its
+      # gate left (tooling/e2e/ci/ios-flake-lib.sh).
       #
       # 45 min/attempt was sized for a COLD run: one full Xcode+pods+aarch64-Rust
       # build (then ~15 min, done ONCE by the harness) plus two incremental
       # builds and two ~8 min drives. The pre-build step above now makes the
-      # harness's build incremental too; the cold-build share is headroom. The step cap (95) must exceed max_attempts x
+      # harness's build incremental too; the cold-build share is headroom, and
+      # it also covers the one simulator re-boot the first tier's checkpoint
+      # may make (at most 5 min, every step bounded: tooling/e2e/ci/
+      # ios-sim-lib.sh). The step cap (95) must exceed max_attempts x
       # timeout_minutes (2 x 45 = 90) plus slack, or the step reaper fires
       # mid-second-attempt and the retry buys nothing.
       #
