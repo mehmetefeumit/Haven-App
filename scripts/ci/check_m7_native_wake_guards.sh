@@ -1973,8 +1973,8 @@ fi
 #      bump re-reads those (as an MDK bump re-reads sdk_client.rs) and moves
 #      this pin in the same commit.
 fft_version="$(awk '/^  flutter_foreground_task:/{f=1} f && /^    version:/{gsub(/"/,"",$2); print $2; exit}' "$PUBSPEC_LOCK")"
-[[ "$fft_version" == "9.2.2" ]] ||
-  fail "14m: flutter_foreground_task resolves to '${fft_version:-absent}', not 9.2.2 — re-read the plugin classes BootResume.kt calls, then move this pin"
+[[ "$fft_version" == "11.0.3" ]] ||
+  fail "14m: flutter_foreground_task resolves to '${fft_version:-absent}', not 11.0.3 — re-read the plugin classes BootResume.kt calls, then move this pin"
 
 # 14n. The system-start gate is the first thing the task's onStart awaits:
 #      a boot, update or sticky start is judged before the idle flag, Rust,

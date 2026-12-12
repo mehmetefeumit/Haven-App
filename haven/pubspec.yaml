@@ -23,7 +23,7 @@ dependencies:
   rust_lib_haven:
     path: rust_builder
   geolocator: ^14.0.0
-  flutter_foreground_task: ^9.2.2
+  flutter_foreground_task: ^11.0.3
   # The identity key's store. Each minor has moved its Android migration or
   # its iOS Keychain lookup, so this bound moves only with
   # identity_secure_storage_pinned_test.dart and the launch gates' upgrade legs
