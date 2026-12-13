@@ -54,7 +54,7 @@
 # # Offline, and why that is the right network
 #
 # The guest is in airplane mode with no default network, and the host's egress
-# guard rejects TCP 80/443 besides. A release build pins rustls to the bundled
+# guard drops TCP 80/443 besides. A release build pins rustls to the bundled
 # roots and production relays, so the only alternative to offline would be
 # publishing to production from CI. Offline, current onboarding stops at
 # "Couldn't finish setting up" (onboardingFinishSetupError, the reachability

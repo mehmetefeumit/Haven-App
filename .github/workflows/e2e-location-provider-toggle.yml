@@ -308,10 +308,12 @@ jobs:
           # ORDERING, and it has already bitten once. This lane's orchestrator
           # starts its OWN hermetic strfry in Phase 0 (`docker rm -f` then
           # `docker run`), unlike the core-flow runner, which relies on the
-          # workflow's relay. The guard REJECTs outbound :443 for the rest of
+          # workflow's relay. The guard blocks outbound :443 for the rest of
           # the job, so a Phase 0 that had to REACH the registry would be
           # strangled by it — five failed pulls and a dead lane, reported as
-          # "Docker Hub may be unavailable" (CI run 31075503390).
+          # "Docker Hub may be unavailable" (CI run 31075503390, when the
+          # block was a refusal; it drops since 2026-12-12, so such a pull
+          # now hangs to docker's own timeout first).
           #
           # Two things keep that closed, and BOTH must hold:
           #   * the "Start strfry relay" step above runs first and leaves the
@@ -349,12 +351,13 @@ jobs:
         run: bash tooling/e2e/ci/setup-network-guard.sh report
 
       # Tear the guard down BEFORE anything that needs outbound HTTPS. Left
-      # installed, its `REJECT --reject-with tcp-reset` on :443 RSTs the
-      # artifact upload and cache POST steps below and silently drops the very
-      # diagnostics this lane depends on. The guard has already covered the
-      # whole drive, so removing it here costs zero coverage. Best-effort so it
-      # can never turn a run red. The teardown subcommand also stops the
-      # ring-buffer follower and removes the IPv6 chain.
+      # installed, its DROP of :443 leaves the artifact upload and cache POST
+      # steps below unable to connect and silently loses the very diagnostics
+      # this lane depends on. The guard has already covered the whole drive,
+      # so removing it here costs zero coverage. Best-effort so it can never
+      # turn a run red. The teardown subcommand also stops the ring-buffer
+      # follower, removes the IPv6 chain and prints runner-cancel-cause.sh's
+      # one-line reading of the runner's own cancel lines.
       - name: Remove network egress guard
         if: always()
         run: bash tooling/e2e/ci/setup-network-guard.sh teardown || true

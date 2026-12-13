@@ -232,7 +232,7 @@ class TestUser {
     // The profile pool (`PRODUCTION_PROFILE_RELAYS`) is disjoint from the
     // account seed by construction, so `setDefaultRelaysForTest` above does NOT
     // cover it: without this call every automatic roster refresh dials the
-    // eight real public relays. The egress guard refuses them, each fetch burns
+    // eight real public relays. The egress guard blocks them, each fetch burns
     // its full timeout budget, and the added latency destabilised the live-sync
     // lane into Rule-14 contention (CI run 30732662493).
     //
