@@ -56,15 +56,18 @@
 # ## The second class: a host-wide egress block costs the runner its job
 #
 # A step that blocks the RUNNER HOST's outbound 80/443 — the iOS launch gate's
-# pf block (run-launch-gate-ios.sh) and setup-network-guard.sh's REJECT of TCP
-# 80/443 on OUTPUT — blocks the runner agent too. The listener renews its job
+# pf block (run-launch-gate-ios.sh) and setup-network-guard.sh's block of TCP
+# 80/443 on OUTPUT, both refusals when the losses below happened and both drops
+# today — blocks the runner agent too. The listener renews its job
 # lock over a new HTTPS connection every 60 s; when the block starves one,
 # actions/runner's RenewJobRequestAsync (src/Runner.Listener/JobDispatcher.cs,
 # v2.338.2, its run-service overload) reads `request.LockedUntil` from a
 # `request` it never assigns, the renewal task faults, the listener abandons
 # the job, and the job ends `cancelled` in the blocked step with no verdict.
 # That chain is read from the runner's source and from correlation; no
-# runner's own log has shown it. Measured over
+# runner's own log has shown it. A refusal failed a renewal at once; a drop
+# fails one only after about 320 s of unbroken block (docs/LAUNCH_GATE.md), so
+# such a loss is rarer now, not ruled out. Measured over
 # the 282 CI runs created 2026-11-14 to 2026-12-09: 19 jobs, every one in a
 # step that installs such a block — 16 iOS launch gates, 2 Android launch
 # gates, one E2E Core Flow (Android) — the first on 2026-11-16
@@ -334,8 +337,8 @@ readonly -a HOST_BLOCKED_STEPS=(
 
 # What installs such a block, as a step spells it: Python regular expressions,
 # read only by the W fixtures. setup-network-guard.sh has one mode, and its
-# `install` puts a REJECT of TCP 80/443 on the host's OUTPUT chain for every
-# uid; run-launch-gate-ios.sh blocks with pf whenever it is handed a simulator
+# `install` puts a DROP of TCP 80/443 (a REJECT until 2026-12-12) on the
+# host's OUTPUT chain for every uid; run-launch-gate-ios.sh blocks with pf whenever it is handed a simulator
 # rather than `--release-egress` or `--self-test`. app-egress-gate.sh filters
 # inside the emulator and run-b9-network-reconnect.sh only the relay's port,
 # so neither starves the runner agent and neither is listed.

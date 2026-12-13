@@ -893,7 +893,8 @@ previous TestFlight build with its data kept.
 
 Both gates block the runner host's own outbound 80/443: the iOS gate with pf
 (`run-launch-gate-ios.sh`), the Android gates with `setup-network-guard.sh
-install`, whose REJECT on the host's OUTPUT chain covers every uid. The runner
+install`, whose block on the host's OUTPUT chain (a DROP since 2026-12-12, a
+REJECT before) covers every uid. The runner
 agent is on that host. Its listener renews the job's lock over a new HTTPS
 connection every 60 s, and when the block starves one renewal, actions/runner
 v2.338.2's run-service `RenewJobRequestAsync` (`src/Runner.Listener/JobDispatcher.cs`)
@@ -901,7 +902,11 @@ reads `request.LockedUntil` from a `request` it never assigns. The renewal
 task faults, the listener abandons the job, and the job ends `cancelled` in
 the blocked step, with the runner's `The operation was canceled.` and no
 verdict. That chain is read from the runner's source and from correlation; no
-runner log has shown it yet.
+runner log has shown it yet. The losses measured below all happened while both
+blocks refused the connection, which failed a renewal at once. Both now drop it,
+so a renewal fails only after about 320 s of unbroken block ("The host's egress
+guard drops, never refuses" under Android, and "Offline" under iOS): such a
+loss is rarer, not ruled out.
 
 **Measured.** Over the 282 CI runs created 2026-11-14 to 2026-12-09, 19 jobs
 ended this way, each in a step that installs a host-wide block: 16 iOS launch
