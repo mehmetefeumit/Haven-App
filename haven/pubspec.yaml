@@ -94,10 +94,10 @@ dependencies:
   # avatar is set. Native uCrop (Android) / TOCropViewController (iOS) — operates
   # on the picked file, needs no photo permission. Its output is re-run through
   # the Rust pipeline, which strips all metadata and bakes orientation.
-  image_cropper: ^12.2.1
+  image_cropper: ^14.0.0
   # Direct dep (also transitive) so the crop-flow test can override
   # ImageCropperPlatform.instance with a fake.
-  image_cropper_platform_interface: ^8.0.0
+  image_cropper_platform_interface: ^9.0.0
 
 dev_dependencies:
   flutter_test:
