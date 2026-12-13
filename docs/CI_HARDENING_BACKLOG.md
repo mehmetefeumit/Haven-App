@@ -2678,7 +2678,7 @@ the commit subset while `isNotEmpty` stays satisfied by commits.
 | C5.6 | Publish-target containment, keyed on the UPSTREAM (`relay_url`). On the core lanes there are two upstreams, the plain store (7777) and the gated one (7778): the kind-445 pool names only 7777, so a 445 reaching the gated inbox relay fails C5.6 there; every other kind's pool names both, so for those kinds it cannot fail on these lanes. Containment per relay plane (which listen a frame reached) is C8's, which keys on `listen` and is where the core lanes prove it |
 | C6 | Canaries: circle display name (high value), petname, coordinates. **Drop locale and timezone** — no wire field can carry a timezone, and locale already has a stronger static gate |
 | C8 | **Relay-plane placement**, keyed on `listen`: every client→relay EVENT, REQ filter and NEG-OPEN lands only on a proxy listen whose declared role (inbox, key-package, discovery, profile, location) admits it, a circle's traffic only on its declared routing (`HAVEN_WIRE_ROUTING` declarations, `docs/WIRE_JOURNAL.md`), every role witnessed. Runs on the poll AND live-sync variants (outside C5's gate). Judges ROLE PLACEMENT with no sender (union rules); the per-identity bindings are the Rust layers' |
-| C7 | Egress guard. *As found*, it rejected only TCP 80/443 and recorded nothing. Plan: log first (`-j LOG`, publish observed destinations), assert once nightlies show it stable — the logging is done; the host-side assertion stays blocked on attribution, and the assertion is made in the guest on the app's own UID instead, on e2e-android only (see C7's status row below). **Skip the iOS half** — that lane is a macOS runner (`xcode-27`, no iptables), and the in-process hermeticity covers the relay and profile planes only (`setup-network-guard.sh`, "SCOPE") |
+| C7 | Egress guard. *As found*, it rejected only TCP 80/443 and recorded nothing (it drops them instead since 2026-12-12: "The Android guarded lanes cancelled mid-drive by the runner itself"). Plan: log first (`-j LOG`, publish observed destinations), assert once nightlies show it stable — the logging is done; the host-side assertion stays blocked on attribution, and the assertion is made in the guest on the app's own UID instead, on e2e-android only (see C7's status row below). **Skip the iOS half** — that lane is a macOS runner (`xcode-27`, no iptables), and the in-process hermeticity covers the relay and profile planes only (`setup-network-guard.sh`, "SCOPE") |
 
 **Scope honestly:** a wire transcript is a *send-side* instrument. It says
 nothing about a hostile relay withholding, reordering, or forging inbound events
@@ -2696,7 +2696,7 @@ allow-list, linted by both consumers.
 | C2–C4 | `tooling/e2e/ci/check-wire-journal.sh` | **156 fixtures** (152 before the pager's `until` and the slot retraction's `k` were admitted; 128 before the MDK v0.10.4 migration added C-NEG's NIP-77 cases and others), `MIN_CASES` pinned exactly |
 | C5.1–C5.11 | `tooling/e2e/ci/check-wire-correlation.sh`; on all four core-flow lanes since 2026-11-28 — the poll variants pass `--c51-precondition-not-asserted` (the app holds one circle at a time on that path — each INV scenario starts from a wiped store — and the two-circles-at-once M11 group is live-sync only; a sequential pair on one surviving socket could meet the floor on some runs, so asserting it would be intermittent), which waives only C5.1's two-circle floor, prints the waiver and drops C5.1 from the banner, while C5.1's collision check and C5.2–C5.11 run in full. C6 runs on Android and iOS, both variants, from the proxy's canary sidecar | **224 fixtures**, `MIN_CASES=224` (pinned exactly; 157 before the MDK v0.10.4 migration) |
 | C6 | `haven/integration_test/e2e/_lib/wire_canaries.dart`, CLI `tooling/e2e/ci/check-wire-canaries.dart` | 85 Dart tests (`haven/test/e2e/wire_canaries_test.dart`, counted 2026-09-09); the live-term total is a PER-RUN property printed in that run's own canary manifest, so no fixed figure for it belongs here |
-| C7 | `tooling/e2e/ci/setup-network-guard.sh` + `egress-allowlist.txt`. **Observe only**, on every lane that installs it (e2e-android both variants, e2e-profile, e2e-location-provider-toggle, the Android launch gate): TCP 80/443 REJECTed for every UID as before C7, everything else LOGged and permitted, each external flow labelled by class and socket UID, and the report ends with every runner-UID class on no line of the list ("observed, not failing: …"), so the nightlies keep building the evidence base; it fails only when it cannot see (rc 3). **In-guest gate on e2e-android (2026-12), not yet run in CI:** `tooling/e2e/ci/app-egress-gate.sh` arms inside the drive step after the host guard — `adb root`, then guest `iptables`/`ip6tables` counting rules keyed on `--uid-owner` over every app UID (10000–19999) that no package held at arm time, so the app's own UID across flutter drive's reinstalls; a chain of its own jumped to from OUTPUT's head, netd's chains untouched — allowing only `-o lo` and TCP to 10.0.2.2 on the ports of the lane's own `HAVEN_E2E_*` endpoints (no second list). `collect` reads both families' counters once after the drive and removes the rules (ten guest iptables processes at arm, ten at collect); the step "App egress verdict", placed after the wire oracles so a red one skips no later proof (its self-test pins the order), is 0 clean, 1 the app sent packets elsewhere (counts by family and port class, never a destination: Rule 15), 3 the gate could not install, read, balance or attribute its counters (adb root refused, no owner match, a moved jump, a package other than the app on a judged UID, no allowed packet seen at all). Count-only, never REJECT: a refusal changes the product's timing and retries; the host guard keeps its TCP 80/443 REJECT. Not seen: lookups netd makes for the app (the connection that follows a successful one is), UIDs the app delegates to, and a send with no route. Self-test in repo-guards' `harness` job (stubbed adb, every verdict and breakage, the lane's wiring); its first CI run tests the platform assumptions listed in the script's header. **Every other lane is still observe-only.** An enforce mode for e2e-android's poll variant was built and dropped before merging (2026-12): FRAGILE, because the list from ten nightlies (runs 165-174) lacked a class seen in 4 of 17 later runs — the guest's NTP to time.google.com, UDP 123 to 216.239.35.0/28 (runs 46201065355, 46801079459, 46201288814, 46152882063; now a recorded class) — and any image update can add another; and BLIND, because TCP 80/443 and UDP 443 to any address had to be background classes, so the app dialling a production relay over wss/443 was refused at the host and stayed green. From the host the app's sockets are the emulator's (one UID), which is why the in-guest gate above exists (the E2E build passes no Stadia key, so the app requests no map tile: `map_page.dart:767`, `tile_prefetch_service.dart:106`). `install` refuses `HAVEN_EGRESS_MODE` other than `observe`. iOS uninstrumented (no iptables; a `pf` + `pflog0` counterpart is possible but not small) | `--self-test` (repo-guards): the parser's refusals, UID attribution, the closing summary of unlisted classes, the refusal of `HAVEN_EGRESS_MODE=enforce`; `app-egress-gate.sh --self-test` (repo-guards `harness`): the verbatim rule set, a v4 and a v6 violation, every rc-3 breakage, a reinstall under a new UID, the endpoint refusals, the iptables process count, the lane's wiring and step order |
+| C7 | `tooling/e2e/ci/setup-network-guard.sh` + `egress-allowlist.txt`. **Observe only**, on every lane that installs it (e2e-android both variants, e2e-profile, e2e-location-provider-toggle, the Android launch gate): TCP 80/443 blocked for every UID as before C7 (dropped, not refused, since 2026-12-12, so the runner's own lease renewal is not cancelled by a refusal), everything else LOGged and permitted, each external flow labelled by class and socket UID, and the report ends with every runner-UID class on no line of the list ("observed, not failing: …"), so the nightlies keep building the evidence base; it fails only when it cannot see (rc 3). **In-guest gate on e2e-android (2026-12), not yet run in CI:** `tooling/e2e/ci/app-egress-gate.sh` arms inside the drive step after the host guard — `adb root`, then guest `iptables`/`ip6tables` counting rules keyed on `--uid-owner` over every app UID (10000–19999) that no package held at arm time, so the app's own UID across flutter drive's reinstalls; a chain of its own jumped to from OUTPUT's head, netd's chains untouched — allowing only `-o lo` and TCP to 10.0.2.2 on the ports of the lane's own `HAVEN_E2E_*` endpoints (no second list). `collect` reads both families' counters once after the drive and removes the rules (ten guest iptables processes at arm, ten at collect); the step "App egress verdict", placed after the wire oracles so a red one skips no later proof (its self-test pins the order), is 0 clean, 1 the app sent packets elsewhere (counts by family and port class, never a destination: Rule 15), 3 the gate could not install, read, balance or attribute its counters (adb root refused, no owner match, a moved jump, a package other than the app on a judged UID, no allowed packet seen at all). Count-only, never REJECT: a refusal changes the product's timing and retries; the host guard keeps its TCP 80/443 block. Not seen: lookups netd makes for the app (the connection that follows a successful one is), UIDs the app delegates to, and a send with no route. Self-test in repo-guards' `harness` job (stubbed adb, every verdict and breakage, the lane's wiring); its first CI run tests the platform assumptions listed in the script's header. **Every other lane is still observe-only.** An enforce mode for e2e-android's poll variant was built and dropped before merging (2026-12): FRAGILE, because the list from ten nightlies (runs 165-174) lacked a class seen in 4 of 17 later runs — the guest's NTP to time.google.com, UDP 123 to 216.239.35.0/28 (runs 46201065355, 46801079459, 46201288814, 46152882063; now a recorded class) — and any image update can add another; and BLIND, because TCP 80/443 and UDP 443 to any address had to be background classes, so the app dialling a production relay over wss/443 was refused at the host and stayed green. From the host the app's sockets are the emulator's (one UID), which is why the in-guest gate above exists (the E2E build passes no Stadia key, so the app requests no map tile: `map_page.dart:767`, `tile_prefetch_service.dart:106`). `install` refuses `HAVEN_EGRESS_MODE` other than `observe`. iOS uninstrumented (no iptables; a `pf` + `pflog0` counterpart is possible but not small) | `--self-test` (repo-guards): the parser's refusals, UID attribution, the closing summary of unlisted classes, the refusal of `HAVEN_EGRESS_MODE=enforce`, the rule set with TCP 80/443 dropped below both LOG rules, the verdict read-back alone and in `install` for each installed family, and a teardown that removes the guard before `runner-cancel-cause.sh` runs, whatever that reader does; `app-egress-gate.sh --self-test` (repo-guards `harness`): the verbatim rule set, a v4 and a v6 violation, every rc-3 breakage, a reinstall under a new UID, the endpoint refusals, the iptables process count, the lane's wiring and step order |
 | C8 | judge `tooling/e2e/local-relay/src/planes/` (binary `haven-wire-planes`, built by `start-wire-proxy.sh`), lane wrapper `tooling/e2e/ci/check-wire-planes.sh`; inside the oracle step of e2e-android and e2e-ios, before the `live_sync` gate. Discovery has its own listen there (7792, the `HAVEN_E2E_DISCOVERY_RELAY` override) since 2026-11-28; inbox and key-package still share 7788 (one debug override, `set_default_relays_for_test`, seeds both lists — splitting them needs a separate inbox-seed override in haven-core) and every circle shares 7789 (a one-relay location pool; separating circles needs the scenario to create them on named, different relays) | judge: `cargo test` in that crate (`tests/wire_planes.rs`, `CLI_CASES` pinned); wrapper: `--self-test`, `SELF_TEST_CASES` pinned exactly. The unproxied multi-relay lanes read the same matrix from relay STORES (`integration_test/e2e/_lib/plane_store_check.dart`) |
 | — | `scripts/ci/check_wire_proxy_test_only.sh` — the proxy may never be reachable from app code (NEGATIVE half) | green |
 | — | `scripts/ci/check_wire_oracle_lane_reachable.sh` — the oracles must be REACHED by a lane (POSITIVE half); link 6 holds C8's `--plane` table to the proxy's routing table and above the `live_sync` gate | **53 fixtures**, `SELF_TEST_CASES=53` pinned by equality (52 before the oversized-harness fixture; 45 before C8; 39 when added 2026-09-09; until then this figure lived only in this cell, so a deleted fixture would still have printed `self-test: OK`) |
@@ -3966,7 +3966,9 @@ naive "is there a 00000000 line" check.
 
 *The host iptables egress guard was ruled out*: it REJECTs tcp/80 and tcp/443
 with `tcp-reset` (which is ECONNREFUSED, not ENETUNREACH), never port 7777, and
-ACCEPTs `-o lo` first.
+ACCEPTs `-o lo` first. (2026-12-12: it now DROPs those two ports, so a connect
+there waits for the caller's own timeout instead; the analysis above is of the
+REJECT it had then, and the conclusion stands: it never touches 7777 or `lo`.)
 
 *Also confirmed, and deliberately NOT changed*: the drive exited **0** while the
 on-device suite failed, so the retry loop broke on `drive_rc == 0` and the
@@ -4131,15 +4133,47 @@ This is deliberately not a retry, and the distinction is the whole safety
 argument — see the same rule stated for the iOS lane in
 `tooling/e2e/ci/ios-flake-lib.sh`. The admitted literal is defined in exactly
 one file (a fixture re-derives that by scanning the tree, which is why this
-entry does not quote it), and the 23 hermetic fixtures include the six
+entry does not quote it), and the hermetic fixtures include the six
 adversarial negatives above plus an end-to-end drive of the orchestrator with
-`gh` and `curl` stubbed. They run in `repo-guards.yml`.
+`gh` and `curl` stubbed. They run in `repo-guards.yml`, and their count is
+pinned by equality in the script.
 
 *Unproven until it fires.* A `workflow_run` event cannot be raised locally, so
 the trigger wiring, the `actions: write` token and the re-run POST itself are
 verified only by a dry run against this incident's real run with the mutating
 call intercepted — the listing, the log fetch and the classification are proven
 against live data; the POST is not.
+
+*Widened 2026-12-12, owner decision: a second admitted class.* A host-wide
+egress block (the iOS launch gate's pf block, `setup-network-guard.sh
+install`) starves the runner's own job-lock renewal, and the job ends
+`cancelled` in the blocked step with no verdict. This happened to 19 jobs in
+the 282 CI runs created 2026-11-14 to 2026-12-09: 16 iOS launch gates, 2
+Android launch gates and one E2E Core Flow (Android). The first was on
+2026-11-16. Such a job is now re-run once, on structural evidence from the
+attempt's job list:
+
+* it is the attempt's only cancelled job;
+* a job created before it ended finished with a result after it;
+* its first cancelled step is a declared egress-blocked step;
+* it ran less than its job cap minus one minute, because a job timeout also
+  ends `cancelled` and its wording is not observed here;
+* its annotations must be readable and carry no concurrency cancel, user
+  cancel or timeout;
+* its log carries no timeout line.
+
+The trigger now also fires for runs that concluded `cancelled`, because 11 of
+the 18 launch-gate cases did. No run is re-run while a newer run of the same
+workflow, event and branch exists, in either class. That guard comes from
+GitHub's documented re-run and concurrency semantics, not from an
+observation. docs/LAUNCH_GATE.md, "When the runner loses the job inside the
+egress block", holds the evidence, the scope, the residuals and what is
+unproven.
+
+As before, a `workflow_run` cannot be raised locally. The new path's
+listing, annotation and log reads and its classification were run against
+the real runs with every write intercepted. The POST and the `checks: read`
+grant are proven only when the trigger first fires.
 
 ## CI run 34511084722 — the fresh-install relaunch race, one barrier for every Android lane — 2026-09-10
 
@@ -5012,3 +5046,132 @@ before touching anything; and `Swatinem/rust-cache` covers `haven-core` and
 `tooling/logscan` workspaces only, not the directory cargokit builds into, so
 the Rust cross-compile is repeated on every runner. Either could take several
 minutes off every Android lane. Neither is a correctness issue.
+
+## The iOS launch gate cancelled mid-drive by the runner itself — MITIGATED 2026-12-12
+
+7 of about 55 iOS launch-gate runs ended in the drive step with "The operation
+was canceled." alone: no shutdown line, no annotation, no workflow cancel, and
+the Verdict step's "the runner recorded no verdict". All seven ran runner
+2.338.2. The cause, read from the actions/runner source and an upstream
+reproduction, is the runner's own: its Listener cancels the job when a
+run-service lease renewal fails after a good one (a null dereference in the
+retry, actions/runner#4635, fixes #4671 and #4806 unmerged) or when its broker
+poll fails ten times running. The gate's host-wide pf block refused the
+Listener's new TCP 443 connections, so a renewal that needed one gave up 20–60
+s later. That chain is inferred for these seven runs, not observed in them.
+
+What landed: the three rules drop instead of refusing, which costs the renewal
+about 320 s of unbroken block and the broker path close to an hour (each of
+its ten errors is a five-attempt retry), against a 4–8 min passing drive, and exempts nothing (`docs/LAUNCH_GATE.md` "Offline"); and
+the step "Read the runner's cancel cause", which runs
+`tooling/e2e/ci/runner-cancel-cause.sh` over the Listener's own diagnostic log
+and prints one fixed line: whether it holds a lease renewal failure, a message
+loop shutdown, and a retried run-service request (a near-miss witness: a
+renewal that met the block and outlasted it leaves one, though so does a
+job-message fetch retried at the start). A residual cancel is no longer
+anonymous. The rules are pinned by `run-launch-gate-ios.sh --self-test`, the
+reader by `runner-cancel-cause.sh --self-test` (both in repo-guards).
+
+Open:
+
+- **Accept on CI.** One gate run must show every leg reaching its usual
+  terminal screen in its usual time with the probe failing at both ends, and
+  the cause step finding the Listener's log (any reading but `not found`).
+  After that, 23 runs in a row with no isolated cancel would be under 5% likely
+  at the old 13% rate; a cancel for which the cause step reads `not seen` on
+  both paths points to another cause.
+- **Sunset.** Revert to `block return` once hosted runners ship a release with
+  the #4635 fix.
+- **Android.** Landed on top of this change: the next entry.
+
+## The Android guarded lanes cancelled mid-drive by the runner itself — MITIGATED 2026-12-12
+
+4 of 485 jobs under `setup-network-guard.sh` (e2e-android poll and live-sync,
+e2e-profile, its photo UI job, e2e-location-provider-toggle, the Android launch
+gate's api-34 and api-35 jobs) were cancelled in the guarded step with "The
+operation was canceled." alone: jobs 150796829068, 146339239054, 146290201975
+and 146192849652, all on runner 2.338.2, 65–101 s after the guard went live,
+with "Report egress observations" and "Remove network egress guard" succeeding
+afterwards. The launch gate's api-34 job had 3 of 68, api-35 none of 68. Per
+blocked minute that is about 0.23 %, ten times below iOS. The trigger is the
+iOS one: the guard REJECTed TCP 80/443 with a reset for every process on the
+host, the runner's Listener included. A renewal path cancel comes 20–60 s after
+the first refused renewal, itself 0–60 s after whatever made the renewal need a
+new connection, so under REJECT every block was exposed but its last 20–60 s.
+The broker path is excluded: each of its ten errors is a five-attempt retry of
+20–60 s under REJECT, plus at least 195 s of the loop's own back-off, so it
+needs 395 s or more. A REJECT also reset a live Listener connection on any
+INVALID-state packet, which falls past the ESTABLISHED accept to the 443 rule;
+a DROP lets TCP recover, so the fix does not depend on which trigger it was.
+The chain is inferred, not observed: no job log was read (Rule 15).
+
+What landed (owner decisions 2026-12-12):
+
+- TCP 80/443 are dropped, for v4 and v6, with nothing exempted. A dropped SYN
+  hangs each attempt 60 s or more (the upstream report's measurement; on Linux
+  the runner's source gives 100 s: its HttpClient `SendTimeout`, no retry
+  inside the handler, and the kernel gives a SYN up only at ~127 s). A renewal
+  then abandons the job only after about 320 s of unbroken block at that
+  floor, 483–523 s by the source; the broker path needs ten times that. The
+  longest green block measured is 437 s (api-35), so 4.1 % of blocked time is
+  exposed at the floor and none by the source. Renewals pause for the block
+  plus up to 60 s, at most about 550 s against a lease of about 10 min, a
+  margin of about 50 s; what the server does when a lease lapses is not in the
+  runner's source.
+- `install` reads the verdict back (`verify_verdict`): exactly one DROP of TCP
+  80 and one of 443, below both LOG rules, and no other DROP or any REJECT, in
+  every family it installed, or rc 3.
+- `teardown` runs `tooling/e2e/ci/runner-cancel-cause.sh` after removing both
+  chains, bounded at 10 s and its status ignored, so every guarded job's
+  existing `if: always()` teardown prints the reading. No workflow wiring or
+  cap changed.
+- Nothing on the lanes depends on a fast refusal: the app's relay connect is
+  bounded at 5 s and Blossom's by `BLOSSOM_TIMEOUT`, the launch-gate guest is
+  in airplane mode, the e2e guests are settled (`captive_portal_mode` 0), and
+  no budgeted wait is a TCP 80/443 connect. One failure only gets slower: a tag
+  in `vars.STRFRY_IMAGE` pulled inside the toggle lane's block hangs to
+  docker's own timeout instead of failing at once, still a recorded gap.
+- Each retransmitted SYN is a NEW flow again and logs its own EXT line, so a
+  TCP 80/443 row's count in the egress summary may grow; destinations and
+  marks do not change.
+
+Pinned by `setup-network-guard.sh --self-test` (repo-guards): the whole rule
+set in order through a recording `ipt_cmd`, the read-back on dumps as
+iptables prints them (with or without `-m tcp`; a REJECT, a missing port, a
+DROP above the LOG rules, an extra REJECT or DROP and a duplicate each
+refused), `install` against a stubbed iptables (a REJECT read back in either
+family is rc 3; an IPv6 chain that never installed is not read back), and the
+teardown: the guard gone before the reader runs, and the step still rc 0 with
+the guard removed when the reader fails, hangs past its bound or is missing.
+
+Open:
+
+- **Accept on CI, before merge.** One branch run of all seven jobs must show:
+  the install's `G1 ok` line, so v4 and every installed v6 chain read back as
+  DROP on the runner's iptables-nft; every lane at its main-branch verdict;
+  every guarded step inside its green range (e2e poll 4.3–5.5 min, live-sync
+  5.6–7.4, toggle 1.7–2.5, profile 2.5–3.5, profile UI 2.1–3.5, launch gate
+  api-34 5.3–6.7, api-35 5.9–8.0), which is what would show `flutter drive`,
+  the emulator's own threads or a root daemon waiting on a dropped connect
+  where it used to fail fast; no new lost-communication or shutdown
+  annotation; the egress summaries' marks unchanged (counts may grow); and on
+  every job the teardown's `runner diag:` line reading anything but `not
+  found`, which is also the first proof that the reader finds the Listener on
+  a hosted Linux runner.
+- **After merge, a sanity check, not the proof.** Zero cancels classified as
+  a lease renewal failure or a message loop shutdown in a guarded step over
+  541 guarded jobs (about 7 days at about 77 a day): against 4 in 485, zero
+  in N has a two-sample p of (485 / (485 + N))^4, at most 0.05 from 541 on
+  (832 if the two cancels at 02:32Z were one trigger; for api-34 alone, 3 in
+  68, from 117). The proof is the source bound, the branch run and the reader
+  classifying any residual. A cancel whose line says `seen` re-opens this
+  (the fallback, exempting the runner's own cgroup with `-m cgroup --path`,
+  is not proposed now); `not found` counts against the fix until explained;
+  `not seen` on both cancel paths points to another cause. `run-service
+  request retry seen` on green jobs with no cancel is DROP absorbing the
+  trigger (a job-message fetch retried at the job's start leaves the same
+  line).
+- **Sunset.** Revert to `REJECT --reject-with tcp-reset` once hosted runners
+  ship a release with the #4635 fix (watch #4671 and #4806). Re-measure if any
+  lane's green block passes about 5 min: the floor bound starts to bite at
+  320 s, and the lease margin is about 50 s at today's longest block.

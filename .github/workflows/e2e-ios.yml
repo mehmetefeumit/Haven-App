@@ -420,7 +420,7 @@ jobs:
           # The discovery override's one entry (7792, the same store as 7788),
           # so C8 judges discovery on a listen of its own.
           HAVEN_E2E_DISCOVERY_RELAY: ws://localhost:7792
-        uses: nick-fields/retry@v3
+        uses: nick-fields/retry@v4
         with:
           timeout_minutes: ${{ inputs.live_sync && 45 || 30 }}
           max_attempts: 2
@@ -522,7 +522,7 @@ jobs:
           # scenario whose compiled defines every other iOS lane relies on
           # staying byte-identical. Empty means "not instrumented".
           HAVEN_WIRE_SENTINEL: ""
-        uses: nick-fields/retry@v3
+        uses: nick-fields/retry@v4
         with:
           timeout_minutes: 20
           max_attempts: 2

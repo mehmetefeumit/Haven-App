@@ -59,9 +59,10 @@ jobs:
     # The job cap clears every step cap it can run plus the uncapped work:
     #   scanner 10 + app 45 + UI tests 15 + load check 5 + SDK check 5
     #   + SQLCipher probe 5 + package 5 + boot 15 + drive 183 + egress release 5
-    #   + verdict 5 + XCTest build 35 + XCTest run 10 + XCTest report 5
-    #   + scan 5 = 353 + uncapped 4.6 = 357.6 -> 360, GitHub's limit for a job
-    #   on a hosted runner, so a further leg needs a job of its own.
+    #   + cancel cause 1 + verdict 5 + XCTest build 35 + XCTest run 10
+    #   + XCTest report 5 + scan 5 = 354 + uncapped 4.6 = 358.6 -> 360,
+    #   GitHub's limit for a job on a hosted runner, so a further leg needs a
+    #   job of its own.
     # The uncapped work (job wall time less its capped steps) took 140-271 s
     # on this job's four pull-request runs, the worst one saving the Flutter
     # cache; none was a tag's, so the rounding leaves room for the simulator
@@ -202,7 +203,7 @@ jobs:
         env:
           HAVEN_LAUNCH_GATE_CANDIDATE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
           GH_TOKEN: ${{ github.token }}
-        uses: nick-fields/retry@v3
+        uses: nick-fields/retry@v4
         with:
           timeout_minutes: 89
           max_attempts: 2
@@ -215,6 +216,16 @@ jobs:
         if: always()
         timeout-minutes: 5
         run: bash tooling/e2e/ci/run-launch-gate-ios.sh --release-egress
+
+      # A drive the runner cancelled under the block ends "The operation was
+      # canceled." and nothing else. This reports, in one fixed line, which of
+      # the lines the runner's Listener writes on its cancel paths, and on a
+      # retried run-service request, its own log holds (docs/LAUNCH_GATE.md
+      # "Offline"). It only reads, so it never fails the job.
+      - name: Read the runner's cancel cause
+        if: always()
+        timeout-minutes: 1
+        run: bash tooling/e2e/ci/runner-cancel-cause.sh
 
       - name: Verdict
         if: always()

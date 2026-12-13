@@ -53,8 +53,25 @@
 # 10 MB download is one line, not seven thousand. `--log-uid` records the
 # UID/GID of the originating socket.
 #
-# Verdict rules: the pre-C7 REJECT of TCP 80/443, kept EXACTLY as it was.
-# Nothing else is blocked. `report` classifies each external flow against
+# Verdict rules: TCP 80/443 blocked for every UID, as before C7, and nothing
+# else; DROPped since 2026-12-12, no longer refused with a reset. The Actions
+# runner's Listener shares this host; a refused connect failed its lease
+# renewal at once, and a renewal that fails after a good one abandons the job
+# (actions/runner#4635). That fits, but no log confirms, the 4 of 485 guarded
+# jobs that ended in "The operation was canceled." 65-101 s into the block. A
+# REJECT also reset a live connection on an INVALID-state packet,
+# which falls past the ESTABLISHED accept; a DROP lets TCP recover. A dropped
+# SYN hangs each attempt 60 s or more (100 s on Linux by the runner's source),
+# so a renewal gives up only after about 320 s of unbroken block (483 s by the
+# source), against a longest green block of 437 s; the bounds and the
+# acceptance are in docs/CI_HARDENING_BACKLOG.md, "The Android guarded lanes
+# cancelled mid-drive by the runner itself". Revert to `REJECT --reject-with
+# tcp-reset` once hosted runners ship the #4635 fix. Each retransmitted SYN is
+# a NEW flow again with its own EXT line, so a TCP 80/443 row's count may grow;
+# its destination and mark do not. `teardown` then prints
+# runner-cancel-cause.sh's one-line reading.
+#
+# `report` classifies each external flow against
 # `egress-allowlist.txt` by class and socket UID, and ends with every class
 # on no line of it — printed, never failed on.
 #
@@ -100,11 +117,12 @@
 # ## NOT a "move to logging-only": the existing enforcement is KEPT
 #
 # The backlog item says "move to logging-only first". Taken literally that
-# means dropping today's REJECT of TCP 80/443, which would let an accidental
-# CDN / Blossom / public-relay call actually SUCCEED where today it gets an
-# RST — a privacy REGRESSION shipped in the name of a privacy improvement,
-# and a direct hit on CLAUDE.md Security Rule 10. So observe mode is
-# strictly additive: the pre-C7 rejects survive byte-for-byte, and the
+# means removing today's block of TCP 80/443, which would let an accidental
+# CDN / Blossom / public-relay call actually SUCCEED where today it never
+# connects — a privacy REGRESSION shipped in the name of a privacy
+# improvement, and a direct hit on CLAUDE.md Security Rule 10. So observe mode
+# is strictly additive: the pre-C7 block survives (a DROP since 2026-12-12,
+# see "Verdict rules" above), and the
 # logging-only posture applies to the NEWLY OBSERVED surface (every port and
 # protocol other than TCP 80/443), which was previously unguarded AND
 # unrecorded. Nothing that was blocked yesterday is permitted today.
@@ -256,7 +274,7 @@
 #
 # What it does NOT cover, on iOS or anywhere: anything that reaches the
 # network WITHOUT going through the relay/Blossom URL resolvers — map tiles,
-# platform telemetry, a future SDK. On Android those are refused (TCP
+# platform telemetry, a future SDK. On Android those are blocked (TCP
 # 80/443) or at least SEEN (everything else) by this script, never
 # attributed to the app.
 # On iOS they are neither blocked nor recorded. So "hermeticity is already
@@ -336,6 +354,9 @@ readonly PROBE_LO_ADDR='127.0.0.1'
 # no handshake, no timeout.
 readonly PROBE_PORT='9'
 readonly PROBE_TIMEOUT="${HAVEN_EGRESS_PROBE_TIMEOUT:-15}"
+# The teardown's bound on runner-cancel-cause.sh, which reads a few log pages in
+# well under a second.
+readonly RUNNER_DIAG_SECS=10
 
 readonly RAW_LOG="${EGRESS_DIR}/egress-raw.log"
 readonly SUMMARY="${EGRESS_DIR}/egress-summary.txt"
@@ -543,7 +564,7 @@ install_chain() {
   fi
 
   # --- OBSERVATION (rules 1-2). Non-terminating; they change no verdict, and
-  # they come FIRST so they see traffic that a later rule rejects. ---
+  # they come FIRST so they see traffic that a later rule drops. ---
   #
   # LO is rate-limited: it is the liveness proof, not the finding, and a
   # hermetic lane's loopback volume would otherwise wrap the ring buffer and
@@ -559,15 +580,20 @@ install_chain() {
   "${ipt_cmd}" -A "${CHAIN}" -o lo -j ACCEPT
   "${ipt_cmd}" -A "${CHAIN}" "${ct[@]}" ESTABLISHED,RELATED -j ACCEPT
 
-  # The pre-C7 verdict rules, unchanged: Docker bridge ACCEPT, then REJECT TCP
-  # 80 and 443. Everything else falls off the end of the chain and returns to
+  # The pre-C7 verdict rules: Docker bridge ACCEPT, then TCP 80 and 443
+  # blocked. Everything else falls off the end of the chain and returns to
   # OUTPUT's policy (ACCEPT) — observed, not blocked.
   if [[ "${family}" == "v4" ]]; then
     lo_net_v4=(-d 172.16.0.0/12)
     "${ipt_cmd}" -A "${CHAIN}" "${lo_net_v4[@]}" -j ACCEPT
   fi
-  "${ipt_cmd}" -A "${CHAIN}" -p tcp --dport 80 -j REJECT --reject-with tcp-reset
-  "${ipt_cmd}" -A "${CHAIN}" -p tcp --dport 443 -j REJECT --reject-with tcp-reset
+  # DROP, never REJECT: the runner's Listener shares this host, and a refused
+  # connect fails its lease renewal at once, which cancels the job
+  # (actions/runner#4635; "Verdict rules" in the header). Back to `REJECT
+  # --reject-with tcp-reset` once hosted runners ship the fix. verify_verdict
+  # reads it back.
+  "${ipt_cmd}" -A "${CHAIN}" -p tcp --dport 80 -j DROP
+  "${ipt_cmd}" -A "${CHAIN}" -p tcp --dport 443 -j DROP
 
   # Jump from OUTPUT. Delete any stale jump first so a reused runner is
   # idempotent.
@@ -595,6 +621,29 @@ verify_installed() {
   "${ipt_cmd}" -C OUTPUT -j "${CHAIN}" >/dev/null 2>&1 \
     || { err "G1 FAIL (${label}): OUTPUT does not jump to ${CHAIN}."; fail=1; }
   return "${fail}"
+}
+
+# G1, the verdict: exactly one DROP of TCP 80 and one of 443, both below both
+# LOG rules, and no other DROP or any REJECT in the chain. A REJECT back in it
+# would refuse the runner's own connections again; a verdict above a LOG rule
+# would hide what it blocks. `-m tcp` is how iptables prints `--dport`.
+verify_verdict() {
+  local ipt_cmd="$1" label="$2" line n=0 logs=0 d80=0 d443=0 bad=0
+  while IFS= read -r line; do
+    n=$(( n + 1 ))
+    if [[ "${line}" == *" -j LOG "* ]]; then
+      logs=$(( logs + 1 ))
+    elif [[ "${line}" =~ ^-A\ ${CHAIN}\ -p\ tcp\ (-m\ tcp\ )?--dport\ (80|443)\ -j\ DROP$ ]]; then
+      (( logs >= 2 )) || bad=1
+      if [[ "${BASH_REMATCH[2]}" == 80 ]]; then d80=$(( d80 + 1 )); else d443=$(( d443 + 1 )); fi
+    elif [[ "${line}" == *" -j DROP"* || "${line}" == *" -j REJECT"* ]]; then
+      bad=1
+    fi
+  done < <("${ipt_cmd}" -S "${CHAIN}" 2>/dev/null || true)
+  if (( n == 0 || bad || d80 != 1 || d443 != 1 )); then
+    err "G1 FAIL (${label}): TCP 80/443 did not read back as dropped, once each, below both LOG rules."
+    return 1
+  fi
 }
 
 # ---------------------------------------------------------------------------
@@ -741,8 +790,8 @@ do_install() {
   : > "${FOLLOWER_LOG}"
 
   log "Installing egress guard: observe, strfry port=${STRFRY_PORT}."
-  log "  TCP 80/443 REJECTed exactly as before; everything else is RECORDED but" \
-      "permitted."
+  log "  TCP 80/443 dropped (blocked as before, never refused); everything else" \
+      "is RECORDED but permitted."
 
   detect_ct_match
   log "  conntrack match: ${CT_MATCH[*]}"
@@ -766,15 +815,17 @@ do_install() {
   fi
 
   # --- G1: read-back. ---
-  if ! verify_installed ipt "IPv4"; then
+  if ! verify_installed ipt "IPv4" || ! verify_verdict ipt "IPv4"; then
     err "UNOBSERVABLE: the IPv4 chain did not read back as installed."
     return "${RC_UNOBSERVABLE}"
   fi
-  if [[ "${v6_state}" == "installed" ]] && ! verify_installed ipt6 "IPv6"; then
+  if [[ "${v6_state}" == "installed" ]] \
+     && ! { verify_installed ipt6 "IPv6" && verify_verdict ipt6 "IPv6"; }; then
     err "UNOBSERVABLE: the IPv6 chain did not read back as installed."
     return "${RC_UNOBSERVABLE}"
   fi
-  log "G1 ok: both LOG rules present and OUTPUT jumps to ${CHAIN}."
+  log "G1 ok: both LOG rules present, TCP 80/443 dropped below them, and OUTPUT" \
+      "jumps to ${CHAIN}."
 
   start_follower
 
@@ -1091,6 +1142,10 @@ do_teardown() {
     ipt6 -X "${CHAIN}" 2>/dev/null || true
   fi
   log "Egress guard removed (if it was present)."
+  # Which of the runner's cancel lines its Listener logged while the guard was
+  # up (docs/LAUNCH_GATE.md "Offline"). After the removal, bounded, and its
+  # status ignored: nothing it does can keep the guard up or fail the step.
+  timeout -k 2 "${RUNNER_DIAG_SECS}" bash "${SCRIPT_DIR}/runner-cancel-cause.sh" </dev/null || true
   return "${RC_OK}"
 }
 
@@ -1100,9 +1155,12 @@ do_teardown() {
 # self-test.
 #
 # It exercises the parts that decide a VERDICT: the allow-list parser, the CIDR
-# matcher, the kernel-line parser, the probe wait's match, and the report's exit
-# codes. The kernel-side machinery (rules, probes) is proven at install time by
-# G1-G3 on the real runner, which is the only place it can be proven.
+# matcher, the kernel-line parser, the probe wait's match, the report's exit
+# codes, the rule set install_chain writes, the verdict read-back (alone and in
+# `install`, against a stubbed iptables), and the teardown's removal and its
+# call to runner-cancel-cause.sh. That the kernel takes the rules and they
+# match traffic is proven at install time by G1-G3 on the real runner, which
+# is the only place it can be proven.
 # ---------------------------------------------------------------------------
 expect_rc() {
   local want="$1" desc="$2"
@@ -1339,6 +1397,180 @@ self_test() {
   grep -qE '^  UDP/123 uid - +1 destination\(s\), 1 flow\(s\)$' "${s_h}" \
     || { echo "SELF-TEST FAIL: a flow with no socket UID was left out of the closing summary" >&2; fail=1; }
 
+  # ---- the rules install_chain writes, through a recording ipt_cmd ----
+  # The whole set in order: both LOG rules first, then the accepts, then TCP 80
+  # and 443 DROPped, then the jump. A REJECT, a verdict above a LOG rule or a
+  # missing port is a different line or order.
+  local rec="${tmp}/rec.txt"
+  _rec() { printf '%q ' "$@" >> "${rec}"; echo >> "${rec}"; [[ "$1" != -L ]]; }
+  _want() { printf '%q ' "$@"; echo; }
+  local fam want
+  for fam in v4 v6; do
+    : > "${rec}"
+    ( CT_MATCH=(-m conntrack --ctstate); install_chain _rec "${fam}" ) >/dev/null 2>&1
+    want="$(
+      _want -L "${CHAIN}" -n
+      _want -N "${CHAIN}"
+      _want -A "${CHAIN}" -o lo -m conntrack --ctstate NEW -m limit --limit 20/min --limit-burst 40 \
+        -j LOG --log-prefix "${LOG_PREFIX_LO}" --log-uid --log-level 4
+      _want -A "${CHAIN}" ! -o lo -m conntrack --ctstate NEW \
+        -j LOG --log-prefix "${LOG_PREFIX_EXT}" --log-uid --log-level 4
+      _want -A "${CHAIN}" -o lo -j ACCEPT
+      _want -A "${CHAIN}" -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+      [[ "${fam}" == v6 ]] || _want -A "${CHAIN}" -d 172.16.0.0/12 -j ACCEPT
+      _want -A "${CHAIN}" -p tcp --dport 80 -j DROP
+      _want -A "${CHAIN}" -p tcp --dport 443 -j DROP
+      _want -D OUTPUT -j "${CHAIN}"
+      _want -I OUTPUT 1 -j "${CHAIN}")"
+    [[ "$(cat "${rec}")" == "${want}" ]] \
+      || { echo "SELF-TEST FAIL: install_chain ${fam} did not write the rule set, TCP 80/443 dropped below both LOG rules" >&2; fail=1; }
+  done
+
+  # ---- the verdict read-back, on `-S` dumps as iptables prints them ----
+  local dump_ok
+  dump_ok="$(printf '%s\n' "-N ${CHAIN}" \
+    "-A ${CHAIN} -o lo -m conntrack --ctstate NEW -m limit --limit 20/min --limit-burst 40 -j LOG --log-prefix \"${LOG_PREFIX_LO}\" --log-uid" \
+    "-A ${CHAIN} ! -o lo -m conntrack --ctstate NEW -j LOG --log-prefix \"${LOG_PREFIX_EXT}\" --log-uid" \
+    "-A ${CHAIN} -o lo -j ACCEPT" \
+    "-A ${CHAIN} -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT" \
+    "-A ${CHAIN} -d 172.16.0.0/12 -j ACCEPT" \
+    "-A ${CHAIN} -p tcp -m tcp --dport 80 -j DROP" \
+    "-A ${CHAIN} -p tcp -m tcp --dport 443 -j DROP")"
+  local dump_case=''
+  _dump() { [[ "$1 $2" == "-S ${CHAIN}" ]] && printf '%s\n' "${dump_case}"; }
+  _verdict_case() { # <want 0|1> <label> <dump>
+    local got=0
+    dump_case="$3"
+    verify_verdict _dump test >/dev/null 2>&1 || got=1
+    [[ "${got}" == "$1" ]] || { echo "SELF-TEST FAIL: verdict read-back: $2 (rc ${got})" >&2; fail=1; }
+  }
+  local d80="-A ${CHAIN} -p tcp -m tcp --dport 80 -j DROP" d443="-A ${CHAIN} -p tcp -m tcp --dport 443 -j DROP"
+  _verdict_case 0 "the installed set as iptables prints it was refused" "${dump_ok}"
+  _verdict_case 0 "the set without iptables' '-m tcp' was refused" "${dump_ok//-m tcp /}"
+  _verdict_case 1 "a REJECT of TCP 443 passed" \
+    "${dump_ok/"${d443}"/-A ${CHAIN} -p tcp -m tcp --dport 443 -j REJECT --reject-with tcp-reset}"
+  _verdict_case 1 "a missing TCP 443 rule passed" "$(grep -vF -- "${d443}" <<<"${dump_ok}")"
+  _verdict_case 1 "a DROP above the LOG rules passed" \
+    "$(printf '%s\n' "-N ${CHAIN}" "${d80}"; grep -vF -e "${d80}" -e "-N ${CHAIN}" <<<"${dump_ok}")"
+  _verdict_case 1 "an extra REJECT passed" "$(printf '%s\n' "${dump_ok}" "-A ${CHAIN} -p udp -m udp --dport 443 -j REJECT --reject-with icmp-port-unreachable")"
+  _verdict_case 1 "an extra DROP passed" "$(printf '%s\n' "${dump_ok}" "-A ${CHAIN} -p udp -m udp --dport 443 -j DROP")"
+  _verdict_case 1 "a TCP 443 DROP twice passed" "$(printf '%s\n' "${dump_ok}" "${d443}")"
+  _verdict_case 1 "an absent chain passed" ''
+
+  # ---- install's read-back, end to end, against a recording iptables ----
+  # A child runs the real `install` with sudo, iptables, ip6tables and dmesg
+  # stubbed: the stub keeps each chain's rules and prints them back for `-S`,
+  # FAKE_IPT_SED rewrites the dump of family FAKE_IPT_SED_FAM, and
+  # FAKE_IPT_REFUSE fails that family's `-N`. A run that passes G1 goes on to
+  # G2, which sends its one datagram to 127.0.0.1's discard port and, with no
+  # kernel log to read, ends rc 3: only the G1 line is judged there.
+  local stub="${tmp}/stub"
+  mkdir -p "${stub}"
+  cat > "${stub}/sudo" <<'STUB'
+#!/usr/bin/env bash
+[[ "$1" == -n ]] && shift
+exec "$@"
+STUB
+  printf '%s\n' '#!/usr/bin/env bash' 'exit 0' > "${stub}/dmesg"
+  printf '%s\n' '#!/usr/bin/env bash' 'exit 1' > "${stub}/pgrep"
+  cat > "${stub}/iptables" <<'STUB'
+#!/usr/bin/env bash
+fam=v4; [[ "${0##*/}" == ip6tables ]] && fam=v6
+d="${FAKE_IPT_DIR}/${fam}"; mkdir -p "${d}"
+[[ "$1" == -w ]] && shift 2
+op="$1" chain="$2"; shift 2
+if [[ "${chain}" == OUTPUT ]]; then
+  j="${d}/OUTPUT.jumps"; touch "${j}"
+  case "${op}" in
+    -I) shift; [[ -e "${d}/chain.${2:-}" ]] || exit 1; printf '%s\n' "$*" >> "${j}" ;;
+    -C) grep -qxF -- "$*" "${j}" ;;
+    -D) grep -qxF -- "$*" "${j}" || exit 1; grep -vxF -- "$*" "${j}" > "${j}.new"; mv "${j}.new" "${j}" ;;
+  esac
+  exit
+fi
+c="${d}/chain.${chain}"
+case "${op}" in
+  -N) [[ "${FAKE_IPT_REFUSE:-}" != "${fam}" && ! -e "${c}" ]] && : > "${c}" ;;
+  -F) [[ -e "${c}" ]] && : > "${c}" ;;
+  -X) [[ -e "${c}" ]] && rm -f "${c}" ;;
+  -L) [[ -e "${c}" ]] ;;
+  -A) [[ -e "${c}" ]] || exit 1
+      line="-A ${chain}"; for a in "$@"; do [[ "${a}" == *' '* ]] && a="\"${a}\""; line+=" ${a}"; done
+      printf '%s\n' "${line}" >> "${c}" ;;
+  -S) [[ -e "${c}" ]] || exit 1
+      echo "-N ${chain}"
+      if [[ "${FAKE_IPT_SED_FAM:-}" == "${fam}" ]]; then sed -E "${FAKE_IPT_SED}" "${c}"; else cat "${c}"; fi ;;
+  *) exit 1 ;;
+esac
+STUB
+  cp "${stub}/iptables" "${stub}/ip6tables"
+  chmod +x "${stub}"/*
+  local reject443='s/--dport 443 -j DROP$/--dport 443 -j REJECT --reject-with tcp-reset/'
+  _install_case() { # <label> <want G1 line 0|1> <want stderr fixed string or ''> [env...]
+    local label="$1" want_g1="$2" want_err="$3" out rc=0
+    shift 3
+    rm -rf "${tmp}/inst"; mkdir -p "${tmp}/inst/ipt"
+    out="$(env PATH="${stub}:${PATH}" EGRESS_DIR="${tmp}/inst/egress" FAKE_IPT_DIR="${tmp}/inst/ipt" \
+      HAVEN_EGRESS_NO_SNAPSHOT=1 HAVEN_EGRESS_PROBE_TIMEOUT=0 "$@" bash "${SELF_PATH}" install 2>&1)" || rc=$?
+    local g1=0
+    grep -q '^\[egress-guard\] G1 ok: ' <<<"${out}" && g1=1
+    if [[ "${rc}" != 3 || "${g1}" != "${want_g1}" ]] \
+       || { [[ -n "${want_err}" ]] && ! grep -qF -- "${want_err}" <<<"${out}"; }; then
+      echo "SELF-TEST FAIL: install read-back: ${label} (rc ${rc})" >&2; fail=1
+    fi
+  }
+  _install_case "an IPv4 TCP 443 that reads back as REJECT was installed" 0 \
+    'G1 FAIL (IPv4): TCP 80/443 did not read back' FAKE_IPT_SED_FAM=v4 FAKE_IPT_SED="${reject443}"
+  _install_case "an IPv6 TCP 443 that reads back as REJECT was installed" 0 \
+    'G1 FAIL (IPv6): TCP 80/443 did not read back' FAKE_IPT_SED_FAM=v6 FAKE_IPT_SED="${reject443}"
+  _install_case "an IPv6 chain that never installed was read back" 1 '' \
+    FAKE_IPT_REFUSE=v6 FAKE_IPT_SED_FAM=v6 FAKE_IPT_SED="${reject443}"
+  _install_case "a healthy install did not pass G1" 1 ''
+
+  # ---- teardown: the guard goes first, then the runner's cancel reading ----
+  # Each case runs a copy of this script beside its own runner-cancel-cause.sh
+  # with the iptables stub holding an installed guard in both families: the
+  # real reader (no Listener here, so "not found"), one that fails noisily, one
+  # that hangs (the copy's bound cut to 1 s; the case's own 60 s bound only
+  # catches a teardown that never returns), and none at all.
+  _teardown_case() { # <label> <reader: real|fail|hang|none> <want last line or ''>
+    local label="$1" kind="$2" want="$3" d="${tmp}/td" out rc=0 bad=0
+    rm -rf "${d}"; mkdir -p "${d}/ipt/v4" "${d}/ipt/v6" "${d}/egress"
+    sed 's/^readonly RUNNER_DIAG_SECS=10$/readonly RUNNER_DIAG_SECS=1/' "${SELF_PATH}" > "${d}/setup-network-guard.sh"
+    grep -q '^readonly RUNNER_DIAG_SECS=1$' "${d}/setup-network-guard.sh" || bad=1
+    for fam in v4 v6; do
+      printf '%s\n' "-A ${CHAIN} -p tcp --dport 443 -j DROP" > "${d}/ipt/${fam}/chain.${CHAIN}"
+      printf '%s\n' "-j ${CHAIN}" > "${d}/ipt/${fam}/OUTPUT.jumps"
+    done
+    case "${kind}" in
+      real) cp "${SCRIPT_DIR}/runner-cancel-cause.sh" "${d}/" ;;
+      none) ;;
+      *) cat > "${d}/runner-cancel-cause.sh" <<READER
+#!/usr/bin/env bash
+if [[ -e "${d}/ipt/v4/chain.${CHAIN}" || -e "${d}/ipt/v6/chain.${CHAIN}" || -s "${d}/ipt/v4/OUTPUT.jumps" || -s "${d}/ipt/v6/OUTPUT.jumps" ]]; then
+  echo up > "${d}/reader-saw"; else echo gone > "${d}/reader-saw"; fi
+echo "reader noise" >&2
+[[ "${kind}" == fail ]] && exit 7
+exec sleep 600
+READER
+    esac
+    out="$(env PATH="${stub}:${PATH}" EGRESS_DIR="${d}/egress" FAKE_IPT_DIR="${d}/ipt" \
+      timeout 60 bash "${d}/setup-network-guard.sh" teardown 2>/dev/null)" || rc=$?
+    [[ "${rc}" == 0 ]] || bad=1
+    for fam in v4 v6; do
+      [[ ! -e "${d}/ipt/${fam}/chain.${CHAIN}" && ! -s "${d}/ipt/${fam}/OUTPUT.jumps" ]] || bad=1
+    done
+    [[ -z "${want}" || "${out##*$'\n'}" == "${want}" ]] || bad=1
+    [[ "${kind}" == real || "${kind}" == none || "$(cat "${d}/reader-saw" 2>/dev/null)" == gone ]] || bad=1
+    (( bad == 0 )) || { echo "SELF-TEST FAIL: teardown: ${label} (rc ${rc})" >&2; fail=1; }
+  }
+  _teardown_case "the guard was not removed, or the reading not printed last" real 'runner diag: not found'
+  _teardown_case "a failing reader failed the teardown or ran before the removal" fail \
+    '[egress-guard] Egress guard removed (if it was present).'
+  _teardown_case "a hanging reader held the teardown or ran before the removal" hang \
+    '[egress-guard] Egress guard removed (if it was present).'
+  _teardown_case "a missing reader failed the teardown" none ''
+
   # (i) A lane that asks to enforce is refused before anything is touched.
   expect_rc 2 "HAVEN_EGRESS_MODE=enforce at install" \
     env HAVEN_EGRESS_MODE=enforce EGRESS_DIR="${tmp}/case-i" bash "${SELF_PATH}" install || fail=1
@@ -1355,7 +1587,10 @@ self_test() {
   echo "setup-network-guard: self-test passed (CIDR matcher, allow-list refusals," \
        "kernel-line parser, the probe wait over a ring larger than a pipe, and all" \
        "report verdicts: unobservable/observed, attribution by UID, the closing summary of" \
-       "unlisted classes, and the refusal of HAVEN_EGRESS_MODE=enforce)."
+       "unlisted classes, and the refusal of HAVEN_EGRESS_MODE=enforce; the rule set with" \
+       "TCP 80/443 dropped below both LOG rules, its read-back in install for each family" \
+       "installed, and a teardown that removes the guard before the runner's cancel reading," \
+       "whatever that reader does)."
   return 0
 }
 

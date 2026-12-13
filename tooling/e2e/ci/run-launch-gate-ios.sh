@@ -18,12 +18,25 @@
 # script installs, blocks egress, picks which test method each xcodebuild run
 # executes (-only-testing) and classifies what came back.
 #
-# Offline, because a release build knows only production relays: pf blocks new
+# Offline, because a release build knows only production relays: pf drops new
 # TCP 80/443 and UDP 443 from the host the simulator shares (an anchor under
 # com.apple, a pf enable token kept and released, the rules and the anchor's
-# reach asserted). A probe that should be refused must fail before the first
-# leg and after the last, and the block is released on every exit (and again by
-# the workflow's `if: always()` step through --release-egress).
+# reach asserted). A probe that must not connect must fail before the first leg
+# and after the last, and the block is released on every exit (and again by the
+# workflow's `if: always()` step through --release-egress).
+#
+# Dropped, not refused: the Actions runner shares this host, and its Listener
+# cancels the job when a run-service lease renewal fails after a good one
+# (actions/runner#4635: a null dereference in the retry path) or its broker
+# poll fails ten times running. A refused connect fails each attempt at once,
+# so the renewal gives up 20-60 s into a refusal. A dropped SYN hangs each
+# attempt for a minute or more, so the renewal needs about 320 s of unbroken
+# block and the broker close to an hour (each of its ten errors is five
+# attempts), where a passing run's whole drive takes 4-8 min: a slow run can
+# still be cancelled, far more rarely. The workflow then
+# reads the runner's own log with runner-cancel-cause.sh, which reports which of
+# the lines those paths write it holds. Revert to `block return` once hosted
+# runners ship the fix for #4635.
 #
 # The predecessor is the newest by version of the non-draft, non-prerelease
 # releases with a plain vMAJOR.MINOR.PATCH tag below the candidate's (a pull
@@ -176,8 +189,9 @@ sys.stdout.write("".join(v + "\0" for v in out))
 # Egress
 # ---------------------------------------------------------------------------
 
-# 0 when the probe was REFUSED, which is what a block must do.
-probe_refused() { # <url>
+# 0 when the probe did not connect, which is what a block must do. A dropped
+# SYN is never answered: curl gives up at PROBE_SECS.
+probe_blocked() { # <url>
   ! curl -sS --max-time "${PROBE_SECS}" -o /dev/null "$1" >/dev/null 2>&1
 }
 
@@ -188,16 +202,16 @@ block_egress_pf() {
   [[ -n "${token}" ]] || { GATE_REASON="pfctl -E returned no enable token"; return 3; }
   printf '%s\n' "${token}" >"${STATE_DIR}/pf.token"
   printf '%s\n' \
-    'block return out quick proto tcp from any to any port 443 flags S/SA' \
-    'block return out quick proto tcp from any to any port 80 flags S/SA' \
-    'block return out quick proto udp from any to any port 443' \
+    'block drop out quick proto tcp from any to any port 443 flags S/SA' \
+    'block drop out quick proto tcp from any to any port 80 flags S/SA' \
+    'block drop out quick proto udp from any to any port 443' \
     | sudo pfctl -a "${PF_ANCHOR}" -f - >/dev/null 2>&1 \
     || { GATE_REASON="pf refused the anchor's rules"; return 3; }
   rules="$(sudo pfctl -a "${PF_ANCHOR}" -sr 2>/dev/null)" || rules=""
-  grep -qE '^block return out quick proto tcp .*port = (443|https) flags S/SA' <<<"${rules}" \
-    && grep -qE '^block return out quick proto tcp .*port = (80|http|www) flags S/SA' <<<"${rules}" \
-    && grep -qE '^block return out quick proto udp .*port = (443|https)' <<<"${rules}" \
-    || { GATE_REASON="the pf anchor does not hold the three block rules"; return 3; }
+  grep -qE '^block drop out quick proto tcp .*port = (443|https) flags S/SA' <<<"${rules}" \
+    && grep -qE '^block drop out quick proto tcp .*port = (80|http|www) flags S/SA' <<<"${rules}" \
+    && grep -qE '^block drop out quick proto udp .*port = (443|https)' <<<"${rules}" \
+    || { GATE_REASON="the pf anchor does not hold the three drop rules"; return 3; }
   info="$(sudo pfctl -s info 2>/dev/null)" || info=""
   grep -q '^Status: Enabled' <<<"${info}" || { GATE_REASON="pf is not enabled"; return 3; }
   # Rules in an anchor the main ruleset never evaluates block nothing.
@@ -211,11 +225,11 @@ block_egress() {
   chmod 0700 "${STATE_DIR}"
   block_egress_pf || return $?
   egress_still_blocked || return $?
-  note "egress: blocked (pf); a probe that should be refused was refused"
+  note "egress: blocked (pf); a probe that must not connect did not"
 }
 
 egress_still_blocked() {
-  probe_refused https://github.com/ || { GATE_REASON="egress is not blocked: the probe connected"; return 3; }
+  probe_blocked https://github.com/ || { GATE_REASON="egress is not blocked: the probe connected"; return 3; }
 }
 
 release_egress() {
@@ -885,7 +899,7 @@ for devs in json.load(sys.stdin)["devices"].values():
 # ---------------------------------------------------------------------------
 run_self_test() {
   local tmp ran=0 fail=0
-  local -r SELF_TEST_FIXTURES=76
+  local -r SELF_TEST_FIXTURES=77
   tmp="$(mktemp -d)"
   # shellcheck disable=SC2064
   trap "rm -rf '${tmp}' '${OUT_DIR}'" RETURN
@@ -1004,7 +1018,9 @@ case "$*" in
   *) exit 9 ;;
 esac
 EOF
-  # FAKE_CURL_LEAK=always connects every probe; =late every probe after the first.
+  # FAKE_CURL_LEAK=always connects every probe; =late every probe after the
+  # first. A blocked probe times out (28), as at a dropped SYN; one without its
+  # own bound would wait on that SYN past the step, so it counts as connected.
   cat >"${tmp}/bin/curl" <<'EOF'
 #!/usr/bin/env bash
 echo probe >>"${FAKE_SIM}/probes"
@@ -1012,7 +1028,8 @@ case "${FAKE_CURL_LEAK:-}" in
   always) exit 0 ;;
   late) [[ "$(wc -l <"${FAKE_SIM}/probes")" -gt 1 ]] && exit 0 ;;
 esac
-[[ -e "${FAKE_SIM}/blocked" ]] && exit 7
+[[ " $* " == *" --max-time 10 "* ]] || exit 0
+[[ -e "${FAKE_SIM}/blocked" ]] && exit 28
 exit 0
 EOF
   cat >"${tmp}/bin/gh" <<'EOF'
@@ -1231,6 +1248,18 @@ EOF2
     printf '  PASS each build is driven in its own ARB labels, the digest carried across\n'
   else
     printf 'SELF-TEST FAIL: the upgrade legs were not handed the right labels\n' >&2; fail=1
+  fi
+
+  # (1a) The anchor holds the three drop rules and nothing else: a refused
+  #      connect is what lets the runner cancel its job (the header).
+  ran=$((ran + 1))
+  if [[ "$(cat "${tmp}/sim/pf.rules")" == "$(printf '%s\n' \
+       'block drop out quick proto tcp from any to any port = 443 flags S/SA' \
+       'block drop out quick proto tcp from any to any port = 80 flags S/SA' \
+       'block drop out quick proto udp from any to any port = 443')" ]]; then
+    printf '  PASS the anchor drops new TCP 443 and 80 and UDP 443, and does nothing else\n'
+  else
+    printf 'SELF-TEST FAIL: the anchor does not hold exactly the three drop rules\n' >&2; fail=1
   fi
 
   # (2) THE PIN (check_logscan_wired_everywhere.sh RUNNER_PINS).

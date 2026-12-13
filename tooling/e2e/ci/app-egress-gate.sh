@@ -55,7 +55,8 @@
 # Nothing is rejected. A refused dial changes the product under test — it fails
 # fast where a real one would time out, so it moves retries and timing and can
 # mask or cause other reds — while a counter changes nothing. The host guard
-# keeps its TCP 80/443 REJECT for containment. The gate is the final assertion:
+# keeps its TCP 80/443 block (a DROP, so the runner's own connections are not
+# refused) for containment. The gate is the final assertion:
 # the counters are read once, after the drive, and any judged packet outside
 # the allowed set is red. No timing is involved in the verdict.
 #
