@@ -2315,9 +2315,6 @@ docs/LAUNCH_GATE.md, "When the runner loses the job inside the egress block".
 
 * Read the `Re-run Runner Losses` run for that CI run. It re-runs such a job
   once, on attempt 1, and names every job it left red, with the reason.
-* A launch-gate job prints `runner _diag:` counts after its block is released.
-  `renewal threw with no retry logged: yes` is the predicted signature. `no`,
-  or no readable log, is evidence for the issue, never a reason to re-run.
 * If a newer run for the same ref exists, read that run instead. Re-running
   this one would join the newer run's concurrency group and cancel it.
 * If the job was left red because another job of the same attempt was also

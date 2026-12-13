@@ -63,9 +63,8 @@
 # v2.338.2, its run-service overload) reads `request.LockedUntil` from a
 # `request` it never assigns, the renewal task faults, the listener abandons
 # the job, and the job ends `cancelled` in the blocked step with no verdict.
-# That chain is read from the runner's source and from correlation, not from a
-# runner's own log (the launch gates print `_diag` counts to close that gap,
-# tooling/e2e/ci/runner-diag-counts.sh; nothing here reads them). Measured over
+# That chain is read from the runner's source and from correlation; no
+# runner's own log has shown it. Measured over
 # the 282 CI runs created 2026-11-14 to 2026-12-09: 19 jobs, every one in a
 # step that installs such a block — 16 iOS launch gates, 2 Android launch
 # gates, one E2E Core Flow (Android) — the first on 2026-11-16
@@ -326,7 +325,7 @@ rerun_attempt_allowed() { [[ "${1:-}" == "1" ]]; }
 # job's budget, or of the smaller cap where two jobs share a step, stays red.
 readonly -a HOST_BLOCKED_STEPS=(
   'rerun|360|Launch the candidate offline'                   # launch-gate-ios.yml
-  'rerun|164|Run the launch gate on the emulator'            # launch-gate-android.yml, API 34 179, API 35 164
+  'rerun|163|Run the launch gate on the emulator'            # launch-gate-android.yml, API 34 178, API 35 163
   'rerun|136|Run e2e_combined on the emulator'               # e2e-android.yml, poll 136, live-sync 152
   'rerun|101|Run the provider-toggle proof on the emulator'  # e2e-location-provider-toggle.yml
   'rerun|113|Run e2e_profile_sharing on the emulator'        # e2e-profile.yml
@@ -2150,9 +2149,9 @@ _workflow_fixtures() { # <tmp>
   # shellcheck disable=SC2016 # a workflow expression, not a shell one
   _mutant e2e-profile.yml 's.replace("\n    timeout-minutes: 113\n", "\n    timeout-minutes: ${{ inputs.cap }}\n", 1)'
   _w problem "${labels[14]}" "${m}" caps "e2e-profile.yml:e2e_profile_android: its job timeout-minutes is not an integer this check can bound"
-  # API 34's job is parsed before API 35's (164): below it, it must win.
-  _mutant launch-gate-android.yml 's.replace("\n    timeout-minutes: 179\n", "\n    timeout-minutes: 150\n", 1)'
-  _w problem "${labels[15]}" "${m}" caps "'Run the launch gate on the emulator' a job cap of 164; the smallest job holding it has 150"
+  # API 34's job is parsed before API 35's (163): below it, it must win.
+  _mutant launch-gate-android.yml 's.replace("\n    timeout-minutes: 178\n", "\n    timeout-minutes: 150\n", 1)'
+  _w problem "${labels[15]}" "${m}" caps "'Run the launch gate on the emulator' a job cap of 163; the smallest job holding it has 150"
   return "${fails}"
 }
 

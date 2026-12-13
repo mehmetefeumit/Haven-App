@@ -914,22 +914,6 @@ network, so none of them is listed. To narrow the class back to the launch
 gates, mark the last four rows `leave`. That is one list, and the fixture
 keeps holding.
 
-**Diagnostic counts.** After the block is released, and only when the blocked
-step was cancelled, the launch-gate jobs run `tooling/e2e/ci/runner-diag-counts.sh`.
-It prints how many lines in the listener's `_diag/Runner_*.log` match each of
-the following, and nothing else:
-
-* `Successfully renew job`
-* `Catch exception during renew runner job`
-* `NullReferenceException`
-* `Retrying lock renewal`
-* `with result: Abandoned`
-
-The runner's source predicts a `Catch` with no `Retrying` line. The step
-decides nothing. The re-run does not read it, and it carries
-`continue-on-error`. The other blocked lanes are covered by the re-run but
-carry no diagnostic step.
-
 **Real losses still left red, for a person:**
 
 * two declared jobs were lost in the same attempt: neither is the only
@@ -957,9 +941,8 @@ newer run.
 
 **Unproven:**
 
-* The fault chain above has not been seen in a runner's own `_diag`.
-* Whether a hosted runner's `_diag` can be read from a step at all, until the
-  counts step first runs on a cancelled gate.
+* The fault chain above is read from the runner's source and from
+  correlation. No runner log has been read, so none has shown it.
 * Why macOS gates are hit so much more often than Linux ones.
 * Whether hosted runners take the run-service branch every time.
 * What a job-level timeout records. No job in the survey ran out its job
