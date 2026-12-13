@@ -21,6 +21,20 @@ deleted rather than left to silence the advisory's return.
 
 ### Open, non-blocking
 
+- **RUSTSEC-2026-0620** — `curve25519-dalek`'s AVX-512 backend can return a
+  wrong point for a scalar multiplication on an attacker-chosen Edwards or
+  Ristretto point (x86_64 only). 5.0.0 → **5.1.0** (the only fixed release) in
+  `haven-core`, `haven/rust_builder` and `tooling/soak`, lockfile-only
+  (2026-12-04); it serves `x25519-dalek` 3 under `x-wing`. **4.1.3 remains**:
+  `ed25519-dalek` 2 (the MLS signature key) and `x25519-dalek` 2 (HPKE) under
+  the OpenMLS fork rev MDK v0.10.4 requires, and no 4.x release is fixed. It is
+  ignored in `audit.toml` because 4.1.3 compiles that backend only on a
+  nightly compiler, and every Haven build is stable;
+  `scripts/ci/check_dalek_avx512_unreachable.sh` fails if a toolchain file, a
+  nightly selection, `RUSTC_BOOTSTRAP` or `--cfg nightly` appears in a build
+  setting, or if a 5.x below 5.1 resolves. Lifted by an MDK bump that leaves
+  the fork (`docs/MDK_UPSTREAM_TRACKER.md` T-OPENMLS-FORK).
+
 - **RUSTSEC-2026-0237** — `nostr-relay-builder` is **unmaintained**
   (informational; `patched = []`, so there is no version to move to). It is a
   dev-dependency of `haven-core` and of `haven/rust_builder`, a real dependency
