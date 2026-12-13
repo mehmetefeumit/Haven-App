@@ -109,7 +109,7 @@ dev_dependencies:
   # e2e jobs (MapPage crashed on first frame). Already resolved transitively
   # (via very_good_analysis / build_runner); declared here so the test may
   # import package:analyzer directly. Syntactic parse only (no analysis context).
-  analyzer: ^10.0.0
+  analyzer: ^14.7.0
   # Generates the platform launcher/store icons from assets/icon/icon.png.
   # Config lives at the bottom of this file; regenerate with
   # `dart run flutter_launcher_icons`.
