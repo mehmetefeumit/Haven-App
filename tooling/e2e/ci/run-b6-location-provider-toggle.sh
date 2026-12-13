@@ -466,7 +466,8 @@ onProviderEnabled is an empty method. Recorded, not asserted."
 # all three of the drive's dials failed inside the guest: the guard's report
 # shows ONE connection to the relay (its own health probe) where each of 13
 # green runs shows five, and the drive printed `the probe relay refused all 3
-# dials (last: SocketException)` some 20 s after boot. That this was the guest
+# dials (last: SocketException)` 14, 16 and 20 s after it started (it started
+# 19-32 s after boot completed, as in green runs). That this was the guest
 # network still settling — the Wi-Fi default-route race and the unvalidated
 # network guest-net-lib.sh describes — is INFERRED: the logcat that would show
 # it was not readable. So this lane does what the core-flow runner does: it
@@ -485,6 +486,16 @@ b6_net_infra() {
   echo "---- guest networks (last read) ----" >&2
   printf '%s\n' "${GN_STATE:-<not read>}" >&2
   exit 75
+}
+
+# b6_relay_addr <url> — "<ipv4> <port>" of a ws(s)://<IPv4>:<port> URL, or rc 1.
+# Both reach the guest's shell in guest_net_reach, so nothing else passes.
+b6_relay_addr() {
+  [[ "$1" =~ ^wss?://([0-9.]+):([0-9]{1,5})/?$ ]] || return 1
+  local ip="${BASH_REMATCH[1]}" port=$(( 10#${BASH_REMATCH[2]} ))
+  _ipv4_to_u32 "${ip}" >/dev/null || return 1
+  (( port >= 1 && port <= 65535 )) || return 1
+  echo "${ip} ${port}"
 }
 
 # b6_settle_guest_net <device> <relay-ipv4> — guest_net_settle, or rc 75. A
@@ -530,7 +541,7 @@ b6_await_relay() {
 run_self_test() {
   # Pinned by EQUALITY: the run used to end in a hard-coded "all 25 fixtures
   # passed" that no counter backed.
-  local -r SELF_TEST_FIXTURES=52
+  local -r SELF_TEST_FIXTURES=71
   local tmp fails=0 checked=0
   tmp="$(mktemp -d)"
   # shellcheck disable=SC2064
@@ -892,6 +903,11 @@ run_self_test() {
   [[ -n "${dump_at}" && -n "${scan_at}" && -n "${exit_at}" ]] \
     && (( dump_at < scan_at && scan_at < exit_at )) || rc=1
   _case "the EXIT trap gates the whole log directory after the relay dump" 0 "${rc}"
+  local restore_at
+  restore_at="$(grep -nxF '  guest_net_restore "${DEVICE}"' <<<"${trap_body}" | cut -d: -f1 | paste -sd ' ' || true)"
+  rc=1
+  [[ "${restore_at}" =~ ^[0-9]+$ && -n "${exit_at}" ]] && (( restore_at < exit_at )) && rc=0
+  _case "the EXIT trap restores the guest network, once, before it exits" 0 "${rc}"
   local floor='scan-logs-for-'
   floor+='secrets.sh'
   _eq_case "no soft scanner gate" "0" \
@@ -1028,6 +1044,65 @@ STUB
   got="$(_gn_run)"
   _eq_case "…and the barrier's verdict names neither the relay's address nor its port" "0" \
     "$(grep -E '^(B6-LANE-INFRA|WARN|  a TCP)' <<<"${got}" | grep -cE '10\.0\.2\.2|7777' || true)"
+  # (N8) An nc that failed without a connect error is no verdict, never a
+  # failure: the lane drives, warned.
+  _gn_guest "${rt_eth}" settled 'haven-reach-odd\n'
+  got="$(_gn_run)"
+  _eq_case "a probe that failed some other way drives, warned" "0 1 1" \
+    "${got%%|*} $(grep -c '^WARN: no reachability verdict from the guest' <<<"${got}" || true) $(grep -c '^B6-STUB-DRIVE$' <<<"${got}" || true)"
+
+  # THE PROBE ITSELF: the very shell a pass sends the guest, run under sh with
+  # a fake nc first on PATH (and alone on it: the host may have a real one).
+  local pb="${tmp}/probe" sh_bin probe
+  sh_bin="$(command -v sh)"
+  probe="$(guest_net_reach_pass 10.0.2.2 7777)"
+  mkdir -p "${pb}/with" "${pb}/without"
+  # _gn_probe <nc's stderr> <nc's rc> — the verdict of one pass with that nc.
+  _gn_probe() {
+    printf '#!%s\nprintf "%%s\\n" "$@" > "%s/args"\nprintf "%%b" "%s" >&2\nexit %s\n' \
+      "${sh_bin}" "${pb}" "$1" "$2" > "${pb}/with/nc"
+    chmod +x "${pb}/with/nc"
+    PATH="${pb}/with" "${sh_bin}" -c "${probe}" 2>/dev/null | guest_net_reach_verdict
+  }
+  _eq_case "probe: a connect that completed is open" "open" "$(_gn_probe '' 0)"
+  _eq_case "probe: the connect bounded by -w" "-w 3" \
+    "$(grep -A1 -xF -- '-w' "${pb}/args" | paste -sd ' ')"
+  _eq_case "probe: a refused connect is shut" "shut" \
+    "$(_gn_probe 'nc: connect: Connection refused\n' 1)"
+  _eq_case "probe: an unreachable network is shut" "shut" \
+    "$(_gn_probe 'nc: connect: Network is unreachable\n' 1)"
+  _eq_case "probe: an unknown option's usage text, which says connection, is odd" "odd" \
+    "$(_gn_probe "nc: Unknown option 'q'\nusage: nc [-46ELlntUu] [-w SECS] [-q SECS] [HOST] PORT\nForward stdin/stdout to a file or network connection.\n" 1)"
+  _eq_case "probe: a silent failure is odd" "odd" "$(_gn_probe '' 1)"
+  _eq_case "probe: a Timeout is odd, since a completed connect can print it" "odd" \
+    "$(_gn_probe 'nc: Timeout\n' 1)"
+  _eq_case "probe: a guest with no nc is none" "none" \
+    "$(PATH="${pb}/without" "${sh_bin}" -c "${probe}" 2>/dev/null | guest_net_reach_verdict)"
+
+  # THE RELAY'S ADDRESS reaches the guest's shell, so only a ws URL with a
+  # literal IPv4 and a port is taken, before anything reaches adb.
+  _eq_case "relay: the default URL is taken" "10.0.2.2 7777" \
+    "$(b6_relay_addr 'ws://10.0.2.2:7777' || echo refused)"
+  local bad
+  for bad in 'ws://relay.example:7777' 'ws://10.0.2.256:7777' 'ws://10.0.2.2:77a' \
+             'ws://10.0.2.2:7777;reboot' 'ws://$(reboot):7777' 'ws://10.0.2.2:0' \
+             'ws://10.0.2.2:7777+1'; do
+    _eq_case "relay: '${bad}' is refused" "refused" "$(b6_relay_addr "${bad}" || echo refused)"
+  done
+  # …and the main path takes it only from there, refusing rc 2 before its
+  # EXIT trap, the relay or any adb call.
+  local addr_at refuse_at trap_at
+  addr_at="$(grep -nxF 'if ! RELAY_ADDR="$(b6_relay_addr "${RELAY_URL}")"; then' <<<"${joined}" | cut -d: -f1 | paste -sd ' ' || true)"
+  trap_at="$(grep -nxF 'trap cleanup EXIT' <<<"${joined}" | cut -d: -f1 | paste -sd ' ' || true)"
+  rc=1
+  if [[ "${addr_at}" =~ ^[0-9]+$ && "${trap_at}" =~ ^[0-9]+$ ]]; then
+    refuse_at="$(sed -n "$(( addr_at + 1 )),\$p" <<<"${joined}" | grep -nE '^(  exit 2|fi)$' | head -n 1)"
+    [[ "${refuse_at}" =~ ^[0-9]+:\ \ exit\ 2$ ]] && (( addr_at < trap_at )) \
+      && ! sed -n "1,${addr_at}p" <<<"${joined}" | grep -qE '^(adb |bash |docker )' \
+      && grep -qxF 'readonly RELAY_IP="${RELAY_ADDR% *}" RELAY_PORT="${RELAY_ADDR#* }"' <<<"${joined}" \
+      && rc=0
+  fi
+  _case "relay: the lane refuses a bad URL rc 2, before its trap, relay or adb" 0 "${rc}"
 
   # The order on the main path: settle -> location gate -> connect -> drive,
   # each exactly once at column 0, where no branch can skip it.
@@ -1131,15 +1206,11 @@ readonly PROVIDER_READBACK_SECS=10
 # into the APK, from the same env. A literal IPv4 and a port, because both reach
 # the guest's shell in guest_net_reach.
 readonly RELAY_URL="${HAVEN_E2E_RELAY:-ws://10.0.2.2:7777}"
-if [[ ! "${RELAY_URL}" =~ ^wss?://([0-9.]+):([0-9]{1,5})/?$ ]]; then
+if ! RELAY_ADDR="$(b6_relay_addr "${RELAY_URL}")"; then
   echo "ERROR: HAVEN_E2E_RELAY must be ws://<IPv4>:<port>." >&2
   exit 2
 fi
-readonly RELAY_IP="${BASH_REMATCH[1]}" RELAY_PORT="${BASH_REMATCH[2]}"
-if ! _ipv4_to_u32 "${RELAY_IP}" >/dev/null; then
-  echo "ERROR: HAVEN_E2E_RELAY must name a dotted-quad IPv4 host." >&2
-  exit 2
-fi
+readonly RELAY_IP="${RELAY_ADDR% *}" RELAY_PORT="${RELAY_ADDR#* }"
 
 readonly REPO_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
 readonly HAVEN_DIR="${REPO_ROOT}/haven"

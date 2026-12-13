@@ -1538,7 +1538,11 @@ errno=<n>)`.
 container — the host's own `nc -z` health probe — where every one of 13
 passing runs of the lane counts 5. None of the drive's three dials reached
 the host: they failed inside the emulator. In every run, failing or passing,
-the drive started 19–32 s after boot completed.
+the drive started 19–32 s after boot completed; in the failing ones it died
+14, 16 and 20 s after it started. Those counts predate the barrier below: its
+connect from the guest adds one connection for every pass that leaves the
+guest, so from this change on a passing run counts at least 6 (exactly 6 when
+the first pass connects).
 
 **What is inferred, not proven.** That the dials failed with ENETUNREACH on a
 guest network that had not settled: the races `run-single-avd-scenario.sh`'s
@@ -1563,12 +1567,17 @@ route in the guest), 111 ECONNREFUSED (nothing listening), 110 ETIMEDOUT.
 **What stays unproven.** That the settle removes the cause: a run of greens,
 or a failing run whose errno or logcat says otherwise, decides it. And that
 toybox `nc` exists on the api-34 google_apis image and behaves as modelled
-(`-w 3 -q 1`, exit 0 on a completed connect, `connect: …` or `Timeout` on a
-failed one): nothing in this repository had run it in a guest before. So the
-barrier fails the lane only on that positive answer. A guest with no `nc`, or
-an `nc` that fails some other way, gives no verdict: the lane prints `WARN: no
-reachability verdict from the guest (…); driving without the barrier.` and
-drives as it did before. On a green run the step prints `a TCP connect from the
+(`-w 3 -q 1`, exit 0 on a completed connect, `connect: …` on a failed one):
+nothing in this repository had run it in a guest before, and the toybox
+behaviour is unverified. So the barrier fails the lane only on that positive
+answer, `connect:`. A `Timeout` is deliberately not one: on a toybox build
+where `-q` ends the session through the same alarm as `-w`, a connect that
+completed prints it, and the failure the barrier is for is an immediate
+connect error (all three dials failed within about 3 s in each failing job).
+A guest with no `nc`, or an `nc` that fails any other way (a `Timeout`
+included), gives no verdict: the lane prints `WARN: no reachability verdict
+from the guest (…); driving without the barrier.` and drives as it did
+before. On a green run the step prints `a TCP connect from the
 guest to the relay completed after N s`, which is the evidence that the probe
 works on the image; the first runs after this change should be read for which
 of the two lines they print.

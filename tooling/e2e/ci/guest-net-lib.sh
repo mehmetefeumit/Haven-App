@@ -372,13 +372,16 @@ guest_net_restore() {
 # stdin's EOF, so a connect that completes exits 0.
 #
 # THE PROBE IS NOT KNOWN TO EXIST on every image this runs on: nothing in this
-# repository has run `nc` in a guest before. So a pass names what it found, and
-# only a probe that ran and failed as toybox's connect fails — `connect: <errno
-# text>`, or `Timeout` at `-w` — counts as the guest failing to reach the
-# relay (`connect:` with its colon: the usage text an unknown option prints
-# says "connection"). A guest with no `nc`, or one whose `nc` failed in
-# a way this does not model, is no verdict (rc 3): the caller drives as it did
-# before the barrier existed, and says so.
+# repository has run `nc` in a guest before, and the toybox behaviour assumed
+# here is unverified. So a pass names what it found, and only a probe that ran
+# and printed `connect:` (toybox's connect error, `connect: <errno text>`) counts
+# as the guest failing to reach the relay — with its colon, since the usage text
+# an unknown option prints says "connection". `Timeout` is NOT one: where `-q`
+# ends the session through the same alarm as `-w`, a connect that completed
+# prints it, and a precondition must never turn a healthy run red; the failure
+# this barrier is for is an immediate connect error. A guest with no `nc`, or
+# one whose `nc` failed any other way, is no verdict (rc 3): the caller drives
+# as it did before the barrier existed, and says so.
 
 readonly GUEST_REACH_SECS="${GUEST_REACH_SECS:-30}"
 readonly GUEST_REACH_ADB_SECS="${GUEST_REACH_ADB_SECS:-10}"
@@ -393,6 +396,14 @@ guest_net_reach_verdict() {
   echo "${line#haven-reach-}"
 }
 
+# guest_net_reach_pass <relay-ipv4> <port> — the shell one pass runs in the
+# guest; it prints exactly one haven-reach-* line.
+guest_net_reach_pass() {
+  printf '%s' "if ! command -v nc >/dev/null 2>&1; then echo haven-reach-none;" \
+    " elif e=\$(nc -w 3 -q 1 $1 $2 </dev/null 2>&1 >/dev/null); then echo haven-reach-open;" \
+    " else case \"\$e\" in *connect:*) echo haven-reach-shut ;; *) echo haven-reach-odd ;; esac; fi"
+}
+
 # guest_net_reach <device> <relay-ipv4> <port> — within GUEST_REACH_SECS, one
 # bounded pass per second until a connect from the guest completes. The caller
 # passes a literal IPv4 and a port: both reach the device's shell.
@@ -402,9 +413,7 @@ guest_net_reach_verdict() {
 #   3  no verdict: the guest has no probe this can trust (GN_MSG says why).
 guest_net_reach() {
   local device="$1" ip="$2" port="$3" start out verdict=unread pass
-  pass="if ! command -v nc >/dev/null 2>&1; then echo haven-reach-none;"
-  pass+=" elif e=\$(nc -w 3 -q 1 ${ip} ${port} </dev/null 2>&1 >/dev/null); then echo haven-reach-open;"
-  pass+=" else case \"\$e\" in *connect:*|*Timeout*) echo haven-reach-shut ;; *) echo haven-reach-odd ;; esac; fi"
+  pass="$(guest_net_reach_pass "${ip}" "${port}")"
   GN_MSG=""
   start="$(date +%s)"
   while (( $(date +%s) - start < GUEST_REACH_SECS )); do
@@ -418,7 +427,7 @@ guest_net_reach() {
         GN_MSG="the guest has no nc to connect with"
         return 3 ;;
       odd)
-        GN_MSG="the guest's nc failed without naming a connect failure"
+        GN_MSG="the guest's nc failed without a connect error"
         return 3 ;;
     esac
     sleep 1
