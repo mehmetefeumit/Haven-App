@@ -1513,6 +1513,72 @@ is the image or the runner, not Haven: re-run once. `scripts/ci/
 check_location_lanes_ready.sh` fails the repo-guards job if a lane that seeds
 `adb emu geo fix` stops sourcing the library or calling `location_ready`.
 
+## Failure mode 15d — provider toggle (B6): `the probe relay refused all 3 dials`, or `B6-LANE-INFRA` about the guest network (infrastructure; no app assertion ran)
+
+**Symptom.** Before this entry's change, the B6 drive died 14–20 s in with
+
+```
+Bad state: HARNESS, not product: the probe relay refused all 3 dials (last: SocketException). No app assertion ran.
+```
+
+(jobs 150977714911, 147936802155 and 146337776487). Now the lane ends rc 75
+before its drive with one of
+
+```
+B6-LANE-INFRA: the guest network did not settle: <which step did not take> ...
+B6-LANE-INFRA: no TCP connect from the guest to the relay completed within 30 s: <what the last pass read> ...
+```
+
+followed by the guest's networks as ids, transports and flags; or, if a drive
+still meets it, the harness error now ends `(last: SocketException,
+errno=<n>)`.
+
+**What is proven.** In each of those three jobs the egress guard's report
+(`Report egress observations`) counts exactly 1 connection to the relay
+container — the host's own `nc -z` health probe — where every one of 13
+passing runs of the lane counts 5. None of the drive's three dials reached
+the host: they failed inside the emulator. In every run, failing or passing,
+the drive started 19–32 s after boot completed.
+
+**What is inferred, not proven.** That the dials failed with ENETUNREACH on a
+guest network that had not settled: the races `run-single-avd-scenario.sh`'s
+guest-network note documents (Wi-Fi's default route lost, CI run 31667128290)
+and the network the egress guard leaves unvalidated (`guest-net-lib.sh`, "THE
+SETTLED GUEST NETWORK"). B6 was the one Android lane that installed the guard
+and dialled the relay without the settle the core-flow runner does (the
+Android launch gate installs it too, and dials no relay). The harness printed
+only the exception type, and the failing runs' logcat was not read.
+
+**What the lane does now** (`run-b6-location-provider-toggle.sh`, Phase 3).
+It runs `guest_net_settle` — the core-flow runner's settle, now one definition
+in `guest-net-lib.sh` — then the location-stack gate (after the settle, since
+cycling Wi-Fi and data can disturb the fused provider), then `guest_net_reach`:
+a TCP connect from the guest to the relay with toybox `nc`, one bounded pass a
+second for up to 30 s. A settle that does not take, or a connect that never
+completes, is rc 75 with no drive. A guest whose cellular network never came up
+keeps Wi-Fi (a WARN), as in the core-flow runner, and the connect decides.
+`connectProbeRelay` now names the OS error number: 101 is ENETUNREACH (no
+route in the guest), 111 ECONNREFUSED (nothing listening), 110 ETIMEDOUT.
+
+**What stays unproven.** That the settle removes the cause: a run of greens,
+or a failing run whose errno or logcat says otherwise, decides it. And that
+toybox `nc` exists on the api-34 google_apis image and behaves as modelled
+(`-w 3 -q 1`, exit 0 on a completed connect, `connect: …` or `Timeout` on a
+failed one): nothing in this repository had run it in a guest before. So the
+barrier fails the lane only on that positive answer. A guest with no `nc`, or
+an `nc` that fails some other way, gives no verdict: the lane prints `WARN: no
+reachability verdict from the guest (…); driving without the barrier.` and
+drives as it did before. On a green run the step prints `a TCP connect from the
+guest to the relay completed after N s`, which is the evidence that the probe
+works on the image; the first runs after this change should be read for which
+of the two lines they print.
+
+**If it recurs.** An rc 75 here is the emulator's network, not Haven:
+re-run once. Read the guest networks block: a default network that is not
+cellular, or `validated=0`, is the settle's subject. A drive that still fails
+its first dial with `errno=101` behind a settle and a completed connect would
+mean the network changed between the barrier and the drive.
+
 ## Failure mode 16 — `Bad state: no wire-journal sentinel ack within 15s` on a run with no recorder
 
 The `E2E Flakiness Stress` lane this entry first described has been removed;

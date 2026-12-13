@@ -1478,7 +1478,8 @@ echo "Phase 3/4 — Permissions ready."
 # whose cellular never comes up pays the whole wait and keeps Wi-Fi, which is
 # then the one network. The cellular wait is the readiness wait, so the worst
 # case is GUEST_NET_TIMEOUT_SECS, then GUEST_NET_DOWN_SECS and NET_SETTLE_SECS:
-# guest-net-lib.sh's guest_net_settle, which runs the whole sequence below.
+# guest-net-lib.sh's guest_net_settle, which runs the whole sequence below for
+# this runner and for run-b6-location-provider-toggle.sh.
 #
 # READ BACK, NEVER ASSUMED: `svc wifi disable` exits 0 whether or not it took
 # effect, so the state is re-read from `settings get global wifi_on`.

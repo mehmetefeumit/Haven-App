@@ -327,7 +327,7 @@ readonly -a HOST_BLOCKED_STEPS=(
   'rerun|360|Launch the candidate offline'                   # launch-gate-ios.yml
   'rerun|163|Run the launch gate on the emulator'            # launch-gate-android.yml, API 34 178, API 35 163
   'rerun|136|Run e2e_combined on the emulator'               # e2e-android.yml, poll 136, live-sync 152
-  'rerun|101|Run the provider-toggle proof on the emulator'  # e2e-location-provider-toggle.yml
+  'rerun|105|Run the provider-toggle proof on the emulator'  # e2e-location-provider-toggle.yml
   'rerun|113|Run e2e_profile_sharing on the emulator'        # e2e-profile.yml
   'rerun|129|Run e2e_profile_ui_photo on the emulator'       # e2e-profile.yml
 )

@@ -130,6 +130,11 @@ lib tooling/e2e/ci/guest-net-lib.sh
 route guest_net_settle/sleep:2#1 charge GUEST_NET_TIMEOUT_SECS
 down guest_net_settle/sleep:2#2 charge GUEST_NET_DOWN_SECS
 net-settle guest_net_settle/sleep:2#3 charge NET_SETTLE_SECS
+# The connect from the guest: a wall-clock window of passes, each one bounded
+# adb round trip and a 1 s tick — the window, plus the pass that can start just
+# before its bound.
+reach-read guest_net_reach/timeout:GUEST_REACH_ADB_SECS#1 within reach each read runs inside the window, which charges the last one
+reach guest_net_reach/sleep:1#1 charge GUEST_REACH_SECS + GUEST_REACH_ADB_SECS + 1
 
 lib tooling/e2e/ci/logscan-gate.sh
 # The log-privacy gate: the key-material floor and the identifier scanner over
@@ -253,7 +258,11 @@ unit tooling/e2e/ci/run-b6-location-provider-toggle.sh
 strfry bash:start-strfry.sh#1 charge @
 device wait-for-device#1 allowance
 install lib:install_fresh#1 charge @
+# The guest network settled before the location gate, and a connect from the
+# guest to the relay after it (guest-net-lib.sh).
+net-settle b6_settle_guest_net#1/lib:guest_net_settle#1 charge @
 location-ready lib:location_ready#1 charge @
+net-reach b6_await_relay#1/lib:guest_net_reach#1 charge @
 provider-on set_provider#1/sleep:1#1 charge PROVIDER_READBACK_SECS
 geo-drip sleep:GEO_REISSUE_SECS#1 concurrent
 drive timeout:DRIVE_TIMEOUT#1 charge DRIVE_TIMEOUT + DRIVE_KILL_AFTER_SECS

@@ -9,9 +9,11 @@
 # not the other would have them disagree about the same routing table. The
 # predicates are pure text inspection and take no device.
 #
-# Below them, the step that does take one: guest_net_settle, the settle the
-# core-flow runner (run-single-avd-scenario.sh) runs before its drive. The
-# runners' --self-tests pin all of it.
+# Below them, the two steps that do take one: guest_net_settle, the settle
+# every runner that drives behind the egress guard runs before its drive
+# (run-single-avd-scenario.sh, run-b6-location-provider-toggle.sh), and
+# guest_net_reach, a TCP connect from the guest. The runners' --self-tests pin
+# all of it.
 
 # wifi_is_off <settings-output> — exit 0 iff the guest reports Wi-Fi OFF.
 #
@@ -359,3 +361,71 @@ guest_net_restore() {
   fi
 }
 
+# =================================================================
+# THE GUEST REACHES THE RELAY: a TCP connect from inside the guest.
+#
+# Every predicate above reads the guest's own account of its network, and the
+# guest can be wrong: in CI run 31667128290 the default network had no route
+# while the main table carried one. A connect from the guest, through netd's
+# default network as an app socket goes, is the question itself. The probe is
+# toybox `nc`: `-w` bounds the connect, `-q 1` ends the session a second after
+# stdin's EOF, so a connect that completes exits 0.
+#
+# THE PROBE IS NOT KNOWN TO EXIST on every image this runs on: nothing in this
+# repository has run `nc` in a guest before. So a pass names what it found, and
+# only a probe that ran and failed as toybox's connect fails — `connect: <errno
+# text>`, or `Timeout` at `-w` — counts as the guest failing to reach the
+# relay (`connect:` with its colon: the usage text an unknown option prints
+# says "connection"). A guest with no `nc`, or one whose `nc` failed in
+# a way this does not model, is no verdict (rc 3): the caller drives as it did
+# before the barrier existed, and says so.
+
+readonly GUEST_REACH_SECS="${GUEST_REACH_SECS:-30}"
+readonly GUEST_REACH_ADB_SECS="${GUEST_REACH_ADB_SECS:-10}"
+
+# guest_net_reach_verdict — one pass's output on stdin -> open | shut | none |
+# odd | unread. Only a whole line the guest's own shell printed is an answer;
+# anything else adb brought back (an error, a stray line) is unread.
+guest_net_reach_verdict() {
+  local line
+  line="$(tr -d '\r' | grep -xE 'haven-reach-(open|shut|none|odd)' | head -n 1 || true)"
+  line="${line:-haven-reach-unread}"
+  echo "${line#haven-reach-}"
+}
+
+# guest_net_reach <device> <relay-ipv4> <port> — within GUEST_REACH_SECS, one
+# bounded pass per second until a connect from the guest completes. The caller
+# passes a literal IPv4 and a port: both reach the device's shell.
+#
+#   0  a connect completed.
+#   1  none did; GN_MSG says what the last pass read.
+#   3  no verdict: the guest has no probe this can trust (GN_MSG says why).
+guest_net_reach() {
+  local device="$1" ip="$2" port="$3" start out verdict=unread pass
+  pass="if ! command -v nc >/dev/null 2>&1; then echo haven-reach-none;"
+  pass+=" elif e=\$(nc -w 3 -q 1 ${ip} ${port} </dev/null 2>&1 >/dev/null); then echo haven-reach-open;"
+  pass+=" else case \"\$e\" in *connect:*|*Timeout*) echo haven-reach-shut ;; *) echo haven-reach-odd ;; esac; fi"
+  GN_MSG=""
+  start="$(date +%s)"
+  while (( $(date +%s) - start < GUEST_REACH_SECS )); do
+    out="$(timeout "${GUEST_REACH_ADB_SECS}" adb -s "${device}" shell "${pass}" 2>/dev/null)" || true
+    verdict="$(guest_net_reach_verdict <<<"${out}")"
+    case "${verdict}" in
+      open)
+        GN_MSG="a TCP connect from the guest to the relay completed after $(( $(date +%s) - start )) s"
+        return 0 ;;
+      none)
+        GN_MSG="the guest has no nc to connect with"
+        return 3 ;;
+      odd)
+        GN_MSG="the guest's nc failed without naming a connect failure"
+        return 3 ;;
+    esac
+    sleep 1
+  done
+  case "${verdict}" in
+    shut) GN_MSG="no TCP connect from the guest to the relay completed within ${GUEST_REACH_SECS} s: the last one failed to connect" ;;
+    *) GN_MSG="no TCP connect from the guest to the relay completed within ${GUEST_REACH_SECS} s: adb brought back no answer on the last pass" ;;
+  esac
+  return 1
+}
