@@ -1,12 +1,17 @@
 #!/usr/bin/env bash
+# shellcheck disable=SC2034  # the GN_* results are read by the sourcing scripts
 #
-# The guest-network predicates of the Android lane runners. SOURCED, never run.
+# The guest network of the Android lane runners. SOURCED, never run.
 #
 # One definition, because both runners that turn the emulator's Wi-Fi off
-# (run-single-avd-scenario.sh, run-kp-rotation.sh) decide from these whether
-# there is another network to keep, and a parser corrected in one and not the
-# other would have them disagree about the same routing table. Pure text
-# inspection: nothing here takes a device, and both runners' --self-test pin it.
+# (run-single-avd-scenario.sh, run-kp-rotation.sh) decide from these predicates
+# whether there is another network to keep, and a parser corrected in one and
+# not the other would have them disagree about the same routing table. The
+# predicates are pure text inspection and take no device.
+#
+# Below them, the step that does take one: guest_net_settle, the settle the
+# core-flow runner (run-single-avd-scenario.sh) runs before its drive. The
+# runners' --self-tests pin all of it.
 
 # wifi_is_off <settings-output> — exit 0 iff the guest reports Wi-Fi OFF.
 #
@@ -227,3 +232,130 @@ guest_net_settled() {
   others="$(grep -vE "^net ${def} " <<<"${summary}" || true)"
   ! grep -qE '^net .* internet=1 ' <<<"${others}"
 }
+
+# =================================================================
+# THE SETTLE, driven: the state above, established on a device.
+#
+# Why each step is there is run-single-avd-scenario.sh's guest-network note
+# (Wi-Fi's racy default route, cellular that never registers) and the section
+# above (the egress guard and telephony's data-stall recovery). One sequence
+# for every runner, so a correction reaches them all.
+
+# The bounds, in seconds: a route outside Wi-Fi to appear (cellular coming up),
+# Wi-Fi and mobile data to go down together, and a validated default network
+# after `svc data enable` (both observed replacements took 3.05 s from teardown
+# to CONNECTED).
+readonly GUEST_NET_TIMEOUT_SECS="${GUEST_NET_TIMEOUT_SECS:-120}"
+readonly GUEST_NET_DOWN_SECS="${GUEST_NET_DOWN_SECS:-20}"
+readonly NET_SETTLE_SECS="${NET_SETTLE_SECS:-16}"
+
+# What guest_net_restore puts back: captive_portal_mode as the guest had it
+# before the settle changed it (empty until then), and 1 while the settle holds
+# mobile data down — a run that dies there would leave the next target of a
+# multi-target caller with no route, failing for our cause.
+GN_CAPTIVE_PREV=""
+GN_DATA_OFF_PENDING=0
+
+# guest_net_routes <device> — the guest's /proc/net/route. `|| true`d because
+# adb itself fails while the device is still settling ("device offline"); an
+# unreadable table is simply not-ready, which guest_can_route_to reports.
+guest_net_routes() {
+  adb -s "$1" shell cat /proc/net/route 2>&1 | tr -d '\r' || true
+}
+
+# guest_net_read <device> — guest_net_summary of the guest's ConnectivityService.
+guest_net_read() {
+  guest_net_summary "$(adb -s "$1" shell dumpsys connectivity 2>&1 || true)"
+}
+
+_gn_setting() {  # <device> <name> — one global setting, first line
+  adb -s "$1" shell settings get global "$2" 2>/dev/null | tr -d '\r' | head -n 1 || true
+}
+
+# guest_net_settle <device> <relay-ipv4> — bring the guest to the settled state.
+#
+#   0  settled; GN_SETTLED_NET is the default network's id.
+#   1  a step did not take; GN_MSG says which, in fixed words. Infrastructure.
+#   2  no route outside Wi-Fi covered <relay-ipv4> within GUEST_NET_TIMEOUT_SECS
+#      (cellular never came up); nothing was changed, so Wi-Fi is still the
+#      guest's one network — disabling it would leave none.
+#
+# GN_STATE is the last guest_net_summary read. READ BACK, NEVER ASSUMED: `svc`
+# and `settings put` exit 0 whether or not they took effect.
+guest_net_settle() {
+  local device="$1" ip="$2" cellular=0 route_waited=0 down_waited=0 settle_waited=0 wifi_on mode
+  GN_MSG=""
+  GN_STATE=""
+  GN_SETTLED_NET=""
+  echo "Waiting for a non-Wi-Fi guest route to ${ip} on ${device} (up to ${GUEST_NET_TIMEOUT_SECS}s)..."
+  while (( route_waited < GUEST_NET_TIMEOUT_SECS )); do
+    if guest_can_route_to "$(guest_net_routes "${device}")" "${ip}" 'wlan*'; then
+      cellular=1
+      break
+    fi
+    sleep 2
+    route_waited=$(( route_waited + 2 ))
+  done
+  if (( cellular == 0 )); then
+    GN_MSG="no route outside Wi-Fi covered the relay within ${GUEST_NET_TIMEOUT_SECS}s"
+    return 2
+  fi
+  echo "A non-Wi-Fi route covers ${ip} after ${route_waited}s;" \
+       "disabling guest Wi-Fi on ${device} and replacing the cellular network" \
+       "with one that stays..."
+  GN_CAPTIVE_PREV="$(_gn_setting "${device}" captive_portal_mode)"
+  adb -s "${device}" shell settings put global captive_portal_mode 0 >/dev/null 2>&1 || true
+  mode="$(_gn_setting "${device}" captive_portal_mode)"
+  if [[ "${mode}" != 0 ]]; then
+    GN_MSG="captive_portal_mode read back '${mode:-<unreadable>}', not 0, so the next network would probe through the egress guard and fail validation."
+    return 1
+  fi
+  adb -s "${device}" shell svc wifi disable >/dev/null 2>&1 || true
+  GN_DATA_OFF_PENDING=1
+  adb -s "${device}" shell svc data disable >/dev/null 2>&1 || true
+  wifi_on="$(_gn_setting "${device}" wifi_on)"
+  GN_STATE="$(guest_net_read "${device}")"
+  while (( down_waited < GUEST_NET_DOWN_SECS )) \
+        && ! { wifi_is_off "${wifi_on}" && guest_net_is_down "${GN_STATE}"; }; do
+    sleep 2
+    down_waited=$(( down_waited + 2 ))
+    wifi_on="$(_gn_setting "${device}" wifi_on)"
+    GN_STATE="$(guest_net_read "${device}")"
+  done
+  if ! wifi_is_off "${wifi_on}" || ! guest_net_is_down "${GN_STATE}"; then
+    GN_MSG="within ${GUEST_NET_DOWN_SECS}s of disabling Wi-Fi and mobile data the guest did not reach no-network (wifi_on=${wifi_on:-<unreadable>})."
+    return 1
+  fi
+  echo "  Wi-Fi off (wifi_on=0) and no network left after ${down_waited}s; re-enabling mobile data..."
+  adb -s "${device}" shell svc data enable >/dev/null 2>&1 || true
+  GN_DATA_OFF_PENDING=0
+  GN_STATE="$(guest_net_read "${device}")"
+  while (( settle_waited < NET_SETTLE_SECS )) && ! guest_net_settled "${GN_STATE}"; do
+    sleep 2
+    settle_waited=$(( settle_waited + 2 ))
+    GN_STATE="$(guest_net_read "${device}")"
+  done
+  if ! guest_net_settled "${GN_STATE}"; then
+    GN_MSG="within ${NET_SETTLE_SECS}s of re-enabling mobile data the default network was not a validated cellular network alone."
+    return 1
+  fi
+  GN_SETTLED_NET="$(sed -n 's/^default //p' <<<"${GN_STATE}")"
+  echo "GUEST-NET-SETTLED: the drive starts on default network ${GN_SETTLED_NET}" \
+       "(cellular, validated, the only internet network) after ${settle_waited}s."
+}
+
+# guest_net_restore <device> — undo what guest_net_settle left owed: mobile data
+# it was holding down, and the probing setting it changed. For a caller's EXIT
+# trap; best-effort.
+guest_net_restore() {
+  if (( GN_DATA_OFF_PENDING == 1 )); then
+    adb -s "$1" shell svc data enable >/dev/null 2>&1 || true
+  fi
+  if [[ "${GN_CAPTIVE_PREV}" =~ ^[0-9]+$ ]]; then
+    adb -s "$1" shell settings put global captive_portal_mode "${GN_CAPTIVE_PREV}" \
+      >/dev/null 2>&1 || true
+  elif [[ -n "${GN_CAPTIVE_PREV}" ]]; then
+    adb -s "$1" shell settings delete global captive_portal_mode >/dev/null 2>&1 || true
+  fi
+}
+
