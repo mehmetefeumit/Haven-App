@@ -4,8 +4,9 @@
 #
 # `setup-network-guard.sh` parses and validates it on every install and uses it
 # only to LABEL what it observed. Nothing here accepts, rejects or fails
-# anything: the guard's one verdict rule is the long-standing REJECT of TCP
-# 80/443 for every UID, and no lane fails on a destination. `report` marks each
+# anything: the guard's one verdict is the long-standing block of TCP 80/443
+# for every UID (dropped since 2026-12-12, refused before), and no lane fails on
+# a destination. `report` marks each
 # external flow:
 #
 #   allowed      on an accept line (the lane's own destinations);
@@ -49,7 +50,7 @@
 #                       74.125/16, 64.233/16, 108.177/16, 216.239/16,
 #                       192.178/15) and GitHub/Azure (140.82/16, 20.75/16):
 #                       the google_apis AVD's own services and the runner
-#                       agent; refused at this host for every UID.     10/10
+#                       agent; blocked at this host for every UID.     10/10
 #     UDP 443           Google QUIC (the same services).            10/10
 #     ICMP, TCP 7       172.217.112-119.4: guest echo requests, which the
 #                       emulator's user-mode network sends as ICMP or, without
@@ -112,7 +113,7 @@
 224.0.0.251                               UDP  5353
 ff02:0000:0000:0000:0000:0000:0000:00fb   UDP  5353
 
-# The AVD's own classes (see the evidence above). TCP 80/443 are refused at
+# The AVD's own classes (see the evidence above). TCP 80/443 are dropped at
 # this host; the rest reach their destination, as they do on every lane.
 0.0.0.0/0         TCP   80    background
 0.0.0.0/0         TCP   443   background

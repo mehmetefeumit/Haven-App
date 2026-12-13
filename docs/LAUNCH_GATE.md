@@ -276,6 +276,20 @@ that loses the identity — a keystore or secure-storage regression — fails. E
 terminal screen a candidate reaches must then stay up, unattended, for 30 s
 with no crash or ANR.
 
+**The host's egress guard drops, never refuses.** `setup-network-guard.sh`
+blocks TCP 80/443 for every process on the runner while the legs run, and since
+2026-12-12 it drops those connections instead of refusing them with a reset,
+for the reason the iOS gate's pf rules do ("Offline" under iOS below): the
+runner's Listener shares the host, a refused connection fails its lease renewal
+at once, and a renewal that fails after a good one cancels the job
+(actions/runner#4635). A dropped connect hangs each attempt 60 s or more (about
+100 s on Linux by the runner's source), so a renewal needs 320 s or more of
+unbroken block (483 s or more by the source), against 437 s for the longest
+block of a passing guarded job. Nothing is exempted, and the guest is in
+airplane mode either way. The guard's `teardown` step then prints the shared
+cancel reading described there. Revert to the reset once hosted runners ship
+the #4635 fix.
+
 **Reading the screen.** `tooling/e2e/ci/ui-dump.py` reads one `uiautomator
 dump` at a time (UiAutomator sees Flutter's semantics in release builds,
 FLAG_SECURE included). Labels come from the APK's *own* `app_en.arb`: the
@@ -565,12 +579,6 @@ the candidate. On a tag it is also packaged as
 `app-ios-simulator.zip` + `app-ios-simulator.zip.sha256` (sha256sum format)
 for the release.
 
-Flutter 3.50 builds iOS dev dependencies into every build mode, the shipped one
-included (flutter/flutter#163874), so the app carries patrol, which weak-links
-XCTest and is unused at run time; `check_ios_app_loadable.sh` allows exactly that
-one absent weak load (`WEAK_ABSENT_ALLOWED`), and the entry must be removed when
-#163874 lands.
-
 ### The legs
 
 `tooling/e2e/ci/run-launch-gate-ios.sh` runs them; the XCUITest bundle in
@@ -741,13 +749,68 @@ The simulator shares the runner's network, and a release-native build knows
 only production relays, so the run must be offline:
 
 `sudo pfctl -E` (token kept, released with `-X`), three rules in the anchor
-`com.apple/haven-launch-gate` — `block return out quick` for new TCP 443 and 80
+`com.apple/haven-launch-gate` — `block drop out quick` for new TCP 443 and 80
 (`flags S/SA`) and UDP 443 — asserted present, pf asserted enabled, and the
 main ruleset asserted to evaluate `com.apple/*`. The main ruleset is never
-reloaded. A probe to github.com must be refused before the first leg and again
-after the last leg that ran, whatever the verdict (a pass, rc 4 or rc 5 is
-offline only if the block held), and the block is released on every exit the
-runner sees and again by the workflow's `if: always()` step.
+reloaded. A probe to github.com must fail to connect within its 10 s bound
+before the first leg and again after the last leg that ran, whatever the
+verdict (a pass, rc 4 or rc 5 is offline only if the block held); a probe that
+connects is rc 3. The block is released on every exit the runner sees and
+again by the workflow's `if: always()` step.
+
+The rules drop, not refuse, because the Actions runner shares the host. Its
+Listener cancels the job when its own new connections fail: a run-service lease
+renewal that fails after a good one dereferences null in its retry
+([actions/runner#4635](https://github.com/actions/runner/issues/4635); the
+fixes, #4671 and #4806, were unmerged at 2026-12-12), and a broker poll that
+fails ten times running ends the message loop, which cancels the job. Either
+ends the drive step with "The operation was canceled." alone and no verdict. A
+refused connect fails each attempt at once, so under `block return` the renewal
+gave up 20–60 s into a refusal; 7 of about 55 gate runs were cancelled
+mid-drive, which the runner's source explains and those runs' logs cannot
+confirm. A dropped SYN hangs each attempt for a minute or more (60 s in the
+upstream report's measurement), so the renewal needs about 320 s of unbroken
+block and the broker path close to an hour (each of its ten errors is five
+attempts), while a passing run's whole drive takes
+4–8 min: a slow run can still be cancelled, far more rarely. What the app meets
+offline changes from a refused connect to one that is never answered; nothing
+is exempted from the block. Revert to `block return` once hosted runners ship a
+release with the fix for #4635.
+
+A cancel still leaves a reading of its cause: after the egress release, `if:
+always()`, the step "Read the runner's cancel cause" runs
+`tooling/e2e/ci/runner-cancel-cause.sh`, shared with any lane that blocks the
+host's egress; the Android lanes run it from the egress guard's `teardown`,
+after the guard is removed, bounded at 10 s. It finds the running Listener,
+takes the runner's root from its
+executable's path (`lsof` on macOS, `/proc` on Linux; `bin` or a self-updated
+runner's `bin.<version>`) and reads every `_diag/Runner_*.log` page for three
+lines the Listener writes before the Worker runs the job's last steps
+(actions/runner v2.338.2):
+
+- `Catch exception during renew runner job <id>` (`JobDispatcher.cs:793`): a
+  run-service lease renewal failed. It is written for the retries before the
+  job's first good renewal too, which cancel nothing; after a good one it is
+  the #4635 path.
+- `… run to finish, cancel any running job.` (`JobDispatcher.cs:217`): the
+  dispatcher began shutting down with a job running, which cancels it. The
+  message loop shuts it down whenever the loop ends (`Runner.cs:857`), a broker
+  poll given up at its tenth error among the ways.
+- `RunServer] Catch exception during request` (`RunnerService.cs:103`): a
+  run-service request failed and another attempt followed. In the Listener that
+  request is a lease renewal, the job message's fetch at the job's start, or a
+  forced failure report, so the line alone does not say which. With no renewal
+  failure beside it, no renewal ran out of attempts: a renewal that met the
+  block and outlasted it leaves exactly this.
+
+It prints one fixed line, `runner diag: lease renewal failure seen|not seen,
+message loop shutdown seen|not seen, run-service request retry seen|not seen`
+(an annotation when either of the first two is seen), or `runner diag: not
+found` when there is no Listener, no log or a log it cannot read — never a
+path, a count or log text (Security Rule 15). It says which lines the log
+holds, not which one cancelled the job. It never fails the job. That the
+Listener and its `_diag` can be found and read from a step on a hosted macOS
+or Linux runner is proven only by its first run on each.
 
 ### Verdicts, retries, logs
 
@@ -831,6 +894,134 @@ SHA-256 digest salted with a value drawn per run and never printed.
 Before external distribution, install the TestFlight build on a physical
 iPhone: fresh install, onboarding, cold relaunch, and an upgrade over the
 previous TestFlight build with its data kept.
+
+## When the runner loses the job inside the egress block
+
+Both gates block the runner host's own outbound 80/443: the iOS gate with pf
+(`run-launch-gate-ios.sh`), the Android gates with `setup-network-guard.sh
+install`, whose REJECT on the host's OUTPUT chain covers every uid. The runner
+agent is on that host. Its listener renews the job's lock over a new HTTPS
+connection every 60 s, and when the block starves one renewal, actions/runner
+v2.338.2's run-service `RenewJobRequestAsync` (`src/Runner.Listener/JobDispatcher.cs`)
+reads `request.LockedUntil` from a `request` it never assigns. The renewal
+task faults, the listener abandons the job, and the job ends `cancelled` in
+the blocked step, with the runner's `The operation was canceled.` and no
+verdict. That chain is read from the runner's source and from correlation; no
+runner log has shown it yet.
+
+**Measured.** Over the 282 CI runs created 2026-11-14 to 2026-12-09, 19 jobs
+ended this way, each in a step that installs a host-wide block: 16 iOS launch
+gates, 2 Android launch gates (API 34) and one `E2E Core Flow (Android)`. The
+first was on 2026-11-16. What the run reports depends on what finished first.
+An attempt concludes `cancelled` when the run was cancelled, and also when its
+first non-success job to finish was a cancelled one. Of the 18 launch-gate
+cases, 11 concluded `cancelled`. The other 7 concluded `failure`, because a
+genuine failure finished first.
+
+**What happens now.** `rerun-runner-losses.yml` fires for a CI run that
+concluded `failure` or `cancelled`. `scripts/ci/rerun_runner_losses.sh` re-runs
+such a job once, on the run's first attempt only, when every one of these
+holds:
+
+* the job is the attempt's only `cancelled` job;
+* another job, created before it ended, finished `success` or `failure`
+  strictly after it;
+* its first cancelled step is one of the six declared below;
+* it ran for less than its job cap minus one minute, the cap being the
+  smallest `timeout-minutes` among the jobs holding that step;
+* its check-run annotations are readable, carry the runner's cancellation and
+  carry no concurrency cancel, no user cancel and no timeout;
+* its log carries the runner's anchored cancellation line and no timeout line;
+* no later run exists for the same workflow, event and branch (for a
+  pull_request run, for the same pull request).
+
+Anything else stays red. The run summary lists each judged job under
+`Re-run` or `Left red`, with its reason. When the attempt has more than one
+cancelled job, or the listing holds jobs of another attempt, it prints one
+line saying no cancelled job was considered and why, and lists none of them;
+failed jobs are still listed. A job's re-run also re-runs ci.yml's `verdict`,
+which needs it.
+
+The admitting evidence is the job list:
+
+* A concurrency cancel or a human cancels every job in progress or queued. A
+  lone cancelled job beside a job that went on to a result is neither.
+* Over the survey, those two rules alone admit all 19 cases.
+* They refuse all six run-level cancels that could pass for one: one
+  cancelled the API 35 gate mid-step, beside ten other jobs; five left a
+  single cancelled job, each under a concurrency or a user annotation.
+* The annotation check only ever refuses. If GitHub reworded those
+  annotations, it alone would admit what it should refuse, so it is never
+  what admits.
+* A job that runs out its job-level `timeout-minutes` also ends `cancelled`.
+  What GitHub writes for it is not observed here and is believed to be an
+  annotation, not a log line, so the wording is not relied on: the elapsed
+  time against the job cap refuses it whatever it says. The cost is on the
+  safe side: a real loss in the last minute of a job's budget stays red. A
+  fixture derives each step's cap from the workflow files.
+
+The script's self-test runs these on the real job lists.
+
+**Scope is by mechanism.** The cancelled class admits a step only when it is
+listed in `HOST_BLOCKED_STEPS` in `scripts/ci/rerun_runner_losses.sh`. A
+fixture there derives, from the workflow files, the steps that install a
+host-wide block, and requires the two sets to be equal in both directions.
+The six steps are:
+
+| Step | Workflow |
+|---|---|
+| `Launch the candidate offline` | `launch-gate-ios.yml` |
+| `Run the launch gate on the emulator` | `launch-gate-android.yml`, both API levels |
+| `Run e2e_combined on the emulator` | `e2e-android.yml`: core flow, poll and live-sync |
+| `Run the provider-toggle proof on the emulator` | `e2e-location-provider-toggle.yml` |
+| `Run e2e_profile_sharing on the emulator` | `e2e-profile.yml` |
+| `Run e2e_profile_ui_photo on the emulator` | `e2e-profile.yml` |
+
+`e2e-ios.yml` installs no guard, and an in-guest or single-port block
+(`app-egress-gate.sh`, `run-b9-network-reconnect.sh`) leaves the runner its
+network, so none of them is listed. To narrow the class back to the launch
+gates, mark the last four rows `leave`. That is one list, and the fixture
+keeps holding.
+
+**Real losses still left red, for a person:**
+
+* two declared jobs were lost in the same attempt: neither is the only
+  cancelled job;
+* the gate was the last job running, so no job outlived it to witness the
+  run;
+* the loss came in a step that is not declared, such as the Android gates'
+  `Report egress observations`, which runs while the guard is still installed;
+* the loss came in the last minute of the job's budget (for the Android gate,
+  of the smaller of its two job caps);
+* the job's annotations carry no runner cancellation;
+* someone re-ran a job of the run before the workflow fired, so the listing
+  holds another attempt;
+* a newer run for the same ref exists, because a re-run would join its
+  concurrency group and cancel it;
+* the pull request was merged or closed before the run completed (or comes
+  from a fork), so the run names no open pull request and supersession cannot
+  be checked. The Re-run Runner Losses job goes red then. One of the 19 cases,
+  47677569845, was in this state;
+* the gate was cancelled again on its re-run: attempt 2 is never considered.
+
+One hazard is not a red. A run created between the supersession check and
+the re-run request is not seen, so the re-run goes ahead and can cancel that
+newer run.
+
+**Unproven:**
+
+* The fault chain above is read from the runner's source and from
+  correlation. No runner log has been read, so none has shown it.
+* Why macOS gates are hit so much more often than Linux ones.
+* Whether hosted runners take the run-service branch every time.
+* What a job-level timeout records. No job in the survey ran out its job
+  cap. actions/runner v2.338.2's sources do not contain the phrase
+  `has exceeded the maximum execution time`, so it is believed to be a
+  server-written annotation, and the log to carry only the runner's
+  cancellation line. The log and annotation checks refuse the phrase wherever
+  it appears; the elapsed-time refusal is what holds. A step that runs out
+  its own cap concludes `failure`, not `cancelled` (job 145314202302), so the
+  cancelled class never sees one.
 
 ## Upgrade from the previous release's state
 

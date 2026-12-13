@@ -106,7 +106,7 @@ dependencies {
     // dispatcher, and WorkManager's configuration with CatchupStopGate.kt's
     // worker factory (HavenApplication.kt). Both libraries at the versions
     // the graph already resolves: workmanager_android 0.10.9 builds on
-    // work-runtime 2.11.2, and flutter_foreground_task 9.2.2 on
+    // work-runtime 2.11.2, and flutter_foreground_task 11.0.3 on
     // kotlinx-coroutines-android 1.9.0.
     implementation("androidx.work:work-runtime:2.11.2")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")

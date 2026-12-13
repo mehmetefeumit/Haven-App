@@ -14,8 +14,8 @@
 #       @executable_path, @loader_path or one of the image's (or the main
 #       executable's) LC_RPATHs, or to the OS under /usr/lib or /System (by an
 #       OS rpath, a Swift runtime library only). Any other absolute path is a
-#       build machine's, which no device has. A weak load may be absent only if
-#       WEAK_ABSENT_ALLOWED names it; the type is read from each `cmd` line.
+#       build machine's, which no device has. A weak load must resolve too;
+#       the type is read from each `cmd` line.
 #   I2  bridge exports. Frameworks/rust_lib_haven.framework/rust_lib_haven
 #       itself (`nm -gU`, every architecture of a universal binary) exports
 #       every `frbgen_haven_*` symbol haven/lib/src/rust/frb_generated.io.dart
@@ -41,7 +41,7 @@ export LC_ALL=C
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 readonly REPO_ROOT
-readonly SELF_TEST_FIXTURES=16
+readonly SELF_TEST_FIXTURES=14
 
 # Read from flutter_rust_bridge 2.11.1's Dart package (pub.dev archive sha256
 # 37ef40bc…067e, the hash haven/pubspec.lock pins): every symbol
@@ -68,12 +68,6 @@ readonly FRB_RUNTIME_SYMBOLS=(
   frb_rust_vec_u8_free
 )
 readonly RUST_FRAMEWORK='rust_lib_haven'
-
-# Weak loads dyld may find absent, each with why. Flutter 3.50 builds iOS dev
-# dependencies into every mode (flutter_tools flutter_plugins.dart:1512-1546,
-# flutter/flutter#163874), and patrol's podspec weak-links XCTest, which no
-# device ships. Remove the entry when #163874 lands.
-readonly WEAK_ABSENT_ALLOWED='@rpath/XCTest.framework/XCTest'
 
 OTOOL="${OTOOL:-otool}"
 NM="${NM:-nm}"
@@ -201,10 +195,6 @@ check_app() { # <Runner.app>
     while IFS=$'\t' read -r _ kind dylib; do
       loads=$((loads + 1))
       if resolves "${dylib}" "${exe_dir}" "$(dirname "${img}")" "${rpaths}"; then continue; fi
-      if [[ "${kind}" == LC_LOAD_WEAK_DYLIB && "${dylib}" == "${WEAK_ABSENT_ALLOWED}" ]]; then
-        say "allowed: ${img#"${app}"/} weak-links ${dylib}, absent on a device (WEAK_ABSENT_ALLOWED)"
-        continue
-      fi
       say "FAIL I1: ${img#"${app}"/} links ${dylib} (${kind}), which resolves nowhere in the bundle or the OS"
       fails=$((fails + 1))
     done < <(grep '^L	' <<<"${cmds}" || true)
@@ -344,28 +334,15 @@ EOF
   _lc LC_LOAD_DYLIB @rpath/Missing.framework/Missing >>"${tmp}/fx/otool.Runner"
   _case "an @rpath framework the bundle lacks fails" 1 'FAIL I1: Runner links @rpath/Missing.framework/Missing \(LC_LOAD_DYLIB\)'
 
-  # patrol's shape: Runner and the plugin framework both weak-link XCTest.
   _fixture_healthy
   _lc LC_LOAD_WEAK_DYLIB @rpath/XCTest.framework/XCTest >>"${tmp}/fx/otool.Runner"
-  _lc LC_LOAD_WEAK_DYLIB @rpath/XCTest.framework/XCTest >>"${tmp}/fx/otool.helper"
-  _case "a weak XCTest absent from the bundle is allowed" 0 \
-    '^\[check_ios_app_loadable\] allowed: Frameworks/helper.framework/helper weak-links @rpath/XCTest.framework/XCTest' \
-    '^\[check_ios_app_loadable\] OK: 4 images, 11 load commands resolved'
+  _case "an absent weak library fails" 1 'FAIL I1: Runner links @rpath/XCTest.framework/XCTest \(LC_LOAD_WEAK_DYLIB\)'
 
+  # Every slice of a universal binary is read, not only the first.
   _fixture_healthy
-  _lc LC_LOAD_DYLIB @rpath/XCTest.framework/XCTest >>"${tmp}/fx/otool.Runner"
-  _case "a strong XCTest absent from the bundle fails" 1 'FAIL I1: Runner links @rpath/XCTest.framework/XCTest \(LC_LOAD_DYLIB\)'
-
-  _fixture_healthy
-  _lc LC_LOAD_WEAK_DYLIB @rpath/Other.framework/Other >>"${tmp}/fx/otool.Runner"
-  _case "any other absent weak library fails" 1 'FAIL I1: Runner links @rpath/Other.framework/Other \(LC_LOAD_WEAK_DYLIB\)'
-
-  # The type comes from each block's own cmd line: a strong XCTest in one
-  # slice of a universal binary is not excused by a weak one in another.
-  _fixture_healthy
-  { printf 'Runner (architecture x86_64):\n'; _lc LC_LOAD_WEAK_DYLIB @rpath/XCTest.framework/XCTest
-    printf 'Runner (architecture arm64):\n'; _lc LC_LOAD_DYLIB @rpath/XCTest.framework/XCTest; } >>"${tmp}/fx/otool.Runner"
-  _case "a strong load in one slice fails beside a weak one in another" 1 'FAIL I1: Runner links @rpath/XCTest.framework/XCTest \(LC_LOAD_DYLIB\)'
+  { printf 'Runner (architecture x86_64):\n'; _lc LC_LOAD_DYLIB @rpath/Flutter.framework/Flutter
+    printf 'Runner (architecture arm64):\n'; _lc LC_LOAD_DYLIB @rpath/Other.framework/Other; } >>"${tmp}/fx/otool.Runner"
+  _case "a load only one slice of a universal binary carries fails" 1 'FAIL I1: Runner links @rpath/Other.framework/Other \(LC_LOAD_DYLIB\)'
 
   _fixture_healthy
   _lc LC_LOAD_DYLIB /Users/runner/work/target/librust_lib_haven.dylib >>"${tmp}/fx/otool.${RUST_FRAMEWORK}"

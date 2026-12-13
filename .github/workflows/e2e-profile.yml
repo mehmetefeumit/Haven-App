@@ -38,7 +38,7 @@
 # rule), with a test-only `/__haven-e2e/` surface for fault injection, a server
 # clock skew and counts-only stats the scenarios read. No lane contacts a
 # production server: the debug-only list override REPLACES the production
-# list (C1), and the egress guard refuses :443.
+# list (C1), and the egress guard drops :443.
 #
 # This lane is a release gate (scripts/ci/check_ci_verdict.sh): it is hermetic
 # and peer-free on the device, and it is the only lane that sees the download
@@ -366,12 +366,13 @@ jobs:
       # Install + grant + drive ONLY — the APK was built above, so this step
       # does no Gradle work and the emulator is the dominant memory consumer.
       #
-      # The network-egress guard (reject outbound TCP 80/443) runs FIRST, INSIDE
+      # The network-egress guard (drop outbound TCP 80/443) runs FIRST, INSIDE
       # this script. The hermetic relay (7777) and blossom (3000) are reached
       # over the host loopback (SLIRP proxies the guest connection through a
       # 127.0.0.1 host socket → matches the guard's `-o lo -j ACCEPT`), so they
       # stay reachable — while any accidental phone-home to a REAL Blossom
-      # server or relay over HTTPS (:443) RSTs and fails the lane. That is
+      # server or relay over HTTPS (:443) cannot connect and fails the lane
+      # at the app's own timeout. That is
       # exactly the property this lane wants: uploads must go ONLY to the
       # hermetic blossom, never to a public host.
       #
@@ -447,7 +448,9 @@ jobs:
       # Tear the egress guard down BEFORE anything that needs outbound HTTPS
       # (artifact upload + cache save both POST over :443). The teardown
       # subcommand also stops the ring-buffer follower and removes the IPv6
-      # chain, neither of which the previous inline commands did.
+      # chain, neither of which the previous inline commands did, and then
+      # prints runner-cancel-cause.sh's one-line reading of the runner's own
+      # cancel lines.
       - name: Remove network egress guard
         if: always()
         run: bash tooling/e2e/ci/setup-network-guard.sh teardown || true
@@ -902,7 +905,9 @@ jobs:
       # Tear the egress guard down BEFORE anything that needs outbound HTTPS
       # (artifact upload + cache save both POST over :443). The teardown
       # subcommand also stops the ring-buffer follower and removes the IPv6
-      # chain, neither of which the previous inline commands did.
+      # chain, neither of which the previous inline commands did, and then
+      # prints runner-cancel-cause.sh's one-line reading of the runner's own
+      # cancel lines.
       - name: Remove network egress guard
         if: always()
         run: bash tooling/e2e/ci/setup-network-guard.sh teardown || true

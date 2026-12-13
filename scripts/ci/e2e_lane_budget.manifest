@@ -50,6 +50,8 @@ xtables-lock6 */ip6tables-w:5#* excluded nothing else holds the xtables lock whi
 # A wall-clock loop (SECONDS < deadline) can run one tick past its bound.
 probe-wait main#1/do_install#1/await_log#*/sleep:1#1 charge PROBE_TIMEOUT + 1
 probe-send main#1/do_install#1/send_probe#*/nc-w:1#1 charge 1
+# `teardown` runs only in each job's own `if: always()` step after the drive.
+runner-diag main#1/do_teardown#1/timeout:RUNNER_DIAG_SECS#1 excluded teardown never runs inside a lane deadline, see above
 
 unit tooling/e2e/ci/app-egress-gate.sh
 # Every guest call is one bounded adb call. `adb root`, then a wall-clock wait

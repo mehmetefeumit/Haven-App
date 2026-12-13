@@ -1,4 +1,4 @@
-/// Stable widget keys for end-to-end automation (Patrol, flutter_test).
+/// Stable widget keys for end-to-end automation (flutter_test).
 ///
 /// Centralised so test code can reference a single source of truth and
 /// widget code reads its key from here rather than inventing strings inline.
@@ -13,7 +13,7 @@ import 'package:flutter/widgets.dart';
 /// return [ValueKey] instances keyed by the caller-supplied identifier.
 ///
 /// This class is part of the test-infrastructure surface. Widget code applies
-/// the keys so that Patrol and [flutter_test] selectors can locate widgets
+/// the keys so that [flutter_test] finders can locate widgets
 /// without brittle text-matching. Non-test production logic must not branch on
 /// key identity.
 abstract final class WidgetKeys {

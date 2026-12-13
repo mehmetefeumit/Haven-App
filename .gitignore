@@ -128,12 +128,6 @@ coverage/
 *.lcov
 **/target/llvm-cov/
 
-# Patrol (E2E test framework) artifacts
-**/patrol/
-**/.patrol/
-patrol_results/
-patrol_screenshots/
-
 # strfry data volume (E2E hermetic relay)
 tooling/e2e/strfry-data/
 
