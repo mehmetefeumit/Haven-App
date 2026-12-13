@@ -729,13 +729,65 @@ The simulator shares the runner's network, and a release-native build knows
 only production relays, so the run must be offline:
 
 `sudo pfctl -E` (token kept, released with `-X`), three rules in the anchor
-`com.apple/haven-launch-gate` — `block return out quick` for new TCP 443 and 80
+`com.apple/haven-launch-gate` — `block drop out quick` for new TCP 443 and 80
 (`flags S/SA`) and UDP 443 — asserted present, pf asserted enabled, and the
 main ruleset asserted to evaluate `com.apple/*`. The main ruleset is never
-reloaded. A probe to github.com must be refused before the first leg and again
-after the last leg that ran, whatever the verdict (a pass, rc 4 or rc 5 is
-offline only if the block held), and the block is released on every exit the
-runner sees and again by the workflow's `if: always()` step.
+reloaded. A probe to github.com must fail to connect within its 10 s bound
+before the first leg and again after the last leg that ran, whatever the
+verdict (a pass, rc 4 or rc 5 is offline only if the block held); a probe that
+connects is rc 3. The block is released on every exit the runner sees and
+again by the workflow's `if: always()` step.
+
+The rules drop, not refuse, because the Actions runner shares the host. Its
+Listener cancels the job when its own new connections fail: a run-service lease
+renewal that fails after a good one dereferences null in its retry
+([actions/runner#4635](https://github.com/actions/runner/issues/4635); the
+fixes, #4671 and #4806, were unmerged at 2026-12-12), and a broker poll that
+fails ten times running ends the message loop, which cancels the job. Either
+ends the drive step with "The operation was canceled." alone and no verdict. A
+refused connect fails each attempt at once, so under `block return` the renewal
+gave up 20–60 s into a refusal; 7 of about 55 gate runs were cancelled
+mid-drive, which the runner's source explains and those runs' logs cannot
+confirm. A dropped SYN hangs each attempt for a minute or more (60 s in the
+upstream report's measurement), so the renewal needs about 320 s of unbroken
+block and the broker path about 13 min, while a passing run's whole drive takes
+4–8 min: a slow run can still be cancelled, far more rarely. What the app meets
+offline changes from a refused connect to one that is never answered; nothing
+is exempted from the block. Revert to `block return` once hosted runners ship a
+release with the fix for #4635.
+
+A cancel still leaves a reading of its cause: after the egress release, `if:
+always()`, the step "Read the runner's cancel cause" runs
+`tooling/e2e/ci/runner-cancel-cause.sh`, shared with any lane that blocks the
+host's egress. It finds the running Listener, takes the runner's root from its
+executable's path (`lsof` on macOS, `/proc` on Linux; `bin` or a self-updated
+runner's `bin.<version>`) and reads every `_diag/Runner_*.log` page for three
+lines the Listener writes before the Worker runs the job's last steps
+(actions/runner v2.338.2):
+
+- `Catch exception during renew runner job <id>` (`JobDispatcher.cs:793`): a
+  run-service lease renewal failed. It is written for the retries before the
+  job's first good renewal too, which cancel nothing; after a good one it is
+  the #4635 path.
+- `… run to finish, cancel any running job.` (`JobDispatcher.cs:217`): the
+  dispatcher began shutting down with a job running, which cancels it. The
+  message loop shuts it down whenever the loop ends (`Runner.cs:857`), a broker
+  poll given up at its tenth error among the ways.
+- `RunServer] Catch exception during request` (`RunnerService.cs:103`): a
+  run-service request failed and another attempt followed. In the Listener that
+  request is a lease renewal, the job message's fetch at the job's start, or a
+  forced failure report, so the line alone does not say which. With no renewal
+  failure beside it, no renewal ran out of attempts: a renewal that met the
+  block and outlasted it leaves exactly this.
+
+It prints one fixed line, `runner diag: lease renewal failure seen|not seen,
+message loop shutdown seen|not seen, run-service request retry seen|not seen`
+(an annotation when either of the first two is seen), or `runner diag: not
+found` when there is no Listener, no log or a log it cannot read — never a
+path, a count or log text (Security Rule 15). It says which lines the log
+holds, not which one cancelled the job. It never fails the job. That the
+Listener and its `_diag` can be found and read from a step on a hosted macOS
+runner is proven only by its first run there.
 
 ### Verdicts, retries, logs
 
