@@ -254,7 +254,7 @@ run_self_test() {
     'notice_cause_latched "${CAUSE_UNKNOWN}" && fail "N:' 'reboot_leg N abrupt' 'start_logcat "${N_LOG}" keep' \
     'wait_for_unproven N' 'user_stop_latched && fail "N:' 'expect_notice N "${N_LOG}"' \
     'wait_for_cause N "${CAUSE_UNKNOWN}"' 'expect_no_ui N' \
-    '=== W:' 'reopen W ' 'become_root W' 'start_logcat "${W_LOG}"' 'wait_for_both_jobs W' 'network_off W' 'stop_app W' \
+    '=== W:' 'reopen W ' 'become_root W' 'start_logcat "${W_LOG}"' 'wait_for_both_jobs W' 'wait_for_watchdog_rearmed W' 'network_off W' 'stop_app W' \
     '(( now > K_SKEW_TO )) || now="${K_SKEW_TO}"' 'advance_clock W ' 'force_run_job W 0 user_stop_latched' 'expect_honoured W ' 'wait_for_no_jobs W' \
     'expect_no_catchup_wake W ' 'network_restore || fail "W:' 'restore_clock || fail "W:' \
     '=== W2:' 'reboot_leg W2 graceful' 'start_logcat "${W2_LOG}" keep' 'expect_quiet W2 ' \
@@ -279,7 +279,7 @@ run_self_test() {
     echo "run-android-resume-stop.sh: self-test FAILED" >&2
     return 1
   fi
-  echo "run-android-resume-stop.sh: self-test passed (echo_log_tail withholds a tail the gate refuses and prints the service's lines before it; the location state keeps no line that carries a position and is echoed only as diag; resume-lane-lib.sh's parsers, network toggle and prefs readers hold against fixtures and a stubbed guest; the gate and the library are sourced, the EXIT trap gates LOG_DIR, turns the network back on, removes the relay counter, puts the clock back and shows a failing leg's log only through the gate, every echo of a captured log is gated first, the manifest is sealed before the trap, and job B's legs run in order: setup K S reopen N reopen W W2 reopen C, S and W2 restarting normally and N suddenly, S's restart right after its Stop, W's watchdog run with the network off)."
+  echo "run-android-resume-stop.sh: self-test passed (echo_log_tail withholds a tail the gate refuses and prints the service's lines before it; the location state keeps no line that carries a position and is echoed only as diag; resume-lane-lib.sh's parsers, network toggle and prefs readers hold against fixtures and a stubbed guest; the gate and the library are sourced, the EXIT trap gates LOG_DIR, turns the network back on, removes the relay counter, puts the clock back and shows a failing leg's log only through the gate, every echo of a captured log is gated first, the manifest is sealed before the trap, and job B's legs run in order: setup K S reopen N reopen W W2 reopen C, S and W2 restarting normally and N suddenly, S's restart right after its Stop, W and C stopping only once the watchdog's first run has ended, W's watchdog run with the network off)."
 }
 
 if [[ "${1:-}" == "--self-test" ]]; then
@@ -455,6 +455,10 @@ main() {
   become_root W
   start_logcat "${W_LOG}"
   wait_for_both_jobs W
+  # The watchdog's immediate first run is over, as in C: left pending, it runs
+  # by itself right after the Stop and latches it before W's own run (run
+  # 49080125421: the catch-up already cancelled when W read the jobs).
+  wait_for_watchdog_rearmed W
   network_off W
   records="$(haven_activity_records)"
   stop_app W
