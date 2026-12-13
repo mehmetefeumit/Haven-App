@@ -276,6 +276,20 @@ that loses the identity — a keystore or secure-storage regression — fails. E
 terminal screen a candidate reaches must then stay up, unattended, for 30 s
 with no crash or ANR.
 
+**The host's egress guard drops, never refuses.** `setup-network-guard.sh`
+blocks TCP 80/443 for every process on the runner while the legs run, and since
+2026-12-12 it drops those connections instead of refusing them with a reset,
+for the reason the iOS gate's pf rules do ("Offline" under iOS below): the
+runner's Listener shares the host, a refused connection fails its lease renewal
+at once, and a renewal that fails after a good one cancels the job
+(actions/runner#4635). A dropped connect hangs each attempt 60 s or more (about
+100 s on Linux by the runner's source), so a renewal needs 320 s or more of
+unbroken block (483 s or more by the source), against 437 s for the longest
+block of a passing guarded job. Nothing is exempted, and the guest is in
+airplane mode either way. The guard's `teardown` step then prints the shared
+cancel reading described there. Revert to the reset once hosted runners ship
+the #4635 fix.
+
 **Reading the screen.** `tooling/e2e/ci/ui-dump.py` reads one `uiautomator
 dump` at a time (UiAutomator sees Flutter's semantics in release builds,
 FLAG_SECURE included). Labels come from the APK's *own* `app_en.arb`: the
@@ -750,7 +764,8 @@ gave up 20–60 s into a refusal; 7 of about 55 gate runs were cancelled
 mid-drive, which the runner's source explains and those runs' logs cannot
 confirm. A dropped SYN hangs each attempt for a minute or more (60 s in the
 upstream report's measurement), so the renewal needs about 320 s of unbroken
-block and the broker path about 13 min, while a passing run's whole drive takes
+block and the broker path close to an hour (each of its ten errors is five
+attempts), while a passing run's whole drive takes
 4–8 min: a slow run can still be cancelled, far more rarely. What the app meets
 offline changes from a refused connect to one that is never answered; nothing
 is exempted from the block. Revert to `block return` once hosted runners ship a
@@ -759,7 +774,9 @@ release with the fix for #4635.
 A cancel still leaves a reading of its cause: after the egress release, `if:
 always()`, the step "Read the runner's cancel cause" runs
 `tooling/e2e/ci/runner-cancel-cause.sh`, shared with any lane that blocks the
-host's egress. It finds the running Listener, takes the runner's root from its
+host's egress; the Android lanes run it from the egress guard's `teardown`,
+after the guard is removed, bounded at 10 s. It finds the running Listener,
+takes the runner's root from its
 executable's path (`lsof` on macOS, `/proc` on Linux; `bin` or a self-updated
 runner's `bin.<version>`) and reads every `_diag/Runner_*.log` page for three
 lines the Listener writes before the Worker runs the job's last steps
@@ -787,7 +804,7 @@ found` when there is no Listener, no log or a log it cannot read — never a
 path, a count or log text (Security Rule 15). It says which lines the log
 holds, not which one cancelled the job. It never fails the job. That the
 Listener and its `_diag` can be found and read from a step on a hosted macOS
-runner is proven only by its first run there.
+or Linux runner is proven only by its first run on each.
 
 ### Verdicts, retries, logs
 

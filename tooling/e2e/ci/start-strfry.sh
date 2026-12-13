@@ -111,7 +111,7 @@ trap on_exit EXIT
 # This is not an optimisation. A lane may legitimately start a relay at a point
 # where outbound HTTPS is already gone: run-b6-location-provider-toggle.sh starts
 # its OWN hermetic strfry in Phase 0, and the egress guard that lane installs
-# REJECTs TCP 443 for the rest of the job. Without this, that pull failed five
+# blocks TCP 443 for the rest of the job. Without this, that pull failed five
 # times and took the lane down while the correct image sat in the local daemon
 # the whole time — reported as "Docker Hub may be unavailable" (CI run
 # 31075503390).
@@ -323,11 +323,11 @@ else
   echo "Pulling strfry image ${IMAGE} (up to ${PULL_ATTEMPTS} attempts)..."
   if ! pull_image; then
     echo "ERROR: failed to pull strfry image after ${PULL_ATTEMPTS} attempts." >&2
-    # Name the self-inflicted cause FIRST: on these lanes a refusal on :443 is
+    # Name the self-inflicted cause FIRST: on these lanes a failure on :443 is
     # far likelier to be our own egress guard than the registry. `sudo -n` so a
     # developer machine gets a clear error instead of a password prompt.
     if sudo -n iptables -C OUTPUT -j HAVEN_E2E_GUARD 2>/dev/null; then
-      echo "  The HAVEN_E2E_GUARD egress guard is INSTALLED and REJECTs" \
+      echo "  The HAVEN_E2E_GUARD egress guard is INSTALLED and drops" \
            "outbound TCP 443 — that, not Docker Hub, is the likely cause." \
            "setup-network-guard.sh must run AFTER every relay a job starts." >&2
     else
