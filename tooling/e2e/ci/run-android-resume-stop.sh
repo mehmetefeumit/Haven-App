@@ -255,8 +255,8 @@ run_self_test() {
     'wait_for_unproven N' 'user_stop_latched && fail "N:' 'expect_notice N "${N_LOG}"' \
     'wait_for_cause N "${CAUSE_UNKNOWN}"' 'expect_no_ui N' \
     '=== W:' 'reopen W ' 'become_root W' 'start_logcat "${W_LOG}"' 'wait_for_both_jobs W' 'wait_for_watchdog_rearmed W' 'network_off W' 'stop_app W' \
-    '(( now > K_SKEW_TO )) || now="${K_SKEW_TO}"' 'advance_clock W ' 'force_run_job W 0 user_stop_latched' 'expect_honoured W ' 'wait_for_no_jobs W' \
-    'expect_no_catchup_wake W ' 'network_restore || fail "W:' 'restore_clock || fail "W:' \
+    'start_logcat "${W_STOP_LOG}"' '(( now > K_SKEW_TO )) || now="${K_SKEW_TO}"' 'advance_clock W ' 'force_run_job W 0 user_stop_latched' 'expect_honoured W "${W_STOP_LOG}"' 'wait_for_no_jobs W' \
+    'expect_no_catchup_wake W "${W_STOP_LOG}"' 'network_restore || fail "W:' 'restore_clock || fail "W:' \
     '=== W2:' 'reboot_leg W2 graceful' 'start_logcat "${W2_LOG}" keep' 'expect_quiet W2 ' \
     'user_stop_latched || fail "W2:' 'expect_jobs W2 0 0' 'expect_no_ui W2' \
     '=== C:' 'become_root C' 'start_logcat "${C_LOG}"' 'reopen C ' 'wait_for_both_jobs C' \
@@ -279,7 +279,7 @@ run_self_test() {
     echo "run-android-resume-stop.sh: self-test FAILED" >&2
     return 1
   fi
-  echo "run-android-resume-stop.sh: self-test passed (echo_log_tail withholds a tail the gate refuses and prints the service's lines before it; the location state keeps no line that carries a position and is echoed only as diag; resume-lane-lib.sh's parsers, network toggle and prefs readers hold against fixtures and a stubbed guest; the gate and the library are sourced, the EXIT trap gates LOG_DIR, turns the network back on, removes the relay counter, puts the clock back and shows a failing leg's log only through the gate, every echo of a captured log is gated first, the manifest is sealed before the trap, and job B's legs run in order: setup K S reopen N reopen W W2 reopen C, S and W2 restarting normally and N suddenly, S's restart right after its Stop, W and C stopping only once the watchdog's first run has ended, W's watchdog run with the network off)."
+  echo "run-android-resume-stop.sh: self-test passed (echo_log_tail withholds a tail the gate refuses and prints the service's lines before it; the location state keeps no line that carries a position and is echoed only as diag; resume-lane-lib.sh's parsers, network toggle and prefs readers hold against fixtures and a stubbed guest; the gate and the library are sourced, the EXIT trap gates LOG_DIR, turns the network back on, removes the relay counter, puts the clock back and shows a failing leg's log only through the gate, every echo of a captured log is gated first, the manifest is sealed before the trap, and job B's legs run in order: setup K S reopen N reopen W W2 reopen C, S and W2 restarting normally and N suddenly, S's restart right after its Stop, W and C stopping only once the watchdog's first run has ended and judging what follows from a capture started after the Stop, W's watchdog run with the network off)."
 }
 
 if [[ "${1:-}" == "--self-test" ]]; then
@@ -291,6 +291,7 @@ readonly RELAY_URL="${HAVEN_E2E_RELAY:-ws://10.0.2.2:7777}"
 readonly S_LOG="${LOG_DIR}/logcat.s.log"
 readonly N_LOG="${LOG_DIR}/logcat.n.log"
 readonly W_LOG="${LOG_DIR}/logcat.w.log"
+readonly W_STOP_LOG="${LOG_DIR}/logcat.w-stop.log"
 readonly W2_LOG="${LOG_DIR}/logcat.w2.log"
 readonly C_LOG="${LOG_DIR}/logcat.c.log"
 readonly C_STOP_LOG="${LOG_DIR}/logcat.c-stop.log"
@@ -463,16 +464,21 @@ main() {
   records="$(haven_activity_records)"
   stop_app W
   expect_jobs W 1 1
+  # A fresh capture, as in C: a catch-up wake the running app made before the
+  # Stop is not this leg's subject (run 49134578180: "FGS alive — skip" three
+  # seconds before it). With the network off, no catch-up can run between the
+  # Stop and this capture.
+  start_logcat "${W_STOP_LOG}"
   now="$(guest_epoch)"
   [[ "${now}" =~ ^[0-9]+$ ]] || fail "W: the guest clock is unreadable."
   # Past any run made while K's control had the clock ahead, too.
   (( now > K_SKEW_TO )) || now="${K_SKEW_TO}"
   advance_clock W "the watchdog's run" "$(( now + SKEW_STEP_SECS ))"
   force_run_job W 0 user_stop_latched \
-    || fail_with_log "${W_LOG}" "W: no watchdog run recorded the user's stop within ${WATCHDOG_TIMEOUT}s."
-  expect_honoured W "${W_LOG}" "${records}"
+    || fail_with_log "${W_STOP_LOG}" "W: no watchdog run recorded the user's stop within ${WATCHDOG_TIMEOUT}s."
+  expect_honoured W "${W_STOP_LOG}" "${records}"
   wait_for_no_jobs W
-  expect_no_catchup_wake W "${W_LOG}"
+  expect_no_catchup_wake W "${W_STOP_LOG}"
   network_restore || fail "W: the guest's network did not come back within ${NET_TIMEOUT}s."
   restore_clock || fail "W: the guest clock could not be put back."
 
