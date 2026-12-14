@@ -51,11 +51,11 @@ readonly FORCE_RUN_ROUND_SECS=4
 # current reading: WorkManager's 15-minute interval, as much again in margin,
 # and a minute.
 readonly SKEW_STEP_SECS=$(( 31 * 60 ))
-# The catch-up's first run is due 10 minutes after it is armed (its 15-minute
-# interval less the plugin's 5-minute flex) and the watchdog's second 15
-# minutes after its first, immediate one: 11 minutes past the start that armed
-# both makes the catch-up alone due.
-readonly CATCHUP_SKEW_SECS=$(( 11 * 60 ))
+# A periodic worker's first run is due when it is enqueued (workmanager 0.10
+# applies no flex) and each later one 15 minutes after the last: a watchdog
+# job held further out than this from the start that armed it has had its
+# immediate first run.
+readonly REARM_MIN_SECS=$(( 10 * 60 ))
 # How close a read-back of the guest clock must be to the time set.
 readonly CLOCK_TOLERANCE_SECS=60
 readonly GEO_SECS=5
@@ -688,7 +688,9 @@ wait_for_no_jobs() {
 
 # wait_for_watchdog_rearmed <leg> — the watchdog's immediate first run since
 # the last start has ended: JobScheduler holds it again, not to run before the
-# guest clock passes REOPENED_AT + CATCHUP_SKEW_SECS, a minute to spare.
+# guest clock passes REOPENED_AT + REARM_MIN_SECS. JobScheduler counts its
+# delay in uptime, so this reads true only while the guest clock has not moved
+# since that start.
 wait_for_watchdog_rearmed() {
   local deadline=$(( SECONDS + WATCHDOG_TIMEOUT )) id dump secs now
   while (( SECONDS < deadline )); do
@@ -699,7 +701,7 @@ wait_for_watchdog_rearmed() {
       secs="$(job_earliest_secs_in "${id}" <<<"${dump}")"
       now="$(guest_epoch)"
       if [[ "${secs}" =~ ^[0-9]+$ && "${now}" =~ ^[0-9]+$ ]] \
-         && (( now + secs > REOPENED_AT + CATCHUP_SKEW_SECS + 60 )); then
+         && (( now + secs > REOPENED_AT + REARM_MIN_SECS )); then
         return 0
       fi
     fi

@@ -330,12 +330,12 @@ jobs:
     # The job cap must clear the SUM of the step caps (e2e-android.yml states
     # the rule): Build the runtime log scanner 10 + Fetch 7 and Install 2 this
     # run's Gradle dependencies + Build the resume test APK 30 + Provision the
-    # Android SDK 11 + the emulator step 156 (derived there) + the uncapped
-    # work below = 219.6 -> 220. That 3.6 is
+    # Android SDK 11 + the emulator step 157 (derived there) + the uncapped
+    # work below = 220.6 -> 221. That 3.6 is
     # e2e-background-catchup's measured worst, which runs the same uncapped
     # steps; re-derive it from this lane's own runs once it has them.
     # job-uncapped-minutes: 3.6 (52 runs, worst 34488512808)
-    timeout-minutes: 220
+    timeout-minutes: 221
     env:
       HAVEN_E2E_RELAY: ws://10.0.2.2:7777
       # Receive path, DECLARED — not inherited. `liveSyncEnabled` defaults to
@@ -492,8 +492,8 @@ jobs:
       # BOUNDS, innermost first: the drive's own timeout and every poll's
       # (resume-lane-lib.sh's constants); the DEADLINE below, which
       # check_e2e_lane_budget.sh holds to the sum of every wait the runner can
-      # reach — 8732 s with its 180 s allowance (`--explain`), within 146m
-      # (8760 s, 28 s spare). Split from e2e_android_resume on 2026-12-12
+      # reach — 8775 s with its 180 s allowance (`--explain`), within 147m
+      # (8820 s, 45 s spare). Split from e2e_android_resume on 2026-12-12
       # with K, W and W2; S, N, C, K's forced catch-up run (the positive
       # control for C), the settle windows after each latch and the reopens
       # before N, W and C came in. The host's
@@ -502,7 +502,7 @@ jobs:
       # (emulator-boot-timeout) + 2 (the action's own setup and teardown, as
       # the M7 lane measured).
       - name: Run the resume stop legs on the emulator
-        timeout-minutes: 156
+        timeout-minutes: 157
         uses: reactivecircus/android-emulator-runner@v2
         env:
           RESUME_EMULATOR_OPTIONS: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
@@ -516,7 +516,7 @@ jobs:
           disable-animations: true
           emulator-boot-timeout: 420
           pre-emulator-launch-script: bash tooling/e2e/ci/require-adb.sh
-          script: bash tooling/e2e/ci/run-with-deadline.sh 146m "e2e-android-resume-stop legs" -- bash tooling/e2e/ci/run-android-resume-stop.sh /tmp/integration-apks/android_resume_setup_test.apk
+          script: bash tooling/e2e/ci/run-with-deadline.sh 147m "e2e-android-resume-stop legs" -- bash tooling/e2e/ci/run-android-resume-stop.sh /tmp/integration-apks/android_resume_setup_test.apk
 
       # `if: always()` and `.log`, not `.txt`: the scan step below runs on every
       # outcome short of a cancellation and refuses an absent file, and the

@@ -40,16 +40,18 @@
 #   W2     a normal restart: the boot starts nothing and posts no notice, the
 #          latch survives it, and neither job is scheduled again.
 #   reopen
-#   C      both jobs armed and the watchdog's first run done; Task Manager's
-#          Stop; the guest clock moved so only the catch-up is due, and its job
-#          force-run: the native gate latches the stop before any Dart runs —
-#          both jobs cancelled, no `[CatchupWorker]` line, and the relay saw no
-#          new connection.
+#   C      the guest's network OFF before Haven is opened, so the catch-up's
+#          first run, due at once, cannot run while sharing does; both jobs
+#          armed and the watchdog's first run done; Task Manager's Stop; the
+#          network back, the catch-up's job run (by itself or forced): the
+#          native gate latches the stop before any Dart runs — both jobs
+#          cancelled, no `[CatchupWorker]` line, and the relay saw no new
+#          connection.
 #
 # WorkManager runs a periodic worker only once it is due (a forced run before
-# then is rescheduled, docs/E2E_TROUBLESHOOTING.md), so K, W and C move the
-# guest clock forward, auto time off; K and W put it back before the next
-# restart, and every exit path does too (cleanup).
+# then is rescheduled, docs/E2E_TROUBLESHOOTING.md), so K and W move the guest
+# clock forward, auto time off, and put it back before the next restart, as
+# every exit path does (cleanup); C's run is its first, due without a move.
 #
 # Every wait is a bounded poll on a positive marker; an absence is read once
 # after the marker that its decision ran, or over a named window (expect_quiet)
@@ -259,19 +261,31 @@ run_self_test() {
     'expect_no_catchup_wake W "${W_STOP_LOG}"' 'network_restore || fail "W:' 'restore_clock || fail "W:' \
     '=== W2:' 'reboot_leg W2 graceful' 'start_logcat "${W2_LOG}" keep' 'expect_quiet W2 ' \
     'user_stop_latched || fail "W2:' 'expect_jobs W2 0 0' 'expect_no_ui W2' \
-    '=== C:' 'become_root C' 'start_logcat "${C_LOG}"' 'reopen C ' 'wait_for_both_jobs C' \
+    '=== C:' 'network_off C' 'start_logcat "${C_LOG}"' 'reopen C ' 'wait_for_both_jobs C' \
     'wait_for_watchdog_rearmed C' 'stop_app C' 'syn_before="$(relay_syns)"' 'start_logcat "${C_STOP_LOG}"' \
-    'advance_clock C ' 'force_run_job C 1 user_stop_latched' 'expect_honoured C ' 'wait_for_no_jobs C' \
+    'network_restore || fail "C:' 'force_run_job C 1 user_stop_latched' 'expect_honoured C ' 'wait_for_no_jobs C' \
     'expect_no_catchup_wake C ' '[[ "${syn_after}" == "${syn_before}" ]]' || fail=1
   # W runs with the guest's network off from before the Stop until after the
-  # stop is honoured, so the catch-up cannot be the run that latched it.
+  # stop is honoured, so the catch-up cannot be the run that latched it; C
+  # turns it off before the start that arms the catch-up and back on only after
+  # the Stop, so the catch-up's first run is the one after the Stop.
   local net_off net_on latched
   net_off="$(grep -nF 'network_off W' <<<"${body}" | cut -d: -f1 | head -n 1)"
   net_on="$(grep -nF 'network_restore || fail "W:' <<<"${body}" | cut -d: -f1 | head -n 1)"
   latched="$(grep -nF 'force_run_job W 0 user_stop_latched' <<<"${body}" | cut -d: -f1 | head -n 1)"
-  if [[ -z "${net_off}" || -z "${net_on}" || -z "${latched}" ]] || (( net_off > latched || net_on < latched )) \
-     || (( $(grep -cE '(^|[^_])network_off ' <<<"${body}") != 1 )); then
-    echo "SELF-TEST FAIL (wiring): W's watchdog run must happen with the network off, and only W turns it off" >&2
+  if [[ -z "${net_off}" || -z "${net_on}" || -z "${latched}" ]] || (( net_off > latched || net_on < latched )); then
+    echo "SELF-TEST FAIL (wiring): W's watchdog run must happen with the network off" >&2
+    fail=1
+  fi
+  local c_off c_start c_stop c_on
+  c_off="$(grep -nF 'network_off C' <<<"${body}" | cut -d: -f1 | head -n 1)"
+  c_start="$(grep -nF 'reopen C ' <<<"${body}" | cut -d: -f1 | head -n 1)"
+  c_stop="$(grep -nF 'stop_app C' <<<"${body}" | cut -d: -f1 | head -n 1)"
+  c_on="$(grep -nF 'network_restore || fail "C:' <<<"${body}" | cut -d: -f1 | head -n 1)"
+  if [[ -z "${c_off}" || -z "${c_start}" || -z "${c_stop}" || -z "${c_on}" ]] || (( c_off > c_start || c_on < c_stop )) \
+     || (( $(grep -cE '(^|[^_])network_off ' <<<"${body}") != 2 )) \
+     || grep -qE '(advance_clock|become_root) C' <<<"${body}"; then
+    echo "SELF-TEST FAIL (wiring): C's network is off from before its start until after its Stop, only W and C turn it off, and C leaves the clock alone" >&2
     fail=1
   fi
 
@@ -279,7 +293,7 @@ run_self_test() {
     echo "run-android-resume-stop.sh: self-test FAILED" >&2
     return 1
   fi
-  echo "run-android-resume-stop.sh: self-test passed (echo_log_tail withholds a tail the gate refuses and prints the service's lines before it; the location state keeps no line that carries a position and is echoed only as diag; resume-lane-lib.sh's parsers, network toggle and prefs readers hold against fixtures and a stubbed guest; the gate and the library are sourced, the EXIT trap gates LOG_DIR, turns the network back on, removes the relay counter, puts the clock back and shows a failing leg's log only through the gate, every echo of a captured log is gated first, the manifest is sealed before the trap, and job B's legs run in order: setup K S reopen N reopen W W2 reopen C, S and W2 restarting normally and N suddenly, S's restart right after its Stop, W and C stopping only once the watchdog's first run has ended and judging what follows from a capture started after the Stop, W's watchdog run with the network off)."
+  echo "run-android-resume-stop.sh: self-test passed (echo_log_tail withholds a tail the gate refuses and prints the service's lines before it; the location state keeps no line that carries a position and is echoed only as diag; resume-lane-lib.sh's parsers, network toggle and prefs readers hold against fixtures and a stubbed guest; the gate and the library are sourced, the EXIT trap gates LOG_DIR, turns the network back on, removes the relay counter, puts the clock back and shows a failing leg's log only through the gate, every echo of a captured log is gated first, the manifest is sealed before the trap, and job B's legs run in order: setup K S reopen N reopen W W2 reopen C, S and W2 restarting normally and N suddenly, S's restart right after its Stop, W and C stopping only once the watchdog's first run has ended and judging what follows from a capture started after the Stop, W's watchdog run with the network off, C's network off from before its start until after its Stop and its clock left alone)."
 }
 
 if [[ "${1:-}" == "--self-test" ]]; then
@@ -492,22 +506,27 @@ main() {
   echo "[W2] PASS: the boot starts nothing, posts no notice, keeps the latch and schedules neither job."
 
   echo "=== C: Task Manager's Stop: the catch-up honours it before any Dart runs ==="
-  become_root C
+  # The network off before the start arms the catch-up: its first run, due at
+  # once, waits for a network, so it is still owed when the network is back
+  # after the Stop, and the clock never moves (run 49141388260: moved past a
+  # first run made at the start, the forced runs came before schedule and
+  # WorkManager never asked the gate).
+  network_off C
   start_logcat "${C_LOG}"
   reopen C "${C_LOG}"
   wait_for_both_jobs C
-  # The watchdog's immediate first run is over and its next one lies past the
-  # clock C sets, so the catch-up is the only run due there.
+  # The watchdog's immediate first run is over and its next is 15 minutes out,
+  # so the catch-up is the only run due.
   wait_for_watchdog_rearmed C
   records="$(haven_activity_records)"
   stop_app C
   expect_jobs C 1 1
   syn_before="$(relay_syns)"
   [[ "${syn_before}" =~ ^[0-9]+$ ]] || fail "C: the relay connection counter is unreadable."
-  # A fresh capture: a catch-up wake the running app made before the Stop is
-  # not this leg's subject.
+  # A fresh capture, then the network back: the catch-up may now run by itself
+  # or be forced, and either run meets the gate.
   start_logcat "${C_STOP_LOG}"
-  advance_clock C "the catch-up's first run" "$(( REOPENED_AT + CATCHUP_SKEW_SECS ))"
+  network_restore || fail "C: the guest's network did not come back within ${NET_TIMEOUT}s."
   force_run_job C 1 user_stop_latched \
     || fail_with_log "${C_STOP_LOG}" "C: no catch-up run recorded the user's stop within ${WATCHDOG_TIMEOUT}s."
   expect_honoured C "${C_STOP_LOG}" "${records}"
