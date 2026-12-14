@@ -32,9 +32,9 @@ class _Calls extends RecursiveAstVisitor<void> {
   final List<String> found = [];
 
   String _arg(ArgumentList list) => list.arguments
-      .whereType<NamedExpression>()
-      .where((a) => a.name.label.name == _argument)
-      .map((a) => a.expression.toSource())
+      .whereType<NamedArgument>()
+      .where((a) => a.name.lexeme == _argument)
+      .map((a) => a.argumentExpression.toSource())
       .join();
 
   @override
