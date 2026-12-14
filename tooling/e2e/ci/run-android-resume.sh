@@ -254,14 +254,14 @@ run_self_test() {
     '=== WU:' 'wait_for_both_jobs WU' 'pref_set_in user_stopped <<<"${prefs}" && fail "WU:' 'stop_app WU' \
     'install_app "${DEVICE}" "${apk}" || fail "WU:' 'wait_for_user_stop WU' 'stop_unproven_latched && fail "WU:' \
     'wait_for_no_jobs WU' 'expect_quiet WU ' \
-    '=== F:' 'reopen F ' 'force_stop F' 'service_foreground && fail "F:' 'install_app "${DEVICE}" "${apk}" || fail "F:' 'package_stopped || fail "F:' \
+    '=== F:' 'reopen F ' 'wait_for_start_runs_over F' 'force_stop F' 'service_foreground && fail "F:' 'install_app "${DEVICE}" "${apk}" || fail "F:' 'package_stopped || fail "F:' \
     'expect_quiet F ' 'package_stopped || fail "F: the stopped state' || fail=1
 
   if (( fail )); then
     echo "run-android-resume.sh: self-test FAILED" >&2
     return 1
   fi
-  echo "run-android-resume.sh: self-test passed (echo_log_tail withholds a tail the gate refuses and prints the service's lines before it; the location state keeps no line that carries a position and is echoed only as diag; resume-lane-lib.sh's parsers, network toggle and prefs readers hold against fixtures and a stubbed guest; the gate and the library are sourced, the EXIT trap gates LOG_DIR, puts the clock back and shows a failing leg's log only through the gate, every echo of a captured log is gated first, the manifest is sealed before the trap, and job A's legs run in order: setup U1 R U2 B1 B2 U3 WU F, both restarts normal)."
+  echo "run-android-resume.sh: self-test passed (echo_log_tail withholds a tail the gate refuses and prints the service's lines before it; the location state keeps no line that carries a position and is echoed only as diag; resume-lane-lib.sh's parsers, network toggle and prefs readers hold against fixtures and a stubbed guest; the gate and the library are sourced, the EXIT trap gates LOG_DIR, puts the clock back and shows a failing leg's log only through the gate, every echo of a captured log is gated first, the manifest is sealed before the trap, and job A's legs run in order: setup U1 R U2 B1 B2 U3 WU F, both restarts normal, F force-stopping only once the start's first runs have ended)."
 }
 
 if [[ "${1:-}" == "--self-test" ]]; then
@@ -428,7 +428,10 @@ main() {
   # stops a running service and only the stopped state can hold the update.
   start_logcat "${LOG_DIR}/logcat.f.log"
   reopen F "${LOG_DIR}/logcat.f.log"
-  force_stop F
+  # The start's first runs are due at once (run 49191000605: a force stop half
+  # a second after it read back not stopped), so the stop waits them out.
+  wait_for_start_runs_over F
+  force_stop F "${LOG_DIR}/logcat.f.log"
   service_foreground && fail "F: the service still runs after the force stop."
   install_app "${DEVICE}" "${apk}" || fail "F: install -r did not complete."
   package_stopped || fail "F: the update cleared the stopped state a force stop set."

@@ -90,7 +90,7 @@ readonly BG_PERM="android.permission.ACCESS_BACKGROUND_LOCATION"
 # WorkManager's and what the platform answered them. A raw tail is other
 # processes' lines.
 # The runners' echo_log_tail prints these first.
-readonly LEG_CONTEXT_RE=' flutter : |FlutterGeolocator|opStatusCode|oblivioustech.*(died|Killing|[Ff]oreground)|gms\.persistent.*(died|Killing)|Start proc [0-9]+:com\.google\.android\.gms\.persistent|WM-(WorkerWrapper|SystemJobScheduler|SystemJobService|ForceStopRunnable|Processor)'
+readonly LEG_CONTEXT_RE=' flutter : |FlutterGeolocator|opStatusCode|oblivioustech.*(died|Killing|[Ff]oreground)|gms\.persistent.*(died|Killing)|Start proc [0-9]+:com\.google\.android\.gms\.persistent|WM-(WorkerWrapper|SystemJobScheduler|SystemJobService|ForceStopRunnable|Processor)|Start proc [0-9]+:com\.oblivioustech|Force stopping com\.oblivioustech'
 readonly LEG_CONTEXT_MAX=200
 # What the platform holds about location when a publishing leg ends, read by
 # save_location_state: the app's location app-ops, and the location service's
@@ -644,12 +644,16 @@ stop_app() {
   fail "${leg}: the service still runs ${STOP_TIMEOUT}s after the app was stopped."
 }
 
-# force_stop <leg> — Settings' Force stop: the package enters the stopped
-# state, read back.
+# force_stop <leg> [<log>] — Settings' Force stop: the package enters the
+# stopped state, read back; a failure shows <log>, which names any start of
+# Haven's that followed.
 force_stop() {
   timeout "${ADB_READ_SECS}" adb -s "${DEVICE}" shell am force-stop "${PKG}" >/dev/null 2>&1 \
     || fail "$1: am force-stop did not complete."
-  package_stopped || fail "$1: the package is not in the stopped state after a force stop."
+  package_stopped && return 0
+  local msg="$1: the package is not in the stopped state after a force stop."
+  [[ -n "${2:-}" ]] && fail_with_log "$2" "${msg}"
+  fail "${msg}"
 }
 
 # job_ids <constrained> — Haven's WorkManager jobs of that kind (haven_job_ids_in).
@@ -710,6 +714,35 @@ wait_for_no_jobs() {
     sleep 2
   done
   fail "$1: the watchdog's or the catch-up's job is still registered ${NOTICE_TIMEOUT}s after the stop latched."
+}
+
+# wait_for_start_runs_over <leg> — both jobs' immediate first runs since the
+# last start have ended: JobScheduler holds each again past REOPENED_AT +
+# REARM_MIN_SECS, so none is dispatched while a force stop is in flight
+# (Android 14 sets the stopped state before it kills the process and cancels
+# the package's jobs only when PACKAGE_RESTARTED arrives; a job bound between
+# the two launches SystemJobService, which clears it). Uptime-counted, like
+# wait_for_watchdog_rearmed.
+wait_for_start_runs_over() {
+  local deadline=$(( SECONDS + WATCHDOG_TIMEOUT )) dump kind id secs now held
+  while (( SECONDS < deadline )); do
+    dump="$(timeout "${ADB_READ_SECS}" adb -s "${DEVICE}" shell dumpsys jobscheduler 2>/dev/null || true)"
+    now="$(guest_epoch)"
+    held=0
+    for kind in 0 1; do
+      id="$(haven_job_ids_in "${kind}" <<<"${dump}" | tr '\n' ' ')"
+      id="${id% }"
+      [[ "${id}" =~ ^[0-9]+$ ]] || continue
+      secs="$(job_earliest_secs_in "${id}" <<<"${dump}")"
+      [[ "${secs}" =~ ^[0-9]+$ && "${now}" =~ ^[0-9]+$ ]] || continue
+      (( now + secs > REOPENED_AT + REARM_MIN_SECS )) && held=$(( held + 1 ))
+    done
+    (( held == 2 )) && return 0
+    sleep 2
+  done
+  echo "--- Haven's WorkManager jobs at the deadline ---" >&2
+  haven_job_lines_in <<<"${dump}" >&2
+  fail "$1: the watchdog's and the catch-up's first runs since the start did not both end within ${WATCHDOG_TIMEOUT}s."
 }
 
 # wait_for_watchdog_rearmed <leg> — the watchdog's immediate first run since
@@ -1005,6 +1038,8 @@ case "${args}" in
   *'shell dumpsys activity services'*) cat "${d}/services" 2>/dev/null ;;
   *'shell dumpsys activity activities'*) cat "${d}/activities" 2>/dev/null ;;
   *'dumpsys location'*) cat "${d}/location" 2>/dev/null ;;
+  *'shell dumpsys jobscheduler'*) cat "${d}/jobs" 2>/dev/null ;;
+  *'shell date +%s'*) cat "${d}/epoch" 2>/dev/null ;;
   *) ;;
 esac
 exit 0
@@ -1183,6 +1218,27 @@ FIXTURES
     RESUME_NET_TIMEOUT=2 bash -c 'set -euo pipefail; source "$1"; NET_OFF=1; network_restore' _ "${BASH_SOURCE[0]}" ) >/dev/null 2>&1 || rc=$?
   (( rc != 0 )) || { echo "SELF-TEST FAIL (network): a network that does not come back passed network_restore" >&2; fail=1; }
   rm -f "${stub}/stuck"
+
+  # A force stop waits for both of the start's first runs to end: a job due
+  # now, or one held to run before REOPENED_AT + REARM_MIN_SECS, keeps it
+  # waiting; both held past it end the wait.
+  echo 1000 > "${stub}/epoch"
+  local held="$(( REARM_MIN_SECS / 60 + 4 ))m0s0ms" early="$(( REARM_MIN_SECS / 60 - 1 ))m0s0ms" jobs
+  for jobs in "none ${held}" "${held} none" "${early} ${held}" "${held} ${early}"; do
+    { dump_job '#u0a190/7' "${SYSTEMJOB_COMPONENT}" 'TIMING_DELAY' "+${jobs% *}"
+      dump_job '#u0a190/8' "${SYSTEMJOB_COMPONENT}" 'TIMING_DELAY CONNECTIVITY' "+${jobs#* }"; } \
+      | sed 's/earliest=+none/earliest=none/' > "${stub}/jobs"
+    rc=0
+    RESUME_WATCHDOG_TIMEOUT=2 PATH="${stub}:${PATH}" \
+      bash -c 'set -euo pipefail; source "$1"; REOPENED_AT=1000; wait_for_start_runs_over T' _ "${BASH_SOURCE[0]}" >/dev/null 2>&1 || rc=$?
+    (( rc != 0 )) || { echo "SELF-TEST FAIL (start runs): watchdog/catch-up held '${jobs}' ended the wait" >&2; fail=1; }
+  done
+  { dump_job '#u0a190/7' "${SYSTEMJOB_COMPONENT}" 'TIMING_DELAY' "+${held}"
+    dump_job '#u0a190/8' "${SYSTEMJOB_COMPONENT}" 'TIMING_DELAY CONNECTIVITY' "+${held}"; } > "${stub}/jobs"
+  rc=0
+  RESUME_WATCHDOG_TIMEOUT=2 PATH="${stub}:${PATH}" \
+    bash -c 'set -euo pipefail; source "$1"; REOPENED_AT=1000; wait_for_start_runs_over T' _ "${BASH_SOURCE[0]}" >/dev/null 2>&1 || rc=$?
+  (( rc == 0 )) || { echo "SELF-TEST FAIL (start runs): both jobs held past the threshold did not end the wait (rc ${rc})" >&2; fail=1; }
 
   # The prefs readers through run-as on the stubbed guest.
   printf '%s\n' '<map>' '    <boolean name="stop_unproven" value="true" />' '    <int name="notice_causes" value="16" />' '</map>' > "${stub}/prefs"
