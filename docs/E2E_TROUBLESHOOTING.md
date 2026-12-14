@@ -1498,20 +1498,60 @@ Play-services reap of failure mode 19 produces. The foreground stream was then
 never re-subscribed, because `LocationAccess` restarted it only on a blocked →
 available transition — a product gap since fixed (failure mode 19, "The
 foreground map recovers too"). B3 (job 141158115196)
-shows a `system_server` death, not a readiness failure.
+shows a `system_server` death, not a readiness failure, which that lane now
+reports as infrastructure (failure mode 15d).
 
 **What it does not cover.** A provider can still go away after the gate: Play
 services restarts its own processes in the first minutes of uptime, taking the
 `fused` provider with it (failure mode 19; B1 prints those deaths as context),
 and on the api-34 image the GNSS HAL can deadlock in `native_stop()` and the
-platform Watchdog then kills `system_server` (B6's `b6_android_system_died`,
-B1's `system_server_restarted`). Neither is a readiness question, and no fix
-waits on either.
+platform Watchdog then kills `system_server` (B6's `b6_android_system_died`;
+B1's and B3's `system_server_restarted`, failure mode 15d). Neither is a
+readiness question, and no fix waits on either.
 
 **If it recurs.** A provider that never comes up in 120 s on a booted emulator
 is the image or the runner, not Haven: re-run once. `scripts/ci/
 check_location_lanes_ready.sh` fails the repo-guards job if a lane that seeds
 `adb emu geo fix` stops sourcing the library or calling `location_ready`.
+
+## Failure mode 15d — `B1-LANE-INFRA` / `B3-LANE-INFRA: the Android system process (system_server) restarted across the drive` (infrastructure)
+
+**Symptom.** The FGS publish (B1) or real-GPS (B3) lane ends rc 75 after its
+drive with
+
+```
+B3-LANE-INFRA: the Android system process (system_server) restarted across the drive, so this run could not observe the product. Re-run the lane; the logcat artifact holds the system's own death record.
+  system-death markers in the captures: DeadSystemException
+  What would have been reported as the finding, kept as EVIDENCE only:
+    <the oracle's finding>
+```
+
+**What it means.** The lane read `system_server`'s pid and
+`sys.system_server.start_count` just before the drive and again after it
+(`tooling/e2e/ci/system-server-lib.sh`; after it, read again for up to
+`SYSTEM_SERVER_SETTLE_SECS`, 20 s, while no `system_server` is running yet),
+and the two reads prove a new process: a changed pid or a higher start count.
+The OS died under the app, so the oracle's finding, still printed as evidence,
+is a consequence and not a product defect. The markers line names which of
+`WATCHDOG KILLING SYSTEM PROCESS`, `FATAL EXCEPTION IN SYSTEM PROCESS` and
+`DeadSystemException` the captures hold, by name only; neither the pid nor the
+count is ever printed (Security Rule 15).
+
+A `DeadSystemException` with no restart proved is NOT this verdict: the
+framework also throws it when binder-buffer exhaustion in the app fails a
+transaction, so such a run stays a product red (`B1-LANE-FAIL` /
+`B3-LANE-FAIL`). So does a failure before the first read, and a read that
+brought nothing back.
+
+**Why it exists.** In B1 (run 44532048143) and B3 (job 141158115196) the
+system process died during the drive and the oracle blamed the app for it.
+
+**If it recurs.** The lane is still red, and rc 75 is special-cased nowhere: it
+is never retried and never read as a pass. Re-run it, and read the logcat
+artifact for the system's death record; one that recurs on the same image is
+the image or the runner (failure mode 15c, "What it does not cover"). B6
+(provider toggle) reaches its own verdict from the logs
+(`b6_android_system_died`) and is not covered here.
 
 ## Failure mode 16 — `Bad state: no wire-journal sentinel ack within 15s` on a run with no recorder
 
