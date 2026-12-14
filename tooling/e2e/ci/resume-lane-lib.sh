@@ -87,9 +87,10 @@ readonly NOTICE_CHANNEL="channel=haven_resume_v1"
 readonly FGS_CLASS="com.pravera.flutter_foreground_task.service.ForegroundService"
 readonly BG_PERM="android.permission.ACCESS_BACKGROUND_LOCATION"
 # What says where a leg stopped: the service's own lines, the location plugin's,
-# and what the platform answered them. A raw tail is other processes' lines.
+# WorkManager's and what the platform answered them. A raw tail is other
+# processes' lines.
 # The runners' echo_log_tail prints these first.
-readonly LEG_CONTEXT_RE=' flutter : |FlutterGeolocator|opStatusCode|oblivioustech.*(died|Killing|[Ff]oreground)|gms\.persistent.*(died|Killing)|Start proc [0-9]+:com\.google\.android\.gms\.persistent'
+readonly LEG_CONTEXT_RE=' flutter : |FlutterGeolocator|opStatusCode|oblivioustech.*(died|Killing|[Ff]oreground)|gms\.persistent.*(died|Killing)|Start proc [0-9]+:com\.google\.android\.gms\.persistent|WM-(WorkerWrapper|SystemJobScheduler|SystemJobService|ForceStopRunnable|Processor)'
 readonly LEG_CONTEXT_MAX=200
 # What the platform holds about location when a publishing leg ends, read by
 # save_location_state: the app's location app-ops, and the location service's
@@ -168,6 +169,20 @@ haven_job_ids_in() {
     /^[^ \t]/ { flush() }
     ours && /Required constraints:/ && /CONNECTIVITY|BATTERY_NOT_LOW/ { constrained = 1 }
     END { flush() }' | sort -un
+}
+
+# haven_job_lines_in — reads `dumpsys jobscheduler` on stdin and prints, for
+# each job of Haven's WorkManager, its id and what JobScheduler holds it on:
+# a failed wait's evidence of which job is missing and why the other waits.
+haven_job_lines_in() {
+  awk -v comp="${SYSTEMJOB_COMPONENT}" '
+    /^[ \t]*JOB [^ ]*u[0-9]+a[0-9]+\/[0-9]+:/ {
+      ours = index($0, comp) > 0
+      if (ours) { id = $0; sub(/^[ \t]*JOB [^ ]*u[0-9]+a[0-9]+\//, "", id); sub(/:.*/, "", id); print "job " id }
+      next
+    }
+    /^[^ \t]/ { ours = 0 }
+    ours && /(Required|Satisfied|Unsatisfied) constraints:|Run time:|Ready:/ { sub(/^[ \t]+/, "  "); print }'
 }
 
 # job_earliest_secs_in <id> — reads `dumpsys jobscheduler` on stdin and prints
@@ -663,16 +678,27 @@ expect_jobs() {
   else [[ -z "${c}" ]] || fail "${leg}: the catch-up's job is registered (job ${c})."; fi
 }
 
-# wait_for_both_jobs <leg> — the watchdog's job and the catch-up's both
-# registered: a task start arms the first natively and the second from Dart,
-# after the gate.
+# wait_for_both_jobs <leg> [<log>] — the watchdog's job and the catch-up's
+# both registered: a task start arms the first natively and the second from
+# Dart, after the gate. A failure names the missing job, prints Haven's jobs
+# and shows <log>, the start's capture, when given.
 wait_for_both_jobs() {
-  local deadline=$(( SECONDS + NOTICE_TIMEOUT ))
+  local deadline=$(( SECONDS + NOTICE_TIMEOUT )) dump w c missing
   while (( SECONDS < deadline )); do
-    [[ -n "$(job_ids 0)" && -n "$(job_ids 1)" ]] && return 0
+    dump="$(timeout "${ADB_READ_SECS}" adb -s "${DEVICE}" shell dumpsys jobscheduler 2>/dev/null || true)"
+    w="$(haven_job_ids_in 0 <<<"${dump}")"
+    c="$(haven_job_ids_in 1 <<<"${dump}")"
+    [[ -n "${w}" && -n "${c}" ]] && return 0
     sleep 2
   done
-  fail "$1: the watchdog's and the catch-up's jobs were not both registered within ${NOTICE_TIMEOUT}s of the start."
+  missing="the watchdog's and the catch-up's jobs were"
+  [[ -n "${w}" ]] && missing="the catch-up's job was"
+  [[ -n "${c}" ]] && missing="the watchdog's job was"
+  echo "--- Haven's WorkManager jobs at the deadline ---" >&2
+  haven_job_lines_in <<<"${dump}" >&2
+  local msg="$1: ${missing} not registered within ${NOTICE_TIMEOUT}s of the start."
+  [[ -n "${2:-}" ]] && fail_with_log "$2" "${msg}"
+  fail "${msg}"
 }
 
 # wait_for_no_jobs <leg> — both jobs gone: the cancel a latched stop issues
@@ -1046,6 +1072,15 @@ $(dump_job "${JOB_NAMESPACE}:u0a190/12" "${SYSTEMJOB_COMPONENT}" 'TIMING_DELAY C
   [[ "${got}" == "11 12 " ]] || { echo "SELF-TEST FAIL (jobs): read '${got}' from the namespace form, want '11 12 '" >&2; fail=1; }
   got="$(haven_job_ids_in 0 <<<"Registered 0 jobs:")$(haven_job_ids_in 1 <<<"Registered 0 jobs:")"
   [[ -z "${got}" ]] || { echo "SELF-TEST FAIL (jobs): read '${got}' with no job registered" >&2; fail=1; }
+  dump="Registered 2 jobs:
+$(dump_job '#u0a190/7' "${SYSTEMJOB_COMPONENT}" 'TIMING_DELAY CONNECTIVITY')
+$(dump_job '#u0a172/9' 'com.other.app/androidx.work.impl.background.systemjob.SystemJobService' 'TIMING_DELAY')
+Job history:"
+  got="$(haven_job_lines_in <<<"${dump}")"
+  if [[ "${got}" != $'job 7\n  Required constraints: TIMING_DELAY CONNECTIVITY [0x90000000]\n  Run time: earliest=none, latest=none, original latest=none' ]]; then
+    echo "SELF-TEST FAIL (job lines): read '${got}', want job 7's id, constraints and run time and nothing of another app's" >&2
+    fail=1
+  fi
 
   # The latches as SharedPreferences writes them, in either tag form; false,
   # absent, another key, the wrong type or an unreadable file is no latch.

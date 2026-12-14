@@ -407,7 +407,7 @@ main() {
   expect_resumed U3 "${LOG_DIR}/logcat.u3.log"
 
   echo "=== WU: Task Manager's Stop, then an update ==="
-  wait_for_both_jobs WU
+  wait_for_both_jobs WU "${LOG_DIR}/logcat.u3.log"
   prefs="$(resume_prefs)"
   pref_set_in user_stopped <<<"${prefs}" && fail "WU: the user-stop latch reads set while sharing runs."
   pref_set_in stop_unproven <<<"${prefs}" && fail "WU: the unproven-end latch reads set while sharing runs."

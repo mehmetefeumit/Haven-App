@@ -161,10 +161,10 @@ user-stop-read wait_for_user_stop/resume_prefs#1/timeout:ADB_READ_SECS#1 within 
 user-stop wait_for_user_stop/sleep:2#1 charge NOTICE_TIMEOUT + ADB_READ_SECS + 2
 unproven-read wait_for_unproven/resume_prefs#1/timeout:ADB_READ_SECS#1 within unproven each read runs inside the loop's own window, which charges the last one
 unproven wait_for_unproven/sleep:2#1 charge NOTICE_TIMEOUT + ADB_READ_SECS + 2
-# The job dump, twice a pass (each kind).
-both-read wait_for_both_jobs/job_ids#1/timeout:ADB_READ_SECS#1 within both each read runs inside the window, which charges the last one
-both-read2 wait_for_both_jobs/job_ids#2/timeout:ADB_READ_SECS#1 charge ADB_READ_SECS once the window holds every pass but the last, whose second read this is
+# The job dump, once a pass (both kinds read from it).
+both-read wait_for_both_jobs/timeout:ADB_READ_SECS#1 within both each read runs inside the window, which charges the last one
 both wait_for_both_jobs/sleep:2#1 charge NOTICE_TIMEOUT + ADB_READ_SECS + 2
+# The job dump, twice a pass (each kind).
 none-read wait_for_no_jobs/job_ids#1/timeout:ADB_READ_SECS#1 within none each read runs inside the window, which charges the last one
 none-read2 wait_for_no_jobs/job_ids#2/timeout:ADB_READ_SECS#1 charge ADB_READ_SECS once the window holds every pass but the last, whose second read this is
 none wait_for_no_jobs/sleep:2#1 charge NOTICE_TIMEOUT + ADB_READ_SECS + 2
