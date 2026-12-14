@@ -207,6 +207,9 @@ final iosLocationPermissionProvider = FutureProvider<IosAuthStatus>((ref) {
 final Provider<CircleService> circleServiceProvider = Provider<CircleService>((
   ref,
 ) {
+  // The registry's own release notification, bounded in Rust.
+  Future<bool> waitForRelease(String dataDir, Duration bound) =>
+      waitForSessionRelease(dataDir: dataDir, timeoutMs: bound.inMilliseconds);
   return NostrCircleService(
     relayService: ref.read(relayServiceProvider),
     // Read at the call, not here: the subscription service's engine factory
@@ -231,9 +234,7 @@ final Provider<CircleService> circleServiceProvider = Provider<CircleService>((
       // errors interpolate remote-authored text, so classifying them would
       // let a circle admin stop the user's background service at will.
       isSessionLive: (dir) => isSessionLive(dataDir: dir),
-      // The registry's own release notification, bounded in Rust.
-      waitForRelease: (dir, bound) =>
-          waitForSessionRelease(dataDir: dir, timeoutMs: bound.inMilliseconds),
+      waitForRelease: waitForRelease,
       // Asked first, on Android: a service that gives the session back is
       // not stopped and restarted for this open.
       yieldRequest: BackgroundLocationManager.sessionYield(
@@ -256,6 +257,8 @@ final Provider<CircleService> circleServiceProvider = Provider<CircleService>((
     // its own liveness-probed reclaim, and must not have a second, ungated one.
     isSessionLive: (dir) => isSessionLive(dataDir: dir),
     forceReleaseLiveSession: forceReleaseLiveSession,
+    // What the pause waits on before it prompts the foreground service.
+    waitForRelease: waitForRelease,
   );
 });
 

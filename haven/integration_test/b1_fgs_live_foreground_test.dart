@@ -114,9 +114,10 @@
 ///   6. delivers a REAL `AppLifecycleState.paused` and CONFIRMS (via a
 ///      bounded poll of real SharedPreferences) that `_onPaused()` ran to
 ///      completion, not merely that the event was dispatched;
-///   7. HOLDS the mounted tree + open manager for [_postPauseHoldDuration]
-///      so the FGS's own publish cycles happen while the contention is
-///      real;
+///   7. waits (bounded by [_firstCycleWait]) for the FGS's first cycle
+///      after the pause, then HOLDS the mounted tree + open manager for
+///      [_postPauseHoldDuration] from there, so the FGS's own publish cycles
+///      happen while the contention is real;
 ///   8. closes the P2a proof window and then holds a SECOND time, for
 ///      [_forcedIdleHoldDuration], during which the shell replaces the
 ///      platform's `fused` provider — the one this app's registration AND
@@ -245,6 +246,10 @@
 ///     that the pause was dispatched). Strictly later and tighter than
 ///     [kPauseDeliveredMarker] if the shell wants the narrowest possible
 ///     window.
+///   * [kFirstBackgroundCycleMarker] (`[b1] FIRST_BACKGROUND_CYCLE`, then
+///     `t+<seconds>` after the pause, or `none`) — printed once the FGS has
+///     stamped its first cycle after the pause, or [_firstCycleWait] passed
+///     with none. The first hold is measured from here.
 ///   * [kHoldCompleteMarker] (`[b1] HOLD_COMPLETE`) — printed the instant the
 ///     FIRST hold ends, so it closes the proof window. The shell OPENS that
 ///     window at the FGS's own `[BackgroundTask] session acquired` line after
@@ -363,6 +368,18 @@ const String kPauseDeliveredMarker = '[b1] PAUSE_DELIVERED';
 /// `_publishCycle`'s gate 3 checks before it will publish.
 const String kHandoffConfirmedMarker = '[b1] HANDOFF_CONFIRMED';
 
+/// Verbatim marker printed once the FGS has stamped its first cycle after the
+/// pause (`kBackgroundLastPublishMsKey`, written at the end of every cycle
+/// that reaches its publish step), followed by `t+<seconds>` from the pause,
+/// or `none` when [_firstCycleWait] passed without one.
+const String kFirstBackgroundCycleMarker = '[b1] FIRST_BACKGROUND_CYCLE';
+
+/// How long this drive waits for that first cycle: one watchdog period, by
+/// which the service's own tick has looked even unprompted, plus one cycle's
+/// bound ([kPublishWakeLockTimeout]).
+final Duration _firstCycleWait =
+    kBackgroundRepeatInterval + kPublishWakeLockTimeout;
+
 /// Verbatim marker closing the proof window: printed the instant the hold ends,
 /// BEFORE the lifecycle is restored to `resumed`.
 ///
@@ -397,15 +414,20 @@ const String kIdlePhaseBeginMarker = '[b1] IDLE_PHASE_BEGIN';
 const String kIdlePhaseEndMarker = '[b1] IDLE_PHASE_END';
 
 /// How long this drive keeps `MapShell` mounted (and `aliceManager` open)
-/// AFTER the confirmed handoff, before it is allowed to return (and the
+/// AFTER the FGS's first cycle ([kFirstBackgroundCycleMarker]), before it is
+/// allowed to return (and the
 /// framework's own post-test teardown unmounts everything — see the class
 /// doc's "The framework unmounts on success" section).
 ///
 /// Sized off the cadence itself, not off the watchdog: the FGS no longer
 /// polls for a publish, it publishes when the platform delivers the fix it
 /// asked for, and the LATEST that can be is one full
-/// [kLocationPublishMaxInterval] after the handoff cycle (the CSPRNG draw's
-/// ceiling). So one max interval plus slack for GPS acquisition, the relay
+/// [kLocationPublishMaxInterval] after that first cycle (the CSPRNG draw's
+/// ceiling). Measured from the first cycle rather than from the handoff,
+/// because a first cycle left to the watchdog lands up to 72 s late and the
+/// window would then hold less than one interval past it; the shell fails
+/// such a run on its own count (`handoff_prompt_verdict`), never on this
+/// hold. So one max interval plus slack for GPS acquisition, the relay
 /// round trip and a loaded CI emulator is exactly "at least one
 /// delivery-driven publish, whatever the draw". The old derivation — two
 /// `kBackgroundRepeatInterval` ticks — described a poll that P2a removed.
@@ -826,6 +848,7 @@ void main() {
         }
       }
 
+      final pausedAt = DateTime.now();
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
       debugPrint('$kPauseDeliveredMarker pid=$pid');
       try {
@@ -847,6 +870,24 @@ void main() {
           pollInterval: const Duration(seconds: 1),
         );
         debugPrint(kHandoffConfirmedMarker);
+
+        // The pause's own ownership write carries the foreground's last
+        // publish, which is older than the pause, so only an FGS cycle stamps
+        // past it. Relative to the pause, never the instant (Log anonymity).
+        DateTime? firstCycle;
+        final firstCycleBy = DateTime.now().add(_firstCycleWait);
+        while (DateTime.now().isBefore(firstCycleBy)) {
+          final stamp = await BackgroundLocationManager.readLastPublishTime();
+          if (stamp != null && stamp.isAfter(pausedAt)) {
+            firstCycle = stamp;
+            break;
+          }
+          await Future<void>.delayed(const Duration(seconds: 1));
+        }
+        final firstCycleDelay = firstCycle == null
+            ? 'none'
+            : 't+${firstCycle.difference(pausedAt).inSeconds}s';
+        debugPrint('$kFirstBackgroundCycleMarker $firstCycleDelay');
 
         // --- PHASE 1: the P2a steady state. The tree stays mounted, the
         // ProviderContainer stays alive, and `aliceManager` stays open for
@@ -938,14 +979,14 @@ void main() {
     },
     // Two holds now, not one: _postPauseHoldDuration (200 s) +
     // _forcedIdleHoldDuration (362 s) = 562 s (9.4 min) of deliberate waiting,
-    // plus at most _broadcastBarrierWait (150 s) before either, leaves 188 s
-    // for the bootstrap, the circle creation and Bob's join — 12 s in run
-    // 34488512808. 15 m rather than 14: the barrier's own bound is 150 s (the
-    // shell reports a barrier only once it EXCEEDS its 120 s), and at 14 m a
-    // slow barrier plus an ordinary bootstrap would end this test HERE, on a
-    // timeout, with the forced-idle hold's 30 s growth as the cause. It stays
+    // plus at most _broadcastBarrierWait (150 s) before either and at most
+    // _firstCycleWait (102 s) between the handoff and the first hold, leaves
+    // 206 s for the bootstrap, the circle creation and Bob's join — 12 s in
+    // run 34488512808. 17 m rather than 15: the first-cycle wait is 102 s,
+    // and at 15 m a slow barrier, a first cycle left to the watchdog and an
+    // ordinary bootstrap would end this test HERE, on a timeout. It stays
     // under the shell's own 20 m drive bound so a wedge is attributed HERE, by
     // this test's own message, rather than by an anonymous outer 124.
-    timeout: const Timeout(Duration(minutes: 15)),
+    timeout: const Timeout(Duration(minutes: 17)),
   );
 }

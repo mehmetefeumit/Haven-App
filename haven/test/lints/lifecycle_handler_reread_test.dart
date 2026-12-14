@@ -709,6 +709,24 @@ void main() {
       );
     });
 
+    test('the prompt the hand-off waits to send stops after its wait', () {
+      expect(
+        _suspensionsIn(source, '_promptWhenSessionFree').awaits,
+        hasLength(1),
+        reason: 'anti-vacuity: the wait for the released session',
+      );
+      expect(
+        _unguardedAwaits(
+          source,
+          method: '_promptWhenSessionFree',
+          isReread: _supersededRead,
+        ),
+        isEmpty,
+        reason: 'a prompt sent after the user came back starts the '
+            "service's cycle under a visible app",
+      );
+    });
+
     test('the resume re-reads the lifecycle after every await', () {
       expect(
         _suspensionsIn(source, '_onResumed').awaits,

@@ -358,6 +358,35 @@ class _InvocationVisitor extends RecursiveAstVisitor<void> {
   void visitComment(Comment node) {}
 }
 
+/// The named arguments of every call or construction of [callee], by name, as
+/// source.
+class _NamedArguments extends RecursiveAstVisitor<void> {
+  _NamedArguments(this.callee);
+
+  final String callee;
+  final Map<String, List<String>> found = {};
+
+  void _collect(ArgumentList arguments) {
+    for (final a in arguments.arguments.whereType<NamedExpression>()) {
+      (found[a.name.label.name] ??= []).add(a.expression.toSource());
+    }
+  }
+
+  @override
+  void visitMethodInvocation(MethodInvocation node) {
+    if (node.methodName.name == callee) _collect(node.argumentList);
+    super.visitMethodInvocation(node);
+  }
+
+  @override
+  void visitInstanceCreationExpression(InstanceCreationExpression node) {
+    if (node.constructorName.type.name.lexeme == callee) {
+      _collect(node.argumentList);
+    }
+    super.visitInstanceCreationExpression(node);
+  }
+}
+
 /// The offsets of every `await` [body] makes itself, in source order.
 class _AwaitOffsets extends RecursiveAstVisitor<void> {
   _AwaitOffsets(this.body);
@@ -1556,60 +1585,112 @@ class _MapShellState {
       resumeBody = body!;
     });
 
-    test('a declined handoff sends no paused signal', () {
+    test("the paused signal is the hand-off's prompt, and nothing else "
+        'sends it', () {
       // S-13. The signal makes the service run its publish cycle AT ONCE, and
-      // that cycle probes for the Rule-14 guard. `_handOffMlsSession()`
-      // returns false when the bounded stop TIMED OUT, i.e. exactly when the
-      // engine's supervisor tasks may still be unwinding while holding it —
-      // so an unconditional signal moves that probe from "≤ 72 s later, once
-      // the teardown has settled" to "now, mid-teardown". The declined path
-      // has already told the user the truth (`fgsNotificationPaused`); it must
-      // not also poke the service.
-      //
-      // The signal lives in the handoff's `announce` callback, which
-      // `MapShell.handOffMlsSession` calls with the handoff result — and not
-      // at all for a user who came back first
-      // (`map_shell_pause_start_test.dart`).
+      // that cycle probes for the Rule-14 guard. `MapShell.handOffMlsSession`
+      // calls its `prompt` only behind a hand-off that completed and once the
+      // released session is free (`map_shell_pause_start_test.dart`), so the
+      // signal must ride that argument: sent from the announcement or from the
+      // pause itself, it reaches a service whose guard a stop still unwinding,
+      // or a call still running on the released handle, holds.
       final handoff = _invocationOf(pausedBlock, '_handOffMlsSession');
       expect(
         _enclosingControlFlow(handoff, pausedBlock),
         ['bgEnabled && Platform.isAndroid'],
-        reason: 'the handoff, and the signal it announces with, must never '
+        reason: 'the handoff, and the signal it prompts with, must never '
             'leave the Android + sharing-on branch, where there is a '
             'foreground service to receive it',
       );
-      final announce =
+      FunctionExpression argument(String name) =>
           handoff.argumentList.arguments
                   .whereType<NamedExpression>()
-                  .singleWhere((a) => a.name.label.name == 'announce')
+                  .singleWhere((a) => a.name.label.name == name)
                   .expression
               as FunctionExpression;
-      final probe = _InvocationVisitor(name: 'signalTask', body: announce.body);
-      announce.body.accept(probe);
+      List<MethodInvocation> signalsIn(FunctionExpression f) {
+        final probe = _InvocationVisitor(name: 'signalTask', body: f.body);
+        f.body.accept(probe);
+        return probe.found;
+      }
+
+      final prompt = argument('prompt');
       expect(
-        probe.found,
+        signalsIn(prompt),
         hasLength(1),
-        reason: 'anti-vacuity: the announcement must carry the signal',
+        reason: 'anti-vacuity: the prompt must carry the signal',
       );
-      final signal = probe.found.single;
       expect(
-        signal.argumentList.arguments.single.toSource(),
+        signalsIn(prompt).single.argumentList.arguments.single.toSource(),
         'kForegroundPausedSignal',
         reason: 'the pause direction sends the paused signal — the resumed one '
             'would cancel the registration the service is about to need',
       );
       expect(
-        _enclosingControlFlow(signal, announce.body),
-        ['handedOff'],
-        reason: 'the signal must be CONTAINED by the handoff result, not '
-            'merely follow it: a signal sent after a declined handoff races '
-            'the reclaim probe against a session that is still tearing down',
+        _enclosingControlFlow(signalsIn(prompt).single, prompt.body),
+        isEmpty,
+        reason: "when to prompt is the hand-off's decision, not the caller's",
+      );
+      expect(
+        signalsIn(argument('announce')),
+        isEmpty,
+        reason: 'the announcement runs before the released session is free',
       );
       expect(
         _invocationsOf(pausedBlock, 'signalTask'),
         isEmpty,
         reason: 'a signal the pause sends itself is one the handoff result '
             'does not decide',
+      );
+    });
+
+    test('the prompt waits on the released session, for its bound, through '
+        'the registry the UI circle service is given', () {
+      final shell = parseString(
+        content: File('lib/src/pages/map_shell.dart').readAsStringSync(),
+      ).unit;
+      final wiring = _NamedArguments('handOffMlsSession');
+      shell.accept(wiring);
+      expect(
+        wiring.found['untilReleased'],
+        ['() => MapShell.untilHandoffReleased(circleService)'],
+        reason: 'one call site, waiting on the circle service the pause '
+            'released',
+      );
+      final bound = _NamedArguments('untilSessionReleased');
+      shell.accept(bound);
+      expect(bound.found['within'], ['kHandoffReleaseWait']);
+
+      final providers = parseString(
+        content: File(
+          'lib/src/providers/service_providers.dart',
+        ).readAsStringSync(),
+      ).unit;
+      final service = _NamedArguments('NostrCircleService');
+      providers.accept(service);
+      expect(
+        service.found['waitForRelease'],
+        ['waitForRelease'],
+        reason: 'unwired, the UI circle service is never free and the pause '
+            'never prompts',
+      );
+      final handover = _NamedArguments('requestSessionHandover');
+      providers.accept(handover);
+      expect(handover.found['waitForRelease'], ['waitForRelease']);
+      final local = providers.declarations
+          .whereType<TopLevelVariableDeclaration>()
+          .expand((d) => d.variables.variables)
+          .singleWhere((v) => v.name.lexeme == 'circleServiceProvider')
+          .initializer!
+          .toSource();
+      expect(
+        local,
+        contains(
+          'Future<bool> waitForRelease(String dataDir, Duration bound) => '
+          'waitForSessionRelease(dataDir: dataDir, timeoutMs: '
+          'bound.inMilliseconds);',
+        ),
+        reason: "the registry's own release notification, bounded in Rust",
       );
     });
 

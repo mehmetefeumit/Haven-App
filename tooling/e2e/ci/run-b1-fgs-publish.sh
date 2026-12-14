@@ -27,7 +27,9 @@
 #   1. ASSERT the drive delivered the lifecycle pause (`[b1] PAUSE_DELIVERED`)
 #      AND that the handoff completed (`[b1] HANDOFF_CONFIRMED`).
 #   2. ASSERT `[BackgroundTask] Initialized (… locationSharing=true)` PRESENT
-#      and `onStart FAILED` ABSENT.
+#      and `onStart FAILED` ABSENT; and (2b) that the session the pause
+#      released was taken by the cycle its prompt started, never left to the
+#      watchdog by a prompt that went unsent or met the session still held.
 #   3. ASSERT `Published to N/M due circle(s)` with N >= 1, WINDOWED to the
 #      handoff→hold-complete span and PARSED, never grepped.
 #   4. ASSERT the publishing PID equals the PID that handed off, and that the
@@ -438,6 +440,13 @@ readonly MARK_LOCSHARING_OK='locationSharing=true'
 # weakening: both prove the same thing, at the two points it can legitimately
 # happen. It is also where the proof window opens (`proof_window_opener`).
 readonly MARK_SESSION_ACQUIRED='[BackgroundTask] session acquired'
+# MapShell's own record that the session its pause released is free, printed
+# just before it prompts the FGS's first cycle, and the reclaim's refusal,
+# which a cycle that finds the session held ends on. Step (2b) reads both. MUST
+# match map_shell.dart and background_location_task.dart VERBATIM; pinned there
+# by `map_shell_pause_start_test.dart` and `background_session_hand_back_test.dart`.
+readonly MARK_PROMPT_FREE='[MapShell] handoff: session free=true'
+readonly MARK_RECLAIM_DECLINED='[BackgroundTask] reclaim: declined'
 readonly MARK_PUBLISHED_PREFIX='[BackgroundTask] Published to '
 readonly MARK_CYCLE_FAILED='[BackgroundTask] Publish cycle FAILED'
 readonly MARK_ONDESTROY='[BackgroundTask] onDestroy'
@@ -627,6 +636,68 @@ proof_window_opener() {
   else
     printf '%s\n' "${MARK_HANDOFF_OK}"
   fi
+}
+
+# Why the FGS's first `session acquired` after `[b1] PAUSE_DELIVERED` came from
+# a cycle the pause did not prompt, for step (2b), with <ms> measured from the
+# pause:
+#
+#   DECLINED|<reason>|<ms>  the prompted cycle met the session held and
+#                           declined, and a later cycle took it (the 69 s
+#                           first publish this step was added for);
+#   UNPROMPTED|<ms>         MapShell never reported the session free, so it
+#                           prompted nothing and a later cycle took it.
+#
+# Nothing when the prompted cycle acquired, when nothing was acquired after
+# the pause (the FGS took the session at `onStart`), or when a prompt was sent
+# and the cycle that took the session was one already running, which drops a
+# prompt. MapShell's line is looked for to the end of the capture: a cycle that
+# starts between the release and the wait's answer takes the session before
+# the line is written. A decline belongs to the latest `cycle trigger=` line
+# before it: cycles are single-flight. The reason is Haven's own fixed text,
+# kept to letters and spaces.
+handoff_prompt_verdict() {
+  awk -v p="${MARK_PAUSE}" -v t="${MARK_TRIGGER_ANY}" -v f="${MARK_PROMPT_FREE}" \
+      -v d="${MARK_RECLAIM_DECLINED}" -v a="${MARK_SESSION_ACQUIRED}" "${AWK_TS_FN}"'
+    BEGIN { split("31 28 31 30 31 30 31 31 30 31 30 31", mlen, " ") }
+    !paused { if (index($0, p)) { paused = 1; t0 = ts($1, $2) }; next }
+    index($0, f) { prompted = 1; next }
+    acquired { next }
+    index($0, t) {
+      trig = substr($0, index($0, t) + length(t)); sub(/[^a-z-].*$/, "", trig)
+      next
+    }
+    index($0, d) && trig == "paused-signal" && reason == "" {
+      reason = substr($0, index($0, d) + length(d))
+      gsub(/[^A-Za-z ]/, "", reason); sub(/^ +/, "", reason); sub(/ +$/, "", reason)
+      next
+    }
+    index($0, a) {
+      if (trig == "paused-signal") exit
+      acquired = 1
+      ms = int((ts($1, $2) - t0) * 1000 + 0.5)
+    }
+    END {
+      if (!acquired) exit
+      if (reason != "") print "DECLINED|" reason "|" ms
+      else if (!prompted) print "UNPROMPTED|" ms
+    }
+  ' "$1" 2>/dev/null || true
+}
+
+# Whole seconds from <window>'s first successful publish to `[b1] HOLD_COMPLETE`
+# in <capture>; nothing when either is missing. Step 7's context for a window
+# with one publish: a hold shorter than one kLocationPublishMaxInterval past it
+# was not owed a second.
+hold_after_first_publish_secs() {
+  local capture="$1" window="$2" first
+  first="$(first_successful_publish_line "${window}")"
+  [[ -n "${first}" ]] || return 0
+  awk -v f="${first}" -v h="${MARK_HOLD_DONE}" "${AWK_TS_FN}"'
+    BEGIN { split("31 28 31 30 31 30 31 31 30 31 30 31", mlen, " ") }
+    !seen { if ($0 == f) { seen = 1; t0 = ts($1, $2) }; next }
+    index($0, h) { printf "%d\n", int(ts($1, $2) - t0); exit }
+  ' "${capture}" 2>/dev/null || true
 }
 
 # Print the PID column of the first line containing <marker>.
@@ -2299,7 +2370,7 @@ run_self_test() {
   # Pinned by EQUALITY, never by a floor: the run used to end with a hard-coded
   # "all N fixtures passed" and no counter, so deleting a case left the message
   # — and the exit code — untouched. Mirrors check_android_location_power.sh.
-  local -r SELF_TEST_FIXTURES=150
+  local -r SELF_TEST_FIXTURES=161
   local tmp fail=0 checked=0 got
   tmp="$(mktemp -d)"
   # shellcheck disable=SC2064
@@ -4540,6 +4611,91 @@ wait ${bound_at:-?}, kill ${kill_at:-?}, wait ${wait_at:-?}, read ${read_at:-?})
     fail=1
   fi
 
+  # (98) Step 2b's verdict on who took the session after the pause. Each case
+  #      is one capture's lines after a common preamble, `~` standing for the
+  #      line's stamp and PID columns; the preamble is an earlier service
+  #      instance's prompt, decline and acquire, none of them this pause's. The
+  #      first is the failing run's order of events: the prompt reached a
+  #      session still held, and the watchdog took it 69 s after the pause.
+  _prompt_case() {
+    local name="$1" line
+    shift
+    {
+      printf '%s\n' "08-02 04:40:00.000  1111  1130 I flutter : [BackgroundTask] cycle trigger=paused-signal"
+      printf '%s\n' "08-02 04:40:00.500  1111  1130 I flutter : [BackgroundTask] reclaim: declined (backoff)"
+      printf '%s\n' "08-02 04:40:30.000  1111  1130 I flutter : [BackgroundTask] cycle trigger=watchdog"
+      printf '%s\n' "08-02 04:40:30.200  1111  1130 I flutter : [BackgroundTask] session acquired"
+      printf '%s\n' "08-02 04:41:00.000  1111  1111 I flutter : ${MARK_PAUSE}"
+      for line in "$@"; do printf '%s\n' "${line/#\~/08-02 04:41:}"; done
+    } > "${tmp}/prompt.${name}.log"
+  }
+  local -r ptrig='  1111  1130 I flutter : [BackgroundTask] cycle trigger='
+  local -r pacq='  1111  1130 I flutter : [BackgroundTask] session acquired'
+  local -r pfree='  1111  1111 I flutter : [MapShell] handoff: session free='
+  _prompt_case declined \
+    "~00.900${pfree}true" "~01.000${ptrig}paused-signal" \
+    "~01.200  1111  1130 I flutter : [BackgroundTask] reclaim: declined, main isolate alive" \
+    "08-02 04:42:09.000${ptrig}watchdog" "08-02 04:42:09.089${pacq}"
+  _prompt_case fixed "~30.000${pfree}true" "~30.100${ptrig}paused-signal" "~30.300${pacq}"
+  _prompt_case onstart "~00.900${pfree}false"
+  _prompt_case unprompted "~00.900${pfree}false" \
+    "08-02 04:42:12.000${ptrig}watchdog" "08-02 04:42:12.500${pacq}"
+  _prompt_case raced "~05.000${ptrig}watchdog" "~05.200${pacq}" "~05.210${pfree}true" \
+    "~05.300${ptrig}paused-signal" \
+    "~05.400  1111  1130 I flutter : [BackgroundTask] reclaim: declined (backoff)"
+  _prompt_case watchdog_declined "~05.000${ptrig}watchdog" \
+    "~05.100  1111  1130 I flutter : [BackgroundTask] reclaim: declined, main isolate alive" \
+    "~05.900${ptrig}delivery" "~06.000${pfree}true" "~06.100${pacq}"
+  _prompt_case line_lost "~05.000${ptrig}paused-signal" "~05.200${pacq}"
+  _prompt_case dropped "~05.000${pfree}true" "~05.010${ptrig}paused-signal" \
+    "~05.020  1111  1130 I flutter : [BackgroundTask] reclaim: declined (backoff)" \
+    "~10.000${ptrig}watchdog" "~10.100${pacq}"
+  _prompt_case later_decline "~05.000${pfree}true" "~05.100${ptrig}paused-signal" \
+    "~05.300${pacq}" "08-02 04:43:20.000${ptrig}watchdog" \
+    "08-02 04:43:20.100  1111  1130 I flutter : [BackgroundTask] reclaim: declined, main isolate alive"
+  local -a prompt_cases=(
+    'declined;DECLINED|main isolate alive|69089;a declined prompt and a watchdog acquire'
+    'fixed;;the prompted cycle acquiring'
+    'onstart;;nothing acquired after the pause'
+    'unprompted;UNPROMPTED|72500;no prompt sent and the watchdog acquiring'
+    'raced;;a watchdog cycle taking the session before the wait answered'
+    'watchdog_declined;;a decline the prompt did not make, and the prompt dropped'
+    'line_lost;;the prompted cycle acquiring, MapShell'"'"'s line not captured'
+    'dropped;DECLINED|backoff|10100;a declined prompt, the reason a backoff'
+    'later_decline;;a decline after the prompted cycle acquired'
+  )
+  local name
+  for ss_case in "${prompt_cases[@]}"; do
+    IFS=';' read -r name want desc <<<"${ss_case}"
+    _case
+    got="$(handoff_prompt_verdict "${tmp}/prompt.${name}.log")"
+    if [[ "${got}" != "${want}" ]]; then
+      echo "SELF-TEST FAIL (98): ${desc}: wanted '${want}', got '${got}'" >&2
+      fail=1
+    fi
+  done
+
+  # (99) Step 7's note: the hold measured from the window's first publish to
+  #      the hold's end, and nothing without a publish to measure from.
+  printf '%s\n' \
+    '08-02 04:41:00.000  1111  1130 I flutter : [BackgroundTask] Published to 0/1 due circle(s) (1 eligible), fetched 0/1 circle(s).' \
+    '08-02 04:41:30.250  1111  1130 I flutter : [BackgroundTask] Published to 1/1 due circle(s) (1 eligible), fetched 1/1 circle(s).' \
+    "08-02 04:42:16.900  1111  1111 I flutter : ${MARK_HOLD_DONE}" > "${tmp}/hold.log"
+  sed '$d' "${tmp}/hold.log" > "${tmp}/hold.window"
+  head -1 "${tmp}/hold.log" > "${tmp}/hold.none.window"
+  _case
+  got="$(hold_after_first_publish_secs "${tmp}/hold.log" "${tmp}/hold.window")"
+  if [[ "${got}" != "46" ]]; then
+    echo "SELF-TEST FAIL (99): 46 s from the first publish to the hold's end, got '${got}'" >&2
+    fail=1
+  fi
+  _case
+  got="$(hold_after_first_publish_secs "${tmp}/hold.log" "${tmp}/hold.none.window")"
+  if [[ -n "${got}" ]]; then
+    echo "SELF-TEST FAIL (99b): no publish, no hold, got '${got}'" >&2
+    fail=1
+  fi
+
   # (68) No coordinate reaches the step log: the injected point is never
   #      echoed, and every `dumpsys location` the lane RUNS either prints
   #      through a filter — the provider names, the position-withholding
@@ -4589,14 +4745,15 @@ readonly TARGET="${2:-integration_test/b1_fgs_live_foreground_test.dart}"
 # or flutter_test's post-test unmount stops the service — see Phase 4). So this
 # bounds arming + BOTH of the drive's holds — the steady-state one (one
 # kLocationPublishMaxInterval plus slack, 200 s: the latest a delivery-driven
-# publish can land after the handoff cycle) and the forced-idle one (362 s: the
+# publish can land after the first background cycle) and the forced-idle one (362 s: the
 # no-fix chain's own length, plus one last pre-arm cycle and the arming round
 # trips, step 8) — plus RustLib/keyring/SQLCipher boot under
 # the emulator's mlock pressure, plus GPS and relay slack, plus the broadcast
-# barrier below. The drive target's own `Timeout` is 15m and fires first with an
-# attributable message; this is the belt. Phase 5 holds no timeouts of its own —
-# by the time it reads, the capture is complete, so it is a set of reads rather
-# than live polls.
+# barrier below, plus the up to 102 s the drive waits for the FGS's first cycle
+# before its steady-state hold. The drive target's own `Timeout` is 17m and
+# fires first with an attributable message; this is the belt. Phase 5 holds no
+# timeouts of its own — by the time it reads, the capture is complete, so it is
+# a set of reads rather than live polls.
 readonly DRIVE_TIMEOUT="${B1_DRIVE_TIMEOUT:-20m}"
 
 # How long SIGKILL follows the drive's SIGTERM at DRIVE_TIMEOUT: a term in
@@ -5245,6 +5402,27 @@ _publishCycle returns immediately and silently forever."
 fi
 echo "  [2/8] FGS initialized with location sharing wired (Rule-14 acquire succeeded)."
 
+# (2b) The session was taken by the cycle the pause PROMPTED. A later cycle
+#      taking it is the first background publish left to the watchdog, up to
+#      a kBackgroundRepeatInterval late; the drive measures its hold from that
+#      first cycle, so without this step such a run would pass on the shifted
+#      window. Both verdicts are the product's: no infrastructure fault makes
+#      a prompt decline or go unsent.
+prompt_verdict="$(handoff_prompt_verdict "${LOGCAT_FILE}")"
+IFS='|' read -r prompt_kind prompt_a prompt_b <<<"${prompt_verdict}"
+case "${prompt_kind}" in
+  DECLINED)
+    fail "the cycle the pause prompted declined to open the released session \
+(reclaim declined: ${prompt_a}), and the session was acquired only by a later cycle \
+$((prompt_b / 1000)) s after the pause: the prompt met the session still held. A \
+product defect, never infrastructure." ;;
+  UNPROMPTED)
+    fail "no cycle was prompted: MapShell never reported the released session free \
+('${MARK_PROMPT_FREE}' absent), so the session was acquired only by a later cycle \
+$((prompt_a / 1000)) s after the pause. A product defect, never infrastructure." ;;
+esac
+echo "  [2b/8] The session was taken by the cycle the pause prompted, or held from onStart."
+
 # (3) Delivery, windowed to the acquire→hold-complete span and PARSED (never
 #     grepped — `Published to 0/1` is P0-1's own signature and contains the
 #     marker). The window OPENS at the FGS's own `session acquired` line after
@@ -5339,8 +5517,17 @@ it), 'Haven:publish' never past its ${WAKE_LOCK_MAX_AGE_SECS} s ceiling."
 
 if ! oracle_out="$(assert_cadence_oracle "${WINDOW}" "${LOGCAT_FILE}")"; then
   echo "${oracle_out}" >&2
+  hold_note=""
+  held="$(hold_after_first_publish_secs "${LOGCAT_FILE}" "${WINDOW}")"
+  if (( $(successful_publish_count "${WINDOW}") < 2 )) && [[ -n "${held}" ]] \
+     && (( held < PUBLISH_MAX_INTERVAL_SECS )); then
+    hold_note=" NOTE: the hold ran only ${held} s past the first background publish, \
+under one kLocationPublishMaxInterval (${PUBLISH_MAX_INTERVAL_SECS} s), so a second \
+delivery-driven publish was not owed inside it. The drive anchors that hold on \
+'[b1] FIRST_BACKGROUND_CYCLE'; read that line first."
+  fi
   fail "the background publish cadence does not match the P2a contract (above).\
-${window_note}"
+${window_note}${hold_note}"
 fi
 echo "${oracle_out}"
 echo "  [7/8] Publishes are delivery-driven and spaced at least \

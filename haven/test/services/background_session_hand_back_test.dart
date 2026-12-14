@@ -27,9 +27,14 @@ import 'dart:async';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:haven/src/constants/location.dart';
+import 'package:haven/src/pages/map_shell.dart';
 import 'package:haven/src/rust/api.dart';
 import 'package:haven/src/services/background_location_manager.dart';
+import 'package:haven/src/services/data_directory_provider.dart';
 import 'package:haven/src/services/mls_session_handover.dart';
+import 'package:haven/src/services/nostr_circle_service.dart';
+import 'package:haven/src/services/subscription_service.dart'
+    show LiveSyncStopOutcome;
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../helpers/log_capture.dart';
@@ -66,6 +71,18 @@ class _SessionRegistry {
   /// Runs inside each release, while the releasing isolate is still in it.
   void Function(String who)? onRelease;
 
+  /// Calls already sent on a handle. Each keeps the slot through a dispose
+  /// until it returns, as the bridge's per-call `Arc` keeps the guard.
+  int callsInFlight = 0;
+  void Function()? _releaseWhenIdle;
+
+  void endCall() {
+    if (--callsInFlight > 0) return;
+    final release = _releaseWhenIdle;
+    _releaseWhenIdle = null;
+    release?.call();
+  }
+
   Completer<bool>? _waiter;
 
   bool get live => holder != null;
@@ -83,13 +100,21 @@ class _SessionRegistry {
         return manager.sealedOutcomeFor(mlsGroupId);
       }
       ..onDispose = () {
-        if (!held) return;
-        held = false;
-        holder = null;
-        released.add(who);
-        onRelease?.call(who);
-        _waiter?.complete(true);
-        _waiter = null;
+        if (!held || _releaseWhenIdle != null) return;
+        void release() {
+          held = false;
+          holder = null;
+          released.add(who);
+          onRelease?.call(who);
+          _waiter?.complete(true);
+          _waiter = null;
+        }
+
+        if (callsInFlight > 0) {
+          _releaseWhenIdle = release;
+        } else {
+          release();
+        }
       };
     holder = who;
     opened.add(who);
@@ -173,6 +198,14 @@ class _Ui {
     manager = null;
     await harness.signal(kForegroundPausedSignal);
   }
+}
+
+/// Where the UI's circle service keeps its store; never opened here.
+class _DataDir implements DataDirectoryProvider {
+  const _DataDir();
+
+  @override
+  Future<String> getDataDirectory() async => 'test-data-dir';
 }
 
 /// A relay service that counts how often its drives in flight are read.
@@ -892,6 +925,132 @@ void main() {
       );
       expect(ui.waits, [handoverTimeout], reason: "the stop's wait alone");
       expect(ui.stops, 1);
+    });
+  });
+
+  group('a pause prompts the service once the session it released is '
+      'free', () {
+    // The release drops this isolate's handle, and frees nothing while a
+    // call already sent on it is running. A prompt sent at the release found
+    // the guard held, declined (this isolate is alive) and left the first
+    // background cycle to the watchdog.
+    test('a read in flight holds the prompt back; its end prompts a cycle '
+        'that opens and publishes, with no reclaim', () async {
+      final harness = await BackgroundTaskHarness.start(injectManager: false);
+      final ui = _Ui(registry, harness)..manager = registry.open('ui');
+      await _stampForeground();
+      var forceReleases = 0;
+      harness.handler
+        ..overrideOpenCircleManager = (() async => registry.open('service'))
+        ..overrideIsSessionLive = (({required String dataDir}) async =>
+            registry.live)
+        ..overrideForceReleaseLiveSession = () async {
+          forceReleases++;
+          return ForceReleaseOutcomeFfi.drained;
+        };
+      harness.location.historicalFix = freshFix();
+      messenger.setMockMethodCallHandler(taskChannel, (call) async {
+        if (call.method == 'sendData') {
+          harness.handler.onReceiveData(call.arguments as Object);
+        }
+        return null;
+      });
+      final bounds = <Duration>[];
+      final circleService = NostrCircleService(
+        relayService: FakeNostrRelayService(),
+        dataDirectoryProvider: const _DataDir(),
+        waitForRelease: (_, bound) {
+          bounds.add(bound);
+          return registry.waitForRelease();
+        },
+      );
+
+      // The roster read the pause found running.
+      registry.callsInFlight = 1;
+      await MapShell.handOffMlsSession(
+        engineStop: Future.value(LiveSyncStopOutcome.stopped),
+        ownershipWrites: [
+          () => BackgroundLocationManager.markForegroundActive(active: false),
+        ],
+        releaseSession: () {
+          ui.manager?.dispose();
+          ui.manager = null;
+          return true;
+        },
+        announce: ({required handedOff}) {},
+        untilReleased: () => MapShell.untilHandoffReleased(circleService),
+        prompt: () =>
+            BackgroundLocationManager.signalTask(kForegroundPausedSignal),
+        superseded: () => false,
+      );
+      await pumpEventQueue();
+
+      expect(registry.holder, 'ui', reason: 'premise: the read holds it');
+      expect(
+        harness.handler.inFlightPublishForTest,
+        isNull,
+        reason: 'a cycle prompted now meets a held guard',
+      );
+      final prefs = await SharedPreferences.getInstance();
+      expect(prefs.getInt(kBackgroundSessionReclaimAtMsKey), isNull);
+
+      registry.endCall();
+      await pumpEventQueue();
+      await harness.handler.inFlightPublishForTest;
+
+      expect(registry.opened, ['ui', 'service']);
+      expect(registry.refused, isEmpty, reason: 'no open met a held slot');
+      expect(registry.holder, 'service');
+      expect(
+        harness.relay.publishedLocations,
+        hasLength(2),
+        reason: 'the prompted cycle published, with no watchdog tick',
+      );
+      expect(harness.location.streamListeners, 1);
+      expect(
+        prefs.getInt(kBackgroundSessionReclaimAtMsKey),
+        isNull,
+        reason: 'no reclaim was attempted',
+      );
+      expect(forceReleases, 0);
+      expect(bounds, [kHandoffReleaseWait]);
+    });
+
+    // The B1 lane tells a prompt that came too early by these lines
+    // (`run-b1-fgs-publish.sh` step 2b), so their text is pinned.
+    test('a prompt that meets the session held ends on the lines the lane '
+        'reads', () async {
+      final harness = await BackgroundTaskHarness.start(injectManager: false);
+      final ui = _Ui(registry, harness)..manager = registry.open('ui');
+      await _stampForeground();
+      harness.handler
+        ..overrideOpenCircleManager = (() async => registry.open('service'))
+        ..overrideIsSessionLive = (({required String dataDir}) async =>
+            registry.live);
+      harness.location.historicalFix = freshFix();
+      registry.callsInFlight = 1;
+      ui.manager?.dispose();
+      ui.manager = null;
+      await BackgroundLocationManager.markForegroundActive(active: false);
+      final log = LogCapture.install();
+
+      harness.handler.onReceiveData(kForegroundPausedSignal);
+      await pumpEventQueue();
+      await harness.handler.inFlightPublishForTest;
+
+      final lines = log.lines.whereType<String>().toList();
+      final trigger = lines.indexOf(
+        '[BackgroundTask] cycle trigger=paused-signal',
+      );
+      expect(trigger, isNonNegative);
+      expect(
+        lines
+            .skip(trigger)
+            .where((l) => l.startsWith('[BackgroundTask] reclaim: declined')),
+        hasLength(1),
+      );
+      expect(lines, isNot(contains('[BackgroundTask] session acquired')));
+      expect(registry.holder, 'ui');
     });
   });
 }

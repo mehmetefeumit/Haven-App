@@ -2447,6 +2447,138 @@ void _handoffTests() {
       });
     });
 
+    group('untilSessionReleased', () {
+      // What the pause waits on before it prompts the foreground service:
+      // the registry's own notification, for this service's store.
+
+      test('asks the registry about its own store, for the bound it is '
+          'given, and answers what the registry answers', () async {
+        for (final answer in const [true, false]) {
+          final asked = <(String, Duration)>[];
+          final service = NostrCircleService(
+            relayService: _StubRelayService(),
+            dataDirectoryProvider: _FixedDataDirectoryProvider(),
+            waitForRelease: (dir, bound) async {
+              asked.add((dir, bound));
+              return answer;
+            },
+          )..releaseForHandoff();
+
+          expect(
+            await service.untilSessionReleased(within: kHandoffEndWait),
+            answer,
+          );
+          expect(asked, [('/haven-test-data', kHandoffEndWait)]);
+        }
+      });
+
+      test('is never free without a registry to ask', () async {
+        final service = NostrCircleService.withInjectedManager(
+          relayService: _StubRelayService(),
+          injectedManager: _FakeManager(),
+        )..releaseForHandoff();
+        expect(
+          await service.untilSessionReleased(within: kHandoffEndWait),
+          isFalse,
+        );
+      });
+
+      test('is never free when the store or the registry cannot be read, and '
+          'logs nothing', () async {
+        const dir = '/data/user/0/planted.example/app_flutter';
+        final log = LogCapture.install();
+        var asked = 0;
+        final unreadable = NostrCircleService(
+          relayService: _StubRelayService(),
+          dataDirectoryProvider: _ThrowingDataDirectoryProvider(),
+          waitForRelease: (_, _) async {
+            asked++;
+            return true;
+          },
+        );
+        final failing = NostrCircleService(
+          relayService: _StubRelayService(),
+          dataDirectoryProvider: _FixedDataDirectoryProvider(),
+          waitForRelease: (_, _) => Future.error(StateError('$dir held')),
+        );
+
+        expect(
+          await unreadable.untilSessionReleased(within: kHandoffEndWait),
+          isFalse,
+        );
+        expect(asked, 0);
+        expect(
+          await failing.untilSessionReleased(within: kHandoffEndWait),
+          isFalse,
+        );
+        expect(log.joined, isEmpty, reason: 'no line, so nothing in one');
+      });
+
+      test('an open in flight at the release is waited out before the '
+          'registry is asked', () async {
+        final open = Completer<void>();
+        var asked = 0;
+        final service = NostrCircleService(
+          relayService: _StubRelayService(),
+          dataDirectoryProvider: _FixedDataDirectoryProvider(),
+          keyringInitializer: () => open.future,
+          isForegrounded: () => false,
+          waitForRelease: (_, _) async {
+            asked++;
+            return true;
+          },
+        );
+        final opening = service.initialize();
+        service.releaseForHandoff();
+        bool? free;
+        unawaited(
+          service
+              .untilSessionReleased(within: kHandoffEndWait)
+              .then((answer) => free = answer),
+        );
+        await pumpEventQueue();
+        expect(asked, 0);
+        expect(free, isNull);
+
+        open.complete();
+        await expectLater(opening, throwsA(isA<CircleServiceException>()));
+        await pumpEventQueue();
+        expect(asked, 1);
+        expect(free, isTrue);
+      });
+
+      test('an open that does not settle is not waited out past the '
+          'bound', () {
+        fakeAsync((async) {
+          var asked = 0;
+          final service = NostrCircleService(
+            relayService: _StubRelayService(),
+            dataDirectoryProvider: _FixedDataDirectoryProvider(),
+            keyringInitializer: () => Completer<void>().future,
+            isForegrounded: () => false,
+            waitForRelease: (_, _) async {
+              asked++;
+              return true;
+            },
+          );
+          unawaited(service.initialize().then((_) {}, onError: (_) {}));
+          service.releaseForHandoff();
+          bool? free;
+          unawaited(
+            service
+                .untilSessionReleased(within: kHandoffEndWait)
+                .then((answer) => free = answer),
+          );
+
+          async.elapse(kHandoffEndWait - const Duration(milliseconds: 1));
+          expect(free, isNull);
+          async.elapse(const Duration(milliseconds: 1));
+          expect(free, isFalse);
+          expect(asked, 0);
+        });
+      });
+    });
+
     test('an in-flight open is not adopted once a handoff latched', () {
       // The adoption itself needs a real `CircleManagerFfi.newInstance`, so it
       // is asserted on the source: the guard must cover the handoff as well as

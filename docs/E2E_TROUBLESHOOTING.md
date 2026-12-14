@@ -2327,6 +2327,49 @@ docs/LAUNCH_GATE.md, "When the runner loses the job inside the egress block".
 * Never widen `HOST_BLOCKED_STEPS` to a step that installs no host-wide block.
   Its fixture fails if you do.
 
+## Failure mode 32 — B1 step 2b: the first background cycle was left to the watchdog
+
+**Symptom.** Lane `E2E FGS Publish (Android)`, oracle step (2b), one of:
+
+```
+FAIL: the cycle the pause prompted declined to open the released session
+(reclaim declined: main isolate alive), and the session was acquired only by a
+later cycle N s after the pause: the prompt met the session still held. A product
+defect, never infrastructure.
+```
+
+```
+FAIL: no cycle was prompted: MapShell never reported the released session free
+('[MapShell] handoff: session free=true' absent), so the session was acquired only by
+a later cycle N s after the pause. A product defect, never infrastructure.
+```
+
+**What it means.** A pause releases the UI isolate's MLS handle, but a call already
+sent on that handle keeps the Rule-14 guard until it returns. MapShell therefore asks
+the registry to report the session free (`NostrCircleService.untilSessionReleased`,
+waiting at most `kHandoffReleaseWait`, one `kBackgroundRepeatInterval`), logs
+`[MapShell] handoff: session free=<bool>`, and only on `true` sends the paused signal
+that starts the service's first cycle (`trigger=paused-signal`). Either verdict means
+the first background publish waited for the 72 s watchdog instead.
+
+* **DECLINED**: the signal was sent and its cycle still found the guard held. The
+  wait answered free while something held the session, or something opened it again
+  between the answer and the cycle. Start at `_promptWhenSessionFree` in
+  `map_shell.dart` and at what ran in the UI isolate between the release and the
+  `cycle trigger=paused-signal` line.
+* **UNPROMPTED**: MapShell logged `free=false` or nothing. `free=false` means the wait
+  ran out, failed or the pause was superseded first: look for a call that outlived
+  the bound, and for a resume in the capture. No line at all means the hand-off was
+  declined (`announce:false`), which steps (1) and (2) report on their own.
+
+Never re-run either to green. Neither is reported when the service took the session at
+`onStart` (nothing to acquire after the pause), or when the prompted cycle was dropped
+because a cycle was already running and that cycle took the session; the verdicts are
+pinned by `--self-test` fixture `(98)`. Step (7)'s cadence failure on a window with one
+publish adds a note when the hold ran less than one `kLocationPublishMaxInterval` past
+that publish; the drive anchors the hold on `[b1] FIRST_BACKGROUND_CYCLE t+Ns`, so read
+that line first.
+
 ## Known coverage gaps
 
 What the app proves through its own UI, beyond the main scenario: in
