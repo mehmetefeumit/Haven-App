@@ -2358,9 +2358,10 @@ the first background publish waited for the 72 s watchdog instead.
   `map_shell.dart` and at what ran in the UI isolate between the release and the
   `cycle trigger=paused-signal` line.
 * **UNPROMPTED**: MapShell logged `free=false` or nothing. `free=false` means the wait
-  ran out, failed or the pause was superseded first: look for a call that outlived
-  the bound, and for a resume in the capture. No line at all means the hand-off was
-  declined (`announce:false`), which steps (1) and (2) report on their own.
+  ran out or failed: look for a call that outlived the bound. No line at all means
+  the pause was superseded during the wait (look for a resume in the capture), the
+  process ended during it (a detach), or the hand-off was declined
+  (`announce:false`), which steps (1) and (2) report on their own.
 
 Never re-run either to green. Neither is reported when the service took the session at
 `onStart` (nothing to acquire after the pause), or when the prompted cycle was dropped
