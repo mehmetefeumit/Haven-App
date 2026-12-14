@@ -131,6 +131,7 @@
 ///   curated PUBLIC pool instead of the hermetic one.
 library;
 
+import 'dart:async' show TimeoutException;
 import 'dart:convert' show jsonDecode;
 import 'dart:io' show HttpClient, ZLibEncoder;
 import 'dart:typed_data' show ByteData, Uint8List;
@@ -956,16 +957,14 @@ bool _isLoopbackUrl(String url) {
 }
 
 /// Waits until [relay] serves a kind-0 authored by [authorHex] that satisfies
-/// [matcher], attributing a timeout to the specific pool member that never
-/// produced it.
-Future<TestRelayEvent> _awaitKind0(
+/// [matcher]: the event, or why that pool member never produced it.
+Future<(TestRelayEvent?, String?)> _awaitKind0(
   TestRelay relay,
   String authorHex,
   bool Function(TestRelayEvent event) matcher,
-  String step,
 ) async {
   try {
-    return await relay.firstWhere(
+    final event = await relay.firstWhere(
       filter: <String, dynamic>{
         'kinds': const <int>[0],
         'authors': <String>[authorHex],
@@ -973,16 +972,16 @@ Future<TestRelayEvent> _awaitKind0(
       matcher: matcher,
       timeout: _kind0WaitDeadline,
     );
+    return (event, null);
   } on Object catch (e) {
-    throw StateError(
-      '[e2e_profile] $step: profile relay '
-      '${logAliasHandle(LogAliasClass.relay, relay.url)} never served a '
-      'matching kind-0 for its author within '
-      '${_kind0WaitDeadline.inSeconds}s. '
-      'Every publish path targets the WHOLE usable pool, so a single lagging '
-      'member means either that relay is not running (check '
-      'start-profile-relays.sh) or the publish fan-out regressed to a '
-      'subset — never a benign timing artifact (${e.runtimeType}).',
+    // TestRelay composes a timeout's message from kinds and buckets alone
+    // (Rule 15); any other error's text is not ours to print.
+    final detail = e is TimeoutException ? e.message : '${e.runtimeType}';
+    return (
+      null,
+      'profile relay ${logAliasHandle(LogAliasClass.relay, relay.url)} never '
+          'served a matching kind-0 for its author within '
+          '${_kind0WaitDeadline.inSeconds}s ($detail)',
     );
   }
 }
@@ -999,12 +998,34 @@ Future<TestRelayEvent> _awaitKind0(
 /// that the production publish path really does fan out to every pool member
 /// (`publish_metadata` returns as soon as ONE relay acks, so "published" alone
 /// would not establish it).
+///
+/// Fails naming every member that never served it, not just the first: a
+/// publish that reached no member, one that missed a member, and a relay that
+/// took it and then dropped it are different faults.
 Future<List<TestRelayEvent>> _awaitKind0AcrossPool(
   List<TestRelay> pool,
   String authorHex,
   bool Function(TestRelayEvent event) matcher,
   String step,
-) => Future.wait(pool.map((r) => _awaitKind0(r, authorHex, matcher, step)));
+) async {
+  final outcomes = await Future.wait(
+    pool.map((r) => _awaitKind0(r, authorHex, matcher)),
+  );
+  final failures = [
+    for (final (_, failure) in outcomes)
+      if (failure != null) failure,
+  ];
+  if (failures.isNotEmpty) {
+    final which = failures.length == pool.length ? 'no' : 'only part of the';
+    final missed = magnitudeBucket(failures.length);
+    final outOf = magnitudeBucket(pool.length);
+    throw StateError(
+      '[e2e_profile] $step: $which pool served the kind-0 ($missed of '
+      '$outOf members did not):\n${failures.join('\n')}',
+    );
+  }
+  return [for (final (event, _) in outcomes) event!];
+}
 
 // =============================================================================
 // Entry point
