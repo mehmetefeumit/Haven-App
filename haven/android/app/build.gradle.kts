@@ -98,9 +98,9 @@ dependencies {
     // zxing-cpp's own Android build to decode them on the device. Replaces
     // mobile_scanner, whose ML Kit decoder brought Google Play services and
     // Firebase into the APK (scripts/ci/check_no_google_services.sh).
-    implementation("androidx.camera:camera-camera2:1.6.2")
-    implementation("androidx.camera:camera-lifecycle:1.6.2")
-    implementation("androidx.camera:camera-view:1.6.2")
+    implementation("androidx.camera:camera-camera2:1.7.0")
+    implementation("androidx.camera:camera-lifecycle:1.7.0")
+    implementation("androidx.camera:camera-view:1.7.0")
     implementation("io.github.zxing-cpp:android:3.1.1")
     // The resume watchdog (ResumeWatchdog.kt), a CoroutineWorker on the main
     // dispatcher, and WorkManager's configuration with CatchupStopGate.kt's
