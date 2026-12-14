@@ -5109,10 +5109,10 @@ impl CircleManagerFfi {
 
 use haven_core::circle::{ProfilePendingState, ProfileSyncOutcome, ProfileSyncReport};
 use haven_core::profile::{
-    build_blank_metadata_event, build_nip09_deletion, download_profile_picture,
-    fetch_profiles_assigned, picture_sync_action, publish_metadata, read_own_profile_on_relays,
-    AssignedFetch, CachedProfile, OwnProfileOnRelays, PendingEdits, PictureSyncAction,
-    ProfileError, ProfileState, PROFILE_INTER_REQ_JITTER_MS,
+    build_profile_retraction, download_profile_picture, fetch_profiles_assigned,
+    picture_sync_action, publish_metadata, read_own_profile_on_relays, AssignedFetch,
+    CachedProfile, OwnProfileOnRelays, PendingEdits, PictureSyncAction, ProfileError, ProfileState,
+    PROFILE_INTER_REQ_JITTER_MS,
 };
 // Only the test modules build a profile row by hand.
 #[cfg(test)]
@@ -6638,13 +6638,12 @@ impl CircleManagerFfi {
             return Ok(());
         }
 
-        // 1. Blank kind-0 republish (supersedes any prior profile). Floor its
-        // `created_at` above the freshest kind-0 we know about — the newer of
-        // (a) the relay's canonical own profile and (b) our local optimistic
-        // cache — so the retraction supersedes even a concurrent OTHER-client
+        // The blank is dated past the freshest kind-0 we know about — the
+        // newer of (a) the relay's canonical own profile and (b) our local
+        // optimistic cache — so it supersedes even a concurrent OTHER-client
         // edit and even when the delete lands in the same second as the last
-        // edit (replaceable-event determinism — otherwise the blank could tie and
-        // the relay keep the old profile, so peers never see the deletion).
+        // edit (otherwise the blank could tie and the relay keep the old
+        // profile, so peers never see the deletion).
         let fetched_prev = fetched.and_then(|cp| u64::try_from(cp.event_created_at).ok());
         let local_prev = self
             .inner
@@ -6653,21 +6652,21 @@ impl CircleManagerFfi {
             .flatten()
             .and_then(|cp| u64::try_from(cp.event_created_at).ok());
         let prev_created_at = [fetched_prev, local_prev].into_iter().flatten().max();
-        let blank =
-            build_blank_metadata_event(&keys, prev_created_at).map_err(redact_profile_err)?;
-        let published = publish_metadata(&relay, &blank, &write_relays)
-            .await
-            .map_err(redact_profile_err)?;
-
-        // 2. Best-effort NIP-09 deletion of the last published kind-0.
-        if let Some(last) = self
+        let last_published = self
             .inner
             .last_published_event(0, "", &own_pk)
             .map_err(redact_profile_err)?
-        {
-            let deletion = build_nip09_deletion(&keys, last.event_id, nostr::Kind::Metadata)
-                .map_err(redact_profile_err)?;
-            // A deletion that no relay honors must not fail the whole op.
+            .map(|last| last.event_id);
+        let retraction = build_profile_retraction(&keys, last_published, prev_created_at)
+            .map_err(redact_profile_err)?;
+        let blank = retraction.blank;
+        // 1. Blank kind-0 republish (supersedes any prior profile).
+        let published = publish_metadata(&relay, &blank, &write_relays)
+            .await
+            .map_err(redact_profile_err)?;
+        // 2. Best-effort NIP-09 deletion of the last published kind-0. A
+        // deletion that no relay honors must not fail the whole op.
+        if let Some(deletion) = retraction.deletion {
             let _ = publish_metadata(&relay, &deletion, &write_relays).await;
         }
 
@@ -23022,6 +23021,140 @@ mod maintenance_real_ffi_tests {
             (held.metadata, held.event_created_at),
             "a blank no relay acknowledged was recorded as the own profile"
         );
+    }
+
+    /// "After a delete, a relay that honours the deletion serves the blank, not
+    /// nothing." The in-process relays apply the deletion's kind-0 coordinate:
+    /// a deletion deletes every kind-0 of the account dated up to and
+    /// including it, and those deleted events are refused if offered again.
+    /// The profile is from an earlier second, the ordinary case. The pool takes
+    /// the blank and then the deletion, as the delete sends them: each relay
+    /// keeps the blank, and a re-send of an owed blank is accepted. These
+    /// relays check a kind-0 they take after a deletion against deleted ids
+    /// alone, so the relay fed the deletion first and the profile saved next
+    /// would be served under any dating; they show the flow end to end, and
+    /// the dating that keeps both on a relay refusing every version not newer
+    /// than a deletion is `build_profile_retraction`'s unit test.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_blank_outlives_the_profiles_deletion_via_real_ffi() {
+        use haven_core::profile::offer_metadata;
+
+        let _keyring_guard = super::SHARED_KEYRING_TEST_LOCK.lock().await;
+        install_test_seams();
+        let keys = Keys::generate();
+        let author = keys.public_key();
+        let dir = DataDir::new("profile_delete_keeps_blank");
+        let circle = CircleManagerFfi::new(dir.as_str(), secret_bytes(&keys))
+            .expect("CircleManagerFfi::new");
+        let relays = reachable_profile_plane(&circle).await;
+        let mut pool = Vec::new();
+        for relay in &relays {
+            pool.push(relay.url().await.to_string());
+        }
+        let fed_relay = MockRelay::run().await.expect("start MockRelay");
+        let fed = vec![fed_relay.url().await.to_string()];
+        let relay = haven_core::relay::RelayManager::new();
+
+        let old = ProfileMetadata::from_metadata(nostr::Metadata::new().display_name("Old"));
+        let earlier = profile_now_secs() - 10;
+        let deleted = haven_core::relay::at_relay_list_clock_for_test(earlier, async {
+            haven_core::profile::build_metadata_event(&keys, &old, None)
+        })
+        .await
+        .expect("sign the profile");
+        let kind_0 = deleted.kind;
+        let everywhere = [pool.clone(), fed.clone()].concat();
+        let offered = offer_metadata(&relay, &deleted, &everywhere)
+            .await
+            .expect("offer the profile");
+        assert_eq!(
+            offered.accepted_by.len(),
+            4,
+            "premise: every relay holds it"
+        );
+        let now = profile_now_secs();
+        circle
+            .inner
+            .upsert_profile(&CachedProfile {
+                pubkey_hex: author.to_hex(),
+                metadata: old,
+                state: ProfileState::Known,
+                event_created_at: i64::try_from(deleted.created_at.as_secs())
+                    .expect("a present-day timestamp"),
+                fetched_at: now,
+            })
+            .expect("cache the profile");
+        circle
+            .inner
+            .record_published_event(0, "", &deleted.id, &author, now)
+            .expect("record its publication");
+
+        circle
+            .delete_my_public_profile(secret_bytes(&keys))
+            .await
+            .expect("delete the public profile");
+
+        let deletion = fetch_by_kind(author, Kind::EventDeletion, &pool[0]).await;
+        assert!(
+            deletion.len() == 1 && deletion[0].tags.coordinates().next().is_some(),
+            "premise: the relay took the deletion, and it names the coordinate"
+        );
+        let deletion = deletion[0].clone();
+        let mut served = Vec::new();
+        for url in &pool {
+            served.extend(fetch_by_kind(author, kind_0, url).await);
+        }
+        assert!(
+            served.len() == 3 && served.iter().all(|event| event.content == "{}"),
+            "every relay serves the blank, and neither nothing nor the profile \
+             ({} kind-0 served)",
+            served.len()
+        );
+        let blank = served.remove(0);
+        let resent = offer_metadata(&relay, &blank, &pool)
+            .await
+            .expect("re-send the blank");
+        assert_eq!(
+            resent.accepted_by.len(),
+            3,
+            "the re-send of an owed blank is never refused as deleted"
+        );
+
+        for (event, what) in [(&deletion, "the deletion"), (&blank, "the blank")] {
+            let fed_one = offer_metadata(&relay, event, &fed)
+                .await
+                .expect("feed the relay");
+            assert_eq!(fed_one.accepted_by, fed, "a relay fed {what} keeps it");
+        }
+        assert!(
+            fetch_by_kind(author, kind_0, &fed[0])
+                .await
+                .iter()
+                .map(|event| event.id)
+                .eq([blank.id]),
+            "a relay that takes the deletion first serves the blank alone"
+        );
+
+        circle
+            .save_my_profile_local(Some("New".to_string()), None)
+            .await
+            .expect("save a name");
+        let synced = circle
+            .sync_my_profile(Some(secret_bytes(&keys)))
+            .await
+            .expect("publish the name");
+        assert_eq!(synced.outcome, ProfileSyncOutcomeFfi::Published);
+        for url in &pool {
+            let served = fetch_by_kind(author, kind_0, url).await;
+            assert!(
+                served.len() == 1
+                    && profile_fields(&served[0])
+                        .get("display_name")
+                        .map(String::as_str)
+                        == Some(r#""New""#),
+                "the profile saved after the delete is served, not swallowed by the deletion"
+            );
+        }
     }
 
     /// A deletion right after the reset reads the pool once too: the read that

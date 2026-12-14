@@ -7147,9 +7147,9 @@
     {
       "id": "INV-P-PROFILE-REMOVAL-IS-NOT-DELETION",
       "title": "Deleting the profile republishes a blank one; a removed photo's hosted file stays",
-      "statement": "delete_my_public_profile republishes a blank kind-0 and best-effort NIP-09-deletes the last kind-0, and issues NO Blossom blob DELETE (no delete helper exists in the profile module); this becomes false only if a Blossom DELETE lands, at which point the copy would understate what Haven does.",
+      "statement": "delete_my_public_profile republishes a blank kind-0 and best-effort NIP-09-deletes the last kind-0, the deletion dated a second before the blank and never after the device clock, so that a relay applying the deletion's kind-0 coordinate serves the blank, not nothing; and it issues NO Blossom blob DELETE (no delete helper exists in the profile module); this becomes false only if a Blossom DELETE lands, at which point the copy would understate what Haven does.",
       "status": "ratcheted",
-      "residual": "No test or guard fails if the blank-republish is removed, and none asserts the absence of a Blossom DELETE. (The internal docs that used to claim a DELETE is issued — SECURITY.md's best-effort-delete bullet and check_profile_privacy_boundaries.sh's CONSENT_GATE_EXEMPT_FNS comment — were both corrected 2026-08-13; do not 'restore consistency' by reinstating the false claim.)",
+      "residual": "No test or guard asserts the absence of a Blossom DELETE. (The internal docs that used to claim a DELETE is issued — SECURITY.md's best-effort-delete bullet and check_profile_privacy_boundaries.sh's CONSENT_GATE_EXEMPT_FNS comment — were both corrected 2026-08-13; do not 'restore consistency' by reinstating the false claim.)",
       "assertion_arb_keys": [],
       "disclosure_arb_keys": [
         "photoHeaderRemoveBody"
@@ -7166,7 +7166,7 @@
         {
           "kind": 5,
           "token": "EventBuilder::delete",
-          "note": "haven-core/src/relay/publishers.rs build_nip09_deletion. Live on the wire but MISSING from CLAUDE.md's protocol table."
+          "note": "haven-core/src/relay/publishers.rs build_nip09_deletion_before, through build_profile_retraction. Live on the wire but MISSING from CLAUDE.md's protocol table."
         }
       ],
       "symbols": [
@@ -7175,11 +7175,24 @@
           "symbol": "build_blank_metadata_event"
         },
         {
+          "file": "haven-core/src/profile/publish.rs",
+          "symbol": "build_profile_retraction"
+        },
+        {
           "file": "haven/rust_builder/src/api.rs",
           "symbol": "delete_my_public_profile"
         }
       ],
-      "tests": [],
+      "tests": [
+        {
+          "file": "haven-core/src/profile/publish.rs",
+          "name": "the_deletion_covers_the_old_profile_and_the_blank_outlives_it"
+        },
+        {
+          "file": "haven/rust_builder/src/api.rs",
+          "name": "the_blank_outlives_the_profiles_deletion_via_real_ffi"
+        }
+      ],
       "guards": [
         "scripts/ci/check_profile_privacy_boundaries.sh"
       ]

@@ -2086,6 +2086,25 @@ scenario's own injected 503). A step names what broke:
 A pass whose upload FAILS on every server is the Rust sync tests' to prove; no
 device step provokes one.
 
+**STEP 5 (blank retraction republish): a pool relay `never served a matching
+kind-0`** (fixed 2026-12-14). The relays served no kind-0 at all after the
+delete. The deletion's kind-5 names the kind-0 coordinate, and a relay that
+applies it deletes every kind-0 of the account dated up to and including the
+kind-5, then refuses those deleted events if offered again. The blank was
+dated `now` and the kind-5, built after it, `now` too, so the kind-5 deleted
+the blank: always, unless the previous kind-0 and the kind-5 fell in one second
+(which floors the blank a second ahead). Seen in jobs 147904453783
+(2026-12-09), 151225582807 and 151258316753 (2026-12-14), all `e2e_profile_ios`:
+its relays are `tooling/e2e/local-relay` (`nostr-database`'s `MemoryDatabase`,
+which applies the coordinate to kind 0). The Android lane's strfry: strfry's
+source at master ignores an `a` tag outside kinds 30000–39999 (`src/events.cpp`,
+`golpe.yaml`); the lane image's version was not checked. Now
+`build_profile_retraction` dates the kind-5 a second before the blank, never
+after the device clock (`the_blank_outlives_the_profiles_deletion_via_real_ffi`). The
+failure line now names every pool member that did not serve the kind-0, with
+`TestRelay`'s own diagnostic of what that relay holds: a red here again is
+product.
+
 **`e2e_profile_android_ui`** (`run-photo-ui-scenario.sh`). Read the
 `::error::photo-ui rc <n>: …` line, then the echoed `--- photo sidecar ---`
 block (`photo-sidecar.log`, uploaded on failure): one line per round,
