@@ -591,6 +591,18 @@ class AppLocalizationsEs extends AppLocalizations {
       'La optimización de batería sigue activada para Haven. Algunos teléfonos la usan para detener el uso compartido en segundo plano sin avisar. Excluye Haven para que el uso compartido siga siendo fiable.';
 
   @override
+  String get locationSettingsAndroidBackgroundRestrictedNote =>
+      'Android está restringiendo el uso de batería de Haven en segundo plano, así que el uso compartido puede detenerse y es posible que no vuelva a empezar por sí solo. Puedes cambiarlo en los ajustes de la app de Haven, en el apartado de batería.';
+
+  @override
+  String get locationSettingsIosBackgroundRefreshNote =>
+      'La actualización en segundo plano está desactivada para Haven, así que es posible que iOS no vuelva a iniciar Haven en segundo plano después de que se cierre.';
+
+  @override
+  String get locationSettingsIosLowPowerNote =>
+      'El modo de bajo consumo está activado. Este modo pausa la actualización en segundo plano, así que es posible que iOS no vuelva a iniciar Haven en segundo plano hasta que se desactive el modo de bajo consumo.';
+
+  @override
   String get locationSettingsErrorSnack => 'Algo salió mal';
 
   @override
@@ -599,11 +611,15 @@ class AppLocalizationsEs extends AppLocalizations {
 
   @override
   String get locationSettingsIntroAndroid =>
-      'El uso compartido continúa aunque deslices Haven fuera del selector de apps. Después de que el teléfono se reinicie o Haven se actualice, el uso compartido vuelve a empezar por sí solo si Haven puede usar tu ubicación todo el tiempo (en Android 10 o versiones anteriores, basta con que pueda usar tu ubicación). De lo contrario, Haven muestra una notificación que puedes tocar para reanudarlo. Si se fuerza la detención de Haven, el uso compartido sigue detenido hasta que lo abras.';
+      'El uso compartido continúa aunque deslices Haven fuera del selector de apps. Después de que el teléfono se reinicie con normalidad o Haven se actualice, el uso compartido vuelve a empezar por sí solo si Haven puede usar tu ubicación todo el tiempo (en Android 10 o versiones anteriores, basta con que pueda usar tu ubicación). Si no puede, o si el teléfono se apaga de repente o sufre un fallo, el uso compartido sigue detenido y Haven muestra una notificación que puedes tocar para reanudarlo. Haven muestra esa notificación solo una vez por cada motivo, no todas las veces. Si usas en Haven las opciones «Detener» o «Forzar detención» de Android, el uso compartido sigue detenido hasta que abras Haven.';
+
+  @override
+  String get locationSettingsIntroAndroidNoUpdateResume =>
+      'El uso compartido continúa aunque deslices Haven fuera del selector de apps. Después de que el teléfono se reinicie con normalidad, el uso compartido vuelve a empezar por sí solo si Haven puede usar tu ubicación todo el tiempo. Si no puede, si Haven se actualiza o si el teléfono se apaga de repente o sufre un fallo, el uso compartido sigue detenido y Haven muestra una notificación que puedes tocar para reanudarlo. Haven muestra esa notificación solo una vez por cada motivo, no todas las veces. Si usas en Haven las opciones «Detener» o «Forzar detención» de Android, el uso compartido sigue detenido hasta que abras Haven.';
 
   @override
   String get locationSettingsIntroIos =>
-      'Con la ubicación en «Siempre», el uso compartido puede volver a empezar por sí solo después de que Haven se cierre, aunque no te hayas movido; iOS decide cuándo, así que no está garantizado. iOS puede reactivar Haven después de que te hayas movido unos cientos de metros, y también cuando actualiza las apps en segundo plano. Después de que el teléfono se reinicie, esto solo ocurre cuando también lo hayas desbloqueado. Con «Cuando se use la app», el uso compartido se detiene cuando Haven se cierra y vuelve a empezar cuando lo abres.';
+      'Con la ubicación en «Siempre», el uso compartido puede volver a empezar por sí solo después de que Haven se cierre, aunque no te hayas movido; iOS decide cuándo, así que no está garantizado. iOS puede reactivar Haven después de que te hayas movido unos cientos de metros, y también cuando actualiza las apps en segundo plano. Si deslizas Haven para cerrarlo, el uso compartido puede volver a empezar por sí solo de todos modos, pero iOS suele esperar a que te hayas movido unos cientos de metros. Después de que el teléfono se reinicie, esto solo ocurre cuando también lo hayas desbloqueado. Con «Cuando se use la app», el uso compartido se detiene cuando Haven se cierra y vuelve a empezar cuando lo abres.';
 
   @override
   String get locationSettingsToggleTitle => 'Compartir en segundo plano';
@@ -625,7 +641,7 @@ class AppLocalizationsEs extends AppLocalizations {
 
   @override
   String locationSettingsAndroidAllTimeNote(String optionLabel) {
-    return 'El permiso de ubicación de Haven no está configurado como «$optionLabel», así que el uso compartido no volverá a empezar por sí solo después de que el teléfono se reinicie o Haven se actualice. En su lugar, Haven mostrará una notificación que puedes tocar para reanudarlo.';
+    return 'El permiso de ubicación de Haven no está configurado como «$optionLabel», así que el uso compartido no volverá a empezar por sí solo después de que el teléfono se reinicie o Haven se actualice. En ese caso, seguirá detenido hasta que abras Haven. Haven te lo recordará con una notificación solo la primera vez.';
   }
 
   @override
@@ -684,7 +700,7 @@ class AppLocalizationsEs extends AppLocalizations {
 
   @override
   String get locationDisclosureBackgroundIos =>
-      'Esta app usa datos de ubicación para permitir el uso compartido con tus círculos incluso cuando Haven está en segundo plano y no lo estás usando. Si la ubicación está en «Siempre», el uso compartido puede volver a empezar por sí solo después de que Haven se cierre, incluso si lo cierras tú y aunque no te hayas movido; iOS decide cuándo, así que no está garantizado. iOS puede reactivar Haven después de que te hayas movido unos cientos de metros, y también cuando actualiza las apps en segundo plano. Después de un reinicio, esto solo ocurre cuando también hayas desbloqueado el teléfono. Con «Cuando se use la app», el uso compartido se detiene cuando Haven se cierra y sigue detenido hasta que vuelvas a abrirlo.';
+      'Esta app usa datos de ubicación para permitir el uso compartido con tus círculos incluso cuando Haven está en segundo plano y no lo estás usando. Si la ubicación está en «Siempre», el uso compartido puede volver a empezar por sí solo después de que Haven se cierre, aunque no te hayas movido; iOS decide cuándo, así que no está garantizado. iOS puede reactivar Haven después de que te hayas movido unos cientos de metros, y también cuando actualiza las apps en segundo plano. Si deslizas Haven para cerrarlo, el uso compartido puede volver a empezar por sí solo de todos modos, pero iOS suele esperar a que te hayas movido unos cientos de metros. Después de un reinicio, esto solo ocurre cuando también hayas desbloqueado el teléfono. Con «Cuando se use la app», el uso compartido se detiene cuando Haven se cierra y sigue detenido hasta que vuelvas a abrirlo.';
 
   @override
   String get locationDisclosureManage =>
@@ -702,7 +718,7 @@ class AppLocalizationsEs extends AppLocalizations {
 
   @override
   String locationBackgroundAllTimeStep(String optionLabel) {
-    return 'A continuación, en la pantalla que abra Android, configura el permiso de ubicación de Haven como «$optionLabel» para que el uso compartido vuelva a empezar por sí solo después de que el teléfono se reinicie o Haven se actualice. Si no lo haces, el uso compartido seguirá funcionando hasta que el teléfono se reinicie o Haven se actualice, y entonces Haven mostrará una notificación que puedes tocar para reanudarlo.';
+    return 'A continuación, en la pantalla que abra Android, configura el permiso de ubicación de Haven como «$optionLabel» para que el uso compartido pueda volver a empezar por sí solo después de que el teléfono se reinicie y, en Android 14 o versiones posteriores, después de que Haven se actualice. Si no lo haces, el uso compartido seguirá funcionando hasta que el teléfono se reinicie o Haven se actualice, y a partir de entonces quedará detenido hasta que abras Haven.';
   }
 
   @override

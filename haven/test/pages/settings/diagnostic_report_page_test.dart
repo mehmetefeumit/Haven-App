@@ -21,6 +21,7 @@ import 'package:haven/src/providers/own_reachability_provider.dart';
 import 'package:haven/src/providers/relay_status_provider.dart';
 import 'package:haven/src/services/circle_service.dart';
 import 'package:haven/src/services/clock_skew_detector.dart';
+import 'package:haven/src/services/ios_background_session_service.dart';
 import 'package:haven/src/test_keys.dart';
 import 'package:haven/src/theme/theme.dart';
 
@@ -35,6 +36,14 @@ const _report = DiagnosticReport(
   backgroundDisclosure: DisclosureState.current,
   batteryOptimization: BatteryOptimization.notApplicable,
   reachability: OwnReachability.ready,
+  iosBackground: IosBackgroundLaunches(
+    backgroundRefresh: IosBackgroundRefresh.available,
+    lowPowerMode: false,
+    lastLocationStart: AgeBucket.underADay,
+    lastRefreshStart: AgeBucket.underAnHour,
+    lastProcessingStart: AgeBucket.never,
+  ),
+  androidSystem: null,
   circles: CountBucket.aFew,
   invitations: CountBucket.none,
   circleCauses: {CircleRecoveryCause.awaitingRelays: CountBucket.one},

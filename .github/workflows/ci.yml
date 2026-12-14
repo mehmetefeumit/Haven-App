@@ -236,7 +236,9 @@ jobs:
   # after an app update, a reboot and a process kill, and posts the resume
   # notice instead when the resume rule refuses (owner-directed 2026-11-26,
   # OD-R2). Separate from the catch-up lane above, whose wakes skip while the
-  # foreground service is alive.
+  # foreground service is alive. One call runs both of the workflow's jobs
+  # (e2e_android_resume, e2e_android_resume_stop), so the verdict's need on it
+  # needs both.
   e2e-android-resume:
     name: E2E Android Resume
     needs: [rust, gradle-deps]
