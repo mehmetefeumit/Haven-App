@@ -1280,6 +1280,14 @@
         {
           "file": "haven/test/services/background_location_task_delivery_cycle_test.dart",
           "name": "the shortest sampled interval is aimed no closer than kLocationPublishMinInterval − kBackgroundFixLeadTime"
+        },
+        {
+          "file": "haven/test/services/background_fix_request_test.dart",
+          "name": "an earlier anchor lands the delivery on the aim and keeps the platform's delay over MIN_REQUEST_DELAY_MS"
+        },
+        {
+          "file": "haven/test/services/background_location_task_delivery_cycle_test.dart",
+          "name": "an early delivery with nothing due re-aims the registration from that delivery, and the circle publishes on the next one"
         }
       ],
       "guards": [

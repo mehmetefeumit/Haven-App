@@ -160,6 +160,12 @@ bool backgroundPublishDisclosureAccepted({
 /// Bounded to ONE recovery per registration that has not proved itself (see
 /// `_scheduleStreamErrorRearm`), so a provider the user has genuinely switched
 /// off cannot turn this into a 5 s re-arm loop.
+///
+/// The recovery restores the delivery-driven cadence only together with the
+/// off-arm re-aim in `_ensureRegistration`: the restarted provider measures
+/// the recovered registration from the fix taken before the reap, so it can
+/// deliver too early to serve the circle, and that registration, kept, next
+/// delivers 90 % of an interval later (CI runs on PRs #112 and #113).
 const Duration kStreamErrorRearmDelay = Duration(seconds: 5);
 
 /// Handles periodic location publishing in the background.
@@ -319,8 +325,11 @@ class BackgroundLocationTaskHandler extends TaskHandler {
   // ignore: cancel_subscriptions
   StreamSubscription<Position>? _fixSub;
 
-  /// What the live registration aims at: the instant the next fix is wanted
-  /// (the earliest due-time minus [kBackgroundFixLeadTime]).
+  /// What the live registration aimed at when it was armed: the instant the
+  /// next fix is wanted (the earliest due-time minus
+  /// [kBackgroundFixLeadTime]). True only until it delivers — after that the
+  /// platform measures from the delivery, which is why `_ensureRegistration`
+  /// also reads [_registeredAt] and [_lastDeliveryAt].
   DateTime? _registeredTarget;
 
   /// Fix time of the last delivery this isolate acted on.
@@ -746,6 +755,8 @@ class BackgroundLocationTaskHandler extends TaskHandler {
       // interrupted nor be dropped. Only when something is actually due: a
       // delivery that beat its circle's due-time has nothing to publish, and
       // re-running the whole cycle for it would cost a roster read per fix.
+      // Nor is such a fix re-aimed: only one after this cycle's own arm gets
+      // here, so its successor is late by at most the rest of the cycle.
       final pending = _deliveryPending;
       _deliveryPending = false;
       final now = _clock();
@@ -851,6 +862,14 @@ class BackgroundLocationTaskHandler extends TaskHandler {
   /// A registration whose aim has not meaningfully moved is KEPT. Re-issuing
   /// it costs a cancel + listen and, on S+, a replay of the fix just
   /// consumed — which would drive another cycle, which would re-register.
+  ///
+  /// Except once it has delivered a NEW fix more than [kRegistrationSlack]
+  /// after it was armed: the platform measures its next delivery from that
+  /// one (the fastest-interval gate, `LocationProviderManager:885-899`), so the
+  /// aim it would be kept for is late by exactly as much. A fix delivered
+  /// early after a Play-services reap is the case — kept, the circle it was
+  /// asked for waited for the watchdog. Both instants are this isolate's own
+  /// clock, never `Position.timestamp`, which a skewed device clock moves.
   Future<void> _ensureRegistration({
     required DateTime earliestDue,
     required DateTime now,
@@ -858,22 +877,40 @@ class BackgroundLocationTaskHandler extends TaskHandler {
   }) async {
     final target = earliestDue.subtract(kBackgroundFixLeadTime);
     final registered = _registeredTarget;
+    final armedAt = _registeredAt;
+    final deliveredAt = _lastDeliveryAt;
+    Duration? offArmGap;
     if (_fixSub != null &&
         !_registrationSuspect &&
         registered != null &&
         registrationIsAligned(registered, target)) {
-      return;
+      final gap = armedAt == null || deliveredAt == null
+          ? null
+          : deliveredAt.difference(armedAt);
+      if (gap == null || gap <= kRegistrationSlack) return;
+      offArmGap = gap;
     }
 
     final interval = nextFixRequestInterval(
       earliestDue: earliestDue,
       now: now,
       plannedPublishStart: plannedPublishStart,
+      // A re-aim's first delivery is measured from the fix just delivered,
+      // not from this plan.
+      anchor: offArmGap == null ? null : deliveredAt,
     );
     await _cancelRegistration();
     final service = _locationService;
     // A stop owes the platform no request: the teardown cancelled the last.
     if (service == null || _shuttingDown) return;
+    if (offArmGap != null) {
+      // Fixed words and an offset from the arm (Rule 15). The B1 oracle binds
+      // it to the arm line below, which is what licenses that arm's short ask.
+      debugPrint(
+        '[BackgroundTask] registration re-aimed (delivered '
+        '${offArmGap.inSeconds}s after the arm)',
+      );
+    }
     _fixSub = service
         .getLocationStream(
           profile: AndroidStreamProfile.backgroundService(interval: interval),
@@ -902,13 +939,13 @@ class BackgroundLocationTaskHandler extends TaskHandler {
           },
         );
     _registeredTarget = target;
-    final armedAt = _clock();
-    _registeredAt = armedAt;
+    final armed = _clock();
+    _registeredAt = armed;
     // The fix's offset from this line, never its instant (Rule 15).
     final fixAt = _newestFixTs;
     final fixOffset = fixAt == null
         ? 'none'
-        : '${fixAt.difference(armedAt).inSeconds}s';
+        : '${fixAt.difference(armed).inSeconds}s';
     debugPrint(
       '[BackgroundTask] registration armed ('
       '${interval.inSeconds}s, fix $fixOffset)',
