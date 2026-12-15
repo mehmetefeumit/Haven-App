@@ -273,10 +273,11 @@ const _: () = assert!(BACKOFF_JITTER_FRACTION_BP < 10_000);
 
 /// First wait (seconds) before the session re-dials an ended live relay.
 ///
-/// Stepped up by half of it every second failed dial: nostr-relay-pool
-/// 0.44.3's own `DEFAULT_RETRY_INTERVAL` and `adjust_retry_interval` rule,
-/// which these pools no longer run (`session::live_relay_options`), so
-/// recovery and radio cost are the ones the pool's retry had.
+/// One more of it is added for every two dials that failed since the relay
+/// last connected: nostr-relay-pool 0.44.3's `DEFAULT_RETRY_INTERVAL` and
+/// step, which these pools no longer run (`session::live_relay_options`).
+/// The pool counted failures over a relay object's whole life, so a relay
+/// that has connected since its failures is dialled sooner here.
 pub const REDIAL_INTERVAL_SECS: u64 = 10;
 
 /// Cap on that wait (seconds): the pool's `MAX_RETRY_INTERVAL`.

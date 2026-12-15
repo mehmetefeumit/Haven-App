@@ -499,8 +499,9 @@ impl RedialSchedule {
 }
 
 /// The wait before the next dial of a relay after `failures` failed dials
-/// since it was last connected, moved by `jitter_secs`: nostr-relay-pool
-/// 0.44.3's own retry schedule (`calculate_retry_interval`).
+/// since it was last connected, moved by `jitter_secs`: the step, cap and
+/// jitter of nostr-relay-pool 0.44.3's retry (`calculate_retry_interval`),
+/// which counted failures over the relay object's whole life.
 pub(crate) fn redial_delay(failures: u32, jitter_secs: i64) -> Duration {
     let base = REDIAL_INTERVAL_SECS
         .saturating_mul(u64::from(failures / 2) + 1)
