@@ -2368,7 +2368,9 @@ docs/LAUNCH_GATE.md, "When the runner loses the job inside the egress block".
 * Never widen `HOST_BLOCKED_STEPS` to a step that installs no host-wide block.
   Its fixture fails if you do.
 
-## Failure mode 32 — resume lane W: `the catch-up's job is not registered.` right after the Stop
+## Failure mode 32 — resume lane W and K: `the … job is not registered.`
+
+### Leg W
 
 **Symptom.** `E2E Android Resume / e2e_android_resume_stop`, leg W:
 
@@ -2401,6 +2403,20 @@ re-registration. Leg F waits for both first runs for a related reason (run
 stopped state), not the same mechanism; C avoids the race by turning the
 network off before its start.
 
+**From source, on the JobScheduler paths read** (AOSP `android14-release`
+`JobSchedulerService`; the ActivityManager side of `cmd activity stop-app` was
+not read). A job running at Task Manager's Stop is marked `USER_UI_STOP` and,
+when the process dies, rescheduled under the same id with the job's own
+initial backoff; it is dropped only if `isUserVisibleJob`, which WorkManager's
+jobs are not. A job not running is demoted and taken out of the pending queue,
+not cancelled (`notePendingUserRequestedAppStopInternal`). That both jobs
+survive the Stop is shown by W's own read: `expect_jobs W 1 1` passed on the
+six other runs. So a job missing at W's read comes, as far as read, from
+WorkManager's own end-of-run window (K's S1); a network-off constraint stop
+that ends a run is one such window, not a separate cause. That it happened
+stays inferred. The wait below lets the first runs end, and their jobs come
+back, before the Stop.
+
 **What the lane does now.** W waits for both first runs
 (`wait_for_start_runs_over W`: both jobs held again past the reopen plus
 `REARM_MIN_SECS`) before its Stop. `expect_jobs` reads the job dump once and
@@ -2424,6 +2440,125 @@ about a re-registration. Unverified: a `Could not create Worker` with no
 `[CatchupWorker]` line would be `CatchupStopGate` declining the run, which
 happens when the verdict it reads is not NONE, and latches that verdict and
 cancels both works in the same run.
+
+### Leg K
+
+**Symptom.** The same job, leg K, on a branch based on main before this
+entry's W fix (run 49509346722, job 152431208133):
+
+```
+[K] PASS: system start, published, no notice.
+[K] guest clock moved 1860s ahead for the catch-up's run.
+RESUME-LANE-FAIL: K: the resume watchdog's job is not registered.
+```
+
+**Established from the job logs.** There is no `[K] force-run round` line: the
+control's two markers were already in `logcat.k.log` when `force_run_job` first
+checked, so the jobs were read within 0.6 s of the clock move, under a second
+after the restarted service was seen publishing. In the two runs compared,
+#150's head and main `bf3fb5e3`, K forced one round, and its PASS, printed just
+after the read, came about 4.4 s after the move. `logcat.k.log` starts before
+the kill, so the run that printed the markers may have been setup's first run,
+in the killed process, or one in the restarted process; that capture is not in
+the job log. In ten runs of this job (49080125421, 49134578180, 49141388260,
+49413622180, 49427145490, 49440033904, 49444997826, 49471762279, 49485451916
+and this one), among the last lines of the setup drive's transcript, its task
+start registers the watchdog as job 0 and the catch-up as job 1 and WorkManager
+starts both first runs; K's kill follows a few adb calls later. In the nine
+that forced K's round, the catch-up was job 3 in six, job 2 in two and job 1 in
+one (49440033904). In run 49141388260's C the catch-up came back under a new
+id after each of 30 forced rounds. Runs that execute do the same: `Worker
+result SUCCESS`, `… executed on JobScheduler`, `WM-GreedyScheduler: Cancelling
+work ID`, then `WM-SystemJobScheduler: Scheduling work ID … Job ID <new>`, for
+the watchdog (job 1 to 2) and the catch-up (0 to 3) in run 49494517604 and the
+catch-up (0 to 1) in run 49144431863 (job 151258316741), both the profile UI
+lane. In run 49440033904 K's round found the catch-up still job 1 about 86 s
+after K began, and the run it forced printed the control's markers within
+4.6 s, so no catch-up run had reached its Dart since K's capture began.
+
+**S1, a run's end leaves a gap, from the job logs.** In the lines above, a
+run's end cancels the work's job and schedules the work again under a new id;
+between the two the job is not in the list. That the dispatch ends
+(`jobFinished`) before the reschedule is the order the lines show, not one the
+source read guarantees, and the new id is the logs' evidence too: on
+`androidx-main`, `SystemJobScheduler.cancel` removes the work's `SystemIdInfo`
+only while it still finds pending jobs for it, so by that source a job its
+dispatch already removed could come back under its old id. A run that
+`GreedyScheduler` starts in the app's process ends with the same cancel and
+reschedule, with no `jobFinished` involved.
+
+**From source.** Read from androidx `androidx-main` work-runtime; the app
+resolves 2.11.2 (`haven/android/app/build.gradle.kts`), whose own sources were
+not read, so where the two could differ the job logs above are the evidence.
+JobScheduler from AOSP `android14-release`.
+
+- *S2, the kill leaves no gap.* A SIGKILL while a job runs:
+  `JobServiceContext.onServiceDisconnected` →
+  `closeAndCleanupJobLocked(reschedule=true)` →
+  `getRescheduleJobForFailureLocked` keeps the job under the same id. It is due
+  now only after the first system stop (the backoff counts failures plus
+  system stops over three, zero for the first). WorkManager starts on demand
+  in the restarted process (the manifest removes `WorkManagerInitializer`),
+  and `ForceStopRunnable.cleanUp()` sets RUNNING work back to ENQUEUED and
+  schedules it again under the same `SystemIdInfo` id, replacing the job in
+  place; a job replaced while it is executing has that dispatch stopped, and
+  that dispatch's end then opens S1's gap.
+- *S4, the clock move starts runs, indirectly.* Moving the wall clock changes
+  no registration by itself: JobScheduler's delays count elapsed realtime, and
+  neither Haven's manifest nor its plugins' declares a `TIME_SET` receiver.
+  WorkManager's own `RescheduleReceiver` does receive it: with WorkManager
+  initialised, as it is by K's move (the restarted task armed both works), it
+  does nothing beyond `setReschedulePendingResult`; were it not, it would
+  initialise WorkManager, which runs `ForceStopRunnable`. But
+  `GreedyScheduler` and `WorkerWrapper` judge whether a run is due by the wall
+  clock. After K's 1860 s move, any `Schedulers.schedule` pass, such as the
+  one at the end of a catch-up run, hands `GreedyScheduler` the watchdog, now
+  due, and it runs in the app's process at once, while its JobScheduler job
+  still shows `earliest=+` about 13 minutes out; that run's end then opens
+  S1's gap.
+
+**From the product code and WorkManager's API documentation.** *S3, the
+arming leaves no gap.* Both jobs are armed at every task start with `KEEP`
+(`ResumeWatchdog.arm`; `_registerCatchupTask`, which the workmanager plugin
+maps to `ExistingPeriodicWorkPolicy.KEEP`), established from this repository.
+That `KEEP` leaves pending work as it is is the API's documented behaviour;
+`EnqueueRunnable` was not read.
+
+**Inferred, not proven.** That S4 is what happened in run 49509346722: a
+catch-up run (setup's, or one in the restarted process) ended after the move,
+the watchdog then ran in-process, and the read fell in its gap. A failed read
+is not ruled out either: main's check reported one as "not registered". That
+the job run 49440033904 found still job 1 was a run S2 left owed, due now. A
+missing job is the safe direction for the user's Stop; no product defect is
+indicated.
+
+**What the lane does now.** K's verdict on the jobs is one polled wait,
+`wait_for_jobs_held K`, in place of `expect_jobs K 1 1`, with no job read after
+it: it passes on the first dump in which each job is registered once and held
+to run later (`earliest=+`), and the job a round forced, if one was, is back
+under another id (`force_run_job` records it). A job that never comes back
+fails K at the deadline, with the last dump's verdict, Haven's job lines from
+it and `logcat.k.log` through the gate; a dump that failed or holds no job list
+fails as `the job list could not be read`, never as a job absent. A dump in
+S1's gap, or one showing a job due now or the forced one under its old id, does
+not pass, so the wait polls again; a dump taken while S4 runs the watchdog
+in-process still shows its job held, which is what the list holds at that
+read, and nothing reads the list after it. A job registered once, not the
+forced one, but not held to run later is run (`run_job`) on each pass that
+finds it so, since an owed run can sit undispatched past the wait (run
+49440033904 above); forcing a run already owed changes nothing K proves, and
+the success condition stays "held", which shows the job came back after its
+run. A missing, duplicated or forced job is never run. The control still
+needs both markers, from whichever run printed them. The wait adds 132 s to
+the job's worst case (8655 s to 8787 s), within its 147-minute deadline.
+
+**If it recurs**, the message names the job and what the last dump showed:
+missing, not held to run later, or still the forced id. One residual is known
+from `androidx-main`'s source: the forced id could persist, because
+`Schedulers.registerRescheduling` returns early when the work is already
+scheduled and `SystemJobScheduler.cancel` can leave the old id to be reused
+(S1); either would leave the forced job under its old id and K to its
+deadline. 2.11.2's logs have not shown it.
 
 ## Known coverage gaps
 

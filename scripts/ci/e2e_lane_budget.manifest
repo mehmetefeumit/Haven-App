@@ -168,6 +168,12 @@ both wait_for_both_jobs/sleep:2#1 charge NOTICE_TIMEOUT + ADB_READ_SECS + 2
 none-read wait_for_no_jobs/job_ids#1/timeout:ADB_READ_SECS#1 within none each read runs inside the window, which charges the last one
 none-read2 wait_for_no_jobs/job_ids#2/timeout:ADB_READ_SECS#1 charge ADB_READ_SECS once the window holds every pass but the last, whose second read this is
 none wait_for_no_jobs/sleep:2#1 charge NOTICE_TIMEOUT + ADB_READ_SECS + 2
+# K's verdict on both jobs in a wall-clock window. A pass is the job dump, at
+# most one run of a job due now (the run and its plain-form retry), and the
+# gap; the last pass can start just before the bound and run whole, so its
+# three reads are charged once each.
+held-read wait_for_jobs_held/*/timeout:ADB_READ_SECS#* charge ADB_READ_SECS once the window holds every pass but the last, whose reads these are
+held wait_for_jobs_held/sleep:2#1 charge NOTICE_TIMEOUT + 2
 # F's and W's precondition: the job dump and the guest clock, once a pass.
 start-runs-dump wait_for_start_runs_over/timeout:ADB_READ_SECS#1 within start-runs each read runs inside the window, which charges the last one
 start-runs-clock wait_for_start_runs_over/guest_epoch#1/timeout:ADB_READ_SECS#1 charge ADB_READ_SECS once the window holds every pass but the last, whose second read this is

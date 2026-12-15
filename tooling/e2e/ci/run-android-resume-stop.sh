@@ -14,11 +14,12 @@
 #          sticky service, which passes the gate and publishes. The host's
 #          relay-connection counter sees that start's connections, so C's
 #          "no new connection" is a count that can move. Then the positive
-#          control for W's and C's "no catch-up Dart": the catch-up made due
-#          and force-run while sharing runs reaches its Dart through the CI
-#          dispatcher (`[M7CI] ws:// loopback opt-in armed`, then
-#          `[CatchupWorker] wake: FGS alive — skip`), and its work stays
-#          enqueued.
+#          control for W's and C's "no catch-up Dart": a catch-up run while
+#          sharing runs (made due and forced, unless one already has) reaches
+#          its Dart through the CI dispatcher (`[M7CI] ws:// loopback opt-in
+#          armed`, then `[CatchupWorker] wake: FGS alive — skip`), and its work
+#          stays enqueued: a dump shows both jobs held to run later, the
+#          forced one back under a new id.
 #   S      Task Manager's Stop, then at once a normal restart, with no Haven
 #          run in between: the boot latches a stop verdict (user_stopped from
 #          Android's exit record, or stop_unproven when the record did not
@@ -249,7 +250,7 @@ run_self_test() {
     '=== K:' 'syn_before="$(relay_syns)"' 'become_root K' 'start_logcat "${K_LOG}"' 'expect_resumed K ' \
     '(( syn_after > syn_before ))' 'advance_clock K ' \
     'force_run_job K 1 log_has "${K_LOG}" "${MARK_CATCHUP_FGS_SKIP}" "${MARK_CI_LOOPBACK}"' \
-    'service_foreground || fail "K:' 'expect_jobs K 1 1 "${K_LOG}"' 'restore_clock || fail "K:' \
+    'service_foreground || fail "K:' 'wait_for_jobs_held K "${K_LOG}"' 'restore_clock || fail "K:' \
     '=== S:' 'stop_app S' 'reboot_leg S graceful' 'start_logcat "${S_LOG}" keep' 'wait_for_stop_latch S' \
     'if pref_set_in user_stopped <<<"${prefs}"; then' 'expect_settled S "${S_LOG}"' \
     'expect_notice S "${S_LOG}"' 'wait_for_cause S "${CAUSE_UNKNOWN}"' 'expect_no_ui S' \
@@ -267,6 +268,42 @@ run_self_test() {
     'wait_for_watchdog_rearmed C' 'stop_app C' 'expect_jobs C 1 1 "${C_LOG}"' 'syn_before="$(relay_syns)"' 'start_logcat "${C_STOP_LOG}"' \
     'network_restore || fail "C:' 'force_run_job C 1 user_stop_latched' 'expect_honoured C ' 'wait_for_no_jobs C' \
     'expect_no_catchup_wake C ' '[[ "${syn_after}" == "${syn_before}" ]]' || fail=1
+  # K's verdict on the jobs is its one polled wait, and nothing reads them
+  # after it (run 49509346722: a separate read found the watchdog's job
+  # missing). Run against a guest whose dumps show the forced job still
+  # registered, then the watchdog's missing, then both held, then the
+  # watchdog's missing again, K's steps from its control on pass on the third
+  # dump, run no job and read no fourth.
+  local k_body k_tail k_tmp k_got k_rc=0
+  k_body="$(sed -n '/=== K:/,/=== S:/p' <<<"${body}")"
+  if (( $(grep -cE 'expect_jobs|job_ids|job_id |job_dump|dumpsys jobscheduler|wait_for_[a-z_]*(jobs|runs|rearmed)' <<<"${k_body}") != 1 )); then
+    echo "SELF-TEST FAIL (wiring): K reads the job list only in its one polled wait, wait_for_jobs_held" >&2
+    fail=1
+  fi
+  k_tail="$(sed -n '/service_foreground || fail "K:/,/restore_clock || fail "K:/p' <<<"${body}" | sed '1d;$d')"
+  k_tmp="$(mktemp -d)"
+  _rl_stub_adb "${k_tmp}"
+  _k_dump() { # <id:kind>... — a job list holding those jobs of Haven's, each held to run later
+    local j
+    echo "Registered $# jobs:"
+    for j in "$@"; do
+      printf '  JOB #u0a190/%s: 1 %s\n    Required constraints: %s [0x9]\n    Run time: earliest=+14m0s0ms, latest=none\n' \
+        "${j%:*}" "${SYSTEMJOB_COMPONENT}" "$( [[ "${j#*:}" == c ]] && echo 'TIMING_DELAY CONNECTIVITY' || echo 'TIMING_DELAY' )"
+    done
+  }
+  _k_dump 8:w 7:c > "${k_tmp}/jobs.1"
+  _k_dump 9:c > "${k_tmp}/jobs.2"
+  _k_dump 10:w 9:c > "${k_tmp}/jobs.3"
+  _k_dump 9:c > "${k_tmp}/jobs.4"
+  printf '%s\n' "${k_tail}" > "${k_tmp}/k_tail.sh"
+  RESUME_NOTICE_TIMEOUT=30 PATH="${k_tmp}:${PATH}" bash -c 'set -euo pipefail; source "$1"; K_LOG="$2"; RL_FORCED=1:7; source "$3"' \
+    _ "${SCRIPT_DIR}/resume-lane-lib.sh" "${k_tmp}/k.log" "${k_tmp}/k_tail.sh" >"${k_tmp}/out" 2>&1 || k_rc=$?
+  k_got="$(grep -c 'shell dumpsys jobscheduler' "${k_tmp}/calls" || true)"
+  if [[ -z "${k_tail}" ]] || (( k_rc != 0 || k_got != 3 )) || grep -q 'cmd jobscheduler run' "${k_tmp}/calls"; then
+    echo "SELF-TEST FAIL (K jobs): K's steps after its control must pass on the first dump that shows both jobs held, the forced one under a new id, run no job and read none after it (rc ${k_rc}, ${k_got} reads): $(tail -n 1 "${k_tmp}/out")" >&2
+    fail=1
+  fi
+  rm -rf "${k_tmp}"
   # W runs with the guest's network off from before the Stop until after the
   # stop is honoured, so the catch-up cannot be the run that latched it; C
   # turns it off before the start that arms the catch-up and back on only after
@@ -295,7 +332,7 @@ run_self_test() {
     echo "run-android-resume-stop.sh: self-test FAILED" >&2
     return 1
   fi
-  echo "run-android-resume-stop.sh: self-test passed (echo_log_tail withholds a tail the gate refuses and prints the service's lines before it; the location state keeps no line that carries a position and is echoed only as diag; resume-lane-lib.sh's parsers, network toggle and prefs readers hold against fixtures and a stubbed guest; the gate and the library are sourced, the EXIT trap gates LOG_DIR, turns the network back on, removes the relay counter, puts the clock back and shows a failing leg's log only through the gate, every echo of a captured log is gated first, the manifest is sealed before the trap, and job B's legs run in order: setup K S reopen N reopen W W2 reopen C, S and W2 restarting normally and N suddenly, S's restart right after its Stop, W stopping only once both jobs' first runs have ended and C once the watchdog's has, each reading both jobs once after the Stop with its capture shown on a failure, and judging what follows from a capture started after the Stop, W's watchdog run with the network off, C's network off from before its start until after its Stop and its clock left alone)."
+  echo "run-android-resume-stop.sh: self-test passed (echo_log_tail withholds a tail the gate refuses and prints the service's lines before it; the location state keeps no line that carries a position and is echoed only as diag; resume-lane-lib.sh's parsers, network toggle and prefs readers hold against fixtures and a stubbed guest; the gate and the library are sourced, the EXIT trap gates LOG_DIR, turns the network back on, removes the relay counter, puts the clock back and shows a failing leg's log only through the gate, every echo of a captured log is gated first, the manifest is sealed before the trap, and job B's legs run in order: setup K S reopen N reopen W W2 reopen C, S and W2 restarting normally and N suddenly, S's restart right after its Stop, K's verdict on both jobs the first dump that shows each held to run later and the forced one under a new id, with no read after it, W stopping only once both jobs' first runs have ended and C once the watchdog's has, each reading both jobs once after the Stop with its capture shown on a failure, and judging what follows from a capture started after the Stop, W's watchdog run with the network off, C's network off from before its start until after its Stop and its clock left alone)."
 }
 
 if [[ "${1:-}" == "--self-test" ]]; then
@@ -407,11 +444,11 @@ main() {
   [[ "${syn_after}" =~ ^[0-9]+$ ]] && (( syn_after > syn_before )) \
     || fail "K: the host's relay counter saw no connection from the restarted service (${syn_before} -> ${syn_after:-unreadable}); C could not tell a connection from none."
   # The positive control for W's and C's "no catch-up Dart": with sharing
-  # running, the catch-up made due and force-run boots the CI dispatcher (the
-  # ws:// loopback opt-in, so its wake could reach the relay) and the
-  # production wake body, which skips on the running service. Those lines are
-  # what W and C require to be absent; the skip returns success, so the
-  # periodic work stays enqueued for the legs after K.
+  # running, a catch-up run — made due and forced, unless one already has —
+  # boots the CI dispatcher (the ws:// loopback opt-in, so its wake could
+  # reach the relay) and the production wake body, which skips on the running
+  # service. Those lines are what W and C require to be absent; the skip
+  # returns success, so the periodic work stays enqueued for the legs after K.
   now="$(guest_epoch)"
   [[ "${now}" =~ ^[0-9]+$ ]] || fail "K: the guest clock is unreadable."
   K_SKEW_TO=$(( now + SKEW_STEP_SECS ))
@@ -419,7 +456,11 @@ main() {
   force_run_job K 1 log_has "${K_LOG}" "${MARK_CATCHUP_FGS_SKIP}" "${MARK_CI_LOOPBACK}" \
     || fail_with_log "${K_LOG}" "K: no catch-up run reached its Dart through the CI dispatcher within ${WATCHDOG_TIMEOUT}s; W's and C's \"no catch-up Dart\" could not fail."
   service_foreground || fail "K: the service is not running after the catch-up's control run."
-  expect_jobs K 1 1 "${K_LOG}"
+  # Polled, and the verdict itself: a run's end takes its job out of the list
+  # for a moment, and with the clock moved WorkManager can start the
+  # watchdog's run in-process at any schedule pass (run 49509346722: a read
+  # just after the move found its job missing).
+  wait_for_jobs_held K "${K_LOG}"
   restore_clock || fail "K: the guest clock could not be put back."
   echo "[K] PASS: the sticky restart resumed and published; a catch-up run reached its Dart (control)."
 

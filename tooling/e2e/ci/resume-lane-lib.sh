@@ -105,6 +105,8 @@ readonly STATE_DROP_RE='Location\[|[0-9]\.[0-9]{4,}'
 readonly STATE_MAX=400
 readonly JOB_NAMESPACE="androidx.work.systemjobscheduler"
 readonly SYSTEMJOB_COMPONENT="${PKG}/androidx.work.impl.background.systemjob.SystemJobService"
+# A job read that failed or holds no job list: never "no job".
+readonly JOBS_UNREADABLE="the job list could not be read (dumpsys jobscheduler failed or printed no job list), so neither job's registration is known."
 readonly RESUME_PREFS="shared_prefs/haven_resume_state.xml"
 # ResumeRule.kt ResumeCause: the bits of notice_causes.
 readonly CAUSE_BACKGROUND=4
@@ -123,6 +125,9 @@ SAVED_AUTO_TIME=""
 NET_OFF=0
 SYN_RULE=0
 REOPENED_AT=""
+# <constrained>:<id> of the job force_run_job last ran; empty when its check
+# held before any round.
+RL_FORCED=""
 RL_FAIL_LOG=""
 # A publishing leg that did not publish: the runner's EXIT trap shows the
 # location state it ended in, beside the publishing legs before it.
@@ -671,25 +676,56 @@ job_id() {
   (( $(wc -w <<<"${ids}") <= 1 ))
 }
 
+# job_dump — one `dumpsys jobscheduler`; fails when the read failed or holds
+# no job list, which is never "no job".
+job_dump() {
+  local dump
+  dump="$(timeout "${ADB_READ_SECS}" adb -s "${DEVICE}" shell dumpsys jobscheduler 2>/dev/null)" || return 1
+  grep -qE '^[[:space:]]*Registered [0-9]+ jobs?:' <<<"${dump}" || return 1
+  printf '%s\n' "${dump}"
+}
+
+# jobs_judged_in <watchdog 0|1> <catch-up 0|1> [held] — reads a job_dump on
+# stdin and prints what is wrong with Haven's two jobs, nothing when each is
+# registered, or not, as asked. With `held`, each registered one must also be
+# held to run later and not be the job force_run_job last ran (RL_FORCED).
+jobs_judged_in() {
+  local dump w c kind id name
+  dump="$(cat)"
+  w="$(haven_job_ids_in 0 <<<"${dump}" | tr '\n' ' ')"; w="${w% }"
+  c="$(haven_job_ids_in 1 <<<"${dump}" | tr '\n' ' ')"; c="${c% }"
+  if [[ "${w}" == *' '* ]]; then echo "more than one unconstrained WorkManager job (${w}); the watchdog's is not identifiable."
+  elif [[ "${c}" == *' '* ]]; then echo "more than one constrained WorkManager job (${c}); the catch-up's is not identifiable."
+  elif (( $1 )) && [[ -z "${w}" ]]; then echo "the resume watchdog's job is not registered."
+  elif (( ! $1 )) && [[ -n "${w}" ]]; then echo "the resume watchdog's job is registered (job ${w})."
+  elif (( $2 )) && [[ -z "${c}" ]]; then echo "the catch-up's job is not registered."
+  elif (( ! $2 )) && [[ -n "${c}" ]]; then echo "the catch-up's job is registered (job ${c})."
+  elif [[ "${3:-}" == held ]]; then
+    for kind in 0 1; do
+      if (( kind )); then id="${c}" name="the catch-up's"; else id="${w}" name="the resume watchdog's"; fi
+      [[ -n "${id}" ]] || continue
+      if [[ "${kind}:${id}" == "${RL_FORCED}" ]]; then
+        echo "${name} job (job ${id}) is the one forced, not yet registered again under a new id."
+        return 0
+      fi
+      if ! [[ "$(job_earliest_secs_in "${id}" <<<"${dump}")" =~ ^[0-9]+$ ]]; then
+        echo "${name} job (job ${id}) is not held to run later."
+        return 0
+      fi
+    done
+  fi
+}
+
 # expect_jobs <leg> <watchdog 0|1> <catch-up 0|1> [<log>] — each job
 # registered, or not, judged from one dump; a read that failed or holds no job
 # list is never read as "no job". A failure prints Haven's jobs from that dump
 # and shows <log>, the leg's capture, when given.
 expect_jobs() {
-  local leg="$1" log="${4:-}" dump w c msg=""
-  if ! dump="$(timeout "${ADB_READ_SECS}" adb -s "${DEVICE}" shell dumpsys jobscheduler 2>/dev/null)" \
-     || ! grep -qE '^[[:space:]]*Registered [0-9]+ jobs?:' <<<"${dump}"; then
-    msg="the job list could not be read (dumpsys jobscheduler failed or printed no job list), so neither job's registration is known."
+  local leg="$1" log="${4:-}" dump msg
+  if ! dump="$(job_dump)"; then
+    msg="${JOBS_UNREADABLE}"
   else
-    w="$(haven_job_ids_in 0 <<<"${dump}" | tr '\n' ' ')"; w="${w% }"
-    c="$(haven_job_ids_in 1 <<<"${dump}" | tr '\n' ' ')"; c="${c% }"
-    if [[ "${w}" == *' '* ]]; then msg="more than one unconstrained WorkManager job (${w}); the watchdog's is not identifiable."
-    elif [[ "${c}" == *' '* ]]; then msg="more than one constrained WorkManager job (${c}); the catch-up's is not identifiable."
-    elif (( $2 )) && [[ -z "${w}" ]]; then msg="the resume watchdog's job is not registered."
-    elif (( ! $2 )) && [[ -n "${w}" ]]; then msg="the resume watchdog's job is registered (job ${w})."
-    elif (( $3 )) && [[ -z "${c}" ]]; then msg="the catch-up's job is not registered."
-    elif (( ! $3 )) && [[ -n "${c}" ]]; then msg="the catch-up's job is registered (job ${c})."
-    fi
+    msg="$(jobs_judged_in "$2" "$3" <<<"${dump}")"
     [[ -z "${msg}" ]] && return 0
     echo "--- Haven's WorkManager jobs ---" >&2
     haven_job_lines_in <<<"${dump}" >&2
@@ -742,6 +778,8 @@ wait_for_no_jobs() {
 # Uptime-counted, like wait_for_watchdog_rearmed.
 wait_for_start_runs_over() {
   local deadline=$(( SECONDS + WATCHDOG_TIMEOUT )) dump kind id secs now held
+  # With no reopen read, the threshold would read as 0 and pass at once.
+  [[ "${REOPENED_AT}" =~ ^[0-9]+$ ]] || fail "$1: no start instant to wait for the first runs from."
   while (( SECONDS < deadline )); do
     dump="$(timeout "${ADB_READ_SECS}" adb -s "${DEVICE}" shell dumpsys jobscheduler 2>/dev/null || true)"
     now="$(guest_epoch)"
@@ -786,6 +824,37 @@ wait_for_watchdog_rearmed() {
   fail "$1: the watchdog's first run since the start did not end within ${WATCHDOG_TIMEOUT}s."
 }
 
+# wait_for_jobs_held <leg> [<log>] — K's verdict on both jobs, the first dump
+# in which each is registered once and held to run later, and the job
+# force_run_job last ran is under another id. A run's end can leave its job
+# out of the list until the work is scheduled again (job logs show it back
+# under a new id), and after K's clock move a run can start in-process with no
+# change to the list, so a separate read after this could land in a gap. A job
+# due now, not the forced one, is run: an owed run can sit undispatched past
+# this window (run 49440033904: still unrun 86 s into K). Unlike
+# wait_for_start_runs_over it reads no guest clock. At the deadline it fails
+# with the last dump's verdict and Haven's jobs from it, and shows <log>.
+wait_for_jobs_held() {
+  local deadline=$(( SECONDS + NOTICE_TIMEOUT )) dump msg="${JOBS_UNREADABLE}"
+  while (( SECONDS < deadline )); do
+    if dump="$(job_dump)"; then
+      msg="$(jobs_judged_in 1 1 held <<<"${dump}")"
+      [[ -z "${msg}" ]] && return 0
+      [[ "${msg}" =~ \(job\ ([0-9]+)\)\ is\ not\ held\ to\ run\ later\.$ ]] && run_job "${BASH_REMATCH[1]}"
+    else
+      msg="${JOBS_UNREADABLE}"
+    fi
+    sleep 2
+  done
+  if [[ -n "${dump}" ]]; then
+    echo "--- Haven's WorkManager jobs at the deadline ---" >&2
+    haven_job_lines_in <<<"${dump}" >&2
+  fi
+  msg="$1: after ${NOTICE_TIMEOUT}s, ${msg}"
+  [[ -n "${2:-}" ]] && fail_with_log "$2" "${msg}"
+  fail "${msg}"
+}
+
 # The namespace WorkManager 2.10 schedules into on API 34+, with the plain form
 # for an image whose `cmd jobscheduler` has no `-n` (run_one_job in
 # run-m7-background-catchup.sh). The caller's effect poll is the verdict.
@@ -806,12 +875,14 @@ force_run_job() {
   local leg="$1" kind="$2" round=0 id
   shift 2
   local deadline=$(( SECONDS + WATCHDOG_TIMEOUT ))
+  RL_FORCED=""
   while (( SECONDS < deadline )); do
     "$@" && return 0
     round=$(( round + 1 ))
     id="$(job_id "${kind}")" || fail "${leg}: more than one WorkManager job of the kind forced (${id}); the one to run is not identifiable."
     echo "[${leg}] force-run round ${round}: job ${id:-<rescheduling>}"
     if [[ -n "${id}" ]]; then
+      RL_FORCED="${kind}:${id}"
       run_job "${id}"
     fi
     sleep "${FORCE_RUN_ROUND_SECS}"
@@ -1030,8 +1101,9 @@ reboot_leg() {
 # _rl_stub_adb <dir> — an `adb` on PATH that plays the guest from files in
 # <dir>: Wi-Fi and data state (wifi, data), the resume prefs (prefs), the
 # notification, service and activity dumps (notification, services,
-# activities), the job dump and its read's exit status (jobs, jobs-rc), and
-# records every call (calls).
+# activities), the job dump and its read's exit status (jobs, jobs.N for the
+# Nth read, after-run for the read after a job run, jobs-rc), and records
+# every call (calls).
 _rl_stub_adb() {
   cat > "$1/adb" <<'STUB'
 #!/usr/bin/env bash
@@ -1056,8 +1128,19 @@ case "${args}" in
   *'shell dumpsys activity services'*) cat "${d}/services" 2>/dev/null ;;
   *'shell dumpsys activity activities'*) cat "${d}/activities" 2>/dev/null ;;
   *'dumpsys location'*) cat "${d}/location" 2>/dev/null ;;
-  *'shell dumpsys jobscheduler'*) cat "${d}/jobs" 2>/dev/null; [[ -f "${d}/jobs-rc" ]] && exit "$(cat "${d}/jobs-rc")" ;;
+  *'shell dumpsys jobscheduler'*)
+    # jobs.N, when present, is the Nth read's dump; the last one serves after it.
+    if [[ -f "${d}/jobs.1" ]]; then
+      n=$(( $(cat "${d}/jobs.n" 2>/dev/null || echo 0) + 1 )); echo "${n}" > "${d}/jobs.n"
+      while (( n > 1 )) && [[ ! -f "${d}/jobs.${n}" ]]; do n=$(( n - 1 )); done
+      cat "${d}/jobs.${n}"
+    else
+      cat "${d}/jobs" 2>/dev/null
+    fi
+    [[ -f "${d}/jobs-rc" ]] && exit "$(cat "${d}/jobs-rc")" ;;
   *'shell date +%s'*) cat "${d}/epoch" 2>/dev/null ;;
+  # A run makes after-run the next dump, as a job comes back only after its run.
+  *'cmd jobscheduler run'*) [[ -f "${d}/after-run" ]] && mv "${d}/after-run" "${d}/jobs.$(( $(cat "${d}/jobs.n" 2>/dev/null || echo 0) + 1 ))" ;;
   *) ;;
 esac
 exit 0
@@ -1257,6 +1340,104 @@ FIXTURES
   RESUME_WATCHDOG_TIMEOUT=2 PATH="${stub}:${PATH}" \
     bash -c 'set -euo pipefail; source "$1"; REOPENED_AT=1000; wait_for_start_runs_over T' _ "${BASH_SOURCE[0]}" >/dev/null 2>&1 || rc=$?
   (( rc == 0 )) || { echo "SELF-TEST FAIL (start runs): both jobs held past the threshold did not end the wait (rc ${rc})" >&2; fail=1; }
+  # With no reopen read, the wait cannot pass.
+  rc=0
+  RESUME_WATCHDOG_TIMEOUT=2 PATH="${stub}:${PATH}" \
+    bash -c 'set -euo pipefail; source "$1"; REOPENED_AT=; wait_for_start_runs_over T' _ "${BASH_SOURCE[0]}" >/dev/null 2>&1 || rc=$?
+  (( rc != 0 )) || { echo "SELF-TEST FAIL (start runs): with no reopen read, both jobs held ${held} ended the wait" >&2; fail=1; }
+
+  # K's verdict on both jobs, polled: it passes on the first dump that shows
+  # each registered once, held to run later and, for the job a round forced,
+  # under a new id, and it fails at its deadline on what the last dump shows,
+  # unreadable never read as absent. It runs a job due now, and only that one.
+  _rl_held() { # <forced> <dump> — wait_for_jobs_held on the stub; prints rc, the dump reads, the ids run (? for a run in another form), then its output
+    printf '%s\n' "$2" > "${stub}/jobs"
+    : > "${stub}/calls"
+    local rc=0 out runs line id prefix="-s ${DEVICE} shell cmd jobscheduler run -f -n ${JOB_NAMESPACE} ${PKG} "
+    out="$(RESUME_NOTICE_TIMEOUT="${RL_HELD_SECS:-2}" PATH="${stub}:${PATH}" bash -c 'set -euo pipefail; source "$1"; RL_FORCED="$2"
+        trap '\''echo "failed_log=${RL_FAIL_LOG}" >&2'\'' EXIT
+        wait_for_jobs_held T "$3"' _ "${BASH_SOURCE[0]}" "$1" "${tmp}/held.log" 2>&1)" || rc=$?
+    grep 'cmd jobscheduler run' "${stub}/calls" > "${stub}/runs" || true
+    runs=""
+    while IFS= read -r line; do
+      id="${line#"${prefix}"}"
+      [[ "${id}" != "${line}" && "${id}" =~ ^[0-9]+$ ]] || id='?'
+      [[ " ${runs} " == *" ${id} "* ]] || runs="${runs:+${runs} }${id}"
+    done < "${stub}/runs"
+    printf 'rc=%s reads=%s runs=%s\n%s' "${rc}" "$(grep -c 'shell dumpsys jobscheduler' "${stub}/calls" || true)" "${runs}" "${out}"
+  }
+  _rl_dump() { # <id:kind:run time>... — a job list holding those jobs of Haven's
+    local j
+    echo "Registered $# jobs:"
+    for j in "$@"; do
+      dump_job "#u0a190/${j%%:*}" "${SYSTEMJOB_COMPONENT}" "$( [[ "$(cut -d: -f2 <<<"${j}")" == c ]] && echo 'TIMING_DELAY CONNECTIVITY' || echo 'TIMING_DELAY' )" "${j#*:*:}"
+    done
+  }
+  while IFS='|' read -r want forced jobs runs; do
+    # shellcheck disable=SC2086 # the job list is words
+    got="$(_rl_held "${forced}" "$(_rl_dump ${jobs})")"
+    if [[ -z "${want}" ]]; then
+      [[ "${got}" == 'rc=0 reads=1 runs='$'\n'* ]] || { echo "SELF-TEST FAIL (jobs held): forced '${forced}', jobs '${jobs}' must pass on the first dump, running nothing (${got})" >&2; fail=1; }
+    elif [[ "${got}" != "rc=1 reads="*" runs=${runs}"$'\n'* ]] || ! grep -qF "T: after 2s, ${want}" <<<"${got}" \
+       || ! grep -qxF "failed_log=${tmp}/held.log" <<<"${got}" || ! grep -qx 'job [0-9]*' <<<"${got}"; then
+      echo "SELF-TEST FAIL (jobs held): forced '${forced}', jobs '${jobs}' must fail with '${want}', run '${runs}' and nothing else, Haven's jobs printed and the capture named (${got})" >&2
+      fail=1
+    fi
+  done <<FIXTURES
+||8:w:+${held} 7:c:+${held}|
+|1:7|8:w:+${held} 9:c:+${held}|
+|0:7|8:w:+${held} 7:c:+${held}|
+the catch-up's job (job 7) is the one forced, not yet registered again under a new id.|1:7|8:w:+${held} 7:c:+${held}|
+the catch-up's job (job 7) is the one forced, not yet registered again under a new id.|1:7|8:w:+${held} 7:c:none|
+the resume watchdog's job (job 8) is not held to run later.||8:w:none 7:c:+${held}|8
+the catch-up's job (job 9) is not held to run later.|1:7|8:w:+${held} 9:c:none|9
+the resume watchdog's job is not registered.|1:7|9:c:none|
+the catch-up's job is not registered.|1:7|8:w:none|
+more than one constrained WorkManager job (7 10); the catch-up's is not identifiable.||8:w:+${held} 7:c:none 10:c:none|
+FIXTURES
+  for jobs in '' "Can't find service: jobscheduler"; do
+    got="$(_rl_held '' "${jobs}")"
+    if [[ "${got}" != 'rc=1 reads='*' runs='$'\n'* ]] || ! grep -qF 'T: after 2s, the job list could not be read' <<<"${got}" || grep -qF 'registered.' <<<"${got}"; then
+      echo "SELF-TEST FAIL (jobs held): an unreadable dump ('${jobs}') must fail as unreadable, never as a job absent (${got})" >&2
+      fail=1
+    fi
+  done
+  echo 124 > "${stub}/jobs-rc"
+  got="$(_rl_held '' "$(_rl_dump "8:w:+${held}" "7:c:+${held}")")"
+  rm -f "${stub}/jobs-rc"
+  [[ "${got}" == 'rc=1 '* ]] && grep -qF 'T: after 2s, the job list could not be read' <<<"${got}" \
+    || { echo "SELF-TEST FAIL (jobs held): a read that timed out must fail as unreadable, whatever it printed (${got})" >&2; fail=1; }
+  # One dump is the verdict: the first good one ends the wait with nothing read
+  # after it (a gap in the next would otherwise fail it), and a gap before it
+  # is waited out.
+  _rl_dump "8:w:+${held}" "9:c:+${held}" > "${stub}/jobs.1"
+  _rl_dump "9:c:+${held}" > "${stub}/jobs.2"
+  got="$(RL_HELD_SECS=20 _rl_held 1:7 'unused')"
+  [[ "${got}" == 'rc=0 reads=1 runs='$'\n'* ]] || { echo "SELF-TEST FAIL (jobs held): a good first dump must be the verdict, with no read after it (${got})" >&2; fail=1; }
+  _rl_dump "9:c:+${held}" > "${stub}/jobs.1"
+  _rl_dump "10:w:+${held}" "9:c:+${held}" > "${stub}/jobs.2"
+  rm -f "${stub}/jobs.n"
+  got="$(RL_HELD_SECS=20 _rl_held 1:7 'unused')"
+  [[ "${got}" == 'rc=0 reads=2 runs='$'\n'* ]] || { echo "SELF-TEST FAIL (jobs held): a job missing from one dump and back in the next must pass on the second (${got})" >&2; fail=1; }
+  # An owed run not yet dispatched (due now, not the job forced) is run by its
+  # id in WorkManager's namespace, and its job back held under a new id passes.
+  rm -f "${stub}"/jobs.[0-9]* "${stub}/jobs.n"
+  _rl_dump "8:w:+${held}" "9:c:none" > "${stub}/jobs.1"
+  _rl_dump "8:w:+${held}" "10:c:+${held}" > "${stub}/after-run"
+  got="$(RL_HELD_SECS=20 _rl_held '' 'unused')"
+  [[ "${got}" == 'rc=0 reads=2 runs=9'$'\n'* ]] || { echo "SELF-TEST FAIL (jobs held): a catch-up due now must be run, and pass once it is back held (${got})" >&2; fail=1; }
+  rm -f "${stub}/after-run"
+  rm -f "${stub}"/jobs.[0-9]* "${stub}/jobs.n"
+
+  # force_run_job names the job it ran last for that wait, and none when its
+  # check held before any round.
+  dump_job '#u0a190/7' "${SYSTEMJOB_COMPONENT}" 'TIMING_DELAY CONNECTIVITY' "+${held}" > "${stub}/jobs"
+  rm -f "${tmp}/checked"
+  got="$(PATH="${stub}:${PATH}" bash -c 'set -euo pipefail; source "$1"; RL_FORCED=1:5
+      force_run_job T 1 true >/dev/null; printf "%s|" "${RL_FORCED}"
+      force_run_job T 1 bash -c "[[ -f \"\$0\" ]] || { : > \"\$0\"; exit 1; }" "$2" >/dev/null; printf "%s" "${RL_FORCED}"' \
+    _ "${BASH_SOURCE[0]}" "${tmp}/checked" 2>&1)" || true
+  [[ "${got}" == '|1:7' ]] || { echo "SELF-TEST FAIL (force_run_job): read '${got}', want no job after a check that held at once and the catch-up's after a round" >&2; fail=1; }
 
   # expect_jobs judges both kinds from ONE dump: a missing job fails by name
   # with Haven's jobs printed and the leg's capture named for the EXIT trap; a
