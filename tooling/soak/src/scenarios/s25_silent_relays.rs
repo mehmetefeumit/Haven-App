@@ -581,7 +581,7 @@ mod tests {
         let arm = ARMS[0];
         assert!(
             arm.recovery == Recovery::Reconnect && arm.floor.faults_applied == 3,
-            "a dead relay, then dropped, and a silent one, healed into the pool's own reconnect"
+            "a dead relay, then dropped, and a silent one, healed into the session's re-dial"
         );
         assert!(
             arm.absence == Absence::ResubscribeLookback,

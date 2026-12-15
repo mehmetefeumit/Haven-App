@@ -12,7 +12,7 @@
 # run measures about seventy seconds, because a bound is only paid when
 # something fails to happen. The four scenarios cost about 261 s of bound and
 # the background schedule about 1 070 s (one graded round per scheduled probe
-# at the pool's reconnect ladder, one location sent into a fault, the read its
+# at the session's re-dial, one location sent into a fault, the read its
 # one read slot may make into a `REQ` fault, plus the teardown sweep), so
 # 1 380 s is the smallest whole minute that holds the priced run plus the
 # margin.

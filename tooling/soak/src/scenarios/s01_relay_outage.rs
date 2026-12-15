@@ -2,7 +2,7 @@
 //!
 //! The promise: an outage costs delivery LATENCY and nothing else. When the
 //! endpoint returns, every circle still converges and a freshly minted probe
-//! still crosses it — within the pool's own reconnect ladder plus the subscribe
+//! still crosses it — within the session's re-dial plus the subscribe
 //! ladder, never within a number this file chose.
 //!
 //! # The anti-vacuity control

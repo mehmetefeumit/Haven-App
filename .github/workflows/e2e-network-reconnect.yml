@@ -15,9 +15,9 @@
 #   8. the network change RE-DIALLED the engine   (its own logcat line, then
 #                                                  step 6 within 30 s of it)
 #
-# Step 7 is a separate pool, not a formality: the engine's client keeps
-# `RelayOptions::default()`, while the PUBLISH pool sends no keepalive, never
-# reconnects on its own and sleeps ~60-70 s after its last send, so an outage
+# Step 7 is a separate pool, not a formality: the engine's relays keep their
+# keepalive and the session re-dials them, while the PUBLISH pool sends no
+# keepalive, is re-dialled by nothing and sleeps ~60-70 s after its last send, so an outage
 # leaves its socket `Terminated` and one bounded attempt has to re-drive the
 # connect. Receive coming back says nothing about it.
 #
@@ -39,8 +39,9 @@
 #
 # Nothing in CI had ever disconnected a running Haven. The live-sync engine
 # has THREE recovery mechanisms and none had a runtime proof:
-# the relay pool's own reconnect + `resubscribe()` filter replay
-# (nostr-relay-pool, 10 s retry adapting to 60 s); Haven's M8
+# the session's own re-dial of an ended relay on a fresh relay object, and
+# the re-issue of its REQs (`live_sync::repair`, 10 s adapting to 60 s, the
+# schedule nostr-relay-pool's own retry kept); Haven's M8
 # subscription-health re-anchor at the persisted cursor
 # (`maintainSubscriptionHealth`, +90 s then every 15 min); and
 # `MapShell._healLiveSyncIfStopped` -> `LiveSyncResubscriber.ensureRunning()`,

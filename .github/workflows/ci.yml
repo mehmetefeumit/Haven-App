@@ -402,7 +402,7 @@ jobs:
   # published after the reconnect is DECRYPTED — not merely that a socket
   # reopened. Nothing in CI had ever disconnected a running Haven, so all
   # three of the live-sync engine's recovery mechanisms were unexercised: the
-  # relay pool's own reconnect + filter replay, the M8 subscription-health
+  # session's own re-dial of an ended relay + its REQs' re-issue, the M8 subscription-health
   # re-anchor, and MapShell's 90-150s self-heal, which is the only thing that
   # restarts an engine torn down by `_onStreamClosed`.
   e2e-network-reconnect:
