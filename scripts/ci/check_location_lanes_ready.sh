@@ -8,8 +8,9 @@
 # stack fail fast as named infrastructure instead of as a drive's product
 # findings. Presence only, not order: the resume lane seeds from a function
 # defined above the main() that gates, so source order proves nothing. Rule: a tooling/e2e/ci/run-*.sh whose code (not
-# a comment) runs `adb ... emu geo fix` also sources location-ready-lib.sh and
-# calls location_ready.
+# a comment) runs `adb ... emu geo fix`, itself or in a tooling/e2e/ci library
+# it sources (the resume lanes seed from resume-lane-lib.sh), also sources
+# location-ready-lib.sh and calls location_ready.
 #
 # Usage:
 #   check_location_lanes_ready.sh [<root>]
@@ -29,12 +30,23 @@ _code() {
   sed -E -e '/^[[:space:]]*#/d' -e 's/[[:space:]]+#.*$//' "$1"
 }
 
+# _sourced_code <root> <code> — the code of every tooling/e2e/ci library
+# <code> sources, one level deep.
+_sourced_code() {
+  local root="$1" lib
+  while IFS= read -r lib; do
+    [[ -n "${lib}" && -f "${root}/tooling/e2e/ci/${lib}" ]] && _code "${root}/tooling/e2e/ci/${lib}"
+  done < <(sed -nE 's#^[[:space:]]*source[[:space:]].*/([A-Za-z0-9_.-]+\.sh)"?[[:space:]]*$#\1#p' <<<"$2")
+  return 0
+}
+
 check() {
   local root="$1" f code lanes=0 rc=0
   for f in "${root}"/tooling/e2e/ci/run-*.sh; do
     [[ -f "${f}" ]] || continue
     code="$(_code "${f}")"
-    grep -qE 'adb[^|;&]*[[:space:]]emu[[:space:]]+geo[[:space:]]+fix' <<<"${code}" || continue
+    { printf '%s\n' "${code}"; _sourced_code "${root}" "${code}"; } \
+      | grep -qE 'adb[^|;&]*[[:space:]]emu[[:space:]]+geo[[:space:]]+fix' || continue
     lanes=$(( lanes + 1 ))
     if ! grep -qE '^[[:space:]]*source[[:space:]].*/location-ready-lib\.sh"?[[:space:]]*$' <<<"${code}"; then
       echo "FAIL ${f#"${root}/"}: seeds a GPS fix without sourcing location-ready-lib.sh"
@@ -83,11 +95,14 @@ self_test() {
   _case 'a commented-out source fails' 1 "# ${src}" "${gate}" "${seed}"
   _case 'a seed in a background loop is a seed' 1 "${src}" '( while sleep 5; do adb -s "${DEVICE}" emu geo fix 1 2 >/dev/null 2>&1 || true; done ) &'
   _case 'a seed named only in a comment needs no gate' 0 '# `adb emu geo fix` sets the position' 'echo hi'
+  printf '%s\n' "start_geo() { ${seed}; }" > "${tmp}/tooling/e2e/ci/seed-lib.sh"
+  _case 'a seed in a sourced library needs the gate in the lane' 1 'source "${SCRIPT_DIR}/seed-lib.sh"' 'start_geo'
+  _case 'a seed in a sourced library behind the gate passes' 0 'source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/seed-lib.sh"' "${src}" "${gate}" 'start_geo'
   rm "${tmp}/tooling/e2e/ci/run-ok.sh"
   _case 'no lane seeding a fix is vacuous' 2 'echo hi'
 
-  if (( failed > 0 || ran != 9 )); then
-    echo "check_location_lanes_ready --self-test: FAILED (${failed} failed, ${ran} of 9 cases ran)" >&2
+  if (( failed > 0 || ran != 11 )); then
+    echo "check_location_lanes_ready --self-test: FAILED (${failed} failed, ${ran} of 11 cases ran)" >&2
     return 2
   fi
   echo "check_location_lanes_ready --self-test: all ${ran} cases passed"

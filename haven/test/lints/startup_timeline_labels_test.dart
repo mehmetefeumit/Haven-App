@@ -56,11 +56,11 @@ class _TimelineVisitor extends RecursiveAstVisitor<void> {
   void visitMethodInvocation(MethodInvocation node) {
     if (_isTimeline(node.target)) {
       final arguments = node.argumentList.arguments;
-      final positional = arguments.where((a) => a is! NamedExpression);
+      final positional = arguments.whereType<Expression>();
       if (positional.isNotEmpty && !_isPlainLiteral(positional.first)) {
         _flag(node, 'a timeline label that is not a plain string literal');
       }
-      if (positional.length > 1 || arguments.any((a) => a is NamedExpression)) {
+      if (positional.length > 1 || arguments.any((a) => a is NamedArgument)) {
         _flag(node, 'a timeline call that passes more than its label');
       }
     }

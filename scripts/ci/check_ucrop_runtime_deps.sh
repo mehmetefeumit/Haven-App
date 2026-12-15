@@ -16,6 +16,10 @@
 # Haven. The manifest removes it; this guard keeps it removed, and pins the
 # whole set of androidx.startup initializers in the release APK, so a new one
 # arriving with a dependency fails here instead of shipping unnoticed.
+# WorkManager's is removed too: HavenApplication configures WorkManager itself,
+# with the worker factory that declines the background catch-up after the
+# user's Stop (owner-directed 2026-12-12; check_m7_native_wake_guards.sh 14r),
+# and the default initializer would start it without that factory.
 #
 # Modes:
 #   check_ucrop_runtime_deps.sh                         static: the gradle file
@@ -41,10 +45,13 @@ readonly REQUIRED=(
 
 # The androidx.startup initializers the release APK may carry, sorted.
 readonly STARTUP_INITIALIZERS="androidx.lifecycle.ProcessLifecycleInitializer
-androidx.profileinstaller.ProfileInstallerInitializer
-androidx.work.WorkManagerInitializer"
+androidx.profileinstaller.ProfileInstallerInitializer"
 
-readonly EMOJI_INITIALIZER="androidx.emoji2.text.EmojiCompatInitializer"
+# The initializers the manifest removes.
+readonly REMOVED_INITIALIZERS=(
+  "androidx.emoji2.text.EmojiCompatInitializer"
+  "androidx.work.WorkManagerInitializer"
+)
 
 # version_at_least <have> <want>
 version_at_least() {
@@ -70,12 +77,14 @@ check_static() {
     echo "FAIL S2 the manifest is not well-formed XML" >&2
     return 1
   fi
-  local removed
-  removed="$(xmllint --xpath "count(/manifest/application/provider[@*[local-name()='name']='androidx.startup.InitializationProvider'][@*[local-name()='node']='merge']/meta-data[@*[local-name()='name']='${EMOJI_INITIALIZER}'][@*[local-name()='node']='remove'])" "${manifest}" 2>/dev/null || echo 0)"
-  if [[ "${removed}" != "1" ]]; then
-    echo "FAIL S2 ${EMOJI_INITIALIZER} is not removed from androidx.startup's InitializationProvider (tools:node=\"remove\" under a tools:node=\"merge\" provider)" >&2
-    fail=1
-  fi
+  local removed initializer
+  for initializer in "${REMOVED_INITIALIZERS[@]}"; do
+    removed="$(xmllint --xpath "count(/manifest/application/provider[@*[local-name()='name']='androidx.startup.InitializationProvider'][@*[local-name()='node']='merge']/meta-data[@*[local-name()='name']='${initializer}'][@*[local-name()='node']='remove'])" "${manifest}" 2>/dev/null || echo 0)"
+    if [[ "${removed}" != "1" ]]; then
+      echo "FAIL S2 ${initializer} is not removed from androidx.startup's InitializationProvider (tools:node=\"remove\" under a tools:node=\"merge\" provider)" >&2
+      fail=1
+    fi
+  done
   return "${fail}"
 }
 
@@ -139,16 +148,23 @@ self_test() {
   _case "a commented-out declaration fails" 1 check_static "${tmp}/g-commented.kts" "${tmp}/m.xml"
   sed '/androidx\.emoji2\.text\.EmojiCompatInitializer/{n;s/tools:node="remove"/tools:node="merge"/}' "${tmp}/m.xml" >"${tmp}/m-kept.xml"
   _case "an emoji2 initializer no longer removed fails" 1 check_static "${tmp}/g.kts" "${tmp}/m-kept.xml"
+  sed '/androidx\.work\.WorkManagerInitializer/{n;s/tools:node="remove"/tools:node="merge"/}' "${tmp}/m.xml" >"${tmp}/m-wm-kept.xml"
+  _case "a WorkManager initializer no longer removed fails" 1 check_static "${tmp}/g.kts" "${tmp}/m-wm-kept.xml"
   printf '<manifest>\n' >"${tmp}/m-broken.xml"
   _case "a malformed manifest fails" 1 check_static "${tmp}/g.kts" "${tmp}/m-broken.xml"
 
-  # Merged manifest, over a REAL aapt2 dump (v0.1.14, which shipped emoji2's).
+  # Merged manifest, over a REAL aapt2 dump (v0.1.14, which shipped emoji2's
+  # and WorkManager's).
   local real="${REPO_ROOT}/scripts/ci/fixtures/apk_loadable/v0.1.14.manifest.txt"
   grep -v '^#' "${real}" >"${tmp}/x-shipped.txt"
   _case "v0.1.14's manifest, emoji2's initializer included, fails" 1 check_merged_manifest "${tmp}/x-shipped.txt"
-  awk '/androidx\.emoji2\.text\.EmojiCompatInitializer/ { skip = 2; next } skip > 0 && /android:value/ { skip = 0; next } { print }' \
-    "${tmp}/x-shipped.txt" >"${tmp}/x-removed.txt"
-  _case "the same manifest without it passes" 0 check_merged_manifest "${tmp}/x-removed.txt"
+  _drop_initializer() { # <name regex> <in> <out>
+    awk -v n="$1" '$0 ~ n { skip = 2; next } skip > 0 && /android:value/ { skip = 0; next } { print }' "$2" >"$3"
+  }
+  _drop_initializer 'androidx[.]emoji2[.]text[.]EmojiCompatInitializer' "${tmp}/x-shipped.txt" "${tmp}/x-wm.txt"
+  _case "the same manifest without it, WorkManager's still listed, fails" 1 check_merged_manifest "${tmp}/x-wm.txt"
+  _drop_initializer 'androidx[.]work[.]WorkManagerInitializer' "${tmp}/x-wm.txt" "${tmp}/x-removed.txt"
+  _case "the same manifest without either passes" 0 check_merged_manifest "${tmp}/x-removed.txt"
   sed 's/androidx\.profileinstaller\.ProfileInstallerInitializer/androidx.example.NewInitializer/g' \
     "${tmp}/x-removed.txt" >"${tmp}/x-new.txt"
   _case "an initializer nobody listed fails" 1 check_merged_manifest "${tmp}/x-new.txt"
@@ -159,7 +175,7 @@ self_test() {
     echo "uCrop runtime-deps guard: self-test FAILED (${failures})" >&2
     return 1
   fi
-  echo "uCrop runtime-deps guard: self-test OK (13 fixtures)."
+  echo "uCrop runtime-deps guard: self-test OK (15 fixtures)."
 }
 
 # The static check reads a manifest it could not parse as malformed, so a
@@ -179,7 +195,7 @@ case "${1:-}" in
   "")
     need_xmllint
     check_static "${GRADLE_FILE}" "${MANIFEST}"
-    echo "OK: uCrop's AndroidX dependencies are declared and emoji2's initializer is removed."
+    echo "OK: uCrop's AndroidX dependencies are declared and the emoji2 and WorkManager initializers are removed."
     ;;
   *) echo "usage: $0 [--self-test | --merged-manifest <file>]" >&2; exit 2 ;;
 esac

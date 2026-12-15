@@ -74,8 +74,8 @@ Map<String, String> namedArgumentsOf(
     constructed: constructed,
   );
   return {
-    for (final argument in args.arguments.whereType<NamedExpression>())
-      argument.name.label.name: argument.expression.toSource(),
+    for (final argument in args.arguments.whereType<NamedArgument>())
+      argument.name.lexeme: argument.argumentExpression.toSource(),
   };
 }
 

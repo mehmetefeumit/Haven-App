@@ -24,11 +24,11 @@ void main() {
       throwIfDiagnostics: false,
     ).unit;
     final shell = unit.declarations.whereType<ClassDeclaration>().singleWhere(
-      (c) => c.name.lexeme == '_MapShellState',
+      (c) => c.namePart.typeName.lexeme == '_MapShellState',
     );
-    final startup = shell.members.whereType<MethodDeclaration>().singleWhere(
-      (m) => m.name.lexeme == '_runStartupTasks',
-    );
+    final startup = shell.body.members
+        .whereType<MethodDeclaration>()
+        .singleWhere((m) => m.name.lexeme == '_runStartupTasks');
     final body = startup.body.toSource();
     expect(
       body,
@@ -52,9 +52,9 @@ void main() {
       throwIfDiagnostics: false,
     ).unit;
     final shell = unit.declarations.whereType<ClassDeclaration>().singleWhere(
-      (c) => c.name.lexeme == '_MapShellState',
+      (c) => c.namePart.typeName.lexeme == '_MapShellState',
     );
-    String body(String name) => shell.members
+    String body(String name) => shell.body.members
         .whereType<MethodDeclaration>()
         .singleWhere((m) => m.name.lexeme == name)
         .body
@@ -98,9 +98,9 @@ void main() {
       content: File('lib/src/pages/map_shell.dart').readAsStringSync(),
       throwIfDiagnostics: false,
     ).unit.declarations.whereType<ClassDeclaration>().singleWhere(
-      (c) => c.name.lexeme == '_MapShellState',
+      (c) => c.namePart.typeName.lexeme == '_MapShellState',
     );
-    final caller = shell.members
+    final caller = shell.body.members
         .whereType<MethodDeclaration>()
         .singleWhere((m) => m.name.lexeme == '_reseedOwnNameAfterReset')
         .toSource();
@@ -110,9 +110,9 @@ void main() {
       ).readAsStringSync(),
       throwIfDiagnostics: false,
     ).unit.declarations.whereType<ClassDeclaration>().singleWhere(
-      (c) => c.name.lexeme == 'NostrProfileService',
+      (c) => c.namePart.typeName.lexeme == 'NostrProfileService',
     );
-    final fetch = service.members
+    final fetch = service.body.members
         .whereType<MethodDeclaration>()
         .singleWhere((m) => m.name.lexeme == 'fetchOwnPublishedProfile')
         .toSource();

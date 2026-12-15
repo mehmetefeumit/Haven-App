@@ -306,6 +306,113 @@ void main() {
     });
   });
 
+  group('nextFixRequestInterval measured from an anchor', () {
+    // The re-aim after a delivery that came off its arm. The platform holds a
+    // new request back by `interval − age(the fix it last delivered)`
+    // (`calculateRequestDelayMillis`), so an interval measured from the plan
+    // instant lands early by that age — and, at the floor, puts the delay
+    // under MIN_REQUEST_DELAY_MS: a continuous HIGH_ACCURACY request.
+
+    /// Today's function, stated independently: the aim from now, floored.
+    Duration fromNow(DateTime earliestDue, DateTime now, DateTime start) {
+      final ceiling = [
+        start.add(kLocationPublishMaxInterval - kBackgroundFixLeadTime),
+        now.add(kLocationPublishMaxInterval),
+      ].reduce((a, b) => a.isBefore(b) ? a : b);
+      final target = earliestDue.subtract(kBackgroundFixLeadTime);
+      final aim = target.isBefore(ceiling) ? target : ceiling;
+      final interval = aim.difference(now);
+      return interval < kMinFixRequestInterval
+          ? kMinFixRequestInterval
+          : interval;
+    }
+
+    test('an anchor at now is the function without one, over the whole '
+        'sweep', () {
+      var points = 0;
+      for (var ms = -60000; ms <= 300000; ms += 500) {
+        for (final ahead in const [0, 10, 30]) {
+          final start = t0.add(Duration(seconds: ahead));
+          final due = t0.add(Duration(milliseconds: ms));
+          final want = fromNow(due, t0, start);
+          expect(
+            nextFixRequestInterval(
+              earliestDue: due,
+              now: t0,
+              plannedPublishStart: start,
+            ),
+            want,
+            reason: 'no anchor, aim at ${ms}ms, publish ${ahead}s ahead',
+          );
+          expect(
+            nextFixRequestInterval(
+              earliestDue: due,
+              now: t0,
+              plannedPublishStart: start,
+              anchor: t0,
+            ),
+            want,
+            reason: 'anchor at now, aim at ${ms}ms, publish ${ahead}s ahead',
+          );
+          points++;
+        }
+      }
+      expect(points, 721 * 3);
+    });
+
+    test('an earlier anchor lands the delivery on the aim and keeps the '
+        "platform's delay over MIN_REQUEST_DELAY_MS", () {
+      for (var age = 1; age <= 20; age++) {
+        final anchor = t0.subtract(Duration(seconds: age));
+        for (var ms = -60000; ms <= 120000; ms += 500) {
+          final due = t0.add(Duration(milliseconds: ms));
+          final interval = nextFixRequestInterval(
+            earliestDue: due,
+            now: t0,
+            plannedPublishStart: t0,
+            anchor: anchor,
+          );
+          // The platform's first delivery is the anchor plus the interval; its
+          // delay at the registration instant is that minus now.
+          final delivery = anchor.add(interval);
+          expect(
+            delivery,
+            t0.add(fromNow(due, t0, t0)),
+            reason:
+                'age ${age}s, aim at ${ms}ms: the delivery must land where '
+                'the same request asked from now would aim it',
+          );
+          expect(
+            delivery.difference(t0),
+            greaterThan(kMinRequestDelay),
+            reason:
+                'age ${age}s, aim at ${ms}ms: a delay at or under 30 s is '
+                'a continuous request',
+          );
+        }
+      }
+    });
+
+    test('an anchor after now is clamped to now', () {
+      // The wall clock can step back between the delivery and the plan.
+      for (final ms in const [-60000, 0, 40000, 120000]) {
+        final due = t0.add(Duration(milliseconds: ms));
+        expect(
+          nextFixRequestInterval(
+            earliestDue: due,
+            now: t0,
+            plannedPublishStart: t0,
+            anchor: t0.add(const Duration(seconds: 3)),
+          ),
+          fromNow(due, t0, t0),
+          reason:
+              'aim at ${ms}ms: an anchor in the future would shorten the '
+              'interval under the floor',
+        );
+      }
+    });
+  });
+
   group('registrationIsAligned', () {
     test('tolerates kRegistrationSlack and no more', () {
       // The loop breaker: a re-registration costs a cancel + listen and, on

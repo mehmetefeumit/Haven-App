@@ -563,7 +563,10 @@ const Duration kBackgroundFixHorizon = Duration(seconds: 30);
 ///
 /// Under [kBackgroundFixLeadTime] by construction: a kept registration is at
 /// most this far off the new aim, so it can never deliver AFTER the due-time
-/// the lead was reserved for.
+/// the lead was reserved for — which holds only while the platform measures
+/// it from its arm. Once it has delivered a fix more than this long after the
+/// arm, it measures from that delivery instead, so the background cycle
+/// re-aims it then rather than keep it (`_ensureRegistration`).
 const Duration kRegistrationSlack = Duration(seconds: 5);
 
 /// Timeout on the scoped `Haven:publish` wake lock the foreground service holds

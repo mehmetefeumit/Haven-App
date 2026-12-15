@@ -7,6 +7,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.os.Process
 import android.provider.Settings
 import androidx.core.app.ActivityCompat
 import com.pravera.flutter_foreground_task.FlutterForegroundTaskLifecycleListener
@@ -20,7 +21,9 @@ private const val CHANNEL_NAME = "haven.app/background_location"
 /**
  * The background-location state both engines read: `required` (Android 11+),
  * `granted` (true when not required), the OS's own localized label for
- * "Allow all the time", and the foreground grant the resume rule also needs.
+ * "Allow all the time", the foreground grant the resume rule also needs, and
+ * `resumesAfterUpdate`, false on Android 11-13, which record an update's kill
+ * as the user's Stop, so an update there starts nothing ([stopVerdict]).
  */
 private fun status(context: Context): Map<String, Any?> = mapOf(
     "required" to LocationGrants.backgroundRequired,
@@ -31,12 +34,15 @@ private fun status(context: Context): Map<String, Any?> = mapOf(
         null
     },
     "foregroundGranted" to LocationGrants.foreground(context),
+    "resumesAfterUpdate" to
+        (Build.VERSION.SDK_INT !in Build.VERSION_CODES.R..Build.VERSION_CODES.TIRAMISU),
 )
 
 /**
  * `haven.app/background_location` on the UI engine: `status`, `request` (the
  * background permission alone, owner-directed 2026-11-26, OD-R2),
- * `openAppSettings`, and `markStopped` (`BootResume.markStopped`).
+ * `openAppSettings`, `markStopped` (`BootResume.markStopped`) and
+ * `systemRestrictions` (the Diagnostic report's, [systemRestrictions]).
  *
  * `request` answers whether the OS showed its page. Android gives no direct
  * signal, so the answer is read from `shouldShowRequestPermissionRationale`
@@ -81,6 +87,7 @@ class BackgroundLocation(private val activity: Activity) : MethodChannel.MethodC
                 BootResume.markStopped(activity)
                 result.success(null)
             }
+            "systemRestrictions" -> result.success(systemRestrictions(activity))
             else -> result.notImplemented()
         }
     }
@@ -119,9 +126,17 @@ class BackgroundLocation(private val activity: Activity) : MethodChannel.MethodC
 
     /**
      * The same channel on the foreground-service engine: `status` for the
-     * system-start gate, and `postResumeNotice` for a start it refuses.
-     * Registered from [HavenApplication] because that engine is created
-     * without an activity (boot, sticky restart).
+     * system-start gate, `postResumeNotice` for a start it refuses and
+     * `repaintSharing` for one it lets run. Registered from [HavenApplication]
+     * because that engine is created without an activity (boot, sticky
+     * restart). Every engine bring-up uses the shutdown proofs up
+     * ([ResumeState.clearProofs]). Every task start, a refused one included,
+     * also records the start (pid, instant, boot, the exit records that
+     * already exist and the notice causes still held), which clears both
+     * stop latches; registers [ShutdownProof] for it; and arms
+     * [ResumeWatchdog]. Clearing the latches at any start is safe: Haven
+     * makes a system start only while they are clear, and Android restarts no
+     * service the user stopped, so the start is the user opening Haven.
      */
     object ServiceEngine :
         FlutterForegroundTaskLifecycleListener,
@@ -132,7 +147,11 @@ class BackgroundLocation(private val activity: Activity) : MethodChannel.MethodC
             this.context = context
         }
 
+        // The earliest hook of a service start the plugin offers: it runs in
+        // onStartCommand, before the Dart task, so before the task records
+        // itself (onTaskStart).
         override fun onEngineCreate(flutterEngine: FlutterEngine?) {
+            context?.let { ResumeState.clearProofs(ResumeState.open(it)) }
             val messenger = flutterEngine?.dartExecutor?.binaryMessenger ?: return
             MethodChannel(messenger, CHANNEL_NAME).setMethodCallHandler(this)
         }
@@ -142,18 +161,40 @@ class BackgroundLocation(private val activity: Activity) : MethodChannel.MethodC
             when (call.method) {
                 "status" -> result.success(status(ctx))
                 "postResumeNotice" -> {
-                    ResumeNotice.post(ctx)
+                    BootResume.postRefusedStartNotice(ctx)
+                    result.success(null)
+                }
+                "repaintSharing" -> {
+                    BootResume.repaintSharing(ctx)
                     result.success(null)
                 }
                 else -> result.notImplemented()
             }
         }
 
-        override fun onTaskStart(starter: FlutterForegroundTaskStarter) = Unit
+        // The plugin calls this on the main looper just after it sends the
+        // task's `onStart`; the gate's calls back are handled on that looper
+        // after it, so a refused start's notice is recorded after the clear.
+        override fun onTaskStart(starter: FlutterForegroundTaskStarter) {
+            val ctx = context ?: return
+            val now = System.currentTimeMillis()
+            ResumeState.recordTaskStart(
+                ResumeState.open(ctx),
+                Process.myPid(),
+                now,
+                BootResume.bootCount(ctx),
+                UserStop.exitKeys(ctx),
+                BootResume.currentCauses(ctx),
+            )
+            ShutdownProof.register(ctx, now)
+            ResumeWatchdog.arm(ctx)
+        }
 
         override fun onTaskRepeatEvent() = Unit
 
-        override fun onTaskDestroy() = Unit
+        override fun onTaskDestroy() {
+            context?.let { ShutdownProof.unregister(it) }
+        }
 
         override fun onEngineWillDestroy() = Unit
     }

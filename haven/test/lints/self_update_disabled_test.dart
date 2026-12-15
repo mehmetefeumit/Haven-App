@@ -391,9 +391,7 @@ class _CallbackCollector extends RecursiveAstVisitor<void> {
 
   void _collectArguments(ArgumentList arguments) {
     for (final argument in arguments.arguments) {
-      final value = argument is NamedExpression
-          ? argument.expression
-          : argument;
+      final value = argument.argumentExpression;
       if (value is FunctionExpression) {
         bodies.add(value);
       } else if (value is SimpleIdentifier) {

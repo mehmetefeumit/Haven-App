@@ -68,7 +68,20 @@ private let HAVEN_SLC_LOG = OSLog(subsystem: "haven_ios", category: "slc")
 /// here. No coordinate is ever logged (Security Rule 6): the region's centre
 /// is passed to CoreLocation and never to a log line.
 ///
-/// Both wakes share one catch-up floor per process (`catchupDue()`): the
+/// ## Visits (Apple's third relaunch service, same gates plus the consent)
+///
+/// Visit monitoring relaunches a terminated app when iOS has a visit to
+/// deliver — an arrival at or a departure from a place — which covers the
+/// stop at the end of a journey SLC and the region may have missed. It is
+/// started with SLC only for a user `resumeConsented()` holds for, and
+/// stopped for everyone else at the same call: for them a relaunch is
+/// receive-only, and a visit would only add sweeps (relay contact) they did
+/// not agree to (Rule 10), as with the smaller region. Released by
+/// `stopMonitoring()`. A visit reaches Dart through the same `runCatchup`
+/// channel and re-centres the region; the visit itself — its coordinate and
+/// its times — is never read.
+///
+/// All three wakes share one catch-up floor per process (`catchupDue()`): the
 /// smaller circle would otherwise multiply background relay contact while
 /// driving. The region always re-centres; only the sweep is throttled, and
 /// the first wake of a process always sweeps.
@@ -102,6 +115,7 @@ private let HAVEN_SLC_LOG = OSLog(subsystem: "haven_ios", category: "slc")
 ///   - Channel call reaches Dart handler (no weak-reference deallocation).
 ///   - Monitoring does NOT start when either flag is false (privacy inert).
 ///   - `stopMonitoring()` via Dart teardown channel actually stops SLC.
+///   - A visit relaunches a terminated app.
 final class HavenSLCHandler: NSObject, CLLocationManagerDelegate {
   /// The MethodChannel name for triggering a Dart catch-up from SLC wakes.
   static let channelName = "haven.app/ios_background_catchup"
@@ -181,8 +195,8 @@ final class HavenSLCHandler: NSObject, CLLocationManagerDelegate {
   /// if the Dart handler is not yet registered on SLC relaunch.
   private weak var bgTaskHandler: HavenBGTaskHandler?
 
-  /// Called once per enabled delivery, SLC or relaunch-region exit, before
-  /// the catch-up floor. `AppDelegate` wires it to the location-launch rule
+  /// Called once per enabled delivery, SLC, relaunch-region exit or visit,
+  /// before the catch-up floor. `AppDelegate` wires it to the location-launch rule
   /// (OD-R1), which needs every delivery: the floor would hide one.
   var onLocationEvent: (() -> Void)?
 
@@ -266,20 +280,30 @@ final class HavenSLCHandler: NSObject, CLLocationManagerDelegate {
       return
     }
     locationManager.startMonitoringSignificantLocationChanges()
+    // Re-decided at every arm, so a consent gained or lost since the last one
+    // takes effect here (see "Visits" above).
+    if HavenBackgroundSessionHandler.resumeConsented() {
+      locationManager.startMonitoringVisits()
+    } else {
+      locationManager.stopMonitoringVisits()
+    }
     // Arm the relaunch region from whatever fix CoreLocation already holds.
     // A cold launch with no cached fix simply arms nothing here; the first SLC
     // delivery centres it.
     refreshRelaunchRegion(around: locationManager.location)
   }
 
-  /// Stops SLC monitoring and releases the relaunch region unconditionally.
+  /// Stops SLC and visit monitoring, releases the relaunch region and forgets
+  /// the recorded background starts, unconditionally.
   ///
   /// Called from the Dart teardown channel when the user disables background
   /// sharing, so SLC wakes stop immediately after opt-out.
   func stopMonitoring() {
     locationManager.stopMonitoringSignificantLocationChanges()
+    locationManager.stopMonitoringVisits()
     stopRelaunchRegion()
     endBackgroundTask()
+    HavenBackgroundStarts.clear()
   }
 
   /// Re-centres the single relaunch region on [location].
@@ -368,6 +392,22 @@ final class HavenSLCHandler: NSObject, CLLocationManagerDelegate {
     // crossing, but nothing guarantees it post-dates it — the staleness bound
     // inside `refreshRelaunchRegion` is what stops a cached fix from an
     // earlier session pinning the new circle where the device no longer is.
+    refreshRelaunchRegion(around: manager.location)
+
+    guard catchupDue() else { return }
+    beginCatchupWindow()
+    triggerDartCatchup()
+  }
+
+  /// Fires on a visit, including on the relaunch of a terminated app. Same
+  /// receive-only catch-up as an SLC wake. The visit is unnamed (`_`) so its
+  /// coordinate and times cannot be read here, let alone logged.
+  func locationManager(_ manager: CLLocationManager, didVisit _: CLVisit) {
+    guard isEnabled() else { return }
+    onLocationEvent?()
+
+    // A visit is where the device is now, so the circle follows it; the
+    // staleness bound inside `refreshRelaunchRegion` rejects a cached fix.
     refreshRelaunchRegion(around: manager.location)
 
     guard catchupDue() else { return }

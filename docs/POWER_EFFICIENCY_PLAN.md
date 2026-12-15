@@ -463,7 +463,8 @@ pins `gateAt < indexOf('getCurrentLocation(')`). (iii) **Interval formula**
 historical-delivery / delayed-register regime applies; `I = 0` would be a continuous HIGH_ACCURACY request with
 NO historical delivery, and a 72 s floor anchored at the last publish would starve a second circle due 31–71 s
 later by up to 41 s → 219–239 s realized gap, a TTL breach); `kRegistrationSlack = 5 s` (an aligned
-registration is never re-issued — the loop breaker against historical re-delivery); registered at the START of
+registration is not re-issued — the loop breaker against historical re-delivery — unless its last delivery came
+more than the slack after its arm, FIELD FIX 2026-12-12); registered at the START of
 the cycle with pre-sampled jitter. **The initial `I` is never 0, and the handoff costs no one-shot on S+:** the FGS isolate's
 `GeolocatorLocationService` is a SEPARATE instance (`:668`) with an EMPTY cache — the UI's warm fix is not there —
 so the first cycle registers first (the registration precedes `getCurrentLocation()` by design) and then awaits the
@@ -1658,7 +1659,8 @@ fixed" after P2a is reading it wrong, and §6.5a's table says so per term.
   `finally`: release lock, then if `_deliveryPending` and something is due within the horizon → one follow-up cycle.
 - **`_ensureRegistration(target)`:** if a registration exists and `|registeredTarget − target| ≤ kRegistrationSlack`
   (5 s) keep it (loop breaker: a re-registration re-delivers the historical fix, dropped by the timestamp dedupe; an
-  aligned target is never re-registered); else cancel the subscription (if any) and
+  aligned target is not re-registered while the last delivery came within the slack of the arm — FIELD FIX
+  2026-12-12); else cancel the subscription (if any) and
   `getLocationStream(profile: backgroundService(interval: nextFixRequestInterval(...)))` — never below
   `kMinFixRequestInterval` (31 s) — on the isolate's own `GeolocatorLocationService` (`_locationService`, built at
   `:668`); the subscription's data callback is `delivery`. `onDestroy` cancels it first (before the drain at `:525`);
@@ -1947,8 +1949,9 @@ named below rather than the Design.
   same rule itself. **Attributed by the ARMING CYCLE and never by proximity or by the interval alone**,
   and both halves of that matter. By proximity, because a registration OUTLIVES the cycle that armed it — a delivery
   landing more than `kBackgroundFixHorizon − kBackgroundFixLeadTime` before the aim publishes nothing and re-arms
-  nothing (`registrationIsAligned`), which is the red capture's own shape at a harmless 128 s and would red a
-  CORRECT build at 39 s. By interval, because run 34511084722's 40 s registration — armed by a delivery-driven cycle
+  nothing (`registrationIsAligned`), which is the red capture's own shape at 128 s and would red a CORRECT build
+  at 39 s. (Not harmless at 128 s: a delivery that early came off its arm, and the registration kept for it next
+  delivers 90 % of its interval after it — the FIELD FIX of 2026-12-12 below.) By interval, because run 34511084722's 40 s registration — armed by a delivery-driven cycle
   through the overdue-planning defect, delivering at 45 s — has to stay the failure it is. Self-test fixtures (34e),
   (70) and (71e) pin the three readings against each other. The interval-0 carve-out gains `stream-error` beside
   `watchdog` and stays keyed on PROXIMITY, because a one-shot is taken inside the cycle that needs it.
@@ -1987,6 +1990,45 @@ permission) errors before `requestLocationUpdates`, so a spent attempt costs no 
 (`suspend()` cancels a pending re-arm; the resume handler's `resumeStream()` replaces a faulted subscription), never
 past a blocked verdict, and never on iOS, where a CoreLocation error leaves the session running. Tests:
 `location_access_provider_test.dart`, group "stream re-arm".
+
+**FIELD FIX — 2026-12-12: a registration that delivered off its arm is re-aimed.** The recovery above restored the
+delivery-driven cadence only when the restarted provider measured its registration from the arm. On the CI runs of
+PRs #112 and #113 it measured from the fix taken before the reap (`fix + ask + TTFF`: 07:59:51.1 = 07:57:41.3 +
+125.5 + ~4.3 s), so the recovery's registration delivered 22–25 s before its aim, nothing was due inside
+`kBackgroundFixHorizon`, `registrationIsAligned` kept the registration, and AOSP's fastest-interval gate
+(`LocationProviderManager:885-899`; geolocator sets `minUpdateInterval = interval`) held its next delivery to 90 % of
+the interval after that early fix. The circle waited for the watchdog, up to `kBackgroundRepeatInterval` late. On a
+Play-services phone any `fused`-only disable (an update, the config-reload reaper, LMK) that lands mid-interval
+takes the same path; that phones anchor the same way is ASSUMED.
+- **What ships.** `_ensureRegistration` keeps an aligned registration only while `_lastDeliveryAt − _registeredAt ≤
+  kRegistrationSlack`, both on the FGS's own clock — never on `Position.timestamp`, whose clock is the device's. A
+  later delivery re-registers, and `nextFixRequestInterval(anchor:)` measures the ask from that delivery (clamped to
+  `now`), so it lands on the aim or, at the floor, `kMinFixRequestInterval` after the fix the platform measures
+  from. It prints `[BackgroundTask] registration re-aimed (delivered Ns after the arm)` — fixed words and an offset
+  (Rule 15). It cannot loop: it fires at most once per NEW delivery, a replay is de-duplicated before it sets
+  `_lastDeliveryAt`, NEW deliveries on one registration are ≥ 27.9 s apart, and a fresh registration's ungated first
+  fix lands within the slack. A fix that lands mid-cycle after the cycle's own arm is not re-aimed; its successor is
+  late by at most the rest of that cycle. `check_android_location_power.sh` check (5) still reads two call sites.
+- **With two or more circles** a burst that defers a circle due at the kept aim also re-aims, at the floor, inside a
+  publishing cycle — the deferred circle then publishes on the re-aim's delivery instead of the watchdog's.
+- **Lane.** The B1 runner accepts a `re-aimed` arm beside a `stream-error` one (step 5's 31 s floor; step 7's
+  `min(55 s, 0.9·ask − fix age)`), bound to the arm of the marker's own cycle, and holds the marker to the capture:
+  only in a `trigger=delivery` cycle between the slack after the live arm and the slack before its aim, in a cycle
+  that published nothing (the lane's one circle), never twice without a publish or a stream disturbance between —
+  and a `trigger=delivery` cycle past the slack that publishes, arms and marks nothing is a finding of its own
+  (`KEPT`), so the PR #112/#113 window is a deterministic red. Self-test fixtures (96)–(96n);
+  `docs/E2E_TROUBLESHOOTING.md` failure mode 19.
+- **Tests** (`background_location_task_delivery_cycle_test.dart`, group "a registration that delivered off its arm is
+  re-aimed"; `background_fix_request_test.dart`, group "nextFixRequestInterval measured from an anchor"): the
+  reproduced CI shape, its plan 6 s after the delivery, re-aims to the floor measured from the delivery (37 s,
+  where a plan-anchored ask would read 31 s and hold the platform only 25 s) with no publish and no one-shot, and
+  the re-aim's delivery publishes — the handler's half of the anchor; a
+  delivery 5–20 s before the aim still publishes with no marker; the re-aim's replay costs no cycle; the boundary is
+  kept at +5 s and re-aimed at +6 s; no planted name, relay, id or coordinate reaches the log; a fix clock ±6 h off
+  changes nothing; a stop before the re-aim prints nothing; the multi-circle defer; and the function's half: the anchored
+  interval equals the unanchored one at `anchor == now` over the whole sweep, lands on the aim from an earlier anchor
+  and clamps a later one.
+- **Power:** ESTIMATED in §6.5a — at most one more hot acquisition per reap, and no wake.
 
 ### 5.3 Phase P3 — iOS native location owner with accuracy profiles + tier-based indicator/session policy + copy/l10n (D1, D2) [OD1]
 
@@ -3894,6 +3936,21 @@ sharing for as long as the process stays executable, priced by the third row and
 actually grants a refresh launch is iOS's decision and unobserved (M7 §6 item 2n, DEFERRED). `docs/POWER_MEASUREMENT.md`
 gets no row. → L-141.
 
+**The off-arm re-aim (FIELD FIX 2026-12-12) adds no wake and no timer, and at most one acquisition per reap,
+ESTIMATED.** It runs only after a delivery that came off its registration's arm — on a phone, the first delivery
+after a Play-services reap whose restarted provider measured from an older fix, or a burst with two or more circles
+that deferred one due at the kept aim. Its delivery wakes the process for the publish the watchdog's tick would
+otherwise have made, so E-A2's count is unchanged. What it can add is one hot fix: ≈ 5 s (E-I3) at 60–85 mA (E-I1) ≈
+0.08–0.12 mAh ≈ **0.002–0.003 % per reap, ESTIMATED** (E-P1). It is an addition, not a swap: the watchdog's publish
+it replaces sealed the cached early fix and acquired nothing. Two tails, both ESTIMATED. (a) The re-aim's platform
+delay is at least `31 s − δ`, δ the time from the platform taking the fix to the FGS receiving it; where δ exceeds 1 s
+the delay drops under `MIN_REQUEST_DELAY_MS` (30 s) and the request runs continuously at HIGH_ACCURACY until its
+delivery, up to ≈ 29 s once per reap: ≈ 29 s × 60–85 mA (E-I1) ≈ 0.48–0.68 mAh ≈ **0.011–0.015 % per reap** (E-P1).
+δ ≤ 1 s is ASSUMED for the fused provider, and no build logs it. (b) A defer re-aims once per defer, not per reap:
+with two or more circles, each burst that defers a circle due at the kept aim costs one such acquisition. How often
+Play services reaps its process on a phone, and how often a burst defers, are unobserved, so no %/h follows, and
+`docs/POWER_MEASUREMENT.md` gets no row.
+
 **Three findings the model itself produces**, each worth acting on and none of which needed a phone:
 1. **Most of the Android GNSS win is P1's, not P2a's.** Releasing the never-cancelled 1 Hz UI stream at pause takes
    the duty from ≈ 100 % to the FGS one-shot's ≈ 7–42 % (5–30 s per 72 s tick); P2a then takes ≈ 7–42 % to ≈ 4 % and,
@@ -4571,8 +4628,8 @@ so it is a refinement of `DECIDED`, never a third thing. §9.8 lists the chains 
 | **Cost** | The honest downside the decision buys. `—` means the record states none, which is itself worth noticing. |
 | **Invalidated by** | The observation that would mean this decision is wrong. This is the column the ledger exists for: it is written so that someone who sees that observation knows to come back here, and so that "we never thought about it" is never the answer. |
 
-**Size.** 141 rows, `L-01`–`L-141`, contiguous and each id used once, across §9.1–§9.10 (§9.7a, §9.7b, §9.7c, §9.7d,
-§9.7e, §9.7f, §9.7g, §9.7h, §9.7i, §9.7j, §9.7k and §9.7l included); it read "140" until 2026-11-28, "138" until 2026-11-26, "137" until 2026-11-20, and "134" until 2026-11-12, though §9.7g and §9.7h had each added a row. **It read "119 rows, `L-01`–`L-119`" until 2026-09-09 — already stale by one before that day's five rows
+**Size.** 144 rows, `L-01`–`L-144`, contiguous and each id used once, across §9.1–§9.10 (§9.7a, §9.7b, §9.7c, §9.7d,
+§9.7e, §9.7f, §9.7g, §9.7h, §9.7i, §9.7j, §9.7k, §9.7l, §9.7m and §9.7n included); it read "141" until 2026-12-12, though §9.7m had added two rows, "140" until 2026-11-28, "138" until 2026-11-26, "137" until 2026-11-20, and "134" until 2026-11-12, though §9.7g and §9.7h had each added a row. **It read "119 rows, `L-01`–`L-119`" until 2026-09-09 — already stale by one before that day's five rows
 were added, because L-120 was appended to §9.10 without this sentence being touched, and it then read "125" for as
 long as it took OD4-d's implementation to add §9.7b's five, and "131" for as long as it took the roster bound's own
 landing to add §9.7d's one, and "132" for as long as it took OD4-c's own implementation to add §9.7e's one, and "133" for as
@@ -4897,6 +4954,25 @@ happen on iPhone without the user opening Haven, so it bumps the background disc
 | # | Date | Status | Decision | Rejected — and why | Cost | Invalidated by |
 |---|---|---|---|---|---|---|
 | **L-141** | 2026-11-28 | **DECIDED** (owner) | **iOS: a location launch is the first location event CoreLocation delivers to a process no scene has brought to the front — any such event, so a background app refresh resumes sharing without movement (D4); the iPhone background disclosure goes to version 3.** Under scenes UIKit passes no launch options and every launch starts in `.background`, so L-139's `launchOptions[.location]` read is gone; `HavenSLCHandler`'s `onLocationEvent` (a significant-change update or a relaunch-region exit, behind `isEnabled()`) calls `AppDelegate.noteLocationLaunch`, which sets `launchedForLocation` once per process and never after `sceneWillEnterForeground`, opens the launch window and tells Dart (`ForegroundStartUpGate`'s `locationLaunches`). iOS delivers a fix whenever significant-change monitoring restarts, which every launch does, so an `app.haven.catchup` launch counts. The native gate is L-139's, unchanged (`backgroundStartPermitted`: the launch, Always, `resumeConsented()`); `kBackgroundDisclosureVersion` and `kBgDisclosureResumeVersion` are 3, while Android stays on `kAndroidBackgroundDisclosureVersion` 2, its resume being what version 2 described. → §6.5a ("Resuming after close", the 2026-11-28 note), M7 §6 items 2m–2p | **The relaunch-region exit alone** — a narrower signal, but a significant-change-only relaunch, or one with the region unarmed, would stay receive-only; the owner chose any location event, knowing the consequence. **Keeping `launchOptions[.location]`** — nil for an app that supports scenes. | Copy and consent: every iPhone user with sharing on sees the updated disclosure once, the v2 cohort included. Relay-observable: this device's kind-445 can appear after Haven was closed with the phone at rest, timed by iOS's background refresh rather than by movement. Battery: §6.5a's 2026-11-28 note, a ceiling of ≈ 0.08 %/h **ESTIMATED** that holds only if each refresh-launched process is suspended after its burst (M7 §6 item 2j). A user's cold launch can be marked a location launch for the instant before its scene comes to the front (M7 §6 item 2p). | M7 §6 item 2n showing no kind-445 from a refresh launch on a device with Always and v3 whose launch received a fix; item 2m showing `sceneWillEnterForeground` in a location relaunch before its first fix; a battery trace attributing material drain to refresh-launched processes that stay executable |
+
+### 9.7m 2026-12-11 — the Android resume watchdog, a periodic background wake
+
+One row. It adds a periodic WorkManager job that runs whatever the app's state while sharing is on, so it is a new
+background wake; it publishes nothing itself and starts the sharing service only under L-140's resume rule.
+
+| # | Date | Status | Decision | Rejected — and why | Cost | Invalidated by |
+|---|---|---|---|---|---|---|
+| **L-142** | 2026-12-11 | **DECIDED** | **Android: `ResumeWatchdog`, periodic work at WorkManager's 15-minute minimum with no constraint, unique and kept, armed at every start of the sharing task, runs `decideResume` for a service stopped with no callback (Task Manager's Stop).** With the battery-optimization exemption it restarts the service; without it Android 12+ refuses the background start and the run posts the resume notice, once per stop (`haven_resume_state`). It cancels itself with sharing off or the plugin status at `API_STOP`; the opt-out's `cancelAll()` cancels it; a force stop removes it. → `haven-core/SECURITY.md` "Android: resume after a reboot or an app update", M7 changelog 2026-12-11, `e2e-android-resume.yml` legs W and W2 | **A constraint** (network, battery not low) — it would only delay a restart that needs neither. **An exact alarm** — a keep-alive the plan does not use. **Re-enabling the plugin's `RestartReceiver`** — outside the resume rule. | Battery, **ESTIMATED**: with the service running the run lands in its live process and does nothing, ≈ 0; with the service down and the start refused, or the notice already posted, each run cold-starts Haven's process (the `Application`'s listeners and keyring context, no Flutter engine) and returns — at most four process starts an hour, fewer under Doze and App Standby, until the user opens Haven or turns sharing off, a few hundred milliseconds of CPU each, under 0.01 %/h of a 4000 mAh battery **ESTIMATED**, below the catch-up worker's per-wake cost (a Rust bootstrap). Relay-observable: none from the job itself; a restarted service publishes as any start does. | A battery trace attributing measurable drain to Haven process starts while the service is down; a device on which the restart it makes is refused even with the exemption (leg W red with the exemption held) |
+| **L-143** | 2026-12-11 | **DECIDED** (amends L-142) | **The watchdog honours the user's stop (owner-directed: user choice is final).** After Task Manager's Stop or a force stop (`REASON_USER_REQUESTED` for the pid that last started the task, latched in `haven_resume_state`) it starts nothing, posts no notice and cancels itself; L-142's restart and once-per-stop notice now apply to a kill Android does not follow with a restart. → `haven-core/SECURITY.md` "Android: resume after a reboot or an app update", M7 changelog 2026-12-11 ("User choice is final"), `e2e-android-resume.yml` legs W and W2 | **Restarting after a Stop with the exemption** (L-142 as written) — it overrides the user's explicit choice. **Posting the resume notice after a Stop** — it asks the user to undo what they just did. | Battery, **ESTIMATED**: after a Stop one run (a process start) reads the exit record and cancels the job, then none, so less than L-142 there. Relay-observable: none. | A device on which Android records a kill the user did not choose as `REASON_USER_REQUESTED` for a process started since the installed version (sharing would then stay off until opened) |
+
+### 9.7n 2026-12-12 — the user's Stop holds at every wake
+
+One row. It adds no wake and no timer: it makes both background jobs — L-142's watchdog and the catch-up — end, and
+stay ended, after the user's Stop, and adds a receiver that runs only at a framework shutdown.
+
+| # | Date | Status | Decision | Rejected — and why | Cost | Invalidated by |
+|---|---|---|---|---|---|---|
+| **L-144** | 2026-12-12 | **DECIDED** (owner; amends L-142 and L-143) | **One stop verdict for every Android run, and after a Stop nothing of Haven's runs again until the user opens it.** `stopVerdict` (`ResumeRule.kt`) is read by every boot, update, watchdog and catch-up run; a reboot resumes only with a proof that the task outlived its boot (`ShutdownProof`'s `ACTION_SHUTDOWN` receiver, or a system exit of the task read in that boot), and an Android 11–13 update, where a kill and a Stop are recorded the same, starts nothing unless a new record shows the task's own process had already ended for another reason. A latched verdict cancels `haven.background_catchup` and `haven.resume_watchdog`; `CatchupStopGate`, WorkManager's worker factory, declines a catch-up run whose verdict is not NONE before any Flutter engine starts; a task start re-registers the catch-up. "Cannot tell" starts nothing and posts the notice once; the notice is owed once for each cause, the refused start's once per task start (L-142's once per stop). → `haven-core/SECURITY.md` "Android: resume after a reboot or an app update" and "Scheduled background wakes (M7)", M7 changelog 2026-12-12, `INV-L-ANDROID-USER-STOP-HOLDS`, `e2e-android-resume.yml` legs S, N, W, W2, WU, C | **Letting the catch-up run its Dart gates after a Stop** (L-143 as written) — each run boots an engine, Rust and the keyring and may reach a relay against the user's choice. **Cancelling only the watchdog** — the catch-up would keep connecting. **Substituting a no-op worker class in the factory** — it breaks `createWorker`'s contract; the documented refusal is the throw. **A wall-clock comparison of exit records** — a clock change ages a record; the start records their keys instead. | Battery, **ESTIMATED**: after a Stop, at most one engine-less process start per pending job (the watchdog's run and the catch-up's, each the `Application`'s listeners and keyring context and one exit-record read, no Flutter engine), then nothing until the user opens Haven — less than L-142/L-143, under which every catch-up run after a Stop still booted its engine. Where a read throws (not latched), the catch-up keeps its schedule and each run is declined the same engine-less way. The shutdown receiver ≈ 0: registered, it runs only at a framework shutdown, one commit. Each task start adds one `BOOT_COUNT` read and one exit-record read, ≈ 0. Relay-observable: after a Stop, none. | A battery trace attributing measurable drain to declined catch-up runs (a device whose exit-record read keeps failing); a device on which a framework shutdown does not deliver `ACTION_SHUTDOWN` to a running service in time (leg B1 red), so normal restarts stop resuming |
 
 ### 9.8 The correction chains
 

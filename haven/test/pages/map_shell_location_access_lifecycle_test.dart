@@ -383,8 +383,8 @@ class _MethodBodyVisitor extends RecursiveAstVisitor<void> {
 
   @override
   void visitClassDeclaration(ClassDeclaration node) {
-    if (node.name.lexeme != className) return;
-    for (final member in node.members) {
+    if (node.namePart.typeName.lexeme != className) return;
+    for (final member in node.body.members) {
       if (member is MethodDeclaration && member.name.lexeme == method) {
         body = member.body;
       }
@@ -1363,8 +1363,8 @@ class _MapShellState {
       // instead of behind it.
       final call = _invocationOf(resumeBlock, 'reanchorOnResume');
       final args = {
-        for (final a in call.argumentList.arguments.whereType<NamedExpression>())
-          a.name.label.name: a.expression.toSource(),
+        for (final a in call.argumentList.arguments.whereType<NamedArgument>())
+          a.name.lexeme: a.argumentExpression.toSource(),
       };
       expect(
         args['burstInFlight'],
@@ -1580,9 +1580,9 @@ class _MapShellState {
       );
       final announce =
           handoff.argumentList.arguments
-                  .whereType<NamedExpression>()
-                  .singleWhere((a) => a.name.label.name == 'announce')
-                  .expression
+                  .whereType<NamedArgument>()
+                  .singleWhere((a) => a.name.lexeme == 'announce')
+                  .argumentExpression
               as FunctionExpression;
       final probe = _InvocationVisitor(name: 'signalTask', body: announce.body);
       announce.body.accept(probe);
