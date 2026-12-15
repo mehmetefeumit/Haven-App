@@ -671,15 +671,31 @@ job_id() {
   (( $(wc -w <<<"${ids}") <= 1 ))
 }
 
-# expect_jobs <leg> <watchdog 0|1> <catch-up 0|1> — each job registered, or not.
+# expect_jobs <leg> <watchdog 0|1> <catch-up 0|1> [<log>] — each job
+# registered, or not, judged from one dump; a read that failed or holds no job
+# list is never read as "no job". A failure prints Haven's jobs from that dump
+# and shows <log>, the leg's capture, when given.
 expect_jobs() {
-  local leg="$1" w c
-  w="$(job_id 0)" || fail "${leg}: more than one unconstrained WorkManager job (${w}); the watchdog's is not identifiable."
-  c="$(job_id 1)" || fail "${leg}: more than one constrained WorkManager job (${c}); the catch-up's is not identifiable."
-  if (( $2 )); then [[ -n "${w}" ]] || fail "${leg}: the resume watchdog's job is not registered."
-  else [[ -z "${w}" ]] || fail "${leg}: the resume watchdog's job is registered (job ${w})."; fi
-  if (( $3 )); then [[ -n "${c}" ]] || fail "${leg}: the catch-up's job is not registered."
-  else [[ -z "${c}" ]] || fail "${leg}: the catch-up's job is registered (job ${c})."; fi
+  local leg="$1" log="${4:-}" dump w c msg=""
+  if ! dump="$(timeout "${ADB_READ_SECS}" adb -s "${DEVICE}" shell dumpsys jobscheduler 2>/dev/null)" \
+     || ! grep -qE '^[[:space:]]*Registered [0-9]+ jobs?:' <<<"${dump}"; then
+    msg="the job list could not be read (dumpsys jobscheduler failed or printed no job list), so neither job's registration is known."
+  else
+    w="$(haven_job_ids_in 0 <<<"${dump}" | tr '\n' ' ')"; w="${w% }"
+    c="$(haven_job_ids_in 1 <<<"${dump}" | tr '\n' ' ')"; c="${c% }"
+    if [[ "${w}" == *' '* ]]; then msg="more than one unconstrained WorkManager job (${w}); the watchdog's is not identifiable."
+    elif [[ "${c}" == *' '* ]]; then msg="more than one constrained WorkManager job (${c}); the catch-up's is not identifiable."
+    elif (( $2 )) && [[ -z "${w}" ]]; then msg="the resume watchdog's job is not registered."
+    elif (( ! $2 )) && [[ -n "${w}" ]]; then msg="the resume watchdog's job is registered (job ${w})."
+    elif (( $3 )) && [[ -z "${c}" ]]; then msg="the catch-up's job is not registered."
+    elif (( ! $3 )) && [[ -n "${c}" ]]; then msg="the catch-up's job is registered (job ${c})."
+    fi
+    [[ -z "${msg}" ]] && return 0
+    echo "--- Haven's WorkManager jobs ---" >&2
+    haven_job_lines_in <<<"${dump}" >&2
+  fi
+  [[ -n "${log}" ]] && fail_with_log "${log}" "${leg}: ${msg}"
+  fail "${leg}: ${msg}"
 }
 
 # wait_for_both_jobs <leg> [<log>] — the watchdog's job and the catch-up's
@@ -721,8 +737,9 @@ wait_for_no_jobs() {
 # REARM_MIN_SECS, so none is dispatched while a force stop is in flight
 # (Android 14 sets the stopped state before it kills the process and cancels
 # the package's jobs only when PACKAGE_RESTARTED arrives; a job bound between
-# the two launches SystemJobService, which clears it). Uptime-counted, like
-# wait_for_watchdog_rearmed.
+# the two launches SystemJobService, which clears it), nor, for Task Manager's
+# Stop, caught between its run and WorkManager's re-registration of it.
+# Uptime-counted, like wait_for_watchdog_rearmed.
 wait_for_start_runs_over() {
   local deadline=$(( SECONDS + WATCHDOG_TIMEOUT )) dump kind id secs now held
   while (( SECONDS < deadline )); do
@@ -1013,7 +1030,8 @@ reboot_leg() {
 # _rl_stub_adb <dir> — an `adb` on PATH that plays the guest from files in
 # <dir>: Wi-Fi and data state (wifi, data), the resume prefs (prefs), the
 # notification, service and activity dumps (notification, services,
-# activities), and records every call (calls).
+# activities), the job dump and its read's exit status (jobs, jobs-rc), and
+# records every call (calls).
 _rl_stub_adb() {
   cat > "$1/adb" <<'STUB'
 #!/usr/bin/env bash
@@ -1038,7 +1056,7 @@ case "${args}" in
   *'shell dumpsys activity services'*) cat "${d}/services" 2>/dev/null ;;
   *'shell dumpsys activity activities'*) cat "${d}/activities" 2>/dev/null ;;
   *'dumpsys location'*) cat "${d}/location" 2>/dev/null ;;
-  *'shell dumpsys jobscheduler'*) cat "${d}/jobs" 2>/dev/null ;;
+  *'shell dumpsys jobscheduler'*) cat "${d}/jobs" 2>/dev/null; [[ -f "${d}/jobs-rc" ]] && exit "$(cat "${d}/jobs-rc")" ;;
   *'shell date +%s'*) cat "${d}/epoch" 2>/dev/null ;;
   *) ;;
 esac
@@ -1239,6 +1257,62 @@ FIXTURES
   RESUME_WATCHDOG_TIMEOUT=2 PATH="${stub}:${PATH}" \
     bash -c 'set -euo pipefail; source "$1"; REOPENED_AT=1000; wait_for_start_runs_over T' _ "${BASH_SOURCE[0]}" >/dev/null 2>&1 || rc=$?
   (( rc == 0 )) || { echo "SELF-TEST FAIL (start runs): both jobs held past the threshold did not end the wait (rc ${rc})" >&2; fail=1; }
+
+  # expect_jobs judges both kinds from ONE dump: a missing job fails by name
+  # with Haven's jobs printed and the leg's capture named for the EXIT trap; a
+  # read that failed or holds no job list fails as unreadable, whatever is
+  # expected, never as an absent job.
+  _rl_jobs() { # <watchdog> <catch-up> — expect_jobs on the stub; prints rc, the dump reads, then its output
+    local rc=0 out
+    : > "${stub}/calls"
+    out="$(PATH="${stub}:${PATH}" bash -c 'set -euo pipefail; source "$1"
+        trap '\''echo "failed_log=${RL_FAIL_LOG}" >&2'\'' EXIT
+        expect_jobs T "$2" "$3" "$4"' _ "${BASH_SOURCE[0]}" "$1" "$2" "${tmp}/jobs.log" 2>&1)" || rc=$?
+    printf 'rc=%s reads=%s\n%s' "${rc}" "$(grep -c 'shell dumpsys jobscheduler' "${stub}/calls" || true)" "${out}"
+  }
+  { echo 'Registered 2 jobs:'; dump_job '#u0a190/8' "${SYSTEMJOB_COMPONENT}" 'TIMING_DELAY' "+${held}"; } > "${stub}/jobs"
+  got="$(_rl_jobs 1 1)"
+  if [[ "${got}" != 'rc=1 reads=1'$'\n'* ]] || ! grep -qF "T: the catch-up's job is not registered." <<<"${got}" \
+     || ! grep -qx 'job 8' <<<"${got}" || ! grep -qxF "failed_log=${tmp}/jobs.log" <<<"${got}"; then
+    echo "SELF-TEST FAIL (expect_jobs): the watchdog's job alone must fail 1 1 on the catch-up's, from one read, printing Haven's jobs and naming the capture (${got})" >&2
+    fail=1
+  fi
+  dump_job '#u0a190/7' "${SYSTEMJOB_COMPONENT}" 'TIMING_DELAY CONNECTIVITY' "+${held}" >> "${stub}/jobs"
+  got="$(_rl_jobs 1 1)"
+  [[ "${got}" == 'rc=0 reads=1'$'\n'* ]] || { echo "SELF-TEST FAIL (expect_jobs): both jobs must pass 1 1 from one read (${got})" >&2; fail=1; }
+  echo 'Registered 0 jobs:' > "${stub}/jobs"
+  got="$(_rl_jobs 0 0)"
+  [[ "${got}" == 'rc=0 reads=1'$'\n'* ]] || { echo "SELF-TEST FAIL (expect_jobs): an empty job list must pass 0 0 (${got})" >&2; fail=1; }
+  # A present job fails 0 0 by name, and two of a kind are never one.
+  while IFS='|' read -r want jobs; do
+    { echo "Registered $(wc -w <<<"${jobs}") jobs:"
+      for line in ${jobs}; do
+        dump_job "#u0a190/${line%:*}" "${SYSTEMJOB_COMPONENT}" "$( [[ "${line#*:}" == c ]] && echo 'TIMING_DELAY CONNECTIVITY' || echo 'TIMING_DELAY' )" "+${held}"
+      done; } > "${stub}/jobs"
+    got="$(_rl_jobs "${want%% *}" "$(cut -d' ' -f2 <<<"${want}")")"
+    if [[ "${got}" != 'rc=1 reads=1'$'\n'* ]] || ! grep -qF "T: ${want#* * }" <<<"${got}"; then
+      echo "SELF-TEST FAIL (expect_jobs): jobs '${jobs}' under ${want%% *} $(cut -d' ' -f2 <<<"${want}") must fail with '${want#* * }' (${got})" >&2
+      fail=1
+    fi
+  done <<'FIXTURES'
+0 0 the catch-up's job is registered (job 7).|7:c
+0 0 the resume watchdog's job is registered (job 8).|8:w
+1 1 more than one constrained WorkManager job (7 10); the catch-up's is not identifiable.|8:w 7:c 10:c
+1 1 more than one unconstrained WorkManager job (8 9); the watchdog's is not identifiable.|8:w 9:w 7:c
+FIXTURES
+  # The last: a list cut short by the read's timeout.
+  for jobs in '' "Can't find service: jobscheduler" 'Registered 1 jobs:'; do
+    printf '%s\n' "${jobs}" > "${stub}/jobs"
+    [[ "${jobs}" == Registered* ]] && echo 124 > "${stub}/jobs-rc"
+    for want in '0 0' '1 1'; do
+      got="$(_rl_jobs "${want% *}" "${want#* }")"
+      if [[ "${got}" != 'rc=1 reads=1'$'\n'* ]] || ! grep -qF 'T: the job list could not be read' <<<"${got}" || grep -qF 'registered' <<<"${got}"; then
+        echo "SELF-TEST FAIL (expect_jobs): an unreadable read ('${jobs}') must fail ${want} as unreadable, never as a job registered or not (${got})" >&2
+        fail=1
+      fi
+    done
+  done
+  rm -f "${stub}/jobs-rc"
 
   # The prefs readers through run-as on the stubbed guest.
   printf '%s\n' '<map>' '    <boolean name="stop_unproven" value="true" />' '    <int name="notice_causes" value="16" />' '</map>' > "${stub}/prefs"

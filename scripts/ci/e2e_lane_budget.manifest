@@ -168,7 +168,7 @@ both wait_for_both_jobs/sleep:2#1 charge NOTICE_TIMEOUT + ADB_READ_SECS + 2
 none-read wait_for_no_jobs/job_ids#1/timeout:ADB_READ_SECS#1 within none each read runs inside the window, which charges the last one
 none-read2 wait_for_no_jobs/job_ids#2/timeout:ADB_READ_SECS#1 charge ADB_READ_SECS once the window holds every pass but the last, whose second read this is
 none wait_for_no_jobs/sleep:2#1 charge NOTICE_TIMEOUT + ADB_READ_SECS + 2
-# F's precondition: the job dump and the guest clock, once a pass.
+# F's and W's precondition: the job dump and the guest clock, once a pass.
 start-runs-dump wait_for_start_runs_over/timeout:ADB_READ_SECS#1 within start-runs each read runs inside the window, which charges the last one
 start-runs-clock wait_for_start_runs_over/guest_epoch#1/timeout:ADB_READ_SECS#1 charge ADB_READ_SECS once the window holds every pass but the last, whose second read this is
 start-runs wait_for_start_runs_over/sleep:2#1 charge WATCHDOG_TIMEOUT + ADB_READ_SECS + 2

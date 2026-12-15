@@ -2368,6 +2368,63 @@ docs/LAUNCH_GATE.md, "When the runner loses the job inside the egress block".
 * Never widen `HOST_BLOCKED_STEPS` to a step that installs no host-wide block.
   Its fixture fails if you do.
 
+## Failure mode 32 — resume lane W: `the catch-up's job is not registered.` right after the Stop
+
+**Symptom.** `E2E Android Resume / e2e_android_resume_stop`, leg W:
+
+```
+[W] reopened: the user's start, both latches clear.
+RESUME-LANE-FAIL: W: the catch-up's job is not registered.
+```
+
+The watchdog's job was still registered; the catch-up's was not. Seen in run
+49440033904, 4.8 s after `reopened`. In the three passing runs compared, the
+next visible line, `guest clock moved…`, came 0.8–1.9 s later than that, and it
+is printed after `expect_jobs`, a new capture and the clock reads, so those
+runs reached the read itself at most that much later. Seen earlier in run
+49080125421, after which W was made to wait for the watchdog's first run only.
+
+**Established.** The read is `expect_jobs W 1 1`, right after Task Manager's
+Stop, and the same job passed on six other runs. The job aborted at that read,
+and its logcat is not in the job log. A scheduled job that is missing can only
+mean fewer background runs, the safe direction for the user's Stop, so no
+product defect was found.
+
+**Inferred, not proven from logs** (the leg's logcat was not in the job log
+and its artifact could not be fetched). In W the network is on at the reopen,
+so the catch-up's first run, due at once, runs in the app's process, and
+WorkManager registers its job again only when that run ends. W then turned the
+network off and stopped the app without waiting for that run, so the Stop (or
+the network's constraint stop) could land between the run and the
+re-registration. Leg F waits for both first runs for a related reason (run
+49191000605: a job dispatched while a force stop was in flight cleared the
+stopped state), not the same mechanism; C avoids the race by turning the
+network off before its start.
+
+**What the lane does now.** W waits for both first runs
+(`wait_for_start_runs_over W`: both jobs held again past the reopen plus
+`REARM_MIN_SECS`) before its Stop. `expect_jobs` reads the job dump once and
+judges both jobs from it; a read that failed or holds no `Registered N jobs:`
+list fails as `the job list could not be read`, never as a job absent; and a
+mismatch prints Haven's job lines from that dump (`job <id>`, its
+constraints and run time) and shows the leg's capture through the log-privacy
+gate.
+
+**If it recurs**, read the job lines `expect_jobs` printed (which job is
+absent, and the other's constraints and run time), then `logcat.w.log`'s
+context lines in the job log. The only W capture that has reached a job log
+(run 49134578180) carried the `[CatchupWorker]` Dart lines and the Stop's
+process death (`ActivityTaskManager: Force removing ActivityRecord{… haven …}:
+app died`): a `[CatchupWorker] wake:` line a few seconds before that death
+says a catch-up run was in flight or had just ended at the Stop. It carried
+not one `WM-` line, although the context filter selects them, and the
+catch-up's job survived that Stop. Why WorkManager's own lines are missing
+from a reopened process's capture is unknown, so their absence proves nothing
+about a re-registration. Unverified: a `Could not create Worker` with no
+`[CatchupWorker]` line would be `CatchupStopGate` declining the run, which
+happens when the verdict it reads is not NONE, and latches that verdict and
+cancels both works in the same run.
+
 ## Known coverage gaps
 
 What the app proves through its own UI, beyond the main scenario: in
