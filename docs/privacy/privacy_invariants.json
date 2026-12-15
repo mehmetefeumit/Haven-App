@@ -5394,6 +5394,14 @@
         },
         {
           "file": "haven-core/src/relay/live_sync/session.rs",
+          "name": "a_relay_left_disconnected_while_the_radio_is_off_is_cut_again"
+        },
+        {
+          "file": "haven-core/src/relay/live_sync/session.rs",
+          "name": "a_relay_left_disconnected_is_cut_again_alone"
+        },
+        {
+          "file": "haven-core/src/relay/live_sync/session.rs",
           "name": "settle_before_pause_never_caps_the_in_flight_publish_wait"
         },
         {

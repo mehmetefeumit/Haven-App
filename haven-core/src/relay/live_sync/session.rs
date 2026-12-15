@@ -5250,11 +5250,13 @@ async fn sleep_until_opt(at: Option<Instant>) {
 /// presence-only counter that records having had to.
 ///
 /// The pool handle is a `Client` clone, which is an `Arc` over the relay pool —
-/// no MLS state, so no Rule-14 lifetime edge. `disconnect()` cuts the WHOLE pool
-/// rather than the one relay that reported: while the radio is off every relay
-/// is meant to be terminated anyway, `disconnect` early-returns on the ones that
-/// already are, and the wider sweep needs no relay url — which must never reach
-/// a log (Rules 4/6).
+/// no MLS state, so no Rule-14 lifetime edge. The COUNTED cut of a relay that
+/// came up cuts the WHOLE pool rather than the one relay that reported: while
+/// the radio is off every relay is meant to be terminated anyway, `disconnect`
+/// early-returns on the ones that already are, and the wider sweep needs no
+/// relay url — which must never reach a log (Rules 4/6). The re-cut of a relay
+/// left `Disconnected` is that relay alone, since it is uncounted and cutting
+/// another there could close a socket uncounted.
 struct RadioOffWatch {
     /// [`LiveSyncCore::radio_off`].
     radio_off: Arc<AtomicBool>,
@@ -5291,6 +5293,19 @@ impl RadioOffWatch {
                 )
             })
     }
+
+    /// Cuts that relay again if it reads `Disconnected` RIGHT NOW: a cut that
+    /// lost the crate's race left it there with its retry asleep and the one
+    /// permit spent, and a fresh `disconnect` breaks that sleep (see
+    /// [`LiveSyncCore::terminate_all_relays`]). No socket is up, so nothing is
+    /// counted.
+    async fn recut_if_stranded(&self, relay_url: &RelayUrl) {
+        if let Ok(relay) = self.client.relay(relay_url.clone()).await {
+            if relay.status() == RelayStatus::Disconnected {
+                relay.disconnect();
+            }
+        }
+    }
 }
 
 /// The pool `Monitor` consumer: turns relay status transitions into bus statuses.
@@ -5313,7 +5328,8 @@ impl RadioOffWatch {
 /// It is also the RADIO-OFF WATCH: once a pause has cut every socket, a relay
 /// that reports itself `Connecting`/`Connected` again is one the crate's retry
 /// loop re-opened behind the engine's back, and this task terminates it and
-/// counts it instead of reporting it (see [`RadioOffWatch`]).
+/// counts it instead of reporting it (see [`RadioOffWatch`]); one that reports
+/// itself `Disconnected` and still reads so is terminated again, uncounted.
 ///
 /// It is also where a NETWORK RETURN is seen: a relay dropping while live
 /// (`Disconnected`, which a pause's deliberate `Terminated` never is) that
@@ -5378,6 +5394,11 @@ async fn run_monitor(
                         watch.client.disconnect().await;
                     }
                     continue;
+                }
+                // The cut above is a `disconnect()` too, open to the same race
+                // as the pause's. Reported or not below, exactly as before.
+                if status == RelayStatus::Disconnected && watch.radio_off.load(Ordering::Acquire) {
+                    watch.recut_if_stranded(&relay_url).await;
                 }
                 let reason = match status {
                     RelayStatus::Connected => {
@@ -8482,6 +8503,251 @@ mod tests {
         );
         assert_eq!(cut, 0, "and nothing is cut while the radio is on");
         assert!(still_up, "the socket is left alone");
+    }
+
+    /// Adds to `client`, unconnected, a relay at a loopback port held bound but
+    /// never listening, so every dial of it is refused at once and no other
+    /// socket can take the port while the returned guard lives.
+    ///
+    /// Its options are the ones the product's own `add_relay` composes, with the
+    /// retry pushed out of any test's reach: a refused dial leaves the relay
+    /// `Disconnected` with its task asleep on the retry, and however late the
+    /// monitor runs it still finds the relay there.
+    async fn add_refused_relay(client: &Client) -> (tokio::net::TcpSocket, RelayUrl) {
+        let refusing = tokio::net::TcpSocket::new_v4().expect("a socket");
+        refusing
+            .bind(std::net::SocketAddr::from(([127, 0, 0, 1], 0)))
+            .expect("a loopback port");
+        let port = refusing.local_addr().expect("the bound port").port();
+        let relay_url = RelayUrl::parse(&format!("ws://127.0.0.1:{port}")).expect("the url parses");
+        client
+            .add_relay(relay_url.clone())
+            .await
+            .expect("add relay");
+        let opts = client
+            .relay(&relay_url)
+            .await
+            .expect("the pool holds it")
+            .opts()
+            .clone()
+            .retry_interval(Duration::from_hours(1))
+            .adjust_retry_interval(false);
+        client
+            .force_remove_relay(relay_url.clone())
+            .await
+            .expect("remove the undialled relay");
+        client
+            .pool()
+            .add_relay(relay_url.clone(), opts)
+            .await
+            .expect("add relay");
+        (refusing, relay_url)
+    }
+
+    /// Drives [`run_monitor`] over `notices` against `client`'s pool, with the
+    /// radio off (and the session paused) or with a live session, and returns
+    /// `(bus statuses emitted, unrequested-connection count)`, read only once
+    /// the monitor is joined.
+    async fn drive_monitor(
+        client: &Client,
+        radio_off: bool,
+        notices: &[(RelayUrl, RelayStatus)],
+    ) -> (Vec<SyncStatusReason>, usize) {
+        let watch = RadioOffWatch {
+            radio_off: Arc::new(AtomicBool::new(radio_off)),
+            repair: Arc::new(RepairQueue::default()),
+            client: client.clone(),
+            cut: Arc::new(AtomicUsize::new(0)),
+        };
+        let cut = Arc::clone(&watch.cut);
+        let (notify_tx, notify_rx) = broadcast::channel(16);
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let bus = EventBus::new();
+        let mut events = bus.subscribe();
+        for (relay_url, status) in notices {
+            notify_tx
+                .send(MonitorNotification::StatusChanged {
+                    relay_url: relay_url.clone(),
+                    status: *status,
+                })
+                .expect("the monitor task holds the receiver");
+        }
+        let task = tokio::spawn(run_monitor(
+            notify_rx,
+            bus,
+            Arc::new(AtomicBool::new(radio_off)),
+            watch,
+            cancel_rx,
+        ));
+        while !notify_tx.is_empty() {
+            tokio::task::yield_now().await;
+        }
+        cancel_tx.send(true).expect("the monitor task holds it");
+        task.await.expect("the monitor task exits on cancel");
+
+        let mut reported = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if let LiveSyncEvent::Status { reason } = event {
+                reported.push(reason);
+            }
+        }
+        (reported, cut.load(Ordering::Acquire))
+    }
+
+    /// Drives [`run_monitor`] over one `Disconnected` notification for a pool
+    /// relay that really reads `Disconnected` with its connection task asleep
+    /// on the crate's retry — the state a cut that lost the crate's race leaves
+    /// behind (see [`LiveSyncCore::terminate_all_relays`]).
+    ///
+    /// Returns `(bus statuses emitted, unrequested-connection count, the
+    /// relay's status)`, read only once the monitor is joined.
+    async fn stranded_verdict(radio_off: bool) -> (Vec<SyncStatusReason>, usize, RelayStatus) {
+        let _ = crate::relay::allow_ws_loopback_for_test();
+        let client = build_engine_client();
+        let (_refusing, relay_url) = add_refused_relay(&client).await;
+        client.connect().await;
+        let pool_relay = client.relay(&relay_url).await.expect("the pool holds it");
+        // The crate writes `Disconnected` for a refused dial and then sleeps its
+        // retry interval, so the relay reading it means the retry is armed.
+        assert!(
+            poll_until(|| pool_relay.status() == RelayStatus::Disconnected).await,
+            "premise: the refused relay sits at `Disconnected` on its retry schedule"
+        );
+        let (reported, cut) = drive_monitor(
+            &client,
+            radio_off,
+            &[(relay_url, RelayStatus::Disconnected)],
+        )
+        .await;
+        (reported, cut, pool_relay.status())
+    }
+
+    /// A relay left at `Disconnected` while the radio is off is CUT AGAIN, and
+    /// neither counted nor reported.
+    ///
+    /// The watch's own cut is a `disconnect()` subject to the same crate race as
+    /// the pause's, so it can leave the relay at `Disconnected` with its retry
+    /// asleep and the one permit spent: a socket again at least 7 s later (7–13 s
+    /// when every earlier dial succeeded), between publish ticks. A fresh
+    /// `disconnect()` breaks that sleep. It is no socket, so the count — "a
+    /// socket was up while the radio was off" — must not move.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_relay_left_disconnected_while_the_radio_is_off_is_cut_again() {
+        let (reported, cut, status) = stranded_verdict(true).await;
+        assert_eq!(
+            status,
+            RelayStatus::Terminated,
+            "a relay left on the crate's retry while the radio is off must be cut back to \
+             terminal, or it re-dials between publish ticks"
+        );
+        assert_eq!(
+            cut, 0,
+            "a relay that holds no socket is not an unrequested one"
+        );
+        assert!(
+            reported.is_empty(),
+            "a pause reports nothing per relay. Saw {reported:?}"
+        );
+    }
+
+    /// With the radio ON the same drop keeps its retry and is reported.
+    ///
+    /// A relay the network dropped from a live session reconnects on the
+    /// crate's own retry schedule; cutting it would leave the session without
+    /// that relay until something re-anchors it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_relay_dropped_while_the_radio_is_on_keeps_its_retry() {
+        let (reported, cut, status) = stranded_verdict(false).await;
+        assert!(
+            !matches!(status, RelayStatus::Terminated | RelayStatus::Banned),
+            "a live session's dropped relay must keep its retry. Saw {status}"
+        );
+        assert_eq!(cut, 0, "and nothing is counted while the radio is on");
+        assert_eq!(
+            reported,
+            vec![SyncStatusReason::Disconnected],
+            "a live drop is reported as before"
+        );
+    }
+
+    /// A `Disconnected` the pool has moved past cuts nothing: a relay up again
+    /// while the radio is off is cut AND counted when its own transition is
+    /// handled, and an uncounted re-cut ahead of it would hide that socket.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_stale_disconnected_transition_leaves_a_relay_that_is_up_to_be_counted() {
+        let (reported, cut, still_up) = monitor_verdict(
+            true,
+            false,
+            &[RelayStatus::Disconnected, RelayStatus::Connected],
+        )
+        .await;
+        assert_eq!(cut, 1, "the socket that is up must still be counted");
+        assert!(!still_up, "and cut");
+        assert!(
+            reported.is_empty(),
+            "the radio is off, so nothing here is connectivity to report. Saw {reported:?}"
+        );
+    }
+
+    /// The re-cut of a relay left `Disconnected` cuts THAT relay alone.
+    ///
+    /// Cutting the whole pool there would close another relay's socket
+    /// uncounted, and that relay's own transition would then find nothing up:
+    /// a socket that was up while the radio was off would never reach the count.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_relay_left_disconnected_is_cut_again_alone() {
+        let _ = crate::relay::allow_ws_loopback_for_test();
+        let up = nostr_relay_builder::MockRelay::run()
+            .await
+            .expect("mock relay starts");
+        let up_url = RelayUrl::parse(&up.url().await.to_string()).expect("the url parses");
+        let client = build_engine_client();
+        client.add_relay(up_url.clone()).await.expect("add relay");
+        let (_refusing, stranded_url) = add_refused_relay(&client).await;
+        client.connect().await;
+        let up_relay = client.relay(&up_url).await.expect("the pool holds it");
+        let stranded = client
+            .relay(&stranded_url)
+            .await
+            .expect("the pool holds it");
+        assert!(
+            poll_until(|| {
+                up_relay.status() == RelayStatus::Connected
+                    && stranded.status() == RelayStatus::Disconnected
+            })
+            .await,
+            "premise: one relay is up and the other sits at `Disconnected` on its retry"
+        );
+
+        let (reported, cut) = drive_monitor(
+            &client,
+            true,
+            &[
+                (stranded_url, RelayStatus::Disconnected),
+                (up_url, RelayStatus::Connected),
+            ],
+        )
+        .await;
+        assert_eq!(
+            stranded.status(),
+            RelayStatus::Terminated,
+            "the relay left `Disconnected` is cut again"
+        );
+        assert_eq!(
+            cut, 1,
+            "the relay that was up is cut by its own transition, and counted"
+        );
+        assert!(
+            !matches!(
+                up_relay.status(),
+                RelayStatus::Connected | RelayStatus::Connecting
+            ),
+            "and is no longer up"
+        );
+        assert!(
+            reported.is_empty(),
+            "the radio is off, so nothing here is connectivity to report. Saw {reported:?}"
+        );
     }
 
     /// The pause proves the pool quiet instead of assuming it.
