@@ -1077,8 +1077,8 @@ class _StartCollector extends RecursiveAstVisitor<void> {
   void visitMethodInvocation(MethodInvocation node) {
     final isStart =
         node.methodName.name == 'start' &&
-        node.argumentList.arguments.whereType<NamedExpression>().any(
-          (a) => a.name.label.name == 'groups',
+        node.argumentList.arguments.whereType<NamedArgument>().any(
+          (a) => a.name.lexeme == 'groups',
         );
     if (isStart) found++;
     super.visitMethodInvocation(node);
