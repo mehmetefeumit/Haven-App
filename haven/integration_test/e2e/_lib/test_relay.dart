@@ -481,15 +481,26 @@ Future<TestRelay> connectProbeRelay(String url, {int attempts = 3}) async {
     } on Object catch (error) {
       if (attempt >= attempts) {
         // No URL, no host, no error text (Rule 15): the type alone separates
-        // "closed mid-handshake" from "refused".
+        // "closed mid-handshake" from "refused", and the OS's error number
+        // separates a guest with no route (ENETUNREACH) from a relay that
+        // refused (ECONNREFUSED).
+        final errno = _osErrno(error);
         throw StateError(
           'HARNESS, not product: the probe relay refused all $attempts dials '
-          '(last: ${error.runtimeType}). No app assertion ran.',
+          '(last: ${error.runtimeType}$errno). No app assertion ran.',
         );
       }
       await Future<void>.delayed(Duration(seconds: attempt));
     }
   }
+}
+
+/// `, errno=<n>` when [error] is a [SocketException] the OS failed, else
+/// empty. The number alone: the OS message and the exception's address and
+/// port stay out of the harness error string (Rule 15).
+String _osErrno(Object error) {
+  final code = error is SocketException ? error.osError?.errorCode : null;
+  return code == null ? '' : ', errno=$code';
 }
 
 /// Observes a hermetic Nostr relay (strfry) for E2E test assertions and

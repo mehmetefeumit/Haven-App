@@ -2788,7 +2788,12 @@ jobs:
       # first, the lane would bless the silent-failure defect it exists to find.
       # Two more pin the vacuity routes: a zero baseline (it never published, so
       # "it stopped" is meaningless) and an error surface that was already up
-      # before the toggle.
+      # before the toggle. The lane's guest-network gates run over a stub adb:
+      # a guest that never settles, or never connects to the relay, is rc 75
+      # with no drive, adb noise is no connect, and a guest with no probe, or
+      # one that failed without a connect error, drives, warned. The probe
+      # shell itself runs under sh against a fake nc, and the relay URL guard
+      # refuses anything but ws://<IPv4>:<port>.
       - name: E2E harness self-test (provider-toggle oracle)
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         run: bash tooling/e2e/ci/run-b6-location-provider-toggle.sh --self-test

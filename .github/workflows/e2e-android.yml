@@ -511,7 +511,7 @@ jobs:
           #     loop that can run one 1 s tick past PROBE_TIMEOUT, and
           #     the `nc -w 1` fallback of each probe, 2 x (15 + 1 + 1)   34
           #   INSTALL_BARRIER_SECS                                 120
-          #   WIFI_OFF_TIMEOUT_SECS                                 20
+          #   GUEST_NET_DOWN_SECS                                   20
           #   GUEST_NET_TIMEOUT_SECS                               120
           #   NET_SETTLE_SECS                                       16
           #   2 retried pre-connect stalls, each restoring the app the
