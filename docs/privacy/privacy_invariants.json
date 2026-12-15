@@ -5410,6 +5410,10 @@
         },
         {
           "file": "haven-core/src/relay/live_sync/session.rs",
+          "name": "a_redial_reached_once_a_stop_has_begun_dials_nothing"
+        },
+        {
+          "file": "haven-core/src/relay/live_sync/session.rs",
           "name": "nothing_redials_while_the_radio_is_off"
         },
         {

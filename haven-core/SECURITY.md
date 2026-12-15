@@ -657,8 +657,9 @@ is ever sent on an engine socket (`live_sync_inbox_socket_e2e`).
   (`LiveSyncCore::reconnect_after_network_change`: the pause, then the
   foreground open, under one lifecycle acquisition), so the inbox socket
   answers its relays' challenges again on the new connection; a relay that
-  refuses that open's dial is dialled again on the re-dial schedule, not at
-  once. The platform signal carries no detail of the network, and no native
+  refuses that open's dial is dialled again one re-dial wait after that
+  refusal, not at once
+  (`a_relay_refusing_a_network_change_open_is_redialled_a_wait_after_it`). The platform signal carries no detail of the network, and no native
   code logs it. It never runs in the background: nothing listens for the
   change while the app is away (owner-directed 2026-11-20).
 - **What is disclosed.** The inbox relays learn the identity key from the
@@ -2140,9 +2141,23 @@ Android service's resume claims `false` and only finishes.
   caught up while a resume connects, before that circle's own REQ is out
   (`nothing_a_req_owed_at_a_pause_is_released_after_it`).
   A dropped relay no longer re-anchors the session at a health tick: the
-  session re-dials it alone, each of its REQs owed from the `since` it was
-  last asked ("iOS background sharing: presence only at publish instants
-  (P4)"), a REQ the pool refused for a relay that is down is no shortfall,
+  session re-dials it alone ("iOS background sharing: presence only at
+  publish instants (P4)"). Its earlier `EOSE` still counts in its REQs'
+  coverage, so a relay whose connection ends while live owes each REQ the
+  router holds on it, group and inbox, the `since` that REQ was last asked
+  (a floor is only ever lowered), recorded when the repair task first reads
+  it ended, when a pause finds it ended before forgetting what each REQ
+  asked, and when a foreground open finds it ended before rebuilding it;
+  whatever asks it next asks from no later, and only its own `EOSE` releases
+  that floor
+  (`a_relay_dropped_after_its_eose_is_asked_again_from_where_it_was_asked`,
+  `an_inbox_relay_dropped_after_its_eose_is_asked_again_from_where_it_was_asked`,
+  `a_relay_a_foreground_open_finds_dropped_is_asked_from_where_it_was_asked`,
+  `a_relay_a_pause_finds_dropped_is_asked_from_where_it_was_asked`). Its
+  limit: a group floor the store will not take is logged as a warning and
+  not retried, so that relay is next asked from the circle's cursor, as one
+  that owes nothing is; an inbox floor the store will not take holds the
+  inbox cursor ("Inbox floors (Rule 12)"). A REQ the pool refused for a relay that is down is no shortfall,
   and a relay's REQs are re-issued alone when it reconnects — a group REQ
   from the floor, and the inbox REQ when the last open issued it (`a_req_refused_for_a_relay_that_is_down_re_anchors_nothing`,
   `a_relay_that_reconnects_has_its_unheld_reqs_re_issued_alone`,
@@ -6008,19 +6023,32 @@ task sleeps on a retry and dials again behind a pause, a stop, a relay let go
 or a rebuild. The session dials instead, and only ever a fresh relay object
 (`dial_fresh`): an open rebuilds each relay whose connection ended
 (`rebuild_ended`), and while the session is live the repair task re-dials one
-whose connection ended (`RepairPlane::redial`) — under the lifecycle lock,
-never while paused or stopped, on the schedule the pool's own retry kept,
-`min(10 s × (1 + k/2), 60 s)` moved by −3..=+3 s of `OsRng` jitter, `k` being
-the dials that failed since the relay last connected (`redial_delay`). The
-pause clears that schedule and nothing owed before it is carried to the
-resume, whose own open rebuilds and dials every ended relay. A relay first
-read ended owes each of its REQs, group and inbox, from the `since` it was
-last asked (`relay_floors`), so the re-issue that follows a re-dial asks from
-no later, and only that relay's own `EOSE` to a REQ asked from there or
-earlier releases it (Security Rule 12). Once a stop has raised `shutdown` the
-re-dial dials nothing. Because the schedule is the pool's own, a relay is
-dialled as often as the pool's retry dialled it; one that accepts and closes at
-once resets `k` each time and is dialled about every 10 s, as it was.
+whose connection ended (`RepairPlane::redial`; its first read, at the start,
+finds one that ended before any monitor listened,
+`a_relay_ended_before_the_monitor_listens_is_redialled`) — under the lifecycle
+lock, never while paused or stopped, after `min(10 s × (1 + k/2), 60 s)` moved
+by −3..=+3 s of `OsRng` jitter, `k` being the dials that failed since the
+relay last connected (`redial_delay`; `redial_delay_mirrors_the_pools_schedule`,
+`an_unpinned_redial_jitter_stays_within_three_seconds_either_way`). The pause
+clears that schedule, so no re-dial scheduled before it is carried to the
+resume, whose own open rebuilds and dials every ended relay. A relay whose
+connection ended while live owes each REQ it held, group and inbox, the
+`since` that REQ was last asked (`relay_floors`), recorded when the repair
+task, a pause or a foreground open first finds it ended, so whatever asks it
+next — the re-issue that follows its re-dial, or the next open — asks from no
+later, and only that relay's own `EOSE` to a REQ asked from there or earlier
+releases it (Security Rule 12; its tests are under "The fanout driver:
+staged in the engine's hold, resolved on proof"). Once a stop has raised
+`shutdown` the re-dial dials nothing
+(`a_redial_reached_once_a_stop_has_begun_dials_nothing`,
+`a_stop_during_a_scheduled_redial_dials_nothing`). The step, the cap and the
+jitter are the pool's own retry's (`calculate_retry_interval`); its `k`
+counted a relay object's failed attempts over the object's whole life, where
+the session's starts over each time the relay connects, so a relay with no
+earlier failed dial is dialled as often as the pool's retry dialled it, and
+one whose dials failed before it last connected waits from 10 s again when it
+next drops, sooner than the pool's retry would have dialled it. One that
+accepts and closes at once is dialled about every 10 s.
 
 The termination therefore leaves one thing — a **dial already in flight** — a
 class of exception in its own right, alongside the foreground handback

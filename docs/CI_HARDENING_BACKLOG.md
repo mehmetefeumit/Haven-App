@@ -1720,9 +1720,10 @@ magnitude:
    `RelayOptions::new().reconnect(false)` (`register_live`,
    `live_relay_options`), so a relay's connection task makes one dial and
    exits when that connection ends. The session's repair task re-dials a relay
-   whose connection ended, while the session is live, on the same schedule
-   (10 s stepping to 60 s, ±3 s jitter) and on a fresh relay object, then
-   re-issues its REQs, each from the `since` it was last asked; a fresh object
+   whose connection ended, while the session is live, on the crate's step,
+   cap and jitter (10 s stepping to 60 s, ±3 s, counted from the relay's last
+   connection) and on a fresh relay object, then re-issues its REQs, each from
+   the `since` it was last asked; a fresh object
    holds no REQ for `resubscribe()` to replay (`RepairPlane::redial`,
    `docs/MDK_UPSTREAM_TRACKER.md` `T-POOL-RETRY-ORPHAN`);
 2. Haven's M8 subscription-health tick (`maintainSubscriptionHealth` →
