@@ -937,10 +937,9 @@ impl SubscribeCtx<'_> {
     /// ended while live — owes every REQ the router holds on it from the
     /// `since` it was last asked: its earlier `EOSE` still counts in that
     /// REQ's coverage, so another relay's `EOSE` can move the cursor past what
-    /// only this one stored, and its next REQ must reach back to there, as the
-    /// pool's own reconnect replayed it (Security Rule 12). Only lowers a
-    /// floor. Read from the router, never the model: a pause must not wait on
-    /// `active`.
+    /// only this one stored, and its next REQ must reach back to there
+    /// (Security Rule 12). Only lowers a floor. Read from the router, never the
+    /// model: a pause must not wait on `active`.
     async fn owe_ended(&self, ended: &[RedialKey]) {
         if ended.is_empty() {
             return;
@@ -2679,9 +2678,10 @@ impl LiveSyncCore {
     ///   the `?` below would fail the WHOLE open. The circle would then never
     ///   receive in the background, silently;
     /// * **re-sweeps `unsubscribe_all` when the pool view is non-empty** — a
-    ///   partial pause sweep leaves ids REGISTERED, and nostr-relay-pool's own
-    ///   `resubscribe()` re-sends those OLD REQs on connect, AHEAD of the ones
-    ///   this burst is about to issue. A stale REQ's `EOSE` would then consume
+    ///   partial pause sweep leaves ids REGISTERED, and an object this open does
+    ///   not rebuild, up or with a dial in flight, replays those OLD REQs through
+    ///   nostr-relay-pool's own `resubscribe()` AHEAD of the ones this burst is
+    ///   about to issue. A stale REQ's `EOSE` would then consume
     ///   the new generation's advance for a window it never asked for. Sweeping
     ///   BEFORE `connect()` means the CLOSEs are flushed first.
     ///
@@ -2767,9 +2767,10 @@ impl LiveSyncCore {
             }
         }
 
-        // A leftover registration on a `Terminated` relay is re-sent by the
-        // pool's own `resubscribe()` the moment `connect()` re-opens the socket
-        // — ahead of this burst's REQs. Flush the CLOSEs first.
+        // An ended object is rebuilt below and takes its registrations with it,
+        // but one with a dial in flight replays a leftover through the pool's
+        // own `resubscribe()` once its socket is up — ahead of this burst's
+        // REQs. Flush the CLOSEs first.
         if self.pool_subscription_count().await > 0
             && bounded(RELAY_LIFECYCLE_OP_TIMEOUT, self.unsubscribe_both())
                 .await
@@ -2788,7 +2789,7 @@ impl LiveSyncCore {
         }
         self.rebuild_ended_relays(was_paused).await;
 
-        // Same fresh-reconnect race as `start`: let the re-opened sockets finish
+        // Same fresh-reconnect race as `start`: let the sockets just dialled finish
         // their handshake (early-returning wait) before re-issuing the REQs, so a
         // re-subscribe does not drop into `Output.failed` and orphan the circle.
         self.connect_both().await;
@@ -3296,8 +3297,9 @@ impl LiveSyncCore {
     /// **(a) `unsubscribe_all`, then a post-condition sweep.**
     /// `InnerRelay::unsubscribe_all` `?`-propagates the FIRST per-relay send
     /// error, so on a relay whose socket is not operational every LATER id stays
-    /// REGISTERED — and the pool's own `resubscribe()` re-sends those old REQs on
-    /// the next connect, ahead of anything the next burst issues. Sweeping the
+    /// REGISTERED — and a dial in flight the pause has not ended replays those old
+    /// REQs through the pool's own `resubscribe()` once its socket is up, ahead of
+    /// anything the next burst issues. Sweeping the
     /// leftovers one by one is what stops a stale REQ's `EOSE` consuming a
     /// generation it never covered. The sockets stay OPEN here: nothing new
     /// arrives, but an in-flight OK still can.
@@ -3470,7 +3472,7 @@ impl LiveSyncCore {
         self.processor.wait_publishes_drained().await;
 
         // (d) Radio off. `disconnect`, never `shutdown` — the pool keeps its
-        //     relays so the next burst has something to re-open. Verified and
+        //     relays so the next burst has something to rebuild. Verified and
         //     re-asserted, never fired once and assumed: a dial in flight can
         //     still bring its socket up over the pause's `Terminated` (see
         //     [`Self::terminate_all_relays`]).
@@ -8771,6 +8773,31 @@ mod tests {
         let _ = core.stop().await;
     }
 
+    /// Makes `url` refuse every REQ and CLOSE the engine pool sends it, for
+    /// good: its object is replaced by one banned before anything dials it.
+    /// Banning the live object is no such device: `InnerRelay::ban` wakes the
+    /// connection task before it stores `Banned`, and a task woken under
+    /// `reconnect(false)` stores `Terminated`, so the relay can read ended for
+    /// an instant, or for good and be rebuilt by the next open. An object that
+    /// never had a task has nothing to write over its ban, and the lifecycle
+    /// lock keeps every open and re-dial from dialling it first.
+    async fn refuse_for_good(core: &LiveSyncCore, url: &str) {
+        let _lifecycle = core.lifecycle.lock().await;
+        let url = RelayUrl::parse(url).expect("the relay's url parses");
+        core.client
+            .force_remove_relay(url.clone())
+            .await
+            .expect("the session registered the relay");
+        register_live(&core.client, url.as_str()).await;
+        let relay = core.client.relay(&url).await.expect("the relay is back");
+        assert_eq!(
+            relay.status(),
+            RelayStatus::Initialized,
+            "premise: never dialled"
+        );
+        relay.ban();
+    }
+
     /// A relay in the bucket that REFUSES the REQ is not waited on.
     ///
     /// `subscribe_bucket` reports the ACCEPTED relays, and only those become
@@ -8812,11 +8839,7 @@ mod tests {
 
         // Make one relay non-operational, exactly as `ensure_operational` sees a
         // relay it must refuse to send on. Its REQ now lands in `Output.failed`.
-        core.client
-            .relay(dead_url.as_str())
-            .await
-            .expect("the session registered both relays")
-            .ban();
+        refuse_for_good(&core, &dead_url).await;
 
         core.pause_subscriptions().await.expect("pause");
         core.open_background_burst().await.expect("burst opens");
@@ -8909,11 +8932,7 @@ mod tests {
 
         // Now that relay will not send on: its REQ lands in `Output.failed`, so
         // the bucket exhausts its attempts and the whole open fails on the `?`.
-        core.client
-            .relay(refusing_url.as_str())
-            .await
-            .expect("the session registered the relay")
-            .ban();
+        refuse_for_good(&core, &refusing_url).await;
 
         core.open_background_burst()
             .await
@@ -9002,11 +9021,7 @@ mod tests {
             super::super::Lifecycle::Foreground
         );
 
-        core.client
-            .relay(refusing_url.as_str())
-            .await
-            .expect("the session registered the relay")
-            .ban();
+        refuse_for_good(&core, &refusing_url).await;
         core.resume_after_background(Claim::Foreground)
             .await
             .expect_err("premise: the second circle's relay refuses, so the open fails");
@@ -9195,11 +9210,7 @@ mod tests {
         core.resume_after_background(Claim::Foreground)
             .await
             .expect("premise: a foreground open that succeeds");
-        core.client
-            .relay(refusing_url.as_str())
-            .await
-            .expect("the session registered the relay")
-            .ban();
+        refuse_for_good(&core, &refusing_url).await;
         core.resume_after_background(Claim::Foreground)
             .await
             .expect_err("premise: the second circle's relay refuses, so the open fails");
@@ -9897,15 +9908,61 @@ mod tests {
         );
     }
 
+    /// Makes `relay` refuse every REQ and CLOSE from now on, in place, keeping
+    /// what it holds registered: with no read-capable flag, `batch_msg` refuses
+    /// both before the socket. Not a ban, which races the connection task the
+    /// way [`refuse_for_good`] says, and not the replacement that keeps it from
+    /// racing, which would drop the registrations.
+    fn refuse_reqs_in_place(relay: &nostr_sdk::Relay) {
+        // `READ` alone: the crate's `remove` toggles, so it would set a flag
+        // the relay does not hold.
+        relay
+            .flags()
+            .remove(nostr_sdk::pool::relay::RelayServiceFlags::READ);
+        assert!(
+            !relay.flags().can_read(),
+            "premise: no read-capable flag left"
+        );
+    }
+
+    /// Starts `core` with each of `circles` past the first a dynamic singleton,
+    /// under its own id on the one relay object at `url`: only then can a
+    /// failure there be partial.
+    async fn start_with_several_reqs(
+        core: &LiveSyncCore,
+        circles: &[CircleSpec],
+        url: &str,
+    ) -> nostr_sdk::Relay {
+        core.start(&circles[..1], &[url.to_owned()])
+            .await
+            .expect("session starts");
+        for circle in &circles[1..] {
+            core.subscribe_circle(circle)
+                .await
+                .expect("the circle subscribes");
+        }
+        let relay = core
+            .client
+            .relay(url)
+            .await
+            .expect("the session registered its relay");
+        assert!(
+            relay.subscriptions().await.len() > 1,
+            "premise: several registrations on the one relay, so a failure there \
+             can be partial"
+        );
+        relay
+    }
+
     /// The post-condition sweep clears what a partial `unsubscribe_all` leaves
     /// behind.
     ///
     /// `InnerRelay::unsubscribe_all` `?`-propagates the FIRST per-relay send
     /// error, so on a non-operational relay every LATER id stays REGISTERED —
-    /// and the pool's own `resubscribe()` re-sends those OLD REQs on the next
-    /// connect, ahead of anything the next burst issues. A stale REQ's `EOSE`
-    /// would then consume the new generation's advance for a window it never
-    /// asked for.
+    /// and a dial in flight on that object replays those OLD REQs through the
+    /// pool's own `resubscribe()` once its socket is up, ahead of anything the
+    /// next burst issues. A stale REQ's `EOSE` would then consume the new
+    /// generation's advance for a window it never asked for.
     ///
     /// The control arm runs the bare `unsubscribe_all` on the identical shape and
     /// asserts a leftover really is produced — without it this test would pass on
@@ -9929,30 +9986,19 @@ mod tests {
         {
             let (control, _control_dir) = build_core();
             keep_rows(&control, &[0x11, 0x22, 0x33, 0x44]);
-            control
-                .start(&circles, std::slice::from_ref(&url))
-                .await
-                .expect("control session starts");
-            assert!(
-                control.pool_subscription_count().await > 1,
-                "the control needs several registrations for a partial failure to be \
-                 partial"
-            );
-            let control_relay = control
-                .client
-                .relay(url.as_str())
-                .await
-                .expect("the control registered its relay");
-            control_relay.ban();
+            let control_relay = start_with_several_reqs(&control, &circles, &url).await;
+            refuse_reqs_in_place(&control_relay);
             assert!(
                 control_relay.unsubscribe_all().await.is_err(),
-                "a banned relay must make unsubscribe_all fail — otherwise the leftover \
-                 this test is about cannot arise and the assertion below is vacuous"
+                "a relay refusing every CLOSE must make unsubscribe_all fail — otherwise \
+                 the leftover this test is about cannot arise and the assertion below is \
+                 vacuous"
             );
             assert!(
-                control.pool_subscription_count().await > 0,
-                "...and the failure must LEAVE ids registered: that residue is what the \
-                 pool's own resubscribe() would re-send ahead of the next burst's REQs"
+                !control_relay.subscriptions().await.is_empty(),
+                "...and the failure must LEAVE ids registered: that residue is what a \
+                 dial in flight would replay through resubscribe() ahead of the next \
+                 burst's REQs"
             );
             let _ = control.stop().await;
         }
@@ -9960,22 +10006,15 @@ mod tests {
         // ── The pause: same shape, and the pool view must end EMPTY.
         let (core, _dir) = build_core();
         keep_rows(&core, &[0x11, 0x22, 0x33, 0x44]);
-        core.start(&circles, std::slice::from_ref(&url))
-            .await
-            .expect("session starts");
-        core.client
-            .relay(url.as_str())
-            .await
-            .expect("the session registered its relay")
-            .ban();
+        refuse_reqs_in_place(&start_with_several_reqs(&core, &circles, &url).await);
 
         core.pause_subscriptions().await.expect("pause");
         assert_eq!(
             core.pool_subscription_count().await,
             0,
             "the post-condition sweep must unsubscribe every id a partial \
-             unsubscribe_all left registered, so nothing survives for resubscribe() \
-             to re-send on the next burst's connect"
+             unsubscribe_all left registered, so nothing survives for a dial in \
+             flight to replay through resubscribe()"
         );
 
         let _ = core.stop().await;
@@ -9985,8 +10024,9 @@ mod tests {
     ///
     /// Models F27: a registration under the SAME sub-id carrying an OLDER
     /// `since` is live at pause time — the residue a partial `unsubscribe_all`
-    /// leaves, and precisely what nostr-relay-pool's own `resubscribe()` replays
-    /// on the next connect, AHEAD of anything the session issues. If it were
+    /// leaves, and precisely what a dial in flight replays through
+    /// nostr-relay-pool's own `resubscribe()` once its socket is up, AHEAD of
+    /// anything the session issues. If it were
     /// served first, its `EOSE` would consume the burst's fresh generation and
     /// advance the cursor for a window the burst never asked for.
     ///
@@ -12301,7 +12341,7 @@ mod tests {
     }
 
     /// A relay that dropped after its `EOSE` is asked again from no later
-    /// than it was asked before, as the pool's own reconnect replayed it.
+    /// than it was asked before.
     /// The circle's other relay, re-issued alone, has moved the cursor past
     /// what only the dropped one may have stored since, and its `EOSE`
     /// releases nothing the dropped one owes: that relay's own `EOSE` does.

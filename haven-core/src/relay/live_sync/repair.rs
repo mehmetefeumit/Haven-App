@@ -79,9 +79,10 @@ use super::planes::PlaneKind;
 ///
 /// The first two mirror nostr-relay-pool's own `HandleClosedMsg` exactly,
 /// because that is what decides whether the pool kept the subscription:
-/// re-issuing over a `MarkAsClosed` would race the pool's own reconnect replay
-/// AND ignore a relay that just asked us, in machine-readable terms, to slow
-/// down. The third is Haven's, for the inbox alone.
+/// re-issuing over a `MarkAsClosed` would ignore a relay that just asked us, in
+/// machine-readable terms, to slow down, and on the inbox socket race the
+/// pool's own resend after its NIP-42 AUTH. The third is Haven's, for the inbox
+/// alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClosedKind {
     /// The pool DELETED the subscription and will never re-issue it. Haven must.
