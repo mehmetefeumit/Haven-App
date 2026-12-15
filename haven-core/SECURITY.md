@@ -646,16 +646,21 @@ is ever sent on an engine socket (`live_sync_inbox_socket_e2e`).
   (`live_sync_inbox_socket_e2e::an_inbox_floor_the_store_will_not_take_holds_the_cursor`).
 - **The radio.** Every step that closes, counts or watches the engine pool —
   the pause's disconnect loop, the stop, the radio-off watch, the burst's
-  re-dial, the health probe, the reconnect re-issue — covers the inbox socket's
-  pool too, each pool with its own `Monitor`. Between background bursts
-  neither pool holds a subscription or a connected relay. A change of the
-  device's default network, reported while the app is in front, re-dials both
-  pools (`LiveSyncCore::reconnect_after_network_change`: the pause, then the
+  re-dial, the session's re-dial of a relay whose connection ended, the health
+  probe, the reconnect re-issue — covers the inbox socket's pool too, each pool
+  with its own `Monitor`; neither pool retries a relay itself (see "iOS
+  background sharing: presence only at publish instants (P4)"). A re-dialled
+  inbox relay's auth watch is spawned on its fresh object before the dial, so
+  it answers its relay's challenge again. Between background bursts neither
+  pool holds a subscription or a connected relay. A change of the device's
+  default network, reported while the app is in front, re-dials both pools
+  (`LiveSyncCore::reconnect_after_network_change`: the pause, then the
   foreground open, under one lifecycle acquisition), so the inbox socket
-  answers its relays' challenges again on the new connection; the platform
-  signal carries no detail of the network, and no native code logs it. It
-  never runs in the background: nothing listens for the change while the app
-  is away (owner-directed 2026-11-20).
+  answers its relays' challenges again on the new connection; a relay that
+  refuses that open's dial is dialled again on the re-dial schedule, not at
+  once. The platform signal carries no detail of the network, and no native
+  code logs it. It never runs in the background: nothing listens for the
+  change while the app is away (owner-directed 2026-11-20).
 - **What is disclosed.** The inbox relays learn the identity key from the
   answer to their challenge: that the account is online, for as long as the
   session holds the socket, and that this connection reads its gift wraps —
@@ -2135,10 +2140,11 @@ Android service's resume claims `false` and only finishes.
   caught up while a resume connects, before that circle's own REQ is out
   (`nothing_a_req_owed_at_a_pause_is_released_after_it`).
   A dropped relay no longer re-anchors the session at a health tick: the
-  pool retries it alone on its own schedule, a REQ the pool refused for a
-  relay that is down is no shortfall and is re-issued alone when the relay
-  reconnects — a group REQ from the floor, and the inbox REQ when the last
-  open issued it (`a_req_refused_for_a_relay_that_is_down_re_anchors_nothing`,
+  session re-dials it alone, each of its REQs owed from the `since` it was
+  last asked ("iOS background sharing: presence only at publish instants
+  (P4)"), a REQ the pool refused for a relay that is down is no shortfall,
+  and a relay's REQs are re-issued alone when it reconnects — a group REQ
+  from the floor, and the inbox REQ when the last open issued it (`a_req_refused_for_a_relay_that_is_down_re_anchors_nothing`,
   `a_relay_that_reconnects_has_its_unheld_reqs_re_issued_alone`,
   `a_relay_that_reconnects_has_its_unheld_inbox_req_re_issued_alone`), a re-issue
   is not opened to a relay that is down, and a burst's backlog wait waits
@@ -3637,10 +3643,14 @@ holds is closed by the engine's own stop, which is bounded: it waits one relay
 operation for the lifecycle lock and then tears down beside a holder that
 will not let go, so its REQs are closed and its relays are told to close
 within about seventy seconds whether or not the stop answers drained
-(`a_stop_whose_lock_is_held_tears_down_within_its_bound`). One socket can
-outlive that: a connection task the stop's bounded termination of every
-relay timed out on keeps its socket, with no REQ, until the process exits
-(`LiveSyncCore::terminate_all_relays`). Its open handles on the unlinked
+(`a_stop_whose_lock_is_held_tears_down_within_its_bound`). No relay of the
+live pools retries and nothing re-dials after the stop, so a connection task
+the stop's termination reaches dials no more; a dial already in flight can
+still bring up one socket, which its own task closes at once
+(`LiveSyncCore::terminate_all_relays`; "iOS background sharing: presence only
+at publish instants (P4)"). Only a pool that answers none of the stop's
+bounded steps keeps its connections, with nothing re-dialling them, until they
+end or the process exits. That core's open handles on the unlinked
 files last until its last task ends, at worst until the process ends), so a
 maintenance tick could
 otherwise call into the circle service *after* the wipe and cause SQLite to
@@ -4024,9 +4034,9 @@ live-sync engine, LIVE by default since M11) keeps its socket up in the
 longer holds one through the backgrounded period either — since the P4 power
 phase it is PAUSED between publishes and each publish tick opens one bounded
 burst, so between bursts it holds no standing REQ and no socket it asked for
-(the crate's own retry loop can still re-open one, which the radio-off watch
-cuts and counts — see "iOS background sharing: presence only at publish
-instants (P4)" below); with
+(no relay of it retries, so only a dial already in flight at the pause can
+bring one up, and that socket closes itself — see "iOS background sharing:
+presence only at publish instants (P4)" below); with
 background sharing off the pause STOPS it, as Android's does. On **Android** it
 holds none while backgrounded, in either toggle state: with
 background sharing **ON** pausing the app stops the engine before handing the
@@ -5989,23 +5999,46 @@ refusing to finish, and the drain is best-effort: on a dead ingest worker or an
 unacked marker the router is cleared directly and the undrained backlog is
 re-downloaded by the next re-anchor.
 
-The termination is a **repair plus a watch, not a prevention** — a class of
-exception in its own right, alongside the foreground handback (residual 5) and
-the cold launch (residual 9), and not a detail of either.
+**The live pools never retry; the session re-dials** (owner-directed
+2026-12-15). Every relay of the engine and inbox pools is registered with
+`RelayOptions::new().reconnect(false)` (`live_relay_options`, through
+`register_live` alone; `scripts/ci/check_engine_client_options.sh` check 13),
+so its connection task makes one dial and exits when that connection ends: no
+task sleeps on a retry and dials again behind a pause, a stop, a relay let go
+or a rebuild. The session dials instead, and only ever a fresh relay object
+(`dial_fresh`): an open rebuilds each relay whose connection ended
+(`rebuild_ended`), and while the session is live the repair task re-dials one
+whose connection ended (`RepairPlane::redial`) — under the lifecycle lock,
+never while paused or stopped, on the schedule the pool's own retry kept,
+`min(10 s × (1 + k/2), 60 s)` moved by −3..=+3 s of `OsRng` jitter, `k` being
+the dials that failed since the relay last connected (`redial_delay`). The
+pause clears that schedule and nothing owed before it is carried to the
+resume, whose own open rebuilds and dials every ended relay. A relay first
+read ended owes each of its REQs, group and inbox, from the `since` it was
+last asked (`relay_floors`), so the re-issue that follows a re-dial asks from
+no later, and only that relay's own `EOSE` to a REQ asked from there or
+earlier releases it (Security Rule 12). Once a stop has raised `shutdown` the
+re-dial dials nothing. Because the schedule is the pool's own, a relay is
+dialled as often as the pool's retry dialled it; one that accepts and closes at
+once resets `k` each time and is dialled about every 10 s, as it was.
+
+The termination therefore leaves one thing — a **dial already in flight** — a
+class of exception in its own right, alongside the foreground handback
+(residual 5) and the cold launch (residual 9), and not a detail of either.
 `InnerRelay::disconnect` fires its termination notification *before* it stores
-`Terminated`, and that notification is a single permit; a connection task woken
-inside that window can re-read a live status, mark the relay `Disconnected`,
-sleep its retry interval and then re-open a **real socket** over the pause's
-`Terminated`, holding it with 55 s pings for the rest of the gap. The race is
-inside the pinned crate, between two of its adjacent statements, so the engine
-cannot make it impossible: `terminate_all_relays` re-asserts up to
+`Terminated`; a handshake that completes inside that window writes `Connected`
+over the pause, and the task closes that socket itself at its first poll, on
+the termination it was handed. The race is inside the pinned crate, between
+two of its adjacent statements, so the engine cannot make it impossible: at
+most one self-closing socket follows each dial in flight, and its DNS query or
+SYN may already have left the device. `terminate_all_relays` re-asserts up to
 `RELAY_TERMINATE_ROUNDS` times and, on non-convergence, warns with a **count
-only**. What is promised instead is that no such socket *survives* —
-`run_monitor`'s radio-off watch cuts every connect transition that happens while
-the radio is off, including the strand the loop cannot see at all (a
-`Disconnected` write that landed *before* the pool's `Terminated` store), and
-`LiveSyncCore::unrequested_connections` is how many there were. A non-zero count
-is the honest reading of this promise, not a contradiction of it.
+only**; `run_monitor`'s radio-off watch cuts every such socket whose relay
+object the pool still holds, and `LiveSyncCore::unrequested_connections` is how
+many there were. A straggler of an object a rebuild or a re-dial had already
+taken out of the pool is not found by the watch, which looks relays up by URL
+in the current pool: it closes itself and is not counted. A non-zero count is
+the honest reading of this promise, not a contradiction of it.
 
 A pause that has nothing to send runs that same teardown on its own, so the gap
 before the first burst is covered too. The three **relay-contacting** Dart

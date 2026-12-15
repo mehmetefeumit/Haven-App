@@ -1714,7 +1714,17 @@ magnitude:
    which re-sends every stored filter VERBATIM (same subscription id, same
    `since`), so the relay replays whatever landed during the gap.
    `should_resubscribe` returns true after a drop because
-   `connected_at > subscribed_at`;
+   `connected_at > subscribed_at`.
+   **Amended 2026-12-15 (owner, option B; L-145): mechanism (1) no longer
+   exists as written.** The engine and inbox pools register every relay with
+   `RelayOptions::new().reconnect(false)` (`register_live`,
+   `live_relay_options`), so a relay's connection task makes one dial and
+   exits when that connection ends. The session's repair task re-dials a relay
+   whose connection ended, while the session is live, on the same schedule
+   (10 s stepping to 60 s, ±3 s jitter) and on a fresh relay object, then
+   re-issues its REQs, each from the `since` it was last asked; a fresh object
+   holds no REQ for `resubscribe()` to replay (`RepairPlane::redial`,
+   `docs/MDK_UPSTREAM_TRACKER.md` `T-POOL-RETRY-ORPHAN`);
 2. Haven's M8 subscription-health tick (`maintainSubscriptionHealth` →
    `resume_after_background` at the persisted cursor when any relay is
    `Disconnected`), scheduled at +90 s then every 15 min. **Amended
@@ -1752,8 +1762,8 @@ restore cue in the logcat, and requires the peer's location to surface within
 30 s of the last such line before it (`b9_redial_verdict`,
 `[b9] NETWORK_REDIALED ms=<N>`). A receive that came back with no re-dial
 line — through (1) or (3) — is a finding, because only the line says which
-path ran; one whose re-dial lines all follow it is an UNPROVEN note (the pool's
-own reconnect got there first). The drive holds the session until the change
+path ran; one whose re-dial lines all follow it is an UNPROVEN note (the session's
+own re-dial of the dropped relay got there first). The drive holds the session until the change
 heard after the restore cue has been re-dialled (`[b9] REDIAL_SETTLED`), since
 a settle still pending at the teardown is cancelled without a trace. A missing
 hold is its own finding; one that did not settle is a finding in place of the
@@ -1772,6 +1782,10 @@ reconnect backoff" and are referenced NOWHERE — there is no supervisor-side
 reconnect; the pool owns it. And `Monitor::new(64)` is installed on the engine
 client with a comment admitting the task that consumes it is still a follow-up,
 so reconnect re-anchoring is entirely the pool's `resubscribe()` today.
+**Amended 2026-12-15 (L-145): neither is dead now.** The repair task's backoff
+reads `BACKOFF_MIN_SECS` / `BACKOFF_MAX_SECS` (`repair.rs`), the radio-off
+watch (`run_monitor`) consumes the clients' monitor, and no live pool
+reconnects on its own: the session's re-dial (mechanism 1 as amended) owns it.
 
 **Backlog replay is only partially provable from one emulator.** Bob and Alice
 share one device, so an outage that stops Alice receiving also stops Bob
