@@ -2496,8 +2496,9 @@ JobScheduler from AOSP `android14-release`.
   `JobServiceContext.onServiceDisconnected` →
   `closeAndCleanupJobLocked(reschedule=true)` →
   `getRescheduleJobForFailureLocked` keeps the job under the same id. It is due
-  now only after the first system stop (the backoff counts failures plus
-  system stops over three, zero for the first). WorkManager starts on demand
+  now while the job has no counted failures and this is its first or second
+  system stop (backoff attempts are failures plus system stops over three,
+  rounded down). WorkManager starts on demand
   in the restarted process (the manifest removes `WorkManagerInitializer`),
   and `ForceStopRunnable.cleanUp()` sets RUNNING work back to ENQUEUED and
   schedules it again under the same `SystemIdInfo` id, replacing the job in
@@ -2506,10 +2507,9 @@ JobScheduler from AOSP `android14-release`.
 - *S4, the clock move starts runs, indirectly.* Moving the wall clock changes
   no registration by itself: JobScheduler's delays count elapsed realtime, and
   neither Haven's manifest nor its plugins' declares a `TIME_SET` receiver.
-  WorkManager's own `RescheduleReceiver` does receive it: with WorkManager
-  initialised, as it is by K's move (the restarted task armed both works), it
-  does nothing beyond `setReschedulePendingResult`; were it not, it would
-  initialise WorkManager, which runs `ForceStopRunnable`. But
+  On `androidx-main`, WorkManager's manifest declares none either
+  (`RescheduleReceiver`, disabled by default, filters only `BOOT_COMPLETED`);
+  2.11.2's was not read. But
   `GreedyScheduler` and `WorkerWrapper` judge whether a run is due by the wall
   clock. After K's 1860 s move, any `Schedulers.schedule` pass, such as the
   one at the end of a catch-up run, hands `GreedyScheduler` the watchdog, now
