@@ -48,6 +48,9 @@ class _NativeSide {
           if (throwOnStatus && call.method == 'status') {
             throw PlatformException(code: 'unavailable', message: _planted);
           }
+          if (throwOnRepaint && call.method == 'repaintSharing') {
+            throw PlatformException(code: 'stopped', message: _planted);
+          }
           return switch (call.method) {
             'status' => {
               'required': required,
@@ -69,9 +72,12 @@ class _NativeSide {
   bool foreground = true;
   bool throwOnStatus = false;
   bool throwOnNotice = false;
+  bool throwOnRepaint = false;
   final List<String> calls = [];
 
   int get notices => calls.where((m) => m == 'postResumeNotice').length;
+
+  int get repaints => calls.where((m) => m == 'repaintSharing').length;
 }
 
 void main() {
@@ -178,6 +184,42 @@ void main() {
       expect(await gate().check(TaskStarter.system), isNull);
       expect(native.notices, 0);
       expect(stops, 0);
+    });
+
+    test('a system start that runs has its notification repainted to the '
+        'sharing text, after the gate has read everything it needs', () async {
+      // A sticky restart would otherwise show the UI's last text, "Haven is
+      // open" or "paused", for a service nobody opened.
+      SharedPreferences.setMockInitialValues(_consented());
+      expect(await gate().check(TaskStarter.system), isNull);
+      expect(native.repaints, 1);
+      expect(native.calls.last, 'repaintSharing');
+    });
+
+    test('a repaint that fails still lets the start run', () async {
+      SharedPreferences.setMockInitialValues(_consented());
+      native.throwOnRepaint = true;
+      expect(await gate().check(TaskStarter.system), isNull);
+      expect(stops, 0);
+    });
+
+    test('a refused start is never repainted to say it is sharing', () async {
+      for (final arrange in <void Function()>[
+        () => SharedPreferences.setMockInitialValues(_consented(version: 1)),
+        () => SharedPreferences.setMockInitialValues(
+          _consented()..[kBackgroundSharingKey] = false,
+        ),
+        () {
+          SharedPreferences.setMockInitialValues(_consented());
+          identity = false;
+        },
+      ]) {
+        native.calls.clear();
+        identity = true;
+        arrange();
+        expect(await gate().check(TaskStarter.system), isNotNull);
+        expect(native.repaints, 0);
+      }
     });
 
     test('the first update under version 2: notice, then stop', () async {
@@ -331,6 +373,11 @@ void main() {
               '[BackgroundTask] system start refused: not permitted',
             ],
           ),
+          'a failed repaint': (
+            prefs: _consented(),
+            arrange: () => native.throwOnRepaint = true,
+            markers: ['[BackgroundResume] repaint failed: PlatformException'],
+          ),
         };
     for (final MapEntry(key: name, value: c) in cases.entries) {
       test('Rule 15: $name logs its reason and no identifier', () async {
@@ -368,6 +415,7 @@ void main() {
       await handler().onStart(DateTime(2026), TaskStarter.system);
 
       expect(native.notices, 1);
+      expect(native.repaints, 0);
       expect(stops, 1);
       final prefs = await SharedPreferences.getInstance();
       expect(
@@ -391,6 +439,7 @@ void main() {
       await handler().onStart(DateTime(2026), TaskStarter.system);
 
       expect(native.notices, 0);
+      expect(native.repaints, 1);
       expect(stops, 0);
       final prefs = await SharedPreferences.getInstance();
       expect(prefs.getBool(kBackgroundIdleKey), isFalse);

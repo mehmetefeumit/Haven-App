@@ -54,8 +54,8 @@ class _MethodBodyVisitor extends RecursiveAstVisitor<void> {
 
   @override
   void visitClassDeclaration(ClassDeclaration node) {
-    if (node.name.lexeme != className) return;
-    for (final member in node.members) {
+    if (node.namePart.typeName.lexeme != className) return;
+    for (final member in node.body.members) {
       if (member is MethodDeclaration && member.name.lexeme == method) {
         body = member.body;
       }

@@ -86,9 +86,19 @@ class _StorageSiteVisitor extends RecursiveAstVisitor<void> {
   }
 
   @override
-  void visitNamedExpression(NamedExpression node) {
-    if (_optionArgs.contains(node.name.label.name)) found.add(node.toSource());
-    super.visitNamedExpression(node);
+  void visitNamedArgument(NamedArgument node) {
+    _named(node, node.name.lexeme);
+    super.visitNamedArgument(node);
+  }
+
+  @override
+  void visitRecordLiteralNamedField(RecordLiteralNamedField node) {
+    _named(node, node.name.lexeme);
+    super.visitRecordLiteralNamedField(node);
+  }
+
+  void _named(AstNode node, String name) {
+    if (_optionArgs.contains(name)) found.add(node.toSource());
   }
 
   @override
@@ -210,6 +220,10 @@ void f(s) {
 '''),
         hasLength(6),
       );
+    });
+
+    test('flags a platform option built as a record field', () {
+      expect(findStorageSites('final o = (aOptions: x, 1);'), ['aOptions: x']);
     });
 
     test('flags the key, whole, split or interpolated', () {

@@ -135,6 +135,15 @@
             <meta-data
                 android:name="androidx.emoji2.text.EmojiCompatInitializer"
                 tools:node="remove" />
+            <!-- WorkManager's default initializer is removed by the documented
+                 custom-configuration opt-out, so WorkManager starts on demand
+                 from HavenApplication's Configuration.Provider, whose
+                 CatchupStopGate declines the background catch-up after the
+                 user's Stop before any Flutter engine starts. Guard 14r and
+                 check_ucrop_runtime_deps.sh pin it. -->
+            <meta-data
+                android:name="androidx.work.WorkManagerInitializer"
+                tools:node="remove" />
         </provider>
         <!-- The plugin's RebootReceiver is REMOVED (owner-directed 2026-11-26,
              OD-R2). It started the service on options the OLD build had

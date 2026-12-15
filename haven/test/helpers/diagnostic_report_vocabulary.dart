@@ -11,8 +11,10 @@ import 'package:haven/src/providers/live_sync_provider.dart';
 import 'package:haven/src/providers/location_access_provider.dart';
 import 'package:haven/src/providers/own_reachability_provider.dart';
 import 'package:haven/src/providers/relay_status_provider.dart';
+import 'package:haven/src/services/android_background_location.dart';
 import 'package:haven/src/services/circle_service.dart';
 import 'package:haven/src/services/clock_skew_detector.dart';
+import 'package:haven/src/services/ios_background_session_service.dart';
 import 'package:haven/src/services/relay_service.dart' show InboxRead;
 
 /// Per enum, the token each value renders as.
@@ -74,6 +76,34 @@ const Map<BatteryOptimization, String> diagBatteries = {
   BatteryOptimization.applied: 'applied',
   BatteryOptimization.notApplied: 'not-applied',
   BatteryOptimization.notApplicable: 'not-applicable',
+};
+const Map<IosBackgroundRefresh, String> diagBackgroundRefresh = {
+  IosBackgroundRefresh.available: 'available',
+  IosBackgroundRefresh.denied: 'denied',
+  IosBackgroundRefresh.restricted: 'restricted',
+  IosBackgroundRefresh.unknown: 'unknown',
+};
+const Map<AndroidSystemFlag, String> diagAndroidFlags = {
+  AndroidSystemFlag.yes: 'yes',
+  AndroidSystemFlag.no: 'no',
+  AndroidSystemFlag.notApplicable: 'n-a',
+  AndroidSystemFlag.unknown: 'unknown',
+};
+const Map<AndroidExitReason, String> diagExitReasons = {
+  AndroidExitReason.lowMemory: 'low-memory',
+  AndroidExitReason.userStopped: 'user-stopped',
+  AndroidExitReason.userRequested: 'user-requested',
+  AndroidExitReason.crash: 'crash',
+  AndroidExitReason.anr: 'anr',
+  AndroidExitReason.signaled: 'signaled',
+  AndroidExitReason.excessiveResourceUsage: 'excessive-resource-usage',
+  AndroidExitReason.permissionChange: 'permission-change',
+  AndroidExitReason.packageUpdated: 'package-updated',
+  AndroidExitReason.freezer: 'freezer',
+  AndroidExitReason.exitSelf: 'exit-self',
+  AndroidExitReason.other: 'other',
+  AndroidExitReason.none: 'none',
+  AndroidExitReason.unknown: 'unknown',
 };
 const Map<OwnReachability, String> diagReachabilities = {
   OwnReachability.checking: 'checking',
@@ -142,6 +172,16 @@ const Set<String> diagKeyWords = {
   'background-sharing',
   'background-disclosure',
   'battery-optimization',
+  'background-refresh',
+  'low-power-mode',
+  'background-start',
+  'location',
+  'refresh',
+  'processing',
+  'background-restricted',
+  'last-exit',
+  'last-exit-age',
+  'force-stopped',
   'reachability',
   'circles',
   'invitations',
@@ -170,6 +210,9 @@ final Set<String> diagnosticVocabulary = {
     diagTiers,
     diagDisclosures,
     diagBatteries,
+    diagBackgroundRefresh,
+    diagAndroidFlags,
+    diagExitReasons,
     diagReachabilities,
     diagCauses,
     diagKinds,

@@ -132,8 +132,7 @@ class _LoginUses extends RecursiveAstVisitor<void> {
     final bare =
         parent is! PrefixedIdentifier &&
         parent is! PropertyAccess &&
-        parent is! MethodInvocation &&
-        parent is! Label;
+        parent is! MethodInvocation;
     if (bare ||
         (parent is MethodInvocation && parent.methodName == node) ||
         (parent is PropertyAccess && parent.propertyName == node) ||
@@ -190,7 +189,7 @@ Map<String, List<String>> _providersIn(String source) {
       final arguments = switch (init) {
         MethodInvocation() => init.argumentList.arguments,
         InstanceCreationExpression() => init.argumentList.arguments,
-        _ => const <Expression>[],
+        _ => const <Argument>[],
       };
       AstNode? build;
       var refName = 'ref';
