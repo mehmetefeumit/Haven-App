@@ -271,6 +271,27 @@ pub const BACKOFF_JITTER_FRACTION_BP: u16 = 2_500;
 /// The jitter must never consume the whole delay (a zero delay is no backoff).
 const _: () = assert!(BACKOFF_JITTER_FRACTION_BP < 10_000);
 
+/// First wait (seconds) before the session re-dials an ended live relay.
+///
+/// Stepped up by half of it every second failed dial: nostr-relay-pool
+/// 0.44.3's own `DEFAULT_RETRY_INTERVAL` and `adjust_retry_interval` rule,
+/// which these pools no longer run (`session::live_relay_options`), so
+/// recovery and radio cost are the ones the pool's retry had.
+pub const REDIAL_INTERVAL_SECS: u64 = 10;
+
+/// Cap on that wait (seconds): the pool's `MAX_RETRY_INTERVAL`.
+pub const REDIAL_MAX_INTERVAL_SECS: u64 = 60;
+
+/// Each re-dial wait moves by up to this many seconds either way: the pool's
+/// `JITTER_RANGE`.
+pub const REDIAL_JITTER_SECS: u64 = 3;
+
+/// Every re-dial's re-issue forgets the circle's caught-up mark, which gates
+/// a left member's removal and the joiner's self-update: a relay flapping at
+/// the shortest re-dial must still let the silent-relay release mark it again.
+const _: () =
+    assert!(super::processor::EOSE_WAIT.as_secs() < REDIAL_INTERVAL_SECS - REDIAL_JITTER_SECS);
+
 /// How many kind-445 retention windows a group REQ may deliver NOTHING — no
 /// event, no `EOSE` — before the health tick re-anchors it.
 ///

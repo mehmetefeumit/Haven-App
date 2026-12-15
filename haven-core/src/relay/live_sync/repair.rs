@@ -49,8 +49,15 @@
 //! A [`RepairKey`] holds a relay url and a subscription id — the two things
 //! Security Rules 4/6 keep out of logs — so its `Debug` is presence-only, and
 //! the repair path logs counts, never keys.
+//!
+//! # Re-dialling a relay
+//!
+//! The engine and inbox pools run no retry of their own
+//! (`session::live_relay_options`), so a relay whose connection ended stays
+//! down until the session dials it again. [`RedialSchedule`] says when, on
+//! the schedule the pool's own retry kept ([`redial_delay`]).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -64,8 +71,9 @@ use crate::log_alias::bucket;
 
 use super::config::{
     BACKOFF_JITTER_FRACTION_BP, BACKOFF_MAX_SECS, BACKOFF_MIN_SECS, GATED_BACKOFF_MAX_SECS,
-    GATED_BACKOFF_MIN_SECS,
+    GATED_BACKOFF_MIN_SECS, REDIAL_INTERVAL_SECS, REDIAL_JITTER_SECS, REDIAL_MAX_INTERVAL_SECS,
 };
+use super::planes::PlaneKind;
 
 /// What a relay's `CLOSED` reason means for how soon the REQ may be re-issued.
 ///
@@ -385,6 +393,143 @@ fn jittered(base: Duration) -> Duration {
     Duration::from_millis(base_ms.saturating_sub(spread).saturating_add(offset))
 }
 
+/// One relay of one live pool: what a re-dial is scheduled against.
+pub(crate) type RedialKey = (PlaneKind, RelayUrl);
+
+/// One relay's re-dial state.
+#[derive(Clone, Copy)]
+struct Redial {
+    /// Dials that failed since the relay was last connected.
+    failures: u32,
+    /// When the next dial is due; `None` while one is in flight.
+    due_at: Option<tokio::time::Instant>,
+}
+
+/// When each ended relay of the engine and inbox pools is dialled again, and
+/// which of the two pools has lost every relay.
+///
+/// Pure over an injected `now` and jitter. `tokio`'s clock, not `std`'s: the
+/// repair task sleeps to [`Self::next_due`], and a `std` deadline never passes
+/// under a paused test clock, so the task would wake to nothing, at once,
+/// forever. `Debug` is presence-only: a relay url is an identifier (Security
+/// Rule 15).
+#[derive(Default)]
+pub(crate) struct RedialSchedule {
+    entries: HashMap<RedialKey, Redial>,
+    lost: HashSet<PlaneKind>,
+}
+
+impl std::fmt::Debug for RedialSchedule {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RedialSchedule")
+            .field("relays", &bucket(self.entries.len()))
+            .field("lost", &bucket(self.lost.len()))
+            .finish()
+    }
+}
+
+impl RedialSchedule {
+    /// Records that `key`'s relay object reads ended, `connected` being whether
+    /// that object ever connected, and schedules its next dial. One already
+    /// scheduled stands: the same ended object read twice is one failure.
+    fn note_ended(
+        &mut self,
+        key: RedialKey,
+        connected: bool,
+        now: tokio::time::Instant,
+        jitter_secs: i64,
+    ) {
+        let entry = self.entries.entry(key).or_insert(Redial {
+            failures: 0,
+            due_at: None,
+        });
+        if entry.due_at.is_some() {
+            return;
+        }
+        entry.failures = if connected {
+            0
+        } else {
+            entry.failures.saturating_add(1)
+        };
+        entry.due_at = Some(now + redial_delay(entry.failures, jitter_secs));
+    }
+
+    /// Records that `key`'s relay reads connected; whether it was being
+    /// re-dialled.
+    fn note_connected(&mut self, key: &RedialKey) -> bool {
+        self.entries.remove(key).is_some()
+    }
+
+    /// Takes every relay whose dial is due at `now`; each is in flight until
+    /// read again.
+    fn take_due(&mut self, now: tokio::time::Instant) -> Vec<RedialKey> {
+        let mut due = Vec::new();
+        for (key, entry) in &mut self.entries {
+            if entry.due_at.is_some_and(|at| at <= now) {
+                entry.due_at = None;
+                due.push(key.clone());
+            }
+        }
+        due
+    }
+
+    /// The earliest dial due (what the repair task sleeps to).
+    fn next_due(&self) -> Option<tokio::time::Instant> {
+        self.entries.values().filter_map(|entry| entry.due_at).min()
+    }
+
+    /// Drops every relay the session no longer wants.
+    fn retain(&mut self, wanted: impl Fn(&RedialKey) -> bool) {
+        self.entries.retain(|key, _| wanted(key));
+    }
+
+    /// Records how `plane`'s pool reads: every relay ended (`all_ended`), or
+    /// one connected (`any_connected`). Whether that is a relay back after
+    /// the pool had lost every one.
+    fn note_pool(&mut self, plane: PlaneKind, all_ended: bool, any_connected: bool) -> bool {
+        if all_ended {
+            self.lost.insert(plane);
+            return false;
+        }
+        any_connected && self.lost.remove(&plane)
+    }
+}
+
+/// The wait before the next dial of a relay after `failures` failed dials
+/// since it was last connected, moved by `jitter_secs`: nostr-relay-pool
+/// 0.44.3's own retry schedule (`calculate_retry_interval`).
+pub(crate) fn redial_delay(failures: u32, jitter_secs: i64) -> Duration {
+    let base = REDIAL_INTERVAL_SECS
+        .saturating_mul(u64::from(failures / 2) + 1)
+        .min(REDIAL_MAX_INTERVAL_SECS);
+    Duration::from_secs(base.saturating_add_signed(jitter_secs))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`pin_redial_jitter`]'s value on this thread.
+    static PINNED_REDIAL_JITTER: std::cell::Cell<Option<i64>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Pins the re-dial jitter on this thread, which a current-thread test
+/// runtime's every task runs on; `None` draws it again.
+#[cfg(test)]
+pub(crate) fn pin_redial_jitter(secs: Option<i64>) {
+    PINNED_REDIAL_JITTER.set(secs);
+}
+
+/// A re-dial's jitter. `OsRng`, as every backoff here: a relay that ends a
+/// connection must not be able to predict the instant it is dialled again.
+fn redial_jitter() -> i64 {
+    #[cfg(test)]
+    if let Some(secs) = PINNED_REDIAL_JITTER.get() {
+        return secs;
+    }
+    let spread = REDIAL_JITTER_SECS.cast_signed();
+    OsRng.gen_range(-spread..=spread)
+}
+
 /// The shared, wakeable repair queue: a [`RepairSchedule`] plus the notification
 /// the repair task parks on.
 ///
@@ -415,6 +560,11 @@ pub struct RepairQueue {
     /// How many times the network was said to be back, never reset: what a
     /// test reads to tell one edge from two.
     network_backs: std::sync::atomic::AtomicU64,
+    /// When each ended relay of the two live pools is dialled again.
+    redials: Mutex<RedialSchedule>,
+    /// The first instant a relay of either live pool changed status while
+    /// live that the repair task has not read the pools since.
+    pools_changed: Mutex<Option<tokio::time::Instant>>,
 }
 
 impl std::fmt::Debug for RepairQueue {
@@ -541,6 +691,78 @@ impl RepairQueue {
         self.wake.notified().await;
     }
 
+    /// Records that a relay of either live pool changed status while live, and
+    /// wakes the repair task to read the pools as they stand.
+    pub(crate) fn note_pools_changed(&self) {
+        self.pools_changed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_or_insert_with(tokio::time::Instant::now);
+        self.wake.notify_one();
+    }
+
+    /// The first instant the pools changed since the last call, if they did.
+    pub(crate) fn take_pools_changed(&self) -> Option<tokio::time::Instant> {
+        self.pools_changed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+    }
+
+    /// [`RedialSchedule::note_ended`] with a fresh jitter, the relay read
+    /// ended at `at`.
+    pub(crate) fn note_relay_ended(
+        &self,
+        key: RedialKey,
+        connected: bool,
+        at: tokio::time::Instant,
+    ) {
+        self.redials
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .note_ended(key, connected, at, redial_jitter());
+    }
+
+    /// [`RedialSchedule::note_connected`].
+    pub(crate) fn note_relay_connected(&self, key: &RedialKey) -> bool {
+        self.redials
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .note_connected(key)
+    }
+
+    /// [`RedialSchedule::note_pool`].
+    pub(crate) fn note_pool(&self, plane: PlaneKind, all_ended: bool, any_connected: bool) -> bool {
+        self.redials
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .note_pool(plane, all_ended, any_connected)
+    }
+
+    /// [`RedialSchedule::retain`].
+    pub(crate) fn retain_redials(&self, wanted: impl Fn(&RedialKey) -> bool) {
+        self.redials
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(wanted);
+    }
+
+    /// The relays whose re-dial is due now.
+    pub(crate) fn take_redials(&self) -> Vec<RedialKey> {
+        self.redials
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take_due(tokio::time::Instant::now())
+    }
+
+    /// The earliest re-dial due (what the repair task sleeps to).
+    pub(crate) fn next_redial(&self) -> Option<tokio::time::Instant> {
+        self.redials
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .next_due()
+    }
+
     /// Drops every scheduled re-issue.
     ///
     /// Called when the session PAUSES. A background burst re-issues every REQ
@@ -553,6 +775,8 @@ impl RepairQueue {
     ///
     /// The schedule is derived state — every entry came from a `CLOSED` on a REQ
     /// the next burst re-issues anyway — so clearing it can lose no delivery.
+    /// So is every re-dial: nothing is dialled while paused, and the next open
+    /// rebuilds and dials every relay whose connection ended.
     pub(crate) fn clear(&self) {
         self.schedule
             .lock()
@@ -565,6 +789,11 @@ impl RepairQueue {
             .clear();
         self.network_back
             .store(false, std::sync::atomic::Ordering::Release);
+        *self.redials.lock().unwrap_or_else(PoisonError::into_inner) = RedialSchedule::default();
+        self.pools_changed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
     }
 
     /// Records one wake of the repair task (see [`Self::wakeups`]).
@@ -1062,5 +1291,171 @@ mod tests {
             again >= t0 + Duration::from_secs(GATED_BACKOFF_MIN_SECS) / 2,
             "a refusal after authentication was asked again at once"
         );
+    }
+
+    fn redial_key(plane: PlaneKind, relay: &str) -> RedialKey {
+        (plane, RelayUrl::parse(relay).unwrap())
+    }
+
+    /// The waits between the dials a schedule asks for, one relay ending
+    /// each dial: the first `connected`, every later one failing.
+    fn waits(first_connected: bool, dials: usize) -> Vec<u64> {
+        let mut schedule = RedialSchedule::default();
+        let key = redial_key(PlaneKind::Group, "wss://a.example");
+        let mut now = tokio::time::Instant::now();
+        let mut waits = Vec::new();
+        for dial in 0..dials {
+            schedule.note_ended(key.clone(), dial == 0 && first_connected, now, 0);
+            let due = schedule.next_due().expect("an ended relay is scheduled");
+            assert!(schedule.take_due(due - Duration::from_millis(1)).is_empty());
+            assert_eq!(schedule.take_due(due), std::slice::from_ref(&key));
+            waits.push(due.duration_since(now).as_secs());
+            now = due;
+        }
+        waits
+    }
+
+    #[test]
+    fn redial_delay_mirrors_the_pools_schedule() {
+        // nostr-relay-pool 0.44.3 `calculate_retry_interval`: 10 s, plus 10 s
+        // for every two failed attempts, at most 60 s, then ±3 s of jitter.
+        let unjittered: Vec<u64> = (0..=12).map(|k| redial_delay(k, 0).as_secs()).collect();
+        assert_eq!(
+            unjittered,
+            [10, 10, 20, 20, 30, 30, 40, 40, 50, 50, 60, 60, 60]
+        );
+        for failures in 0..=20_u32 {
+            for jitter in -3..=3_i64 {
+                let base = (10 * (1 + i64::from(failures / 2))).min(60);
+                assert_eq!(
+                    redial_delay(failures, jitter),
+                    Duration::from_secs(u64::try_from(base + jitter).unwrap()),
+                    "{failures} failures, {jitter} s of jitter"
+                );
+            }
+        }
+        assert_eq!(redial_delay(u32::MAX, 3), Duration::from_secs(63));
+    }
+
+    /// A relay that never connected counts the open's failed dial; one that
+    /// dropped after connecting starts over — the pool's two sequences.
+    #[test]
+    fn a_redial_counts_failed_dials_since_the_relay_last_connected() {
+        assert_eq!(
+            waits(false, 6),
+            [10, 20, 20, 30, 30, 40],
+            "a relay that never connected"
+        );
+        assert_eq!(
+            waits(true, 6),
+            [10, 10, 20, 20, 30, 30],
+            "a relay dropped after it connected"
+        );
+    }
+
+    #[test]
+    fn a_relay_read_ended_again_before_its_dial_keeps_its_instant() {
+        let mut schedule = RedialSchedule::default();
+        let key = redial_key(PlaneKind::Inbox, "wss://a.example");
+        let now = tokio::time::Instant::now();
+        schedule.note_ended(key.clone(), false, now, 0);
+        schedule.note_ended(key.clone(), false, now + Duration::from_secs(5), 3);
+        assert_eq!(schedule.next_due(), Some(now + Duration::from_secs(10)));
+        assert!(schedule.note_connected(&key), "it was being re-dialled");
+        assert!(!schedule.note_connected(&key));
+        assert_eq!(
+            schedule.next_due(),
+            None,
+            "a connected relay is not re-dialled"
+        );
+    }
+
+    #[test]
+    fn a_relay_no_longer_wanted_leaves_the_schedule() {
+        let mut schedule = RedialSchedule::default();
+        let now = tokio::time::Instant::now();
+        let kept = redial_key(PlaneKind::Group, "wss://kept.example");
+        schedule.note_ended(kept.clone(), false, now, 0);
+        schedule.note_ended(
+            redial_key(PlaneKind::Group, "wss://gone.example"),
+            false,
+            now,
+            0,
+        );
+        schedule.retain(|key| *key == kept);
+        assert_eq!(schedule.take_due(now + Duration::from_mins(1)), [kept]);
+    }
+
+    /// Only a pool read with every relay ended, then one connected, is the
+    /// network back — and once.
+    #[test]
+    fn a_pool_that_lost_every_relay_is_back_once() {
+        let mut schedule = RedialSchedule::default();
+        assert!(!schedule.note_pool(PlaneKind::Group, false, true));
+        assert!(!schedule.note_pool(PlaneKind::Group, true, false));
+        assert!(
+            !schedule.note_pool(PlaneKind::Inbox, false, true),
+            "one pool lost is not the other"
+        );
+        assert!(
+            !schedule.note_pool(PlaneKind::Group, false, false),
+            "nothing up yet"
+        );
+        assert!(schedule.note_pool(PlaneKind::Group, false, true));
+        assert!(!schedule.note_pool(PlaneKind::Group, false, true));
+    }
+
+    #[test]
+    fn the_pause_clears_every_redial() {
+        pin_redial_jitter(Some(0));
+        let q = RepairQueue::default();
+        let now = tokio::time::Instant::now();
+        q.note_relay_ended(redial_key(PlaneKind::Group, "wss://a.example"), false, now);
+        q.note_relay_ended(redial_key(PlaneKind::Inbox, "wss://b.example"), true, now);
+        assert!(!q.note_pool(PlaneKind::Group, true, false));
+        q.note_pools_changed();
+        assert!(q.next_redial().is_some(), "premise: re-dials are scheduled");
+
+        q.clear();
+        pin_redial_jitter(None);
+        assert_eq!(q.next_redial(), None);
+        assert!(q.take_redials().is_empty());
+        assert_eq!(q.take_pools_changed(), None);
+        assert!(
+            !q.note_pool(PlaneKind::Group, false, true),
+            "a pool lost before the pause was read as the network back after it"
+        );
+    }
+
+    #[test]
+    fn a_redial_schedule_debug_names_no_relay() {
+        let mut schedule = RedialSchedule::default();
+        let now = tokio::time::Instant::now();
+        for n in 0..6 {
+            schedule.note_ended(
+                redial_key(PlaneKind::Group, &format!("wss://secret-relay-{n}.example")),
+                false,
+                now,
+                0,
+            );
+        }
+        schedule.note_pool(PlaneKind::Inbox, true, false);
+        let dbg = format!("{schedule:?}");
+        assert!(
+            dbg.contains("relays: \"5+\"") && !dbg.contains('6'),
+            "six relays must render as the 5+ bucket: {dbg}"
+        );
+        crate::assert_debug_redacted!(
+            schedule,
+            "RedialSchedule",
+            &["secret-relay-0.example", "wss://"]
+        );
+        let q = RepairQueue::default();
+        q.note_relay_ended(
+            redial_key(PlaneKind::Inbox, "wss://secret-relay.example"),
+            false,
+            tokio::time::Instant::now(),
+        );
+        crate::assert_debug_redacted!(q, "RepairQueue", &["secret-relay.example"]);
     }
 }

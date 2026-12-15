@@ -448,6 +448,62 @@ async fn a_second_answer_refused_as_a_repeat_changes_nothing() {
     .await;
 }
 
+/// A relay that restarts, closing the inbox socket, is dialled again by the
+/// session alone, and the new connection answers its challenge and is asked
+/// the inbox REQ once after the answer: the auth watch is on the new relay
+/// object, so an invitation stored after the restart arrives.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_redialled_inbox_relay_answers_its_challenge_again() {
+    let _ = haven_core::relay::allow_ws_loopback_for_test();
+    let gated = MockRelay::run().await.expect("gated relay");
+    let front = RecordingFront::start_gating_with(gated.url().await.as_str(), Gate::default());
+    let keys = Keys::generate();
+    let dir = TempDir::new().expect("temp dir");
+    let circle = Arc::new(CircleManager::new_unencrypted(dir.path(), &keys).expect("circle"));
+    let core = LiveSyncCore::new_local(Arc::clone(&circle), Arc::new(RelayManager::new()));
+    let mut bus = core.bus().subscribe();
+    core.start(&[], &[front.url().to_owned()])
+        .await
+        .expect("start");
+    assert!(
+        within(front.wait_for(|recorded| inbox_reqs(recorded) == 2)).await,
+        "premise: the first connection authenticated and was asked again"
+    );
+
+    front.sever();
+    let wrap = wrap_to(&keys, 60);
+    store(gated.url().await.as_str(), &wrap).await;
+    assert!(
+        delivered(&mut bus, &wrap).await,
+        "an invitation stored after the relay restarted was not delivered"
+    );
+    let after: Vec<serde_json::Value> = frames(&front)
+        .into_iter()
+        .filter(|(conn, _)| *conn > 0)
+        .map(|(_, frame)| frame)
+        .collect();
+    let answers: Vec<usize> = after
+        .iter()
+        .enumerate()
+        .filter(|(_, frame)| frame[0] == "AUTH")
+        .map(|(at, _)| at)
+        .collect();
+    assert_eq!(
+        answers.len(),
+        1,
+        "the re-dialled connection did not answer its challenge once"
+    );
+    assert_eq!(
+        after[answers[0]..]
+            .iter()
+            .filter(|frame| frame[0] == "REQ")
+            .count(),
+        1,
+        "the inbox REQ was not asked exactly once after the answer"
+    );
+    assert_eq!(core.stop().await, StopOutcome::Drained);
+}
+
 /// One relay that is both a circle's and the inbox's, and challenges every
 /// connection the moment it opens: the engine socket carries the `#h` REQ
 /// and never answers; the inbox socket answers and carries no `#h` REQ.
