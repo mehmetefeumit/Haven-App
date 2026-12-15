@@ -655,6 +655,62 @@ void main() {
             'that hangs until its step deadline, which reports nothing at all',
       );
     });
+
+    test('a dial the OS fails names its error number, and nothing else of it',
+        () async {
+      // A port released a moment ago: the OS itself fails the dial, as it
+      // does for a guest with no route to the relay.
+      final released =
+          await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      final port = released.port;
+      await released.close();
+      final url = 'ws://127.0.0.1:$port';
+
+      // The OS's own answer for that port, read without the helper, so the
+      // number expected below is not taken from the code under test.
+      OSError? os;
+      try {
+        (await Socket.connect(InternetAddress.loopbackIPv4, port)).destroy();
+      } on SocketException catch (error) {
+        os = error.osError;
+      }
+      expect(
+        os?.errorCode,
+        isNotNull,
+        reason: 'precondition: the released port must fail at the OS, or '
+            'this proves nothing about an OS error',
+      );
+
+      Object? thrown;
+      try {
+        await connectProbeRelay(url, attempts: 1);
+      } on Object catch (error) {
+        thrown = error;
+      }
+
+      expect(thrown, isA<StateError>());
+      final message = (thrown! as StateError).message;
+      expect(
+        message,
+        contains('(last: SocketException, errno=${os!.errorCode})'),
+        reason: 'the next harness red must say whether the guest had no '
+            'route (ENETUNREACH) or the relay refused (ECONNREFUSED), which '
+            'the exception type alone cannot',
+      );
+      expect(
+        message,
+        isNot(
+          anyOf(
+            contains(url),
+            contains('127.0.0.1'),
+            contains('$port'),
+            contains(os.message),
+          ),
+        ),
+        reason: 'Rule 15: the number alone — not the address, the port or '
+            "the OS's own message text",
+      );
+    });
   });
 }
 

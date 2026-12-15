@@ -123,6 +123,19 @@ lib tooling/e2e/ci/location-ready-lib.sh
 ready-read location_ready/timeout:LR_ADB_SECS#1 within ready each read runs inside the window, which charges the last one
 ready location_ready/sleep:1#1 charge LR_READY_SECS + LR_ADB_SECS + 1
 
+lib tooling/e2e/ci/guest-net-lib.sh
+# The settle: the route wait, then Wi-Fi and mobile data down, then data back
+# as a network that stays validated — three counted loops in a row, each
+# charged its bound.
+route guest_net_settle/sleep:2#1 charge GUEST_NET_TIMEOUT_SECS
+down guest_net_settle/sleep:2#2 charge GUEST_NET_DOWN_SECS
+net-settle guest_net_settle/sleep:2#3 charge NET_SETTLE_SECS
+# The connect from the guest: a wall-clock window of passes, each one bounded
+# adb round trip and a 1 s tick — the window, plus the pass that can start just
+# before its bound.
+reach-read guest_net_reach/timeout:GUEST_REACH_ADB_SECS#1 within reach each read runs inside the window, which charges the last one
+reach guest_net_reach/sleep:1#1 charge GUEST_REACH_SECS + GUEST_REACH_ADB_SECS + 1
+
 lib tooling/e2e/ci/resume-lane-lib.sh
 # The Android resume lane's device helpers (both jobs). The GPS feed runs
 # beside a leg's marker waits and is killed when they end.
@@ -231,12 +244,8 @@ install lib:install_fresh#1 charge @
 # scanner over files already on disk — no wait of its own, so its budget is the
 # wrapper's, which is nothing.
 logscan log_privacy_gate#1/lib:logscan_gate#1 charge @
-# The route wait runs first: Wi-Fi is disabled only once it finds a cellular route.
-route sleep:2#1 charge GUEST_NET_TIMEOUT_SECS
-# Then Wi-Fi and mobile data go down together, and data comes back as a network
-# that stays validated.
-wifi-off sleep:2#2 charge WIFI_OFF_TIMEOUT_SECS
-net-settle sleep:2#3 charge NET_SETTLE_SECS
+# The guest network settle (guest-net-lib.sh).
+net-settle lib:guest_net_settle#1 charge @
 # Only the last attempt can reach DRIVE_TIMEOUT: an attempt is retried after a
 # pre-connect stall the watchdog ended or a connect flake, never after a hang.
 drive drive_with_connect_watchdog#1/spawn_flutter_drive#1/timeout:DRIVE_TIMEOUT#1 charge DRIVE_TIMEOUT + DRIVE_KILL_AFTER_SECS once a retried attempt ends at the connect watchdog, charged below
@@ -341,7 +350,11 @@ unit tooling/e2e/ci/run-b6-location-provider-toggle.sh
 strfry bash:start-strfry.sh#1 charge @
 device wait-for-device#1 allowance
 install lib:install_fresh#1 charge @
+# The guest network settled before the location gate, and a connect from the
+# guest to the relay after it (guest-net-lib.sh).
+net-settle b6_settle_guest_net#1/lib:guest_net_settle#1 charge @
 location-ready lib:location_ready#1 charge @
+net-reach b6_await_relay#1/lib:guest_net_reach#1 charge @
 provider-on set_provider#1/sleep:1#1 charge PROVIDER_READBACK_SECS
 geo-drip sleep:GEO_REISSUE_SECS#1 concurrent
 drive timeout:DRIVE_TIMEOUT#1 charge DRIVE_TIMEOUT + DRIVE_KILL_AFTER_SECS

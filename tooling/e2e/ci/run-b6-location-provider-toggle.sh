@@ -142,6 +142,10 @@ source "${SCRIPT_DIR}/logscan-gate.sh"
 # The fresh AVD's location switch and providers, up before the drive.
 # shellcheck source=tooling/e2e/ci/location-ready-lib.sh
 source "${SCRIPT_DIR}/location-ready-lib.sh"
+# The guest network settled, and a connect from the guest to the relay, before
+# the drive.
+# shellcheck source=tooling/e2e/ci/guest-net-lib.sh
+source "${SCRIPT_DIR}/guest-net-lib.sh"
 
 # location_provider_names — the providers `dumpsys location` lists, with their
 # `[mock]` state, and nothing else. The dump's `last location=` line is the
@@ -455,6 +459,76 @@ onProviderEnabled is an empty method. Recorded, not asserted."
 }
 
 # ---------------------------------------------------------------------------
+# The guest network, before the drive.
+#
+# This lane drives behind the host egress guard, and its drive's first act is a
+# dial to the relay. In CI jobs 146337776487, 147936802155 and 150977714911
+# all three of the drive's dials failed inside the guest: the guard's report
+# shows ONE connection to the relay (its own health probe) where each of 13
+# green runs shows five, and the drive printed `the probe relay refused all 3
+# dials (last: SocketException)` 14, 16 and 20 s after it started (it started
+# 19-32 s after boot completed, as in green runs). That this was the guest
+# network still settling — the Wi-Fi default-route race and the unvalidated
+# network guest-net-lib.sh describes — is INFERRED: the logcat that would show
+# it was not readable. So this lane does what the core-flow runner does: it
+# settles the guest network (guest_net_settle) before it reads the location
+# stack, since cycling Wi-Fi and data can disturb the fused provider; and,
+# because a settled network is still only the guest's own account of itself,
+# it waits for a TCP connect from the guest to the relay (guest_net_reach)
+# before the drive. Either failing ends the lane as infrastructure, rc 75, with
+# no drive.
+# ---------------------------------------------------------------------------
+
+# b6_net_infra <what> — end the lane as infrastructure, before any drive.
+b6_net_infra() {
+  echo "B6-LANE-INFRA: $* An infrastructure fault, not a product defect: no" \
+       "drive ran." >&2
+  echo "---- guest networks (last read) ----" >&2
+  printf '%s\n' "${GN_STATE:-<not read>}" >&2
+  exit 75
+}
+
+# b6_relay_addr <url> — "<ipv4> <port>" of a ws(s)://<IPv4>:<port> URL, or rc 1.
+# Both reach the guest's shell in guest_net_reach, so nothing else passes.
+b6_relay_addr() {
+  [[ "$1" =~ ^wss?://([0-9.]+):([0-9]{1,5})/?$ ]] || return 1
+  local ip="${BASH_REMATCH[1]}" port=$(( 10#${BASH_REMATCH[2]} ))
+  _ipv4_to_u32 "${ip}" >/dev/null || return 1
+  (( port >= 1 && port <= 65535 )) || return 1
+  echo "${ip} ${port}"
+}
+
+# b6_settle_guest_net <device> <relay-ipv4> — guest_net_settle, or rc 75. A
+# guest whose cellular network never came up keeps Wi-Fi, as the core-flow
+# runner does: disabling it would leave none, and the connect below decides.
+b6_settle_guest_net() {
+  local rc=0
+  guest_net_settle "$1" "$2" || rc=$?
+  case "${rc}" in
+    0) ;;
+    2) echo "WARN: ${GN_MSG} — the emulator's cellular network never came up." \
+            "Keeping Wi-Fi as the guest's one network; the connect from the" \
+            "guest decides." >&2 ;;
+    *) b6_net_infra "the guest network did not settle: ${GN_MSG}" ;;
+  esac
+}
+
+# b6_await_relay <device> <relay-ipv4> <port> — guest_net_reach, or rc 75. A
+# guest with no probe this can trust gives no verdict, and the lane drives as
+# it did before the barrier existed, saying so.
+b6_await_relay() {
+  local rc=0
+  guest_net_reach "$1" "$2" "$3" || rc=$?
+  case "${rc}" in
+    0) echo "  ${GN_MSG}" ;;
+    3) echo "WARN: no reachability verdict from the guest (${GN_MSG});" \
+            "driving without the barrier." >&2 ;;
+    *) GN_STATE="$(guest_net_read "$1")"
+       b6_net_infra "${GN_MSG}." ;;
+  esac
+}
+
+# ---------------------------------------------------------------------------
 # Self-test — hermetic fixtures, no device, no relay.
 #
 # The fixtures are chosen so a predicate that has rotted into always-passing
@@ -467,7 +541,7 @@ onProviderEnabled is an empty method. Recorded, not asserted."
 run_self_test() {
   # Pinned by EQUALITY: the run used to end in a hard-coded "all 25 fixtures
   # passed" that no counter backed.
-  local -r SELF_TEST_FIXTURES=41
+  local -r SELF_TEST_FIXTURES=71
   local tmp fails=0 checked=0
   tmp="$(mktemp -d)"
   # shellcheck disable=SC2064
@@ -829,6 +903,11 @@ run_self_test() {
   [[ -n "${dump_at}" && -n "${scan_at}" && -n "${exit_at}" ]] \
     && (( dump_at < scan_at && scan_at < exit_at )) || rc=1
   _case "the EXIT trap gates the whole log directory after the relay dump" 0 "${rc}"
+  local restore_at
+  restore_at="$(grep -nxF '  guest_net_restore "${DEVICE}"' <<<"${trap_body}" | cut -d: -f1 | paste -sd ' ' || true)"
+  rc=1
+  [[ "${restore_at}" =~ ^[0-9]+$ && -n "${exit_at}" ]] && (( restore_at < exit_at )) && rc=0
+  _case "the EXIT trap restores the guest network, once, before it exits" 0 "${rc}"
   local floor='scan-logs-for-'
   floor+='secrets.sh'
   _eq_case "no soft scanner gate" "0" \
@@ -841,6 +920,207 @@ run_self_test() {
   _eq_case "dumpsys location reaches the log only as provider names" \
     "$(grep -c 'dumpsys location' <<<"${joined}" || true)" \
     "$(grep -c 'dumpsys location .*| location_provider_names' <<<"${joined}" || true)"
+
+  # --- the guest network before the drive ---------------------------------
+  # The lane's two network gates run in a child shell over a stub adb that
+  # plays one guest from files, with guest-net-lib.sh's bounds cut to seconds
+  # (they are readonly here, so through env). The child reaches its stand-in
+  # for the drive only past both gates, as the main path does (its order is
+  # pinned below).
+  local gn="${tmp}/gn"
+  mkdir -p "${gn}/bin"
+  cat > "${gn}/bin/adb" <<'STUB'
+#!/usr/bin/env bash
+# adb -s <device> shell <command...> — one guest, its state in files.
+d="${B6_STUB_DIR}"; shift 3; cmd="$*"
+printf '%s\n' "${cmd}" >> "${d}/calls"
+case "${cmd}" in
+  'cat /proc/net/route') cat "${d}/routes" ;;
+  'settings get global captive_portal_mode') cat "${d}/captive" 2>/dev/null || echo 1 ;;
+  'settings put global captive_portal_mode '*) echo "${cmd##* }" > "${d}/captive" ;;
+  'settings get global wifi_on') if [[ -e "${d}/wifi-off" ]]; then echo 0; else echo 1; fi ;;
+  'svc wifi disable') touch "${d}/wifi-off" ;;
+  'svc data disable') touch "${d}/data-off" ;;
+  'svc data enable') rm -f "${d}/data-off"; touch "${d}/data-on" ;;
+  'dumpsys connectivity')
+    if [[ -e "${d}/data-off" && -e "${d}/wifi-off" ]]; then cat "${d}/dump.down"
+    elif [[ -e "${d}/data-on" ]]; then cat "${d}/dump.after"
+    else cat "${d}/dump.boot"; fi ;;
+  *haven-reach-*) printf '%b' "$(cat "${d}/reach")" ;;
+  *) echo "stub adb: unexpected '${cmd}'" >&2; exit 1 ;;
+esac
+STUB
+  chmod +x "${gn}/bin/adb"
+  # A record and a dump in AOSP 14's ConnectivityService shape, as far as
+  # guest_net_summary reads it.
+  _gn_nai() { # <id> <state> <transport> <capabilities>
+    printf '  NetworkAgentInfo{network{%s}  handle{1}  ni{MOBILE[LTE] %s extra: }  nc{[ Transports: %s Capabilities: %s ]}  factorySerialNumber=1}' \
+      "$1" "$2" "$3" "$4"
+  }
+  _gn_dump() { # <default-id> <record>...
+    local def="$1"; shift
+    printf 'Active default network: %s\n\nCurrent Networks:\n' "${def}"
+    printf '%s\n' "$@"
+    printf '\nNetwork Offers:\n'
+  }
+  local rt_hdr rt_eth rt_wlan
+  rt_hdr="$(printf 'Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT')"
+  rt_eth="$(printf 'eth0\t0000000A\t00000000\t0001\t0\t0\t0\t000000FF\t0\t0\t0')"
+  rt_wlan="$(printf 'wlan0\t0002000A\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0')"
+  # _gn_guest <routes> <after-data-on: settled|unvalidated> <reach answer> —
+  # a fresh guest: Wi-Fi the default beside cellular, as the image boots.
+  _gn_guest() {
+    rm -f "${gn}"/routes "${gn}"/captive "${gn}"/wifi-off "${gn}"/data-off \
+      "${gn}"/data-on "${gn}"/calls
+    printf '%s\n' "${rt_hdr}" "$1" > "${gn}/routes"
+    _gn_dump 102 "$(_gn_nai 101 CONNECTED CELLULAR 'INTERNET&NOT_RESTRICTED')" \
+      "$(_gn_nai 102 CONNECTED WIFI 'INTERNET&NOT_RESTRICTED&VALIDATED')" > "${gn}/dump.boot"
+    _gn_dump none "$(_gn_nai 100 CONNECTED CELLULAR 'IMS&NOT_RESTRICTED')" > "${gn}/dump.down"
+    if [[ "$2" == settled ]]; then
+      _gn_dump 103 "$(_gn_nai 103 CONNECTED CELLULAR 'INTERNET&NOT_RESTRICTED&VALIDATED')" > "${gn}/dump.after"
+    else
+      _gn_dump 103 "$(_gn_nai 103 CONNECTED CELLULAR 'INTERNET&NOT_RESTRICTED')" > "${gn}/dump.after"
+    fi
+    printf '%s' "$3" > "${gn}/reach"
+  }
+  # _gn_run — "<rc>|<output>" of the two gates, then the drive's stand-in.
+  _gn_run() {
+    local out rc=0
+    # shellcheck disable=SC2016  # expanded by the child
+    out="$(env PATH="${gn}/bin:${PATH}" B6_STUB_DIR="${gn}" \
+      GUEST_NET_TIMEOUT_SECS=2 GUEST_NET_DOWN_SECS=2 NET_SETTLE_SECS=2 \
+      GUEST_REACH_SECS=2 GUEST_REACH_ADB_SECS=2 \
+      bash -c "$(declare -f b6_net_infra b6_settle_guest_net b6_await_relay)"'
+        set -Eeuo pipefail
+        source "$1"
+        b6_settle_guest_net emulator-5554 10.0.2.2
+        b6_await_relay emulator-5554 10.0.2.2 7777
+        echo B6-STUB-DRIVE' _ "${SCRIPT_DIR}/guest-net-lib.sh" 2>&1)" || rc=$?
+    printf '%s|%s' "${rc}" "${out}"
+  }
+  local got
+  # (N1) THE STATE TO DRIVE IN: the guest settles and a connect completes.
+  _gn_guest "${rt_eth}" settled 'haven-reach-open\n'
+  got="$(_gn_run)"
+  _eq_case "a settled guest that reaches the relay drives" "0 1" \
+    "${got%%|*} $(grep -c '^B6-STUB-DRIVE$' <<<"${got}" || true)"
+  _eq_case "…after disabling Wi-Fi once and cycling mobile data" \
+    "svc wifi disable|svc data disable|svc data enable" \
+    "$(grep -E '^svc ' "${gn}/calls" | paste -sd '|')"
+  # (N2) Mobile data comes back unvalidated, so telephony would replace it
+  # mid-drive: infrastructure, and no drive.
+  _gn_guest "${rt_eth}" unvalidated 'haven-reach-open\n'
+  got="$(_gn_run)"
+  _eq_case "a guest that never settles is rc 75, named, with no drive" "75 1 0" \
+    "${got%%|*} $(grep -c 'B6-LANE-INFRA: the guest network did not settle' <<<"${got}" || true) $(grep -c '^B6-STUB-DRIVE$' <<<"${got}" || true)"
+  # (N3) THE FAILURE THIS GATE EXISTS FOR: a settled guest whose connect to
+  # the relay fails on every pass (jobs 146337776487, 147936802155,
+  # 150977714911 lost all three of the drive's dials inside the guest).
+  _gn_guest "${rt_eth}" settled 'haven-reach-shut\n'
+  got="$(_gn_run)"
+  _eq_case "a guest that never connects is rc 75, named, with no drive" "75 1 0" \
+    "${got%%|*} $(grep -c 'B6-LANE-INFRA: no TCP connect from the guest to the relay completed' <<<"${got}" || true) $(grep -c '^B6-STUB-DRIVE$' <<<"${got}" || true)"
+  # (N4) adb's noise is no answer, even when it carries the token: only a
+  # whole line the guest's shell printed is one.
+  _gn_guest "${rt_eth}" settled 'error: device offline\nadb: haven-reach-open\n'
+  got="$(_gn_run)"
+  _eq_case "adb noise is never read as a connect" "75 0" \
+    "${got%%|*} $(grep -c '^B6-STUB-DRIVE$' <<<"${got}" || true)"
+  # (N5) A guest with no nc gives no verdict: the lane drives as before the
+  # barrier existed, and says so — never a gate that can only fail.
+  _gn_guest "${rt_eth}" settled 'haven-reach-none\n'
+  got="$(_gn_run)"
+  _eq_case "a guest with no probe drives, warned" "0 1 1" \
+    "${got%%|*} $(grep -c '^WARN: no reachability verdict from the guest' <<<"${got}" || true) $(grep -c '^B6-STUB-DRIVE$' <<<"${got}" || true)"
+  # (N6) Cellular never came up (CI run 41322563075): Wi-Fi is kept, never
+  # disabled, and the connect decides.
+  _gn_guest "${rt_wlan}" settled 'haven-reach-open\r\n'
+  got="$(_gn_run)"
+  _eq_case "a guest with no route outside Wi-Fi keeps it, and the connect decides" "0 0 1" \
+    "${got%%|*} $(grep -c '^svc ' "${gn}/calls" || true) $(grep -c '^B6-STUB-DRIVE$' <<<"${got}" || true)"
+  # (N7) The relay's address never reaches what the gates print (the settle's
+  # own progress lines are the core-flow runner's, and print it).
+  _gn_guest "${rt_eth}" settled 'haven-reach-shut\n'
+  got="$(_gn_run)"
+  _eq_case "…and the barrier's verdict names neither the relay's address nor its port" "0" \
+    "$(grep -E '^(B6-LANE-INFRA|WARN|  a TCP)' <<<"${got}" | grep -cE '10\.0\.2\.2|7777' || true)"
+  # (N8) An nc that failed without a connect error is no verdict, never a
+  # failure: the lane drives, warned.
+  _gn_guest "${rt_eth}" settled 'haven-reach-odd\n'
+  got="$(_gn_run)"
+  _eq_case "a probe that failed some other way drives, warned" "0 1 1" \
+    "${got%%|*} $(grep -c '^WARN: no reachability verdict from the guest' <<<"${got}" || true) $(grep -c '^B6-STUB-DRIVE$' <<<"${got}" || true)"
+
+  # THE PROBE ITSELF: the very shell a pass sends the guest, run under sh with
+  # a fake nc first on PATH (and alone on it: the host may have a real one).
+  local pb="${tmp}/probe" sh_bin probe
+  sh_bin="$(command -v sh)"
+  probe="$(guest_net_reach_pass 10.0.2.2 7777)"
+  mkdir -p "${pb}/with" "${pb}/without"
+  # _gn_probe <nc's stderr> <nc's rc> — the verdict of one pass with that nc.
+  _gn_probe() {
+    printf '#!%s\nprintf "%%s\\n" "$@" > "%s/args"\nprintf "%%b" "%s" >&2\nexit %s\n' \
+      "${sh_bin}" "${pb}" "$1" "$2" > "${pb}/with/nc"
+    chmod +x "${pb}/with/nc"
+    PATH="${pb}/with" "${sh_bin}" -c "${probe}" 2>/dev/null | guest_net_reach_verdict
+  }
+  _eq_case "probe: a connect that completed is open" "open" "$(_gn_probe '' 0)"
+  _eq_case "probe: the connect bounded by -w" "-w 3" \
+    "$(grep -A1 -xF -- '-w' "${pb}/args" | paste -sd ' ')"
+  _eq_case "probe: a refused connect is shut" "shut" \
+    "$(_gn_probe 'nc: connect: Connection refused\n' 1)"
+  _eq_case "probe: an unreachable network is shut" "shut" \
+    "$(_gn_probe 'nc: connect: Network is unreachable\n' 1)"
+  _eq_case "probe: an unknown option's usage text, which says connection, is odd" "odd" \
+    "$(_gn_probe "nc: Unknown option 'q'\nusage: nc [-46ELlntUu] [-w SECS] [-q SECS] [HOST] PORT\nForward stdin/stdout to a file or network connection.\n" 1)"
+  _eq_case "probe: a silent failure is odd" "odd" "$(_gn_probe '' 1)"
+  _eq_case "probe: a Timeout is odd, since a completed connect can print it" "odd" \
+    "$(_gn_probe 'nc: Timeout\n' 1)"
+  _eq_case "probe: a guest with no nc is none" "none" \
+    "$(PATH="${pb}/without" "${sh_bin}" -c "${probe}" 2>/dev/null | guest_net_reach_verdict)"
+
+  # THE RELAY'S ADDRESS reaches the guest's shell, so only a ws URL with a
+  # literal IPv4 and a port is taken, before anything reaches adb.
+  _eq_case "relay: the default URL is taken" "10.0.2.2 7777" \
+    "$(b6_relay_addr 'ws://10.0.2.2:7777' || echo refused)"
+  local bad
+  for bad in 'ws://relay.example:7777' 'ws://10.0.2.256:7777' 'ws://10.0.2.2:77a' \
+             'ws://10.0.2.2:7777;reboot' 'ws://$(reboot):7777' 'ws://10.0.2.2:0' \
+             'ws://10.0.2.2:7777+1'; do
+    _eq_case "relay: '${bad}' is refused" "refused" "$(b6_relay_addr "${bad}" || echo refused)"
+  done
+  # …and the main path takes it only from there, refusing rc 2 before its
+  # EXIT trap, the relay or any adb call.
+  local addr_at refuse_at trap_at
+  addr_at="$(grep -nxF 'if ! RELAY_ADDR="$(b6_relay_addr "${RELAY_URL}")"; then' <<<"${joined}" | cut -d: -f1 | paste -sd ' ' || true)"
+  trap_at="$(grep -nxF 'trap cleanup EXIT' <<<"${joined}" | cut -d: -f1 | paste -sd ' ' || true)"
+  rc=1
+  if [[ "${addr_at}" =~ ^[0-9]+$ && "${trap_at}" =~ ^[0-9]+$ ]]; then
+    refuse_at="$(sed -n "$(( addr_at + 1 )),\$p" <<<"${joined}" | grep -nE '^(  exit 2|fi)$' | head -n 1)"
+    [[ "${refuse_at}" =~ ^[0-9]+:\ \ exit\ 2$ ]] && (( addr_at < trap_at )) \
+      && ! sed -n "1,${addr_at}p" <<<"${joined}" | grep -qE '^(adb |bash |docker )' \
+      && grep -qxF 'readonly RELAY_IP="${RELAY_ADDR% *}" RELAY_PORT="${RELAY_ADDR#* }"' <<<"${joined}" \
+      && rc=0
+  fi
+  _case "relay: the lane refuses a bad URL rc 2, before its trap, relay or adb" 0 "${rc}"
+
+  # The order on the main path: settle -> location gate -> connect -> drive,
+  # each exactly once at column 0, where no branch can skip it.
+  local settle_at lr_at reach_at drive_at
+  settle_at="$(grep -nxF 'b6_settle_guest_net "${DEVICE}" "${RELAY_IP}"' <<<"${joined}" | cut -d: -f1 | paste -sd ' ' || true)"
+  lr_at="$(grep -nxF 'if ! location_ready "${DEVICE}"; then' <<<"${joined}" | cut -d: -f1 | paste -sd ' ' || true)"
+  reach_at="$(grep -nxF 'b6_await_relay "${DEVICE}" "${RELAY_IP}" "${RELAY_PORT}"' <<<"${joined}" | cut -d: -f1 | paste -sd ' ' || true)"
+  drive_at="$(grep -nxF 'DRIVE_PID=$!' <<<"${joined}" | cut -d: -f1 | paste -sd ' ' || true)"
+  rc=1
+  [[ "${settle_at}" =~ ^[0-9]+$ && "${lr_at}" =~ ^[0-9]+$ && "${reach_at}" =~ ^[0-9]+$ \
+     && "${drive_at}" =~ ^[0-9]+$ ]] \
+    && (( settle_at < lr_at && lr_at < reach_at && reach_at < drive_at )) && rc=0
+  _case "settle, then the location gate, then the connect, then the drive" 0 "${rc}"
+
+  _eq_case "the connect verdict reads a CRLF line" "open" \
+    "$(printf 'haven-reach-open\r\n' | guest_net_reach_verdict)"
+  _eq_case "…and an empty answer as unread" "unread" \
+    "$(printf '' | guest_net_reach_verdict)"
 
   if (( checked != SELF_TEST_FIXTURES )); then
     echo "SELF-TEST FAIL: ran ${checked} fixture(s), expected ${SELF_TEST_FIXTURES}" >&2
@@ -921,6 +1201,16 @@ readonly MARKER_POLL_SECS=2
 # set_provider's read-back: one read per second for this long. A term in this
 # lane's worst case, once before the drive and up to twice after it.
 readonly PROVIDER_READBACK_SECS=10
+
+# The relay as the guest dials it: the URL build-integration-apks.sh compiled
+# into the APK, from the same env. A literal IPv4 and a port, because both reach
+# the guest's shell in guest_net_reach.
+readonly RELAY_URL="${HAVEN_E2E_RELAY:-ws://10.0.2.2:7777}"
+if ! RELAY_ADDR="$(b6_relay_addr "${RELAY_URL}")"; then
+  echo "ERROR: HAVEN_E2E_RELAY must be ws://<IPv4>:<port>." >&2
+  exit 2
+fi
+readonly RELAY_IP="${RELAY_ADDR% *}" RELAY_PORT="${RELAY_ADDR#* }"
 
 readonly REPO_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
 readonly HAVEN_DIR="${REPO_ROOT}/haven"
@@ -1015,6 +1305,7 @@ cleanup() {
   # Restore BEFORE logcat is stopped so the restore itself is captured.
   adb -s "${DEVICE}" shell cmd location set-location-enabled true \
     >/dev/null 2>&1 || true
+  guest_net_restore "${DEVICE}"
   if [[ -n "${LOGCAT_PID}" ]] && kill -0 "${LOGCAT_PID}" 2>/dev/null; then
     kill "${LOGCAT_PID}" 2>/dev/null || true
   fi
@@ -1206,8 +1497,11 @@ do
 done
 
 # ---------------------------------------------------------------------------
-# Phase 3 — provider ON (verified) and a GPS fix, re-issued for the life of
-# the lane.
+# Phase 3 — the guest network settled, provider ON (verified), a TCP connect
+# from the guest to the relay, and a GPS fix, re-issued for the life of the
+# lane. The settle comes first and the location gate after it, because cycling
+# Wi-Fi and data can disturb the fused provider (see "The guest network, before
+# the drive" above).
 #
 # Unlike run-b3-real-gps.sh, `set-location-enabled true` is a GATE here, not
 # best-effort: the entire lane is a toggle, so a device whose provider cannot
@@ -1216,6 +1510,8 @@ done
 #
 # NOTE the argument order: `geo fix` takes LONGITUDE first, then LATITUDE.
 # ---------------------------------------------------------------------------
+echo "Phase 3/6 — settling the guest network..."
+b6_settle_guest_net "${DEVICE}" "${RELAY_IP}"
 echo "Phase 3/6 — enabling the location provider and seeding GPS..."
 : > "${TOGGLE_LOG}"
 set_provider true
@@ -1226,6 +1522,8 @@ if ! location_ready "${DEVICE}"; then
   exit 75
 fi
 echo "  location stack ${LR_MSG}"
+echo "Phase 3/6 — waiting for a TCP connect from the guest to the relay..."
+b6_await_relay "${DEVICE}" "${RELAY_IP}" "${RELAY_PORT}"
 
 echo "  geo fix injected (re-issued every ${GEO_REISSUE_SECS}s)"
 adb -s "${DEVICE}" emu geo fix "${GEO_LON}" "${GEO_LAT}" \
