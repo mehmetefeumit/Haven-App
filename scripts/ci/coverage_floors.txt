@@ -279,10 +279,10 @@ flutter|lib/src/services/|86                 # measured 88.09% (4518/5129); was 
 # mls_session_handover.dart and foreground_liveness_probe.dart are the Rule-14
 # single-session machinery: the latched pause-time handoff and the liveness
 # responder that decides whether the foreground service may reclaim a session.
-# Both are P0-1's fix surface, and 60.98% is how much of the probe runs today.
+# Both are P0-1's fix surface, and 65.85% is how much of the probe runs today.
 flutter|lib/src/services/fresh_secret.dart|100              # measured 100.00% (8/8)
 flutter|lib/src/services/mls_session_handover.dart|100      # measured 100.00% (26/26)
-flutter|lib/src/services/foreground_liveness_probe.dart|58  # measured 60.98% (25/41)
+flutter|lib/src/services/foreground_liveness_probe.dart|63  # measured 65.85% (27/41)
 
 # --- Location send/receive pipeline -----------------------------------------
 flutter|lib/src/services/location_sharing_service.dart|93   # measured 95.14% (450/473)
