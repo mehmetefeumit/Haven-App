@@ -2482,15 +2482,17 @@ again. The id it comes back under is sometimes new and sometimes the same,
 both seen on 2.11.2: new in the runs above, and the same in run 49546436401's
 K, where the forced catch-up's run ended (`Worker result SUCCESS`, `… executed
 on JobScheduler`) and was scheduled again as `Job ID 3`, its old id, while in
-the same pass the watchdog ran in the app's process and was scheduled under a
-new id, 4. No `WM-SystemJobScheduler: Cancelling work ID …, Job ID N` line
+the same pass the watchdog ran in the app's process and was scheduled as
+`Job ID 4`, an id no earlier line of the run shows. No
+`WM-SystemJobScheduler: Cancelling work ID …, Job ID N` line
 appears in either kind of log. Why the id differs is not established for
 2.11.2, whose own sources were not read. On `androidx-main`,
 `SystemJobScheduler.cancel` drops the work's `SystemIdInfo` only when it finds
 a pending JobScheduler job for the work, and prints that line when it does;
 `SystemJobInfoConverter` builds a periodic work's job as a one-shot
 (`setMinimumLatency`), and AOSP `android14-release`'s `onJobCompletedLocked`
-stops tracking a completed job that is not periodic. By that source the id
+stops tracking a completed job that is not periodic and asked for no
+reschedule (WorkManager's success: `reschedule = false`). By that source the id
 would be kept exactly when JobScheduler had already dropped the finished job,
 but the 2.11.2 logs with a new id lack the line that source's cancel prints
 when it finds the job. Either way the id tells nothing about whether a run has
@@ -2500,8 +2502,9 @@ state: AOSP `android14-release` `JobSchedulerService.dump` prints, on the job's
 (`!mConcurrencyManager.isJobRunningLocked(job)`, which is
 `mRunningJobs.contains(job)`). That the dispatch ends (`jobFinished`) before
 the reschedule is the order the lines show, not one the source read
-guarantees. A run that `GreedyScheduler` starts in the app's process ends with
-the same cancel and reschedule, with no `jobFinished` involved.
+guarantees. A run that `GreedyScheduler` starts in the app's process also ends
+with the work scheduled again (run 49546436401's watchdog, as `Job ID 4`),
+with no `jobFinished` involved.
 
 **From source.** Read from androidx `androidx-main` work-runtime; the app
 resolves 2.11.2 (`haven/android/app/build.gradle.kts`), whose own sources were

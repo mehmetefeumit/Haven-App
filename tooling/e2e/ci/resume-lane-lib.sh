@@ -1445,7 +1445,7 @@ the catch-up's job is not registered.|8:w:idle:none|
 more than one constrained WorkManager job (7 10); the catch-up's is not identifiable.|8:w:idle:+${held} 7:c:idle:none 10:c:idle:none|
 FIXTURES
   # Run 49546436401's K: the forced catch-up back under its own id 3, the
-  # watchdog under a new id 4, both idle and held (the job lines as that run
+  # watchdog as job 4, both idle and held (the job lines as that run
   # printed them at its deadline) — the first dump is the verdict.
   got="$(_rl_held "Registered 2 jobs:
   JOB ${JOB_NAMESPACE}:u0a192/3: 6412553 ${SYSTEMJOB_COMPONENT}
