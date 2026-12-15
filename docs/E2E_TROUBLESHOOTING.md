@@ -1513,6 +1513,81 @@ is the image or the runner, not Haven: re-run once. `scripts/ci/
 check_location_lanes_ready.sh` fails the repo-guards job if a lane that seeds
 `adb emu geo fix` stops sourcing the library or calling `location_ready`.
 
+## Failure mode 15d — provider toggle (B6): `the probe relay refused all 3 dials`, or `B6-LANE-INFRA` about the guest network (infrastructure; no app assertion ran)
+
+**Symptom.** Before this entry's change, the B6 drive died 14–20 s in with
+
+```
+Bad state: HARNESS, not product: the probe relay refused all 3 dials (last: SocketException). No app assertion ran.
+```
+
+(jobs 150977714911, 147936802155 and 146337776487). Now the lane ends rc 75
+before its drive with one of
+
+```
+B6-LANE-INFRA: the guest network did not settle: <which step did not take> ...
+B6-LANE-INFRA: no TCP connect from the guest to the relay completed within 30 s: <what the last pass read> ...
+```
+
+followed by the guest's networks as ids, transports and flags; or, if a drive
+still meets it, the harness error now ends `(last: SocketException,
+errno=<n>)`.
+
+**What is proven.** In each of those three jobs the egress guard's report
+(`Report egress observations`) counts exactly 1 connection to the relay
+container — the host's own `nc -z` health probe — where every one of 13
+passing runs of the lane counts 5. None of the drive's three dials reached
+the host: they failed inside the emulator. In every run, failing or passing,
+the drive started 19–32 s after boot completed; in the failing ones it died
+14, 16 and 20 s after it started. Those counts predate the barrier below: its
+connect from the guest adds one connection for every pass that leaves the
+guest, so from this change on a passing run counts at least 6 (exactly 6 when
+the first pass connects).
+
+**What is inferred, not proven.** That the dials failed with ENETUNREACH on a
+guest network that had not settled: the races `run-single-avd-scenario.sh`'s
+guest-network note documents (Wi-Fi's default route lost, CI run 31667128290)
+and the network the egress guard leaves unvalidated (`guest-net-lib.sh`, "THE
+SETTLED GUEST NETWORK"). B6 was the one Android lane that installed the guard
+and dialled the relay without the settle the core-flow runner does (the
+Android launch gate installs it too, and dials no relay). The harness printed
+only the exception type, and the failing runs' logcat was not read.
+
+**What the lane does now** (`run-b6-location-provider-toggle.sh`, Phase 3).
+It runs `guest_net_settle` — the core-flow runner's settle, now one definition
+in `guest-net-lib.sh` — then the location-stack gate (after the settle, since
+cycling Wi-Fi and data can disturb the fused provider), then `guest_net_reach`:
+a TCP connect from the guest to the relay with toybox `nc`, one bounded pass a
+second for up to 30 s. A settle that does not take, or a connect that never
+completes, is rc 75 with no drive. A guest whose cellular network never came up
+keeps Wi-Fi (a WARN), as in the core-flow runner, and the connect decides.
+`connectProbeRelay` now names the OS error number: 101 is ENETUNREACH (no
+route in the guest), 111 ECONNREFUSED (nothing listening), 110 ETIMEDOUT.
+
+**What stays unproven.** That the settle removes the cause: a run of greens,
+or a failing run whose errno or logcat says otherwise, decides it. And that
+toybox `nc` exists on the api-34 google_apis image and behaves as modelled
+(`-w 3 -q 1`, exit 0 on a completed connect, `connect: …` on a failed one):
+nothing in this repository had run it in a guest before, and the toybox
+behaviour is unverified. So the barrier fails the lane only on that positive
+answer, `connect:`. A `Timeout` is deliberately not one: on a toybox build
+where `-q` ends the session through the same alarm as `-w`, a connect that
+completed prints it, and the failure the barrier is for is an immediate
+connect error (all three dials failed within about 3 s in each failing job).
+A guest with no `nc`, or an `nc` that fails any other way (a `Timeout`
+included), gives no verdict: the lane prints `WARN: no reachability verdict
+from the guest (…); driving without the barrier.` and drives as it did
+before. On a green run the step prints `a TCP connect from the
+guest to the relay completed after N s`, which is the evidence that the probe
+works on the image; the first runs after this change should be read for which
+of the two lines they print.
+
+**If it recurs.** An rc 75 here is the emulator's network, not Haven:
+re-run once. Read the guest networks block: a default network that is not
+cellular, or `validated=0`, is the settle's subject. A drive that still fails
+its first dial with `errno=101` behind a settle and a completed connect would
+mean the network changed between the barrier and the drive.
+
 ## Failure mode 16 — `Bad state: no wire-journal sentinel ack within 15s` on a run with no recorder
 
 The `E2E Flakiness Stress` lane this entry first described has been removed;
@@ -2368,7 +2443,51 @@ docs/LAUNCH_GATE.md, "When the runner loses the job inside the egress block".
 * Never widen `HOST_BLOCKED_STEPS` to a step that installs no host-wide block.
   Its fixture fails if you do.
 
-## Failure mode 32 — resume lane W and K: `the … job is not registered.`
+## Failure mode 32 — B1 step 2b: the first background cycle was left to the watchdog
+
+**Symptom.** Lane `E2E FGS Publish (Android)`, oracle step (2b), one of:
+
+```
+FAIL: the cycle the pause prompted declined to open the released session
+(reclaim declined: main isolate alive), and the session was acquired only by a
+later cycle N s after the pause: the prompt met the session still held. A product
+defect, never infrastructure.
+```
+
+```
+FAIL: no cycle was prompted: MapShell never reported the released session free
+('[MapShell] handoff: session free=true' absent), so the session was acquired only by
+a later cycle N s after the pause. A product defect, never infrastructure.
+```
+
+**What it means.** A pause releases the UI isolate's MLS handle, but a call already
+sent on that handle keeps the Rule-14 guard until it returns. MapShell therefore asks
+the registry to report the session free (`NostrCircleService.untilSessionReleased`,
+waiting at most `kHandoffReleaseWait`, one `kBackgroundRepeatInterval`), logs
+`[MapShell] handoff: session free=<bool>`, and only on `true` sends the paused signal
+that starts the service's first cycle (`trigger=paused-signal`). Either verdict means
+the first background publish waited for the 72 s watchdog instead.
+
+* **DECLINED**: the signal was sent and its cycle still found the guard held. The
+  wait answered free while something held the session, or something opened it again
+  between the answer and the cycle. Start at `_promptWhenSessionFree` in
+  `map_shell.dart` and at what ran in the UI isolate between the release and the
+  `cycle trigger=paused-signal` line.
+* **UNPROMPTED**: MapShell logged `free=false` or nothing. `free=false` means the wait
+  ran out or failed: look for a call that outlived the bound. No line at all means
+  the pause was superseded during the wait (look for a resume in the capture), the
+  process ended during it (a detach), or the hand-off was declined
+  (`announce:false`), which steps (1) and (2) report on their own.
+
+Never re-run either to green. Neither is reported when the service took the session at
+`onStart` (nothing to acquire after the pause), or when the prompted cycle was dropped
+because a cycle was already running and that cycle took the session; the verdicts are
+pinned by `--self-test` fixture `(98)`. Step (7)'s cadence failure on a window with one
+publish adds a note when the hold ran less than one `kLocationPublishMaxInterval` past
+that publish; the drive anchors the hold on `[b1] FIRST_BACKGROUND_CYCLE t+Ns`, so read
+that line first.
+
+## Failure mode 33 — resume lane W and K: `the … job is not registered.`
 
 ### Leg W
 
