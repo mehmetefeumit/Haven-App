@@ -2154,7 +2154,7 @@ its picker's 60 s to such a dialog).
 | 1 | `the drive failed (rc 1), with the sidecar's <n> round(s) all played` | the Dart side failed after the sidecar did its part: read the drive log — `the photo save was refused after the crop` is root cause A, a lifecycle timeout names the sequence it saw | product |
 | 1 | `the drive hung past HAVEN_DRIVE_TIMEOUT and was killed (rc 124\|137)` | the drive did not finish inside its bound | product unless the drive log shows the runner or the device stalled; then infrastructure |
 | 2 | `harness: the system picker ignored the BACK sent while its window held input focus …` / `harness: the system picker was resumed but its window never took input focus …` | the system picker (MediaProvider's, not Haven's) never became ready for input, or ignored a BACK it was given while focused — AOSP's PhotoPickerActivity finishes on one BACK at its root, so this is a picker build behaving otherwise | fix the harness for that system image; never re-run to green |
-| 2 | `MapShell never took its Android pause branch …` | background sharing was not on at the pause (or the C6 marker moved): root cause A's precondition was not exercised. The marker is read only after the round's grace marker was waited for, so `pause=no` beside a grace cause other than `none` means the capture held the grace marker and not the pause marker, which MapShell prints before it opens the grace: the marker's text or its place in `_onPaused` changed | fix the scenario or the marker; never re-run to green |
+| 2 | `MapShell never took its Android pause branch …` | background sharing was not on at the pause (or the C6 marker moved): root cause A's precondition was not exercised. The marker is read only after the round's grace marker was waited for, so `pause=no` beside a grace cause other than `none` means the capture held the grace marker and not the pause marker, which MapShell prints before it opens the grace: the marker's text or its place in `_onPaused` changed. `pause=no grace=none` is also what a capture more than the 10 s wait behind the app reads; the drive log holds the markers then | fix the scenario or the marker; never re-run to green |
 | 2 | `harness: no thumbnail selector matched …(rids: …)` / `harness: an activity the picker rules do not know took the front … (<component>)` / `the marker sequence broke …` / `round <n>: run-as could not record the round on the device …` / `the drive passed but reported … round count` / `run-single-avd-scenario.sh refused its configuration (rc 2)` | the selectors or picker rules (a newer Photopicker module, say), the Dart↔sidecar protocol (the drive arms nothing, and prints no END, before the sidecar's `files/pp_recorded_<n>` exists, so a refused `run-as` holds it until its own bound), or the lane's configuration | fix the harness; never re-run to green |
 | 2 | `gallery (API …): the device refused a gallery fixture's push …` / `… the media store refused the gallery query …` / `… the media store answered but never listed both gallery fixtures …` | the device answered, but the seeding method did not work on that system image | fix `pp_seed_gallery`; never re-run to green |
 | 3 | `gallery (API …): adb gave no answer …` / `… the media store had no shared storage attached …` / `emulator-5554 did not come online …` / `hide_error_dialogs did not read back 1` / `no read of the activity manager's processes within 30 s showed none in an error state (last read: <whose> process held as …)` / `emulator-5554 was gone when the drive ended …` | infrastructure | re-run |
@@ -2176,9 +2176,12 @@ frames of 1–4.6 s and `Background idle wait timed out`); its logcat artifact
 was not read. The drive then armed round 3, which the stopped sidecar never
 played, so it timed out after 465 s having seen only `inactive`: a consequence,
 not a second failure. The sidecar now reads the pause marker after the grace
-wait, so a late capture costs nothing and a round without the marker is still
-rc 2 (self-test: `markers that reach the capture after Haven is seen back still
-prove the pause`, and the same late delivery with no pause marker).
+wait, so a capture up to that wait (10 s) late costs nothing and a round
+without the marker is still rc 2 (self-test: `markers that reach the capture
+after Haven is seen back still prove the pause`, and the same late delivery
+with no pause marker). Residual: a capture more than 10 s late holds neither
+marker when the wait ends and reads `pause=no grace=none`, as a round that
+never paused does; the drive log tells the two apart.
 
 A sidecar failure reds the job even when the drive passed. When the sidecar's
 verdict is harness and the drive failed too, the line ends `; the drive also
