@@ -6541,7 +6541,16 @@ the FFI, and `Image.network` stays banned.
   only run when a profile was actually published. A blank some pool relay
   did not acknowledge is left owed and re-sent, byte-identical, by the
   profile sync to the relays that do not yet serve it; the kind-5 is sent
-  once. **No Blossom DELETE is
+  once. The kind-5 names the account's kind-0 coordinate: a relay that
+  applies it deletes every kind-0 of the account dated up to and including
+  the kind-5, and then refuses those deleted events if offered again (some
+  relay software also refuses any version not newer than the deletion). The
+  blank is dated as any edit is, and the kind-5 a second before it, never
+  after the device clock (`build_profile_retraction`), so such a relay keeps
+  the blank and the profile saved next. Accepted residual, unchanged by that
+  dating: a profile dated ahead of the device clock is not covered by the
+  kind-5; the blank, dated after it, replaces it on every relay that takes
+  the blank. **No Blossom DELETE is
   issued.** This bullet claimed one until 2026-08-13; there is no `.delete(`,
   `Method::DELETE` or `"DELETE"` anywhere under `src/profile/` or `src/avatar/`,
   and the FFI's own doc comment on `delete_my_public_profile` records the blob
