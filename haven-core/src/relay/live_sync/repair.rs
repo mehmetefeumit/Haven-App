@@ -432,19 +432,20 @@ impl RedialSchedule {
     /// Records that `key`'s relay object reads ended, `connected` being whether
     /// that object ever connected, and schedules its next dial. One already
     /// scheduled stands: the same ended object read twice is one failure.
+    /// Whether this read scheduled one.
     fn note_ended(
         &mut self,
         key: RedialKey,
         connected: bool,
         now: tokio::time::Instant,
         jitter_secs: i64,
-    ) {
+    ) -> bool {
         let entry = self.entries.entry(key).or_insert(Redial {
             failures: 0,
             due_at: None,
         });
         if entry.due_at.is_some() {
-            return;
+            return false;
         }
         entry.failures = if connected {
             0
@@ -452,6 +453,7 @@ impl RedialSchedule {
             entry.failures.saturating_add(1)
         };
         entry.due_at = Some(now + redial_delay(entry.failures, jitter_secs));
+        true
     }
 
     /// Records that `key`'s relay reads connected; whether it was being
@@ -701,6 +703,15 @@ impl RepairQueue {
         self.wake.notify_one();
     }
 
+    /// Whether the pools changed since [`Self::take_pools_changed`] last
+    /// took it.
+    pub(crate) fn pools_changed(&self) -> bool {
+        self.pools_changed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
+    }
+
     /// The first instant the pools changed since the last call, if they did.
     pub(crate) fn take_pools_changed(&self) -> Option<tokio::time::Instant> {
         self.pools_changed
@@ -716,11 +727,11 @@ impl RepairQueue {
         key: RedialKey,
         connected: bool,
         at: tokio::time::Instant,
-    ) {
+    ) -> bool {
         self.redials
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .note_ended(key, connected, at, redial_jitter());
+            .note_ended(key, connected, at, redial_jitter())
     }
 
     /// [`RedialSchedule::note_connected`].
@@ -1354,12 +1365,24 @@ mod tests {
     }
 
     #[test]
+    fn an_unpinned_redial_jitter_stays_within_three_seconds_either_way() {
+        pin_redial_jitter(None);
+        for _ in 0..10_000 {
+            let jitter = redial_jitter();
+            assert!((-3..=3).contains(&jitter), "a jitter of {jitter} s");
+        }
+    }
+
+    #[test]
     fn a_relay_read_ended_again_before_its_dial_keeps_its_instant() {
         let mut schedule = RedialSchedule::default();
         let key = redial_key(PlaneKind::Inbox, "wss://a.example");
         let now = tokio::time::Instant::now();
-        schedule.note_ended(key.clone(), false, now, 0);
-        schedule.note_ended(key.clone(), false, now + Duration::from_secs(5), 3);
+        assert!(schedule.note_ended(key.clone(), false, now, 0));
+        assert!(
+            !schedule.note_ended(key.clone(), false, now + Duration::from_secs(5), 3),
+            "a second read of the same end scheduled again"
+        );
         assert_eq!(schedule.next_due(), Some(now + Duration::from_secs(10)));
         assert!(schedule.note_connected(&key), "it was being re-dialled");
         assert!(!schedule.note_connected(&key));
