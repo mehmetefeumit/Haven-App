@@ -5617,6 +5617,46 @@
           "name": "a detach does not overtake it: the session is still handed over"
         },
         {
+          "file": "haven/test/pages/map_shell_pause_start_test.dart",
+          "name": "nothing while the session is held; one prompt the moment it is free"
+        },
+        {
+          "file": "haven/test/pages/map_shell_pause_start_test.dart",
+          "name": "a bound that passed sends none, and the notification still says sharing"
+        },
+        {
+          "file": "haven/test/pages/map_shell_pause_start_test.dart",
+          "name": "a pause superseded while it waits sends none, and logs nothing"
+        },
+        {
+          "file": "haven/test/pages/map_shell_pause_start_test.dart",
+          "name": "pause, resume, pause, one release: one prompt"
+        },
+        {
+          "file": "haven/test/pages/map_shell_pause_start_test.dart",
+          "name": "an open in flight at the release is waited out before the registry is asked: no prompt until it settles, then one"
+        },
+        {
+          "file": "haven/test/pages/map_shell_pause_start_test.dart",
+          "name": "its lines name nothing"
+        },
+        {
+          "file": "haven/test/services/background_session_hand_back_test.dart",
+          "name": "a read in flight holds the prompt back; its end prompts a cycle that opens and publishes, with no reclaim"
+        },
+        {
+          "file": "haven/test/services/nostr_circle_service_test.dart",
+          "name": "an open in flight at the release is waited out before the registry is asked"
+        },
+        {
+          "file": "haven/test/pages/map_shell_location_access_lifecycle_test.dart",
+          "name": "the paused signal is the hand-off's prompt, and nothing else sends it"
+        },
+        {
+          "file": "haven/test/lints/lifecycle_handler_reread_test.dart",
+          "name": "the prompt the hand-off waits to send stops after its wait"
+        },
+        {
           "file": "haven/test/pages/map_shell_receive_recovery_test.dart",
           "name": "a heal that completes after a stop does not re-arm"
         },

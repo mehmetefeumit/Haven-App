@@ -92,7 +92,9 @@ external crates are the pinned versions in `haven-core/Cargo.toml` / `haven/pubs
   (`background_location_task.dart`): `onRepeatEvent` every 72 s → `_publishCycle` (foreground-
   active gate → Rule-14 session open/reclaim → encrypt+publish per due circle → poll-receive
   every ~120 s). MapShell hands the MLS session to the FGS on pause
-  (`_handOffMlsSession` → `NostrCircleService.releaseForHandoff`) — after up to 20 s when the
+  (`_handOffMlsSession` → `NostrCircleService.releaseForHandoff`), and prompts the FGS's first
+  cycle once the registry reports the session free (`untilSessionReleased`, waiting at most
+  `kHandoffReleaseWait`, one watchdog period) — after up to 20 s when the
   pause came from Haven's own photo picker or crop editor (`kSystemActivityHandoffGrace`, from
   the trip's first pause; a resume inside it hands nothing over) — and takes it back on resume:
   the resumed signal, sent behind the awaited ownership stamp, asks the FGS to give the session
@@ -148,6 +150,11 @@ external crates are the pinned versions in `haven-core/Cargo.toml` / `haven/pubs
 - `NostrSubscriptionService.stop()` swallows that error (`debugPrint`), nulls `_engine`, and
   disposes only the FRB handle. `releaseForHandoff` then disposes the foreground's own manager.
   The guard is now held by a Rust static that no Dart handle in any isolate references.
+  (A transient relative, fixed 2026-12-14: a call already sent on the disposed handle keeps the
+  guard until it returns, so the paused signal sent at the release met it held, declined once and
+  left the first background cycle to the watchdog. The pause now sends the signal only once the
+  session is free — `MapShell.handOffMlsSession`'s `prompt:` — and B1 step 2b fails a run whose
+  first cycle was left to the watchdog.)
 - FGS side: `_ensureSession` → guard held → `_attemptSessionReclaim` → liveness probe → main
   isolate answers → **declined**, every 15 min forever. Foreground side on resume: `initialize()`
   open fails → `requestSessionHandover` stops an FGS that is not the holder → `timedOut` →
@@ -2237,8 +2244,12 @@ row here for battery is not a power change, it is this document's incident with 
   `map_shell_detached_release_test`, and B1's `HANDOFF_CONFIRMED` marker. *P2a*: the rewritten FGS
   cycle preserves the reclaim ordering — `session_reclaim_gate_test.dart`,
   `background_location_task_reclaim_orchestration_test`, `session_guard_contention_test`
-  (`e2e-integration`) — and the paused signal is sent only on a completed handoff
-  (`map_shell_location_access_lifecycle_test.dart::a declined handoff sends no paused signal`).
+  (`e2e-integration`) — and the paused signal is sent only on a completed handoff, once the session
+  it released is free (`map_shell_location_access_lifecycle_test.dart::the paused signal is the
+  hand-off's prompt, and nothing else sends it`, `map_shell_pause_start_test.dart`'s `the prompt
+  waits for the session it released`, `background_session_hand_back_test.dart::a read in flight
+  holds the prompt back; its end prompts a cycle that opens and publishes, with no reclaim`; was
+  `a declined handoff sends no paused signal` until 2026-12-14).
   *P3*: none — iOS has no handoff. *P4*: the burst opens and closes the session only in the
   session-holding isolate — `security_rule_gates.rs::rule14_pause_and_burst_open_no_second_session`
   plus `check_mls_session_single_owner.sh`. *P5(a)*: none — one scheduler in the isolate that
