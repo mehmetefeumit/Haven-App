@@ -18,8 +18,8 @@
 #          sharing runs (made due and forced, unless one already has) reaches
 #          its Dart through the CI dispatcher (`[M7CI] ws:// loopback opt-in
 #          armed`, then `[CatchupWorker] wake: FGS alive — skip`), and its work
-#          stays enqueued: a dump shows both jobs held to run later, the
-#          forced one back under a new id.
+#          stays enqueued: a dump shows both jobs neither queued nor running
+#          and held to run later, under whatever ids.
 #   S      Task Manager's Stop, then at once a normal restart, with no Haven
 #          run in between: the boot latches a stop verdict (user_stopped from
 #          Android's exit record, or stop_unproven when the record did not
@@ -270,10 +270,11 @@ run_self_test() {
     'expect_no_catchup_wake C ' '[[ "${syn_after}" == "${syn_before}" ]]' || fail=1
   # K's verdict on the jobs is its one polled wait, and nothing reads them
   # after it (run 49509346722: a separate read found the watchdog's job
-  # missing). Run against a guest whose dumps show the forced job still
-  # registered, then the watchdog's missing, then both held, then the
-  # watchdog's missing again, K's steps from its control on pass on the third
-  # dump, run no job and read no fourth.
+  # missing). Run against a guest whose dumps show the forced catch-up still
+  # running, then the watchdog's job missing, then both idle and held, the
+  # catch-up under its own id as in run 49546436401, then the watchdog's
+  # missing again, K's steps from its control on pass on the third dump, run
+  # no job and read no fourth.
   local k_body k_tail k_tmp k_got k_rc=0
   k_body="$(sed -n '/=== K:/,/=== S:/p' <<<"${body}")"
   if (( $(grep -cE 'expect_jobs|job_ids|job_id |job_dump|dumpsys jobscheduler|wait_for_[a-z_]*(jobs|runs|rearmed)' <<<"${k_body}") != 1 )); then
@@ -283,24 +284,24 @@ run_self_test() {
   k_tail="$(sed -n '/service_foreground || fail "K:/,/restore_clock || fail "K:/p' <<<"${body}" | sed '1d;$d')"
   k_tmp="$(mktemp -d)"
   _rl_stub_adb "${k_tmp}"
-  _k_dump() { # <id:kind>... — a job list holding those jobs of Haven's, each held to run later
+  _k_dump() { # <id:kind:!active>... — a job list holding those jobs of Haven's, each held to run later and not queued
     local j
     echo "Registered $# jobs:"
     for j in "$@"; do
-      printf '  JOB #u0a190/%s: 1 %s\n    Required constraints: %s [0x9]\n    Run time: earliest=+14m0s0ms, latest=none\n' \
-        "${j%:*}" "${SYSTEMJOB_COMPONENT}" "$( [[ "${j#*:}" == c ]] && echo 'TIMING_DELAY CONNECTIVITY' || echo 'TIMING_DELAY' )"
+      printf '  JOB #u0a190/%s: 1 %s\n    Required constraints: %s [0x9]\n    Run time: earliest=+14m0s0ms, latest=none\n    Ready: false (job=false user=true !restricted=true !pending=true !active=%s !backingup=true comp=true)\n' \
+        "${j%%:*}" "${SYSTEMJOB_COMPONENT}" "$( [[ "$(cut -d: -f2 <<<"${j}")" == c ]] && echo 'TIMING_DELAY CONNECTIVITY' || echo 'TIMING_DELAY' )" "${j##*:}"
     done
   }
-  _k_dump 8:w 7:c > "${k_tmp}/jobs.1"
-  _k_dump 9:c > "${k_tmp}/jobs.2"
-  _k_dump 10:w 9:c > "${k_tmp}/jobs.3"
-  _k_dump 9:c > "${k_tmp}/jobs.4"
+  _k_dump 8:w:true 7:c:false > "${k_tmp}/jobs.1"
+  _k_dump 7:c:true > "${k_tmp}/jobs.2"
+  _k_dump 10:w:true 7:c:true > "${k_tmp}/jobs.3"
+  _k_dump 7:c:true > "${k_tmp}/jobs.4"
   printf '%s\n' "${k_tail}" > "${k_tmp}/k_tail.sh"
-  RESUME_NOTICE_TIMEOUT=30 PATH="${k_tmp}:${PATH}" bash -c 'set -euo pipefail; source "$1"; K_LOG="$2"; RL_FORCED=1:7; source "$3"' \
+  RESUME_NOTICE_TIMEOUT=30 PATH="${k_tmp}:${PATH}" bash -c 'set -euo pipefail; source "$1"; K_LOG="$2"; source "$3"' \
     _ "${SCRIPT_DIR}/resume-lane-lib.sh" "${k_tmp}/k.log" "${k_tmp}/k_tail.sh" >"${k_tmp}/out" 2>&1 || k_rc=$?
   k_got="$(grep -c 'shell dumpsys jobscheduler' "${k_tmp}/calls" || true)"
   if [[ -z "${k_tail}" ]] || (( k_rc != 0 || k_got != 3 )) || grep -q 'cmd jobscheduler run' "${k_tmp}/calls"; then
-    echo "SELF-TEST FAIL (K jobs): K's steps after its control must pass on the first dump that shows both jobs held, the forced one under a new id, run no job and read none after it (rc ${k_rc}, ${k_got} reads): $(tail -n 1 "${k_tmp}/out")" >&2
+    echo "SELF-TEST FAIL (K jobs): K's steps after its control must pass on the first dump that shows both jobs idle and held, whatever their ids, run no job and read none after it (rc ${k_rc}, ${k_got} reads): $(tail -n 1 "${k_tmp}/out")" >&2
     fail=1
   fi
   rm -rf "${k_tmp}"
@@ -332,7 +333,7 @@ run_self_test() {
     echo "run-android-resume-stop.sh: self-test FAILED" >&2
     return 1
   fi
-  echo "run-android-resume-stop.sh: self-test passed (echo_log_tail withholds a tail the gate refuses and prints the service's lines before it; the location state keeps no line that carries a position and is echoed only as diag; resume-lane-lib.sh's parsers, network toggle and prefs readers hold against fixtures and a stubbed guest; the gate and the library are sourced, the EXIT trap gates LOG_DIR, turns the network back on, removes the relay counter, puts the clock back and shows a failing leg's log only through the gate, every echo of a captured log is gated first, the manifest is sealed before the trap, and job B's legs run in order: setup K S reopen N reopen W W2 reopen C, S and W2 restarting normally and N suddenly, S's restart right after its Stop, K's verdict on both jobs the first dump that shows each held to run later and the forced one under a new id, with no read after it, W stopping only once both jobs' first runs have ended and C once the watchdog's has, each reading both jobs once after the Stop with its capture shown on a failure, and judging what follows from a capture started after the Stop, W's watchdog run with the network off, C's network off from before its start until after its Stop and its clock left alone)."
+  echo "run-android-resume-stop.sh: self-test passed (echo_log_tail withholds a tail the gate refuses and prints the service's lines before it; the location state keeps no line that carries a position and is echoed only as diag; resume-lane-lib.sh's parsers, network toggle and prefs readers hold against fixtures and a stubbed guest; the gate and the library are sourced, the EXIT trap gates LOG_DIR, turns the network back on, removes the relay counter, puts the clock back and shows a failing leg's log only through the gate, every echo of a captured log is gated first, the manifest is sealed before the trap, and job B's legs run in order: setup K S reopen N reopen W W2 reopen C, S and W2 restarting normally and N suddenly, S's restart right after its Stop, K's verdict on both jobs the first dump that shows each neither queued nor running and held to run later, whatever its id, with no read after it, W stopping only once both jobs' first runs have ended and C once the watchdog's has, each reading both jobs once after the Stop with its capture shown on a failure, and judging what follows from a capture started after the Stop, W's watchdog run with the network off, C's network off from before its start until after its Stop and its clock left alone)."
 }
 
 if [[ "${1:-}" == "--self-test" ]]; then

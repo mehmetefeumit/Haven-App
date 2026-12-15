@@ -2477,15 +2477,31 @@ after K began, and the run it forced printed the control's markers within
 4.6 s, so no catch-up run had reached its Dart since K's capture began.
 
 **S1, a run's end leaves a gap, from the job logs.** In the lines above, a
-run's end cancels the work's job and schedules the work again under a new id;
-between the two the job is not in the list. That the dispatch ends
-(`jobFinished`) before the reschedule is the order the lines show, not one the
-source read guarantees, and the new id is the logs' evidence too: on
-`androidx-main`, `SystemJobScheduler.cancel` removes the work's `SystemIdInfo`
-only while it still finds pending jobs for it, so by that source a job its
-dispatch already removed could come back under its old id. A run that
-`GreedyScheduler` starts in the app's process ends with the same cancel and
-reschedule, with no `jobFinished` involved.
+run's end takes the work's job out of the list until the work is scheduled
+again. The id it comes back under is sometimes new and sometimes the same,
+both seen on 2.11.2: new in the runs above, and the same in run 49546436401's
+K, where the forced catch-up's run ended (`Worker result SUCCESS`, `… executed
+on JobScheduler`) and was scheduled again as `Job ID 3`, its old id, while in
+the same pass the watchdog ran in the app's process and was scheduled under a
+new id, 4. No `WM-SystemJobScheduler: Cancelling work ID …, Job ID N` line
+appears in either kind of log. Why the id differs is not established for
+2.11.2, whose own sources were not read. On `androidx-main`,
+`SystemJobScheduler.cancel` drops the work's `SystemIdInfo` only when it finds
+a pending JobScheduler job for the work, and prints that line when it does;
+`SystemJobInfoConverter` builds a periodic work's job as a one-shot
+(`setMinimumLatency`), and AOSP `android14-release`'s `onJobCompletedLocked`
+stops tracking a completed job that is not periodic. By that source the id
+would be kept exactly when JobScheduler had already dropped the finished job,
+but the 2.11.2 logs with a new id lack the line that source's cancel prints
+when it finds the job. Either way the id tells nothing about whether a run has
+ended. What the dump does say is each registered job's own queued and running
+state: AOSP `android14-release` `JobSchedulerService.dump` prints, on the job's
+`Ready:` line, `!pending=` (`!mPendingJobQueue.contains(job)`) and `!active=`
+(`!mConcurrencyManager.isJobRunningLocked(job)`, which is
+`mRunningJobs.contains(job)`). That the dispatch ends (`jobFinished`) before
+the reschedule is the order the lines show, not one the source read
+guarantees. A run that `GreedyScheduler` starts in the app's process ends with
+the same cancel and reschedule, with no `jobFinished` involved.
 
 **From source.** Read from androidx `androidx-main` work-runtime; the app
 resolves 2.11.2 (`haven/android/app/build.gradle.kts`), whose own sources were
@@ -2532,33 +2548,54 @@ the job run 49440033904 found still job 1 was a run S2 left owed, due now. A
 missing job is the safe direction for the user's Stop; no product defect is
 indicated.
 
+**A second symptom, from the id.** The first version of the wait below also
+refused the job a round had forced until it was back under another id. Run
+49546436401 failed K on that criterion alone:
+
+```
+[K] force-run round 1: job 3
+RESUME-LANE-FAIL: K: after 90s, the catch-up's job (job 3) is the one forced, not yet registered again under a new id.
+```
+
+Its job lines at the deadline show both jobs registered, each with
+`earliest=+13m27s…` and `Ready: false (… !pending=true !active=true …)`, and
+its capture shows the forced run ended and the catch-up scheduled again as
+`Job ID 3` (S1). The product state was what K requires; the criterion was
+wrong.
+
 **What the lane does now.** K's verdict on the jobs is one polled wait,
 `wait_for_jobs_held K`, in place of `expect_jobs K 1 1`, with no job read after
-it: it passes on the first dump in which each job is registered once and held
-to run later (`earliest=+`), and the job a round forced, if one was, is back
-under another id (`force_run_job` records it). A job that never comes back
-fails K at the deadline, with the last dump's verdict, Haven's job lines from
-it and `logcat.k.log` through the gate; a dump that failed or holds no job list
-fails as `the job list could not be read`, never as a job absent. A dump in
-S1's gap, or one showing a job due now or the forced one under its old id, does
-not pass, so the wait polls again; a dump taken while S4 runs the watchdog
-in-process still shows its job held, which is what the list holds at that
-read, and nothing reads the list after it. A job registered once, not the
-forced one, but not held to run later is run (`run_job`) on each pass that
-finds it so, since an owed run can sit undispatched past the wait (run
+it: it passes on the first dump in which each job is registered once, neither
+queued nor running by its own `Ready:` line (`!pending=true` and
+`!active=true`), and held to run later (`earliest=+`), whatever its id. A forced
+run's job keeps its future `earliest` while it runs (`cmd jobscheduler run -f`
+overrides the constraints and leaves the run time, AOSP `android14-release`
+`executeRunCommand`), so the `Ready:` fields, not the id, keep the wait from
+passing on a job whose run is still queued or in flight. A job whose
+`Ready:` line is absent or lacks either field is never accepted: the wait polls
+on and fails at its deadline saying its queued or running state could not be
+read. A job that never comes back fails K at the deadline, with the last
+dump's verdict, Haven's job lines from it and `logcat.k.log` through the gate;
+a dump that failed or holds no job list fails as `the job list could not be
+read`, never as a job absent. A dump in S1's gap, or one showing a job queued,
+running or due now, does not pass, so the wait polls again; a dump taken while
+S4 runs the watchdog in-process still shows its job held and not active (by
+`androidx-main`'s source that run is `GreedyScheduler`'s, not a JobScheduler
+dispatch), which is what the list holds at that read, and nothing reads the
+list after it. A job registered once, neither
+queued nor running, but not held to run later is run (`run_job`) on each pass
+that finds it so, since an owed run can sit undispatched past the wait (run
 49440033904 above); forcing a run already owed changes nothing K proves, and
 the success condition stays "held", which shows the job came back after its
-run. A missing, duplicated or forced job is never run. The control still
-needs both markers, from whichever run printed them. The wait adds 132 s to
-the job's worst case (8655 s to 8787 s), within its 147-minute deadline.
+run. A missing, duplicated, queued, running or unreadable job is never run.
+The control still needs both markers, from whichever run printed them. The
+wait adds 132 s to the job's worst case (8655 s to 8787 s), within its
+147-minute deadline.
 
 **If it recurs**, the message names the job and what the last dump showed:
-missing, not held to run later, or still the forced id. One residual is known
-from `androidx-main`'s source: the forced id could persist, because
-`Schedulers.registerRescheduling` returns early when the work is already
-scheduled and `SystemJobScheduler.cancel` can leave the old id to be reused
-(S1); either would leave the forced job under its old id and K to its
-deadline. 2.11.2's logs have not shown it.
+missing, queued or running, its state unreadable, or not held to run later.
+`Ready:`'s fields are read from AOSP `android14-release` source only; an image
+that prints the line otherwise reads as unreadable, never as held.
 
 ## Known coverage gaps
 
