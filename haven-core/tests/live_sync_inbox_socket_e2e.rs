@@ -484,14 +484,20 @@ async fn the_engine_socket_never_authenticates_and_the_inbox_socket_carries_no_c
         delivered(&mut bus, &wrap).await,
         "the inbox socket was never served"
     );
-
-    let frames = frames(&front);
     let names_h = |frame: &serde_json::Value| {
         frame[0] == "REQ"
             && frame
                 .as_array()
                 .is_some_and(|f| f[2..].iter().any(|filter| filter.get("#h").is_some()))
     };
+    // The engine socket sends its REQ on a connection of its own, so the
+    // inbox's delivery does not order it: wait for it before reading.
+    assert!(
+        within(front.wait_for(|recorded| parsed(recorded).iter().any(|(_, f)| names_h(f)))).await,
+        "the circle's REQ went out"
+    );
+
+    let frames = frames(&front);
     let circle_conns: Vec<usize> = frames
         .iter()
         .filter(|(_, f)| names_h(f))

@@ -204,7 +204,7 @@ class _HandlerVisitor extends RecursiveAstVisitor<void> {
     // `when(data: ..., error: ..., loading: ...)` and friends handle the error
     // state explicitly.
     if (node.argumentList.arguments.any(
-      (a) => a is NamedExpression && a.name.label.name == 'error',
+      (a) => a is NamedArgument && a.name.lexeme == 'error',
     )) {
       handlesError = true;
     }
@@ -245,8 +245,8 @@ class _BuildConstructionVisitor extends RecursiveAstVisitor<void> {
 
   @override
   void visitClassDeclaration(ClassDeclaration node) {
-    if (node.name.lexeme != className) return;
-    for (final member in node.members) {
+    if (node.namePart.typeName.lexeme != className) return;
+    for (final member in node.body.members) {
       if (member is MethodDeclaration && member.name.lexeme == 'build') {
         final probe = _InstantiationVisitor(widgetName);
         member.body.accept(probe);
@@ -334,6 +334,30 @@ class _S {
 }
 ''';
       expect(findUnhandledLocationStreamListeners(source), isEmpty);
+    });
+
+    test('accepts an error: arm, and nothing else named as one', () {
+      const good = '''
+class _S {
+  void go() {
+    ref.listen<AsyncValue<Position>>(locationStreamProvider, (_, next) {
+      next.when(data: _update, error: (e, s) => _report(), loading: () {});
+    });
+  }
+}
+''';
+      expect(findUnhandledLocationStreamListeners(good), isEmpty);
+
+      const bad = '''
+class _S {
+  void go() {
+    ref.listen<AsyncValue<Position>>(locationStreamProvider, (_, next) {
+      next.maybeWhen(data: _update, orElse: () {});
+    });
+  }
+}
+''';
+      expect(findUnhandledLocationStreamListeners(bad), hasLength(1));
     });
 
     test('follows a tear-off into the handler method', () {

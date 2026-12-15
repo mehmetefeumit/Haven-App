@@ -323,7 +323,7 @@ flutter|lib/src/services/background_location_task.dart|88   # measured 90.32% (5
 # MAGNITUDE, not as provenance. Add the row with `--repin flutter <lcov>` from
 # the next CI coverage artifact.
 flutter|lib/src/services/background_location_manager.dart|71 # measured 73.33% (110/150)
-flutter|lib/src/services/background_catchup_worker.dart|30  # measured 32.94% (28/85)
+flutter|lib/src/services/background_catchup_worker.dart|35  # measured 37.89% (36/95)
 
 # --- MLS / relay / identity / profile FFI seams -----------------------------
 # The Dart side of every Rust call. Same reading as above: these numbers are

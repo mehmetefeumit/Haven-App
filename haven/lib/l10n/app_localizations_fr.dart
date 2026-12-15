@@ -588,6 +588,18 @@ class AppLocalizationsFr extends AppLocalizations {
       'L\'optimisation de la batterie est encore active pour Haven. Certains téléphones s\'en servent pour interrompre le partage en arrière-plan sans prévenir. Excluez Haven pour que le partage reste fiable.';
 
   @override
+  String get locationSettingsAndroidBackgroundRestrictedNote =>
+      'Android restreint l\'utilisation de la batterie par Haven en arrière-plan : le partage peut donc s\'arrêter et ne pas reprendre tout seul. Vous pouvez modifier cela dans les paramètres de l\'application Haven, dans la section batterie.';
+
+  @override
+  String get locationSettingsIosBackgroundRefreshNote =>
+      'L\'actualisation en arrière-plan est désactivée pour Haven : iOS pourrait donc ne pas relancer Haven en arrière-plan après sa fermeture.';
+
+  @override
+  String get locationSettingsIosLowPowerNote =>
+      'Le mode Économie d\'énergie est activé. Il suspend l\'actualisation en arrière-plan : iOS pourrait donc ne pas relancer Haven en arrière-plan tant que ce mode n\'est pas désactivé.';
+
+  @override
   String get locationSettingsErrorSnack => 'Un problème est survenu';
 
   @override
@@ -596,11 +608,15 @@ class AppLocalizationsFr extends AppLocalizations {
 
   @override
   String get locationSettingsIntroAndroid =>
-      'Le partage continue quand vous balayez Haven hors du sélecteur d\'applications. Après un redémarrage du téléphone ou une mise à jour de Haven, le partage reprend tout seul si Haven peut accéder à votre position en permanence (sur Android 10 ou version antérieure, il suffit que Haven ait accès à votre position). Sinon, Haven affiche une notification sur laquelle vous pouvez appuyer pour reprendre le partage. Si vous forcez l\'arrêt de Haven, le partage reste arrêté jusqu\'à ce que vous rouvriez l\'application.';
+      'Le partage continue quand vous balayez Haven hors du sélecteur d\'applications. Après un redémarrage normal du téléphone ou une mise à jour de Haven, le partage reprend tout seul si Haven peut accéder à votre position en permanence (sur Android 10 ou version antérieure, il suffit que Haven ait accès à votre position). Si ce n\'est pas le cas, ou si votre téléphone s\'est éteint brusquement ou a planté, le partage reste arrêté et Haven affiche une notification sur laquelle vous pouvez appuyer pour le reprendre. Haven n\'affiche cette notification qu\'une seule fois pour chaque raison, pas à chaque fois. Si vous utilisez la commande « Arrêter » ou « Forcer l\'arrêt » d\'Android sur Haven, le partage reste arrêté jusqu\'à ce que vous ouvriez Haven.';
+
+  @override
+  String get locationSettingsIntroAndroidNoUpdateResume =>
+      'Le partage continue quand vous balayez Haven hors du sélecteur d\'applications. Après un redémarrage normal du téléphone, le partage reprend tout seul si Haven peut accéder à votre position en permanence. Si ce n\'est pas le cas, si Haven est mis à jour, ou si votre téléphone s\'est éteint brusquement ou a planté, le partage reste arrêté et Haven affiche une notification sur laquelle vous pouvez appuyer pour le reprendre. Haven n\'affiche cette notification qu\'une seule fois pour chaque raison, pas à chaque fois. Si vous utilisez la commande « Arrêter » ou « Forcer l\'arrêt » d\'Android sur Haven, le partage reste arrêté jusqu\'à ce que vous ouvriez Haven.';
 
   @override
   String get locationSettingsIntroIos =>
-      'Si l\'accès à la position est réglé sur « Toujours », le partage peut reprendre tout seul après la fermeture de Haven, même si vous n\'avez pas bougé ; c\'est iOS qui décide du moment, ce n\'est donc pas garanti. iOS peut réveiller Haven après un déplacement de quelques centaines de mètres, et aussi pendant l\'actualisation des applications en arrière-plan. Après un redémarrage du téléphone, cela ne se produit qu\'une fois que vous l\'avez aussi déverrouillé. Avec « Lorsque l\'app est active », le partage s\'arrête quand Haven est fermé et reprend quand vous l\'ouvrez.';
+      'Si l\'accès à la position est réglé sur « Toujours », le partage peut reprendre tout seul après la fermeture de Haven, même si vous n\'avez pas bougé ; c\'est iOS qui décide du moment, ce n\'est donc pas garanti. iOS peut réveiller Haven après un déplacement de quelques centaines de mètres, et aussi pendant l\'actualisation des applications en arrière-plan. Si vous balayez Haven pour le fermer, le partage peut quand même reprendre tout seul, mais iOS attend généralement un déplacement de quelques centaines de mètres. Après un redémarrage du téléphone, cela ne se produit qu\'une fois que vous l\'avez aussi déverrouillé. Avec « Lorsque l\'app est active », le partage s\'arrête quand Haven est fermé et reprend quand vous l\'ouvrez.';
 
   @override
   String get locationSettingsToggleTitle => 'Partager en arrière-plan';
@@ -622,7 +638,7 @@ class AppLocalizationsFr extends AppLocalizations {
 
   @override
   String locationSettingsAndroidAllTimeNote(String optionLabel) {
-    return 'L\'accès de Haven à votre position n\'est pas réglé sur « $optionLabel » : le partage ne reprendra donc pas tout seul après un redémarrage du téléphone ou une mise à jour de Haven. À la place, Haven affichera une notification sur laquelle vous pourrez appuyer pour reprendre le partage.';
+    return 'L\'accès de Haven à votre position n\'est pas réglé sur « $optionLabel » : le partage ne reprendra donc pas tout seul après un redémarrage du téléphone ou une mise à jour de Haven. Il restera alors arrêté jusqu\'à ce que vous ouvriez Haven. Haven ne vous le rappelle par une notification que la première fois.';
   }
 
   @override
@@ -680,7 +696,7 @@ class AppLocalizationsFr extends AppLocalizations {
 
   @override
   String get locationDisclosureBackgroundIos =>
-      'Cette application utilise les données de localisation pour permettre le partage avec vos cercles, même lorsque Haven est en arrière-plan et que vous ne l\'utilisez pas. Si l\'accès à la position est réglé sur « Toujours », le partage peut reprendre tout seul après que Haven a été fermé, même par vous, et même si vous n\'avez pas bougé ; c\'est iOS qui décide du moment, ce n\'est donc pas garanti. iOS peut réveiller Haven après un déplacement de quelques centaines de mètres, et aussi pendant l\'actualisation des applications en arrière-plan. Après un redémarrage, cela ne se produit qu\'une fois que vous avez aussi déverrouillé votre téléphone. Avec « Lorsque l\'app est active », le partage s\'arrête quand Haven est fermé et reste arrêté jusqu\'à ce que vous le rouvriez.';
+      'Cette application utilise les données de localisation pour permettre le partage avec vos cercles, même lorsque Haven est en arrière-plan et que vous ne l\'utilisez pas. Si l\'accès à la position est réglé sur « Toujours », le partage peut reprendre tout seul après la fermeture de Haven, même si vous n\'avez pas bougé ; c\'est iOS qui décide du moment, ce n\'est donc pas garanti. iOS peut réveiller Haven après un déplacement de quelques centaines de mètres, et aussi pendant l\'actualisation des applications en arrière-plan. Si vous balayez Haven pour le fermer, le partage peut quand même reprendre tout seul, mais iOS attend généralement un déplacement de quelques centaines de mètres. Après un redémarrage, cela ne se produit qu\'une fois que vous avez aussi déverrouillé votre téléphone. Avec « Lorsque l\'app est active », le partage s\'arrête quand Haven est fermé et reste arrêté jusqu\'à ce que vous le rouvriez.';
 
   @override
   String get locationDisclosureManage =>
@@ -698,7 +714,7 @@ class AppLocalizationsFr extends AppLocalizations {
 
   @override
   String locationBackgroundAllTimeStep(String optionLabel) {
-    return 'Ensuite, sur l\'écran qu\'Android ouvre, réglez l\'accès de Haven à votre position sur « $optionLabel » pour que le partage reprenne tout seul après un redémarrage du téléphone ou une mise à jour de Haven. Sinon, le partage continue de fonctionner jusqu\'au prochain redémarrage du téléphone ou à la prochaine mise à jour de Haven, puis Haven affiche une notification sur laquelle vous pouvez appuyer pour reprendre le partage.';
+    return 'Ensuite, sur l\'écran qu\'Android ouvre, réglez l\'accès de Haven à votre position sur « $optionLabel » pour que le partage puisse reprendre tout seul après un redémarrage du téléphone et, sur Android 14 ou version ultérieure, après une mise à jour de Haven. Si vous ne le faites pas, le partage continue de fonctionner jusqu\'au prochain redémarrage du téléphone ou à la prochaine mise à jour de Haven, puis il reste arrêté jusqu\'à ce que vous ouvriez Haven.';
   }
 
   @override

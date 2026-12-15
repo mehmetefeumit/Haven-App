@@ -190,6 +190,25 @@ final iosIndicatorSentenceProvider = FutureProvider<IosIndicatorSentence?>((
       : IosIndicatorSentence.arrow;
 });
 
+/// Provides the reader for the settings that decide whether iOS starts Haven
+/// in the background, and when it last did.
+///
+/// Real `MethodChannel`-backed implementation on iOS; one that reads unknown
+/// on every other platform. Override in tests with a fake.
+final iosBackgroundLaunchReaderProvider = Provider<IosBackgroundLaunchReader>((
+  ref,
+) {
+  return createIosBackgroundLaunchReader();
+});
+
+/// The current Background App Refresh and Low Power Mode reading.
+///
+/// Invalidate on `AppLifecycleState.resumed`: both are changed in Settings or
+/// Control Center, which does not restart the process.
+final iosDevicePolicyProvider = FutureProvider<IosDevicePolicy>((ref) {
+  return ref.read(iosBackgroundLaunchReaderProvider).devicePolicy();
+});
+
 /// Exposes the current iOS location authorization status.
 ///
 /// Drives the "background sharing is limited to while-in-use" guidance in the
