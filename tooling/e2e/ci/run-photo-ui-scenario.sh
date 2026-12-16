@@ -155,17 +155,23 @@ since_has() { # <offset> <fixed string>
   tail -c +"$(( $1 + 1 ))" "${LOGCAT}" 2>/dev/null | grep -aqF -- "$2"
 }
 
+grace_seen() { # <offset> — the cause the grace marker names after <offset>, or nothing
+  tail -c +"$(( $1 + 1 ))" "${LOGCAT}" 2>/dev/null | grep -aoE "${GRACE_RE}" | head -n 1 | sed -E 's/.* ended by //' || true
+}
+
 # grace_cause <offset> — the cause the grace marker names after <offset>,
 # waited for briefly (it is printed as the resume reaches Dart).
 grace_cause() {
   local deadline cause
   deadline=$(( SECONDS + GRACE_MARKER_SECS ))
   while (( SECONDS < deadline )); do
-    cause="$(tail -c +"$(( $1 + 1 ))" "${LOGCAT}" 2>/dev/null | grep -aoE "${GRACE_RE}" | head -n 1 | sed -E 's/.* ended by //' || true)"
+    cause="$(grace_seen "$1")"
     if [[ -n "${cause}" ]]; then printf '%s' "${cause}"; return 0; fi
     sleep 1
   done
-  printf 'none'
+  # The last sleep can carry the clock past the deadline as the marker lands.
+  cause="$(grace_seen "$1")"
+  printf '%s' "${cause:-none}"
 }
 
 # play_round <offset> <round> <act> — one armed round; 0 or a verdict class.
@@ -375,7 +381,7 @@ main() {
 # for Haven to be back and for the sidecar's record of the round. Bounds are
 # shrunk through the PHOTO_* overrides only.
 # ---------------------------------------------------------------------------
-readonly SELF_TEST_FIXTURES=77
+readonly SELF_TEST_FIXTURES=79
 
 _st_stub_adb() { # <bin dir>
   cat > "$1/adb" <<'STUB'
@@ -686,6 +692,27 @@ self_test() {
   }
 
   echo "run-photo-ui-scenario.sh --self-test"
+  # grace_cause itself, on a clock its `sleep` moves a minute past the bound:
+  # in a shell of its own, so this script never sets SECONDS
+  # (check_e2e_lane_budget.sh then reads no wall-clock loop in it). With
+  # LAND_IN_SLEEP the marker reaches the capture in the sleep that crosses it.
+  _grace() { # [env assignments...] — what grace_cause prints
+    : > "${tmp}/grace.log"
+    out="$(env LOGCAT="${tmp}/grace.log" GRACE_MARKER_SECS=2 "$@" bash -c "set -euo pipefail; $(declare -p GRACE_RE); $(declare -f grace_seen grace_cause)"'
+      sleep() {
+        [[ -z "${LAND_IN_SLEEP:-}" ]] || printf "%s\n" "11-16 12:00:00.000  4242  4242 I flutter : [MapShell] handoff grace: ended by expired" >>"${LOGCAT}"
+        SECONDS=$(( SECONDS + 60 ))
+      }
+      grace_cause 0' 2>&1)" || out="rc $?"
+  }
+  _grace LAND_IN_SLEEP=1
+  ran=$(( ran + 1 ))
+  if [[ "${out}" == expired ]]; then printf '  PASS %s\n' "a grace marker landing in the wait that crosses the bound is still read"; else
+    printf '  FAIL %s (got "%s")\n' "a grace marker landing in the wait that crosses the bound is still read" "${out}" >&2; fails=1; fi
+  _grace
+  ran=$(( ran + 1 ))
+  if [[ "${out}" == none ]]; then printf '  PASS %s\n' "…and with no marker by then the cause is none"; else
+    printf '  FAIL %s (got "%s")\n' "…and with no marker by then the cause is none" "${out}" >&2; fails=1; fi
   _scenario "a cancel and two picks, each played, recorded and counted, pass" 0
   _has "…each pick recorded with its selectors, the pause branch and the grace cause" "round=1 act=pick picker=photopicker-rid ucrop=rid pause=yes grace=resumed"
   _has "…the cancel round recorded without a pick" "round=0 act=cancel picker=- pause=no focus="
