@@ -27,7 +27,9 @@
 #   1. ASSERT the drive delivered the lifecycle pause (`[b1] PAUSE_DELIVERED`)
 #      AND that the handoff completed (`[b1] HANDOFF_CONFIRMED`).
 #   2. ASSERT `[BackgroundTask] Initialized (… locationSharing=true)` PRESENT
-#      and `onStart FAILED` ABSENT.
+#      and `onStart FAILED` ABSENT; and (2b) that the session the pause
+#      released was taken by the cycle its prompt started, never left to the
+#      watchdog by a prompt that went unsent or met the session still held.
 #   3. ASSERT `Published to N/M due circle(s)` with N >= 1, WINDOWED to the
 #      handoff→hold-complete span and PARSED, never grepped.
 #   4. ASSERT the publishing PID equals the PID that handed off, and that the
@@ -130,8 +132,9 @@
 #
 # A red during whose drive the Android system process restarted exits 75
 # (`B1-LANE-INFRA`, as in the B6 lane), never 1: the OS died under the app, so
-# no finding is a product one (`system_server_restarted`). Still a red. So does
-# a run whose emulator location stack never came up before the drive.
+# no finding is a product one (`system_server_restarted`, system-server-lib.sh).
+# Still a red. So does a run whose emulator location stack never came up before
+# the drive.
 #
 # Usage:
 #   run-b1-fgs-publish.sh <apk> <target.dart>   run the lane (needs emulator-5554)
@@ -155,6 +158,10 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/logscan-gate.sh"
 # The fresh AVD's location switch and providers, up before the drive.
 # shellcheck source=tooling/e2e/ci/location-ready-lib.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/location-ready-lib.sh"
+# Whether system_server restarted across the drive, which `fail()` reports as
+# infrastructure.
+# shellcheck source=tooling/e2e/ci/system-server-lib.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/system-server-lib.sh"
 
 # location_provider_names — the providers `dumpsys location` lists, with their
 # `[mock]` state, and nothing else. The dump's `last location=` line is the
@@ -171,55 +178,6 @@ location_provider_names() {
 # (Security Rule 15).
 withhold_positions() {
   sed -E 's/(last( mock)? location=).*/\1<withheld>/'
-}
-
-# system_server_restarted <before> <after> — 0 (true) iff the Android system
-# process was RESTARTED between two `read_system_server_identity` reads, each
-# "<pid>|<start count>".
-#
-# CI run 44532048143: the drive delivered the pause, the app's platform thread
-# went silent, and ~95 s later the app logged `DeadSystemException`, its VM
-# service vanished, and a `dumpsys location` read a moment later listed only
-# the `passive` provider — a system_server still booting. The oracle then
-# blamed MapShell ("the handoff never completed") for the OS dying under it.
-#
-# Proof is a new process, never a log line: a changed pid, or a higher
-# `sys.system_server.start_count` (SystemServer.java increments it on every
-# start). `DeadSystemException` alone is NOT proof — the framework also throws
-# it for a FAILED_TRANSACTION on a small parcel, which binder-buffer exhaustion
-# in the APP can cause — and an unreadable read proves nothing either way.
-system_server_restarted() {
-  local before_pid before_count after_pid after_count
-  IFS='|' read -r before_pid before_count <<<"${1:-}"
-  IFS='|' read -r after_pid after_count <<<"${2:-}"
-  [[ "${before_pid}" =~ ^[0-9]+$ ]] || return 1
-  if [[ "${before_count}" =~ ^[0-9]+$ && "${after_count}" =~ ^[0-9]+$ ]] \
-     && (( after_count > before_count )); then
-    return 0
-  fi
-  [[ "${after_pid}" =~ ^[0-9]+$ ]] && (( after_pid != before_pid ))
-}
-
-# read_system_server_identity — "<pid>|<start count>" from the device in one
-# bounded round trip; either field is empty when it cannot be read.
-read_system_server_identity() {
-  # shellcheck disable=SC2016 # expanded by the device's shell, not this one
-  timeout "${SYSTEM_SERVER_READ_SECS}" adb -s "${DEVICE}" shell \
-    'echo "$(pidof system_server)|$(getprop sys.system_server.start_count)"' \
-    2>/dev/null | tr -d '\r' || true
-}
-
-# system_death_markers <file>... — the system-death markers present in the
-# captures, by fixed name only (never the matched line: Security Rule 15).
-# Evidence printed beside an infrastructure verdict, never the verdict itself.
-system_death_markers() {
-  local marker
-  for marker in 'WATCHDOG KILLING SYSTEM PROCESS' 'FATAL EXCEPTION IN SYSTEM PROCESS' \
-                'DeadSystemException'; do
-    if LC_ALL=C grep -aqF -- "${marker}" "$@" 2>/dev/null; then
-      echo "${marker}"
-    fi
-  done
 }
 
 # ---------------------------------------------------------------------------
@@ -472,6 +430,13 @@ readonly MARK_LOCSHARING_OK='locationSharing=true'
 # weakening: both prove the same thing, at the two points it can legitimately
 # happen. It is also where the proof window opens (`proof_window_opener`).
 readonly MARK_SESSION_ACQUIRED='[BackgroundTask] session acquired'
+# MapShell's own record that the session its pause released is free, printed
+# just before it prompts the FGS's first cycle, and the reclaim's refusal,
+# which a cycle that finds the session held ends on. Step (2b) reads both. MUST
+# match map_shell.dart and background_location_task.dart VERBATIM; pinned there
+# by `map_shell_pause_start_test.dart` and `background_session_hand_back_test.dart`.
+readonly MARK_PROMPT_FREE='[MapShell] handoff: session free=true'
+readonly MARK_RECLAIM_DECLINED='[BackgroundTask] reclaim: declined'
 readonly MARK_PUBLISHED_PREFIX='[BackgroundTask] Published to '
 readonly MARK_CYCLE_FAILED='[BackgroundTask] Publish cycle FAILED'
 readonly MARK_ONDESTROY='[BackgroundTask] onDestroy'
@@ -670,6 +635,68 @@ proof_window_opener() {
   else
     printf '%s\n' "${MARK_HANDOFF_OK}"
   fi
+}
+
+# Why the FGS's first `session acquired` after `[b1] PAUSE_DELIVERED` came from
+# a cycle the pause did not prompt, for step (2b), with <ms> measured from the
+# pause:
+#
+#   DECLINED|<reason>|<ms>  the prompted cycle met the session held and
+#                           declined, and a later cycle took it (the 69 s
+#                           first publish this step was added for);
+#   UNPROMPTED|<ms>         MapShell never reported the session free, so it
+#                           prompted nothing and a later cycle took it.
+#
+# Nothing when the prompted cycle acquired, when nothing was acquired after
+# the pause (the FGS took the session at `onStart`), or when a prompt was sent
+# and the cycle that took the session was one already running, which drops a
+# prompt. MapShell's line is looked for to the end of the capture: a cycle that
+# starts between the release and the wait's answer takes the session before
+# the line is written. A decline belongs to the latest `cycle trigger=` line
+# before it: cycles are single-flight. The reason is Haven's own fixed text,
+# kept to letters and spaces.
+handoff_prompt_verdict() {
+  awk -v p="${MARK_PAUSE}" -v t="${MARK_TRIGGER_ANY}" -v f="${MARK_PROMPT_FREE}" \
+      -v d="${MARK_RECLAIM_DECLINED}" -v a="${MARK_SESSION_ACQUIRED}" "${AWK_TS_FN}"'
+    BEGIN { split("31 28 31 30 31 30 31 31 30 31 30 31", mlen, " ") }
+    !paused { if (index($0, p)) { paused = 1; t0 = ts($1, $2) }; next }
+    index($0, f) { prompted = 1; next }
+    acquired { next }
+    index($0, t) {
+      trig = substr($0, index($0, t) + length(t)); sub(/[^a-z-].*$/, "", trig)
+      next
+    }
+    index($0, d) && trig == "paused-signal" && reason == "" {
+      reason = substr($0, index($0, d) + length(d))
+      gsub(/[^A-Za-z ]/, "", reason); sub(/^ +/, "", reason); sub(/ +$/, "", reason)
+      next
+    }
+    index($0, a) {
+      if (trig == "paused-signal") exit
+      acquired = 1
+      ms = int((ts($1, $2) - t0) * 1000 + 0.5)
+    }
+    END {
+      if (!acquired) exit
+      if (reason != "") print "DECLINED|" reason "|" ms
+      else if (!prompted) print "UNPROMPTED|" ms
+    }
+  ' "$1" 2>/dev/null || true
+}
+
+# Whole seconds from <window>'s first successful publish to `[b1] HOLD_COMPLETE`
+# in <capture>; nothing when either is missing. Step 7's context for a window
+# with one publish: a hold shorter than one kLocationPublishMaxInterval past it
+# was not owed a second.
+hold_after_first_publish_secs() {
+  local capture="$1" window="$2" first
+  first="$(first_successful_publish_line "${window}")"
+  [[ -n "${first}" ]] || return 0
+  awk -v f="${first}" -v h="${MARK_HOLD_DONE}" "${AWK_TS_FN}"'
+    BEGIN { split("31 28 31 30 31 30 31 31 30 31 30 31", mlen, " ") }
+    !seen { if ($0 == f) { seen = 1; t0 = ts($1, $2) }; next }
+    index($0, h) { printf "%d\n", int(ts($1, $2) - t0); exit }
+  ' "${capture}" 2>/dev/null || true
 }
 
 # Print the PID column of the first line containing <marker>.
@@ -2515,7 +2542,7 @@ run_self_test() {
   # Pinned by EQUALITY, never by a floor: the run used to end with a hard-coded
   # "all N fixtures passed" and no counter, so deleting a case left the message
   # — and the exit code — untouched. Mirrors check_android_location_power.sh.
-  local -r SELF_TEST_FIXTURES=167
+  local -r SELF_TEST_FIXTURES=166
   local tmp fail=0 checked=0 got
   tmp="$(mktemp -d)"
   # shellcheck disable=SC2064
@@ -4921,56 +4948,13 @@ wait ${bound_at:-?}, kill ${kill_at:-?}, wait ${wait_at:-?}, read ${read_at:-?})
     fail=1
   fi
 
-  # (69) system_server_restarted: only a NEW process proves a system death —
-  #      a changed pid or a higher start count — and an unreadable read, on
-  #      either side, proves nothing (CI run 44532048143).
-  local -a ss_cases=(
-    '1;516|1;516|1;the same process is no restart'
-    '0;516|1;1873|1;a changed pid is a restart'
-    '0;516|1;516|2;a higher start count is a restart'
-    '0;516|;1873|;a changed pid with no start count is a restart'
-    '1;516|1;;an unreadable read after the drive proves nothing'
-    '1;516|1;|1;no system_server yet, same start count, proves nothing'
-    '0;516|2;|3;a higher start count is a restart even with no pid to read'
-    '1;;1873|2;no read before the drive proves nothing'
-    '1;|1;1873|2;no pid before the drive proves nothing'
-    '1;516|1;error: device offline;a non-numeric read proves nothing'
-  )
-  local ss_case want before after desc
-  for ss_case in "${ss_cases[@]}"; do
-    IFS=';' read -r want before after desc <<<"${ss_case}"
-    _case
-    got=0
-    system_server_restarted "${before}" "${after}" || got=1
-    if [[ "${got}" != "${want}" ]]; then
-      echo "SELF-TEST FAIL (69): ${desc}: wanted ${want}, got ${got}" >&2
-      fail=1
-    fi
-  done
-
-  # (70) system_death_markers names each marker present, by fixed name, and
-  #      never echoes the line that carried it.
+  # The captures (71) reads: run 44532048143's drive-log line, an identifier
+  # planted in it, and a healthy logcat.
   printf '%s\n' \
     'E/EventChannel#flutter.baseflow.com/geolocator_updates_android( 4271): DeadSystemException: The system died; earlier logs will point to the root cause relay#planted' \
     > "${tmp}/deadsystem.log"
-  printf '%s\n' \
-    '11-19 14:26:18.000   516   540 W Watchdog: *** WATCHDOG KILLING SYSTEM PROCESS: Blocked in handler on foreground thread (android.fg) for 66s' \
-    > "${tmp}/watchdog.log"
   printf '%s\n' '11-19 14:26:18.000  4271  4271 I flutter : [b1] PAUSE_DELIVERED pid=4271' \
     > "${tmp}/healthy.log"
-  _case
-  got="$(system_death_markers "${tmp}/healthy.log" "${tmp}/deadsystem.log" "${tmp}/watchdog.log")"
-  if [[ "${got}" != "$(printf '%s\n' 'WATCHDOG KILLING SYSTEM PROCESS' 'DeadSystemException')" ]] \
-     || grep -q 'planted' <<<"${got}"; then
-    echo "SELF-TEST FAIL (70): wanted the two marker names alone, got '${got}'" >&2
-    fail=1
-  fi
-  _case
-  got="$(system_death_markers "${tmp}/healthy.log" "${tmp}/absent.log")"
-  if [[ -n "${got}" ]]; then
-    echo "SELF-TEST FAIL (70b): a healthy capture names no marker, got '${got}'" >&2
-    fail=1
-  fi
 
   # (71) fail() end to end, on run 44532048143's own drive-log line. With the
   #      restart proved, the verdict is infrastructure (rc 75) and the finding
@@ -4991,7 +4975,7 @@ wait ${bound_at:-?}, kill ${kill_at:-?}, wait ${wait_at:-?}, read ${read_at:-?})
     '1;516|1;516|1;B1-LANE-FAIL;B1-LANE-INFRA;DeadSystemException without a restart'
     '1;;1873|2;B1-LANE-FAIL;B1-LANE-INFRA;a failure before the first read'
   )
-  local want_rc want_line not_line
+  local ss_case before after desc want_rc want_line not_line
   for ss_case in "${fail_cases[@]}"; do
     IFS=';' read -r want_rc before after want_line not_line desc <<<"${ss_case}"
     _case
@@ -5013,6 +4997,91 @@ wait ${bound_at:-?}, kill ${kill_at:-?}, wait ${wait_at:-?}, read ${read_at:-?})
     echo "SELF-TEST FAIL (71b): the infrastructure verdict must name the" \
          "markers seen, by name only:" >&2
     sed 's/^/    /' "${tmp}/fail.out" >&2
+    fail=1
+  fi
+
+  # (98) Step 2b's verdict on who took the session after the pause. Each case
+  #      is one capture's lines after a common preamble, `~` standing for the
+  #      line's stamp and PID columns; the preamble is an earlier service
+  #      instance's prompt, decline and acquire, none of them this pause's. The
+  #      first is the failing run's order of events: the prompt reached a
+  #      session still held, and the watchdog took it 69 s after the pause.
+  _prompt_case() {
+    local name="$1" line
+    shift
+    {
+      printf '%s\n' "08-02 04:40:00.000  1111  1130 I flutter : [BackgroundTask] cycle trigger=paused-signal"
+      printf '%s\n' "08-02 04:40:00.500  1111  1130 I flutter : [BackgroundTask] reclaim: declined (backoff)"
+      printf '%s\n' "08-02 04:40:30.000  1111  1130 I flutter : [BackgroundTask] cycle trigger=watchdog"
+      printf '%s\n' "08-02 04:40:30.200  1111  1130 I flutter : [BackgroundTask] session acquired"
+      printf '%s\n' "08-02 04:41:00.000  1111  1111 I flutter : ${MARK_PAUSE}"
+      for line in "$@"; do printf '%s\n' "${line/#\~/08-02 04:41:}"; done
+    } > "${tmp}/prompt.${name}.log"
+  }
+  local -r ptrig='  1111  1130 I flutter : [BackgroundTask] cycle trigger='
+  local -r pacq='  1111  1130 I flutter : [BackgroundTask] session acquired'
+  local -r pfree='  1111  1111 I flutter : [MapShell] handoff: session free='
+  _prompt_case declined \
+    "~00.900${pfree}true" "~01.000${ptrig}paused-signal" \
+    "~01.200  1111  1130 I flutter : [BackgroundTask] reclaim: declined, main isolate alive" \
+    "08-02 04:42:09.000${ptrig}watchdog" "08-02 04:42:09.089${pacq}"
+  _prompt_case fixed "~30.000${pfree}true" "~30.100${ptrig}paused-signal" "~30.300${pacq}"
+  _prompt_case onstart "~00.900${pfree}false"
+  _prompt_case unprompted "~00.900${pfree}false" \
+    "08-02 04:42:12.000${ptrig}watchdog" "08-02 04:42:12.500${pacq}"
+  _prompt_case raced "~05.000${ptrig}watchdog" "~05.200${pacq}" "~05.210${pfree}true" \
+    "~05.300${ptrig}paused-signal" \
+    "~05.400  1111  1130 I flutter : [BackgroundTask] reclaim: declined (backoff)"
+  _prompt_case watchdog_declined "~05.000${ptrig}watchdog" \
+    "~05.100  1111  1130 I flutter : [BackgroundTask] reclaim: declined, main isolate alive" \
+    "~05.900${ptrig}delivery" "~06.000${pfree}true" "~06.100${pacq}"
+  _prompt_case line_lost "~05.000${ptrig}paused-signal" "~05.200${pacq}"
+  _prompt_case dropped "~05.000${pfree}true" "~05.010${ptrig}paused-signal" \
+    "~05.020  1111  1130 I flutter : [BackgroundTask] reclaim: declined (backoff)" \
+    "~10.000${ptrig}watchdog" "~10.100${pacq}"
+  _prompt_case later_decline "~05.000${pfree}true" "~05.100${ptrig}paused-signal" \
+    "~05.300${pacq}" "08-02 04:43:20.000${ptrig}watchdog" \
+    "08-02 04:43:20.100  1111  1130 I flutter : [BackgroundTask] reclaim: declined, main isolate alive"
+  local -a prompt_cases=(
+    'declined;DECLINED|main isolate alive|69089;a declined prompt and a watchdog acquire'
+    'fixed;;the prompted cycle acquiring'
+    'onstart;;nothing acquired after the pause'
+    'unprompted;UNPROMPTED|72500;no prompt sent and the watchdog acquiring'
+    'raced;;a watchdog cycle taking the session before the wait answered'
+    'watchdog_declined;;a decline the prompt did not make, and the prompt dropped'
+    'line_lost;;the prompted cycle acquiring, MapShell'"'"'s line not captured'
+    'dropped;DECLINED|backoff|10100;a declined prompt, the reason a backoff'
+    'later_decline;;a decline after the prompted cycle acquired'
+  )
+  local name
+  for ss_case in "${prompt_cases[@]}"; do
+    IFS=';' read -r name want desc <<<"${ss_case}"
+    _case
+    got="$(handoff_prompt_verdict "${tmp}/prompt.${name}.log")"
+    if [[ "${got}" != "${want}" ]]; then
+      echo "SELF-TEST FAIL (98): ${desc}: wanted '${want}', got '${got}'" >&2
+      fail=1
+    fi
+  done
+
+  # (99) Step 7's note: the hold measured from the window's first publish to
+  #      the hold's end, and nothing without a publish to measure from.
+  printf '%s\n' \
+    '08-02 04:41:00.000  1111  1130 I flutter : [BackgroundTask] Published to 0/1 due circle(s) (1 eligible), fetched 0/1 circle(s).' \
+    '08-02 04:41:30.250  1111  1130 I flutter : [BackgroundTask] Published to 1/1 due circle(s) (1 eligible), fetched 1/1 circle(s).' \
+    "08-02 04:42:16.900  1111  1111 I flutter : ${MARK_HOLD_DONE}" > "${tmp}/hold.log"
+  sed '$d' "${tmp}/hold.log" > "${tmp}/hold.window"
+  head -1 "${tmp}/hold.log" > "${tmp}/hold.none.window"
+  _case
+  got="$(hold_after_first_publish_secs "${tmp}/hold.log" "${tmp}/hold.window")"
+  if [[ "${got}" != "46" ]]; then
+    echo "SELF-TEST FAIL (99): 46 s from the first publish to the hold's end, got '${got}'" >&2
+    fail=1
+  fi
+  _case
+  got="$(hold_after_first_publish_secs "${tmp}/hold.log" "${tmp}/hold.none.window")"
+  if [[ -n "${got}" ]]; then
+    echo "SELF-TEST FAIL (99b): no publish, no hold, got '${got}'" >&2
     fail=1
   fi
 
@@ -5065,14 +5134,15 @@ readonly TARGET="${2:-integration_test/b1_fgs_live_foreground_test.dart}"
 # or flutter_test's post-test unmount stops the service — see Phase 4). So this
 # bounds arming + BOTH of the drive's holds — the steady-state one (one
 # kLocationPublishMaxInterval plus slack, 200 s: the latest a delivery-driven
-# publish can land after the handoff cycle) and the forced-idle one (362 s: the
+# publish can land after the first background cycle) and the forced-idle one (362 s: the
 # no-fix chain's own length, plus one last pre-arm cycle and the arming round
 # trips, step 8) — plus RustLib/keyring/SQLCipher boot under
 # the emulator's mlock pressure, plus GPS and relay slack, plus the broadcast
-# barrier below. The drive target's own `Timeout` is 15m and fires first with an
-# attributable message; this is the belt. Phase 5 holds no timeouts of its own —
-# by the time it reads, the capture is complete, so it is a set of reads rather
-# than live polls.
+# barrier below, plus the up to 102 s the drive waits for the FGS's first cycle
+# before its steady-state hold. The drive target's own `Timeout` is 17m and
+# fires first with an attributable message; this is the belt. Phase 5 holds no
+# timeouts of its own — by the time it reads, the capture is complete, so it is
+# a set of reads rather than live polls.
 readonly DRIVE_TIMEOUT="${B1_DRIVE_TIMEOUT:-20m}"
 
 # How long SIGKILL follows the drive's SIGTERM at DRIVE_TIMEOUT: a term in
@@ -5084,13 +5154,6 @@ readonly DRIVE_KILL_AFTER_SECS=30
 # The drive's own wait (`_broadcastBarrierWait`, 150 s) outlasts it, so a
 # barrier that never drains is reported HERE, by name.
 readonly BARRIER_TIMEOUT_SECS=120
-
-# The system_server identity reads (`read_system_server_identity`): each one
-# bounded, and after the drive retried for up to SYSTEM_SERVER_SETTLE_SECS
-# while no system_server is running yet — init restarts zygote at once, so a
-# restarted one has a pid within seconds.
-readonly SYSTEM_SERVER_READ_SECS=5
-readonly SYSTEM_SERVER_SETTLE_SECS=20
 
 # Synthetic coordinates fed to the emulator's GPS: Dam Square, Amsterdam — a
 # well-known public landmark, chosen precisely BECAUSE it is obviously not a
@@ -5544,7 +5607,7 @@ IDLE_PID=$!
 BARRIER_PID=$!
 
 # Which system_server runs the drive — what `fail()` compares after it.
-SYSTEM_SERVER_BEFORE="$(read_system_server_identity)"
+SYSTEM_SERVER_BEFORE="$(read_system_server_identity "${DEVICE}")"
 
 drc=0
 ( cd "${HAVEN_DIR}" && timeout --kill-after="${DRIVE_KILL_AFTER_SECS}s" "${DRIVE_TIMEOUT}" flutter drive \
@@ -5584,15 +5647,8 @@ fi
 BARRIER_PID=""
 rm -f "${sample_part}"
 
-# And which one runs after it. A system_server that died is restarted by init
-# within seconds, but between the two there is none to read, so an empty pid is
-# read again until the settle bound; still empty, `fail()` proves no restart.
-SYSTEM_SERVER_AFTER="$(read_system_server_identity)"
-settle_deadline=$((SECONDS + SYSTEM_SERVER_SETTLE_SECS))
-while [[ ! "${SYSTEM_SERVER_AFTER%%|*}" =~ ^[0-9]+$ ]] && (( SECONDS < settle_deadline )); do
-  sleep 1
-  SYSTEM_SERVER_AFTER="$(read_system_server_identity)"
-done
+# And which one runs after it, read again while none is running yet.
+SYSTEM_SERVER_AFTER="$(system_server_identity_settled "${DEVICE}")"
 # Scan BEFORE echoing. The EXIT trap's scan runs far too late to protect the
 # STEP log, which has no retention control and cannot be redacted after the
 # fact — a wider, more permanent sink than the artifact upload. The gate is
@@ -5721,6 +5777,27 @@ _publishCycle returns immediately and silently forever."
 fi
 echo "  [2/8] FGS initialized with location sharing wired (Rule-14 acquire succeeded)."
 
+# (2b) The session was taken by the cycle the pause PROMPTED. A later cycle
+#      taking it is the first background publish left to the watchdog, up to
+#      a kBackgroundRepeatInterval late; the drive measures its hold from that
+#      first cycle, so without this step such a run would pass on the shifted
+#      window. Both verdicts are the product's: no infrastructure fault makes
+#      a prompt decline or go unsent.
+prompt_verdict="$(handoff_prompt_verdict "${LOGCAT_FILE}")"
+IFS='|' read -r prompt_kind prompt_a prompt_b <<<"${prompt_verdict}"
+case "${prompt_kind}" in
+  DECLINED)
+    fail "the cycle the pause prompted declined to open the released session \
+(reclaim declined: ${prompt_a}), and the session was acquired only by a later cycle \
+$((prompt_b / 1000)) s after the pause: the prompt met the session still held. A \
+product defect, never infrastructure." ;;
+  UNPROMPTED)
+    fail "no cycle was prompted: MapShell never reported the released session free \
+('${MARK_PROMPT_FREE}' absent), so the session was acquired only by a later cycle \
+$((prompt_a / 1000)) s after the pause. A product defect, never infrastructure." ;;
+esac
+echo "  [2b/8] The session was taken by the cycle the pause prompted, or held from onStart."
+
 # (3) Delivery, windowed to the acquire→hold-complete span and PARSED (never
 #     grepped — `Published to 0/1` is P0-1's own signature and contains the
 #     marker). The window OPENS at the FGS's own `session acquired` line after
@@ -5815,8 +5892,17 @@ it), 'Haven:publish' never past its ${WAKE_LOCK_MAX_AGE_SECS} s ceiling."
 
 if ! oracle_out="$(assert_cadence_oracle "${WINDOW}" "${LOGCAT_FILE}")"; then
   echo "${oracle_out}" >&2
+  hold_note=""
+  held="$(hold_after_first_publish_secs "${LOGCAT_FILE}" "${WINDOW}")"
+  if (( $(successful_publish_count "${WINDOW}") < 2 )) && [[ -n "${held}" ]] \
+     && (( held < PUBLISH_MAX_INTERVAL_SECS )); then
+    hold_note=" NOTE: the hold ran only ${held} s past the first background publish, \
+under one kLocationPublishMaxInterval (${PUBLISH_MAX_INTERVAL_SECS} s), so a second \
+delivery-driven publish was not owed inside it. The drive anchors that hold on \
+'[b1] FIRST_BACKGROUND_CYCLE'; read that line first."
+  fi
   fail "the background publish cadence does not match the P2a contract (above).\
-${window_note}"
+${window_note}${hold_note}"
 fi
 echo "${oracle_out}"
 echo "  [7/8] Publishes are delivery-driven and spaced at least \

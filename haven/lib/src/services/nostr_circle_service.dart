@@ -67,6 +67,7 @@ class NostrCircleService implements CircleService {
     Future<List<int>> Function()? identitySecretBytesProvider,
     Future<HandoverOutcome> Function(String dataDir)? sessionHandover,
     Future<bool> Function(String dataDir)? isSessionLive,
+    Future<bool> Function(String dataDir, Duration bound)? waitForRelease,
     Future<ForceReleaseOutcomeFfi> Function()? forceReleaseLiveSession,
     bool Function()? isForegrounded,
     CircleChangeDriver? changeDriver,
@@ -84,6 +85,7 @@ class NostrCircleService implements CircleService {
        _settleForeground = settleForeground,
        _sessionHandover = sessionHandover,
        _isSessionLive = isSessionLive,
+       _waitForRelease = waitForRelease,
        _forceReleaseLiveSession = forceReleaseLiveSession,
        _isForegrounded = isForegrounded ?? appIsForegrounded,
        _dataDirectoryProvider =
@@ -134,6 +136,7 @@ class NostrCircleService implements CircleService {
        // it here would give that isolate a second, ungated route to the same
        // call.
        _isSessionLive = null,
+       _waitForRelease = null,
        _forceReleaseLiveSession = null,
        // Never consulted: the pause-time handoff is a UI-isolate concern and
        // this constructor's service never calls `initialize()` (the manager is
@@ -197,6 +200,10 @@ class NostrCircleService implements CircleService {
   /// would hand a circle admin (who controls the group's routing relays, and so
   /// the text Haven interpolates into relay errors) a lever on this decision.
   final Future<bool> Function(String dataDir)? _isSessionLive;
+
+  /// The registry's own release notification, bounded in Rust — see
+  /// [untilSessionReleased]. Null where no handoff is made.
+  final Future<bool> Function(String dataDir, Duration bound)? _waitForRelease;
 
   /// Drops the process-global live-sync session's manager `Arc`s. Null for
   /// every service that is not the UI isolate's own — see
@@ -268,6 +275,9 @@ class NostrCircleService implements CircleService {
   /// Completed, and cleared, whenever [_handedOff] is — see
   /// [untilHandoffEnded].
   Completer<void>? _handoffEnded;
+
+  /// The open that was in flight at the last [releaseForHandoff], if any.
+  Future<void>? _openingAtHandoff;
 
   void _endHandoff() {
     _handedOff = false;
@@ -341,6 +351,10 @@ class NostrCircleService implements CircleService {
   /// So this latches [_handedOff] as well as releasing, and the latch is what
   /// makes the handoff hold. It expires on the way back up ([_handoffHolds]).
   ///
+  /// Nor is the guard always free when this returns: a call already sent on
+  /// the handle keeps it until that call returns. [untilSessionReleased] is
+  /// what says it is free.
+  ///
   /// # In-flight initialisation
   ///
   /// An `initialize()` suspended on its awaited open adopts its handle AFTER
@@ -355,6 +369,7 @@ class NostrCircleService implements CircleService {
     // answer to the second is "not until we are foregrounded again" in every
     // case below.
     _handedOff = true;
+    _openingAtHandoff = _initCompleter?.future;
     if (_initCompleter != null) {
       debugPrint('[CircleService] handoff: init in flight, adopt will refuse');
       return false;
@@ -369,6 +384,36 @@ class NostrCircleService implements CircleService {
     // background session.
     manager.dispose();
     return true;
+  }
+
+  /// Answers whether the session [releaseForHandoff] gave away is free in the
+  /// registry within [within] — at once when it already is — and `false` when
+  /// that cannot be asked or [within] passes first.
+  ///
+  /// The release frees nothing while a call already sent on the handle is
+  /// running: each holds the manager, and with it the guard, until it
+  /// returns. An open in flight at the release is waited out first, because
+  /// until it has refused its adoption and disposed what it opened, a registry
+  /// read before its acquire would answer "free" for a guard about to be
+  /// taken.
+  Future<bool> untilSessionReleased({required Duration within}) async {
+    final waitForRelease = _waitForRelease;
+    if (waitForRelease == null) return false;
+    Future<bool> free() async {
+      final dataDir = await _dataDirectoryProvider.getDataDirectory();
+      try {
+        await _openingAtHandoff;
+      } on Object {
+        // Refused or failed, it holds nothing now: the registry says the rest.
+      }
+      return waitForRelease(dataDir, within);
+    }
+
+    try {
+      return await free().timeout(within, onTimeout: () => false);
+    } on Object {
+      return false;
+    }
   }
 
   /// Initializes the circle manager with persistent storage.

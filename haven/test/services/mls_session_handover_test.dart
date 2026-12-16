@@ -542,10 +542,18 @@ void main() {
       expect(
         provider,
         contains(
-          'waitForRelease: (dir, bound) => waitForSessionRelease(dataDir: '
-          'dir, timeoutMs: bound.inMilliseconds),',
+          'Future<bool> waitForRelease(String dataDir, Duration bound) => '
+          'waitForSessionRelease(dataDir: dataDir, timeoutMs: '
+          'bound.inMilliseconds);',
         ),
         reason: "the wait is the registry's own, at the bound it is given",
+      );
+      expect(
+        provider,
+        contains(
+          'isSessionLive: (dir) => isSessionLive(dataDir: dir), '
+          'waitForRelease: waitForRelease,',
+        ),
       );
     });
   });

@@ -60,10 +60,12 @@
 /// A fourth, the fastest, runs ahead of all three on an engine that survived
 /// the outage: leaving airplane mode hands the device a new default network,
 /// and `MapShell`'s `NetworkChangeReconnector` re-dials both live-plane pools
-/// 3 s later (`LiveSyncCore::reconnect_after_network_change`). This file does
-/// not observe it: the shell reads the engine's own re-dial line out of the
-/// logcat and times the peer's arrival against it (`b9_redial_verdict`,
-/// `[b9] NETWORK_REDIALED`), so nothing here changes for it.
+/// 3 s later (`LiveSyncCore::reconnect_after_network_change`). A settle still
+/// pending when the session is torn down is cancelled without a trace, so
+/// this file holds the session until the change it heard after the restore
+/// cue has been re-dialled ([kRedialSettledMarker]); the shell reads the
+/// engine's own re-dial line out of the logcat and times the peer's arrival
+/// against it (`b9_redial_verdict`, `[b9] NETWORK_REDIALED`).
 ///
 /// ## The two relay pools are configured DIFFERENTLY, so both are checked
 ///
@@ -228,6 +230,9 @@ import 'package:haven/src/rust/api.dart'
 import 'package:haven/src/services/circle_change_driver.dart'
     show CircleChangeDriver;
 import 'package:haven/src/services/fresh_secret.dart' show withFreshSecret;
+import 'package:haven/src/services/mls_session_handover.dart' show appIsResumed;
+import 'package:haven/src/services/network_change_reconnector.dart'
+    show NetworkChangeReconnector;
 import 'package:haven/src/services/nostr_circle_service.dart'
     show NostrCircleService;
 import 'package:haven/src/utils/log_alias.dart' show magnitudeBucket;
@@ -376,6 +381,16 @@ const String kPublishAfterIdleMarker = '[b9] PUBLISH_AFTER_IDLE_OK';
 /// pool that must wake for the app to keep sharing did not.
 const String kPublishAfterIdleDeadMarker = '[b9] PUBLISH_AFTER_IDLE_DEAD';
 
+/// Printed once every default-network change heard after
+/// [kAwaitingUpMarker] has been re-dialled and the re-dial has ended.
+const String kRedialSettledMarker = '[b9] REDIAL_SETTLED';
+
+/// The negative twin, with `heard=<bool> resumed=<bool>`: whether a change
+/// was heard after the cue at all, and whether the app read `resumed` when
+/// [_redialHoldBudget] ran out. The shell scores it as a finding when no
+/// re-dial line follows the cue, and as a note beside one.
+const String kRedialNotSettledMarker = '[b9] REDIAL_NOT_SETTLED';
+
 /// Closes the capture. Printed unconditionally, before the final assertion,
 /// so the shell's oracle always reads a complete window.
 const String kSequenceCompleteMarker = '[b9] SEQUENCE_COMPLETE';
@@ -474,6 +489,16 @@ const Duration _outageHold = Duration(seconds: 75);
 /// (marking one consecutive failure) followed by its doubled successor at up
 /// to 2 × 150 s = 300 s, plus the engine restart and a relay round trip.
 const Duration _recoveryBudget = Duration(seconds: 330);
+
+/// How long the session is held for the re-dial the restore set off.
+///
+/// The settle (3 s), the pause's four bounded steps (4 × 10 s), one
+/// leftover-REQ sweep step (10 s) and the open's connect wait (5 s) are 58 s.
+/// Not priced: the Rule-13 drain the re-dial waits behind, which is uncapped,
+/// the open's `reconcile_routing`, `rebuild_stalled_relays` and
+/// `register_and_subscribe`, and a trailing re-dial; any of them running out
+/// is [kRedialNotSettledMarker].
+const Duration _redialHoldBudget = Duration(seconds: 60);
 
 /// Spacing between Carol's post-restore re-publishes.
 ///
@@ -983,6 +1008,9 @@ void main() {
       // ===================================================================
       // Phase 3 — the shell restores the network.
       // ===================================================================
+      // A change the drop set off is heard before the cue, so it is not
+      // counted.
+      final heardAtCue = NetworkChangeReconnector.changesHeard;
       debugPrint(kAwaitingUpMarker);
       final upStart = DateTime.now();
       final restored = await _pumpUntilAsync(
@@ -1278,6 +1306,26 @@ void main() {
           } on Object catch (_) {
             // Best-effort teardown.
           }
+        }
+
+        // `MapShell.dispose` stops the reconnector, so a teardown ahead of
+        // the re-dial would leave the shell nothing to read.
+        final settled = await _pumpUntilAsync(
+          tester,
+          () async => NetworkChangeReconnector.redialledSince(heardAtCue),
+          timeout: _redialHoldBudget,
+          probeSpacing: const Duration(milliseconds: 250),
+        );
+        if (settled) {
+          // harness-log-ok: runner-grepped marker constant
+          debugPrint(kRedialSettledMarker);
+        } else {
+          debugPrint(
+            '$kRedialNotSettledMarker '
+            // harness-log-ok: booleans parsed by b9_marker_flag
+            'heard=${NetworkChangeReconnector.changesHeard > heardAtCue} '
+            'resumed=${appIsResumed()}',
+          );
         }
       }
 

@@ -620,8 +620,8 @@ kill; does NOT enter stopped state; jobs survive).
   both jobs cancelled — and a normal restart after it (W2) starts nothing, keeps the latch and
   schedules neither job again; after a Stop a force-run of the catch-up's job (C) is declined
   natively before any Dart, both jobs cancelled, and the relay sees no new connection. WorkManager
-  never runs a periodic worker before it is due, so W and C make the run due by moving the guest
-  clock forward and put it back after. **Correction (2026-08-01):** this line
+  never runs a periodic worker before it is due, so K and W make the run due by moving the guest
+  clock forward and put it back after; C's is its first, due at once. **Correction (2026-08-01):** this line
   previously said `pm grant` "cannot grant [ACCESS_BACKGROUND_LOCATION] on API 30+". That is false.
   The permission is `hardRestricted` in AOSP, but `adb install` sets
   `INSTALL_ALL_WHITELIST_RESTRICTED_PERMISSIONS` by default (only `--restrict-permissions` clears
@@ -1395,7 +1395,7 @@ opt-out remains enforced even on stale builds.
 | Job survives reboot (WorkManager persistence) | Phase B dumpsys-after-boot (bounded poll, A6) |
 | BootResumeReceiver resolvable for BOOT_COMPLETED + MY_PACKAGE_REPLACED, plugin RebootReceiver absent | Phase B query-receivers + guard 14c + `check_apk_resume_wiring.sh` (release APK) |
 | A reboot/update resumes the FGS only under the resume rule, else the notice, once for each cause | `e2e-android-resume.yml` job `e2e_android_resume`, legs U1 R U2 B1 B2 U3 + `BootResumeTest.kt` + `background_resume_gate_test.dart` + guard 14s |
-| A sticky restart after a kill passes the same gate; a catch-up run forced while it shares reaches the Dart worker (the control that makes leg C's no-Dart check able to fail) and leaves both jobs enqueued | lane leg K (with the background grant + battery exemption only) + gate unit tests |
+| A sticky restart after a kill passes the same gate; a catch-up run while it shares (forced, unless one already has) reaches the Dart worker (the control that makes leg C's no-Dart check able to fail) and leaves both jobs enqueued | lane leg K (with the background grant + battery exemption only) + gate unit tests |
 | After the user's Stop nothing restarts sharing or connects until the user opens Haven — no reboot, update, watchdog run or catch-up run — and both jobs are cancelled; no notice is posted once Haven has read the Stop, and where it cannot tell, the one UNKNOWN notice of the next row (owner-directed 2026-12-11/12) | lane legs WU and F (job `e2e_android_resume`), S, W, W2 and C (job `e2e_android_resume_stop`) + `UserStopTest.kt` + `BootResumeTest.kt` + guards 14p, 14r, 14t |
 | A reboot with no proof the task outlived its boot (no framework shutdown), or an Android 11–13 update, starts nothing and posts the notice once (cause UNKNOWN) | lane legs N and S + `UserStopTest.kt` (the verdict on every SDK, 11–13 included) + guards 14q, 14r (the real SDK reaches the verdict); no lane runs API 30–33 |
 | An iOS location launch (since 2026-11-28, D4: the first location event in a process no scene has brought to the front) resumes sharing only under Always + the current consent (v3 on iPhone) | host tests (incl. `foreground_start_up_gate_test.dart`'s `locationLaunch` re-read) + `check_ios_background_publish.sh` 4d/6d/9b/9c/20 + `RunnerTests` (the launch rule's truth table, and no launch after the foreground); device: §6 items 2–2l and 2m–2r (DEFERRED) |

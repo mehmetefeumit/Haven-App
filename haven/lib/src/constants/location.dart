@@ -601,7 +601,9 @@ const Duration kPublishWakeLockTimeout = Duration(seconds: 30);
 /// it exists to avoid.
 const Duration kFirstDeliveryWait = Duration(seconds: 2);
 
-/// Payload the UI isolate sends the foreground-service task when it pauses.
+/// Payload the UI isolate sends the foreground-service task once a pause has
+/// handed it the MLS session and that session is free
+/// (`MapShell.handOffMlsSession`).
 ///
 /// Presence-only, by construction: the string is the whole message. It says
 /// that the UI released publishing, never who the user is, where they are or

@@ -492,11 +492,12 @@ jobs:
       # BOUNDS, innermost first: the drive's own timeout and every poll's
       # (resume-lane-lib.sh's constants); the DEADLINE below, which
       # check_e2e_lane_budget.sh holds to the sum of every wait the runner can
-      # reach — 8775 s with its 180 s allowance (`--explain`), within 147m
-      # (8820 s, 45 s spare). Split from e2e_android_resume on 2026-12-12
+      # reach — 8787 s with its 180 s allowance (`--explain`), within 147m
+      # (8820 s, 33 s spare). Split from e2e_android_resume on 2026-12-12
       # with K, W and W2; S, N, C, K's forced catch-up run (the positive
       # control for C), the settle windows after each latch and the reopens
-      # before N, W and C came in. The host's
+      # before N, W and C came in, then K's polled verdict on both jobs in
+      # place of its one read. The host's
       # iptables counter on the relay port (C's "no new connection") needs the
       # runner's passwordless sudo. This step's cap = DEADLINE + 1 (kill grace) + 7
       # (emulator-boot-timeout) + 2 (the action's own setup and teardown, as
