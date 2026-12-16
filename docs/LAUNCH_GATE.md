@@ -839,8 +839,10 @@ log holds for the app since the leg began (`runningboardd`, `launchd_sim` and
 friends: signal, exit code, `OS_REASON_*`, the `RBSTerminateContext` domain,
 code, explanation and watchdog event), as fixed phrases with no pid, identity
 or UUID. The `sample` and the log read are each bounded at 25 s, plus a 2 s
-kill grace; one cut off there, or that fails, is recorded as unread and changes
-no verdict. Frame names
+kill grace; one cut off there is recorded as still running after 25 s, one that
+exits non-zero by its exit status, and a `sample` that exits 0 having written
+nothing as such, so a wedged simulator host reads apart from a refusal; none
+changes a verdict. Frame names
 are cut to a readable form first: a Rust symbol's trailing `::h<16 hex>` hash
 (`sample` prints Rust symbols demangled but hashed) is dropped, a Swift
 argument-label list `(a:b:)` is written `(a b)`, and any unbroken run of 32 or
