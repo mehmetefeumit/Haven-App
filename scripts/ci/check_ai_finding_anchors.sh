@@ -36,11 +36,13 @@
 # is made of, not the mutable tree sitting on top of it. A file the model created
 # does not exist there; a line the model rewrote still holds what it held at
 # checkout. The same flag turns on a second, independent bound — the tree must
-# still equal `<ref>` (modulo `--scratch-prefix`, the one path the reviewer is
-# asked to write, and `--restore-ref`, the config the review action itself puts
-# back) — and if it does not, EVERY finding from that run is demoted
-# and the report says so. The two are deliberately redundant: the first makes a
-# fabricated citation impossible to anchor, the second makes the attempt visible.
+# still equal `<ref>` wherever git does not ignore it (modulo `--scratch-prefix`,
+# the one path the reviewer is asked to write, and `--restore-ref`, the config
+# the review action itself puts back) — and if it does not, EVERY finding from
+# that run is demoted and the report says so. The two are deliberately
+# redundant: the first makes a fabricated citation impossible to anchor, the
+# second makes the attempt visible. A write to an ignored path is not seen, and
+# the first does not depend on seeing it.
 # A prompt telling the model to write one file is advice; these are the
 # enforcement.
 #
@@ -149,7 +151,12 @@ SCRATCH_PREFIX=""
 # src/github/operations/restore-config.ts). That write is the action's, not the
 # reviewer's, so a path at or under one of these that matches RESTORE_REF exactly
 # is not tree drift. The tag floats: a path the action starts restoring is
-# reported as drift until it is added here, never silently excused.
+# reported as drift until it is added here, never silently excused. The same
+# holds wherever the restore differs from RESTORE_REF: for an author without
+# write access on a pull request into a branch other than the default, the
+# action takes these from the default branch and restores further paths
+# (`.npmrc`, `bunfig.toml`, `node_modules`, …), and a `.gitattributes` filter or
+# line-ending conversion can rewrite a list path on checkout — all reported.
 ACTION_RESTORED_PATHS=(.claude .mcp.json .claude.json .gitmodules .ripgreprc CLAUDE.md CLAUDE.local.md AGENTS.md .husky)
 RESTORE_REF=""
 
@@ -290,8 +297,8 @@ restored_entry() {
 
 # matches_restore_ref <root> <rel> — <rel> is in the tree exactly as RESTORE_REF
 # holds it: absent from both, or a regular file with the same bytes and the same
-# executable bit. Whatever cannot be read, the ref included, is a mismatch, so a
-# failure here reports drift instead of excusing it.
+# executable bit. A ref that does not resolve is a mismatch, so a failure here
+# reports drift instead of excusing it.
 matches_restore_ref() {
   local root="$1" rel="$2" entry mode oid path="$1/$2" want=100644
   [[ -n "${RESTORE_REF}" ]] || return 1
@@ -997,7 +1004,7 @@ MD
     success 'Demoted — did not verify (1)' 'reviewer modified the tree' 'Findings (0)'
 
   # -------------------------------------------------------------------------
-  # (29)-(37) THE ACTION'S OWN RESTORE. Before the reviewer starts, the action
+  # (29)-(38) THE ACTION'S OWN RESTORE. Before the reviewer starts, the action
   # replaces ACTION_RESTORED_PATHS with the base branch's version. That must not
   # read as the reviewer having written — on a pull request that changes
   # CLAUDE.md it voided every finding with a false accusation — and excusing it
@@ -1110,6 +1117,16 @@ MD
   _case "a restore with an unreadable base ref is drift" 1 \
     "${anchored_finding}" success 'working tree was modified' '`AGENTS.md`' '`CLAUDE.md`' \
     '`.claude/added.json`' '!review action replaced'
+
+  # (38) A symlink is not the restored file, even to one holding the base
+  #      branch's exact bytes from outside the repository.
+  RESTORE_REF="refs/remotes/origin/main"
+  _pr_checkout; _action_restore CLAUDE.md
+  git -C "${rroot}" show "${RESTORE_REF}:CLAUDE.md" > "${tmp}/base-claude.md"
+  rm -f "${rroot}/CLAUDE.md"
+  ln -s "${tmp}/base-claude.md" "${rroot}/CLAUDE.md"
+  _case "a symlink to the base branch's bytes is drift" 1 \
+    "${anchored_finding}" success 'Paths that moved: `CLAUDE.md`$' '!review action replaced'
 
   if (( fails )); then
     fail_msg "self-test failed — this verifier cannot be trusted until it is fixed"

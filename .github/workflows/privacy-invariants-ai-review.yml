@@ -46,9 +46,10 @@
 # paths off disk, and it separately requires the tree to still match that commit
 # outside the reviewer's scratch directory (`--scratch-prefix`) and the config
 # the action itself restores from the base branch (`--restore-ref`), demoting
-# every finding of a run that wrote anywhere else. The prompt below asks for the
-# same thing in words; those two checks are what enforce it, and only one of
-# them has to hold.
+# every finding of a run that wrote anywhere else git does not ignore — a write
+# it does not see still cannot anchor a quote, as anchoring never reads the
+# tree. The prompt below asks for the same thing in words; those two checks are
+# what enforce it, and only one of them has to hold.
 #
 # Empty, absent, unparseable or failed model output is NEUTRAL — never a pass
 # claim ("no problems found" is a statement this layer cannot support) and never
