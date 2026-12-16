@@ -135,20 +135,24 @@ note() { printf '%s\n' "$*" >>"${SUMMARY_LOG}"; }
 # ---------------------------------------------------------------------------
 
 # run_bounded <secs> <grace secs> <log> <cmd>... — the command's status, or 124
-# when it outlived <secs> (SIGTERM, then SIGKILL after <grace secs>). No
-# `shift`: the lane budget reads the bound from the caller's argument.
+# when it was still running at <secs> (SIGTERM, then SIGKILL after <grace
+# secs>; 124 even when the SIGTERM ends it). No `shift`: the lane budget reads
+# the bound from the caller's argument.
 run_bounded() {
   local secs="$1" grace_secs="$2" log="$3" pid rc=0
   "${@:4}" >>"${log}" 2>&1 &
   pid=$!
   local deadline=$(( SECONDS + secs ))
   while (( SECONDS < deadline )); do
-    if ! kill -0 "${pid}" 2>/dev/null; then
-      wait "${pid}" || rc=$?
-      return "${rc}"
-    fi
+    kill -0 "${pid}" 2>/dev/null || break
     sleep 1
   done
+  # The last poll's sleep can carry the clock past the deadline after the
+  # command exited: only one still running now has outlived its bound.
+  if ! kill -0 "${pid}" 2>/dev/null; then
+    wait "${pid}" || rc=$?
+    return "${rc}"
+  fi
   kill -TERM "${pid}" 2>/dev/null || true
   local grace=$(( SECONDS + grace_secs ))
   while (( SECONDS < grace )); do
@@ -899,7 +903,7 @@ for devs in json.load(sys.stdin)["devices"].values():
 # ---------------------------------------------------------------------------
 run_self_test() {
   local tmp ran=0 fail=0
-  local -r SELF_TEST_FIXTURES=77
+  local -r SELF_TEST_FIXTURES=79
   tmp="$(mktemp -d)"
   # shellcheck disable=SC2064
   trap "rm -rf '${tmp}' '${OUT_DIR}'" RETURN
@@ -1056,6 +1060,41 @@ python3 -I -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.
 EOF
   chmod +x "${tmp}/bin/"*
   mkfifo "${tmp}/sim/never"
+
+  # (0) run_bounded itself, on a clock its `sleep` moves a minute past the
+  #     bound: in a shell of its own, so this script never sets SECONDS
+  #     (check_e2e_lane_budget.sh then reads no wall-clock loop in it). The
+  #     command is held on a FIFO, so the first poll finds it running; with
+  #     RELEASE_ONCE that poll's sleep lets it exit and waits until it is gone.
+  mkfifo "${tmp}/release"
+  _bounded() { # [env assignments...] — RC from run_bounded 2 1 on a command that returns 7
+    RC=0
+    env RELEASE="${tmp}/release" "$@" bash -c "set -euo pipefail; $(declare -f run_bounded)"'
+      held() { read -r _ <"${RELEASE}"; return "$1"; }
+      sleep() {
+        if [[ -n "${RELEASE_ONCE:-}" ]]; then
+          RELEASE_ONCE=""
+          printf "\n" >"${RELEASE}"
+          while kill -0 "$!" 2>/dev/null; do :; done
+        fi
+        SECONDS=$(( SECONDS + 60 ))
+      }
+      run_bounded 2 1 /dev/null held 7' || RC=$?
+  }
+  _bounded RELEASE_ONCE=1
+  ran=$((ran + 1))
+  if (( RC == 7 )); then
+    printf '  PASS a command that exited in the poll that crossed its bound keeps its own status\n'
+  else
+    printf 'SELF-TEST FAIL: a command that exited in the poll that crossed its bound keeps its own status (got rc %s)\n' "${RC}" >&2; fail=1
+  fi
+  _bounded
+  ran=$((ran + 1))
+  if (( RC == 124 )); then
+    printf '  PASS a command still running past its bound is stopped as 124\n'
+  else
+    printf 'SELF-TEST FAIL: a command still running past its bound is stopped as 124 (got rc %s)\n' "${RC}" >&2; fail=1
+  fi
 
   # --- fixtures ----------------------------------------------------------
   # A `sample` report of a launch held on the main thread, in its own layout:
