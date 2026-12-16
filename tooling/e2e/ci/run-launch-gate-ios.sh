@@ -526,7 +526,7 @@ app_main_thread() { # <leg>
     note "leg $1: the app was not running after the test"
     return 0
   fi
-  # Which of the three it was tells a wedged simulator host from a refusal.
+  # Which of the three it was tells a read that never finished from a refusal.
   run_bounded "${DIAG_SECS}" "${DIAG_GRACE_SECS}" /dev/null sample "${pid}" 1 -mayDie -file "${out}" || rc=$?
   if (( rc == 124 )); then
     note "leg $1: the app was running after the test; sample was still running after ${DIAG_SECS} s"
@@ -914,7 +914,7 @@ for devs in json.load(sys.stdin)["devices"].values():
 # ---------------------------------------------------------------------------
 run_self_test() {
   local tmp ran=0 fail=0
-  local -r SELF_TEST_FIXTURES=82
+  local -r SELF_TEST_FIXTURES=83
   tmp="$(mktemp -d)"
   # shellcheck disable=SC2064
   trap "rm -rf '${tmp}' '${OUT_DIR}'" RETURN
@@ -1409,14 +1409,18 @@ EOF2
     '^leg upgrade-source: the simulator.s log was still being read after 2 s$' \
     'did not onboard offline: it cannot be the upgrade source'
 
-  # (6e) A sample and a log read that exit non-zero say their status, even
-  #      over a sample written; one that exits 0 having written nothing says so.
+  # (6e) A sample and a log read that exit non-zero say their status, over a
+  #      sample written or none; one that exits 0 having written nothing says so.
   _run FAKE_XCB_MODE=fail FAKE_XCB_ONLY=testFreshInstallThenColdRelaunch FAKE_APP_PID=4242 FAKE_DIAG_EXIT=3
   _case "a sample and a log read that exit non-zero say their status" 1 \
     '^sample 4242$' '^log show ' \
     '^leg fresh: the app was running after the test; sample exited 3$' \
     '^leg fresh: the simulator.s log read exited 3$'
   _absent "a sample that exited non-zero is not summarised" 'heaviest path'
+  _run FAKE_XCB_MODE=fail FAKE_XCB_ONLY=testFreshInstallThenColdRelaunch FAKE_APP_PID=4242 FAKE_SAMPLE=/dev/null FAKE_DIAG_EXIT=5
+  _case "a sample that exits non-zero having written nothing says its status" 1 \
+    '^leg fresh: the app was running after the test; sample exited 5$' \
+    '^leg fresh: the simulator.s log read exited 5$'
   _run FAKE_XCB_MODE=fail FAKE_XCB_ONLY=testFreshInstallThenColdRelaunch FAKE_APP_PID=4242 FAKE_SAMPLE=/dev/null
   _case "a sample that exits 0 having written nothing says so" 1 \
     '^sample 4242$' '^leg fresh: the app was running after the test; sample wrote nothing$' \
