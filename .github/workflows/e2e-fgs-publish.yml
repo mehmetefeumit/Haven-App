@@ -256,8 +256,8 @@ jobs:
       #     (Phase 4's own broadcast barrier, BARRIER_TIMEOUT_SECS, runs
       #     inside the drive, so the drive's bound already covers it)
       #   the sampler's stop, 3 x SAMPLE_PERIOD_SECS                  3 x 5 =  15
-      #   the system_server reads around the drive, 2 x
-      #     SYSTEM_SERVER_READ_SECS, and the settle after it,
+      #   system-server-lib.sh: the system_server reads around the drive,
+      #     2 x SYSTEM_SERVER_READ_SECS, and the settle after it,
       #     SYSTEM_SERVER_SETTLE_SECS + 1 + SYSTEM_SERVER_READ_SECS
       #                                                 10 + 20 + 1 + 5 =   36
       #                                                      = 1595 s = 26m35s
