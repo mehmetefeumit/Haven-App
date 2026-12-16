@@ -32,11 +32,13 @@
 # marker between the ARM and the return (C6: `[MapShell] pause: background
 # handoff branch`) — the precondition of root cause A, true before and after
 # the fix — and reads the grace marker (`[MapShell] handoff grace: ended by
-# <cause>`): a grace that EXPIRED although Haven was away for less than the
-# grace minus a margin is a product failure. "Away" is measured from just
-# before the thumbnail tap to MainActivity seen resumed — an upper bound, since
-# the grace starts at the pause uCrop causes after that tap — so a slow runner
-# that sees uCrop late can only lengthen it, never fake an early expiry.
+# <cause>`), waited for briefly; the pause marker is read only after that wait,
+# since adb logcat can land both in the capture after the return. A grace that
+# EXPIRED although Haven was away for less than the grace minus a margin is a
+# product failure. "Away" is measured from just before the thumbnail tap to
+# MainActivity seen resumed — an upper bound, since the grace starts at the
+# pause uCrop causes after that tap — so a slow runner that sees uCrop late can
+# only lengthen it, never fake an early expiry.
 #
 # Verdicts (one `::error::` line names the round and the selector):
 #   0  the drive passed and every round it armed was played and recorded
@@ -180,9 +182,14 @@ play_round() {
     watch_verdict "${rc}" "round ${round} (${kind}): ${PP_MSG}"
     return "${rc}"
   fi
+  # The pause marker is read only after the grace marker's wait: both reach
+  # the capture through adb logcat, late on a slow runner, and a read as Haven
+  # resumed called a round that paused `pause=no` (run 49494517604). MapShell
+  # prints it in the synchronous run that opens the grace, so a grace marker in
+  # the capture has it before it; with none, it had the same wait.
+  [[ "${kind}" != pick ]] || cause="$(grace_cause "${offset}")"
   if since_has "${offset}" "${PAUSE_MARKER}"; then pause=yes; fi
   if [[ "${kind}" == pick ]]; then
-    cause="$(grace_cause "${offset}")"
     record "round=${round} act=pick picker=${PP_PICKER} ucrop=${PP_UCROP} pause=${pause} grace=${cause} dwell=${PP_DWELL}s focus=${PP_FOCUS_WAIT}s"
     if [[ "${pause}" == no ]]; then
       watch_verdict 2 "round ${round} (pick): MapShell never took its Android pause branch between the ARM and the return, so root cause A's precondition (background sharing on at the pause) was not exercised"
@@ -368,7 +375,7 @@ main() {
 # for Haven to be back and for the sidecar's record of the round. Bounds are
 # shrunk through the PHOTO_* overrides only.
 # ---------------------------------------------------------------------------
-readonly SELF_TEST_FIXTURES=72
+readonly SELF_TEST_FIXTURES=77
 
 _st_stub_adb() { # <bin dir>
   cat > "$1/adb" <<'STUB'
@@ -380,7 +387,13 @@ PKG=com.oblivioustech.haven
 get() { cat "${S}/$1" 2>/dev/null || true; }
 # Every change of screen is a new window: its focus starts over (focus_of).
 put() { printf '%s\n' "$2" > "${S}/$1"; [[ "$1" != screen ]] || printf '%s\n' "$(( $(get gen) + 1 ))" > "${S}/gen"; }
-log() { printf '11-16 12:00:00.000  4242  4242 I flutter : %s\n' "$1" >> "${PHOTO_UI_LOGCAT}"; }
+# The app's lines (the pause and grace markers). STUB_MARKERS_LATE holds them
+# for the stub sleep: a slow logcat pipe lands them after the host's next read.
+log() {
+  local to="${PHOTO_UI_LOGCAT}"
+  [[ -z "${STUB_MARKERS_LATE:-}" ]] || to="${S}/late"
+  printf '11-16 12:00:00.000  4242  4242 I flutter : %s\n' "$1" >> "${to}"
+}
 pnode() { printf '<node index="0" text="" resource-id="%s" class="android.widget.ImageView" package="%s" content-desc="%s" clickable="true" enabled="true" bounds="%s"/>' "$2" "$1" "$3" "$4"; }
 # The screen as the host sees it. STUB_UCROP_LATE_SECS keeps the picker in
 # front that long after the thumbnail tap, as a slow device would.
@@ -568,6 +581,14 @@ esac
 exit 0
 STUB
   chmod +x "$1/adb"
+  # The host's first wait after the app's lines were held is when they land;
+  # the stub drive waits on STUB_REAL_SLEEP, so only the runner's waits do it.
+  cat > "$1/sleep" <<'STUB'
+#!/usr/bin/env bash
+if [[ -s "${STUB}/late" ]]; then cat "${STUB}/late" >> "${PHOTO_UI_LOGCAT}"; : > "${STUB}/late"; fi
+exec "${STUB_REAL_SLEEP}" "$@"
+STUB
+  chmod +x "$1/sleep"
 }
 
 # The Dart side: arms each round in turn, opens the picker as the app's tap
@@ -589,7 +610,7 @@ back() { # Haven resumed again, within a bound; failed at once once the sidecar 
     [[ "$(cat "${S}/screen" 2>/dev/null)" == main ]] && return 0
     vrc="$(cut -f1 "${PHOTO_UI_WORK}/verdict" 2>/dev/null || true)"
     [[ -z "${vrc}" || "${vrc}" == 0 ]] || return 1
-    sleep 0.1
+    "${STUB_REAL_SLEEP}" 0.1
   done
   return 1
 }
@@ -597,7 +618,7 @@ recorded() { # the sidecar's record of round $1, within a bound
   local deadline=$(( SECONDS + 20 ))
   while (( SECONDS < deadline )); do
     [[ -e "${S}/files/pp_recorded_$1" ]] && return 0
-    sleep 0.1
+    "${STUB_REAL_SLEEP}" 0.1
   done
   return 1
 }
@@ -621,7 +642,8 @@ DRIVE
 }
 
 self_test() {
-  local tmp fails=0 ran=0 rc out
+  local tmp fails=0 ran=0 rc out real_sleep
+  real_sleep="$(command -v sleep)"
   tmp="$(mktemp -d)"
   # shellcheck disable=SC2064
   trap "rm -rf '${tmp}'" RETURN
@@ -640,7 +662,7 @@ self_test() {
     rc=0
     out="$(env PATH="${tmp}/bin:${PATH}" STUB="${tmp}/stub" \
       PHOTO_UI_LOGCAT="${tmp}/stub/logcat.log" PHOTO_UI_SIDECAR_LOG="${tmp}/stub/sidecar.log" PHOTO_UI_WORK="${tmp}/work" \
-      PHOTO_UI_NEEDLE_DIR="${tmp}/needles" \
+      PHOTO_UI_NEEDLE_DIR="${tmp}/needles" STUB_REAL_SLEEP="${real_sleep}" \
       PHOTO_SETTLE_SECS=2 PHOTO_STORAGE_SECS=2 PHOTO_MEDIA_SECS=2 PHOTO_PICKER_SECS=3 PHOTO_UCROP_SECS=3 PHOTO_RETURN_SECS=3 PHOTO_UI_GRACE_MARKER_SECS=2 PHOTO_UI_JOIN_SECS=10 \
       HAVEN_LOGSCAN=true HAVEN_LOGSCAN_BIN="${LOGSCAN_FAKE_BIN}" FAKE_SEAL_ARGV="${tmp}/seal.argv" \
       GITHUB_RUN_ID="photo-ui-self-test-$$-${ran}" GITHUB_RUN_ATTEMPT=1 "$@" \
@@ -681,6 +703,15 @@ self_test() {
   fi
   _scenario "a pick round without MapShell's pause branch is a harness failure (precondition unmet)" 2 STUB_NO_PAUSE=1
   _has "…naming the precondition" "MapShell never took its Android pause branch"
+  # CI run 49494517604: both markers reached the capture only after Haven was
+  # seen back, and the pause marker, read once then, recorded a paused round
+  # `pause=no grace=resumed`. The grace wait's bound is raised so its first
+  # sleep, where the stub lands them, is followed by another read.
+  _scenario "markers that reach the capture after Haven is seen back still prove the pause" 0 STUB_MARKERS_LATE=1 PHOTO_UI_GRACE_MARKER_SECS=10
+  _has "…each pick recorded as paused" "round=2 act=pick picker=photopicker-rid ucrop=rid pause=yes grace=resumed"
+  _scenario "a grace marker landing late without a pause marker is still the precondition unmet" 2 STUB_MARKERS_LATE=1 STUB_NO_PAUSE=1 PHOTO_UI_GRACE_MARKER_SECS=10
+  _has "…recorded as such" "round=1 act=pick picker=photopicker-rid ucrop=rid pause=no grace=resumed"
+  _has "…and named as the precondition" "MapShell never took its Android pause branch"
   _scenario "a grace that expired while uCrop was in front briefly is a product failure" 1 STUB_GRACE=expired
   _has "…naming the dwell" "the excursion grace expired though Haven was away for at most"
   # A slow device: uCrop seen 6 s after the thumbnail tap. The dwell runs from
