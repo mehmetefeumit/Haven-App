@@ -2094,7 +2094,8 @@ and the differences are recorded with them):
   `note_delivery_gap()` on a wedged worker), an **uncapped** wait for in-flight publishes (Rule 13),
   `client.disconnect()`, then `terminate_all_relays()` re-asserting until the pool proves quiet,
   after which the radio-off watch cuts and counts any relay that comes back up
-  (`unrequested_connections`). Each publish tick then runs exactly ONE bounded burst on one chain
+  (`unrequested_connections`) — since 2026-12-15 only a dial already in flight at the pause can, because
+  the live pools run no retry of their own and the session re-dials only while live (L-145). Each publish tick then runs exactly ONE bounded burst on one chain
   (`BackgroundBurstCoordinator`): open every REQ at its persisted cursor → wait for the stored
   replay per `(relay, subscription)` endpoint → one GPS fix → publish the due circles staggered →
   fold any due KeyPackage/relay-list maintenance onto the warm publish pool → settle → pause →
@@ -2205,7 +2206,8 @@ would hide the very confusion this block exists to prevent:
 - **Host (not a device).** `the_publish_socket_sleeps_after_a_burst_and_wakes_for_the_next`
   (`haven-core/src/relay/manager.rs`, against `nostr-relay-builder`'s `LocalRelay`) waits on a real
   socket's `RelayStatus::Sleeping` transition, which is where the idle-close window comes from; the
-  upstream disconnect-notify strand reproduced 48/150 under 2× oversubscription and 0/300 idle; a
+  upstream disconnect-notify strand reproduced 48/150 under 2× oversubscription and 0/300 idle (a shape
+  that needs the pool's retry, which the live pools no longer run — L-145); a
   first-shipped `run_repair` gate busy-spun 726,416 iterations in a ~2 s test. **The FGS roster
   figures that motivated P5's anchor fix are COMPUTED, not observed — and they are a COMMENT about
   the RETIRED configuration, not an output of the live model** (attribution corrected 2026-09-09;
@@ -2282,10 +2284,14 @@ row here for battery is not a power change, it is this document's incident with 
   time (`maintenance_scheduler_provider_test.dart::the health tick is never armed while the engine
   is paused`) — a tick landing mid-burst would have repaired through the FOREGROUND entry and left
   standing REQs plus a 96 h `#p` replay at a non-publish instant, which is this phase undoing
-  itself. P4 also inherits a new instance of C3's shape from the pinned crate:
-  `InnerRelay::disconnect` notifies before it stores `Terminated`, so a connection task can re-open
-  a real socket over the pause and hold it with 55 s pings. Haven cannot make that impossible; what
-  is promised is that none survives, by the radio-off watch that cuts and counts it
+  itself. P4 also inherited a new instance of C3's shape from the pinned crate:
+  `InnerRelay::disconnect` notifies before it stores `Terminated`, so a connection task could
+  re-open a real socket over the pause on its retry and hold it with 55 s pings. Since 2026-12-15
+  the engine and inbox pools run no retry (`reconnect(false)`; the session re-dials a relay whose
+  connection ended, only while live — L-145, `every_live_relay_is_registered_without_the_pools_retry`,
+  `no_live_relay_dials_after_a_pause_whatever_its_task_was_doing`), so what remains is a dial already
+  in flight at the pause, whose socket its own task closes at its first poll. The radio-off watch
+  cuts and counts one whose relay object the pool still holds
   (`a_socket_re_opened_while_the_radio_is_off_is_cut_and_counted`,
   `LiveSyncCore::unrequested_connections`) — a non-zero count is the honest reading of the promise,
   not a contradiction of it.

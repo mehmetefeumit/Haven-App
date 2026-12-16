@@ -33,8 +33,9 @@ use haven_core::nostr::mls::types::UNRESOLVABLE_INPUT_MAX_AGE_SECS;
 use haven_core::profile::{PROFILE_BATCH_DEADLINE, PROFILE_MAX_RELAY_RANK, PROFILE_OWN_READ_BOUND};
 use haven_core::relay::live_sync::config::{
     delivery_silence_window_secs, BACKOFF_JITTER_FRACTION_BP, BACKOFF_MAX_SECS,
-    BURST_BACKLOG_WAIT_SECS, COMMIT_SETTLE_WINDOW_SECS, SUBSCRIBE_CONNECT_WAIT_SECS,
-    SUBSCRIBE_MAX_ATTEMPTS, SUBSCRIBE_RETRY_WAIT_SECS,
+    BURST_BACKLOG_WAIT_SECS, COMMIT_SETTLE_WINDOW_SECS, REDIAL_JITTER_SECS,
+    REDIAL_MAX_INTERVAL_SECS, SUBSCRIBE_CONNECT_WAIT_SECS, SUBSCRIBE_MAX_ATTEMPTS,
+    SUBSCRIBE_RETRY_WAIT_SECS,
 };
 use haven_core::relay::GROUP_RESUBSCRIBE_BUFFER_SECS;
 
@@ -60,23 +61,33 @@ pub fn subscribe_ladder() -> Duration {
     )
 }
 
-/// How long the relay pool may take to get a dropped socket back.
+/// The timeout of one dial of a relay, in seconds.
 ///
-/// `MAX_RETRY_INTERVAL + max(JITTER_RANGE) + DEFAULT_CONNECTION_TIMEOUT`
-/// = `60 + 3 + 60` seconds, from `nostr-relay-pool-0.44.3/src/relay/constants.rs:23`,
-/// `:24` and `:12`.
+/// nostr-relay-pool 0.44.3's `DEFAULT_CONNECTION_TIMEOUT`
+/// (`src/relay/constants.rs:12`), which the connection task `Relay::connect()`
+/// spawns hands to its one `_try_connect` (`src/relay/inner.rs:713`).
 ///
 /// # Why this one is a literal and the grep step is its control
 ///
-/// All three of those constants are `pub(super)`, so no expression in this crate
-/// can name them: the value is written out here with the citation above it. A
-/// test that re-computed `60 + 3 + 60` would be asserting this file against
-/// itself, which is why the `soak-tooling` job's grep of the vendored
-/// `constants.rs` — not a unit test — is what actually holds this honest. The
-/// in-crate case exists only so `--self-test` enumerates every bound.
+/// The constant is `pub(super)`, so no expression in this crate can name it:
+/// the value is written out here with the citation above it. A test that
+/// restated `60` would be asserting this file against itself, which is why the
+/// `soak-tooling` job's grep of the vendored source — not a unit test — is what
+/// holds it, and that grep also pins that the dial still passes this timeout.
+pub const POOL_DIAL_TIMEOUT_SECS: u64 = 60;
+
+/// How long a live relay may take to get a dropped socket back.
+///
+/// `REDIAL_MAX_INTERVAL_SECS + REDIAL_JITTER_SECS +` [`POOL_DIAL_TIMEOUT_SECS`]
+/// = `60 + 3 + 60` seconds. The engine and inbox pools run no retry of their
+/// own (`reconnect(false)`); the session re-dials a relay whose connection
+/// ended after at most the capped wait moved by its jitter
+/// (`haven-core/src/relay/live_sync/repair.rs` `redial_delay`), and that dial
+/// takes at most the pool's dial timeout. The first two terms are haven-core's
+/// public constants and move with it; the third is the one literal.
 #[must_use]
 pub const fn pool_reconnect() -> Duration {
-    Duration::from_secs(123)
+    Duration::from_secs(REDIAL_MAX_INTERVAL_SECS + REDIAL_JITTER_SECS + POOL_DIAL_TIMEOUT_SECS)
 }
 
 /// What ONE publish costs when the relay is reachable and its `OK` never
@@ -88,7 +99,7 @@ pub const fn pool_reconnect() -> Duration {
 /// pinned by that crate's own
 /// `publish_with_retry_pays_the_backoff_between_attempts_and_never_after_the_last`).
 ///
-/// A literal with its citation for exactly [`pool_reconnect`]'s reason: all
+/// A literal with its citation for exactly [`POOL_DIAL_TIMEOUT_SECS`]'s reason: all
 /// three constants are private to their module, so no expression in this crate
 /// can name them and a test that recomputed `3 × 10 + 2 × 2` would be asserting
 /// this file against itself. The `soak-tooling` grep step against that source is
@@ -141,7 +152,7 @@ pub const fn fanout_resend_after_silence() -> Duration {
 /// [`withheld_publish_ladder`] would be waiting three attempts the product does
 /// not make.
 ///
-/// A literal with its citation for [`pool_reconnect`]'s reason: both constants
+/// A literal with its citation for [`POOL_DIAL_TIMEOUT_SECS`]'s reason: both constants
 /// are private to their module, so no expression in this crate can name them
 /// and a test that recomputed `1 × 5` would be asserting this file against
 /// itself. Two things hold it honest instead — haven-core carries its own
@@ -177,7 +188,7 @@ pub const fn faulted_location_send() -> Duration {
 ///
 /// `CONNECTION_TIMEOUT + PROFILE_PUBLISH_ACK_TIMEOUT` = 5 + 6 = **11 s**
 /// (`haven-core/src/relay/manager.rs:121`, `:193`). A literal with its
-/// citation for [`pool_reconnect`]'s reason: the relay manager's module is
+/// citation for [`POOL_DIAL_TIMEOUT_SECS`]'s reason: the relay manager's module is
 /// private, so no expression here can name them; the `soak-tooling` grep step
 /// is the control.
 #[must_use]
@@ -356,8 +367,8 @@ pub enum Recovery {
     /// Nothing was broken during the span: only the engine's own settle stands
     /// between the world and quiescence.
     Undisturbed,
-    /// A relay went away and came back, so the pool's own reconnect ladder and
-    /// the subscribe ladder behind it are in the path.
+    /// A relay went away and came back, so the session's re-dial and the
+    /// subscribe ladder behind it are in the path.
     Reconnect,
     /// A relay answered `CLOSED rate-limited:` or `auth-required:`, so Haven's
     /// jittered per-endpoint backoff is in the path.
@@ -470,6 +481,9 @@ pub fn quiescence(recovery: Recovery, tick: Duration) -> Duration {
 /// contract like every other finding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BoundDefect {
+    /// The pool reconnect no longer equals the session's capped re-dial wait,
+    /// its jitter and one dial's timeout.
+    PoolReconnect,
     /// The subscribe ladder no longer equals its connect-plus-retries sum.
     SubscribeLadder,
     /// The throttled backoff's floor is not below its ceiling, so the two
@@ -503,12 +517,13 @@ pub enum BoundDefect {
 
 /// Re-derives every bound from its source constant — the `--self-test` case.
 ///
-/// Five bounds have no re-derivation here — [`pool_reconnect`],
-/// [`withheld_publish_ladder`], [`location_publish_window`],
-/// [`profile_offer`] and [`key_package_round_trip`] — because their
+/// [`POOL_DIAL_TIMEOUT_SECS`], [`withheld_publish_ladder`],
+/// [`location_publish_window`], [`profile_offer`] and
+/// [`key_package_round_trip`] have no re-derivation here, because their
 /// source constants are private to their own modules (`pub(super)` in the
 /// pinned pool crate, plain `const` in `haven-core`'s relay manager), so a case
-/// would compare this file to itself. The `soak-tooling` grep step against
+/// would compare this file to itself; [`pool_reconnect`] is checked as their
+/// composition with haven-core's re-dial constants. The `soak-tooling` grep step against
 /// those sources is their control, as their docs say; what IS checked here is
 /// the relation between the publish ladders, which does not need any of those
 /// constants to be nameable.
@@ -521,6 +536,13 @@ pub enum BoundDefect {
 ///
 /// [`BoundDefect`] naming the first bound that no longer matches its source.
 pub fn self_check() -> Result<(), BoundDefect> {
+    if pool_reconnect()
+        != Duration::from_secs(REDIAL_MAX_INTERVAL_SECS)
+            + Duration::from_secs(REDIAL_JITTER_SECS)
+            + Duration::from_secs(POOL_DIAL_TIMEOUT_SECS)
+    {
+        return Err(BoundDefect::PoolReconnect);
+    }
     if subscribe_ladder()
         != Duration::from_secs(
             SUBSCRIBE_CONNECT_WAIT_SECS

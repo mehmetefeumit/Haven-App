@@ -45,10 +45,15 @@
 # live-sync engine's recovery story has three independent mechanisms and all
 # three were unexercised at runtime:
 #
-#   1. the relay pool's own reconnect + `resubscribe()` replay of the stored
-#      filters (nostr-relay-pool: 10 s retry adapting to 60 s);
+#   1. the session's own re-dial of a relay whose connection ended: the live
+#      pools never retry (`reconnect(false)`), so the repair task dials it
+#      again on a fresh relay object, 10 s stepping to 60 s with +/-3 s
+#      jitter, and re-issues its REQs from the `since` each was last asked
+#      (`RepairPlane::redial`; until 2026-12-15 this was the pool's own
+#      reconnect + `resubscribe()`);
 #   2. Haven's M8 subscription-health tick re-anchoring at the persisted
-#      cursor when a relay is `Disconnected` (+90 s, then every 15 min);
+#      cursor when a REQ the session expects is gone from the pool (+90 s,
+#      then every 15 min);
 #   3. `MapShell._healLiveSyncIfStopped` -> `LiveSyncResubscriber
 #      .ensureRunning()`, the ONLY thing that restarts an engine that
 #      `NostrSubscriptionService._onStreamClosed` tore down, on a jittered
@@ -151,7 +156,8 @@
 # airplane mode off hands Android a new default network, and the app re-dials
 # it 3 s later (`NetworkChangeReconnector`); before that, recovery waited on
 # the pool's 55 s ping or the 90-150 s heal. A receive that came back with no
-# re-dial line — through the heal or the pool — is a FINDING: the paths above
+# re-dial line — through the heal or the session's re-dial of a dropped relay
+# — is a FINDING: the paths above
 # all exist, and only the line says which one ran. The line is readable only
 # behind the drive's hold: `MapShell.dispose` cancels a settle still pending
 # without a trace, so the drive waits up to 60 s for the change it heard after
@@ -166,8 +172,8 @@
 # session there is nothing to re-dial, and the proof would be vacuous.
 #
 # Step 10 is about the other pool. The two now differ deliberately: the
-# ENGINE's client keeps `RelayOptions::default()` (ping on, reconnect on,
-# which is what recovery paths (1) and (2) above lean on), while the PUBLISH
+# ENGINE's client keeps the ping on with the pool's reconnect off
+# (`live_relay_options`; recovery path (1) above re-dials it), while the PUBLISH
 # pool is built with `.ping(false).reconnect(false).sleep_when_idle(true)`
 # and closes ~60-70 s after its last send. Nothing else in this lane touches
 # it, so an outage leaves its socket `Terminated` with no retry loop behind
@@ -763,8 +769,8 @@ the receive path."
 came back ('${MARK_RECEIVE_DEAD}'). The peer's post-outage location was \
 OK-acked by the relay and Alice never decrypted it, so a transient network \
 drop permanently ended live receive for the session. The drive's budget \
-covers ALL THREE recovery paths — the relay pool's own reconnect + \
-resubscribe (<=60s), the M8 subscription-health re-anchor, and MapShell's \
+covers ALL THREE recovery paths — the session's re-dial of a dropped \
+relay and re-issue of its REQs, the M8 subscription-health re-anchor, and MapShell's \
 90-150s self-heal including one doubled retry — so this is not a budget \
 that was too tight."
     else
@@ -840,8 +846,8 @@ back, and something slower did."
         ;;
       early)
         b9_note "the re-dial claim is UNPROVEN on this run: the peer event \
-surfaced before any '${MARK_REDIAL}' line, so the pool's own reconnect got \
-there first and the re-dial followed it."
+surfaced before any '${MARK_REDIAL}' line, so the session's own re-dial of \
+the dropped relay got there first and the network-change re-dial followed it."
         ;;
       absent)
         if [[ "${hold}" == settled ]]; then
@@ -961,10 +967,10 @@ publish pool survives an outage."
   fi
 
   # (11) EVIDENCE ONLY — which recovery mechanism this run exercised. An
-  #     engine that survived the outage recovered through the relay pool's
-  #     own reconnect; one that died needed MapShell's self-heal, which is
-  #     an order of magnitude slower and is the path that had no runtime
-  #     proof before this lane. Recorded, never asserted: both are correct
+  #     engine that survived the outage recovered through the session's
+  #     re-dial (the network change's or the repair task's); one that died
+  #     needed MapShell's self-heal, which is an order of magnitude slower
+  #     and is the path that had no runtime proof before this lane. Recorded, never asserted: both are correct
   #     outcomes and the lane must not pin an implementation detail.
   local engine_outage engine_recovered
   engine_outage="$(b9_marker_flag "${log}" "${MARK_ENGINE_OUTAGE}" 'running')"
@@ -973,7 +979,7 @@ publish pool survives an outage."
   if [[ -n "${engine_outage}" ]]; then
     if [[ "${engine_outage}" == "true" ]]; then
       b9_note "the live-sync engine SURVIVED the outage — recovery went \
-through the relay pool's reconnect/resubscribe, not MapShell's self-heal."
+through the session's re-dial and re-issue, not MapShell's self-heal."
     else
       b9_note "the live-sync engine was torn down during the outage, so \
 recovery required MapShell's 90-150s self-heal \
@@ -1738,8 +1744,9 @@ prescan=0 postscan=1}"
     fails=1
   fi
 
-  # (49) The same run as the hold makes it: the pool's reconnect won, the
-  #      re-dial settled and logged after the surfacing. Unproven, noted, green.
+  # (49) The same run as the hold makes it: the session's re-dial of the
+  #      dropped relay won, the network-change re-dial settled and logged
+  #      after the surfacing. Unproven, noted, green.
   _fixture_full "${tmp}/heldearly.log" "${hold_receive}"
   sed -i 's/12:01:35\.000/12:01:40.000/' "${tmp}/heldearly.log"
   _eq_case "a settled hold behind a late re-dial line is early" "early" \

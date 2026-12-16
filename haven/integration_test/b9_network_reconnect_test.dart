@@ -27,19 +27,20 @@
 /// different speeds. The lane's budget is sized to the SLOWEST, because
 /// which one fires is not under the test's control:
 ///
-///  1. **The relay pool's own reconnect.** `build_engine_client`
-///     (`haven-core/src/relay/live_sync/session.rs`) takes
-///     `RelayOptions::default()`, i.e. `reconnect: true` with a 10 s
-///     `DEFAULT_RETRY_INTERVAL` adapting up to a 60 s `MAX_RETRY_INTERVAL`
-///     (`nostr-relay-pool-0.44`). On reconnect, `post_connection` calls
-///     `resubscribe()`, which re-sends every stored filter VERBATIM — same
-///     subscription id, same `since` — so the relay replays whatever landed
-///     during the gap. `should_resubscribe` returns true after a drop
-///     because `connected_at > subscribed_at` once the socket has come back.
-///     This is the fast path: seconds to ~a minute.
+///  1. **The session's own re-dial.** The engine and inbox pools register
+///     every relay with `reconnect(false)` (`live_relay_options`,
+///     `haven-core/src/relay/live_sync/session.rs`), so the pool never
+///     retries; the repair task re-dials a relay whose connection ended,
+///     while the session is live, 10 s stepping to 60 s with ±3 s jitter
+///     (`RepairPlane::redial`), on a fresh relay object, then re-issues its
+///     REQs, each from the `since` it was last asked — a fresh object holds
+///     none for the pool's `resubscribe()` to replay — so the relay replays
+///     whatever landed during the gap. This is the fast path: seconds to ~a
+///     minute.
 ///  2. **Haven's M8 subscription-health tick.** `maintainSubscriptionHealth`
 ///     re-anchors every subscription at its persisted cursor via
-///     `resume_after_background` when any relay is `Disconnected`
+///     `resume_after_background` when a REQ the session expects is gone from
+///     the pool, not merely when a relay is down — mechanism 1 owns that
 ///     (`haven-core/src/relay/live_sync/health.rs`). Scheduled by
 ///     `maintenanceSchedulerProvider` at +90 s and then every 15 minutes
 ///     (`subscriptionHealthInterval`).
@@ -69,8 +70,9 @@
 ///
 /// ## The two relay pools are configured DIFFERENTLY, so both are checked
 ///
-/// All three mechanisms above are about the ENGINE's client, which keeps
-/// `RelayOptions::default()` — ping on, reconnect on. The PUBLISH pool
+/// All three mechanisms above are about the ENGINE's client, whose relays
+/// keep the ping on with the pool's reconnect off (`live_relay_options`),
+/// re-dialled by the session instead. The PUBLISH pool
 /// (`RelayManager`, `publish_relay_options()`) does not: keepalives off,
 /// `reconnect(false)`, `sleep_when_idle(true)` with a 10 s idle timeout, so
 /// its socket closes ~60–70 s after the last send and an outage leaves it
@@ -473,8 +475,8 @@ const Duration _restoreObserveTimeout = Duration(seconds: 120);
 
 /// How long the outage is held once observed.
 ///
-/// Long enough that the relay pool has certainly failed at least one
-/// reconnect attempt (`DEFAULT_RETRY_INTERVAL` 10 s) and that a `PING_INTERVAL`
+/// Long enough that the session has certainly failed at least one re-dial
+/// (`REDIAL_INTERVAL_SECS` 10 s, ±3 s) and that a `PING_INTERVAL`
 /// (55 s) has elapsed, so the socket is declared dead by the pool's own
 /// liveness path even in the case where the OS did not tear the socket down.
 /// Kept short enough that at most ONE `MapShell` heal tick (90–150 s) can be
@@ -495,7 +497,7 @@ const Duration _recoveryBudget = Duration(seconds: 330);
 /// The settle (3 s), the pause's four bounded steps (4 × 10 s), one
 /// leftover-REQ sweep step (10 s) and the open's connect wait (5 s) are 58 s.
 /// Not priced: the Rule-13 drain the re-dial waits behind, which is uncapped,
-/// the open's `reconcile_routing`, `rebuild_stalled_relays` and
+/// the open's `reconcile_routing`, `rebuild_ended_relays` and
 /// `register_and_subscribe`, and a trailing re-dial; any of them running out
 /// is [kRedialNotSettledMarker].
 const Duration _redialHoldBudget = Duration(seconds: 60);

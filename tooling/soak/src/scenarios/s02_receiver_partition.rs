@@ -10,7 +10,7 @@
 //! # A partition is a dropped frame, not a dropped socket
 //!
 //! `Fault::DropClass` withholds one class of server→client `EVENT` frame on one
-//! device's own endpoint. No socket closes, so the pool's reconnect ladder is
+//! device's own endpoint. No socket closes, so the session's re-dial is
 //! genuinely not in the path: both arms recover from `Undisturbed`, and
 //! `partitioned-receiver` pays `resubscribes` for the one thing it does to
 //! recover — a pause and a resume, which re-issues every REQ from the persisted

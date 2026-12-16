@@ -28,8 +28,9 @@ use haven_core::nostr::mls::types::{GroupId, UNRESOLVABLE_INPUT_MAX_AGE_SECS};
 use haven_core::relay::fanout::{FanoutClock as _, WallClock};
 use haven_core::relay::live_sync::config::{
     BACKOFF_JITTER_FRACTION_BP, BACKOFF_MAX_SECS, BURST_BACKLOG_WAIT_SECS,
-    COMMIT_SETTLE_WINDOW_SECS, DELIVERY_SILENCE_RETENTION_MULTIPLE, SUBSCRIBE_CONNECT_WAIT_SECS,
-    SUBSCRIBE_MAX_ATTEMPTS, SUBSCRIBE_RETRY_WAIT_SECS,
+    COMMIT_SETTLE_WINDOW_SECS, DELIVERY_SILENCE_RETENTION_MULTIPLE, REDIAL_JITTER_SECS,
+    REDIAL_MAX_INTERVAL_SECS, SUBSCRIBE_CONNECT_WAIT_SECS, SUBSCRIBE_MAX_ATTEMPTS,
+    SUBSCRIBE_RETRY_WAIT_SECS,
 };
 use haven_core::relay::GROUP_RESUBSCRIBE_BUFFER_SECS;
 use tokio::time::{Instant, MissedTickBehavior};
@@ -238,10 +239,17 @@ fn bounds_are_the_products_own_constants_recomputed() {
         "the one LOWER bound in the table, and the only thing that tells the two \
          ClosedKind arms apart"
     );
-    // `pool_reconnect` has no case here on purpose: its three constants are
-    // `pub(super)` in the pinned pool crate, so a test could only compare this
-    // crate to itself. The soak-tooling grep of the vendored `constants.rs` is
-    // its control, and `self_check` covers everything that CAN be re-derived.
+    // `pool_reconnect` is the session's capped re-dial wait, its jitter and one
+    // dial's timeout. The timeout is `pub(super)` in the pinned pool crate, so
+    // it is named through the rig's literal, whose control is the soak-tooling
+    // grep of the vendored source.
+    assert!(
+        bounds::pool_reconnect()
+            == Duration::from_secs(REDIAL_MAX_INTERVAL_SECS)
+                + Duration::from_secs(REDIAL_JITTER_SECS)
+                + Duration::from_secs(bounds::POOL_DIAL_TIMEOUT_SECS),
+        "a pool reconnect is the capped re-dial wait, its jitter and one dial"
+    );
     assert!(
         bounds::pool_reconnect() > bounds::subscribe_ladder(),
         "a pool reconnect is the slowest term in any recovery path"
