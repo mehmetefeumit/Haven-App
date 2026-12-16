@@ -44,10 +44,11 @@
 # be published as verified. The verifier is therefore pointed at the commit
 # (`--source-ref HEAD`), reading blobs out of the object database rather than
 # paths off disk, and it separately requires the tree to still match that commit
-# outside the reviewer's scratch directory (`--scratch-prefix`), demoting every
-# finding of a run that wrote anywhere else. The prompt below asks for the same
-# thing in words; the two flags are what enforce it, and only one of them has to
-# hold.
+# outside the reviewer's scratch directory (`--scratch-prefix`) and the config
+# the action itself restores from the base branch (`--restore-ref`), demoting
+# every finding of a run that wrote anywhere else. The prompt below asks for the
+# same thing in words; those two checks are what enforce it, and only one of
+# them has to hold.
 #
 # Empty, absent, unparseable or failed model output is NEUTRAL — never a pass
 # claim ("no problems found" is a statement this layer cannot support) and never
@@ -441,13 +442,18 @@ jobs:
           # checkout supplies no evidence. `--scratch-prefix` names the one path
           # it was asked to write; a run that wrote anywhere else has every
           # finding demoted, with the paths named in the posted comment.
+          # `--restore-ref` excuses the action's own write: on a pull request it
+          # fetches the base branch into this ref and checks its config paths
+          # (CLAUDE.md among them) out of it, so the tip it used is this ref,
+          # not the possibly older base commit the diff was taken from.
           bash scripts/ci/check_ai_finding_anchors.sh \
             --findings "${WORKDIR}/findings.json" \
             --repo-root "${GITHUB_WORKSPACE}" \
             --report "${WORKDIR}/report.md" \
             --model-outcome "${MODEL_OUTCOME}" \
             --source-ref HEAD \
-            --scratch-prefix .privacy-ai-review
+            --scratch-prefix .privacy-ai-review \
+            --restore-ref "refs/remotes/origin/${GITHUB_BASE_REF}"
 
       # Written before the comment is attempted, so the report survives a fork
       # PR's read-only token.

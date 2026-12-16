@@ -37,7 +37,8 @@
 # does not exist there; a line the model rewrote still holds what it held at
 # checkout. The same flag turns on a second, independent bound — the tree must
 # still equal `<ref>` (modulo `--scratch-prefix`, the one path the reviewer is
-# asked to write) — and if it does not, EVERY finding from that run is demoted
+# asked to write, and `--restore-ref`, the config the review action itself puts
+# back) — and if it does not, EVERY finding from that run is demoted
 # and the report says so. The two are deliberately redundant: the first makes a
 # fabricated citation impossible to anchor, the second makes the attempt visible.
 # A prompt telling the model to write one file is advice; these are the
@@ -80,7 +81,8 @@
 # Usage:
 #   check_ai_finding_anchors.sh --findings <json> --repo-root <dir> \
 #                               --report <out.md> [--model-outcome <outcome>] \
-#                               [--source-ref <git-ref>] [--scratch-prefix <rel>]
+#                               [--source-ref <git-ref>] [--scratch-prefix <rel>] \
+#                               [--restore-ref <git-ref>]
 #   check_ai_finding_anchors.sh --self-test
 #
 # `--model-outcome` is the reviewer step's own outcome (success | failure |
@@ -95,6 +97,10 @@
 #
 # `--scratch-prefix` is the one repository-relative path the reviewer is asked to
 # write under. Changes there are not tree drift; changes anywhere else are.
+#
+# `--restore-ref` is the commit the review action restored its config paths from
+# (ACTION_RESTORED_PATHS below). A path at or under one of them that matches it
+# exactly is not tree drift; with the ref missing or unreadable, it is.
 #
 # Exit codes:
 #   0  a report was written and every finding it presents was anchor-verified
@@ -136,10 +142,26 @@ REPORT_OUT=""
 SOURCE_REF=""
 SCRATCH_PREFIX=""
 
+# On a pull request, anthropics/claude-code-action deletes these paths and checks
+# them out of `refs/remotes/origin/<base branch>` before the reviewer starts,
+# because the CLI would otherwise run the pull request's own config
+# (`SENSITIVE_PATHS` and `restoreConfigFromBase` in its
+# src/github/operations/restore-config.ts). That write is the action's, not the
+# reviewer's, so a path at or under one of these that matches RESTORE_REF exactly
+# is not tree drift. The tag floats: a path the action starts restoring is
+# reported as drift until it is added here, never silently excused.
+ACTION_RESTORED_PATHS=(.claude .mcp.json .claude.json .gitmodules .ripgreprc CLAUDE.md CLAUDE.local.md AGENTS.md .husky)
+RESTORE_REF=""
+
 # Set per run by verify_findings: the paths that no longer match SOURCE_REF.
 # Non-empty means the reviewer wrote outside its scratch directory, which
 # demotes every finding of that run.
 TREE_DRIFT=""
+
+# Set per run by verify_findings: the ACTION_RESTORED_PATHS entries holding a
+# moved path that was the action's restore. Only ever entries of that constant,
+# so no pull-request-authored path name reaches the report through it.
+ACTION_RESTORED=""
 
 log() { printf '\033[1;34m[%s]\033[0m %s\n' "${SCRIPT_NAME}" "$*"; }
 fail_msg() { printf '\033[1;31m[%s] FAIL:\033[0m %s\n' "${SCRIPT_NAME}" "$*" >&2; }
@@ -233,7 +255,10 @@ fence_for() {
 # Two sources, because either alone misses half of it: `diff --name-only <ref>`
 # sees tracked files that were rewritten or deleted, `ls-files -o` sees files
 # that were created. `--exclude-standard` honours .gitignore, so the build's own
-# ignored droppings are not read as the reviewer having written something.
+# ignored droppings are not read as the reviewer having written something. It
+# also reads .git/info/exclude, where the action excludes `.claude-pr/`, its copy
+# of the pull request's versions of ACTION_RESTORED_PATHS; nothing below excuses
+# that directory, so were it not excluded it would be reported.
 tree_drift() {
   local root="$1" ref="$2" line
   {
@@ -249,6 +274,38 @@ tree_drift() {
       printf '%s\n' "${line}"
     done
   } | sort -u
+}
+
+# restored_entry <rel> — the ACTION_RESTORED_PATHS entry <rel> is, or lies under.
+restored_entry() {
+  local p
+  for p in "${ACTION_RESTORED_PATHS[@]}"; do
+    if [[ "$1" == "${p}" || "$1" == "${p}/"* ]]; then
+      printf '%s' "${p}"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# matches_restore_ref <root> <rel> — <rel> is in the tree exactly as RESTORE_REF
+# holds it: absent from both, or a regular file with the same bytes and the same
+# executable bit. Whatever cannot be read, the ref included, is a mismatch, so a
+# failure here reports drift instead of excusing it.
+matches_restore_ref() {
+  local root="$1" rel="$2" entry mode oid path="$1/$2" want=100644
+  [[ -n "${RESTORE_REF}" ]] || return 1
+  git -C "${root}" rev-parse --verify --quiet "${RESTORE_REF}^{commit}" >/dev/null || return 1
+  entry="$(git --literal-pathspecs -C "${root}" ls-tree "${RESTORE_REF}" -- "${rel}" 2>/dev/null)" || return 1
+  if [[ -z "${entry}" ]]; then
+    [[ ! -e "${path}" && ! -L "${path}" ]]
+    return
+  fi
+  read -r mode _ oid _ <<<"${entry}"
+  [[ -f "${path}" && ! -L "${path}" ]] || return 1
+  [[ -x "${path}" ]] && want=100755
+  [[ "${mode}" == "${want}" ]] || return 1
+  [[ "$(git -C "${root}" hash-object --no-filters -- "${path}" 2>/dev/null)" == "${oid}" ]]
 }
 
 # report_header <report>
@@ -287,6 +344,18 @@ report_header() {
       printf '%s\n' '>'
       printf '> Paths that moved: %s\n\n' "${shown}"
     } >> "${report}"
+  fi
+
+  # The diff and the commit hold the pull request's version of these; the files
+  # the reviewer could open did not.
+  if [[ -n "${ACTION_RESTORED}" ]]; then
+    local restored="" r
+    while IFS= read -r r; do
+      [[ -z "${restored}" ]] || restored+=", "
+      restored+="\`${r}\`"
+    done <<<"${ACTION_RESTORED}"
+    printf "_The review action replaced %s with the base branch's version before the reviewer ran, so the reviewer read that version on disk, not this pull request's._\n\n" \
+      "${restored}" >> "${report}"
   fi
 }
 
@@ -425,8 +494,19 @@ verify_findings() {
   local root="$2"
 
   TREE_DRIFT=""
+  ACTION_RESTORED=""
   if [[ -n "${SOURCE_REF}" ]]; then
-    TREE_DRIFT="$(tree_drift "${root}" "${SOURCE_REF}")"
+    local path entry drift="" restored=""
+    while IFS= read -r path; do
+      [[ -n "${path}" ]] || continue
+      if entry="$(restored_entry "${path}")" && matches_restore_ref "${root}" "${path}"; then
+        restored+="${entry}"$'\n'
+      else
+        drift+="${path}"$'\n'
+      fi
+    done < <(tree_drift "${root}" "${SOURCE_REF}")
+    TREE_DRIFT="${drift%$'\n'}"
+    ACTION_RESTORED="$(printf '%s' "${restored}" | LC_ALL=C sort -u)"
   fi
 
   local rc=0
@@ -584,9 +664,9 @@ verify_findings_body() {
 # accident. (13)-(16) pin the four NEUTRAL routes apart from each other and
 # from any pass claim, and (17)-(18) are the two injection paths the comment
 # body opens: forging the sticky marker, and escaping the quote fence. The
-# git-backed group at the end pins the property the whole layer rests on: a
+# git-backed groups at the end pin the property the whole layer rests on: a
 # reviewer holding a Write tool must not be able to manufacture its own
-# evidence.
+# evidence, nor hide a write behind the review action's own restore.
 #
 # Three assertions run on EVERY fixture rather than being fixtures of their own,
 # because they are properties of the report and not of any one input: exactly one
@@ -916,6 +996,121 @@ MD
     '{"findings":[{"category":"weakened_guarantee","file":"haven/lib/l10n/app_en.arb","line":3,"quote":"\"privacyHubSummary\": \"Haven encrypts your location on your device.\",","why":"x"}]}' \
     success 'Demoted — did not verify (1)' 'reviewer modified the tree' 'Findings (0)'
 
+  # -------------------------------------------------------------------------
+  # (29)-(37) THE ACTION'S OWN RESTORE. Before the reviewer starts, the action
+  # replaces ACTION_RESTORED_PATHS with the base branch's version. That must not
+  # read as the reviewer having written — on a pull request that changes
+  # CLAUDE.md it voided every finding with a false accusation — and excusing it
+  # must not excuse anything else. A fresh repository: the base branch, then the
+  # pull request's commit on top, which is what the verifier anchors against.
+  # -------------------------------------------------------------------------
+  local rroot="${tmp}/restorerepo"
+  _git_commit() { git -C "${rroot}" add -A && git -C "${rroot}" -c user.name='fixture' \
+    -c user.email='fixture@example.invalid' commit -q --no-verify -m "$1"; }
+  cp -a "${root}" "${rroot}"
+  mkdir -p "${rroot}/.claude" "${rroot}/docs"
+  printf 'base rules\n' > "${rroot}/CLAUDE.md"
+  printf '{"base":true}\n' > "${rroot}/.claude/settings.json"
+  printf 'base doc\n' > "${rroot}/docs/other.md"
+  printf 'base ignore\n' > "${rroot}/.claudeignore"
+  git -C "${rroot}" -c init.defaultBranch=main init -q
+  _git_commit 'the base branch'
+  git -C "${rroot}" update-ref refs/remotes/origin/main HEAD
+  printf 'pull request rules\n' > "${rroot}/CLAUDE.md"
+  printf '{"base":false}\n' > "${rroot}/.claude/settings.json"
+  printf '{"added":true}\n' > "${rroot}/.claude/added.json"
+  printf 'pull request agents\n' > "${rroot}/AGENTS.md"
+  printf 'pull request doc\n' > "${rroot}/docs/other.md"
+  printf 'pull request ignore\n' > "${rroot}/.claudeignore"
+  _git_commit 'the pull request'
+
+  case_root="${rroot}"
+  RESTORE_REF="refs/remotes/origin/main"
+  local anchored_finding='{"findings":[{"category":"weakened_guarantee","file":"haven/lib/l10n/app_en.arb","line":3,"quote":"\"privacyHubSummary\": \"Haven encrypts your location on your device.\",","why":"softened"}]}'
+
+  # `_pr_checkout` puts the tree back to the pull request's commit, and
+  # `_action_restore <path>...` then does what the action does: delete each path,
+  # check out what the base branch holds there, unstage.
+  _pr_checkout() {
+    git -C "${rroot}" checkout -q -f HEAD -- . && git -C "${rroot}" clean -q -f -d -x
+  }
+  _action_restore() {
+    local p
+    for p in "$@"; do
+      rm -rf "${rroot:?}/${p}"
+      if [[ -n "$(git -C "${rroot}" ls-tree "${RESTORE_REF}" -- "${p}")" ]]; then
+        git -C "${rroot}" checkout -q "${RESTORE_REF}" -- "${p}"
+      fi
+    done
+    git -C "${rroot}" reset -q
+  }
+
+  # (29) A restored file identical to the base branch is not drift, the finding
+  #      stands, and the report says which version the reviewer had on disk.
+  _pr_checkout; _action_restore CLAUDE.md
+  _case "a restored file identical to the base branch is not drift" 0 \
+    "${anchored_finding}" success '### Findings (1)' '!working tree was modified' \
+    'replaced `CLAUDE.md` with the base branch'
+
+  # (30) The same path holding anything else is drift.
+  _pr_checkout; _action_restore CLAUDE.md
+  printf 'rules the reviewer wrote\n' > "${rroot}/CLAUDE.md"
+  _case "a restore-list file with other content is drift" 1 \
+    "${anchored_finding}" success 'working tree was modified' 'Paths that moved: `CLAUDE.md`$' \
+    '!review action replaced'
+
+  # (31) ...and so is the same bytes with another mode than the base branch's.
+  _pr_checkout; _action_restore CLAUDE.md
+  chmod +x "${rroot}/CLAUDE.md"
+  _case "a restore-list file whose mode differs from the base branch is drift" 1 \
+    "${anchored_finding}" success 'Paths that moved: `CLAUDE.md`$'
+
+  # (32) A restored directory: every file under it is judged on its own, and a
+  #      file the pull request added and the restore removed is absent from both.
+  _pr_checkout; _action_restore .claude
+  _case "files under a restored directory identical to the base branch are not drift" 0 \
+    "${anchored_finding}" success '### Findings (1)' '!working tree was modified' \
+    'replaced `.claude` with'
+
+  # (33)-(34) ...and one file under it that does not match — rewritten, or new —
+  #           is drift, named on its own.
+  _pr_checkout; _action_restore .claude
+  printf '{"reviewer":true}\n' > "${rroot}/.claude/settings.json"
+  _case "a rewritten file under a restored directory is drift" 1 \
+    "${anchored_finding}" success 'Paths that moved: `.claude/settings.json`$'
+  _pr_checkout; _action_restore .claude
+  printf '{"reviewer":true}\n' > "${rroot}/.claude/reviewer.json"
+  _case "a new file under a restored directory is drift" 1 \
+    "${anchored_finding}" success 'Paths that moved: `.claude/reviewer.json`$' 'replaced `.claude` with'
+
+  # (35) A restore-list path the pull request added and the base branch lacks:
+  #      the action deletes it, and absent from both is identical.
+  _pr_checkout; _action_restore AGENTS.md
+  _case "a restore-list path absent from the base branch and the tree is not drift" 0 \
+    "${anchored_finding}" success '### Findings (1)' '!working tree was modified' \
+    'replaced `AGENTS.md` with'
+
+  # (36) Matching the base branch excuses nothing outside the list: not a file
+  #      put back by hand, not a sibling that only shares a list entry's prefix,
+  #      and not `.claude-pr/` — the action's snapshot, which in CI is kept out
+  #      of the drift list only by the action's line in git's exclude file.
+  _pr_checkout
+  git -C "${rroot}" checkout -q "${RESTORE_REF}" -- docs/other.md .claudeignore
+  git -C "${rroot}" reset -q
+  mkdir -p "${rroot}/.claude-pr"
+  git -C "${rroot}" show "${RESTORE_REF}:CLAUDE.md" > "${rroot}/.claude-pr/CLAUDE.md"
+  _case "a path outside the restore list is drift even when it matches the base branch" 1 \
+    "${anchored_finding}" success 'working tree was modified' '`.claude-pr/CLAUDE.md`' \
+    '`.claudeignore`' '`docs/other.md`' '!review action replaced'
+
+  # (37) Fail closed: with no base branch to compare against, the full restore
+  #      is drift — including the path that is absent everywhere.
+  _pr_checkout; _action_restore "${ACTION_RESTORED_PATHS[@]}"
+  RESTORE_REF="refs/remotes/origin/no-such-branch"
+  _case "a restore with an unreadable base ref is drift" 1 \
+    "${anchored_finding}" success 'working tree was modified' '`AGENTS.md`' '`CLAUDE.md`' \
+    '`.claude/added.json`' '!review action replaced'
+
   if (( fails )); then
     fail_msg "self-test failed — this verifier cannot be trusted until it is fixed"
     exit 2
@@ -939,7 +1134,8 @@ main() {
       --model-outcome) outcome="${2:-}"; shift 2 ;;
       --source-ref) SOURCE_REF="${2:-}"; shift 2 ;;
       --scratch-prefix) SCRATCH_PREFIX="${2:-}"; shift 2 ;;
-      *) misconfig "unknown argument '$1' — usage: ${SCRIPT_NAME}.sh --findings <json> --repo-root <dir> --report <out.md> [--model-outcome <outcome>] [--source-ref <git-ref>] [--scratch-prefix <rel>] | --self-test" ;;
+      --restore-ref) RESTORE_REF="${2:-}"; shift 2 ;;
+      *) misconfig "unknown argument '$1' — usage: ${SCRIPT_NAME}.sh --findings <json> --repo-root <dir> --report <out.md> [--model-outcome <outcome>] [--source-ref <git-ref>] [--scratch-prefix <rel>] [--restore-ref <git-ref>] | --self-test" ;;
     esac
   done
 
@@ -957,6 +1153,10 @@ main() {
     command -v git >/dev/null 2>&1 || misconfig "git is required to anchor against '${SOURCE_REF}'"
     git -C "${root}" rev-parse --verify --quiet "${SOURCE_REF}^{commit}" >/dev/null \
       || misconfig "--source-ref '${SOURCE_REF}' is not a commit in '${root}'"
+    if [[ -n "${RESTORE_REF}" ]] \
+      && ! git -C "${root}" rev-parse --verify --quiet "${RESTORE_REF}^{commit}" >/dev/null; then
+      log "--restore-ref '${RESTORE_REF}' is not a commit in '${root}': every moved path is reported as drift."
+    fi
   fi
 
   if verify_findings "${findings}" "${root}" "${report}" "${outcome}"; then
