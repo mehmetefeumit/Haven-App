@@ -106,7 +106,12 @@ bool _isUnrecognizedTesterMacro(MethodInvocation node) {
     final params = arg.parameters?.parameters;
     if (params == null || params.length != 1) continue;
     final type = switch (params.single) {
-      SimpleFormalParameter(:final type?) => type,
+      RegularFormalParameter(
+        :final type?,
+        isRequiredPositional: true,
+        functionTypedSuffix: null,
+      ) =>
+        type,
       _ => null,
     };
     if (type is NamedType && type.name.lexeme == 'WidgetTester') return true;
@@ -419,6 +424,25 @@ void main() {
         );
         expect(r.violations, hasLength(1));
         expect(r.violations.single.reason, contains('patrolTest'));
+      },
+    );
+
+    test(
+      'a macro whose one parameter is optional or function-typed is not '
+      'taken for a tester macro',
+      () {
+        const source = '''
+void main() {
+  patrolTest('x', ([WidgetTester? tester]) async {
+    expect(1, 1);
+  });
+  patrolTest('y', (WidgetTester tester()) async {
+    expect(1, 1);
+  });
+}
+''';
+        final r = findUninstrumentedTestWidgets(source);
+        expect(r.violations, isEmpty);
       },
     );
 

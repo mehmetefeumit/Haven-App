@@ -159,7 +159,7 @@ enum IosIndicatorSentence {
 /// indicator is Apple's other way to keep the session running), so the arrow
 /// sentence would name a signal they are not looking at. And NOT
 /// `backgroundActivitySessionHeld`: `CLBackgroundActivitySession` is iOS 17+
-/// and Haven deploys to iOS 15.5, so on iOS 15/16 nothing is ever held while
+/// and Haven deploys to iOS 15.0, so on iOS 15/16 nothing is ever held while
 /// the indicator flag is on and the bar is up. Every remaining bar-showing
 /// cohort also reads `indicatorRequested == true` — When-In-Use (where the bar
 /// is mandatory), a provisional Always (`.authorizedAlways` while the OS still
@@ -190,6 +190,25 @@ final iosIndicatorSentenceProvider = FutureProvider<IosIndicatorSentence?>((
       : IosIndicatorSentence.arrow;
 });
 
+/// Provides the reader for the settings that decide whether iOS starts Haven
+/// in the background, and when it last did.
+///
+/// Real `MethodChannel`-backed implementation on iOS; one that reads unknown
+/// on every other platform. Override in tests with a fake.
+final iosBackgroundLaunchReaderProvider = Provider<IosBackgroundLaunchReader>((
+  ref,
+) {
+  return createIosBackgroundLaunchReader();
+});
+
+/// The current Background App Refresh and Low Power Mode reading.
+///
+/// Invalidate on `AppLifecycleState.resumed`: both are changed in Settings or
+/// Control Center, which does not restart the process.
+final iosDevicePolicyProvider = FutureProvider<IosDevicePolicy>((ref) {
+  return ref.read(iosBackgroundLaunchReaderProvider).devicePolicy();
+});
+
 /// Exposes the current iOS location authorization status.
 ///
 /// Drives the "background sharing is limited to while-in-use" guidance in the
@@ -207,6 +226,9 @@ final iosLocationPermissionProvider = FutureProvider<IosAuthStatus>((ref) {
 final Provider<CircleService> circleServiceProvider = Provider<CircleService>((
   ref,
 ) {
+  // The registry's own release notification, bounded in Rust.
+  Future<bool> waitForRelease(String dataDir, Duration bound) =>
+      waitForSessionRelease(dataDir: dataDir, timeoutMs: bound.inMilliseconds);
   return NostrCircleService(
     relayService: ref.read(relayServiceProvider),
     // Read at the call, not here: the subscription service's engine factory
@@ -231,6 +253,12 @@ final Provider<CircleService> circleServiceProvider = Provider<CircleService>((
       // errors interpolate remote-authored text, so classifying them would
       // let a circle admin stop the user's background service at will.
       isSessionLive: (dir) => isSessionLive(dataDir: dir),
+      waitForRelease: waitForRelease,
+      // Asked first, on Android: a service that gives the session back is
+      // not stopped and restarted for this open.
+      yieldRequest: BackgroundLocationManager.sessionYield(
+        isAndroid: defaultTargetPlatform == TargetPlatform.android,
+      ),
       stopService: BackgroundLocationManager.stopService,
       restartService: () => BackgroundLocationManager.startService(
         callback: backgroundCallback,
@@ -248,6 +276,8 @@ final Provider<CircleService> circleServiceProvider = Provider<CircleService>((
     // its own liveness-probed reclaim, and must not have a second, ungated one.
     isSessionLive: (dir) => isSessionLive(dataDir: dir),
     forceReleaseLiveSession: forceReleaseLiveSession,
+    // What the pause waits on before it prompts the foreground service.
+    waitForRelease: waitForRelease,
   );
 });
 

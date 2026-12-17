@@ -1,10 +1,12 @@
 # Reusable workflow: repository guards.
 #
 # All of Haven's fast, deterministic policy/privacy/correctness invariants,
-# consolidated into ONE job. Every step is a pure grep/bash check over the
-# checked-out tree — no Flutter/Rust toolchain, no emulator. Each guard runs
+# consolidated into ONE job, `guards`. Every step is a pure grep/bash check over
+# the checked-out tree — no Flutter/Rust toolchain, no emulator. Each guard runs
 # even if an earlier guard failed, so a single red run reports EVERY violated
-# guard, not just the first.
+# guard, not just the first. The E2E harnesses' `--self-test`s, minutes of
+# stubbed-device runs rather than greps, run beside it in a second job,
+# `harness`, under the same rules.
 #
 # "The whole job costs seconds" is what this line used to say, and it stopped
 # being true well before the privacy-invariant gate arrived: measured
@@ -80,6 +82,13 @@
 #     The production manifest must keep android.permission.INTERNET — it is
 #     the relay receive path; a release without it ships silently broken.
 #
+#   Android backup and transfer       scripts/ci/check_android_no_backup.sh
+#     Nothing of Haven's may leave the device in a backup or a device-to-device
+#     transfer. On some manufacturers' Android 12+ devices allowBackup="false"
+#     does not stop the transfer for an app targeting API 31+, so the
+#     manifest's dataExtractionRules must exclude every domain from both, and
+#     opt in to no cross-platform transfer.
+#
 #   App-wide FLAG_SECURE              scripts/ci/check_flag_secure_app_wide.sh
 #     Haven blocks screenshots everywhere in the app on Android. FLAG_SECURE is
 #     a WINDOW flag, so the per-Activity `setFlags` this replaced protected
@@ -93,20 +102,25 @@
 #
 #   iOS app-switcher blur             scripts/ci/check_ios_privacy_blur.sh
 #     The iOS half of the same protection. iPhone cannot block capture, so
-#     what Haven does there is blur the app-switcher preview — six lines of
-#     AppDelegate.swift that were backed by nothing at all. Delete them and
-#     every other gate stays green. Union: installed on
-#     applicationWillResignActive (the switcher card is on screen while the
-#     app is still FOREGROUND, so didEnterBackground is too late), covering
-#     the window with a real .systemMaterial blur, removed and re-armed only on
-#     applicationDidBecomeActive, and no UIApplicationSceneManifest in
-#     Info.plist (adopting scenes stops UIKit calling any of those callbacks,
-#     leaving every other link intact and executing never).
+#     what Haven does there is blur the app-switcher preview — a few lines of
+#     SceneDelegate.swift that were backed by nothing at all. Delete them and
+#     every other gate stays green. Union: installed when the scene connects
+#     (a scene iOS connects in the background never resigns) and on
+#     sceneWillResignActive
+#     (the switcher card is on screen while the scene is still FOREGROUND, so
+#     didEnterBackground is too late), covering the scene's window with a real
+#     .systemMaterial blur, removed and re-armed only on sceneDidBecomeActive,
+#     both after super; Info.plist's UIApplicationSceneManifest routes the one
+#     application scene to $(PRODUCT_MODULE_NAME).SceneDelegate (without it an
+#     Xcode 27 build does not launch; with another delegate the blur never
+#     runs), and no blur or application* lifecycle override is left on the
+#     app delegate, where UIKit no longer calls them.
 #
 #   Background-wake invariants        scripts/ci/check_m7_native_wake_guards.sh
 #     Static correctness invariants of the Android WorkManager + iOS
-#     SLC/BGTask background wakes (DartPluginRegistrant order, RebootReceiver
-#     intent-filter, BGTask identifier parity, teardown-channel separation,
+#     SLC/BGTask background wakes (DartPluginRegistrant order, BootResumeReceiver
+#     in place of the plugin RebootReceiver and its resume-rule keys, BGTask
+#     identifier parity, teardown-channel separation,
 #     iOS-safe registration gate, wake-path intent re-check). The runtime
 #     proofs live in the E2E background catch-up lane; this covers only what
 #     a static check can prove.
@@ -150,7 +164,11 @@
 #     diagnostics observer re-running the policy rather than only setting a
 #     flag, and `disarm()` UNCONDITIONAL. Plus the C4 disable-while-paused
 #     watcher and its opt-out release, presence-only location logging, the
-#     AppDelegate wiring ORDER, the relaunch region coupled to SLC, and the
+#     AppDelegate wiring ORDER on the one engine's messenger every launch
+#     reaches, the location-launch rule (first location event before any scene
+#     came to the front), the scene-to-app-delegate hops with super, one engine
+#     and one kept controller with no storyboard and one scene, the main-queue
+#     BGTask handler, the relaunch region coupled to SLC, and the
 #     four project.pbxproj references without which the Swift file compiles
 #     nowhere and fails as a MissingPluginException Dart reads as "no native
 #     handler". Its `--self-test` runs as its own step: NO Swift unit test runs
@@ -398,6 +416,14 @@
 #     alone cannot tell a git fork from the crates.io release of the same
 #     number, which is the hole the soak job's old one-version step had.
 #
+#   Unicode data in lockstep          scripts/ci/check_unicode_data_lockstep.sh
+#     haven-core's invisible-character table is enumerated by hand from one
+#     Unicode release, and its test sees haven-core's lockfile only. Every
+#     other tracked Cargo.lock — the shipped rust_builder's included — must
+#     resolve the unicode-normalization and unicode-segmentation haven-core
+#     does. Dependabot's patch group of 2026-11-28 moved unicode-normalization
+#     to Unicode 18 in four roots and not in haven-core, and CI was green.
+#
 #   No tracing sink                   scripts/ci/check_no_tracing_sink.sh
 #     MDK logs through `tracing` with values Rule 15 forbids in a log. No
 #     lockfile may resolve `tracing` with its `log` bridge or any subscriber
@@ -442,6 +468,13 @@
 #     stale ignore, an id seen only as an alias, and a filtered or unreadable
 #     report each fail rather than pass.
 #
+#   curve25519-dalek AVX-512 unreachable
+#                                     scripts/ci/check_dalek_avx512_unreachable.sh
+#     The RUSTSEC-2026-0620 ignore holds only while 4.x is built on a stable
+#     compiler and no 5.x below 5.1 resolves: no toolchain file, and no build
+#     setting that picks a nightly compiler or a nightly-only build flag. Its
+#     scan covers this file, so this text names neither.
+#
 #   Release gate names CI's jobs      scripts/ci/check_ci_verdict.sh
 #     release-build.yml ships a tag only once ci.yml's push run has passed
 #     every job of rust-check, cross-check, coverage, repo-guards and the iOS
@@ -455,14 +488,35 @@
 #     now prevents it: the GitHub Release, Zapstore and TestFlight wait for the
 #     launch gates, publish only the bytes the Android gate tested, the IPA
 #     load check runs before upload, and ci.yml and the verdict gate keep both
-#     gates (docs/LAUNCH_GATE.md).
+#     gates (docs/LAUNCH_GATE.md). The archive's load check, and each SDK
+#     check (the archive, the gate's candidate, build-check.yml's device
+#     build), must be an unconditional step whose whole command is the check,
+#     and the gate's
+#     RunnerTests step must fail a failed or empty run and scan its summary
+#     before printing it. Nothing is built for a tag before its predecessors'
+#     upgrade fixtures are found in the tree, haven-core-suite keeps
+#     running the mixed-version exchange, and the iOS gate keeps its v0.1.19
+#     baseline leg, the last upgrade from a darwin 0.2.0 Keychain item.
+#
+#   Upgrade fixture present           scripts/ci/check_upgrade_fixture_present.sh
+#     Only the self-test runs here; release-build.yml runs the check on the
+#     tag, for the releases the launch gates upgrade it from. A release whose
+#     predecessor's fixture was never committed cannot be tagged.
+#
+#   Mixed-version exchange            scripts/ci/mixed_version_exchange.sh
+#     Only the self-test runs here; rust-check.yml's haven-core-suite builds
+#     the newest fixture's release peer and runs the exchange. The fixture is
+#     picked by version; no fixture, a malformed recipe, a commit that is not
+#     its tag's, a stale peer and a fixture without one each fail.
 #
 #   Network retry is classified       scripts/ci/retry_on_network_failure.sh
 #     The iOS builds on the release path (the launch gate's config pass and
 #     TestFlight's IPA build) run again only when they failed on the network:
 #     v0.1.15's iOS gate died on one lost DNS lookup in `pod install`. Its self-test holds that a real pod or
-#     compile error is never retried and keeps its rc, and that a network
-#     failure gives up after three attempts.
+#     compile error is never retried and keeps its rc, that a network
+#     failure gives up after three attempts, and that a Swift package clone
+#     GitHub refused (job 140577177342) is not retried but named, with its
+#     package, as infrastructure. Every iOS lane's config pass runs through it.
 #
 #   Release APK loads                 scripts/ci/check_apk_loadable.sh
 #     v0.1.14's R8 deleted the constructor WorkManager's database is created
@@ -481,6 +535,15 @@
 #     Self-test on the same v0.1.13/v0.1.14 dumps, which shipped ML Kit; the
 #     real run is on every APK the Android launch gate tests.
 #
+#   Foreground-service declarations   scripts/ci/check_apk_fgs_declarations.sh
+#     workmanager_android declares FOREGROUND_SERVICE_SHORT_SERVICE and types
+#     WorkManager's SystemForegroundService shortService; Haven runs no
+#     expedited or foreground worker, and the manifest removes both. Static
+#     here: the source manifest keeps both removals. Self-test on a real aapt2
+#     dump of v0.1.19's release APK; the real run is on every APK the Android
+#     launch gate tests, whose FOREGROUND_SERVICE* permissions and
+#     location-typed services must be exactly the listed ones.
+#
 #   Vendored packages current         scripts/ci/check_vendored_current.sh
 #     A vendored copy (third_party/geolocator_android) is invisible to
 #     Dependabot. --static here: the copy, its HAVEN_PATCH.md and pubspec.lock
@@ -492,6 +555,12 @@
 #     links resolves inside the bundle or the OS, and the Rust framework Dart
 #     opens exports every symbol the bridge looks up. Self-test here; the real
 #     run is on the archive before TestFlight and on the gate's simulator app.
+#
+#   iOS app SDK floor                 scripts/ci/check_ios_app_sdk.sh
+#     From April 2027 App Store Connect refuses (ITMS-90725) a build below the
+#     iOS 27 SDK, and only the built bundle's Info.plist says which SDK built
+#     it. Self-test here; the real run is on the archive before TestFlight, on
+#     the launch gate's simulator app and on build-check.yml's device build.
 #
 #   Session-busy marker is log-only   scripts/ci/check_session_busy_marker_not_routed.sh
 #     The Rule-14 "an MLS session is already open" marker must never drive a
@@ -666,18 +735,43 @@
 #     installed and reds on the missing emulator instead — no test run, and
 #     nothing in the log to say the fault was a download. Every emulator step
 #     must also pass `-no-window`: provisioning verifies the HEADLESS binary,
-#     so that is the only one it can vouch for.
+#     so that is the only one it can vouch for. And every emulator step runs
+#     tooling/e2e/ci/require-adb.sh as its pre-emulator-launch-script, which
+#     stops the action in seconds when the adb it is about to poll does not
+#     run, instead of a boot-timeout of polling and a hang to the step cap.
+#
+#   Location lanes wait for the stack   scripts/ci/check_location_lanes_ready.sh
+#     Every tooling/e2e/ci/run-*.sh that feeds the emulator a GPS fix sources
+#     location-ready-lib.sh and calls location_ready before its drive: a
+#     never-booted AVD's location switch and providers need not be up when
+#     boot completes, and a stack that is not up must fail fast as named
+#     infrastructure, never as a drive's product findings.
 #
 #   Gradle build hardening            scripts/ci/check_gradle_build_hardened.sh
-#     Every job that builds the app through Gradle restores the shared
-#     dependency cache, on the canonical key, BEFORE its first build, and
-#     reaches Gradle through scripts/ci/build_apk_with_retry.sh — never a bare
-#     `flutter build apk`, which would retry a compile error and, worse, retry
-#     a full disk into a green build. Exactly ONE job writes the key, because
-#     the relay-management lane wipes ~/.gradle/caches by design and a
-#     second writer could publish that hole to everyone. A cold classpath
-#     resolution is what HTTP 429'd a lane into a red job that ran no test
-#     (CI run 35622556197, and run 30732662493 before it).
+#     Every job that builds the app through Gradle fetches and installs the
+#     run's verified dependency set (android-gradle-deps.yml) BEFORE Setup
+#     Flutter and its first build, pins the set's Flutter, and builds with
+#     HAVEN_GRADLE_OFFLINE=1 through scripts/ci/build_apk_with_retry.sh —
+#     never a bare `flutter build apk`. Every caller of such a workflow needs
+#     the deps job, which grants itself `actions: read`; exactly one step
+#     uploads the set; nothing caches ~/.gradle; release-build.yml never builds
+#     offline; every tooling script that builds is a listed builder. Each lane resolving its own classpath at build time is what lost
+#     runs to a Plugin Portal blip (CI runs 45142774793, 45012283370), and an
+#     HTTP 429 before it (35622556197).
+#
+#   Gradle dependency set             scripts/ci/gradle_deps.sh --self-test
+#     The deps job's own logic: the key moves with every input that decides
+#     the set and nothing else; a main run's source is taken only from a
+#     trusted workflow's push or schedule on main in this repository, newest
+#     first; pack/unpack carry exactly what offline Gradle needs and pin
+#     Flutter; an incomplete source is topped up and replaced; nothing is
+#     packed unless the offline verification and both canaries hold.
+#
+#   Every job passed                  scripts/ci/check_all_jobs_passed.sh
+#     ci.yml and every workflow that calls the deps job end in one `verdict`
+#     job that needs every other job, runs always and is red unless each
+#     succeeded: a lane skipped because the deps job failed passes a required
+#     check, so a skip must never be what a run reports.
 #
 #   Diag-scan exit codes              scripts/ci/check_diag_scan_exit_codes.sh
 #     In a step that writes a `*_LEAK.txt` marker, exit code 1 means a leak
@@ -805,7 +899,7 @@
 #     and every tag name each kind may carry, and anything absent from it is
 #     forbidden. That inverts the forbid-list it replaces, under which a new
 #     kind, a new tag, or an MDK-introduced field reached a relay in silence.
-#     Only the self-test runs in this job — the oracle itself runs in the E2E
+#     Only the self-test runs in this workflow — the oracle itself runs in the E2E
 #     lanes, over the journal the recording proxy writes. What the self-test
 #     protects is the oracle's ability to FAIL: every assertion in it is a set
 #     operation over a file that may be absent, empty or truncated, so without
@@ -945,17 +1039,26 @@
 #     subject is another workflow's failure, so the fixtures are the proof.
 #
 #   Runner-loss re-run gate           scripts/ci/rerun_runner_losses.sh
-#     rerun-runner-losses.yml re-runs a failed job when its log carries the
-#     line the RUNNER writes as it is being taken down (CI run 32672237999).
-#     Nothing about that is enforceable from the tree — the subject is another
-#     workflow's behaviour — so the fixtures are the whole proof, and they are
-#     adversarial by design: a genuine test failure, a job-level timeout, a
-#     step-level timeout, a concurrency cancellation, an unreadable log and the
-#     signature merely QUOTED in a step's output must each stay red, the
-#     signature must exist in exactly one file, and driving the orchestrator
-#     with stubbed `gh`/`curl` must re-run one job out of a mixed run and not
-#     the other. Widening any of that turns a bounded re-run into the blanket
-#     retry tooling/e2e/ci/ios-flake-lib.sh exists to refuse.
+#     rerun-runner-losses.yml re-runs, once, a failed job whose log carries the
+#     line the RUNNER writes as it is being taken down (CI run 32672237999),
+#     and a cancelled job a host-wide egress block cost its runner
+#     (docs/LAUNCH_GATE.md). The subject is another workflow's behaviour, so
+#     the fixtures are the proof, and they are adversarial by design: a
+#     genuine test failure, a step-level timeout, a job that ran to within a
+#     minute of its job cap (whatever the timeout's wording, which is not
+#     observed here), a timeout line or annotation, a concurrency
+#     cancellation, a human's cancellation, an unreadable log or annotation
+#     list and a runner line merely QUOTED in a step's output must each stay
+#     red, the signature must exist in exactly one file, a run a
+#     newer one superseded is never re-run, and driving the orchestrator with
+#     stubbed `gh`/`curl` over real job lists must re-run the runner's loss out
+#     of a mixed run and not the genuine failure. What the tree CAN hold, it
+#     does: the declared egress-blocked steps are exactly the steps that
+#     install a host-wide block, each with the smallest job cap among the jobs
+#     holding it, and every job that can run past a cancellation needs every
+#     job holding one. Widening any of that turns a
+#     bounded re-run into the blanket retry tooling/e2e/ci/ios-flake-lib.sh
+#     exists to refuse.
 #
 #   Soak seed derivation              scripts/ci/soak_seed.sh
 #     The one definition of a nightly slot's seed, used by the scheduler and
@@ -964,7 +1067,7 @@
 #     the fixtures are the whole proof.
 #
 #   Repo-guards step conditions       scripts/ci/check_repo_guards_step_conditions.sh
-#     Every step of this job after its checkout carries the standard `if:`,
+#     Every step of each job after its checkout carries the standard `if:`,
 #     so no earlier red — a guard's, or a tool install's on a mirror outage —
 #     can skip a later setup step or hide a later guard's verdict.
 #
@@ -993,39 +1096,27 @@ jobs:
     runs-on: ubuntu-latest
     # A hang guard, sized from measurement, far below GitHub's 6-hour default:
     # a hung guard (or a baseline fetch that never returns) should surface as a
-    # bounded red, not burn a runner for the afternoon. Measured: 12.7 min on
-    # main (run 43868543765) before the photo harness self-tests, which add
-    # ~7 min (launch gate 218 s, photo UI 185 s, run 44481804001) — ~20 min of
-    # work; the two slow steps carry their own caps below.
+    # bounded red, not burn a runner for the afternoon. Measured: 14.6 min of
+    # steps in run 45921320644 without the E2E harness self-tests (the
+    # `harness` job below), on a runner that needed 29.7 min with them.
     timeout-minutes: 30
     steps:
       - name: Checkout
         id: checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       # The XML-comment-safe manifest/plist checks need xmllint, which the
       # Ubuntu 26.04 image no longer ships, and the ARB and privacy-manifest
-      # checks parse JSON with jq. Installed only when missing, through an
+      # checks parse JSON with jq; the Gradle dependency set's self-test packs
+      # and unpacks with zstd. Installed only when missing, through an
       # archive outage (run 44523702729), or failing here by name; the guards
-      # that need either tool then say it is missing, never a violation. The
+      # that need one of them then say it is missing, never a violation. The
       # cap is the script's 300 s archive budget plus the untimed local install,
-      # and it keeps the job inside its 30: ~20 min of work + 7 = 27.
-      - name: Ensure xmllint and jq
+      # and it keeps the job inside its 30: ~15 min of work + 7 = 22.
+      - name: Ensure xmllint, jq and zstd
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         timeout-minutes: 7
-        run: bash scripts/ci/ensure_ci_tools.sh xmllint=libxml2-utils jq=jq
-
-      # The one non-bash guard in this job. `check-wire-canaries.dart` is a
-      # plain Dart program with no package dependencies — it imports
-      # `dart:convert`/`math`/`typed_data` and one relative library — so it
-      # needs an SDK but no `pub get` and no Flutter. setup-dart is ~10 s,
-      # which is why the canary self-test can live here with the other
-      # invariants instead of behind the coverage job's toolchain.
-      - name: Set up Dart
-        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
-        uses: dart-lang/setup-dart@v1
-        with:
-          sdk: stable
+        run: bash scripts/ci/ensure_ci_tools.sh xmllint=libxml2-utils jq=jq zstd=zstd
 
       # Every step after the checkout, the setup above included, carries the
       # same `if:` — run whenever checkout succeeded, even if an earlier step
@@ -1078,6 +1169,12 @@ jobs:
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         run: bash scripts/ci/check_internet_permission.sh
 
+      - name: Android backup and device transfer carry nothing (static + self-test)
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: |
+          bash scripts/ci/check_android_no_backup.sh --self-test
+          bash scripts/ci/check_android_no_backup.sh
+
       - name: FLAG_SECURE covers every Activity
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         run: bash scripts/ci/check_flag_secure_app_wide.sh
@@ -1090,6 +1187,14 @@ jobs:
         run: |
           bash scripts/ci/check_ucrop_runtime_deps.sh --self-test
           bash scripts/ci/check_ucrop_runtime_deps.sh
+
+      # The release manifest half runs in the Android launch gate, on the APK
+      # it launched.
+      - name: Foreground-service declarations (static + self-test)
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: |
+          bash scripts/ci/check_apk_fgs_declarations.sh --self-test
+          bash scripts/ci/check_apk_fgs_declarations.sh
 
       # The guard above is four greps and a brace-slicer over Kotlin, so its
       # fixtures pin one mutation per link — a registration moved out of
@@ -1460,6 +1565,16 @@ jobs:
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         run: bash scripts/ci/check_lockfile_universe.sh --self-test
 
+      - name: Unicode data in lockstep across the Cargo roots
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash scripts/ci/check_unicode_data_lockstep.sh
+
+      # The skew fixture is the 2026-11-28 pull request's shape: the shipped
+      # rust_builder on unicode-normalization 0.1.26 against haven-core's 0.1.25.
+      - name: Unicode-data lockstep guard self-test
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash scripts/ci/check_unicode_data_lockstep.sh --self-test
+
       - name: No tracing sink
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         run: bash scripts/ci/check_no_tracing_sink.sh
@@ -1527,6 +1642,14 @@ jobs:
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         run: bash scripts/ci/check_audit_ignores_live.sh --self-test
 
+      - name: curve25519-dalek AVX-512 backend unreachable
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash scripts/ci/check_dalek_avx512_unreachable.sh
+
+      - name: curve25519-dalek AVX-512 guard self-test
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash scripts/ci/check_dalek_avx512_unreachable.sh --self-test
+
       - name: Release gate names CI's jobs
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         run: bash scripts/ci/check_ci_verdict.sh
@@ -1548,6 +1671,20 @@ jobs:
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         run: bash scripts/ci/check_release_launch_gated.sh --self-test
 
+      # release-build.yml runs it on the tag, against the tagged tree; here only
+      # its fixtures: a complete fixture passes, a missing directory or store
+      # fails, and a tag that is not vMAJOR.MINOR.PATCH is misuse.
+      - name: Upgrade fixture present self-test
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash scripts/ci/check_upgrade_fixture_present.sh --self-test
+
+      # The recipe parser, the stamp that tells a kept peer from a stale one,
+      # and a run that refuses a fixture without its peer; the build and the
+      # exchange run in rust-check.yml.
+      - name: Mixed-version exchange self-test
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash scripts/ci/mixed_version_exchange.sh --self-test
+
       # otool/nm text fixtures: an unresolvable dylib, a Rust framework missing
       # one bridge export, and a vacuous bundle each fail; the load check runs
       # for real on the archive in release-build.yml and on the simulator app
@@ -1555,6 +1692,14 @@ jobs:
       - name: iOS archive loadable self-test
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         run: bash scripts/ci/check_ios_app_loadable.sh --self-test
+
+      # plistlib fixtures, XML and binary: an SDK below the floor fails, and a
+      # missing, malformed or disagreeing reading cannot vouch. The check runs
+      # for real on the archive in release-build.yml, on the simulator app in
+      # launch-gate-ios.yml and on build-check.yml's device build.
+      - name: iOS app SDK floor self-test
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash scripts/ci/check_ios_app_sdk.sh --self-test
 
       - name: Release APK loadable self-test
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
@@ -1902,22 +2047,25 @@ jobs:
       # stopped, and its teardown's adb-port error was the last line of a job
       # that ran no test. Every such job now provisions and VERIFIES the SDK
       # first; this keeps that step present, ahead of the job's FIRST use of
-      # the action (the AVD snapshot boots one too), unconditional (the AVD
-      # cache holds the AVD alone, so a hit still needs the emulator and the
-      # system image) and carrying that job's own api/target/arch. It also
-      # holds every emulator step to `-no-window`, because the headless binary
-      # is the one provisioning ran: in CI run 35536892150 a probe of the
-      # windowed one rejected a sound emulator in every lane. And a job that
-      # builds an APK first must release its build outputs before provisioning:
-      # in CI run 41322563075 one APK's left the system image too little room.
+      # the action, unconditional and carrying that job's own
+      # api/target/arch. It also holds every emulator step to `-no-window`,
+      # because the headless binary is the one provisioning ran: in CI run
+      # 35536892150 a probe of the windowed one rejected a sound emulator in
+      # every lane. A job that builds an APK first must release its build
+      # outputs before provisioning: in CI run 41322563075 one APK's left the
+      # system image too little room. And every emulator step runs
+      # require-adb.sh before its launch: in five jobs (137207551525 among
+      # them) the action polled an adb it could not find for its whole boot
+      # timeout and then hung to the step cap on a teardown that needs adb.
       - name: Android SDK is provisioned before every emulator step
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         run: bash scripts/ci/check_android_sdk_provisioned.sh
 
       # Both directions, since a guard that only ever passes is decoration: a
       # missing step, one placed after the action, a wrong api level, target or
-      # arch, a commented-out one, one gated on an `if:` and an emulator step
-      # without the `-no-window` token each fail, as does an APK build whose
+      # arch, a commented-out one, one gated on an `if:`, an emulator step
+      # without the `-no-window` token and one without the adb check each
+      # fail, as does an APK build whose
       # outputs are not released after it and before provisioning; a job that
       # boots no emulator needs none. A step list the reader cannot parse
       # stops the guard rather than passing it, and the case count is pinned by
@@ -1926,15 +2074,19 @@ jobs:
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         run: bash scripts/ci/check_android_sdk_provisioned.sh --self-test
 
-      # The provisioning step itself: an sdkmanager that exits 0 having
-      # installed nothing, and a package whose binary does not run, must both
-      # fail CLOSED and say infrastructure — the two shapes that reached CI as
-      # a story about the emulator. Its fake emulator refuses a probe without
-      # `-no-window`, as a runner with no desktop libraries does, so a probe
-      # that drops the flag reds here and not in thirteen lanes.
-      - name: E2E harness self-test (Android SDK provisioning)
+      # A never-booted AVD's location stack need not be up when boot completes,
+      # so every lane that feeds the emulator a GPS fix waits for it first and
+      # fails as named infrastructure when it never comes up
+      # (location-ready-lib.sh). The self-test fails a lane that seeds without the wait,
+      # with it commented out, or without its library, and a tree where no
+      # lane seeds at all; its case count is pinned by equality.
+      - name: Location lanes wait for the location stack
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
-        run: bash tooling/e2e/ci/provision-android-sdk.sh --self-test
+        run: bash scripts/ci/check_location_lanes_ready.sh
+
+      - name: Location-lane guard self-test
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash scripts/ci/check_location_lanes_ready.sh --self-test
 
       # The same lanes' diagnostics step scans what it wrote and fails two
       # ways: a leak, or a log nothing could certify. Both said `exit 1` until
@@ -1955,6 +2107,532 @@ jobs:
       - name: Diag-scan exit-code guard self-test
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         run: bash scripts/ci/check_diag_scan_exit_codes.sh --self-test
+
+      - name: Relay status states covered (every Relays-page state proved)
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash scripts/ci/check_relay_status_states_covered.sh
+
+      - name: Relay status states guard self-test
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash scripts/ci/check_relay_status_states_covered.sh --self-test
+
+      - name: Release-APK resume wiring guard self-test
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash scripts/ci/check_apk_resume_wiring.sh --self-test
+
+      # The retry ENGINE, not just its predicate: a transient 429 is ridden out,
+      # a compile error and a full disk are not, a persistent 429 stops at
+      # exactly the attempt count with one ::error:: saying INFRASTRUCTURE and
+      # that no test ran, and a budget an earlier build in the step already
+      # spent starts no further attempt. Offline, a gap is tried once and named
+      # as the deps job's, the offline switch lives exactly as long as the
+      # build, and --resolve-only and --provision-only (NDK and CMake) do what
+      # the deps job and build_release.sh rely on. Its fake `flutter` refuses
+      # both a non-build argv and a build missing the flags the wrapper adds, so
+      # a green run means the command line was really passed through.
+      - name: Build-retry engine self-test
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash scripts/ci/build_apk_with_retry.sh --self-test
+
+      # Every Gradle-building job builds OFFLINE from the run's verified set:
+      # it fetches and installs `gradle-deps` before Setup Flutter and its first
+      # build, pins the set's Flutter, sets HAVEN_GRADLE_OFFLINE=1 and builds
+      # through the classified retry; every caller needs the deps job; one step
+      # uploads the set; nothing caches ~/.gradle; release-build.yml stays
+      # online. Lanes resolving their own classpath at build time lost runs to a
+      # Plugin Portal blip (CI runs 45142774793, 45012283370).
+      - name: Gradle builds are offline from the run's set
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash scripts/ci/check_gradle_build_hardened.sh
+
+      # Both directions: a missing, late or wrong fetch or install, an unpinned
+      # Flutter, an online build, a caller without the deps job or its
+      # permissions, a building workflow with a trigger of its own, a ~/.gradle
+      # cache, a second uploader, a fail-open or uncapped fetch, a bare build
+      # (gradlew included), a tooling builder outside BUILDERS, a job key
+      # spelled so it would escape, and release-build.yml reaching a set each
+      # fail; the same bare build in a comment passes; an exemption holds only
+      # as a comment of its own with a reason. Pinned count.
+      - name: Gradle build hardening guard self-test
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash scripts/ci/check_gradle_build_hardened.sh --self-test
+
+      # The deps job's decisions against stubbed gh/flutter and planted trees:
+      # the key, the source-trust filter, pack/unpack, top-up-and-replace, and
+      # the canary judgement in both directions. Its Gradle calls run for real
+      # on every deps job, where the canaries prove offline and strictness.
+      - name: Gradle dependency set self-test
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash scripts/ci/gradle_deps.sh --self-test
+
+      - name: Every workflow ends in an all-jobs-passed verdict
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash scripts/ci/check_all_jobs_passed.sh
+
+      # A skipped, cancelled or failed job reds the judgement and an empty
+      # needs context is refused; a job left out of `needs:`, a need that is no
+      # job, `if: success()`, a verdict that judges nothing or cannot fail, and
+      # a deps-calling workflow with no verdict each fail the wiring check.
+      - name: All-jobs-passed verdict self-test
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash scripts/ci/check_all_jobs_passed.sh --self-test
+
+      # The ENFORCING half: no lane installs the app except through that
+      # library, none redefines it, and every adb-using run-*.sh that launches
+      # the app also installs through it. Comments, messages and fixtures that
+      # merely NAME an install are text and never fire; `flutter drive`'s own
+      # replace is not an install.
+      - name: Android lanes install only through the flushed fresh-install step
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash tooling/e2e/ci/app-install-lib.sh --check-installs
+
+      # The ENFORCING half of the same library, and the only one that can run
+      # without a device. A RUNTIME skip (`markTestSkipped`) is invisible to
+      # `integrationDriver()` — it records that body as a pass — and on the
+      # `flutter drive` lanes even the reporter's `~N` column never moves for
+      # it, so nothing downstream can notice a proof acquiring an escape route.
+      # This reconciles every markTestSkipped() under haven/integration_test/
+      # against tooling/e2e/expected_drive_skips.txt, where each one carries the
+      # argument for why it cannot fire in the lane that drives it. Undeclared
+      # hatch, stale declaration and changed reason all fail here.
+      #
+      # A STATIC `skip:` is the other kind, and it moves `~N` on both reporters
+      # — which is exactly why it fails here too. No manifest row can describe
+      # one (a row states why a guard cannot fire, and a `skip:` has no guard),
+      # and its ABSENCE from the tree is the premise that entitles a lane to
+      # read any non-zero `~N` as a lost proof. That premise is asserted by this
+      # step, not assumed. The E2E lanes then fail on any declared reason that
+      # actually appears in a drive log, so neither adding a hatch nor firing
+      # one can happen quietly.
+      - name: Integration-test skip hatches are declared
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash tooling/e2e/ci/drive-log-lib.sh --check-manifest
+
+      # A body that begins `if (!flag) return;` passes, having done nothing, on
+      # every build where the flag is off — e2e_combined.dart carried eight.
+      # The fixtures cover the M11 wrappers and keep helper early returns and a
+      # wrapper's own registration gate out of it.
+      - name: No integration-test body returns on a flag
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: |
+          bash scripts/ci/check_no_flag_guarded_test_bodies.sh --self-test
+          bash scripts/ci/check_no_flag_guarded_test_bodies.sh
+
+      # The recorder that PRODUCES that journal is itself a privacy hazard: it
+      # captures full event JSON, ciphertext, and REQ filters carrying identity
+      # pubkeys, mapped to named endpoints. Same shape as the exporter-label ban
+      # and the M7 test-hook boundary — a capability that must exist for the
+      # harness and must be unreachable from the shipped app. The guard also
+      # enforces the ARTIFACT decision (the raw .ndjson is never uploaded; the
+      # redacted summary is) and the one property that makes the recorder safe
+      # to run at all: fail-open is a property of the recorder's TYPE, not of
+      # its call sites.
+      - name: Wire proxy stays test-only
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash scripts/ci/check_wire_proxy_test_only.sh
+
+      # The guard above is greps and one small YAML-block parser, so its
+      # fixtures pin both directions of each check plus the three ways it could
+      # rot into a rubber stamp: a .ndjson named OUTSIDE an upload step must be
+      # ALLOWED (starting the recorder has to name its path), a doc comment
+      # naming `unwrap()` must not count as code (the module has to be able to
+      # explain why it avoids it), and a rename that leaves the signature
+      # extractor matching NOTHING must fail rather than pass for want of
+      # anything to check.
+      - name: Wire-proxy guard self-test
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash scripts/ci/check_wire_proxy_test_only.sh --self-test
+
+      # The POSITIVE half. Everything above proves the wire instrument is
+      # SAFE — unreachable from the app, and each oracle able to fail its own
+      # fixtures. None of it proves the instrument is USED. The wire oracles'
+      # steps in the `harness` job are `--self-test` invocations; that is the whole of
+      # their CI presence, and it is precisely the shape
+      # docs/CI_HARDENING_BACKLOG.md catalogues ten times over as "written,
+      # reviewed, passes its own self-test, executes nowhere".
+      #
+      # So this guard asserts the chain that makes those verdicts mean
+      # something: some lane starts the recorder, points the app at IT rather
+      # than past it, stops it on every path, and runs an oracle over the
+      # journal afterwards under the same sentinel the drive emitted. It is
+      # pure bash over the workflow YAML, so it belongs here rather than in a
+      # lane — and putting it in a lane would be circular anyway.
+      - name: Wire oracles are reached by a lane
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash scripts/ci/check_wire_oracle_lane_reachable.sh
+
+      # ...and its own fixtures, for the same reason every other guard in this
+      # job has them: this one's entire subject is an ABSENCE, and a check that
+      # has stopped matching reports every lane as compliant. The fixtures pin
+      # a break of each of the four links, every route by which the guard could
+      # find nothing to reason over (which must be BROKEN, a distinct exit
+      # code, never a clean pass), and both false-positive directions — a
+      # correctly wired lane and a declared exemption must BOTH stay green, or
+      # the guard gets deleted rather than fixed.
+      - name: Wire-reachability guard self-test
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash scripts/ci/check_wire_oracle_lane_reachable.sh --self-test
+
+      # The wrapper is a guarantee only where it RUNS. Every job that captures
+      # a device, simulator or test log invokes scan-logs.sh or a gated runner
+      # from the checked-in list (each pinned to its own gate-before-echo
+      # fixture); every uploaded .log is a --sink earlier in the job; no
+      # cat/tail/head precedes the first scan; no set -x in the harness; no
+      # .logarchive or .txt upload; every tee'd test transcript is scanned;
+      # --rules-only stays in rust-check.yml/coverage.yml; a recording lane
+      # accounts and discards; a scanning lane builds and rotates.
+      - name: Every captured log reaches the log-privacy wrapper
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash scripts/ci/check_logscan_wired_everywhere.sh
+
+      # Each of the nine rules has a fixture in both directions over a
+      # synthetic tree (an emulator `script:` lane, a retry `command:` lane, a
+      # `${RUNNER_TEMP}` tee, a self-test-only guards workflow), plus the
+      # floors and the extractor cross-check that make a silent parser BROKEN
+      # rather than clean. Count pinned by equality.
+      - name: Log-privacy wiring guard self-test
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash scripts/ci/check_logscan_wired_everywhere.sh --self-test
+
+      # The scanner's policy is what "clean" means in every lane. Read from
+      # the text without cargo: no deferral vocabulary, structural rules on
+      # except the listed relay sink, the declared-plant expectation pinned
+      # per sink and explained in the README, every allowlist entry shaped,
+      # live and proven, every class ledgered.
+      - name: Log-scanner policy and allowlist shape
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash scripts/ci/check_logscan_policy.sh
+
+      # Both directions per rule over mutated copies of the shipped policy
+      # and README and allowlists written from scratch; a section the parser
+      # cannot find is BROKEN, never clean. Count pinned by equality.
+      - name: Log-scanner policy guard self-test
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash scripts/ci/check_logscan_policy.sh --self-test
+
+      # The Tier-1 soak rig links haven-core with `test-utils` ON: the five
+      # probe seams and the unencrypted-store constructors. This is the
+      # negative half of its boundary — no production reach, no build path, the
+      # feature still a DEV edge of rust_builder, and the one line that would
+      # disarm haven-core's `compile_error!` trap (`debug-assertions = true`
+      # under any shipped `[profile.*]`) absent from every manifest but the
+      # rig's own. Plus the two rules the rig's own tests cannot see: no `{:?}`
+      # of a haven_core/cgka/nostr/openmls value, and a timeline field-class
+      # test whose case count is pinned.
+      - name: Soak rig stays test-only
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash scripts/ci/check_soak_test_only.sh
+
+      # Both directions per check over synthetic trees — including the arm that
+      # is the whole reason this is not a bare grep: `test-utils` as a
+      # DEV-dependency of rust_builder must PASS, and as a normal, build- or
+      # target-scoped dependency must fail. Count pinned by equality.
+      - name: Soak test-only guard self-test
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash scripts/ci/check_soak_test_only.sh --self-test
+
+      # The rig steps a clock forward on purpose — that is how a five-minute
+      # run reaches a 288-second horizon — and exactly one kind of seam may see
+      # the offset. A policy instant at a cursor, anchor or delivery-window seam
+      # does not accelerate anything: it fabricates the fork the run then
+      # reports, indistinguishably from a real one. The seam vocabulary is
+      # derived from haven-core, so a rename is BROKEN rather than clean.
+      - name: Soak clock partition
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash scripts/ci/check_soak_clock_partition.sh
+
+      # Fixtures for every converting shape (both `From` directions, a named
+      # `into_wall()`, one outside clock.rs), both partition directions, and
+      # every route to blindness: a renamed newtype, a missing clock module, a
+      # seam that no longer exists in haven-core. Count pinned by equality.
+      - name: Soak clock-partition guard self-test
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash scripts/ci/check_soak_clock_partition.sh --self-test
+
+      # The POSITIVE half: does anything RUN the rig? A soak rig nothing drives
+      # is the most expensive instance of the failure mode
+      # docs/CI_HARDENING_BACKLOG.md catalogues — written, reviewed, green on
+      # its own fixtures, executed nowhere. Eight links: ci.yml calls the pr
+      # profile on `needs: [rust-tooling]`, the caller that runs rust-check.yml's
+      # soak-tooling job (L1); a scheduler's matrix caller carries its slot in
+      # its name, which the issue filer finds each slot's job by (L2);
+      # rust-check.yml runs the shipped binary's `--self-test` (L3); every job
+      # in every soak-*.yml drives through the gated runner under an inner
+      # deadline and uploads only after it (L4); every such job also scans in a
+      # step of its own that the drive's outcome cannot switch off (L7); the
+      # profiles nest over (scenario, arm) pairs (L5); the TOML's deadline
+      # equals the workflow's literal (L6); and soak-nightly.yml and
+      # soak-weekly.yml call the nightly and the weekly profile with per-slot
+      # seeds, off every other cron, non-cancelling, each checkout granted,
+      # one artifact name per slot (L8).
+      - name: Soak lane is reached and its numbers agree
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash scripts/ci/check_soak_lane_reachable.sh
+
+      # Every link broken in turn over synthetic workflow trees, plus both
+      # false-positive directions and every way the extractor could go blind
+      # (no matrix caller to read, a job list it cannot parse, a profile
+      # declaring nothing). Count pinned by equality.
+      - name: Soak lane-reachability guard self-test
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash scripts/ci/check_soak_lane_reachable.sh --self-test
+
+      # The one definition of a scheduled soak seed (`0x` + 16 hex of
+      # sha256("<profile>|<date>|<slot>")), from the RUN's created_at, never the
+      # local clock and never `/attempts/<n>`. Not a `check_*`: it is the
+      # scheduler's tool, so its fixtures are the proof — a known vector from an
+      # independent hash, every refusal printing no seed, and a recording `gh`
+      # that reds if the re-run's attempt URL is ever built. Count pinned by
+      # equality.
+      - name: Soak seed derivation self-test
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash scripts/ci/soak_seed.sh --self-test
+
+      # The nightly's issue path. Not a `check_*`: its subject is the GitHub
+      # API, so its fixtures are the proof — the body EQUALS the allowlist, each
+      # field from its one source; one refusal per shape, each with zero `gh`
+      # calls; a tree full of stray names, endpoints and instants contributes
+      # nothing but verdict.log; no-verdict (an empty AND a missing slot) and
+      # leak-contained carry no tree field; one issue per key, a second night
+      # comments, a doubled or saturated dedup refuses; no `--file`, no call of
+      # any kind; and the backstop scan refuses on anything but clean. `gh` and
+      # the scanner binary are stubs; scan-logs.sh and its key-material floor
+      # are real. Count pinned by equality.
+      - name: Soak issue filing self-test
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash scripts/ci/file_soak_issue.sh --self-test
+
+      - name: Identity-delete prefs residue
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash scripts/ci/check_identity_delete_prefs_residue.sh
+
+      # The guard above is a hand-written extractor, so its fixtures pin the
+      # regression found while writing it: a mutated-out clear left behind as
+      # a comment still contains the literal `.remove(name)` text and must not
+      # read as live. The rest cover the read-vs-clear distinction the whole
+      # guard exists for, a stale keep-list entry, and both anti-vacuity floors
+      # — zero keys found at all, and a partially-broken extractor that finds
+      # some but far fewer than the real tree has.
+      - name: Identity-delete residue guard self-test
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash scripts/ci/check_identity_delete_prefs_residue.sh --self-test
+
+      # Both guards below are advisory-layer infrastructure, and both reason
+      # about things a green verdict cannot demonstrate: that a hallucinated
+      # citation is DEMOTED rather than published, and that a model edit
+      # outside the manifest is REFUSED rather than proposed. Neither ever runs
+      # in an enforcing mode here — their subject is another workflow's
+      # behaviour — so the fixtures are the only proof they still work.
+      - name: Advisory-finding anchor verifier self-test
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash scripts/ci/check_ai_finding_anchors.sh --self-test
+
+      - name: Manifest-author diff bound self-test
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash scripts/ci/check_manifest_author_diff.sh --self-test
+
+      # Its subject is the author job's failure log, so only the fixtures can
+      # prove it prints the reason alone, escaped, and nothing else.
+      - name: Manifest-author failure reporter self-test
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash scripts/ci/report_manifest_author_failure.sh --self-test
+
+      # The manifest is a join table between what the app PROMISES the user and
+      # what makes that promise true, and nothing about a JSON file resists rot:
+      # a test gets renamed, a guard stops being wired, a warning gets deleted,
+      # and the manifest keeps asserting the world it was written against. This
+      # re-derives every row from the tree — cited symbols, cited tests (present,
+      # not `#[ignore]`d, not `skip:`ed, not in expected_test_skips.txt, no
+      # `markTestSkipped` under integration_test/, and actually asserting),
+      # cited guards (present AND wired in an ENFORCING run here, not merely as
+      # their own --self-test), every `privacy*` string classified, every iOS
+      # usage description and consent-dialog sentence classified, and every
+      # event-kind construction token declared. The ratchet then compares
+      # against the base ref: CI cannot judge whether weakening a guarantee is
+      # justified, only force it to be stated where review sees it. The fetch
+      # lives in the same step as the check because `actions/checkout` is
+      # shallow — a separate step could be skipped, and a ratchet that cannot
+      # read its baseline must fail, never pass. It runs LAST because it cites
+      # the other guards, so every specific verdict has already printed above.
+      # The baseline this step names is the commit the change is BUILT ON,
+      # never the live tip of the default branch. On a pull request that is
+      # `pull_request.base.sha`; on a push it is `event.before`, the PREVIOUS
+      # TIP OF THE SAME BRANCH — a push to main therefore ratchets against what
+      # main was a moment earlier, not against a diverged branch. Anchoring on
+      # the tip was wrong twice: a tag build (release-build.yml then called
+      # this job too) would fetch a main that had moved on and report every newer
+      # invariant as `.deleted`, failing the release gate on a phantom
+      # weakening; and on a push to main the tip IS the pushed commit, so the
+      # baseline equalled HEAD and the ratchet — the thing this workstream is
+      # built around — was silently vacuous on the one path that has no branch
+      # protection in front of it. `event.before` fixes that: a direct push that
+      # deletes an invariant is now caught.
+      #
+      # NAMING THE REF IS NOT OPTIONAL. The script's own default when invoked
+      # with no flags is `origin/main` — precisely the live tip condemned above
+      # — so every caller that cares must pass `--baseline-ref`. This step does;
+      # `privacy-manifest-author.yml` does NOT, and validates its proposal
+      # against main's tip on purpose (its branch is cut from that tip, so the
+      # two coincide, and its proposals are additive by construction).
+      # Where no base commit exists (tag, new branch, manual run) there is no
+      # "change" to ratchet, so rules 1-14 run and only the comparison is
+      # skipped — announced, never silent.
+      - name: Privacy invariants describe this repository
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          set -Eeuo pipefail
+          baseline=""
+          if [[ -n "${PR_BASE_SHA:-}" ]]; then
+            baseline="${PR_BASE_SHA}"
+          elif [[ -n "${PUSH_BEFORE:-}" \
+               && "${PUSH_BEFORE}" != "0000000000000000000000000000000000000000" ]]; then
+            baseline="${PUSH_BEFORE}"
+          fi
+          if [[ -z "${baseline}" ]]; then
+            echo "::notice::no base commit for this event (tag build, new branch or manual run) —" \
+                 "running every rule, skipping only the ratchet comparison"
+            bash scripts/ci/check_privacy_invariants.sh --no-ratchet
+            exit 0
+          fi
+          git fetch --no-tags --depth=1 origin "${baseline}"
+          bash scripts/ci/check_privacy_invariants.sh --baseline-ref "${baseline}"
+
+      # The guard above is a hand-written extractor over four languages, so its
+      # fixtures pin each way it could be wrong on CORRECT input as well as on
+      # broken input: a PROSE `#[ignore]` comment must not read as an attribute
+      # (there are five such comments in-tree), a Dart name split across
+      # adjacent literals with a `\u` escape must resolve, one key may be an
+      # assertion under one invariant and a disclosure under another (~24
+      # strings promise and warn in one paragraph), and a decoy kind inside
+      # `#[cfg(test)]` must not read as a new wire kind. The five that matter
+      # most are the ones this workstream exists for: an assertion on an
+      # accepted deviation, a deleted disclosure, an unwired guard, a
+      # self-test-only wiring cited as proof, and a stale ratchet override.
+      #
+      # All of them are driven through the same `run_all_checks` list the
+      # enforcing step above uses, so a check unwired from production is
+      # unwired from these fixtures too and its fixtures go red. (They used to
+      # be two independent lists, and had already drifted.) One fixture is
+      # structural rather than a manifest mutation: every `check_*` must be in
+      # that list — or, for the two that cannot run over a miniature fixture
+      # tree, invoked by `main` AND carrying fixtures of its own — and `main`
+      # must still drive the list, so neither a check nor the list itself can
+      # be written and wired nowhere while counting as coverage.
+      - name: Privacy-invariants guard self-test
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash scripts/ci/check_privacy_invariants.sh --self-test
+
+      # The one guard in this job whose subject is a workflow, not the tree, so
+      # its fixtures are the only thing that can catch a widened re-run rule.
+      # They are hermetic: `gh` is stubbed, and the `curl` stub is checked in
+      # the same run against the real curl talking to a loopback server, so
+      # nothing leaves the runner and the fake cannot drift from the tool. Some
+      # fixtures DO read the tree: the signature must appear in exactly one
+      # file, read with untracked files too, so a second copy is caught in the
+      # commit that introduces it rather than the one after; and the W
+      # fixtures read .github/workflows (python3, stdlib only).
+      - name: Runner-loss re-run gate self-test
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash scripts/ci/rerun_runner_losses.sh --self-test
+
+      # A step without the standard `if:` is skipped after any earlier red:
+      # run 44523702729 lost its Dart setup that way, behind a failed xmllint
+      # install, and two Dart guards then failed for want of `dart`.
+      - name: Repo-guards step conditions
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash scripts/ci/check_repo_guards_step_conditions.sh
+
+      - name: Repo-guards step conditions (self-test)
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash scripts/ci/check_repo_guards_step_conditions.sh --self-test
+
+      # The installer's subject is the archive, so its fixtures are the proof:
+      # a stubbed apt-get that is healthy, stale, down or hung.
+      - name: CI tool installer self-test
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash scripts/ci/ensure_ci_tools.sh --self-test
+
+  # The E2E harnesses' hermetic self-tests: each drives a lane's real runner
+  # against a stub device, simulator or relay, so they are minutes of process
+  # churn rather than greps, and beside the static checks they took the one job
+  # to 29.7 of its 30 minutes on a slow runner (run 45921320644; 492 s of it the
+  # launch gate's). A job of their own runs them in parallel with the static
+  # checks, under the same `if:` rule (check_repo_guards_step_conditions.sh).
+  harness:
+    name: E2E harness self-tests
+    runs-on: ubuntu-latest
+    # A hang guard sized from measurement: these steps took 15.1 min in run
+    # 45921320644 (907 s, 492 s of it the launch gate's, at its old cap), on
+    # a runner that took 29.7 min for the job they were part of; the job's
+    # setup is under a minute. 30 is ~2x that.
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        id: checkout
+        uses: actions/checkout@v7
+
+      # The same tools as the static checks' job, for the harnesses that parse
+      # XML or JSON.
+      - name: Ensure xmllint, jq and zstd
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        timeout-minutes: 7
+        run: bash scripts/ci/ensure_ci_tools.sh xmllint=libxml2-utils jq=jq zstd=zstd
+
+      # The one non-bash step in this workflow. `check-wire-canaries.dart`
+      # is a plain Dart program with no package dependencies — it imports
+      # `dart:convert`/`math`/`typed_data` and one relative library — so it
+      # needs an SDK but no `pub get` and no Flutter. setup-dart is ~10 s,
+      # which is why the canary self-test can live here with the other
+      # harnesses instead of behind the coverage job's toolchain.
+      - name: Set up Dart
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        uses: dart-lang/setup-dart@v1
+        with:
+          sdk: stable
+
+      # The provisioning step itself: an sdkmanager that exits 0 having
+      # installed nothing, and a package whose binary does not run, must both
+      # fail CLOSED and say infrastructure — the two shapes that reached CI as
+      # a story about the emulator — and so must a platform-tools whose adb
+      # is missing. Its fake emulator refuses a probe without `-no-window`, as
+      # a runner with no desktop libraries does, so a probe that drops the
+      # flag reds here and not in thirteen lanes.
+      - name: E2E harness self-test (Android SDK provisioning)
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash tooling/e2e/ci/provision-android-sdk.sh --self-test
+
+      # The emulator steps' pre-launch adb check: a runnable adb passes; a
+      # missing or failing one is rc 3, says infrastructure with the evidence
+      # that explains it, and ends the emulator action's own process (proved
+      # on the real process table) so the step fails in seconds, not at its
+      # cap.
+      - name: E2E harness self-test (pre-launch adb check)
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash tooling/e2e/ci/require-adb.sh --self-test
+
+      # The location-lane gate over `dumpsys location` in AOSP 14's grammar
+      # (a provider not yet served, a test provider, an image with no fused
+      # provider, a registration that says enabled under a disabled provider)
+      # and its window over a stub adb: a switch turned on, a provider never
+      # served and a hung adb each end as they must, the last two named and
+      # bounded. Its fixture count is pinned by equality.
+      - name: E2E harness self-test (location-stack gate)
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash tooling/e2e/ci/location-ready-lib.sh --self-test
+
+      # The proof B1's and B3's `fail()` turn into rc 75: only a changed pid or
+      # a higher start count is a system_server restart, an unreadable read
+      # proves nothing, and the markers are named, never their lines. Its reads
+      # over a stub adb: a running system_server is read once with no wait, a
+      # restarted one once it has a pid, and a pid that never comes and a hung
+      # adb are bounded and still return. Its fixture count is pinned by
+      # equality.
+      - name: E2E harness self-test (system_server restart proof)
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash tooling/e2e/ci/system-server-lib.sh --self-test
 
       # The inner deadline itself. Its critical fixture is exit-code
       # PASS-THROUGH: if a genuine test failure were ever reported as 124,
@@ -1982,17 +2660,24 @@ jobs:
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         run: bash tooling/e2e/ci/run-relay-management.sh --self-test
 
-      - name: Relay status states covered (every Relays-page state proved)
-        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
-        run: bash scripts/ci/check_relay_status_states_covered.sh
-
-      - name: Relay status states guard self-test
-        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
-        run: bash scripts/ci/check_relay_status_states_covered.sh --self-test
-
       - name: E2E harness self-test (background-catchup leak gate)
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         run: bash tooling/e2e/ci/run-m7-background-catchup.sh --self-test
+
+      - name: E2E harness self-test (Android resume lane)
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash tooling/e2e/ci/run-android-resume.sh --self-test
+
+      - name: E2E harness self-test (Android resume lane, stop job)
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash tooling/e2e/ci/run-android-resume-stop.sh --self-test
+
+      # The in-guest app egress gate on e2e-android, against a stubbed adb and
+      # guest: each verdict and each way the gate itself can break, and the
+      # lane's wiring.
+      - name: E2E harness self-test (in-guest app egress gate)
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash tooling/e2e/ci/app-egress-gate.sh --self-test
 
       - name: E2E harness self-test (secret-leak scanner)
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
@@ -2049,37 +2734,6 @@ jobs:
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         run: bash tooling/e2e/ci/check-proxy-sidecar-summary.sh --self-test
 
-      # The retry ENGINE, not just its predicate: a transient 429 is ridden out,
-      # a compile error and a full disk are not, a persistent 429 stops at
-      # exactly the attempt count with one ::error:: saying INFRASTRUCTURE and
-      # that no test ran, and a budget an earlier build in the step already
-      # spent starts no further attempt. Its fake `flutter` refuses both a
-      # non-build argv and a build missing the flags the wrapper adds, so a
-      # green run means the command line was really passed through.
-      - name: Build-retry engine self-test
-        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
-        run: bash scripts/ci/build_apk_with_retry.sh --self-test
-
-      # Every Gradle-building job restores the shared dependency cache before
-      # its first build and builds through that classified retry, and exactly
-      # ONE job writes the cache key. A cold ~/.gradle fetches hundreds of POMs
-      # from a shared runner IP, which is what HTTP 429'd a lane into a red job
-      # that ran no test (CI run 35622556197); a cold build takes 455-946 s
-      # against a warm one's 29-48 s.
-      - name: Gradle builds are cached and retried by class
-        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
-        run: bash scripts/ci/check_gradle_build_hardened.sh
-
-      # Both directions: a building job with no cache step, one whose restore
-      # lands after its build, a bare `flutter build apk`, a non-canonical key
-      # or path, a second writer and a save without `if: success()` each fail;
-      # a bare build quoted in a COMMENT is prose and passes; an exemption is
-      # honoured only when it carries a reason. Fixture count pinned by
-      # equality.
-      - name: Gradle build hardening guard self-test
-        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
-        run: bash scripts/ci/check_gradle_build_hardened.sh --self-test
-
       # The fresh-install broadcast barrier every Android lane installs through.
       # Against a stub device: a fresh install is checked, then followed by a
       # drained package-manager handler and a loopers-flushing barrier under the
@@ -2097,15 +2751,6 @@ jobs:
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         run: bash tooling/e2e/ci/app-install-lib.sh --self-test
 
-      # The ENFORCING half: no lane installs the app except through that
-      # library, none redefines it, and every adb-using run-*.sh that launches
-      # the app also installs through it. Comments, messages and fixtures that
-      # merely NAME an install are text and never fire; `flutter drive`'s own
-      # replace is not an install.
-      - name: Android lanes install only through the flushed fresh-install step
-        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
-        run: bash tooling/e2e/ci/app-install-lib.sh --check-installs
-
       # Guards the predicate that catches `flutter drive` exiting 0 on a FAILED
       # test. Its critical fixture is the verbatim run-30753193231 log in which
       # a setUpAll failure was reported to the driver as "All tests passed." —
@@ -2114,38 +2759,6 @@ jobs:
       - name: E2E harness self-test (drive-log failure predicate)
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         run: bash tooling/e2e/ci/drive-log-lib.sh --self-test
-
-      # The ENFORCING half of the same library, and the only one that can run
-      # without a device. A RUNTIME skip (`markTestSkipped`) is invisible to
-      # `integrationDriver()` — it records that body as a pass — and on the
-      # `flutter drive` lanes even the reporter's `~N` column never moves for
-      # it, so nothing downstream can notice a proof acquiring an escape route.
-      # This reconciles every markTestSkipped() under haven/integration_test/
-      # against tooling/e2e/expected_drive_skips.txt, where each one carries the
-      # argument for why it cannot fire in the lane that drives it. Undeclared
-      # hatch, stale declaration and changed reason all fail here.
-      #
-      # A STATIC `skip:` is the other kind, and it moves `~N` on both reporters
-      # — which is exactly why it fails here too. No manifest row can describe
-      # one (a row states why a guard cannot fire, and a `skip:` has no guard),
-      # and its ABSENCE from the tree is the premise that entitles a lane to
-      # read any non-zero `~N` as a lost proof. That premise is asserted by this
-      # step, not assumed. The E2E lanes then fail on any declared reason that
-      # actually appears in a drive log, so neither adding a hatch nor firing
-      # one can happen quietly.
-      - name: Integration-test skip hatches are declared
-        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
-        run: bash tooling/e2e/ci/drive-log-lib.sh --check-manifest
-
-      # A body that begins `if (!flag) return;` passes, having done nothing, on
-      # every build where the flag is off — e2e_combined.dart carried eight.
-      # The fixtures cover the M11 wrappers and keep helper early returns and a
-      # wrapper's own registration gate out of it.
-      - name: No integration-test body returns on a flag
-        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
-        run: |
-          bash scripts/ci/check_no_flag_guarded_test_bodies.sh --self-test
-          bash scripts/ci/check_no_flag_guarded_test_bodies.sh
 
       # Guards the B1 lane's publish-count PARSER. Its critical fixture is the
       # `Published to 0/1` line — P0-1's own signature, which a substring grep
@@ -2161,7 +2774,8 @@ jobs:
       # where a NEIGHBOURING permission is granted while ours is not (a bare
       # `granted=true` grep would report the location permission as held). If
       # either rots, the lane goes green on a chain that never carried a real
-      # GPS fix.
+      # GPS fix. Its `fail()` runs end to end: rc 75 only on a proved
+      # system_server restart across the drive, read before and after it.
       - name: E2E harness self-test (real-GPS oracle predicates)
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         run: bash tooling/e2e/ci/run-b3-real-gps.sh --self-test
@@ -2174,7 +2788,12 @@ jobs:
       # first, the lane would bless the silent-failure defect it exists to find.
       # Two more pin the vacuity routes: a zero baseline (it never published, so
       # "it stopped" is meaningless) and an error surface that was already up
-      # before the toggle.
+      # before the toggle. The lane's guest-network gates run over a stub adb:
+      # a guest that never settles, or never connects to the relay, is rc 75
+      # with no drive, adb noise is no connect, and a guest with no probe, or
+      # one that failed without a connect error, drives, warned. The probe
+      # shell itself runs under sh against a fake nc, and the relay URL guard
+      # refuses anything but ws://<IPv4>:<port>.
       - name: E2E harness self-test (provider-toggle oracle)
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         run: bash tooling/e2e/ci/run-b6-location-provider-toggle.sh --self-test
@@ -2255,15 +2874,16 @@ jobs:
       # installed, a loopback probe observed, a deliberate egress to
       # 192.0.2.1 observed) can only be proven on a real runner and are
       # enforced there at install time. What belongs HERE is everything that
-      # decides a VERDICT off-kernel: the CIDR matcher, the two allow-list
-      # shapes that would silently turn enforce mode into a no-op (a default
-      # route; an IPv6 CIDR the matcher cannot evaluate), the kernel-line
-      # parser against real `iptables -j LOG` output, and all four report
-      # verdicts — including the two that must NOT be confused, an empty
+      # decides a verdict or a label off-kernel: the CIDR matcher, the
+      # allow-list shapes that would hide every class from the report (a
+      # default route; an IPv6 CIDR the matcher cannot evaluate), the
+      # kernel-line parser against real `iptables -j LOG` output, the report's
+      # exit codes — including the two that must NOT be confused, an empty
       # capture (rc 3, "no evidence") versus an empty EXTERNAL set (rc 0, the
-      # healthy hermetic result). It also parses the checked-in
-      # egress-allowlist.txt, so a broken allow-list is caught now rather than
-      # on the day someone attempts the flip to enforcement.
+      # healthy hermetic result) — its labels by socket UID and closing summary
+      # of unlisted classes (never a failure), and the refusal of
+      # HAVEN_EGRESS_MODE=enforce (the guard only observes). It also parses
+      # the checked-in egress-allowlist.txt, which every install validates.
       - name: E2E harness self-test (egress guard)
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         run: bash tooling/e2e/ci/setup-network-guard.sh --self-test
@@ -2341,11 +2961,40 @@ jobs:
 
       # The iOS launch gate's runner, against stubbed simctl/xcodebuild/pf/gh:
       # each verdict keeps its own exit code (a crash, a hung test, a corrupt
-      # or yanked predecessor, egress that is not blocked, no test started),
-      # and nothing reaches the output before the log-privacy gate.
+      # or yanked predecessor or baseline, egress that is not blocked, no test
+      # started), the baseline leg runs only below the upgrade source, and
+      # nothing reaches the output before the log-privacy gate.
       - name: E2E harness self-test (iOS launch gate)
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         run: bash tooling/e2e/ci/run-launch-gate-ios.sh --self-test
+
+      # The runner's own log, read after an egress block, against stubbed
+      # pgrep/uname/lsof/readlink: the Listener found through lsof on macOS and
+      # /proc on Linux, bin.<version> included; each line seen on any page and
+      # the legacy and other services' lookalikes not; no Listener, no log or an
+      # unreadable one "not found"; and an address, host and job id planted in
+      # the root and the log absent from the one line it prints.
+      - name: E2E harness self-test (runner cancel cause)
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash tooling/e2e/ci/runner-cancel-cause.sh --self-test
+
+      # Against a stubbed xcrun: the newest runtime (of two of one version, the
+      # one supporting the preferred type, then the higher build), a device on
+      # THAT runtime, and a type it supports, with a warning on the fallback;
+      # no iOS runtime or no supported iPhone fails.
+      - name: E2E harness self-test (iOS simulator boot)
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash tooling/e2e/ci/boot-ios-sim.sh --self-test
+
+      # The lanes' simulator checkpoint, against a stubbed xcrun: a Booted
+      # device passes untouched; one found down at the job's FIRST checkpoint
+      # (CI jobs 148051403237, 141021681153) is booted again once, in order,
+      # with a hung wait cut at its bound and nothing it started left alive;
+      # one found down at any later checkpoint is never repaired; and no line
+      # names the device.
+      - name: E2E harness self-test (iOS simulator checkpoint)
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash tooling/e2e/ci/ios-sim-lib.sh --self-test
 
       # The Android launch gate's runner against a stubbed adb: a crash at
       # launch, a restart or ANR mid-journey, Intro after a relaunch, a name
@@ -2356,11 +3005,19 @@ jobs:
       # selectors do not know (rc 2) or that is not the Photo Picker (rc 1), a
       # photo that is late or lost after a restart, background sharing that
       # will not turn on, no leg reaching MapShell (rc 2), a gallery the device
-      # would not seed (rc 2) or never answered for (rc 3) — and no picker
-      # description ever reaches a transcript.
+      # would not seed (rc 2) or never answered for (rc 3), Google Play
+      # services on the AOSP job's device (rc 2) — and no picker description
+      # ever reaches a transcript.
+      #
+      # Its stub device answers on a call-counting clock, so nothing in it
+      # waits on time; it is ~150 fixtures of process churn, 305-492 s over 81
+      # runs since b0be108 (2026-11-21..27, bimodal by runner), over the old 8-minute cap
+      # on the slow ones (run 45921320644). 12 is ~1.5x that worst. The AOSP
+      # job's 11 fixtures, one a full healthy run, add ~4.5% (measured locally,
+      # 2026-12-04: 795 s in all), ~515 s at that worst: still ~1.4x under 12.
       - name: E2E harness self-test (Android launch gate)
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
-        timeout-minutes: 8
+        timeout-minutes: 12
         run: bash tooling/e2e/ci/run-launch-gate-android.sh --self-test
 
       # The screen reader the Android gate decides on: exact-line matching,
@@ -2528,189 +3185,6 @@ jobs:
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         run: dart tooling/e2e/ci/bgp-wire-probe.dart --self-test
 
-      # The recorder that PRODUCES that journal is itself a privacy hazard: it
-      # captures full event JSON, ciphertext, and REQ filters carrying identity
-      # pubkeys, mapped to named endpoints. Same shape as the exporter-label ban
-      # and the M7 test-hook boundary — a capability that must exist for the
-      # harness and must be unreachable from the shipped app. The guard also
-      # enforces the ARTIFACT decision (the raw .ndjson is never uploaded; the
-      # redacted summary is) and the one property that makes the recorder safe
-      # to run at all: fail-open is a property of the recorder's TYPE, not of
-      # its call sites.
-      - name: Wire proxy stays test-only
-        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
-        run: bash scripts/ci/check_wire_proxy_test_only.sh
-
-      # The guard above is greps and one small YAML-block parser, so its
-      # fixtures pin both directions of each check plus the three ways it could
-      # rot into a rubber stamp: a .ndjson named OUTSIDE an upload step must be
-      # ALLOWED (starting the recorder has to name its path), a doc comment
-      # naming `unwrap()` must not count as code (the module has to be able to
-      # explain why it avoids it), and a rename that leaves the signature
-      # extractor matching NOTHING must fail rather than pass for want of
-      # anything to check.
-      - name: Wire-proxy guard self-test
-        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
-        run: bash scripts/ci/check_wire_proxy_test_only.sh --self-test
-
-      # The POSITIVE half. Everything above proves the wire instrument is
-      # SAFE — unreachable from the app, and each oracle able to fail its own
-      # fixtures. None of it proves the instrument is USED. The three oracle
-      # steps in this job are `--self-test` invocations; that is the whole of
-      # their CI presence, and it is precisely the shape
-      # docs/CI_HARDENING_BACKLOG.md catalogues ten times over as "written,
-      # reviewed, passes its own self-test, executes nowhere".
-      #
-      # So this guard asserts the chain that makes those verdicts mean
-      # something: some lane starts the recorder, points the app at IT rather
-      # than past it, stops it on every path, and runs an oracle over the
-      # journal afterwards under the same sentinel the drive emitted. It is
-      # pure bash over the workflow YAML, so it belongs here rather than in a
-      # lane — and putting it in a lane would be circular anyway.
-      - name: Wire oracles are reached by a lane
-        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
-        run: bash scripts/ci/check_wire_oracle_lane_reachable.sh
-
-      # ...and its own fixtures, for the same reason every other guard in this
-      # job has them: this one's entire subject is an ABSENCE, and a check that
-      # has stopped matching reports every lane as compliant. The fixtures pin
-      # a break of each of the four links, every route by which the guard could
-      # find nothing to reason over (which must be BROKEN, a distinct exit
-      # code, never a clean pass), and both false-positive directions — a
-      # correctly wired lane and a declared exemption must BOTH stay green, or
-      # the guard gets deleted rather than fixed.
-      - name: Wire-reachability guard self-test
-        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
-        run: bash scripts/ci/check_wire_oracle_lane_reachable.sh --self-test
-
-      # The wrapper is a guarantee only where it RUNS. Every job that captures
-      # a device, simulator or test log invokes scan-logs.sh or a gated runner
-      # from the checked-in list (each pinned to its own gate-before-echo
-      # fixture); every uploaded .log is a --sink earlier in the job; no
-      # cat/tail/head precedes the first scan; no set -x in the harness; no
-      # .logarchive or .txt upload; every tee'd test transcript is scanned;
-      # --rules-only stays in rust-check.yml/coverage.yml; a recording lane
-      # accounts and discards; a scanning lane builds and rotates.
-      - name: Every captured log reaches the log-privacy wrapper
-        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
-        run: bash scripts/ci/check_logscan_wired_everywhere.sh
-
-      # Each of the nine rules has a fixture in both directions over a
-      # synthetic tree (an emulator `script:` lane, a retry `command:` lane, a
-      # `${RUNNER_TEMP}` tee, a self-test-only guards workflow), plus the
-      # floors and the extractor cross-check that make a silent parser BROKEN
-      # rather than clean. Count pinned by equality.
-      - name: Log-privacy wiring guard self-test
-        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
-        run: bash scripts/ci/check_logscan_wired_everywhere.sh --self-test
-
-      # The scanner's policy is what "clean" means in every lane. Read from
-      # the text without cargo: no deferral vocabulary, structural rules on
-      # except the listed relay sink, the declared-plant expectation pinned
-      # per sink and explained in the README, every allowlist entry shaped,
-      # live and proven, every class ledgered.
-      - name: Log-scanner policy and allowlist shape
-        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
-        run: bash scripts/ci/check_logscan_policy.sh
-
-      # Both directions per rule over mutated copies of the shipped policy
-      # and README and allowlists written from scratch; a section the parser
-      # cannot find is BROKEN, never clean. Count pinned by equality.
-      - name: Log-scanner policy guard self-test
-        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
-        run: bash scripts/ci/check_logscan_policy.sh --self-test
-
-      # The Tier-1 soak rig links haven-core with `test-utils` ON: the five
-      # probe seams and the unencrypted-store constructors. This is the
-      # negative half of its boundary — no production reach, no build path, the
-      # feature still a DEV edge of rust_builder, and the one line that would
-      # disarm haven-core's `compile_error!` trap (`debug-assertions = true`
-      # under any shipped `[profile.*]`) absent from every manifest but the
-      # rig's own. Plus the two rules the rig's own tests cannot see: no `{:?}`
-      # of a haven_core/cgka/nostr/openmls value, and a timeline field-class
-      # test whose case count is pinned.
-      - name: Soak rig stays test-only
-        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
-        run: bash scripts/ci/check_soak_test_only.sh
-
-      # Both directions per check over synthetic trees — including the arm that
-      # is the whole reason this is not a bare grep: `test-utils` as a
-      # DEV-dependency of rust_builder must PASS, and as a normal, build- or
-      # target-scoped dependency must fail. Count pinned by equality.
-      - name: Soak test-only guard self-test
-        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
-        run: bash scripts/ci/check_soak_test_only.sh --self-test
-
-      # The rig steps a clock forward on purpose — that is how a five-minute
-      # run reaches a 288-second horizon — and exactly one kind of seam may see
-      # the offset. A policy instant at a cursor, anchor or delivery-window seam
-      # does not accelerate anything: it fabricates the fork the run then
-      # reports, indistinguishably from a real one. The seam vocabulary is
-      # derived from haven-core, so a rename is BROKEN rather than clean.
-      - name: Soak clock partition
-        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
-        run: bash scripts/ci/check_soak_clock_partition.sh
-
-      # Fixtures for every converting shape (both `From` directions, a named
-      # `into_wall()`, one outside clock.rs), both partition directions, and
-      # every route to blindness: a renamed newtype, a missing clock module, a
-      # seam that no longer exists in haven-core. Count pinned by equality.
-      - name: Soak clock-partition guard self-test
-        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
-        run: bash scripts/ci/check_soak_clock_partition.sh --self-test
-
-      # The POSITIVE half: does anything RUN the rig? A soak rig nothing drives
-      # is the most expensive instance of the failure mode
-      # docs/CI_HARDENING_BACKLOG.md catalogues — written, reviewed, green on
-      # its own fixtures, executed nowhere. Eight links: ci.yml calls the pr
-      # profile on `needs: [rust-tooling]`, the caller that runs rust-check.yml's
-      # soak-tooling job (L1); a scheduler's matrix caller carries its slot in
-      # its name, which the issue filer finds each slot's job by (L2);
-      # rust-check.yml runs the shipped binary's `--self-test` (L3); every job
-      # in every soak-*.yml drives through the gated runner under an inner
-      # deadline and uploads only after it (L4); every such job also scans in a
-      # step of its own that the drive's outcome cannot switch off (L7); the
-      # profiles nest over (scenario, arm) pairs (L5); the TOML's deadline
-      # equals the workflow's literal (L6); and soak-nightly.yml calls the
-      # nightly profile with per-slot seeds, off every other cron,
-      # non-cancelling, each checkout granted, one artifact name per slot (L8).
-      - name: Soak lane is reached and its numbers agree
-        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
-        run: bash scripts/ci/check_soak_lane_reachable.sh
-
-      # Every link broken in turn over synthetic workflow trees, plus both
-      # false-positive directions and every way the extractor could go blind
-      # (no matrix caller to read, a job list it cannot parse, a profile
-      # declaring nothing). Count pinned by equality.
-      - name: Soak lane-reachability guard self-test
-        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
-        run: bash scripts/ci/check_soak_lane_reachable.sh --self-test
-
-      # The one definition of a scheduled soak seed (`0x` + 16 hex of
-      # sha256("<profile>|<date>|<slot>")), from the RUN's created_at, never the
-      # local clock and never `/attempts/<n>`. Not a `check_*`: it is the
-      # scheduler's tool, so its fixtures are the proof — a known vector from an
-      # independent hash, every refusal printing no seed, and a recording `gh`
-      # that reds if the re-run's attempt URL is ever built. Count pinned by
-      # equality.
-      - name: Soak seed derivation self-test
-        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
-        run: bash scripts/ci/soak_seed.sh --self-test
-
-      # The nightly's issue path. Not a `check_*`: its subject is the GitHub
-      # API, so its fixtures are the proof — the body EQUALS the allowlist, each
-      # field from its one source; one refusal per shape, each with zero `gh`
-      # calls; a tree full of stray names, endpoints and instants contributes
-      # nothing but verdict.log; no-verdict (an empty AND a missing slot) and
-      # leak-contained carry no tree field; one issue per key, a second night
-      # comments, a doubled or saturated dedup refuses; no `--file`, no call of
-      # any kind; and the backstop scan refuses on anything but clean. `gh` and
-      # the scanner binary are stubs; scan-logs.sh and its key-material floor
-      # are real. Count pinned by equality.
-      - name: Soak issue filing self-test
-        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
-        run: bash scripts/ci/file_soak_issue.sh --self-test
-
       # The soak runner's own hermetic fixtures: the sink spec, the containment
       # branch (every capture deleted, one harness-authored line left, nothing
       # interpolated into it), the fixed needle directory, the wiring pin
@@ -2723,155 +3197,3 @@ jobs:
       - name: E2E harness self-test (soak lane runner)
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         run: bash tooling/e2e/ci/run-soak-core.sh --self-test
-
-      - name: Identity-delete prefs residue
-        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
-        run: bash scripts/ci/check_identity_delete_prefs_residue.sh
-
-      # The guard above is a hand-written extractor, so its fixtures pin the
-      # regression found while writing it: a mutated-out clear left behind as
-      # a comment still contains the literal `.remove(name)` text and must not
-      # read as live. The rest cover the read-vs-clear distinction the whole
-      # guard exists for, a stale keep-list entry, and both anti-vacuity floors
-      # — zero keys found at all, and a partially-broken extractor that finds
-      # some but far fewer than the real tree has.
-      - name: Identity-delete residue guard self-test
-        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
-        run: bash scripts/ci/check_identity_delete_prefs_residue.sh --self-test
-
-      # Both guards below are advisory-layer infrastructure, and both reason
-      # about things a green verdict cannot demonstrate: that a hallucinated
-      # citation is DEMOTED rather than published, and that a model edit
-      # outside the manifest is REFUSED rather than proposed. Neither ever runs
-      # in an enforcing mode here — their subject is another workflow's
-      # behaviour — so the fixtures are the only proof they still work.
-      - name: Advisory-finding anchor verifier self-test
-        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
-        run: bash scripts/ci/check_ai_finding_anchors.sh --self-test
-
-      - name: Manifest-author diff bound self-test
-        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
-        run: bash scripts/ci/check_manifest_author_diff.sh --self-test
-
-      # Its subject is the author job's failure log, so only the fixtures can
-      # prove it prints the reason alone, escaped, and nothing else.
-      - name: Manifest-author failure reporter self-test
-        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
-        run: bash scripts/ci/report_manifest_author_failure.sh --self-test
-
-      # The manifest is a join table between what the app PROMISES the user and
-      # what makes that promise true, and nothing about a JSON file resists rot:
-      # a test gets renamed, a guard stops being wired, a warning gets deleted,
-      # and the manifest keeps asserting the world it was written against. This
-      # re-derives every row from the tree — cited symbols, cited tests (present,
-      # not `#[ignore]`d, not `skip:`ed, not in expected_test_skips.txt, no
-      # `markTestSkipped` under integration_test/, and actually asserting),
-      # cited guards (present AND wired in an ENFORCING run here, not merely as
-      # their own --self-test), every `privacy*` string classified, every iOS
-      # usage description and consent-dialog sentence classified, and every
-      # event-kind construction token declared. The ratchet then compares
-      # against the base ref: CI cannot judge whether weakening a guarantee is
-      # justified, only force it to be stated where review sees it. The fetch
-      # lives in the same step as the check because `actions/checkout` is
-      # shallow — a separate step could be skipped, and a ratchet that cannot
-      # read its baseline must fail, never pass. It runs LAST because it cites
-      # the other guards, so every specific verdict has already printed above.
-      # The baseline this step names is the commit the change is BUILT ON,
-      # never the live tip of the default branch. On a pull request that is
-      # `pull_request.base.sha`; on a push it is `event.before`, the PREVIOUS
-      # TIP OF THE SAME BRANCH — a push to main therefore ratchets against what
-      # main was a moment earlier, not against a diverged branch. Anchoring on
-      # the tip was wrong twice: a tag build (release-build.yml then called
-      # this job too) would fetch a main that had moved on and report every newer
-      # invariant as `.deleted`, failing the release gate on a phantom
-      # weakening; and on a push to main the tip IS the pushed commit, so the
-      # baseline equalled HEAD and the ratchet — the thing this workstream is
-      # built around — was silently vacuous on the one path that has no branch
-      # protection in front of it. `event.before` fixes that: a direct push that
-      # deletes an invariant is now caught.
-      #
-      # NAMING THE REF IS NOT OPTIONAL. The script's own default when invoked
-      # with no flags is `origin/main` — precisely the live tip condemned above
-      # — so every caller that cares must pass `--baseline-ref`. This step does;
-      # `privacy-manifest-author.yml` does NOT, and validates its proposal
-      # against main's tip on purpose (its branch is cut from that tip, so the
-      # two coincide, and its proposals are additive by construction).
-      # Where no base commit exists (tag, new branch, manual run) there is no
-      # "change" to ratchet, so rules 1-14 run and only the comparison is
-      # skipped — announced, never silent.
-      - name: Privacy invariants describe this repository
-        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
-        env:
-          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          PUSH_BEFORE: ${{ github.event.before }}
-        run: |
-          set -Eeuo pipefail
-          baseline=""
-          if [[ -n "${PR_BASE_SHA:-}" ]]; then
-            baseline="${PR_BASE_SHA}"
-          elif [[ -n "${PUSH_BEFORE:-}" \
-               && "${PUSH_BEFORE}" != "0000000000000000000000000000000000000000" ]]; then
-            baseline="${PUSH_BEFORE}"
-          fi
-          if [[ -z "${baseline}" ]]; then
-            echo "::notice::no base commit for this event (tag build, new branch or manual run) —" \
-                 "running every rule, skipping only the ratchet comparison"
-            bash scripts/ci/check_privacy_invariants.sh --no-ratchet
-            exit 0
-          fi
-          git fetch --no-tags --depth=1 origin "${baseline}"
-          bash scripts/ci/check_privacy_invariants.sh --baseline-ref "${baseline}"
-
-      # The guard above is a hand-written extractor over four languages, so its
-      # fixtures pin each way it could be wrong on CORRECT input as well as on
-      # broken input: a PROSE `#[ignore]` comment must not read as an attribute
-      # (there are five such comments in-tree), a Dart name split across
-      # adjacent literals with a `\u` escape must resolve, one key may be an
-      # assertion under one invariant and a disclosure under another (~24
-      # strings promise and warn in one paragraph), and a decoy kind inside
-      # `#[cfg(test)]` must not read as a new wire kind. The five that matter
-      # most are the ones this workstream exists for: an assertion on an
-      # accepted deviation, a deleted disclosure, an unwired guard, a
-      # self-test-only wiring cited as proof, and a stale ratchet override.
-      #
-      # All of them are driven through the same `run_all_checks` list the
-      # enforcing step above uses, so a check unwired from production is
-      # unwired from these fixtures too and its fixtures go red. (They used to
-      # be two independent lists, and had already drifted.) One fixture is
-      # structural rather than a manifest mutation: every `check_*` must be in
-      # that list — or, for the two that cannot run over a miniature fixture
-      # tree, invoked by `main` AND carrying fixtures of its own — and `main`
-      # must still drive the list, so neither a check nor the list itself can
-      # be written and wired nowhere while counting as coverage.
-      - name: Privacy-invariants guard self-test
-        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
-        run: bash scripts/ci/check_privacy_invariants.sh --self-test
-
-      # The one guard in this job whose subject is a workflow, not the tree, so
-      # its fixtures are the only thing that can catch a widened re-run rule.
-      # They are hermetic: `gh` is stubbed, and the `curl` stub is checked in
-      # the same run against the real curl talking to a loopback server, so
-      # nothing leaves the runner and the fake cannot drift from the tool. One
-      # fixture DOES read the tree — the signature must appear in
-      # exactly one file — and it reads untracked files too, so a second copy
-      # is caught in the commit that introduces it rather than the one after.
-      - name: Runner-loss re-run gate self-test
-        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
-        run: bash scripts/ci/rerun_runner_losses.sh --self-test
-
-      # A step without the standard `if:` is skipped after any earlier red:
-      # run 44523702729 lost its Dart setup that way, behind a failed xmllint
-      # install, and two Dart guards then failed for want of `dart`.
-      - name: Repo-guards step conditions
-        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
-        run: bash scripts/ci/check_repo_guards_step_conditions.sh
-
-      - name: Repo-guards step conditions (self-test)
-        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
-        run: bash scripts/ci/check_repo_guards_step_conditions.sh --self-test
-
-      # The installer's subject is the archive, so its fixtures are the proof:
-      # a stubbed apt-get that is healthy, stale, down or hung.
-      - name: CI tool installer self-test
-        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
-        run: bash scripts/ci/ensure_ci_tools.sh --self-test

@@ -17,7 +17,9 @@ subject is `haven-core`.
   with `profile: pr`, `needs: [rust-tooling]`.
 - The scheduler: `.github/workflows/soak-nightly.yml` (`Soak Nightly`), which
   calls the same lane with `profile: nightly` on four matrix slots, 00:23 UTC
-  Monday to Saturday, each slot with its own seed from `scripts/ci/soak_seed.sh`.
+  Monday to Saturday, each slot with its own seed from `scripts/ci/soak_seed.sh`;
+  and `.github/workflows/soak-weekly.yml` (`Soak Weekly`), the same shape
+  calling `profile: weekly` on one slot, 09:47 UTC on Sundays.
 - The crate's own job: `rust-check.yml`'s `soak-tooling`.
 - The runner: `tooling/e2e/ci/run-soak-core.sh` (Linux only).
 - Locally: `scripts/run_soak_local.sh core [--profile P] [--count N] [--seed S]`.
@@ -188,8 +190,9 @@ the next foreground sweep makes.
 
 ## Which scenarios have lane execution, and where
 
-Twenty-five scenarios exist: **S01, S02, S03, S04, S05, S06, S08, S09, S10, S11,
-S12, S13, S14, S16, S17, S18, S19, S20, S21, S22, S23, S24, S25, S26, S27**.
+Twenty-seven scenarios exist: **S01, S02, S03, S04, S05, S06, S08, S09, S10,
+S11, S12, S13, S14, S16, S17, S18, S19, S20, S21, S22, S23, S24, S25, S26, S27,
+S28, S29**.
 
 * `pr` (the profile `ci.yml` calls on every push) runs **S01's single-relay
   outage arm, S06, S11 and S13**.
@@ -199,16 +202,17 @@ S12, S13, S14, S16, S17, S18, S19, S20, S21, S22, S23, S24, S25, S26, S27**.
   without `full-intake`) — and has LANE execution
   in `soak-nightly.yml` alone: its schedule, four slots a night Monday to
   Saturday, or a dispatch of it; never on a pull request.
-* `weekly`'s own arms have **NO lane execution** until Phase 4 adds
-  `soak-weekly.yml`; `soak-core.yml` carries the weekly job so there is
-  something to call, and nothing calls it. They are S03's
-  `lost-commit-unnamed` and S17's `full-intake` — outside the crate's own
-  sweep, because their bounds start at the 684-second silence window, so they
-  run under `scripts/run_soak_local.sh core --profile weekly` alone — and S05
+* `weekly` runs every arm, and its own arms have LANE execution in
+  `soak-weekly.yml` alone: one slot every Sunday, or a dispatch of it. They
+  are S03's `lost-commit-unnamed` and S17's `full-intake` — outside the
+  crate's own sweep, because their bounds start at the 684-second silence
+  window, so the weekly lane is the only place either runs short of
+  `scripts/run_soak_local.sh core --profile weekly` — and S05
   `kill-receive-auto-commit`, swept since MDK v0.10.4 and held out of the
   nightly until the owner returns it, and S25's `dead-and-silent-relays`,
-  swept by the crate's own tests and out of the nightly by price, and S27's
-  `gated-inbox-welcome`, the same. None has scheduled execution until then.
+  S27's `gated-inbox-welcome`, S28's three invite arms and S29's
+  `large-roster`, swept by the crate's own tests and out of the nightly by
+  price.
 
 A green `soak-core-pr` therefore says nothing about a receiver partitioned
 behind a second publisher (S02), a commit a relay forgot before a paused member
@@ -228,9 +232,13 @@ removal lag (S21), the oversized commit, Welcome and removal wedge (S22), the
 chained-commit backlog (S23), two circles sharing one routing id (S24) or the
 identity planes under a downed profile relay (S26)
 beyond what a unit test proves — those are the
-nightly's, and only a night's verdict speaks for them. No arm is expected red
-since R4's NIP-77 pass fixed the burial past the replay cap on relays that
-speak NIP-77 (S08, C8).
+nightly's, and only a night's verdict speaks for them. Nor does a green night
+say anything about the 684-second silence (S03's unnamed strand, S17's full
+intake), a dead and an EOSE-silent relay (S25), a gated inbox (S27) or an
+invite into a circle that already exists (S28) or a circle of fifty (S29):
+those are the weekly's. No
+arm is expected red since R4's NIP-77 pass fixed the burial past the replay
+cap on relays that speak NIP-77 (S08, C8).
 
 ### The first recorded expectation, and what makes it stale
 
@@ -385,7 +393,7 @@ canonical endpoint for every circle and would heal it by the other path.
 ### What the crate's own tests run instead, and how much of it
 
 `tests/oracles.rs` runs **every registered arm** as its own test — all
-sixty-six but the two excluded — rather
+seventy but the two excluded — rather
 than one "smallest arm" per scenario. That
 distinction is the whole point: an ordering over arms tie-breaks positionally,
 and the version that ordered by derived deadline left most of the registry with
@@ -395,8 +403,21 @@ bounds each start at the 684-second delivery-silence window, and
 `the_happy_path_sweep_runs_every_arm_but_the_one_it_excludes` asserts that the
 excluded set is exactly those two arms — so a new arm cannot join it silently.
 
+S17's `full-intake` asserts the window in the product's own units. Haven opens
+a REQ's silence window at the whole Unix second it issues the REQ in and
+re-issues at the first health tick whose clock reads that second plus 684 or
+later, which can be up to a second before 684 s have passed in real time. The
+arm reads the window's end before the REQ goes out, then drives health ticks
+throughout one wait bounded by the window, a second's turnover, the subscribe
+ladder and the settle window; a re-issue is early only if the clock, read after
+it was seen, is still before that end. Two earlier shapes graded rc 3 on a
+correct product: an absence measured from after the resubscribe ran past the
+product's own boundary (local weekly runs of 2026-11-28 and 2026-12-04), and a
+single tick at the window's end found a REQ issued in the following second not
+yet due and never ticked again (the full local weekly run of 2026-12-04).
+
 Beside the sweep there is **one deliberate mis-configuration control per
-scenario**, twenty-three in all, each running the real arm against a world arranged
+scenario**, twenty-seven in all, each running the real arm against a world arranged
 so the condition it grades cannot arise — a partition armed on the witness
 instead of the victim, an endpoint that is gone so no commit is ever stored to
 be lost, a second endpoint that never returns, a
@@ -407,7 +428,7 @@ above an absent device, a race in which neither sibling can be confirmed, no
 subscription open for a forgery to land on, no plane serving the KeyPackage slot
 a rotation would be decided for (and, S12's second control, a package minted
 unexpired so the engine has nothing to refuse), nothing reaching a relay to be refused by one,
-a store with no backlog for a catch-up sweep to drain, a seed the relay serves whole so no commit is buried under it, a closed endpoint with nothing to duplicate, and relays that all answer so nothing holds a circle or is owed — each requiring the verdict to be
+a store with no backlog for a catch-up sweep to drain, a seed the relay serves whole so no commit is buried under it, a closed endpoint with nothing to duplicate, relays that all answer so nothing holds a circle or is owed, an invite every relay acknowledges so nothing is held pending, and a circle grown by no Add — each requiring the verdict to be
 **rc 3**, the world proving nothing, rather than the rc 0 every oracle would
 otherwise hand it.
 
@@ -430,8 +451,8 @@ the ten routing ids are pairwise distinct and every device's own circle table
 still answers for all ten at the end, so nothing rotated across the run.
 
 **The bound rule, which carries the claim (decision 0.24): the world-level
-deadline is the PER-CIRCLE bound — 171.75 s, the pool's reconnect ladder plus
-two round trips — and never ten times it.** The planes are concurrent, and a
+deadline is the PER-CIRCLE bound — 171.75 s, the reconnect bound (`pool_reconnect()`,
+the session's re-dial) plus two round trips — and never ten times it.** The planes are concurrent, and a
 linear bound would hide a serialization bug behind slack. If the measured run
 cannot meet the per-circle bound at ten circles, that is the finding S10 exists
 for, and the bound is never widened to fit it. Measured 2026-09-25 at the PR
@@ -543,7 +564,8 @@ it is paused, so which fix arrives says which relay answered.
 4. **Health ticks**: the dead relay is taken `down`, so the receiver's pool
    holds it dropped, and three claimed ticks re-issue no REQ on any plane
    (`resubscribe-unbounded`).
-5. **The heal**: inside the pool's reconnect bound the dead relay is asked from
+5. **The heal**: inside the reconnect bound (`pool_reconnect()`, the session's
+   re-dial) the dead relay is asked from
    its floor, gives up the fix only it held (`held-event-lost` otherwise) and
    its `EOSE` ends what it owed.
 
@@ -560,8 +582,8 @@ queued relay counted as covering, a dropped relay re-anchoring the session, the
 floor ignored by the next REQ, the inbox's queued relay waited on. It needs two
 relays (three to include an answering one, which the crate's own sweep and
 `weekly` give it), and it is `weekly`-only: its derived deadline pays the
-pool's reconnect ladder and the lookback, which the nightly's slack does not
-hold.
+reconnect bound (`pool_reconnect()`, the session's re-dial) and the lookback,
+which the nightly's slack does not hold.
 
 ### S27: a Welcome to an inbox whose first relay will not serve it
 
@@ -603,11 +625,236 @@ delivered). `ungated_control` runs the arm with no gate: the gate never fires
 and the second Welcome is delivered, so the arm is rc 3. Both run on every
 push as `tests/oracles.rs` (`s27_gated_inbox_welcome_holds`,
 `s27_an_inbox_nothing_gates_proves_nothing`, the `soak-tooling` job). The arm
-is `weekly`-only, by price: priced in the nightly it is 6 246.75 s of 6 240,
-and the next whole minute would move the nightly job cap to 157 minutes, onto
-`e2e-nightly.yml`'s 03:00 start (`soak-nightly.yml`). Returning it to the
+is `weekly`-only. It went there by price: in the nightly it was 6 266.75 s of
+6 240, and the next whole minute would have moved the nightly job cap onto
+`e2e-nightly.yml`'s start. Since the random phase's reads were priced the
+nightly's budget is 6 360 s, and the arm (35.75 s at the nightly's tick) would
+make the priced nightly 6 354.75 s of it, with no raise. Returning it to the
 nightly is the owner's call. O7 judges an invitee's inbox by the list the
 device holds, which an arm may widen (`oracle/planes.rs`).
+
+### S28: an invite into a circle that already exists
+
+Every circle a world builds is founded with its whole roster, so until S28
+every Welcome the rig delivered was a founding one. S28
+(`scenarios/s28_invite_into_live_circle.rs`) founds a circle over every device
+but the last (`build_extra_circle_among`) and has its admin invite the last
+through the product's driver (`Publishing::add_members`), under three faults.
+In each the joiner takes the Welcome the app's way — its own live inbox plane
+hands up the gift wrap, which it processes and accepts — its post-join
+self-update is made at once (`settle_post_join`, as at build), and the circle
+is adopted into the world's table, so the closing round grades it with O1, O2
+and O6 and the joiner exchanges locations with every member both ways.
+
+* `invite-commit-unacknowledged`: every location plane stores the Add and
+  swallows its `OK`. The Add is pending under its record, nothing is applied on
+  the admin, a relay holds the commit that nobody acknowledged, and no Welcome
+  has left the device — none handed over, none on any account plane — because
+  an invite keeps its Welcome in its commit's row until the drive that settles
+  the CONFIRMED commit (`haven-core/SECURITY.md`, **Welcomes**; one engine,
+  `fanout_change_e2e::a_swallowed_ok_add_stays_awaiting_and_its_welcome_goes_out_after_the_ack`).
+  Healed, the same bytes are acknowledged and confirmed, and only then does
+  the joiner get in. Five canaries; priced `FanoutDrives(1)`.
+* `invite-across-an-offline-member`: a member is paused across the Add and the
+  join, still at the pre-Add epoch while the joiner is in; resumed from its
+  cursor it reaches the committer's epoch and holds the roster the Add made,
+  and the closing round adds both directions between it and the joiner, it
+  sending first. Three canaries.
+* `invite-welcome-refused`: the Add lands on the location planes while the
+  joiner's inbox relay refuses the Welcome from the admin's endpoint (a
+  per-device `RefuseOversize`, the cap one byte under the smallest gift wrap
+  the plane already holds, so nothing else the admin sends it is refused). The
+  refusal is read on the wire (`OK false invalid:`, nothing stored for the
+  joiner); a drive at once sends nothing and asks to be resumed when the relay
+  is due (`ResumeOutcome::retry_after_ms`), so the Welcome is still owed;
+  healed, the driver's pacing clock is stepped over the wait the drive itself
+  named — never waited out — and that drive delivers it. Four canaries; the
+  refused Welcome priced on the commit ladder as S22's are (`Fixed(1)`).
+
+Its control, `acked_control`, runs the first arm with no plane swallowing: the
+Add is confirmed in its own call, nothing is held, rc 3. Each arm pays one
+round trip per bounded wait it makes — the Welcome, every member reaching the
+joiner's epoch, the closing round, and the absent member's own catch-up —
+so the derived bounds at the weekly's tick are 72.75 s, 74.75 s and 96.75 s
+(244.25 s in all), the same at the nightly's. The three are `weekly`-only, by
+price: the nightly has 41 s of slack, below even the cheapest of them, and the
+PR lane 19.25 s. A minute more of nightly budget (6 420 s) would hold the
+cheapest and four (6 600 s) all three, moving the job cap with it to 159 or 162
+minutes — a run started at 00:23 then ends by 03:02 or 03:05, before
+`e2e-nightly.yml`'s 03:17 (`soak-nightly.yml`). Returning any to the nightly is
+the owner's call, as S27's is. Swept on every push by `tests/oracles.rs`.
+
+### S29: a circle of fifty
+
+Every world is five members at most. S29 (`scenarios/s29_large_circle.rs`)
+founds a circle over the world's devices and has the admin invite one member
+at a time through the product's driver until the roster is fifty
+(`LARGE_ROSTER`), one world device paused across every Add. The members past
+the world are PASSIVE (`SimWorld::open_passive_members`): keys and a store,
+no engine, no endpoint; each takes its Welcome off the inbox plane's store and
+processes and accepts it the app's way, then does nothing more — no post-join
+self-update, no later commit — as an invitee who never opens the app again,
+which leaves every tree the admin sends as wide as a busy circle's. O7 holds
+their account lists so the Welcomes to them are judged like any other. Four
+canaries: every Add confirmed and every invitee in, the admin's roster fifty
+wide; the largest commit and Welcome under 64 KiB (`RELAY_EVENT_CAP`, the
+hermetic strfry's `maxEventSize`); every online device took each Add in before
+the next was made; and the paused device, resumed from its cursor over the
+whole backlog, holds the admin's epoch and roster. The circle is then adopted
+and the closing round grades O1, O2 and O6, the resumed device sending first.
+The floor counts one epoch per Add in the widest world a profile builds (45),
+and its control, `ungrown_control`, grows the circle by nothing: no epoch is
+crossed, rc 3. The arm pays one round trip per bounded wait it makes: per Add,
+the Welcome reaching the inbox and every online device taking the Add in, priced
+for the 47 Adds of the narrowest world it runs in (three devices), then the
+catch-up and the closing round, and the resubscribe ladder — a derived bound of
+1 270.75 s at the weekly's tick, which the weekly's slack holds.
+
+**Measured** (2026-12-04, `cargo test`, the three-device test world, the arm
+grown past fifty for the measurement only). The Welcome's gift wrap grows in
+NIP-44 padding steps, not per member: 7 333 bytes of JSON for a circle of three
+or four, 8 701 at five or six, 27 813 at 20–28, 38 737 at 33–41, 55 121 at 42–59 — and **66 045 at 60**,
+past strfry's default 64 KiB `maxEventSize` (`tooling/e2e/strfry.conf`). The
+largest commit is 7 292 bytes at fifty and 9 088 at 66: nowhere near a cap. So
+an invite that would make a circle of sixty or more would send a Welcome a
+default strfry inbox relay refuses — S22's `oversized-welcome` is that refusal —
+so Haven refuses that invite before anything leaves the device
+(`RELAY_EVENT_CAP`, `CircleError::CircleFull`). The NIP-44 plaintext ceiling is not the
+first limit: the wrap's plaintext is the seal, about three quarters of the
+wrap. The rig's relays cap nothing, so the arm asserts the cap itself (canary
+2) at fifty, where the Welcome has a step to spare. Also measured: when the
+Adds are made back to back, a LIVE device trails the burst by about a second a
+commit while the paused device, taking the backlog as stored replay, catches up
+inside its bound; the arm therefore waits for every online device to take each
+Add in, which is how an admin inviting people one at a time behaves, and the
+burst trail is recorded here rather than graded. Wall time about 150 s.
+
+The boundary is pinned without a relay by `tests/welcome_size.rs` (measured
+2026-12-05/06): the product's create, then one Add per invitee through the
+driver, every relay accepting. A Welcome for a roster of up to 59 fits
+`haven_core::relay::RELAY_EVENT_CAP` (65 536 bytes, which `s29_large_circle`
+re-exports and holds the hermetic strfry's `maxEventSize` to); an invite that
+would make 60, or two at once from 58, is refused whole with nothing sent and
+nothing left behind, and the circle seals, removes and invites again after it.
+A founding Welcome carries a secret per invitee, so a create fits up to
+40 invitees (55 121 bytes) and is refused from 41 (66 045). A protocol, MDK or
+padding change that moves either boundary fails that test;
+`docs/MDK_UPSTREAM_TRACKER.md` records it as T-WELCOME-SIZE-CAP.
+
+### Traffic inside the background faults
+
+The random schedule used to fault an idle world: its probes sit after each
+heal and it stages nothing, so only the scripted arms put traffic through a
+fault. Now every second fault slot — one per relay plane in count, its relay
+drawn at random — draws its fault from the two that act on a write
+(`generator::WRITE_FAULTS`: the relay `Down`, or its `OK` swallowed; every
+other palette fault acts on a `REQ`, a page, a frame the relay sends or its
+stored history, so a send into one would meet nothing — `tests/relay_faults.rs`
+proves the split on the wire) and carries a location send (`Op::Send`, drawn
+device and world circle) on the fault's own tick and after it in the op list:
+the world applies the fault, the driver seals and offers one location through
+the device's driver, and only then can a later tick heal anything. Ticks are
+counted, not slept through, so the first send can come milliseconds after the
+engines start, while a REQ's stored replay or a foreground entry's NIP-77 pass
+holds every seal for its circle (`SendHeld::StoredInput`, Security Rule 10);
+the driver then waits for that input to be taken in, bounded as a probe's
+own pre-seal wait is, and seals again — the product's own answer to that
+deferral. What the offer comes to (lost to a downed relay, its `OK`
+swallowed, acknowledged) is not graded: a location is superseded, never
+re-sent. What IS graded is the slot's probe after the heal, at the pool's
+reconnect bound, with the device that sent into the fault among its senders
+(the chain otherwise leaves its last device out as one), and the teardown
+round's O1/O2/O6/O7 over the whole walk — so a send into a fault that wedged
+its sender's send path, or left anything in flight, is red. The schedule's
+floor counts it: one canary per scheduled send, caught only by a send the
+driver sealed and offered on a tick whose fault the world reports it applied,
+so a send into a fault that never fired, one held past its bound or one any
+other deferral answered leaves the phase rc 3. The schedule stays a
+function of the seed and the world's shape, and so does its price: each send
+is charged one connect and one acknowledgement window, haven-core's
+`LOCATION_SEND_MS` less the authenticated resend no generated fault can
+provoke (`bounds::faulted_location_send`, 10 s); the wait on a held seal is
+unpriced, as the probe's identical waits are, because on a loopback relay it
+ends when a replay does. One per relay rather than one per fault, because
+that is what the nightly's slack held when sends were priced (29 s, 9 s
+after). The slots without a send draw from the rest of the
+palette (`generator::READ_FAULTS`: a store wipe, a forged `CLOSED`, a notice,
+doubled events, reversed pages), so every schedule of two or more faults
+carries a write fault with its send and a read fault, the `pr` profile's
+included.
+
+A read fault needs reading, and the slot gave it none until 2026-12-06: a slot
+ticks from a fault to its heal in microseconds with nothing subscribing, so a
+forged `CLOSED` (either prefix), doubled events and reversed pages were applied
+and healed with no `REQ` and no page in between. Measured on the nightly with
+the faulted plane's ledger read at apply and at heal (seeds 1, 2, 3 and 5):
+`REQ`s, `CLOSED`s, `EOSE`s and `EVENT` frames identical across each of the
+four, where a swallowed `OK` beside them carried its send. A store wipe and a
+notice act at their apply — the store is gone, the frame is on every live
+socket, and the apply fails if no socket took it — and need no read. So each of
+the four (`generator::REQ_FAULTS`) carries a read (`Op::Read`, drawn device and
+world circle) on its tick, after it in the op list, which the driver makes
+before a later tick can heal anything (`nemesis::read`): the reader pauses,
+two fixes a peer seals are stored on the faulted relay ALONE, and the reader
+resumes and takes in its replay as a scheduled `come-online` does — S19's and
+S25's move, through the product's own receive plane and foreground entry. No
+other relay holds the fixes, so whatever brings them in went through the fault.
+Met is read off the reader's own endpoint in the plane's ledger: a `CLOSED`
+with the fault's prefix, both fixes written twice, or one page holding both
+released backwards. The floor declares one canary per `REQ` fault the
+schedule drew — from the fault, not the read, so a schedule that lost its read
+still owes it — caught only by a read that met it; an unmet one leaves the
+phase rc 3 (`driver::tests::a_req_fault_no_read_met_turns_the_walk_unusable_and_one_a_read_met_does_not`),
+and so does a read made only after its fault healed, which nothing can meet
+(`driver::tests::a_read_made_that_did_not_meet_its_fault_turns_the_walk_unusable`).
+The read heals its fault the moment it is met — at once when the resume met
+it, otherwise at the end of the entry pass, so at most the backlog wait and the
+entry pass (5 + 13 s) after any refusal — and the product re-issues a refused
+`REQ` no sooner than 22.5 s after the refusal, so the re-issue finds the relay
+healed (`nemesis::read`'s own test holds the inequality). Left to the slot's
+heal tick, the fault would stand through the resume's ladder, the backlog wait
+and the entry pass, up to 27 s, and the re-issue could be refused again.
+The outcome is graded beside the slot's probe round: every fix reaches the
+reader's application exactly once, within `round_trip(Throttled)` of the resume
+for a refusal (the product re-issues it after its throttle backoff, and Rule 12
+makes the refused relay owe what it held) and S19's reordering bound
+(`round_trip(Undisturbed)` plus the subscribe ladder) for a doubled or reversed
+page; a fix that never arrives is `held-event-lost` and one that arrives twice
+`held-event-repeated`, both rc 1. Which of Rule 12's mechanisms delivers a
+refused relay's fixes — the re-issued `REQ` from its floor or the entry pass's
+refetch by id — is not told apart here; S25 and S17 grade the floor and the
+backoff themselves. The peer seals its fixes before the reader pauses and,
+as a send does, waits out a hold on unread input first (bounded at
+`round_trip(Reconnect)`, unpriced as the send's and the probe's identical waits
+are); a hold that outlives the bound leaves the read unmade, the reader
+untouched and its fault unmet, so the phase is rc 3 — what never ends there is
+O2's to grade at the teardown round, over every device.
+
+**The read is priced.** Its arrival wait runs inside the slot's probe round:
+it is collected beside it, and both read bounds sit inside the
+`round_trip(Reconnect)` that round is priced at (`nemesis::read`'s own test); a
+refusal slot's backoff, 22.5–37.5 s, falls inside it too. What comes before it
+is priced on its own (`nemesis::read::cost`): the pause's settle (8 s, the
+commit settle window, which the fault phase reaches only from the world's
+build), the resume's subscribe ladder (9 s), the met check (the 9 s ladder,
+spent only by a read whose resume did not meet the fault), the backlog wait
+(5 s) and the entry pass (`round_trip(Undisturbed)`, 13 s) — 44 s a read. Which slot draws a `REQ` fault is
+the seed's, so `tests/budget.rs` charges every slot that draws from
+`READ_FAULTS` — one per relay plane, and no seed draws more reads than that:
+44 s on `pr`, 88 s on the nightly and 132 s on the weekly. With them the priced
+work plus margin is 1 360.75 s on `pr` and 6 319 s on the nightly, so each
+budget rose to the next whole minute, 1 380 s and 6 360 s, and its deadline,
+drive step cap and job cap with it (`soak-core.yml`: 24 m and 26 on `pr`, whose
+job cap of 65 already sits above its 61 minutes of step caps; 116 m, 120 and
+158 on the nightly). The weekly's 16 200 s holds its 11 354.75 s unchanged. The
+peer's wait on a held seal stays unpriced, as a send's is.
+
+A COMMIT during a random fault is not scheduled. Its outcome is a function of
+the fault class — rolled back on a proven refusal, pending and re-sent on the
+driver's 30-second pacing under a swallowed `OK`, the circle's sends deferred
+meanwhile — so the slot's probe would be graded against two causes at once,
+and the floor has no term that says a commit resolved; the scripted arms
+(S01, S18, S22) grade each class against its own expectation instead.
 
 ### S05's receive-plane kill: swept since MDK v0.10.4 (C9)
 
@@ -759,11 +1006,12 @@ and `relay_health()` reports every expected REQ live. It is swept, and it runs
 in the NIGHTLY as the burial arm's control — the same world and every step but
 the cap, so a night that holds it says the live plane serves a commit under
 forgeries at all, which is the premise the burial arm rests on. The priced
-nightly plus its margin is 6 191 s of 6 240 (`tests/budget.rs` is the gate;
+nightly plus its margin is 6 319 s of 6 360 (`tests/budget.rs` is the gate;
 the budget was raised from 4 800 when S16 `processed-ids-growth` joined, from
 4 860 when R4 returned the burial to the nightly beside the recorded arm and
-S20's two pile-ups, and from 5 100 when S26 joined, with the deadline, the step
-cap and the job cap that move with it: 114 m, 118, 156; W9p's re-pricing onto
+S20's two pile-ups, from 5 100 when S26 joined, and from 6 240 when the random
+phase's reads were priced, with the deadline, the step cap and the job cap that
+move with it: 116 m, 120, 158; W9p's re-pricing onto
 the driver's own waits lowered the run and left the budget, which moves only
 when the run outgrows it).
 Measured 2026-10-26 in `cargo test`, ten runs each, all green: the burial
@@ -782,9 +1030,11 @@ for three reasons none of which is the product's: the relay serves at most 500
 per REQ, so no replay reaches the queue; the relay pool's 35 000-id tracker
 (`nostr-relay-pool-0.44.3/src/relay/inner.rs:1209-1239`) drops an id it has
 already seen in the session, so `DoubleEveryEvent` doubles nothing that reaches
-Haven and a carried-over hold PINS the cursor instead of being re-asked; and a
-relay rate-limits publishing to sixty events a minute per connection, so a
-backlog can only be seeded. OQ-D (`packed-window` weekly-only until seven clean
+Haven and a carried-over hold PINS the cursor instead of being re-asked; and the
+relay then rate-limited publishing to sixty events a minute per connection, so a
+backlog could only be seeded. The planes have since lifted that limit
+(`relay::RELAY_EVENTS_PER_SESSION_MINUTE`: the rig's own back-to-back probes
+reached it in a weekly world), and the first two reasons stand on their own. OQ-D (`packed-window` weekly-only until seven clean
 weeklies) is OVERTAKEN BY MEASUREMENT: there is no such arm. **The Tier-1/Tier-2
 halves:** S08 drives the re-anchor itself (`go_offline`/`come_online`) and
 asserts the core's half; WHEN the app re-anchors — resume, the Dart
@@ -1084,7 +1334,7 @@ second, none in the second a cursor already names — and a seed reaches no live
 subscriber, so the harness-driven sweep is the only way the backlog reaches the
 device. Every arm is `Undisturbed`: the sweep runs on the device's own
 `RelayManager` with an injected `max_duration_secs`, and no live socket is ever
-closed, so the pool's reconnect ladder is not in the path. The faults are
+closed, so the session's re-dial (`pool_reconnect()`) is not in the path. The faults are
 relay-global by construction — the sweep dials the canonical endpoint it reads
 out of storage — so there is no per-device arm, and because the sweep takes every
 circle in an order the product chooses over one connection per relay, every
@@ -1306,30 +1556,32 @@ Three numbers that are easy to conflate, and are not the same thing:
 
 | Number | What it is |
 |---|---|
-| **1320 s** (`pr`) | the RUN budget: the work the profile TOML declares — the ARMS *and* the background nemesis phase the driver walks before them. `tests/budget.rs` proves Σ(derived deadline of every declared arm) + Σ(one graded round per scheduled probe, plus the teardown round) + margin fits it |
-| **23m** | the inner DEADLINE, the budget plus twice the margin so a hung run is killed with time left to finalise. `run-with-deadline.sh` prints which bound fired and its number, where a bare `timeout` would leave an anonymous 124 |
-| **25 / 65 min** | the drive step's cap and the job's |
+| **1380 s** (`pr`) | the RUN budget: the work the profile TOML declares — the ARMS *and* the background nemesis phase the driver walks before them. `tests/budget.rs` proves Σ(derived deadline of every declared arm) + Σ(one graded round per scheduled probe, one connect and acknowledgement window per location sent into a fault, a read's pause, resume, met check and entry per slot that may read into a `REQ` fault, plus the teardown round) + margin fits it |
+| **24m** | the inner DEADLINE, the budget plus twice the margin so a hung run is killed with time left to finalise. `run-with-deadline.sh` prints which bound fired and its number, where a bare `timeout` would leave an anonymous 124 |
+| **26 / 65 min** | the drive step's cap and the job's |
 
 **Why the ceiling sits so far above the measured run (D4).** A healthy `pr` run
-measures about **twenty seconds**; the budget above is **1 320**. The two are
+measures about **seventy seconds** (the CI step, 71 s, 2026-11-29); the budget above is **1 380**. The two are
 not in tension, because a derived bound is only ever PAID when something fails
-to happen. The arms cost ~261 s of bound and the background schedule ~1 016 s —
-five graded probe rounds at the pool's own 123-second reconnect ladder plus the
+to happen. The arms cost ~261 s of bound and the background schedule ~1 070 s —
+five graded probe rounds at the 123-second reconnect bound (`pool_reconnect()`,
+the session's re-dial), one
+location sent into a fault (10 s), one read into a `REQ` fault (44 s) and the
 teardown sweep — and every one of those seconds is a ceiling on a wait that
 normally returns in milliseconds. Pricing the phase at anything less would be
 asserting a bound the product does not have, which is the one thing this table
 may not do.
 
 The cost of the wider ceiling is therefore not lane time. It is **how long a
-HUNG run blocks a pull request before it is reaped**: 23 minutes instead of 6.
-Nothing else changes — the p95 stays at build + ~20 s, and what names WHAT went
+HUNG run blocks a pull request before it is reaped**: 24 minutes instead of 6.
+Nothing else changes — the p95 stays at build + ~70 s, and what names WHAT went
 wrong is still the rig's rc taxonomy, never the deadline.
 
 **Recorded, for the lane's owner:** the `pr` job cap sits at **65**, above the
-sum of its step caps (10 scanner + 25 rig build + 25 drive = 60), so the
-drive's own 23-minute deadline is what reaps a hung run rather than the job's
+sum of its step caps (10 scanner + 25 rig build + 26 drive = 61), so the
+drive's own 24-minute deadline is what reaps a hung run rather than the job's
 anonymous timeout — which is the outcome the ordering rules exist to prevent.
-The other two jobs are the same shape (156 against 153, 355 against 340). What
+The other two jobs are the same shape (158 against 155, 355 against 340). What
 is still missing is C6's other term: job cap ≥ Σ step caps **+ declared
 uncapped minutes**, and that declaration has to be MEASURED. C6 therefore
 deliberately does not cover the soak jobs yet (see "Two decisions inside those
@@ -1345,9 +1597,9 @@ can finalise — reads as an anonymous timeout.
 `timeout` around the rig itself. `check_e2e_lane_budget.sh` prices a lane as
 (the sum of its bounded waits + a flat 180 s unbounded-work allowance it
 declares once for every lane) and refuses a deadline below that, so an inner
-bound large enough to let a healthy run finish — the 1320 s budget — cannot sit
-under the 1380 s deadline: with the allowance it prices the lane at 1500 s and
-would force the deadline to about 25 m for no diagnostic gain, since the rig's
+bound large enough to let a healthy run finish — the 1380 s budget — cannot sit
+under the 1440 s deadline: with the allowance it prices the lane at 1560 s and
+would force the deadline to about 26 m for no diagnostic gain, since the rig's
 own rc taxonomy is what names WHAT went wrong and a deadline only ever names
 THAT it hung. The
 `cargo run` is unbounded work that is not a wait, so the budget guard prices it
@@ -1360,9 +1612,10 @@ lives.
 `soak-tooling` lives inside `rust-check.yml`'s `tooling` group, which `ci.yml`
 calls as `rust-tooling` and which only this lane waits on; the other stage-4
 lanes wait on the `core` group (`rust`). A cold build there delays this lane.
-That is why it carries an explicit `timeout-minutes: 60` (the only job in that
-workflow that does) and why it shares ONE `shared-key: soak-crate` cache with
-all three `soak-core.yml` jobs — `key:` appends to the automatic job-scoped key,
+That is why it carries an explicit `timeout-minutes: 75` (the slowest of 16
+main runs took 50.4 min before the S28, S29 and Welcome-size tests added about
+4 min of serial test time) and why it shares ONE `shared-key: soak-crate` cache
+with all three `soak-core.yml` jobs — `key:` appends to the automatic job-scoped key,
 which would give four jobs four cold builds of the same crate. `soak-tooling`
 runs inside the `rust-tooling` dependency the lane needs, so the cache is written
 before the lane starts.
@@ -1526,7 +1779,7 @@ than resolved silently (owner decision Q4).
 | `scripts/ci/check_soak_test_only.sh` | The rig stays out of the app and out of every build path; `test-utils` stays a DEV edge of `rust_builder` and is in no `[features]` alias of any manifest, `default` included (that one word would open the probe seams on every DEBUG build, where the `compile_error!` never fires); no shipped manifest sets `debug-assertions = true` under any `[profile.*]` (that one line disarms haven-core's `compile_error!`); no `{:?}` of a foreign type in the rig; the timeline field-class test exists and pins its count |
 | `scripts/ci/check_soak_clock_partition.sh` | The two clocks do not convert, and neither reaches the other's seams. Its seam vocabulary is derived from `haven-core`, so a rename is BROKEN rather than clean |
 | `scripts/ci/check_no_kp_lifetime_override.sh` | No shipped Rust path (`haven-core/src`, `haven/rust_builder/src`, comments included) names `key_package_lifetime`: S12's `kp-expired-rejected` sets the lifetime on purpose, and the same call in the product could lengthen `not_after` past the rotation (OD-8) |
-| `scripts/ci/check_soak_lane_reachable.sh` | Something RUNS the rig: `ci.yml` calls the `pr` profile on `needs: [rust-tooling]`, the caller of `rust-check.yml`'s `tooling` group, a scheduler's matrix caller carries its slot in its name, which the issue filer finds each slot's job by, `rust-check.yml` self-tests the shipped binary, every job in every `soak-*.yml` (the count pinned) drives through the gated runner under an inner deadline and uploads only after it — in a scheduler the skip is structural (the job that `uses:` the reusable, and `prepare`/`file-issue` by id with their reasons), so a job running `run_soak_local.sh` or the bare rig is read and fails — every such job also scans in a step of its own whose condition the drive's outcome cannot switch off (L7), the profiles nest over (scenario, arm) pairs, the TOML's deadline equals the workflow's literal, and `soak-nightly.yml` calls the nightly with per-slot seeds, off every other cron, non-cancelling, each checkout granted, one artifact name per slot (L8) |
+| `scripts/ci/check_soak_lane_reachable.sh` | Something RUNS the rig: `ci.yml` calls the `pr` profile on `needs: [rust-tooling]`, the caller of `rust-check.yml`'s `tooling` group, a scheduler's matrix caller carries its slot in its name, which the issue filer finds each slot's job by, `rust-check.yml` self-tests the shipped binary, every job in every `soak-*.yml` (the count pinned) drives through the gated runner under an inner deadline and uploads only after it — in a scheduler the skip is structural (the job that `uses:` the reusable, and `prepare`/`file-issue` by id with their reasons), so a job running `run_soak_local.sh` or the bare rig is read and fails — every such job also scans in a step of its own whose condition the drive's outcome cannot switch off (L7), the profiles nest over (scenario, arm) pairs, the TOML's deadline equals the workflow's literal, and `soak-nightly.yml` and `soak-weekly.yml` call the nightly and the weekly with per-slot seeds, off every other cron, non-cancelling, each checkout granted, one artifact name per slot (L8) |
 | `scripts/ci/soak_seed.sh` (`--self-test`) | The one seed definition, used by the scheduler and every reproduction of a night: `0x` + 16 hex of `sha256("<profile>\|<date>\|<slot>")`, the date the RUN's `created_at`; a known vector from an independent hash, every refusal printing no seed, and a recording `gh` that reds if `/attempts/<n>` is ever read |
 | `check_e2e_step_timeout_ordering.sh` + `check_e2e_lane_budget.sh` | Extended with `is_soak_body()` (excluding `--self-test`). Before it, a plain `ubuntu-latest` `run:` step got C3 alone: the lane could have driven the rig with no inner deadline at all and both guards would have reported it compliant |
 | `check_no_identifier_logging.sh`, `check_no_key_logging.sh` | `tooling/soak` as its own root with its own floor in each |
@@ -1597,6 +1850,13 @@ nothing for it and the `no-verdict` issue attempt 1 filed stays uncommented
 and stale until a person closes it; attempt 2 re-comments on every key still
 red.
 
+**A week goes red the same way.** `Soak Weekly`'s one slot uploads
+`soak-core-weekly-<slot>-<run id>`, and its own `file-issue` job runs the same
+script with `--profile weekly`, titling each issue `soak(weekly): <key>`; a
+scheduled run files, a dispatch composes and files nothing. Runner-loss
+re-runs (`rerun-runner-losses.yml`) do not watch it: that scope is owner
+decision OD-C1, which names CI and `Soak Nightly` alone.
+
 **The filing path has been proven live once** (OQ-G, the recipe in
 `docs/E2E_TROUBLESHOOTING.md`). From a scratch branch carrying two changes —
 S01's `single-relay-outage` arm downing every plane and never healing (in
@@ -1631,7 +1891,7 @@ FIRST violation only, so in the nightly an expected-red arm would be the
 violation every night reported: every later defect would be masked from the
 issue path, no night could be all-slot green, and the
 fourteen-night count could never start. An arm required red runs in `weekly`
-(no scheduled execution until Phase 4) and is asserted red on every commit by
+(`soak-weekly.yml`, one slot a week) and is asserted red on every commit by
 `tests/oracles.rs` `EXPECTED_RED` in `cargo test` (the `soak-tooling` job),
 which is empty today. A red night is therefore a finding. An expected-red arm's
 own test fails its first assertion the day it grades rc 0, which is the commit

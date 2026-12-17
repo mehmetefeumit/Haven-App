@@ -30,6 +30,7 @@ import 'package:haven/src/providers/key_package_provider.dart';
 import 'package:haven/src/providers/live_sync_provider.dart';
 import 'package:haven/src/providers/locale_provider.dart';
 import 'package:haven/src/providers/location_access_provider.dart';
+import 'package:haven/src/providers/location_disclosure_provider.dart';
 import 'package:haven/src/providers/location_provider.dart';
 import 'package:haven/src/providers/location_publish_scheduler_provider.dart';
 import 'package:haven/src/providers/location_sharing_provider.dart';
@@ -40,6 +41,7 @@ import 'package:haven/src/providers/resume_extras_provider.dart';
 import 'package:haven/src/providers/service_providers.dart';
 import 'package:haven/src/providers/sharing_health_provider.dart';
 import 'package:haven/src/providers/storage_reset_notice_provider.dart';
+import 'package:haven/src/services/android_background_location.dart';
 import 'package:haven/src/services/background_burst_coordinator.dart';
 import 'package:haven/src/services/background_idle_waiter.dart';
 import 'package:haven/src/services/background_location_manager.dart';
@@ -50,7 +52,7 @@ import 'package:haven/src/services/identity_service.dart' show Identity;
 import 'package:haven/src/services/live_sync_resubscriber.dart';
 import 'package:haven/src/services/location_service.dart';
 import 'package:haven/src/services/mls_session_handover.dart'
-    show appIsResumed, kHandoffEndWait;
+    show appIsResumed, kHandoffEndWait, kHandoffReleaseWait;
 import 'package:haven/src/services/network_change_reconnector.dart';
 import 'package:haven/src/services/network_change_source.dart';
 import 'package:haven/src/services/nostr_circle_service.dart';
@@ -188,7 +190,8 @@ class LiveSyncHealBackstop {
   /// `detached`, `inactive` or `paused`, with nobody looking. Armed there, a
   /// tick re-establishes a dead session — every group REQ and the inbox REQ,
   /// over fresh sockets — every 90-150 s for as long as that process lives.
-  /// The first `resumed` this shell is dispatched arms it instead ([start]).
+  /// The first `resumed` this shell is dispatched arms it instead ([start]);
+  /// an iOS process no scene has connected to is dispatched none.
   /// The cost is a window that is visible and never focused: it has no heal
   /// timer until it is.
   void startAtMount() {
@@ -447,6 +450,15 @@ class MapShell extends ConsumerStatefulWidget {
     required bool backgroundSharingEnabled,
   }) => !(isIOS && backgroundSharingEnabled);
 
+  /// Whether moving from the identity [before] to [after] (hex pubkeys,
+  /// `null` for none) ends what was built for [before]: a logout, or another
+  /// identity. A first resolution, or a reload of the same one, ends nothing.
+  @visibleForTesting
+  static bool identityEnded({
+    required String? before,
+    required String? after,
+  }) => before != null && before != after;
+
   /// Whether a live-sync session may be up in [lifecycle] — what the
   /// re-subscriber reads immediately before and after every start it makes.
   ///
@@ -480,19 +492,14 @@ class MapShell extends ConsumerStatefulWidget {
   /// At a mount the lifecycle is whatever the platform last reported —
   /// usually `resumed`, and then this mount's start is the first. Only if no
   /// message has arrived does it read the engine's `detached` seed and
-  /// decline; the first `resumed` is then dispatched and the resume handler
-  /// starts it. A shell mounted under `inactive`, `hidden`, or (iOS, sharing
-  /// on) `paused` starts a session here that nothing pauses while the process
-  /// stays there (open; `haven-core/SECURITY.md`, P4 residual 12).
-  /// Whether moving from the identity [before] to [after] (hex pubkeys,
-  /// `null` for none) ends what was built for [before]: a logout, or another
-  /// identity. A first resolution, or a reload of the same one, ends nothing.
-  @visibleForTesting
-  static bool identityEnded({
-    required String? before,
-    required String? after,
-  }) => before != null && before != after;
-
+  /// decline; the first message is then dispatched `resumed` first and the
+  /// resume handler starts it. An iOS process no scene has connected to is
+  /// sent none and reads the seed throughout: the start a burst makes there
+  /// reads the gate's lifecycle instead
+  /// (`ForegroundStartUpGate.effectiveLifecycle`). A shell mounted under
+  /// `inactive`, `hidden`, or (iOS, sharing on) `paused` starts a session here
+  /// that nothing pauses while the process stays there (open;
+  /// `haven-core/SECURITY.md`, P4 residual 12).
   @visibleForTesting
   static bool liveSyncWanted({
     required AppLifecycleState? lifecycle,
@@ -507,8 +514,56 @@ class MapShell extends ConsumerStatefulWidget {
     _ => true,
   };
 
+  /// The circles a burst's session is started over; throws while they cannot
+  /// be read.
+  ///
+  /// Never none in their place: the scheduler keeps the circles it last read,
+  /// so a session started over none would be sealed into for circles it had
+  /// received nothing for. A throw is the coordinator's failed start, which
+  /// publishes nothing and is counted.
+  ///
+  /// A failed read on hand is asked again first. Backgrounded, nothing else
+  /// re-reads it before a session opens, and this start is what opens one.
+  @visibleForTesting
+  static Future<List<Circle>> rosterForBurstStart(ProviderContainer container) {
+    if (container.read(circlesProvider) is AsyncError) {
+      container.invalidate(circlesProvider);
+    }
+    return container.read(circlesProvider.future);
+  }
+
+  /// The circles the live-sync re-subscriber is first built over: [roster],
+  /// or none while it cannot be read.
+  ///
+  /// A roster that cannot be read must not fail the install. The install is
+  /// what puts the roster's listener in place, and that listener hands the
+  /// re-subscriber the roster the moment it is read: 500 ms later the engine
+  /// is on the circles. An install that gave up instead would leave them to
+  /// the heal's next tick, 90 s or more away and doubling.
+  @visibleForTesting
+  static Future<List<Circle>> liveSyncSeed(Future<List<Circle>> roster) async {
+    try {
+      return await roster;
+    } on Object {
+      // The read logged its own failure.
+      return const [];
+    }
+  }
+
+  /// Whether a shell mounted under [lifecycle] leaves the location service's
+  /// foreground hint as it is. Not in an iOS process still reading the
+  /// `detached` seed: one no scene has connected to is dispatched no pause,
+  /// and a hint left in front would let a background read raise a permission
+  /// prompt. The first `resumed` dispatched sets it back.
+  @visibleForTesting
+  static bool foregroundActiveAtMount({
+    required AppLifecycleState? lifecycle,
+    required bool isIOS,
+  }) => !(isIOS && lifecycle == AppLifecycleState.detached);
+
   /// Hands this isolate's MLS session to the Android foreground service at a
-  /// pause, and tells [announce] whether it did.
+  /// pause, tells [announce] whether it did, and [prompt]s the service's first
+  /// cycle once the session is free.
   ///
   /// [engineStop] is the pause's stop of the live-sync engine, issued as the
   /// pause's first act: a claimed session must not outlive the pause by
@@ -563,6 +618,16 @@ class MapShell extends ConsumerStatefulWidget {
   /// it opened, and one that starts after it sees the handoff and waits for
   /// the resume to end it.
   ///
+  /// [prompt] starts the service's cycle now instead of at its next watchdog
+  /// tick, and only behind a hand-off that happened: a declined one means
+  /// this isolate still holds the guard. Not at the release either: a call
+  /// already sent on the released handle keeps the guard until it returns,
+  /// and a cycle prompted before then finds it held, declines (this isolate
+  /// is alive) and leaves sharing to the watchdog. So it waits for
+  /// [untilReleased] — detached, so the rest of the pause is not held behind
+  /// it — and sends nothing when that answers `false`: past its bound the
+  /// watchdog has already looked.
+  ///
   /// Never throws: the framework dispatches the pause without awaiting it,
   /// and the service's own reclaim is the fallback.
   ///
@@ -574,6 +639,8 @@ class MapShell extends ConsumerStatefulWidget {
     required List<Future<void> Function()> ownershipWrites,
     required bool Function() releaseSession,
     required void Function({required bool handedOff}) announce,
+    required Future<bool> Function() untilReleased,
+    required void Function() prompt,
     required bool Function() superseded,
     Future<void>? grace,
     Future<void> Function()? untilSaved,
@@ -603,11 +670,49 @@ class MapShell extends ConsumerStatefulWidget {
     try {
       announce(handedOff: handedOff);
     } on Object catch (e) {
-      // It posts a notification and signals the service, synchronously: a
-      // throw here escaped the pause and skipped the rest of it.
+      // It posts a notification, synchronously: a throw here escaped the
+      // pause and skipped the rest of it.
       debugPrint('[MapShell] handoff announce failed: ${e.runtimeType}');
     }
+    if (handedOff) {
+      unawaited(
+        _promptWhenSessionFree(
+          untilReleased: untilReleased,
+          superseded: superseded,
+          prompt: prompt,
+        ),
+      );
+    }
   }
+
+  /// The tail of [handOffMlsSession]: [prompt] once [untilReleased] answers
+  /// that the session is free, unless the pause was superseded meanwhile.
+  /// Never throws: nothing awaits it.
+  static Future<void> _promptWhenSessionFree({
+    required Future<bool> Function() untilReleased,
+    required bool Function() superseded,
+    required void Function() prompt,
+  }) async {
+    final free = await Future.sync(
+      untilReleased,
+    ).catchError((Object _) => false);
+    if (superseded()) return;
+    debugPrint('[MapShell] handoff: session free=$free');
+    if (!free) return;
+    try {
+      prompt();
+    } on Object catch (e) {
+      debugPrint('[MapShell] handoff prompt failed: ${e.runtimeType}');
+    }
+  }
+
+  /// Whether the session a pause released is free within
+  /// [kHandoffReleaseWait]; `false` for a service that hands nothing over.
+  @visibleForTesting
+  static Future<bool> untilHandoffReleased(CircleService service) =>
+      service is NostrCircleService
+      ? service.untilSessionReleased(within: kHandoffReleaseWait)
+      : Future.value(false);
 
   /// Runs one of the platform writes that tell the foreground service who
   /// owns publishing — the pause's two, and the resume's one. Never throws.
@@ -1080,8 +1185,8 @@ class MapShell extends ConsumerStatefulWidget {
   /// `Align` re-loosens those constraints so the card still shrink-wraps at
   /// ordinary scales instead of stretching to fill the screen.
   ///
-  /// Extracted as a pure static because `MapPage` reaches the Rust bridge in
-  /// `initState` and cannot be pumped in `flutter test` (CLAUDE.md), so this is
+  /// Extracted as a pure static because `MapShell`'s start-up reaches the Rust
+  /// bridge and it cannot be pumped in `flutter test` (CLAUDE.md), so this is
   /// what lets a widget test compose the REAL banner over the REAL sheet at
   /// the REAL offsets and hit-test the result.
   @visibleForTesting
@@ -1355,6 +1460,13 @@ class _MapShellState extends ConsumerState<MapShell>
     // send — so the foreground service reads the silence as a dead UI isolate
     // and releases a session this isolate is actively using. Idempotent.
     ensureForegroundTaskComms();
+    // The service alone: a provider written here is written during a build.
+    if (!MapShell.foregroundActiveAtMount(
+      lifecycle: WidgetsBinding.instance.lifecycleState,
+      isIOS: Platform.isIOS,
+    )) {
+      _geolocatorService?.foregroundActive = false;
+    }
     // The foreground stamp, or — mounted under `paused` — the pause the mount
     // missed, which cancels what `_startTimers` just armed.
     gateMount();
@@ -1391,20 +1503,20 @@ class _MapShellState extends ConsumerState<MapShell>
         // location publisher, the maintenance scheduler AND `_startLiveSync()`
         // — so a single transient secure-storage miss left the app with no
         // receive plane for the whole session and no way back. That is exactly
-        // the iOS live-sync CI failure: one null Keychain read, and the engine
-        // never started.
+        // the iOS live-sync CI failure: one Keychain read that produced no
+        // identity, and the engine never started.
         //
-        // Report the broken invariant, then re-arm instead of giving up. The
-        // identity service no longer latches a load that produced nothing (see
-        // `NostrIdentityService._ensureInitialized`), so a later resolution is
-        // reachable and runs startup exactly once.
+        // Report the broken invariant, then re-arm instead of giving up:
+        // `expectedIdentityProvider` reads storage again while it cannot say,
+        // and re-runs `identityProvider` once it finds the key, which runs
+        // startup exactly once.
         debugPrint(
           '[MapShell] mounted without an identity — deferring startup until '
           'one resolves (the AppRouter gate should have prevented this)',
         );
         _deferredStartupSub?.close();
         _deferredStartupSub = ref.listenManual<AsyncValue<Identity?>>(
-          identityProvider,
+          expectedIdentityProvider,
           (_, next) {
             if (next.valueOrNull != null) unawaited(_runStartupTasks());
           },
@@ -1443,6 +1555,82 @@ class _MapShellState extends ConsumerState<MapShell>
   @override
   void takePause() => didChangeAppLifecycleState(AppLifecycleState.paused);
 
+  @override
+  Future<bool> launchedForLocation() =>
+      _geolocatorService?.launchedForLocation() ?? Future.value(false);
+
+  @override
+  Stream<void> get locationLaunches =>
+      _geolocatorService?.locationLaunches ?? const Stream<void>.empty();
+
+  // The roster too: a burst over no eligible circle closes idle, and the first
+  // publish would then wait a whole scheduler tick, past the relaunch's wake.
+  @override
+  Future<bool> launchMayResume() async {
+    await ref.read(backgroundSharingProvider.notifier).loaded;
+    if (!mounted || !ref.read(backgroundSharingProvider)) return false;
+    final prefs = await SharedPreferences.getInstance();
+    if (!backgroundResumeDisclosureAcceptedIn(prefs) || !mounted) return false;
+    try {
+      await ref.read(circlesProvider.future).timeout(kConsentArmBound);
+    } on Object catch (_) {
+      // Bounded, never fatal: the pause bursts over whatever has loaded, and
+      // the scheduler's ticks cover the rest.
+    }
+    return true;
+  }
+
+  /// The storage-reset notice, so the consent step never stacks on it.
+  Future<void> _storageResetNotice = Future<void>.value();
+
+  @override
+  Future<bool> foregroundConsentStep() async {
+    await _storageResetNotice;
+    if (!mounted) return true;
+    final shown = await ref
+        .read(locationDisclosureControllerProvider.notifier)
+        .runForegroundConsentStep(
+          context,
+          allTime: ref.read(androidBackgroundLocationProvider),
+          isResumed: () => mounted && appIsResumed(),
+        );
+    if (mounted) ref.invalidate(backgroundLocationStatusProvider);
+    return shown;
+  }
+
+  /// Starts the background session a location relaunch is owed, then bursts
+  /// at once (`_lastPublishTime` is null in a fresh process), or does what
+  /// the ordinary pause would have when the launch owes nothing — after the
+  /// launch's reads, which a pause dispatched early has to wait for.
+  Future<void> _payLaunchSession(
+    Future<LaunchSession> launch,
+    BackgroundBurstCoordinator coordinator, {
+    required int turn,
+    required DateTime pausedAt,
+  }) async {
+    final session = await launch;
+    if (!mounted || turn != _lifecycleTurn) return;
+    final bgEnabled = ref.read(backgroundSharingProvider);
+    if (session == LaunchSession.resume && bgEnabled) {
+      _geolocatorService?.startBackgroundLaunchSession(
+        backgroundSharingEnabled: bgEnabled,
+      );
+    }
+    final circles = _burstEligibleCircles();
+    if (session != LaunchSession.receiveOnly &&
+        bgEnabled &&
+        circles.isNotEmpty &&
+        MapShell.shouldBurstImmediatelyOnPause(
+          lastPublishAt: _lastPublishTime,
+          now: pausedAt,
+        )) {
+      _lastPublishTime = pausedAt;
+      await _driveBurstNow(coordinator, circles);
+    } else {
+      await coordinator.closeIdle();
+    }
+  }
+
   /// Runs the one-shot startup sequence: relay pre-warm, KeyPackage publish,
   /// location publisher, maintenance timers and — under `liveSyncEnabled` —
   /// the receive engine. Requires a resolved identity; see `initState`.
@@ -1461,16 +1649,17 @@ class _MapShellState extends ConsumerState<MapShell>
     // background isolate's) removed pre-migration data. The flag flips back
     // at once so a rebuild never re-shows it this session.
     final navigator = Navigator.of(context);
-    unawaited(
-      showStorageResetNoticeIfOwed(
-        context,
-        ref,
-        openRelaySettings: () => openRelaySettingsForNotice(
-          navigator,
-          (_) => const RelaySettingsPage(),
-        ),
+    _storageResetNotice = showStorageResetNoticeIfOwed(
+      context,
+      ref,
+      openRelaySettings: () => openRelaySettingsForNotice(
+        navigator,
+        (_) => const RelaySettingsPage(),
       ),
     );
+    // The updated background disclosure and Android's all-time step: at most
+    // one dialog, behind the notice, and only while the app is in front.
+    unawaited(gateConsentStep());
     // M8: start the scheduled resilience timers (KeyPackage + relay-list
     // republish-if-missing). Engine-independent — active regardless of
     // `liveSyncEnabled`. Cancelled on dispose + explicitly invalidated in
@@ -1510,15 +1699,14 @@ class _MapShellState extends ConsumerState<MapShell>
         ..read(invitationPollerProvider)
         ..read(evolutionPollerProvider);
     }
-    // Cold-start public-profile refresh. Haven holds no standing kind-0
-    // subscription, so launch is the one moment a rename or new photo is
-    // guaranteed to be picked up before the user looks at the map. Delayed
-    // by a short settle so it never competes with identity load, relay
-    // init, or engine bootstrap for the first frames; TTL-gated, so a
-    // kill-and-relaunch loop still costs at most one fetch per tier window.
+    // Cold-start public-profile refresh — every foreground transition makes
+    // one, and `_onResumed` makes the rest. Delayed by a short settle so it
+    // never competes with identity load, relay init, or engine bootstrap for
+    // the first frames; TTL-gated, so a kill-and-relaunch loop still costs at
+    // most one fetch per tier window.
     _coldStartProfileRefreshTimer = Timer(_coldStartProfileRefreshDelay, () {
       if (!mounted) return;
-      triggerProfileRefresh(ref, maxAge: profileInteractiveMaxAge);
+      triggerProfileRefresh(ref, maxAge: profileForegroundMaxAge);
       // Resume any own-profile publish a prior session left queued — honours
       // the persisted backoff, never dials a relay unconditionally.
       triggerProfileSyncRetry(ref);
@@ -1534,15 +1722,15 @@ class _MapShellState extends ConsumerState<MapShell>
   Future<void> _reseedOwnNameAfterReset() async {
     final container = ProviderScope.containerOf(context, listen: false);
     final identity = container.read(identityServiceProvider);
-    final changed = await reseedOwnNameIfOwed(
+    final shownMayChange = await reseedOwnNameIfOwed(
       prefs: await SharedPreferences.getInstance(),
       fetchPublished: container
           .read(profileServiceProvider)
           .fetchOwnPublishedProfile,
-      currentName: identity.getDisplayName,
+      currentName: () => container.read(displayNameProvider.future),
       setName: identity.setDisplayName,
     );
-    if (changed) {
+    if (shownMayChange) {
       container
         ..invalidate(displayNameProvider)
         ..invalidate(ownProfileProvider);
@@ -1641,15 +1829,17 @@ class _MapShellState extends ConsumerState<MapShell>
 
   /// Installs (or returns) the re-subscriber that owns every engine start.
   ///
-  /// Idempotent and RETRYABLE — every heal tick re-attempts it, so a transient
-  /// failure to read the circle roster (the Android handoff window, an identity
-  /// that has not resolved yet) costs one tick rather than the process.
+  /// Idempotent and RETRYABLE — every heal tick re-attempts it, so a failed
+  /// install costs one tick rather than the process. A circle roster that
+  /// cannot be read (the Android handoff window, an identity that has not
+  /// resolved yet) does not fail it ([MapShell.liveSyncSeed]).
   ///
   /// The re-subscriber is built from the circle snapshot ALONE, before any
   /// session exists: its `_running` set is the set the engine is WANTED to run,
   /// and `ensureRunning`'s full restart performs the first start from it.
   ///
-  /// Returns `null` when the snapshot could not be read.
+  /// Returns `null` when the install failed, or the shell was unmounted under
+  /// it.
   Future<LiveSyncResubscriber?> _ensureLiveSyncInstalled() {
     final installed = _liveSyncResubscriber;
     if (installed != null) {
@@ -1669,7 +1859,9 @@ class _MapShellState extends ConsumerState<MapShell>
           _liveSync ??
           ref.read<SubscriptionService>(subscriptionServiceProvider);
       _liveSync = engine;
-      final circles = await ref.read(circlesProvider.future);
+      final circles = await MapShell.liveSyncSeed(
+        ref.read(circlesProvider.future),
+      );
       if (!mounted) return null;
       final resubscriber = LiveSyncResubscriber(
         engine: engine,
@@ -1960,9 +2152,20 @@ class _MapShellState extends ConsumerState<MapShell>
   Future<BurstStart?> _prepareStartIntoBurst(Duration budget) async {
     if (!liveSyncEnabled || !mounted) return null;
     await ref.read(backgroundSharingProvider.notifier).loaded;
-    if (!mounted || !_liveSyncWanted()) return null;
+    // The gate's lifecycle, not the binding's: a location launch no scene has
+    // connected to reads the `detached` seed under the pause the gate took.
+    if (!mounted ||
+        !MapShell.liveSyncWanted(
+          lifecycle: effectiveLifecycle,
+          isIOS: Platform.isIOS,
+          backgroundSharingEnabled: ref.read(backgroundSharingProvider),
+        )) {
+      return null;
+    }
     final engine = ref.read(subscriptionServiceProvider);
-    final circles = await ref.read(circlesProvider.future);
+    final circles = await MapShell.rosterForBurstStart(
+      ProviderScope.containerOf(context, listen: false),
+    );
     if (!mounted) return null;
     final inboxRelays = await ref.read(inboxRelaysProvider.future);
     if (!mounted) return null;
@@ -2045,12 +2248,15 @@ class _MapShellState extends ConsumerState<MapShell>
     required List<Future<void> Function()> ownershipWrites,
     required bool Function() superseded,
     required void Function({required bool handedOff}) announce,
+    required void Function() prompt,
     required Future<void>? grace,
   }) => MapShell.handOffMlsSession(
     engineStop: engineStop,
     ownershipWrites: ownershipWrites,
     releaseSession: () => _releaseMlsSessionForHandoff(circleService),
     announce: announce,
+    untilReleased: () => MapShell.untilHandoffReleased(circleService),
+    prompt: prompt,
     superseded: superseded,
     grace: grace,
     untilSaved: () => _excursions.saved,
@@ -2084,12 +2290,12 @@ class _MapShellState extends ConsumerState<MapShell>
   /// An unchanged set is a no-op there, and this runs only when a handoff was
   /// genuinely in effect.
   ///
-  /// This replay reads `circlesProvider` while it may still hold the `[]` a
-  /// failed open during the handoff cached, so it DEPENDS on
-  /// [_invalidateHandoffWindowPoison] running immediately after it: the fresh
-  /// roster re-fires the same listener and supersedes the empty snapshot inside
-  /// the re-subscriber's own 500 ms debounce, before it can apply as a
-  /// "remove every circle" delta.
+  /// The replay is over the last roster READ. A read that failed while the
+  /// handoff held is an error that keeps that roster — or holds none, and
+  /// nothing is replayed — never an empty one that would apply as a "remove
+  /// every circle" delta. [_invalidateHandoffWindowPoison], run next, re-reads
+  /// the roster, and what it finds re-fires the same listener; the
+  /// re-subscriber's 500 ms debounce coalesces the two.
   void _endMlsSessionHandoff() {
     final service = ref.read(circleServiceProvider);
     if (service is! NostrCircleService) return;
@@ -2113,13 +2319,13 @@ class _MapShellState extends ConsumerState<MapShell>
   /// closed by design — and the providers built on it do not all fail the same
   /// way:
   ///
-  ///   * `circlesProvider` swallows EVERY failure to `[]` and caches it as a
-  ///     SUCCESSFUL answer. A read that lost that race leaves an empty circle
-  ///     list and a bare map, with no error anywhere, until the session next
-  ///     opens — and a refused open is not one. Nothing can detect it after
-  ///     the fact, so it is always re-read.
-  ///   * the relay-preference service and every relay list DO cache their
-  ///     failure, as an `AsyncError` that nothing else ever retries — the inbox
+  ///   * `circlesProvider` caches its failure too, and shows the last list it
+  ///     read in the failure's place — or, with none read, an error where the
+  ///     circles belong — until the session next opens, and a refused open is
+  ///     not one. It is re-read whether or not it failed: this is the resume
+  ///     path's only re-read of the circle list.
+  ///   * the relay-preference service and every relay list cache theirs as
+  ///     an `AsyncError` that nothing else ever retries — the inbox
   ///     list is what a full engine restart re-subscribes the gift-wrap REQ
   ///     with, so a stuck error there costs invitations, and a stuck
   ///     KeyPackage or Profile list leaves the Relays page unable to show or
@@ -2311,10 +2517,14 @@ class _MapShellState extends ConsumerState<MapShell>
     // `detached` IS distinct, and is handled below — it is the only lifecycle
     // signal that says this isolate is going away while it can still act.
     if (state == AppLifecycleState.paused) {
+      // A `paused` on top of a background launch's own pause, whole: even the
+      // turn, which the first pause's re-reads compare against.
+      if (!admitPause()) return;
       _lifecycleTurn++;
       _setForegroundActive(false);
       unawaited(_onPaused());
     } else if (state == AppLifecycleState.resumed) {
+      noteResume();
       _lifecycleTurn++;
       // After the turn moved: the pause the grace releases is superseded.
       _excursions.endGrace(HandoffGraceEnd.resumed);
@@ -2324,7 +2534,8 @@ class _MapShellState extends ConsumerState<MapShell>
       // Lets a pause the grace is holding go on to hand the session over. It
       // cannot promise that here: Haven's engine is destroyed right after
       // `detached`, so the platform writes the hand-off awaits may never
-      // answer.
+      // answer. On iOS that is termination: `AppDelegate` keeps its one view
+      // controller for the process's life, so no released one sends it.
       _excursions.endGrace(HandoffGraceEnd.detached);
       _setForegroundActive(false);
       unawaited(_onDetached());
@@ -2610,16 +2821,11 @@ class _MapShellState extends ConsumerState<MapShell>
                   : l10n.fgsNotificationPaused,
             ),
           );
-          if (handedOff) {
-            // Prompt the service to start its first cycle now instead of at
-            // its next watchdog tick. Only on a handoff that COMPLETED: a
-            // declined one means the bounded stop timed out and this isolate
-            // still holds the Rule-14 guard, so signalling would move the
-            // service's reclaim probe from "≤ 72 s later" to "now, while that
-            // stop may still be unwinding".
-            BackgroundLocationManager.signalTask(kForegroundPausedSignal);
-          }
         },
+        // Sent only behind a completed hand-off, once the released session is
+        // free; see [MapShell.handOffMlsSession].
+        prompt: () =>
+            BackgroundLocationManager.signalTask(kForegroundPausedSignal),
       );
       if (turn != _lifecycleTurn) return;
     } else if (Platform.isIOS) {
@@ -2658,6 +2864,10 @@ class _MapShellState extends ConsumerState<MapShell>
         // is not a publish. The burst IS the repair, at 72-168 s rather than
         // 15 min.
         final pausedAt = DateTime.now();
+        // A location launch (a first location event before any scene came to
+        // the front, D4) is owed its background session by its first such
+        // pause, whichever path delivered it.
+        final launch = takeLaunchSession();
         final coordinator = _installBurstCoordinator();
         // Start closed rather than open, on BOTH arms: without this the engine
         // keeps the foreground's standing REQ, its socket and the crate's 55 s
@@ -2666,7 +2876,16 @@ class _MapShellState extends ConsumerState<MapShell>
         // The stamp rides the burst arm only, for the same reason
         // `_guardedPublish` writes it: that arm publishes every eligible
         // circle, so a motion trigger seconds later would be a duplicate.
-        if (burstCircles.isNotEmpty &&
+        if (launch != null) {
+          unawaited(
+            _payLaunchSession(
+              launch,
+              coordinator,
+              turn: turn,
+              pausedAt: pausedAt,
+            ),
+          );
+        } else if (burstCircles.isNotEmpty &&
             MapShell.shouldBurstImmediatelyOnPause(
               lastPublishAt: _lastPublishTime,
               now: pausedAt,
@@ -2762,7 +2981,21 @@ class _MapShellState extends ConsumerState<MapShell>
           // flip landing seconds after a publish from re-sending it.
           final armedAt = DateTime.now();
           final armedCircles = _burstEligibleCircles();
-          if (armedCircles.isNotEmpty &&
+          // A location relaunch whose pause read the consent still loading
+          // is owed its session here, by the same path as the pause's.
+          final launch = takeLaunchSession();
+          if (launch != null) {
+            unawaited(
+              receiving.then(
+                (_) => _payLaunchSession(
+                  launch,
+                  coordinator,
+                  turn: turn,
+                  pausedAt: armedAt,
+                ),
+              ),
+            );
+          } else if (armedCircles.isNotEmpty &&
               MapShell.shouldBurstImmediatelyOnPause(
                 lastPublishAt: _lastPublishTime,
                 now: armedAt,
@@ -3030,7 +3263,10 @@ class _MapShellState extends ConsumerState<MapShell>
       // the service still reads "no foreground owner" is undone by that same
       // tick. The brief overlap with the UI stream restarted at the top of
       // this method coalesces at the provider to the tighter interval, which
-      // is the foreground policy anyway.
+      // is the foreground policy anyway. The same signal asks the service to
+      // give its MLS session back, which the hand-off ended below then opens
+      // without stopping it (`requestSessionHandover` asks again if it has
+      // not yet).
       BackgroundLocationManager.signalTask(kForegroundResumedSignal);
       // Wait briefly for any in-flight background publish cycle to
       // drain. The 60 s overlap guard provides defense-in-depth, but
@@ -3068,6 +3304,13 @@ class _MapShellState extends ConsumerState<MapShell>
     // the replay above, so the (possibly empty) snapshot it just fed the
     // re-subscriber is superseded well inside that class's 500 ms debounce.
     _invalidateHandoffWindowPoison();
+
+    // Every resume refreshes member and own profiles (owner-directed
+    // 2026-11-26), so neither the debounce nor the extras window may gate it;
+    // the 1-min tier is what collapses a run of glances. After the handoff
+    // ends, so its open is not refused; one the foreground service still wins
+    // is re-run by the notifier when the session next opens.
+    triggerProfileRefresh(ref, maxAge: profileForegroundMaxAge);
 
     // Re-anchor the engine's subscriptions BEFORE the debounce, deliberately —
     // but on a guard of its own, NOT unthrottled.
@@ -3161,6 +3404,9 @@ class _MapShellState extends ConsumerState<MapShell>
     // are replays of what is already running.
     _startTimers(atMount: false);
 
+    // Owed to the first resume whatever its timing, like the start-up.
+    unawaited(payOwedConsentStep());
+
     // Debounce rapid resume cycles (e.g. notification shade pull on Android).
     // Only the one-shot extras below are debounced — everything above is
     // either idempotent or a repair that a glance must not skip.
@@ -3186,9 +3432,9 @@ class _MapShellState extends ConsumerState<MapShell>
 
     // The one-shot EXTRAS: work a resume repeats "just in case", every piece
     // of which already runs on a periodic timer of its own. Ten shade-pull
-    // glances an hour used to be ten KeyPackage probes, ten profile fetches,
-    // ten prunes and ten tile-cache sweeps — none of which returned anything
-    // the timers were not about to fetch anyway.
+    // glances an hour used to be ten KeyPackage probes, ten prunes and ten
+    // tile-cache sweeps — none of which returned anything the timers were not
+    // about to fetch anyway.
     //
     // The stamp is also the SIGNAL: `MapPage` evicts its tile cache off a
     // listener on this provider rather than off its own resume callback,
@@ -3203,8 +3449,6 @@ class _MapShellState extends ConsumerState<MapShell>
         ..read(lastResumeExtrasAtProvider.notifier).state = resumeAt
         ..invalidate(keyPackagePublisherProvider)
         ..read(keyPackagePublisherProvider);
-      // §6.2: refresh member/own public profiles on app resume.
-      triggerProfileRefresh(ref, maxAge: profileInteractiveMaxAge);
       // A reseed a cold start found no relay for is retried here, not only on
       // the next launch.
       unawaited(_reseedOwnNameAfterReset());

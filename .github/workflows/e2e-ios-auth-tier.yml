@@ -12,8 +12,13 @@
 #     `allowsBackgroundLocationUpdates = true` keeps delivering under
 #     "When In Use", with the blue status-bar indicator. Haven's
 #     `MapShell._onPaused()` relies on exactly that and never consults the
-#     tier. "Always" buys only the receive-only SLC relaunch after iOS
-#     terminates the app (`HavenSLCHandler` refuses to arm without it).
+#     tier. "Always" buys the location relaunch after iOS terminates the
+#     app, which can resume sharing when iOS next starts Haven in the
+#     background — after movement, or at a background app refresh
+#     (owner-directed 2026-11-26, OD-R1; D4, 2026-11-28; `HavenSLCHandler`
+#     refuses to arm without Always, and the stream handler starts a
+#     session from a relaunch only under it). A simulator cannot relaunch a
+#     terminated app, so that half is device-only.
 #   * So the tier changes what the UI may CLAIM, not whether publishing
 #     continues. This lane asserts the honest per-tier copy AND continued
 #     background publishing in BOTH tiers.
@@ -38,7 +43,7 @@ on:
 jobs:
   e2e_ios_auth_tier:
     name: e2e_ios_auth_tier
-    runs-on: macos-latest # Apple Silicon; arm64 simulator (no Linux Docker).
+    runs-on: xcode-27 # Apple Silicon; arm64 simulator (no Linux Docker).
     # The job cap must clear the SUM of the step caps: below it, a run whose
     # every step is still inside its own cap can die here, and a job-cap death
     # skips every `if: always()` diagnostic (e2e-android.yml states the rule).
@@ -72,7 +77,14 @@ jobs:
     steps:
       - name: Checkout
         id: checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
+
+      # The image's default Xcode is not its newest; select the newest stable
+      # one, the Xcode release-build.yml archives TestFlight builds with.
+      - name: Select Xcode
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest-stable
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -87,7 +99,8 @@ jobs:
             haven-core
             tooling/e2e/local-relay
             tooling/logscan
-          key: e2e-ios-auth-tier
+          key: e2e-ios-auth-tier-xcode27
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # The runtime log scanner, release-built ONCE, before Flutter and the
       # simulator are resident. The runner seals and scans with it after the
@@ -124,11 +137,11 @@ jobs:
 
       - name: Boot iOS simulator
         id: sim
-        # macos-* runners have no GNU `timeout`, so GitHub's step cap is the
+        # macOS runners have no GNU `timeout`, so GitHub's step cap is the
         # only available bound on a boot that never reaches Booted. Measured
         # boots are 136-215 s; 15 min is ~4x the observed max.
         timeout-minutes: 15
-        run: bash tooling/e2e/ci/boot-ios-sim.sh "iPhone 15"
+        run: bash tooling/e2e/ci/boot-ios-sim.sh "iPhone 17"
 
       # `nick-fields/retry` is the inner bound on macOS (no coreutils
       # `timeout`), and it retries on ANY non-zero exit — it has no `retry_on`
@@ -136,13 +149,23 @@ jobs:
       # two per-tier runs is delegated to run-ios-sim-scenario.sh, whose retry
       # gate refuses a second attempt unless the previous one was classified as
       # the single admitted infrastructure signature (a post-build,
-      # pre-first-test launch/attach stall). A genuine assertion failure — or a
-      # failed discrimination gate — stops on attempt 1 with its own exit code.
+      # pre-first-test launch/attach stall). The wrapper reads that same gate
+      # before its build, and its exit trap records any failure of its own that
+      # left no verdict as not retryable, so a genuine assertion failure, a
+      # failed discrimination gate or a missing proof marker stops on attempt 1
+      # with its own exit code. A timeout kills the attempt with SIGTERM (not
+      # SIGKILL), which the wrapper's TERM trap turns into exit 143 for that
+      # exit trap; an attempt that ends before it could record — still dying
+      # when attempt 2 starts, 10 s later — is refused by the running mark its
+      # gate left (tooling/e2e/ci/ios-flake-lib.sh).
       #
       # 45 min/attempt was sized for a COLD run: one full Xcode+pods+aarch64-Rust
       # build (then ~15 min, done ONCE by the harness) plus two incremental
       # builds and two ~8 min drives. The pre-build step above now makes the
-      # harness's build incremental too; the cold-build share is headroom. The step cap (95) must exceed max_attempts x
+      # harness's build incremental too; the cold-build share is headroom, and
+      # it also covers the one simulator re-boot the first tier's checkpoint
+      # may make (at most 5 min, every step bounded: tooling/e2e/ci/
+      # ios-sim-lib.sh). The step cap (95) must exceed max_attempts x
       # timeout_minutes (2 x 45 = 90) plus slack, or the step reaper fires
       # mid-second-attempt and the retry buys nothing.
       #
@@ -161,7 +184,7 @@ jobs:
 
       - name: Run the iOS auth-tier lane (Always, then When In Use)
         timeout-minutes: 95
-        uses: nick-fields/retry@v3
+        uses: nick-fields/retry@v4
         with:
           timeout_minutes: 45
           max_attempts: 2
@@ -223,7 +246,7 @@ jobs:
 
       - name: Upload failure artifacts
         if: failure()
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: e2e-ios-auth-tier-${{ github.run_id }}
           path: |

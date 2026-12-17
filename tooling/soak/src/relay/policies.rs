@@ -56,12 +56,12 @@ impl NativeClosed {
         match self {
             // The relay refuses a REQ when the session already holds max_reqs
             // subscriptions, so a maximum of zero refuses the first one. The
-            // per-minute event allowance is left at its default: this control
+            // per-minute event allowance stays every plane's: this control
             // is about the REQ side, and a relay that also refused writes could
             // not be asked to store anything.
             Self::RateLimited => builder.rate_limit(RateLimit {
                 max_reqs: 0,
-                ..RateLimit::default()
+                ..super::plane_rate_limit()
             }),
             // Read mode only: the same relay must still accept an EVENT, so the
             // control can publish and then be refused its subscription.

@@ -909,6 +909,57 @@ class SyntheticUser {
     );
   }
 
+  /// Removes [memberPubkeyHexes] from [circle] as an admin, through this
+  /// peer's fanout driver: the product's driven removal, staged under its
+  /// durable record, sent to the circle's relays and applied only on a relay's
+  /// acknowledgement (Security Rule 13). Returns where the change stands.
+  Future<EvolutionOutcomeFfi> removeMembers({
+    required CircleWithMembersFfi circle,
+    required List<String> memberPubkeyHexes,
+  }) async {
+    final outcome = await (await _driverPool()).removeMembersDriven(
+      circle: user.circleManager,
+      mlsGroupId: circle.circle.mlsGroupId,
+      memberPubkeys: memberPubkeyHexes,
+      // The harness acts for a user in front of the app, as the remove
+      // button does.
+      foreground: true,
+    );
+    debugPrint(
+      '[SyntheticUser:$role] removeMembers → ${outcome.status.name}',
+    );
+    return outcome;
+  }
+
+  // ===========================================================================
+  // Phase D2 — publish this peer's public profile
+  // ===========================================================================
+
+  /// Saves [displayName] (and [picture], when given) as this peer's public
+  /// profile and publishes it, through the same local-first save and sync the
+  /// Identity page drives. Returns what the sync did.
+  Future<ProfileSyncOutcomeFfi> publishProfile({
+    required String displayName,
+    Uint8List? picture,
+  }) async {
+    await user.circleManager.saveMyProfileLocal(displayName: displayName);
+    if (picture != null) {
+      await user.circleManager.saveMyProfilePictureLocal(raw: picture);
+    }
+    final secret = await user.getSecretBytes();
+    try {
+      final result = await user.circleManager.syncMyProfile(
+        identitySecretBytes: secret,
+      );
+      debugPrint(
+        '[SyntheticUser:$role] profile sync → ${result.outcome.name}',
+      );
+      return result.outcome;
+    } finally {
+      secret.fillRange(0, secret.length, 0);
+    }
+  }
+
   // ===========================================================================
   // Phase E — read MDK membership state
   // ===========================================================================

@@ -171,6 +171,32 @@ void main() {
       },
     );
 
+    testWidgets(
+      'an admin removed from the circle does NOT see addMemberCta; '
+      'leaveCircleCta present and enabled',
+      (tester) async {
+        final circle = TestCircleFactory.createCircle(
+          displayName: 'Family',
+          engineState: CircleEngineState.removed,
+          members: _makeCircle().members,
+        );
+        final mockService = MockCircleService(circles: [circle]);
+
+        await _pumpAndOpenDetails(
+          tester,
+          circle: circle,
+          selfPubkeyHex: _adminPubkey,
+          mockService: mockService,
+        );
+
+        expect(find.byKey(WidgetKeys.addMemberCta), findsNothing);
+        final leave = tester.widget<OutlinedButton>(
+          find.byKey(WidgetKeys.leaveCircleCta),
+        );
+        expect(leave.onPressed, isNotNull);
+      },
+    );
+
     // -----------------------------------------------------------------------
     // 3. Outsider: CTA absent; leaveCircleCta present
     // -----------------------------------------------------------------------

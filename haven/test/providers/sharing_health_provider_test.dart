@@ -139,6 +139,7 @@ class _CoreRecovery extends MockCircleService {
           CircleEngineState.live => null,
           CircleEngineState.quarantined => CircleRecoveryCause.quarantined,
           CircleEngineState.disbanded => CircleRecoveryCause.disbanded,
+          CircleEngineState.removed => CircleRecoveryCause.removed,
           CircleEngineState.unrecoverable => CircleRecoveryCause.unrecoverable,
         };
   }
@@ -1205,6 +1206,7 @@ void main() {
         CircleRecoveryCause.leaving,
         CircleRecoveryCause.stalled,
         CircleRecoveryCause.unrecoverable,
+        CircleRecoveryCause.removed,
       ]) {
         final h = _Harness()..service.recoveryCause = cause;
         expect(
@@ -1303,10 +1305,11 @@ void main() {
       );
     });
 
-    test('a circle that ended, halted or is being left carries no age',
-        () async {
+    test('a circle that ended, this device is out of, halted or is being '
+        'left carries no age', () async {
       for (final cause in const [
         CircleRecoveryCause.disbanded,
+        CircleRecoveryCause.removed,
         CircleRecoveryCause.unrecoverable,
         CircleRecoveryCause.leaving,
       ]) {
@@ -1318,6 +1321,31 @@ void main() {
           );
         expect((await h.settle()).ageProvable, isFalse, reason: '$cause');
       }
+    });
+
+    test('a removal is read every time, never latched: it outranks an '
+        'inferred fault, and the read after an invitation back clears it',
+        () async {
+      final h = _Harness()
+        ..health.stored = CircleHealthTimestamps(lastPublishAckedAt: _t0)
+        ..service.recoveryCause = CircleRecoveryCause.removed;
+      h.notifier.recordPublishOutcome('010203', acked: false);
+      h.advance(kPublishSilenceThreshold + const Duration(seconds: 1));
+      expect(
+        (await h.settle()).pausedReason,
+        SharingPausedReason.circleRemoved,
+        reason: 'a removed circle is said as removed, not as a failing send',
+      );
+
+      h
+        ..service.recoveryCause = null
+        ..health.stored = CircleHealthTimestamps(lastPublishAckedAt: h.now);
+      h.notifier.recordPublishOutcome('010203', acked: true);
+      expect(
+        await h.settle(),
+        SharingHealth.healthy,
+        reason: 'invited back, the core reads nothing: no removal may stand',
+      );
     });
 
     test('every verdict names the circle it was derived for', () async {

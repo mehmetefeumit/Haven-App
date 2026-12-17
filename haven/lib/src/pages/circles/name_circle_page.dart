@@ -365,9 +365,11 @@ class _NameCirclePageState extends ConsumerState<NameCirclePage> {
       final sentCount = result.welcomesSent;
 
       // Auto-select the newly created circle so the map immediately
-      // shows member locations without requiring a manual tap.
-      ref.read(selectedCircleIdProvider.notifier).state =
-          result.circle.mlsGroupId;
+      // shows member locations without requiring a manual tap. Stored as the
+      // user's choice: creating it is what put it in front of them.
+      ref
+          .read(circleSelectionControllerProvider)
+          .choose(result.circle.mlsGroupId);
 
       // Refresh circle list and trigger immediate location publishing.
       // read() after invalidate() is required for fire-and-forget
@@ -469,6 +471,21 @@ class _NameCirclePageState extends ConsumerState<NameCirclePage> {
       if (mounted) {
         setState(() {
           _errorMessage = l10n.circleCreateRefusedNoLocationRelay;
+          _isCreating = false;
+          _stage = CreationStage.idle;
+        });
+      }
+    } on CircleFullException catch (_) {
+      // Definitive for these people: the same create is refused the same
+      // way, so no "please try again", and fewer people can help only when
+      // there were several. Precedes the CircleServiceException clause — it
+      // is a subtype.
+      debugPrint('[CircleCreate] circle full');
+      if (mounted) {
+        setState(() {
+          _errorMessage = widget.memberKeyPackages.length == 1
+              ? l10n.circleCreateRefusedCircleFullOne
+              : l10n.circleCreateRefusedCircleFull;
           _isCreating = false;
           _stage = CreationStage.idle;
         });

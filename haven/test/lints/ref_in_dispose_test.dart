@@ -434,9 +434,9 @@ List<Violation> findRefInDispose(
   final violations = <Violation>[];
 
   // Collect every `dispose` method declaration in the unit (in classes and
-  // mixins alike). Using `childEntities` rather than `ClassDeclaration.members`
-  // keeps this stable across the analyzer 9→10 `ClassBody` API change
-  // (same pattern as the initState guard).
+  // mixins alike). Using `childEntities` rather than a class-body accessor
+  // keeps this stable across the analyzer's `ClassBody` API changes (same
+  // pattern as the initState guard).
   final collector = _DisposeCollector();
   unit.accept(collector);
 

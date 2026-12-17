@@ -58,7 +58,7 @@
 //! injects (one undisturbed round trip), and it runs on the device's own
 //! `RelayManager`, not on the live-sync pool. No arm closes a live socket — even
 //! `cold-first-connect`'s refused connection is one the SWEEP opens — so the
-//! pool's reconnect ladder is never in the path and pricing it would buy a wait
+//! session's re-dial is never in the path and pricing it would buy a wait
 //! nothing takes.
 //!
 //! # Relay-global by construction, and what that costs an arm

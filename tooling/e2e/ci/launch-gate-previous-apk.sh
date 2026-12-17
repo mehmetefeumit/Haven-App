@@ -45,11 +45,21 @@
 #                may be paired with a re-signed release.
 #     Then the candidate's versionCode must be above the release's (rc 1).
 #
+#   launch-gate-previous-apk.sh predecessors --previous-of <tag>
+#
+#     Prints, one per line, the release each launch gate upgrades a candidate
+#     tagged <tag> from: --previous-of's rule with the Android yanks, and the
+#     same rule with the iOS ones (`ios` or `all`) — one tag unless a newer
+#     release is yanked for one platform alone. (The iOS gate also passes over
+#     a release without its simulator build; every release published since
+#     v0.1.17 carries one.) Downloads nothing: release-build.yml requires each
+#     tag's upgrade fixture (scripts/ci/check_upgrade_fixture_present.sh).
+#
 #   launch-gate-previous-apk.sh --self-test   stub gh, git, aapt2, apksigner
 #
-# Needs GH_TOKEN and GITHUB_REPOSITORY (the workflow sets both explicitly),
-# python3, sha256sum, and aapt2 + apksigner from the newest
-# $ANDROID_HOME/build-tools/*.
+# Needs GH_TOKEN (each workflow passes github.token) and GITHUB_REPOSITORY,
+# python3, and, for fetch and prepare, sha256sum and aapt2 + apksigner from the
+# newest $ANDROID_HOME/build-tools/*.
 #
 # Exit: 0 ok, 1 product (certificates differ, versionCode not above),
 #       2 an input this cannot vouch for (fail closed).
@@ -128,8 +138,8 @@ if best:
 ' "$@"
 }
 
-# yanked_tags — the tags yanked for Android. The list is shared with the iOS
-# gate, so every line is checked whatever platform it names.
+# yanked_tags <android|ios> — the tags yanked for that platform. The list is
+# shared by both gates, so every line is checked whatever platform it names.
 yanked_tags() {
   local tag platform reason
   [[ -f "${YANKED}" ]] || die2 "the yanked-release list ${YANKED} is missing."
@@ -137,8 +147,39 @@ yanked_tags() {
     [[ -z "${tag}" || "${tag}" == \#* ]] && continue
     [[ "${tag}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ && "${platform}" =~ ^(android|ios|all)$ && -n "${reason}" ]] \
       || die2 "${YANKED} has a line that is not '<vMAJOR.MINOR.PATCH> <android|ios|all> <reason>'."
-    [[ "${platform}" == ios ]] || printf '%s\n' "${tag}"
+    case "${platform}" in all | "$1") printf '%s\n' "${tag}" ;; esac
   done < "${YANKED}"
+}
+
+need_gh() {
+  [[ -n "${GH_TOKEN:-}" && -n "${GITHUB_REPOSITORY:-}" ]] \
+    || die2 "GH_TOKEN and GITHUB_REPOSITORY must be set (the workflow passes github.token explicitly)."
+}
+
+previous_of_ok() { # <previous-of>
+  [[ -z "$1" || "$1" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-.*)?$ ]] \
+    || die2 "--previous-of '$1' is not a release tag."
+}
+
+# list_releases <file> — the release list select_tag reads.
+list_releases() {
+  gh release list --repo "${GITHUB_REPOSITORY}" --limit 100 \
+    --json tagName,isDraft,isPrerelease > "$1" \
+    || die2 "gh release list failed."
+}
+
+# select_previous <release-list-json> <previous-of> <android|ios> — the tag
+# that platform's gate upgrades from, or rc 2.
+select_previous() {
+  local listed tag
+  local -a yanked=()
+  listed="$(yanked_tags "$3")" || exit 2
+  [[ -z "${listed}" ]] || mapfile -t yanked <<<"${listed}"
+  tag="$(select_tag "$1" "${2%%-*}" ${yanked[@]+"${yanked[@]}"})" \
+    || die2 "the release list did not parse."
+  [[ -n "${tag}" ]] || die2 "no published release qualifies as the one to upgrade from" \
+    "(previous of '$2', yanked for $3: ${yanked[*]:-none})."
+  printf '%s\n' "${tag}"
 }
 
 cmd_fetch() {
@@ -152,25 +193,14 @@ cmd_fetch() {
     esac
   done
   [[ -n "${out}" && -n "${mode}" ]] || die2 "fetch needs --out and one of --tag / --previous-of."
-  [[ -n "${GH_TOKEN:-}" && -n "${GITHUB_REPOSITORY:-}" ]] \
-    || die2 "GH_TOKEN and GITHUB_REPOSITORY must be set (the workflow passes github.token explicitly)."
+  need_gh
   resolve_tools
   mkdir -p "${out}"
   if [[ "${mode}" == previous ]]; then
-    [[ -z "${previous_of}" || "${previous_of}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-.*)?$ ]] \
-      || die2 "--previous-of '${previous_of}' is not a release tag."
-    local -a yanked=()
-    yanked_tags > "${out}/yanked.tags"
-    mapfile -t yanked < "${out}/yanked.tags"
-    rm -f "${out}/yanked.tags"
-    gh release list --repo "${GITHUB_REPOSITORY}" --limit 100 \
-      --json tagName,isDraft,isPrerelease > "${out}/releases.json" \
-      || die2 "gh release list failed."
-    tag="$(select_tag "${out}/releases.json" "${previous_of%%-*}" ${yanked[@]+"${yanked[@]}"})" \
-      || die2 "the release list did not parse."
+    previous_of_ok "${previous_of}"
+    list_releases "${out}/releases.json"
+    tag="$(select_previous "${out}/releases.json" "${previous_of}" android)"
     rm -f "${out}/releases.json"
-    [[ -n "${tag}" ]] || die2 "no published release qualifies as the one to upgrade from" \
-      "(previous of '${previous_of}', yanked: ${yanked[*]:-none})."
     echo "launch-gate-previous-apk: upgrading from ${tag} (newest eligible release before '${previous_of:-this pull request}')."
   fi
   [[ "${tag}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die2 "'${tag}' is not a plain release tag."
@@ -196,6 +226,26 @@ cmd_fetch() {
   printf '%s\n' "${vc}" > "${out}/version_code"
   printf '%s\n' "$(( vc - X86_64_ABI_FACTOR * 1000 + 1 ))" > "${out}/next_build_number"
   echo "launch-gate-previous-apk: ${tag} verified (x86_64 versionCode ${vc})."
+}
+
+cmd_predecessors() {
+  local previous_of="" tmp android ios
+  while (( $# )); do
+    case "$1" in
+      --previous-of) previous_of="$2"; shift 2 ;;
+      *) die2 "predecessors: unknown argument '$1'." ;;
+    esac
+  done
+  [[ -n "${previous_of}" ]] || die2 "predecessors needs --previous-of <tag>."
+  previous_of_ok "${previous_of}"
+  need_gh
+  tmp="$(mktemp -d)"
+  # shellcheck disable=SC2064
+  trap "rm -rf '${tmp}'" EXIT
+  list_releases "${tmp}/releases.json"
+  android="$(select_previous "${tmp}/releases.json" "${previous_of}" android)"
+  ios="$(select_previous "${tmp}/releases.json" "${previous_of}" ios)"
+  printf '%s\n' "${android}" "${ios}" | sort -u
 }
 
 cmd_prepare() {
@@ -251,7 +301,7 @@ cmd_prepare() {
 # Self-test. Stub gh, git, aapt2 and apksigner record their argv and play the
 # shapes this script reads; sha256sum and python3 are real.
 # ---------------------------------------------------------------------------
-readonly SELF_TEST_CASES=33
+readonly SELF_TEST_CASES=40
 
 self_test() {
   local tmp ran=0 fail=0 rc out
@@ -422,6 +472,17 @@ EOF
   # (24) No token.
   _reset; GH_TOKEN_STUB='' _run "no GH_TOKEN is rc 2" 2 fetch --out "${tmp}/out" --previous-of ''
 
+  # predecessors: each gate's release, by the same rule and its own yanks.
+  _reset; _run "predecessors: a release yanked for Android alone" 0 predecessors --previous-of v0.1.15
+  _expect "…names both: v0.1.13 for Android, v0.1.14 for iOS" \
+    "$( ([[ "${out}" == $'v0.1.13\nv0.1.14' ]]) && echo 0 || echo 1 )"
+  _expect "…and downloads nothing" "$(grep -q '^release download' "${tmp}/stub/gh.calls" && echo 1 || echo 0)"
+  _reset; printf 'v0.1.14 all broken everywhere\n' > "${tmp}/yanked"
+  _run "predecessors: a release yanked for all" 0 predecessors --previous-of v0.1.15
+  _expect "…is passed over by both: v0.1.13 alone" "$( ([[ "${out}" == v0.1.13 ]]) && echo 0 || echo 1 )"
+  _reset; _run "predecessors without a tag is rc 2" 2 predecessors --previous-of ''
+  _reset; _run "predecessors with nothing eligible is rc 2" 2 predecessors --previous-of v0.1.9
+
   # prepare
   _reset; _run "fetch for prepare" 0 fetch --out "${tmp}/out" --previous-of ''
   ran=$(( ran - 1 ))
@@ -465,6 +526,7 @@ EOF
 case "${1:-}" in
   fetch) shift; cmd_fetch "$@" ;;
   prepare) shift; cmd_prepare "$@" ;;
+  predecessors) shift; cmd_predecessors "$@" ;;
   --self-test) self_test ;;
-  *) die2 "usage: $0 fetch --out <dir> (--previous-of <tag|''> | --tag <tag>) | prepare --candidate <apk> --source <dir> --context pr|release | --self-test" ;;
+  *) die2 "usage: $0 fetch --out <dir> (--previous-of <tag|''> | --tag <tag>) | prepare --candidate <apk> --source <dir> --context pr|release | predecessors --previous-of <tag> | --self-test" ;;
 esac

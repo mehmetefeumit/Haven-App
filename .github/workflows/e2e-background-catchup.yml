@@ -10,8 +10,9 @@
 #            are captured as evidence (see the script header for why the cold
 #            worker cannot reach the plaintext CI relay).
 #   Phase B  the job survives a restart (WorkManager RescheduleReceiver +
-#            Room DB) and the RebootReceiver is runtime-resolvable for
-#            BOOT_COMPLETED, then a post-boot cold wake completes.
+#            Room DB) and BootResumeReceiver is runtime-resolvable for
+#            BOOT_COMPLETED and MY_PACKAGE_REPLACED (the plugin RebootReceiver
+#            absent), then a post-boot cold wake completes.
 #   Phase C1 the pending-wipe gate declines the wake with ZERO relay
 #            activity (strfry silence).
 #   Phase C2 the consent gate declines an OS-queued "leaked" wake after opt-out,
@@ -47,14 +48,15 @@ jobs:
     # cap must clear the SUM of the step caps: below it, a run whose every step
     # is still inside its own cap can die here, and a job-cap death skips every
     # `if: failure()` step (e2e-android.yml states the rule). So: Build the
-    # runtime log scanner 10 + Build background-worker test APKs 30 + Provision
-    # the Android SDK 11 (derived in that script) + Create AVD snapshot (on an
-    # AVD-cache miss) 15 + the emulator step 40 (derived there) + the most the
+    # runtime log scanner 10 + Fetch 7 and Install 2 this run's Gradle dependencies + Build
+    # background-worker test APKs 30 + Provision
+    # the Android SDK 11 (derived in that script) + the emulator step 40
+    # (derived there) + the most the
     # work no step cap bounds has taken, 3.6 min over 52 runs of this job
     # (ci.yml, 2026-07-29..09-10; 2.3 of it Free disk space, run 34488512808),
-    # taken as 4 = 110 -> 111.
+    # = 100 + 3.6 = 103.6 -> 104.
     # job-uncapped-minutes: 3.6 (52 runs, worst 34488512808)
-    timeout-minutes: 112
+    timeout-minutes: 104
     env:
       HAVEN_E2E_RELAY: ws://10.0.2.2:7777
       # Receive path, DECLARED — not inherited. `liveSyncEnabled` defaults to
@@ -89,7 +91,7 @@ jobs:
     steps:
       - name: Checkout
         id: checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       # Reclaim runner disk BEFORE the Gradle/Rust build (multi-GB debug build +
       # NDK strip). Runs after checkout because the script lives in the repo.
@@ -97,7 +99,7 @@ jobs:
         run: bash tooling/e2e/ci/free-disk-space.sh
 
       - name: Setup Java
-        uses: actions/setup-java@v5
+        uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: 21
@@ -116,6 +118,7 @@ jobs:
           # Distinct cache key from the other E2E jobs so they don't race on one
           # entry; all build the same x86_64-linux-android target.
           key: e2e-background-catchup-x64
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # The runtime log scanner, release-built ONCE, before Flutter and the
       # emulator are resident (same reasoning as the APK build below). Capped
@@ -135,45 +138,35 @@ jobs:
           mkdir -m 0700 -p /tmp/haven-soak/needles
           rm -f /tmp/haven-soak/needles/*.needles.decl /tmp/haven-soak/needles/*.needles.json /tmp/haven-soak/needles/*.canaries.json
 
+      # This run's Gradle dependency set, resolved once and proved complete
+      # offline by android-gradle-deps.yml (the job this one `needs:`), so the
+      # build below runs with HAVEN_GRADLE_OFFLINE=1 and never meets the
+      # network: a Plugin Portal blip failed lanes at the build when each
+      # resolved its own (CI runs 45142774793, 45012283370). Before Setup
+      # Flutter, which pins the Flutter version the set was resolved with. Not
+      # `continue-on-error`: a lane without its set cannot build, and says so
+      # here (scripts/ci/check_gradle_build_hardened.sh).
+      - name: Fetch this run's Gradle dependencies
+        timeout-minutes: 7  # sized in android-gradle-deps.yml
+        uses: actions/download-artifact@v8
+        with:
+          name: gradle-deps
+          path: ${{ runner.temp }}/gradle-deps
+
+      - name: Install this run's Gradle dependencies
+        timeout-minutes: 2
+        run: bash scripts/ci/gradle_deps.sh unpack "${RUNNER_TEMP}/gradle-deps"
+
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
         with:
           channel: stable
+          flutter-version: ${{ env.HAVEN_FLUTTER_VERSION }}
           cache: true
 
       - name: Get Flutter dependencies
         working-directory: haven
         run: flutter pub get
-
-      # Gradle resolves the buildscript classpath over the network BEFORE it
-      # compiles anything, so a cold ~/.gradle makes this lane fetch hundreds of
-      # POMs — and hosted runners share egress IPs, so Maven Central rate-limits
-      # a runner nobody here provoked. CI run 35622556197 job 106414462454 lost
-      # a whole lane to HTTP 429 on the classpath, with NO test run, while twelve
-      # sibling Android lanes built the same commit with zero 429s. A warm
-      # dependency cache REMOVES those requests; the classified retry in
-      # scripts/ci/build_apk_with_retry.sh is only the backstop for what is left.
-      #
-      # Restore-only. build-check.yml is the single writer of this key, so a lane
-      # that deletes or half-fills ~/.gradle cannot publish a cache the other
-      # lanes would then restore. The `restore-keys` prefix means a changed
-      # dependency set still starts from the last good cache instead of cold.
-      #
-      # `continue-on-error` because a cache is an optimisation, and a step that
-      # overruns its own `timeout-minutes` FAILS the job: without this, a slow
-      # or unavailable cache service reddens a lane that would otherwise have
-      # built cold and run every test.
-      - name: Restore Gradle dependency cache
-        uses: actions/cache/restore@v4
-        timeout-minutes: 2
-        continue-on-error: true
-        with:
-          path: |
-            ~/.gradle/caches/modules-2
-            ~/.gradle/wrapper
-          key: gradle-deps-${{ runner.os }}-${{ hashFiles('haven/android/**/*.gradle*', 'haven/rust_builder/**/*.gradle*', 'haven/android/gradle/wrapper/gradle-wrapper.properties', 'haven/pubspec.lock') }}
-          restore-keys: |
-            gradle-deps-${{ runner.os }}-
 
       # Build the THREE background-worker target APKs BEFORE the emulator boots
       # (same build-before-boot discipline as e2e-integration.yml).
@@ -188,6 +181,8 @@ jobs:
         # system image on a 72 GB runner (CI run 41322563075). The drives
         # install the copies under /tmp and read neither, so both go here,
         # inside this step's cap, before the SDK is provisioned.
+        env:
+          HAVEN_GRADLE_OFFLINE: "1"
         run: |
           bash ../tooling/e2e/ci/build-integration-apks.sh \
             integration_test/m7_worker_setup_test.dart \
@@ -209,9 +204,8 @@ jobs:
       # and the last thing it printed was its teardown's "could not connect to
       # TCP port 5554" — a message about the emulator, from a job that ran no
       # test.
-      # Unconditional, deliberately — the AVD cache holds `~/.android/avd/*`
-      # only, so a cache HIT still needs the emulator binary and the system
-      # image. The arguments MUST equal the api-level/target/arch of every
+      # Unconditional, deliberately. The arguments MUST equal the
+      # api-level/target/arch of every
       # emulator step in this job (check_android_sdk_provisioned.sh). Once the
       # packages are present the action's own installs are no-ops (5 s).
       # The cap is the script's worst case, 9.5 min (its 360 s budget + the one
@@ -220,45 +214,6 @@ jobs:
       - name: Provision the Android SDK
         timeout-minutes: 11
         run: bash tooling/e2e/ci/provision-android-sdk.sh 34 google_apis x86_64
-
-      - name: AVD cache
-        uses: actions/cache@v4
-        id: avd-cache
-        with:
-          path: |
-            ~/.android/avd/*
-            ~/.android/adb*
-          # Shared with the other Android E2E lanes: the AVD snapshot is
-          # byte-identical (same api/arch/target/profile), so this restores the
-          # snapshot they created instead of rebuilding it.
-          key: avd-api34-x86_64-google_apis-single-v1
-
-      - name: Create AVD snapshot
-        if: steps.avd-cache.outputs.cache-hit != 'true'
-        # This step's entire job is booting an emulator, and until 2026-08-03 it
-        # had no bound of any kind — a wedged boot here ran to the JOB cap,
-        # which SIGKILLs the runner before any if: failure() step, so the lane
-        # died slow and with no artifacts. Measured across 23 successful runs
-        # (ci.yml, 2026-07/08) the snapshot takes 91-130 s; 15 min is ~7x the
-        # observed max, so it can only ever fire on a genuine wedge. The
-        # emulator-boot-timeout below is the action's own inner bound (7 min,
-        # matching the drive steps) and fires first with the action's message.
-        timeout-minutes: 15
-        uses: reactivecircus/android-emulator-runner@v2
-        with:
-          api-level: 34
-          arch: x86_64
-          target: google_apis
-          profile: pixel_6
-          force-avd-creation: false
-          emulator-options: >-
-            -no-snapshot-save -no-window -gpu swiftshader_indirect
-            -noaudio -no-boot-anim -camera-back none
-          disable-animations: false
-          # Bound the boot itself (the only thing this step does) so a wedged
-          # emulator fails inside the step rather than at the step cap above.
-          emulator-boot-timeout: 420
-          script: echo "Generated AVD snapshot for caching."
 
       - name: Start strfry relay
         env:
@@ -334,6 +289,7 @@ jobs:
           # Bound the boot (which happens BEFORE `script:` runs, and is
           # therefore outside the deadline below).
           emulator-boot-timeout: 420
+          pre-emulator-launch-script: bash tooling/e2e/ci/require-adb.sh
           script: bash tooling/e2e/ci/run-with-deadline.sh 30m "e2e-background-catchup phases" -- bash tooling/e2e/ci/run-m7-background-catchup.sh /tmp/integration-apks/m7_worker_setup_test.apk /tmp/integration-apks/m7_worker_pending_wipe_test.apk /tmp/integration-apks/m7_worker_disable_test.apk
 
       # `if: always()` and `.log`, not `.txt`: the scan step below runs on every
@@ -420,7 +376,7 @@ jobs:
       # (The /tmp/m7-logs path is owned by run-m7-background-catchup.sh.)
       - name: Upload background catch-up artifacts
         if: always()
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: e2e-background-catchup-${{ github.run_id }}
           path: |

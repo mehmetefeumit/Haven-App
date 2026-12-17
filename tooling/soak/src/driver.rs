@@ -35,18 +35,23 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use haven_core::location::LocationMessage;
+use haven_core::relay::fanout::{LocationSeal, SendHeld, WallClock};
 use haven_logscan::manifest::{Manifest, MANIFEST_SUFFIX};
 
 use crate::banner::{Banner, Measured, Provenance};
 use crate::coverage::{Coverage, PROBE_ROUND, SETTLED_ROUND};
 use crate::logsink::{self, Needles, SinkError, SoakLogs};
+use crate::nemesis::generator::REQ_FAULTS;
+use crate::nemesis::read::{self, ForcedRead};
 use crate::nemesis::types::{Op, Schedule, ScheduledOp};
 use crate::oracle::{bounds, vacuity, Invariant, Reach, Recovery, Round, Verdict};
 use crate::profiles::{ProfileName, ProfileSpec, WorldShape};
 use crate::rc::{Rc, Verdicts};
 use crate::relay::planes_for;
 use crate::rig::{
-    sim_magnitude, CapturedLine, DeclareSink, DeviceTag, RigError, SessionStoreUse, SimWorld,
+    sim_magnitude, CapturedLine, CircleTag, DeclareSink, DeviceTag, RigError, SessionStoreUse,
+    SimWorld,
 };
 use crate::scenarios::{Scenario, ScenarioReport, ScenarioWorld};
 use crate::timeline::{self, Snapshot, Timeline};
@@ -390,13 +395,40 @@ struct Scheduled {
     faults: usize,
     /// Probe rounds it placed there.
     probes: u64,
+    /// Location sends it placed on a fault's tick.
+    sends: usize,
+    /// `REQ` faults it drew, each of which a read must meet.
+    reads: usize,
 }
 
 impl Scheduled {
-    fn new(faults: usize, probes: usize) -> Self {
+    /// Read off the op list. The reads are counted from the `REQ` faults, not
+    /// from the read ops: a schedule that drew one and placed no read beside
+    /// it still owes the floor its meeting.
+    fn of(ops: &[ScheduledOp]) -> Self {
+        let count = |wanted: fn(&Op) -> bool| ops.iter().filter(|op| wanted(&op.op)).count();
         Self {
-            faults,
-            probes: u64::try_from(probes).unwrap_or(u64::MAX),
+            faults: count(|op| matches!(op, Op::Fault { .. } | Op::DeviceFault { .. })),
+            probes: u64::try_from(count(|op| *op == Op::Probe)).unwrap_or(u64::MAX),
+            sends: count(|op| matches!(op, Op::Send { .. })),
+            reads: count(|op| matches!(op, Op::Fault { fault, .. } if REQ_FAULTS.contains(fault))),
+        }
+    }
+
+    /// The floor this schedule declares.
+    const fn floor(&self) -> vacuity::ExpectationFloor {
+        vacuity::ExpectationFloor {
+            faults_applied: self.faults,
+            // The background schedule stages no commit, so it crosses no
+            // epoch, and declaring one would be declaring something no op in
+            // the list can produce.
+            epochs_crossed: 0,
+            // One delivery per probe round the schedule asked for.
+            deliveries_observed: self.probes,
+            // One canary per send placed on a write fault's tick, caught only
+            // by a send made while a fault stood, and one per `REQ` fault,
+            // caught only by a read that met it.
+            canaries_caught: self.sends + self.reads,
         }
     }
 }
@@ -489,12 +521,16 @@ impl Run {
         last: u64,
         manifest: &Manifest,
     ) -> Result<(), Refusal> {
-        let scheduled_faults = ops
-            .iter()
-            .filter(|op| matches!(op.op, Op::Fault { .. } | Op::DeviceFault { .. }))
-            .count();
-        let scheduled_probes = ops.iter().filter(|op| op.op == Op::Probe).count();
+        let scheduled = Scheduled::of(ops);
         let mut applied_faults = 0_usize;
+        // Counted only when the world reports applying, on the send's own tick,
+        // the fault it was placed on (no heal shares a fault's tick): a send
+        // into a fault that never fired would have the floor count traffic
+        // that overlapped nothing. A read counts only once its fault was met.
+        let mut met_faults = 0_usize;
+        let mut senders: Vec<DeviceTag> = Vec::new();
+        let mut reads = 0_u32;
+        let mut pending: Option<ForcedRead> = None;
         let mark = self.logs.mark();
         // The phase is the scanner's own vocabulary: it looks for an `open`
         // token per emitter and treats its absence as a missed positive
@@ -514,15 +550,39 @@ impl Run {
             // Counted from what the world says it applied, never from what the
             // schedule says it would: a floor fed the schedule's own numbers
             // would be asserting the schedule against itself.
-            if report.applied == due.len() {
+            let fired = report.applied == due.len();
+            if fired {
                 applied_faults += due
                     .iter()
                     .filter(|op| matches!(op.op, Op::Fault { .. } | Op::DeviceFault { .. }))
                     .count();
             }
+            if let Some((device, circle)) = report.send_requested {
+                let standing = fired && due.iter().any(|op| matches!(op.op, Op::Fault { .. }));
+                if send_location(world, device, circle).await? && standing {
+                    met_faults += 1;
+                }
+                senders.push(device);
+            }
+            if let Some(target) = report.read_requested {
+                let due: Vec<Op> = due.iter().map(|op| op.op).collect();
+                if let (true, Some(fault)) = (fired, read::fault_due(&due)) {
+                    // The peer's seals wait out a hold as a send's do, at the
+                    // same bound.
+                    let seal_bound = bounds::round_trip(Recovery::Reconnect);
+                    let made = ForcedRead::make(world, fault, target, reads, seal_bound).await?;
+                    reads += 1;
+                    if let Some(made) = made {
+                        met_faults += usize::from(made.met());
+                        pending = Some(made);
+                    }
+                }
+            }
             if report.probe_requested {
                 probes += 1;
-                self.grade_probe(world, probes).await?;
+                let sent = std::mem::take(&mut senders);
+                self.grade_probe(world, probes, &sent, pending.take())
+                    .await?;
             }
             if self.stop_at_step.is_some_and(|stop| applied >= stop) {
                 stopping = true;
@@ -531,18 +591,13 @@ impl Run {
         }
 
         if !stopping {
-            if applied_faults != scheduled_faults {
+            if applied_faults != scheduled.faults {
                 // A fault that did not fire makes every bound derived from it a
                 // fiction, and the floor below is graded on what fired.
                 self.verdicts.fold_invariant(Rc::Unusable);
             }
-            self.grade_settled(
-                world,
-                &Scheduled::new(scheduled_faults, scheduled_probes),
-                applied_faults,
-                probes,
-            )
-            .await?;
+            self.grade_settled(world, &scheduled, applied_faults, (probes, met_faults))
+                .await?;
         }
         // One way out of the capture, and it goes through the scan: a stop
         // asked for mid-schedule leaves lines behind it like any other exit.
@@ -611,9 +666,29 @@ impl Run {
         std::fs::rename(&staging, &target).map_err(|_| Refusal::Artifact)
     }
 
-    /// Grades one probe round the schedule asked for.
-    async fn grade_probe(&mut self, world: &mut RunWorld, ordinal: u32) -> Result<(), Refusal> {
-        let pairs = chain_pairs(world);
+    /// Grades one probe round the schedule asked for, every device that sent
+    /// into the slot's fault among its senders, and the slot's read beside it.
+    async fn grade_probe(
+        &mut self,
+        world: &mut RunWorld,
+        ordinal: u32,
+        senders: &[DeviceTag],
+        read: Option<ForcedRead>,
+    ) -> Result<(), Refusal> {
+        let mut pairs = chain_pairs(world);
+        // The chain leaves its last device out as a sender; one that sent into
+        // the fault is graded on its next send after the heal, whatever its
+        // place in the chain.
+        for &sender in senders {
+            let peer = world
+                .devices()
+                .iter()
+                .map(|device| device.tag)
+                .find(|tag| *tag != sender);
+            if let (false, Some(peer)) = (pairs.iter().any(|(from, _)| *from == sender), peer) {
+                pairs.push((sender, peer));
+            }
+        }
         let round = Round {
             ordinal,
             reach: Reach::These(&pairs),
@@ -632,8 +707,19 @@ impl Run {
             retention: &[],
             forward_secrecy: &[],
         };
-        let verdict = Invariant::LocationRoundTrip.check(world, &round).await?;
-        self.report_oracle(world, PROBE_ROUND, Invariant::LocationRoundTrip, verdict)
+        // Side by side, so the read's wait ends inside the round the budget
+        // prices rather than after it.
+        let (verdict, read) =
+            tokio::join!(Invariant::LocationRoundTrip.check(world, &round), async {
+                match read {
+                    Some(read) => Some(read.graded().await),
+                    None => None,
+                }
+            });
+        self.report_oracle(world, PROBE_ROUND, Invariant::LocationRoundTrip, verdict?)?;
+        read.map_or(Ok(()), |verdict| {
+            self.report_oracle(world, PROBE_ROUND, Invariant::LocationRoundTrip, verdict)
+        })
     }
 
     /// Grades the world the schedule left behind.
@@ -654,7 +740,7 @@ impl Run {
         world: &mut RunWorld,
         scheduled: &Scheduled,
         faults: usize,
-        probes: u32,
+        (probes, met_faults): (u32, usize),
     ) -> Result<(), Refusal> {
         let round = Round {
             ordinal: probes + 1,
@@ -686,18 +772,8 @@ impl Run {
         // themselves — which is what passing `faults` to both sides does —
         // cannot fail, and a floor that cannot fail is not a floor.
         world.drain_buses();
-        let observed = vacuity::Observed::measure(world, 0).await?;
-        let floor = vacuity::ExpectationFloor {
-            faults_applied: scheduled.faults,
-            epochs_crossed: 0,
-            // One delivery per probe round the schedule asked for. The
-            // background schedule stages no commit, so it crosses no epoch and
-            // catches no canary, and declaring either would be declaring
-            // something no op in the list can produce.
-            deliveries_observed: scheduled.probes,
-            canaries_caught: 0,
-        };
-        let verdict = vacuity::grade(&floor, &observed);
+        let observed = vacuity::Observed::measure(world, met_faults).await?;
+        let verdict = vacuity::grade(&scheduled.floor(), &observed);
         self.verdicts.fold_invariant(verdict.rc());
         // Bucketed into bindings first: an exact magnitude is a fingerprint of
         // the run, and a source scanner cannot see through a call to know one
@@ -1060,6 +1136,56 @@ pub async fn teardown_then<T>(world: RunWorld, answer: T) -> Result<T, Refusal> 
 pub fn chain_pairs(world: &RunWorld) -> Vec<(DeviceTag, DeviceTag)> {
     let tags: Vec<DeviceTag> = world.devices().iter().map(|device| device.tag).collect();
     tags.windows(2).map(|pair| (pair[0], pair[1])).collect()
+}
+
+/// Seals one location from `device` for the world circle `circle` and sends
+/// it through the device's driver; whether it was sealed and offered.
+///
+/// Whatever the offer comes to is the product's answer to the fault it met —
+/// lost to a downed relay, its `OK` swallowed, stored and acknowledged — and
+/// none is graded here: a location is superseded rather than re-sent, so the
+/// claim is the slot's probe after the heal, on this device's own next send.
+async fn send_location(
+    world: &RunWorld,
+    device: DeviceTag,
+    circle: CircleTag,
+) -> Result<bool, RigError> {
+    let group = world.circle(circle)?.mls_group_id().clone();
+    let sender = world.device(device)?;
+    // Ticks are counted, not slept through, so the first send can come
+    // milliseconds after the engines start, inside a REQ's stored replay or
+    // the NIP-77 pass a foreground entry is owed: input not yet taken in,
+    // which holds every seal for the circle (Security Rule 10). The product's
+    // answer is to seal again once nothing holds it, so the send waits for
+    // that, bounded as a probe's own wait is; a hold outliving the bound is a
+    // send not made, and no other deferral is waited out.
+    let deadline = tokio::time::Instant::now() + bounds::round_trip(Recovery::Reconnect);
+    loop {
+        let sealed = world
+            .seal_fix(
+                device,
+                &group,
+                &LocationMessage::new(12.5, -3.25),
+                &WallClock,
+            )
+            .await?;
+        match sealed.seal {
+            LocationSeal::Sealed { event, .. } => {
+                let _ = world.publish_location(device, &event, &WallClock).await?;
+                return Ok(true);
+            }
+            LocationSeal::Deferred(SendHeld::StoredInput) => {
+                let left = || deadline.saturating_duration_since(tokio::time::Instant::now());
+                if left().is_zero()
+                    || !sender.entry_pass_ended(left()).await?
+                    || !sender.unread_input_taken_in(&group, left()).await?
+                {
+                    return Ok(false);
+                }
+            }
+            LocationSeal::Deferred(_) => return Ok(false),
+        }
+    }
 }
 
 /// The scheduled ops that have fired by `index` and not yet healed.
@@ -1469,6 +1595,123 @@ mod tests {
              worlds minted, or its captures are searched by shape alone"
         );
         let _ = std::fs::remove_file(&target);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_req_fault_no_read_met_turns_the_walk_unusable_and_one_a_read_met_does_not() {
+        // The mutation check: the same drawn `REQ` fault, walked with its read
+        // and without it. The floor is declared from the fault, so the walk
+        // without the read is rc 3 — a fault nothing met — and the walk with
+        // it is clean, which is what makes the rc 3 the read's absence rather
+        // than the fault's.
+        let shape = WorldShape {
+            members: 2,
+            circles: 1,
+            relays: 1,
+            account_relays: 1,
+            profile_relays: 0,
+        };
+        let fault = ScheduledOp {
+            tick: 1,
+            op: Op::Fault {
+                relay: RelayTag::new(0),
+                fault: Fault::ReversePages,
+            },
+            heal_at: Some(2),
+        };
+        let read = ScheduledOp {
+            tick: 1,
+            op: Op::Read {
+                device: crate::rig::DeviceTag::new(1),
+                circle: crate::rig::CircleTag::new(0),
+            },
+            heal_at: None,
+        };
+        let probe = ScheduledOp {
+            tick: 3,
+            op: Op::Probe,
+            heal_at: None,
+        };
+        for (ops, wanted) in [
+            (vec![fault, read, probe], Rc::Clean),
+            (vec![fault, probe], Rc::Unusable),
+        ] {
+            let dir = tempfile::TempDir::new().expect("an artifact directory");
+            let mut walked = bare_run(
+                SoakLogs::acquire(lease_bound())
+                    .await
+                    .expect("the capture lease"),
+                dir.path().to_path_buf(),
+                None,
+            );
+            walked
+                .nemesis_phase(&shape, Schedule::new(ops), &Timeline::in_memory())
+                .await
+                .expect("the walk returns");
+            assert!(
+                walked.verdicts.invariant() == wanted,
+                "a drawn REQ fault is met by its read, or the walk proves nothing about it"
+            );
+            drop(walked);
+            drop(dir);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_read_made_that_did_not_meet_its_fault_turns_the_walk_unusable() {
+        // The fault is healed on its own tick, so the read is made with
+        // nothing standing: every page carries everything on any interleaving,
+        // no refusal follows the read's own count of them, and only its met
+        // check stands between the walk and rc 0. (A fault on a relay the
+        // reader never reads would lose the fixes, and rc 1 outranks rc 3.)
+        let shape = WorldShape {
+            members: 2,
+            circles: 1,
+            relays: 1,
+            account_relays: 1,
+            profile_relays: 0,
+        };
+        let ops = vec![
+            ScheduledOp {
+                tick: 1,
+                op: Op::Fault {
+                    relay: RelayTag::new(0),
+                    fault: Fault::Closed(crate::nemesis::types::ClosedPrefix::RateLimited),
+                },
+                heal_at: Some(1),
+            },
+            ScheduledOp {
+                tick: 1,
+                op: Op::Read {
+                    device: crate::rig::DeviceTag::new(1),
+                    circle: crate::rig::CircleTag::new(0),
+                },
+                heal_at: None,
+            },
+            ScheduledOp {
+                tick: 3,
+                op: Op::Probe,
+                heal_at: None,
+            },
+        ];
+        let dir = tempfile::TempDir::new().expect("an artifact directory");
+        let mut walked = bare_run(
+            SoakLogs::acquire(lease_bound())
+                .await
+                .expect("the capture lease"),
+            dir.path().to_path_buf(),
+            None,
+        );
+        walked
+            .nemesis_phase(&shape, Schedule::new(ops), &Timeline::in_memory())
+            .await
+            .expect("the walk returns");
+        assert!(
+            walked.verdicts.invariant() == Rc::Unusable,
+            "a read that went around its fault proves nothing about it"
+        );
+        drop(walked);
+        drop(dir);
     }
 
     #[test]

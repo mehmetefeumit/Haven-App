@@ -22,7 +22,7 @@ use serde::{Serialize, Serializer};
 use sha2::{Digest, Sha256};
 
 use crate::relay::Forgery;
-use crate::rig::{sim_magnitude, DeviceTag, KillKind, RelayTag};
+use crate::rig::{sim_magnitude, CircleTag, DeviceTag, KillKind, RelayTag};
 
 /// A NIP-01 machine-readable `CLOSED` / `OK` prefix.
 ///
@@ -471,6 +471,26 @@ pub enum Op {
     /// scenario performs it, because only the scenario knows which oracle is
     /// being satisfied and with which freshly minted probe token.
     Probe,
+    /// Seal and send one location from `device` for `circle` while the fault
+    /// placed on the same tick stands. The world surfaces the request, as it
+    /// does a probe's, and the driver makes it before the next tick can heal
+    /// anything.
+    Send {
+        /// Who sends.
+        device: DeviceTag,
+        /// For which of the world's circles.
+        circle: CircleTag,
+    },
+    /// Make `device` read `circle`'s history from the relay faulted on the same
+    /// tick while the fault stands: it pauses, a peer's fixes are stored on that
+    /// relay alone, and it resumes. The world surfaces the request, as it does a
+    /// send's, and the driver makes it before the next tick can heal anything.
+    Read {
+        /// Who reads.
+        device: DeviceTag,
+        /// Which of the world's circles.
+        circle: CircleTag,
+    },
 }
 
 impl Op {
@@ -481,6 +501,8 @@ impl Op {
             Self::Fault { fault, .. } | Self::DeviceFault { fault, .. } => fault.label(),
             Self::Device { op, .. } => op.label(),
             Self::Probe => "probe",
+            Self::Send { .. } => "send",
+            Self::Read { .. } => "read",
         }
     }
 
@@ -497,6 +519,16 @@ impl Op {
                 op.encode_into(buf);
             }
             Self::Probe => buf.push(2),
+            Self::Send { device, circle } => {
+                buf.push(4);
+                buf.extend_from_slice(&device.ordinal().to_be_bytes());
+                buf.extend_from_slice(&circle.ordinal().to_be_bytes());
+            }
+            Self::Read { device, circle } => {
+                buf.push(5);
+                buf.extend_from_slice(&device.ordinal().to_be_bytes());
+                buf.extend_from_slice(&circle.ordinal().to_be_bytes());
+            }
             Self::DeviceFault {
                 relay,
                 device,
@@ -692,6 +724,23 @@ mod tests {
         assert_ne!(
             Schedule::new(swapped).digest(),
             Schedule::new(ops()).digest()
+        );
+    }
+
+    #[test]
+    fn a_read_and_a_send_by_the_same_device_for_the_same_circle_digest_differently() {
+        let (device, circle) = (DeviceTag::new(1), CircleTag::new(0));
+        let at = |op| {
+            *Schedule::new(vec![ScheduledOp {
+                tick: 1,
+                op,
+                heal_at: None,
+            }])
+            .digest()
+        };
+        assert_ne!(
+            at(Op::Read { device, circle }),
+            at(Op::Send { device, circle })
         );
     }
 

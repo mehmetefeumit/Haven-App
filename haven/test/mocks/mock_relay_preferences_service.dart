@@ -78,6 +78,13 @@ class MockRelayPreferencesService implements RelayPreferencesService {
   /// If non-null, [`removeRelay`] throws this exception.
   Exception? removeThrows;
 
+  /// If non-null, [`buildRelayRemovalScrub`] throws this exception.
+  Exception? scrubThrows;
+
+  /// Whether no relay list is on record, so [`buildRelayRemovalScrub`] is
+  /// suppressed, as the real one is before anything was published.
+  bool nothingPublished = false;
+
   /// Whether [`seedDefaultsIfUnseeded`] has been called at least once.
   bool didSeed = false;
 
@@ -127,8 +134,7 @@ class MockRelayPreferencesService implements RelayPreferencesService {
     return switch (category) {
       RelayCategory.inbox => 10050,
       RelayCategory.keyPackage => 10002,
-      RelayCategory.profile =>
-        throw StateError('unreachable: rejected above'),
+      RelayCategory.profile => throw StateError('unreachable: rejected above'),
     };
   }
 
@@ -312,7 +318,8 @@ class MockRelayPreferencesService implements RelayPreferencesService {
   }) async {
     log.add('scrub:${category.name}:${droppedRelays.join(",")}');
     _rejectProfilePublish(category);
-    if (droppedRelays.isEmpty) {
+    if (scrubThrows != null) throw scrubThrows!;
+    if (droppedRelays.isEmpty || nothingPublished) {
       return const BuiltUnpublish(suppressed: true);
     }
     // Removal hygiene: deletion targeted at the dropped relays only, no

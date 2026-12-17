@@ -1068,6 +1068,37 @@ void main() {
         expect(container.read(selectedCircleIdProvider), isNull);
       });
 
+      test('the selection a carry-on clears is not stored as the choice of '
+          'no circle: the store forgets it with the circle', () async {
+        binding
+          ..resetInternalState()
+          ..handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+        final fake = _FakeMaintenanceService()
+          ..leftByCarryOn = const [
+            (mlsGroupId: [7, 7, 7], nostrGroupId: [8, 8, 8]),
+          ];
+        final circles = MockCircleService();
+        final container = _containerWith(
+          fake,
+          sharing: FakeLocationSharingService(),
+          circleService: circles,
+        );
+        addTearDown(container.dispose);
+        container.read(selectedCircleIdProvider.notifier).state = const [
+          7,
+          7,
+          7,
+        ];
+
+        await container
+            .read(maintenanceSchedulerProvider.notifier)
+            .triggerHealthTickForTest();
+        await pumpEventQueue();
+
+        expect(container.read(selectedCircleIdProvider), isNull);
+        expect(circles.selectionWrites, isEmpty);
+      });
+
       test("another circle's selection is kept", () async {
         binding
           ..resetInternalState()

@@ -997,6 +997,10 @@ pub struct Staged {
     /// And the circle a send was not made for at all, because the foreground
     /// that asked for it had ended and the circle was left waiting for one.
     pub waiting: Vec<GroupId>,
+    /// The circles whose invite this hold undid unsent because a Welcome it
+    /// carries is larger than a relay takes ([`crate::relay::RELAY_EVENT_CAP`]):
+    /// the circle has no room for everyone it would add.
+    pub full: Vec<GroupId>,
 }
 
 /// What the fanout driver finds when it takes up a row.
@@ -1338,6 +1342,7 @@ impl FanoutSettlement {
                 proposals: Vec::new(),
                 unrecorded: Vec::new(),
                 waiting: Vec::new(),
+                full: Vec::new(),
             },
             error: Some(error),
             unretired: false,

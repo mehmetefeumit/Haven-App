@@ -28,6 +28,15 @@
 #     8. aggregate >= 80%                  -> "Check coverage threshold"
 #     9. per-path floors                   -> "Per-path coverage floors (haven-core)"
 #
+#   RUST (haven/rust_builder, the FFI crate) — job rust-builder-coverage
+#     6b. suite runs green                 -> "Run tests with coverage"
+#     7b. no undeclared test skips         -> "No undeclared test skips"
+#     9b. crate aggregate (`src/` row) + per-path floors
+#                                          -> "Per-path coverage floors (rust_builder)"
+#     Runs AFTER haven-core in the same slot, never beside it: with a shared
+#     CARGO_TARGET_DIR the two `cargo llvm-cov` runs share one llvm-cov-target,
+#     and each clears the profile data there when it starts.
+#
 #   FLUTTER (haven)
 #    10. drop a test-asset bundle compiled by a different Flutter SDK
 #                                          -> local only: a CI runner has no
@@ -59,7 +68,7 @@
 #
 # ## Usage
 #
-#   scripts/ci/check_coverage.sh                 # everything, stacks in parallel (≈ 31 min, measured 2026-11-02 with --sequential)
+#   scripts/ci/check_coverage.sh                 # everything, stacks in parallel (≈ 31 min measured 2026-11-02 with --sequential, plus rust_builder: ≈ 18 min cold, 11 warm, 2026-11-28)
 #   scripts/ci/check_coverage.sh --static-only   # gates 1-5 only, instant
 #   scripts/ci/check_coverage.sh --sequential    # one stack at a time
 #   scripts/ci/check_coverage.sh --html          # also write HTML reports
@@ -69,17 +78,21 @@
 # no pre-push hook, and CI's Coverage job is the enforcing copy.
 #
 # Thresholds (KEEP IN SYNC with coverage.yml) — override via env:
-#   RUST_COVERAGE_MIN     (default 80)
+#   RUST_COVERAGE_MIN     (default 80, haven-core only)
 #   FLUTTER_COVERAGE_MIN  (default 50)
-# Select stacks (default: both):
-#   CHECK_RUST=0     skip the Rust (haven-core) gate
-#   CHECK_FLUTTER=0  skip the Flutter (haven) gate
+# rust_builder has no fixed threshold: its aggregate is the manifest's
+# `rust_builder|src/` row, pinned and ratcheted like every other floor.
+# Select stacks (default: all three):
+#   CHECK_RUST=0          skip the Rust (haven-core) gate
+#   CHECK_RUST_BUILDER=0  skip the Rust (haven/rust_builder) gate
+#   CHECK_FLUTTER=0       skip the Flutter (haven) gate
 #
 set -euo pipefail
 
 RUST_MIN="${RUST_COVERAGE_MIN:-80}"
 FLUTTER_MIN="${FLUTTER_COVERAGE_MIN:-50}"
 CHECK_RUST="${CHECK_RUST:-1}"
+CHECK_RUST_BUILDER="${CHECK_RUST_BUILDER:-1}"
 CHECK_FLUTTER="${CHECK_FLUTTER:-1}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -185,10 +198,11 @@ run_static() {
 # whose exit code is captured after it, and an `exit` here would kill that
 # subshell before its status was recorded — a stack that failed would then look
 # like a stack that never ran.
-stack_rust() {
+# Sets the global `cargo_bin` to the pinned toolchain's cargo, or fails.
+resolve_cargo() {
   command -v cargo >/dev/null 2>&1 || { err "cargo not found on PATH."; return 1; }
 
-  local cargo_bin=(cargo)
+  cargo_bin=(cargo)
   if [ "$COVERAGE_TOOLCHAIN" != "none" ]; then
     if cargo "+$COVERAGE_TOOLCHAIN" --version >/dev/null 2>&1; then
       cargo_bin=(cargo "+$COVERAGE_TOOLCHAIN")
@@ -203,6 +217,10 @@ stack_rust() {
 
   "${cargo_bin[@]}" llvm-cov --version >/dev/null 2>&1 \
     || { err "cargo-llvm-cov not installed for ${COVERAGE_TOOLCHAIN}. Install with: cargo +${COVERAGE_TOOLCHAIN} install cargo-llvm-cov"; return 1; }
+}
+
+stack_rust() {
+  resolve_cargo || return 1
 
   info "${BOLD}▶ Rust coverage (haven-core) — threshold ${RUST_MIN}%, rustc ${COVERAGE_TOOLCHAIN}${RESET}"
 
@@ -272,6 +290,46 @@ stack_rust() {
     ( cd "$ROOT/haven-core" && "${cargo_bin[@]}" llvm-cov report --html \
         --ignore-filename-regex 'frb_generated' ) >/dev/null 2>&1 \
       && info "   HTML report: haven-core/target/llvm-cov/html/index.html"
+  fi
+
+  return "$status"
+}
+
+# ============================= rust_builder stack ===========================
+# coverage.yml's rust-builder-coverage job, with the haven-core run's flags
+# and env. The pinned cargo-llvm-cov leaves path dependencies outside the
+# workspace (haven-core among them) out of the report by default.
+stack_rust_builder() {
+  resolve_cargo || return 1
+
+  info "${BOLD}▶ Rust coverage (haven/rust_builder) — crate aggregate = the \`rust_builder|src/\` floor, rustc ${COVERAGE_TOOLCHAIN}${RESET}"
+
+  local rc=0 ignore='frb_generated'
+  ( cd "$ROOT/haven/rust_builder" \
+    && HAVEN_TEST_WAIT_SCALE="${HAVEN_TEST_WAIT_SCALE:-4}" \
+       "${cargo_bin[@]}" llvm-cov --all-features --lcov --output-path "$TMP/rust_builder.lcov" \
+         --ignore-filename-regex "$ignore" ) \
+    >"$TMP/rust_builder-test.log" 2>&1 || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    err "rust_builder tests/coverage run failed (test failure or build error):"
+    tail -n 60 "$TMP/rust_builder-test.log" >&2 || true
+    return 1
+  fi
+
+  local status=0
+  if "$SCRIPT_DIR/check_no_undeclared_skips.sh" cargo rust_builder "$TMP/rust_builder-test.log"; then
+    ok "No undeclared test skips (cargo/rust_builder)"
+  else
+    err "Undeclared test skips — see scripts/ci/expected_test_skips.txt"
+    status=1
+  fi
+
+  "$SCRIPT_DIR/check_coverage_floors.sh" rust_builder "$TMP/rust_builder.lcov" || status=1
+
+  if [ "$WANT_HTML" = "1" ]; then
+    ( cd "$ROOT/haven/rust_builder" && "${cargo_bin[@]}" llvm-cov report --html \
+        --ignore-filename-regex "$ignore" ) >/dev/null 2>&1 \
+      && info "   HTML report: haven/rust_builder/target/llvm-cov/html/index.html"
   fi
 
   return "$status"
@@ -405,6 +463,7 @@ if [ "$STATIC_ONLY" = "1" ]; then
 fi
 
 rust_status="skipped"
+rust_builder_status="skipped"
 flutter_status="skipped"
 
 # Run one stack, capturing its output and its verdict. Written so a stack that
@@ -415,29 +474,47 @@ spawn() { # <name> <fn>
   ( rc=0; "$fn" >"$TMP/$name.log" 2>&1 || rc=$?; printf '%s\n' "$rc" >"$TMP/$name.rc" )
 }
 
+# Run a lane's stacks one after another. A lane is a space-separated list.
+run_lane() { # <lane>
+  local name
+  for name in $1; do spawn "$name" "stack_$name"; done
+}
+
 # `if`, not `[ … ] && …`: under `set -e` a false test at the end of a top-level
 # AND-list exits the script, so the "skip the Rust stack" switch would have
 # silently aborted the whole gate instead of running Flutter.
 wanted=()
 if [ "$CHECK_RUST" = "1" ]; then wanted+=("rust"); fi
+if [ "$CHECK_RUST_BUILDER" = "1" ]; then wanted+=("rust_builder"); fi
 if [ "$CHECK_FLUTTER" = "1" ]; then wanted+=("flutter"); fi
-[ "${#wanted[@]}" -gt 0 ] || die "Both stacks disabled (CHECK_RUST=0 CHECK_FLUTTER=0) — nothing would be verified."
+[ "${#wanted[@]}" -gt 0 ] || die "Every stack disabled (CHECK_RUST=0 CHECK_RUST_BUILDER=0 CHECK_FLUTTER=0) — nothing would be verified."
 
-if [ "$SEQUENTIAL" = "1" ] || [ "${#wanted[@]}" -eq 1 ]; then
+# The two Rust stacks share one lane: with a shared CARGO_TARGET_DIR they share
+# one llvm-cov-target, and each `cargo llvm-cov` clears the profile data there
+# when it starts, so side by side one would erase the other's measurement.
+lanes=()
+rust_lane=""
+for name in "${wanted[@]}"; do
+  case "$name" in rust|rust_builder) rust_lane="${rust_lane:+$rust_lane }$name" ;; esac
+done
+if [ -n "$rust_lane" ]; then lanes+=("$rust_lane"); fi
+if [ "$CHECK_FLUTTER" = "1" ]; then lanes+=("flutter"); fi
+
+if [ "$SEQUENTIAL" = "1" ] || [ "${#lanes[@]}" -eq 1 ]; then
   for name in "${wanted[@]}"; do
     spawn "$name" "stack_$name"
     cat "$TMP/$name.log"
   done
 else
-  # The two stacks share nothing — different toolchains, different build
-  # directories, different reports — so running them in series only ever cost
-  # wall clock. Overlapping them turns the gate from sum-of-both into
+  # The Rust and Flutter lanes share nothing — different toolchains, different
+  # build directories, different reports — so running them in series only ever
+  # cost wall clock. Overlapping them turns the gate from sum-of-both into
   # slowest-of-both, which is the difference between a hook people keep and a
   # hook people reach for --no-verify to avoid.
-  info "${BOLD}▶ Running both stacks in parallel${RESET} ${DIM}(use --sequential for interleaved live output)${RESET}"
+  info "${BOLD}▶ Running the Rust and Flutter lanes in parallel${RESET} ${DIM}(use --sequential for interleaved live output)${RESET}"
   pids=()
-  for name in "${wanted[@]}"; do
-    spawn "$name" "stack_$name" &
+  for lane in "${lanes[@]}"; do
+    run_lane "$lane" &
     pids+=("$!")
   done
 
@@ -446,7 +523,7 @@ else
   while :; do
     running=()
     for i in "${!pids[@]}"; do
-      if kill -0 "${pids[$i]}" 2>/dev/null; then running+=("${wanted[$i]}"); fi
+      if kill -0 "${pids[$i]}" 2>/dev/null; then running+=("${lanes[$i]}"); fi
     done
     [ "${#running[@]}" -gt 0 ] || break
     # Only on a terminal: the carriage returns that make this a live counter
@@ -476,8 +553,8 @@ done
 
 # ---------------------------------- verdict ---------------------------------
 info ""
-info "${BOLD}Coverage gate:${RESET} rust=${rust_status}  flutter=${flutter_status}"
-if [ "$rust_status" = "fail" ] || [ "$flutter_status" = "fail" ]; then
+info "${BOLD}Coverage gate:${RESET} rust=${rust_status}  rust_builder=${rust_builder_status}  flutter=${flutter_status}"
+if [ "$rust_status" = "fail" ] || [ "$rust_builder_status" = "fail" ] || [ "$flutter_status" = "fail" ]; then
   die "Coverage gate failed (see above). Bypass a single push with: git push --no-verify"
 fi
 if [ -f "$TMP/flutter.sdk-mismatch" ]; then

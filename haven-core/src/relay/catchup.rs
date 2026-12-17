@@ -2352,9 +2352,9 @@ async fn sweep_one_circle(
 ///
 /// Every relay of the routing answered a session over a band containing the
 /// window with a set under the limit, everything any of them reported and
-/// this device lacked was asked of the relay that reported it in an answer
-/// it finished, and the engine holds, or the refused ledger owes, everything
-/// that came back ([`negentropy::NegCoverage::whole`]). Both bounds of the band are local
+/// this device lacked was asked of the relay that reported it until a
+/// finished answer served none of what was left, and the engine holds, or
+/// the refused ledger owes, everything that came back ([`negentropy::NegCoverage::whole`]). Both bounds of the band are local
 /// clock readings, so nothing remote enters the comparison, and what the pass
 /// took in joins `classified`, whose hold-backs still bound the advance. A
 /// routing with a relay that does not speak NIP-77 keeps the pager's rule.

@@ -33,7 +33,9 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
 
-use haven_core::circle::{CircleManager, CircleStorage, CIRCLES_DB_FILENAME};
+use haven_core::circle::{
+    circle_names_preview, CircleManager, CircleNamesPreview, CircleStorage, CIRCLES_DB_FILENAME,
+};
 use haven_core::nostr::mls::storage::openmls_group_keys_for_test;
 use haven_core::nostr::mls::{SessionManager, StorageConfig};
 use haven_core::sqlcipher_init;
@@ -113,6 +115,21 @@ const EVERY_OPENER: &[Opener] = &[
         name: "the tile cache",
         laid_down_by: None,
         open: |dir| TileCacheStorage::open(&dir.join("tiles.db"), RAW_KEY).is_ok(),
+        opens: true,
+    },
+    // The read-only open, which answers only behind the storage reset; that
+    // opens nothing.
+    Opener {
+        name: "the circle names preview",
+        laid_down_by: Some("the circle store, keyed"),
+        open: |dir| {
+            let _ = haven_core::storage_reset::reset_pre_v2_storage(dir);
+            let key = || Some(zeroize::Zeroizing::new(RAW_KEY.to_string()));
+            matches!(
+                circle_names_preview(dir, key),
+                CircleNamesPreview::Known { .. }
+            )
+        },
         opens: true,
     },
     // The same three stores over a path `SQLite` cannot open (a directory): the

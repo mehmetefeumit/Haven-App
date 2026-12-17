@@ -152,6 +152,11 @@ SharingHealthCopy? resolveSharingHealthCopy(
           none,
           body: l10n.sharingHealthBodyDisbanded,
         ),
+        SharingPausedReason.circleRemoved => copy(
+          l10n.sharingHealthTitleRemoved,
+          none,
+          body: l10n.sharingHealthBodyRemoved,
+        ),
         SharingPausedReason.circleUnrecoverable => copy(
           l10n.sharingHealthTitleUnrecoverable,
           SharingHealthRemedy.recreate,

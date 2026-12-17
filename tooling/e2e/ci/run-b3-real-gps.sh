@@ -67,6 +67,11 @@
 #   run-b3-real-gps.sh [<apk> [<target.dart>]]
 #   run-b3-real-gps.sh --self-test      # hermetic; no device, no relay
 #
+# Exits 75 (`B3-LANE-INFRA`), never 1, when the emulator's location stack never
+# came up before the drive, or when a run that fails saw the Android system
+# process restart across its drive (`system_server_restarted`,
+# system-server-lib.sh): there was no product to observe. Still a red.
+#
 # Required env (set by the calling job; MUST match what the APK was built
 # with — build-b3-real-gps-apk.sh bakes the same pair as --dart-defines):
 #   HAVEN_B3_GEO_LAT   latitude injected with `adb emu geo fix`
@@ -91,6 +96,13 @@ source "${SCRIPT_DIR}/app-install-lib.sh"
 # evidence directory at exit.
 # shellcheck source=tooling/e2e/ci/logscan-gate.sh
 source "${SCRIPT_DIR}/logscan-gate.sh"
+# The fresh AVD's location switch and providers, up before the drive.
+# shellcheck source=tooling/e2e/ci/location-ready-lib.sh
+source "${SCRIPT_DIR}/location-ready-lib.sh"
+# Whether system_server restarted across the drive, which `fail()` reports as
+# infrastructure.
+# shellcheck source=tooling/e2e/ci/system-server-lib.sh
+source "${SCRIPT_DIR}/system-server-lib.sh"
 
 # ---------------------------------------------------------------------------
 # Oracle predicates — pure text, no device. Everything the lane's verdict
@@ -148,6 +160,41 @@ location_provider_names() {
     | sed 's/^[[:space:]]*//' | sort -u
 }
 
+# The reads around the drive that `system_server_restarted` compares. Empty
+# until taken, so a failure before the drive can never read as a system death.
+SYSTEM_SERVER_BEFORE=""
+SYSTEM_SERVER_AFTER=""
+
+# Defined above the --self-test dispatch so the self-test runs the real verdict.
+fail() {
+  local rc=1
+  # Infrastructure first, and only on proof: when the system process restarted
+  # during the drive (job 141158115196), every finding is a consequence of the
+  # OS dying under the app. Non-zero all the same, with B1's and B6's code.
+  if system_server_restarted "${SYSTEM_SERVER_BEFORE}" "${SYSTEM_SERVER_AFTER}"; then
+    rc=75
+    echo "B3-LANE-INFRA: the Android system process (system_server) restarted" \
+         "across the drive, so this run could not observe the product. Re-run" \
+         "the lane; the logcat artifact holds the system's own death record." >&2
+    local markers
+    markers="$(system_death_markers "${LOGCAT_FILE}" "${DRIVE_LOG}" | paste -sd ',' -)"
+    echo "  system-death markers in the captures: ${markers:-none}" >&2
+    echo "  What would have been reported as the finding, kept as EVIDENCE only:" >&2
+    echo "    $*" >&2
+  else
+    echo "B3-LANE-FAIL: $*" >&2
+  fi
+  echo "---- [b3] markers seen ----" >&2
+  grep -aF '[b3] ' "${DRIVE_LOG}" "${LOGCAT_FILE}" 2>/dev/null | tail -30 >&2 \
+    || echo "(none — the drive target reached no checkpoint at all)" >&2
+  # Which providers the platform has and which are mocked; never the position
+  # (Security Rule 15 — the point is synthetic, and still a needle).
+  echo "---- emulator location providers ----" >&2
+  adb -s "${DEVICE}" shell dumpsys location 2>/dev/null | location_provider_names >&2 \
+    || echo "(dumpsys location unavailable)" >&2
+  exit "${rc}"
+}
+
 # ---------------------------------------------------------------------------
 # Self-test — hermetic fixtures. The fixtures are chosen so a predicate that
 # has rotted into always-true cannot survive: every helper has at least one
@@ -156,7 +203,7 @@ location_provider_names() {
 # ---------------------------------------------------------------------------
 run_self_test() {
   local tmp fails=0 checked=0
-  local -r SELF_TEST_FIXTURES=29
+  local -r SELF_TEST_FIXTURES=37
   tmp="$(mktemp -d)"
   # shellcheck disable=SC2064
   trap "rm -rf '${tmp}'" RETURN
@@ -407,6 +454,70 @@ run_self_test() {
     "$(grep -c 'dumpsys location' <<<"${joined}" || true)" \
     "$(grep -c 'dumpsys location .*| location_provider_names' <<<"${joined}" || true)"
 
+  # --- the system_server verdict -------------------------------------------
+  # (24) fail() end to end. With a restart proved across the drive the verdict
+  #      is infrastructure (rc 75) and the finding survives as evidence;
+  #      without one — the same process, or a failure before the first read —
+  #      it stays a product red. adb is stubbed: no attached device is touched.
+  printf '%s\n' \
+    'E/EventChannel#flutter.baseflow.com/geolocator_updates_android( 4271): DeadSystemException: The system died; earlier logs will point to the root cause relay#planted' \
+    > "${tmp}/deadsystem.log"
+  printf '%s\n' 'I/flutter ( 4021): [b3] REAL_FIX_OBSERVED dLat=0.0' > "${tmp}/healthy.log"
+  _run_fail() {
+    ( adb() { return 1; }
+      LOGCAT_FILE="${tmp}/healthy.log" DRIVE_LOG="${tmp}/deadsystem.log"
+      DEVICE="emulator-5554" SYSTEM_SERVER_BEFORE="$1" SYSTEM_SERVER_AFTER="$2"
+      fail "the peer never decrypted a location matching the injected fix." ) \
+      > "${tmp}/fail.out" 2>&1
+  }
+  local fail_case want_rc before after want_line not_line label got
+  for fail_case in \
+    '75;43117|1;52981|2;B3-LANE-INFRA;B3-LANE-FAIL;a proved restart is infrastructure' \
+    '1;43117|1;43117|1;B3-LANE-FAIL;B3-LANE-INFRA;the same system_server is a product red' \
+    '1;;52981|2;B3-LANE-FAIL;B3-LANE-INFRA;a failure before the first read is a product red'; do
+    IFS=';' read -r want_rc before after want_line not_line label <<<"${fail_case}"
+    rc=0; _run_fail "${before}" "${after}" || rc=$?
+    got="${rc}"
+    if ! grep -q "^${want_line}: " "${tmp}/fail.out" || grep -q "^${not_line}: " "${tmp}/fail.out" \
+       || ! grep -qF 'the peer never decrypted' "${tmp}/fail.out"; then
+      got+=" without the ${want_line} line and the finding"
+    fi
+    _eq_case "fail(): ${label}" "${want_rc}" "${got}"
+  done
+  _run_fail '43117|1' '52981|2' || true
+  rc=0
+  grep -q 'system-death markers in the captures: DeadSystemException$' "${tmp}/fail.out" || rc=1
+  if grep -qE 'relay#planted|43117|52981' "${tmp}/fail.out"; then rc=1; fi
+  _case "…naming the markers by name, never their line, the pid or the count" 0 "${rc}"
+  # (25) The reads sit around the drive, each once, at column 0 where the real
+  #      calls are and these patterns are not: the first before the drive, the
+  #      settled one after it and before the gate, so before any `fail` that
+  #      follows the drive can read it. Neither is ever printed.
+  local before_at drive_at after_at fail_at fn
+  before_at="$(grep -nE '^SYSTEM_SERVER_BEFORE="\$\(read_system_server_identity "\$\{DEVICE\}"\)"$' \
+    <<<"${joined}" | cut -d: -f1 || true)"
+  after_at="$(grep -nE '^SYSTEM_SERVER_AFTER="\$\(system_server_identity_settled "\$\{DEVICE\}"\)"$' \
+    <<<"${joined}" | cut -d: -f1 || true)"
+  drive_at="$(grep -nE '^\( cd "\$\{HAVEN_DIR\}" && timeout .*flutter drive ' <<<"${joined}" \
+    | cut -d: -f1 | head -n 1 || true)"
+  fail_at="$(awk -v from="${drive_at:-0}" 'NR > from && /(^|[^[:alnum:]_])fail "/ { print NR; exit }' \
+    <<<"${joined}")"
+  rc=0
+  [[ "${before_at}" =~ ^[0-9]+$ && -n "${drive_at}" ]] && (( before_at < drive_at )) || rc=1
+  _case "system_server is read once before the drive" 0 "${rc}"
+  rc=0
+  [[ "${after_at}" =~ ^[0-9]+$ && -n "${drive_at}" && -n "${gate_at}" && -n "${fail_at}" ]] \
+    && (( drive_at < after_at && after_at < gate_at && gate_at < fail_at )) || rc=1
+  _case "…and once after it, before the gate and every later fail" 0 "${rc}"
+  _eq_case "…and neither read is ever printed" "0" \
+    "$(grep -cE '(echo|printf) .*SYSTEM_SERVER_(BEFORE|AFTER)' <<<"${joined}" || true)"
+  rc=0
+  for fn in system_server_restarted system_death_markers read_system_server_identity \
+            system_server_identity_settled; do
+    declare -F "${fn}" >/dev/null || rc=1
+  done
+  _case "the system_server proof is in scope from system-server-lib.sh" 0 "${rc}"
+
   if (( checked != SELF_TEST_FIXTURES )); then
     echo "SELF-TEST FAIL: ran ${checked} fixture(s), expected ${SELF_TEST_FIXTURES}" >&2
     fails=1
@@ -583,19 +694,6 @@ cleanup() {
 }
 trap cleanup EXIT
 
-fail() {
-  echo "B3-LANE-FAIL: $*" >&2
-  echo "---- [b3] markers seen ----" >&2
-  grep -aF '[b3] ' "${DRIVE_LOG}" "${LOGCAT_FILE}" 2>/dev/null | tail -30 >&2 \
-    || echo "(none — the drive target reached no checkpoint at all)" >&2
-  # Which providers the platform has and which are mocked; never the position
-  # (Security Rule 15 — the point is synthetic, and still a needle).
-  echo "---- emulator location providers ----" >&2
-  adb -s "${DEVICE}" shell dumpsys location 2>/dev/null | location_provider_names >&2 \
-    || echo "(dumpsys location unavailable)" >&2
-  exit 1
-}
-
 # ---------------------------------------------------------------------------
 # Phase 0 — hermetic relay + device readiness.
 # ---------------------------------------------------------------------------
@@ -659,20 +757,19 @@ do
 done
 
 # ---------------------------------------------------------------------------
-# Phase 3 — enable the platform location provider, then seed the emulator's
-# position (and re-seed it on a loop — trap 1: a retry, not a refresh).
-#
-# `cmd location set-location-enabled true` is best-effort: the AVD images used
-# here have location on by default and the command is absent on some API
-# levels. It is not a gate because the drive target asserts
-# `isLocationServiceEnabled()` from inside the app, which is the read that
-# actually matters and attributes the failure precisely.
+# Phase 3 — the location switch on and the providers up (a gate: a fresh AVD
+# reaches neither by boot completing, location-ready-lib.sh), then seed the
+# emulator's position (and re-seed it on a loop — trap 1: a retry, not a
+# refresh).
 #
 # NOTE the argument order: `geo fix` takes LONGITUDE first, then LATITUDE.
 # ---------------------------------------------------------------------------
 echo "Phase 3/5 — enabling location provider and seeding GPS..."
-adb -s "${DEVICE}" shell cmd location set-location-enabled true >/dev/null 2>&1 \
-  || echo "  (cmd location set-location-enabled unavailable — continuing)"
+if ! location_ready "${DEVICE}"; then
+  echo "B3-LANE-INFRA: the emulator's location stack is ${LR_MSG}." >&2
+  exit 75
+fi
+echo "  location stack ${LR_MSG}"
 
 echo "  geo fix injected (re-issued every ${GEO_REISSUE_SECS}s)"
 adb -s "${DEVICE}" emu geo fix "${GEO_LON}" "${GEO_LAT}" \
@@ -700,6 +797,9 @@ adb -s "${DEVICE}" logcat -c || true
 adb -s "${DEVICE}" logcat -v threadtime > "${LOGCAT_FILE}" 2>&1 &
 LOGCAT_PID=$!
 
+# Which system_server runs the drive — what `fail()` compares after it.
+SYSTEM_SERVER_BEFORE="$(read_system_server_identity "${DEVICE}")"
+
 drc=0
 ( cd "${HAVEN_DIR}" && timeout --kill-after="${DRIVE_KILL_AFTER_SECS}s" "${DRIVE_TIMEOUT}" flutter drive \
     --no-pub \
@@ -707,6 +807,9 @@ drc=0
     --use-application-binary "${APK}" \
     --driver "${DRIVER_FILE}" \
     --target "${TARGET}" ) > "${DRIVE_LOG}" 2>&1 || drc=$?
+
+# And which one runs after it, read again while none is running yet.
+SYSTEM_SERVER_AFTER="$(system_server_identity_settled "${DEVICE}")"
 
 # Scan BEFORE echoing. The EXIT trap's scan runs far too late to protect the
 # STEP log, which has no retention control and cannot be redacted after the

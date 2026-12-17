@@ -219,16 +219,25 @@ void main() {
     return announcements;
   }
 
-  group('a disbanded circle', () {
-    testWidgets('names the cause and what is left to do, speaks both at '
-        'once, claims no age, and offers no repair', (tester) async {
+  // A circle an admin ended, and one this device was removed from: nothing
+  // from here can repair either, and leaving is done from its details.
+  for (final (reason, title, body) in [
+    (
+      SharingPausedReason.circleDisbanded,
+      () => l10n.sharingHealthTitleDisbanded,
+      () => l10n.sharingHealthBodyDisbanded,
+    ),
+    (
+      SharingPausedReason.circleRemoved,
+      () => l10n.sharingHealthTitleRemoved,
+      () => l10n.sharingHealthBodyRemoved,
+    ),
+  ]) {
+    testWidgets('$reason names the cause and what is left to do, speaks '
+        'both at once, claims no age, and offers no repair', (tester) async {
       final handle = tester.ensureSemantics();
       notifier = _StubHealthNotifier(
-        SharingHealth.paused(
-          SharingPausedReason.circleDisbanded,
-          _t0,
-          ageProvable: false,
-        ),
+        SharingHealth.paused(reason, _t0, ageProvable: false),
       );
       repairCalls = 0;
       await pumpLocalized(
@@ -247,27 +256,25 @@ void main() {
         ],
       );
 
-      expect(find.text(l10n.sharingHealthTitleDisbanded), findsOneWidget);
-      expect(find.text(l10n.sharingHealthBodyDisbanded), findsOneWidget);
+      expect(find.text(title()), findsOneWidget);
+      expect(find.text(body()), findsOneWidget);
       expect(
         find.text(formatSharingHealthAge(l10n, const Duration(hours: 3))),
         findsNothing,
       );
-      final status = find.bySemanticsLabel(
-        '${l10n.sharingHealthTitleDisbanded}\n'
-        '${l10n.sharingHealthBodyDisbanded}',
-      );
+      final status = find.bySemanticsLabel('${title()}\n${body()}');
       expect(tester.getSemantics(status).flagsCollection.isLiveRegion, isTrue);
       expect(
         find.byKey(WidgetKeys.sharingHealthRepairButton),
         findsNothing,
-        reason: 'nothing can repair or reload a circle an admin ended; '
-            'leaving it is done from its details',
+        reason: 'nothing here can repair or reload the circle; leaving it is '
+            'done from its details',
       );
+      expect(find.byKey(WidgetKeys.sharingHealthRecreateCta), findsNothing);
       expect(repairCalls, 0);
       handle.dispose();
     });
-  });
+  }
 
   group('a quarantined circle', () {
     testWidgets('names the cause, claims no age, and its one remedy reloads '

@@ -15,8 +15,9 @@
 #            (locations>=1 && relayErrors==0) — see "cold-process relay
 #            reachability" below.
 #   Phase B  reboot re-arm: reboot the guest, wait for boot, BOUNDED-poll that
-#            WorkManager re-scheduled the job (A6), assert the RebootReceiver is
-#            runtime-resolvable for BOOT_COMPLETED, then force-run again.
+#            WorkManager re-scheduled the job (A6), assert BootResumeReceiver is
+#            runtime-resolvable for BOOT_COMPLETED and MY_PACKAGE_REPLACED (the
+#            plugin RebootReceiver absent), then force-run again.
 #   Phase C1 pending-wipe no-op: install the wipe APK, drive, go cold, force-run,
 #            assert the gate-2 marker AND strfry silence (zero relay activity).
 #   Phase C2 leaked-wake no-op: install the disable APK, drive, go cold,
@@ -153,14 +154,16 @@ echo_log_tail() {
 }
 
 
-# A4: androidx.work 2.10.x schedules into this JobScheduler namespace on
+# A4: androidx.work 2.10 and later schedule into this JobScheduler namespace on
 # API 34+, so every force-run must target it explicitly.
 readonly JOB_NAMESPACE="androidx.work.systemjobscheduler"
 # WorkManager's SystemJobService component — the discriminator for OUR job among
 # any WorkManager-internal jobs in the dumpsys.
 readonly SYSTEMJOB_MATCH="${PKG}/androidx.work"
-# The flutter_foreground_task boot receiver (manifest flip #2; guard 14c).
-readonly REBOOT_RECEIVER="com.pravera.flutter_foreground_task.service.RebootReceiver"
+# Haven's boot/update receiver (guard 14c), and the plugin receiver it replaces,
+# which the manifest removes (owner-directed 2026-11-26, OD-R2).
+readonly BOOT_RECEIVER="BootResumeReceiver"
+readonly PLUGIN_REBOOT_RECEIVER="com.pravera.flutter_foreground_task.service.RebootReceiver"
 
 readonly DRIVE_TIMEOUT="${HAVEN_DRIVE_TIMEOUT:-10m}"
 # How long SIGKILL follows a drive's SIGTERM at DRIVE_TIMEOUT.
@@ -232,6 +235,10 @@ readonly MARK_WORKER_STARTED='WM-WorkerWrapper: Starting work for dev.fluttercom
 # only one of them is a delivery regression.
 readonly MARK_CI_LOOPBACK_ARMED='[M7CI] ws:// loopback opt-in armed'
 readonly MARK_CI_LOOPBACK_FAILED='[M7CI] ws:// loopback opt-in FAILED'
+# workmanager writes this file into the app's temp directory, code_cache/ on
+# Android, at every wake, with the local time; both dispatchers delete it at
+# once (executeWakeTask in background_catchup_worker.dart).
+readonly WAKE_FILE='wm_execute_task_marker'
 
 # Three targets, in fixed order. Args override each APK; a missing arg/file
 # triggers a LOCAL build of that target.
@@ -527,11 +534,45 @@ STUB
     echo "SELF-TEST FAIL (restart): the workflow's M7_EMULATOR_OPTIONS ('${env_opts}') is not its emulator-options ('${step_opts}'), so Phase B would boot a different emulator than the one the lane started" >&2
     fail=1
   fi
+  # THE WAKE-TIME FILE CHECK, through the real helper against a stub adb that
+  # prints a fixed code_cache listing with a fixed rc.
+  eval "$(sed -n '/^assert_wake_file_deleted() {/,/^}/p' "${BASH_SOURCE[0]}")"
+  cat > "${world}/bin/adb" <<'STUB'
+#!/usr/bin/env bash
+cat "${M7_WAKE_LS}"
+exit "${M7_WAKE_RC}"
+STUB
+  chmod +x "${world}/bin/adb"
+  local listing want_rc label
+  while IFS='|' read -r want_rc label listing; do
+    printf '%b' "${listing}" > "${world}/ls"
+    rc=0
+    ( PATH="${world}/bin:${PATH}" M7_WAKE_LS="${world}/ls" M7_WAKE_RC="${want_rc%:*}" \
+        assert_wake_file_deleted ) >/dev/null 2>&1 || rc=$?
+    if (( rc != ${want_rc#*:} )); then
+      echo "SELF-TEST FAIL (wake-time file): ${label} must be rc ${want_rc#*:}, got ${rc}" >&2
+      fail=1
+    fi
+  done <<'CASES'
+0:1|a listing that holds the file|.\n..\nwm_execute_task_marker\n
+0:1|a columned listing that holds the file|.  ..  wm_execute_task_marker  flutter_engine\r\n
+0:0|a listing without it|.\n..\nflutter_engine\n
+1:2|run-as refused (rc 1)|run-as: package not debuggable\n
+0:2|run-as refused, printed with rc 0|run-as: package not debuggable\n
+CASES
+  body="$(sed -n '/^phase_a() {/,/^}/p' <<<"${real_run}")"
+  local sweep_line wake_line
+  sweep_line="$(grep -n '"${MARK_SWEEP_COMPLETE}" "${MARKER_TIMEOUT}"' <<<"${body}" | cut -d: -f1 | head -n 1 || true)"
+  wake_line="$(grep -nE '^[[:space:]]+assert_wake_file_deleted$' <<<"${body}" | cut -d: -f1 | head -n 1 || true)"
+  if [[ -z "${sweep_line}" || -z "${wake_line}" ]] || (( wake_line < sweep_line )); then
+    echo "SELF-TEST FAIL (wiring): Phase A must check the wake-time file once the sweep has proven the wake (sweep line '${sweep_line:-none}', check line '${wake_line:-none}')" >&2
+    fail=1
+  fi
   if (( fail )); then
     echo "run-m7-background-catchup.sh: SELF-TEST FAILED" >&2
     return 1
   fi
-  echo "run-m7-background-catchup.sh: self-test passed (Phase B powers the guest off, waits for the emulator to exit, boots the same AVD with the workflow's own emulator options and completes a boot, and fails with the reason when the emulator outlives the power-off; the log-privacy gate removes exactly the *.log files it scanned on a leak and touches nothing on rc 3 or rc 0; echo_log_tail withholds a tail the gate refuses; the gate library is sourced, the EXIT trap gates LOG_DIR with the report outside the upload, every echo of a captured log goes through the gate first, no soft scanner gate, no adb wait-for-device, the manifest is sealed once with the lane's drive and relay floors before the trap is armed, and that drive floor stays within the lines flutter drive prints on the host)."
+  echo "run-m7-background-catchup.sh: self-test passed (Phase B powers the guest off, waits for the emulator to exit, boots the same AVD with the workflow's own emulator options and completes a boot, and fails with the reason when the emulator outlives the power-off; the log-privacy gate removes exactly the *.log files it scanned on a leak and touches nothing on rc 3 or rc 0; echo_log_tail withholds a tail the gate refuses; the gate library is sourced, the EXIT trap gates LOG_DIR with the report outside the upload, every echo of a captured log goes through the gate first, no soft scanner gate, no adb wait-for-device, the manifest is sealed once with the lane's drive and relay floors before the trap is armed, and that drive floor stays within the lines flutter drive prints on the host; Phase A, once the wake is proven, fails on a workmanager wake-time file left in code_cache/ and is rc 2 when run-as cannot list it)."
   return 0
 }
 
@@ -674,6 +715,23 @@ assert_marker_absent() {
     echo_log_tail "${logfile}" 40
     fail "${label}: unexpected marker present: ${marker}"
   fi
+}
+
+# After a proven wake, the app's code_cache/ holds no workmanager wake-time
+# file. A listing run-as could not produce (no `.` in it: an old adb prints
+# run-as's refusal with rc 0) proves nothing, so it is rc 2, infrastructure.
+assert_wake_file_deleted() {
+  local listing rc=0
+  listing="$(adb -s "${DEVICE}" shell run-as "${PKG}" ls -a code_cache 2>/dev/null)" || rc=$?
+  listing="$(tr -s ' \t\r' '\n' <<<"${listing}")"
+  if (( rc != 0 )) || ! grep -qxF '.' <<<"${listing}"; then
+    echo "M7-LANE-INFRA: run-as could not list the app's code_cache (rc ${rc}), so the wake-time file check proves nothing." >&2
+    exit 2
+  fi
+  if grep -qxF -- "${WAKE_FILE}" <<<"${listing}"; then
+    fail "the wake left workmanager's wake-time file code_cache/${WAKE_FILE} on the device; executeWakeTask must delete it."
+  fi
+  echo "[phase-a] no workmanager wake-time file in code_cache."
 }
 
 # Extract counter <key> (e.g. circles) from the LAST sweep-complete line.
@@ -1058,6 +1116,7 @@ resolve_apk() {
     echo "ERROR: HAVEN_LIVE_SYNC must be exactly 'true' or 'false' (got '${HAVEN_LIVE_SYNC}')." >&2
     exit 2
   fi
+  # HAVEN_GRADLE_DEPS-EXEMPT: a local run's fallback; the CI lane stages the APKs build-integration-apks.sh made offline, so this build never runs there.
   ( cd "${HAVEN_DIR}" && flutter build apk \
       --debug \
       --target-platform android-x64 \
@@ -1139,6 +1198,7 @@ phase_a() {
     echo_log_tail "${LOG_DIR}/logcat.a.log"
     fail "worker never logged '${MARK_SWEEP_COMPLETE}' within ${MARKER_TIMEOUT}s (sweep did not run)."
   fi
+  assert_wake_file_deleted
 
   local circles locations relay_errors
   circles="$(parse_counter "${LOG_DIR}/logcat.a.log" circles)"
@@ -1227,27 +1287,34 @@ phase_b() {
     echo "[phase-b] WorkManager re-scheduled work after boot (RescheduleReceiver path observed)."
   else
     echo "[phase-b] NOTE: no WorkManager re-schedule log within ${JOB_REARM_TIMEOUT}s" \
-         "(non-fatal — RebootReceiver resolvability above is the load-bearing proof)." >&2
+         "(non-fatal — the receiver resolvability above is the load-bearing proof)." >&2
   fi
-  echo "[phase-b] PASS: reboot re-arm wiring verified (RebootReceiver resolvable for BOOT_COMPLETED)."
+  echo "[phase-b] PASS: reboot re-arm wiring verified (BootResumeReceiver resolvable, plugin RebootReceiver absent)."
 }
 
 assert_reboot_receiver_resolvable() {
-  local out
-  out="$(adb -s "${DEVICE}" shell cmd package query-receivers --components -a android.intent.action.BOOT_COMPLETED 2>/dev/null || true)"
+  local action out dump
   # Here-strings, as in run_one_job: piped from printf, a whole receiver list or
   # package dump SIGPIPEs on an early match and reads as "not resolvable".
-  if grep -qF "${REBOOT_RECEIVER}" <<<"${out}"; then
-    echo "[phase-b] RebootReceiver resolvable for BOOT_COMPLETED (enabled=true + intent-filter intact)."
-    return 0
+  dump="$(adb -s "${DEVICE}" shell dumpsys package "${PKG}" 2>/dev/null || true)"
+  for action in android.intent.action.BOOT_COMPLETED android.intent.action.MY_PACKAGE_REPLACED; do
+    out="$(adb -s "${DEVICE}" shell cmd package query-receivers --components -a "${action}" 2>/dev/null || true)"
+    if grep -qF "${PKG}/" <<<"${out}" && grep -qF "${BOOT_RECEIVER}" <<<"${out}"; then
+      echo "[phase-b] ${BOOT_RECEIVER} resolvable for ${action##*.}."
+    # Fallback for images whose `cmd package query-receivers` syntax differs.
+    elif grep -qF "${BOOT_RECEIVER}" <<<"${dump}" && grep -qF "${action}" <<<"${dump}"; then
+      echo "[phase-b] ${BOOT_RECEIVER} and ${action##*.} present in dumpsys package (fallback resolution check)."
+    else
+      fail "${BOOT_RECEIVER} not resolvable for ${action##*.} — the manifest receiver or its intent-filter regressed (guard 14c)."
+    fi
+  done
+  # The plugin's receiver would start the service on options an old build
+  # stored, outside the resume rule: tools:node="remove" must keep it out of
+  # the merged manifest entirely.
+  if grep -qF "${PLUGIN_REBOOT_RECEIVER}" <<<"${dump}"; then
+    fail "the plugin RebootReceiver is in the installed package — tools:node=\"remove\" regressed (guard 14c)."
   fi
-  # Fallback for images whose `cmd package query-receivers` syntax differs.
-  out="$(adb -s "${DEVICE}" shell dumpsys package "${PKG}" 2>/dev/null || true)"
-  if grep -qF "${REBOOT_RECEIVER}" <<<"${out}"; then
-    echo "[phase-b] RebootReceiver present in dumpsys package (fallback resolution check)."
-    return 0
-  fi
-  fail "RebootReceiver not resolvable for BOOT_COMPLETED — manifest flip #2 (enabled=true) or the plugin intent-filter regressed."
+  echo "[phase-b] plugin RebootReceiver absent from the installed package."
 }
 
 # Restarts the guest the way a phone is restarted: powered off, then booted
@@ -1444,7 +1511,7 @@ main() {
   else
     echo "  A  cold isolate bootstrap + DB open + sweep (circles>=1) — delivery NOT asserted"
   fi
-  echo "  B  job survives reboot + RebootReceiver resolvable + post-boot wake"
+  echo "  B  job survives reboot + BootResumeReceiver resolvable + post-boot wake"
   echo "  C1 pending-wipe gate declines + strfry silence (relay was reachable)"
   echo "  C2 consent gate declines a leaked wake + strfry silence (relay was reachable)"
   echo "============================================================"

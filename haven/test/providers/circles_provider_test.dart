@@ -2,9 +2,11 @@
 ///
 /// Verifies that:
 /// - circlesProvider loads circles correctly
-/// - circlesProvider handles errors gracefully
+/// - circlesProvider tells a failed read from an empty list
 /// - selectedCircleProvider manages selection state
 library;
+
+import 'dart:async';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -12,11 +14,39 @@ import 'package:haven/src/providers/circles_provider.dart';
 import 'package:haven/src/providers/service_providers.dart';
 import 'package:haven/src/rust/api.dart' show LocationPublishFfi;
 import 'package:haven/src/services/circle_service.dart';
+import 'package:haven/src/services/identity_service.dart';
 
 import '../mocks/mock_circle_service.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+
+  /// A container over [service], with an identity stored unless [identity]
+  /// says otherwise.
+  ProviderContainer containerOver(
+    CircleService service, {
+    IdentityService? identity,
+  }) {
+    final container = ProviderContainer(
+      overrides: [
+        circleServiceProvider.overrideWithValue(service),
+        identityServiceProvider.overrideWithValue(
+          identity ?? _ScriptedIdentity(() async => true),
+        ),
+      ],
+    );
+    addTearDown(container.dispose);
+    return container;
+  }
+
+  /// What the selector and the sheet draw for [state]: its list, or `null`
+  /// where they draw the spinner or the error instead.
+  List<Circle>? shownBy(AsyncValue<List<Circle>> state) => state.when(
+    skipError: true,
+    data: (circles) => circles,
+    loading: () => null,
+    error: (_, _) => null,
+  );
 
   group('circlesProvider', () {
     test('returns empty list when service returns empty', () async {
@@ -56,52 +86,156 @@ void main() {
       expect(circles[1].displayName, 'Friends');
     });
 
-    test(
-      'returns empty list when service throws CircleServiceException',
-      () async {
-        final mockService = MockCircleService(
+    test('a failed read is a failure, never an empty list', () async {
+      final container = containerOver(
+        MockCircleService(
           shouldThrowOnGetCircles: true,
           errorMessage: 'Storage error',
-        );
-        final container = ProviderContainer(
-          overrides: [circleServiceProvider.overrideWithValue(mockService)],
-        );
-        addTearDown(container.dispose);
-
-        // Should not throw - returns empty list instead
-        final circles = await container.read(circlesProvider.future);
-
-        expect(circles, isEmpty);
-      },
-    );
-
-    test('returns empty list when service throws generic exception', () async {
-      final mockService = _ThrowingCircleService();
-      final container = ProviderContainer(
-        overrides: [circleServiceProvider.overrideWithValue(mockService)],
+        ),
       );
-      addTearDown(container.dispose);
 
-      // Should not throw - returns empty list instead
-      final circles = await container.read(circlesProvider.future);
+      await expectLater(
+        container.read(circlesProvider.future),
+        throwsA(isA<CircleServiceException>()),
+      );
 
-      expect(circles, isEmpty);
+      final state = container.read(circlesProvider);
+      expect(state.hasError, isTrue);
+      expect(
+        state.hasValue,
+        isFalse,
+        reason: 'a list that could not be read was answered as "no circles"',
+      );
+    });
+
+    test("a failure that is not the service's own is a failure too", () async {
+      final container = containerOver(_ThrowingCircleService());
+
+      await expectLater(
+        container.read(circlesProvider.future),
+        throwsA(isA<Exception>()),
+      );
+      expect(container.read(circlesProvider).hasValue, isFalse);
+    });
+
+    test('an Error, not only an Exception, is contained', () async {
+      // An FFI failure need not extend Exception. Nobody awaits the read
+      // here, as nobody does behind a widget: the failure must end as the
+      // provider's state and nowhere else.
+      final uncaught = <Object>[];
+      late final ProviderContainer container;
+      await runZonedGuarded(() async {
+        container = containerOver(_ThrowingErrorCircleService())
+          ..listen(circlesProvider, (_, _) {});
+        await pumpEventQueue();
+      }, (error, _) => uncaught.add(error));
+
+      expect(uncaught, isEmpty, reason: 'the Error left the provider');
+      final state = container.read(circlesProvider);
+      expect(state.error, isA<StateError>());
+      expect(state.hasValue, isFalse);
+    });
+
+    test('a failed re-read keeps the list that was read', () async {
+      final circle = TestCircleFactory.createCircle(displayName: 'Family');
+      final service = MockCircleService(circles: [circle]);
+      final container = containerOver(service)
+        ..listen(circlesProvider, (_, _) {});
+      await container.read(circlesProvider.future);
+
+      service.shouldThrowOnGetCircles = true;
+      container.invalidate(circlesProvider);
+      await expectLater(
+        container.read(circlesProvider.future),
+        throwsA(isA<CircleServiceException>()),
+        reason: 'an awaiter is told the re-read failed',
+      );
+
+      final state = container.read(circlesProvider);
+      expect(state.hasError, isTrue);
+      expect(state.valueOrNull, [circle]);
+      expect(shownBy(state), [circle]);
+    });
+
+    test('a re-read in flight keeps the list that was read', () async {
+      final circle = TestCircleFactory.createCircle(displayName: 'Family');
+      final service = MockCircleService(circles: [circle]);
+      final container = containerOver(service)
+        ..listen(circlesProvider, (_, _) {});
+      await container.read(circlesProvider.future);
+
+      final gate = Completer<void>();
+      service.getVisibleCirclesGate = gate.future;
+      container.invalidate(circlesProvider);
+      await pumpEventQueue();
+
+      final state = container.read(circlesProvider);
+      expect(state.isLoading, isTrue, reason: 'premise: the re-read is out');
+      expect(shownBy(state), [circle]);
+      gate.complete();
+      await container.read(circlesProvider.future);
+    });
+
+    test("a wiped service's refusal is the empty list, and replaces the list "
+        'that was read', () async {
+      // A logout: the identity is gone, so "none" is the answer — and only
+      // an answer drops the list a failed read keeps.
+      final circle = TestCircleFactory.createCircle(displayName: 'Family');
+      final service = _WipeableCircleService(circle);
+      final container = containerOver(service)
+        ..listen(circlesProvider, (_, _) {});
+      expect(await container.read(circlesProvider.future), [circle]);
+
+      await service.closeAndInvalidate();
+      container.invalidate(circlesProvider);
+
+      expect(await container.read(circlesProvider.future), isEmpty);
+      final state = container.read(circlesProvider);
+      expect(state.hasError, isFalse);
+      expect(state.valueOrNull, isEmpty);
+    });
+
+    test('with no identity stored, a failed read is the empty list', () async {
+      final container = containerOver(
+        MockCircleService(shouldThrowOnGetCircles: true),
+        identity: _ScriptedIdentity(() async => false),
+      );
+
+      expect(await container.read(circlesProvider.future), isEmpty);
+      expect(container.read(circlesProvider).hasError, isFalse);
+    });
+
+    test('while storage cannot say whether an identity is stored, a failed '
+        'read stays a failure', () async {
+      final container = containerOver(
+        MockCircleService(shouldThrowOnGetCircles: true),
+        identity: _ScriptedIdentity(
+          () async => throw const IdentityStorageUnavailableException(),
+        ),
+      );
+
+      await expectLater(
+        container.read(circlesProvider.future),
+        throwsA(isA<CircleServiceException>()),
+      );
+      expect(container.read(circlesProvider).hasValue, isFalse);
     });
 
     test(
-      'returns empty list when service throws Error (not Exception)',
+      'a read that succeeds never asks whether an identity is stored',
       () async {
-        final mockService = _ThrowingErrorCircleService();
-        final container = ProviderContainer(
-          overrides: [circleServiceProvider.overrideWithValue(mockService)],
+        var asked = 0;
+        final container = containerOver(
+          MockCircleService(),
+          identity: _ScriptedIdentity(() async {
+            asked++;
+            return true;
+          }),
         );
-        addTearDown(container.dispose);
 
-        // Should not throw - returns empty list instead
-        // This tests that bare catch handles non-Exception throwables
-        final circles = await container.read(circlesProvider.future);
+        await container.read(circlesProvider.future);
 
-        expect(circles, isEmpty);
+        expect(asked, 0);
       },
     );
   });
@@ -224,6 +358,50 @@ void main() {
       expect(selected, isNull);
     });
 
+    test('a failed re-read keeps the selected circle', () async {
+      final circle = TestCircleFactory.createCircle(mlsGroupId: [10, 20, 30]);
+      final service = MockCircleService(circles: [circle]);
+      final container = containerOver(service)
+        ..listen(selectedCircleProvider, (_, _) {});
+      await container.read(circlesProvider.future);
+      container.read(selectedCircleIdProvider.notifier).state = [10, 20, 30];
+      expect(container.read(selectedCircleProvider), circle);
+
+      service.shouldThrowOnGetCircles = true;
+      container.invalidate(circlesProvider);
+      await expectLater(
+        container.read(circlesProvider.future),
+        throwsA(isA<CircleServiceException>()),
+      );
+
+      expect(
+        container.read(selectedCircleProvider),
+        circle,
+        reason:
+            'a list that could not be re-read deselected the circle, and '
+            'with it every marker drawn for it',
+      );
+    });
+
+    test('a re-read in flight keeps the selected circle', () async {
+      final circle = TestCircleFactory.createCircle(mlsGroupId: [10, 20, 30]);
+      final service = MockCircleService(circles: [circle]);
+      final container = containerOver(service)
+        ..listen(selectedCircleProvider, (_, _) {});
+      await container.read(circlesProvider.future);
+      container.read(selectedCircleIdProvider.notifier).state = [10, 20, 30];
+
+      final gate = Completer<void>();
+      service.getVisibleCirclesGate = gate.future;
+      container.invalidate(circlesProvider);
+      await pumpEventQueue();
+
+      expect(container.read(circlesProvider).isLoading, isTrue);
+      expect(container.read(selectedCircleProvider), circle);
+      gate.complete();
+      await container.read(circlesProvider.future);
+    });
+
     test('updates when circlesProvider refreshes with new members', () async {
       // Start with an empty-member circle
       final circleV1 = TestCircleFactory.createCircle(
@@ -275,6 +453,36 @@ void main() {
   });
 }
 
+/// An identity service whose only answer is whether an identity is stored.
+class _ScriptedIdentity extends Fake implements IdentityService {
+  _ScriptedIdentity(this._stored);
+
+  final Future<bool> Function() _stored;
+
+  @override
+  Future<bool> hasIdentity() => _stored();
+}
+
+/// Holds one circle until it is wiped, then refuses every read as the real
+/// service does behind its latch.
+class _WipeableCircleService extends MockCircleService {
+  _WipeableCircleService(Circle circle) : super(circles: [circle]);
+
+  bool _wiped = false;
+
+  @override
+  Future<List<Circle>> getVisibleCircles() async {
+    if (_wiped) throw const CircleServiceWipedException();
+    return super.getVisibleCircles();
+  }
+
+  @override
+  Future<void> closeAndInvalidate() async {
+    _wiped = true;
+    return super.closeAndInvalidate();
+  }
+}
+
 /// A circle service that throws a generic exception.
 class _ThrowingCircleService implements CircleService {
   @override
@@ -284,6 +492,19 @@ class _ThrowingCircleService implements CircleService {
 
   @override
   Future<void> resetAllSyncCursors() async {}
+
+  @override
+  Future<StoredCircleSelection> circleSelection() async =>
+      const CircleSelectionUnknown();
+
+  @override
+  Future<CircleSelectionWrite> setCircleSelection(
+    List<int>? mlsGroupId,
+  ) async => CircleSelectionWrite.notStored;
+
+  @override
+  Future<CircleNamesPreview> circleNamesPreview() async =>
+      const CircleNamesUnknown();
 
   @override
   Future<CircleRecoveryCause?> circleRecovery(Circle circle) async => null;
@@ -484,6 +705,19 @@ class _ThrowingErrorCircleService implements CircleService {
 
   @override
   Future<void> resetAllSyncCursors() async {}
+
+  @override
+  Future<StoredCircleSelection> circleSelection() async =>
+      const CircleSelectionUnknown();
+
+  @override
+  Future<CircleSelectionWrite> setCircleSelection(
+    List<int>? mlsGroupId,
+  ) async => CircleSelectionWrite.notStored;
+
+  @override
+  Future<CircleNamesPreview> circleNamesPreview() async =>
+      const CircleNamesUnknown();
 
   @override
   Future<CircleRecoveryCause?> circleRecovery(Circle circle) async => null;
