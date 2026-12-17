@@ -2,11 +2,10 @@
 # is finished; never merged.
 #
 # ci.yml runs only for main, so nothing on this branch has met a real runner.
-# This runs, on a push that touches this file:
-#   * the relay-image experiment (does a `docker load`ed image answer to its
-#     digest reference on a fresh runner, and does start-strfry.sh then skip
-#     the pull);
-#   * the cheap workflows phase 0 edited, called exactly as ci.yml calls them.
+# Round 2, on a push that touches this file: the relay image pulled once
+# (relay-image.yml), two lanes that load it — the provider-toggle lane starts
+# a relay of its own behind its egress guard, the KeyPackage-rotation lane
+# starts two — and the guards, with the two new ones.
 
 name: Phase 0 canary
 
@@ -18,143 +17,52 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: phase0-canary
-  cancel-in-progress: true
-
-env:
-  IMAGE: dockurr/strfry@sha256:545555da5dd2c2b502f2c0d159f4dc4996d0e488e3bf25905ce881722d63d2c5
-
 jobs:
-  image-save:
-    name: relay image — pull once, save
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - name: Daemon
-        run: |
-          docker version --format 'client={{.Client.Version}} server={{.Server.Version}}'
-          docker info --format 'driver={{.Driver}} status={{.DriverStatus}}'
-          docker info --format '{{json .Features}}' || true
+  gradle-deps:
+    name: Android Gradle Dependencies
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/android-gradle-deps.yml
 
-      - name: Pull by digest
-        run: |
-          time docker pull "${IMAGE}"
-          docker image inspect "${IMAGE}" --format 'id={{.Id}} digests={{.RepoDigests}} tags={{.RepoTags}} arch={{.Architecture}} size={{.Size}}'
-
-      - name: Save
-        run: |
-          mkdir -p "${RUNNER_TEMP}/relay-image"
-          time docker save "${IMAGE}" -o "${RUNNER_TEMP}/relay-image/strfry.tar"
-          ls -l "${RUNNER_TEMP}/relay-image"
-          sha256sum "${RUNNER_TEMP}/relay-image/strfry.tar"
-          tar -tf "${RUNNER_TEMP}/relay-image/strfry.tar" | head -40
-          tar -xOf "${RUNNER_TEMP}/relay-image/strfry.tar" index.json || true
-          echo
-          tar -xOf "${RUNNER_TEMP}/relay-image/strfry.tar" manifest.json || true
-          echo
-
-      - name: Same runner — remove, load, ask by digest
-        run: |
-          before="$(docker image inspect "${IMAGE}" --format '{{.Id}}')"
-          docker rmi "${IMAGE}"
-          if docker image inspect "${IMAGE}" >/dev/null 2>&1; then echo "UNEXPECTED: still present after rmi"; exit 1; fi
-          docker load -i "${RUNNER_TEMP}/relay-image/strfry.tar"
-          docker images --digests --no-trunc
-          if docker image inspect "${IMAGE}" >/dev/null 2>&1; then
-            echo "RESULT same-runner: digest reference RESOLVES after load"
-            docker image inspect "${IMAGE}" --format 'id={{.Id}} digests={{.RepoDigests}} tags={{.RepoTags}}'
-          else
-            echo "RESULT same-runner: digest reference does NOT resolve after load"
-          fi
-          if docker image inspect "${before}" >/dev/null 2>&1; then
-            echo "RESULT same-runner: image id ${before} resolves after load"
-          else
-            echo "RESULT same-runner: image id ${before} does NOT resolve after load"
-          fi
-
-      - name: Upload
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: relay-image-canary
-          path: ${{ runner.temp }}/relay-image/
-          retention-days: 1
-          compression-level: 0
-          if-no-files-found: error
-
-  image-load:
-    name: relay image — fresh runner, load, start
-    needs: [image-save]
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Fetch
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: relay-image-canary
-          path: ${{ runner.temp }}/relay-image
-
-      - name: Load and ask by digest
-        id: load
-        run: |
-          docker info --format 'driver={{.Driver}} status={{.DriverStatus}}'
-          if docker image inspect "${IMAGE}" >/dev/null 2>&1; then echo "UNEXPECTED: present before load"; exit 1; fi
-          sha256sum "${RUNNER_TEMP}/relay-image/strfry.tar"
-          time docker load -i "${RUNNER_TEMP}/relay-image/strfry.tar"
-          docker images --digests --no-trunc
-          if docker image inspect "${IMAGE}" >/dev/null 2>&1; then
-            echo "RESULT fresh-runner: digest reference RESOLVES after load"
-            docker image inspect "${IMAGE}" --format 'id={{.Id}} digests={{.RepoDigests}} tags={{.RepoTags}}'
-            echo "resolves=true" >> "${GITHUB_OUTPUT}"
-          else
-            echo "RESULT fresh-runner: digest reference does NOT resolve after load"
-            echo "resolves=false" >> "${GITHUB_OUTPUT}"
-          fi
-
-      # Only meaningful when the reference resolves: the script must then take
-      # its "already local" branch and never reach Docker Hub.
-      - name: start-strfry.sh with the loaded image
-        if: ${{ steps.load.outputs.resolves == 'true' }}
-        env:
-          STRFRY_IMAGE: ${{ env.IMAGE }}
-        run: |
-          bash tooling/e2e/ci/start-strfry.sh 2>&1 | tee "${RUNNER_TEMP}/start.log"
-          if grep -q 'already local' "${RUNNER_TEMP}/start.log"; then
-            echo "RESULT fresh-runner: start-strfry.sh SKIPPED the pull"
-          else
-            echo "RESULT fresh-runner: start-strfry.sh PULLED"
-          fi
-          bash tooling/e2e/ci/stop-strfry.sh || true
-
-  audit:
-    name: Dependency Audit
-    uses: ./.github/workflows/audit.yml
+  relay-image:
+    name: Relay Image
+    uses: ./.github/workflows/relay-image.yml
 
   guards:
     name: Repo Guards
     uses: ./.github/workflows/repo-guards.yml
 
-  flutter:
-    name: Flutter Checks
-    uses: ./.github/workflows/flutter-check.yml
+  e2e-location-provider-toggle:
+    name: E2E Location Provider Toggle (Android)
+    needs: [gradle-deps, relay-image]
+    uses: ./.github/workflows/e2e-location-provider-toggle.yml
 
-  localization:
-    name: Localization
-    uses: ./.github/workflows/l10n-check.yml
+  e2e-kp-rotation:
+    name: E2E KeyPackage Rotation (Android)
+    needs: [gradle-deps, relay-image]
+    uses: ./.github/workflows/e2e-kp-rotation.yml
 
-  cross-compile:
-    name: Cross-Platform Compile
-    uses: ./.github/workflows/cross-check.yml
+  verdict:
+    name: All jobs passed
+    if: always()
+    needs:
+      - gradle-deps
+      - relay-image
+      - guards
+      - e2e-location-provider-toggle
+      - e2e-kp-rotation
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: scripts/ci
 
-  rust:
-    name: Rust Checks
-    uses: ./.github/workflows/rust-check.yml
-    with:
-      group: core
-
-  coverage:
-    name: Coverage
-    uses: ./.github/workflows/coverage.yml
+      - name: Every job this run needs succeeded
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: bash scripts/ci/check_all_jobs_passed.sh --judge
