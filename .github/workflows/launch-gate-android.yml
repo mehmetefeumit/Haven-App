@@ -5,10 +5,11 @@
 # target. This job takes the release APKs — built here from the checked-out
 # tree, or handed over by the caller — and:
 #
-#   1. launches the x86_64 APK on an api-34 emulator, offline, cold, through
-#      the launcher activity: onboarding, a cold restart, an upgrade over the
-#      last good release and over the v0.1.13 baseline
-#      (tooling/e2e/ci/run-launch-gate-android.sh);
+#   1. launches the x86_64 APK on two emulators, one job each — api-34
+#      `default`, an AOSP image with no Google Play services, and api-35
+#      google_apis — offline, cold, through the launcher activity:
+#      onboarding, a cold restart, an upgrade over the last good release and
+#      over the v0.1.13 baseline (tooling/e2e/ci/run-launch-gate-android.sh);
 #   2. reads every APK's dex for the constructors Android and its libraries
 #      instantiate by name (scripts/ci/check_apk_loadable.sh: the v0.1.14
 #      crash and its ML Kit QR break are both visible there), whatever the
@@ -27,9 +28,19 @@
 #   release-build.yml  candidate_artifact: the EXACT signed APKs about to be
 #                      published, with their .sha256 sidecars. The publish job
 #                      compares its own download against `tested_sha256`.
-#   candidate_release_tag: a published release's APKs, to prove the gate on a
-#                      known build (v0.1.14 red naming WorkDatabase_Impl;
-#                      see docs/LAUNCH_GATE.md "Proving the gate").
+#   launch-gate-android-dispatch.yml
+#                      by hand, to prove the gate: candidate_release_tag, a
+#                      published release's APKs (v0.1.14 red naming
+#                      WorkDatabase_Impl; see docs/LAUNCH_GATE.md "Proving the
+#                      gate"), or empty to build its branch, after the
+#                      Android Gradle dependency job that a build needs.
+#
+# Building (ci.yml, and the dispatch wrapper with no tag) needs the calling
+# run's `gradle-deps` artifact (android-gradle-deps.yml) and builds offline
+# from it. This file declares no dependency job of its own: its workflow-level
+# `permissions: contents: read` could not grant the `actions: read` that job
+# needs, and release-build.yml, which hands over its APKs, must need nothing
+# new to call it.
 #
 # Docs: docs/LAUNCH_GATE.md.
 #
@@ -65,15 +76,6 @@ on:
           one `<sha256>  <basename>` line per APK, sorted, joined with `;` —
           set only when both launch jobs passed.
         value: ${{ jobs.tested.outputs.tested_sha256 }}
-  # By hand, to prove the gate: v0.1.14 must be red; empty builds the
-  # checked-out tree, as a pull request does, and a fixed tree must be green.
-  workflow_dispatch:
-    inputs:
-      candidate_release_tag:
-        description: A published release whose APKs are the candidate (empty builds this branch).
-        type: string
-        default: ''
-        required: false
 
 permissions:
   contents: read
@@ -86,9 +88,10 @@ jobs:
     # step below passes no HAVEN_LIVE_SYNC define on purpose.
     #
     # No emulator here. The cap clears the sum of the step caps: upgrade
-    # sources 5 + Setup Flutter 15 + Gradle cache 2 + build 40 + verify 5 +
-    # prepare 5 + upload 5 = 77, plus the uncapped setup (free disk, Java,
-    # Rust, cargo cache, pub get, the artifact download), rounded to 90.
+    # sources 5 + Fetch 7 and Install 2 this run's Gradle dependencies + Setup
+    # Flutter 15 + build 40 + verify 5 + prepare 5 + upload 5 = 84, plus the
+    # uncapped setup (free disk, Java, Rust, cargo cache, pub get, the
+    # candidate download), rounded to 90.
     timeout-minutes: 90
     outputs:
       has_baseline: ${{ steps.sources.outputs.has_baseline }}
@@ -106,13 +109,13 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Free disk space
         run: bash tooling/e2e/ci/free-disk-space.sh
 
       - name: Setup Java
-        uses: actions/setup-java@v5
+        uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: 21
@@ -128,7 +131,7 @@ jobs:
           workspaces: |
             haven-core
           key: launch-gate-android
-          save-if: ${{ github.ref_type != 'tag' }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # The release to upgrade from, and the v0.1.13 baseline unless it IS that
       # release (true until a fixed release ships, v0.1.14 being yanked) or is
@@ -154,34 +157,40 @@ jobs:
           fi
           echo "has_baseline=${has_baseline}" >> "${GITHUB_OUTPUT}"
 
+      # This run's Gradle dependency set, resolved once and proved complete
+      # offline by android-gradle-deps.yml (the job this one `needs:`), so the
+      # build below runs with HAVEN_GRADLE_OFFLINE=1 and never meets the
+      # network: a Plugin Portal blip failed lanes at the build when each
+      # resolved its own (CI runs 45142774793, 45012283370). Before Setup
+      # Flutter, which pins the Flutter version the set was resolved with. Not
+      # `continue-on-error`: a lane without its set cannot build, and says so
+      # here (scripts/ci/check_gradle_build_hardened.sh).
+      - name: Fetch this run's Gradle dependencies
+        if: env.MODE == 'build'
+        timeout-minutes: 7  # sized in android-gradle-deps.yml
+        uses: actions/download-artifact@v8
+        with:
+          name: gradle-deps
+          path: ${{ runner.temp }}/gradle-deps
+
+      - name: Install this run's Gradle dependencies
+        if: env.MODE == 'build'
+        timeout-minutes: 2
+        run: bash scripts/ci/gradle_deps.sh unpack "${RUNNER_TEMP}/gradle-deps"
+
       - name: Setup Flutter
         if: env.MODE == 'build'
         timeout-minutes: 15
         uses: subosito/flutter-action@v2
         with:
           channel: stable
+          flutter-version: ${{ env.HAVEN_FLUTTER_VERSION }}
           cache: true
 
       - name: Get Flutter dependencies
         if: env.MODE == 'build'
         working-directory: haven
         run: flutter pub get
-
-      # Restore-only; build-check.yml is the single writer of this key
-      # (check_gradle_build_hardened.sh).
-      - name: Restore Gradle dependency cache
-        id: gradle-cache-restore
-        if: env.MODE == 'build'
-        uses: actions/cache/restore@v4
-        timeout-minutes: 2
-        continue-on-error: true
-        with:
-          path: |
-            ~/.gradle/caches/modules-2
-            ~/.gradle/wrapper
-          key: gradle-deps-${{ runner.os }}-${{ hashFiles('haven/android/**/*.gradle*', 'haven/rust_builder/**/*.gradle*', 'haven/android/gradle/wrapper/gradle-wrapper.properties', 'haven/pubspec.lock') }}
-          restore-keys: |
-            gradle-deps-${{ runner.os }}-
 
       # The shipped build path, unchanged: R8, obfuscation, every ABI. No
       # keystore, so Gradle signs with this runner's debug key; the upgrade
@@ -192,6 +201,7 @@ jobs:
         timeout-minutes: 40
         working-directory: haven
         env:
+          HAVEN_GRADLE_OFFLINE: "1"
           STADIA_API_KEY: ci-launch-gate-no-tile-key
         run: |
           set -euo pipefail
@@ -203,7 +213,7 @@ jobs:
 
       - name: Download the candidate APKs
         if: env.MODE == 'artifact'
-        uses: actions/download-artifact@v6
+        uses: actions/download-artifact@v8
         with:
           name: ${{ inputs.candidate_artifact }}
           path: /tmp/launch-gate/candidate-apks
@@ -261,7 +271,7 @@ jobs:
       # and a full re-run overwrites it.
       - name: Hand the candidate to the launch jobs
         timeout-minutes: 5
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: launch-gate-candidate-${{ github.run_id }}
           path: |
@@ -273,34 +283,38 @@ jobs:
           overwrite: true
           if-no-files-found: error
 
+  # The de-Googled device Haven is built for: AOSP's `default` image, with no
+  # Google Play services; API 35 keeps Google's image, so both run.
   launch-api34:
-    name: 'Release APK: launch, relaunch and upgrade (API 34)'
+    name: 'Release APK: launch, relaunch and upgrade (API 34, no Google APIs)'
     needs: [candidate]
     runs-on: ubuntu-latest
     # The job cap is the sum of every step cap this job can run, plus its
     # uncapped work (check_e2e_step_timeout_ordering.sh C6):
-    #   scanner 10 + candidate download 5 + SDK 11 + AVD cache 10 +
-    #   snapshot 15 + emulator 114 + egress report 5 + guard teardown 5 +
-    #   dex check 5 + no Google services 5 + manifest initializers 5 +
-    #   scan 5 + upload 5                                                  = 200
-    #   + uncapped 2.5                                                = 202.5 -> 203
+    #   scanner 10 + candidate download 5 + SDK 11 + emulator 114 +
+    #   egress report 5 + guard teardown 5 + dex check 5 + no Google
+    #   services 5 + manifest initializers 5 + scan 5 + upload 5          = 175
+    #   + uncapped 2.5                                                = 177.5 -> 178
     # The uncapped figure is the one measured on the single job this one was
     # split from (its build half is the candidate job now, so it overstates):
     # release-build's Android job, 2.3 min outside its capped build step (run
     # 43585389047), and the incident repro's emulator job, 0.2 min outside its
     # emulator step (run 43589953220). Re-measure from this job's runs.
     # job-uncapped-minutes: 2.5 (2 runs of the jobs this one joins, worst 43585389047)
-    timeout-minutes: 203
+    timeout-minutes: 178
     env:
       # The runner gates its summaries through the identifier scanner, sealing
       # the display name the app generated (logscan-gate.sh, host profile).
       HAVEN_LOGSCAN: "true"
+      # The runner refuses a device with Google Play services (rc 2), so a
+      # changed target cannot turn this into a second Google image silently.
+      LAUNCH_GATE_NO_GOOGLE: "1"
       CANDIDATE_APKS: /tmp/launch-gate/candidate-apks
 
     steps:
       - name: Checkout
         id: checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Free disk space
         run: bash tooling/e2e/ci/free-disk-space.sh
@@ -314,7 +328,7 @@ jobs:
           workspaces: |
             tooling/logscan
           key: launch-gate-android-scanner
-          save-if: ${{ github.ref_type != 'tag' }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # Release-built before the emulator is resident; the runner seals and
       # scans with it, and so does the pre-upload scan below.
@@ -328,7 +342,7 @@ jobs:
       - name: Receive the candidate
         id: verify
         timeout-minutes: 5
-        uses: actions/download-artifact@v6
+        uses: actions/download-artifact@v8
         with:
           name: launch-gate-candidate-${{ github.run_id }}
           path: /tmp/launch-gate
@@ -348,43 +362,13 @@ jobs:
       # (check_android_sdk_provisioned.sh); its cap is the script's worst case.
       - name: Provision the Android SDK
         timeout-minutes: 11
-        run: bash tooling/e2e/ci/provision-android-sdk.sh 34 google_apis x86_64
-
-      # Restore-only: other lanes share the api-34 key, and the AVD this job
-      # leaves behind is in airplane mode with error dialogs hidden — saved, it
-      # would be every other lane's emulator. A miss is created locally below.
-      - name: AVD cache
-        uses: actions/cache/restore@v4
-        id: avd-cache
-        timeout-minutes: 10
-        with:
-          path: |
-            ~/.android/avd/*
-            ~/.android/adb*
-          key: avd-api34-x86_64-google_apis-single-v1
-
-      - name: Create AVD snapshot
-        if: steps.avd-cache.outputs.cache-hit != 'true'
-        timeout-minutes: 15
-        uses: reactivecircus/android-emulator-runner@v2
-        with:
-          api-level: 34
-          arch: x86_64
-          target: google_apis
-          profile: pixel_6
-          force-avd-creation: false
-          emulator-options: >-
-            -no-snapshot-save -no-window -gpu swiftshader_indirect
-            -noaudio -no-boot-anim -camera-back none
-          disable-animations: false
-          emulator-boot-timeout: 420
-          script: echo "Generated AVD snapshot for caching."
+        run: bash tooling/e2e/ci/provision-android-sdk.sh 34 default x86_64
 
       # The legs, under the egress guard (installed inside the script, after the
       # action's own SDK work and boot) and an attributable inner deadline:
       # 104m is scripts/ci/check_e2e_lane_budget.sh's sum over the runner's own
-      # constants and photo-picker-lib.sh's (`--explain` prints it: 6229 s with
-      # the 180 s allowance; the two photo trips at their bounds are 870 s of
+      # constants and photo-picker-lib.sh's (`--explain` prints it: 6239 s with
+      # the 180 s allowance; the two photo trips at their bounds are 880 s of
       # it, background sharing and the Identity page 470 s, the second cold
       # reopen 385 s). The step cap is that deadline + 1 (run-with-deadline's
       # kill grace) + 7 (emulator-boot-timeout) + 2 (the action's own setup and
@@ -396,7 +380,7 @@ jobs:
         with:
           api-level: 34
           arch: x86_64
-          target: google_apis
+          target: default
           profile: pixel_6
           force-avd-creation: false
           emulator-options: >-
@@ -404,7 +388,8 @@ jobs:
             -noaudio -no-boot-anim -camera-back none
           disable-animations: true
           emulator-boot-timeout: 420
-          script: bash tooling/e2e/ci/run-with-deadline.sh 104m "launch-gate-android api-34" -- bash -c 'bash tooling/e2e/ci/setup-network-guard.sh install && bash tooling/e2e/ci/run-launch-gate-android.sh /tmp/launch-gate/candidate /tmp/launch-gate/previous'
+          pre-emulator-launch-script: bash tooling/e2e/ci/require-adb.sh
+          script: bash tooling/e2e/ci/run-with-deadline.sh 104m "launch-gate-android api-34-aosp" -- bash -c 'bash tooling/e2e/ci/setup-network-guard.sh install && bash tooling/e2e/ci/run-launch-gate-android.sh /tmp/launch-gate/candidate /tmp/launch-gate/previous'
 
       - name: Report egress observations
         if: always()
@@ -433,7 +418,10 @@ jobs:
         run: bash scripts/ci/check_no_google_services.sh "${CANDIDATE_APKS}"/app-*-release.apk
 
       # The startup initializers that ship are a property of the merged
-      # manifest, which only the built APK holds.
+      # manifest, which only the built APK holds — as are the boot/update
+      # resume wiring (BootResumeReceiver in, the plugin RebootReceiver out),
+      # the foreground-service permissions and types, and the string
+      # resources the resume path reads by name.
       - name: Check the release manifest's startup initializers
         if: ${{ !cancelled() && steps.verify.outcome == 'success' }}
         timeout-minutes: 5
@@ -446,6 +434,10 @@ jobs:
           for apk in "${CANDIDATE_APKS}"/app-*-release.apk; do
             "${aapt2}" dump xmltree --file AndroidManifest.xml "${apk}" > "${RUNNER_TEMP}/merged-manifest.txt"
             bash scripts/ci/check_ucrop_runtime_deps.sh --merged-manifest "${RUNNER_TEMP}/merged-manifest.txt"
+            bash scripts/ci/check_apk_resume_wiring.sh --merged-manifest "${RUNNER_TEMP}/merged-manifest.txt"
+            bash scripts/ci/check_apk_fgs_declarations.sh --merged-manifest "${RUNNER_TEMP}/merged-manifest.txt"
+            "${aapt2}" dump resources "${apk}" > "${RUNNER_TEMP}/resources.txt"
+            bash scripts/ci/check_apk_resume_wiring.sh --resources "${RUNNER_TEMP}/resources.txt"
           done
 
       - name: Scan the launch-gate summaries before upload
@@ -463,9 +455,9 @@ jobs:
       - name: Upload the launch-gate summaries
         if: ${{ !cancelled() && steps.scan.outcome == 'success' }}
         timeout-minutes: 5
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
-          name: launch-gate-android-api34-${{ github.run_id }}-${{ github.run_attempt }}
+          name: launch-gate-android-api34-aosp-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             /tmp/launch-gate/out/launch-gate-summary.log
             /tmp/launch-gate/out/crash-summary.log
@@ -482,17 +474,16 @@ jobs:
     runs-on: ubuntu-latest
     # The job cap is the sum of every step cap this job can run, plus its
     # uncapped work (check_e2e_step_timeout_ordering.sh C6):
-    #   scanner 10 + candidate download 5 + SDK 11 + AVD cache 10 +
-    #   snapshot 15 + emulator 114 + egress report 5 + guard teardown 5 +
-    #   scan 5 + upload 5                                    = 185
-    #   + uncapped 2.5                                                = 187.5 -> 188
+    #   scanner 10 + candidate download 5 + SDK 11 + emulator 114 +
+    #   egress report 5 + guard teardown 5 + scan 5 + upload 5          = 160
+    #   + uncapped 2.5                                                = 162.5 -> 163
     # The uncapped figure is the one measured on the single job this one was
     # split from (its build half is the candidate job now, so it overstates):
     # release-build's Android job, 2.3 min outside its capped build step (run
     # 43585389047), and the incident repro's emulator job, 0.2 min outside its
     # emulator step (run 43589953220). Re-measure from this job's runs.
     # job-uncapped-minutes: 2.5 (2 runs of the jobs this one joins, worst 43585389047)
-    timeout-minutes: 188
+    timeout-minutes: 163
     env:
       # The runner gates its summaries through the identifier scanner, sealing
       # the display name the app generated (logscan-gate.sh, host profile).
@@ -502,7 +493,7 @@ jobs:
     steps:
       - name: Checkout
         id: checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Free disk space
         run: bash tooling/e2e/ci/free-disk-space.sh
@@ -516,7 +507,7 @@ jobs:
           workspaces: |
             tooling/logscan
           key: launch-gate-android-scanner
-          save-if: ${{ github.ref_type != 'tag' }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # Release-built before the emulator is resident; the runner seals and
       # scans with it, and so does the pre-upload scan below.
@@ -530,7 +521,7 @@ jobs:
       - name: Receive the candidate
         id: verify
         timeout-minutes: 5
-        uses: actions/download-artifact@v6
+        uses: actions/download-artifact@v8
         with:
           name: launch-gate-candidate-${{ github.run_id }}
           path: /tmp/launch-gate
@@ -552,42 +543,11 @@ jobs:
         timeout-minutes: 11
         run: bash tooling/e2e/ci/provision-android-sdk.sh 35 google_apis x86_64
 
-      # Restore-only: no lane writes the api-35 key yet, so this is a miss
-      # created locally below; and an AVD this job leaves behind is in airplane
-      # mode with error dialogs hidden — saved, it would be the next lane's
-      # emulator.
-      - name: AVD cache
-        uses: actions/cache/restore@v4
-        id: avd-cache
-        timeout-minutes: 10
-        with:
-          path: |
-            ~/.android/avd/*
-            ~/.android/adb*
-          key: avd-api35-x86_64-google_apis-single-v1
-
-      - name: Create AVD snapshot
-        if: steps.avd-cache.outputs.cache-hit != 'true'
-        timeout-minutes: 15
-        uses: reactivecircus/android-emulator-runner@v2
-        with:
-          api-level: 35
-          arch: x86_64
-          target: google_apis
-          profile: pixel_6
-          force-avd-creation: false
-          emulator-options: >-
-            -no-snapshot-save -no-window -gpu swiftshader_indirect
-            -noaudio -no-boot-anim -camera-back none
-          disable-animations: false
-          emulator-boot-timeout: 420
-          script: echo "Generated AVD snapshot for caching."
-
       # The legs, under the egress guard (installed inside the script, after the
       # action's own SDK work and boot) and an attributable inner deadline:
       # 104m is scripts/ci/check_e2e_lane_budget.sh's sum over the runner's own
-      # constants and photo-picker-lib.sh's (`--explain` prints it: 6229 s with
-      # the 180 s allowance; the two photo trips at their bounds are 870 s of
+      # constants and photo-picker-lib.sh's (`--explain` prints it: 6239 s with
+      # the 180 s allowance; the two photo trips at their bounds are 880 s of
       # it, background sharing and the Identity page 470 s, the second cold
       # reopen 385 s). The step cap is that deadline + 1 (run-with-deadline's
       # kill grace) + 7 (emulator-boot-timeout) + 2 (the action's own setup and
@@ -607,6 +567,7 @@ jobs:
             -noaudio -no-boot-anim -camera-back none
           disable-animations: true
           emulator-boot-timeout: 420
+          pre-emulator-launch-script: bash tooling/e2e/ci/require-adb.sh
           script: bash tooling/e2e/ci/run-with-deadline.sh 104m "launch-gate-android api-35" -- bash -c 'bash tooling/e2e/ci/setup-network-guard.sh install && bash tooling/e2e/ci/run-launch-gate-android.sh /tmp/launch-gate/candidate /tmp/launch-gate/previous'
 
       - name: Report egress observations
@@ -634,7 +595,7 @@ jobs:
       - name: Upload the launch-gate summaries
         if: ${{ !cancelled() && steps.scan.outcome == 'success' }}
         timeout-minutes: 5
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: launch-gate-android-api35-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
@@ -660,7 +621,7 @@ jobs:
     steps:
       - name: Receive the candidate
         timeout-minutes: 5
-        uses: actions/download-artifact@v6
+        uses: actions/download-artifact@v8
         with:
           name: launch-gate-candidate-${{ github.run_id }}
           path: /tmp/launch-gate

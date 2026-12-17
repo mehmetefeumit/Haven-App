@@ -1,4 +1,4 @@
-/// Stable widget keys for end-to-end automation (Patrol, flutter_test).
+/// Stable widget keys for end-to-end automation (flutter_test).
 ///
 /// Centralised so test code can reference a single source of truth and
 /// widget code reads its key from here rather than inventing strings inline.
@@ -13,7 +13,7 @@ import 'package:flutter/widgets.dart';
 /// return [ValueKey] instances keyed by the caller-supplied identifier.
 ///
 /// This class is part of the test-infrastructure surface. Widget code applies
-/// the keys so that Patrol and [flutter_test] selectors can locate widgets
+/// the keys so that [flutter_test] finders can locate widgets
 /// without brittle text-matching. Non-test production logic must not branch on
 /// key identity.
 abstract final class WidgetKeys {
@@ -320,6 +320,39 @@ abstract final class WidgetKeys {
   /// settings page.
   static const Key backgroundSharingTile = Key('background_sharing_tile');
 
+  /// Location settings advisory: the accepted background disclosure predates
+  /// sharing that starts again by itself.
+  static const Key locationResumeConsentNote = Key(
+    'location_resume_consent_note',
+  );
+
+  /// Location settings advisory (Android 11+): no "Allow all the time".
+  static const Key locationAllTimeNote = Key('location_all_time_note');
+
+  /// Location settings advisory (Android 9+): Android restricts Haven's
+  /// background work.
+  static const Key locationBackgroundRestrictedNote = Key(
+    'location_background_restricted_note',
+  );
+
+  /// Location settings advisory (iOS): Background App Refresh is off.
+  static const Key locationBackgroundRefreshNote = Key(
+    'location_background_refresh_note',
+  );
+
+  /// Location settings advisory (iOS): Low Power Mode is on.
+  static const Key locationLowPowerNote = Key('location_low_power_note');
+
+  // ---------------------------------------------------------------------------
+  // Settings — diagnostic report
+  // ---------------------------------------------------------------------------
+
+  /// The report text on the Diagnostic report page.
+  static const Key diagnosticReportText = Key('diagnostic_report_text');
+
+  /// The "Copy report" button on the Diagnostic report page.
+  static const Key diagnosticReportCopy = Key('diagnostic_report_copy');
+
   // ---------------------------------------------------------------------------
   // Settings — identity
   // ---------------------------------------------------------------------------
@@ -330,10 +363,6 @@ abstract final class WidgetKeys {
   /// (save / spinner / check / retry) without coupling to a text label.
   static const Key displayNameSaveButton = Key('display_name_save_button');
 
-  /// Refresh [IconButton] on the Identity page (forces a network re-fetch of
-  /// the user's own public profile).
-  static const Key identityRefreshButton = Key('identity_refresh_button');
-
   // ---------------------------------------------------------------------------
   // Member detail sheet
   // ---------------------------------------------------------------------------
@@ -341,11 +370,17 @@ abstract final class WidgetKeys {
   /// Nickname [TextField] in the member detail bottom sheet.
   static const Key memberNicknameField = Key('member_nickname_field');
 
-  /// "Save Nickname" button in the member detail bottom sheet.
+  /// The circular save button beside the nickname field in the member detail
+  /// bottom sheet (state-dependent icon, like [displayNameSaveButton]).
   static const Key memberNicknameSave = Key('member_nickname_save');
 
-  /// "Clear Nickname" button in the member detail bottom sheet.
+  /// The clear icon inside the nickname field in the member detail bottom
+  /// sheet, shown while the field has text.
   static const Key memberNicknameClear = Key('member_nickname_clear');
+
+  /// The member's photo in the member detail bottom sheet, tappable to view it
+  /// full screen when the member has one.
+  static const Key memberDetailPhoto = Key('member_detail_photo');
 
   /// "Copy Public Key" action in the member detail bottom sheet.
   static const Key memberDetailCopyPublicKey = Key(

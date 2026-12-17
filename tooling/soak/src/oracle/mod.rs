@@ -395,6 +395,14 @@ pub enum Finding {
         /// In which circle.
         circle: CircleTag,
     },
+    /// An event a relay delivered more than once reached a member's
+    /// application more than once.
+    HeldEventRepeated {
+        /// Who got it twice.
+        device: DeviceTag,
+        /// In which circle.
+        circle: CircleTag,
+    },
     /// A health tick re-issued subscriptions for a relay that was only down.
     ResubscribeUnbounded {
         /// Whose engine.
@@ -553,6 +561,7 @@ impl Finding {
             Self::UnaskedHandshake { .. } => "unasked-handshake",
             Self::SilentRelayStalled { .. } => "silent-relay-stalled",
             Self::HeldEventLost { .. } => "held-event-lost",
+            Self::HeldEventRepeated { .. } => "held-event-repeated",
             Self::ResubscribeUnbounded { .. } => "resubscribe-unbounded",
             Self::SendRefused { .. } => "send-refused",
             Self::RetentionEdgeRefused { .. } => "retention-edge-refused",
@@ -626,6 +635,7 @@ impl Finding {
             | Self::CursorHeld { device, circle }
             | Self::SilentRelayStalled { device, circle }
             | Self::HeldEventLost { device, circle }
+            | Self::HeldEventRepeated { device, circle }
             | Self::SendRefused { device, circle, .. } => {
                 vec![device.to_string(), circle.to_string()]
             }
@@ -658,6 +668,7 @@ impl Finding {
             | Self::UnaskedHandshake { .. }
             | Self::SilentRelayStalled { .. }
             | Self::HeldEventLost { .. }
+            | Self::HeldEventRepeated { .. }
             | Self::ResubscribeUnbounded { .. }
             | Self::SendRefused { .. }
             | Self::RetentionEdgeRefused { .. }
@@ -741,6 +752,9 @@ impl fmt::Display for Finding {
             }
             Self::HeldEventLost { device, circle } => {
                 write!(f, "an event a relay held never arrived ({device}, {circle})")
+            }
+            Self::HeldEventRepeated { device, circle } => {
+                write!(f, "an event a relay repeated arrived more than once ({device}, {circle})")
             }
             Self::ResubscribeUnbounded { device } => {
                 write!(f, "a health tick re-subscribed for a relay that was down ({device})")
@@ -2080,6 +2094,7 @@ mod tests {
             | Finding::UnaskedHandshake { .. }
             | Finding::SilentRelayStalled { .. }
             | Finding::HeldEventLost { .. }
+            | Finding::HeldEventRepeated { .. }
             | Finding::ResubscribeUnbounded { .. }
             | Finding::SendRefused { .. }
             | Finding::UnaccountedOutcome
@@ -2161,6 +2176,7 @@ mod tests {
             Finding::UnaskedHandshake { circle },
             Finding::SilentRelayStalled { device, circle },
             Finding::HeldEventLost { device, circle },
+            Finding::HeldEventRepeated { device, circle },
             Finding::ResubscribeUnbounded { device },
             Finding::SendRefused {
                 device: DeviceTag::new(0),

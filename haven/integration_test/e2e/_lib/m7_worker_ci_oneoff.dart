@@ -74,7 +74,7 @@ import 'package:flutter/widgets.dart';
 import 'package:haven/src/rust/api.dart' show allowWsLoopbackForTest;
 import 'package:haven/src/rust/frb_generated.dart';
 import 'package:haven/src/services/background_catchup_worker.dart'
-    show kBackgroundCatchupTaskName, runBackgroundCatchupWake;
+    show executeWakeTask, kBackgroundCatchupTaskName, runBackgroundCatchupWake;
 import 'package:workmanager/workmanager.dart';
 
 /// `uniqueName` of the CI-only one-off catch-up task.
@@ -131,7 +131,7 @@ void m7CiCallbackDispatcher() {
   // (2) Plugin registrant second — before ANY platform-channel call.
   DartPluginRegistrant.ensureInitialized();
 
-  Workmanager().executeTask((taskName, inputData) async {
+  executeWakeTask((taskName, inputData) async {
     // (2b) THE ONLY DELTA vs production. The bridge must be up before the FFI
     // call, so init it here; the production bootstrap's own `RustLib.init()`
     // is duplicate-init tolerant and simply logs a note when it runs second.

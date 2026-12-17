@@ -2,14 +2,12 @@
 ///
 /// ## Scope and limitation
 ///
-/// `MapPage` calls `HavenCore.newInstance()` and `HavenCore.isInitialized()`
-/// in `State.initState`, which crosses the Rust FFI boundary. Pumping the
-/// full widget in a unit test without the compiled Rust bridge would crash the
-/// test runner. Full end-to-end coverage therefore lives in the integration
-/// test suite (`integration_test/`).
+/// This file predates `MapPage` being pumpable in a widget test
+/// (`map_page_harness.dart`) and does not pump it: the listener that fires
+/// the prefetch is covered end to end in the integration test suite
+/// (`integration_test/`).
 ///
-/// This file verifies the PURE parts of the trigger pipeline that can be
-/// exercised without the FFI:
+/// This file verifies the PURE parts of the trigger pipeline:
 ///
 /// 1. [tilePrefetchServiceProvider] is injectable via `ProviderScope`
 ///    override, allowing the widget to be replaced in a test scope.
@@ -259,9 +257,7 @@ void main() {
   // ---------------------------------------------------------------------------
   //
   // The ref.listen listener in _MapPageState.build() that actually calls
-  // prefetch() requires pumping MapPage, which calls HavenCore.newInstance()
-  // (Rust FFI) in initState. Full widget-level coverage of the listener
-  // therefore lives in:
+  // prefetch() is not driven in this file. Its coverage lives in:
   //   integration_test/encryption_pipeline_test.dart (member-location flow)
 }
 

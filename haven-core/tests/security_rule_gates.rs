@@ -1869,7 +1869,7 @@ fn the_live_planes_foreground_is_the_one_product_driver_and_the_open_repairs_a_r
     // made of nothing but what `relay::fanout` exports, so a file that names
     // none of it cannot drive, under any name. Only the live plane's
     // processor names `Publishing`; nothing names a drive entry.
-    let names: [(&str, &[&str]); 19] = [
+    let names: [(&str, &[&str]); 20] = [
         // `Still` is what a pass decided under, read again where the act is
         // made. The other names are its test seams'
         // (`#[cfg(any(test, feature = "test-utils"))]`), which drive as the
@@ -2032,9 +2032,19 @@ fn the_live_planes_foreground_is_the_one_product_driver_and_the_open_repairs_a_r
         ),
         // The soak rig is not shipped, and it is read all the same: what it
         // names of the driver is what a copy of it into the product would.
+        // The schedule's location sends seal through the world's entries
+        // over the driver and read the typed seal; nothing here drives.
+        (
+            "tooling/soak/src/driver.rs",
+            &["LocationSeal", "SendHeld", "WallClock"],
+        ),
         (
             "tooling/soak/src/oracle/bounds.rs",
-            &["AMBIGUOUS_RETRY_BASE_MS", "MDK_CALL_CEILING_SECS"],
+            &[
+                "AMBIGUOUS_RETRY_BASE_MS",
+                "LOCATION_SEND_MS",
+                "MDK_CALL_CEILING_SECS",
+            ],
         ),
         // Every commit the rig makes goes through the product's driver
         // (`rig/circle.rs` `DeviceDriver`, and the world's entries over it).
@@ -2959,7 +2969,7 @@ fn the_live_planes_foreground_is_the_one_product_driver_and_the_open_repairs_a_r
             // A start into a burst is in the burst from before its first socket.
             && start
                 .find("ifburst{self.enter_burst(BurstKind::Background,ends)?;}")
-                .zip(start.find("self.connect_both().await;"))
+                .zip(start.find("self.dial_both().await;"))
                 .is_some_and(|(burst, connect)| burst < connect)
             && squash(fn_body(&core, "pub async fn start(").expect("start"))
                 == "{self.start_in(circles,inbox_relays,false,None).await}"
@@ -3260,7 +3270,7 @@ fn the_foreground_is_claimed_through_the_bridge_alone() {
             ("haven-core/src/relay/live_sync/session.rs", 3),
             ("tooling/soak/src/rig/device.rs", 2),
             ("tooling/soak/src/scenarios/s03_lost_commit.rs", 1),
-            ("tooling/soak/src/scenarios/s17_closed_prefixes.rs", 2),
+            ("tooling/soak/src/scenarios/s17_closed_prefixes.rs", 1),
             ("tooling/soak/src/scenarios/s25_silent_relays.rs", 1),
         ]
         .map(|(file, count)| (file.to_owned(), count)),
@@ -3298,10 +3308,6 @@ fn the_foreground_is_claimed_through_the_bridge_alone() {
             ),
             (
                 "tooling/soak/src/scenarios/s03_lost_commit.rs",
-                ".maintain_subscription_health(Claim::Foreground)",
-            ),
-            (
-                "tooling/soak/src/scenarios/s17_closed_prefixes.rs",
                 ".maintain_subscription_health(Claim::Foreground)",
             ),
             (
@@ -4496,17 +4502,27 @@ fn assert_one_disconnect_closes_the_drive_pool(session: &str) {
 /// restart forgot.
 fn assert_the_circle_read_reports_the_engines_durable_verdict() {
     let manager = production_source(&repo_root().join("haven-core/src/circle/manager.rs"));
-    for read in [
-        "pub async fn get_circles(",
-        "pub(crate) async fn engine_state(",
+    // The list makes every circle's reads under one hold of the session lock,
+    // through the view that hold lends it.
+    for (read, verdict) in [
+        ("pub async fn get_circles(", "groups.unrecoverable("),
+        (
+            "pub(crate) async fn engine_state(",
+            "self.session.unrecoverable(",
+        ),
     ] {
         let body = fn_body(&manager, read).unwrap_or_else(|| panic!("{read}"));
         assert!(
-            body.contains("self.session.unrecoverable(")
-                && body.contains("CircleEngineState::Unrecoverable"),
+            body.contains(verdict) && body.contains("CircleEngineState::Unrecoverable"),
             "{read} does not read MDK's durable unrecoverable verdict"
         );
     }
+    assert!(
+        fn_body(&manager, "pub async fn get_circles(")
+            .expect("get_circles")
+            .contains(".read_groups(|groups| {"),
+        "the list's `groups` is not the session's reads"
+    );
     // The one circle's read is that read.
     assert!(
         fn_body(&manager, "pub async fn get_circle(")
@@ -4519,7 +4535,14 @@ fn assert_the_circle_read_reports_the_engines_durable_verdict() {
         "a product path reads an in-memory unrecoverable set"
     );
     let session = production_source(&repo_root().join("haven-core/src/nostr/mls/manager.rs"));
-    let read = fn_body(&session, "pub(crate) async fn unrecoverable(").expect("the durable read");
+    // The single read and the list's are one read of MDK's persisted flag.
+    assert!(
+        fn_body(&session, "pub(crate) async fn unrecoverable(")
+            .expect("the single read")
+            .contains("GroupReads(&*self.reading().await).unrecoverable(group_id)"),
+        "the single read is not the one the list makes"
+    );
+    let read = fn_body(&session, "pub(crate) fn unrecoverable(").expect("the durable read");
     assert!(
         read.contains(".group_record(") && read.contains(".unrecoverable"),
         "the verdict is not MDK's persisted flag"

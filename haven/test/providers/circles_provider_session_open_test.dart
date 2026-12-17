@@ -1,5 +1,5 @@
-/// A circle list emptied by a failed open of the MLS session is read again
-/// once the session opens.
+/// A circle list that a failed open of the MLS session left unread is read
+/// again once the session opens.
 ///
 /// The real [NostrCircleService] and the real [circlesProvider], over a
 /// scripted bridge: only the Rust open (`CircleManagerFfi.newInstance`) and
@@ -15,6 +15,7 @@ import 'package:haven/src/providers/service_providers.dart';
 import 'package:haven/src/rust/api.dart';
 import 'package:haven/src/rust/frb_generated.dart';
 import 'package:haven/src/services/data_directory_provider.dart';
+import 'package:haven/src/services/identity_service.dart';
 import 'package:haven/src/services/mls_session_handover.dart';
 import 'package:haven/src/services/nostr_circle_service.dart';
 
@@ -64,6 +65,12 @@ class _FixedDataDirectory implements DataDirectoryProvider {
   Future<String> getDataDirectory() async => '/haven-test-data';
 }
 
+/// The identity whose secret the service opens with: one is stored.
+class _StoredIdentity extends Fake implements IdentityService {
+  @override
+  Future<bool> hasIdentity() async => true;
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
@@ -101,11 +108,26 @@ void main() {
   /// read.
   ProviderContainer watching(NostrCircleService service) {
     final container = ProviderContainer(
-      overrides: [circleServiceProvider.overrideWithValue(service)],
+      overrides: [
+        circleServiceProvider.overrideWithValue(service),
+        identityServiceProvider.overrideWithValue(_StoredIdentity()),
+      ],
     );
     addTearDown(container.dispose);
     container.listen(circlesProvider, (_, _) {});
     return container;
+  }
+
+  /// The read in flight fails, and leaves no list behind it: the selector
+  /// shows that the list could not be read, never "no circles".
+  Future<void> expectReadFailed(ProviderContainer container) async {
+    await expectLater(
+      container.read(circlesProvider.future),
+      throwsA(anything),
+    );
+    final state = container.read(circlesProvider);
+    expect(state.hasError, isTrue);
+    expect(state.hasValue, isFalse);
   }
 
   List<List<int>> groupIds(ProviderContainer container) => [
@@ -113,7 +135,7 @@ void main() {
   ];
 
   test(
-    'a list emptied by a lost handover is read again once the session opens',
+    'a list a lost handover left unread is read once the session opens',
     () async {
       // The Android resume: the foreground service let go of the guard
       // (`released`) and was restarted, and the restarted service took the
@@ -122,7 +144,7 @@ void main() {
       final svc = service(handover: HandoverOutcome.released);
       final container = watching(svc);
 
-      expect(await container.read(circlesProvider.future), isEmpty);
+      await expectReadFailed(container);
       expect(bridge.opens, 2, reason: 'the first open and its one retry');
 
       // Any later opener — the heal backstop, a publish tick — gets the
@@ -137,9 +159,8 @@ void main() {
         groupIds(container),
         [circle.circle.mlsGroupId],
         reason:
-            'the empty list was a failed read, not an answer: once the '
-            'session opens the circles the user is in must come back without '
-            'a process restart',
+            'once the session opens the circles the user is in must come '
+            'back without a process restart',
       );
     },
   );
@@ -151,7 +172,7 @@ void main() {
       final svc = service();
       final container = watching(svc);
 
-      expect(await container.read(circlesProvider.future), isEmpty);
+      await expectReadFailed(container);
       await pumpEventQueue();
 
       expect(
@@ -161,7 +182,7 @@ void main() {
             'a retry here would be another handover — on Android a stop and '
             'restart of the foreground service — for a guard nothing has freed',
       );
-      expect(container.read(circlesProvider).requireValue, isEmpty);
+      expect(container.read(circlesProvider).hasValue, isFalse);
     },
   );
 
@@ -172,14 +193,17 @@ void main() {
       final svc = service();
       final container = watching(svc);
 
-      expect(await container.read(circlesProvider.future), isEmpty);
+      await expectReadFailed(container);
       // A second failed read before the open: each one waits on the open, and
       // only the current one may act on it.
       container.invalidate(circlesProvider);
-      expect(await container.read(circlesProvider.future), isEmpty);
+      await expectReadFailed(container);
 
       bridge.guardHeld = false;
       await svc.initialize();
+      // The re-read is scheduled by the open; until it runs, the read on
+      // hand is still the failed one.
+      await pumpEventQueue();
       await container.read(circlesProvider.future);
       await pumpEventQueue();
 
@@ -201,14 +225,14 @@ void main() {
       bridge.manager.readError = StateError('database is locked');
       final container = watching(service());
 
-      expect(await container.read(circlesProvider.future), isEmpty);
+      await expectReadFailed(container);
       await pumpEventQueue();
-      await container.read(circlesProvider.future);
+      await expectReadFailed(container);
       await pumpEventQueue();
 
       expect(bridge.opens, 1);
       expect(bridge.manager.reads, 2);
-      expect(container.read(circlesProvider).requireValue, isEmpty);
+      expect(container.read(circlesProvider).hasValue, isFalse);
     },
   );
 }

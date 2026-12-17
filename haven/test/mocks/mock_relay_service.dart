@@ -69,7 +69,6 @@ class MockRelayService implements RelayService {
     required bool foreground,
   }) async => const SubscriptionHealthResult.empty();
 
-
   /// Creates a [MockRelayService].
   MockRelayService({
     this.groupMessages = const [],
@@ -147,6 +146,11 @@ class MockRelayService implements RelayService {
   /// returns `Err`, so no `PublishResult` reaches Dart at all).
   Object? publishThrows;
 
+  /// When set, [publishEvent] records the call, then answers only once this
+  /// completes — with [publishThrows]'s outcome, or this completer's error.
+  /// Simulates a relay still being asked, which nothing completes on its own.
+  Completer<void>? publishEventGate;
+
   @override
   Future<List<String>> fetchGroupMessages({
     required List<int> nostrGroupId,
@@ -169,6 +173,8 @@ class MockRelayService implements RelayService {
   }) async {
     methodCalls.add('publishEvent');
     publishEventRelayCalls.add(List.of(relays));
+    final gate = publishEventGate;
+    if (gate != null) await gate.future;
     return _publish(eventJson, relays);
   }
 

@@ -647,6 +647,21 @@ class _AddMemberPageState extends ConsumerState<AddMemberPage>
           error: true,
         ),
       );
+    } on CircleFullException catch (_) {
+      // Nothing was made, and asking again as it stands is refused the same
+      // way: no retry is offered. Fewer people can help only when there were
+      // several.
+      debugPrint('[AddMember] Circle full');
+      if (mounted) setState(() => _isAdding = false);
+      messenger.showSnackBar(
+        longMessageSnackBar(
+          navigatorContext,
+          keyPackages.length == 1
+              ? l10n.addMemberCircleFull
+              : l10n.addMemberCircleFullSeveral,
+          error: true,
+        ),
+      );
     } on CircleServiceException catch (_) {
       debugPrint('[AddMember] Service error');
       refused();

@@ -540,6 +540,34 @@ void main() {
     );
 
     test(
+      'a circle this device was removed from is never sealed or sent for, '
+      'while its sibling is',
+      () async {
+        final eligible = circleFixture(seed: 1);
+        final harness = await BackgroundTaskHarness.start(
+          circles: [
+            circleFixture(seed: 6, engineState: CircleEngineStateFfi.removed),
+            eligible,
+          ],
+        );
+
+        await harness.tick(DateTime.now());
+
+        expect(
+          harness.manager.sealCalls.map((c) => c.mlsGroupId),
+          [eligible.circle.mlsGroupId],
+          reason: 'nothing is sealed for a circle this device is out of, on '
+              'the background plane as on the foreground one',
+        );
+        expect(harness.relay.published, hasLength(1));
+        expect(
+          harness.handler.dueTrackerForTest.nextDueForTest.keys,
+          [scheduleKeyOf(eligible)],
+        );
+      },
+    );
+
+    test(
       'a circle MDK halted is never published to, while its sibling is',
       () async {
         // Read from the circle row on every cycle: MDK persists the halt, so

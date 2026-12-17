@@ -16,6 +16,7 @@ library;
 
 import 'dart:async';
 
+import 'package:fake_async/fake_async.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:geolocator/geolocator.dart' as geo;
@@ -27,6 +28,7 @@ import 'package:mockito/annotations.dart';
 import 'package:mockito/mockito.dart';
 import 'package:plugin_platform_interface/plugin_platform_interface.dart';
 
+import '../helpers/log_capture.dart';
 import '../mocks/fake_ios_location_source.dart';
 import 'geolocator_location_service_test.mocks.dart';
 
@@ -123,6 +125,7 @@ void main() {
       profile: IosLocationProfile.best,
       authorization: 'authorizedAlways',
       backgrounded: true,
+      launchedForLocation: false,
     );
 
     setUp(() {
@@ -252,11 +255,11 @@ void main() {
       // The platform behaviour these tests are written against: Android's
       // `Activity.requestPermissions` refuses a second request while one is
       // pending — it logs "Can request only one set of permissions at a
-      // time" and dispatches an EMPTY grant result, which geolocator drops
-      // without invoking any callback. The second call has already
-      // overwritten the plugin's single result-callback slot, so the real
-      // answer goes to whichever caller asked LAST and the other Dart
-      // future is never completed at all.
+      // time" and dispatches an EMPTY grant result. The second call has
+      // already overwritten the plugin's single result-callback slot, and
+      // geolocator clears that slot as it drops the empty result without
+      // invoking any callback, so the real answer reaches no caller and
+      // neither Dart future is ever completed.
       //
       // Two callers racing is the normal case, not a corner: a publish tick
       // and a map read both run the access gate, and onboarding calls the
@@ -292,8 +295,8 @@ void main() {
         () async {
           stubDeniedRead();
 
-          // Faithful model of the plugin: one callback slot, so only the
-          // caller that registered LAST is ever answered.
+          // Model of the plugin's one callback slot: at most the caller
+          // that registered LAST is ever answered.
           final pending = <Completer<geo.LocationPermission>>[];
           when(mockGeolocator.requestPermission()).thenAnswer((_) {
             final completer = Completer<geo.LocationPermission>();
@@ -1579,6 +1582,23 @@ void main() {
             iosSource: fakeIos,
           );
 
+      test("the native session's location-launch reports reach the shell "
+          'on iOS, and never elsewhere', () async {
+        final onIos = <void>[];
+        final elsewhere = <void>[];
+        final subs = [
+          serviceFor().locationLaunches.listen(onIos.add),
+          serviceFor(isIOS: false).locationLaunches.listen(elsewhere.add),
+        ];
+        addTearDown(() => Future.wait(subs.map((s) => s.cancel())));
+
+        fakeIos.launches.add(null);
+        await pumpEventQueue();
+
+        expect(onIos, hasLength(1));
+        expect(elsewhere, isEmpty);
+      });
+
       void stubAccessGranted() {
         when(
           mockGeolocator.isLocationServiceEnabled(),
@@ -2124,10 +2144,11 @@ void main() {
         //
         // BOTH caches are empty, which is the state a post-termination
         // relaunch is IN — the native cache does not survive termination and
-        // no stream has run in this process. `INV-L-IOS-WAKES-RECEIVE-ONLY`
-        // says such a process cannot publish; a branch that falls through to
-        // the one-shot when it finds no cached fix made that a coincidence of
-        // what happened to be in memory.
+        // no stream has run in this process. Such a process publishes only a
+        // Best fix from Haven's own session
+        // (`INV-L-IOS-RELAUNCH-RESUMES-ONLY-UNDER-ALWAYS-AND-CURRENT-CONSENT`);
+        // a branch that falls through to the one-shot when it finds no cached
+        // fix made that a coincidence of what happened to be in memory.
         final service = serviceFor()..foregroundActive = true;
         stubAccessGranted();
         fakeIos
@@ -2182,6 +2203,289 @@ void main() {
             locationSettings: anyNamed('locationSettings'),
           ),
         ).called(1);
+      });
+
+      // OD-R1: a process iOS launched into the background for a location
+      // event publishes the next Best fix of the session MapShell starts for
+      // it, never a plugin one-shot, and waits for it no longer than the
+      // burst's own window.
+      group('a location relaunch', () {
+        const launchedStatus = IosLocationStreamStatus(
+          running: true,
+          allowsBackgroundLocationUpdates: true,
+          showsBackgroundLocationIndicator: false,
+          profile: IosLocationProfile.best,
+          authorization: 'authorizedAlways',
+          backgrounded: true,
+          launchedForLocation: true,
+        );
+
+        void verifyNoOneShot() => verifyNever(
+          mockGeolocator.getCurrentPosition(
+            locationSettings: anyNamed('locationSettings'),
+          ),
+        );
+
+        /// Starts [call] and reports, through the returned getters, whether
+        /// it has settled and how.
+        ({bool Function() settled, Object? Function() error, Position? Function() value})
+        track(Future<Position> call) {
+          var settled = false;
+          Object? error;
+          Position? value;
+          call.then(
+            (p) {
+              settled = true;
+              value = p;
+            },
+            onError: (Object e) {
+              settled = true;
+              error = e;
+            },
+          );
+          return (
+            settled: () => settled,
+            error: () => error,
+            value: () => value,
+          );
+        }
+
+        test('an ordinary backgrounded process refuses AT ONCE, even with a '
+            'live background session', () {
+          fakeAsync((async) {
+            final service = serviceFor()..foregroundActive = false;
+            stubAccessGranted();
+            service
+                .getLocationStream(backgroundSharingEnabled: true)
+                .listen((_) {});
+            fakeIos.statusValue = backgroundedStatus;
+
+            final call = track(service.getCurrentLocation());
+            async.flushMicrotasks();
+
+            expect(call.settled(), isTrue, reason: 'it waited for a fix');
+            expect(call.error(), isA<LocationServiceException>());
+            verifyNoOneShot();
+          });
+        });
+
+        test('waits for its background session\'s next fix and serves that '
+            'fix', () {
+          fakeAsync((async) {
+            final service = serviceFor()..foregroundActive = false;
+            stubAccessGranted();
+            fakeIos.statusValue = launchedStatus;
+            service.startBackgroundLaunchSession(backgroundSharingEnabled: true);
+
+            final call = track(service.getCurrentLocation());
+            async.elapse(const Duration(seconds: 5));
+            expect(call.settled(), isFalse, reason: 'premise: still waiting');
+            fakeIos.session.add(
+              Position(
+                latitude: 47.25,
+                longitude: 8.5,
+                timestamp: DateTime.now(),
+                accuracy: 4,
+              ),
+            );
+            async.flushMicrotasks();
+
+            expect(call.value()?.latitude, 47.25);
+            expect(call.value()?.longitude, 8.5);
+            verifyNoOneShot();
+          });
+        });
+
+        test('refuses once kOneShotLocationTimeout passes with no fix, never '
+            'reaching the one-shot', () {
+          fakeAsync((async) {
+            final service = serviceFor()..foregroundActive = false;
+            stubAccessGranted();
+            fakeIos.statusValue = launchedStatus;
+            service.startBackgroundLaunchSession(backgroundSharingEnabled: true);
+
+            final call = track(service.getCurrentLocation());
+            async.elapse(
+              kOneShotLocationTimeout - const Duration(milliseconds: 100),
+            );
+            expect(call.settled(), isFalse, reason: 'gave up early');
+            async.elapse(const Duration(milliseconds: 100));
+
+            expect(call.error(), isA<LocationServiceException>());
+            verifyNoOneShot();
+          });
+        });
+
+        test('refuses at once when its session was refused natively', () {
+          fakeAsync((async) {
+            final service = serviceFor()..foregroundActive = false;
+            stubAccessGranted();
+            fakeIos.statusValue = launchedStatus;
+            service.startBackgroundLaunchSession(backgroundSharingEnabled: true);
+            fakeIos.session
+              ..addError(PlatformException(code: 'background_start_refused'))
+              ..close();
+            async.flushMicrotasks();
+
+            final call = track(service.getCurrentLocation());
+            async.flushMicrotasks();
+
+            expect(call.settled(), isTrue, reason: 'a refused start hung');
+            expect(call.error(), isA<LocationServiceException>());
+            verifyNoOneShot();
+          });
+        });
+
+        test('a session that fails mid-wait ends the wait at once', () {
+          fakeAsync((async) {
+            final service = serviceFor()..foregroundActive = false;
+            stubAccessGranted();
+            fakeIos.statusValue = launchedStatus;
+            service.startBackgroundLaunchSession(backgroundSharingEnabled: true);
+            final call = track(service.getCurrentLocation());
+            async.elapse(const Duration(seconds: 1));
+
+            fakeIos.session.addError(PlatformException(code: 'denied'));
+            async.flushMicrotasks();
+
+            expect(call.error(), isA<LocationServiceException>());
+          });
+        });
+
+        test('startBackgroundLaunchSession starts the native session '
+            'background-capable with no provider listener, and arms the '
+            'stationary dwell', () async {
+          final service = serviceFor()..foregroundActive = false;
+          stubAccessGranted();
+          fakeIos.foregroundCalls.clear();
+
+          service.startBackgroundLaunchSession(backgroundSharingEnabled: true);
+
+          expect(fakeIos.listenArguments, [true]);
+          expect(
+            fakeIos.foregroundCalls.last,
+            isFalse,
+            reason: 'positions() reset the controller to Best, and the dwell '
+                'was not re-applied: a backgrounded session stranded at Best',
+          );
+          final fix = asPosition(positionAt(DateTime.now()));
+          fakeIos.session.add(fix);
+          await Future<void>.delayed(Duration.zero);
+          fakeIos.statusValue = launchedStatus;
+          expect((await service.getCurrentLocation()).latitude, fix.latitude);
+          verifyNoOneShot();
+        });
+
+        test('startBackgroundLaunchSession does nothing with background '
+            'sharing off, or off iOS', () {
+          serviceFor().startBackgroundLaunchSession(
+            backgroundSharingEnabled: false,
+          );
+          serviceFor(
+            isIOS: false,
+          ).startBackgroundLaunchSession(backgroundSharingEnabled: true);
+          expect(fakeIos.listenArguments, isEmpty);
+        });
+
+        test('startBackgroundLaunchSession replaces a foreground-intent '
+            'session with a background-capable one', () {
+          final service = serviceFor();
+          service.getLocationStream().listen((_) {});
+
+          service.startBackgroundLaunchSession(backgroundSharingEnabled: true);
+
+          expect(fakeIos.listenArguments, [false, true]);
+          expect(fakeIos.cancels, 1);
+        });
+
+        test('startBackgroundLaunchSession leaves a live background-capable '
+            'session alone', () {
+          final service = serviceFor();
+          service
+              .getLocationStream(backgroundSharingEnabled: true)
+              .listen((_) {});
+
+          service.startBackgroundLaunchSession(backgroundSharingEnabled: true);
+
+          expect(fakeIos.listenArguments, [true]);
+          expect(fakeIos.cancels, 0, reason: 'the keep-alive was torn down');
+        });
+
+        test('suspendStream releases a background-launch session that has no '
+            'outer listener (the opt-out watcher)', () {
+          fakeAsync((async) {
+            final service = serviceFor()..foregroundActive = false;
+            stubAccessGranted();
+            fakeIos.statusValue = launchedStatus;
+            service.startBackgroundLaunchSession(backgroundSharingEnabled: true);
+
+            service.suspendStream();
+            expect(fakeIos.cancels, 1, reason: 'withdrawn consent kept GPS on');
+
+            final call = track(service.getCurrentLocation());
+            async.flushMicrotasks();
+            expect(call.error(), isA<LocationServiceException>());
+          });
+        });
+
+        test('an opt-out mid-wait ends the wait at once', () {
+          fakeAsync((async) {
+            final service = serviceFor()..foregroundActive = false;
+            stubAccessGranted();
+            fakeIos.statusValue = launchedStatus;
+            service.startBackgroundLaunchSession(backgroundSharingEnabled: true);
+            final call = track(service.getCurrentLocation());
+            async.elapse(const Duration(seconds: 1));
+
+            service.suspendStream();
+            async.flushMicrotasks();
+
+            expect(call.error(), isA<LocationServiceException>());
+          });
+        });
+
+        test('the next foreground getLocationStream replaces the '
+            'background-launch session', () {
+          final service = serviceFor();
+          service.startBackgroundLaunchSession(backgroundSharingEnabled: true);
+
+          service
+              .getLocationStream(backgroundSharingEnabled: true)
+              .listen((_) {});
+
+          expect(fakeIos.listenArguments, [true, true]);
+          expect(fakeIos.cancels, 1, reason: 'two native sessions at once');
+        });
+
+        test('Rule 15: the no-fix line names no coordinate', () {
+          final logs = LogCapture.install();
+          fakeAsync((async) {
+            final service = serviceFor()..foregroundActive = false;
+            stubAccessGranted();
+            fakeIos
+              ..statusValue = launchedStatus
+              // A distinctive coordinate in hand but too old to serve, so
+              // the wait — and its line — is reached with it present.
+              ..nativeLastBestFix = Position(
+                latitude: 61.234567,
+                longitude: -149.876543,
+                timestamp: DateTime.now().subtract(const Duration(hours: 1)),
+                accuracy: 3,
+              );
+            service.startBackgroundLaunchSession(backgroundSharingEnabled: true);
+            final call = track(service.getCurrentLocation());
+            async.elapse(kOneShotLocationTimeout);
+            expect(call.error(), isA<LocationServiceException>());
+          });
+          logs
+            ..assertContains('[Location] background launch: no fix')
+            ..assertNoNeedles([
+              '61.234567',
+              '-149.876543',
+              '61.23',
+              '149.87',
+            ]);
+        });
       });
     });
 
@@ -2557,7 +2861,8 @@ void main() {
           // caches are empty by design, so "no last-known fix" is not an edge
           // case — it is the state the relaunched process is in, and the
           // one-shot the fall-through reached is a publish input
-          // INV-L-IOS-WAKES-RECEIVE-ONLY says cannot exist there. It also
+          // INV-L-IOS-RELAUNCH-RESUMES-ONLY-UNDER-ALWAYS-AND-CURRENT-CONSENT
+          // says cannot exist there. It also
           // could never have delivered: its CLLocationManager has no
           // background capability, so the "final attempt" was a 30 s stall
           // ending in the same exception.
@@ -3836,6 +4141,119 @@ void main() {
           },
         );
       });
+
+      group('the display-only cached position', () {
+        void stubLastKnown(geo.Position? position) {
+          when(
+            mockGeolocator.getLastKnownPosition(),
+          ).thenAnswer((_) async => position);
+        }
+
+        for (final permission in [
+          geo.LocationPermission.whileInUse,
+          geo.LocationPermission.always,
+        ]) {
+          test('is the platform cache when the permission is '
+              '${permission.name}, read without a prompt', () async {
+            stubPermission(permission);
+            stubLastKnown(lastKnownFix());
+            final service = serviceFor(isIOS: false);
+
+            final position = await service.lastKnownPositionForDisplay();
+
+            expect(position?.latitude, 30);
+            expect(position?.longitude, 40);
+            verifyInOrder([
+              mockGeolocator.checkPermission(),
+              mockGeolocator.getLastKnownPosition(),
+            ]);
+            verifyNever(mockGeolocator.requestPermission());
+          });
+        }
+
+        for (final permission in [
+          geo.LocationPermission.denied,
+          geo.LocationPermission.deniedForever,
+          geo.LocationPermission.unableToDetermine,
+        ]) {
+          test('is nothing, and the cache is not read, when the permission '
+              'is ${permission.name} — and it does not ask for it', () async {
+            stubPermission(permission);
+            final service = serviceFor(isIOS: false);
+
+            expect(await service.lastKnownPositionForDisplay(), isNull);
+
+            verifyNever(mockGeolocator.getLastKnownPosition());
+            verifyNever(mockGeolocator.requestPermission());
+          });
+        }
+
+        test('an empty cache is not an access loss: the warm stream fix a '
+            'publish would be served from survives it', () async {
+          final service = await serviceWithWarmCache(isIOS: false);
+          expect(service.hasFreshStreamFix(), isTrue);
+          stubPermission(geo.LocationPermission.whileInUse);
+          // The answer after a reboot — and the one the app-op probe reads as
+          // "access withdrawn" before dropping the cache.
+          stubLastKnown(null);
+
+          expect(await service.lastKnownPositionForDisplay(), isNull);
+
+          expect(
+            service.hasFreshStreamFix(),
+            isTrue,
+            reason:
+                'looking at an empty cache to draw a marker dropped the '
+                'fix the next publish would have been served from',
+          );
+        });
+
+        test('what it returns is kept nowhere a publish reads from', () async {
+          stubAccessGranted();
+          stubLastKnown(lastKnownFix());
+          stubOneShot(oneShotFix);
+          final service = serviceFor(isIOS: false);
+          final plugin = StreamController<geo.Position>();
+          addTearDown(plugin.close);
+          when(
+            mockGeolocator.getPositionStream(
+              locationSettings: anyNamed('locationSettings'),
+            ),
+          ).thenAnswer((_) => plugin.stream);
+          final streamed = <Position>[];
+          final subscription = service.getLocationStream().listen(streamed.add);
+          addTearDown(subscription.cancel);
+
+          final shown = await service.lastKnownPositionForDisplay();
+          await Future<void>.delayed(Duration.zero);
+
+          expect(shown?.latitude, 30);
+          // Not the stream the motion trigger and the map's fix listen to.
+          expect(streamed, isEmpty);
+          // Not the stream cache.
+          expect(service.hasFreshStreamFix(), isFalse);
+          // So the publish path's own read still goes to the platform for a
+          // fresh fix, and gets that one.
+          final published = await service.getCurrentLocation();
+          expect(published.latitude, oneShotFix.latitude);
+          expect(published.longitude, oneShotFix.longitude);
+        });
+
+        test('is nothing on iOS, and touches neither the plugin nor the '
+            'native session', () async {
+          final service = serviceFor();
+          // The iOS session's stored Best fix is a publish input; a fresh one
+          // sitting there must not come back as a display seed.
+          fakeIos.nativeLastBestFix = asPosition(lastKnownFix());
+          stubPermission(geo.LocationPermission.always);
+
+          expect(await service.lastKnownPositionForDisplay(), isNull);
+
+          verifyNever(mockGeolocator.checkPermission());
+          verifyNever(mockGeolocator.getLastKnownPosition());
+          verifyNever(mockGeolocator.requestPermission());
+        });
+      });
     });
 
     group('position conversion', () {
@@ -4132,6 +4550,23 @@ void main() {
         );
       },
     );
+
+    test('the display-only cached position takes that route too', () async {
+      final platform = _RoutingRecorderPlatform(lastKnown: fixAt(30));
+      final service = serviceOn(platform);
+
+      final shown = await service.lastKnownPositionForDisplay();
+
+      expect(shown?.latitude, 30);
+      expect(
+        platform.lastKnownRoutes,
+        [true],
+        reason:
+            'the provisional marker was read from the GMS fused client: '
+            'a location request to Google that the rest of this service '
+            'deliberately never makes',
+      );
+    });
 
     test('the cold-chain fallback takes that route too', () async {
       final platform = _RoutingRecorderPlatform(lastKnown: fixAt(30));

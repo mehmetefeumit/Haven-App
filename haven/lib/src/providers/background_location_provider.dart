@@ -51,7 +51,8 @@ const Duration kConsentArmBound = Duration(seconds: 5);
 
 /// Notifier for the background sharing preference.
 ///
-/// Loads the persisted value on construction (defaulting to `false`)
+/// Loads the persisted value on construction (reading `false` until then,
+/// unless it was started at the stored consent — the constructor's `seed`)
 /// and exposes a setter that writes through to [SharedPreferences].
 class BackgroundSharingNotifier extends StateNotifier<bool> {
   /// Creates a [BackgroundSharingNotifier].
@@ -73,12 +74,19 @@ class BackgroundSharingNotifier extends StateNotifier<bool> {
   /// Production callers omit them and receive the platform-appropriate
   /// services from the `create*` factories and the real [Platform.isIOS]
   /// value.
+  ///
+  /// [seed] is the state until the load settles it: the stored consent
+  /// ([storedBackgroundConsent]) on Android, where [backgroundSharingProvider]
+  /// has the preferences `main()` loaded, and `false` everywhere else. Never
+  /// `true` on iOS: there the state may read on only once the load has armed
+  /// the native session.
   BackgroundSharingNotifier({
     EnsurePermissionsFn? ensurePermissions,
     bool? isAndroid,
     IosLocationAuthService? iosLocationAuth,
     IosBackgroundSessionService? iosBackgroundSession,
     bool? isIOS,
+    bool seed = false,
   }) : _ensurePermissions =
            ensurePermissions ?? BackgroundLocationManager.ensurePermissions,
        _isAndroid = isAndroid ?? Platform.isAndroid,
@@ -86,13 +94,14 @@ class BackgroundSharingNotifier extends StateNotifier<bool> {
        _iosBackgroundSession =
            iosBackgroundSession ?? createIosBackgroundSessionService(),
        _isIOS = isIOS ?? Platform.isIOS,
-       super(false) {
+       super(seed) {
     unawaited(_load().whenComplete(_markLoaded));
     loaded = _loaded.future;
   }
 
   /// Completes once the persisted consent has been read into [state] (or the
-  /// read has failed, leaving it `false`) — or [kConsentArmBound] after the
+  /// read has failed, leaving it `false` whatever it was started at) — or
+  /// [kConsentArmBound] after the
   /// iOS session arm began, if the platform has not answered it by then: the
   /// state still reads `false`, so a pause waiting on this takes the branch
   /// that stops everything rather than wait on a call that may never answer.
@@ -191,6 +200,9 @@ class BackgroundSharingNotifier extends StateNotifier<bool> {
       state = enabled;
     } on Object catch (e) {
       debugPrint('[BackgroundSharing] load failed: ${e.runtimeType}');
+      // Fail closed: a consent this load could not confirm does not stand.
+      // (A notifier disposed mid-load lands here too, with no state to set.)
+      if (mounted) state = false;
     }
   }
 
@@ -330,18 +342,53 @@ class BackgroundSharingNotifier extends StateNotifier<bool> {
   }
 }
 
+/// The preferences `main()` loaded before `runApp`; `null` where the app is
+/// built without it (a test, an integration-test target).
+///
+/// Held so [backgroundSharingProvider] can read the stored consent in the
+/// turn it is built in, which `SharedPreferences.getInstance()` cannot give.
+final launchPreferencesProvider = Provider<SharedPreferences?>((_) => null);
+
+/// The consent [prefs] holds, as [BackgroundSharingNotifier]'s load settles
+/// it: background sharing on AND the background disclosure accepted. `false`
+/// when either cannot be read.
+bool storedBackgroundConsent(SharedPreferences prefs) {
+  try {
+    return (prefs.getBool(kBackgroundSharingKey) ?? false) &&
+        (prefs.getBool(kLocationDisclosureBackgroundAcceptedKey) ?? false);
+  } on Object {
+    return false;
+  }
+}
+
 /// Provider exposing whether background location sharing is enabled.
 ///
-/// Defaults to `false` (opt-in). The value is persisted across app restarts.
+/// Opt-in, and persisted across app restarts. Until the load settles it, it
+/// reads `false` — except on Android under `main()`, where it starts at the
+/// stored consent, so the position stream built in the same turn is not
+/// started for `false` and started again a turn later. Not on iOS: the load
+/// arms the native session before the state reads on.
 final backgroundSharingProvider =
     StateNotifierProvider<BackgroundSharingNotifier, bool>((ref) {
+      final launchPrefs = ref.read(platformIsAndroidProvider)
+          ? ref.read(launchPreferencesProvider)
+          : null;
       // Wire the iOS bridges through the graph so overriding their service
       // providers also affects this notifier.
       return BackgroundSharingNotifier(
         iosLocationAuth: ref.read(iosLocationAuthServiceProvider),
         iosBackgroundSession: ref.read(iosBackgroundSessionServiceProvider),
+        // Read now, from the cache the load reads a turn later.
+        seed: launchPrefs != null && storedBackgroundConsent(launchPrefs),
       );
     });
+
+/// Completes once [BackgroundSharingNotifier.loaded] has: until then the
+/// toggle reads its initial value — `false`, or on Android under `main()` the
+/// stored consent — which the load has yet to confirm.
+final backgroundSharingLoadedProvider = FutureProvider<void>(
+  (ref) => ref.watch(backgroundSharingProvider.notifier).loaded,
+);
 
 /// Test seam: exposes [Platform.isAndroid] as an overridable provider so that
 /// [backgroundServiceLifecycleProvider] can be exercised on non-Android
@@ -442,17 +489,22 @@ final backgroundServiceLifecycleProvider = Provider<void>((ref) {
   final isAndroid = ref.watch(platformIsAndroidProvider);
   if (!isAndroid) return;
 
+  // Nothing acts on the toggle before the persisted consent is read: an
+  // initial `false` would stop a service a boot, an update or a swipe-away
+  // left running, and that stop is what the next boot obeys.
+  if (!ref.watch(backgroundSharingLoadedProvider).hasValue) return;
+
   final enabled = ref.watch(backgroundSharingProvider);
   final identityAsync = ref.watch(identityProvider);
 
   // Resolve the injectable service functions (start/stop).
   final fns = ref.watch(backgroundServiceFunctionsProvider);
 
-  // Tear down the service when the provider is disposed (app shut
-  // down, identity removed, toggle flipped off, etc.).
-  ref.onDispose(() {
-    unawaited(fns.stop());
-  });
+  // No stop on dispose: Riverpod disposes before EVERY rebuild, so a stop
+  // here killed the service on each identity reload and, in the build where
+  // sharing and identity first both hold, ran right behind this build's own
+  // start. Toggle-off and no-identity stop below; app shutdown must not stop
+  // the service at all.
 
   // Fix 5: Do not change service state during a transient identity reload.
   // ref.invalidate(identityProvider) briefly produces AsyncLoading before
@@ -506,7 +558,7 @@ final backgroundServiceLifecycleProvider = Provider<void>((ref) {
   //
   // Known interaction, bounded elsewhere: a resume also runs the MLS session
   // handover, and this re-assert can land inside `requestSessionHandover`'s
-  // stop-then-poll window — restarting the service it is waiting to see gone,
+  // stop-then-wait window — restarting the service it is waiting to see gone,
   // so the handover reports `timedOut` and the foreground open fails. The
   // recovery is the force-release-and-retry on that path (unit A), not a
   // narrower re-assert here: skipping the re-assert while a handover is in
@@ -521,14 +573,11 @@ final backgroundServiceLifecycleProvider = Provider<void>((ref) {
   WidgetsBinding.instance.addObserver(resumeReassert);
   ref.onDispose(() => WidgetsBinding.instance.removeObserver(resumeReassert));
 
-  // M7-C: register the WorkManager periodic catch-up floor alongside the FGS.
-  // registerBackgroundCatchup() self-no-ops when backgroundCatchupEnabled is
-  // false (compile-time const), so this call is INERT on the current build.
-  // When the flag flips in M7-E, this registers the ~15-min periodic task
-  // that fires only when the FGS is dead (floor, not replacement).
-  // Fire-and-forget: WorkManager registration is idempotent
-  // (ExistingPeriodicWorkPolicy.keep) and does not need to complete before
-  // the provider returns.
+  // M7: the WorkManager catch-up floor (~15 min, receive-only, runs only
+  // while the FGS is dead); this call also stores its dispatcher. KEEP makes
+  // it idempotent; every task start re-arms it too
+  // (BackgroundLocationTaskHandler.onStart), because a run that reads the
+  // user's Stop cancels it and this body may not run again in this isolate.
   unawaited(registerBackgroundCatchup());
 });
 

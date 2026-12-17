@@ -98,20 +98,27 @@
 #
 # Checks 1-13 are milestone-independent (true whether the feature is inert or
 # live). Checks 14a-14i pin the RELEASED state so a regression cannot silently
-# RE-INERT a shipped feature (flag flipped back, RebootReceiver re-disabled,
-# autoRunOnBoot dropped, the bootstrap reverted to the stub, an arming call-site
-# deleted, or the persistent live-sync engine turned back off) without turning
-# this gate red. On an intentional M7-E rollback (plan §7) checks
-# 14a/14c/14e/14f/14g/14h/14i are reverted together with the code they pin; on an
-# intentional live-sync rollback (M11 plan §8) 14b is reverted with the
-# `defaultValue: false` it pins. 14d is rollback-independent. `liveSyncEnabled`
+# RE-INERT a shipped feature (flag flipped back, the boot/update receiver
+# removed, the bootstrap reverted to the stub, an arming call-site deleted, or
+# the persistent live-sync engine turned back off) without turning this gate
+# red. On an intentional M7-E rollback (plan §7) checks 14a/14f/14g/14h/14i are
+# reverted together with the code they pin; on an intentional live-sync
+# rollback (M11 plan §8) 14b is reverted with the `defaultValue: false` it
+# pins. 14d is rollback-independent. Checks 14c, 14e and 14j-14t pin the
+# Android boot/update resume (owner-directed 2026-11-26, OD-R2/OD-R3):
+# BootResumeReceiver in place of the plugin's RebootReceiver, the resume rule's
+# preference keys, the notice's fixed text, and the system-start gate ahead of
+# every bit of work in the foreground-service task, and the resume watchdog;
+# and the user's Stop (owner-directed 2026-12-11/12) in every run (14p), the
+# shutdown proof (14q), the catch-up's refusal (14r), the notice's one way out
+# (14s) and the catch-up's re-arm at a task start (14t). `liveSyncEnabled`
 # defaults to `true` since M11 Phase B (the persistent live-sync engine is LIVE
 # in production) and is pinned by 14b — a `bool.fromEnvironment('HAVEN_LIVE_SYNC',
 # defaultValue: true)` const.
 #
 # Usage:
 #   check_m7_native_wake_guards.sh              # check the repo
-#   check_m7_native_wake_guards.sh --self-test  # hermetic fixtures, checks 9b + 10
+#   check_m7_native_wake_guards.sh --self-test  # hermetic fixtures, checks 9b, 10, 13 + 14i
 #
 # Exit codes:
 #   0  all checks pass
@@ -133,6 +140,7 @@ MANIFEST="${REPO_ROOT}/haven/android/app/src/main/AndroidManifest.xml"
 SLC="${REPO_ROOT}/haven/ios/Runner/HavenSLCHandler.swift"
 BGT="${REPO_ROOT}/haven/ios/Runner/HavenBGTaskHandler.swift"
 APPDELEGATE="${REPO_ROOT}/haven/ios/Runner/AppDelegate.swift"
+SCENEDELEGATE="${REPO_ROOT}/haven/ios/Runner/SceneDelegate.swift"
 PLIST="${REPO_ROOT}/haven/ios/Runner/Info.plist"
 PUBSPEC="${REPO_ROOT}/haven/pubspec.yaml"
 IOS_DIR="${REPO_ROOT}/haven/ios/Runner"
@@ -146,6 +154,21 @@ KOTLIN_DIR="${REPO_ROOT}/haven/android/app/src/main/kotlin/com/oblivioustech/hav
 WAKE_LOCK_KT="${KOTLIN_DIR}/PublishWakeLock.kt"
 HAVEN_APP_KT="${KOTLIN_DIR}/HavenApplication.kt"
 WAKE_LOCK_DART="${REPO_ROOT}/haven/lib/src/services/publish_wake_lock.dart"
+BOOT_RESUME_KT="${KOTLIN_DIR}/BootResume.kt"
+RESUME_RULE_KT="${KOTLIN_DIR}/ResumeRule.kt"
+BOOT_RECEIVER_KT="${KOTLIN_DIR}/BootResumeReceiver.kt"
+RESUME_NOTICE_KT="${KOTLIN_DIR}/ResumeNotice.kt"
+BG_LOCATION_KT="${KOTLIN_DIR}/BackgroundLocation.kt"
+RESUME_WATCHDOG_KT="${KOTLIN_DIR}/ResumeWatchdog.kt"
+SYSTEM_RESTRICTIONS_KT="${KOTLIN_DIR}/SystemRestrictions.kt"
+SHUTDOWN_PROOF_KT="${KOTLIN_DIR}/ShutdownProof.kt"
+CATCHUP_GATE_KT="${KOTLIN_DIR}/CatchupStopGate.kt"
+MAIN_ACTIVITY_KT="${KOTLIN_DIR}/MainActivity.kt"
+RESUME_GATE_DART="${REPO_ROOT}/haven/lib/src/services/background_resume_gate.dart"
+TASK_DART="${REPO_ROOT}/haven/lib/src/services/background_location_task.dart"
+LOCATION_CONSTS="${REPO_ROOT}/haven/lib/src/constants/location.dart"
+LOCALE_PROVIDER="${REPO_ROOT}/haven/lib/src/providers/locale_provider.dart"
+PUBSPEC_LOCK="${REPO_ROOT}/haven/pubspec.lock"
 
 FAILED=0
 fail() {
@@ -1311,10 +1334,980 @@ SWIFT
   printf '\033[1;34m[check_m7_native_wake_guards]\033[0m OK: check 10 self-test passed (%d fixtures).\n' "${checked}"
 }
 
+# --- checks 13 and 14i, factored so --self-test can drive them -------------
+# Each returns 1 on a violation (reported through `fail`, so the main run's
+# FAILED latches too) and 0 otherwise.
+
+# 13 (stream handler). The location stream handler holds every coordinate the
+# device produces, so it has no network API and no native→Dart trigger but
+# one: `notifyLocationLaunch()`'s payload-free `invokeMethod("locationLaunch",
+# arguments: nil)`, which tells Dart a location launch began (OD-R1, D4
+# owner-directed 2026-11-28) and carries nothing — Dart answers by re-reading
+# status(). Exactly once, there, with nil arguments: a second invoke, one
+# with a payload, or one anywhere else is a second wake→work trigger outside
+# the payload-free runCatchup chokepoint (check 12).
+check_stream_handler_no_publish() { # <HavenLocationStreamHandler.swift>
+  local sh="$1" view surface admitted notify
+  view="$(code_view "$sh")"
+  surface="$(grep -nE 'URLSession|URLRequest|NWConnection|NWListener|NWBrowser|CFStream|URLSessionWebSocketTask|invokeMethod\(' <<<"$view" |
+    grep -vE '^[0-9]+: *channel\?\.invokeMethod\("locationLaunch", arguments: nil\)$' || true)"
+  admitted="$(grep -cE '^ *channel\?\.invokeMethod\("locationLaunch", arguments: nil\)$' <<<"$view" || true)"
+  notify="$(fn_slice 'func notifyLocationLaunch()' "$sh")"
+  if [[ -n "$surface" ]]; then
+    fail "$(basename "$sh") gained a network API or a native→Dart invoke: ${surface} — the location stream handler holds every coordinate the device produces and must have NO publish site. It reaches Dart through the event sink, its channel replies and the one payload-free locationLaunch nudge only; a networking call would publish from native code that no Dart consent gate can see, and any other invokeMethod would be a second wake→work trigger outside the payload-free runCatchup chokepoint (check 12)"
+    return 1
+  fi
+  if [[ "$admitted" != "1" ]] || ! grep -qF 'invokeMethod("locationLaunch", arguments: nil)' <<<"$notify"; then
+    fail "check 13: $(basename "$sh") must invoke 'locationLaunch' exactly once, payload-free, inside notifyLocationLaunch() (found ${admitted}) — Dart's start-up may already have read status() when a location launch is recognised, and nothing else tells it; anywhere else the nudge fires on what is not a launch"
+    return 1
+  fi
+  return 0
+}
+
+# 13 (scene delegate). The handlers live on AppDelegate: a scene delegate
+# lives and dies with its scene and does not exist at all on a scene-less
+# location or BGTask launch, so a handler it held or built would be missing
+# exactly when a background launch needs it.
+check_scene_delegate_holds_no_handler() { # <SceneDelegate.swift>
+  local view hits
+  view="$(code_view "$1")"
+  if ! grep -qE 'class +SceneDelegate\b' <<<"$view"; then
+    fail "check 13: $(basename "$1") declares no SceneDelegate class — this absence scan has no subject"
+    return 1
+  fi
+  hits="$(grep -nE '\b(let|var) +[A-Za-z_]*Handler\b|Haven[A-Za-z]*Handler\(' <<<"$view" || true)"
+  if [[ -n "$hits" ]]; then
+    fail "check 13: $(basename "$1") holds or builds a handler: ${hits} — every handler is AppDelegate's stored property, because a scene delegate does not exist on a scene-less background launch and dies with its scene"
+    return 1
+  fi
+  return 0
+}
+
+# 14i. AppDelegate MUST re-arm SLC + BGTask on every backgrounding (A3) —
+#      closes the launch-arm-before-mirror-write lag for upgraders and
+#      same-session toggle-enablers. Under scenes UIKit sends the background
+#      transition to the scene delegate only, so the re-arm is
+#      AppDelegate.sceneDidEnterBackground() and SceneDelegate's
+#      sceneDidEnterBackground must reach it. Both at their own statement
+#      depth. (bg-publish 9c pins the hop too; this guard proves its own
+#      promise.)
+check_background_rearm() { # <AppDelegate.swift> <SceneDelegate.swift>
+  local rc=0 hook hop
+  _depth1() { awk "${LITERAL_FREE}"'
+    { d = depth; lfree = literal_free($0); depth += gsub(/[{]/, "&", lfree) - gsub(/[}]/, "&", lfree)
+      if (d == 1) { t = $0; sub(/^[ \t]+/, "", t); sub(/[ \t]+$/, "", t); print t } }'; }
+  hook="$(fn_slice 'func sceneDidEnterBackground()' "$1" | _depth1)"
+  grep -qxF 'slcHandler.startMonitoring()' <<<"$hook" ||
+    { fail "14i: AppDelegate.sceneDidEnterBackground() is missing or does not re-arm SLC (slcHandler.startMonitoring()) at its own statement depth — the iOS one-launch arming lag (A3) is not closed"; rc=1; }
+  grep -qxF 'bgTaskHandler.scheduleNextCatchup()' <<<"$hook" ||
+    { fail "14i: AppDelegate.sceneDidEnterBackground() is missing or does not re-arm the BGTask (bgTaskHandler.scheduleNextCatchup()) at its own statement depth — the iOS one-launch arming lag (A3) is not closed"; rc=1; }
+  hop="$(fn_slice 'override func sceneDidEnterBackground(' "$2" | _depth1)"
+  grep -qxF 'appDelegate.sceneDidEnterBackground()' <<<"$hop" ||
+    { fail "14i: SceneDelegate.sceneDidEnterBackground no longer reaches the app delegate's re-arm (appDelegate.sceneDidEnterBackground() at its own statement depth) — UIKit sends the backgrounding to the scene only, so A3 would never run"; rc=1; }
+  return "$rc"
+}
+
+EXPECTED_NATIVE_FIXTURES=18
+
+native_self_test() {
+  local tmp fails=0 checked=0
+  tmp="$(mktemp -d)"
+  # shellcheck disable=SC2064
+  trap "rm -rf '${tmp}'" RETURN
+
+  _native_case() { # <label> <want-rc> <check> <file>=<body>...
+    local label="$1" want="$2" fn="$3" got=0 arg
+    local -a paths=()
+    shift 3
+    checked=$(( checked + 1 ))
+    for arg in "$@"; do
+      printf '%s\n' "${arg#*=}" >"${tmp}/${arg%%=*}"
+      paths+=("${tmp}/${arg%%=*}")
+    done
+    ( "${fn}" "${paths[@]}" ) >/dev/null 2>&1 || got=$?
+    if [[ "${got}" -eq "${want}" ]]; then
+      printf '  \033[1;32mPASS\033[0m %s (rc=%d)\n' "${label}" "${got}"
+    else
+      printf '  \033[1;31mFAIL\033[0m %s (want rc=%d, got rc=%d)\n' \
+        "${label}" "${want}" "${got}" >&2
+      fails=1
+    fi
+  }
+
+  printf '\033[1;34m[check_m7_native_wake_guards]\033[0m self-test: checks 13 and 14i, the native scene shape\n'
+
+  local stream='final class HavenLocationStreamHandler: NSObject, FlutterStreamHandler {
+  private var channel: FlutterMethodChannel?
+
+  func register(with messenger: FlutterBinaryMessenger) {
+    let channel = FlutterMethodChannel(name: Self.channelName, binaryMessenger: messenger)
+    self.channel = channel
+    channel.setMethodCallHandler { call, result in result(nil) }
+  }
+
+  // Never invokeMethod("locationLaunch", arguments: lastBestFix): no payload.
+  func notifyLocationLaunch() {
+    channel?.invokeMethod("locationLaunch", arguments: nil)
+  }
+}'
+  local check=check_stream_handler_no_publish f=HavenLocationStreamHandler.swift
+  _native_case 'stream handler: today'"'"'s tree passes' 0 "$check" "$f=${stream}"
+  _native_case 'stream handler: a fully commented-out file FAILS' 1 "$check" \
+    "$f=$(sed 's|^|// |' <<<"${stream}")"
+  _native_case 'stream handler: a network API FAILS' 1 "$check" \
+    "$f=${stream/  func notifyLocationLaunch() \{/  func upload() { URLSession.shared.dataTask(with: URL(string: \"x\")!).resume() \}
+  func notifyLocationLaunch() \{}"
+  _native_case 'stream handler: the nudge carries a payload FAILS' 1 "$check" \
+    "$f=${stream/    channel?.invokeMethod(\"locationLaunch\", arguments: nil)/    channel?.invokeMethod(\"locationLaunch\", arguments: lastBestFix)}"
+  _native_case 'stream handler: a second invoke of another method FAILS' 1 "$check" \
+    "$f=${stream/    channel?.invokeMethod(\"locationLaunch\", arguments: nil)/    channel?.invokeMethod(\"locationLaunch\", arguments: nil)
+    channel?.invokeMethod(\"publishNow\", arguments: nil)}"
+  _native_case 'stream handler: the nudge sent twice FAILS' 1 "$check" \
+    "$f=${stream/    channel?.invokeMethod(\"locationLaunch\", arguments: nil)/    channel?.invokeMethod(\"locationLaunch\", arguments: nil)
+    channel?.invokeMethod(\"locationLaunch\", arguments: nil)}"
+  _native_case 'stream handler: the nudge gone FAILS' 1 "$check" \
+    "$f=${stream/    channel?.invokeMethod(\"locationLaunch\", arguments: nil)/    _ = channel}"
+  local moved="${stream/    channel?.invokeMethod(\"locationLaunch\", arguments: nil)/    _ = channel}"
+  _native_case 'stream handler: the nudge moved out of notifyLocationLaunch FAILS' 1 "$check" \
+    "$f=${moved/    channel.setMethodCallHandler \{ call, result in result(nil) \}/    channel.setMethodCallHandler \{ call, result in result(nil) \}
+    channel?.invokeMethod(\"locationLaunch\", arguments: nil)}"
+
+  local scene='class SceneDelegate: FlutterSceneDelegate {
+  private var privacyBlurView: UIVisualEffectView?
+
+  private var appDelegate: AppDelegate {
+    UIApplication.shared.delegate as! AppDelegate
+  }
+
+  override func sceneDidEnterBackground(_ scene: UIScene) {
+    super.sceneDidEnterBackground(scene)
+    appDelegate.sceneDidEnterBackground()
+  }
+}'
+  check=check_scene_delegate_holds_no_handler f=SceneDelegate.swift
+  _native_case 'scene delegate: today'"'"'s tree passes' 0 "$check" "$f=${scene}"
+  _native_case 'scene delegate: a file with no SceneDelegate class FAILS' 1 "$check" \
+    "$f=${scene/class SceneDelegate:/class RunnerSceneDelegate:}"
+  _native_case 'scene delegate: a held handler FAILS' 1 "$check" \
+    "$f=${scene/  private var privacyBlurView/  private let slcHandler = AppDelegate.sharedSLC
+  private var privacyBlurView}"
+  _native_case 'scene delegate: a handler built in a callback FAILS' 1 "$check" \
+    "$f=${scene/    appDelegate.sceneDidEnterBackground()/    appDelegate.sceneDidEnterBackground()
+    HavenBGTaskHandler().scheduleNextCatchup()}"
+
+  local app='@objc class AppDelegate: FlutterAppDelegate {
+  func sceneDidEnterBackground() {
+    slcHandler.startMonitoring()
+    bgTaskHandler.scheduleNextCatchup()
+  }
+}'
+  check=check_background_rearm
+  _native_case 're-arm: today'"'"'s tree passes' 0 "$check" "AppDelegate.swift=${app}" "SceneDelegate.swift=${scene}"
+  _native_case 're-arm: the scene callback gone FAILS' 1 "$check" "AppDelegate.swift=${app}" \
+    "SceneDelegate.swift=${scene/  override func sceneDidEnterBackground(_ scene: UIScene) \{
+    super.sceneDidEnterBackground(scene)
+    appDelegate.sceneDidEnterBackground()
+  \}
+/}"
+  _native_case 're-arm: the hop nested in a branch FAILS' 1 "$check" "AppDelegate.swift=${app}" \
+    "SceneDelegate.swift=${scene/    appDelegate.sceneDidEnterBackground()/    if scene.activationState == .background \{ appDelegate.sceneDidEnterBackground() \}}"
+  _native_case 're-arm: the hook without startMonitoring FAILS' 1 "$check" \
+    "AppDelegate.swift=${app/    slcHandler.startMonitoring()
+/}" "SceneDelegate.swift=${scene}"
+  _native_case 're-arm: the hook without scheduleNextCatchup FAILS' 1 "$check" \
+    "AppDelegate.swift=${app/    bgTaskHandler.scheduleNextCatchup()
+/}" "SceneDelegate.swift=${scene}"
+  _native_case 're-arm: only in a dead applicationDidEnterBackground FAILS' 1 "$check" \
+    "AppDelegate.swift=${app/  func sceneDidEnterBackground() \{/  override func applicationDidEnterBackground(_ application: UIApplication) \{}" \
+    "SceneDelegate.swift=${scene}"
+
+  if (( checked != EXPECTED_NATIVE_FIXTURES )); then
+    printf '\033[1;31m[check_m7_native_wake_guards] FAIL:\033[0m the 13/14i self-test ran %d fixture(s) and EXPECTED_NATIVE_FIXTURES pins %d. Adding or removing a fixture is a deliberate act: change it here in the same commit.\n' \
+      "${checked}" "${EXPECTED_NATIVE_FIXTURES}" >&2
+    fails=1
+  fi
+  if (( fails )); then
+    printf '\033[1;31m[check_m7_native_wake_guards] FAIL:\033[0m self-test failed — this guard cannot be trusted until it is fixed\n' >&2
+    exit 2
+  fi
+  printf '\033[1;34m[check_m7_native_wake_guards]\033[0m OK: checks 13/14i self-test passed (%d fixtures).\n' "${checked}"
+}
+
+# --- check 14t, factored so --self-test can drive it -----------------------
+# 14t. A start of the sharing task the system-start gate lets run re-arms the
+#      catch-up, which a run that read the user's Stop cancelled (owner
+#      decision 2026-12-12): once, in onStart, at its own statement depth after
+#      the gate's refusal branch (so a refused start arms nothing) and before
+#      the bridge (so a failed bring-up still re-arms), behind a catch. The arm
+#      only registers: the worker's one Workmanager().initialize is the UI
+#      enable path's, since one from the FGS isolate would replace the stored
+#      dispatcher (the e2e-background-catchup lane's own among them).
+check_catchup_rearm() { # <background_location_task.dart> <background_catchup_worker.dart>
+  local rc=0 onstart top gate arm bridge mentions guarded wview inits reg body flag android call
+  onstart="$(fn_slice 'Future<void> onStart(DateTime timestamp, TaskStarter starter)' "$1")"
+  top="$(awk "${LITERAL_FREE}"'
+    { d = depth; lfree = literal_free($0); depth += gsub(/[{]/, "&", lfree) - gsub(/[}]/, "&", lfree)
+      if (d == 1) { t = $0; sub(/^[ \t]+/, "", t); sub(/[ \t]+$/, "", t); print NR "\t" t } }' <<<"$onstart")"
+  gate="$(grep -nF 'if (await gate.check(starter) != null) {' <<<"$onstart" | head -1 | cut -d: -f1)"
+  arm="$(awk -F'\t' '$2 == "unawaited(_armCatchup());" { print $1; exit }' <<<"$top")"
+  bridge="$(grep -nF 'await RustLib.init();' <<<"$onstart" | head -1 | cut -d: -f1)"
+  mentions="$(grep -cF '_armCatchup()' <<<"$onstart" || true)"
+  if [[ -z "$gate" || -z "$arm" || -z "$bridge" || "$mentions" != "1" ]] ||
+    (( arm < gate || arm > bridge )); then
+    fail "14t: onStart no longer re-arms the catch-up exactly once with 'unawaited(_armCatchup());' at its own statement depth, after the system-start gate's refusal branch and before 'await RustLib.init();' (gate L${gate:-absent}, arm L${arm:-absent}, bridge L${bridge:-absent}, mentions ${mentions}) — a refused start would arm it against the user's choice, or a start would leave a catch-up the user's Stop cancelled cancelled"
+    rc=1
+  fi
+  guarded="$(fn_slice 'Future<void> _armCatchup()' "$1")"
+  grep -qF 'await (overrideArmBackgroundCatchup ?? armBackgroundCatchup)();' <<<"$guarded" &&
+    grep -qF 'on Object catch' <<<"$guarded" ||
+    { fail "14t: _armCatchup no longer calls armBackgroundCatchup behind an 'on Object catch' — a throwing arm would fail the start"; rc=1; }
+  wview="$(code_view "$2")"
+  inits="$(grep -cF 'Workmanager().initialize' <<<"$wview" || true)"
+  reg="$(fn_slice 'Future<void> registerBackgroundCatchup()' "$2")"
+  if [[ "$inits" != "1" ]] || ! grep -qF 'Workmanager().initialize' <<<"$reg"; then
+    fail "14t: $(basename "$2") calls Workmanager().initialize ${inits} time(s), or outside registerBackgroundCatchup — the task-start arm must never store a dispatcher"
+    rc=1
+  fi
+  body="$(fn_slice 'Future<void> armBackgroundCatchup(' "$2")"
+  flag="$(grep -nF 'if (!catchupEnabled) return;' <<<"$body" | head -1 | cut -d: -f1)"
+  android="$(grep -nF 'if (!(isAndroid ?? Platform.isAndroid)) return;' <<<"$body" | head -1 | cut -d: -f1)"
+  call="$(grep -nF 'await _registerCatchupTask();' <<<"$body" | head -1 | cut -d: -f1)"
+  if [[ -z "$flag" || -z "$android" || -z "$call" ]] || (( flag > call || android > call )) ||
+    ! grep -qF 'bool catchupEnabled = backgroundCatchupEnabled,' <<<"$body" ||
+    grep -qE 'initialize|registerBackgroundCatchup\(' <<<"$body"; then
+    fail "14t: armBackgroundCatchup no longer registers through _registerCatchupTask() only, behind the backgroundCatchupEnabled and Android gates, without initializing (flag L${flag:-absent}, android L${android:-absent}, register L${call:-absent})"
+    rc=1
+  fi
+  return "$rc"
+}
+
+EXPECTED_REARM_FIXTURES=11
+
+catchup_rearm_self_test() {
+  local tmp fails=0 checked=0
+  tmp="$(mktemp -d)"
+  # shellcheck disable=SC2064
+  trap "rm -rf '${tmp}'" RETURN
+
+  _rearm_case() { # <label> <want-rc> <task body> <worker body>
+    local got=0
+    checked=$(( checked + 1 ))
+    printf '%s\n' "$3" >"${tmp}/background_location_task.dart"
+    printf '%s\n' "$4" >"${tmp}/background_catchup_worker.dart"
+    ( check_catchup_rearm "${tmp}/background_location_task.dart" "${tmp}/background_catchup_worker.dart" ) >/dev/null 2>&1 || got=$?
+    if [[ "${got}" -eq "$2" ]]; then
+      printf '  \033[1;32mPASS\033[0m %s (rc=%d)\n' "$1" "${got}"
+    else
+      printf '  \033[1;31mFAIL\033[0m %s (want rc=%d, got rc=%d)\n' "$1" "$2" "${got}" >&2
+      fails=1
+    fi
+  }
+
+  printf '\033[1;34m[check_m7_native_wake_guards]\033[0m self-test: check 14t, the catch-up re-arm at a task start\n'
+
+  local task='class BackgroundLocationTaskHandler extends TaskHandler {
+  @override
+  Future<void> onStart(DateTime timestamp, TaskStarter starter) async {
+    if (await gate.check(starter) != null) {
+      if (!_shutdownSignal.isCompleted) _shutdownSignal.complete();
+      return;
+    }
+
+    unawaited(_armCatchup());
+
+    await _setIdle(false);
+    try {
+      await RustLib.init();
+    } on Object catch (e) {
+      debugPrint("[BackgroundTask] onStart FAILED: ${e.runtimeType}");
+    }
+  }
+
+  Future<void> _armCatchup() async {
+    try {
+      await (overrideArmBackgroundCatchup ?? armBackgroundCatchup)();
+    } on Object catch (e) {
+      debugPrint("[BackgroundTask] catch-up arm failed: ${e.runtimeType}");
+    }
+  }
+}'
+  local worker='Future<void> registerBackgroundCatchup() async {
+  if (!backgroundCatchupEnabled) return;
+  if (!Platform.isAndroid) return;
+  await Workmanager().initialize(callbackDispatcher);
+  await _registerCatchupTask();
+}
+
+Future<void> armBackgroundCatchup({
+  bool catchupEnabled = backgroundCatchupEnabled,
+  bool? isAndroid,
+}) async {
+  if (!catchupEnabled) return;
+  if (!(isAndroid ?? Platform.isAndroid)) return;
+  await _registerCatchupTask();
+}'
+  local arm_line='    unawaited(_armCatchup());
+'
+  local no_arm="${task/${arm_line}/}"
+  _rearm_case "today's tree passes" 0 "$task" "$worker"
+  _rearm_case 'the arm commented out FAILS' 1 "${task/    unawaited(_armCatchup());/    \/\/ unawaited(_armCatchup());}" "$worker"
+  _rearm_case 'the arm before the gate FAILS' 1 \
+    "${no_arm/    if (await gate.check(starter) != null) \{/    unawaited(_armCatchup());
+    if (await gate.check(starter) != null) \{}" "$worker"
+  _rearm_case 'the arm inside the refusal branch FAILS' 1 \
+    "${no_arm/      return;/      unawaited(_armCatchup());
+      return;}" "$worker"
+  _rearm_case 'the arm after the bridge FAILS' 1 \
+    "${no_arm/    \}
+  \}
+
+  Future<void> _armCatchup() async \{/    \}
+    unawaited(_armCatchup());
+  \}
+
+  Future<void> _armCatchup() async \{}" "$worker"
+  _rearm_case 'the arm made twice FAILS' 1 \
+    "${task/    await _setIdle(false);/    unawaited(_armCatchup());
+    await _setIdle(false);}" "$worker"
+  _rearm_case 'the arm without its catch FAILS' 1 \
+    "${task%%  Future<void> _armCatchup()*}  Future<void> _armCatchup() async {
+    await (overrideArmBackgroundCatchup ?? armBackgroundCatchup)();
+  }
+}" "$worker"
+  _rearm_case 'the arm initializes WorkManager FAILS' 1 "$task" \
+    "${worker/  if (!(isAndroid ?? Platform.isAndroid)) return;/  if (!(isAndroid ?? Platform.isAndroid)) return;
+  await Workmanager().initialize(callbackDispatcher);}"
+  _rearm_case 'the arm calls the enable path FAILS' 1 "$task" \
+    "${worker/  if (!(isAndroid ?? Platform.isAndroid)) return;/  if (!(isAndroid ?? Platform.isAndroid)) return;
+  await registerBackgroundCatchup();}"
+  _rearm_case 'the arm without the flag gate FAILS' 1 "$task" \
+    "${worker/  if (!catchupEnabled) return;
+/}"
+  _rearm_case 'the arm without the Android gate FAILS' 1 "$task" \
+    "${worker/  if (!(isAndroid ?? Platform.isAndroid)) return;
+/}"
+
+  if (( checked != EXPECTED_REARM_FIXTURES )); then
+    printf '\033[1;31m[check_m7_native_wake_guards] FAIL:\033[0m the 14t self-test ran %d fixture(s) and EXPECTED_REARM_FIXTURES pins %d. Adding or removing a fixture is a deliberate act: change it here in the same commit.\n' \
+      "${checked}" "${EXPECTED_REARM_FIXTURES}" >&2
+    fails=1
+  fi
+  if (( fails )); then
+    printf '\033[1;31m[check_m7_native_wake_guards] FAIL:\033[0m self-test failed — this guard cannot be trusted until it is fixed\n' >&2
+    exit 2
+  fi
+  printf '\033[1;34m[check_m7_native_wake_guards]\033[0m OK: check 14t self-test passed (%d fixtures).\n' "${checked}"
+}
+
+# --- checks 14p-14s, factored so --self-test can drive them ----------------
+# Each takes the Kotlin source directory (the files under their own names),
+# 14r also the app manifest and the Dart worker; each returns 1 on a failure.
+# The JVM tests (BootResumeTest, UserStopTest) hold the rules; these pin the
+# wiring they cannot reach.
+_kt_count() { # <fixed string> <dir>: code occurrences across every .kt file in <dir>
+  local f v n=0 c
+  for f in "$2"/*.kt; do
+    [[ -f "$f" ]] || continue
+    v="$(code_view "$f")"
+    c="$(grep -oF -- "$1" <<<"$v" | wc -l)"
+    n=$(( n + c ))
+  done
+  echo "$n"
+}
+_line_of() { grep -nF -- "$1" <<<"$2" | head -1 | cut -d: -f1; }
+
+# 14p. The watchdog restarts sharing by the boot path's own rule, is armed at
+#      every start of the sharing task after the start records itself, and
+#      waits on no constraint. Every run enforces the stop verdict before it
+#      reads anything else (owner-directed 2026-12-11/12): decideResume answers
+#      NOTHING for a Stop first and never START for "cannot tell"; the watchdog
+#      DISARMs on a latched verdict and never posts the "cannot tell" notice;
+#      BootResume hands both the verdict it read, never a constant.
+check_resume_watchdog_rule() { # <kotlin dir>
+  local d="$1" rc=0 watch task decide action resume enforce first starts \
+    stop_l observe_l decide_l record_l arm_l
+  watch="$(fn_slice 'override suspend fun doWork()' "$d/ResumeWatchdog.kt")"
+  grep -qF 'if (!BootResume.watch(applicationContext)) {' <<<"$watch" &&
+    grep -qF 'cancelUniqueWork(UNIQUE_NAME)' <<<"$watch" ||
+    { fail "14p: ResumeWatchdog.doWork no longer applies BootResume.watch and cancels itself when it says so"; rc=1; }
+  code_has 'ExistingPeriodicWorkPolicy.KEEP' "$d/ResumeWatchdog.kt" ||
+    { fail "14p: ResumeWatchdog is not enqueued with KEEP — re-arming at every task start would push its next run back"; rc=1; }
+  code_has 'setConstraints' "$d/ResumeWatchdog.kt" &&
+    { fail "14p: ResumeWatchdog sets a constraint — a restart owed now would wait on it"; rc=1; }
+  task="$(fn_slice 'override fun onTaskStart(' "$d/BackgroundLocation.kt")"
+  record_l="$(_line_of 'ResumeState.recordTaskStart(' "$task")"
+  arm_l="$(_line_of 'ResumeWatchdog.arm(ctx)' "$task")"
+  if [[ -z "$record_l" || -z "$arm_l" ]] || (( record_l > arm_l )) ||
+    ! grep -qF 'val now = System.currentTimeMillis()' <<<"$task"; then
+    fail "14p: onTaskStart no longer records the start (ResumeState.recordTaskStart at 'val now = System.currentTimeMillis()') before it arms ResumeWatchdog"
+    rc=1
+  fi
+  local arg
+  for arg in 'Process.myPid(),' 'now,' 'BootResume.bootCount(ctx),' 'UserStop.exitKeys(ctx),' 'BootResume.currentCauses(ctx),'; do
+    grep -qxF "$arg" <<<"$(sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//' <<<"$task")" ||
+      { fail "14p: onTaskStart's recordTaskStart no longer passes '$arg' — the start would be recorded without what the verdict and the notice latch read"; rc=1; }
+  done
+  decide="$(fn_slice 'fun decideResume(' "$d/ResumeRule.kt")"
+  first="$(grep -F -- '->' <<<"$decide" | head -1)"
+  grep -qE '^[[:space:]]*userStopped[[:space:]]*->[[:space:]]*ResumeDecision\.NOTHING[[:space:]]*$' <<<"$first" ||
+    { fail "14p: decideResume's first arm no longer answers NOTHING for userStopped — a resume could override the user's Stop: ${first:-absent}"; rc=1; }
+  starts="$(grep -F 'ResumeDecision.START' <<<"$decide")"
+  if [[ "$(grep -c . <<<"$starts")" != "1" ]] ||
+    ! grep -qE '^[[:space:]]*else[[:space:]]*->[[:space:]]*ResumeDecision\.START[[:space:]]*$' <<<"$starts" ||
+    ! grep -qE '^[[:space:]]*stopUnknown[[:space:]]*->[[:space:]]*ResumeDecision\.NOTIFY[[:space:]]*$' <<<"$decide"; then
+    fail "14p: decideResume no longer answers NOTIFY for stopUnknown and START only in its last arm — Haven could start sharing where it cannot tell whether the user stopped it"
+    rc=1
+  fi
+  action="$(fn_slice 'fun resumeAction(' "$d/ResumeRule.kt")"
+  grep -qE '^[[:space:]]*watchdog && \(.*\bstopLatched\b.*\)[[:space:]]*->[[:space:]]*ResumeAction\.DISARM' <<<"$action" ||
+    { fail "14p: resumeAction no longer DISARMs the watchdog on a latched stop verdict — it would keep running against the user's Stop"; rc=1; }
+  grep -qE '^[[:space:]]*decision == ResumeDecision\.NOTIFY && !\(watchdog && stopUnknown\)[[:space:]]*->[[:space:]]*ResumeAction\.NOTIFY[[:space:]]*$' <<<"$action" ||
+    { fail "14p: resumeAction lets the watchdog post the 'cannot tell' notice — it may run while a boot start is still coming up"; rc=1; }
+  resume="$(fn_slice 'private fun resume(context: Context, watchdog: Boolean)' "$d/BootResume.kt")"
+  stop_l="$(grep -vE '^[[:space:]]*$' <<<"$resume" | sed -n 2p)"
+  grep -qE '^[[:space:]]*val stop = UserStop\.enforce\(context\)[[:space:]]*$' <<<"$stop_l" ||
+    { fail "14p: BootResume.resume no longer enforces the stop verdict first: ${stop_l:-absent}"; rc=1; }
+  observe_l="$(_line_of 'ResumeState.observe(ResumeState.open(context), held)' "$resume")"
+  decide_l="$(_line_of 'decideResume(' "$resume")"
+  if [[ -z "$observe_l" || -z "$decide_l" ]] || (( observe_l > decide_l )) ||
+    ! grep -qF 'val stopUnknown = stop.verdict == StopVerdict.UNKNOWN' <<<"$resume" ||
+    ! grep -qF 'userStopped = stop.verdict == StopVerdict.STOPPED,' <<<"$resume" ||
+    ! grep -qF 'stopUnknown = stopUnknown,' <<<"$resume" ||
+    ! grep -qF 'resumeAction(decision, watchdog, sharingOn, serviceStopped, stop.latched, stopUnknown)' <<<"$resume" ||
+    ! grep -qF 'ResumeAction.NOTIFY -> postNotice(context, owedCauses(stopUnknown, held))' <<<"$resume"; then
+    fail "14p: BootResume.resume no longer observes the grant causes before it decides and hands the verdict it read to decideResume, resumeAction and the notice it owes"
+    rc=1
+  fi
+  enforce="$(fn_slice 'fun enforce(context: Context): StopRead' "$d/BootResume.kt")"
+  grep -qF 'ResumeState.enforce(' <<<"$enforce" &&
+    grep -qF 'WorkManager.getInstance(context).cancelUniqueWork(it)' <<<"$enforce" ||
+    { fail "14p: UserStop.enforce no longer persists the verdict and cancels the work ResumeState.enforce names"; rc=1; }
+  return "$rc"
+}
+
+# 14q. The shutdown proof (owner-directed 2026-12-12): a not-exported receiver
+#      of ACTION_SHUTDOWN at SYSTEM_HIGH_PRIORITY - 1, registered at every task
+#      start after the start records itself and unregistered at its end, that
+#      writes alive_at_shutdown only for the start its own process recorded,
+#      and nothing else writes it; every bring-up of the service uses the
+#      proofs up before the task could record itself, so a Stop in between is
+#      never taken for the old task's proof.
+check_shutdown_proof() { # <kotlin dir>
+  local d="$1" rc=0 reg recv task destroy engine start record_l proof_l arm_l fgs_l clear_l cancel_l
+  reg="$(fn_slice 'fun register(context: Context, startedAtMs: Long)' "$d/ShutdownProof.kt")"
+  if ! grep -qF 'ContextCompat.registerReceiver(context, proof, filter, ContextCompat.RECEIVER_NOT_EXPORTED)' <<<"$reg" ||
+    ! grep -qF 'IntentFilter(Intent.ACTION_SHUTDOWN)' <<<"$reg" ||
+    ! grep -qF 'priority = IntentFilter.SYSTEM_HIGH_PRIORITY - 1' <<<"$reg" ||
+    [[ "$(grep -vE '^[[:space:]]*$' <<<"$reg" | sed -n 2p | tr -d '[:space:]')" != 'unregister(context)' ]]; then
+    fail "14q: ShutdownProof.register no longer replaces its receiver with a not-exported ACTION_SHUTDOWN one at SYSTEM_HIGH_PRIORITY - 1"
+    rc=1
+  fi
+  recv="$(fn_slice 'override fun onReceive(context: Context, intent: Intent)' "$d/ShutdownProof.kt")"
+  grep -qF 'if (intent.action != Intent.ACTION_SHUTDOWN) return' <<<"$recv" &&
+    grep -qF 'val own = proofIsOwn(' <<<"$recv" &&
+    grep -qF 'startedAtMs,' <<<"$recv" &&
+    grep -qF 'if (own) ResumeState.setAliveAtShutdown(state)' <<<"$recv" ||
+    { fail "14q: ShutdownProof's receiver no longer writes the proof only at ACTION_SHUTDOWN and only for the start its process recorded (proofIsOwn)"; rc=1; }
+  [[ "$(_kt_count 'setAliveAtShutdown(' "$d")" == "2" ]] ||
+    { fail "14q: setAliveAtShutdown has a caller besides ShutdownProof's receiver — the proof would say a task outlived its boot when nothing saw it"; rc=1; }
+  task="$(fn_slice 'override fun onTaskStart(' "$d/BackgroundLocation.kt")"
+  record_l="$(_line_of 'ResumeState.recordTaskStart(' "$task")"
+  proof_l="$(_line_of 'ShutdownProof.register(ctx, now)' "$task")"
+  arm_l="$(_line_of 'ResumeWatchdog.arm(ctx)' "$task")"
+  if [[ -z "$record_l" || -z "$proof_l" || -z "$arm_l" ]] || (( record_l > proof_l || proof_l > arm_l )); then
+    fail "14q: onTaskStart no longer registers ShutdownProof for the start it recorded (after recordTaskStart, before ResumeWatchdog.arm)"
+    rc=1
+  fi
+  destroy="$(fn_slice 'override fun onTaskDestroy()' "$d/BackgroundLocation.kt")"
+  grep -qF 'ShutdownProof.unregister(it)' <<<"$destroy" ||
+    { fail "14q: onTaskDestroy no longer unregisters ShutdownProof — a stopped task's receiver would outlive it"; rc=1; }
+  engine="$(fn_slice 'override fun onEngineCreate(' "$d/BackgroundLocation.kt")"
+  grep -vE '^[[:space:]]*$' <<<"$engine" | sed -n 2p |
+    grep -qxE '[[:space:]]*context\?\.let \{ ResumeState\.clearProofs\(ResumeState\.open\(it\)\) \}[[:space:]]*' ||
+    { fail "14q: onEngineCreate no longer uses the shutdown proofs up first — a Stop of a service that has not recorded its task would read as the old task's survival"; rc=1; }
+  start="$(fn_slice 'private fun start(context: Context)' "$d/BootResume.kt")"
+  fgs_l="$(_line_of 'ContextCompat.startForegroundService(' "$start")"
+  clear_l="$(_line_of 'ResumeState.clearProofs(ResumeState.open(context))' "$start")"
+  cancel_l="$(_line_of 'ResumeNotice.cancel(context)' "$start")"
+  if [[ -z "$fgs_l" || -z "$clear_l" || -z "$cancel_l" ]] || (( fgs_l > clear_l || clear_l > cancel_l )); then
+    fail "14q: BootResume.start no longer uses the proofs up once the start is made (after startForegroundService, before the notice's cancel)"
+    rc=1
+  fi
+  return "$rc"
+}
+
+# 14r. The background catch-up is declined after the user's Stop and wherever
+#      Haven cannot tell (owner-directed 2026-12-12), before any engine starts:
+#      WorkManager's default initializer is removed, HavenApplication's
+#      Configuration.Provider installs CatchupStopGate, nothing initializes
+#      WorkManager otherwise, the gate names the plugin's worker class and the
+#      Dart unique name, refuses by the documented throw (after queueing the
+#      enforcement, with no message to log), and the verdict reads the real SDK,
+#      every exit record, and the settings copy's Android 11-13 range.
+check_catchup_gate() { # <kotlin dir> <AndroidManifest.xml> <background_catchup_worker.dart>
+  local d="$1" rc=0 removed want got create decline enforce_l throw_l read stopread status
+  removed="$(xmllint --nonet --xpath "count(/manifest/application/provider[@*[local-name()='name']='androidx.startup.InitializationProvider'][@*[local-name()='node']='merge']/meta-data[@*[local-name()='name']='androidx.work.WorkManagerInitializer'][@*[local-name()='node']='remove'])" "$2" 2>/dev/null || echo 0)"
+  [[ "$removed" == "1" ]] ||
+    { fail "14r: androidx.work.WorkManagerInitializer is not tools:node=\"remove\" under the merged InitializationProvider — WorkManager would start with the default factory and run the catch-up after the user's Stop"; rc=1; }
+  code_has 'class HavenApplication : Application(), Configuration.Provider {' "$d/HavenApplication.kt" &&
+    code_has 'Configuration.Builder().setWorkerFactory(CatchupStopGate()).build()' "$d/HavenApplication.kt" ||
+    { fail "14r: HavenApplication no longer provides WorkManager's configuration with CatchupStopGate as its worker factory"; rc=1; }
+  [[ "$(_kt_count 'WorkManager.initialize(' "$d")" == "0" ]] ||
+    { fail "14r: WorkManager.initialize is called — a configuration without CatchupStopGate could win"; rc=1; }
+  want="$(code_view "$3" | grep -oE "const String kBackgroundCatchupTaskName *= *'[^']+'" | head -1 | sed -E "s/.*= *'//; s/'$//")"
+  got="$(code_view "$d/CatchupStopGate.kt" | grep -oE 'const val UNIQUE_NAME *= *"[^"]+"' | head -1 | sed -E 's/.*= *"//; s/"$//')"
+  [[ -n "$want" && "$got" == "$want" ]] ||
+    { fail "14r: CatchupStopGate.UNIQUE_NAME is '${got:-absent}', must be Dart's kBackgroundCatchupTaskName '${want:-absent}' — a latched Stop would cancel nothing"; rc=1; }
+  code_has 'import dev.fluttercommunity.workmanager.BackgroundWorker' "$d/CatchupStopGate.kt" &&
+    code_has 'val WORKER_CLASS: String = BackgroundWorker::class.java.name' "$d/CatchupStopGate.kt" ||
+    { fail "14r: CatchupStopGate.WORKER_CLASS is no longer the plugin's BackgroundWorker class literal — a rename would let the catch-up through"; rc=1; }
+  create="$(fn_slice 'override fun createWorker(' "$d/CatchupStopGate.kt")"
+  grep -qF 'declineAfterStop(workerClassName, { UserStop.read(appContext) }) {' <<<"$create" &&
+    grep -qF 'Handler(Looper.getMainLooper()).post { UserStop.enforce(appContext) }' <<<"$create" &&
+    grep -qxE '[[:space:]]*return null[[:space:]]*' <<<"$create" ||
+    { fail "14r: CatchupStopGate.createWorker no longer applies declineAfterStop with UserStop.read, enforcing on the main looper, before deferring to the default factory"; rc=1; }
+  decline="$(fn_slice 'fun declineAfterStop(' "$d/CatchupStopGate.kt")"
+  enforce_l="$(grep -nxE '[[:space:]]*enforce\(\)[[:space:]]*' <<<"$decline" | head -1 | cut -d: -f1)"
+  throw_l="$(_line_of 'throw CatchupDeclined()' "$decline")"
+  if [[ -z "$enforce_l" || -z "$throw_l" ]] || (( enforce_l > throw_l )) ||
+    ! grep -qF 'if (workerClassName != CatchupStopGate.WORKER_CLASS || read().verdict == StopVerdict.NONE) return' <<<"$decline"; then
+    fail "14r: declineAfterStop no longer reads only for the plugin's worker and throws only after queueing the enforcement"
+    rc=1
+  fi
+  code_has 'class CatchupDeclined : IllegalStateException()' "$d/CatchupStopGate.kt" ||
+    { fail "14r: CatchupDeclined carries a message — WorkManager logs the throwable it is refused with"; rc=1; }
+  read="$(fn_slice 'fun read(context: Context): StopRead' "$d/BootResume.kt")"
+  stopread="$(fn_slice 'fun stopRead(' "$d/ResumeRule.kt")"
+  grep -qxE '[[:space:]]*sdk = Build\.VERSION\.SDK_INT,[[:space:]]*' <<<"$read" &&
+    grep -qF 'ResumeState.stopRead(' <<<"$read" &&
+    grep -qxE '[[:space:]]*sdk = sdk,[[:space:]]*' <<<"$stopread" &&
+    grep -qF 'stopVerdict(' <<<"$stopread" ||
+    { fail "14r: UserStop.read no longer hands the device's real Build.VERSION.SDK_INT to stopVerdict — the Android 11-13 update rule would apply to the wrong devices"; rc=1; }
+  code_has 'getHistoricalProcessExitReasons(context.packageName, 0, 0)' "$d/BootResume.kt" ||
+    { fail "14r: UserStop no longer reads every exit record of the package (pid 0, max 0) — a Stop followed by a later exit would be missed"; rc=1; }
+  status="$(code_view "$d/BackgroundLocation.kt")"
+  grep -A1 -F '"resumesAfterUpdate" to' <<<"$status" |
+    grep -qF '(Build.VERSION.SDK_INT !in Build.VERSION_CODES.R..Build.VERSION_CODES.TIRAMISU)' ||
+    { fail "14r: status's resumesAfterUpdate is no longer false exactly on Android 11-13 — the settings copy would promise that an update resumes sharing where stopVerdict starts nothing"; rc=1; }
+  return "$rc"
+}
+
+# 14s. The resume notice has one way out: ResumeNotice.post's only caller is
+#      BootResume.postNotice, inside ResumeState.claimNotice, which records the
+#      causes it covered so each is notified once (owner-directed 2026-12-12);
+#      a refused start owes START_REFUSED, the Dart gate's refusal the causes
+#      it can name, and the UI forgets a cause the user fixed.
+check_notice_claim() { # <kotlin dir>
+  local d="$1" rc=0 post start refused catch_l owed_l
+  post="$(fn_slice 'private fun postNotice(context: Context, owed: Int)' "$d/BootResume.kt")"
+  if [[ "$(_kt_count 'ResumeNotice.post(' "$d")" != "1" || "$(_kt_count 'claimNotice(' "$d")" != "2" ]] ||
+    ! grep -qF 'ResumeState.claimNotice(ResumeState.open(context), owed) { ResumeNotice.post(context) }' <<<"$post"; then
+    fail "14s: ResumeNotice.post is reached other than through BootResume.postNotice's ResumeState.claimNotice — a notice could be posted twice for one cause, or without being recorded"
+    rc=1
+  fi
+  start="$(fn_slice 'private fun start(context: Context)' "$d/BootResume.kt")"
+  catch_l="$(_line_of '} catch (_: Exception) {' "$start")"
+  owed_l="$(_line_of 'postNotice(context, ResumeCause.START_REFUSED)' "$start")"
+  [[ -n "$catch_l" && -n "$owed_l" ]] && (( catch_l < owed_l )) ||
+    { fail "14s: BootResume.start's refused start no longer owes the START_REFUSED notice"; rc=1; }
+  refused="$(fn_slice 'fun postRefusedStartNotice(context: Context)' "$d/BootResume.kt")"
+  grep -qF 'postNotice(context, refusedStartCauses(currentCauses(context)))' <<<"$refused" &&
+    code_has 'BootResume.postRefusedStartNotice(ctx)' "$d/BackgroundLocation.kt" ||
+    { fail "14s: the Dart gate's postResumeNotice no longer reaches BootResume.postRefusedStartNotice with the causes native can name"; rc=1; }
+  fn_slice 'override fun onResume()' "$d/MainActivity.kt" |
+    grep -qF 'ResumeState.observe(ResumeState.open(this), BootResume.currentCauses(this))' ||
+    { fail "14s: MainActivity.onResume no longer forgets a notified cause the user fixed — its return would never notify again"; rc=1; }
+  return "$rc"
+}
+
+EXPECTED_STOP_FIXTURES=43
+
+resume_stop_self_test() {
+  local tmp fails=0 checked=0
+  tmp="$(mktemp -d)"
+  # shellcheck disable=SC2064
+  trap "rm -rf '${tmp}'" RETURN
+
+  local rule='fun decideResume(
+    userStopped: Boolean,
+    stopUnknown: Boolean,
+): ResumeDecision = when {
+    userStopped -> ResumeDecision.NOTHING
+    uiVisible || serviceRunning || serviceStopped || !sharingOn -> ResumeDecision.NOTHING
+    stopUnknown -> ResumeDecision.NOTIFY
+    resumeCauses(disclosureCurrent, locationGranted, backgroundRequired, backgroundGranted) != 0 ->
+        ResumeDecision.NOTIFY
+    else -> ResumeDecision.START
+}
+
+fun resumeAction(
+    decision: ResumeDecision,
+): ResumeAction = when {
+    watchdog && (!sharingOn || serviceStopped || stopLatched) -> ResumeAction.DISARM
+    decision == ResumeDecision.START -> ResumeAction.START
+    decision == ResumeDecision.NOTIFY && !(watchdog && stopUnknown) -> ResumeAction.NOTIFY
+    else -> ResumeAction.NOTHING
+}
+
+object ResumeState {
+    fun stopRead(
+        prefs: SharedPreferences,
+        sdk: Int,
+    ): StopRead = stopVerdict(
+        userStopped = userStopped(prefs),
+        sdk = sdk,
+    )
+
+    fun setAliveAtShutdown(prefs: SharedPreferences) {
+        prefs.edit().putBoolean(ALIVE_AT_SHUTDOWN, true).commit()
+    }
+
+    fun claimNotice(prefs: SharedPreferences, owed: Int, post: () -> Boolean): Boolean {
+        return true
+    }
+}'
+  local boot='object BootResume {
+    private fun resume(context: Context, watchdog: Boolean): Boolean {
+        val stop = UserStop.enforce(context)
+        val prefs = HavenPrefs.open(context)
+        ResumeState.observe(ResumeState.open(context), held)
+        val stopUnknown = stop.verdict == StopVerdict.UNKNOWN
+        val decision = decideResume(
+            userStopped = stop.verdict == StopVerdict.STOPPED,
+            stopUnknown = stopUnknown,
+        )
+        when (resumeAction(decision, watchdog, sharingOn, serviceStopped, stop.latched, stopUnknown)) {
+            ResumeAction.START -> start(context)
+            ResumeAction.NOTIFY -> postNotice(context, owedCauses(stopUnknown, held))
+            ResumeAction.NOTHING -> Unit
+            ResumeAction.DISARM -> return false
+        }
+        return true
+    }
+
+    fun postRefusedStartNotice(context: Context) {
+        postNotice(context, refusedStartCauses(currentCauses(context)))
+    }
+
+    private fun postNotice(context: Context, owed: Int) {
+        ResumeState.claimNotice(ResumeState.open(context), owed) { ResumeNotice.post(context) }
+    }
+
+    private fun start(context: Context) {
+        try {
+            ContextCompat.startForegroundService(
+                context,
+                Intent(context, ForegroundService::class.java),
+            )
+            ResumeState.clearProofs(ResumeState.open(context))
+            ResumeNotice.cancel(context)
+        } catch (_: Exception) {
+            postNotice(context, ResumeCause.START_REFUSED)
+        }
+    }
+}
+
+object UserStop {
+    fun read(context: Context): StopRead = ResumeState.stopRead(
+        ResumeState.open(context),
+        sdk = Build.VERSION.SDK_INT,
+    )
+
+    private fun exits(context: Context): List<ExitRecord>? =
+        context.getSystemService(ActivityManager::class.java)
+            ?.getHistoricalProcessExitReasons(context.packageName, 0, 0)
+            ?.map { ExitRecord(it.pid, it.timestamp, it.reason) }
+
+    fun enforce(context: Context): StopRead {
+        val stop = read(context)
+        ResumeState.enforce(ResumeState.open(context), stop, BootResume.bootCount(context)) {
+            WorkManager.getInstance(context).cancelUniqueWork(it)
+        }
+        return stop
+    }
+}'
+  local engine='private fun status(context: Context): Map<String, Any?> = mapOf(
+    "resumesAfterUpdate" to
+        (Build.VERSION.SDK_INT !in Build.VERSION_CODES.R..Build.VERSION_CODES.TIRAMISU),
+)
+
+object ServiceEngine {
+    override fun onEngineCreate(flutterEngine: FlutterEngine?) {
+        context?.let { ResumeState.clearProofs(ResumeState.open(it)) }
+        val messenger = flutterEngine?.dartExecutor?.binaryMessenger ?: return
+    }
+
+    override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
+        when (call.method) {
+            "postResumeNotice" -> {
+                BootResume.postRefusedStartNotice(ctx)
+                result.success(null)
+            }
+        }
+    }
+
+    override fun onTaskStart(starter: FlutterForegroundTaskStarter) {
+        val ctx = context ?: return
+        val now = System.currentTimeMillis()
+        ResumeState.recordTaskStart(
+            ResumeState.open(ctx),
+            Process.myPid(),
+            now,
+            BootResume.bootCount(ctx),
+            UserStop.exitKeys(ctx),
+            BootResume.currentCauses(ctx),
+        )
+        ShutdownProof.register(ctx, now)
+        ResumeWatchdog.arm(ctx)
+    }
+
+    override fun onTaskDestroy() {
+        context?.let { ShutdownProof.unregister(it) }
+    }
+}'
+  local watchdog='class ResumeWatchdog(context: Context, params: WorkerParameters) :
+    CoroutineWorker(context, params) {
+    override suspend fun doWork(): Result = withContext(Dispatchers.Main) {
+        if (!BootResume.watch(applicationContext)) {
+            WorkManager.getInstance(applicationContext).cancelUniqueWork(UNIQUE_NAME)
+        }
+        Result.success()
+    }
+
+    fun arm(context: Context) {
+        WorkManager.getInstance(context).enqueueUniquePeriodicWork(UNIQUE_NAME, ExistingPeriodicWorkPolicy.KEEP, request)
+    }
+}'
+  local proof='object ShutdownProof {
+    fun register(context: Context, startedAtMs: Long) {
+        unregister(context)
+        val proof = object : BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: Intent) {
+                if (intent.action != Intent.ACTION_SHUTDOWN) return
+                val state = ResumeState.open(context)
+                val own = proofIsOwn(
+                    ResumeState.sharingPid(state),
+                    ResumeState.sharingStartedAt(state),
+                    Process.myPid(),
+                    startedAtMs,
+                )
+                if (own) ResumeState.setAliveAtShutdown(state)
+            }
+        }
+        val filter = IntentFilter(Intent.ACTION_SHUTDOWN).apply {
+            priority = IntentFilter.SYSTEM_HIGH_PRIORITY - 1
+        }
+        ContextCompat.registerReceiver(context, proof, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+        receiver = proof
+    }
+}'
+  local gate='import dev.fluttercommunity.workmanager.BackgroundWorker
+
+class CatchupStopGate : WorkerFactory() {
+    override fun createWorker(
+        appContext: Context,
+        workerClassName: String,
+        workerParameters: WorkerParameters,
+    ): ListenableWorker? {
+        declineAfterStop(workerClassName, { UserStop.read(appContext) }) {
+            Handler(Looper.getMainLooper()).post { UserStop.enforce(appContext) }
+        }
+        return null
+    }
+
+    companion object {
+        const val UNIQUE_NAME = "haven.background_catchup"
+
+        val WORKER_CLASS: String = BackgroundWorker::class.java.name
+    }
+}
+
+fun declineAfterStop(workerClassName: String, read: () -> StopRead, enforce: () -> Unit) {
+    if (workerClassName != CatchupStopGate.WORKER_CLASS || read().verdict == StopVerdict.NONE) return
+    enforce()
+    throw CatchupDeclined()
+}
+
+class CatchupDeclined : IllegalStateException()'
+  local app='class HavenApplication : Application(), Configuration.Provider {
+    override val workManagerConfiguration: Configuration
+        get() = Configuration.Builder().setWorkerFactory(CatchupStopGate()).build()
+}'
+  local activity='class MainActivity : FlutterActivity() {
+    override fun onResume() {
+        super.onResume()
+        ResumeNotice.cancel(this)
+        ResumeState.observe(ResumeState.open(this), BootResume.currentCauses(this))
+    }
+}'
+  local manifest='<manifest xmlns:android="http://schemas.android.com/apk/res/android" xmlns:tools="http://schemas.android.com/tools">
+  <application>
+    <provider android:name="androidx.startup.InitializationProvider" tools:node="merge">
+      <meta-data android:name="androidx.emoji2.text.EmojiCompatInitializer" tools:node="remove" />
+      <meta-data android:name="androidx.work.WorkManagerInitializer" tools:node="remove" />
+    </provider>
+  </application>
+</manifest>'
+  local worker="const String kBackgroundCatchupTaskName = 'haven.background_catchup';"
+
+  _stop_case() { # <label> <want-rc> <check> [<file>=<body>]...: today's fixtures, each named file replaced
+    local label="$1" want="$2" fn="$3" got=0 arg dir
+    shift 3
+    checked=$(( checked + 1 ))
+    dir="${tmp}/case${checked}"
+    mkdir -p "$dir"
+    printf '%s\n' "$rule" >"$dir/ResumeRule.kt"
+    printf '%s\n' "$boot" >"$dir/BootResume.kt"
+    printf '%s\n' "$engine" >"$dir/BackgroundLocation.kt"
+    printf '%s\n' "$watchdog" >"$dir/ResumeWatchdog.kt"
+    printf '%s\n' "$proof" >"$dir/ShutdownProof.kt"
+    printf '%s\n' "$gate" >"$dir/CatchupStopGate.kt"
+    printf '%s\n' "$app" >"$dir/HavenApplication.kt"
+    printf '%s\n' "$activity" >"$dir/MainActivity.kt"
+    printf '%s\n' "$manifest" >"$dir/AndroidManifest.xml"
+    printf '%s\n' "$worker" >"$dir/background_catchup_worker.dart"
+    for arg in "$@"; do printf '%s\n' "${arg#*=}" >"$dir/${arg%%=*}"; done
+    ( "$fn" "$dir" "$dir/AndroidManifest.xml" "$dir/background_catchup_worker.dart" ) >/dev/null 2>&1 || got=$?
+    if [[ "${got}" -eq "${want}" ]]; then
+      printf '  \033[1;32mPASS\033[0m %s (rc=%d)\n' "${label}" "${got}"
+    else
+      printf '  \033[1;31mFAIL\033[0m %s (want rc=%d, got rc=%d)\n' "${label}" "${want}" "${got}" >&2
+      fails=1
+    fi
+  }
+
+  printf '\033[1;34m[check_m7_native_wake_guards]\033[0m self-test: checks 14p-14s, the user'"'"'s Stop and the resume notice\n'
+
+  local c
+  for c in check_resume_watchdog_rule check_shutdown_proof check_catchup_gate check_notice_claim; do
+    _stop_case "${c}: today's tree passes" 0 "$c"
+  done
+
+  c=check_resume_watchdog_rule
+  _stop_case '14p: a constraint on the watchdog FAILS' 1 "$c" \
+    "ResumeWatchdog.kt=${watchdog/ExistingPeriodicWorkPolicy.KEEP, request/ExistingPeriodicWorkPolicy.KEEP, request.setConstraints(c)}"
+  _stop_case '14p: the arm before the record FAILS' 1 "$c" \
+    "BackgroundLocation.kt=${engine/        val now = System.currentTimeMillis()/        ResumeWatchdog.arm(ctx)
+        val now = System.currentTimeMillis()}"
+  _stop_case '14p: a task start without its known exits FAILS' 1 "$c" \
+    "BackgroundLocation.kt=${engine/            UserStop.exitKeys(ctx),/            null,}"
+  _stop_case '14p: a task start forgetting every notified cause FAILS' 1 "$c" \
+    "BackgroundLocation.kt=${engine/            BootResume.currentCauses(ctx),/            0,}"
+  _stop_case '14p: a Stop not answered first FAILS' 1 "$c" \
+    "ResumeRule.kt=${rule/    userStopped -> ResumeDecision.NOTHING
+/}"
+  _stop_case '14p: cannot-tell falls through to the grants FAILS' 1 "$c" \
+    "ResumeRule.kt=${rule/    stopUnknown -> ResumeDecision.NOTIFY
+/}"
+  _stop_case '14p: a second START arm FAILS' 1 "$c" \
+    "ResumeRule.kt=${rule/    stopUnknown -> ResumeDecision.NOTIFY/    stopUnknown -> ResumeDecision.START}"
+  _stop_case '14p: the watchdog kept on a latched verdict FAILS' 1 "$c" \
+    "ResumeRule.kt=${rule/ || stopLatched) -> ResumeAction.DISARM/) -> ResumeAction.DISARM}"
+  _stop_case '14p: the watchdog posts cannot-tell FAILS' 1 "$c" \
+    "ResumeRule.kt=${rule/ && !(watchdog && stopUnknown) -> ResumeAction.NOTIFY/ -> ResumeAction.NOTIFY}"
+  _stop_case '14p: a run that reads before it enforces FAILS' 1 "$c" \
+    "BootResume.kt=${boot/        val stop = UserStop.enforce(context)
+        val prefs = HavenPrefs.open(context)/        val prefs = HavenPrefs.open(context)
+        val stop = UserStop.enforce(context)}"
+  _stop_case '14p: the grant causes never observed FAILS' 1 "$c" \
+    "BootResume.kt=${boot/        ResumeState.observe(ResumeState.open(context), held)
+/}"
+  _stop_case '14p: a constant latch handed to resumeAction FAILS' 1 "$c" \
+    "BootResume.kt=${boot/serviceStopped, stop.latched, stopUnknown)/serviceStopped, false, stopUnknown)}"
+  _stop_case '14p: enforce cancels nothing FAILS' 1 "$c" \
+    "BootResume.kt=${boot/            WorkManager.getInstance(context).cancelUniqueWork(it)/            Unit}"
+
+  c=check_shutdown_proof
+  _stop_case '14q: an exported receiver FAILS' 1 "$c" \
+    "ShutdownProof.kt=${proof/ContextCompat.RECEIVER_NOT_EXPORTED/ContextCompat.RECEIVER_EXPORTED}"
+  _stop_case '14q: the default priority FAILS' 1 "$c" \
+    "ShutdownProof.kt=${proof/            priority = IntentFilter.SYSTEM_HIGH_PRIORITY - 1/            priority = 0}"
+  _stop_case '14q: a proof for any start FAILS' 1 "$c" \
+    "ShutdownProof.kt=${proof/                if (own) ResumeState.setAliveAtShutdown(state)/                ResumeState.setAliveAtShutdown(state)}"
+  _stop_case '14q: a second writer of the proof FAILS' 1 "$c" \
+    "BootResume.kt=${boot/            ResumeNotice.cancel(context)/            ResumeNotice.cancel(context)
+            ResumeState.setAliveAtShutdown(ResumeState.open(context))}"
+  _stop_case '14q: the receiver never registered FAILS' 1 "$c" \
+    "BackgroundLocation.kt=${engine/        ShutdownProof.register(ctx, now)
+/}"
+  _stop_case '14q: the receiver outliving its task FAILS' 1 "$c" \
+    "BackgroundLocation.kt=${engine/        context?.let \{ ShutdownProof.unregister(it) \}/        Unit}"
+  _stop_case '14q: a bring-up keeping the proofs FAILS' 1 "$c" \
+    "BackgroundLocation.kt=${engine/        context?.let \{ ResumeState.clearProofs(ResumeState.open(it)) \}
+/}"
+  _stop_case '14q: the proofs used up before the start is made FAILS' 1 "$c" \
+    "BootResume.kt=${boot/        try \{
+            ContextCompat/        try \{
+            ResumeState.clearProofs(ResumeState.open(context))
+            ContextCompat}"
+
+  c=check_catchup_gate
+  _stop_case '14r: the default WorkManager initializer kept FAILS' 1 "$c" \
+    "AndroidManifest.xml=${manifest/      <meta-data android:name=\"androidx.work.WorkManagerInitializer\" tools:node=\"remove\" \/>
+/}"
+  _stop_case '14r: the initializer merged, not removed FAILS' 1 "$c" \
+    "AndroidManifest.xml=${manifest/WorkManagerInitializer\" tools:node=\"remove\"/WorkManagerInitializer\" tools:node=\"merge\"}"
+  _stop_case '14r: no worker factory FAILS' 1 "$c" \
+    "HavenApplication.kt=${app/.setWorkerFactory(CatchupStopGate())/}"
+  _stop_case '14r: WorkManager initialized by hand FAILS' 1 "$c" \
+    "MainActivity.kt=${activity/        super.onResume()/        super.onResume()
+        WorkManager.initialize(this, Configuration.Builder().build())}"
+  _stop_case '14r: a unique name that drifted from Dart FAILS' 1 "$c" \
+    "background_catchup_worker.dart=${worker/haven.background_catchup/haven.catchup}"
+  _stop_case '14r: the worker class as a string FAILS' 1 "$c" \
+    "CatchupStopGate.kt=${gate/BackgroundWorker::class.java.name/\"dev.fluttercommunity.workmanager.BackgroundWorker\"}"
+  _stop_case '14r: createWorker without the gate FAILS' 1 "$c" \
+    "CatchupStopGate.kt=${gate/        declineAfterStop(workerClassName, \{ UserStop.read(appContext) \}) \{
+            Handler(Looper.getMainLooper()).post \{ UserStop.enforce(appContext) \}
+        \}
+/}"
+  _stop_case '14r: a decline that enforces nothing FAILS' 1 "$c" \
+    "CatchupStopGate.kt=${gate/    enforce()
+    throw/    throw}"
+  _stop_case '14r: a refusal with a message FAILS' 1 "$c" \
+    "CatchupStopGate.kt=${gate/IllegalStateException()/IllegalStateException(\"declined\")}"
+  _stop_case '14r: a constant SDK FAILS' 1 "$c" \
+    "BootResume.kt=${boot/        sdk = Build.VERSION.SDK_INT,/        sdk = 34,}"
+  _stop_case '14r: only the newest exit record FAILS' 1 "$c" \
+    "BootResume.kt=${boot/getHistoricalProcessExitReasons(context.packageName, 0, 0)/getHistoricalProcessExitReasons(context.packageName, 0, 1)}"
+  _stop_case '14r: an update promised to resume on every SDK FAILS' 1 "$c" \
+    "BackgroundLocation.kt=${engine/(Build.VERSION.SDK_INT !in Build.VERSION_CODES.R..Build.VERSION_CODES.TIRAMISU)/true}"
+  _stop_case '14r: the Android 11-13 range moved FAILS' 1 "$c" \
+    "BackgroundLocation.kt=${engine/Build.VERSION_CODES.R..Build.VERSION_CODES.TIRAMISU/Build.VERSION_CODES.R..Build.VERSION_CODES.S}"
+
+  c=check_notice_claim
+  _stop_case '14s: a second post FAILS' 1 "$c" \
+    "ResumeWatchdog.kt=${watchdog/        Result.success()/        ResumeNotice.post(applicationContext)
+        Result.success()}"
+  _stop_case '14s: a post outside the claim FAILS' 1 "$c" \
+    "BootResume.kt=${boot/        ResumeState.claimNotice(ResumeState.open(context), owed) \{ ResumeNotice.post(context) \}/        ResumeNotice.post(context)}"
+  _stop_case '14s: a refused start owing another cause FAILS' 1 "$c" \
+    "BootResume.kt=${boot/            postNotice(context, ResumeCause.START_REFUSED)/            postNotice(context, currentCauses(context))}"
+  _stop_case '14s: the Dart refusal routed past the claim FAILS' 1 "$c" \
+    "BackgroundLocation.kt=${engine/                BootResume.postRefusedStartNotice(ctx)/                ResumeNotice.show(ctx)}"
+  _stop_case '14s: a fixed cause never forgotten FAILS' 1 "$c" \
+    "MainActivity.kt=${activity/        ResumeState.observe(ResumeState.open(this), BootResume.currentCauses(this))
+/}"
+
+  if (( checked != EXPECTED_STOP_FIXTURES )); then
+    printf '\033[1;31m[check_m7_native_wake_guards] FAIL:\033[0m the 14p-14s self-test ran %d fixture(s) and EXPECTED_STOP_FIXTURES pins %d. Adding or removing a fixture is a deliberate act: change it here in the same commit.\n' \
+      "${checked}" "${EXPECTED_STOP_FIXTURES}" >&2
+    fails=1
+  fi
+  if (( fails )); then
+    printf '\033[1;31m[check_m7_native_wake_guards] FAIL:\033[0m self-test failed — this guard cannot be trusted until it is fixed\n' >&2
+    exit 2
+  fi
+  printf '\033[1;34m[check_m7_native_wake_guards]\033[0m OK: checks 14p-14s self-test passed (%d fixtures).\n' "${checked}"
+}
+
 # --- dispatch (before any repo read, so --self-test stays hermetic) --------
 if [[ "${1:-}" == "--self-test" ]]; then
   telemetry_self_test
   log_scan_self_test
+  native_self_test
+  catchup_rearm_self_test
+  resume_stop_self_test
   exit 0
 fi
 if (( $# != 0 )); then
@@ -1322,7 +2315,7 @@ if (( $# != 0 )); then
   exit 2
 fi
 
-for f in "$WORKER" "$IOS_DART" "$MGR" "$MANIFEST" "$SLC" "$BGT" "$APPDELEGATE" "$PLIST" "$PUBSPEC" "$LIVE_SYNC" "$MAIN"; do
+for f in "$WORKER" "$IOS_DART" "$MGR" "$MANIFEST" "$SLC" "$BGT" "$APPDELEGATE" "$SCENEDELEGATE" "$PLIST" "$PUBSPEC" "$LIVE_SYNC" "$MAIN"; do
   [[ -f "$f" ]] || { echo "FAIL: expected M7 file not found: $f" >&2; exit 1; }
 done
 
@@ -1333,11 +2326,12 @@ done
 # ---------------------------------------------------------------------------
 wfb="$(first_code_line 'WidgetsFlutterBinding.ensureInitialized()' "$WORKER")"
 dpr="$(first_code_line 'DartPluginRegistrant.ensureInitialized()' "$WORKER")"
-exec_task="$(first_code_line 'Workmanager().executeTask' "$WORKER")"
+# A call, never the helper's own `void executeWakeTask(` definition line.
+exec_task="$(first_code_line_e '^[[:space:]]*executeWakeTask\(' "$WORKER")"
 if [[ -z "$wfb" || -z "$dpr" || -z "$exec_task" ]]; then
-  fail "callbackDispatcher missing (in code) WidgetsFlutterBinding (${wfb:-absent}) / DartPluginRegistrant (${dpr:-absent}) / executeTask (${exec_task:-absent}) (reverted-draft bug #1)"
+  fail "callbackDispatcher missing (in code) WidgetsFlutterBinding (${wfb:-absent}) / DartPluginRegistrant (${dpr:-absent}) / executeWakeTask (${exec_task:-absent}) (reverted-draft bug #1)"
 elif ! { [[ "$wfb" -le "$dpr" ]] && [[ "$dpr" -le "$exec_task" ]]; }; then
-  fail "callbackDispatcher order wrong: WidgetsFlutterBinding(L$wfb) -> DartPluginRegistrant(L$dpr) -> executeTask(L$exec_task) must be non-decreasing (bug #1)"
+  fail "callbackDispatcher order wrong: WidgetsFlutterBinding(L$wfb) -> DartPluginRegistrant(L$dpr) -> executeWakeTask(L$exec_task) must be non-decreasing (bug #1)"
 fi
 
 # ---------------------------------------------------------------------------
@@ -1380,19 +2374,33 @@ for f in "$SLC" "$BGT"; do
 done
 
 # ---------------------------------------------------------------------------
-# 5. BGTask identifier parity: HavenBGTaskHandler.taskIdentifier MUST equal an
-#    Info.plist BGTaskSchedulerPermittedIdentifiers entry (xmllint = XML-comment
-#    safe; fixed-string compare = no regex-metachar leniency).
+# 5. BGTask identifier parity: HavenBGTaskHandler.taskIdentifier (the refresh
+#    task) and .processingTaskIdentifier (the processing task, 2026-12-11) are
+#    EXACTLY the Info.plist BGTaskSchedulerPermittedIdentifiers entries, and
+#    UIBackgroundModes names `fetch` and `processing`, the modes they need
+#    (xmllint = XML-comment safe; whole-line fixed-string compare = no
+#    regex-metachar or substring leniency). A permitted identifier with no
+#    handler, or a registered one not permitted, breaks Apple's contract.
 # ---------------------------------------------------------------------------
-swift_id="$(swift_str_value 'static let taskIdentifier' "$BGT")"
-if [[ -z "$swift_id" ]]; then
-  fail "could not extract HavenBGTaskHandler.taskIdentifier from $BGT"
-else
-  plist_ids="$(xmllint --nonet --xpath "//key[text()='BGTaskSchedulerPermittedIdentifiers']/following-sibling::array[1]/string/text()" "$PLIST" 2>/dev/null)"
-  if ! grep -qF -- "$swift_id" <<<"$plist_ids"; then
-    fail "BGTask identifier \"$swift_id\" (Swift) is NOT in Info.plist BGTaskSchedulerPermittedIdentifiers (comment-safe check) — a launch crash on device"
+plist_ids="$(xmllint --nonet --xpath "//key[text()='BGTaskSchedulerPermittedIdentifiers']/following-sibling::array[1]/string/text()" "$PLIST" 2>/dev/null)"
+swift_ids=""
+for decl in 'static let taskIdentifier' 'static let processingTaskIdentifier'; do
+  swift_id="$(swift_str_value "$decl" "$BGT")"
+  if [[ -z "$swift_id" ]]; then
+    fail "could not extract HavenBGTaskHandler.${decl#static let } from $BGT"
+  else
+    swift_ids+="${swift_id}"$'\n'
+    grep -qxF -- "$swift_id" <<<"$plist_ids" ||
+      fail "BGTask identifier \"$swift_id\" (Swift) is NOT in Info.plist BGTaskSchedulerPermittedIdentifiers (comment-safe check) — a launch crash on device"
   fi
-fi
+done
+[[ "$(sort <<<"$plist_ids")" == "$(sed '/^$/d' <<<"$swift_ids" | sort)" ]] ||
+  fail "Info.plist BGTaskSchedulerPermittedIdentifiers ($(tr '\n' ' ' <<<"$plist_ids")) is not exactly the two HavenBGTaskHandler identifiers — every permitted identifier needs a registered handler"
+plist_modes="$(xmllint --nonet --xpath "//key[text()='UIBackgroundModes']/following-sibling::array[1]/string/text()" "$PLIST" 2>/dev/null)"
+for mode in fetch processing; do
+  grep -qxF -- "$mode" <<<"$plist_modes" ||
+    fail "Info.plist UIBackgroundModes lacks '${mode}' — the $([[ "$mode" == fetch ]] && echo 'refresh' || echo 'processing') task never runs (found: $(tr '\n' ' ' <<<"${plist_modes:-none}"))"
+done
 
 # ---------------------------------------------------------------------------
 # 6. SLC + BGTask teardown channels bound (by VALUE) to their OWN distinct
@@ -1488,7 +2496,9 @@ telemetry_dependency_scan "$REPO_ROOT" || FAILED=1
 # ---------------------------------------------------------------------------
 for f in "$SLC" "$BGT" "$WORKER" "$IOS_DART" "$APPDELEGATE" "$MGR" \
   "$BG_SESSION" "$LOC_AUTH" "$WAKE_LOCK_KT" "$HAVEN_APP_KT" "$WAKE_LOCK_DART" \
-  "$STREAM_HANDLER" "$IOS_SOURCE"; do
+  "$STREAM_HANDLER" "$IOS_SOURCE" "$BOOT_RESUME_KT" "$RESUME_RULE_KT" \
+  "$BOOT_RECEIVER_KT" "$RESUME_NOTICE_KT" "$BG_LOCATION_KT" "$RESUME_GATE_DART" \
+  "$SHUTDOWN_PROOF_KT" "$CATCHUP_GATE_KT"; do
   presence_only_log_scan "$f" || FAILED=1
 done
 
@@ -1531,14 +2541,21 @@ done
 #     CLLocationManager and the live event sink would go with it and the iOS
 #     position stream would simply end mid-session).
 #
+#     SceneDelegate holds and builds none: it does not exist on a scene-less
+#     background launch and dies with its scene.
+#
 #     And the location stream handler, the one native file that HOLDS every
 #     coordinate the device produces, must contain NO PUBLISH SITE. Its only
 #     two ways to reach the network are a networking API of its own or a
 #     native→Dart trigger, so both are banned by name: it talks to Dart through
-#     the event sink and its channel replies ONLY. That keeps a background wake
-#     receive-only by construction — unlike the SLC and BGTask handlers, whose
-#     ONE sanctioned trigger (`invokeMethod("runCatchup", arguments: nil)`) is
-#     pinned payload-free by check 12.
+#     the event sink, its channel replies and ONE payload-free nudge,
+#     `invokeMethod("locationLaunch", arguments: nil)` in notifyLocationLaunch()
+#     (D4, 2026-11-28), which carries nothing and starts nothing itself. The
+#     stream handler has no publish site; a location relaunch publishes only
+#     through Dart's burst plane (OD-R1, 2026-11-26) — and the SLC and BGTask
+#     handlers stay receive-only, their ONE sanctioned trigger
+#     (`invokeMethod("runCatchup", arguments: nil)`) pinned payload-free by
+#     check 12.
 # ---------------------------------------------------------------------------
 code_has_e 'private +(lazy +)?(let|var) +bgTaskHandler' "$APPDELEGATE" ||
   fail "AppDelegate does not retain bgTaskHandler as a stored property"
@@ -1550,18 +2567,13 @@ code_has_e 'private +(lazy +)?(let|var) +locationStreamHandler' "$APPDELEGATE" |
 if [[ ! -f "$STREAM_HANDLER" ]]; then
   fail "check 13: expected file not found: $STREAM_HANDLER"
 else
-  stream_view="$(code_view "$STREAM_HANDLER")"
-  if [[ -z "${stream_view//[[:space:]]/}" ]]; then
-    fail "check 13: $(basename "$STREAM_HANDLER") holds no code to scan"
-  fi
-  publish_surface="$(grep -nE 'URLSession|URLRequest|NWConnection|NWListener|NWBrowser|CFStream|URLSessionWebSocketTask|invokeMethod\(' <<<"$stream_view" || true)"
-  if [[ -n "$publish_surface" ]]; then
-    fail "$(basename "$STREAM_HANDLER") gained a network API or a native→Dart invoke: ${publish_surface} — the location stream handler holds every coordinate the device produces and must have NO publish site. It reaches Dart through the event sink and its channel replies only; a networking call would publish from native code that no Dart consent gate can see, and an invokeMethod would be a second wake→work trigger outside the payload-free runCatchup chokepoint (check 12)"
-  fi
+  check_stream_handler_no_publish "$STREAM_HANDLER" || FAILED=1
 fi
+check_scene_delegate_holds_no_handler "$SCENEDELEGATE" || FAILED=1
 
 # ===========================================================================
-# RELEASED-STATE PINS (M7-E + M11 LIVE) — checks 14a-14i. A regression that
+# RELEASED-STATE PINS (M7-E + M11 LIVE) — checks 14a-14i, and the Android
+# boot/update resume pins 14j-14o after them. A regression that
 # re-inerts a shipped feature (M7-E background wakes, or M11's live-sync engine)
 # turns these red. See the header for the rollback story.
 # ===========================================================================
@@ -1594,11 +2606,23 @@ grep -qE 'defaultValue: *false' <<<"$live_sync_decl" &&
 code_has_e 'const liveSyncEnabled *= *false' "$LIVE_SYNC" &&
   fail "14b: liveSyncEnabled is a bare '= false' — the M11-shipped live-sync engine was re-inerted"
 
-# 14c. RebootReceiver MUST be enabled="true" (FGS restarts after reboot when
-#      sharing was on). xmllint = XML-comment safe.
-reboot_enabled="$(xmllint --nonet --xpath "string(//receiver[contains(@*[local-name()='name'],'RebootReceiver')]/@*[local-name()='enabled'])" "$MANIFEST" 2>/dev/null)"
-[[ "$reboot_enabled" == "true" ]] ||
-  fail "14c: RebootReceiver android:enabled is '${reboot_enabled:-absent}', must be 'true' (M7-E reboot re-arm)"
+# 14c. The plugin's RebootReceiver is REMOVED from the merged manifest, and
+#      BootResumeReceiver takes its place: not exported (only the system sends
+#      these broadcasts), and filtering exactly BOOT_COMPLETED and
+#      MY_PACKAGE_REPLACED — no unprotected QUICKBOOT_POWERON any app could
+#      send, no LOCKED_BOOT_COMPLETED before the user's storage is unlocked.
+#      The plugin's receiver started on options an OLD build stored, so the
+#      first update shipping a fix could not take part, and it could not see a
+#      permission revoked while Haven was not running. xmllint = comment safe.
+reboot_node="$(xmllint --nonet --xpath "string(//receiver[@*[local-name()='name']='com.pravera.flutter_foreground_task.service.RebootReceiver']/@*[local-name()='node'])" "$MANIFEST" 2>/dev/null)"
+[[ "$reboot_node" == "remove" ]] ||
+  fail "14c: the plugin RebootReceiver is not tools:node=\"remove\" (got '${reboot_node:-absent}') — it would start the service on options an old build stored, outside the resume rule"
+boot_exported="$(xmllint --nonet --xpath "string(//receiver[@*[local-name()='name']='.BootResumeReceiver']/@*[local-name()='exported'])" "$MANIFEST" 2>/dev/null)"
+[[ "$boot_exported" == "false" ]] ||
+  fail "14c: .BootResumeReceiver android:exported is '${boot_exported:-absent}', must be 'false' (only the system sends boot and package-replaced broadcasts)"
+boot_actions="$(xmllint --nonet --xpath "//receiver[@*[local-name()='name']='.BootResumeReceiver']/intent-filter/action/@*[local-name()='name']" "$MANIFEST" 2>/dev/null | grep -oE '"[^"]+"' | tr -d '"' | sort | tr '\n' ' ')"
+[[ "$boot_actions" == "android.intent.action.BOOT_COMPLETED android.intent.action.MY_PACKAGE_REPLACED " ]] ||
+  fail "14c: .BootResumeReceiver must filter exactly BOOT_COMPLETED and MY_PACKAGE_REPLACED (got '${boot_actions:-none}')"
 
 # 14d. RestartReceiver MUST STAY enabled="false" (Haven manages the FGS
 #      lifecycle explicitly; the plugin's ANR/kill auto-restart is suppressed).
@@ -1610,9 +2634,13 @@ restart_node="$(xmllint --nonet --xpath "//receiver[contains(@*[local-name()='na
 grep -q 'replace' <<<"$restart_node" ||
   fail "14d: RestartReceiver lost tools:node=\"replace\" — the plugin's auto-restart-on-ANR/kill behaviour would return"
 
-# 14e. autoRunOnBoot: true present (paired with 14c so the FGS actually restarts).
-code_has_e 'autoRunOnBoot: *true' "$MGR" ||
-  fail "14e: autoRunOnBoot: true is not set in $(basename "$MGR") ForegroundTaskOptions — the FGS will not restart after reboot"
+# 14e. The plugin's boot/update options are ABSENT. They steer only its
+#      RebootReceiver (removed, 14c); back in place they read as a second start
+#      path outside the resume rule.
+for opt in autoRunOnBoot autoRunOnMyPackageReplaced; do
+  code_has "$opt" "$MGR" &&
+    fail "14e: $opt is set in $(basename "$MGR") — BootResumeReceiver owns the boot and update start under the resume rule"
+done
 
 # 14f. The worker runs the REAL bootstrap, not the comment stub. Pin the three
 #      load-bearing bootstrap calls (in executable code) + the receive-only
@@ -1647,22 +2675,143 @@ code_has 'writeCatchupEnabledMirror()' "$MAIN" ||
 code_has 'registerIosBackgroundCatchupHandler(' "$MAIN" ||
   fail "14h: main.dart no longer calls registerIosBackgroundCatchupHandler() — the iOS runCatchup channel is unhandled"
 
-# 14i. AppDelegate MUST re-arm SLC + BGTask in applicationDidEnterBackground
-#      (A3) — closes the launch-arm-before-mirror-write lag for upgraders and
-#      same-session toggle-enablers. Bound to the enclosing function body.
-appbg_body="$(fn_slice 'func applicationDidEnterBackground' "$APPDELEGATE")"
-if [[ -z "$appbg_body" ]]; then
-  fail "14i: AppDelegate has no applicationDidEnterBackground override — the iOS one-launch arming lag (A3) is not closed"
-else
-  grep -qF -- 'slcHandler.startMonitoring()' <<<"$appbg_body" ||
-    fail "14i: applicationDidEnterBackground does not re-arm SLC (slcHandler.startMonitoring())"
-  grep -qF -- 'bgTaskHandler.scheduleNextCatchup()' <<<"$appbg_body" ||
-    fail "14i: applicationDidEnterBackground does not re-arm the BGTask (bgTaskHandler.scheduleNextCatchup())"
+# 14i. AppDelegate MUST re-arm SLC + BGTask on every backgrounding (A3),
+#      reached from SceneDelegate.sceneDidEnterBackground — see
+#      check_background_rearm above.
+check_background_rearm "$APPDELEGATE" "$SCENEDELEGATE" || FAILED=1
+# …and didFinishLaunching schedules it on EVERY launch, a location relaunch
+# included (OD-R1, 2026-11-26): a relaunched process that iOS suspends again
+# keeps the BGTask floor. At the body's own depth, so nothing conditional
+# (the former relaunch/else split above all) encloses it.
+launch_depth="$(fn_slice 'didFinishLaunchingWithOptions' "$APPDELEGATE" | awk "${LITERAL_FREE}"'
+  index($0, "bgTaskHandler.scheduleNextCatchup()") > 0 && !found { print depth; found = 1 }
+  { lfree = literal_free($0); depth += gsub(/[{]/, "&", lfree) - gsub(/[}]/, "&", lfree) }')"
+if [[ "$launch_depth" != "1" ]]; then
+  fail "14i: didFinishLaunching does not schedule the BGTask unconditionally (bgTaskHandler.scheduleNextCatchup() at brace depth ${launch_depth:-none}, want 1) — a location relaunch that iOS suspends again would lose its catch-up floor"
 fi
+
+# 14j. No android:stopWithTask anywhere: with it the service would stop when
+#      Haven is swiped away, and the plugin would return START_NOT_STICKY.
+stop_with_task="$(xmllint --nonet --xpath "count(//@*[local-name()='stopWithTask'])" "$MANIFEST" 2>/dev/null)"
+[[ "$stop_with_task" == "0" ]] ||
+  fail "14j: the manifest sets android:stopWithTask — sharing would stop when Haven is swiped away"
+code_has 'stopWithTask' "$MGR" &&
+  fail "14j: $(basename "$MGR") sets stopWithTask — sharing would stop when Haven is swiped away"
+
+# 14k. The Kotlin resume rule reads the SAME preferences the Dart side writes
+#      and the FGS gate reads: each literal in ResumeRule.kt is 'flutter.' plus
+#      its Dart constant, and the version is Dart's Android one. A drift reads a
+#      key nobody writes, which fails closed into a notice for everyone, or
+#      reads a stale version, which would resume without current consent.
+dart_const() { # <name> <file>: the value of `const <type> <name> = <literal>;`
+  local v; v="$(code_view "$2" | tr '\n' ' ')"
+  grep -oE "const (String|int) $1 *= *('[^']*'|[0-9]+)" <<<"$v" | head -1 | sed -E "s/.*= *//; s/'//g"
+}
+kt_const() { # <name>: the value of `const val <name> = <literal>` in ResumeRule.kt
+  local v; v="$(code_view "$RESUME_RULE_KT")"
+  grep -oE "const val $1 *= *(\"[^\"]*\"|[0-9]+L)" <<<"$v" | head -1 | sed -E 's/.*= *//; s/"//g'
+}
+if [[ ! -f "$RESUME_RULE_KT" ]]; then
+  fail "14k: expected file not found: $RESUME_RULE_KT"
+else
+  while read -r kt dart file; do
+    want="flutter.$(dart_const "$dart" "$file")"
+    got="$(kt_const "$kt")"
+    [[ "$want" != "flutter." && "$got" == "$want" ]] ||
+      fail "14k: ResumeRule.kt $kt is '${got:-absent}', must be '$want' (Dart $dart)"
+  done <<EOF14K
+SHARING kBackgroundSharingKey $LOCATION_CONSTS
+DISCLOSURE_FOREGROUND kLocationDisclosureAcceptedKey $LOCATION_CONSTS
+DISCLOSURE_BACKGROUND kLocationDisclosureBackgroundAcceptedKey $LOCATION_CONSTS
+DISCLOSURE_BACKGROUND_VERSION kLocationDisclosureBackgroundVersionKey $LOCATION_CONSTS
+LOCALE kLocaleKey $LOCALE_PROVIDER
+EOF14K
+  want_version="$(dart_const kAndroidBackgroundDisclosureVersion "$LOCATION_CONSTS")L"
+  got_version="$(kt_const BACKGROUND_DISCLOSURE_VERSION)"
+  [[ "$want_version" != "L" && "$got_version" == "$want_version" ]] ||
+    fail "14k: ResumeRule.kt BACKGROUND_DISCLOSURE_VERSION is '${got_version:-absent}', must be '$want_version' (Dart kAndroidBackgroundDisclosureVersion)"
+  for key in kBackgroundSharingKey kLocationDisclosureAcceptedKey \
+    kLocationDisclosureBackgroundAcceptedKey kLocationDisclosureBackgroundVersionKey; do
+    code_has "$key" "$RESUME_GATE_DART" ||
+      fail "14k: $(basename "$RESUME_GATE_DART") no longer reads $key — the FGS gate and the boot receiver must apply the same rule"
+  done
+fi
+
+# 14l. The resume path logs nothing (Rule 15) and the notice shows fixed text:
+#      every title/text the builder sets is a R.string resource, never a value
+#      assembled at runtime.
+for f in "$BOOT_RESUME_KT" "$RESUME_RULE_KT" "$BOOT_RECEIVER_KT" "$RESUME_NOTICE_KT" "$BG_LOCATION_KT" \
+  "$RESUME_WATCHDOG_KT" "$SYSTEM_RESTRICTIONS_KT" "$SHUTDOWN_PROOF_KT" "$CATCHUP_GATE_KT" "$MAIN_ACTIVITY_KT"; do
+  if [[ ! -f "$f" ]]; then
+    fail "14l: expected file not found: $f"
+    continue
+  fi
+  code_has_e '\bLog\.|println\(|\bprint\(' "$f" &&
+    fail "14l: $(basename "$f") logs — the resume path logs nothing (Rule 15)"
+done
+if [[ -f "$RESUME_NOTICE_KT" ]]; then
+  notice_text="$(code_view "$RESUME_NOTICE_KT" | grep -E 'setContentTitle\(|setContentText\(|bigText\(|NotificationChannel\(' -A2 || true)"
+  for call in setContentTitle setContentText bigText; do
+    line="$(grep -E "$call\(" -A1 <<<"$notice_text" | tr -d '\n')"
+    grep -qE "$call\( *(text\.)?getString\(R\.string\.android_resume_notice_[a-z_]+\)" <<<"$line" ||
+      fail "14l: ResumeNotice.kt $call does not take a R.string.android_resume_notice_* resource directly: ${line:-absent}"
+    grep -qE '\$|" *\+|\+ *"' <<<"$line" &&
+      fail "14l: ResumeNotice.kt $call assembles its text at runtime: $line"
+  done
+fi
+
+# 14m. flutter_foreground_task stays at the version BootResume.kt was written
+#      against. It calls the plugin's ForegroundServiceStatus,
+#      NotificationContent and ForegroundService directly, and depends on its
+#      REBOOT start, its stored-options reload and its START_STICKY mapping, so a
+#      bump re-reads those (as an MDK bump re-reads sdk_client.rs) and moves
+#      this pin in the same commit.
+fft_version="$(awk '/^  flutter_foreground_task:/{f=1} f && /^    version:/{gsub(/"/,"",$2); print $2; exit}' "$PUBSPEC_LOCK")"
+[[ "$fft_version" == "11.0.3" ]] ||
+  fail "14m: flutter_foreground_task resolves to '${fft_version:-absent}', not 11.0.3 — re-read the plugin classes BootResume.kt calls, then move this pin"
+
+# 14n. The system-start gate is the first thing the task's onStart awaits:
+#      a boot, update or sticky start is judged before the idle flag, Rust,
+#      the keyring or the session.
+onstart_body="$(fn_slice 'Future<void> onStart(DateTime timestamp, TaskStarter starter)' "$TASK_DART")"
+if [[ -z "$onstart_body" ]]; then
+  fail "14n: no onStart in $(basename "$TASK_DART")"
+else
+  first_await="$(grep -nE '\bawait\b' <<<"$onstart_body" | head -1)"
+  grep -qF 'await gate.check(starter)' <<<"$first_await" ||
+    fail "14n: onStart's first await is not the system-start gate: ${first_await:-none}"
+fi
+
+# 14o. A stop Haven makes is recorded even when no service runs: the boot
+#      receiver reads the plugin's API_STOP as "Haven stopped sharing", and the
+#      plugin writes it only when it stops a RUNNING service, so a stop of a
+#      service that already died would leave a notice owed to whoever is (or
+#      is no longer) signed in at the next boot.
+mark_kt="$(fn_slice 'fun markStopped(context: Context)' "$BOOT_RESUME_KT")"
+if ! grep -qF 'if (ForegroundService.isRunningServiceState.value) return' <<<"$mark_kt" ||
+  ! grep -qF 'ForegroundServiceStatus.setData(context, ForegroundServiceAction.API_STOP)' <<<"$mark_kt"; then
+  fail "14o: BootResume.markStopped no longer writes API_STOP for a service that is not running (and only then)"
+fi
+code_has '"markStopped" -> {' "$BG_LOCATION_KT" && code_has 'BootResume.markStopped(activity)' "$BG_LOCATION_KT" ||
+  fail "14o: BackgroundLocation.kt no longer answers markStopped with BootResume.markStopped"
+stop_dart="$(fn_slice 'static Future<void> _stopService() async {' "$MGR")"
+grep -A1 -F 'if (!isRunning) {' <<<"$stop_dart" | grep -qF 'await _markStopped();' ||
+  fail "14o: $(basename "$MGR") _stopService no longer records the stop when no service is running"
+
+# 14p-14s. The user's Stop in every run, the shutdown proof, the catch-up's
+#      refusal and the resume notice's one way out (the functions above).
+check_resume_watchdog_rule "$KOTLIN_DIR" || true
+check_shutdown_proof "$KOTLIN_DIR" || true
+check_catchup_gate "$KOTLIN_DIR" "$MANIFEST" "$WORKER" || true
+check_notice_claim "$KOTLIN_DIR" || true
+
+# 14t. A start of the sharing task re-arms the catch-up after the gate lets it
+#      run, and never initializes WorkManager (the function above).
+check_catchup_rearm "$TASK_DART" "$WORKER" || true
 
 # ---------------------------------------------------------------------------
 if [[ "$FAILED" -ne 0 ]]; then
   echo "M7 native-wake guard FAILED — see failures above." >&2
   exit 1
 fi
-echo "OK: M7 native-wake structural invariants hold (13 checks + the 9b dependency-surface scan + 9 M7-E released-state pins)."
+echo "OK: M7 native-wake structural invariants hold (13 checks + the 9b dependency-surface scan + 9 released-state pins + 11 Android resume pins)."

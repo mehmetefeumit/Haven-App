@@ -53,19 +53,20 @@ final isIOSProvider = Provider<bool>((_) => Platform.isIOS);
 /// background.
 ///
 /// The initial value is DERIVED from the binding rather than defaulting to a
-/// literal: on a background launch (an iOS SLC/region relaunch, which builds
-/// providers before the first frame) a literal `true` would let the provider
-/// open a background-capable session that iOS refuses outright — failing OPEN
-/// on the invariant that no such session is ever started from the background.
-/// A not-yet-dispatched state (`null`) maps to `true`, which is the ordinary
+/// literal: on a background launch (iOS runs the engine before any scene
+/// connects, and one may never connect, so the providers build under the
+/// `detached` seed) a literal `true` would let the provider open a
+/// background-capable session that iOS refuses outright — failing OPEN on the
+/// invariant that no such session is ever started from the background. A
+/// not-yet-dispatched state (`null`) maps to `true`, which is the ordinary
 /// foreground launch; it never occurs on iOS, whose embedder seeds
 /// `detached`. `inactive` is usually the transient the OS sandwiches around
 /// `resumed` and is not treated as backgrounded — which fails OPEN on an iOS
-/// background launch that loads its window: `viewWillAppear` sends `inactive`,
-/// read here as the overwritten seed or as the delivered message, and no
-/// `resumed` follows. The native session refuses that start, so the invariant
-/// holds, and the location service keeps its stream open so the next
-/// foreground `resumeStream()` starts the session.
+/// background launch a scene connects to: its `viewWillAppear` sends
+/// `inactive`, read here as the overwritten seed or as the delivered message,
+/// and no `resumed` follows. The native session refuses that start, so the
+/// invariant holds, and the location service keeps its stream open so the
+/// next foreground `resumeStream()` starts the session.
 ///
 /// Never a claim to the live-sync engine: see `appIsResumed`.
 final appForegroundProvider = StateProvider<bool>((_) {
@@ -90,9 +91,11 @@ final appForegroundProvider = StateProvider<bool>((_) {
 /// session while foregrounded, as iOS requires — and the native owner refuses
 /// such a start from the background outright. A disable-while-paused
 /// rebuild only ever downgrades (removes the keep-alive), which is safe.
-/// Note: `BackgroundSharingNotifier` rebuilds start at `false` until the
-/// persisted value loads — a momentary extra rebuild while foregrounded,
-/// harmless by design (fail-closed toward no background capability).
+/// Note: on iOS `BackgroundSharingNotifier` starts at `false` until the
+/// persisted value loads (it arms the native session first) — a momentary
+/// extra rebuild while foregrounded, harmless by design (fail-closed toward
+/// no background capability). On Android it starts at the stored consent, so
+/// a launch starts the platform stream once.
 ///
 /// On the disabled rebuild the service's cached stream position is cleared,
 /// so plaintext coordinates never outlive the consent that produced them.
@@ -127,8 +130,8 @@ final locationStreamProvider = StreamProvider<Position>((ref) {
   // would cancel the kept iOS session on the pause write and rebuild it at
   // the resume frame — the one restart iOS refuses to honour.
   if (!ref.read(appForegroundProvider)) {
-    // Built while not foregrounded: a background launch (an iOS SLC/region
-    // relaunch before the first frame) or a forced flush. Never START a
+    // Built while not foregrounded: a background launch (an iOS process no
+    // scene may ever connect to) or a forced flush. Never START a
     // session here. The resume write rebuilds this provider — this branch is
     // the only place that watches the foreground state.
     ref.watch(appForegroundProvider);

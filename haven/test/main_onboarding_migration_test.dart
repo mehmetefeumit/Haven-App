@@ -19,7 +19,9 @@ void main() {
   test('fresh install (no flags, no identity) → all false', () async {
     SharedPreferences.setMockInitialValues(<String, Object>{});
 
-    final flags = await loadInitialOnboardingFlags(hasIdentity: false);
+    final flags = await loadInitialOnboardingFlags(
+      hasIdentity: () async => false,
+    );
 
     expect(flags, OnboardingFlags.none);
   });
@@ -27,7 +29,9 @@ void main() {
   test('genuine legacy user (no flags, identity present) → all true', () async {
     SharedPreferences.setMockInitialValues(<String, Object>{});
 
-    final flags = await loadInitialOnboardingFlags(hasIdentity: true);
+    final flags = await loadInitialOnboardingFlags(
+      hasIdentity: () async => true,
+    );
 
     expect(flags.introSeen, isTrue);
     expect(flags.completed, isTrue);
@@ -38,29 +42,28 @@ void main() {
     expect(prefs.getBool(kOnboardingDisplayNameSetKey), isTrue);
   });
 
-  test(
-    'crash after create, before complete (introSeen persisted, identity '
-    'present) resumes at create-identity — NOT silently completed',
-    () async {
-      SharedPreferences.setMockInitialValues(<String, Object>{
-        kOnboardingIntroSeenKey: true,
-      });
+  test('crash after create, before complete (introSeen persisted, identity '
+      'present) resumes at create-identity — NOT silently completed', () async {
+    SharedPreferences.setMockInitialValues(<String, Object>{
+      kOnboardingIntroSeenKey: true,
+    });
 
-      final flags = await loadInitialOnboardingFlags(hasIdentity: true);
+    final flags = await loadInitialOnboardingFlags(
+      hasIdentity: () async => true,
+    );
 
-      expect(flags.introSeen, isTrue);
-      expect(
-        flags.completed,
-        isFalse,
-        reason: 'a mid-flow crash must not be treated as a legacy user',
-      );
-      // The router would resume this at the idempotent create-identity screen.
-      expect(
-        resolveStep(introSeen: flags.introSeen, completed: flags.completed),
-        OnboardingStep.createIdentity,
-      );
-    },
-  );
+    expect(flags.introSeen, isTrue);
+    expect(
+      flags.completed,
+      isFalse,
+      reason: 'a mid-flow crash must not be treated as a legacy user',
+    );
+    // The router would resume this at the idempotent create-identity screen.
+    expect(
+      resolveStep(introSeen: flags.introSeen, completed: flags.completed),
+      OnboardingStep.createIdentity,
+    );
+  });
 
   test('already completed → stays completed', () async {
     SharedPreferences.setMockInitialValues(<String, Object>{
@@ -68,7 +71,9 @@ void main() {
       kOnboardingCompletedKey: true,
     });
 
-    final flags = await loadInitialOnboardingFlags(hasIdentity: true);
+    final flags = await loadInitialOnboardingFlags(
+      hasIdentity: () async => true,
+    );
 
     expect(flags.completed, isTrue);
   });
@@ -78,9 +83,49 @@ void main() {
       kOnboardingIntroSeenKey: true,
     });
 
-    final flags = await loadInitialOnboardingFlags(hasIdentity: false);
+    final flags = await loadInitialOnboardingFlags(
+      hasIdentity: () async => false,
+    );
 
     expect(flags.introSeen, isTrue);
     expect(flags.completed, isFalse);
+  });
+
+  // The probe reads the identity secret from secure storage before the first
+  // frame; only an install with neither flag stored has a use for the answer.
+  for (final stored in <Map<String, Object>>[
+    {kOnboardingIntroSeenKey: true},
+    {kOnboardingCompletedKey: true},
+    {kOnboardingIntroSeenKey: true, kOnboardingCompletedKey: true},
+    {kOnboardingIntroSeenKey: false},
+    {kOnboardingCompletedKey: false},
+  ]) {
+    test('the identity probe is not run when $stored is stored', () async {
+      SharedPreferences.setMockInitialValues(stored);
+      var probes = 0;
+
+      await loadInitialOnboardingFlags(
+        hasIdentity: () async {
+          probes++;
+          return true;
+        },
+      );
+
+      expect(probes, 0);
+    });
+  }
+
+  test('the identity probe is run once when neither flag is stored', () async {
+    SharedPreferences.setMockInitialValues(<String, Object>{});
+    var probes = 0;
+
+    await loadInitialOnboardingFlags(
+      hasIdentity: () async {
+        probes++;
+        return false;
+      },
+    );
+
+    expect(probes, 1);
   });
 }

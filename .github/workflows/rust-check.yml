@@ -68,7 +68,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -81,6 +81,7 @@ jobs:
           workspaces: |
             haven-core
             tooling/logscan
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # `--locked` refuses to resolve if Cargo.lock no longer satisfies the
       # manifests, so the lock the repo guards read (check_mdk_supply_chain.sh,
@@ -176,15 +177,16 @@ jobs:
     if: ${{ inputs.group == 'all' || inputs.group == 'suite' }}
     runs-on: ubuntu-latest
     # A hung test otherwise holds the runner to GitHub's six-hour limit (CI run
-    # 42134143952). Twice the worst of ten green runs (26-40 minutes).
-    timeout-minutes: 80
+    # 42134143952). Twice the worst of ten green runs (26-40 minutes), plus
+    # the release peer's and the exchange's own caps below (45 + 5).
+    timeout-minutes: 130
     defaults:
       run:
         working-directory: haven-core
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -198,6 +200,7 @@ jobs:
             haven-core
             tooling/logscan
           key: haven-core-suite
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # As in haven-core: the guarded lock is the built lock.
       - name: Resolve from the committed lockfile
@@ -214,6 +217,50 @@ jobs:
         run: |
           set -o pipefail
           cargo test --tests 2>&1 | tee "${RUNNER_TEMP}/haven-core-suite-cargo-test.log"
+
+      # The mixed-version exchange (docs/LAUNCH_GATE.md, "Upgrade from the
+      # previous release's state"): the previous release's peer, built from
+      # its tag, against this build. The newest fixture alone is built, so a
+      # run never builds more than one peer, and older fixtures add nothing
+      # here. A peer is immutable for its recipe, so it is cached under a key
+      # of that fixture's recipe, its patches and the script, saved only on
+      # main like every cache here; a miss or an eviction builds it from the
+      # tag, never skips. What both steps print is appended to the suite's
+      # transcript, which the scan below reads. Measured locally on 4 shared
+      # cores, two cold peers took 21 and 11 min (18-20 min of CPU), so its cap
+      # is 45, over twice the slower; the exchange took under two minutes
+      # including its build.
+      - name: Name the release peer's cache
+        id: peer-key
+        run: |
+          key="$(bash ../scripts/ci/mixed_version_exchange.sh key)"
+          echo "key=release-peer-${RUNNER_OS}-${key}" >>"${GITHUB_OUTPUT}"
+
+      - name: Restore the release peer
+        id: release-peers
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ runner.temp }}/release-peers
+          key: ${{ steps.peer-key.outputs.key }}
+
+      - name: Build the release peer
+        timeout-minutes: 45
+        run: |
+          set -o pipefail
+          bash ../scripts/ci/mixed_version_exchange.sh peers "${RUNNER_TEMP}/release-peers" 2>&1 | tee -a "${RUNNER_TEMP}/haven-core-suite-cargo-test.log"
+
+      - name: Keep the release peer for later runs
+        if: ${{ github.ref == 'refs/heads/main' && steps.release-peers.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ runner.temp }}/release-peers
+          key: ${{ steps.release-peers.outputs.cache-primary-key }}
+
+      - name: Mixed-version exchange
+        timeout-minutes: 5
+        run: |
+          set -o pipefail
+          bash ../scripts/ci/mixed_version_exchange.sh run "${RUNNER_TEMP}/release-peers" 2>&1 | tee -a "${RUNNER_TEMP}/haven-core-suite-cargo-test.log"
 
       # Security Rule 15 over the transcript, rules-only, before anything else
       # reads it; the haven-core job's step says why the job log is the sink.
@@ -235,7 +282,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -251,6 +298,7 @@ jobs:
             haven/rust_builder
             tooling/logscan
           key: rust-builder
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # As in haven-core: the guarded lock is the built lock.
       - name: Resolve from the committed lockfile
@@ -279,8 +327,8 @@ jobs:
       # profile_metadata_debug_redacts_the_picture_hash,
       # location_message_result_ffi_debug_redacts_secrets,
       # ffi_relay_event_debug_is_presence_only) and the M10 logout-wipe tests
-      # decorative. coverage.yml's rust job is `working-directory: haven-core`
-      # and does NOT reach this crate.
+      # decorative. coverage.yml's rust-builder-coverage job runs them again,
+      # instrumented on the pinned toolchain, to measure this crate.
       - name: Run tests
         run: |
           set -o pipefail
@@ -326,7 +374,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -341,6 +389,7 @@ jobs:
             tooling/e2e/local-blossom
             tooling/logscan
           key: e2e-tooling
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # As in haven-core: the guarded lock is the built lock.
       - name: Resolve from the committed lockfile
@@ -436,7 +485,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -448,6 +497,7 @@ jobs:
         with:
           workspaces: tooling/logscan
           key: logscan-tooling
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # As in haven-core: the guarded lock is the built lock.
       - name: Resolve from the committed lockfile
@@ -600,15 +650,15 @@ jobs:
     name: soak tooling (Tier-1 soak rig)
     if: ${{ inputs.group == 'all' || inputs.group == 'tooling' }}
     runs-on: ubuntu-latest
-    # 60, not 45: two cold compiles (test, then [profile.soak]) of haven-core with vendored OpenSSL + SQLCipher, then a suite whose own bounded waits are minutes.
-    timeout-minutes: 60
+    # 75: two cold compiles (test, then [profile.soak]) of haven-core with vendored OpenSSL + SQLCipher, then a suite whose own bounded waits are minutes. The slowest of 16 main runs (2026-11-19..28) took 50.4 min before S28, S29 and the Welcome-size pin added about 4 min of serial test time; 60 would leave that worst case under 10% to spare.
+    timeout-minutes: 75
     defaults:
       run:
         working-directory: tooling/soak
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -628,6 +678,7 @@ jobs:
           # inside it rather than by a fixed debug/release list, so
           # `target/soak` is pruned like any other.
           shared-key: soak-crate
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # As in haven-core: the guarded lock is the built lock.
       - name: Resolve from the committed lockfile
@@ -653,6 +704,14 @@ jobs:
       - name: One MLS universe with haven-core, from the pinned sources
         working-directory: ${{ github.workspace }}
         run: bash scripts/ci/check_lockfile_universe.sh
+
+      # What dependabot-lockfile-sync.yml commits to a Dependabot branch: the
+      # re-lock (offline, against a local registry) and the commit (against a
+      # stub API). It needs cargo, so it runs here, beside the guard above
+      # that holds the roots it re-locks to one universe.
+      - name: Lockfile sync self-test
+        working-directory: ${{ github.workspace }}
+        run: bash scripts/ci/sync_cargo_lockfiles.sh --self-test
 
       # `test-utils` MUST NOT reach a shipped build. `rust_builder` names it as
       # a DEV-dependency on purpose (its own tests need the seams), and a bare
@@ -697,10 +756,12 @@ jobs:
         working-directory: ${{ github.workspace }}
         run: bash scripts/ci/check_mdk_supply_chain.sh --adapter-features
 
-      # The rig derives S01's and S17's liveness bounds from nostr-relay-pool's
-      # own reconnect constants, and S26's from the relay manager's. They are private to that crate, so the rig
-      # carries its own copies; this step is what stops the two drifting — it
-      # reads the VENDORED source cargo just resolved, not a doc.
+      # The rig derives S01's and S17's liveness bounds from Haven's re-dial
+      # constants (public, named by the rig) and nostr-relay-pool's dial
+      # timeout, and S26's from the relay manager's. The private ones the rig
+      # carries as its own copies; this step is what stops the two drifting —
+      # it reads the VENDORED source cargo just resolved, not a doc. It also
+      # pins the crate branch the live pools' reconnect(false) rests on.
       - name: Reconnect constants still say what the bounds assume
         run: |
           set -euo pipefail
@@ -713,17 +774,45 @@ jobs:
             echo "::error::nostr-relay-pool's vendored constants.rs was not found, so the rig's reconnect bounds are pinned against nothing. This is a broken guard, not a passing one."
             exit 2
           fi
+          inner="$(find "${CARGO_HOME:-${HOME}/.cargo}/registry/src" \
+                     -maxdepth 5 -type f -path '*nostr-relay-pool-*/src/relay/inner.rs' \
+                     | sort -V | tail -1)"
+          if [[ -z "${inner}" ]]; then
+            echo "::error::nostr-relay-pool's vendored relay/inner.rs was not found, so the one-dial branch the live pools rely on is pinned against nothing. This is a broken guard, not a passing one."
+            exit 2
+          fi
           status=0
-          for want in \
-            'DEFAULT_CONNECTION_TIMEOUT' \
-            'MAX_RETRY_INTERVAL' \
-            'JITTER_RANGE'; do
-            grep -qE "^pub(\((crate|super)\))? const ${want}" "${src}" || {
-              echo "::error::${want} is gone from nostr-relay-pool's constants.rs; tooling/soak/src/oracle/bounds.rs derives a liveness bound from it."
-              status=1
+          # `tooling/soak/src/oracle/bounds.rs::POOL_DIAL_TIMEOUT_SECS`: the value,
+          # and that it is still what the connection task gives its one dial.
+          grep -nE '^pub(\((crate|super)\))? const DEFAULT_CONNECTION_TIMEOUT: Duration = Duration::from_secs\(60\);' "${src}" || {
+            echo "::error::DEFAULT_CONNECTION_TIMEOUT is gone from nostr-relay-pool's constants.rs or is no longer 60 s; tooling/soak/src/oracle/bounds.rs::POOL_DIAL_TIMEOUT_SECS restates it."
+            status=1
+          }
+          grep -nE '\._try_connect\(DEFAULT_CONNECTION_TIMEOUT, ' "${inner}" || {
+            echo "::error::nostr-relay-pool's connection task no longer dials with DEFAULT_CONNECTION_TIMEOUT; tooling/soak/src/oracle/bounds.rs::POOL_DIAL_TIMEOUT_SECS prices one dial at it."
+            status=1
+          }
+          # The live pools register every relay with reconnect(false)
+          # (check_engine_client_options.sh check 13) because, with it off, the
+          # connection task writes Terminated and leaves its loop: one dial, then
+          # exit, and Haven re-dials. Read off the branch itself: the `if` on
+          # `self.opts.reconnect`, and its `else` up to the brace that closes it.
+          branch="$(awk '
+            !found && /^[[:space:]]+if self\.opts\.reconnect \{$/ {
+              found = 1; indent = substr($0, 1, index($0, "if") - 1); print NR ": " $0; next
             }
-          done
-          grep -nE '^pub(\((crate|super)\))? const (DEFAULT_CONNECTION_TIMEOUT|MAX_RETRY_INTERVAL|JITTER_RANGE)' "${src}" || true
+            found && !otherwise && $0 == indent "} else {" { otherwise = 1; print NR ": " $0; next }
+            otherwise && $0 == indent "}" { exit }
+            otherwise && /self\.set_status\(RelayStatus::Terminated, true\);|^[[:space:]]+break;$/ { print NR ": " $0 }
+          ' "${inner}")"
+          printf '%s\n' "${branch}"
+          if [[ "${branch}" != *"if self.opts.reconnect {"* ]]; then
+            echo "::error::nostr-relay-pool's connection task no longer decides its retry on self.opts.reconnect (relay/inner.rs). The live pools' reconnect(false) may no longer mean one dial per task; re-read the loop before bumping."
+            status=1
+          elif [[ "${branch}" != *"set_status(RelayStatus::Terminated, true);"* || "${branch}" != *"break;"* ]]; then
+            echo "::error::with reconnect off, nostr-relay-pool's connection task no longer writes Terminated and leaves its loop (relay/inner.rs). A task of a live pool could then outlive its dial and dial again behind a pause or a stop; re-read the loop before bumping."
+            status=1
+          fi
           # Same for the two private haven-core constants behind
           # `location_publish_window()`: one attempt, a 5 s ack window.
           # Anchored at the workspace: this job's steps run from tooling/soak.

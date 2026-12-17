@@ -56,11 +56,26 @@ import 'package:haven/src/constants/location.dart';
 ///
 /// The floor is applied last, so it wins over the ceiling: an interval under
 /// it is not a duty-cycled request at all.
+///
+/// [anchor] is where the platform measures the request's first delivery from,
+/// when that is not [now]: a re-aim after a delivery, which the platform holds
+/// back by `interval − age(the fix it just delivered)`
+/// (`LocationProviderManager.calculateRequestDelayMillis`). The aim and the
+/// floor are both instants from [now], and the interval is measured from the
+/// anchor to them, so the delivery still lands on the aim and the delay stays
+/// over `MIN_REQUEST_DELAY_MS` while the fix reached the caller within 1 s of
+/// being taken (the platform's anchor is the fix, the caller's its arrival) —
+/// floored from [now] alone it would sit under it whenever planning took over
+/// a second, a continuous HIGH_ACCURACY request. Clamped to [now], because
+/// the wall clock can step back between the delivery and the plan. Omitted,
+/// the result is exactly what it was without it.
 Duration nextFixRequestInterval({
   required DateTime earliestDue,
   required DateTime now,
   required DateTime plannedPublishStart,
+  DateTime? anchor,
 }) {
+  final from = anchor == null || anchor.isAfter(now) ? now : anchor;
   final target = earliestDue.subtract(kBackgroundFixLeadTime);
   final latest = _earlier(
     plannedPublishStart.add(
@@ -68,8 +83,9 @@ Duration nextFixRequestInterval({
     ),
     now.add(kLocationPublishMaxInterval),
   );
-  final interval = _earlier(target, latest).difference(now);
-  return interval < kMinFixRequestInterval ? kMinFixRequestInterval : interval;
+  final aim = _earlier(target, latest);
+  final floor = now.add(kMinFixRequestInterval);
+  return (aim.isBefore(floor) ? floor : aim).difference(from);
 }
 
 /// Whether a live registration aimed at [registeredTarget] is close enough to

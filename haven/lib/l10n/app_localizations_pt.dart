@@ -219,6 +219,26 @@ class AppLocalizationsPt extends AppLocalizations {
   String get settingsAboutTitle => 'Sobre';
 
   @override
+  String get diagnosticReportTitle => 'Relatório de diagnóstico';
+
+  @override
+  String get diagnosticReportIntro =>
+      'Um resumo curto de como o compartilhamento, os convites e os relays estão funcionando neste dispositivo, para você incluir ao relatar um problema. O relatório em si fica em inglês para que a equipe do Haven possa lê-lo.';
+
+  @override
+  String get diagnosticReportPrivacy =>
+      'O relatório não contém nomes, localizações, chaves nem endereços de relays. O Haven nunca o envia para lugar nenhum — é você quem escolhe quem vai vê-lo.';
+
+  @override
+  String get diagnosticReportBuilding => 'Preparando o relatório';
+
+  @override
+  String get diagnosticReportCopy => 'Copiar relatório';
+
+  @override
+  String get diagnosticReportCopied => 'Relatório copiado';
+
+  @override
   String get settingsDebugOverlayTitle => 'Sobreposição de log de depuração';
 
   @override
@@ -568,11 +588,35 @@ class AppLocalizationsPt extends AppLocalizations {
       'A otimização de bateria continua ativada para o Haven. Alguns celulares a usam para interromper o compartilhamento em segundo plano sem avisar. Exclua o Haven da otimização para manter o compartilhamento confiável.';
 
   @override
+  String get locationSettingsAndroidBackgroundRestrictedNote =>
+      'O Android está restringindo o uso de bateria do Haven em segundo plano, então o compartilhamento pode ser interrompido e talvez não volte sozinho. Você pode mudar isso nas configurações do app Haven, na opção de bateria.';
+
+  @override
+  String get locationSettingsIosBackgroundRefreshNote =>
+      'A Atualização em 2º Plano está desativada para o Haven, então o iOS pode não iniciar o Haven de novo em segundo plano depois que ele for fechado.';
+
+  @override
+  String get locationSettingsIosLowPowerNote =>
+      'O Modo de Pouca Energia está ativado. Ele pausa a Atualização em 2º Plano, então o iOS pode não iniciar o Haven de novo em segundo plano até que o Modo de Pouca Energia seja desativado.';
+
+  @override
   String get locationSettingsErrorSnack => 'Algo deu errado';
 
   @override
   String get locationSettingsIntro =>
-      'O Haven compartilha sua localização com seus círculos sempre que o app está aberto. Ative esta opção e seus círculos continuam vendo a localização enquanto o Haven está em segundo plano. Se o sistema fechar o Haven, seu próprio compartilhamento é interrompido — o Haven ainda pode acordar para buscar a localização dos seus círculos, mas nunca para enviar a sua. No Android, o compartilhamento continua mesmo quando você desliza o Haven para fora da lista de apps recentes e volta a funcionar sozinho depois que o telefone é reiniciado. No iPhone, o compartilhamento continua interrompido até você abrir o Haven.';
+      'O Haven compartilha sua localização com seus círculos sempre que o app está aberto. Ative esta opção e seus círculos continuam vendo a localização enquanto o Haven está em segundo plano. Deslizar o Haven para fora da lista de apps recentes não desativa esta configuração; só o botão abaixo faz isso.';
+
+  @override
+  String get locationSettingsIntroAndroid =>
+      'O compartilhamento continua quando você desliza o Haven para fora da lista de apps recentes. Depois que o telefone reinicia normalmente ou o Haven é atualizado, o compartilhamento volta sozinho se o Haven puder usar sua localização o tempo todo (no Android 10 ou anterior, basta que o Haven possa usar sua localização). Se não puder, ou se o telefone desligar de repente ou travar, o compartilhamento continua interrompido e o Haven mostra uma notificação que você pode tocar para retomar. O Haven mostra essa notificação só uma vez para cada motivo, não toda vez. Se você usar as opções \"Parar\" ou \"Forçar fechamento\" do próprio Android no Haven, o compartilhamento continua interrompido até você abrir o app.';
+
+  @override
+  String get locationSettingsIntroAndroidNoUpdateResume =>
+      'O compartilhamento continua quando você desliza o Haven para fora da lista de apps recentes. Depois que o telefone reinicia normalmente, o compartilhamento volta sozinho se o Haven puder usar sua localização o tempo todo. Se não puder, se o Haven for atualizado ou se o telefone desligar de repente ou travar, o compartilhamento continua interrompido e o Haven mostra uma notificação que você pode tocar para retomar. O Haven mostra essa notificação só uma vez para cada motivo, não toda vez. Se você usar as opções \"Parar\" ou \"Forçar fechamento\" do próprio Android no Haven, o compartilhamento continua interrompido até você abrir o app.';
+
+  @override
+  String get locationSettingsIntroIos =>
+      'Com a localização definida como \"Sempre\", o compartilhamento pode voltar sozinho depois que o Haven é fechado, mesmo que você não tenha se deslocado; é o iOS que decide quando, então não é garantido. O iOS pode despertar o Haven depois que você se deslocar algumas centenas de metros e também quando atualiza os apps em segundo plano. Se você deslizar o Haven para fechá-lo, o compartilhamento ainda pode voltar sozinho, mas o iOS costuma esperar até você se deslocar algumas centenas de metros. Depois que o telefone reinicia, isso só acontece quando você também o tiver desbloqueado. Com \"Durante o Uso do App\", o compartilhamento é interrompido quando o Haven é fechado e volta quando você abre o app.';
 
   @override
   String get locationSettingsToggleTitle => 'Compartilhar em segundo plano';
@@ -583,7 +627,25 @@ class AppLocalizationsPt extends AppLocalizations {
 
   @override
   String get locationSettingsIosLimitedNote =>
-      'O compartilhamento continua funcionando em segundo plano com sua permissão atual, e enquanto isso o iOS mostra a própria barra azul de localização no topo da tela. Escolha \"Sempre\" para o Haven nos Ajustes para que ele também possa recuperar as localizações dos seus círculos depois que o iOS fechar o app. Com \"Sempre\", o iOS pode mostrar a seta de localização na barra de status em vez dessa barra azul. Seu próprio compartilhamento é retomado quando você reabre o Haven.';
+      'O compartilhamento continua funcionando em segundo plano com sua permissão atual, e enquanto isso o iOS mostra a própria barra azul de localização no topo da tela. Se o Haven for fechado, o compartilhamento é interrompido até você abrir o app de novo. Com o Haven definido como \"Sempre\" nos Ajustes, o compartilhamento pode voltar sozinho depois que o Haven for fechado, mesmo que você não tenha se deslocado; o iOS decide quando. Com \"Sempre\", o iOS pode mostrar a seta de localização na barra de status em vez dessa barra.';
+
+  @override
+  String get locationSettingsResumeConsentNote =>
+      'O compartilhamento em segundo plano está ativado. Se ele parar, por exemplo quando o telefone reiniciar, o Haven não vai retomá-lo sozinho até você concordar com o aviso atualizado sobre o compartilhamento em segundo plano.';
+
+  @override
+  String get locationSettingsResumeConsentAction => 'Revisar aviso';
+
+  @override
+  String locationSettingsAndroidAllTimeNote(String optionLabel) {
+    return 'A permissão de localização do Haven não está definida como \"$optionLabel\", então o compartilhamento não vai voltar sozinho depois que o telefone reiniciar ou o Haven for atualizado. Nesse caso, ele fica interrompido até você abrir o Haven. O Haven só mostra uma notificação de lembrete na primeira vez.';
+  }
+
+  @override
+  String get locationSettingsAndroidAllTimeAction => 'Alterar permissão';
+
+  @override
+  String get locationBackgroundAllTimeOptionFallback => 'Permitir o tempo todo';
 
   @override
   String get locationSettingsAndroidHeader =>
@@ -595,7 +657,7 @@ class AppLocalizationsPt extends AppLocalizations {
 
   @override
   String get locationSettingsAndroidBattery =>
-      'Para um compartilhamento em segundo plano confiável, exclua também o Haven da otimização de bateria. Vá em Configurações → Apps → Haven → Bateria → Permitir o tempo todo.';
+      'Para um compartilhamento em segundo plano confiável, exclua também o Haven da otimização de bateria. Vá em Configurações → Apps → Haven → Bateria → Sem restrições.';
 
   @override
   String get locationSettingsAndroidVendors =>
@@ -634,7 +696,7 @@ class AppLocalizationsPt extends AppLocalizations {
 
   @override
   String get locationDisclosureBackgroundIos =>
-      'Este app usa dados de localização para permitir o compartilhamento com seus círculos mesmo quando o Haven está em segundo plano e você não está usando o app. Se o iOS fechar o Haven, o compartilhamento é interrompido até você abrir o app de novo — o Haven ainda pode acordar para buscar a localização dos seus círculos, mas nunca para enviar a sua.';
+      'Este app usa dados de localização para permitir o compartilhamento com seus círculos mesmo quando o Haven está em segundo plano e você não está usando o app. Se a localização estiver definida como \"Sempre\", o compartilhamento pode voltar sozinho depois que o Haven for fechado, mesmo que você não tenha se deslocado; o iOS decide quando, então não é garantido. O iOS pode despertar o Haven depois que você se deslocar algumas centenas de metros e também quando atualiza os apps em segundo plano. Se você deslizar o Haven para fechá-lo, o compartilhamento ainda pode voltar sozinho, mas o iOS costuma esperar até você se deslocar algumas centenas de metros. Depois de uma reinicialização, isso só acontece quando você também tiver desbloqueado o telefone. Com \"Durante o Uso do App\", o compartilhamento é interrompido quando o Haven é fechado e continua assim até você abrir o app de novo.';
 
   @override
   String get locationDisclosureManage =>
@@ -647,8 +709,28 @@ class AppLocalizationsPt extends AppLocalizations {
   String get locationDisclosureNotNow => 'Agora não';
 
   @override
+  String get locationDisclosureUpdateLead =>
+      'O compartilhamento em segundo plano mudou desde que você o ativou. Agora o Haven pode voltar a compartilhar sozinho depois de ter parado, por exemplo depois que o telefone reinicia, nos casos descritos abaixo. Se você escolher \"Agora não\", o compartilhamento em segundo plano continua funcionando como antes, mas, depois de parar, continua parado até você abrir o Haven.';
+
+  @override
+  String locationBackgroundAllTimeStep(String optionLabel) {
+    return 'Em seguida, na tela que o Android abrir, defina a permissão de localização do Haven como \"$optionLabel\" para que o compartilhamento possa voltar sozinho depois que o telefone reiniciar e, no Android 14 ou mais recente, depois que o Haven for atualizado. Se você não fizer isso, o compartilhamento continua funcionando até o telefone reiniciar ou o Haven ser atualizado e, a partir daí, fica interrompido até você abrir o Haven.';
+  }
+
+  @override
   String get fgsNotificationSharing =>
       'O Haven está enviando e recebendo informações de localização';
+
+  @override
+  String get androidResumeNoticeTitle =>
+      'O compartilhamento de localização parou';
+
+  @override
+  String get androidResumeNoticeBody =>
+      'Toque para abrir o Haven e voltar a compartilhar sua localização com seus círculos.';
+
+  @override
+  String get androidResumeNoticeChannelName => 'Lembretes de compartilhamento';
 
   @override
   String get fgsNotificationPaused =>
@@ -964,6 +1046,14 @@ class AppLocalizationsPt extends AppLocalizations {
       'Não é possível criar este círculo: todos os relays que o Haven usa para círculos estão, ou já estiveram, nas suas próprias listas de relays, por isso nenhum deles pode ser usado.';
 
   @override
+  String get circleCreateRefusedCircleFull =>
+      'Não é possível começar um novo círculo com todas as pessoas que você escolheu. Nada foi enviado e nenhum círculo foi criado. Começar com menos pessoas pode ajudar.';
+
+  @override
+  String get circleCreateRefusedCircleFullOne =>
+      'Não é possível começar um novo círculo com esta pessoa. Nada foi enviado e nenhum círculo foi criado.';
+
+  @override
   String addMemberTitle(String circleName) {
     return 'Adicionar a $circleName';
   }
@@ -1042,6 +1132,14 @@ class AppLocalizationsPt extends AppLocalizations {
   @override
   String get memberCannotReceiveInvitations =>
       'O Haven não consegue convidar todas as pessoas que você escolheu, porque não conseguiu encontrar para onde enviar pelo menos um dos convites. Peça às pessoas que você escolheu para verificar se o app delas pode receber convites e, depois, tente de novo.';
+
+  @override
+  String get addMemberCircleFull =>
+      'Este círculo não tem espaço para esta pessoa. Nada foi enviado e ninguém foi adicionado.';
+
+  @override
+  String get addMemberCircleFullSeveral =>
+      'Este círculo não comporta todas as pessoas que você escolheu. Nada foi enviado e ninguém foi adicionado. Talvez seja possível com menos pessoas.';
 
   @override
   String get missedInvitationsShowWho => 'Ver quem';
@@ -1368,6 +1466,9 @@ class AppLocalizationsPt extends AppLocalizations {
   String get circleSelectorLoadError => 'Falha ao carregar os círculos';
 
   @override
+  String get circleSelectorStillLoading => 'Ainda carregando…';
+
+  @override
   String get circleSelectorExpandedAnnouncement =>
       'Lista de círculos expandida';
 
@@ -1493,6 +1594,10 @@ class AppLocalizationsPt extends AppLocalizations {
   @override
   String get leaveDisbandedCircleDialogBody =>
       'Este círculo foi encerrado, então nada mais é compartilhado com ele. Sair remove o círculo deste telefone.';
+
+  @override
+  String get leaveRemovedCircleDialogBody =>
+      'Você não está mais neste círculo, então nada é compartilhado com ele. Sair do círculo o remove deste telefone.';
 
   @override
   String get leaveCircleDialogAdminNote =>
@@ -1722,6 +1827,13 @@ class AppLocalizationsPt extends AppLocalizations {
   String get identitySetUpCta => 'Configurar identidade';
 
   @override
+  String get identityUnreadableTitle => 'Identidade ainda indisponível';
+
+  @override
+  String get identityUnreadableMessage =>
+      'O Haven não consegue ler sua identidade neste telefone agora. Isso não significa que ela tenha desaparecido: o Haven continua tentando e vai mostrá-la aqui assim que conseguir lê-la.';
+
+  @override
   String get identityPublicKeyQrTitle => 'QR da chave pública';
 
   @override
@@ -1741,9 +1853,6 @@ class AppLocalizationsPt extends AppLocalizations {
   @override
   String get profileIsPublicNoticeBody =>
       'Seu nome de exibição e sua foto ficam visíveis para qualquer pessoa na rede Nostr, não apenas para os membros dos seus círculos. Compartilhe apenas o que você se sentir à vontade para tornar público.';
-
-  @override
-  String get identityRefreshProfileTooltip => 'Atualizar perfil público';
 
   @override
   String get identityAdvancedExportError =>
@@ -1908,6 +2017,23 @@ class AppLocalizationsPt extends AppLocalizations {
   String get memberNicknameSheetClearedAnnouncement => 'Apelido removido';
 
   @override
+  String get memberNicknameSheetSavedLabel => 'Apelido salvo';
+
+  @override
+  String get memberNicknameSheetNoneLabel => 'Nenhum apelido definido';
+
+  @override
+  String get memberNicknameSheetSavingLabel => 'Salvando o apelido';
+
+  @override
+  String get memberNicknameSheetRetryLabel =>
+      'Apelido não salvo. Tente de novo';
+
+  @override
+  String get memberNicknameSheetSaveFailedAnnouncement =>
+      'Apelido não salvo, tente de novo';
+
+  @override
   String get npubQrScanLabel => 'Escaneie para me adicionar';
 
   @override
@@ -1968,27 +2094,11 @@ class AppLocalizationsPt extends AppLocalizations {
   String get avatarFullscreenLoadError => 'Não foi possível carregar a foto';
 
   @override
-  String get mapInitializing => 'Inicializando...';
-
-  @override
-  String get mapInitFailedTitle => 'Falha na inicialização';
-
-  @override
-  String get mapInitFailedMessage =>
-      'Falha ao inicializar os serviços de localização.';
-
-  @override
-  String get mapInitFailedRetry => 'Falha na inicialização. Tente de novo.';
-
-  @override
   String get mapLocationOffMessage =>
       'Ative a localização para ver você e seus círculos no mapa.';
 
   @override
   String get mapGettingLocation => 'Obtendo a localização...';
-
-  @override
-  String get mapLoadingMap => 'Carregando o mapa...';
 
   @override
   String get mapLocationOffTitle => 'A localização está desativada';
@@ -2150,6 +2260,13 @@ class AppLocalizationsPt extends AppLocalizations {
       'Uma pessoa admin encerrou este círculo, então nada mais é compartilhado com ele. Saia do círculo para removê-lo deste telefone.';
 
   @override
+  String get sharingHealthTitleRemoved => 'Você não está mais neste círculo';
+
+  @override
+  String get sharingHealthBodyRemoved =>
+      'Nada mais é compartilhado com este círculo. Se você receber um novo convite, aceitá-lo traz o círculo de volta. Saia do círculo para removê-lo deste telefone.';
+
+  @override
   String get sharingHealthQuarantineRetryHint =>
       'Tenta carregar este círculo de novo';
 
@@ -2297,6 +2414,10 @@ class AppLocalizationsPt extends AppLocalizations {
       'Um convite para este círculo ainda não foi enviado. O Haven continua tentando enviá-lo enquanto o app estiver aberto, por até um dia depois do convite. Se a pessoa não tiver entrado até lá, remova-a e adicione-a de novo.';
 
   @override
+  String get changeNoteCircleFull =>
+      'Um convite que estava aguardando envio neste círculo foi cancelado: o círculo não comporta todas as pessoas que o convite adicionaria. Nada foi enviado e ninguém foi adicionado.';
+
+  @override
   String get changeNoteUnreadLocation =>
       'Algumas atualizações recentes enviadas a este círculo não puderam ser abertas neste telefone.';
 
@@ -2376,6 +2497,23 @@ class AppLocalizationsPt extends AppLocalizations {
 
   @override
   String get userLocationMarkerSemantics => 'Marcador da sua localização';
+
+  @override
+  String userLocationMarkerApproximateSemantics(int count) {
+    final intl.NumberFormat countNumberFormat =
+        intl.NumberFormat.decimalPattern(localeName);
+    final String countString = countNumberFormat.format(count);
+
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: 'Sua localização aproximada, obtida há $countString minutos',
+      many: 'Sua localização aproximada, obtida há $countString de minutos',
+      one: 'Sua localização aproximada, obtida há 1 minuto',
+      zero: 'Sua localização aproximada, obtida há menos de um minuto',
+    );
+    return '$_temp0';
+  }
 
   @override
   String memberMarkerMinutesShort(int count) {

@@ -37,6 +37,7 @@ use std::time::Duration;
 
 use nostr::{Event, EventId, Filter};
 use nostr_database::{DatabaseEventStatus, MemoryDatabase, MemoryDatabaseOptions, NostrDatabase};
+use nostr_relay_builder::builder::RateLimit;
 use nostr_relay_builder::{LocalRelay, RelayBuilder};
 
 use crate::nemesis::types::{Fault, RigCount};
@@ -57,6 +58,30 @@ use crate::rig::{sim_magnitude, DeviceTag, RelayTag, RigError, Step};
 /// store one past it, a REQ with no limit, exactly the newest this many back.
 /// S08 buries a commit under it; Haven's live group REQ sets no limit.
 pub const RELAY_DEFAULT_REPLAY_CAP: usize = 500;
+
+/// The `EVENT`s one session may publish a minute before a plane's relay
+/// answers `rate-limited:`: more than any run sends.
+///
+/// The builder's default is 60 (`nostr-relay-builder-0.44.1/src/builder.rs:28-35`,
+/// checked per `EVENT` at `local/inner.rs:344-358`), refilled only after a gap
+/// of a whole second (`local/session.rs:95-146`). The rig walks its probes back
+/// to back, each device through one session per plane, so a weekly-sized world
+/// spent it before its teardown round and the relay refused the rig's own
+/// probe, a refusal no schedule asked for. The hermetic strfry sets no write
+/// limit (`tooling/e2e/strfry.conf`). A throttled REQ is still scheduled:
+/// `Fault::Closed(RateLimited)` is forged by the proxy, and its control is the
+/// REQ limit [`NativeClosed::RateLimited`] sets. `tests/relay_faults.rs` pins
+/// this one on the wire.
+pub const RELAY_EVENTS_PER_SESSION_MINUTE: u32 = u32::MAX;
+
+/// The rate limit every plane's relay is built with: the builder's REQ limit,
+/// and [`RELAY_EVENTS_PER_SESSION_MINUTE`].
+pub(crate) fn plane_rate_limit() -> RateLimit {
+    RateLimit {
+        notes_per_minute: RELAY_EVENTS_PER_SESSION_MINUTE,
+        ..RateLimit::default()
+    }
+}
 
 /// One relay the world can break.
 ///
@@ -168,7 +193,8 @@ impl SimRelay {
         let relay = LocalRelay::new(configure(
             RelayBuilder::default()
                 .addr(IpAddr::V4(Ipv4Addr::LOCALHOST))
-                .database(db.clone()),
+                .database(db.clone())
+                .rate_limit(plane_rate_limit()),
         ));
         relay
             .run()

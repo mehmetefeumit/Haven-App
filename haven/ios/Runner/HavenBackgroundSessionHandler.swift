@@ -34,10 +34,10 @@ import UIKit
 ///   - A new session may only become ACTIVE while the app is in use, with one
 ///     exception: a session held when the app was previously terminated can
 ///     be retaken for a few seconds after a background relaunch. `arm()` must
-///     therefore run SYNCHRONOUSLY inside `didFinishLaunchingWithOptions`
-///     (both the normal and the SLC-relaunch branch) — never in a deferred
-///     task. A session created in background with no predecessor merely stays
-///     inactive until the next foreground; creation itself never fails.
+///     therefore run SYNCHRONOUSLY inside `didFinishLaunchingWithOptions`, on
+///     every launch — never in a deferred task. A session created in
+///     background with no predecessor merely stays inactive until the next
+///     foreground; creation itself never fails.
 ///
 /// ## Consent + authorization gates
 ///
@@ -72,6 +72,36 @@ final class HavenBackgroundSessionHandler: NSObject {
   /// Dart-side load reconcile repudiates ("disclosure before collection").
   private static let kBgDisclosureKey =
     "flutter.haven.location.disclosure_background_accepted"
+
+  /// UserDefaults key for the accepted FOREGROUND prominent disclosure.
+  private static let kFgDisclosureKey = "flutter.haven.location.disclosure_accepted"
+
+  /// UserDefaults key (int) for the background-disclosure version accepted.
+  private static let kBgDisclosureVersionKey =
+    "flutter.haven.location.disclosure_background_version"
+
+  /// The version whose acceptance lets sharing start again in a process iOS
+  /// started in the background that received a fix before any scene came to
+  /// the front (D4). Equal to Dart's
+  /// `kBackgroundDisclosureVersion` (check 20 of
+  /// `check_ios_background_publish.sh`).
+  private static let kBgDisclosureResumeVersion = 3
+
+  /// Whether sharing may start again without the user opening Haven: the
+  /// toggle on, both disclosures accepted, the background one at the current
+  /// version — the same keys Dart's `backgroundResumeDisclosureAccepted`
+  /// reads. Before the first unlock UserDefaults reads `false`/`0`, so this
+  /// fails closed.
+  ///
+  /// Deliberately not `arm()`'s predicate: the keep-alive of a running
+  /// process was disclosed by every version, so an older acceptance keeps it.
+  static func resumeConsented() -> Bool {
+    let defaults = UserDefaults.standard
+    return defaults.bool(forKey: kBgSharingKey)
+      && defaults.bool(forKey: kFgDisclosureKey)
+      && defaults.bool(forKey: kBgDisclosureKey)
+      && defaults.integer(forKey: kBgDisclosureVersionKey) >= kBgDisclosureResumeVersion
+  }
 
   /// Strongly-held `CLBackgroundActivitySession` (iOS 17+). Stored as `Any?`
   /// because stored properties cannot be availability-guarded; every touch is
@@ -159,6 +189,10 @@ final class HavenBackgroundSessionHandler: NSObject {
         result(nil)
       case "status":
         result(self.status())
+      case "devicePolicy":
+        result(Self.devicePolicy())
+      case "backgroundStarts":
+        result(HavenBackgroundStarts.ages())
       default:
         result(FlutterMethodNotImplemented)
       }
@@ -332,5 +366,75 @@ final class HavenBackgroundSessionHandler: NSObject {
       "armed": armed,
       "indicatorRequested": indicatorRequested,
     ]
+  }
+
+  // MARK: - Device policy (observability; two settings, no identifier)
+
+  /// The two device settings that decide whether iOS starts Haven in the
+  /// background at all: Background App Refresh (off suppresses background
+  /// launches) and Low Power Mode (which turns it off while on). A status this
+  /// build cannot name is left out, and Dart reads the absence as unknown.
+  /// `@objc`: RunnerTests reads it through the runtime.
+  @objc static func devicePolicy() -> [String: Any] {
+    var policy: [String: Any] = ["lowPowerMode": ProcessInfo.processInfo.isLowPowerModeEnabled]
+    switch UIApplication.shared.backgroundRefreshStatus {
+    case .available:
+      policy["backgroundRefresh"] = "available"
+    case .denied:
+      policy["backgroundRefresh"] = "denied"
+    case .restricted:
+      policy["backgroundRefresh"] = "restricted"
+    @unknown default:
+      break
+    }
+    return policy
+  }
+}
+
+/// When iOS last started Haven in the background, per kind — `location` (a
+/// location launch, `AppDelegate.noteLocationLaunch`), `refresh` and
+/// `processing` (the two BGTask handlers) — for the diagnostic report.
+///
+/// Only the last wall-clock instant per kind is kept, in Haven's own
+/// UserDefaults keys (not SharedPreferences' `flutter.` ones), and only while
+/// `resumeConsented()` holds: a start the user has not agreed may resume
+/// sharing is not recorded. `HavenSLCHandler.stopMonitoring()` (opt-out)
+/// forgets all three. What leaves is an age in whole seconds, never the
+/// instant, and nothing here logs. The wall clock, not an uptime clock: the
+/// age must survive a reboot, and the wall clock is no required-reason API.
+/// `@objc` (and an Objective-C name): RunnerTests drives it through the
+/// runtime.
+@objc(HavenBackgroundStarts)
+final class HavenBackgroundStarts: NSObject {
+  private static let kinds = ["location", "refresh", "processing"]
+
+  private static func key(_ kind: String) -> String {
+    "haven.background_start.\(kind)"
+  }
+
+  @objc static func record(_ kind: String) {
+    guard HavenBackgroundSessionHandler.resumeConsented() else { return }
+    UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: key(kind))
+  }
+
+  @objc static func clear() {
+    for kind in kinds {
+      UserDefaults.standard.removeObject(forKey: key(kind))
+    }
+  }
+
+  /// Whole seconds since each kind's last start, or `NSNull` for none.
+  @objc static func ages() -> [String: Any] {
+    let now = Date().timeIntervalSince1970
+    var ages: [String: Any] = [:]
+    for kind in kinds {
+      if let at = UserDefaults.standard.object(forKey: key(kind)) as? Double {
+        // A clock set back since the record would read negative.
+        ages[kind] = max(0, Int(now - at))
+      } else {
+        ages[kind] = NSNull()
+      }
+    }
+    return ages
   }
 }

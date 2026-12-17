@@ -38,7 +38,7 @@
 # rule), with a test-only `/__haven-e2e/` surface for fault injection, a server
 # clock skew and counts-only stats the scenarios read. No lane contacts a
 # production server: the debug-only list override REPLACES the production
-# list (C1), and the egress guard refuses :443.
+# list (C1), and the egress guard drops :443.
 #
 # This lane is a release gate (scripts/ci/check_ci_verdict.sh): it is hermetic
 # and peer-free on the device, and it is the only lane that sees the download
@@ -133,15 +133,16 @@ jobs:
     # The job cap must clear the SUM of the step caps: below it, a run whose
     # every step is still inside its own cap can die here, and a job-cap death
     # skips every `if: failure()` step (e2e-android.yml states the rule). So:
-    # Build the runtime log scanner 10 + Build E2E test APK 25 + Provision the
-    # Android SDK 11 (derived in that script) + Create AVD snapshot (on an
-    # AVD-cache miss) 15 + the drive step 45 (derived there) + the most the
+    # Build the runtime log scanner 10 + Fetch 7 and Install 2 this run's Gradle dependencies + Build
+    # E2E test APK 25 + Provision the Android SDK 11 (derived in that script) +
+    # the drive step 45
+    # (derived there) + the most the
     # work no step cap bounds has taken, 12.9 min over 201 runs of this job and
     # of e2e-android.yml's on both paths (ci.yml and e2e-nightly.yml,
     # 2026-07-29..09-11; 11.1 of it one Setup Flutter stall in e2e-android.yml's
-    # job, run 30792258968), taken as 13 = 119 -> 121.
+    # job, run 30792258968) = 100 + 12.9 = 112.9 -> 113.
     # job-uncapped-minutes: 12.9 (201 runs with e2e-android.yml's, worst 30792258968)
-    timeout-minutes: 121
+    timeout-minutes: 113
     env:
       HAVEN_E2E_RELAY: ws://10.0.2.2:7777
       # Profile plane. DISJOINT from HAVEN_E2E_RELAY above by construction —
@@ -187,7 +188,7 @@ jobs:
     steps:
       - name: Checkout
         id: checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       # Reclaim runner disk BEFORE the Gradle/Rust build — the multi-GB debug
       # build + NDK strip has run a default runner out of space.
@@ -195,7 +196,7 @@ jobs:
         run: bash tooling/e2e/ci/free-disk-space.sh
 
       - name: Setup Java
-        uses: actions/setup-java@v5
+        uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: 21
@@ -215,6 +216,7 @@ jobs:
           # Distinct cache key so this lane doesn't race the other Android e2e
           # jobs on the same cache entry.
           key: e2e-profile-android-x64
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # The runtime log scanner, release-built ONCE, before Flutter and the
       # emulator are resident (same reasoning as the APK build below). Capped
@@ -234,45 +236,35 @@ jobs:
           mkdir -m 0700 -p /tmp/haven-soak/needles
           rm -f /tmp/haven-soak/needles/*.needles.decl /tmp/haven-soak/needles/*.needles.json /tmp/haven-soak/needles/*.canaries.json
 
+      # This run's Gradle dependency set, resolved once and proved complete
+      # offline by android-gradle-deps.yml (the job this one `needs:`), so the
+      # build below runs with HAVEN_GRADLE_OFFLINE=1 and never meets the
+      # network: a Plugin Portal blip failed lanes at the build when each
+      # resolved its own (CI runs 45142774793, 45012283370). Before Setup
+      # Flutter, which pins the Flutter version the set was resolved with. Not
+      # `continue-on-error`: a lane without its set cannot build, and says so
+      # here (scripts/ci/check_gradle_build_hardened.sh).
+      - name: Fetch this run's Gradle dependencies
+        timeout-minutes: 7  # sized in android-gradle-deps.yml
+        uses: actions/download-artifact@v8
+        with:
+          name: gradle-deps
+          path: ${{ runner.temp }}/gradle-deps
+
+      - name: Install this run's Gradle dependencies
+        timeout-minutes: 2
+        run: bash scripts/ci/gradle_deps.sh unpack "${RUNNER_TEMP}/gradle-deps"
+
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
         with:
           channel: stable
+          flutter-version: ${{ env.HAVEN_FLUTTER_VERSION }}
           cache: true
 
       - name: Get Flutter dependencies
         working-directory: haven
         run: flutter pub get
-
-      # Gradle resolves the buildscript classpath over the network BEFORE it
-      # compiles anything, so a cold ~/.gradle makes this lane fetch hundreds of
-      # POMs — and hosted runners share egress IPs, so Maven Central rate-limits
-      # a runner nobody here provoked. CI run 35622556197 job 106414462454 lost
-      # a whole lane to HTTP 429 on the classpath, with NO test run, while twelve
-      # sibling Android lanes built the same commit with zero 429s. A warm
-      # dependency cache REMOVES those requests; the classified retry in
-      # scripts/ci/build_apk_with_retry.sh is only the backstop for what is left.
-      #
-      # Restore-only. build-check.yml is the single writer of this key, so a lane
-      # that deletes or half-fills ~/.gradle cannot publish a cache the other
-      # lanes would then restore. The `restore-keys` prefix means a changed
-      # dependency set still starts from the last good cache instead of cold.
-      #
-      # `continue-on-error` because a cache is an optimisation, and a step that
-      # overruns its own `timeout-minutes` FAILS the job: without this, a slow
-      # or unavailable cache service reddens a lane that would otherwise have
-      # built cold and run every test.
-      - name: Restore Gradle dependency cache
-        uses: actions/cache/restore@v4
-        timeout-minutes: 2
-        continue-on-error: true
-        with:
-          path: |
-            ~/.gradle/caches/modules-2
-            ~/.gradle/wrapper
-          key: gradle-deps-${{ runner.os }}-${{ hashFiles('haven/android/**/*.gradle*', 'haven/rust_builder/**/*.gradle*', 'haven/android/gradle/wrapper/gradle-wrapper.properties', 'haven/pubspec.lock') }}
-          restore-keys: |
-            gradle-deps-${{ runner.os }}-
 
       # Build the test APK BEFORE the emulator boots (the OOM rule — the
       # Rust-NDK + Gradle peak must not coincide with a resident emulator +
@@ -291,6 +283,8 @@ jobs:
       - name: Build E2E test APK
         working-directory: haven
         timeout-minutes: 25
+        env:
+          HAVEN_GRADLE_OFFLINE: "1"
         run: |
           ../scripts/ci/build_apk_with_retry.sh android-x64 \
             --target=integration_test/e2e/e2e_profile_sharing.dart \
@@ -322,9 +316,8 @@ jobs:
       # and the last thing it printed was its teardown's "could not connect to
       # TCP port 5554" — a message about the emulator, from a job that ran no
       # test.
-      # Unconditional, deliberately — the AVD cache holds `~/.android/avd/*`
-      # only, so a cache HIT still needs the emulator binary and the system
-      # image. The arguments MUST equal the api-level/target/arch of every
+      # Unconditional, deliberately. The arguments MUST equal the
+      # api-level/target/arch of every
       # emulator step in this job (check_android_sdk_provisioned.sh). Once the
       # packages are present the action's own installs are no-ops (5 s).
       # The cap is the script's worst case, 9.5 min (its 360 s budget + the one
@@ -333,44 +326,6 @@ jobs:
       - name: Provision the Android SDK
         timeout-minutes: 11
         run: bash tooling/e2e/ci/provision-android-sdk.sh 34 google_apis x86_64
-
-      - name: AVD cache
-        uses: actions/cache@v4
-        id: avd-cache
-        with:
-          path: |
-            ~/.android/avd/*
-            ~/.android/adb*
-          # Shared snapshot key with the other Android e2e lanes (same
-          # api/arch/target/profile), so this lane restores their snapshot.
-          key: avd-api34-x86_64-google_apis-single-v1
-
-      - name: Create AVD snapshot
-        if: steps.avd-cache.outputs.cache-hit != 'true'
-        # This step's entire job is booting an emulator, and until 2026-08-03 it
-        # had no bound of any kind — a wedged boot here ran to the JOB cap,
-        # which SIGKILLs the runner before any if: failure() step, so the lane
-        # died slow and with no artifacts. Measured across 23 successful runs
-        # (ci.yml, 2026-07/08) the snapshot takes 91-130 s; 15 min is ~7x the
-        # observed max, so it can only ever fire on a genuine wedge. The
-        # emulator-boot-timeout below is the action's own inner bound (7 min,
-        # matching the drive steps) and fires first with the action's message.
-        timeout-minutes: 15
-        uses: reactivecircus/android-emulator-runner@v2
-        with:
-          api-level: 34
-          arch: x86_64
-          target: google_apis
-          profile: pixel_6
-          force-avd-creation: false
-          emulator-options: >-
-            -no-snapshot-save -no-window -gpu swiftshader_indirect
-            -noaudio -no-boot-anim -camera-back none
-          disable-animations: false
-          # Bound the boot itself (the only thing this step does) so a wedged
-          # emulator fails inside the step rather than at the step cap above.
-          emulator-boot-timeout: 420
-          script: echo "Generated AVD snapshot for caching."
 
       # Start EVERY hermetic host (circle relay, profile-plane pool, blossom)
       # BEFORE the emulator boots, so an image-pull/startup failure surfaces as
@@ -411,12 +366,13 @@ jobs:
       # Install + grant + drive ONLY — the APK was built above, so this step
       # does no Gradle work and the emulator is the dominant memory consumer.
       #
-      # The network-egress guard (reject outbound TCP 80/443) runs FIRST, INSIDE
+      # The network-egress guard (drop outbound TCP 80/443) runs FIRST, INSIDE
       # this script. The hermetic relay (7777) and blossom (3000) are reached
       # over the host loopback (SLIRP proxies the guest connection through a
       # 127.0.0.1 host socket → matches the guard's `-o lo -j ACCEPT`), so they
       # stay reachable — while any accidental phone-home to a REAL Blossom
-      # server or relay over HTTPS (:443) RSTs and fails the lane. That is
+      # server or relay over HTTPS (:443) cannot connect and fails the lane
+      # at the app's own timeout. That is
       # exactly the property this lane wants: uploads must go ONLY to the
       # hermetic blossom, never to a public host.
       #
@@ -436,7 +392,7 @@ jobs:
       #        probe waits, each a wall-clock loop that can run one 1 s tick
       #        past PROBE_TIMEOUT, with each probe's `nc -w 1` fallback,
       #        2 x (15 + 1 + 1) = 34, INSTALL_BARRIER_SECS 120,
-      #        WIFI_OFF_TIMEOUT_SECS 20, GUEST_NET_TIMEOUT_SECS 120,
+      #        GUEST_NET_DOWN_SECS 20, GUEST_NET_TIMEOUT_SECS 120,
       #        NET_SETTLE_SECS 16, two retried
       #        pre-connect stalls, each restoring the app the failed attempt's
       #        teardown uninstalled (a flushed fresh install),
@@ -473,6 +429,7 @@ jobs:
             -noaudio -no-boot-anim -camera-back none
           disable-animations: true
           emulator-boot-timeout: 420
+          pre-emulator-launch-script: bash tooling/e2e/ci/require-adb.sh
           script: bash tooling/e2e/ci/run-with-deadline.sh 35m "e2e-profile android drive" -- bash -c 'bash tooling/e2e/ci/setup-network-guard.sh install && HAVEN_DRIVE_TIMEOUT=12m bash tooling/e2e/ci/run-single-avd-scenario.sh integration_test/e2e/e2e_profile_sharing.dart'
 
       # Publish what the guard OBSERVED (CI_HARDENING_BACKLOG C7). Runs BEFORE
@@ -491,7 +448,9 @@ jobs:
       # Tear the egress guard down BEFORE anything that needs outbound HTTPS
       # (artifact upload + cache save both POST over :443). The teardown
       # subcommand also stops the ring-buffer follower and removes the IPv6
-      # chain, neither of which the previous inline commands did.
+      # chain, neither of which the previous inline commands did, and then
+      # prints runner-cancel-cause.sh's one-line reading of the runner's own
+      # cancel lines.
       - name: Remove network egress guard
         if: always()
         run: bash tooling/e2e/ci/setup-network-guard.sh teardown || true
@@ -501,7 +460,7 @@ jobs:
       # report step.
       - name: Upload egress observation
         if: always()
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: egress-profile-android-${{ github.run_id }}
           path: |
@@ -618,7 +577,7 @@ jobs:
 
       - name: Upload failure artifacts
         if: failure()
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: e2e-profile-android-${{ github.run_id }}
           path: |
@@ -662,29 +621,19 @@ jobs:
         if: always()
         run: bash tooling/e2e/ci/stop-local-blossom.sh 3000
 
-  # ==========================================================================
-  # e2e_profile_android_ui — the Identity-page photo trip through the REAL
-  # system Photo Picker and uCrop with background sharing ON, on a debug build
-  # against the same hermetic hosts: the configuration in which a photo picked
-  # on Android could not be saved. The target is e2e_profile_ui_photo.dart; the
-  # runner is run-photo-ui-scenario.sh, whose host sidecar plays the user inside
-  # the system screens. A separate job, not a matrix leg, so the release gate
-  # can name it (check_ci_verdict.sh refuses a computed job name).
-  # ==========================================================================
   e2e_profile_android_ui:
     name: e2e_profile_android_ui
     runs-on: ubuntu-latest
     # The job cap clears the SUM of the step caps (e2e-android.yml states the
     # rule): Build the runtime log scanner 10 + Build E2E test APK 25 +
-    # Restore Gradle dependency cache 2 + Provision the Android SDK 11 + AVD
-    # cache 10 + Create AVD snapshot 15 +
-    # the drive step 59 (derived there) + the uncapped work, taken
+    # Fetch 7 and Install 2 this run's Gradle dependencies + Provision the Android SDK 11 +
+    # the drive step 60 (derived there) + the uncapped work, taken
     # from e2e_profile_android until this job has runs of its own: 12.9 min
     # over 201 runs of that job and e2e-android.yml's (worst 30792258968), plus
     # this job's two blossom starts, under a minute measured locally -> 14
-    # = 146.
+    # = 115 + 14 = 129.
     # job-uncapped-minutes: 14 (201 runs of e2e_profile_android's family, worst 30792258968)
-    timeout-minutes: 146
+    timeout-minutes: 129
     env:
       HAVEN_E2E_RELAY: ws://10.0.2.2:7777
       # Profile plane. DISJOINT from HAVEN_E2E_RELAY above by construction —
@@ -723,7 +672,7 @@ jobs:
     steps:
       - name: Checkout
         id: checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       # Reclaim runner disk BEFORE the Gradle/Rust build — the multi-GB debug
       # build + NDK strip has run a default runner out of space.
@@ -731,7 +680,7 @@ jobs:
         run: bash tooling/e2e/ci/free-disk-space.sh
 
       - name: Setup Java
-        uses: actions/setup-java@v5
+        uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: 21
@@ -751,6 +700,7 @@ jobs:
           # Distinct cache key so this lane doesn't race the other Android e2e
           # jobs on the same cache entry.
           key: e2e-profile-android-x64
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # The runtime log scanner, release-built ONCE, before Flutter and the
       # emulator are resident (same reasoning as the APK build below). Capped
@@ -770,45 +720,35 @@ jobs:
           mkdir -m 0700 -p /tmp/haven-soak/needles
           rm -f /tmp/haven-soak/needles/*.needles.decl /tmp/haven-soak/needles/*.needles.json /tmp/haven-soak/needles/*.canaries.json
 
+      # This run's Gradle dependency set, resolved once and proved complete
+      # offline by android-gradle-deps.yml (the job this one `needs:`), so the
+      # build below runs with HAVEN_GRADLE_OFFLINE=1 and never meets the
+      # network: a Plugin Portal blip failed lanes at the build when each
+      # resolved its own (CI runs 45142774793, 45012283370). Before Setup
+      # Flutter, which pins the Flutter version the set was resolved with. Not
+      # `continue-on-error`: a lane without its set cannot build, and says so
+      # here (scripts/ci/check_gradle_build_hardened.sh).
+      - name: Fetch this run's Gradle dependencies
+        timeout-minutes: 7  # sized in android-gradle-deps.yml
+        uses: actions/download-artifact@v8
+        with:
+          name: gradle-deps
+          path: ${{ runner.temp }}/gradle-deps
+
+      - name: Install this run's Gradle dependencies
+        timeout-minutes: 2
+        run: bash scripts/ci/gradle_deps.sh unpack "${RUNNER_TEMP}/gradle-deps"
+
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
         with:
           channel: stable
+          flutter-version: ${{ env.HAVEN_FLUTTER_VERSION }}
           cache: true
 
       - name: Get Flutter dependencies
         working-directory: haven
         run: flutter pub get
-
-      # Gradle resolves the buildscript classpath over the network BEFORE it
-      # compiles anything, so a cold ~/.gradle makes this lane fetch hundreds of
-      # POMs — and hosted runners share egress IPs, so Maven Central rate-limits
-      # a runner nobody here provoked. CI run 35622556197 job 106414462454 lost
-      # a whole lane to HTTP 429 on the classpath, with NO test run, while twelve
-      # sibling Android lanes built the same commit with zero 429s. A warm
-      # dependency cache REMOVES those requests; the classified retry in
-      # scripts/ci/build_apk_with_retry.sh is only the backstop for what is left.
-      #
-      # Restore-only. build-check.yml is the single writer of this key, so a lane
-      # that deletes or half-fills ~/.gradle cannot publish a cache the other
-      # lanes would then restore. The `restore-keys` prefix means a changed
-      # dependency set still starts from the last good cache instead of cold.
-      #
-      # `continue-on-error` because a cache is an optimisation, and a step that
-      # overruns its own `timeout-minutes` FAILS the job: without this, a slow
-      # or unavailable cache service reddens a lane that would otherwise have
-      # built cold and run every test.
-      - name: Restore Gradle dependency cache
-        uses: actions/cache/restore@v4
-        timeout-minutes: 2
-        continue-on-error: true
-        with:
-          path: |
-            ~/.gradle/caches/modules-2
-            ~/.gradle/wrapper
-          key: gradle-deps-${{ runner.os }}-${{ hashFiles('haven/android/**/*.gradle*', 'haven/rust_builder/**/*.gradle*', 'haven/android/gradle/wrapper/gradle-wrapper.properties', 'haven/pubspec.lock') }}
-          restore-keys: |
-            gradle-deps-${{ runner.os }}-
 
       # No HAVEN_E2E_NO_BACKGROUND, which is inert here anyway (only
       # lib/main.dart reads it, and no integration target runs main()): the
@@ -832,6 +772,8 @@ jobs:
       - name: Build E2E test APK
         working-directory: haven
         timeout-minutes: 25
+        env:
+          HAVEN_GRADLE_OFFLINE: "1"
         run: |
           ../scripts/ci/build_apk_with_retry.sh android-x64 \
             --target=integration_test/e2e/e2e_profile_ui_photo.dart \
@@ -862,9 +804,8 @@ jobs:
       # and the last thing it printed was its teardown's "could not connect to
       # TCP port 5554" — a message about the emulator, from a job that ran no
       # test.
-      # Unconditional, deliberately — the AVD cache holds `~/.android/avd/*`
-      # only, so a cache HIT still needs the emulator binary and the system
-      # image. The arguments MUST equal the api-level/target/arch of every
+      # Unconditional, deliberately. The arguments MUST equal the
+      # api-level/target/arch of every
       # emulator step in this job (check_android_sdk_provisioned.sh). Once the
       # packages are present the action's own installs are no-ops (5 s).
       # The cap is the script's worst case, 9.5 min (its 360 s budget + the one
@@ -873,48 +814,6 @@ jobs:
       - name: Provision the Android SDK
         timeout-minutes: 11
         run: bash tooling/e2e/ci/provision-android-sdk.sh 34 google_apis x86_64
-
-      # Restore-only: the photo rounds put two fixtures in the gallery (the
-      # runner deletes them again), and a saved snapshot must never carry them
-      # into another lane. A miss is created locally below.
-      - name: AVD cache
-        uses: actions/cache/restore@v4
-        id: avd-cache
-        timeout-minutes: 10
-        with:
-          path: |
-            ~/.android/avd/*
-            ~/.android/adb*
-          # Shared snapshot key with the other Android e2e lanes (same
-          # api/arch/target/profile), so this lane restores their snapshot.
-          key: avd-api34-x86_64-google_apis-single-v1
-
-      - name: Create AVD snapshot
-        if: steps.avd-cache.outputs.cache-hit != 'true'
-        # This step's entire job is booting an emulator, and until 2026-08-03 it
-        # had no bound of any kind — a wedged boot here ran to the JOB cap,
-        # which SIGKILLs the runner before any if: failure() step, so the lane
-        # died slow and with no artifacts. Measured across 23 successful runs
-        # (ci.yml, 2026-07/08) the snapshot takes 91-130 s; 15 min is ~7x the
-        # observed max, so it can only ever fire on a genuine wedge. The
-        # emulator-boot-timeout below is the action's own inner bound (7 min,
-        # matching the drive steps) and fires first with the action's message.
-        timeout-minutes: 15
-        uses: reactivecircus/android-emulator-runner@v2
-        with:
-          api-level: 34
-          arch: x86_64
-          target: google_apis
-          profile: pixel_6
-          force-avd-creation: false
-          emulator-options: >-
-            -no-snapshot-save -no-window -gpu swiftshader_indirect
-            -noaudio -no-boot-anim -camera-back none
-          disable-animations: false
-          # Bound the boot itself (the only thing this step does) so a wedged
-          # emulator fails inside the step rather than at the step cap above.
-          emulator-boot-timeout: 420
-          script: echo "Generated AVD snapshot for caching."
 
       # Start EVERY hermetic host (circle relay, profile-plane pool, blossom)
       # BEFORE the emulator boots, so an image-pull/startup failure surfaces as
@@ -966,14 +865,15 @@ jobs:
       #        downloads. Not measured yet: the API-level drive's p95 is
       #        2.7 min, and each trip a few seconds healthy; re-derive by the
       #        lane's 4.4x rule once runs exist.
-      #   49m  this step's inner deadline: scripts/ci/check_e2e_lane_budget.sh's
+      #   50m  this step's inner deadline: scripts/ci/check_e2e_lane_budget.sh's
       #        sum over run-photo-ui-scenario.sh, photo-picker-lib.sh and
       #        run-single-avd-scenario.sh with the drive timeout above
-      #        (`--explain` prints it: 2912 s, the 180 s allowance included).
-      #   59m  this step's timeout-minutes = deadline + 1 (kill grace) + 7
+      #        (`--explain` prints it: 2952 s, the 180 s allowance included;
+      #        40 s of it the wait for no process in an error state).
+      #   60m  this step's timeout-minutes = deadline + 1 (kill grace) + 7
       #        (emulator-boot-timeout) + 2 (the action's own setup/teardown).
       - name: Run e2e_profile_ui_photo on the emulator
-        timeout-minutes: 59
+        timeout-minutes: 60
         uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: 34
@@ -986,7 +886,8 @@ jobs:
             -noaudio -no-boot-anim -camera-back none
           disable-animations: true
           emulator-boot-timeout: 420
-          script: bash tooling/e2e/ci/run-with-deadline.sh 49m "e2e-profile android photo UI" -- bash -c 'bash tooling/e2e/ci/setup-network-guard.sh install && HAVEN_DRIVE_TIMEOUT=20m bash tooling/e2e/ci/run-photo-ui-scenario.sh integration_test/e2e/e2e_profile_ui_photo.dart'
+          pre-emulator-launch-script: bash tooling/e2e/ci/require-adb.sh
+          script: bash tooling/e2e/ci/run-with-deadline.sh 50m "e2e-profile android photo UI" -- bash -c 'bash tooling/e2e/ci/setup-network-guard.sh install && HAVEN_DRIVE_TIMEOUT=20m bash tooling/e2e/ci/run-photo-ui-scenario.sh integration_test/e2e/e2e_profile_ui_photo.dart'
 
       # Publish what the guard OBSERVED (CI_HARDENING_BACKLOG C7). Runs BEFORE
       # the teardown: the report cross-checks its parse against the chain's own
@@ -1004,7 +905,9 @@ jobs:
       # Tear the egress guard down BEFORE anything that needs outbound HTTPS
       # (artifact upload + cache save both POST over :443). The teardown
       # subcommand also stops the ring-buffer follower and removes the IPv6
-      # chain, neither of which the previous inline commands did.
+      # chain, neither of which the previous inline commands did, and then
+      # prints runner-cancel-cause.sh's one-line reading of the runner's own
+      # cancel lines.
       - name: Remove network egress guard
         if: always()
         run: bash tooling/e2e/ci/setup-network-guard.sh teardown || true
@@ -1014,7 +917,7 @@ jobs:
       # report step.
       - name: Upload egress observation
         if: always()
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: egress-profile-android-ui-${{ github.run_id }}
           path: |
@@ -1131,7 +1034,7 @@ jobs:
 
       - name: Upload failure artifacts
         if: failure()
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: e2e-profile-android-ui-${{ github.run_id }}
           path: |
@@ -1188,7 +1091,7 @@ jobs:
   # ==========================================================================
   e2e_profile_ios:
     name: e2e_profile_ios
-    runs-on: macos-latest # Apple Silicon; arm64 simulator (no Linux Docker).
+    runs-on: xcode-27 # Apple Silicon; arm64 simulator (no Linux Docker).
     # Clears the sum of its step caps, by the rule stated on the Android job:
     # Build the runtime log scanner 10 + Pre-build the iOS app 35 + Boot iOS
     # simulator 15 + the drive step 65 + at most 6.0 min of work no step cap
@@ -1248,7 +1151,14 @@ jobs:
     steps:
       - name: Checkout
         id: checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
+
+      # The image's default Xcode is not its newest; select the newest stable
+      # one, the Xcode release-build.yml archives TestFlight builds with.
+      - name: Select Xcode
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest-stable
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -1268,7 +1178,8 @@ jobs:
             tooling/e2e/local-relay
             tooling/e2e/local-blossom
             tooling/logscan
-          key: e2e-profile-ios-sim
+          key: e2e-profile-ios-sim-xcode27
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # The runtime log scanner, release-built ONCE, before Flutter and the
       # simulator are resident. The runner seals and scans with it after the
@@ -1316,13 +1227,13 @@ jobs:
 
       - name: Boot iOS simulator
         id: sim
-        # The macos-* runners have no GNU coreutils `timeout`, so this step's
+        # macOS runners have no GNU coreutils `timeout`, so this step's
         # only available bound is GitHub's — and it had none, meaning a sim
         # that never reaches Booted ran to the JOB cap and skipped every
         # if: always() diagnostic. Measured across 32 successful runs (ci.yml,
         # 2026-07/08) the boot takes 136-215 s; 15 min is ~4x the observed max.
         timeout-minutes: 15
-        run: bash tooling/e2e/ci/boot-ios-sim.sh "iPhone 15"
+        run: bash tooling/e2e/ci/boot-ios-sim.sh "iPhone 17"
 
       # `nick-fields/retry` absorbs the iOS-simulator launch/attach flake (which
       # presents as a HANG). Each attempt restarts EVERY server first so a
@@ -1351,7 +1262,7 @@ jobs:
 
       - name: Run e2e_profile_sharing on the simulator
         timeout-minutes: 65
-        uses: nick-fields/retry@v3
+        uses: nick-fields/retry@v4
         with:
           timeout_minutes: 30
           max_attempts: 2
@@ -1439,7 +1350,7 @@ jobs:
 
       - name: Upload failure artifacts
         if: failure()
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: e2e-profile-ios-${{ github.run_id }}
           path: |

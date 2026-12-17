@@ -125,12 +125,18 @@ List<MemberLocation> _onRoster(List<MemberLocation> locations, Circle circle) {
 }
 
 /// Attaches each member's effective display name (plan D6 / Flutter review
-/// F4) to [MemberLocation.displayName], resolved **cache-only** — a plain
-/// (non-`forceRefresh`) [ProfileService.getMemberProfile] call never
-/// touches the network — so this 30s-poll/live-sync path never triggers a
-/// relay fetch merely by rendering the map. A no-op (returns [locations]
-/// unchanged) when [publicProfilesEnabled] is off, so no profile lookups
-/// happen at all in that build.
+/// F4) to [MemberLocation.displayName], resolved **cache-only** —
+/// [ProfileService.getCachedMemberProfiles] never touches the network — so
+/// this 30s-poll/live-sync path never triggers a relay fetch merely by
+/// rendering the map. A no-op (returns [locations] unchanged) when
+/// [publicProfilesEnabled] is off, so no profile lookups happen at all in
+/// that build.
+///
+/// ONE batch read for the whole emission, not one read per member: the
+/// markers wait on this, and a per-member loop made them wait on one store
+/// round trip (and a thumbnail decrypt this path then threw away) for every
+/// person in the circle. Names still arrive WITH the markers — a marker is
+/// never drawn first under its fallback and renamed a moment later.
 ///
 /// The npub-fallback tier of [resolveEffectiveMemberName] is deliberately
 /// unused here: a marker with no resolved name keeps `displayName == null`
@@ -146,27 +152,38 @@ Future<List<MemberLocation>> _withEffectiveNames(
 ) async {
   if (!publicProfilesEnabled || locations.isEmpty) return locations;
 
-  final resolved = <MemberLocation>[];
-  for (final loc in locations) {
-    Profile? profile;
-    try {
-      profile = await profileService.getMemberProfile(loc.pubkey);
-    } on Object catch (e) {
-      debugPrint(
-        '[LocationFetch] cached profile lookup failed: ${e.runtimeType}',
-      );
-    }
-    final name = resolveEffectiveMemberName(
-      localOverride: loc.displayName,
-      profile: profile,
-      npubFallback: loc.pubkey,
-    );
-    resolved.add(
-      name == loc.pubkey ? loc : loc.copyWith(displayName: name),
+  // The batch read is documented never to throw. The catch stays anyway: a
+  // failed name lookup must cost the names, never the markers — the same
+  // degradation the per-member read had.
+  var profiles = const <String, Profile>{};
+  try {
+    profiles = await profileService.getCachedMemberProfiles([
+      for (final loc in locations) loc.pubkey,
+    ]);
+  } on Object catch (e) {
+    debugPrint(
+      '[LocationFetch] cached profile lookup failed: ${e.runtimeType}',
     );
   }
-  return resolved;
+
+  return [
+    for (final loc in locations)
+      _withEffectiveName(
+        loc,
+        resolveEffectiveMemberName(
+          localOverride: loc.displayName,
+          // Keyed by the pubkey exactly as it was asked for — the same
+          // exact-match the per-member read used, so no member gains or
+          // loses a name through a letter-case difference.
+          profile: profiles[loc.pubkey],
+          npubFallback: loc.pubkey,
+        ),
+      ),
+  ];
 }
+
+MemberLocation _withEffectiveName(MemberLocation loc, String name) =>
+    name == loc.pubkey ? loc : loc.copyWith(displayName: name);
 
 /// Publishes the user's current location to all accepted circles.
 ///

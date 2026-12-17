@@ -1176,7 +1176,7 @@ void main() {
               'answered instantly and something CANCELLED this call — the '
               'shape to look for is a second permission request racing this '
               'one (logcat: "Can request only one set of permissions at a '
-              'time"), which strands whichever caller asked first',
+              'time"), which strands both callers',
             );
           } else if (refusal is! LocationServiceException) {
             failures.add(

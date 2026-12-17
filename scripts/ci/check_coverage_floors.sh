@@ -134,7 +134,7 @@
 #
 # ## Usage
 #
-#   check_coverage_floors.sh <stack> <lcov-file>   # enforce (stack: rust|flutter)
+#   check_coverage_floors.sh <stack> <lcov-file>   # enforce (stack: rust|rust_builder|flutter)
 #   check_coverage_floors.sh --lint [--fix]        # static: floors obey the pin rule
 #   check_coverage_floors.sh --repin <stack> <lcov> # raise earned floors in place
 #   check_coverage_floors.sh --drop-stale          # delete rows for deleted paths
@@ -144,9 +144,12 @@
 # Produce the inputs with (exactly what coverage.yml runs):
 #   cd haven-core && cargo llvm-cov --all-features --lcov \
 #       --output-path coverage.lcov --ignore-filename-regex 'frb_generated'
-#   cd haven && flutter test --coverage    # then coverage.yml's `lcov --remove`
+#   cd haven/rust_builder && cargo llvm-cov --all-features --lcov \
+#       --output-path coverage.lcov --ignore-filename-regex 'frb_generated'
+#   cd haven && flutter test --coverage    # then scripts/ci/filter_lcov.sh
 #
-# Paths in the manifest are relative to the STACK ROOT (`haven-core/`, `haven/`);
+# Paths in the manifest are relative to the STACK ROOT (`haven-core/`,
+# `haven/rust_builder/`, `haven/`);
 # the parser normalises absolute and relative SF records to that form, so the
 # same manifest works from a workflow, a git hook, or a bare shell.
 #
@@ -162,7 +165,7 @@
 set -euo pipefail
 
 SCRIPT_NAME="check_coverage_floors"
-readonly SELF_TEST_FIXTURES=36
+readonly SELF_TEST_FIXTURES=38
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 DEFAULT_MANIFEST="${REPO_ROOT}/scripts/ci/coverage_floors.txt"
 
@@ -244,8 +247,11 @@ measure() { # <lcov-file>
       # exactly the seam where a guard passes its fixtures and then mis-reads a
       # real report.
       # A relative record (the common case: cargo emits src/..., flutter emits
-      # lib/...) matches neither and is left as-is.
+      # lib/...) matches neither and is left as-is. rust_builder sits under
+      # haven/, so its anchor is cut first or its rows would read
+      # `rust_builder/src/...` instead of stack-root-relative `src/...`.
       sub(/^.*haven-core\//, "", sf)
+      sub(/^.*\/haven\/rust_builder\//, "", sf)
       sub(/^.*\/haven\//,    "", sf)
       cur = sf
       seen[cur] = 1
@@ -292,7 +298,7 @@ read_manifest() { # <stack>
     [ -n "${f_stack:-}" ] && [ -n "${f_pattern:-}" ] && [ -n "${f_floor:-}" ] \
       || misconfig "${manifest}:${lineno}: expected <stack>|<path>|<floor>[|<margin>]: ${line}"
     case "${f_stack}" in
-      rust|flutter|selftest) ;;
+      rust|rust_builder|flutter|selftest) ;;
       *) misconfig "${manifest}:${lineno}: unknown stack '${f_stack}'" ;;
     esac
     case "${f_floor}" in
@@ -332,8 +338,8 @@ read_manifest() { # <stack>
 run_check() { # <stack> <lcov-file>
   local stack="$1" lcov="$2"
   case "${stack}" in
-    rust|flutter|selftest) ;;
-    *) misconfig "unknown stack '${stack}' (expected: rust | flutter)" ;;
+    rust|rust_builder|flutter|selftest) ;;
+    *) misconfig "unknown stack '${stack}' (expected: rust | rust_builder | flutter)" ;;
   esac
   [ -f "${lcov}" ] || misconfig "coverage report not found: ${lcov}"
 
@@ -739,8 +745,8 @@ run_lint() { # [--fix]
 run_repin() { # <stack> <lcov-file>
   local stack="$1" lcov="$2"
   case "${stack}" in
-    rust|flutter|selftest) ;;
-    *) misconfig "unknown stack '${stack}' (expected: rust | flutter)" ;;
+    rust|rust_builder|flutter|selftest) ;;
+    *) misconfig "unknown stack '${stack}' (expected: rust | rust_builder | flutter)" ;;
   esac
   [ -f "${lcov}" ] || misconfig "coverage report not found: ${lcov}"
 
@@ -829,8 +835,9 @@ run_repin() { # <stack> <lcov-file>
 stack_root() { # <stack>
   local tree="${HAVEN_COVERAGE_TREE:-${REPO_ROOT}}"
   case "$1" in
-    rust)    printf '%s\n' "${tree}/haven-core" ;;
-    flutter) printf '%s\n' "${tree}/haven" ;;
+    rust)         printf '%s\n' "${tree}/haven-core" ;;
+    rust_builder) printf '%s\n' "${tree}/haven/rust_builder" ;;
+    flutter)      printf '%s\n' "${tree}/haven" ;;
     *) misconfig "--drop-stale: no tree root for stack '$1'" ;;
   esac
 }
@@ -1258,14 +1265,33 @@ EOF
     printf '  %sFAIL%s checked-in manifest does not parse for stack flutter (rc=%d)\n' "${RED}" "${RESET}" "${rc}" >&2
     fails=1
   fi
+  rc=0
+  checked=$(( checked + 1 ))
+  ( read_manifest rust_builder ) >/dev/null 2>&1 || rc=$?
+  if [ "${rc}" -eq 0 ]; then
+    printf '  %sPASS%s checked-in manifest parses (stack rust_builder)\n' "${GREEN}" "${RESET}"
+  else
+    printf '  %sFAIL%s checked-in manifest does not parse for stack rust_builder (rc=%d)\n' "${RED}" "${RESET}" "${rc}" >&2
+    fails=1
+  fi
+
+  # (25b) cargo-llvm-cov writes ABSOLUTE SF records, and rust_builder lives
+  #       under haven/: unless its own anchor is cut first, `src/api.rs` reads
+  #       as `rust_builder/src/api.rs` and every rust_builder row goes STALE.
+  printf 'SF:/build/checkout/haven/rust_builder/src/api.rs\nLF:100\nLH:60\nend_of_record\n' >"${tmp}/report.ffi.lcov"
+  printf 'selftest|src/api.rs|58\n' >"${tmp}/manifest.ffi"
+  _case "rust_builder absolute path reads stack-root-relative" 0 "${tmp}/manifest.ffi" "${tmp}/report.ffi.lcov"
 
   # ---- --drop-stale -------------------------------------------------------
   # A tree with one file under a pinned directory and one pinned file; every
   # other path the fixtures name is absent.
   local tree="${tmp}/tree"
-  mkdir -p "${tree}/haven-core/src/nostr/mls" "${tree}/haven/lib/src/services"
+  mkdir -p "${tree}/haven-core/src/nostr/mls" "${tree}/haven/lib/src/services" "${tree}/haven/rust_builder/src"
   printf 'fn a() {}\n' >"${tree}/haven-core/src/nostr/mls/group.rs"
   printf 'void b() {}\n' >"${tree}/haven/lib/src/services/relay.dart"
+  printf 'fn c() {}\n' >"${tree}/haven/rust_builder/src/api.rs"
+  # The rust_builder rows prove its tree root is haven/rust_builder: under the
+  # haven-core root `src/api.rs` would be dropped, under no root the run dies.
   cat >"${tmp}/drop.base" <<'EOF'
 # header comment
 
@@ -1273,6 +1299,8 @@ rust|src/nostr/mls/|91                        # measured 93.29% (1419/1521)
 rust|src/relay/auto_commit.rs|100             # measured 100.00% (140/140)
                                               # a continuation line of the row above
 rust|src/gone/|50                             # measured 52.00% (52/100)
+rust_builder|src/api.rs|58                    # measured 60.00% (60/100)
+rust_builder|src/gone.rs|58                   # measured 60.00% (60/100)
 flutter|lib/src/services/relay.dart|84        # measured 86.72% (111/128)
 EOF
   _drop() { # _drop <manifest> [baseline] — rc of --drop-stale on <manifest>
@@ -1299,6 +1327,7 @@ EOF
 # header comment
 
 rust|src/nostr/mls/|91                        # measured 93.29% (1419/1521)
+rust_builder|src/api.rs|58                    # measured 60.00% (60/100)
 flutter|lib/src/services/relay.dart|84        # measured 86.72% (111/128)
 EOF
   if [ "${drc}" = 0 ] && cmp -s "${tmp}/drop.m" "${tmp}/drop.want"; then
@@ -1370,11 +1399,11 @@ main() {
       run_lint "${2:-}"
       ;;
     --repin)
-      [ "$#" -eq 3 ] || misconfig "usage: ${SCRIPT_NAME}.sh --repin <rust|flutter> <lcov-file>"
+      [ "$#" -eq 3 ] || misconfig "usage: ${SCRIPT_NAME}.sh --repin <rust|rust_builder|flutter> <lcov-file>"
       run_repin "$2" "$3"
       ;;
     --list)
-      [ "$#" -eq 3 ] || misconfig "usage: ${SCRIPT_NAME}.sh --list <rust|flutter> <lcov-file>"
+      [ "$#" -eq 3 ] || misconfig "usage: ${SCRIPT_NAME}.sh --list <rust|rust_builder|flutter> <lcov-file>"
       run_list "$2" "$3"
       ;;
     --drop-stale)
@@ -1385,7 +1414,7 @@ main() {
       sed -n '2,/^set -euo/p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//; $d'
       ;;
     *)
-      [ "$#" -eq 2 ] || misconfig "usage: ${SCRIPT_NAME}.sh <rust|flutter> <lcov-file> | --lint [--fix] | --repin <stack> <lcov> | --list <stack> <lcov> | --drop-stale | --self-test"
+      [ "$#" -eq 2 ] || misconfig "usage: ${SCRIPT_NAME}.sh <rust|rust_builder|flutter> <lcov-file> | --lint [--fix] | --repin <stack> <lcov> | --list <stack> <lcov> | --drop-stale | --self-test"
       run_check "$1" "$2"
       ;;
   esac

@@ -10,7 +10,8 @@
 //! `restrictedReadKinds` does, and checks the NIP-42 answer a client gives
 //! its challenge before it serves that client. A front can also play a
 //! network change ([`RecordingFront::black_hole`]): the connections open at
-//! that moment go silent while a new one is served. It builds no client and
+//! that moment go silent while a new one is served; or a relay restart
+//! ([`RecordingFront::sever`]): they are closed. It builds no client and
 //! logs nothing; the
 //! frames hold identifiers, so no type here has `Debug` (Security Rule 15).
 
@@ -58,6 +59,9 @@ struct Record {
     /// ([`RecordingFront::black_hole`]).
     holed_below: AtomicUsize,
     hole: Notify,
+    /// Connections numbered below this are closed ([`RecordingFront::sever`]).
+    severed_below: AtomicUsize,
+    sever: Notify,
     swallowed: AtomicUsize,
 }
 
@@ -96,6 +100,19 @@ impl Record {
 
     fn is_holed(&self, conn: usize) -> bool {
         conn < self.holed_below.load(Ordering::SeqCst)
+    }
+
+    /// Resolves once connection `conn` is severed.
+    async fn severed(&self, conn: usize) {
+        loop {
+            let sever = self.sever.notified();
+            tokio::pin!(sever);
+            sever.as_mut().enable();
+            if conn < self.severed_below.load(Ordering::SeqCst) {
+                return;
+            }
+            sever.await;
+        }
     }
 
     /// Resolves once connection `conn` is black-holed.
@@ -314,6 +331,16 @@ impl RecordingFront {
         self.record.hole.notify_waiters();
     }
 
+    /// Plays the relay restarting under the connections open now: each is
+    /// closed, its TCP ending with a FIN, as a relay process going away
+    /// closes it. Connections opened later are served as before.
+    pub fn sever(&self) {
+        self.record
+            .severed_below
+            .fetch_max(self.connections(), Ordering::SeqCst);
+        self.record.sever.notify_waiters();
+    }
+
     /// How many events the relay sent black-holed connections, which none of
     /// their clients got.
     #[must_use]
@@ -437,7 +464,8 @@ async fn hand_to_client(
 
 /// Connection `conn`'s next client frame; once it is black-holed, never:
 /// left unread, nothing answers the client's pings, and the caller, pending
-/// here, holds both its sockets open.
+/// here, holds both its sockets open. Once it is severed, none: the caller
+/// closes it.
 async fn read_unless_holed(
     record: &Record,
     conn: usize,
@@ -446,6 +474,7 @@ async fn read_unless_holed(
     tokio::select! {
         biased;
         () = record.holed(conn) => std::future::pending().await,
+        () = record.severed(conn) => None,
         read = from_client.next() => read,
     }
 }

@@ -8,22 +8,31 @@
 library;
 
 import 'dart:async';
-import 'dart:typed_data';
+import 'dart:convert';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:haven/src/constants/location.dart';
 import 'package:haven/src/pages/onboarding/create_identity_screen.dart';
 import 'package:haven/src/pages/onboarding/import_nsec_screen.dart';
 import 'package:haven/src/pages/settings/relay_settings_page.dart';
+import 'package:haven/src/providers/identity_provider.dart';
+import 'package:haven/src/providers/location_disclosure_provider.dart';
 import 'package:haven/src/providers/onboarding_provider.dart';
 import 'package:haven/src/providers/relay_preferences_provider.dart';
 import 'package:haven/src/providers/service_providers.dart';
 import 'package:haven/src/providers/storage_reset_notice_provider.dart';
+import 'package:haven/src/rust/api.dart'
+    show NostrIdentityManager, PublicIdentity;
+import 'package:haven/src/services/android_background_location.dart';
 import 'package:haven/src/services/identity_service.dart';
 import 'package:haven/src/services/location_service.dart';
 import 'package:haven/src/services/maintenance_service.dart';
+import 'package:haven/src/services/nostr_identity_service.dart';
+import 'package:haven/src/services/profile_service.dart';
 import 'package:haven/src/services/relay_service.dart';
 import 'package:haven/src/test_keys.dart';
 import 'package:haven/src/widgets/common/storage_reset_notice_dialog.dart';
@@ -40,6 +49,15 @@ import '../../mocks/mock_relay_service.dart';
 
 final _namePattern = RegExp(r'^[A-Z][a-z]+ [A-Z][a-z]+$');
 
+/// `onboardingDisplayNameError`, in English.
+const _nameNotSaved = 'Couldn’t save that name. Please try again.';
+
+/// Every name onboarding saved, in order: the own profile row is the save.
+List<Object?> _savedNames(MockProfileService profile) => [
+  for (final call in profile.methodCalls)
+    if (call.method == 'updateOwnProfile') call.args['displayName'],
+];
+
 /// `onboardingPhotoNotSaved`, in English.
 const _photoNotSaved =
     'Your photo couldn’t be saved. You can add it later in Settings, under '
@@ -53,13 +71,14 @@ void main() {
   setUp(() => SharedPreferences.setMockInitialValues(<String, Object>{}));
 
   List<Override> buildOverrides({
-    required _RecordingIdentityService service,
+    required IdentityService service,
     MockProfileService? profileService,
     _FakeLocationService? locationService,
     _FakeMaintenance? maintenance,
     MockRelayPreferencesService? relayPrefs,
     MockCircleService? circles,
     bool resetNoticeOwed = false,
+    AndroidBackgroundLocation? allTime,
   }) {
     final prefs = relayPrefs ?? MockRelayPreferencesService();
     return [
@@ -82,6 +101,8 @@ void main() {
       maintenanceServiceProvider.overrideWithValue(
         maintenance ?? _FakeMaintenance(prefs),
       ),
+      if (allTime != null)
+        androidBackgroundLocationProvider.overrideWithValue(allTime),
     ];
   }
 
@@ -225,10 +246,19 @@ void main() {
       await pumpFrames(tester);
 
       expect(service.createIdentityCalls, 1);
-      expect(service.setDisplayNameCalls, [name]);
+      expect(_savedNames(profile), [name]);
       expect(
-        profile.methodCalls.map((c) => c.method),
-        contains('updateOwnProfile'),
+        service.setDisplayNameCalls,
+        isEmpty,
+        reason: 'the own profile row is the save: a name held only on this '
+            'device is one no relay gets',
+      );
+      expect(
+        await ProviderScope.containerOf(
+          tester.element(find.byType(CreateIdentityScreen)),
+        ).read(displayNameProvider.future),
+        name,
+        reason: 'the saved name is the one every surface shows',
       );
       // The local save must also trigger the background publish.
       expect(
@@ -242,14 +272,196 @@ void main() {
     },
   );
 
+  testWidgets('a name already read as none before the save shows the saved '
+      'one after it', (tester) async {
+    final gate = Completer<void>();
+    final profile = MockProfileService()..updateOwnProfileGate = gate;
+    await pumpLocalized(
+      tester,
+      const CreateIdentityScreen(),
+      overrides: buildOverrides(
+        service: _RecordingIdentityService(),
+        profileService: profile,
+      ),
+      settle: false,
+    );
+    await tester.pump();
+    final name = prefilledName(tester);
+    final container = ProviderScope.containerOf(
+      tester.element(find.byType(CreateIdentityScreen)),
+    );
+    final held = container.listen(displayNameProvider, (_, _) {});
+    addTearDown(held.close);
+
+    await tester.tap(find.byKey(WidgetKeys.createIdentityCta));
+    await pumpFrames(tester);
+    // The save is in flight and the new identity's name has been read: none.
+    expect(_savedNames(profile), [name]);
+    expect(container.read(displayNameProvider), const AsyncData<String?>(null));
+
+    gate.complete();
+    await pumpFrames(tester);
+
+    expect(container.read(displayNameProvider).valueOrNull, name);
+  });
+
+  group('Android 11+ without "Allow all the time"', () {
+    testWidgets('one disclosure carries the step; Agree asks foreground, then '
+        'background, before sharing is enabled, and MapShell owes nothing', (
+      tester,
+    ) async {
+      final allTime = _MissingAllTime();
+      final location = _FakeLocationService();
+      final order = <String>[];
+      location.onRequest = () => order.add('foreground');
+      allTime.onRequest = () async {
+        final prefs = await SharedPreferences.getInstance();
+        order.add(
+          prefs.getBool(kBackgroundSharingKey) ?? false
+              ? 'background, after enable'
+              : 'background',
+        );
+      };
+
+      await pumpLocalized(
+        tester,
+        const CreateIdentityScreen(),
+        overrides: buildOverrides(
+          service: _RecordingIdentityService(),
+          locationService: location,
+          allTime: allTime,
+        ),
+        settle: false,
+      );
+      await tester.pump();
+      await tester.tap(find.byKey(WidgetKeys.createIdentityCta));
+      await pumpFrames(tester);
+
+      expect(
+        find.textContaining('Next, on the screen Android opens'),
+        findsOneWidget,
+        reason: 'the request below must follow a disclosure that explains it',
+      );
+      expect(allTime.requests, 0, reason: 'a request before the disclosure');
+      await tester.tap(find.byKey(WidgetKeys.locationDisclosureAgree));
+      await pumpFrames(tester);
+
+      expect(order, ['foreground', 'background']);
+      final prefs = await SharedPreferences.getInstance();
+      expect(prefs.getBool(kBackgroundSharingKey), isTrue);
+      expect(prefs.getBool(kAndroidBackgroundLocationPromptedKey), isTrue);
+      expect(
+        foregroundConsentStepDue(
+          sharingOn: true,
+          backgroundAccepted:
+              prefs.getBool(kLocationDisclosureBackgroundAcceptedKey) ?? false,
+          acceptedVersion:
+              prefs.getInt(kLocationDisclosureBackgroundVersionKey) ?? 1,
+          promptedVersion:
+              prefs.getInt(kLocationDisclosureBackgroundPromptedVersionKey) ??
+              0,
+          allTime: await allTime.status(),
+          allTimePrompted:
+              prefs.getBool(kAndroidBackgroundLocationPromptedKey) ?? false,
+          isIOS: false,
+        ),
+        ForegroundConsentStep.none,
+        reason: 'MapShell would show the same long dialog a second time',
+      );
+    });
+
+    testWidgets('a foreground refusal asks nothing more, and the step is not '
+        'asked again', (tester) async {
+      final allTime = _MissingAllTime();
+      await pumpLocalized(
+        tester,
+        const CreateIdentityScreen(),
+        overrides: buildOverrides(
+          service: _RecordingIdentityService(),
+          locationService: _FakeLocationService(grants: false),
+          allTime: allTime,
+        ),
+        settle: false,
+      );
+      await tester.pump();
+      await tester.tap(find.byKey(WidgetKeys.createIdentityCta));
+      await pumpFrames(tester);
+      await tester.tap(find.byKey(WidgetKeys.locationDisclosureAgree));
+      await pumpFrames(tester);
+
+      expect(allTime.requests, 0);
+      final prefs = await SharedPreferences.getInstance();
+      expect(prefs.getBool(kAndroidBackgroundLocationPromptedKey), isTrue);
+    });
+
+    testWidgets('a failed background request logs its type only and still '
+        'enables sharing', (tester) async {
+      // Rule 15: an exception's text may carry anything the platform put in
+      // it; the line names the type alone.
+      const planted = 'npub1plantedplantedplanted wss://planted.example';
+      final allTime = _MissingAllTime()
+        ..onRequest = () async => throw StateError(planted);
+      // Restored inside the body: testWidgets checks debugPrint before
+      // addTearDown callbacks run (see log_capture.dart).
+      final logs = LogCapture();
+      await pumpLocalized(
+        tester,
+        const CreateIdentityScreen(),
+        overrides: buildOverrides(
+          service: _RecordingIdentityService(),
+          allTime: allTime,
+        ),
+        settle: false,
+      );
+      await tester.pump();
+      await tester.tap(find.byKey(WidgetKeys.createIdentityCta));
+      await pumpFrames(tester);
+      await tester.tap(find.byKey(WidgetKeys.locationDisclosureAgree));
+      await pumpFrames(tester);
+
+      logs.restore();
+      logs
+        ..assertContains('Onboarding background location failed: StateError')
+        ..assertNoNeedles(['npub1planted', 'planted.example']);
+      final prefs = await SharedPreferences.getInstance();
+      expect(prefs.getBool(kBackgroundSharingKey), isTrue);
+    });
+
+    testWidgets('a decline asks for nothing and records no step', (
+      tester,
+    ) async {
+      final allTime = _MissingAllTime();
+      await pumpLocalized(
+        tester,
+        const CreateIdentityScreen(),
+        overrides: buildOverrides(
+          service: _RecordingIdentityService(),
+          allTime: allTime,
+        ),
+        settle: false,
+      );
+      await tester.pump();
+      await tester.tap(find.byKey(WidgetKeys.createIdentityCta));
+      await pumpFrames(tester);
+      await tester.tap(find.byKey(WidgetKeys.locationDisclosureNotNow));
+      await pumpFrames(tester);
+
+      expect(allTime.requests, 0);
+      final prefs = await SharedPreferences.getInstance();
+      expect(prefs.getBool(kAndroidBackgroundLocationPromptedKey), isNull);
+    });
+  });
+
   testWidgets('an edited name is what gets saved and published', (tester) async {
-    final service = _RecordingIdentityService();
     final profile = MockProfileService();
 
     await pumpLocalized(
       tester,
       const CreateIdentityScreen(),
-      overrides: buildOverrides(service: service, profileService: profile),
+      overrides: buildOverrides(
+        service: _RecordingIdentityService(),
+        profileService: profile,
+      ),
       settle: false,
     );
     await tester.pump();
@@ -260,19 +472,24 @@ void main() {
     await tester.tap(find.byKey(WidgetKeys.locationDisclosureAgree));
     await pumpFrames(tester);
 
-    expect(service.setDisplayNameCalls, ['Wren Willow']);
+    expect(_savedNames(profile), ['Wren Willow']);
   });
 
   testWidgets('declining the disclosure still completes onboarding', (
     tester,
   ) async {
     final service = _RecordingIdentityService();
+    final profile = MockProfileService();
     final location = _FakeLocationService();
 
     await pumpLocalized(
       tester,
       const CreateIdentityScreen(),
-      overrides: buildOverrides(service: service, locationService: location),
+      overrides: buildOverrides(
+        service: service,
+        profileService: profile,
+        locationService: location,
+      ),
       settle: false,
     );
     await tester.pump();
@@ -286,7 +503,7 @@ void main() {
     final prefs = await SharedPreferences.getInstance();
     // Identity is still created + name saved, and onboarding completes...
     expect(service.createIdentityCalls, 1);
-    expect(service.setDisplayNameCalls, hasLength(1));
+    expect(_savedNames(profile), hasLength(1));
     expect(prefs.getBool(kOnboardingCompletedKey), isTrue);
     // ...but nothing was requested or enabled.
     expect(prefs.getBool(kBackgroundSharingKey), isNot(true));
@@ -296,12 +513,15 @@ void main() {
   testWidgets('a cleared field falls back to a generated name (never empty)', (
     tester,
   ) async {
-    final service = _RecordingIdentityService();
+    final profile = MockProfileService();
 
     await pumpLocalized(
       tester,
       const CreateIdentityScreen(),
-      overrides: buildOverrides(service: service),
+      overrides: buildOverrides(
+        service: _RecordingIdentityService(),
+        profileService: profile,
+      ),
       settle: false,
     );
     await tester.pump();
@@ -312,8 +532,8 @@ void main() {
     await tester.tap(find.byKey(WidgetKeys.locationDisclosureAgree));
     await pumpFrames(tester);
 
-    expect(service.setDisplayNameCalls, hasLength(1));
-    final saved = service.setDisplayNameCalls.single!;
+    expect(_savedNames(profile), hasLength(1));
+    final saved = _savedNames(profile).single! as String;
     expect(_namePattern.hasMatch(saved), isTrue, reason: 'saved: "$saved"');
   });
 
@@ -321,11 +541,12 @@ void main() {
     'resume (identity already exists): does not re-create the keypair',
     (tester) async {
       final service = _RecordingIdentityService(hasIdentityValue: true);
+      final profile = MockProfileService();
 
       await pumpLocalized(
         tester,
         const CreateIdentityScreen(),
-        overrides: buildOverrides(service: service),
+        overrides: buildOverrides(service: service, profileService: profile),
         settle: false,
       );
       await tester.pump();
@@ -338,7 +559,7 @@ void main() {
       // The pre-existing identity is detected and never overwritten...
       expect(service.createIdentityCalls, 0);
       // ...but the rest of the sequence still runs.
-      expect(service.setDisplayNameCalls, hasLength(1));
+      expect(_savedNames(profile), hasLength(1));
       final prefs = await SharedPreferences.getInstance();
       expect(prefs.getBool(kOnboardingCompletedKey), isTrue);
     },
@@ -351,11 +572,12 @@ void main() {
         hasIdentityValue: true,
         existingDisplayName: 'Alice',
       );
+      final profile = MockProfileService();
 
       await pumpLocalized(
         tester,
         const CreateIdentityScreen(),
-        overrides: buildOverrides(service: service),
+        overrides: buildOverrides(service: service, profileService: profile),
         settle: false,
       );
       // Let initState's async restore replace the random pre-fill with "Alice".
@@ -363,13 +585,47 @@ void main() {
       await tester.pump();
       expect(prefilledName(tester), 'Alice');
 
+    await tester.tap(find.byKey(WidgetKeys.createIdentityCta));
+    await pumpFrames(tester);
+    await tester.tap(find.byKey(WidgetKeys.locationDisclosureAgree));
+    await pumpFrames(tester);
+
+      // The existing name is saved as-is — not overwritten by a fresh random.
+      expect(_savedNames(profile), ['Alice']);
+    },
+  );
+
+  testWidgets(
+    'resume after the name was saved restores the one the profile row holds',
+    (tester) async {
+      // Killed after the save, before onboarding completed: the row holds the
+      // name and nothing else does.
+      final profile = MockProfileService(
+        ownProfile: Profile(
+          pubkeyHex: _RecordingIdentityService._identity.pubkeyHex,
+          displayName: 'Wren Willow',
+        ),
+      );
+
+      await pumpLocalized(
+        tester,
+        const CreateIdentityScreen(),
+        overrides: buildOverrides(
+          service: _RecordingIdentityService(hasIdentityValue: true),
+          profileService: profile,
+        ),
+        settle: false,
+      );
+      await tester.pump();
+      await tester.pump();
+      expect(prefilledName(tester), 'Wren Willow');
+
       await tester.tap(find.byKey(WidgetKeys.createIdentityCta));
       await pumpFrames(tester);
       await tester.tap(find.byKey(WidgetKeys.locationDisclosureAgree));
       await pumpFrames(tester);
 
-      // The existing name is saved as-is — not overwritten by a fresh random.
-      expect(service.setDisplayNameCalls, ['Alice']);
+      expect(_savedNames(profile), ['Wren Willow']);
     },
   );
 
@@ -377,11 +633,12 @@ void main() {
     tester,
   ) async {
     final service = _RecordingIdentityService(throwOnCreate: true);
+    final profile = MockProfileService();
 
     await pumpLocalized(
       tester,
       const CreateIdentityScreen(),
-      overrides: buildOverrides(service: service),
+      overrides: buildOverrides(service: service, profileService: profile),
       settle: false,
     );
     await tester.pump();
@@ -399,6 +656,7 @@ void main() {
     // No disclosure, no name save, no completion.
     expect(find.byKey(WidgetKeys.locationDisclosureAgree), findsNothing);
     expect(service.setDisplayNameCalls, isEmpty);
+    expect(_savedNames(profile), isEmpty);
     final prefs = await SharedPreferences.getInstance();
     expect(prefs.getBool(kOnboardingCompletedKey), isNot(true));
   });
@@ -444,7 +702,8 @@ void main() {
       expect(
         maintenance.seededAtFirstPublish,
         isTrue,
-        reason: 'an unseeded relay list reads as empty: a publish before the '
+        reason:
+            'an unseeded relay list reads as empty: a publish before the '
             'seed does nothing, and the QR code is shown anyway',
       );
       expect(maintenance.calls, ['relayList', 'kp']);
@@ -503,6 +762,7 @@ void main() {
       final logs = LogCapture();
       addTearDown(logs.restore);
       final service = _RecordingIdentityService();
+      final profile = MockProfileService();
       final maintenance = _FakeMaintenance(MockRelayPreferencesService());
       maintenance.kpAnswers.add(
         () => Completer<KeyPackageMaintenanceOutcome>().future,
@@ -511,7 +771,11 @@ void main() {
       await pumpLocalized(
         tester,
         const CreateIdentityScreen(),
-        overrides: buildOverrides(service: service, maintenance: maintenance),
+        overrides: buildOverrides(
+          service: service,
+          profileService: profile,
+          maintenance: maintenance,
+        ),
         settle: false,
       );
       await tester.pump();
@@ -542,7 +806,7 @@ void main() {
 
       expect(await onboardingCompleted(), isTrue);
       expect(service.createIdentityCalls, 1);
-      expect(service.setDisplayNameCalls, hasLength(1));
+      expect(_savedNames(profile), hasLength(1));
       expect(maintenance.calls, ['relayList', 'kp', 'relayList', 'kp']);
       logs.restore();
     },
@@ -615,6 +879,587 @@ void main() {
         ..assertContains('[Reachability] republish failed')
         ..assertNoNeedles(['npub1plantedplanted', 'wss://planted.example'])
         ..restore();
+    },
+  );
+
+  // ── A stored key secure storage cannot read yet ─────────────────────────
+  //
+  // The screen is reachable with a key stored (an interrupted first run): a
+  // read that fails must not pass for an empty store, or the tap creates a
+  // new key over the stored one and publishes a fresh name over the saved
+  // one.
+
+  const createError =
+      'Something went wrong creating your identity. Please try again.';
+  const unavailable = IdentityStorageUnavailableException();
+
+  Finder cta() => find.byKey(WidgetKeys.createIdentityCta);
+
+  // The user's stored name lives in the own profile row (#86).
+  MockProfileService rowNamed(String name) => MockProfileService(
+    ownProfile: Profile(
+      pubkeyHex: _RecordingIdentityService._identity.pubkeyHex,
+      displayName: name,
+    ),
+  );
+
+  testWidgets(
+    'a stored name replaces the generated one once storage can be read',
+    (tester) async {
+      final service = _RecordingIdentityService(hasIdentityValue: true)
+        ..hasIdentityAnswers.add(unavailable);
+
+      await pumpLocalized(
+        tester,
+        const CreateIdentityScreen(),
+        overrides: buildOverrides(
+          service: service,
+          profileService: rowNamed('Alice'),
+        ),
+        settle: false,
+      );
+      await tester.pump();
+      expect(_namePattern.hasMatch(prefilledName(tester)), isTrue);
+
+      await tester.pump(const Duration(seconds: 1));
+      await tester.pump();
+
+      expect(prefilledName(tester), 'Alice');
+      expect(service.hasIdentityCalls, 2);
+    },
+  );
+
+  testWidgets(
+    'a name read as none while the key could not be read is read again from '
+    'the row once it can',
+    (tester) async {
+      final service = _RecordingIdentityService()
+        ..hasIdentityAnswers.add(unavailable);
+
+      await pumpLocalized(
+        tester,
+        const CreateIdentityScreen(),
+        overrides: buildOverrides(
+          service: service,
+          profileService: rowNamed('Alice'),
+        ),
+        settle: false,
+      );
+      await tester.pump();
+      final container = ProviderScope.containerOf(
+        tester.element(find.byType(CreateIdentityScreen)),
+      );
+      // Something read the identity and the name during the miss: none.
+      expect(await container.read(identityProvider.future), isNull);
+      expect(await container.read(displayNameProvider.future), isNull);
+
+      service.hasIdentityValue = true;
+      await tester.pump(const Duration(seconds: 1));
+      await tester.pump();
+
+      expect(prefilledName(tester), 'Alice');
+    },
+  );
+
+  testWidgets(
+    'while storage cannot say whether a key is stored, a tap creates, saves '
+    'and publishes nothing, and can be repeated',
+    (tester) async {
+      final service = _RecordingIdentityService(hasIdentityError: unavailable);
+      final profile = MockProfileService();
+      final maintenance = _FakeMaintenance(MockRelayPreferencesService());
+
+      await pumpLocalized(
+        tester,
+        const CreateIdentityScreen(),
+        overrides: buildOverrides(
+          service: service,
+          profileService: profile,
+          maintenance: maintenance,
+        ),
+        settle: false,
+      );
+      await tester.pump();
+
+      await tester.tap(cta());
+      await pumpFrames(tester);
+
+      expect(find.text(createError), findsOneWidget);
+      expect(service.createIdentityCalls, 0);
+      expect(service.setDisplayNameCalls, isEmpty);
+      expect(_savedNames(profile), isEmpty);
+      expect(
+        profile.methodCalls.map((c) => c.method),
+        isNot(anyOf(contains('updateOwnProfile'), contains('syncOwnProfile'))),
+      );
+      expect(maintenance.calls, isEmpty, reason: 'nothing published');
+      expect(await onboardingCompleted(), isFalse);
+      expect(find.text('Create My Identity'), findsOneWidget);
+
+      // Once the snackbar has gone, the same tap is refused the same way.
+      await tester.pump(const Duration(seconds: 5));
+      await tester.pump(const Duration(seconds: 1));
+      expect(find.text(createError), findsNothing);
+      await tester.tap(cta());
+      await pumpFrames(tester);
+      expect(find.text(createError), findsOneWidget);
+      expect(service.createIdentityCalls, 0);
+    },
+  );
+
+  testWidgets(
+    'storage readable by the tap: the stored key and stored name are used',
+    (tester) async {
+      final service = _RecordingIdentityService(hasIdentityValue: true)
+        ..hasIdentityAnswers.add(unavailable);
+      final profile = rowNamed('Alice');
+
+      await pumpLocalized(
+        tester,
+        const CreateIdentityScreen(),
+        overrides: buildOverrides(service: service, profileService: profile),
+        settle: false,
+      );
+      await tester.pump();
+
+      // Before the first retry.
+      await tester.tap(cta());
+      await pumpFrames(tester);
+      await tester.tap(find.byKey(WidgetKeys.locationDisclosureAgree));
+      await pumpFrames(tester);
+
+      expect(service.createIdentityCalls, 0);
+      expect(_savedNames(profile), ['Alice']);
+      expect(await onboardingCompleted(), isTrue);
+    },
+  );
+
+  testWidgets('an edit made while storage could not be read wins', (
+    tester,
+  ) async {
+    final service = _RecordingIdentityService(hasIdentityValue: true)
+      ..hasIdentityAnswers.add(unavailable);
+    final profile = rowNamed('Alice');
+
+    await pumpLocalized(
+      tester,
+      const CreateIdentityScreen(),
+      overrides: buildOverrides(service: service, profileService: profile),
+      settle: false,
+    );
+    await tester.pump();
+    await tester.enterText(find.byType(TextField), 'Wren Willow');
+    await tester.pump(const Duration(seconds: 5));
+    expect(prefilledName(tester), 'Wren Willow');
+    expect(service.hasIdentityCalls, 1, reason: 'the edit ended the retries');
+
+    await tester.tap(cta());
+    await pumpFrames(tester);
+    await tester.tap(find.byKey(WidgetKeys.locationDisclosureAgree));
+    await pumpFrames(tester);
+
+    expect(_savedNames(profile), ['Wren Willow']);
+  });
+
+  testWidgets(
+    'a create refused for unreadable storage saves nothing, and the screen '
+    'goes on trying to read',
+    (tester) async {
+      final service = _RecordingIdentityService(createError: unavailable);
+      final profile = MockProfileService();
+
+      await pumpLocalized(
+        tester,
+        const CreateIdentityScreen(),
+        overrides: buildOverrides(service: service, profileService: profile),
+        settle: false,
+      );
+      await tester.pump();
+      await tester.tap(cta());
+      await pumpFrames(tester);
+
+      expect(find.text(createError), findsOneWidget);
+      expect(service.createIdentityCalls, 1);
+      expect(service.setDisplayNameCalls, isEmpty);
+      expect(_savedNames(profile), isEmpty);
+      expect(await onboardingCompleted(), isFalse);
+      expect(service.hasIdentityCalls, 2);
+
+      await tester.pump(const Duration(seconds: 1));
+      expect(service.hasIdentityCalls, 3, reason: 're-armed by the refusal');
+    },
+  );
+
+  testWidgets('any other failed create re-arms nothing', (tester) async {
+    final service = _RecordingIdentityService(throwOnCreate: true);
+
+    await pumpLocalized(
+      tester,
+      const CreateIdentityScreen(),
+      overrides: buildOverrides(service: service),
+      settle: false,
+    );
+    await tester.pump();
+    await tester.tap(cta());
+    await pumpFrames(tester);
+    await tester.pump(const Duration(seconds: 60));
+
+    expect(find.text(createError), findsOneWidget);
+    expect(service.hasIdentityCalls, 2);
+  });
+
+  testWidgets(
+    'a failed identity check shows fixed copy, logs no identifier, and the '
+    'button works again',
+    (tester) async {
+      final logs = LogCapture();
+      addTearDown(logs.restore);
+      final service = _RecordingIdentityService()
+        ..hasIdentityAnswers.addAll([false, Exception('npub1plantedplanted')]);
+
+      await pumpLocalized(
+        tester,
+        const CreateIdentityScreen(),
+        overrides: buildOverrides(service: service),
+        settle: false,
+      );
+      await tester.pump();
+      await tester.tap(cta());
+      await pumpFrames(tester);
+
+      expect(find.text(createError), findsOneWidget);
+      expect(find.textContaining('planted'), findsNothing);
+      expect(service.createIdentityCalls, 0);
+      expect(find.text('Create My Identity'), findsOneWidget);
+      logs
+        ..assertContains('[Onboarding] identity check failed: _Exception')
+        ..assertNoNeedles(['npub1plantedplanted'])
+        ..restore();
+    },
+  );
+
+  testWidgets(
+    'a restore that throws anything else is logged by type and retried',
+    (tester) async {
+      final logs = LogCapture();
+      addTearDown(logs.restore);
+      final service = _RecordingIdentityService(hasIdentityValue: true)
+        ..hasIdentityAnswers.add(Exception('npub1plantedplanted'));
+
+      await pumpLocalized(
+        tester,
+        const CreateIdentityScreen(),
+        overrides: buildOverrides(
+          service: service,
+          profileService: rowNamed('Alice'),
+        ),
+        settle: false,
+      );
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
+      await tester.pump();
+
+      expect(prefilledName(tester), 'Alice');
+      logs
+        ..assertContains('[Onboarding] name restore failed: _Exception')
+        ..assertNoNeedles(['npub1plantedplanted'])
+        ..restore();
+    },
+  );
+
+  testWidgets(
+    'storage that stays unreadable is retried at 1, 2, 4, 8 and 16 s, then '
+    'every 30 s',
+    (tester) async {
+      final service = _RecordingIdentityService(hasIdentityError: unavailable);
+
+      await pumpLocalized(
+        tester,
+        const CreateIdentityScreen(),
+        overrides: buildOverrides(service: service),
+        settle: false,
+      );
+      await tester.pump();
+      expect(service.hasIdentityCalls, 1);
+
+      var now = Duration.zero;
+      Future<int> callsAt(Duration at) async {
+        await tester.pump(at - now);
+        now = at;
+        return service.hasIdentityCalls;
+      }
+
+      const millis = Duration(milliseconds: 1);
+      for (final (seconds, calls) in [
+        (1, 2),
+        (3, 3),
+        (7, 4),
+        (15, 5),
+        (31, 6),
+        (61, 7),
+        (91, 8),
+        (121, 9),
+      ]) {
+        final due = Duration(seconds: seconds);
+        expect(await callsAt(due - millis), calls - 1, reason: 'before $due');
+        expect(await callsAt(due), calls, reason: 'at $due');
+      }
+    },
+  );
+
+  testWidgets('a tap that starts the create path stops the retries', (
+    tester,
+  ) async {
+    final service = _RecordingIdentityService()
+      ..hasIdentityAnswers.add(unavailable);
+
+    await pumpLocalized(
+      tester,
+      const CreateIdentityScreen(
+        restoreRetryDelays: [Duration(milliseconds: 100)],
+      ),
+      overrides: buildOverrides(service: service),
+      settle: false,
+    );
+    await tester.pump();
+    await tester.tap(cta());
+    await pumpFrames(tester);
+    await tester.pump(const Duration(seconds: 5));
+
+    expect(service.createIdentityCalls, 1);
+    expect(service.hasIdentityCalls, 2, reason: 'the restore and the tap');
+  });
+
+  testWidgets('leaving the screen stops the retries', (tester) async {
+    // Restored inside the body: testWidgets checks debugPrint before
+    // addTearDown callbacks run (see log_capture.dart).
+    final logs = LogCapture();
+    addTearDown(logs.restore);
+    final service = _RecordingIdentityService(hasIdentityError: unavailable);
+
+    await pumpLocalized(
+      tester,
+      const CreateIdentityScreen(),
+      overrides: buildOverrides(service: service),
+      settle: false,
+    );
+    await tester.pump();
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump(const Duration(minutes: 5));
+
+    // A retry that outlived the screen would fail on its disposed `ref`,
+    // which the restore swallows and logs: neither may happen.
+    expect(service.hasIdentityCalls, 1);
+    expect(logs.joined, isNot(contains('[Onboarding] name restore failed')));
+    logs.restore();
+  });
+
+  testWidgets(
+    'a tap and the first restore failing on one read step the backoff once',
+    (tester) async {
+      final firstRead = Completer<void>();
+      final service = _RecordingIdentityService(hasIdentityError: unavailable)
+        ..hasIdentityGates.add(firstRead);
+
+      await pumpLocalized(
+        tester,
+        const CreateIdentityScreen(),
+        overrides: buildOverrides(service: service),
+        settle: false,
+      );
+      await tester.pump();
+      // The restore's read is still out; the tap's fails first.
+      await tester.tap(cta());
+      await tester.pump();
+      expect(find.text(createError), findsOneWidget);
+      firstRead.complete();
+      await tester.pump();
+      expect(service.hasIdentityCalls, 2);
+
+      await tester.pump(const Duration(milliseconds: 999));
+      expect(service.hasIdentityCalls, 2);
+      await tester.pump(const Duration(milliseconds: 1));
+      expect(service.hasIdentityCalls, 3, reason: 'the first retry, at 1 s');
+    },
+  );
+
+  testWidgets(
+    'a stored name that cannot be read at the tap is not published over: '
+    'nothing is saved or published, and the next tap uses it',
+    (tester) async {
+      final service = _RecordingIdentityService(hasIdentityValue: true)
+        ..hasIdentityAnswers.add(unavailable);
+      final profile = rowNamed('Alice')..shouldThrowOnGetOwnProfileText = true;
+      final maintenance = _FakeMaintenance(MockRelayPreferencesService());
+
+      await pumpLocalized(
+        tester,
+        const CreateIdentityScreen(),
+        overrides: buildOverrides(
+          service: service,
+          profileService: profile,
+          maintenance: maintenance,
+        ),
+        settle: false,
+      );
+      await tester.pump();
+      await tester.tap(cta());
+      await pumpFrames(tester);
+
+      expect(find.text(createError), findsOneWidget);
+      expect(service.createIdentityCalls, 0);
+      expect(_savedNames(profile), isEmpty);
+      expect(maintenance.calls, isEmpty, reason: 'nothing published');
+      expect(await onboardingCompleted(), isFalse);
+
+      // The row reads again; the re-armed retry reads the name from it.
+      profile.shouldThrowOnGetOwnProfileText = false;
+      await tester.pump(const Duration(seconds: 5));
+      await tester.pump(const Duration(seconds: 1));
+      expect(prefilledName(tester), 'Alice');
+      await tester.tap(cta());
+      await pumpFrames(tester);
+      await tester.tap(find.byKey(WidgetKeys.locationDisclosureAgree));
+      await pumpFrames(tester);
+
+      expect(_savedNames(profile), ['Alice']);
+      expect(await onboardingCompleted(), isTrue);
+    },
+  );
+
+  testWidgets(
+    'a cleared field whose stored-name fallback cannot be read publishes '
+    'nothing, and the button works again',
+    (tester) async {
+      final logs = LogCapture();
+      addTearDown(logs.restore);
+      final service = _RecordingIdentityService();
+      // The new identity's row cannot be read, and the device-local name
+      // behind it fails too, with nothing shown for it before.
+      final profile = MockProfileService()
+        ..shouldThrowOnGetOwnProfileText = true;
+      service.getDisplayNameErrors.add(Exception('npub1plantedplanted'));
+      final maintenance = _FakeMaintenance(MockRelayPreferencesService());
+
+      await pumpLocalized(
+        tester,
+        const CreateIdentityScreen(),
+        overrides: buildOverrides(
+          service: service,
+          profileService: profile,
+          maintenance: maintenance,
+        ),
+        settle: false,
+      );
+      await tester.pump();
+      await tester.enterText(find.byType(TextField), '');
+      await tester.tap(cta());
+      await pumpFrames(tester);
+
+      expect(find.text(createError), findsOneWidget);
+      expect(service.createIdentityCalls, 1);
+      expect(_savedNames(profile), isEmpty);
+      expect(maintenance.calls, isEmpty, reason: 'nothing published');
+      expect(await onboardingCompleted(), isFalse);
+      logs
+        ..assertContains(
+          '[Onboarding] stored name read failed: ProfileServiceException',
+        )
+        ..assertNoNeedles(['npub1plantedplanted'])
+        ..restore();
+
+      // Once the row reads and the snackbar has gone, the same tap goes
+      // through on the key it created: the row holds no name, so the
+      // generated one is saved.
+      profile.shouldThrowOnGetOwnProfileText = false;
+      await tester.pump(const Duration(seconds: 5));
+      await tester.pump(const Duration(seconds: 1));
+      await tester.tap(cta());
+      await pumpFrames(tester);
+      await tester.tap(find.byKey(WidgetKeys.locationDisclosureAgree));
+      await pumpFrames(tester);
+
+      expect(service.createIdentityCalls, 1);
+      final saved = _savedNames(profile).single! as String;
+      expect(_namePattern.hasMatch(saved), isTrue, reason: 'saved: "$saved"');
+      expect(await onboardingCompleted(), isTrue);
+    },
+  );
+
+  testWidgets(
+    'a name the user typed is saved even when the stored one cannot be read',
+    (tester) async {
+      final service = _RecordingIdentityService(hasIdentityValue: true)
+        ..hasIdentityAnswers.add(unavailable);
+      final profile = rowNamed('Alice')..shouldThrowOnGetOwnProfileText = true;
+
+      await pumpLocalized(
+        tester,
+        const CreateIdentityScreen(),
+        overrides: buildOverrides(service: service, profileService: profile),
+        settle: false,
+      );
+      await tester.pump();
+      await tester.enterText(find.byType(TextField), 'Wren Willow');
+      await tester.tap(cta());
+      await pumpFrames(tester);
+      await tester.tap(find.byKey(WidgetKeys.locationDisclosureAgree));
+      await pumpFrames(tester);
+
+      expect(_savedNames(profile), ['Wren Willow']);
+    },
+  );
+
+  testWidgets(
+    'with the real identity service, an unreadable stored key is never '
+    'replaced',
+    (tester) async {
+      final storage = _ScriptedStorage(
+        stored: _storedKey,
+        readError: PlatformException(code: 'locked', details: -25308),
+      );
+      final manager = _FakeIdentityManager();
+
+      await pumpLocalized(
+        tester,
+        const CreateIdentityScreen(),
+        overrides: buildOverrides(service: _realService(storage, manager)),
+        settle: false,
+      );
+      await tester.pump();
+      await tester.tap(cta());
+      await pumpFrames(tester);
+
+      expect(find.text(createError), findsOneWidget);
+      expect(manager.createCalls, 0);
+      expect(storage.writes, isEmpty);
+      expect(storage.stored, _storedKey);
+    },
+  );
+
+  testWidgets(
+    'with the real identity service, a fresh install creates its key at the '
+    'tap with no storage read more than before',
+    (tester) async {
+      final storage = _ScriptedStorage();
+      final manager = _FakeIdentityManager();
+
+      await pumpLocalized(
+        tester,
+        const CreateIdentityScreen(),
+        overrides: buildOverrides(service: _realService(storage, manager)),
+        settle: false,
+      );
+      await tester.pump();
+      await tester.tap(cta());
+      await pumpFrames(tester);
+
+      expect(find.byKey(WidgetKeys.locationDisclosureAgree), findsOneWidget);
+      expect(manager.createCalls, 1);
+      expect(storage.writes, hasLength(1));
+      // As many as this flow read before its restore asked hasIdentity
+      // first (measured on the same flow without it).
+      expect(storage.readCalls, 5);
     },
   );
 
@@ -1016,7 +1861,8 @@ void main() {
   });
 
   testWidgets(
-    'if the name LOCAL SAVE fails, the picked photo is NOT saved either',
+    'a name the profile row cannot take is not presented as saved: fixed '
+    'copy, nothing saved or published, and a retry saves it',
     (tester) async {
       final service = _RecordingIdentityService();
       final profile = MockProfileService();
@@ -1040,28 +1886,55 @@ void main() {
 
         await tester.tap(find.byKey(WidgetKeys.createIdentityCta));
         await pumpFrames(tester);
-        await tester.tap(find.byKey(WidgetKeys.locationDisclosureAgree));
-        await pumpFrames(tester);
       } finally {
         log.restore();
       }
 
-      // The name local save threw, so the avatar's local save is gated off
-      // — no picture-only local edit is queued without the intended name.
-      final methods = profile.methodCalls.map((c) => c.method);
-      expect(methods, contains('updateOwnProfile'));
-      expect(methods, isNot(contains('setOwnAvatar')));
-      // The picked photo was lost with it, and the user is told so.
-      expect(find.text(_photoNotSaved), findsOneWidget);
+      expect(find.text(_nameNotSaved), findsOneWidget);
+      expect(find.textContaining('cannot store'), findsNothing);
       log
         ..assertContains('[Onboarding] profile name save failed: StateError')
         ..assertNoNeedles([name]);
-      // Onboarding still completes: the local-save failure is logged by
-      // `_saveOnboardingProfileLocally` and reported, and the background
-      // publish trigger is unconditional (there is nothing to publish, but
-      // triggering it is harmless — see `ProfileSyncOutcome.nothingPending`).
-      final prefs = await SharedPreferences.getInstance();
-      expect(prefs.getBool(kOnboardingCompletedKey), isTrue);
+      expect(
+        service.setDisplayNameCalls,
+        isEmpty,
+        reason: 'a name held only on this device would never reach a relay',
+      );
+      expect(
+        await ProviderScope.containerOf(
+          tester.element(find.byType(CreateIdentityScreen)),
+        ).read(displayNameProvider.future),
+        isNull,
+        reason: 'nothing may show a name that was not saved',
+      );
+      final methods = profile.methodCalls.map((c) => c.method);
+      expect(methods, isNot(contains('setOwnAvatar')));
+      expect(methods, isNot(contains('syncOwnProfile')));
+      expect(find.byKey(WidgetKeys.locationDisclosureAgree), findsNothing);
+      expect(await onboardingCompleted(), isFalse);
+      expect(
+        tester.widget<TextField>(find.byType(TextField)).enabled,
+        isTrue,
+        reason: 'the user stays here, free to try again',
+      );
+
+      // The store takes it on the next try.
+      profile.updateOwnProfileError = null;
+      tester
+          .state<ScaffoldMessengerState>(find.byType(ScaffoldMessenger))
+          .removeCurrentSnackBar();
+      await tester.pump();
+      await tester.tap(find.byKey(WidgetKeys.createIdentityCta));
+      await pumpFrames(tester);
+      await tester.tap(find.byKey(WidgetKeys.locationDisclosureAgree));
+      await pumpFrames(tester);
+
+      expect(_savedNames(profile), [name, name]);
+      expect(profile.ownProfile?.displayName, name);
+      expect(profile.ownProfile?.pictureBytes, photoBytes);
+      expect(profile.syncOwnProfileCalls, greaterThanOrEqualTo(1));
+      expect(service.createIdentityCalls, 1);
+      expect(await onboardingCompleted(), isTrue);
     },
   );
 
@@ -1129,14 +2002,34 @@ void main() {
 class _RecordingIdentityService implements IdentityService {
   _RecordingIdentityService({
     this.hasIdentityValue = false,
+    this.hasIdentityError,
     this.existingDisplayName,
     this.throwOnCreate = false,
+    this.createError,
   });
 
-  final bool hasIdentityValue;
+  bool hasIdentityValue;
+
+  /// When set, [hasIdentity] throws it once [hasIdentityAnswers] run out.
+  Exception? hasIdentityError;
   final String? existingDisplayName;
   final bool throwOnCreate;
 
+  /// When set, [createIdentity] throws it.
+  final Exception? createError;
+
+  /// What successive [hasIdentity] calls answer, one each: a `bool` is
+  /// returned, an [Exception] thrown.
+  final List<Object> hasIdentityAnswers = [];
+
+  /// Successive [hasIdentity] calls wait on these, one each, before
+  /// answering.
+  final List<Completer<void>> hasIdentityGates = [];
+
+  /// Errors successive [getDisplayName] calls throw, one each.
+  final List<Exception> getDisplayNameErrors = [];
+
+  int hasIdentityCalls = 0;
   int createIdentityCalls = 0;
   final List<String?> setDisplayNameCalls = [];
 
@@ -1148,11 +2041,24 @@ class _RecordingIdentityService implements IdentityService {
   );
 
   @override
-  Future<bool> hasIdentity() async => hasIdentityValue;
+  Future<bool> hasIdentity() async {
+    hasIdentityCalls++;
+    if (hasIdentityGates.isNotEmpty) await hasIdentityGates.removeAt(0).future;
+    if (hasIdentityAnswers.isNotEmpty) {
+      final answer = hasIdentityAnswers.removeAt(0);
+      if (answer is Exception) throw answer;
+      return answer as bool;
+    }
+    final error = hasIdentityError;
+    if (error != null) throw error;
+    return hasIdentityValue || createIdentityCalls > 0;
+  }
 
+  // Like the real service: no identity while storage cannot be read, and
+  // none of [hasIdentity]'s scripted answers or counts spent on it.
   @override
   Future<Identity?> getIdentity() async =>
-      (hasIdentityValue || createIdentityCalls > 0) ? _identity : null;
+      hasIdentityValue || createIdentityCalls > 0 ? _identity : null;
 
   @override
   Future<Identity> createIdentity() async {
@@ -1160,11 +2066,16 @@ class _RecordingIdentityService implements IdentityService {
     if (throwOnCreate) {
       throw const IdentityServiceException('boom');
     }
+    final error = createError;
+    if (error != null) throw error;
     return _identity;
   }
 
   @override
-  Future<String?> getDisplayName() async => existingDisplayName;
+  Future<String?> getDisplayName() async {
+    if (getDisplayNameErrors.isNotEmpty) throw getDisplayNameErrors.removeAt(0);
+    return existingDisplayName;
+  }
 
   @override
   Future<void> setDisplayName(String? name) async {
@@ -1198,12 +2109,20 @@ class _RecordingIdentityService implements IdentityService {
 /// Minimal [LocationService] fake. Onboarding only calls [requestPermission];
 /// every other member is unused and asserts if reached.
 class _FakeLocationService implements LocationService {
+  _FakeLocationService({this.grants = true});
+
+  /// What the foreground permission request answers.
+  final bool grants;
   bool requestPermissionCalled = false;
+
+  /// Called on [requestPermission], before it answers.
+  void Function()? onRequest;
 
   @override
   Future<bool> requestPermission() async {
     requestPermissionCalled = true;
-    return true;
+    onRequest?.call();
+    return grants;
   }
 
   @override
@@ -1221,6 +2140,32 @@ class _FakeLocationService implements LocationService {
 
   @override
   Future<bool> isLocationServiceEnabled() => throw UnimplementedError();
+}
+
+/// Android 11+ without "Allow all the time", as the channel reports it.
+class _MissingAllTime implements AndroidBackgroundLocation {
+  int requests = 0;
+
+  /// Awaited on [request], before it answers.
+  Future<void> Function()? onRequest;
+
+  @override
+  Future<BackgroundLocationStatus> status() async =>
+      const BackgroundLocationStatus(
+        required: true,
+        granted: false,
+        optionLabel: 'Allow all the time',
+      );
+
+  @override
+  Future<bool> request() async {
+    requests++;
+    await onRequest?.call();
+    return true;
+  }
+
+  @override
+  Future<void> openAppSettings() async {}
 }
 
 /// A KeyPackage tick an own relay acknowledged: this device's current
@@ -1303,5 +2248,112 @@ class _ResetCircles extends MockCircleService {
   Future<void> acknowledgeStorageReset() async {
     await super.acknowledgeStorageReset();
     acknowledged = true;
+  }
+}
+
+/// A base64 identity key, as stored.
+final String _storedKey = base64Encode(List.filled(32, 7));
+
+NostrIdentityService _realService(
+  FlutterSecureStorage storage,
+  NostrIdentityManager manager,
+) => NostrIdentityService(
+  storage: storage,
+  wipeTileCache: () async {},
+  keyringInitializer: () async {},
+  managerFactory: () async => manager,
+  isIOS: false,
+);
+
+/// The Rust identity manager, for the real [NostrIdentityService]; members
+/// the screen does not reach throw.
+class _FakeIdentityManager implements NostrIdentityManager {
+  int createCalls = 0;
+  String? _pubkey;
+
+  @override
+  bool hasIdentity() => _pubkey != null;
+
+  @override
+  PublicIdentity? getIdentity() => _pubkey == null
+      ? null
+      : PublicIdentity(pubkeyHex: _pubkey!, npub: 'npub1stub', createdAt: 0);
+
+  @override
+  String pubkeyHex() => _pubkey!;
+
+  @override
+  Future<PublicIdentity> loadFromBytes({required List<int> secretBytes}) async {
+    _pubkey = '11' * 32;
+    return getIdentity()!;
+  }
+
+  @override
+  Future<PublicIdentity> createIdentity() async {
+    createCalls++;
+    _pubkey = '22' * 32;
+    return getIdentity()!;
+  }
+
+  @override
+  Future<Uint8List> getSecretBytes() async =>
+      Uint8List.fromList(List.filled(32, 9));
+
+  @override
+  Future<void> deleteIdentity() async => _pubkey = null;
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+/// Secure storage holding [stored]; every read throws [readError] when set.
+class _ScriptedStorage extends FlutterSecureStorage {
+  _ScriptedStorage({this.stored, this.readError});
+
+  String? stored;
+  final Exception? readError;
+  int readCalls = 0;
+  final List<String> writes = [];
+
+  @override
+  Future<String?> read({
+    required String key,
+    AppleOptions? iOptions,
+    AndroidOptions? aOptions,
+    LinuxOptions? lOptions,
+    WebOptions? webOptions,
+    AppleOptions? mOptions,
+    WindowsOptions? wOptions,
+  }) async {
+    readCalls++;
+    final error = readError;
+    if (error != null) throw error;
+    return stored;
+  }
+
+  @override
+  Future<bool> containsKey({
+    required String key,
+    AppleOptions? iOptions,
+    AndroidOptions? aOptions,
+    LinuxOptions? lOptions,
+    WebOptions? webOptions,
+    AppleOptions? mOptions,
+    WindowsOptions? wOptions,
+  }) async => stored != null;
+
+  @override
+  Future<void> write({
+    required String key,
+    required String? value,
+    AppleOptions? iOptions,
+    AndroidOptions? aOptions,
+    LinuxOptions? lOptions,
+    WebOptions? webOptions,
+    AppleOptions? mOptions,
+    WindowsOptions? wOptions,
+  }) async {
+    writes.add(value!);
+    stored = value;
   }
 }

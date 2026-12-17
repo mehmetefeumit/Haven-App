@@ -60,7 +60,7 @@ No NIP-02 parsing, fetching or storage is in scope.
 | Current co-members | `circlesProvider` → `Circle.members` | |
 | Local petnames | **`CircleMember.displayName` already carries it** (`circle/manager.rs:1169-1173`, inside `get_members`) | **[R]** `getAllContacts` is redundant, has zero Dart callers, and is not on the `CircleService` interface — reaching it needs a downcast and breaks mockability |
 | Cached kind-0 name | `getCachedProfile` — **verified pure local read** (`rust_builder/src/api.rs:5499-5520`) | |
-| Cached 96px thumbnail | `profile_pictures.thumbnail` | |
+| Cached 256px thumbnail | `profile_pictures.thumbnail` | |
 | Name precedence | `resolveEffectiveMemberName` | |
 
 **[R] Three corrections to the "P1 needs zero FFI" claim:**
@@ -1506,9 +1506,11 @@ iOS App-Group branch as still unwritten). On iOS that is `Documents/`, the
 **most-backed-up location the OS offers**, and **`NSURLIsExcludedFromBackupKey`
 appears nowhere in the tree** — not in `haven/ios/Runner/`, not in any Dart or
 Rust path, not in a checked-in plugin. Android is unaffected:
-`allowBackup="false"`, with no `dataExtractionRules` and no
-`fullBackupContent` anywhere (`AndroidManifest.xml:48`). The asymmetry is real
-and one-sided. What travels into the backup is ciphertext whose key is a
+`allowBackup="false"`, and its `dataExtractionRules`
+(`res/xml/data_extraction_rules.xml`, held by
+`scripts/ci/check_android_no_backup.sh`) exclude every domain from cloud
+backup and from device-to-device transfer. The asymmetry is real and
+one-sided. What travels into the backup is ciphertext whose key is a
 Keychain item marked `…ThisDeviceOnly` (deviation `IOS-KEYCHAIN`), so a restore
 onto a **different** device cannot open it; a **same-device** restore can, and
 that is the half that costs something.

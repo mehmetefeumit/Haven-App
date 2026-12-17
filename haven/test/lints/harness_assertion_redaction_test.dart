@@ -284,22 +284,32 @@ class _Visitor extends RecursiveAstVisitor<void> {
       sitesScanned++;
       for (final arg in node.argumentList.arguments) {
         // A named `reason:`/`message:` argument is visited separately below
-        // via visitNamedExpression (which this recursive walk also reaches),
+        // via visitNamedArgument (which this recursive walk also reaches),
         // so only positional string arguments are scanned here to avoid
         // double-counting `sitesScanned` for the same call.
-        if (arg is! NamedExpression) _scanForInterpolations(arg);
+        if (arg is Expression) _scanForInterpolations(arg);
       }
     }
     super.visitMethodInvocation(node);
   }
 
   @override
-  void visitNamedExpression(NamedExpression node) {
-    if (node.name.label.name == 'reason') {
+  void visitNamedArgument(NamedArgument node) {
+    _named(node.name.lexeme, node.argumentExpression);
+    super.visitNamedArgument(node);
+  }
+
+  @override
+  void visitRecordLiteralNamedField(RecordLiteralNamedField node) {
+    _named(node.name.lexeme, node.fieldExpression);
+    super.visitRecordLiteralNamedField(node);
+  }
+
+  void _named(String name, Expression value) {
+    if (name == 'reason') {
       sitesScanned++;
-      _scanForInterpolations(node.expression);
+      _scanForInterpolations(value);
     }
-    super.visitNamedExpression(node);
   }
 
   void _scanForInterpolations(Expression root) {
@@ -460,7 +470,7 @@ class _OperandVisitor extends RecursiveAstVisitor<void> {
     final name = node.methodName.name;
     if (node.target == null && (name == 'expect' || name == 'expectLater')) {
       final operands = node.argumentList.arguments
-          .where((a) => a is! NamedExpression)
+          .whereType<Expression>()
           .take(2);
       for (final operand in operands) {
         if (_renders(operand)) _flag(operand);
@@ -485,9 +495,7 @@ class _OperandVisitor extends RecursiveAstVisitor<void> {
             // A private one only: `isNot(`/`isIn(` are matchers.
             !(methodName.name.startsWith('_') &&
                 _isPredicateName(methodName.name)) &&
-            argumentList.arguments.any(
-              (a) => _renders(a is NamedExpression ? a.expression : a),
-            ),
+            argumentList.arguments.any((a) => _renders(a.argumentExpression)),
       MethodInvocation(:final methodName) => !_booleanQueryMethods.contains(
         methodName.name,
       ),
@@ -561,6 +569,10 @@ void main() {
     expectFlagged(
       'bare npub field in reason:',
       r"void f() { expect(1, 1, reason: 'npub=${alice.npub}'); }",
+    );
+    expectFlagged(
+      'a reason: built as a record field',
+      r"void f() { final r = (1, reason: 'npub=${alice.npub}'); }",
     );
     expectFlagged(
       'raw group-id hex field',
@@ -890,6 +902,10 @@ void f() {
     expectOperandFlagged(
       'relay URLs in a list literal',
       'void f() { expect(urls, equals(<String>[defaultStrfryUrl])); }',
+    );
+    expectOperandFlagged(
+      'a pubkey handed to a matcher by name',
+      'void f() { expect(row, hasField(value: alicePubkeyHex)); }',
     );
     expectOperandFlagged(
       'expectLater operands too',

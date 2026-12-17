@@ -73,15 +73,29 @@ pub use manager::{
     Nip65Relays, RelayManager, SendAck, AUTH_RETRY_MS, OFFER_ACK_TIMEOUT, OWN_INBOX_READ_CAP,
 };
 pub(crate) use manager::{foreign_relay_dialable, retain_dialable_foreign_relays};
+#[cfg(any(test, feature = "test-utils"))]
+pub use publishers::at_relay_list_clock_for_test;
 pub use publishers::{
-    build_nip09_deletion, build_nip65_relay_list_event, build_relay_list_event,
-    build_unpublish_event, dedup_relay_targets, superseding_created_at, PublisherError,
-    PublisherResult,
+    build_nip09_deletion, build_nip09_deletion_of, build_nip65_relay_list_event,
+    build_relay_list_event, build_unpublish_event, dedup_relay_targets, superseding_created_at,
+    PublisherError, PublisherResult,
 };
 pub use types::{InboxRead, PublishResult, RelayConnectionStatus, RelayFetchOutcome, RelayStatus};
 pub use url_norm::{canonicalize, normalize_relay_url};
 
 use crate::log_alias::{self, LogAliasClass, LogHandle};
+
+/// The largest Welcome, in bytes of its gift wrap's JSON, Haven sends.
+///
+/// It is strfry's default `maxEventSize`, past which it refuses an event. An
+/// invite or a create whose Welcome is larger is undone before anything leaves
+/// the device (`CircleError::CircleFull`). Measured on the exact event the
+/// driver sends; strfry re-serialises it before measuring, and a wrap's base64
+/// content and hex tags serialise to the same length. No headroom: a Welcome
+/// grows in NIP-44 padding steps thousands of bytes apart here, so where in a
+/// step the comparison falls moves no circle's limit, and a relay with a
+/// smaller cap is one no constant here could name.
+pub const RELAY_EVENT_CAP: usize = 65_536;
 
 /// The log handle for a circle whose id is in hand as `hex(nostr_group_id)`.
 ///

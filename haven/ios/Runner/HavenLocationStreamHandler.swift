@@ -23,18 +23,34 @@ import UIKit
 /// coarser tier would leave that shape and re-create the suspension the 16.4
 /// rule describes, so exactly two accuracy values are ever assigned.
 ///
-/// ## Background starts are refused, not attempted
+/// ## Background starts are refused, with one exception
 ///
 /// iOS rejects a background-capable location start issued while the app is in
-/// the background, and a refused start is indistinguishable from a
-/// running one until peers stop receiving. `onListen` therefore refuses it
-/// itself when `applicationState == .background` — the state test is `==
-/// .background` and never `!= .active`, because Flutter's `resumed` is
-/// delivered from `applicationDidBecomeActive`, so a legitimate foreground
-/// start can land while UIKit still reports `.inactive`. Together with the
-/// Dart cold-cache shortcut (which reads `backgrounded` from `status()` and
-/// fails closed) a process relaunched in the background can only ever receive,
-/// never publish.
+/// the background, and a refused start is indistinguishable from a running
+/// one until peers stop receiving; a foreground-intent start from there is
+/// never Haven's intent at all. `onListen` therefore refuses EVERY start while
+/// `applicationState == .background` — `== .background` and never `!=
+/// .active`, because Flutter's `resumed` follows UIKit's did-become-active
+/// notification, so a legitimate foreground start can land while UIKit still
+/// reports `.inactive`.
+///
+/// The exception is the owner's (2026-11-26, OD-R1): a background-capable start
+/// in a location launch, under Always, for a user who accepted the CURRENT
+/// background disclosure (`backgroundStartPermitted`). A location launch is
+/// `AppDelegate`'s rule (D4, 2026-11-28): a location event reached the process
+/// before any scene came to the front, which includes the fix iOS delivers when
+/// a background-refresh launch restarts monitoring. Each conjunct closes a
+/// case: a process the user opened and then backgrounded never keeps
+/// `launchedForLocation` (the case CI run 32661622879 recorded iOS refusing);
+/// iOS never relaunches a While-Using app, and a While-Using start from the
+/// background is the one it refuses; and an older acceptance did not cover
+/// sharing that starts again by itself. A permitted start iOS rejects anyway
+/// stays observable: no fix arrives, and Dart's bounded wait for one throws.
+///
+/// `beginLaunchWindow` holds a background task over the gap between the
+/// relaunch's catch-up sweep, whose own task ends when Dart replies, and the
+/// first publish. It ends at its expiry, at `onCancel`, and at the first
+/// foreground.
 ///
 /// ## Errors travel through the SINK
 ///
@@ -100,6 +116,9 @@ final class HavenLocationStreamHandler: NSObject, CLLocationManagerDelegate, Flu
 
   private let manager = CLLocationManager()
 
+  /// The method channel, kept to send `locationLaunch`.
+  private var channel: FlutterMethodChannel?
+
   /// The live event sink, or nil while nothing is subscribed. Doubles as the
   /// "running" flag: no fix is emitted or cached without a subscriber.
   private var sink: FlutterEventSink?
@@ -114,6 +133,25 @@ final class HavenLocationStreamHandler: NSObject, CLLocationManagerDelegate, Flu
   /// The most recent Best-profile fix, served to Dart as the last-known
   /// position while backgrounded. Cleared with the subscription and on demand.
   private var lastBestFix: CLLocation?
+
+  /// Whether this process is a location launch (`AppDelegate`'s rule) and no
+  /// scene has come to the front since. Written only by `AppDelegate`.
+  var launchedForLocation = false
+
+  /// The background task that keeps a location relaunch executing through
+  /// its first publish, or `.invalid`. It is not ended by that publish: it
+  /// ends at its expiry, at `onCancel` or at the first foreground.
+  private var launchWindow: UIBackgroundTaskIdentifier = .invalid
+
+  /// A background-capable start is made from the background only in a location
+  /// launch (D4: a process iOS started in the background that received a fix
+  /// before any scene came to the front), under Always, for a user who
+  /// accepted the CURRENT background disclosure (OD-R1).
+  private var backgroundStartPermitted: Bool {
+    launchedForLocation
+      && manager.authorizationStatus == .authorizedAlways
+      && HavenBackgroundSessionHandler.resumeConsented()
+  }
 
   override init() {
     super.init()
@@ -139,6 +177,7 @@ final class HavenLocationStreamHandler: NSObject, CLLocationManagerDelegate, Flu
       name: Self.channelName,
       binaryMessenger: messenger
     )
+    self.channel = channel
     channel.setMethodCallHandler { [weak self] call, result in
       guard let self = self else {
         result(FlutterError(
@@ -203,10 +242,11 @@ final class HavenLocationStreamHandler: NSObject, CLLocationManagerDelegate, Flu
     let args = arguments as? [String: Any] ?? [:]
     let allowsBg = args["allowsBackgroundLocationUpdates"] as? Bool ?? false
 
-    if allowsBg && UIApplication.shared.applicationState == .background {
-      // iOS rejects the start itself; refusing it here makes the rejection
-      // observable instead of silent, and keeps a background relaunch
-      // receive-only.
+    if UIApplication.shared.applicationState == .background
+      && !(allowsBg && backgroundStartPermitted) {
+      // iOS rejects a background-capable start itself, and a foreground-intent
+      // one is never wanted here; refusing makes the outcome observable
+      // instead of silent.
       events(FlutterError(code: "background_start_refused", message: nil, details: nil))
       events(FlutterEndOfEventStream)
       return nil
@@ -229,7 +269,36 @@ final class HavenLocationStreamHandler: NSObject, CLLocationManagerDelegate, Flu
     manager.allowsBackgroundLocationUpdates = false
     lastBestFix = nil
     sink = nil
+    endLaunchWindow()
     return nil
+  }
+
+  // MARK: - Launch window
+
+  /// Holds the process executable over the gap between a location relaunch's
+  /// catch-up sweep and its first publish, and until its expiry, `onCancel`
+  /// or the first foreground ends it. Costs nothing extra: the time budget is
+  /// app-wide.
+  func beginLaunchWindow() {
+    guard launchWindow == .invalid, backgroundStartPermitted else { return }
+    launchWindow = UIApplication.shared.beginBackgroundTask(withName: "haven.launch.share") {
+      self.endLaunchWindow()
+    }
+  }
+
+  /// Idempotent.
+  func endLaunchWindow() {
+    guard launchWindow != .invalid else { return }
+    UIApplication.shared.endBackgroundTask(launchWindow)
+    launchWindow = .invalid
+  }
+
+  /// Tells Dart `launchedForLocation` has just been set: the event that sets
+  /// it can land after Dart's start-up read `status()`, and nothing else
+  /// follows it in a process no scene has brought to the front. Payload-free:
+  /// Dart re-reads `status()`, and the result is not awaited.
+  func notifyLocationLaunch() {
+    channel?.invokeMethod("locationLaunch", arguments: nil)
   }
 
   // MARK: - Profile
@@ -304,6 +373,7 @@ final class HavenLocationStreamHandler: NSObject, CLLocationManagerDelegate, Flu
         : Self.profileHundredMeters,
       "authorization": authorizationString(),
       "backgrounded": UIApplication.shared.applicationState == .background,
+      "launchedForLocation": launchedForLocation,
     ]
   }
 

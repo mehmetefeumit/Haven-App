@@ -24,6 +24,8 @@
 #   lane    live (registered only on a HAVEN_LIVE_SYNC=true build), poll, or both
 
 integration_test/e2e/e2e_combined.dart|both|INV-ui
+integration_test/e2e/e2e_combined.dart|both|INV-decline
+integration_test/e2e/e2e_combined.dart|both|INV-removed
 integration_test/e2e/e2e_combined.dart|live|a
 integration_test/e2e/e2e_combined.dart|live|B0
 integration_test/e2e/e2e_combined.dart|live|H1
@@ -32,3 +34,4 @@ integration_test/e2e/e2e_combined.dart|live|f
 integration_test/e2e/e2e_combined.dart|live|d
 integration_test/e2e/e2e_combined.dart|live|e
 integration_test/e2e/e2e_combined.dart|live|g
+integration_test/e2e/e2e_profile_sharing.dart|both|PROFILE-peer

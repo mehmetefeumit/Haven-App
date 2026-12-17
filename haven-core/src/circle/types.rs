@@ -565,10 +565,23 @@ pub enum CircleEngineState {
     /// it any more, and it can only be left (MDK's tombstone, read every
     /// time).
     Disbanded,
+    /// MDK's record marks this device's copy removed: nothing is sealed for
+    /// it, but it is still received for: MDK keeps what arrives for it and
+    /// replays it when an accepted invitation re-joins this device.
+    Removed,
     /// MDK halted the circle at its last stable epoch and applies nothing it
     /// receives (its persisted `unrecoverable`, read every time): it is
     /// repaired in place when an admin adds this device again, or left.
     Unrecoverable,
+}
+
+impl CircleEngineState {
+    /// Whether a receive plane follows the circle and its roster is read:
+    /// live, or removed, whose traffic MDK keeps for a re-join to replay.
+    #[must_use]
+    pub const fn follows(self) -> bool {
+        matches!(self, Self::Live | Self::Removed)
+    }
 }
 
 /// Pending invitation to join a circle.

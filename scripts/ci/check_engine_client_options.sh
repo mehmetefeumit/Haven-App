@@ -114,15 +114,14 @@
 # # Why the disconnect is pinned THROUGH `terminate_all_relays`
 #
 # The pause no longer disconnects inline. `nostr-relay-pool`'s
-# `InnerRelay::disconnect` fires its termination notify BEFORE it stores
-# `Terminated`, and that notify is a single permit, not a latch: a connection
-# task woken inside that gap can re-read the pre-store status, conclude it was
-# not terminated, and re-arm its retry loop with the one permit that could have
-# broken it already spent. It then opens a REAL socket over the pause's
-# `Terminated` and holds it, pinging, until the next burst silently adopts it —
-# P4's promise false for the whole gap, with no symptom but battery. So the
-# pause calls `terminate_all_relays()`, which disconnects, yields, re-reads and
-# re-asserts up to a bounded number of rounds.
+# `InnerRelay::disconnect` wakes the connection task BEFORE it stores
+# `Terminated`, so a dial already in flight whose handshake completes inside
+# that gap writes `Connected` over the pause, and the relay reads up until its
+# task closes that socket on the termination it was handed. (No task retries:
+# check 13 holds the live pools to `reconnect(false)`.) A pause that
+# disconnects and returns has therefore not proved its own post-condition. So
+# the pause calls `terminate_all_relays()`, which disconnects, yields, re-reads
+# and re-asserts up to a bounded number of rounds.
 #
 # Accepting EITHER token in the pause body would have been the cheap fix, and it
 # is the wrong one: it pins a NAME. A future `terminate_all_relays` that logs
@@ -141,9 +140,9 @@
 #     a loop. A helper that disconnects once and returns is the pre-fix
 #     behaviour under a new name, and the loop plus the re-read are the only
 #     things that tell the two apart in text: without the read there is nothing
-#     to judge convergence by, and without the loop there is no second permit —
-#     which is the whole repair, since a re-assert lands on a SLEEPING
-#     connection task and breaks it without re-reading anything.
+#     to judge convergence by, and without the loop a relay that still reads
+#     up after one round is never terminated again: `disconnect()` early-returns
+#     only on an already-terminal status, so the next round reaches it.
 #   * it holds NO TIMER: no `sleep(`, `sleep_until(`, `timeout(`, `timeout_at(`
 #     or `Duration::`. This runs after the pause's deliberately uncapped Rule-13
 #     publish-gauge wait, so the helper's own doc states the invariant as "it
@@ -201,6 +200,11 @@
 #      `CircleManager`, the per-call relay keeps the publish options for one
 #      direction, and the profile module and the discovery plane never touch
 #      any of it. See check 12's own block.
+#  13. The live pools never retry: outside its tests, `relay/live_sync/`
+#      registers a relay only in `register_live`, with `live_relay_options()`
+#      = `RelayOptions::new().reconnect(false)` and nothing chained after it,
+#      and dials only in `dial`, one relay object at a time. See check 13's
+#      own block.
 #
 # # Why check 7 reads every spelling, and how the one legitimate call is told apart
 #
@@ -438,7 +442,7 @@ check_engine_pool_options() { # <session.rs>
       lfail "(8) pause_subscriptions() calls a forget_* on an anchor. forget DROPS the generation's un-applied hold-back, so the next burst's EOSE advances the cursor past an event this device could not apply and no plane ever re-requests it (Security Rule 12). Use note_delivery_gap, which suppresses the advance and KEEPS the hold-back."
     fi
     if [[ "${pause}" != *"terminate_all_relays("* ]]; then
-      lfail "(8) pause_subscriptions() no longer calls terminate_all_relays(). That call IS the radio off: without it the sockets stay open between publish ticks — the 55 s pinger keeps waking the radio and the pause saves nothing. A bare client.disconnect() is not a substitute; it can leave a connection task alive on the crate's retry schedule (see terminate_all_relays' own doc)."
+      lfail "(8) pause_subscriptions() no longer calls terminate_all_relays(). That call IS the radio off: without it the sockets stay open between publish ticks — the 55 s pinger keeps waking the radio and the pause saves nothing. A bare client.disconnect() is not a substitute; a dial in flight whose handshake completes before the crate stores Terminated reads up over the pause (see terminate_all_relays' own doc)."
     fi
     if [[ "${pause}" == *"client.shutdown()"* ]]; then
       lfail "(8) pause_subscriptions() calls client.shutdown(). shutdown EMPTIES the relay pool (force_remove_all_relays), so the next burst's subscribe fails with the opaque 'no relays'. A pause must disconnect() — Terminated, registrations intact — never shut down."
@@ -461,10 +465,10 @@ check_engine_pool_options() { # <session.rs>
       lfail "(8) terminate_all_relays() calls client.shutdown(). shutdown EMPTIES the relay pool (force_remove_all_relays), and this helper runs on the PAUSE path — so the next burst's subscribe fails with the opaque 'no relays'. Terminate must disconnect() — Terminated, registrations intact; stop_inner does the shutdown itself, after this."
     fi
     if [[ "${terminate}" != *"unterminated_relay_count("* && "${terminate}" != *".status()"* ]]; then
-      lfail "(8) terminate_all_relays() never re-reads relay status after disconnecting. Disconnect-and-return is the PRE-FIX behaviour under a new name: the crate stores Terminated AFTER firing its termination notify, so a task woken in that gap re-arms its retry loop and re-opens a real socket over the pause. The re-read is what tells a converged pool from that strand."
+      lfail "(8) terminate_all_relays() never re-reads relay status after disconnecting. Disconnect-and-return is the PRE-FIX behaviour under a new name: the crate stores Terminated AFTER waking the connection task, so a dial in flight whose handshake completes in that gap writes Connected over the pause. The re-read is what tells a pool that is down from one where a socket still reads up."
     fi
     if [[ "${terminate}" != *"for "* && "${terminate}" != *"while "* && "${terminate}" != *"loop {"* ]]; then
-      lfail "(8) terminate_all_relays() disconnects once instead of re-asserting in a loop. The re-assert IS the repair: disconnect() early-returns only on an already-terminal status, so a relay stranded at Disconnected gets a FRESH permit on the next round and its sleeping connection task breaks on it. One round leaves the strand to the radio-off watch alone."
+      lfail "(8) terminate_all_relays() disconnects once instead of re-asserting in a loop. The re-assert IS the repair: disconnect() early-returns only on an already-terminal status, so a relay that still reads up after one round is terminated again on the next. One round leaves that socket to the radio-off watch alone."
     fi
     local timer
     for timer in 'sleep(' 'sleep_until(' 'timeout(' 'timeout_at(' 'Duration::'; do
@@ -895,8 +899,9 @@ check_ffi_sync_reads_cannot_panic() { # <api.rs>
 #         and every `Self { client … }` there is `client: verified_client(…)`,
 #         so `self.client` has one origin.
 #
-#     A test that needs a client of its own — a publisher, or a witness of what
-#     a relay broadcasts — declares it with a trailing `// test witness`. The
+#     A test that needs a client of its own — a publisher, a witness of what a
+#     relay broadcasts, or a pool whose scripted transport opens no socket —
+#     declares it with a trailing `// test witness`. The
 #     allowlist is a LOCATION and a count, not a count alone: each file that
 #     may carry the marker is named below with how many lines carry it, pinned
 #     by EQUALITY like the other allowlists here, and in haven-core and the FFI
@@ -948,7 +953,7 @@ readonly TEST_WITNESS_MARKER='// test witness'
 # <tree>:<path under that tree's src>:<marked lines>. `core` and `ffi` entries
 # must also sit inside a top-level `#[cfg(test)] mod`.
 readonly -a TEST_WITNESS_FILES=(
-  'core:relay/live_sync/session.rs:2'
+  'core:relay/live_sync/session.rs:3'
   'ffi:api.rs:1'
   'soak:rig/doubles.rs:1'
   'soak:scenarios/s09_cursor_poisoning.rs:1'
@@ -1297,6 +1302,146 @@ check_identity_scope() { # <core-src-dir> <ffi-src-dir> <soak-src-dir>
 }
 
 # ---------------------------------------------------------------------------
+# 13. The live pools never retry, and dial only fresh relay objects.
+#
+#     The engine and inbox pools register every relay with
+#     `RelayOptions::new().reconnect(false)` and Haven re-dials, always on a
+#     fresh object. With the pool's retry on, the connection task a pause or a
+#     stop wakes before the crate stores `Terminated` can sleep on its retry
+#     and dial again behind it, so a paused or stopped session holds a socket;
+#     and `connect()` on a used object can be lost to its exiting task or
+#     aborted by a termination latched on it, while a pool-wide connect dials
+#     every object in the pool. Each regression is one plausible line that
+#     every test of an honest relay passes: `Client::add_relay` (it cannot
+#     carry `reconnect`, so it registers with the retry ON), `RelayOptions::
+#     new()` without the override, a chained `.reconnect(true)`, or the
+#     `client.connect().await` the session used to make.
+#
+#     What is pinned, over the comment-stripped view of every `.rs` file under
+#     `relay/live_sync/` outside its top-level `#[cfg(test)] mod`s (tests build
+#     witnesses of their own):
+#       (a) `fn live_relay_options` is defined once, in session.rs, and its
+#           body is exactly `RelayOptions::new().reconnect(false)`: any other
+#           builder call can undo the override or another default;
+#       (b) no method is chained after a `live_relay_options()` call — check
+#           4's builder trap, on this pool;
+#       (c) `.add_relay`, `.add_relays`, `.add_read_relay`, `.add_write_relay`
+#           and `.add_discovery_relay` (or `::` before them) appear once, in
+#           `fn register_live`, as `client.pool().add_relay(url,
+#           live_relay_options())`; a url already in a pool keeps the options
+#           it was registered with, so this is the one way in;
+#       (d) `.connect`, `.try_connect`, `.connect_relay`, `.try_connect_relay`
+#           and `.connect_with_timeout` (or `::` before them) appear once, in
+#           `fn dial(relay: &Relay)`, as `relay.connect()`.
+#     Check 5 already refuses `.ping(false)` and `.sleep_when_idle(` anywhere in
+#     session.rs, and check 4 holds the publish pool's registrations; neither
+#     reads what this one does.
+#     Not seen: whether the object handed to `dial` is fresh (`dial_fresh`'s and
+#     `redial_one`'s status tests, held by the tests that count reused dials); a
+#     registration or connect made through a helper defined outside
+#     `relay/live_sync/` or through a macro; text in a string literal that spells
+#     a call; and a `#[cfg(test)]` item that is not a `mod`, which reads as
+#     product code.
+# ---------------------------------------------------------------------------
+readonly _LIVE_ADD='(\.|::)(add_relay|add_relays|add_read_relay|add_write_relay|add_discovery_relay)([^A-Za-z0-9_]|$)'
+readonly _LIVE_CONNECT='(\.|::)(connect|try_connect|connect_relay|try_connect_relay|connect_with_timeout)([^A-Za-z0-9_]|$)'
+
+# The first definition of `fn <name>` in <file> outside its test modules,
+# comment-stripped and flattened by `_tight`, from `fn` to its closing brace.
+# The name is matched whole, so `dial` is never `dial_fresh`. Empty if none.
+_product_fn_tight() { # <fn-name> <file>
+  local view start
+  view="$(code_view "$2")"
+  while IFS=: read -r start _; do
+    _in_test_module "$2" "${start}" && continue
+    sed -n "${start},\$p" <<<"${view}" | awk "${LITERAL_FREE}"'
+      {
+        print
+        lfree = literal_free($0); o = gsub(/[{]/, "&", lfree); c = gsub(/[}]/, "&", lfree)
+        depth += o - c
+        if (o > 0) seen = 1
+        if (seen && depth <= 0) exit
+      }' | _tight | sed -E "s/^.*(fn $1[(<])/\\1/"
+    return
+  done < <(grep -nE "(^|[^A-Za-z0-9_])fn $1[[:space:]]*[(<]" <<<"${view}")
+}
+
+# The distinct spellings of <ERE> in stdin, e.g. "`.add_relays` `.connect`",
+# after one occurrence of <allowed> (the helper's own call) is set aside.
+_extra_spellings() { # <ERE> <allowed>
+  grep -oE "$1" | sed -E 's/[^A-Za-z0-9_]$//' \
+    | awk -v allowed="$2" '$0 == allowed && !spent { spent = 1; next } { print }' \
+    | LC_ALL=C sort -u | sed 's/.*/`&`/' | tr '\n' ' ' | sed 's/ $//'
+}
+
+check_live_pools_never_retry() { # <live-sync-dir> <session.rs>
+  local dir="$1" session="$2"
+  _lf=0
+
+  local options register dial
+  options="$(_product_fn_tight 'live_relay_options' "${session}")"
+  register="$(_product_fn_tight 'register_live' "${session}")"
+  dial="$(_product_fn_tight 'dial' "${session}")"
+
+  # (a) The options: once, and nothing but the override.
+  if [[ -z "${options}" ]]; then
+    lfail "(13) $(basename "${session}") defines no live_relay_options() outside its tests. It is the one set of options a live pool registers a relay with; without it this check reads nothing and the retry is pinned off nowhere."
+  elif [[ "${options}" != *".reconnect(false)"* ]] || (( $(grep -o '\.reconnect(' <<<"${options}" | wc -l) != 1 )); then
+    lfail "(13) live_relay_options() no longer turns the pool's retry off (\`.reconnect(false)\`, once). RelayOptions reconnects by default, and a connection task the pause or the stop wakes before the crate stores Terminated then sleeps on its retry and dials again behind it: a paused or stopped session holding a socket."
+  elif [[ "${options}" != 'fn live_relay_options()->RelayOptions{RelayOptions::new().reconnect(false)}' ]]; then
+    lfail "(13) live_relay_options() is no longer exactly RelayOptions::new().reconnect(false). Every other option of the live pools is RelayOptions' default, what Client::add_relay composed before; a further builder call can undo the override or another default (check 5 keeps the ping on, and nothing may sleep)."
+  fi
+
+  # (c)/(d) The one registration and the one dial, each in its own helper.
+  if [[ -z "${register}" ]]; then
+    lfail "(13) $(basename "${session}") defines no register_live() outside its tests. It is the one way a relay enters a live pool; without it the registration this check allows has no place to be."
+  elif [[ "${register}" != *"client.pool().add_relay(url,live_relay_options())"* ]] \
+    || (( $(grep -oE "${_LIVE_ADD}" <<<"${register}" | wc -l) != 1 )); then
+    lfail "(13) register_live() no longer registers through \`client.pool().add_relay(url, live_relay_options())\`, once. Client::add_relay cannot carry reconnect, so it registers the relay with the pool's retry ON; any other options argument is options this check has not read."
+  fi
+  if [[ -z "${dial}" ]]; then
+    lfail "(13) $(basename "${session}") defines no dial() outside its tests. It is the one place a live pool's relay is dialled, one fresh object at a time; without it this check cannot tell that dial from a pool-wide connect."
+  elif ! grep -qE '^fn dial\(relay:&(nostr_sdk::)?Relay\)' <<<"${dial}" \
+    || [[ "${dial}" != *"relay.connect()"* ]] \
+    || (( $(grep -oE "${_LIVE_CONNECT}" <<<"${dial}" | wc -l) != 1 )); then
+    lfail "(13) dial() no longer dials the one relay object it is handed (\`fn dial(relay: &Relay)\` calling \`relay.connect()\`, once). A connect on a client or a pool dials every object it holds, used ones included."
+  fi
+
+  # Everywhere in the live-sync code: the helpers' own calls and nothing else.
+  local file rel product tight defs=0 add_ok connect_ok extra chained
+  while IFS= read -r file; do
+    rel="${file#"${REPO_ROOT}/"}"
+    product="$(_outside_test_modules "${file}")"
+    tight="$(_tight <<<"${product}")"
+    add_ok='' connect_ok=''
+    [[ "${file}" == "${session}" ]] && add_ok='.add_relay' connect_ok='.connect'
+
+    defs=$(( defs + $(grep -cE '(^|[^A-Za-z0-9_])fn live_relay_options[[:space:]]*[(<]' <<<"${product}") ))
+
+    # (b) The builder trap: carrying the call is not keeping what it returns.
+    chained="$(grep -oE 'live_relay_options\(\)\.[A-Za-z_][A-Za-z0-9_]*' <<<"${tight}" | sed 's/^live_relay_options()//' | LC_ALL=C sort -u | sed 's/.*/`&`/' | tr '\n' ' ' | sed 's/ $//')"
+    if [[ -n "${chained}" ]]; then
+      lfail "(13) ${rel} chains a builder call after live_relay_options() (${chained}). The options are a builder, so this registers a relay with options other than the pinned ones — \`.reconnect(true)\` restores the retry the live pools must not run."
+    fi
+
+    extra="$(_extra_spellings "${_LIVE_ADD}" "${add_ok}" <<<"${product}")"
+    if [[ -n "${extra}" ]]; then
+      lfail "(13) ${rel} registers a relay in a live pool outside register_live() (${extra}). Client::add_relay cannot carry reconnect, so it registers with the pool's retry ON, and a url already in the pool keeps the options it was first registered with: register_live(client, url) is the one way in."
+    fi
+    extra="$(_extra_spellings "${_LIVE_CONNECT}" "${connect_ok}" <<<"${product}")"
+    if [[ -n "${extra}" ]]; then
+      lfail "(13) ${rel} dials a live pool outside dial() (${extra}). A pool-wide or by-url connect dials every object it reaches, used ones included: such a dial can be lost to the object's exiting task or aborted by a termination latched on it. Rebuild an ended object (rebuild_ended) and dial the fresh one through dial()."
+    fi
+  done < <(find "${dir}" -type f -name '*.rs' 2>/dev/null | LC_ALL=C sort)
+
+  if (( defs > 1 )); then
+    lfail "(13) the live-sync code defines live_relay_options() ${defs} times outside its tests, expected once, in $(basename "${session}"). A second definition is a second set of options a live pool can be registered with, read by nothing here."
+  fi
+
+  return "$_lf"
+}
+
+# ---------------------------------------------------------------------------
 # THE REGISTRY. One list, driven by BOTH the production run and `--self-test`.
 #
 # It used to be two: the production block enumerated the checks, and the
@@ -1320,6 +1465,7 @@ run_all_checks() { # <core-src-dir> <ffi-src-dir> <manager.rs> <session.rs> <api
   check_ffi_sync_reads_cannot_panic "${api}" || rc=1
   check_relay_events_verified "${core_dir}" "${ffi_dir}" "${soak_dir}" || rc=1
   check_identity_scope "${core_dir}" "${ffi_dir}" "${soak_dir}" || rc=1
+  check_live_pools_never_retry "${core_dir}/relay/live_sync" "${session}" || rc=1
   return "${rc}"
 }
 
@@ -1350,7 +1496,7 @@ fi
 # hide under the slack.
 # ---------------------------------------------------------------------------
 self_test() {
-  local -r SELF_TEST_FIXTURES=132
+  local -r SELF_TEST_FIXTURES=159
   local tmp fails=0 checked=0
   tmp="$(mktemp -d)"
   # shellcheck disable=SC2064
@@ -1596,10 +1742,57 @@ fn build_engine_client() -> Client {
     verified_client(client_opts, Some(Monitor::new(64)))
 }
 
+/// Every relay of the engine and inbox pools.
+fn live_relay_options() -> RelayOptions {
+    RelayOptions::new().reconnect(false)
+}
+
+/// The one way a relay enters either live pool.
+async fn register_live(client: &Client, url: &str) {
+    let _ = client.pool().add_relay(url, live_relay_options()).await;
+}
+
+/// Dials each fresh relay object: never `connect()` on one used before.
+async fn dial_fresh(client: &Client) {
+    for relay in client.relays().await.values() {
+        if relay.status() == RelayStatus::Initialized {
+            dial(relay);
+        }
+    }
+}
+
+/// Every dial of the live pools goes through here.
+fn dial(relay: &nostr_sdk::Relay) {
+    #[cfg(test)]
+    if relay.status() != RelayStatus::Initialized {
+        REUSED_DIALS.set(REUSED_DIALS.get() + 1);
+    }
+    relay.connect();
+}
+
+/// Replaces each relay object whose connection ended with a fresh one.
+async fn rebuild_ended(client: &Client) -> Vec<RelayUrl> {
+    let ended: Vec<RelayUrl> = client
+        .relays()
+        .await
+        .into_iter()
+        .filter(|(_, relay)| has_ended(relay.status()))
+        .map(|(url, _)| url)
+        .collect();
+    for url in &ended {
+        let _ = client.force_remove_relay(url.clone()).await;
+        register_live(client, url.as_str()).await;
+    }
+    ended
+}
+
 impl LiveSyncCore {
-    async fn start(&self, relays: &[String]) {
+    async fn start(&self, relays: &[String], inbox_relays: &[String]) {
         for relay in relays {
-            let _ = self.client.add_relay(relay.as_str()).await;
+            register_live(&self.client, relay.as_str()).await;
+        }
+        for relay in inbox_relays {
+            register_live(&self.inbox, relay.as_str()).await;
         }
     }
 
@@ -1652,12 +1845,29 @@ impl LiveSyncCore {
     async fn resume_burst(&self, inbox_every: u32) -> LiveSyncResult<()> {
         let _lifecycle = self.lifecycle.lock().await;
         self.paused.store(false, Ordering::Release);
-        self.rebuild_stalled_relays().await;
-        self.client.connect().await;
+        if self.pool_subscription_count().await > 0 {
+            log::warn!("[live_sync] burst open: pre-connect unsubscribe_all timed out");
+        }
+        rebuild_ended(&self.client).await;
+        dial_fresh(&self.client).await;
         self.client.wait_for_connection(SUBSCRIBE_CONNECT_WAIT).await;
         self.register_and_subscribe(&group_subs, &inbox_sub, now, phase, inbox_phase)
             .await?;
         Ok(())
+    }
+
+    /// Dials `url` again in `plane`'s pool on a fresh object.
+    async fn redial_one(&self, plane: PlaneKind, url: &RelayUrl) {
+        let client = match plane {
+            PlaneKind::Group => &self.client,
+            PlaneKind::Inbox => &self.inbox,
+        };
+        let _ = client.force_remove_relay(url).await;
+        register_live(client, url.as_str()).await;
+        let Ok(fresh) = client.relay(url).await else {
+            return;
+        };
+        dial(&fresh);
     }
 
     /// `Sleeping` is deliberately in no bucket: `build_engine_client` never
@@ -1677,11 +1887,17 @@ mod tests {
     async fn a_circle_added_mid_session_is_delivered() {
         let publisher = Client::builder().build(); // test witness
         let _ = publisher.add_relay(url.as_str()).await;
+        publisher.connect().await;
     }
 
     async fn a_burst_still_receives() {
         let publisher = Client::builder().build(); // test witness
         let _ = publisher.add_relay(url.as_str()).await;
+    }
+
+    fn dialling_through(dial: &ScriptedDial) -> Client {
+        let builder = Client::builder(); // test witness
+        builder.websocket_transport(dial.clone()).build()
     }
 }
 RS
@@ -1984,9 +2200,9 @@ RS
 
   # 38. The indirection undone: a bare `client.disconnect()` back in the pause.
   #     This is the defect the helper was written for — the crate stores
-  #     `Terminated` AFTER firing its termination notify, so a task woken in
-  #     that gap re-arms its retry loop and re-opens a real socket the next
-  #     burst silently adopts. It compiles, it reads as correct, and its only
+  #     `Terminated` AFTER waking the connection task, so a dial whose
+  #     handshake completes in that gap reads up over the pause, and nothing
+  #     re-reads to see it. It compiles, it reads as correct, and its only
   #     symptom is battery.
   _fixture 'a bare client.disconnect() back in the pause fails' 1 \
     '(8) pause_subscriptions() no longer calls terminate_all_relays()' \
@@ -2015,15 +2231,15 @@ RS
 
   # 42. The VERIFY half deleted: it still disconnects, still yields, still
   #     loops — and judges convergence on nothing, so the loop cannot tell a
-  #     terminated pool from a stranded connection task.
+  #     terminated pool from one where a socket still reads up.
   _fixture 'a terminate_all_relays that never re-reads status fails' 1 \
     '(8) terminate_all_relays() never re-reads relay status' \
     _sed '/unterminated = self.unterminated_relay_count().await;/d' "${session}"
 
   # 43. The RE-ASSERT half deleted: one disconnect, one read, return. That is
   #     the pre-fix behaviour under the new name — and the second round is the
-  #     whole repair, because it fires a FRESH permit that a sleeping connection
-  #     task breaks on without re-reading any status.
+  #     whole repair, because it terminates again a relay the first round left
+  #     reading up.
   _fixture 'a terminate_all_relays that disconnects once fails' 1 \
     '(8) terminate_all_relays() disconnects once instead of re-asserting' \
     _sed 's@        for _ in 0..RELAY_TERMINATE_ROUNDS {@        {@' "${session}"
@@ -2250,7 +2466,7 @@ RS
   _fixture 'a marker moved onto a product client in the same file fails' 1 'outside a top-level #[cfg(test)] mod' \
     _spend_a_marker_in "${session}"
 
-  _fixture 'a marker moved onto a product client in another file fails' 1 'session.rs carries 1 '"'"'// test witness'"'"' marker(s), expected exactly 2' \
+  _fixture 'a marker moved onto a product client in another file fails' 1 'session.rs carries 2 '"'"'// test witness'"'"' marker(s), expected exactly 3' \
     _spend_a_marker_in "${manager}"
 
   _fixture 'a witness file that is gone fails' 1 'rig/doubles.rs carries no '"'"'// test witness'"'"' marker' \
@@ -2469,6 +2685,121 @@ mod auth_tests {
   _fixture 'an identity registration that adds a flag back fails' 1 'relay/identity.rs registers its relay with options other than' \
     _sed 's/identity_relay_options(direction))/identity_relay_options(direction).read(true))/' "${identity_rs}"
 
+  # 13. The live pools never retry. Each mutation compiles and passes every
+  #     test of an honest relay; the cost is a socket a paused or stopped
+  #     session still holds, or a dial silently lost on a used object.
+  local repair="${core}/relay/live_sync/repair.rs"
+
+  # (a) The override flipped, dropped, or joined by another builder call; the
+  #     options gone, or defined twice.
+  _fixture 'live_relay_options with reconnect(true) fails' 1 '(13) live_relay_options() no longer turns the pool'"'"'s retry off' \
+    _sed 's/RelayOptions::new().reconnect(false)/RelayOptions::new().reconnect(true)/' "${session}"
+
+  _fixture 'live_relay_options with no reconnect call fails' 1 '(13) live_relay_options() no longer turns the pool'"'"'s retry off' \
+    _sed 's/RelayOptions::new().reconnect(false)/RelayOptions::new()/' "${session}"
+
+  _fixture 'live_relay_options with a further builder call fails' 1 '(13) live_relay_options() is no longer exactly RelayOptions::new().reconnect(false)' \
+    _sed 's/RelayOptions::new().reconnect(false)/RelayOptions::new().reconnect(false).connection_mode(mode)/' "${session}"
+
+  _fixture 'a missing live_relay_options fails' 1 '(13) session.rs defines no live_relay_options() outside its tests' \
+    _sed 's/^fn live_relay_options() -> RelayOptions {/fn engine_relay_options() -> RelayOptions {/' "${session}"
+
+  _fixture 'a second live_relay_options in the live-sync code fails' 1 '(13) the live-sync code defines live_relay_options() 2 times outside its tests' \
+    _append "${repair}" 'pub(super) fn live_relay_options() -> RelayOptions { RelayOptions::new() }'
+
+  # (b) The builder trap: the call is there, and then undone.
+  _fixture 'a chained .reconnect(true) at the registration fails' 1 'session.rs chains a builder call after live_relay_options() (`.reconnect`)' \
+    _sed 's/add_relay(url, live_relay_options())/add_relay(url, live_relay_options().reconnect(true))/' "${session}"
+
+  _fixture 'a chained builder call at another use site fails' 1 'session.rs chains a builder call after live_relay_options() (`.flags`)' \
+    _append "${session}" 'fn read_only() -> RelayOptions { live_relay_options().flags(RelayServiceFlags::READ) }'
+
+  # (c) A relay registered outside register_live, in each spelling, or
+  #     register_live registering with other options.
+  _fixture 'a client.add_relay( in live-sync product code fails' 1 'session.rs registers a relay in a live pool outside register_live() (`.add_relay`)' \
+    _sed '0,/register_live(&self.client, relay.as_str()).await;/s//let _ = self.client.add_relay(relay.as_str()).await;/' "${session}"
+
+  _fixture 'a .pool().add_relay( with other options fails' 1 'session.rs registers a relay in a live pool outside register_live() (`.add_relay`)' \
+    _sed 's/^        register_live(client, url.as_str()).await;$/        let _ = client.pool().add_relay(url.as_str(), RelayOptions::new()).await;/' "${session}"
+
+  _fixture 'register_live registering with other options fails' 1 '(13) register_live() no longer registers through' \
+    _sed 's/add_relay(url, live_relay_options())/add_relay(url, RelayOptions::new())/' "${session}"
+
+  _fixture 'add_relays( in live-sync product code fails' 1 'session.rs registers a relay in a live pool outside register_live() (`.add_relays`)' \
+    _append "${session}" 'async fn all(client: &Client, urls: Vec<String>) { let _ = client.add_relays(urls).await; }'
+
+  _fixture 'add_read_relay( in live-sync product code fails' 1 'session.rs registers a relay in a live pool outside register_live() (`.add_read_relay`)' \
+    _append "${session}" 'async fn read(client: &Client, url: &str) { let _ = client.add_read_relay(url).await; }'
+
+  _fixture 'add_write_relay( in live-sync product code fails' 1 'session.rs registers a relay in a live pool outside register_live() (`.add_write_relay`)' \
+    _append "${session}" 'async fn write(client: &Client, url: &str) { let _ = client.add_write_relay(url).await; }'
+
+  _fixture 'add_discovery_relay( in another live-sync file fails' 1 'repair.rs registers a relay in a live pool outside register_live() (`.add_discovery_relay`)' \
+    _append "${repair}" 'async fn find(client: &Client, url: &str) { let _ = client.add_discovery_relay(url).await; }'
+
+  _fixture 'a missing register_live fails' 1 '(13) session.rs defines no register_live() outside its tests' \
+    _sed 's/^async fn register_live(/async fn register_now(/' "${session}"
+
+  # (d) A dial outside dial(): pool-wide, by url, through a timeout, or on an
+  #     object the session did not rebuild.
+  _fixture 'a client.connect().await in live-sync product code fails' 1 'session.rs dials a live pool outside dial() (`.connect`)' \
+    _sed 's/^        dial_fresh(&self.client).await;$/        self.client.connect().await;/' "${session}"
+
+  _fixture 'a .pool().connect( fails' 1 'session.rs dials a live pool outside dial() (`.connect`)' \
+    _sed 's/^        dial_fresh(&self.client).await;$/        self.client.pool().connect().await;/' "${session}"
+
+  _fixture 'a try_connect( fails' 1 'session.rs dials a live pool outside dial() (`.try_connect`)' \
+    _sed 's/^        dial_fresh(&self.client).await;$/        self.client.try_connect(SUBSCRIBE_CONNECT_WAIT).await;/' "${session}"
+
+  _fixture 'a connect_relay( fails' 1 'session.rs dials a live pool outside dial() (`.connect_relay`)' \
+    _sed 's/^        dial(&fresh);$/        let _ = client.connect_relay(url).await;/' "${session}"
+
+  _fixture 'a try_connect_relay( fails' 1 'session.rs dials a live pool outside dial() (`.try_connect_relay`)' \
+    _sed 's/^        dial(&fresh);$/        let _ = client.try_connect_relay(url, SUBSCRIBE_CONNECT_WAIT).await;/' "${session}"
+
+  _fixture 'a connect_with_timeout( fails' 1 'session.rs dials a live pool outside dial() (`.connect_with_timeout`)' \
+    _sed 's/^        dial_fresh(&self.client).await;$/        self.client.connect_with_timeout(SUBSCRIBE_CONNECT_WAIT).await;/' "${session}"
+
+  _fixture 'a second .connect( outside fn dial( fails' 1 'repair.rs dials a live pool outside dial() (`.connect`)' \
+    _append "${repair}" 'fn again(relay: &Relay) { relay.connect(); }'
+
+  _fixture 'Relay::connect passed by name fails' 1 'session.rs dials a live pool outside dial() (`::connect`)' \
+    _append "${session}" 'fn dialler() -> fn(&Relay) { Relay::connect }'
+
+  _fixture 'a missing dial fails' 1 '(13) session.rs defines no dial() outside its tests' \
+    _sed 's/^fn dial(relay: &nostr_sdk::Relay) {$/fn dial_now(relay: \&nostr_sdk::Relay) {/' "${session}"
+
+  _fixture 'a dial that connects a whole client fails' 1 '(13) dial() no longer dials the one relay object it is handed' \
+    _sed 's/^fn dial(relay: &nostr_sdk::Relay) {$/fn dial(relay: \&Client) {/' "${session}"
+
+  # Anti-vacuity: a test builds witnesses its own way, and prose or a string
+  # that spells a call is not one.
+  _fixture 'every spelling inside a test module still passes' 0 '' \
+    _append "${session}" '#[cfg(test)]
+mod live_witnesses {
+    fn live_relay_options() -> RelayOptions { RelayOptions::default() }
+
+    async fn witness(client: &Client, url: &str, relay: &Relay) {
+        let _ = client.add_relay(url).await;
+        let _ = client.pool().add_relay(url, RelayOptions::new()).await;
+        let _ = client.add_relays([url]).await;
+        let _ = client.add_read_relay(url).await;
+        let _ = client.add_write_relay(url).await;
+        let _ = client.add_discovery_relay(url).await;
+        let _ = client.pool().add_relay(url, super::live_relay_options().reconnect(true)).await;
+        client.connect().await;
+        client.pool().connect().await;
+        client.try_connect(WAIT).await;
+        let _ = client.connect_relay(url).await;
+        let _ = client.try_connect_relay(url, WAIT).await;
+        client.connect_with_timeout(WAIT).await;
+        relay.connect();
+    }
+}'
+
+  _fixture 'a comment naming client.connect() and add_relay still passes' 0 '' \
+    _append "${session}" '// Never `client.connect()` or `client.add_relay(url)` here: register_live, then dial.'
+
   # 72-73. Anti-vacuity: what must NOT fail. The clean tree already carries the
   #        Blossom `reqwest::Client::builder()`, an in-process `LocalRelay::new`,
   #        a bare client inside verified.rs's own tests, and a comment naming
@@ -2524,4 +2855,4 @@ if [[ "${FAILED}" -ne 0 ]]; then
   echo "check_engine_client_options.sh: FAILED" >&2
   exit 1
 fi
-log "OK: the publish pool sends no keepalive and holds no REQ; the engine pool keeps both the ping its standing REQ needs and the pool-side filter check off; the burst close path drains before it disconnects; the bridge forwards every burst-lifecycle call to the core instead of answering for it; and every relay client is built by the one constructor that verifies each relay event."
+log "OK: the publish pool sends no keepalive and holds no REQ; the engine pool keeps both the ping its standing REQ needs and the pool-side filter check off; the burst close path drains before it disconnects; the bridge forwards every burst-lifecycle call to the core instead of answering for it; every relay client is built by the one constructor that verifies each relay event; and the live pools register every relay without the pool's retry and dial one fresh object at a time."

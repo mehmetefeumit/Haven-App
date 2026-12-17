@@ -709,6 +709,24 @@ void main() {
       );
     });
 
+    test('the prompt the hand-off waits to send stops after its wait', () {
+      expect(
+        _suspensionsIn(source, '_promptWhenSessionFree').awaits,
+        hasLength(1),
+        reason: 'anti-vacuity: the wait for the released session',
+      );
+      expect(
+        _unguardedAwaits(
+          source,
+          method: '_promptWhenSessionFree',
+          isReread: _supersededRead,
+        ),
+        isEmpty,
+        reason: 'a prompt sent after the user came back starts the '
+            "service's cycle under a visible app",
+      );
+    });
+
     test('the resume re-reads the lifecycle after every await', () {
       expect(
         _suspensionsIn(source, '_onResumed').awaits,
@@ -747,11 +765,15 @@ void main() {
       expect(
         dispatch,
         allOf(
+          // A pause on top of one already in effect (a background launch's
+          // own, then iOS's) is dropped whole, the turn included.
           contains(
-            'if (state == AppLifecycleState.paused) {_lifecycleTurn++;',
+            'if (state == AppLifecycleState.paused) {if (!admitPause()) '
+            'return; _lifecycleTurn++;',
           ),
           contains(
-            'else if (state == AppLifecycleState.resumed) {_lifecycleTurn++;',
+            'else if (state == AppLifecycleState.resumed) {noteResume(); '
+            '_lifecycleTurn++;',
           ),
         ),
       );
@@ -1073,8 +1095,8 @@ class _StartCollector extends RecursiveAstVisitor<void> {
   void visitMethodInvocation(MethodInvocation node) {
     final isStart =
         node.methodName.name == 'start' &&
-        node.argumentList.arguments.whereType<NamedExpression>().any(
-          (a) => a.name.label.name == 'groups',
+        node.argumentList.arguments.whereType<NamedArgument>().any(
+          (a) => a.name.lexeme == 'groups',
         );
     if (isStart) found++;
     super.visitMethodInvocation(node);
