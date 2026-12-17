@@ -133,6 +133,10 @@ void main() {
       final outcome = await requestSessionHandover(
         dataDir: dataDir,
         isSessionLive: (dir) => isSessionLive(dataDir: dir),
+        waitForRelease: (dir, bound) => waitForSessionRelease(
+          dataDir: dir,
+          timeoutMs: bound.inMilliseconds,
+        ),
         stopService: () async {
           stopped = true;
           held.dispose();
@@ -231,6 +235,10 @@ void main() {
       final outcome = await requestSessionHandover(
         dataDir: dataDir,
         isSessionLive: (dir) => isSessionLive(dataDir: dir),
+        waitForRelease: (dir, bound) => waitForSessionRelease(
+          dataDir: dir,
+          timeoutMs: bound.inMilliseconds,
+        ),
         stopService: () async => stopped = true,
         restartService: () async {},
         backgroundSharingEnabled: true,

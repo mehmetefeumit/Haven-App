@@ -2,11 +2,13 @@
 library;
 
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:haven/l10n/app_localizations.dart';
+import 'package:haven/src/constants/location.dart';
 import 'package:haven/src/constants/text_input_privacy.dart';
 import 'package:haven/src/pages/onboarding/onboarding_scaffold.dart';
 import 'package:haven/src/pages/settings/relay_settings_page.dart';
@@ -14,10 +16,12 @@ import 'package:haven/src/providers/background_location_provider.dart';
 import 'package:haven/src/providers/identity_provider.dart';
 import 'package:haven/src/providers/location_disclosure_provider.dart';
 import 'package:haven/src/providers/onboarding_provider.dart';
+import 'package:haven/src/providers/own_profile_provider.dart';
 import 'package:haven/src/providers/own_reachability_provider.dart';
 import 'package:haven/src/providers/relay_preferences_provider.dart';
 import 'package:haven/src/providers/service_providers.dart';
 import 'package:haven/src/providers/storage_reset_notice_provider.dart';
+import 'package:haven/src/services/android_background_location.dart';
 import 'package:haven/src/services/identity_service.dart';
 import 'package:haven/src/services/profile_service.dart';
 import 'package:haven/src/test_keys.dart';
@@ -29,6 +33,7 @@ import 'package:haven/src/widgets/identity/avatar_initials.dart';
 import 'package:haven/src/widgets/identity/avatar_picker.dart';
 import 'package:haven/src/widgets/identity/public_profile_notice.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 /// Final onboarding screen: creates the Nostr identity and captures a display
 /// name in one action, then enters the map once others can invite the user.
@@ -42,8 +47,12 @@ import 'package:lucide_icons_flutter/lucide_icons.dart';
 ///    created an identity on a prior, interrupted attempt (crash before
 ///    onboarding completed, or a mid-old-flow app upgrade) resumes here; the
 ///    [IdentityService.hasIdentity] check skips re-creation so an existing key
-///    is never overwritten. (The Rust core also fails closed on a duplicate
-///    create, as a backstop.)
+///    is never overwritten. While secure storage cannot say whether a key is
+///    stored — or the stored key's saved name cannot be read and the user has
+///    not typed one — nothing is created, saved or published: the tap shows a
+///    fixed error and the screen keeps trying to read the stored name, so the
+///    next tap resumes with the stored key and name. (The identity service
+///    also refuses to create over a key it cannot rule out, as a backstop.)
 /// 2. Seed default relays — before anything is published, since an unseeded
 ///    relay list reads as empty and a publish to it does nothing.
 /// 3. Start the reachability publish: relay lists (kind 10002, then 10050),
@@ -84,6 +93,7 @@ class CreateIdentityScreen extends ConsumerStatefulWidget {
     super.key,
     this.pickPhoto = pickAndCropAvatar,
     this.finishSetupTimeout = const Duration(seconds: 60),
+    this.restoreRetryDelays = kRestoreRetryDelays,
   });
 
   /// Gallery pick + crop function, injectable for widget tests that cannot
@@ -98,6 +108,11 @@ class CreateIdentityScreen extends ConsumerStatefulWidget {
   /// offering Retry. Injectable so a test can reach it on a fake clock.
   @visibleForTesting
   final Duration finishSetupTimeout;
+
+  /// The waits between attempts to read a stored name while secure storage
+  /// cannot be read; the last repeats. Injectable for a test's own schedule.
+  @visibleForTesting
+  final List<Duration> restoreRetryDelays;
 
   @override
   ConsumerState<CreateIdentityScreen> createState() =>
@@ -123,7 +138,16 @@ class _CreateIdentityScreenState extends ConsumerState<CreateIdentityScreen> {
   bool _profileSaved = false;
   bool _userEdited = false;
   bool _selectedOnFirstFocus = false;
+
+  /// The first attempt to restore a stored name; later ones run on
+  /// [_restoreRetry].
   Future<void>? _restoreFuture;
+  Timer? _restoreRetry;
+  int _restoreRetries = 0;
+
+  /// A restore found an identity and read its stored name (or that it had
+  /// none).
+  bool _nameRead = false;
 
   /// The optional profile photo the user picked, held locally until the
   /// identity is created and it can be published (see [_finish]). `null` means
@@ -141,11 +165,14 @@ class _CreateIdentityScreenState extends ConsumerState<CreateIdentityScreen> {
     // that over a fresh random one — but never clobber an in-progress edit.
     // Tracked so `_finish` can await it before resolving the name (a very fast
     // tap must not publish a fresh random name over the restored one).
-    _restoreFuture = _restoreExistingName();
+    _restoreFuture = _restoreExistingName().then((settled) {
+      if (!settled && mounted && !_busy && !_userEdited) _armRestoreRetry();
+    });
   }
 
   @override
   void dispose() {
+    _restoreRetry?.cancel();
     _focusNode
       ..removeListener(_selectAllOnFirstFocus)
       ..dispose();
@@ -153,12 +180,48 @@ class _CreateIdentityScreenState extends ConsumerState<CreateIdentityScreen> {
     super.dispose();
   }
 
-  Future<void> _restoreExistingName() async {
-    final existing = await ref.read(identityServiceProvider).getDisplayName();
-    if (!mounted || _userEdited) return;
-    if (existing != null && existing.trim().isNotEmpty) {
-      _controller.text = existing.trim();
+  /// Puts a name saved on a prior attempt in the field, unless the user has
+  /// edited it. Answers whether storage could say if an identity exists; a
+  /// fresh install has none, and keeps the generated name. Never throws.
+  Future<bool> _restoreExistingName() async {
+    try {
+      final service = ref.read(identityServiceProvider);
+      if (!await service.hasIdentity()) return true;
+      // The stored name is read afresh: a value cached while storage could
+      // not be read, or a failed read, is not it.
+      ref.invalidate(identityProvider);
+      final existing = await ref.read(displayNameProvider.future);
+      _nameRead = true;
+      if (!mounted || _userEdited) return true;
+      if (existing != null && existing.trim().isNotEmpty) {
+        _controller.text = existing.trim();
+      }
+      return true;
+    } on IdentityStorageUnavailableException {
+      return false;
+    } on Object catch (e) {
+      debugPrint('[Onboarding] name restore failed: ${e.runtimeType}');
+      return false;
     }
+  }
+
+  /// Arms the next retry, unless one is already pending: a tap and the
+  /// first restore can fail on one read, and each would otherwise step the
+  /// backoff.
+  void _armRestoreRetry() {
+    if (_restoreRetry?.isActive ?? false) return;
+    final delays = widget.restoreRetryDelays;
+    _restoreRetry = Timer(
+      delays[math.min(_restoreRetries++, delays.length - 1)],
+      _retryRestore,
+    );
+  }
+
+  Future<void> _retryRestore() async {
+    final settled = await _restoreExistingName();
+    // Not while a tap's create path runs.
+    if (settled || !mounted || _busy || _userEdited) return;
+    _armRestoreRetry();
   }
 
   /// Selects the whole field the first time it gains focus, so the user can
@@ -202,25 +265,78 @@ class _CreateIdentityScreenState extends ConsumerState<CreateIdentityScreen> {
       await _startPublish(published);
       if (!mounted) return;
     } else {
+      _restoreRetry?.cancel();
+      void notCreated({required bool storageUnavailable}) {
+        setState(() => _busy = false);
+        messenger.showSnackBar(
+          SnackBar(
+            content: Text(l10n.onboardingCreateIdentityError),
+            backgroundColor: HavenSecurityColors.danger,
+          ),
+        );
+        if (storageUnavailable && !_userEdited) _armRestoreRetry();
+      }
+
       // (1) Create the keypair — only when none exists (idempotent resume).
-      final hasIdentity = await ref.read(identityServiceProvider).hasIdentity();
+      // Storage that cannot say whether one is stored creates nothing.
+      final bool hasIdentity;
+      try {
+        hasIdentity = await ref.read(identityServiceProvider).hasIdentity();
+      } on IdentityStorageUnavailableException {
+        if (mounted) notCreated(storageUnavailable: true);
+        return;
+      } on Object catch (e) {
+        debugPrint('[Onboarding] identity check failed: ${e.runtimeType}');
+        if (mounted) notCreated(storageUnavailable: false);
+        return;
+      }
       if (!mounted) return;
       if (!hasIdentity) {
         await ref.read(identityNotifierProvider.notifier).createIdentity();
         if (!mounted) return;
         // createIdentity() never rethrows (AsyncValue.guard) — inspect the
         // notifier's error state instead of wrapping it in a try/catch.
-        if (ref.read(identityNotifierProvider).hasError) {
-          setState(() => _busy = false);
-          messenger.showSnackBar(
-            SnackBar(
-              content: Text(l10n.onboardingCreateIdentityError),
-              backgroundColor: HavenSecurityColors.danger,
-            ),
+        final created = ref.read(identityNotifierProvider);
+        if (created.hasError) {
+          notCreated(
+            storageUnavailable:
+                created.error is IdentityStorageUnavailableException,
           );
           return;
         }
       }
+
+      // Make sure the existing-name restore has finished before reading the
+      // field, so a very fast tap on a resume can't publish a fresh random
+      // name over the user's previously-saved one.
+      await _restoreFuture;
+      if (!mounted) return;
+      // An identity no restore could read yet (storage came back by this
+      // tap): its stored name, not the generated one. If that name cannot be
+      // read either, nothing is published over it — unless the user typed
+      // their own.
+      if (hasIdentity && !_nameRead) {
+        await _restoreExistingName();
+        if (!mounted) return;
+        if (!_nameRead && !_userEdited) {
+          notCreated(storageUnavailable: true);
+          return;
+        }
+      }
+
+      // Resolve the name: an explicit edit wins; else keep any name already
+      // saved on a prior attempt; else fall back to a freshly generated one.
+      // Never publish an empty name — nor a generated one over a stored name
+      // that could not be read, so a failed read publishes nothing.
+      final String name;
+      try {
+        name = await _resolveName();
+      } on Object catch (e) {
+        debugPrint('[Onboarding] stored name read failed: ${e.runtimeType}');
+        if (mounted) notCreated(storageUnavailable: true);
+        return;
+      }
+      if (!mounted) return;
 
       // (2) Seed default relays BEFORE the publish below: an unseeded list
       // reads as empty, and a publish to it does nothing. Best-effort — the
@@ -240,51 +356,20 @@ class _CreateIdentityScreenState extends ConsumerState<CreateIdentityScreen> {
       await _startPublish(published);
       if (!mounted) return;
 
-      // Make sure the existing-name restore has finished before reading the
-      // field, so a very fast tap on a resume can't publish a fresh random
-      // name over the user's previously-saved one.
-      await _restoreFuture;
-      if (!mounted) return;
-
-      // Resolve the name: an explicit edit wins; else keep any name already
-      // saved on a prior attempt; else fall back to a freshly generated one.
-      // Never publish an empty name.
-      final name = await _resolveName();
-      if (!mounted) return;
-
-      // (4)(5) Persist locally, then trigger the public kind-0 publish.
-      // Publishing is unconditional (public-by-default, owner-directed). The
-      // kind-0 publish itself is fire-and-forget (`triggerProfileSync`): an
-      // invitation does not need it.
+      // (4)(5) Save the public kind-0 profile locally, then trigger its
+      // publish. Publishing is unconditional (public-by-default,
+      // owner-directed); the publish itself is fire-and-forget
+      // (`triggerProfileSync`): an invitation does not need it.
+      //
+      // The name goes into the own profile row, in one SQLCipher transaction
+      // that also queues its publish: that is the save, and the name every
+      // surface shows. A save that fails keeps the user here to try again —
+      // a name only this device held would never reach a relay.
+      final profileService = ref.read(profileServiceProvider);
       try {
-        await ref.read(identityServiceProvider).setDisplayName(name);
-        if (!mounted) return;
-        ref.invalidate(displayNameProvider);
-        // Save the public kind-0 profile LOCALLY: the display name always,
-        // and the optional photo only if one was picked, in series (name ->
-        // photo) so (a) the two edits can't land out of order in the local
-        // merge and (b) the photo is gated on the name save SUCCEEDING — a
-        // picture-only kind-0 must never publish without the intended name.
-        // Both are fast, local-only SQLCipher writes (no relay/Blossom I/O),
-        // so they are awaited directly; a genuine local failure never blocks
-        // onboarding completion, but a picked photo it lost is reported.
-        final photo = _pickedPhoto;
-        final photoSaved = await _saveOnboardingProfileLocally(
-          ref.read(profileServiceProvider),
-          name,
-          photo,
-        );
-        if (!mounted) return;
-        if (!photoSaved) {
-          messenger.showSnackBar(
-            SnackBar(
-              content: Text(l10n.onboardingPhotoNotSaved),
-              backgroundColor: HavenSecurityColors.danger,
-            ),
-          );
-        }
-        triggerProfileSync(ref);
-      } on IdentityServiceException {
+        await profileService.updateOwnProfile(displayName: name);
+      } on Object catch (e) {
+        debugPrint('[Onboarding] profile name save failed: ${e.runtimeType}');
         if (!mounted) return;
         setState(() => _busy = false);
         messenger.showSnackBar(
@@ -295,6 +380,26 @@ class _CreateIdentityScreenState extends ConsumerState<CreateIdentityScreen> {
         );
         return;
       }
+      if (!mounted) return;
+      ref
+        ..invalidate(ownProfileProvider)
+        ..invalidate(displayNameProvider);
+      // After the name, so a picture-only kind-0 never publishes without
+      // it; a photo it loses never blocks onboarding, but is reported.
+      final photoSaved = await _saveOnboardingPhoto(
+        profileService,
+        _pickedPhoto,
+      );
+      if (!mounted) return;
+      if (!photoSaved) {
+        messenger.showSnackBar(
+          SnackBar(
+            content: Text(l10n.onboardingPhotoNotSaved),
+            backgroundColor: HavenSecurityColors.danger,
+          ),
+        );
+      }
+      triggerProfileSync(ref);
       _profileSaved = true;
     }
 
@@ -384,7 +489,7 @@ class _CreateIdentityScreenState extends ConsumerState<CreateIdentityScreen> {
   Future<String> _resolveName() async {
     final typed = _controller.text.trim();
     if (typed.isNotEmpty) return typed;
-    final existing = await ref.read(identityServiceProvider).getDisplayName();
+    final existing = await ref.read(displayNameProvider.future);
     final trimmed = existing?.trim() ?? '';
     return trimmed.isNotEmpty ? trimmed : generateAnonymousName();
   }
@@ -395,16 +500,44 @@ class _CreateIdentityScreenState extends ConsumerState<CreateIdentityScreen> {
   /// Gated behind the shared prominent-disclosure dialog (Google Play
   /// "disclosure before collection"). Each OS request is best-effort: a denial
   /// is swallowed so it can never block the user from entering the app.
+  ///
+  /// On Android 11+ a disclosure shown here carries the "Allow all the time"
+  /// step, and its request follows the foreground one at once, ahead of the
+  /// notification and battery prompts: Play's disclosure must immediately
+  /// precede the request it explains, and MapShell's consent step must not
+  /// show a new user the same long dialog a second time.
   Future<void> _setUpLocationSharing() async {
-    final disclosed = await ref
-        .read(locationDisclosureControllerProvider.notifier)
-        .ensureDisclosed(context, includeBackground: true);
+    final controller = ref.read(locationDisclosureControllerProvider.notifier);
+    final allTime = ref.read(androidBackgroundLocationProvider);
+    final allTimeStatus = await allTime.status();
+    final stepNow =
+        allTimeStatus.missing &&
+        !await controller.backgroundDisclosureCurrent();
+    if (!mounted) return;
+    final disclosed = await controller.ensureDisclosed(
+      context,
+      includeBackground: true,
+      allTimeStep: stepNow ? allTimeStatus : null,
+    );
     if (!disclosed) return;
 
+    var foregroundGranted = false;
     try {
-      await ref.read(locationServiceProvider).requestPermission();
+      foregroundGranted = await ref
+          .read(locationServiceProvider)
+          .requestPermission();
     } on Object catch (e) {
       debugPrint('Onboarding location permission failed: ${e.runtimeType}');
+    }
+
+    if (stepNow) {
+      try {
+        if (foregroundGranted) await requestBackgroundLocation(allTime);
+        final prefs = await SharedPreferences.getInstance();
+        await prefs.setBool(kAndroidBackgroundLocationPromptedKey, true);
+      } on Object catch (e) {
+        debugPrint('Onboarding background location failed: ${e.runtimeType}');
+      }
     }
 
     try {
@@ -464,7 +597,10 @@ class _CreateIdentityScreenState extends ConsumerState<CreateIdentityScreen> {
                 // Haven's storage and its logout wipe.
                 enableIMEPersonalizedLearning: false,
                 autofillHints: kNoAutofill,
-                onChanged: (_) => _userEdited = true,
+                onChanged: (_) {
+                  _userEdited = true;
+                  _restoreRetry?.cancel();
+                },
                 // The consequential action requires an explicit CTA tap — the
                 // keyboard "done" key only dismisses the keyboard.
                 onSubmitted: (_) => FocusScope.of(context).unfocus(),
@@ -559,34 +695,15 @@ class _BusyLabel extends StatelessWidget {
   }
 }
 
-/// Saves the onboarding public kind-0 profile LOCALLY — display name then,
-/// if one was picked, the photo — gated so the photo save only runs if the
-/// name save SUCCEEDED.
+/// Saves the picked onboarding photo LOCALLY (`ProfileService.setOwnAvatar`
+/// touches no relay or Blossom; [triggerProfileSync] publishes it). Errors are
+/// logged by runtime type only, never surfaced raw (Security Rule 8).
 ///
-/// Both are now fast, local-only writes (`ProfileService.updateOwnProfile` /
-/// `ProfileService.setOwnAvatar` no longer touch a relay or Blossom), so this
-/// takes plain values (no `ref`/`context`) purely to stay testable in
-/// isolation — unlike before this migration, it no longer needs to survive a
-/// possibly-disposed widget, since [triggerProfileSync] (called by the
-/// caller once this returns) is what runs in the background. On any local
-/// failure the name is still saved by the caller
-/// ([IdentityService.setDisplayName]) and republishes on the next profile
-/// edit. Errors are logged by runtime type only, never surfaced raw
-/// (Security Rule 8).
-///
-/// Answers whether the picked photo was saved: `true` when none was picked,
-/// `false` when one was and either save failed — the name's gates it.
-Future<bool> _saveOnboardingProfileLocally(
+/// Answers whether the photo was saved: `true` when none was picked.
+Future<bool> _saveOnboardingPhoto(
   ProfileService service,
-  String name,
   Uint8List? photo,
 ) async {
-  try {
-    await service.updateOwnProfile(displayName: name);
-  } on Object catch (e) {
-    debugPrint('[Onboarding] profile name save failed: ${e.runtimeType}');
-    return photo == null;
-  }
   if (photo == null) return true;
   try {
     await service.setOwnAvatar(photo);

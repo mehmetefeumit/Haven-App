@@ -76,8 +76,8 @@ pub use picture_cache::{
     picture_is_current, picture_sync_action, PictureSyncAction, PICTURE_CACHE_MAX_PEOPLE,
 };
 pub use publish::{
-    build_blank_metadata_event, build_metadata_event, build_nip09_deletion, offer_metadata,
-    publish_metadata,
+    build_blank_metadata_event, build_metadata_event, build_profile_retraction, offer_metadata,
+    publish_metadata, ProfileRetraction,
 };
 pub use relay_pool::{
     production_profile_relays, profile_relay_pool_default, resolve_profile_pool,

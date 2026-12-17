@@ -53,6 +53,12 @@ void main() {
       none,
       true,
     ),
+    SharingPausedReason.circleRemoved: (
+      l10n.sharingHealthTitleRemoved,
+      l10n.sharingHealthBodyRemoved,
+      none,
+      true,
+    ),
     SharingPausedReason.circleUnrecoverable: (
       l10n.sharingHealthTitleUnrecoverable,
       l10n.sharingHealthBodyUnrecoverable,
@@ -172,6 +178,7 @@ void main() {
       SharingPausedReason.routingUnchecked,
       SharingPausedReason.routingCollision,
       SharingPausedReason.circleDisbanded,
+      SharingPausedReason.circleRemoved,
       SharingPausedReason.sessionStillHeld,
     ]) {
       expect(remedyOf(reason), none, reason: '$reason');

@@ -120,7 +120,7 @@ class _S extends State<W> {
       await getLocation();
     } on Exception {
       if (!mounted) return;
-      final m = AppLocalizations.of(context).mapInitFailedRetry;
+      final m = AppLocalizations.of(context).mapLocationUnavailable;
     }
   }
 }
@@ -323,9 +323,8 @@ List<Violation> findInitStateInheritedLookups(
 
   // Collect every `initState` declaration anywhere in the unit (classes and
   // mixins alike), then resolve its sibling methods via the enclosing node's
-  // child entities. Using `childEntities` rather than the now-deprecated
-  // `ClassDeclaration.members` keeps this stable across the analyzer 9→10
-  // `ClassBody` API change.
+  // child entities. Using `childEntities` rather than a class-body accessor
+  // keeps this stable across the analyzer's `ClassBody` API changes.
   final collector = _InitStateCollector();
   unit.accept(collector);
 

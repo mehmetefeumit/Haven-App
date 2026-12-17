@@ -50,7 +50,7 @@ on:
 jobs:
   e2e_ios_real_gps:
     name: e2e_ios_real_gps
-    runs-on: macos-latest # Apple Silicon; arm64 simulator (no Linux Docker).
+    runs-on: xcode-27 # Apple Silicon; arm64 simulator (no Linux Docker).
     # Envelope sized for a COLD first run: setup (~10-15m) + the scanner
     # build's 10m ceiling + the pre-build step's 35m ceiling + the boot step's
     # 15m ceiling + the drive step's 75m ceiling (+ uncapped diagnostics, which since 2026-09-12 also run two
@@ -106,7 +106,14 @@ jobs:
     steps:
       - name: Checkout
         id: checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
+
+      # The image's default Xcode is not its newest; select the newest stable
+      # one, the Xcode release-build.yml archives TestFlight builds with.
+      - name: Select Xcode
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest-stable
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -121,7 +128,8 @@ jobs:
             haven-core
             tooling/e2e/local-relay
             tooling/logscan
-          key: e2e-ios-real-gps
+          key: e2e-ios-real-gps-xcode27
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # The runtime log scanner, release-built ONCE, before Flutter and the
       # simulator are resident. The runner seals and scans with it after the
@@ -157,11 +165,11 @@ jobs:
 
       - name: Boot iOS simulator
         id: sim
-        # macos-* runners have no GNU `timeout`, so GitHub's step cap is the
+        # macOS runners have no GNU `timeout`, so GitHub's step cap is the
         # only available bound on a boot that never reaches Booted. Measured
         # boots are 136-215 s; 15 min is ~4x the observed max.
         timeout-minutes: 15
-        run: bash tooling/e2e/ci/boot-ios-sim.sh "iPhone 15"
+        run: bash tooling/e2e/ci/boot-ios-sim.sh "iPhone 17"
 
       # `nick-fields/retry` is the inner bound on macOS (no coreutils
       # `timeout`), and it retries on ANY non-zero exit — it has no `retry_on`
@@ -169,15 +177,23 @@ jobs:
       # delegated to run-ios-sim-scenario.sh, whose retry gate refuses a second
       # attempt unless the previous one was classified as the single admitted
       # infrastructure signature (a post-build, pre-first-test launch/attach
-      # stall). A genuine assertion failure, a refused `simctl` grant, or a
-      # drive that exited 0 without printing its proof marker all stop on
-      # attempt 1 with their own exit code.
+      # stall). The wrapper reads that same gate before its build, and its exit
+      # trap records any failure of its own that left no verdict as not
+      # retryable, so a genuine assertion failure, a refused `simctl` grant, or
+      # a drive that exited 0 without printing its proof marker all stop on
+      # attempt 1 with their own exit code. A timeout kills the attempt with
+      # SIGTERM (not SIGKILL), which the wrapper's TERM trap turns into exit 143
+      # for that exit trap; an attempt that ends before it could record — still
+      # dying when attempt 2 starts, 10 s later — is refused by the running mark
+      # its gate left (tooling/e2e/ci/ios-flake-lib.sh).
       #
       # 35 min/attempt was sized for a COLD run: one full Xcode+pods+aarch64-Rust
       # build (then ~15 min, done ONCE by the harness), one incremental rebuild
       # inside the delegated `flutter test`, and a single ~5 min drive. The
       # pre-build step above now makes the harness's build incremental too; the
-      # cold-build share is headroom. The step cap (75)
+      # cold-build share is headroom, and it also covers the one simulator
+      # re-boot the wrapper's checkpoint may make (at most 5 min, every step
+      # bounded: tooling/e2e/ci/ios-sim-lib.sh). The step cap (75)
       # must exceed max_attempts x timeout_minutes (2 x 35 = 70) plus slack, or
       # the step reaper fires mid-second-attempt and the retry buys nothing.
       #
@@ -196,7 +212,7 @@ jobs:
 
       - name: Run the iOS real-GPS lane
         timeout-minutes: 75
-        uses: nick-fields/retry@v3
+        uses: nick-fields/retry@v4
         with:
           timeout_minutes: 35
           max_attempts: 2
@@ -258,7 +274,7 @@ jobs:
 
       - name: Upload failure artifacts
         if: failure()
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: e2e-ios-real-gps-${{ github.run_id }}
           path: |

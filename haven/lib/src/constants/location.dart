@@ -246,24 +246,25 @@ const Duration kLocationPublishOverlapGuard = Duration(seconds: 60);
 /// Minimum spacing between two runs of the one-shot resume extras.
 ///
 /// The extras are the resume work that is a REPEAT of something already on a
-/// periodic timer: the KeyPackage/relay-list probes, the public-profile
-/// refresh, the location prune and the tile-cache eviction. Each of them
-/// re-runs on its own schedule anyway, so a shade-pull glance that repeats them
-/// buys no freshness — it buys relay round-trips and disk work. Ten glances an
-/// hour used to be ten of each.
+/// periodic timer: the KeyPackage/relay-list probes, the location prune and
+/// the tile-cache eviction. Each of them re-runs on its own schedule anyway,
+/// so a shade-pull glance that repeats them buys no freshness — it buys relay
+/// round-trips and disk work. Ten glances an hour used to be ten of each.
 ///
 /// Derived, not chosen: 10 minutes is `keyPackageMaintenanceInterval`, the
 /// SHORTEST of the extras' own timers (the relay-list sweep is 30 min, the
-/// health sweep 15 min, the profile anti-entropy sweep 45 min after a 10 min
-/// initial delay, the prune hourly). A window longer than the shortest timer
-/// would let the throttle, rather than the timer, decide that task's cadence;
-/// a shorter one would re-run work whose own schedule has not come round.
+/// health sweep 15 min, the prune hourly). A window longer than the shortest
+/// timer would let the throttle, rather than the timer, decide that task's
+/// cadence; a shorter one would re-run work whose own schedule has not come
+/// round.
 /// Pinned against that constant by `resume_extras_provider_test.dart`.
 ///
 /// What is NOT an extra, and therefore never behind this window: the immediate
 /// resume publish, the `memberLocationsProvider` invalidation (both are
-/// promises the user can see) and the engine re-anchor (which has its own 60 s
-/// guard, [kLocationPublishOverlapGuard], because it is a repair, not a sweep).
+/// promises the user can see), the public-profile refresh every resume makes
+/// (owner-directed 2026-11-26; its own 1-min tier is its throttle) and the
+/// engine re-anchor (which has its own 60 s guard,
+/// [kLocationPublishOverlapGuard], because it is a repair, not a sweep).
 const Duration kResumeExtrasMinInterval = Duration(minutes: 10);
 
 /// Minimum jittered publish interval.
@@ -562,7 +563,10 @@ const Duration kBackgroundFixHorizon = Duration(seconds: 30);
 ///
 /// Under [kBackgroundFixLeadTime] by construction: a kept registration is at
 /// most this far off the new aim, so it can never deliver AFTER the due-time
-/// the lead was reserved for.
+/// the lead was reserved for — which holds only while the platform measures
+/// it from its arm. Once it has delivered a fix more than this long after the
+/// arm, it measures from that delivery instead, so the background cycle
+/// re-aims it then rather than keep it (`_ensureRegistration`).
 const Duration kRegistrationSlack = Duration(seconds: 5);
 
 /// Timeout on the scoped `Haven:publish` wake lock the foreground service holds
@@ -597,7 +601,9 @@ const Duration kPublishWakeLockTimeout = Duration(seconds: 30);
 /// it exists to avoid.
 const Duration kFirstDeliveryWait = Duration(seconds: 2);
 
-/// Payload the UI isolate sends the foreground-service task when it pauses.
+/// Payload the UI isolate sends the foreground-service task once a pause has
+/// handed it the MLS session and that session is free
+/// (`MapShell.handOffMlsSession`).
 ///
 /// Presence-only, by construction: the string is the whole message. It says
 /// that the UI released publishing, never who the user is, where they are or
@@ -616,7 +622,9 @@ const String kForegroundPausedSignal = 'haven.foreground.paused';
 ///
 /// Presence-only for the same reason as [kForegroundPausedSignal]. It only
 /// ever REMOVES capability: the task cancels its platform location request the
-/// moment it arrives, so the two isolates never hold one at the same time.
+/// moment it arrives, so the two isolates never hold one at the same time,
+/// and gives its MLS session back once nothing is in flight — to a foreground
+/// whose ownership stamp it reads as fresh then, never on the signal's word.
 const String kForegroundResumedSignal = 'haven.foreground.resumed';
 
 // ---------------------------------------------------------------------------
@@ -641,6 +649,52 @@ const String kLocationDisclosureAcceptedKey =
 /// disclosure first, even if the foreground disclosure was already accepted.
 const String kLocationDisclosureBackgroundAcceptedKey =
     'haven.location.disclosure_background_accepted';
+
+/// SharedPreferences key (int) recording which version of the background
+/// disclosure the user last accepted.
+///
+/// Absent is version 1: every acceptance recorded before versioning was the
+/// bool [kLocationDisclosureBackgroundAcceptedKey] alone. Written last, after
+/// both bools, so a torn write reads as the older version (fail closed).
+const String kLocationDisclosureBackgroundVersionKey =
+    'haven.location.disclosure_background_version';
+
+/// SharedPreferences key (int) recording the background-disclosure version
+/// last shown in re-confirm mode, whatever the answer, so "Not now" is asked
+/// once and never again for that version.
+const String kLocationDisclosureBackgroundPromptedVersionKey =
+    'haven.location.disclosure_background_prompted_version';
+
+/// The background-disclosure version the dialog shows now: what Agree
+/// records, and the version whose acceptance lets sharing start again on
+/// iPhone without the user opening Haven (a background start by iOS).
+///
+/// Bump it on any change that widens what background sharing does while the
+/// user is not using Haven, and bump `kBgDisclosureResumeVersion` in
+/// `HavenBackgroundSessionHandler.swift` in the same commit
+/// (`scripts/ci/check_ios_background_publish.sh` check 20 holds the Swift pair
+/// equal); when the widening is Android's, also set
+/// [kAndroidBackgroundDisclosureVersion] to it.
+///
+/// 3: on iPhone sharing can start again without movement, at a background
+/// app refresh (owner decision D4, 2026-11-28).
+const int kBackgroundDisclosureVersion = 3;
+
+/// The background-disclosure version whose acceptance lets sharing start
+/// again on Android without the user opening Haven (a reboot, an update or a
+/// system restart of the foreground service).
+///
+/// Version 3 widened iPhone only: Android's disclosure and resume are what
+/// version 2 described, so an Android user who accepted it is not asked
+/// again. `HavenPrefs.BACKGROUND_DISCLOSURE_VERSION` in `ResumeRule.kt` is its
+/// twin (`check_m7_native_wake_guards.sh` 14k).
+const int kAndroidBackgroundDisclosureVersion = 2;
+
+/// SharedPreferences key recording that the Android "Allow all the time" step
+/// was shown, whatever the answer, so a decline is never asked again
+/// automatically. The settings advisory stays available.
+const String kAndroidBackgroundLocationPromptedKey =
+    'haven.android.background_location_prompted';
 
 /// SharedPreferences key storing the millisecond timestamp of the last MLS
 /// session-reclaim attempt by the background isolate.

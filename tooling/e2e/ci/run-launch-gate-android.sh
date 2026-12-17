@@ -54,7 +54,7 @@
 # # Offline, and why that is the right network
 #
 # The guest is in airplane mode with no default network, and the host's egress
-# guard rejects TCP 80/443 besides. A release build pins rustls to the bundled
+# guard drops TCP 80/443 besides. A release build pins rustls to the bundled
 # roots and production relays, so the only alternative to offline would be
 # publishing to production from CI. Offline, current onboarding stops at
 # "Couldn't finish setting up" (onboardingFinishSetupError, the reachability
@@ -101,7 +101,8 @@
 #      the picker's focus or held focus when a screen's window closed, uCrop
 #      never returned, the photo save was refused or did not show within
 #      APPLY_SECS, or was gone after a cold restart
-#   2  usage or harness: a missing input; a picker screen the selectors do
+#   2  usage or harness: a missing input; Google Play services on a device
+#      the job declared without them; a picker screen the selectors do
 #      not know (its resource ids are printed) or an activity the picker
 #      rules do not know (its component is printed); background sharing would not
 #      turn on while Android showed the battery/notification snack the
@@ -138,7 +139,8 @@
 #   run-launch-gate-android.sh <candidate-dir> <previous-dir>
 #     each dir: install.apk, app_en.arb, version_code, tag
 #     env: LAUNCH_GATE_BASELINE_DIR (optional, same layout), LAUNCH_GATE_OUT
-#          (default /tmp/launch-gate/out)
+#          (default /tmp/launch-gate/out), LAUNCH_GATE_NO_GOOGLE=1 (the device
+#          must have no Google Play services: the AOSP job)
 #   run-launch-gate-android.sh --self-test     stub adb driven by scenarios
 
 set -euo pipefail
@@ -164,6 +166,7 @@ readonly OUT_DIR="${LAUNCH_GATE_OUT:-/tmp/launch-gate/out}"
 readonly SUMMARY="${OUT_DIR}/launch-gate-summary.log"
 readonly CRASH_SUMMARY="${OUT_DIR}/crash-summary.log"
 readonly LOGSCAN_REPORT="${OUT_DIR%/*}/launch-gate-logscan.ndjson"
+readonly NO_GOOGLE="${LAUNCH_GATE_NO_GOOGLE:-}"
 
 # Bounds. The LAUNCH_GATE_* overrides exist for the self-test, whose stub device
 # answers instantly; the workflow sets none of them. Every bound is read on the
@@ -191,11 +194,13 @@ readonly SETTLE_SECS="${LAUNCH_GATE_SETTLE_SECS:-30}"
 # From MainActivity resumed after a crop to the photo on screen: the product's
 # worst case, not its usual one. A crop that outlasts the 20 s excursion grace
 # hands the session over; the save then waits up to kHandoffEndWait (10 s) for
-# the resume to end the hand-off and the open up to handoverTimeout (15 + 5 s,
-# haven/lib/src/services/mls_session_handover.dart), + 10 s of margin. A
-# shorter bound would race a correct build's slow path; the no-stall promise
-# inside the grace is the Flutter fake_async tests'. The self-test pins the sum.
-readonly APPLY_SECS="${LAUNCH_GATE_APPLY_SECS:-40}"
+# the resume to end the hand-off, and the open up to sessionYieldTimeout (5 s)
+# for the service to give the session back, then up to handoverTimeout
+# (15 + 5 s) for it to stop (haven/lib/src/services/mls_session_handover.dart),
+# + 10 s of margin. A shorter bound would race a correct build's slow path;
+# the no-stall promise inside the grace is the Flutter fake_async tests'. The
+# self-test pins the sum.
+readonly APPLY_SECS="${LAUNCH_GATE_APPLY_SECS:-45}"
 # Settings > Location > the toggle > Agree > back to Settings, a window each.
 readonly SETTINGS_SECS=$(( 5 * SCREEN_SECS ))
 # Intro -> create screen settled, before the onboarding photo round.
@@ -247,8 +252,6 @@ UPGRADE_SOURCE=0
 APP_PID=''
 PRIV=''
 API_LEVEL=0
-# Set by error_state.
-ERROR_STATE=''
 # Which keys observe() asks for: ALL_KEYS, plus the photo keys on the
 # candidate's photo and Settings screens.
 OBS_KEYSET="${ALL_KEYS}"
@@ -930,6 +933,9 @@ photo_at_map() {
   grant_read_back android.permission.POST_NOTIFICATIONS
   grant_read_back android.permission.ACCESS_FINE_LOCATION
   grant_read_back android.permission.ACCESS_COARSE_LOCATION
+  # "Allow all the time" held, so the enable shows no all-time step and opens
+  # no OS permission page over Haven, which the loop would wait out (OD-R2).
+  grant_read_back android.permission.ACCESS_BACKGROUND_LOCATION
   # No battery dialog on the enable path (background_location_manager.dart
   # asks only while the app is not exempt).
   dev shell dumpsys deviceidle whitelist "+${PKG}" >/dev/null 2>&1 || true
@@ -1030,33 +1036,6 @@ leg_upgrade() {
 # no process the boot left in an error state.
 # ---------------------------------------------------------------------------
 
-# error_state — ERROR_STATE: the first process the activity manager holds in an
-# error state, in fixed words (ui-dump.py errors): `none`,
-# `not-responding-<whose>` or `app-error-<whose>`; empty when adb brought back
-# no process list. One bounded adb read, filtered on the device to the lines
-# ui-dump.py reads.
-error_state() {
-  local out
-  ERROR_STATE=''
-  timeout "${ADB_SECS}" adb -s "${DEVICE}" shell \
-    "dumpsys activity processes | grep -E '^ACTIVITY MANAGER RUNNING PROCESSES|^  [*](APP|PERS)[*] UID |mCrashing='" \
-    > "${PRIV}/processes.txt" 2>/dev/null || true
-  out="$(python3 -I "${UI_DUMP}" errors --dumpsys "${PRIV}/processes.txt" --package "${PKG}" 2>/dev/null || true)"
-  rm -f "${PRIV}/processes.txt"
-  [[ "${out}" == 'errors '* && "${out}" != 'errors unknown' ]] || return 0
-  ERROR_STATE="${out#errors }"
-}
-
-# _error_words <state> — an ERROR_STATE value in fixed words, for a message.
-_error_words() {
-  case "$1" in
-    '') echo 'unread (adb brought back no process list)' ;;
-    none) echo 'no process in an error state' ;;
-    not-responding-*) echo "$(_pp_whose "${1#not-responding-}") process held as not responding" ;;
-    *) echo "$(_pp_whose "${1#app-error-}") process held as crashing" ;;
-  esac
-}
-
 preconditions() {
   local start spent boot locale air='' net='' close=0 closes=0
   if ! timeout "${BOOT_SECS}" adb -s "${DEVICE}" wait-for-device; then
@@ -1108,22 +1087,41 @@ preconditions() {
     fi
     air="$(timeout "${ADB_SECS}" adb -s "${DEVICE}" shell settings get global airplane_mode_on 2>/dev/null | tr -d '\r' || true)"
     net="$(timeout "${ADB_SECS}" adb -s "${DEVICE}" shell "dumpsys connectivity | grep -m1 'Active default network:'" 2>/dev/null | tr -d '\r' || true)"
-    error_state
-    case "${ERROR_STATE}" in
+    # The read photo-picker-lib.sh's pp_settle_errors waits on, inside this
+    # window because the offline reads share it.
+    pp_error_state "${DEVICE}" "${PRIV}"
+    case "${PP_ERROR_STATE}" in
       none) ;;
       '') continue ;;
       *) close=1; continue ;;
     esac
     if [[ "${air}" == 1 && "${net}" =~ Active\ default\ network:\ none$ ]]; then
       say "device ready: booted, en-US, airplane mode on, no default network, no process in an error state"
+      google_free
       gallery
       return 0
     fi
   done
   if [[ "${air}" == 1 && "${net}" =~ Active\ default\ network:\ none$ ]]; then
-    verdict 3 "no read of the activity manager's processes within ${OFFLINE_SECS} s showed none in an error state (last read: $(_error_words "${ERROR_STATE}")), after ${closes} CLOSE_SYSTEM_DIALOGS broadcast(s)"
+    verdict 3 "no read of the activity manager's processes within ${OFFLINE_SECS} s showed none in an error state (last read: $(pp_error_words "${PP_ERROR_STATE}")), after ${closes} CLOSE_SYSTEM_DIALOGS broadcast(s)"
   fi
   verdict 3 "the device did not go offline within ${OFFLINE_SECS} s (airplane_mode_on='${air:-}', '${net:-no default-network line}')"
+}
+
+# google_free — with LAUNCH_GATE_NO_GOOGLE=1, a device with no Google Play
+# services or Play Store, as a de-Googled phone has none: a job that declares
+# such a device and boots a Google image would prove nothing it claims. The
+# package list stays in memory, never printed.
+google_free() {
+  local pkgs
+  [[ "${NO_GOOGLE}" == 1 ]] || return 0
+  pkgs="$(dev shell pm list packages 2>/dev/null | tr -d '\r' || true)"
+  grep -q '^package:' <<<"${pkgs}" \
+    || verdict 3 "pm list packages named no package, so whether Google Play services is installed is unknown"
+  if grep -qxE 'package:(com\.google\.android\.gms|com\.android\.vending)' <<<"${pkgs}"; then
+    verdict 2 "the job declares a device without Google Play services (LAUNCH_GATE_NO_GOOGLE=1) and booted one with them: its system image is not the AOSP one"
+  fi
+  say "no Google Play services or Play Store on the device"
 }
 
 # gallery — the API level the picker rules depend on, and the two photos the
@@ -1216,7 +1214,7 @@ finish() {
 # deadline is a count of device calls and every verdict comes from what the
 # stub shows, never from how fast this machine runs it.
 # ---------------------------------------------------------------------------
-readonly SELF_TEST_FIXTURES=147
+readonly SELF_TEST_FIXTURES=160
 readonly ST_NAME='Quiet Wanderer Fixture'
 # What a picker thumbnail's description says in the stub: a date, which no
 # transcript or summary may carry.
@@ -1232,6 +1230,9 @@ echo $(( $(cat "${S}/clock") + ${STUB_TICK:-1} )) > "${S}/clock"
 [[ "${1:-}" == -s ]] && shift 2
 if [[ -f "${S}/offline" ]]; then echo "error: device offline" >&2; exit 1; fi
 PKG=com.oblivioustech.haven
+# The MediaProvider module as Google ships it; STUB_AOSP_PICKER, as AOSP builds it.
+MP=com.google.android.providers.media.module
+[[ -z "${STUB_AOSP_PICKER:-}" ]] || MP=com.android.providers.media.module
 # STUB_BOOT_DIALOG=<title>: an error dialog the boot raised before the gate set
 # hide_error_dialogs, in front of every screen and holding input focus until
 # CLOSE_SYSTEM_DIALOGS (never, with STUB_BOOT_DIALOG_STUCK). The activity
@@ -1255,14 +1256,14 @@ pnode() { # <pkg> <resource-id> <desc> <bounds>
 picker_pkg() {
   case "${STUB_PICKER_COMPONENT:-photopicker}" in
     documentsui) echo com.google.android.documentsui ;;
-    *) echo com.google.android.providers.media.module ;;
+    *) echo "${MP}" ;;
   esac
 }
 picker_rid() {
   [[ -z "${STUB_PICKER_UNKNOWN:-}" ]] || { echo "$(picker_pkg):id/unknown_grid_item"; return; }
   case "${STUB_PICKER_COMPONENT:-photopicker}" in
     documentsui) echo com.google.android.documentsui:id/icon_thumb ;;
-    *) echo com.google.android.providers.media.module:id/icon_thumbnail ;;
+    *) echo "${MP}:id/icon_thumbnail" ;;
   esac
 }
 # The activity a screen is.
@@ -1271,9 +1272,9 @@ component_of() {
   case "$1" in
     picker) case "${STUB_PICKER_COMPONENT:-photopicker}" in
         documentsui) c='com.google.android.documentsui/com.android.documentsui.picker.PickActivity' ;;
-        getcontent) c='com.google.android.providers.media.module/com.android.providers.media.photopicker.PhotoPickerGetContentActivity' ;;
+        getcontent) c="${MP}/com.android.providers.media.photopicker.PhotoPickerGetContentActivity" ;;
         unknown) c='com.android.photopicker/com.android.photopicker.MainActivity' ;;
-        *) c='com.google.android.providers.media.module/com.android.providers.media.photopicker.PhotoPickerActivity' ;;
+        *) c="${MP}/com.android.providers.media.photopicker.PhotoPickerActivity" ;;
       esac ;;
     ucrop) c="${PKG}/com.yalantis.ucrop.UCropActivity" ;;
   esac
@@ -1667,6 +1668,11 @@ case "${cmd}" in
   "dumpsys package ${PKG} | grep -m1 versionCode=") echo "    versionCode=$(get vc) minSdk=24 targetSdk=35" ;;
   "logcat -d | grep -c logscan-plant-") echo "${STUB_PLANTS:-0}" ;;
   "getprop ro.build.version.sdk") echo "${STUB_API:-34}" ;;
+  # An AOSP image's packages; STUB_GMS adds Google Play services, STUB_PM_SILENT
+  # names none.
+  "pm list packages") [[ -n "${STUB_PM_SILENT:-}" ]] && exit 0
+    printf 'package:%s\n' android com.android.systemui com.android.launcher3 com.android.providers.media.module "${PKG}"
+    [[ -z "${STUB_GMS:-}" ]] || echo package:com.google.android.gms ;;
   "touch -t "*|"content call "*) : ;;
   "dumpsys activity activities")
     if [[ -n "$(get bounce)" ]]; then
@@ -1676,6 +1682,8 @@ case "${cmd}" in
   "date +%s && logcat -d -b events -v epoch") echo "${STUB_NOW:-1000}"; cat "${S}/events.log" ;;
   "dumpsys input") focus_dump ;;
   "input keyevent 4") keyevent ;;
+  # STUB_BG_GRANTED: the background-location grant alone does not read back.
+  "dumpsys package ${PKG} | grep -c 'android.permission.ACCESS_BACKGROUND_LOCATION: granted=true'") echo "${STUB_BG_GRANTED:-${STUB_GRANTED:-1}}" ;;
   "dumpsys package ${PKG} | grep -c 'android.permission."*": granted=true'") echo "${STUB_GRANTED:-1}" ;;
   "dumpsys deviceidle whitelist +${PKG}") echo "Added: ${PKG}" ;;
   "dumpsys deviceidle whitelist | grep -c ',${PKG},'") echo 1 ;;
@@ -1916,8 +1924,11 @@ print(json.dumps({k[0]: "Get Started", k[1]: "Create My Identity", k[2]: "Not no
   _scenario "an error dialog the boot left in front is closed before the first leg" 0 setup-held map \
     "STUB_BOOT_DIALOG=Application Not Responding: com.google.android.apps.nexuslauncher"
   ran=$(( ran + 1 ))
-  if sed -n '/settings get global hide_error_dialogs/,$p' "${tmp}/stub/calls" \
-      | grep -qxF -- '-s emulator-5554 shell am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS'; then
+  # One process, not `sed | grep -q`: grep -q exits at the match, and under
+  # pipefail the SIGPIPE that then ends sed failed this check at random.
+  if awk -v want='-s emulator-5554 shell am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS' \
+      'index($0, "settings get global hide_error_dialogs") { after = 1 } after && $0 == want { found = 1; exit } END { exit !found }' \
+      "${tmp}/stub/calls"; then
     echo "  PASS …by CLOSE_SYSTEM_DIALOGS, once hide_error_dialogs reads back 1"
   else echo "  FAIL CLOSE_SYSTEM_DIALOGS never reached the device after hide_error_dialogs read back 1" >&2; fails=1; fi
   _scenario "an error dialog CLOSE_SYSTEM_DIALOGS does not close is infrastructure, before any leg" 3 setup-held map \
@@ -1966,6 +1977,43 @@ print(json.dumps({k[0]: "Get Started", k[1]: "Create My Identity", k[2]: "Not no
   # (41) The device not in the state the gate needs.
   _scenario "a device that is not en-US is infrastructure" 3 setup-held map STUB_LOCALE=fr-FR
   _scenario "a device that will not go offline is infrastructure" 3 setup-held map STUB_AIRPLANE_STUCK=1
+  # The AOSP job's device has no Google Play services, and the gate checks it
+  # has none before any leg; every leg then runs there, both photo rounds
+  # through the MediaProvider module as AOSP builds it.
+  _scenario "a device without Google Play services passes the AOSP job's precondition and every leg" 0 setup-held map LAUNCH_GATE_NO_GOOGLE=1 STUB_AOSP_PICKER=1
+  _has "…said so" "no Google Play services or Play Store on the device"
+  _has "…and both photo rounds applied through the AOSP-built Photo Picker, by its thumbnail id" "photo: onboarding=ok map=ok picker=photopicker-rid ucrop=rid"
+  _scenario "Google Play services on the AOSP job's device is a harness failure, before any leg" 2 setup-held map LAUNCH_GATE_NO_GOOGLE=1 STUB_GMS=1
+  _has "…named as such" "the job declares a device without Google Play services (LAUNCH_GATE_NO_GOOGLE=1) and booted one with them"
+  _has "…and no leg ran" "legs passed: none"
+  _scenario "a package list the device does not give is infrastructure" 3 setup-held map LAUNCH_GATE_NO_GOOGLE=1 STUB_PM_SILENT=1
+  _scenario "a LAUNCH_GATE_NO_GOOGLE that is neither 1 nor unset is a usage error" 2 setup-held map LAUNCH_GATE_NO_GOOGLE=true
+  _lacks "…the device is never asked" "device ready"
+  # The workflow declares the no-Google device exactly where it boots AOSP's
+  # `default` image and nowhere else, and keeps one such job and one Google
+  # image job: dropping either image is a decision, never an edit's accident.
+  ran=$(( ran + 1 ))
+  local wf_pairs
+  wf_pairs="$(awk '
+    /^  [A-Za-z0-9_-]+:[[:space:]]*$/ { if (job != "") print job, tgt, ng; job = $1; tgt = "-"; ng = 0; next }
+    job != "" && /^          target: / { t = $2; tgt = (tgt == "-" || tgt == t) ? t : "mixed" }
+    job != "" && /^      LAUNCH_GATE_NO_GOOGLE: "1"$/ { ng = 1 }
+    END { if (job != "") print job, tgt, ng }
+  ' "${SCRIPT_DIR}/../../../.github/workflows/launch-gate-android.yml" | awk '$2 != "-"')"
+  if grep -q ' default 1$' <<<"${wf_pairs}" && grep -q ' google_apis 0$' <<<"${wf_pairs}" \
+     && ! grep -Evq ' (default 1|google_apis 0)$' <<<"${wf_pairs}"; then
+    echo "  PASS launch-gate-android.yml declares the no-Google device on its AOSP job only, and keeps one AOSP and one Google image job"
+  else
+    printf '  FAIL launch-gate-android.yml: every emulator job must boot one target, google_apis without LAUNCH_GATE_NO_GOOGLE or default with it, and at least one of each must remain (docs/LAUNCH_GATE.md says why each image runs) (job target declared):\n%s\n' "${wf_pairs:-<no emulator job found>}" >&2; fails=1
+  fi
+  # The AOSP image's Photo Picker is the MediaProvider module AOSP builds
+  # (packages/providers/MediaProvider's manifest package), without Google's
+  # rename: the same rules must know it as the Photo Picker on API 33+.
+  ran=$(( ran + 1 ))
+  if _pp_is_picker com.android.providers.media.module/com.android.providers.media.photopicker.PhotoPickerActivity 34 \
+     && ! _pp_is_other_picker com.android.providers.media.module/com.android.providers.media.photopicker.PhotoPickerActivity; then
+    echo "  PASS the AOSP-built Photo Picker is the Photo Picker to the picker rules"
+  else echo "  FAIL the AOSP-built Photo Picker is not recognised as the Photo Picker" >&2; fails=1; fi
   # (43) Deadlines run on the injected clock, not this machine's: a device
   #      whose every call outlasts a screen's window stalls at the first one.
   _scenario "a device slower than a screen's window is a stall at the first screen" 1 setup-held map STUB_TICK=100
@@ -1977,15 +2025,18 @@ print(json.dumps({k[0]: "Get Started", k[1]: "Create My Identity", k[2]: "Not no
   # The bound after a crop is the product's worst case, pinned to the Dart
   # constants it is derived from.
   ran=$(( ran + 1 ))
-  local handover drain after endwait
+  local handover drain after endwait yield
   handover="${SCRIPT_DIR}/../../../haven/lib/src/services/mls_session_handover.dart"
   drain="$(sed -nE 's/^const int _teardownDrainBudgetSecs = ([0-9]+);/\1/p' "${handover}")"
   after="$(sed -nE 's/^const int _teardownAfterDrainSecs = ([0-9]+);/\1/p' "${handover}")"
   endwait="$(sed -nE 's/^const Duration kHandoffEndWait = Duration\(seconds: ([0-9]+)\);/\1/p' "${handover}")"
-  if [[ -n "${drain}" && -n "${after}" && -n "${endwait}" ]] && (( ${LAUNCH_GATE_APPLY_SECS:-40} == drain + after + endwait + 10 )); then
-    echo "  PASS APPLY_SECS is handoverTimeout + kHandoffEndWait + 10 s, read from mls_session_handover.dart"
+  # The yield wait is the after-drain seconds again, and must stay written so.
+  yield=""
+  if grep -qxF 'const Duration sessionYieldTimeout = Duration(seconds: _teardownAfterDrainSecs);' "${handover}"; then yield="${after}"; fi
+  if [[ -n "${drain}" && -n "${after}" && -n "${endwait}" && -n "${yield}" ]] && (( ${LAUNCH_GATE_APPLY_SECS:-45} == yield + drain + after + endwait + 10 )); then
+    echo "  PASS APPLY_SECS is sessionYieldTimeout + handoverTimeout + kHandoffEndWait + 10 s, read from mls_session_handover.dart"
   else
-    echo "  FAIL APPLY_SECS (${LAUNCH_GATE_APPLY_SECS:-40}) is not handoverTimeout (${drain:-?} + ${after:-?}) + kHandoffEndWait (${endwait:-?}) + 10" >&2; fails=1
+    echo "  FAIL APPLY_SECS (${LAUNCH_GATE_APPLY_SECS:-45}) is not sessionYieldTimeout (${yield:-?}) + handoverTimeout (${drain:-?} + ${after:-?}) + kHandoffEndWait (${endwait:-?}) + 10" >&2; fails=1
   fi
   _scenario "a photo save refused after the crop is a product failure (root cause A)" 1 setup-held map STUB_PHOTO_REFUSED=1
   _has "…named as the hand-off class" "the photo save was refused after the crop (avatarPickerUpdateError)"
@@ -2059,6 +2110,8 @@ print(json.dumps({k[0]: "Get Started", k[1]: "Create My Identity", k[2]: "Not no
   _has "…named as such" "background sharing did not turn on through Settings > Location"
   _scenario "a permission grant that does not read back is infrastructure" 3 setup-held map STUB_GRANTED=0
   _has "…naming the permission" "pm grant POST_NOTIFICATIONS did not read back as granted"
+  _scenario "background sharing is enabled only over a read-back \"Allow all the time\" grant" 3 setup-held map STUB_BG_GRANTED=0
+  _has "…naming it" "pm grant ACCESS_BACKGROUND_LOCATION did not read back as granted"
   ARB_CAND="$(python3 -I -c 'import json,sys; d=json.loads(sys.argv[1]); d.pop("photoHeaderEditPhoto"); print(json.dumps(d))' "${arb_now}")" \
     _scenario "a candidate ARB without a photo label is a usage error" 2 setup-held map
   _scenario "the create screen reporting a photo it could not save is a product failure" 1 setup-held map STUB_ONB_NOT_SAVED=1
@@ -2095,6 +2148,7 @@ main() {
   PRIV="$(mktemp -d)"
   chmod 0700 "${PRIV}"
   trap finish EXIT
+  [[ -z "${NO_GOOGLE}" || "${NO_GOOGLE}" == 1 ]] || verdict 2 "LAUNCH_GATE_NO_GOOGLE is '${NO_GOOGLE}', neither 1 nor unset"
   for d in "${cand}" "${prev}" ${base:+"${base}"}; do
     for k in install.apk app_en.arb version_code tag; do
       [[ -s "${d}/${k}" ]] || verdict 2 "'${d}' has no ${k}"

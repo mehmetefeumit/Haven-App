@@ -43,6 +43,7 @@ import 'package:haven/src/services/nostr_relay_service.dart';
 import 'package:haven/src/services/publish_stagger.dart'
     show kMaxCirclesPerAccount;
 import 'package:haven/src/services/relay_service.dart';
+import 'package:haven/src/utils/startup_timeline.dart';
 
 /// Function type for keyring store initialization.
 ///
@@ -66,10 +67,13 @@ class NostrCircleService implements CircleService {
     Future<List<int>> Function()? identitySecretBytesProvider,
     Future<HandoverOutcome> Function(String dataDir)? sessionHandover,
     Future<bool> Function(String dataDir)? isSessionLive,
+    Future<bool> Function(String dataDir, Duration bound)? waitForRelease,
     Future<ForceReleaseOutcomeFfi> Function()? forceReleaseLiveSession,
     bool Function()? isForegrounded,
     CircleChangeDriver? changeDriver,
     Future<void> Function()? settleForeground,
+    Future<CircleNamesPreviewFfi> Function({required String dataDir})?
+    circleNamesReader,
   }) : _relayService = relayService,
        _changeDriver =
            changeDriver ??
@@ -77,9 +81,11 @@ class NostrCircleService implements CircleService {
                ? relayService as CircleChangeDriver
                : null),
        _appInFront = appIsResumed,
+       _readCircleNames = circleNamesReader ?? frb_api.circleNamesPreview,
        _settleForeground = settleForeground,
        _sessionHandover = sessionHandover,
        _isSessionLive = isSessionLive,
+       _waitForRelease = waitForRelease,
        _forceReleaseLiveSession = forceReleaseLiveSession,
        _isForegrounded = isForegrounded ?? appIsForegrounded,
        _dataDirectoryProvider =
@@ -130,11 +136,13 @@ class NostrCircleService implements CircleService {
        // it here would give that isolate a second, ungated route to the same
        // call.
        _isSessionLive = null,
+       _waitForRelease = null,
        _forceReleaseLiveSession = null,
        // Never consulted: the pause-time handoff is a UI-isolate concern and
        // this constructor's service never calls `initialize()` (the manager is
        // already open, and `releaseForHandoff` is never called on it).
        _isForegrounded = appIsForegrounded,
+       _readCircleNames = frb_api.circleNamesPreview,
        _manager = injectedManager,
        _initialized = true;
 
@@ -193,10 +201,18 @@ class NostrCircleService implements CircleService {
   /// the text Haven interpolates into relay errors) a lever on this decision.
   final Future<bool> Function(String dataDir)? _isSessionLive;
 
+  /// The registry's own release notification, bounded in Rust — see
+  /// [untilSessionReleased]. Null where no handoff is made.
+  final Future<bool> Function(String dataDir, Duration bound)? _waitForRelease;
+
   /// Drops the process-global live-sync session's manager `Arc`s. Null for
   /// every service that is not the UI isolate's own — see
   /// [_forceReleaseOrphanedSession] for why only that one may call it.
   final Future<ForceReleaseOutcomeFfi> Function()? _forceReleaseLiveSession;
+
+  /// Reads the circle names from the store, without the session.
+  final Future<CircleNamesPreviewFfi> Function({required String dataDir})
+  _readCircleNames;
 
   /// Whether the app is currently foregrounded. Consulted only while
   /// [_handedOff] holds — see [releaseForHandoff] for why the handoff must
@@ -259,6 +275,9 @@ class NostrCircleService implements CircleService {
   /// Completed, and cleared, whenever [_handedOff] is — see
   /// [untilHandoffEnded].
   Completer<void>? _handoffEnded;
+
+  /// The open that was in flight at the last [releaseForHandoff], if any.
+  Future<void>? _openingAtHandoff;
 
   void _endHandoff() {
     _handedOff = false;
@@ -332,6 +351,10 @@ class NostrCircleService implements CircleService {
   /// So this latches [_handedOff] as well as releasing, and the latch is what
   /// makes the handoff hold. It expires on the way back up ([_handoffHolds]).
   ///
+  /// Nor is the guard always free when this returns: a call already sent on
+  /// the handle keeps it until that call returns. [untilSessionReleased] is
+  /// what says it is free.
+  ///
   /// # In-flight initialisation
   ///
   /// An `initialize()` suspended on its awaited open adopts its handle AFTER
@@ -346,6 +369,7 @@ class NostrCircleService implements CircleService {
     // answer to the second is "not until we are foregrounded again" in every
     // case below.
     _handedOff = true;
+    _openingAtHandoff = _initCompleter?.future;
     if (_initCompleter != null) {
       debugPrint('[CircleService] handoff: init in flight, adopt will refuse');
       return false;
@@ -362,6 +386,36 @@ class NostrCircleService implements CircleService {
     return true;
   }
 
+  /// Answers whether the session [releaseForHandoff] gave away is free in the
+  /// registry within [within] — at once when it already is — and `false` when
+  /// that cannot be asked or [within] passes first.
+  ///
+  /// The release frees nothing while a call already sent on the handle is
+  /// running: each holds the manager, and with it the guard, until it
+  /// returns. An open in flight at the release is waited out first, because
+  /// until it has refused its adoption and disposed what it opened, a registry
+  /// read before its acquire would answer "free" for a guard about to be
+  /// taken.
+  Future<bool> untilSessionReleased({required Duration within}) async {
+    final waitForRelease = _waitForRelease;
+    if (waitForRelease == null) return false;
+    Future<bool> free() async {
+      final dataDir = await _dataDirectoryProvider.getDataDirectory();
+      try {
+        await _openingAtHandoff;
+      } on Object {
+        // Refused or failed, it holds nothing now: the registry says the rest.
+      }
+      return waitForRelease(dataDir, within);
+    }
+
+    try {
+      return await free().timeout(within, onTimeout: () => false);
+    } on Object {
+      return false;
+    }
+  }
+
   /// Initializes the circle manager with persistent storage.
   ///
   /// Must be called before any other methods.
@@ -370,9 +424,7 @@ class NostrCircleService implements CircleService {
   Future<void> initialize() {
     // M10: refuse to (re-)open after a logout wipe — see [_wiped].
     if (_wiped) {
-      return Future.error(
-        const CircleServiceException('circle service was wiped'),
-      );
+      return Future.error(const CircleServiceWipedException());
     }
     // The session belongs to the foreground service until we are foregrounded
     // again — see [releaseForHandoff]. Fail closed rather than re-opening: one
@@ -473,7 +525,7 @@ class NostrCircleService implements CircleService {
         _initCompleter = null;
         completer.completeError(
           _wiped
-              ? const CircleServiceException('circle service was wiped')
+              ? const CircleServiceWipedException()
               : const SessionHandedOffException(),
         );
         return;
@@ -485,6 +537,8 @@ class NostrCircleService implements CircleService {
       _manager = manager;
       _initialized = true;
       _initCompleter = null;
+      markStartup(StartupStage.sessionOpened);
+      markSessionOpenTimings(manager.sessionOpenTimings);
       completer.complete();
       _nextOpen?.complete();
       _nextOpen = null;
@@ -546,8 +600,10 @@ class NostrCircleService implements CircleService {
   /// it would destroy live receive for a foreground that was working.
   ///
   /// Reads the registry again rather than trusting the handover's earlier
-  /// answer: that answer is a snapshot from before the service was stopped and
-  /// polled, and a lever this destructive is not spent on a stale one.
+  /// answer: that answer is a snapshot from before the service was asked for
+  /// the session (Android), then stopped, and the registry's release
+  /// notification waited on, and a lever this destructive is not spent on a
+  /// stale one.
   Future<bool> _forceReleaseOrphanedSession(String dataDir) async {
     final readRegistry = _isSessionLive;
     final forceRelease = _forceReleaseLiveSession;
@@ -674,6 +730,7 @@ class NostrCircleService implements CircleService {
         CircleEngineStateFfi.live => CircleEngineState.live,
         CircleEngineStateFfi.quarantined => CircleEngineState.quarantined,
         CircleEngineStateFfi.disbanded => CircleEngineState.disbanded,
+        CircleEngineStateFfi.removed => CircleEngineState.removed,
         CircleEngineStateFfi.unrecoverable => CircleEngineState.unrecoverable,
       },
     );
@@ -787,6 +844,9 @@ class NostrCircleService implements CircleService {
         }
         if (outcome.refusal == RefusalFfi.noLocationRelay) {
           throw const CircleNoLocationRelayException();
+        }
+        if (outcome.refusal == RefusalFfi.circleFull) {
+          throw const CircleFullException();
         }
         throw const CircleServiceException('Failed to create circle');
       }
@@ -1137,6 +1197,9 @@ class NostrCircleService implements CircleService {
       );
       if (outcome.refusal == RefusalFfi.missingWelcomeRelays) {
         throw const CircleInviteesUnreachableException();
+      }
+      if (outcome.refusal == RefusalFfi.circleFull) {
+        throw const CircleFullException();
       }
       return AddMemberResult(
         delivery: _delivered(outcome),
@@ -1568,6 +1631,65 @@ class NostrCircleService implements CircleService {
     } on Object catch (e) {
       debugPrint('Failed to reset sync cursors: ${e.runtimeType}');
       throw const CircleServiceException('Failed to reset sync cursors');
+    }
+  }
+
+  @override
+  Future<StoredCircleSelection> circleSelection() async {
+    try {
+      // A wiped service is refused here, by the latch.
+      final manager = await _ensureInitialized();
+      final stored = await manager.circleSelection();
+      final id = stored.mlsGroupId;
+      return switch (stored.state) {
+        CircleSelectionStateFfi.neverChosen => const CircleNeverChosen(),
+        CircleSelectionStateFfi.noCircle => const NoCircleChosen(),
+        CircleSelectionStateFfi.circle =>
+          id == null
+              ? const CircleSelectionUnknown()
+              : CircleChosen(id.toList()),
+      };
+    } on Object catch (e) {
+      debugPrint('Failed to read the circle selection: ${e.runtimeType}');
+      return const CircleSelectionUnknown();
+    }
+  }
+
+  @override
+  Future<CircleSelectionWrite> setCircleSelection(List<int>? mlsGroupId) async {
+    try {
+      final manager = await _ensureInitialized();
+      final outcome = await manager.setCircleSelection(
+        mlsGroupId: mlsGroupId == null ? null : Uint8List.fromList(mlsGroupId),
+      );
+      return switch (outcome) {
+        CircleSelectionOutcomeFfi.stored => CircleSelectionWrite.stored,
+        CircleSelectionOutcomeFfi.unknownCircle =>
+          CircleSelectionWrite.unknownCircle,
+      };
+    } on Object catch (e) {
+      debugPrint('Failed to store the circle selection: ${e.runtimeType}');
+      return CircleSelectionWrite.notStored;
+    }
+  }
+
+  @override
+  Future<CircleNamesPreview> circleNamesPreview() async {
+    // A wiped service names nothing: the store still on disk is being
+    // deleted, and may be the previous identity's.
+    if (_wiped) return const CircleNamesUnknown();
+    try {
+      // The store's key is read from the keyring; none is created there.
+      await _keyringInitializer();
+      final dataDir = await _dataDirectoryProvider.getDataDirectory();
+      if (_wiped) return const CircleNamesUnknown();
+      final preview = await _readCircleNames(dataDir: dataDir);
+      // Asked again: a logout can latch while the read is out.
+      if (_wiped || !preview.known) return const CircleNamesUnknown();
+      return CircleNamesKnown(preview.names, selected: preview.selected);
+    } on Object catch (e) {
+      debugPrint('Failed to preview the circle names: ${e.runtimeType}');
+      return const CircleNamesUnknown();
     }
   }
 

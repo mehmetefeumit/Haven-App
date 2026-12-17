@@ -266,7 +266,7 @@ impl StabilityWindow {
 /// deadline.
 ///
 /// The deadline is [`bounds::quiescence`] for `recovery` — never a number this
-/// function chose — so a red result reads "expected within the reconnect ladder
+/// function chose — so a red result reads "expected within the re-dial
 /// plus the settle window, observed longer". Each pass drains the devices' buses
 /// first, because a delivery nobody folded is a delivery the ledgers under-count
 /// and a fingerprint that keeps moving for a reason no term can name.

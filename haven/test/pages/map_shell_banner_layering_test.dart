@@ -29,8 +29,8 @@
 ///
 /// ## Why a composed harness rather than pumping MapShell
 ///
-/// `MapPage` calls `HavenCore.newInstance()` across the Rust FFI in
-/// `initState`, so `MapShell` cannot be pumped in `flutter test` (CLAUDE.md).
+/// `MapShell`'s start-up reaches the Rust bridge, so it cannot be pumped in
+/// `flutter test` (CLAUDE.md).
 /// The layering is therefore expressed as `MapShell.buildLayers`, a pure static
 /// that `MapShell.build` itself calls, and these tests hand it the REAL banner
 /// slot and the REAL `CirclesBottomSheet` at the REAL offsets. Only the map

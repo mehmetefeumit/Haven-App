@@ -1,12 +1,19 @@
 #!/usr/bin/env bash
+# shellcheck disable=SC2034  # the GN_* results are read by the sourcing scripts
 #
-# The guest-network predicates of the Android lane runners. SOURCED, never run.
+# The guest network of the Android lane runners. SOURCED, never run.
 #
 # One definition, because both runners that turn the emulator's Wi-Fi off
-# (run-single-avd-scenario.sh, run-kp-rotation.sh) decide from these whether
-# there is another network to keep, and a parser corrected in one and not the
-# other would have them disagree about the same routing table. Pure text
-# inspection: nothing here takes a device, and both runners' --self-test pin it.
+# (run-single-avd-scenario.sh, run-kp-rotation.sh) decide from these predicates
+# whether there is another network to keep, and a parser corrected in one and
+# not the other would have them disagree about the same routing table. The
+# predicates are pure text inspection and take no device.
+#
+# Below them, the two steps that do take one: guest_net_settle, the settle
+# every runner that drives behind the egress guard runs before its drive
+# (run-single-avd-scenario.sh, run-b6-location-provider-toggle.sh), and
+# guest_net_reach, a TCP connect from the guest. The runners' --self-tests pin
+# all of it.
 
 # wifi_is_off <settings-output> — exit 0 iff the guest reports Wi-Fi OFF.
 #
@@ -140,10 +147,13 @@ guest_can_route_to() {
 # -----------------------------------------------------------------
 # THE SETTLED GUEST NETWORK: one network is not yet a network that stays.
 #
-# The egress guard (setup-network-guard.sh) REJECTs the host's outbound TCP
+# The egress guard (setup-network-guard.sh) blocks the host's outbound TCP
 # 80/443, and SLIRP carries the guest's traffic through host sockets, so once
 # it is installed (after boot, when cellular has already validated) every
-# NetworkMonitor probe fails and the network drops to unvalidated. Telephony's
+# NetworkMonitor probe fails and the network drops to unvalidated. The runs
+# below were refused with a reset; since 2026-12-12 the guard drops, so each
+# probe fails only at its own timeout and the ninth failure comes later still,
+# the same escalation more slowly. Telephony's
 # DataStallRecoveryManager reads a validated mobile network going unvalidated
 # as a data stall and escalates: a data-call refresh at once, then, at the first
 # validation failure 180 s or more later, a CLEANUP that tears the data network
@@ -223,4 +233,208 @@ guest_net_settled() {
   # SIGPIPE upstream, and the negation would read that as "no other network".
   others="$(grep -vE "^net ${def} " <<<"${summary}" || true)"
   ! grep -qE '^net .* internet=1 ' <<<"${others}"
+}
+
+# =================================================================
+# THE SETTLE, driven: the state above, established on a device.
+#
+# Why each step is there is run-single-avd-scenario.sh's guest-network note
+# (Wi-Fi's racy default route, cellular that never registers) and the section
+# above (the egress guard and telephony's data-stall recovery). One sequence
+# for every runner, so a correction reaches them all.
+
+# The bounds, in seconds: a route outside Wi-Fi to appear (cellular coming up),
+# Wi-Fi and mobile data to go down together, and a validated default network
+# after `svc data enable` (both observed replacements took 3.05 s from teardown
+# to CONNECTED).
+readonly GUEST_NET_TIMEOUT_SECS="${GUEST_NET_TIMEOUT_SECS:-120}"
+readonly GUEST_NET_DOWN_SECS="${GUEST_NET_DOWN_SECS:-20}"
+readonly NET_SETTLE_SECS="${NET_SETTLE_SECS:-16}"
+
+# What guest_net_restore puts back: captive_portal_mode as the guest had it
+# before the settle changed it (empty until then), and 1 while the settle holds
+# mobile data down — a run that dies there would leave the next target of a
+# multi-target caller with no route, failing for our cause.
+GN_CAPTIVE_PREV=""
+GN_DATA_OFF_PENDING=0
+
+# guest_net_routes <device> — the guest's /proc/net/route. `|| true`d because
+# adb itself fails while the device is still settling ("device offline"); an
+# unreadable table is simply not-ready, which guest_can_route_to reports.
+guest_net_routes() {
+  adb -s "$1" shell cat /proc/net/route 2>&1 | tr -d '\r' || true
+}
+
+# guest_net_read <device> — guest_net_summary of the guest's ConnectivityService.
+guest_net_read() {
+  guest_net_summary "$(adb -s "$1" shell dumpsys connectivity 2>&1 || true)"
+}
+
+_gn_setting() {  # <device> <name> — one global setting, first line
+  adb -s "$1" shell settings get global "$2" 2>/dev/null | tr -d '\r' | head -n 1 || true
+}
+
+# guest_net_settle <device> <relay-ipv4> — bring the guest to the settled state.
+#
+#   0  settled; GN_SETTLED_NET is the default network's id.
+#   1  a step did not take; GN_MSG says which, in fixed words. Infrastructure.
+#   2  no route outside Wi-Fi covered <relay-ipv4> within GUEST_NET_TIMEOUT_SECS
+#      (cellular never came up); nothing was changed, so Wi-Fi is still the
+#      guest's one network — disabling it would leave none.
+#
+# GN_STATE is the last guest_net_summary read. READ BACK, NEVER ASSUMED: `svc`
+# and `settings put` exit 0 whether or not they took effect.
+guest_net_settle() {
+  local device="$1" ip="$2" cellular=0 route_waited=0 down_waited=0 settle_waited=0 wifi_on mode
+  GN_MSG=""
+  GN_STATE=""
+  GN_SETTLED_NET=""
+  echo "Waiting for a non-Wi-Fi guest route to ${ip} on ${device} (up to ${GUEST_NET_TIMEOUT_SECS}s)..."
+  while (( route_waited < GUEST_NET_TIMEOUT_SECS )); do
+    if guest_can_route_to "$(guest_net_routes "${device}")" "${ip}" 'wlan*'; then
+      cellular=1
+      break
+    fi
+    sleep 2
+    route_waited=$(( route_waited + 2 ))
+  done
+  if (( cellular == 0 )); then
+    GN_MSG="no route outside Wi-Fi covered the relay within ${GUEST_NET_TIMEOUT_SECS}s"
+    return 2
+  fi
+  echo "A non-Wi-Fi route covers ${ip} after ${route_waited}s;" \
+       "disabling guest Wi-Fi on ${device} and replacing the cellular network" \
+       "with one that stays..."
+  GN_CAPTIVE_PREV="$(_gn_setting "${device}" captive_portal_mode)"
+  adb -s "${device}" shell settings put global captive_portal_mode 0 >/dev/null 2>&1 || true
+  mode="$(_gn_setting "${device}" captive_portal_mode)"
+  if [[ "${mode}" != 0 ]]; then
+    GN_MSG="captive_portal_mode read back '${mode:-<unreadable>}', not 0, so the next network would probe through the egress guard and fail validation."
+    return 1
+  fi
+  adb -s "${device}" shell svc wifi disable >/dev/null 2>&1 || true
+  GN_DATA_OFF_PENDING=1
+  adb -s "${device}" shell svc data disable >/dev/null 2>&1 || true
+  wifi_on="$(_gn_setting "${device}" wifi_on)"
+  GN_STATE="$(guest_net_read "${device}")"
+  while (( down_waited < GUEST_NET_DOWN_SECS )) \
+        && ! { wifi_is_off "${wifi_on}" && guest_net_is_down "${GN_STATE}"; }; do
+    sleep 2
+    down_waited=$(( down_waited + 2 ))
+    wifi_on="$(_gn_setting "${device}" wifi_on)"
+    GN_STATE="$(guest_net_read "${device}")"
+  done
+  if ! wifi_is_off "${wifi_on}" || ! guest_net_is_down "${GN_STATE}"; then
+    GN_MSG="within ${GUEST_NET_DOWN_SECS}s of disabling Wi-Fi and mobile data the guest did not reach no-network (wifi_on=${wifi_on:-<unreadable>})."
+    return 1
+  fi
+  echo "  Wi-Fi off (wifi_on=0) and no network left after ${down_waited}s; re-enabling mobile data..."
+  adb -s "${device}" shell svc data enable >/dev/null 2>&1 || true
+  GN_DATA_OFF_PENDING=0
+  GN_STATE="$(guest_net_read "${device}")"
+  while (( settle_waited < NET_SETTLE_SECS )) && ! guest_net_settled "${GN_STATE}"; do
+    sleep 2
+    settle_waited=$(( settle_waited + 2 ))
+    GN_STATE="$(guest_net_read "${device}")"
+  done
+  if ! guest_net_settled "${GN_STATE}"; then
+    GN_MSG="within ${NET_SETTLE_SECS}s of re-enabling mobile data the default network was not a validated cellular network alone."
+    return 1
+  fi
+  GN_SETTLED_NET="$(sed -n 's/^default //p' <<<"${GN_STATE}")"
+  echo "GUEST-NET-SETTLED: the drive starts on default network ${GN_SETTLED_NET}" \
+       "(cellular, validated, the only internet network) after ${settle_waited}s."
+}
+
+# guest_net_restore <device> — undo what guest_net_settle left owed: mobile data
+# it was holding down, and the probing setting it changed. For a caller's EXIT
+# trap; best-effort.
+guest_net_restore() {
+  if (( GN_DATA_OFF_PENDING == 1 )); then
+    adb -s "$1" shell svc data enable >/dev/null 2>&1 || true
+  fi
+  if [[ "${GN_CAPTIVE_PREV}" =~ ^[0-9]+$ ]]; then
+    adb -s "$1" shell settings put global captive_portal_mode "${GN_CAPTIVE_PREV}" \
+      >/dev/null 2>&1 || true
+  elif [[ -n "${GN_CAPTIVE_PREV}" ]]; then
+    adb -s "$1" shell settings delete global captive_portal_mode >/dev/null 2>&1 || true
+  fi
+}
+
+# =================================================================
+# THE GUEST REACHES THE RELAY: a TCP connect from inside the guest.
+#
+# Every predicate above reads the guest's own account of its network, and the
+# guest can be wrong: in CI run 31667128290 the default network had no route
+# while the main table carried one. A connect from the guest, through netd's
+# default network as an app socket goes, is the question itself. The probe is
+# toybox `nc`: `-w` bounds the connect, `-q 1` ends the session a second after
+# stdin's EOF, so a connect that completes exits 0.
+#
+# THE PROBE IS NOT KNOWN TO EXIST on every image this runs on: nothing in this
+# repository has run `nc` in a guest before, and the toybox behaviour assumed
+# here is unverified. So a pass names what it found, and only a probe that ran
+# and printed `connect:` (toybox's connect error, `connect: <errno text>`) counts
+# as the guest failing to reach the relay — with its colon, since the usage text
+# an unknown option prints says "connection". `Timeout` is NOT one: where `-q`
+# ends the session through the same alarm as `-w`, a connect that completed
+# prints it, and a precondition must never turn a healthy run red; the failure
+# this barrier is for is an immediate connect error. A guest with no `nc`, or
+# one whose `nc` failed any other way, is no verdict (rc 3): the caller drives
+# as it did before the barrier existed, and says so.
+
+readonly GUEST_REACH_SECS="${GUEST_REACH_SECS:-30}"
+readonly GUEST_REACH_ADB_SECS="${GUEST_REACH_ADB_SECS:-10}"
+
+# guest_net_reach_verdict — one pass's output on stdin -> open | shut | none |
+# odd | unread. Only a whole line the guest's own shell printed is an answer;
+# anything else adb brought back (an error, a stray line) is unread.
+guest_net_reach_verdict() {
+  local line
+  line="$(tr -d '\r' | grep -xE 'haven-reach-(open|shut|none|odd)' | head -n 1 || true)"
+  line="${line:-haven-reach-unread}"
+  echo "${line#haven-reach-}"
+}
+
+# guest_net_reach_pass <relay-ipv4> <port> — the shell one pass runs in the
+# guest; it prints exactly one haven-reach-* line.
+guest_net_reach_pass() {
+  printf '%s' "if ! command -v nc >/dev/null 2>&1; then echo haven-reach-none;" \
+    " elif e=\$(nc -w 3 -q 1 $1 $2 </dev/null 2>&1 >/dev/null); then echo haven-reach-open;" \
+    " else case \"\$e\" in *connect:*) echo haven-reach-shut ;; *) echo haven-reach-odd ;; esac; fi"
+}
+
+# guest_net_reach <device> <relay-ipv4> <port> — within GUEST_REACH_SECS, one
+# bounded pass per second until a connect from the guest completes. The caller
+# passes a literal IPv4 and a port: both reach the device's shell.
+#
+#   0  a connect completed.
+#   1  none did; GN_MSG says what the last pass read.
+#   3  no verdict: the guest has no probe this can trust (GN_MSG says why).
+guest_net_reach() {
+  local device="$1" ip="$2" port="$3" start out verdict=unread pass
+  pass="$(guest_net_reach_pass "${ip}" "${port}")"
+  GN_MSG=""
+  start="$(date +%s)"
+  while (( $(date +%s) - start < GUEST_REACH_SECS )); do
+    out="$(timeout "${GUEST_REACH_ADB_SECS}" adb -s "${device}" shell "${pass}" 2>/dev/null)" || true
+    verdict="$(guest_net_reach_verdict <<<"${out}")"
+    case "${verdict}" in
+      open)
+        GN_MSG="a TCP connect from the guest to the relay completed after $(( $(date +%s) - start )) s"
+        return 0 ;;
+      none)
+        GN_MSG="the guest has no nc to connect with"
+        return 3 ;;
+      odd)
+        GN_MSG="the guest's nc failed without a connect error"
+        return 3 ;;
+    esac
+    sleep 1
+  done
+  case "${verdict}" in
+    shut) GN_MSG="no TCP connect from the guest to the relay completed within ${GUEST_REACH_SECS} s: the last one failed to connect" ;;
+    *) GN_MSG="no TCP connect from the guest to the relay completed within ${GUEST_REACH_SECS} s: adb brought back no answer on the last pass" ;;
+  esac
+  return 1
 }

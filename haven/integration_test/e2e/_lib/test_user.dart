@@ -18,16 +18,15 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
-import 'package:flutter_secure_storage/flutter_secure_storage.dart';
-import 'package:haven/src/constants/location.dart';
 import 'package:haven/src/providers/onboarding_provider.dart';
 import 'package:haven/src/rust/api.dart';
 import 'package:haven/src/rust/frb_generated.dart';
-import 'package:haven/src/services/nostr_identity_service.dart';
+import 'package:haven/src/services/identity_secure_storage.dart';
 import 'package:haven/src/utils/log_alias.dart'
     show LogAliasClass, logAliasHandle;
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'location_disclosure_seed.dart';
 import 'test_relay.dart' show locationRelayUrl;
 
 /// Convenience: lowercase hex encoding of [bytes].
@@ -233,7 +232,7 @@ class TestUser {
     // The profile pool (`PRODUCTION_PROFILE_RELAYS`) is disjoint from the
     // account seed by construction, so `setDefaultRelaysForTest` above does NOT
     // cover it: without this call every automatic roster refresh dials the
-    // eight real public relays. The egress guard refuses them, each fetch burns
+    // eight real public relays. The egress guard blocks them, each fetch burns
     // its full timeout budget, and the added latency destabilised the live-sync
     // lane into Rule-14 contention (CI run 30732662493).
     //
@@ -442,14 +441,9 @@ class TestUser {
     }
     // 1. Identity into secure storage. Format mirrors
     //    `NostrIdentityService.createIdentity` (base64-encoded raw bytes
-    //    under key `'haven.nostr.identity'`).
-    const storage = FlutterSecureStorage(
-      iOptions: IOSOptions(
-        accessibility: KeychainAccessibility.first_unlock_this_device,
-      ),
-    );
-    await storage.write(
-      key: identityStorageKeyForTesting,
+    //    under [identityStorageKey], in the production storage options).
+    await identitySecureStorage.write(
+      key: identityStorageKey,
       value: base64Encode(seed),
     );
 
@@ -471,25 +465,21 @@ class TestUser {
     // foreground flag would silently block every background-publish scenario —
     // including `e2e-fgs-publish`, whose entire job is to reproduce P0-1, which
     // it could no longer reach.
-    await prefs.setBool(kLocationDisclosureAcceptedKey, true);
-    await prefs.setBool(kLocationDisclosureBackgroundAcceptedKey, true);
+    //
+    // At the current version: an older one re-shows the updated disclosure at
+    // MapShell's first foreground, over whatever the scenario drives.
+    await seedLocationDisclosuresAccepted(prefs);
   }
 
   /// Removes the seeded identity + clears onboarding flags. Call from
   /// `tearDownAll` so a re-run of the same test process starts fresh.
   static Future<void> clearPreSeededIdentity() async {
-    const storage = FlutterSecureStorage(
-      iOptions: IOSOptions(
-        accessibility: KeychainAccessibility.first_unlock_this_device,
-      ),
-    );
-    await storage.delete(key: identityStorageKeyForTesting);
+    await identitySecureStorage.delete(key: identityStorageKey);
     final prefs = await SharedPreferences.getInstance();
     await prefs.remove(kOnboardingIntroSeenKey);
     await prefs.remove(kOnboardingDisplayNameSetKey);
     await prefs.remove(kOnboardingCompletedKey);
-    await prefs.remove(kLocationDisclosureAcceptedKey);
-    await prefs.remove(kLocationDisclosureBackgroundAcceptedKey);
+    await clearLocationDisclosures(prefs);
   }
 
   /// Short identifier used in logs and temp-dir names ("alice", "bob").

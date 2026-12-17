@@ -43,6 +43,16 @@ class SessionHandedOffException extends CircleServiceException {
     : super('MLS session handed off to the background service');
 }
 
+/// Thrown by a service a logout has wiped: it never opens its store again.
+///
+/// Its own type so the circle list can answer "none", which is true once the
+/// identity is gone, where every other failed read is a failure — without
+/// reading an error string.
+class CircleServiceWipedException extends CircleServiceException {
+  /// Creates a [CircleServiceWipedException].
+  const CircleServiceWipedException() : super('circle service was wiped');
+}
+
 /// Thrown when creating a circle or accepting an invitation would push the
 /// account past `kMaxCirclesPerAccount` (`publish_stagger.dart`).
 ///
@@ -75,6 +85,18 @@ class CircleNoLocationRelayException extends CircleServiceException {
   /// Creates a [CircleNoLocationRelayException].
   const CircleNoLocationRelayException()
     : super('No relay is available for a new circle');
+}
+
+/// Thrown when a create or an invite is refused because a Welcome it would
+/// send is larger than a relay takes: the circle has no room for everyone it
+/// would add. Nothing was sent and nobody was added.
+///
+/// Its own type because the same request can never succeed as it stands, so
+/// the page shows a definitive refusal, never "try again"; and because the
+/// limit is a size, it names no number of members.
+class CircleFullException extends CircleServiceException {
+  /// Creates a [CircleFullException].
+  const CircleFullException() : super('The circle cannot take everyone chosen');
 }
 
 /// Thrown when an invitation can never be accepted on this device: its
@@ -164,6 +186,10 @@ enum CircleEngineState {
   /// and it can only be left.
   disbanded,
 
+  /// This device is no longer in the circle: nothing is sent for it, it is
+  /// still received for, and being invited back ends it.
+  removed,
+
   /// MDK halted the circle on this device: it neither sends nor receives
   /// until an admin removes this device and adds it back. Persisted, so it
   /// holds across a restart.
@@ -176,6 +202,9 @@ enum CircleEngineState {
 enum CircleRecoveryCause {
   /// An admin disbanded the circle.
   disbanded,
+
+  /// This device is no longer in the circle, and did not ask to leave it.
+  removed,
 
   /// MDK halted the circle on this device.
   unrecoverable,
@@ -222,6 +251,7 @@ enum CircleRecoveryCause {
 CircleRecoveryCause circleRecoveryCauseOf(RecoveryCauseFfi cause) =>
     switch (cause) {
       RecoveryCauseFfi.disbanded => CircleRecoveryCause.disbanded,
+      RecoveryCauseFfi.removed => CircleRecoveryCause.removed,
       RecoveryCauseFfi.unrecoverable => CircleRecoveryCause.unrecoverable,
       RecoveryCauseFfi.quarantined => CircleRecoveryCause.quarantined,
       RecoveryCauseFfi.routingCollision => CircleRecoveryCause.routingCollision,
@@ -314,6 +344,9 @@ class Circle {
 
   /// Whether an admin disbanded the circle.
   bool get isDisbanded => engineState == CircleEngineState.disbanded;
+
+  /// Whether this device is no longer in the circle.
+  bool get isRemoved => engineState == CircleEngineState.removed;
 
   /// Whether MDK halted the circle on this device.
   bool get isUnrecoverable => engineState == CircleEngineState.unrecoverable;
@@ -521,16 +554,19 @@ enum ReinviteDelivery {
   /// Staged with a fresh package: awaiting its relays.
   awaitingRelays,
 
-  /// Still owed, and looked for again at its next lookup: queued, not due,
-  /// its circle not settled, no admissible package, no inbox relay a Welcome
-  /// could reach, or not made this time.
+  /// Still owed: queued, for its circle's next advance to make; or looked
+  /// for again at its next lookup: not due, its circle not settled, no
+  /// admissible package, no inbox relay a Welcome could reach, or not made
+  /// this time.
   stillOwed,
 
   /// Given up: the user invites again. The circle's change notice carries
   /// the re-invite owed until the user does.
   needsReinvite,
 
-  /// Ended by MDK: no member any more, the invitees already in, or a conflict.
+  /// Ended by MDK: no member any more, the invitees already in, or a
+  /// conflict; or its queued copy left the queue unmade, as an invite whose
+  /// Welcome no relay would take does. Nothing is owed after.
   ended,
 }
 
@@ -847,8 +883,10 @@ abstract class CircleService {
   /// refusal leaves no MLS group and nothing on the wire. Throws
   /// [CircleInviteesUnreachableException] when an invitee has no inbox relay,
   /// [CircleNoLocationRelayException] when, [relays] empty, every relay of
-  /// the location pool is one the creator's identity uses or once used, and
-  /// [CircleServiceException] if creation fails.
+  /// the location pool is one the creator's identity uses or once used,
+  /// [CircleFullException] when a founding Welcome would be larger than a
+  /// relay takes (nothing is made or sent), and [CircleServiceException] if
+  /// creation fails.
   Future<CircleCreationResult> createCircle({
     required List<int> identitySecretBytes,
     required List<KeyPackageData> memberKeyPackages,
@@ -977,7 +1015,10 @@ abstract class CircleService {
   /// ONLY after a relay took the commit, so a rolled-back add never leaves a
   /// dangling invitation.
   ///
-  /// Throws [CircleServiceException] only when the driver could not be asked.
+  /// Throws [CircleInviteesUnreachableException] when an invitee has no inbox
+  /// relay, [CircleFullException] when a Welcome would be larger than a relay
+  /// takes (the whole invite is undone before anything is sent), and
+  /// [CircleServiceException] when the driver could not be asked.
   Future<AddMemberResult> addMember({
     required List<int> mlsGroupId,
     required List<KeyPackageData> memberKeyPackages,
@@ -1315,6 +1356,123 @@ abstract class CircleService {
     Circle circle, {
     required String selfPubkeyHex,
   });
+
+  /// Reads the circle the user last selected (owner decision D1). It is kept
+  /// in the encrypted circle store and nowhere else.
+  ///
+  /// Never throws: a store that cannot be read, a wiped service included, is
+  /// [CircleSelectionUnknown].
+  Future<StoredCircleSelection> circleSelection();
+
+  /// Stores the user's selection in the encrypted circle store: the circle
+  /// [mlsGroupId] names, or, with `null`, the choice of no circle. A circle
+  /// that ends is forgotten by the store itself; nothing is written for it.
+  ///
+  /// Never throws: a write that could not be made is
+  /// [CircleSelectionWrite.notStored].
+  Future<CircleSelectionWrite> setCircleSelection(List<int>? mlsGroupId);
+
+  /// Reads the names of the user's circles from the encrypted circle store,
+  /// once, without the session the circle list waits for — to be shown, and
+  /// nothing else, while that list is still opening.
+  ///
+  /// Never throws: a store that cannot be read, and a wiped service without
+  /// asking the store, is [CircleNamesUnknown].
+  Future<CircleNamesPreview> circleNamesPreview();
+}
+
+/// The names of the user's circles, read ahead of the circle list.
+///
+/// Names only: nothing here identifies a circle to any other call, so no
+/// [Circle] can be built from it and nothing can be selected, published to or
+/// read for what it shows. Sealed: "could not be read" is never "no circles".
+@immutable
+sealed class CircleNamesPreview {
+  const CircleNamesPreview();
+}
+
+/// The store could not say. Not "no circles".
+final class CircleNamesUnknown extends CircleNamesPreview {
+  /// Creates the unreadable answer.
+  const CircleNamesUnknown();
+}
+
+/// The names the circle list is expected to show, in its order. The list
+/// itself may still differ, and is the only word on the user's circles.
+final class CircleNamesKnown extends CircleNamesPreview {
+  /// Creates the answer [names], with [selected] the index of the circle the
+  /// user last selected. An index outside [names] selects nothing.
+  CircleNamesKnown(List<String> names, {int? selected})
+    : names = List.unmodifiable(names),
+      selected = selected != null && selected >= 0 && selected < names.length
+          ? selected
+          : null;
+
+  /// One display name per circle. Never logged (Rule 15).
+  final List<String> names;
+
+  /// The index in [names] of the circle last selected, if it is listed.
+  final int? selected;
+
+  /// The name of the circle last selected, if it is listed.
+  String? get selectedName => selected == null ? null : names[selected!];
+
+  @override
+  bool operator ==(Object other) =>
+      other is CircleNamesKnown &&
+      other.selected == selected &&
+      listEquals(other.names, names);
+
+  @override
+  int get hashCode => Object.hash(Object.hashAll(names), selected);
+}
+
+/// The circle the user last selected, as the encrypted circle store holds it.
+///
+/// Sealed: "could not be read" and "nothing was ever chosen" restore
+/// differently, and neither is the user's choice of no circle.
+@immutable
+sealed class StoredCircleSelection {
+  const StoredCircleSelection();
+}
+
+/// The store could not be read. Nothing is known, so nothing is restored.
+final class CircleSelectionUnknown extends StoredCircleSelection {
+  /// Creates the unreadable answer.
+  const CircleSelectionUnknown();
+}
+
+/// Nothing was ever chosen, or the circle that was chosen is gone.
+final class CircleNeverChosen extends StoredCircleSelection {
+  /// Creates the never-chosen answer.
+  const CircleNeverChosen();
+}
+
+/// The user chose to have no circle selected.
+final class NoCircleChosen extends StoredCircleSelection {
+  /// Creates the chose-none answer.
+  const NoCircleChosen();
+}
+
+/// The user chose the circle [mlsGroupId] names.
+final class CircleChosen extends StoredCircleSelection {
+  /// Creates the answer naming [mlsGroupId].
+  const CircleChosen(this.mlsGroupId);
+
+  /// The chosen circle's MLS group id. Never logged (Rule 15).
+  final List<int> mlsGroupId;
+}
+
+/// What [CircleService.setCircleSelection] did.
+enum CircleSelectionWrite {
+  /// The selection is stored.
+  stored,
+
+  /// The id names no circle on this device: nothing was stored.
+  unknownCircle,
+
+  /// The store could not be written: the stored selection is as it was.
+  notStored,
 }
 
 /// What [CircleService.repairCircleEpoch] did.

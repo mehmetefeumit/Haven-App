@@ -247,8 +247,8 @@ class _SecretScrubVisitor extends RecursiveAstVisitor<void> {
 
   @override
   void visitMethodInvocation(MethodInvocation node) {
-    final args = node.argumentList.arguments;
-    if (_isBytesCopy(node) && args.length == 1 && _isSecretBytes(args.single)) {
+    if (node.argumentList.arguments case [final Expression arg]
+        when _isBytesCopy(node) && _isSecretBytes(arg)) {
       _report(
         node,
         'Uint8List.fromList copies the secret and leaves the source live — '

@@ -20,7 +20,8 @@
 /// [kBackgroundRepeatInterval] repeat all reach `_publishCycle` and nothing
 /// else. That is what keeps every registration below the consent, ownership
 /// and disclosure gates — `_ensureRegistration` is reachable from the cycle
-/// alone.
+/// alone. The resumed signal also has the isolate give its MLS session back
+/// to the foreground, which registers and opens nothing.
 /// The repeat is a WATCHDOG, not the cadence: it acts only when no delivery
 /// can arrive (nothing registered, the registration went silent past
 /// [kStreamPositionMaxAge], or it errored), which indoors on a GNSS-only
@@ -50,21 +51,24 @@ import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter_foreground_task/flutter_foreground_task.dart';
-import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:haven/src/constants/location.dart';
 import 'package:haven/src/providers/location_publish_scheduler_provider.dart'
     show filterPublishEligibleCircles;
 import 'package:haven/src/rust/api.dart';
 import 'package:haven/src/rust/frb_generated.dart';
+import 'package:haven/src/services/background_catchup_worker.dart'
+    show armBackgroundCatchup;
 import 'package:haven/src/services/background_fix_request.dart';
 import 'package:haven/src/services/background_identity_service.dart';
 import 'package:haven/src/services/background_location_manager.dart';
+import 'package:haven/src/services/background_resume_gate.dart';
 import 'package:haven/src/services/circle_health_service.dart';
 import 'package:haven/src/services/circle_service.dart'
     show Circle, LocationEventKind, LocationEventResult;
 import 'package:haven/src/services/foreground_liveness_probe.dart';
 import 'package:haven/src/services/fresh_secret.dart';
 import 'package:haven/src/services/geolocator_location_service.dart';
+import 'package:haven/src/services/identity_secure_storage.dart';
 import 'package:haven/src/services/leaver_backstop.dart';
 import 'package:haven/src/services/location_service.dart' show Position;
 import 'package:haven/src/services/location_sharing_service.dart';
@@ -156,6 +160,12 @@ bool backgroundPublishDisclosureAccepted({
 /// Bounded to ONE recovery per registration that has not proved itself (see
 /// `_scheduleStreamErrorRearm`), so a provider the user has genuinely switched
 /// off cannot turn this into a 5 s re-arm loop.
+///
+/// The recovery restores the delivery-driven cadence only together with the
+/// off-arm re-aim in `_ensureRegistration`: the restarted provider measures
+/// the recovered registration from the fix taken before the reap, so it can
+/// deliver too early to serve the circle, and that registration, kept, next
+/// delivers 90 % of an interval later (CI runs on PRs #112 and #113).
 const Duration kStreamErrorRearmDelay = Duration(seconds: 5);
 
 /// Handles periodic location publishing in the background.
@@ -315,8 +325,11 @@ class BackgroundLocationTaskHandler extends TaskHandler {
   // ignore: cancel_subscriptions
   StreamSubscription<Position>? _fixSub;
 
-  /// What the live registration aims at: the instant the next fix is wanted
-  /// (the earliest due-time minus [kBackgroundFixLeadTime]).
+  /// What the live registration aimed at when it was armed: the instant the
+  /// next fix is wanted (the earliest due-time minus
+  /// [kBackgroundFixLeadTime]). True only until it delivers — after that the
+  /// platform measures from the delivery, which is why `_ensureRegistration`
+  /// also reads [_registeredAt] and [_lastDeliveryAt].
   DateTime? _registeredTarget;
 
   /// Fix time of the last delivery this isolate acted on.
@@ -327,6 +340,15 @@ class BackgroundLocationTaskHandler extends TaskHandler {
   /// would replay: the dedupe is one half of the loop breaker,
   /// [registrationIsAligned] is the other.
   DateTime? _lastConsumedFixTs;
+
+  /// Fix time of the newest fix this isolate has had in hand, delivered or
+  /// acquired by a cycle.
+  ///
+  /// Read only by the `registration armed` marker: on S+ the platform measures
+  /// a new request's first delivery from its last location, not from the
+  /// registration (`LocationProviderManager` `calculateRequestDelayMillis` and
+  /// the fastest-interval gate), and the B1 cadence oracle needs that anchor.
+  DateTime? _newestFixTs;
 
   /// When the last NEW fix arrived, so the watchdog can tell a silent
   /// registration from a delivering one. A replay is not a delivery.
@@ -493,21 +515,47 @@ class BackgroundLocationTaskHandler extends TaskHandler {
     kLocationUpdateInterval.inSeconds,
   );
 
-  /// Secure storage for reading identity and preferences.
-  static const FlutterSecureStorage _secureStorage = FlutterSecureStorage(
-    iOptions: IOSOptions(
-      accessibility: KeychainAccessibility.first_unlock_this_device,
-    ),
-  );
+  /// Presence only: the secret is never read into this isolate to answer it
+  /// (Security Rule 9), least of all on a start the gate then refuses.
+  @visibleForTesting
+  static Future<bool> identityStored() =>
+      identitySecureStorage.containsKey(key: identityStorageKey);
 
-  // ---------------------------------------------------------------------------
-  // Storage keys (must match the providers in the foreground isolate).
-  // ---------------------------------------------------------------------------
-  static const String _identityStorageKey = 'haven.nostr.identity';
+  /// Test-only stand-in for the system-start gate's inputs and effects.
+  @visibleForTesting
+  SystemStartGate? overrideSystemStartGate;
+
+  /// Test-only stand-in for [armBackgroundCatchup].
+  @visibleForTesting
+  Future<void> Function()? overrideArmBackgroundCatchup;
+
+  /// Test-only hook run once the bridge is up in this isolate. The resume
+  /// lane's process starts with no debug `ws://` relay opt-in (it has no
+  /// on-disk form), and the bridge cannot be initialised twice, so the opt-in
+  /// can only be installed here.
+  @visibleForTesting
+  void Function()? afterBridgeInitForTest;
 
   @override
   Future<void> onStart(DateTime timestamp, TaskStarter starter) async {
     debugPrint('[BackgroundTask] onStart (starter=$starter)');
+
+    // First, before any work: a start Haven's UI did not make (boot, update,
+    // sticky restart) runs only under the resume rule. A refused one stops
+    // the service, and the shutdown signal keeps every cycle a no-op until
+    // the stop lands.
+    final gate =
+        overrideSystemStartGate ??
+        const SystemStartGate(identityStored: identityStored);
+    if (await gate.check(starter) != null) {
+      if (!_shutdownSignal.isCompleted) _shutdownSignal.complete();
+      return;
+    }
+
+    // Only a start the gate let run re-arms the catch-up, which a run that
+    // read the user's Stop cancelled; ahead of the bridge, so a failed
+    // bring-up still re-arms it.
+    unawaited(_armCatchup());
 
     // Clear the idle flag — the background isolate is now active.
     await _setIdle(false);
@@ -518,6 +566,7 @@ class BackgroundLocationTaskHandler extends TaskHandler {
 
       // 2. Initialize the platform keyring store (idempotent).
       await initKeyringStore();
+      afterBridgeInitForTest?.call();
 
       // 3. Resolve the data directory (same path as foreground isolate).
       final dataDir = await const PathProviderDataDirectory()
@@ -530,7 +579,9 @@ class BackgroundLocationTaskHandler extends TaskHandler {
       //    bytes at construction time (it binds the account identity, the
       //    NIP-59 welcome signer, and the account-identity-proof signer).
       _identityManager = await NostrIdentityManager.newInstance();
-      final storedBytes = await _secureStorage.read(key: _identityStorageKey);
+      final storedBytes = await identitySecureStorage.read(
+        key: identityStorageKey,
+      );
       if (storedBytes != null) {
         final bytes = base64Decode(storedBytes);
         try {
@@ -568,6 +619,14 @@ class BackgroundLocationTaskHandler extends TaskHandler {
       );
     } on Object catch (e) {
       debugPrint('[BackgroundTask] onStart FAILED: ${e.runtimeType}');
+    }
+  }
+
+  Future<void> _armCatchup() async {
+    try {
+      await (overrideArmBackgroundCatchup ?? armBackgroundCatchup)();
+    } on Object catch (e) {
+      debugPrint('[BackgroundTask] catch-up arm failed: ${e.runtimeType}');
     }
   }
 
@@ -696,6 +755,8 @@ class BackgroundLocationTaskHandler extends TaskHandler {
       // interrupted nor be dropped. Only when something is actually due: a
       // delivery that beat its circle's due-time has nothing to publish, and
       // re-running the whole cycle for it would cost a roster read per fix.
+      // Nor is such a fix re-aimed: only one after this cycle's own arm gets
+      // here, so its successor is late by at most the rest of the cycle.
       final pending = _deliveryPending;
       _deliveryPending = false;
       final now = _clock();
@@ -763,6 +824,7 @@ class BackgroundLocationTaskHandler extends TaskHandler {
     // the watchdog's freshness either.
     if (_lastConsumedFixTs == fix.timestamp) return;
     _lastConsumedFixTs = fix.timestamp;
+    _noteFix(fix);
     _lastDeliveryAt = _clock();
 
     // The registration works, so it earns back the one recovery a later error
@@ -800,6 +862,14 @@ class BackgroundLocationTaskHandler extends TaskHandler {
   /// A registration whose aim has not meaningfully moved is KEPT. Re-issuing
   /// it costs a cancel + listen and, on S+, a replay of the fix just
   /// consumed — which would drive another cycle, which would re-register.
+  ///
+  /// Except once it has delivered a NEW fix more than [kRegistrationSlack]
+  /// after it was armed: the platform measures its next delivery from that
+  /// one (the fastest-interval gate, `LocationProviderManager:885-899`), so the
+  /// aim it would be kept for is late by exactly as much. A fix delivered
+  /// early after a Play-services reap is the case — kept, the circle it was
+  /// asked for waited for the watchdog. Both instants are this isolate's own
+  /// clock, never `Position.timestamp`, which a skewed device clock moves.
   Future<void> _ensureRegistration({
     required DateTime earliestDue,
     required DateTime now,
@@ -807,22 +877,40 @@ class BackgroundLocationTaskHandler extends TaskHandler {
   }) async {
     final target = earliestDue.subtract(kBackgroundFixLeadTime);
     final registered = _registeredTarget;
+    final armedAt = _registeredAt;
+    final deliveredAt = _lastDeliveryAt;
+    Duration? offArmGap;
     if (_fixSub != null &&
         !_registrationSuspect &&
         registered != null &&
         registrationIsAligned(registered, target)) {
-      return;
+      final gap = armedAt == null || deliveredAt == null
+          ? null
+          : deliveredAt.difference(armedAt);
+      if (gap == null || gap <= kRegistrationSlack) return;
+      offArmGap = gap;
     }
 
     final interval = nextFixRequestInterval(
       earliestDue: earliestDue,
       now: now,
       plannedPublishStart: plannedPublishStart,
+      // A re-aim's first delivery is measured from the fix just delivered,
+      // not from this plan.
+      anchor: offArmGap == null ? null : deliveredAt,
     );
     await _cancelRegistration();
     final service = _locationService;
     // A stop owes the platform no request: the teardown cancelled the last.
     if (service == null || _shuttingDown) return;
+    if (offArmGap != null) {
+      // Fixed words and an offset from the arm (Rule 15). The B1 oracle binds
+      // it to the arm line below, which is what licenses that arm's short ask.
+      debugPrint(
+        '[BackgroundTask] registration re-aimed (delivered '
+        '${offArmGap.inSeconds}s after the arm)',
+      );
+    }
     _fixSub = service
         .getLocationStream(
           profile: AndroidStreamProfile.backgroundService(interval: interval),
@@ -832,9 +920,7 @@ class BackgroundLocationTaskHandler extends TaskHandler {
           onError: (Object e) {
             // Presence only (Rule 8): the type, never the message, which on
             // this boundary can carry provider and permission detail.
-            debugPrint(
-              '[BackgroundTask] fix stream error: ${e.runtimeType}',
-            );
+            debugPrint('[BackgroundTask] fix stream error: ${e.runtimeType}');
             _registrationSuspect = true;
             _scheduleStreamErrorRearm();
           },
@@ -853,10 +939,26 @@ class BackgroundLocationTaskHandler extends TaskHandler {
           },
         );
     _registeredTarget = target;
-    _registeredAt = _clock();
+    final armed = _clock();
+    _registeredAt = armed;
+    // The fix's offset from this line, never its instant (Rule 15).
+    final fixAt = _newestFixTs;
+    final fixOffset = fixAt == null
+        ? 'none'
+        : '${fixAt.difference(armed).inSeconds}s';
     debugPrint(
-      '[BackgroundTask] registration armed (${interval.inSeconds}s)',
+      '[BackgroundTask] registration armed ('
+      '${interval.inSeconds}s, fix $fixOffset)',
     );
+  }
+
+  /// Advances [_newestFixTs]; never moves it back, because the one-shot
+  /// chain's last-known answer can be older than a fix already in hand.
+  void _noteFix(Position fix) {
+    final newest = _newestFixTs;
+    if (newest == null || fix.timestamp.isAfter(newest)) {
+      _newestFixTs = fix.timestamp;
+    }
   }
 
   /// Runs ONE recovery cycle [streamErrorRearmDelay] after the platform
@@ -1117,7 +1219,8 @@ class BackgroundLocationTaskHandler extends TaskHandler {
     // authorisations: the paused one runs the ordinary cycle, which reloads
     // preferences and re-runs every gate before it registers or collects, so
     // a signal that arrives while the ownership stamp is still fresh does
-    // nothing. The resumed one only ever REMOVES capability.
+    // nothing. The resumed one only ever REMOVES capability, and the session
+    // it gives back goes only to a foreground the stamp says is in front.
     if (data == kForegroundPausedSignal) {
       if (_inFlightPublish != null) return;
       debugPrint('[BackgroundTask] cycle trigger=paused-signal');
@@ -1136,10 +1239,78 @@ class BackgroundLocationTaskHandler extends TaskHandler {
       // capability, so doing it twice costs nothing.
       final cycle = _inFlightPublish;
       if (cycle != null) unawaited(cycle.whenComplete(_cancelRegistration));
+      // And the MLS session, so the UI's open need not stop this service to
+      // have it. A second signal joins the hand-back already under way.
+      _handingBack ??= _giveSessionBack().whenComplete(
+        () => _handingBack = null,
+      );
       return;
     }
 
     debugPrint('[BackgroundTask] unrouted task data: ${data.runtimeType}');
+  }
+
+  /// The hand-back a resumed signal started, until it ends.
+  Future<void>? _handingBack;
+
+  /// Gives the MLS session back to a foreground that is in front, and lives
+  /// on: `onDestroy`'s drain and handback without its one-way latches, so the
+  /// next cycle this isolate owns opens a session again (step 3c).
+  ///
+  /// Nothing is cut off for it. The cycle in flight is waited for, bounded as
+  /// the teardown bounds it — and one that outlasts the bound still holds the
+  /// manager, so nothing is given back and the UI's stop ends it instead.
+  /// Then every other driver entry, unbounded, as there (Rule 13).
+  ///
+  /// The ownership stamp is read last, and everything after that read is
+  /// synchronous: a session is given back only to a foreground whose stamp is
+  /// fresh at that moment, with nothing in flight. A pause that landed during
+  /// the waits has cleared the stamp, and its cycle keeps the session.
+  Future<void> _giveSessionBack() async {
+    for (;;) {
+      final cycle = _inFlightPublish;
+      if (cycle != null) {
+        try {
+          await cycle.timeout(teardownDrainBudget);
+        } on TimeoutException {
+          return;
+        } on Object catch (_) {
+          // Handled inside the cycle.
+        }
+      }
+      final drives = _relayService?.inFlightNonLocationDrives;
+      if (drives != null) {
+        try {
+          await drives;
+        } on Object catch (_) {
+          // Handled per circle inside the cycle.
+        }
+      }
+      // The strict read: a stamp never written is no foreground in front.
+      final foregroundInFront =
+          await BackgroundLocationManager.isForegroundActive();
+      // A stop owns the teardown from its first line.
+      if (_shuttingDown || !foregroundInFront) return;
+      // Whatever started during those waits is waited for in its turn.
+      if (_inFlightPublish == null &&
+          _relayService?.inFlightNonLocationDrives == null) {
+        break;
+      }
+    }
+    final manager = _circleManager;
+    if (manager == null) return;
+    _locationSharingService = null;
+    _circleService = null;
+    _circleManager = null;
+    // That session's drive named the wait; the foreground drives the stored
+    // records from here, so the next session's first drive is not held to it.
+    _driveNotBefore = null;
+    try {
+      manager.dispose();
+    } on Object catch (_) {
+      // Best-effort, as at the teardown.
+    }
+    debugPrint('[BackgroundTask] session given back to the foreground');
   }
 
   @override
@@ -1457,8 +1628,10 @@ class BackgroundLocationTaskHandler extends TaskHandler {
       timeout: livenessProbeTimeout,
       channelReady: livenessChannelReady,
     )) {
-      debugPrint('[BackgroundTask] reclaim: declined, main isolate answered '
-          'on retry');
+      debugPrint(
+        '[BackgroundTask] reclaim: declined, main isolate answered '
+        'on retry',
+      );
       return false;
     }
     // A reply for EITHER probe, including one that landed after its own wait
@@ -1496,9 +1669,7 @@ class BackgroundLocationTaskHandler extends TaskHandler {
     try {
       outcome = await _forceReleaseLiveSession();
     } on Object catch (e) {
-      debugPrint(
-        '[BackgroundTask] reclaim: release failed (${e.runtimeType})',
-      );
+      debugPrint('[BackgroundTask] reclaim: release failed (${e.runtimeType})');
       return false;
     }
     debugPrint('[BackgroundTask] reclaim: release outcome=${outcome.name}');
@@ -1826,9 +1997,7 @@ class BackgroundLocationTaskHandler extends TaskHandler {
       // is dropped. Seeded together is not published together — the loop below
       // still holds each circle a CSPRNG gap behind the last, which is what
       // keeps their whole-second `created_at`s distinct.
-      final eligibleKeys = <String>{
-        for (final c in accepted) _bgCircleKey(c),
-      };
+      final eligibleKeys = <String>{for (final c in accepted) _bgCircleKey(c)};
       _dueTracker.pruneToKeys(eligibleKeys);
       for (final key in eligibleKeys) {
         _dueTracker.seedIfAbsent(key, timestamp);
@@ -1981,6 +2150,7 @@ class BackgroundLocationTaskHandler extends TaskHandler {
         _locationService!.getCurrentLocation(),
       );
       if (position == null) return;
+      _noteFix(position);
       if (coldCache) debugPrint('[BackgroundTask] cold fix: in hand');
 
       // 8. Encrypt and publish to each DUE circle, one at a time and MORE THAN
@@ -2105,8 +2275,10 @@ class BackgroundLocationTaskHandler extends TaskHandler {
             // due. This isolate has no Riverpod container: a hold the next
             // foreground does not end surfaces there through the health
             // model, which reads the missing publish-ack stamp and its age.
-            debugPrint('[BackgroundTask] send held by the core — skipping '
-                'this circle');
+            debugPrint(
+              '[BackgroundTask] send held by the core — skipping '
+              'this circle',
+            );
             continue;
           }
 
@@ -2133,8 +2305,10 @@ class BackgroundLocationTaskHandler extends TaskHandler {
                 LocationPublishFfi.clockAhead ||
                 LocationPublishFfi.clockBehind ||
                 LocationPublishFfi.clockUnspecified:
-              debugPrint('[BackgroundTask] publish reached no relay that took '
-                  'it');
+              debugPrint(
+                '[BackgroundTask] publish reached no relay that took '
+                'it',
+              );
               publishFailed = true;
               continue;
             // Not sent: expired, held since the seal, or its record ended;
@@ -2412,6 +2586,11 @@ class BackgroundLocationTaskHandler extends TaskHandler {
   /// real entry point instead of pumping the event queue and hoping.
   @visibleForTesting
   Future<void>? get inFlightPublishForTest => _inFlightPublish;
+
+  /// The hand-back a resumed signal started, so a test can await it instead
+  /// of pumping the event queue and hoping. `null` once it has ended.
+  @visibleForTesting
+  Future<void>? get handingBackForTest => _handingBack;
 
   /// The per-circle schedule (keyed by hex `nostrGroupId`): what the cycle
   /// seeded, re-armed, or cleared.

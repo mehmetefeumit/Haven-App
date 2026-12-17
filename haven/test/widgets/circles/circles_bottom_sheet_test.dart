@@ -32,6 +32,12 @@ import 'package:latlong2/latlong.dart' hide Circle;
 import '../../mocks/mock_circle_service.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 
+/// A circle service whose user chose to have no circle selected. With nothing
+/// ever chosen, a lone circle would be selected at launch (owner decision D1).
+MockCircleService _noneChosen(List<Circle> circles) =>
+    MockCircleService(circles: circles)
+      ..storedSelection = const NoCircleChosen();
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
@@ -97,7 +103,7 @@ void main() {
       final testCircles = [
         TestCircleFactory.createCircle(displayName: 'Family'),
       ];
-      final mockService = MockCircleService(circles: testCircles);
+      final mockService = _noneChosen(testCircles);
 
       await tester.pumpWidget(
         ProviderScope(
@@ -125,7 +131,7 @@ void main() {
       final testCircles = [
         TestCircleFactory.createCircle(displayName: 'Family'),
       ];
-      final mockService = MockCircleService(circles: testCircles);
+      final mockService = _noneChosen(testCircles);
       final sheetController = DraggableScrollableController();
       addTearDown(sheetController.dispose);
 
@@ -218,7 +224,7 @@ void main() {
       final testCircles = [
         TestCircleFactory.createCircle(displayName: 'Family'),
       ];
-      final mockService = MockCircleService(circles: testCircles);
+      final mockService = _noneChosen(testCircles);
       final sheetController = DraggableScrollableController();
       addTearDown(sheetController.dispose);
 
@@ -315,42 +321,122 @@ void main() {
       expect(testRef.read(circleDropdownOpenProvider), isFalse);
     });
 
-    testWidgets('handles service errors gracefully', (tester) async {
-      final mockService = MockCircleService(
-        shouldThrowOnGetCircles: true,
-        errorMessage: 'Storage error',
-      );
-      final sheetController = DraggableScrollableController();
-      addTearDown(sheetController.dispose);
-
-      await tester.pumpWidget(
-        ProviderScope(
-          overrides: [circleServiceProvider.overrideWithValue(mockService)],
-          child: MaterialApp(
-            localizationsDelegates: AppLocalizations.localizationsDelegates,
-            supportedLocales: AppLocalizations.supportedLocales,
-            home: Scaffold(
-              body: Stack(
-                children: [
-                  CirclesBottomSheet(
-                    onExpansionChanged: (_) {},
-                    controller: sheetController,
-                  ),
-                ],
+    group('a list that cannot be read', () {
+      // "No Circles Yet" is an answer. The sheet gives it only for a list
+      // that was read and is empty.
+      Future<ProviderContainer> pumpSheet(
+        WidgetTester tester,
+        MockCircleService service,
+      ) async {
+        final container = ProviderContainer(
+          overrides: [
+            circleServiceProvider.overrideWithValue(service),
+            identityServiceProvider.overrideWithValue(_StoredIdentity()),
+          ],
+        );
+        addTearDown(container.dispose);
+        final sheetController = DraggableScrollableController();
+        addTearDown(sheetController.dispose);
+        await tester.pumpWidget(
+          UncontrolledProviderScope(
+            container: container,
+            child: MaterialApp(
+              localizationsDelegates: AppLocalizations.localizationsDelegates,
+              supportedLocales: AppLocalizations.supportedLocales,
+              home: Scaffold(
+                body: Stack(
+                  children: [
+                    CirclesBottomSheet(
+                      onExpansionChanged: (_) {},
+                      controller: sheetController,
+                    ),
+                  ],
+                ),
               ),
             ),
           ),
-        ),
-      );
-      await tester.pumpAndSettle();
+        );
+        await tester.pumpAndSettle();
+        // The collapsed peek holds only the handle and the selector; the
+        // content below needs the sheet open.
+        sheetController.jumpTo(0.5);
+        await tester.pumpAndSettle();
+        return container;
+      }
 
-      // The collapsed peek holds only the handle and the selector; the
-      // content below needs the sheet open.
-      sheetController.jumpTo(0.5);
-      await tester.pumpAndSettle();
+      testWidgets('a first read that fails says so, in fixed copy', (
+        tester,
+      ) async {
+        await pumpSheet(
+          tester,
+          MockCircleService(
+            shouldThrowOnGetCircles: true,
+            errorMessage: 'Storage error',
+          ),
+        );
 
-      // With graceful degradation, should show empty state
-      expect(find.text('No Circles Yet'), findsOneWidget);
+        expect(find.text('Could not load circles'), findsOneWidget);
+        expect(
+          find.text('No Circles Yet'),
+          findsNothing,
+          reason: 'a list that could not be read was answered "no circles"',
+        );
+        expect(find.textContaining('Storage error'), findsNothing);
+      });
+
+      testWidgets('a re-read that fails keeps the circle and its members', (
+        tester,
+      ) async {
+        final family = TestCircleFactory.createCircle(
+          displayName: 'Family',
+          members: [TestCircleFactory.createMember(displayName: 'Alice')],
+        );
+        final service = MockCircleService(circles: [family]);
+        final container = await pumpSheet(tester, service);
+        container.read(selectedCircleIdProvider.notifier).state =
+            family.mlsGroupId;
+        await tester.pumpAndSettle();
+        expect(find.byType(CircleMemberTile), findsOneWidget);
+
+        service.shouldThrowOnGetCircles = true;
+        container.invalidate(circlesProvider);
+        await tester.pumpAndSettle();
+
+        expect(container.read(circlesProvider).hasError, isTrue);
+        expect(
+          find.byType(CircleMemberTile),
+          findsOneWidget,
+          reason: 'the selected circle left the sheet on a failed re-read',
+        );
+        expect(find.text('No Circles Yet'), findsNothing);
+        expect(find.text('Could not load circles'), findsNothing);
+      });
+
+      testWidgets('a re-read in flight keeps the circle and its members', (
+        tester,
+      ) async {
+        final family = TestCircleFactory.createCircle(
+          displayName: 'Family',
+          members: [TestCircleFactory.createMember(displayName: 'Alice')],
+        );
+        final service = MockCircleService(circles: [family]);
+        final container = await pumpSheet(tester, service);
+        container.read(selectedCircleIdProvider.notifier).state =
+            family.mlsGroupId;
+        await tester.pumpAndSettle();
+
+        final gate = Completer<void>();
+        service.getVisibleCirclesGate = gate.future;
+        container.invalidate(circlesProvider);
+        await tester.pump();
+
+        expect(container.read(circlesProvider).isLoading, isTrue);
+        expect(find.byType(CircleMemberTile), findsOneWidget);
+        expect(find.text('No Circles Yet'), findsNothing);
+
+        gate.complete();
+        await tester.pumpAndSettle();
+      });
     });
   });
 
@@ -1119,6 +1205,15 @@ void main() {
       expect(sheetExpansionForSize(collapsed, collapsedSize: collapsed), 0);
     });
   });
+}
+
+/// An identity is stored, so a failed circle read is a failure.
+class _StoredIdentity extends Fake implements IdentityService {
+  @override
+  Future<bool> hasIdentity() async => true;
+
+  @override
+  Future<Identity?> getIdentity() async => null;
 }
 
 /// Minimal test fake for flutter_map's [MapController]. Only [move] and

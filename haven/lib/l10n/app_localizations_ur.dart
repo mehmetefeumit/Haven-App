@@ -216,6 +216,26 @@ class AppLocalizationsUr extends AppLocalizations {
   String get settingsAboutTitle => 'تعارف';
 
   @override
+  String get diagnosticReportTitle => 'تشخیصی رپورٹ';
+
+  @override
+  String get diagnosticReportIntro =>
+      'اس آلے پر شیئرنگ، دعوت نامے اور ریلے کیسے کام کر رہے ہیں، اس کا ایک مختصر خلاصہ، جسے آپ کسی خرابی کی رپورٹ میں شامل کر سکتے ہیں۔ رپورٹ خود انگریزی میں ہے تاکہ Haven کی ٹیم اسے پڑھ سکے۔';
+
+  @override
+  String get diagnosticReportPrivacy =>
+      'رپورٹ میں نہ کوئی نام ہیں، نہ مقامات، نہ کلیدیں اور نہ ریلے کے پتے۔ Haven اسے کبھی کہیں نہیں بھیجتا — اسے کون دیکھے، یہ فیصلہ آپ کرتے ہیں۔';
+
+  @override
+  String get diagnosticReportBuilding => 'رپورٹ تیار ہو رہی ہے';
+
+  @override
+  String get diagnosticReportCopy => 'رپورٹ کاپی کریں';
+
+  @override
+  String get diagnosticReportCopied => 'رپورٹ کاپی ہو گئی';
+
+  @override
   String get settingsDebugOverlayTitle => 'ڈیبگ لاگ اوورلے';
 
   @override
@@ -558,11 +578,35 @@ class AppLocalizationsUr extends AppLocalizations {
       'Haven کے لیے بیٹری بہتری اب بھی آن ہے۔ کچھ فونز اسی کے ذریعے پس منظر میں شیئرنگ کو بغیر بتائے روک دیتے ہیں۔ شیئرنگ کو بھروسے مند رکھنے کے لیے Haven کو اس سے مستثنیٰ کریں۔';
 
   @override
+  String get locationSettingsAndroidBackgroundRestrictedNote =>
+      'Android پس منظر میں Haven کے بیٹری کے استعمال کو محدود کر رہا ہے، اس لیے شیئرنگ رک سکتی ہے اور ہو سکتا ہے خود ہی دوبارہ شروع نہ ہو۔ اسے Haven کی ایپ کی ترتیبات میں \'بیٹری\' کے تحت بدلا جا سکتا ہے۔';
+
+  @override
+  String get locationSettingsIosBackgroundRefreshNote =>
+      'Haven کے لیے \'Background App Refresh\' بند ہے، اس لیے ہو سکتا ہے Haven کے بند ہونے کے بعد iOS اسے پس منظر میں دوبارہ شروع نہ کرے۔';
+
+  @override
+  String get locationSettingsIosLowPowerNote =>
+      '\'Low Power Mode\' آن ہے۔ یہ \'Background App Refresh\' کو عارضی طور پر روک دیتا ہے، اس لیے ہو سکتا ہے جب تک \'Low Power Mode\' بند نہ ہو، iOS Haven کو پس منظر میں دوبارہ شروع نہ کرے۔';
+
+  @override
   String get locationSettingsErrorSnack => 'کچھ غلط ہو گیا';
 
   @override
   String get locationSettingsIntro =>
-      'جب بھی ایپ کھلی ہو، Haven آپ کا مقام آپ کے حلقوں کے ساتھ شیئر کرتا ہے۔ اسے آن کریں تو Haven کے پس منظر میں ہوتے ہوئے بھی آپ کے حلقے اسے دیکھتے رہیں گے۔ اگر سسٹم نے Haven کو بند کر دیا تو آپ کی اپنی شیئرنگ رک جاتی ہے: Haven پھر بھی آپ کے حلقوں کے مقامات لانے کے لیے جاگ سکتا ہے، مگر آپ کا اپنا مقام بھیجنے کے لیے کبھی نہیں۔ Android پر شیئرنگ Haven کو ایپ سوئچر سے ہٹا دینے کے بعد بھی جاری رہتی ہے اور فون دوبارہ چالو ہونے پر خود ہی پھر شروع ہو جاتی ہے۔ iPhone پر شیئرنگ اُس وقت تک رکی رہتی ہے جب تک آپ Haven نہ کھولیں۔';
+      'جب بھی ایپ کھلی ہو، Haven آپ کا مقام آپ کے حلقوں کے ساتھ شیئر کرتا ہے۔ اسے آن کریں تو Haven کے پس منظر میں ہوتے ہوئے بھی آپ کے حلقے اسے دیکھتے رہیں گے۔ Haven کو ایپ سوئچر سے ہٹا دینے سے یہ ترتیب بند نہیں ہوتی؛ اسے صرف نیچے دیا گیا سوئچ ہی بند کرتا ہے۔';
+
+  @override
+  String get locationSettingsIntroAndroid =>
+      'Haven کو ایپ سوئچر سے ہٹا دینے پر بھی شیئرنگ جاری رہتی ہے۔ فون کے معمول کے مطابق دوبارہ چالو ہونے یا Haven کے اپ ڈیٹ ہونے کے بعد، اگر Haven کو ہر وقت آپ کا مقام استعمال کرنے کی اجازت ہو تو شیئرنگ خود ہی پھر شروع ہو جاتی ہے (Android 10 یا اس سے پرانے ورژن پر، اگر Haven کو آپ کا مقام استعمال کرنے کی کوئی بھی اجازت ہو)۔ اگر یہ اجازت نہ ہو، یا فون اچانک بند ہو جائے یا کریش ہو جائے، تو شیئرنگ رکی رہتی ہے اور Haven ایک اطلاع دکھاتا ہے جس پر ٹیپ کر کے شیئرنگ دوبارہ شروع کی جا سکتی ہے۔ Haven یہ اطلاع ہر وجہ کے لیے صرف ایک بار دکھاتا ہے، ہر بار نہیں۔ اگر آپ Android کے \'روکیں\' یا \'زبردستی روکیں\' سے Haven کو روک دیں تو شیئرنگ اُس وقت تک رکی رہتی ہے جب تک آپ Haven نہ کھولیں۔';
+
+  @override
+  String get locationSettingsIntroAndroidNoUpdateResume =>
+      'Haven کو ایپ سوئچر سے ہٹا دینے پر بھی شیئرنگ جاری رہتی ہے۔ فون کے معمول کے مطابق دوبارہ چالو ہونے کے بعد، اگر Haven کو ہر وقت آپ کا مقام استعمال کرنے کی اجازت ہو تو شیئرنگ خود ہی پھر شروع ہو جاتی ہے۔ اگر یہ اجازت نہ ہو، Haven اپ ڈیٹ ہو جائے، یا فون اچانک بند ہو جائے یا کریش ہو جائے، تو شیئرنگ رکی رہتی ہے اور Haven ایک اطلاع دکھاتا ہے جس پر ٹیپ کر کے شیئرنگ دوبارہ شروع کی جا سکتی ہے۔ Haven یہ اطلاع ہر وجہ کے لیے صرف ایک بار دکھاتا ہے، ہر بار نہیں۔ اگر آپ Android کے \'روکیں\' یا \'زبردستی روکیں\' سے Haven کو روک دیں تو شیئرنگ اُس وقت تک رکی رہتی ہے جب تک آپ Haven نہ کھولیں۔';
+
+  @override
+  String get locationSettingsIntroIos =>
+      'مقام کی اجازت \'Always\' پر ہو تو Haven کے بند ہونے کے بعد شیئرنگ خود ہی پھر شروع ہو سکتی ہے، اور اس کے لیے آپ کا اپنی جگہ سے ہلنا بھی ضروری نہیں؛ یہ کب ہو، اس کا فیصلہ iOS کرتا ہے، اس لیے اس کی کوئی ضمانت نہیں۔ iOS اُس وقت Haven کو جگا سکتا ہے جب آپ چند سو میٹر کا فاصلہ طے کر لیں، اور اُس وقت بھی جب وہ پس منظر میں ایپس کو تازہ کرتا ہے۔ اگر آپ Haven کو ایپ سوئچر سے ہٹا دیں تو بھی شیئرنگ خود ہی پھر شروع ہو سکتی ہے، لیکن iOS عموماً اُس وقت تک انتظار کرتا ہے جب تک آپ چند سو میٹر کا فاصلہ طے نہ کر لیں۔ فون دوبارہ چالو ہونے کے بعد ایسا تبھی ہوتا ہے جب آپ اسے اَن لاک بھی کر لیں۔ \'While Using the App\' پر Haven بند ہوتے ہی شیئرنگ رک جاتی ہے اور آپ کے اسے کھولنے پر دوبارہ شروع ہوتی ہے۔';
 
   @override
   String get locationSettingsToggleTitle => 'پس منظر میں شیئر کریں';
@@ -573,7 +617,25 @@ class AppLocalizationsUr extends AppLocalizations {
 
   @override
   String get locationSettingsIosLimitedNote =>
-      'آپ کی موجودہ اجازت کے ساتھ شیئرنگ پس منظر میں کام کرتی رہتی ہے، اور اس دوران iOS آپ کی اسکرین کے اوپری حصے میں اپنی نیلی مقام پٹی دکھاتا ہے۔ ترتیبات میں Haven کے لیے \'Always\' منتخب کریں تاکہ iOS کے ایپ بند کر دینے کے بعد Haven آپ کے حلقوں کے مقامات کی تازہ صورت حال بھی حاصل کر سکے۔ \'Always\' کے تحت iOS خود اُس پٹی کے بجائے اسٹیٹس بار میں مقام کا تیر دکھا سکتا ہے۔ آپ کی اپنی شیئرنگ تو Haven دوبارہ کھولنے پر ہی بحال ہوتی ہے۔';
+      'آپ کی موجودہ اجازت کے ساتھ شیئرنگ پس منظر میں کام کرتی رہتی ہے، اور اس دوران iOS آپ کی اسکرین کے اوپری حصے میں اپنی نیلی مقام پٹی دکھاتا ہے۔ اگر Haven بند ہو جائے تو شیئرنگ اُس وقت تک رکی رہتی ہے جب تک آپ اسے دوبارہ نہ کھولیں۔ ترتیبات میں Haven کے لیے \'Always\' منتخب ہو تو Haven کے بند ہونے کے بعد بھی شیئرنگ خود ہی پھر شروع ہو سکتی ہے، اور اس کے لیے آپ کا اپنی جگہ سے ہلنا بھی ضروری نہیں؛ یہ کب ہو، اس کا فیصلہ iOS کرتا ہے۔ \'Always\' کے تحت iOS اُس پٹی کے بجائے اسٹیٹس بار میں مقام کا تیر دکھا سکتا ہے۔';
+
+  @override
+  String get locationSettingsResumeConsentNote =>
+      'پس منظر میں شیئرنگ آن ہے۔ اگر یہ رک جائے، مثلاً فون دوبارہ چالو ہونے پر، تو Haven اسے اُس وقت تک خود دوبارہ شروع نہیں کرے گا جب تک آپ پس منظر میں شیئرنگ کے اپ ڈیٹ شدہ نوٹس سے متفق نہ ہوں۔';
+
+  @override
+  String get locationSettingsResumeConsentAction => 'نوٹس دیکھیں';
+
+  @override
+  String locationSettingsAndroidAllTimeNote(String optionLabel) {
+    return 'Haven کی مقام کی اجازت \'$optionLabel\' پر سیٹ نہیں ہے، اس لیے فون دوبارہ چالو ہونے یا Haven کے اپ ڈیٹ ہونے کے بعد شیئرنگ خود ہی دوبارہ شروع نہیں ہو گی۔ پھر وہ اُس وقت تک رکی رہے گی جب تک آپ Haven نہ کھولیں۔ Haven صرف پہلی بار ایک اطلاع کے ذریعے آپ کو یاد دلاتا ہے۔';
+  }
+
+  @override
+  String get locationSettingsAndroidAllTimeAction => 'اجازت تبدیل کریں';
+
+  @override
+  String get locationBackgroundAllTimeOptionFallback => 'ہر وقت اجازت دیں';
 
   @override
   String get locationSettingsAndroidHeader => 'بھروسے کے لیے OS ترتیبات';
@@ -584,7 +646,7 @@ class AppLocalizationsUr extends AppLocalizations {
 
   @override
   String get locationSettingsAndroidBattery =>
-      'بھروسے مند پس منظر شیئرنگ کے لیے Haven کو بیٹری بہتری سے بھی مستثنیٰ کریں۔ Settings → Apps → Haven → Battery → Allow all the time پر جائیں۔';
+      'بھروسے مند پس منظر شیئرنگ کے لیے Haven کو بیٹری بہتری سے بھی مستثنیٰ کریں۔ یہاں جائیں: ترتیبات ← ایپس ← Haven ← بیٹری ← پابندی کے بغیر۔';
 
   @override
   String get locationSettingsAndroidVendors =>
@@ -623,7 +685,7 @@ class AppLocalizationsUr extends AppLocalizations {
 
   @override
   String get locationDisclosureBackgroundIos =>
-      'یہ ایپ مقام کا ڈیٹا استعمال کرتی ہے تاکہ Haven کے پس منظر میں ہوتے ہوئے اور آپ کے اسے استعمال نہ کرتے ہوئے بھی آپ کے حلقوں کے ساتھ شیئرنگ ممکن ہو سکے۔ اگر iOS نے Haven کو بند کر دیا تو آپ کی اپنی شیئرنگ اُس وقت تک رکی رہے گی جب تک آپ اسے دوبارہ نہ کھولیں: Haven پھر بھی آپ کے حلقوں کے مقامات لانے کے لیے جاگ سکتا ہے، مگر آپ کا اپنا مقام بھیجنے کے لیے کبھی نہیں۔';
+      'یہ ایپ مقام کا ڈیٹا استعمال کرتی ہے تاکہ Haven کے پس منظر میں ہوتے ہوئے اور آپ کے اسے استعمال نہ کرتے ہوئے بھی آپ کے حلقوں کے ساتھ شیئرنگ ممکن ہو سکے۔ اگر مقام کی اجازت \'Always\' پر ہو تو Haven کے بند ہونے کے بعد شیئرنگ خود ہی پھر شروع ہو سکتی ہے، اور اس کے لیے آپ کا اپنی جگہ سے ہلنا بھی ضروری نہیں؛ یہ کب ہو، اس کا فیصلہ iOS کرتا ہے، اس لیے اس کی کوئی ضمانت نہیں۔ iOS اُس وقت Haven کو جگا سکتا ہے جب آپ چند سو میٹر کا فاصلہ طے کر لیں، اور اُس وقت بھی جب وہ پس منظر میں ایپس کو تازہ کرتا ہے۔ اگر آپ Haven کو ایپ سوئچر سے ہٹا دیں تو بھی شیئرنگ خود ہی پھر شروع ہو سکتی ہے، لیکن iOS عموماً اُس وقت تک انتظار کرتا ہے جب تک آپ چند سو میٹر کا فاصلہ طے نہ کر لیں۔ فون دوبارہ چالو ہونے کے بعد ایسا تبھی ہوتا ہے جب آپ اپنا فون اَن لاک بھی کر لیں۔ \'While Using the App\' پر Haven بند ہوتے ہی شیئرنگ رک جاتی ہے اور اُس وقت تک رکی رہتی ہے جب تک آپ اسے دوبارہ نہ کھولیں۔';
 
   @override
   String get locationDisclosureManage =>
@@ -636,8 +698,27 @@ class AppLocalizationsUr extends AppLocalizations {
   String get locationDisclosureNotNow => 'ابھی نہیں';
 
   @override
+  String get locationDisclosureUpdateLead =>
+      'جب سے آپ نے پس منظر میں شیئرنگ آن کی ہے، اس میں تبدیلی آئی ہے۔ اب شیئرنگ رک جانے کے بعد، مثلاً فون دوبارہ چالو ہونے پر، Haven نیچے بیان کی گئی صورتوں میں اسے خود ہی دوبارہ شروع کر سکتا ہے۔ اگر آپ \'ابھی نہیں\' منتخب کریں تو پس منظر میں شیئرنگ پہلے کی طرح کام کرتی رہے گی، لیکن ایک بار رک جانے کے بعد وہ اُس وقت تک رکی رہے گی جب تک آپ Haven نہ کھولیں۔';
+
+  @override
+  String locationBackgroundAllTimeStep(String optionLabel) {
+    return 'اس کے بعد Android جو اسکرین کھولے، اس پر Haven کی مقام کی اجازت \'$optionLabel\' پر سیٹ کریں تاکہ فون دوبارہ چالو ہونے کے بعد، اور Android 14 یا اس سے نئے ورژن پر Haven کے اپ ڈیٹ ہونے کے بعد بھی، شیئرنگ خود ہی دوبارہ شروع ہو سکے۔ اگر آپ ایسا نہ کریں تو شیئرنگ فون دوبارہ چالو ہونے یا Haven کے اپ ڈیٹ ہونے تک کام کرتی رہے گی، اور پھر اُس وقت تک رکی رہے گی جب تک آپ Haven نہ کھولیں۔';
+  }
+
+  @override
   String get fgsNotificationSharing =>
       'Haven مقام کی معلومات بھیج اور وصول کر رہا ہے';
+
+  @override
+  String get androidResumeNoticeTitle => 'مقام کی شیئرنگ رک گئی ہے';
+
+  @override
+  String get androidResumeNoticeBody =>
+      'Haven کھولنے اور اپنے حلقوں کے ساتھ اپنا مقام دوبارہ شیئر کرنا شروع کرنے کے لیے ٹیپ کریں۔';
+
+  @override
+  String get androidResumeNoticeChannelName => 'شیئرنگ کی یاد دہانیاں';
 
   @override
   String get fgsNotificationPaused =>
@@ -944,6 +1025,14 @@ class AppLocalizationsUr extends AppLocalizations {
       'Haven یہ حلقہ نہیں بنا سکتا۔ جو ریلے Haven حلقوں کے لیے استعمال کرتا ہے، وہ سب آپ کی اپنی ریلے فہرستوں میں شامل ہیں یا کبھی شامل رہے ہیں، اس لیے ان میں سے کوئی بھی اس حلقے کا ٹریفک نہیں لے جا سکتا۔';
 
   @override
+  String get circleCreateRefusedCircleFull =>
+      'نیا حلقہ آپ کے چنے ہوئے سب لوگوں کے ساتھ شروع نہیں ہو سکتا۔ کچھ بھی نہیں بھیجا گیا، اور کوئی حلقہ نہیں بنایا گیا۔ ہو سکتا ہے کم لوگوں کے ساتھ شروع کرنے سے مدد ملے۔';
+
+  @override
+  String get circleCreateRefusedCircleFullOne =>
+      'نیا حلقہ اس شخص کے ساتھ شروع نہیں ہو سکتا۔ کچھ بھی نہیں بھیجا گیا، اور کوئی حلقہ نہیں بنایا گیا۔';
+
+  @override
   String addMemberTitle(String circleName) {
     return '$circleName میں شامل کریں';
   }
@@ -1017,6 +1106,14 @@ class AppLocalizationsUr extends AppLocalizations {
   @override
   String get memberCannotReceiveInvitations =>
       'Haven آپ کے چنے ہوئے سب لوگوں کو مدعو نہیں کر سکتا، کیونکہ اسے یہ معلوم نہ ہو سکا کہ ان میں سے کم از کم ایک کا دعوت نامہ کہاں بھیجا جائے۔ جن لوگوں کو آپ نے چنا ہے، ان سے کہیں کہ دیکھ لیں کہ ان کی ایپ دعوت نامے وصول کر سکتی ہے، پھر دوبارہ کوشش کریں۔';
+
+  @override
+  String get addMemberCircleFull =>
+      'اس حلقے میں اس شخص کی گنجائش نہیں ہے۔ کچھ بھی نہیں بھیجا گیا، اور کسی کو شامل نہیں کیا گیا۔';
+
+  @override
+  String get addMemberCircleFullSeveral =>
+      'اس حلقے میں آپ کے چنے ہوئے سب لوگوں کی گنجائش نہیں ہے۔ کچھ بھی نہیں بھیجا گیا، اور کسی کو شامل نہیں کیا گیا۔ ہو سکتا ہے کم لوگوں کی گنجائش ہو۔';
 
   @override
   String get missedInvitationsShowWho => 'افراد دکھائیں';
@@ -1343,6 +1440,9 @@ class AppLocalizationsUr extends AppLocalizations {
   String get circleSelectorLoadError => 'حلقے لوڈ نہ ہو سکے';
 
   @override
+  String get circleSelectorStillLoading => 'ابھی لوڈ ہو رہا ہے…';
+
+  @override
   String get circleSelectorExpandedAnnouncement => 'حلقوں کی فہرست پھیلائی گئی';
 
   @override
@@ -1462,6 +1562,10 @@ class AppLocalizationsUr extends AppLocalizations {
   @override
   String get leaveDisbandedCircleDialogBody =>
       'یہ حلقہ ختم ہو چکا ہے، اس لیے اب اس کے ساتھ کچھ بھی شیئر نہیں ہوتا۔ اسے چھوڑنے سے یہ اس فون سے ہٹ جاتا ہے۔';
+
+  @override
+  String get leaveRemovedCircleDialogBody =>
+      'آپ اب اس حلقے میں نہیں ہیں، اس لیے اس کے ساتھ کچھ بھی شیئر نہیں ہوتا۔ اسے چھوڑنے سے یہ اس فون سے ہٹ جاتا ہے۔';
 
   @override
   String get leaveCircleDialogAdminNote =>
@@ -1681,6 +1785,13 @@ class AppLocalizationsUr extends AppLocalizations {
   String get identitySetUpCta => 'شناخت مرتب کریں';
 
   @override
+  String get identityUnreadableTitle => 'شناخت ابھی دستیاب نہیں';
+
+  @override
+  String get identityUnreadableMessage =>
+      'Haven اس وقت اس فون پر آپ کی شناخت نہیں پڑھ سکتا۔ اس کا مطلب یہ نہیں کہ وہ ختم ہو گئی ہے: Haven کوشش کرتا رہتا ہے اور جیسے ہی اسے پڑھا جا سکے، اسے یہاں دکھا دیتا ہے۔';
+
+  @override
   String get identityPublicKeyQrTitle => 'عوامی کلید QR';
 
   @override
@@ -1699,9 +1810,6 @@ class AppLocalizationsUr extends AppLocalizations {
   @override
   String get profileIsPublicNoticeBody =>
       'آپ کا ظاہری نام اور تصویر Nostr نیٹ ورک پر کسی کو بھی نظر آتے ہیں، صرف آپ کے حلقوں کے ارکان کو نہیں۔ صرف وہی شیئر کریں جسے عوامی کرنے میں آپ راحت محسوس کریں۔';
-
-  @override
-  String get identityRefreshProfileTooltip => 'عوامی پروفائل تازہ کریں';
 
   @override
   String get identityAdvancedExportError =>
@@ -1866,6 +1974,23 @@ class AppLocalizationsUr extends AppLocalizations {
   String get memberNicknameSheetClearedAnnouncement => 'عرفی نام صاف ہو گیا';
 
   @override
+  String get memberNicknameSheetSavedLabel => 'عرفی نام محفوظ ہو گیا';
+
+  @override
+  String get memberNicknameSheetNoneLabel => 'کوئی عرفی نام مقرر نہیں';
+
+  @override
+  String get memberNicknameSheetSavingLabel => 'عرفی نام محفوظ ہو رہا ہے';
+
+  @override
+  String get memberNicknameSheetRetryLabel =>
+      'عرفی نام محفوظ نہیں ہوا۔ دوبارہ کوشش کریں';
+
+  @override
+  String get memberNicknameSheetSaveFailedAnnouncement =>
+      'عرفی نام محفوظ نہیں ہوا، دوبارہ کوشش کریں';
+
+  @override
   String get npubQrScanLabel => 'مجھے شامل کرنے کے لیے اسکین کریں';
 
   @override
@@ -1926,28 +2051,11 @@ class AppLocalizationsUr extends AppLocalizations {
   String get avatarFullscreenLoadError => 'تصویر لوڈ نہ ہو سکی';
 
   @override
-  String get mapInitializing => 'ابتدائی تیاری ہو رہی ہے...';
-
-  @override
-  String get mapInitFailedTitle => 'ابتدائی تیاری ناکام';
-
-  @override
-  String get mapInitFailedMessage =>
-      'مقام کی سروسز کی ابتدائی تیاری میں ناکامی۔';
-
-  @override
-  String get mapInitFailedRetry =>
-      'ابتدائی تیاری ناکام۔ براہِ کرم دوبارہ کوشش کریں۔';
-
-  @override
   String get mapLocationOffMessage =>
       'خود کو اور اپنے حلقوں کو نقشے پر دیکھنے کے لیے مقام آن کریں۔';
 
   @override
   String get mapGettingLocation => 'مقام حاصل کیا جا رہا ہے...';
-
-  @override
-  String get mapLoadingMap => 'نقشہ لوڈ ہو رہا ہے...';
 
   @override
   String get mapLocationOffTitle => 'مقام بند ہے';
@@ -2103,6 +2211,13 @@ class AppLocalizationsUr extends AppLocalizations {
       'ایک منتظم نے یہ حلقہ ختم کر دیا ہے، اس لیے اب اس کے ساتھ کچھ بھی شیئر نہیں ہوتا۔ اسے اس فون سے ہٹانے کے لیے یہ حلقہ چھوڑیں۔';
 
   @override
+  String get sharingHealthTitleRemoved => 'آپ اب اس حلقے میں نہیں ہیں';
+
+  @override
+  String get sharingHealthBodyRemoved =>
+      'اب اس حلقے کے ساتھ کچھ بھی شیئر نہیں ہوتا۔ اگر آپ کو دوبارہ مدعو کیا جائے تو دعوت قبول کرنے سے یہ حلقہ واپس آ جاتا ہے۔ اسے اس فون سے ہٹانے کے لیے یہ حلقہ چھوڑیں۔';
+
+  @override
   String get sharingHealthQuarantineRetryHint =>
       'اس حلقے کو دوبارہ لوڈ کرنے کی کوشش کرتا ہے';
 
@@ -2249,6 +2364,10 @@ class AppLocalizationsUr extends AppLocalizations {
       'اس حلقے کا ایک دعوت نامہ ابھی تک بھیجا نہیں جا سکا۔ جب تک ایپ کھلی ہو، Haven آپ کے مدعو کرنے کے بعد زیادہ سے زیادہ ایک دن تک اسے بھیجتا رہتا ہے۔ اگر تب تک وہ شامل نہ ہوں تو انہیں ہٹا کر دوبارہ شامل کریں۔';
 
   @override
+  String get changeNoteCircleFull =>
+      'اس حلقے کا ایک دعوت نامہ، جو بھیجے جانے کا منتظر تھا، منسوخ کر دیا گیا: حلقے میں اُن سب لوگوں کی گنجائش نہیں جنہیں یہ دعوت نامہ شامل کرتا۔ کچھ بھی نہیں بھیجا گیا، اور کسی کو شامل نہیں کیا گیا۔';
+
+  @override
   String get changeNoteUnreadLocation =>
       'اس حلقے کو بھیجی گئی کچھ حالیہ اپ ڈیٹس اس فون پر کھولی نہیں جا سکیں۔';
 
@@ -2328,6 +2447,22 @@ class AppLocalizationsUr extends AppLocalizations {
 
   @override
   String get userLocationMarkerSemantics => 'آپ کے مقام کا نشان';
+
+  @override
+  String userLocationMarkerApproximateSemantics(int count) {
+    final intl.NumberFormat countNumberFormat =
+        intl.NumberFormat.decimalPattern(localeName);
+    final String countString = countNumberFormat.format(count);
+
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: 'آپ کا تخمینی مقام، $countString منٹ پہلے کا',
+      one: 'آپ کا تخمینی مقام، 1 منٹ پہلے کا',
+      zero: 'آپ کا تخمینی مقام، ایک منٹ سے کم پہلے کا',
+    );
+    return '$_temp0';
+  }
 
   @override
   String memberMarkerMinutesShort(int count) {

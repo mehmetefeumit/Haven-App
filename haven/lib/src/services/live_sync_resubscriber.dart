@@ -14,7 +14,7 @@ import 'package:haven/src/utils/log_alias.dart';
 const int _kRelayLifecycleOpTimeoutSecs = 10;
 
 /// Mirror of `SUBSCRIBE_CONNECT_WAIT_SECS` in the same Rust module — the
-/// early-returning handshake grace a `start` waits before its first REQ.
+/// early-returning handshake grace a `start` gives each REQ's own relays.
 /// Pinned by the same guard.
 const int _kSubscribeConnectWaitSecs = 5;
 

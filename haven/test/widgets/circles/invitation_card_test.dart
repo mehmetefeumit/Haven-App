@@ -342,6 +342,23 @@ void main() {
     );
 
     testWidgets(
+      "the accepted circle is stored as the user's choice of circle",
+      (tester) async {
+        final service = _GatedCircleService();
+        final l10n = await pumpOnOwnRoute(tester, service);
+
+        await tester.tap(find.text(l10n.invitationCardAccept));
+        await tester.pump();
+        service.accept.complete(
+          TestCircleFactory.createCircle(mlsGroupId: _invitation().mlsGroupId),
+        );
+        await tester.pumpAndSettle();
+
+        expect(service.selectionWrites, [_invitation().mlsGroupId]);
+      },
+    );
+
+    testWidgets(
       'a decline that finishes after the user left the screen still lands',
       (tester) async {
         final service = _GatedCircleService();

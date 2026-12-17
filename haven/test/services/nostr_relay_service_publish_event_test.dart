@@ -3,6 +3,8 @@
 // the core fills those fields is Rust's (`rust_builder` api.rs
 // `a_clock_refusal_crosses_typed_and_no_other_failure_does`,
 // `a_group_message_is_refused_before_any_relay_is_asked_and_nothing_else_is`).
+// And that `disconnectRelay` never throws: a relay a list edit drops is let go
+// after its removal scrub, and a failure there must not block the edit.
 import 'package:flutter_test/flutter_test.dart';
 import 'package:haven/src/rust/api.dart';
 import 'package:haven/src/services/nostr_relay_service.dart';
@@ -14,10 +16,17 @@ const _groupHex =
     'cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd';
 const _relay = 'wss://planted-relay.example';
 
-/// A pool whose `publishEvent` throws [error], or answers [result].
+/// A pool whose `publishEvent` throws [error], or answers [result], and whose
+/// `disconnectRelay` throws [error].
 class _Pool implements RelayManagerFfi {
   Object? error;
   PublishResultFfi? result;
+
+  @override
+  Future<void> disconnectRelay({required String url}) async {
+    final e = error;
+    if (e != null) return Future.error(e);
+  }
 
   @override
   Future<PublishResultFfi> publishEvent({
@@ -130,5 +139,17 @@ void main() {
       ..assertContains('refused invalidRelay')
       ..assertContains('Failed to publish event: StateError')
       ..assertNoNeedles([_groupHex, _relay]);
+  });
+
+  test('a disconnect that fails returns normally and logs its type only',
+      () async {
+    final logs = LogCapture.install();
+    pool.error = StateError('cannot remove $_relay');
+
+    await service.disconnectRelay(_relay);
+
+    logs
+      ..assertContains('disconnectRelay failed: StateError')
+      ..assertNoNeedles([_relay]);
   });
 }

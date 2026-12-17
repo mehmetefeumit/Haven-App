@@ -217,6 +217,26 @@ class AppLocalizationsRu extends AppLocalizations {
   String get settingsAboutTitle => 'О приложении';
 
   @override
+  String get diagnosticReportTitle => 'Диагностический отчёт';
+
+  @override
+  String get diagnosticReportIntro =>
+      'Краткая сводка о работе обмена местоположением, приглашений и реле на этом устройстве — её можно приложить к сообщению об ошибке. Сам отчёт написан на английском языке, чтобы команда Haven могла его прочитать.';
+
+  @override
+  String get diagnosticReportPrivacy =>
+      'В отчёте нет ни имён, ни местоположений, ни ключей, ни адресов реле. Haven никогда никуда его не отправляет — только вы решаете, кому его показать.';
+
+  @override
+  String get diagnosticReportBuilding => 'Готовим отчёт';
+
+  @override
+  String get diagnosticReportCopy => 'Скопировать отчёт';
+
+  @override
+  String get diagnosticReportCopied => 'Отчёт скопирован в буфер обмена';
+
+  @override
   String get settingsDebugOverlayTitle => 'Оверлей журнала отладки';
 
   @override
@@ -569,11 +589,35 @@ class AppLocalizationsRu extends AppLocalizations {
       'Оптимизация батареи для Haven всё ещё включена. На некоторых телефонах она без предупреждения останавливает фоновый обмен. Исключите Haven, чтобы обмен работал надёжно.';
 
   @override
+  String get locationSettingsAndroidBackgroundRestrictedNote =>
+      'Android ограничивает использование батареи приложением Haven в фоне, поэтому обмен может остановиться и не возобновиться сам. Изменить это можно в настройках приложения Haven, в параметрах батареи.';
+
+  @override
+  String get locationSettingsIosBackgroundRefreshNote =>
+      'Для Haven выключено «Обновление контента», поэтому после закрытия Haven iOS может не запустить его снова в фоне.';
+
+  @override
+  String get locationSettingsIosLowPowerNote =>
+      'Включён режим энергосбережения. Он приостанавливает «Обновление контента», поэтому iOS может не запустить Haven снова в фоне, пока режим энергосбережения не будет выключен.';
+
+  @override
   String get locationSettingsErrorSnack => 'Что-то пошло не так';
 
   @override
   String get locationSettingsIntro =>
-      'Haven делится вашим местоположением с вашими кругами всё время, пока приложение открыто. Включите этот параметр — и круги будут видеть его и тогда, когда Haven работает в фоне. Если система закроет Haven, отправка вашего местоположения прекратится: Haven по-прежнему может просыпаться, чтобы получить местоположения ваших кругов, но никогда — чтобы отправить ваше. На Android отправка продолжается, даже если смахнуть Haven из списка недавних приложений, и сама собой возобновляется после перезагрузки телефона. На iPhone отправка не возобновится, пока вы не откроете Haven.';
+      'Haven делится вашим местоположением с вашими кругами всё время, пока приложение открыто. Включите этот параметр — и круги будут видеть его и тогда, когда Haven работает в фоне. Если закрыть Haven смахиванием, этот параметр не выключится: выключить его можно только переключателем ниже.';
+
+  @override
+  String get locationSettingsIntroAndroid =>
+      'Обмен продолжается, даже если смахнуть Haven из списка недавних приложений. После обычной перезагрузки телефона или обновления Haven обмен возобновится сам, если для Haven выбран доступ к местоположению в любом режиме (на Android 10 и более ранних версиях — если Haven вообще разрешён доступ к местоположению). Если такого доступа нет или если телефон внезапно выключился либо дал сбой, обмен не возобновится, а Haven покажет уведомление: нажмите на него, чтобы возобновить обмен. Это уведомление Haven показывает только один раз по каждой причине, а не каждый раз. Если остановить Haven средствами Android — кнопкой «Остановить» в списке активных приложений или в сведениях о приложении, — обмен не возобновится, пока вы не откроете Haven.';
+
+  @override
+  String get locationSettingsIntroAndroidNoUpdateResume =>
+      'Обмен продолжается, даже если смахнуть Haven из списка недавних приложений. После обычной перезагрузки телефона обмен возобновится сам, если для Haven выбран доступ к местоположению в любом режиме. Если такого доступа нет, если Haven обновился или если телефон внезапно выключился либо дал сбой, обмен не возобновится, а Haven покажет уведомление: нажмите на него, чтобы возобновить обмен. Это уведомление Haven показывает только один раз по каждой причине, а не каждый раз. Если остановить Haven средствами Android — кнопкой «Остановить» в списке активных приложений или в сведениях о приложении, — обмен не возобновится, пока вы не откроете Haven.';
+
+  @override
+  String get locationSettingsIntroIos =>
+      'Если выбран доступ к геопозиции «Всегда», после закрытия Haven обмен может возобновиться сам, даже если вы оставались на месте; когда это произойдёт, решает iOS, поэтому возобновление не гарантируется. iOS может запустить Haven, когда вы переместитесь на несколько сотен метров, а также когда обновляет контент приложений в фоне. Если смахнуть Haven, чтобы закрыть его, обмен всё равно может возобновиться сам, но обычно iOS ждёт, пока вы переместитесь на несколько сотен метров. После перезагрузки телефона для этого нужно ещё и разблокировать его. Если выбран доступ «При использовании приложения», обмен прекращается после закрытия Haven и возобновляется, когда вы его открываете.';
 
   @override
   String get locationSettingsToggleTitle => 'Делиться в фоне';
@@ -584,7 +628,26 @@ class AppLocalizationsRu extends AppLocalizations {
 
   @override
   String get locationSettingsIosLimitedNote =>
-      'Обмен продолжает работать в фоне и при текущем разрешении, и всё это время iOS показывает вверху экрана свою синюю полосу геопозиции. Установите для Haven доступ к геопозиции «Всегда» в Настройках, чтобы он мог получать пропущенные обновления ваших кругов и после того, как iOS закроет приложение. При доступе «Всегда» iOS может показывать в строке состояния свою стрелку геопозиции вместо этой полосы. Ваш собственный обмен возобновится, когда вы снова откроете Haven.';
+      'Обмен продолжает работать в фоне и при текущем разрешении, и всё это время iOS показывает вверху экрана свою синюю полосу геопозиции. Если Haven будет закрыт, обмен остановится до тех пор, пока вы снова его не откроете. Если в Настройках выбрать для Haven доступ к геопозиции «Всегда», после закрытия Haven обмен сможет возобновиться сам, даже если вы оставались на месте; когда это произойдёт, решает iOS. При доступе «Всегда» iOS может показывать в строке состояния свою стрелку геопозиции вместо этой полосы.';
+
+  @override
+  String get locationSettingsResumeConsentNote =>
+      'Фоновый обмен включён. Если он остановится, например после перезагрузки телефона, Haven не возобновит его сам, пока вы не согласитесь с обновлённым описанием фонового обмена.';
+
+  @override
+  String get locationSettingsResumeConsentAction => 'Открыть описание';
+
+  @override
+  String locationSettingsAndroidAllTimeNote(String optionLabel) {
+    return 'Для Haven не выбран вариант доступа к местоположению «$optionLabel», поэтому после перезагрузки телефона или обновления Haven обмен не возобновится сам и останется остановленным, пока вы не откроете Haven. Haven напомнит об этом уведомлением только в первый раз.';
+  }
+
+  @override
+  String get locationSettingsAndroidAllTimeAction => 'Изменить разрешение';
+
+  @override
+  String get locationBackgroundAllTimeOptionFallback =>
+      'Разрешить в любом режиме';
 
   @override
   String get locationSettingsAndroidHeader => 'Настройки ОС для надёжности';
@@ -634,7 +697,7 @@ class AppLocalizationsRu extends AppLocalizations {
 
   @override
   String get locationDisclosureBackgroundIos =>
-      'Это приложение использует данные о местоположении, чтобы обмен с вашими кругами работал, даже когда Haven находится в фоне и вы им не пользуетесь. Если iOS закроет Haven, обмен прекратится, пока вы не откроете его снова: Haven по-прежнему может просыпаться, чтобы получить местоположения ваших кругов, но никогда — чтобы отправить ваше.';
+      'Это приложение использует данные о местоположении, чтобы обмен с вашими кругами работал, даже когда Haven находится в фоне и вы им не пользуетесь. Если выбран доступ к геопозиции «Всегда», после закрытия Haven обмен может возобновиться сам, даже если вы оставались на месте; когда это произойдёт, решает iOS, поэтому возобновление не гарантируется. iOS может запустить Haven, когда вы переместитесь на несколько сотен метров, а также когда обновляет контент приложений в фоне. Если смахнуть Haven, чтобы закрыть его, обмен всё равно может возобновиться сам, но обычно iOS ждёт, пока вы переместитесь на несколько сотен метров. После перезагрузки для этого нужно ещё и разблокировать телефон. Если выбран доступ «При использовании приложения», обмен прекращается после закрытия Haven и не возобновляется, пока вы снова его не откроете.';
 
   @override
   String get locationDisclosureManage =>
@@ -647,8 +710,27 @@ class AppLocalizationsRu extends AppLocalizations {
   String get locationDisclosureNotNow => 'Не сейчас';
 
   @override
+  String get locationDisclosureUpdateLead =>
+      'Фоновый обмен изменился с тех пор, как вы его включили. Теперь Haven может сам возобновить обмен после его остановки — например, после перезагрузки телефона — в случаях, описанных ниже. Если выбрать «Не сейчас», фоновый обмен продолжит работать как прежде, но после остановки не возобновится, пока вы не откроете Haven.';
+
+  @override
+  String locationBackgroundAllTimeStep(String optionLabel) {
+    return 'Далее на экране, который откроет Android, выберите для Haven вариант доступа к местоположению «$optionLabel», чтобы обмен мог возобновляться сам после перезагрузки телефона, а на Android 14 и более поздних версиях — ещё и после обновления Haven. Если этого не сделать, обмен будет работать до перезагрузки телефона или обновления Haven, а затем остановится и не возобновится, пока вы не откроете Haven.';
+  }
+
+  @override
   String get fgsNotificationSharing =>
       'Haven отправляет и получает данные о местоположении';
+
+  @override
+  String get androidResumeNoticeTitle => 'Обмен местоположением остановлен';
+
+  @override
+  String get androidResumeNoticeBody =>
+      'Нажмите, чтобы открыть Haven и возобновить обмен местоположением с вашими кругами.';
+
+  @override
+  String get androidResumeNoticeChannelName => 'Напоминания об обмене';
 
   @override
   String get fgsNotificationPaused =>
@@ -968,6 +1050,14 @@ class AppLocalizationsRu extends AppLocalizations {
       'Haven не может создать этот круг: все реле, которые он использует для кругов, входят или раньше входили в ваши собственные списки реле, поэтому ни одно из них не годится для нового круга.';
 
   @override
+  String get circleCreateRefusedCircleFull =>
+      'Новый круг не получится создать сразу со всеми, кого вы выбрали. Ничего не отправлено, и круг не создан. Возможно, поможет начать с меньшего числа людей.';
+
+  @override
+  String get circleCreateRefusedCircleFullOne =>
+      'Новый круг не получится создать с этим человеком. Ничего не отправлено, и круг не создан.';
+
+  @override
   String addMemberTitle(String circleName) {
     return 'Добавить в круг «$circleName»';
   }
@@ -1051,6 +1141,14 @@ class AppLocalizationsRu extends AppLocalizations {
   @override
   String get memberCannotReceiveInvitations =>
       'Haven не может пригласить всех выбранных вами людей: не удалось найти, куда отправить как минимум одно из приглашений. Попросите выбранных вами людей проверить, может ли их приложение получать приглашения, а затем попробуйте снова.';
+
+  @override
+  String get addMemberCircleFull =>
+      'В этом круге нет места для этого человека. Ничего не отправлено, и никто не добавлен.';
+
+  @override
+  String get addMemberCircleFullSeveral =>
+      'Этот круг не может принять всех, кого вы выбрали. Ничего не отправлено, и никто не добавлен. Меньшее число людей, возможно, поместится.';
 
   @override
   String get missedInvitationsShowWho => 'Показать, кому';
@@ -1376,6 +1474,9 @@ class AppLocalizationsRu extends AppLocalizations {
   String get circleSelectorLoadError => 'Не удалось загрузить круги';
 
   @override
+  String get circleSelectorStillLoading => 'Ещё загружается…';
+
+  @override
   String get circleSelectorExpandedAnnouncement => 'Список кругов развёрнут';
 
   @override
@@ -1503,6 +1604,10 @@ class AppLocalizationsRu extends AppLocalizations {
   @override
   String get leaveDisbandedCircleDialogBody =>
       'Этот круг закрыт, поэтому в нём больше ничего не передаётся. Если покинуть его, он будет удалён с этого телефона.';
+
+  @override
+  String get leaveRemovedCircleDialogBody =>
+      'Вы больше не состоите в этом круге, поэтому обмена с ним нет. Покинув круг, вы удалите его с этого телефона.';
 
   @override
   String get leaveCircleDialogAdminNote =>
@@ -1728,6 +1833,13 @@ class AppLocalizationsRu extends AppLocalizations {
   String get identitySetUpCta => 'Настроить личность';
 
   @override
+  String get identityUnreadableTitle => 'Личность пока недоступна';
+
+  @override
+  String get identityUnreadableMessage =>
+      'Haven сейчас не может прочитать вашу личность на этом телефоне. Это не значит, что она исчезла: Haven продолжает попытки и покажет её здесь, как только её удастся прочитать.';
+
+  @override
   String get identityPublicKeyQrTitle => 'QR публичного ключа';
 
   @override
@@ -1746,9 +1858,6 @@ class AppLocalizationsRu extends AppLocalizations {
   @override
   String get profileIsPublicNoticeBody =>
       'Ваше отображаемое имя и фото видны любому в сети Nostr, а не только участникам ваших кругов. Делитесь только тем, что готовы сделать публичным.';
-
-  @override
-  String get identityRefreshProfileTooltip => 'Обновить публичный профиль';
 
   @override
   String get identityAdvancedExportError =>
@@ -1914,6 +2023,23 @@ class AppLocalizationsRu extends AppLocalizations {
   String get memberNicknameSheetClearedAnnouncement => 'Псевдоним убран';
 
   @override
+  String get memberNicknameSheetSavedLabel => 'Псевдоним сохранён';
+
+  @override
+  String get memberNicknameSheetNoneLabel => 'Псевдоним не задан';
+
+  @override
+  String get memberNicknameSheetSavingLabel => 'Сохраняем псевдоним';
+
+  @override
+  String get memberNicknameSheetRetryLabel =>
+      'Псевдоним не сохранён. Повторить';
+
+  @override
+  String get memberNicknameSheetSaveFailedAnnouncement =>
+      'Псевдоним не сохранён, попробуйте снова';
+
+  @override
   String get npubQrScanLabel => 'Отсканируйте, чтобы добавить меня';
 
   @override
@@ -1974,28 +2100,11 @@ class AppLocalizationsRu extends AppLocalizations {
   String get avatarFullscreenLoadError => 'Не удалось загрузить фото';
 
   @override
-  String get mapInitializing => 'Инициализация...';
-
-  @override
-  String get mapInitFailedTitle => 'Не удалось инициализировать';
-
-  @override
-  String get mapInitFailedMessage =>
-      'Не удалось инициализировать службы геолокации.';
-
-  @override
-  String get mapInitFailedRetry =>
-      'Инициализация не удалась. Пожалуйста, повторите попытку.';
-
-  @override
   String get mapLocationOffMessage =>
       'Включите местоположение, чтобы видеть себя и свои круги на карте.';
 
   @override
   String get mapGettingLocation => 'Определяем местоположение...';
-
-  @override
-  String get mapLoadingMap => 'Загрузка карты...';
 
   @override
   String get mapLocationOffTitle => 'Местоположение выключено';
@@ -2158,6 +2267,13 @@ class AppLocalizationsRu extends AppLocalizations {
       'Круг закрыт одним из админов, поэтому в нём больше ничего не передаётся. Покиньте его, чтобы удалить с этого телефона.';
 
   @override
+  String get sharingHealthTitleRemoved => 'Вы больше не состоите в этом круге';
+
+  @override
+  String get sharingHealthBodyRemoved =>
+      'Обмена с этим кругом больше нет. Если вас пригласят снова, круг вернётся, когда вы примете приглашение. Покиньте его, чтобы удалить с этого телефона.';
+
+  @override
   String get sharingHealthQuarantineRetryHint =>
       'Повторяет попытку загрузить этот круг';
 
@@ -2306,6 +2422,10 @@ class AppLocalizationsRu extends AppLocalizations {
       'Приглашение в этот круг не прошло. Пока приложение открыто, Haven продолжает его отправлять, но не дольше суток с момента приглашения. Если человек к тому времени не вступит, удалите его из круга и добавьте снова.';
 
   @override
+  String get changeNoteCircleFull =>
+      'Приглашение в этот круг, ожидавшее отправки, отменено: круг не может принять всех, кого оно должно было добавить. Ничего не отправлено, и никто не добавлен.';
+
+  @override
   String get changeNoteUnreadLocation =>
       'Некоторые недавние обновления, отправленные в этот круг, не удалось открыть на этом телефоне.';
 
@@ -2386,6 +2506,28 @@ class AppLocalizationsRu extends AppLocalizations {
 
   @override
   String get userLocationMarkerSemantics => 'Маркер вашего местоположения';
+
+  @override
+  String userLocationMarkerApproximateSemantics(int count) {
+    final intl.NumberFormat countNumberFormat =
+        intl.NumberFormat.decimalPattern(localeName);
+    final String countString = countNumberFormat.format(count);
+
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other:
+          'Ваше примерное местоположение, определено $countString минуты назад',
+      many:
+          'Ваше примерное местоположение, определено $countString минут назад',
+      few:
+          'Ваше примерное местоположение, определено $countString минуты назад',
+      one:
+          'Ваше примерное местоположение, определено $countString минуту назад',
+      zero: 'Ваше примерное местоположение, определено меньше минуты назад',
+    );
+    return '$_temp0';
+  }
 
   @override
   String memberMarkerMinutesShort(int count) {

@@ -20,7 +20,7 @@
 #    first argument to a `prefs.<accessor>(` / `_prefs.<accessor>(` call
 #    ANYWHERE in haven/lib. This is a USAGE test, not a naming convention: it is
 #    what correctly excludes the `flutter_secure_storage` identity-key literal
-#    (three call sites share `'haven.nostr.identity'`, none of them SharedPreferences),
+#    (one shared `identityStorageKey = 'haven.nostr.identity'`, never a SharedPreferences key),
 #    the isolate-to-isolate liveness ping/pong Map keys, and the compile-time
 #    `stadiaApiKey` — all of which happen to be named `*Key` too, so a
 #    naming-only filter would misclassify every one of them.
@@ -89,6 +89,9 @@ declare -A KEEP_LIST=(
   [kBackgroundSharingKey]="the user's background-sharing TOGGLE STATE — deliberately left set (identity_provider.dart documents why); load-bearing for scripts/ci/check_m7_native_wake_guards.sh and the M7 background-wake docs"
   [kLocationDisclosureAcceptedKey]="Play 'Prominent Disclosure' consent record — a device preference, not identity or circle data"
   [kLocationDisclosureBackgroundAcceptedKey]="same Play-policy consent, background variant"
+  [kLocationDisclosureBackgroundVersionKey]="which background-disclosure text that kept consent record accepted; kept with the bool it qualifies, since a kept bool without it reads as an older acceptance and would re-show the dialog for no change"
+  [kLocationDisclosureBackgroundPromptedVersionKey]="which background-disclosure version was last shown in re-confirm mode — part of the same device-level consent record"
+  [kAndroidBackgroundLocationPromptedKey]="whether Android's 'Allow all the time' step was shown; mirrors an OS permission that itself survives the delete, so it is a device preference, not identity or circle data"
   [kOnboardingIntroSeenKey]="onboarding flag — a device preference"
   [kOnboardingDisplayNameSetKey]="onboarding flag — a device preference"
   [kOnboardingCompletedKey]="onboarding flag — a device preference"

@@ -21,7 +21,7 @@ use sha2::{Digest, Sha256};
 use super::config::SUB_ID_PREFIX_BYTES;
 
 /// Which plane a subscription belongs to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PlaneKind {
     /// `kind:445` group messages (multiplexed by `#h`).
     Group,

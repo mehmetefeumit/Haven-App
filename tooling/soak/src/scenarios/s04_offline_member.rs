@@ -11,7 +11,7 @@
 //! # `offline` is a paused engine, not an unplugged socket
 //!
 //! `go_offline` settles first and then closes every REQ; nothing disconnects,
-//! so the pool's reconnect ladder is genuinely not in the path and the honest
+//! so the session's re-dial is genuinely not in the path and the honest
 //! price of a resume is the subscribe ladder. That is why every arm here
 //! recovers from `Undisturbed` and pays `resubscribes` instead.
 //!

@@ -26,8 +26,6 @@
 
 mod helpers;
 
-use std::time::Duration;
-
 use haven_core::nostr::mls::SessionManager;
 use haven_core::relay::maintenance::{
     build_kp_maintenance_events, build_kp_maintenance_events_reusing, decide_kp_maintenance,
@@ -35,7 +33,7 @@ use haven_core::relay::maintenance::{
     KeyPackageLifetime, KpMaintenanceDecision, RelayKpEntry, RelayKpPerRelay, RelayKpSnapshot,
     TrackedKpLifetime, TrackedKpSlot,
 };
-use haven_core::relay::RelayManager;
+use haven_core::relay::{PublishResult, RelayManager};
 use nostr::{Keys, Kind};
 use nostr_relay_builder::MockRelay;
 
@@ -166,9 +164,14 @@ async fn served_until(
     panic!("the relay never reached the expected state: {what}");
 }
 
-/// Waits for the relay to have persisted a write before the next probe.
-async fn settle() {
-    tokio::time::sleep(Duration::from_millis(250)).await;
+/// Asserts every relay in `relays` acknowledged `published`: a relay stores
+/// an event before it acknowledges it, so the next probe reads it.
+fn stored(published: &PublishResult, relays: &[String]) {
+    assert_eq!(
+        published.accepted_by.len(),
+        relays.len(),
+        "every relay acknowledged the write"
+    );
 }
 
 /// A lifetime whose rotation threshold falls exactly at `now`.
@@ -202,10 +205,11 @@ async fn past_threshold_package_is_reminted_into_the_same_slot() {
         .expect("first publish");
     let slot_d = first.d_tag.clone();
     let first_bytes = first.key_package.bytes().to_vec();
-    mgr.publish_event(&first.event, &own)
+    let published = mgr
+        .publish_event(&first.event, &own)
         .await
         .expect("publish");
-    settle().await;
+    stored(&published, &own);
 
     // The real lifetime of the real package, read off the package itself.
     let TrackedKpLifetime::Known(lifetime) = read_kp_lifetime(&first_bytes) else {
@@ -288,10 +292,11 @@ async fn past_threshold_package_is_reminted_into_the_same_slot() {
          tick would rotate forever"
     );
 
-    mgr.publish_event(&second.event, &targets)
+    let published = mgr
+        .publish_event(&second.event, &targets)
         .await
         .expect("publish rotation");
-    settle().await;
+    stored(&published, &targets);
 
     // What a peer now fetches from the slot.
     let served = fetch_slot(&mgr, dev.keys.public_key(), &own, &slot_d).await;
@@ -334,15 +339,16 @@ async fn a_heal_republishes_the_tracked_event_and_the_rotation_clock_does_not_mo
     .await
     .expect("first publish");
     let slot_d = first.d_tag.clone();
-    mgr.publish_event(&first.event, std::slice::from_ref(&url_a))
+    let published = mgr
+        .publish_event(&first.event, std::slice::from_ref(&url_a))
         .await
         .expect("publish to A");
+    stored(&published, std::slice::from_ref(&url_a));
     assert!(dev
         .session
         .promote_key_package(&first.event.id, now_secs())
         .await
         .expect("promote"));
-    settle().await;
 
     let tracked_package = dev
         .session
@@ -380,10 +386,11 @@ async fn a_heal_republishes_the_tracked_event_and_the_rotation_clock_does_not_mo
     let frozen = tracked_package
         .published
         .expect("the acknowledged event is tracked");
-    mgr.publish_event(&frozen, &targets)
+    let published = mgr
+        .publish_event(&frozen, &targets)
         .await
         .expect("publish heal");
-    settle().await;
+    stored(&published, &targets);
 
     // B now serves the very event A serves: one signature, one `created_at`.
     for url in [&url_a, &url_b] {
@@ -694,14 +701,16 @@ async fn a_created_at_tie_leaves_the_slot_winner_up_to_the_relay() {
     } else {
         (&b, &a)
     };
-    mgr.publish_event(&lower_id.event, &own)
+    let published = mgr
+        .publish_event(&lower_id.event, &own)
         .await
         .expect("lower id first");
-    settle().await;
-    mgr.publish_event(&higher_id.event, &own)
+    stored(&published, &own);
+    let published = mgr
+        .publish_event(&higher_id.event, &own)
         .await
         .expect("higher id second");
-    settle().await;
+    stored(&published, &own);
 
     let served = fetch_slot(&mgr, dev.keys.public_key(), &own, &slot_d).await;
     assert_eq!(served.len(), 1, "one addressable slot, one event");
@@ -783,10 +792,10 @@ async fn monotonic_floor_makes_a_same_second_replacement_win_the_slot() {
         }
     };
 
-    mgr.publish_event(&old.event, &own).await.expect("old");
-    settle().await;
-    mgr.publish_event(&new.event, &own).await.expect("new");
-    settle().await;
+    let published = mgr.publish_event(&old.event, &own).await.expect("old");
+    stored(&published, &own);
+    let published = mgr.publish_event(&new.event, &own).await.expect("new");
+    stored(&published, &own);
 
     let served = fetch_slot(&mgr, dev.keys.public_key(), &own, &slot_d).await;
     assert_eq!(served.len(), 1, "one addressable slot, one event");
@@ -834,10 +843,11 @@ async fn a_fresh_package_is_not_reminted_and_its_bytes_are_untouched() {
     let slot_d = first.d_tag.clone();
     let bytes = first.key_package.bytes().to_vec();
     let event_id = first.event.id;
-    mgr.publish_event(&first.event, &own)
+    let published = mgr
+        .publish_event(&first.event, &own)
         .await
         .expect("publish");
-    settle().await;
+    stored(&published, &own);
 
     let lifetime = read_kp_lifetime(&bytes);
     let TrackedKpLifetime::Known(l) = lifetime else {
@@ -900,10 +910,11 @@ async fn an_account_published_before_the_feature_rotates_on_its_next_check() {
         .await
         .expect("legacy publish");
     let slot_d = published.d_tag.clone();
-    mgr.publish_event(&published.event, &own)
+    let acknowledged = mgr
+        .publish_event(&published.event, &own)
         .await
         .expect("publish");
-    settle().await;
+    stored(&acknowledged, &own);
 
     let lifetime = read_kp_lifetime(published.key_package.bytes());
     let TrackedKpLifetime::Known(l) = lifetime else {
@@ -959,10 +970,11 @@ async fn past_threshold_plus_partial_drop_remints_once_to_every_relay() {
     .expect("first");
     let slot_d = first.d_tag.clone();
     let old_bytes = first.key_package.bytes().to_vec();
-    mgr.publish_event(&first.event, std::slice::from_ref(&url_a))
+    let published = mgr
+        .publish_event(&first.event, std::slice::from_ref(&url_a))
         .await
         .expect("publish A");
-    settle().await;
+    stored(&published, std::slice::from_ref(&url_a));
 
     let now = haven_core::relay::maintenance::now_secs();
     let due = lifetime_due_at(now);
@@ -998,10 +1010,11 @@ async fn past_threshold_plus_partial_drop_remints_once_to_every_relay() {
     .await
     .expect("rotate");
     assert_ne!(rotated.key_package.bytes(), old_bytes.as_slice());
-    mgr.publish_event(&rotated.event, &targets)
+    let published = mgr
+        .publish_event(&rotated.event, &targets)
         .await
         .expect("publish rotation");
-    settle().await;
+    stored(&published, &targets);
 
     for relay_url in &own {
         let served = fetch_slot(

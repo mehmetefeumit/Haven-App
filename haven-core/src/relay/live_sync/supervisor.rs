@@ -696,9 +696,11 @@ impl InboxAuthWatch {
 /// Its receiver is taken before the relay is dialled, so a relay that
 /// challenges on connect is read from the first frame. It ends at `cancel`,
 /// when `generation` moves past `mine` (the relay object it reads was
-/// replaced), when the relay's channel closes, or at a `Shutdown` once the
-/// session is shutting down — never at the `Shutdown` a pause's disconnect
-/// sends, since the next burst dials the same relay object again.
+/// replaced after a pause), when the relay's channel closes (the object was
+/// replaced and dropped: a re-dial, or an open's rebuild in the foreground),
+/// or at a `Shutdown` once the session is shutting down. The `Shutdown` a
+/// pause's disconnect sends is left to those: the object is replaced
+/// whenever it is dialled again.
 pub(crate) async fn run_auth_watch(
     relay_url: RelayUrl,
     mut notifications: broadcast::Receiver<RelayNotification>,
