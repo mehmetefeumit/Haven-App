@@ -55,8 +55,9 @@ jobs:
     # work no step cap bounds has taken, 3.6 min over 52 runs of this job
     # (ci.yml, 2026-07-29..09-10; 2.3 of it Free disk space, run 34488512808),
     # = 100 + 3.6 = 103.6 -> 104.
+    # Plus this run's relay image, Fetch 3 and Load 2: 104 + 5 = 109.
     # job-uncapped-minutes: 3.6 (52 runs, worst 34488512808)
-    timeout-minutes: 104
+    timeout-minutes: 109
     env:
       HAVEN_E2E_RELAY: ws://10.0.2.2:7777
       # Receive path, DECLARED — not inherited. `liveSyncEnabled` defaults to
@@ -215,6 +216,19 @@ jobs:
       - name: Provision the Android SDK
         timeout-minutes: 11
         run: bash tooling/e2e/ci/provision-android-sdk.sh 34 google_apis x86_64
+
+      # One pull per run, not one per lane (relay-image.yml). The relay start
+      # below still runs only its own pinned digest reference.
+      - name: Fetch this run's relay image
+        timeout-minutes: 3
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: relay-image
+          path: ${{ runner.temp }}/relay-image
+
+      - name: Load this run's relay image
+        timeout-minutes: 2
+        run: bash tooling/e2e/ci/relay-image.sh load "${RUNNER_TEMP}/relay-image"
 
       - name: Start strfry relay
         env:

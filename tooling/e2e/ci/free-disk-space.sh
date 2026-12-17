@@ -40,8 +40,9 @@ sudo rm -rf /usr/local/graalvm || true         # GraalVM     (~1 GB)
 # siblings under /opt/hostedtoolcache are still needed by later setup steps.
 sudo rm -rf /opt/hostedtoolcache/CodeQL || true
 
-# Preinstalled Docker images (several GB). strfry is pulled later by
-# start-strfry.sh, so dropping the image cache now is safe.
+# Preinstalled Docker images (several GB). The relay image is loaded later
+# (relay-image.sh), or pulled by start-strfry.sh, so dropping the image cache
+# now is safe.
 docker image prune --all --force || true
 
 echo "=== Disk after cleanup ==="

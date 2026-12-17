@@ -527,6 +527,49 @@ The original Gradle output is always printed above the annotation, unaltered;
 the online annotation never reprints the coordinate itself (the offline one of
 6b does, from Gradle's offline wording alone).
 
+## Failure mode 6d — `Relay Image` is red, or a lane fails at "Load this run's relay image"
+
+**Symptom.** Either the job `Relay Image / Pull once and prove the copy` is
+red, every lane that starts a strfry relay is SKIPPED and `verdict` is red; or
+one lane is red at its step "Fetch this run's relay image" or "Load this run's
+relay image", before its relay started. No test ran in a job that shows this.
+
+**Why it is built this way.** Every Android lane used to pull
+`dockurr/strfry@sha256:…` from Docker Hub in its own "Start strfry relay"
+step, after its build. One refusal ("authentication required") turned sixteen
+lanes red in a single run. Now `relay-image.yml` pulls the image ONCE per run,
+beside the rust gate, and uploads it as the `relay-image` artifact; each lane
+loads that copy, and `start-strfry.sh` then finds its pinned reference local
+and pulls nothing. What a lane runs did not change: `start-strfry.sh` skips
+its pull only when `docker image inspect <name>@sha256:<digest>` resolves, and
+runs that reference, which only the pinned content answers to.
+
+**What the job does** (`tooling/e2e/ci/relay-image.sh save`): pulls the
+reference in at most five attempts (waits of 15, 30, 45 and 60 s), saves it
+with `docker save`, removes the pulled image, loads the saved copy and
+requires the digest reference to resolve again. On the hosted runner's Docker
+(29.4.2, containerd image store; canary run 50147224156) a loaded image keeps
+the digest as its id but loses its repository name, so the load gives it the
+local tag `haven-ci-run` in its own repository, which is what makes
+`<name>@sha256:<digest>` resolve. Nothing ever runs that tag.
+
+**Reading a red.**
+
+| The log says | It is | Do |
+|---|---|---|
+| `Docker Hub did not serve the relay image in 5 attempts` (the Relay Image job) | the registry | "Re-run failed jobs": it re-runs this job and the lanes it skipped |
+| `the loaded image is not the pinned content` or `does not answer to its digest reference`, in the Relay Image job | Docker on the runner image no longer names a loaded image the way the load relies on. Not transient | fix `relay-image.sh`; until then no lane starts |
+| the same two lines in ONE lane | that lane's download is not the copy the job proved | re-run the lane |
+| a `download-artifact` failure on "Fetch this run's relay image" | the artifact service, or a lane re-run later than the 7 days the copy is kept | re-run the lane; past 7 days it cannot be re-run alone |
+| a lane's "Start strfry relay" prints `Pulling strfry image` | the lane names a digest other than the one the run carried | `check_relay_image_once.sh` R4 should have failed: every `strfry@sha256:` under `.github/workflows` and `tooling/e2e` must be one digest |
+
+**Changing the image.** The digest is written in each lane's relay start,
+in `relay-image.yml`, in `tooling/e2e/ci/start-strfry.sh` and in
+`tooling/e2e/docker-compose.yml`; change them together
+(`check_relay_image_once.sh` R4 fails until they agree). A tag in the
+`STRFRY_IMAGE` repository variable is never carried: the job uploads the
+reference alone and each lane pulls it, as before this existed.
+
 ## Failure mode 7 — cold worker panics "android context was not initialized"
 
 **Symptom** (e2e_m7, Phase A). The worker never logs `[CatchupWorker] bootstrap

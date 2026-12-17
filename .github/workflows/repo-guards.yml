@@ -773,6 +773,13 @@
 #     succeeded: a lane skipped because the deps job failed passes a required
 #     check, so a skip must never be what a run reports.
 #
+#   Relay image once per run          scripts/ci/check_relay_image_once.sh
+#     Every job that starts a strfry relay fetches and loads the copy
+#     relay-image.yml pulled for the run, before its first relay start, and
+#     its caller needs that job; one step uploads the copy; the image is
+#     pinned to one digest everywhere. Each lane pulling the image itself is
+#     how one refusal from Docker Hub turned sixteen lanes red in one run.
+#
 #   Actions pinned by commit          scripts/ci/check_actions_pinned.sh
 #     Every `uses:` names a path in this repository or a full commit SHA with
 #     its release in a comment: a tag or branch is a name its owner can move,
@@ -2182,6 +2189,19 @@ jobs:
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         run: bash scripts/ci/check_all_jobs_passed.sh --self-test
 
+      - name: Every relay start loads this run's one relay image
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash scripts/ci/check_relay_image_once.sh
+
+      # A relay start with no fetch or no load, in the wrong order, commented
+      # out, uncapped, fail-open, fetching another artifact or loading nothing
+      # fails; so do a caller that does not need the image job, a second or a
+      # missing uploader and a second digest. A start that names no image is
+      # still a start; the start script's own self-test is not. Pinned count.
+      - name: Relay-image guard self-test
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash scripts/ci/check_relay_image_once.sh --self-test
+
       - name: Every action is pinned by commit SHA
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         run: bash scripts/ci/check_actions_pinned.sh
@@ -2824,6 +2844,15 @@ jobs:
       - name: E2E harness self-test (strfry pull-skip)
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         run: bash tooling/e2e/ci/start-strfry.sh --self-test
+
+      # The copy of the relay image a run carries to its lanes, against a stub
+      # docker: the pull is retried and its failure saves nothing; the saved
+      # copy must bring the digest reference back with the pulled image gone;
+      # a loaded image that is not the pinned content, or that does not answer
+      # to its reference, fails the load; a tag is never carried.
+      - name: E2E harness self-test (relay image once per run)
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash tooling/e2e/ci/relay-image.sh --self-test
 
       # Guards the B5 permission-revocation oracle. Two halves need pinning.
       # The RELAY half is a diff over location-event ids, and its fixtures are

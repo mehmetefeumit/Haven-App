@@ -41,8 +41,9 @@ jobs:
     # work below = 209.6 -> 210. That 3.6 is
     # e2e-background-catchup's measured worst, which runs the same uncapped
     # steps; re-derive it from this lane's own runs once it has them.
+    # Plus this run's relay image, Fetch 3 and Load 2: 210 + 5 = 215.
     # job-uncapped-minutes: 3.6 (52 runs, worst 34488512808)
-    timeout-minutes: 210
+    timeout-minutes: 215
     env:
       HAVEN_E2E_RELAY: ws://10.0.2.2:7777
       # Receive path, DECLARED — not inherited. `liveSyncEnabled` defaults to
@@ -182,6 +183,19 @@ jobs:
       - name: Provision the Android SDK
         timeout-minutes: 11
         run: bash tooling/e2e/ci/provision-android-sdk.sh 34 google_apis x86_64
+
+      # One pull per run, not one per lane (relay-image.yml). The relay start
+      # below still runs only its own pinned digest reference.
+      - name: Fetch this run's relay image
+        timeout-minutes: 3
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: relay-image
+          path: ${{ runner.temp }}/relay-image
+
+      - name: Load this run's relay image
+        timeout-minutes: 2
+        run: bash tooling/e2e/ci/relay-image.sh load "${RUNNER_TEMP}/relay-image"
 
       - name: Start strfry relay
         env:
@@ -335,8 +349,9 @@ jobs:
     # work below = 220.6 -> 221. That 3.6 is
     # e2e-background-catchup's measured worst, which runs the same uncapped
     # steps; re-derive it from this lane's own runs once it has them.
+    # Plus this run's relay image, Fetch 3 and Load 2: 221 + 5 = 226.
     # job-uncapped-minutes: 3.6 (52 runs, worst 34488512808)
-    timeout-minutes: 221
+    timeout-minutes: 226
     env:
       HAVEN_E2E_RELAY: ws://10.0.2.2:7777
       # Receive path, DECLARED — not inherited. `liveSyncEnabled` defaults to
@@ -476,6 +491,19 @@ jobs:
       - name: Provision the Android SDK
         timeout-minutes: 11
         run: bash tooling/e2e/ci/provision-android-sdk.sh 34 google_apis x86_64
+
+      # One pull per run, not one per lane (relay-image.yml). The relay start
+      # below still runs only its own pinned digest reference.
+      - name: Fetch this run's relay image
+        timeout-minutes: 3
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: relay-image
+          path: ${{ runner.temp }}/relay-image
+
+      - name: Load this run's relay image
+        timeout-minutes: 2
+        run: bash tooling/e2e/ci/relay-image.sh load "${RUNNER_TEMP}/relay-image"
 
       - name: Start strfry relay
         env:

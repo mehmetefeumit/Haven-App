@@ -1,0 +1,59 @@
+# Reusable workflow: the hermetic relay's Docker image, once per run.
+#
+# One job pulls the pinned strfry image, proves its saved copy loads back to
+# the pinned digest reference, and uploads it as the artifact `relay-image`;
+# every job that starts a strfry relay needs this job and loads that copy
+# before its first relay start ("Fetch this run's relay image", "Load this
+# run's relay image"), so start-strfry.sh finds its pinned reference local and
+# pulls nothing (scripts/ci/check_relay_image_once.sh).
+#
+# Why: each Android lane pulled the image from Docker Hub itself, and one
+# refusal ("authentication required") turned sixteen lanes red in one run,
+# each after its own build. Now the run asks Docker Hub once, here, before any
+# lane has started. What a lane runs is unchanged: start-strfry.sh runs its own
+# pinned digest reference, which only that content answers to
+# (tooling/e2e/ci/relay-image.sh).
+#
+# Failure is red, never a skip: the lanes that need this job are skipped, the
+# run fails, and each caller's `verdict` job fails with it
+# (scripts/ci/check_all_jobs_passed.sh). A human re-runs this job. It takes
+# under a minute beside the rust gate every lane already waits for, so it adds
+# no wall-clock.
+#
+# ci.yml, e2e-nightly.yml and e2e-live-sync.yml call it.
+
+name: Relay Image
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  pull:
+    name: Pull once and prove the copy
+    runs-on: ubuntu-latest
+    # Five pulls with their waits (15 + 30 + 45 + 60 s) are under 4 minutes
+    # against a registry that answers each refusal at once; the save, the load
+    # and the upload of ~75 MB took seconds in CI run 50147224156.
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Pull the relay image and prove its copy
+        env:
+          # The reference every lane's relay start names; see e2e-android.yml.
+          STRFRY_IMAGE: ${{ vars.STRFRY_IMAGE || 'dockurr/strfry@sha256:545555da5dd2c2b502f2c0d159f4dc4996d0e488e3bf25905ce881722d63d2c5' }}
+        run: bash tooling/e2e/ci/relay-image.sh save "${RUNNER_TEMP}/relay-image"
+
+      # Seven days, as the Gradle set: a lane re-run within a week finds it.
+      - name: Upload this run's relay image
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: relay-image
+          path: ${{ runner.temp }}/relay-image/
+          retention-days: 7
+          compression-level: 0
+          if-no-files-found: error
