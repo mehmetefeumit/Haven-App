@@ -1,9 +1,12 @@
 #!/usr/bin/env bash
-# Android resume lane: background sharing comes back with NO UI launch after an
-# app update, a reboot and a process kill, and posts the resume notice instead
-# of a silently broken service when it may not (owner-directed 2026-11-26,
-# OD-R2/OD-R3; BootResumeReceiver, ResumeRule.kt decideResume, and the Dart
-# system-start gate in background_resume_gate.dart).
+# Android resume lane, job A: background sharing comes back with NO UI launch
+# after an app update and a normal restart, posts the resume notice once for
+# each cause instead of a silently broken service when it may not, and an
+# update never undoes the user's Stop or Force stop (owner-directed
+# 2026-11-26, OD-R2/OD-R3, and 2026-12-11/12; BootResumeReceiver, ResumeRule.kt
+# decideResume, ShutdownProof.kt, and the Dart system-start gate in
+# background_resume_gate.dart). Job B (run-android-resume-stop.sh) runs the
+# Stop, sudden-power-off and catch-up legs on its own emulator.
 #
 # Legs, each over the state the one before it left:
 #   setup  fresh install, the setup drive (real keyring identity, a circle with
@@ -11,26 +14,35 @@
 #          disclosure accepted, the service RUNNING) — "Allow all the time" is
 #          NOT granted.
 #   U1     `install -r` (MY_PACKAGE_REPLACED, the process killed): the resume
-#          notice is posted, no service runs, nothing crashed.
-#   U2     "Allow all the time" granted, `install -r` again: the service starts
-#          as a SYSTEM start, passes the gate and publishes; no notice.
-#   B1     the guest powered off and booted (BOOT_COMPLETED — a phone that
-#          died): the same proof as U2.
-#   B2     "Allow all the time" revoked — waited onto the permission store, and
-#          read back as revoked after the boot — the guest restarted: the
-#          notice is posted after the boot and no service runs; or, when the
-#          revoke's kill already had its sticky restart refused (notice + stop)
-#          before the reboot, the boot starts no service.
-#   U3     granted again, `install -r`: running and publishing again (K's
-#          starting state).
-#   K      the battery-optimisation exemption granted, the app process killed
-#          with SIGKILL as a low-memory kill would: the system restarts the
-#          sticky service, which passes the gate and publishes. Proven for that
-#          condition only — without the exemption Android 12+ may refuse the
-#          restart, and the copy says so.
+#          notice is posted and its cause, BACKGROUND, latched; no service.
+#   R      `install -r` again, nothing changed: the update cancels U1's notice
+#          and no run posts it again (once per cause); no service; the cause
+#          stays latched.
+#   U2     "Allow all the time" granted, `install -r`: a SYSTEM start passes
+#          the gate and publishes; no notice; BACKGROUND no longer latched.
+#   B1     a normal restart (`svc power shutdown`, through ShutdownThread): the
+#          same proof as U2. Only the shutdown proof the running service
+#          records on ACTION_SHUTDOWN lets a boot start it, so the start proves
+#          the broadcast reached its receiver.
+#   B2     "Allow all the time" revoked — waited onto the permission store —
+#          and the revoke's kill left to settle; Haven opened again (sharing
+#          started by the user), then a normal restart: the notice for the
+#          new BACKGROUND cause exactly once, in either order its runs took —
+#          before the reopen when the kill's sticky restart was refused (and
+#          then the boot posts nothing), else after the boot.
+#   U3     granted again, `install -r`: running and publishing again.
+#   WU     Task Manager's Stop (`cmd activity stop-app`), then `install -r`:
+#          nothing starts and no notice; the replaced run reads the stop from
+#          Android's exit record, exact on API 34, and latches user_stopped;
+#          the watchdog's and the catch-up's jobs are cancelled.
+#   F      Haven opened (sharing started by the user, WU's latch cleared),
+#          Force stop, then `install -r`: `dumpsys package` still shows the
+#          stopped state after the install, and nothing starts.
 #
-# Every wait is a bounded poll. The host feeds the emulator's GPS with the
-# Alice sentinel fix (host-needles.sh) while a leg waits for a publish.
+# Every wait is a bounded poll on a positive marker; an absence is read once
+# after the marker that its decision ran, or over a named window (expect_quiet)
+# where no marker exists. The host feeds the emulator's GPS with the Alice
+# sentinel fix (host-needles.sh) while a leg waits for a publish.
 #
 # Usage (CI — the setup APK prebuilt before the emulator boots):
 #   bash tooling/e2e/ci/run-android-resume.sh /tmp/integration-apks/android_resume_setup_test.apk
@@ -39,15 +51,16 @@
 #   HAVEN_E2E_RELAY          ws:// URL of the strfry relay (default ws://10.0.2.2:7777).
 #   RESUME_EMULATOR_OPTIONS  the options the workflow launched the emulator with
 #                            (the restarts boot the same AVD with them).
-# Optional env:
+# Optional env (resume-lane-lib.sh):
 #   HAVEN_DRIVE_TIMEOUT      the setup drive's `timeout` (default 10m).
-#   RESUME_PUBLISH_TIMEOUT   seconds for a resumed service's start, and again for
-#                            its first publish (default 300: the 72 s repeat, a
-#                            first fix and the service's start-up, with margin).
-#   RESUME_NOTICE_TIMEOUT    seconds for the resume notice (default 90).
+#   RESUME_PUBLISH_TIMEOUT   seconds for a start, and again for its first
+#                            publish (default 300).
+#   RESUME_NOTICE_TIMEOUT    seconds for the notice, and of each absence window
+#                            (default 90).
 #   RESUME_BOOT_TIMEOUT      seconds for a restarted guest's boot (default 300).
 #   RESUME_PERSIST_TIMEOUT   seconds for B2's revoke to reach the permission
 #                            store (default 30).
+#   RESUME_STOP_TIMEOUT      seconds for a stopped app's service to go (default 30).
 #
 # Writes /tmp/resume-logs/ (per-leg logcat and the drive log, uploaded), every
 # file of it through the log-privacy gate first; and, not uploaded,
@@ -64,57 +77,15 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/app-install-lib.sh"
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/logscan-gate.sh"
 # shellcheck source=tooling/e2e/ci/location-ready-lib.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/location-ready-lib.sh"
+# shellcheck source=tooling/e2e/ci/resume-lane-lib.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/resume-lane-lib.sh"
 
-readonly PKG="com.oblivioustech.haven"
-readonly DEVICE="emulator-5554"
 readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly HAVEN_DIR="$(cd "${SCRIPT_DIR}/../../../haven" && pwd)"
 readonly DRIVER_FILE="test_driver/integration_test.dart"
 readonly TARGET_SETUP="integration_test/android_resume_setup_test.dart"
-readonly LOG_DIR="/tmp/resume-logs"
-# Outside LOG_DIR, which the workflow uploads whole.
-readonly LOGSCAN_REPORT="/tmp/logscan-report-resume.ndjson"
-readonly NEEDLE_DIR="/tmp/haven-soak/needles"
-
 readonly DRIVE_TIMEOUT="${HAVEN_DRIVE_TIMEOUT:-10m}"
 readonly DRIVE_KILL_AFTER_SECS=30
-readonly RESUME_TIMEOUT="${RESUME_PUBLISH_TIMEOUT:-300}"
-readonly NOTICE_TIMEOUT="${RESUME_NOTICE_TIMEOUT:-90}"
-readonly BOOT_TIMEOUT="${RESUME_BOOT_TIMEOUT:-300}"
-readonly SHUTDOWN_TIMEOUT="${RESUME_SHUTDOWN_TIMEOUT:-120}"
-readonly ADB_READ_SECS="${RESUME_ADB_READ_SECS:-20}"
-readonly PERSIST_TIMEOUT="${RESUME_PERSIST_TIMEOUT:-30}"
-readonly GEO_SECS=5
-
-# The service's own markers (background_location_task.dart,
-# background_resume_gate.dart) and the setup drive's.
-readonly MARK_ARMED='[ResumeSetup] sharing service armed'
-readonly MARK_SYSTEM_START='[BackgroundTask] onStart (starter=TaskStarter.system)'
-# A cycle that published at least once: magnitudeBucket (log_alias.dart) prints
-# 0, 1, 2-4 or 5+, and `Published to 0/1` is a cycle that published NOTHING, so
-# a fixed-string match on the prefix would pass a resume that never sent a fix.
-readonly MARK_PUBLISHED_RE='\[BackgroundTask\] Published to (1|2-4|5\+)/'
-readonly MARK_REFUSED='[BackgroundTask] system start refused'
-# What says where a leg stopped: the service's own lines, the location plugin's,
-# and what the platform answered them. A raw tail is other processes' lines.
-readonly LEG_CONTEXT_RE=' flutter : |FlutterGeolocator|opStatusCode|oblivioustech.*(died|Killing|[Ff]oreground)|gms\.persistent.*(died|Killing)|Start proc [0-9]+:com\.google\.android\.gms\.persistent'
-readonly LEG_CONTEXT_MAX=200
-# What the platform holds about location when a publishing leg ends, read by
-# save_location_state: the app's location app-ops, and the location service's
-# lines for its providers (who serves each, what is asked of it, each
-# registration, its event log). Never a verdict. Kept OUTSIDE LOG_DIR, so it is
-# not uploaded and reaches the job log only through echo_log_tail, on a failure.
-readonly STATE_DIR="/tmp/resume-location-state"
-readonly STATE_READ_SECS=10
-readonly STATE_KEEP_RE="provider|Provider|listeners:|service[:=]|enabled=|allowed=|identity=|connected|[Tt]hrottl|LOCATION|${PKG}|com\.google\.android\.gms"
-# A line that carries a position is dropped at the read.
-readonly STATE_DROP_RE='Location\[|[0-9]\.[0-9]{4,}'
-readonly STATE_MAX=400
-# ResumeNotice.kt: its fixed id and channel, as `dumpsys notification` keys it.
-readonly NOTICE_KEY="|${PKG}|4832|"
-readonly NOTICE_CHANNEL="channel=haven_resume_v1"
-readonly FGS_CLASS="com.pravera.flutter_foreground_task.service.ForegroundService"
-readonly BG_PERM="android.permission.ACCESS_BACKGROUND_LOCATION"
 
 # echo_log_tail <captured-log> [<lines> [<sink class>]] — the ONLY way a
 # captured log reaches the world-readable job log: the gate over that one file
@@ -135,20 +106,6 @@ echo_log_tail() {
   tail -n "${lines}" "${log}" >&2 || true
 }
 
-# location_state_lines — stdin save_location_state's reads, stdout what is kept.
-location_state_lines() {
-  tr -d '\r' | grep -aE -- "${STATE_KEEP_RE}" | grep -avE -- "${STATE_DROP_RE}" || true
-}
-
-# save_location_state <leg> — one bounded read; one that fails leaves a short
-# or empty file. The app-ops first: the location service's event log is the tail.
-save_location_state() {
-  local out="${STATE_DIR}/location-state.${1,,}.log"
-  mkdir -p "${STATE_DIR}"
-  { timeout "${STATE_READ_SECS}" adb -s "${DEVICE}" shell "cmd appops get ${PKG}; dumpsys location" 2>/dev/null || true
-  } | location_state_lines > "${out}" || true
-}
-
 # echo_leg_state <leg> — a publishing leg's capture, context lines only, and
 # the platform state it ended in.
 echo_leg_state() {
@@ -156,22 +113,36 @@ echo_leg_state() {
   echo_log_tail "${STATE_DIR}/location-state.${1,,}.log" "${STATE_MAX}" diag
 }
 
-# published_in <log> — whether <log> holds a cycle that published at least once.
-published_in() {
-  grep -aqE -- "${MARK_PUBLISHED_RE}" "$1" 2>/dev/null
+drive_target() {
+  local apk="$1" target="$2" drivelog="$3" drc=0
+  echo "[drive] ${target} on ${DEVICE} (timeout ${DRIVE_TIMEOUT})"
+  # --keep-app-running: the service the drive starts is the state every leg
+  # tests, and flutter drive's default teardown would force-stop it.
+  ( cd "${HAVEN_DIR}" && timeout --kill-after="${DRIVE_KILL_AFTER_SECS}s" "${DRIVE_TIMEOUT}" flutter drive \
+      --no-pub \
+      --keep-app-running \
+      --device-id "${DEVICE}" \
+      --use-application-binary "${apk}" \
+      --driver "${DRIVER_FILE}" \
+      --target "${target}" ) > "${drivelog}" 2>&1 || drc=$?
+  local grc=0
+  logscan_gate host "${NEEDLE_DIR}" -- --sink "drive=${drivelog}" --report "${LOGSCAN_REPORT}" || grc=$?
+  if (( grc != 0 )); then
+    fail "log-privacy gate failed on the drive log of ${target} (rc ${grc})."
+  fi
+  cat "${drivelog}" || true
+  (( drc == 0 )) || fail "drive of ${target} failed (rc=${drc})."
+  if drive_log_reports_test_failure "${drivelog}"; then
+    drive_log_failure_evidence "${drivelog}" >&2
+    fail "drive of ${target} exited 0 but the on-device suite reported failures."
+  fi
 }
 
-# --self-test — hermetic: no device, no relay. The wiring, read from this file
-# with comments stripped: the gate library is sourced; the EXIT trap gates
-# LOG_DIR; every echo of a captured log goes through echo_log_tail or
-# drive_target, each gating before its one echo; the manifest is sealed before
-# the trap; no `adb wait-for-device`; and the restart passes the workflow's own
-# emulator options. Plus the helper itself: a refusing gate withholds a tail.
+# The lane's parsers and its wiring, with no device: resume-lane-lib.sh's
+# shared checks, the gate in front of every echo, and this job's leg order.
 run_self_test() {
   local tmp fail=0 rc real_run body fn gate_line echo_line fake
   tmp="$(mktemp -d)"
-  # shellcheck disable=SC2064
-  trap "rm -rf '${tmp}'" RETURN
   fake="${tmp}/fake-scan.sh"
   printf '%s\n' '#!/usr/bin/env bash' 'exit "${FAKE_SCAN_RC}"' > "${fake}"
   printf 'line one\nline two\n' > "${tmp}/logcat.x.log"
@@ -205,32 +176,9 @@ run_self_test() {
     echo "SELF-TEST FAIL (echo_log_tail): a refusing gate must withhold the service's lines with the tail (rc ${rc})" >&2
     fail=1
   fi
+  rm -rf "${tmp}"
 
-  local line want got
-  while IFS='|' read -r want line; do
-    printf '%s\n' "I/flutter: ${line}" > "${tmp}/publish.log"
-    got=0
-    published_in "${tmp}/publish.log" && got=1
-    if [[ "${got}" != "${want}" ]]; then
-      echo "SELF-TEST FAIL (publish marker): '${line}' read as published=${got}, want ${want}" >&2
-      fail=1
-    fi
-  done <<'FIXTURES'
-0|[BackgroundTask] Published to 0/1 due circle(s)
-0|[BackgroundTask] Published to 0/2-4 due circle(s)
-0|[BackgroundTask] Published to
-1|[BackgroundTask] Published to 1/1 due circle(s)
-1|[BackgroundTask] Published to 2-4/5+ due circle(s)
-1|[BackgroundTask] Published to 5+/5+ due circle(s)
-FIXTURES
-
-  local state_got
-  state_got="$(printf '%s\r\n' '  fused provider:' '    last location=Location[fused 1.5,2.5 hAcc=5.0]' \
-    '    enabled=true' '    provider accuracy (m): 5.000001' '  Antenna Infos: []' | location_state_lines)"
-  if [[ "${state_got}" != $'  fused provider:\n    enabled=true' ]]; then
-    echo "SELF-TEST FAIL (location state): a provider's lines must be kept without their line ends, and a line that carries a position or is about nothing kept must be dropped" >&2
-    fail=1
-  fi
+  resume_lane_lib_self_test || fail=1
 
   real_run="$(grep -v '^[[:space:]]*#' "${BASH_SOURCE[0]}" | sed '/^run_self_test() {/,/^}/d')"
   if ! grep -qF 'echo_log_tail "${STATE_DIR}/' <<<"${real_run}" \
@@ -238,13 +186,19 @@ FIXTURES
     echo "SELF-TEST FAIL (wiring): the platform's location state must be echoed, and only as a \`diag\` sink, the class no rule is scoped out of" >&2
     fail=1
   fi
-  if ! grep -qE '^source .*/logscan-gate\.sh"$' <<<"${real_run}"; then
-    echo "SELF-TEST FAIL (wiring): logscan-gate.sh is no longer sourced" >&2
+  if ! grep -qE '^source .*/logscan-gate\.sh"$' <<<"${real_run}" || ! grep -qE '^source .*/resume-lane-lib\.sh"$' <<<"${real_run}"; then
+    echo "SELF-TEST FAIL (wiring): logscan-gate.sh or resume-lane-lib.sh is no longer sourced" >&2
     fail=1
   fi
   body="$(sed -n '/^cleanup() {/,/^}/p' <<<"${real_run}")"
   if ! grep -qF 'logscan_gate_dir host "${NEEDLE_DIR}" "${LOG_DIR}" "${LOGSCAN_REPORT}"' <<<"${body}"; then
     echo "SELF-TEST FAIL (wiring): the EXIT trap no longer gates LOG_DIR through logscan_gate_dir" >&2
+    fail=1
+  fi
+  if ! grep -qF 'restore_clock' <<<"${body}" || ! grep -qF 'echo_log_tail "${RL_FAIL_LOG}"' <<<"${body}" \
+     || ! grep -qF 'U3) echo_leg_state U2; echo_leg_state B1 ;;' <<<"${body}" \
+     || ! grep -qF 'echo_log_tail "${STATE_DIR}/location-state.${RL_FAIL_STATE,,}.log" "${STATE_MAX}" diag' <<<"${body}"; then
+    echo "SELF-TEST FAIL (wiring): the EXIT trap no longer puts the guest clock back, or no longer shows a failing leg's log, the publishing legs before it and its location state through the gate" >&2
     fail=1
   fi
   for fn in echo_log_tail drive_target; do
@@ -262,8 +216,8 @@ FIXTURES
     echo "SELF-TEST FAIL (wiring): a captured log is echoed outside echo_log_tail/drive_target, i.e. before any gate" >&2
     fail=1
   fi
-  if grep -qF 'wait-for-device' <<<"${real_run}"; then
-    echo "SELF-TEST FAIL (wiring): \`adb wait-for-device\` is in the real run; wait for the device with a bounded poll" >&2
+  if grep -qE 'wait-for-device|pm revoke|whitelist "-\$\{PKG\}"' <<<"${real_run}"; then
+    echo "SELF-TEST FAIL (wiring): the runner waits for the device unbounded, revokes a permission without waiting for the store, or removes the battery-optimisation exemption" >&2
     fail=1
   fi
   local seal_line trap_line
@@ -273,42 +227,41 @@ FIXTURES
     echo "SELF-TEST FAIL (wiring): the manifest must be sealed once, before the EXIT trap is armed" >&2
     fail=1
   fi
-  body="$(sed -n '/^restart_guest() {/,/^}/p' <<<"${real_run}")"
-  if ! grep -qF '${RESUME_EMULATOR_OPTIONS}' <<<"${body}" || ! grep -qF -- '-no-snapshot-load' <<<"${body}"; then
-    echo "SELF-TEST FAIL (wiring): the restart must boot the AVD with the workflow's own options and no snapshot" >&2
-    fail=1
-  fi
-  # B2's revoke must survive the power-off: adbd made root before the leg's
-  # capture (its restart would end it), the revoke made only through
-  # revoke_background_persisted, and the grant read again after the boot.
+
   body="$(sed -n '/^main() {/,/^}/p' <<<"${real_run}")"
-  local step at prev=0
-  for step in 'become_root || fail ' 'start_logcat "${LOG_DIR}/logcat.b2-revoke.log"' \
-    'revoke_background_persisted' 'reboot_leg B2' 'background_granted && fail "B2: ${BG_PERM} reads granted again after the restart'; do
-    at="$(grep -nF -- "${step}" <<<"${body}" | cut -d: -f1 | head -n 1 || true)"
-    if [[ -z "${at}" ]] || (( at <= prev )); then
-      echo "SELF-TEST FAIL (wiring): B2 must run, in order, root, its capture, the persisted revoke, the reboot and the post-boot grant read; '${step}' is missing or out of order" >&2
-      fail=1
-      break
-    fi
-    prev="${at}"
-  done
-  if grep -qF 'pm revoke' <<<"${body}"; then
-    echo "SELF-TEST FAIL (wiring): main revokes a permission without waiting for the write to reach the store" >&2
+  # Every restart of this job is a normal one: the shutdown proof is what
+  # B1's start and B2's notice rest on.
+  if grep -qE 'reboot_leg [A-Z0-9]+ abrupt' <<<"${body}" || (( $(grep -cE 'reboot_leg [A-Z0-9]+ graceful' <<<"${body}") != 2 )); then
+    echo "SELF-TEST FAIL (wiring): job A restarts the guest twice, both normally (B1, B2)" >&2
     fail=1
   fi
-  local workflow="${SCRIPT_DIR}/../../../.github/workflows/e2e-android-resume.yml" launched passed
-  launched="$(grep -m1 -E '^[[:space:]]+emulator-options: -no-snapshot-save' "${workflow}" | sed -E 's/^[[:space:]]+emulator-options: //')"
-  passed="$(grep -m1 -E '^[[:space:]]+RESUME_EMULATOR_OPTIONS: ' "${workflow}" | sed -E 's/^[[:space:]]+RESUME_EMULATOR_OPTIONS: //')"
-  if [[ -z "${launched}" || "${launched}" != "${passed}" ]]; then
-    echo "SELF-TEST FAIL (wiring): RESUME_EMULATOR_OPTIONS ('${passed}') differs from the emulator step's options ('${launched}')" >&2
-    fail=1
-  fi
+  rl_order "${body}" "job A runs setup U1 R U2 B1 B2 U3 WU F, each leg's steps in order" \
+    'install_fresh "${DEVICE}" "${apk}"' 'drive_target "${apk}" "${TARGET_SETUP}"' \
+    'background_granted && fail "setup:' \
+    '=== U1:' 'install_app "${DEVICE}" "${apk}" || fail "U1:' 'expect_notice U1 ' \
+    'wait_for_cause U1 "${CAUSE_BACKGROUND}"' \
+    '=== R:' 'install_app "${DEVICE}" "${apk}" || fail "R:' 'wait_for_notice_gone R' 'expect_quiet R ' \
+    'notice_cause_latched "${CAUSE_BACKGROUND}" || fail "R:' \
+    '=== U2:' 'grant_background U2' 'install_app "${DEVICE}" "${apk}" || fail "U2:' 'expect_resumed U2 ' \
+    'notice_cause_latched "${CAUSE_BACKGROUND}" && fail "U2:' \
+    '=== B1:' 'reboot_leg B1 graceful' 'start_logcat "${LOG_DIR}/logcat.b1.log" keep' 'expect_resumed B1 ' \
+    '=== B2:' 'become_root B2' 'start_logcat "${B2_REVOKE_LOG}"' 'revoke_background_persisted B2' \
+    'wait_for_no_service B2' 'if notice_cause_latched "${CAUSE_BACKGROUND}"; then' 'notice_posted || fail "B2:' \
+    'notice_posted && fail "B2:' 'reopen B2 "${B2_REVOKE_LOG}"' 'reboot_leg B2 graceful' \
+    'background_granted && fail "B2: ${BG_PERM} reads granted again' 'start_logcat "${B2_LOG}" keep' 'expect_quiet B2 "${B2_LOG}"' \
+    'expect_notice B2 "${B2_LOG}"' 'wait_for_cause B2 "${CAUSE_BACKGROUND}"' \
+    '=== U3:' 'grant_background U3' 'install_app "${DEVICE}" "${apk}" || fail "U3:' 'expect_resumed U3 ' \
+    '=== WU:' 'wait_for_both_jobs WU' 'pref_set_in user_stopped <<<"${prefs}" && fail "WU:' 'stop_app WU' \
+    'install_app "${DEVICE}" "${apk}" || fail "WU:' 'wait_for_user_stop WU' 'stop_unproven_latched && fail "WU:' \
+    'wait_for_no_jobs WU' 'expect_quiet WU ' \
+    '=== F:' 'reopen F ' 'wait_for_start_runs_over F' 'force_stop F' 'service_foreground && fail "F:' 'install_app "${DEVICE}" "${apk}" || fail "F:' 'package_stopped || fail "F:' \
+    'expect_quiet F ' 'package_stopped || fail "F: the stopped state' || fail=1
+
   if (( fail )); then
     echo "run-android-resume.sh: self-test FAILED" >&2
     return 1
   fi
-  echo "run-android-resume.sh: self-test passed (a cycle that published nothing is no publish; echo_log_tail withholds a tail the gate refuses; the location state keeps no line that carries a position and is gated as diag; the gate library is sourced, the EXIT trap gates LOG_DIR, every echo of a captured log goes through the gate first, the manifest is sealed before the trap, no adb wait-for-device, the restart boots the AVD with the workflow's own options, and B2's revoke is waited onto the permission store and read back after the boot)."
+  echo "run-android-resume.sh: self-test passed (echo_log_tail withholds a tail the gate refuses and prints the service's lines before it; the location state keeps no line that carries a position and is echoed only as diag; resume-lane-lib.sh's parsers, network toggle and prefs readers hold against fixtures and a stubbed guest; the gate and the library are sourced, the EXIT trap gates LOG_DIR, puts the clock back and shows a failing leg's log only through the gate, every echo of a captured log is gated first, the manifest is sealed before the trap, and job A's legs run in order: setup U1 R U2 B1 B2 U3 WU F, both restarts normal, F force-stopping only once the start's first runs have ended)."
 }
 
 if [[ "${1:-}" == "--self-test" ]]; then
@@ -317,17 +270,29 @@ if [[ "${1:-}" == "--self-test" ]]; then
 fi
 
 readonly RELAY_URL="${HAVEN_E2E_RELAY:-ws://10.0.2.2:7777}"
-readonly COORD_LAT="${HN_COORD_ALICE%%,*}"
-readonly COORD_LON="${HN_COORD_ALICE##*,}"
-LOGCAT_PID=""
-GEO_PID=""
+readonly B2_REVOKE_LOG="${LOG_DIR}/logcat.b2-revoke.log"
+readonly B2_LOG="${LOG_DIR}/logcat.b2.log"
 
 cleanup() {
   local rc=$?
   trap - EXIT
   stop_geo
-  if [[ -n "${LOGCAT_PID}" ]] && kill -0 "${LOGCAT_PID}" 2>/dev/null; then
-    kill "${LOGCAT_PID}" 2>/dev/null || true
+  stop_logcat
+  if ! restore_clock; then
+    echo "ERROR: the guest clock could not be put back." >&2
+    rc=1
+  fi
+  # A leg that never published: the publishing legs before it first, to read
+  # it against, then its log, then the location state it ended in.
+  case "${RL_FAIL_STATE}" in
+    B1) echo_leg_state U2 ;;
+    U3) echo_leg_state U2; echo_leg_state B1 ;;
+  esac
+  if [[ -n "${RL_FAIL_LOG}" && -f "${RL_FAIL_LOG}" ]]; then
+    echo_log_tail "${RL_FAIL_LOG}"
+  fi
+  if [[ -n "${RL_FAIL_STATE}" ]]; then
+    echo_log_tail "${STATE_DIR}/location-state.${RL_FAIL_STATE,,}.log" "${STATE_MAX}" diag
   fi
   echo "== Log-privacy gate over ${LOG_DIR} (Security Rules 6 and 15) =="
   if ! logscan_gate_dir host "${NEEDLE_DIR}" "${LOG_DIR}" "${LOGSCAN_REPORT}"; then
@@ -350,273 +315,12 @@ fi
 
 trap cleanup EXIT
 
-fail() {
-  echo "RESUME-LANE-FAIL: $*" >&2
-  exit 1
-}
-
-# start_logcat <file> [keep] — clears the device buffers first so a leg sees only
-# its own markers, except after a boot (`keep`): the receiver may already have
-# started the service, and a fresh boot's buffer holds nothing older.
-start_logcat() {
-  if [[ -n "${LOGCAT_PID}" ]] && kill -0 "${LOGCAT_PID}" 2>/dev/null; then
-    kill "${LOGCAT_PID}" 2>/dev/null || true
-  fi
-  if [[ "${2:-}" != keep ]]; then
-    adb -s "${DEVICE}" logcat -c || true
-    adb -s "${DEVICE}" logcat -b crash -c || true
-  fi
-  adb -s "${DEVICE}" logcat -v threadtime > "$1" 2>&1 &
-  LOGCAT_PID=$!
-}
-
-# The emulator's GPS, fed while a leg waits for a publish. `geo fix` takes
-# LONGITUDE first.
-start_geo() {
-  stop_geo
-  ( while :; do
-      adb -s "${DEVICE}" emu geo fix "${COORD_LON}" "${COORD_LAT}" >/dev/null 2>&1 || true
-      sleep "${GEO_SECS}"
-    done ) &
-  GEO_PID=$!
-}
-
-stop_geo() {
-  if [[ -n "${GEO_PID}" ]] && kill -0 "${GEO_PID}" 2>/dev/null; then
-    kill "${GEO_PID}" 2>/dev/null || true
-  fi
-  GEO_PID=""
-}
-
-wait_for_marker() {
-  local logfile="$1" marker="$2" timeout_s="$3"
-  local deadline=$(( SECONDS + timeout_s ))
-  while (( SECONDS < deadline )); do
-    grep -aqF -- "${marker}" "${logfile}" 2>/dev/null && return 0
-    sleep 2
-  done
-  return 1
-}
-
-wait_for_publish() {
-  local logfile="$1" timeout_s="$2"
-  local deadline=$(( SECONDS + timeout_s ))
-  while (( SECONDS < deadline )); do
-    published_in "${logfile}" && return 0
-    sleep 2
-  done
-  return 1
-}
-
-notice_posted() {
-  local out
-  out="$(timeout "${ADB_READ_SECS}" adb -s "${DEVICE}" shell dumpsys notification --noredact 2>/dev/null || true)"
-  grep -F -- "${NOTICE_KEY}" <<<"${out}" | grep -qF -- "${NOTICE_CHANNEL}"
-}
-
-wait_for_notice() {
-  local deadline=$(( SECONDS + NOTICE_TIMEOUT ))
-  while (( SECONDS < deadline )); do
-    notice_posted && return 0
-    sleep 2
-  done
-  return 1
-}
-
-service_foreground() {
-  local out
-  out="$(timeout "${ADB_READ_SECS}" adb -s "${DEVICE}" shell dumpsys activity services "${PKG}" 2>/dev/null || true)"
-  grep -qF -- "${FGS_CLASS}" <<<"${out}" && grep -qF 'isForeground=true' <<<"${out}"
-}
-
-background_granted() {
-  local out
-  out="$(timeout "${ADB_READ_SECS}" adb -s "${DEVICE}" shell dumpsys package "${PKG}" 2>/dev/null || true)"
-  grep -qF "${BG_PERM}: granted=true" <<<"${out}"
-}
-
-# adbd as root, for the permission store revoke_background_persisted reads. It
-# restarts adbd, which ends a running logcat capture, so it runs before the
-# leg's capture starts; a cold boot leaves adbd unprivileged again.
-become_root() {
-  timeout "${ADB_READ_SECS}" adb -s "${DEVICE}" root >/dev/null 2>&1 || true
-  local deadline=$(( SECONDS + ADB_READ_SECS )) uid
-  while (( SECONDS < deadline )); do
-    uid="$(timeout "${ADB_READ_SECS}" adb -s "${DEVICE}" shell id -u 2>/dev/null | tr -d '\r' || true)"
-    [[ "${uid}" == 0 ]] && return 0
-    sleep 1
-  done
-  return 1
-}
-
-# Runtime-permission changes reach disk on a DEFERRED write, and a power-off
-# before it lands brings the old grant back at the next boot (run
-# 45810833225's B2 resumed and published after a revoke made seconds before
-# `reboot -p`). So the leg waits, bounded, for the permission store's
-# modification time to move past the one read before the revoke.
-revoke_background_persisted() {
-  local store before now
-  store="$(timeout "${ADB_READ_SECS}" adb -s "${DEVICE}" shell \
-    'ls /data/misc_de/0/apexdata/com.android.permission/runtime-permissions.xml /data/system/users/0/runtime-permissions.xml 2>/dev/null' \
-    | head -n 1 | tr -d '\r' || true)"
-  [[ -n "${store}" ]] || fail "B2: no runtime-permissions store found on the guest."
-  before="$(timeout "${ADB_READ_SECS}" adb -s "${DEVICE}" shell stat -c %Y "${store}" 2>/dev/null | tr -d '\r' || true)"
-  [[ "${before}" =~ ^[0-9]+$ ]] || fail "B2: the runtime-permissions store's modification time is unreadable."
-  # One whole second past the read, so the write the revoke schedules cannot
-  # share `before`'s second and go unseen.
-  sleep 1
-  timeout "${ADB_READ_SECS}" adb -s "${DEVICE}" shell pm revoke "${PKG}" "${BG_PERM}" >/dev/null 2>&1 \
-    || fail "B2: could not revoke ${BG_PERM}."
-  local deadline=$(( SECONDS + PERSIST_TIMEOUT ))
-  while (( SECONDS < deadline )); do
-    now="$(timeout "${ADB_READ_SECS}" adb -s "${DEVICE}" shell stat -c %Y "${store}" 2>/dev/null | tr -d '\r' || true)"
-    [[ "${now}" =~ ^[0-9]+$ ]] && (( now > before )) && return 0
-    sleep 1
-  done
-  fail "B2: the revoke did not reach the runtime-permissions store within ${PERSIST_TIMEOUT}s."
-}
-
-assert_no_crash() {
-  local out
-  out="$(timeout "${ADB_READ_SECS}" adb -s "${DEVICE}" logcat -b crash -d 2>/dev/null || true)"
-  if grep -qF "${PKG}" <<<"${out}"; then
-    fail "$1: the crash buffer names ${PKG}."
-  fi
-}
-
-grant_perms() {
-  local perm
-  for perm in android.permission.ACCESS_FINE_LOCATION \
-    android.permission.ACCESS_COARSE_LOCATION \
-    android.permission.POST_NOTIFICATIONS; do
-    adb -s "${DEVICE}" shell pm grant "${PKG}" "${perm}" >/dev/null 2>&1 \
-      || fail "could not grant ${perm}"
-  done
-}
-
-drive_target() {
-  local apk="$1" target="$2" drivelog="$3" drc=0
-  echo "[drive] ${target} on ${DEVICE} (timeout ${DRIVE_TIMEOUT})"
-  # --keep-app-running: the service the drive starts is the state every leg
-  # tests, and flutter drive's default teardown would force-stop it.
-  ( cd "${HAVEN_DIR}" && timeout --kill-after="${DRIVE_KILL_AFTER_SECS}s" "${DRIVE_TIMEOUT}" flutter drive \
-      --no-pub \
-      --keep-app-running \
-      --device-id "${DEVICE}" \
-      --use-application-binary "${apk}" \
-      --driver "${DRIVER_FILE}" \
-      --target "${target}" ) > "${drivelog}" 2>&1 || drc=$?
-  local grc=0
-  logscan_gate host "${NEEDLE_DIR}" -- --sink "drive=${drivelog}" --report "${LOGSCAN_REPORT}" || grc=$?
-  if (( grc != 0 )); then
-    fail "log-privacy gate failed on the drive log of ${target} (rc ${grc})."
-  fi
-  cat "${drivelog}" || true
-  (( drc == 0 )) || fail "drive of ${target} failed (rc=${drc})."
-  if drive_log_reports_test_failure "${drivelog}"; then
-    drive_log_failure_evidence "${drivelog}" >&2
-    fail "drive of ${target} exited 0 but the on-device suite reported failures."
-  fi
-}
-
-# A resumed service: a SYSTEM start, then a publish, then no notice.
-expect_resumed() {
-  local leg="$1" log="$2"
-  start_geo
-  if ! wait_for_marker "${log}" "${MARK_SYSTEM_START}" "${RESUME_TIMEOUT}"; then
-    echo_log_tail "${log}"
-    fail "${leg}: no system start of the service within ${RESUME_TIMEOUT}s."
-  fi
-  local published=1
-  wait_for_publish "${log}" "${RESUME_TIMEOUT}" || published=0
-  save_location_state "${leg}"
-  if (( ! published )); then
-    # Every publishing leg before this one first, to read this one against.
-    case "${leg}" in
-      B1) echo_leg_state U2 ;;
-      U3) echo_leg_state U2; echo_leg_state B1 ;;
-      K) echo_leg_state U2; echo_leg_state B1; echo_leg_state U3 ;;
-    esac
-    echo_log_tail "${log}"
-    echo_log_tail "${STATE_DIR}/location-state.${leg,,}.log" "${STATE_MAX}" diag
-    fail "${leg}: the resumed service did not publish within ${RESUME_TIMEOUT}s."
-  fi
-  stop_geo
-  service_foreground || fail "${leg}: the service published but is not a foreground service."
-  if grep -aqF -- "${MARK_REFUSED}" "${log}"; then
-    fail "${leg}: the gate refused a start the resume rule allows."
-  fi
-  notice_posted && fail "${leg}: the resume notice is posted although sharing resumed."
-  assert_no_crash "${leg}"
-  echo "[${leg}] PASS: system start, published, no notice."
-}
-
-# A refused resume: the notice, and no service.
-expect_notice() {
-  local leg="$1" log="$2"
-  if ! wait_for_notice; then
-    echo_log_tail "${log}"
-    fail "${leg}: no resume notice within ${NOTICE_TIMEOUT}s."
-  fi
-  # The notice is the positive marker that the decision ran, so the service's
-  # absence is read once, with no timed absence wait.
-  service_foreground && fail "${leg}: a service runs although the resume rule refuses it."
-  assert_no_crash "${leg}"
-  echo "[${leg}] PASS: the resume notice is posted, no service runs."
-}
-
-restart_guest() {
-  local emulator="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}/emulator/emulator" avd
-  local port="${DEVICE#emulator-}"
-  [[ -x "${emulator}" ]] || fail "no emulator launcher under the SDK root to boot the guest again."
-  [[ -n "${RESUME_EMULATOR_OPTIONS:-}" ]] || fail "RESUME_EMULATOR_OPTIONS is unset."
-  avd="$(timeout "${ADB_READ_SECS}" adb -s "${DEVICE}" emu avd name 2>/dev/null | head -n 1 | tr -d '\r' || true)"
-  [[ -n "${avd}" && "${avd}" != KO* ]] || fail "the emulator did not name its AVD."
-  timeout "${ADB_READ_SECS}" adb -s "${DEVICE}" shell reboot -p >/dev/null 2>&1 || true
-  local deadline=$(( SECONDS + SHUTDOWN_TIMEOUT ))
-  # The emulator process itself, as the M7 lane reads it: a helper that merely
-  # carries `-avd` in its argv would hold the wait for its whole budget.
-  while (( SECONDS < deadline )); do
-    pgrep -f 'qemu-system' >/dev/null 2>&1 || break
-    sleep 2
-  done
-  pgrep -f 'qemu-system' >/dev/null 2>&1 \
-    && fail "the emulator was still running ${SHUTDOWN_TIMEOUT}s after the guest was powered off."
-  # shellcheck disable=SC2086 # the workflow's emulator options, split as the action splits them
-  setsid "${emulator}" -port "${port}" -avd "${avd}" ${RESUME_EMULATOR_OPTIONS} -no-snapshot-load \
-    > /dev/null 2>&1 < /dev/null &
-}
-
-# Complete only once a read has seen the property NOT at 1, so the guest being
-# left can never count.
-wait_for_boot() {
-  local deadline=$(( SECONDS + BOOT_TIMEOUT )) bc seen_down=0
-  while (( SECONDS < deadline )); do
-    bc="$(timeout "${ADB_READ_SECS}" adb -s "${DEVICE}" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)"
-    if [[ "${bc}" != "1" ]]; then
-      seen_down=1
-    elif (( seen_down )); then
-      return 0
-    fi
-    sleep 2
-  done
-  return 1
-}
-
-reboot_leg() {
-  local leg="$1"
-  echo "[${leg}] restarting the guest: powered off, then the same AVD booted again..."
-  restart_guest
-  wait_for_boot || fail "${leg}: the guest did not boot within ${BOOT_TIMEOUT}s of its restart."
-  adb -s "${DEVICE}" shell wm dismiss-keyguard >/dev/null 2>&1 || true
-}
-
 main() {
-  local apk="${1:-}"
+  local apk="${1:-}" prefs
   [[ -f "${apk}" ]] || fail "usage: run-android-resume.sh <android_resume_setup_test.apk>"
   [[ -f "${HAVEN_DIR}/${DRIVER_FILE}" ]] || fail "${DRIVER_FILE} missing."
   mkdir -p "${LOG_DIR}"
-  echo "Android resume lane — relay=${RELAY_URL}"
+  echo "Android resume lane, job A — relay=${RELAY_URL}"
   # The fresh AVD's location switch and providers, up before anything waits on
   # a fix (location-ready-lib.sh). Infrastructure, never a leg's finding.
   if ! location_ready "${DEVICE}"; then
@@ -638,63 +342,104 @@ main() {
   start_logcat "${LOG_DIR}/logcat.u1.log"
   install_app "${DEVICE}" "${apk}" || fail "U1: install -r did not complete."
   expect_notice U1 "${LOG_DIR}/logcat.u1.log"
+  wait_for_cause U1 "${CAUSE_BACKGROUND}"
+
+  echo "=== R: update again, nothing changed: no second notice ==="
+  start_logcat "${LOG_DIR}/logcat.r.log"
+  install_app "${DEVICE}" "${apk}" || fail "R: install -r did not complete."
+  # The update cancels the package's notifications (U1's included); a run
+  # that posted it again for the same cause would keep it up.
+  wait_for_notice_gone R
+  expect_quiet R "${LOG_DIR}/logcat.r.log"
+  notice_cause_latched "${CAUSE_BACKGROUND}" || fail "R: BACKGROUND is no longer latched; a later update would notify again."
+  echo "[R] PASS: no second notice for the same cause, no service, the cause still latched."
 
   echo "=== U2: update with \"Allow all the time\" ==="
-  adb -s "${DEVICE}" shell pm grant "${PKG}" "${BG_PERM}" >/dev/null 2>&1 || fail "U2: could not grant ${BG_PERM}."
-  background_granted || fail "U2: ${BG_PERM} does not read back as granted."
+  grant_background U2
   start_logcat "${LOG_DIR}/logcat.u2.log"
   install_app "${DEVICE}" "${apk}" || fail "U2: install -r did not complete."
   expect_resumed U2 "${LOG_DIR}/logcat.u2.log"
+  notice_cause_latched "${CAUSE_BACKGROUND}" && fail "U2: BACKGROUND is still latched although it no longer holds; a later revoke would not notify."
 
-  echo "=== B1: reboot with \"Allow all the time\" ==="
-  reboot_leg B1
+  echo "=== B1: a normal restart with \"Allow all the time\" ==="
+  reboot_leg B1 graceful
   start_logcat "${LOG_DIR}/logcat.b1.log" keep
   expect_resumed B1 "${LOG_DIR}/logcat.b1.log"
 
-  echo "=== B2: reboot after \"Allow all the time\" is revoked ==="
-  become_root || fail "B2: adbd did not come back as root within ${ADB_READ_SECS}s."
-  start_logcat "${LOG_DIR}/logcat.b2-revoke.log"
-  revoke_background_persisted
+  echo "=== B2: \"Allow all the time\" revoked, Haven opened, a normal restart ==="
+  become_root B2
+  start_logcat "${B2_REVOKE_LOG}"
+  revoke_background_persisted B2
   background_granted && fail "B2: ${BG_PERM} still reads back as granted."
-  reboot_leg B2
+  # The revoke kills the process; whatever its sticky restart does, it has
+  # done once no record of the service is left.
+  wait_for_no_service B2
+  local refused=0
+  if notice_cause_latched "${CAUSE_BACKGROUND}"; then
+    # The sticky restart was refused: its notice is THE notice for the cause.
+    refused=1
+    notice_posted || fail "B2: BACKGROUND is latched but no notice is posted."
+    echo "[B2] the revoke's restart was refused before the reopen: notice posted, cause latched."
+  else
+    notice_posted && fail "B2: a notice is posted but BACKGROUND is not latched."
+  fi
+  reopen B2 "${B2_REVOKE_LOG}"
+  reboot_leg B2 graceful
   # A grant back after the boot is a precondition the lane failed to set, not
   # a resume verdict: the rule would rightly start the service.
   background_granted && fail "B2: ${BG_PERM} reads granted again after the restart; the revoke did not survive it."
-  start_logcat "${LOG_DIR}/logcat.b2.log" keep
-  if grep -aqF -- "${MARK_REFUSED}" "${LOG_DIR}/logcat.b2-revoke.log"; then
-    # The revoke killed the process and its sticky restart was refused before
-    # the reboot: that refusal posted the notice and recorded Haven's stop, so
-    # the boot rightly starts nothing, and there is no second notice to wait for.
-    if wait_for_marker "${LOG_DIR}/logcat.b2.log" "${MARK_SYSTEM_START}" "${NOTICE_TIMEOUT}"; then
-      echo_log_tail "${LOG_DIR}/logcat.b2.log"
-      fail "B2: the boot started the service after a refused sticky restart had recorded Haven's stop."
-    fi
-    service_foreground && fail "B2: a service runs although the resume rule refused it."
-    assert_no_crash B2
-    echo "[B2] PASS: refused before the restart (notice + stop); the boot starts nothing."
+  start_logcat "${B2_LOG}" keep
+  if (( refused )); then
+    expect_quiet B2 "${B2_LOG}"
+    notice_cause_latched "${CAUSE_BACKGROUND}" || fail "B2: the cause latched before the reopen is gone after the boot."
+    echo "[B2] PASS: notified once, before the reopen; the boot starts nothing and posts nothing."
   else
-    expect_notice B2 "${LOG_DIR}/logcat.b2.log"
+    expect_notice B2 "${B2_LOG}"
+    wait_for_cause B2 "${CAUSE_BACKGROUND}"
+    grep -aqF -- "${MARK_SYSTEM_START}" "${B2_LOG}" && fail "B2: the boot started the service although the resume rule refuses it."
+    echo "[B2] PASS: notified once, after the boot; no service."
   fi
 
   echo "=== U3: update with \"Allow all the time\" again ==="
-  adb -s "${DEVICE}" shell pm grant "${PKG}" "${BG_PERM}" >/dev/null 2>&1 || fail "U3: could not grant ${BG_PERM}."
+  grant_background U3
   start_logcat "${LOG_DIR}/logcat.u3.log"
   install_app "${DEVICE}" "${apk}" || fail "U3: install -r did not complete."
   expect_resumed U3 "${LOG_DIR}/logcat.u3.log"
 
-  echo "=== K: the process killed, battery optimisation off ==="
-  adb -s "${DEVICE}" shell cmd deviceidle whitelist "+${PKG}" >/dev/null 2>&1 \
-    || fail "K: could not exempt ${PKG} from battery optimisation."
-  local pid
-  pid="$(timeout "${ADB_READ_SECS}" adb -s "${DEVICE}" shell pidof "${PKG}" 2>/dev/null | tr -d '\r' || true)"
-  [[ "${pid}" =~ ^[0-9]+$ ]] || fail "K: no single process for ${PKG} (got '${pid}')."
-  start_logcat "${LOG_DIR}/logcat.k.log"
-  # The debug app's own uid may signal it: a SIGKILL, as a low-memory kill
-  # delivers, with no chance to stop the service cleanly.
-  adb -s "${DEVICE}" shell run-as "${PKG}" kill -9 "${pid}" >/dev/null 2>&1 || fail "K: could not kill ${PKG}."
-  expect_resumed K "${LOG_DIR}/logcat.k.log"
+  echo "=== WU: Task Manager's Stop, then an update ==="
+  wait_for_both_jobs WU "${LOG_DIR}/logcat.u3.log"
+  prefs="$(resume_prefs)"
+  pref_set_in user_stopped <<<"${prefs}" && fail "WU: the user-stop latch reads set while sharing runs."
+  pref_set_in stop_unproven <<<"${prefs}" && fail "WU: the unproven-end latch reads set while sharing runs."
+  start_logcat "${LOG_DIR}/logcat.wu.log"
+  stop_app WU
+  install_app "${DEVICE}" "${apk}" || fail "WU: install -r did not complete."
+  # API 34 records the Stop exactly (REASON_USER_REQUESTED; the update finds
+  # no process to kill, so no later record hides it), so the verdict is the
+  # user's stop, whichever run read it first.
+  wait_for_user_stop WU
+  stop_unproven_latched && fail "WU: the unproven-end latch is set although API 34 records the Stop exactly."
+  wait_for_no_jobs WU
+  expect_quiet WU "${LOG_DIR}/logcat.wu.log"
+  echo "[WU] PASS: the Stop latched across the update; nothing started, no notice, no job left."
 
-  echo "Android resume lane: ALL LEGS PASSED (U1 U2 B1 B2 U3 K)"
+  echo "=== F: Force stop, then an update ==="
+  # Haven opened first (the user's start clears WU's latch), so the force stop
+  # stops a running service and only the stopped state can hold the update.
+  start_logcat "${LOG_DIR}/logcat.f.log"
+  reopen F "${LOG_DIR}/logcat.f.log"
+  # The start's first runs are due at once (run 49191000605: a force stop half
+  # a second after it read back not stopped), so the stop waits them out.
+  wait_for_start_runs_over F
+  force_stop F "${LOG_DIR}/logcat.f.log"
+  service_foreground && fail "F: the service still runs after the force stop."
+  install_app "${DEVICE}" "${apk}" || fail "F: install -r did not complete."
+  package_stopped || fail "F: the update cleared the stopped state a force stop set."
+  expect_quiet F "${LOG_DIR}/logcat.f.log"
+  package_stopped || fail "F: the stopped state is gone after the update's window."
+  echo "[F] PASS: the stopped state survives the update; nothing started, no notice."
+
+  echo "Android resume lane, job A: ALL LEGS PASSED (U1 R U2 B1 B2 U3 WU F)"
 }
 
 main "$@"

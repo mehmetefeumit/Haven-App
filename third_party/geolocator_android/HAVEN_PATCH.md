@@ -1,7 +1,7 @@
-# geolocator_android 5.3.0, patched for Haven
+# geolocator_android 5.3.1, patched for Haven
 
-Upstream: pub.dev `geolocator_android` 5.3.0 (MIT, Baseflow), archive
-sha256 `3480fe3fb5511872b9522da4a5296869d14e3d84a9bd970058f5c05439a326c8`.
+Upstream: pub.dev `geolocator_android` 5.3.1 (MIT, Baseflow), archive
+sha256 `913c686ad80c3d1bc6b9997298c0a6dadff69e5ce6c23a31e0543985df7fe25c`.
 `haven/pubspec.yaml` selects this copy through `dependency_overrides`, and
 `scripts/ci/check_vendored_current.sh` fails the dependency audit (every CI
 run, and weekly) once pub.dev publishes a newer version.
@@ -52,7 +52,7 @@ diff -ru upstream/android/build.gradle ./android/build.gradle
  
  dependencies {
 -    implementation 'com.google.android.gms:play-services-location:21.2.0'
-     implementation 'androidx.core:core:1.16.0'
+     implementation 'androidx.core:core:1.18.0'
  
      testImplementation 'junit:junit:4.13.2'
 deleted: android/src/main/java/com/baseflow/geolocator/location/FusedLocationClient.java
@@ -108,7 +108,7 @@ diff -ru upstream/pubspec.yaml ./pubspec.yaml
 @@ -3,6 +3,7 @@
  repository: https://github.com/baseflow/flutter-geolocator/tree/main/geolocator_android
  issue_tracker: https://github.com/baseflow/flutter-geolocator/issues?q=is%3Aissue+is%3Aopen
- version: 5.3.0
+ version: 5.3.1
 +publish_to: none
  
  environment:

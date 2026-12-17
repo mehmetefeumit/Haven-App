@@ -2,6 +2,8 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:haven/src/services/ios_background_session_service.dart';
 
+import '../helpers/log_capture.dart';
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
@@ -129,6 +131,150 @@ void main() {
       expect(status.backgroundActivitySessionHeld, isFalse);
       expect(status.serviceSessionHeld, isFalse);
       expect(status.armed, isFalse);
+    });
+  });
+
+  group('MethodChannelIosBackgroundLaunchReader', () {
+    const reader = MethodChannelIosBackgroundLaunchReader();
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    final log = <String>[];
+
+    tearDown(() {
+      messenger.setMockMethodCallHandler(
+        MethodChannelIosBackgroundSessionService.channel,
+        null,
+      );
+      log.clear();
+    });
+
+    void mock(Object? Function(MethodCall) handler) {
+      messenger.setMockMethodCallHandler(
+        MethodChannelIosBackgroundSessionService.channel,
+        (call) async {
+          log.add(call.method);
+          return handler(call);
+        },
+      );
+    }
+
+    test('devicePolicy reads each Background App Refresh status and Low '
+        'Power Mode', () async {
+      for (final (token, refresh) in [
+        ('available', IosBackgroundRefresh.available),
+        ('denied', IosBackgroundRefresh.denied),
+        ('restricted', IosBackgroundRefresh.restricted),
+      ]) {
+        for (final lowPower in [true, false]) {
+          mock(
+            (_) => <String, Object?>{
+              'backgroundRefresh': token,
+              'lowPowerMode': lowPower,
+            },
+          );
+          final policy = await reader.devicePolicy();
+          expect(policy.backgroundRefresh, refresh);
+          expect(policy.lowPowerMode, lowPower);
+        }
+      }
+      expect(log.toSet(), {'devicePolicy'});
+    });
+
+    test('devicePolicy reads a value outside the contract as unknown, '
+        'field by field', () async {
+      mock(
+        (_) => <String, Object?>{
+          'backgroundRefresh': 'Available',
+          'lowPowerMode': 1,
+        },
+      );
+      var policy = await reader.devicePolicy();
+      expect(policy.backgroundRefresh, IosBackgroundRefresh.unknown);
+      expect(policy.lowPowerMode, isNull);
+
+      mock((_) => <String, Object?>{'backgroundRefresh': 'denied'});
+      policy = await reader.devicePolicy();
+      expect(policy.backgroundRefresh, IosBackgroundRefresh.denied);
+      expect(policy.lowPowerMode, isNull);
+    });
+
+    test(
+      'backgroundStarts reads whole seconds per kind, absent as none',
+      () async {
+        mock(
+          (_) => <String, Object?>{
+            'location': 0,
+            'refresh': 5400,
+            'processing': null,
+          },
+        );
+        final starts = await reader.backgroundStarts();
+        expect(starts, isNotNull);
+        expect(starts!.location, Duration.zero);
+        expect(starts.refresh, const Duration(seconds: 5400));
+        expect(starts.processing, isNull);
+        expect(log, ['backgroundStarts']);
+      },
+    );
+
+    test('backgroundStarts reads any value outside the contract as '
+        'unknown', () async {
+      for (final bad in <Object?>[-1, 1.5, '60', true]) {
+        mock((_) => <String, Object?>{'location': 1, 'refresh': bad});
+        expect(await reader.backgroundStarts(), isNull, reason: '$bad');
+      }
+    });
+
+    test('a failed, missing or malformed answer reads unknown', () async {
+      Future<void> expectUnknown() async {
+        final policy = await reader.devicePolicy();
+        expect(policy.backgroundRefresh, IosBackgroundRefresh.unknown);
+        expect(policy.lowPowerMode, isNull);
+        expect(await reader.backgroundStarts(), isNull);
+      }
+
+      mock((_) => throw PlatformException(code: 'boom'));
+      await expectUnknown();
+      mock((_) => 'not a map');
+      await expectUnknown();
+      mock((_) => null);
+      await expectUnknown();
+      messenger.setMockMethodCallHandler(
+        MethodChannelIosBackgroundSessionService.channel,
+        null,
+      );
+      await expectUnknown();
+    });
+
+    // Rule 15: a failure is logged by its code alone.
+    test('a failed read logs its code and nothing the platform said', () async {
+      final logs = LogCapture.install();
+      mock(
+        (_) => throw PlatformException(
+          code: 'boom',
+          message: 'npub1plantedmessage0000000000000000000000000000000',
+          details: 'wss://planted.relay.example',
+        ),
+      );
+      await reader.devicePolicy();
+      await reader.backgroundStarts();
+      logs
+        ..assertContains('[IosBackgroundSession] devicePolicy failed: boom')
+        ..assertContains('[IosBackgroundSession] backgroundStarts failed: boom')
+        ..assertNoNeedles([
+          'npub1plantedmessage0000000000000000000000000000000',
+          'wss://planted.relay.example',
+        ]);
+    });
+  });
+
+  group('NoopIosBackgroundLaunchReader', () {
+    test('reads unknown without platform access', () async {
+      const reader = NoopIosBackgroundLaunchReader();
+      final policy = await reader.devicePolicy();
+      expect(policy.backgroundRefresh, IosBackgroundRefresh.unknown);
+      expect(policy.lowPowerMode, isNull);
+      expect(await reader.backgroundStarts(), isNull);
     });
   });
 

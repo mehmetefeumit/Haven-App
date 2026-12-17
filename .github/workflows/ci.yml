@@ -236,7 +236,9 @@ jobs:
   # after an app update, a reboot and a process kill, and posts the resume
   # notice instead when the resume rule refuses (owner-directed 2026-11-26,
   # OD-R2). Separate from the catch-up lane above, whose wakes skip while the
-  # foreground service is alive.
+  # foreground service is alive. One call runs both of the workflow's jobs
+  # (e2e_android_resume, e2e_android_resume_stop), so the verdict's need on it
+  # needs both.
   e2e-android-resume:
     name: E2E Android Resume
     needs: [rust, gradle-deps]
@@ -400,7 +402,7 @@ jobs:
   # published after the reconnect is DECRYPTED — not merely that a socket
   # reopened. Nothing in CI had ever disconnected a running Haven, so all
   # three of the live-sync engine's recovery mechanisms were unexercised: the
-  # relay pool's own reconnect + filter replay, the M8 subscription-health
+  # session's own re-dial of an ended relay + its REQs' re-issue, the M8 subscription-health
   # re-anchor, and MapShell's 90-150s self-heal, which is the only thing that
   # restarts an engine torn down by `_onStreamClosed`.
   e2e-network-reconnect:

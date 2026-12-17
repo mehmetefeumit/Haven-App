@@ -98,13 +98,22 @@ dependencies {
     // zxing-cpp's own Android build to decode them on the device. Replaces
     // mobile_scanner, whose ML Kit decoder brought Google Play services and
     // Firebase into the APK (scripts/ci/check_no_google_services.sh).
-    implementation("androidx.camera:camera-camera2:1.6.2")
-    implementation("androidx.camera:camera-lifecycle:1.6.2")
-    implementation("androidx.camera:camera-view:1.6.2")
+    implementation("androidx.camera:camera-camera2:1.7.0")
+    implementation("androidx.camera:camera-lifecycle:1.7.0")
+    implementation("androidx.camera:camera-view:1.7.0")
     implementation("io.github.zxing-cpp:android:3.1.1")
-    // JVM unit tests of the boot/update resume rule (BootResumeTest.kt), run
-    // by build-check.yml. Test-only: nothing of it reaches the APK, and JUnit
-    // 4 with its one dependency (hamcrest-core) carries no Google class.
+    // The resume watchdog (ResumeWatchdog.kt), a CoroutineWorker on the main
+    // dispatcher, and WorkManager's configuration with CatchupStopGate.kt's
+    // worker factory (HavenApplication.kt). Both libraries at the versions
+    // the graph already resolves: workmanager_android 0.10.9 builds on
+    // work-runtime 2.11.2, and flutter_foreground_task 11.0.3 on
+    // kotlinx-coroutines-android 1.9.0.
+    implementation("androidx.work:work-runtime:2.11.2")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
+    // JVM unit tests of the boot/update resume rule and the user's-Stop
+    // verdict (BootResumeTest.kt, UserStopTest.kt), run by build-check.yml.
+    // Test-only: nothing of it reaches the APK, and JUnit 4 with its one
+    // dependency (hamcrest-core) carries no Google class.
     testImplementation("junit:junit:4.13.2")
 }
 

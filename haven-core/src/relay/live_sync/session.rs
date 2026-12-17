@@ -27,7 +27,9 @@ use futures::stream::{FuturesUnordered, StreamExt};
 use nostr::{Filter, PublicKey, RelayUrl, SubscriptionId};
 use nostr_sdk::pool::monitor::{Monitor, MonitorNotification};
 use nostr_sdk::pool::relay::RelayNotification;
-use nostr_sdk::{Client, ClientOptions, RelayPoolNotification, RelayPoolOptions, RelayStatus};
+use nostr_sdk::{
+    Client, ClientOptions, RelayOptions, RelayPoolNotification, RelayPoolOptions, RelayStatus,
+};
 use tokio::sync::{broadcast, watch, Mutex as TokioMutex, MutexGuard as TokioMutexGuard, RwLock};
 use tokio::task::JoinHandle;
 use zeroize::Zeroizing;
@@ -62,7 +64,7 @@ use super::planes::{
     PlaneKind,
 };
 use super::processor::{group_cursor_stream, BacklogOutcome, BurstEnd, EngineProcessor};
-use super::repair::{ClosedKind, RepairKey, RepairQueue};
+use super::repair::{ClosedKind, RedialKey, RepairKey, RepairQueue};
 use super::router::{Router, SubCtx};
 use super::supervisor::{
     flush_stored, intake_queue, run_auth_watch, run_receiver, run_worker, RawSignal,
@@ -148,6 +150,78 @@ fn build_inbox_client(signer: Arc<Nip42Signer>) -> Client {
         .verify_subscriptions(false)
         .pool(pool_opts);
     identity_client(signer, client_opts, Some(Monitor::new(64)))
+}
+
+/// Every relay of the engine and inbox pools: what `Client::add_relay`
+/// composes on their builders, with `reconnect(false)`. A connection task then
+/// makes one dial and exits when that connection ends, so none can sleep on a
+/// retry across a pause or a stop and dial again behind it (the pool's
+/// `disconnect` wakes the task before it writes `Terminated`); the repair task
+/// re-dials instead ([`RepairPlane::redial`]). Ping stays on: it is how a dead
+/// path is noticed.
+fn live_relay_options() -> RelayOptions {
+    RelayOptions::new().reconnect(false)
+}
+
+/// Puts `url` in `client`'s pool with [`live_relay_options`]: the one way a
+/// relay enters either live pool. A url already there keeps its object.
+async fn register_live(client: &Client, url: &str) {
+    let _ = client.pool().add_relay(url, live_relay_options()).await;
+}
+
+/// Whether a relay object's connection has ended: its task has exited, or is
+/// exiting, and it will not dial again.
+const fn has_ended(status: RelayStatus) -> bool {
+    matches!(status, RelayStatus::Terminated | RelayStatus::Disconnected)
+}
+
+/// Dials each of `client`'s relay objects that is fresh: never `connect()` on
+/// one used before. On an ended object whose task has not yet exited it
+/// spawns nothing, and the exiting task then writes `Terminated` over the
+/// dial; a `disconnect` that found no task waiting latches, and aborts the next
+/// dial. A relay whose connection ended is rebuilt first ([`rebuild_ended`]).
+async fn dial_fresh(client: &Client) {
+    for relay in client.relays().await.values() {
+        if relay.status() == RelayStatus::Initialized {
+            dial(relay);
+        }
+    }
+}
+
+/// Dials a fresh relay object: every dial of the live pools goes through here.
+fn dial(relay: &nostr_sdk::Relay) {
+    #[cfg(test)]
+    if relay.status() != RelayStatus::Initialized {
+        REUSED_DIALS.set(REUSED_DIALS.get() + 1);
+    }
+    relay.connect();
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many dials on this thread went to an object used before: what a
+    /// test reads to prove there are none.
+    static REUSED_DIALS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Replaces each of `client`'s relay objects whose connection ended with a
+/// fresh one, for [`dial_fresh`] to dial; answers the urls rebuilt. A
+/// connected object is a working socket, a connecting one a dial in flight,
+/// and `Banned` is the pool's sticky verdict: each is left alone. The caller
+/// holds the lifecycle lock (see [`LiveSyncCore::lifecycle`]).
+async fn rebuild_ended(client: &Client) -> Vec<RelayUrl> {
+    let ended: Vec<RelayUrl> = client
+        .relays()
+        .await
+        .into_iter()
+        .filter(|(_, relay)| has_ended(relay.status()))
+        .map(|(url, _)| url)
+        .collect();
+    for url in &ended {
+        let _ = client.force_remove_relay(url.clone()).await;
+        register_live(client, url.as_str()).await;
+    }
+    ended
 }
 
 /// One live group REQ in the running session: either a base bucket (a
@@ -307,8 +381,9 @@ pub struct LiveSyncCore {
     ///
     /// `std::sync::Mutex`, not the tokio one: it is only ever `take()`n
     /// synchronously and the guard is never held across an `.await` (which
-    /// would also make the future non-`Send`).
-    tasks: StdMutex<Vec<JoinHandle<()>>>,
+    /// would also make the future non-`Send`). Shared with the repair task,
+    /// which spawns the watch of an inbox relay it re-dials into it.
+    tasks: Arc<StdMutex<Vec<JoinHandle<()>>>>,
     /// Sticky cancellation for the supervisor tasks.
     ///
     /// A `watch` rather than a `Notify` so a receiver created AFTER the send
@@ -321,9 +396,9 @@ pub struct LiveSyncCore {
     /// guaranteed to arrive (see [`Self::stop_inner`]).
     cancel_tx: watch::Sender<bool>,
     /// The generation of the inbox socket's auth watches
-    /// ([`Self::watch_inbox_auth`]): moved on whenever they are spawned again,
-    /// which ends the previous set.
-    auth_watch: watch::Sender<u64>,
+    /// ([`Self::watch_inbox_auth`]): moved on whenever they are all spawned
+    /// again, after a pause, which ends the previous set.
+    auth_watch: Arc<watch::Sender<u64>>,
     /// The live subscription model of the active session, retained so
     /// [`Self::resume_after_background`] and the delta ops
     /// ([`Self::subscribe_circle`] / [`Self::unsubscribe_circle`]) re-anchor /
@@ -347,7 +422,9 @@ pub struct LiveSyncCore {
     /// can be provoked from off-device. Two things bound what that buys an
     /// adversary: the worker screens a `CLOSED` against the live router before it
     /// is ever scheduled, and [`super::repair`]'s per-`(relay, sub)` jittered
-    /// backoff caps how often one endpoint can be re-issued. What a provoked
+    /// backoff caps how often one endpoint can be re-issued. It takes it too
+    /// when a relay's connection ends or comes up, which a relay can provoke
+    /// once per dial, and the re-dial schedule paces those. What a provoked
     /// acquisition CAN still do is make a concurrent [`Self::stop`] wait, and that
     /// wait is bounded only by `reissue`'s own shutdown checks — one on entry and
     /// one per subscribe attempt — not by any timeout on the lock. The repair
@@ -355,16 +432,16 @@ pub struct LiveSyncCore {
     /// task join) is closed by acquiring it under `cancel`; see [`run_repair`].
     ///
     /// INVARIANT this lock relies on: `client.shutdown()` (via [`Self::stop`]),
-    /// [`Self::rebuild_stalled_relays`]' `force_remove_relay` and the follow's
+    /// the `force_remove_relay` of an open's rebuild ([`rebuild_ended`]) and of
+    /// the repair task's re-dial ([`RepairPlane::redial`]), and the follow's
     /// `remove_relay` of a relay no listed REQ uses (`let_go_of_unused_relays`)
     /// are the ONLY operations that take a relay OUT of the engine client's
-    /// pool, and all three hold this lock. The rebuild and the follow's removal
-    /// are the narrower ones, but the window is the same hazard in another
-    /// shape: the pool answers `Err(RelayNotFound)` for a url it does not
-    /// hold, so a REQ issued in between fails outright. The lock does not
-    /// serialise the WORKER: the rebuild runs only after a pause (see that
-    /// method), and nothing publishes on this pool — the session's drives go
-    /// out on its own drive pool. Any
+    /// pool, and all of them hold this lock. The rebuilds and the follow's
+    /// removal are the narrower ones, but the window is the same hazard in
+    /// another shape: the pool answers `Err(RelayNotFound)` for a url it does
+    /// not hold, so a REQ issued in between fails outright. The lock does not
+    /// serialise the WORKER, which issues no REQ, and nothing publishes on
+    /// this pool — the session's drives go out on its own drive pool. Any
     /// further `client.remove_relay(...)` must hold this lock too, or it could
     /// empty the pool outside the start/stop order and re-introduce the
     /// `NoRelays` race. Relatedly, `register_and_subscribe`
@@ -415,14 +492,14 @@ pub struct LiveSyncCore {
     ///
     /// Read by [`run_monitor`], which re-terminates any relay that is still up
     /// when it reports itself `Connecting`/`Connected` while this is set (see
-    /// [`Self::terminate_all_relays`] for why one can).
+    /// [`Self::terminate_all_relays`] for the one way one can).
     radio_off: Arc<AtomicBool>,
     /// How many relay connect transitions [`run_monitor`] had to cut because
     /// they happened while the radio was off.
     ///
-    /// Presence-only (a count, never a url — Rules 4/6). Non-zero means the
-    /// crate's own retry loop survived a pause and re-opened a socket this
-    /// session never asked for: the fact P4 promises cannot happen.
+    /// Presence-only (a count, never a url — Rules 4/6). Non-zero means a
+    /// dial already in flight when the pause cut the radio won its race with
+    /// the termination and opened a socket this session no longer wanted.
     unrequested_connections: Arc<AtomicUsize>,
     /// How many BACKGROUND bursts this session has opened, so the inbox REQ can
     /// be folded onto every [`INBOX_BURSTS_PER_REQ`]-th one.
@@ -459,8 +536,9 @@ pub struct LiveSyncCore {
     /// `LiveSessionGuard` would read as still held.
     ///
     /// `std::sync::Mutex`: only ever cloned/taken synchronously, never held
-    /// across an `.await`.
-    intake: StdMutex<Option<tokio::sync::mpsc::Sender<RawSignal>>>,
+    /// across an `.await`. Shared with the repair task, whose re-dial of an
+    /// inbox relay reads it.
+    intake: Arc<StdMutex<Option<tokio::sync::mpsc::Sender<RawSignal>>>>,
 }
 
 /// Upper bound on a single engine relay control-plane op before the engine gives
@@ -855,6 +933,61 @@ impl SubscribeCtx<'_> {
             .all(|hex| self.circle.owe_relay_floor(hex, relay_url.as_str(), since))
     }
 
+    /// Records that each of `ended` — a relay of a live pool whose connection
+    /// ended while live — owes every REQ the router holds on it from the
+    /// `since` it was last asked: its earlier `EOSE` still counts in that
+    /// REQ's coverage, so another relay's `EOSE` can move the cursor past what
+    /// only this one stored, and its next REQ must reach back to there
+    /// (Security Rule 12). Only lowers a floor. Read from the router, never the
+    /// model: a pause must not wait on `active`.
+    async fn owe_ended(&self, ended: &[RedialKey]) {
+        if ended.is_empty() {
+            return;
+        }
+        let owed: Vec<(RelayUrl, SubscriptionId, SubCtx)> = {
+            let router = self.router.read().await;
+            router
+                .entries()
+                .filter_map(|(relay, sub_id, ctx)| {
+                    let url = RelayUrl::parse(relay).ok()?;
+                    ended
+                        .iter()
+                        .any(|(plane, at)| *plane == ctx.plane && *at == url)
+                        .then(|| (url, sub_id.clone(), ctx.clone()))
+                })
+                .collect()
+        };
+        for (url, sub_id, ctx) in owed {
+            if ctx.plane == PlaneKind::Group {
+                let hexes: Vec<String> = ctx.group_ids_hex.into_iter().collect();
+                let _ = self.owe(&sub_id, &hexes, &url);
+            } else if let Some(since) = self.processor.asked_from(&RepairKey {
+                relay_url: url.clone(),
+                sub_id,
+            }) {
+                let recorded = self.circle.owe_inbox_floor(url.as_str(), since);
+                self.processor.note_inbox_floor_recorded(&url, recorded);
+            }
+        }
+    }
+
+    /// [`Self::owe_ended`] for every relay of both live pools that reads
+    /// ended.
+    async fn owe_every_ended(&self) {
+        let mut ended = Vec::new();
+        for (plane, client) in [
+            (PlaneKind::Group, self.client),
+            (PlaneKind::Inbox, self.inbox),
+        ] {
+            for (url, relay) in client.relays().await {
+                if has_ended(relay.status()) {
+                    ended.push((plane, url));
+                }
+            }
+        }
+        self.owe_ended(&ended).await;
+    }
+
     /// Registers the router, opens the inbox cursor-anchor generation, and
     /// issues the `kind:1059` REQ over `relays` under `sub_id`.
     ///
@@ -1195,9 +1328,9 @@ impl LiveSyncCore {
             #[cfg(any(test, feature = "test-utils"))]
             dial: None,
             shutdown,
-            tasks: StdMutex::new(Vec::new()),
+            tasks: Arc::new(StdMutex::new(Vec::new())),
             cancel_tx,
-            auth_watch: watch::channel(0).0,
+            auth_watch: Arc::new(watch::channel(0).0),
             active: Arc::new(RwLock::new(None)),
             lifecycle: Arc::new(TokioMutex::new(())),
             wedged: Arc::new(AtomicBool::new(false)),
@@ -1208,7 +1341,7 @@ impl LiveSyncCore {
             background_bursts: AtomicU64::new(0),
             inbox_req_open: Arc::new(AtomicBool::new(false)),
             burst_window: Arc::new(RwLock::new(BurstWindow::Closed)),
-            intake: StdMutex::new(None),
+            intake: Arc::new(StdMutex::new(None)),
         }
     }
 
@@ -1495,18 +1628,20 @@ impl LiveSyncCore {
         }
         for g in &group_subs {
             for relay in &g.relays {
-                let _ = self.client.add_relay(relay.as_str()).await;
+                register_live(&self.client, relay.as_str()).await;
             }
         }
         for relay in &inbox_sub.relays {
-            let _ = self.inbox.add_relay(relay.as_str()).await;
+            register_live(&self.inbox, relay.as_str()).await;
         }
         // Before the dial, so a relay that challenges on connect is read from
         // its first frame.
         let watched = self.inbox_relay_notifications().await;
         // Dialled and not waited for: each REQ below waits for its own relays
         // (`register_and_subscribe`), so the handshakes run beside the
-        // open-time advance.
+        // open-time advance. A relay that refuses now ends before anything
+        // reads its pool's monitor: the repair task's first pass reads the
+        // pools as they stand (`spawn_supervisor`).
         self.dial_both().await;
 
         // Interruptible: a concurrent `stop` may have raised `shutdown` since
@@ -1763,10 +1898,13 @@ impl LiveSyncCore {
             Arc::clone(&self.repair),
             self.own_pubkey,
         ));
-        // The repair task re-issues a REQ a relay ended. It runs OUTSIDE the
+        // The repair task re-issues a REQ a relay ended, and re-dials a relay
+        // whose connection ended. It runs OUTSIDE the
         // worker on purpose: a re-issue takes the lifecycle lock, and a worker
         // parked on that lock during a start/resume would stall ingest for the
-        // whole network round-trip.
+        // whole network round-trip. Its first pass reads the pools: a relay
+        // the start dialled may have ended before any monitor below listened.
+        self.repair.note_pools_changed();
         let repair_task = tokio::spawn(run_repair(self.repair_plane(), self.cancel_tx.subscribe()));
         // The drive task sends what the worker recorded. It runs OUTSIDE the
         // worker for the repair task's reason: a relay may take twenty seconds
@@ -1817,11 +1955,12 @@ impl LiveSyncCore {
         [&self.client, &self.inbox]
     }
 
-    /// Dials both pools and waits for neither: `connect()` only SPAWNS the
-    /// per-relay connect tasks.
+    /// Dials every fresh relay of both pools ([`dial_fresh`]) and waits for
+    /// none: `connect()` only SPAWNS the per-relay connect tasks.
     async fn dial_both(&self) {
-        self.client.connect().await;
-        self.inbox.connect().await;
+        for client in self.pools() {
+            dial_fresh(client).await;
+        }
     }
 
     /// Dials both pools, then gives their handshakes one bounded,
@@ -1866,27 +2005,44 @@ impl LiveSyncCore {
 
     /// Spawns one [`run_auth_watch`] per inbox relay in `watched`, and ends
     /// every one an earlier call spawned: their relay objects are gone or
-    /// read again here. Finished handles are let go, so a session that
-    /// re-dials every burst holds no more of them than it has relays.
+    /// read again here.
     fn watch_inbox_auth(
         &self,
         watched: Vec<(RelayUrl, broadcast::Receiver<RelayNotification>)>,
         tx: &tokio::sync::mpsc::Sender<RawSignal>,
     ) {
         self.auth_watch.send_modify(|generation| *generation += 1);
-        let mine = *self.auth_watch.borrow();
-        let mut tasks = self.tasks.lock().unwrap_or_else(PoisonError::into_inner);
-        tasks.retain(|task| !task.is_finished());
-        for (relay_url, notifications) in watched {
-            tasks.push(tokio::spawn(run_auth_watch(
-                relay_url,
-                notifications,
-                tx.clone(),
-                Arc::clone(&self.shutdown),
-                self.auth_watch.subscribe(),
-                mine,
-                self.cancel_tx.subscribe(),
-            )));
+        self.auth_watches().spawn(watched, tx);
+    }
+
+    /// Watches each inbox relay object in `rebuilt`, at the generation the
+    /// watches of the others run at: an object still connected keeps its
+    /// watch, and with it what that watch knows of a refusal.
+    async fn watch_rebuilt_inbox_auth(&self, rebuilt: &[RelayUrl]) {
+        let tx = self
+            .intake
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let Some(tx) = tx else {
+            return;
+        };
+        let mut watched = Vec::with_capacity(rebuilt.len());
+        for url in rebuilt {
+            if let Ok(relay) = self.inbox.relay(url).await {
+                watched.push((url.clone(), relay.notifications()));
+            }
+        }
+        self.auth_watches().spawn(watched, &tx);
+    }
+
+    /// What spawns an inbox relay object's auth watch.
+    fn auth_watches(&self) -> AuthWatches {
+        AuthWatches {
+            tasks: Arc::clone(&self.tasks),
+            generation: Arc::clone(&self.auth_watch),
+            shutdown: Arc::clone(&self.shutdown),
+            cancel: self.cancel_tx.subscribe(),
         }
     }
 
@@ -2316,12 +2472,12 @@ impl LiveSyncCore {
         }
         log::debug!("[live_sync] stop_inner: unsubscribe_all returned");
         // Terminate BEFORE `shutdown`, and prove it. `shutdown` clears the pool
-        // map, but a connection task holds its own full clone of the relay: one
-        // stranded here (see [`Self::terminate_all_relays`]) re-connects to a
-        // relay the pool no longer holds, keeps that socket until the process
-        // exits, and is invisible to `relay_health` — which can only report
-        // relays the pool still has. Proving every relay terminated while they
-        // are all still IN the pool is the only place that leak can be closed.
+        // map, but a connection task holds its own full clone of the relay: a
+        // dial in flight here (see [`Self::terminate_all_relays`]) brings its
+        // socket up for a relay the pool no longer holds, invisible to
+        // `relay_health` — which can only report relays the pool still has —
+        // until its task closes it. Proving every relay terminated while they
+        // are all still IN the pool is where that is seen.
         if bounded(RELAY_LIFECYCLE_OP_TIMEOUT, self.terminate_all_relays())
             .await
             .is_err()
@@ -2416,9 +2572,9 @@ impl LiveSyncCore {
     /// Not [`Self::resume_after_background`]: a socket the old network
     /// carried still reads `Connected` to the pool until a ping goes
     /// unanswered, up to two ping intervals later, and an open connects only
-    /// what is not. Only after a pause may the open rebuild every relay (see
-    /// [`Self::rebuild_stalled_relays`]); a session already paused needs only
-    /// the open. The pause forgets a network return the repair task had not
+    /// what is not: the open rebuilds only a relay whose connection ended
+    /// ([`Self::rebuild_ended_relays`]), and the pause ends every one. A
+    /// session already paused needs only the open. The pause forgets a network return the repair task had not
     /// acted on, so it is said again once the open has succeeded: a relay a
     /// stored record could not reach on the old network is called on this
     /// one at once, at most once a minute (`NETWORK_BACK_FLOOR_MS`).
@@ -2512,16 +2668,20 @@ impl LiveSyncCore {
     ///   lowering the radio-off flag let the monitor report this open's
     ///   `Connecting`/`Connected` and a consumer left on those would call a
     ///   session subscribed to nothing healthy;
-    /// * **`add_relay`s the relay UNION of the active set** — a circle
+    /// * **rebuilds every relay object whose connection ended** — a pause's
+    ///   termination, or a drop the repair task has not re-dialled yet — so
+    ///   its dial goes out now, on a fresh object ([`dial_fresh`]);
+    /// * **registers the relay UNION of the active set** — a circle
     ///   subscribed while paused registered no relay in the pool (the pause has
     ///   no socket to add one to), so without this its REQ would be issued to a
     ///   relay the pool does not hold, `retry_until_accepted` would exhaust, and
     ///   the `?` below would fail the WHOLE open. The circle would then never
     ///   receive in the background, silently;
     /// * **re-sweeps `unsubscribe_all` when the pool view is non-empty** — a
-    ///   partial pause sweep leaves ids REGISTERED, and nostr-relay-pool's own
-    ///   `resubscribe()` re-sends those OLD REQs on connect, AHEAD of the ones
-    ///   this burst is about to issue. A stale REQ's `EOSE` would then consume
+    ///   partial pause sweep leaves ids REGISTERED, and an object this open does
+    ///   not rebuild, up or with a dial in flight, replays those OLD REQs through
+    ///   nostr-relay-pool's own `resubscribe()` AHEAD of the ones this burst is
+    ///   about to issue. A stale REQ's `EOSE` would then consume
     ///   the new generation's advance for a window it never asked for. Sweeping
     ///   BEFORE `connect()` means the CLOSEs are flushed first.
     ///
@@ -2564,7 +2724,7 @@ impl LiveSyncCore {
         // Leave the paused state BEFORE anything touches a socket: every gate
         // reads this flag, and a burst that connected while still flagged paused
         // would have its own repairs and health tick refuse to act. Whether it
-        // WAS paused is what decides the relay rebuild below.
+        // WAS paused is what decides which inbox auth watches are spawned below.
         //
         // Lowering the radio-off flag with it is what LICENSES the sockets this
         // open is about to open: the watch would otherwise cut this burst's own
@@ -2600,16 +2760,17 @@ impl LiveSyncCore {
         let active = self.active.read().await.clone();
         if let Some(active) = &active {
             for relay in group_relays(active) {
-                let _ = self.client.add_relay(relay.as_str()).await;
+                register_live(&self.client, relay.as_str()).await;
             }
             for relay in &active.inbox_relays {
-                let _ = self.inbox.add_relay(relay.as_str()).await;
+                register_live(&self.inbox, relay.as_str()).await;
             }
         }
 
-        // A leftover registration on a `Terminated` relay is re-sent by the
-        // pool's own `resubscribe()` the moment `connect()` re-opens the socket
-        // — ahead of this burst's REQs. Flush the CLOSEs first.
+        // An ended object is rebuilt below and takes its registrations with it,
+        // but one with a dial in flight replays a leftover through the pool's
+        // own `resubscribe()` once its socket is up — ahead of this burst's
+        // REQs. Flush the CLOSEs first.
         if self.pool_subscription_count().await > 0
             && bounded(RELAY_LIFECYCLE_OP_TIMEOUT, self.unsubscribe_both())
                 .await
@@ -2618,17 +2779,17 @@ impl LiveSyncCore {
             log::warn!("[live_sync] burst open: pre-connect unsubscribe_all timed out");
         }
 
-        // ONLY after a pause. `disconnect()` is what strands a relay's
-        // connection task, and only the pause calls it; in the foreground this
-        // would be a pool mutation racing the worker's own `send_event_to`,
-        // whose `RelayNotFound` fails the WHOLE publish and rolls a staged
-        // commit back (see [`Self::rebuild_stalled_relays`]).
-        if was_paused {
-            self.rebuild_stalled_relays().await;
-            self.rewatch_inbox_auth().await;
+        // Every relay whose connection ended is dialled again on a fresh
+        // object. After a pause that is every relay, and every auth watch is
+        // spawned again; in the foreground only a rebuilt inbox object needs
+        // one, and the others keep theirs. One that ended while live owes its
+        // REQs what it was asked, even if the repair task never read it.
+        if !was_paused {
+            self.ctx().owe_every_ended().await;
         }
+        self.rebuild_ended_relays(was_paused).await;
 
-        // Same fresh-reconnect race as `start`: let the re-opened sockets finish
+        // Same fresh-reconnect race as `start`: let the sockets just dialled finish
         // their handshake (early-returning wait) before re-issuing the REQs, so a
         // re-subscribe does not drop into `Output.failed` and orphan the circle.
         self.connect_both().await;
@@ -2779,109 +2940,31 @@ impl LiveSyncCore {
     /// and dials fresh ones: a relay object a `disconnect` found without a
     /// connection task would end its next dial (`RelayManager::shutdown`).
     ///
-    /// One `disconnect` is enough here, where the engine's own radio needs
-    /// `terminate_all_relays`, only because a publish relay is registered
-    /// with reconnection off: its connection task has no retry schedule to
-    /// be left armed on.
+    /// One `disconnect` is enough here, where the engine's own radio proves
+    /// its termination (`terminate_all_relays`), because nothing reads this
+    /// pool's relays after it: the shutdown drops them.
     async fn close_drive_pool(&self) {
         if let Some(pool) = &self.drive_pool {
             pool.shutdown().await;
         }
     }
 
-    /// Replaces every relay that is not currently connected with a FRESH relay
-    /// object, so this burst's `connect()` spawns a task and attempts
-    /// immediately instead of inheriting the crate's 10-60 s retry schedule.
+    /// Rebuilds every relay object of both pools whose connection ended
+    /// ([`rebuild_ended`]), so this open's dial goes out at once on a fresh
+    /// object, and watches each rebuilt inbox object's NIP-42 verdicts:
+    /// every one again after a pause (`all_watches`), which ends the watches
+    /// of the objects it replaced; else only the rebuilt ones.
     ///
-    /// # The race this exists for (measured, not theoretical)
-    ///
-    /// `Client::disconnect` sets `Terminated` SYNCHRONOUSLY, but the per-relay
-    /// connection task exits asynchronously — and `spawn_connection_task`
-    /// returns WITHOUT spawning while the previous task is still marked running.
-    /// `Relay::connect` has already overwritten the status with `Pending` by
-    /// then, and `Pending` is not in `can_connect()`, so no later `connect()` can
-    /// rescue it. The stranded relay is picked up only by the OLD task, which
-    /// sees a non-terminated status, marks it `Disconnected` and sleeps
-    /// `calculate_retry_interval()` (~10 s) before trying again.
-    ///
-    /// A burst that waited that out would report `TimedOut`, publish at a
-    /// possibly stale epoch, and hand its whole backlog to the NEXT burst — on
-    /// every burst opened soon after a pause. Not hypothetical: it is
-    /// reproducible in
-    /// `a_burst_opened_immediately_after_a_pause_does_not_wait_out_the_crates_retry`.
-    ///
-    /// # Why the relay is REPLACED, and never `disconnect`ed-then-`connect`ed
-    ///
-    /// `disconnect()` latches a termination request on the relay's own channels,
-    /// and the task a following `connect()` spawns observes that latch and
-    /// aborts. That counts as a FAILED attempt, which drags the relay's success
-    /// rate down until `ensure_operational` starts refusing REQs outright
-    /// (`Error::NotConnected`) — i.e. the burst stops being able to subscribe at
-    /// all. Measured on both `MockRelay` and `LocalRelay`; it is a trap, not an
-    /// alternative.
-    ///
-    /// A relay rebuilt by `force_remove_relay` + `add_relay` carries no running
-    /// task, no latched termination and no stale stats, so its `connect()` always
-    /// spawns and always attempts at once. Nothing is lost: the registrations
-    /// that go with the object were already swept by the pause, and this burst
-    /// re-issues every REQ under a fresh generation regardless.
-    ///
-    /// A `Banned` relay is left alone: banning is a sticky decision the crate
-    /// documents as permanent, and a rebuild would silently undo it.
-    ///
-    /// # Why only the relays that are NOT connected, and only after a PAUSE
-    ///
-    /// Rebuilding a live socket would drop and re-establish a connection that was
-    /// working — a regression, not a repair — so a `Connected` relay is left
-    /// alone.
-    ///
-    /// The whole rebuild runs only when the open is leaving a PAUSE, because
-    /// `force_remove_relay` + `add_relay` is two statements with the relay ABSENT
-    /// from the pool in between, and the pool answers `Err(RelayNotFound)` for
-    /// a url it does not hold: a REQ the worker re-issues in that window fails
-    /// outright. An open holds the worker off nothing, and the lifecycle lock
-    /// does not serialise the WORKER.
-    ///
-    /// After a pause it is unreachable: the router is clear and the sockets are
-    /// down, so no ingest is under way. And the stranded connection task this
-    /// repairs comes from
-    /// `client.disconnect()`, which only the pause calls. So the FOREGROUND
-    /// callers — the health tick's whole-session re-anchor and the app-resume —
-    /// both risk something real and gain nothing: a relay the NETWORK dropped is
-    /// on the crate's own retry schedule, which `connect()` joins.
-    ///
-    /// Holds no lock of its own: every caller is already inside the lifecycle
-    /// lock, which is the invariant that lets anything touch the pool's relay set
-    /// (see [`Self::lifecycle`]).
-    async fn rebuild_stalled_relays(&self) {
-        for client in self.pools() {
-            Self::rebuild_stalled_relays_of(client).await;
-        }
-    }
-
-    /// [`Self::rebuild_stalled_relays`] for one pool.
-    async fn rebuild_stalled_relays_of(client: &Client) {
-        let stalled: Vec<String> = client
-            .relays()
-            .await
-            .iter()
-            .filter(|(_, relay)| {
-                !matches!(
-                    relay.status(),
-                    // Connected: nothing to repair, and rebuilding a live socket
-                    // would be a regression rather than a repair.
-                    RelayStatus::Connected
-                        // Banned is a deliberate, sticky decision the crate
-                        // documents as "can't reconnect again". Rebuilding would
-                        // silently resurrect it.
-                        | RelayStatus::Banned
-                )
-            })
-            .map(|(url, _)| url.to_string())
-            .collect();
-        for url in &stalled {
-            let _ = client.force_remove_relay(url.as_str()).await;
-            let _ = client.add_relay(url.as_str()).await;
+    /// Rebuilding in the foreground races nothing: every REQ on these pools
+    /// is issued under the lifecycle lock this holds, and no event is sent on
+    /// them — the session's drives go out on its own drive pool.
+    async fn rebuild_ended_relays(&self, all_watches: bool) {
+        rebuild_ended(&self.client).await;
+        let rebuilt = rebuild_ended(&self.inbox).await;
+        if all_watches {
+            self.rewatch_inbox_auth().await;
+        } else {
+            self.watch_rebuilt_inbox_auth(&rebuilt).await;
         }
     }
 
@@ -2911,42 +2994,23 @@ impl LiveSyncCore {
     /// Terminates every pool relay and PROVES it, re-asserting up to
     /// [`RELAY_TERMINATE_ROUNDS`] times.
     ///
-    /// # Why one `disconnect()` is not enough (measured, not theoretical)
+    /// # Why one `disconnect()` is not always the end of it
     ///
-    /// `nostr-relay-pool`'s `InnerRelay::disconnect` fires the termination
-    /// notification and only THEN stores `Terminated`, and that notification is
-    /// a `Notify::notify_one` — a single permit, not a latch. If the connection
-    /// task it wakes gets through its close and re-reads the relay's status
-    /// before that store lands, it sees a live status, marks the relay
-    /// `Disconnected`, and sleeps its retry interval — with the one permit that
-    /// could have broken that sleep already spent. It then re-opens a REAL
-    /// socket, over the pause's `Terminated`, and holds it (55 s pings,
-    /// indefinitely) with no REQ on it, because the pause already swept every
-    /// registration. The next burst silently ADOPTS that socket:
-    /// [`Self::rebuild_stalled_relays`] skips `Connected` by design and
-    /// `connect()` is a no-op on it. So the leak is invisible, and P4's promise
-    /// — no socket between publish ticks — is false for the whole gap.
-    ///
-    /// The window is the gap between two adjacent statements, so it opens only
-    /// when the notifying thread is preempted INSIDE it — which is a property of
-    /// the machine, not of the code. Measured at 48/150 disconnects on a
-    /// multi-threaded runtime while the host was oversubscribed 2x, and at 0/150
-    /// on `current_thread` (which cannot interleave the woken task there at
-    /// all). On an idle host it does not reproduce: 0/300 pauses, and 0/200 even
-    /// on a 64-worker runtime over 8 relays, because a woken task lands on an
-    /// idle core instead of displacing the notifier. That is why no test here
-    /// waits for it to fire — one that did would assert nothing on an idle
-    /// runner — and why the fix is a repair plus a watch rather than a
-    /// prevention: a background phone is the loaded case, permanently.
+    /// Every relay of these pools is registered with reconnection off
+    /// ([`live_relay_options`]), so its connection task makes one dial and
+    /// exits when that connection ends: no task sleeps on a retry behind the
+    /// pause to dial again later. What one `disconnect()` cannot end at once
+    /// is a dial already in flight. `nostr-relay-pool`'s
+    /// `InnerRelay::disconnect` wakes the task and only THEN stores
+    /// `Terminated`, and a handshake that completes in between writes
+    /// `Connected` over it. The task closes that socket at its first poll, on
+    /// the termination it was handed, and writes `Terminated` itself — until
+    /// then the relay reads up.
     ///
     /// # Why re-asserting works
     ///
     /// `disconnect` early-returns ONLY on a status that is already `Terminated`
-    /// or `Banned`. A relay stranded at `Disconnected` therefore does not
-    /// early-return: the second call fires a FRESH permit, which the retry
-    /// sleep's own `select!` consumes and breaks on. And a task woken out of
-    /// that sleep re-reads nothing, so the round cannot re-strand the way the
-    /// first one did.
+    /// or `Banned`, so a relay that still reads up is terminated again.
     ///
     /// # The bound, and what happens when it is not enough
     ///
@@ -2957,11 +3021,7 @@ impl LiveSyncCore {
     /// duration. Non-convergence does not fail the caller (a pause that
     /// refused to finish would wedge the background tick over a condition it
     /// cannot fix): it warns with a COUNT only, and [`run_monitor`]'s radio-off
-    /// watch is the backstop that cuts the socket if one does open. That
-    /// backstop is also what covers the residual this loop cannot see at all —
-    /// a strand whose `Disconnected` write landed BEFORE the pool's
-    /// `Terminated` store, which reads as correctly terminated here and still
-    /// re-connects a retry interval later.
+    /// watch cuts and counts a socket that comes up after it.
     async fn terminate_all_relays(&self) {
         for _ in 0..RELAY_TERMINATE_ROUNDS {
             for client in self.pools() {
@@ -2976,9 +3036,8 @@ impl LiveSyncCore {
             }
         }
         log::warn!(
-            "[live_sync] radio off: some relay(s) still hold a connection task after \
-             every termination round; the radio-off watch will cut any socket they \
-             re-open"
+            "[live_sync] radio off: some relay(s) still read up after every termination \
+             round; the radio-off watch will cut any socket they open"
         );
     }
 
@@ -2992,12 +3051,14 @@ impl LiveSyncCore {
     /// they happened while the radio was off — i.e. sockets it never asked for.
     ///
     /// Presence-only (a count, never a url — Rules 4/6), and cumulative for the
-    /// life of the session. Non-zero means the crate's own retry loop survived a
-    /// pause and got a socket up that this session never asked for — the thing
-    /// P4 is about. The engine cannot make that impossible (the race is inside
-    /// the pinned crate, in the gap between two of its adjacent statements), so
-    /// what it promises instead is that no such socket SURVIVES: the radio-off
-    /// watch cuts every one, and this is how many there were.
+    /// life of the session. No relay of these pools retries
+    /// ([`live_relay_options`]), so non-zero means a dial already in flight
+    /// when the pause cut the radio got its socket up first — the thing P4 is
+    /// about. The engine cannot make that impossible (the race is inside the
+    /// pinned crate, in the gap between two of its adjacent statements, see
+    /// [`Self::terminate_all_relays`]), so what it promises instead is that no
+    /// such socket SURVIVES: its own task closes it, the radio-off watch cuts
+    /// every one it finds in the pool, and this is how many those were.
     ///
     /// Counts only transitions the pool still held up when they were HANDLED, so
     /// a burst's own `Connected` arriving behind the failure that cut the radio
@@ -3236,8 +3297,9 @@ impl LiveSyncCore {
     /// **(a) `unsubscribe_all`, then a post-condition sweep.**
     /// `InnerRelay::unsubscribe_all` `?`-propagates the FIRST per-relay send
     /// error, so on a relay whose socket is not operational every LATER id stays
-    /// REGISTERED — and the pool's own `resubscribe()` re-sends those old REQs on
-    /// the next connect, ahead of anything the next burst issues. Sweeping the
+    /// REGISTERED — and a dial in flight the pause has not ended replays those old
+    /// REQs through the pool's own `resubscribe()` once its socket is up, ahead of
+    /// anything the next burst issues. Sweeping the
     /// leftovers one by one is what stops a stale REQ's `EOSE` consuming a
     /// generation it never covered. The sockets stay OPEN here: nothing new
     /// arrives, but an in-flight OK still can.
@@ -3269,12 +3331,11 @@ impl LiveSyncCore {
     /// needs. A pass the flip above overtook begins no call after it.
     ///
     /// **(d) `disconnect`, never `shutdown` — and verified.** Terminating leaves
-    /// every relay `Terminated` while the pool keeps its registrations, so the
-    /// next open's `connect()` re-opens them; `shutdown` would EMPTY the pool
-    /// and that subscribe would fail with the opaque `no relays`. But ONE
-    /// `disconnect()` does not reliably stop the crate's per-relay connection
-    /// task (nor its 55 s pinger): it can strand on the retry schedule and
-    /// re-open a real socket the next open then adopts silently.
+    /// every relay `Terminated` while the pool keeps its relays, so the next
+    /// open rebuilds and dials them; `shutdown` would EMPTY the pool and that
+    /// subscribe would fail with the opaque `no relays`. But ONE
+    /// `disconnect()` does not end a dial already in flight at once: its
+    /// handshake can still write `Connected` before the task closes it.
     /// [`Self::terminate_all_relays`] re-asserts until the pool proves quiet,
     /// and only after it returns does the radio-off watch arm.
     ///
@@ -3284,7 +3345,8 @@ impl LiveSyncCore {
     /// reset its generation mid-burst; and the repair task releases without
     /// the lifecycle lock, so what a closed REQ still owed would mark its
     /// circle caught up while a resume connects, before that circle's own REQ
-    /// is out.
+    /// is out. Every re-dial goes too: nothing dials while paused, and the
+    /// next open rebuilds every relay this pause ended.
     ///
     /// # Errors
     ///
@@ -3301,6 +3363,9 @@ impl LiveSyncCore {
             return Err(LiveSyncError::NoSession);
         }
         self.paused.store(true, Ordering::Release);
+        // Before (e) forgets what each REQ asked: a relay whose connection
+        // ended while live, which the repair task has not read, owes it.
+        self.ctx().owe_every_ended().await;
         // The foreground, or the burst, this session was in ends here: what
         // the drain in (b) still ingests is taken in as a burst's is, with no
         // commit made; no drive begins, and the one under way takes no
@@ -3407,12 +3472,10 @@ impl LiveSyncCore {
         self.processor.wait_publishes_drained().await;
 
         // (d) Radio off. `disconnect`, never `shutdown` — the pool keeps its
-        //     relays so the next burst's `connect()` has something to re-open.
-        //     Verified and re-asserted, never fired once and assumed: a single
-        //     `disconnect()` can leave a relay's connection task alive on the
-        //     crate's retry schedule, which re-opens a real socket over the
-        //     pause's `Terminated` and holds it until the next burst adopts it
-        //     (see [`Self::terminate_all_relays`]).
+        //     relays so the next burst has something to rebuild. Verified and
+        //     re-asserted, never fired once and assumed: a dial in flight can
+        //     still bring its socket up over the pause's `Terminated` (see
+        //     [`Self::terminate_all_relays`]).
         self.terminate_all_relays().await;
         // And the pool the fanout drives rode: (c) saw the last of their
         // calls answered.
@@ -3559,6 +3622,8 @@ impl LiveSyncCore {
             lifecycle: Arc::clone(&self.lifecycle),
             repair: Arc::clone(&self.repair),
             inbox_req_open: Arc::clone(&self.inbox_req_open),
+            intake: Arc::clone(&self.intake),
+            auth: self.auth_watches(),
             own_pubkey: self.own_pubkey,
             salt: self.salt.clone(),
             #[cfg(any(test, feature = "test-utils"))]
@@ -3765,10 +3830,7 @@ impl LiveSyncCore {
         if due.is_empty() {
             return;
         }
-        let plane = self.repair_plane();
-        for key in &due {
-            plane.reissue(key).await;
-        }
+        self.repair_plane().reissue_all(&due).await;
         log::info!("[live_sync::health] re-anchored the silent subscription(s)");
     }
 
@@ -3863,7 +3925,7 @@ impl LiveSyncCore {
         let action = if health_needs_resubscribe(snapshot) {
             // A REQ missing from the pool — one a relay `CLOSED`: the whole
             // session needs re-anchoring, sockets included. A dropped relay is
-            // retried alone by the pool (`health_needs_resubscribe`). The FOREGROUND kind, which
+            // re-dialled alone by the repair task (`health_needs_resubscribe`). The FOREGROUND kind, which
             // always carries the inbox REQ and consumes no fold position — see
             // [`Self::resume_after_background`] — and which only a caller
             // that claims the foreground may open.
@@ -3940,6 +4002,11 @@ struct RepairPlane {
     repair: Arc<RepairQueue>,
     /// Whether the last open issued the inbox REQ.
     inbox_req_open: Arc<AtomicBool>,
+    /// [`LiveSyncCore::intake`]: an inbox relay re-dialled after a stop gets
+    /// no auth watch.
+    intake: Arc<StdMutex<Option<tokio::sync::mpsc::Sender<RawSignal>>>>,
+    /// What spawns a re-dialled inbox relay's auth watch.
+    auth: AuthWatches,
     own_pubkey: PublicKey,
     /// The session's sub-id salt, for a circle's own REQ.
     salt: Zeroizing<[u8; 16]>,
@@ -3951,6 +4018,42 @@ struct RepairPlane {
     /// circle's stored relays with what is listed in the addresses dialled.
     #[cfg(any(test, feature = "test-utils"))]
     dial: Option<DialMap>,
+}
+
+/// What spawns an inbox relay object's NIP-42 watch ([`run_auth_watch`]): the
+/// session's opens, and the repair task's re-dial.
+struct AuthWatches {
+    tasks: Arc<StdMutex<Vec<JoinHandle<()>>>>,
+    /// [`LiveSyncCore::auth_watch`].
+    generation: Arc<watch::Sender<u64>>,
+    shutdown: Arc<AtomicBool>,
+    cancel: watch::Receiver<bool>,
+}
+
+impl AuthWatches {
+    /// Spawns one watch per relay object in `watched`, at the current
+    /// generation. Finished handles are let go first, so a session that
+    /// re-dials holds no more of them than it has relays watched.
+    fn spawn(
+        &self,
+        watched: Vec<(RelayUrl, broadcast::Receiver<RelayNotification>)>,
+        tx: &tokio::sync::mpsc::Sender<RawSignal>,
+    ) {
+        let mine = *self.generation.borrow();
+        let mut tasks = self.tasks.lock().unwrap_or_else(PoisonError::into_inner);
+        tasks.retain(|task| !task.is_finished());
+        for (relay_url, notifications) in watched {
+            tasks.push(tokio::spawn(run_auth_watch(
+                relay_url,
+                notifications,
+                tx.clone(),
+                Arc::clone(&self.shutdown),
+                self.generation.subscribe(),
+                mine,
+                self.cancel.clone(),
+            )));
+        }
+    }
 }
 
 /// What one follow did: how many REQs it moved, whether a move failed, and
@@ -4471,9 +4574,9 @@ impl RepairPlane {
         // relay gets its handshake grace, and the subscribe retry covers the cold
         // case). Never disturbs existing sockets.
         for relay in &relays {
-            let _ = self.client.add_relay(relay.as_str()).await;
+            register_live(&self.client, relay.as_str()).await;
         }
-        self.client.connect().await;
+        dial_fresh(&self.client).await;
         self.client
             .wait_for_connection(SUBSCRIBE_CONNECT_WAIT)
             .await;
@@ -4697,9 +4800,9 @@ impl RepairPlane {
     /// cursor, which those hold-backs already prevented from advancing.
     /// `Resubscribe` phase widens the group buffer, so the gap the `CLOSED`
     /// opened is re-fetched rather than skipped.
-    async fn reissue(&self, key: &RepairKey) {
+    async fn reissue(&self, key: &RepairKey) -> Option<bool> {
         if self.shutdown.load(Ordering::Acquire) {
-            return;
+            return None;
         }
         // Belt and braces: `run_repair` already returns before `take_due` while
         // paused (an early return HERE would consume the pending re-issue that
@@ -4707,11 +4810,9 @@ impl RepairPlane {
         // is a second caller — and re-issuing a REQ onto a disconnected pool
         // while paused would either fail loudly or, worse, re-open one.
         if self.paused.load(Ordering::Acquire) {
-            return;
+            return None;
         }
-        let Some(active) = self.active.read().await.clone() else {
-            return;
-        };
+        let active = self.active.read().await.clone()?;
         // A relay the pool does not hold connected would only be queued or
         // refused, and the issue would clear the bucket's caught-up mark for
         // nothing: it is re-issued alone when it reconnects.
@@ -4721,15 +4822,13 @@ impl RepairPlane {
             &self.client
         };
         if !connected(pool, &key.relay_url).await {
-            return;
+            return None;
         }
         let now = i64::try_from(nostr::Timestamp::now().as_secs()).unwrap_or(i64::MAX);
         let ctx = self.ctx();
 
         if key.sub_id == active.inbox_sub_id {
-            let Some(relay) = matching_relay(&active.inbox_relays, &key.relay_url) else {
-                return;
-            };
+            let relay = matching_relay(&active.inbox_relays, &key.relay_url)?;
             let outcome = ctx
                 .issue_inbox(
                     std::slice::from_ref(relay),
@@ -4738,16 +4837,11 @@ impl RepairPlane {
                     now,
                 )
                 .await;
-            self.report_reissue("inbox", outcome.is_ok());
-            return;
+            return Some(self.report_reissue(outcome.is_ok()));
         }
 
-        let Some(sub) = active.group_subs.iter().find(|s| s.sub_id == key.sub_id) else {
-            return;
-        };
-        let Some(relay) = matching_relay(&sub.relays, &key.relay_url) else {
-            return;
-        };
+        let sub = active.group_subs.iter().find(|s| s.sub_id == key.sub_id)?;
+        let relay = matching_relay(&sub.relays, &key.relay_url)?;
         let mut group_ids_hex: Vec<String> = sub.group_ids_hex.iter().cloned().collect();
         group_ids_hex.sort();
         let outcome = ctx
@@ -4759,11 +4853,13 @@ impl RepairPlane {
                 now,
             )
             .await;
-        self.report_reissue("group", outcome.is_ok());
+        Some(self.report_reissue(outcome.is_ok()))
     }
 
-    /// Reports the outcome of one re-issue: presence-only log, plus — on success
-    /// — a [`SyncStatusReason::Connected`] on the bus.
+    /// Reports the outcome of one re-issue on the bus — a
+    /// [`SyncStatusReason::Connected`] on success — and answers it. The log
+    /// line is one per pass of re-issues ([`log_reissues`]): one per REQ
+    /// would count a relay's REQs, and with them the session's circles.
     ///
     /// The `Connected` is what closes the consumer's false-alarm window. A
     /// `CLOSED` emits `RelayError`, and without a matching recovery signal a UI
@@ -4779,16 +4875,147 @@ impl RepairPlane {
     /// is already armed for another attempt, and the health tick remains the
     /// standing backstop. Claiming recovery here would be the false-clear this
     /// signal exists to prevent.
-    fn report_reissue(&self, plane: &str, ok: bool) {
+    fn report_reissue(&self, ok: bool) -> bool {
         if ok {
             self.processor.emit_status(SyncStatusReason::Connected);
-            log::info!("[live_sync::repair] re-issued a relay-closed {plane} subscription");
-        } else {
-            log::warn!(
-                "[live_sync::repair] re-issuing a relay-closed {plane} subscription failed; \
-                 the health tick remains the backstop"
-            );
         }
+        ok
+    }
+
+    /// Reads both live pools as they stand and re-dials each relay the
+    /// session wants whose connection ended, once its wait is over
+    /// ([`super::repair::RedialSchedule`]). Says the network is back when a
+    /// pool that had lost every relay reads one connected, and answers each
+    /// relay read connected after a re-dial: its REQs are re-issued even if
+    /// its `Connected` was never read. A relay first read ended is taken to
+    /// have ended at `changed_at`, the first status change since the last
+    /// read: an open holding the lock does not push its re-dial back. It
+    /// owes each of its REQs what it was last asked ([`SubscribeCtx::owe_ended`]).
+    ///
+    /// The caller holds the lifecycle lock, so the model read here is one
+    /// every open, circle subscribe and follow has committed — a relay an
+    /// open dialled that ended before the model named it is read here — and
+    /// no open rebuilds a relay between this read and its dial.
+    async fn redial(&self, changed_at: tokio::time::Instant) -> Vec<RelayUrl> {
+        let Some(active) = self.active.read().await.clone() else {
+            return Vec::new();
+        };
+        let inbox_open = self.inbox_req_open.load(Ordering::Acquire);
+        let wanted = |(plane, url): &RedialKey| match plane {
+            PlaneKind::Group => active
+                .group_subs
+                .iter()
+                .any(|sub| matching_relay(&sub.relays, url).is_some()),
+            PlaneKind::Inbox => inbox_open && matching_relay(&active.inbox_relays, url).is_some(),
+        };
+        let mut reconnected = Vec::new();
+        let mut first_ended = Vec::new();
+        for (plane, client) in [
+            (PlaneKind::Group, &self.client),
+            (PlaneKind::Inbox, &self.inbox),
+        ] {
+            let relays = client.relays().await;
+            let mut all_ended = !relays.is_empty();
+            let mut any_connected = false;
+            for (url, relay) in relays {
+                let status = relay.status();
+                all_ended &= has_ended(status) || status == RelayStatus::Banned;
+                let key = (plane, url);
+                if status == RelayStatus::Connected {
+                    any_connected = true;
+                    if self.repair.note_relay_connected(&key) {
+                        reconnected.push(key.1);
+                    }
+                } else if has_ended(status) && wanted(&key) {
+                    // Each dial is a fresh object: one that never connected
+                    // is a failed dial.
+                    if self.repair.note_relay_ended(
+                        key.clone(),
+                        relay.stats().success() > 0,
+                        changed_at,
+                    ) {
+                        first_ended.push(key);
+                    }
+                }
+            }
+            if self.repair.note_pool(plane, all_ended, any_connected) {
+                self.repair.note_network_back();
+            }
+        }
+        self.ctx().owe_ended(&first_ended).await;
+        self.repair.retain_redials(wanted);
+        for (plane, url) in self.repair.take_redials() {
+            self.redial_one(plane, &url).await;
+        }
+        reconnected
+    }
+
+    /// Dials `url` again in `plane`'s pool on a fresh object, unless an open
+    /// dialled it meanwhile. An inbox object's auth watch is spawned before
+    /// its dial, so a challenge on its first frame is read; once a stop has
+    /// begun, nothing is dialled.
+    async fn redial_one(&self, plane: PlaneKind, url: &RelayUrl) {
+        if self.shutdown.load(Ordering::Acquire) {
+            return;
+        }
+        let client = match plane {
+            PlaneKind::Group => &self.client,
+            PlaneKind::Inbox => &self.inbox,
+        };
+        if !client
+            .relay(url)
+            .await
+            .is_ok_and(|relay| has_ended(relay.status()))
+        {
+            return;
+        }
+        let tx = self
+            .intake
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let Some(tx) = tx else {
+            return;
+        };
+        let _ = client.force_remove_relay(url).await;
+        register_live(client, url.as_str()).await;
+        let Ok(fresh) = client.relay(url).await else {
+            return;
+        };
+        if plane == PlaneKind::Inbox {
+            self.auth
+                .spawn(vec![(url.clone(), fresh.notifications())], &tx);
+        }
+        dial(&fresh);
+    }
+
+    /// Re-issues each of `keys` ([`Self::reissue`]) and logs the pass once.
+    async fn reissue_all(&self, keys: &[RepairKey]) {
+        let mut outcomes = Vec::with_capacity(keys.len());
+        for key in keys {
+            outcomes.extend(self.reissue(key).await);
+        }
+        log_reissues(&outcomes);
+    }
+}
+
+/// Logs one pass of re-issues: how many REQs went out again, each to its one
+/// relay, and how many failed, bucketed (Security Rule 15).
+fn log_reissues(outcomes: &[bool]) {
+    let failed = outcomes.iter().filter(|ok| !**ok).count();
+    let done = outcomes.len() - failed;
+    if failed > 0 {
+        log::warn!(
+            "[live_sync::repair] re-issued {} REQ(s), each to its one relay; {} failed, the \
+             health tick remains the backstop",
+            crate::log_alias::bucket(done),
+            crate::log_alias::bucket(failed)
+        );
+    } else if done > 0 {
+        log::info!(
+            "[live_sync::repair] re-issued {} REQ(s), each to its one relay",
+            crate::log_alias::bucket(done)
+        );
     }
 }
 
@@ -4862,6 +5089,10 @@ async fn run_follow(plane: RepairPlane, mut cancel: watch::Receiver<bool>) {
 /// never observes the `shutdown` flag, and this one holds `Arc<CircleManager>`
 /// (Rule 14), so it must not be able to outlive `stop`.
 ///
+/// It is also what re-dials a relay of either live pool whose connection
+/// ended ([`RepairPlane::redial`]): woken when a relay's status changes while
+/// live, and when a re-dial is due.
+///
 /// While the session is PAUSED it parks on the notification alone: an entry that
 /// is already due keeps its deadline in the past, and the gate that defers it
 /// (rightly) does not clear it, so arming the deadline arm would spin.
@@ -4883,17 +5114,18 @@ async fn run_repair(plane: RepairPlane, mut cancel: watch::Receiver<bool>) {
         // Armed before the reads below, so coverage set or a session modelled
         // after them still wakes this pass.
         let coverage_changed = plane.processor.coverage_changed();
-        let deadline = if plane.paused.load(Ordering::Acquire) {
-            None
+        let (deadline, redial_due) = if plane.paused.load(Ordering::Acquire) {
+            (None, None)
         } else {
             let modelled = plane.active.read().await.is_some();
-            [
+            let deadline = [
                 plane.repair.next_deadline(),
                 plane.processor.eose_wait_ends().filter(|_| modelled),
             ]
             .into_iter()
             .flatten()
-            .min()
+            .min();
+            (deadline, plane.repair.next_redial())
         };
         tokio::select! {
             biased;
@@ -4903,6 +5135,12 @@ async fn run_repair(plane: RepairPlane, mut cancel: watch::Receiver<bool>) {
             () = plane.repair.wake() => {}
             () = coverage_changed => {}
             () = sleep_until_opt(deadline) => {}
+            () = async {
+                match redial_due {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            } => {}
         }
         if plane.shutdown.load(Ordering::Acquire) {
             break;
@@ -4924,8 +5162,13 @@ async fn run_repair(plane: RepairPlane, mut cancel: watch::Receiver<bool>) {
             plane.processor.network_back().await;
         }
         let due = plane.repair.take_due();
-        let reconnected = plane.repair.take_reconnected();
-        if due.is_empty() && reconnected.is_empty() {
+        let mut reconnected = plane.repair.take_reconnected();
+        let redial_due = |now| plane.repair.next_redial().is_some_and(|at| at <= now);
+        if due.is_empty()
+            && reconnected.is_empty()
+            && !plane.repair.pools_changed()
+            && !redial_due(tokio::time::Instant::now())
+        {
             continue;
         }
         // Acquire the lifecycle lock WITH an escape hatch, never blindly.
@@ -4939,12 +5182,24 @@ async fn run_repair(plane: RepairPlane, mut cancel: watch::Receiver<bool>) {
             _ = cancel.wait_for(|cancelled| *cancelled) => break,
             guard = plane.lifecycle.lock() => guard,
         };
+        // Taken under the lock: a pause clears it, so an instant read before
+        // a network change's pause and open held the lock never dates what
+        // that open's own dials did. A pause or a stop may have won the lock:
+        // nothing is dialled or re-issued behind either (`reissue` checks
+        // both again).
+        let changed_at = plane.repair.take_pools_changed();
+        let now = tokio::time::Instant::now();
+        if (changed_at.is_some() || redial_due(now))
+            && !plane.shutdown.load(Ordering::Acquire)
+            && !plane.paused.load(Ordering::Acquire)
+        {
+            reconnected.extend(plane.redial(changed_at.unwrap_or(now)).await);
+        }
         // Read under the lock: an open's own connect reports its relays
         // reconnected before it issues their REQs, and those REQs are held by
         // the time the open lets the lock go.
-        for key in plane.reissues(due, reconnected).await {
-            plane.reissue(&key).await;
-        }
+        let keys = plane.reissues(due, reconnected).await;
+        plane.reissue_all(&keys).await;
         drop(lifecycle);
     }
 }
@@ -5250,15 +5505,16 @@ async fn sleep_until_opt(at: Option<Instant>) {
 /// presence-only counter that records having had to.
 ///
 /// The pool handle is a `Client` clone, which is an `Arc` over the relay pool —
-/// no MLS state, so no Rule-14 lifetime edge. `disconnect()` cuts the WHOLE pool
-/// rather than the one relay that reported: while the radio is off every relay
-/// is meant to be terminated anyway, `disconnect` early-returns on the ones that
-/// already are, and the wider sweep needs no relay url — which must never reach
-/// a log (Rules 4/6).
+/// no MLS state, so no Rule-14 lifetime edge. The COUNTED cut of a relay that
+/// came up cuts the WHOLE pool rather than the one relay that reported: while
+/// the radio is off every relay is meant to be terminated anyway, `disconnect`
+/// early-returns on the ones that already are, and the wider sweep needs no
+/// relay url — which must never reach a log (Rules 4/6).
 struct RadioOffWatch {
     /// [`LiveSyncCore::radio_off`].
     radio_off: Arc<AtomicBool>,
-    /// The repair queue, told of each relay that comes up connected.
+    /// The repair queue, told of each relay that comes up connected and of
+    /// each status change while live.
     repair: Arc<RepairQueue>,
     /// The engine pool.
     client: Client,
@@ -5267,17 +5523,6 @@ struct RadioOffWatch {
 }
 
 impl RadioOffWatch {
-    /// Whether the pool holds no relay in a connected or connecting state
-    /// RIGHT NOW.
-    async fn none_up(&self) -> bool {
-        self.client.relays().await.values().all(|relay| {
-            !matches!(
-                relay.status(),
-                RelayStatus::Connected | RelayStatus::Connecting
-            )
-        })
-    }
-
     /// Whether the pool holds that relay in a connected or connecting state
     /// RIGHT NOW — the question a stale status notification cannot answer.
     async fn is_up(&self, relay_url: &RelayUrl) -> bool {
@@ -5311,16 +5556,17 @@ impl RadioOffWatch {
 /// alone — it is honest, and harmless while backgrounded.
 ///
 /// It is also the RADIO-OFF WATCH: once a pause has cut every socket, a relay
-/// that reports itself `Connecting`/`Connected` again is one the crate's retry
-/// loop re-opened behind the engine's back, and this task terminates it and
-/// counts it instead of reporting it (see [`RadioOffWatch`]).
+/// that reports itself `Connecting`/`Connected` again is a dial that was in
+/// flight when the pause cut it, and this task terminates it and counts it
+/// instead of reporting it (see [`RadioOffWatch`]).
 ///
-/// It is also where a NETWORK RETURN is seen: a relay dropping while live
-/// (`Disconnected`, which a pause's deliberate `Terminated` never is) that
-/// leaves the pool, as it stands at that moment, with no relay up, and then
-/// a relay coming back connected, tells the repair queue once
-/// ([`RepairQueue::note_network_back`]). A pause's drops, and one relay
-/// flapping while another stays up, never count.
+/// While live, each status change wakes the repair task to read the pools as
+/// they stand ([`RepairQueue::note_pools_changed`]): it re-dials a relay
+/// whose connection ended, and tells a network return — a pool that had lost
+/// every relay reading one connected — from a pause's drops and from one
+/// relay flapping while another stays up ([`RepairPlane::redial`]). A lagged
+/// stream wakes it too, and every relay up then is re-issued what it lacks:
+/// its `Connected` may be among what was skipped.
 ///
 /// Holds the bus, the two flags and a pool `Client` — no `Arc<CircleManager>` —
 /// so it adds no Rule-14 edge, and exits on `cancel` so `stop` still joins it.
@@ -5332,7 +5578,6 @@ async fn run_monitor(
     mut cancel: watch::Receiver<bool>,
 ) {
     let mut ever_connected: HashSet<RelayUrl> = HashSet::new();
-    let mut lost_all_while_live = false;
     loop {
         let notification = tokio::select! {
             biased;
@@ -5342,16 +5587,12 @@ async fn run_monitor(
         match notification {
             Ok(MonitorNotification::StatusChanged { relay_url, status }) => {
                 // A relay coming UP while the radio is off is a socket this
-                // session never asked for, and the only thing that produces one
-                // is the crate's own retry loop having survived a pause (see
-                // `LiveSyncCore::terminate_all_relays`). Two things follow, and
-                // neither is "suppress it":
+                // session no longer wants: a dial in flight when the pause cut
+                // it (see `LiveSyncCore::terminate_all_relays`). Two things
+                // follow, and neither is "suppress it":
                 //
                 //  * cut it. This is the backstop that makes the pause's bounded
-                //    re-assert a CLOSED loop rather than a probabilistic repair
-                //    — including for the strand it cannot see at all, the one
-                //    that reads as correctly `Terminated` and re-connects a
-                //    retry interval later.
+                //    re-assert a CLOSED loop rather than a probabilistic repair.
                 //  * count it, and never report it as connectivity. Publishing
                 //    `Connected`/`Reconnecting` here would have the health model
                 //    clear its "disconnected since" stamp on the strength of a
@@ -5379,10 +5620,11 @@ async fn run_monitor(
                     }
                     continue;
                 }
+                let live = !paused.load(Ordering::Acquire);
                 let reason = match status {
                     RelayStatus::Connected => {
-                        if std::mem::take(&mut lost_all_while_live) {
-                            watch.repair.note_network_back();
+                        if live {
+                            watch.repair.note_pools_changed();
                         }
                         watch.repair.note_reconnected(relay_url.clone());
                         ever_connected.insert(relay_url);
@@ -5400,9 +5642,8 @@ async fn run_monitor(
                     // on a deliberate pause. The pause emits ONE `Paused`
                     // instead; a genuine drop while LIVE still reports here.
                     RelayStatus::Disconnected | RelayStatus::Terminated | RelayStatus::Banned => {
-                        let live = !paused.load(Ordering::Acquire);
-                        if live && status == RelayStatus::Disconnected && watch.none_up().await {
-                            lost_all_while_live = true;
+                        if live {
+                            watch.repair.note_pools_changed();
                         }
                         live.then_some(SyncStatusReason::Disconnected)
                     }
@@ -5415,9 +5656,19 @@ async fn run_monitor(
                     bus.send(LiveSyncEvent::Status { reason });
                 }
             }
-            // A skipped status transition costs a status event, never state: the
-            // health tick re-derives connectivity from the pool itself.
-            Err(broadcast::error::RecvError::Lagged(_)) => {}
+            // A skipped status transition costs a status event, never state:
+            // the repair task reads the pools themselves, and re-issues what
+            // each relay up lacks.
+            Err(broadcast::error::RecvError::Lagged(_)) => {
+                if !paused.load(Ordering::Acquire) {
+                    for (url, relay) in watch.client.relays().await {
+                        if relay.status() == RelayStatus::Connected {
+                            watch.repair.note_reconnected(url);
+                        }
+                    }
+                    watch.repair.note_pools_changed();
+                }
+            }
             Err(broadcast::error::RecvError::Closed) => break,
         }
     }
@@ -8125,18 +8376,17 @@ mod tests {
     /// This is P4's central promise — no standing subscription and no socket
     /// between publish ticks — and the invariant
     /// `INV-R-BACKGROUND-PRESENCE-ONLY-AT-PUBLISH` — under the one thing that
-    /// can falsify it: `nostr-relay-pool`'s per-relay connection task surviving
-    /// the pause's `disconnect()` and re-opening a real socket on its own retry
-    /// schedule (see [`LiveSyncCore::terminate_all_relays`] for the mechanism).
+    /// can falsify it: a dial in flight when the pause cut the radio getting
+    /// its socket up over the pause's `Terminated` (see
+    /// [`LiveSyncCore::terminate_all_relays`] for the mechanism).
     ///
-    /// The re-open is INJECTED with `Relay::connect()` rather than raced for,
+    /// The socket is INJECTED with `Relay::connect()` rather than raced for,
     /// and that is deliberate. The crate-level race needs the notifying thread
-    /// to be preempted between two adjacent statements: it was measured at
-    /// 48/150 disconnects on a machine oversubscribed 2x and at 0/150 on an idle
-    /// one, so a test that waited for it would assert nothing at all on an idle
-    /// runner and would be exactly as unreliable as the bug. `connect()` puts
-    /// the pool in the identical STATE — a live socket the engine did not ask
-    /// for while paused — which is the state the promise is about.
+    /// to be preempted between two adjacent statements, so a test that waited
+    /// for it would assert nothing at all on an idle runner and would be
+    /// exactly as unreliable as the race. `connect()` puts the pool in the
+    /// identical STATE — a live socket the engine did not ask for while
+    /// paused — which is the state the promise is about.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_socket_re_opened_while_the_radio_is_off_is_cut_and_counted() {
         let _ = crate::relay::allow_ws_loopback_for_test();
@@ -8178,8 +8428,8 @@ mod tests {
         // Through a REBUILT relay object, not `connect()` on the terminated one.
         // `Relay::connect` sets `Pending` and then declines to spawn while the
         // previous connection task is still marked running, and `Pending` is not
-        // in `can_connect()`, so the relay is stuck there and no retry rescues it
-        // — the trap [`LiveSyncCore::rebuild_stalled_relays`] documents. How long
+        // in `can_connect()`, so the relay is stuck there — the trap
+        // [`dial_fresh`] documents. How long
         // the old task takes to exit is a scheduling question, so an injection
         // that ignored this would inject nothing at all on a busy machine and the
         // test would pass by asserting against a pool that never came up.
@@ -8201,7 +8451,7 @@ mod tests {
             "a relay that comes up while the radio is off must be recognised as a socket this \
              session never asked for. Unrecognised, it holds a real TCP connection (and a 55 \
              s ping) for the whole gap between publish ticks, and the next burst adopts it \
-             silently — `rebuild_stalled_relays` skips `Connected` by design"
+             silently — an open rebuilds only a relay whose connection ended"
         );
         assert!(
             poll_until_async(|| async {
@@ -8302,118 +8552,6 @@ mod tests {
         (reported, cut.load(Ordering::Acquire), still_up)
     }
 
-    /// Drives [`run_monitor`] with the radio on over `statuses`, each about
-    /// relay 0 or relay 1 of a pool holding two really-connected relays, and
-    /// answers how many times it said the network is back. `down` relays are
-    /// cut before the monitor reads anything, as the pool stands then.
-    async fn network_backs(paused: bool, down: &[usize], statuses: &[(usize, RelayStatus)]) -> u64 {
-        let _ = crate::relay::allow_ws_loopback_for_test();
-        let relays = [
-            nostr_relay_builder::MockRelay::run()
-                .await
-                .expect("mock relay starts"),
-            nostr_relay_builder::MockRelay::run()
-                .await
-                .expect("mock relay starts"),
-        ];
-        let mut urls = Vec::new();
-        for relay in &relays {
-            urls.push(RelayUrl::parse(&relay.url().await.to_string()).expect("the url parses"));
-        }
-        let client = build_engine_client();
-        for url in &urls {
-            client.add_relay(url.as_str()).await.expect("add relay");
-        }
-        client.connect().await;
-        client.wait_for_connection(SUBSCRIBE_CONNECT_WAIT).await;
-        let repair = Arc::new(RepairQueue::default());
-        let watch = RadioOffWatch {
-            radio_off: Arc::new(AtomicBool::new(false)),
-            repair: Arc::clone(&repair),
-            client: client.clone(),
-            cut: Arc::new(AtomicUsize::new(0)),
-        };
-        for url in &urls {
-            assert!(watch.is_up(url).await, "premise: the fixture relay is up");
-        }
-        for at in down {
-            client
-                .disconnect_relay(urls[*at].clone())
-                .await
-                .expect("the relay is cut");
-        }
-        let (notify_tx, notify_rx) = broadcast::channel(16);
-        let (cancel_tx, cancel_rx) = watch::channel(false);
-        for (at, status) in statuses {
-            notify_tx
-                .send(MonitorNotification::StatusChanged {
-                    relay_url: urls[*at].clone(),
-                    status: *status,
-                })
-                .expect("the monitor task holds the receiver");
-        }
-        let task = tokio::spawn(run_monitor(
-            notify_rx,
-            EventBus::new(),
-            Arc::new(AtomicBool::new(paused)),
-            watch,
-            cancel_rx,
-        ));
-        while !notify_tx.is_empty() {
-            tokio::task::yield_now().await;
-        }
-        cancel_tx.send(true).expect("the monitor task holds it");
-        task.await.expect("the monitor task exits on cancel");
-        repair.network_backs()
-    }
-
-    /// A live pool that loses every relay and gets one back says the network
-    /// is back once — judged against the pool as it stands when the drop is
-    /// read. A pause's drops, a pause's `Terminated` read after the next
-    /// resume, a drop the pool has already moved past, and one relay
-    /// flapping while the other stays up, say nothing.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_pool_that_loses_every_relay_while_live_says_the_network_is_back_once() {
-        use RelayStatus::{Connected, Disconnected, Terminated};
-        let lost_and_back = [
-            (0, Disconnected),
-            (1, Disconnected),
-            (0, Connected),
-            (1, Connected),
-        ];
-        assert_eq!(
-            network_backs(false, &[0, 1], &lost_and_back).await,
-            1,
-            "every relay lost while live and one back is one network return",
-        );
-        assert_eq!(
-            network_backs(true, &[0, 1], &lost_and_back).await,
-            0,
-            "a pause's drops were read as a network loss",
-        );
-        assert_eq!(
-            network_backs(
-                false,
-                &[0, 1],
-                &[(0, Terminated), (1, Terminated), (0, Connected)]
-            )
-            .await,
-            0,
-            "a pause's deliberate termination, read after the resume, was read as a \
-             network loss",
-        );
-        assert_eq!(
-            network_backs(false, &[], &lost_and_back).await,
-            0,
-            "drops the pool had already recovered from were read as a network loss",
-        );
-        assert_eq!(
-            network_backs(false, &[0], &[(0, Disconnected), (0, Connected)]).await,
-            0,
-            "one relay flapping while another stayed up was read as a network loss",
-        );
-    }
-
     /// A relay that is really up while the radio is off is CUT and COUNTED, and
     /// never reported as connectivity.
     ///
@@ -8484,13 +8622,32 @@ mod tests {
         assert!(still_up, "the socket is left alone");
     }
 
+    /// A `Disconnected` read while the radio is off does nothing — it is
+    /// neither reported nor owed a re-dial — and a relay up again is cut AND
+    /// counted when its own transition is handled; anything that cut it
+    /// uncounted ahead of that would hide the socket.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_stale_disconnected_transition_leaves_a_relay_that_is_up_to_be_counted() {
+        let (reported, cut, still_up) = monitor_verdict(
+            true,
+            false,
+            &[RelayStatus::Disconnected, RelayStatus::Connected],
+        )
+        .await;
+        assert_eq!(cut, 1, "the socket that is up must still be counted");
+        assert!(!still_up, "and cut");
+        assert!(
+            reported.is_empty(),
+            "the radio is off, so nothing here is connectivity to report. Saw {reported:?}"
+        );
+    }
+
     /// The pause proves the pool quiet instead of assuming it.
     ///
     /// [`LiveSyncCore::terminate_all_relays`]'s post-condition, asserted at the
     /// only place a caller can see it: when `pause_subscriptions` returns, no
     /// relay in the pool is in a non-terminal status, so none is holding a
-    /// connection task that could re-open a socket during the gap. A relay left
-    /// at `Disconnected` here is the crate's retry schedule, armed.
+    /// connection task that could open a socket during the gap.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn the_pause_leaves_no_relay_in_a_non_terminal_status() {
         let _ = crate::relay::allow_ws_loopback_for_test();
@@ -8616,6 +8773,31 @@ mod tests {
         let _ = core.stop().await;
     }
 
+    /// Makes `url` refuse every REQ and CLOSE the engine pool sends it, for
+    /// good: its object is replaced by one banned before anything dials it.
+    /// Banning the live object is no such device: `InnerRelay::ban` wakes the
+    /// connection task before it stores `Banned`, and a task woken under
+    /// `reconnect(false)` stores `Terminated`, so the relay can read ended for
+    /// an instant, or for good and be rebuilt by the next open. An object that
+    /// never had a task has nothing to write over its ban, and the lifecycle
+    /// lock keeps every open and re-dial from dialling it first.
+    async fn refuse_for_good(core: &LiveSyncCore, url: &str) {
+        let _lifecycle = core.lifecycle.lock().await;
+        let url = RelayUrl::parse(url).expect("the relay's url parses");
+        core.client
+            .force_remove_relay(url.clone())
+            .await
+            .expect("the session registered the relay");
+        register_live(&core.client, url.as_str()).await;
+        let relay = core.client.relay(&url).await.expect("the relay is back");
+        assert_eq!(
+            relay.status(),
+            RelayStatus::Initialized,
+            "premise: never dialled"
+        );
+        relay.ban();
+    }
+
     /// A relay in the bucket that REFUSES the REQ is not waited on.
     ///
     /// `subscribe_bucket` reports the ACCEPTED relays, and only those become
@@ -8657,11 +8839,7 @@ mod tests {
 
         // Make one relay non-operational, exactly as `ensure_operational` sees a
         // relay it must refuse to send on. Its REQ now lands in `Output.failed`.
-        core.client
-            .relay(dead_url.as_str())
-            .await
-            .expect("the session registered both relays")
-            .ban();
+        refuse_for_good(&core, &dead_url).await;
 
         core.pause_subscriptions().await.expect("pause");
         core.open_background_burst().await.expect("burst opens");
@@ -8754,11 +8932,7 @@ mod tests {
 
         // Now that relay will not send on: its REQ lands in `Output.failed`, so
         // the bucket exhausts its attempts and the whole open fails on the `?`.
-        core.client
-            .relay(refusing_url.as_str())
-            .await
-            .expect("the session registered the relay")
-            .ban();
+        refuse_for_good(&core, &refusing_url).await;
 
         core.open_background_burst()
             .await
@@ -8847,11 +9021,7 @@ mod tests {
             super::super::Lifecycle::Foreground
         );
 
-        core.client
-            .relay(refusing_url.as_str())
-            .await
-            .expect("the session registered the relay")
-            .ban();
+        refuse_for_good(&core, &refusing_url).await;
         core.resume_after_background(Claim::Foreground)
             .await
             .expect_err("premise: the second circle's relay refuses, so the open fails");
@@ -9040,11 +9210,7 @@ mod tests {
         core.resume_after_background(Claim::Foreground)
             .await
             .expect("premise: a foreground open that succeeds");
-        core.client
-            .relay(refusing_url.as_str())
-            .await
-            .expect("the session registered the relay")
-            .ban();
+        refuse_for_good(&core, &refusing_url).await;
         core.resume_after_background(Claim::Foreground)
             .await
             .expect_err("premise: the second circle's relay refuses, so the open fails");
@@ -9742,15 +9908,61 @@ mod tests {
         );
     }
 
+    /// Makes `relay` refuse every REQ and CLOSE from now on, in place, keeping
+    /// what it holds registered: with no read-capable flag, `batch_msg` refuses
+    /// both before the socket. Not a ban, which races the connection task the
+    /// way [`refuse_for_good`] says, and not the replacement that keeps it from
+    /// racing, which would drop the registrations.
+    fn refuse_reqs_in_place(relay: &nostr_sdk::Relay) {
+        // `READ` alone: the crate's `remove` toggles, so it would set a flag
+        // the relay does not hold.
+        relay
+            .flags()
+            .remove(nostr_sdk::pool::relay::RelayServiceFlags::READ);
+        assert!(
+            !relay.flags().can_read(),
+            "premise: no read-capable flag left"
+        );
+    }
+
+    /// Starts `core` with each of `circles` past the first a dynamic singleton,
+    /// under its own id on the one relay object at `url`: only then can a
+    /// failure there be partial.
+    async fn start_with_several_reqs(
+        core: &LiveSyncCore,
+        circles: &[CircleSpec],
+        url: &str,
+    ) -> nostr_sdk::Relay {
+        core.start(&circles[..1], &[url.to_owned()])
+            .await
+            .expect("session starts");
+        for circle in &circles[1..] {
+            core.subscribe_circle(circle)
+                .await
+                .expect("the circle subscribes");
+        }
+        let relay = core
+            .client
+            .relay(url)
+            .await
+            .expect("the session registered its relay");
+        assert!(
+            relay.subscriptions().await.len() > 1,
+            "premise: several registrations on the one relay, so a failure there \
+             can be partial"
+        );
+        relay
+    }
+
     /// The post-condition sweep clears what a partial `unsubscribe_all` leaves
     /// behind.
     ///
     /// `InnerRelay::unsubscribe_all` `?`-propagates the FIRST per-relay send
     /// error, so on a non-operational relay every LATER id stays REGISTERED —
-    /// and the pool's own `resubscribe()` re-sends those OLD REQs on the next
-    /// connect, ahead of anything the next burst issues. A stale REQ's `EOSE`
-    /// would then consume the new generation's advance for a window it never
-    /// asked for.
+    /// and a dial in flight on that object replays those OLD REQs through the
+    /// pool's own `resubscribe()` once its socket is up, ahead of anything the
+    /// next burst issues. A stale REQ's `EOSE` would then consume the new
+    /// generation's advance for a window it never asked for.
     ///
     /// The control arm runs the bare `unsubscribe_all` on the identical shape and
     /// asserts a leftover really is produced — without it this test would pass on
@@ -9774,30 +9986,19 @@ mod tests {
         {
             let (control, _control_dir) = build_core();
             keep_rows(&control, &[0x11, 0x22, 0x33, 0x44]);
-            control
-                .start(&circles, std::slice::from_ref(&url))
-                .await
-                .expect("control session starts");
-            assert!(
-                control.pool_subscription_count().await > 1,
-                "the control needs several registrations for a partial failure to be \
-                 partial"
-            );
-            let control_relay = control
-                .client
-                .relay(url.as_str())
-                .await
-                .expect("the control registered its relay");
-            control_relay.ban();
+            let control_relay = start_with_several_reqs(&control, &circles, &url).await;
+            refuse_reqs_in_place(&control_relay);
             assert!(
                 control_relay.unsubscribe_all().await.is_err(),
-                "a banned relay must make unsubscribe_all fail — otherwise the leftover \
-                 this test is about cannot arise and the assertion below is vacuous"
+                "a relay refusing every CLOSE must make unsubscribe_all fail — otherwise \
+                 the leftover this test is about cannot arise and the assertion below is \
+                 vacuous"
             );
             assert!(
-                control.pool_subscription_count().await > 0,
-                "...and the failure must LEAVE ids registered: that residue is what the \
-                 pool's own resubscribe() would re-send ahead of the next burst's REQs"
+                !control_relay.subscriptions().await.is_empty(),
+                "...and the failure must LEAVE ids registered: that residue is what a \
+                 dial in flight would replay through resubscribe() ahead of the next \
+                 burst's REQs"
             );
             let _ = control.stop().await;
         }
@@ -9805,22 +10006,15 @@ mod tests {
         // ── The pause: same shape, and the pool view must end EMPTY.
         let (core, _dir) = build_core();
         keep_rows(&core, &[0x11, 0x22, 0x33, 0x44]);
-        core.start(&circles, std::slice::from_ref(&url))
-            .await
-            .expect("session starts");
-        core.client
-            .relay(url.as_str())
-            .await
-            .expect("the session registered its relay")
-            .ban();
+        refuse_reqs_in_place(&start_with_several_reqs(&core, &circles, &url).await);
 
         core.pause_subscriptions().await.expect("pause");
         assert_eq!(
             core.pool_subscription_count().await,
             0,
             "the post-condition sweep must unsubscribe every id a partial \
-             unsubscribe_all left registered, so nothing survives for resubscribe() \
-             to re-send on the next burst's connect"
+             unsubscribe_all left registered, so nothing survives for a dial in \
+             flight to replay through resubscribe()"
         );
 
         let _ = core.stop().await;
@@ -9830,8 +10024,9 @@ mod tests {
     ///
     /// Models F27: a registration under the SAME sub-id carrying an OLDER
     /// `since` is live at pause time — the residue a partial `unsubscribe_all`
-    /// leaves, and precisely what nostr-relay-pool's own `resubscribe()` replays
-    /// on the next connect, AHEAD of anything the session issues. If it were
+    /// leaves, and precisely what a dial in flight replays through
+    /// nostr-relay-pool's own `resubscribe()` once its socket is up, AHEAD of
+    /// anything the session issues. If it were
     /// served first, its `EOSE` would consume the burst's fresh generation and
     /// advance the cursor for a window the burst never asked for.
     ///
@@ -10998,82 +11193,6 @@ mod tests {
         let _ = core.stop().await;
     }
 
-    /// A FOREGROUND re-anchor never swaps a relay out of the pool.
-    ///
-    /// `rebuild_stalled_relays` is `force_remove_relay` + `add_relay`, and the
-    /// pool answers `Err(RelayNotFound)` for a url it does not hold — so a REQ
-    /// the worker re-issues in that window fails outright. The foreground — the
-    /// health tick's whole-session re-anchor and the app-resume — shares this
-    /// path with a LIVE worker.
-    ///
-    /// It is skipped there because the race it repairs cannot occur: the stranded
-    /// connection task comes from `client.disconnect()`, which only the pause
-    /// calls. `first_connection_timestamp` is the pool's own fingerprint of the
-    /// relay OBJECT — written once and never again — so a rebuild is visible
-    /// after the fact even though the absence itself is not.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_foreground_reanchor_never_rebuilds_a_relay_out_of_the_pool() {
-        let (core, _relay, _dir, url) = started_core_with(&[&"b4".repeat(32)]).await;
-        keep_rows(&core, &[0xb4]);
-        let object_id = || async {
-            core.client
-                .relay(url.as_str())
-                .await
-                .expect("the pool holds the relay")
-                .stats()
-                .first_connection_timestamp()
-        };
-        // OBSERVED, never implied by `start` returning: the fingerprint is
-        // written by the pool's connection task, and `start`'s connect grace is
-        // an early-returning WAIT that a loaded machine can outlast. Reading it
-        // the instant `start` returns makes this precondition a race.
-        let mut before = object_id().await;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        while before == nostr::Timestamp::from(0) && tokio::time::Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-            before = object_id().await;
-        }
-        assert!(
-            before > nostr::Timestamp::from(0),
-            "precondition: the relay connected, so the fingerprint is written"
-        );
-
-        // Not connected — the only state in which the rebuild is reachable at all
-        // — and a second crossed, so a rebuilt object's own first connection
-        // could not be mistaken for this one.
-        core.client.disconnect().await;
-        let start = nostr::Timestamp::now().as_secs();
-        assert!(poll_until(|| nostr::Timestamp::now().as_secs() > start).await);
-
-        // The foreground re-anchor. Its OUTCOME is not the subject: with a
-        // Terminated relay the REQ may or may not be accepted inside the connect
-        // wait, which is precisely the race the rebuild exists for in the PAUSE
-        // path. What must hold either way is that the pool's relay object was
-        // not swapped while a worker could be mid-`send_event_to`.
-        let _ = core.resume_after_background(Claim::Foreground).await;
-        assert_eq!(
-            object_id().await,
-            before,
-            "a foreground re-anchor must leave the pool's relay object alone: \
-             force_remove_relay + add_relay opens a window where send_event_to fails \
-             with RelayNotFound, which rolls a staged eviction commit back"
-        );
-
-        // Control: after a PAUSE the same open still rebuilds. Without this the
-        // assertion above would pass for a build that deleted the repair
-        // outright, and a burst opened right after a pause would wait out the
-        // crate's ~10 s retry schedule instead.
-        core.pause_subscriptions().await.expect("pause");
-        core.open_background_burst().await.expect("burst opens");
-        assert_ne!(
-            object_id().await,
-            before,
-            "a burst opened after a pause MUST rebuild the relay the pause terminated"
-        );
-
-        let _ = core.stop().await;
-    }
-
     /// A FOREGROUND re-anchor always carries the inbox REQ, at any fold period.
     ///
     /// The fold belongs to the background burst, which is followed by a pause
@@ -11324,12 +11443,44 @@ mod tests {
     /// relay is recorded with the instant it was written and the `since` it
     /// asks from. A relay given [`Self::ending_stored_events`] answers each
     /// `REQ` with its end of stored events, and no relay sends anything
-    /// else.
+    /// else. A relay given [`Self::refuses`] fails every dial at once, one
+    /// given [`Self::closes_after`] ends each socket that long after its
+    /// handshake, and every dial is recorded ([`Self::dials_to`]).
     #[derive(Debug, Clone, Default)]
     struct ScriptedDial {
         up_after: Arc<StdMutex<HashMap<String, Duration>>>,
         ending: Arc<StdMutex<HashSet<String>>>,
         reqs: Arc<StdMutex<Vec<ScriptedReq>>>,
+        refusing: Arc<StdMutex<HashSet<String>>>,
+        closing: Arc<StdMutex<HashMap<String, Duration>>>,
+        dials: Arc<StdMutex<Vec<(String, tokio::time::Instant)>>>,
+        /// Hosts whose next dial waits for [`Self::release_dials`] and fails.
+        held_dials: Arc<StdMutex<HashSet<String>>>,
+        dial_gate: HeldUntil,
+        /// Hosts whose sockets' close waits for [`Self::release_closes`].
+        held_closes: Arc<StdMutex<HashSet<String>>>,
+        close_gate: HeldUntil,
+    }
+
+    /// A gate shut until released, and open for good from then on.
+    #[derive(Debug, Clone)]
+    struct HeldUntil(Arc<tokio::sync::Semaphore>);
+
+    impl Default for HeldUntil {
+        fn default() -> Self {
+            Self(Arc::new(tokio::sync::Semaphore::new(0)))
+        }
+    }
+
+    impl HeldUntil {
+        fn release(&self) {
+            self.0.add_permits(1);
+        }
+
+        async fn passed(gate: Arc<tokio::sync::Semaphore>) {
+            // The permit goes back as it drops: once open, open to every waiter.
+            let _ = gate.acquire_owned().await;
+        }
     }
 
     /// A `REQ` a scripted relay was written: the relay's host, when, and the
@@ -11363,6 +11514,68 @@ mod tests {
                 .unwrap_or_else(PoisonError::into_inner)
                 .insert(host.to_owned());
             self
+        }
+
+        fn refuses(self, host: &str) -> Self {
+            self.refusing
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(host.to_owned());
+            self
+        }
+
+        /// Stops or starts `host` refusing every dial.
+        fn set_refusing(&self, host: &str, refusing: bool) {
+            let mut hosts = self.refusing.lock().unwrap_or_else(PoisonError::into_inner);
+            if refusing {
+                hosts.insert(host.to_owned());
+            } else {
+                hosts.remove(host);
+            }
+        }
+
+        fn closes_after(self, host: &str, after: Duration) -> Self {
+            self.closing
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(host.to_owned(), after);
+            self
+        }
+
+        /// Holds `host`'s next dial until [`Self::release_dials`], then fails it.
+        fn hold_next_dial(&self, host: &str) {
+            self.held_dials
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(host.to_owned());
+        }
+
+        fn release_dials(&self) {
+            self.dial_gate.release();
+        }
+
+        /// Holds the close of every socket to `host` until [`Self::release_closes`].
+        fn hold_closes(self, host: &str) -> Self {
+            self.held_closes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(host.to_owned());
+            self
+        }
+
+        fn release_closes(&self) {
+            self.close_gate.release();
+        }
+
+        /// When each dial to `host` began.
+        fn dials_to(&self, host: &str) -> Vec<tokio::time::Instant> {
+            self.dials
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .iter()
+                .filter(|(to, _)| to == host)
+                .map(|(_, at)| *at)
+                .collect()
         }
 
         /// The `since` of each `REQ` written to `host`, once the pool has
@@ -11416,6 +11629,32 @@ mod tests {
         > {
             Box::pin(async move {
                 let host = url.host_str().unwrap_or_default().to_owned();
+                self.dials
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push((host.clone(), tokio::time::Instant::now()));
+                let refused = || {
+                    nostr_sdk::pool::transport::error::TransportError::backend(
+                        std::io::Error::from(std::io::ErrorKind::ConnectionRefused),
+                    )
+                };
+                if self
+                    .held_dials
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(&host)
+                {
+                    HeldUntil::passed(Arc::clone(&self.dial_gate.0)).await;
+                    return Err(refused());
+                }
+                if self
+                    .refusing
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .contains(&host)
+                {
+                    return Err(refused());
+                }
                 let delay = self
                     .up_after
                     .lock()
@@ -11435,15 +11674,36 @@ mod tests {
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .contains(&host);
+                let close_held = self
+                    .held_closes
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .contains(&host)
+                    .then(|| Arc::clone(&self.close_gate.0));
+                let ends_after = self
+                    .closing
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .get(&host)
+                    .copied();
                 let socket = ScriptedSocket {
                     host,
                     reqs: Arc::clone(&self.reqs),
                     answers,
                     ends_stored_events,
+                    close_held,
+                    closing: None,
+                };
+                let stream = match ends_after {
+                    Some(after) => Box::pin(sent.take_until(tokio::time::sleep(after)))
+                        as nostr_sdk::pool::transport::websocket::WebSocketStream,
+                    None => {
+                        Box::pin(sent) as nostr_sdk::pool::transport::websocket::WebSocketStream
+                    }
                 };
                 Ok((
                     Box::new(socket) as nostr_sdk::pool::transport::websocket::WebSocketSink,
-                    Box::pin(sent) as nostr_sdk::pool::transport::websocket::WebSocketStream,
+                    stream,
                 ))
             })
         }
@@ -11458,6 +11718,9 @@ mod tests {
             Result<Frame, nostr_sdk::pool::transport::error::TransportError>,
         >,
         ends_stored_events: bool,
+        /// The gate this socket's close waits on, if its relay holds closes.
+        close_held: Option<Arc<tokio::sync::Semaphore>>,
+        closing: Option<std::pin::Pin<Box<dyn Future<Output = ()> + Send>>>,
     }
 
     impl futures::Sink<Frame> for ScriptedSocket {
@@ -11507,9 +11770,18 @@ mod tests {
 
         fn poll_close(
             self: std::pin::Pin<&mut Self>,
-            _: &mut std::task::Context<'_>,
+            cx: &mut std::task::Context<'_>,
         ) -> std::task::Poll<Result<(), Self::Error>> {
-            std::task::Poll::Ready(Ok(()))
+            let this = self.get_mut();
+            let Some(gate) = &this.close_held else {
+                return std::task::Poll::Ready(Ok(()));
+            };
+            let gate = Arc::clone(gate);
+            this.closing
+                .get_or_insert_with(|| Box::pin(HeldUntil::passed(gate)))
+                .as_mut()
+                .poll(cx)
+                .map(Ok)
         }
     }
 
@@ -11856,5 +12128,1260 @@ mod tests {
             [Duration::ZERO],
             "the relay the circle left was not asked by the start's own REQ",
         );
+    }
+
+    use super::super::config::REDIAL_JITTER_SECS;
+    use super::super::repair::pin_redial_jitter;
+
+    const fn secs(n: u64) -> Duration {
+        Duration::from_secs(n)
+    }
+
+    /// When each dial to `host` at or after `from` began, counted from `from`.
+    fn dials_since(dial: &ScriptedDial, host: &str, from: tokio::time::Instant) -> Vec<Duration> {
+        dial.dials_to(host)
+            .into_iter()
+            .filter(|at| *at >= from)
+            .map(|at| at.duration_since(from))
+            .collect()
+    }
+
+    /// Lets every task run until the paused clock reads `began + at`.
+    async fn run_until(began: tokio::time::Instant, at: Duration) {
+        tokio::time::sleep_until(began + at).await;
+    }
+
+    /// The relay object at `host` in `pool`.
+    async fn object(pool: &Client, host: &str) -> nostr_sdk::Relay {
+        pool.relay(format!("wss://{host}"))
+            .await
+            .expect("the pool holds the relay")
+    }
+
+    fn statuses_reported(events: &mut broadcast::Receiver<LiveSyncEvent>) -> Vec<SyncStatusReason> {
+        let mut reported = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if let LiveSyncEvent::Status { reason } = event {
+                reported.push(reason);
+            }
+        }
+        reported
+    }
+
+    /// Every relay of both live pools is registered as `Client::add_relay`
+    /// registers one on the product builders, with only the pool's retry
+    /// off — at the start, a circle subscribe, and a burst's rebuild.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn every_live_relay_is_registered_without_the_pools_retry() {
+        let _ = crate::relay::allow_ws_loopback_for_test();
+        let first = nostr_relay_builder::MockRelay::run()
+            .await
+            .expect("mock relay starts");
+        let second = nostr_relay_builder::MockRelay::run()
+            .await
+            .expect("mock relay starts");
+        let (first, second) = (
+            first.url().await.to_string(),
+            second.url().await.to_string(),
+        );
+        let (core, _dir) = build_core();
+        keep_rows(&core, &[0xa1, 0xa2]);
+        let composed = |probe: Client| {
+            let url = first.clone();
+            async move {
+                probe.add_relay(url.as_str()).await.expect("add relay");
+                let opts = probe
+                    .relay(url.as_str())
+                    .await
+                    .expect("the probe holds the relay")
+                    .opts()
+                    .clone()
+                    .reconnect(false);
+                probe.shutdown().await;
+                format!("{opts:?}")
+            }
+        };
+        let engine = composed(build_engine_client()).await;
+        let inbox = composed(build_inbox_client(core.circle.nip42_signer())).await;
+        assert!(engine.contains("reconnect: false") && inbox.contains("reconnect: false"));
+        let registered = |pool: Client| async move {
+            let relays = pool.relays().await;
+            assert!(!relays.is_empty(), "premise: the pool holds relays");
+            relays
+                .values()
+                .map(|relay| format!("{:?}", relay.opts()))
+                .collect::<Vec<_>>()
+        };
+        let check = |when: &'static str| {
+            let (client, inbox_pool) = (core.client.clone(), core.inbox.clone());
+            let (engine, inbox) = (engine.clone(), inbox.clone());
+            async move {
+                for opts in registered(client).await {
+                    assert_eq!(opts, engine, "an engine relay registered at {when}");
+                }
+                for opts in registered(inbox_pool).await {
+                    assert_eq!(opts, inbox, "an inbox relay registered at {when}");
+                }
+            }
+        };
+
+        core.start(
+            &[CircleSpec {
+                group_id_hex: "a1".repeat(32),
+                relays: vec![first.clone()],
+            }],
+            std::slice::from_ref(&first),
+        )
+        .await
+        .expect("session starts");
+        check("the start").await;
+        core.subscribe_circle(&CircleSpec {
+            group_id_hex: "a2".repeat(32),
+            relays: vec![second.clone()],
+        })
+        .await
+        .expect("the circle is subscribed");
+        check("a circle subscribe").await;
+        core.pause_subscriptions().await.expect("pause");
+        core.open_background_burst().await.expect("burst opens");
+        check("a burst's rebuild").await;
+        let _ = core.stop().await;
+    }
+
+    /// A relay whose connection drops while the session is live is dialled
+    /// again alone, on the pool's own schedule, on a fresh object registered
+    /// as every live relay is; its REQ is asked again from the floor it
+    /// owes, and the circle's other relay is asked nothing again. The drop
+    /// is reported, and is no socket the session did not open.
+    #[tokio::test(start_paused = true)]
+    async fn a_relay_dropped_while_live_is_redialled_alone() {
+        pin_redial_jitter(Some(0));
+        let dial = ScriptedDial::default()
+            .up_after("drop.test", Duration::ZERO)
+            .closes_after("drop.test", secs(8))
+            .up_after("stay.test", Duration::ZERO)
+            .ending_stored_events("stay.test");
+        let (core, _dir) = dialling_through(&dial);
+        keep_rows(&core, &[0xaa]);
+        let mut events = core.bus().subscribe();
+        let began = tokio::time::Instant::now();
+        core.start(&[circle_on(0xaa, &["drop.test", "stay.test"])], &[])
+            .await
+            .expect("session starts");
+
+        run_until(began, secs(20)).await;
+        assert_eq!(
+            dials_since(&dial, "drop.test", began),
+            [Duration::ZERO, secs(18)],
+            "the dropped relay was not dialled again 10 s after its drop at 8 s",
+        );
+        assert_eq!(
+            dial.reqs_to("drop.test", began).await,
+            [Duration::ZERO, secs(18)],
+            "the re-dialled relay was not asked its REQ again",
+        );
+        assert_eq!(
+            dial.reqs_to("stay.test", began).await,
+            [Duration::ZERO],
+            "a relay that stayed up was asked again",
+        );
+        let asked = dial.asked_since("drop.test").await;
+        let floor = core.circle.relay_floor(
+            &hex::encode([0xaa; 32]),
+            RelayUrl::parse("wss://drop.test")
+                .expect("a relay url")
+                .as_str(),
+        );
+        assert!(
+            floor.is_some() && asked[1] <= floor && asked[1] <= asked[0],
+            "the re-dialled relay was asked from past the floor it owes: {asked:?} {floor:?}",
+        );
+        assert_eq!(
+            format!("{:?}", object(&core.client, "drop.test").await.opts()),
+            format!("{:?}", live_relay_options()),
+            "the re-dialled object was registered with the pool's retry",
+        );
+        assert!(
+            statuses_reported(&mut events).contains(&SyncStatusReason::Disconnected),
+            "a live drop was not reported",
+        );
+        assert_eq!(core.unrequested_connections(), 0);
+        let _ = core.stop().await;
+    }
+
+    /// A relay's wait is counted from when its connection ended, not from
+    /// when the repair task, busy with an earlier pass parked on the
+    /// lifecycle lock, came to read it.
+    #[tokio::test(start_paused = true)]
+    async fn a_relay_that_ends_while_the_repair_task_is_busy_is_redialled_from_its_end() {
+        pin_redial_jitter(Some(0));
+        let dial = ScriptedDial::default()
+            .up_after("drop.test", Duration::ZERO)
+            .closes_after("drop.test", secs(2));
+        let (core, _dir) = dialling_through(&dial);
+        keep_rows(&core, &[0xaa]);
+        let began = tokio::time::Instant::now();
+        core.start(&[circle_on(0xaa, &["drop.test"])], &[])
+            .await
+            .expect("session starts");
+        run_until(began, secs(1)).await;
+        let lifecycle = core.lifecycle.lock().await;
+        // A pass with nothing to re-dial, parked on the lock across the drop.
+        core.repair
+            .note_reconnected(RelayUrl::parse("wss://drop.test").expect("a relay url"));
+        run_until(began, secs(6)).await;
+        drop(lifecycle);
+        run_until(began, secs(20)).await;
+        assert_eq!(
+            dials_since(&dial, "drop.test", began),
+            [Duration::ZERO, secs(12)],
+            "the re-dial was not 10 s after the drop at 2 s",
+        );
+        let _ = core.stop().await;
+    }
+
+    /// A relay that dropped after its `EOSE` is asked again from no later
+    /// than it was asked before.
+    /// The circle's other relay, re-issued alone, has moved the cursor past
+    /// what only the dropped one may have stored since, and its `EOSE`
+    /// releases nothing the dropped one owes: that relay's own `EOSE` does.
+    #[tokio::test(start_paused = true)]
+    async fn a_relay_dropped_after_its_eose_is_asked_again_from_where_it_was_asked() {
+        pin_redial_jitter(Some(0));
+        let dial = ScriptedDial::default()
+            .up_after("drop.test", Duration::ZERO)
+            .ending_stored_events("drop.test")
+            .closes_after("drop.test", secs(8))
+            .up_after("stay.test", Duration::ZERO)
+            .ending_stored_events("stay.test");
+        let (core, _dir) = dialling_through(&dial);
+        keep_rows(&core, &[0xaa]);
+        let hex = hex::encode([0xaa; 32]);
+        let floor = || core.circle.relay_floor(&hex, "wss://drop.test");
+        let began = tokio::time::Instant::now();
+        core.start(&[circle_on(0xaa, &["drop.test", "stay.test"])], &[])
+            .await
+            .expect("session starts");
+        run_until(began, secs(7)).await;
+        assert_eq!(floor(), None, "premise: its EOSE left it owing nothing");
+        run_until(began, secs(9)).await;
+        let first = dial.asked_since("drop.test").await[0];
+        assert_eq!(
+            floor(),
+            first,
+            "the dropped relay owes nothing it was asked"
+        );
+
+        core.repair.note_closed(
+            &endpoint_of(&core, 0xaa, "stay.test").await,
+            ClosedKind::Dropped,
+        );
+        run_until(began, secs(10)).await;
+        assert_eq!(
+            dial.reqs_to("stay.test", began).await.len(),
+            2,
+            "premise: the other relay was re-issued alone"
+        );
+        assert_eq!(
+            floor(),
+            first,
+            "another relay's EOSE released what the dropped one owes"
+        );
+        let cursor_secs = core
+            .circle
+            .read_sync_cursor(&group_cursor_stream(&hex))
+            .ok()
+            .flatten()
+            .expect("premise: the circle's cursor advanced")
+            / 1000;
+        // Stored on the dropped relay alone after its `EOSE`, and older than
+        // a re-issue from the cursor reaches.
+        let stored_there_only =
+            cursor_secs - crate::relay::cursor::GROUP_RESUBSCRIBE_BUFFER_SECS - 1;
+        assert!(first.is_some_and(|since| since <= stored_there_only));
+
+        run_until(began, secs(20)).await;
+        assert_eq!(
+            dial.reqs_to("drop.test", began).await,
+            [Duration::ZERO, secs(18)]
+        );
+        let again = dial.asked_since("drop.test").await[1];
+        assert!(
+            again <= first && again.is_some_and(|since| since <= stored_there_only),
+            "the re-dialled relay was asked from past where it was asked before: \
+             {again:?} after {first:?}"
+        );
+        assert_eq!(floor(), None, "its own EOSE did not release what it owed");
+        let _ = core.stop().await;
+    }
+
+    /// The inbox relay, dropped after its `EOSE`, is asked again from no
+    /// later than it was asked before, and owes that until its own `EOSE`.
+    #[tokio::test(start_paused = true)]
+    async fn an_inbox_relay_dropped_after_its_eose_is_asked_again_from_where_it_was_asked() {
+        pin_redial_jitter(Some(0));
+        let dial = ScriptedDial::default()
+            .up_after("inbox.test", Duration::ZERO)
+            .ending_stored_events("inbox.test")
+            .closes_after("inbox.test", secs(8));
+        let (core, _dir) = dialling_through(&dial);
+        let floor = || core.circle.inbox_floor("wss://inbox.test");
+        let began = tokio::time::Instant::now();
+        core.start(&[], &["wss://inbox.test".to_owned()])
+            .await
+            .expect("session starts");
+        run_until(began, secs(7)).await;
+        assert_eq!(floor(), None, "premise: its EOSE left it owing nothing");
+        run_until(began, secs(9)).await;
+        let first = dial.asked_since("inbox.test").await[0];
+        assert_eq!(
+            floor(),
+            first,
+            "the dropped relay owes nothing it was asked"
+        );
+        run_until(began, secs(20)).await;
+        assert_eq!(
+            dial.reqs_to("inbox.test", began).await,
+            [Duration::ZERO, secs(18)]
+        );
+        let again = dial.asked_since("inbox.test").await[1];
+        assert!(
+            again <= first,
+            "the re-dialled inbox relay was asked from past where it was asked before: \
+             {again:?} after {first:?}"
+        );
+        assert_eq!(floor(), None, "its own EOSE did not release what it owed");
+        let _ = core.stop().await;
+    }
+
+    /// A relay dropped after its `EOSE`, which a foreground re-anchor
+    /// rebuilds before the repair task has read it, is asked from no later
+    /// than it was asked before.
+    #[tokio::test(start_paused = true)]
+    async fn a_relay_a_foreground_open_finds_dropped_is_asked_from_where_it_was_asked() {
+        pin_redial_jitter(Some(0));
+        let dial = ScriptedDial::default()
+            .up_after("drop.test", Duration::ZERO)
+            .ending_stored_events("drop.test")
+            .closes_after("drop.test", secs(8))
+            .up_after("stay.test", Duration::ZERO)
+            .ending_stored_events("stay.test");
+        let (core, _dir) = dialling_through(&dial);
+        keep_rows(&core, &[0xaa]);
+        let began = tokio::time::Instant::now();
+        core.start(&[circle_on(0xaa, &["drop.test", "stay.test"])], &[])
+            .await
+            .expect("session starts");
+        run_until(began, secs(7)).await;
+        let lifecycle = core.lifecycle.lock().await;
+        run_until(began, secs(9)).await;
+        core.resume_burst(
+            &lifecycle,
+            BurstKind::Foreground,
+            INBOX_BURSTS_PER_REQ,
+            None,
+        )
+        .await
+        .expect("the re-anchor opens");
+        drop(lifecycle);
+        assert_eq!(
+            dials_since(&dial, "drop.test", began),
+            [Duration::ZERO, secs(9)],
+            "premise: the re-anchor rebuilt the dropped relay"
+        );
+        let asked = dial.asked_since("drop.test").await;
+        assert!(
+            asked.len() == 2 && asked[1] <= asked[0],
+            "the rebuilt relay was asked from past where it was asked before: {asked:?}"
+        );
+        let _ = core.stop().await;
+    }
+
+    /// A relay dropped after its `EOSE`, which a pause finds ended before the
+    /// repair task has read it, is asked by the next open from no later than
+    /// it was asked before.
+    #[tokio::test(start_paused = true)]
+    async fn a_relay_a_pause_finds_dropped_is_asked_from_where_it_was_asked() {
+        pin_redial_jitter(Some(0));
+        let dial = ScriptedDial::default()
+            .up_after("drop.test", Duration::ZERO)
+            .ending_stored_events("drop.test")
+            .closes_after("drop.test", secs(8))
+            .up_after("stay.test", Duration::ZERO)
+            .ending_stored_events("stay.test");
+        let (core, _dir) = dialling_through(&dial);
+        keep_rows(&core, &[0xaa]);
+        let began = tokio::time::Instant::now();
+        core.start(&[circle_on(0xaa, &["drop.test", "stay.test"])], &[])
+            .await
+            .expect("session starts");
+        run_until(began, secs(7)).await;
+        let lifecycle = core.lifecycle.lock().await;
+        run_until(began, secs(9)).await;
+        core.pause_locked(&lifecycle).await.expect("pause");
+        drop(lifecycle);
+        core.open_background_burst().await.expect("the burst opens");
+        let asked = dial.asked_since("drop.test").await;
+        assert!(
+            asked.len() == 2 && asked[1] <= asked[0],
+            "the next open asked the relay from past where it was asked before: {asked:?}"
+        );
+        let _ = core.stop().await;
+    }
+
+    /// A relay that ended before any monitor listened — an object the start
+    /// keeps and does not dial — is re-dialled from the repair task's
+    /// opening read alone.
+    #[tokio::test(start_paused = true)]
+    async fn a_relay_ended_before_the_monitor_listens_is_redialled() {
+        pin_redial_jitter(Some(0));
+        let dial = ScriptedDial::default()
+            .refuses("refuse.test")
+            .up_after("refuse.test", Duration::ZERO);
+        let (core, _dir) = dialling_through(&dial);
+        keep_rows(&core, &[0xaa]);
+        register_live(&core.client, "wss://refuse.test").await;
+        let relay = object(&core.client, "refuse.test").await;
+        super::dial(&relay);
+        relay.wait_for_connection(secs(1)).await;
+        assert_eq!(relay.status(), RelayStatus::Terminated, "premise");
+        let began = tokio::time::Instant::now();
+        core.start(&[circle_on(0xaa, &["refuse.test"])], &[])
+            .await
+            .expect("session starts");
+        dial.set_refusing("refuse.test", false);
+        run_until(began, secs(11)).await;
+        assert_eq!(
+            dials_since(&dial, "refuse.test", began),
+            [Duration::ZERO, secs(10)]
+        );
+        let _ = core.stop().await;
+    }
+
+    /// A re-dial reached once a stop has begun dials nothing.
+    #[tokio::test(start_paused = true)]
+    async fn a_redial_reached_once_a_stop_has_begun_dials_nothing() {
+        pin_redial_jitter(Some(0));
+        let dial = ScriptedDial::default()
+            .refuses("refuse.test")
+            .up_after("refuse.test", Duration::ZERO);
+        let (core, _dir) = dialling_through(&dial);
+        keep_rows(&core, &[0xaa]);
+        let began = tokio::time::Instant::now();
+        core.start(&[circle_on(0xaa, &["refuse.test"])], &[])
+            .await
+            .expect("session starts");
+        dial.set_refusing("refuse.test", false);
+        run_until(began, secs(1)).await;
+        let from = tokio::time::Instant::now();
+        assert!(
+            has_ended(object(&core.client, "refuse.test").await.status()),
+            "premise: the relay's connection ended"
+        );
+        core.shutdown_for_test().store(true, Ordering::Release);
+        core.repair_plane()
+            .redial_one(
+                PlaneKind::Group,
+                &RelayUrl::parse("wss://refuse.test").expect("a relay url"),
+            )
+            .await;
+        run_until(from, secs(1)).await;
+        assert_eq!(
+            dials_since(&dial, "refuse.test", from),
+            [],
+            "a re-dial went out once the stop had begun"
+        );
+        let _ = core.stop().await;
+    }
+
+    /// A relay that refuses the dial of a network change's open is next
+    /// dialled one wait after that refusal: an instant a repair pass read
+    /// before the change took the lock dates nothing the open did.
+    #[tokio::test(start_paused = true)]
+    async fn a_relay_refusing_a_network_change_open_is_redialled_a_wait_after_it() {
+        pin_redial_jitter(Some(0));
+        let dial = ScriptedDial::default()
+            .up_after("drop.test", Duration::ZERO)
+            .closes_after("drop.test", secs(2))
+            .up_after("stay.test", Duration::ZERO);
+        let (core, _dir) = dialling_through(&dial);
+        keep_rows(&core, &[0xaa]);
+        let began = tokio::time::Instant::now();
+        core.start(&[circle_on(0xaa, &["drop.test", "stay.test"])], &[])
+            .await
+            .expect("session starts");
+        run_until(began, secs(1)).await;
+        // Held across the pause and the open, as the network change holds
+        // it; the drop at 2 s wakes a repair pass that waits on it.
+        let lifecycle = core.lifecycle.lock().await;
+        run_until(began, secs(30)).await;
+        dial.set_refusing("drop.test", true);
+        core.pause_locked(&lifecycle).await.expect("pause");
+        core.resume_burst(
+            &lifecycle,
+            BurstKind::Foreground,
+            INBOX_BURSTS_PER_REQ,
+            None,
+        )
+        .await
+        .expect("the open opens");
+        drop(lifecycle);
+        run_until(began, secs(41)).await;
+        assert_eq!(
+            dials_since(&dial, "drop.test", began),
+            [Duration::ZERO, secs(30), secs(40)],
+            "the relay the open's dial found refusing was not dialled 10 s after it"
+        );
+        let _ = core.stop().await;
+    }
+
+    /// The inbox relay is dialled again and asked the inbox REQ when the
+    /// last open issued it, and not dialled when it did not.
+    #[tokio::test(start_paused = true)]
+    async fn an_inbox_relay_dropped_while_live_is_redialled_and_its_req_re_issued() {
+        pin_redial_jitter(Some(0));
+        let dial = ScriptedDial::default()
+            .up_after("inbox.test", Duration::ZERO)
+            .closes_after("inbox.test", secs(8))
+            .ending_stored_events("inbox.test");
+        let (core, _dir) = dialling_through(&dial);
+        let began = tokio::time::Instant::now();
+        core.start(&[], &["wss://inbox.test".to_owned()])
+            .await
+            .expect("session starts");
+        run_until(began, secs(20)).await;
+        assert_eq!(
+            (
+                dials_since(&dial, "inbox.test", began),
+                dial.reqs_to("inbox.test", began).await
+            ),
+            (
+                vec![Duration::ZERO, secs(18)],
+                vec![Duration::ZERO, secs(18)]
+            ),
+            "the inbox relay was not dialled again, or not asked the inbox REQ again",
+        );
+
+        // A background burst off its turn of the inbox fold dials the inbox
+        // relay and issues it nothing: its drop is not dialled again.
+        core.pause_subscriptions().await.expect("pause");
+        core.resume_burst_for_test(BurstKind::Background, 2)
+            .await
+            .expect("the burst on the fold's turn opens");
+        core.pause_subscriptions().await.expect("pause");
+        run_until(tokio::time::Instant::now(), secs(1)).await;
+        let off_turn = tokio::time::Instant::now();
+        core.resume_burst_for_test(BurstKind::Background, 2)
+            .await
+            .expect("the burst off the fold's turn opens");
+        assert!(
+            !core.inbox_req_open.load(Ordering::Acquire),
+            "premise: the burst did not issue the inbox REQ"
+        );
+        run_until(off_turn, secs(60)).await;
+        assert_eq!(
+            dials_since(&dial, "inbox.test", off_turn),
+            [Duration::ZERO],
+            "an inbox relay no REQ was issued to was dialled again",
+        );
+        let _ = core.stop().await;
+    }
+
+    /// A relay that refuses every dial is dialled on the pool's own
+    /// schedule, the start's failed dial counted: 65 dials in the hour.
+    #[tokio::test(start_paused = true)]
+    async fn a_refusing_relay_is_redialled_on_the_pools_schedule() {
+        pin_redial_jitter(Some(0));
+        let dial = ScriptedDial::default().refuses("refuse.test");
+        let (core, _dir) = dialling_through(&dial);
+        keep_rows(&core, &[0xaa]);
+        let began = tokio::time::Instant::now();
+        core.start(&[circle_on(0xaa, &["refuse.test"])], &[])
+            .await
+            .expect("session starts");
+        run_until(began, secs(3_600)).await;
+        let expected: Vec<Duration> = [0, 10, 30, 50, 80, 110, 150, 190, 240, 290]
+            .into_iter()
+            .chain((350..3_600).step_by(60))
+            .map(secs)
+            .collect();
+        assert_eq!(expected.len(), 65);
+        assert_eq!(dials_since(&dial, "refuse.test", began), expected);
+        let _ = core.stop().await;
+    }
+
+    /// A relay dropped after it connected starts the count over: dialled
+    /// 10 s after the drop, then on the schedule of its failed dials, and
+    /// 10 s after the next drop once a dial connects again.
+    #[tokio::test(start_paused = true)]
+    async fn a_relay_that_connected_counts_its_failed_redials_afresh() {
+        pin_redial_jitter(Some(0));
+        let dial = ScriptedDial::default()
+            .up_after("flap.test", Duration::ZERO)
+            .closes_after("flap.test", secs(1));
+        let (core, _dir) = dialling_through(&dial);
+        keep_rows(&core, &[0xaa]);
+        let began = tokio::time::Instant::now();
+        core.start(&[circle_on(0xaa, &["flap.test"])], &[])
+            .await
+            .expect("session starts");
+        dial.set_refusing("flap.test", true);
+        run_until(began, secs(62)).await;
+        dial.set_refusing("flap.test", false);
+        run_until(began, secs(103)).await;
+        assert_eq!(
+            dials_since(&dial, "flap.test", began),
+            [0, 11, 21, 41, 61, 91, 102].map(secs),
+        );
+        let _ = core.stop().await;
+    }
+
+    /// A relay that refuses the start's own dial — before the start has
+    /// modelled anything a status change could be read against — is dialled
+    /// again, and asked its REQ once it connects.
+    #[tokio::test(start_paused = true)]
+    async fn a_relay_that_refuses_the_start_is_redialled_and_asked() {
+        pin_redial_jitter(Some(0));
+        let dial = ScriptedDial::default()
+            .refuses("refuse.test")
+            .up_after("refuse.test", Duration::ZERO);
+        let (core, _dir) = dialling_through(&dial);
+        keep_rows(&core, &[0xaa]);
+        let began = tokio::time::Instant::now();
+        core.start(&[circle_on(0xaa, &["refuse.test"])], &[])
+            .await
+            .expect("session starts");
+        dial.set_refusing("refuse.test", false);
+        run_until(began, secs(11)).await;
+        assert_eq!(
+            dials_since(&dial, "refuse.test", began),
+            [Duration::ZERO, secs(10)]
+        );
+        assert_eq!(dial.reqs_to("refuse.test", began).await, [secs(10)]);
+        let _ = core.stop().await;
+    }
+
+    /// A circle subscribe whose new relay refuses has it dialled again once
+    /// the subscribe has modelled it, and asked the circle's REQ. The
+    /// circle's other new relay keeps the subscribe in its connect wait, so
+    /// the refusal is read while the circle is not yet in the model.
+    #[tokio::test(start_paused = true)]
+    async fn a_relay_a_circle_subscribe_finds_refusing_is_redialled() {
+        pin_redial_jitter(Some(0));
+        let dial = ScriptedDial::default()
+            .up_after("up.test", Duration::ZERO)
+            .ending_stored_events("up.test")
+            .refuses("new.test")
+            .up_after("new.test", Duration::ZERO)
+            .up_after("slow.test", Duration::ZERO);
+        let (core, _dir) = dialling_through(&dial);
+        keep_rows(&core, &[0xaa, 0xbb]);
+        let began = tokio::time::Instant::now();
+        core.start(&[circle_on(0xaa, &["up.test"])], &[])
+            .await
+            .expect("session starts");
+        // The start's own passes are over: the repair task is idle.
+        run_until(began, secs(1)).await;
+        dial.hold_next_dial("slow.test");
+        core.subscribe_circle(&circle_on(0xbb, &["new.test", "slow.test"]))
+            .await
+            .expect("the circle is subscribed");
+        dial.set_refusing("new.test", false);
+        run_until(began, secs(12)).await;
+        assert_eq!(dials_since(&dial, "new.test", began), [secs(1), secs(11)]);
+        assert_eq!(dial.reqs_to("new.test", began).await, [secs(11)]);
+        dial.release_dials();
+        let _ = core.stop().await;
+    }
+
+    /// Nothing is dialled while the radio is off: a re-dial scheduled
+    /// before a pause is gone with it.
+    #[tokio::test(start_paused = true)]
+    async fn nothing_redials_while_the_radio_is_off() {
+        pin_redial_jitter(Some(0));
+        let dial = ScriptedDial::default()
+            .up_after("drop.test", Duration::ZERO)
+            .closes_after("drop.test", secs(2))
+            .up_after("inbox.test", Duration::ZERO)
+            .closes_after("inbox.test", secs(2));
+        let (core, _dir) = dialling_through(&dial);
+        keep_rows(&core, &[0xaa]);
+        let began = tokio::time::Instant::now();
+        core.start(
+            &[circle_on(0xaa, &["drop.test"])],
+            &["wss://inbox.test".to_owned()],
+        )
+        .await
+        .expect("session starts");
+        run_until(began, secs(3)).await;
+        assert!(
+            core.repair.next_redial().is_some(),
+            "premise: the drops are scheduled"
+        );
+        core.pause_subscriptions().await.expect("pause");
+        assert_eq!(core.repair.next_redial(), None, "the pause kept a re-dial");
+        run_until(began, secs(3_600)).await;
+        assert_eq!(
+            (
+                dials_since(&dial, "drop.test", began),
+                dials_since(&dial, "inbox.test", began)
+            ),
+            (vec![Duration::ZERO], vec![Duration::ZERO]),
+            "a relay was dialled with the radio off",
+        );
+        assert_eq!(core.unrequested_connections(), 0);
+        let _ = core.stop().await;
+    }
+
+    /// A re-dial already due and parked on the lifecycle lock when a pause
+    /// wins it dials nothing, and reads no pool while paused.
+    #[tokio::test(start_paused = true)]
+    async fn a_redial_parked_behind_a_pause_dials_nothing() {
+        pin_redial_jitter(Some(0));
+        let dial = ScriptedDial::default()
+            .up_after("drop.test", Duration::ZERO)
+            .closes_after("drop.test", secs(2));
+        let (core, _dir) = dialling_through(&dial);
+        keep_rows(&core, &[0xaa]);
+        let began = tokio::time::Instant::now();
+        core.start(&[circle_on(0xaa, &["drop.test"])], &[])
+            .await
+            .expect("session starts");
+        run_until(began, secs(11)).await;
+        let lifecycle = core.lifecycle.lock().await;
+        // The re-dial falls due at 12 s, and its pass parks on the lock.
+        run_until(began, secs(13)).await;
+        core.pause_locked(&lifecycle).await.expect("pause");
+        drop(lifecycle);
+        run_until(began, secs(3_600)).await;
+        assert_eq!(
+            dials_since(&dial, "drop.test", began),
+            [Duration::ZERO],
+            "a re-dial parked behind the pause dialled"
+        );
+        assert_eq!(
+            core.repair.next_redial(),
+            None,
+            "a pass parked behind the pause scheduled a re-dial while paused"
+        );
+        let _ = core.stop().await;
+    }
+
+    /// A relay let go while its re-dial is scheduled — its only circle
+    /// unsubscribed, before the follow takes it out of the pool — is not
+    /// dialled.
+    #[tokio::test(start_paused = true)]
+    async fn a_relay_no_longer_wanted_is_not_redialled() {
+        pin_redial_jitter(Some(0));
+        let dial = ScriptedDial::default()
+            .up_after("drop.test", Duration::ZERO)
+            .closes_after("drop.test", secs(2))
+            .up_after("stay.test", Duration::ZERO);
+        let (core, _dir) = dialling_through(&dial);
+        keep_rows(&core, &[0xaa, 0xbb]);
+        let began = tokio::time::Instant::now();
+        core.start(
+            &[
+                circle_on(0xaa, &["drop.test"]),
+                circle_on(0xbb, &["stay.test"]),
+            ],
+            &[],
+        )
+        .await
+        .expect("session starts");
+        run_until(began, secs(5)).await;
+        assert!(core.repair.next_redial().is_some(), "premise: scheduled");
+        {
+            let _lifecycle = core.lifecycle.lock().await;
+            core.repair_plane()
+                .unsubscribe_circle_locked(&hex::encode([0xaa; 32]))
+                .await
+                .expect("the circle is unsubscribed");
+        }
+        run_until(began, secs(60)).await;
+        assert!(
+            core.client.relay("wss://drop.test").await.is_ok(),
+            "premise: nothing took the relay out of the pool"
+        );
+        assert_eq!(
+            dials_since(&dial, "drop.test", began),
+            [Duration::ZERO],
+            "a relay no circle wants was dialled again"
+        );
+        let _ = core.stop().await;
+    }
+
+    /// A stop while re-dials are scheduled dials nothing and leaves no task.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_during_a_scheduled_redial_dials_nothing() {
+        pin_redial_jitter(Some(0));
+        let dial = ScriptedDial::default()
+            .up_after("drop.test", Duration::ZERO)
+            .closes_after("drop.test", secs(2))
+            .up_after("inbox.test", Duration::ZERO)
+            .closes_after("inbox.test", secs(2));
+        let (core, _dir) = dialling_through(&dial);
+        keep_rows(&core, &[0xaa]);
+        let began = tokio::time::Instant::now();
+        core.start(
+            &[circle_on(0xaa, &["drop.test"])],
+            &["wss://inbox.test".to_owned()],
+        )
+        .await
+        .expect("session starts");
+        run_until(began, secs(5)).await;
+        assert!(core.repair.next_redial().is_some(), "premise: scheduled");
+        assert_eq!(
+            core.stop().await,
+            StopOutcome::Drained,
+            "a task outlived the stop"
+        );
+        run_until(began, secs(3_600)).await;
+        assert_eq!(
+            (
+                dials_since(&dial, "drop.test", began),
+                dials_since(&dial, "inbox.test", began)
+            ),
+            (vec![Duration::ZERO], vec![Duration::ZERO]),
+            "a relay was dialled after the stop",
+        );
+    }
+
+    /// Every dial of both live pools goes to a fresh object, whatever path
+    /// makes it: a start, a re-dial, a circle subscribe, a foreground
+    /// re-anchor and a burst after a pause.
+    #[tokio::test(start_paused = true)]
+    async fn a_redial_never_dials_an_object_it_reused() {
+        pin_redial_jitter(Some(0));
+        REUSED_DIALS.set(0);
+        let dial = ScriptedDial::default()
+            .up_after("up.test", Duration::ZERO)
+            .closes_after("up.test", secs(3))
+            .refuses("refuse.test")
+            .up_after("new.test", Duration::ZERO)
+            .up_after("inbox.test", Duration::ZERO)
+            .closes_after("inbox.test", secs(4));
+        let (core, _dir) = dialling_through(&dial);
+        keep_rows(&core, &[0xaa, 0xbb]);
+        let began = tokio::time::Instant::now();
+        core.start(
+            &[circle_on(0xaa, &["up.test", "refuse.test"])],
+            &["wss://inbox.test".to_owned()],
+        )
+        .await
+        .expect("session starts");
+        run_until(began, secs(30)).await;
+        core.subscribe_circle(&circle_on(0xbb, &["new.test"]))
+            .await
+            .expect("the circle is subscribed");
+        let _ = core.resume_after_background(Claim::Foreground).await;
+        core.pause_subscriptions().await.expect("pause");
+        core.open_background_burst().await.expect("burst opens");
+        run_until(began, secs(120)).await;
+        let dials = ["up.test", "refuse.test", "new.test", "inbox.test"]
+            .map(|host| dial.dials_to(host).len());
+        assert!(
+            dials.iter().all(|n| *n >= 2),
+            "premise: every path dialled every relay it could: {dials:?}"
+        );
+        assert_eq!(
+            REUSED_DIALS.get(),
+            0,
+            "a dial went to an object used before"
+        );
+        let _ = core.stop().await;
+    }
+
+    /// An open rebuilds and dials a relay whose connection ended, and leaves
+    /// a connected one and one still connecting alone: told apart by the
+    /// dials each relay was made.
+    #[tokio::test(start_paused = true)]
+    async fn an_open_rebuilds_only_relays_whose_connection_ended() {
+        pin_redial_jitter(Some(0));
+        let dial = ScriptedDial::default()
+            .up_after("up.test", Duration::ZERO)
+            .up_after("drop.test", Duration::ZERO)
+            .closes_after("drop.test", secs(1))
+            .up_after("slow.test", secs(3_600));
+        let (core, _dir) = dialling_through(&dial);
+        keep_rows(&core, &[0xaa]);
+        let began = tokio::time::Instant::now();
+        core.start(
+            &[circle_on(0xaa, &["up.test", "drop.test", "slow.test"])],
+            &[],
+        )
+        .await
+        .expect("session starts");
+        run_until(began, secs(6)).await;
+        let dials = || ["up.test", "drop.test", "slow.test"].map(|host| dial.dials_to(host).len());
+        assert_eq!(
+            dials(),
+            [1, 1, 1],
+            "premise: one dial each before the re-anchor"
+        );
+
+        let _ = core.resume_after_background(Claim::Foreground).await;
+        assert_eq!(
+            dials(),
+            [1, 2, 1],
+            "a foreground re-anchor rebuilt a relay that was up or still connecting, or \
+             left one whose connection ended"
+        );
+
+        core.pause_subscriptions().await.expect("pause");
+        core.open_background_burst().await.expect("burst opens");
+        let [up, _, slow] = dials();
+        assert_eq!(
+            (up, slow),
+            (2, 2),
+            "a burst after a pause did not rebuild a relay the pause ended"
+        );
+        let _ = core.stop().await;
+    }
+
+    /// A pool that loses every relay while live says the network is back
+    /// once a re-dial reads one connected; a pause's own terminations, and
+    /// one relay flapping beside another that stays up, say nothing.
+    #[tokio::test(start_paused = true)]
+    async fn losing_every_relay_while_live_raises_network_back() {
+        pin_redial_jitter(Some(0));
+        let dial = ScriptedDial::default()
+            .up_after("a.test", Duration::ZERO)
+            .closes_after("a.test", secs(2))
+            .up_after("b.test", Duration::ZERO)
+            .closes_after("b.test", secs(2));
+        let (core, _dir) = dialling_through(&dial);
+        keep_rows(&core, &[0xaa]);
+        let began = tokio::time::Instant::now();
+        core.start(&[circle_on(0xaa, &["a.test", "b.test"])], &[])
+            .await
+            .expect("session starts");
+        run_until(began, secs(11)).await;
+        assert_eq!(core.repair.network_backs(), 0, "nothing came back yet");
+        run_until(began, secs(13)).await;
+        assert_eq!(
+            core.repair.network_backs(),
+            1,
+            "every relay lost while live and one back is one network return"
+        );
+        let _ = core.stop().await;
+
+        let dial = ScriptedDial::default()
+            .up_after("a.test", Duration::ZERO)
+            .closes_after("a.test", secs(2))
+            .up_after("b.test", Duration::ZERO);
+        let (core, _dir) = dialling_through(&dial);
+        keep_rows(&core, &[0xaa]);
+        let began = tokio::time::Instant::now();
+        core.start(&[circle_on(0xaa, &["a.test", "b.test"])], &[])
+            .await
+            .expect("session starts");
+        run_until(began, secs(13)).await;
+        core.pause_subscriptions().await.expect("pause");
+        core.open_background_burst().await.expect("burst opens");
+        run_until(began, secs(30)).await;
+        assert_eq!(
+            core.repair.network_backs(),
+            0,
+            "one relay flapping beside another, or a pause, was read as a network loss"
+        );
+        let _ = core.stop().await;
+    }
+
+    /// One pass of re-issues logs one line, its count bucketed and no relay
+    /// named: three circles' REQs on one re-dialled relay are not counted
+    /// out.
+    #[tokio::test(start_paused = true)]
+    async fn a_redials_reissues_log_one_bucketed_line_naming_no_relay() {
+        pin_redial_jitter(Some(0));
+        let dial = ScriptedDial::default()
+            .up_after("drop.test", Duration::ZERO)
+            .closes_after("drop.test", secs(8))
+            .up_after("one.test", Duration::ZERO)
+            .up_after("two.test", Duration::ZERO)
+            .up_after("three.test", Duration::ZERO);
+        let (core, _dir) = dialling_through(&dial);
+        keep_rows(&core, &[0xa1, 0xa2, 0xa3]);
+        let began = tokio::time::Instant::now();
+        let lines = crate::test_log::capture_log_lines(async {
+            core.start(
+                &[
+                    circle_on(0xa1, &["drop.test", "one.test"]),
+                    circle_on(0xa2, &["drop.test", "two.test"]),
+                    circle_on(0xa3, &["drop.test", "three.test"]),
+                ],
+                &[],
+            )
+            .await
+            .expect("session starts");
+            run_until(began, secs(20)).await;
+        })
+        .await;
+        assert_eq!(
+            dial.reqs_to("drop.test", began).await.len(),
+            6,
+            "premise: three REQs, each asked again after the re-dial"
+        );
+        let reissues: Vec<&String> = lines.iter().filter(|l| l.contains("re-issued")).collect();
+        assert_eq!(reissues.len(), 1, "one pass, one line: {reissues:?}");
+        assert!(
+            reissues[0].contains("2-4") && !reissues[0].contains(" 3 "),
+            "the count was not bucketed: {reissues:?}"
+        );
+        for line in &lines {
+            for needle in ["drop.test", "one.test", "two.test", "three.test", "wss://"] {
+                assert!(!line.contains(needle), "a line names a relay: {line}");
+            }
+            for byte in [0xa1_u8, 0xa2, 0xa3] {
+                assert!(
+                    !line.contains(&hex::encode([byte; 4])),
+                    "a line names a circle"
+                );
+            }
+        }
+        let _ = core.stop().await;
+    }
+
+    /// A relay flapping at the shortest re-dial still lets its circle be
+    /// marked caught up between re-dials: the silent-relay release comes
+    /// before the next re-issue forgets the mark.
+    #[tokio::test(start_paused = true)]
+    async fn a_relay_flapping_at_the_shortest_redial_still_lets_its_circle_catch_up() {
+        pin_redial_jitter(Some(-(i64::try_from(REDIAL_JITTER_SECS).expect("small"))));
+        let dial = ScriptedDial::default()
+            .up_after("flap.test", Duration::ZERO)
+            .closes_after("flap.test", secs(1));
+        let (core, _dir) = dialling_through(&dial);
+        keep_rows(&core, &[0xaa]);
+        let group =
+            <crate::nostr::mls::types::GroupId as crate::nostr::mls::types::GroupIdExt>::from_slice(
+                &[0xaa; 32],
+            );
+        let caught_up = || core.circle.session().caught_up_for_test(&group);
+        let began = tokio::time::Instant::now();
+        core.start(&[circle_on(0xaa, &["flap.test"])], &[])
+            .await
+            .expect("session starts");
+        // Dialled at 0, 8, 16 …: each connection drops after 1 s and is
+        // dialled again 7 s later; its REQ is released 5 s after it went out.
+        for (re_dialled, released) in [(8, 6), (16, 14), (24, 22)] {
+            run_until(began, secs(released)).await;
+            assert!(caught_up(), "not caught up at {released} s");
+            run_until(began, Duration::from_millis(re_dialled * 1_000 + 500)).await;
+            assert!(
+                !caught_up(),
+                "premise: the re-issue at {re_dialled} s forgot the mark"
+            );
+        }
+        assert_eq!(
+            dials_since(&dial, "flap.test", began),
+            [0, 8, 16, 24].map(secs)
+        );
+        let _ = core.stop().await;
+    }
+
+    /// Which removal a relay object meets after nostr-relay-pool's retry
+    /// would have orphaned its connection task.
+    #[derive(Debug, Clone, Copy)]
+    enum Removal {
+        Pause,
+        Stop,
+        LetGo,
+        Open,
+        Redial,
+    }
+
+    /// Leaves `host`'s object in `pool` as the pool's retry orphans one: its
+    /// connection task, woken by a termination, finishes closing while a
+    /// dial on the same object is under way, so it reads that dial's
+    /// `Connecting` — then the dial fails and the object reads `Terminated`.
+    /// With the retry on, the task now sleeps on it, unseen by any
+    /// `disconnect` (which returns early on `Terminated`), and dials again
+    /// whatever is done to the object; with it off, the task has exited.
+    async fn leave_as_the_retry_orphans(dial: &ScriptedDial, pool: &Client, host: &str) {
+        let relay = object(pool, host).await;
+        dial.hold_next_dial(host);
+        relay.disconnect();
+        let again = {
+            let relay = relay.clone();
+            tokio::spawn(async move { relay.try_connect(secs(60)).await })
+        };
+        // Yields, never sleeps: the clock stands until the task has decided.
+        while relay.status() != RelayStatus::Connecting {
+            tokio::task::yield_now().await;
+        }
+        dial.release_closes();
+        while relay.status() == RelayStatus::Connecting {
+            tokio::task::yield_now().await;
+        }
+        dial.release_dials();
+        assert!(again.await.expect("the dial ends").is_err());
+        assert_eq!(relay.status(), RelayStatus::Terminated);
+    }
+
+    /// No connection task outlives what the session does to its relay: a
+    /// pause, a stop, letting the relay go, an open's rebuild or a re-dial
+    /// of an object left as the pool's retry orphans one dials nothing more
+    /// in half an hour, beyond the one dial a rebuild makes.
+    async fn no_task_outlives(removal: Removal, inbox: bool) {
+        pin_redial_jitter(Some(-(i64::try_from(REDIAL_JITTER_SECS).expect("small"))));
+        let dial = ScriptedDial::default()
+            .up_after("orphan.test", Duration::ZERO)
+            .hold_closes("orphan.test")
+            .up_after("other.test", Duration::ZERO);
+        let (core, _dir) = dialling_through(&dial);
+        keep_rows(&core, &[0xaa, 0xbb]);
+        let (circles, inbox_relays) = if inbox {
+            (vec![], vec!["wss://orphan.test".to_owned()])
+        } else {
+            (
+                vec![
+                    circle_on(0xaa, &["orphan.test"]),
+                    circle_on(0xbb, &["other.test"]),
+                ],
+                vec![],
+            )
+        };
+        core.start(&circles, &inbox_relays)
+            .await
+            .expect("session starts");
+        let pool = if inbox { &core.inbox } else { &core.client };
+        leave_as_the_retry_orphans(&dial, pool, "orphan.test").await;
+
+        let at = tokio::time::Instant::now();
+        let before = dial.dials_to("orphan.test").len();
+        let rebuilt = match removal {
+            Removal::Pause => {
+                core.pause_subscriptions().await.expect("pause");
+                0
+            }
+            Removal::Stop => {
+                assert_eq!(core.stop().await, StopOutcome::Drained);
+                0
+            }
+            Removal::LetGo => {
+                core.unsubscribe_circle(&hex::encode([0xaa; 32]))
+                    .await
+                    .expect("the circle is unsubscribed");
+                0
+            }
+            Removal::Open => {
+                let _ = core.resume_after_background(Claim::Foreground).await;
+                1
+            }
+            Removal::Redial => 1,
+        };
+        run_until(at, secs(1_800)).await;
+        assert_eq!(
+            dial.dials_to("orphan.test").len() - before,
+            rebuilt,
+            "{removal:?} of an {} relay: a connection task dialled behind it",
+            if inbox { "inbox" } else { "engine" },
+        );
+        if rebuilt > 0 {
+            // An old task that dialled first would leave its own object in
+            // the pool, which the rebuild then skips: the dial count alone
+            // cannot tell the two apart.
+            let pool = if inbox { &core.inbox } else { &core.client };
+            assert_eq!(
+                object(pool, "orphan.test").await.stats().attempts(),
+                1,
+                "{removal:?}: the pool holds an object that dialled before the rebuild",
+            );
+        }
+        assert_eq!(core.unrequested_connections(), 0);
+        let _ = core.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_live_relay_dials_after_a_pause_whatever_its_task_was_doing() {
+        no_task_outlives(Removal::Pause, false).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_inbox_relay_dials_after_a_pause_whatever_its_task_was_doing() {
+        no_task_outlives(Removal::Pause, true).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_live_relay_dials_after_stop() {
+        no_task_outlives(Removal::Stop, false).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_inbox_relay_dials_after_stop() {
+        no_task_outlives(Removal::Stop, true).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_relay_let_go_dials_again() {
+        no_task_outlives(Removal::LetGo, false).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_rebuilt_relay_is_dialled_once_whatever_its_old_task_was_doing() {
+        no_task_outlives(Removal::Open, false).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_rebuilt_inbox_relay_is_dialled_once_whatever_its_old_task_was_doing() {
+        no_task_outlives(Removal::Open, true).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_redialled_relay_is_dialled_once_whatever_its_old_task_was_doing() {
+        no_task_outlives(Removal::Redial, false).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_redialled_inbox_relay_is_dialled_once_whatever_its_old_task_was_doing() {
+        no_task_outlives(Removal::Redial, true).await;
+    }
+
+    /// A monitor that fell behind its pool's notifications still has every
+    /// relay up re-issued what it lacks, and the pools read again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_monitor_that_falls_behind_still_has_every_connected_relay_asked() {
+        let _ = crate::relay::allow_ws_loopback_for_test();
+        let relay = nostr_relay_builder::MockRelay::run()
+            .await
+            .expect("mock relay starts");
+        let url = relay.url().await.to_string();
+        let client = build_engine_client();
+        register_live(&client, url.as_str()).await;
+        dial_fresh(&client).await;
+        client.wait_for_connection(SUBSCRIBE_CONNECT_WAIT).await;
+        let relay_url = RelayUrl::parse(&url).expect("the url parses");
+        let repair = Arc::new(RepairQueue::default());
+        let watch = RadioOffWatch {
+            radio_off: Arc::new(AtomicBool::new(false)),
+            repair: Arc::clone(&repair),
+            client: client.clone(),
+            cut: Arc::new(AtomicUsize::new(0)),
+        };
+        assert!(watch.is_up(&relay_url).await, "premise: the relay is up");
+        let (notify_tx, notify_rx) = broadcast::channel(1);
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        for _ in 0..3 {
+            let _ = notify_tx.send(MonitorNotification::StatusChanged {
+                relay_url: relay_url.clone(),
+                status: RelayStatus::Connecting,
+            });
+        }
+        let task = tokio::spawn(run_monitor(
+            notify_rx,
+            EventBus::new(),
+            Arc::new(AtomicBool::new(false)),
+            watch,
+            cancel_rx,
+        ));
+        while !notify_tx.is_empty() {
+            tokio::task::yield_now().await;
+        }
+        cancel_tx.send(true).expect("the monitor task holds it");
+        task.await.expect("the monitor task exits on cancel");
+        assert_eq!(repair.take_reconnected(), [relay_url]);
+        assert!(repair.take_pools_changed().is_some());
+        client.shutdown().await;
     }
 }

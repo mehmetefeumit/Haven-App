@@ -27,7 +27,9 @@
 #   1. ASSERT the drive delivered the lifecycle pause (`[b1] PAUSE_DELIVERED`)
 #      AND that the handoff completed (`[b1] HANDOFF_CONFIRMED`).
 #   2. ASSERT `[BackgroundTask] Initialized (… locationSharing=true)` PRESENT
-#      and `onStart FAILED` ABSENT.
+#      and `onStart FAILED` ABSENT; and (2b) that the session the pause
+#      released was taken by the cycle its prompt started, never left to the
+#      watchdog by a prompt that went unsent or met the session still held.
 #   3. ASSERT `Published to N/M due circle(s)` with N >= 1, WINDOWED to the
 #      handoff→hold-complete span and PARSED, never grepped.
 #   4. ASSERT the publishing PID equals the PID that handed off, and that the
@@ -46,6 +48,10 @@
 #      window, at least one of them driven by a platform delivery, and every
 #      such delivery at least 90 % of the registered-interval floor after the
 #      registration that asked for it.
+#   5/7. Both steps also hold every `registration re-aimed` marker to what it
+#      claims (`reaim_violations`): the re-aim after a delivery that came off
+#      its arm is the second kind of registration, after the recovery, that
+#      may ask under the steady-state floor, and only on that evidence.
 #   8. ASSERT the no-fix chain: with the platform's `fused` provider replaced by
 #      a test provider nothing ever gives a location to, and the device forced
 #      into DEEP IDLE, a `trigger=watchdog` cycle still publishes — from the
@@ -126,8 +132,9 @@
 #
 # A red during whose drive the Android system process restarted exits 75
 # (`B1-LANE-INFRA`, as in the B6 lane), never 1: the OS died under the app, so
-# no finding is a product one (`system_server_restarted`). Still a red. So does
-# a run whose emulator location stack never came up before the drive.
+# no finding is a product one (`system_server_restarted`, system-server-lib.sh).
+# Still a red. So does a run whose emulator location stack never came up before
+# the drive.
 #
 # Usage:
 #   run-b1-fgs-publish.sh <apk> <target.dart>   run the lane (needs emulator-5554)
@@ -151,6 +158,10 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/logscan-gate.sh"
 # The fresh AVD's location switch and providers, up before the drive.
 # shellcheck source=tooling/e2e/ci/location-ready-lib.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/location-ready-lib.sh"
+# Whether system_server restarted across the drive, which `fail()` reports as
+# infrastructure.
+# shellcheck source=tooling/e2e/ci/system-server-lib.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/system-server-lib.sh"
 
 # location_provider_names — the providers `dumpsys location` lists, with their
 # `[mock]` state, and nothing else. The dump's `last location=` line is the
@@ -167,55 +178,6 @@ location_provider_names() {
 # (Security Rule 15).
 withhold_positions() {
   sed -E 's/(last( mock)? location=).*/\1<withheld>/'
-}
-
-# system_server_restarted <before> <after> — 0 (true) iff the Android system
-# process was RESTARTED between two `read_system_server_identity` reads, each
-# "<pid>|<start count>".
-#
-# CI run 44532048143: the drive delivered the pause, the app's platform thread
-# went silent, and ~95 s later the app logged `DeadSystemException`, its VM
-# service vanished, and a `dumpsys location` read a moment later listed only
-# the `passive` provider — a system_server still booting. The oracle then
-# blamed MapShell ("the handoff never completed") for the OS dying under it.
-#
-# Proof is a new process, never a log line: a changed pid, or a higher
-# `sys.system_server.start_count` (SystemServer.java increments it on every
-# start). `DeadSystemException` alone is NOT proof — the framework also throws
-# it for a FAILED_TRANSACTION on a small parcel, which binder-buffer exhaustion
-# in the APP can cause — and an unreadable read proves nothing either way.
-system_server_restarted() {
-  local before_pid before_count after_pid after_count
-  IFS='|' read -r before_pid before_count <<<"${1:-}"
-  IFS='|' read -r after_pid after_count <<<"${2:-}"
-  [[ "${before_pid}" =~ ^[0-9]+$ ]] || return 1
-  if [[ "${before_count}" =~ ^[0-9]+$ && "${after_count}" =~ ^[0-9]+$ ]] \
-     && (( after_count > before_count )); then
-    return 0
-  fi
-  [[ "${after_pid}" =~ ^[0-9]+$ ]] && (( after_pid != before_pid ))
-}
-
-# read_system_server_identity — "<pid>|<start count>" from the device in one
-# bounded round trip; either field is empty when it cannot be read.
-read_system_server_identity() {
-  # shellcheck disable=SC2016 # expanded by the device's shell, not this one
-  timeout "${SYSTEM_SERVER_READ_SECS}" adb -s "${DEVICE}" shell \
-    'echo "$(pidof system_server)|$(getprop sys.system_server.start_count)"' \
-    2>/dev/null | tr -d '\r' || true
-}
-
-# system_death_markers <file>... — the system-death markers present in the
-# captures, by fixed name only (never the matched line: Security Rule 15).
-# Evidence printed beside an infrastructure verdict, never the verdict itself.
-system_death_markers() {
-  local marker
-  for marker in 'WATCHDOG KILLING SYSTEM PROCESS' 'FATAL EXCEPTION IN SYSTEM PROCESS' \
-                'DeadSystemException'; do
-    if LC_ALL=C grep -aqF -- "${marker}" "$@" 2>/dev/null; then
-      echo "${marker}"
-    fi
-  done
 }
 
 # ---------------------------------------------------------------------------
@@ -260,6 +222,23 @@ readonly AWK_TS_FN='
         + sec[1] + sec[2] / 10 ^ length(sec[2])
     }'
 
+# Seconds out of `registration armed (Ns, fix …)` — what the platform was ASKED
+# for, which is the only thing a 90 % floor can honestly be taken of. `-1` when
+# the suffix is neither that nor the `(Ns)` older builds printed. One copy, for
+# every reader of the arm line.
+readonly AWK_ARM_SECS_FN='
+    function arm_secs(line,   i, rest, j, tok) {
+      i = index(line, "registration armed (")
+      if (i == 0) return -1
+      rest = substr(line, i + 20)
+      j = index(rest, "s")
+      if (j == 0) return -1
+      tok = substr(rest, 1, j - 1)
+      if (tok !~ /^[0-9]+$/) return -1
+      if (substr(rest, j + 1) !~ /^(\)|, fix (none|-?[0-9]+s)\))/) return -1
+      return tok + 0
+    }'
+
 readonly LOCATION_CONSTANTS_SRC="${REPO_ROOT}/haven/lib/src/constants/location.dart"
 
 # Read `const Duration <name> = Duration(seconds: N);` out of the Dart source.
@@ -297,7 +276,9 @@ if ! PUBLISH_MIN_INTERVAL_SECS="$(dart_duration_secs kLocationPublishMinInterval
    || ! WATCHDOG_PERIOD_SECS="$(dart_duration_secs kBackgroundRepeatInterval)" \
    || ! FIRST_DELIVERY_WAIT_SECS="$(dart_duration_secs kFirstDeliveryWait)" \
    || ! PLATFORM_MIN_INTERVAL_SECS="$(dart_duration_secs kMinFixRequestInterval)" \
-   || ! ONE_SHOT_TIMEOUT_SECS="$(dart_duration_secs kOneShotLocationTimeout)"
+   || ! ONE_SHOT_TIMEOUT_SECS="$(dart_duration_secs kOneShotLocationTimeout)" \
+   || ! REGISTRATION_SLACK_SECS="$(dart_duration_secs kRegistrationSlack)" \
+   || ! FIX_HORIZON_SECS="$(dart_duration_secs kBackgroundFixHorizon)"
 then
   echo "run-b1-fgs-publish.sh: could not read the publish-cadence constants from \
 ${LOCATION_CONSTANTS_SRC}. The declarations moved or changed shape, so every bound \
@@ -307,6 +288,7 @@ fi
 readonly PUBLISH_MIN_INTERVAL_SECS FIX_LEAD_SECS WAKE_LOCK_MAX_AGE_SECS
 readonly PUBLISH_MAX_INTERVAL_SECS WATCHDOG_PERIOD_SECS FIRST_DELIVERY_WAIT_SECS
 readonly ONE_SHOT_TIMEOUT_SECS PLATFORM_MIN_INTERVAL_SECS
+readonly REGISTRATION_SLACK_SECS FIX_HORIZON_SECS
 
 # The floor on the FGS's registered interval once it has published.
 #
@@ -330,6 +312,14 @@ readonly ONE_SHOT_TIMEOUT_SECS PLATFORM_MIN_INTERVAL_SECS
 # published >= 62 s"); the oracle below now says it too, attributed per sample,
 # instead of asserting the specialisation everywhere and calling a correct
 # recovery a regression.
+#
+# A RE-AIM (`registration re-aimed`, then its arm, in one `trigger=delivery`
+# cycle) does not follow a publish either. The registration delivered a fix more
+# than kRegistrationSlack after its arm, too early to serve the circle, and the
+# platform measures its next delivery from that fix — so the FGS re-asks for
+# the SAME aim from there, down to the platform floor. It may be armed under
+# this floor on the same terms, and only on what the capture proves about the
+# delivery it follows (`reaim_violations`).
 readonly MIN_FIX_INTERVAL_SECS=$((PUBLISH_MIN_INTERVAL_SECS - FIX_LEAD_SECS))
 
 # The floor on the spacing between a registration and the delivery it produces:
@@ -360,7 +350,9 @@ readonly MIN_FIX_INTERVAL_SECS=$((PUBLISH_MIN_INTERVAL_SECS - FIX_LEAD_SECS))
 # own `registration armed (Ns, fix -Ms)` line (see
 # `delivery_gaps_after_registration`), and never above this constant: a
 # recovery is held to what the steady state is held to, lowered only where its
-# anchor or its shorter ask puts the constant out of reach.
+# anchor or its shorter ask puts the constant out of reach. A RE-AIM is measured
+# the same way: it is asked from the delivery it follows, and its line carries
+# that fix's age.
 #
 # The age is that of the newest fix the FGS itself held. A location the
 # platform obtained for another client, or one a restarted provider reported,
@@ -438,6 +430,13 @@ readonly MARK_LOCSHARING_OK='locationSharing=true'
 # weakening: both prove the same thing, at the two points it can legitimately
 # happen. It is also where the proof window opens (`proof_window_opener`).
 readonly MARK_SESSION_ACQUIRED='[BackgroundTask] session acquired'
+# MapShell's own record that the session its pause released is free, printed
+# just before it prompts the FGS's first cycle, and the reclaim's refusal,
+# which a cycle that finds the session held ends on. Step (2b) reads both. MUST
+# match map_shell.dart and background_location_task.dart VERBATIM; pinned there
+# by `map_shell_pause_start_test.dart` and `background_session_hand_back_test.dart`.
+readonly MARK_PROMPT_FREE='[MapShell] handoff: session free=true'
+readonly MARK_RECLAIM_DECLINED='[BackgroundTask] reclaim: declined'
 readonly MARK_PUBLISHED_PREFIX='[BackgroundTask] Published to '
 readonly MARK_CYCLE_FAILED='[BackgroundTask] Publish cycle FAILED'
 readonly MARK_ONDESTROY='[BackgroundTask] onDestroy'
@@ -533,6 +532,15 @@ readonly MARK_COLD_IN_HAND='[BackgroundTask] cold fix: in hand'
 # so the registration that produced a delivery is the one logged in the cycle
 # BEFORE it.
 readonly MARK_REG_ARMED='[BackgroundTask] registration armed ('
+# Printed immediately before the arm of a registration re-aimed because its
+# predecessor delivered a fix more than kRegistrationSlack after ITS arm, in the
+# same `trigger=delivery` cycle: `(delivered Ns after the arm)`, N whole seconds
+# on the FGS's own clock. It makes that one arm a `re-aimed` one for steps 5 and
+# 7, and `reaim_violations` holds it to the delivery it claims. MUST match
+# background_location_task.dart VERBATIM; pinned there by
+# `background_location_task_delivery_cycle_test.dart`.
+readonly MARK_REAIMED='[BackgroundTask] registration re-aimed ('
+readonly ARMED_BY_REAIM='re-aimed'
 # The drive prints this, then waits for BARRIER_FILE, before it mounts anything
 # that can hold a platform location registration (see the barrier driver in
 # Phase 4). MUST match `kBroadcastBarrierAwaitMarker` and
@@ -627,6 +635,68 @@ proof_window_opener() {
   else
     printf '%s\n' "${MARK_HANDOFF_OK}"
   fi
+}
+
+# Why the FGS's first `session acquired` after `[b1] PAUSE_DELIVERED` came from
+# a cycle the pause did not prompt, for step (2b), with <ms> measured from the
+# pause:
+#
+#   DECLINED|<reason>|<ms>  the prompted cycle met the session held and
+#                           declined, and a later cycle took it (the 69 s
+#                           first publish this step was added for);
+#   UNPROMPTED|<ms>         MapShell never reported the session free, so it
+#                           prompted nothing and a later cycle took it.
+#
+# Nothing when the prompted cycle acquired, when nothing was acquired after
+# the pause (the FGS took the session at `onStart`), or when a prompt was sent
+# and the cycle that took the session was one already running, which drops a
+# prompt. MapShell's line is looked for to the end of the capture: a cycle that
+# starts between the release and the wait's answer takes the session before
+# the line is written. A decline belongs to the latest `cycle trigger=` line
+# before it: cycles are single-flight. The reason is Haven's own fixed text,
+# kept to letters and spaces.
+handoff_prompt_verdict() {
+  awk -v p="${MARK_PAUSE}" -v t="${MARK_TRIGGER_ANY}" -v f="${MARK_PROMPT_FREE}" \
+      -v d="${MARK_RECLAIM_DECLINED}" -v a="${MARK_SESSION_ACQUIRED}" "${AWK_TS_FN}"'
+    BEGIN { split("31 28 31 30 31 30 31 31 30 31 30 31", mlen, " ") }
+    !paused { if (index($0, p)) { paused = 1; t0 = ts($1, $2) }; next }
+    index($0, f) { prompted = 1; next }
+    acquired { next }
+    index($0, t) {
+      trig = substr($0, index($0, t) + length(t)); sub(/[^a-z-].*$/, "", trig)
+      next
+    }
+    index($0, d) && trig == "paused-signal" && reason == "" {
+      reason = substr($0, index($0, d) + length(d))
+      gsub(/[^A-Za-z ]/, "", reason); sub(/^ +/, "", reason); sub(/ +$/, "", reason)
+      next
+    }
+    index($0, a) {
+      if (trig == "paused-signal") exit
+      acquired = 1
+      ms = int((ts($1, $2) - t0) * 1000 + 0.5)
+    }
+    END {
+      if (!acquired) exit
+      if (reason != "") print "DECLINED|" reason "|" ms
+      else if (!prompted) print "UNPROMPTED|" ms
+    }
+  ' "$1" 2>/dev/null || true
+}
+
+# Whole seconds from <window>'s first successful publish to `[b1] HOLD_COMPLETE`
+# in <capture>; nothing when either is missing. Step 7's context for a window
+# with one publish: a hold shorter than one kLocationPublishMaxInterval past it
+# was not owed a second.
+hold_after_first_publish_secs() {
+  local capture="$1" window="$2" first
+  first="$(first_successful_publish_line "${window}")"
+  [[ -n "${first}" ]] || return 0
+  awk -v f="${first}" -v h="${MARK_HOLD_DONE}" "${AWK_TS_FN}"'
+    BEGIN { split("31 28 31 30 31 30 31 31 30 31 30 31", mlen, " ") }
+    !seen { if ($0 == f) { seen = 1; t0 = ts($1, $2) }; next }
+    index($0, h) { printf "%d\n", int(ts($1, $2) - t0); exit }
+  ' "${capture}" 2>/dev/null || true
 }
 
 # Print the PID column of the first line containing <marker>.
@@ -967,30 +1037,38 @@ sample_trigger_context() {
 # step 5's sub-62 s carve-out has to key on. A registration OUTLIVES the cycle
 # that armed it: `registrationIsAligned` keeps an aim that has not moved, so a
 # recovery's ~39 s request is still the live one while later `trigger=delivery`
-# cycles come and go — and a delivery more than
-# `kBackgroundFixHorizon - kBackgroundFixLeadTime` before the aim publishes
-# nothing and re-arms nothing. The red capture has exactly that shape at a
-# harmless 128 s (`armed (128s)` 04:03:48, an early `trigger=delivery` 04:04:53,
-# no re-arm); at 39 s, attributing by proximity would call a CORRECT recovery a
+# cycles come and go, and a delivery within kRegistrationSlack of its arm
+# publishes nothing and re-arms nothing. Run 35950857266's capture had a later,
+# off-arm shape at 128 s (`armed (128s)` 04:03:48, an early `trigger=delivery`
+# 04:04:53, no re-arm) — not harmless: kept, that registration next delivers a
+# whole interval after the early fix, and the PR #112/#113 runs went red on it.
+# The FGS now re-aims there (MARK_REAIMED); within the slack it still keeps the
+# request, and at 39 s attributing by proximity would call a CORRECT recovery a
 # floor breach on every sample after it.
 #
 # Same mechanics as `delivery_gaps_after_registration`'s `armed_by`, so the two
-# cannot drift: `cur` tracks the announcing cycle, an arm snapshots it, and
-# `[BackgroundTask] onStart` resets both because a registration dies with its
-# FGS instance.
+# cannot drift: `cur` tracks the announcing cycle, an arm snapshots it — as
+# `re-aimed` when a re-aim marker came before it in the SAME cycle, never one
+# from an earlier cycle — and `[BackgroundTask] onStart` resets them all,
+# because a registration dies with its FGS instance.
 sample_armed_by() {
   awk -v tag="${SAMPLE_STAMP}" -v m='[BackgroundTask] cycle trigger=' \
-      -v am='[BackgroundTask] registration armed (' '
-    index($0, "[BackgroundTask] onStart") { cur = ""; armed_by = ""; next }
+      -v am='[BackgroundTask] registration armed (' -v rm="${MARK_REAIMED}" \
+      -v ra="${ARMED_BY_REAIM}" '
+    index($0, "[BackgroundTask] onStart") {
+      cur = ""; armed_by = ""; reaim = 0; next
+    }
     {
       i = index($0, m)
       if (i > 0) {
         cur = substr($0, i + length(m))
         sub(/[ \t\r].*$/, "", cur)
+        reaim = 0
         next
       }
     }
-    index($0, am) { armed_by = cur; next }
+    index($0, rm) { reaim = 1; next }
+    index($0, am) { armed_by = reaim ? ra : cur; reaim = 0; next }
     {
       i = index($0, tag)
       if (i > 0) {
@@ -1074,7 +1152,10 @@ successful_publish_count() {
 # 34511084722's finding a finding: there a delivery-driven cycle armed 40 s
 # through the overdue-planning defect and the platform delivered at 45 s, and a
 # floor taken of the interval the FGS asked for would have called that healthy.
-# `ASK` replaces the second field when the suffix cannot be parsed — the caller
+# The one other arm that is not a steady-state one is a RE-AIM (MARK_REAIMED,
+# then its arm, in one cycle), reported as `re-aimed` in the third field and
+# measured as a recovery is — and only after `reaim_violations` has held the
+# marker to the delivery it claims. `ASK` replaces the second field when the suffix cannot be parsed — the caller
 # fails on it, because a floor it cannot compute is not a floor it may skip. The
 # fourth is `none` when the FGS held no fix and `-` when the line carries no
 # `fix` field at all (an older build).
@@ -1083,22 +1164,8 @@ successful_publish_count() {
 delivery_gaps_after_registration() {
   local windowfile="$1" logfile="$2" open
   open="$(proof_window_opener "${logfile}")"
-  awk -v open="${open}" "${AWK_TS_FN}"'
-    # Seconds out of `registration armed (Ns, fix …)` — what the platform was
-    # ASKED for, which is the only thing the 90 % floor can honestly be taken
-    # of. `-1` when the suffix is neither that nor the `(Ns)` older builds
-    # printed.
-    function arm_secs(line,   i, rest, j, tok) {
-      i = index(line, "registration armed (")
-      if (i == 0) return -1
-      rest = substr(line, i + 20)
-      j = index(rest, "s")
-      if (j == 0) return -1
-      tok = substr(rest, 1, j - 1)
-      if (tok !~ /^[0-9]+$/) return -1
-      if (substr(rest, j + 1) !~ /^(\)|, fix (none|-?[0-9]+s)\))/) return -1
-      return tok + 0
-    }
+  awk -v open="${open}" -v rm="${MARK_REAIMED}" -v ra="${ARMED_BY_REAIM}" \
+      "${AWK_TS_FN}${AWK_ARM_SECS_FN}"'
     # How long before the arm the newest fix the FGS held was taken, in ms,
     # out of `fix -Ns`: the anchor the platform measures the first delivery
     # from (MIN_DELIVERY_GAP_SECS). `none` when it held no fix, `0` for a fix
@@ -1128,7 +1195,7 @@ delivery_gaps_after_registration() {
     FILENAME == ARGV[1] && opened { next }
     index($0, "[BackgroundTask] onStart") {
       armed = -1; armed_ask = -1; armed_by = "none"; armed_age = "-"
-      cur = "none"; next
+      cur = "none"; reaim = 0; next
     }
     # Both files feed this: the cycle that armed a registration is whichever one
     # announced itself last before it, and for the handoff registration that
@@ -1136,6 +1203,7 @@ delivery_gaps_after_registration() {
     index($0, "[BackgroundTask] cycle trigger=") {
       cur = substr($0, index($0, "cycle trigger=") + 14)
       sub(/[ \t\r].*$/, "", cur)
+      reaim = 0
       if (FILENAME != ARGV[1]) {
         if (cur == "delivery") {
           pending = ts($1, $2); pending_arm = armed; pending_ask = armed_ask
@@ -1146,8 +1214,11 @@ delivery_gaps_after_registration() {
       }
       next
     }
+    # A re-aim is bound to the arm of its own cycle, and to no later one.
+    index($0, rm) { reaim = 1; next }
     index($0, "[BackgroundTask] registration armed (") {
-      armed = ts($1, $2); armed_ask = arm_secs($0); armed_by = cur
+      armed = ts($1, $2); armed_ask = arm_secs($0)
+      armed_by = reaim ? ra : cur; reaim = 0
       armed_age = arm_fix_age($0); next
     }
     FILENAME == ARGV[1] { next }
@@ -1164,6 +1235,167 @@ delivery_gaps_after_registration() {
       pending = -1
     }
   ' "${logfile}" "${windowfile}" 2>/dev/null || true
+}
+
+# Every way a `registration re-aimed` marker can be false, one line each, over
+# <capture> up to the window and then <window> (as `delivery_gaps_after_registration`
+# reads them, so a marker the capture holds before the window is held too).
+#
+# The marker licenses the arm after it in the same cycle to ask under the
+# steady-state floor (steps 5 and 7), so it has to be earned by the capture
+# itself, never by the line's say-so:
+#
+#   O2 TRIGGER/NOARM/LOWER/UPPER  only in a `trigger=delivery` cycle, after an
+#      arm in its own FGS instance, starting no sooner than kRegistrationSlack
+#      after that arm (less 1 s: whole-second asks and logcat's print order) —
+#      the predicate the FGS itself applies — and while that arm's aim was
+#      still more than kRegistrationSlack away (plus 1 s): a delivery later
+#      than that finds the circle due inside the horizon, which moves the aim.
+#      Known, improbable and left red: a mid-cycle fix dropped as not due, then
+#      a failed publish's retry aim within the slack of it (or a duplicated
+#      paused-signal) re-aims outside a delivery cycle — TRIGGER/LOWER/UPPER.
+#   O3 PUBLISHED  the cycle publishes nothing. A re-aim keeps an aim nothing in
+#      the cycle moved; with the lane's ONE circle a publish always moves it.
+#      (With several, a burst that defers a circle due at the kept aim
+#      legitimately re-aims while publishing — host-tested, not this lane's.)
+#   O4 LOOP  two markers with neither a publish nor a fix-stream disturbance
+#      between them: the delivery a re-aim buys serves the due, and only a new
+#      reap can make its successor early again.
+#   O6 KEPT  the converse, and what makes a revert of the re-aim a red of its
+#      own rather than a window that happened to hold one publish: a
+#      `trigger=delivery` cycle more than kRegistrationSlack (plus 1 s) after
+#      the live arm that published nothing, re-armed nothing and printed no
+#      marker kept a registration the platform now measures from that
+#      delivery. The PR #112/#113 shape. A cycle still running when the input
+#      ends is judged only once kBackgroundFixHorizon has passed: the FGS arms
+#      inside the horizon's surplus of the delivery that started it.
+#   GRAMMAR  a marker that does not read `(delivered <N>s after the arm)`.
+#
+# What the lane cannot see, and the host tests are the proof of: the re-aim's
+# ask measured from the delivery — `nextFixRequestInterval`'s anchor in
+# background_fix_request_test.dart, and the handler passing it in the delivery
+# cycle test's first re-aim case, whose plan runs 6 s after its delivery — and
+# the predicate read on the FGS's clock rather than the fix's (its skew case):
+# a skewed clock and a 1 s latency both look the same here.
+#
+# Output: `<code>|<a>|<b>|<line>`, nothing when every marker holds.
+_reaim_findings() {
+  local windowfile="$1" logfile="$2" open
+  open="$(proof_window_opener "${logfile}")"
+  awk -v open="${open}" -v rm="${MARK_REAIMED}" -v hold="${MARK_HOLD_DONE}" \
+      -v slack="${REGISTRATION_SLACK_SECS}" -v horizon="${FIX_HORIZON_SECS}" \
+      -v err="${MARK_FIX_STREAM_ERROR}" -v closed="${MARK_FIX_STREAM_CLOSED}" \
+      "${AWK_TS_FN}${AWK_ARM_SECS_FN}"'
+    function ms(d) { return int(d * 1000 + 0.5) }
+    # <mode>: 1 the next cycle started, 0 the input ended, -1 a new FGS
+    # instance (its predecessor never finished, so nothing is judged KEPT).
+    function finish(mode) {
+      if (!cyc) return
+      if (marked && published) print "PUBLISHED|||" cline
+      if (mode >= 0 && cur == "delivery" && !marked && !armed && !published \
+          && carm >= 0 && (mode == 1 || end_ts - cstart > horizon) \
+          && cstart - carm > slack + 1)
+        print "KEPT|" ms(cstart - carm) "||" cline
+      cyc = 0
+    }
+    BEGIN {
+      split("31 28 31 30 31 30 31 31 30 31 30 31", mlen, " ")
+      arm = -1; ask = -1; cyc = 0; open_marker = 0; end_ts = -1
+    }
+    FILENAME == ARGV[1] && index($0, open) { opened = 1 }
+    FILENAME == ARGV[1] && opened {
+      if (end_ts < 0 && index($0, hold)) end_ts = ts($1, $2)
+      next
+    }
+    { now = ts($1, $2); last_ts = now }
+    index($0, "[BackgroundTask] onStart") {
+      finish(-1); arm = -1; ask = -1; cur = ""; open_marker = 0; next
+    }
+    index($0, "[BackgroundTask] cycle trigger=") {
+      finish(1)
+      cur = substr($0, index($0, "cycle trigger=") + 14)
+      sub(/[ \t\r].*$/, "", cur)
+      cyc = 1; cstart = now; carm = arm; cask = ask; cline = $0
+      marked = 0; armed = 0; published = 0
+      next
+    }
+    index($0, rm) {
+      text = substr($0, index($0, rm))
+      sub(/\r$/, "", text)
+      marked = 1
+      if (text !~ /^\[BackgroundTask\] registration re-aimed \(delivered [0-9]+s after the arm\)$/) {
+        print "GRAMMAR|||" $0
+        next
+      }
+      if (!cyc || cur != "delivery") print "TRIGGER|" (cyc ? cur : "none") "||" $0
+      else if (carm < 0 || cask < 0) print "NOARM|||" $0
+      else {
+        if (cstart - carm < slack - 1) print "LOWER|" ms(cstart - carm) "||" $0
+        if (cstart - carm >= cask - slack + 1)
+          print "UPPER|" ms(cstart - carm) "|" cask "|" $0
+      }
+      if (open_marker) print "LOOP|||" $0
+      open_marker = 1
+      next
+    }
+    index($0, "[BackgroundTask] registration armed (") {
+      arm = now; ask = arm_secs($0); armed = 1; next
+    }
+    index($0, err) || index($0, closed) { open_marker = 0; next }
+    {
+      i = index($0, "Published to ")
+      if (i == 0) next
+      n = substr($0, i + 13); sub(/\/.*$/, "", n)
+      if (n + 0 >= 1) { published = 1; open_marker = 0 }
+    }
+    END {
+      if (end_ts < 0) end_ts = last_ts
+      finish(0)
+    }
+  ' "${logfile}" "${windowfile}" 2>/dev/null || true
+}
+
+# Prints one `FAIL:` line per finding of `_reaim_findings` and returns 1 if
+# there was any. Called by step 5 and by step 7, because each one relies on the
+# marker on its own.
+reaim_violations() {
+  local windowfile="$1" logfile="$2" rc=0 code a b line
+  while IFS='|' read -r code a b line; do
+    [[ -n "${code}" ]] || continue
+    rc=1
+    case "${code}" in
+      GRAMMAR) echo "FAIL: a '${MARK_REAIMED}' line does not read '(delivered \
+<seconds>s after the arm)': '${line}'. The marker's grammar changed; fix the parser \
+and its fixtures, never the bound." ;;
+      TRIGGER) echo "FAIL: a re-aim marker inside a 'trigger=${a}' cycle: '${line}'. \
+The FGS re-aims only on a NEW delivery that came off its arm, so only a \
+'${MARK_TRIGGER_DELIVERY#*trigger=}' cycle can print one." ;;
+      NOARM) echo "FAIL: a re-aim marker with no readable '${MARK_REG_ARMED}' before \
+it in its own FGS instance: '${line}'. The arm it claims the delivery came off cannot \
+be read from this capture." ;;
+      LOWER) echo "FAIL: a re-aim marker on a delivery only ${a} ms after the live \
+registration's arm, under kRegistrationSlack (${REGISTRATION_SLACK_SECS} s) less 1 s: \
+'${line}'. A delivery that close to its arm is the registration's own, and re-aiming on \
+it is the loop the slack breaks." ;;
+      UPPER) echo "FAIL: a re-aim marker on a delivery ${a} ms after an arm that asked \
+for ${b} s, within kRegistrationSlack (${REGISTRATION_SLACK_SECS} s) plus 1 s of its \
+aim: '${line}'. That delivery was not early — the circle was due inside the horizon, \
+so its aim moved and no re-aim was owed." ;;
+      PUBLISHED) echo "FAIL: a re-aim marker in a cycle that published: '${line}'. A \
+re-aim keeps an aim the cycle did not move, and with this lane's one circle a publish \
+always moves it — so the short arm after it is the delivery-armed defect, not a \
+re-aim." ;;
+      LOOP) echo "FAIL: two re-aim markers with no publish and no fix-stream error or \
+close between them: '${line}'. The delivery a re-aim buys serves the due it was aimed \
+at, so this is a re-aim loop at the platform floor." ;;
+      KEPT) echo "FAIL: a delivery-driven cycle ${a} ms after the live registration's \
+arm published nothing, re-armed nothing and printed no re-aim marker: '${line}'. The \
+platform measures that registration's next delivery from this one, so keeping it \
+leaves the circle to the watchdog — the shape of the PR #112/#113 reds, and what the \
+FGS's off-arm re-aim exists to prevent." ;;
+    esac
+  done < <(_reaim_findings "${windowfile}" "${logfile}")
+  return "${rc}"
 }
 
 # Why no sample could be placed after a marker. Samples on disk with no stamp
@@ -1208,6 +1440,8 @@ as before or after the handoff."
 registration oracle describes was never entered."
     return 1
   fi
+  # The re-aim carve-out below rests on the marker; it is earned here.
+  reaim_violations "${windowfile}" "${logfile}" || rc=1
   post_min="$(first_sample_after "${logfile}" "${pub_line}")"
   if [[ -z "${post_min}" ]]; then
     echo "FAIL: no power sample was taken after the first publish — \
@@ -1297,6 +1531,11 @@ registration's own duty cycle."
     # delivery-driven cycle that finds nothing due and re-arms nothing, and the
     # proximity reading would fail all of those samples on a correct build.
     #
+    # The re-aim after an off-arm delivery (`re-aimed`, MARK_REAIMED) asks
+    # for the remainder the same way, from the delivery it follows, and is
+    # carved out on the same terms — bound to the arm of its own cycle, and
+    # only once `reaim_violations` has held the marker to the capture.
+    #
     # Not carved out, and deliberately: a WATCHDOG re-aim on a suspect
     # registration with nothing due asks for the remainder too, and step 5 still
     # fails it. That is pre-existing (it is B6's second-failure path, which the
@@ -1304,19 +1543,20 @@ registration's own duty cycle."
     # is not this carve-out's to widen — see `docs/E2E_TROUBLESHOOTING.md`
     # failure mode 19.
     if (( ms > 0 && ms < MIN_FIX_INTERVAL_SECS * 1000 )) \
-       && [[ "${armed_by_at[${n}]:-none}" != "${MARK_TRIGGER_REARM}" ]]; then
+       && [[ "${armed_by_at[${n}]:-none}" != "${MARK_TRIGGER_REARM}" \
+             && "${armed_by_at[${n}]:-none}" != "${ARMED_BY_REAIM}" ]]; then
       echo "FAIL: sample ${n} shows a Haven location request at $((ms / 1000)) s, below \
 the ${MIN_FIX_INTERVAL_SECS} s floor (kLocationPublishMinInterval ${PUBLISH_MIN_INTERVAL_SECS} s \
 - kBackgroundFixLeadTime ${FIX_LEAD_SECS} s), armed by a \
 'trigger=${armed_by_at[${n}]:-none}' cycle: '${req}'. The FGS is asking the platform to \
 run GNSS faster than the publish cadence can ever use. (Only a '${MARK_TRIGGER_REARM}' \
-cycle may arm a request under this floor, and never under \
-${PLATFORM_MIN_INTERVAL_SECS} s.)"
+cycle, or a '${ARMED_BY_REAIM}' arm in the cycle that printed its marker, may arm a \
+request under this floor, and never under ${PLATFORM_MIN_INTERVAL_SECS} s.)"
       rc=1
     elif (( ms > 0 && ms < PLATFORM_MIN_INTERVAL_SECS * 1000 )); then
       echo "FAIL: sample ${n} shows a Haven location request at $((ms / 1000)) s, below \
 the kMinFixRequestInterval ${PLATFORM_MIN_INTERVAL_SECS} s platform floor: '${req}'. \
-Nothing licenses that — a recovery re-aim is bounded by the same floor \
+Nothing licenses that — a recovery or a re-aim is bounded by the same floor \
 (nextFixRequestInterval applies it last, so it wins over every other anchor)."
       rc=1
     fi
@@ -1541,6 +1781,8 @@ recovery_gaps() {
 assert_cadence_oracle() {
   local windowfile="$1" logfile="$2" rc=0 publishes gap ask by age measured=0
   local floor
+  # The re-aim floor below rests on the marker; it is earned here.
+  reaim_violations "${windowfile}" "${logfile}" || rc=1
   publishes="$(successful_publish_count "${windowfile}")"
   if (( publishes < 2 )); then
     echo "FAIL: only ${publishes} successful publish(es) in the proof window. The hold \
@@ -1566,11 +1808,12 @@ supposed to space it cannot be read from this capture at all."
     # constant and whose anchor is not the arm (see MIN_DELIVERY_GAP_SECS).
     # Attributed by the arming cycle, never by the interval: run 34511084722's
     # 40 s registration came from a delivery-driven cycle and its 45 s delivery
-    # must stay a failure.
+    # must stay a failure. A RE-AIM is the one other arm measured this way: it
+    # too re-asks for an aim that has not moved, from the fix it follows.
     floor=$(( MIN_DELIVERY_GAP_SECS * 1000 ))
-    if [[ "${by}" == "${MARK_TRIGGER_REARM}" ]]; then
+    if [[ "${by}" == "${MARK_TRIGGER_REARM}" || "${by}" == "${ARMED_BY_REAIM}" ]]; then
       if [[ "${ask}" == "ASK" || "${age}" == "-" ]]; then
-        echo "FAIL: a recovery '${MARK_REG_ARMED}' line in the window does not read \
+        echo "FAIL: a '${by}' '${MARK_REG_ARMED}' line in the window does not read \
 '(<seconds>s, fix <offset>s|none)', so the interval its delivery must clear, or the \
 fix it is measured from, cannot be computed. The marker's grammar changed; fix the \
 parser and its fixtures, never the floor."
@@ -1591,8 +1834,8 @@ this capture."
       echo "FAIL: a delivery landed only $((gap / 1000)) s after a '${by}' cycle's \
 registration, under the $((floor / 1000)) s floor. In the steady state that floor is \
 ${MIN_DELIVERY_GAP_SECS} s (90 % of ${MIN_FIX_INTERVAL_SECS} s); on a \
-'${MARK_TRIGGER_REARM}' registration it is 90 % of the interval that registration asked \
-for, less the age of the fix it followed, where that is lower. The FGS is being woken \
+'${MARK_TRIGGER_REARM}' or '${ARMED_BY_REAIM}' registration it is 90 % of the interval \
+that registration asked for, less the age of the fix it followed, where that is lower. The FGS is being woken \
 by something other than its own registered interval."
       rc=1
     fi
@@ -2299,7 +2542,7 @@ run_self_test() {
   # Pinned by EQUALITY, never by a floor: the run used to end with a hard-coded
   # "all N fixtures passed" and no counter, so deleting a case left the message
   # — and the exit code — untouched. Mirrors check_android_location_power.sh.
-  local -r SELF_TEST_FIXTURES=150
+  local -r SELF_TEST_FIXTURES=166
   local tmp fail=0 checked=0 got
   tmp="$(mktemp -d)"
   # shellcheck disable=SC2064
@@ -2629,12 +2872,14 @@ minUpdateDistance 1.0, got '${got}'" >&2
   ' "${tmp}/power.ok.log" > "${tmp}/power.rearm.log"
   _cut_window power.rearm
 
-  # THE SHAPE PROXIMITY GETS WRONG (the red capture's own, at a harmless 128 s).
-  # ONE recovery, which arms before sample 3 and is then KEPT: a delivery that
-  # lands more than `kBackgroundFixHorizon - kBackgroundFixLeadTime` before the
-  # aim finds nothing due, publishes nothing and re-arms nothing, because
-  # `registrationIsAligned` holds. Samples 4-5 are therefore taken DURING a
-  # `trigger=delivery` cycle while the live request is still the recovery's.
+  # THE SHAPE PROXIMITY GETS WRONG. ONE recovery, which arms before sample 3 and
+  # is then KEPT: a delivery within kRegistrationSlack of its arm finds nothing
+  # due, publishes nothing and re-arms nothing, because `registrationIsAligned`
+  # holds and the platform's anchor has not left the arm. Samples 4-5 are
+  # therefore taken DURING a `trigger=delivery` cycle while the live request is
+  # still the recovery's. (Later than the slack the FGS re-aims instead, and a
+  # kept registration there is the PR #112/#113 defect `reaim_violations`
+  # fails as KEPT — which is why this delivery sits 5 s after the arm.)
   #
   # Built on a base with NO delivery-driven cycles, because
   # `_fixture_delivery_cycle` arms one of its own — which would make the
@@ -2642,7 +2887,7 @@ minUpdateDistance 1.0, got '${got}'" >&2
   build_fixture_logcat "${tmp}/power.rearmkept.base.log" 0 "${d1_ok}" \
     "${d2_ok}" '04:42:45'
   awk -v er="${st_err}" -v re="${st_re}" -v ar="${st_arm}" \
-      -v dl='08-02 04:41:50.000  1111  1140 I flutter : [BackgroundTask] cycle trigger=delivery' '
+      -v dl='08-02 04:41:42.000  1111  1140 I flutter : [BackgroundTask] cycle trigger=delivery' '
     /SAMPLE 3$/ { print er; print re; print ar }
     /SAMPLE 4$/ { print dl }
     { print }
@@ -2789,11 +3034,10 @@ was running — the platform floor is not a cadence choice and no cycle may go u
   fi
 
   # (34e) THE ATTRIBUTION ITSELF. The recovery's 40 s request is still the live
-  #      one when a later delivery-driven cycle runs and re-arms nothing — the
-  #      red capture's own shape, harmless there only because the request was
-  #      128 s. Read by proximity, every sample after that delivery reports a
-  #      sub-${MIN_FIX_INTERVAL_SECS} s request on a 'delivery' cycle and a
-  #      CORRECT build reds.
+  #      one when a later delivery-driven cycle, within kRegistrationSlack of
+  #      the arm, runs and re-arms nothing. Read by proximity, every sample
+  #      after that delivery reports a sub-${MIN_FIX_INTERVAL_SECS} s request on
+  #      a 'delivery' cycle and a CORRECT build reds.
   _case
   if ! assert_registration_oracle "${tmp}/power.rearmkept.log" "${tmp}/samples.40" \
        "${tmp}/power.rearmkept.window" >/dev/null; then
@@ -2904,10 +3148,11 @@ ${WAKE_LOCK_MAX_AGE_SECS} s ceiling" >&2
     fail=1
   fi
 
-  # (44) A delivery that led to NO publish is not a cadence point. Inserted 35 s
-  #      before the second real one: counting it would measure the gap from the
-  #      wrong end and red a healthy run.
-  awk -v ins='08-02 04:42:00.000  1111  1140 I flutter : [BackgroundTask] cycle trigger=delivery' '
+  # (44) A delivery that led to NO publish is not a cadence point. Inserted 50 s
+  #      before the second real one, within kRegistrationSlack of the arm before
+  #      it (later, a kept registration is `reaim_violations`' KEPT): counting it
+  #      would measure the gap from the wrong end and red a healthy run.
+  awk -v ins='08-02 04:41:46.000  1111  1140 I flutter : [BackgroundTask] cycle trigger=delivery' '
     { print }
     index($0, "SAMPLE 4") { print ins }
   ' "${tmp}/power.ok.log" > "${tmp}/power.barren.log"
@@ -3458,6 +3703,264 @@ the provider was up throughout. Got: ${got}" >&2
         || "${got}" == *"neither errored nor closed"* ]]; then
     echo "SELF-TEST FAIL (71i): a window whose only disturbance was a CLOSED fix \
 stream was reported as undisturbed. Got: ${got}" >&2
+    fail=1
+  fi
+
+  # --- the off-arm re-aim, on the PR #112 run's shape ----------------------
+  # Its timeline, with this build's markers placed where the product puts them.
+  # Play services reaped the provider 19 s after a 151 s handoff arm; the
+  # recovery re-armed the 125 s remainder; the restarted provider measured that
+  # registration from the fix taken before the reap, so it delivered 103 s in,
+  # 22 s before the aim — nothing due inside the horizon, the aim unmoved, the
+  # registration KEPT, and the window closed on one publish. (96) is that run;
+  # the rest are the fixed product and every way its marker could lie.
+  local -r P_ONSTART='12-09 07:57:37.260  4210  4210 I flutter : [BackgroundTask] onStart (starter=TaskStarter.developer)'
+  local -r P_PAUSE='12-09 07:57:41.900  4210  4210 I flutter : [b1] PAUSE_DELIVERED pid=4210'
+  local -r P_TRIG_PAUSED='12-09 07:57:41.980  4210  4210 I flutter : [BackgroundTask] cycle trigger=paused-signal'
+  local -r P_ACQUIRED='12-09 07:57:42.200  4210  4210 I flutter : [BackgroundTask] session acquired'
+  local -r P_ARM_151='12-09 07:57:42.260  4210  4210 I flutter : [BackgroundTask] registration armed (151s, fix none)'
+  local -r P_PUB_HANDOFF='12-09 07:57:42.716  4210  4210 I flutter : [BackgroundTask] Published to 1/1 due circle(s) (1 eligible), fetched 1/1 circle(s).'
+  local -r P_HANDOFF='12-09 07:57:42.900  4210  4210 I flutter : [b1] HANDOFF_CONFIRMED'
+  local -r P_GMS_DEATH='12-09 07:58:01.714   517   590 I ActivityManager: Process com.google.android.gms.persistent (pid 1180) has died: fg  BFGS'
+  local -r P_STREAM_ERR='12-09 07:58:02.728  4210  4210 I flutter : [BackgroundTask] fix stream error: LocationServiceDisabledException'
+  local -r P_TRIG_REARM='12-09 07:58:07.731  4210  4210 I flutter : [BackgroundTask] cycle trigger=stream-error'
+  local -r P_ARM_125='12-09 07:58:07.793  4210  4210 I flutter : [BackgroundTask] registration armed (125s, fix -26s)'
+  local -r P_TRIG_D_EARLY='12-09 07:59:51.127  4210  4210 I flutter : [BackgroundTask] cycle trigger=delivery'
+  local -r P_REAIM='12-09 07:59:51.140  4210  4210 I flutter : [BackgroundTask] registration re-aimed (delivered 103s after the arm)'
+  local -r P_ARM_REAIM='12-09 07:59:51.141  4210  4210 I flutter : [BackgroundTask] registration armed (31s, fix 0s)'
+  local -r P_TRIG_D_REAIM='12-09 08:00:26.000  4210  4210 I flutter : [BackgroundTask] cycle trigger=delivery'
+  local -r P_ARM_NEXT='12-09 08:00:26.050  4210  4210 I flutter : [BackgroundTask] registration armed (128s, fix 0s)'
+  local -r P_PUB_D='12-09 08:00:26.500  4210  4210 I flutter : [BackgroundTask] Published to 1/1 due circle(s) (1 eligible), fetched 1/1 circle(s).'
+  local -r P_HOLD='12-09 08:01:02.000  4210  4210 I flutter : [b1] HOLD_COMPLETE'
+
+  # One line in that run's grammar: _p_line <hh:mm:ss.mmm> <message>.
+  _p_line() { printf '12-09 %s  4210  4210 I flutter : %s' "$1" "$2"; }
+  # The run up to the recovery's arm, then the given lines.
+  _p112() {
+    local name="$1"; shift
+    _real_capture "${name}" "${P_ONSTART}" "${P_PAUSE}" "${P_TRIG_PAUSED}" \
+      "${P_ACQUIRED}" "${P_ARM_151}" "${P_PUB_HANDOFF}" "${P_HANDOFF}" \
+      "${P_GMS_DEATH}" "${P_STREAM_ERR}" "${P_TRIG_REARM}" "${P_ARM_125}" "$@"
+  }
+  # Passes when <out> holds at least one `FAIL:` line and every one of them
+  # names <want>: the fixture breaks one clause, and only that one fires.
+  _only_finding() {
+    local id="$1" want="$2" out="$3" n bad
+    n="$(grep -c '^FAIL:' <<< "${out}" || true)"
+    bad="$(grep '^FAIL:' <<< "${out}" | grep -cvF -- "${want}" || true)"
+    if (( ${n:-0} == 0 || ${bad:-0} != 0 )); then
+      echo "SELF-TEST FAIL (${id}): expected only findings naming '${want}'. Got: ${out}" >&2
+      fail=1
+    fi
+  }
+  _cadence_only() {
+    _case
+    _only_finding "$1" "$3" "$(assert_cadence_oracle "${tmp}/$2.window" \
+      "${tmp}/$2.log" 2>&1 || true)"
+  }
+  _registration_only() {
+    _case
+    _only_finding "$1" "$4" "$(assert_registration_oracle "${tmp}/$2.log" \
+      "${tmp}/$3" "${tmp}/$2.window" 2>&1 || true)"
+  }
+
+  # (96) THE RUN ITSELF, and the product without the re-aim (M-REVERT): one
+  #      publish, no delivery-driven one — and, whatever the window happened to
+  #      hold, the kept registration is a finding of its own. A rule that read
+  #      "a Play-services process died, so this is infrastructure" would pass
+  #      it, and is exactly what this fixture exists to refuse.
+  _p112 reaim.red "${P_TRIG_D_EARLY}" "${P_HOLD}"
+  _case
+  got="$(assert_cadence_oracle "${tmp}/reaim.red.window" "${tmp}/reaim.red.log" \
+    2>&1 || true)"
+  if assert_cadence_oracle "${tmp}/reaim.red.window" "${tmp}/reaim.red.log" \
+       >/dev/null 2>&1 \
+     || [[ "${got}" != *"printed no re-aim marker"* ]]; then
+    echo "SELF-TEST FAIL (96): the PR #112 window — a delivery 103 s after its arm, \
+nothing re-armed, one publish — was not failed with the kept registration named. \
+Got: ${got}" >&2
+    fail=1
+  fi
+
+  # (96b) The fixed product: the marker, the re-aim at the floor from the early
+  #       fix, and the delivery it bought 34.9 s later, publishing. Measured as a
+  #       recovery is: 90 % of 31 s from a fix 0 s old is 27.9 s.
+  _p112 reaim.ok "${P_TRIG_D_EARLY}" "${P_REAIM}" "${P_ARM_REAIM}" \
+    "${P_TRIG_D_REAIM}" "${P_ARM_NEXT}" "${P_PUB_D}" "${P_HOLD}"
+  _case
+  got="$(delivery_gaps_after_registration "${tmp}/reaim.ok.window" \
+    "${tmp}/reaim.ok.log")"
+  if [[ "${got}" != "34859|31000|${ARMED_BY_REAIM}|0" ]] \
+     || ! assert_cadence_oracle "${tmp}/reaim.ok.window" "${tmp}/reaim.ok.log" \
+          >/dev/null; then
+    echo "SELF-TEST FAIL (96b): the fixed PR #112 window — a re-aim at 31 s, \
+delivered 34.9 s later — was not credited (paired as '${got}')" >&2
+    assert_cadence_oracle "${tmp}/reaim.ok.window" "${tmp}/reaim.ok.log" >&2 || true
+    fail=1
+  fi
+
+  # Step 5's half of the same claim: samples 4-5 show a 40 s request that a
+  # re-aim armed, in the cycle that printed its marker.
+  local -r S_D='08-02 04:41:00.000  1111  1140 I flutter : [BackgroundTask] cycle trigger=delivery'
+  local -r S_REAIM='08-02 04:41:00.010  1111  1140 I flutter : [BackgroundTask] registration re-aimed (delivered 52s after the arm)'
+  local -r S_ARM_40='08-02 04:41:00.020  1111  1140 I flutter : [BackgroundTask] registration armed (40s, fix 0s)'
+  awk -v d="${S_D}" -v r="${S_REAIM}" -v a="${S_ARM_40}" '
+    /SAMPLE 4$/ { print d; print r; print a }
+    { print }
+  ' "${tmp}/power.rearmkept.base.log" > "${tmp}/power.reaim.log"
+  _cut_window power.reaim
+  # (96b-5) …passes step 5.
+  _case
+  if ! assert_registration_oracle "${tmp}/power.reaim.log" "${tmp}/samples.40" \
+       "${tmp}/power.reaim.window" >/dev/null; then
+    echo "SELF-TEST FAIL (96b-5): a 40 s request armed by a re-aim, in the cycle \
+that printed its marker, was rejected under the ${MIN_FIX_INTERVAL_SECS} s floor" >&2
+    assert_registration_oracle "${tmp}/power.reaim.log" "${tmp}/samples.40" \
+      "${tmp}/power.reaim.window" >&2 || true
+    fail=1
+  fi
+
+  # (96c) O2's upper bound: a marker on a delivery 121.7 s after a 125 s arm —
+  #       within the slack of the aim, so the circle was due and the aim moved.
+  _p112 reaim.late "$(_p_line 08:00:09.500 '[BackgroundTask] cycle trigger=delivery')" \
+    "$(_p_line 08:00:09.510 '[BackgroundTask] registration re-aimed (delivered 121s after the arm)')" \
+    "$(_p_line 08:00:09.520 '[BackgroundTask] registration armed (31s, fix 0s)')" \
+    "$(_p_line 08:00:44.000 '[BackgroundTask] cycle trigger=delivery')" \
+    "$(_p_line 08:00:44.050 '[BackgroundTask] registration armed (128s, fix 0s)')" \
+    "$(_p_line 08:00:44.500 '[BackgroundTask] Published to 1/1 due circle(s) (1 eligible), fetched 1/1 circle(s).')" \
+    "${P_HOLD}"
+  _cadence_only 96c reaim.late 'was not early'
+
+  # (96d) O3: a marker in a cycle that published — the short arm after it is
+  #       the delivery-armed defect (70) pins, wearing the marker.
+  _p112 reaim.published "${P_TRIG_D_EARLY}" "${P_REAIM}" "${P_ARM_REAIM}" \
+    "$(_p_line 07:59:51.600 '[BackgroundTask] Published to 1/1 due circle(s) (1 eligible), fetched 1/1 circle(s).')" \
+    "${P_TRIG_D_REAIM}" "${P_ARM_NEXT}" "${P_PUB_D}" "${P_HOLD}"
+  _cadence_only 96d reaim.published 'in a cycle that published'
+
+  # (96e) O4: a second marker 6.9 s after the first re-aim, with no publish and
+  #       no disturbance between them — a re-aim loop at the platform floor.
+  _p112 reaim.loop "${P_TRIG_D_EARLY}" "${P_REAIM}" "${P_ARM_REAIM}" \
+    "$(_p_line 07:59:58.000 '[BackgroundTask] cycle trigger=delivery')" \
+    "$(_p_line 07:59:58.010 '[BackgroundTask] registration re-aimed (delivered 6s after the arm)')" \
+    "$(_p_line 07:59:58.011 '[BackgroundTask] registration armed (31s, fix 0s)')" \
+    "${P_TRIG_D_REAIM}" "${P_ARM_NEXT}" "${P_PUB_D}" "${P_HOLD}"
+  _cadence_only 96e reaim.loop 're-aim loop'
+
+  # (96f) The re-aim's delivery 26.9 s after it, under 90 % of its 31 s ask: a
+  #       wake the registration did not buy.
+  _p112 reaim.tight "${P_TRIG_D_EARLY}" "${P_REAIM}" "${P_ARM_REAIM}" \
+    "$(_p_line 08:00:18.000 '[BackgroundTask] cycle trigger=delivery')" \
+    "$(_p_line 08:00:18.050 '[BackgroundTask] registration armed (128s, fix 0s)')" \
+    "$(_p_line 08:00:18.500 '[BackgroundTask] Published to 1/1 due circle(s) (1 eligible), fetched 1/1 circle(s).')" \
+    "${P_HOLD}"
+  _cadence_only 96f reaim.tight "registration, under the"
+
+  # (96g) A re-aim is still bound by the platform floor.
+  _registration_only 96g power.reaim samples.30 'platform floor'
+
+  # (96h) THE CARVE-OUT MUST NOT LEAK, per arm. A valid re-aim elsewhere in the
+  #       capture licenses no other arm: run 34511084722's delivery-armed 40 s
+  #       request, after it, is still the finding (70) and (34c) make.
+  awk -v d="${S_D/04:41:00.000/04:40:20.000}" \
+      -v r="${S_REAIM/04:41:00.010/04:40:20.010}" \
+      -v a="${S_ARM_40/04:41:00.020/04:40:20.020}" \
+      -v d2="${S_D}" -v a2="${S_ARM_40}" \
+      -v p2='08-02 04:41:01.000  1111  1140 I flutter : [BackgroundTask] Published to 1/1 due circle(s) (1 eligible), fetched 1/1 circle(s).' '
+    /SAMPLE 3$/ { print d; print r; print a }
+    /SAMPLE 4$/ { print d2; print a2; print p2 }
+    { print }
+  ' "${tmp}/power.rearmkept.base.log" > "${tmp}/power.reaimleak.log"
+  _cut_window power.reaimleak
+  _registration_only 96h-5 power.reaimleak samples.40 \
+    "armed by a 'trigger=delivery' cycle"
+  local -r P_HOLD_LATE='12-09 08:01:40.000  4210  4210 I flutter : [b1] HOLD_COMPLETE'
+  _p112 reaim.leak "${P_TRIG_D_EARLY}" "${P_REAIM}" "${P_ARM_REAIM}" \
+    "${P_TRIG_D_REAIM}" "${P_ARM_NEXT}" "${P_PUB_D}" \
+    "$(_p_line 08:00:40.000 '[BackgroundTask] cycle trigger=delivery')" \
+    "$(_p_line 08:00:40.010 '[BackgroundTask] registration armed (40s, fix 0s)')" \
+    "$(_p_line 08:01:25.000 '[BackgroundTask] cycle trigger=delivery')" \
+    "$(_p_line 08:01:25.050 '[BackgroundTask] registration armed (100s, fix 0s)')" \
+    "$(_p_line 08:01:25.500 '[BackgroundTask] Published to 1/1 due circle(s) (1 eligible), fetched 1/1 circle(s).')" \
+    "${P_HOLD_LATE}"
+  _cadence_only 96h-7 reaim.leak "'delivery' cycle's registration"
+
+  # (96i) O2: a marker in a watchdog cycle. Only a NEW delivery can come off
+  #       its arm, so no other trigger can earn the carve-out.
+  _p112 reaim.watchdog "${P_TRIG_D_EARLY/trigger=delivery/trigger=watchdog}" \
+    "${P_REAIM}" "${P_ARM_REAIM}" "${P_TRIG_D_REAIM}" "${P_ARM_NEXT}" \
+    "${P_PUB_D}" "${P_HOLD}"
+  _cadence_only 96i reaim.watchdog "inside a 'trigger=watchdog' cycle"
+
+  # (96j) A marker whose grammar drifted fails as such, never as a skip.
+  _p112 reaim.drift "${P_TRIG_D_EARLY}" "${P_REAIM/103s/103 s}" "${P_ARM_REAIM}" \
+    "${P_TRIG_D_REAIM}" "${P_ARM_NEXT}" "${P_PUB_D}" "${P_HOLD}"
+  _cadence_only 96j reaim.drift 'grammar changed'
+
+  # (96k) O2's lower bound: a marker on a delivery 2.7 s after the arm. A fresh
+  #       registration's own first fix lands there, and re-aiming on it loops.
+  _p112 reaim.immediate "$(_p_line 07:58:10.500 '[BackgroundTask] cycle trigger=delivery')" \
+    "$(_p_line 07:58:10.510 '[BackgroundTask] registration re-aimed (delivered 2s after the arm)')" \
+    "$(_p_line 07:58:10.511 '[BackgroundTask] registration armed (31s, fix 0s)')" \
+    "$(_p_line 07:58:45.000 '[BackgroundTask] cycle trigger=delivery')" \
+    "$(_p_line 07:58:45.050 '[BackgroundTask] registration armed (128s, fix 0s)')" \
+    "$(_p_line 07:58:45.500 '[BackgroundTask] Published to 1/1 due circle(s) (1 eligible), fetched 1/1 circle(s).')" \
+    "${P_HOLD}"
+  _cadence_only 96k reaim.immediate "is the registration's own"
+
+  # (96l) The marker binds to the arm of ITS cycle only. One whose arm never
+  #       came (a stop between them) must not license a later watchdog's short
+  #       arm — on either step.
+  awk -v d="${S_D}" -v r="${S_REAIM}" \
+      -v w='08-02 04:41:20.000  1111  1140 I flutter : [BackgroundTask] cycle trigger=watchdog' \
+      -v a="${S_ARM_40/04:41:00.020/04:41:20.010}" '
+    /SAMPLE 4$/ { print d; print r; print w; print a }
+    { print }
+  ' "${tmp}/power.rearmkept.base.log" > "${tmp}/power.reaimorphan.log"
+  _cut_window power.reaimorphan
+  _registration_only 96l-5 power.reaimorphan samples.40 \
+    "armed by a 'trigger=watchdog' cycle"
+  _p112 reaim.orphan "${P_TRIG_D_EARLY}" "${P_REAIM}" \
+    "$(_p_line 07:59:55.000 '[BackgroundTask] cycle trigger=watchdog')" \
+    "$(_p_line 07:59:55.010 '[BackgroundTask] registration armed (40s, fix 0s)')" \
+    "$(_p_line 08:00:33.000 '[BackgroundTask] cycle trigger=delivery')" \
+    "$(_p_line 08:00:33.050 '[BackgroundTask] registration armed (128s, fix 0s)')" \
+    "$(_p_line 08:00:33.500 '[BackgroundTask] Published to 1/1 due circle(s) (1 eligible), fetched 1/1 circle(s).')" \
+    "${P_HOLD}"
+  _cadence_only 96l-7 reaim.orphan "'watchdog' cycle's registration"
+
+  # (96m) A re-aim whose delivery never came, the watchdog publishing in its
+  #       place: the cadence the re-aim exists to restore is not there.
+  _p112 reaim.nodelivery "${P_TRIG_D_EARLY}" "${P_REAIM}" "${P_ARM_REAIM}" \
+    "${P_TRIG_D_REAIM/trigger=delivery/trigger=watchdog}" "${P_ARM_NEXT}" \
+    "${P_PUB_D}" "${P_HOLD}"
+  _cadence_only 96m reaim.nodelivery 'not one publish in the window was delivery-driven'
+
+  # (96n) FALSE-RED GUARD. Two genuine disturbances: a re-aim, a second reap on
+  #       the re-aimed registration, its recovery delivered early in turn and
+  #       re-aimed again. The stream error between the two markers is what
+  #       separates them from a loop, and the second re-aim's delivery
+  #       publishes 36 s later, over 90 % of its 33 s ask.
+  _p112 reaim.twice "$(_p_line 07:59:00.000 '[BackgroundTask] cycle trigger=delivery')" \
+    "$(_p_line 07:59:00.010 '[BackgroundTask] registration re-aimed (delivered 52s after the arm)')" \
+    "$(_p_line 07:59:00.020 '[BackgroundTask] registration armed (73s, fix 0s)')" \
+    '12-09 07:59:10.000   517   590 I ActivityManager: Process com.google.android.gms.persistent (pid 1402) has died: fg  BFGS' \
+    "$(_p_line 07:59:11.010 '[BackgroundTask] fix stream error: LocationServiceDisabledException')" \
+    "$(_p_line 07:59:16.020 '[BackgroundTask] cycle trigger=stream-error')" \
+    "$(_p_line 07:59:16.050 '[BackgroundTask] registration armed (57s, fix -16s)')" \
+    "$(_p_line 07:59:40.000 '[BackgroundTask] cycle trigger=delivery')" \
+    "$(_p_line 07:59:40.010 '[BackgroundTask] registration re-aimed (delivered 23s after the arm)')" \
+    "$(_p_line 07:59:40.020 '[BackgroundTask] registration armed (33s, fix 0s)')" \
+    "$(_p_line 08:00:16.000 '[BackgroundTask] cycle trigger=delivery')" \
+    "$(_p_line 08:00:16.050 '[BackgroundTask] registration armed (128s, fix 0s)')" \
+    "$(_p_line 08:00:24.000 '[BackgroundTask] Published to 1/1 due circle(s) (1 eligible), fetched 1/1 circle(s).')" \
+    "${P_HOLD}"
+  _case
+  if ! assert_cadence_oracle "${tmp}/reaim.twice.window" "${tmp}/reaim.twice.log" \
+       >/dev/null; then
+    echo "SELF-TEST FAIL (96n): two re-aims separated by a second reap were failed \
+as a loop" >&2
+    assert_cadence_oracle "${tmp}/reaim.twice.window" "${tmp}/reaim.twice.log" >&2 || true
     fail=1
   fi
 
@@ -4445,56 +4948,13 @@ wait ${bound_at:-?}, kill ${kill_at:-?}, wait ${wait_at:-?}, read ${read_at:-?})
     fail=1
   fi
 
-  # (69) system_server_restarted: only a NEW process proves a system death —
-  #      a changed pid or a higher start count — and an unreadable read, on
-  #      either side, proves nothing (CI run 44532048143).
-  local -a ss_cases=(
-    '1;516|1;516|1;the same process is no restart'
-    '0;516|1;1873|1;a changed pid is a restart'
-    '0;516|1;516|2;a higher start count is a restart'
-    '0;516|;1873|;a changed pid with no start count is a restart'
-    '1;516|1;;an unreadable read after the drive proves nothing'
-    '1;516|1;|1;no system_server yet, same start count, proves nothing'
-    '0;516|2;|3;a higher start count is a restart even with no pid to read'
-    '1;;1873|2;no read before the drive proves nothing'
-    '1;|1;1873|2;no pid before the drive proves nothing'
-    '1;516|1;error: device offline;a non-numeric read proves nothing'
-  )
-  local ss_case want before after desc
-  for ss_case in "${ss_cases[@]}"; do
-    IFS=';' read -r want before after desc <<<"${ss_case}"
-    _case
-    got=0
-    system_server_restarted "${before}" "${after}" || got=1
-    if [[ "${got}" != "${want}" ]]; then
-      echo "SELF-TEST FAIL (69): ${desc}: wanted ${want}, got ${got}" >&2
-      fail=1
-    fi
-  done
-
-  # (70) system_death_markers names each marker present, by fixed name, and
-  #      never echoes the line that carried it.
+  # The captures (71) reads: run 44532048143's drive-log line, an identifier
+  # planted in it, and a healthy logcat.
   printf '%s\n' \
     'E/EventChannel#flutter.baseflow.com/geolocator_updates_android( 4271): DeadSystemException: The system died; earlier logs will point to the root cause relay#planted' \
     > "${tmp}/deadsystem.log"
-  printf '%s\n' \
-    '11-19 14:26:18.000   516   540 W Watchdog: *** WATCHDOG KILLING SYSTEM PROCESS: Blocked in handler on foreground thread (android.fg) for 66s' \
-    > "${tmp}/watchdog.log"
   printf '%s\n' '11-19 14:26:18.000  4271  4271 I flutter : [b1] PAUSE_DELIVERED pid=4271' \
     > "${tmp}/healthy.log"
-  _case
-  got="$(system_death_markers "${tmp}/healthy.log" "${tmp}/deadsystem.log" "${tmp}/watchdog.log")"
-  if [[ "${got}" != "$(printf '%s\n' 'WATCHDOG KILLING SYSTEM PROCESS' 'DeadSystemException')" ]] \
-     || grep -q 'planted' <<<"${got}"; then
-    echo "SELF-TEST FAIL (70): wanted the two marker names alone, got '${got}'" >&2
-    fail=1
-  fi
-  _case
-  got="$(system_death_markers "${tmp}/healthy.log" "${tmp}/absent.log")"
-  if [[ -n "${got}" ]]; then
-    echo "SELF-TEST FAIL (70b): a healthy capture names no marker, got '${got}'" >&2
-    fail=1
-  fi
 
   # (71) fail() end to end, on run 44532048143's own drive-log line. With the
   #      restart proved, the verdict is infrastructure (rc 75) and the finding
@@ -4515,7 +4975,7 @@ wait ${bound_at:-?}, kill ${kill_at:-?}, wait ${wait_at:-?}, read ${read_at:-?})
     '1;516|1;516|1;B1-LANE-FAIL;B1-LANE-INFRA;DeadSystemException without a restart'
     '1;;1873|2;B1-LANE-FAIL;B1-LANE-INFRA;a failure before the first read'
   )
-  local want_rc want_line not_line
+  local ss_case before after desc want_rc want_line not_line
   for ss_case in "${fail_cases[@]}"; do
     IFS=';' read -r want_rc before after want_line not_line desc <<<"${ss_case}"
     _case
@@ -4537,6 +4997,91 @@ wait ${bound_at:-?}, kill ${kill_at:-?}, wait ${wait_at:-?}, read ${read_at:-?})
     echo "SELF-TEST FAIL (71b): the infrastructure verdict must name the" \
          "markers seen, by name only:" >&2
     sed 's/^/    /' "${tmp}/fail.out" >&2
+    fail=1
+  fi
+
+  # (98) Step 2b's verdict on who took the session after the pause. Each case
+  #      is one capture's lines after a common preamble, `~` standing for the
+  #      line's stamp and PID columns; the preamble is an earlier service
+  #      instance's prompt, decline and acquire, none of them this pause's. The
+  #      first is the failing run's order of events: the prompt reached a
+  #      session still held, and the watchdog took it 69 s after the pause.
+  _prompt_case() {
+    local name="$1" line
+    shift
+    {
+      printf '%s\n' "08-02 04:40:00.000  1111  1130 I flutter : [BackgroundTask] cycle trigger=paused-signal"
+      printf '%s\n' "08-02 04:40:00.500  1111  1130 I flutter : [BackgroundTask] reclaim: declined (backoff)"
+      printf '%s\n' "08-02 04:40:30.000  1111  1130 I flutter : [BackgroundTask] cycle trigger=watchdog"
+      printf '%s\n' "08-02 04:40:30.200  1111  1130 I flutter : [BackgroundTask] session acquired"
+      printf '%s\n' "08-02 04:41:00.000  1111  1111 I flutter : ${MARK_PAUSE}"
+      for line in "$@"; do printf '%s\n' "${line/#\~/08-02 04:41:}"; done
+    } > "${tmp}/prompt.${name}.log"
+  }
+  local -r ptrig='  1111  1130 I flutter : [BackgroundTask] cycle trigger='
+  local -r pacq='  1111  1130 I flutter : [BackgroundTask] session acquired'
+  local -r pfree='  1111  1111 I flutter : [MapShell] handoff: session free='
+  _prompt_case declined \
+    "~00.900${pfree}true" "~01.000${ptrig}paused-signal" \
+    "~01.200  1111  1130 I flutter : [BackgroundTask] reclaim: declined, main isolate alive" \
+    "08-02 04:42:09.000${ptrig}watchdog" "08-02 04:42:09.089${pacq}"
+  _prompt_case fixed "~30.000${pfree}true" "~30.100${ptrig}paused-signal" "~30.300${pacq}"
+  _prompt_case onstart "~00.900${pfree}false"
+  _prompt_case unprompted "~00.900${pfree}false" \
+    "08-02 04:42:12.000${ptrig}watchdog" "08-02 04:42:12.500${pacq}"
+  _prompt_case raced "~05.000${ptrig}watchdog" "~05.200${pacq}" "~05.210${pfree}true" \
+    "~05.300${ptrig}paused-signal" \
+    "~05.400  1111  1130 I flutter : [BackgroundTask] reclaim: declined (backoff)"
+  _prompt_case watchdog_declined "~05.000${ptrig}watchdog" \
+    "~05.100  1111  1130 I flutter : [BackgroundTask] reclaim: declined, main isolate alive" \
+    "~05.900${ptrig}delivery" "~06.000${pfree}true" "~06.100${pacq}"
+  _prompt_case line_lost "~05.000${ptrig}paused-signal" "~05.200${pacq}"
+  _prompt_case dropped "~05.000${pfree}true" "~05.010${ptrig}paused-signal" \
+    "~05.020  1111  1130 I flutter : [BackgroundTask] reclaim: declined (backoff)" \
+    "~10.000${ptrig}watchdog" "~10.100${pacq}"
+  _prompt_case later_decline "~05.000${pfree}true" "~05.100${ptrig}paused-signal" \
+    "~05.300${pacq}" "08-02 04:43:20.000${ptrig}watchdog" \
+    "08-02 04:43:20.100  1111  1130 I flutter : [BackgroundTask] reclaim: declined, main isolate alive"
+  local -a prompt_cases=(
+    'declined;DECLINED|main isolate alive|69089;a declined prompt and a watchdog acquire'
+    'fixed;;the prompted cycle acquiring'
+    'onstart;;nothing acquired after the pause'
+    'unprompted;UNPROMPTED|72500;no prompt sent and the watchdog acquiring'
+    'raced;;a watchdog cycle taking the session before the wait answered'
+    'watchdog_declined;;a decline the prompt did not make, and the prompt dropped'
+    'line_lost;;the prompted cycle acquiring, MapShell'"'"'s line not captured'
+    'dropped;DECLINED|backoff|10100;a declined prompt, the reason a backoff'
+    'later_decline;;a decline after the prompted cycle acquired'
+  )
+  local name
+  for ss_case in "${prompt_cases[@]}"; do
+    IFS=';' read -r name want desc <<<"${ss_case}"
+    _case
+    got="$(handoff_prompt_verdict "${tmp}/prompt.${name}.log")"
+    if [[ "${got}" != "${want}" ]]; then
+      echo "SELF-TEST FAIL (98): ${desc}: wanted '${want}', got '${got}'" >&2
+      fail=1
+    fi
+  done
+
+  # (99) Step 7's note: the hold measured from the window's first publish to
+  #      the hold's end, and nothing without a publish to measure from.
+  printf '%s\n' \
+    '08-02 04:41:00.000  1111  1130 I flutter : [BackgroundTask] Published to 0/1 due circle(s) (1 eligible), fetched 0/1 circle(s).' \
+    '08-02 04:41:30.250  1111  1130 I flutter : [BackgroundTask] Published to 1/1 due circle(s) (1 eligible), fetched 1/1 circle(s).' \
+    "08-02 04:42:16.900  1111  1111 I flutter : ${MARK_HOLD_DONE}" > "${tmp}/hold.log"
+  sed '$d' "${tmp}/hold.log" > "${tmp}/hold.window"
+  head -1 "${tmp}/hold.log" > "${tmp}/hold.none.window"
+  _case
+  got="$(hold_after_first_publish_secs "${tmp}/hold.log" "${tmp}/hold.window")"
+  if [[ "${got}" != "46" ]]; then
+    echo "SELF-TEST FAIL (99): 46 s from the first publish to the hold's end, got '${got}'" >&2
+    fail=1
+  fi
+  _case
+  got="$(hold_after_first_publish_secs "${tmp}/hold.log" "${tmp}/hold.none.window")"
+  if [[ -n "${got}" ]]; then
+    echo "SELF-TEST FAIL (99b): no publish, no hold, got '${got}'" >&2
     fail=1
   fi
 
@@ -4589,14 +5134,15 @@ readonly TARGET="${2:-integration_test/b1_fgs_live_foreground_test.dart}"
 # or flutter_test's post-test unmount stops the service — see Phase 4). So this
 # bounds arming + BOTH of the drive's holds — the steady-state one (one
 # kLocationPublishMaxInterval plus slack, 200 s: the latest a delivery-driven
-# publish can land after the handoff cycle) and the forced-idle one (362 s: the
+# publish can land after the first background cycle) and the forced-idle one (362 s: the
 # no-fix chain's own length, plus one last pre-arm cycle and the arming round
 # trips, step 8) — plus RustLib/keyring/SQLCipher boot under
 # the emulator's mlock pressure, plus GPS and relay slack, plus the broadcast
-# barrier below. The drive target's own `Timeout` is 15m and fires first with an
-# attributable message; this is the belt. Phase 5 holds no timeouts of its own —
-# by the time it reads, the capture is complete, so it is a set of reads rather
-# than live polls.
+# barrier below, plus the up to 102 s the drive waits for the FGS's first cycle
+# before its steady-state hold. The drive target's own `Timeout` is 17m and
+# fires first with an attributable message; this is the belt. Phase 5 holds no
+# timeouts of its own — by the time it reads, the capture is complete, so it is
+# a set of reads rather than live polls.
 readonly DRIVE_TIMEOUT="${B1_DRIVE_TIMEOUT:-20m}"
 
 # How long SIGKILL follows the drive's SIGTERM at DRIVE_TIMEOUT: a term in
@@ -4608,13 +5154,6 @@ readonly DRIVE_KILL_AFTER_SECS=30
 # The drive's own wait (`_broadcastBarrierWait`, 150 s) outlasts it, so a
 # barrier that never drains is reported HERE, by name.
 readonly BARRIER_TIMEOUT_SECS=120
-
-# The system_server identity reads (`read_system_server_identity`): each one
-# bounded, and after the drive retried for up to SYSTEM_SERVER_SETTLE_SECS
-# while no system_server is running yet — init restarts zygote at once, so a
-# restarted one has a pid within seconds.
-readonly SYSTEM_SERVER_READ_SECS=5
-readonly SYSTEM_SERVER_SETTLE_SECS=20
 
 # Synthetic coordinates fed to the emulator's GPS: Dam Square, Amsterdam — a
 # well-known public landmark, chosen precisely BECAUSE it is obviously not a
@@ -5068,7 +5607,7 @@ IDLE_PID=$!
 BARRIER_PID=$!
 
 # Which system_server runs the drive — what `fail()` compares after it.
-SYSTEM_SERVER_BEFORE="$(read_system_server_identity)"
+SYSTEM_SERVER_BEFORE="$(read_system_server_identity "${DEVICE}")"
 
 drc=0
 ( cd "${HAVEN_DIR}" && timeout --kill-after="${DRIVE_KILL_AFTER_SECS}s" "${DRIVE_TIMEOUT}" flutter drive \
@@ -5108,15 +5647,8 @@ fi
 BARRIER_PID=""
 rm -f "${sample_part}"
 
-# And which one runs after it. A system_server that died is restarted by init
-# within seconds, but between the two there is none to read, so an empty pid is
-# read again until the settle bound; still empty, `fail()` proves no restart.
-SYSTEM_SERVER_AFTER="$(read_system_server_identity)"
-settle_deadline=$((SECONDS + SYSTEM_SERVER_SETTLE_SECS))
-while [[ ! "${SYSTEM_SERVER_AFTER%%|*}" =~ ^[0-9]+$ ]] && (( SECONDS < settle_deadline )); do
-  sleep 1
-  SYSTEM_SERVER_AFTER="$(read_system_server_identity)"
-done
+# And which one runs after it, read again while none is running yet.
+SYSTEM_SERVER_AFTER="$(system_server_identity_settled "${DEVICE}")"
 # Scan BEFORE echoing. The EXIT trap's scan runs far too late to protect the
 # STEP log, which has no retention control and cannot be redacted after the
 # fact — a wider, more permanent sink than the artifact upload. The gate is
@@ -5245,6 +5777,27 @@ _publishCycle returns immediately and silently forever."
 fi
 echo "  [2/8] FGS initialized with location sharing wired (Rule-14 acquire succeeded)."
 
+# (2b) The session was taken by the cycle the pause PROMPTED. A later cycle
+#      taking it is the first background publish left to the watchdog, up to
+#      a kBackgroundRepeatInterval late; the drive measures its hold from that
+#      first cycle, so without this step such a run would pass on the shifted
+#      window. Both verdicts are the product's: no infrastructure fault makes
+#      a prompt decline or go unsent.
+prompt_verdict="$(handoff_prompt_verdict "${LOGCAT_FILE}")"
+IFS='|' read -r prompt_kind prompt_a prompt_b <<<"${prompt_verdict}"
+case "${prompt_kind}" in
+  DECLINED)
+    fail "the cycle the pause prompted declined to open the released session \
+(reclaim declined: ${prompt_a}), and the session was acquired only by a later cycle \
+$((prompt_b / 1000)) s after the pause: the prompt met the session still held. A \
+product defect, never infrastructure." ;;
+  UNPROMPTED)
+    fail "no cycle was prompted: MapShell never reported the released session free \
+('${MARK_PROMPT_FREE}' absent), so the session was acquired only by a later cycle \
+$((prompt_a / 1000)) s after the pause. A product defect, never infrastructure." ;;
+esac
+echo "  [2b/8] The session was taken by the cycle the pause prompted, or held from onStart."
+
 # (3) Delivery, windowed to the acquire→hold-complete span and PARSED (never
 #     grepped — `Published to 0/1` is P0-1's own signature and contains the
 #     marker). The window OPENS at the FGS's own `session acquired` line after
@@ -5339,8 +5892,17 @@ it), 'Haven:publish' never past its ${WAKE_LOCK_MAX_AGE_SECS} s ceiling."
 
 if ! oracle_out="$(assert_cadence_oracle "${WINDOW}" "${LOGCAT_FILE}")"; then
   echo "${oracle_out}" >&2
+  hold_note=""
+  held="$(hold_after_first_publish_secs "${LOGCAT_FILE}" "${WINDOW}")"
+  if (( $(successful_publish_count "${WINDOW}") < 2 )) && [[ -n "${held}" ]] \
+     && (( held < PUBLISH_MAX_INTERVAL_SECS )); then
+    hold_note=" NOTE: the hold ran only ${held} s past the first background publish, \
+under one kLocationPublishMaxInterval (${PUBLISH_MAX_INTERVAL_SECS} s), so a second \
+delivery-driven publish was not owed inside it. The drive anchors that hold on \
+'[b1] FIRST_BACKGROUND_CYCLE'; read that line first."
+  fi
   fail "the background publish cadence does not match the P2a contract (above).\
-${window_note}"
+${window_note}${hold_note}"
 fi
 echo "${oracle_out}"
 echo "  [7/8] Publishes are delivery-driven and spaced at least \

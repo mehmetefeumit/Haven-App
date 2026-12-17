@@ -324,6 +324,51 @@ async fn engine_receives_routes_and_processes_a_kind445_over_a_real_relay() {
     let _ = engine.stop().await;
 }
 
+/// A relay that restarts, closing the engine's socket, is dialled again and
+/// asked the circle's REQ by the session alone — no resume, no network
+/// change, no health tick — and a location published after the restart
+/// arrives.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_relay_restart_is_recovered_by_the_session_alone() {
+    let _ = haven_core::relay::allow_ws_loopback_for_test();
+    let relay = MockRelay::run().await.expect("mock relay starts");
+    let upstream = relay.url().await.to_string();
+    let front = haven_core::relay::recording_front::RecordingFront::start(&upstream);
+    let url = front.url().to_owned();
+
+    let dir = TempDir::new().unwrap();
+    let admin_keys = Keys::generate();
+    let circle = Arc::new(CircleManager::new_unencrypted(dir.path(), &admin_keys).unwrap());
+    let fx = real_circle(&circle, &admin_keys, std::slice::from_ref(&url)).await;
+    let engine = LiveSyncCore::new_local(
+        Arc::clone(&circle),
+        Arc::new(haven_core::relay::RelayManager::new()),
+    );
+    let mut bus = engine.bus().subscribe();
+    let opened = nostr::Timestamp::now().as_secs();
+    engine
+        .start(&[fx.spec(&url)], &[])
+        .await
+        .expect("engine starts and subscribes");
+    assert!(
+        subscription_established(&circle, &[fx.hex()], opened).await,
+        "premise: the relay answered the engine's REQ before the restart"
+    );
+
+    front.sever();
+    publish(&upstream, &fx.peer_location(52.370_216, 4.895_168).await).await;
+    assert!(
+        wait_for_location(&mut bus, &fx, Duration::from_secs(30)).await,
+        "a location published after the relay restarted never arrived"
+    );
+    assert_eq!(
+        front.connections(),
+        2,
+        "the relay was not dialled again once"
+    );
+    let _ = engine.stop().await;
+}
+
 /// Waits (bounded) for a decrypted location of `nostr_group_id` from
 /// `sender` (hex) on the bus.
 async fn wait_for_location_from(

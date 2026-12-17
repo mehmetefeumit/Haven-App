@@ -178,6 +178,122 @@ void main() {
     });
   });
 
+  // The counters are process-wide, so each test reads them as a delta.
+  group('redialledSince', () {
+    test('holds once the re-dial of a change heard after the mark has '
+        'ended, not while it settles or runs', () {
+      fakeAsync((async) {
+        final gates = <Completer<void>>[Completer<void>()];
+        build(gate: () => gates.last).start();
+        source.change();
+        async.elapse(kNetworkChangeSettle);
+        gates.last.complete();
+        async.flushMicrotasks();
+        final before = NetworkChangeReconnector.changesHeard;
+        expect(
+          NetworkChangeReconnector.redialledSince(before),
+          isFalse,
+          reason: 'a change heard before the mark does not count',
+        );
+
+        gates.add(Completer<void>());
+        source.change();
+        expect(NetworkChangeReconnector.changesHeard, before + 1);
+        expect(
+          NetworkChangeReconnector.redialledSince(before),
+          isFalse,
+          reason: 'settling',
+        );
+        async.elapse(kNetworkChangeSettle);
+        expect(calls, 2);
+        expect(
+          NetworkChangeReconnector.redialledSince(before),
+          isFalse,
+          reason: 'running',
+        );
+        gates.last.complete();
+        async.flushMicrotasks();
+        expect(NetworkChangeReconnector.redialledSince(before), isTrue);
+      });
+    });
+
+    test('a change heard during a re-dial holds only once the trailing '
+        're-dial has ended', () {
+      fakeAsync((async) {
+        final before = NetworkChangeReconnector.changesHeard;
+        final gates = <Completer<void>>[Completer<void>()];
+        build(gate: () => gates.last).start();
+        source.change();
+        async.elapse(kNetworkChangeSettle);
+        gates.add(Completer<void>());
+        source.change();
+        gates.first.complete();
+        async.flushMicrotasks();
+        expect(
+          NetworkChangeReconnector.redialledSince(before),
+          isFalse,
+          reason: 'the first re-dial began before the second change',
+        );
+        async.elapse(kNetworkChangeSettle);
+        expect(calls, 2);
+        expect(NetworkChangeReconnector.redialledSince(before), isFalse);
+        gates.last.complete();
+        async.flushMicrotasks();
+        expect(NetworkChangeReconnector.redialledSince(before), isTrue);
+      });
+    });
+
+    test('a change a stop forgot never holds, and one heard after the '
+        'restart does once it is re-dialled', () {
+      fakeAsync((async) {
+        final before = NetworkChangeReconnector.changesHeard;
+        final reconnector = build()..start();
+        source.change();
+        reconnector.stop();
+        async.flushMicrotasks();
+        reconnector.start();
+        async.elapse(const Duration(minutes: 10));
+        expect(calls, 0);
+        expect(NetworkChangeReconnector.redialledSince(before), isFalse);
+
+        source.change();
+        async.elapse(kNetworkChangeSettle);
+        expect(calls, 1);
+        expect(NetworkChangeReconnector.redialledSince(before), isTrue);
+      });
+    });
+
+    test('a change owed to the resume holds once the resume has '
+        're-dialled it', () {
+      fakeAsync((async) {
+        final before = NetworkChangeReconnector.changesHeard;
+        final reconnector = build()..start();
+        resumed = false;
+        source.change();
+        async.elapse(kNetworkChangeSettle);
+        expect(reconnector.redialDue, isTrue);
+        expect(NetworkChangeReconnector.redialledSince(before), isFalse);
+
+        resumed = true;
+        reconnector.onResumed();
+        async.flushMicrotasks();
+        expect(calls, 1);
+        expect(NetworkChangeReconnector.redialledSince(before), isTrue);
+      });
+    });
+
+    test('a failed re-dial has still ended', () {
+      fakeAsync((async) {
+        final before = NetworkChangeReconnector.changesHeard;
+        build(throwing: Exception('refused')).start();
+        source.change();
+        async.elapse(kNetworkChangeSettle);
+        expect(calls, 1);
+        expect(NetworkChangeReconnector.redialledSince(before), isTrue);
+      });
+    });
+  });
+
   group('stop', () {
     test('cancels the listen and drops a settling change', () {
       fakeAsync((async) {

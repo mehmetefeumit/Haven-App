@@ -22,6 +22,9 @@ class MainActivity : FlutterActivity() {
         super.onResume()
         // The visible activity restarts sharing itself, so the notice is moot.
         ResumeNotice.cancel(this)
+        // A cause the user fixed in the OS settings is forgotten, so its
+        // return notifies again.
+        ResumeState.observe(ResumeState.open(this), BootResume.currentCauses(this))
     }
 
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {

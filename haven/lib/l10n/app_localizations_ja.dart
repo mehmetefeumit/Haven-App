@@ -558,6 +558,18 @@ class AppLocalizationsJa extends AppLocalizations {
       'Haven はまだバッテリー最適化の対象になっています。一部の端末では、これによりバックグラウンド共有が予告なく停止されることがあります。共有を確実に続けるには、Haven を対象から除外してください。';
 
   @override
+  String get locationSettingsAndroidBackgroundRestrictedNote =>
+      'Android がバックグラウンドでの Haven のバッテリー使用を制限しているため、共有が停止し、自動的には再開されないことがあります。この設定は Haven のアプリ設定の「バッテリー」で変更できます。';
+
+  @override
+  String get locationSettingsIosBackgroundRefreshNote =>
+      'Haven の「Appのバックグラウンド更新」がオフになっているため、Haven が閉じられたあと、iOS がバックグラウンドで Haven を再び起動しないことがあります。';
+
+  @override
+  String get locationSettingsIosLowPowerNote =>
+      '低電力モードがオンになっています。低電力モード中は「Appのバックグラウンド更新」が一時停止されるため、低電力モードがオフになるまで、iOS がバックグラウンドで Haven を再び起動しないことがあります。';
+
+  @override
   String get locationSettingsErrorSnack => '問題が発生しました';
 
   @override
@@ -566,11 +578,15 @@ class AppLocalizationsJa extends AppLocalizations {
 
   @override
   String get locationSettingsIntroAndroid =>
-      'Haven をスワイプして最近使ったアプリの一覧から消しても、共有は続きます。端末の再起動や Haven のアップデートのあと、Haven に位置情報の利用を常に許可している場合（Android 10 以前では、位置情報の利用を許可している場合）は、共有が自動的に再開されます。そうでない場合は Haven が通知を表示し、その通知をタップすると共有を再開できます。Haven が強制停止された場合は、Haven を開くまで共有は停止したままです。';
+      'Haven をスワイプして最近使ったアプリの一覧から消しても、共有は続きます。端末が正常に再起動したあとや Haven がアップデートされたあと、Haven に位置情報の利用を常に許可している場合（Android 10 以前では、位置情報の利用を許可している場合）は、共有が自動的に再開されます。許可していない場合や、端末の電源が突然切れたり端末がクラッシュしたりした場合は、共有は停止したままになり、Haven が通知を表示します。その通知をタップすると共有を再開できます。Haven がこの通知を表示するのは理由ごとに一度だけで、毎回表示するわけではありません。Android の「停止」または「強制停止」で Haven を止めた場合は、Haven を開くまで共有は停止したままです。';
+
+  @override
+  String get locationSettingsIntroAndroidNoUpdateResume =>
+      'Haven をスワイプして最近使ったアプリの一覧から消しても、共有は続きます。端末が正常に再起動したあと、Haven に位置情報の利用を常に許可している場合は、共有が自動的に再開されます。許可していない場合や、Haven がアップデートされた場合、端末の電源が突然切れたり端末がクラッシュしたりした場合は、共有は停止したままになり、Haven が通知を表示します。その通知をタップすると共有を再開できます。Haven がこの通知を表示するのは理由ごとに一度だけで、毎回表示するわけではありません。Android の「停止」または「強制停止」で Haven を止めた場合は、Haven を開くまで共有は停止したままです。';
 
   @override
   String get locationSettingsIntroIos =>
-      '位置情報を「常に」に設定している場合、Haven が閉じられたあとも、移動していなくても、iOS が決めたタイミングで共有が自動的に再開されることがあります。ただし、必ず再開されるとは限りません。iOS は、数百メートル移動したあとのほか、バックグラウンドでアプリを更新するときにも、Haven を起動することがあります。端末を再起動したあとは、さらにロックを解除してからでないと再開されません。「このAppの使用中のみ許可」の場合は、Haven が閉じられると共有は停止し、Haven を開くと再開されます。';
+      '位置情報を「常に」に設定している場合、Haven が閉じられたあとも、移動していなくても、iOS が決めたタイミングで共有が自動的に再開されることがあります。ただし、必ず再開されるとは限りません。iOS は、数百メートル移動したあとのほか、バックグラウンドでアプリを更新するときにも、Haven を起動することがあります。Haven をスワイプして閉じた場合でも、共有が自動的に再開されることはありますが、通常 iOS は数百メートル移動するまで待ちます。端末の再起動後は、さらにロックを解除してからでないと再開されません。「このAppの使用中のみ許可」の場合は、Haven が閉じられると共有は停止し、Haven を開くと再開されます。';
 
   @override
   String get locationSettingsToggleTitle => 'バックグラウンドで共有';
@@ -591,7 +607,7 @@ class AppLocalizationsJa extends AppLocalizations {
 
   @override
   String locationSettingsAndroidAllTimeNote(String optionLabel) {
-    return 'Haven の位置情報の権限が「$optionLabel」になっていないため、端末の再起動や Haven のアップデートのあと、共有は自動的には再開されません。その代わりに Haven が通知を表示し、その通知をタップすると共有を再開できます。';
+    return 'Haven の位置情報の権限が「$optionLabel」になっていないため、端末の再起動や Haven のアップデートのあと、共有は自動的には再開されません。その場合、Haven を開くまで共有は停止したままです。Haven が通知で知らせるのは最初の一度だけです。';
   }
 
   @override
@@ -648,7 +664,7 @@ class AppLocalizationsJa extends AppLocalizations {
 
   @override
   String get locationDisclosureBackgroundIos =>
-      'このアプリは、Haven がバックグラウンドにあって使用していないときでも、サークルとの共有を可能にするために位置情報データを使用します。位置情報が「常に」に設定されていれば、Haven が閉じられても（あなた自身が閉じた場合でも）、移動していなくても、iOS が決めたタイミングで Haven が自動的に共有を再開することがあります。ただし、必ず再開されるとは限りません。iOS は、数百メートル移動したあとのほか、バックグラウンドでアプリを更新するときにも、Haven を起動することがあります。端末を再起動したあとは、さらにロックを解除してからでないと再開されません。「このAppの使用中のみ許可」の場合は、Haven が閉じられると共有は停止し、もう一度開くまで停止したままです。';
+      'このアプリは、Haven がバックグラウンドにあって使用していないときでも、サークルとの共有を可能にするために位置情報データを使用します。位置情報が「常に」に設定されていれば、Haven が閉じられても、移動していなくても、iOS が決めたタイミングで Haven が自動的に共有を再開することがあります。ただし、必ず再開されるとは限りません。iOS は、数百メートル移動したあとのほか、バックグラウンドでアプリを更新するときにも、Haven を起動することがあります。Haven をスワイプして閉じた場合でも、共有が自動的に再開されることはありますが、通常 iOS は数百メートル移動するまで待ちます。端末の再起動後は、さらにロックを解除してからでないと再開されません。「このAppの使用中のみ許可」の場合は、Haven が閉じられると共有は停止し、もう一度開くまで停止したままです。';
 
   @override
   String get locationDisclosureManage => 'バックグラウンド共有は、設定 → 位置情報 からいつでもオフにできます。';
@@ -665,7 +681,7 @@ class AppLocalizationsJa extends AppLocalizations {
 
   @override
   String locationBackgroundAllTimeStep(String optionLabel) {
-    return '次に、Android が開く画面で、Haven の位置情報の権限を「$optionLabel」に設定してください。そうすると、端末の再起動や Haven のアップデートのあとに、共有が自動的に再開されます。設定しない場合、共有は端末の再起動や Haven のアップデートまでは続き、その後は Haven が通知を表示します。その通知をタップすると共有を再開できます。';
+    return '次に、Android が開く画面で、Haven の位置情報の権限を「$optionLabel」に設定してください。そうすると、端末の再起動後に、また Android 14 以降では Haven のアップデート後にも、共有を自動的に再開できるようになります。設定しない場合、共有は端末の再起動や Haven のアップデートまでは続きますが、その後は Haven を開くまで停止したままになります。';
   }
 
   @override

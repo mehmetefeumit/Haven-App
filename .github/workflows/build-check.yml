@@ -146,9 +146,10 @@ jobs:
           HAVEN_GRADLE_OFFLINE: "1"
         run: ../scripts/ci/build_apk_with_retry.sh ${{ matrix.flutter-platform }}
 
-      # The JVM unit tests of the Android boot/update resume rule
-      # (app/src/test/.../BootResumeTest.kt, JUnit 4, test-only): the one check
-      # that runs ResumeRule.kt's decision and its preference reads. JVM code,
+      # The JVM unit tests of the Android boot/update resume rule and the
+      # user's-Stop verdict (app/src/test/.../BootResumeTest.kt and
+      # UserStopTest.kt, JUnit 4, test-only): the one check that runs
+      # ResumeRule.kt's decisions and its preference reads. JVM code,
       # so one ABI is enough. The build above generated gradlew and compiled
       # the Kotlin; the same target platform (`--gradle-task` passes it as
       # `-Ptarget-platform`) keeps Flutter's tasks up to date, and cargokit's

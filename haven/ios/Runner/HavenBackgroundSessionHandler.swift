@@ -189,6 +189,10 @@ final class HavenBackgroundSessionHandler: NSObject {
         result(nil)
       case "status":
         result(self.status())
+      case "devicePolicy":
+        result(Self.devicePolicy())
+      case "backgroundStarts":
+        result(HavenBackgroundStarts.ages())
       default:
         result(FlutterMethodNotImplemented)
       }
@@ -362,5 +366,75 @@ final class HavenBackgroundSessionHandler: NSObject {
       "armed": armed,
       "indicatorRequested": indicatorRequested,
     ]
+  }
+
+  // MARK: - Device policy (observability; two settings, no identifier)
+
+  /// The two device settings that decide whether iOS starts Haven in the
+  /// background at all: Background App Refresh (off suppresses background
+  /// launches) and Low Power Mode (which turns it off while on). A status this
+  /// build cannot name is left out, and Dart reads the absence as unknown.
+  /// `@objc`: RunnerTests reads it through the runtime.
+  @objc static func devicePolicy() -> [String: Any] {
+    var policy: [String: Any] = ["lowPowerMode": ProcessInfo.processInfo.isLowPowerModeEnabled]
+    switch UIApplication.shared.backgroundRefreshStatus {
+    case .available:
+      policy["backgroundRefresh"] = "available"
+    case .denied:
+      policy["backgroundRefresh"] = "denied"
+    case .restricted:
+      policy["backgroundRefresh"] = "restricted"
+    @unknown default:
+      break
+    }
+    return policy
+  }
+}
+
+/// When iOS last started Haven in the background, per kind — `location` (a
+/// location launch, `AppDelegate.noteLocationLaunch`), `refresh` and
+/// `processing` (the two BGTask handlers) — for the diagnostic report.
+///
+/// Only the last wall-clock instant per kind is kept, in Haven's own
+/// UserDefaults keys (not SharedPreferences' `flutter.` ones), and only while
+/// `resumeConsented()` holds: a start the user has not agreed may resume
+/// sharing is not recorded. `HavenSLCHandler.stopMonitoring()` (opt-out)
+/// forgets all three. What leaves is an age in whole seconds, never the
+/// instant, and nothing here logs. The wall clock, not an uptime clock: the
+/// age must survive a reboot, and the wall clock is no required-reason API.
+/// `@objc` (and an Objective-C name): RunnerTests drives it through the
+/// runtime.
+@objc(HavenBackgroundStarts)
+final class HavenBackgroundStarts: NSObject {
+  private static let kinds = ["location", "refresh", "processing"]
+
+  private static func key(_ kind: String) -> String {
+    "haven.background_start.\(kind)"
+  }
+
+  @objc static func record(_ kind: String) {
+    guard HavenBackgroundSessionHandler.resumeConsented() else { return }
+    UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: key(kind))
+  }
+
+  @objc static func clear() {
+    for kind in kinds {
+      UserDefaults.standard.removeObject(forKey: key(kind))
+    }
+  }
+
+  /// Whole seconds since each kind's last start, or `NSNull` for none.
+  @objc static func ages() -> [String: Any] {
+    let now = Date().timeIntervalSince1970
+    var ages: [String: Any] = [:]
+    for kind in kinds {
+      if let at = UserDefaults.standard.object(forKey: key(kind)) as? Double {
+        // A clock set back since the record would read negative.
+        ages[kind] = max(0, Int(now - at))
+      } else {
+        ages[kind] = NSNull()
+      }
+    }
+    return ages
   }
 }
