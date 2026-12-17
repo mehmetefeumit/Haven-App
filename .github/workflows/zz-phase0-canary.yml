@@ -2,11 +2,9 @@
 # is finished; never merged.
 #
 # ci.yml runs only for main, so nothing on this branch has met a real runner.
-# Round 3, on a push that touches this file, the tree as phase 0 leaves it:
-# the relay image pulled once (relay-image.yml), two lanes that load it right
-# after their disk cleanup — the provider-toggle lane starts a relay of its
-# own behind its egress guard, the KeyPackage-rotation lane starts two — and
-# the guards, with the two new ones.
+# Round 4, on a push that touches this file: the guards alone, on the tree as
+# phase 0 leaves it. Round 3 (run 50156657863) carries the relay image and the
+# two lanes that load it; nothing they read has changed since.
 
 name: Phase 0 canary
 
@@ -19,40 +17,15 @@ permissions:
   contents: read
 
 jobs:
-  gradle-deps:
-    name: Android Gradle Dependencies
-    permissions:
-      contents: read
-      actions: read
-    uses: ./.github/workflows/android-gradle-deps.yml
-
-  relay-image:
-    name: Relay Image
-    uses: ./.github/workflows/relay-image.yml
-
   guards:
     name: Repo Guards
     uses: ./.github/workflows/repo-guards.yml
-
-  e2e-location-provider-toggle:
-    name: E2E Location Provider Toggle (Android)
-    needs: [gradle-deps, relay-image]
-    uses: ./.github/workflows/e2e-location-provider-toggle.yml
-
-  e2e-kp-rotation:
-    name: E2E KeyPackage Rotation (Android)
-    needs: [gradle-deps, relay-image]
-    uses: ./.github/workflows/e2e-kp-rotation.yml
 
   verdict:
     name: All jobs passed
     if: always()
     needs:
-      - gradle-deps
-      - relay-image
       - guards
-      - e2e-location-provider-toggle
-      - e2e-kp-rotation
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
