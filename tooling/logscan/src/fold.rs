@@ -52,7 +52,7 @@ const DECORATIVE_MARK_RANGES: &[(char, char)] = &[
 /// inclusive `(first, last)` pairs.
 ///
 /// Verbatim from `haven-core/src/directory/invisible.rs:50-80`, enumerated
-/// from Unicode 17.0.0. `haven-core`'s own
+/// from Unicode 18.0.0. `haven-core`'s own
 /// `the_table_is_re_enumerated_when_the_unicode_data_moves` guards the
 /// original; this copy is guarded by the shared vectors below.
 const INVISIBLE_RANGES: &[(char, char)] = &[
