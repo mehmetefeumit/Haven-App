@@ -1708,7 +1708,11 @@ per-message keys, one shared `h` tag); and the probe carries a control question
 whose answer cannot be zero, so an unread relay is never reported as a silent
 one. The probe runs its own `--self-test` in the wrapper's preflight, so an
 instrument that stopped reading fails the lane at minute two instead of
-passing P3 for free at minute forty.
+passing P3 for free at minute forty. When it does, a `FAIL` line of that
+self-test is followed by what the probe printed in that case's run (for an rc 3
+its fixed-text reason, e.g. `the relay never finished answering` or `the relay
+accepted no connection`; the run L1 and L2 share prints under L1 only); a
+passing case prints nothing more.
 
 If the same message appears with the app `running` or `unknown` instead of
 `gone`, none of the above applies: the drive died with its app still there, and
