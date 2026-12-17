@@ -690,10 +690,6 @@ async fn a_peer_leave_is_committed_and_re_broadcast_by_the_foreground_sweep() {
         epoch_after,
         "re-sweeping already-seen events must be inert"
     );
-
-    // The relay keeps serving the same events, so a bounded settle is enough for
-    // the second sweep to have drained; no assertion depends on the wait.
-    tokio::time::sleep(Duration::from_millis(50)).await;
 }
 
 /// One envelope no group key can open must not pin the circle's cursor.

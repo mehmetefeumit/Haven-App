@@ -324,6 +324,51 @@ async fn engine_receives_routes_and_processes_a_kind445_over_a_real_relay() {
     let _ = engine.stop().await;
 }
 
+/// A relay that restarts, closing the engine's socket, is dialled again and
+/// asked the circle's REQ by the session alone — no resume, no network
+/// change, no health tick — and a location published after the restart
+/// arrives.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_relay_restart_is_recovered_by_the_session_alone() {
+    let _ = haven_core::relay::allow_ws_loopback_for_test();
+    let relay = MockRelay::run().await.expect("mock relay starts");
+    let upstream = relay.url().await.to_string();
+    let front = haven_core::relay::recording_front::RecordingFront::start(&upstream);
+    let url = front.url().to_owned();
+
+    let dir = TempDir::new().unwrap();
+    let admin_keys = Keys::generate();
+    let circle = Arc::new(CircleManager::new_unencrypted(dir.path(), &admin_keys).unwrap());
+    let fx = real_circle(&circle, &admin_keys, std::slice::from_ref(&url)).await;
+    let engine = LiveSyncCore::new_local(
+        Arc::clone(&circle),
+        Arc::new(haven_core::relay::RelayManager::new()),
+    );
+    let mut bus = engine.bus().subscribe();
+    let opened = nostr::Timestamp::now().as_secs();
+    engine
+        .start(&[fx.spec(&url)], &[])
+        .await
+        .expect("engine starts and subscribes");
+    assert!(
+        subscription_established(&circle, &[fx.hex()], opened).await,
+        "premise: the relay answered the engine's REQ before the restart"
+    );
+
+    front.sever();
+    publish(&upstream, &fx.peer_location(52.370_216, 4.895_168).await).await;
+    assert!(
+        wait_for_location(&mut bus, &fx, Duration::from_secs(30)).await,
+        "a location published after the relay restarted never arrived"
+    );
+    assert_eq!(
+        front.connections(),
+        2,
+        "the relay was not dialled again once"
+    );
+    let _ = engine.stop().await;
+}
+
 /// Waits (bounded) for a decrypted location of `nostr_group_id` from
 /// `sender` (hex) on the bus.
 async fn wait_for_location_from(
@@ -824,8 +869,14 @@ async fn a_move_fails_on_one_of_two_circles(fault_on_first: bool) -> bool {
         Arc::new(haven_core::relay::RelayManager::new()),
     );
     let mut bus = engine.bus().subscribe();
-    // Both rows move before the session starts, so the one follow the start
-    // is woken for takes up both circles in a single call.
+    engine
+        .start(&[first.spec(&old_url), second.spec(&old_url)], &[])
+        .await
+        .expect("engine starts and subscribes");
+    // Both rows move while the session's follow is held off, so the one
+    // follow their moves wake takes up both circles in a single call. (A
+    // start lists a circle where its row already lives, and moves nothing.)
+    let held_off = engine.hold_lifecycle_for_test().await;
     for (fx, to) in [(&first, &first_url), (&second, &second_url)] {
         move_circle_to(&circle, fx, to).await;
     }
@@ -837,10 +888,7 @@ async fn a_move_fails_on_one_of_two_circles(fault_on_first: bool) -> bool {
     engine.fail_next_subscribe_of_for_test(&stuck.hex());
     let lines = helpers::capture_haven_log(async {
         let seen = engine.follows_for_test();
-        engine
-            .start(&[first.spec(&old_url), second.spec(&old_url)], &[])
-            .await
-            .expect("engine starts and subscribes");
+        drop(held_off);
         followed(&engine, seen).await;
     })
     .await;

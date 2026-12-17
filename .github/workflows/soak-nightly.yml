@@ -13,10 +13,10 @@
 #
 # `23 0 * * 1-6`: off the hour, because scheduled runs queue hardest at `:00`,
 # and 00:xx is the only hour no other scheduled workflow uses. 00:23 plus the
-# nightly job cap (156 min) is 02:59, clear of e2e-nightly.yml at 03:00 — that
+# nightly job cap (158 min) is 03:01, clear of e2e-nightly.yml at 03:17 — that
 # is DESIGN INTENT, not a bound: GitHub delays scheduled runs under load, and a
 # collision queues (`cancel-in-progress: false`) rather than kills. No Sunday,
-# so the Phase-4 weekly never overlaps. check_soak_lane_reachable.sh L8 reads
+# so soak-weekly.yml (Sunday) never overlaps. check_soak_lane_reachable.sh L8 reads
 # every other `- cron:` in the tree and reds a collision, so no copy of the
 # ledger lives here to go stale.
 #
@@ -89,7 +89,7 @@ jobs:
       slot_list: ${{ steps.seeds.outputs.slot_list }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       # A pinned seed skips the API entirely; otherwise a failed read is exit 2,
       # never a fallback to the runner's clock. On a schedule both inputs are
@@ -177,7 +177,7 @@ jobs:
       actions: read
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -186,6 +186,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: tooling/logscan
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # C2: the backstop scan needs the scanner, and a scanner that is absent
       # is a refusal, never a skipped scan.

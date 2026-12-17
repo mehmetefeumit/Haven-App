@@ -50,7 +50,9 @@ class MockCircleService implements CircleService {
   final List<Invitation> _invitations;
 
   /// Whether [getVisibleCircles] should throw an exception.
-  final bool shouldThrowOnGetCircles;
+  ///
+  /// Settable so a test can fail a re-read of a list that was read.
+  bool shouldThrowOnGetCircles;
 
   /// Whether [leaveCircle] should throw an exception.
   ///
@@ -87,9 +89,15 @@ class MockCircleService implements CircleService {
   /// which only records that the method fired.
   final List<String> decryptCallEventJsons = [];
 
+  /// When non-null, [getVisibleCircles] awaits this before answering, so a
+  /// test can hold a roster re-read open.
+  Future<void>? getVisibleCirclesGate;
+
   @override
   Future<List<Circle>> getVisibleCircles() async {
     methodCalls.add('getVisibleCircles');
+    final gate = getVisibleCirclesGate;
+    if (gate != null) await gate;
     if (shouldThrowOnGetCircles) {
       throw CircleServiceException(errorMessage);
     }
@@ -842,6 +850,71 @@ class MockCircleService implements CircleService {
     return Map<String, String>.of(contactDisplayNames);
   }
 
+  /// What [circleSelection] answers. A [setCircleSelection] that is stored
+  /// replaces it, as the encrypted circle store would.
+  StoredCircleSelection storedSelection = const CircleNeverChosen();
+
+  /// When non-null, [circleSelection] awaits this before answering, so a test
+  /// can act while the stored selection is being read.
+  Future<void>? circleSelectionGate;
+
+  /// Every id handed to [setCircleSelection], in call order; `null` is the
+  /// choice of no circle.
+  final List<List<int>?> selectionWrites = [];
+
+  /// What [setCircleSelection] answers. Anything but
+  /// [CircleSelectionWrite.stored] leaves [storedSelection] as it was.
+  CircleSelectionWrite selectionWriteOutcome = CircleSelectionWrite.stored;
+
+  /// When set, [setCircleSelection] throws it: a fake breaking the
+  /// interface's "never throws", which the caller must survive.
+  Object? selectionWriteThrows;
+
+  /// How many times [circleSelection] was asked. Counted here and not in
+  /// [methodCalls], whose exact contents many tests of other reads pin.
+  int selectionReads = 0;
+
+  @override
+  Future<StoredCircleSelection> circleSelection() async {
+    selectionReads++;
+    final gate = circleSelectionGate;
+    if (gate != null) await gate;
+    return storedSelection;
+  }
+
+  @override
+  Future<CircleSelectionWrite> setCircleSelection(List<int>? mlsGroupId) async {
+    selectionWrites.add(mlsGroupId);
+    final boom = selectionWriteThrows;
+    // Thrown as given: the test chose it.
+    // ignore: only_throw_errors
+    if (boom != null) throw boom;
+    if (selectionWriteOutcome == CircleSelectionWrite.stored) {
+      storedSelection = mlsGroupId == null
+          ? const NoCircleChosen()
+          : CircleChosen(mlsGroupId);
+    }
+    return selectionWriteOutcome;
+  }
+
+  /// What [circleNamesPreview] answers.
+  CircleNamesPreview namesPreview = const CircleNamesUnknown();
+
+  /// When non-null, [circleNamesPreview] awaits this before answering.
+  Future<void>? namesPreviewGate;
+
+  /// How many times [circleNamesPreview] was asked. Not in [methodCalls],
+  /// as [selectionReads] is not.
+  int namesPreviewReads = 0;
+
+  @override
+  Future<CircleNamesPreview> circleNamesPreview() async {
+    namesPreviewReads++;
+    final gate = namesPreviewGate;
+    if (gate != null) await gate;
+    return namesPreview;
+  }
+
   /// The (0-based) [decryptLocationResults] indices whose [ingestEvent]
   /// call answers held: the engine took the event in later.
   final Set<int> ingestHeld = {};
@@ -896,6 +969,10 @@ class MockCircleService implements CircleService {
   /// Whether [setContactDisplayName] should throw an exception.
   bool shouldThrowOnSetContactDisplayName = false;
 
+  /// When set, [setContactDisplayName] waits on it before writing (or
+  /// throwing), so a test can observe the in-flight state.
+  Completer<void>? setContactDisplayNameGate;
+
   /// Whether [getContactDisplayName] should throw an exception.
   bool shouldThrowOnGetContactDisplayName = false;
 
@@ -914,6 +991,7 @@ class MockCircleService implements CircleService {
     String? displayName,
   }) async {
     methodCalls.add('setContactDisplayName');
+    await setContactDisplayNameGate?.future;
     if (shouldThrowOnSetContactDisplayName) {
       throw const CircleServiceException('Mock setContactDisplayName error');
     }

@@ -57,6 +57,9 @@
 #                    one entry (e2e_combined's UI create is placed there).
 #                    Compiled into a locally built APK only when set; the
 #                    workflows bake it into their pre-built one.
+#   HAVEN_E2E_DISCOVERY_RELAY  ws:// URL of the discovery override's one
+#                    entry; read here only as a log-scan exempt endpoint (the
+#                    workflows bake the define into their pre-built APK).
 #   HAVEN_LOGSCAN    `true` on a lane that runs the recording wire proxy:
 #                    after the drive the captured logs are sealed against
 #                    the run's declared identifiers and scanned by
@@ -215,16 +218,17 @@ log_privacy_gate() {
             --expect petname=1 --expect nostr_group_id=1 --expect mls_group_id=1
             --expect event_id=3)
   fi
-  IFS=',' read -r -a endpoints <<<"${HAVEN_E2E_RELAY_2:-},${HAVEN_E2E_BLOSSOM_URLS:-},${HAVEN_E2E_PROFILE_RELAYS:-},${HAVEN_E2E_LOCATION_RELAY:-},${HAVEN_E2E_GATED_INBOX_RELAY:-},${HAVEN_E2E_GATED_STORE_PROBE:-}"
+  IFS=',' read -r -a endpoints <<<"${HAVEN_E2E_RELAY_2:-},${HAVEN_E2E_BLOSSOM_URLS:-},${HAVEN_E2E_PROFILE_RELAYS:-},${HAVEN_E2E_LOCATION_RELAY:-},${HAVEN_E2E_GATED_INBOX_RELAY:-},${HAVEN_E2E_GATED_STORE_PROBE:-},${HAVEN_E2E_DISCOVERY_RELAY:-}"
   for endpoint in "${endpoints[@]}"; do
     [[ -z "${endpoint}" ]] || extra+=(--exempt-endpoint "${endpoint}")
   done
   # The recorder's log, scanned before upload, names every route it binds as
   # `ws://127.0.0.1:<port>` and every upstream it forwards to, and the location
-  # relay and the gated inbox relay's two routes are routes of their own.
+  # relay, the gated inbox relay's two routes and the discovery relay are
+  # routes of their own.
   if [[ -n "${WIRE_UPSTREAM:-}" ]]; then
     for endpoint in "${HAVEN_E2E_LOCATION_RELAY:-}" "${HAVEN_E2E_GATED_INBOX_RELAY:-}" \
-                    "${HAVEN_E2E_GATED_STORE_PROBE:-}"; do
+                    "${HAVEN_E2E_GATED_STORE_PROBE:-}" "${HAVEN_E2E_DISCOVERY_RELAY:-}"; do
       [[ -z "${endpoint}" ]] || extra+=(--exempt-endpoint "ws://127.0.0.1:${endpoint##*:}")
     done
     [[ -z "${WIRE_GATED_UPSTREAM:-}" ]] || extra+=(--exempt-endpoint "${WIRE_GATED_UPSTREAM}")
@@ -522,30 +526,39 @@ eth0	0000000A	00000000	0001	0	0	0	000000FF	0	0	0" 10.0.2.2 'wlan*'; then
   # (6k) THE WIRING, which is where run 41322563075's defect lived: the
   # predicate was right and the disable ran without asking it. Read through the
   # install library's lexer (as (8) is), so a comment or a message naming the
-  # disable is not a call: exactly one `svc wifi disable` runs, inside the
-  # `cellular == 1` branch alone; `cellular=1` is set once, by the wait's
-  # Wi-Fi-excluding check; and the same branch is what makes the readiness
-  # verdict ignore Wi-Fi routes.
-  local net_code disables gated cell_gate
+  # disable is not a call. The settle is guest-net-lib.sh's guest_net_settle:
+  # exactly one `svc wifi disable` runs, in that library and nowhere here, and
+  # only past the return that ends a wait which found no route outside Wi-Fi;
+  # `cellular=1` is set once, by the wait's Wi-Fi-excluding check; and only a
+  # settled guest makes this runner's readiness verdict ignore Wi-Fi routes.
+  local gn_lib net_code lib_code settle_code disables gated skips cell_gate
+  gn_lib="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/guest-net-lib.sh"
   net_code="$(_app_install_code "${BASH_SOURCE[0]}" | cut -f2)"
-  disables="$(grep -cE 'svc[[:space:]]+wifi[[:space:]]+disable' <<<"${net_code}" || true)"
+  lib_code="$(_app_install_code "${gn_lib}" | cut -f2)"
+  settle_code="$(sed -n '/^guest_net_settle() {$/,/^}$/p' <<<"${lib_code}")"
+  disables="$(grep -cE 'svc[[:space:]]+wifi[[:space:]]+disable' <<<"${lib_code}" || true)"
+  disables+=" $(grep -cE 'svc[[:space:]]+wifi[[:space:]]+disable' <<<"${net_code}" || true)"
   gated="$(awk '
-    /^if \(\( cellular == 1 \)\); then$/ { on = 1; next }
-    on && /^(elif|else|fi)([[:space:];]|$)/ { on = 0 }
-    on && /svc[[:space:]]+wifi[[:space:]]+disable/ { d++ }
-    on && /^  route_skip= *$/ { r++ }
-    END { print d + 0, r + 0 }' <<<"${net_code}")"
-  cell_gate="$(grep -B1 -xF '      cellular=1' "${BASH_SOURCE[0]}" | sed -n 1p)"
-  if (( disables != 1 )) || [[ "${gated}" != "1 1" ]] \
-     || [[ "$(grep -cxF '      cellular=1' "${BASH_SOURCE[0]}" || true)" != 1 ]] \
-     || [[ "${cell_gate}" != "    if guest_can_route_to \"\${route_table}\" \"\${RELAY_HOST_IP}\" 'wlan*'; then" ]] \
-     || ! grep -qxF "  route_skip='wlan*'" "${BASH_SOURCE[0]}" \
+    /^  if \(\( cellular == 0 \)\); then$/ { on = 1; next }
+    on && /^    return 2$/ { kept = 1 }
+    on && /^  fi$/ { on = 0; past = kept; next }
+    /svc[[:space:]]+wifi[[:space:]]+disable/ { if (past) d++; else early++ }
+    END { print d + 0, early + 0 }' <<<"${settle_code}")"
+  skips="$(awk '
+    /^  if \(\( settle_rc == 0 \)\); then$/ { on = 1; next }
+    on && /^  (elif|else|fi)([[:space:];]|$)/ { on = 0 }
+    /^ *route_skip= *$/ { printf "%s ", (on ? "settled" : "other") }' <<<"${net_code}")"
+  cell_gate="$(grep -B1 -xF '      cellular=1' "${gn_lib}" | sed -n 1p)"
+  if [[ "${disables}" != "1 0" || "${gated}" != "1 0" || "${skips}" != "other settled " ]] \
+     || [[ "$(grep -cxF '      cellular=1' "${gn_lib}" || true)" != 1 ]] \
+     || [[ "${cell_gate}" != "    if guest_can_route_to \"\$(guest_net_routes \"\${device}\")\" \"\${ip}\" 'wlan*'; then" ]] \
+     || ! grep -qxF "    route_skip='wlan*'" "${BASH_SOURCE[0]}" \
      || ! grep -qxF '  if guest_can_route_to "${route_table}" "${RELAY_HOST_IP}" "${route_skip}"; then' \
           "${BASH_SOURCE[0]}"; then
     echo "SELF-TEST FAIL (6k): \`svc wifi disable\` must run once, only once a" \
          "route outside Wi-Fi covers the relay, and the readiness verdict must" \
-         "then ignore Wi-Fi (disables=${disables}, gated='${gated}'," \
-         "gate='${cell_gate}')" >&2
+         "then ignore Wi-Fi (disables lib/here='${disables}', past/before the" \
+         "no-route return='${gated}', route_skip='${skips}', gate='${cell_gate}')" >&2
     fail=1
   fi
 
@@ -665,41 +678,52 @@ eth0	0000000A	00000000	0001	0	0	0	000000FF	0	0	0" 10.0.2.2 'wlan*'; then
     fail=1
   fi
 
-  # (6m) THE SETTLE'S WIRING, through the same lexer as (6k): inside the
-  # cellular branch, probing is turned off before data goes down, Wi-Fi and
-  # data go down together and are waited on, data comes back, the settled
-  # state is waited on, and not reaching it refuses to drive; data is cycled
-  # nowhere else, and the EXIT trap puts the probing setting back.
-  local settle_seq data_cycles cleanup_body cleanup_data
+  # (6m) THE SETTLE'S WIRING, through the same lexer as (6k): in
+  # guest_net_settle, a wait that found no route outside Wi-Fi returns before
+  # anything changes; then probing is turned off before data goes down, Wi-Fi
+  # and data go down together and are waited on, data comes back, the settled
+  # state is waited on, and not reaching it returns a refusal, which this
+  # runner turns into refusing to drive; data is cycled nowhere else, and the
+  # EXIT trap's guest_net_restore puts the probing setting back and re-enables
+  # data only while it is owed.
+  local settle_seq refusal data_cycles restore_body cleanup_body cleanup_data
+  restore_body="$(sed -n '/^guest_net_restore() {$/,/^}$/p' "${gn_lib}")"
   cleanup_body="$(sed -n '/^cleanup() {$/,/^}$/p' "${BASH_SOURCE[0]}")"
   settle_seq="$(awk '
-    /^if \(\( cellular == 1 \)\); then$/ { on = 1; next }
-    on && /^(elif|else|fi)([[:space:];]|$)/ { on = 0 }
-    !on { next }
-    refuse_next { if (/net_unsettled/) printf "refuse "; refuse_next = 0 }
+    inref && /^ *return 1$/ { printf "refuse " }
+    inref && /^  fi$/ { inref = 0 }
+    /^    return 2$/ { printf "keep " }
     /settings put global captive_portal_mode 0 / { printf "mode0 " }
     /svc[[:space:]]+wifi[[:space:]]+disable/ { printf "wifi-off " }
-    /^ *data_off_pending=1$/ { printf "owed " }
+    /^ *GN_DATA_OFF_PENDING=1$/ { printf "owed " }
     /svc[[:space:]]+data[[:space:]]+disable/ { printf "data-off " }
     /^ *while .*guest_net_is_down/ { printf "wait-down " }
     /svc[[:space:]]+data[[:space:]]+enable/ { printf "data-on " }
-    /^ *data_off_pending=0$/ { printf "paid " }
+    /^ *GN_DATA_OFF_PENDING=0$/ { printf "paid " }
     /^ *while .*guest_net_settled/ { printf "wait-settled " }
-    /^ *if ! guest_net_settled/ { refuse_next = 1 }' <<<"${net_code}")"
-  data_cycles="$(grep -cE 'svc[[:space:]]+data[[:space:]]+(en|dis)able' <<<"${net_code}" || true)"
+    /^  if ! guest_net_settled/ { inref = 1 }' <<<"${settle_code}")"
+  refusal="$(awk '
+    /^  if \(\( settle_rc == 0 \)\); then$/ { on = 1; next }
+    on && /^  fi$/ { on = 0 }
+    on && /^  else$/ { inelse = 1; next }
+    on && inelse && /^    net_unsettled / { printf "refuse" }' <<<"${net_code}")"
+  data_cycles="$(grep -cE 'svc[[:space:]]+data[[:space:]]+(en|dis)able' <<<"${lib_code}" || true)"
+  data_cycles+=" $(grep -cE 'svc[[:space:]]+data[[:space:]]+(en|dis)able' <<<"${net_code}" || true)"
   cleanup_data="$(awk '
-    /^  if \(\( data_off_pending == 1 \)\); then$/ { on = 1; next }
+    /^  if \(\( GN_DATA_OFF_PENDING == 1 \)\); then$/ { on = 1; next }
     on && /^  fi$/ { on = 0 }
     /svc[[:space:]]+data[[:space:]]+(en|dis)able/ { printf "%s ", (on ? "guarded" : "bare") }' \
-    <<<"${cleanup_body}")"
-  if [[ "${settle_seq}" != 'mode0 wifi-off owed data-off wait-down data-on paid wait-settled refuse ' ]] \
-     || (( data_cycles != 3 )) || [[ "${cleanup_data}" != 'guarded ' ]] \
-     || ! grep -q 'settings put global captive_portal_mode "${captive_mode_prev}"' <<<"${cleanup_body}"; then
-    echo "SELF-TEST FAIL (6m): the cellular branch must settle the network in" \
+    <<<"${restore_body}")"
+  if [[ "${settle_seq}" != 'keep mode0 wifi-off owed data-off wait-down data-on paid wait-settled refuse ' ]] \
+     || [[ "${refusal}" != refuse || "${data_cycles}" != "3 0" || "${cleanup_data}" != 'guarded ' ]] \
+     || ! grep -q 'settings put global captive_portal_mode "${GN_CAPTIVE_PREV}"' <<<"${restore_body}" \
+     || ! grep -qxF '  guest_net_restore "${DEVICE}"' <<<"${cleanup_body}"; then
+    echo "SELF-TEST FAIL (6m): guest_net_settle must settle the network in" \
          "order, owing mobile data while it holds it down, and refuse an" \
-         "unsettled one (seq='${settle_seq}', data cycles=${data_cycles});" \
-         "cleanup must restore captive_portal_mode and re-enable data only" \
-         "while it is owed (cleanup data='${cleanup_data}')" >&2
+         "unsettled one, which this runner must not drive on (seq='${settle_seq}'," \
+         "refusal='${refusal}', data cycles lib/here=${data_cycles}); cleanup" \
+         "must call guest_net_restore, which restores captive_portal_mode and" \
+         "re-enables data only while it is owed (restore data='${cleanup_data}')" >&2
     fail=1
   fi
 
@@ -921,7 +945,7 @@ eth0	0000000A	00000000	0001	0	0	0	000000FF	0	0	0" 10.0.2.2 'wlan*'; then
       export GITHUB_RUN_ID= GITHUB_RUN_ATTEMPT= \
         HAVEN_E2E_RELAY_2= HAVEN_E2E_BLOSSOM_URLS= HAVEN_E2E_PROFILE_RELAYS= \
         HAVEN_E2E_LOCATION_RELAY= HAVEN_E2E_GATED_INBOX_RELAY= \
-        HAVEN_E2E_GATED_STORE_PROBE= WIRE_GATED_UPSTREAM= \
+        HAVEN_E2E_GATED_STORE_PROBE= WIRE_GATED_UPSTREAM= HAVEN_E2E_DISCOVERY_RELAY= \
         WIRE_UPSTREAM="${upstream}" HAVEN_LOGSCAN_PROFILE="${profile_env}" \
         HAVEN_LOGSCAN=true HAVEN_LOGSCAN_BIN="${fake_bin}" RELAY_URL=ws://10.0.2.2:7788
       local kv
@@ -1026,6 +1050,14 @@ eth0	0000000A	00000000	0001	0	0	0	000000FF	0	0	0" 10.0.2.2 'wlan*'; then
       fail=1
     fi
   done
+  # The discovery relay as the app spells it and as the recorder's log does.
+  reset_gate_logs; gate_run ws://127.0.0.1:7777 "" HAVEN_E2E_DISCOVERY_RELAY=ws://10.0.2.2:7792
+  mapfile -t got < "${seal_argv}"
+  if (( rc != 0 )) || [[ "${got[*]}" != *" --exempt-endpoint ws://10.0.2.2:7792 "* ]] \
+     || [[ "${got[*]}" != *" --exempt-endpoint ws://127.0.0.1:7792 "* ]]; then
+    echo "SELF-TEST FAIL (9c discovery relay, proxy): both spellings must be exempt; got '${got[*]}'" >&2
+    fail=1
+  fi
   # The call site contains: a leak verdict deletes every one of its sinks.
   reset_gate_logs; gate_run "" "" FAKE_SCAN_RC=1
   if (( rc != 1 )) || [[ -e "${logcat}" || -e "${drive_final}" || -e "${drive_full}" ]]; then
@@ -1249,26 +1281,14 @@ adb logcat -c
 adb logcat -v threadtime > /tmp/adb-logcat.log &
 readonly LOGCAT_PID=$!
 
-# captive_portal_mode as the guest had it before the network settle changed it
-# (empty until then). Put back on exit because every Android lane shares one
-# AVD cache key; the network it already validated keeps its own reading.
-captive_mode_prev=""
-# 1 while the settle holds mobile data down: a run that dies there would leave
-# the next target of a multi-target caller with no route, failing for our cause.
-data_off_pending=0
 cleanup() {
   if kill -0 "${LOGCAT_PID}" 2>/dev/null; then
     kill "${LOGCAT_PID}" 2>/dev/null || true
   fi
-  if (( data_off_pending == 1 )); then
-    adb -s "${DEVICE}" shell svc data enable >/dev/null 2>&1 || true
-  fi
-  if [[ "${captive_mode_prev}" =~ ^[0-9]+$ ]]; then
-    adb -s "${DEVICE}" shell settings put global captive_portal_mode "${captive_mode_prev}" \
-      >/dev/null 2>&1 || true
-  elif [[ -n "${captive_mode_prev}" ]]; then
-    adb -s "${DEVICE}" shell settings delete global captive_portal_mode >/dev/null 2>&1 || true
-  fi
+  # For the next target of a multi-target caller on the same device: mobile
+  # data the network settle died holding down, and the probing setting it
+  # changed (the network it already validated keeps its own reading).
+  guest_net_restore "${DEVICE}"
 }
 trap cleanup EXIT
 
@@ -1326,6 +1346,7 @@ else
     exit 2
   fi
   location_define=(--dart-define=HAVEN_E2E_LOCATION_RELAY="${HAVEN_E2E_LOCATION_RELAY}")
+  # HAVEN_GRADLE_DEPS-EXEMPT: a local run's fallback; every CI lane stages the APK its own build step made offline (/tmp/scenario.apk), so this build never runs there.
   flutter build apk \
     --debug \
     --target-platform android-x64 \
@@ -1456,8 +1477,9 @@ echo "Phase 3/4 — Permissions ready."
 # covers the relay, and from then on a Wi-Fi route is never readiness. A guest
 # whose cellular never comes up pays the whole wait and keeps Wi-Fi, which is
 # then the one network. The cellular wait is the readiness wait, so the worst
-# case is GUEST_NET_TIMEOUT_SECS, then WIFI_OFF_TIMEOUT_SECS and
-# NET_SETTLE_SECS below.
+# case is GUEST_NET_TIMEOUT_SECS, then GUEST_NET_DOWN_SECS and NET_SETTLE_SECS:
+# guest-net-lib.sh's guest_net_settle, which runs the whole sequence below for
+# this runner and for run-b6-location-provider-toggle.sh.
 #
 # READ BACK, NEVER ASSUMED: `svc wifi disable` exits 0 whether or not it took
 # effect, so the state is re-read from `settings get global wifi_on`.
@@ -1488,11 +1510,6 @@ echo "Phase 3/4 — Permissions ready."
 # relay host is not a literal address: the resolver is a different readiness
 # question, and with no route to show for cellular, Wi-Fi is kept.
 # -----------------------------------------------------------------
-readonly GUEST_NET_TIMEOUT_SECS="${GUEST_NET_TIMEOUT_SECS:-120}"
-readonly WIFI_OFF_TIMEOUT_SECS="${WIFI_OFF_TIMEOUT_SECS:-20}"
-# From `svc data enable` to a validated default network. Both observed
-# replacements took 3.05 s from teardown to CONNECTED.
-readonly NET_SETTLE_SECS="${NET_SETTLE_SECS:-16}"
 RELAY_HOST_IP="$(relay_host_ipv4 "${RELAY_URL}")"
 readonly RELAY_HOST_IP
 # 0 = the predicate ran and never saw a covering route; 1 = it ran and did;
@@ -1501,14 +1518,15 @@ readonly RELAY_HOST_IP
 # "judged ready" — that would blame the predicate for a verdict it never gave.
 net_ready=0
 route_table=""
-cellular=0
 # The interfaces the readiness verdict ignores: Wi-Fi's, once it was disabled.
 route_skip=""
-guest_route_table() {
-  # `|| true`d because adb itself fails while the device is still settling
-  # ("device offline"); an unreadable table is simply not-ready, which the
-  # predicate already reports, and the loop retries.
-  adb -s "${DEVICE}" shell cat /proc/net/route 2>&1 | tr -d '\r' || true
+settled_net=""
+net_unsettled() {
+  echo "ERROR: $1 An infrastructure fault, not a product defect: refusing to" \
+       "drive on a guest network that telephony will replace mid-drive." >&2
+  echo "---- guest networks (last read) ----" >&2
+  printf '%s\n' "${GN_STATE:-}" >&2
+  exit 1
 }
 if [[ -z "${RELAY_HOST_IP}" ]]; then
   echo "Guest network: relay host in '${RELAY_URL}' is not a literal IPv4," \
@@ -1516,90 +1534,27 @@ if [[ -z "${RELAY_HOST_IP}" ]]; then
        "keeping Wi-Fi."
   net_ready=2
 else
-  echo "Waiting for a non-Wi-Fi guest route to ${RELAY_HOST_IP} on ${DEVICE} (up to ${GUEST_NET_TIMEOUT_SECS}s)..."
-  net_waited=0
-  while (( net_waited < GUEST_NET_TIMEOUT_SECS )); do
-    route_table="$(guest_route_table)"
-    if guest_can_route_to "${route_table}" "${RELAY_HOST_IP}" 'wlan*'; then
-      cellular=1
-      break
-    fi
-    sleep 2
-    net_waited=$(( net_waited + 2 ))
-  done
-fi
-
-wifi_state() {
-  adb -s "${DEVICE}" shell settings get global wifi_on 2>/dev/null \
-    | tr -d '\r' | head -n 1
-}
-# guest_net_summary of the guest's ConnectivityService state: ids, transports,
-# states and flags, nothing else (see guest-net-lib.sh).
-guest_net_state() {
-  guest_net_summary "$(adb -s "${DEVICE}" shell dumpsys connectivity 2>&1 || true)"
-}
-net_unsettled() {
-  echo "ERROR: $1 An infrastructure fault, not a product defect: refusing to" \
-       "drive on a guest network that telephony will replace mid-drive." >&2
-  echo "---- guest networks (last read) ----" >&2
-  printf '%s\n' "${net_state:-}" >&2
-  exit 1
-}
-if (( cellular == 1 )); then
-  route_skip='wlan*'
-  echo "A non-Wi-Fi route covers ${RELAY_HOST_IP} after ${net_waited}s;" \
-       "disabling guest Wi-Fi on ${DEVICE} and replacing the cellular network" \
-       "with one that stays..."
-  captive_mode_prev="$(adb -s "${DEVICE}" shell settings get global captive_portal_mode \
-    2>/dev/null | tr -d '\r' | head -n 1 || true)"
-  adb -s "${DEVICE}" shell settings put global captive_portal_mode 0 >/dev/null 2>&1 || true
-  captive_mode="$(adb -s "${DEVICE}" shell settings get global captive_portal_mode \
-    2>/dev/null | tr -d '\r' | head -n 1 || true)"
-  if [[ "${captive_mode}" != 0 ]]; then
-    net_unsettled "captive_portal_mode read back '${captive_mode:-<unreadable>}', not 0, so the next network would probe through the egress guard and fail validation."
+  # guest-net-lib.sh: the route wait (GUEST_NET_TIMEOUT_SECS), then Wi-Fi and
+  # data down (GUEST_NET_DOWN_SECS) and data back as a validated network
+  # (NET_SETTLE_SECS).
+  settle_rc=0
+  guest_net_settle "${DEVICE}" "${RELAY_HOST_IP}" || settle_rc=$?
+  if (( settle_rc == 0 )); then
+    route_skip='wlan*'
+    settled_net="${GN_SETTLED_NET}"
+  elif (( settle_rc == 2 )); then
+    echo "WARN: no route outside Wi-Fi covered ${RELAY_HOST_IP} within" \
+         "${GUEST_NET_TIMEOUT_SECS}s — the emulator's cellular network never came" \
+         "up (CI run 41322563075), an infrastructure fault. Keeping Wi-Fi as the" \
+         "guest's one network: disabling it would leave none." >&2
+  else
+    net_unsettled "${GN_MSG}"
   fi
-  adb -s "${DEVICE}" shell svc wifi disable >/dev/null 2>&1 || true
-  data_off_pending=1
-  adb -s "${DEVICE}" shell svc data disable >/dev/null 2>&1 || true
-  wifi_waited=0
-  wifi_on="$(wifi_state)"
-  net_state="$(guest_net_state)"
-  while (( wifi_waited < WIFI_OFF_TIMEOUT_SECS )) \
-        && ! { wifi_is_off "${wifi_on}" && guest_net_is_down "${net_state}"; }; do
-    sleep 2
-    wifi_waited=$(( wifi_waited + 2 ))
-    wifi_on="$(wifi_state)"
-    net_state="$(guest_net_state)"
-  done
-  if ! wifi_is_off "${wifi_on}" || ! guest_net_is_down "${net_state}"; then
-    net_unsettled "within ${WIFI_OFF_TIMEOUT_SECS}s of disabling Wi-Fi and mobile data the guest did not reach no-network (wifi_on=${wifi_on:-<unreadable>})."
-  fi
-  echo "  Wi-Fi off (wifi_on=0) and no network left after ${wifi_waited}s; re-enabling mobile data..."
-  adb -s "${DEVICE}" shell svc data enable >/dev/null 2>&1 || true
-  data_off_pending=0
-  settle_waited=0
-  net_state="$(guest_net_state)"
-  while (( settle_waited < NET_SETTLE_SECS )) && ! guest_net_settled "${net_state}"; do
-    sleep 2
-    settle_waited=$(( settle_waited + 2 ))
-    net_state="$(guest_net_state)"
-  done
-  if ! guest_net_settled "${net_state}"; then
-    net_unsettled "within ${NET_SETTLE_SECS}s of re-enabling mobile data the default network was not a validated cellular network alone."
-  fi
-  settled_net="$(sed -n 's/^default //p' <<<"${net_state}")"
-  echo "GUEST-NET-SETTLED: the drive starts on default network ${settled_net}" \
-       "(cellular, validated, the only internet network) after ${settle_waited}s."
-elif (( net_ready == 0 )); then
-  echo "WARN: no route outside Wi-Fi covered ${RELAY_HOST_IP} within" \
-       "${GUEST_NET_TIMEOUT_SECS}s — the emulator's cellular network never came" \
-       "up (CI run 41322563075), an infrastructure fault. Keeping Wi-Fi as the" \
-       "guest's one network: disabling it would leave none." >&2
 fi
 
 if (( net_ready == 0 )); then
   # Read after the disable: the table the drive meets, not the one before it.
-  route_table="$(guest_route_table)"
+  route_table="$(guest_net_routes "${DEVICE}")"
   if guest_can_route_to "${route_table}" "${RELAY_HOST_IP}" "${route_skip}"; then
     net_ready=1
   fi
@@ -1691,7 +1646,7 @@ fi
 #     (DRIVE_MAX_ATTEMPTS-1) x (CONNECT_WATCHDOG_SECS + WATCHDOG_KILL_GRACE_SECS
 #                               + INSTALL_BARRIER_SECS + DRIVE_RETRY_SETTLE_SECS)
 #   + DRIVE_TIMEOUT + DRIVE_KILL_AFTER_SECS
-#   + INSTALL_BARRIER_SECS + WIFI_OFF_TIMEOUT_SECS + GUEST_NET_TIMEOUT_SECS
+#   + INSTALL_BARRIER_SECS + GUEST_NET_DOWN_SECS + GUEST_NET_TIMEOUT_SECS
 #   + NET_SETTLE_SECS
 #   + the unbounded adb and scan work
 #
@@ -1832,7 +1787,7 @@ echo "Phase 4/4 — Driving test on ${DEVICE} (timeout ${DRIVE_TIMEOUT}," \
 # `--no-pub`: skip the implicit `flutter pub get` that `flutter drive`
 # runs first. In CI the deps are already resolved (the workflow's "Get
 # Flutter dependencies" step AND the APK build both ran `pub get`), and
-# the network-egress guard rejects outbound :443 — so the implicit pub
+# the network-egress guard blocks outbound :443 — so the implicit pub
 # get's pub.dev advisory fetch
 # (https://pub.dev/api/packages/archive/advisories) fails with "Network
 # is unreachable" and aborts the entire drive BEFORE the app launches
@@ -1938,7 +1893,7 @@ done
 # The settle's own proof in CI: the network the drive ended on, against the
 # one it started on. A diagnostic, never a verdict.
 if [[ -n "${settled_net:-}" ]]; then
-  net_state="$(guest_net_state)"
+  net_state="$(guest_net_read "${DEVICE}")"
   end_net="$(sed -n 's/^default //p' <<<"${net_state}")"
   if [[ "${end_net}" == "${settled_net}" ]]; then
     echo "GUEST-NET-END: the drive ended on default network ${end_net}, the one it started on."

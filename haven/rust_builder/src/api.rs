@@ -1046,6 +1046,19 @@ fn get_or_create_circle_db_key() -> Result<zeroize::Zeroizing<String>, String> {
     Ok(key)
 }
 
+/// The circles.db key the keyring already holds, hex-encoded, or `None`.
+///
+/// For the read-only [`circle_names_preview`]: unlike
+/// [`get_or_create_circle_db_key`] it mints no key and runs no access-policy
+/// migration, so it writes no keyring entry. On Android the keyring store's
+/// read makes its Keystore wrapping key when that is missing, as the opener's
+/// read does. Every failure is `None`.
+fn read_existing_circle_db_key() -> Option<zeroize::Zeroizing<String>> {
+    let entry = keyring_core::Entry::new(CIRCLES_DB_SERVICE, CIRCLES_DB_KEY_ID).ok()?;
+    let secret = zeroize::Zeroizing::new(entry.get_secret().ok()?);
+    Some(zeroize::Zeroizing::new(hex::encode(&*secret)))
+}
+
 /// Removes one keyring entry, distinguishing "already gone" from a genuine
 /// failure.
 ///
@@ -1247,11 +1260,12 @@ pub async fn wipe_all_mls_state(data_dir: String) -> Result<(), String> {
 /// notice is owed — `true` from the first pass that deleted a pre-migration
 /// store, in any isolate, until [`acknowledge_storage_reset`].
 ///
-/// Sync, so `main.dart` decides the notice before `runApp`. The store openers
-/// (`CircleManager::new` and [`tile_cache_init`]) also run it, because a
-/// background isolate may open first; it is idempotent. A fresh install has no
-/// pre-migration circle data and is never shown the notice.
-#[flutter_rust_bridge::frb(sync)]
+/// Not sync: the process's first pass makes a keyring round trip per retired
+/// entry, which must not run on the Dart UI thread; `main.dart` awaits it
+/// before `runApp`. The store openers (`CircleManager::new` and
+/// [`tile_cache_init`]) also run it, because a background isolate may open
+/// first; it is idempotent, and its deletions run once per process. A fresh
+/// install has no pre-migration circle data and is never shown the notice.
 #[must_use]
 pub fn reset_pre_v2_storage(data_dir: String) -> bool {
     // The reset destroys keyring entries, so the platform store must exist
@@ -2091,6 +2105,9 @@ pub enum CircleEngineStateFfi {
     /// An admin disbanded the circle: nothing is sent or received for it,
     /// and it can only be left.
     Disbanded,
+    /// This device's copy is recorded removed: nothing is sent for it, it is
+    /// still received for, and being invited back ends it.
+    Removed,
     /// MDK halted the circle at its last stable epoch and applies nothing it
     /// receives: read from its persisted flag on every read, so it holds
     /// across a restart and ends when an admin adds this device again.
@@ -2103,6 +2120,7 @@ impl From<haven_core::circle::CircleEngineState> for CircleEngineStateFfi {
             haven_core::circle::CircleEngineState::Live => Self::Live,
             haven_core::circle::CircleEngineState::Quarantined => Self::Quarantined,
             haven_core::circle::CircleEngineState::Disbanded => Self::Disbanded,
+            haven_core::circle::CircleEngineState::Removed => Self::Removed,
             haven_core::circle::CircleEngineState::Unrecoverable => Self::Unrecoverable,
         }
     }
@@ -2593,6 +2611,67 @@ pub struct CircleHealthFfi {
     pub last_publish_acked_at_ms: Option<i64>,
     /// When a peer's location for this circle was last persisted (ms).
     pub last_peer_event_at_ms: Option<i64>,
+}
+
+/// Which of its three states the stored circle selection is in
+/// ([`CircleSelectionFfi`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CircleSelectionStateFfi {
+    /// Nothing was ever chosen, or the circle that was chosen is gone.
+    NeverChosen,
+    /// The user chose to have no circle selected.
+    NoCircle,
+    /// A circle: [`CircleSelectionFfi::mls_group_id`] names it.
+    Circle,
+}
+
+/// The circle the user last selected, as the encrypted circle store holds it
+/// (owner decision D1). Mirrors `haven_core::circle::CircleSelection`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct CircleSelectionFfi {
+    pub state: CircleSelectionStateFfi,
+    /// The selected circle's MLS group id: `Some` exactly when `state` is
+    /// [`CircleSelectionStateFfi::Circle`].
+    pub mls_group_id: Option<Vec<u8>>,
+}
+
+/// The state alone: the id names a circle (Security Rule 15).
+impl std::fmt::Debug for CircleSelectionFfi {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CircleSelectionFfi")
+            .field("state", &self.state)
+            .finish_non_exhaustive()
+    }
+}
+
+impl From<haven_core::circle::CircleSelection> for CircleSelectionFfi {
+    fn from(selection: haven_core::circle::CircleSelection) -> Self {
+        use haven_core::circle::CircleSelection;
+        match selection {
+            CircleSelection::NeverChosen => Self {
+                state: CircleSelectionStateFfi::NeverChosen,
+                mls_group_id: None,
+            },
+            CircleSelection::NoCircle => Self {
+                state: CircleSelectionStateFfi::NoCircle,
+                mls_group_id: None,
+            },
+            CircleSelection::Circle(id) => Self {
+                state: CircleSelectionStateFfi::Circle,
+                mls_group_id: Some(id.as_slice().to_vec()),
+            },
+        }
+    }
+}
+
+/// What [`CircleManagerFfi::set_circle_selection`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CircleSelectionOutcomeFfi {
+    /// The selection is stored.
+    Stored,
+    /// The id names no circle on this device: nothing was stored, and the
+    /// selection is as it was.
+    UnknownCircle,
 }
 
 /// A persisted last-known location for a circle member (FFI-friendly).
@@ -4198,6 +4277,61 @@ impl CircleManagerFfi {
         .await
     }
 
+    /// How long each stage of this manager's MLS session open took, to a
+    /// fixed bucket, the whole open first: for the start-up timeline, never
+    /// for a log. MDK's exact count of quarantined groups is not among it.
+    #[flutter_rust_bridge::frb(sync)]
+    #[must_use]
+    pub fn session_open_timings(&self) -> Vec<SessionOpenTimingFfi> {
+        self.inner
+            .session_open_timings()
+            .into_iter()
+            .map(Into::into)
+            .collect()
+    }
+
+    /// Reads the circle the user last selected (owner decision D1), which
+    /// lives only in the encrypted circle store.
+    ///
+    /// # Errors
+    ///
+    /// Returns a fixed error string if the store cannot be read.
+    pub async fn circle_selection(&self) -> Result<CircleSelectionFfi, String> {
+        let inner = self.inner.clone();
+        run_blocking(move || {
+            inner
+                .circle_selection()
+                .map(CircleSelectionFfi::from)
+                .map_err(|e| e.to_string())
+        })
+        .await
+    }
+
+    /// Stores the user's selection: the circle `mls_group_id` names, or, with
+    /// `None`, the choice of no circle. A selected circle's deletion returns
+    /// the selection to never chosen; nothing here can.
+    ///
+    /// # Errors
+    ///
+    /// Returns a fixed error string if the store cannot be written. An id
+    /// that names no circle is not an error: it is
+    /// [`CircleSelectionOutcomeFfi::UnknownCircle`].
+    pub async fn set_circle_selection(
+        &self,
+        mls_group_id: Option<Vec<u8>>,
+    ) -> Result<CircleSelectionOutcomeFfi, String> {
+        let inner = self.inner.clone();
+        run_blocking(move || {
+            let circle = mls_group_id.as_deref().map(GroupId::from_slice);
+            match inner.set_circle_selection(circle.as_ref()) {
+                Ok(()) => Ok(CircleSelectionOutcomeFfi::Stored),
+                Err(CoreCircleError::NotFound(_)) => Ok(CircleSelectionOutcomeFfi::UnknownCircle),
+                Err(e) => Err(e.to_string()),
+            }
+        })
+        .await
+    }
+
     /// Wipes every last-known location row.
     ///
     /// Called from the identity-deletion path so no stale location data
@@ -4853,10 +4987,28 @@ impl CircleManagerFfi {
             });
         };
 
-        let deletion = haven_core::relay::build_nip09_deletion(&keys, record.event_id, wire_kind)
-            .map_err(|e| format!("Failed to build deletion: {e}"))?;
+        let deletion = haven_core::relay::build_nip09_deletion_of(
+            &keys,
+            record.event_id,
+            wire_kind,
+            record.published_at,
+        )
+        .map_err(|e| format!("Failed to build deletion: {e}"))?;
         let deletion_json = serde_json::to_string(&deletion)
             .map_err(|e| format!("Failed to serialize deletion: {e}"))?;
+        // Its coordinate covers every list of the kind not dated after it, on
+        // any relay it reaches — a lookup relay that is also sent the corrected
+        // list, or a kept one it is rebroadcast to. Floored here, before it can
+        // leave, the corrected list is dated after it.
+        let floor = i64::try_from(deletion.created_at.as_secs())
+            .map_err(|_| "Failed to build deletion".to_string())?;
+        let inner = self.inner.clone();
+        run_blocking(move || {
+            inner
+                .record_published_event(kind_u16, "", &record.event_id, &pubkey, floor)
+                .map_err(|e| e.to_string())
+        })
+        .await?;
 
         Ok(BuiltUnpublishFfi {
             replacement_event_json: None,
@@ -4957,10 +5109,10 @@ impl CircleManagerFfi {
 
 use haven_core::circle::{ProfilePendingState, ProfileSyncOutcome, ProfileSyncReport};
 use haven_core::profile::{
-    build_blank_metadata_event, build_nip09_deletion, download_profile_picture,
-    fetch_profiles_assigned, picture_sync_action, publish_metadata, read_own_profile_on_relays,
-    AssignedFetch, CachedProfile, OwnProfileOnRelays, PendingEdits, PictureSyncAction,
-    ProfileError, ProfileState, PROFILE_INTER_REQ_JITTER_MS,
+    build_profile_retraction, download_profile_picture, fetch_profiles_assigned,
+    picture_sync_action, publish_metadata, read_own_profile_on_relays, AssignedFetch,
+    CachedProfile, OwnProfileOnRelays, PendingEdits, PictureSyncAction, ProfileError, ProfileState,
+    PROFILE_INTER_REQ_JITTER_MS,
 };
 // Only the test modules build a profile row by hand.
 #[cfg(test)]
@@ -6486,13 +6638,12 @@ impl CircleManagerFfi {
             return Ok(());
         }
 
-        // 1. Blank kind-0 republish (supersedes any prior profile). Floor its
-        // `created_at` above the freshest kind-0 we know about — the newer of
-        // (a) the relay's canonical own profile and (b) our local optimistic
-        // cache — so the retraction supersedes even a concurrent OTHER-client
+        // The blank is dated past the freshest kind-0 we know about — the
+        // newer of (a) the relay's canonical own profile and (b) our local
+        // optimistic cache — so it supersedes even a concurrent OTHER-client
         // edit and even when the delete lands in the same second as the last
-        // edit (replaceable-event determinism — otherwise the blank could tie and
-        // the relay keep the old profile, so peers never see the deletion).
+        // edit (otherwise the blank could tie and the relay keep the old
+        // profile, so peers never see the deletion).
         let fetched_prev = fetched.and_then(|cp| u64::try_from(cp.event_created_at).ok());
         let local_prev = self
             .inner
@@ -6501,21 +6652,21 @@ impl CircleManagerFfi {
             .flatten()
             .and_then(|cp| u64::try_from(cp.event_created_at).ok());
         let prev_created_at = [fetched_prev, local_prev].into_iter().flatten().max();
-        let blank =
-            build_blank_metadata_event(&keys, prev_created_at).map_err(redact_profile_err)?;
-        let published = publish_metadata(&relay, &blank, &write_relays)
-            .await
-            .map_err(redact_profile_err)?;
-
-        // 2. Best-effort NIP-09 deletion of the last published kind-0.
-        if let Some(last) = self
+        let last_published = self
             .inner
             .last_published_event(0, "", &own_pk)
             .map_err(redact_profile_err)?
-        {
-            let deletion = build_nip09_deletion(&keys, last.event_id, nostr::Kind::Metadata)
-                .map_err(redact_profile_err)?;
-            // A deletion that no relay honors must not fail the whole op.
+            .map(|last| last.event_id);
+        let retraction = build_profile_retraction(&keys, last_published, prev_created_at)
+            .map_err(redact_profile_err)?;
+        let blank = retraction.blank;
+        // 1. Blank kind-0 republish (supersedes any prior profile).
+        let published = publish_metadata(&relay, &blank, &write_relays)
+            .await
+            .map_err(redact_profile_err)?;
+        // 2. Best-effort NIP-09 deletion of the last published kind-0. A
+        // deletion that no relay honors must not fail the whole op.
+        if let Some(deletion) = retraction.deletion {
             let _ = publish_metadata(&relay, &deletion, &write_relays).await;
         }
 
@@ -6627,7 +6778,7 @@ pub fn default_relays() -> Vec<String> {
 ///
 /// Forwards to [`haven_core::circle::set_default_relays_for_test`] (debug
 /// builds) or returns an error in release builds. Intended to be called
-/// from a Patrol scenario's `setUpAll` before any service creation so every
+/// from an E2E scenario's `setUpAll` before any service creation so every
 /// Rust call site that touches the default relay list redirects to the
 /// local strfry.
 ///
@@ -6682,7 +6833,7 @@ pub fn discovery_relays() -> Vec<String> {
 ///
 /// Forwards to [`haven_core::relay::set_discovery_relays_for_test`] (debug
 /// builds) or returns an error in release builds. Intended to be called from
-/// a Patrol scenario's `setUpAll` (alongside [`set_default_relays_for_test`])
+/// an E2E scenario's `setUpAll` (alongside [`set_default_relays_for_test`])
 /// so every Rust discovery read redirects to the local strfry and the suite
 /// stays hermetic.
 ///
@@ -6717,8 +6868,8 @@ pub fn set_discovery_relays_for_test(_relays: Vec<String>) -> Result<(), String>
 /// Overrides the profile-plane relay pool for E2E tests.
 ///
 /// Forwards to [`haven_core::profile::set_profile_relays_for_test`] (debug
-/// builds) or returns an error in release builds. Intended to be called from a
-/// Patrol scenario's `setUpAll` (alongside [`set_default_relays_for_test`]) so
+/// builds) or returns an error in release builds. Intended to be called from an
+/// E2E scenario's `setUpAll` (alongside [`set_default_relays_for_test`]) so
 /// kind-0 traffic resolves to hermetic local relays instead of the curated
 /// public pool.
 ///
@@ -7477,7 +7628,7 @@ pub enum PublishStatusFfi {
     Stale,
     /// Staged and neither recorded nor undone: not sent.
     Unrecorded,
-    /// Not asked of the engine at all: see the outcome's `refusal`.
+    /// Not made, and nothing left the device: see the outcome's `refusal`.
     Refused,
 }
 
@@ -7497,7 +7648,7 @@ impl From<haven_core::relay::fanout::EvolutionStatus> for PublishStatusFfi {
     }
 }
 
-/// Why an entry asked nothing of the engine: each is fixed copy the UI
+/// Why an entry made nothing and sent nothing: each is fixed copy the UI
 /// chooses by variant (Security Rule 8).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RefusalFfi {
@@ -7518,6 +7669,10 @@ pub enum RefusalFfi {
     RoutingCollision,
     /// The user's own relay lists cover every relay a new circle may use.
     NoLocationRelay,
+    /// A Welcome the change would send is larger than a relay takes: the
+    /// circle has no room for everyone it would add. Undone before anything
+    /// left the device; nobody was added.
+    CircleFull,
 }
 
 /// The typed refusal `error` is, if the UI must tell it apart.
@@ -7531,6 +7686,7 @@ fn refusal_of(error: &haven_core::circle::CircleError) -> Option<RefusalFfi> {
         E::SendBlockedByDeparture => Some(RefusalFfi::SendBlockedByDeparture),
         E::RoutingCollision => Some(RefusalFfi::RoutingCollision),
         E::NoLocationRelay => Some(RefusalFfi::NoLocationRelay),
+        E::CircleFull => Some(RefusalFfi::CircleFull),
         _ => None,
     }
 }
@@ -7539,7 +7695,7 @@ fn refusal_of(error: &haven_core::circle::CircleError) -> Option<RefusalFfi> {
 pub struct EvolutionOutcomeFfi {
     /// Where the change stands.
     pub status: PublishStatusFfi,
-    /// Why nothing was asked of the engine, when `status` is `Refused`.
+    /// Why nothing was made, when `status` is `Refused`.
     pub refusal: Option<RefusalFfi>,
     /// How many of this change's Welcomes an inbox relay acknowledged.
     pub welcomes_delivered: u32,
@@ -7686,6 +7842,9 @@ impl From<haven_core::relay::fanout::SendHeld> for SendHeldFfi {
 pub enum RecoveryCauseFfi {
     /// An admin disbanded the circle: nothing is ever sent for it again.
     Disbanded,
+    /// This device is no longer in the circle and did not ask to leave it:
+    /// being invited back ends it, and it can be left.
+    Removed,
     /// MDK halted the circle: an admin adding this device again repairs it in
     /// place; re-creating it is the other way out.
     Unrecoverable,
@@ -7722,6 +7881,7 @@ impl From<haven_core::relay::fanout::RecoveryCause> for RecoveryCauseFfi {
         use haven_core::relay::fanout::RecoveryCause as C;
         match cause {
             C::Disbanded => Self::Disbanded,
+            C::Removed => Self::Removed,
             C::Unrecoverable => Self::Unrecoverable,
             C::Quarantined => Self::Quarantined,
             C::RoutingCollision => Self::RoutingCollision,
@@ -8359,7 +8519,8 @@ pub enum ReinviteResultFfi {
     /// Given up: the user invites again.
     GaveUp,
     /// Ended by MDK: this device is no member, the invitees are already in,
-    /// or a conflict.
+    /// or a conflict; or its queued copy left the queue unmade, as an invite
+    /// whose Welcome no relay would take does. Nothing is owed after.
     Ended,
     /// Not made this time: the engine or the store failed; it is still owed
     /// and tried again at its next lookup.
@@ -8456,6 +8617,9 @@ pub enum ChangeNoteFfi {
     /// circle is held until it itself is left; leaving one does not release
     /// the other.
     RoutingCollision,
+    /// A queued invite was taken out unsent: the circle has no room for
+    /// everyone it would add.
+    CircleFull,
 }
 
 impl From<haven_core::nostr::mls::ChangeNote> for ChangeNoteFfi {
@@ -8476,6 +8640,7 @@ impl From<haven_core::nostr::mls::ChangeNote> for ChangeNoteFfi {
             N::ChangeWithdrawn => Self::ChangeWithdrawn,
             N::WelcomeOwed => Self::WelcomeOwed,
             N::RoutingCollision => Self::RoutingCollision,
+            N::CircleFull => Self::CircleFull,
         }
     }
 }
@@ -8613,7 +8778,8 @@ impl RelayManagerFfi {
     /// An invitee with no inbox relay a Welcome could reach refuses the
     /// create before anything exists ([`RefusalFfi::MissingWelcomeRelays`]),
     /// as does an empty `relays` the location pool cannot serve once the
-    /// user's own relays are left out ([`RefusalFfi::NoLocationRelay`]).
+    /// user's own relays are left out ([`RefusalFfi::NoLocationRelay`]), and
+    /// a founding Welcome larger than a relay takes ([`RefusalFfi::CircleFull`]).
     // One Dart argument per Rust parameter (the FRB contract).
     #[allow(clippy::too_many_arguments)]
     pub async fn create_circle_driven(
@@ -8672,7 +8838,9 @@ impl RelayManagerFfi {
     /// its invitee's inbox relays once a relay takes the commit.
     ///
     /// `foreground` is the caller's word that the app is in front of its user;
-    /// a change is made only then ([`RefusalFfi::ForegroundOnly`]).
+    /// a change is made only then ([`RefusalFfi::ForegroundOnly`]). An invite
+    /// whose Welcome would be larger than a relay takes is undone before
+    /// anything leaves the device, whole ([`RefusalFfi::CircleFull`]).
     pub async fn add_members_driven(
         &self,
         circle: &CircleManagerFfi,
@@ -10946,7 +11114,10 @@ impl RelayManagerFfi {
                 // so it supersedes even when a maintenance cycle fires in the same
                 // second as a manual edit whose event hasn't propagated to the
                 // probed relays yet (NIP-01 replaceable-event determinism). A
-                // failed lookup falls back to now() — no worse than before.
+                // failed lookup falls back to now(): a list then not dated after
+                // a removal's deletion is lost only where that deletion lands, as
+                // if this pass had not signed, until a later pass heals it there;
+                // not signing would also leave the kept relays the old list.
                 let kind_u16 = kind.as_u16();
                 let last_published_at = {
                     let cm = circle_mgr.clone();
@@ -11096,6 +11267,33 @@ mod tests {
         assert_eq!(
             super::refusal_of(&haven_core::circle::CircleError::NoLocationRelay),
             Some(super::RefusalFfi::NoLocationRelay)
+        );
+    }
+
+    /// An invite or a create whose Welcome no relay would take crosses as the
+    /// typed refusal, never an error string and never a made change: the
+    /// create's outcome is chosen by `refusal_of`, the invite's by `answer`.
+    #[test]
+    fn a_change_the_circle_has_no_room_for_crosses_typed() {
+        use super::{EvolutionOutcomeFfi, PublishStatusFfi, RefusalFfi};
+        use haven_core::circle::CircleError as E;
+        assert_eq!(
+            super::refusal_of(&E::CircleFull),
+            Some(RefusalFfi::CircleFull)
+        );
+        assert!(
+            matches!(
+                EvolutionOutcomeFfi::answer(Err(E::CircleFull)),
+                Ok(EvolutionOutcomeFfi {
+                    status: PublishStatusFfi::Refused,
+                    refusal: Some(RefusalFfi::CircleFull),
+                    welcomes_delivered: 0,
+                    welcomes_total: 0,
+                    reinvite_owed: false,
+                    ..
+                })
+            ),
+            "an invite the circle has no room for crossed untyped, or as made",
         );
     }
 
@@ -14105,6 +14303,176 @@ pub fn is_session_live(data_dir: String) -> Result<bool, String> {
     haven_core::nostr::mls::storage::is_session_live(&db).map_err(|e| e.to_string())
 }
 
+/// Waits until no live MLS session is registered for `data_dir`
+/// ([`is_session_live`] reads `false`): `true` as soon as that is so, `false`
+/// when `timeout_ms` passes first. The release itself wakes the wait
+/// (`haven_core::nostr::mls::storage::wait_for_session_release`); nothing
+/// polls.
+///
+/// Async, with the timed wait in `haven-core`: a sync entry would hold a
+/// bridge worker thread for the whole wait.
+///
+/// Advisory, as [`is_session_live`] is: `true` does not make an open safe.
+///
+/// # Errors
+///
+/// Returns a fixed string if `data_dir` cannot be reduced to a canonical
+/// registry key — never `true`, which would be fail-open.
+pub async fn wait_for_session_release(data_dir: String, timeout_ms: u32) -> Result<bool, String> {
+    let db = haven_core::nostr::mls::storage::session_db_path(std::path::Path::new(&data_dir));
+    haven_core::nostr::mls::storage::wait_for_session_release(
+        &db,
+        std::time::Duration::from_millis(u64::from(timeout_ms)),
+    )
+    .await
+    .map_err(|_| "could not resolve the session database".to_string())
+}
+
+/// A stage of the MLS session's open
+/// (`haven_core::nostr::mls::SessionOpenPhase`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionOpenPhaseFfi {
+    /// The whole open.
+    Total,
+    /// Opening, keying and migrating the encrypted store.
+    StorageOpen,
+    /// Building the engine.
+    EngineBuild,
+    /// Listing and hydrating the stored groups.
+    GroupHydration,
+}
+
+/// The bucket a stage's duration fell in
+/// (`haven_core::nostr::mls::OpenDurationBucket`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenDurationBucketFfi {
+    /// Under 10 ms.
+    Under10Ms,
+    /// 10 ms or more, under 30 ms.
+    Under30Ms,
+    /// 30 ms or more, under 100 ms.
+    Under100Ms,
+    /// 100 ms or more, under 300 ms.
+    Under300Ms,
+    /// 300 ms or more, under 1 s.
+    Under1S,
+    /// 1 s or more, under 3 s.
+    Under3S,
+    /// 3 s or more.
+    AtLeast3S,
+}
+
+/// One stage of the session's open with the bucket its duration fell in
+/// ([`CircleManagerFfi::session_open_timings`]). Two fieldless enums: no
+/// duration and no count can cross here (Security Rule 15).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionOpenTimingFfi {
+    /// Which stage.
+    pub phase: SessionOpenPhaseFfi,
+    /// How long it took, bucketed.
+    pub bucket: OpenDurationBucketFfi,
+}
+
+impl
+    From<(
+        haven_core::nostr::mls::SessionOpenPhase,
+        haven_core::nostr::mls::OpenDurationBucket,
+    )> for SessionOpenTimingFfi
+{
+    fn from(
+        (phase, bucket): (
+            haven_core::nostr::mls::SessionOpenPhase,
+            haven_core::nostr::mls::OpenDurationBucket,
+        ),
+    ) -> Self {
+        use haven_core::nostr::mls::{OpenDurationBucket as B, SessionOpenPhase as P};
+        Self {
+            phase: match phase {
+                P::Total => SessionOpenPhaseFfi::Total,
+                P::StorageOpen => SessionOpenPhaseFfi::StorageOpen,
+                P::EngineBuild => SessionOpenPhaseFfi::EngineBuild,
+                P::GroupHydration => SessionOpenPhaseFfi::GroupHydration,
+            },
+            bucket: match bucket {
+                B::Under10Ms => OpenDurationBucketFfi::Under10Ms,
+                B::Under30Ms => OpenDurationBucketFfi::Under30Ms,
+                B::Under100Ms => OpenDurationBucketFfi::Under100Ms,
+                B::Under300Ms => OpenDurationBucketFfi::Under300Ms,
+                B::Under1S => OpenDurationBucketFfi::Under1S,
+                B::Under3S => OpenDurationBucketFfi::Under3S,
+                B::AtLeast3S => OpenDurationBucketFfi::AtLeast3S,
+            },
+        }
+    }
+}
+
+/// The circle names a launch may show while the circle manager is still
+/// opening ([`circle_names_preview`]).
+///
+/// Names only: nothing here identifies a circle to any other call, so nothing
+/// can be published to, or read for, a row built from it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct CircleNamesPreviewFfi {
+    /// `false` when the store could not be read; `names` is then empty and
+    /// says nothing about how many circles there are.
+    pub known: bool,
+    /// One display name per circle the circle list will show, in its order.
+    pub names: Vec<String>,
+    /// The index in `names` of the stored circle selection, when it names a
+    /// listed circle.
+    pub selected: Option<u32>,
+}
+
+/// Whether it answered, and nothing else: a name identifies a circle, and how
+/// many there are tells users apart (Security Rule 15).
+impl std::fmt::Debug for CircleNamesPreviewFfi {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CircleNamesPreviewFfi")
+            .field("known", &self.known)
+            .finish_non_exhaustive()
+    }
+}
+
+impl From<haven_core::circle::CircleNamesPreview> for CircleNamesPreviewFfi {
+    fn from(preview: haven_core::circle::CircleNamesPreview) -> Self {
+        match preview {
+            haven_core::circle::CircleNamesPreview::Unknown => Self {
+                known: false,
+                names: Vec::new(),
+                selected: None,
+            },
+            haven_core::circle::CircleNamesPreview::Known { names, selected } => Self {
+                known: true,
+                names,
+                selected: selected.and_then(|index| u32::try_from(index).ok()),
+            },
+        }
+    }
+}
+
+/// Reads the display names of `data_dir`'s circles from the encrypted circle
+/// store, once, without opening it for writing and without the MLS session
+/// (`haven_core::circle::circle_names_preview`).
+///
+/// It creates no file and no key, takes no part in the Rule-14 session
+/// handover, and can be called while another isolate holds the session.
+/// `known: false` covers every reason it cannot answer — the storage reset has
+/// not run in this process ([`reset_pre_v2_storage`]), no store or no key yet,
+/// a store another build wrote, a store busy past a short wait — and is never
+/// to be shown as "no circles". Infallible by type: there is no error string
+/// to inspect (Security Rule 8).
+pub async fn circle_names_preview(data_dir: String) -> CircleNamesPreviewFfi {
+    tokio::task::spawn_blocking(move || {
+        haven_core::circle::circle_names_preview(
+            std::path::Path::new(&data_dir),
+            read_existing_circle_db_key,
+        )
+    })
+    .await
+    .unwrap_or(haven_core::circle::CircleNamesPreview::Unknown)
+    .into()
+}
+
 /// Force-stops and clears the process-global live-sync session so its
 /// `Arc<CoreCircleManager>` clones drop, letting another isolate acquire the
 /// Rule-14 [`LiveSessionGuard`] on the same `session.sqlite`.
@@ -15142,6 +15510,278 @@ mod maintenance_real_ffi_tests {
         );
     }
 
+    /// The FFI release wait over the real production path: it must watch the
+    /// database a manager on `data_dir` holds, or it would answer "released"
+    /// while the foreground service still has the session.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_release_wait_ends_when_the_manager_on_that_data_dir_drops() {
+        let _keyring_guard = super::SHARED_KEYRING_TEST_LOCK.lock().await;
+        install_test_seams();
+        let keys = Keys::generate();
+        let dir = DataDir::new("session_release_wait");
+        let wait =
+            |timeout_ms| super::wait_for_session_release(dir.as_str().to_owned(), timeout_ms);
+
+        assert!(
+            wait(0).await.expect("nothing open"),
+            "nothing holds the session yet"
+        );
+
+        let held = CircleManagerFfi::new(dir.as_str(), secret_bytes(&keys)).expect("open");
+        assert!(
+            !wait(0).await.expect("held"),
+            "a held session is not released, however short the bound"
+        );
+
+        // Bounded far beyond the test: only the drop can end this wait in
+        // time, and a wait on the wrong database would have returned `true`
+        // above.
+        let waiter = tokio::spawn(wait(600_000));
+        drop(held);
+        assert!(waiter.await.expect("join").expect("released"));
+    }
+
+    /// A data directory with no canonical registry key is an error in fixed
+    /// text, never "released" and never the path.
+    #[tokio::test]
+    async fn the_release_wait_fails_closed_without_naming_the_directory() {
+        let dir = DataDir::new("session_release_wait_missing");
+        let missing = format!("{}/does-not-exist", dir.as_str());
+
+        let err = super::wait_for_session_release(missing, 0)
+            .await
+            .expect_err("no canonical key: never `true`");
+        assert_eq!(err, "could not resolve the session database");
+    }
+
+    /// The stored circle selection across the bridge: three states told
+    /// apart by an enum, an unknown id answered by a typed outcome with
+    /// nothing stored, and the selection ended by its circle's leave.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_stored_circle_selection_is_typed_and_ends_with_its_circle() {
+        use super::{CircleSelectionOutcomeFfi as Outcome, CircleSelectionStateFfi as State};
+
+        let _keyring_guard = super::SHARED_KEYRING_TEST_LOCK.lock().await;
+        install_test_seams();
+        let keys = Keys::generate();
+        let dir = DataDir::new("circle_selection");
+        let manager = CircleManagerFfi::new(dir.as_str(), secret_bytes(&keys)).expect("open");
+        let circle = manager
+            .inner
+            .create_circle(
+                &keys,
+                vec![],
+                &haven_core::circle::CircleConfig::new("Selected")
+                    .with_relays(vec!["wss://group.example.com".to_string()]),
+            )
+            .await
+            .expect("a circle of one")
+            .circle
+            .mls_group_id
+            .as_slice()
+            .to_vec();
+        let read = || async { manager.circle_selection().await.expect("read") };
+
+        let never = read().await;
+        assert_eq!(
+            (never.state, never.mls_group_id),
+            (State::NeverChosen, None)
+        );
+
+        let unknown = manager.set_circle_selection(Some(vec![9; 32])).await;
+        assert_eq!(unknown, Ok(Outcome::UnknownCircle));
+        assert_eq!(read().await.state, State::NeverChosen, "nothing was stored");
+
+        let stored = manager.set_circle_selection(Some(circle.clone())).await;
+        assert_eq!(stored, Ok(Outcome::Stored));
+        let selected = read().await;
+        assert_eq!(
+            (selected.state, selected.mls_group_id),
+            (State::Circle, Some(circle.clone()))
+        );
+
+        assert_eq!(
+            manager.set_circle_selection(None).await,
+            Ok(Outcome::Stored)
+        );
+        let none = read().await;
+        assert_eq!((none.state, none.mls_group_id), (State::NoCircle, None));
+
+        assert_eq!(
+            manager.set_circle_selection(Some(circle.clone())).await,
+            Ok(Outcome::Stored)
+        );
+        manager
+            .complete_leave(circle)
+            .await
+            .expect("the leave ends");
+        let after = read().await;
+        assert_eq!(
+            (after.state, after.mls_group_id),
+            (State::NeverChosen, None),
+            "a selection never names a circle that is gone"
+        );
+
+        // The logout wipe deletes the store, and the choice of no circle
+        // with it: the next identity has never chosen.
+        assert_eq!(
+            manager.set_circle_selection(None).await,
+            Ok(Outcome::Stored)
+        );
+        drop(manager);
+        super::wipe_all_mls_state(dir.as_str()).await.expect("wipe");
+        let next = CircleManagerFfi::new(dir.as_str(), secret_bytes(&Keys::generate()))
+            .expect("the next identity opens");
+        let fresh = next.circle_selection().await.expect("read");
+        assert_eq!(
+            (fresh.state, fresh.mls_group_id),
+            (State::NeverChosen, None)
+        );
+    }
+
+    /// The open's timings cross the bridge as stages and buckets only: every
+    /// stage once, the whole first, and a type with room for nothing else.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_session_open_timings_cross_as_stages_and_buckets_only() {
+        use super::{
+            OpenDurationBucketFfi as Bucket, SessionOpenPhaseFfi as Phase, SessionOpenTimingFfi,
+        };
+
+        let _keyring_guard = super::SHARED_KEYRING_TEST_LOCK.lock().await;
+        install_test_seams();
+        let dir = DataDir::new("open_timings");
+        let manager =
+            CircleManagerFfi::new(dir.as_str(), secret_bytes(&Keys::generate())).expect("open");
+
+        let timings = manager.session_open_timings();
+        assert_eq!(
+            timings
+                .iter()
+                .map(|timing| timing.phase)
+                .collect::<Vec<_>>(),
+            [
+                Phase::Total,
+                Phase::StorageOpen,
+                Phase::EngineBuild,
+                Phase::GroupHydration
+            ]
+        );
+        assert_eq!(timings, manager.session_open_timings(), "captured once");
+
+        // Naming every field, so a third one stops this compiling; and a byte
+        // apiece, so neither can come to carry a duration or a count.
+        let SessionOpenTimingFfi { phase, bucket } = timings[0];
+        let (_, _): (Phase, Bucket) = (phase, bucket);
+        assert_eq!(size_of::<Phase>(), 1);
+        assert_eq!(size_of::<Bucket>(), 1);
+        assert_eq!(size_of::<SessionOpenTimingFfi>(), 2);
+    }
+
+    /// Each core stage and bucket crosses as the one of the same name.
+    #[test]
+    fn every_stage_and_bucket_crosses_as_its_namesake() {
+        use super::{
+            OpenDurationBucketFfi as Bucket, SessionOpenPhaseFfi as Phase, SessionOpenTimingFfi,
+        };
+        use haven_core::nostr::mls::{OpenDurationBucket as B, SessionOpenPhase as P};
+
+        for (phase, crossed) in [
+            (P::Total, Phase::Total),
+            (P::StorageOpen, Phase::StorageOpen),
+            (P::EngineBuild, Phase::EngineBuild),
+            (P::GroupHydration, Phase::GroupHydration),
+        ] {
+            assert_eq!(
+                SessionOpenTimingFfi::from((phase, B::Under10Ms)).phase,
+                crossed
+            );
+        }
+        for (bucket, crossed) in [
+            (B::Under10Ms, Bucket::Under10Ms),
+            (B::Under30Ms, Bucket::Under30Ms),
+            (B::Under100Ms, Bucket::Under100Ms),
+            (B::Under300Ms, Bucket::Under300Ms),
+            (B::Under1S, Bucket::Under1S),
+            (B::Under3S, Bucket::Under3S),
+            (B::AtLeast3S, Bucket::AtLeast3S),
+        ] {
+            assert_eq!(
+                SessionOpenTimingFfi::from((P::Total, bucket)).bucket,
+                crossed
+            );
+        }
+    }
+
+    /// The names preview across the bridge, over the store the real manager
+    /// writes under the keyring's key: it answers while the manager holds the
+    /// session, and where there is no store or no key it is unknown and
+    /// leaves the directory and the keyring as it found them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_circle_names_preview_reads_the_managers_store_and_creates_nothing() {
+        let _keyring_guard = super::SHARED_KEYRING_TEST_LOCK.lock().await;
+        install_test_seams();
+        let keys = Keys::generate();
+        let dir = DataDir::new("names_preview");
+        let preview = || super::circle_names_preview(dir.as_str());
+        let unknown = super::CircleNamesPreviewFfi {
+            known: false,
+            names: Vec::new(),
+            selected: None,
+        };
+        let files = || {
+            std::fs::read_dir(&dir.0)
+                .expect("the directory lists")
+                .count()
+        };
+
+        let _ = super::reset_pre_v2_storage(dir.as_str());
+        super::remove_circles_db_key().expect("no key yet");
+        assert_eq!(preview().await, unknown);
+        assert_eq!(files(), 0, "no store was created");
+        assert!(
+            super::read_existing_circle_db_key().is_none(),
+            "no key was minted"
+        );
+
+        let manager = CircleManagerFfi::new(dir.as_str(), secret_bytes(&keys)).expect("open");
+        let circle = manager
+            .inner
+            .create_circle(
+                &keys,
+                vec![],
+                &haven_core::circle::CircleConfig::new("Previewed")
+                    .with_relays(vec!["wss://group.example.com".to_string()]),
+            )
+            .await
+            .expect("a circle of one")
+            .circle
+            .mls_group_id
+            .as_slice()
+            .to_vec();
+        let listed = preview().await;
+        assert!(listed.known);
+        assert_eq!(listed.names, ["Previewed"]);
+        assert_eq!(listed.selected, None);
+
+        manager
+            .set_circle_selection(Some(circle))
+            .await
+            .expect("the selection is stored");
+        assert_eq!(preview().await.selected, Some(0));
+        drop(manager);
+
+        // A store whose key is gone, as a logout wipe that removed the key
+        // and not the file leaves it.
+        super::remove_circles_db_key().expect("the key is removed");
+        let left = files();
+        assert_eq!(preview().await, unknown);
+        assert_eq!(files(), left);
+        assert!(
+            super::read_existing_circle_db_key().is_none(),
+            "a preview must never mint the key a later open would then trust"
+        );
+    }
+
     /// No session installed yields `NoSession`, and a second call is still
     /// `NoSession` rather than an error.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -15291,8 +15931,10 @@ mod maintenance_real_ffi_tests {
             KpMaintenanceActionFfi::RepublishedFreshD,
             "the first tick on an empty own relay must mint + publish a fresh slot"
         );
-        // Let the relay persist before the second probe reads it back.
-        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert_eq!(
+            first.relays_healed, 1,
+            "the own relay must have acknowledged, so stored, the first publish"
+        );
 
         // Capture the published canonical id so we can prove it stays UNTOUCHED.
         let after_first = fetch_by_kind(author, Kind::Custom(30443), &url).await;
@@ -15552,7 +16194,10 @@ mod maintenance_real_ffi_tests {
             KpMaintenanceActionFfi::RepublishedFreshD,
             "the first tick must mint + publish the tracked slot to the live relay"
         );
-        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert_eq!(
+            first.relays_healed, 1,
+            "the live relay must have acknowledged, so stored, the first publish"
+        );
 
         // Capture the live relay's canonical (id + stable `d`): it must stay
         // untouched, and its `d` is the slot the healed relay must receive.
@@ -15588,8 +16233,6 @@ mod maintenance_real_ffi_tests {
             outcome.relays_healed, 1,
             "exactly the ONE empty relay must be healed (per-relay isolation)"
         );
-
-        tokio::time::sleep(Duration::from_millis(400)).await;
 
         // The LIVE relay must STILL serve its original canonical, and NOT a rival
         // republished id (it was already healthy → skipped).
@@ -16748,7 +17391,7 @@ mod maintenance_real_ffi_tests {
         // First tick publishes a real package into a fresh slot.
         let first = circle_maintain(&relay_mgr, &circle, secret.clone()).await;
         assert_eq!(first.action, KpMaintenanceActionFfi::RepublishedFreshD);
-        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert_eq!(first.relays_healed, 1, "the first publish must be acked");
         let tracked = tracked_row(&circle)
             .await
             .expect("a row exists after the first publish");
@@ -16784,7 +17427,6 @@ mod maintenance_real_ffi_tests {
              deletion bound must NOT be claimed to have fired"
         );
 
-        tokio::time::sleep(Duration::from_millis(250)).await;
         // Same slot, new material.
         let after = tracked_row(&circle).await.expect("row");
         assert_eq!(
@@ -17068,7 +17710,6 @@ mod maintenance_real_ffi_tests {
         assert_eq!(first.action, KpMaintenanceActionFfi::RepublishedFreshD);
         assert_eq!(first.relays_healed, 1, "the first publish must be acked");
         assert_eq!(first.relays_targeted, 1);
-        tokio::time::sleep(Duration::from_millis(250)).await;
 
         let tracked = tracked_row(&bob).await.expect("row");
         let kp1_bytes = tracked.key_package.clone();
@@ -20936,6 +21577,322 @@ mod maintenance_real_ffi_tests {
         );
     }
 
+    /// "When you remove a relay, Haven asks it to delete your old list": the
+    /// scrub of each list kind is one kind 5, signed by the identity, naming
+    /// the last list of that kind this device published and that kind's
+    /// coordinate, and nothing else, for the dropped relays only; with no list
+    /// on record, or no relay dropped, there is nothing to send. Delivered as
+    /// Dart delivers it, the dropped relay (a NIP-09 relay) stops serving the
+    /// list and the kept relay is sent no deletion, though the list it deletes
+    /// is dated ahead of the clock.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_removal_scrub_deletes_the_last_published_list_at_the_dropped_relay_only_via_real_ffi(
+    ) {
+        use nostr::JsonUtil as _;
+
+        let _keyring_guard = super::SHARED_KEYRING_TEST_LOCK.lock().await;
+        install_test_seams();
+        let kept_relay = MockRelay::run().await.expect("start the kept relay");
+        let dropped_relay = MockRelay::run().await.expect("start the dropped relay");
+        let kept = kept_relay.url().await.to_string();
+        let dropped = dropped_relay.url().await.to_string();
+        let keys = Keys::generate();
+        let author = keys.public_key();
+        let secret = secret_bytes(&keys);
+        let dir = DataDir::new("removal_scrub");
+        let circle =
+            CircleManagerFfi::new(dir.as_str(), secret.clone()).expect("CircleManagerFfi::new");
+        let relay_mgr = RelayManagerFfi::new_instance()
+            .await
+            .expect("RelayManagerFfi::new_instance");
+        let lists = [
+            (RelayTypeFfi::Inbox, Kind::InboxRelays),
+            (RelayTypeFfi::Nip65, Kind::RelayList),
+        ];
+        let nothing = |built: &super::BuiltUnpublishFfi| {
+            built.suppressed
+                && built.deletion_event_json.is_none()
+                && built.replacement_event_json.is_none()
+                && built.targets.is_empty()
+        };
+
+        for (relay_type, _) in lists {
+            let unpublished = circle
+                .build_relay_removal_scrub(secret.clone(), relay_type, vec![dropped.clone()])
+                .await
+                .expect("build the scrub");
+            assert!(
+                nothing(&unpublished),
+                "{relay_type:?}: no list was ever published, so there is nothing to delete"
+            );
+            for url in [&kept, &dropped] {
+                circle
+                    .add_user_relay(url.clone(), relay_type)
+                    .await
+                    .expect("register an own relay");
+            }
+        }
+        relay_mgr
+            .maintain_relay_list(&circle, secret.clone(), false)
+            .await
+            .expect("the first lists");
+        // A list republished within the second of its predecessor is dated
+        // up to a second ahead of the clock (`superseding_created_at`), and a
+        // NIP-09 relay keeps a list newer than its deletion. Recording the
+        // first lists as dated a minute ahead puts every superseding list
+        // there, whichever second the passes land in: the in-process relay
+        // bounds no `created_at`, and a minute outlasts the scrubs below, as
+        // the premise at each one checks.
+        let ahead = i64::try_from(nostr::Timestamp::now().as_secs()).expect("a clock") + 60;
+        let mut first = Vec::new();
+        for (relay_type, kind) in lists {
+            let list = fetch_by_kind(author, kind, &dropped).await;
+            assert!(
+                list.len() == 1,
+                "{kind}: premise, an earlier list was published"
+            );
+            circle
+                .record_published_relay_list(
+                    author.to_hex(),
+                    kind.as_u16(),
+                    list[0].id.to_hex(),
+                    ahead,
+                )
+                .await
+                .expect("date the first list ahead");
+            first.push(list[0].id);
+            circle
+                .add_user_relay(dead_loopback_relay(), relay_type)
+                .await
+                .expect("an edit that supersedes the first list");
+        }
+        relay_mgr
+            .maintain_relay_list(&circle, secret.clone(), false)
+            .await
+            .expect("the superseding lists");
+
+        for ((relay_type, kind), first) in lists.into_iter().zip(first) {
+            let last = fetch_by_kind(author, kind, &dropped).await;
+            assert_eq!(
+                last.len(),
+                1,
+                "{kind}: premise, the dropped relay holds the list"
+            );
+            assert!(first != last[0].id, "{kind}: premise, it was superseded");
+            let none_dropped = circle
+                .build_relay_removal_scrub(secret.clone(), relay_type, Vec::new())
+                .await
+                .expect("build the scrub");
+            assert!(
+                nothing(&none_dropped),
+                "{kind}: no relay dropped, nothing sent"
+            );
+            assert!(circle
+                .remove_user_relay(dropped.clone(), relay_type)
+                .await
+                .expect("the user removes the relay"));
+
+            let scrub = circle
+                .build_relay_removal_scrub(secret.clone(), relay_type, vec![dropped.clone()])
+                .await
+                .expect("build the scrub");
+            assert!(!scrub.suppressed);
+            assert!(
+                scrub.replacement_event_json.is_none(),
+                "{kind}: an empty replacement could read as an account with no relays"
+            );
+            assert!(
+                last[0].created_at > nostr::Timestamp::now(),
+                "{kind}: premise, the list to delete is dated ahead of the clock"
+            );
+            assert!(
+                scrub.targets == [dropped.clone()],
+                "{kind}: the dropped relay only"
+            );
+            let deletion =
+                nostr::Event::from_json(scrub.deletion_event_json.as_deref().expect("a deletion"))
+                    .expect("the deletion parses");
+            deletion.verify().expect("id and signature verify");
+            assert!(deletion.pubkey == author, "{kind}: signed by the identity");
+            assert_eq!(deletion.kind, Kind::EventDeletion);
+            assert!(
+                deletion
+                    .tags
+                    .iter()
+                    .map(|tag| tag.as_slice().to_vec())
+                    .collect::<Vec<_>>()
+                    == [
+                        vec!["e".to_owned(), last[0].id.to_hex()],
+                        vec![
+                            "a".to_owned(),
+                            format!("{}:{}:", kind.as_u16(), author.to_hex())
+                        ],
+                    ],
+                "{kind}: the last list and its own kind's coordinate, nothing else"
+            );
+
+            relay_mgr
+                .publish_event(deletion.as_json(), scrub.targets.clone())
+                .await
+                .expect("the dropped relay takes the deletion");
+            assert!(
+                fetch_by_kind(author, kind, &dropped).await.is_empty(),
+                "{kind}: the dropped relay no longer serves the list"
+            );
+            assert!(
+                fetch_by_kind(author, kind, &kept)
+                    .await
+                    .iter()
+                    .map(|list| list.id)
+                    .eq([last[0].id]),
+                "{kind}: the kept relay still serves the list"
+            );
+        }
+        assert_eq!(
+            fetch_by_kind(author, Kind::EventDeletion, &dropped)
+                .await
+                .len(),
+            2,
+            "one deletion per list kind"
+        );
+        assert!(
+            fetch_by_kind(author, Kind::EventDeletion, &kept)
+                .await
+                .is_empty(),
+            "the kept relay is sent no deletion"
+        );
+    }
+
+    /// "The list Haven republishes after a removal outlives the removal's
+    /// deletion": the deletion's coordinate covers every list of its kind not
+    /// dated after it, so the corrected list is. Shown, for each list kind, at
+    /// the two relays that hold both: the dropped relay when it is also a
+    /// lookup relay (as every seeded relay is in production), taking the
+    /// deletion after the corrected list as a detached delivery may, and a
+    /// kept relay a third party rebroadcasts the deletion to. The clock is
+    /// frozen through the scrubs and the republish, the one second the
+    /// production sequence lands in within milliseconds.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_corrected_list_outlives_the_removals_deletion_wherever_both_land_via_real_ffi() {
+        use nostr::JsonUtil as _;
+
+        let _keyring_guard = super::SHARED_KEYRING_TEST_LOCK.lock().await;
+        install_test_seams();
+        let kept_relay = MockRelay::run().await.expect("start the kept relay");
+        let kept = kept_relay.url().await.to_string();
+        let lookups = haven_core::relay::discovery_relays();
+        assert_eq!(lookups.len(), 1, "premise: this binary's one lookup relay");
+        let dropped = lookups[0].clone();
+        let keys = Keys::generate();
+        let author = keys.public_key();
+        let secret = secret_bytes(&keys);
+        let dir = DataDir::new("removal_floor");
+        let circle =
+            CircleManagerFfi::new(dir.as_str(), secret.clone()).expect("CircleManagerFfi::new");
+        let relay_mgr = RelayManagerFfi::new_instance()
+            .await
+            .expect("RelayManagerFfi::new_instance");
+        let lists = [
+            (RelayTypeFfi::Inbox, Kind::InboxRelays),
+            (RelayTypeFfi::Nip65, Kind::RelayList),
+        ];
+        let names = |list: &nostr::Event, url: &str| {
+            list.tags
+                .iter()
+                .any(|tag| tag.as_slice().get(1).map(String::as_str) == Some(url))
+        };
+
+        for (relay_type, _) in lists {
+            for url in [&kept, &dropped] {
+                circle
+                    .add_user_relay(url.clone(), relay_type)
+                    .await
+                    .expect("register an own relay");
+            }
+        }
+        relay_mgr
+            .maintain_relay_list(&circle, secret.clone(), false)
+            .await
+            .expect("the first lists");
+        let mut first = Vec::new();
+        for (_, kind) in lists {
+            let list = fetch_by_kind(author, kind, &dropped).await;
+            assert!(
+                list.len() == 1 && names(&list[0], &dropped),
+                "{kind}: premise, the lookup relay holds a list naming it"
+            );
+            first.push(list[0].clone());
+        }
+
+        // Ahead of every first list, so each is behind the frozen clock; the
+        // in-process relays bound no `created_at`.
+        let now = i64::try_from(nostr::Timestamp::now().as_secs()).expect("a clock") + 60;
+        let at = u64::try_from(now).expect("a clock");
+        let deletions = haven_core::relay::at_relay_list_clock_for_test(now, async {
+            let mut deletions = Vec::new();
+            for ((relay_type, kind), first) in lists.into_iter().zip(&first) {
+                assert!(first.created_at.as_secs() < at, "{kind}: premise");
+                assert!(circle
+                    .remove_user_relay(dropped.clone(), relay_type)
+                    .await
+                    .expect("the user removes the relay"));
+                let scrub = circle
+                    .build_relay_removal_scrub(secret.clone(), relay_type, vec![dropped.clone()])
+                    .await
+                    .expect("build the scrub");
+                assert!(scrub.targets == [dropped.clone()], "{kind}: premise");
+                let deletion = nostr::Event::from_json(
+                    scrub.deletion_event_json.as_deref().expect("a deletion"),
+                )
+                .expect("the deletion parses");
+                assert!(
+                    deletion.created_at.as_secs() == at,
+                    "{kind}: premise, the deletion is dated by the frozen clock"
+                );
+                deletions.push((deletion, scrub.targets));
+            }
+            relay_mgr
+                .maintain_relay_list(&circle, secret.clone(), false)
+                .await
+                .expect("the corrected lists");
+            deletions
+        })
+        .await;
+
+        for ((_, kind), (deletion, targets)) in lists.into_iter().zip(deletions) {
+            let corrected = fetch_by_kind(author, kind, &kept).await;
+            assert!(
+                corrected.len() == 1 && !names(&corrected[0], &dropped),
+                "{kind}: premise, the kept relay holds the corrected list"
+            );
+            let corrected = corrected[0].clone();
+            assert!(
+                corrected.created_at > deletion.created_at,
+                "{kind}: the corrected list is dated after the deletion ({} <= {})",
+                corrected.created_at.as_secs(),
+                deletion.created_at.as_secs(),
+            );
+            relay_mgr
+                .publish_event(deletion.as_json(), targets)
+                .await
+                .expect("the dropped lookup relay takes the deletion");
+            relay_mgr
+                .publish_event(deletion.as_json(), vec![kept.clone()])
+                .await
+                .expect("the kept relay takes the rebroadcast deletion");
+            for (relay, which) in [(&dropped, "dropped lookup"), (&kept, "kept")] {
+                assert!(
+                    fetch_by_kind(author, kind, relay)
+                        .await
+                        .iter()
+                        .map(|list| list.id)
+                        .eq([corrected.id]),
+                    "{kind}: the {which} relay serves the corrected list, and nothing else"
+                );
+            }
+        }
+    }
+
     // ------------------------------------------------------------------------
     // Profile plane: the local-only CRUD surface + the counts-only pool status,
     // against a REAL manager. No network: every call is pure local storage.
@@ -22064,6 +23021,140 @@ mod maintenance_real_ffi_tests {
             (held.metadata, held.event_created_at),
             "a blank no relay acknowledged was recorded as the own profile"
         );
+    }
+
+    /// "After a delete, a relay that honours the deletion serves the blank, not
+    /// nothing." The in-process relays apply the deletion's kind-0 coordinate:
+    /// a deletion deletes every kind-0 of the account dated up to and
+    /// including it, and those deleted events are refused if offered again.
+    /// The profile is from an earlier second, the ordinary case. The pool takes
+    /// the blank and then the deletion, as the delete sends them: each relay
+    /// keeps the blank, and a re-send of an owed blank is accepted. These
+    /// relays check a kind-0 they take after a deletion against deleted ids
+    /// alone, so the relay fed the deletion first and the profile saved next
+    /// would be served under any dating; they show the flow end to end, and
+    /// the dating that keeps both on a relay refusing every version not newer
+    /// than a deletion is `build_profile_retraction`'s unit test.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_blank_outlives_the_profiles_deletion_via_real_ffi() {
+        use haven_core::profile::offer_metadata;
+
+        let _keyring_guard = super::SHARED_KEYRING_TEST_LOCK.lock().await;
+        install_test_seams();
+        let keys = Keys::generate();
+        let author = keys.public_key();
+        let dir = DataDir::new("profile_delete_keeps_blank");
+        let circle = CircleManagerFfi::new(dir.as_str(), secret_bytes(&keys))
+            .expect("CircleManagerFfi::new");
+        let relays = reachable_profile_plane(&circle).await;
+        let mut pool = Vec::new();
+        for relay in &relays {
+            pool.push(relay.url().await.to_string());
+        }
+        let fed_relay = MockRelay::run().await.expect("start MockRelay");
+        let fed = vec![fed_relay.url().await.to_string()];
+        let relay = haven_core::relay::RelayManager::new();
+
+        let old = ProfileMetadata::from_metadata(nostr::Metadata::new().display_name("Old"));
+        let earlier = profile_now_secs() - 10;
+        let deleted = haven_core::relay::at_relay_list_clock_for_test(earlier, async {
+            haven_core::profile::build_metadata_event(&keys, &old, None)
+        })
+        .await
+        .expect("sign the profile");
+        let kind_0 = deleted.kind;
+        let everywhere = [pool.clone(), fed.clone()].concat();
+        let offered = offer_metadata(&relay, &deleted, &everywhere)
+            .await
+            .expect("offer the profile");
+        assert_eq!(
+            offered.accepted_by.len(),
+            4,
+            "premise: every relay holds it"
+        );
+        let now = profile_now_secs();
+        circle
+            .inner
+            .upsert_profile(&CachedProfile {
+                pubkey_hex: author.to_hex(),
+                metadata: old,
+                state: ProfileState::Known,
+                event_created_at: i64::try_from(deleted.created_at.as_secs())
+                    .expect("a present-day timestamp"),
+                fetched_at: now,
+            })
+            .expect("cache the profile");
+        circle
+            .inner
+            .record_published_event(0, "", &deleted.id, &author, now)
+            .expect("record its publication");
+
+        circle
+            .delete_my_public_profile(secret_bytes(&keys))
+            .await
+            .expect("delete the public profile");
+
+        let deletion = fetch_by_kind(author, Kind::EventDeletion, &pool[0]).await;
+        assert!(
+            deletion.len() == 1 && deletion[0].tags.coordinates().next().is_some(),
+            "premise: the relay took the deletion, and it names the coordinate"
+        );
+        let deletion = deletion[0].clone();
+        let mut served = Vec::new();
+        for url in &pool {
+            served.extend(fetch_by_kind(author, kind_0, url).await);
+        }
+        assert!(
+            served.len() == 3 && served.iter().all(|event| event.content == "{}"),
+            "every relay serves the blank, and neither nothing nor the profile \
+             ({} kind-0 served)",
+            served.len()
+        );
+        let blank = served.remove(0);
+        let resent = offer_metadata(&relay, &blank, &pool)
+            .await
+            .expect("re-send the blank");
+        assert_eq!(
+            resent.accepted_by.len(),
+            3,
+            "the re-send of an owed blank is never refused as deleted"
+        );
+
+        for (event, what) in [(&deletion, "the deletion"), (&blank, "the blank")] {
+            let fed_one = offer_metadata(&relay, event, &fed)
+                .await
+                .expect("feed the relay");
+            assert_eq!(fed_one.accepted_by, fed, "a relay fed {what} keeps it");
+        }
+        assert!(
+            fetch_by_kind(author, kind_0, &fed[0])
+                .await
+                .iter()
+                .map(|event| event.id)
+                .eq([blank.id]),
+            "a relay that takes the deletion first serves the blank alone"
+        );
+
+        circle
+            .save_my_profile_local(Some("New".to_string()), None)
+            .await
+            .expect("save a name");
+        let synced = circle
+            .sync_my_profile(Some(secret_bytes(&keys)))
+            .await
+            .expect("publish the name");
+        assert_eq!(synced.outcome, ProfileSyncOutcomeFfi::Published);
+        for url in &pool {
+            let served = fetch_by_kind(author, kind_0, url).await;
+            assert!(
+                served.len() == 1
+                    && profile_fields(&served[0])
+                        .get("display_name")
+                        .map(String::as_str)
+                        == Some(r#""New""#),
+                "the profile saved after the delete is served, not swallowed by the deletion"
+            );
+        }
     }
 
     /// A deletion right after the reset reads the pool once too: the read that
@@ -24775,6 +25866,7 @@ mod circle_recovery_ffi_tests {
         // reaching the UI as the wrong remedy.
         let cases = [
             (RecoveryCause::Disbanded, RecoveryCauseFfi::Disbanded),
+            (RecoveryCause::Removed, RecoveryCauseFfi::Removed),
             (
                 RecoveryCause::Unrecoverable,
                 RecoveryCauseFfi::Unrecoverable,
@@ -24815,6 +25907,7 @@ mod circle_recovery_ffi_tests {
             );
             match core {
                 RecoveryCause::Disbanded
+                | RecoveryCause::Removed
                 | RecoveryCause::Unrecoverable
                 | RecoveryCause::Quarantined
                 | RecoveryCause::RoutingCollision
@@ -24827,6 +25920,27 @@ mod circle_recovery_ffi_tests {
                 | RecoveryCause::Acknowledged
                 | RecoveryCause::StagedWithoutRecord
                 | RecoveryCause::StoredInput => {}
+            }
+        }
+    }
+
+    #[test]
+    fn every_engine_state_crosses_the_boundary_as_itself() {
+        use super::CircleEngineStateFfi;
+        use haven_core::circle::CircleEngineState as S;
+        // Exhaustive: a new core state breaks compilation here rather than
+        // reaching the app as another state's sends and offers.
+        let cases = [
+            (S::Live, CircleEngineStateFfi::Live),
+            (S::Quarantined, CircleEngineStateFfi::Quarantined),
+            (S::Disbanded, CircleEngineStateFfi::Disbanded),
+            (S::Removed, CircleEngineStateFfi::Removed),
+            (S::Unrecoverable, CircleEngineStateFfi::Unrecoverable),
+        ];
+        for (core, expected) in cases {
+            assert_eq!(CircleEngineStateFfi::from(core), expected);
+            match core {
+                S::Live | S::Quarantined | S::Disbanded | S::Removed | S::Unrecoverable => {}
             }
         }
     }
@@ -25238,6 +26352,35 @@ mod log_anonymity_tests {
             clock_rejected: Some(super::DeviceClockComplaintFfi::Unspecified),
             already_so: Some(true),
         }
+    }
+
+    #[test]
+    fn the_stored_circle_selection_debug_redacts_the_group_id() {
+        let selection = super::CircleSelectionFfi {
+            state: super::CircleSelectionStateFfi::Circle,
+            mls_group_id: Some(hex::decode(HEX_ID).expect("hex")),
+        };
+        assert_debug_redacted!(selection, "CircleSelectionFfi", NEEDLES);
+        // The id is bytes, which a derived `Debug` prints in decimal: no hex
+        // needle would see them.
+        assert_eq!(
+            format!("{selection:?}"),
+            "CircleSelectionFfi { state: Circle, .. }"
+        );
+    }
+
+    #[test]
+    fn the_circle_names_preview_debug_redacts_the_names_and_their_number() {
+        let preview = super::CircleNamesPreviewFfi {
+            known: true,
+            names: vec![NAME.to_string(), TEXT.to_string()],
+            selected: Some(1),
+        };
+        assert_debug_redacted!(preview, "CircleNamesPreviewFfi", NEEDLES);
+        assert_eq!(
+            format!("{preview:?}"),
+            "CircleNamesPreviewFfi { known: true, .. }"
+        );
     }
 
     #[test]

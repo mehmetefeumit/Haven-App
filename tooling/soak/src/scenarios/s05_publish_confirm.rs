@@ -551,7 +551,7 @@ async fn negative_gates<T: TimelineSink, L: LogDrain>(
 
     // 3. A paused engine: it holds no REQ and no socket, and the sweep names
     //    nothing. The endpoint comes back while it is paused, so the resume
-    //    below is a fresh connect rather than the pool's reconnect ladder.
+    //    below is a fresh connect rather than the session's re-dial.
     world.device_mut(committer)?.go_offline().await?;
     let paused = world.device(committer)?.engine()?.is_paused();
     if paused && sweep(world, committer, &mut bus).await?.silent {

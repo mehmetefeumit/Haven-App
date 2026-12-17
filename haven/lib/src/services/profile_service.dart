@@ -293,6 +293,14 @@ abstract class ProfileService {
   /// Throws [ProfileServiceException] on a genuine failure.
   Future<Profile?> getOwnProfile({bool forceRefresh = false});
 
+  /// The user's own cached profile without its picture: what a name needs,
+  /// read from the local store alone — no picture bytes are loaded and no
+  /// relay is asked. `null` when no profile is cached.
+  ///
+  /// Throws [ProfileServiceException] when the store cannot be read, so a
+  /// failed read is never taken for a profile with no name.
+  Future<Profile?> getOwnProfileText();
+
   /// What the profile relays hold of the user's own profile now — never the
   /// cached copy alone, which may be an edit the network never saw.
   ///
@@ -409,7 +417,7 @@ abstract class ProfileService {
   /// without resolving picture bytes.
   ///
   /// The read a name-only surface wants: [getMemberProfile] loads each
-  /// person's 96px thumbnail whenever one is cached, so a caller that keeps
+  /// person's 256px thumbnail whenever one is cached, so a caller that keeps
   /// only [Profile.pictureHash] pays a decrypt, an FFI copy and the peak
   /// memory for a thumbnail per person and then drops it. The returned
   /// [Profile]s therefore always have a `null` [Profile.pictureBytes], and
@@ -427,6 +435,14 @@ abstract class ProfileService {
   Future<Map<String, Profile>> getCachedMemberProfiles(
     List<String> pubkeyHexes,
   );
+
+  /// The full-resolution copy of [pubkeyHex]'s cached picture, where
+  /// [getMemberProfile] carries only the 256px thumbnail — for viewing the
+  /// photo full screen.
+  ///
+  /// A local read only: never touches the network. **Never throws**; `null`
+  /// when no full-size copy is cached or the store cannot be read.
+  Future<Uint8List?> getMemberPicture(String pubkeyHex);
 
   /// Batch-refreshes the kind-0 profiles for [pubkeyHexes], and returns the
   /// pubkeys whose current picture is not cached yet.

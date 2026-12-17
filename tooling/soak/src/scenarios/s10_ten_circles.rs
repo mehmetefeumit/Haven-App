@@ -62,7 +62,7 @@ use crate::scenarios::{
 /// The whole roster: `kMaxCirclesPerAccount` (10), the bound the app refuses
 /// an eleventh circle at, in `haven/lib/src/services/publish_stagger.dart`.
 ///
-/// A literal with its citation, for the reason `bounds::pool_reconnect` is:
+/// A literal with its citation, for the reason `bounds::POOL_DIAL_TIMEOUT_SECS` is:
 /// the constant is Dart's and no expression in this crate can name it.
 /// `haven-core/src/location/ttl.rs` restates the same ten on its TTL
 /// derivation, which is the second place a change would have to be made.
@@ -373,11 +373,11 @@ mod tests {
         let arm = ARMS[0];
         assert!(
             arm.recovery == Recovery::Reconnect,
-            "an outage drops every socket, so the pool's own ladder is in the path"
+            "an outage drops every socket, so the session's re-dial is in the path"
         );
         assert!(
             !arm.resubscribes,
-            "nothing restarts: the pool replays its registrations on reconnect"
+            "nothing restarts: the session re-issues a re-dialled relay's REQs"
         );
         assert!(
             arm.probe_rounds == 2,

@@ -219,6 +219,26 @@ class AppLocalizationsNe extends AppLocalizations {
   String get settingsAboutTitle => 'बारेमा';
 
   @override
+  String get diagnosticReportTitle => 'निदान रिपोर्ट';
+
+  @override
+  String get diagnosticReportIntro =>
+      'यो यन्त्रमा साझेदारी, निमन्त्रणाहरू र रिलेहरू कसरी चलिरहेका छन् भन्ने छोटो सारांश, जुन तपाईं समस्या रिपोर्टमा थप्न सक्नुहुन्छ। रिपोर्टचाहिँ अङ्ग्रेजीमै छ, ताकि Haven टोलीले यसलाई पढ्न सकोस्।';
+
+  @override
+  String get diagnosticReportPrivacy =>
+      'रिपोर्टमा कुनै नाम, स्थान, कुञ्जी वा रिले ठेगाना हुँदैन। Haven ले यसलाई कहिल्यै कतै पठाउँदैन — कसले देख्ने भन्ने तपाईं आफैँ छान्नुहुन्छ।';
+
+  @override
+  String get diagnosticReportBuilding => 'रिपोर्ट तयार गर्दै';
+
+  @override
+  String get diagnosticReportCopy => 'रिपोर्ट प्रतिलिपि गर्नुहोस्';
+
+  @override
+  String get diagnosticReportCopied => 'रिपोर्ट प्रतिलिपि गरियो';
+
+  @override
   String get settingsDebugOverlayTitle => 'डिबग लग ओभरले';
 
   @override
@@ -563,11 +583,35 @@ class AppLocalizationsNe extends AppLocalizations {
       'Haven का लागि ब्याट्री अप्टिमाइजेसन अझै सक्रिय छ। केही फोनले कुनै चेतावनी नदिई पृष्ठभूमि साझेदारी रोक्न यसैको प्रयोग गर्छन्। साझेदारी भरपर्दो राख्न Haven लाई यसबाट छुट दिनुहोस्।';
 
   @override
+  String get locationSettingsAndroidBackgroundRestrictedNote =>
+      'Android ले पृष्ठभूमिमा Haven को ब्याट्री प्रयोग सीमित गरिरहेको छ, त्यसैले साझेदारी रोकिन सक्छ र आफैँ फेरि सुरु नहुन पनि सक्छ। तपाईं यसलाई Haven को एप सेटिङमा \'ब्याट्री\' अन्तर्गत परिवर्तन गर्न सक्नुहुन्छ।';
+
+  @override
+  String get locationSettingsIosBackgroundRefreshNote =>
+      'Haven का लागि \'Background App Refresh\' (पृष्ठभूमि एप रिफ्रेस) बन्द छ, त्यसैले Haven बन्द भएपछि iOS ले यसलाई पृष्ठभूमिमा फेरि सुरु नगर्न सक्छ।';
+
+  @override
+  String get locationSettingsIosLowPowerNote =>
+      '\'Low Power Mode\' (कम पावर मोड) सक्रिय छ। यसले \'Background App Refresh\' लाई रोक्छ, त्यसैले \'Low Power Mode\' बन्द नभएसम्म iOS ले Haven लाई पृष्ठभूमिमा फेरि सुरु नगर्न सक्छ।';
+
+  @override
   String get locationSettingsErrorSnack => 'केही गडबड भयो';
 
   @override
   String get locationSettingsIntro =>
-      'एप खुला रहेको बेला Haven ले तपाईंको स्थान तपाईंका सर्कलसँग साझा गर्छ। यसलाई सक्रिय गर्नुभयो भने Haven पृष्ठभूमिमा हुँदा पनि तपाईंका सर्कलले यो देखिरहन्छन्। सिस्टमले Haven बन्द गर्‍यो भने तपाईंको आफ्नो साझेदारी रोकिन्छ: Haven ले तपाईंका सर्कलका स्थान ल्याउन त ब्यूँझन सक्छ, तर तपाईंको आफ्नो स्थान पठाउन कहिल्यै ब्यूँझँदैन। Android मा, Haven लाई स्वाइप गरेर हालैका एपको सूचीबाट हटाए पनि साझेदारी चलिरहन्छ, र फोन पुनः सुरु भएपछि साझेदारी आफैँ फेरि सुरु हुन्छ। iPhone मा भने तपाईंले Haven नखोलेसम्म साझेदारी रोकिएकै रहन्छ।';
+      'एप खुला रहेको बेला Haven ले तपाईंको स्थान तपाईंका सर्कलसँग साझा गर्छ। यसलाई सक्रिय गर्नुभयो भने Haven पृष्ठभूमिमा हुँदा पनि तपाईंका सर्कलले यो देखिरहन्छन्। Haven लाई स्वाइप गरेर हटाउँदा यो सेटिङ बन्द हुँदैन; तलको स्विचले मात्र यसलाई बन्द गर्छ।';
+
+  @override
+  String get locationSettingsIntroAndroid =>
+      'Haven लाई स्वाइप गरेर हटाउँदा पनि साझेदारी चलिरहन्छ। फोन सामान्य तरिकाले पुनः सुरु भएपछि वा Haven अपडेट भएपछि, Haven लाई तपाईंको स्थान सधैँ प्रयोग गर्ने अनुमति छ भने साझेदारी आफैँ फेरि सुरु हुन्छ (Android १० वा त्योभन्दा पुरानोमा, Haven लाई तपाईंको स्थान प्रयोग गर्ने कुनै पनि अनुमति छ भने)। त्यो अनुमति छैन भने, अथवा फोन अचानक बन्द भयो वा क्र्यास भयो भने, साझेदारी रोकिएकै रहन्छ र Haven ले एउटा सूचना देखाउँछ, जसमा ट्याप गरेर तपाईं साझेदारी फेरि सुरु गर्न सक्नुहुन्छ। Haven ले यो सूचना हरेक कारणका लागि एक पटक मात्र देखाउँछ, हरेक पटक होइन। तपाईंले Android को \'रोक्नुहोस्\' (Stop) वा \'जबरजस्ती रोक्नुहोस्\' (Force stop) बटनले Haven लाई रोक्नुभयो भने, तपाईंले Haven नखोलेसम्म साझेदारी रोकिएकै रहन्छ।';
+
+  @override
+  String get locationSettingsIntroAndroidNoUpdateResume =>
+      'Haven लाई स्वाइप गरेर हटाउँदा पनि साझेदारी चलिरहन्छ। फोन सामान्य तरिकाले पुनः सुरु भएपछि, Haven लाई तपाईंको स्थान सधैँ प्रयोग गर्ने अनुमति छ भने साझेदारी आफैँ फेरि सुरु हुन्छ। त्यो अनुमति छैन भने, Haven अपडेट भयो भने, अथवा फोन अचानक बन्द भयो वा क्र्यास भयो भने, साझेदारी रोकिएकै रहन्छ र Haven ले एउटा सूचना देखाउँछ, जसमा ट्याप गरेर तपाईं साझेदारी फेरि सुरु गर्न सक्नुहुन्छ। Haven ले यो सूचना हरेक कारणका लागि एक पटक मात्र देखाउँछ, हरेक पटक होइन। तपाईंले Android को \'रोक्नुहोस्\' (Stop) वा \'जबरजस्ती रोक्नुहोस्\' (Force stop) बटनले Haven लाई रोक्नुभयो भने, तपाईंले Haven नखोलेसम्म साझेदारी रोकिएकै रहन्छ।';
+
+  @override
+  String get locationSettingsIntroIos =>
+      'स्थान \'Always\' (सधैँ) मा सेट छ भने, Haven बन्द भएपछि तपाईं आफ्नो ठाउँबाट नसर्नुभए पनि साझेदारी आफैँ फेरि सुरु हुन सक्छ; यो कहिले हुने भन्ने iOS ले नै निर्णय गर्छ, त्यसैले यसको ग्यारेन्टी छैन। तपाईं केही सय मिटर सरिसकेपछि iOS ले Haven लाई जगाउन सक्छ, र iOS ले पृष्ठभूमिमा एपहरू ताजा गर्दा पनि यसो गर्न सक्छ। तपाईंले Haven लाई स्वाइप गरेर बन्द गर्नुभयो भने पनि साझेदारी आफैँ फेरि सुरु हुन सक्छ, तर iOS ले प्रायः तपाईं केही सय मिटर नसरेसम्म पर्खन्छ। फोन पुनः सुरु भएपछि भने, तपाईंले फोन अनलक पनि गरेपछि मात्र यस्तो हुन्छ। \'While Using the App\' (एप प्रयोग गर्दा) मा सेट छ भने, Haven बन्द हुँदा साझेदारी रोकिन्छ, र तपाईंले Haven खोलेपछि फेरि सुरु हुन्छ।';
 
   @override
   String get locationSettingsToggleTitle => 'पृष्ठभूमिमा साझा गर्नुहोस्';
@@ -578,7 +622,25 @@ class AppLocalizationsNe extends AppLocalizations {
 
   @override
   String get locationSettingsIosLimitedNote =>
-      'तपाईंको हालको अनुमतिमै साझेदारी पृष्ठभूमिमा पनि चलिरहन्छ, र त्यस बेला iOS ले स्क्रिनको सबैभन्दा माथि आफ्नो निलो स्थान पट्टी देखाउँछ। सेटिङमा Haven का लागि स्थानलाई \'सधैँ\' मा सेट गर्नुहोस्। यसो गर्दा iOS ले एप बन्द गरेपछि पनि Haven ले तपाईंका सर्कलका छुटेका स्थान ल्याउन सक्छ। \'सधैँ\' मा भने iOS ले त्यो पट्टीको साटो स्थिति-पट्टीमा आफ्नो स्थान तीर देखाउन सक्छ। तपाईंको आफ्नो साझेदारी चाहिँ तपाईंले Haven फेरि खोलेपछि मात्र सुरु हुन्छ।';
+      'तपाईंको हालको अनुमतिमै साझेदारी पृष्ठभूमिमा पनि चलिरहन्छ, र त्यस बेला iOS ले स्क्रिनको सबैभन्दा माथि आफ्नो निलो स्थान पट्टी देखाउँछ। Haven बन्द भयो भने, तपाईंले यसलाई फेरि नखोलेसम्म साझेदारी रोकिन्छ। सेटिङमा Haven का लागि \'Always\' (सधैँ) सेट छ भने, Haven बन्द भएपछि तपाईं आफ्नो ठाउँबाट नसर्नुभए पनि साझेदारी आफैँ फेरि सुरु हुन सक्छ; यो कहिले हुने भन्ने iOS ले नै निर्णय गर्छ। \'Always\' मा भने iOS ले त्यो पट्टीको साटो स्थिति-पट्टीमा आफ्नो स्थान तीर देखाउन सक्छ।';
+
+  @override
+  String get locationSettingsResumeConsentNote =>
+      'पृष्ठभूमि साझेदारी सक्रिय छ। यो रोकियो भने, जस्तै फोन पुनः सुरु हुँदा, तपाईंले पृष्ठभूमि साझेदारीबारे अपडेट गरिएको जानकारीमा सहमति नजनाएसम्म Haven ले यसलाई आफैँ फेरि सुरु गर्दैन।';
+
+  @override
+  String get locationSettingsResumeConsentAction => 'जानकारी हेर्नुहोस्';
+
+  @override
+  String locationSettingsAndroidAllTimeNote(String optionLabel) {
+    return 'Haven को स्थान अनुमति \'$optionLabel\' मा सेट गरिएको छैन, त्यसैले फोन पुनः सुरु भएपछि वा Haven अपडेट भएपछि साझेदारी आफैँ फेरि सुरु हुँदैन। त्यसपछि तपाईंले Haven नखोलेसम्म साझेदारी रोकिएकै रहन्छ। Haven ले पहिलो पटक मात्र सूचना पठाएर तपाईंलाई सम्झाउँछ।';
+  }
+
+  @override
+  String get locationSettingsAndroidAllTimeAction => 'अनुमति बदल्नुहोस्';
+
+  @override
+  String get locationBackgroundAllTimeOptionFallback => 'सधैँ अनुमति दिनुहोस्';
 
   @override
   String get locationSettingsAndroidHeader => 'भरपर्दोपनका लागि OS सेटिङ';
@@ -589,7 +651,7 @@ class AppLocalizationsNe extends AppLocalizations {
 
   @override
   String get locationSettingsAndroidBattery =>
-      'भरपर्दो पृष्ठभूमि साझेदारीका लागि, Haven लाई ब्याट्री अप्टिमाइजेसनबाट पनि छुट दिनुहोस्। Settings → Apps → Haven → Battery → Allow all the time मा जानुहोस्।';
+      'भरपर्दो पृष्ठभूमि साझेदारीका लागि, Haven लाई ब्याट्री अप्टिमाइजेसनबाट पनि छुट दिनुहोस्। सेटिङहरू → एपहरू → Haven → ब्याट्रीमा गएर \'असीमित\' छान्नुहोस् (फोन अङ्ग्रेजीमा छ भने: Settings → Apps → Haven → Battery → Unrestricted)।';
 
   @override
   String get locationSettingsAndroidVendors =>
@@ -628,7 +690,7 @@ class AppLocalizationsNe extends AppLocalizations {
 
   @override
   String get locationDisclosureBackgroundIos =>
-      'यो एपले स्थान डाटा प्रयोग गर्छ, ताकि Haven पृष्ठभूमिमा हुँदा र तपाईंले यसलाई प्रयोग नगरिरहेका बेला पनि तपाईंका सर्कलसँग साझेदारी हुन सकोस्। iOS ले Haven बन्द गर्‍यो भने तपाईंको आफ्नो साझेदारी तपाईंले फेरि नखोलेसम्म रोकिन्छ: Haven ले तपाईंका सर्कलका स्थान ल्याउन त ब्यूँझन सक्छ, तर तपाईंको आफ्नो स्थान पठाउन कहिल्यै ब्यूँझँदैन।';
+      'यो एपले स्थान डाटा प्रयोग गर्छ, ताकि Haven पृष्ठभूमिमा हुँदा र तपाईंले यसलाई प्रयोग नगरिरहेका बेला पनि तपाईंका सर्कलसँग साझेदारी हुन सकोस्। स्थान \'Always\' (सधैँ) मा सेट छ भने, Haven बन्द भएपछि तपाईं आफ्नो ठाउँबाट नसर्नुभए पनि साझेदारी आफैँ फेरि सुरु हुन सक्छ; यो कहिले हुने भन्ने iOS ले नै निर्णय गर्छ, त्यसैले यसको ग्यारेन्टी छैन। तपाईं केही सय मिटर सरिसकेपछि iOS ले Haven लाई जगाउन सक्छ, र iOS ले पृष्ठभूमिमा एपहरू ताजा गर्दा पनि यसो गर्न सक्छ। तपाईंले Haven लाई स्वाइप गरेर बन्द गर्नुभयो भने पनि साझेदारी आफैँ फेरि सुरु हुन सक्छ, तर iOS ले प्रायः तपाईं केही सय मिटर नसरेसम्म पर्खन्छ। फोन पुनः सुरु भएपछि भने, तपाईंले फोन अनलक पनि गरेपछि मात्र यस्तो हुन्छ। \'While Using the App\' (एप प्रयोग गर्दा) मा सेट छ भने, Haven बन्द हुँदा साझेदारी रोकिन्छ, र तपाईंले फेरि नखोलेसम्म रोकिएकै रहन्छ।';
 
   @override
   String get locationDisclosureManage =>
@@ -641,8 +703,27 @@ class AppLocalizationsNe extends AppLocalizations {
   String get locationDisclosureNotNow => 'अहिले होइन';
 
   @override
+  String get locationDisclosureUpdateLead =>
+      'तपाईंले पृष्ठभूमि साझेदारी सक्रिय गरेदेखि यसमा परिवर्तन आएको छ। अब साझेदारी रोकिएपछि, जस्तै फोन पुनः सुरु भएपछि, तल उल्लेख गरिएका अवस्थामा Haven ले यसलाई आफैँ फेरि सुरु गर्न सक्छ। तपाईंले \'अहिले होइन\' छान्नुभयो भने, पृष्ठभूमि साझेदारी पहिलेजस्तै चलिरहन्छ, तर एक पटक रोकिएपछि तपाईंले Haven नखोलेसम्म रोकिएकै रहन्छ।';
+
+  @override
+  String locationBackgroundAllTimeStep(String optionLabel) {
+    return 'यसपछि, Android ले खोल्ने स्क्रिनमा Haven को स्थान अनुमति \'$optionLabel\' मा सेट गर्नुहोस्, ताकि फोन पुनः सुरु भएपछि, र Android १४ वा त्योभन्दा नयाँमा Haven अपडेट भएपछि पनि, साझेदारी आफैँ फेरि सुरु हुन सकोस्। यसो गर्नुभएन भने, फोन पुनः सुरु नभएसम्म वा Haven अपडेट नभएसम्म साझेदारी चलिरहन्छ, र त्यसपछि तपाईंले Haven नखोलेसम्म रोकिएकै रहन्छ।';
+  }
+
+  @override
   String get fgsNotificationSharing =>
       'Haven ले स्थान अपडेट पठाउँदै र प्राप्त गर्दै छ';
+
+  @override
+  String get androidResumeNoticeTitle => 'स्थान साझेदारी रोकिएको छ';
+
+  @override
+  String get androidResumeNoticeBody =>
+      'Haven खोलेर आफ्ना सर्कलसँग आफ्नो स्थानको साझेदारी फेरि सुरु गर्न ट्याप गर्नुहोस्।';
+
+  @override
+  String get androidResumeNoticeChannelName => 'साझेदारीका रिमाइन्डरहरू';
 
   @override
   String get fgsNotificationPaused =>
@@ -950,6 +1031,14 @@ class AppLocalizationsNe extends AppLocalizations {
       'Haven ले यो सर्कल बनाउन सक्दैन। सर्कलका लागि Haven ले प्रयोग गर्ने हरेक रिले तपाईंका आफ्नै रिले सूचीहरूमा छ, वा पहिले कुनै बेला थियो, त्यसैले तीमध्ये कुनै पनि रिलेमा यो सर्कल चलाउन मिल्दैन।';
 
   @override
+  String get circleCreateRefusedCircleFull =>
+      'तपाईंले छान्नुभएका सबैसँग नयाँ सर्कल सुरु गर्न सकिँदैन। केही पनि पठाइएन, र कुनै सर्कल बनाइएन। यसभन्दा कम व्यक्तिसँग सुरु गर्दा मिल्न सक्छ।';
+
+  @override
+  String get circleCreateRefusedCircleFullOne =>
+      'यस व्यक्तिसँग नयाँ सर्कल सुरु गर्न सकिँदैन। केही पनि पठाइएन, र कुनै सर्कल बनाइएन।';
+
+  @override
   String addMemberTitle(String circleName) {
     return '$circleName मा थप्नुहोस्';
   }
@@ -1023,6 +1112,14 @@ class AppLocalizationsNe extends AppLocalizations {
   @override
   String get memberCannotReceiveInvitations =>
       'Haven ले तपाईंले छान्नुभएका सबैलाई निमन्त्रणा गर्न सक्दैन, किनभने कम्तीमा एउटा निमन्त्रणा कहाँ पठाउने भनेर यसले पत्ता लगाउन सकेन। तपाईंले छान्नुभएका मानिसहरूलाई आफ्नो एपले निमन्त्रणा प्राप्त गर्न सक्छ कि सक्दैन भनेर जाँच्न भन्नुहोस्, त्यसपछि फेरि प्रयास गर्नुहोस्।';
+
+  @override
+  String get addMemberCircleFull =>
+      'यो सर्कलमा यस व्यक्तिका लागि ठाउँ छैन। केही पनि पठाइएन, र कसैलाई पनि थपिएन।';
+
+  @override
+  String get addMemberCircleFullSeveral =>
+      'यो सर्कलमा तपाईंले छान्नुभएका सबैका लागि ठाउँ छैन। केही पनि पठाइएन, र कसैलाई पनि थपिएन। यसभन्दा कम व्यक्ति भने अटाउन सक्छन्।';
 
   @override
   String get missedInvitationsShowWho => 'व्यक्तिहरू हेर्नुहोस्';
@@ -1346,6 +1443,9 @@ class AppLocalizationsNe extends AppLocalizations {
   String get circleSelectorLoadError => 'सर्कलहरू लोड गर्न सकिएन';
 
   @override
+  String get circleSelectorStillLoading => 'अझै लोड हुँदै छ…';
+
+  @override
   String get circleSelectorExpandedAnnouncement => 'सर्कल सूची विस्तार गरियो';
 
   @override
@@ -1466,6 +1566,10 @@ class AppLocalizationsNe extends AppLocalizations {
   @override
   String get leaveDisbandedCircleDialogBody =>
       'यो सर्कल समाप्त भएको छ, त्यसैले यससँग अब केही पनि साझा गरिँदैन। सर्कल छोड्दा यो यस फोनबाट हट्छ।';
+
+  @override
+  String get leaveRemovedCircleDialogBody =>
+      'तपाईं अब यो सर्कलमा हुनुहुन्न, त्यसैले यससँग केही पनि साझा गरिँदैन। सर्कल छोड्दा यो यस फोनबाट हट्छ।';
 
   @override
   String get leaveCircleDialogAdminNote =>
@@ -1687,6 +1791,13 @@ class AppLocalizationsNe extends AppLocalizations {
   String get identitySetUpCta => 'परिचय सेटअप गर्नुहोस्';
 
   @override
+  String get identityUnreadableTitle => 'परिचय अझै उपलब्ध छैन';
+
+  @override
+  String get identityUnreadableMessage =>
+      'Haven ले अहिले यस फोनमा तपाईंको परिचय पढ्न सक्दैन। यसको अर्थ परिचय हराएको हो भन्ने होइन: Haven ले प्रयास गरिरहन्छ, र पढ्न सकिनेबित्तिकै यसलाई यहाँ देखाउँछ।';
+
+  @override
   String get identityPublicKeyQrTitle => 'सार्वजनिक कुञ्जी QR';
 
   @override
@@ -1706,10 +1817,6 @@ class AppLocalizationsNe extends AppLocalizations {
   @override
   String get profileIsPublicNoticeBody =>
       'तपाईंको प्रदर्शन नाम र फोटो Nostr सञ्जालमा जो कसैलाई पनि देखिन्छन्, तपाईंका सर्कलका सदस्यलाई मात्र होइन। सार्वजनिक बनाउन तपाईं सहज हुनुहुने कुरा मात्र साझा गर्नुहोस्।';
-
-  @override
-  String get identityRefreshProfileTooltip =>
-      'सार्वजनिक प्रोफाइल ताजा गर्नुहोस्';
 
   @override
   String get identityAdvancedExportError =>
@@ -1879,6 +1986,23 @@ class AppLocalizationsNe extends AppLocalizations {
   String get memberNicknameSheetClearedAnnouncement => 'उपनाम हटाइयो';
 
   @override
+  String get memberNicknameSheetSavedLabel => 'उपनाम सुरक्षित गरियो';
+
+  @override
+  String get memberNicknameSheetNoneLabel => 'कुनै उपनाम राखिएको छैन';
+
+  @override
+  String get memberNicknameSheetSavingLabel => 'उपनाम सुरक्षित गर्दै';
+
+  @override
+  String get memberNicknameSheetRetryLabel =>
+      'उपनाम सुरक्षित गर्न सकिएन। पुनः प्रयास गर्नुहोस्';
+
+  @override
+  String get memberNicknameSheetSaveFailedAnnouncement =>
+      'उपनाम सुरक्षित गर्न सकिएन, फेरि प्रयास गर्नुहोस्';
+
+  @override
   String get npubQrScanLabel => 'मलाई थप्न स्क्यान गर्नुहोस्';
 
   @override
@@ -1939,27 +2063,11 @@ class AppLocalizationsNe extends AppLocalizations {
   String get avatarFullscreenLoadError => 'फोटो लोड गर्न सकिएन';
 
   @override
-  String get mapInitializing => 'सुरु गर्दै...';
-
-  @override
-  String get mapInitFailedTitle => 'सुरुआत असफल भयो';
-
-  @override
-  String get mapInitFailedMessage => 'स्थान सेवाहरू सुरु गर्न सकिएन।';
-
-  @override
-  String get mapInitFailedRetry =>
-      'सुरुआत असफल भयो। कृपया फेरि प्रयास गर्नुहोस्।';
-
-  @override
   String get mapLocationOffMessage =>
       'नक्सामा आफूलाई र आफ्ना सर्कलहरूलाई देख्न स्थान सक्रिय गर्नुहोस्।';
 
   @override
   String get mapGettingLocation => 'स्थान प्राप्त गर्दै...';
-
-  @override
-  String get mapLoadingMap => 'नक्सा लोड गर्दै...';
 
   @override
   String get mapLocationOffTitle => 'स्थान निष्क्रिय छ';
@@ -2115,6 +2223,13 @@ class AppLocalizationsNe extends AppLocalizations {
       'एक जना एडमिनले यो सर्कल समाप्त गर्नुभयो, त्यसैले यससँग अब केही पनि साझा गरिँदैन। यस फोनबाट हटाउन यसलाई छोड्नुहोस्।';
 
   @override
+  String get sharingHealthTitleRemoved => 'तपाईं अब यो सर्कलमा हुनुहुन्न';
+
+  @override
+  String get sharingHealthBodyRemoved =>
+      'यो सर्कलसँग अब केही पनि साझा गरिँदैन। तपाईंलाई फेरि निमन्त्रणा गरियो भने, त्यो निमन्त्रणा स्वीकार गर्दा यो सर्कल फेरि फर्किन्छ। यस फोनबाट हटाउन यसलाई छोड्नुहोस्।';
+
+  @override
   String get sharingHealthQuarantineRetryHint =>
       'यो सर्कल फेरि लोड गर्ने प्रयास गर्छ';
 
@@ -2261,6 +2376,10 @@ class AppLocalizationsNe extends AppLocalizations {
       'यो सर्कलको एउटा निमन्त्रणा अझै पठाउन सकिएको छैन। तपाईंले निमन्त्रणा गर्नुभएको बेलादेखि बढीमा एक दिनसम्म, एप खुला रहेको बेला Haven ले यसलाई पठाइरहन्छ। त्यतिन्जेलसम्म ती व्यक्ति सामेल हुनुभएन भने, उहाँलाई हटाएर फेरि थप्नुहोस्।';
 
   @override
+  String get changeNoteCircleFull =>
+      'यो सर्कलबाट पठाउन बाँकी रहेको एउटा निमन्त्रणा रद्द गरियो: त्यो निमन्त्रणाले थप्ने सबैका लागि सर्कलमा ठाउँ छैन। केही पनि पठाइएन, र कसैलाई पनि थपिएन।';
+
+  @override
   String get changeNoteUnreadLocation =>
       'यो सर्कलमा हालै पठाइएका केही अपडेट यो फोनमा खोल्न सकिएन।';
 
@@ -2339,6 +2458,22 @@ class AppLocalizationsNe extends AppLocalizations {
 
   @override
   String get userLocationMarkerSemantics => 'तपाईंको स्थान मार्कर';
+
+  @override
+  String userLocationMarkerApproximateSemantics(int count) {
+    final intl.NumberFormat countNumberFormat =
+        intl.NumberFormat.decimalPattern(localeName);
+    final String countString = countNumberFormat.format(count);
+
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: 'तपाईंको अनुमानित स्थान, $countString मिनेट अघिको',
+      one: 'तपाईंको अनुमानित स्थान, १ मिनेट अघिको',
+      zero: 'तपाईंको अनुमानित स्थान, एक मिनेटभन्दा कम समय अघिको',
+    );
+    return '$_temp0';
+  }
 
   @override
   String memberMarkerMinutesShort(int count) {

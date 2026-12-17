@@ -34,57 +34,86 @@ const _dataDir = '/data/user/0/quiet.wanderer.home/app_flutter';
 const _relayPage = 'relay settings page';
 
 void main() {
-  test('owes the notice exactly when the reset reports it', () {
+  test('owes the notice exactly when the reset reports it', () async {
     final seen = <String>[];
 
     expect(
-      decideStorageResetNotice(
+      await decideStorageResetNotice(
         _dataDir,
-        reset: (dir) {
+        reset: (dir) async {
           seen.add(dir);
           return true;
         },
       ),
       isTrue,
     );
-    expect(decideStorageResetNotice(_dataDir, reset: (_) => false), isFalse);
+    expect(
+      await decideStorageResetNotice(_dataDir, reset: (_) async => false),
+      isFalse,
+    );
     expect(seen, [_dataDir], reason: 'the reset runs on the directory given');
   });
 
+  test('the answer waits for the reset to finish', () async {
+    final reset = Completer<bool>();
+    var answered = false;
+    final answer = decideStorageResetNotice(
+      _dataDir,
+      reset: (_) => reset.future,
+      owed: (_) => fail('the reset did not fail'),
+    ).whenComplete(() => answered = true);
+
+    await pumpEventQueue();
+    expect(
+      answered,
+      isFalse,
+      reason: 'main() opens the stores as soon as this answers, and the '
+          'reset must have run before any of them',
+    );
+
+    reset.complete(true);
+    expect(await answer, isTrue);
+  });
+
   test('a reset that throws falls back to the marker and logs only the error '
-      'type', () {
+      'type', () async {
     final logs = LogCapture.install();
 
-    bool throwingReset(String dir) =>
+    // The bridge call fails as a future; a stand-in may also throw outright.
+    Future<bool> failingReset(String dir) async =>
         throw StateError('could not open $dir/mls.db');
-    expect(
-      decideStorageResetNotice(
-        _dataDir,
-        reset: throwingReset,
-        owed: (_) => true,
-      ),
-      isTrue,
-      reason: 'a marker another opener wrote still owes the notice, or '
-          'relay-list publishing stays held with nothing on screen to '
-          'release it',
-    );
-    expect(
-      decideStorageResetNotice(
-        _dataDir,
-        reset: throwingReset,
-        owed: (_) => false,
-      ),
-      isFalse,
-    );
-    expect(
-      decideStorageResetNotice(
-        _dataDir,
-        reset: throwingReset,
-        owed: (dir) => throw StateError('no marker read at $dir'),
-      ),
-      isFalse,
-      reason: 'startup never crashes on it',
-    );
+    Future<bool> throwingReset(String dir) =>
+        throw StateError('could not open $dir/mls.db');
+    for (final reset in [failingReset, throwingReset]) {
+      expect(
+        await decideStorageResetNotice(
+          _dataDir,
+          reset: reset,
+          owed: (_) => true,
+        ),
+        isTrue,
+        reason: 'a marker another opener wrote still owes the notice, or '
+            'relay-list publishing stays held with nothing on screen to '
+            'release it',
+      );
+      expect(
+        await decideStorageResetNotice(
+          _dataDir,
+          reset: reset,
+          owed: (_) => false,
+        ),
+        isFalse,
+      );
+      expect(
+        await decideStorageResetNotice(
+          _dataDir,
+          reset: reset,
+          owed: (dir) => throw StateError('no marker read at $dir'),
+        ),
+        isFalse,
+        reason: 'startup never crashes on it',
+      );
+    }
     logs
       ..assertContains('StateError')
       ..assertNoNeedles([_dataDir, 'quiet.wanderer', 'mls.db']);

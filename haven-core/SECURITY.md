@@ -21,6 +21,20 @@ deleted rather than left to silence the advisory's return.
 
 ### Open, non-blocking
 
+- **RUSTSEC-2026-0620** — `curve25519-dalek`'s AVX-512 backend can return a
+  wrong point for a scalar multiplication on an attacker-chosen Edwards or
+  Ristretto point (x86_64 only). 5.0.0 → **5.1.0** (the only fixed release) in
+  `haven-core`, `haven/rust_builder` and `tooling/soak`, lockfile-only
+  (2026-12-04); it serves `x25519-dalek` 3 under `x-wing`. **4.1.3 remains**:
+  `ed25519-dalek` 2 (the MLS signature key) and `x25519-dalek` 2 (HPKE) under
+  the OpenMLS fork rev MDK v0.10.4 requires, and no 4.x release is fixed. It is
+  ignored in `audit.toml` because 4.1.3 compiles that backend only on a
+  nightly compiler, and every Haven build is stable;
+  `scripts/ci/check_dalek_avx512_unreachable.sh` fails if a toolchain file, a
+  nightly selection, `RUSTC_BOOTSTRAP` or `--cfg nightly` appears in a build
+  setting, or if a 5.x below 5.1 resolves. Lifted by an MDK bump that leaves
+  the fork (`docs/MDK_UPSTREAM_TRACKER.md` T-OPENMLS-FORK).
+
 - **RUSTSEC-2026-0237** — `nostr-relay-builder` is **unmaintained**
   (informational; `patched = []`, so there is no version to move to). It is a
   dev-dependency of `haven-core` and of `haven/rust_builder`, a real dependency
@@ -547,8 +561,9 @@ or kind-445 resend only after the relay refused the anonymous send with
 
 - **The signer** (`relay/nip42.rs`, `Nip42Signer`) is built once, in
   `CircleManager::new`, from the keys the session already holds (Rules 7 and
-  9): the public key and the 32 secret bytes in a `Zeroizing` buffer,
-  `ZeroizeOnDrop`, and a `Debug` that renders neither. It signs a kind-22242
+  9): the public key and the 32 secret bytes in one `Zeroizing` buffer,
+  `ZeroizeOnDrop`, which the per-call connections' signers share and never
+  copy, and a `Debug` that renders neither. It signs a kind-22242
   event with empty content and exactly the `challenge` and `relay` tags
   `EventBuilder::auth` builds, under the identity key, and refuses every other
   event — another kind, content, a tag more, fewer or reordered, a relay URL
@@ -562,7 +577,18 @@ or kind-445 resend only after the relay refused the anonymous send with
 - **The per-call connections** (`relay/identity.rs`) hold one relay each,
   registered with the publish pool's options (no reconnect, no ping) for one
   direction only: a write connection holds no READ flag and cannot carry a
-  REQ, so no filter rides a retry socket. The call awaits the client's
+  REQ, so no filter rides a retry socket. Each answers one challenge: it
+  holds `Nip42Signer::answering_once`, a signer over the same key buffer
+  that signs its first answer and refuses every later one. The pool reports
+  `Authenticated` only after it signed an answer the relay accepted, and an
+  auto-closing REQ resends itself after every `Authenticated` once refused
+  with `auth-required:` (`nostr-relay-pool-0.44.3 relay/inner.rs:927-957`,
+  `:1553-1564`, `:1600-1609`), so a relay that challenges at every REQ could
+  otherwise draw a REQ for each answer; refused inside the pool's own call,
+  the bound holds whatever the scheduler does, and an own inbox read is asked
+  at most twice (`nip42_identity_e2e::an_identity_connection_answers_one_challenge`,
+  `own_inbox_read_e2e::a_relay_that_refuses_after_authentication_is_refused`).
+  The call awaits the client's
   shutdown before it returns; a call dropped mid-await is shut down by the
   pool's own last-handle destructor (`atomic_destructor`,
   `nostr-relay-pool-0.44.3 pool/inner.rs:41-46`), pinned by
@@ -620,16 +646,22 @@ is ever sent on an engine socket (`live_sync_inbox_socket_e2e`).
   (`live_sync_inbox_socket_e2e::an_inbox_floor_the_store_will_not_take_holds_the_cursor`).
 - **The radio.** Every step that closes, counts or watches the engine pool —
   the pause's disconnect loop, the stop, the radio-off watch, the burst's
-  re-dial, the health probe, the reconnect re-issue — covers the inbox socket's
-  pool too, each pool with its own `Monitor`. Between background bursts
-  neither pool holds a subscription or a connected relay. A change of the
-  device's default network, reported while the app is in front, re-dials both
-  pools (`LiveSyncCore::reconnect_after_network_change`: the pause, then the
+  re-dial, the session's re-dial of a relay whose connection ended, the health
+  probe, the reconnect re-issue — covers the inbox socket's pool too, each pool
+  with its own `Monitor`; neither pool retries a relay itself (see "iOS
+  background sharing: presence only at publish instants (P4)"). A re-dialled
+  inbox relay's auth watch is spawned on its fresh object before the dial, so
+  it answers its relay's challenge again. Between background bursts neither
+  pool holds a subscription or a connected relay. A change of the device's
+  default network, reported while the app is in front, re-dials both pools
+  (`LiveSyncCore::reconnect_after_network_change`: the pause, then the
   foreground open, under one lifecycle acquisition), so the inbox socket
-  answers its relays' challenges again on the new connection; the platform
-  signal carries no detail of the network, and no native code logs it. It
-  never runs in the background: nothing listens for the change while the app
-  is away (owner-directed 2026-11-20).
+  answers its relays' challenges again on the new connection; a relay that
+  refuses that open's dial is dialled again one re-dial wait after that
+  refusal, not at once
+  (`a_relay_refusing_a_network_change_open_is_redialled_a_wait_after_it`). The platform signal carries no detail of the network, and no native
+  code logs it. It never runs in the background: nothing listens for the
+  change while the app is away (owner-directed 2026-11-20).
 - **What is disclosed.** The inbox relays learn the identity key from the
   answer to their challenge: that the account is online, for as long as the
   session holds the socket, and that this connection reads its gift wraps —
@@ -1107,7 +1139,16 @@ than the write counts as the day over), and while an epoch that used them
 can still be fetched; past the day they are an address the circle's traffic
 is fetched at by id only, and the catch-up sweep asks them for the same day
 (decision 237; `a_relay_a_circle_left_keeps_its_standing_req_for_a_day_and_no_longer`,
-`catchup_sweeps_a_relay_the_circle_left_for_a_day_and_no_longer`). The
+`catchup_sweeps_a_relay_the_circle_left_for_a_day_and_no_longer`). A start
+lists them in the circle's own REQ, before it issues any, so they are asked
+from the cursor the start began with and belong to the coverage whose end of
+stored events moves it — never from a cursor the circle's current relays
+moved while another REQ of the start waited for its relays
+(`a_start_asks_a_circles_prior_relays_from_the_cursor_it_began_with`). Accepted
+residual: a start that cannot read a circle's prior routings (the circle store,
+or the circle's epoch) lists the current relays alone; if the follow at its end
+can read them, it adds them from the cursor as it stands by then, which a REQ
+of that start may already have moved. The
 session wakes its follow by itself at the first second the earliest prior
 routing no longer stands, so the REQ there ends when the day does and the
 relay, which no listed REQ then uses, is removed from the pool and its
@@ -2100,10 +2141,25 @@ Android service's resume claims `false` and only finishes.
   caught up while a resume connects, before that circle's own REQ is out
   (`nothing_a_req_owed_at_a_pause_is_released_after_it`).
   A dropped relay no longer re-anchors the session at a health tick: the
-  pool retries it alone on its own schedule, a REQ the pool refused for a
-  relay that is down is no shortfall and is re-issued alone when the relay
-  reconnects — a group REQ from the floor, and the inbox REQ when the last
-  open issued it (`a_req_refused_for_a_relay_that_is_down_re_anchors_nothing`,
+  session re-dials it alone ("iOS background sharing: presence only at
+  publish instants (P4)"). Its earlier `EOSE` still counts in its REQs'
+  coverage, so a relay whose connection ends while live owes each REQ the
+  router holds on it, group and inbox, the `since` that REQ was last asked
+  (a floor is only ever lowered), recorded when the repair task first reads
+  it ended, when a pause finds it ended before forgetting what each REQ
+  asked, and when a foreground open finds it ended before rebuilding it;
+  whatever asks it next asks from no later, and only its own `EOSE` releases
+  that floor
+  (`a_relay_dropped_after_its_eose_is_asked_again_from_where_it_was_asked`,
+  `an_inbox_relay_dropped_after_its_eose_is_asked_again_from_where_it_was_asked`,
+  `a_relay_a_foreground_open_finds_dropped_is_asked_from_where_it_was_asked`,
+  `a_relay_a_pause_finds_dropped_is_asked_from_where_it_was_asked`). Its
+  limit: a group floor the store will not take is logged as a warning and
+  not retried, so that relay is next asked from the circle's cursor, as one
+  that owes nothing is; an inbox floor the store will not take holds the
+  inbox cursor ("Inbox floors (Rule 12)"). A REQ the pool refused for a relay that is down is no shortfall,
+  and a relay's REQs are re-issued alone when it reconnects — a group REQ
+  from the floor, and the inbox REQ when the last open issued it (`a_req_refused_for_a_relay_that_is_down_re_anchors_nothing`,
   `a_relay_that_reconnects_has_its_unheld_reqs_re_issued_alone`,
   `a_relay_that_reconnects_has_its_unheld_inbox_req_re_issued_alone`), a re-issue
   is not opened to a relay that is down, and a burst's backlog wait waits
@@ -3299,6 +3355,140 @@ The stores that builds before the MDK v0.10.4 migration wrote — `session.sqlit
 `circles.db.key`, `tiles.db.key` and `mdk.db.key.default` — are deleted with
 their keys by the storage reset below and never opened again.
 
+**The stored circle selection (owner decision D1).** `circles-v2.db` also holds
+the circle the user last selected, so a launch can restore it: at most one row
+(`circle_selection`), in three states — no row (never chosen), a row with no id
+(the user chose to have no circle selected) or a circle's MLS group id, which
+never leaves the device (Rule 4). Rust stores it nowhere else, and it crosses
+the bridge only through the typed pair `CircleManagerFfi::circle_selection` /
+`set_circle_selection`; a write that names no circle row stores nothing and is
+answered `CircleSelectionOutcomeFfi::UnknownCircle`. A trigger on `circles`
+(`circle_selection_ends_with_its_circle`) deletes the row with its circle's,
+whichever statement deletes that row — today the one in
+`CircleStorage::delete_left_circle`, reached from a leave's finalizer
+(`complete_leave`: a leave, a removal's or a disband's clean-up, a refused
+unconsented join) and from a create that abandons the group it founded — so
+the selection never names a circle that is gone; the logout wipe deletes it
+with the file. A trigger and not a foreign key: foreign keys are enforced on
+this connection only by the bundled SQLite's compile-time default. The id is
+in no `Debug` rendering, log line or FFI error string
+(`circle::storage_selection::tests`,
+`the_stored_circle_selection_is_typed_and_ends_with_its_circle`,
+`the_stored_circle_selection_debug_redacts_the_group_id`).
+
+On the Dart side the selection is read and written only through
+`CircleService.circleSelection` / `setCircleSelection`
+(`CircleSelectionController`, `haven/lib/src/providers/circles_provider.dart`):
+no SharedPreferences entry holds it. A choice the user makes — a tap on a
+circle, a deselect, the circle they create or accept — takes effect at once and
+is then written, choices in the order they were made, and a write that fails
+does not undo it; a selection cleared
+because its circle ended is not written, the trigger above having already
+returned the store to never chosen. The first circle-list read of an identity
+restores the selection, once: a stored circle only when the list holds it, the
+choice of no circle as no circle, and never chosen as the only circle when
+there is exactly one — which is not written back, so a second circle does not
+inherit a choice nobody made. A store that cannot be read, a wiped service
+included, restores nothing and is asked again at the next list read. The
+controller is one of the identity's providers, so a logout and a login drop
+the selection held in memory. A restored selection starts the map-tile
+prefetch around that circle's members' last stored positions without a tap,
+where it used to follow one; the owner accepted that with D1. It does so only
+with the app in front — at a launch the user makes, or at the moment a process
+started in the background is brought to the front — and never while nobody is
+looking: unless the lifecycle reads `resumed` the map page neither frames
+those members nor schedules or runs the prefetch around them, so a process iOS
+relaunched for a location event asks the tile provider about no member. In a
+build with `HAVEN_LIVE_SYNC=false` a restored selection also makes
+`memberLocationsProvider` issue that circle's relay fetch at launch and on its
+30 s timer without a tap; the default build reads the cache only
+(`INV-R-TILE-COORDS-CARRY-MEMBER-POSITIONS`,
+`INV-D-CIRCLE-SELECTION-RESTORED-FROM-THE-ENCRYPTED-STORE-ONLY`;
+`haven/test/providers/circle_selection_restore_test.dart`,
+`haven/test/pages/map/map_page_peers_in_front_test.dart`).
+
+**The circle names preview.** A launch can wait seconds for the process that
+holds the MLS session to hand it over (Rule 14), and the circle manager opens
+behind that wait. Meanwhile `circle_names_preview` (the FFI free function of
+the same name) reads from `circles-v2.db` the display names the circle list
+will show and where the stored selection falls among them — once, on a
+connection of its own that is closed before it returns. It cannot write: the
+file is opened only if it exists, with `SQLITE_OPEN_READ_ONLY` and without
+`CREATE`; the key is read from the keyring and never minted
+(`read_existing_circle_db_key`, which also leaves out the iOS access-policy
+migration, because that writes keyring entries; on Android the keyring
+store's own read creates its Keystore wrapping key when that is missing, as
+the opener's read does, and no entry with it); none of the opener's schema
+steps run, nor its re-encryption of a plaintext file; no `LiveSessionGuard` is
+taken, no MLS database is opened and no identity secret is passed in. So it
+cannot re-create a store or a key a logout wipe removed. It answers only for a
+store whose `PRAGMA user_version` is exactly this build's (`SCHEMA_VERSION`,
+which `CircleStorage::initialize_schema` writes last and only ever raises — a
+store last opened by a build from before the stamp is unknown until its next
+full open), and only once the storage reset below has finished its deletions
+for the directory in this process: it asks, and never runs the reset. Every
+other case — no file, no key, a wrong key, a plaintext file, another build's
+stamp, a store held exclusively for longer than 100 ms, any SQL error — is the
+one typed "unknown", which is not "no circles"; nothing is logged, and the
+bridge type's `Debug` shows only whether it answered. What it lists is what
+`CircleManager::get_visible_circles` lists from the same rows: circles with an
+accepted membership row, newest `updated_at` first, names normalized on read.
+A held invitation has no circle row and a left circle's row is deleted, so
+neither is named. It is names only — no id, roster or health — and can be
+briefly stale against the list the open produces: the open may end a leave or
+undo an unconsented join (the row goes), finish an accepted join (a row
+appears), and only the engine knows a circle was removed, disbanded or
+quarantined. It reads whatever store and key are on disk: a caller shows it
+only for the identity that is loaded, and only after the launch's retry of a
+failed logout wipe (`tests/circle_names_preview.rs`, `circle::names_preview::tests`,
+`the_circle_names_preview_reads_the_managers_store_and_creates_nothing`,
+`the_circle_names_preview_debug_redacts_the_names_and_their_number`).
+
+On the Dart side the names have one use: the circle selector shows them, marked
+as still loading, while the circle list has never answered. They are a type of
+their own (`CircleNamesKnown`: names and an index, no id), read through
+`CircleService.circleNamesPreview` by one provider
+(`circleNamesPreviewProvider`) that the selector alone reads, so no `Circle` is
+built from a name and nothing is selected, stored, published or read for one;
+a row of names cannot be chosen
+(`haven/test/lints/circle_names_preview_sites_test.dart`). The store is not
+asked while the logout-wipe marker is set — a logout sets it before anything
+else, and it is still set at a launch whose retry of the wipe failed — while no
+identity is loaded, or by a wiped circle service, and `main()` runs that retry
+and the storage reset before any widget exists. A store that knows of no circle
+shows nothing: only the list says there are no circles. The names are dropped
+the moment the list answers, with data or with a failure, and are not read
+again; they are scrubbed with the identity's other providers at a logout and a
+login. Residual: a logout whose wipe failed and whose marker could not be
+written either leaves a store nothing marks; the names then shown are those of
+the store the circle list itself is about to read
+(`INV-D-CIRCLE-NAMES-PREVIEW-SHOWN-ONLY-AS-NAMES`;
+`haven/test/providers/circle_names_preview_test.dart`,
+`haven/test/services/nostr_circle_service_names_preview_test.dart`,
+`haven/test/widgets/circles/circle_selector_names_preview_test.dart`).
+
+**Session open timings.** MDK times its own session open
+(`AccountDeviceSession::open_timings`): the whole open, the store open, the
+engine build and the group hydration, with an exact count of the groups it
+quarantined. At the open Haven keeps only the bucket each of the four durations
+falls in — under 10, 30, 100 or 300 ms, under 1 s, under 3 s, or 3 s and more —
+and neither a duration nor the count. One read,
+`CircleManagerFfi::session_open_timings`, hands them to Dart as pairs of
+fieldless enums, for ranking start-up work; nothing in Rust logs them, and
+MDK's own `tracing` event with the raw figures has no subscriber
+(`check_no_tracing_sink.sh`) (`nostr::mls::open_timings::tests`,
+`the_session_open_timings_cross_as_stages_and_buckets_only`,
+`every_stage_and_bucket_crosses_as_its_namesake`).
+
+Dart reads them once, when the app's circle manager first opens in the UI
+isolate, and marks each stage's bucket on the `dart:developer` timeline. A mark
+is one of 28 string literals (`haven.startup.open.<stage>.<bucket>`) with no
+arguments; where the VM records it, it stays in the VM's in-process timeline
+buffer and leaves the process only when someone takes a trace. The buckets
+reach no log and nothing else in Dart reads them
+(`INV-K-SESSION-OPEN-TIMINGS-REACH-ONLY-THE-TRACE-TIMELINE`;
+`haven/test/lints/startup_timeline_labels_test.dart`).
+
 All keys are 32 bytes of `OsRng` output. `circles-v2.db` and `tiles-v2.db` apply
 the key raw (`PRAGMA key = "x'<64-hex>'"`, KDF bypassed). The MLS
 `session-v2.sqlite` key is provisioned differently (security F5): the keyring stores the raw 32
@@ -3349,6 +3539,14 @@ both being the departing identity's. Until the user answers the one-time notice
 (`acknowledge_storage_reset`), no plane publishes a relay list (kind 10002/10050)
 or a KeyPackage, so the defaults the reset restored are never published before
 the user is told. The reset logs one boolean, never a path, a count or a key id.
+Its deletions run once per process and data directory: after a pass in which no
+removal failed, a later opener's pass skips them while no pre-migration file is
+on disk (a file found is deleted, with its notice, like the first), and still
+writes the markers and reports the notice as they stand at that call. The record
+of that pass is in memory only, keyed by the resolved directory; a directory
+that cannot be resolved, a pass with a failed removal and a pass that could not
+write its marker leave none, so the next opener runs the deletions in full, and
+so does every new process.
 
 Existing unencrypted `circles-v2.db` files are automatically migrated to encrypted
 storage on first access via SQLCipher's `sqlcipher_export()` function.
@@ -3460,10 +3658,14 @@ holds is closed by the engine's own stop, which is bounded: it waits one relay
 operation for the lifecycle lock and then tears down beside a holder that
 will not let go, so its REQs are closed and its relays are told to close
 within about seventy seconds whether or not the stop answers drained
-(`a_stop_whose_lock_is_held_tears_down_within_its_bound`). One socket can
-outlive that: a connection task the stop's bounded termination of every
-relay timed out on keeps its socket, with no REQ, until the process exits
-(`LiveSyncCore::terminate_all_relays`). Its open handles on the unlinked
+(`a_stop_whose_lock_is_held_tears_down_within_its_bound`). No relay of the
+live pools retries and nothing re-dials after the stop, so a connection task
+the stop's termination reaches dials no more; a dial already in flight can
+still bring up one socket, which its own task closes at once
+(`LiveSyncCore::terminate_all_relays`; "iOS background sharing: presence only
+at publish instants (P4)"). Only a pool that answers none of the stop's
+bounded steps keeps its connections, with nothing re-dialling them, until they
+end or the process exits. That core's open handles on the unlinked
 files last until its last task ends, at worst until the process ends), so a
 maintenance tick could
 otherwise call into the circle service *after* the wipe and cause SQLite to
@@ -3544,8 +3746,11 @@ Since M7-E, Haven schedules OS background wakes so a backgrounded/killed device
 can catch up on missed circle updates without a foreground session. The wake
 triggers differ per platform: **Android** — a WorkManager periodic task, which
 the OS runs at most every ~15 minutes (subject to Doze/battery); **iOS** —
-Significant-Location-Change relaunch (movement-triggered) plus a
-`BGAppRefreshTask` floor (OS-discretionary timing). No push/FCM/APNs is used —
+Significant-Location-Change or region-exit relaunch (200 m, or 500 m without the
+current background consent; movement-triggered), a visit relaunch (arrival at or
+departure from a place; monitored only under the current background consent),
+plus a `BGAppRefreshTask` floor and a `BGProcessingTask`, requested only under
+the current background consent, that iOS runs only while the device is idle (both OS-discretionary timing). No push/FCM/APNs is used —
 that is an intentional privacy choice (a push gateway learning every peer's
 wake timing is strictly more metadata than a relay; the M7 architecture rejects
 it, enforced by a CI guard).
@@ -3581,16 +3786,259 @@ Each wake **receives first, makes no commit, and is consent-gated**:
   different from what was written.
 - Background wakes run only while the user's durable background-sharing consent
   is set: the intent is re-checked at every wake (the Android worker's gate
-  chain / the iOS `isEnabled()` predicate) and again inside
+  chain / the iOS `isEnabled()` predicate, and for the processing task
+  `resumeConsented()`) and again inside
   `CatchupService.runCatchup(isBackgroundWake: true)` before any relay contact;
   a wake with consent off (or no identity) makes zero relay connections. The
   compile-time `backgroundCatchupEnabled` flag is additionally re-checked first
   on every Android wake, so a rolled-back build no-ops even a
   previously-registered task.
+- After the user's Stop no Android wake connects (owner-directed 2026-12-12):
+  WorkManager's worker factory (`CatchupStopGate`; the default initializer is
+  removed, so no configuration without it can start WorkManager) declines
+  every catch-up run whose stop verdict is not NONE — the user stopped
+  Haven, or Haven cannot tell — by the documented throw from
+  `createWorker`, before any Flutter engine, Dart or Rust starts, so the
+  gates above never run; a latched verdict also cancels the task, and only a
+  start of the sharing task re-registers it ("Android: resume after a reboot
+  or an app update" below; guard 14r, lane leg C).
 - A wake that races a logout is fail-closed: a set pending-MLS-wipe marker (or
   an unreadable one) declines the wake before any DB open, and the bootstrap
   loads the identity and bails on a missing one *before* opening `circles-v2.db`,
   so a post-logout wake cannot resurrect (or freshly create) a decryptable DB.
+
+**iOS: a location relaunch resumes the user's own sharing (owner-directed
+2026-11-26, OD-R1/OD-R3).** The wake handlers above stay receive-only:
+`HavenSLCHandler`, `HavenBGTaskHandler`, `catchup_service.dart` and
+`ios_background_catchup.dart` have no publish call site. What changed is the
+process iOS launches into the background that then receives a location event
+(owner decision 2026-11-28, D4: any location event) — a significant change,
+including the fix iOS delivers at once whenever significant-change monitoring
+(re)starts, so a background-refresh or background-processing (BGTask) launch
+with sharing on becomes one too, a visit (monitored only while
+`resumeConsented()` holds, for the reason the region below shrinks only for
+those users, and its coordinate and times never read), or leaving the
+relaunch region centred on the last
+fix (`relaunchRegionRadiusMeters`, 200 m, smaller than the earlier 500 m so a
+terminated Haven needs less movement to come back — but only for a user
+`resumeConsented()` holds for; everyone else keeps 500 m,
+`receiveOnlyRegionRadiusMeters`, because for them a relaunch is receive-only and
+a smaller circle would only add relay contact, Rule 10). `AppDelegate` marks it
+(`HavenLocationStreamHandler.launchedForLocation`, set once per process at the
+first location delivery to `HavenSLCHandler` while no scene has entered the
+foreground — never from `launchOptions`, which a scene-based app is not
+reliably given — and cleared when a scene enters the foreground; a delivery
+that lands on a user's cold launch before its scene does marks it until then),
+tells Dart so (`locationLaunch` on `haven.app/ios_location_stream`, because
+Dart may have read the flag before it was set and a process no scene connects
+to is sent no lifecycle message), keeps the BGTask floor scheduled, and opens one
+background task (`haven.launch.share`, `beginLaunchWindow`) that bridges the
+catch-up sweep and the first publish; it ends at its expiry, when the session is
+cancelled, or at the first foreground. MapShell's mount
+(`ForegroundStartUpGate`) then decides what the first pause of that process
+owes — reading the flag again at each `locationLaunch` until a lifecycle change
+reaches the shell — whatever lifecycle state the shell mounted under and
+whichever way that pause arrives: with background sharing on and the **current** background
+disclosure accepted (`MapShell.launchMayResume`: the consent loaded, then
+`backgroundResumeDisclosureAccepted`, then the roster awaited for at most
+`kConsentArmBound`), the pause — taken by the shell itself when iOS dispatches
+none — starts the native session background-capable
+(`GeolocatorLocationService.startBackgroundLaunchSession`, its one start site
+outside the foreground) and bursts at once over the burst plane of "iOS
+background sharing: presence only at publish instants (P4)" below; otherwise it
+starts nothing and the process stays receive-only. The native side refuses the
+start, and every other start from the background, unless
+`backgroundStartPermitted` holds: `launchedForLocation` AND Always
+authorization AND `HavenBackgroundSessionHandler.resumeConsented()` (the
+sharing preference, both disclosure flags, and the accepted version at least
+`kBgDisclosureResumeVersion`, held equal to Dart's `kBackgroundDisclosureVersion`
+by `check_ios_background_publish.sh` check 20). So a While-Using user is never
+resumed (iOS does not relaunch one either), and an acceptance of the older
+disclosure — which told the user a wake never sends — does not cover it: that
+user is shown the updated disclosure once, only at a foreground, and "Not now"
+keeps sharing while Haven runs and never resumes it by itself
+(`INV-L-RESUME-NEEDS-CURRENT-DISCLOSURE`). Before the first unlock after a
+restart, UserDefaults reads empty, so the predicate fails closed. The publish
+input is a Best fix from Haven's own session: the backgrounded branch of
+`getCurrentLocation` serves the cache or the native last Best fix, or — in a
+location-launched process with a live background-capable session — waits at
+most `kOneShotLocationTimeout` for that session's next fix
+(`_awaitNextBackgroundFix`), and otherwise refuses; the plugin one-shot stays
+unreachable from the background. A location seal is an application message,
+not a commit: the burst runs the same receive-before-seal, holds and pause
+teardown as any other, and Rule 13 is untouched. The three location wakes
+(significant change, region exit, visit) share one Dart catch-up floor per
+process — five minutes on the monotonic clock
+(`catchupDue`), stamped only by a catch-up Dart answered, so a wake that found
+Dart not ready and fell back to a BGTask is not counted — while the region
+always re-centres. Only the launch's first pause starts a session: a later
+significant-change, region or visit wake of a relaunched process that iOS has
+suspended again opens no launch window, its handler runs the receive-only
+sweep, and nothing here claims whether that wake publishes (M7 §6 item 2j). What a relay of the user's circles can now
+see is this device's kind-445 after Haven was closed, at a time set by the
+user's movement and by iOS — a background refresh or an idle-time processing
+task included, with no movement —
+rather than by the app being open — the owner's
+decision, disclosed in the consent dialog and the settings intro. Whether iOS
+relaunches an app the user force-quit, how long a session started from the
+background keeps the process executable, and what a relaunch costs in battery
+are device-only and DEFERRED (`docs/M7_BACKGROUND_SHARING.md` §6 items 2–2u;
+the cost is ESTIMATED in `docs/POWER_EFFICIENCY_PLAN.md` §6.5a). On the
+force-quit question, Apple documents nothing: Apple staff say a swipe-away
+sets a flag that blocks background launches until the user opens the app
+(developer forums thread 685525), that region monitoring relaunches the app
+anyway, throttled to one launch per 3–5 minutes (thread 818908), and that a
+`BGProcessingTask` can still run while a `BGAppRefreshTask` never does (thread
+793189) — implementation details Apple says have changed and may change again.
+
+**Android: resume after a reboot or an app update (owner-directed 2026-11-26,
+OD-R2/OD-R3).** Haven's own `BootResumeReceiver` (not exported;
+`BOOT_COMPLETED` and `MY_PACKAGE_REPLACED` only — no `LOCKED_BOOT_COMPLETED`,
+since Haven's keys and databases live in credential-encrypted storage, and no
+unprotected `QUICKBOOT_POWERON`) replaces the plugin's `RebootReceiver`, which
+the manifest removes; `ForegroundTaskOptions` no longer sets `autoRunOnBoot` or
+`autoRunOnMyPackageReplaced`. It reads, in process and sending nothing: the
+sharing preference, the two disclosure flags and the accepted disclosure
+version (`FlutterSharedPreferences`), the plugin's service status, whether a
+Haven activity is started, and the live foreground and background location
+grants; and the in-app language code, only to choose the notice's string
+resources. `decideResume` (`ResumeRule.kt`) does nothing after the user's
+Stop (below), while Haven is visible, while the service runs, after Haven
+stopped it (the plugin status reads `API_STOP`: toggle off, identity deleted,
+a refused system start) or with sharing off; posts the notice, and starts
+nothing, where Haven cannot tell whether the user stopped it (below); starts
+the service — the plugin's own `REBOOT` start — only when the CURRENT
+background disclosure is accepted, a foreground location grant is held and,
+on Android 11+, "Allow all the time" (`ACCESS_BACKGROUND_LOCATION`) is granted
+(Android 10 needs only the foreground grant); and otherwise posts the
+notification — fixed text from string resources (no name, count, circle or
+time; lock-screen visibility SECRET; one id, so it never stacks) whose tap
+opens Haven, which a start the OS refuses also falls back to. The background
+permission is requested at runtime on Android 11+ only, after the background
+disclosure carrying the "Allow all the time" step (`BackgroundLocation.kt`;
+when Android no longer shows its page, Haven opens its app-details settings
+page instead). The service's isolate re-applies the same rule
+(`SystemStartGate`, `decideSystemResume`) to every start it did not get from
+the UI — boot, update and `START_STICKY` restart — as the first thing its
+`onStart` awaits, before the idle flag, Rust, the keyring or any session, and
+stops without a notice when sharing is off or no identity is stored; so the
+Android 11–13 sticky restart that would run with no location grant posts the
+notice and stops. A started service then runs the same gates as any other
+cycle before collecting a fix. The receiver, the rule and the notice log
+nothing (`check_m7_native_wake_guards.sh` 14l). `RestartReceiver` stays
+disabled. A `START_STICKY` restart after a kill is proven on a device only with
+"Allow all the time" and the battery-optimisation exemption (the
+`e2e-android-resume.yml` lane's leg K); without the exemption Android 12+ may
+refuse it, and on 14+ without the background grant the plugin's start fails
+before any Dart runs, posting no notice. `ResumeWatchdog`, WorkManager periodic
+work at its 15-minute minimum with no constraint, armed at every start of the
+sharing task, runs the same `decideResume` on the device for a service killed
+with no restart. The notice is owed once for each cause — the disclosure, the
+foreground grant, "Allow all the time", a refused start, and "cannot tell"
+(below) — recorded in Haven's own `haven_resume_state` preferences
+(`notice_causes`) only once a notice was posted (notifications enabled and
+`notify` not refused; `ResumeState.claimNotice`, its one way out, 14s); a grant cause no longer
+held when a resume run or Haven's activity reads the grants is forgotten, so
+its return notifies again, and a task start keeps the grant causes still
+held and drops the other two. Every task start records, in one commit, its
+pid, wall-clock instant and boot (`Settings.Global.BOOT_COUNT`) and the keys
+(pid and timestamp) of the package's exit records that already exist
+(`getHistoricalProcessExitReasons(package, 0, 0)`), and clears both stop
+latches and both shutdown proofs. **The user's stop is final**
+(owner-directed 2026-12-11, and 2026-12-12: it holds at all times, and where
+Haven cannot tell, it starts nothing). One verdict, `stopVerdict`
+(`ResumeRule.kt`), read through `UserStop` by the boot and update runs, the
+watchdog and the catch-up's worker factory alike, answers NONE, STOPPED or
+UNKNOWN, in this order:
+
+- a verdict an earlier run latched (`user_stopped`, `stop_unproven`) stands;
+- no task recorded: NONE;
+- a task from an earlier boot (both boot counts readable and different):
+  Android writes exit records to disk up to 30 minutes late
+  (`AppExitInfoTracker`), so a reboot can lose a Stop's. Only a proof that the
+  task outlived its boot is NONE: `alive_at_shutdown`, written by
+  `ShutdownProof` — a not-exported `ACTION_SHUTDOWN` receiver registered on
+  the main looper at every task start, at `SYSTEM_HIGH_PRIORITY - 1`, that
+  writes only for the start its own process recorded (a process the user
+  stopped is dead and receives nothing) — or `ended_by_system_boot`, written
+  when a run of that boot read a new exit record of the task's own pid for a
+  reason that is not the user's. Without one, a persisted new
+  `REASON_USER_REQUESTED` record is STOPPED and anything else UNKNOWN, both
+  latched, on every SDK. Every bring-up of the service uses both proofs up —
+  at `onEngineCreate`, in `BootResume.start` right after
+  `startForegroundService` returns, and at the task start's record — so a
+  Stop of a service that had not yet recorded its task is never taken for
+  the old task's proof (14q);
+- below Android 11 there is no exit record: NONE (the only Stop there, a
+  force stop, leaves Haven in the stopped state, where nothing of it runs);
+- an exit-record read that throws: UNKNOWN, not latched;
+- a new `REASON_USER_REQUESTED` record (one whose key the start did not
+  record; any process of the package, so a Stop before the task recorded
+  itself counts): STOPPED — but Android 11–13 record an app update's kill the
+  same way (AOSP `PackageFreezer`; Android 14+ records
+  `REASON_PACKAGE_UPDATED`), so there only for a task started at or after the
+  installed version's `PackageInfo.lastUpdateTime`, and UNKNOWN for an older
+  one;
+- on Android 11–13, a task older than the installed version with no new
+  record of its own pid: UNKNOWN (the update's own record is written
+  asynchronously);
+- otherwise NONE.
+
+The first run that reads a latched verdict persists it on the main looper
+(`UserStop.enforce`) and cancels the unique works `haven.background_catchup`
+and `haven.resume_watchdog`. Whatever the verdict but NONE, nothing starts:
+after STOPPED no run posts a notice; UNKNOWN posts the notice once, cause
+UNKNOWN, from a boot or update run only (the watchdog may run while a boot
+start is still coming up, so it posts nothing); the watchdog disarms on a
+latched verdict and keeps its schedule after a read that failed; and the
+catch-up is declined ("Scheduled background wakes (M7)" above). A latched
+verdict holds until a task start — the user opening Haven — clears it, and
+that start's Dart task re-registers the catch-up once the start gate lets it
+run (14t). Residuals:
+
+- an abrupt power loss, a crash, or a reboot that skips the framework's
+  shutdown (a shell `reboot -p`, leg N) leaves no proof: sharing does not
+  resume by itself, and the notice is posted once;
+- no public API tells another app's `killBackgroundProcesses` of a cached
+  Haven process, or an OEM swipe-kill reported as `REASON_USER_REQUESTED`,
+  from a Stop, so either is honoured as one (the safe direction); on AOSP a
+  swipe never kills a process that has a foreground service;
+- a start an older version recorded, or one whose exit records could not be
+  read then, has no recorded keys, so any record at or after its start
+  instant counts as new, and one from an older version has no boot, so the
+  same-boot rules apply — a one-time upgrade residual, ended by the next
+  task start;
+- an unreadable `BOOT_COUNT`, at the start or now, falls back to the
+  same-boot rules, under which a reboot after a Stop whose record was not
+  yet written can resume sharing;
+- on a device whose exit-record read always fails, the watchdog never
+  restarts sharing after a kill and an update never resumes it (the update
+  run posts the notice once); Android's own sticky restart, which the Dart
+  gate judges, is unaffected;
+- Android 11–13 are proved by the JVM tables (`UserStopTest.kt`) and a guard
+  pin that the device's real `Build.VERSION.SDK_INT` reaches the verdict
+  (14r); no lane runs those API levels.
+
+The watchdog sends nothing and logs nothing (14l, 14p). From the background
+Android 12+ lets it start the service only with the battery-optimisation
+exemption; without it the run posts the notice (a refused start), once until
+the task next starts. It cancels itself once sharing is off, the status reads
+`API_STOP` or a verdict is latched, and the opt-out's and identity deletion's
+`Workmanager().cancelAll()` cancel it. On a device (`e2e-android-resume.yml`,
+two jobs): leg WU, Task Manager's Stop and then an update starts nothing and
+posts nothing; leg F, a force stop survives an update; leg S, a Stop and then
+at once a normal restart, with no Haven run in between, latches a verdict
+and starts nothing, with no notice after `user_stopped` and one after
+`stop_unproven`; leg N, a sudden power-off starts nothing and posts one
+notice; leg W, with the exemption and the network off, a forced watchdog run
+latches the stop and starts nothing — no service, no notice, no Haven
+activity, both jobs cancelled; leg W2, a normal restart after it starts
+nothing, keeps the latch and schedules neither job again; leg C, a forced
+catch-up run after a Stop is declined before any Dart, both jobs cancelled,
+and the relay sees no new connection (leg K forces the same run while sharing
+runs and requires the Dart worker's lines, so that absence can fail). After a force-stop nothing of Haven's
+runs until the user opens it: a force stop removes the watchdog's job with
+every other.
 
 Per-wake relay connections here are short-lived (one sweep, then shutdown) —
 this is the **no-foreground-service** background path (OS wakes that receive
@@ -3601,9 +4049,9 @@ live-sync engine, LIVE by default since M11) keeps its socket up in the
 longer holds one through the backgrounded period either — since the P4 power
 phase it is PAUSED between publishes and each publish tick opens one bounded
 burst, so between bursts it holds no standing REQ and no socket it asked for
-(the crate's own retry loop can still re-open one, which the radio-off watch
-cuts and counts — see "iOS background sharing: presence only at publish
-instants (P4)" below); with
+(no relay of it retries, so only a dial already in flight at the pause can
+bring one up, and that socket closes itself — see "iOS background sharing:
+presence only at publish instants (P4)" below); with
 background sharing off the pause STOPS it, as Android's does. On **Android** it
 holds none while backgrounded, in either toggle state: with
 background sharing **ON** pausing the app stops the engine before handing the
@@ -3686,6 +4134,35 @@ Nostr. Key security properties:
    same file (`SessionBusy`) and the stop answers `TimedOut`
    (`a_bounded_stop_beside_a_wedged_holder_leaves_no_second_session_and_no_confirm`,
    `a_stop_beside_a_wedged_holder_leaves_no_foreground_standing`).
+   On Android the UI isolate and the foreground service's isolate each open a
+   session of their own, never both at once, and the session moves between
+   them by release, never by sharing a handle. The pause releases the UI's
+   before it tells the service (`MapShell._handOffMlsSession`). The service
+   gives its own back when asked by the resumed signal, which the UI sends
+   only behind an awaited foreground-ownership stamp: at a resume, and from
+   an open that found the session held (`requestSessionHandover`,
+   `SessionYield`). It then waits for the cycle in flight, bounded by
+   `kBackgroundTeardownDrainBudget` — and keeps the manager a cycle that
+   outlasts the bound is still using — waits for every other driver entry
+   unbounded (Rule 13), re-reads the stamp strictly (never written, cleared,
+   stale or from the future all read as no foreground, so a paused app's
+   maintenance tick takes nothing from the service that owns publishing),
+   and only then disposes its manager, with nothing in flight and nothing
+   awaited in between. It uses none of the stop's one-way latches and lives
+   on: its openers refuse while the stamp is fresh, and the next cycle it
+   owns opens a session again. The UI waits on the registry's own release
+   (`wait_for_session_release`, which replaced a 250 ms poll of
+   `is_session_live`) for up to `sessionYieldTimeout` (5 s) and only then
+   stops the service and waits up to `handoverTimeout` (20 s), as before; an
+   app that leaves meanwhile sends no request and stops nothing. Neither
+   isolate is trusted for the invariant itself: every open on either side
+   goes through `LiveSessionGuard::acquire`, which refuses the second
+   session whatever the two believe. iOS has no second isolate and builds no
+   request (`BackgroundLocationManager.sessionYield`). Proved over one fake
+   registry that refuses a second holder
+   (`haven/test/services/background_session_hand_back_test.dart`,
+   `mls_session_handover_test.dart`); the timing across two real isolates is
+   a device's to show.
 6. **A circle is joined only by the user's accept — a confidentiality
    control**: the engine joins any Welcome it ingests, and a joined circle
    receives the user's location. Two independent layers keep a relay from
@@ -3777,8 +4254,11 @@ every relay of the routing answered a pass covering it whole — not refused,
 not failed, not saturated at 16 384 ids — and every id that relay reported and
 the device lacked was taken in, or was judged final for that route: refused by
 the screen before authentication, asked of the relay that reported it and
-absent from its `EOSE`-ended answer, or dropped by the pool's expiry screen. A
-routing with any relay that does not speak NIP-77 keeps the pager's rule, so a
+left out of an `EOSE`-ended answer that served none of the ids asked, or
+dropped by the pool's expiry screen. An answer that served some of its ids and
+not all may have been cut at the relay's own cap, so the rest are asked of that
+relay again, inside the same route's deadline, until one serves none; each ask
+is a strict subset of the last. A routing with any relay that does not speak NIP-77 keeps the pager's rule, so a
 window that cannot drain stays held and is never claimed (T-NIP77-FALLBACK).
 What a pass fetches goes in through the ordinary stored-batch path: ordered
 (`order_for_ingest`, below), its current-epoch commits held until they are
@@ -5092,9 +5572,9 @@ with the mechanism, 2026-09-09).** It described the rotation as cleared by every
 circle past the first slice on a device that backgrounds often has an
 **unbounded** gap. The resets were fixed at the source: `_rotation` now outlives
 `stopScheduling()`/`startScheduling()` **and** outlives an emission reporting
-nothing eligible (`circlesProvider` degrades any roster-read failure to `[]`, so
-an empty emission is as often a transient FFI/keyring error as a real
-departure), so neither a backgrounding nor a failed roster read re-phases whose
+nothing eligible, and a roster read that fails is no emission at all
+(`circlesProvider` fails, and the scheduler keeps the roster it holds), so
+neither a backgrounding nor a failed roster read re-phases whose
 turn it is. Three tests in
 `haven/test/providers/location_publish_scheduler_provider_test.dart` hold it: `a
 deferred circle is not deferred again by every resume`, `a transient empty roster
@@ -5534,23 +6014,59 @@ refusing to finish, and the drain is best-effort: on a dead ingest worker or an
 unacked marker the router is cleared directly and the undrained backlog is
 re-downloaded by the next re-anchor.
 
-The termination is a **repair plus a watch, not a prevention** — a class of
-exception in its own right, alongside the foreground handback (residual 5) and
-the cold launch (residual 9), and not a detail of either.
+**The live pools never retry; the session re-dials** (owner-directed
+2026-12-15). Every relay of the engine and inbox pools is registered with
+`RelayOptions::new().reconnect(false)` (`live_relay_options`, through
+`register_live` alone; `scripts/ci/check_engine_client_options.sh` check 13),
+so its connection task makes one dial and exits when that connection ends: no
+task sleeps on a retry and dials again behind a pause, a stop, a relay let go
+or a rebuild. The session dials instead, and only ever a fresh relay object
+(`dial_fresh`): an open rebuilds each relay whose connection ended
+(`rebuild_ended`), and while the session is live the repair task re-dials one
+whose connection ended (`RepairPlane::redial`; its first read, at the start,
+finds one that ended before any monitor listened,
+`a_relay_ended_before_the_monitor_listens_is_redialled`) — under the lifecycle
+lock, never while paused or stopped, after `min(10 s × (1 + k/2), 60 s)` moved
+by −3..=+3 s of `OsRng` jitter, `k` being the dials that failed since the
+relay last connected (`redial_delay`; `redial_delay_mirrors_the_pools_schedule`,
+`an_unpinned_redial_jitter_stays_within_three_seconds_either_way`). The pause
+clears that schedule, so no re-dial scheduled before it is carried to the
+resume, whose own open rebuilds and dials every ended relay. A relay whose
+connection ended while live owes each REQ it held, group and inbox, the
+`since` that REQ was last asked (`relay_floors`), recorded when the repair
+task, a pause or a foreground open first finds it ended, so whatever asks it
+next — the re-issue that follows its re-dial, or the next open — asks from no
+later, and only that relay's own `EOSE` to a REQ asked from there or earlier
+releases it (Security Rule 12; its tests are under "The fanout driver:
+staged in the engine's hold, resolved on proof"). Once a stop has raised
+`shutdown` the re-dial dials nothing
+(`a_redial_reached_once_a_stop_has_begun_dials_nothing`,
+`a_stop_during_a_scheduled_redial_dials_nothing`). The step, the cap and the
+jitter are the pool's own retry's (`calculate_retry_interval`); its `k`
+counted a relay object's failed attempts over the object's whole life, where
+the session's starts over each time the relay connects, so a relay with no
+earlier failed dial is dialled as often as the pool's retry dialled it, and
+one whose dials failed before it last connected waits from 10 s again when it
+next drops, sooner than the pool's retry would have dialled it. One that
+accepts and closes at once is dialled about every 10 s.
+
+The termination therefore leaves one thing — a **dial already in flight** — a
+class of exception in its own right, alongside the foreground handback
+(residual 5) and the cold launch (residual 9), and not a detail of either.
 `InnerRelay::disconnect` fires its termination notification *before* it stores
-`Terminated`, and that notification is a single permit; a connection task woken
-inside that window can re-read a live status, mark the relay `Disconnected`,
-sleep its retry interval and then re-open a **real socket** over the pause's
-`Terminated`, holding it with 55 s pings for the rest of the gap. The race is
-inside the pinned crate, between two of its adjacent statements, so the engine
-cannot make it impossible: `terminate_all_relays` re-asserts up to
+`Terminated`; a handshake that completes inside that window writes `Connected`
+over the pause, and the task closes that socket itself at its first poll, on
+the termination it was handed. The race is inside the pinned crate, between
+two of its adjacent statements, so the engine cannot make it impossible: at
+most one self-closing socket follows each dial in flight, and its DNS query or
+SYN may already have left the device. `terminate_all_relays` re-asserts up to
 `RELAY_TERMINATE_ROUNDS` times and, on non-convergence, warns with a **count
-only**. What is promised instead is that no such socket *survives* —
-`run_monitor`'s radio-off watch cuts every connect transition that happens while
-the radio is off, including the strand the loop cannot see at all (a
-`Disconnected` write that landed *before* the pool's `Terminated` store), and
-`LiveSyncCore::unrequested_connections` is how many there were. A non-zero count
-is the honest reading of this promise, not a contradiction of it.
+only**; `run_monitor`'s radio-off watch cuts every such socket whose relay
+object the pool still holds, and `LiveSyncCore::unrequested_connections` is how
+many there were. A straggler of an object a rebuild or a re-dial had already
+taken out of the pool is not found by the watch, which looks relays up by URL
+in the current pool: it closes itself and is not counted. A non-zero count is
+the honest reading of this promise, not a contradiction of it.
 
 A pause that has nothing to send runs that same teardown on its own, so the gap
 before the first burst is covered too. The three **relay-contacting** Dart
@@ -5805,7 +6321,7 @@ Eleven residuals, none of them optional:
     re-read **fresh** at seal time (`Publishing::seal_location` → `get_circle`,
     frozen into the location's record) and `filterPublishEligibleCircles` additionally excludes a
     circle the engine does not hold live (`CircleEngineState`: quarantined,
-    disbanded or `Unrecoverable`) — so such a circle, while it is still
+    disbanded, removed or `Unrecoverable`) — so such a circle, while it is still
     subscribed, is re-anchored on every burst and never published to at all, a
     permanent mismatch rather than a fractional one. (c) A send that fails or is
     held by the driver (the typed `SendHeld`), and the tail of a
@@ -5835,7 +6351,10 @@ Eleven residuals, none of them optional:
     *paused*. On a device the lifecycle is never unset: both embedders seed it
     `detached`. But the binding reads it once, when `main()` initialises it,
     and a lifecycle message the engine receives before then replaces the seed
-    with no dispatch. A later one is dispatched, every state on the way
+    with no dispatch. On iOS only a view controller in a scene's window sends
+    one, and `AppDelegate` runs the engine at every launch before any scene
+    connects: a background launch no scene connects to is sent none and reads
+    the seed for its whole life. A later one is dispatched, every state on the way
     synthesised, to the observers registered at that instant
     (`ServicesBinding`, pinned by
     `haven/test/framework/lifecycle_synthesis_test.dart`): `detached` →
@@ -5866,7 +6385,14 @@ Eleven residuals, none of them optional:
     regardless: the maintenance timers arm only in front, and the live-sync
     heal starts a session only where one is wanted.
     - Mounted under `detached`: no session is wanted
-      (`MapShell.liveSyncWanted`) and no heal timer is armed. The first
+      (`MapShell.liveSyncWanted`) and no heal timer is armed; on iOS the
+      mount also tells the location service it is not in front
+      (`MapShell.foregroundActiveAtMount`), as no pause may ever say so. Where
+      the gate takes a location launch's pause over the seed (below), the
+      start a burst makes reads `paused` instead
+      (`ForegroundStartUpGate.effectiveLifecycle`, until any lifecycle message
+      arrives), so the iOS sharing-on burst starts its session; the
+      re-subscriber and the heal still read the binding and want none. The first
       message after the mount is dispatched `resumed` first, so the resume
       handler runs with nobody looking — it opens the location cache, arms
       the foreground timers and the heal timer, re-arms the maintenance
@@ -5911,7 +6437,27 @@ Eleven residuals, none of them optional:
     the binding reads when the shell mounts, and where the launch settles.
     Closing them — starting a session only for a `resumed` that is not the
     synthesised one, or routing an iOS background launch with sharing on
-    through the pause branch — waits on an owner decision. Host-side, the
+    through the pause branch — waits on an owner decision, with one exception
+    the owner decided on 2026-11-26 (OD-R1). A process iOS launched for a
+    LOCATION event, with background sharing on and the current background
+    disclosure accepted, takes the pause whatever state it mounted under:
+    `ForegroundStartUpGate` reads the native `launchedForLocation`, then
+    `MapShell.launchMayResume`, and takes the pause once those resolve unless
+    a pause reached the shell first, which is handed the launch instead; the
+    native side sets the flag at the process's first location delivery, which
+    can land after that read, so each `locationLaunch` it then sends reads the
+    launch again while no lifecycle change has reached the shell
+    (`takeLaunchSession`); `admitPause` keeps a `paused` iOS then dispatches
+    on top of it from running a second pause. Everything in this section
+    applies to that process, its first burst included ("Scheduled background
+    wakes (M7)" above). This is closed for location launches only: a location
+    relaunch the current disclosure does not cover takes no pause of its own,
+    and nor does a launch no location event reaches (a BGTask launch with
+    sharing off, or one before its first significant-change fix), so both stay
+    in the open cases above.
+    Every mount state and both orderings of a dispatched pause against the
+    launch's reads are driven through the binding
+    (`haven/test/pages/foreground_start_up_gate_test.dart`). Host-side, the
     handlers dispatched back to back are run through `MapShell`'s statics;
     what a shell mounted under `inactive` starts and arms is read from
     source; what one mounted under `paused` does is driven through the binding
@@ -5919,8 +6465,12 @@ Eleven residuals, none of them optional:
     `MapShell` wires it so is pinned over the source
     (`haven/test/pages/map_shell_mount_lifecycle_test.dart`). No test, host or
     device, launches the app in the background, and that the seed is
-    `detached`, and that the engine replaces it until the binding first reads
-    it, are read from the Flutter engine and framework source.
+    `detached`, that the engine replaces it until the binding first reads
+    it, and that an iOS process no scene connects to is sent no lifecycle
+    message, are read from the Flutter engine and framework source; the
+    gate's side of both is driven through the binding
+    (`foreground_start_up_gate_test.dart`: "a location launch no scene has
+    connected to", "the native report of a location launch").
 
 The complementary arm is simpler and is stated with it: on **iOS with background
 sharing off**, and on **Android in both toggle states**, the pause STOPS the
@@ -6052,7 +6602,16 @@ the FFI, and `Image.network` stays banned.
   only run when a profile was actually published. A blank some pool relay
   did not acknowledge is left owed and re-sent, byte-identical, by the
   profile sync to the relays that do not yet serve it; the kind-5 is sent
-  once. **No Blossom DELETE is
+  once. The kind-5 names the account's kind-0 coordinate: a relay that
+  applies it deletes every kind-0 of the account dated up to and including
+  the kind-5, and then refuses those deleted events if offered again (some
+  relay software also refuses any version not newer than the deletion). The
+  blank is dated as any edit is, and the kind-5 a second before it, never
+  after the device clock (`build_profile_retraction`), so such a relay keeps
+  the blank and the profile saved next. Accepted residual, unchanged by that
+  dating: a profile dated ahead of the device clock is not covered by the
+  kind-5; the blank, dated after it, replaces it on every relay that takes
+  the blank. **No Blossom DELETE is
   issued.** This bullet claimed one until 2026-08-13; there is no `.delete(`,
   `Method::DELETE` or `"DELETE"` anywhere under `src/profile/` or `src/avatar/`,
   and the FFI's own doc comment on `delete_my_public_profile` records the blob

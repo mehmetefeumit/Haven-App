@@ -486,14 +486,21 @@ Future<int> _selfTest(
 ) async {
   var failures = 0;
   var checked = 0;
+  // What the probe said for the case being checked, printed only under its
+  // FAIL: rc 3 alone cannot say which of its causes a red case met.
+  final List<String> said = <String>[];
   void check(String label, int want, int got) {
     checked++;
     if (want == got) {
       out('  PASS $label');
     } else {
       err('  FAIL $label (want rc=$want, got rc=$got)');
+      for (final String line in said) {
+        err('       $line');
+      }
       failures++;
     }
+    said.clear();
   }
 
   // The lane's own arithmetic: `since` is the disable plus the in-flight
@@ -531,8 +538,8 @@ Future<int> _selfTest(
           '--deadline',
           '$deadlineSecs',
         ],
-        (String _) {},
-        (String _) {},
+        said.add,
+        said.add,
       );
     } finally {
       await relay.close();
@@ -650,8 +657,8 @@ Future<int> _selfTest(
         '--deadline',
         '2',
       ],
-      (String _) {},
-      (String _) {},
+      said.add,
+      said.add,
     ),
   );
 
@@ -687,8 +694,8 @@ Future<int> _selfTest(
         '--deadline',
         '$kDefaultDeadlineSecs',
       ],
-      (String _) {},
-      (String _) {},
+      said.add,
+      said.add,
     );
     reqsStatingALimit = limitRelay.reqFilters
         .where((Map<Object?, Object?> filter) => filter['limit'] is int)
@@ -716,8 +723,8 @@ Future<int> _selfTest(
         '--disable-at',
         '$disableAt',
       ],
-      (String _) {},
-      (String _) {},
+      said.add,
+      said.add,
     ),
   );
   check(
@@ -734,8 +741,8 @@ Future<int> _selfTest(
         '--disable-at',
         '$disableAt',
       ],
-      (String _) {},
-      (String _) {},
+      said.add,
+      said.add,
     ),
   );
 

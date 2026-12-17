@@ -28,12 +28,14 @@ use haven_core::nostr::mls::types::{GroupId, UNRESOLVABLE_INPUT_MAX_AGE_SECS};
 use haven_core::relay::fanout::{FanoutClock as _, WallClock};
 use haven_core::relay::live_sync::config::{
     BACKOFF_JITTER_FRACTION_BP, BACKOFF_MAX_SECS, BURST_BACKLOG_WAIT_SECS,
-    COMMIT_SETTLE_WINDOW_SECS, DELIVERY_SILENCE_RETENTION_MULTIPLE, SUBSCRIBE_CONNECT_WAIT_SECS,
-    SUBSCRIBE_MAX_ATTEMPTS, SUBSCRIBE_RETRY_WAIT_SECS,
+    COMMIT_SETTLE_WINDOW_SECS, DELIVERY_SILENCE_RETENTION_MULTIPLE, REDIAL_JITTER_SECS,
+    REDIAL_MAX_INTERVAL_SECS, SUBSCRIBE_CONNECT_WAIT_SECS, SUBSCRIBE_MAX_ATTEMPTS,
+    SUBSCRIBE_RETRY_WAIT_SECS,
 };
 use haven_core::relay::GROUP_RESUBSCRIBE_BUFFER_SECS;
 use tokio::time::{Instant, MissedTickBehavior};
 
+use haven_soak::nemesis::read::{sealed_unheld, ForcedRead};
 use haven_soak::nemesis::types::{Fault, Schedule};
 use haven_soak::oracle::quiescence::{self, PendingReason, Quiescence, Settled};
 use haven_soak::oracle::undecryptable::{self, Probe, StoredRow};
@@ -61,6 +63,8 @@ use haven_soak::scenarios::s24_routing_collision::uncollided_control;
 use haven_soak::scenarios::s25_silent_relays::answering_control;
 use haven_soak::scenarios::s26_identity_planes::no_pool_control;
 use haven_soak::scenarios::s27_gated_inbox_welcome::ungated_control;
+use haven_soak::scenarios::s28_invite_into_live_circle::acked_control;
+use haven_soak::scenarios::s29_large_circle::ungrown_control;
 use haven_soak::scenarios::Scenario;
 use haven_soak::timeline::Timeline;
 
@@ -235,10 +239,17 @@ fn bounds_are_the_products_own_constants_recomputed() {
         "the one LOWER bound in the table, and the only thing that tells the two \
          ClosedKind arms apart"
     );
-    // `pool_reconnect` has no case here on purpose: its three constants are
-    // `pub(super)` in the pinned pool crate, so a test could only compare this
-    // crate to itself. The soak-tooling grep of the vendored `constants.rs` is
-    // its control, and `self_check` covers everything that CAN be re-derived.
+    // `pool_reconnect` is the session's capped re-dial wait, its jitter and one
+    // dial's timeout. The timeout is `pub(super)` in the pinned pool crate, so
+    // it is named through the rig's literal, whose control is the soak-tooling
+    // grep of the vendored source.
+    assert!(
+        bounds::pool_reconnect()
+            == Duration::from_secs(REDIAL_MAX_INTERVAL_SECS)
+                + Duration::from_secs(REDIAL_JITTER_SECS)
+                + Duration::from_secs(bounds::POOL_DIAL_TIMEOUT_SECS),
+        "a pool reconnect is the capped re-dial wait, its jitter and one dial"
+    );
     assert!(
         bounds::pool_reconnect() > bounds::subscribe_ladder(),
         "a pool reconnect is the slowest term in any recovery path"
@@ -447,6 +458,101 @@ async fn o2_fails_a_send_held_by_unread_input_that_never_ends() {
     assert!(
         verdict.rc() == Rc::ViolationOrLeak,
         "a circle that cannot send is a finding about the subject"
+    );
+
+    world.teardown().await.expect("teardown");
+}
+
+// ── The random phase's read ─────────────────────────────────────────────────
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_read_whose_peer_stays_held_is_not_made_and_leaves_the_reader_as_it_was() {
+    let mut world = build_world().await;
+    let (reader, peer) = pair(&world);
+    let group = group(&world);
+    let circle = world.circles()[0].tag;
+    let relay = world.relays()[0].tag();
+
+    // The plant: unread input on the peer that nothing takes in, as stored
+    // replay a re-issued REQ has not ended yet looks to its seals.
+    let never_taken_in = nostr::EventId::from_slice(&[8; 32]).expect("32 bytes is an event id");
+    let peer_device = world.device(peer).expect("the peer");
+    peer_device
+        .session()
+        .expect("a session")
+        .hold_pager_commits_for_test(&group, &[never_taken_in]);
+    // The control: the hold is what refuses the seal, not something else.
+    assert!(
+        peer_device
+            .manager()
+            .expect("a manager")
+            .seal_location_for_test(&group, &ProbeToken::mint(9, 1).as_location())
+            .await
+            .is_err(),
+        "a circle holding unread input seals nothing"
+    );
+
+    let made = ForcedRead::make(
+        &mut world,
+        (relay, Fault::ReversePages),
+        (reader, circle),
+        0,
+        POLL * 3,
+    )
+    .await
+    .expect("a held seal is the product's answer, not a broken harness");
+    assert!(
+        made.is_none(),
+        "a read whose fixes could not be sealed was not made, so its fault counts as unmet"
+    );
+    assert!(
+        !world.device(reader).expect("the reader").offline,
+        "the reader was never paused for a read that was not made"
+    );
+
+    world.teardown().await.expect("teardown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_peers_seal_waits_out_a_hold_and_seals_once_its_input_is_taken_in() {
+    let world = build_world().await;
+    let (reader, peer) = pair(&world);
+    let group = group(&world);
+
+    // Held on an event the peer can take in: the reader's own location,
+    // never published, so only the ingest below ends the hold.
+    let held = sealed_now(&world, reader, &group).await;
+    let peer_device = world.device(peer).expect("the peer");
+    peer_device
+        .session()
+        .expect("a session")
+        .hold_pager_commits_for_test(&group, &[held.id]);
+    // The control: the plant holds, so the seal below had a hold to wait out.
+    assert!(
+        peer_device
+            .manager()
+            .expect("a manager")
+            .seal_location_for_test(&group, &ProbeToken::mint(9, 3).as_location())
+            .await
+            .is_err(),
+        "a circle holding unread input seals nothing"
+    );
+
+    let fix = ProbeToken::mint(9, 2).as_location();
+    let (sealed, taken_in) = tokio::join!(
+        sealed_unheld(
+            &world,
+            peer,
+            &group,
+            &fix,
+            bounds::round_trip(Recovery::Undisturbed)
+        ),
+        world.ingest(peer, &held),
+    );
+    let _ = taken_in.expect("the peer takes the held event in");
+    assert!(
+        sealed.expect("the seal reads").is_some(),
+        "a seal held behind input is made once that input is taken in"
     );
 
     world.teardown().await.expect("teardown");
@@ -1390,7 +1496,7 @@ const EXPECTED_RED: [(Scenario, &str); 0] = [];
 
 /// Every (scenario, arm) the sweep below runs, written out so that an arm added
 /// to a scenario without a test here fails rather than widening a loop.
-const SWEPT: [(Scenario, &str); 66] = [
+const SWEPT: [(Scenario, &str); 70] = [
     (Scenario::RelayOutage, "single-relay-outage"),
     (Scenario::RelayOutage, "all-relay-outage"),
     (Scenario::RelayOutage, "rolling-outage"),
@@ -1475,6 +1581,16 @@ const SWEPT: [(Scenario, &str); 66] = [
     (Scenario::SilentRelays, "dead-and-silent-relays"),
     (Scenario::IdentityPlanes, "identity-planes-under-faults"),
     (Scenario::GatedInboxWelcome, "gated-inbox-welcome"),
+    (
+        Scenario::InviteIntoLiveCircle,
+        "invite-commit-unacknowledged",
+    ),
+    (
+        Scenario::InviteIntoLiveCircle,
+        "invite-across-an-offline-member",
+    ),
+    (Scenario::InviteIntoLiveCircle, "invite-welcome-refused"),
+    (Scenario::LargeCircle, "large-roster"),
 ];
 
 /// The world one arm is run in: the PR profile's own shape, widened only where
@@ -1996,6 +2112,71 @@ async fn s27_an_inbox_nothing_gates_proves_nothing() {
         .await
         .expect("the scenario runs");
     floor_is_unusable(&report);
+
+    world.teardown().await.expect("teardown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s28_invite_commit_unacknowledged_holds() {
+    happy_path(
+        Scenario::InviteIntoLiveCircle,
+        "invite-commit-unacknowledged",
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s28_invite_across_an_offline_member_holds() {
+    happy_path(
+        Scenario::InviteIntoLiveCircle,
+        "invite-across-an-offline-member",
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s28_invite_welcome_refused_holds() {
+    happy_path(Scenario::InviteIntoLiveCircle, "invite-welcome-refused").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s28_an_invite_every_relay_acknowledges_proves_nothing() {
+    // The mis-configuration: no plane swallows the Add's `OK`, so it is
+    // confirmed in its own call, its Welcome goes at once, and the pending
+    // commit the arm exists to hold never arises.
+    let mut world = build_shaped_world(&shape_for("invite-commit-unacknowledged")).await;
+
+    let report = acked_control(&mut world, pr_tick())
+        .await
+        .expect("the scenario runs");
+    floor_is_unusable(&report);
+    assert!(
+        report.floor == Verdict::Failed(Finding::FloorUnmet(FloorTerm::FaultsApplied)),
+        "no fault was applied, and that is the first term to go unmet"
+    );
+
+    world.teardown().await.expect("teardown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s29_large_roster_holds() {
+    happy_path(Scenario::LargeCircle, "large-roster").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s29_a_circle_grown_by_nobody_proves_nothing() {
+    // The mis-configuration: grown to the world's own roster, so no Add is
+    // made and no epoch is crossed.
+    let mut world = build_shaped_world(&shape_for("large-roster")).await;
+
+    let report = ungrown_control(&mut world, pr_tick())
+        .await
+        .expect("the scenario runs");
+    floor_is_unusable(&report);
+    assert!(
+        report.floor == Verdict::Failed(Finding::FloorUnmet(FloorTerm::EpochsCrossed)),
+        "no Add was made, and that is the first term to go unmet"
+    );
 
     world.teardown().await.expect("teardown");
 }
@@ -2825,7 +3006,7 @@ fn every_registered_scenario_has_a_mis_configuration_control() {
     // The controls above, by the scenario each one controls. Written out
     // so that a scenario added to the registry without a control fails here
     // rather than inheriting somebody else's.
-    const CONTROLLED: [Scenario; 25] = [
+    const CONTROLLED: [Scenario; 27] = [
         Scenario::RelayOutage,
         Scenario::ReceiverPartition,
         Scenario::LostCommit,
@@ -2851,6 +3032,8 @@ fn every_registered_scenario_has_a_mis_configuration_control() {
         Scenario::SilentRelays,
         Scenario::IdentityPlanes,
         Scenario::GatedInboxWelcome,
+        Scenario::InviteIntoLiveCircle,
+        Scenario::LargeCircle,
     ];
     assert!(
         CONTROLLED.len() == Scenario::REGISTRY.len(),

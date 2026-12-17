@@ -168,6 +168,8 @@ void main() {
       final order = <String>[];
       final stop = Completer<LiveSyncStopOutcome>();
       final handing = MapShell.handOffMlsSession(
+        untilReleased: () async => false,
+        prompt: () {},
         engineStop: stop.future,
         releaseSession: () {
           order.add('release');
@@ -240,6 +242,8 @@ void main() {
       var released = 0;
       final announced = <bool>[];
       await MapShell.handOffMlsSession(
+        untilReleased: () async => false,
+        prompt: () {},
         engineStop: Future.value(LiveSyncStopOutcome.stillHolding),
         releaseSession: () {
           released++;
@@ -441,6 +445,8 @@ void main() {
     }) {
       final order = <String>[];
       final done = MapShell.handOffMlsSession(
+        untilReleased: () async => false,
+        prompt: () {},
         engineStop: Future.value(LiveSyncStopOutcome.stopped),
         ownershipWrites: [
           () async => order.add('write:lastPublish'),
@@ -627,7 +633,7 @@ void main() {
       final at = source.indexOf('static Future<void> handOffMlsSession({');
       final body = source.substring(
         at,
-        source.indexOf('static Future<void> _handoffWrite(', at),
+        source.indexOf('static Future<void> _promptWhenSessionFree(', at),
       );
       final wait = body.indexOf(
         'await untilSaved().timeout(kHandoffEndWait, onTimeout: () {});',
@@ -675,6 +681,8 @@ void main() {
       unawaited(excursions.run(() => hold.future));
       final grace = excursions.graceForPause();
       final done = MapShell.handOffMlsSession(
+        untilReleased: () async => false,
+        prompt: () {},
         engineStop: Future.value(LiveSyncStopOutcome.stopped),
         ownershipWrites: [
           () async => throw StateError('$npub $relay'),

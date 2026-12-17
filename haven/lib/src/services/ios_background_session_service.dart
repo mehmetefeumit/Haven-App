@@ -16,6 +16,10 @@
 /// session held against the user's intent. On every non-iOS platform the
 /// implementation is a no-op (Android background uses a foreground service,
 /// not CoreLocation sessions).
+///
+/// The same channel also reports the settings that decide whether iOS starts
+/// Haven in the background, and when it last did ([IosBackgroundLaunchReader]),
+/// for the Diagnostic report and the location settings advisories.
 library;
 
 import 'dart:io' show Platform;
@@ -200,4 +204,155 @@ class NoopIosBackgroundSessionService implements IosBackgroundSessionService {
         armed: false,
         indicatorRequested: true,
       );
+}
+
+/// iOS's Background App Refresh setting for Haven
+/// (`UIApplication.backgroundRefreshStatus`).
+enum IosBackgroundRefresh {
+  /// On: iOS may start Haven in the background.
+  available,
+
+  /// Turned off by the user, for Haven or for every app.
+  denied,
+
+  /// Turned off by the device's owner (Screen Time or management).
+  restricted,
+
+  /// The native handler did not answer, or answered outside the contract.
+  unknown,
+}
+
+/// The device settings that decide whether iOS starts Haven in the
+/// background at all.
+@immutable
+class IosDevicePolicy {
+  /// Creates a reading.
+  const IosDevicePolicy({
+    required this.backgroundRefresh,
+    required this.lowPowerMode,
+  });
+
+  /// What a handler that did not answer reports.
+  static const IosDevicePolicy unknown = IosDevicePolicy(
+    backgroundRefresh: IosBackgroundRefresh.unknown,
+    lowPowerMode: null,
+  );
+
+  /// The Background App Refresh setting.
+  final IosBackgroundRefresh backgroundRefresh;
+
+  /// Whether Low Power Mode is on; `null` when unknown.
+  final bool? lowPowerMode;
+}
+
+/// How long ago iOS last started Haven in the background, per kind of start;
+/// `null` for a kind with no start recorded since background sharing was
+/// last turned on (native clears all three when monitoring stops).
+@immutable
+class IosBackgroundStarts {
+  /// Creates a reading.
+  const IosBackgroundStarts({this.location, this.refresh, this.processing});
+
+  /// A location launch (`AppDelegate.noteLocationLaunch` started one).
+  final Duration? location;
+
+  /// The background app refresh task ran.
+  final Duration? refresh;
+
+  /// The background processing task ran.
+  final Duration? processing;
+}
+
+/// Reads what decides, and what last caused, Haven's background starts on
+/// iOS, over the same channel as [MethodChannelIosBackgroundSessionService].
+abstract class IosBackgroundLaunchReader {
+  /// The Background App Refresh and Low Power Mode settings.
+  Future<IosDevicePolicy> devicePolicy();
+
+  /// The last background start of each kind; `null` when the handler did not
+  /// answer or answered outside the contract.
+  Future<IosBackgroundStarts?> backgroundStarts();
+}
+
+/// Returns the platform-appropriate [IosBackgroundLaunchReader].
+IosBackgroundLaunchReader createIosBackgroundLaunchReader() {
+  return Platform.isIOS
+      ? const MethodChannelIosBackgroundLaunchReader()
+      : const NoopIosBackgroundLaunchReader();
+}
+
+/// [MethodChannel]-backed [IosBackgroundLaunchReader]. Every failure reads
+/// as unknown, never as a setting.
+class MethodChannelIosBackgroundLaunchReader
+    implements IosBackgroundLaunchReader {
+  /// Creates the reader. [channel] is a test seam.
+  const MethodChannelIosBackgroundLaunchReader({
+    MethodChannel channel = MethodChannelIosBackgroundSessionService.channel,
+  }) : _channel = channel;
+
+  final MethodChannel _channel;
+
+  @override
+  Future<IosDevicePolicy> devicePolicy() async {
+    final raw = await _read('devicePolicy');
+    if (raw == null) return IosDevicePolicy.unknown;
+    final lowPower = raw['lowPowerMode'];
+    return IosDevicePolicy(
+      backgroundRefresh: switch (raw['backgroundRefresh']) {
+        'available' => IosBackgroundRefresh.available,
+        'denied' => IosBackgroundRefresh.denied,
+        'restricted' => IosBackgroundRefresh.restricted,
+        _ => IosBackgroundRefresh.unknown,
+      },
+      lowPowerMode: lowPower is bool ? lowPower : null,
+    );
+  }
+
+  @override
+  Future<IosBackgroundStarts?> backgroundStarts() async {
+    final raw = await _read('backgroundStarts');
+    if (raw == null) return null;
+    final ages = <Duration?>[];
+    for (final key in const ['location', 'refresh', 'processing']) {
+      switch (raw[key]) {
+        case null:
+          ages.add(null);
+        case final int secs when secs >= 0:
+          ages.add(Duration(seconds: secs));
+        default:
+          return null;
+      }
+    }
+    return IosBackgroundStarts(
+      location: ages[0],
+      refresh: ages[1],
+      processing: ages[2],
+    );
+  }
+
+  Future<Map<String, Object?>?> _read(String method) async {
+    try {
+      final raw = await _channel.invokeMethod<Object?>(method);
+      return raw is Map ? raw.cast<String, Object?>() : null;
+    } on PlatformException catch (e) {
+      debugPrint('[IosBackgroundSession] $method failed: ${e.code}');
+    } on MissingPluginException {
+      debugPrint(
+        '[IosBackgroundSession] $method: no native handler registered',
+      );
+    }
+    return null;
+  }
+}
+
+/// No-op [IosBackgroundLaunchReader] for non-iOS platforms.
+class NoopIosBackgroundLaunchReader implements IosBackgroundLaunchReader {
+  /// Creates a [NoopIosBackgroundLaunchReader].
+  const NoopIosBackgroundLaunchReader();
+
+  @override
+  Future<IosDevicePolicy> devicePolicy() async => IosDevicePolicy.unknown;
+
+  @override
+  Future<IosBackgroundStarts?> backgroundStarts() async => null;
 }

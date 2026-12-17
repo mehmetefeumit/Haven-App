@@ -49,7 +49,7 @@ use haven_core::relay::live_sync::{
 };
 use haven_core::relay::maintenance::build_kp_maintenance_events;
 use nostr::{
-    Alphabet, Event, EventBuilder, Keys, Kind, SingleLetterTag, Tag, TagKind, TagStandard,
+    Alphabet, Event, EventBuilder, EventId, Keys, Kind, SingleLetterTag, Tag, TagKind, TagStandard,
     Timestamp,
 };
 use nostr_relay_builder::MockRelay;
@@ -74,13 +74,11 @@ use tempfile::TempDir;
 /// and it costs nothing when the arrival comes, because each wait returns on its
 /// condition.
 ///
-/// The file's three fixed sleeps are deliberately NOT scaled: none of them is a
-/// budget. Two are ABSENCE windows (nothing may move / no regression), whose
-/// expiry is their success path and which spend their full length on every run;
-/// each already dwarfs the millisecond in-process ingest path by three orders of
-/// magnitude, instrumented or not. The third exists only to put whole seconds
-/// between two candidate timestamps, and its own precondition `assert!` fails
-/// loudly if it ever stops doing so.
+/// The file's one fixed sleep is deliberately NOT scaled: it is not a budget.
+/// It exists only to put whole seconds between two candidate timestamps, and
+/// its own precondition `assert!` fails loudly if it ever stops doing so. The
+/// "nothing moved" checks wait on the worker instead of a window of wall
+/// clock, which a late move would outlast.
 ///
 /// Set by the coverage workflow and `scripts/ci/check_coverage.sh`. Absent or
 /// unparsable means 1, so an ordinary `cargo test` keeps today's timings.
@@ -98,8 +96,8 @@ fn wait_budget(base: Duration) -> Duration {
 }
 
 /// Publishes an undecryptable `kind:445` carrying `#h = h_value` at
-/// `created_at_secs` via a fresh publisher.
-async fn publish_kind445_at(url: &str, h_value: &str, created_at_secs: u64) {
+/// `created_at_secs` via a fresh publisher, and returns its id.
+async fn publish_kind445_at(url: &str, h_value: &str, created_at_secs: u64) -> EventId {
     let event = EventBuilder::new(Kind::Custom(445), "opaque-ciphertext")
         .tags([Tag::custom(
             TagKind::SingleLetter(SingleLetterTag::lowercase(Alphabet::H)),
@@ -109,6 +107,53 @@ async fn publish_kind445_at(url: &str, h_value: &str, created_at_secs: u64) {
         .sign_with_keys(&Keys::generate())
         .unwrap();
     publish(url, &event).await;
+    event.id
+}
+
+/// Waits (bounded) until `engine`'s serial worker has finished with `id`: until
+/// an event published after it has been taken in. Whatever its ingest did to a
+/// cursor is done by then; a window of wall clock would pass if it came late.
+async fn worker_done_with(
+    engine: &LiveSyncCore,
+    url: &str,
+    h_value: &str,
+    id: EventId,
+    created_at_secs: u64,
+) {
+    assert!(
+        taken_in(engine, id).await,
+        "premise: the event reaches the worker"
+    );
+    let sentinel = publish_kind445_at(url, h_value, created_at_secs).await;
+    assert!(
+        taken_in(engine, sentinel).await,
+        "premise: the event published after it reaches the worker"
+    );
+}
+
+/// Waits (bounded) until `engine` has taken in its REQ's EOSE from `url`, which
+/// comes after every event the REQ replayed: what the replay could do to a
+/// cursor is done by then.
+async fn answered_to_its_end(engine: &LiveSyncCore, url: &str) {
+    let relay_url = nostr::RelayUrl::parse(url).expect("a relay url");
+    tokio::time::timeout(
+        wait_budget(Duration::from_secs(10)),
+        engine.settles_until_for_test(|| engine.endpoint_settled_for_test(&relay_url)),
+    )
+    .await
+    .expect("premise: the session's REQ is answered to its end");
+}
+
+/// Waits (bounded) until `engine`'s worker has taken `id` in.
+async fn taken_in(engine: &LiveSyncCore, id: EventId) -> bool {
+    let deadline = tokio::time::Instant::now() + wait_budget(Duration::from_secs(10));
+    while tokio::time::Instant::now() < deadline {
+        if engine.group_events_taken_in_for_test().contains(&id) {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    false
 }
 
 async fn publish(url: &str, event: &Event) {
@@ -258,10 +303,9 @@ async fn delivered_445_never_sets_the_cursor_but_eose_does() {
         "precondition: the live event must be dated strictly above the anchored \
          cursor, or a per-event advance would be invisible here"
     );
-    publish_kind445_at(&url, &group_hex, u64::try_from(live_secs).unwrap()).await;
-    // Long enough for the event to traverse receive → route → ingest; the
-    // engine-path latency is milliseconds (see `live_sync_engine_e2e_test`).
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    let live_at = u64::try_from(live_secs).unwrap();
+    let live = publish_kind445_at(&url, &group_hex, live_at).await;
+    worker_done_with(&engine1, &url, &group_hex, live, live_at).await;
     assert_eq!(
         circle.read_sync_cursor(&cursor_key).unwrap(),
         Some(advanced),
@@ -299,7 +343,7 @@ async fn delivered_445_never_sets_the_cursor_but_eose_does() {
         .start(std::slice::from_ref(&spec), &[])
         .await
         .expect("start session 2");
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    answered_to_its_end(&engine2, &url).await;
     let after_restart = circle.read_sync_cursor(&cursor_key).unwrap().unwrap();
     assert!(
         after_restart >= advanced,

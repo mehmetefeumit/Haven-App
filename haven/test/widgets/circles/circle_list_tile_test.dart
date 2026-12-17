@@ -10,6 +10,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:haven/l10n/app_localizations.dart';
+import 'package:haven/src/providers/circles_provider.dart';
 import 'package:haven/src/providers/service_providers.dart';
 import 'package:haven/src/services/circle_service.dart';
 import 'package:haven/src/widgets/circles/circle_list_tile.dart';
@@ -48,6 +49,32 @@ Future<String?> _avatarInitial(
 }
 
 void main() {
+  testWidgets("a tap is the user's choice: selected at once, and stored", (
+    tester,
+  ) async {
+    final circle = TestCircleFactory.createCircle(displayName: 'Family');
+    final mock = MockCircleService(circles: [circle]);
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [circleServiceProvider.overrideWithValue(mock)],
+        child: MaterialApp(
+          localizationsDelegates: AppLocalizations.localizationsDelegates,
+          supportedLocales: AppLocalizations.supportedLocales,
+          home: Scaffold(body: CircleListTile(circle: circle)),
+        ),
+      ),
+    );
+    final container = ProviderScope.containerOf(
+      tester.element(find.byType(CircleListTile)),
+    );
+
+    await tester.tap(find.byType(CircleListTile));
+    expect(container.read(selectedCircleIdProvider), circle.mlsGroupId);
+    await tester.pumpAndSettle();
+
+    expect(mock.selectionWrites, [circle.mlsGroupId]);
+  });
+
   group('CircleListTile avatar initial — grapheme-safe', () {
     testWidgets('Latin circle name shows uppercased first letter', (
       tester,

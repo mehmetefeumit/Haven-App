@@ -154,19 +154,19 @@ pub const COMMIT_SETTLE_WINDOW_SECS: u64 = 8;
 /// version where subscribe awaits relay confirmation.
 pub const RELAY_LIFECYCLE_OP_TIMEOUT_SECS: u64 = 10;
 
-/// Handshake grace (seconds) after `connect()` and before the first REQ.
+/// Handshake grace (seconds) after `connect()` and before a REQ.
 ///
 /// The engine waits this long for relay WebSocket handshakes to finish AFTER
 /// [`nostr_sdk::Client::connect`] (which only *spawns* per-relay connect tasks
-/// and returns immediately) and BEFORE issuing the first subscription REQ.
+/// and returns immediately) and BEFORE issuing a REQ: a start for each REQ's
+/// own relays alone, a re-open for both pools, one circle's REQ for its pool.
 ///
 /// `connect()` is fire-and-forget, so a REQ sent right after can hit a relay
-/// still mid-handshake; that relay's per-relay send then lands in the subscribe
-/// `Output.failed` set while the overall call still returns `Ok` — silently
-/// orphaning the subscription. This is a BOUNDED WAIT via
-/// [`nostr_sdk::Client::wait_for_connection`], which RETURNS EARLY as soon as the
-/// relays connect, giving the handshake time to complete so the first REQ has a
-/// live socket. It bounds a wait, NEVER the subscribe call itself — a bound on
+/// still mid-handshake: it lands in the subscribe `Output.failed` set while the
+/// call still returns `Ok`, or is only queued and the relay left out of the
+/// REQ's coverage. This is a BOUNDED WAIT on the pool's `wait_for_connection`
+/// (each relay's own, for a start), which RETURNS EARLY as soon as the relays
+/// connect. It bounds a wait, NEVER the subscribe call itself — a bound on
 /// the `verify_subscriptions` cold subscribe previously regressed engine start
 /// (run b7dba45) — so it cannot reintroduce that regression.
 ///
@@ -270,6 +270,28 @@ pub const BACKOFF_JITTER_FRACTION_BP: u16 = 2_500;
 
 /// The jitter must never consume the whole delay (a zero delay is no backoff).
 const _: () = assert!(BACKOFF_JITTER_FRACTION_BP < 10_000);
+
+/// First wait (seconds) before the session re-dials an ended live relay.
+///
+/// One more of it is added for every two dials that failed since the relay
+/// last connected: nostr-relay-pool 0.44.3's `DEFAULT_RETRY_INTERVAL` and
+/// step, which these pools no longer run (`session::live_relay_options`).
+/// The pool counted failures over a relay object's whole life, so a relay
+/// that has connected since its failures is dialled sooner here.
+pub const REDIAL_INTERVAL_SECS: u64 = 10;
+
+/// Cap on that wait (seconds): the pool's `MAX_RETRY_INTERVAL`.
+pub const REDIAL_MAX_INTERVAL_SECS: u64 = 60;
+
+/// Each re-dial wait moves by up to this many seconds either way: the pool's
+/// `JITTER_RANGE`.
+pub const REDIAL_JITTER_SECS: u64 = 3;
+
+/// Every re-dial's re-issue forgets the circle's caught-up mark, which gates
+/// a left member's removal and the joiner's self-update: a relay flapping at
+/// the shortest re-dial must still let the silent-relay release mark it again.
+const _: () =
+    assert!(super::processor::EOSE_WAIT.as_secs() < REDIAL_INTERVAL_SECS - REDIAL_JITTER_SECS);
 
 /// How many kind-445 retention windows a group REQ may deliver NOTHING — no
 /// event, no `EOSE` — before the health tick re-anchors it.

@@ -7,8 +7,9 @@
 //      identifier: a store that did not answer reads exactly like a
 //      collision, so such a claim can be false (`commit_notes.rs`
 //      RoutingCollision).
-//   2. The Stalled and Unrecoverable bodies invite no retry: no retry helps
-//      either, and neither offers a button.
+//   2. The Stalled and Unrecoverable bodies, and the circle-full refusals,
+//      invite no retry: no retry helps any of them, and none offers a button
+//      (a refusal of several people advises fewer, never the same again).
 //   3. The invitation strings never say "delivered" for a relay's acceptance:
 //      a relay took it, which is "sent".
 //
@@ -281,10 +282,21 @@ void main() {
         }
       });
 
-      test('a stall and a halt invite no retry', () {
+      test('a stall, a halt and a full circle invite no retry', () {
         for (final (key, value) in [
           ('sharingHealthBodyStalled', l.sharingHealthBodyStalled),
           ('sharingHealthBodyUnrecoverable', l.sharingHealthBodyUnrecoverable),
+          ('addMemberCircleFull', l.addMemberCircleFull),
+          ('addMemberCircleFullSeveral', l.addMemberCircleFullSeveral),
+          (
+            'circleCreateRefusedCircleFull',
+            l.circleCreateRefusedCircleFull,
+          ),
+          (
+            'circleCreateRefusedCircleFullOne',
+            l.circleCreateRefusedCircleFullOne,
+          ),
+          ('changeNoteCircleFull', l.changeNoteCircleFull),
         ]) {
           expect(_hits(value, v.retry), isEmpty, reason: '$code/$key: $value');
         }
@@ -311,6 +323,17 @@ void main() {
           ],
           ('changeNoteWelcomeOwed', l.changeNoteWelcomeOwed),
           ('memberCannotReceiveInvitations', l.memberCannotReceiveInvitations),
+          ('addMemberCircleFull', l.addMemberCircleFull),
+          ('addMemberCircleFullSeveral', l.addMemberCircleFullSeveral),
+          (
+            'circleCreateRefusedCircleFull',
+            l.circleCreateRefusedCircleFull,
+          ),
+          (
+            'circleCreateRefusedCircleFullOne',
+            l.circleCreateRefusedCircleFullOne,
+          ),
+          ('changeNoteCircleFull', l.changeNoteCircleFull),
         ]) {
           expect(
             _hits(value, v.delivered),

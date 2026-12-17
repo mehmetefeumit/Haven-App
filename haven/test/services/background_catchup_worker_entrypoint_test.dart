@@ -1,4 +1,5 @@
-/// Proves `callbackDispatcher`'s uncaught-error redaction actually RUNS.
+/// Proves `callbackDispatcher`'s uncaught-error redaction actually RUNS, and
+/// that it leaves no workmanager wake-time file behind.
 ///
 /// The WorkManager isolate never executes `main()`, so `main.dart`'s
 /// `FlutterError.onError` / `PlatformDispatcher.instance.onError`
@@ -10,13 +11,15 @@
 /// the real, un-mocked `callbackDispatcher()` and drives the two handlers it
 /// installs, complementing that source pin with a behavioural one.
 ///
-/// `callbackDispatcher` ends by calling `Workmanager().executeTask(...)`,
-/// which assigns a `static late final` field in the `workmanager` package —
-/// throwing `LateInitializationError` on a second assignment in the same
-/// isolate. `flutter test` gives every test FILE its own isolate, so
-/// `callbackDispatcher()` is called exactly ONCE below (in `setUpAll`); do
-/// not add a second call anywhere else in this file.
+/// `callbackDispatcher` ends by calling `Workmanager().executeTask(...)`
+/// (through `executeWakeTask`), which assigns a `static late final` field in
+/// the `workmanager` package — throwing `LateInitializationError` on a second
+/// assignment in the same isolate. `flutter test` gives every test FILE its
+/// own isolate, so `callbackDispatcher()` is called exactly ONCE below (in
+/// `setUpAll`); do not add a second call anywhere else in this file.
 library;
+
+import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -44,22 +47,43 @@ void main() {
 
   var priorFlutterErrorHandler = FlutterError.onError;
   var priorDispatcherHandler = PlatformDispatcher.instance.onError;
+  late Directory systemTemp;
+  late File wakeFile;
 
   // Runs the real entry-point exactly once for this isolate, then restores
   // whatever handlers were in place beforehand (the test binding's own) so
   // this file's teardown leaves no cross-test residue — mirrors how
   // release_error_redaction_test.dart saves/restores both handlers around
-  // its own assignments.
+  // its own assignments. It runs with a fresh directory standing in for
+  // `Directory.systemTemp`, holding a wake-time file planted beforehand.
   setUpAll(() {
     priorFlutterErrorHandler = FlutterError.onError;
     priorDispatcherHandler = PlatformDispatcher.instance.onError;
-    callbackDispatcher();
+    systemTemp = Directory.systemTemp.createTempSync('wm_wake_file_');
+    wakeFile = File('${systemTemp.path}/wm_execute_task_marker')
+      ..writeAsStringSync('executeTask called earlier');
+    IOOverrides.runZoned(
+      callbackDispatcher,
+      getSystemTempDirectory: () => systemTemp,
+    );
   });
 
   tearDownAll(() {
     FlutterError.onError = priorFlutterErrorHandler;
     PlatformDispatcher.instance.onError = priorDispatcherHandler;
+    systemTemp.deleteSync(recursive: true);
   });
+
+  test(
+    'callbackDispatcher leaves no workmanager wake-time file in the temp '
+    'directory',
+    () async {
+      await pumpEventQueue();
+
+      expect(wakeFile.existsSync(), isFalse);
+      expect(systemTemp.listSync(), isEmpty);
+    },
+  );
 
   test(
     'callbackDispatcher installs a FlutterError.onError that logs the '

@@ -82,14 +82,15 @@ jobs:
     # cap must clear the SUM of the step caps: below it, a run whose every step
     # is still inside its own cap can die here, and a job-cap death skips every
     # `if: failure()` step (e2e-android.yml states the rule). So: Build
-    # the runtime log scanner 10 + Build KeyPackage-rotation test APK 30 +
-    # Provision the Android SDK 11 (derived in that script) + Create AVD
-    # snapshot (on an AVD-cache miss) 15 + the drive step 42 (derived there) +
+    # the runtime log scanner 10 + Fetch 7 and Install 2 this run's Gradle dependencies + Build
+    # KeyPackage-rotation test APK 30 +
+    # Provision the Android SDK 11 (derived in that script) + the drive step
+    # 42 (derived there) +
     # the most the work no step cap bounds has taken, 2.7 min over 31 runs of
     # this job (ci.yml, 2026-07-29..09-10; 1.0 of it the failure diagnostics,
-    # run 31868809387), taken as 3 = 111.
+    # run 31868809387) = 102 + 2.7 = 104.7 -> 105.
     # job-uncapped-minutes: 2.7 (31 runs, worst 31868809387)
-    timeout-minutes: 113
+    timeout-minutes: 105
     env:
       # R1 carries the whole scenario.
       HAVEN_E2E_RELAY: ws://10.0.2.2:7777
@@ -128,13 +129,13 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Free disk space
         run: bash tooling/e2e/ci/free-disk-space.sh
 
       - name: Setup Java
-        uses: actions/setup-java@v5
+        uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: 21
@@ -153,6 +154,7 @@ jobs:
           # Distinct cache key from the other E2E jobs so they don't race on
           # one entry; all build the same x86_64-linux-android target.
           key: e2e-kp-rotation-x64
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # The runtime log scanner, release-built ONCE, before Flutter and the
       # emulator are resident (the same reasoning as the APK build below). The
@@ -163,45 +165,35 @@ jobs:
         timeout-minutes: 10
         run: cargo build --release --manifest-path tooling/logscan/Cargo.toml
 
+      # This run's Gradle dependency set, resolved once and proved complete
+      # offline by android-gradle-deps.yml (the job this one `needs:`), so the
+      # build below runs with HAVEN_GRADLE_OFFLINE=1 and never meets the
+      # network: a Plugin Portal blip failed lanes at the build when each
+      # resolved its own (CI runs 45142774793, 45012283370). Before Setup
+      # Flutter, which pins the Flutter version the set was resolved with. Not
+      # `continue-on-error`: a lane without its set cannot build, and says so
+      # here (scripts/ci/check_gradle_build_hardened.sh).
+      - name: Fetch this run's Gradle dependencies
+        timeout-minutes: 7  # sized in android-gradle-deps.yml
+        uses: actions/download-artifact@v8
+        with:
+          name: gradle-deps
+          path: ${{ runner.temp }}/gradle-deps
+
+      - name: Install this run's Gradle dependencies
+        timeout-minutes: 2
+        run: bash scripts/ci/gradle_deps.sh unpack "${RUNNER_TEMP}/gradle-deps"
+
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
         with:
           channel: stable
+          flutter-version: ${{ env.HAVEN_FLUTTER_VERSION }}
           cache: true
 
       - name: Get Flutter dependencies
         working-directory: haven
         run: flutter pub get
-
-      # Gradle resolves the buildscript classpath over the network BEFORE it
-      # compiles anything, so a cold ~/.gradle makes this lane fetch hundreds of
-      # POMs — and hosted runners share egress IPs, so Maven Central rate-limits
-      # a runner nobody here provoked. CI run 35622556197 job 106414462454 lost
-      # a whole lane to HTTP 429 on the classpath, with NO test run, while twelve
-      # sibling Android lanes built the same commit with zero 429s. A warm
-      # dependency cache REMOVES those requests; the classified retry in
-      # scripts/ci/build_apk_with_retry.sh is only the backstop for what is left.
-      #
-      # Restore-only. build-check.yml is the single writer of this key, so a lane
-      # that deletes or half-fills ~/.gradle cannot publish a cache the other
-      # lanes would then restore. The `restore-keys` prefix means a changed
-      # dependency set still starts from the last good cache instead of cold.
-      #
-      # `continue-on-error` because a cache is an optimisation, and a step that
-      # overruns its own `timeout-minutes` FAILS the job: without this, a slow
-      # or unavailable cache service reddens a lane that would otherwise have
-      # built cold and run every test.
-      - name: Restore Gradle dependency cache
-        uses: actions/cache/restore@v4
-        timeout-minutes: 2
-        continue-on-error: true
-        with:
-          path: |
-            ~/.gradle/caches/modules-2
-            ~/.gradle/wrapper
-          key: gradle-deps-${{ runner.os }}-${{ hashFiles('haven/android/**/*.gradle*', 'haven/rust_builder/**/*.gradle*', 'haven/android/gradle/wrapper/gradle-wrapper.properties', 'haven/pubspec.lock') }}
-          restore-keys: |
-            gradle-deps-${{ runner.os }}-
 
       # Build BEFORE the emulator boots (build-before-boot discipline). The
       # dedicated builder bakes BOTH relay URLs and the receive path; all three
@@ -214,6 +206,8 @@ jobs:
         # system image on a 72 GB runner (CI run 41322563075). The drive
         # installs the copy under /tmp and reads neither, so both go here,
         # inside this step's cap, before the SDK is provisioned.
+        env:
+          HAVEN_GRADLE_OFFLINE: "1"
         run: |
           bash ../tooling/e2e/ci/build-kp-rotation-apk.sh integration_test/kp_rotation_wire_test.dart
           bash ../tooling/e2e/ci/release-apk-build-outputs.sh /tmp/integration-apks
@@ -232,9 +226,8 @@ jobs:
       # and the last thing it printed was its teardown's "could not connect to
       # TCP port 5554" — a message about the emulator, from a job that ran no
       # test.
-      # Unconditional, deliberately — the AVD cache holds `~/.android/avd/*`
-      # only, so a cache HIT still needs the emulator binary and the system
-      # image. The arguments MUST equal the api-level/target/arch of every
+      # Unconditional, deliberately. The arguments MUST equal the
+      # api-level/target/arch of every
       # emulator step in this job (check_android_sdk_provisioned.sh). Once the
       # packages are present the action's own installs are no-ops (5 s).
       # The cap is the script's worst case, 9.5 min (its 360 s budget + the one
@@ -243,42 +236,6 @@ jobs:
       - name: Provision the Android SDK
         timeout-minutes: 11
         run: bash tooling/e2e/ci/provision-android-sdk.sh 34 google_apis x86_64
-
-      - name: AVD cache
-        uses: actions/cache@v4
-        id: avd-cache
-        with:
-          path: |
-            ~/.android/avd/*
-            ~/.android/adb*
-          # Shared with the other Android E2E lanes: the AVD snapshot is
-          # byte-identical (same api/arch/target/profile), so this restores the
-          # snapshot they created instead of rebuilding it.
-          key: avd-api34-x86_64-google_apis-single-v1
-
-      - name: Create AVD snapshot
-        if: steps.avd-cache.outputs.cache-hit != 'true'
-        # Bounded for the same reason the sibling lanes are: a wedged boot with
-        # no step cap dies at the JOB cap, which SIGKILLs the runner before any
-        # if: failure() step, so the lane fails slow and with no artifacts.
-        timeout-minutes: 15
-        uses: reactivecircus/android-emulator-runner@v2
-        with:
-          api-level: 34
-          arch: x86_64
-          # `google_apis`, NOT `google_apis_playstore`: this lane needs
-          # `adb root` to write the device clock, and only the userdebug image
-          # allows it. Without a writable clock the KeyPackage under test is
-          # seconds old and the whole lane is vacuous.
-          target: google_apis
-          profile: pixel_6
-          force-avd-creation: false
-          emulator-options: >-
-            -no-snapshot-save -no-window -gpu swiftshader_indirect
-            -noaudio -no-boot-anim -camera-back none
-          disable-animations: false
-          emulator-boot-timeout: 420
-          script: echo "Generated AVD snapshot for caching."
 
       # R1 and R2 are two SEPARATE strfry instances. start-strfry.sh manages
       # exactly one relay keyed by STRFRY_CONTAINER / STRFRY_PORT /
@@ -369,6 +326,7 @@ jobs:
             -noaudio -no-boot-anim -camera-back none -memory 6144
           disable-animations: true
           emulator-boot-timeout: 420
+          pre-emulator-launch-script: bash tooling/e2e/ci/require-adb.sh
           script: bash tooling/e2e/ci/run-with-deadline.sh 32m "e2e-kp-rotation drive" -- bash tooling/e2e/ci/run-kp-rotation.sh /tmp/integration-apks/kp_rotation_wire_test.apk integration_test/kp_rotation_wire_test.dart
 
       - name: Capture host + emulator diagnostics
@@ -452,7 +410,7 @@ jobs:
       # and the parsed checkpoints as evidence.
       - name: Upload KeyPackage-rotation artifacts
         if: always()
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: e2e-kp-rotation-${{ github.run_id }}
           path: |

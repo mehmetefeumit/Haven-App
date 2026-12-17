@@ -45,6 +45,7 @@ const fn salt() -> ProfileRelaySalt {
 
 /// Builds + publishes a kind-0 for `keys` to `url` via the production
 /// `publish_metadata` path.
+/// Returns once the one relay acknowledged the event, which it stores first.
 async fn publish_profile(relay: &RelayManager, keys: &Keys, meta: &ProfileMetadata, url: &str) {
     let event = build_metadata_event(keys, meta, None).expect("build kind-0");
     publish_metadata(relay, &event, &[url.to_string()])
@@ -79,7 +80,6 @@ async fn publish_fetch_parse_round_trip() {
         &url,
     )
     .await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
 
     let fetched = fetch_from(&manager, &[keys.public_key()], &url).await;
     assert!(
@@ -125,7 +125,6 @@ async fn two_publishes_newest_wins() {
         &url,
     )
     .await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
 
     let fetched = fetch_from(&manager, &[keys.public_key()], &url).await;
     assert!(fetched.unattempted.is_empty(), "the author was queried");
@@ -156,7 +155,6 @@ async fn edit_preserves_field_written_by_another_client() {
         &url,
     )
     .await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
 
     // Haven (client A) fetches the freshest, merges a display-name edit, and
     // republishes the WHOLE object.
@@ -173,7 +171,6 @@ async fn edit_preserves_field_written_by_another_client() {
     // Later created_at so the edit supersedes.
     tokio::time::sleep(Duration::from_millis(1_100)).await;
     publish_profile(&manager, &client_a, &merged, &url).await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
 
     let after = fetch_from(&manager, &[client_a.public_key()], &url).await;
     assert!(after.unattempted.is_empty(), "the author was queried");
@@ -230,8 +227,9 @@ async fn forged_signature_kind0_rejected() {
     let publisher = Client::builder().build();
     publisher.add_relay(&url).await.unwrap();
     publisher.connect().await;
+    // Settled when the send returns: refused unsent, or answered by the relay,
+    // which stores an event before it acknowledges it.
     let _ = publisher.send_event(&forged).await;
-    tokio::time::sleep(Duration::from_millis(400)).await;
 
     let fetched = fetch_from(&manager, &[alice.public_key(), mallory.public_key()], &url).await;
 

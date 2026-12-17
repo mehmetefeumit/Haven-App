@@ -301,8 +301,8 @@ class LiveEventRouter {
   final CircleService Function() circleService;
 
   /// Snapshot of the user's joined circles (to resolve a `nostr_group_id`).
-  /// It can hold a circle's row from before its routing id rotated; a miss is
-  /// asked of [circleService] itself ([_resolveCircle]).
+  /// It can hold a circle's row from before its routing id rotated, and it
+  /// can fail; either is asked of [circleService] itself ([_resolveCircle]).
   final Future<List<Circle>> Function() circlesSnapshot;
 
   /// Provides the identity secret bytes for invitation unwrapping. Ownership
@@ -411,15 +411,22 @@ class LiveEventRouter {
   /// The joined circle routed as [nostrGroupId]. A circle's routing id moves
   /// when its routing rotates, and the snapshot keeps the prior row until it
   /// is refreshed: a miss there is asked of the circle service, and a circle
-  /// found that way refreshes the snapshot ([onGroupUpdated]).
+  /// found that way refreshes the snapshot ([onGroupUpdated]). A snapshot
+  /// that cannot be read is such a miss: it stays failed until it is read
+  /// again, and the event in hand is not dropped for that.
   Future<Circle?> _resolveCircle(Uint8List nostrGroupId) async {
     Circle? routedAs(List<Circle> circles) => circles
         .where((c) => listEquals(c.nostrGroupId, nostrGroupId))
         .firstOrNull;
+    Circle? known;
+    try {
+      known = routedAs(await circlesSnapshot());
+    } on Object {
+      // The read logged its own failure.
+    }
+    if (known != null) return known;
     final Circle? moved;
     try {
-      final known = routedAs(await circlesSnapshot());
-      if (known != null) return known;
       moved = routedAs(await circleService().getVisibleCircles());
     } on Object catch (e) {
       debugPrint('[Subscription] circle resolve failed: ${e.runtimeType}');

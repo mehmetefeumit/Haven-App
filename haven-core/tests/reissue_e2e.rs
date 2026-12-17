@@ -1783,6 +1783,101 @@ async fn a_reinvite_whose_newcomer_lists_no_inbox_is_said_so_and_stays_owed() {
     );
 }
 
+/// A re-invite whose fresh Welcome no relay would take — the winning branch
+/// grew the circle past what one Welcome carries — is undone before anything
+/// leaves the device: it ends, its circle is told, and it is never looked up
+/// or made again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reinvite_whose_welcome_no_relay_takes_ends_unsent_and_is_never_made_again() {
+    use haven_core::relay::fanout::ReinviteResult;
+    let (loser, _winner, group, newcomer, _spent) = an_owed_reinvite().await;
+    let transport = ScriptedFanout::default();
+    transport.answer(ONE, [Answer::Accepted]);
+    let outbox = Recorder::acking(true);
+    let clock = ManualClock::at(0);
+    let driver = through(&transport, &outbox, &clock, &FULL);
+    let lookup = finding(
+        helpers::create_key_package_event(newcomer.session(), &newcomer.keys, &[INBOX.to_string()])
+            .await,
+    );
+    // Smaller than any Welcome: the cap a wider circle meets.
+    loser.session().set_welcome_cap_for_test(1);
+    assert_eq!(
+        only(driver.reinvite(&loser.circle, &lookup).await),
+        ReinviteResult::Ended,
+        "a re-invite undone for its Welcome's size was said to be still on its way",
+    );
+    assert!(
+        transport.calls().is_empty() && outbox.handed().is_empty(),
+        "something was sent for a re-invite undone before it left the device",
+    );
+    assert!(
+        !roster(&loser, &group)
+            .await
+            .contains(&newcomer.pubkey_hex()),
+        "the newcomer of an undone re-invite is on the roster",
+    );
+    assert!(
+        loser
+            .session()
+            .peek_change_notes(&group)
+            .contains(&ChangeNote::CircleFull),
+        "the circle of an undone re-invite was not told",
+    );
+    clock.set(5_000);
+    assert!(
+        driver.reinvite(&loser.circle, &lookup).await.is_empty()
+            && lookup.asked.load(std::sync::atomic::Ordering::SeqCst) == 1,
+        "an undone re-invite is still owed",
+    );
+    let _ = driver.resume(&loser.circle).await;
+    assert!(
+        transport.calls().is_empty() && outbox.handed().is_empty(),
+        "an undone re-invite was made after all",
+    );
+}
+
+/// A re-invite MDK queued whose advance recorded nothing — its record could
+/// not be written — is still in the circle's queue for a later advance: it
+/// is said queued, never ended, and nothing is sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reinvite_left_in_the_queue_is_said_queued() {
+    use haven_core::nostr::mls::storage::{set_engine_write_fault_for_test, EngineWrite};
+    use haven_core::relay::fanout::ReinviteResult;
+    let (loser, _winner, group, newcomer, _spent) = an_owed_reinvite().await;
+    let transport = ScriptedFanout::default();
+    transport.answer(ONE, [Answer::Accepted]);
+    let outbox = Recorder::acking(true);
+    let clock = ManualClock::at(0);
+    let driver = through(&transport, &outbox, &clock, &FULL);
+    let lookup = finding(
+        helpers::create_key_package_event(newcomer.session(), &newcomer.keys, &[INBOX.to_string()])
+            .await,
+    );
+    let (db, key) = helpers::stranded::mls_db(loser.dir.path());
+    set_engine_write_fault_for_test(&db, &key, EngineWrite::FanoutPut, true).expect("arm");
+    let queued = only(driver.reinvite(&loser.circle, &lookup).await);
+    set_engine_write_fault_for_test(&db, &key, EngineWrite::FanoutPut, false).expect("disarm");
+    assert_eq!(
+        queued,
+        ReinviteResult::Queued,
+        "a re-invite still in the queue was not said queued",
+    );
+    assert!(
+        transport.calls().is_empty() && outbox.handed().is_empty(),
+        "something was sent for a re-invite whose record was not written",
+    );
+    assert!(
+        loser
+            .session()
+            .queued_intent_count_for_test(&group)
+            .await
+            .expect("read")
+            == 1,
+        "a re-invite said queued is not in the circle's queue",
+    );
+}
+
 /// Two admins remove the same member at the same epoch: whichever removal
 /// branch selection withdrew asked for what is already so. It is deleted as
 /// MDK's own re-issue would answer it (`AlreadySatisfied`), with nobody held

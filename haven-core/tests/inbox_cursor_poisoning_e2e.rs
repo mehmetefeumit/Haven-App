@@ -70,7 +70,7 @@ use haven_core::relay::cursor::{
 use haven_core::relay::live_sync::{Claim, LiveSyncCore, LiveSyncEvent, StopOutcome};
 use nostr::nips::nip59::RANGE_RANDOM_TIMESTAMP_TWEAK;
 use nostr::{
-    Event, EventBuilder, EventId, Filter, JsonUtil, Keys, Kind, PublicKey, Tag, Timestamp,
+    Event, EventBuilder, EventId, Filter, JsonUtil, Keys, Kind, PublicKey, RelayUrl, Tag, Timestamp,
 };
 use nostr_relay_builder::prelude::{
     BoxedFuture, MemoryDatabase, MemoryDatabaseOptions, NostrDatabase, PolicyResult, QueryPolicy,
@@ -391,8 +391,26 @@ async fn a_live_gift_wrap_after_eose_moves_the_inbox_cursor_nowhere() {
         "precondition: the live wrap must be dated strictly above the anchored \
          cursor, or a per-event advance would be invisible here"
     );
-    publish(&url, &routed_giftwrap_at(own, live_secs)).await;
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    let mut bus = engine.bus().subscribe();
+    let live = routed_giftwrap_at(own, live_secs);
+    publish(&url, &live).await;
+    // The worker is serial: once a wrap published after the live one has
+    // surfaced, the live one's handling has ended, so a cursor it moved has
+    // already moved. A window of wall clock would pass if it moved late.
+    assert!(
+        wait_for_welcomes(&mut bus, &[live.id], wait_budget(10))
+            .await
+            .is_empty(),
+        "premise: the live wrap reaches the worker"
+    );
+    let sentinel = routed_giftwrap_at(own, live_secs);
+    publish(&url, &sentinel).await;
+    assert!(
+        wait_for_welcomes(&mut bus, &[sentinel.id], wait_budget(10))
+            .await
+            .is_empty(),
+        "premise: the wrap published after the live one reaches the worker"
+    );
 
     assert_eq!(
         circle.read_sync_cursor(STREAM_INBOX_1059).unwrap(),
@@ -476,7 +494,18 @@ async fn the_anchored_inbox_cursor_survives_a_restart() {
         .start(&[], std::slice::from_ref(&url))
         .await
         .expect("start session 2");
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    // Its EOSE is taken in after every wrap it replayed, the future-dated one
+    // included: whatever the replay could do to the cursor is done by then.
+    let relay_url = RelayUrl::parse(&url).expect("a relay url");
+    assert!(
+        tokio::time::timeout(
+            wait_budget(10),
+            engine2.settles_until_for_test(|| engine2.endpoint_settled_for_test(&relay_url)),
+        )
+        .await
+        .is_ok(),
+        "premise: session 2's inbox REQ is answered to its end"
+    );
     let after_restart = reopened
         .read_sync_cursor(STREAM_INBOX_1059)
         .unwrap()
@@ -742,9 +771,9 @@ impl InboxRelay {
     }
 }
 
-/// Starts an engine on `relay` with no circles and waits for the inbox anchor
-/// to redeem its first EOSE, returning the engine and the cursor (ms) it landed
-/// on.
+/// Starts an engine on `relays` with no circles and waits for the inbox anchor
+/// to redeem its first EOSE and for every relay's own EOSE, returning the
+/// engine and the cursor (ms) it landed on.
 ///
 /// `planted_cursor_secs` is written first so the FIRST REQ's floor is an exact
 /// number the caller chose, rather than one derived from `start`'s own clock
@@ -772,6 +801,24 @@ async fn engine_anchored_on(
         anchored > planted_ms,
         "precondition: the inbox REQ's EOSE must have advanced the cursor off \
          the planted value ({planted_ms} ms); got {anchored} ms"
+    );
+    // The first EOSE advances the cursor; every other relay owes the inbox the
+    // `since` it was asked until its own EOSE (Security Rule 12), and the next
+    // REQ asks a relay still owing from there.
+    let every_relay_answered = || {
+        relays.iter().all(|url| {
+            let key = RelayUrl::parse(url).expect("a relay url");
+            circle.inbox_floor_for_test(key.as_str()).is_none()
+        })
+    };
+    assert!(
+        tokio::time::timeout(
+            wait_budget(10),
+            engine.settles_until_for_test(every_relay_answered)
+        )
+        .await
+        .is_ok(),
+        "precondition: every inbox relay must have answered the first REQ to its end"
     );
     (engine, anchored)
 }

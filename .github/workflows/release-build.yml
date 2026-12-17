@@ -94,7 +94,23 @@ jobs:
       contents: read
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
+
+      # The releases the two launch gates upgrade this tag from must each have
+      # an upgrade fixture in the tagged tree (docs/LAUNCH_GATE.md, "Upgrade
+      # from the previous release's state"). First, so a forgotten one is red
+      # in seconds, before anything is built or published; a manual dispatch
+      # has no tag and requires nothing.
+      - name: Require the previous release's upgrade fixture
+        if: github.ref_type == 'tag'
+        timeout-minutes: 5
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tags="$(bash tooling/e2e/ci/launch-gate-previous-apk.sh predecessors --previous-of "${GITHUB_REF_NAME}")"
+          # shellcheck disable=SC2086 # one tag per word
+          bash scripts/ci/check_upgrade_fixture_present.sh ${tags}
 
       - name: Require ci.yml's gate jobs to have passed on this commit
         env:
@@ -107,15 +123,18 @@ jobs:
     # APK's receive path is live_sync_provider.dart's defaultValue, not a
     # value this workflow chooses.
     #
-    # HAVEN_GRADLE_CACHE-EXEMPT: this job signs and ships the artifact, and an
-    # unverified cache is not an input a release build should take to save one
-    # cold build per release. Nothing here would check what a restore put on
-    # disk: there is no haven/android/gradle/verification-metadata.xml (Gradle
-    # dependency verification is off), so a poisoned `~/.gradle/caches/modules-2`
-    # can substitute a dependency into the one build whose output users install
-    # (the distribution itself is pinned by gradle-wrapper.properties'
-    # distributionSha256Sum, so `~/.gradle/wrapper` is no longer the hole). The
-    # E2E lanes take that trade because they ship nothing; this job does not.
+    # HAVEN_GRADLE_DEPS-EXEMPT: this job signs and ships the artifact, and a
+    # dependency set another job handed over (android-gradle-deps.yml's, which
+    # the lanes build offline from) is not an input a release build should take
+    # to save one cold build per release. Nothing here would check what that
+    # set put on disk: there is no haven/android/gradle/verification-metadata.xml
+    # (Gradle dependency verification is off), so a poisoned
+    # `~/.gradle/caches/modules-2` can substitute a dependency into the one
+    # build whose output users install (the distribution itself is pinned by
+    # gradle-wrapper.properties' distributionSha256Sum, so `~/.gradle/wrapper`
+    # is no longer the hole). The E2E lanes take that trade because they ship
+    # nothing; this job does not, so it builds ONLINE and never sets
+    # HAVEN_GRADLE_OFFLINE (check_gradle_build_hardened.sh G6).
     # It still gets the widened in-Gradle 429 window from
     # haven/android/gradle.properties (5 tentatives, 2 s doubling backoff),
     # which is the only retry on this path: scripts/build_release.sh calls
@@ -145,10 +164,10 @@ jobs:
           sudo rm -rf /usr/local/lib/android/sdk/system-images
 
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Setup Java
-        uses: actions/setup-java@v5
+        uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: 21
@@ -163,9 +182,10 @@ jobs:
         with:
           workspaces: haven-core
           key: release-android
-          # A tag-scoped cache can never be restored (a later tag cannot read
-          # it, nor can main), and it evicts main's from the full 10 GB store.
-          save-if: ${{ github.ref_type != 'tag' }}
+          # Only main saves, as at every rust-cache here: a tag-scoped cache
+          # can never be restored (a later tag cannot read it, nor can main),
+          # and it evicts main's from the full 10 GB store.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
@@ -201,8 +221,8 @@ jobs:
       - name: Get dependencies
         run: flutter pub get
 
-      # No Gradle dependency cache here, on purpose — see the
-      # HAVEN_GRADLE_CACHE-EXEMPT reason on this job. This build resolves its
+      # No Gradle dependency set here, on purpose — see the
+      # HAVEN_GRADLE_DEPS-EXEMPT reason on this job. This build resolves its
       # dependencies and its Gradle distribution from the network every time,
       # because that is the only path anything upstream is in a position to
       # authenticate.
@@ -242,7 +262,7 @@ jobs:
           ls -la
 
       - name: Upload Android artifacts
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: haven-release-android
           path: |
@@ -251,7 +271,7 @@ jobs:
           retention-days: 14
 
       - name: Upload debug symbols (de-obfuscation)
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: haven-release-android-symbols
           path: haven/build/symbols
@@ -262,6 +282,9 @@ jobs:
   # baseline) with its data kept. Nothing below publishes unless this passes.
   android-launch-gate:
     name: Android launch gate
+    # HAVEN_GRADLE_DEPS-EXEMPT: it hands the gate `candidate_artifact`, so the
+    # gate's candidate job downloads those APKs and builds nothing; no Gradle
+    # dependency set is needed, and the release must need nothing new to launch.
     needs: [android]
     uses: ./.github/workflows/launch-gate-android.yml
     with:
@@ -298,7 +321,7 @@ jobs:
       contents: write
     steps:
       - name: Download the launched APKs
-        uses: actions/download-artifact@v6
+        uses: actions/download-artifact@v8
         with:
           name: haven-release-android
           path: apks
@@ -315,7 +338,7 @@ jobs:
             || { echo "::error::The APKs to publish are not the ones the launch gate tested."; exit 1; }
 
       - name: Download the launched simulator app
-        uses: actions/download-artifact@v6
+        uses: actions/download-artifact@v8
         with:
           name: haven-ios-simulator-app
           path: sim
@@ -371,24 +394,22 @@ jobs:
     # IPA's receive path is live_sync_provider.dart's defaultValue, not a
     # value this workflow chooses.
     needs: [gate, ios-launch-gate]
-    # Pin macos-15 (GA) rather than macos-latest: macos-latest is mid-migration
-    # to macos-26 (started 2026-06-15), so the SDK it provides is ambiguous.
-    # macos-15 ships Xcode 26.x (up to 26.3, the newest that runs on macOS 15).
-    runs-on: macos-15
+    # The xcode-27 image (macOS 27) is the only GitHub image with Xcode 27;
+    # macos-latest/macos-26 stop at Xcode 26.
+    runs-on: xcode-27
     defaults:
       run:
         working-directory: haven
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
-      # App Store Connect rejects uploads not built with the iOS 26 SDK (Xcode
-      # 26+). The macos-15 runner DEFAULTS to Xcode 16.4 (iOS 18.5 SDK), which is
-      # why an unselected build is rejected — so select Xcode explicitly instead
-      # of trusting the image default. 'latest-stable' picks the newest non-beta
-      # Xcode on the image (26.3 on macos-15); do NOT request 26.4+ here, as those
-      # require macOS 26.
-      - name: Select Xcode (iOS 26 SDK)
+      # From April 2027 App Store Connect refuses (ITMS-90725) an upload built
+      # below the iOS 27 SDK; check_ios_app_sdk.sh proves the archive's. The
+      # image's default Xcode is not its newest, so select explicitly:
+      # 'latest-stable' is the newest non-beta Xcode on the image (27.2 today).
+      # launch-gate-ios.yml selects the same (check_release_launch_gated.sh G10).
+      - name: Select Xcode (newest stable)
         uses: maxim-lobanov/setup-xcode@v1
         with:
           xcode-version: latest-stable
@@ -402,10 +423,11 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: haven-core
-          key: release-ios
-          # A tag-scoped cache can never be restored (a later tag cannot read
-          # it, nor can main), and it evicts main's from the full 10 GB store.
-          save-if: ${{ github.ref_type != 'tag' }}
+          key: release-ios-xcode27
+          # Only main saves, as at every rust-cache here: a tag-scoped cache
+          # can never be restored (a later tag cannot read it, nor can main),
+          # and it evicts main's from the full 10 GB store.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
@@ -472,6 +494,11 @@ jobs:
       - name: Check the archive can load
         run: bash ../scripts/ci/check_ios_app_loadable.sh build/ios/archive/Runner.xcarchive/Products/Applications/Runner.app
 
+      # App Store Connect refuses (ITMS-90725) a build below the iOS SDK floor;
+      # the archive's own Info.plist says which SDK built it.
+      - name: Check the archive's iOS SDK
+        run: bash ../scripts/ci/check_ios_app_sdk.sh build/ios/archive/Runner.xcarchive/Products/Applications/Runner.app
+
       - name: Upload to TestFlight
         working-directory: haven/ios
         env:
@@ -481,14 +508,14 @@ jobs:
         run: bundle exec fastlane ios upload
 
       - name: Upload IPA artifact
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: haven-release-ios-ipa
           path: haven/build/ios/ipa/*.ipa
           retention-days: 30
 
       - name: Upload debug symbols (de-obfuscation)
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: haven-release-ios-symbols
           path: haven/build/symbols
@@ -522,7 +549,7 @@ jobs:
     steps:
       - name: Checkout
         if: ${{ env.SIGN_WITH != '' }}
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Install zsp (pinned + sha256-verified)
         if: ${{ env.SIGN_WITH != '' }}

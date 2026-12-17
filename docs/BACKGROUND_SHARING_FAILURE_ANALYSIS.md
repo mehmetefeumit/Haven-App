@@ -92,11 +92,17 @@ external crates are the pinned versions in `haven-core/Cargo.toml` / `haven/pubs
   (`background_location_task.dart`): `onRepeatEvent` every 72 s → `_publishCycle` (foreground-
   active gate → Rule-14 session open/reclaim → encrypt+publish per due circle → poll-receive
   every ~120 s). MapShell hands the MLS session to the FGS on pause
-  (`_handOffMlsSession` → `NostrCircleService.releaseForHandoff`) — after up to 20 s when the
+  (`_handOffMlsSession` → `NostrCircleService.releaseForHandoff`), and prompts the FGS's first
+  cycle once the registry reports the session free (`untilSessionReleased`, waiting at most
+  `kHandoffReleaseWait`, one watchdog period) — after up to 20 s when the
   pause came from Haven's own photo picker or crop editor (`kSystemActivityHandoffGrace`, from
-  the trip's first pause; a resume inside it hands nothing over) — and takes it back on resume
-  (`_endMlsSessionHandoff` → lazy reopen → `mls_session_handover.dart::requestSessionHandover`
-  stops the FGS, waits ≤ `handoverTimeout` (20 s), restarts it). WorkManager 15-min
+  the trip's first pause; a resume inside it hands nothing over) — and takes it back on resume:
+  the resumed signal, sent behind the awaited ownership stamp, asks the FGS to give the session
+  back (it finishes what is in flight, disposes its manager and lives on), and an open that
+  still finds it held (`_endMlsSessionHandoff` → lazy reopen →
+  `mls_session_handover.dart::requestSessionHandover`) asks again, waits ≤ `sessionYieldTimeout`
+  (5 s) on the registry's release, and only then stops the FGS, waits ≤ `handoverTimeout`
+  (20 s) and restarts it (Unit A, "Asked before it is stopped"). WorkManager 15-min
   receive-only floor.
 - **iOS background** = the main isolate kept alive by ONE Haven-owned CoreLocation session.
   Since power-plan phase P3 (2026-09-04) its owner is native — `HavenLocationStreamHandler.swift`,
@@ -120,7 +126,10 @@ external crates are the pinned versions in `haven-core/Cargo.toml` / `haven/pubs
   publish tick IS the background healer, at 72-168 s rather than 15 min.)*
   The self-heal timer (`LiveSyncHealBackstop` since 2026-10-11; `_liveSyncHealTimer` before) is
   CANCELLED for the whole background period (`map_shell.dart` `_onPaused`) — unchanged.
-  SLC relaunch + `BGAppRefreshTask` are receive-only catch-ups.
+  SLC relaunch + `BGAppRefreshTask` are receive-only catch-ups. *(AMENDED 2026-11-26, owner-directed
+  OD-R1: the wake handlers still are; a LOCATION relaunch under Always with the current background
+  disclosure also resumes this device's own sharing, through MapShell's background-launch pause and
+  the burst plane — §4's "CLOSED by P3" entry carries the reversal.)*
 - **MLS facts:** epochs advance only on membership changes (`enablePeriodicSelfUpdate = false`,
   M5). OpenMLS `SenderRatchetConfiguration::default()` = `(out_of_order_tolerance 5,
   maximum_forward_distance 1000)`; MDK does not override it (grepped: zero matches).
@@ -141,6 +150,11 @@ external crates are the pinned versions in `haven-core/Cargo.toml` / `haven/pubs
 - `NostrSubscriptionService.stop()` swallows that error (`debugPrint`), nulls `_engine`, and
   disposes only the FRB handle. `releaseForHandoff` then disposes the foreground's own manager.
   The guard is now held by a Rust static that no Dart handle in any isolate references.
+  (A transient relative, fixed 2026-12-14: a call already sent on the disposed handle keeps the
+  guard until it returns, so the paused signal sent at the release met it held, declined once and
+  left the first background cycle to the watchdog. The pause now sends the signal only once the
+  session is free — `MapShell.handOffMlsSession`'s `prompt:` — and B1 step 2b fails a run whose
+  first cycle was left to the watchdog.)
 - FGS side: `_ensureSession` → guard held → `_attemptSessionReclaim` → liveness probe → main
   isolate answers → **declined**, every 15 min forever. Foreground side on resume: `initialize()`
   open fails → `requestSessionHandover` stops an FGS that is not the holder → `timedOut` →
@@ -596,8 +610,8 @@ which was `EXPECTED_RED` at rc 1 until the bump.
 speaks NIP-77 completes its window: the sweep's NIP-77 pass learns the genuine event's id under the
 pile-up and fetches it by id, and the window completes when every relay answered the pass whole and
 every id it reported missing was taken in or judged final for that route (an id the screen refuses
-before authentication, an id asked of the relay that reported it and absent from its drained
-answer, or one the pool's expiry screen drops). Graded by S20's `same-second-pile-up`; on a routing
+before authentication, an id asked of the relay that reported it and left out of a drained
+answer that served none of the ids asked, or one the pool's expiry screen drops). Graded by S20's `same-second-pile-up`; on a routing
 with a relay without NIP-77 the window stays held, recorded by `same-second-pile-up-without-negentropy`
 (O9, `T-NIP77-FALLBACK`). Both were run locally; no nightly has yet run on the migrated code.
 
@@ -681,7 +695,8 @@ eleven independent diagnosticians, not a reconstruction of the owner's phone.
   **Fix:** drop the object, never reuse it (`ddc029c`, tracker `T-POOL-TERMINATE-PERMIT`).
 - **W4 — the iOS position stream, once ended, was never reopened.** The native side ends it only when
   it refuses a start made in the background. That can happen on a background relaunch whose window
-  loads (`inactive` fails open: the embedder seeds `detached`, so V-P1-1's premise was wrong), on a
+  loads (`inactive` fails open: the embedder seeds `detached`, so V-P1-1's premise was wrong; under UIScene,
+  since 2026-11-28, a window loads only when iOS connects a scene to the launch), on a
   glance-away resume, or on a rebuild before Dart handles `paused`. The service then closed its own
   stream for good, so no `CLLocationManager` ran in any later background window, and iOS suspended the
   process every time.
@@ -793,6 +808,22 @@ eleven independent diagnosticians, not a reconstruction of the owner's phone.
   therefore catch up on what peers sent; it cannot resume this device's own publishing until the
   user reopens the app. The remaining wake paths (SLC, region, `BGAppRefreshTask`) carry no
   publish call site at all, which is the other half of the same invariant.
+  **REVERSED ON PURPOSE 2026-11-26 (owner-directed, OD-R1).** The owner chose to have a location
+  relaunch resume this device's own sharing, so the receive-only promise is gone and
+  `INV-L-IOS-WAKES-RECEIVE-ONLY` is replaced by
+  `INV-L-IOS-RELAUNCH-RESUMES-ONLY-UNDER-ALWAYS-AND-CURRENT-CONSENT`. What P3 built is kept and
+  narrowed rather than undone: the relaunch publishes only from Haven's own native session —
+  started by MapShell's background-launch pause (`startBackgroundLaunchSession`), which the
+  native `onListen` admits only for `launchedForLocation` AND Always AND the current (v2)
+  background disclosure (`backgroundStartPermitted`) — and only through the burst plane; the
+  cold-cache shortcut still reads the native lifecycle and still never reaches the plugin one-shot
+  (it may now wait up to `kOneShotLocationTimeout` for that session's next Best fix); and the wake
+  handlers still carry no publish call site. The `_foregroundActive` hole described above stays
+  closed. **Widened 2026-11-28 (owner decision D4, with the UIScene migration):** a scene-based app
+  is given no launch options, so `launchedForLocation` is now set at the first location event
+  delivered to a process no scene has brought to the front — including the fix iOS delivers when a
+  background-refresh launch restarts significant-change monitoring — and the current background
+  disclosure that admits the start is version 3 on iPhone, which says so.
 
 ## 5. Mapping to the field evidence, and how to distinguish the causes
 
@@ -898,6 +929,52 @@ FAILS when the promise breaks; no stubs; no weakened tests; stage only, never co
   acquisition, a wiring repair, the start-up bring-up; a reclaim never calls it) builds none and
   shuts, never installed, one whose open straddled the stop, and every session open
   (`_openCircleManager`, a reclaim's included) opens none and hands back one that straddled it.
+- **Asked before it is stopped (2026-12-09, launch responsiveness W3.1/W3.2).** Until this
+  change every resume after the FGS had published paid a stop, a 250 ms poll of the registry
+  and a restart inside the UI's first open. Now the FGS gives the session back without being
+  stopped, and the stop is the fallback.
+  - *The request.* `kForegroundResumedSignal`, and no second signal: MapShell's resume already
+    sends it behind an awaited `markForegroundActive(active: true)`, and
+    `requestSessionHandover` sends it the same way (`SessionYield`,
+    `BackgroundLocationManager.sessionYield`) when an open finds the guard held — the cold
+    launch, where the mount's stamp is not awaited. Order inside the handover: foreground? →
+    registry held? → foreground? → stamp (awaited) → foreground? → signal → wait for the
+    release ≤ `sessionYieldTimeout` → foreground? → stop → wait ≤ `handoverTimeout` → restart.
+    An app that left sends nothing and stops nothing (`backgrounded`); a stamp or a signal that
+    throws goes straight to the stop; iOS builds no request and runs the stop path unchanged.
+  - *The FGS side* (`_giveSessionBack`, single-flight in `_handingBack`): wait for the cycle in
+    flight, bounded by `teardownDrainBudget` — a cycle that outlasts it keeps its manager and
+    the hand-back gives up, leaving the UI's stop to end it — then for
+    `inFlightNonLocationDrives`, unbounded (Rule 13), then read the stamp with the STRICT
+    `BackgroundLocationManager.isForegroundActive()` (a stamp never written is no foreground;
+    the cycle's own gate reads that case the other way, to hold off). Everything after that
+    read is synchronous: stop owns the teardown (`_shuttingDown`), nothing may be in flight
+    (anything that started during the waits is waited for in its turn), then the sharing and
+    circle services are dropped and the manager disposed. No `_shutdownSignal`, no
+    `NostrRelayService.latch()`: the relay service stays and the next owned cycle re-opens
+    through step 3c's `_ensureSession`, which — like `_bringUpSession` and the watchdog —
+    still refuses while the stamp is fresh. A pause that lands during the waits has cleared
+    the stamp, so the session stays with the service that owns publishing again.
+  - *The bounds.* `sessionYieldTimeout` = `_teardownAfterDrainSecs` (5 s): what an idle service
+    needs between the request and the release. The drain is left out on purpose — a living
+    service cannot cut its stagger and GPS waits short the way a stopping one does, so past
+    5 s the stop ends the cycle sooner — and `handoverTimeout` is unchanged, so an open's
+    worst case is 5 + 20 s. Both waits are `wait_for_session_release`, the registry's own
+    notification; `kBackgroundIdleKey` keeps its meaning ("no cycle in flight") and nothing
+    waits on it for the session.
+  - *A free guard after a failed open.* The resume asks before any open, so the guard that
+    failed an open can be free by the time the handover reads it. Where a request exists
+    (Android) that verdict is `released` — one retry, nothing stopped — and `notHeld` stays
+    the verdict where no service could have given it back.
+  - *Residuals.* A request that arrives while `onStart`'s own open is still in flight finds no
+    manager and the open then adopts: the UI falls back to the stop after 5 s. When the holder
+    is not the FGS at all (the wedged live-sync core above), the open now waits those 5 s
+    before the stop it already made. The lanes that pin the worst case moved with it
+    (`APPLY_SECS` 40 → 45 s; the launch gate's budget headroom is 1 s on both of its lanes,
+    API 34 and API 35).
+  - Tests: `background_session_hand_back_test.dart` (both sides over one fake registry that
+    refuses a second holder), `mls_session_handover_test.dart`. Not shown by any of them: the
+    timing across two real isolates and real `SharedPreferences`.
 - New CI guard `scripts/ci/check_teardown_drain_budget.sh` (+ `--self-test`, wired as two
   steps in `repo-guards.yml`) pins the Dart budget against `CONNECTION_TIMEOUT +
   DEFAULT_TIMEOUT` in `haven-core/src/relay/manager.rs` across the language boundary.
@@ -1496,9 +1573,10 @@ No FFI change.
   pattern the debounce exists to absorb was exactly what stopped it running — so a user
   reopening the app BECAUSE peers had vanished routinely got no repair. Order on resume is now:
   end the handoff → `_invalidateHandoffWindowPoison()` → re-anchor → heal → debounce. That
-  poison sweep is asymmetric on purpose: `circlesProvider` swallows every failure to `[]` and
-  caches it as a SUCCESSFUL answer, so a read that lost the race with the Android handoff is
-  undetectable afterwards and is invalidated unconditionally, while
+  poison sweep is asymmetric on purpose: `circlesProvider` is the circle list's only re-read on
+  the resume path, so it is invalidated unconditionally (it once cached a failed read as `[]`, a
+  successful answer nothing could detect; since 2026-12-09 it caches the failure and keeps showing
+  the last list read), while
   `relayPreferencesServiceProvider` and every relay list (Inbox, KeyPackage, Profile — and the
   profile-pool status and relay status built from them) do cache an `AsyncError` nothing
   else retries but cost FFI reads (and two publish-toggle writes) to rebuild, so only a cached
@@ -1633,7 +1711,7 @@ history.)*
   background is dispatched no pause. A cause that began unwatched is shown once
   it has outlasted one window of watching — re-derived by a one-shot timer at that instant, not at
   the next tick — and from then on at every return until a delivery ends it; a cause that stands
-  until the circle changes (disbanded, halted, quarantined, a collision, a leave, a stall, a
+  until the circle changes (disbanded, this device removed, halted, quarantined, a collision, a leave, a stall, a
   removal unmade) is still shown the moment it is read. The visits are held in memory, so a
   process restart watches afresh. A peer location stored by the UI isolate re-derives at once
   (`recordPeerDelivery`, told by `NostrCircleHealthService` after the write), so a receive fault
@@ -1670,7 +1748,8 @@ history.)*
   keeps growing, and a banner frozen at "about 7 minutes" for an hour is a worse lie than none.
   `refresh()` carries a generation fence so a slow storage read cannot overwrite a newer verdict.
 - **What "Repair" does today** (`sharingRepairProvider`, one injectable callback so A/B/C extend
-  it in one place): invalidates `circlesProvider` (a failed open leaves it cached at `[]`),
+  it in one place): invalidates `circlesProvider` (a failed open leaves it failed, on the last
+  list it read, until it is read again),
   re-anchors the live-sync subscriptions via `resumeAfterBackground()` — the only repair the
   analysis found actually recovers a relay-dropped REQ — re-runs `locationPublisherProvider`, and
   re-derives the health verdict. The button keeps its label while running (a bare spinner left the
@@ -1807,7 +1886,8 @@ F above; the Android and clock halves are untouched.**
   activity session and the bar like every other tier.
 - **The relaunch region lives inside `HavenSLCHandler`, not a new file** — no hand-built pbxproj
   ids, and the SLC gates (enable predicate + `authorizedAlways`), the `stopSLC` teardown and the
-  receive-only `runCatchup` channel are reused verbatim. One ~500 m `CLCircularRegion`, exit-only,
+  receive-only `runCatchup` channel are reused verbatim. One ~500 m (200 m since 2026-11-26, OD-R1, for a user whose relaunch resumes sharing)
+  `CLCircularRegion`, exit-only,
   re-centred on every SLC delivery and on its own exit; `stopMonitoring()` iterates
   `monitoredRegions` so an OS-restored region (after a relaunch, where this class holds no
   reference) is released too. No coordinate is logged. **Nothing in CI can prove it fires** —
@@ -1895,8 +1975,8 @@ F above; the Android and clock halves are untouched.**
   post-date the crossing, and centring on a place the device has already left would silence the
   NEXT departure — skipping leaves the previous circle in place and lets the next SLC delivery
   re-centre. The iOS-17 `CLMonitor` deprecation is noted at the call site (warnings only; no
-  `SWIFT_TREAT_WARNINGS_AS_ERRORS`, deployment target 15.5). The resume re-assert documents that
-  it can land inside `requestSessionHandover`'s stop-then-poll window, bounded by unit A's
+  `SWIFT_TREAT_WARNINGS_AS_ERRORS`, deployment target 15.5 then, 15.0 since 2026-11-28). The resume re-assert documents that
+  it can land inside `requestSessionHandover`'s stop-then-wait window, bounded by unit A's
   force-release-and-retry — narrowing it here would reintroduce the silently-dead FGS. The guard
   gained a real `--self-test` (19 fixtures, wired into `repo-guards.yml` as its own step) after
   the review found that `--self-test` was accepted and ignored, and check 4 now pins BOTH arms of
@@ -2014,7 +2094,8 @@ and the differences are recorded with them):
   `note_delivery_gap()` on a wedged worker), an **uncapped** wait for in-flight publishes (Rule 13),
   `client.disconnect()`, then `terminate_all_relays()` re-asserting until the pool proves quiet,
   after which the radio-off watch cuts and counts any relay that comes back up
-  (`unrequested_connections`). Each publish tick then runs exactly ONE bounded burst on one chain
+  (`unrequested_connections`) — since 2026-12-15 only a dial already in flight at the pause can, because
+  the live pools run no retry of their own and the session re-dials only while live (L-145). Each publish tick then runs exactly ONE bounded burst on one chain
   (`BackgroundBurstCoordinator`): open every REQ at its persisted cursor → wait for the stored
   replay per `(relay, subscription)` endpoint → one GPS fix → publish the due circles staggered →
   fold any due KeyPackage/relay-list maintenance onto the warm publish pool → settle → pause →
@@ -2125,7 +2206,8 @@ would hide the very confusion this block exists to prevent:
 - **Host (not a device).** `the_publish_socket_sleeps_after_a_burst_and_wakes_for_the_next`
   (`haven-core/src/relay/manager.rs`, against `nostr-relay-builder`'s `LocalRelay`) waits on a real
   socket's `RelayStatus::Sleeping` transition, which is where the idle-close window comes from; the
-  upstream disconnect-notify strand reproduced 48/150 under 2× oversubscription and 0/300 idle; a
+  upstream disconnect-notify strand reproduced 48/150 under 2× oversubscription and 0/300 idle (a shape
+  that needs the pool's retry, which the live pools no longer run — L-145); a
   first-shipped `run_repair` gate busy-spun 726,416 iterations in a ~2 s test. **The FGS roster
   figures that motivated P5's anchor fix are COMPUTED, not observed — and they are a COMMENT about
   the RETIRED configuration, not an output of the live model** (attribution corrected 2026-09-09;
@@ -2164,8 +2246,12 @@ row here for battery is not a power change, it is this document's incident with 
   `map_shell_detached_release_test`, and B1's `HANDOFF_CONFIRMED` marker. *P2a*: the rewritten FGS
   cycle preserves the reclaim ordering — `session_reclaim_gate_test.dart`,
   `background_location_task_reclaim_orchestration_test`, `session_guard_contention_test`
-  (`e2e-integration`) — and the paused signal is sent only on a completed handoff
-  (`map_shell_location_access_lifecycle_test.dart::a declined handoff sends no paused signal`).
+  (`e2e-integration`) — and the paused signal is sent only on a completed handoff, once the session
+  it released is free (`map_shell_location_access_lifecycle_test.dart::the paused signal is the
+  hand-off's prompt, and nothing else sends it`, `map_shell_pause_start_test.dart`'s `the prompt
+  waits for the session it released`, `background_session_hand_back_test.dart::a read in flight
+  holds the prompt back; its end prompts a cycle that opens and publishes, with no reclaim`; was
+  `a declined handoff sends no paused signal` until 2026-12-14).
   *P3*: none — iOS has no handoff. *P4*: the burst opens and closes the session only in the
   session-holding isolate — `security_rule_gates.rs::rule14_pause_and_burst_open_no_second_session`
   plus `check_mls_session_single_owner.sh`. *P5(a)*: none — one scheduler in the isolate that
@@ -2198,10 +2284,14 @@ row here for battery is not a power change, it is this document's incident with 
   time (`maintenance_scheduler_provider_test.dart::the health tick is never armed while the engine
   is paused`) — a tick landing mid-burst would have repaired through the FOREGROUND entry and left
   standing REQs plus a 96 h `#p` replay at a non-publish instant, which is this phase undoing
-  itself. P4 also inherits a new instance of C3's shape from the pinned crate:
-  `InnerRelay::disconnect` notifies before it stores `Terminated`, so a connection task can re-open
-  a real socket over the pause and hold it with 55 s pings. Haven cannot make that impossible; what
-  is promised is that none survives, by the radio-off watch that cuts and counts it
+  itself. P4 also inherited a new instance of C3's shape from the pinned crate:
+  `InnerRelay::disconnect` notifies before it stores `Terminated`, so a connection task could
+  re-open a real socket over the pause on its retry and hold it with 55 s pings. Since 2026-12-15
+  the engine and inbox pools run no retry (`reconnect(false)`; the session re-dials a relay whose
+  connection ended, only while live — L-145, `every_live_relay_is_registered_without_the_pools_retry`,
+  `no_live_relay_dials_after_a_pause_whatever_its_task_was_doing`), so what remains is a dial already
+  in flight at the pause, whose socket its own task closes at its first poll. The radio-off watch
+  cuts and counts one whose relay object the pool still holds
   (`a_socket_re_opened_while_the_radio_is_off_is_cut_and_counted`,
   `LiveSyncCore::unrequested_connections`) — a non-zero count is the honest reading of the promise,
   not a contradiction of it.

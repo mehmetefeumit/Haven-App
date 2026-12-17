@@ -15,9 +15,9 @@
 #   8. the network change RE-DIALLED the engine   (its own logcat line, then
 #                                                  step 6 within 30 s of it)
 #
-# Step 7 is a separate pool, not a formality: the engine's client keeps
-# `RelayOptions::default()`, while the PUBLISH pool sends no keepalive, never
-# reconnects on its own and sleeps ~60-70 s after its last send, so an outage
+# Step 7 is a separate pool, not a formality: the engine's relays keep their
+# keepalive and the session re-dials them, while the PUBLISH pool sends no
+# keepalive, is re-dialled by nothing and sleeps ~60-70 s after its last send, so an outage
 # leaves its socket `Terminated` and one bounded attempt has to re-drive the
 # connect. Receive coming back says nothing about it.
 #
@@ -39,8 +39,9 @@
 #
 # Nothing in CI had ever disconnected a running Haven. The live-sync engine
 # has THREE recovery mechanisms and none had a runtime proof:
-# the relay pool's own reconnect + `resubscribe()` filter replay
-# (nostr-relay-pool, 10 s retry adapting to 60 s); Haven's M8
+# the session's own re-dial of an ended relay on a fresh relay object, and
+# the re-issue of its REQs (`live_sync::repair`, 10 s adapting to 60 s, the
+# schedule nostr-relay-pool's own retry kept); Haven's M8
 # subscription-health re-anchor at the persisted cursor
 # (`maintainSubscriptionHealth`, +90 s then every 15 min); and
 # `MapShell._healLiveSyncIfStopped` -> `LiveSyncResubscriber.ensureRunning()`,
@@ -86,14 +87,15 @@ jobs:
     # clear the SUM of the step caps: below it, a run whose every step is still
     # inside its own cap can die here, and a job-cap death skips every
     # `if: failure()` step (e2e-android.yml states the rule). So: Build
-    # the runtime log scanner 10 + Build network-reconnect test APK 30 +
-    # Provision the Android SDK 11 (derived in that script) + Create AVD
-    # snapshot (on an AVD-cache miss) 15 + the drive step 38 (derived there) +
+    # the runtime log scanner 10 + Fetch 7 and Install 2 this run's Gradle dependencies + Build
+    # network-reconnect test APK 30 +
+    # Provision the Android SDK 11 (derived in that script) + the drive step
+    # 38 (derived there) +
     # the most the work no step cap bounds has taken, 2.9 min over 33 runs of
     # this job (ci.yml, 2026-07-29..09-10; 1.0 of it Free disk space, run
-    # 32784223261), taken as 3 = 107 -> 111.
+    # 32784223261) = 98 + 2.9 = 100.9 -> 101.
     # job-uncapped-minutes: 2.9 (33 runs, worst 32784223261)
-    timeout-minutes: 111
+    timeout-minutes: 101
     env:
       HAVEN_E2E_RELAY: ws://10.0.2.2:7777
       # The runtime identifier scanner (Security Rule 15): the orchestrator
@@ -120,13 +122,13 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Free disk space
         run: bash tooling/e2e/ci/free-disk-space.sh
 
       - name: Setup Java
-        uses: actions/setup-java@v5
+        uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: 21
@@ -145,6 +147,7 @@ jobs:
           # Distinct cache key from the other E2E jobs so they don't race on
           # one entry; all build the same x86_64-linux-android target.
           key: e2e-network-reconnect-x64
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # The runtime log scanner, release-built ONCE, before Flutter and the
       # emulator are resident (the same reasoning as the APK build below). The
@@ -155,45 +158,35 @@ jobs:
         timeout-minutes: 10
         run: cargo build --release --manifest-path tooling/logscan/Cargo.toml
 
+      # This run's Gradle dependency set, resolved once and proved complete
+      # offline by android-gradle-deps.yml (the job this one `needs:`), so the
+      # build below runs with HAVEN_GRADLE_OFFLINE=1 and never meets the
+      # network: a Plugin Portal blip failed lanes at the build when each
+      # resolved its own (CI runs 45142774793, 45012283370). Before Setup
+      # Flutter, which pins the Flutter version the set was resolved with. Not
+      # `continue-on-error`: a lane without its set cannot build, and says so
+      # here (scripts/ci/check_gradle_build_hardened.sh).
+      - name: Fetch this run's Gradle dependencies
+        timeout-minutes: 7  # sized in android-gradle-deps.yml
+        uses: actions/download-artifact@v8
+        with:
+          name: gradle-deps
+          path: ${{ runner.temp }}/gradle-deps
+
+      - name: Install this run's Gradle dependencies
+        timeout-minutes: 2
+        run: bash scripts/ci/gradle_deps.sh unpack "${RUNNER_TEMP}/gradle-deps"
+
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
         with:
           channel: stable
+          flutter-version: ${{ env.HAVEN_FLUTTER_VERSION }}
           cache: true
 
       - name: Get Flutter dependencies
         working-directory: haven
         run: flutter pub get
-
-      # Gradle resolves the buildscript classpath over the network BEFORE it
-      # compiles anything, so a cold ~/.gradle makes this lane fetch hundreds of
-      # POMs — and hosted runners share egress IPs, so Maven Central rate-limits
-      # a runner nobody here provoked. CI run 35622556197 job 106414462454 lost
-      # a whole lane to HTTP 429 on the classpath, with NO test run, while twelve
-      # sibling Android lanes built the same commit with zero 429s. A warm
-      # dependency cache REMOVES those requests; the classified retry in
-      # scripts/ci/build_apk_with_retry.sh is only the backstop for what is left.
-      #
-      # Restore-only. build-check.yml is the single writer of this key, so a lane
-      # that deletes or half-fills ~/.gradle cannot publish a cache the other
-      # lanes would then restore. The `restore-keys` prefix means a changed
-      # dependency set still starts from the last good cache instead of cold.
-      #
-      # `continue-on-error` because a cache is an optimisation, and a step that
-      # overruns its own `timeout-minutes` FAILS the job: without this, a slow
-      # or unavailable cache service reddens a lane that would otherwise have
-      # built cold and run every test.
-      - name: Restore Gradle dependency cache
-        uses: actions/cache/restore@v4
-        timeout-minutes: 2
-        continue-on-error: true
-        with:
-          path: |
-            ~/.gradle/caches/modules-2
-            ~/.gradle/wrapper
-          key: gradle-deps-${{ runner.os }}-${{ hashFiles('haven/android/**/*.gradle*', 'haven/rust_builder/**/*.gradle*', 'haven/android/gradle/wrapper/gradle-wrapper.properties', 'haven/pubspec.lock') }}
-          restore-keys: |
-            gradle-deps-${{ runner.os }}-
 
       # Build the target APK BEFORE the emulator boots (build-before-boot
       # discipline). Staged at /tmp/integration-apks/<basename>.apk; the
@@ -206,6 +199,8 @@ jobs:
         # system image on a 72 GB runner (CI run 41322563075). The drive
         # installs the copy under /tmp and reads neither, so both go here,
         # inside this step's cap, before the SDK is provisioned.
+        env:
+          HAVEN_GRADLE_OFFLINE: "1"
         run: |
           bash ../tooling/e2e/ci/build-integration-apks.sh integration_test/b9_network_reconnect_test.dart
           bash ../tooling/e2e/ci/release-apk-build-outputs.sh /tmp/integration-apks
@@ -224,9 +219,8 @@ jobs:
       # and the last thing it printed was its teardown's "could not connect to
       # TCP port 5554" — a message about the emulator, from a job that ran no
       # test.
-      # Unconditional, deliberately — the AVD cache holds `~/.android/avd/*`
-      # only, so a cache HIT still needs the emulator binary and the system
-      # image. The arguments MUST equal the api-level/target/arch of every
+      # Unconditional, deliberately. The arguments MUST equal the
+      # api-level/target/arch of every
       # emulator step in this job (check_android_sdk_provisioned.sh). Once the
       # packages are present the action's own installs are no-ops (5 s).
       # The cap is the script's worst case, 9.5 min (its 360 s budget + the one
@@ -235,39 +229,6 @@ jobs:
       - name: Provision the Android SDK
         timeout-minutes: 11
         run: bash tooling/e2e/ci/provision-android-sdk.sh 34 google_apis x86_64
-
-      - name: AVD cache
-        uses: actions/cache@v4
-        id: avd-cache
-        with:
-          path: |
-            ~/.android/avd/*
-            ~/.android/adb*
-          # Shared with the other Android E2E lanes: the AVD snapshot is
-          # byte-identical (same api/arch/target/profile), so this restores
-          # the snapshot they created instead of rebuilding it.
-          key: avd-api34-x86_64-google_apis-single-v1
-
-      - name: Create AVD snapshot
-        if: steps.avd-cache.outputs.cache-hit != 'true'
-        # Bounded for the same reason the sibling lanes are: a wedged boot
-        # with no step cap dies at the JOB cap, which SIGKILLs the runner
-        # before any if: failure() step, so the lane fails slow and with no
-        # artifacts. 15 min is ~7x the observed snapshot time.
-        timeout-minutes: 15
-        uses: reactivecircus/android-emulator-runner@v2
-        with:
-          api-level: 34
-          arch: x86_64
-          target: google_apis
-          profile: pixel_6
-          force-avd-creation: false
-          emulator-options: >-
-            -no-snapshot-save -no-window -gpu swiftshader_indirect
-            -noaudio -no-boot-anim -camera-back none
-          disable-animations: false
-          emulator-boot-timeout: 420
-          script: echo "Generated AVD snapshot for caching."
 
       - name: Start strfry relay
         env:
@@ -325,10 +286,11 @@ jobs:
       #                                                      = 27m05s -> 28m.
       # It was 27m — the drive plus 7 for everything else, which the install
       # barrier overran by 5 s.
-      # Sizing evidence: the drive target's own worst case is ~13 min (arming
+      # Sizing evidence: the drive target's own worst case is ~14 min (arming
       # + a 75s baseline receive + a 120s wait for the drop + the 75s outage
       # hold + a 120s wait for the restore + a 330s recovery budget sized to
-      # MapShell's 90-150s self-heal with one doubled retry) under a
+      # MapShell's 90-150s self-heal with one doubled retry + a 60s hold for
+      # the re-dial the restore set off) under a
       # 16-minute in-test Timeout; revise against p95 once this lane has
       # green history.
       #
@@ -350,6 +312,7 @@ jobs:
             -noaudio -no-boot-anim -camera-back none -memory 6144
           disable-animations: true
           emulator-boot-timeout: 420
+          pre-emulator-launch-script: bash tooling/e2e/ci/require-adb.sh
           script: bash tooling/e2e/ci/run-with-deadline.sh 28m "e2e-network-reconnect drive" -- bash tooling/e2e/ci/run-b9-network-reconnect.sh /tmp/integration-apks/b9_network_reconnect_test.apk integration_test/b9_network_reconnect_test.dart
 
       # Belt for the case the orchestrator's own EXIT trap never ran (a step
@@ -447,7 +410,7 @@ jobs:
       # evidence — the numbers that say WHICH recovery path ran.
       - name: Upload network-reconnect artifacts
         if: always()
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: e2e-network-reconnect-${{ github.run_id }}
           path: |

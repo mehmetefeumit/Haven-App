@@ -215,6 +215,26 @@ class AppLocalizationsEn extends AppLocalizations {
   String get settingsAboutTitle => 'About';
 
   @override
+  String get diagnosticReportTitle => 'Diagnostic report';
+
+  @override
+  String get diagnosticReportIntro =>
+      'A short summary of how sharing, invitations and relays are working on this device, to add to a bug report. The report itself is in English so the Haven team can read it.';
+
+  @override
+  String get diagnosticReportPrivacy =>
+      'The report contains no names, locations, keys or relay addresses. Haven never sends it anywhere — you choose who sees it.';
+
+  @override
+  String get diagnosticReportBuilding => 'Preparing the report';
+
+  @override
+  String get diagnosticReportCopy => 'Copy report';
+
+  @override
+  String get diagnosticReportCopied => 'Report copied';
+
+  @override
   String get settingsDebugOverlayTitle => 'Debug Log Overlay';
 
   @override
@@ -555,11 +575,35 @@ class AppLocalizationsEn extends AppLocalizations {
       'Battery optimization is still on for Haven. Some phones use it to stop background sharing without warning. Exclude Haven to keep sharing reliable.';
 
   @override
+  String get locationSettingsAndroidBackgroundRestrictedNote =>
+      'Android is restricting Haven\'s battery use in the background, so sharing may stop and may not start again by itself. You can change this in Haven\'s app settings, under battery.';
+
+  @override
+  String get locationSettingsIosBackgroundRefreshNote =>
+      'Background App Refresh is off for Haven, so iOS may not start Haven again in the background after it has been closed.';
+
+  @override
+  String get locationSettingsIosLowPowerNote =>
+      'Low Power Mode is on. It pauses Background App Refresh, so iOS may not start Haven again in the background until Low Power Mode is off.';
+
+  @override
   String get locationSettingsErrorSnack => 'Something went wrong';
 
   @override
   String get locationSettingsIntro =>
-      'Haven shares your location with your circles whenever the app is open. Turn this on and your circles keep seeing it while Haven is in the background. If the system closes Haven, your own sharing stops: Haven may still wake up to fetch your circles\' locations, but never to send yours. On Android, sharing survives swiping Haven away and starts again by itself after a reboot. On iPhone, sharing stays stopped until you open Haven.';
+      'Haven shares your location with your circles whenever the app is open. Turn this on and your circles keep seeing it while Haven is in the background. Swiping Haven away does not turn this setting off; only the switch below does.';
+
+  @override
+  String get locationSettingsIntroAndroid =>
+      'Sharing keeps going when you swipe Haven away. After your phone restarts normally or Haven updates, sharing starts again by itself if Haven may use your location all the time (on Android 10 or older, if Haven may use your location at all). If it may not, or if your phone switched off suddenly or crashed, sharing stays stopped and Haven shows a notification you can tap to resume. Haven shows that notification only once for each reason, not every time. If you use Android\'s Stop or Force stop on Haven, sharing stays stopped until you open it.';
+
+  @override
+  String get locationSettingsIntroAndroidNoUpdateResume =>
+      'Sharing keeps going when you swipe Haven away. After your phone restarts normally, sharing starts again by itself if Haven may use your location all the time. If it may not, if Haven updates, or if your phone switched off suddenly or crashed, sharing stays stopped and Haven shows a notification you can tap to resume. Haven shows that notification only once for each reason, not every time. If you use Android\'s Stop or Force stop on Haven, sharing stays stopped until you open it.';
+
+  @override
+  String get locationSettingsIntroIos =>
+      'With location set to \'Always\', sharing can start again by itself after Haven is closed, even if you have not moved; iOS decides when, so it is not guaranteed. iOS can wake Haven after you have moved a few hundred metres, and also when it refreshes apps in the background. If you swipe Haven away, sharing can still start again by itself, but iOS usually waits until you have moved a few hundred metres. After your phone restarts, this happens only once you have also unlocked it. With \'While Using the App\', sharing stops when Haven is closed and starts again when you open it.';
 
   @override
   String get locationSettingsToggleTitle => 'Share in background';
@@ -570,7 +614,25 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get locationSettingsIosLimitedNote =>
-      'Sharing keeps working in the background with your current permission, and iOS shows its blue location bar at the top of the screen while it does. Choose \'Always\' for Haven in Settings so Haven can also catch up on your circles\' locations after iOS closes the app. Under \'Always\', iOS may show its location arrow in the status bar instead of the bar. Your own sharing resumes when you reopen Haven.';
+      'Sharing keeps working in the background with your current permission, and iOS shows its blue location bar at the top of the screen while it does. If Haven is closed, sharing stops until you open it again. With \'Always\' for Haven in Settings, sharing can start again by itself after Haven is closed, even if you have not moved; iOS decides when. Under \'Always\', iOS may show its location arrow in the status bar instead of the bar.';
+
+  @override
+  String get locationSettingsResumeConsentNote =>
+      'Background sharing is on. If it stops, for example when your phone restarts, Haven will not start it again by itself until you agree to the updated background-sharing notice.';
+
+  @override
+  String get locationSettingsResumeConsentAction => 'Review notice';
+
+  @override
+  String locationSettingsAndroidAllTimeNote(String optionLabel) {
+    return 'Haven\'s location permission is not set to \'$optionLabel\', so sharing will not start again by itself after your phone restarts or Haven updates. It stays stopped until you open Haven. Haven reminds you with a notification only the first time.';
+  }
+
+  @override
+  String get locationSettingsAndroidAllTimeAction => 'Change permission';
+
+  @override
+  String get locationBackgroundAllTimeOptionFallback => 'Allow all the time';
 
   @override
   String get locationSettingsAndroidHeader => 'OS settings for reliability';
@@ -581,7 +643,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get locationSettingsAndroidBattery =>
-      'For reliable background sharing, also exclude Haven from battery optimization. Go to Settings → Apps → Haven → Battery → Allow all the time.';
+      'For reliable background sharing, also exclude Haven from battery optimization. Go to Settings → Apps → Haven → Battery → Unrestricted.';
 
   @override
   String get locationSettingsAndroidVendors =>
@@ -620,7 +682,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get locationDisclosureBackgroundIos =>
-      'This app uses location data to enable sharing with your circles even when Haven is in the background and you are not using it. If iOS closes Haven, sharing stops until you open it again — Haven may still wake up to fetch your circles’ locations, but never to send yours.';
+      'This app uses location data to enable sharing with your circles even when Haven is in the background and you are not using it. If location is set to \'Always\', sharing can start again by itself after Haven is closed, even if you have not moved; iOS decides when, so it is not guaranteed. iOS can wake Haven after you have moved a few hundred metres, and also when it refreshes apps in the background. If you swipe Haven away, sharing can still start again by itself, but iOS usually waits until you have moved a few hundred metres. After a restart, this happens only once you have also unlocked your phone. With \'While Using the App\', sharing stops when Haven is closed and stays stopped until you open it again.';
 
   @override
   String get locationDisclosureManage =>
@@ -633,8 +695,27 @@ class AppLocalizationsEn extends AppLocalizations {
   String get locationDisclosureNotNow => 'Not now';
 
   @override
+  String get locationDisclosureUpdateLead =>
+      'Background sharing has changed since you turned it on. Haven can now start sharing again by itself after it has stopped, for example after your phone restarts, in the cases described below. If you choose \'Not now\', background sharing keeps working as before, but after it has stopped, it stays stopped until you open Haven.';
+
+  @override
+  String locationBackgroundAllTimeStep(String optionLabel) {
+    return 'Next, on the screen Android opens, set Haven\'s location permission to \'$optionLabel\' so sharing can start again by itself after your phone restarts, and on Android 14 or newer after Haven updates. If you don\'t, sharing keeps working until your phone restarts or Haven updates, and then it stays stopped until you open Haven.';
+  }
+
+  @override
   String get fgsNotificationSharing =>
       'Haven is sending and receiving location information';
+
+  @override
+  String get androidResumeNoticeTitle => 'Location sharing has stopped';
+
+  @override
+  String get androidResumeNoticeBody =>
+      'Tap to open Haven and resume sharing your location with your circles.';
+
+  @override
+  String get androidResumeNoticeChannelName => 'Sharing reminders';
 
   @override
   String get fgsNotificationPaused =>
@@ -942,6 +1023,14 @@ class AppLocalizationsEn extends AppLocalizations {
       'Haven can\'t create this circle: every relay it uses for circles is, or once was, on your own relay lists, so none of them can carry it.';
 
   @override
+  String get circleCreateRefusedCircleFull =>
+      'A new circle can’t start with everyone you chose. Nothing was sent, and no circle was created. Starting with fewer people may help.';
+
+  @override
+  String get circleCreateRefusedCircleFullOne =>
+      'A new circle can’t start with this person. Nothing was sent, and no circle was created.';
+
+  @override
   String addMemberTitle(String circleName) {
     return 'Add to $circleName';
   }
@@ -1015,6 +1104,14 @@ class AppLocalizationsEn extends AppLocalizations {
   @override
   String get memberCannotReceiveInvitations =>
       'Haven can’t invite everyone you chose, because it couldn’t find where to send at least one of their invitations. Ask the people you chose to check that their app can receive invitations, then try again.';
+
+  @override
+  String get addMemberCircleFull =>
+      'This circle has no room for this person. Nothing was sent, and nobody was added.';
+
+  @override
+  String get addMemberCircleFullSeveral =>
+      'This circle can’t take everyone you chose. Nothing was sent, and nobody was added. Fewer people may fit.';
 
   @override
   String get missedInvitationsShowWho => 'Show who';
@@ -1338,6 +1435,9 @@ class AppLocalizationsEn extends AppLocalizations {
   String get circleSelectorLoadError => 'Failed to load circles';
 
   @override
+  String get circleSelectorStillLoading => 'Still loading…';
+
+  @override
   String get circleSelectorExpandedAnnouncement => 'Circle list expanded';
 
   @override
@@ -1457,6 +1557,10 @@ class AppLocalizationsEn extends AppLocalizations {
   @override
   String get leaveDisbandedCircleDialogBody =>
       'This circle has ended, so nothing is shared with it any more. Leaving removes it from this phone.';
+
+  @override
+  String get leaveRemovedCircleDialogBody =>
+      'You’re no longer in this circle, so nothing is shared with it. Leaving removes it from this phone.';
 
   @override
   String get leaveCircleDialogAdminNote =>
@@ -1677,6 +1781,13 @@ class AppLocalizationsEn extends AppLocalizations {
   String get identitySetUpCta => 'Set Up Identity';
 
   @override
+  String get identityUnreadableTitle => 'Identity Not Available Yet';
+
+  @override
+  String get identityUnreadableMessage =>
+      'Haven can’t read your identity on this phone right now. That doesn’t mean it is gone: Haven keeps trying and shows it here as soon as it can be read.';
+
+  @override
   String get identityPublicKeyQrTitle => 'Public Key QR';
 
   @override
@@ -1694,9 +1805,6 @@ class AppLocalizationsEn extends AppLocalizations {
   @override
   String get profileIsPublicNoticeBody =>
       'Your display name and photo are visible to anyone on the Nostr network, not just members of your circles. Share only what you\'re comfortable making public.';
-
-  @override
-  String get identityRefreshProfileTooltip => 'Refresh public profile';
 
   @override
   String get identityAdvancedExportError =>
@@ -1846,16 +1954,32 @@ class AppLocalizationsEn extends AppLocalizations {
   String get memberNicknameSheetLabel => 'Nickname';
 
   @override
-  String get memberNicknameSheetSave => 'Save Nickname';
+  String get memberNicknameSheetSave => 'Save nickname';
 
   @override
-  String get memberNicknameSheetClear => 'Clear Nickname';
+  String get memberNicknameSheetClear => 'Clear nickname';
 
   @override
   String get memberNicknameSheetSavedAnnouncement => 'Nickname saved';
 
   @override
   String get memberNicknameSheetClearedAnnouncement => 'Nickname cleared';
+
+  @override
+  String get memberNicknameSheetSavedLabel => 'Nickname saved';
+
+  @override
+  String get memberNicknameSheetNoneLabel => 'No nickname set';
+
+  @override
+  String get memberNicknameSheetSavingLabel => 'Saving nickname';
+
+  @override
+  String get memberNicknameSheetRetryLabel => 'Nickname not saved. Retry';
+
+  @override
+  String get memberNicknameSheetSaveFailedAnnouncement =>
+      'Nickname not saved, try again';
 
   @override
   String get npubQrScanLabel => 'Scan to add me';
@@ -1918,26 +2042,11 @@ class AppLocalizationsEn extends AppLocalizations {
   String get avatarFullscreenLoadError => 'Couldn\'t load photo';
 
   @override
-  String get mapInitializing => 'Initializing...';
-
-  @override
-  String get mapInitFailedTitle => 'Initialization Failed';
-
-  @override
-  String get mapInitFailedMessage => 'Failed to initialize location services.';
-
-  @override
-  String get mapInitFailedRetry => 'Initialization failed. Please try again.';
-
-  @override
   String get mapLocationOffMessage =>
       'Turn on location to see yourself and your circles on the map.';
 
   @override
   String get mapGettingLocation => 'Getting location...';
-
-  @override
-  String get mapLoadingMap => 'Loading map...';
 
   @override
   String get mapLocationOffTitle => 'Location is off';
@@ -2093,6 +2202,13 @@ class AppLocalizationsEn extends AppLocalizations {
       'An admin ended this circle, so nothing is shared with it any more. Leave it to remove it from this phone.';
 
   @override
+  String get sharingHealthTitleRemoved => 'You’re no longer in this circle';
+
+  @override
+  String get sharingHealthBodyRemoved =>
+      'Nothing is shared with this circle any more. If you’re invited again, accepting the invitation brings it back. Leave it to remove it from this phone.';
+
+  @override
   String get sharingHealthQuarantineRetryHint =>
       'Tries to load this circle again';
 
@@ -2239,6 +2355,10 @@ class AppLocalizationsEn extends AppLocalizations {
       'An invitation to this circle hasn’t gone through. Haven keeps sending it while the app is open, for up to a day after you invited them. If the person hasn’t joined by then, remove them and add them again.';
 
   @override
+  String get changeNoteCircleFull =>
+      'An invitation waiting to be sent from this circle was cancelled: the circle can’t take everyone it would add. Nothing was sent, and nobody was added.';
+
+  @override
   String get changeNoteUnreadLocation =>
       'Some recent updates sent to this circle couldn’t be opened on this phone.';
 
@@ -2317,6 +2437,22 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get userLocationMarkerSemantics => 'Your location marker';
+
+  @override
+  String userLocationMarkerApproximateSemantics(int count) {
+    final intl.NumberFormat countNumberFormat =
+        intl.NumberFormat.decimalPattern(localeName);
+    final String countString = countNumberFormat.format(count);
+
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: 'Your approximate location, from $countString minutes ago',
+      one: 'Your approximate location, from 1 minute ago',
+      zero: 'Your approximate location, from less than a minute ago',
+    );
+    return '$_temp0';
+  }
 
   @override
   String memberMarkerMinutesShort(int count) {

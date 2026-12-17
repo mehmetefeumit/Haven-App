@@ -5,13 +5,18 @@ import android.app.Application
 import android.os.Bundle
 import android.util.Log
 import android.view.WindowManager
+import androidx.work.Configuration
 import com.pravera.flutter_foreground_task.FlutterForegroundTaskPlugin
 import io.crates.keyring.Keyring
 
 /**
  * Process-wide setup that must run before any Activity, Service or worker: the
- * app-wide screenshot block, the [PublishWakeLock] task-lifecycle listener, and
- * the Android context the Rust `ndk_context` crate needs.
+ * app-wide screenshot block, the [UiVisibility] count [BootResumeReceiver]
+ * reads, the [PublishWakeLock] and [BackgroundLocation.ServiceEngine]
+ * task-lifecycle listeners, the Android context the Rust `ndk_context`
+ * crate needs, and WorkManager's configuration, whose [CatchupStopGate]
+ * declines the background catch-up after the user's Stop (WorkManager starts
+ * on demand from it: the manifest removes its default initializer).
  *
  * The Rust keyring backend
  * (`android_native_keyring_store::Store::from_ndk_context()`) reads this context
@@ -33,7 +38,10 @@ import io.crates.keyring.Keyring
  * try/catch is defensive: a keyring-registration failure must never crash the
  * whole app at startup; the worker instead surfaces a handled error and retries.
  */
-class HavenApplication : Application() {
+class HavenApplication : Application(), Configuration.Provider {
+    override val workManagerConfiguration: Configuration
+        get() = Configuration.Builder().setWorkerFactory(CatchupStopGate()).build()
+
     override fun onCreate() {
         // Positive control for the runtime log-privacy scanner
         // (`tooling/logscan`, Phase 0b): proves the `logcat` sink is reached
@@ -46,6 +54,7 @@ class HavenApplication : Application() {
         }
         super.onCreate()
         registerActivityLifecycleCallbacks(SecureWindowCallbacks)
+        registerActivityLifecycleCallbacks(UiVisibility)
         // The foreground-service task engine is created without an Activity
         // (boot restart, headless wake), and its `onEngineCreate` is the only
         // hook that hands that engine over before the Dart entrypoint runs. A
@@ -53,6 +62,8 @@ class HavenApplication : Application() {
         // the process starts background sharing depends on.
         PublishWakeLock.attach(applicationContext)
         FlutterForegroundTaskPlugin.addTaskLifecycleListener(PublishWakeLock)
+        BackgroundLocation.ServiceEngine.attach(applicationContext)
+        FlutterForegroundTaskPlugin.addTaskLifecycleListener(BackgroundLocation.ServiceEngine)
         try {
             Keyring.initializeNdkContext(applicationContext)
         } catch (t: Throwable) {
