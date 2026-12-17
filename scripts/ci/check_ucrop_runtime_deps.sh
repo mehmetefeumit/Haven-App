@@ -8,8 +8,8 @@
 # plugins' graphs (shared_preferences_android -> androidx.preference), so a
 # plugin bump that dropped them would kill the process the moment the editor
 # opened (hnvn/flutter_image_cropper#573: NoClassDefFoundError
-# AppCompatActivity). haven/android/app/build.gradle.kts declares them at the
-# versions uCrop 2.2.11 is built against.
+# AppCompatActivity). haven/android/app/build.gradle.kts declares them at no
+# lower than the versions uCrop 2.2.11 is built against.
 #
 # AppCompat brings emoji2, whose EmojiCompatInitializer asks the system font
 # provider for the emoji font at every cold start — a cross-app request naming
