@@ -85,23 +85,24 @@ jobs:
           sudo rm -rf /usr/local/lib/android/sdk/system-images
 
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # Must match toolchainVersion in haven/android/gradle/gradle-daemon-jvm.properties.
       # If they diverge, Gradle re-downloads JDK 21 (~200 MB) on every CI run.
       - name: Setup Java
-        uses: actions/setup-java@v6
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: 21
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           targets: ${{ matrix.rust-target }}
 
       - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: haven-core
           key: android-${{ matrix.arch }}
@@ -117,7 +118,7 @@ jobs:
       # here (scripts/ci/check_gradle_build_hardened.sh).
       - name: Fetch this run's Gradle dependencies
         timeout-minutes: 7  # sized in android-gradle-deps.yml
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: gradle-deps
           path: ${{ runner.temp }}/gradle-deps
@@ -127,7 +128,7 @@ jobs:
         run: bash ../scripts/ci/gradle_deps.sh unpack "${RUNNER_TEMP}/gradle-deps"
 
       - name: Setup Flutter
-        uses: subosito/flutter-action@v2
+        uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2.24.0
         with:
           channel: stable
           flutter-version: ${{ env.HAVEN_FLUTTER_VERSION }}
@@ -171,7 +172,7 @@ jobs:
           bash ../scripts/ci/check_sqlcipher_logger_omitted.sh "${RUNNER_TEMP}/apk-lib/lib"
 
       - name: Upload APK
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: app-debug-${{ matrix.arch }}
           path: haven/build/app/outputs/flutter-apk/app-debug.apk
@@ -182,35 +183,41 @@ jobs:
     # HAVEN_LIVE_SYNC-INTENT: production-default — see the header. This job
     # builds what ships, and what ships passes no define.
     runs-on: xcode-27
+    # A hang otherwise holds the runner to GitHub's six-hour limit. The slowest
+    # of 65 green runs, 2026-12-09..17 (run 48724251991), took 15.8 min on a
+    # warm cache; 45 leaves room for a cold Rust and CocoaPods build, as the
+    # Android legs' cap does.
+    timeout-minutes: 45
     defaults:
       run:
         working-directory: haven
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # The image's default Xcode is not its newest; select the newest stable
       # one, the Xcode release-build.yml archives TestFlight builds with.
       - name: Select Xcode
-        uses: maxim-lobanov/setup-xcode@v1
+        uses: maxim-lobanov/setup-xcode@ed7a3b1fda3918c0306d1b724322adc0b8cc0a90 # v1.7.0
         with:
           xcode-version: latest-stable
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           targets: aarch64-apple-ios
 
       - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: haven-core
           key: build-ios-xcode27
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Setup Flutter
-        uses: subosito/flutter-action@v2
+        uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2.24.0
         with:
           channel: stable
           cache: true

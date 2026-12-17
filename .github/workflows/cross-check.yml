@@ -13,24 +13,29 @@ jobs:
     # The iOS toolchain runner: the build scripts (cc) compile against the
     # SDKs of the Xcode that builds what ships.
     runs-on: xcode-27
+    # A hang otherwise holds the runner to GitHub's six-hour limit. The slowest
+    # of 70 green runs, 2026-12-09..17 (run 49855270401), took 11.9 min; 30 is
+    # over twice that.
+    timeout-minutes: 30
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # The image's default Xcode is not its newest; select the newest stable
       # one, the Xcode release-build.yml archives TestFlight builds with.
       - name: Select Xcode
-        uses: maxim-lobanov/setup-xcode@v1
+        uses: maxim-lobanov/setup-xcode@ed7a3b1fda3918c0306d1b724322adc0b8cc0a90 # v1.7.0
         with:
           xcode-version: latest-stable
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           targets: aarch64-apple-darwin, aarch64-apple-ios
 
       - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: |
             haven-core
@@ -49,17 +54,22 @@ jobs:
   windows:
     name: Windows (x64)
     runs-on: windows-latest
+    # A hang otherwise holds the runner to GitHub's six-hour limit. The slowest
+    # of 68 green runs, 2026-12-09..17 (run 48854801752), took 12.6 min; 30 is
+    # over twice that.
+    timeout-minutes: 30
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           targets: x86_64-pc-windows-msvc
 
       - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: |
             haven-core
@@ -74,17 +84,22 @@ jobs:
   android:
     name: Android (arm64)
     runs-on: ubuntu-latest
+    # A hang otherwise holds the runner to GitHub's six-hour limit. The slowest
+    # of 70 green runs, 2026-12-09..17 (run 48724251991), took 2.8 min on a warm
+    # cache; 20 leaves room for a cold one.
+    timeout-minutes: 20
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           targets: aarch64-linux-android
 
       - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: |
             haven-core

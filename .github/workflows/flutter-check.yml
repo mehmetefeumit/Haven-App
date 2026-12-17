@@ -19,16 +19,20 @@ jobs:
   analyze:
     name: flutter analyze
     runs-on: ubuntu-latest
+    # A hang otherwise holds the runner to GitHub's six-hour limit. The slowest
+    # of 68 green runs, 2026-12-09..17 (run 49139755805), took 1.2 min; 10
+    # leaves room for a cold Flutter install.
+    timeout-minutes: 10
     defaults:
       run:
         working-directory: haven
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup Flutter
-        uses: subosito/flutter-action@v2
+        uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2.24.0
         with:
           channel: stable
           cache: true

@@ -773,6 +773,11 @@
 #     succeeded: a lane skipped because the deps job failed passes a required
 #     check, so a skip must never be what a run reports.
 #
+#   Actions pinned by commit          scripts/ci/check_actions_pinned.sh
+#     Every `uses:` names a path in this repository or a full commit SHA with
+#     its release in a comment: a tag or branch is a name its owner can move,
+#     and resolving one is a network call a run can lose.
+#
 #   Diag-scan exit codes              scripts/ci/check_diag_scan_exit_codes.sh
 #     In a step that writes a `*_LEAK.txt` marker, exit code 1 means a leak
 #     and nothing else: the only literal `exit 1` is the leak branch's, and
@@ -1103,7 +1108,7 @@ jobs:
     steps:
       - name: Checkout
         id: checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # The XML-comment-safe manifest/plist checks need xmllint, which the
       # Ubuntu 26.04 image no longer ships, and the ARB and privacy-manifest
@@ -2177,6 +2182,18 @@ jobs:
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         run: bash scripts/ci/check_all_jobs_passed.sh --self-test
 
+      - name: Every action is pinned by commit SHA
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash scripts/ci/check_actions_pinned.sh
+
+      # A tag, a branch, a short or upper-case SHA, a SHA with no release
+      # beside it, a docker reference and a tag inside a local composite action
+      # each fail; a local path and a tag named only in a comment pass. Pinned
+      # count.
+      - name: Action-pin guard self-test
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash scripts/ci/check_actions_pinned.sh --self-test
+
       # The ENFORCING half: no lane installs the app except through that
       # library, none redefines it, and every adb-using run-*.sh that launches
       # the app also installs through it. Comments, messages and fixtures that
@@ -2572,7 +2589,7 @@ jobs:
     steps:
       - name: Checkout
         id: checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # The same tools as the static checks' job, for the harnesses that parse
       # XML or JSON.
@@ -2589,7 +2606,7 @@ jobs:
       # harnesses instead of behind the coverage job's toolchain.
       - name: Set up Dart
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
-        uses: dart-lang/setup-dart@v1
+        uses: dart-lang/setup-dart@cee4e449d4fea02e63936d7de06aebedcd436e91 # v1.9.0
         with:
           sdk: stable
 

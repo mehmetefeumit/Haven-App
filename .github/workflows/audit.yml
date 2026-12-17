@@ -33,16 +33,29 @@ jobs:
   audit:
     name: cargo audit (RustSec advisories)
     runs-on: ubuntu-latest
+    # A hang otherwise holds the runner to GitHub's six-hour limit. The slowest
+    # of 67 green runs, 2026-12-09..17 (run 49509346722), took 3.7 min while it
+    # still compiled cargo-audit; 10 leaves room for a cold advisory-database
+    # clone.
+    timeout-minutes: 10
     defaults:
       run:
         working-directory: haven-core
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      # A checksummed release binary, not a compile from crates.io on every
+      # run. The version is the newest this action revision knows, so it moves
+      # only with the pinned SHA above; `fallback: none` fails the step rather
+      # than fetch an unverified binary or compile one. The advisory database
+      # is still cloned fresh by every `cargo audit` below.
       - name: Install cargo-audit
-        run: cargo install cargo-audit --locked
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        with:
+          tool: cargo-audit
+          fallback: none
 
       - name: Run cargo audit (haven-core)
         run: cargo audit
@@ -106,11 +119,15 @@ jobs:
   pub:
     name: pub advisories (GitHub advisory database)
     runs-on: ubuntu-latest
+    # A hang otherwise holds the runner to GitHub's six-hour limit. The slowest
+    # of 67 green runs, 2026-12-09..17 (run 49225010428), took 0.2 min; 10
+    # bounds one stalled request to the advisory database.
+    timeout-minutes: 10
     permissions:
       contents: read
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Check haven/pubspec.lock against every pub advisory
         env:
@@ -120,9 +137,13 @@ jobs:
   vendored:
     name: vendored packages are the latest upstream release
     runs-on: ubuntu-latest
+    # A hang otherwise holds the runner to GitHub's six-hour limit. The slowest
+    # of 63 green runs, 2026-12-09..17 (run 49695010238), took 0.2 min; 10
+    # bounds one stalled request to pub.dev.
+    timeout-minutes: 10
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Check every vendored package against pub.dev
         run: bash scripts/ci/check_vendored_current.sh

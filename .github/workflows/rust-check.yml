@@ -50,6 +50,8 @@ jobs:
     name: group input is known
     if: ${{ !contains(fromJSON('["all", "core", "suite", "tooling"]'), inputs.group) }}
     runs-on: ubuntu-latest
+    # One echo; the cap only bounds a runner that never starts it.
+    timeout-minutes: 5
     steps:
       - name: Refuse an unknown group
         env:
@@ -62,21 +64,26 @@ jobs:
     name: haven-core
     if: ${{ inputs.group == 'all' || inputs.group == 'core' }}
     runs-on: ubuntu-latest
+    # A hang otherwise holds the runner to GitHub's six-hour limit. The slowest
+    # of 67 green runs, 2026-12-09..17 (run 49730357992), took 35.9 min; 75 is
+    # over twice that.
+    timeout-minutes: 75
     defaults:
       run:
         working-directory: haven-core
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           components: rustfmt, clippy
 
       - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: |
             haven-core
@@ -186,13 +193,15 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
 
       - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           # Distinct key so this job and haven-core don't fight over a shared
           # snapshot.
@@ -238,7 +247,7 @@ jobs:
 
       - name: Restore the release peer
         id: release-peers
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/release-peers
           key: ${{ steps.peer-key.outputs.key }}
@@ -251,7 +260,7 @@ jobs:
 
       - name: Keep the release peer for later runs
         if: ${{ github.ref == 'refs/heads/main' && steps.release-peers.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/release-peers
           key: ${{ steps.release-peers.outputs.cache-primary-key }}
@@ -276,21 +285,26 @@ jobs:
     name: rust_builder (FFI surface)
     if: ${{ inputs.group == 'all' || inputs.group == 'core' }}
     runs-on: ubuntu-latest
+    # A hang otherwise holds the runner to GitHub's six-hour limit. The slowest
+    # of 68 green runs, 2026-12-09..17 (run 48995544306), took 13.7 min; 30 is
+    # over twice that.
+    timeout-minutes: 30
     defaults:
       run:
         working-directory: haven/rust_builder
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           components: rustfmt, clippy
 
       - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           # Distinct cache key so this job and haven-core don't fight
           # over a shared snapshot.
@@ -368,21 +382,26 @@ jobs:
     name: e2e tooling (hermetic relay + wire proxy)
     if: ${{ inputs.group == 'all' || inputs.group == 'core' }}
     runs-on: ubuntu-latest
+    # A hang otherwise holds the runner to GitHub's six-hour limit. The slowest
+    # of 69 green runs, 2026-12-09..17 (run 48241812483), took 3.3 min on a warm
+    # cache; 20 leaves room for a cold one.
+    timeout-minutes: 20
     defaults:
       run:
         working-directory: tooling/e2e/local-relay
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           components: rustfmt, clippy
 
       - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: |
             tooling/e2e/local-relay
@@ -479,21 +498,26 @@ jobs:
     name: logscan tooling (runtime log-privacy scanner)
     if: ${{ inputs.group == 'all' || inputs.group == 'core' }}
     runs-on: ubuntu-latest
+    # A hang otherwise holds the runner to GitHub's six-hour limit. The slowest
+    # of 70 green runs, 2026-12-09..17 (run 49172560678), took 2.1 min on a warm
+    # cache; 15 leaves room for a cold one.
+    timeout-minutes: 15
     defaults:
       run:
         working-directory: tooling/logscan
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           components: rustfmt, clippy
 
       - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: tooling/logscan
           key: logscan-tooling
@@ -658,15 +682,16 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           components: rustfmt, clippy
 
       - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: |
             tooling/soak

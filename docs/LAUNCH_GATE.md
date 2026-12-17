@@ -535,7 +535,7 @@ legs; no predecessor asset yet).
 | `release-build.yml` → `ios` | `scripts/ci/check_ios_app_loadable.sh` and `scripts/ci/check_ios_app_sdk.sh` on the signed archive's `Runner.app`, before the TestFlight upload. |
 
 Every one of these jobs runs on GitHub's `xcode-27` image and selects Xcode
-`latest-stable` with `maxim-lobanov/setup-xcode@v1` before it builds
+`latest-stable` with `maxim-lobanov/setup-xcode` before it builds
 (owner decision D1, 2026-11-28): from April 2027 App Store Connect refuses an
 upload not built with the iOS 27 SDK, and the gate launches what TestFlight
 receives. `scripts/ci/check_release_launch_gated.sh` holds the wiring: G9 the
