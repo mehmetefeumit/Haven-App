@@ -49,6 +49,8 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
+import 'package:haven/src/constants/location.dart'
+    show kBackgroundRepeatInterval;
 import 'package:haven/src/services/background_idle_waiter.dart'
     show kBackgroundIdleMaxWait;
 
@@ -136,6 +138,14 @@ const Duration sessionYieldTimeout = Duration(seconds: _teardownAfterDrainSecs);
 /// ([kBackgroundIdleMaxWait]), the one long step the resume takes before it
 /// ends the handoff.
 const Duration kHandoffEndWait = Duration(seconds: 10);
+
+/// How long a pause waits for the session it released to be free before it
+/// prompts the foreground service's first cycle: a call already sent on the
+/// released handle keeps the guard until it returns, and a cycle prompted
+/// before then finds it held and declines. One watchdog period, because past
+/// it the service's own tick looks anyway, and a pause that waited longer
+/// would prompt nothing the tick had not.
+const Duration kHandoffReleaseWait = kBackgroundRepeatInterval;
 
 /// Whether the app is currently foregrounded.
 ///

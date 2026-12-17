@@ -92,7 +92,9 @@ external crates are the pinned versions in `haven-core/Cargo.toml` / `haven/pubs
   (`background_location_task.dart`): `onRepeatEvent` every 72 s → `_publishCycle` (foreground-
   active gate → Rule-14 session open/reclaim → encrypt+publish per due circle → poll-receive
   every ~120 s). MapShell hands the MLS session to the FGS on pause
-  (`_handOffMlsSession` → `NostrCircleService.releaseForHandoff`) — after up to 20 s when the
+  (`_handOffMlsSession` → `NostrCircleService.releaseForHandoff`), and prompts the FGS's first
+  cycle once the registry reports the session free (`untilSessionReleased`, waiting at most
+  `kHandoffReleaseWait`, one watchdog period) — after up to 20 s when the
   pause came from Haven's own photo picker or crop editor (`kSystemActivityHandoffGrace`, from
   the trip's first pause; a resume inside it hands nothing over) — and takes it back on resume:
   the resumed signal, sent behind the awaited ownership stamp, asks the FGS to give the session
@@ -148,6 +150,11 @@ external crates are the pinned versions in `haven-core/Cargo.toml` / `haven/pubs
 - `NostrSubscriptionService.stop()` swallows that error (`debugPrint`), nulls `_engine`, and
   disposes only the FRB handle. `releaseForHandoff` then disposes the foreground's own manager.
   The guard is now held by a Rust static that no Dart handle in any isolate references.
+  (A transient relative, fixed 2026-12-14: a call already sent on the disposed handle keeps the
+  guard until it returns, so the paused signal sent at the release met it held, declined once and
+  left the first background cycle to the watchdog. The pause now sends the signal only once the
+  session is free — `MapShell.handOffMlsSession`'s `prompt:` — and B1 step 2b fails a run whose
+  first cycle was left to the watchdog.)
 - FGS side: `_ensureSession` → guard held → `_attemptSessionReclaim` → liveness probe → main
   isolate answers → **declined**, every 15 min forever. Foreground side on resume: `initialize()`
   open fails → `requestSessionHandover` stops an FGS that is not the holder → `timedOut` →
@@ -2087,7 +2094,8 @@ and the differences are recorded with them):
   `note_delivery_gap()` on a wedged worker), an **uncapped** wait for in-flight publishes (Rule 13),
   `client.disconnect()`, then `terminate_all_relays()` re-asserting until the pool proves quiet,
   after which the radio-off watch cuts and counts any relay that comes back up
-  (`unrequested_connections`). Each publish tick then runs exactly ONE bounded burst on one chain
+  (`unrequested_connections`) — since 2026-12-15 only a dial already in flight at the pause can, because
+  the live pools run no retry of their own and the session re-dials only while live (L-145). Each publish tick then runs exactly ONE bounded burst on one chain
   (`BackgroundBurstCoordinator`): open every REQ at its persisted cursor → wait for the stored
   replay per `(relay, subscription)` endpoint → one GPS fix → publish the due circles staggered →
   fold any due KeyPackage/relay-list maintenance onto the warm publish pool → settle → pause →
@@ -2198,7 +2206,8 @@ would hide the very confusion this block exists to prevent:
 - **Host (not a device).** `the_publish_socket_sleeps_after_a_burst_and_wakes_for_the_next`
   (`haven-core/src/relay/manager.rs`, against `nostr-relay-builder`'s `LocalRelay`) waits on a real
   socket's `RelayStatus::Sleeping` transition, which is where the idle-close window comes from; the
-  upstream disconnect-notify strand reproduced 48/150 under 2× oversubscription and 0/300 idle; a
+  upstream disconnect-notify strand reproduced 48/150 under 2× oversubscription and 0/300 idle (a shape
+  that needs the pool's retry, which the live pools no longer run — L-145); a
   first-shipped `run_repair` gate busy-spun 726,416 iterations in a ~2 s test. **The FGS roster
   figures that motivated P5's anchor fix are COMPUTED, not observed — and they are a COMMENT about
   the RETIRED configuration, not an output of the live model** (attribution corrected 2026-09-09;
@@ -2237,8 +2246,12 @@ row here for battery is not a power change, it is this document's incident with 
   `map_shell_detached_release_test`, and B1's `HANDOFF_CONFIRMED` marker. *P2a*: the rewritten FGS
   cycle preserves the reclaim ordering — `session_reclaim_gate_test.dart`,
   `background_location_task_reclaim_orchestration_test`, `session_guard_contention_test`
-  (`e2e-integration`) — and the paused signal is sent only on a completed handoff
-  (`map_shell_location_access_lifecycle_test.dart::a declined handoff sends no paused signal`).
+  (`e2e-integration`) — and the paused signal is sent only on a completed handoff, once the session
+  it released is free (`map_shell_location_access_lifecycle_test.dart::the paused signal is the
+  hand-off's prompt, and nothing else sends it`, `map_shell_pause_start_test.dart`'s `the prompt
+  waits for the session it released`, `background_session_hand_back_test.dart::a read in flight
+  holds the prompt back; its end prompts a cycle that opens and publishes, with no reclaim`; was
+  `a declined handoff sends no paused signal` until 2026-12-14).
   *P3*: none — iOS has no handoff. *P4*: the burst opens and closes the session only in the
   session-holding isolate — `security_rule_gates.rs::rule14_pause_and_burst_open_no_second_session`
   plus `check_mls_session_single_owner.sh`. *P5(a)*: none — one scheduler in the isolate that
@@ -2271,10 +2284,14 @@ row here for battery is not a power change, it is this document's incident with 
   time (`maintenance_scheduler_provider_test.dart::the health tick is never armed while the engine
   is paused`) — a tick landing mid-burst would have repaired through the FOREGROUND entry and left
   standing REQs plus a 96 h `#p` replay at a non-publish instant, which is this phase undoing
-  itself. P4 also inherits a new instance of C3's shape from the pinned crate:
-  `InnerRelay::disconnect` notifies before it stores `Terminated`, so a connection task can re-open
-  a real socket over the pause and hold it with 55 s pings. Haven cannot make that impossible; what
-  is promised is that none survives, by the radio-off watch that cuts and counts it
+  itself. P4 also inherited a new instance of C3's shape from the pinned crate:
+  `InnerRelay::disconnect` notifies before it stores `Terminated`, so a connection task could
+  re-open a real socket over the pause on its retry and hold it with 55 s pings. Since 2026-12-15
+  the engine and inbox pools run no retry (`reconnect(false)`; the session re-dials a relay whose
+  connection ended, only while live — L-145, `every_live_relay_is_registered_without_the_pools_retry`,
+  `no_live_relay_dials_after_a_pause_whatever_its_task_was_doing`), so what remains is a dial already
+  in flight at the pause, whose socket its own task closes at its first poll. The radio-off watch
+  cuts and counts one whose relay object the pool still holds
   (`a_socket_re_opened_while_the_radio_is_off_is_cut_and_counted`,
   `LiveSyncCore::unrequested_connections`) — a non-zero count is the honest reading of the promise,
   not a contradiction of it.

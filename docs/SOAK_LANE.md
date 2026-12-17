@@ -451,8 +451,8 @@ the ten routing ids are pairwise distinct and every device's own circle table
 still answers for all ten at the end, so nothing rotated across the run.
 
 **The bound rule, which carries the claim (decision 0.24): the world-level
-deadline is the PER-CIRCLE bound — 171.75 s, the pool's reconnect ladder plus
-two round trips — and never ten times it.** The planes are concurrent, and a
+deadline is the PER-CIRCLE bound — 171.75 s, the reconnect bound (`pool_reconnect()`,
+the session's re-dial) plus two round trips — and never ten times it.** The planes are concurrent, and a
 linear bound would hide a serialization bug behind slack. If the measured run
 cannot meet the per-circle bound at ten circles, that is the finding S10 exists
 for, and the bound is never widened to fit it. Measured 2026-09-25 at the PR
@@ -564,7 +564,8 @@ it is paused, so which fix arrives says which relay answered.
 4. **Health ticks**: the dead relay is taken `down`, so the receiver's pool
    holds it dropped, and three claimed ticks re-issue no REQ on any plane
    (`resubscribe-unbounded`).
-5. **The heal**: inside the pool's reconnect bound the dead relay is asked from
+5. **The heal**: inside the reconnect bound (`pool_reconnect()`, the session's
+   re-dial) the dead relay is asked from
    its floor, gives up the fix only it held (`held-event-lost` otherwise) and
    its `EOSE` ends what it owed.
 
@@ -581,8 +582,8 @@ queued relay counted as covering, a dropped relay re-anchoring the session, the
 floor ignored by the next REQ, the inbox's queued relay waited on. It needs two
 relays (three to include an answering one, which the crate's own sweep and
 `weekly` give it), and it is `weekly`-only: its derived deadline pays the
-pool's reconnect ladder and the lookback, which the nightly's slack does not
-hold.
+reconnect bound (`pool_reconnect()`, the session's re-dial) and the lookback,
+which the nightly's slack does not hold.
 
 ### S27: a Welcome to an inbox whose first relay will not serve it
 
@@ -1333,7 +1334,7 @@ second, none in the second a cursor already names — and a seed reaches no live
 subscriber, so the harness-driven sweep is the only way the backlog reaches the
 device. Every arm is `Undisturbed`: the sweep runs on the device's own
 `RelayManager` with an injected `max_duration_secs`, and no live socket is ever
-closed, so the pool's reconnect ladder is not in the path. The faults are
+closed, so the session's re-dial (`pool_reconnect()`) is not in the path. The faults are
 relay-global by construction — the sweep dials the canonical endpoint it reads
 out of storage — so there is no per-device arm, and because the sweep takes every
 circle in an order the product chooses over one connection per relay, every
@@ -1563,7 +1564,8 @@ Three numbers that are easy to conflate, and are not the same thing:
 measures about **seventy seconds** (the CI step, 71 s, 2026-11-29); the budget above is **1 380**. The two are
 not in tension, because a derived bound is only ever PAID when something fails
 to happen. The arms cost ~261 s of bound and the background schedule ~1 070 s —
-five graded probe rounds at the pool's own 123-second reconnect ladder, one
+five graded probe rounds at the 123-second reconnect bound (`pool_reconnect()`,
+the session's re-dial), one
 location sent into a fault (10 s), one read into a `REQ` fault (44 s) and the
 teardown sweep — and every one of those seconds is a ceiling on a wait that
 normally returns in milliseconds. Pricing the phase at anything less would be

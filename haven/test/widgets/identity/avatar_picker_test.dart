@@ -879,6 +879,8 @@ void main() {
             final pausedTurn = ++turn;
             unawaited(
               MapShell.handOffMlsSession(
+                untilReleased: () => MapShell.untilHandoffReleased(circle),
+                prompt: () {},
                 engineStop: Future.value(LiveSyncStopOutcome.stopped),
                 ownershipWrites: const [],
                 releaseSession: () {

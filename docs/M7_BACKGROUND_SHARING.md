@@ -3,8 +3,8 @@
 **Status:** M7 + M7-E **DONE** (2026-07-05); flags **LIVE on both platforms**
 (`backgroundCatchupEnabled=true`, iOS mirror true-by-default). Since 2026-11-26 (owner-directed,
 OD-R2) Android's boot/update restart of the sharing service is Haven's own `BootResumeReceiver`
-under the resume rule, not the plugin's `RebootReceiver` + `autoRunOnBoot` (both removed). The only remaining item is a one-time physical-iPhone `BGAppRefreshTask`
-fire (§6 owner checklist — `BGTaskScheduler` cannot fire on the Simulator). Ships behind the
+under the resume rule, not the plugin's `RebootReceiver` + `autoRunOnBoot` (both removed). The only remaining item is a one-time physical-iPhone `BGAppRefreshTask` and
+`BGProcessingTask` fire (§6 owner checklist — `BGTaskScheduler` cannot fire on the Simulator). Ships behind the
 compile-time `backgroundCatchupEnabled` flag; **`liveSyncEnabled` (the persistent live-sync engine)
 is M11-owned and was still `false` when M7 shipped** — M7 does not flip it. It has defaulted to
 **`true`** since M11 Phase B (`live_sync_provider.dart:29-32`, `bool.fromEnvironment('HAVEN_LIVE_SYNC',
@@ -22,7 +22,9 @@ sharing — not from a wake handler, but through MapShell's burst plane. Since 2
 decision D4, with the UIScene migration) a location launch is any process no scene has brought to the
 front at its first location event, which includes the fix iOS delivers when a background-refresh
 launch restarts significant-change monitoring, so such a launch can resume sharing without movement (`haven-core/SECURITY.md`
-"Scheduled background wakes (M7)"). The device wakes itself and fetches from the same relays it already uses — zero new
+"Scheduled background wakes (M7)"). Since 2026-12-11 the same holds for a `BGProcessingTask` launch
+(`app.haven.resume`, idle-time only), and a visit (monitored only under the current consent) is a
+third location relaunch source beside significant change and the region. The device wakes itself and fetches from the same relays it already uses — zero new
 observer, zero new metadata channel. The one hard problem — writer-exclusion — is solved by a
 process-global Rust `WRITER_LOCK` (§B). Nothing runs in the background after the user opts out (§C).
 
@@ -537,7 +539,7 @@ xmllint checks:
 | 14b | `liveSyncEnabled` defaults to `true`: `defaultValue: true` within 3 lines of the `bool.fromEnvironment` declaration (`check_m7_native_wake_guards.sh`, check 14b). At M7-E this pinned `= false`; M11 Phase B flipped the flag and updated the check with it |
 | 14c | RebootReceiver `android:enabled="true"` — *rewritten 2026-11-26 (OD-R2): the plugin RebootReceiver is `tools:node="remove"` and `.BootResumeReceiver` is `exported="false"` filtering exactly BOOT_COMPLETED and MY_PACKAGE_REPLACED* |
 | 14d | RestartReceiver STILL `android:enabled="false"` AND carries `tools:node="replace"` |
-| 14e | `autoRunOnBoot: true` present in executable code of `background_location_manager.dart` — *rewritten 2026-11-26: `autoRunOnBoot` and `autoRunOnMyPackageReplaced` are ABSENT; checks 14j–14n (no `stopWithTask`, the resume rule's keys, the notice's fixed text and silent logging, the plugin version pin, the system-start gate first in `onStart`) were added with it, and 14o (a stop Haven makes is recorded natively even when no service runs) in the review round* |
+| 14e | `autoRunOnBoot: true` present in executable code of `background_location_manager.dart` — *rewritten 2026-11-26: `autoRunOnBoot` and `autoRunOnMyPackageReplaced` are ABSENT; checks 14j–14n (no `stopWithTask`, the resume rule's keys, the notice's fixed text and silent logging, the plugin version pin, the system-start gate first in `onStart`) were added with it, and 14o (a stop Haven makes is recorded natively even when no service runs) in the review round; 14p (the watchdog, and the user's Stop in every run) was added 2026-12-11, and 14q–14t (the shutdown proof, the catch-up's native refusal, the notice's one way out, the catch-up's re-arm at a task start) 2026-12-12* |
 | 14f | Worker terminates in the chokepoint: `runCatchup(isBackgroundWake: true` in executable worker code (stub gone) |
 | 14g | Pending-wipe gate present: `kPendingMlsWipeKey` read in executable worker code, positioned BEFORE the `runCatchup(` line |
 | 14h | (A8) pin `writeCatchupEnabledMirror()` + `registerIosBackgroundCatchupHandler(` call-sites in executable `main.dart` |
@@ -601,11 +603,25 @@ kill; does NOT enter stopped state; jobs survive).
   `RebootReceiver` ABSENT from the installed package (`tools:node="remove"`, owner-directed
   2026-11-26, OD-R2) → `logcat -c` → force-run → assert `sweep complete` (post-boot cold wake works).
   *The FGS restart itself is not asserted here*: since 2026-11-26 it is the separate
-  `e2e-android-resume.yml` lane (`tooling/e2e/ci/run-android-resume.sh`, legs U1 U2 B1 B2 U3 K: the
-  resume notice after an update without "Allow all the time", a SYSTEM start that publishes after an
-  update and after a reboot with it, the notice again with it revoked — after the reboot, or before
-  it when the revoke's kill had its sticky restart refused, and then the boot starts nothing — and a
-  sticky restart after a SIGKILL with the battery-optimisation exemption). **Correction (2026-08-01):** this line
+  `e2e-android-resume.yml` lane, two jobs since 2026-12-12, each on its own emulator. Job
+  `e2e_android_resume` (`tooling/e2e/ci/run-android-resume.sh`, legs U1 R U2 B1 B2 U3 WU F): the
+  resume notice after an update without "Allow all the time", and no second one after a second
+  update (once per cause); a SYSTEM start that publishes after an update and after a normal restart
+  (`svc power shutdown`, whose `ACTION_SHUTDOWN` the shutdown proof needs) with it; the notice
+  exactly once with it revoked — after the restart, or before it when the revoke's kill had its
+  sticky restart refused, and then the boot posts nothing; publishing again once it is granted; and
+  Task Manager's Stop (WU) or a force stop (F) followed by an update: nothing starts and no notice.
+  Job `e2e_android_resume_stop` (`tooling/e2e/ci/run-android-resume-stop.sh`, legs K S N W W2 C): a
+  sticky restart after a SIGKILL with the battery-optimisation exemption; a Stop and then at once a
+  normal restart (S) latches a stop verdict and starts nothing, with no notice after `user_stopped`
+  and one after `stop_unproven`; a sudden power-off (N, `reboot -p`, no `ACTION_SHUTDOWN`) starts
+  nothing and posts one notice; after a Stop, with the network off, a force-run of the resume
+  watchdog's job (W) latches the stop and starts nothing — no service, no notice, no Haven activity,
+  both jobs cancelled — and a normal restart after it (W2) starts nothing, keeps the latch and
+  schedules neither job again; after a Stop a force-run of the catch-up's job (C) is declined
+  natively before any Dart, both jobs cancelled, and the relay sees no new connection. WorkManager
+  never runs a periodic worker before it is due, so K and W make the run due by moving the guest
+  clock forward and put it back after; C's is its first, due at once. **Correction (2026-08-01):** this line
   previously said `pm grant` "cannot grant [ACCESS_BACKGROUND_LOCATION] on API 30+". That is false.
   The permission is `hardRestricted` in AOSP, but `adb install` sets
   `INSTALL_ALL_WHITELIST_RESTRICTED_PERMISSIONS` by default (only `--restrict-permissions` clears
@@ -882,7 +898,10 @@ bash ../tooling/e2e/ci/scan-logs-for-secrets.sh /tmp/local-m7-logs/
 #    disclosure with the "Allow all the time" step and then, on Android 11+, requests
 #    ACCESS_BACKGROUND_LOCATION alone over haven.app/background_location (Android opens its
 #    permission page; after repeated denials Haven opens its app-details page instead).
-#    Verify the FGS notification, `adb reboot` (or `adb install -r` for MY_PACKAGE_REPLACED),
+#    Verify the FGS notification, `adb shell svc power reboot` (a framework shutdown, whose
+#    ACTION_SHUTDOWN the running service's shutdown proof needs; a bare `adb reboot` may skip it,
+#    and the boot then starts nothing and posts the notice once) or `adb install -r` for
+#    MY_PACKAGE_REPLACED (on API 30-33 an update starts nothing and posts the notice once),
 #    wait for boot, then:
 adb shell dumpsys activity services com.oblivioustech.haven | grep -i foreground
 adb shell dumpsys notification | grep '|com.oblivioustech.haven|4832|'
@@ -890,7 +909,11 @@ adb shell dumpsys notification | grep '|com.oblivioustech.haven|4832|'
 #    foreground grant) → the service runs and logcat shows
 #    `[BackgroundTask] onStart (starter=TaskStarter.system)`, no notice; not granted, or the
 #    updated background disclosure not accepted → no service, and the resume notice (id 4832,
-#    channel haven_resume_v1) is posted; sharing off or toggled off in Haven → neither.
+#    channel haven_resume_v1) is posted, once for each cause; sharing off or toggled off in
+#    Haven → neither; Task Manager's Stop / a force stop before the reboot or update →
+#    no service, and no notice once Haven has read the Stop; where it cannot tell (a reboot
+#    before Android wrote the Stop's exit record, or on Android 11–13 an update) the resume
+#    notice is posted once (cause UNKNOWN).
 
 # 8. `adb root` BOOT_COMPLETED injection (optional faster iteration on google_apis images).
 #    BootResumeReceiver is exported="false", so only a root shell's broadcast reaches it;
@@ -1108,6 +1131,12 @@ row per tier and says which, and item 2r works under either.
    e -l objc -- (void)[[BGTaskScheduler sharedScheduler] _simulateExpirationForTaskWithIdentifier:@"app.haven.catchup"]
    ```
    **Expected:** clean expiration (`setTaskCompleted`), no crash, no watchdog kill.
+   **Processing task (added 2026-12-11).** Repeat both commands with `app.haven.resume` (the
+   `BGProcessingTaskRequest` `scheduleNextCatchup()` submits only while `resumeConsented()` holds,
+   needing a network; with an older acceptance none is pending, and a simulated launch completes at
+   once with no catch-up and no processing start).
+   **Expected:** the same handler runs the same catch-up, and the Diagnostic report's processing start
+   reads under a minute; the refresh start does not move.
 2. **SLC relaunch after termination — and a publish lands (amended 2026-11-26, OD-R1).**
    **DEFERRED — no iPhone; STILL AUTHORITATIVE.** With bg-sharing on + Always granted + the current
    (v3 since 2026-11-28) background disclosure accepted, end the process the way the SYSTEM does — a debug `exit(0)` hook,
@@ -1159,7 +1188,15 @@ row per tier and says which, and item 2r works under either.
    then move ≥ 500 m.
    Best effort: record whether iOS relaunches at all (forum thread 826964 reports never on 26.4.2;
    Apple's March 2026 statement says significant-change does) and, if it does, whether a publish
-   lands. The copy promises "not guaranteed"; this row decides nothing about the code.
+   lands. The copy promises "not guaranteed" and, since 2026-12-11 (owner decision, no disclosure
+   version bump), that after a swipe-away sharing can still start again by itself but iOS usually
+   waits until the user has moved; this row decides nothing about the code. What Apple
+   staff have said, none of it documented (amended 2026-12-11): a swipe-away sets a flag that blocks
+   background launches until the user opens the app (Quinn, thread 685525, "in some circumstances iOS
+   will not honour this flag"); region monitoring relaunches anyway, at most once per 3–5 minutes
+   (thread 818908, March 2026) — so also leave the 200 m circle and record which source woke Haven;
+   a `BGProcessingTask` can still run and a `BGAppRefreshTask` never does (thread 793189), which is
+   item 2t.
 2d. **Battery dead or reboot (new).** **DEFERRED — no iPhone; STILL AUTHORITATIVE.** Always, v3,
    sharing on; power the phone off and on. **Expected:** before the first unlock nothing runs (no
    launch, no publish: `resumeConsented()` reads empty UserDefaults); after the unlock plus movement,
@@ -1177,7 +1214,9 @@ row per tier and says which, and item 2r works under either.
    (2026-11-26 to 2026-11-28), whose acceptance never said sharing could start without movement.
 2h. **Low Power Mode, and Background App Refresh off (new).** **DEFERRED — no iPhone; STILL
    AUTHORITATIVE.** Record whether relaunches happen (an archived Apple document says they are
-   suppressed; UNCONFIRMED).
+   suppressed; UNCONFIRMED). Apple's `backgroundRefreshStatus` page says Low Power Mode disables
+   Background App Refresh; record what the Diagnostic report's background-refresh and low-power fields
+   read in each state (added 2026-12-11).
 2i. **Indicator during a relaunch (new).** **DEFERRED — no iPhone; STILL AUTHORITATIVE.** The pill
    until the iOS 18 diagnostic confirms Always, then the arrow (OD1); on iOS 17 the pill throughout.
 2j. **Lifetime of a session started from the background (new).** **DEFERRED — no iPhone; STILL
@@ -1254,6 +1293,25 @@ suspends a process, or disconnects a scene, so none stands in for a row below.
    (`expectedIdentityProvider`), the first is not — Welcome here is a defect, and its fixes (start
    the engine only once protected data is available, or have `main()` wait for it) are an owner
    decision.
+2t. **A processing-task launch, including after a force-quit (new 2026-12-11; not a UIScene row).**
+   **DEFERRED — no iPhone; STILL AUTHORITATIVE.** Always, v3 accepted, sharing on, Background App
+   Refresh on, Low Power Mode off. (a) End the process the way the system does (item 2), leave the
+   phone still, idle, locked and on a network overnight. (b) Repeat after swiping Haven away.
+   **Expected:** in (a) iOS may launch Haven for `app.haven.resume`; the significant-change fix that
+   `startMonitoring()` restarts makes it a location launch (D4) and a kind-445 lands, as in item 2n;
+   the Diagnostic report then shows a processing start (and a location one). (b) is best effort: an
+   Apple DTS engineer says a processing task can still run after a force-quit (thread 793189), Apple
+   documents nothing, and Haven promises nothing; record whether it ran at all over a few nights.
+   **Battery:** ESTIMATED only; `docs/POWER_MEASUREMENT.md` gets no row.
+2u. **A visit relaunch (new 2026-12-11; not a UIScene row).** **DEFERRED — no iPhone; STILL
+   AUTHORITATIVE.** Always, v3 accepted, sharing on; end the process the way the system does (item 2),
+   go somewhere and stay there 10+ minutes, then leave. **Expected:** iOS relaunches Haven for a visit
+   (Apple: "If your app is terminated while this service is active, the system relaunches your app when
+   new visit events are ready"); `locationManager(_:didVisit:)` reaches `HavenSLCHandler`, the process
+   becomes a location launch and a kind-445 lands; record whether the visit or the restart's
+   significant-change fix arrived first. Then with only the v2 disclosure accepted (item 2g's cohort):
+   no visit relaunch at all (visits are stopped without the current consent). Then disable background
+   sharing: no further visit wakes (`stopMonitoring()` stops visits).
 3. **Opt-out + rollback sanity.** Disable background sharing. **Expected:** `stopSLC` +
    `cancelAllBGTasks` fire; repeat steps 1/2 and confirm nothing runs (no wake, no relay contact).
    Re-enable → resumes.
@@ -1274,7 +1332,7 @@ no device of that kind in CI; STILL AUTHORITATIVE** and needs a physical Android
 - **A4 — OEM killers** (Samsung "Sleeping apps", Xiaomi Autostart): whether `BOOT_COMPLETED`
   reaches the receiver at all.
 - **A5 — Android 15+ force-stop:** the notice's pending intent is cancelled; nothing runs until the
-  user opens Haven.
+  user opens Haven (a force stop removes the resume watchdog's job with every other).
 - **Release checklist (Play Console):** the background-location permission declaration and its
   video are required now that `ACCESS_BACKGROUND_LOCATION` is REQUESTED; the video shows
   `LocationDisclosureDialog` with the all-time step, then the OS page.
@@ -1336,8 +1394,10 @@ opt-out remains enforced even on stale builds.
 | Gate order flag→consent→wipe→fgs→foreground | single order unit test + guard 14g |
 | Job survives reboot (WorkManager persistence) | Phase B dumpsys-after-boot (bounded poll, A6) |
 | BootResumeReceiver resolvable for BOOT_COMPLETED + MY_PACKAGE_REPLACED, plugin RebootReceiver absent | Phase B query-receivers + guard 14c + `check_apk_resume_wiring.sh` (release APK) |
-| A reboot/update resumes the FGS only under the resume rule, else one notice | `e2e-android-resume.yml` legs U1 U2 B1 B2 U3 + `BootResumeTest.kt` + `background_resume_gate_test.dart` |
-| A sticky restart after a kill passes the same gate | lane leg K (with the background grant + battery exemption only) + gate unit tests |
+| A reboot/update resumes the FGS only under the resume rule, else the notice, once for each cause | `e2e-android-resume.yml` job `e2e_android_resume`, legs U1 R U2 B1 B2 U3 + `BootResumeTest.kt` + `background_resume_gate_test.dart` + guard 14s |
+| A sticky restart after a kill passes the same gate; a catch-up run while it shares (forced, unless one already has) reaches the Dart worker (the control that makes leg C's no-Dart check able to fail) and leaves both jobs enqueued | lane leg K (with the background grant + battery exemption only) + gate unit tests |
+| After the user's Stop nothing restarts sharing or connects until the user opens Haven — no reboot, update, watchdog run or catch-up run — and both jobs are cancelled; no notice is posted once Haven has read the Stop, and where it cannot tell, the one UNKNOWN notice of the next row (owner-directed 2026-12-11/12) | lane legs WU and F (job `e2e_android_resume`), S, W, W2 and C (job `e2e_android_resume_stop`) + `UserStopTest.kt` + `BootResumeTest.kt` + guards 14p, 14r, 14t |
+| A reboot with no proof the task outlived its boot (no framework shutdown), or an Android 11–13 update, starts nothing and posts the notice once (cause UNKNOWN) | lane legs N and S + `UserStopTest.kt` (the verdict on every SDK, 11–13 included) + guards 14q, 14r (the real SDK reaches the verdict); no lane runs API 30–33 |
 | An iOS location launch (since 2026-11-28, D4: the first location event in a process no scene has brought to the front) resumes sharing only under Always + the current consent (v3 on iPhone) | host tests (incl. `foreground_start_up_gate_test.dart`'s `locationLaunch` re-read) + `check_ios_background_publish.sh` 4d/6d/9b/9c/20 + `RunnerTests` (the launch rule's truth table, and no launch after the foreground); device: §6 items 2–2l and 2m–2r (DEFERRED) |
 | FGS-vs-worker & authoring-vs-sweep exclusion | Rust tests `write_lock.rs:128` / `manager.rs:9765` + gates 3–4 |
 | iOS mirror true + Swift handlers reachable | D7 sim target + plist assert |
@@ -1833,3 +1893,86 @@ nostr_group_id_hex=?` in the `delete_circle` cascade (`storage.rs:824-877`) = wi
   behaviour unchanged), so iPhone users re-accept once. `BGTaskScheduler.register` now delivers on the
   main queue. §6 items 0a-provisional, 0b, 1, 2, 2b, 2c, 2d and 2g amended; UIScene rows 2m–2r added,
   DEFERRED for want of hardware.
+- 2026-12-11 — **Two more official iOS launch sources, and their diagnostics.** A `BGProcessingTask`
+  (`app.haven.resume`, `UIBackgroundModes` `processing`) is registered on the same main-queue handler
+  as the refresh task and submitted beside it by `scheduleNextCatchup()`, behind the same enable
+  predicate, needing a network and not external power, 15 minutes out; iOS runs it only while the
+  device is idle, and an Apple DTS engineer says it can still run after a force-quit (thread 793189,
+  undocumented). It adds no resume path: like a refresh launch, it becomes a location launch through
+  the significant-change fix `didFinishLaunching`'s restart delivers (D4). `HavenSLCHandler` also
+  monitors visits, started with SLC only while `resumeConsented()` holds (stopped otherwise, Rule 10,
+  as the 500 m circle) and stopped by `stopMonitoring()`; `locationManager(_:didVisit:)` takes the
+  region-exit path (the launch hook, the region re-centred, the shared catch-up floor, the receive-only
+  `runCatchup`) and never reads the visit. The session channel answers `devicePolicy` (Background App
+  Refresh, Low Power Mode) and `backgroundStarts` (whole seconds since the last location launch,
+  refresh task and processing task, kept only under the current consent, forgotten at opt-out) for the
+  Diagnostic report. Guards: `check_ios_background_publish.sh` 9b/13/13b (three delivery callbacks),
+  9f, 9g; `check_m7_native_wake_guards.sh` check 5 (both identifiers, both modes). §6 items 1, 2c and
+  2h amended; items 2t and 2u added, DEFERRED for want of hardware.
+- 2026-12-11 — **Android resume watchdog.** `ResumeWatchdog` (`ResumeWatchdog.kt`), WorkManager
+  periodic work at the 15-minute minimum with no constraint, unique and kept (`KEEP`), is armed at
+  every start of the sharing task and runs the boot path's own rule (`BootResume.watch`): it restarts
+  the service after a stop Android gives Haven no callback for (Task Manager's Stop, a kill Android
+  does not follow with a restart), and cancels itself once sharing is off or the plugin status reads
+  `API_STOP` (a stop Haven made, the gate's refusal of a system start included); the opt-out's
+  `Workmanager().cancelAll()` cancels it too. From the background
+  Android 12+ lets it start the service only with the battery-optimization exemption; without it the
+  run posts the resume notice, once per stop (a latch in Haven's own `haven_resume_state`
+  preferences, set only once a notice was posted, cleared at every task start). A force stop removes
+  its job by design, so a force-stopped Haven stays stopped until the user opens it. A permitted
+  sticky restart now repaints the service notification's text natively (`repaintSharing`).
+  Guards: `check_m7_native_wake_guards.sh` 14l (both new files) and 14p; lane legs W and W2.
+- 2026-12-11 — **User choice is final (owner-directed; supersedes the two entries above where they
+  differ).** Android: the resume watchdog no longer restarts sharing, or posts a notice, after the
+  user's Task Manager Stop. Every task start records its pid and instant (`ResumeState.recordTaskStart`);
+  `REASON_USER_REQUESTED` in Android's newest exit record for that pid, at or after that instant, is
+  the user's stop (on Android 11–13, where an update's kill is recorded the same way, only for a
+  process started since the installed version's `lastUpdateTime`), latched by the first run that
+  reads it because Android writes exit records to disk up to 30 minutes late; then no boot, update or
+  watchdog run starts sharing or notifies, and the watchdog cancels itself, until the user opens
+  Haven. Residuals: a reboot after a Stop and before any run read its record — or, on Android 11–13,
+  an update in that window — can resume sharing; an OEM swipe-kill Android reports as
+  `REASON_USER_REQUESTED` is honoured as a stop (AOSP never kills a process with a foreground service
+  on a swipe). iOS: the `BGProcessingTask` is requested only while `resumeConsented()` holds and
+  cancelled at the next arm otherwise, and a processing launch without the consent completes at once
+  (`HavenBGTaskHandler.requestedIdentifiers`, RunnerTests
+  `testTheProcessingTaskIsRequestedOnlyUnderTheResumeConsent`, guard `check_ios_background_publish.sh`
+  9f). Lane legs W and W2 rewritten; guard 14p extended.
+- 2026-12-12 — **The user's Stop holds at all times (owner-directed; supersedes the two 2026-12-11
+  Android entries above where they differ).** One verdict, `stopVerdict` (`ResumeRule.kt`), read
+  through `UserStop` by every boot, update, watchdog and catch-up run, answers NONE, STOPPED or
+  UNKNOWN ("cannot tell"); where Haven cannot tell, it starts nothing. Every task start records its
+  pid, instant, `Settings.Global.BOOT_COUNT` and the keys of the package's existing exit records
+  (`known_exits`, from `getHistoricalProcessExitReasons(package, 0, 0)`), so "a new record" no
+  longer compares clocks. A task from an earlier boot is NONE only with a proof that it outlived
+  its boot — `alive_at_shutdown`, written by `ShutdownProof` (a not-exported `ACTION_SHUTDOWN`
+  receiver registered at every task start, for its own task only), or `ended_by_system_boot` (a
+  non-user exit of the task's own pid read in that boot) — else STOPPED with a persisted Stop record
+  and UNKNOWN without, on every SDK: while both boot counts are readable, this closes the 2026-12-11
+  residual of a reboot after a Stop whose record was not yet written. Both proofs are used up by every bring-up of the service
+  (`onEngineCreate`, `BootResume.start` after `startForegroundService`, the task start's record). On
+  Android 11–13, which record an update's kill as the user's Stop, a task older than the installed
+  version is UNKNOWN — always with a new Stop record, and without one unless a new record shows its
+  own process ended for another reason — so an update there starts nothing unless the task had
+  already ended so (closing the other 2026-12-11
+  residual); a read that throws is
+  UNKNOWN, not latched. A latched verdict also cancels `haven.background_catchup` and
+  `haven.resume_watchdog`; the catch-up is declined natively by `CatchupStopGate`, WorkManager's
+  worker factory (the default initializer removed; documented throw from `createWorker`), before
+  any engine starts, whenever the verdict is not NONE; the Dart task's `onStart` re-registers it
+  once the start gate lets a start run (`armBackgroundCatchup`, never `initialize`). The resume
+  notice is owed once for each cause (`notice_causes`, replacing `notice_posted`, which is no
+  longer read): consent, location, background, a refused start (owed again after each task start),
+  and UNKNOWN, which only a boot or update run posts. The
+  settings intro has an Android 11–13 variant, chosen by the native `resumesAfterUpdate` status
+  flag, and the all-time step was reworded without a disclosure-version bump. Residuals: an abrupt
+  power loss, a crash or a reboot that skips the framework's shutdown leaves no proof (nothing
+  resumes; the notice once); another app's `killBackgroundProcesses` of a cached Haven process reads
+  as a Stop; a start an older version recorded, or whose exit records could not be read then, falls
+  back to "a record at or after the start" and, from an older version, to the same-boot rules (once,
+  at the upgrade); an unreadable `BOOT_COUNT` falls back to the same-boot rules; on a device whose
+  exit-record read always fails the watchdog never restarts sharing after a kill and an update never
+  resumes it. iOS unchanged. Guards `check_m7_native_wake_guards.sh` 14p extended, 14q–14t added,
+  `check_ucrop_runtime_deps.sh` (WorkManager's initializer stays out of the APK); JVM
+  `UserStopTest.kt` and `BootResumeTest.kt`; the lane split into two jobs, legs U1 R U2 B1 B2 U3 WU F
+  and K S N W W2 C; `INV-L-ANDROID-USER-STOP-HOLDS`.
