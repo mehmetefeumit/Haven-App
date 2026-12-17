@@ -515,6 +515,7 @@ fn static_samples() -> BTreeMap<String, Vec<String>> {
 
     // oracle/bounds.rs
     for defect in [
+        BoundDefect::PoolReconnect,
         BoundDefect::SubscribeLadder,
         BoundDefect::ThrottledBackoff,
         BoundDefect::Settle,

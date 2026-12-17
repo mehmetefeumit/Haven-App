@@ -227,9 +227,10 @@ jobs:
       # Both sessions are held simultaneously here by design, so the peak is at
       # least as high as that lane's.
       # BOUNDS. Four of them, innermost first:
-      #   15m  the drive target's own `Timeout` — the only one that fails with
+      #   17m  the drive target's own `Timeout` — the only one that fails with
       #        an attributable, test-level message (14m until the forced-idle
-      #        hold grew to 362 s; the drive derives the figure).
+      #        hold grew to 362 s, 15m until the first hold waited up to 102 s
+      #        for the FGS's first cycle; the drive derives the figure).
       #   20m  the `flutter drive` (run-b1-fgs-publish.sh's B1_DRIVE_TIMEOUT),
       #        covering install + VM-service connect on top of the test body.
       #   30m  this step's inner deadline (run-with-deadline.sh below) — covers
@@ -255,8 +256,8 @@ jobs:
       #     (Phase 4's own broadcast barrier, BARRIER_TIMEOUT_SECS, runs
       #     inside the drive, so the drive's bound already covers it)
       #   the sampler's stop, 3 x SAMPLE_PERIOD_SECS                  3 x 5 =  15
-      #   the system_server reads around the drive, 2 x
-      #     SYSTEM_SERVER_READ_SECS, and the settle after it,
+      #   system-server-lib.sh: the system_server reads around the drive,
+      #     2 x SYSTEM_SERVER_READ_SECS, and the settle after it,
       #     SYSTEM_SERVER_SETTLE_SECS + 1 + SYSTEM_SERVER_READ_SECS
       #                                                 10 + 20 + 1 + 5 =   36
       #                                                      = 1595 s = 26m35s

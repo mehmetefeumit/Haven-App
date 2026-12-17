@@ -114,7 +114,7 @@ fn a_scale_stretches_a_delivery_budget_and_leaves_every_absence_window_alone() {
     );
     assert!(
         bounds::pool_reconnect() == reconnect_term,
-        "the pool's reconnect ladder is a leaf"
+        "the session's re-dial bound is a leaf"
     );
     assert!(
         bounds::burst_backlog_wait() == backlog,

@@ -25,6 +25,7 @@ import 'package:haven/src/services/android_background_location.dart';
 import 'package:haven/src/services/circle_health_service.dart';
 import 'package:haven/src/services/circle_service.dart';
 import 'package:haven/src/services/clock_skew_detector.dart';
+import 'package:haven/src/services/ios_background_session_service.dart';
 import 'package:haven/src/services/ios_location_auth_service.dart';
 import 'package:haven/src/services/relay_preferences_service.dart';
 import 'package:haven/src/services/relay_service.dart' show InboxRead;
@@ -168,6 +169,31 @@ class _IosAuth implements IosLocationAuthService {
   }
 }
 
+/// The iOS background-launch reads; each report must read them afresh.
+class _IosLaunch implements IosBackgroundLaunchReader {
+  IosDevicePolicy policy = const IosDevicePolicy(
+    backgroundRefresh: IosBackgroundRefresh.denied,
+    lowPowerMode: true,
+  );
+  IosBackgroundStarts? starts = const IosBackgroundStarts(
+    location: Duration(minutes: 7),
+    processing: Duration(days: 13),
+  );
+  int reads = 0;
+
+  @override
+  Future<IosDevicePolicy> devicePolicy() async {
+    reads++;
+    return policy;
+  }
+
+  @override
+  Future<IosBackgroundStarts?> backgroundStarts() async {
+    reads++;
+    return starts;
+  }
+}
+
 class _FixedAccess extends LocationAccessNotifier {
   @override
   LocationAccessStatus build() => LocationAccessStatus.permissionDenied;
@@ -258,6 +284,15 @@ class _World {
     ),
   );
   final iosAuth = _IosAuth(IosAuthStatus.always);
+  final iosLaunch = _IosLaunch();
+  AndroidSystemRestrictions androidRestrictions =
+      const AndroidSystemRestrictions(
+        backgroundRestricted: AndroidSystemFlag.yes,
+        lastExitReason: AndroidExitReason.userStopped,
+        lastExitAge: Duration(hours: 7, seconds: 13),
+        forceStopped: AndroidSystemFlag.notApplicable,
+      );
+  int androidRestrictionReads = 0;
   bool batteryOptimized = true;
   bool disclosureCurrent = false;
   late final List<Circle> joined;
@@ -285,6 +320,11 @@ class _World {
         // test can change what the platform answers.
         androidBackgroundLocationProvider.overrideWithValue(allTime),
         iosLocationAuthServiceProvider.overrideWithValue(iosAuth),
+        iosBackgroundLaunchReaderProvider.overrideWithValue(iosLaunch),
+        androidSystemRestrictionsReadProvider.overrideWithValue(() async {
+          androidRestrictionReads++;
+          return androidRestrictions;
+        }),
         batteryOptimizationProbeProvider.overrideWithValue(
           () async => batteryOptimized,
         ),
@@ -375,18 +415,21 @@ void main() {
 
   test('every planted identifier is absent and the text is the closed '
       'vocabulary only', () async {
-    final world = _World();
-    final text = (await _assemble(world.container())).render();
+    // Both platforms: each reads its own background section, whose ages are
+    // planted as exact seconds.
+    for (final world in [_World(), _World(ios: true)]) {
+      final text = (await _assemble(world.container())).render();
 
-    for (final needle in _needles(world)) {
-      expect(text, isNot(contains(needle)), reason: 'leaked "$needle"');
-      expect(
-        text.toLowerCase(),
-        isNot(contains(needle.toLowerCase())),
-        reason: 'leaked "$needle" in another case',
-      );
+      for (final needle in _needles(world)) {
+        expect(text, isNot(contains(needle)), reason: 'leaked "$needle"');
+        expect(
+          text.toLowerCase(),
+          isNot(contains(needle.toLowerCase())),
+          reason: 'leaked "$needle" in another case',
+        );
+      }
+      expectClosedVocabulary(text);
     }
-    expectClosedVocabulary(text);
   });
 
   test('the planted world reads as coarse state, line for line', () async {
@@ -406,6 +449,10 @@ void main() {
         'background-sharing: on',
         'background-disclosure: not-current',
         'battery-optimization: applied',
+        'background-restricted: yes',
+        'last-exit: user-stopped',
+        'last-exit-age: under-a-day',
+        'force-stopped: n-a',
         'reachability: checking',
         'circles: many',
         'invitations: a-few',
@@ -477,6 +524,80 @@ void main() {
     expectClosedVocabulary(text);
   });
 
+  group('the platform background sections', () {
+    test('iOS reports its own section only, as coarse state', () async {
+      final world = _World(ios: true);
+      final text = (await _assemble(world.container())).render();
+
+      expect(text, contains('\nbattery-optimization: not-applicable\n'));
+      expect(
+        text,
+        contains(
+          [
+            'background-refresh: denied',
+            'low-power-mode: on',
+            'background-start.location: under-an-hour',
+            'background-start.refresh: none',
+            'background-start.processing: a-day-or-longer',
+          ].join('\n'),
+        ),
+      );
+      expect(text, isNot(contains('background-restricted')));
+      expect(text, isNot(contains('last-exit')));
+      expect(text, isNot(contains('force-stopped')));
+      expect(world.androidRestrictionReads, 0);
+      expectClosedVocabulary(text);
+    });
+
+    test('Android reads nothing from the iOS channel', () async {
+      final world = _World();
+      final text = (await _assemble(world.container())).render();
+
+      expect(world.iosLaunch.reads, 0);
+      expect(text, isNot(contains('background-refresh')));
+      expect(text, isNot(contains('low-power-mode')));
+      expect(text, isNot(contains('background-start')));
+    });
+
+    test('a channel that did not answer reads unknown on every line', () async {
+      final iosWorld = _World(ios: true);
+      iosWorld.iosLaunch
+        ..policy = IosDevicePolicy.unknown
+        ..starts = null;
+      final iosText = (await _assemble(iosWorld.container())).render();
+      for (final key in [
+        'background-refresh',
+        'low-power-mode',
+        'background-start.location',
+        'background-start.refresh',
+        'background-start.processing',
+      ]) {
+        expect(iosText, contains('\n$key: unknown\n'), reason: key);
+      }
+
+      final androidWorld = _World()
+        ..androidRestrictions = AndroidSystemRestrictions.unknown;
+      final androidText = (await _assemble(androidWorld.container())).render();
+      for (final key in [
+        'background-restricted',
+        'last-exit',
+        'last-exit-age',
+        'force-stopped',
+      ]) {
+        expect(androidText, contains('\n$key: unknown\n'), reason: key);
+      }
+    });
+
+    test('an exit Android never recorded is none, its age too', () async {
+      final world = _World()
+        // Android's own "nothing recorded": no exit, so no age either.
+        ..androidRestrictions = AndroidSystemRestrictions.notApplicable;
+      final text = (await _assemble(world.container())).render();
+
+      expect(text, contains('\nlast-exit: none\nlast-exit-age: none\n'));
+    });
+  });
+
   group('every report reads the permissions afresh', () {
     /// The report the page would show if opened now: the earlier page's
     /// report is gone, as it is once that page has closed.
@@ -543,6 +664,40 @@ void main() {
       expect(
         line(await reportNow(container), 'battery-optimization'),
         'battery-optimization: applied',
+      );
+    });
+
+    test('iOS Background App Refresh and Low Power Mode, changed in '
+        'Settings', () async {
+      final world = _World(ios: true);
+      final container = world.container();
+
+      expect(
+        line(await reportNow(container), 'background-refresh'),
+        'background-refresh: denied',
+      );
+      world.iosLaunch.policy = const IosDevicePolicy(
+        backgroundRefresh: IosBackgroundRefresh.available,
+        lowPowerMode: false,
+      );
+      final text = await reportNow(container);
+      expect(line(text, 'background-refresh'), 'background-refresh: available');
+      expect(line(text, 'low-power-mode'), 'low-power-mode: off');
+    });
+
+    test('an Android background restriction, lifted in system '
+        'settings', () async {
+      final world = _World();
+      final container = world.container();
+
+      expect(
+        line(await reportNow(container), 'background-restricted'),
+        'background-restricted: yes',
+      );
+      world.androidRestrictions = AndroidSystemRestrictions.notApplicable;
+      expect(
+        line(await reportNow(container), 'background-restricted'),
+        'background-restricted: n-a',
       );
     });
 

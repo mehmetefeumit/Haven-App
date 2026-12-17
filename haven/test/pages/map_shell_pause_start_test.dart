@@ -26,6 +26,7 @@ library;
 
 import 'dart:async';
 
+import 'package:fake_async/fake_async.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -34,8 +35,12 @@ import 'package:haven/src/rust/api.dart'
     show FfiRelayEvent, FfiRelayEventKind;
 import 'package:haven/src/services/background_burst_coordinator.dart';
 import 'package:haven/src/services/circle_service.dart';
+import 'package:haven/src/services/data_directory_provider.dart';
 import 'package:haven/src/services/live_sync_resubscriber.dart';
 import 'package:haven/src/services/location_sharing_service.dart';
+import 'package:haven/src/services/mls_session_handover.dart'
+    show kHandoffReleaseWait;
+import 'package:haven/src/services/nostr_circle_service.dart';
 import 'package:haven/src/services/nostr_subscription_service.dart';
 import 'package:haven/src/services/publish_stagger.dart';
 import 'package:haven/src/services/subscription_service.dart';
@@ -133,6 +138,13 @@ class _Shell {
   /// the engine's stop. A test replaces them to hold or fail one.
   List<Future<void> Function()> ownershipWrites = [() async {}, () async {}];
 
+  /// What a hand-off waits on before it prompts the service: free at once
+  /// unless a test holds it.
+  Future<bool> Function() untilReleased = () async => true;
+
+  /// How many times a hand-off prompted the service's first cycle.
+  int prompts = 0;
+
   /// The app goes away: the lifecycle, then what `_onPaused` does with the
   /// engine on this branch — the stop first, on every branch that stops.
   Future<void> pause() {
@@ -148,6 +160,8 @@ class _Shell {
     _pauseStop = engineStop;
     if (backgroundSharing && !isIOS) {
       return MapShell.handOffMlsSession(
+        untilReleased: () => untilReleased(),
+        prompt: () => prompts++,
         engineStop: engineStop!,
         ownershipWrites: ownershipWrites,
         releaseSession: () {
@@ -243,6 +257,14 @@ class _ParkedStore extends MockCircleService {
       now: now,
     );
   }
+}
+
+bool _released() => true;
+
+/// Where a circle service under test keeps its store; never opened here.
+class _DataDir implements DataDirectoryProvider {
+  @override
+  Future<String> getDataDirectory() async => '/haven-test-data';
 }
 
 /// What a session brought up by a return to the app is handed: its own
@@ -381,6 +403,8 @@ void main() {
       final logs = LogCapture.install();
       final announced = <bool>[];
       await MapShell.handOffMlsSession(
+        untilReleased: () async => false,
+        prompt: () {},
         engineStop: Future.value(LiveSyncStopOutcome.stopped),
         releaseSession: () =>
             throw StateError('boom for mls group deadbeefcafef00ddeadbeef'),
@@ -401,6 +425,8 @@ void main() {
       final logs = LogCapture.install();
       var released = 0;
       await MapShell.handOffMlsSession(
+        untilReleased: () async => false,
+        prompt: () {},
         engineStop: Future.value(LiveSyncStopOutcome.stopped),
         releaseSession: () {
           released++;
@@ -492,6 +518,231 @@ void main() {
       await shell.pause();
 
       expect(shell.pauseLog, ['stop:idle', 'release', 'announce:true']);
+    });
+  });
+
+  // The prompt starts the service's first cycle, and that cycle opens the
+  // session only if the guard is free. A call already sent on the released
+  // handle keeps it until the call returns, so a prompt sent at the release
+  // met a held guard, declined (this isolate is alive) and left sharing to
+  // the watchdog, up to 72 s later.
+  group('the prompt waits for the session it released', () {
+    /// One hand-off over a stop that drained, recording what it did.
+    ({List<String> order, Future<void> done, List<int> waits}) handOff({
+      required Future<bool> Function() untilReleased,
+      LiveSyncStopOutcome stop = LiveSyncStopOutcome.stopped,
+      bool Function() releaseSession = _released,
+      bool Function()? superseded,
+      void Function()? prompt,
+    }) {
+      final order = <String>[];
+      final waits = <int>[];
+      final done = MapShell.handOffMlsSession(
+        engineStop: Future.value(stop),
+        ownershipWrites: const [],
+        releaseSession: () {
+          order.add('release');
+          return releaseSession();
+        },
+        announce: ({required handedOff}) => order.add('announce:$handedOff'),
+        untilReleased: () {
+          waits.add(waits.length);
+          return untilReleased();
+        },
+        prompt: prompt ?? () => order.add('prompt'),
+        superseded: superseded ?? () => false,
+      );
+      return (order: order, done: done, waits: waits);
+    }
+
+    test('nothing while the session is held; one prompt the moment it is '
+        'free', () {
+      fakeAsync((async) {
+        final free = Completer<bool>();
+        final run = handOff(untilReleased: () => free.future);
+        var finished = false;
+        unawaited(run.done.then((_) => finished = true));
+        async.flushMicrotasks();
+
+        expect(run.waits, [0], reason: 'the wait starts behind the release');
+        expect(run.order, ['release', 'announce:true']);
+        expect(
+          finished,
+          isTrue,
+          reason: 'the rest of the pause is not held behind the wait',
+        );
+
+        async.elapse(kHandoffReleaseWait * 2);
+        expect(run.order, isNot(contains('prompt')));
+
+        final at = async.elapsed;
+        free.complete(true);
+        async.flushMicrotasks();
+        expect(run.order, ['release', 'announce:true', 'prompt']);
+        expect(async.elapsed, at, reason: 'no delay of its own on top');
+      });
+    });
+
+    test('a bound that passed sends none, and the notification still says '
+        'sharing', () async {
+      final run = handOff(untilReleased: () async => false);
+      await run.done;
+      await pumpEventQueue();
+
+      expect(run.order, [
+        'release',
+        'announce:true',
+      ], reason: "the service's own watchdog owns the first cycle now");
+    });
+
+    test('a wait that throws sends none', () async {
+      final run = handOff(
+        untilReleased: () => Future.error(StateError('registry unreadable')),
+      );
+      await run.done;
+      await pumpEventQueue();
+
+      expect(run.order, ['release', 'announce:true']);
+    });
+
+    test('a pause superseded while it waits sends none, and logs '
+        'nothing', () async {
+      final log = LogCapture.install();
+      final free = Completer<bool>();
+      var superseded = false;
+      final run = handOff(
+        untilReleased: () => free.future,
+        superseded: () => superseded,
+      );
+      await run.done;
+
+      superseded = true;
+      free.complete(true);
+      await pumpEventQueue();
+
+      expect(run.order, ['release', 'announce:true']);
+      expect(log.joined, isNot(contains('session free')));
+    });
+
+    test('a stop that did not drain neither waits nor prompts', () async {
+      final run = handOff(
+        untilReleased: () async => true,
+        stop: LiveSyncStopOutcome.stillHolding,
+      );
+      await run.done;
+      await pumpEventQueue();
+
+      expect(run.order, ['announce:false']);
+      expect(run.waits, isEmpty);
+    });
+
+    test('a release that throws neither waits nor prompts', () async {
+      final run = handOff(
+        untilReleased: () async => true,
+        releaseSession: () => throw StateError('release failed'),
+      );
+      await run.done;
+      await pumpEventQueue();
+
+      expect(run.order, ['release', 'announce:false']);
+      expect(run.waits, isEmpty);
+    });
+
+    test('pause, resume, pause, one release: one prompt', () async {
+      // Both hand-offs completed, and both wait on the same guard.
+      final free = Completer<bool>();
+      final shell = _Shell(binding, isIOS: false, backgroundSharing: true)
+        ..untilReleased = (() => free.future);
+      expect(await shell.resume(), isTrue);
+
+      await shell.pause();
+      expect(await shell.resume(), isTrue);
+      await shell.pause();
+      expect(shell.pauseLog, [
+        'stop:stopped',
+        'release',
+        'announce:true',
+        'stop:stopped',
+        'release',
+        'announce:true',
+      ]);
+
+      free.complete(true);
+      await pumpEventQueue();
+
+      expect(
+        shell.prompts,
+        1,
+        reason: 'the first pause was overtaken by the resume after it',
+      );
+    });
+
+    test('an open in flight at the release is waited out before the '
+        'registry is asked: no prompt until it settles, then one', () async {
+      // Read before that open acquires, the registry answers "free" for a
+      // guard about to be taken; the cycle prompted then finds it held and
+      // declines, and the open, refused at its adoption, gives it back with
+      // no prompt after. Here the open is held in its first step, and
+      // settles failing on this harness's missing identity.
+      final open = Completer<void>();
+      final reads = <Duration>[];
+      final service = NostrCircleService(
+        relayService: MockRelayService(),
+        dataDirectoryProvider: _DataDir(),
+        keyringInitializer: () => open.future,
+        isForegrounded: () => false,
+        waitForRelease: (_, bound) async {
+          reads.add(bound);
+          return true;
+        },
+      );
+      final opening = service.initialize();
+      final run = handOff(
+        untilReleased: () => MapShell.untilHandoffReleased(service),
+        // As `_releaseMlsSessionForHandoff`: the latch is the hand-off.
+        releaseSession: () {
+          service.releaseForHandoff();
+          return true;
+        },
+      );
+      await run.done;
+      await pumpEventQueue();
+
+      expect(run.order, ['release', 'announce:true']);
+      expect(reads, isEmpty, reason: 'the registry was asked mid-open');
+
+      open.complete();
+      await expectLater(opening, throwsA(isA<CircleServiceException>()));
+      await pumpEventQueue();
+
+      expect(reads, [kHandoffReleaseWait]);
+      expect(run.order, ['release', 'announce:true', 'prompt']);
+    });
+
+    test('a service that hands nothing over is never free', () async {
+      expect(await MapShell.untilHandoffReleased(MockCircleService()), isFalse);
+    });
+
+    test('its lines name nothing', () async {
+      const groupId =
+          '6e7d3f0a9b8c7d6e5f4a3b2c1d0e9f8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c3d2e1';
+      const dataDir = '/data/user/0/planted.example/app_flutter';
+      final log = LogCapture.install();
+
+      await handOff(
+        untilReleased: () => Future.error(StateError('$dataDir $groupId')),
+      ).done;
+      await handOff(
+        untilReleased: () async => true,
+        prompt: () => throw StateError('$groupId $dataDir'),
+      ).done;
+      await pumpEventQueue();
+
+      log
+        ..assertContains('[MapShell] handoff: session free=false')
+        ..assertContains('[MapShell] handoff: session free=true')
+        ..assertContains('[MapShell] handoff prompt failed: StateError')
+        ..assertNoNeedles([groupId, dataDir, 'planted']);
     });
   });
 
@@ -768,9 +1019,10 @@ void main() {
       expect(
         shell.pauseLog,
         ['stop:stopped', 'stop:stopped', 'release', 'announce:true'],
-        reason: 'the paused signal rides the announcement: two of them start '
-            "the service's cycle twice",
+        reason: 'the prompt follows the hand-off: two of them start the '
+            "service's cycle twice",
       );
+      expect(shell.prompts, 1);
       expect(slow.stopCalls, 1, reason: 'the second stop joined the first');
       expect(shell.engines, hasLength(1));
       expect(shell.service.isRunning, isFalse);

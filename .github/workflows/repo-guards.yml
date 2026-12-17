@@ -2623,6 +2623,17 @@ jobs:
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         run: bash tooling/e2e/ci/location-ready-lib.sh --self-test
 
+      # The proof B1's and B3's `fail()` turn into rc 75: only a changed pid or
+      # a higher start count is a system_server restart, an unreadable read
+      # proves nothing, and the markers are named, never their lines. Its reads
+      # over a stub adb: a running system_server is read once with no wait, a
+      # restarted one once it has a pid, and a pid that never comes and a hung
+      # adb are bounded and still return. Its fixture count is pinned by
+      # equality.
+      - name: E2E harness self-test (system_server restart proof)
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash tooling/e2e/ci/system-server-lib.sh --self-test
+
       # The inner deadline itself. Its critical fixture is exit-code
       # PASS-THROUGH: if a genuine test failure were ever reported as 124,
       # run-relay-management.sh's timeout-only retry would start retrying
@@ -2656,6 +2667,10 @@ jobs:
       - name: E2E harness self-test (Android resume lane)
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         run: bash tooling/e2e/ci/run-android-resume.sh --self-test
+
+      - name: E2E harness self-test (Android resume lane, stop job)
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash tooling/e2e/ci/run-android-resume-stop.sh --self-test
 
       # The in-guest app egress gate on e2e-android, against a stubbed adb and
       # guest: each verdict and each way the gate itself can break, and the
@@ -2759,7 +2774,8 @@ jobs:
       # where a NEIGHBOURING permission is granted while ours is not (a bare
       # `granted=true` grep would report the location permission as held). If
       # either rots, the lane goes green on a chain that never carried a real
-      # GPS fix.
+      # GPS fix. Its `fail()` runs end to end: rc 75 only on a proved
+      # system_server restart across the drive, read before and after it.
       - name: E2E harness self-test (real-GPS oracle predicates)
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         run: bash tooling/e2e/ci/run-b3-real-gps.sh --self-test
@@ -2772,7 +2788,12 @@ jobs:
       # first, the lane would bless the silent-failure defect it exists to find.
       # Two more pin the vacuity routes: a zero baseline (it never published, so
       # "it stopped" is meaningless) and an error surface that was already up
-      # before the toggle.
+      # before the toggle. The lane's guest-network gates run over a stub adb:
+      # a guest that never settles, or never connects to the relay, is rc 75
+      # with no drive, adb noise is no connect, and a guest with no probe, or
+      # one that failed without a connect error, drives, warned. The probe
+      # shell itself runs under sh against a fake nc, and the relay URL guard
+      # refuses anything but ws://<IPv4>:<port>.
       - name: E2E harness self-test (provider-toggle oracle)
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         run: bash tooling/e2e/ci/run-b6-location-provider-toggle.sh --self-test

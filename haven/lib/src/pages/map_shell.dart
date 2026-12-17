@@ -52,7 +52,7 @@ import 'package:haven/src/services/identity_service.dart' show Identity;
 import 'package:haven/src/services/live_sync_resubscriber.dart';
 import 'package:haven/src/services/location_service.dart';
 import 'package:haven/src/services/mls_session_handover.dart'
-    show appIsResumed, kHandoffEndWait;
+    show appIsResumed, kHandoffEndWait, kHandoffReleaseWait;
 import 'package:haven/src/services/network_change_reconnector.dart';
 import 'package:haven/src/services/network_change_source.dart';
 import 'package:haven/src/services/nostr_circle_service.dart';
@@ -562,7 +562,8 @@ class MapShell extends ConsumerStatefulWidget {
   }) => !(isIOS && lifecycle == AppLifecycleState.detached);
 
   /// Hands this isolate's MLS session to the Android foreground service at a
-  /// pause, and tells [announce] whether it did.
+  /// pause, tells [announce] whether it did, and [prompt]s the service's first
+  /// cycle once the session is free.
   ///
   /// [engineStop] is the pause's stop of the live-sync engine, issued as the
   /// pause's first act: a claimed session must not outlive the pause by
@@ -617,6 +618,16 @@ class MapShell extends ConsumerStatefulWidget {
   /// it opened, and one that starts after it sees the handoff and waits for
   /// the resume to end it.
   ///
+  /// [prompt] starts the service's cycle now instead of at its next watchdog
+  /// tick, and only behind a hand-off that happened: a declined one means
+  /// this isolate still holds the guard. Not at the release either: a call
+  /// already sent on the released handle keeps the guard until it returns,
+  /// and a cycle prompted before then finds it held, declines (this isolate
+  /// is alive) and leaves sharing to the watchdog. So it waits for
+  /// [untilReleased] — detached, so the rest of the pause is not held behind
+  /// it — and sends nothing when that answers `false`: past its bound the
+  /// watchdog has already looked.
+  ///
   /// Never throws: the framework dispatches the pause without awaiting it,
   /// and the service's own reclaim is the fallback.
   ///
@@ -628,6 +639,8 @@ class MapShell extends ConsumerStatefulWidget {
     required List<Future<void> Function()> ownershipWrites,
     required bool Function() releaseSession,
     required void Function({required bool handedOff}) announce,
+    required Future<bool> Function() untilReleased,
+    required void Function() prompt,
     required bool Function() superseded,
     Future<void>? grace,
     Future<void> Function()? untilSaved,
@@ -657,11 +670,49 @@ class MapShell extends ConsumerStatefulWidget {
     try {
       announce(handedOff: handedOff);
     } on Object catch (e) {
-      // It posts a notification and signals the service, synchronously: a
-      // throw here escaped the pause and skipped the rest of it.
+      // It posts a notification, synchronously: a throw here escaped the
+      // pause and skipped the rest of it.
       debugPrint('[MapShell] handoff announce failed: ${e.runtimeType}');
     }
+    if (handedOff) {
+      unawaited(
+        _promptWhenSessionFree(
+          untilReleased: untilReleased,
+          superseded: superseded,
+          prompt: prompt,
+        ),
+      );
+    }
   }
+
+  /// The tail of [handOffMlsSession]: [prompt] once [untilReleased] answers
+  /// that the session is free, unless the pause was superseded meanwhile.
+  /// Never throws: nothing awaits it.
+  static Future<void> _promptWhenSessionFree({
+    required Future<bool> Function() untilReleased,
+    required bool Function() superseded,
+    required void Function() prompt,
+  }) async {
+    final free = await Future.sync(
+      untilReleased,
+    ).catchError((Object _) => false);
+    if (superseded()) return;
+    debugPrint('[MapShell] handoff: session free=$free');
+    if (!free) return;
+    try {
+      prompt();
+    } on Object catch (e) {
+      debugPrint('[MapShell] handoff prompt failed: ${e.runtimeType}');
+    }
+  }
+
+  /// Whether the session a pause released is free within
+  /// [kHandoffReleaseWait]; `false` for a service that hands nothing over.
+  @visibleForTesting
+  static Future<bool> untilHandoffReleased(CircleService service) =>
+      service is NostrCircleService
+      ? service.untilSessionReleased(within: kHandoffReleaseWait)
+      : Future.value(false);
 
   /// Runs one of the platform writes that tell the foreground service who
   /// owns publishing — the pause's two, and the resume's one. Never throws.
@@ -2197,12 +2248,15 @@ class _MapShellState extends ConsumerState<MapShell>
     required List<Future<void> Function()> ownershipWrites,
     required bool Function() superseded,
     required void Function({required bool handedOff}) announce,
+    required void Function() prompt,
     required Future<void>? grace,
   }) => MapShell.handOffMlsSession(
     engineStop: engineStop,
     ownershipWrites: ownershipWrites,
     releaseSession: () => _releaseMlsSessionForHandoff(circleService),
     announce: announce,
+    untilReleased: () => MapShell.untilHandoffReleased(circleService),
+    prompt: prompt,
     superseded: superseded,
     grace: grace,
     untilSaved: () => _excursions.saved,
@@ -2767,16 +2821,11 @@ class _MapShellState extends ConsumerState<MapShell>
                   : l10n.fgsNotificationPaused,
             ),
           );
-          if (handedOff) {
-            // Prompt the service to start its first cycle now instead of at
-            // its next watchdog tick. Only on a handoff that COMPLETED: a
-            // declined one means the bounded stop timed out and this isolate
-            // still holds the Rule-14 guard, so signalling would move the
-            // service's reclaim probe from "≤ 72 s later" to "now, while that
-            // stop may still be unwinding".
-            BackgroundLocationManager.signalTask(kForegroundPausedSignal);
-          }
         },
+        // Sent only behind a completed hand-off, once the released session is
+        // free; see [MapShell.handOffMlsSession].
+        prompt: () =>
+            BackgroundLocationManager.signalTask(kForegroundPausedSignal),
       );
       if (turn != _lifecycleTurn) return;
     } else if (Platform.isIOS) {
