@@ -8,9 +8,19 @@
 // rather than a re-typed literal, matching the wiring-only pattern in
 // `publish_decorrelation_wiring_test.dart`. It matches identifiers, never
 // prose, so a comment rewrite cannot satisfy or break it.
+//
+// The start-up call is also pinned to how it is scheduled: handed to
+// `runAfterFirstFrame`, which runs it after the first frame and, with no
+// frame, at a bound (`test/utils/after_first_frame_test.dart`). Called bare
+// it would run beside the work that draws the first frame; handed to a
+// frame callback alone it would never run in a process that draws none, and
+// this call is what enforces the retention there.
 
 import 'dart:io';
 
+import 'package:analyzer/dart/analysis/utilities.dart';
+import 'package:analyzer/dart/ast/ast.dart';
+import 'package:analyzer/dart/ast/visitor.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 String _read(String relativePath) {
@@ -31,7 +41,62 @@ String _codeOnly(String source) => source
     .where((line) => !line.trimLeft().startsWith('//'))
     .join('\n');
 
+/// The name of the nearest call each `tileCacheEvict(...)` in [source] is an
+/// argument of, however deeply — `null` for one that is no call's argument.
+List<String?> _evictionSchedulers(String source) {
+  final visitor = _EvictionCalls();
+  parseString(content: source).unit.accept(visitor);
+  return visitor.schedulers;
+}
+
+class _EvictionCalls extends RecursiveAstVisitor<void> {
+  final List<String?> schedulers = [];
+
+  @override
+  void visitMethodInvocation(MethodInvocation node) {
+    if (node.methodName.name == 'tileCacheEvict') {
+      schedulers.add(_enclosingCall(node));
+    }
+    super.visitMethodInvocation(node);
+  }
+
+  /// Chained calls on the eviction's own result (`.catchError`) and wrappers
+  /// that only mark it unawaited are looked through.
+  String? _enclosingCall(AstNode node) {
+    for (var up = node.parent; up != null; up = up.parent) {
+      if (up is! ArgumentList) continue;
+      final call = up.parent;
+      if (call is! MethodInvocation) continue;
+      if (call.methodName.name == 'unawaited') continue;
+      return call.methodName.name;
+    }
+    return null;
+  }
+}
+
 void main() {
+  group('the start-up eviction waits for the first frame, or its bound', () {
+    test('the detector names the call an eviction is handed to', () {
+      expect(
+        _evictionSchedulers('''
+void a() {
+  unawaited(tileCacheEvict(maxBytes: 1).catchError((Object _) => 0));
+}
+void b() {
+  later(() => unawaited(tileCacheEvict(maxBytes: 1).catchError((_) => 0)));
+}
+'''),
+        [null, 'later'],
+      );
+    });
+
+    test('lib/main.dart hands its one eviction to runAfterFirstFrame', () {
+      expect(_evictionSchedulers(_read('lib/main.dart')), [
+        'runAfterFirstFrame',
+      ]);
+    });
+  });
+
   group('tile eviction call sites pass the named retention constants', () {
     for (final path in [
       'lib/main.dart',

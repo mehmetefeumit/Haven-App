@@ -8,6 +8,12 @@
 /// Dart runtime. The safeguards that keep a wake privacy-safe and
 /// fork-safe, in gate order (docs/M7_BACKGROUND_SHARING.md D2 + A1):
 ///
+///   - **The user's Stop (native, owner-directed 2026-12-12):** ahead of
+///      every gate below, WorkManager's worker factory (`CatchupStopGate.kt`)
+///      declines the wake before any engine starts once the user stopped
+///      Haven, or wherever Haven cannot tell, and a latched verdict cancels
+///      the task; [armBackgroundCatchup] registers it again at the next
+///      start of the sharing task.
 ///   0. **Compile-time flag (rollback gate, A1):** `backgroundCatchupEnabled`
 ///      is re-checked FIRST on every wake, so flipping the const back to
 ///      `false` re-inerts even devices that already hold a live JobScheduler
@@ -45,8 +51,10 @@
 /// `backgroundCatchupEnabled == true` (compile-time const in
 /// `live_sync_provider.dart`, flipped at M7-E — see
 /// `docs/M7_BACKGROUND_SHARING.md`). [registerBackgroundCatchup] registers the
-/// ~15-min WorkManager periodic task from the FGS enable path, and each wake
-/// runs [_runCatchupViaWorkerBootstrap] when every gate passes.
+/// ~15-min WorkManager periodic task from the FGS enable path, and
+/// [armBackgroundCatchup] again at every start of the sharing task the
+/// system-start gate lets run; each wake runs [_runCatchupViaWorkerBootstrap]
+/// when every gate passes.
 ///
 /// **Rollback = flip the const back to `false`** (plan §7): registration
 /// stops, and gate 0 above makes every already-queued wake a clean no-op.
@@ -76,13 +84,12 @@ library;
 // plugin implementations in the headless isolate so SharedPreferences,
 // flutter_secure_storage, flutter_foreground_task, etc. are accessible.
 import 'dart:convert' show base64Decode;
-import 'dart:io' show Platform;
+import 'dart:io' show Directory, File, FileSystemException, Platform;
 import 'dart:ui' show DartPluginRegistrant, PlatformDispatcher;
 
 import 'package:flutter/foundation.dart' show kReleaseMode;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_foreground_task/flutter_foreground_task.dart';
-import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:haven/src/constants/location.dart';
 import 'package:haven/src/providers/live_sync_provider.dart';
 import 'package:haven/src/rust/api.dart';
@@ -90,6 +97,7 @@ import 'package:haven/src/rust/frb_generated.dart';
 import 'package:haven/src/services/fresh_secret.dart';
 import 'package:haven/src/services/background_location_manager.dart';
 import 'package:haven/src/services/catchup_service.dart';
+import 'package:haven/src/services/identity_secure_storage.dart';
 import 'package:haven/src/services/leaver_backstop.dart';
 import 'package:haven/src/services/nostr_relay_service.dart';
 import 'package:haven/src/services/pending_mls_wipe_service.dart';
@@ -164,22 +172,6 @@ const String kCatchupWorkerBootstrapOkMarker = '[CatchupWorker] bootstrap ok';
 /// deadline= relayErrors=`) — bucketed counters only, never content.
 const String kCatchupWorkerSweepCompletePrefix =
     '[CatchupWorker] sweep complete:';
-
-// ---------------------------------------------------------------------------
-// Identity access (mirrors background_location_task.dart — the FGS template)
-// ---------------------------------------------------------------------------
-
-/// Secure storage for reading the identity. MUST mirror the FGS template
-/// (`background_location_task.dart`) so a background wake can read the key
-/// under the same iOS accessibility class (harmless on Android).
-const FlutterSecureStorage _secureStorage = FlutterSecureStorage(
-  iOptions: IOSOptions(
-    accessibility: KeychainAccessibility.first_unlock_this_device,
-  ),
-);
-
-/// Storage key of the Nostr identity (must match the foreground providers).
-const String _kIdentityStorageKey = 'haven.nostr.identity';
 
 // ---------------------------------------------------------------------------
 // Testable inner logic
@@ -370,8 +362,9 @@ Future<bool> runBackgroundCatchupTask({
 ///      setup before the task body runs.
 ///   3. Run the gate chain via [runBackgroundCatchupTask] (flag → consent →
 ///      pending-wipe → FGS-alive → foreground-active → sweep).
-///   4. `Workmanager().executeTask(...)` — bridges the Dart task body back
-///      to WorkManager's native side to signal completion.
+///   4. [executeWakeTask] — `Workmanager().executeTask(...)`, which bridges
+///      the Dart task body back to WorkManager's native side to signal
+///      completion, then deletes the plugin's wake-time file.
 ///
 /// Steps 1–2 happen BEFORE `executeTask` so the SharedPreferences channel
 /// and flutter_foreground_task channel are ready by the time the task body
@@ -403,9 +396,28 @@ void callbackDispatcher() {
   DartPluginRegistrant.ensureInitialized();
 
   // (3+4) Execute the task body.
-  Workmanager().executeTask(
-    (taskName, inputData) => runBackgroundCatchupWake(),
-  );
+  executeWakeTask((taskName, inputData) => runBackgroundCatchupWake());
+}
+
+/// The file workmanager (0.9.0+4 and later) writes, with the local time, under
+/// the isolate's temp directory (`code_cache/` on Android) at every
+/// `executeTask`. Nothing reads it, and when each wake ran is not Haven's to
+/// keep on disk, so [executeWakeTask] deletes it.
+const String _kWorkmanagerWakeFile = 'wm_execute_task_marker';
+
+/// `Workmanager().executeTask(handler)` for every WorkManager dispatcher,
+/// production and CI alike, followed by deleting [_kWorkmanagerWakeFile].
+///
+/// The plugin writes the file synchronously before its first `await`, so it
+/// exists once `executeTask` returns and the delete cannot race it. Nothing is
+/// logged: a missing file is the outcome wanted.
+void executeWakeTask(BackgroundTaskHandler handler) {
+  Workmanager().executeTask(handler);
+  try {
+    File('${Directory.systemTemp.path}/$_kWorkmanagerWakeFile').deleteSync();
+  } on FileSystemException {
+    // Already absent: the plugin swallows a failed write.
+  }
 }
 
 /// The production wake body: the gate chain of [runBackgroundCatchupTask]
@@ -542,7 +554,7 @@ Future<void> _runCatchupViaWorkerBootstrap() async {
   //    leaves this block.
   String? pubkeyHex;
   final identityManager = await NostrIdentityManager.newInstance();
-  final storedBytes = await _secureStorage.read(key: _kIdentityStorageKey);
+  final storedBytes = await identitySecureStorage.read(key: identityStorageKey);
   if (storedBytes != null) {
     final bytes = base64Decode(storedBytes);
     try {
@@ -699,19 +711,39 @@ Future<void> registerBackgroundCatchup() async {
 
   await Workmanager().initialize(callbackDispatcher);
 
-  await Workmanager().registerPeriodicTask(
-    kBackgroundCatchupTaskName,
-    kBackgroundCatchupTaskName,
-    // 15 min is the Android minimum; passing the Duration explicitly is
-    // equivalent to passing null (defaults to 15 min) but more explicit.
-    frequency: const Duration(minutes: 15),
-    existingWorkPolicy: ExistingPeriodicWorkPolicy.keep,
-    constraints: Constraints(
-      networkType: NetworkType.connected,
-      requiresBatteryNotLow: true,
-    ),
-  );
+  await _registerCatchupTask();
 }
+
+/// Re-registers the catch-up task without `Workmanager().initialize`, from
+/// every start of the sharing task: a catch-up run that reads the user's Stop
+/// cancels it, and [registerBackgroundCatchup] may not run again in the UI
+/// isolate, so a task start must re-arm it as it re-arms the watchdog.
+///
+/// Never initializes: the plugin reads the dispatcher handle the UI isolate
+/// stored, and overwriting it from here would replace the
+/// `e2e-background-catchup` lane's own dispatcher. [catchupEnabled] and
+/// [isAndroid] are test seams.
+Future<void> armBackgroundCatchup({
+  bool catchupEnabled = backgroundCatchupEnabled,
+  bool? isAndroid,
+}) async {
+  if (!catchupEnabled) return;
+  if (!(isAndroid ?? Platform.isAndroid)) return;
+  await _registerCatchupTask();
+}
+
+Future<void> _registerCatchupTask() => Workmanager().registerPeriodicTask(
+  kBackgroundCatchupTaskName,
+  kBackgroundCatchupTaskName,
+  // 15 min is the Android minimum; passing the Duration explicitly is
+  // equivalent to passing null (defaults to 15 min) but more explicit.
+  frequency: const Duration(minutes: 15),
+  existingWorkPolicy: ExistingPeriodicWorkPolicy.keep,
+  constraints: Constraints(
+    networkType: NetworkType.connected,
+    requiresBatteryNotLow: true,
+  ),
+);
 
 /// Cancels the WorkManager periodic catch-up task.
 ///

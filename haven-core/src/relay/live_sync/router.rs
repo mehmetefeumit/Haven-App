@@ -74,6 +74,13 @@ impl Router {
         }
     }
 
+    /// Every registration: its relay, its REQ, and what the REQ is for.
+    pub fn entries(&self) -> impl Iterator<Item = (&str, &SubscriptionId, &SubCtx)> {
+        self.subs
+            .iter()
+            .map(|((relay, sub_id), ctx)| (relay.as_str(), sub_id, ctx))
+    }
+
     /// Looks up the context for an incoming event.
     #[must_use]
     pub fn lookup(&self, relay_url: &str, sub_id: &SubscriptionId) -> Option<&SubCtx> {

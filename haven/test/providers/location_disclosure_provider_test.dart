@@ -14,6 +14,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:haven/l10n/app_localizations.dart';
 import 'package:haven/src/constants/location.dart';
 import 'package:haven/src/providers/location_disclosure_provider.dart';
+import 'package:haven/src/services/android_background_location.dart';
 import 'package:haven/src/test_keys.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -26,8 +27,14 @@ void main() {
   Widget buildHost({
     required bool includeBackground,
     required ValueNotifier<bool?> result,
+    bool isIOS = false,
   }) {
     return ProviderScope(
+      overrides: [
+        locationDisclosureControllerProvider.overrideWith(
+          (_) => LocationDisclosureController(isIOS: isIOS),
+        ),
+      ],
       child: MaterialApp(
         // The disclosure dialog reads its copy through AppLocalizations since
         // the strings moved out of hard-coded Dart, so the harness must supply
@@ -297,4 +304,632 @@ void main() {
       },
     );
   });
+
+  group('versioned background consent (OD-R3)', () {
+    test('backgroundResumeDisclosureAccepted needs both disclosures at the '
+        'current version; anything missing is a refusal', () {
+      for (final isIOS in [false, true]) {
+        final current = resumeDisclosureVersion(isIOS: isIOS);
+        bool accepted(bool? fg, bool? bg, int? version) =>
+            backgroundResumeDisclosureAccepted(
+              foregroundAccepted: fg,
+              backgroundAccepted: bg,
+              acceptedVersion: version,
+              isIOS: isIOS,
+            );
+        final on = isIOS ? 'iPhone' : 'Android';
+        expect(accepted(null, null, null), isFalse, reason: on);
+        expect(accepted(true, true, null), isFalse, reason: '$on: v1');
+        expect(accepted(true, true, 1), isFalse, reason: on);
+        expect(accepted(true, true, current - 1), isFalse, reason: on);
+        expect(accepted(true, true, current), isTrue, reason: on);
+        expect(accepted(true, true, current + 1), isTrue, reason: on);
+        expect(accepted(false, true, current), isFalse, reason: on);
+        expect(accepted(true, false, current), isFalse, reason: on);
+        expect(accepted(null, true, current), isFalse, reason: on);
+      }
+    });
+
+    test('a version-2 acceptance resumes on Android, never on iPhone', () {
+      // Version 3 told iPhone users that sharing can start again without
+      // movement (owner decision D4); Android's text and behaviour did not
+      // change, so its users are not asked again.
+      expect(kAndroidBackgroundDisclosureVersion, 2);
+      expect(kBackgroundDisclosureVersion, 3);
+      expect(resumeDisclosureVersion(isIOS: true), kBackgroundDisclosureVersion);
+      expect(
+        resumeDisclosureVersion(isIOS: false),
+        kAndroidBackgroundDisclosureVersion,
+      );
+      bool v2(bool isIOS) => backgroundResumeDisclosureAccepted(
+        foregroundAccepted: true,
+        backgroundAccepted: true,
+        acceptedVersion: 2,
+        isIOS: isIOS,
+      );
+      expect(v2(true), isFalse, reason: 'iPhone resumed on version-2 consent');
+      expect(v2(false), isTrue, reason: 'Android re-asked for unchanged text');
+    });
+
+    testWidgets('accepting the background disclosure records the current '
+        'version and the prompted version', (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      final result = ValueNotifier<bool?>(null);
+      await tester.pumpWidget(
+        buildHost(includeBackground: true, result: result),
+      );
+      await tester.tap(find.text('Trigger'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(WidgetKeys.locationDisclosureAgree));
+      await tester.pumpAndSettle();
+
+      final prefs = await SharedPreferences.getInstance();
+      expect(
+        prefs.getInt(kLocationDisclosureBackgroundVersionKey),
+        kBackgroundDisclosureVersion,
+      );
+      expect(
+        prefs.getInt(kLocationDisclosureBackgroundPromptedVersionKey),
+        kBackgroundDisclosureVersion,
+      );
+      expect(backgroundResumeDisclosureAcceptedIn(prefs), isTrue);
+    });
+
+    testWidgets('an older background acceptance re-shows the dialog when '
+        'background sharing is turned on again', (tester) async {
+      SharedPreferences.setMockInitialValues({
+        kLocationDisclosureAcceptedKey: true,
+        kLocationDisclosureBackgroundAcceptedKey: true,
+      });
+      final result = ValueNotifier<bool?>(null);
+      await tester.pumpWidget(
+        buildHost(includeBackground: true, result: result),
+      );
+      await tester.tap(find.text('Trigger'));
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(WidgetKeys.locationDisclosureAgree),
+        findsOneWidget,
+        reason: 'a v1 acceptance passed as consent to the v2 text',
+      );
+      await tester.tap(find.byKey(WidgetKeys.locationDisclosureAgree));
+      await tester.pumpAndSettle();
+      final prefs = await SharedPreferences.getInstance();
+      expect(backgroundResumeDisclosureAcceptedIn(prefs), isTrue);
+    });
+
+    testWidgets('a current background acceptance is not asked again', (
+      tester,
+    ) async {
+      SharedPreferences.setMockInitialValues({
+        kLocationDisclosureAcceptedKey: true,
+        kLocationDisclosureBackgroundAcceptedKey: true,
+        kLocationDisclosureBackgroundVersionKey: kBackgroundDisclosureVersion,
+      });
+      final result = ValueNotifier<bool?>(null);
+      await tester.pumpWidget(
+        buildHost(includeBackground: true, result: result),
+      );
+      await tester.tap(find.text('Trigger'));
+      await tester.pump();
+      await tester.pump();
+      expect(find.byKey(WidgetKeys.locationDisclosureAgree), findsNothing);
+      expect(result.value, isTrue);
+    });
+
+    testWidgets('a version-2 acceptance is asked again on iPhone, in the '
+        'iPhone text, and Agree records the current version', (tester) async {
+      SharedPreferences.setMockInitialValues({
+        kLocationDisclosureAcceptedKey: true,
+        kLocationDisclosureBackgroundAcceptedKey: true,
+        kLocationDisclosureBackgroundVersionKey: 2,
+      });
+      final en = await AppLocalizations.delegate.load(const Locale('en'));
+      final result = ValueNotifier<bool?>(null);
+      await tester.pumpWidget(
+        buildHost(includeBackground: true, result: result, isIOS: true),
+      );
+      await tester.tap(find.text('Trigger'));
+      await tester.pumpAndSettle();
+      expect(
+        find.text(en.locationDisclosureBackgroundIos),
+        findsOneWidget,
+        reason: 'version-2 consent passed for sharing that starts again '
+            'without movement',
+      );
+      await tester.tap(find.byKey(WidgetKeys.locationDisclosureAgree));
+      await tester.pumpAndSettle();
+      final prefs = await SharedPreferences.getInstance();
+      expect(
+        prefs.getInt(kLocationDisclosureBackgroundVersionKey),
+        kBackgroundDisclosureVersion,
+      );
+      expect(backgroundResumeDisclosureAcceptedIn(prefs, isIOS: true), isTrue);
+    });
+
+    testWidgets('a version-2 acceptance is not asked again on Android', (
+      tester,
+    ) async {
+      SharedPreferences.setMockInitialValues({
+        kLocationDisclosureAcceptedKey: true,
+        kLocationDisclosureBackgroundAcceptedKey: true,
+        kLocationDisclosureBackgroundVersionKey: 2,
+      });
+      final result = ValueNotifier<bool?>(null);
+      await tester.pumpWidget(
+        buildHost(includeBackground: true, result: result),
+      );
+      await tester.tap(find.text('Trigger'));
+      await tester.pump();
+      await tester.pump();
+      expect(find.byKey(WidgetKeys.locationDisclosureAgree), findsNothing);
+      expect(result.value, isTrue);
+    });
+  });
+
+  group('reconfirmBackgroundIfOwed', () {
+    const updateLeadFragment = 'Background sharing has changed since you';
+    final v1SharingOn = <String, Object>{
+      kBackgroundSharingKey: true,
+      kLocationDisclosureAcceptedKey: true,
+      kLocationDisclosureBackgroundAcceptedKey: true,
+    };
+
+    Widget host(
+      ValueNotifier<bool?> result, {
+      bool force = false,
+      bool isIOS = false,
+    }) =>
+        ProviderScope(
+          overrides: [
+            locationDisclosureControllerProvider.overrideWith(
+              (_) => LocationDisclosureController(isIOS: isIOS),
+            ),
+          ],
+          child: MaterialApp(
+            localizationsDelegates: AppLocalizations.localizationsDelegates,
+            supportedLocales: AppLocalizations.supportedLocales,
+            home: Scaffold(
+              body: Consumer(
+                builder: (context, ref, _) => ElevatedButton(
+                  onPressed: () async {
+                    result.value = await ref
+                        .read(locationDisclosureControllerProvider.notifier)
+                        .reconfirmBackgroundIfOwed(context, force: force);
+                  },
+                  child: const Text('Trigger'),
+                ),
+              ),
+            ),
+          ),
+        );
+
+    Future<void> trigger(WidgetTester tester) async {
+      await tester.tap(find.text('Trigger'));
+      await tester.pumpAndSettle();
+    }
+
+    testWidgets('shows the updated disclosure once to a sharing user with an '
+        'older acceptance; Not now records only that it was shown', (
+      tester,
+    ) async {
+      SharedPreferences.setMockInitialValues(v1SharingOn);
+      final result = ValueNotifier<bool?>(null);
+      await tester.pumpWidget(host(result));
+      await trigger(tester);
+      expect(find.textContaining(updateLeadFragment), findsOneWidget);
+
+      await tester.tap(find.byKey(WidgetKeys.locationDisclosureNotNow));
+      await tester.pumpAndSettle();
+      expect(result.value, isFalse);
+      final prefs = await SharedPreferences.getInstance();
+      expect(
+        prefs.getInt(kLocationDisclosureBackgroundPromptedVersionKey),
+        kBackgroundDisclosureVersion,
+      );
+      expect(prefs.getInt(kLocationDisclosureBackgroundVersionKey), isNull);
+      expect(
+        prefs.getBool(kBackgroundSharingKey),
+        isTrue,
+        reason: '"Not now" is not an opt-out of background sharing',
+      );
+      expect(prefs.getBool(kLocationDisclosureBackgroundAcceptedKey), isTrue);
+
+      result.value = true;
+      await trigger(tester);
+      expect(find.byKey(WidgetKeys.locationDisclosureAgree), findsNothing);
+      expect(result.value, isNull, reason: 'asked twice');
+    });
+
+    testWidgets('Agree records the current version', (tester) async {
+      SharedPreferences.setMockInitialValues(v1SharingOn);
+      final result = ValueNotifier<bool?>(null);
+      await tester.pumpWidget(host(result));
+      await trigger(tester);
+      await tester.tap(find.byKey(WidgetKeys.locationDisclosureAgree));
+      await tester.pumpAndSettle();
+
+      expect(result.value, isTrue);
+      final prefs = await SharedPreferences.getInstance();
+      expect(backgroundResumeDisclosureAcceptedIn(prefs), isTrue);
+    });
+
+    for (final (label, seed) in <(String, Map<String, Object>)>[
+      ('sharing off', {...v1SharingOn, kBackgroundSharingKey: false}),
+      (
+        'a current acceptance',
+        {
+          ...v1SharingOn,
+          kLocationDisclosureBackgroundVersionKey: kBackgroundDisclosureVersion,
+        },
+      ),
+      (
+        'already shown',
+        {
+          ...v1SharingOn,
+          kLocationDisclosureBackgroundPromptedVersionKey:
+              kBackgroundDisclosureVersion,
+        },
+      ),
+    ]) {
+      testWidgets('is not owed with $label', (tester) async {
+        SharedPreferences.setMockInitialValues(seed);
+        final result = ValueNotifier<bool?>(true);
+        await tester.pumpWidget(host(result));
+        await trigger(tester);
+        expect(find.byKey(WidgetKeys.locationDisclosureAgree), findsNothing);
+        expect(result.value, isNull);
+      });
+    }
+
+    testWidgets('an iPhone user at version 2 is shown the update once, though '
+        'version 2 was already shown; Agree records the current version', (
+      tester,
+    ) async {
+      SharedPreferences.setMockInitialValues({
+        ...v1SharingOn,
+        kLocationDisclosureBackgroundVersionKey: 2,
+        kLocationDisclosureBackgroundPromptedVersionKey: 2,
+      });
+      final en = await AppLocalizations.delegate.load(const Locale('en'));
+      final result = ValueNotifier<bool?>(null);
+      await tester.pumpWidget(host(result, isIOS: true));
+      await trigger(tester);
+      expect(find.textContaining(updateLeadFragment), findsOneWidget);
+      expect(find.text(en.locationDisclosureBackgroundIos), findsOneWidget);
+      await tester.tap(find.byKey(WidgetKeys.locationDisclosureAgree));
+      await tester.pumpAndSettle();
+
+      expect(result.value, isTrue);
+      final prefs = await SharedPreferences.getInstance();
+      expect(
+        prefs.getInt(kLocationDisclosureBackgroundVersionKey),
+        kBackgroundDisclosureVersion,
+      );
+      expect(backgroundResumeDisclosureAcceptedIn(prefs, isIOS: true), isTrue);
+
+      result.value = true;
+      await trigger(tester);
+      expect(result.value, isNull, reason: 'asked twice');
+    });
+
+    testWidgets('an Android user at version 2 is owed nothing', (tester) async {
+      SharedPreferences.setMockInitialValues({
+        ...v1SharingOn,
+        kLocationDisclosureBackgroundVersionKey: 2,
+        kLocationDisclosureBackgroundPromptedVersionKey: 2,
+      });
+      final result = ValueNotifier<bool?>(true);
+      await tester.pumpWidget(host(result));
+      await trigger(tester);
+      expect(find.byKey(WidgetKeys.locationDisclosureAgree), findsNothing);
+      expect(result.value, isNull);
+    });
+
+    testWidgets('force re-asks a user who already chose Not now (the '
+        'settings advisory)', (tester) async {
+      SharedPreferences.setMockInitialValues({
+        ...v1SharingOn,
+        kLocationDisclosureBackgroundPromptedVersionKey:
+            kBackgroundDisclosureVersion,
+      });
+      final result = ValueNotifier<bool?>(null);
+      await tester.pumpWidget(host(result, force: true));
+      await trigger(tester);
+      expect(find.textContaining(updateLeadFragment), findsOneWidget);
+    });
+  });
+
+  group('the foreground consent step (R-3)', () {
+    const missing = BackgroundLocationStatus(
+      required: true,
+      granted: false,
+      optionLabel: 'Allow all the time',
+    );
+    const granted = BackgroundLocationStatus(required: true, granted: true);
+
+    ForegroundConsentStep due({
+      bool sharingOn = true,
+      int version = 1,
+      int prompted = 0,
+      BackgroundLocationStatus allTime = missing,
+      bool allTimePrompted = false,
+      bool isIOS = false,
+    }) => foregroundConsentStepDue(
+      sharingOn: sharingOn,
+      backgroundAccepted: true,
+      acceptedVersion: version,
+      promptedVersion: prompted,
+      allTime: allTime,
+      allTimePrompted: allTimePrompted,
+      isIOS: isIOS,
+    );
+
+    const v2 = kAndroidBackgroundDisclosureVersion;
+
+    test('the re-confirm wins, carrying the all-time step where it is '
+        'missing; the all-time step alone only at the current version', () {
+      expect(due(), ForegroundConsentStep.reconfirmWithAllTime);
+      expect(due(allTime: granted), ForegroundConsentStep.reconfirm);
+      expect(
+        due(allTime: BackgroundLocationStatus.notRequired),
+        ForegroundConsentStep.reconfirm,
+      );
+      expect(
+        due(prompted: v2),
+        ForegroundConsentStep.none,
+        reason: 'an older acceptance is never asked for "all the time"',
+      );
+      expect(due(version: v2), ForegroundConsentStep.allTime);
+      expect(due(version: v2, allTimePrompted: true), ForegroundConsentStep.none);
+      expect(due(version: v2, allTime: granted), ForegroundConsentStep.none);
+      expect(due(sharingOn: false), ForegroundConsentStep.none);
+    });
+
+    test('on iPhone a version-2 acceptance owes the re-confirm once; the '
+        'current version owes nothing', () {
+      const notRequired = BackgroundLocationStatus.notRequired;
+      ForegroundConsentStep ios({required int version, int prompted = 0}) =>
+          due(
+            version: version,
+            prompted: prompted,
+            allTime: notRequired,
+            isIOS: true,
+          );
+      expect(ios(version: 2, prompted: 2), ForegroundConsentStep.reconfirm);
+      expect(
+        ios(version: 2, prompted: kBackgroundDisclosureVersion),
+        ForegroundConsentStep.none,
+        reason: 'asked again after Not now',
+      );
+      expect(
+        ios(version: kBackgroundDisclosureVersion),
+        ForegroundConsentStep.none,
+      );
+      expect(
+        due(version: 2, prompted: 2, allTime: notRequired),
+        ForegroundConsentStep.none,
+        reason: 'Android re-asked for a text that did not change',
+      );
+    });
+
+    late _FakeAllTime allTime;
+    late List<bool> resumedReads;
+
+    Widget host(ValueNotifier<bool?> result) => ProviderScope(
+      child: MaterialApp(
+        localizationsDelegates: AppLocalizations.localizationsDelegates,
+        supportedLocales: AppLocalizations.supportedLocales,
+        home: Scaffold(
+          body: Consumer(
+            builder: (context, ref, _) => ElevatedButton(
+              onPressed: () async {
+                result.value = await ref
+                    .read(locationDisclosureControllerProvider.notifier)
+                    .runForegroundConsentStep(
+                      context,
+                      allTime: allTime,
+                      isResumed: () {
+                        resumedReads.add(true);
+                        return true;
+                      },
+                    );
+              },
+              child: const Text('Step'),
+            ),
+          ),
+        ),
+      ),
+    );
+
+    Future<void> step(WidgetTester tester) async {
+      await tester.tap(find.text('Step'));
+      await tester.pumpAndSettle();
+    }
+
+    const leadFragment = 'Background sharing has changed since you';
+    const stepFragment = 'Next, on the screen Android opens';
+
+    setUp(() => resumedReads = []);
+
+    testWidgets('Android 11+ with an older acceptance: ONE dialog, carrying '
+        'the all-time step; Agree records the current version, then requests',
+        (tester) async {
+      SharedPreferences.setMockInitialValues({
+        kBackgroundSharingKey: true,
+        kLocationDisclosureAcceptedKey: true,
+        kLocationDisclosureBackgroundAcceptedKey: true,
+      });
+      allTime = _FakeAllTime(missing, grantOnRequest: true);
+      final result = ValueNotifier<bool?>(null);
+      await tester.pumpWidget(host(result));
+      await step(tester);
+
+      expect(find.byType(AlertDialog), findsOneWidget);
+      expect(find.textContaining(leadFragment), findsOneWidget);
+      expect(find.textContaining(stepFragment), findsOneWidget);
+      await tester.tap(find.byKey(WidgetKeys.locationDisclosureAgree));
+      await tester.pumpAndSettle();
+
+      expect(find.byType(AlertDialog), findsNothing, reason: 'a 2nd dialog');
+      expect(allTime.requests, 1);
+      final prefs = await SharedPreferences.getInstance();
+      expect(
+        prefs.getInt(kLocationDisclosureBackgroundVersionKey),
+        kBackgroundDisclosureVersion,
+      );
+      expect(backgroundResumeDisclosureAcceptedIn(prefs), isTrue);
+      expect(prefs.getBool(kAndroidBackgroundLocationPromptedKey), isTrue);
+
+      await step(tester);
+      expect(find.byType(AlertDialog), findsNothing, reason: 'asked again');
+    });
+
+    testWidgets('Not now on the combined dialog requests nothing, and nothing '
+        'is asked again', (tester) async {
+      SharedPreferences.setMockInitialValues({
+        kBackgroundSharingKey: true,
+        kLocationDisclosureAcceptedKey: true,
+        kLocationDisclosureBackgroundAcceptedKey: true,
+      });
+      allTime = _FakeAllTime(missing);
+      final result = ValueNotifier<bool?>(null);
+      await tester.pumpWidget(host(result));
+      await step(tester);
+      await tester.tap(find.byKey(WidgetKeys.locationDisclosureNotNow));
+      await tester.pumpAndSettle();
+      expect(allTime.requests, 0);
+
+      await step(tester);
+      expect(find.byType(AlertDialog), findsNothing, reason: 're-nagged');
+    });
+
+    testWidgets('at the current version the all-time step alone is shown, '
+        'once, without the update lead', (tester) async {
+      SharedPreferences.setMockInitialValues({
+        kBackgroundSharingKey: true,
+        kLocationDisclosureAcceptedKey: true,
+        kLocationDisclosureBackgroundAcceptedKey: true,
+        kLocationDisclosureBackgroundVersionKey: v2,
+      });
+      allTime = _FakeAllTime(missing);
+      final result = ValueNotifier<bool?>(null);
+      await tester.pumpWidget(host(result));
+      await step(tester);
+      expect(find.textContaining(stepFragment), findsOneWidget);
+      expect(find.textContaining(leadFragment), findsNothing);
+      await tester.tap(find.byKey(WidgetKeys.locationDisclosureNotNow));
+      await tester.pumpAndSettle();
+      expect(allTime.requests, 0);
+
+      await step(tester);
+      expect(find.byType(AlertDialog), findsNothing, reason: 're-nagged');
+    });
+
+    testWidgets('when Android no longer shows its page, Agree opens app '
+        'settings instead of doing nothing', (tester) async {
+      SharedPreferences.setMockInitialValues({
+        kBackgroundSharingKey: true,
+        kLocationDisclosureAcceptedKey: true,
+        kLocationDisclosureBackgroundAcceptedKey: true,
+        kLocationDisclosureBackgroundVersionKey: v2,
+      });
+      allTime = _FakeAllTime(missing, shows: false);
+      final result = ValueNotifier<bool?>(null);
+      await tester.pumpWidget(host(result));
+      await step(tester);
+      await tester.tap(find.byKey(WidgetKeys.locationDisclosureAgree));
+      await tester.pumpAndSettle();
+      expect(allTime.requests, 1);
+      expect(allTime.settingsOpened, 1);
+    });
+
+    testWidgets('nothing is owed: no dialog and no permission read is shown', (
+      tester,
+    ) async {
+      SharedPreferences.setMockInitialValues({
+        kBackgroundSharingKey: true,
+        kLocationDisclosureAcceptedKey: true,
+        kLocationDisclosureBackgroundAcceptedKey: true,
+        kLocationDisclosureBackgroundVersionKey: v2,
+      });
+      allTime = _FakeAllTime(granted);
+      final result = ValueNotifier<bool?>(null);
+      await tester.pumpWidget(host(result));
+      await step(tester);
+      expect(find.byType(AlertDialog), findsNothing);
+      expect(result.value, isTrue);
+      expect(resumedReads, isEmpty, reason: 'nothing to show, nothing read');
+    });
+
+    testWidgets('an app that left the front shows nothing and owes the step',
+        (tester) async {
+      SharedPreferences.setMockInitialValues({
+        kBackgroundSharingKey: true,
+        kLocationDisclosureAcceptedKey: true,
+        kLocationDisclosureBackgroundAcceptedKey: true,
+      });
+      allTime = _FakeAllTime(missing);
+      final result = ValueNotifier<bool?>(null);
+      await tester.pumpWidget(
+        ProviderScope(
+          child: MaterialApp(
+            localizationsDelegates: AppLocalizations.localizationsDelegates,
+            supportedLocales: AppLocalizations.supportedLocales,
+            home: Scaffold(
+              body: Consumer(
+                builder: (context, ref, _) => ElevatedButton(
+                  onPressed: () async {
+                    result.value = await ref
+                        .read(locationDisclosureControllerProvider.notifier)
+                        .runForegroundConsentStep(
+                          context,
+                          allTime: allTime,
+                          isResumed: () => false,
+                        );
+                  },
+                  child: const Text('Step'),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await step(tester);
+      expect(find.byType(AlertDialog), findsNothing);
+      expect(result.value, isFalse);
+      final prefs = await SharedPreferences.getInstance();
+      expect(
+        prefs.getInt(kLocationDisclosureBackgroundPromptedVersionKey),
+        isNull,
+        reason: 'recorded as shown though nothing was',
+      );
+    });
+  });
+}
+
+/// A background-location permission the test drives.
+class _FakeAllTime implements AndroidBackgroundLocation {
+  _FakeAllTime(this.current, {this.grantOnRequest = false, this.shows = true});
+
+  BackgroundLocationStatus current;
+  final bool grantOnRequest;
+  final bool shows;
+  int requests = 0;
+  int settingsOpened = 0;
+
+  @override
+  Future<BackgroundLocationStatus> status() async => current;
+
+  @override
+  Future<bool> request() async {
+    requests++;
+    if (grantOnRequest) {
+      current = const BackgroundLocationStatus(required: true, granted: true);
+    }
+    return shows;
+  }
+
+  @override
+  Future<void> openAppSettings() async => settingsOpened++;
 }

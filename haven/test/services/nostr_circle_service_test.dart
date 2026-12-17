@@ -877,17 +877,12 @@ void main() {
       // Act: close + latch.
       await service.closeAndInvalidate();
 
-      // Assert: initialize() now fails CLOSED with a generic wiped error and
-      // does NOT touch the keyring (i.e. does not begin a re-open).
+      // Assert: initialize() now fails CLOSED with the wipe's own type — what
+      // the circle list reads to answer "none" — and does NOT touch the
+      // keyring (i.e. does not begin a re-open).
       await expectLater(
         service.initialize(),
-        throwsA(
-          isA<CircleServiceException>().having(
-            (e) => e.message,
-            'message',
-            contains('wiped'),
-          ),
-        ),
+        throwsA(isA<CircleServiceWipedException>()),
       );
       expect(
         keyringCallCount,
@@ -977,13 +972,14 @@ void main() {
 
       await expectLater(
         service.pruneProcessedGiftWraps(),
-        throwsA(
-          isA<CircleServiceException>().having(
-            (e) => e.message,
-            'message',
-            contains('wiped'),
-          ),
-        ),
+        throwsA(isA<CircleServiceWipedException>()),
+      );
+      await expectLater(
+        service.getVisibleCircles(),
+        throwsA(isA<CircleServiceWipedException>()),
+        reason:
+            'the circle list tells a logout from a failed read by this '
+            'type alone',
       );
       expect(
         keyringCallCount,
@@ -1646,6 +1642,7 @@ void _publishResolutionTests() {
                 isA<CircleInviteesUnreachableException>(),
               RefusalFfi.noLocationRelay =>
                 isA<CircleNoLocationRelayException>(),
+              RefusalFfi.circleFull => isA<CircleFullException>(),
               _ =>
                 isA<CircleServiceException>()
                     .having(
@@ -1660,6 +1657,7 @@ void _publishResolutionTests() {
                         anyOf(
                           isA<CircleInviteesUnreachableException>(),
                           isA<CircleNoLocationRelayException>(),
+                          isA<CircleFullException>(),
                         ),
                       ),
                     ),
@@ -1718,6 +1716,29 @@ void _publishResolutionTests() {
         ],
       );
       expect(other.delivery, ChangeDelivery.rejected);
+    });
+
+    test('an invite the circle cannot take is its own type, by '
+        'variant', () async {
+      final t = build();
+      t.driver.outcome = evolutionOutcome(
+        PublishStatusFfi.refused,
+        refusal: RefusalFfi.circleFull,
+      );
+      await expectLater(
+        t.service.addMember(
+          mlsGroupId: groupId,
+          memberKeyPackages: const [
+            KeyPackageData(
+              pubkey: 'npub1x',
+              eventJson: '{}',
+              relays: [],
+              nip65WriteRelays: [],
+            ),
+          ],
+        ),
+        throwsA(isA<CircleFullException>()),
+      );
     });
 
     test('a create the driver errors on fails with fixed text', () async {
@@ -2423,6 +2444,138 @@ void _handoffTests() {
         await expectLater(h.service.initialize(), throwsA(anything));
         await pumpEventQueue();
         expect(answer, isTrue);
+      });
+    });
+
+    group('untilSessionReleased', () {
+      // What the pause waits on before it prompts the foreground service:
+      // the registry's own notification, for this service's store.
+
+      test('asks the registry about its own store, for the bound it is '
+          'given, and answers what the registry answers', () async {
+        for (final answer in const [true, false]) {
+          final asked = <(String, Duration)>[];
+          final service = NostrCircleService(
+            relayService: _StubRelayService(),
+            dataDirectoryProvider: _FixedDataDirectoryProvider(),
+            waitForRelease: (dir, bound) async {
+              asked.add((dir, bound));
+              return answer;
+            },
+          )..releaseForHandoff();
+
+          expect(
+            await service.untilSessionReleased(within: kHandoffEndWait),
+            answer,
+          );
+          expect(asked, [('/haven-test-data', kHandoffEndWait)]);
+        }
+      });
+
+      test('is never free without a registry to ask', () async {
+        final service = NostrCircleService.withInjectedManager(
+          relayService: _StubRelayService(),
+          injectedManager: _FakeManager(),
+        )..releaseForHandoff();
+        expect(
+          await service.untilSessionReleased(within: kHandoffEndWait),
+          isFalse,
+        );
+      });
+
+      test('is never free when the store or the registry cannot be read, and '
+          'logs nothing', () async {
+        const dir = '/data/user/0/planted.example/app_flutter';
+        final log = LogCapture.install();
+        var asked = 0;
+        final unreadable = NostrCircleService(
+          relayService: _StubRelayService(),
+          dataDirectoryProvider: _ThrowingDataDirectoryProvider(),
+          waitForRelease: (_, _) async {
+            asked++;
+            return true;
+          },
+        );
+        final failing = NostrCircleService(
+          relayService: _StubRelayService(),
+          dataDirectoryProvider: _FixedDataDirectoryProvider(),
+          waitForRelease: (_, _) => Future.error(StateError('$dir held')),
+        );
+
+        expect(
+          await unreadable.untilSessionReleased(within: kHandoffEndWait),
+          isFalse,
+        );
+        expect(asked, 0);
+        expect(
+          await failing.untilSessionReleased(within: kHandoffEndWait),
+          isFalse,
+        );
+        expect(log.joined, isEmpty, reason: 'no line, so nothing in one');
+      });
+
+      test('an open in flight at the release is waited out before the '
+          'registry is asked', () async {
+        final open = Completer<void>();
+        var asked = 0;
+        final service = NostrCircleService(
+          relayService: _StubRelayService(),
+          dataDirectoryProvider: _FixedDataDirectoryProvider(),
+          keyringInitializer: () => open.future,
+          isForegrounded: () => false,
+          waitForRelease: (_, _) async {
+            asked++;
+            return true;
+          },
+        );
+        final opening = service.initialize();
+        service.releaseForHandoff();
+        bool? free;
+        unawaited(
+          service
+              .untilSessionReleased(within: kHandoffEndWait)
+              .then((answer) => free = answer),
+        );
+        await pumpEventQueue();
+        expect(asked, 0);
+        expect(free, isNull);
+
+        open.complete();
+        await expectLater(opening, throwsA(isA<CircleServiceException>()));
+        await pumpEventQueue();
+        expect(asked, 1);
+        expect(free, isTrue);
+      });
+
+      test('an open that does not settle is not waited out past the '
+          'bound', () {
+        fakeAsync((async) {
+          var asked = 0;
+          final service = NostrCircleService(
+            relayService: _StubRelayService(),
+            dataDirectoryProvider: _FixedDataDirectoryProvider(),
+            keyringInitializer: () => Completer<void>().future,
+            isForegrounded: () => false,
+            waitForRelease: (_, _) async {
+              asked++;
+              return true;
+            },
+          );
+          unawaited(service.initialize().then((_) {}, onError: (_) {}));
+          service.releaseForHandoff();
+          bool? free;
+          unawaited(
+            service
+                .untilSessionReleased(within: kHandoffEndWait)
+                .then((answer) => free = answer),
+          );
+
+          async.elapse(kHandoffEndWait - const Duration(milliseconds: 1));
+          expect(free, isNull);
+          async.elapse(const Duration(milliseconds: 1));
+          expect(free, isFalse);
+          expect(asked, 0);
+        });
       });
     });
 

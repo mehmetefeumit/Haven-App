@@ -23,16 +23,17 @@ what keeps that true).
 
 | Workflow | What it runs | How | Relay |
 |---|---|---|---|
-| `e2e-android.yml` | `e2e_combined.dart` (real Alice UI + synthetic Bob/Carol/Dave FFI peers); every captured log is run through `scan-logs.sh` — the key-material floor plus the `haven-logscan` identifier scanner — before it is echoed or uploaded (failure mode 13) | `flutter drive` on an AVD, behind the recording wire proxy | strfry container behind the proxy, `ws://10.0.2.2:7788` → `ws://127.0.0.1:7777` |
+| `e2e-android.yml` | `e2e_combined.dart` (real Alice UI + synthetic Bob/Carol/Dave FFI peers); every captured log is run through `scan-logs.sh` — the key-material floor plus the `haven-logscan` identifier scanner — before it is echoed or uploaded (failure mode 13); the app's own packets are counted in the guest and judged by the step `App egress verdict` (failure mode 29) | `flutter drive` on an AVD, behind the recording wire proxy | strfry container behind the proxy, `ws://10.0.2.2:7788` → `ws://127.0.0.1:7777` |
 | `e2e-ios.yml` | `e2e_combined.dart` + `ios_bg_mirror_test.dart`; every captured log — the transcript, both unified-log exports, the relay, proxy and summary logs — runs through `scan-logs.sh` against the manifest sealed from the proxy's declarations plus the host needles (failure mode 13) | `flutter test -d <udid>` on a booted simulator, behind the recording wire proxy | host-native relay behind the proxy, `ws://127.0.0.1:7788` → `ws://localhost:7777` |
 | `e2e-background-catchup.yml` | M7 background catch-up runtime proof (4 phases + a guest reboot); each drive log is gated through `scan-logs.sh` (host needles) before it is echoed, and the whole log directory before upload (failure mode 13) | `run-m7-background-catchup.sh` under `reactivecircus/android-emulator-runner` | strfry container, `ws://10.0.2.2:7777` |
 | `e2e-live-sync.yml` | The SAME two lanes, flag-ON (`HAVEN_LIVE_SYNC=true`) — a manual re-run of what `ci.yml` already gates on | `workflow_dispatch` only | — |
 | `soak-core.yml` | the Tier-1 soak rig (`tooling/soak`): several whole Haven devices in one process against hermetic relays broken on a seeded schedule, grading haven-core's invariants; no app, no emulator. Every capture is scanned twice before the upload — against the manifest the rig sealed from its own declarations and against the host needles (failure mode 14) | `run-soak-core.sh` under `run-with-deadline.sh`, on a plain ubuntu runner | in-process `nostr-relay-builder` relays, ws:// loopback |
 | `soak-nightly.yml` | the same rig at the `nightly` profile on four matrix slots (`Soak Core (nightly, s1)` … `s4`), each with its own seed from `scripts/ci/soak_seed.sh` (the run's `created_at`, never the local clock); the three expected-red arms (C7/C8/C9) are deliberately NOT in the nightly — `verdict.log` keeps a run's first violation only, so they would mask every later defect — and are asserted red by `cargo test` instead, so a red night is a finding. A red night files one issue per key (`docs/SOAK_LANE.md`, "When a night goes red") | cron `23 0 * * 1-6`, or `workflow_dispatch` with a pinned `seed` and 1–4 `slots`; each slot calls `soak-core.yml` | as `soak-core.yml` |
-| `launch-gate-android.yml` | the RELEASE APKs built by `scripts/build_release.sh apk` (R8, AOT, obfuscated) — or, in `release-build.yml`, the tag's exact signed artifacts — cold-launched from the launcher: fresh (with a photo picked through the real Photo Picker and uCrop on the create screen), after a cold relaunch, and installed over the previous non-yanked release and v0.1.13 with their data kept, the first MapShell turning background sharing on and saving a photo through Settings › Identity; `check_apk_loadable.sh` on all three APKs. Only the log-privacy-gated summaries are uploaded, never logcat or a UI dump (failure mode 26) | `run-launch-gate-android.sh` (+ `photo-picker-lib.sh`) under `run-with-deadline.sh` on an api-34 AND an api-35 x86_64 AVD (one job each) in airplane mode, behind the host egress guard | none — offline by design: a release build knows only production relays |
+| `soak-weekly.yml` | the same rig at the `weekly` profile on one slot (`Soak Core (weekly, s1)`), seeded the same way: the only lane running S03's `lost-commit-unnamed` and S17's `full-intake` (each waits out the 684-second delivery-silence window) and the arms held out of the nightly by price or by the owner (S05's `kill-receive-auto-commit`, S25, S27, S28, S29). A red week files one `soak(weekly): <key>` issue per key, as a night does | cron `47 9 * * 0`, or `workflow_dispatch` with a pinned `seed` and 1–4 `slots`; each slot calls `soak-core.yml` | as `soak-core.yml` |
+| `launch-gate-android.yml` | the RELEASE APKs built by `scripts/build_release.sh apk` (R8, AOT, obfuscated) — or, in `release-build.yml`, the tag's exact signed artifacts — cold-launched from the launcher: fresh (with a photo picked through the real Photo Picker and uCrop on the create screen), after a cold relaunch, and installed over the previous non-yanked release and v0.1.13 with their data kept, the first MapShell turning background sharing on and saving a photo through Settings › Identity; `check_apk_loadable.sh` on all three APKs. Only the log-privacy-gated summaries are uploaded, never logcat or a UI dump (failure mode 26) | `run-launch-gate-android.sh` (+ `photo-picker-lib.sh`) under `run-with-deadline.sh` on an api-34 AOSP `default` x86_64 AVD without Google Play services AND an api-35 `google_apis` one (one job each) in airplane mode, behind the host egress guard | none — offline by design: a release build knows only production relays |
 | `launch-gate-ios.yml` | the production `main()` in the Release native configuration (debug Dart: the simulator runs nothing else) on a simulator: fresh, cold relaunch, and installed over the previous release's simulator build; `check_ios_app_loadable.sh` on the app (failure mode 27) | `run-launch-gate-ios.sh` driving a standalone XCUITest bundle (`tooling/e2e/ios-launch-gate`) | none — egress blocked by pf (or a hosts sinkhole) |
 | `e2e-profile.yml` `e2e_profile_android_ui` | `e2e_profile_ui_photo.dart`: the Identity-page photo trip through the REAL Photo Picker and uCrop with background sharing on (cancel, pick, rename, replace, remove, re-add), each edit asserted as one kind-0 on every profile relay, Bob downloading through the Primal mimic's 302; a release gate job (failure mode 28) | `run-photo-ui-scenario.sh`: seeds the gallery, runs the host sidecar beside `run-single-avd-scenario.sh` | strfry containers (circle + three profile relays), the Primal-mimicking `local-blossom` (primary, `:3000` + CDN `:3001`) and the hzrd149 container (fallback, `:3002`) |
-| `e2e-integration.yml` | seven component targets (`smoke_test`, `app_test`, `keyring_test`, …), one after another; the lane's one manifest is sealed from the host needles before the first target, and every target's captures and the aggregate go through `scan-logs.sh` (failure mode 13) | `run-integration-tests.sh` → `run-single-avd-scenario.sh` per target, on one AVD | strfry container reset per target, `ws://10.0.2.2:7777` |
+| `e2e-integration.yml` | nine component targets (`smoke_test`, `app_test`, `keyring_test`, …, `onboarding_online_test`), one after another; the lane's one manifest is sealed from the host needles before the first target, and every target's captures and the aggregate go through `scan-logs.sh` (failure mode 13) | `run-integration-tests.sh` → `run-single-avd-scenario.sh` per target, on one AVD | strfry container reset per target, `ws://10.0.2.2:7777`; `onboarding_online_test` also gets five more, `:7778`–`:7782`: three for the profile pool, one each for discovery and location |
 
 `e2e-android.yml` / `e2e-ios.yml` take a `live_sync` boolean input (default
 **false**) and always pass `--dart-define=HAVEN_LIVE_SYNC=<input>`, so a lane
@@ -310,7 +311,129 @@ no external read is possible once `flutter test` removes the app.
 separate CI step. Assert it inside the test (which runs in the app's sandbox), or
 use `flutter drive` (Android) which leaves the app installed.
 
-## Failure mode 6 — Gradle build fails resolving dependencies (transient 403/429)
+## Failure mode 6 — `Android Gradle Dependencies` is red, so every Android lane is skipped
+
+**Symptom.** In ci.yml (or e2e-nightly.yml, e2e-live-sync.yml,
+launch-gate-android-dispatch.yml) the job `Android Gradle Dependencies /
+Resolve and verify offline` is red; every Android lane, `Debug Builds`, the
+Android launch gate and the iOS jobs that share e2e-profile.yml and
+build-check.yml with them are SKIPPED; `verdict` (All jobs passed) is red and
+lists each of them. No test ran anywhere on Android.
+
+**Why it is built this way.** Until 2026-11-26 every Android lane resolved its
+own Gradle classpath over the network at "Build E2E test APK", from an
+`actions/cache` keyed `gradle-deps-Linux-…` that one job (build-check) saved
+AFTER the lanes had started, and that GitHub evicted before nearly every main
+run (the repository's caches are far over the 10 GB limit). So ~17 lanes
+resolved cold on every run, and any Plugin Portal blip failed whichever lane
+drew it: main runs 45142774793 (`e2e_android`) and 45012283370
+(`e2e_profile_android`) died in Flutter's own `flutter_tools` build on
+`Plugin [id: 'org.gradle.kotlin.kotlin-dsl', version: '6.5.7'] was not
+found`, a plugin only the Portal serves (Central and Google's mirror answer
+404, so `scripts/ci/maven-central-fallback.init.gradle.kts` cannot help).
+Now `android-gradle-deps.yml` resolves the run's whole set ONCE, proves it
+complete offline, and hands it to every lane as the `gradle-deps` artifact;
+each lane builds with `HAVEN_GRADLE_OFFLINE=1` and cannot meet the network at
+its Gradle build. The owner's decision: when the set cannot be had, the run is
+RED and a human re-runs it; nothing is skipped into a pass
+(`scripts/ci/check_all_jobs_passed.sh` holds every such workflow to a
+`verdict` job; a skipped job would otherwise pass a required check).
+
+**What the job does** (`scripts/ci/gradle_deps.sh produce`):
+
+1. Computes the set's key from the Flutter framework revision and every input
+   that decides the set (`haven/android/**/*.gradle*`,
+   `haven/rust_builder/**/*.gradle*`, `third_party/**/*.gradle*`,
+   `gradle.properties`, the wrapper, `pubspec.lock`, the three init scripts,
+   `build_apk_with_retry.sh`, `gradle_deps.sh`).
+2. Looks for `gradle-deps-src-<key>`, a set a main run already verified (kept
+   90 days), and takes it only from ci.yml on push or e2e-nightly.yml on
+   schedule, on main, in this repository — never a pull request's, a fork's or
+   another workflow's, since every lane builds from these bytes.
+3. With a source, verifies it OFFLINE; a source that fails is topped up online
+   and the completed set uploaded as a newer source, which wins from then on.
+   With none, resolves online: `build_apk_with_retry.sh --resolve-only`, i.e.
+   `havenResolveAll` (`scripts/ci/gradle-resolve-all.init.gradle.kts`: every
+   resolvable configuration of every project of the composite, Flutter's
+   `flutter_tools` build included, non-leniently) plus
+   `:app:compileDebugNavigationResources`, the one task that makes AGP fetch
+   aapt2, which it does through a detached configuration nothing can
+   enumerate. Its retry budget is 900 s and 12 attempts, not a lane's 180 s
+   and 4.
+4. Verifies the set offline (the same resolution under
+   `gradle-offline.init.gradle.kts`), then runs four canaries with the Gradle
+   the lanes run: an included build asking a remote repository for a
+   coordinate nobody has must answer "No cached version … available for offline
+   mode", and a configuration nobody resolves must fail `havenResolveAll` in a
+   top build, in a build it includes, and in one it includes through
+   `pluginManagement`, as Flutter's `flutter_tools` is.
+5. Packs `~/.gradle/caches/modules-2` and the unpacked wrapper distribution
+   (~2.3 GB, zstd) with the Flutter version, and uploads `gradle-deps` (7 days).
+
+**Read the red step.**
+
+| The job says | It means | Do |
+|---|---|---|
+| `could not be resolved within the deps job's 900s retry budget` | the online resolution failed past its budget (the table of failure mode 6c says what Gradle printed) | re-run the failed jobs; if this commit changed a dependency, read the Gradle error first — no re-run fixes a coordinate that does not exist |
+| `does NOT resolve offline` | the set resolved online but a configuration or task asked for something it lacks offline | a gap in `havenResolveAll`'s reach: read the named coordinate and teach the resolution what asked for it |
+| `the offline canary did not fail as offline` | an included build was not offline under the offline init script: the lanes would not be either | a Gradle change; `gradle-offline.init.gradle.kts` must move with it |
+| `the strictness canary … did not name` | `havenResolveAll` stopped failing on a configuration it cannot resolve, or stopped reaching included builds | a Gradle change; fix the init script, never the canary |
+| an `upload-artifact` failure on `Upload this run's Gradle dependencies` | the artifact service | re-run |
+
+A failed `Keep the verified set for later runs` does not redden the job: the
+run's own set is already uploaded, and the next main run resolves online once.
+
+## Failure mode 6b — an offline build names "a gap in what the deps job resolved"
+
+**Symptom.** An Android lane's build step reds with one annotation:
+`Gradle built OFFLINE from this run's dependency set … and the set lacks
+<coordinate>`, tried once, no retry, no test ran. Above it, Gradle's own
+`No cached version of <coordinate> available for offline mode` (or, for a
+plugin marker, only `could not resolve plugin artifact '<marker>'`: offline
+Gradle reads markers leniently and says nothing about offline).
+
+**What it means.** The deps job proved its set with `havenResolveAll`, and
+this build asked for something that resolution did not reach — a configuration
+created only while a task runs, as AGP's aapt2 was until
+`--resolve-only` learned it (the spike that built this saw exactly
+`No cached version of com.android.tools.build:aapt2:9.3.1-15703166 available
+for offline mode` in `:app:compileDebugNavigationResources`). Offline Gradle
+has no network to recover, so `build_apk_with_retry.sh` never retries a failure
+in Gradle's own resolution wording (`No cached version …`, `Could not resolve
+<coordinate>`, `Could not resolve all … for configuration`, a plugin marker's
+`could not resolve plugin artifact`, `Error resolving plugin`).
+
+Not every network failure in an offline lane is a gap. The build still
+downloads what Gradle does not: cargokit's rustup target installs, cargo's
+crates, Flutter's engine artifacts. Their wordings (`Connection reset by
+peer`, curl's `[28] Timeout was reached` or `Could not resolve host:`, an HTTP
+5xx) are retried as transients by the same ladder as online, and end, if they
+persist, with the online verdict of failure mode 6c — not this one.
+
+**Do.** For the gap annotation above, not a re-run: the same set fails the
+same way. If this commit changed a
+dependency and the key did not move, the key misses an input (add it to
+`gradle_deps.sh`'s `KEYED_PATHSPECS`). Otherwise find what asked for the
+coordinate (the task in Gradle's `Execution failed for task` line) and make the
+deps job resolve it, as `--resolve-only` does for aapt2.
+
+Two neighbours look alike and are not gaps in the set:
+`[CXX1300] CMake '3.22.1' was not found in SDK, PATH, or by cmake.dir property`
+is an SDK package AGP would have installed online and cannot offline;
+`build_apk_with_retry.sh` provisions CMake 3.22.1 and the NDK before every CI
+build (failure mode 15b) — if AGP's default CMake moved, move `CMAKE_VERSION`
+with it. And a Flutter version other than the set's (a lane that lost its
+`flutter-version: ${{ env.HAVEN_FLUTTER_VERSION }}` pin) misses the engine jars
+`io.flutter:*`; `check_gradle_build_hardened.sh` G2 keeps the pin.
+
+## Failure mode 6c — an ONLINE Gradle build fails resolving dependencies (transient 403/429)
+
+Only two CI builds still resolve online: the deps job's own resolution (6
+above) and `release-build.yml`'s, which builds what it signs from no set (its
+`HAVEN_GRADLE_DEPS-EXEMPT` reason: there is no
+`verification-metadata.xml`, so nothing would authenticate a set another job
+put on disk). What follows is what the online resolution prints when a
+repository fails it.
 
 **Symptom.** `BUILD FAILED` during any Gradle build step, BEFORE the emulator
 runs:
@@ -323,40 +446,13 @@ Could not resolve org.jetbrains.kotlin:kotlin-stdlib:2.0.21.
 **Root cause.** Transient infrastructure — Maven Central (`repo.maven.apache.org`)
 / `plugins.gradle.org` rate-limit or hiccup on shared GH-runner IPs and return
 403/429/5xx during dependency resolution. NOT a code error, NOT reproducible
-locally, and it can hit ANY Gradle lane — only the unlucky one fails a given run
-(in run 29054586352, e2e_android + every Android build passed; only e2e_m7 drew
+locally. Before the offline lanes it could hit ANY Gradle lane — only the
+unlucky one failed a given run (in run 29054586352, e2e_android + every Android build passed; only e2e_m7 drew
 the 403; in run 35622556197 one lane drew HTTP 429 six times over 2m47s while
-twelve siblings built the same commit clean). Because it fails at the build
-step, it can mask/pre-empt the runtime phases entirely.
+twelve siblings built the same commit clean). Now it can only hit the deps job
+(red per failure mode 6, every lane skipped) or a release build.
 
-**The fix is the CACHE; the retry is the backstop.** A cold `~/.gradle` makes a
-lane fetch hundreds of POMs before it compiles anything, and every one of them
-is a chance to be rate-limited. The warm build does not make the requests, so
-it cannot draw the limit — the first four cached jobs (run 35813757227) drew
-zero 429s. Do not expect it to make the build FAST: a job's first
-`assembleDebug` still took 429-638 s with the cache hit, against 33-61 s for
-its later builds, because that gap is Gradle configuration (~2 min), cargokit
-cross-compiling the Rust core for the x86_64 and i686 Android targets (~4 min)
-and the Kotlin compile — none of it dependency traffic. Trimming that is a
-separate optimisation (`docs/CI_HARDENING_BACKLOG.md`).
-
-Every Gradle-building job therefore restores a shared, read-only dependency
-cache (`~/.gradle/caches/modules-2` + `~/.gradle/wrapper`) on one canonical key
-before its first build — 13 restore steps today. Exactly ONE job writes that key,
-`build-check.yml`'s `android`, from a successful build only, under the restore
-step's own `cache-primary-key` output; a lane that wipes `~/.gradle` for disk
-headroom (e2e-relay-management) must never be able to publish the hole. Every
-restore is `continue-on-error: true` under a `timeout-minutes`, because an
-optimisation must never redden a lane that would have built cold.
-
-One job is exempt, with its reason on the line above its `runs-on`:
-`release-build.yml`'s `android`, because it signs and ships the artifact and
-nothing would authenticate the dependencies a restored cache put on disk (no
-`verification-metadata.xml`; the Gradle distribution itself is pinned by
-`distributionSha256Sum`).
-`scripts/ci/check_gradle_build_hardened.sh` enforces all of this (C1-C6).
-
-**The 404 variant, which the cache does not fix.** `Error resolving plugin
+**The 404 variant.** `Error resolving plugin
 [id: 'dev.flutter.flutter-plugin-loader' …]` / `Could not find
 org.jetbrains.kotlin:kotlin-stdlib:2.3.20`, with ONLY `https://plugins.gradle.org/m2/…`
 under "Searched in the following locations" (run 44503460373 job 135506633262;
@@ -377,7 +473,13 @@ answers exactly this case.
 
 **The retry.** Every Gradle build a workflow invokes DIRECTLY — the E2E lanes'
 and `build-check.yml`'s — goes through `scripts/ci/build_apk_with_retry.sh`; a
-bare `flutter build apk` in a workflow is a C3 violation. (The exception is
+bare `flutter build apk` in a workflow is a C3 violation. Those builds are
+offline, where no resolution failure is retried (failure mode 6b); what follows
+is the deps job's `--resolve-only`, which runs the same engine with a 900 s
+budget and 12 attempts of its own (every pause past the ladder is 75 s, so the
+budget, not the count, ends a run of quick failures), any build run without
+`HAVEN_GRADLE_OFFLINE`, and an offline build's own network failures (rustup,
+cargo, Flutter's engine artifacts), which offline Gradle cannot print. (The exception is
 `release-build.yml`, which calls `scripts/build_release.sh`, and that script
 runs `flutter build` itself; a transient on a tag is a human re-run, not an
 in-job recovery. Its only retry is the widened in-Gradle window from
@@ -394,8 +496,9 @@ green build), and anything unclassified fails immediately with the build's own
 exit code. The wrapper case is separate because the wrapper runs before Gradle
 and prints Java's wording (`Server returned HTTP response code: 504 for URL:
 …/gradle-8.14-all.zip`, CI run 42392657873), which neither Gradle's own retry
-nor the resolution signatures can see. It appears only when the dependency
-cache, which carries `~/.gradle/wrapper`, was not restored. A 404 there
+nor the resolution signatures can see. It appears only where no set carries
+the distribution: the deps job's first resolution of a key, or a release
+build. A 404 there
 means a misnamed distribution and is not retried, and nor is a checksum
 mismatch, since the archive is pinned by `distributionSha256Sum`. The retry is
 safe because of the wrapper Flutter supplies (Gradle 2.10's jar): it deletes a
@@ -415,13 +518,14 @@ got before re-running:
 
 | The output carried | The annotation says | What to do |
 |---|---|---|
-| the wrapper's `Server returned HTTP response code: 408/429/5xx` for the distribution archive | the Gradle wrapper could not download the Gradle distribution; INFRASTRUCTURE, not a product failure | re-run; a recurrence means the dependency cache (which carries `~/.gradle/wrapper`) is not being restored |
-| `status code 429` | a repository rate-limited this runner; INFRASTRUCTURE, not a product failure | re-run on a different runner; a recurrence means the cache is not being restored |
+| the wrapper's `Server returned HTTP response code: 408/429/5xx` for the distribution archive | the Gradle wrapper could not download the Gradle distribution; INFRASTRUCTURE, not a product failure | re-run |
+| `status code 429` | a repository rate-limited this runner; INFRASTRUCTURE, not a product failure | re-run on a different runner |
 | `Could not find …` + `Searched in the following locations` | Gradle could not find a coordinate in any repository, and that is also what a wrong version prints | read the Gradle error FIRST — if this commit changed a dependency, no re-run will fix it |
 | neither | no HTTP status was reported, so the cause is not knowable from here | usually infrastructure, but check the diff for a dependency change |
 
 The original Gradle output is always printed above the annotation, unaltered;
-the annotation never reprints the coordinate itself.
+the online annotation never reprints the coordinate itself (the offline one of
+6b does, from Gradle's offline wording alone).
 
 ## Failure mode 7 — cold worker panics "android context was not initialized"
 
@@ -1315,7 +1419,7 @@ that differ from what that job's action steps declare. It also fails any
 emulator step whose `emulator-options` lacks `-no-window` (or is absent): the
 step verifies the headless emulator binary, so that is the one a lane must boot.
 
-## Failure mode 15b — "the Android NDK … could not be installed and verified" (infrastructure; no test ran)
+## Failure mode 15b — "the Android NDK (or CMake) … could not be installed and verified" (infrastructure; no test ran)
 
 **Symptom.** Any Android build step — an E2E lane's APK build or `build-check.yml`
 — reds before Gradle starts, with one annotation naming the NDK version, saying
@@ -1335,10 +1439,194 @@ retries the build budget allowed (they share its 180 s with the Gradle retries).
 Re-running is reasonable once; the same red in every Android job at once is an
 SDK-mirror outage.
 
+CMake 3.22.1 is provisioned the same way, after the NDK and under the same
+budget, with its own annotation ("the Android CMake 3.22.1 …"; a rejected
+attempt says `its cmake is missing or does not run`). AGP used to install it
+itself for the empty CMake project Flutter's `forceNdkDownload` points it at —
+and an OFFLINE AGP cannot: `[CXX1300] CMake '3.22.1' was not found in SDK,
+PATH, or by cmake.dir property`. `scripts/build_release.sh` provisions both
+through `build_apk_with_retry.sh --provision-only` when it builds offline (the
+Android launch gate's build mode). Each `sdkmanager` call that script makes
+runs with `ANDROID_USER_HOME=$HOME/.android`: on a runner that sets
+`XDG_CONFIG_HOME`, sdkmanager (cmdline-tools 20.0) otherwise creates
+`$XDG_CONFIG_HOME/.android`, AGP then signs with
+a debug keystore there, and the launch gate stops at `no debug keystore at
+…/.android/debug.keystore` (CI run 45801715777).
+
 | rc | It means |
 |---|---|
 | 2 | the script is broken, not the lane: no `FLUTTER_ROOT`, no SDK root, no `sdkmanager`, Flutter's `val ndkVersion` line moved, or `haven/android/app/build.gradle.kts` stopped taking `ndkVersion = flutter.ndkVersion` — teach `ndk_required_version` the new source |
-| 3 | with that annotation: the NDK did not install and verify — infrastructure (without it, rc 3 is the build's own) |
+| 3 | with that annotation: the NDK or CMake did not install and verify — infrastructure (without it, rc 3 is the build's own) |
+
+## Failure mode 15c — `…-LANE-INFRA: the emulator's location stack is not ready within 120 s` (infrastructure; no drive ran)
+
+**Symptom.** One of the lanes that feed the emulator a GPS fix — FGS publish
+(B1), real GPS (B3), permission revocation (B5), provider toggle (B6), Android
+resume — ends rc 75 before its drive, with a line such as
+
+```
+B5-LANE-INFRA: the emulator's location stack is not ready within 120 s: on the last read the fused provider read disabled; the location switch was already on
+```
+
+**What it means.** Since commit 24de3ce every emulator job boots a never-booted
+AVD, and boot completing says nothing about location. geolocator asks for the
+platform's `fused` provider whenever it is enabled, else `gps`, and errors at
+once when no provider is enabled; on the google_apis image `fused` is served by
+Play services, which binds it some time after boot. So before anything waits
+on a fix, `tooling/e2e/ci/location-ready-lib.sh` turns the location switch on
+if it reads off and reads `dumpsys location` (one bounded round trip a second)
+until the switch reads `true`, `gps` reads `enabled=true` and `fused`, where the
+image has one, reads `enabled=true` and is not a test provider. The line names
+what was not ready on its last read: `adb brought back no answer`, `the
+location switch read off`, or `the <gps|fused> provider read
+<disabled|mock|absent|unread>`. No drive ran; it is never a product finding.
+
+On a green run the same step prints `location stack ready after N s; the
+location switch was already on` (or `read off and was turned on`), which is the
+evidence to read when a location lane misbehaves later in the run.
+
+**Why it exists.** It is a precondition, not the fix for a known failure: a
+location stack that is not up yet should fail fast as named infrastructure
+rather than surface as a drive's product findings. Before this gate only B6
+read the switch back, and no lane looked at the providers. The fresh-AVD
+location reds that prompted it are NOT shown to be readiness failures. In B5
+(PR run 46201642229, job 141190017299) the position stream errored with
+`LocationServiceDisabledException` while every probe read location as on, and a
+later one-shot fix succeeded; with the switch on, geolocator reaches that error
+through `onProviderDisabled` on the provider it already chose, which is what the
+Play-services reap of failure mode 19 produces. The foreground stream was then
+never re-subscribed, because `LocationAccess` restarted it only on a blocked →
+available transition — a product gap since fixed (failure mode 19, "The
+foreground map recovers too"). B3 (job 141158115196)
+shows a `system_server` death, not a readiness failure, which that lane now
+reports as infrastructure (failure mode 15e).
+
+**What it does not cover.** A provider can still go away after the gate: Play
+services restarts its own processes in the first minutes of uptime, taking the
+`fused` provider with it (failure mode 19; B1 prints those deaths as context),
+and on the api-34 image the GNSS HAL can deadlock in `native_stop()` and the
+platform Watchdog then kills `system_server` (B6's `b6_android_system_died`;
+B1's and B3's `system_server_restarted`, failure mode 15e). Neither is a
+readiness question, and no fix waits on either.
+
+**If it recurs.** A provider that never comes up in 120 s on a booted emulator
+is the image or the runner, not Haven: re-run once. `scripts/ci/
+check_location_lanes_ready.sh` fails the repo-guards job if a lane that seeds
+`adb emu geo fix` stops sourcing the library or calling `location_ready`.
+
+## Failure mode 15d — provider toggle (B6): `the probe relay refused all 3 dials`, or `B6-LANE-INFRA` about the guest network (infrastructure; no app assertion ran)
+
+**Symptom.** Before this entry's change, the B6 drive died 14–20 s in with
+
+```
+Bad state: HARNESS, not product: the probe relay refused all 3 dials (last: SocketException). No app assertion ran.
+```
+
+(jobs 150977714911, 147936802155 and 146337776487). Now the lane ends rc 75
+before its drive with one of
+
+```
+B6-LANE-INFRA: the guest network did not settle: <which step did not take> ...
+B6-LANE-INFRA: no TCP connect from the guest to the relay completed within 30 s: <what the last pass read> ...
+```
+
+followed by the guest's networks as ids, transports and flags; or, if a drive
+still meets it, the harness error now ends `(last: SocketException,
+errno=<n>)`.
+
+**What is proven.** In each of those three jobs the egress guard's report
+(`Report egress observations`) counts exactly 1 connection to the relay
+container — the host's own `nc -z` health probe — where every one of 13
+passing runs of the lane counts 5. None of the drive's three dials reached
+the host: they failed inside the emulator. In every run, failing or passing,
+the drive started 19–32 s after boot completed; in the failing ones it died
+14, 16 and 20 s after it started. Those counts predate the barrier below: its
+connect from the guest adds one connection for every pass that leaves the
+guest, so from this change on a passing run counts at least 6 (exactly 6 when
+the first pass connects).
+
+**What is inferred, not proven.** That the dials failed with ENETUNREACH on a
+guest network that had not settled: the races `run-single-avd-scenario.sh`'s
+guest-network note documents (Wi-Fi's default route lost, CI run 31667128290)
+and the network the egress guard leaves unvalidated (`guest-net-lib.sh`, "THE
+SETTLED GUEST NETWORK"). B6 was the one Android lane that installed the guard
+and dialled the relay without the settle the core-flow runner does (the
+Android launch gate installs it too, and dials no relay). The harness printed
+only the exception type, and the failing runs' logcat was not read.
+
+**What the lane does now** (`run-b6-location-provider-toggle.sh`, Phase 3).
+It runs `guest_net_settle` — the core-flow runner's settle, now one definition
+in `guest-net-lib.sh` — then the location-stack gate (after the settle, since
+cycling Wi-Fi and data can disturb the fused provider), then `guest_net_reach`:
+a TCP connect from the guest to the relay with toybox `nc`, one bounded pass a
+second for up to 30 s. A settle that does not take, or a connect that never
+completes, is rc 75 with no drive. A guest whose cellular network never came up
+keeps Wi-Fi (a WARN), as in the core-flow runner, and the connect decides.
+`connectProbeRelay` now names the OS error number: 101 is ENETUNREACH (no
+route in the guest), 111 ECONNREFUSED (nothing listening), 110 ETIMEDOUT.
+
+**What stays unproven.** That the settle removes the cause: a run of greens,
+or a failing run whose errno or logcat says otherwise, decides it. And that
+toybox `nc` exists on the api-34 google_apis image and behaves as modelled
+(`-w 3 -q 1`, exit 0 on a completed connect, `connect: …` on a failed one):
+nothing in this repository had run it in a guest before, and the toybox
+behaviour is unverified. So the barrier fails the lane only on that positive
+answer, `connect:`. A `Timeout` is deliberately not one: on a toybox build
+where `-q` ends the session through the same alarm as `-w`, a connect that
+completed prints it, and the failure the barrier is for is an immediate
+connect error (all three dials failed within about 3 s in each failing job).
+A guest with no `nc`, or an `nc` that fails any other way (a `Timeout`
+included), gives no verdict: the lane prints `WARN: no reachability verdict
+from the guest (…); driving without the barrier.` and drives as it did
+before. On a green run the step prints `a TCP connect from the
+guest to the relay completed after N s`, which is the evidence that the probe
+works on the image; the first runs after this change should be read for which
+of the two lines they print.
+
+**If it recurs.** An rc 75 here is the emulator's network, not Haven:
+re-run once. Read the guest networks block: a default network that is not
+cellular, or `validated=0`, is the settle's subject. A drive that still fails
+its first dial with `errno=101` behind a settle and a completed connect would
+mean the network changed between the barrier and the drive.
+
+## Failure mode 15e — `B1-LANE-INFRA` / `B3-LANE-INFRA: the Android system process (system_server) restarted across the drive` (infrastructure)
+
+**Symptom.** The FGS publish (B1) or real-GPS (B3) lane ends rc 75 after its
+drive with
+
+```
+B3-LANE-INFRA: the Android system process (system_server) restarted across the drive, so this run could not observe the product. Re-run the lane; the logcat artifact holds the system's own death record.
+  system-death markers in the captures: DeadSystemException
+  What would have been reported as the finding, kept as EVIDENCE only:
+    <the oracle's finding>
+```
+
+**What it means.** The lane read `system_server`'s pid and
+`sys.system_server.start_count` just before the drive and again after it
+(`tooling/e2e/ci/system-server-lib.sh`; after it, read again for up to
+`SYSTEM_SERVER_SETTLE_SECS`, 20 s, while no `system_server` is running yet),
+and the two reads prove a new process: a changed pid or a higher start count.
+The OS died under the app, so the oracle's finding, still printed as evidence,
+is a consequence and not a product defect. The markers line names which of
+`WATCHDOG KILLING SYSTEM PROCESS`, `FATAL EXCEPTION IN SYSTEM PROCESS` and
+`DeadSystemException` the captures hold, by name only; neither the pid nor the
+count is ever printed (Security Rule 15).
+
+A `DeadSystemException` with no restart proved is NOT this verdict: the
+framework also throws it when binder-buffer exhaustion in the app fails a
+transaction, so such a run stays a product red (`B1-LANE-FAIL` /
+`B3-LANE-FAIL`). So does a failure before the first read, and a read that
+brought nothing back.
+
+**Why it exists.** In B1 (run 44532048143) and B3 (job 141158115196) the
+system process died during the drive and the oracle blamed the app for it.
+
+**If it recurs.** The lane is still red, and rc 75 is special-cased nowhere: it
+is never retried and never read as a pass. Re-run it, and read the logcat
+artifact for the system's death record; one that recurs on the same image is
+the image or the runner (failure mode 15c, "What it does not cover"). B6
+(provider toggle) reaches its own verdict from the logs
+(`b6_android_system_died`) and is not covered here.
 
 ## Failure mode 16 — `Bad state: no wire-journal sentinel ack within 15s` on a run with no recorder
 
@@ -1388,12 +1676,19 @@ that replaces it expires ~30 s on; RunningBoard suspends and then terminates
 the process for not invalidating it — `OS_REASON_RUNNINGBOARD`, code
 `0x2182bad2`. **No jetsam, no crash report, no watchdog** (`0x8badf00d` appears
 nowhere). The assertion nobody ended is the DEBUG Flutter engine's own
-`Flutter debug task`, which UIKit warns about in every run of this lane
-(`"was created over 30 seconds ago … this creates a risk of termination"`).
-Whether the process gets to acknowledge the suspension in time is an OS
-scheduling race, which is why the same leg is green on most runs.
+`Flutter debug task`, which UIKit warned about in every run of this lane
+before 2026-11-28 (`"was created over 30 seconds ago … this creates a risk of
+termination"`). Whether the process gets to acknowledge the suspension in time
+is an OS scheduling race, which is why the same leg is green on most runs.
 
-Since then the wrapper does not end there. It holds P3's window open from the
+Since the UIScene migration (2026-11-28) the engine no longer starts that task:
+it begins its debug keep-alive only in an app with no scene delegate
+(`FlutterPluginAppLifeCycleDelegate.mm`'s `handleDidEnterBackground`). So the
+debug E2E lanes no longer get it, and a debug app that drops its last location
+claim is now suspended about 1 s later instead of being killed about 30 s
+later. The wire oracle below reads the relay, so it holds either way.
+
+Since run 35622556197 the wrapper does not end there. It holds P3's window open from the
 host and asks the relay — `tooling/e2e/ci/bgp-wire-probe.dart`, run against
 the lane's own `haven-local-relay` — whether any kind-445 was created inside
 it, and prints one of four verdicts. Read the log for them:
@@ -1413,7 +1708,11 @@ per-message keys, one shared `h` tag); and the probe carries a control question
 whose answer cannot be zero, so an unread relay is never reported as a silent
 one. The probe runs its own `--self-test` in the wrapper's preflight, so an
 instrument that stopped reading fails the lane at minute two instead of
-passing P3 for free at minute forty.
+passing P3 for free at minute forty. When it does, a `FAIL` line of that
+self-test is followed by what the probe printed in that case's run (for an rc 3
+its fixed-text reason, e.g. `the relay never finished answering` or `the relay
+accepted no connection`; the run L1 and L2 share prints under L1 only); a
+passing case prints nothing more.
 
 If the same message appears with the app `running` or `unknown` instead of
 `gone`, none of the above applies: the drive died with its app still there, and
@@ -1547,9 +1846,10 @@ the proof window. It has no effect on the exit code:
 predecessor 35690725254). Haven's one background registration lives in the process
 that serves the `fused` provider. Play services reaps that process on its own
 schedule — `TimedProcessReaper: Scheduling killing of process to refresh
-configuration` — and the registration dies with it. geolocator surfaces the
-provider's `onLocationAvailability(false)` as `LocationServiceDisabledException`,
-whose name is misleading: **location was never disabled, the provider process
+configuration` — and the registration dies with it. geolocator's platform
+`LocationManagerClient` (the only client in Haven's patched copy) reports the
+provider going away as `LocationServiceDisabledException`, whose name is
+misleading: **location was never disabled, the provider process
 died**. The replacement starts almost at once (+0.066 s) and `ServiceWatcher`
 picks the new `fused` implementation at +0.318 s, but the provider is only
 `connected` at **+2.306 s** — 1.3 s *after* Haven's error handler ran, which is
@@ -1570,15 +1870,39 @@ switched off errors again on the next listen, and then the 72 s watchdog owns it
 forever). If the disturbance lands *during* a cycle, past the registration step, the
 recovery waits for that cycle and then runs — it does not stand down.
 
+**The foreground map recovers too.** The same reap kills the UI isolate's own
+1 Hz registration (lane E2E Permission Revocation, job 141190017299:
+`[LocationAccess] position stream error: LocationServiceDisabledException` right after
+`Geolocator position updates started`, then five `probe disagreed with a stream
+fault` lines because location was on). That stream used to be re-subscribed only on
+a blocked → available edge, which a reap never produces, so it stayed dead until the
+next resume. `LocationAccessNotifier` now re-subscribes it `kStreamErrorRearmDelay`
+later if the verdict is still `available` — `[LocationAccess] position stream
+re-armed (N left)` — at most three times before a fix proves a subscription works.
+It never re-arms while paused, past a blocked verdict (a real revocation or a
+disabled provider stays surfaced), or on iOS. Each re-arm repeats the
+`[MapShell]` / `[MapPage] position stream error:` lines once without a new fault:
+Riverpod carries the old error into the re-subscribe, and only `[LocationAccess]`
+tells the two apart (it prints no error line for it). For the same reason a fix
+carried into a re-subscribe is not a fix: it no longer clears a blocked verdict, and
+only a fix the new subscription delivers does. A re-arm is also skipped while
+`available` only means access was never held (no fix and no granted read this
+session), and a recovery edge that re-subscribes first cancels it. In a capture: a stream error with
+`available` probes and NO `re-armed` line ~5 s later means the re-arm did not run
+(check the allowance and whether the app paused); `re-armed (0 left)` followed by
+another error means the platform refused all three re-listens and the map waits for
+the next resume.
+
 **So, triage** ("a disturbance" = a reap, a `fix stream error:` or a `fix stream
 closed`; all three are in the CONTEXT block):
 
 | What the capture shows | Verdict |
 |---|---|
 | a disturbance, then `cycle trigger=stream-error` within ~5 s, and still no delivery-driven publish | the recovery ran and the platform still did not deliver — look at the emulator's GNSS feed and at `dumpsys location`, not at the FGS |
+| a disturbance, the `stream-error` cycle, then a `trigger=delivery` cycle more than `kRegistrationSlack` (5 s) after its arm that publishes nothing and prints NO `registration re-aimed (delivered Ns after the arm)` (the lane's `KEPT` finding) | the PR #112/#113 shape, a product defect, never infrastructure and never re-run to green: the restarted provider measured the recovery's registration from the fix taken before the reap and delivered it before anything was due, and the FGS kept it. `_ensureRegistration`'s off-arm re-aim did not run — start there |
 | a disturbance and NO `stream-error` cycle after it | the recovery did not run. Check `_scheduleStreamErrorRearm`'s two callers, the one-per-registration allowance (`_streamErrorRearmSpent`, restored only by a NEW fix) and whether `onDestroy` had already started |
 | two `stream-error` cycles under `kMinFixRequestInterval` apart (step 7 fails on this by itself) | a re-arm loop, or an allowance being restored by something other than a delivery |
-| no disturbance at all (the CONTEXT block says so explicitly) | the provider was up throughout, so this is a cadence defect in the FGS itself — start at the `registration armed (Ns)` lines and the interval they asked for |
+| no disturbance at all (the CONTEXT block says so explicitly) | the provider was up throughout, so this is a cadence defect in the FGS itself — start at the `registration armed (Ns, fix …)` lines and the interval they asked for |
 
 **A recovery registration is legitimately shorter than 62 s**, because it asks for
 the REMAINDER of the interval the platform killed. Steps (5) and (7) attribute that
@@ -1586,13 +1910,46 @@ per sample, **by the cycle that ARMED the request** — not by whichever cycle w
 running when the sample was taken. A registration outlives its cycle: a delivery
 landing more than `kBackgroundFixHorizon − kBackgroundFixLeadTime` before the aim
 publishes nothing and re-arms nothing, so a recovery's request is still the live one
-under later `trigger=delivery` cycles (the red capture's own shape, harmless there
-only because the request was 128 s). Below 62 s is allowed only for a
-`stream-error`-armed request, never below `kMinFixRequestInterval` (31 s), and the
+under a later `trigger=delivery` cycle — but only one within `kRegistrationSlack`
+of the arm, the registration's own first fix. Below 62 s is allowed only for a
+`stream-error`-armed or a `re-aimed`-armed request (next paragraph), never below `kMinFixRequestInterval` (31 s), and the
 delivery after such a registration is measured against 90 % of what THAT
-registration asked for. On every other cycle the 62 s / 55 s floors are unchanged —
+registration asked for, counted from the fix it followed rather than from the arm,
+and never above 55 s. On S+ the platform measures a new request's first delivery
+from its last location (`docs/POWER_EFFICIENCY_PLAN.md` §2.2); a steady-state arm
+follows its fix by under a second, but a recovery arms at least
+`kStreamErrorRearmDelay` after the stream died — run 46116377002's recovery asked
+for 53 s, ~13 s after its fix, and was delivered, correctly, 43.6 s after the arm, which the
+arm-anchored floor (47 s) failed. (That age is inferred, not logged — that build
+printed none — from when the UI's 1 s registration ended, ~08:09:37.5, so the line
+would have read `-12s` or `-13s`; the run passes the anchored floor either way.) The arm line carries that age as `fix -Ns`
+(`none` with no fix in hand, which leaves the arm as the anchor); a recovery arm
+without the field fails step (7) as a grammar change rather than fall back to a
+floor the platform does not apply. On every other cycle the 62 s / 55 s floors are unchanged —
 including the 40 s registration run 34511084722 produced from a delivery-driven
-cycle, which stays a failure (self-test fixtures `(34c)`, `(34e)`, `(70)`, `(71e)`).
+cycle, which stays a failure even with a fix age on its line (self-test fixtures
+`(34c)`, `(34e)`, `(70)`, `(71e)`, `(71q)`; the recovery's anchor is `(71m)`–`(71p)`).
+
+**A re-aimed registration is the other short one.** A disabled provider's restart
+can measure the recovery's registration from the fix taken before the reap
+(`LocationProviderManager`'s delay is `interval − age(last location)`), so it
+delivers before the aim with nothing due. The FGS therefore keeps a registration
+only while its last delivery came within `kRegistrationSlack` of its arm, on its own
+clock; a later one prints `[BackgroundTask] registration re-aimed (delivered Ns after
+the arm)` and re-registers from that delivery — 31 s when the aim is near. The marker
+licenses the arm of ITS cycle only, and steps (5) and (7) hold it to four rules (self-test
+fixtures `(96)`–`(96n)`): it appears only in a `trigger=delivery` cycle that started
+between `kRegistrationSlack` after the live arm and `kRegistrationSlack` before that
+arm's aim (1 s of slop each way); that cycle publishes nothing (true for the lane's
+one circle — with several, a burst that defers a circle due at the aim re-aims while
+publishing, host-tested); two markers need a publish or a stream disturbance between
+them; and a `trigger=delivery` cycle past the slack that publishes nothing, arms
+nothing and prints no marker is the `KEPT` finding above. What the lane cannot see,
+the host tests prove: the ask measured from the delivery (`nextFixRequestInterval`'s
+anchor in `background_fix_request_test.dart`, and the handler passing it in
+`background_location_task_delivery_cycle_test.dart`'s first re-aim case, whose plan
+runs 6 s after its delivery and still asks 37 s from it), and the predicate read on
+the FGS's clock rather than the fix's (that file's ±6 h skew case).
 
 **One shape is deliberately NOT carved out**, so it is not rediscovered as a
 regression: a *watchdog* re-aim on a suspect registration with nothing due asks for
@@ -1792,7 +2149,7 @@ compile error is this class; re-running cannot help.
 
 ## Failure mode 26 — `launch-gate-android` is red
 
-`Release APK: launch, relaunch and upgrade (API 34)` and `(API 35)`
+`Release APK: launch, relaunch and upgrade (API 34, no Google APIs)` and `(API 35)`
 (`.github/workflows/launch-gate-android.yml`, docs/LAUNCH_GATE.md) run the
 RELEASE APK the way a user does; `Release APK: build or fetch the candidate`
 before them builds it, and a red there is a build red, not a launch one. Read the one
@@ -1823,9 +2180,10 @@ a UI dump.
 | harness (2) | `photo round (…): harness: the system picker was resumed but its window never took input focus …` | the system picker never became ready for input (`dumpsys input` named no picker window as focused); no input was sent to it | fix the harness for that system image; never re-run to green |
 | harness (2) | `photo round (…): harness: no thumbnail selector matched the picker … (rids: …)` / `… uCrop's crop action was not found … (rids: …)` / `… an activity the picker rules do not know took the front … (<component>)` | a system image whose picker or uCrop the selectors do not know; the resource ids or the component it DOES have are listed | update the selectors in `photo-picker-lib.sh` (and the `ui-dump.py` self-test) for that image; never re-run to green |
 | harness (2) | `harness precondition: background sharing did not turn on, and Android showed the battery or notification snack …` | the grants or the battery exemption did not take on this image | fix `photo_at_map`'s preconditions |
-| harness (2) | `no leg reached MapShell, so the photo save under background sharing … went untested` | no upgrade source onboarded to the map (the baseline leg skipped, or v0.1.13 unusable on this API level) | restore the baseline leg; the release is blocked until it runs |
+| harness (2) | `no leg reached MapShell, so the photo save under background sharing … went untested` | no upgrade source onboarded to the map (the baseline leg skipped, or v0.1.13 unusable on this API level or image) | restore the baseline leg; the release is blocked until it runs |
+| harness (2) | `the job declares a device without Google Play services (LAUNCH_GATE_NO_GOOGLE=1) and booted one with them: its system image is not the AOSP one` | the API 34 job booted a Google image, so it no longer proves the de-Googled launch it is named for; no leg ran | restore its `target: default` and the SDK step's `34 default x86_64`; never re-run to green |
 | harness (2) | `gallery (API …): the device refused a gallery fixture's push …` / `… the media store refused the gallery query …` / `… the media store answered but never listed both gallery fixtures …` | the device answered, but the seeding method did not work on that system image | fix `pp_seed_gallery` for that image; never re-run to green |
-| infrastructure (3) | `emulator-5554 went offline (…)`, `the device locale is …`, `did not go offline within 30 s`, `no read of the activity manager's processes within 30 s showed none in an error state (last read: …), after <n> CLOSE_SYSTEM_DIALOGS broadcast(s)` (an "isn't responding" or "keeps stopping" error the boot raised before `hide_error_dialogs` was set, which the broadcast did not end), `input focus was on another app's "isn't responding" dialog … when its window closed`, `the device refused the tap on <key> (adb rc <n>): the input never reached Haven …` (or `the back key`), `adb reached no dump in the window after <action>: all <n> failed at adb itself …`, `gallery (API …): adb gave no answer …` / `… the media store had no shared storage attached within 60 s`, `pm grant … did not read back as granted` | nothing about the app is known | re-run the job |
+| infrastructure (3) | `emulator-5554 went offline (…)`, `the device locale is …`, `did not go offline within 30 s`, `no read of the activity manager's processes within 30 s showed none in an error state (last read: …), after <n> CLOSE_SYSTEM_DIALOGS broadcast(s)` (an "isn't responding" or "keeps stopping" error the boot raised before `hide_error_dialogs` was set, which the broadcast did not end), `input focus was on another app's "isn't responding" dialog … when its window closed`, `the device refused the tap on <key> (adb rc <n>): the input never reached Haven …` (or `the back key`), `adb reached no dump in the window after <action>: all <n> failed at adb itself …`, `gallery (API …): adb gave no answer …` / `… the media store had no shared storage attached within 60 s`, `pm grant … did not read back as granted`, `pm list packages named no package, so whether Google Play services is installed is unknown` | nothing about the app is known | re-run the job |
 | infrastructure (no rc: the `Build release APKs` step is red) | Gradle: `Could not resolve all artifacts for configuration 'classpath'` / `Could not find …` / `Received status code 429` | dependency resolution failed on this runner's egress before anything compiled | a 429/403/5xx: re-run the job; an in-job retry has never cleared this class (`scripts/ci/build_apk_with_retry.sh` header), a warm Gradle cache removes it. A `Could not find` searched only on `plugins.gradle.org` is the 404 variant the Maven Central fallback init script exists for (failure mode 6): check that this step installed it |
 | upgrade source unusable (4) | any failure while the PREVIOUS release was running | the release users would upgrade from is itself broken | add `<tag> android <reason>` to `scripts/ci/launch_gate_yanked_releases.txt` |
 
@@ -1869,6 +2227,25 @@ scenario's own injected 503). A step names what broke:
 A pass whose upload FAILS on every server is the Rust sync tests' to prove; no
 device step provokes one.
 
+**STEP 5 (blank retraction republish): a pool relay `never served a matching
+kind-0`** (fixed 2026-12-14). The relays served no kind-0 at all after the
+delete. The deletion's kind-5 names the kind-0 coordinate, and a relay that
+applies it deletes every kind-0 of the account dated up to and including the
+kind-5, then refuses those deleted events if offered again. The blank was
+dated `now` and the kind-5, built after it, `now` too, so the kind-5 deleted
+the blank: always, unless the previous kind-0 and the kind-5 fell in one second
+(which floors the blank a second ahead). Seen in jobs 147904453783
+(2026-12-09), 151225582807 and 151258316753 (2026-12-14), all `e2e_profile_ios`:
+its relays are `tooling/e2e/local-relay` (`nostr-database`'s `MemoryDatabase`,
+which applies the coordinate to kind 0). The Android lane's strfry: strfry's
+source at master ignores an `a` tag outside kinds 30000–39999 (`src/events.cpp`,
+`golpe.yaml`); the lane image's version was not checked. Now
+`build_profile_retraction` dates the kind-5 a second before the blank, never
+after the device clock (`the_blank_outlives_the_profiles_deletion_via_real_ffi`). The
+failure line now names every pool member that did not serve the kind-0, with
+`TestRelay`'s own diagnostic of what that relay holds: a red here again is
+product.
+
 **`e2e_profile_android_ui`** (`run-photo-ui-scenario.sh`). Read the
 `::error::photo-ui rc <n>: …` line, then the echoed `--- photo sidecar ---`
 block (`photo-sidecar.log`, uploaded on failure): one line per round,
@@ -1882,7 +2259,11 @@ dropped by the input dispatcher — the lane's first device run lost its cancel
 BACK that way. System error dialogs are hidden before the first round, as in
 the launch gate, so another process's "isn't responding" dialog cannot take
 that focus; with none to show, Android kills a foreground app that stops
-responding, so Haven's own ANR still fails the drive (product).
+responding, so Haven's own ANR still fails the drive (product). A dialog the
+boot decided before the setting applied is waited out first, as the launch
+gate does (`pp_settle_errors`: no process the activity manager holds in an
+error state, `CLOSE_SYSTEM_DIALOGS` sent while one is; job 137248796793 lost
+its picker's 60 s to such a dialog).
 
 | rc | Line | Meaning | Action |
 |---|---|---|---|
@@ -1892,10 +2273,34 @@ responding, so Haven's own ANR still fails the drive (product).
 | 1 | `the drive failed (rc 1), with the sidecar's <n> round(s) all played` | the Dart side failed after the sidecar did its part: read the drive log — `the photo save was refused after the crop` is root cause A, a lifecycle timeout names the sequence it saw | product |
 | 1 | `the drive hung past HAVEN_DRIVE_TIMEOUT and was killed (rc 124\|137)` | the drive did not finish inside its bound | product unless the drive log shows the runner or the device stalled; then infrastructure |
 | 2 | `harness: the system picker ignored the BACK sent while its window held input focus …` / `harness: the system picker was resumed but its window never took input focus …` | the system picker (MediaProvider's, not Haven's) never became ready for input, or ignored a BACK it was given while focused — AOSP's PhotoPickerActivity finishes on one BACK at its root, so this is a picker build behaving otherwise | fix the harness for that system image; never re-run to green |
-| 2 | `MapShell never took its Android pause branch …` | background sharing was not on at the pause (or the C6 marker moved): root cause A's precondition was not exercised | fix the scenario or the marker; never re-run to green |
+| 2 | `MapShell never took its Android pause branch …` | background sharing was not on at the pause (or the C6 marker moved): root cause A's precondition was not exercised. The marker is read only after the round's grace marker was waited for, so `pause=no` beside a grace cause other than `none` means the capture held the grace marker and not the pause marker, which MapShell prints before it opens the grace: the marker's text or its place in `_onPaused` changed. `pause=no grace=none` is also what a capture more than the 10 s wait behind the app reads; the drive log holds the markers then | fix the scenario or the marker; never re-run to green |
 | 2 | `harness: no thumbnail selector matched …(rids: …)` / `harness: an activity the picker rules do not know took the front … (<component>)` / `the marker sequence broke …` / `round <n>: run-as could not record the round on the device …` / `the drive passed but reported … round count` / `run-single-avd-scenario.sh refused its configuration (rc 2)` | the selectors or picker rules (a newer Photopicker module, say), the Dart↔sidecar protocol (the drive arms nothing, and prints no END, before the sidecar's `files/pp_recorded_<n>` exists, so a refused `run-as` holds it until its own bound), or the lane's configuration | fix the harness; never re-run to green |
 | 2 | `gallery (API …): the device refused a gallery fixture's push …` / `… the media store refused the gallery query …` / `… the media store answered but never listed both gallery fixtures …` | the device answered, but the seeding method did not work on that system image | fix `pp_seed_gallery`; never re-run to green |
-| 3 | `gallery (API …): adb gave no answer …` / `… the media store had no shared storage attached …` / `emulator-5554 did not come online …` / `hide_error_dialogs did not read back 1` / `emulator-5554 was gone when the drive ended …` | infrastructure | re-run |
+| 3 | `gallery (API …): adb gave no answer …` / `… the media store had no shared storage attached …` / `emulator-5554 did not come online …` / `hide_error_dialogs did not read back 1` / `no read of the activity manager's processes within 30 s showed none in an error state (last read: <whose> process held as …)` / `emulator-5554 was gone when the drive ended …` | infrastructure | re-run |
+
+**`MapShell never took its Android pause branch` on a pick round recorded
+`pause=no grace=resumed`** (fixed 2026-12-15). Run 49494517604 (job
+152381878966): round 2's sidecar line read `pause=no grace=resumed`, yet the
+drive log holds `[MapShell] pause: background handoff branch`, then
+`[MapShell] handoff grace: ended by resumed` and `ROUND 2 — photo replaced`
+after round 2's ARM. The sidecar read the pause marker once, as soon as it saw
+MainActivity resumed, and only then waited up to 10 s for the grace marker;
+both reach its capture (`/tmp/adb-logcat.log`) through `adb logcat`.
+Established: MapShell prints the pause marker in the synchronous run of
+`_onPaused` that opens the grace (`map_shell.dart`), and the grace marker
+prints only while a grace is open (`system_activity_excursions.dart`), so a
+capture that holds the grace marker holds the pause marker before it.
+Inferred: the capture lagged the app on that runner (the drive log shows
+frames of 1–4.6 s and `Background idle wait timed out`); its logcat artifact
+was not read. The drive then armed round 3, which the stopped sidecar never
+played, so it timed out after 465 s having seen only `inactive`: a consequence,
+not a second failure. The sidecar now reads the pause marker after the grace
+wait, so a capture up to that wait (10 s) late costs nothing and a round
+without the marker is still rc 2 (self-test: `markers that reach the capture
+after Haven is seen back still prove the pause`, and the same late delivery
+with no pause marker). Residual: a capture more than 10 s late holds neither
+marker when the wait ends and reads `pause=no grace=none`, as a round that
+never paused does; the drive log tells the two apart.
 
 A sidecar failure reds the job even when the drive passed. When the sidecar's
 verdict is harness and the drive failed too, the line ends `; the drive also
@@ -1920,14 +2325,39 @@ log-privacy gate vouched for and the workflow scanned again — never the
 
 | Class (rc) | Meaning | Action |
 |---|---|---|
-| product (1) | the app crashed (the summary's crash frames come from `~/Library/Logs/DiagnosticReports/Runner*.ips`), a CTA did not progress, the relaunch or the upgrade lost the saved name, the installed executable is not the candidate, or the log-privacy gate found a leak in the summary | product; reproduce with the same build commands as the workflow |
+| product (1) | the app crashed (the summary's crash fields and frames come from `~/Library/Logs/DiagnosticReports/Runner*.ips`; every leg whose test started and failed first says whether the app was still running — with its main thread's heaviest path when it was, or why `sample` gave none — then waits for a report and gives its fields, or says none arrived within the settle window, and last lists the simulator's termination records for the app, or why the log read gave none, so a stall reads as a blocked main thread and a vanished process as the terminator's namespace and reason), a CTA did not progress, the relaunch or the upgrade lost the saved name, the installed executable is not the candidate, or the log-privacy gate found a leak in the summary | product; reproduce with the same build commands as the workflow |
 | misuse (2) | a runner argument is wrong, or `scripts/ci/launch_gate_yanked_releases.txt` is missing or has a line that is not `<vMAJOR.MINOR.PATCH> <android\|ios\|all> <reason>` | fix the list or the workflow |
 | infrastructure (no rc: `Build the candidate simulator app` is red with `network failure on every one of 3 attempts`) | the config pass (`pod install` and its fetches) failed on a network-level cause — name resolution, connect, reset, timeout, a 5xx, or CocoaPods' trunk setup — in all three attempts on this runner | re-run the job. A red build step without that line failed for another reason, which is not retried (an earlier attempt may have been, with a `::warning::`) |
 | infrastructure (3), no test case started | the XCUITest runner never began (a simulator launch/attach stall); one automatic retry runs only in this case | re-run the job |
 | infrastructure (3), before the legs | the release list could not be read, the predecessor's download did not match its checksum, its ARB could not be fetched, the simulator would not install it, or the keychain could not be reset | re-run the job |
 | infrastructure (3), egress | pf could not be armed (no enable token, the `com.apple/*` anchor is not evaluated) or a probe connected, before the first leg or after the last | re-run; if it repeats, the runner image changed pf — read the summary's egress line |
 | upgrade source unusable (4) | the previous release's simulator asset does not unpack to one simulator `Runner.app`, its ARB lacks a journey label, or it installs but does not onboard offline | yank the tag for `ios` in `scripts/ci/launch_gate_yanked_releases.txt` with a reason |
+| RunnerTests (`Report the app's XCTest bundle` is red) | the report's `RunnerTests: build <outcome>, run <outcome>, …` line says which step did not succeed: a build that failed shows its `: error:` lines, one killed at its 35-minute cap whatever it printed before; a run that failed shows each case, and one killed at its 10-minute cap ends on a case that started and never passed or failed | a failed case or a compile error is product; a cap reached is a budget to re-measure from the step durations (docs/LAUNCH_GATE.md "The app's XCTest bundle"), never a retry |
+| cancelled (no rc: `Launch the candidate offline` is `cancelled`, the runner's `The operation was canceled.`) | the runner lost the job inside the pf block, not a verdict (failure mode 31) | read the `Re-run Runner Losses` run: it re-runs the job once when the evidence holds |
 | no predecessor (5, job GREEN with a `::notice::`) | no eligible release carries `app-ios-simulator.zip` and its `.sha256` yet | expected until the first release that attaches them; the fresh and relaunch legs still ran |
+
+Reading a product line: a wait that timed out or met a wrong screen ends
+`on screen: keys [<ARB keys>], <no element | no labelled element | labelled
+elements>; app <state>`. An empty key list with no labelled element and the
+app `runningForeground` means the process is in front and no text was drawn
+(the launch screen before Flutter's first frame, or a frame with none). A key
+list names the screen it
+reached instead (`onboardingFinishSetupError` at a relaunch: the held error
+came back; `commonSettings`: the map). `restored name differs: the field is
+empty` or `not empty` follows the `LAUNCH-GATE-RESTORE <word>` line that names
+the miss (`LATE`, `EMPTY`, `REPLACED`, `UNCHANGED`; docs/LAUNCH_GATE.md "The
+legs").
+
+A leg can also fail inside XCTest's own `app.launch()`, before any journey
+assertion: `Application 'com.oblivioustech.haven' does not have a process ID`
+or `Timed out attempting to launch app`. It has been seen in the fresh, the
+upgrade-source (the released predecessor's build) and the upgrade leg; the
+class is the one the Verdict step names, product (1), or rc 4 for the upgrade
+source. The leg's notes say what happened to each read: `sample was still
+running after 25 s`, `sample exited <status>` or `sample wrote nothing`, and
+`the simulator's log was still being read after 25 s` or `the simulator's log
+read exited <status>`. Both reads still running at their bound point at the
+simulator host rather than the app. No root cause is established.
 
 ## Failure mode 28 — `e2e-relay-management`'s status target is red
 
@@ -1955,6 +2385,29 @@ offered what it lacks. So the test expects no new offer only of relays proven
 current (`green` after its removal from the inbox list, the removal scrub
 aside, and `green` and `lookup` across the relaunch), and at least one of each
 kind for `refuse`, `drop` and `stall`.
+
+Every relay dropped from the inbox list, by the removal (D) or the restore
+(E), is sent one NIP-09 kind 5 naming the last inbox list Haven published and
+its coordinate. The deletion is built before the smaller list is republished,
+so it names the old list, and its build floors the new list's date after its
+own, so a relay holding both keeps the new list; it is delivered without
+holding the edit, which republishes at once, and the relay is disconnected
+once that delivery settles unless either list then holds it or it is a lookup
+relay (every relay D and E drop stays on the KeyPackage list, so none is, and
+none is a lookup relay). Each step's wire evidence includes the end of
+that delivery (`droppedRelaysRetired`), so the counts below are final when
+read. `green` (D) keeps exactly one deletion and serves no inbox list, and
+is offered it one to three times (once, unless its `OK` outruns the pool's
+wait and the ladder asks again); R2 (E) keeps exactly one deletion and
+serves no inbox list; `refuse`,
+`drop` and `stall` (E) are offered it one to three times: an attempt whose
+send outlasts its 10 s bound is retried even though R2 took the event, and
+whether the pool's own 10 s wait for a silent relay's `OK` ends first is a
+race. A relay the edit kept, `lookup` and R1, is sent no deletion. At D and
+E, `wire evidence seen: false` can also mean the dropped relay still serves
+the old inbox list (the scrub was not sent, or the relay ignored it), or that
+the scrub's delivery had not ended: its ladder is at most 49 s, inside the
+step's settle bound.
 
 The test reads each fault relay over its own socket with control verbs
 (`HAVEN_FAULT_OFFERS`: events offered per kind, the app's sockets only;
@@ -1986,6 +2439,399 @@ Reading a red:
   at most 52 s each). The relaunch first waits for no pass to be running,
   then for the session registry to read the database free, each at most two
   passes.
+
+## Failure mode 29 — `e2e-android`'s `App egress verdict` is red
+
+`tooling/e2e/ci/app-egress-gate.sh` counts, inside the guest, every packet
+sent by an app UID that no package held when it armed (the app's, across
+`flutter drive`'s reinstalls), and allows only guest loopback and TCP to
+`10.0.2.2` on the ports of the lane's own `HAVEN_E2E_*` endpoints. It rejects
+nothing: the drive runs exactly as without it. The drive step's own result is
+the product's; this step is the egress verdict alone. It runs after `Wire
+privacy oracles`, and every step after it has its own `if:`, so a red verdict
+skips no proof or diagnostic (the gate's self-test pins that order). Read its
+line and the job summary:
+
+| rc | Line starts | Means | Do |
+|---|---|---|---|
+| 1 | `app egress: the app sent N packet(s) to destinations outside the lane's own endpoints: v4 tcp/443 3, …` | the app (or code in its process) reached something other than the lane's relays and loopback — a product finding | no destination is recorded (Rule 15). Reproduce with the same build and read the guest's own logs for what dialled; the family and port class narrow it (`tcp/443` a wss or https dial, `udp/53` a lookup the app made itself, `udp/123` NTP) |
+| 3 | `app egress check could not be installed or read: …` (an arm that failed also printed `[app-egress] ERROR: the app egress check could not be installed: …` in the drive step, which ran on) | the gate could not prove anything: `adb root` refused or adbd not back as root, no `-m owner` match, a chain or rule set refused, a counter unreadable or not balancing, the jump no longer first in OUTPUT, a package other than the app on a judged UID, no allowed packet counted at all; or no verdict written, which says which: `the gate was never armed: the drive step did not start` (an earlier step failed, so the job is already red for that) or `the gate armed, but the drive step ended before the counters were read` (its deadline, a cancelled step) | infrastructure, not the app: the reason names which. If it repeats, the image changed one of the assumptions in the script's header ("Platform") |
+| 2 | `[app-egress] ERROR: …` in the drive step | a lane endpoint (or any element of a comma-separated list of them) is not a URL on the host alias or loopback, has no port, or there is none; or `collect` ran without the drive's rc | a workflow edit broke the lane's config |
+
+What it cannot see is listed in the script's header: lookups netd makes on the
+app's behalf (the connection to the address they return is counted), UIDs the
+app hands work to, and a send the kernel refuses for want of a route.
+
+## Failure mode 30 — iOS `IOS-SIM-INFRA` / `IOS-SIM-UNREAD` / `IOS-SIM-LOST`
+
+The B7 auth-tier, B4 real-GPS and background-publish lanes build on the host
+and then install on the simulator `boot-ios-sim.sh` booted. Twice the simulator
+died during that first build, before any app had run on it (jobs 148051403237
+and 141021681153): the install failed with CoreSimulator error 405, "current
+state: Shutdown", and both attempts were spent on a device that was gone.
+`tooling/e2e/ci/ios-sim-lib.sh`'s checkpoint now runs between each build and
+its install:
+
+| Line | Means | Do |
+|---|---|---|
+| `::warning::IOS-SIM-INFRA: the simulator was '<state>' at the job's first checkpoint … and was booted again` | the job's first checkpoint found it dead before any app ran, and the one re-boot a job gets succeeded (each step bounded, 300 s in all, priced into the lanes' overhead); the lane went on | nothing; the `service restarted since boot` and `host memory free` fields are the evidence if it recurs |
+| `::error::IOS-SIM-INFRA: … did not boot again within …` or `… one re-boot was already spent` or `… is no longer listed by CoreSimulator`, rc 3 | the re-boot failed, the one re-boot was already used, or the device is gone | infrastructure: a human re-runs the job, which gets a fresh runner. Attempt 2 is refused (the wrapper's exit trap records the failure) |
+| `::warning::IOS-SIM-UNREAD: the simulator's state could not be read …` | `simctl list` did not answer within 20 s, or answered in a shape that did not parse | nothing is judged and the lane goes on; if the device really is gone, the install fails on its own, as before this check existed |
+| `::error::IOS-SIM-LOST: the simulator is '<state>', not Booted …`, rc 1 | a later checkpoint (B7's second tier, or attempt 2) found it dead after an app may have run on it | treat it as a product failure first: an app that kills its own simulator is never re-booted into a green. Read the previous drive's transcript |
+
+A drive that fails also prints `iOS E2E — the simulator after the failed drive:
+<state>` (`run-ios-sim-scenario.sh`). It is evidence only and decides nothing.
+
+Since the same change, these three lanes keep their own verdict: a failure
+their wrapper finds after the drive (B7's tier discrimination, B4's proof
+marker, the background-publish wire probe's `WIRE_LEAK`) is recorded
+non-retryable by the wrapper's exit trap, so attempt 2 refuses it instead of
+re-rolling it. That includes an attempt `nick-fields/retry` killed at its
+timeout: its SIGTERM becomes exit 143 through the wrapper's TERM trap, and an
+attempt that ended before it could record (the next one starts 10 s after the
+kill, without waiting) is refused by the running mark its gate left. Only the
+launch/attach stall `ios-flake-lib.sh` admits is still retried.
+
+## Failure mode 31 — a lane inside a host-wide egress block ends `cancelled`, no verdict
+
+**Symptom.** The step that holds the runner host offline is `cancelled`, not
+failed. The steps affected are the iOS gate's `Launch the candidate offline`,
+the Android gates' `Run the launch gate on the emulator`, and the other
+emulator steps that run `setup-network-guard.sh install`. The job shows the
+runner's `##[error]The operation was canceled.` and no rc. Nothing else in the
+run was cancelled, and the run may conclude `cancelled` or `failure`.
+
+**Cause.** The runner agent shares the host the block covers. A starved
+job-lock renewal makes the listener abandon the job. The mechanism, what was
+measured (19 jobs from 2026-11-16 on) and what is still unproven are in
+docs/LAUNCH_GATE.md, "When the runner loses the job inside the egress block".
+
+**What to do.**
+
+* Read the `Re-run Runner Losses` run for that CI run. It re-runs such a job
+  once, on attempt 1, and names every job it left red, with the reason.
+* If a newer run for the same ref exists, read that run instead. Re-running
+  this one would join the newer run's concurrency group and cancel it.
+* If the job was left red because another job of the same attempt was also
+  cancelled, because the gate was cancelled again on its own re-run (attempt 2
+  is never considered), or because no other job outlived it, a person
+  decides.
+* `the run names no single open pull request` means the pull request was
+  merged or closed before the run completed, or comes from a fork. The
+  Re-run Runner Losses job is red for it on purpose; a person decides.
+* Never widen `HOST_BLOCKED_STEPS` to a step that installs no host-wide block.
+  Its fixture fails if you do.
+
+## Failure mode 32 — B1 step 2b: the first background cycle was left to the watchdog
+
+**Symptom.** Lane `E2E FGS Publish (Android)`, oracle step (2b), one of:
+
+```
+FAIL: the cycle the pause prompted declined to open the released session
+(reclaim declined: main isolate alive), and the session was acquired only by a
+later cycle N s after the pause: the prompt met the session still held. A product
+defect, never infrastructure.
+```
+
+```
+FAIL: no cycle was prompted: MapShell never reported the released session free
+('[MapShell] handoff: session free=true' absent), so the session was acquired only by
+a later cycle N s after the pause. A product defect, never infrastructure.
+```
+
+**What it means.** A pause releases the UI isolate's MLS handle, but a call already
+sent on that handle keeps the Rule-14 guard until it returns. MapShell therefore asks
+the registry to report the session free (`NostrCircleService.untilSessionReleased`,
+waiting at most `kHandoffReleaseWait`, one `kBackgroundRepeatInterval`), logs
+`[MapShell] handoff: session free=<bool>`, and only on `true` sends the paused signal
+that starts the service's first cycle (`trigger=paused-signal`). Either verdict means
+the first background publish waited for the 72 s watchdog instead.
+
+* **DECLINED**: the signal was sent and its cycle still found the guard held. The
+  wait answered free while something held the session, or something opened it again
+  between the answer and the cycle. Start at `_promptWhenSessionFree` in
+  `map_shell.dart` and at what ran in the UI isolate between the release and the
+  `cycle trigger=paused-signal` line.
+* **UNPROMPTED**: MapShell logged `free=false` or nothing. `free=false` means the wait
+  ran out or failed: look for a call that outlived the bound. No line at all means
+  the pause was superseded during the wait (look for a resume in the capture), the
+  process ended during it (a detach), or the hand-off was declined
+  (`announce:false`), which steps (1) and (2) report on their own.
+
+Never re-run either to green. Neither is reported when the service took the session at
+`onStart` (nothing to acquire after the pause), or when the prompted cycle was dropped
+because a cycle was already running and that cycle took the session; the verdicts are
+pinned by `--self-test` fixture `(98)`. Step (7)'s cadence failure on a window with one
+publish adds a note when the hold ran less than one `kLocationPublishMaxInterval` past
+that publish; the drive anchors the hold on `[b1] FIRST_BACKGROUND_CYCLE t+Ns`, so read
+that line first.
+
+## Failure mode 33 — resume lane W and K: `the … job is not registered.`
+
+### Leg W
+
+**Symptom.** `E2E Android Resume / e2e_android_resume_stop`, leg W:
+
+```
+[W] reopened: the user's start, both latches clear.
+RESUME-LANE-FAIL: W: the catch-up's job is not registered.
+```
+
+The watchdog's job was still registered; the catch-up's was not. Seen in run
+49440033904, 4.8 s after `reopened`. In the three passing runs compared, the
+next visible line, `guest clock moved…`, came 0.8–1.9 s later than that, and it
+is printed after `expect_jobs`, a new capture and the clock reads, so those
+runs reached the read itself at most that much later. Seen earlier in run
+49080125421, after which W was made to wait for the watchdog's first run only.
+
+**Established.** The read is `expect_jobs W 1 1`, right after Task Manager's
+Stop, and the same job passed on six other runs. The job aborted at that read,
+and its logcat is not in the job log. A scheduled job that is missing can only
+mean fewer background runs, the safe direction for the user's Stop, so no
+product defect was found.
+
+**Inferred, not proven from logs** (the leg's logcat was not in the job log
+and its artifact could not be fetched). In W the network is on at the reopen,
+so the catch-up's first run, due at once, runs in the app's process, and
+WorkManager registers its job again only when that run ends. W then turned the
+network off and stopped the app without waiting for that run, so the Stop (or
+the network's constraint stop) could land between the run and the
+re-registration. Leg F waits for both first runs for a related reason (run
+49191000605: a job dispatched while a force stop was in flight cleared the
+stopped state), not the same mechanism; C avoids the race by turning the
+network off before its start.
+
+**From source, on the JobScheduler paths read** (AOSP `android14-release`
+`JobSchedulerService`; the ActivityManager side of `cmd activity stop-app` was
+not read). A job running at Task Manager's Stop is marked `USER_UI_STOP` and,
+when the process dies, rescheduled under the same id with the job's own
+initial backoff; it is dropped only if `isUserVisibleJob`, which WorkManager's
+jobs are not. A job not running is demoted and taken out of the pending queue,
+not cancelled (`notePendingUserRequestedAppStopInternal`). That both jobs
+survive the Stop is shown by W's own read: `expect_jobs W 1 1` passed on the
+six other runs. So a job missing at W's read comes, as far as read, from
+WorkManager's own end-of-run window (K's S1); a network-off constraint stop
+that ends a run is one such window, not a separate cause. That it happened
+stays inferred. The wait below lets the first runs end, and their jobs come
+back, before the Stop.
+
+**What the lane does now.** W waits for both first runs
+(`wait_for_start_runs_over W`: both jobs held again past the reopen plus
+`REARM_MIN_SECS`) before its Stop. `expect_jobs` reads the job dump once and
+judges both jobs from it; a read that failed or holds no `Registered N jobs:`
+list fails as `the job list could not be read`, never as a job absent; and a
+mismatch prints Haven's job lines from that dump (`job <id>`, its
+constraints and run time) and shows the leg's capture through the log-privacy
+gate.
+
+**If it recurs**, read the job lines `expect_jobs` printed (which job is
+absent, and the other's constraints and run time), then `logcat.w.log`'s
+context lines in the job log. The only W capture that has reached a job log
+(run 49134578180) carried the `[CatchupWorker]` Dart lines and the Stop's
+process death (`ActivityTaskManager: Force removing ActivityRecord{… haven …}:
+app died`): a `[CatchupWorker] wake:` line a few seconds before that death
+says a catch-up run was in flight or had just ended at the Stop. It carried
+not one `WM-` line, although the context filter selects them, and the
+catch-up's job survived that Stop. Why WorkManager's own lines are missing
+from a reopened process's capture is unknown, so their absence proves nothing
+about a re-registration. Unverified: a `Could not create Worker` with no
+`[CatchupWorker]` line would be `CatchupStopGate` declining the run, which
+happens when the verdict it reads is not NONE, and latches that verdict and
+cancels both works in the same run.
+
+### Leg K
+
+**Symptom.** The same job, leg K, on a branch based on main before this
+entry's W fix (run 49509346722, job 152431208133):
+
+```
+[K] PASS: system start, published, no notice.
+[K] guest clock moved 1860s ahead for the catch-up's run.
+RESUME-LANE-FAIL: K: the resume watchdog's job is not registered.
+```
+
+**Established from the job logs.** There is no `[K] force-run round` line: the
+control's two markers were already in `logcat.k.log` when `force_run_job` first
+checked, so the jobs were read within 0.6 s of the clock move, under a second
+after the restarted service was seen publishing. In the two runs compared,
+#150's head and main `bf3fb5e3`, K forced one round, and its PASS, printed just
+after the read, came about 4.4 s after the move. `logcat.k.log` starts before
+the kill, so the run that printed the markers may have been setup's first run,
+in the killed process, or one in the restarted process; that capture is not in
+the job log. In ten runs of this job (49080125421, 49134578180, 49141388260,
+49413622180, 49427145490, 49440033904, 49444997826, 49471762279, 49485451916
+and this one), among the last lines of the setup drive's transcript, its task
+start registers the watchdog as job 0 and the catch-up as job 1 and WorkManager
+starts both first runs; K's kill follows a few adb calls later. In the nine
+that forced K's round, the catch-up was job 3 in six, job 2 in two and job 1 in
+one (49440033904). In run 49141388260's C the catch-up came back under a new
+id after each of 30 forced rounds. Runs that execute do the same: `Worker
+result SUCCESS`, `… executed on JobScheduler`, `WM-GreedyScheduler: Cancelling
+work ID`, then `WM-SystemJobScheduler: Scheduling work ID … Job ID <new>`, for
+the watchdog (job 1 to 2) and the catch-up (0 to 3) in run 49494517604 and the
+catch-up (0 to 1) in run 49144431863 (job 151258316741), both the profile UI
+lane. In run 49440033904 K's round found the catch-up still job 1 about 86 s
+after K began, and the run it forced printed the control's markers within
+4.6 s, so no catch-up run had reached its Dart since K's capture began.
+
+**S1, a run's end leaves a gap, from the job logs.** In the lines above, a
+run's end takes the work's job out of the list until the work is scheduled
+again. The id it comes back under is sometimes new and sometimes the same,
+both seen on 2.11.2: new in the runs above, and the same in run 49546436401's
+K, where the forced catch-up's run ended (`Worker result SUCCESS`, `… executed
+on JobScheduler`) and was scheduled again as `Job ID 3`, its old id, while in
+the same pass the watchdog ran in the app's process and was scheduled as
+`Job ID 4`, an id no earlier line of the run shows. No
+`WM-SystemJobScheduler: Cancelling work ID …, Job ID N` line
+appears in either kind of log. Why the id differs is not established for
+2.11.2, whose own sources were not read. On `androidx-main`,
+`SystemJobScheduler.cancel` drops the work's `SystemIdInfo` only when it finds
+a pending JobScheduler job for the work, and prints that line when it does;
+`SystemJobInfoConverter` builds a periodic work's job as a one-shot
+(`setMinimumLatency`), and AOSP `android14-release`'s `onJobCompletedLocked`
+stops tracking a completed job that is not periodic and asked for no
+reschedule (WorkManager's success: `reschedule = false`). By that source the id
+would be kept exactly when JobScheduler had already dropped the finished job,
+but the 2.11.2 logs with a new id lack the line that source's cancel prints
+when it finds the job. Either way the id tells nothing about whether a run has
+ended. What the dump does say is each registered job's own queued and running
+state: AOSP `android14-release` `JobSchedulerService.dump` prints, on the job's
+`Ready:` line, `!pending=` (`!mPendingJobQueue.contains(job)`) and `!active=`
+(`!mConcurrencyManager.isJobRunningLocked(job)`, which is
+`mRunningJobs.contains(job)`). That the dispatch ends (`jobFinished`) before
+the reschedule is the order the lines show, not one the source read
+guarantees. A run that `GreedyScheduler` starts in the app's process also ends
+with the work scheduled again (run 49546436401's watchdog, as `Job ID 4`),
+with no `jobFinished` involved.
+
+**From source.** Read from androidx `androidx-main` work-runtime; the app
+resolves 2.11.2 (`haven/android/app/build.gradle.kts`), whose own sources were
+not read, so where the two could differ the job logs above are the evidence.
+JobScheduler from AOSP `android14-release`.
+
+- *S2, the kill leaves no gap.* A SIGKILL while a job runs:
+  `JobServiceContext.onServiceDisconnected` →
+  `closeAndCleanupJobLocked(reschedule=true)` →
+  `getRescheduleJobForFailureLocked` keeps the job under the same id. It is due
+  now while the job has no counted failures and this is its first or second
+  system stop (backoff attempts are failures plus system stops over three,
+  rounded down). WorkManager starts on demand
+  in the restarted process (the manifest removes `WorkManagerInitializer`),
+  and `ForceStopRunnable.cleanUp()` sets RUNNING work back to ENQUEUED and
+  schedules it again under the same `SystemIdInfo` id, replacing the job in
+  place; a job replaced while it is executing has that dispatch stopped, and
+  that dispatch's end then opens S1's gap.
+- *S4, the clock move starts runs, indirectly.* Moving the wall clock changes
+  no registration by itself: JobScheduler's delays count elapsed realtime, and
+  neither Haven's manifest nor its plugins' declares a `TIME_SET` receiver.
+  On `androidx-main`, WorkManager's manifest declares none either
+  (`RescheduleReceiver`, disabled by default, filters only `BOOT_COMPLETED`);
+  2.11.2's was not read. But
+  `GreedyScheduler` and `WorkerWrapper` judge whether a run is due by the wall
+  clock. After K's 1860 s move, any `Schedulers.schedule` pass, such as the
+  one at the end of a catch-up run, hands `GreedyScheduler` the watchdog, now
+  due, and it runs in the app's process at once, while its JobScheduler job
+  still shows `earliest=+` about 13 minutes out; that run's end then opens
+  S1's gap.
+
+**From the product code and WorkManager's API documentation.** *S3, the
+arming leaves no gap.* Both jobs are armed at every task start with `KEEP`
+(`ResumeWatchdog.arm`; `_registerCatchupTask`, which the workmanager plugin
+maps to `ExistingPeriodicWorkPolicy.KEEP`), established from this repository.
+That `KEEP` leaves pending work as it is is the API's documented behaviour;
+`EnqueueRunnable` was not read.
+
+**Inferred, not proven.** That S4 is what happened in run 49509346722: a
+catch-up run (setup's, or one in the restarted process) ended after the move,
+the watchdog then ran in-process, and the read fell in its gap. A failed read
+is not ruled out either: main's check reported one as "not registered". That
+the job run 49440033904 found still job 1 was a run S2 left owed, due now. A
+missing job is the safe direction for the user's Stop; no product defect is
+indicated.
+
+**A second symptom, from the id.** The first version of the wait below also
+refused the job a round had forced until it was back under another id. Run
+49546436401 failed K on that criterion alone:
+
+```
+[K] force-run round 1: job 3
+RESUME-LANE-FAIL: K: after 90s, the catch-up's job (job 3) is the one forced, not yet registered again under a new id.
+```
+
+Its job lines at the deadline show both jobs registered, each with
+`earliest=+13m27s…` and `Ready: false (… !pending=true !active=true …)`, and
+its capture shows the forced run ended and the catch-up scheduled again as
+`Job ID 3` (S1). The product state was what K requires; the criterion was
+wrong.
+
+**What the lane does now.** K's verdict on the jobs is one polled wait,
+`wait_for_jobs_held K`, in place of `expect_jobs K 1 1`, with no job read after
+it: it passes on the first dump in which each job is registered once, neither
+queued nor running by its own `Ready:` line (`!pending=true` and
+`!active=true`), and held to run later (`earliest=+`), whatever its id. A forced
+run's job keeps its future `earliest` while it runs (`cmd jobscheduler run -f`
+overrides the constraints and leaves the run time, AOSP `android14-release`
+`executeRunCommand`), so the `Ready:` fields, not the id, keep the wait from
+passing on a job whose run is still queued or in flight. A job whose
+`Ready:` line is absent or lacks either field is never accepted: the wait polls
+on and fails at its deadline saying its queued or running state could not be
+read. A job that never comes back fails K at the deadline, with the last
+dump's verdict, Haven's job lines from it and `logcat.k.log` through the gate;
+a dump that failed or holds no job list fails as `the job list could not be
+read`, never as a job absent. A dump in S1's gap, or one showing a job queued,
+running or due now, does not pass, so the wait polls again; a dump taken while
+S4 runs the watchdog in-process still shows its job held and not active (by
+`androidx-main`'s source that run is `GreedyScheduler`'s, not a JobScheduler
+dispatch), which is what the list holds at that read, and nothing reads the
+list after it. A job registered once, neither
+queued nor running, but not held to run later is run (`run_job`) on each pass
+that finds it so, since an owed run can sit undispatched past the wait (run
+49440033904 above); forcing a run already owed changes nothing K proves, and
+the success condition stays "held", which shows the job came back after its
+run. A missing, duplicated, queued, running or unreadable job is never run.
+The control still needs both markers, from whichever run printed them. The
+wait adds 132 s to the job's worst case (8655 s to 8787 s), within its
+147-minute deadline.
+
+**If it recurs**, the message names the job and what the last dump showed:
+missing, queued or running, its state unreadable, or not held to run later.
+`Ready:`'s fields are read from AOSP `android14-release` source only; an image
+that prints the line otherwise reads as unreadable, never as held.
+
+## Known coverage gaps
+
+What the app proves through its own UI, beyond the main scenario: in
+`e2e_combined.dart`'s INV group, on all four core-flow lanes, a fresh install
+is invited and joins (`INV-ui`); declines, and a re-read of every inbox relay
+does not bring the invitation back, no circle is joined, nothing is sent into
+the circle and its KeyPackage is not replaced (`INV-decline`); and, removed by
+its admin, sends nothing into the circle when asked to, and the relay holds
+nothing of its own from the window watched, while on the poll lanes its map
+keeps no location sealed after the removal, and the verdict Circle details
+shows for the circle is the removed card, read afresh from the core
+(`INV-removed`; on the live lanes the map's absence rests on the core's
+`removed_member_cannot_decrypt_post_removal_location`). In
+`e2e_profile_sharing.dart` (both `e2e-profile` lanes), a peer's name, then a
+new name with a photo, reach the app's member tile and member sheet through
+the cold-start and resume refreshes, with no test-side fetch (`PROFILE-peer`).
+
+Left to lower layers, on purpose or for now:
+
+- **Admin-handoff fork reconciliation through a remaining member's production
+  poller.** The main scenario's `_reconcileHandoff` proves it through the
+  synthetic FFI path (`applyArrivalOrdered`); the app is the admin who leaves,
+  never a remaining member. A device proof needs a four-member circle or an
+  admin-grant flow.
+- **`INV-removed`'s map half on the live-sync lanes.** The poll lanes read the
+  map after a location fetch begun after the removal; the live plane hands no
+  completion for an event the device cannot open, so there the absence holds
+  by the core's proof (`removed_member_cannot_decrypt_post_removal_location`).
+- **The removed card on screen.** `INV-removed` asserts the verdict and the
+  copy the card resolves to, not the card in the opened sheet: after the
+  accept the Invitations page still covers the map.
+- **The other profile tiers.** `PROFILE-peer` drives the one-minute
+  foreground tier; circle select (15 min) and the anti-entropy tick (45 min)
+  are not driven on a device.
 
 ## What these lanes do NOT cover
 

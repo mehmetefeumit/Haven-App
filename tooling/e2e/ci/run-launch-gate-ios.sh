@@ -11,17 +11,32 @@
 #            app-ios-simulator.zip + .sha256), onboarded in its own words;
 #            the candidate installed over it with its data kept; the same
 #            terminal screen and the same name.
+#   baseline the upgrade leg from a fixed older release (BASELINE_TAG), run
+#            when the previous release is newer than it.
 #
 # The XCUITest bundle (tooling/e2e/ios-launch-gate) does the driving; this
 # script installs, blocks egress, picks which test method each xcodebuild run
 # executes (-only-testing) and classifies what came back.
 #
-# Offline, because a release build knows only production relays: pf blocks new
+# Offline, because a release build knows only production relays: pf drops new
 # TCP 80/443 and UDP 443 from the host the simulator shares (an anchor under
 # com.apple, a pf enable token kept and released, the rules and the anchor's
-# reach asserted). A probe that should be refused must fail before the first
-# leg and after the last, and the block is released on every exit (and again by
-# the workflow's `if: always()` step through --release-egress).
+# reach asserted). A probe that must not connect must fail before the first leg
+# and after the last, and the block is released on every exit (and again by the
+# workflow's `if: always()` step through --release-egress).
+#
+# Dropped, not refused: the Actions runner shares this host, and its Listener
+# cancels the job when a run-service lease renewal fails after a good one
+# (actions/runner#4635: a null dereference in the retry path) or its broker
+# poll fails ten times running. A refused connect fails each attempt at once,
+# so the renewal gives up 20-60 s into a refusal. A dropped SYN hangs each
+# attempt for a minute or more, so the renewal needs about 320 s of unbroken
+# block and the broker close to an hour (each of its ten errors is five
+# attempts), where a passing run's whole drive takes 4-8 min: a slow run can
+# still be cancelled, far more rarely. The workflow then
+# reads the runner's own log with runner-cancel-cause.sh, which reports which of
+# the lines those paths write it holds. Revert to `block return` once hosted
+# runners ship the fix for #4635.
 #
 # The predecessor is the newest by version of the non-draft, non-prerelease
 # releases with a plain vMAJOR.MINOR.PATCH tag below the candidate's (a pull
@@ -29,7 +44,8 @@
 # scripts/ci/launch_gate_yanked_releases.txt, that carries app-ios-simulator.zip
 # and its .sha256: a release whose iOS gate failed never reached TestFlight, so
 # the release before it is what iOS users upgrade from. It is looked up and
-# downloaded before egress is blocked.
+# downloaded before egress is blocked, as is the baseline's build, fetched by
+# its tag with the same checksum and unpacking checks.
 #
 # Usage:
 #   run-launch-gate-ios.sh <simulator-udid> <candidate Runner.app> <.xctestrun>
@@ -44,16 +60,19 @@
 #
 # Output: /tmp/launch-gate-ios/launch-gate-summary.log, the one file a lane
 # uploads, written by this script alone (legs, verdicts, the allowlisted lines
-# of each xcodebuild transcript, crash-report frames) and passed through the
-# log-privacy gate before it is echoed. Transcripts, result bundles and the
-# downloaded build stay in an owner-only work directory deleted on exit.
+# of each xcodebuild transcript and, for a failed leg, the main thread of an
+# app left running, crash-report fields and frames, and the termination records
+# the simulator logged) and passed through the log-privacy gate before it is
+# echoed. Transcripts, result bundles, samples, log exports and the downloaded
+# build stay in an owner-only work directory deleted on exit.
 #
 # Exit: 0 every leg passed; 1 the candidate failed (product); 3 infrastructure
 # (a second attempt runs only when this one started no test case); 4 the
-# previous release's build cannot serve as the upgrade source (yank it); 5 the
-# fresh legs passed and no iOS predecessor build exists to upgrade from; 2
-# misuse, or a missing or malformed yanked-release list. Written for bash 3.2,
-# macOS's /bin/bash, whichever bash PATH resolves.
+# previous release's build cannot serve as the upgrade source (yank it), or the
+# baseline's (re-pin it); 5 the fresh legs passed and no iOS predecessor build
+# exists to upgrade from; 2 misuse, a missing or malformed yanked-release list,
+# or a yanked baseline. Written for bash 3.2, macOS's /bin/bash, whichever bash
+# PATH resolves.
 
 set -euo pipefail
 
@@ -68,6 +87,12 @@ readonly BUNDLE_ID='com.oblivioustech.haven'
 readonly TEST_TARGET='LaunchGateUITests/LaunchGateUITests'
 readonly ASSET_ZIP='app-ios-simulator.zip'
 readonly PF_ANCHOR='com.apple/haven-launch-gate'
+# The last release whose iOS build stored the identity key through
+# flutter_secure_storage_darwin 0.2.0. Every later build reads such a Keychain
+# item only through darwin's legacy fallback, and once the previous release is
+# itself an 11.x build the upgrade leg no longer stores one
+# (check_release_launch_gated.sh G14).
+readonly BASELINE_TAG='v0.1.19'
 readonly NEEDLE_DIR=/tmp/haven-soak/needles
 readonly OUT_DIR=/tmp/launch-gate-ios
 readonly SUMMARY_LOG=/tmp/launch-gate-ios/launch-gate-summary.log
@@ -79,6 +104,10 @@ readonly TEST_ALLOWANCE_SECS=600
 readonly KILL_GRACE_SECS="${HAVEN_LAUNCH_GATE_KILL_GRACE_SECS:-30}"
 # How long ReportCrash may take to write a failed leg's report.
 readonly IPS_SETTLE_SECS="${HAVEN_LAUNCH_GATE_IPS_SETTLE_SECS:-30}"
+# A failed leg's `sample` and simulator-log read: the wedged simulator they
+# diagnose can hold either past the attempt's timeout.
+readonly DIAG_SECS="${HAVEN_LAUNCH_GATE_DIAG_SECS:-25}"
+readonly DIAG_GRACE_SECS=2
 readonly PROBE_SECS=10
 readonly STATE_DIR="${HAVEN_LAUNCH_GATE_STATE_DIR:-/tmp/haven-launch-gate-ios-state}"
 readonly DIAG_DIR="${HAVEN_LAUNCH_GATE_DIAG_DIR:-${HOME}/Library/Logs/DiagnosticReports}"
@@ -105,23 +134,27 @@ note() { printf '%s\n' "$*" >>"${SUMMARY_LOG}"; }
 # Bounded runs. macOS has no coreutils `timeout`.
 # ---------------------------------------------------------------------------
 
-# run_bounded <log> <cmd>... — the command's status, or 124 when it outlived
-# TEST_SECS (SIGTERM, then SIGKILL after KILL_GRACE_SECS).
+# run_bounded <secs> <grace secs> <log> <cmd>... — the command's status, or 124
+# when it was still running at <secs> (SIGTERM, then SIGKILL after <grace
+# secs>; 124 even when the SIGTERM ends it). No `shift`: the lane budget reads
+# the bound from the caller's argument.
 run_bounded() {
-  local log="$1" pid rc=0
-  shift
-  "$@" >>"${log}" 2>&1 &
+  local secs="$1" grace_secs="$2" log="$3" pid rc=0
+  "${@:4}" >>"${log}" 2>&1 &
   pid=$!
-  local deadline=$(( SECONDS + TEST_SECS ))
+  local deadline=$(( SECONDS + secs ))
   while (( SECONDS < deadline )); do
-    if ! kill -0 "${pid}" 2>/dev/null; then
-      wait "${pid}" || rc=$?
-      return "${rc}"
-    fi
+    kill -0 "${pid}" 2>/dev/null || break
     sleep 1
   done
+  # The last poll's sleep can carry the clock past the deadline after the
+  # command exited: only one still running now has outlived its bound.
+  if ! kill -0 "${pid}" 2>/dev/null; then
+    wait "${pid}" || rc=$?
+    return "${rc}"
+  fi
   kill -TERM "${pid}" 2>/dev/null || true
-  local grace=$(( SECONDS + KILL_GRACE_SECS ))
+  local grace=$(( SECONDS + grace_secs ))
   while (( SECONDS < grace )); do
     kill -0 "${pid}" 2>/dev/null || break
     sleep 1
@@ -160,8 +193,9 @@ sys.stdout.write("".join(v + "\0" for v in out))
 # Egress
 # ---------------------------------------------------------------------------
 
-# 0 when the probe was REFUSED, which is what a block must do.
-probe_refused() { # <url>
+# 0 when the probe did not connect, which is what a block must do. A dropped
+# SYN is never answered: curl gives up at PROBE_SECS.
+probe_blocked() { # <url>
   ! curl -sS --max-time "${PROBE_SECS}" -o /dev/null "$1" >/dev/null 2>&1
 }
 
@@ -172,16 +206,16 @@ block_egress_pf() {
   [[ -n "${token}" ]] || { GATE_REASON="pfctl -E returned no enable token"; return 3; }
   printf '%s\n' "${token}" >"${STATE_DIR}/pf.token"
   printf '%s\n' \
-    'block return out quick proto tcp from any to any port 443 flags S/SA' \
-    'block return out quick proto tcp from any to any port 80 flags S/SA' \
-    'block return out quick proto udp from any to any port 443' \
+    'block drop out quick proto tcp from any to any port 443 flags S/SA' \
+    'block drop out quick proto tcp from any to any port 80 flags S/SA' \
+    'block drop out quick proto udp from any to any port 443' \
     | sudo pfctl -a "${PF_ANCHOR}" -f - >/dev/null 2>&1 \
     || { GATE_REASON="pf refused the anchor's rules"; return 3; }
   rules="$(sudo pfctl -a "${PF_ANCHOR}" -sr 2>/dev/null)" || rules=""
-  grep -qE '^block return out quick proto tcp .*port = (443|https) flags S/SA' <<<"${rules}" \
-    && grep -qE '^block return out quick proto tcp .*port = (80|http|www) flags S/SA' <<<"${rules}" \
-    && grep -qE '^block return out quick proto udp .*port = (443|https)' <<<"${rules}" \
-    || { GATE_REASON="the pf anchor does not hold the three block rules"; return 3; }
+  grep -qE '^block drop out quick proto tcp .*port = (443|https) flags S/SA' <<<"${rules}" \
+    && grep -qE '^block drop out quick proto tcp .*port = (80|http|www) flags S/SA' <<<"${rules}" \
+    && grep -qE '^block drop out quick proto udp .*port = (443|https)' <<<"${rules}" \
+    || { GATE_REASON="the pf anchor does not hold the three drop rules"; return 3; }
   info="$(sudo pfctl -s info 2>/dev/null)" || info=""
   grep -q '^Status: Enabled' <<<"${info}" || { GATE_REASON="pf is not enabled"; return 3; }
   # Rules in an anchor the main ruleset never evaluates block nothing.
@@ -195,11 +229,11 @@ block_egress() {
   chmod 0700 "${STATE_DIR}"
   block_egress_pf || return $?
   egress_still_blocked || return $?
-  note "egress: blocked (pf); a probe that should be refused was refused"
+  note "egress: blocked (pf); a probe that must not connect did not"
 }
 
 egress_still_blocked() {
-  probe_refused https://github.com/ || { GATE_REASON="egress is not blocked: the probe connected"; return 3; }
+  probe_blocked https://github.com/ || { GATE_REASON="egress is not blocked: the probe connected"; return 3; }
 }
 
 release_egress() {
@@ -211,19 +245,21 @@ release_egress() {
 }
 
 # ---------------------------------------------------------------------------
-# The previous release's simulator build
+# The previous release's simulator build, and the baseline's
 # ---------------------------------------------------------------------------
 
 PREV_TAG=""
 PREV_APP=""
+BASE_APP=""
 declare -a PREV_ENV=()
+declare -a BASE_ENV=()
 declare -a CAND_ENV=()
 
 # resolve_previous — 0 with PREV_TAG/PREV_APP/PREV_ENV set; 5 no predecessor
 # build; 4 the predecessor's build is unusable; 3 the lookup failed; 2 the
 # yanked list is missing or malformed.
 resolve_previous() {
-  local releases yanked="" tag reason rc=0 dl="${WORK}/previous" line
+  local releases yanked="" tag reason rc=0
   [[ -f "${YANKED_LIST}" ]] || { GATE_REASON="the yanked-release list is missing"; return 2; }
   local platform
   while read -r tag platform reason; do
@@ -257,6 +293,63 @@ print(max(carrying, key=lambda r: ver(r["tag_name"]))["tag_name"])
     *) GATE_REASON="the predecessor could not be chosen"; return 3 ;;
   esac
   PREV_TAG="${tag}"
+  fetch_source "${tag}" previous || return $?
+  PREV_APP="${SOURCE_APP}"
+  PREV_ENV=("${LOADED_ENV[@]}")
+  note "upgrade: source ${tag}"
+}
+
+# resolve_baseline — 0 with BASE_APP/BASE_ENV set; 5 no baseline leg, because
+# the upgrade leg already starts from BASELINE_TAG or a release before it, or
+# there is no usable upgrade source; 4 the baseline's build is unusable; 3 its
+# download failed; 2 it is yanked for iOS. After resolve_previous.
+resolve_baseline() { # <resolve_previous rc>
+  local tag platform reason
+  while read -r tag platform reason; do
+    if [[ "${tag}" == "${BASELINE_TAG}" && "${platform}" =~ ^(ios|all)$ ]]; then
+      GATE_REASON="the baseline ${BASELINE_TAG} is yanked for iOS: re-pin BASELINE_TAG"
+      return 2
+    fi
+  done <"${YANKED_LIST}"
+  if (( $1 == 4 )); then
+    note "baseline: skipped (the upgrade source ${PREV_TAG} is unusable)"
+    return 5
+  fi
+  if (( $1 != 0 )); then
+    note "baseline: skipped (no upgrade source)"
+    return 5
+  fi
+  if [[ "${PREV_TAG}" == "${BASELINE_TAG}" ]]; then
+    note "baseline: skipped (${BASELINE_TAG} is the previous release: the upgrade leg covers it)"
+    return 5
+  fi
+  if ! version_above "${PREV_TAG}" "${BASELINE_TAG}"; then
+    note "baseline: skipped (${BASELINE_TAG} is not older than the upgrade source ${PREV_TAG})"
+    return 5
+  fi
+  fetch_source "${BASELINE_TAG}" baseline || return $?
+  BASE_APP="${SOURCE_APP}"
+  BASE_ENV=("${LOADED_ENV[@]}")
+  note "upgrade: baseline ${BASELINE_TAG}"
+}
+
+# version_above <vA.B.C> <vX.Y.Z> — 0 when the first is the later version.
+version_above() {
+  local IFS=. i
+  local -a a b
+  read -r -a a <<<"${1#v}"
+  read -r -a b <<<"${2#v}"
+  for i in 0 1 2; do
+    (( a[i] == b[i] )) || { (( a[i] > b[i] )); return; }
+  done
+  return 1
+}
+
+# fetch_source <tag> <name> — 0 with SOURCE_APP and LOADED_ENV set from <tag>'s
+# simulator asset and English ARB; 4 the build is unusable; 3 a download failed.
+SOURCE_APP=""
+fetch_source() {
+  local tag="$1" dl="${WORK}/$2" line
   mkdir -p "${dl}"
   gh release download "${tag}" --repo "${GITHUB_REPOSITORY}" --dir "${dl}" \
     --pattern "${ASSET_ZIP}" --pattern "${ASSET_ZIP}.sha256" >/dev/null 2>&1 \
@@ -270,16 +363,14 @@ print(max(carrying, key=lambda r: ver(r["tag_name"]))["tag_name"])
     || { GATE_REASON="${tag}'s ${ASSET_ZIP} does not match its checksum as downloaded"; return 3; }
   ditto -x -k "${dl}/${ASSET_ZIP}" "${dl}/x" >/dev/null 2>&1 \
     || { GATE_REASON="${tag}'s ${ASSET_ZIP} does not unpack"; return 4; }
-  PREV_APP="${dl}/x/Runner.app"
-  [[ "$(cd "${dl}/x" && ls)" == "Runner.app" ]] && simulator_app_ok "${PREV_APP}" \
+  SOURCE_APP="${dl}/x/Runner.app"
+  [[ "$(cd "${dl}/x" && ls)" == "Runner.app" ]] && simulator_app_ok "${SOURCE_APP}" \
     || { GATE_REASON="${tag}'s ${ASSET_ZIP} is not one simulator Runner.app"; return 4; }
   git -C "${REPO_ROOT}" fetch --quiet --depth=1 origin "+refs/tags/${tag}:refs/tags/${tag}" >/dev/null 2>&1 \
-    && git -C "${REPO_ROOT}" show "${tag}:haven/lib/l10n/app_en.arb" >"${WORK}/previous.arb" 2>/dev/null \
+    && git -C "${REPO_ROOT}" show "${tag}:haven/lib/l10n/app_en.arb" >"${dl}.arb" 2>/dev/null \
     || { GATE_REASON="${tag}'s English ARB could not be read"; return 3; }
-  load_env "${WORK}/previous.arb" \
+  load_env "${dl}.arb" \
     || { GATE_REASON="${tag}'s ARB lacks a label the journey needs"; return 4; }
-  PREV_ENV=("${LOADED_ENV[@]}")
-  note "upgrade: source ${tag}"
 }
 
 # simulator_app_ok <Runner.app> — Haven's bundle id, built for the simulator.
@@ -357,11 +448,14 @@ sys.exit(0 if str(head.get("bug_type")) == "309" else 1)
   return 0
 }
 
-# The exception and the crashed thread's frames (image basename + symbol) of
-# each report: no path, process id, timestamp, device or incident id.
+# The exception, its first code (an EXC_BAD_ACCESS's second is the faulting
+# address), who terminated the process (namespace, code, the terminating
+# process's name) and the crashed and main threads' frames (image basename +
+# symbol) of each report: no path, address, process id, timestamp, device or
+# incident id.
 ips_summary() { # <report>...
   python3 -I -c '
-import json, os, sys
+import json, os, re, sys
 for n, path in enumerate(sys.argv[1:], 1):
     with open(path, encoding="utf-8", errors="replace") as f:
         f.readline()
@@ -372,6 +466,17 @@ for n, path in enumerate(sys.argv[1:], 1):
             continue
     exc = body.get("exception") or {}
     print("crash report %d: %s %s" % (n, exc.get("type", "?"), exc.get("signal", "")))
+    code = re.match(r"(0x[0-9a-fA-F]{1,16})(?:,|$)", str(exc.get("codes", "")))
+    if code:
+        print("  exception code: " + code.group(1))
+    term = body.get("termination") or {}
+    if term:
+        code = term.get("code")
+        by = str(term.get("byProc", ""))
+        print("  termination: namespace %s, code %s%s" % (
+            term.get("namespace", "?") if re.fullmatch(r"[A-Z_]{1,32}", str(term.get("namespace", ""))) else "?",
+            hex(code) if isinstance(code, int) else "?",
+            ", by " + by if re.fullmatch(r"[A-Za-z0-9_.-]{1,40}", by) else ""))
     images = body.get("usedImages") or []
     def image(i):
         if isinstance(i, int) and 0 <= i < len(images):
@@ -386,20 +491,182 @@ for n, path in enumerate(sys.argv[1:], 1):
     i = body.get("faultingThread")
     if isinstance(i, int) and 0 <= i < len(threads):
         frames("crashed thread", threads[i].get("frames") or [])
+    main = next((k for k, t in enumerate(threads) if t.get("queue") == "com.apple.main-thread"), 0)
+    if threads and main != i:
+        frames("main thread", threads[main].get("frames") or [])
     if body.get("lastExceptionBacktrace"):
         frames("last exception backtrace", body["lastExceptionBacktrace"])
 ' "$@"
 }
 
+# Frame lines (stdin) as the log-privacy gate can read them, because a summary
+# the gate flags is deleted unread, evidence and all: a Rust symbol printed
+# demangled with its hash, as `sample` prints one, loses its `::h<16 hex>`; a
+# Swift argument-label list `(a:b:)` is written `(a b)`, so a `name:` label
+# does not read as a name assigned a value; and any unbroken run long enough to
+# pass for base64 is cut.
+frame_names() {
+  python3 -I -c '
+import re, sys
+for line in sys.stdin:
+    line = re.sub(r"::h[0-9a-f]{16}\b", "", line.rstrip("\n"))
+    line = re.sub(r"\(((?:[A-Za-z_][A-Za-z0-9_]*:)+)\)", lambda m: "(" + m.group(1)[:-1].replace(":", " ") + ")", line)
+    print(re.sub(r"[A-Za-z0-9+/_$]{32,}", lambda m: m.group(0)[:24] + "…", line))
+'
+}
+
+# A stalled launch writes no crash report, and a test that fails on it can
+# leave it running: a one-second sample of the simulator app (a host process)
+# says where its main thread is held. Its heaviest path, leaf last, as image
+# basename + symbol: no address, offset, path or process id.
+app_main_thread() { # <leg>
+  local pid rc=0 out="${WORK}/$1.sample"
+  pid="$(pgrep -f "/Devices/${UDID}/data/Containers/Bundle/Application/[^/]+/Runner\.app/Runner( |\$)" | head -n 1)" || pid=""
+  if [[ ! "${pid}" =~ ^[0-9]+$ ]]; then
+    note "leg $1: the app was not running after the test"
+    return 0
+  fi
+  # Which of the three it was tells a read that never finished from a refusal.
+  run_bounded "${DIAG_SECS}" "${DIAG_GRACE_SECS}" /dev/null sample "${pid}" 1 -mayDie -file "${out}" || rc=$?
+  if (( rc == 124 )); then
+    note "leg $1: the app was running after the test; sample was still running after ${DIAG_SECS} s"
+    return 0
+  elif (( rc != 0 )); then
+    note "leg $1: the app was running after the test; sample exited ${rc}"
+    return 0
+  elif [[ ! -s "${out}" ]]; then
+    note "leg $1: the app was running after the test; sample wrote nothing"
+    return 0
+  fi
+  note "leg $1: the app was running after the test; its main thread's heaviest path, leaf last:"
+  python3 -I -c '
+import re, sys
+thread = re.compile(r"^\s*\d+\s+Thread_\d+")
+frame = re.compile(r"^(\s*[+!:| ]*\s*)\d+\s+(.*?)\s+\(in ([^)]*)\)")
+path, inside, depth = [], False, -1
+with open(sys.argv[1], encoding="utf-8", errors="replace") as f:
+    for line in f:
+        if thread.match(line):
+            if inside:
+                break
+            inside = "com.apple.main-thread" in line
+            continue
+        m = frame.match(line) if inside else None
+        if not m:
+            if path:
+                break
+            continue
+        if len(m.group(1)) <= depth:
+            break
+        depth = len(m.group(1))
+        path.append((m.group(3), re.sub(r"\s*\[?0x[0-9a-fA-F]+\]?", "", m.group(2))))
+if not path:
+    print("  no main-thread call graph in the sample")
+for k, (image, symbol) in enumerate(path[-40:]):
+    print("    #%02d %s %s" % (k, image, symbol))
+' "${out}" | frame_names >>"${SUMMARY_LOG}"
+}
+
+# What the simulator's own daemons logged about the app ending since <since>
+# (RunningBoard's terminate and exit contexts, launchd_sim's exit status, a
+# watchdog): a process the system ended writes no crash report. Fixed phrases
+# with the codes, names and durations they carry, never a log line itself, a
+# process id, an identity or a timestamp.
+termination_records() { # <leg> <since, local "YYYY-MM-DD HH:MM:SS">
+  local rc=0 out="${WORK}/$1.termination"
+  : >"${out}"
+  run_bounded "${DIAG_SECS}" "${DIAG_GRACE_SECS}" "${out}" xcrun simctl spawn "${UDID}" log show \
+    --start "$2" --info --style ndjson \
+    --predicate "process != \"Runner\" AND eventMessage CONTAINS \"${BUNDLE_ID}\"" || rc=$?
+  if (( rc == 124 )); then
+    note "leg $1: the simulator's log was still being read after ${DIAG_SECS} s"
+    return 0
+  elif (( rc != 0 )); then
+    note "leg $1: the simulator's log read exited ${rc}"
+    return 0
+  fi
+  python3 -I -c '
+import json, os, re, sys
+name = re.compile(r"[A-Za-z0-9_.-]{1,40}")
+def phrases(msg):
+    out = []
+    m = re.search(r"exited due to (SIG[A-Z]{2,8})", msg)
+    if m:
+        by = re.search(r"sent by ([A-Za-z0-9_.-]{1,40})\[\d+\]", msg)
+        ran = re.search(r"ran for (\d+)ms", msg)
+        out.append("exited on " + m.group(1) + (", sent by " + by.group(1) if by else "")
+                   + (", after %s ms" % ran.group(1) if ran else ""))
+    m = re.search(r"exited with (?:abnormal )?code:? ?(-?\d+)", msg)
+    if m:
+        out.append("exited with code " + m.group(1))
+    for reason in sorted(set(re.findall(r"\bOS_REASON_[A-Z_]{2,40}\b", msg))):
+        out.append("reason " + reason)
+    m = re.search(r"RBSTerminateContext\|([^>]*)", msg)
+    if m:
+        ctx, parts = m.group(1), []
+        for key in ("domain", "code"):
+            v = re.search(r"\b" + key + r":(0x[0-9A-Fa-f]{1,16}|\d{1,10})\b", ctx)
+            if v:
+                parts.append(key + " " + v.group(1))
+        why = re.search(r"explanation:([A-Za-z][A-Za-z -]{0,60})", ctx)
+        if why:
+            parts.append("(" + why.group(1).strip() + ")")
+        event = re.search(r"WatchdogEvent: ([A-Za-z-]{1,40})", msg)
+        if event:
+            parts.append("watchdog event " + event.group(1))
+        out.append("terminated with context " + " ".join(parts))
+    m = re.search(r"RBSProcessExitContext\| ([a-z]{1,20})", msg)
+    if m:
+        status = re.search(r"domain:([a-z]{1,20})\((\d+)\) code:([A-Za-z0-9_]{1,40})\((-?\d+)\)", msg)
+        out.append("process exit " + m.group(1) + (
+            "; domain %s(%s) code %s(%s)" % status.groups() if status else ""))
+    m = re.search(r"termination reported by launchd \((-?\d+), (-?\d+), (-?\d+)\)", msg)
+    if m:
+        out.append("termination reported by launchd (%s, %s, %s)" % m.groups())
+    m = re.search(r"exhausted real \(wall clock\) time allowance of ([0-9]{1,4}\.[0-9]{1,3}|[0-9]{1,4}) seconds", msg)
+    if m:
+        out.append("exhausted its wall-clock allowance of %s s" % m.group(1))
+    if "Timed-out waiting for process" in msg:
+        out.append("timed out waiting for the process to invalidate an assertion")
+    if "Assertion did invalidate due to timeout" in msg:
+        out.append("an assertion expired")
+    return out
+seen = []
+with open(sys.argv[1], encoding="utf-8", errors="replace") as f:
+    for raw in f:
+        try:
+            rec = json.loads(raw)
+        except ValueError:
+            continue
+        if not isinstance(rec, dict):
+            continue
+        proc = os.path.basename(str(rec.get("processImagePath") or ""))
+        proc = proc if name.fullmatch(proc) else "?"
+        for p in phrases(str(rec.get("eventMessage") or "")):
+            line = "  %s: %s" % (proc, p)
+            if line not in seen:
+                seen.append(line)
+if not seen:
+    print("  none")
+for line in seen[:24]:
+    print(line)
+' "${out}" >"${out}.summary"
+  note "leg $1: termination records the simulator logged for the app during the leg:"
+  cat "${out}.summary" >>"${SUMMARY_LOG}"
+}
+
 # The transcript lines a summary may keep: test-case progress, XCTest failure
-# and xcodebuild error lines, the result banners and the terminal marker.
+# and xcodebuild error lines, the result banners, the terminal marker and the
+# word naming a missed name restore.
 # Paths are cut to their last component and UUIDs (the simulator's) dropped.
+# A line is cut at 640 characters: a failure names what was on screen after
+# its reason (LaunchGateUITests.swift `seen()`), up to about 510 in all.
 transcript_lines() { # <transcript>
   python3 -I -c '
 import re, sys
 uuid = re.compile(r"\b[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\b")
 path = re.compile(r"(?<![\w.])/(?:[^\s/:\x27\"]+/)+([^\s/:\x27\"]+)")
-keep = re.compile(r"^\s*Test [Cc]ase \x27.*\x27 (started|passed|failed)|: error: |^\*\* TEST .*\*\*$|^\s*Executed \d+ tests?,|LAUNCH-GATE-TERMINAL (SETUP_HELD|MAP)$|^Testing failed:")
+keep = re.compile(r"^\s*Test [Cc]ase \x27.*\x27 (started|passed|failed)|: error: |^\*\* TEST .*\*\*$|^\s*Executed \d+ tests?,|LAUNCH-GATE-TERMINAL (SETUP_HELD|MAP)$|LAUNCH-GATE-RESTORE (LATE|EMPTY|REPLACED|UNCHANGED)$|^Testing failed:")
 tail = False
 with open(sys.argv[1], encoding="utf-8", errors="replace") as f:
     for raw in f:
@@ -408,7 +675,7 @@ with open(sys.argv[1], encoding="utf-8", errors="replace") as f:
             continue
         if keep.search(line) or (tail and line.startswith("\t")):
             tail = line.startswith("Testing failed:") or (tail and line.startswith("\t"))
-            print("  | " + uuid.sub("<uuid>", path.sub(r"\1", line))[:300])
+            print("  | " + uuid.sub("<uuid>", path.sub(r"\1", line))[:640])
         else:
             tail = False
 ' "$1"
@@ -419,10 +686,11 @@ with open(sys.argv[1], encoding="utf-8", errors="replace") as f:
 run_test() {
   local leg="$1" method="$2" rc=0 started=0 passed=0 failed=0
   shift 2
-  local log="${WORK}/${leg}.log" mark="${WORK}/${leg}.ips-mark" crashes
+  local log="${WORK}/${leg}.log" mark="${WORK}/${leg}.ips-mark" crashes since diagnose=0
   : >"${log}"
   ips_mark "${mark}"
-  run_bounded "${log}" env "$@" xcodebuild test-without-building \
+  since="$(date '+%Y-%m-%d %H:%M:%S')"
+  run_bounded "${TEST_SECS}" "${KILL_GRACE_SECS}" "${log}" env "$@" xcodebuild test-without-building \
     -xctestrun "${XCTESTRUN}" -destination "id=${UDID}" \
     -only-testing:"${TEST_TARGET}/${method}" -parallel-testing-enabled NO \
     -test-timeouts-enabled YES -maximum-test-execution-time-allowance "${TEST_ALLOWANCE_SECS}" \
@@ -434,9 +702,12 @@ run_test() {
   (( started )) && TEST_STARTED=1
   note "leg ${leg}: ${method} (xcodebuild rc ${rc})"
   transcript_lines "${log}" >>"${SUMMARY_LOG}"
+  (( started )) && (( ! passed || failed || rc != 0 )) && diagnose=1
+  # First, while a stalled app may still be running.
+  (( diagnose )) && app_main_thread "${leg}"
   # A failed leg's report can land a moment after the process died.
   crashes="$(ips_new_crashes "${mark}")"
-  if [[ -z "${crashes}" ]] && (( started )) && (( ! passed || failed || rc != 0 )); then
+  if [[ -z "${crashes}" ]] && (( diagnose )); then
     local deadline=$(( SECONDS + IPS_SETTLE_SECS ))
     while (( SECONDS < deadline )); do
       crashes="$(ips_new_crashes "${mark}")"
@@ -448,9 +719,12 @@ run_test() {
     local -a reports=()
     while IFS= read -r f; do reports+=("${f}"); done <<<"${crashes}"
     note "leg ${leg}: the app crashed"
-    ips_summary "${reports[@]}" >>"${SUMMARY_LOG}"
-    return 1
+    ips_summary "${reports[@]}" | frame_names >>"${SUMMARY_LOG}"
+  elif (( diagnose )); then
+    note "leg ${leg}: no crash report for the app within ${IPS_SETTLE_SECS} s"
   fi
+  (( diagnose )) && termination_records "${leg}" "${since}"
+  [[ -z "${crashes}" ]] || return 1
   if (( passed && ! failed && rc == 0 )); then return 0; fi
   if (( ! started )); then
     note "leg ${leg}: no test case started"
@@ -483,42 +757,44 @@ leg_fresh() {
   return "${rc}"
 }
 
+# leg_upgrade <leg> <source tag> <source Runner.app> [<source env>...] — the
+# source onboarded as test run <leg>-source, then the candidate over it as <leg>.
 leg_upgrade() {
-  local rc=0 terminal digest salt want got
+  local leg="$1" tag="$2" app="$3" rc=0 terminal digest salt want got
+  shift 3
   uninstall_app "${UDID}" || return 3
-  xcrun simctl install "${UDID}" "${PREV_APP}" >/dev/null 2>&1 \
-    || { GATE_REASON="the simulator refused to install ${PREV_TAG}'s build"; return 3; }
+  xcrun simctl install "${UDID}" "${app}" >/dev/null 2>&1 \
+    || { GATE_REASON="the simulator refused to install ${tag}'s build"; return 3; }
   xcrun simctl privacy "${UDID}" grant location "${BUNDLE_ID}" >/dev/null 2>&1 \
     || { GATE_REASON="the location grant for the upgrade source failed"; return 3; }
   salt="$(openssl rand -hex 16)" || salt=""
   [[ "${salt}" =~ ^[0-9a-f]{32}$ ]] || { GATE_REASON="no salt could be drawn"; return 3; }
-  run_test upgrade-source testOnboardUpgradeSource \
-    ${PREV_ENV[@]+"${PREV_ENV[@]}"} "TEST_RUNNER_GATE_NAME_SALT=${salt}" || rc=$?
+  run_test "${leg}-source" testOnboardUpgradeSource "$@" "TEST_RUNNER_GATE_NAME_SALT=${salt}" || rc=$?
   case "${rc}" in
     0) ;;
     3) GATE_REASON="the upgrade source's test never started"; return 3 ;;
-    *) GATE_REASON="${PREV_TAG}'s build did not onboard offline: it cannot be the upgrade source"; return 4 ;;
+    *) GATE_REASON="${tag}'s build did not onboard offline: it cannot be the upgrade source"; return 4 ;;
   esac
-  terminal="$(marker upgrade-source TERMINAL)"
-  digest="$(marker upgrade-source NAME-DIGEST)"
+  terminal="$(marker "${leg}-source" TERMINAL)"
+  digest="$(marker "${leg}-source" NAME-DIGEST)"
   [[ "${terminal}" =~ ^(SETUP_HELD|MAP)$ && "${digest}" =~ ^[0-9a-f]{64}$ ]] \
     || { GATE_REASON="the upgrade source's test passed without reporting its terminal and digest"; return 1; }
-  note "leg upgrade-source: PASS (${PREV_TAG}, terminal ${terminal})"
+  note "leg ${leg}-source: PASS (${tag}, terminal ${terminal})"
 
   xcrun simctl install "${UDID}" "${CANDIDATE}" >/dev/null 2>&1 \
-    || { GATE_REASON="the simulator refused to install the candidate over ${PREV_TAG}"; return 1; }
+    || { GATE_REASON="the simulator refused to install the candidate over ${tag}"; return 1; }
   want="$(shasum -a 256 "${CANDIDATE}/$(bundle_executable "${CANDIDATE}")" | cut -d' ' -f1)"
   got="$(installed_executable_sha "${UDID}")" || got=""
   [[ -n "${got}" && "${got}" == "${want}" ]] \
     || { GATE_REASON="after the upgrade the simulator does not run the candidate's executable"; return 1; }
   rc=0
-  run_test upgrade testUpgradedCandidateRelaunch ${CAND_ENV[@]+"${CAND_ENV[@]}"} \
+  run_test "${leg}" testUpgradedCandidateRelaunch ${CAND_ENV[@]+"${CAND_ENV[@]}"} \
     "TEST_RUNNER_GATE_NAME_SALT=${salt}" "TEST_RUNNER_GATE_EXPECT_TERMINAL=${terminal}" \
     "TEST_RUNNER_GATE_EXPECT_NAME_DIGEST=${digest}" || rc=$?
   case "${rc}" in
-    0) note "leg upgrade: PASS (over ${PREV_TAG}: terminal ${terminal} and the name kept)" ;;
+    0) note "leg ${leg}: PASS (over ${tag}: terminal ${terminal} and the name kept)" ;;
     3) GATE_REASON="the upgraded candidate's test never started" ;;
-    *) GATE_REASON="the candidate failed after the upgrade from ${PREV_TAG}" ;;
+    *) GATE_REASON="the candidate failed after the upgrade from ${tag}" ;;
   esac
   return "${rc}"
 }
@@ -605,9 +881,11 @@ for devs in json.load(sys.stdin)["devices"].values():
     || { GATE_REASON="the candidate's ARB lacks a label the journey needs: update the gate with the product"; return 1; }
   CAND_ENV=("${LOADED_ENV[@]}")
 
-  local prev_rc=0
+  local prev_rc=0 base_rc=0
   resolve_previous || prev_rc=$?
   if (( prev_rc == 2 || prev_rc == 3 )); then return "${prev_rc}"; fi
+  resolve_baseline "${prev_rc}" || base_rc=$?
+  if (( base_rc == 2 || base_rc == 3 )); then return "${base_rc}"; fi
 
   block_egress || return $?
 
@@ -615,11 +893,18 @@ for devs in json.load(sys.stdin)["devices"].values():
   leg_fresh || rc=$?
   (( rc == 0 )) || return "${rc}"
   if (( prev_rc == 0 )); then
-    leg_upgrade || rc=$?
+    leg_upgrade upgrade "${PREV_TAG}" "${PREV_APP}" ${PREV_ENV[@]+"${PREV_ENV[@]}"} || rc=$?
+    (( rc == 0 )) || return "${rc}"
+  fi
+  if (( base_rc == 0 )); then
+    leg_upgrade baseline "${BASELINE_TAG}" "${BASE_APP}" ${BASE_ENV[@]+"${BASE_ENV[@]}"} || rc=$?
     (( rc == 0 )) || return "${rc}"
   fi
   # A pass, or rc 4/5, is offline only if the block held to the end.
   egress_still_blocked || return 3
+  # An unusable baseline build, like an unusable predecessor, is named after
+  # the legs that could run.
+  (( base_rc != 4 )) || return 4
   return "${prev_rc}"
 }
 
@@ -629,7 +914,7 @@ for devs in json.load(sys.stdin)["devices"].values():
 # ---------------------------------------------------------------------------
 run_self_test() {
   local tmp ran=0 fail=0
-  local -r SELF_TEST_FIXTURES=40
+  local -r SELF_TEST_FIXTURES=83
   tmp="$(mktemp -d)"
   # shellcheck disable=SC2064
   trap "rm -rf '${tmp}' '${OUT_DIR}'" RETURN
@@ -656,8 +941,31 @@ case "$1" in
   get_app_container) [[ -d "${sim}/app" ]] || exit 1; echo "${sim}/app" ;;
   privacy) echo "privacy $3 $4" >>"${sim}/events" ;;
   keychain) [[ "$3" == reset && -z "${FAKE_KEYCHAIN_FAIL:-}" ]] || exit 1; echo "keychain reset" >>"${sim}/events" ;;
+  spawn)
+    [[ "$2" == UDID-1 && "$3" == log && "$4" == show ]] || exit 9
+    echo "log show ${*:5}" >>"${sim}/events"
+    [[ -z "${FAKE_DIAG_HANG:-}" ]] || read -r _ <"${sim}/never"
+    [[ -z "${FAKE_SIM_LOG:-}" ]] || cat "${FAKE_SIM_LOG}"
+    exit "${FAKE_DIAG_EXIT:-0}" ;;
   *) exit 9 ;;
 esac
+EOF
+  # FAKE_APP_PID: the pid a running simulator app answers with. FAKE_DIAG_EXIT:
+  # the status `sample` and `log show` exit with, after writing what they read.
+  cat >"${tmp}/bin/pgrep" <<'EOF'
+#!/usr/bin/env bash
+echo "pgrep $*" >>"${FAKE_SIM}/events"
+[[ -n "${FAKE_APP_PID:-}" ]] || exit 1
+echo "${FAKE_APP_PID}"
+EOF
+  cat >"${tmp}/bin/sample" <<'EOF'
+#!/usr/bin/env bash
+echo "sample $1" >>"${FAKE_SIM}/events"
+[[ -z "${FAKE_DIAG_HANG:-}" ]] || read -r _ <"${FAKE_SIM}/never"
+out=""
+while (( $# )); do [[ "$1" == -file ]] && out="$2"; shift; done
+cp "${FAKE_SAMPLE}" "${out}"
+exit "${FAKE_DIAG_EXIT:-0}"
 EOF
   cat >"${tmp}/bin/xcodebuild" <<'EOF'
 #!/usr/bin/env bash
@@ -669,6 +977,11 @@ echo "xcodebuild ${method} on ${which}" >>"${FAKE_SIM}/events"
 mode="${FAKE_XCB_MODE:-pass}"
 [[ "${FAKE_XCB_ONLY:-${method}}" == "${method}" ]] || mode=pass
 [[ "${method}" == testUpgradedCandidateRelaunch && -n "${FAKE_XCB_UPGRADE_MODE:-}" ]] && mode="${FAKE_XCB_UPGRADE_MODE}"
+# FAKE_XCB_FAIL_ON: fail while that source is installed; FAKE_XCB_FAIL_OVER:
+# fail the candidate's relaunch over that source.
+over="$(sed -n 's/^install \(previous-.*\)$/\1/p' "${FAKE_SIM}/events" | tail -n 1)"
+[[ -n "${FAKE_XCB_FAIL_ON:-}" && "${which}" == "${FAKE_XCB_FAIL_ON}" ]] && mode=fail
+[[ -n "${FAKE_XCB_FAIL_OVER:-}" && "${method}" == testUpgradedCandidateRelaunch && "${over}" == "${FAKE_XCB_FAIL_OVER}" ]] && mode=fail
 case "${mode}" in
   nostart)
     printf 'Testing failed:\n\tTest runner never began executing tests after launching.  Check device logs for (%s-EF0123456789)\n** TEST EXECUTE FAILED **\n' 'ABCDEF01-2345-6789-ABCD'
@@ -684,14 +997,23 @@ case "${method}" in
     echo "LAUNCH-GATE-TERMINAL SETUP_HELD"
     echo "LAUNCH-GATE-NAME-DIGEST ${FAKE_DIGEST:-$(printf 'ab%.0s' {1..32})}" ;;
 esac
-if [[ "${mode}" == fail || "${mode}" == crash ]]; then
+if [[ "${mode}" == fail || "${mode}" == crash || "${mode}" == screen || "${mode}" == gone ]]; then
   if [[ "${mode}" == crash ]]; then
+    exc='{"type":"EXC_CRASH","signal":"SIGABRT","codes":"0x0000000000000000, 0x0000000000000000"}'
+    [[ -z "${FAKE_EXC:-}" ]] || exc="${FAKE_EXC}"
     { printf '{"bug_type":"309","app_name":"Runner","timestamp":"2026-11-14 10:00:01.00 +0000"}\n'
-      printf '{"procPath":"/Users/runner/Library/Developer/CoreSimulator/Devices/%s-EF0123456789/data/Containers/Bundle/Application/X/Runner.app/Runner","pid":4242,"exception":{"type":"EXC_CRASH","signal":"SIGABRT"},"faultingThread":0,"threads":[{"frames":[{"imageIndex":0,"symbol":"__pthread_kill"},{"imageIndex":1,"symbol":"rust_panic"}]}],"usedImages":[{"name":"libsystem_kernel.dylib","path":"/usr/lib/system/libsystem_kernel.dylib"},{"path":"/Users/runner/x/rust_lib_haven.framework/rust_lib_haven"}]}\n' 'ABCDEF01-2345-6789-ABCD'
+      printf '{"procPath":"/Users/runner/Library/Developer/CoreSimulator/Devices/%s-EF0123456789/data/Containers/Bundle/Application/X/Runner.app/Runner","pid":4242,"exception":%s,"termination":{"namespace":"SIGNAL","code":6,"byProc":"Runner","byPid":4242,"indicator":"Abort trap: 6"},"faultingThread":1,"threads":[{"queue":"com.apple.main-thread","frames":[{"imageIndex":0,"symbol":"mach_msg2_trap"},{"imageIndex":2,"symbol":"UIApplicationMain"},{"imageIndex":3,"symbol":"$s6Runner11AppDelegateC11application_29didFinishLaunchingWithOptionsSbSo13UIApplicationC_tF"}]},{"frames":[{"imageIndex":0,"symbol":"__pthread_kill"},{"imageIndex":1,"symbol":"rust_panic"}]}],"usedImages":[{"name":"libsystem_kernel.dylib","path":"/usr/lib/system/libsystem_kernel.dylib"},{"path":"/Users/runner/x/rust_lib_haven.framework/rust_lib_haven"},{"name":"UIKitCore"},{"name":"Runner"}]}\n' 'ABCDEF01-2345-6789-ABCD' "${exc}"
     } >"${FAKE_DIAG}/Runner-2026-11-14-100001.ips"
     printf '{"bug_type":"409"}\n{}\n' >"${FAKE_DIAG}/Runner-2026-11-14-100002.ips"
   fi
-  printf "/Users/runner/work/Haven-App/tooling/e2e/ios-launch-gate/LaunchGateUITests/LaunchGateUITests.swift:120: error: -[LaunchGateUITests.LaunchGateUITests %s] : failed: caught error: \"the app showed onboardingCreateIdentityError at the onboarding journey\"\n" "${method}"
+  [[ -z "${FAKE_RESTORE:-}" ]] || printf 'LAUNCH-GATE-RESTORE %s\n' "${FAKE_RESTORE}"
+  if [[ "${mode}" == gone ]]; then
+    printf "/Users/runner/work/Haven-App/tooling/e2e/ios-launch-gate/LaunchGateUITests/LaunchGateUITests.swift:107: error: -[LaunchGateUITests.LaunchGateUITests %s] : Application 'com.oblivioustech.haven' does not have a process ID\n" "${method}"
+  elif [[ "${mode}" == screen ]]; then
+    printf "/Users/runner/work/Haven-App/tooling/e2e/ios-launch-gate/LaunchGateUITests/LaunchGateUITests.swift:274: error: -[LaunchGateUITests.LaunchGateUITests %s] : failed: caught error: \"onboardingCreateIdentityCta was not shown within 90 s at the upgraded candidate's first launch; on screen: keys [commonSettings, locationDisclosureNotNow, onboardingCreateIdentityCta, onboardingCreateIdentityError, onboardingDisplayNameError, onboardingFinishSetupError, onboardingWelcomeCta], labelled elements; app runningBackgroundSuspended\"\n" "${method}"
+  else
+    printf "/Users/runner/work/Haven-App/tooling/e2e/ios-launch-gate/LaunchGateUITests/LaunchGateUITests.swift:120: error: -[LaunchGateUITests.LaunchGateUITests %s] : failed: caught error: \"the app showed onboardingCreateIdentityError at the onboarding journey\"\n" "${method}"
+  fi
   printf "Test Case '-[LaunchGateUITests.LaunchGateUITests %s]' failed (3.000 seconds).\n" "${method}"
   printf '** TEST EXECUTE FAILED **\n'
   exit 65
@@ -714,7 +1036,9 @@ case "$*" in
   *) exit 9 ;;
 esac
 EOF
-  # FAKE_CURL_LEAK=always connects every probe; =late every probe after the first.
+  # FAKE_CURL_LEAK=always connects every probe; =late every probe after the
+  # first. A blocked probe times out (28), as at a dropped SYN; one without its
+  # own bound would wait on that SYN past the step, so it counts as connected.
   cat >"${tmp}/bin/curl" <<'EOF'
 #!/usr/bin/env bash
 echo probe >>"${FAKE_SIM}/probes"
@@ -722,7 +1046,8 @@ case "${FAKE_CURL_LEAK:-}" in
   always) exit 0 ;;
   late) [[ "$(wc -l <"${FAKE_SIM}/probes")" -gt 1 ]] && exit 0 ;;
 esac
-[[ -e "${FAKE_SIM}/blocked" ]] && exit 7
+[[ " $* " == *" --max-time 10 "* ]] || exit 0
+[[ -e "${FAKE_SIM}/blocked" ]] && exit 28
 exit 0
 EOF
   cat >"${tmp}/bin/gh" <<'EOF'
@@ -750,7 +1075,76 @@ EOF
   chmod +x "${tmp}/bin/"*
   mkfifo "${tmp}/sim/never"
 
+  # (0) run_bounded itself, on a clock its `sleep` moves a minute past the
+  #     bound: in a shell of its own, so this script never sets SECONDS
+  #     (check_e2e_lane_budget.sh then reads no wall-clock loop in it). The
+  #     command is held on a FIFO, so the first poll finds it running; with
+  #     RELEASE_ONCE that poll's sleep lets it exit and waits until it is gone.
+  mkfifo "${tmp}/release"
+  _bounded() { # [env assignments...] — RC from run_bounded 2 1 on a command that returns 7
+    RC=0
+    env RELEASE="${tmp}/release" "$@" bash -c "set -euo pipefail; $(declare -f run_bounded)"'
+      held() { read -r _ <"${RELEASE}"; return "$1"; }
+      sleep() {
+        if [[ -n "${RELEASE_ONCE:-}" ]]; then
+          RELEASE_ONCE=""
+          printf "\n" >"${RELEASE}"
+          while kill -0 "$!" 2>/dev/null; do :; done
+        fi
+        SECONDS=$(( SECONDS + 60 ))
+      }
+      run_bounded 2 1 /dev/null held 7' || RC=$?
+  }
+  _bounded RELEASE_ONCE=1
+  ran=$((ran + 1))
+  if (( RC == 7 )); then
+    printf '  PASS a command that exited in the poll that crossed its bound keeps its own status\n'
+  else
+    printf 'SELF-TEST FAIL: a command that exited in the poll that crossed its bound keeps its own status (got rc %s)\n' "${RC}" >&2; fail=1
+  fi
+  _bounded
+  ran=$((ran + 1))
+  if (( RC == 124 )); then
+    printf '  PASS a command still running past its bound is stopped as 124\n'
+  else
+    printf 'SELF-TEST FAIL: a command still running past its bound is stopped as 124 (got rc %s)\n' "${RC}" >&2; fail=1
+  fi
+
   # --- fixtures ----------------------------------------------------------
+  # A `sample` report of a launch held on the main thread, in its own layout:
+  # a header naming the process, its path and pid, then a call graph per
+  # thread whose frames carry offsets and addresses, Swift's demangled with
+  # their argument labels and Rust's demangled with their hash.
+  local dev='ABCDEF01-2345-6789-ABCD''-EF0123456789' inst='0F1E2D3C-4B5A-6978-8796''-A5B4C3D2E1F0'
+  sed "s/@DEVICE@/${dev}/g" >"${tmp}/sample.txt" <<'EOF'
+Analysis of sampling Runner (pid 4242) every 1 millisecond
+Process:         Runner [4242]
+Path:            /Users/runner/Library/Developer/CoreSimulator/Devices/@DEVICE@/data/Containers/Bundle/Application/X/Runner.app/Runner
+
+Call graph:
+    812 Thread_77001   DispatchQueue_1: com.apple.main-thread  (serial)
+    + 812 start  (in dyld) + 6076  [0x18c7c2b4c]
+    +   812 main  (in Runner) + 120  [0x100c3e1a4]  AppDelegate.swift:24
+    +     812 UIApplicationMain  (in UIKitCore) + 148  [0x18e1a0f30]
+    +       810 Runner.SecureStore.read(name:value:)  (in Runner) + 88  [0x100c3f0a8]  SecureStore.swift:12
+    +       ! 810 haven_core::storage_reset::reset_pre_v2_storage::h0123456789abcdef  (in rust_lib_haven) + 52  [0x10a000b00]
+    +       !   810 SecItemCopyMatching  (in Security) + 300  [0x18f000a10]
+    +       !     810 mach_msg2_trap  (in libsystem_kernel.dylib) + 8  [0x18cb1e3b4]
+    +       2 CFRunLoopRun  (in CoreFoundation) + 64  [0x18d00c100]
+    812 Thread_77002
+    + 812 start_wqthread  (in libsystem_pthread.dylib) + 8  [0x18cb5a0fc]
+
+Total number in stack (recursive counted multiple, when >=5):
+EOF
+  # What the simulator's daemons log as an app is ended (`log show --style
+  # ndjson`): each record names the app's identity, a pid and its container.
+  sed -e "s/@DEVICE@/${dev}/g" -e "s/@INSTANCE@/${inst}/g" >"${tmp}/sim-log.ndjson" <<'EOF'
+{"processImagePath":"/Library/Developer/CoreSimulator/Volumes/iOS/usr/libexec/runningboardd","eventMessage":"[app<application.com.oblivioustech.haven.@DEVICE@(501)>:4242] Terminating with context: <RBSTerminateContext| domain:10 code:0x8BADF00D explanation:scene-create watchdog transgression: app<com.oblivioustech.haven(@INSTANCE@)>:4242 exhausted real (wall clock) time allowance of 19.97 seconds | WatchdogEvent: scene-create | reportType:CrashLog maxTerminationResistance:Interactive>"}
+{"processImagePath":"/Library/Developer/CoreSimulator/Volumes/iOS/usr/libexec/runningboardd","eventMessage":"[app<application.com.oblivioustech.haven.@DEVICE@(501)>:4242] Process exited: <RBSProcessExitContext| specific, status:<RBSProcessExitStatus| domain:signal(2) code:SIGKILL(9)>>."}
+{"processImagePath":"/Library/Developer/CoreSimulator/Volumes/iOS/sbin/launchd_sim","eventMessage":"[UIKitApplication:com.oblivioustech.haven[4f1d][rb-legacy] [4242]] exited due to SIGKILL | sent by runningboardd[77], ran for 146151ms"}
+{"processImagePath":"/Library/Developer/CoreSimulator/Volumes/iOS/sbin/launchd_sim","eventMessage":"[UIKitApplication:com.oblivioustech.haven[4f1d][rb-legacy] [4242]] termination reason: OS_REASON_RUNNINGBOARD | <RBSTerminateContext| code:0x8BADF00D>"}
+{"count":4,"finished":1}
+EOF
   _app() { # <dir> <which>
     mkdir -p "$1"
     printf '%s' "$2" >"$1/which"
@@ -777,9 +1171,21 @@ with zipfile.ZipFile(sys.argv[1], "w") as z:
     (cd "${d}" && shasum -a 256 "${ASSET_ZIP}" >"${ASSET_ZIP}.sha256")
     [[ -z "${2:-}" ]] || printf 'x' >>"${d}/${ASSET_ZIP}"
   }
+  _asset v0.1.17
+  _asset v0.1.19
   _asset v0.1.20
   _asset v0.1.21
-  _asset v0.1.19 corrupt
+  _asset v0.1.18 corrupt
+  # The baseline's asset as a corrupt download, and with a checksum file that
+  # names another file; the predecessor's with such a checksum file.
+  cp -R "${tmp}/assets" "${tmp}/assets-badbase"
+  printf 'x' >>"${tmp}/assets-badbase/v0.1.19/${ASSET_ZIP}"
+  cp -R "${tmp}/assets" "${tmp}/assets-badsum"
+  sed -i.bak "s/${ASSET_ZIP}\$/other.zip/" "${tmp}/assets-badsum/v0.1.19/${ASSET_ZIP}.sha256"
+  rm -f "${tmp}/assets-badsum/v0.1.19/${ASSET_ZIP}.sha256.bak"
+  cp -R "${tmp}/assets" "${tmp}/assets-badprev"
+  sed -i.bak "s/${ASSET_ZIP}\$/other.zip/" "${tmp}/assets-badprev/v0.1.20/${ASSET_ZIP}.sha256"
+  rm -f "${tmp}/assets-badprev/v0.1.20/${ASSET_ZIP}.sha256.bak"
   _releases() { # <json body>
     printf '%s' "$1" >"${tmp}/releases.json"
   }
@@ -788,6 +1194,7 @@ with zipfile.ZipFile(sys.argv[1], "w") as z:
     {"tag_name":"v0.1.22","draft":false,"prerelease":true,"published_at":"2026-11-10T00:00:00Z","assets":'"${z}"'},
     {"tag_name":"v0.1.20","draft":false,"prerelease":false,"published_at":"2026-11-01T00:00:00Z","assets":'"${z}"'},
     {"tag_name":"v0.1.21","draft":false,"prerelease":false,"published_at":"2026-11-05T00:00:00Z","assets":'"${z}"'},
+    {"tag_name":"v0.1.19","draft":false,"prerelease":false,"published_at":"2026-10-28T00:00:00Z","assets":'"${z}"'},
     {"tag_name":"v0.1.13","draft":false,"prerelease":false,"published_at":"2026-10-01T00:00:00Z","assets":[]}]'
   # v0.1.21 (ios) is out; v0.1.20 (android only) stays in.
   _yank() { printf '# <tag> <platform> <reason>\n%s\n' "$@" >"${tmp}/yanked.txt"; }
@@ -824,10 +1231,12 @@ EOF2
     : >"${tmp}/sim/events"
     RC=0
     OUT="$(env PATH="${tmp}/bin:${PATH}" FAKE_SIM="${tmp}/sim" FAKE_DIAG="${tmp}/diag" \
+      FAKE_SAMPLE="${tmp}/sample.txt" \
       FAKE_RELEASES="${tmp}/releases.json" FAKE_ASSETS="${tmp}/assets" FAKE_PREV_ARB="${tmp}/previous.arb" \
       HAVEN_LAUNCH_GATE_STATE_DIR="${tmp}/state" HAVEN_LAUNCH_GATE_DIAG_DIR="${tmp}/diag" \
       HAVEN_LAUNCH_GATE_YANKED="${tmp}/yanked.txt" \
       HAVEN_LAUNCH_GATE_TEST_SECS=3 HAVEN_LAUNCH_GATE_KILL_GRACE_SECS=1 HAVEN_LAUNCH_GATE_IPS_SETTLE_SECS=1 \
+      HAVEN_LAUNCH_GATE_DIAG_SECS=2 \
       HAVEN_LOGSCAN=true HAVEN_LOGSCAN_BIN="${LOGSCAN_FAKE_BIN}" SCAN_LOGS="${tmp}/bin/fake-scan-logs" \
       FAKE_SEAL_ARGV="${tmp}/seal.argv" GITHUB_RUN_ID=launch-gate-self-test GITHUB_RUN_ATTEMPT=1 \
       GITHUB_REPOSITORY=example/haven HAVEN_LAUNCH_GATE_CANDIDATE_TAG="${CAND_TAG:-}" \
@@ -856,17 +1265,32 @@ EOF2
   #     over the source, and each build is driven in its own labels.
   _releases "${standard}"
   _run
-  _case "fresh, relaunch and upgrade pass" 0 \
+  _case "fresh, relaunch, upgrade and baseline pass" 0 \
     '^leg fresh: PASS \(terminal SETUP_HELD' '^upgrade: source v0.1.20$' \
     '^leg upgrade: PASS \(over v0.1.20' 'install previous-v0.1.20' \
     'xcodebuild testOnboardUpgradeSource on previous-v0.1.20' \
     'xcodebuild testUpgradedCandidateRelaunch on candidate' 'privacy grant location' \
+    '^upgrade: baseline v0.1.19$' '^leg baseline-source: PASS \(v0.1.19, terminal SETUP_HELD\)$' \
+    '^leg baseline: PASS \(over v0.1.19: terminal SETUP_HELD and the name kept\)$' \
+    'xcodebuild testOnboardUpgradeSource on previous-v0.1.19' \
     '^egress: blocked \(pf\)' 'released 18446744073709551'
   ran=$((ran + 1))
-  if [[ "$(grep -c '^keychain reset$' "${tmp}/sim/events")" == 2 ]]; then
+  if [[ "$(grep -E '^(install|xcodebuild) ' "${tmp}/sim/events" | tr '\n' '|')" == "install candidate|xcodebuild testFreshInstallThenColdRelaunch on candidate|install previous-v0.1.20|xcodebuild testOnboardUpgradeSource on previous-v0.1.20|install candidate|xcodebuild testUpgradedCandidateRelaunch on candidate|install previous-v0.1.19|xcodebuild testOnboardUpgradeSource on previous-v0.1.19|install candidate|xcodebuild testUpgradedCandidateRelaunch on candidate|" ]]; then
+    printf '  PASS the baseline is its own upgrade, after the previous release'"'"'s\n'
+  else
+    printf 'SELF-TEST FAIL: the baseline is its own upgrade, after the previous release'"'"'s\n' >&2; fail=1
+  fi
+  ran=$((ran + 1))
+  if [[ "$(grep -c '^keychain reset$' "${tmp}/sim/events")" == 3 ]]; then
     printf '  PASS each leg starts from a reset keychain\n'
   else
     printf 'SELF-TEST FAIL: each leg starts from a reset keychain\n' >&2; fail=1
+  fi
+  ran=$((ran + 1))
+  if grep -qE '^(pgrep|sample|log show)' "${tmp}/sim/events"; then
+    printf 'SELF-TEST FAIL: a passing leg sampled the app or read the simulator log\n' >&2; fail=1
+  else
+    printf '  PASS a passing leg neither samples the app nor reads the simulator log\n'
   fi
   ran=$((ran + 1))
   if grep -q 'GATE_WELCOME_CTA=Begin (previous)' "${tmp}/sim/env.testOnboardUpgradeSource" \
@@ -877,6 +1301,18 @@ EOF2
     printf '  PASS each build is driven in its own ARB labels, the digest carried across\n'
   else
     printf 'SELF-TEST FAIL: the upgrade legs were not handed the right labels\n' >&2; fail=1
+  fi
+
+  # (1a) The anchor holds the three drop rules and nothing else: a refused
+  #      connect is what lets the runner cancel its job (the header).
+  ran=$((ran + 1))
+  if [[ "$(cat "${tmp}/sim/pf.rules")" == "$(printf '%s\n' \
+       'block drop out quick proto tcp from any to any port = 443 flags S/SA' \
+       'block drop out quick proto tcp from any to any port = 80 flags S/SA' \
+       'block drop out quick proto udp from any to any port = 443')" ]]; then
+    printf '  PASS the anchor drops new TCP 443 and 80 and UDP 443, and does nothing else\n'
+  else
+    printf 'SELF-TEST FAIL: the anchor does not hold exactly the three drop rules\n' >&2; fail=1
   fi
 
   # (2) THE PIN (check_logscan_wired_everywhere.sh RUNNER_PINS).
@@ -917,8 +1353,78 @@ EOF2
   # (6) A crash: the report's exception and frames, nothing that names the run.
   _run FAKE_XCB_MODE=crash FAKE_XCB_ONLY=testFreshInstallThenColdRelaunch
   _case "a crash is summarised from its report" 1 '^leg fresh: the app crashed$' \
-    '^crash report 1: EXC_CRASH SIGABRT$' '#00 libsystem_kernel.dylib __pthread_kill' '#01 rust_lib_haven rust_panic'
+    '^crash report 1: EXC_CRASH SIGABRT$' '^  exception code: 0x0000000000000000$' \
+    '^  termination: namespace SIGNAL, code 0x6, by Runner$' \
+    '^  crashed thread$' '#00 libsystem_kernel.dylib __pthread_kill' '#01 rust_lib_haven rust_panic' \
+    '^  main thread$' '#01 UIKitCore UIApplicationMain' '^    #02 Runner \$s6Runner11AppDelegateC1…$'
   _absent "a crash summary carries no device UUID" 'ABCDEF01-2345-6789-ABCD-''EF0123456789'
+  _absent "a crash summary carries no terminating pid" '4242'
+  _absent "a frame long enough to pass for base64 is cut" 'didFinishLaunching'
+  _run FAKE_XCB_MODE=crash FAKE_XCB_ONLY=testFreshInstallThenColdRelaunch \
+    FAKE_EXC='{"type":"EXC_BAD_ACCESS","signal":"SIGSEGV","codes":"0x0000000000000001, 0x00000001045a8000","subtype":"KERN_INVALID_ADDRESS at 0x00000001045a8000"}'
+  _case "an access fault keeps its first code" 1 '^crash report 1: EXC_BAD_ACCESS SIGSEGV$' '^  exception code: 0x0000000000000001$'
+  _absent "an access fault's address never reaches the summary" '1045a8000'
+
+  # (6b) A launch that stalled: the app left running is sampled, and the
+  #      summary keeps its main thread's heaviest path as image + symbol.
+  _run FAKE_XCB_UPGRADE_MODE=screen FAKE_APP_PID=4242
+  _case "a stalled app's main thread is summarised from a sample" 1 \
+    'pgrep -f /Devices/UDID-1/data/Containers/Bundle/Application/' '^sample 4242$' \
+    '^leg upgrade: the app was running after the test; its main thread.s heaviest path, leaf last:$' \
+    '^    #00 dyld start$' '^    #03 Runner Runner\.SecureStore\.read\(name value\)$' \
+    '^    #04 rust_lib_haven haven_core::storage_reset::reset_pre_v2_storage$' \
+    '^    #05 Security SecItemCopyMatching$' '^    #06 libsystem_kernel.dylib mach_msg2_trap$' \
+    '^leg upgrade: no crash report for the app within 1 s$' '^leg upgrade: termination records .*:$' '^  none$' \
+    'log show --start [0-9-]+ [0-9:]+ --info --style ndjson --predicate process != "Runner" AND eventMessage CONTAINS "com.oblivioustech.haven"'
+  _absent "a sample keeps no address" '0x18'
+  _absent "a sample keeps no source line" 'AppDelegate.swift:24'
+  _absent "a sample keeps no other thread" 'start_wqthread'
+  _absent "a sample keeps no sibling off the heaviest path" 'CFRunLoopRun'
+  _absent "a Rust frame keeps no hash" 'h0123456789abcdef'
+  _absent "a Swift label list reads as no name assigned a value" 'name:'
+  _absent "a sample keeps no pid" '4242'
+
+  # (6c) A launch the system ended: no report and no process, so the summary
+  #      carries the simulator's termination records in fixed phrases.
+  _run FAKE_XCB_UPGRADE_MODE=gone FAKE_SIM_LOG="${tmp}/sim-log.ndjson"
+  _case "a vanished app's termination is read from the simulator's log" 1 \
+    'LaunchGateUITests.swift:107: error: .*does not have a process ID' \
+    '^leg upgrade: the app was not running after the test$' \
+    '^  runningboardd: terminated with context domain 10 code 0x8BADF00D \(scene-create watchdog transgression\) watchdog event scene-create$' \
+    '^  runningboardd: exhausted its wall-clock allowance of 19.97 s$' \
+    '^  runningboardd: process exit specific; domain signal\(2\) code SIGKILL\(9\)$' \
+    '^  launchd_sim: exited on SIGKILL, sent by runningboardd, after 146151 ms$' \
+    '^  launchd_sim: reason OS_REASON_RUNNINGBOARD$' '^  launchd_sim: terminated with context code 0x8BADF00D$'
+  _absent "a termination record keeps no pid" '4242'
+  _absent "a termination record keeps no identity" 'application.com.oblivioustech'
+  _absent "a termination record keeps no device UUID" 'ABCDEF01-2345'
+  _absent "a termination record keeps no app-instance UUID" '0F1E2D3C-4B5A'
+
+  # (6d) A wedged simulator holds the sample and the log read: each is cut at
+  #      its bound and said still running, and the leg's verdict is what it was.
+  _run FAKE_XCB_MODE=fail FAKE_XCB_ONLY=testOnboardUpgradeSource FAKE_APP_PID=4242 FAKE_DIAG_HANG=1
+  _case "diagnostics a wedged simulator holds are bounded and leave the verdict alone" 4 \
+    '^sample 4242$' '^log show ' \
+    '^leg upgrade-source: the app was running after the test; sample was still running after 2 s$' \
+    '^leg upgrade-source: the simulator.s log was still being read after 2 s$' \
+    'did not onboard offline: it cannot be the upgrade source'
+
+  # (6e) A sample and a log read that exit non-zero say their status, over a
+  #      sample written or none; one that exits 0 having written nothing says so.
+  _run FAKE_XCB_MODE=fail FAKE_XCB_ONLY=testFreshInstallThenColdRelaunch FAKE_APP_PID=4242 FAKE_DIAG_EXIT=3
+  _case "a sample and a log read that exit non-zero say their status" 1 \
+    '^sample 4242$' '^log show ' \
+    '^leg fresh: the app was running after the test; sample exited 3$' \
+    '^leg fresh: the simulator.s log read exited 3$'
+  _absent "a sample that exited non-zero is not summarised" 'heaviest path'
+  _run FAKE_XCB_MODE=fail FAKE_XCB_ONLY=testFreshInstallThenColdRelaunch FAKE_APP_PID=4242 FAKE_SAMPLE=/dev/null FAKE_DIAG_EXIT=5
+  _case "a sample that exits non-zero having written nothing says its status" 1 \
+    '^leg fresh: the app was running after the test; sample exited 5$' \
+    '^leg fresh: the simulator.s log read exited 5$'
+  _run FAKE_XCB_MODE=fail FAKE_XCB_ONLY=testFreshInstallThenColdRelaunch FAKE_APP_PID=4242 FAKE_SAMPLE=/dev/null
+  _case "a sample that exits 0 having written nothing says so" 1 \
+    '^sample 4242$' '^leg fresh: the app was running after the test; sample wrote nothing$' \
+    '^leg fresh: termination records .*:$' '^  none$'
 
   # (7) The runner never started: infrastructure, and a second attempt is
   #     admitted; a product failure admits none.
@@ -941,10 +1447,23 @@ EOF2
   _case "no predecessor asset is rc 5 after the fresh legs" 5 '^leg fresh: PASS' \
     'no iOS predecessor build \(no eligible release carries app-ios-simulator.zip and its checksum\)' '::notice::iOS launch gate'
 
-  # (10) The candidate's own tag and later versions are never the source.
+  # (10) The candidate's own tag and later versions are never the source, and
+  #      the baseline runs only below the upgrade source.
   _releases "${standard}"
   CAND_TAG=v0.1.20 _run
-  _case "a release run never upgrades from itself" 5 'no iOS predecessor build'
+  _case "a release run never upgrades from itself" 0 '^upgrade: source v0.1.19$' \
+    '^baseline: skipped \(v0.1.19 is the previous release: the upgrade leg covers it\)$' '^leg upgrade: PASS \(over v0.1.19'
+  _absent "a baseline that is the previous release is not run twice" 'leg baseline'
+  CAND_TAG=v0.1.19 _run
+  _case "a candidate at the baseline neither upgrades from itself nor runs it" 5 'no iOS predecessor build' \
+    '^baseline: skipped \(no upgrade source\)$'
+  _releases '[{"tag_name":"v0.1.19","draft":false,"prerelease":false,"published_at":"2026-10-28T00:00:00Z","assets":'"${z}"'},
+    {"tag_name":"v0.1.17","draft":false,"prerelease":false,"published_at":"2026-10-20T00:00:00Z","assets":'"${z}"'}]'
+  CAND_TAG=v0.1.19 _run
+  _case "a source older than the baseline runs no baseline" 0 '^upgrade: source v0.1.17$' \
+    '^baseline: skipped \(v0.1.19 is not older than the upgrade source v0.1.17\)$'
+  _absent "no baseline leg below its tag" 'leg baseline'
+  _releases "${standard}"
 
   # (10b) The yanked list: ios and all exclude, android does not; a line
   #       without a platform or a reason, or no list at all, is refused before
@@ -970,9 +1489,9 @@ EOF2
   # (11) A download that does not match its checksum is infrastructure; a
   #      build that fails its own onboarding is rc 4 — after the candidate's
   #      fresh legs passed.
-  _releases '[{"tag_name":"v0.1.19","draft":false,"prerelease":false,"published_at":"2026-11-01T00:00:00Z","assets":'"${z}"'}]'
+  _releases '[{"tag_name":"v0.1.18","draft":false,"prerelease":false,"published_at":"2026-11-01T00:00:00Z","assets":'"${z}"'}]'
   _run
-  _case "a corrupt predecessor download is infrastructure" 3 'does not match its checksum as downloaded'
+  _case "a corrupt predecessor download is infrastructure" 3 "v0.1.18's app-ios-simulator.zip does not match its checksum as downloaded"
   _releases "${standard}"
   # (11b) The source is the newest eligible release CARRYING the pair: a newer
   #       one without it, or with half of it, is passed over, not rc 5.
@@ -986,14 +1505,54 @@ EOF2
   _releases "${standard}"
   _run FAKE_XCB_MODE=fail FAKE_XCB_ONLY=testOnboardUpgradeSource
   _case "a predecessor that cannot onboard is rc 4" 4 'did not onboard offline: it cannot be the upgrade source'
+  _run FAKE_ASSETS="${tmp}/assets-badprev"
+  _case "an unusable predecessor build is rc 4, its baseline skipped as such" 4 '^leg fresh: PASS' \
+    "v0.1.20's checksum file does not name app-ios-simulator.zip alone" \
+    '^baseline: skipped \(the upgrade source v0.1.20 is unusable\)$'
+
+  # (11c) The baseline: yanked for iOS it is refused before anything runs, for
+  #       Android alone it still runs; a corrupt download is infrastructure
+  #       before any leg; an unusable build, or one that cannot onboard, is rc
+  #       4 after the upgrade leg passed; the candidate failing over it is a
+  #       product failure.
+  _yank 'v0.1.21 ios crashed at every process start' 'v0.1.19 ios a bad baseline'
+  _run
+  _case "a baseline yanked for iOS is refused" 2 'the baseline v0.1.19 is yanked for iOS: re-pin BASELINE_TAG'
+  _absent "a yanked baseline runs no leg" 'leg fresh'
+  _yank 'v0.1.21 ios crashed at every process start' 'v0.1.19 android crashed on Android only'
+  _run
+  _case "a baseline yanked for Android alone still runs on iOS" 0 '^leg baseline: PASS \(over v0.1.19'
+  _yank 'v0.1.21 ios crashed at every process start' 'v0.1.20 android crashed at every Android start'
+  _run FAKE_ASSETS="${tmp}/assets-badbase"
+  _case "a corrupt baseline download is infrastructure" 3 "v0.1.19's app-ios-simulator.zip does not match its checksum as downloaded"
+  _absent "a corrupt baseline download runs no leg" 'leg fresh'
+  _run FAKE_ASSETS="${tmp}/assets-badsum"
+  _case "an unusable baseline build is rc 4, after the legs before it" 4 '^leg upgrade: PASS \(over v0.1.20' \
+    "v0.1.19's checksum file does not name app-ios-simulator.zip alone" 'released 18446744073709551'
+  _run FAKE_XCB_FAIL_ON=previous-v0.1.19
+  _case "a baseline that cannot onboard is rc 4" 4 '^leg upgrade: PASS \(over v0.1.20' \
+    "v0.1.19's build did not onboard offline: it cannot be the upgrade source"
+  _run FAKE_XCB_FAIL_OVER=previous-v0.1.19
+  _case "a candidate failing over the baseline is a product failure" 1 '^leg upgrade: PASS \(over v0.1.20' \
+    'failed after the upgrade from v0.1.19'
+  _absent "a failed baseline leg is not called a pass" 'leg baseline: PASS'
 
   # (12) The upgrade must put the candidate's bytes on the simulator.
   _run FAKE_INSTALL_SKEW=1
   _case "an upgrade that does not run the candidate fails" 1 'does not run the candidate'\''s executable'
 
   # (13) The upgraded candidate fails: product.
-  _run FAKE_XCB_UPGRADE_MODE=fail
-  _case "a candidate failing after the upgrade is a product failure" 1 'failed after the upgrade from v0.1.20'
+  _run FAKE_XCB_UPGRADE_MODE=fail FAKE_RESTORE=UNCHANGED
+  _case "a candidate failing after the upgrade is a product failure, its missed restore named" 1 \
+    'failed after the upgrade from v0.1.20' '^  \| LAUNCH-GATE-RESTORE UNCHANGED$'
+  # Only the four fixed words cross: anything else on that line could be the name.
+  _run FAKE_XCB_UPGRADE_MODE=fail FAKE_RESTORE='Quiet Wanderer'
+  _absent "a restore line that is not one fixed word is not kept" 'Quiet Wanderer'
+  # (13a) A failed wait's account of the screen reaches the summary whole,
+  #       however many keys it names.
+  _run FAKE_XCB_UPGRADE_MODE=screen
+  _case "a failed wait keeps what was on screen, uncut" 1 \
+    '^  \| LaunchGateUITests\.swift:274: error: .* at the upgraded candidate.s first launch; on screen: keys \[commonSettings, .*, onboardingWelcomeCta\], labelled elements; app runningBackgroundSuspended"$'
 
   # (13b) Infrastructure, not the source's fault: the simulator refuses the
   #       source's install, or the keychain cannot be reset.

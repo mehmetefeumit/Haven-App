@@ -741,7 +741,17 @@ impl CircleManager {
 
         // Extract BEFORE persisting any storage row, so an extraction failure
         // leaves storage untouched.
-        let welcomes = match self.take_group_created(effects.effects).await {
+        let taken = self.take_group_created(effects.effects).await;
+        // A founding Welcome no relay takes would found a circle its invitee
+        // never joins; the group is abandoned as any other that cannot go out.
+        let taken = taken.and_then(|welcomes| {
+            if self.session.welcomes_fit(&welcomes) {
+                Ok(welcomes)
+            } else {
+                Err(CircleError::CircleFull)
+            }
+        });
+        let welcomes = match taken {
             Ok(welcomes) => welcomes,
             Err(e) => {
                 self.abandon_founded_group(&group_id).await;
@@ -962,7 +972,7 @@ impl CircleManager {
         })?;
 
         let engine_state = self.engine_state(mls_group_id).await;
-        let members = if engine_state == CircleEngineState::Live {
+        let members = if engine_state.follows() {
             self.get_members(mls_group_id).await?
         } else {
             Vec::new()
@@ -988,6 +998,8 @@ impl CircleManager {
             CircleEngineState::Quarantined
         } else if self.session.disbanded(mls_group_id).await {
             CircleEngineState::Disbanded
+        } else if self.session.removed(mls_group_id).await {
+            CircleEngineState::Removed
         } else if self.session.unrecoverable(mls_group_id).await == Some(true) {
             CircleEngineState::Unrecoverable
         } else {
@@ -1001,44 +1013,68 @@ impl CircleManager {
     ///
     /// Returns an error if the database operation fails.
     pub async fn get_circles(&self) -> Result<Vec<CircleWithMembers>> {
-        let circles = self.storage.get_all_circles()?;
-        let quarantined = self.session.quarantined_group_ids().await;
-        let mut result = Vec::with_capacity(circles.len());
-
-        for circle in circles {
+        let mut listed = Vec::new();
+        for circle in self.storage.get_all_circles()? {
             if let Some(membership) = self.storage.get_membership(&circle.mls_group_id)? {
-                let engine_state = if quarantined.contains(&circle.mls_group_id) {
-                    CircleEngineState::Quarantined
-                } else if self.session.disbanded(&circle.mls_group_id).await {
-                    CircleEngineState::Disbanded
-                } else if self.session.unrecoverable(&circle.mls_group_id).await == Some(true) {
-                    // A record the engine cannot read is not a verdict: one
-                    // circle never fails the list (AM-R3-5).
-                    CircleEngineState::Unrecoverable
-                } else {
-                    CircleEngineState::Live
-                };
-                let members = if engine_state == CircleEngineState::Live {
-                    self.get_members(&circle.mls_group_id)
-                        .await
-                        .unwrap_or_default()
-                } else {
-                    Vec::new()
-                };
-                result.push(CircleWithMembers {
-                    circle,
-                    membership,
-                    members,
-                    engine_state,
-                });
+                listed.push((circle, membership));
             }
+        }
+        // One hold of the session lock for every circle's engine reads: made
+        // one at a time, each would wait for the lock again, behind whatever
+        // began to wait meanwhile.
+        let read = self
+            .session
+            .read_groups(|groups| {
+                let quarantined = groups.quarantined_group_ids();
+                listed
+                    .iter()
+                    .map(|(circle, _)| {
+                        let group = &circle.mls_group_id;
+                        let engine_state = if quarantined.contains(group) {
+                            CircleEngineState::Quarantined
+                        } else if groups.disbanded(group) {
+                            CircleEngineState::Disbanded
+                        } else if groups.removed(group) {
+                            CircleEngineState::Removed
+                        } else if groups.unrecoverable(group) == Some(true) {
+                            // A record the engine cannot read is not a verdict: one
+                            // circle never fails the list (AM-R3-5).
+                            CircleEngineState::Unrecoverable
+                        } else {
+                            CircleEngineState::Live
+                        };
+                        let roster = if engine_state.follows() {
+                            groups.member_pubkeys(group).ok().map(|members| {
+                                (members, groups.admin_pubkeys(group).unwrap_or_default())
+                            })
+                        } else {
+                            None
+                        };
+                        (engine_state, roster)
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .await;
+
+        let mut result = Vec::with_capacity(listed.len());
+        for ((circle, membership), (engine_state, roster)) in listed.into_iter().zip(read) {
+            let members = roster
+                .and_then(|(members, admins)| self.members_with_contacts(members, &admins).ok())
+                .unwrap_or_default();
+            result.push(CircleWithMembers {
+                circle,
+                membership,
+                members,
+                engine_state,
+            });
         }
 
         Ok(result)
     }
 
     /// The visible circles a receive plane follows and a sweep reads: those
-    /// that read live ([`CircleEngineState::Live`], MDK's own reads). Not a
+    /// that read live or removed ([`CircleEngineState::follows`], MDK's own
+    /// reads). Not a
     /// disbanded circle, whose traffic nobody sends any more; not one MDK
     /// holds unrecoverable, which applies nothing it receives until a
     /// Welcome — which arrives on the inbox — repairs it; and not one MDK
@@ -1055,7 +1091,7 @@ impl CircleManager {
             .get_visible_circles()
             .await?
             .into_iter()
-            .filter(|circle| circle.engine_state == CircleEngineState::Live)
+            .filter(|circle| circle.engine_state.follows())
             .collect())
     }
 
@@ -1187,6 +1223,7 @@ impl CircleManager {
             proposals,
             unrecorded,
             waiting: _,
+            full,
         } = staged;
         self.note_send_drain(&effects.events).await;
         let queued = effects
@@ -1203,6 +1240,9 @@ impl CircleManager {
             .partition(|id| !queued && id.group() == mls_group_id);
         let mut own = own.into_iter();
         let commit = own.next();
+        if commit.is_none() && !queued && full.contains(mls_group_id) {
+            return Err(CircleError::CircleFull);
+        }
         if commit.is_none() && !queued && !unrecorded {
             return Err(CircleError::Mls(
                 "operation produced no commit and queued nothing".to_string(),
@@ -3602,15 +3642,24 @@ impl CircleManager {
             .await
             .map_err(CircleError::from_session)?;
 
-        // Admin pubkeys are raw x-only bytes; hex-encode to compare with members.
-        let admin_hexes: std::collections::HashSet<String> = self
+        let admins = self
             .session
             .admin_pubkeys(mls_group_id)
             .await
-            .unwrap_or_default()
-            .iter()
-            .map(hex::encode)
-            .collect();
+            .unwrap_or_default();
+        self.members_with_contacts(member_hexes, &admins)
+    }
+
+    /// A roster as the engine read it, each member with the contact stored
+    /// for it.
+    fn members_with_contacts(
+        &self,
+        member_hexes: Vec<String>,
+        admins: &[[u8; 32]],
+    ) -> Result<Vec<CircleMember>> {
+        // Admin pubkeys are raw x-only bytes; hex-encode to compare with members.
+        let admin_hexes: std::collections::HashSet<String> =
+            admins.iter().map(hex::encode).collect();
 
         let mut members = Vec::with_capacity(member_hexes.len());
         for pubkey_hex in member_hexes {
@@ -5601,6 +5650,34 @@ impl CircleManager {
             Some(circle) => self.storage.circle_health(&circle.nostr_group_id),
             None => Ok(super::CircleHealth::default()),
         }
+    }
+
+    /// How long each stage of this manager's session open took, to a fixed
+    /// bucket ([`SessionManager::open_timings`]).
+    #[must_use]
+    pub fn session_open_timings(&self) -> crate::nostr::mls::SessionOpenBuckets {
+        self.session.open_timings()
+    }
+
+    /// The circle the user last selected, as the store holds it
+    /// ([`CircleStorage::circle_selection`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database operation fails.
+    pub fn circle_selection(&self) -> Result<super::CircleSelection> {
+        self.storage.circle_selection()
+    }
+
+    /// Stores the user's selection: `Some` circle, or `None` for the choice
+    /// of no circle ([`CircleStorage::set_circle_selection`]).
+    ///
+    /// # Errors
+    ///
+    /// [`CircleError::NotFound`] when the id names no circle row, with
+    /// nothing stored; otherwise an error if the database operation fails.
+    pub fn set_circle_selection(&self, circle: Option<&GroupId>) -> Result<()> {
+        self.storage.set_circle_selection(circle)
     }
 
     /// Reads a circle's epoch-rotation stamps.
@@ -9610,6 +9687,40 @@ mod tests {
         save_stored_circle(&manager, MembershipStatus::Declined);
         assert_eq!(manager.get_circles().await.unwrap().len(), 2);
         assert_eq!(manager.get_visible_circles().await.unwrap().len(), 1);
+    }
+
+    /// The list reads every circle under one hold of the session lock, so it
+    /// waits for the lock once however many circles there are. The lock is
+    /// handed on in the order it was asked for: a list that let go of it
+    /// between two reads would hand it to the call queued behind, and could
+    /// not finish until that call had run.
+    #[tokio::test]
+    async fn the_circle_list_takes_the_session_lock_once() {
+        let tp = setup_two_party_circle().await;
+        let session = tp.alice.session();
+        let held = session.hold_session_for_test().await;
+        // Unconstrained: a poll the runtime's budget cut short would read as
+        // one that waited for the lock.
+        let mut list = std::pin::pin!(tokio::task::unconstrained(tp.alice.get_circles()));
+        assert!(
+            futures::poll!(&mut list).is_pending(),
+            "premise: the list waits for the lock"
+        );
+        let mut behind = std::pin::pin!(session.hold_session_for_test());
+        assert!(futures::poll!(&mut behind).is_pending());
+        drop(held);
+
+        let std::task::Poll::Ready(circles) = futures::poll!(&mut list) else {
+            panic!("the list let go of the session lock before its last read");
+        };
+        let circles = circles.expect("the list");
+        assert_eq!(circles.len(), 1);
+        assert_eq!(circles[0].engine_state, CircleEngineState::Live);
+        assert_eq!(
+            circles[0].members.len(),
+            2,
+            "anti-vacuity: the roster, the last read, was made under that hold"
+        );
     }
 
     // ── MIP-01 group-relay update (admin) + member convergence ───────────────

@@ -33,6 +33,7 @@ mod error;
 mod leave;
 pub(crate) mod location_pool;
 mod manager;
+mod names_preview;
 pub mod profile_sync;
 pub mod relay_prefs;
 pub mod rotation;
@@ -47,6 +48,7 @@ mod storage_profile_sync;
 mod storage_refused;
 mod storage_relay_floor;
 pub(crate) mod storage_relay_prefs;
+mod storage_selection;
 pub mod types;
 
 pub use contamination::ContaminationSource;
@@ -65,6 +67,7 @@ pub use manager::{
     StagedPostJoin, StagedRepair,
 };
 pub use manager::{CIRCLES_DB_FILENAME, CONSUMED_KEY_PACKAGE_HOLD_SECS};
+pub use names_preview::{circle_names_preview, CircleNamesPreview};
 pub use profile_sync::{ProfileSyncOutcome, ProfileSyncReport};
 pub use relay_prefs::RelayType;
 pub use rotation::{RotationDecision, RotationInputs, SkipReason};
@@ -77,6 +80,7 @@ pub use storage_member_directory::{
 pub use storage_profile::{CachedProfileView, PROFILE_MISS_BACKOFF_SECS};
 pub use storage_profile_sync::{ProfileDebt, ProfilePendingState, ProfileSyncCommit};
 pub use storage_relay_prefs::{PublishedEventRecord, UserRelayRow};
+pub use storage_selection::CircleSelection;
 pub use types::{
     default_inbox_relays, default_relays, sanitize_circle_name, set_default_relays_for_test,
     Circle, CircleConfig, CircleEngineState, CircleMember, CircleMembership, CircleType,

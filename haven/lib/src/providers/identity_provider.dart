@@ -5,14 +5,17 @@
 library;
 
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:haven/src/providers/circles_provider.dart';
 import 'package:haven/src/providers/identity_scope.dart';
 import 'package:haven/src/providers/live_sync_provider.dart';
 import 'package:haven/src/providers/location_publish_scheduler_provider.dart';
 import 'package:haven/src/providers/maintenance_scheduler_provider.dart';
 import 'package:haven/src/providers/member_profile_refresh_provider.dart';
+import 'package:haven/src/providers/own_profile_provider.dart';
 import 'package:haven/src/providers/service_providers.dart';
 import 'package:haven/src/providers/tile_prefetch_provider.dart';
 import 'package:haven/src/services/background_location_manager.dart';
@@ -47,14 +50,139 @@ final identityProvider = FutureProvider<Identity?>((ref) async {
   return service.getIdentity();
 });
 
-/// Provider for the user's display name.
+/// [identityProvider] where an identity is expected — MapShell, mounted only
+/// past onboarding, and the Identity page: a `null` from a read that failed
+/// is an [IdentityStorageUnavailableException] here, and is read again on
+/// [kRestoreRetryDelays] until storage answers, then [identityProvider] is
+/// re-run. Nothing else re-reads it, and MapShell's startup, the iOS catch-up
+/// and Android's sharing service all wait on it; the create screen, where
+/// `null` is the usual answer, spends no extra read.
+final AutoDisposeFutureProvider<Identity?> expectedIdentityProvider =
+    FutureProvider.autoDispose<Identity?>((ref) async {
+      final identity = await ref.watch(identityProvider.future);
+      if (identity != null) return identity;
+      final service = ref.read(identityServiceProvider);
+      var live = true;
+      var reads = 0;
+      Timer? wait;
+      ref.onDispose(() {
+        live = false;
+        wait?.cancel();
+      });
+      // `null` when storage cannot say.
+      Future<bool?> holdsKey() async {
+        try {
+          return await service.hasIdentity();
+        } on IdentityStorageUnavailableException {
+          return null;
+        } on Object {
+          // Only a read that cannot say is worth repeating.
+          return false;
+        }
+      }
+
+      void readLater(Future<void> Function() read) {
+        const delays = kRestoreRetryDelays;
+        wait = Timer(delays[math.min(reads++, delays.length - 1)], read);
+      }
+
+      Future<void> readAgain() async {
+        final held = await holdsKey();
+        if (!live) return;
+        if (held == null) {
+          readLater(readAgain);
+        } else if (held) {
+          ref.invalidate(identityProvider);
+        } else {
+          // Storage now says no key is stored: re-run, so "cannot say" does
+          // not outlive the reads that would end it.
+          ref.invalidateSelf();
+        }
+      }
+
+      final held = await holdsKey();
+      if (held == null) {
+        if (live) readLater(readAgain);
+        throw const IdentityStorageUnavailableException();
+      }
+      if (!held) return null;
+      ref.invalidate(identityProvider);
+      return service.getIdentity();
+    });
+
+/// The waits between reads of identity storage while it cannot say whether a
+/// key is stored, on the create screen and in [expectedIdentityProvider]:
+/// doubling from one second, then every 30 s — quick when storage comes back
+/// on its own (first unlock), cheap when it does not.
+const kRestoreRetryDelays = [
+  Duration(seconds: 1),
+  Duration(seconds: 2),
+  Duration(seconds: 4),
+  Duration(seconds: 8),
+  Duration(seconds: 16),
+  Duration(seconds: 30),
+];
+
+/// The user's own display name, as every surface in the app shows it.
 ///
-/// Returns the stored display name, or null if not set.
-/// Invalidate after calling [IdentityService.setDisplayName].
+/// The own profile row's name, read without its picture
+/// (`ProfileService.getOwnProfileText`) so holding the name for the session
+/// never holds the photo: what a save writes, the sync publishes and a newer
+/// kind-0 from another device replaces. Only while the row holds no name is
+/// the device-local name ([IdentityService.getDisplayName]) shown — an install
+/// from before public profiles, or one whose storage reset reseeded it. Once
+/// the row holds a name the local one is dropped, so a row cleared later, here
+/// or on another device, never falls back to a stale name.
+///
+/// A row that cannot be read is not a row with no name: the name last shown
+/// for this identity stays, else the device-local one; with neither, the
+/// failure is this provider's error. Whatever may change the row's name
+/// invalidates this provider itself: a save, onboarding, the profile refresh,
+/// each own-profile sync pass (it caches a newer kind-0 it reads) and the
+/// storage-reset reseed's fetch.
 final displayNameProvider = FutureProvider<String?>((ref) async {
   final service = ref.watch(identityServiceProvider);
-  return service.getDisplayName();
+  final profiles = ref.watch(profileServiceProvider);
+  final lastShown = ref.watch(_lastShownNameProvider);
+  final identity = await ref.watch(identityProvider.future);
+  if (identity == null) return service.getDisplayName();
+  final String? rowName;
+  try {
+    rowName = ownProfileName(await profiles.getOwnProfileText());
+  } on Object catch (e) {
+    debugPrint('[Identity] own profile row not read: ${e.runtimeType}');
+    if (lastShown.pubkeyHex == identity.pubkeyHex) return lastShown.name;
+    final local = await service.getDisplayName();
+    // As an error, this provider would go on carrying the value it last had,
+    // which may be another identity's name.
+    if (local != null || lastShown.pubkeyHex != null) return local;
+    rethrow;
+  }
+  final name = rowName ?? await service.getDisplayName();
+  lastShown
+    ..pubkeyHex = identity.pubkeyHex
+    ..name = name;
+  if (rowName == null) return name;
+  try {
+    if (await service.getDisplayName() != null) {
+      await service.setDisplayName(null);
+    }
+  } on Object catch (e) {
+    debugPrint('[Identity] local display name not dropped: ${e.runtimeType}');
+  }
+  return rowName;
 });
+
+/// The name [displayNameProvider] last showed, and whose it was — so a failed
+/// read keeps it for that identity alone.
+final _lastShownNameProvider = Provider<_LastShownName>(
+  (_) => _LastShownName(),
+);
+
+class _LastShownName {
+  String? pubkeyHex;
+  String? name;
+}
 
 /// Notifier for identity mutations (create, delete, import).
 ///
@@ -487,6 +615,17 @@ class IdentityNotifier extends AsyncNotifier<Identity?> {
     // reads the latched circle service and fails closed.
     invalidateIdentityScope(ref);
     ref.invalidate(identityProvider);
+    // The circle list is read here, not left to its next reader. A failed
+    // read keeps the last list read, only a read that answers replaces it,
+    // and a provider nobody watches is not re-read until asked: left alone,
+    // this identity's circles would be what the next identity's first failed
+    // read kept on screen. The latched service answers at once, with none.
+    try {
+      await ref.read(circlesProvider.future);
+    } on Object {
+      // The read logged its own failure, and the key is already deleted: the
+      // logout is not failed by it.
+    }
   }
 
   /// Shuts the process-lifetime publish pool: the next publish or fetch opens

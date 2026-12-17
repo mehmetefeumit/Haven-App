@@ -12,15 +12,15 @@ that was enforced.
 | Command | Cost | What it checks |
 |---------|------|----------------|
 | `scripts/ci/check_coverage.sh --static-only` | < 1 s | Manifest pin rule + guard self-tests. Runs on **pre-commit**. |
-| `scripts/ci/check_coverage.sh` | ≈ 31 min, measured 2026-11-02 with --sequential | **Everything** `.github/workflows/coverage.yml` runs. Run it on demand; CI enforces the same gates. |
-| `scripts/coverage.sh` | ≈ 31 min, measured 2026-11-02 with --sequential | The same gate, plus HTML reports. |
+| `scripts/ci/check_coverage.sh` | ≈ 31 min measured 2026-11-02 with --sequential, plus rust_builder (≈ 18 min cold, 11 warm, 2026-11-28) | **Everything** `.github/workflows/coverage.yml` runs. Run it on demand; CI enforces the same gates. |
+| `scripts/coverage.sh` | ≈ 31 min measured 2026-11-02 with --sequential, plus rust_builder (≈ 18 min cold, 11 warm, 2026-11-28) | The same gate, plus HTML reports. |
 
 ```bash
 scripts/ci/install_git_hooks.sh              # once per clone — enables both hooks
 scripts/ci/check_coverage.sh --static-only   # instant; catches most red coverage runs
-scripts/ci/check_coverage.sh                 # full gate, both stacks in parallel
-CHECK_FLUTTER=0 scripts/ci/check_coverage.sh # Rust (haven-core) only
-CHECK_RUST=0    scripts/ci/check_coverage.sh # Flutter (haven) only
+scripts/ci/check_coverage.sh                 # full gate: the two Rust stacks in turn, Flutter beside them
+CHECK_FLUTTER=0 scripts/ci/check_coverage.sh # Rust only (haven-core, then haven/rust_builder)
+CHECK_RUST=0 CHECK_RUST_BUILDER=0 scripts/ci/check_coverage.sh # Flutter (haven) only
 scripts/coverage.sh                          # full gate + HTML reports
 ```
 
@@ -36,6 +36,7 @@ scripts/ci/check_coverage_floors.sh --lint          # does every floor obey the 
 scripts/ci/check_coverage_floors.sh --lint --fix    # correct the mechanical ones
 scripts/ci/check_coverage_floors.sh --repin flutter haven/coverage/lcov_filtered.info
 scripts/ci/check_coverage_floors.sh --repin rust    haven-core/coverage.lcov
+scripts/ci/check_coverage_floors.sh --repin rust_builder haven/rust_builder/coverage.lcov
 ```
 
 `--repin` raises floors the code has outgrown and refreshes their recorded
@@ -56,7 +57,8 @@ reported and its percentages marked advisory.
 
 Coverage runs on every PR and push to main (`.github/workflows/coverage.yml`):
 - **Thresholds:** 80% (Rust, `haven-core`), 50% (Flutter, `haven`), plus the
-  per-path floors above.
+  per-path floors above. The FFI crate (`haven/rust_builder`) runs in its own
+  job; its crate aggregate is the floor row `rust_builder|src/`.
 - **Reports:** uploaded as GitHub Actions artifacts.
 
 View coverage reports:
@@ -96,6 +98,30 @@ from `pubspec.yaml`'s `version:`. Anything that is not a version is refused;
 
 Refuses to build if the key is missing/empty/placeholder. Emits debug symbols to
 `haven/build/symbols/` (gitignored) — keep them to de-obfuscate crash reports.
+
+**Offline:** `HAVEN_GRADLE_OFFLINE=1` builds from the local Gradle dependency
+cache alone, after provisioning (on CI) the NDK and CMake an offline AGP cannot
+install. The Android launch gate's build mode sets it over its run's verified
+set; `release-build.yml` never does. Any other value is refused.
+
+## Android Gradle builds in CI
+
+Every Android lane builds OFFLINE from one dependency set per run, resolved and
+proved complete by `.github/workflows/android-gradle-deps.yml`; a lane never
+meets the network at its Gradle build. The pieces:
+
+| Script | Role |
+|---|---|
+| `ci/gradle_deps.sh produce` | The deps job: reuse a trusted main run's verified set (`gradle-deps-src-<key>`, 90 days) or resolve online, verify it offline, run the offline and strictness canaries, pack it as the `gradle-deps` artifact (7 days). |
+| `ci/gradle_deps.sh unpack <dir>` | A lane: install the set into `~/.gradle` and pin Flutter to the version it was resolved with. |
+| `ci/gradle-resolve-all.init.gradle.kts` | `havenResolveAll`: every resolvable configuration of the composite, Flutter's included build too, non-leniently. |
+| `ci/gradle-offline.init.gradle.kts` | Offline for the build and every build it includes. |
+| `ci/build_apk_with_retry.sh` | The one build site: `HAVEN_GRADLE_OFFLINE=1` installs the offline switch for the build only, a gap is tried once and named as the deps job's; `--resolve-only` is the deps job's resolution; `--provision-only` the NDK and CMake. |
+| `ci/check_gradle_build_hardened.sh` | Holds every Gradle-building job to that shape. |
+| `ci/check_all_jobs_passed.sh` | The `verdict` job: a run whose deps job failed is red, never passed by skipped lanes. |
+
+The shell scripts take `--self-test`. `docs/E2E_TROUBLESHOOTING.md` failure modes 6 and 6b
+say what to do when the deps job or an offline build is red.
 
 ### `generate_map_style_previews.sh`
 

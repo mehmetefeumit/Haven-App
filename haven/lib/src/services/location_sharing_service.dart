@@ -256,7 +256,7 @@ class LocationSharingService {
     CircleHealthService? healthService,
     void Function()? onGroupStateChanged,
     this.maxSeenEventIds = _defaultMaxSeenEventIds,
-    this.cacheEvictionGrace = _defaultCacheEvictionGrace,
+    this.cacheEvictionGrace = defaultCacheEvictionGrace,
     DateTime Function() now = DateTime.now,
   }) : assert(maxSeenEventIds > 0, 'maxSeenEventIds must be positive'),
        assert(
@@ -286,7 +286,12 @@ class LocationSharingService {
   /// before an in-memory cache entry is evicted. Chosen to cover a
   /// plausible "last known" display window for members that have
   /// recently gone offline, while bounding session memory.
-  static const Duration _defaultCacheEvictionGrace = Duration(minutes: 30);
+  ///
+  /// Public because the map draws the user's OWN provisional marker (the
+  /// operating system's cached position) under the same bound: one "how old
+  /// may a last-known position be and still be shown" figure, not two that
+  /// drift apart.
+  static const Duration defaultCacheEvictionGrace = Duration(minutes: 30);
 
   /// Maximum number of event IDs retained for dedup. See class docs.
   final int maxSeenEventIds;

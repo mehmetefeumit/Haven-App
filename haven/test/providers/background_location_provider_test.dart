@@ -194,6 +194,69 @@ class _FakeIosBackgroundSessionService implements IosBackgroundSessionService {
 }
 
 // =============================================================================
+// D2 fakes: one running service shared by start and stop, a consent load and
+// an identity read the test releases in the order it chooses
+// =============================================================================
+
+/// A foreground service that is already running, as after a boot start or a
+/// swipe-away: start no-ops while it runs, stop kills it.
+class _FakeFgs {
+  _FakeFgs({required this.running});
+
+  bool running;
+  int startCalls = 0;
+  int stopCalls = 0;
+
+  Future<void> start({
+    required Function callback,
+    required String notificationText,
+  }) async {
+    startCalls++;
+    running = true;
+  }
+
+  Future<void> stop() async {
+    stopCalls++;
+    running = false;
+  }
+}
+
+/// The real notifier, whose consent load completes when the test says.
+class _GatedSharingNotifier extends BackgroundSharingNotifier {
+  _GatedSharingNotifier(Completer<bool> consent)
+    : super(
+        isAndroid: true,
+        isIOS: false,
+        iosLocationAuth: _FakeIosLocationAuth(),
+        iosBackgroundSession: _FakeIosBackgroundSessionService(),
+      ) {
+    // After the real load, which would otherwise overwrite the answer.
+    _consentLoaded = super.loaded.then((_) async {
+      final enabled = await consent.future;
+      if (mounted) state = enabled;
+    });
+  }
+
+  late final Future<void> _consentLoaded;
+
+  @override
+  Future<void> get loaded => _consentLoaded;
+}
+
+/// An identity read that answers when the test says.
+class _HeldIdentityService extends _FakeIdentityService {
+  _HeldIdentityService(this._release) : super(identity: _loadedIdentity);
+
+  final Completer<void> _release;
+
+  @override
+  Future<Identity?> getIdentity() async {
+    await _release.future;
+    return identity;
+  }
+}
+
+// =============================================================================
 // Shared fixture identity
 // =============================================================================
 
@@ -452,6 +515,9 @@ void main() {
 
         // Reading the lifecycle provider triggers its synchronous body.
         // At this point: isAndroid=true, enabled=true, identity=loaded.
+        // The lifecycle provider acts only once the persisted consent has
+        // loaded (a cold launch must not act on the toggle's initial false).
+        await container.read(backgroundSharingLoadedProvider.future);
         container.read(backgroundServiceLifecycleProvider);
 
         // Allow any unawaited start/stop futures to drain.
@@ -507,6 +573,9 @@ void main() {
         container.read(backgroundSharingProvider.notifier);
         await Future<void>.delayed(Duration.zero);
         await container.read(identityProvider.future);
+        // The lifecycle provider acts only once the persisted consent has
+        // loaded (a cold launch must not act on the toggle's initial false).
+        await container.read(backgroundSharingLoadedProvider.future);
         container.read(backgroundServiceLifecycleProvider);
         await Future<void>.delayed(Duration.zero);
 
@@ -559,6 +628,9 @@ void main() {
         container.read(backgroundSharingProvider.notifier);
         await Future<void>.delayed(Duration.zero);
         await container.read(identityProvider.future);
+        // The lifecycle provider acts only once the persisted consent has
+        // loaded (a cold launch must not act on the toggle's initial false).
+        await container.read(backgroundSharingLoadedProvider.future);
         container.read(backgroundServiceLifecycleProvider);
         await Future<void>.delayed(Duration.zero);
         expect(tracker.startCallCount, equals(1), reason: 'baseline start');
@@ -684,6 +756,9 @@ void main() {
 
         // Sharing is disabled (default false via prefs).
         await container.read(identityProvider.future);
+        // The lifecycle provider acts only once the persisted consent has
+        // loaded (a cold launch must not act on the toggle's initial false).
+        await container.read(backgroundSharingLoadedProvider.future);
         container.read(backgroundServiceLifecycleProvider);
         await Future<void>.delayed(Duration.zero);
 
@@ -728,6 +803,9 @@ void main() {
         addTearDown(container.dispose);
 
         await container.read(identityProvider.future);
+        // The lifecycle provider acts only once the persisted consent has
+        // loaded (a cold launch must not act on the toggle's initial false).
+        await container.read(backgroundSharingLoadedProvider.future);
         container.read(backgroundServiceLifecycleProvider);
         await Future<void>.delayed(Duration.zero);
 
@@ -1593,6 +1671,286 @@ void main() {
           reason: 'the CoreLocation session bridge must be gated behind the '
               '_isIOS seam on both enable and disable',
         );
+      },
+    );
+  });
+
+  group('backgroundServiceLifecycleProvider — a cold launch never stops a '
+      'running service (D2)', () {
+    setUp(() => SharedPreferences.setMockInitialValues({}));
+
+    ({ProviderContainer container, _FakeFgs fgs}) launch({
+      required Completer<bool> consent,
+      required IdentityService identity,
+    }) {
+      final fgs = _FakeFgs(running: true);
+      final container = ProviderContainer(
+        overrides: [
+          platformIsAndroidProvider.overrideWithValue(true),
+          identityServiceProvider.overrideWithValue(identity),
+          backgroundSharingProvider.overrideWith(
+            (ref) => _GatedSharingNotifier(consent),
+          ),
+          backgroundServiceFunctionsProvider.overrideWithValue((
+            start: fgs.start,
+            stop: fgs.stop,
+          )),
+        ],
+      );
+      addTearDown(container.dispose);
+      // Listened, as MapShell's build watches it, so it rebuilds on change.
+      container.listen(backgroundServiceLifecycleProvider, (_, _) {});
+      return (container: container, fgs: fgs);
+    }
+
+    test(
+      'identity first, consent second: the service is never stopped',
+      () async {
+        final consent = Completer<bool>();
+        final release = Completer<void>();
+        final l = launch(
+          consent: consent,
+          identity: _HeldIdentityService(release),
+        );
+
+        release.complete();
+        await l.container.read(identityProvider.future);
+        await pumpEventQueue();
+        expect(
+          (l.fgs.startCalls, l.fgs.stopCalls),
+          (0, 0),
+          reason:
+              'before the consent has loaded, the toggle reads its initial '
+              'false: acting on it stops a service a boot or a swipe-away '
+              'left running, and writes the stop the next boot obeys',
+        );
+
+        consent.complete(true);
+        await pumpEventQueue();
+        expect(l.fgs.stopCalls, 0);
+        expect(l.fgs.running, isTrue);
+      },
+    );
+
+    test(
+      'consent first, identity second: the service is never stopped',
+      () async {
+        final consent = Completer<bool>();
+        final release = Completer<void>();
+        final l = launch(
+          consent: consent,
+          identity: _HeldIdentityService(release),
+        );
+
+        consent.complete(true);
+        await pumpEventQueue();
+        release.complete();
+        await l.container.read(identityProvider.future);
+        await pumpEventQueue();
+
+        expect(
+          l.fgs.stopCalls,
+          0,
+          reason:
+              'the build where enabled and identity first both hold must '
+              'not inherit a stop from the build before it',
+        );
+        expect(l.fgs.running, isTrue);
+        expect(l.fgs.startCalls, greaterThanOrEqualTo(1));
+      },
+    );
+
+    test(
+      'an identity reload while sharing is on does not stop the service',
+      () async {
+        final consent = Completer<bool>()..complete(true);
+        final l = launch(
+          consent: consent,
+          identity: _FakeIdentityService(identity: _loadedIdentity),
+        );
+        await l.container.read(identityProvider.future);
+        await pumpEventQueue();
+
+        l.container.invalidate(identityProvider);
+        await l.container.read(identityProvider.future);
+        await pumpEventQueue();
+
+        expect(l.fgs.stopCalls, 0);
+        expect(l.fgs.running, isTrue);
+      },
+    );
+
+    test('a consent that loads false stops the service exactly once', () async {
+      final consent = Completer<bool>();
+      final l = launch(
+        consent: consent,
+        identity: _FakeIdentityService(identity: _loadedIdentity),
+      );
+      await l.container.read(identityProvider.future);
+      await pumpEventQueue();
+      expect(l.fgs.stopCalls, 0, reason: 'nothing acts before the load');
+
+      consent.complete(false);
+      await pumpEventQueue();
+
+      expect(l.fgs.stopCalls, 1);
+      expect(l.fgs.startCalls, 0);
+      expect(l.fgs.running, isFalse);
+    });
+  });
+
+  // On Android the stored consent is the notifier's first state when `main()`
+  // supplied the preferences it had loaded, so nothing built in the same turn
+  // (the position stream) sees a `false` that the load then turns on.
+  group('backgroundSharingProvider — started at the stored consent on '
+      'Android', () {
+    Future<ProviderContainer> launch({
+      required Map<String, Object> stored,
+      bool isAndroid = true,
+      bool launchPreferences = true,
+    }) async {
+      SharedPreferences.setMockInitialValues(stored);
+      final prefs = await SharedPreferences.getInstance();
+      final container = ProviderContainer(
+        overrides: [
+          platformIsAndroidProvider.overrideWithValue(isAndroid),
+          if (launchPreferences)
+            launchPreferencesProvider.overrideWithValue(prefs),
+        ],
+      );
+      addTearDown(container.dispose);
+      return container;
+    }
+
+    for (final (stored, consent) in <(Map<String, Object>, bool)>[
+      (
+        {
+          kBackgroundSharingKey: true,
+          kLocationDisclosureBackgroundAcceptedKey: true,
+        },
+        true,
+      ),
+      // Sharing stored on without the background disclosure: the load turns
+      // it off, so it must never have read on.
+      ({kBackgroundSharingKey: true}, false),
+      (
+        {
+          kBackgroundSharingKey: true,
+          kLocationDisclosureBackgroundAcceptedKey: false,
+        },
+        false,
+      ),
+      (
+        {
+          kBackgroundSharingKey: false,
+          kLocationDisclosureBackgroundAcceptedKey: true,
+        },
+        false,
+      ),
+      ({kLocationDisclosureBackgroundAcceptedKey: true}, false),
+      (<String, Object>{}, false),
+    ]) {
+      test('with $stored stored it starts at $consent, where the load '
+          'leaves it', () async {
+        final container = await launch(stored: stored);
+
+        expect(container.read(backgroundSharingProvider), consent);
+
+        await container.read(backgroundSharingProvider.notifier).loaded;
+        expect(container.read(backgroundSharingProvider), consent);
+      });
+    }
+
+    test(
+      'the load turns nothing on or off, so nothing watching is rebuilt',
+      () async {
+        final container = await launch(
+          stored: {
+            kBackgroundSharingKey: true,
+            kLocationDisclosureBackgroundAcceptedKey: true,
+          },
+        );
+        final seen = <bool>[];
+        container.listen<bool>(
+          backgroundSharingProvider,
+          (_, next) => seen.add(next),
+          fireImmediately: true,
+        );
+
+        await container.read(backgroundSharingProvider.notifier).loaded;
+        await pumpEventQueue();
+
+        expect(seen, [true]);
+      },
+    );
+
+    test(
+      'not on another platform: it starts off and the load turns it on',
+      () async {
+        // iOS must hold the native session before the state reads on, which
+        // only the load does.
+        final container = await launch(
+          stored: {
+            kBackgroundSharingKey: true,
+            kLocationDisclosureBackgroundAcceptedKey: true,
+          },
+          isAndroid: false,
+        );
+
+        expect(container.read(backgroundSharingProvider), isFalse);
+
+        await container.read(backgroundSharingProvider.notifier).loaded;
+        expect(container.read(backgroundSharingProvider), isTrue);
+      },
+    );
+
+    test('not without the launch preferences: it starts off', () async {
+      // An entrypoint that builds the app without running `main()`.
+      final container = await launch(
+        stored: {
+          kBackgroundSharingKey: true,
+          kLocationDisclosureBackgroundAcceptedKey: true,
+        },
+        launchPreferences: false,
+      );
+
+      expect(container.read(backgroundSharingProvider), isFalse);
+
+      await container.read(backgroundSharingProvider.notifier).loaded;
+      expect(container.read(backgroundSharingProvider), isTrue);
+    });
+
+    test('a stored value that cannot be read starts it off, and leaves it '
+        'off', () async {
+      final container = await launch(
+        stored: {
+          kBackgroundSharingKey: 'on',
+          kLocationDisclosureBackgroundAcceptedKey: true,
+        },
+      );
+
+      expect(container.read(backgroundSharingProvider), isFalse);
+
+      await container.read(backgroundSharingProvider.notifier).loaded;
+      expect(container.read(backgroundSharingProvider), isFalse);
+    });
+
+    test(
+      'a load that fails leaves the consent off, whatever it started at',
+      () async {
+        // The stored value cannot be read, so the load fails; the notifier was
+        // started on, as from a read the load can no longer confirm.
+        SharedPreferences.setMockInitialValues({kBackgroundSharingKey: 'on'});
+        final notifier = BackgroundSharingNotifier(
+          ensurePermissions: stubThatThrows(),
+          seed: true,
+        );
+        addTearDown(notifier.dispose);
+        expect(notifier.state, isTrue, reason: 'premise');
+
+        await notifier.loaded;
+
+        expect(notifier.state, isFalse);
       },
     );
   });

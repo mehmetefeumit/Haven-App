@@ -154,15 +154,25 @@ class _InFrontCollector extends RecursiveAstVisitor<void> {
   final List<String> found = [];
 
   @override
-  void visitNamedExpression(NamedExpression node) {
-    if (node.name.label.name == 'inFront') {
+  void visitNamedArgument(NamedArgument node) {
+    _named(node, node.name.lexeme, node.argumentExpression);
+    super.visitNamedArgument(node);
+  }
+
+  @override
+  void visitRecordLiteralNamedField(RecordLiteralNamedField node) {
+    _named(node, node.name.lexeme, node.fieldExpression);
+    super.visitRecordLiteralNamedField(node);
+  }
+
+  void _named(AstNode node, String name, Expression value) {
+    if (name == 'inFront') {
       final call = node.thisOrAncestorOfType<MethodInvocation>();
       found.add(
         '${call?.methodName.name ?? '?'}'
-        '(inFront: ${node.expression.toSource()})',
+        '(inFront: ${value.toSource()})',
       );
     }
-    super.visitNamedExpression(node);
   }
 }
 
@@ -188,11 +198,10 @@ class _InFrontRewriteCollector extends RecursiveAstVisitor<void> {
   }
 
   @override
-  void visitDefaultFormalParameter(DefaultFormalParameter node) {
-    if (node.name?.lexeme == 'inFront' && node.defaultValue != null) {
-      found.add(node.toSource());
-    }
-    super.visitDefaultFormalParameter(node);
+  void visitFormalParameterDefaultClause(FormalParameterDefaultClause node) {
+    final parameter = node.parent! as FormalParameter;
+    if (parameter.name?.lexeme == 'inFront') found.add(parameter.toSource());
+    super.visitFormalParameterDefaultClause(node);
   }
 }
 
@@ -214,15 +223,25 @@ class _ClaimCollector extends RecursiveAstVisitor<void> {
   final List<String> found = [];
 
   @override
-  void visitNamedExpression(NamedExpression node) {
-    if (node.name.label.name == 'foreground') {
+  void visitNamedArgument(NamedArgument node) {
+    _named(node, node.name.lexeme, node.argumentExpression);
+    super.visitNamedArgument(node);
+  }
+
+  @override
+  void visitRecordLiteralNamedField(RecordLiteralNamedField node) {
+    _named(node, node.name.lexeme, node.fieldExpression);
+    super.visitRecordLiteralNamedField(node);
+  }
+
+  void _named(AstNode node, String name, Expression value) {
+    if (name == 'foreground') {
       final call = node.thisOrAncestorOfType<MethodInvocation>();
       found.add(
         '${call?.methodName.name ?? '?'}'
-        '(foreground: ${node.expression.toSource()})',
+        '(foreground: ${value.toSource()})',
       );
     }
-    super.visitNamedExpression(node);
   }
 }
 
@@ -295,11 +314,10 @@ class _AssignmentCollector extends RecursiveAstVisitor<void> {
   }
 
   @override
-  void visitDefaultFormalParameter(DefaultFormalParameter node) {
-    if (node.name?.lexeme == 'foreground' && node.defaultValue != null) {
-      found.add(node.toSource());
-    }
-    super.visitDefaultFormalParameter(node);
+  void visitFormalParameterDefaultClause(FormalParameterDefaultClause node) {
+    final parameter = node.parent! as FormalParameter;
+    if (parameter.name?.lexeme == 'foreground') found.add(parameter.toSource());
+    super.visitFormalParameterDefaultClause(node);
   }
 
   @override
@@ -385,9 +403,15 @@ class _NamedArgumentCollector extends RecursiveAstVisitor<void> {
   final void Function(String) onFound;
 
   @override
-  void visitNamedExpression(NamedExpression node) {
-    if (node.name.label.name == label) onFound(node.expression.toSource());
-    super.visitNamedExpression(node);
+  void visitNamedArgument(NamedArgument node) {
+    if (node.name.lexeme == label) onFound(node.argumentExpression.toSource());
+    super.visitNamedArgument(node);
+  }
+
+  @override
+  void visitRecordLiteralNamedField(RecordLiteralNamedField node) {
+    if (node.name.lexeme == label) onFound(node.fieldExpression.toSource());
+    super.visitRecordLiteralNamedField(node);
   }
 }
 
@@ -462,6 +486,25 @@ void main() {
         ),
         ['tick(foreground: appIsForegrounded())'],
       );
+    });
+
+    test('a claim or a lifecycle read built into a record is found', () {
+      expect(
+        _claimsIn('f() { final r = (foreground: appIsForegrounded()); }'),
+        ['?(foreground: appIsForegrounded())'],
+      );
+      expect(
+        _inFrontIn('f() => (inFront: appIsForegrounded);'),
+        ['?(inFront: appIsForegrounded)'],
+      );
+    });
+
+    test('a named value is found in a call and in a record', () {
+      expect(
+        _namedArgumentsIn('f() => S(appInFront: () => true);', 'appInFront'),
+        ['() => true'],
+      );
+      expect(_namedArgumentsIn('f() => (appInFront: 1);', 'appInFront'), ['1']);
     });
 
     test('a declaration is not a claim', () {
@@ -559,6 +602,20 @@ void main() {
         ),
         isEmpty,
         reason: 'a parameter the caller must give is not a value of its own',
+      );
+    });
+
+    test('a default on an initializing or super parameter is found', () {
+      expect(
+        _assignmentsIn('class S { S({this.foreground = true}); }'),
+        ['this.foreground = true'],
+      );
+      expect(
+        _inFrontRewritesIn(
+          'class S extends B { S([this.inFront = _yes]); '
+          'S.b({super.inFront = _yes}); }',
+        ),
+        ['this.inFront = _yes', 'super.inFront = _yes'],
       );
     });
 

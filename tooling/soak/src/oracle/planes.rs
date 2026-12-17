@@ -292,6 +292,23 @@ fn lists<R: RelayPlane, T: TimelineSink, L: LogDrain>(
             table.add(List::OwnKeyPackage(pubkey), key_package, 0);
         }
     }
+    // A member an arm opened beyond the world sends nothing, but its Welcome
+    // goes to the lists it holds, as a world device's does (S29).
+    for member in world.passive_members() {
+        let pubkey = member.pubkey_hex();
+        table.add_account(&pubkey);
+        let own_inbox: Vec<RelayIx> = member
+            .stored_inbox()
+            .iter()
+            .filter_map(|url| table.resolve(url))
+            .collect();
+        for ix in own_inbox {
+            table.add(List::OwnInbox(&pubkey), ix, 0);
+        }
+        if let Some(key_package) = key_package {
+            table.add(List::OwnKeyPackage(&pubkey), key_package, 0);
+        }
+    }
     for plane in world.profile_relays() {
         if let Some(ix) = table.resolve(plane.url()) {
             table.add(List::Profile, ix, 0);

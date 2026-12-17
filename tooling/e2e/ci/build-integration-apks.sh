@@ -14,7 +14,7 @@
 #
 # The Rust .so is compiled once and reused (the Gradle/cargo cache makes
 # subsequent target builds mostly Dart + Gradle packaging), so building
-# five APKs is cheaper than five cold builds.
+# nine APKs is cheaper than nine cold builds.
 #
 # # Why a checked-in script
 #
@@ -26,7 +26,7 @@
 # Usage (run from the haven/ Flutter project dir, as the workflow does):
 #   bash ../tooling/e2e/ci/build-integration-apks.sh [<target.dart> ...]
 #
-# With no target arguments it builds the canonical five orphan targets.
+# With no target arguments it builds DEFAULT_TARGETS (below).
 #
 # Required env (set by the workflow before invoking this script):
 #   HAVEN_E2E_RELAY  WebSocket URL compiled into each APK via
@@ -97,8 +97,23 @@ readonly BUILD_APK="build/app/outputs/flutter-apk/app-debug.apk"
 # against and the worst-case arithmetic.
 readonly BUILD_WRAPPER="${REPO_ROOT}/scripts/ci/build_apk_with_retry.sh"
 
+# The location pool a target that reads one relay per plane is built with: the
+# store run-integration-tests.sh starts on that port for it alone. Every other
+# target keeps the harness default.
+target_defines() {
+  local host="${RELAY_URL#*://}"
+  host="${host%%:*}"
+  case "$1" in
+    integration_test/onboarding_online_test.dart)
+      printf '%s\n' "--dart-define=HAVEN_E2E_LOCATION_RELAY=ws://${host}:7782"
+      ;;
+  esac
+}
+
 build_target_apk() {
   local target="$1"
+  local -a extra=()
+  mapfile -t extra < <(target_defines "${target}")
   # `--target-platform android-x64` (inside the wrapper): the E2E AVDs are all
   # x86_64, so x64 is the only ABI these APKs ever run on. Without it cargokit
   # compiles the large debug haven-core Rust lib for four ABIs (arm/arm64 + the
@@ -108,17 +123,18 @@ build_target_apk() {
   "${BUILD_WRAPPER}" android-x64 \
     --target="${target}" \
     ${LIVE_SYNC_DEFINE} \
-    --dart-define=HAVEN_E2E_RELAY="${RELAY_URL}"
+    --dart-define=HAVEN_E2E_RELAY="${RELAY_URL}" \
+    ${extra[@]+"${extra[@]}"}
 }
 
-# The smoke-test pre-flight plus the five orphan integration targets
+# The smoke-test pre-flight plus the lane's integration targets
 # (backlog CI-4). Kept in sync with the target list e2e-integration.yml
 # passes to run-integration-tests.sh.
 #
 # smoke_test runs FIRST as a fast pre-flight: it exercises the Rust
 # bridge, the in-memory keyring, deterministic identity derivation, and
 # relay connectivity in ~30s, so a broken bootstrap fails fast (with a
-# small log) before the five heavier targets run.
+# small log) before the heavier targets run.
 declare -a DEFAULT_TARGETS=(
   "integration_test/e2e/smoke_test.dart"
   "integration_test/app_test.dart"
@@ -133,6 +149,9 @@ declare -a DEFAULT_TARGETS=(
   # A Welcome whose invitee's inbox relay was down is sent again, the same
   # event, by the next foreground drive (founding and invite).
   "integration_test/welcome_redelivery_test.dart"
+  # First-run onboarding driven through the UI, online, read back from one
+  # relay per plane.
+  "integration_test/onboarding_online_test.dart"
 )
 
 declare -a TARGETS

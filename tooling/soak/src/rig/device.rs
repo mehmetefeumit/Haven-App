@@ -24,7 +24,9 @@ use haven_core::nostr::mls::storage::{is_session_live, StorageConfig};
 use haven_core::nostr::mls::types::GroupId;
 use haven_core::nostr::mls::SessionManager;
 use haven_core::relay::fanout::RelayMappedFanout;
-use haven_core::relay::live_sync::{CircleSpec, Claim, LiveSyncCore, LiveSyncEvent};
+use haven_core::relay::live_sync::{
+    BacklogOutcome, CircleSpec, Claim, LiveSyncCore, LiveSyncEvent,
+};
 use haven_core::relay::maintenance::build_kp_maintenance_events;
 use haven_core::relay::{FanoutTransport, RelayManager};
 use nostr::Keys;
@@ -550,18 +552,20 @@ impl SimDevice {
     /// that window would grade the deferral rather than the device, and a
     /// pause inside it could cut the pass after its spacing was spent. A
     /// relay still silent at the bound is released from its REQs' coverage
-    /// by the product, which takes in what it held.
+    /// by the product, which takes in what it held. Answers whether every
+    /// such REQ settled and the pass ended.
     ///
     /// # Errors
     ///
     /// [`RigError::SessionNotLive`] if no engine is running.
-    pub async fn take_in_replay(&self) -> Result<(), RigError> {
-        let _ = self.engine()?.wait_backlog_settled().await;
-        self.entry_pass_ended(crate::oracle::bounds::round_trip(
-            crate::oracle::Recovery::Undisturbed,
-        ))
-        .await?;
-        Ok(())
+    pub async fn take_in_replay(&self) -> Result<bool, RigError> {
+        let settled = self.engine()?.wait_backlog_settled().await == BacklogOutcome::Settled;
+        let pass_ended = self
+            .entry_pass_ended(crate::oracle::bounds::round_trip(
+                crate::oracle::Recovery::Undisturbed,
+            ))
+            .await?;
+        Ok(settled && pass_ended)
     }
 
     /// Waits, at most `bound`, until no NIP-77 pass a foreground entry of

@@ -32,11 +32,13 @@
 # marker between the ARM and the return (C6: `[MapShell] pause: background
 # handoff branch`) — the precondition of root cause A, true before and after
 # the fix — and reads the grace marker (`[MapShell] handoff grace: ended by
-# <cause>`): a grace that EXPIRED although Haven was away for less than the
-# grace minus a margin is a product failure. "Away" is measured from just
-# before the thumbnail tap to MainActivity seen resumed — an upper bound, since
-# the grace starts at the pause uCrop causes after that tap — so a slow runner
-# that sees uCrop late can only lengthen it, never fake an early expiry.
+# <cause>`), waited for briefly; the pause marker is read only after that wait,
+# since adb logcat can land both in the capture after the return. A grace that
+# EXPIRED although Haven was away for less than the grace minus a margin is a
+# product failure. "Away" is measured from just before the thumbnail tap to
+# MainActivity seen resumed — an upper bound, since the grace starts at the
+# pause uCrop causes after that tap — so a slow runner that sees uCrop late can
+# only lengthen it, never fake an early expiry.
 #
 # Verdicts (one `::error::` line names the round and the selector):
 #   0  the drive passed and every round it armed was played and recorded
@@ -56,8 +58,9 @@
 #      the device answered (a push or query it refused, or a media store that
 #      never listed them), or
 #      run-single-avd-scenario.sh refusing its configuration (its rc 2)
-#   3  infrastructure: no device, error dialogs that could not be hidden, the
-#      device gone when the drive ended, no
+#   3  infrastructure: no device, error dialogs that could not be hidden, a
+#      process the boot left in an error state that CLOSE_SYSTEM_DIALOGS did
+#      not clear, the device gone when the drive ended, no
 #      answer while the gallery was seeded, shared storage that never
 #      attached, or another process's "isn't responding" or "keeps stopping"
 #      dialog holding the picker's or uCrop's focus — re-run
@@ -70,6 +73,8 @@
 # need. With no dialog to show, the system kills a foreground app that stops
 # responding (AOSP AppErrors.handleShowAnrUi), so Haven's own ANR still ends
 # the drive, red; the dialog verdicts above remain for a dialog shown anyway.
+# The setting stops only dialogs decided after it, so one the boot decided
+# first is then waited out as the launch gate does (pp_settle_errors).
 #
 # The sidecar log (/tmp/photo-sidecar.log) is fixed vocabulary: round
 # numbers, selector names, cause and class words, seconds (`focus=<s>s` is
@@ -150,17 +155,23 @@ since_has() { # <offset> <fixed string>
   tail -c +"$(( $1 + 1 ))" "${LOGCAT}" 2>/dev/null | grep -aqF -- "$2"
 }
 
+grace_seen() { # <offset> — the cause the grace marker names after <offset>, or nothing
+  tail -c +"$(( $1 + 1 ))" "${LOGCAT}" 2>/dev/null | grep -aoE "${GRACE_RE}" | head -n 1 | sed -E 's/.* ended by //' || true
+}
+
 # grace_cause <offset> — the cause the grace marker names after <offset>,
 # waited for briefly (it is printed as the resume reaches Dart).
 grace_cause() {
   local deadline cause
   deadline=$(( SECONDS + GRACE_MARKER_SECS ))
   while (( SECONDS < deadline )); do
-    cause="$(tail -c +"$(( $1 + 1 ))" "${LOGCAT}" 2>/dev/null | grep -aoE "${GRACE_RE}" | head -n 1 | sed -E 's/.* ended by //' || true)"
+    cause="$(grace_seen "$1")"
     if [[ -n "${cause}" ]]; then printf '%s' "${cause}"; return 0; fi
     sleep 1
   done
-  printf 'none'
+  # The last sleep can carry the clock past the deadline as the marker lands.
+  cause="$(grace_seen "$1")"
+  printf '%s' "${cause:-none}"
 }
 
 # play_round <offset> <round> <act> — one armed round; 0 or a verdict class.
@@ -177,9 +188,14 @@ play_round() {
     watch_verdict "${rc}" "round ${round} (${kind}): ${PP_MSG}"
     return "${rc}"
   fi
+  # The pause marker is read only after the grace marker's wait: both reach
+  # the capture through adb logcat, late on a slow runner, and a read as Haven
+  # resumed called a round that paused `pause=no` (run 49494517604). MapShell
+  # prints it in the synchronous run that opens the grace, so a grace marker in
+  # the capture has it before it; with none, it had the same wait.
+  [[ "${kind}" != pick ]] || cause="$(grace_cause "${offset}")"
   if since_has "${offset}" "${PAUSE_MARKER}"; then pause=yes; fi
   if [[ "${kind}" == pick ]]; then
-    cause="$(grace_cause "${offset}")"
     record "round=${round} act=pick picker=${PP_PICKER} ucrop=${PP_UCROP} pause=${pause} grace=${cause} dwell=${PP_DWELL}s focus=${PP_FOCUS_WAIT}s"
     if [[ "${pause}" == no ]]; then
       watch_verdict 2 "round ${round} (pick): MapShell never took its Android pause branch between the ARM and the return, so root cause A's precondition (background sharing on at the pause) was not exercised"
@@ -309,6 +325,12 @@ main() {
   if [[ "$(adb -s "${DEVICE}" shell settings get global hide_error_dialogs 2>/dev/null | tr -d '\r' || true)" != 1 ]]; then
     RC=3; MSG="hide_error_dialogs did not read back 1"; exit 0
   fi
+  # A dialog the boot decided before the setting applied stays over the picker
+  # the rounds read (job 137248796793: another app's "isn't responding" dialog
+  # held input focus for the picker's whole 60 s); the launch gate waits it out
+  # the same way.
+  pp_settle_errors "${DEVICE}" "${WORK}/priv" || { RC=$?; MSG="${PP_MSG}"; exit 0; }
+  record "errors=settled"
   pp_seed_gallery "${DEVICE}" "${WORK}/priv" || { RC=$?; MSG="gallery (API ${API_LEVEL}): ${PP_MSG}"; exit 0; }
   record "api=${API_LEVEL} gallery=seeded"
   watch &
@@ -359,7 +381,7 @@ main() {
 # for Haven to be back and for the sidecar's record of the round. Bounds are
 # shrunk through the PHOTO_* overrides only.
 # ---------------------------------------------------------------------------
-readonly SELF_TEST_FIXTURES=68
+readonly SELF_TEST_FIXTURES=79
 
 _st_stub_adb() { # <bin dir>
   cat > "$1/adb" <<'STUB'
@@ -371,7 +393,13 @@ PKG=com.oblivioustech.haven
 get() { cat "${S}/$1" 2>/dev/null || true; }
 # Every change of screen is a new window: its focus starts over (focus_of).
 put() { printf '%s\n' "$2" > "${S}/$1"; [[ "$1" != screen ]] || printf '%s\n' "$(( $(get gen) + 1 ))" > "${S}/gen"; }
-log() { printf '11-16 12:00:00.000  4242  4242 I flutter : %s\n' "$1" >> "${PHOTO_UI_LOGCAT}"; }
+# The app's lines (the pause and grace markers). STUB_MARKERS_LATE holds them
+# for the stub sleep: a slow logcat pipe lands them after the host's next read.
+log() {
+  local to="${PHOTO_UI_LOGCAT}"
+  [[ -z "${STUB_MARKERS_LATE:-}" ]] || to="${S}/late"
+  printf '11-16 12:00:00.000  4242  4242 I flutter : %s\n' "$1" >> "${to}"
+}
 pnode() { printf '<node index="0" text="" resource-id="%s" class="android.widget.ImageView" package="%s" content-desc="%s" clickable="true" enabled="true" bounds="%s"/>' "$2" "$1" "$3" "$4"; }
 # The screen as the host sees it. STUB_UCROP_LATE_SECS keeps the picker in
 # front that long after the thumbnail tap, as a slow device would.
@@ -512,6 +540,17 @@ if [[ "${cmd}" == "content delete "* ]]; then
 fi
 case "${cmd}" in
   "getprop ro.build.version.sdk") echo "${STUB_API:-34}" ;;
+  # The activity manager's processes, filtered as the runner asks. STUB_BOOT_ANR:
+  # the boot left System UI marked not responding, until CLOSE_SYSTEM_DIALOGS
+  # (never, with STUB_BOOT_ANR_STUCK) dismisses its dialog.
+  "dumpsys activity processes | grep -E '^ACTIVITY MANAGER RUNNING PROCESSES|^  [*](APP|PERS)[*] UID |mCrashing='")
+    echo 'ACTIVITY MANAGER RUNNING PROCESSES (dumpsys activity processes)'
+    echo '  *PERS* UID 1000 ProcessRecord{5e1a 512:system/1000}'
+    echo '  *PERS* UID 10123 ProcessRecord{7c0d 900:com.android.systemui/u0a123}'
+    if [[ -n "${STUB_BOOT_ANR:-}" && ! -e "${S}/boot_anr_closed" ]]; then
+      echo '     mCrashing=false null mNotResponding=true [com.android.server.am.AppNotRespondingDialog@1f2e] bad=false'
+    fi ;;
+  "am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS") [[ -n "${STUB_BOOT_ANR_STUCK:-}" ]] || : > "${S}/boot_anr_closed" ;;
   "settings put global hide_error_dialogs 1") [[ -n "${STUB_HIDE_REFUSED:-}" ]] || : > "${S}/hide" ;;
   "settings get global hide_error_dialogs") [[ -e "${S}/hide" ]] && echo 1 || echo 0 ;;
   "run-as ${PKG} touch files/pp_recorded_"*) [[ -z "${STUB_RUNAS_REFUSED:-}" ]] || exit 1
@@ -548,6 +587,14 @@ esac
 exit 0
 STUB
   chmod +x "$1/adb"
+  # The host's first wait after the app's lines were held is when they land;
+  # the stub drive waits on STUB_REAL_SLEEP, so only the runner's waits do it.
+  cat > "$1/sleep" <<'STUB'
+#!/usr/bin/env bash
+if [[ -s "${STUB}/late" ]]; then cat "${STUB}/late" >> "${PHOTO_UI_LOGCAT}"; : > "${STUB}/late"; fi
+exec "${STUB_REAL_SLEEP}" "$@"
+STUB
+  chmod +x "$1/sleep"
 }
 
 # The Dart side: arms each round in turn, opens the picker as the app's tap
@@ -569,7 +616,7 @@ back() { # Haven resumed again, within a bound; failed at once once the sidecar 
     [[ "$(cat "${S}/screen" 2>/dev/null)" == main ]] && return 0
     vrc="$(cut -f1 "${PHOTO_UI_WORK}/verdict" 2>/dev/null || true)"
     [[ -z "${vrc}" || "${vrc}" == 0 ]] || return 1
-    sleep 0.1
+    "${STUB_REAL_SLEEP}" 0.1
   done
   return 1
 }
@@ -577,7 +624,7 @@ recorded() { # the sidecar's record of round $1, within a bound
   local deadline=$(( SECONDS + 20 ))
   while (( SECONDS < deadline )); do
     [[ -e "${S}/files/pp_recorded_$1" ]] && return 0
-    sleep 0.1
+    "${STUB_REAL_SLEEP}" 0.1
   done
   return 1
 }
@@ -601,7 +648,8 @@ DRIVE
 }
 
 self_test() {
-  local tmp fails=0 ran=0 rc out
+  local tmp fails=0 ran=0 rc out real_sleep
+  real_sleep="$(command -v sleep)"
   tmp="$(mktemp -d)"
   # shellcheck disable=SC2064
   trap "rm -rf '${tmp}'" RETURN
@@ -620,8 +668,8 @@ self_test() {
     rc=0
     out="$(env PATH="${tmp}/bin:${PATH}" STUB="${tmp}/stub" \
       PHOTO_UI_LOGCAT="${tmp}/stub/logcat.log" PHOTO_UI_SIDECAR_LOG="${tmp}/stub/sidecar.log" PHOTO_UI_WORK="${tmp}/work" \
-      PHOTO_UI_NEEDLE_DIR="${tmp}/needles" \
-      PHOTO_STORAGE_SECS=2 PHOTO_MEDIA_SECS=2 PHOTO_PICKER_SECS=3 PHOTO_UCROP_SECS=3 PHOTO_RETURN_SECS=3 PHOTO_UI_GRACE_MARKER_SECS=2 PHOTO_UI_JOIN_SECS=10 \
+      PHOTO_UI_NEEDLE_DIR="${tmp}/needles" STUB_REAL_SLEEP="${real_sleep}" \
+      PHOTO_SETTLE_SECS=2 PHOTO_STORAGE_SECS=2 PHOTO_MEDIA_SECS=2 PHOTO_PICKER_SECS=3 PHOTO_UCROP_SECS=3 PHOTO_RETURN_SECS=3 PHOTO_UI_GRACE_MARKER_SECS=2 PHOTO_UI_JOIN_SECS=10 \
       HAVEN_LOGSCAN=true HAVEN_LOGSCAN_BIN="${LOGSCAN_FAKE_BIN}" FAKE_SEAL_ARGV="${tmp}/seal.argv" \
       GITHUB_RUN_ID="photo-ui-self-test-$$-${ran}" GITHUB_RUN_ATTEMPT=1 "$@" \
       bash "${tmp}/ci/run-photo-ui-scenario.sh" integration_test/e2e/e2e_profile_ui_photo.dart 2>&1)" || rc=$?
@@ -644,6 +692,27 @@ self_test() {
   }
 
   echo "run-photo-ui-scenario.sh --self-test"
+  # grace_cause itself, on a clock its `sleep` moves a minute past the bound:
+  # in a shell of its own, so this script never sets SECONDS
+  # (check_e2e_lane_budget.sh then reads no wall-clock loop in it). With
+  # LAND_IN_SLEEP the marker reaches the capture in the sleep that crosses it.
+  _grace() { # [env assignments...] — what grace_cause prints
+    : > "${tmp}/grace.log"
+    out="$(env LOGCAT="${tmp}/grace.log" GRACE_MARKER_SECS=2 "$@" bash -c "set -euo pipefail; $(declare -p GRACE_RE); $(declare -f grace_seen grace_cause)"'
+      sleep() {
+        [[ -z "${LAND_IN_SLEEP:-}" ]] || printf "%s\n" "11-16 12:00:00.000  4242  4242 I flutter : [MapShell] handoff grace: ended by expired" >>"${LOGCAT}"
+        SECONDS=$(( SECONDS + 60 ))
+      }
+      grace_cause 0' 2>&1)" || out="rc $?"
+  }
+  _grace LAND_IN_SLEEP=1
+  ran=$(( ran + 1 ))
+  if [[ "${out}" == expired ]]; then printf '  PASS %s\n' "a grace marker landing in the wait that crosses the bound is still read"; else
+    printf '  FAIL %s (got "%s")\n' "a grace marker landing in the wait that crosses the bound is still read" "${out}" >&2; fails=1; fi
+  _grace
+  ran=$(( ran + 1 ))
+  if [[ "${out}" == none ]]; then printf '  PASS %s\n' "…and with no marker by then the cause is none"; else
+    printf '  FAIL %s (got "%s")\n' "…and with no marker by then the cause is none" "${out}" >&2; fails=1; fi
   _scenario "a cancel and two picks, each played, recorded and counted, pass" 0
   _has "…each pick recorded with its selectors, the pause branch and the grace cause" "round=1 act=pick picker=photopicker-rid ucrop=rid pause=yes grace=resumed"
   _has "…the cancel round recorded without a pick" "round=0 act=cancel picker=- pause=no focus="
@@ -661,6 +730,15 @@ self_test() {
   fi
   _scenario "a pick round without MapShell's pause branch is a harness failure (precondition unmet)" 2 STUB_NO_PAUSE=1
   _has "…naming the precondition" "MapShell never took its Android pause branch"
+  # CI run 49494517604: both markers reached the capture only after Haven was
+  # seen back, and the pause marker, read once then, recorded a paused round
+  # `pause=no grace=resumed`. The grace wait's bound is raised so its first
+  # sleep, where the stub lands them, is followed by another read.
+  _scenario "markers that reach the capture after Haven is seen back still prove the pause" 0 STUB_MARKERS_LATE=1 PHOTO_UI_GRACE_MARKER_SECS=10
+  _has "…each pick recorded as paused" "round=2 act=pick picker=photopicker-rid ucrop=rid pause=yes grace=resumed"
+  _scenario "a grace marker landing late without a pause marker is still the precondition unmet" 2 STUB_MARKERS_LATE=1 STUB_NO_PAUSE=1 PHOTO_UI_GRACE_MARKER_SECS=10
+  _has "…recorded as such" "round=1 act=pick picker=photopicker-rid ucrop=rid pause=no grace=resumed"
+  _has "…and named as the precondition" "MapShell never took its Android pause branch"
   _scenario "a grace that expired while uCrop was in front briefly is a product failure" 1 STUB_GRACE=expired
   _has "…naming the dwell" "the excursion grace expired though Haven was away for at most"
   # A slow device: uCrop seen 6 s after the thumbnail tap. The dwell runs from
@@ -724,6 +802,21 @@ self_test() {
   _scenario "error dialogs that cannot be hidden are infrastructure" 3 STUB_HIDE_REFUSED=1
   _has "…named as such" "hide_error_dialogs did not read back 1"
   _scenario "System UI stopping responding as the picker opens takes no focus from it" 0 STUB_ANR=systemui STUB_ROUNDS=cancel
+  # A process the boot left not responding decided its dialog before the
+  # setting applied: it is waited out, CLOSE_SYSTEM_DIALOGS sent, before the
+  # gallery is seeded and any round runs (job 137248796793).
+  _scenario "a process the boot left not responding is closed before the first round" 0 STUB_BOOT_ANR=1
+  ran=$(( ran + 1 ))
+  local close_at seed_at
+  close_at="$(grep -n -m 1 'CLOSE_SYSTEM_DIALOGS' "${tmp}/stub/calls" | cut -d: -f1)"
+  seed_at="$(grep -n -m 1 '^-s [^ ]* push ' "${tmp}/stub/calls" | cut -d: -f1)"
+  if [[ -n "${close_at}" && -n "${seed_at}" ]] && (( close_at < seed_at )) && grep -qF 'errors=settled' <<<"${out}"; then
+    echo '  PASS …by CLOSE_SYSTEM_DIALOGS, before the gallery is seeded'
+  else
+    echo "  FAIL …by CLOSE_SYSTEM_DIALOGS, before the gallery is seeded (broadcast line ${close_at:-none}, first push line ${seed_at:-none})" >&2; fails=1
+  fi
+  _scenario "a process that stays not responding is infrastructure" 3 STUB_BOOT_ANR=1 STUB_BOOT_ANR_STUCK=1
+  _has "…naming whose, before any round" "System UI's process held as not responding"
   _scenario "Haven stopping responding to the crop tap is still a product failure" 1 STUB_ANR=ours STUB_ROUNDS=pick:0
   _has "…the drive losing the app" "the drive failed (rc 1)"
   _scenario "a picker whose window never takes focus gets no input and is a harness verdict" 2 STUB_NEVER_FOCUSED=picker STUB_ROUNDS=cancel

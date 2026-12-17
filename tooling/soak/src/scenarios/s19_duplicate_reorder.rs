@@ -14,9 +14,13 @@
 //! The layer this scenario is about is Haven's own: the engine's message store,
 //! which answers a second ingest of the same MLS content with a stale-already-
 //! seen outcome. The duplicate arm therefore reaches it through a RESTART, which
-//! is what resets the in-memory tracker, and its floor demands the two `EVENT`
-//! frames in the plane's ledger — without them the arm would be asserting a
-//! dedup nothing exercised.
+//! is what resets the in-memory tracker. Its floor demands two things: the two
+//! `EVENT` frames the plane wrote towards the restarted receiver's own
+//! endpoint, which show the doubling fault fired on the replayed page; and that
+//! the restarted engine took in the one copy its new pool handed on (the pool
+//! absorbs the twin), which is what exercises Haven's dedup — without it the
+//! arm would be asserting a dedup nothing reached. The application's count is
+//! read only after that.
 //!
 //! # The commit-gap arm
 //!
@@ -196,21 +200,17 @@ async fn duplicate<T: TimelineSink, L: LogDrain>(
 ) -> Result<usize, RigError> {
     let circle_tag = world.circles().first().ok_or(RigError::ShapeMismatch)?.tag;
     let probe = ProbeToken::mint(19, 1);
-    let event = publish_probe(world, sender, circle_tag, probe).await?;
-    let id = event.id;
 
     // The application sees it once, the ordinary way.
-    let sender_hex = world.device(sender)?.pubkey_hex();
-    let group_routing = *world.circle(circle_tag)?.nostr_group_id();
-    let mut bus = world.device(receiver)?.engine()?.bus().subscribe();
-    let arrived = arrival_order(
-        &mut bus,
-        &group_routing,
-        &sender_hex,
+    let (event, arrived) = arrivals_while(
+        world,
+        (sender, receiver, circle_tag),
         &[probe],
         bounds::round_trip(Recovery::Undisturbed),
+        async |world| publish_probe(world, sender, circle_tag, probe).await,
     )
-    .await;
+    .await?;
+    let id = event.id;
     world.drain_buses();
     let applied_once = deliveries_for(world.device(receiver)?, circle_tag);
     // The premise of canary 2 below. Without it, a world where the first copy
@@ -221,14 +221,17 @@ async fn duplicate<T: TimelineSink, L: LogDrain>(
     // The restart is the mechanism: it resets the pool's in-memory id tracker,
     // which is the only Phase-1 way a repeat reaches Haven's own dedup at all.
     // The doubling fault makes the replayed page carry each event twice, so the
-    // ledger can show the two frames the floor demands.
+    // receiver's own endpoint can show the two frames the floor demands.
+    let before = delivered_to(world, plane, receiver, &id)?;
     apply(world, plane, Fault::DoubleEveryEvent).await?;
     kill_and_reopen(world.device_mut(receiver)?, KillKind::Hard).await?;
 
     let mut canaries = 0_usize;
-    // 1. Two `EVENT` frames really crossed towards the client.
+    // 1. Two `EVENT` frames of the replayed page really crossed towards the
+    //    restarted receiver's own endpoint. Counted per device, because the
+    //    plane-wide sum already holds the other members' live copies.
     if await_condition(bounds::round_trip(Recovery::Undisturbed), || async {
-        Ok(delivered(world, plane, &id)? >= 2)
+        Ok(delivered_to(world, plane, receiver, &id)? >= before + 2)
     })
     .await?
     {
@@ -236,9 +239,33 @@ async fn duplicate<T: TimelineSink, L: LogDrain>(
     }
     // 2. …and the application still applied it once. Haven's own dedup — the
     //    engine's message store — is the layer this asserts; the pool's LRU was
-    //    reset by the restart.
+    //    reset by the restart, and absorbs every later copy on the new client.
+    //    Read only once the restarted engine has taken in the copy the pool
+    //    handed on: its worker received it, the REQs its start opened settled
+    //    (the serial worker ingests what a relay sent ahead of its `EOSE`
+    //    before it records the endpoint settled), the entry pass ended, and the
+    //    circle holds no stored replay unread.
+    let taken_in = await_condition(bounds::round_trip(Recovery::Undisturbed), || async {
+        Ok(world
+            .device(receiver)?
+            .engine()?
+            .group_events_taken_in_for_test()
+            .contains(&id))
+    })
+    .await?
+        && world.device(receiver)?.take_in_replay().await?
+        && world
+            .device(receiver)?
+            .unread_input_taken_in(
+                world.circle(circle_tag)?.mls_group_id(),
+                bounds::round_trip(Recovery::Undisturbed),
+            )
+            .await?;
     world.drain_buses();
-    if first_arrived && deliveries_for(world.device(receiver)?, circle_tag) == applied_once {
+    if taken_in
+        && first_arrived
+        && deliveries_for(world.device(receiver)?, circle_tag) == applied_once
+    {
         canaries += 1;
     }
     Ok(canaries)
@@ -301,19 +328,14 @@ async fn reordered<T: TimelineSink, L: LogDrain>(
     // different every run. Reading it here is what makes "backwards" a
     // property of the fault rather than of a coin toss.
     let served = served_order(world, &published).await?;
-    let sender_hex = world.device(sender)?.pubkey_hex();
-    let group_routing = *world.circle(circle_tag)?.nostr_group_id();
-    let mut bus = world.device(receiver)?.engine()?.bus().subscribe();
-    world.device_mut(receiver)?.come_online().await?;
-
-    let order = arrival_order(
-        &mut bus,
-        &group_routing,
-        &sender_hex,
+    let ((), order) = arrivals_while(
+        world,
+        (sender, receiver, circle_tag),
         &[first, second],
         bounds::round_trip(Recovery::Undisturbed) + bounds::subscribe_ladder(),
+        async |world| world.device_mut(receiver)?.come_online().await,
     )
-    .await;
+    .await?;
 
     let mut arrived: Vec<usize> = Vec::new();
     for id in world
@@ -398,18 +420,14 @@ async fn cross_eose<T: TimelineSink, L: LogDrain>(
     // 2. …and a freshly minted location still arrives, decrypted, at the peer
     //    whose subscription was never told its page ended.
     let probe = ProbeToken::mint(19, 4);
-    let sender_hex = world.device(sender)?.pubkey_hex();
-    let group_routing = *world.circle(circle_tag)?.nostr_group_id();
-    let mut bus = world.device(receiver)?.engine()?.bus().subscribe();
-    let _ = publish_probe(world, sender, circle_tag, probe).await?;
-    let order = arrival_order(
-        &mut bus,
-        &group_routing,
-        &sender_hex,
+    let (_, order) = arrivals_while(
+        world,
+        (sender, receiver, circle_tag),
         &[probe],
         bounds::round_trip(Recovery::Undisturbed),
+        async |world| publish_probe(world, sender, circle_tag, probe).await,
     )
-    .await;
+    .await?;
     if order.len() == 1 {
         canaries += 1;
     }
@@ -628,6 +646,29 @@ async fn publish_probe<T: TimelineSink, L: LogDrain>(
     Ok(event)
 }
 
+/// What `act` returned, and the order in which `probes` from `sender` reached
+/// `receiver`'s application while it ran and afterwards, within `bound`.
+///
+/// The bus is subscribed BEFORE `act` starts: a broadcast receiver sees only
+/// what is sent after it subscribes, and the receiver's engine can hand a
+/// location up before a publish that waits on every relay returns — read the
+/// other way round, a delivery reads as none (S19 `duplicate-replay`, weekly
+/// run 47684299763).
+async fn arrivals_while<T: TimelineSink, L: LogDrain, R>(
+    world: &mut ScenarioWorld<T, L>,
+    (sender, receiver, circle): (DeviceTag, DeviceTag, CircleTag),
+    probes: &[ProbeToken],
+    bound: Duration,
+    act: impl AsyncFnOnce(&mut ScenarioWorld<T, L>) -> Result<R, RigError>,
+) -> Result<(R, Vec<usize>), RigError> {
+    let sender_hex = world.device(sender)?.pubkey_hex();
+    let group_routing = *world.circle(circle)?.nostr_group_id();
+    let mut bus = world.device(receiver)?.engine()?.bus().subscribe();
+    let acted = act(world).await?;
+    let order = arrival_order(&mut bus, &group_routing, &sender_hex, probes, bound).await;
+    Ok((acted, order))
+}
+
 /// The order in which `probes` arrived on `bus`, as indices into `probes`.
 ///
 /// Returns as soon as every probe has arrived, or when the bound elapses with
@@ -677,10 +718,12 @@ async fn arrival_order(
     }
 }
 
-/// How many `EVENT` frames one plane wrote towards the client for `event`.
-fn delivered<T: TimelineSink, L: LogDrain>(
+/// How many `EVENT` frames one plane wrote towards `device`'s own endpoint
+/// for `event`.
+fn delivered_to<T: TimelineSink, L: LogDrain>(
     world: &ScenarioWorld<T, L>,
     plane: RelayTag,
+    device: DeviceTag,
     event: &EventId,
 ) -> Result<usize, RigError> {
     Ok(world
@@ -689,7 +732,7 @@ fn delivered<T: TimelineSink, L: LogDrain>(
         .find(|candidate| candidate.tag() == plane)
         .ok_or(RigError::UnknownTarget)?
         .ledger()
-        .delivered(event))
+        .delivered_to_count(device, event))
 }
 
 /// How many `EOSE` frames one plane wrote towards the client.
@@ -723,7 +766,99 @@ async fn apply<T: TimelineSink, L: LogDrain>(
 
 #[cfg(test)]
 mod tests {
-    use super::ARMS;
+    use std::time::Duration;
+
+    use tokio::time::{Instant, MissedTickBehavior};
+
+    use super::{arrivals_while, publish_probe, ScenarioWorld, ARMS, ARRIVAL_POLL};
+    use crate::nemesis::types::Schedule;
+    use crate::oracle::{bounds, ProbeToken, Recovery};
+    use crate::profiles::WorldShape;
+    use crate::rig::doubles::{RecordingTimeline, StubDrain};
+    use crate::rig::{CircleTag, DeviceTag, RigError, SimWorld};
+    use crate::scenarios::deliveries_for;
+
+    type World = ScenarioWorld<RecordingTimeline, StubDrain>;
+
+    /// Whether `device` folds a delivery for `circle` above `above` within
+    /// `bound`, read off the world's own bus subscription — the one taken at
+    /// engine start, so it cannot miss what the engine has handed up.
+    async fn handed_up(
+        world: &mut World,
+        device: DeviceTag,
+        circle: CircleTag,
+        above: u64,
+        bound: Duration,
+    ) -> Result<bool, RigError> {
+        let started = Instant::now();
+        let mut ticker = tokio::time::interval(ARRIVAL_POLL);
+        ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        loop {
+            world.drain_buses();
+            if deliveries_for(world.device(device)?, circle) > above {
+                return Ok(true);
+            }
+            if started.elapsed() >= bound {
+                return Ok(false);
+            }
+            ticker.tick().await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_location_handed_up_before_the_publish_returns_still_counts_as_arrived() {
+        // The weekly world's order, forced by state rather than drawn by
+        // timing: the act does not return until the receiver's engine has
+        // already handed the probe to its application.
+        let shape = WorldShape {
+            members: 2,
+            circles: 1,
+            relays: 1,
+            account_relays: 1,
+            profile_relays: 0,
+        };
+        let mut world: World = SimWorld::build(
+            &shape,
+            Schedule::new(Vec::new()),
+            crate::relay::planes_for(&shape)
+                .await
+                .expect("the relay planes start"),
+            RecordingTimeline::default(),
+            StubDrain::default(),
+        )
+        .await
+        .expect("the world builds");
+        let (sender, receiver) = (DeviceTag::new(0), DeviceTag::new(1));
+        let circle = world.circles().first().expect("a circle").tag;
+        let probe = ProbeToken::mint(19, 7);
+        let bound = bounds::round_trip(Recovery::Undisturbed);
+
+        let (already, order) = arrivals_while(
+            &mut world,
+            (sender, receiver, circle),
+            &[probe],
+            bound,
+            async |world| {
+                world.drain_buses();
+                let before = deliveries_for(world.device(receiver)?, circle);
+                publish_probe(world, sender, circle, probe).await?;
+                handed_up(world, receiver, circle, before, bound).await
+            },
+        )
+        .await
+        .expect("the act runs");
+
+        assert!(
+            already,
+            "the premise: the receiver handed the probe up before the arrival read began"
+        );
+        assert!(
+            order == [0],
+            "a location handed up while the publish was still waiting on its relays \
+             must read as arrived, not as never delivered"
+        );
+        world.teardown().await.expect("teardown");
+    }
 
     #[test]
     fn every_delivery_arm_breaks_one_plane_behaviour_and_demands_both_halves() {

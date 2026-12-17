@@ -35,6 +35,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
 use rand::rngs::OsRng;
 use rand::RngCore;
@@ -259,7 +260,56 @@ impl Drop for LiveSessionGuard {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&self.key);
+        // After the removal, so a woken waiter reads the path as free.
+        SESSION_RELEASED.notify_waiters();
     }
+}
+
+/// Signalled each time a live session releases its database. One for every
+/// path: a waiter reads the registry again for its own.
+static SESSION_RELEASED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// Waits until no live session is registered for `db_path`.
+///
+/// `true` as soon as that is so, `false` when `within` passes first. The
+/// waiter is woken by the release itself and reads no clock but the bound's.
+///
+/// Advisory, exactly as [`is_session_live`] is: another session may be opened
+/// the instant after this returns `true`, and only [`LiveSessionGuard::acquire`]
+/// decides whether an open is safe.
+///
+/// # Errors
+///
+/// As [`is_session_live`]: a path with no canonical registry key is an error,
+/// never "released".
+pub async fn wait_for_session_release(db_path: &Path, within: Duration) -> Result<bool> {
+    let key = canonical_session_key(db_path)?;
+    let held = || {
+        live_sessions()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&key)
+    };
+    Ok(released_within(within, held).await)
+}
+
+/// Whether `held` came to read `false` within `within`, asked again after
+/// every release.
+async fn released_within(within: Duration, mut held: impl FnMut() -> bool) -> bool {
+    let released = async {
+        loop {
+            // Registered before the registry is read: a release that lands
+            // between the read and the await still wakes this waiter.
+            let release = SESSION_RELEASED.notified();
+            tokio::pin!(release);
+            release.as_mut().enable();
+            if !held() {
+                return;
+            }
+            release.await;
+        }
+    };
+    tokio::time::timeout(within, released).await.is_ok()
 }
 
 /// Keyring service identifier (reverse-DNS). Shared with `circles.db` /
@@ -1719,6 +1769,134 @@ mod tests {
         assert!(
             !rendered.contains(dir.path().to_str().expect("utf8")),
             "the error must not embed the database path: {rendered}"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // wait_for_session_release. Paused time throughout: a wait that ends with
+    // the clock where it started was woken by the release, not by a timer.
+    // -----------------------------------------------------------------------
+
+    const RELEASE_BOUND: Duration = Duration::from_secs(20);
+
+    #[tokio::test(start_paused = true)]
+    async fn a_free_database_is_released_at_once() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("session.sqlite");
+        let started = tokio::time::Instant::now();
+
+        assert!(wait_for_session_release(&db, RELEASE_BOUND)
+            .await
+            .expect("a canonical path"));
+        // Also with no time to wait at all.
+        assert!(wait_for_session_release(&db, Duration::ZERO)
+            .await
+            .expect("a canonical path"));
+        assert_eq!(started.elapsed(), Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_wait_ends_when_the_guard_drops_not_when_the_bound_passes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("session.sqlite");
+        let held = LiveSessionGuard::acquire(&db).expect("acquire");
+        let started = tokio::time::Instant::now();
+
+        let waiter = tokio::spawn({
+            let db = db.clone();
+            async move { wait_for_session_release(&db, RELEASE_BOUND).await }
+        });
+        // The waiter runs to its await: this runtime has one thread.
+        tokio::task::yield_now().await;
+        assert!(!waiter.is_finished(), "held: nothing to report yet");
+
+        drop(held);
+        assert!(waiter.await.expect("join").expect("a canonical path"));
+        assert_eq!(
+            started.elapsed(),
+            Duration::ZERO,
+            "the release woke the waiter; no timer did"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_database_still_held_at_the_bound_is_not_released() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("session.sqlite");
+        let _held = LiveSessionGuard::acquire(&db).expect("acquire");
+        let started = tokio::time::Instant::now();
+
+        assert!(!wait_for_session_release(&db, RELEASE_BOUND)
+            .await
+            .expect("a canonical path"));
+        assert_eq!(started.elapsed(), RELEASE_BOUND);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_release_between_the_registry_read_and_the_await_is_not_missed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("session.sqlite");
+        let key = canonical_session_key(&db).expect("key");
+        let mut held = Some(LiveSessionGuard::acquire(&db).expect("acquire"));
+        let started = tokio::time::Instant::now();
+
+        // The registry is read as held, and the release lands before the
+        // waiter can await: a waiter not yet registered would sleep through
+        // it to the bound.
+        let released = released_within(RELEASE_BOUND, || {
+            let was_held = live_sessions()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains(&key);
+            drop(held.take());
+            was_held
+        })
+        .await;
+
+        assert!(released);
+        assert_eq!(started.elapsed(), Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn another_databases_release_does_not_end_the_wait() {
+        let a = tempfile::tempdir().expect("tempdir a");
+        let b = tempfile::tempdir().expect("tempdir b");
+        let db_a = a.path().join("session.sqlite");
+        let held_a = LiveSessionGuard::acquire(&db_a).expect("acquire a");
+        let held_b =
+            LiveSessionGuard::acquire(&b.path().join("session.sqlite")).expect("acquire b");
+        let started = tokio::time::Instant::now();
+
+        let waiter = tokio::spawn({
+            let db_a = db_a.clone();
+            async move { wait_for_session_release(&db_a, RELEASE_BOUND).await }
+        });
+        tokio::task::yield_now().await;
+
+        // Wakes the waiter, which reads its own path as still held.
+        drop(held_b);
+        tokio::task::yield_now().await;
+        assert!(
+            !waiter.is_finished(),
+            "one database's release must not report another as free"
+        );
+
+        drop(held_a);
+        assert!(waiter.await.expect("join").expect("a canonical path"));
+        assert_eq!(started.elapsed(), Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_path_with_no_registry_key_is_an_error_never_released() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing = dir.path().join("does-not-exist").join("session.sqlite");
+
+        let err = wait_for_session_release(&missing, RELEASE_BOUND)
+            .await
+            .expect_err("no canonical key: never `true`");
+        assert!(
+            !err.to_string().contains(dir.path().to_str().expect("utf8")),
+            "the error must not embed the database path"
         );
     }
 

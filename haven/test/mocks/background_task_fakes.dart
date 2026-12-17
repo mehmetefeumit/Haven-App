@@ -535,6 +535,10 @@ class FakeLocationService extends Fake implements GeolocatorLocationService {
   /// — the seam a test uses to order the fix against the registration.
   void Function()? onGetCurrentLocation;
 
+  /// Runs when a registration's listener is cancelled — the seam a test uses
+  /// to land a stop between a re-aim's cancel and its listen.
+  void Function()? onRegistrationCancelled;
+
   /// The clock freshness is measured against.
   ///
   /// Injectable because "the registration went silent for longer than
@@ -609,6 +613,7 @@ class FakeLocationService extends Fake implements GeolocatorLocationService {
       ..onCancel = () {
         streamListeners--;
         if (identical(_controller, controller)) _controller = null;
+        onRegistrationCancelled?.call();
       };
     return controller.stream;
   }

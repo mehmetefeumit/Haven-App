@@ -139,6 +139,12 @@ pub enum ChangeNote {
     /// left, whatever becomes of the other: nothing in Haven can tell when
     /// the engine routes both again.
     RoutingCollision,
+    /// An invite that waited in the engine's queue was taken out of it
+    /// unsent: a Welcome it carries is larger than a relay takes
+    /// ([`crate::relay::RELAY_EVENT_CAP`]), so the circle has no room for
+    /// everyone it would add. Nobody was added and nothing was sent. Kept
+    /// until the user has been shown it.
+    CircleFull,
 }
 
 /// The notes that say what the engine holds unread.
@@ -155,7 +161,7 @@ pub(super) const LEVELS: [ChangeNote; 4] = [
 
 impl ChangeNote {
     /// Every note, in the order a reader is handed them.
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::RemovalUndone,
         Self::ChangeUndone,
         Self::MayBeOutOfStep,
@@ -170,6 +176,7 @@ impl ChangeNote {
         Self::ChangeWithdrawn,
         Self::WelcomeOwed,
         Self::RoutingCollision,
+        Self::CircleFull,
     ];
 
     /// The note's bit in a circle's stored set.
@@ -190,6 +197,7 @@ impl ChangeNote {
             Self::ChangeWithdrawn => 2048,
             Self::WelcomeOwed => 4096,
             Self::RoutingCollision => 8192,
+            Self::CircleFull => 16384,
         }
     }
 

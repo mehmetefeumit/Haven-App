@@ -12,20 +12,23 @@
 
 mod helpers;
 
-use haven_core::circle::{CircleEngineState, SkipReason};
+use haven_core::circle::{CircleEngineState, MemberKeyPackage, SkipReason};
 use haven_core::location::LocationMessage;
 use haven_core::nostr::mls::types::{GroupId, LocationMessageResult};
 use haven_core::relay::catchup::run_catchup_in_foreground;
 use haven_core::relay::fanout::scripted::{Answer, ScriptedFanout};
-use haven_core::relay::fanout::{DriveMode, RecoveryCause, RepairOutcome};
+use haven_core::relay::fanout::{
+    DriveMode, EvolutionStatus, LeaveStatus, LocationSeal, RecoveryCause, RepairOutcome,
+};
 use haven_core::relay::{allow_ws_loopback_for_test, RelayManager};
 use helpers::drive::{through, ManualClock, Recorder};
 use helpers::stranded::split;
-use helpers::{setup_circle, CircleMember};
+use helpers::{create_key_package_event, setup_circle, CircleMember};
 use nostr::{Event, EventBuilder, JsonUtil as _, Keys, Kind, Tag, TagKind, Timestamp};
 use nostr_relay_builder::MockRelay;
 
 const RELAY: &str = "wss://one.recovery-canary8c3d.example.com";
+const INBOX: &str = "wss://inbox.recovery-canary8c3d.example.com";
 
 const HOUR_MS: u64 = 60 * 60 * 1_000;
 
@@ -223,6 +226,237 @@ async fn circle_recovery_reads_each_real_cause() {
     assert_eq!(
         recovery(&fx.members[1], &fx.group, true).await,
         Some(RecoveryCause::Disbanded)
+    );
+}
+
+/// `admin` removes `member` from `group`, a relay acknowledging the commit,
+/// and `member` takes it in.
+async fn removed_by(admin: &CircleMember, group: &GroupId, member: &CircleMember, relay: &str) {
+    let transport = ScriptedFanout::default();
+    transport.answer(relay, [Answer::Accepted]);
+    let removal = through(
+        &transport,
+        &Recorder::acking(true),
+        &ManualClock::at(0),
+        &DriveMode::Full,
+    )
+    .remove_members(&admin.circle, group, &[member.pubkey_hex()])
+    .await
+    .expect("the removal is made");
+    assert_eq!(
+        removal.status,
+        EvolutionStatus::Confirmed,
+        "premise: the removal is applied"
+    );
+    let commit = Event::from_json(
+        transport
+            .calls()
+            .pop()
+            .expect("premise: the commit was sent")
+            .payload,
+    )
+    .expect("an event");
+    let _ = member
+        .session()
+        .process_event_settled_for_test(&commit)
+        .await;
+    assert!(
+        member.session().removed_for_test(group).await,
+        "premise: the device knows it was removed"
+    );
+}
+
+/// Whether a location asked of `member` for `group` now is sealed; what was
+/// asked is never sent here.
+async fn seals(member: &CircleMember, group: &GroupId) -> bool {
+    let transport = ScriptedFanout::default();
+    let sealed = through(
+        &transport,
+        &Recorder::acking(true),
+        &ManualClock::at(0),
+        &DriveMode::Full,
+    )
+    .seal_location(&member.circle, group, &LocationMessage::new(48.85, 2.35))
+    .await;
+    matches!(sealed, Ok(outcome) if matches!(outcome.seal, LocationSeal::Sealed { .. }))
+}
+
+/// A circle an admin removed this device from, with no leave asked for,
+/// reads `Removed` — in and out of the foreground, and after a restart:
+/// MDK's durable record, read each time — and nothing is sealed for it.
+/// Invited back, nothing holds the circle, and it is shared with again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_circle_this_device_was_removed_from_reads_removed_until_it_is_invited_back() {
+    let fx = setup_circle(2, &[RELAY]).await;
+    let (admin, mut others, group) = split(fx);
+    let mut member = others.remove(0);
+    removed_by(&admin, &group, &member, RELAY).await;
+    for restart in [false, true] {
+        if restart {
+            member = member.reopen();
+        }
+        for foreground in [true, false] {
+            assert_eq!(
+                recovery(&member, &group, foreground).await,
+                Some(RecoveryCause::Removed),
+                "foreground: {foreground}, restart: {restart}"
+            );
+        }
+        assert!(
+            !seals(&member, &group).await,
+            "a location was sealed for a circle this device is out of"
+        );
+        assert_eq!(
+            engine_state(&member, &group).await,
+            CircleEngineState::Removed,
+            "the circle read must keep it out of every send (restart: {restart})"
+        );
+        let listed = member.circle.get_circles().await.expect("the list");
+        assert_eq!(
+            listed
+                .iter()
+                .find(|c| c.circle.mls_group_id == group)
+                .expect("the circle is listed")
+                .engine_state,
+            CircleEngineState::Removed,
+            "the list and the single read disagree (restart: {restart})"
+        );
+    }
+
+    let package = MemberKeyPackage {
+        key_package_event: create_key_package_event(
+            member.session(),
+            &member.keys,
+            &[INBOX.to_string()],
+        )
+        .await,
+        inbox_relays: vec![INBOX.to_string()],
+        nip65_relays: Vec::new(),
+        nip65_write_relays: Vec::new(),
+    };
+    let transport = ScriptedFanout::default();
+    transport.answer(RELAY, [Answer::Accepted]);
+    let outbox = Recorder::acking(true);
+    let _ = through(&transport, &outbox, &ManualClock::at(0), &DriveMode::Full)
+        .add_members(&admin.circle, &group, &[package])
+        .await
+        .expect("the admin invites the device back");
+    let welcome = outbox
+        .handed()
+        .into_iter()
+        .map(|(event, _)| event)
+        .find(|event| event.kind.as_u16() == 1059)
+        .expect("premise: the Welcome was sent");
+    member
+        .circle
+        .process_gift_wrapped_invitation(&member.keys, &welcome)
+        .await
+        .expect("the invitation is held");
+    member
+        .circle
+        .accept_invitation(&welcome.id)
+        .await
+        .expect("the invitation joins");
+    for foreground in [true, false] {
+        assert_eq!(
+            recovery(&member, &group, foreground).await,
+            None,
+            "a device invited back still reads removed (foreground: {foreground})"
+        );
+    }
+    assert!(
+        seals(&member, &group).await,
+        "the circle this device was invited back to cannot be shared with"
+    );
+    assert_eq!(
+        engine_state(&member, &group).await,
+        CircleEngineState::Live,
+        "a device invited back is still kept out of every send"
+    );
+}
+
+/// A removed copy is still followed: MDK keeps what arrives for it for a
+/// re-join to replay, so a sweep must still read the circle.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_circle_this_device_was_removed_from_is_still_swept() {
+    let _ = allow_ws_loopback_for_test();
+    let relay = MockRelay::run().await.expect("relay");
+    let url = relay.url().await.to_string();
+    let fx = setup_circle(2, &[url.as_str()]).await;
+    let (admin, mut others, group) = split(fx);
+    let member = others.remove(0);
+    removed_by(&admin, &group, &member, &url).await;
+    assert_eq!(
+        engine_state(&member, &group).await,
+        CircleEngineState::Removed,
+        "premise: the circle reads removed"
+    );
+    let swept = run_catchup_in_foreground(&member.circle, &RelayManager::new(), 30).await;
+    assert_eq!(
+        swept.circles_swept, 1,
+        "a removed copy left out of the sweep can never learn it was kept"
+    );
+}
+
+/// `Group.removed` is a roster diff, so the removal that carries out this
+/// device's own leave marks its copy exactly as an eviction does. With the
+/// leave asked for, the circle reads as the leave it is, never as a removal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_removal_after_this_device_asked_to_leave_reads_leaving_not_removed() {
+    let fx = setup_circle(2, &[RELAY]).await;
+    let (admin, mut others, group) = split(fx);
+    let member = others.remove(0);
+    let transport = ScriptedFanout::default();
+    transport.answer(RELAY, [Answer::Silent]);
+    let pressed = through(
+        &transport,
+        &Recorder::acking(true),
+        &ManualClock::at(0),
+        &DriveMode::Full,
+    )
+    .leave(&member.circle, &group, &member.keys.public_key())
+    .await
+    .expect("the leave is accepted");
+    assert_ne!(pressed.status, LeaveStatus::Completed, "premise");
+    removed_by(&admin, &group, &member, RELAY).await;
+    for foreground in [true, false] {
+        assert_eq!(
+            recovery(&member, &group, foreground).await,
+            Some(RecoveryCause::Leaving),
+            "foreground: {foreground}"
+        );
+    }
+}
+
+/// What the removed state tells the user to do: leaving a circle this device
+/// was removed from ends at once, on this device alone — nothing is sent,
+/// and the circle is gone from it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn leaving_a_circle_this_device_was_removed_from_ends_at_once_and_sends_nothing() {
+    let fx = setup_circle(2, &[RELAY]).await;
+    let (admin, mut others, group) = split(fx);
+    let member = others.remove(0);
+    removed_by(&admin, &group, &member, RELAY).await;
+    let transport = ScriptedFanout::default();
+    transport.answer(RELAY, [Answer::Accepted]);
+    let outbox = Recorder::acking(true);
+    let left = through(&transport, &outbox, &ManualClock::at(0), &DriveMode::Full)
+        .leave(&member.circle, &group, &member.keys.public_key())
+        .await
+        .expect("the leave runs");
+    assert_eq!(left.status, LeaveStatus::Completed);
+    assert!(
+        member
+            .circle
+            .get_circle(&group)
+            .await
+            .expect("read")
+            .is_none(),
+        "the circle outlived its leave"
+    );
+    assert!(
+        transport.calls().is_empty() && outbox.handed().is_empty(),
+        "the leave of a circle this device was removed from sent something"
     );
 }
 

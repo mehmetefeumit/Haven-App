@@ -334,7 +334,7 @@ void main() {
     ) async {
       // WCAG 2.1 SC 4.1.3: a status change a sighted user gets from an overlay
       // has to reach a screen-reader user too. Matches the treatment the map's
-      // loading scrim already uses.
+      // locating status already uses.
       final handle = tester.ensureSemantics();
 
       final l10n = await pumpBanner(

@@ -12,11 +12,11 @@
 /// promise, and a whole-URL comparison would go red on each of them while
 /// still going green with a `q=` label attached.
 ///
-/// See `map_page_location_access_test.dart` for why this exercises the pure
-/// static [MapPage.appleMapsHandoffUri] rather than pumping [MapPage]:
-/// `initState` calls `HavenCore.newInstance()` across the Rust FFI, which
-/// crashes the widget-test runner. The same file is where the AST-guard
-/// pattern the wiring group below uses comes from.
+/// This exercises the pure static [MapPage.appleMapsHandoffUri]: what leaves
+/// the device is a property of the URL, whatever the page around it shows.
+/// That a tap on a member reaches the hand-off sheet on a pumped page is in
+/// `map_page_widget_test.dart`; `map_page_location_access_test.dart` is where
+/// the AST-guard pattern the wiring group below uses comes from.
 @TestOn('vm')
 library;
 
