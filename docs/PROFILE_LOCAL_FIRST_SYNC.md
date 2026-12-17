@@ -204,7 +204,11 @@ neither starts nor queues one. Never from the background isolates.
   the blank's publication, dates the own row from it, and — when `covered`
   does not cover the pool — owes it (`write_unqueued_publish_owed`) and writes
   the debt row in the wipe's own transaction, so the retry re-sends the
-  identical blank; the kind-5 targets the id actually last published.
+  identical blank; the kind-5 targets the id actually last published and the
+  kind-0 coordinate, dated a second before the blank and never after the
+  device clock (`build_profile_retraction`): a relay that applies the
+  coordinate deletes the profile unless it is dated ahead of the clock, and
+  keeps the blank; the blank's dated row floors the next save past it too.
 - The copy a pass reads for its base is cached when it is newer than the row,
   BEFORE the publish: a publish that fails still leaves the row at the newest
   copy read, so the retry cannot build on an older one another relay serves

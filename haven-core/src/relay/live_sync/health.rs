@@ -150,10 +150,11 @@ pub struct RelayHealthSnapshot {
     /// `(relay, subscription)` REQ pairs the ACTIVE SESSION expects to be live.
     /// `0` when no session has started.
     pub subscriptions_expected: usize,
-    /// How many of those the relay pool still holds. Registration is local and
-    /// survives a disconnect (the pool replays it on reconnect), so a shortfall
-    /// is a REQ that was DELETED — a relay `CLOSED` the pool will never re-issue
-    /// — not a relay that is merely mid-handshake.
+    /// How many of those the relay pool still holds. A REQ is expected of a
+    /// relay only while the pool holds it or holds that relay connected (a
+    /// relay object re-dialled holds none until it is re-issued), so a
+    /// shortfall is a REQ that was DELETED — a relay `CLOSED` the pool will
+    /// never re-issue — not a relay that is merely down or mid-handshake.
     pub subscriptions_live: usize,
     /// GROUP REQs, still present in the pool, that have delivered neither an
     /// event nor an `EOSE` within [`delivery_silence_window_secs`]. The inbox is
@@ -170,10 +171,10 @@ pub struct RelayHealthSnapshot {
 /// expects** — a REQ a relay ended and nothing upstream will re-issue.
 ///
 /// A dropped relay (`Disconnected` / `Terminated` / `Banned`) is NOT a reason.
-/// The pool keeps its registrations and retries that relay alone on its own
-/// schedule (`calculate_retry_interval`, about 10 to 60 s, longer the more
-/// attempts fail), replaying its REQs when it reconnects; and what it holds is
-/// asked of it from the floor it owes (`relay_floors`, Security Rule 12). A REQ
+/// The session re-dials that relay alone on the pool's own retry schedule
+/// (about 10 to 60 s, longer the more dials fail) and re-issues its REQs when
+/// it reconnects, each asked from the floor it owes (`relay_floors`, Security
+/// Rule 12). A REQ
 /// the pool refused outright for a relay it does not hold connected — once
 /// that relay has made more than one connection attempt, fewer than nine in
 /// ten of them succeeded and its wake-up grace has passed, the pool registers
@@ -201,7 +202,7 @@ pub struct RelayHealthSnapshot {
 ///     ..Default::default()
 /// }));
 /// // A dropped relay whose REQs the pool still holds → no resubscribe: the
-/// // pool retries that relay alone.
+/// // session re-dials that relay alone.
 /// assert!(!health_needs_resubscribe(RelayHealthSnapshot {
 ///     total: 3,
 ///     connected: 2,
@@ -434,9 +435,9 @@ mod tests {
 
     #[test]
     fn a_dropped_relay_whose_reqs_the_pool_holds_does_not_reanchor_the_session() {
-        // The pool retries the dropped relay alone and replays its REQs when
-        // it is back; re-anchoring every relay for it on every tick is the
-        // cost the owner ruled out (P2).
+        // The session re-dials the dropped relay alone and re-issues its REQs
+        // when it is back; re-anchoring every relay for it on every tick is
+        // the cost the owner ruled out (P2).
         assert!(!health_needs_resubscribe(snap(4, 3, 0, 1)));
         assert!(!health_needs_resubscribe(snap(2, 0, 0, 2)));
     }

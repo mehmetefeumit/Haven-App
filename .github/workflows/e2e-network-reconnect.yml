@@ -15,9 +15,9 @@
 #   8. the network change RE-DIALLED the engine   (its own logcat line, then
 #                                                  step 6 within 30 s of it)
 #
-# Step 7 is a separate pool, not a formality: the engine's client keeps
-# `RelayOptions::default()`, while the PUBLISH pool sends no keepalive, never
-# reconnects on its own and sleeps ~60-70 s after its last send, so an outage
+# Step 7 is a separate pool, not a formality: the engine's relays keep their
+# keepalive and the session re-dials them, while the PUBLISH pool sends no
+# keepalive, is re-dialled by nothing and sleeps ~60-70 s after its last send, so an outage
 # leaves its socket `Terminated` and one bounded attempt has to re-drive the
 # connect. Receive coming back says nothing about it.
 #
@@ -39,8 +39,9 @@
 #
 # Nothing in CI had ever disconnected a running Haven. The live-sync engine
 # has THREE recovery mechanisms and none had a runtime proof:
-# the relay pool's own reconnect + `resubscribe()` filter replay
-# (nostr-relay-pool, 10 s retry adapting to 60 s); Haven's M8
+# the session's own re-dial of an ended relay on a fresh relay object, and
+# the re-issue of its REQs (`live_sync::repair`, 10 s adapting to 60 s, the
+# schedule nostr-relay-pool's own retry kept); Haven's M8
 # subscription-health re-anchor at the persisted cursor
 # (`maintainSubscriptionHealth`, +90 s then every 15 min); and
 # `MapShell._healLiveSyncIfStopped` -> `LiveSyncResubscriber.ensureRunning()`,
@@ -285,10 +286,11 @@ jobs:
       #                                                      = 27m05s -> 28m.
       # It was 27m — the drive plus 7 for everything else, which the install
       # barrier overran by 5 s.
-      # Sizing evidence: the drive target's own worst case is ~13 min (arming
+      # Sizing evidence: the drive target's own worst case is ~14 min (arming
       # + a 75s baseline receive + a 120s wait for the drop + the 75s outage
       # hold + a 120s wait for the restore + a 330s recovery budget sized to
-      # MapShell's 90-150s self-heal with one doubled retry) under a
+      # MapShell's 90-150s self-heal with one doubled retry + a 60s hold for
+      # the re-dial the restore set off) under a
       # 16-minute in-test Timeout; revise against p95 once this lane has
       # green history.
       #

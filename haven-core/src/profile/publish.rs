@@ -15,9 +15,9 @@
 //!   name rule and adds **no** client/app-identifying tags — a public kind-0
 //!   must never advertise "location app" (test-pinned).
 //! * [`build_blank_metadata_event`] — the retraction builder (empty `{}`,
-//!   bypasses the name rule). Together with
-//!   [`build_nip09_deletion`](crate::relay::publishers::build_nip09_deletion)
-//!   it is what `delete_my_public_profile` publishes. That fn and
+//!   bypasses the name rule). [`build_profile_retraction`] dates the NIP-09
+//!   deletion of the last published kind-0 before it; the two are what
+//!   `delete_my_public_profile` publishes. That fn and
 //!   `sync_own_profile` (whose pending set may be a photo removal or an owed
 //!   blank alone) are the retraction allowlist of
 //!   `scripts/ci/check_profile_privacy_boundaries.sh`: each reads
@@ -35,10 +35,7 @@ use super::merge::enforce_name_rule;
 use super::types::ProfileMetadata;
 use crate::relay::{PublishResult, RelayManager};
 
-// Re-exported for callers so the retraction path has a single import surface
-// for the NIP-09 deletion builder (kind 5). It is a pure builder living in the
-// relay layer; profile code reuses it verbatim rather than re-implementing it.
-pub use crate::relay::publishers::build_nip09_deletion;
+use crate::relay::publishers::build_nip09_deletion_before;
 
 /// Chooses a `created_at` for a republished kind-0 that deterministically
 /// SUPERSEDES the previously published one under NIP-01 replaceable-event
@@ -58,10 +55,10 @@ pub use crate::relay::publishers::build_nip09_deletion;
 /// same-second (or clock-skewed-future) previous, keeping each edit at most one
 /// second ahead so relays never reject it as future-dated.
 fn superseding_created_at(previous_created_at: Option<u64>) -> Timestamp {
-    let now = Timestamp::now();
+    let now = u64::try_from(crate::relay::publishers::now_secs()).unwrap_or(0);
     match previous_created_at {
-        Some(prev) if prev >= now.as_secs() => Timestamp::from(prev.saturating_add(1)),
-        _ => now,
+        Some(prev) if prev >= now => Timestamp::from(prev.saturating_add(1)),
+        _ => Timestamp::from(now),
     }
 }
 
@@ -141,6 +138,43 @@ pub fn build_blank_metadata_event(keys: &Keys, previous_created_at: Option<u64>)
         .custom_created_at(superseding_created_at(previous_created_at))
         .sign_with_keys(keys)
         .map_err(ProfileError::build)
+}
+
+/// What "delete public profile" publishes: the blank kind-0 and, when a kind-0
+/// this device published is on record, the NIP-09 deletion of it.
+pub struct ProfileRetraction {
+    /// The blank (`{}`) kind-0 that supersedes the profile.
+    pub blank: Event,
+    /// The kind-5 naming the last published kind-0 and the account's kind-0
+    /// coordinate.
+    pub deletion: Option<Event>,
+}
+
+/// Builds the [`ProfileRetraction`] of the profile last published as
+/// `last_published`, the freshest known kind-0 dated `previous_created_at`.
+///
+/// A relay that applies the deletion's kind-0 coordinate deletes every kind-0
+/// of the account dated up to and including the deletion (NIP-09), so the
+/// deletion is dated a second before the blank, never after now: the blank
+/// outlives it, and so does the profile saved next. It covers the profile
+/// unless that is dated ahead of the clock, which the blank replaces.
+///
+/// # Errors
+///
+/// Returns [`ProfileError::Build`] if signing fails.
+pub fn build_profile_retraction(
+    keys: &Keys,
+    last_published: Option<nostr::EventId>,
+    previous_created_at: Option<u64>,
+) -> Result<ProfileRetraction> {
+    let blank = build_blank_metadata_event(keys, previous_created_at)?;
+    let deletion = last_published
+        .map(|id| {
+            build_nip09_deletion_before(keys, id, nostr::Kind::Metadata, blank.created_at.as_secs())
+        })
+        .transpose()
+        .map_err(ProfileError::build)?;
+    Ok(ProfileRetraction { blank, deletion })
 }
 
 /// Publishes an already-built profile event to the user's write relays,
@@ -337,6 +371,85 @@ mod tests {
         );
         assert_eq!(event.pubkey, keys.public_key());
         assert!(event.tags.is_empty());
+    }
+
+    /// The instant the frozen clock reads: fixed, so a builder that reads the
+    /// wall clock instead dates every case wrongly, not one second in many.
+    const NOW: u64 = 1_700_000_000;
+
+    /// `(deletion, blank)` dates of the retraction of the kind-0 last published,
+    /// the freshest known kind-0 being dated `prev`.
+    async fn retraction_dates(prev: Option<u64>) -> (u64, u64) {
+        let keys = Keys::generate();
+        let last = EventBuilder::metadata(&Metadata::new().name("Old"))
+            .sign_with_keys(&keys)
+            .expect("sign");
+        let retraction = crate::relay::at_relay_list_clock_for_test(
+            i64::try_from(NOW).expect("a clock"),
+            async { build_profile_retraction(&keys, Some(last.id), prev) },
+        )
+        .await
+        .expect("build");
+        let deletion = retraction.deletion.expect("a kind-0 is on record");
+        (
+            deletion.created_at.as_secs(),
+            retraction.blank.created_at.as_secs(),
+        )
+    }
+
+    /// A relay that applies the deletion's coordinate deletes every kind-0 of
+    /// the account dated up to and including it: the profile must be among
+    /// them, the blank must not, and neither event may be dated ahead of what
+    /// a profile edit already is.
+    #[tokio::test]
+    async fn the_deletion_covers_the_old_profile_and_the_blank_outlives_it() {
+        for (prev, deletion_at, blank_at, case) in [
+            (
+                Some(NOW - 5),
+                NOW - 1,
+                NOW,
+                "profile from an earlier second",
+            ),
+            (
+                Some(NOW - 1),
+                NOW - 1,
+                NOW,
+                "profile from the second before",
+            ),
+            (Some(NOW), NOW, NOW + 1, "profile from this second"),
+            (
+                Some(NOW + 3),
+                NOW,
+                NOW + 4,
+                "profile dated ahead of the clock",
+            ),
+            (None, NOW - 1, NOW, "no profile date known"),
+        ] {
+            let (deletion, blank) = retraction_dates(prev).await;
+            assert_eq!(
+                (deletion, blank),
+                (deletion_at, blank_at),
+                "{case}: the retraction's dates"
+            );
+            assert!(blank > deletion, "{case}: the blank outlives the deletion");
+            assert!(deletion <= NOW, "{case}: the deletion is not future-dated");
+            if let Some(prev) = prev.filter(|prev| *prev <= NOW) {
+                assert!(deletion >= prev, "{case}: the deletion covers the profile");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn with_no_kind_0_on_record_the_retraction_is_the_blank_alone() {
+        let retraction = crate::relay::at_relay_list_clock_for_test(
+            i64::try_from(NOW).expect("a clock"),
+            async { build_profile_retraction(&Keys::generate(), None, Some(NOW - 5)) },
+        )
+        .await
+        .expect("build");
+        assert!(retraction.deletion.is_none());
+        assert_eq!(retraction.blank.created_at.as_secs(), NOW);
+        assert_eq!(retraction.blank.content, "{}");
     }
 
     #[test]

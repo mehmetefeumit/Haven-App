@@ -349,10 +349,12 @@ void main() {
         'This app uses location data to enable sharing with your circles even '
         'when Haven is in the background and you are not using it. If '
         "location is set to 'Always', sharing can start again by itself after "
-        'Haven is closed, even by you, and even if you have not moved; iOS '
-        'decides when, so it is not guaranteed. iOS can wake Haven after you '
-        'have moved a few hundred metres, and also when it refreshes apps in '
-        'the background. After a restart, this happens only once you have '
+        'Haven is closed, even if you have not moved; iOS decides when, so it '
+        'is not guaranteed. iOS can wake Haven after you have moved a few '
+        'hundred metres, and also when it refreshes apps in the background. '
+        'If you swipe Haven away, sharing can still start again by itself, '
+        'but iOS usually waits until you have moved a few hundred metres. '
+        'After a restart, this happens only once you have '
         "also unlocked your phone. With 'While Using the App', sharing stops "
         'when Haven is closed and stays stopped until you open it again.';
     const updateLead =
@@ -363,10 +365,10 @@ void main() {
         'after it has stopped, it stays stopped until you open Haven.';
     String allTimeStep(String label) =>
         "Next, on the screen Android opens, set Haven's location permission "
-        "to '$label' so sharing starts again by itself after your phone "
-        "restarts or Haven updates. If you don't, sharing keeps working until "
-        'your phone restarts or Haven updates, and then Haven shows a '
-        'notification you can tap to resume.';
+        "to '$label' so sharing can start again by itself after your phone "
+        'restarts, and on Android 14 or newer after Haven updates. If you '
+        "don't, sharing keeps working until your phone restarts or Haven "
+        'updates, and then it stays stopped until you open Haven.';
     const manage =
         'You can turn background sharing off at any time in '
         'Settings → Location.';

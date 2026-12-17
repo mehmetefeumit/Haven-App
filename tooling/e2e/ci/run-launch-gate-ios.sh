@@ -135,20 +135,24 @@ note() { printf '%s\n' "$*" >>"${SUMMARY_LOG}"; }
 # ---------------------------------------------------------------------------
 
 # run_bounded <secs> <grace secs> <log> <cmd>... — the command's status, or 124
-# when it outlived <secs> (SIGTERM, then SIGKILL after <grace secs>). No
-# `shift`: the lane budget reads the bound from the caller's argument.
+# when it was still running at <secs> (SIGTERM, then SIGKILL after <grace
+# secs>; 124 even when the SIGTERM ends it). No `shift`: the lane budget reads
+# the bound from the caller's argument.
 run_bounded() {
   local secs="$1" grace_secs="$2" log="$3" pid rc=0
   "${@:4}" >>"${log}" 2>&1 &
   pid=$!
   local deadline=$(( SECONDS + secs ))
   while (( SECONDS < deadline )); do
-    if ! kill -0 "${pid}" 2>/dev/null; then
-      wait "${pid}" || rc=$?
-      return "${rc}"
-    fi
+    kill -0 "${pid}" 2>/dev/null || break
     sleep 1
   done
+  # The last poll's sleep can carry the clock past the deadline after the
+  # command exited: only one still running now has outlived its bound.
+  if ! kill -0 "${pid}" 2>/dev/null; then
+    wait "${pid}" || rc=$?
+    return "${rc}"
+  fi
   kill -TERM "${pid}" 2>/dev/null || true
   local grace=$(( SECONDS + grace_secs ))
   while (( SECONDS < grace )); do
@@ -516,15 +520,22 @@ for line in sys.stdin:
 # says where its main thread is held. Its heaviest path, leaf last, as image
 # basename + symbol: no address, offset, path or process id.
 app_main_thread() { # <leg>
-  local pid out="${WORK}/$1.sample"
+  local pid rc=0 out="${WORK}/$1.sample"
   pid="$(pgrep -f "/Devices/${UDID}/data/Containers/Bundle/Application/[^/]+/Runner\.app/Runner( |\$)" | head -n 1)" || pid=""
   if [[ ! "${pid}" =~ ^[0-9]+$ ]]; then
     note "leg $1: the app was not running after the test"
     return 0
   fi
-  if ! run_bounded "${DIAG_SECS}" "${DIAG_GRACE_SECS}" /dev/null sample "${pid}" 1 -mayDie -file "${out}" \
-     || [[ ! -s "${out}" ]]; then
-    note "leg $1: the app was running after the test; sample could not read it"
+  # Which of the three it was tells a read that never finished from a refusal.
+  run_bounded "${DIAG_SECS}" "${DIAG_GRACE_SECS}" /dev/null sample "${pid}" 1 -mayDie -file "${out}" || rc=$?
+  if (( rc == 124 )); then
+    note "leg $1: the app was running after the test; sample was still running after ${DIAG_SECS} s"
+    return 0
+  elif (( rc != 0 )); then
+    note "leg $1: the app was running after the test; sample exited ${rc}"
+    return 0
+  elif [[ ! -s "${out}" ]]; then
+    note "leg $1: the app was running after the test; sample wrote nothing"
     return 0
   fi
   note "leg $1: the app was running after the test; its main thread's heaviest path, leaf last:"
@@ -562,12 +573,16 @@ for k, (image, symbol) in enumerate(path[-40:]):
 # with the codes, names and durations they carry, never a log line itself, a
 # process id, an identity or a timestamp.
 termination_records() { # <leg> <since, local "YYYY-MM-DD HH:MM:SS">
-  local out="${WORK}/$1.termination"
+  local rc=0 out="${WORK}/$1.termination"
   : >"${out}"
-  if ! run_bounded "${DIAG_SECS}" "${DIAG_GRACE_SECS}" "${out}" xcrun simctl spawn "${UDID}" log show \
-       --start "$2" --info --style ndjson \
-       --predicate "process != \"Runner\" AND eventMessage CONTAINS \"${BUNDLE_ID}\""; then
-    note "leg $1: the simulator's log could not be read for termination records"
+  run_bounded "${DIAG_SECS}" "${DIAG_GRACE_SECS}" "${out}" xcrun simctl spawn "${UDID}" log show \
+    --start "$2" --info --style ndjson \
+    --predicate "process != \"Runner\" AND eventMessage CONTAINS \"${BUNDLE_ID}\"" || rc=$?
+  if (( rc == 124 )); then
+    note "leg $1: the simulator's log was still being read after ${DIAG_SECS} s"
+    return 0
+  elif (( rc != 0 )); then
+    note "leg $1: the simulator's log read exited ${rc}"
     return 0
   fi
   python3 -I -c '
@@ -899,7 +914,7 @@ for devs in json.load(sys.stdin)["devices"].values():
 # ---------------------------------------------------------------------------
 run_self_test() {
   local tmp ran=0 fail=0
-  local -r SELF_TEST_FIXTURES=77
+  local -r SELF_TEST_FIXTURES=83
   tmp="$(mktemp -d)"
   # shellcheck disable=SC2064
   trap "rm -rf '${tmp}' '${OUT_DIR}'" RETURN
@@ -930,11 +945,13 @@ case "$1" in
     [[ "$2" == UDID-1 && "$3" == log && "$4" == show ]] || exit 9
     echo "log show ${*:5}" >>"${sim}/events"
     [[ -z "${FAKE_DIAG_HANG:-}" ]] || read -r _ <"${sim}/never"
-    [[ -z "${FAKE_SIM_LOG:-}" ]] || cat "${FAKE_SIM_LOG}" ;;
+    [[ -z "${FAKE_SIM_LOG:-}" ]] || cat "${FAKE_SIM_LOG}"
+    exit "${FAKE_DIAG_EXIT:-0}" ;;
   *) exit 9 ;;
 esac
 EOF
-  # FAKE_APP_PID: the pid a running simulator app answers with.
+  # FAKE_APP_PID: the pid a running simulator app answers with. FAKE_DIAG_EXIT:
+  # the status `sample` and `log show` exit with, after writing what they read.
   cat >"${tmp}/bin/pgrep" <<'EOF'
 #!/usr/bin/env bash
 echo "pgrep $*" >>"${FAKE_SIM}/events"
@@ -948,6 +965,7 @@ echo "sample $1" >>"${FAKE_SIM}/events"
 out=""
 while (( $# )); do [[ "$1" == -file ]] && out="$2"; shift; done
 cp "${FAKE_SAMPLE}" "${out}"
+exit "${FAKE_DIAG_EXIT:-0}"
 EOF
   cat >"${tmp}/bin/xcodebuild" <<'EOF'
 #!/usr/bin/env bash
@@ -1056,6 +1074,41 @@ python3 -I -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.
 EOF
   chmod +x "${tmp}/bin/"*
   mkfifo "${tmp}/sim/never"
+
+  # (0) run_bounded itself, on a clock its `sleep` moves a minute past the
+  #     bound: in a shell of its own, so this script never sets SECONDS
+  #     (check_e2e_lane_budget.sh then reads no wall-clock loop in it). The
+  #     command is held on a FIFO, so the first poll finds it running; with
+  #     RELEASE_ONCE that poll's sleep lets it exit and waits until it is gone.
+  mkfifo "${tmp}/release"
+  _bounded() { # [env assignments...] — RC from run_bounded 2 1 on a command that returns 7
+    RC=0
+    env RELEASE="${tmp}/release" "$@" bash -c "set -euo pipefail; $(declare -f run_bounded)"'
+      held() { read -r _ <"${RELEASE}"; return "$1"; }
+      sleep() {
+        if [[ -n "${RELEASE_ONCE:-}" ]]; then
+          RELEASE_ONCE=""
+          printf "\n" >"${RELEASE}"
+          while kill -0 "$!" 2>/dev/null; do :; done
+        fi
+        SECONDS=$(( SECONDS + 60 ))
+      }
+      run_bounded 2 1 /dev/null held 7' || RC=$?
+  }
+  _bounded RELEASE_ONCE=1
+  ran=$((ran + 1))
+  if (( RC == 7 )); then
+    printf '  PASS a command that exited in the poll that crossed its bound keeps its own status\n'
+  else
+    printf 'SELF-TEST FAIL: a command that exited in the poll that crossed its bound keeps its own status (got rc %s)\n' "${RC}" >&2; fail=1
+  fi
+  _bounded
+  ran=$((ran + 1))
+  if (( RC == 124 )); then
+    printf '  PASS a command still running past its bound is stopped as 124\n'
+  else
+    printf 'SELF-TEST FAIL: a command still running past its bound is stopped as 124 (got rc %s)\n' "${RC}" >&2; fail=1
+  fi
 
   # --- fixtures ----------------------------------------------------------
   # A `sample` report of a launch held on the main thread, in its own layout:
@@ -1348,13 +1401,30 @@ EOF2
   _absent "a termination record keeps no app-instance UUID" '0F1E2D3C-4B5A'
 
   # (6d) A wedged simulator holds the sample and the log read: each is cut at
-  #      its bound and said unread, and the leg's verdict is what it was.
+  #      its bound and said still running, and the leg's verdict is what it was.
   _run FAKE_XCB_MODE=fail FAKE_XCB_ONLY=testOnboardUpgradeSource FAKE_APP_PID=4242 FAKE_DIAG_HANG=1
   _case "diagnostics a wedged simulator holds are bounded and leave the verdict alone" 4 \
     '^sample 4242$' '^log show ' \
-    '^leg upgrade-source: the app was running after the test; sample could not read it$' \
-    '^leg upgrade-source: the simulator.s log could not be read for termination records$' \
+    '^leg upgrade-source: the app was running after the test; sample was still running after 2 s$' \
+    '^leg upgrade-source: the simulator.s log was still being read after 2 s$' \
     'did not onboard offline: it cannot be the upgrade source'
+
+  # (6e) A sample and a log read that exit non-zero say their status, over a
+  #      sample written or none; one that exits 0 having written nothing says so.
+  _run FAKE_XCB_MODE=fail FAKE_XCB_ONLY=testFreshInstallThenColdRelaunch FAKE_APP_PID=4242 FAKE_DIAG_EXIT=3
+  _case "a sample and a log read that exit non-zero say their status" 1 \
+    '^sample 4242$' '^log show ' \
+    '^leg fresh: the app was running after the test; sample exited 3$' \
+    '^leg fresh: the simulator.s log read exited 3$'
+  _absent "a sample that exited non-zero is not summarised" 'heaviest path'
+  _run FAKE_XCB_MODE=fail FAKE_XCB_ONLY=testFreshInstallThenColdRelaunch FAKE_APP_PID=4242 FAKE_SAMPLE=/dev/null FAKE_DIAG_EXIT=5
+  _case "a sample that exits non-zero having written nothing says its status" 1 \
+    '^leg fresh: the app was running after the test; sample exited 5$' \
+    '^leg fresh: the simulator.s log read exited 5$'
+  _run FAKE_XCB_MODE=fail FAKE_XCB_ONLY=testFreshInstallThenColdRelaunch FAKE_APP_PID=4242 FAKE_SAMPLE=/dev/null
+  _case "a sample that exits 0 having written nothing says so" 1 \
+    '^sample 4242$' '^leg fresh: the app was running after the test; sample wrote nothing$' \
+    '^leg fresh: termination records .*:$' '^  none$'
 
   # (7) The runner never started: infrastructure, and a second attempt is
   #     admitted; a product failure admits none.

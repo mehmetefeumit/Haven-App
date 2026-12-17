@@ -675,6 +675,12 @@ fresh install. It proves what UIKit wires and only a run shows:
 | `testALocationEventAfterTheForegroundIsNoLocationLaunch` | a location event in a process whose scene came to the front does not make it a location launch (OD-R1, D4) |
 | `testOnlyTheFirstLocationEventBeforeAnyForegroundIsALocationLaunch` | the launch rule's truth table (`AppDelegate.startsLocationLaunch`): only a first location event before any scene came to the front starts a location launch (D4) |
 | `testSceneManifestNamesHavenSceneDelegateAndNoStoryboard` | `UIApplicationSceneManifest` names Haven's delegate, one scene, no storyboard |
+| `testABackgroundStartIsKeptOnlyUnderTheCurrentConsentAndClearedAtOptOut` | the diagnostic record of background starts (`HavenBackgroundStarts`) is written only while the resume consent holds and is gone after the opt-out's `stopMonitoring()` |
+| `testABackgroundStartAgeIsWholeSecondsAndNeverNegative` | a recorded start reads as whole seconds, and a clock set back reads 0, never negative |
+| `testDevicePolicyReportsBackgroundAppRefreshAndLowPowerMode` | `devicePolicy` answers the Background App Refresh token and the Low Power Mode flag the Dart reader expects |
+| `testTheProcessingTaskIsRequestedOnlyUnderTheResumeConsent` | `HavenBGTaskHandler.requestedIdentifiers` asks for nothing with sharing off, the refresh task alone without the current background consent, and the processing task only with it |
+| `testBothBGTaskIdentifiersAndTheirBackgroundModesAreDeclared` | the refresh and processing identifiers are permitted in the built `Info.plist` and its background modes name `fetch` and `processing` |
+| `testTheSLCHandlerAnswersEveryRelaunchDelivery` | the SLC handler implements the significant-change, region-exit and visit delegate callbacks (a `CLVisit` cannot be built, so the visit path's shape is held by `check_ios_background_publish.sh`) |
 
 The build is arm64 alone, as the candidate's is: Flutter's CocoaPods helper
 turns `ONLY_ACTIVE_ARCH` off for every pod in Debug, so without `ARCHS=arm64`
@@ -833,8 +839,10 @@ log holds for the app since the leg began (`runningboardd`, `launchd_sim` and
 friends: signal, exit code, `OS_REASON_*`, the `RBSTerminateContext` domain,
 code, explanation and watchdog event), as fixed phrases with no pid, identity
 or UUID. The `sample` and the log read are each bounded at 25 s, plus a 2 s
-kill grace; one cut off there, or that fails, is recorded as unread and changes
-no verdict. Frame names
+kill grace; one cut off there is recorded as still running after 25 s, one that
+exits non-zero by its exit status, and a `sample` that exits 0 having written
+nothing as such, so a read that never finished reads apart from a refusal;
+none changes a verdict. Frame names
 are cut to a readable form first: a Rust symbol's trailing `::h<16 hex>` hash
 (`sample` prints Rust symbols demangled but hashed) is dropped, a Swift
 argument-label list `(a:b:)` is written `(a b)`, and any unbroken run of 32 or
@@ -893,7 +901,8 @@ previous TestFlight build with its data kept.
 
 Both gates block the runner host's own outbound 80/443: the iOS gate with pf
 (`run-launch-gate-ios.sh`), the Android gates with `setup-network-guard.sh
-install`, whose REJECT on the host's OUTPUT chain covers every uid. The runner
+install`, whose block on the host's OUTPUT chain (a DROP since 2026-12-12, a
+REJECT before) covers every uid. The runner
 agent is on that host. Its listener renews the job's lock over a new HTTPS
 connection every 60 s, and when the block starves one renewal, actions/runner
 v2.338.2's run-service `RenewJobRequestAsync` (`src/Runner.Listener/JobDispatcher.cs`)
@@ -901,7 +910,11 @@ reads `request.LockedUntil` from a `request` it never assigns. The renewal
 task faults, the listener abandons the job, and the job ends `cancelled` in
 the blocked step, with the runner's `The operation was canceled.` and no
 verdict. That chain is read from the runner's source and from correlation; no
-runner log has shown it yet.
+runner log has shown it yet. The losses measured below all happened while both
+blocks refused the connection, which failed a renewal at once. Both now drop it,
+so a renewal fails only after about 320 s of unbroken block ("The host's egress
+guard drops, never refuses" under Android, and "Offline" under iOS): such a
+loss is rarer, not ruled out.
 
 **Measured.** Over the 282 CI runs created 2026-11-14 to 2026-12-09, 19 jobs
 ended this way, each in a step that installs a host-wide block: 16 iOS launch

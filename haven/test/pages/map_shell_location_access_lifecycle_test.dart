@@ -122,7 +122,8 @@ Block methodBlock(
   expect(
     body,
     isA<BlockFunctionBody>(),
-    reason: '$className.$method must exist with a block body — if it was '
+    reason:
+        '$className.$method must exist with a block body — if it was '
         'renamed, update this guard rather than deleting it',
   );
   return (body! as BlockFunctionBody).block;
@@ -174,7 +175,8 @@ MethodInvocation _invocationOf(Block block, String name) {
   expect(
     found,
     hasLength(1),
-    reason: 'expected exactly one direct $name() call in the method body — a '
+    reason:
+        'expected exactly one direct $name() call in the method body — a '
         'guard with no anchor is not a guard, and one with two anchors is '
         'about whichever it happened to find first',
   );
@@ -358,6 +360,35 @@ class _InvocationVisitor extends RecursiveAstVisitor<void> {
   void visitComment(Comment node) {}
 }
 
+/// The named arguments of every call or construction of [callee], by name, as
+/// source.
+class _NamedArguments extends RecursiveAstVisitor<void> {
+  _NamedArguments(this.callee);
+
+  final String callee;
+  final Map<String, List<String>> found = {};
+
+  void _collect(ArgumentList arguments) {
+    for (final a in arguments.arguments.whereType<NamedArgument>()) {
+      (found[a.name.lexeme] ??= []).add(a.argumentExpression.toSource());
+    }
+  }
+
+  @override
+  void visitMethodInvocation(MethodInvocation node) {
+    if (node.methodName.name == callee) _collect(node.argumentList);
+    super.visitMethodInvocation(node);
+  }
+
+  @override
+  void visitInstanceCreationExpression(InstanceCreationExpression node) {
+    if (node.constructorName.type.name.lexeme == callee) {
+      _collect(node.argumentList);
+    }
+    super.visitInstanceCreationExpression(node);
+  }
+}
+
 /// The offsets of every `await` [body] makes itself, in source order.
 class _AwaitOffsets extends RecursiveAstVisitor<void> {
   _AwaitOffsets(this.body);
@@ -383,8 +414,8 @@ class _MethodBodyVisitor extends RecursiveAstVisitor<void> {
 
   @override
   void visitClassDeclaration(ClassDeclaration node) {
-    if (node.name.lexeme != className) return;
-    for (final member in node.members) {
+    if (node.namePart.typeName.lexeme != className) return;
+    for (final member in node.body.members) {
       if (member is MethodDeclaration && member.name.lexeme == method) {
         body = member.body;
       }
@@ -455,7 +486,8 @@ class _MapShellState {
           call: 'suspend',
         ),
         isFalse,
-        reason: 'suspending on dispose instead of on pause would leave the '
+        reason:
+            'suspending on dispose instead of on pause would leave the '
             'whole backgrounded window uncovered',
       );
     });
@@ -506,7 +538,8 @@ class _MapShellState {
         expect(
           join('e.isPaused || burst != null || shouldReanchorOnResume(a)'),
           '||',
-          reason: 'a third disjunct between them does not change how the two '
+          reason:
+              'a third disjunct between them does not change how the two '
               'combine',
         );
       });
@@ -595,7 +628,8 @@ class _MapShellState {
           call: 'suspend',
         ),
         isTrue,
-        reason: 'the watchdog would keep probing for the whole backgrounded '
+        reason:
+            'the watchdog would keep probing for the whole backgrounded '
             'window, and a recovery edge there invalidates the position '
             'stream — which also wipes the publish path\'s cached fix when '
             'background sharing is off',
@@ -616,7 +650,8 @@ class _MapShellState {
           call: 'refresh',
         ),
         isTrue,
-        reason: 'without this the banner stays frozen at whatever it said when '
+        reason:
+            'without this the banner stays frozen at whatever it said when '
             'the app was backgrounded, for the rest of the session',
       );
       final resumeAt = source.indexOf('Future<void> _onResumed() async {');
@@ -630,7 +665,8 @@ class _MapShellState {
       expect(
         refreshAt,
         lessThan(debounceAt),
-        reason: 'gating the re-check behind the 30 s resume debounce would '
+        reason:
+            'gating the re-check behind the 30 s resume debounce would '
             'leave the banner stale in exactly the case it exists for — the '
             'user who just left to flip a system toggle and came straight '
             'back',
@@ -653,7 +689,8 @@ class _MapShellState {
           call: 'resume',
         ),
         isTrue,
-        reason: 'without an explicit resume() the watchdog stays suspended for '
+        reason:
+            'without an explicit resume() the watchdog stays suspended for '
             'the rest of the session and the banner never updates again',
       );
       final body = methodBodySource(
@@ -665,7 +702,8 @@ class _MapShellState {
       expect(
         body!.indexOf('.resume()'),
         lessThan(body.indexOf('.refresh()')),
-        reason: 'refreshing while still suspended publishes a verdict but arms '
+        reason:
+            'refreshing while still suspended publishes a verdict but arms '
             'nothing, so the watchdog would be dead until the next pause',
       );
     });
@@ -700,10 +738,7 @@ class _MapShellState {
       // unmounted the element — where the write throws.
       expect(
         body!.indexOf('if (!mounted) return;'),
-        allOf(
-          isNonNegative,
-          lessThan(body.indexOf('appForegroundProvider')),
-        ),
+        allOf(isNonNegative, lessThan(body.indexOf('appForegroundProvider'))),
         reason: 'the liveness guard must precede the write it protects',
       );
     });
@@ -765,13 +800,15 @@ class _MapShellState {
       expect(
         suspend,
         isNonNegative,
-        reason: 'the UI isolate must release its own 1 Hz / 1 m registration; '
+        reason:
+            'the UI isolate must release its own 1 Hz / 1 m registration; '
             'nothing else cancels it for the whole backgrounded window',
       );
       expect(
         ownership,
         isNonNegative,
-        reason: 'anti-vacuity: without the ownership write there is no '
+        reason:
+            'anti-vacuity: without the ownership write there is no '
             'ordering to assert',
       );
       expect(suspend, lessThan(ownership));
@@ -805,7 +842,8 @@ class _MapShellState {
       expect(
         enclosing.first,
         startsWith('!shouldKeepLocationStreamWhilePaused('),
-        reason: 'the release must run INSIDE the keep rule, and the keep rule '
+        reason:
+            'the release must run INSIDE the keep rule, and the keep rule '
             'has exactly one definition',
       );
     });
@@ -827,7 +865,8 @@ class _MapShellState {
       expect(
         enclosing,
         isNotEmpty,
-        reason: 'an unconditional clear throws away the fix the Android '
+        reason:
+            'an unconditional clear throws away the fix the Android '
             'resume publish serves from',
       );
       expect(
@@ -850,7 +889,8 @@ class _MapShellState {
       expect(
         _enclosingControlFlow(suspend, pausedBlock),
         isEmpty,
-        reason: 'the cancel belongs on every pause path; a branch here would '
+        reason:
+            'the cancel belongs on every pause path; a branch here would '
             'leave the other paths paying for the timers that were armed',
       );
 
@@ -881,7 +921,8 @@ class _MapShellState {
       expect(
         rearm,
         contains('_installBurstCoordinator()'),
-        reason: 'without this the R1 edge publishes over a standing '
+        reason:
+            'without this the R1 edge publishes over a standing '
             'subscription and an open socket for the whole background window '
             '— the pre-P4 shape, on the one branch that reached the burst '
             'state late',
@@ -892,7 +933,8 @@ class _MapShellState {
       expect(
         start,
         lessThan(install),
-        reason: 'the burst publisher hard-gates on the active flag the '
+        reason:
+            'the burst publisher hard-gates on the active flag the '
             'scheduler keeps, and only startScheduling() raises it — a sink '
             'installed '
             'ahead of it produces bursts that open a socket, wait out a '
@@ -901,7 +943,8 @@ class _MapShellState {
       expect(
         rearm,
         isNot(contains('rearmHealthForBackgroundReceive')),
-        reason: 'R14: no branch reached while the app is paused may arm a '
+        reason:
+            'R14: no branch reached while the app is paused may arm a '
             'background Dart timer, and this one is inert as well as unwanted',
       );
     });
@@ -922,13 +965,15 @@ class _MapShellState {
       expect(
         enclosing,
         isNotEmpty,
-        reason: 'an unconditional install routes Android and the sharing-off '
+        reason:
+            'an unconditional install routes Android and the sharing-off '
             'pause through bursts that can publish nothing',
       );
       expect(
         enclosing.first,
         startsWith('MapShell.shouldKeepPublishingWhilePaused('),
-        reason: 'the install belongs to the ONE rule that names the branch '
+        reason:
+            'the install belongs to the ONE rule that names the branch '
             'whose publish drivers keep running',
       );
     });
@@ -958,7 +1003,8 @@ class _MapShellState {
       expect(
         enclosing.first,
         condition.toSource(),
-        reason: 'the `if` guarding the burst must BE the one testing the named '
+        reason:
+            'the `if` guarding the burst must BE the one testing the named '
             'rule (which the overlap guard derives), not a branch shape that '
             'merely mentions it — an unconditional burst re-sends what a '
             'resume published seconds ago',
@@ -976,7 +1022,8 @@ class _MapShellState {
       expect(
         join!.operator.lexeme,
         '&&',
-        reason: 'the eligible-set check only ADDS to the named rule — an `||` '
+        reason:
+            'the eligible-set check only ADDS to the named rule — an `||` '
             'reads as "a circle is due OR the guard has passed" and drives a '
             'burst on an empty tick list, or inside the guard the rule exists '
             'to hold',
@@ -989,23 +1036,27 @@ class _MapShellState {
       expect(
         join.rightOperand.toSource(),
         'MapShell.shouldBurstImmediatelyOnPause('
-            'lastPublishAt: _lastPublishTime, now: pausedAt)',
-        reason: 'the rule is CONSULTED, never inverted, and it is asked about '
+        'lastPublishAt: _lastPublishTime, now: pausedAt)',
+        reason:
+            'the rule is CONSULTED, never inverted, and it is asked about '
             "this shell's own last publish and this pause's instant",
       );
       // The else of the location-relaunch arm, whose own burst follows its
       // session start (`_payLaunchSession`, pinned in
       // map_shell_mount_lifecycle_test.dart).
-      final launchArm = drive.thisOrAncestorMatching(
-        (n) =>
-            n is IfStatement &&
-            n.expression.toSource() == 'launch != null' &&
-            n.elseStatement != null,
-      )! as IfStatement;
+      final launchArm =
+          drive.thisOrAncestorMatching(
+                (n) =>
+                    n is IfStatement &&
+                    n.expression.toSource() == 'launch != null' &&
+                    n.elseStatement != null,
+              )!
+              as IfStatement;
       expect(
         enclosing[1],
         'launch != null',
-        reason: 'the ordinary burst runs only when no relaunch owes the pause '
+        reason:
+            'the ordinary burst runs only when no relaunch owes the pause '
             'its session',
       );
       expect(
@@ -1041,7 +1092,8 @@ class _MapShellState {
       expect(
         optOut,
         contains('releaseBurstPlaneOnOptOut('),
-        reason: 'without it, withdrawn consent leaves the engine subscribed '
+        reason:
+            'without it, withdrawn consent leaves the engine subscribed '
             'and the publish socket open until iOS happens to suspend the '
             'process — a non-deterministic window of continued presence after '
             'the user said stop',
@@ -1049,7 +1101,8 @@ class _MapShellState {
       expect(
         rearm,
         isNot(contains('releaseBurstPlaneOnOptOut(')),
-        reason: 'on the re-arm branch it would pause the engine of a user who '
+        reason:
+            'on the re-arm branch it would pause the engine of a user who '
             'just consented',
       );
     });
@@ -1075,7 +1128,8 @@ class _MapShellState {
       expect(
         _enclosingControlFlow(stops.single, pausedBlock),
         [rule],
-        reason: 'the decision belongs to the named rule and to nothing else, '
+        reason:
+            'the decision belongs to the named rule and to nothing else, '
             'asked about the real platform AND the toggle this pause read — '
             'nested in a platform branch it is not the first act of every '
             'branch that stops, and without the toggle it stops the one '
@@ -1087,7 +1141,8 @@ class _MapShellState {
       expect(
         stops.single.offset,
         lessThan(awaits.offsets.first),
-        reason: 'a stop behind an await is a session that outlives the pause '
+        reason:
+            'a stop behind an await is a session that outlives the pause '
             'by that await, and for good if it throws',
       );
     });
@@ -1099,8 +1154,10 @@ class _MapShellState {
       // is consulted OUTSIDE this arm, so only the arm itself can say the stop
       // does not also live inside it.
       final keep =
-          _conditionContaining(pausedBlock, 'shouldKeepPublishingWhilePaused')
-                  .parent!
+          _conditionContaining(
+                pausedBlock,
+                'shouldKeepPublishingWhilePaused',
+              ).parent!
               as IfStatement;
       final burstArm = keep.thenStatement.toSource();
       expect(
@@ -1117,7 +1174,8 @@ class _MapShellState {
         expect(
           burstArm,
           isNot(contains(stop)),
-          reason: 'the iOS sharing-on arm must not reach $stop — this process '
+          reason:
+              'the iOS sharing-on arm must not reach $stop — this process '
               'is the one that keeps receiving while the app is away',
         );
       }
@@ -1130,13 +1188,16 @@ class _MapShellState {
       // every `getCircleManagerFfi()` closed until the next resume — which the
       // R1 watcher would then publish against.
       final platformIf = _enclosingIf(
-        _conditionContaining(pausedBlock, 'shouldKeepPublishingWhilePaused')
-            .parent!,
+        _conditionContaining(
+          pausedBlock,
+          'shouldKeepPublishingWhilePaused',
+        ).parent!,
       );
       expect(
         platformIf.expression.toSource(),
         'Platform.isIOS',
-        reason: 'anti-vacuity: the arms below must be the iOS branch and the '
+        reason:
+            'anti-vacuity: the arms below must be the iOS branch and the '
             'Android-with-sharing-off one it falls through to',
       );
       // The stop itself is no longer in either arm: it is the one issued
@@ -1153,7 +1214,8 @@ class _MapShellState {
         expect(
           branch,
           isNot(contains('releaseForHandoff')),
-          reason: 'a latch nobody ends until resume, for a handoff nobody '
+          reason:
+              'a latch nobody ends until resume, for a handoff nobody '
               'takes',
         );
         expect(
@@ -1194,7 +1256,8 @@ class _MapShellState {
       expect(
         restart,
         lessThan(resumeBody.indexOf('resumeExtrasDue()')),
-        reason: 'behind the debounce, a glance-and-return would come back to a '
+        reason:
+            'behind the debounce, a glance-and-return would come back to a '
             'map with no position stream at all',
       );
     });
@@ -1223,7 +1286,8 @@ class _MapShellState {
         expect(
           at,
           lessThan(debounce),
-          reason: '$anchor behind the debounce means a glance-and-return comes '
+          reason:
+              '$anchor behind the debounce means a glance-and-return comes '
               'back with publishing dead until some later resume happens to '
               'land more than 30 s after the previous one',
         );
@@ -1242,7 +1306,8 @@ class _MapShellState {
       expect(
         resumeBody.substring(debounce, returnAt),
         isNot(contains('_healBackstop')),
-        reason: 'the debounced path must not need to repair anything; if it '
+        reason:
+            'the debounced path must not need to repair anything; if it '
             'does, that repair belongs above the debounce',
       );
     });
@@ -1258,20 +1323,23 @@ class _MapShellState {
       expect(
         clear.argumentList.arguments.single.toSource(),
         'null',
-        reason: 'the resume CLEARS the sink; installing one here would route '
+        reason:
+            'the resume CLEARS the sink; installing one here would route '
             'the foreground through bursts',
       );
       final statement = clear.parent?.parent;
       expect(
         identical(statement, resumeBlock),
         isTrue,
-        reason: 'a conditional here leaves the foreground bursting on '
+        reason:
+            'a conditional here leaves the foreground bursting on '
             'whichever path skips it',
       );
       expect(
         resumeBody.indexOf('setTickSink('),
         lessThan(resumeBody.indexOf('resumeExtrasDue()')),
-        reason: 'behind the 30 s debounce, a glance-and-return would come back '
+        reason:
+            'behind the 30 s debounce, a glance-and-return would come back '
             'to a foreground that still publishes in bursts and pauses the '
             'engine after each one',
       );
@@ -1295,7 +1363,8 @@ class _MapShellState {
       expect(
         pausedAt,
         isNonNegative,
-        reason: 'the resume must consult the paused state of the engine at '
+        reason:
+            'the resume must consult the paused state of the engine at '
             'all',
       );
       final reanchorAt = resumeBody.indexOf('reanchorOnResume(');
@@ -1324,7 +1393,8 @@ class _MapShellState {
       expect(
         join,
         '||',
-        reason: 'the paused engine BYPASSES the throttle; ANDing them would '
+        reason:
+            'the paused engine BYPASSES the throttle; ANDing them would '
             'leave a paused engine un-anchored for another 60 s, which is the '
             'defect wearing the name of the fix',
       );
@@ -1348,7 +1418,8 @@ class _MapShellState {
       expect(
         join,
         '||',
-        reason: 'a burst in flight must reach the repair whatever the '
+        reason:
+            'a burst in flight must reach the repair whatever the '
             'throttle says — the pause it is about to take is not one the '
             'throttle can have covered',
       );
@@ -1363,13 +1434,14 @@ class _MapShellState {
       // instead of behind it.
       final call = _invocationOf(resumeBlock, 'reanchorOnResume');
       final args = {
-        for (final a in call.argumentList.arguments.whereType<NamedExpression>())
-          a.name.label.name: a.expression.toSource(),
+        for (final a in call.argumentList.arguments.whereType<NamedArgument>())
+          a.name.lexeme: a.argumentExpression.toSource(),
       };
       expect(
         args['burstInFlight'],
         'burstInFlight',
-        reason: 'passing null (or omitting it) restores the defect: the '
+        reason:
+            'passing null (or omitting it) restores the defect: the '
             'repair has nothing to order itself behind',
       );
       expect(
@@ -1386,7 +1458,8 @@ class _MapShellState {
       expect(
         resumeBody,
         contains('rearmForForeground()'),
-        reason: 'without this the KeyPackage, relay-list and health tasks stop '
+        reason:
+            'without this the KeyPackage, relay-list and health tasks stop '
             'for the rest of the process after the first pause',
       );
     });
@@ -1421,7 +1494,8 @@ class _MapShellState {
         expect(
           identical(statement!.parent, resumeBlock),
           isTrue,
-          reason: '$call() sits inside a conditional, a loop or a try — every '
+          reason:
+              '$call() sits inside a conditional, a loop or a try — every '
               'publish driver `_onPaused` stopped stays stopped on the paths '
               'that skip it, while the notification keeps claiming Haven is '
               'sending',
@@ -1429,8 +1503,7 @@ class _MapShellState {
       }
     });
 
-    test('the only early return before the restarts is the liveness check',
-        () {
+    test('the only early return before the restarts is the liveness check', () {
       final startTimers = _invocationOf(resumeBlock, '_startTimers');
       final probe = _ReturnVisitor(
         body: resumeBlock.parent!,
@@ -1440,7 +1513,8 @@ class _MapShellState {
       expect(
         probe.found,
         isNotEmpty,
-        reason: 'anti-vacuity: the Android reclaim block awaits, so it must '
+        reason:
+            'anti-vacuity: the Android reclaim block awaits, so it must '
             'still re-check `mounted` before touching `ref`',
       );
       for (final returnStatement in probe.found) {
@@ -1448,7 +1522,8 @@ class _MapShellState {
         expect(
           enclosing,
           isNotEmpty,
-          reason: 'an unconditional return above the restarts ends the resume '
+          reason:
+              'an unconditional return above the restarts ends the resume '
               'for everyone',
         );
         // The INNERMOST condition, so the outer `if (Platform.isAndroid)` the
@@ -1472,7 +1547,8 @@ class _MapShellState {
             'turn != _lifecycleTurn',
             '!mounted || turn != _lifecycleTurn',
           ),
-          reason: 'the only reasons to abandon a resume are a torn-down tree '
+          reason:
+              'the only reasons to abandon a resume are a torn-down tree '
               'and a pause that has already superseded it',
         );
       }
@@ -1488,13 +1564,10 @@ class _MapShellState {
       // (`_handoffWrite`), so it is those calls' places that are read here,
       // stamp first.
       final writes = _invocationsOf(resumeBlock, '_handoffWrite');
-      expect(
-        writes.map((w) => w.argumentList.toSource()).toList(),
-        [
-          contains('markForegroundActive(active: true)'),
-          contains('waitUntilIdle()'),
-        ],
-      );
+      expect(writes.map((w) => w.argumentList.toSource()).toList(), [
+        contains('markForegroundActive(active: true)'),
+        contains('waitUntilIdle()'),
+      ]);
       for (final call in [
         ...writes,
         _invocationOf(resumeBlock, 'readLastPublishTime'),
@@ -1502,7 +1575,8 @@ class _MapShellState {
         expect(
           _enclosingControlFlow(call, resumeBlock),
           ['Platform.isAndroid'],
-          reason: '${call.toSource()} is either unreachable on some Android '
+          reason:
+              '${call.toSource()} is either unreachable on some Android '
               'resumes or reached on iOS, where no foreground service exists',
         );
       }
@@ -1524,7 +1598,8 @@ class _MapShellState {
       expect(
         probe.sources,
         contains('_lastPublishTime = ${declaration!.name.lexeme}'),
-        reason: 'a read whose value is discarded leaves the overlap guard '
+        reason:
+            'a read whose value is discarded leaves the overlap guard '
             'seeded from the foreground stamp only',
       );
     });
@@ -1556,60 +1631,117 @@ class _MapShellState {
       resumeBody = body!;
     });
 
-    test('a declined handoff sends no paused signal', () {
+    test("the paused signal is the hand-off's prompt, and nothing else "
+        'sends it', () {
       // S-13. The signal makes the service run its publish cycle AT ONCE, and
-      // that cycle probes for the Rule-14 guard. `_handOffMlsSession()`
-      // returns false when the bounded stop TIMED OUT, i.e. exactly when the
-      // engine's supervisor tasks may still be unwinding while holding it —
-      // so an unconditional signal moves that probe from "≤ 72 s later, once
-      // the teardown has settled" to "now, mid-teardown". The declined path
-      // has already told the user the truth (`fgsNotificationPaused`); it must
-      // not also poke the service.
-      //
-      // The signal lives in the handoff's `announce` callback, which
-      // `MapShell.handOffMlsSession` calls with the handoff result — and not
-      // at all for a user who came back first
-      // (`map_shell_pause_start_test.dart`).
+      // that cycle probes for the Rule-14 guard. `MapShell.handOffMlsSession`
+      // calls its `prompt` only behind a hand-off that completed and once the
+      // released session is free (`map_shell_pause_start_test.dart`), so the
+      // signal must ride that argument: sent from the announcement or from the
+      // pause itself, it reaches a service whose guard a stop still unwinding,
+      // or a call still running on the released handle, holds.
       final handoff = _invocationOf(pausedBlock, '_handOffMlsSession');
       expect(
         _enclosingControlFlow(handoff, pausedBlock),
         ['bgEnabled && Platform.isAndroid'],
-        reason: 'the handoff, and the signal it announces with, must never '
+        reason:
+            'the handoff, and the signal it prompts with, must never '
             'leave the Android + sharing-on branch, where there is a '
             'foreground service to receive it',
       );
-      final announce =
+      FunctionExpression argument(String name) =>
           handoff.argumentList.arguments
-                  .whereType<NamedExpression>()
-                  .singleWhere((a) => a.name.label.name == 'announce')
-                  .expression
+                  .whereType<NamedArgument>()
+                  .singleWhere((a) => a.name.lexeme == name)
+                  .argumentExpression
               as FunctionExpression;
-      final probe = _InvocationVisitor(name: 'signalTask', body: announce.body);
-      announce.body.accept(probe);
+      List<MethodInvocation> signalsIn(FunctionExpression f) {
+        final probe = _InvocationVisitor(name: 'signalTask', body: f.body);
+        f.body.accept(probe);
+        return probe.found;
+      }
+
+      final prompt = argument('prompt');
       expect(
-        probe.found,
+        signalsIn(prompt),
         hasLength(1),
-        reason: 'anti-vacuity: the announcement must carry the signal',
+        reason: 'anti-vacuity: the prompt must carry the signal',
       );
-      final signal = probe.found.single;
       expect(
-        signal.argumentList.arguments.single.toSource(),
+        signalsIn(prompt).single.argumentList.arguments.single.toSource(),
         'kForegroundPausedSignal',
-        reason: 'the pause direction sends the paused signal — the resumed one '
+        reason:
+            'the pause direction sends the paused signal — the resumed one '
             'would cancel the registration the service is about to need',
       );
       expect(
-        _enclosingControlFlow(signal, announce.body),
-        ['handedOff'],
-        reason: 'the signal must be CONTAINED by the handoff result, not '
-            'merely follow it: a signal sent after a declined handoff races '
-            'the reclaim probe against a session that is still tearing down',
+        _enclosingControlFlow(signalsIn(prompt).single, prompt.body),
+        isEmpty,
+        reason: "when to prompt is the hand-off's decision, not the caller's",
+      );
+      expect(
+        signalsIn(argument('announce')),
+        isEmpty,
+        reason: 'the announcement runs before the released session is free',
       );
       expect(
         _invocationsOf(pausedBlock, 'signalTask'),
         isEmpty,
-        reason: 'a signal the pause sends itself is one the handoff result '
+        reason:
+            'a signal the pause sends itself is one the handoff result '
             'does not decide',
+      );
+    });
+
+    test('the prompt waits on the released session, for its bound, through '
+        'the registry the UI circle service is given', () {
+      final shell = parseString(
+        content: File('lib/src/pages/map_shell.dart').readAsStringSync(),
+      ).unit;
+      final wiring = _NamedArguments('handOffMlsSession');
+      shell.accept(wiring);
+      expect(
+        wiring.found['untilReleased'],
+        ['() => MapShell.untilHandoffReleased(circleService)'],
+        reason:
+            'one call site, waiting on the circle service the pause '
+            'released',
+      );
+      final bound = _NamedArguments('untilSessionReleased');
+      shell.accept(bound);
+      expect(bound.found['within'], ['kHandoffReleaseWait']);
+
+      final providers = parseString(
+        content: File(
+          'lib/src/providers/service_providers.dart',
+        ).readAsStringSync(),
+      ).unit;
+      final service = _NamedArguments('NostrCircleService');
+      providers.accept(service);
+      expect(
+        service.found['waitForRelease'],
+        ['waitForRelease'],
+        reason:
+            'unwired, the UI circle service is never free and the pause '
+            'never prompts',
+      );
+      final handover = _NamedArguments('requestSessionHandover');
+      providers.accept(handover);
+      expect(handover.found['waitForRelease'], ['waitForRelease']);
+      final local = providers.declarations
+          .whereType<TopLevelVariableDeclaration>()
+          .expand((d) => d.variables.variables)
+          .singleWhere((v) => v.name.lexeme == 'circleServiceProvider')
+          .initializer!
+          .toSource();
+      expect(
+        local,
+        contains(
+          'Future<bool> waitForRelease(String dataDir, Duration bound) => '
+          'waitForSessionRelease(dataDir: dataDir, timeoutMs: '
+          'bound.inMilliseconds);',
+        ),
+        reason: "the registry's own release notification, bounded in Rust",
       );
     });
 
@@ -1630,7 +1762,8 @@ class _MapShellState {
       expect(
         _enclosingControlFlow(signal, resumeBlock),
         ['Platform.isAndroid'],
-        reason: 'either unreachable on some Android resumes — leaving both '
+        reason:
+            'either unreachable on some Android resumes — leaving both '
             'isolates holding a platform location request for the whole '
             'foreground session — or reached on iOS, where no foreground '
             'service exists',
@@ -1639,13 +1772,15 @@ class _MapShellState {
       expect(
         stamp,
         isNonNegative,
-        reason: 'anti-vacuity: the ownership write is what this is ordered '
+        reason:
+            'anti-vacuity: the ownership write is what this is ordered '
             'against',
       );
       expect(
         resumeBody.indexOf('signalTask('),
         greaterThan(stamp),
-        reason: 'a cancel that lands before the ownership stamp is undone by '
+        reason:
+            'a cancel that lands before the ownership stamp is undone by '
             'the very next watchdog tick, which still sees no foreground owner',
       );
     });
@@ -1733,10 +1868,7 @@ class _MapShellState {
         isNonNegative,
         reason: 'the pessimistic value must be the one a throw leaves behind',
       );
-      expect(
-        declaration,
-        lessThan(body.indexOf('await liveSync.stop()')),
-      );
+      expect(declaration, lessThan(body.indexOf('await liveSync.stop()')));
     });
   });
 
@@ -1775,7 +1907,8 @@ class _MapShellState {
       expect(
         plugin.listens,
         1,
-        reason: 'anti-vacuity: the foreground app must really hold a platform '
+        reason:
+            'anti-vacuity: the foreground app must really hold a platform '
             'subscription, or the release below proves nothing',
       );
       expect(plugin.cancels, 0);
@@ -1794,7 +1927,8 @@ class _MapShellState {
       expect(
         plugin.cancels,
         1,
-        reason: 'the platform registration must be gone the moment the app '
+        reason:
+            'the platform registration must be gone the moment the app '
             'pauses, not at the next frame — which arrives at RESUME',
       );
       expect(
@@ -1811,7 +1945,8 @@ class _MapShellState {
       expect(
         plugin.listens,
         2,
-        reason: 'the resume path must be able to re-subscribe the SAME outer '
+        reason:
+            'the resume path must be able to re-subscribe the SAME outer '
             'stream, with no rebuild involved',
       );
       expect(plugin.cancels, 1);

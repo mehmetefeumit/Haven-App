@@ -332,13 +332,36 @@ pub fn build_nip09_deletion_of(
     })
 }
 
+/// [`build_nip09_deletion`] dated strictly before `successor_created_at`, the
+/// event that replaces the deleted one, and never after now.
+///
+/// A relay that applies the deletion's coordinate deletes every version of it
+/// dated up to and including the deletion, so the successor must be newer.
+///
+/// # Errors
+///
+/// Returns [`PublisherError::Build`] if signing fails.
+pub(crate) fn build_nip09_deletion_before(
+    keys: &Keys,
+    event_id: EventId,
+    kind: Kind,
+    successor_created_at: u64,
+) -> PublisherResult<nostr::Event> {
+    let now = u64::try_from(now_secs()).unwrap_or(0);
+    let created_at = now.min(successor_created_at.saturating_sub(1));
+    sign_nip09_deletion(keys, event_id, kind, |request| {
+        EventBuilder::delete(request).custom_created_at(Timestamp::from_secs(created_at))
+    })
+}
+
 #[cfg(any(test, feature = "test-utils"))]
 tokio::task_local! {
     static FROZEN_NOW_FOR_TEST: i64;
 }
 
-/// The clock relay lists and their deletions are dated by, in Unix seconds.
-fn now_secs() -> i64 {
+/// The clock relay lists, the own kind-0 and their deletions are dated by, in
+/// Unix seconds.
+pub(crate) fn now_secs() -> i64 {
     #[cfg(any(test, feature = "test-utils"))]
     if let Ok(now) = FROZEN_NOW_FOR_TEST.try_with(|now| *now) {
         return now;
@@ -346,7 +369,8 @@ fn now_secs() -> i64 {
     Utc::now().timestamp()
 }
 
-/// Runs `f` with every relay list and deletion it dates reading `now`.
+/// Runs `f` with every relay list, own kind-0 and deletion it dates reading
+/// `now`.
 ///
 /// A test puts two of them in one second this way instead of hoping the wall
 /// clock does. Test builds only, and scoped to `f`'s task: tests running
