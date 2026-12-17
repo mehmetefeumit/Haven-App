@@ -567,8 +567,10 @@ local tag `haven-ci-run` in its own repository, which is what makes
 | a `download-artifact` failure on "Fetch this run's relay image" | the artifact service, or a lane re-run later than the 7 days the copy is kept | re-run the lane; past 7 days it cannot be re-run alone |
 | a lane's "Start strfry relay" prints `Pulling strfry image` | the lane names a digest other than the one the run carried | `check_relay_image_once.sh` R4 should have failed: every `strfry@sha256:` under `.github/workflows` and `tooling/e2e` must be one digest |
 
-**Changing the image.** The digest is written in each lane's relay start,
-in `relay-image.yml`, in `tooling/e2e/ci/start-strfry.sh` and in
+**Changing the image.** `docker buildx imagetools inspect dockurr/strfry:<tag>`
+prints the digest to pin: its first `Digest:` line, the multi-arch index, not
+a platform manifest under `Manifests:`. The digest is written in each lane's
+relay start, in `relay-image.yml`, in `tooling/e2e/ci/start-strfry.sh` and in
 `tooling/e2e/docker-compose.yml`; change them together
 (`check_relay_image_once.sh` R4 fails until they agree). A tag in the
 `STRFRY_IMAGE` repository variable is never carried: the job uploads the

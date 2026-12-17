@@ -14,7 +14,8 @@
 # does. Rules:
 #   R1  such a job has the steps "Fetch this run's relay image" and "Load this
 #       run's relay image", in that order, before its first relay start and
-#       after its last free-disk-space.sh, which prunes every Docker image; the
+#       after its last free-disk-space.sh, which prunes every Docker image
+#       (or a `docker … prune` / `docker rmi` of the job's own); the
 #       fetch downloads the `relay-image` artifact with
 #       actions/download-artifact, the load's `run:` is exactly
 #       `bash tooling/e2e/ci/relay-image.sh load "${RUNNER_TEMP}/relay-image"`;
@@ -84,7 +85,7 @@ _jobs() {
     cur == "f" && /^        uses: actions\/download-artifact@/ { dl = 1 }
     cur == "f" && /^          name: relay-image[[:space:]]*$/ { art = 1 }
     cur == "l" && /^        run: bash tooling\/e2e\/ci\/relay-image\.sh load "\$\{RUNNER_TEMP\}\/relay-image"[[:space:]]*$/ { runs = 1 }
-    /free-disk-space\.sh/ { prune = NR }
+    /free-disk-space\.sh|docker (image |system )?prune|docker (rmi|image rm)/ { prune = NR }
     !start && (/^[[:space:]]+STRFRY_IMAGE:/ || (/start-strfry\.sh/ && !/start-strfry\.sh --self-test/)) { start = NR }
     END { emit() }
   ' "$1"
@@ -96,7 +97,7 @@ check() {
   local -A starts=() producer_jobs=()
   local rows=()
   shopt -s nullglob
-  for wf in "${root}"/.github/workflows/*.yml; do
+  for wf in "${root}"/.github/workflows/*.yml "${root}"/.github/workflows/*.yaml; do
     base="${wf##*/}"
     while IFS='|' read -r job start prune fl fcap fopen fwork ll lcap lopen lwork ups calls needs; do
       rows+=("${base}|${job}|${calls}|${needs}")
@@ -110,7 +111,7 @@ check() {
       elif (( ll == 0 )); then _fail "starts a relay (line ${start}) with no \"Load this run's relay image\" step"
       elif (( fl > ll )); then _fail "loads the relay image (line ${ll}) before fetching it (line ${fl})"
       elif (( ll > start )); then _fail "starts a relay (line ${start}) before loading this run's image (line ${ll})"
-      elif (( prune > ll )); then _fail "frees disk space (line ${prune}), which prunes the image loaded at line ${ll}"
+      elif (( prune > ll )); then _fail "removes Docker images (line ${prune}) after loading this run's (line ${ll})"
       fi
       (( fl == 0 || fwork )) || _fail "the fetch (line ${fl}) must download the \`relay-image\` artifact with actions/download-artifact"
       (( ll == 0 || lwork )) || _fail "the load (line ${ll}) must run exactly \`bash tooling/e2e/ci/relay-image.sh load \"\${RUNNER_TEMP}/relay-image\"\`"
@@ -208,6 +209,9 @@ self_test() {
   _tree; { _fetch; _load | sed 's/relay-image"$/relay-image" || true/'; _start; } | _lane > "${wfd}/lane.yml"; _case 'a load whose failure is swallowed fails' 1 R1
   _tree; { _fetch; _load; _free; _start; } | _lane > "${wfd}/lane.yml"; _case 'a disk cleanup after the load fails' 1 R1
   _tree; { _free; _fetch; _load; _start; } | _lane > "${wfd}/lane.yml"; _case 'a disk cleanup before the load passes' 0
+  _tree; { _fetch; _load; echo '      - run: docker image prune --all --force'; _start; } | _lane > "${wfd}/lane.yml"
+  _case 'a prune of the job'"'"'s own after the load fails' 1 R1
+  _tree; _start | _lane > "${wfd}/other.yaml"; _case 'a lane in a .yaml file is held too' 1 'R1 other.yaml'
   _tree; { _start; _fetch; _load; _start; } | _lane > "${wfd}/lane.yml"; _case 'the first of two relay starts is the one that counts' 1 R1
   _tree; { _fetch; _load; _start; echo '  second:'; echo '    steps:'; _start; } | _lane > "${wfd}/lane.yml"
   _case 'a second job of the file answers for itself' 1 'R1 lane.yml :: second: starts a relay (line [0-9]*) with no "Fetch'
@@ -238,8 +242,8 @@ self_test() {
   _case 'no digest at all fails' 1 R4
   _tree; rm "${wfd}/lane.yml"; _case 'a tree where no job starts a relay is vacuous' 2
 
-  if (( failed > 0 || ran != 36 )); then
-    echo "check_relay_image_once --self-test: FAILED (${failed} failed, ${ran} of 36 cases ran)" >&2
+  if (( failed > 0 || ran != 38 )); then
+    echo "check_relay_image_once --self-test: FAILED (${failed} failed, ${ran} of 38 cases ran)" >&2
     return 2
   fi
   echo "check_relay_image_once --self-test: all ${ran} cases passed"
