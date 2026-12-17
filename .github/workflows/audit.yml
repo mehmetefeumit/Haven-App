@@ -34,10 +34,9 @@ jobs:
     name: cargo audit (RustSec advisories)
     runs-on: ubuntu-latest
     # A hang otherwise holds the runner to GitHub's six-hour limit. The slowest
-    # of 67 green runs, 2026-12-09..17 (run 49509346722), took 3.7 min while it
-    # still compiled cargo-audit; 10 leaves room for a cold advisory-database
-    # clone.
-    timeout-minutes: 10
+    # of 273 green runs, 2026-11-08..12-17 (run 43413619971), took 5.1 min while
+    # it still compiled cargo-audit; 15 is about three times that.
+    timeout-minutes: 15
     defaults:
       run:
         working-directory: haven-core
@@ -48,7 +47,7 @@ jobs:
 
       # A checksummed release binary, not a compile from crates.io on every
       # run. The version is the newest this action revision knows, so it moves
-      # only with the pinned SHA above; `fallback: none` fails the step rather
+      # only with this step's pinned SHA; `fallback: none` fails the step rather
       # than fetch an unverified binary or compile one. The advisory database
       # is still cloned fresh by every `cargo audit` below.
       - name: Install cargo-audit
@@ -120,7 +119,7 @@ jobs:
     name: pub advisories (GitHub advisory database)
     runs-on: ubuntu-latest
     # A hang otherwise holds the runner to GitHub's six-hour limit. The slowest
-    # of 67 green runs, 2026-12-09..17 (run 49225010428), took 0.2 min; 10
+    # of 230 green runs, 2026-11-08..12-17 (run 49225010428), took 0.3 min; 10
     # bounds one stalled request to the advisory database.
     timeout-minutes: 10
     permissions:
@@ -138,7 +137,7 @@ jobs:
     name: vendored packages are the latest upstream release
     runs-on: ubuntu-latest
     # A hang otherwise holds the runner to GitHub's six-hour limit. The slowest
-    # of 63 green runs, 2026-12-09..17 (run 49695010238), took 0.2 min; 10
+    # of 217 green runs, 2026-11-08..12-17 (run 48854801752), took 0.2 min; 10
     # bounds one stalled request to pub.dev.
     timeout-minutes: 10
     steps:

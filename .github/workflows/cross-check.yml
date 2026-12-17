@@ -14,8 +14,8 @@ jobs:
     # SDKs of the Xcode that builds what ships.
     runs-on: xcode-27
     # A hang otherwise holds the runner to GitHub's six-hour limit. The slowest
-    # of 70 green runs, 2026-12-09..17 (run 49855270401), took 11.9 min; 30 is
-    # over twice that.
+    # of 311 green runs, 2026-11-08..12-17 (run 49855270401), took 11.9 min; 30
+    # is over twice that.
     timeout-minutes: 30
     steps:
       - name: Checkout
@@ -55,8 +55,8 @@ jobs:
     name: Windows (x64)
     runs-on: windows-latest
     # A hang otherwise holds the runner to GitHub's six-hour limit. The slowest
-    # of 68 green runs, 2026-12-09..17 (run 48854801752), took 12.6 min; 30 is
-    # over twice that.
+    # of 337 green runs, 2026-11-08..12-17 (run 48865311980), took 13.2 min; 30
+    # is over twice that.
     timeout-minutes: 30
     steps:
       - name: Checkout
@@ -85,8 +85,8 @@ jobs:
     name: Android (arm64)
     runs-on: ubuntu-latest
     # A hang otherwise holds the runner to GitHub's six-hour limit. The slowest
-    # of 70 green runs, 2026-12-09..17 (run 48724251991), took 2.8 min on a warm
-    # cache; 20 leaves room for a cold one.
+    # of 341 green runs, 2026-11-08..12-17 (run 43363822463), took 4.0 min; 20
+    # is five times that.
     timeout-minutes: 20
     steps:
       - name: Checkout

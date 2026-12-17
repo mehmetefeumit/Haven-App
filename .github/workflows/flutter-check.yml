@@ -20,8 +20,8 @@ jobs:
     name: flutter analyze
     runs-on: ubuntu-latest
     # A hang otherwise holds the runner to GitHub's six-hour limit. The slowest
-    # of 68 green runs, 2026-12-09..17 (run 49139755805), took 1.2 min; 10
-    # leaves room for a cold Flutter install.
+    # of 352 green runs, 2026-11-08..12-17 (run 45012531377), took 1.8 min; 10
+    # is over five times that.
     timeout-minutes: 10
     defaults:
       run:

@@ -2207,7 +2207,9 @@ jobs:
         run: bash scripts/ci/check_actions_pinned.sh
 
       # A tag, a branch, a short or upper-case SHA, a SHA with no release
-      # beside it, a docker reference and a tag inside a local composite action
+      # beside it, a docker reference, a path out of the repository, a tag
+      # inside a local composite action or a .yaml workflow, and a `uses` key
+      # spelled to slip past (a space before the colon, quotes, a flow mapping)
       # each fail; a local path and a tag named only in a comment pass. Pinned
       # count.
       - name: Action-pin guard self-test

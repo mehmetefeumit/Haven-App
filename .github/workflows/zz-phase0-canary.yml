@@ -2,10 +2,11 @@
 # is finished; never merged.
 #
 # ci.yml runs only for main, so nothing on this branch has met a real runner.
-# Round 2, on a push that touches this file: the relay image pulled once
-# (relay-image.yml), two lanes that load it — the provider-toggle lane starts
-# a relay of its own behind its egress guard, the KeyPackage-rotation lane
-# starts two — and the guards, with the two new ones.
+# Round 3, on a push that touches this file, the tree as phase 0 leaves it:
+# the relay image pulled once (relay-image.yml), two lanes that load it right
+# after their disk cleanup — the provider-toggle lane starts a relay of its
+# own behind its egress guard, the KeyPackage-rotation lane starts two — and
+# the guards, with the two new ones.
 
 name: Phase 0 canary
 

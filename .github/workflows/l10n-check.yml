@@ -22,8 +22,8 @@ jobs:
     name: ARB parity + gen-l10n
     runs-on: ubuntu-latest
     # A hang otherwise holds the runner to GitHub's six-hour limit. The slowest
-    # of 69 green runs, 2026-12-09..17 (run 48854801752), took 0.9 min; 10
-    # leaves room for a cold Flutter install.
+    # of 345 green runs, 2026-11-08..12-17 (run 44549536880), took 1.8 min; 10
+    # is over five times that.
     timeout-minutes: 10
     steps:
       - name: Checkout

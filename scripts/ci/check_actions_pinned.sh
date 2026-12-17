@@ -5,9 +5,9 @@
 # A tag or branch is a name its owner can move: `actions/checkout@v7` runs
 # whatever that tag points at when the job starts, with this repository's
 # token and secrets, and nothing in a diff shows the change. It also made a
-# run depend on GitHub resolving the name, which failed for
-# `subosito/flutter-action@v2` seven times in the runs of 2026-12-09..17. A
-# commit SHA names bytes.
+# run depend on GitHub resolving the name ("Unable to resolve action
+# `subosito/flutter-action@v2`, unable to find version `v2`", CI run
+# 49141507340). A commit SHA names bytes.
 #
 # Rule: in .github/workflows/*.yml, and in any action.yml / action.yaml under
 # .github/actions/, a `uses:` value is either
@@ -16,7 +16,9 @@
 #     by a comment naming the release or branch the commit was taken from
 #     (`# v7.0.1`), which is what Dependabot rewrites with the SHA and what a
 #     reviewer reads.
-# Anything else is refused, a `docker://` reference included.
+# Anything else is refused, a `docker://` reference included, and so is a
+# `uses` key spelled so that the line is not read as one (`uses :`, a quoted
+# key, a flow mapping).
 #
 # Not checked: that the comment names the commit beside it. That needs the
 # action's repository, and this guard reads only the checked-out tree.
@@ -39,6 +41,7 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 readonly REPO_ROOT
 
 readonly PINNED_RE='^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(/[A-Za-z0-9_./-]+)?@[0-9a-f]{40}$'
+readonly LOOSE_KEY_RE='(^|[[:space:]{,-])["'"'"']?uses["'"'"']?[[:space:]]*:'
 
 check() {
   local root="$1" f line n value comment seen=0 rc=0
@@ -54,7 +57,13 @@ check() {
     n=0
     while IFS= read -r line || [[ -n "${line}" ]]; do
       n=$(( n + 1 ))
-      [[ "${line}" =~ ^[[:space:]]*(-[[:space:]]+)?uses:[[:space:]]*(.*)$ ]] || continue
+      if [[ ! "${line}" =~ ^[[:space:]]*(-[[:space:]]+)?uses:[[:space:]]*(.*)$ ]]; then
+        if [[ ! "${line}" =~ ^[[:space:]]*# && "${line}" =~ ${LOOSE_KEY_RE} ]]; then
+          echo "FAIL ${f#"${root}/"}:${n}: a \`uses\` key spelled so this guard cannot read it; write it as \`uses: <reference>\` on a line of its own"
+          seen=$(( seen + 1 )); rc=1
+        fi
+        continue
+      fi
       seen=$(( seen + 1 ))
       value="${BASH_REMATCH[2]}"
       comment=''
@@ -115,14 +124,22 @@ self_test() {
   _case 'another repository'"'"'s workflow by tag fails' 1 '    uses: octo/workflows/.github/workflows/build.yml@main'
   _case 'a docker reference fails' 1 '      - uses: docker://alpine:3.20'
   _case 'a tag named only in a comment passes' 0 "${ok}" '      # was: uses: actions/checkout@v7'
+  _case 'text after the SHA fails' 1 "      - uses: actions/checkout@${sha}x # v7.0.1"
+  _case 'a path out of this repository fails' 1 "${ok}" '      - uses: ../other/action'
+  _case 'a space before the colon is not a way out' 1 "${ok}" '      - uses : actions/checkout@v7'
+  _case 'a quoted key is not a way out' 1 "${ok}" '      - "uses": actions/checkout@v7'
+  _case 'a flow mapping is not a way out' 1 "${ok}" '      - {uses: actions/checkout@v7}'
+  printf '%s\n' '      - uses: actions/checkout@v7' > "${tmp}/.github/workflows/y.yaml"
+  _case 'a tag in a .yaml workflow fails' 1 "${ok}"
+  rm "${tmp}/.github/workflows/y.yaml"
   mkdir -p "${tmp}/.github/actions/a"
   printf '%s\n' '    - uses: actions/checkout@v7' > "${tmp}/.github/actions/a/action.yml"
   _case 'a tag inside a local composite action fails' 1 "${ok}"
   rm -r "${tmp}/.github/actions"
   _case 'a tree with no `uses:` is vacuous' 2 'jobs: {}'
 
-  if (( failed > 0 || ran != 18 )); then
-    echo "check_actions_pinned --self-test: FAILED (${failed} failed, ${ran} of 18 cases ran)" >&2
+  if (( failed > 0 || ran != 24 )); then
+    echo "check_actions_pinned --self-test: FAILED (${failed} failed, ${ran} of 24 cases ran)" >&2
     return 2
   fi
   echo "check_actions_pinned --self-test: all ${ran} cases passed"

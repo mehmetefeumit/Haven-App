@@ -14,15 +14,18 @@
 # store names an image by the digest of its content, and `docker load` keeps
 # that id but not the repository name (measured on ubuntu-latest, Docker
 # 29.4.2, CI run 50147224156), so `load` gives the image a name in its
-# repository and then requires the digest reference to resolve. A copy that is
-# not the pinned content cannot answer to the digest: `load` fails, and nothing
-# from it is ever run.
+# repository and then requires the digest reference to resolve and a container
+# to be creatable from it. Docker resolves a digest reference by the digest of
+# the content, so a copy that is not the pinned content cannot answer to it,
+# and `docker load` exits 0 on a copy with a damaged layer, which only the
+# create refuses. Either way `load` fails, and nothing from the copy is run.
 #
 # Usage:
 #   relay-image.sh save <dir>   pull ${STRFRY_IMAGE}, write <dir>/image.ref and
 #                               <dir>/image.tar, then prove the copy loads
 #   relay-image.sh load <dir>   load that copy; fails unless the reference in
-#                               image.ref then resolves locally
+#                               image.ref then resolves locally and docker
+#                               can create a container from it
 #   relay-image.sh --self-test  no daemon: a stub `docker`
 #
 # A reference that is a tag, not a digest, cannot be carried: nothing local
@@ -63,7 +66,7 @@ pull() {  # <ref>
 }
 
 load() {  # <dir>
-  local dir="$1" ref
+  local dir="$1" ref repo container
   [[ -f "${dir}/image.ref" ]] || fail "no image.ref in ${dir}: this run's relay image was not fetched."
   ref="$(<"${dir}/image.ref")"
   if [[ ! "${ref}" =~ ${DIGEST_REF_RE} ]]; then
@@ -73,10 +76,16 @@ load() {  # <dir>
   fi
   [[ -f "${dir}/image.tar" ]] || fail "no image.tar in ${dir} beside a digest reference."
   docker load -i "${dir}/image.tar" || fail "docker could not load this run's relay image."
-  docker tag "${ref##*@}" "${ref%@*}:${LOCAL_TAG}" \
+  # `name:tag@sha256:…` is a reference too; the tag is no part of the name.
+  repo="${ref%@*}"
+  [[ "${repo##*/}" != *:* ]] || repo="${repo%:*}"
+  docker tag "${ref##*@}" "${repo}:${LOCAL_TAG}" \
     || fail "the loaded image is not the pinned content (no image with that digest as its id)."
   docker image inspect "${ref}" >/dev/null \
     || fail "the loaded image does not answer to its digest reference."
+  container="$(docker create --pull never "${ref}")" \
+    || fail "docker cannot create a container from the loaded image: the copy is damaged."
+  docker rm "${container}" >/dev/null || fail "docker could not remove the container that proved the copy."
   note "loaded; the pinned reference resolves locally, so no relay start pulls it."
 }
 
@@ -92,16 +101,17 @@ save() {  # <dir>
   fi
   pull "${ref}" || fail "Docker Hub did not serve the relay image in ${RELAY_IMAGE_PULL_ATTEMPTS:-5} attempts. Re-run this job; no lane has started."
   docker save "${ref}" -o "${dir}/image.tar" || fail "docker could not save the relay image."
-  # Proved here, once, on the same Docker every lane runs: without the pulled
-  # image, the copy alone must bring the reference back.
+  # Proved here, once, before any lane loads it: without the pulled image,
+  # the copy alone must bring the reference back.
   docker rmi "${ref}" >/dev/null || fail "docker could not remove the pulled image before the proof."
   load "${dir}"
 }
 
 # A stub `docker` on PATH: every call is appended to ${FAKE}/calls, and the
 # store is one file, ${FAKE}/named, present while the digest reference
-# resolves. Failures are planted as files: pull-fails (a count), tag-fails,
-# still-unnamed (the tag does not make the reference resolve).
+# resolves. Failures are planted as files: pull-fails (a count), and
+# <verb>-fails for save, rmi, load, tag and create; still-unnamed (the tag does
+# not make the reference resolve).
 self_test() {
   local tmp ran=0 failed=0 rc
   tmp="$(mktemp -d)"
@@ -117,13 +127,15 @@ case "$1" in
     left="$(cat "${FAKE}/pull-fails" 2>/dev/null || echo 0)"
     if (( left > 0 )); then echo $(( left - 1 )) > "${FAKE}/pull-fails"; exit 1; fi
     : > "${FAKE}/named" ;;
-  save) : > "$4" ;;
-  rmi) rm -f "${FAKE}/named" ;;
-  load) ;;
+  save) [[ -e "${FAKE}/save-fails" ]] && exit 1; echo fresh > "$4" ;;
+  rmi) [[ -e "${FAKE}/rmi-fails" ]] && exit 1; rm -f "${FAKE}/named" ;;
+  load) [[ ! -e "${FAKE}/load-fails" ]] ;;
   tag)
     [[ -e "${FAKE}/tag-fails" ]] && exit 1
     [[ -e "${FAKE}/still-unnamed" ]] || : > "${FAKE}/named" ;;
   image) [[ -e "${FAKE}/named" ]] ;;
+  create) [[ -e "${FAKE}/create-fails" ]] && exit 1; echo c0ffee ;;
+  rm) ;;
   *) exit 64 ;;
 esac
 STUB
@@ -158,6 +170,14 @@ STUB
     "[[ ! -e '${dir}/image.tar' ]]" "! grep -q '^save ' '${calls}'"
   _reset; export STRFRY_IMAGE="${ref}"; : > "${fake}/still-unnamed"
   _case 'save fails when its own copy does not bring the reference back' 1 save
+  _reset; export STRFRY_IMAGE="${ref}"; : > "${fake}/save-fails"
+  _case 'save fails when docker cannot save' 1 save
+  _reset; export STRFRY_IMAGE="${ref}"; : > "${fake}/rmi-fails"
+  _case 'save fails when the pulled image cannot be removed before the proof' 1 save
+  _reset; export STRFRY_IMAGE="${ref}"; echo stale > "${dir}/image.tar"; echo 3 > "${fake}/pull-fails"
+  _case 'save leaves no earlier copy behind when it fails' 1 save "[[ ! -e '${dir}/image.tar' ]]"
+  _reset; export STRFRY_IMAGE='dockurr/strfry@sha256:abc'
+  _case 'save carries no copy of a malformed digest reference' 0 save "[[ ! -s '${calls}' ]]" "[[ ! -e '${dir}/image.tar' ]]"
   _reset; export STRFRY_IMAGE='dockurr/strfry:latest'
   _case 'save carries no copy of a tag' 0 save \
     "[[ ! -s '${calls}' ]]" "[[ ! -e '${dir}/image.tar' ]]" "[[ \$(<'${dir}/image.ref') == 'dockurr/strfry:latest' ]]"
@@ -166,7 +186,18 @@ STUB
   _reset; _carried
   _case 'load names the image by its digest and requires the reference to resolve' 0 load \
     "grep -qx 'tag sha256:${ref##*:} dockurr/strfry:${LOCAL_TAG}' '${calls}'" \
-    "grep -qx 'image inspect ${ref}' '${calls}'"
+    "grep -qx 'image inspect ${ref}' '${calls}'" "grep -qx 'create --pull never ${ref}' '${calls}'" \
+    "grep -qx 'rm c0ffee' '${calls}'"
+  _reset; printf '%s\n' "dockurr/strfry:1.1.0@${ref##*@}" > "${dir}/image.ref"; : > "${dir}/image.tar"
+  _case 'load names a name:tag@digest reference by its name alone' 0 load \
+    "grep -qx 'tag sha256:${ref##*:} dockurr/strfry:${LOCAL_TAG}' '${calls}'"
+  _reset; printf '%s\n' "localhost:5000/strfry@${ref##*@}" > "${dir}/image.ref"; : > "${dir}/image.tar"
+  _case 'load keeps a registry port in the name' 0 load \
+    "grep -qx 'tag sha256:${ref##*:} localhost:5000/strfry:${LOCAL_TAG}' '${calls}'"
+  _reset; _carried; : > "${fake}/load-fails"
+  _case 'load fails when docker cannot load the copy' 1 load "! grep -q '^tag ' '${calls}'"
+  _reset; _carried; : > "${fake}/create-fails"
+  _case 'load fails when no container can be created from the copy' 1 load
   _reset; _carried; : > "${fake}/tag-fails"
   _case 'load fails when the loaded image is not the pinned content' 1 load
   _reset; _carried; : > "${fake}/still-unnamed"
@@ -180,8 +211,8 @@ STUB
   _reset
   _case 'load fails when nothing was fetched' 1 load "[[ ! -s '${calls}' ]]"
 
-  if (( failed > 0 || ran != 13 )); then
-    echo "relay-image.sh --self-test: FAILED (${failed} failed, ${ran} of 13 cases ran)" >&2
+  if (( failed > 0 || ran != 21 )); then
+    echo "relay-image.sh --self-test: FAILED (${failed} failed, ${ran} of 21 cases ran)" >&2
     return 2
   fi
   echo "relay-image.sh --self-test: all ${ran} cases passed"

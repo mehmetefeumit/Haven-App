@@ -184,9 +184,8 @@ jobs:
     # builds what ships, and what ships passes no define.
     runs-on: xcode-27
     # A hang otherwise holds the runner to GitHub's six-hour limit. The slowest
-    # of 65 green runs, 2026-12-09..17 (run 48724251991), took 15.8 min on a
-    # warm cache; 45 leaves room for a cold Rust and CocoaPods build, as the
-    # Android legs' cap does.
+    # of 211 green runs, 2026-11-08..12-17 (run 48995795404), took 17.9 min; 45
+    # is over twice that.
     timeout-minutes: 45
     defaults:
       run:

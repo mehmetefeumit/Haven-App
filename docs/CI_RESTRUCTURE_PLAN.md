@@ -489,6 +489,17 @@ jobs can read attempt 1's artifacts (phase 4); whether a loaded relay image
 answers to its digest (phase 0); the simulator reset commands on Xcode 27
 (phase 5).
 
+### 8.1 Phase 0 as built (2026-12-17)
+
+| Item | Built | Differs from the row above |
+|---|---|---|
+| Actions by SHA | all 371 `uses:` are a local path or a 40-hex commit with its release in a comment; `scripts/ci/check_actions_pinned.sh` holds it | `dtolnay/rust-toolchain` is pinned to its `master` branch with `toolchain: stable`: its `stable` branch is re-created at every Rust release, so a commit taken from it ends up on no branch. Dependabot will propose that pin's bumps one by one |
+| Relay image once per run | `relay-image.yml` pulls once, proves its saved copy, uploads `relay-image`; the 15 jobs that start strfry fetch and load it (`tooling/e2e/ci/relay-image.sh`); `scripts/ci/check_relay_image_once.sh` holds the wiring and one digest | the canary's answer (run 50147224156, Docker 29.4.2, containerd image store): a loaded image keeps the pinned digest as its id but not its repository name, so the load names it and requires `name@sha256:` to resolve. `start-strfry.sh` is unchanged and no image id is pinned. Neither candidate of A.3 as written; no GHCR copy. Each lane's job cap grew by the two step caps (5 min). One more workflow file |
+| Job timeouts | the 15 `ci.yml`-path jobs that had none, sized from the slowest green run of each since 2026-11-08 (211 to 352 runs a job) | 15, not 16. The ten uncapped jobs outside `ci.yml` (release, certificates, the AI reviews) are not capped: no measurements |
+| Prebuilt cargo-audit | `taiki-e/install-action`, `fallback: none` | not pinned to a version: it installs the newest release the pinned action revision knows (0.23.0 today), so it moves with that SHA. A hard pin would one day refuse a newer advisory-database format |
+| Coverage HTML | a failed render is a warning | as planned |
+| Second attempt for the Gradle-set download | **not built** | a `uses:` step cannot be retried without `continue-on-error`, which `check_gradle_build_hardened.sh` G5 forbids for good reason; the measured failures were slow transfers that ran past the 7-minute cap, not errors a retry wrapper can classify; and replacing the action with a scripted download in 17 steps changes a transport and a guard for 2 failures in 70 runs. Phase 4 removes this download from every lane that stops building |
+
 ## 9. Measures of success
 
 Recomputed from the Actions API with the same queries, re-run copies of jobs

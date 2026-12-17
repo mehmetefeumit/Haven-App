@@ -381,9 +381,9 @@ jobs:
     name: Flutter Coverage
     runs-on: ubuntu-latest
     # A hang otherwise holds the runner to GitHub's six-hour limit. The slowest
-    # of 68 green runs, 2026-12-09..17 (run 49695010238), took 12.8 min; 30 is
-    # over twice that.
-    timeout-minutes: 30
+    # of 296 green runs, 2026-11-08..12-17 (run 44503460373), took 16.6 min; 35
+    # is over twice that.
+    timeout-minutes: 35
     defaults:
       run:
         working-directory: haven

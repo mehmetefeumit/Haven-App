@@ -50,7 +50,7 @@ jobs:
     name: group input is known
     if: ${{ !contains(fromJSON('["all", "core", "suite", "tooling"]'), inputs.group) }}
     runs-on: ubuntu-latest
-    # One echo; the cap only bounds a runner that never starts it.
+    # One echo. The cap bounds a runner that stalls once it has the job.
     timeout-minutes: 5
     steps:
       - name: Refuse an unknown group
@@ -65,8 +65,8 @@ jobs:
     if: ${{ inputs.group == 'all' || inputs.group == 'core' }}
     runs-on: ubuntu-latest
     # A hang otherwise holds the runner to GitHub's six-hour limit. The slowest
-    # of 67 green runs, 2026-12-09..17 (run 49730357992), took 35.9 min; 75 is
-    # over twice that.
+    # of 294 green runs, 2026-11-08..12-17 (run 49730357992), took 35.9 min; 75
+    # is over twice that.
     timeout-minutes: 75
     defaults:
       run:
@@ -286,8 +286,8 @@ jobs:
     if: ${{ inputs.group == 'all' || inputs.group == 'core' }}
     runs-on: ubuntu-latest
     # A hang otherwise holds the runner to GitHub's six-hour limit. The slowest
-    # of 68 green runs, 2026-12-09..17 (run 48995544306), took 13.7 min; 30 is
-    # over twice that.
+    # of 306 green runs, 2026-11-08..12-17 (run 47675803254), took 14.2 min; 30
+    # is over twice that.
     timeout-minutes: 30
     defaults:
       run:
@@ -383,8 +383,8 @@ jobs:
     if: ${{ inputs.group == 'all' || inputs.group == 'core' }}
     runs-on: ubuntu-latest
     # A hang otherwise holds the runner to GitHub's six-hour limit. The slowest
-    # of 69 green runs, 2026-12-09..17 (run 48241812483), took 3.3 min on a warm
-    # cache; 20 leaves room for a cold one.
+    # of 331 green runs, 2026-11-08..12-17 (run 44493910305), took 4.6 min; 20
+    # is over four times that.
     timeout-minutes: 20
     defaults:
       run:
@@ -499,8 +499,8 @@ jobs:
     if: ${{ inputs.group == 'all' || inputs.group == 'core' }}
     runs-on: ubuntu-latest
     # A hang otherwise holds the runner to GitHub's six-hour limit. The slowest
-    # of 70 green runs, 2026-12-09..17 (run 49172560678), took 2.1 min on a warm
-    # cache; 15 leaves room for a cold one.
+    # of 335 green runs, 2026-11-08..12-17 (run 44811957518), took 2.4 min; 15
+    # is six times that.
     timeout-minutes: 15
     defaults:
       run:

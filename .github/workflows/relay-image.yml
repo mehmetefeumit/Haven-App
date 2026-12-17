@@ -16,9 +16,9 @@
 #
 # Failure is red, never a skip: the lanes that need this job are skipped, the
 # run fails, and each caller's `verdict` job fails with it
-# (scripts/ci/check_all_jobs_passed.sh). A human re-runs this job. It takes
-# under a minute beside the rust gate every lane already waits for, so it adds
-# no wall-clock.
+# (scripts/ci/check_all_jobs_passed.sh). A human re-runs this job. It took
+# under a minute in CI run 50147224156, beside jobs every such lane already
+# waits far longer for (the rust gate, the Gradle dependency set).
 #
 # ci.yml, e2e-nightly.yml and e2e-live-sync.yml call it.
 
@@ -57,3 +57,5 @@ jobs:
           retention-days: 7
           compression-level: 0
           if-no-files-found: error
+          # A re-run of this job replaces the copy, as the Gradle set's does.
+          overwrite: true
