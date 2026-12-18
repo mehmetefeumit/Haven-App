@@ -282,6 +282,12 @@ haven-local-relay = { path = "../tooling/e2e/local-relay" }
 # Enable test-utils feature for integration tests
 haven-core = { path = ".", features = ["test-utils"] }
 
+[build-dependencies]
+# Compiles `native/sqlite3_trace_v2.c` (`build.rs`): the tracer entry point
+# `-DSQLITE_OMIT_TRACE` removes, which MDK's store calls at every close. Every
+# root already locks it for libsqlite3-sys's own build: zero new crates.
+cc = "1"
+
 # MDK's SQLCipher 4.20 amalgamation (`mdk/Cargo.toml` `[patch.crates-io]`),
 # repeated here because a git dependent never inherits its patches; without it
 # the same libsqlite3-sys version resolves from crates.io with SQLCipher 4.19.
