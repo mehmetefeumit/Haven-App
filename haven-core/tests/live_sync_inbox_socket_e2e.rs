@@ -30,9 +30,9 @@ use haven_core::relay::live_sync::{CircleSpec, LiveSyncCore, LiveSyncEvent, Stop
 use haven_core::relay::recording_front::{Gate, RecordedFrame, RecordingFront};
 use haven_core::relay::RelayManager;
 use helpers::{assert_no_needles, assert_some_line_from, capture_haven_log_here, haven_core_lines};
-use nostr::{Event, EventBuilder, Keys, Kind, RelayUrl, Tag, Timestamp};
-use nostr_relay_builder::MockRelay;
-use nostr_sdk::Client;
+use nostr::prelude::{Event, EventBuilder, Keys, Kind, RelayUrl, Tag, Timestamp};
+use nostr_sdk::local_relay::MockRelay;
+use nostr_sdk::prelude::Client;
 use tempfile::TempDir;
 use tokio::sync::broadcast;
 

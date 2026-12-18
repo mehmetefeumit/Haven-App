@@ -65,11 +65,11 @@ use haven_core::relay::fanout::{
 use haven_core::relay::live_sync::group_cursor_stream;
 use haven_core::relay::maintenance::build_kp_maintenance_events;
 use haven_core::relay::{allow_ws_loopback_for_test, RelayError, RelayManager};
-use nostr::{Event, EventBuilder, JsonUtil as _, Keys, Kind, Tag, Timestamp};
-use nostr_relay_builder::prelude::{
-    BoxedFuture, MemoryDatabase, MemoryDatabaseOptions, NostrDatabase, PolicyResult, QueryPolicy,
-};
-use nostr_relay_builder::{LocalRelay, MockRelay, RelayBuilder};
+use nostr::prelude::{Event, EventBuilder, Keys, Kind, Tag, Timestamp};
+use nostr_memory::MemoryDatabase;
+use nostr_relay_builder::prelude::{BoxedFuture, MemoryDatabaseOptions, PolicyResult};
+use nostr_sdk::local_relay::{LocalRelay, MockRelay, QueryPolicy, RelayBuilder};
+use nostr_sdk::prelude::NostrDatabase;
 use tempfile::TempDir;
 
 /// Alice (admin) + Bob as real co-members, each with their own MLS store, with
@@ -712,14 +712,15 @@ async fn one_undecryptable_envelope_cannot_pin_the_cursor() {
     // A well-formed, correctly-addressed `kind:445` that no group key can open:
     // exactly what a hostile or confused relay can inject into the window.
     let junk_secs = chrono::Utc::now().timestamp() - 3600;
-    let junk = nostr::EventBuilder::new(nostr::Kind::Custom(445), "opaque-ciphertext")
-        .tags([nostr::Tag::custom(
-            nostr::TagKind::SingleLetter(nostr::SingleLetterTag::lowercase(nostr::Alphabet::H)),
-            [hex_gid],
-        )])
-        .custom_created_at(Timestamp::from(u64::try_from(junk_secs).unwrap()))
-        .sign_with_keys(&Keys::generate())
-        .expect("sign junk 445");
+    let junk =
+        nostr::prelude::EventBuilder::new(nostr::prelude::Kind::Custom(445), "opaque-ciphertext")
+            .tags([nostr::prelude::Tag::custom(
+                nostr::TagKind::SingleLetter(nostr::SingleLetterTag::lowercase(nostr::Alphabet::H)),
+                [hex_gid],
+            )])
+            .custom_created_at(Timestamp::from(u64::try_from(junk_secs).unwrap()))
+            .sign_with_keys(&Keys::generate())
+            .expect("sign junk 445");
     relay_mgr
         .publish_event(&junk, std::slice::from_ref(&url))
         .await
@@ -1515,7 +1516,7 @@ async fn a_chase_page_that_is_never_served_holds_the_cursor() {
     impl QueryPolicy for RefuseChasePages {
         fn admit_query<'a>(
             &'a self,
-            query: &'a nostr::Filter,
+            query: &'a nostr::prelude::Filter,
             _addr: &'a std::net::SocketAddr,
         ) -> BoxedFuture<'a, PolicyResult> {
             Box::pin(async move {
@@ -1811,7 +1812,7 @@ async fn a_short_page_is_only_drained_when_the_relay_said_so() {
     let window = unparseable_window(&h, 4, chrono::Utc::now().timestamp() - 60);
     relay.seed(&window).await;
 
-    let filter = nostr::Filter::new()
+    let filter = nostr::prelude::Filter::new()
         .kind(Kind::Custom(445))
         .custom_tag(nostr::SingleLetterTag::lowercase(nostr::Alphabet::H), h)
         .limit(500);
@@ -1894,7 +1895,7 @@ async fn a_relay_that_overruns_the_req_limit_is_capped_and_not_called_finished()
         .await;
 
     let asked_for = 4;
-    let filter = nostr::Filter::new()
+    let filter = nostr::prelude::Filter::new()
         .kind(Kind::Custom(445))
         .custom_tag(nostr::SingleLetterTag::lowercase(nostr::Alphabet::H), h)
         .limit(asked_for);
@@ -1951,7 +1952,7 @@ async fn an_eose_for_another_subscription_does_not_finish_this_read() {
     let window = unparseable_window(&h, 4, chrono::Utc::now().timestamp() - 60);
     relay.seed(&window).await;
 
-    let filter = nostr::Filter::new()
+    let filter = nostr::prelude::Filter::new()
         .kind(Kind::Custom(445))
         .custom_tag(nostr::SingleLetterTag::lowercase(nostr::Alphabet::H), h)
         .limit(500);
@@ -1997,7 +1998,7 @@ async fn a_page_is_ordered_by_this_device_and_not_by_the_relay() {
         ))
         .await;
 
-    let filter = nostr::Filter::new()
+    let filter = nostr::prelude::Filter::new()
         .kind(Kind::Custom(445))
         .custom_tag(nostr::SingleLetterTag::lowercase(nostr::Alphabet::H), h)
         .limit(500);
@@ -2060,7 +2061,7 @@ async fn a_read_that_gives_up_early_closes_its_own_req() {
         ))
         .await;
 
-    let filter = nostr::Filter::new()
+    let filter = nostr::prelude::Filter::new()
         .kind(Kind::Custom(445))
         .custom_tag(nostr::SingleLetterTag::lowercase(nostr::Alphabet::H), h)
         .limit(4);
@@ -2301,7 +2302,7 @@ async fn a_relay_that_answers_only_a_later_page_cannot_complete_the_window() {
     impl QueryPolicy for RefuseTheFirstPage {
         fn admit_query<'a>(
             &'a self,
-            query: &'a nostr::Filter,
+            query: &'a nostr::prelude::Filter,
             _addr: &'a std::net::SocketAddr,
         ) -> BoxedFuture<'a, PolicyResult> {
             Box::pin(async move {
@@ -2588,7 +2589,7 @@ struct DelayEveryQuery {
 impl QueryPolicy for DelayEveryQuery {
     fn admit_query<'a>(
         &'a self,
-        _query: &'a nostr::Filter,
+        _query: &'a nostr::prelude::Filter,
         _addr: &'a std::net::SocketAddr,
     ) -> BoxedFuture<'a, PolicyResult> {
         Box::pin(async move {
@@ -3472,7 +3473,7 @@ async fn the_wake_sweep_leaves_the_leave_for_the_first_full_advance() {
 
     let stored = relay_mgr
         .fetch_events(
-            nostr::Filter::new().kind(Kind::Custom(445)),
+            nostr::prelude::Filter::new().kind(Kind::Custom(445)),
             std::slice::from_ref(&relay.url),
             None,
         )
@@ -3633,7 +3634,7 @@ impl UnrecordedPublisher for Ladder {
     fn publish_authenticated<'a>(
         &'a self,
         _signer: std::sync::Arc<haven_core::relay::nip42::Nip42Signer>,
-        _event: &'a nostr::Event,
+        _event: &'a nostr::prelude::Event,
         _relay: &'a str,
     ) -> std::pin::Pin<
         Box<
@@ -3850,7 +3851,7 @@ async fn the_foreground_sweep_sends_an_owed_removal_through_the_apps_own_transpo
     );
     let held = relay_mgr
         .fetch_events(
-            nostr::Filter::new().kind(Kind::Custom(445)),
+            nostr::prelude::Filter::new().kind(Kind::Custom(445)),
             std::slice::from_ref(&url),
             None,
         )
@@ -4369,7 +4370,7 @@ impl AskedFilters {
 impl QueryPolicy for AskedFilters {
     fn admit_query<'a>(
         &'a self,
-        query: &'a nostr::Filter,
+        query: &'a nostr::prelude::Filter,
         _addr: &'a std::net::SocketAddr,
     ) -> BoxedFuture<'a, PolicyResult> {
         self.0
@@ -4663,8 +4664,8 @@ async fn a_history_range_never_tells_a_relay_the_circle_left_its_new_id() {
         .expect("bob applies the rotation");
     left_asked.forget();
     new_asked.forget();
-    let refused: Vec<nostr::EventId> = (0..=MAX_REFUSED_IDS_PER_GROUP)
-        .map(|_| nostr::EventId::from_byte_array(rand::random()))
+    let refused: Vec<nostr::prelude::EventId> = (0..=MAX_REFUSED_IDS_PER_GROUP)
+        .map(|_| nostr::prelude::EventId::from_byte_array(rand::random()))
         .collect();
     fx.bob
         .session()
@@ -4893,7 +4894,7 @@ async fn a_capped_answer_never_completes_the_window() {
             fx.nostr_group_id,
             &capped
                 .iter()
-                .map(|id| (nostr::EventId::from_byte_array(*id), now))
+                .map(|id| (nostr::prelude::EventId::from_byte_array(*id), now))
                 .collect::<Vec<_>>(),
         )
         .await;

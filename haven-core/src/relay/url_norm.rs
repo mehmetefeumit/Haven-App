@@ -15,7 +15,7 @@
 //! produces byte-identical output, because it calls [`canonicalize`] for the
 //! final form.
 
-use nostr::RelayUrl;
+use nostr::prelude::RelayUrl;
 
 /// Whether Haven may open a socket to `url`, or name it to another client:
 /// `wss`, or — in a debug build with the loopback opt-in armed — plaintext `ws`

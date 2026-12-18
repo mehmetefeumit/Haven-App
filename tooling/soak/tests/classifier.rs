@@ -76,12 +76,11 @@ use haven_soak::rig::{
     install_process_globals, poll_until, CircleTag, DeviceTag, PublishVerdict, RelayPlane,
     RelayTag, RigError, SimCircle, SimDevice, Step,
 };
+use nostr::prelude::{Event, EventBuilder, EventId, Keys, Kind, SingleLetterTag, Tag, Timestamp};
 use nostr::util::BoxedFuture;
-use nostr::{
-    Alphabet, Event, EventBuilder, EventId, Keys, Kind, SingleLetterTag, Tag, TagKind, Timestamp,
-};
-use nostr_relay_builder::builder::{PolicyResult, WritePolicy};
-use nostr_relay_builder::{LocalRelay, RelayBuilder};
+use nostr::{Alphabet, TagKind};
+use nostr_relay_builder::builder::PolicyResult;
+use nostr_sdk::local_relay::{LocalRelay, RelayBuilder, WritePolicy};
 
 // ── A fault-free relay plane ────────────────────────────────────────────────
 

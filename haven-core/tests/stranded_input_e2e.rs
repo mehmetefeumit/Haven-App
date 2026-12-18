@@ -108,7 +108,7 @@ async fn sealed_at(
     group: &GroupId,
     latitude: f64,
     timestamp: chrono::DateTime<chrono::Utc>,
-) -> nostr::Event {
+) -> nostr::prelude::Event {
     let mut location = haven_core::location::LocationMessage::new(latitude, 2.0);
     location.timestamp = timestamp;
     sender
@@ -474,7 +474,7 @@ async fn seal_or_deferral(
     member: &CircleMember,
     group: &GroupId,
     latitude: f64,
-) -> Option<nostr::Event> {
+) -> Option<nostr::prelude::Event> {
     let sealed = member
         .circle
         .seal_location_for_test(
@@ -592,7 +592,8 @@ async fn an_outsiders_flood_cannot_keep_a_stranded_removal_from_being_handed_bac
              unread input: an outsider keeps a note standing for as long as it likes",
         );
         let mut owed = admin.session().refused_redeliveries(&group, usize::MAX);
-        let mut refused: Vec<nostr::EventId> = forged.iter().map(|event| event.id).collect();
+        let mut refused: Vec<nostr::prelude::EventId> =
+            forged.iter().map(|event| event.id).collect();
         owed.sort_unstable();
         refused.sort_unstable();
         assert!(
@@ -780,8 +781,6 @@ async fn past_the_cap_nothing_more_is_taken_over_and_the_circles_calls_wait() {
 /// would leave the cap full for good.
 #[tokio::test]
 async fn a_stop_at_the_cap_does_not_keep_what_the_engine_erred_on_from_being_tried() {
-    use nostr::JsonUtil as _;
-
     let (admin, others, group, source, parked) = fixes_stranded_by_a_confirm(3).await;
     let damaged = [0x5a_u8; 32];
     let keep = |seq: i64, id: &[u8], event: String| {
@@ -814,7 +813,7 @@ async fn a_stop_at_the_cap_does_not_keep_what_the_engine_erred_on_from_being_tri
     // `assert!`, not `assert_eq!`: an id is never formatted (Security Rule 15).
     assert!(
         admin.session().refused_redeliveries(&group, 8)
-            == [nostr::EventId::from_byte_array(damaged)],
+            == [nostr::prelude::EventId::from_byte_array(damaged)],
         "an entry that could be handed back to nobody ended without its id being owed a refetch",
     );
 
@@ -1665,7 +1664,7 @@ async fn a_stranded_events_redelivery_on_the_live_plane_is_reported_stranded_not
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stranded_event_a_relay_serves_again_is_tallied_stranded_by_the_sweep() {
     let _ = allow_ws_loopback_for_test();
-    let relay = nostr_relay_builder::MockRelay::run()
+    let relay = nostr_sdk::local_relay::MockRelay::run()
         .await
         .expect("an in-process relay");
     let url = relay.url().await.to_string();
@@ -2143,8 +2142,6 @@ async fn a_handed_back_event_the_engine_has_no_room_for_ends_and_is_owed_its_ref
 /// back in its place, once, behind the rows the engine has not yet seen.
 #[tokio::test]
 async fn a_row_whose_event_haven_already_keeps_is_released_and_its_copy_handed_back_once() {
-    use nostr::JsonUtil as _;
-
     let (admin, others, group, _source, parked) = fixes_stranded_by_a_confirm(2).await;
     circle_store(&admin)
         .execute(

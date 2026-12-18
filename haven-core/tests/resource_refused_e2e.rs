@@ -37,11 +37,11 @@ use haven_core::relay::live_sync::{
 };
 use haven_core::relay::maintenance::build_kp_maintenance_events;
 use haven_core::relay::{allow_ws_loopback_for_test, RelayManager};
-use nostr::{Event, EventBuilder, EventId, Keys, Kind, Tag, TagKind, Timestamp};
-use nostr_relay_builder::prelude::{
-    BoxedFuture, MemoryDatabase, MemoryDatabaseOptions, PolicyResult, QueryPolicy,
-};
-use nostr_relay_builder::{LocalRelay, MockRelay, RelayBuilder};
+use nostr::prelude::{Event, EventBuilder, EventId, Keys, Kind, Tag, Timestamp};
+use nostr::TagKind;
+use nostr_memory::MemoryDatabase;
+use nostr_relay_builder::prelude::{BoxedFuture, MemoryDatabaseOptions, PolicyResult};
+use nostr_sdk::local_relay::{LocalRelay, MockRelay, QueryPolicy, RelayBuilder};
 use rand::RngCore;
 use tempfile::TempDir;
 
@@ -328,7 +328,7 @@ impl haven_core::relay::fanout::UnrecordedPublisher for Nobody {
     fn publish_authenticated<'a>(
         &'a self,
         _signer: std::sync::Arc<haven_core::relay::nip42::Nip42Signer>,
-        _event: &'a nostr::Event,
+        _event: &'a nostr::prelude::Event,
         _relay: &'a str,
     ) -> std::pin::Pin<
         Box<
@@ -537,7 +537,7 @@ impl IdsAsked {
 impl QueryPolicy for IdsAsked {
     fn admit_query<'a>(
         &'a self,
-        query: &'a nostr::Filter,
+        query: &'a nostr::prelude::Filter,
         _addr: &'a std::net::SocketAddr,
     ) -> BoxedFuture<'a, PolicyResult> {
         Box::pin(async move {
@@ -1443,7 +1443,7 @@ struct WindowWithheld;
 impl QueryPolicy for WindowWithheld {
     fn admit_query<'a>(
         &'a self,
-        query: &'a nostr::Filter,
+        query: &'a nostr::prelude::Filter,
         _addr: &'a std::net::SocketAddr,
     ) -> BoxedFuture<'a, PolicyResult> {
         Box::pin(async move {
@@ -1477,7 +1477,7 @@ impl std::fmt::Debug for RefusalDuringRangePass {
 impl QueryPolicy for RefusalDuringRangePass {
     fn admit_query<'a>(
         &'a self,
-        query: &'a nostr::Filter,
+        query: &'a nostr::prelude::Filter,
         _addr: &'a std::net::SocketAddr,
     ) -> BoxedFuture<'a, PolicyResult> {
         Box::pin(async move {
@@ -1894,7 +1894,7 @@ type ByIdAsk = (Vec<EventId>, bool);
 impl QueryPolicy for ByIdAsks {
     fn admit_query<'a>(
         &'a self,
-        query: &'a nostr::Filter,
+        query: &'a nostr::prelude::Filter,
         _addr: &'a std::net::SocketAddr,
     ) -> BoxedFuture<'a, PolicyResult> {
         Box::pin(async move {
@@ -1950,12 +1950,10 @@ async fn a_reconciled_event_the_engine_refuses_is_owed_by_id_and_never_recorded(
             .unwrap()
     }));
     for event in &seeded {
-        assert!(
-            nostr_relay_builder::prelude::NostrDatabase::save_event(&db, event)
-                .await
-                .expect("seed")
-                .is_success()
-        );
+        assert!(nostr_sdk::prelude::NostrDatabase::save_event(&db, event)
+            .await
+            .expect("seed")
+            .is_success());
     }
     while u64::try_from(now_secs()).unwrap() <= above {
         tokio::time::sleep(Duration::from_millis(20)).await;

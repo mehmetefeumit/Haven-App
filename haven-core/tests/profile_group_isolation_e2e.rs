@@ -18,10 +18,11 @@ use haven_core::profile::{
     build_metadata_event, fetch_profiles_assigned, AssignedFetch, ProfileMetadata, ProfileRelaySalt,
 };
 use haven_core::relay::{allow_ws_loopback_for_test, RelayManager};
-use nostr::{JsonUtil, Keys, Metadata, PublicKey};
-use nostr_relay_builder::builder::{RelayBuilder, RelayBuilderNip42, RelayBuilderNip42Mode};
-use nostr_relay_builder::{LocalRelay, MockRelay};
-use nostr_sdk::Client;
+use nostr::prelude::{Keys, Metadata, PublicKey};
+use nostr_sdk::local_relay::{
+    LocalRelay, MockRelay, RelayBuilder, RelayBuilderNip42, RelayBuilderNip42Mode,
+};
+use nostr_sdk::prelude::Client;
 
 const NOW: i64 = 1_700_000_000;
 

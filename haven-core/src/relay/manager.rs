@@ -17,18 +17,19 @@ use cgka_traits::app_components::{is_loopback_host, is_public_ip};
 use cgka_traits::TransportEndpoint;
 use nostr::message::MachineReadablePrefix;
 #[cfg(debug_assertions)]
-use nostr::Url;
-use nostr::{
+use nostr::prelude::Url;
+use nostr::prelude::{
     ClientMessage, Event, EventId, Filter, Kind, PublicKey, RelayMessage, RelayUrl, SubscriptionId,
     Timestamp,
 };
-use nostr_sdk::pool::relay::{RelayNotification, RelayServiceFlags, ReqExitPolicy};
+use nostr_sdk::pool::relay::RelayServiceFlags;
+use nostr_sdk::prelude::{RelayNotification, ReqExitPolicy};
 // The pool's own per-socket status, aliased because `super::types` exports a
 // Haven `RelayStatus` of its own (the UI-facing one).
-use nostr_sdk::RelayStatus as PoolRelayStatus;
-use nostr_sdk::{
-    Client, ClientOptions, Relay, RelayOptions, SubscribeAutoCloseOptions, SubscribeOptions,
+use nostr_sdk::prelude::{
+    Client, Relay, RelayOptions, RelayStatus as PoolRelayStatus, SubscribeAutoCloseOptions,
 };
+use nostr_sdk::{ClientOptions, SubscribeOptions};
 use transport_nostr_adapter::{NostrRelayClient, NostrSdkRelayClient};
 use url::Host;
 
@@ -665,7 +666,7 @@ pub struct RelayManager {
 type SecondsClock = Arc<dyn Fn() -> u64 + Send + Sync>;
 
 fn device_clock() -> SecondsClock {
-    Arc::new(|| nostr::Timestamp::now().as_secs())
+    Arc::new(|| nostr::prelude::Timestamp::now().as_secs())
 }
 
 /// How long ago `event` was signed by `clock`, read each time it is asked.
@@ -1087,7 +1088,7 @@ impl RelayManager {
     fn publish_result(
         event: &Event,
         sent: Result<
-            Result<nostr_sdk::pool::Output<EventId>, nostr_sdk::client::Error>,
+            Result<nostr_sdk::prelude::Output<EventId>, nostr_sdk::prelude::Error>,
             tokio::time::error::Elapsed,
         >,
     ) -> RelayResult<PublishResult> {
@@ -1681,7 +1682,7 @@ impl RelayManager {
     /// Extracts the dialable relay URLs from `"relay"` tags — the
     /// `["relay", "<url>"]` format of the kind-10050 inbox list — capped: see
     /// [`retain_dialable_foreign_relays`].
-    fn extract_relay_tag_urls(tags: &nostr::Tags) -> Vec<String> {
+    fn extract_relay_tag_urls(tags: &nostr::prelude::Tags) -> Vec<String> {
         retain_dialable_foreign_relays(tags.iter().filter_map(|tag| {
             let values = tag.as_slice();
             (values.len() >= 2 && values[0] == "relay").then(|| values[1].as_str())
@@ -1731,7 +1732,7 @@ impl RelayManager {
     /// - "write" only → exclude (recipient doesn't read here)
     ///
     /// Kept only if dialable, and capped: see [`retain_dialable_foreign_relays`].
-    fn extract_nip65_read_relays(tags: &nostr::Tags) -> Vec<String> {
+    fn extract_nip65_read_relays(tags: &nostr::prelude::Tags) -> Vec<String> {
         retain_dialable_foreign_relays(tags.iter().filter_map(|tag| {
             let values = tag.as_slice();
             let write_only = values.len() >= 3 && values[2] == "write";
@@ -1750,7 +1751,7 @@ impl RelayManager {
     /// Kept only if dialable, and capped: see [`retain_dialable_foreign_relays`].
     /// This is the set another user's `KeyPackage` is fetched from (Marmot
     /// `transports/nostr.md:297-302`).
-    pub(crate) fn extract_nip65_write_relays(tags: &nostr::Tags) -> Vec<String> {
+    pub(crate) fn extract_nip65_write_relays(tags: &nostr::prelude::Tags) -> Vec<String> {
         retain_dialable_foreign_relays(tags.iter().filter_map(|tag| {
             let values = tag.as_slice();
             let read_only = values.len() >= 3 && values[2] == "read";
@@ -2438,11 +2439,11 @@ impl RelayManager {
             &[hex::encode(routing_id)],
             i64::try_from(since).unwrap_or(0),
         )
-        .until(nostr::Timestamp::from(until))
+        .until(nostr::prelude::Timestamp::from(until))
         .limit(NEG_SET_LIMIT);
-        let options = nostr_sdk::SyncOptions::new()
+        let options = nostr_sdk::prelude::SyncOptions::new()
             .initial_timeout(NEG_NEGOTIATION_WAIT)
-            .direction(nostr_sdk::SyncDirection::Down)
+            .direction(nostr_sdk::prelude::SyncDirection::Down)
             .dry_run();
         let synced = tokio::time::timeout_at(
             ends,
@@ -2653,9 +2654,9 @@ impl RelayManager {
                 Ok(
                     RelayNotification::RelayStatus {
                         status:
-                            nostr_sdk::RelayStatus::Disconnected
+                            nostr_sdk::prelude::RelayStatus::Disconnected
                             | nostr_sdk::RelayStatus::Terminated
-                            | nostr_sdk::RelayStatus::Banned,
+                            | nostr_sdk::prelude::RelayStatus::Banned,
                     }
                     | RelayNotification::Shutdown,
                 )
@@ -3355,8 +3356,8 @@ pub const fn ws_loopback_allowed_for_test(_relay: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use nostr_relay_builder::prelude::{BoxedFuture, PolicyResult, QueryPolicy};
-    use nostr_relay_builder::{LocalRelay, RelayBuilder};
+    use nostr_relay_builder::prelude::{BoxedFuture, PolicyResult};
+    use nostr_sdk::local_relay::{LocalRelay, QueryPolicy, RelayBuilder};
 
     use super::*;
     use crate::nostr::mls::SessionManager;
@@ -3658,7 +3659,7 @@ mod tests {
 
     fn dummy_publish_result(accepted: bool) -> PublishResult {
         PublishResult {
-            event_id: nostr::EventId::from_slice(&[0u8; 32]).expect("32-byte id"),
+            event_id: nostr::prelude::EventId::from_slice(&[0u8; 32]).expect("32-byte id"),
             accepted_by: if accepted {
                 vec!["wss://relay.example.com".to_string()]
             } else {
@@ -3782,7 +3783,7 @@ mod tests {
     /// A no-acceptance result whose relays all rejected with `reason`.
     fn rejected_publish_result(reasons: &[&str]) -> PublishResult {
         PublishResult {
-            event_id: nostr::EventId::from_slice(&[0u8; 32]).expect("32-byte id"),
+            event_id: nostr::prelude::EventId::from_slice(&[0u8; 32]).expect("32-byte id"),
             accepted_by: vec![],
             rejected_by: reasons
                 .iter()
@@ -4022,7 +4023,7 @@ mod tests {
     /// One relay's clock complaint, plus optionally one relay that said nothing.
     fn clock_rejection_harvest(with_a_silent_relay: bool) -> PublishResult {
         PublishResult {
-            event_id: nostr::EventId::from_slice(&[0u8; 32]).expect("32-byte id"),
+            event_id: nostr::prelude::EventId::from_slice(&[0u8; 32]).expect("32-byte id"),
             accepted_by: vec![],
             rejected_by: vec![(
                 "wss://answered.example.com".to_string(),
@@ -4082,7 +4083,7 @@ mod tests {
         // that is how the caller learns the edit is only partially covered and
         // must stay pending.
         let harvest = PublishResult {
-            event_id: nostr::EventId::from_slice(&[0u8; 32]).expect("32-byte id"),
+            event_id: nostr::prelude::EventId::from_slice(&[0u8; 32]).expect("32-byte id"),
             accepted_by: vec!["wss://took-it.example.com".to_string()],
             rejected_by: vec![(
                 "wss://refused.example.com".to_string(),
@@ -4116,7 +4117,7 @@ mod tests {
     #[tokio::test]
     async fn profile_publish_fails_when_no_relay_accepted() {
         let harvest = PublishResult {
-            event_id: nostr::EventId::from_slice(&[0u8; 32]).expect("32-byte id"),
+            event_id: nostr::prelude::EventId::from_slice(&[0u8; 32]).expect("32-byte id"),
             accepted_by: vec![],
             rejected_by: vec![(
                 "wss://refused.example.com".to_string(),
@@ -4223,12 +4224,12 @@ mod tests {
         // the production 6 s) so the test spends only the connection timeout the
         // wedged socket forces, and no wall-clock assertion depends on either.
         let _ = allow_ws_loopback_for_test();
-        let alpha = nostr_relay_builder::prelude::LocalRelay::new(
-            nostr_relay_builder::prelude::RelayBuilder::default(),
+        let alpha = nostr_sdk::local_relay::LocalRelay::new(
+            nostr_sdk::local_relay::RelayBuilder::default(),
         );
         alpha.run().await.expect("local relay alpha runs");
-        let beta = nostr_relay_builder::prelude::LocalRelay::new(
-            nostr_relay_builder::prelude::RelayBuilder::default(),
+        let beta = nostr_sdk::local_relay::LocalRelay::new(
+            nostr_sdk::local_relay::RelayBuilder::default(),
         );
         beta.run().await.expect("local relay beta runs");
 
@@ -4239,8 +4240,8 @@ mod tests {
         ])
         .expect("ws:// loopback urls validate with the opt-in installed");
 
-        let event = nostr::EventBuilder::new(Kind::TextNote, "harvest me")
-            .sign_with_keys(&nostr::Keys::generate())
+        let event = nostr::prelude::EventBuilder::new(Kind::TextNote, "harvest me")
+            .sign_with_keys(&nostr::prelude::Keys::generate())
             .expect("sign");
 
         let manager = RelayManager::new();
@@ -4271,12 +4272,12 @@ mod tests {
     // ------------------------------------------------------------------
 
     /// Helper to build a `Tags` from a vec of parsed tags.
-    fn make_tags(tag_data: Vec<Vec<&str>>) -> nostr::Tags {
-        let tags: Vec<nostr::Tag> = tag_data
+    fn make_tags(tag_data: Vec<Vec<&str>>) -> nostr::prelude::Tags {
+        let tags: Vec<nostr::prelude::Tag> = tag_data
             .into_iter()
-            .map(|t| nostr::Tag::parse(t).expect("should parse tag"))
+            .map(|t| nostr::prelude::Tag::parse(t).expect("should parse tag"))
             .collect();
-        nostr::Tags::from_list(tags)
+        nostr::prelude::Tags::from_list(tags)
     }
 
     #[test]
@@ -4327,7 +4328,7 @@ mod tests {
 
     #[test]
     fn nip65_empty_tags_returns_empty() {
-        let tags = nostr::Tags::from_list(vec![]);
+        let tags = nostr::prelude::Tags::from_list(vec![]);
         let relays = RelayManager::extract_nip65_read_relays(&tags);
         assert!(relays.is_empty());
     }
@@ -4395,7 +4396,7 @@ mod tests {
 
     #[test]
     fn nip65_write_empty_tags_returns_empty() {
-        let tags = nostr::Tags::from_list(vec![]);
+        let tags = nostr::prelude::Tags::from_list(vec![]);
         let relays = RelayManager::extract_nip65_write_relays(&tags);
         assert!(relays.is_empty());
     }
@@ -4447,7 +4448,7 @@ mod tests {
 
     #[test]
     fn relay_tag_empty_returns_empty() {
-        let tags = nostr::Tags::from_list(vec![]);
+        let tags = nostr::prelude::Tags::from_list(vec![]);
         let relays = RelayManager::extract_relay_tag_urls(&tags);
         assert!(relays.is_empty());
     }
@@ -4555,7 +4556,7 @@ mod tests {
 
     /// A real, valid kind-30443 of `keys`'s account in slot `d`: a package its
     /// own session minted, tagged by the production builder.
-    async fn published_key_package(keys: &nostr::Keys, d: &str) -> Event {
+    async fn published_key_package(keys: &nostr::prelude::Keys, d: &str) -> Event {
         let dir = tempfile::TempDir::new().expect("temp dir");
         let session = SessionManager::new_unencrypted(dir.path(), keys).expect("session");
         crate::relay::maintenance::build_kp_maintenance_events(
@@ -4572,10 +4573,15 @@ mod tests {
 
     /// `event` re-signed by `keys` as `kind` at `created_at_secs`, tags and
     /// content untouched.
-    fn restamped(keys: &nostr::Keys, event: &Event, kind: Kind, created_at_secs: u64) -> Event {
-        nostr::EventBuilder::new(kind, event.content.clone())
+    fn restamped(
+        keys: &nostr::prelude::Keys,
+        event: &Event,
+        kind: Kind,
+        created_at_secs: u64,
+    ) -> Event {
+        nostr::prelude::EventBuilder::new(kind, event.content.clone())
             .tags(event.tags.clone())
-            .custom_created_at(nostr::Timestamp::from_secs(created_at_secs))
+            .custom_created_at(nostr::prelude::Timestamp::from_secs(created_at_secs))
             .sign_with_keys(keys)
             .expect("event signing must succeed for tests")
     }
@@ -4693,13 +4699,13 @@ mod tests {
 
     #[test]
     fn pick_keypackage_returns_none_for_empty_input() {
-        let account = nostr::Keys::generate().public_key();
+        let account = nostr::prelude::Keys::generate().public_key();
         assert!(RelayManager::pick_keypackage_from_events(&account, vec![], None).is_none());
     }
 
     #[tokio::test]
     async fn pick_keypackage_prefers_30443_over_443_even_when_443_is_newer() {
-        let keys = nostr::Keys::generate();
+        let keys = nostr::prelude::Keys::generate();
         let kp = published_key_package(&keys, &slot(1)).await;
         let canonical_old = restamped(&keys, &kp, Kind::Custom(30443), 1_000);
         let legacy_new = restamped(&keys, &kp, Kind::MlsKeyPackage, 9_000);
@@ -4713,7 +4719,7 @@ mod tests {
     /// Within one slot the newest event is the slot (`transports/nostr.md:304-307`).
     #[tokio::test]
     async fn pick_keypackage_picks_the_newest_event_of_a_slot() {
-        let keys = nostr::Keys::generate();
+        let keys = nostr::prelude::Keys::generate();
         let kp = published_key_package(&keys, &slot(1)).await;
         let old = restamped(&keys, &kp, Kind::Custom(30443), 1_000);
         let new = restamped(&keys, &kp, Kind::Custom(30443), 5_000);
@@ -4728,7 +4734,7 @@ mod tests {
     /// older one may name material its owner already deleted.
     #[tokio::test]
     async fn an_invalid_newest_event_never_revives_the_one_it_replaced() {
-        let keys = nostr::Keys::generate();
+        let keys = nostr::prelude::Keys::generate();
         let kp = published_key_package(&keys, &slot(1)).await;
         let valid_old = restamped(&keys, &kp, Kind::Custom(30443), 1_000);
         let mut hollow = kp;
@@ -4742,7 +4748,7 @@ mod tests {
     /// them the choice of package.
     #[tokio::test]
     async fn pick_keypackage_breaks_a_timestamp_tie_by_the_lower_id_in_any_order() {
-        let keys = nostr::Keys::generate();
+        let keys = nostr::prelude::Keys::generate();
         let (first, second) = (
             published_key_package(&keys, &slot(1)).await,
             published_key_package(&keys, &slot(1)).await,
@@ -4762,7 +4768,7 @@ mod tests {
         // A 443-only result (un-migrated member) is NOT usable — a 443
         // KeyPackage cannot be processed by the engine, so selection must
         // resolve to None rather than return an unprocessable KP.
-        let keys = nostr::Keys::generate();
+        let keys = nostr::prelude::Keys::generate();
         let kp = published_key_package(&keys, &slot(1)).await;
         let legacy = restamped(&keys, &kp, Kind::MlsKeyPackage, 1_000);
 
@@ -4775,7 +4781,7 @@ mod tests {
 
     #[tokio::test]
     async fn pick_keypackage_ignores_unrelated_kinds() {
-        let keys = nostr::Keys::generate();
+        let keys = nostr::prelude::Keys::generate();
         let kp = published_key_package(&keys, &slot(1)).await;
         let unrelated = restamped(&keys, &kp, Kind::TextNote, 9_000);
 
@@ -4789,7 +4795,7 @@ mod tests {
     /// Content that is no `KeyPackage` is no candidate, however it is signed.
     #[tokio::test]
     async fn pick_keypackage_ignores_a_30443_that_carries_no_key_package() {
-        let keys = nostr::Keys::generate();
+        let keys = nostr::prelude::Keys::generate();
         let mut hollow = published_key_package(&keys, &slot(1)).await;
         hollow.content = String::new();
         let hollow = restamped(&keys, &hollow, Kind::Custom(30443), 9_000);
@@ -4805,7 +4811,7 @@ mod tests {
     /// in any arrival order.
     #[tokio::test]
     async fn across_slots_the_fresher_package_wins_then_the_lower_ref() {
-        let keys = nostr::Keys::generate();
+        let keys = nostr::prelude::Keys::generate();
         let one = published_key_package(&keys, &slot(1)).await;
         let two = published_key_package(&keys, &slot(2)).await;
 
@@ -4846,11 +4852,11 @@ mod tests {
 
     /// `event` as another app would have published it: the same package and
     /// tags plus that app's `client` label, signed at `created_at_secs`.
-    fn client_tagged(keys: &nostr::Keys, event: &Event, created_at_secs: u64) -> Event {
+    fn client_tagged(keys: &nostr::prelude::Keys, event: &Event, created_at_secs: u64) -> Event {
         let mut labelled = event.clone();
         labelled
             .tags
-            .push(nostr::Tag::parse(["client", "another-app"]).expect("tag"));
+            .push(nostr::prelude::Tag::parse(["client", "another-app"]).expect("tag"));
         restamped(keys, &labelled, Kind::Custom(30443), created_at_secs)
     }
 
@@ -4859,7 +4865,7 @@ mod tests {
     /// fresher the labelled one is, and whichever the relay answers first.
     #[tokio::test]
     async fn an_unlabelled_package_is_preferred_to_a_fresher_one_another_app_labelled() {
-        let keys = nostr::Keys::generate();
+        let keys = nostr::prelude::Keys::generate();
         let own = published_key_package(&keys, &slot(1)).await;
         let foreign = published_key_package(&keys, &slot(2)).await;
 
@@ -4879,7 +4885,7 @@ mod tests {
     /// An account that only uses another app stays invitable.
     #[tokio::test]
     async fn a_labelled_package_is_selected_when_it_is_the_only_one() {
-        let keys = nostr::Keys::generate();
+        let keys = nostr::prelude::Keys::generate();
         let foreign = published_key_package(&keys, &slot(1)).await;
         let labelled = client_tagged(&keys, &foreign, 9_000);
         assert_eq!(
@@ -4892,7 +4898,7 @@ mod tests {
     /// spec's order decides — the label tier is the same for both.
     #[tokio::test]
     async fn the_label_tier_leaves_equals_to_the_spec_order_in_any_arrival_order() {
-        let keys = nostr::Keys::generate();
+        let keys = nostr::prelude::Keys::generate();
         let one = published_key_package(&keys, &slot(1)).await;
         let two = published_key_package(&keys, &slot(2)).await;
 
@@ -5100,10 +5106,11 @@ mod tests {
     /// A signed kind-445 event in the shape the engine's are, as the transport
     /// message a fanout row freezes.
     fn fanout_message() -> TransportMessage {
-        let event = nostr::EventBuilder::new(Kind::Custom(KIND_GROUP_MESSAGE), "ciphertext")
-            .tag(nostr::Tag::parse(["h", &"ab".repeat(32)]).expect("an h tag"))
-            .sign_with_keys(&nostr::Keys::generate())
-            .expect("sign");
+        let event =
+            nostr::prelude::EventBuilder::new(Kind::Custom(KIND_GROUP_MESSAGE), "ciphertext")
+                .tag(nostr::prelude::Tag::parse(["h", &"ab".repeat(32)]).expect("an h tag"))
+                .sign_with_keys(&nostr::prelude::Keys::generate())
+                .expect("sign");
         SessionManager::event_to_transport_message(&event).expect("a kind-445 event converts")
     }
 
@@ -5789,7 +5796,7 @@ mod tests {
     async fn next_relay_status(
         notifications: &mut tokio::sync::broadcast::Receiver<RelayNotification>,
         budget: Duration,
-    ) -> Option<nostr_sdk::RelayStatus> {
+    ) -> Option<nostr_sdk::prelude::RelayStatus> {
         tokio::time::timeout(budget, async {
             loop {
                 match notifications.recv().await {
@@ -5904,8 +5911,8 @@ mod tests {
 
     /// A signed note nobody reads, for driving one publish.
     fn throwaway_note(content: &str) -> Event {
-        nostr::EventBuilder::new(Kind::TextNote, content)
-            .sign_with_keys(&nostr::Keys::generate())
+        nostr::prelude::EventBuilder::new(Kind::TextNote, content)
+            .sign_with_keys(&nostr::prelude::Keys::generate())
             .expect("sign")
     }
 
@@ -5947,7 +5954,7 @@ mod tests {
 
         assert_eq!(
             next_relay_status(&mut notifications, wait_budget(180)).await,
-            Some(nostr_sdk::RelayStatus::Sleeping),
+            Some(nostr_sdk::prelude::RelayStatus::Sleeping),
             "an idle publish socket must close itself; with nothing else \
              happening, the only transition after a finished burst is to sleep",
         );
@@ -6617,7 +6624,7 @@ mod tests {
                         &[0xab; 32],
                         &url,
                         0,
-                        nostr::Timestamp::now().as_secs(),
+                        nostr::prelude::Timestamp::now().as_secs(),
                         ends
                     )
                     .await,
@@ -6673,7 +6680,7 @@ mod tests {
             .notifications();
         assert_eq!(
             next_relay_status(&mut notifications, wait_budget(180)).await,
-            Some(nostr_sdk::RelayStatus::Sleeping),
+            Some(nostr_sdk::prelude::RelayStatus::Sleeping),
         );
 
         manager.shutdown().await;
@@ -7509,7 +7516,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn every_fetch_primitive_leaves_no_subscription_registered() {
         let _ = allow_ws_loopback_for_test();
-        let refused_author = nostr::Keys::generate().public_key();
+        let refused_author = nostr::prelude::Keys::generate().public_key();
         let server =
             LocalRelay::new(RelayBuilder::default().query_policy(RefuseAuthor(refused_author)));
         server.run().await.expect("local relay runs");
@@ -7555,7 +7562,7 @@ mod tests {
         let mut notifications = relay.notifications();
         assert_eq!(
             next_relay_status(&mut notifications, wait_budget(180)).await,
-            Some(nostr_sdk::RelayStatus::Sleeping),
+            Some(nostr_sdk::prelude::RelayStatus::Sleeping),
             "a socket the fetches left a REQ on can never sleep, and this pool \
              sends no keepalive — it would stay open forever carrying nothing",
         );
@@ -7657,7 +7664,7 @@ mod tests {
         seen: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     }
 
-    impl nostr_relay_builder::prelude::WritePolicy for RefuseAndCount {
+    impl nostr_sdk::local_relay::WritePolicy for RefuseAndCount {
         fn admit_event<'a>(
             &'a self,
             _event: &'a Event,
@@ -7907,9 +7914,9 @@ mod tests {
             crate::relay::scripted_relay::Verdict::Refuse("blocked: event too old".to_string())
         });
         let signed_at = |secs: u64, content: &str| {
-            nostr::EventBuilder::new(Kind::TextNote, content)
-                .custom_created_at(nostr::Timestamp::from(secs))
-                .sign_with_keys(&nostr::Keys::generate())
+            nostr::prelude::EventBuilder::new(Kind::TextNote, content)
+                .custom_created_at(nostr::prelude::Timestamp::from(secs))
+                .sign_with_keys(&nostr::prelude::Keys::generate())
                 .expect("sign")
         };
         let result = RelayManager::at_for_test(NOW)
@@ -8331,7 +8338,7 @@ mod tests {
                 .fetch_events_per_relay(
                     Filter::new()
                         .kind(Kind::GiftWrap)
-                        .pubkey(nostr::Keys::generate().public_key()),
+                        .pubkey(nostr::prelude::Keys::generate().public_key()),
                     &[relay.url().to_string()],
                 )
                 .await
@@ -8500,7 +8507,7 @@ mod tests {
         use nostr::nips::nip19::ToBech32 as _;
         let _ = allow_ws_loopback_for_test();
         let relay = ScriptedRelay::start();
-        let npub = nostr::Keys::generate()
+        let npub = nostr::prelude::Keys::generate()
             .public_key()
             .to_bech32()
             .expect("an npub");

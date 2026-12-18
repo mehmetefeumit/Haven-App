@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use futures::{SinkExt, StreamExt};
-use nostr::{Event, JsonUtil as _, Kind, PublicKey, RelayUrl};
+use nostr::prelude::{Event, Kind, PublicKey, RelayUrl};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{oneshot, Notify};
 use tokio_tungstenite::tungstenite::Message;
@@ -781,7 +781,7 @@ fn answer_auth(text: &str, conn: usize, front: &str, authed: &Mutex<Option<Publi
 mod tests {
     use std::time::Duration;
 
-    use nostr::{EventBuilder, Filter, Keys, Kind};
+    use nostr::prelude::{EventBuilder, Filter, Keys, Kind};
     use nostr_sdk::ClientOptions;
 
     use super::*;
@@ -945,7 +945,7 @@ mod tests {
     /// and a later one included.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_black_holed_connection_stays_open_and_silent_while_a_new_one_is_served() {
-        let relay = nostr_relay_builder::MockRelay::run()
+        let relay = nostr_sdk::local_relay::MockRelay::run()
             .await
             .expect("an in-process relay");
         let relay_url = relay.url().await.to_string();
@@ -1082,13 +1082,15 @@ mod tests {
     async fn a_gating_front_refuses_gift_wrap_reads_as_strfry_does_and_takes_their_writes() {
         const REFUSED: &str = "auth-required: requested filter requires authentication";
 
-        let relay = nostr_relay_builder::MockRelay::run()
+        let relay = nostr_sdk::local_relay::MockRelay::run()
             .await
             .expect("an in-process relay");
         let front = RecordingFront::start_gating(relay.url().await.as_str());
         let keys = Keys::generate();
         let wrap = EventBuilder::new(Kind::GiftWrap, "sealed")
-            .tag(nostr::Tag::public_key(Keys::generate().public_key()))
+            .tag(nostr::prelude::Tag::public_key(
+                Keys::generate().public_key(),
+            ))
             .sign_with_keys(&keys)
             .expect("a locally built event signs");
         let note = EventBuilder::text_note("open")

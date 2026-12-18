@@ -25,14 +25,12 @@ use haven_core::relay::recording_front::RecordingFront;
 use haven_core::relay::scripted_relay::{Frame, ScriptedRelay, Verdict};
 use haven_core::relay::RelayManager;
 use helpers::{assert_no_needles, assert_some_line_from, capture_haven_log_here, haven_core_lines};
-use nostr::{
-    ClientMessage, Event, EventBuilder, Filter, JsonUtil as _, Keys, Kind, PublicKey, RelayUrl,
-    SubscriptionId, Tag, Timestamp,
+use nostr::prelude::{
+    ClientMessage, Event, EventBuilder, Filter, Keys, Kind, PublicKey, RelayUrl, SubscriptionId,
+    Tag, Timestamp,
 };
-use nostr_relay_builder::builder::{RelayBuilder, RelayBuilderNip42, RelayBuilderNip42Mode};
-use nostr_relay_builder::LocalRelay;
-use nostr_sdk::pool::relay::{RelayNotification, ReqExitPolicy};
-use nostr_sdk::Client;
+use nostr_sdk::local_relay::{LocalRelay, RelayBuilder, RelayBuilderNip42, RelayBuilderNip42Mode};
+use nostr_sdk::prelude::{Client, RelayNotification, ReqExitPolicy};
 use tempfile::TempDir;
 
 /// The `OK` window every send here is given.

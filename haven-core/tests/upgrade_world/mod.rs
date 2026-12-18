@@ -31,7 +31,7 @@ use haven_core::relay::fanout::{
     UnrecordedPublisher, WallClock,
 };
 use haven_core::relay::maintenance::build_kp_maintenance_events;
-use nostr::{Event, JsonUtil as _, Keys};
+use nostr::prelude::{Event, Keys};
 use serde::{Deserialize, Serialize};
 
 /// The keyring entry the MLS store's key lives under, as the app names it.

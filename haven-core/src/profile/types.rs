@@ -7,7 +7,7 @@
 
 use std::fmt;
 
-use nostr::Metadata;
+use nostr::prelude::Metadata;
 use serde_json::Value;
 use zeroize::Zeroizing;
 
@@ -233,7 +233,6 @@ pub struct ProfileEdits {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nostr::JsonUtil;
 
     fn md_from(json: &str) -> ProfileMetadata {
         ProfileMetadata::from_metadata(Metadata::from_json(json).expect("valid json"))

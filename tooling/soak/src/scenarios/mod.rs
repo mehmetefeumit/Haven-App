@@ -64,7 +64,7 @@ use std::time::Duration;
 
 use haven_core::circle::MemberKeyPackage;
 
-use nostr::Event;
+use nostr::prelude::Event;
 
 use crate::oracle::bounds;
 use crate::oracle::undecryptable;
@@ -1135,7 +1135,6 @@ pub(crate) async fn pending_record(
     device: &SimDevice,
     circle: &haven_core::nostr::mls::types::GroupId,
 ) -> Result<Option<Recorded>, RigError> {
-    use nostr::JsonUtil as _;
     let session = device.session()?;
     for id in session
         .fanout_ids_for_test(circle)

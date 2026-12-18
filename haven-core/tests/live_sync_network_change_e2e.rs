@@ -33,9 +33,9 @@ use helpers::{
     assert_no_needles, assert_some_line_from, capture_haven_log_here, haven_core_lines,
     setup_circle, CircleMember,
 };
-use nostr::{Event, EventBuilder, Keys, Kind, Tag, Timestamp};
-use nostr_relay_builder::MockRelay;
-use nostr_sdk::Client;
+use nostr::prelude::{Event, EventBuilder, Keys, Kind, Tag, Timestamp};
+use nostr_sdk::local_relay::MockRelay;
+use nostr_sdk::prelude::Client;
 use tokio::sync::broadcast;
 
 /// The longest a premise may take to hold, unscaled.

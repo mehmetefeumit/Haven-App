@@ -24,8 +24,9 @@ use haven_core::relay::{allow_ws_loopback_for_test, RelayManager};
 use helpers::drive::{through, ManualClock, Recorder};
 use helpers::stranded::split;
 use helpers::{create_key_package_event, setup_circle, CircleMember};
-use nostr::{Event, EventBuilder, JsonUtil as _, Keys, Kind, Tag, TagKind, Timestamp};
-use nostr_relay_builder::MockRelay;
+use nostr::prelude::{Event, EventBuilder, Keys, Kind, Tag, Timestamp};
+use nostr::TagKind;
+use nostr_sdk::local_relay::MockRelay;
 
 const RELAY: &str = "wss://one.recovery-canary8c3d.example.com";
 const INBOX: &str = "wss://inbox.recovery-canary8c3d.example.com";

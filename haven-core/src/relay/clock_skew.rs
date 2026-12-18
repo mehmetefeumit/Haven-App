@@ -343,7 +343,7 @@ pub fn publish_retry_is_hopeless(any_accepted: bool, rejections: &[(String, Stri
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nostr::{EventBuilder, Keys, Kind, Tag, Timestamp};
+    use nostr::prelude::{EventBuilder, Keys, Kind, Tag, Timestamp};
 
     // ---------------------------------------------------------------------
     // The threshold. Pinned against BOTH bounds it is derived from, so a

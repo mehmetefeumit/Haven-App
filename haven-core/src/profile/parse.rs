@@ -7,7 +7,7 @@
 
 use std::cmp::Ordering;
 
-use nostr::{Event, JsonUtil, Kind, Metadata, PublicKey};
+use nostr::prelude::{Event, Kind, Metadata, PublicKey};
 
 use super::types::{ProfileMetadata, ProfileState};
 
@@ -79,7 +79,7 @@ fn replaces(candidate: &Event, current: &Event) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nostr::{EventBuilder, Keys, Tag, Timestamp};
+    use nostr::prelude::{EventBuilder, Keys, Tag, Timestamp};
 
     /// Builds a signed kind-0 event with an explicit `created_at`.
     fn kind0(keys: &Keys, content: &str, created_at: u64) -> Event {

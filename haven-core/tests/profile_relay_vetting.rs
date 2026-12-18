@@ -41,9 +41,9 @@ use std::fmt::Write as _;
 use haven_core::profile::{
     build_blank_metadata_event, build_metadata_event, production_profile_relays, ProfileMetadata,
 };
-use nostr::{Filter, Keys, Kind, Metadata};
-use nostr_relay_builder::builder::{RelayBuilder, RelayBuilderNip42, RelayBuilderNip42Mode};
-use nostr_sdk::Client;
+use nostr::prelude::{Filter, Keys, Kind, Metadata};
+use nostr_sdk::local_relay::{RelayBuilder, RelayBuilderNip42, RelayBuilderNip42Mode};
+use nostr_sdk::prelude::Client;
 use vetting::{
     connect, local_relay, probe_read_without_auth, publish, read_back, RefuseEveryWrite, Verdict,
 };

@@ -32,10 +32,10 @@ use haven_core::relay::scripted_relay::{Frame, ScriptedRelay};
 use haven_core::relay::{
     discovery_relays, normalize_relay_url, set_discovery_relays_for_test, RelayManager,
 };
-use nostr::secp256k1::schnorr::Signature;
-use nostr::{
-    Event, EventBuilder, Filter, JsonUtil as _, Keys, Kind, Metadata, PublicKey, Tag, Timestamp,
+use nostr::prelude::{
+    Event, EventBuilder, Filter, Keys, Kind, Metadata, PublicKey, Tag, Timestamp,
 };
+use nostr::secp256k1::schnorr::Signature;
 use tempfile::TempDir;
 
 mod helpers;
@@ -319,7 +319,8 @@ async fn a_forgery_under_the_genuine_lists_id_does_not_cost_the_genuine_list() {
     let manager = RelayManager::new();
     let attacker_list = |genuine: &Event| {
         rewritten(genuine, |event| {
-            event.tags = nostr::Tags::from_list(relay_tag("relay", "wss://attacker.example.com"));
+            event.tags =
+                nostr::prelude::Tags::from_list(relay_tag("relay", "wss://attacker.example.com"));
         })
     };
 

@@ -29,7 +29,7 @@ use haven_core::relay::live_sync::{
 };
 use haven_core::relay::maintenance::build_kp_maintenance_events;
 use haven_core::relay::{FanoutTransport, RelayManager};
-use nostr::Keys;
+use nostr::prelude::Keys;
 use tokio::sync::broadcast::error::TryRecvError;
 use tokio::sync::broadcast::Receiver;
 use zeroize::Zeroizing;
@@ -368,7 +368,7 @@ impl SimDevice {
     ///
     /// [`RigError::Core`] with [`Step::MintKeyPackage`] if the session cannot
     /// mint one.
-    pub async fn mint_key_package(&self) -> Result<nostr::Event, RigError> {
+    pub async fn mint_key_package(&self) -> Result<nostr::prelude::Event, RigError> {
         build_kp_maintenance_events(
             self.session()?,
             &self.keys,

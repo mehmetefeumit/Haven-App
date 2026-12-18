@@ -44,7 +44,7 @@ use std::time::Duration;
 use haven_core::circle::{MemberKeyPackage, RelayType};
 use haven_core::nostr::mls::types::GroupId;
 use haven_core::relay::{build_relay_list_event, MemberLookup, RelayManager};
-use nostr::{Event, EventId, Filter, JsonUtil, Kind};
+use nostr::prelude::{Event, EventId, Filter, Kind};
 
 use crate::nemesis::types::Fault;
 use crate::oracle::bounds;

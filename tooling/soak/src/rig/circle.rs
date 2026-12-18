@@ -31,7 +31,7 @@ use haven_core::relay::fanout::{
 };
 use haven_core::relay::live_sync::CircleSpec;
 use haven_core::relay::{FanoutTransport, PublishResult, RelayManager, RelayResult};
-use nostr::Event;
+use nostr::prelude::Event;
 
 use crate::nemesis::types::DropClass;
 use crate::rig::plane::RelayPlane;
@@ -566,7 +566,7 @@ pub async fn build_circle(
             .tags
             .public_keys()
             .next()
-            .map(nostr::PublicKey::to_hex)
+            .map(nostr::prelude::PublicKey::to_hex)
         else {
             return Err(RigError::UnknownTarget);
         };
@@ -613,9 +613,9 @@ pub async fn build_circle(
 }
 
 /// The gift wraps `device`'s inbox holds for it, by id.
-async fn inbox_wraps(device: &SimDevice) -> Vec<nostr::EventId> {
-    let filter = nostr::Filter::new()
-        .kind(nostr::Kind::GiftWrap)
+async fn inbox_wraps(device: &SimDevice) -> Vec<nostr::prelude::EventId> {
+    let filter = nostr::prelude::Filter::new()
+        .kind(nostr::prelude::Kind::GiftWrap)
         .pubkey(device.keys.public_key());
     device
         .relays
@@ -632,10 +632,10 @@ async fn inbox_wraps(device: &SimDevice) -> Vec<nostr::EventId> {
 async fn take_welcome_from_inbox(
     device: &SimDevice,
     group: &GroupId,
-    before: &[nostr::EventId],
+    before: &[nostr::prelude::EventId],
 ) -> Result<bool, RigError> {
-    let filter = nostr::Filter::new()
-        .kind(nostr::Kind::GiftWrap)
+    let filter = nostr::prelude::Filter::new()
+        .kind(nostr::prelude::Kind::GiftWrap)
         .pubkey(device.keys.public_key());
     let manager = device.manager()?;
     let found = poll_until(WITNESS_BOUND, INBOX_POLL, || async {

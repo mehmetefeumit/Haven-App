@@ -84,7 +84,7 @@ use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use futures::stream::{self, StreamExt};
-use nostr::{Event, Filter, Kind, PublicKey};
+use nostr::prelude::{Event, Filter, Kind, PublicKey};
 use rand::rngs::OsRng;
 use rand::seq::SliceRandom;
 use rand::Rng;
@@ -566,7 +566,7 @@ fn partition_outcome(requests: &[(PublicKey, u8)], cycle: Cycle) -> AssignedFetc
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nostr::{EventBuilder, JsonUtil, Keys, Timestamp};
+    use nostr::prelude::{EventBuilder, Keys, Timestamp};
 
     fn keys_n(n: usize) -> Vec<Keys> {
         (0..n).map(|_| Keys::generate()).collect()
@@ -629,7 +629,7 @@ mod tests {
         seen: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     }
 
-    impl nostr_relay_builder::prelude::QueryPolicy for RateLimitEveryQuery {
+    impl nostr_sdk::local_relay::QueryPolicy for RateLimitEveryQuery {
         fn admit_query<'a>(
             &'a self,
             _query: &'a Filter,
@@ -654,7 +654,7 @@ mod tests {
         seen: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     }
 
-    impl nostr_relay_builder::prelude::QueryPolicy for CountEveryQuery {
+    impl nostr_sdk::local_relay::QueryPolicy for CountEveryQuery {
         fn admit_query<'a>(
             &'a self,
             _query: &'a Filter,
@@ -668,13 +668,13 @@ mod tests {
     /// Starts an in-process relay counting the `REQ`s it is asked to serve.
     /// The returned relay MUST be kept alive for the whole test.
     async fn counting_relay() -> (
-        nostr_relay_builder::prelude::LocalRelay,
+        nostr_sdk::local_relay::LocalRelay,
         String,
         std::sync::Arc<std::sync::atomic::AtomicUsize>,
     ) {
         let seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let relay = nostr_relay_builder::prelude::LocalRelay::new(
-            nostr_relay_builder::prelude::RelayBuilder::default().query_policy(CountEveryQuery {
+        let relay = nostr_sdk::local_relay::LocalRelay::new(
+            nostr_sdk::local_relay::RelayBuilder::default().query_policy(CountEveryQuery {
                 seen: std::sync::Arc::clone(&seen),
             }),
         );
@@ -883,17 +883,15 @@ mod tests {
     /// Starts an in-process relay that answers every `REQ` with a rate-limit
     /// `CLOSED`, counting the requests it saw.
     async fn closing_relay() -> (
-        nostr_relay_builder::prelude::LocalRelay,
+        nostr_sdk::local_relay::LocalRelay,
         String,
         std::sync::Arc<std::sync::atomic::AtomicUsize>,
     ) {
         let seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let relay = nostr_relay_builder::prelude::LocalRelay::new(
-            nostr_relay_builder::prelude::RelayBuilder::default().query_policy(
-                RateLimitEveryQuery {
-                    seen: std::sync::Arc::clone(&seen),
-                },
-            ),
+        let relay = nostr_sdk::local_relay::LocalRelay::new(
+            nostr_sdk::local_relay::RelayBuilder::default().query_policy(RateLimitEveryQuery {
+                seen: std::sync::Arc::clone(&seen),
+            }),
         );
         relay.run().await.expect("local relay runs");
         let url = relay.url().await.to_string();
@@ -1064,7 +1062,7 @@ mod tests {
         arrivals: std::sync::Arc<Mutex<Vec<std::time::Instant>>>,
     }
 
-    impl nostr_relay_builder::prelude::QueryPolicy for TimeEveryQuery {
+    impl nostr_sdk::local_relay::QueryPolicy for TimeEveryQuery {
         fn admit_query<'a>(
             &'a self,
             _query: &'a Filter,
@@ -1085,8 +1083,8 @@ mod tests {
         // never returns early, so this cannot fail on a slow machine.
         let _ = crate::relay::allow_ws_loopback_for_test();
         let arrivals = std::sync::Arc::new(Mutex::new(Vec::new()));
-        let timed = nostr_relay_builder::prelude::LocalRelay::new(
-            nostr_relay_builder::prelude::RelayBuilder::default().query_policy(TimeEveryQuery {
+        let timed = nostr_sdk::local_relay::LocalRelay::new(
+            nostr_sdk::local_relay::RelayBuilder::default().query_policy(TimeEveryQuery {
                 arrivals: std::sync::Arc::clone(&arrivals),
             }),
         );
@@ -1412,8 +1410,8 @@ mod tests {
     use crate::relay::scripted_relay::{Frame, ScriptedRelay};
 
     fn same_relay(a: &str, b: &str) -> bool {
-        nostr::RelayUrl::parse(a).expect("a relay url")
-            == nostr::RelayUrl::parse(b).expect("a relay url")
+        nostr::prelude::RelayUrl::parse(a).expect("a relay url")
+            == nostr::prelude::RelayUrl::parse(b).expect("a relay url")
     }
 
     #[test]
@@ -1562,12 +1560,10 @@ mod tests {
         // nothing", or a retraction would read silence as absence.
         let _ = crate::relay::allow_ws_loopback_for_test();
         let seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let closing = nostr_relay_builder::prelude::LocalRelay::new(
-            nostr_relay_builder::prelude::RelayBuilder::default().query_policy(
-                RateLimitEveryQuery {
-                    seen: std::sync::Arc::clone(&seen),
-                },
-            ),
+        let closing = nostr_sdk::local_relay::LocalRelay::new(
+            nostr_sdk::local_relay::RelayBuilder::default().query_policy(RateLimitEveryQuery {
+                seen: std::sync::Arc::clone(&seen),
+            }),
         );
         closing.run().await.expect("local relay runs");
         let pool = vec![closing.url().await.to_string(), dead_relay_url()];

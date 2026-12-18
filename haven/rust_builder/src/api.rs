@@ -2046,7 +2046,7 @@ fn redact_directory_err(e: impl std::fmt::Display) -> String {
 /// would buy nothing, and it would silently change what the fallback means.
 fn hex_to_npub(hex: &str) -> String {
     use nostr::prelude::ToBech32 as _;
-    nostr::PublicKey::parse(hex)
+    nostr::prelude::PublicKey::parse(hex)
         .ok()
         .and_then(|pk| pk.to_bech32().ok())
         .unwrap_or_else(|| hex.to_string())
@@ -2061,9 +2061,12 @@ fn member_key_packages(
     members
         .into_iter()
         .map(|m| {
-            let key_package_event: nostr::Event = serde_json::from_str(&m.key_package_json)
-                .map_err(|e| format!("Invalid key package JSON: {e}"))?;
-            if nostr::PublicKey::parse(&m.author_npub).ok() != Some(key_package_event.pubkey) {
+            let key_package_event: nostr::prelude::Event =
+                serde_json::from_str(&m.key_package_json)
+                    .map_err(|e| format!("Invalid key package JSON: {e}"))?;
+            if nostr::prelude::PublicKey::parse(&m.author_npub).ok()
+                != Some(key_package_event.pubkey)
+            {
                 return Err("Key package author does not match the member".to_string());
             }
             Ok(haven_core::circle::MemberKeyPackage {
@@ -3041,10 +3044,10 @@ const PROFILE_RELAY_LIST_UNPUBLISHABLE: &str =
 /// `None` for it). This is the single choke point every publish/unpublish/
 /// maintenance path funnels through, so the profile category can never acquire
 /// a wire form by accident.
-fn relay_list_wire_kind(relay_type: RelayTypeFfi) -> Result<nostr::Kind, String> {
+fn relay_list_wire_kind(relay_type: RelayTypeFfi) -> Result<nostr::prelude::Kind, String> {
     match relay_type {
-        RelayTypeFfi::Inbox => Ok(nostr::Kind::InboxRelays),
-        RelayTypeFfi::Nip65 => Ok(nostr::Kind::RelayList),
+        RelayTypeFfi::Inbox => Ok(nostr::prelude::Kind::InboxRelays),
+        RelayTypeFfi::Nip65 => Ok(nostr::prelude::Kind::RelayList),
         // FAIL-CLOSED — never a `_ =>` default and never mapped onto `Nip65`.
         RelayTypeFfi::Profile => Err(PROFILE_RELAY_LIST_UNPUBLISHABLE.to_string()),
     }
@@ -3055,10 +3058,10 @@ fn relay_list_wire_kind(relay_type: RelayTypeFfi) -> Result<nostr::Kind, String>
 /// kind-10002 `r` tags for the NIP-65 KeyPackage-discovery list (W2).
 fn build_relay_list_event_for(
     relay_type: RelayTypeFfi,
-    keys: &nostr::Keys,
+    keys: &nostr::prelude::Keys,
     urls: &[String],
     created_at: Option<i64>,
-) -> Result<nostr::Event, String> {
+) -> Result<nostr::prelude::Event, String> {
     match relay_type {
         RelayTypeFfi::Inbox => haven_core::relay::build_relay_list_event(
             keys,
@@ -3085,9 +3088,9 @@ fn build_relay_list_event_for(
 /// strictly supersedes the previous list across clock skew.
 fn build_relay_list_unpublish_for(
     relay_type: RelayTypeFfi,
-    keys: &nostr::Keys,
+    keys: &nostr::prelude::Keys,
     last_published_at: Option<i64>,
-) -> Result<nostr::Event, String> {
+) -> Result<nostr::prelude::Event, String> {
     match relay_type {
         RelayTypeFfi::Inbox => haven_core::relay::build_unpublish_event(
             keys,
@@ -3215,7 +3218,7 @@ impl std::fmt::Debug for BuiltUnpublishFfi {
 }
 
 /// Serializes a group-evolving commit event to JSON for the Dart publish path.
-fn commit_event_to_json(event: &nostr::Event) -> Result<String, String> {
+fn commit_event_to_json(event: &nostr::prelude::Event) -> Result<String, String> {
     serde_json::to_string(event).map_err(|e| format!("Failed to serialize commit event: {e}"))
 }
 
@@ -3315,8 +3318,8 @@ const _: fn() = || {
 /// pass for ours.
 fn retain_own_events(
     outcomes: &mut [haven_core::relay::RelayFetchOutcome],
-    own: &nostr::PublicKey,
-    kind: nostr::Kind,
+    own: &nostr::prelude::PublicKey,
+    kind: nostr::prelude::Kind,
 ) {
     for outcome in outcomes {
         outcome
@@ -3396,15 +3399,15 @@ where
 /// wrong length or malformed key. Wraps the input in `Zeroizing` so an
 /// early-return path never leaks the secret (Security Rule 7/9).
 ///
-/// [`Keys`]: nostr::Keys
-fn keys_from_secret_bytes(identity_secret_bytes: Vec<u8>) -> Result<nostr::Keys, String> {
+/// [`Keys`]: nostr::prelude::Keys
+fn keys_from_secret_bytes(identity_secret_bytes: Vec<u8>) -> Result<nostr::prelude::Keys, String> {
     let identity_secret_bytes = zeroize::Zeroizing::new(identity_secret_bytes);
     if identity_secret_bytes.len() != 32 {
         return Err("Invalid secret bytes length".to_string());
     }
-    let secret_key = nostr::SecretKey::from_slice(&identity_secret_bytes)
+    let secret_key = nostr::prelude::SecretKey::from_slice(&identity_secret_bytes)
         .map_err(|e| format!("Invalid secret key: {e}"))?;
-    Ok(nostr::Keys::new(secret_key))
+    Ok(nostr::prelude::Keys::new(secret_key))
 }
 
 /// Judges each own relay's kind-30443 answer into its board cell against
@@ -3412,7 +3415,7 @@ fn keys_from_secret_bytes(identity_secret_bytes: Vec<u8>) -> Result<nostr::Keys,
 fn judge_key_packages(
     pass: &mut haven_core::relay::maintenance::OwnPass<'_>,
     answers: &[haven_core::relay::RelayFetchOutcome],
-    own: &nostr::PublicKey,
+    own: &nostr::prelude::PublicKey,
     tracked: Option<&haven_core::nostr::mls::TrackedKeyPackage>,
     lifetime: haven_core::relay::maintenance::TrackedKpLifetime,
 ) {
@@ -3423,7 +3426,7 @@ fn judge_key_packages(
         probe_verdict(
             answer,
             own,
-            nostr::Kind::Custom(KIND_MARMOT_KEY_PACKAGE),
+            nostr::prelude::Kind::Custom(KIND_MARMOT_KEY_PACKAGE),
             &|mine| serves_tracked_package(mine, tracked, lifetime),
         )
     });
@@ -3511,7 +3514,7 @@ impl CircleManagerFfi {
         self_pubkey_hex: String,
     ) -> Result<LeavePlanFfi, String> {
         let group_id = GroupId::from_slice(&mls_group_id);
-        let self_pk = nostr::PublicKey::from_hex(&self_pubkey_hex)
+        let self_pk = nostr::prelude::PublicKey::from_hex(&self_pubkey_hex)
             .map_err(|_| "Invalid self_pubkey_hex".to_string())?;
         let plan = self
             .inner
@@ -3708,7 +3711,8 @@ impl CircleManagerFfi {
 
         // serde's message can quote the relay-authored JSON (Rule 15), and a
         // wrap that does not parse is as unusable as one that does not open.
-        let Ok(gift_wrap_event) = serde_json::from_str::<nostr::Event>(&gift_wrap_event_json)
+        let Ok(gift_wrap_event) =
+            serde_json::from_str::<nostr::prelude::Event>(&gift_wrap_event_json)
         else {
             return Ok(GiftWrapIntakeFfi::failed(
                 GiftWrapIntakeFailureFfi::Unusable,
@@ -3762,7 +3766,7 @@ impl CircleManagerFfi {
         &self,
         gift_wrap_id: Vec<u8>,
     ) -> Result<AcceptInvitationOutcomeFfi, String> {
-        let event_id = nostr::EventId::from_slice(&gift_wrap_id)
+        let event_id = nostr::prelude::EventId::from_slice(&gift_wrap_id)
             .map_err(|e| format!("Invalid gift-wrap id: {e}"))?;
         match self.inner.accept_invitation(&event_id).await {
             Ok(joined) => Ok(AcceptInvitationOutcomeFfi {
@@ -3792,7 +3796,7 @@ impl CircleManagerFfi {
         &self,
         gift_wrap_id: Vec<u8>,
     ) -> Result<RejoinOffersOutcomeFfi, String> {
-        let event_id = nostr::EventId::from_slice(&gift_wrap_id)
+        let event_id = nostr::prelude::EventId::from_slice(&gift_wrap_id)
             .map_err(|e| format!("Invalid gift-wrap id: {e}"))?;
         match self.inner.rejoin_offers_for_invitation(&event_id).await {
             Ok(offers) => Ok(RejoinOffersOutcomeFfi {
@@ -3825,7 +3829,7 @@ impl CircleManagerFfi {
         gift_wrap_id: Vec<u8>,
         local_state_token: Vec<u8>,
     ) -> Result<AcceptInvitationOutcomeFfi, String> {
-        let event_id = nostr::EventId::from_slice(&gift_wrap_id)
+        let event_id = nostr::prelude::EventId::from_slice(&gift_wrap_id)
             .map_err(|e| format!("Invalid gift-wrap id: {e}"))?;
         match self
             .inner
@@ -3852,7 +3856,7 @@ impl CircleManagerFfi {
     /// `gift_wrap_id`, and the invitation with them: nothing on the wire,
     /// and redelivery opens none again.
     pub async fn decline_group_rejoin(&self, gift_wrap_id: Vec<u8>) -> Result<(), String> {
-        let event_id = nostr::EventId::from_slice(&gift_wrap_id)
+        let event_id = nostr::prelude::EventId::from_slice(&gift_wrap_id)
             .map_err(|e| format!("Invalid gift-wrap id: {e}"))?;
         self.inner
             .decline_group_rejoin(&event_id)
@@ -3884,7 +3888,7 @@ impl CircleManagerFfi {
         key_package_json: String,
         mls_group_id: Option<Vec<u8>>,
     ) -> Result<KeyPackageAdmissionFfi, String> {
-        let event: nostr::Event = serde_json::from_str(&key_package_json)
+        let event: nostr::prelude::Event = serde_json::from_str(&key_package_json)
             .map_err(|_| "Invalid key package event".to_string())?;
         let group_id = mls_group_id.map(|id| GroupId::from_slice(&id));
         Ok(self
@@ -3914,7 +3918,7 @@ impl CircleManagerFfi {
     /// Rule 10), with the replacement offer MDK holds for that gift wrap, and
     /// marks the gift wrap resolved so a re-poll never re-surfaces it.
     pub async fn decline_invitation(&self, gift_wrap_id: Vec<u8>) -> Result<(), String> {
-        let event_id = nostr::EventId::from_slice(&gift_wrap_id)
+        let event_id = nostr::prelude::EventId::from_slice(&gift_wrap_id)
             .map_err(|e| format!("Invalid gift-wrap id: {e}"))?;
         self.inner
             .decline_invitation(&event_id)
@@ -3947,17 +3951,17 @@ impl CircleManagerFfi {
         if event_ids.is_empty() {
             return Err("No event IDs provided for deletion".to_string());
         }
-        let secret_key = nostr::SecretKey::from_slice(&identity_secret_bytes)
+        let secret_key = nostr::prelude::SecretKey::from_slice(&identity_secret_bytes)
             .map_err(|e| format!("Invalid secret key: {e}"))?;
-        let keys = nostr::Keys::new(secret_key);
+        let keys = nostr::prelude::Keys::new(secret_key);
 
-        let ids: Vec<nostr::EventId> = event_ids
+        let ids: Vec<nostr::prelude::EventId> = event_ids
             .iter()
             .map(|id| {
                 // Neither the id nor the parse detail: an event id is an
                 // identifier, and an FFI error string is a place Rule 15 names
                 // explicitly. The caller knows which ids it passed.
-                nostr::EventId::from_hex(id)
+                nostr::prelude::EventId::from_hex(id)
                     .map_err(|_| "Invalid event ID in the deletion list".to_string())
             })
             .collect::<Result<Vec<_>, String>>()?;
@@ -4698,9 +4702,9 @@ impl CircleManagerFfi {
         if identity_secret_bytes.len() != 32 {
             return Err("Invalid secret bytes length".to_string());
         }
-        let secret_key = nostr::SecretKey::from_slice(&identity_secret_bytes)
+        let secret_key = nostr::prelude::SecretKey::from_slice(&identity_secret_bytes)
             .map_err(|e| format!("Invalid secret key: {e}"))?;
-        let keys = nostr::Keys::new(secret_key);
+        let keys = nostr::prelude::Keys::new(secret_key);
 
         let core_type = haven_core::circle::RelayType::from(relay_type);
         // Dark Matter W2: the recorded / on-wire kind is 10002 for Nip65, 10050
@@ -4820,9 +4824,9 @@ impl CircleManagerFfi {
         event_id_hex: String,
         published_at_secs: i64,
     ) -> Result<(), String> {
-        let pubkey = nostr::PublicKey::parse(&identity_pubkey_hex)
+        let pubkey = nostr::prelude::PublicKey::parse(&identity_pubkey_hex)
             .map_err(|e| format!("Invalid pubkey: {e}"))?;
-        let event_id = nostr::EventId::from_hex(&event_id_hex)
+        let event_id = nostr::prelude::EventId::from_hex(&event_id_hex)
             .map_err(|e| format!("Invalid event id: {e}"))?;
         let inner = self.inner.clone();
         let now = published_at_secs;
@@ -4855,9 +4859,9 @@ impl CircleManagerFfi {
         if identity_secret_bytes.len() != 32 {
             return Err("Invalid secret bytes length".to_string());
         }
-        let secret_key = nostr::SecretKey::from_slice(&identity_secret_bytes)
+        let secret_key = nostr::prelude::SecretKey::from_slice(&identity_secret_bytes)
             .map_err(|e| format!("Invalid secret key: {e}"))?;
-        let keys = nostr::Keys::new(secret_key);
+        let keys = nostr::prelude::Keys::new(secret_key);
         let pubkey = keys.public_key();
 
         let core_type = haven_core::circle::RelayType::from(relay_type);
@@ -4948,9 +4952,9 @@ impl CircleManagerFfi {
         if identity_secret_bytes.len() != 32 {
             return Err("Invalid secret bytes length".to_string());
         }
-        let secret_key = nostr::SecretKey::from_slice(&identity_secret_bytes)
+        let secret_key = nostr::prelude::SecretKey::from_slice(&identity_secret_bytes)
             .map_err(|e| format!("Invalid secret key: {e}"))?;
-        let keys = nostr::Keys::new(secret_key);
+        let keys = nostr::prelude::Keys::new(secret_key);
         let pubkey = keys.public_key();
 
         if dropped_relays.is_empty() {
@@ -5144,7 +5148,7 @@ const PROFILE_RETRACTION_UNVERIFIED: &str =
 /// Returns the current Unix time in whole seconds, saturating (never negative).
 #[cfg(not(test))]
 fn profile_now_secs() -> i64 {
-    i64::try_from(nostr::Timestamp::now().as_secs()).unwrap_or(i64::MAX)
+    i64::try_from(nostr::prelude::Timestamp::now().as_secs()).unwrap_or(i64::MAX)
 }
 
 #[cfg(test)]
@@ -5161,7 +5165,7 @@ fn profile_now_secs() -> i64 {
     let ahead = PROFILE_CLOCK_AHEAD_SECS
         .try_with(|ahead| ahead.load(std::sync::atomic::Ordering::SeqCst))
         .unwrap_or(0);
-    i64::try_from(nostr::Timestamp::now().as_secs())
+    i64::try_from(nostr::prelude::Timestamp::now().as_secs())
         .unwrap_or(i64::MAX)
         .saturating_add(ahead)
 }
@@ -5253,7 +5257,7 @@ fn profile_stamp_lists(outcome: &AssignedFetch) -> ProfileStampLists {
         misses: outcome
             .missed
             .iter()
-            .map(nostr::PublicKey::to_hex)
+            .map(nostr::prelude::PublicKey::to_hex)
             .collect(),
     }
 }
@@ -5588,13 +5592,14 @@ impl CircleManagerFfi {
         // normalize the caller's hex to lowercase before dedup/query — otherwise
         // an uppercase input never matches its stored row (bug LOW-6).
         let mut all_hex: Vec<String> = Vec::with_capacity(pubkeys_hex.len());
-        let mut parsed: Vec<(String, nostr::PublicKey)> = Vec::with_capacity(pubkeys_hex.len());
+        let mut parsed: Vec<(String, nostr::prelude::PublicKey)> =
+            Vec::with_capacity(pubkeys_hex.len());
         for hex in pubkeys_hex {
             let hex = normalize_pubkey_hex(&hex);
             if all_hex.contains(&hex) {
                 continue;
             }
-            if let Ok(pk) = nostr::PublicKey::from_hex(&hex) {
+            if let Ok(pk) = nostr::prelude::PublicKey::from_hex(&hex) {
                 all_hex.push(hex.clone());
                 parsed.push((hex, pk));
             }
@@ -5621,7 +5626,7 @@ impl CircleManagerFfi {
                     .inner
                     .profile_relay_salt()
                     .map_err(redact_profile_err)?;
-                let requests: Vec<(nostr::PublicKey, u8)> = due
+                let requests: Vec<(nostr::prelude::PublicKey, u8)> = due
                     .iter()
                     .filter_map(|(hex, attempt)| {
                         parsed
@@ -5730,7 +5735,7 @@ impl CircleManagerFfi {
         pubkey: String,
         max_age_secs: i64,
     ) -> Result<Option<ProfileMetadataFfi>, String> {
-        let Ok(parsed) = nostr::PublicKey::parse(&pubkey) else {
+        let Ok(parsed) = nostr::prelude::PublicKey::parse(&pubkey) else {
             return Ok(None);
         };
         let hex = parsed.to_hex();
@@ -5778,7 +5783,7 @@ impl CircleManagerFfi {
     /// signed by the secret Dart hands in. Nothing else re-derives one from the
     /// other, so a wrong secret would sign one account's staged edit — or its
     /// retraction — with another account's key.
-    fn ensure_own_identity(&self, keys: &nostr::Keys) -> Result<(), String> {
+    fn ensure_own_identity(&self, keys: &nostr::prelude::Keys) -> Result<(), String> {
         if keys.public_key().to_hex() == self.own_pubkey_hex {
             Ok(())
         } else {
@@ -5809,7 +5814,7 @@ impl CircleManagerFfi {
     async fn own_profile_to_retract(
         &self,
         relay: &haven_core::relay::RelayManager,
-        own_pk: nostr::PublicKey,
+        own_pk: nostr::prelude::PublicKey,
         pool: &[String],
         published_here: bool,
         now: i64,
@@ -6071,7 +6076,7 @@ impl CircleManagerFfi {
         let mut order: Vec<String> = Vec::with_capacity(pubkeys_hex.len());
         for hex in pubkeys_hex {
             let hex = normalize_pubkey_hex(&hex);
-            if nostr::PublicKey::from_hex(&hex).is_ok() && !order.contains(&hex) {
+            if nostr::prelude::PublicKey::from_hex(&hex).is_ok() && !order.contains(&hex) {
                 order.push(hex);
             }
         }
@@ -6328,7 +6333,7 @@ impl CircleManagerFfi {
             return Ok(report);
         }
 
-        let own_pk = nostr::PublicKey::from_hex(&self.own_pubkey_hex)
+        let own_pk = nostr::prelude::PublicKey::from_hex(&self.own_pubkey_hex)
             .map_err(|_| PROFILE_IDENTITY_MISMATCH.to_string())?;
         // Only a saved edit is signed. A pass that re-sends what the pool
         // already serves is given no key (Rule 9).
@@ -6455,7 +6460,7 @@ impl CircleManagerFfi {
         force: bool,
         now: i64,
     ) -> Result<ProfileMetadataFfi, String> {
-        let own_pk = nostr::PublicKey::from_hex(&pubkey_hex)
+        let own_pk = nostr::prelude::PublicKey::from_hex(&pubkey_hex)
             .map_err(|_| "Invalid pubkey_hex".to_string())?;
         // Canonical lowercase key (matches how fetched rows are keyed), so the
         // newer-wins gate and the winning-row re-read line up.
@@ -7378,18 +7383,18 @@ impl std::fmt::Debug for OwnInboxReadFfi {
 }
 
 /// A gift-wrap fetch's `since`, in seconds.
-fn since_timestamp(since: Option<i64>) -> Result<Option<nostr::Timestamp>, String> {
+fn since_timestamp(since: Option<i64>) -> Result<Option<nostr::prelude::Timestamp>, String> {
     since
         .map(|ts| {
             u64::try_from(ts)
-                .map(nostr::Timestamp::from)
+                .map(nostr::prelude::Timestamp::from)
                 .map_err(|_| "since timestamp must be non-negative".to_string())
         })
         .transpose()
 }
 
 /// A fetched event's JSON, for the bridge.
-fn serialized_event(event: &nostr::Event) -> Result<String, String> {
+fn serialized_event(event: &nostr::prelude::Event) -> Result<String, String> {
     serde_json::to_string(event).map_err(|_| "Failed to serialize event".to_string())
 }
 
@@ -8029,7 +8034,7 @@ impl IngestOutcomeFfi {
 /// [`RelayManagerFfi::publish_location_driven`] and to nothing else.
 #[frb(opaque)]
 pub struct SealedLocationFfi {
-    event: nostr::Event,
+    event: nostr::prelude::Event,
 }
 
 /// The signed event a sealed location carries, as JSON, for an integration
@@ -8762,8 +8767,8 @@ impl<'a> Driving<'a> {
     }
 }
 
-fn pubkey_of(text: &str) -> Result<nostr::PublicKey, String> {
-    nostr::PublicKey::parse(text).map_err(|_| "Invalid public key".to_string())
+fn pubkey_of(text: &str) -> Result<nostr::prelude::PublicKey, String> {
+    nostr::prelude::PublicKey::parse(text).map_err(|_| "Invalid public key".to_string())
 }
 
 impl RelayManagerFfi {
@@ -9014,7 +9019,7 @@ impl RelayManagerFfi {
         event_json: String,
         foreground: bool,
     ) -> Result<IngestOutcomeFfi, String> {
-        let event = <nostr::Event as nostr::JsonUtil>::from_json(&event_json)
+        let event = <nostr::prelude::Event as nostr::JsonUtil>::from_json(&event_json)
             .map_err(|_| "Invalid event".to_string())?;
         let driving = Driving::new(&self.inner, circle, foreground);
         IngestOutcomeFfi::answer(
@@ -9333,7 +9338,7 @@ struct KpRetirementInputs<'a> {
     answers: &'a [haven_core::relay::RelayFetchOutcome],
     /// The kind-30443 events the probe actually returned. Needed only to
     /// recognise a replacement this device published but failed to record.
-    probed: &'a [nostr::Event],
+    probed: &'a [nostr::prelude::Event],
     /// The tracked package, read once with its lifetime so the `d`, the bytes
     /// and the lifetime verdict all describe the same package.
     tracked: Option<&'a haven_core::nostr::mls::TrackedKeyPackage>,
@@ -9590,12 +9595,12 @@ impl RelayManagerFfi {
             refused: Some(refusal),
             clock_rejected: None,
         };
-        let event: nostr::Event = serde_json::from_str(&event_json)
+        let event: nostr::prelude::Event = serde_json::from_str(&event_json)
             .map_err(|_| refused(PublishRefusalFfi::InvalidEvent))?;
         if event.kind.as_u16() == haven_core::nostr::KIND_GROUP_MESSAGE {
             return Err(refused(PublishRefusalFfi::GroupMessage));
         }
-        if event.kind == nostr::Kind::GiftWrap {
+        if event.kind == nostr::prelude::Kind::GiftWrap {
             return Err(refused(PublishRefusalFfi::GiftWrap));
         }
         let result = self
@@ -9964,7 +9969,7 @@ impl RelayManagerFfi {
     async fn key_package_pass(
         &self,
         circle: &CircleManagerFfi,
-        keys: &nostr::Keys,
+        keys: &nostr::prelude::Keys,
     ) -> Result<KpMaintenanceOutcomeFfi, String> {
         use haven_core::relay::maintenance::{
             decide_kp_maintenance, kp_event_d_tag, kp_event_is_pre_migration, read_kp_lifetime,
@@ -10057,8 +10062,8 @@ impl RelayManagerFfi {
 
         // PER-RELAY probe of OWN relays for kind-30443 authored by self, so a
         // PARTIAL drop (present on A, dropped from B) is visible + healed on B.
-        let filter = nostr::Filter::new()
-            .kind(nostr::Kind::Custom(30443))
+        let filter = nostr::prelude::Filter::new()
+            .kind(nostr::prelude::Kind::Custom(30443))
             .author(own_pk)
             .limit(64);
         let mut relay_errors: usize = 0;
@@ -10072,7 +10077,7 @@ impl RelayManagerFfi {
                 Vec::new()
             }
         };
-        retain_own_events(&mut per_relay, &own_pk, nostr::Kind::Custom(30443));
+        retain_own_events(&mut per_relay, &own_pk, nostr::prelude::Kind::Custom(30443));
         judge_key_packages(
             &mut pass,
             &per_relay,
@@ -10203,7 +10208,7 @@ impl RelayManagerFfi {
         })
         .await?
         {
-            let probed: Vec<nostr::Event> = per_relay
+            let probed: Vec<nostr::prelude::Event> = per_relay
                 .iter()
                 .filter(|o| o.responded)
                 .flat_map(|o| o.events.iter().cloned())
@@ -10414,7 +10419,7 @@ impl RelayManagerFfi {
     async fn mint_key_package(
         &self,
         circle_mgr: &Arc<CoreCircleManager>,
-        keys: &nostr::Keys,
+        keys: &nostr::prelude::Keys,
         plan: KpMintPlan<'_>,
         pass: &mut haven_core::relay::maintenance::OwnPass<'_>,
         relay_errors: &mut usize,
@@ -10448,7 +10453,7 @@ impl RelayManagerFfi {
         &self,
         circle_mgr: &Arc<CoreCircleManager>,
         pass: &mut haven_core::relay::maintenance::OwnPass<'_>,
-        event: &nostr::Event,
+        event: &nostr::prelude::Event,
         targets: &[String],
         relay_errors: &mut usize,
     ) -> StagedPublish {
@@ -10551,7 +10556,7 @@ impl RelayManagerFfi {
     async fn retire_malformed_kp_slot(
         &self,
         circle_mgr: &Arc<CoreCircleManager>,
-        keys: &nostr::Keys,
+        keys: &nostr::prelude::Keys,
         inputs: KpRetirementInputs<'_>,
         pass: &mut haven_core::relay::maintenance::OwnPass<'_>,
         relay_errors: &mut usize,
@@ -10754,7 +10759,7 @@ impl RelayManagerFfi {
     /// scrub, which is the state the migration is trying to reach.
     async fn retract_kp_slots(
         &self,
-        keys: &nostr::Keys,
+        keys: &nostr::prelude::Keys,
         snapshot: &haven_core::relay::maintenance::RelayKpSnapshot,
         orphans: &[String],
         targets: &[String],
@@ -10763,12 +10768,12 @@ impl RelayManagerFfi {
         if orphans.is_empty() {
             return true;
         }
-        let observed: Vec<nostr::EventId> = snapshot
+        let observed: Vec<nostr::prelude::EventId> = snapshot
             .responders
             .iter()
             .flat_map(|r| r.canonical.iter())
             .filter(|e| orphans.iter().any(|d| d == &e.d_tag))
-            .filter_map(|e| nostr::EventId::from_hex(&e.event_id).ok())
+            .filter_map(|e| nostr::prelude::EventId::from_hex(&e.event_id).ok())
             .collect();
 
         let deletion = match haven_core::relay::maintenance::build_kp_slot_retraction(
@@ -10878,7 +10883,7 @@ impl RelayManagerFfi {
     async fn relay_list_pass(
         &self,
         circle_mgr: &Arc<CoreCircleManager>,
-        keys: &nostr::Keys,
+        keys: &nostr::prelude::Keys,
         inbox_read_asked: &std::sync::atomic::AtomicBool,
     ) -> Result<RelayListMaintenanceOutcomeFfi, String> {
         use haven_core::circle::RelayType;
@@ -10957,7 +10962,7 @@ impl RelayManagerFfi {
     async fn maintain_relay_list_category(
         &self,
         circle_mgr: &Arc<CoreCircleManager>,
-        keys: &nostr::Keys,
+        keys: &nostr::prelude::Keys,
         relay_type: haven_core::circle::RelayType,
         own_kind: haven_core::relay::maintenance::OwnKind,
     ) -> haven_core::relay::maintenance::RelayListCategoryOutcome {
@@ -11043,7 +11048,10 @@ impl RelayManagerFfi {
         // `configured.len()` is an own relay.
         let targets = relay_list_targets(&configured);
         let mut pass = board.begin(own_kind, seen, &targets);
-        let filter = nostr::Filter::new().kind(kind).author(*own_pk).limit(4);
+        let filter = nostr::prelude::Filter::new()
+            .kind(kind)
+            .author(*own_pk)
+            .limit(4);
         let mut per_relay = match self.inner.fetch_events_per_relay(filter, &targets).await {
             Ok(v) => v,
             Err(_) => {
@@ -11211,8 +11219,8 @@ impl RelayManagerFfi {
 
         let group_id_hex: String = nostr_group_id.iter().map(|b| format!("{b:02x}")).collect();
 
-        let mut filter = nostr::Filter::new()
-            .kind(nostr::Kind::Custom(445))
+        let mut filter = nostr::prelude::Filter::new()
+            .kind(nostr::prelude::Kind::Custom(445))
             .custom_tag(
                 nostr::SingleLetterTag::lowercase(nostr::Alphabet::H),
                 group_id_hex,
@@ -11220,7 +11228,7 @@ impl RelayManagerFfi {
 
         if let Some(ts) = since {
             let secs = u64::try_from(ts).map_err(|_| "since timestamp must be non-negative")?;
-            filter = filter.since(nostr::Timestamp::from(secs));
+            filter = filter.since(nostr::prelude::Timestamp::from(secs));
         }
 
         if let Some(lim) = limit {
@@ -11510,9 +11518,12 @@ mod tests {
             "app Dart reaches a sealed location's event: {callers:?}"
         );
         let sealed = super::SealedLocationFfi {
-            event: nostr::EventBuilder::new(nostr::Kind::Custom(445), "ciphertext")
-                .sign_with_keys(&nostr::Keys::generate())
-                .expect("signed"),
+            event: nostr::prelude::EventBuilder::new(
+                nostr::prelude::Kind::Custom(445),
+                "ciphertext",
+            )
+            .sign_with_keys(&nostr::prelude::Keys::generate())
+            .expect("signed"),
         };
         assert_eq!(
             super::sealed_location_event_json_for_test(&sealed),
@@ -11883,7 +11894,7 @@ mod tests {
     fn known_cached(pubkey_hex: &str) -> CachedProfile {
         CachedProfile {
             pubkey_hex: pubkey_hex.to_string(),
-            metadata: ProfileMetadata::from_metadata(nostr::Metadata::new().name("alice")),
+            metadata: ProfileMetadata::from_metadata(nostr::prelude::Metadata::new().name("alice")),
             state: ProfileState::Known,
             event_created_at: 1,
             fetched_at: 100,
@@ -11973,8 +11984,11 @@ mod tests {
     /// under one confirmed account must never invite another.
     #[test]
     fn a_key_package_confirmed_for_one_account_never_invites_another() {
-        let (signer, confirmed) = (nostr::Keys::generate(), nostr::Keys::generate());
-        let event = nostr::EventBuilder::new(nostr::Kind::Custom(30443), "")
+        let (signer, confirmed) = (
+            nostr::prelude::Keys::generate(),
+            nostr::prelude::Keys::generate(),
+        );
+        let event = nostr::prelude::EventBuilder::new(nostr::prelude::Kind::Custom(30443), "")
             .sign_with_keys(&signer)
             .expect("sign");
         let member = |author_npub: String| MemberKeyPackageFfi {
@@ -11984,7 +11998,7 @@ mod tests {
             nip65_write_relays: Vec::new(),
             author_npub,
         };
-        let npub = |keys: &nostr::Keys| hex_to_npub(&keys.public_key().to_hex());
+        let npub = |keys: &nostr::prelude::Keys| hex_to_npub(&keys.public_key().to_hex());
 
         for refused in [npub(&confirmed), String::new(), "not-a-key".to_string()] {
             assert!(
@@ -12026,7 +12040,7 @@ mod tests {
         // to remove.
         let off_curve = "00".repeat(32);
         assert!(
-            nostr::PublicKey::from_hex(&off_curve)
+            nostr::prelude::PublicKey::from_hex(&off_curve)
                 .expect("32 well-formed bytes")
                 .xonly()
                 .is_err(),
@@ -12547,7 +12561,7 @@ mod tests {
     /// identity as a HARD construction requirement (DM-4), so `new` now demands
     /// the secret bytes; the keys never touch a real network here.
     fn wipe_test_secret_bytes() -> Vec<u8> {
-        nostr::Keys::generate()
+        nostr::prelude::Keys::generate()
             .secret_key()
             .to_secret_bytes()
             .to_vec()
@@ -12938,18 +12952,18 @@ mod tests {
         // Wire kind per category.
         assert_eq!(
             relay_list_wire_kind(RelayTypeFfi::Inbox),
-            Ok(nostr::Kind::InboxRelays)
+            Ok(nostr::prelude::Kind::InboxRelays)
         );
         assert_eq!(
             relay_list_wire_kind(RelayTypeFfi::Nip65),
-            Ok(nostr::Kind::RelayList)
+            Ok(nostr::prelude::Kind::RelayList)
         );
         assert_eq!(
-            nostr::Kind::RelayList.as_u16(),
+            nostr::prelude::Kind::RelayList.as_u16(),
             10002,
             "Nip65 publishes kind 10002, not the retired 10051"
         );
-        assert_eq!(nostr::Kind::InboxRelays.as_u16(), 10050);
+        assert_eq!(nostr::prelude::Kind::InboxRelays.as_u16(), 10050);
 
         // Storage slot: Nip65 ↔ the persisted KeyPackage slot (W2, no migration).
         assert_eq!(
@@ -12966,7 +12980,7 @@ mod tests {
         );
 
         // The actually-built signed event carries kind 10002 for Nip65.
-        let keys = nostr::Keys::generate();
+        let keys = nostr::prelude::Keys::generate();
         let ev = build_relay_list_event_for(
             RelayTypeFfi::Nip65,
             &keys,
@@ -12976,7 +12990,7 @@ mod tests {
         .expect("build nip65 relay-list event");
         assert_eq!(
             ev.kind,
-            nostr::Kind::RelayList,
+            nostr::prelude::Kind::RelayList,
             "Nip65 relay-list event must be kind 10002"
         );
     }
@@ -12995,7 +13009,7 @@ mod tests {
     /// test can catch that.
     #[test]
     fn profile_relay_category_is_structurally_unpublishable() {
-        let keys = nostr::Keys::generate();
+        let keys = nostr::prelude::Keys::generate();
         let urls = vec!["wss://relay.example".to_string()];
 
         // 1. The wire-kind choke point every publish path funnels through.
@@ -13049,9 +13063,9 @@ mod tests {
 
     /// Builds an `AssignedFetch` with one author in each bucket.
     fn three_bucket_outcome() -> (AssignedFetch, String, String, String) {
-        let resolved_pk = nostr::Keys::generate().public_key();
-        let missed_pk = nostr::Keys::generate().public_key();
-        let unattempted_pk = nostr::Keys::generate().public_key();
+        let resolved_pk = nostr::prelude::Keys::generate().public_key();
+        let missed_pk = nostr::prelude::Keys::generate().public_key();
+        let unattempted_pk = nostr::prelude::Keys::generate().public_key();
         let outcome = AssignedFetch {
             resolved: vec![known_cached(&resolved_pk.to_hex())],
             missed: vec![missed_pk],
@@ -13098,7 +13112,7 @@ mod tests {
             resolved: Vec::new(),
             missed: Vec::new(),
             unattempted: (0..4)
-                .map(|_| nostr::Keys::generate().public_key())
+                .map(|_| nostr::prelude::Keys::generate().public_key())
                 .collect(),
         };
         let lists = profile_stamp_lists(&outcome);
@@ -13550,7 +13564,7 @@ impl LiveSyncFfi {
     /// or not `circle`'s identity.
     pub fn new_instance(circle: &CircleManagerFfi, own_pubkey_hex: String) -> Result<Self, String> {
         validate_pubkey_hex(&own_pubkey_hex, "own_pubkey")?;
-        let pk = nostr::PublicKey::from_hex(&normalize_pubkey_hex(&own_pubkey_hex))
+        let pk = nostr::prelude::PublicKey::from_hex(&normalize_pubkey_hex(&own_pubkey_hex))
             .map_err(|e| e.to_string())?;
         if pk != circle.inner.nip42_signer().public_key() {
             return Err("own_pubkey is not this account's identity".to_string());
@@ -14964,8 +14978,8 @@ mod maintenance_real_ffi_tests {
     };
     use haven_core::circle::RelayType;
     use haven_core::relay::recording_front::RecordingFront;
-    use nostr::{Keys, Kind};
-    use nostr_relay_builder::MockRelay;
+    use nostr::prelude::{Keys, Kind};
+    use nostr_sdk::local_relay::MockRelay;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Duration;
 
@@ -15019,12 +15033,12 @@ mod maintenance_real_ffi_tests {
     /// it a lookup of another account's relay lists or `KeyPackage` falls
     /// back to the production indexers — real public hosts.
     struct DiscoveryPlane {
-        asked: std::sync::Arc<std::sync::Mutex<Vec<nostr::PublicKey>>>,
+        asked: std::sync::Arc<std::sync::Mutex<Vec<nostr::prelude::PublicKey>>>,
     }
 
     impl DiscoveryPlane {
         /// How many `REQ`s named `account` as an author.
-        fn asked_about(&self, account: &nostr::PublicKey) -> usize {
+        fn asked_about(&self, account: &nostr::prelude::PublicKey) -> usize {
             self.asked
                 .lock()
                 .expect("the record of queries")
@@ -15035,12 +15049,12 @@ mod maintenance_real_ffi_tests {
     }
 
     #[derive(Debug)]
-    struct RecordAuthors(std::sync::Arc<std::sync::Mutex<Vec<nostr::PublicKey>>>);
+    struct RecordAuthors(std::sync::Arc<std::sync::Mutex<Vec<nostr::prelude::PublicKey>>>);
 
-    impl nostr_relay_builder::builder::QueryPolicy for RecordAuthors {
+    impl nostr_sdk::local_relay::QueryPolicy for RecordAuthors {
         fn admit_query<'a>(
             &'a self,
-            query: &'a nostr::Filter,
+            query: &'a nostr::prelude::Filter,
             _addr: &'a std::net::SocketAddr,
         ) -> nostr_sdk::prelude::BoxedFuture<'a, nostr_relay_builder::builder::PolicyResult>
         {
@@ -15067,8 +15081,8 @@ mod maintenance_real_ffi_tests {
                     .build()
                     .expect("runtime")
                     .block_on(async {
-                        let relay = nostr_relay_builder::LocalRelay::new(
-                            nostr_relay_builder::RelayBuilder::default()
+                        let relay = nostr_sdk::local_relay::LocalRelay::new(
+                            nostr_sdk::local_relay::RelayBuilder::default()
                                 .query_policy(RecordAuthors(recording)),
                         );
                         relay.run().await.expect("run the discovery relay");
@@ -15169,10 +15183,10 @@ mod maintenance_real_ffi_tests {
     #[derive(Debug)]
     struct CountEveryQuery(std::sync::Arc<std::sync::atomic::AtomicUsize>);
 
-    impl nostr_relay_builder::builder::QueryPolicy for CountEveryQuery {
+    impl nostr_sdk::local_relay::QueryPolicy for CountEveryQuery {
         fn admit_query<'a>(
             &'a self,
-            _query: &'a nostr::Filter,
+            _query: &'a nostr::prelude::Filter,
             _addr: &'a std::net::SocketAddr,
         ) -> nostr_sdk::prelude::BoxedFuture<'a, nostr_relay_builder::builder::PolicyResult>
         {
@@ -15188,7 +15202,7 @@ mod maintenance_real_ffi_tests {
         /// Every `REQ` any live relay has been asked.
         asked: std::sync::Arc<std::sync::atomic::AtomicUsize>,
         /// Kept alive for the test body.
-        _relays: Vec<nostr_relay_builder::LocalRelay>,
+        _relays: Vec<nostr_sdk::local_relay::LocalRelay>,
     }
 
     impl CountedProfilePlane {
@@ -15199,8 +15213,8 @@ mod maintenance_real_ffi_tests {
             let mut urls = Vec::new();
             let mut relays = Vec::new();
             for _ in 0..live {
-                let relay = nostr_relay_builder::LocalRelay::new(
-                    nostr_relay_builder::RelayBuilder::default()
+                let relay = nostr_sdk::local_relay::LocalRelay::new(
+                    nostr_sdk::local_relay::RelayBuilder::default()
                         .query_policy(CountEveryQuery(asked.clone())),
                 );
                 relay.run().await.expect("run a counting relay");
@@ -15243,10 +15257,10 @@ mod maintenance_real_ffi_tests {
         only_kind: Option<Kind>,
     }
 
-    impl nostr_relay_builder::builder::WritePolicy for RejectWritesWhenFlipped {
+    impl nostr_sdk::local_relay::WritePolicy for RejectWritesWhenFlipped {
         fn admit_event<'a>(
             &'a self,
-            event: &'a nostr::Event,
+            event: &'a nostr::prelude::Event,
             _addr: &'a std::net::SocketAddr,
         ) -> nostr_sdk::prelude::BoxedFuture<'a, nostr_relay_builder::builder::PolicyResult>
         {
@@ -15274,10 +15288,10 @@ mod maintenance_real_ffi_tests {
         seen: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     }
 
-    impl nostr_relay_builder::builder::WritePolicy for HoldKeyPackagesUntilOpened {
+    impl nostr_sdk::local_relay::WritePolicy for HoldKeyPackagesUntilOpened {
         fn admit_event<'a>(
             &'a self,
-            event: &'a nostr::Event,
+            event: &'a nostr::prelude::Event,
             _addr: &'a std::net::SocketAddr,
         ) -> nostr_sdk::prelude::BoxedFuture<'a, nostr_relay_builder::builder::PolicyResult>
         {
@@ -15346,7 +15360,7 @@ mod maintenance_real_ffi_tests {
             .expect("track the publication");
     }
 
-    fn kp_d_tag(ev: &nostr::Event) -> Option<String> {
+    fn kp_d_tag(ev: &nostr::prelude::Event) -> Option<String> {
         ev.tags.iter().find_map(|t| {
             let s = t.as_slice();
             (s.len() >= 2 && s[0] == "d").then(|| s[1].clone())
@@ -15361,14 +15375,17 @@ mod maintenance_real_ffi_tests {
     /// harmless here and carries the marker `check_engine_client_options.sh`
     /// allowlists it by.
     pub(super) async fn fetch_by_kind(
-        author: nostr::PublicKey,
+        author: nostr::prelude::PublicKey,
         kind: Kind,
         relay: &str,
-    ) -> Vec<nostr::Event> {
-        let client = nostr_sdk::Client::builder().build(); // test witness
+    ) -> Vec<nostr::prelude::Event> {
+        let client = nostr_sdk::prelude::Client::builder().build(); // test witness
         client.add_relay(relay).await.expect("add relay"); // e2e helper
         client.connect().await;
-        let filter = nostr::Filter::new().kind(kind).author(author).limit(64);
+        let filter = nostr::prelude::Filter::new()
+            .kind(kind)
+            .author(author)
+            .limit(64);
         let events = client
             .fetch_events(filter, Duration::from_secs(5))
             .await
@@ -16310,7 +16327,7 @@ mod maintenance_real_ffi_tests {
     fn kept(
         relay: &haven_core::relay::scripted_relay::ScriptedRelay,
         kind: Kind,
-    ) -> Vec<nostr::Event> {
+    ) -> Vec<nostr::prelude::Event> {
         relay
             .published()
             .into_iter()
@@ -16628,7 +16645,6 @@ mod maintenance_real_ffi_tests {
     async fn an_older_package_in_the_slot_is_healed_and_current_only_on_the_relays_ok_via_real_ffi()
     {
         use haven_core::relay::scripted_relay::{ScriptedRelay, Verdict};
-        use nostr::JsonUtil as _;
 
         let _keyring_guard = super::SHARED_KEYRING_TEST_LOCK.lock().await;
         install_test_seams();
@@ -16694,7 +16710,7 @@ mod maintenance_real_ffi_tests {
         assert_eq!(
             kept(&relay, Kind::Custom(30443))
                 .last()
-                .map(nostr::Event::as_json),
+                .map(nostr::prelude::Event::as_json),
             Some(tracked.event.as_json()),
             "a heal sends the tracked event byte for byte"
         );
@@ -16708,7 +16724,6 @@ mod maintenance_real_ffi_tests {
     async fn adding_a_kp_relay_republishes_the_list_everywhere_and_the_package_only_to_it_via_real_ffi(
     ) {
         use haven_core::relay::scripted_relay::ScriptedRelay;
-        use nostr::JsonUtil as _;
         use OwnRelayStatusFfi::Current;
 
         let _keyring_guard = super::SHARED_KEYRING_TEST_LOCK.lock().await;
@@ -16791,7 +16806,7 @@ mod maintenance_real_ffi_tests {
         assert_eq!(
             kept(&added, Kind::Custom(30443))
                 .iter()
-                .map(nostr::Event::as_json)
+                .map(nostr::prelude::Event::as_json)
                 .collect::<Vec<_>>(),
             [tracked.as_json()],
             "the new relay got the tracked event itself, once: a heal signs nothing"
@@ -16806,7 +16821,7 @@ mod maintenance_real_ffi_tests {
             .list_user_relays(RelayType::KeyPackage)
             .expect("the stored list");
         configured.sort();
-        let names_both = |list: &nostr::Event| {
+        let names_both = |list: &nostr::prelude::Event| {
             let mut named: Vec<String> = list
                 .tags
                 .iter()
@@ -17670,7 +17685,7 @@ mod maintenance_real_ffi_tests {
     async fn tc6_superseded_init_key_survives_a_failed_rotation_and_dies_on_a_confirmed_one() {
         use haven_core::nostr::mls::types::{LocationGroupConfig, PublishWork};
         use haven_core::relay::maintenance::{read_kp_lifetime, TrackedKpLifetime};
-        use nostr_relay_builder::{LocalRelay, RelayBuilder};
+        use nostr_sdk::local_relay::{LocalRelay, RelayBuilder};
         use std::sync::atomic::AtomicBool;
 
         let _keyring_guard = super::SHARED_KEYRING_TEST_LOCK.lock().await;
@@ -18017,9 +18032,9 @@ mod maintenance_real_ffi_tests {
     async fn welcome_to(
         inviter: &CircleManagerFfi,
         inviter_keys: &Keys,
-        key_package: &nostr::Event,
+        key_package: &nostr::prelude::Event,
         name: &str,
-    ) -> nostr::Event {
+    ) -> nostr::prelude::Event {
         use haven_core::nostr::mls::types::{LocationGroupConfig, PublishWork};
         let created = inviter
             .inner
@@ -18049,7 +18064,7 @@ mod maintenance_real_ffi_tests {
     }
 
     /// Whether `circle`'s user accepting the held `invitation` joined.
-    async fn accepted(circle: &CircleManagerFfi, invitation: &nostr::Event) -> bool {
+    async fn accepted(circle: &CircleManagerFfi, invitation: &nostr::prelude::Event) -> bool {
         circle
             .accept_invitation(invitation.id.to_bytes().to_vec())
             .await
@@ -18067,8 +18082,8 @@ mod maintenance_real_ffi_tests {
         dir: DataDir,
         circle: Option<CircleManagerFfi>,
         relay_mgr: RelayManagerFfi,
-        published: nostr::Event,
-        invitations: Vec<nostr::Event>,
+        published: nostr::prelude::Event,
+        invitations: Vec<nostr::prelude::Event>,
         _inviters: Vec<(DataDir, CircleManagerFfi)>,
     }
 
@@ -18142,7 +18157,6 @@ mod maintenance_real_ffi_tests {
 
         /// The poll finds invitation `which` and Haven holds it.
         async fn hold(&self, which: usize) {
-            use nostr::JsonUtil as _;
             assert!(
                 self.circle()
                     .process_gift_wrapped_invitation(
@@ -18171,7 +18185,7 @@ mod maintenance_real_ffi_tests {
 
         /// Another account invites this one with `key_package`; the index of
         /// the invitation, not yet shown to the invitee.
-        async fn invited_again(&mut self, tag: &str, key_package: &nostr::Event) -> usize {
+        async fn invited_again(&mut self, tag: &str, key_package: &nostr::prelude::Event) -> usize {
             let inviter_keys = Keys::generate();
             let inviter_dir = DataDir::new(tag);
             let inviter = CircleManagerFfi::new(inviter_dir.as_str(), secret_bytes(&inviter_keys))
@@ -18191,7 +18205,7 @@ mod maintenance_real_ffi_tests {
         }
 
         /// The one `KeyPackage` the relay serves right now.
-        async fn serving(&self) -> nostr::Event {
+        async fn serving(&self) -> nostr::prelude::Event {
             self.served("one KeyPackage is served", |_| true).await
         }
 
@@ -18209,7 +18223,11 @@ mod maintenance_real_ffi_tests {
         }
 
         /// The one KeyPackage the relay serves, once `want` holds of it.
-        async fn served(&self, what: &str, want: impl Fn(&nostr::Event) -> bool) -> nostr::Event {
+        async fn served(
+            &self,
+            what: &str,
+            want: impl Fn(&nostr::prelude::Event) -> bool,
+        ) -> nostr::prelude::Event {
             fetch_until(
                 self.keys.public_key(),
                 Kind::Custom(30443),
@@ -18668,8 +18686,7 @@ mod maintenance_real_ffi_tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn tc27_a_package_consumed_while_its_publish_was_in_flight_keeps_the_marker() {
-        use nostr::JsonUtil as _;
-        use nostr_relay_builder::{LocalRelay, RelayBuilder};
+        use nostr_sdk::local_relay::{LocalRelay, RelayBuilder};
         use std::sync::atomic::AtomicBool;
 
         let _keyring_guard = super::SHARED_KEYRING_TEST_LOCK.lock().await;
@@ -19028,7 +19045,7 @@ mod maintenance_real_ffi_tests {
             .expect("RelayManagerFfi::new_instance");
         let discovery = haven_core::relay::discovery_relays();
         let publisher = haven_core::relay::RelayManager::new();
-        let publish = |event: nostr::Event| {
+        let publish = |event: nostr::prelude::Event| {
             let (publisher, discovery) = (&publisher, &discovery);
             async move {
                 assert!(
@@ -19043,9 +19060,10 @@ mod maintenance_real_ffi_tests {
         };
 
         let stranded = Keys::generate();
-        let write = nostr::Tag::parse(["r", dead_loopback_relay().as_str()]).expect("an r tag");
+        let write =
+            nostr::prelude::Tag::parse(["r", dead_loopback_relay().as_str()]).expect("an r tag");
         publish(
-            nostr::EventBuilder::new(Kind::RelayList, "")
+            nostr::prelude::EventBuilder::new(Kind::RelayList, "")
                 .tags([write])
                 .sign_with_keys(&stranded)
                 .expect("sign the 10002"),
@@ -19084,7 +19102,7 @@ mod maintenance_real_ffi_tests {
             .expect("the fetch runs");
         assert_eq!(lookup.verdict, super::MemberLookupVerdictFfi::Found);
         let member = lookup.member.expect("a found lookup carries the member");
-        let found: nostr::Event =
+        let found: nostr::prelude::Event =
             serde_json::from_str(&member.key_package_json).expect("the package parses");
         assert_eq!(found.id, package.id);
         assert_eq!(
@@ -19125,7 +19143,7 @@ mod maintenance_real_ffi_tests {
         keys: &Keys,
         own: &[String],
         d: &str,
-    ) -> (nostr::Event, Vec<u8>) {
+    ) -> (nostr::prelude::Event, Vec<u8>) {
         let events = haven_core::relay::maintenance::build_kp_maintenance_events(
             circle.inner.session(),
             keys,
@@ -19154,8 +19172,7 @@ mod maintenance_real_ffi_tests {
     // ------------------------------------------------------------------------
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn tc17_overlapping_ticks_publish_one_key_package_into_one_slot_via_real_ffi() {
-        use nostr::JsonUtil as _;
-        use nostr_relay_builder::{LocalRelay, RelayBuilder};
+        use nostr_sdk::local_relay::{LocalRelay, RelayBuilder};
         use std::sync::atomic::AtomicUsize;
         use tokio::sync::Semaphore;
 
@@ -19236,7 +19253,10 @@ mod maintenance_real_ffi_tests {
         .await;
         assert_eq!(
             Some(served[0].as_json()),
-            tracked.published.as_ref().map(nostr::Event::as_json),
+            tracked
+                .published
+                .as_ref()
+                .map(nostr::prelude::Event::as_json),
             "the served event is the tracked one, byte for byte"
         );
         assert_eq!(kp_d_tag(&served[0]), Some(tracked.slot.clone()), "one slot");
@@ -19260,12 +19280,12 @@ mod maintenance_real_ffi_tests {
     /// an OK-acked write is already stored, so the first attempt normally
     /// suffices. The bound only covers a read racing the write's own connection.
     async fn fetch_until(
-        author: nostr::PublicKey,
+        author: nostr::prelude::PublicKey,
         kind: Kind,
         relay: &str,
         what: &str,
-        want: impl Fn(&[nostr::Event]) -> bool,
-    ) -> Vec<nostr::Event> {
+        want: impl Fn(&[nostr::prelude::Event]) -> bool,
+    ) -> Vec<nostr::prelude::Event> {
         for _ in 0..25 {
             let events = fetch_by_kind(author, kind, relay).await;
             if want(&events) {
@@ -19276,7 +19296,11 @@ mod maintenance_real_ffi_tests {
     }
 
     /// Whether a kind-5 deletion addresses the addressable coordinate of `d`.
-    fn deletes_slot(deletion: &nostr::Event, author: nostr::PublicKey, d: &str) -> bool {
+    fn deletes_slot(
+        deletion: &nostr::prelude::Event,
+        author: nostr::prelude::PublicKey,
+        d: &str,
+    ) -> bool {
         let want = format!("30443:{}:{d}", author.to_hex());
         deletion
             .tags
@@ -19534,7 +19558,7 @@ mod maintenance_real_ffi_tests {
     /// the same migration.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn tc10_no_retraction_until_the_replacement_is_acked_via_real_ffi() {
-        use nostr_relay_builder::{LocalRelay, RelayBuilder};
+        use nostr_sdk::local_relay::{LocalRelay, RelayBuilder};
         use std::sync::atomic::AtomicBool;
 
         let _keyring_guard = super::SHARED_KEYRING_TEST_LOCK.lock().await;
@@ -19653,7 +19677,7 @@ mod maintenance_real_ffi_tests {
     /// orphan published forever with nothing left to notice it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn tc13_a_refused_retraction_leaves_the_migration_open_via_real_ffi() {
-        use nostr_relay_builder::{LocalRelay, RelayBuilder};
+        use nostr_sdk::local_relay::{LocalRelay, RelayBuilder};
         use std::sync::atomic::AtomicBool;
 
         let _keyring_guard = super::SHARED_KEYRING_TEST_LOCK.lock().await;
@@ -19783,7 +19807,7 @@ mod maintenance_real_ffi_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn tc14_a_never_acked_retraction_does_not_starve_rotation_via_real_ffi() {
         use haven_core::relay::maintenance::{read_kp_lifetime, TrackedKpLifetime};
-        use nostr_relay_builder::{LocalRelay, RelayBuilder};
+        use nostr_sdk::local_relay::{LocalRelay, RelayBuilder};
         use std::sync::atomic::AtomicBool;
 
         let _keyring_guard = super::SHARED_KEYRING_TEST_LOCK.lock().await;
@@ -20331,7 +20355,10 @@ mod maintenance_real_ffi_tests {
         // "of this account" in a pre-fix slot that borrows the relay list's id.
         let mut forged = relay_list.clone();
         forged.kind = Kind::Custom(30443);
-        forged.tags = nostr::Tags::from_list(vec![nostr::Tag::identifier(legacy_slot_id())]);
+        forged.tags =
+            nostr::prelude::Tags::from_list(vec![
+                nostr::prelude::Tag::identifier(legacy_slot_id()),
+            ]);
         hostile.answer(
             |filter| {
                 filter
@@ -20396,8 +20423,8 @@ mod maintenance_real_ffi_tests {
         let keys = Keys::generate();
         let (circle, _dir) = circle_of(&keys, "gated-inbox");
         let store = MockRelay::run().await.expect("start MockRelay");
-        let wrap = nostr::EventBuilder::new(Kind::GiftWrap, "c2VhbGVk")
-            .tag(nostr::Tag::public_key(keys.public_key()))
+        let wrap = nostr::prelude::EventBuilder::new(Kind::GiftWrap, "c2VhbGVk")
+            .tag(nostr::prelude::Tag::public_key(keys.public_key()))
             .sign_with_keys(&Keys::generate())
             .expect("sign the wrap");
         let seeder = RelayManagerFfi::new_instance()
@@ -20414,7 +20441,7 @@ mod maintenance_real_ffi_tests {
             .await
             .expect("RelayManagerFfi::new_instance");
         let is_the_wrap = |json: &String| {
-            serde_json::from_str::<nostr::Event>(json).is_ok_and(|event| event == wrap)
+            serde_json::from_str::<nostr::prelude::Event>(json).is_ok_and(|event| event == wrap)
         };
 
         let per_relay = relay_mgr
@@ -20442,7 +20469,7 @@ mod maintenance_real_ffi_tests {
             "the poller was not handed the Welcome the gated relay holds"
         );
 
-        let answers: Vec<nostr::Event> = gated
+        let answers: Vec<nostr::prelude::Event> = gated
             .frames()
             .iter()
             .filter_map(|frame| serde_json::from_str::<serde_json::Value>(&frame.text).ok())
@@ -20518,13 +20545,13 @@ mod maintenance_real_ffi_tests {
         let recipient_keys = Keys::generate();
         let recipient = recipient_keys.public_key();
         let (circle, _dir) = circle_of(&recipient_keys, "forged-wrap");
-        let genuine = nostr::EventBuilder::new(Kind::GiftWrap, "b3BhcXVl")
-            .tag(nostr::Tag::public_key(recipient))
+        let genuine = nostr::prelude::EventBuilder::new(Kind::GiftWrap, "b3BhcXVl")
+            .tag(nostr::prelude::Tag::public_key(recipient))
             .sign_with_keys(&Keys::generate())
             .expect("sign the wrap");
         let mut forged = genuine.clone();
         forged.content = "Zm9yZ2Vk".to_owned();
-        let asks_for_wraps = |filter: &nostr::Filter| {
+        let asks_for_wraps = |filter: &nostr::prelude::Filter| {
             filter
                 .kinds
                 .as_ref()
@@ -20545,7 +20572,8 @@ mod maintenance_real_ffi_tests {
         );
         let is_the_genuine_wrap_alone = |wraps: &[String]| {
             wraps.len() == 1
-                && serde_json::from_str::<nostr::Event>(&wraps[0]).is_ok_and(|wrap| wrap == genuine)
+                && serde_json::from_str::<nostr::prelude::Event>(&wraps[0])
+                    .is_ok_and(|wrap| wrap == genuine)
         };
 
         let relay_mgr = RelayManagerFfi::new_instance()
@@ -20594,9 +20622,9 @@ mod maintenance_real_ffi_tests {
         let keys = Keys::generate();
         let (circle, _dir) = circle_of(&keys, "flooded-inbox");
         let wrap_aged = |age_secs: u64| {
-            nostr::EventBuilder::new(Kind::GiftWrap, "c2VhbGVk")
-                .tag(nostr::Tag::public_key(keys.public_key()))
-                .custom_created_at(nostr::Timestamp::now() - age_secs)
+            nostr::prelude::EventBuilder::new(Kind::GiftWrap, "c2VhbGVk")
+                .tag(nostr::prelude::Tag::public_key(keys.public_key()))
+                .custom_created_at(nostr::prelude::Timestamp::now() - age_secs)
                 .sign_with_keys(&Keys::generate())
                 .expect("sign the wrap")
         };
@@ -20625,7 +20653,8 @@ mod maintenance_real_ffi_tests {
         assert!(
             polled
                 .iter()
-                .any(|json| serde_json::from_str::<nostr::Event>(json).is_ok_and(|w| w == welcome)),
+                .any(|json| serde_json::from_str::<nostr::prelude::Event>(json)
+                    .is_ok_and(|w| w == welcome)),
             "a flood of gift wraps pushed the Welcome out of the poll"
         );
         assert_eq!(polled.len(), 151, "the poll did not read the whole inbox");
@@ -20641,20 +20670,20 @@ mod maintenance_real_ffi_tests {
     /// this account and a kind is answered with every event it holds, whoever
     /// signed it and whatever its kind.
     #[derive(Debug)]
-    struct Substitutes(nostr_relay_builder::prelude::MemoryDatabase);
+    struct Substitutes(nostr_memory::MemoryDatabase);
 
-    impl nostr_relay_builder::prelude::NostrDatabase for Substitutes {
+    impl nostr_sdk::prelude::NostrDatabase for Substitutes {
         fn backend(&self) -> nostr_relay_builder::prelude::Backend {
             self.0.backend()
         }
 
         fn save_event<'a>(
             &'a self,
-            event: &'a nostr::Event,
+            event: &'a nostr::prelude::Event,
         ) -> nostr_relay_builder::prelude::BoxedFuture<
             'a,
             Result<
-                nostr_relay_builder::prelude::SaveEventStatus,
+                nostr_sdk::prelude::SaveEventStatus,
                 nostr_relay_builder::prelude::DatabaseError,
             >,
         > {
@@ -20663,11 +20692,11 @@ mod maintenance_real_ffi_tests {
 
         fn check_id<'a>(
             &'a self,
-            event_id: &'a nostr::EventId,
+            event_id: &'a nostr::prelude::EventId,
         ) -> nostr_relay_builder::prelude::BoxedFuture<
             'a,
             Result<
-                nostr_relay_builder::prelude::DatabaseEventStatus,
+                nostr_sdk::prelude::DatabaseEventStatus,
                 nostr_relay_builder::prelude::DatabaseError,
             >,
         > {
@@ -20676,17 +20705,17 @@ mod maintenance_real_ffi_tests {
 
         fn event_by_id<'a>(
             &'a self,
-            event_id: &'a nostr::EventId,
+            event_id: &'a nostr::prelude::EventId,
         ) -> nostr_relay_builder::prelude::BoxedFuture<
             'a,
-            Result<Option<nostr::Event>, nostr_relay_builder::prelude::DatabaseError>,
+            Result<Option<nostr::prelude::Event>, nostr_relay_builder::prelude::DatabaseError>,
         > {
             self.0.event_by_id(event_id)
         }
 
         fn count(
             &self,
-            filter: nostr::Filter,
+            filter: nostr::prelude::Filter,
         ) -> nostr_relay_builder::prelude::BoxedFuture<
             '_,
             Result<usize, nostr_relay_builder::prelude::DatabaseError>,
@@ -20696,7 +20725,7 @@ mod maintenance_real_ffi_tests {
 
         fn query(
             &self,
-            mut filter: nostr::Filter,
+            mut filter: nostr::prelude::Filter,
         ) -> nostr_relay_builder::prelude::BoxedFuture<
             '_,
             Result<
@@ -20711,7 +20740,7 @@ mod maintenance_real_ffi_tests {
 
         fn delete(
             &self,
-            filter: nostr::Filter,
+            filter: nostr::prelude::Filter,
         ) -> nostr_relay_builder::prelude::BoxedFuture<
             '_,
             Result<(), nostr_relay_builder::prelude::DatabaseError>,
@@ -20729,9 +20758,9 @@ mod maintenance_real_ffi_tests {
         }
     }
 
-    async fn substituting_relay() -> nostr_relay_builder::LocalRelay {
-        let relay = nostr_relay_builder::LocalRelay::new(
-            nostr_relay_builder::RelayBuilder::default().database(Substitutes(
+    async fn substituting_relay() -> nostr_sdk::local_relay::LocalRelay {
+        let relay = nostr_sdk::local_relay::LocalRelay::new(
+            nostr_sdk::local_relay::RelayBuilder::default().database(Substitutes(
                 nostr_relay_builder::prelude::MemoryDatabase::with_opts(
                     nostr_relay_builder::prelude::MemoryDatabaseOptions {
                         events: true,
@@ -20745,9 +20774,9 @@ mod maintenance_real_ffi_tests {
     }
 
     /// A validly signed 30443 in slot `d`, signed by `signer`.
-    fn signed_key_package_event(signer: &Keys, d: &str, content: &str) -> nostr::Event {
-        nostr::EventBuilder::new(Kind::Custom(30443), content)
-            .tag(nostr::Tag::parse(["d", d]).expect("d tag"))
+    fn signed_key_package_event(signer: &Keys, d: &str, content: &str) -> nostr::prelude::Event {
+        nostr::prelude::EventBuilder::new(Kind::Custom(30443), content)
+            .tag(nostr::prelude::Tag::parse(["d", d]).expect("d tag"))
             .sign_with_keys(signer)
             .expect("sign")
     }
@@ -20872,7 +20901,7 @@ mod maintenance_real_ffi_tests {
             &own,
         )
         .expect("build the repoint event");
-        copy.event = nostr::EventBuilder::new(copy.event.kind, copy.event.content.clone())
+        copy.event = nostr::prelude::EventBuilder::new(copy.event.kind, copy.event.content.clone())
             .tags(copy.event.tags.clone())
             .sign_with_keys(&Keys::generate())
             .expect("re-sign our package elsewhere");
@@ -20937,8 +20966,8 @@ mod maintenance_real_ffi_tests {
             )
             .await
             .expect("seed the foreign slot");
-        let own_note = nostr::EventBuilder::new(Kind::TextNote, "")
-            .tag(nostr::Tag::parse(["d", planted.as_str()]).expect("d tag"))
+        let own_note = nostr::prelude::EventBuilder::new(Kind::TextNote, "")
+            .tag(nostr::prelude::Tag::parse(["d", planted.as_str()]).expect("d tag"))
             .sign_with_keys(&keys)
             .expect("sign");
         relay_mgr
@@ -20984,8 +21013,8 @@ mod maintenance_real_ffi_tests {
             .add_user_relay(url.clone(), RelayTypeFfi::Inbox)
             .await
             .expect("register own inbox relay");
-        let foreign_list = nostr::EventBuilder::new(Kind::InboxRelays, "")
-            .tag(nostr::Tag::parse(["relay", url.as_str()]).expect("relay tag"))
+        let foreign_list = nostr::prelude::EventBuilder::new(Kind::InboxRelays, "")
+            .tag(nostr::prelude::Tag::parse(["relay", url.as_str()]).expect("relay tag"))
             .sign_with_keys(&Keys::generate())
             .expect("sign");
         relay_mgr
@@ -21038,9 +21067,9 @@ mod maintenance_real_ffi_tests {
                     .await
                     .expect("register a key-package relay");
                 let list = |names: &str, at: u64| {
-                    nostr::EventBuilder::new(Kind::InboxRelays, "")
-                        .tag(nostr::Tag::parse(["relay", names]).expect("relay tag"))
-                        .custom_created_at(nostr::Timestamp::from_secs(at))
+                    nostr::prelude::EventBuilder::new(Kind::InboxRelays, "")
+                        .tag(nostr::prelude::Tag::parse(["relay", names]).expect("relay tag"))
+                        .custom_created_at(nostr::prelude::Timestamp::from_secs(at))
                         .sign_with_keys(&keys)
                         .expect("sign")
                 };
@@ -21112,12 +21141,12 @@ mod maintenance_real_ffi_tests {
 
     /// Records the id and kind of every event a relay is offered, in order.
     #[derive(Debug)]
-    struct RecordWrites(std::sync::Arc<std::sync::Mutex<Vec<(nostr::EventId, Kind)>>>);
+    struct RecordWrites(std::sync::Arc<std::sync::Mutex<Vec<(nostr::prelude::EventId, Kind)>>>);
 
-    impl nostr_relay_builder::builder::WritePolicy for RecordWrites {
+    impl nostr_sdk::local_relay::WritePolicy for RecordWrites {
         fn admit_event<'a>(
             &'a self,
-            event: &'a nostr::Event,
+            event: &'a nostr::prelude::Event,
             _addr: &'a std::net::SocketAddr,
         ) -> nostr_sdk::prelude::BoxedFuture<'a, nostr_relay_builder::builder::PolicyResult>
         {
@@ -21134,8 +21163,8 @@ mod maintenance_real_ffi_tests {
         let _keyring_guard = super::SHARED_KEYRING_TEST_LOCK.lock().await;
         install_test_seams();
         let offered = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let relay = nostr_relay_builder::LocalRelay::new(
-            nostr_relay_builder::RelayBuilder::default()
+        let relay = nostr_sdk::local_relay::LocalRelay::new(
+            nostr_sdk::local_relay::RelayBuilder::default()
                 .write_policy(RecordWrites(offered.clone())),
         );
         relay.run().await.expect("run the own relay");
@@ -21315,8 +21344,8 @@ mod maintenance_real_ffi_tests {
     {
         let _keyring_guard = super::SHARED_KEYRING_TEST_LOCK.lock().await;
         install_test_seams();
-        let relay = nostr_relay_builder::LocalRelay::new(
-            nostr_relay_builder::RelayBuilder::default().write_policy(RejectWritesWhenFlipped {
+        let relay = nostr_sdk::local_relay::LocalRelay::new(
+            nostr_sdk::local_relay::RelayBuilder::default().write_policy(RejectWritesWhenFlipped {
                 flipped: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
                 only_kind: None,
             }),
@@ -21409,8 +21438,8 @@ mod maintenance_real_ffi_tests {
         let _keyring_guard = super::SHARED_KEYRING_TEST_LOCK.lock().await;
         install_test_seams();
         let reject = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let relay = nostr_relay_builder::LocalRelay::new(
-            nostr_relay_builder::RelayBuilder::default().write_policy(RejectWritesWhenFlipped {
+        let relay = nostr_sdk::local_relay::LocalRelay::new(
+            nostr_sdk::local_relay::RelayBuilder::default().write_policy(RejectWritesWhenFlipped {
                 flipped: reject.clone(),
                 only_kind: Some(Kind::Custom(30443)),
             }),
@@ -21588,8 +21617,6 @@ mod maintenance_real_ffi_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn the_removal_scrub_deletes_the_last_published_list_at_the_dropped_relay_only_via_real_ffi(
     ) {
-        use nostr::JsonUtil as _;
-
         let _keyring_guard = super::SHARED_KEYRING_TEST_LOCK.lock().await;
         install_test_seams();
         let kept_relay = MockRelay::run().await.expect("start the kept relay");
@@ -21643,7 +21670,8 @@ mod maintenance_real_ffi_tests {
         // there, whichever second the passes land in: the in-process relay
         // bounds no `created_at`, and a minute outlasts the scrubs below, as
         // the premise at each one checks.
-        let ahead = i64::try_from(nostr::Timestamp::now().as_secs()).expect("a clock") + 60;
+        let ahead =
+            i64::try_from(nostr::prelude::Timestamp::now().as_secs()).expect("a clock") + 60;
         let mut first = Vec::new();
         for (relay_type, kind) in lists {
             let list = fetch_by_kind(author, kind, &dropped).await;
@@ -21702,16 +21730,17 @@ mod maintenance_real_ffi_tests {
                 "{kind}: an empty replacement could read as an account with no relays"
             );
             assert!(
-                last[0].created_at > nostr::Timestamp::now(),
+                last[0].created_at > nostr::prelude::Timestamp::now(),
                 "{kind}: premise, the list to delete is dated ahead of the clock"
             );
             assert!(
                 scrub.targets == [dropped.clone()],
                 "{kind}: the dropped relay only"
             );
-            let deletion =
-                nostr::Event::from_json(scrub.deletion_event_json.as_deref().expect("a deletion"))
-                    .expect("the deletion parses");
+            let deletion = nostr::prelude::Event::from_json(
+                scrub.deletion_event_json.as_deref().expect("a deletion"),
+            )
+            .expect("the deletion parses");
             deletion.verify().expect("id and signature verify");
             assert!(deletion.pubkey == author, "{kind}: signed by the identity");
             assert_eq!(deletion.kind, Kind::EventDeletion);
@@ -21774,8 +21803,6 @@ mod maintenance_real_ffi_tests {
     /// production sequence lands in within milliseconds.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn the_corrected_list_outlives_the_removals_deletion_wherever_both_land_via_real_ffi() {
-        use nostr::JsonUtil as _;
-
         let _keyring_guard = super::SHARED_KEYRING_TEST_LOCK.lock().await;
         install_test_seams();
         let kept_relay = MockRelay::run().await.expect("start the kept relay");
@@ -21796,7 +21823,7 @@ mod maintenance_real_ffi_tests {
             (RelayTypeFfi::Inbox, Kind::InboxRelays),
             (RelayTypeFfi::Nip65, Kind::RelayList),
         ];
-        let names = |list: &nostr::Event, url: &str| {
+        let names = |list: &nostr::prelude::Event, url: &str| {
             list.tags
                 .iter()
                 .any(|tag| tag.as_slice().get(1).map(String::as_str) == Some(url))
@@ -21826,7 +21853,7 @@ mod maintenance_real_ffi_tests {
 
         // Ahead of every first list, so each is behind the frozen clock; the
         // in-process relays bound no `created_at`.
-        let now = i64::try_from(nostr::Timestamp::now().as_secs()).expect("a clock") + 60;
+        let now = i64::try_from(nostr::prelude::Timestamp::now().as_secs()).expect("a clock") + 60;
         let at = u64::try_from(now).expect("a clock");
         let deletions = haven_core::relay::at_relay_list_clock_for_test(now, async {
             let mut deletions = Vec::new();
@@ -21841,7 +21868,7 @@ mod maintenance_real_ffi_tests {
                     .await
                     .expect("build the scrub");
                 assert!(scrub.targets == [dropped.clone()], "{kind}: premise");
-                let deletion = nostr::Event::from_json(
+                let deletion = nostr::prelude::Event::from_json(
                     scrub.deletion_event_json.as_deref().expect("a deletion"),
                 )
                 .expect("the deletion parses");
@@ -22077,7 +22104,9 @@ mod maintenance_real_ffi_tests {
             .inner
             .upsert_profile_if_newer(&CachedProfile {
                 pubkey_hex: stranger_hex.clone(),
-                metadata: ProfileMetadata::from_metadata(nostr::Metadata::new().name("stranger")),
+                metadata: ProfileMetadata::from_metadata(
+                    nostr::prelude::Metadata::new().name("stranger"),
+                ),
                 state: ProfileState::Known,
                 event_created_at: 1,
                 fetched_at: profile_now_secs(),
@@ -22141,7 +22170,9 @@ mod maintenance_real_ffi_tests {
             .inner
             .upsert_profile_if_newer(&CachedProfile {
                 pubkey_hex: known.clone(),
-                metadata: ProfileMetadata::from_metadata(nostr::Metadata::new().name("known")),
+                metadata: ProfileMetadata::from_metadata(
+                    nostr::prelude::Metadata::new().name("known"),
+                ),
                 state: ProfileState::Known,
                 event_created_at: 1,
                 fetched_at: profile_now_secs(),
@@ -22199,7 +22230,9 @@ mod maintenance_real_ffi_tests {
             .inner
             .upsert_profile(&CachedProfile {
                 pubkey_hex: resolved.to_hex(),
-                metadata: ProfileMetadata::from_metadata(nostr::Metadata::new().name("alice")),
+                metadata: ProfileMetadata::from_metadata(
+                    nostr::prelude::Metadata::new().name("alice"),
+                ),
                 state: ProfileState::Known,
                 event_created_at: 1_000,
                 fetched_at: 2_000,
@@ -22377,13 +22410,11 @@ mod maintenance_real_ffi_tests {
         }
 
         /// This account's profile `content`, signed, stamped after `after`.
-        fn profile(&self, content: &str, after: Option<u64>) -> nostr::Event {
-            use nostr::JsonUtil as _;
-
+        fn profile(&self, content: &str, after: Option<u64>) -> nostr::prelude::Event {
             haven_core::profile::build_metadata_event(
                 &self.keys,
                 &ProfileMetadata::from_metadata(
-                    nostr::Metadata::from_json(content).expect("metadata"),
+                    nostr::prelude::Metadata::from_json(content).expect("metadata"),
                 ),
                 after,
             )
@@ -22392,16 +22423,14 @@ mod maintenance_real_ffi_tests {
 
         /// Makes `event` the profile this device holds as the one it last
         /// published: the dated row and the record of the publish.
-        fn hold_as_published(&self, event: &nostr::Event) {
-            use nostr::JsonUtil as _;
-
+        fn hold_as_published(&self, event: &nostr::prelude::Event) {
             let now = profile_now_secs();
             self.circle
                 .inner
                 .upsert_profile(&CachedProfile {
                     pubkey_hex: self.own_hex(),
                     metadata: ProfileMetadata::from_metadata(
-                        nostr::Metadata::from_json(&event.content).expect("metadata"),
+                        nostr::prelude::Metadata::from_json(&event.content).expect("metadata"),
                     ),
                     state: ProfileState::Known,
                     event_created_at: i64::try_from(event.created_at.as_secs())
@@ -22420,7 +22449,7 @@ mod maintenance_real_ffi_tests {
         /// and otherwise as one that holds nothing.
         fn count_requests(
             &self,
-            event: &nostr::Event,
+            event: &nostr::prelude::Event,
             serves: fn(usize) -> bool,
         ) -> [std::sync::Arc<std::sync::atomic::AtomicUsize>; 3] {
             use haven_core::relay::scripted_relay::Frame;
@@ -22447,7 +22476,7 @@ mod maintenance_real_ffi_tests {
         }
 
         /// Every profile event the pool has taken, relay by relay.
-        fn profiles_sent(&self) -> Vec<nostr::Event> {
+        fn profiles_sent(&self) -> Vec<nostr::prelude::Event> {
             self.pool
                 .iter()
                 .flat_map(haven_core::relay::scripted_relay::ScriptedRelay::published)
@@ -22467,7 +22496,7 @@ mod maintenance_real_ffi_tests {
     }
 
     /// The fields of a profile event's content, by name.
-    fn profile_fields(event: &nostr::Event) -> std::collections::BTreeMap<String, String> {
+    fn profile_fields(event: &nostr::prelude::Event) -> std::collections::BTreeMap<String, String> {
         serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&event.content)
             .expect("a profile's content is a JSON object")
             .into_iter()
@@ -22664,7 +22693,10 @@ mod maintenance_real_ffi_tests {
     /// that was deleted.
     async fn delete_with_one_relay_refusing(
         fx: &ScriptedProfilePool,
-    ) -> (std::sync::Arc<std::sync::atomic::AtomicBool>, nostr::Event) {
+    ) -> (
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        nostr::prelude::Event,
+    ) {
         let deleted = fx.profile(DELETED_PROFILE, None);
         fx.hold_as_published(&deleted);
         let refusing = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
@@ -22957,7 +22989,7 @@ mod maintenance_real_ffi_tests {
     /// it as it is.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_deletion_no_relay_acknowledged_leaves_the_own_row_as_it_was() {
-        use nostr_relay_builder::{LocalRelay, RelayBuilder};
+        use nostr_sdk::local_relay::{LocalRelay, RelayBuilder};
         use std::sync::atomic::AtomicBool;
 
         let _keyring_guard = super::SHARED_KEYRING_TEST_LOCK.lock().await;
@@ -22986,7 +23018,9 @@ mod maintenance_real_ffi_tests {
         assert_profile_pool_is_local(&circle, 3);
         let held = CachedProfile {
             pubkey_hex: own_hex.clone(),
-            metadata: ProfileMetadata::from_metadata(nostr::Metadata::new().display_name("Old")),
+            metadata: ProfileMetadata::from_metadata(
+                nostr::prelude::Metadata::new().display_name("Old"),
+            ),
             state: ProfileState::Known,
             event_created_at: profile_now_secs(),
             fetched_at: profile_now_secs(),
@@ -23055,7 +23089,8 @@ mod maintenance_real_ffi_tests {
         let fed = vec![fed_relay.url().await.to_string()];
         let relay = haven_core::relay::RelayManager::new();
 
-        let old = ProfileMetadata::from_metadata(nostr::Metadata::new().display_name("Old"));
+        let old =
+            ProfileMetadata::from_metadata(nostr::prelude::Metadata::new().display_name("Old"));
         let earlier = profile_now_secs() - 10;
         let deleted = haven_core::relay::at_relay_list_clock_for_test(earlier, async {
             haven_core::profile::build_metadata_event(&keys, &old, None)
@@ -23312,7 +23347,9 @@ mod maintenance_real_ffi_tests {
     }
 
     /// The distinct events among `sent`, by id.
-    fn distinct_ids(sent: &[nostr::Event]) -> std::collections::BTreeSet<nostr::EventId> {
+    fn distinct_ids(
+        sent: &[nostr::prelude::Event],
+    ) -> std::collections::BTreeSet<nostr::prelude::EventId> {
         sent.iter().map(|event| event.id).collect()
     }
 
@@ -25088,8 +25125,8 @@ mod maintenance_real_ffi_tests {
     /// An in-process relay behind a recording front: the product is told the
     /// front's address and nothing else.
     pub(super) struct FrontedRelay {
-        _server: nostr_relay_builder::LocalRelay,
-        db: nostr_relay_builder::prelude::MemoryDatabase,
+        _server: nostr_sdk::local_relay::LocalRelay,
+        db: nostr_memory::MemoryDatabase,
         pub(super) front: RecordingFront,
     }
 
@@ -25121,8 +25158,8 @@ mod maintenance_real_ffi_tests {
             // binds; a fresh one is picked then.
             let mut tries = 0;
             let server = loop {
-                let server = nostr_relay_builder::LocalRelay::new(
-                    nostr_relay_builder::RelayBuilder::default().database(db.clone()),
+                let server = nostr_sdk::local_relay::LocalRelay::new(
+                    nostr_sdk::local_relay::RelayBuilder::default().database(db.clone()),
                 );
                 let started = server.run().await;
                 if let Err(nostr_relay_builder::Error::IO(error)) = &started {
@@ -25154,7 +25191,7 @@ mod maintenance_real_ffi_tests {
     /// key-package relay is the one finding.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn ffi_account_and_profile_traffic_stays_on_its_planes() {
-        use nostr_relay_builder::prelude::NostrDatabase as _;
+        use nostr_sdk::prelude::NostrDatabase as _;
         use planes::planes::frame::Frame;
         use planes::planes::judge::{judge, Class, Judgement, Observed};
         use planes::planes::policy::{Row, Verb};
@@ -25304,7 +25341,9 @@ mod maintenance_real_ffi_tests {
                 .iter()
                 .filter_map(|(_, _, _, text)| serde_json::from_str::<serde_json::Value>(text).ok())
                 .filter(|value| value.get(0).and_then(serde_json::Value::as_str) == Some("EVENT"))
-                .filter_map(|value| serde_json::from_value::<nostr::Event>(value[1].clone()).ok())
+                .filter_map(|value| {
+                    serde_json::from_value::<nostr::prelude::Event>(value[1].clone()).ok()
+                })
                 .chain(std::iter::once(legacy.event.clone()))
             {
                 table.index_event(&event.id.to_hex(), event.kind.as_u16(), None);
@@ -25358,7 +25397,9 @@ mod maintenance_real_ffi_tests {
 
         let kind0 = haven_core::profile::build_metadata_event(
             &keys,
-            &ProfileMetadata::from_metadata(nostr::Metadata::new().display_name("Quiet Wanderer")),
+            &ProfileMetadata::from_metadata(
+                nostr::prelude::Metadata::new().display_name("Quiet Wanderer"),
+            ),
             None,
         )
         .expect("a kind 0");
@@ -25431,16 +25472,14 @@ mod maintenance_real_ffi_tests {
     /// relay-authored text reaches an FFI error string (Rule 15).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_gift_wrap_that_opens_no_invitation_is_a_typed_unusable() {
-        use nostr::JsonUtil as _;
-
         let _keyring_guard = super::SHARED_KEYRING_TEST_LOCK.lock().await;
         install_test_seams();
         let keys = Keys::generate();
         let dir = DataDir::new("intake_unusable");
         let manager = CircleManagerFfi::new(dir.as_str(), secret_bytes(&keys))
             .expect("CircleManagerFfi::new");
-        let stranger = nostr::EventBuilder::new(Kind::GiftWrap, "bm90IGEgd2VsY29tZQ==")
-            .tag(nostr::Tag::public_key(keys.public_key()))
+        let stranger = nostr::prelude::EventBuilder::new(Kind::GiftWrap, "bm90IGEgd2VsY29tZQ==")
+            .tag(nostr::prelude::Tag::public_key(keys.public_key()))
             .sign_with_keys(&Keys::generate())
             .expect("a wrap signs");
         for json in [
@@ -25483,8 +25522,8 @@ mod member_directory_real_ffi_tests {
         CircleManagerFfi, DirectoryTierFfi, MemberKeyPackageFfi, RelayManagerFfi, RelayTypeFfi,
     };
     use haven_core::circle::DIRECTORY_RETENTION_SECS;
-    use nostr::{Keys, Kind};
-    use nostr_relay_builder::MockRelay;
+    use nostr::prelude::{Keys, Kind};
+    use nostr_sdk::local_relay::MockRelay;
 
     /// The start of the current UTC day, in Unix seconds.
     ///
@@ -25698,7 +25737,7 @@ mod member_directory_real_ffi_tests {
         let other_keys = Keys::generate();
         let other = published_member(&url, &other_keys).await;
         let package = haven_core::nostr::mls::SessionManager::key_package_from_event(
-            &<nostr::Event as nostr::JsonUtil>::from_json(&other.key_package_json)
+            &<nostr::prelude::Event as nostr::JsonUtil>::from_json(&other.key_package_json)
                 .expect("a key package event"),
         )
         .expect("a key package");
@@ -26414,9 +26453,9 @@ mod log_anonymity_tests {
             "IngestOutcomeFfi",
         );
         let sealed = || super::SealedLocationFfi {
-            event: nostr::EventBuilder::new(nostr::Kind::Custom(445), TEXT)
-                .tag(nostr::Tag::custom(nostr::TagKind::h(), [HEX_ID]))
-                .sign_with_keys(&nostr::Keys::generate())
+            event: nostr::prelude::EventBuilder::new(nostr::prelude::Kind::Custom(445), TEXT)
+                .tag(nostr::prelude::Tag::custom(nostr::TagKind::h(), [HEX_ID]))
+                .sign_with_keys(&nostr::prelude::Keys::generate())
                 .expect("signed"),
         };
         assert_debug_redacted!(sealed(), "SealedLocationFfi", NEEDLES);
@@ -26895,7 +26934,7 @@ mod log_anonymity_tests {
         let _guard = super::SHARED_KEYRING_TEST_LOCK.blocking_lock();
         super::maintenance_real_ffi_tests::install_test_seams();
         let dir = super::maintenance_real_ffi_tests::DataDir::new("alias_manager");
-        let secret = nostr::Keys::generate()
+        let secret = nostr::prelude::Keys::generate()
             .secret_key()
             .to_secret_bytes()
             .to_vec();
@@ -27010,10 +27049,10 @@ mod driver_real_ffi_tests {
         LocationMessageResultKindFfi, LocationPublishFfi, MemberKeyPackageFfi, PublishStatusFfi,
         ReceiveVerdictFfi, RefusalFfi, RelayManagerFfi, RepairKindFfi,
     };
-    use nostr::Keys;
-    use nostr_relay_builder::MockRelay;
+    use nostr::prelude::Keys;
+    use nostr_sdk::local_relay::MockRelay;
 
-    async fn package_of(keys: &Keys, relay: &str) -> nostr::Event {
+    async fn package_of(keys: &Keys, relay: &str) -> nostr::prelude::Event {
         let dir = DataDir::new("driver_package");
         let member = haven_core::circle::CircleManager::new_unencrypted(
             std::path::Path::new(&dir.as_str()),
@@ -27096,7 +27135,7 @@ mod driver_real_ffi_tests {
 
         // A change asked for away from the foreground is refused, typed.
         let carol = Keys::generate();
-        let carol_member = |event: &nostr::Event| MemberKeyPackageFfi {
+        let carol_member = |event: &nostr::prelude::Event| MemberKeyPackageFfi {
             key_package_json: serde_json::to_string(event).expect("json"),
             inbox_relays: vec![url.clone()],
             nip65_relays: Vec::new(),
@@ -27255,8 +27294,8 @@ mod publish_event_ffi_tests {
         allow_ws_loopback_for_test, DeviceClockComplaintFfi, PublishFailureFfi, PublishRefusalFfi,
         PublishResultFfi, RelayManagerFfi,
     };
-    use nostr::{EventBuilder, Filter, JsonUtil, Keys, Kind};
-    use nostr_relay_builder::MockRelay;
+    use nostr::prelude::{EventBuilder, Filter, Keys, Kind};
+    use nostr_sdk::local_relay::MockRelay;
 
     /// What a relay at `url` holds of `kind`.
     async fn held(url: &str, kind: Kind) -> usize {

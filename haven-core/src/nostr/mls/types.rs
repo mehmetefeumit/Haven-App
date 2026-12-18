@@ -15,9 +15,7 @@
 
 // ── Dark Matter re-exports (the DM-3 consumer surface) ───────────────────────
 pub use cgka_engine::openmls_projection::OpenMlsContentKind;
-pub use cgka_session::{
-    CreateGroupEffects, IngestEffects, PublishWork, QueuedIntentRef, SessionEffects,
-};
+pub use cgka_session::IngestEffects;
 pub use cgka_traits::app_components::{AppComponentData, ACCOUNT_IDENTITY_PROOF_COMPONENT_ID};
 pub use cgka_traits::engine::{
     CreateGroupRequest, GroupEvent, GroupStateChange, KeyPackage, KeyPackageSource, SendIntent,
@@ -35,7 +33,8 @@ pub use cgka_traits::types::{EpochId, GroupId, MemberId, MessageId};
 pub use cgka_traits::{
     FanoutTargetStatus, TransportEndpointFailureKind, TransportEndpointRejectionCategory,
 };
-pub use nostr::Event;
+pub use marmot_session::{CreateGroupEffects, PublishWork, QueuedIntentRef, SessionEffects};
+pub use nostr::prelude::Event;
 
 // ── Typed engine errors — MATCHED, NEVER FORMATTED ───────────────────────────
 //
@@ -51,9 +50,9 @@ pub use nostr::Event;
 // no `{e:?}`, no `.unwrap()`/`.expect()` on a `Result<_, SessionError>`, no
 // `assert!(…, "{e}")` — a classification may carry only a value-free verdict.
 #[cfg(any(test, feature = "test-utils"))]
-pub use cgka_session::SessionError;
-#[cfg(any(test, feature = "test-utils"))]
 pub use cgka_traits::error::EngineError;
+#[cfg(any(test, feature = "test-utils"))]
+pub use marmot_session::SessionError;
 
 use cgka_traits::{FanoutMlsState, OutboundFanout, TransportEndpointFailure};
 
@@ -1363,7 +1362,7 @@ pub struct FanoutProbe {
     /// The acknowledgement count frozen at staging.
     pub required_acks: usize,
     /// The frozen event's id.
-    pub event_id: nostr::EventId,
+    pub event_id: nostr::prelude::EventId,
     /// The frozen signed event's exact transport bytes.
     pub payload: Vec<u8>,
     /// How many Welcomes the row holds for release on its confirm.
@@ -1406,7 +1405,7 @@ impl FanoutProbe {
                 .collect(),
             statuses: fanout.target_statuses().to_vec(),
             required_acks: fanout.request().required_acks,
-            event_id: nostr::EventId::from_slice(fanout.message_id().as_slice()).ok()?,
+            event_id: nostr::prelude::EventId::from_slice(fanout.message_id().as_slice()).ok()?,
             payload: fanout.request().message.payload.clone(),
             held_welcomes: fanout.pending_post_confirmation_welcomes().len(),
             welcome_ids: fanout
@@ -1439,7 +1438,7 @@ mod tests {
         let dir = tempfile::TempDir::new().expect("temp dir");
         let session = crate::nostr::mls::SessionManager::new_unencrypted(
             dir.path(),
-            &nostr::Keys::generate(),
+            &nostr::prelude::Keys::generate(),
         )
         .expect("session");
         let rule = session

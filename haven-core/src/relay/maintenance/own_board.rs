@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use futures::stream::{FuturesUnordered, StreamExt};
-use nostr::{Event, Kind, PublicKey, Timestamp};
+use nostr::prelude::{Event, Kind, PublicKey, Timestamp};
 
 use super::key_package::{kp_event_d_tag, kp_event_is_pre_migration, RelayKpEntry};
 use super::key_package::{RelayKpPerRelay, RelayKpSnapshot};
@@ -727,7 +727,7 @@ mod tests {
     use crate::relay::maintenance::{KeyPackageLifetime, KIND_MARMOT_KEY_PACKAGE};
     use crate::relay::recording_front::RecordingFront;
     use crate::relay::scripted_relay::{Frame, ScriptedRelay};
-    use nostr::{EventBuilder, Filter, Keys, Tag, Timestamp};
+    use nostr::prelude::{EventBuilder, Filter, Keys, Tag, Timestamp};
     use OwnCell::{Checking, Current, Missing, NoAnswer, Publishing, Refused};
 
     const VALID: TrackedKpLifetime = TrackedKpLifetime::Known(KeyPackageLifetime::new(0, u64::MAX));

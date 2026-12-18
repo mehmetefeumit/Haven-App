@@ -20,9 +20,8 @@
 //! MLS signing keys are generated and managed internally by MDK.
 //! Compromise of this Nostr identity key does NOT compromise MLS group messages.
 
-use nostr::prelude::{Keys, PublicKey, ToBech32};
+use nostr::prelude::{Keys, PublicKey, SecretKey as NostrSecretKey, ToBech32};
 use nostr::secp256k1::{Keypair, Message, SecretKey as Secp256k1SecretKey};
-use nostr::SecretKey as NostrSecretKey;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use super::IdentityError;

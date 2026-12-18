@@ -27,7 +27,7 @@ use haven_core::relay::fanout::scripted::Accepting;
 use haven_core::relay::fanout::{DriveMode, LocationSeal, Publishing, WallClock};
 use haven_core::relay::maintenance::build_kp_maintenance_events;
 use haven_core::relay::RELAY_EVENT_CAP;
-use nostr::{JsonUtil as _, Keys};
+use nostr::prelude::Keys;
 use tempfile::TempDir;
 
 /// The widest roster whose Welcome still fits under [`RELAY_EVENT_CAP`],

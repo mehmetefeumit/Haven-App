@@ -138,8 +138,8 @@ use cgka_traits::{
     TransportEndpointFailure, TransportEndpointFailureKind, TransportEndpointRejectionCategory,
 };
 use nostr::message::MachineReadablePrefix;
-use nostr::{EventId, PublicKey, RelayMessage, RelayUrl};
-use nostr_sdk::pool::relay::RelayNotification;
+use nostr::prelude::{EventId, PublicKey, RelayMessage, RelayUrl};
+use nostr_sdk::prelude::RelayNotification;
 use tokio::sync::broadcast::{error::TryRecvError, Receiver};
 use transport_nostr_adapter::NostrRelayClient;
 use transport_nostr_peeler::NostrTransportEvent;
@@ -294,7 +294,7 @@ pub(crate) trait AuthRetry: Send + Sync {
     /// Sends `event`, unchanged, at most once after authenticating.
     fn resend<'a>(
         &'a self,
-        event: &'a nostr::Event,
+        event: &'a nostr::prelude::Event,
     ) -> Pin<Box<dyn Future<Output = AuthSendOutcome> + Send + 'a>>;
 }
 
@@ -960,7 +960,7 @@ pub trait FanoutSend: Send + Sync {
     /// call, and never makes one wait.
     async fn publish_location(
         &self,
-        event: &nostr::Event,
+        event: &nostr::prelude::Event,
         targets: &[String],
     ) -> RelayResult<PublishResult>;
 }
@@ -3346,7 +3346,7 @@ pub enum LocationSeal {
     /// Encrypted for the circle's current epoch: publish `event` to `relays`.
     Sealed {
         /// The kind-445 event.
-        event: Box<nostr::Event>,
+        event: Box<nostr::prelude::Event>,
         /// The circle's public routing id.
         nostr_group_id: [u8; 32],
         /// The circle's relays.
@@ -3692,7 +3692,7 @@ pub trait UnrecordedPublisher: Send + Sync {
     /// `relays`' order.
     fn publish_unrecorded<'a>(
         &'a self,
-        event: &'a nostr::Event,
+        event: &'a nostr::prelude::Event,
         relays: &'a [String],
     ) -> Pin<Box<dyn Future<Output = Vec<UnrecordedAnswer>> + Send + 'a>>;
 
@@ -3701,7 +3701,7 @@ pub trait UnrecordedPublisher: Send + Sync {
     fn publish_authenticated<'a>(
         &'a self,
         signer: Arc<Nip42Signer>,
-        event: &'a nostr::Event,
+        event: &'a nostr::prelude::Event,
         relay: &'a str,
     ) -> Pin<Box<dyn Future<Output = AuthSendOutcome> + Send + 'a>>;
 }
@@ -3712,7 +3712,7 @@ pub trait UnrecordedPublisher: Send + Sync {
 impl UnrecordedPublisher for super::RelayManager {
     fn publish_unrecorded<'a>(
         &'a self,
-        event: &'a nostr::Event,
+        event: &'a nostr::prelude::Event,
         relays: &'a [String],
     ) -> Pin<Box<dyn Future<Output = Vec<UnrecordedAnswer>> + Send + 'a>> {
         Box::pin(self.publish_unrecorded_answers(event, relays))
@@ -3721,7 +3721,7 @@ impl UnrecordedPublisher for super::RelayManager {
     fn publish_authenticated<'a>(
         &'a self,
         signer: Arc<Nip42Signer>,
-        event: &'a nostr::Event,
+        event: &'a nostr::prelude::Event,
         relay: &'a str,
     ) -> Pin<Box<dyn Future<Output = AuthSendOutcome> + Send + 'a>> {
         Box::pin(Self::publish_authenticated(self, signer, event, relay))
@@ -3863,7 +3863,7 @@ impl<T: FanoutSend + ?Sized> Publishing<'_, T> {
     async fn send_unrecorded(
         &self,
         circle: &CircleManager,
-        event: &nostr::Event,
+        event: &nostr::prelude::Event,
         relays: &[String],
         taken: &std::sync::atomic::AtomicBool,
     ) -> Option<bool> {
@@ -4228,7 +4228,7 @@ impl<T: FanoutSend + ?Sized> Publishing<'_, T> {
     pub async fn create_circle(
         &self,
         circle: &CircleManager,
-        sender_keys: &nostr::Keys,
+        sender_keys: &nostr::prelude::Keys,
         members: Vec<MemberKeyPackage>,
         config: &crate::circle::CircleConfig,
     ) -> Result<CreateOutcome, CircleError> {
@@ -4880,7 +4880,7 @@ impl<T: FanoutSend + ?Sized> Publishing<'_, T> {
     pub async fn ingest_for_poll(
         &self,
         circle: &CircleManager,
-        event: &nostr::Event,
+        event: &nostr::prelude::Event,
     ) -> Result<PollOutcome, CircleError> {
         let mut pass = Pass::default();
         if let Some(group_id) = circle.group_of_event(event) {
@@ -5097,7 +5097,7 @@ impl<T: FanoutSend + ?Sized> Publishing<'_, T> {
     pub async fn publish_location(
         &self,
         circle: &CircleManager,
-        event: &nostr::Event,
+        event: &nostr::prelude::Event,
     ) -> LocationPublish {
         let message = MessageId::new(event.id.as_bytes().to_vec());
         let Some(_driving) = Driving::claim_message(&message) else {
@@ -5486,7 +5486,7 @@ impl<T: FanoutSend + ?Sized> Publishing<'_, T> {
         &self,
         circle: &CircleManager,
         records: &mut [WelcomeRecord],
-        sends: &[(nostr::Event, Vec<(usize, String)>)],
+        sends: &[(nostr::prelude::Event, Vec<(usize, String)>)],
     ) -> Vec<bool> {
         use futures::stream::{FuturesUnordered, StreamExt};
         use std::sync::atomic::AtomicBool;
@@ -5575,7 +5575,7 @@ pub mod scripted {
         TransportEndpoint, TransportEndpointFailure, TransportEndpointFailureKind,
         TransportEndpointRejectionCategory,
     };
-    use nostr::{EventId, RelayUrl};
+    use nostr::prelude::{EventId, RelayUrl};
     use tokio::sync::Semaphore;
 
     use crate::relay::{PublishResult, RelayResult};
@@ -5638,7 +5638,7 @@ pub mod scripted {
         /// The relay URLs exactly as the driver passed them.
         pub targets: Vec<String>,
         /// The event it was asked to send.
-        pub event: nostr::Event,
+        pub event: nostr::prelude::Event,
     }
 
     #[derive(Default)]
@@ -5791,13 +5791,13 @@ pub mod scripted {
     /// lands a change.
     #[derive(Default)]
     pub struct Accepting {
-        sent: Mutex<Vec<nostr::Event>>,
-        handed: Mutex<Vec<nostr::Event>>,
+        sent: Mutex<Vec<nostr::prelude::Event>>,
+        handed: Mutex<Vec<nostr::prelude::Event>>,
     }
 
     impl Accepting {
         /// Each event sent under a record, once, in the order first sent.
-        pub fn sent(&self) -> Vec<nostr::Event> {
+        pub fn sent(&self) -> Vec<nostr::prelude::Event> {
             self.sent
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -5806,7 +5806,7 @@ pub mod scripted {
 
         /// What was published with no record — a Welcome, a proposal — in
         /// order.
-        pub fn handed(&self) -> Vec<nostr::Event> {
+        pub fn handed(&self) -> Vec<nostr::prelude::Event> {
             self.handed
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -5826,7 +5826,9 @@ pub mod scripted {
             message: &TransportMessage,
             _taken: Taken,
         ) -> FanoutTargetOutcome {
-            if let Ok(event) = <nostr::Event as nostr::JsonUtil>::from_json(&message.payload) {
+            if let Ok(event) =
+                <nostr::prelude::Event as nostr::JsonUtil>::from_json(&message.payload)
+            {
                 let mut sent = self.sent.lock().unwrap_or_else(PoisonError::into_inner);
                 if !sent.iter().any(|kept| kept.id == event.id) {
                     sent.push(event);
@@ -5837,7 +5839,7 @@ pub mod scripted {
 
         async fn publish_location(
             &self,
-            event: &nostr::Event,
+            event: &nostr::prelude::Event,
             targets: &[String],
         ) -> RelayResult<PublishResult> {
             Ok(PublishResult {
@@ -5852,7 +5854,7 @@ pub mod scripted {
     impl crate::relay::fanout::UnrecordedPublisher for Accepting {
         fn publish_unrecorded<'a>(
             &'a self,
-            event: &'a nostr::Event,
+            event: &'a nostr::prelude::Event,
             relays: &'a [String],
         ) -> Pin<Box<dyn Future<Output = Vec<UnrecordedAnswer>> + Send + 'a>> {
             self.handed
@@ -5865,7 +5867,7 @@ pub mod scripted {
         fn publish_authenticated<'a>(
             &'a self,
             _signer: Arc<Nip42Signer>,
-            _event: &'a nostr::Event,
+            _event: &'a nostr::prelude::Event,
             _relay: &'a str,
         ) -> Pin<Box<dyn Future<Output = AuthSendOutcome> + Send + 'a>> {
             not_resent()
@@ -5904,7 +5906,7 @@ pub mod scripted {
 
         async fn publish_location(
             &self,
-            _event: &nostr::Event,
+            _event: &nostr::prelude::Event,
             _targets: &[String],
         ) -> RelayResult<PublishResult> {
             Err(crate::relay::RelayError::AllRelaysFailed)
@@ -5914,7 +5916,7 @@ pub mod scripted {
     impl crate::relay::fanout::UnrecordedPublisher for Refusing {
         fn publish_unrecorded<'a>(
             &'a self,
-            _event: &'a nostr::Event,
+            _event: &'a nostr::prelude::Event,
             relays: &'a [String],
         ) -> Pin<Box<dyn Future<Output = Vec<UnrecordedAnswer>> + Send + 'a>> {
             Box::pin(async { UnrecordedAnswer::all(relays, false) })
@@ -5923,7 +5925,7 @@ pub mod scripted {
         fn publish_authenticated<'a>(
             &'a self,
             _signer: Arc<Nip42Signer>,
-            _event: &'a nostr::Event,
+            _event: &'a nostr::prelude::Event,
             _relay: &'a str,
         ) -> Pin<Box<dyn Future<Output = AuthSendOutcome> + Send + 'a>> {
             not_resent()
@@ -5954,7 +5956,7 @@ pub mod scripted {
 
         async fn publish_location(
             &self,
-            _event: &nostr::Event,
+            _event: &nostr::prelude::Event,
             _targets: &[String],
         ) -> RelayResult<PublishResult> {
             Err(crate::relay::RelayError::AllRelaysFailed)
@@ -5964,7 +5966,7 @@ pub mod scripted {
     impl crate::relay::fanout::UnrecordedPublisher for Inert {
         fn publish_unrecorded<'a>(
             &'a self,
-            _event: &'a nostr::Event,
+            _event: &'a nostr::prelude::Event,
             relays: &'a [String],
         ) -> Pin<Box<dyn Future<Output = Vec<UnrecordedAnswer>> + Send + 'a>> {
             Box::pin(async { vec![UnrecordedAnswer::Unanswered; relays.len()] })
@@ -5973,7 +5975,7 @@ pub mod scripted {
         fn publish_authenticated<'a>(
             &'a self,
             _signer: Arc<Nip42Signer>,
-            _event: &'a nostr::Event,
+            _event: &'a nostr::prelude::Event,
             _relay: &'a str,
         ) -> Pin<Box<dyn Future<Output = AuthSendOutcome> + Send + 'a>> {
             not_resent()
@@ -6058,7 +6060,7 @@ pub mod scripted {
 
         async fn publish_location(
             &self,
-            event: &nostr::Event,
+            event: &nostr::prelude::Event,
             targets: &[String],
         ) -> RelayResult<PublishResult> {
             let (parking, answer) = {
@@ -6140,7 +6142,7 @@ impl<T: FanoutSend> FanoutSend for RelayMappedFanout<T> {
 
     async fn publish_location(
         &self,
-        event: &nostr::Event,
+        event: &nostr::prelude::Event,
         targets: &[String],
     ) -> RelayResult<PublishResult> {
         let routed: Vec<String> = targets.iter().map(|target| (self.route)(target)).collect();
@@ -6327,10 +6329,13 @@ mod tests {
     const BEFORE_EVERY_SIGNING: u64 = 0;
 
     fn fanout_message() -> TransportMessage {
-        let event = nostr::EventBuilder::new(nostr::Kind::Custom(KIND_GROUP_MESSAGE), "ciphertext")
-            .tag(nostr::Tag::parse(["h", &"ab".repeat(32)]).expect("an h tag"))
-            .sign_with_keys(&nostr::Keys::generate())
-            .expect("sign");
+        let event = nostr::prelude::EventBuilder::new(
+            nostr::prelude::Kind::Custom(KIND_GROUP_MESSAGE),
+            "ciphertext",
+        )
+        .tag(nostr::prelude::Tag::parse(["h", &"ab".repeat(32)]).expect("an h tag"))
+        .sign_with_keys(&nostr::prelude::Keys::generate())
+        .expect("sign");
         SessionManager::event_to_transport_message(&event).expect("a kind-445 event converts")
     }
 
@@ -7969,7 +7974,7 @@ mod tests {
     /// every event it was handed.
     struct Resend {
         answer: AuthSendOutcome,
-        handed: Mutex<Vec<nostr::Event>>,
+        handed: Mutex<Vec<nostr::prelude::Event>>,
     }
 
     impl Resend {
@@ -7980,7 +7985,7 @@ mod tests {
             }
         }
 
-        fn handed(&self) -> Vec<nostr::Event> {
+        fn handed(&self) -> Vec<nostr::prelude::Event> {
             self.handed
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -7991,7 +7996,7 @@ mod tests {
     impl AuthRetry for Resend {
         fn resend<'a>(
             &'a self,
-            event: &'a nostr::Event,
+            event: &'a nostr::prelude::Event,
         ) -> Pin<Box<dyn Future<Output = AuthSendOutcome> + Send + 'a>> {
             self.handed
                 .lock()

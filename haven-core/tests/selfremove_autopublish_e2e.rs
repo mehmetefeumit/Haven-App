@@ -26,7 +26,7 @@ use haven_core::circle::{CircleConfig, CircleManager, MemberKeyPackage};
 use haven_core::nostr::mls::types::GroupId;
 use haven_core::relay::fanout::UnrecordedPublisher;
 use haven_core::relay::maintenance::build_kp_maintenance_events;
-use nostr::Keys;
+use nostr::prelude::Keys;
 use tempfile::TempDir;
 
 /// A genuine three-member circle (Alice admin + Bob + Carol) built through the
@@ -193,8 +193,8 @@ async fn a_receive_side_eviction_is_sent_then_applied_and_a_third_member_converg
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_live_sync_engines_publish_and_converge_on_the_eviction() {
     use haven_core::relay::live_sync::{CircleSpec, Claim, LiveSyncCore};
-    use nostr_relay_builder::MockRelay;
-    use nostr_sdk::Client;
+    use nostr_sdk::local_relay::MockRelay;
+    use nostr_sdk::prelude::Client;
 
     let _ = haven_core::relay::allow_ws_loopback_for_test();
     let relay = MockRelay::run().await.expect("mock relay");
@@ -232,7 +232,7 @@ async fn two_live_sync_engines_publish_and_converge_on_the_eviction() {
     alice_engine.claim_foreground(Claim::Foreground).await;
     carol_engine.claim_foreground(Claim::Foreground).await;
     // The relay registers a REQ before it sends that REQ's EOSE.
-    let relay_url = nostr::RelayUrl::parse(&url).expect("a relay url");
+    let relay_url = nostr::prelude::RelayUrl::parse(&url).expect("a relay url");
     for engine in [&alice_engine, &carol_engine] {
         tokio::time::timeout(
             Duration::from_secs(10),
@@ -304,7 +304,7 @@ async fn two_live_sync_engines_publish_and_converge_on_the_eviction() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn relay_manager_publisher_acks_only_on_a_real_relay_ok() {
     use haven_core::relay::{allow_ws_loopback_for_test, RelayManager};
-    use nostr_relay_builder::MockRelay;
+    use nostr_sdk::local_relay::MockRelay;
 
     let _ = allow_ws_loopback_for_test();
     let relay = MockRelay::run().await.expect("mock relay");

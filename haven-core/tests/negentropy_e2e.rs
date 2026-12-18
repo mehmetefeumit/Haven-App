@@ -34,9 +34,11 @@ use haven_core::relay::negentropy::{
 use haven_core::relay::{allow_ws_loopback_for_test, RelayManager};
 use helpers::neg_wire::{Dir, Frame, NegPolicy, NegWire};
 use helpers::{assert_no_needles, assert_some_line_from, capture_haven_log, haven_core_lines};
-use nostr::{Event, EventBuilder, Keys, Kind, Tag, Timestamp};
-use nostr_relay_builder::prelude::{MemoryDatabase, MemoryDatabaseOptions, NostrDatabase};
-use nostr_relay_builder::{LocalRelay, RelayBuilder};
+use nostr::prelude::{Event, EventBuilder, Keys, Kind, Tag, Timestamp};
+use nostr_memory::MemoryDatabase;
+use nostr_relay_builder::prelude::MemoryDatabaseOptions;
+use nostr_sdk::local_relay::{LocalRelay, RelayBuilder};
+use nostr_sdk::prelude::NostrDatabase;
 use tempfile::TempDir;
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -57,10 +59,10 @@ struct HeldQueries {
     open: tokio::sync::watch::Receiver<bool>,
 }
 
-impl nostr_relay_builder::builder::QueryPolicy for HeldQueries {
+impl nostr_sdk::local_relay::QueryPolicy for HeldQueries {
     fn admit_query<'a>(
         &'a self,
-        _query: &'a nostr::Filter,
+        _query: &'a nostr::prelude::Filter,
         _addr: &'a std::net::SocketAddr,
     ) -> nostr::util::BoxedFuture<'a, nostr_relay_builder::builder::PolicyResult> {
         Box::pin(async move {

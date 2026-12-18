@@ -30,11 +30,12 @@ use haven_soak::rig::{
     Planes, RelayPlane, RelayTag, RigError, SimDevice, SimWorld,
 };
 use haven_soak::timeline::Timeline;
-use nostr::{
-    ClientMessage, Event, EventBuilder, EventId, Filter, JsonUtil, Keys, Kind, RelayMessage,
-    RelayUrl, SubscriptionId, Tag, Timestamp,
+use nostr::prelude::{
+    ClientMessage, Event, EventBuilder, EventId, Filter, Keys, Kind, RelayMessage, RelayUrl,
+    SubscriptionId, Tag, Timestamp,
 };
-use nostr_sdk::{Client, RelayPoolNotification, RelayStatus};
+use nostr_sdk::prelude::{Client, RelayStatus};
+use nostr_sdk::RelayPoolNotification;
 use tokio::io::AsyncReadExt;
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::broadcast;
@@ -3721,9 +3722,9 @@ async fn a_foreground_open_redeems_an_owed_eviction_once_the_ok_returns() {
 /// set, as Haven's pass opens it: the relay's ids, or the pool's failure text.
 async fn neg_session(client: &Client, plane: &SimRelay) -> Result<usize, String> {
     let url = RelayUrl::parse(plane.url()).expect("the plane's address parses");
-    let options = nostr_sdk::SyncOptions::new()
+    let options = nostr_sdk::prelude::SyncOptions::new()
         .initial_timeout(Duration::from_millis(500))
-        .direction(nostr_sdk::SyncDirection::Down)
+        .direction(nostr_sdk::prelude::SyncDirection::Down)
         .dry_run();
     let output = client
         .pool()

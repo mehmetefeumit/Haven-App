@@ -19,7 +19,7 @@ use haven_core::circle::{
     PRODUCTION_INBOX_RELAYS,
 };
 use haven_core::relay::dedup_relay_targets;
-use nostr::Kind;
+use nostr::prelude::Kind;
 use proptest::prelude::*;
 
 // Counter for unique test paths so parallel test runs don't collide.
@@ -103,7 +103,7 @@ fn seed_then_reopen_remembers_sentinel() {
 #[tokio::test(flavor = "current_thread")]
 async fn an_old_seed_inbox_list_loses_the_gated_relay_when_the_manager_opens_and_only_once() {
     let dir = tempfile::TempDir::new().expect("temp dir");
-    let keys = nostr::Keys::generate();
+    let keys = nostr::prelude::Keys::generate();
     let old_seed = PRODUCTION_DEFAULT_RELAYS;
     let gated = "wss://relay.damus.io";
     assert!(

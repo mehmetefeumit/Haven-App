@@ -33,8 +33,8 @@ use haven_core::relay::live_sync::{
 };
 use haven_core::relay::maintenance::build_kp_maintenance_events;
 use haven_core::relay::{allow_ws_loopback_for_test, RelayManager};
-use nostr::{Event, Keys};
-use nostr_relay_builder::MockRelay;
+use nostr::prelude::{Event, Keys};
+use nostr_sdk::local_relay::MockRelay;
 use tempfile::TempDir;
 
 mod helpers;
@@ -347,13 +347,14 @@ async fn an_unprocessable_event_reports_no_circle_unrecoverable() {
     let mut rx = bus.subscribe();
     let processor = EngineProcessor::new(Arc::clone(&fx.alice), bus);
 
-    let junk = nostr::EventBuilder::new(nostr::Kind::Custom(445), "not-ciphertext")
-        .tag(nostr::Tag::custom(
-            nostr::TagKind::custom("h"),
-            [hex::encode(fx.nostr_group_id)],
-        ))
-        .sign_with_keys(&Keys::generate())
-        .expect("sign junk");
+    let junk =
+        nostr::prelude::EventBuilder::new(nostr::prelude::Kind::Custom(445), "not-ciphertext")
+            .tag(nostr::prelude::Tag::custom(
+                nostr::TagKind::custom("h"),
+                [hex::encode(fx.nostr_group_id)],
+            ))
+            .sign_with_keys(&Keys::generate())
+            .expect("sign junk");
     processor
         .process_group_event(&junk, &fx.nostr_group_id)
         .await;

@@ -7,7 +7,7 @@
 
 use std::time::Duration;
 
-use cgka_session::SessionOpenTimings;
+use marmot_session::SessionOpenTimings;
 
 /// A stage of the session's open, as MDK divides it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -147,7 +147,7 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let session = crate::nostr::mls::SessionManager::new_unencrypted(
             dir.path(),
-            &nostr::Keys::generate(),
+            &nostr::prelude::Keys::generate(),
         )
         .expect("the session opens");
         let buckets = session.open_timings();
@@ -162,7 +162,7 @@ mod tests {
 
         let manager = crate::circle::CircleManager::new_unencrypted(
             &dir.path().join("m"),
-            &nostr::Keys::generate(),
+            &nostr::prelude::Keys::generate(),
         )
         .expect("the circle manager opens");
         assert_eq!(

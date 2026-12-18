@@ -18,7 +18,7 @@ use haven_core::nostr::mls::types::{
 use haven_core::relay::fanout::scripted::ScriptedFanout;
 use haven_core::relay::fanout::UnrecordedPublisher;
 use haven_core::relay::fanout::{DriveMode, FanoutClock, ModeSource, Publishing};
-use nostr::Event;
+use nostr::prelude::Event;
 use tokio::sync::Notify;
 
 use super::{CircleFixture, CircleMember};
@@ -160,7 +160,7 @@ impl UnrecordedPublisher for Recorder {
     fn publish_authenticated<'a>(
         &'a self,
         _signer: std::sync::Arc<haven_core::relay::nip42::Nip42Signer>,
-        _event: &'a nostr::Event,
+        _event: &'a nostr::prelude::Event,
         _relay: &'a str,
     ) -> std::pin::Pin<
         Box<

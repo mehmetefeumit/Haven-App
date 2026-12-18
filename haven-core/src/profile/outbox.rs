@@ -13,7 +13,7 @@
 
 use std::cmp::Reverse;
 
-use nostr::{Event, JsonUtil, Kind, Metadata, PublicKey, RelayUrl};
+use nostr::prelude::{Event, Kind, Metadata, PublicKey, RelayUrl};
 use serde::{Deserialize, Serialize};
 
 use super::types::{CachedProfile, ProfileEdits, ProfileMetadata};
@@ -255,7 +255,7 @@ mod tests {
     use crate::profile::merge::merge_edits;
     use crate::profile::publish::build_metadata_event;
     use crate::profile::types::ProfileState;
-    use nostr::{JsonUtil, Keys, Metadata};
+    use nostr::prelude::{Keys, Metadata};
 
     fn edits(display_name: Option<&str>, about: Option<&str>) -> PendingEdits {
         PendingEdits {
@@ -530,7 +530,7 @@ mod tests {
 
     // ---- the pending photo removal -----------------------------------------
 
-    use nostr::{Event, EventBuilder, Kind, PublicKey, Timestamp};
+    use nostr::prelude::{Event, EventBuilder, Kind, PublicKey, Timestamp};
 
     fn removal(clear_version: i64) -> PendingEdits {
         PendingEdits {

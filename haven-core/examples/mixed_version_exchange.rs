@@ -45,7 +45,7 @@ use haven_core::circle::CircleManager;
 use haven_core::nostr::mls::types::GroupId;
 use haven_core::relay::fanout::scripted::FixedClock;
 use haven_core::relay::fanout::{DriveMode, EvolutionStatus, Publishing, RepairOutcome};
-use nostr::{Event, JsonUtil as _, Keys};
+use nostr::prelude::{Event, Keys};
 use peer_protocol::{or_fail, Changed, Received, Taken};
 use upgrade_world::{
     accepting, carries, copy_tree, driver, install_keyring, open, receive, send_fix, Fix, Outbox,

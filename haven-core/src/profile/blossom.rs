@@ -68,9 +68,8 @@ use std::sync::{Arc, OnceLock};
 
 use base64::Engine as _;
 use futures::StreamExt;
-use nostr::{
-    Alphabet, EventBuilder, JsonUtil, Keys, Kind, SingleLetterTag, Tag, TagKind, Timestamp,
-};
+use nostr::prelude::{EventBuilder, Keys, Kind, SingleLetterTag, Tag, Timestamp};
+use nostr::{Alphabet, TagKind};
 use sha2::{Digest, Sha256};
 
 use super::config::{
@@ -1351,7 +1350,7 @@ mod tests {
     /// Asserts `decoded` is a verifying kind-24242 upload authorization by
     /// `keys` for `sha_hex`, expiring ten minutes after it was signed.
     fn assert_upload_auth(decoded: &[u8], keys: &Keys, sha_hex: &str) {
-        let event: nostr::Event =
+        let event: nostr::prelude::Event =
             serde_json::from_slice(decoded).expect("auth payload is a nostr event");
         assert_eq!(event.kind.as_u16(), 24242, "auth event kind is 24242");
         assert_eq!(
@@ -1360,7 +1359,7 @@ mod tests {
             "auth event signed by identity key"
         );
         assert!(event.verify().is_ok(), "auth event signature verifies");
-        let now = nostr::Timestamp::now().as_secs();
+        let now = nostr::prelude::Timestamp::now().as_secs();
         assert!(
             event.created_at.as_secs() <= now + 1,
             "created_at is in the past"
@@ -1369,7 +1368,7 @@ mod tests {
             event
                 .tags
                 .iter()
-                .map(nostr::Tag::as_slice)
+                .map(nostr::prelude::Tag::as_slice)
                 .find(|s| s.len() >= 2 && s[0] == name)
                 .map(|s| s[1].clone())
         };
@@ -1771,7 +1770,7 @@ mod tests {
         let sha_hex = hex::encode(processed.content_hash);
         let keys = Keys::generate();
         let pubkey_hex = keys.public_key().to_hex();
-        let npub = nostr::ToBech32::to_bech32(&keys.public_key()).expect("npub");
+        let npub = nostr::prelude::ToBech32::to_bech32(&keys.public_key()).expect("npub");
         let reason = format!("blocked {npub} {sha_hex} see blossom-reason.example");
         let mut refusing = mockito::Server::new_async().await;
         let _m = refusing

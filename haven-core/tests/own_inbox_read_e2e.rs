@@ -22,10 +22,9 @@ use haven_core::relay::recording_front::RecordingFront;
 use haven_core::relay::scripted_relay::{Frame, ScriptedRelay};
 use haven_core::relay::{InboxRead, RelayManager};
 use helpers::{assert_no_needles, assert_some_line_from, capture_haven_log_here, haven_core_lines};
-use nostr::{Event, EventBuilder, Filter, JsonUtil as _, Keys, Kind, RelayUrl, Tag};
-use nostr_relay_builder::builder::RelayBuilder;
-use nostr_relay_builder::{LocalRelay, MockRelay};
-use nostr_sdk::Client;
+use nostr::prelude::{Event, EventBuilder, Filter, Keys, Kind, RelayUrl, Tag};
+use nostr_sdk::local_relay::{LocalRelay, MockRelay, RelayBuilder};
+use nostr_sdk::prelude::Client;
 use tempfile::TempDir;
 
 /// The identity, and the signer its circle manager hands out.

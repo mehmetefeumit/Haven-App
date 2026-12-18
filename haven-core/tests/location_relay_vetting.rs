@@ -58,12 +58,12 @@ use haven_core::location::LOCATION_MESSAGE_RETENTION_SECS;
 use haven_core::relay::scripted_relay::ScriptedRelay;
 use haven_core::relay::{allow_ws_loopback_for_test, NegProbe, RelayManager};
 use nostr::nips::nip09::EventDeletionRequest;
-use nostr::{
-    Alphabet, Event, EventBuilder, EventId, Filter, Keys, Kind, SingleLetterTag, Tag, TagKind,
-    Timestamp,
+use nostr::prelude::{
+    Event, EventBuilder, EventId, Filter, Keys, Kind, SingleLetterTag, Tag, Timestamp,
 };
-use nostr_relay_builder::builder::{RelayBuilder, RelayBuilderNip42, RelayBuilderNip42Mode};
-use nostr_sdk::Client;
+use nostr::{Alphabet, TagKind};
+use nostr_sdk::local_relay::{RelayBuilder, RelayBuilderNip42, RelayBuilderNip42Mode};
+use nostr_sdk::prelude::Client;
 use rand::rngs::OsRng;
 use rand::RngCore;
 use vetting::{

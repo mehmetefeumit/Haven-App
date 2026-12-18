@@ -13,11 +13,12 @@
 
 use std::sync::Arc;
 
+use nostr::prelude::{Event, RelayUrl, SubscriptionId};
 use nostr::util::BoxedFuture;
-use nostr::{Event, NostrSigner, RelayUrl, SubscriptionId};
-use nostr_sdk::pool::monitor::Monitor;
-use nostr_sdk::pool::policy::{AdmitPolicy, AdmitStatus, PolicyError};
-use nostr_sdk::{Client, ClientOptions};
+use nostr::NostrSigner;
+use nostr_sdk::pool::policy::PolicyError;
+use nostr_sdk::prelude::{AdmitPolicy, AdmitStatus, Client, Monitor};
+use nostr_sdk::ClientOptions;
 
 use super::nip42::Nip42Signer;
 
@@ -109,9 +110,9 @@ pub fn identity_client(
 mod tests {
     use std::time::Duration;
 
+    use nostr::prelude::{EventBuilder, Filter, Keys, Kind, Tag, Timestamp};
     use nostr::secp256k1::schnorr::Signature;
     use nostr::secp256k1::Message;
-    use nostr::{EventBuilder, Filter, JsonUtil as _, Keys, Kind, Tag, Timestamp};
     use nostr_sdk::RelayPoolOptions;
 
     use super::*;
