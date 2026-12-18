@@ -28,7 +28,7 @@
 //! No group identifiers ever appear here: kind-0 events carry no `h` tag and
 //! no group id (test-pinned).
 
-use nostr::prelude::{Event, EventBuilder, Keys, Metadata, Timestamp};
+use nostr::prelude::{Event, EventBuilder, FinalizeEvent, Keys, Kind, Metadata, Timestamp};
 
 use super::error::{ProfileError, Result};
 use super::merge::enforce_name_rule;
@@ -110,9 +110,9 @@ pub fn build_metadata_event(
     // resolves an unrenderable `name` to `None` for the rule to fill.
     let mut metadata = meta.sanitized().into_metadata();
     enforce_name_rule(&mut metadata);
-    EventBuilder::metadata(&metadata)
+    EventBuilder::new(Kind::Metadata, metadata.as_json())
         .custom_created_at(superseding_created_at(previous_created_at))
-        .sign_with_keys(keys)
+        .finalize(keys)
         .map_err(ProfileError::build)
 }
 
@@ -134,9 +134,9 @@ pub fn build_metadata_event(
 ///
 /// Returns [`ProfileError::Build`] if signing fails.
 pub fn build_blank_metadata_event(keys: &Keys, previous_created_at: Option<u64>) -> Result<Event> {
-    EventBuilder::metadata(&Metadata::default())
+    EventBuilder::new(Kind::Metadata, Metadata::default().as_json())
         .custom_created_at(superseding_created_at(previous_created_at))
-        .sign_with_keys(keys)
+        .finalize(keys)
         .map_err(ProfileError::build)
 }
 
@@ -264,10 +264,6 @@ pub async fn offer_metadata(
 #[cfg(test)]
 mod tests {
     use super::*;
-    // `Kind` is used only by the assertions below — importing it at file scope
-    // would make it dead code in a release build now that the relay-resolution
-    // helpers have moved out of this module.
-    use nostr::prelude::Kind;
 
     fn md_from(json: &str) -> ProfileMetadata {
         ProfileMetadata::from_metadata(Metadata::from_json(json).expect("valid json"))
@@ -378,6 +374,21 @@ mod tests {
         assert!(event.tags.is_empty());
     }
 
+    #[test]
+    fn the_kind_0_content_is_this_exact_json() {
+        // Field order and encoding are what every other client's parser and
+        // every stored copy of an own profile were written against.
+        let keys = Keys::generate();
+        let md = md_from(
+            r#"{"zz":1,"lud16":"a@ln.example","nip05":"a@example.com","picture":"https://example.com/a.jpg","website":"https://w.example.com","about":"hi","display_name":"Alice"}"#,
+        );
+        let event = build_metadata_event(&keys, &md, None).expect("build");
+        assert_eq!(
+            event.content,
+            r#"{"name":"Alice","display_name":"Alice","about":"hi","website":"https://w.example.com","picture":"https://example.com/a.jpg","nip05":"a@example.com","lud16":"a@ln.example","zz":1}"#,
+        );
+    }
+
     /// The instant the frozen clock reads: fixed, so a builder that reads the
     /// wall clock instead dates every case wrongly, not one second in many.
     const NOW: u64 = 1_700_000_000;
@@ -386,9 +397,7 @@ mod tests {
     /// the freshest known kind-0 being dated `prev`.
     async fn retraction_dates(prev: Option<u64>) -> (u64, u64) {
         let keys = Keys::generate();
-        let last = EventBuilder::metadata(&Metadata::new().name("Old"))
-            .sign_with_keys(&keys)
-            .expect("sign");
+        let last = Metadata::new().name("Old").finalize(&keys).expect("sign");
         let retraction = crate::relay::at_relay_list_clock_for_test(
             i64::try_from(NOW).expect("a clock"),
             async { build_profile_retraction(&keys, Some(last.id), prev) },

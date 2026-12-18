@@ -22,11 +22,10 @@
 //! ```
 //!
 //! Haven does NOT build this envelope. Both directions belong to the engine:
-//! the MDK peeler wraps outbound welcomes (`transport-nostr-peeler`, with an
-//! empty extra-tag set, so a production 1059 carries `p` and nothing else) and
-//! peels inbound ones inside `SessionManager::accept_welcome`. What lives here
-//! is the read-only peel used by tests that need to inspect an engine-produced
-//! gift wrap from the recipient's side.
+//! MDK's inbox sealer wraps outbound welcomes (`transport-nostr-peeler`; Haven
+//! adds no tag to the 1059, which carries the recipient's `p`) and peels
+//! inbound ones. What lives here is the read-only peel used by tests that need
+//! to inspect an engine-produced gift wrap from the recipient's side.
 
 use nostr::nips::nip59::UnwrappedGift as NostrUnwrappedGift;
 use nostr::prelude::{Event, EventId, Keys, Kind, PublicKey, UnsignedEvent};
@@ -105,10 +104,11 @@ pub async fn unwrap_welcome(
 
     // Extract the rumor using nostr's UnwrappedGift
     // This automatically:
+    // - Verifies the wrap's own id and signature
     // - Decrypts outer layer with recipient's key
     // - Verifies seal signature
     // - Returns sender pubkey and rumor
-    let unwrapped = NostrUnwrappedGift::from_gift_wrap(recipient_keys, gift_wrap_event)
+    let unwrapped = NostrUnwrappedGift::from_gift_wrap_async(recipient_keys, gift_wrap_event)
         .await
         .map_err(|e| NostrError::GiftUnwrap(e.to_string()))?;
 
@@ -130,13 +130,15 @@ pub async fn unwrap_welcome(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nostr::prelude::{EventBuilder, Timestamp};
+    use nostr::nips::nip59::GiftWrapBuilder;
+    use nostr::prelude::{EventBuilder, FinalizeEvent, Timestamp};
 
-    /// Wraps `rumor` exactly the way production does — `EventBuilder::gift_wrap`
-    /// with an EMPTY extra-tag set, mirroring the MDK peeler
-    /// (`transport-nostr-peeler/src/peeler.rs`). Peeling a fixture built any
+    /// Wraps `rumor` in the shape production emits — a `GiftWrapBuilder` with
+    /// NO extra tags, so the 1059 carries the recipient's `p` and nothing
+    /// else, as MDK's inbox sealer builds it
+    /// (`transport-nostr-peeler/src/nip59.rs`). Peeling a fixture built any
     /// other way would test a wire shape Haven never emits.
-    async fn production_shaped_wrap(sender: &Keys, recipient: &PublicKey, kind: u16) -> Event {
+    fn production_shaped_wrap(sender: &Keys, recipient: &PublicKey, kind: u16) -> Event {
         let rumor = UnsignedEvent::new(
             sender.public_key(),
             Timestamp::now(),
@@ -144,8 +146,8 @@ mod tests {
             Vec::new(),
             "test_mls_welcome_bytes".to_string(),
         );
-        EventBuilder::gift_wrap(sender, recipient, rumor, [])
-            .await
+        GiftWrapBuilder::new(*recipient, rumor)
+            .finalize(sender)
             .expect("wrap the fixture")
     }
 
@@ -154,7 +156,7 @@ mod tests {
         let sender = Keys::generate();
         let recipient = Keys::generate();
 
-        let wrapped = production_shaped_wrap(&sender, &recipient.public_key(), KIND_WELCOME).await;
+        let wrapped = production_shaped_wrap(&sender, &recipient.public_key(), KIND_WELCOME);
 
         let unwrapped = unwrap_welcome(&recipient, &wrapped).await.unwrap();
 
@@ -171,7 +173,7 @@ mod tests {
     async fn unwrapped_welcome_debug_redacts_sender_rumor_and_wrapper_id() {
         let sender = Keys::generate();
         let recipient = Keys::generate();
-        let wrapped = production_shaped_wrap(&sender, &recipient.public_key(), KIND_WELCOME).await;
+        let wrapped = production_shaped_wrap(&sender, &recipient.public_key(), KIND_WELCOME);
         let unwrapped: UnwrappedWelcome = unwrap_welcome(&recipient, &wrapped).await.unwrap();
 
         let rendered = format!("{unwrapped:?}");
@@ -194,7 +196,7 @@ mod tests {
         let wrong_recipient = Keys::generate();
 
         let wrapped =
-            production_shaped_wrap(&sender, &intended_recipient.public_key(), KIND_WELCOME).await;
+            production_shaped_wrap(&sender, &intended_recipient.public_key(), KIND_WELCOME);
 
         let result = unwrap_welcome(&wrong_recipient, &wrapped).await;
         assert!(result.is_err());
@@ -206,7 +208,7 @@ mod tests {
     async fn unwrap_rejects_an_event_that_is_not_a_gift_wrap() {
         let recipient = Keys::generate();
         let not_a_wrap = EventBuilder::new(Kind::Custom(1), "hello")
-            .sign_with_keys(&Keys::generate())
+            .finalize(&Keys::generate())
             .expect("sign fixture");
 
         let result = unwrap_welcome(&recipient, &not_a_wrap).await;
@@ -224,7 +226,7 @@ mod tests {
         let sender = Keys::generate();
         let recipient = Keys::generate();
 
-        let wrapped = production_shaped_wrap(&sender, &recipient.public_key(), 9).await;
+        let wrapped = production_shaped_wrap(&sender, &recipient.public_key(), 9);
 
         let result = unwrap_welcome(&recipient, &wrapped).await;
 

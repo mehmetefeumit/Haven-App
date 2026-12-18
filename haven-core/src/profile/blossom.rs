@@ -68,8 +68,7 @@ use std::sync::{Arc, OnceLock};
 
 use base64::Engine as _;
 use futures::StreamExt;
-use nostr::prelude::{EventBuilder, Keys, Kind, SingleLetterTag, Tag, Timestamp};
-use nostr::{Alphabet, TagKind};
+use nostr::prelude::{EventBuilder, FinalizeEvent, Keys, Kind, Tag, Timestamp};
 use sha2::{Digest, Sha256};
 
 use super::config::{
@@ -430,16 +429,13 @@ fn build_upload_auth_header(
     encoding: BlossomAuthEncoding,
 ) -> Result<String> {
     let expiration = Timestamp::now() + std::time::Duration::from_secs(BLOSSOM_AUTH_EXPIRY_SECS);
-    let x_tag = Tag::custom(
-        TagKind::SingleLetter(SingleLetterTag::lowercase(Alphabet::X)),
-        [sha256_hex],
-    );
+    let x_tag = Tag::custom("x", [sha256_hex]);
     let event = EventBuilder::new(
         Kind::Custom(BLOSSOM_AUTH_KIND),
         "Haven profile picture upload",
     )
     .tags([Tag::hashtag("upload"), Tag::expiration(expiration), x_tag])
-    .sign_with_keys(keys)
+    .finalize(keys)
     .map_err(ProfileError::build)?;
     Ok(format!(
         "Nostr {}",
@@ -1388,6 +1384,22 @@ mod tests {
             "the token tolerates ten minutes of clock skew",
         );
         assert_eq!(BLOSSOM_AUTH_EXPIRY_SECS, 600);
+        let tags: Vec<&[String]> = event
+            .tags
+            .iter()
+            .map(nostr::prelude::Tag::as_slice)
+            .collect();
+        let expected = [
+            vec!["t".to_owned(), "upload".to_owned()],
+            vec!["expiration".to_owned(), expiration.to_string()],
+            vec!["x".to_owned(), sha_hex.to_owned()],
+        ];
+        assert_eq!(
+            tags,
+            expected.iter().map(Vec::as_slice).collect::<Vec<_>>(),
+            "exactly t, expiration and x, in this order"
+        );
+        assert_eq!(event.content, "Haven profile picture upload");
     }
 
     #[tokio::test]

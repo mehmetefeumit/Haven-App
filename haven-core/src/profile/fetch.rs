@@ -566,7 +566,9 @@ fn partition_outcome(requests: &[(PublicKey, u8)], cycle: Cycle) -> AssignedFetc
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nostr::prelude::{EventBuilder, Keys, Timestamp};
+    use nostr::message::MachineReadablePrefix;
+    use nostr::prelude::{EventBuilder, FinalizeEvent, Keys, Timestamp};
+    use nostr_sdk::local_relay::QueryPolicyResult;
 
     fn keys_n(n: usize) -> Vec<Keys> {
         (0..n).map(|_| Keys::generate()).collect()
@@ -614,9 +616,13 @@ mod tests {
     fn kind0(keys: &Keys, content: &str, created_at: u64) -> Event {
         EventBuilder::new(Kind::Metadata, content)
             .custom_created_at(Timestamp::from(created_at))
-            .sign_with_keys(keys)
+            .finalize(keys)
             .expect("sign kind0")
     }
+
+    /// What a query policy answers a `REQ` with.
+    type QueryVerdict<'a> =
+        std::pin::Pin<Box<dyn std::future::Future<Output = QueryPolicyResult> + Send + 'a>>;
 
     /// A relay-side policy that answers EVERY `REQ` with a rate-limit `CLOSED`.
     ///
@@ -632,14 +638,12 @@ mod tests {
     impl nostr_sdk::local_relay::QueryPolicy for RateLimitEveryQuery {
         fn admit_query<'a>(
             &'a self,
-            _query: &'a Filter,
+            _query: &'a mut Filter,
             _addr: &'a std::net::SocketAddr,
-        ) -> nostr::util::BoxedFuture<'a, nostr_relay_builder::prelude::PolicyResult> {
+        ) -> QueryVerdict<'a> {
             self.seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Box::pin(async {
-                nostr_relay_builder::prelude::PolicyResult::Reject(
-                    "rate-limited: slow down".to_string(),
-                )
+                QueryPolicyResult::reject(MachineReadablePrefix::Error, "rate-limited: slow down")
             })
         }
     }
@@ -657,11 +661,11 @@ mod tests {
     impl nostr_sdk::local_relay::QueryPolicy for CountEveryQuery {
         fn admit_query<'a>(
             &'a self,
-            _query: &'a Filter,
+            _query: &'a mut Filter,
             _addr: &'a std::net::SocketAddr,
-        ) -> nostr::util::BoxedFuture<'a, nostr_relay_builder::prelude::PolicyResult> {
+        ) -> QueryVerdict<'a> {
             self.seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Box::pin(async { nostr_relay_builder::prelude::PolicyResult::Accept })
+            Box::pin(async { QueryPolicyResult::Accept })
         }
     }
 
@@ -673,11 +677,11 @@ mod tests {
         std::sync::Arc<std::sync::atomic::AtomicUsize>,
     ) {
         let seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let relay = nostr_sdk::local_relay::LocalRelay::new(
-            nostr_sdk::local_relay::RelayBuilder::default().query_policy(CountEveryQuery {
+        let relay = nostr_sdk::local_relay::LocalRelay::builder()
+            .query_policy(CountEveryQuery {
                 seen: std::sync::Arc::clone(&seen),
-            }),
-        );
+            })
+            .build();
         relay.run().await.expect("local relay runs");
         let url = relay.url().await.to_string();
         (relay, url, seen)
@@ -888,11 +892,11 @@ mod tests {
         std::sync::Arc<std::sync::atomic::AtomicUsize>,
     ) {
         let seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let relay = nostr_sdk::local_relay::LocalRelay::new(
-            nostr_sdk::local_relay::RelayBuilder::default().query_policy(RateLimitEveryQuery {
+        let relay = nostr_sdk::local_relay::LocalRelay::builder()
+            .query_policy(RateLimitEveryQuery {
                 seen: std::sync::Arc::clone(&seen),
-            }),
-        );
+            })
+            .build();
         relay.run().await.expect("local relay runs");
         let url = relay.url().await.to_string();
         (relay, url, seen)
@@ -1065,14 +1069,14 @@ mod tests {
     impl nostr_sdk::local_relay::QueryPolicy for TimeEveryQuery {
         fn admit_query<'a>(
             &'a self,
-            _query: &'a Filter,
+            _query: &'a mut Filter,
             _addr: &'a std::net::SocketAddr,
-        ) -> nostr::util::BoxedFuture<'a, nostr_relay_builder::prelude::PolicyResult> {
+        ) -> QueryVerdict<'a> {
             self.arrivals
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .push(std::time::Instant::now());
-            Box::pin(async { nostr_relay_builder::prelude::PolicyResult::Accept })
+            Box::pin(async { QueryPolicyResult::Accept })
         }
     }
 
@@ -1083,11 +1087,11 @@ mod tests {
         // never returns early, so this cannot fail on a slow machine.
         let _ = crate::relay::allow_ws_loopback_for_test();
         let arrivals = std::sync::Arc::new(Mutex::new(Vec::new()));
-        let timed = nostr_sdk::local_relay::LocalRelay::new(
-            nostr_sdk::local_relay::RelayBuilder::default().query_policy(TimeEveryQuery {
+        let timed = nostr_sdk::local_relay::LocalRelay::builder()
+            .query_policy(TimeEveryQuery {
                 arrivals: std::sync::Arc::clone(&arrivals),
-            }),
-        );
+            })
+            .build();
         timed.run().await.expect("local relay runs");
         let timed_url = timed.url().await.to_string();
         let (_closing, closing_url, _) = closing_relay().await;
@@ -1560,11 +1564,11 @@ mod tests {
         // nothing", or a retraction would read silence as absence.
         let _ = crate::relay::allow_ws_loopback_for_test();
         let seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let closing = nostr_sdk::local_relay::LocalRelay::new(
-            nostr_sdk::local_relay::RelayBuilder::default().query_policy(RateLimitEveryQuery {
+        let closing = nostr_sdk::local_relay::LocalRelay::builder()
+            .query_policy(RateLimitEveryQuery {
                 seen: std::sync::Arc::clone(&seen),
-            }),
-        );
+            })
+            .build();
         closing.run().await.expect("local relay runs");
         let pool = vec![closing.url().await.to_string(), dead_relay_url()];
 

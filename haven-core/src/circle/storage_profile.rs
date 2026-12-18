@@ -1350,7 +1350,7 @@ impl CircleManager {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nostr::prelude::{EventBuilder, Keys, Kind};
+    use nostr::prelude::{EventBuilder, FinalizeEvent, Keys, Kind};
 
     use crate::avatar::StagedPicture;
 
@@ -2408,7 +2408,7 @@ mod tests {
         // (the recorded kind-0-ness comes from the `0` arg below), so a non-kind-0
         // builder keeps kind-0 construction confined to profile/ per the CI guard.
         let event = EventBuilder::new(Kind::TextNote, "x")
-            .sign_with_keys(&keys)
+            .finalize(&keys)
             .unwrap();
         storage
             .record_published_event(0, "", &event.id, &keys.public_key(), 1_000)

@@ -530,7 +530,7 @@ mod tests {
 
     // ---- the pending photo removal -----------------------------------------
 
-    use nostr::prelude::{Event, EventBuilder, Kind, PublicKey, Timestamp};
+    use nostr::prelude::{Event, EventBuilder, FinalizeEvent, Kind, PublicKey, Timestamp};
 
     fn removal(clear_version: i64) -> PendingEdits {
         PendingEdits {
@@ -632,7 +632,7 @@ mod tests {
     fn kind0(keys: &Keys, content: &str, created_at: u64) -> Event {
         EventBuilder::new(Kind::Metadata, content)
             .custom_created_at(Timestamp::from(created_at))
-            .sign_with_keys(keys)
+            .finalize(keys)
             .expect("sign kind0")
     }
 
@@ -735,7 +735,7 @@ mod tests {
         let stranger = kind0(&Keys::generate(), r#"{"name":"theirs"}"#, 900);
         let own_note = EventBuilder::new(Kind::TextNote, "hello")
             .custom_created_at(Timestamp::from(900))
-            .sign_with_keys(&keys)
+            .finalize(&keys)
             .expect("sign note");
         assert_eq!(
             served_against(&own, &ours, &[stranger.clone(), own_note.clone()]),
@@ -802,7 +802,7 @@ mod tests {
             "an event of another author"
         );
         let note = EventBuilder::new(Kind::TextNote, "owed")
-            .sign_with_keys(&keys)
+            .finalize(&keys)
             .expect("sign note");
         assert_eq!(
             owed_event_from_json(&note.as_json(), &own),

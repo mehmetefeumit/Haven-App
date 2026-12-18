@@ -33,7 +33,7 @@ impl ProfileMetadata {
         Self { inner }
     }
 
-    /// Borrows the underlying [`Metadata`] (e.g. for `EventBuilder::metadata`).
+    /// Borrows the underlying [`Metadata`] (e.g. to serialize the kind-0 content).
     #[must_use]
     pub const fn as_metadata(&self) -> &Metadata {
         &self.inner

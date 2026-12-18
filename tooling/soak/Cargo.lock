@@ -1332,6 +1332,7 @@ dependencies = [
  "rand 0.8.8",
  "reqwest",
  "rusqlite",
+ "secp256k1",
  "serde",
  "serde_json",
  "sha2 0.10.9",

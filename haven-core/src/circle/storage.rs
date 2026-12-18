@@ -4606,7 +4606,12 @@ mod tests {
             ..create_test_membership(7)
         };
         storage
-            .record_processed_invitation(&EventId::all_zeros(), &circle, &membership, 1_700)
+            .record_processed_invitation(
+                &EventId::from_byte_array([0; 32]),
+                &circle,
+                &membership,
+                1_700,
+            )
             .unwrap();
         assert_eq!(
             raw_circle_name(&storage, &circle.mls_group_id),
@@ -5869,7 +5874,7 @@ mod tests {
     #[test]
     fn is_gift_wrap_processed_returns_none_for_unknown_id() {
         let storage = CircleStorage::in_memory().unwrap();
-        let wrapper_id = nostr::EventId::all_zeros();
+        let wrapper_id = EventId::from_byte_array([0; 32]);
 
         let result = storage.is_gift_wrap_processed(&wrapper_id).unwrap();
 

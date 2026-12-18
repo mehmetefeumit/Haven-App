@@ -20,12 +20,10 @@
 //! MLS signing keys are generated and managed internally by MDK.
 //! Compromise of this Nostr identity key does NOT compromise MLS group messages.
 
-use nostr::prelude::{Keys, PublicKey, SecretKey as NostrSecretKey, ToBech32};
-use nostr::secp256k1::{Keypair, Message, SecretKey as Secp256k1SecretKey};
+use nostr::prelude::{Keys, PublicKey, SecretKey, ToBech32};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use super::IdentityError;
-use crate::nostr::keys::SECP;
 
 /// A persistent Nostr identity keypair.
 ///
@@ -79,7 +77,7 @@ impl IdentityKeypair {
     pub fn generate() -> Self {
         let keys = Keys::generate();
 
-        let secret_bytes = keys.secret_key().secret_bytes();
+        let secret_bytes = keys.secret_key().to_secret_bytes();
         let pubkey_bytes = keys.public_key().to_bytes();
 
         Self {
@@ -109,12 +107,9 @@ impl IdentityKeypair {
     /// assert!(keypair.is_ok());
     /// ```
     pub fn from_secret_bytes(secret_bytes: [u8; 32]) -> Result<Self, IdentityError> {
-        let secret_key = Secp256k1SecretKey::from_slice(&secret_bytes)
+        let secret_key = SecretKey::from_slice(&secret_bytes)
             .map_err(|e| IdentityError::KeyDerivation(e.to_string()))?;
-
-        let keypair = Keypair::from_secret_key(&SECP, &secret_key);
-        let (public_key, _parity) = keypair.x_only_public_key();
-        let pubkey_bytes = public_key.serialize();
+        let pubkey_bytes = Keys::new(secret_key).public_key().to_bytes();
 
         Ok(Self {
             secret_bytes,
@@ -147,7 +142,7 @@ impl IdentityKeypair {
     pub fn from_nsec(nsec: &str) -> Result<Self, IdentityError> {
         let keys = Keys::parse(nsec).map_err(|e| IdentityError::InvalidNsec(e.to_string()))?;
 
-        let secret_bytes = keys.secret_key().secret_bytes();
+        let secret_bytes = keys.secret_key().to_secret_bytes();
         let pubkey_bytes = keys.public_key().to_bytes();
 
         Ok(Self {
@@ -180,7 +175,7 @@ impl IdentityKeypair {
         let mut secret_bytes_copy = self.secret_bytes;
 
         let result = (|| {
-            let secret_key = NostrSecretKey::from_slice(&secret_bytes_copy)
+            let secret_key = SecretKey::from_slice(&secret_bytes_copy)
                 .map_err(|e| IdentityError::KeyDerivation(e.to_string()))?;
 
             let keys = Keys::new(secret_key);
@@ -277,23 +272,11 @@ impl IdentityKeypair {
     /// assert_eq!(signature.len(), 128); // 64 bytes hex-encoded
     /// ```
     pub fn sign(&self, message_hash: &[u8; 32]) -> Result<String, IdentityError> {
-        let mut secret_bytes_copy = self.secret_bytes;
+        // `SecretKey` and `Keys` overwrite their copies of the key on drop.
+        let secret_key = SecretKey::from_slice(&self.secret_bytes)
+            .map_err(|e| IdentityError::Signing(e.to_string()))?;
 
-        let result = (|| {
-            let secret_key = Secp256k1SecretKey::from_slice(&secret_bytes_copy)
-                .map_err(|e| IdentityError::Signing(e.to_string()))?;
-
-            let keypair = Keypair::from_secret_key(&SECP, &secret_key);
-            let message = Message::from_digest(*message_hash);
-            let signature = SECP.sign_schnorr(&message, &keypair);
-
-            Ok(hex::encode(signature.serialize()))
-        })();
-
-        // Zeroize temporary copy
-        secret_bytes_copy.zeroize();
-
-        result
+        Ok(Keys::new(secret_key).sign_schnorr(message_hash).to_hex())
     }
 
     /// Returns the raw secret key bytes for storage, wrapped in `Zeroizing`.
@@ -393,27 +376,28 @@ mod tests {
 
     #[test]
     fn signature_verifies_correctly() {
-        use nostr::secp256k1::{schnorr::Signature, Message, XOnlyPublicKey};
+        use secp256k1::{schnorr::Signature, Secp256k1, XOnlyPublicKey};
 
         let keypair = IdentityKeypair::generate();
         let message_hash = [0x42u8; 32];
         let signature_hex = keypair.sign(&message_hash).unwrap();
 
         // Parse signature
-        let sig_bytes = hex::decode(&signature_hex).unwrap();
-        let signature = Signature::from_slice(&sig_bytes).unwrap();
+        let sig_bytes: [u8; 64] = hex::decode(&signature_hex).unwrap().try_into().unwrap();
+        let signature = Signature::from_byte_array(sig_bytes);
 
         // Parse public key
-        let pubkey = XOnlyPublicKey::from_slice(&keypair.pubkey_bytes()).unwrap();
+        let pubkey = XOnlyPublicKey::from_byte_array(&keypair.pubkey_bytes()).unwrap();
 
         // Verify signature
-        let message = Message::from_digest(message_hash);
-        assert!(SECP.verify_schnorr(&signature, &message, &pubkey).is_ok());
+        assert!(Secp256k1::verification_only()
+            .verify_schnorr(&signature, &message_hash, &pubkey)
+            .is_ok());
     }
 
     #[test]
     fn signature_fails_with_wrong_pubkey() {
-        use nostr::secp256k1::{schnorr::Signature, Message, XOnlyPublicKey};
+        use secp256k1::{schnorr::Signature, Secp256k1, XOnlyPublicKey};
 
         let keypair1 = IdentityKeypair::generate();
         let keypair2 = IdentityKeypair::generate();
@@ -421,21 +405,20 @@ mod tests {
 
         // Sign with keypair1
         let signature_hex = keypair1.sign(&message_hash).unwrap();
-        let sig_bytes = hex::decode(&signature_hex).unwrap();
-        let signature = Signature::from_slice(&sig_bytes).unwrap();
+        let sig_bytes: [u8; 64] = hex::decode(&signature_hex).unwrap().try_into().unwrap();
+        let signature = Signature::from_byte_array(sig_bytes);
 
         // Try to verify with keypair2's pubkey - should fail
-        let wrong_pubkey = XOnlyPublicKey::from_slice(&keypair2.pubkey_bytes()).unwrap();
-        let message = Message::from_digest(message_hash);
+        let wrong_pubkey = XOnlyPublicKey::from_byte_array(&keypair2.pubkey_bytes()).unwrap();
 
-        assert!(SECP
-            .verify_schnorr(&signature, &message, &wrong_pubkey)
+        assert!(Secp256k1::verification_only()
+            .verify_schnorr(&signature, &message_hash, &wrong_pubkey)
             .is_err());
     }
 
     #[test]
     fn signature_fails_with_wrong_message() {
-        use nostr::secp256k1::{schnorr::Signature, Message, XOnlyPublicKey};
+        use secp256k1::{schnorr::Signature, Secp256k1, XOnlyPublicKey};
 
         let keypair = IdentityKeypair::generate();
         let message_hash = [0x42u8; 32];
@@ -443,14 +426,15 @@ mod tests {
 
         // Sign original message
         let signature_hex = keypair.sign(&message_hash).unwrap();
-        let sig_bytes = hex::decode(&signature_hex).unwrap();
-        let signature = Signature::from_slice(&sig_bytes).unwrap();
+        let sig_bytes: [u8; 64] = hex::decode(&signature_hex).unwrap().try_into().unwrap();
+        let signature = Signature::from_byte_array(sig_bytes);
 
         // Verify with wrong message - should fail
-        let pubkey = XOnlyPublicKey::from_slice(&keypair.pubkey_bytes()).unwrap();
-        let message = Message::from_digest(wrong_message);
+        let pubkey = XOnlyPublicKey::from_byte_array(&keypair.pubkey_bytes()).unwrap();
 
-        assert!(SECP.verify_schnorr(&signature, &message, &pubkey).is_err());
+        assert!(Secp256k1::verification_only()
+            .verify_schnorr(&signature, &wrong_message, &pubkey)
+            .is_err());
     }
 
     #[test]
