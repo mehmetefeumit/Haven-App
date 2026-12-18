@@ -94,7 +94,7 @@ mod tests {
     /// Bumping this without re-deriving the table from that release's
     /// `DerivedGeneralCategory.txt` (`Cf`) and `DerivedCoreProperties.txt`
     /// (`Default_Ignorable_Code_Point`) defeats the guard it exists for.
-    const TABLE_UNICODE_VERSION: (u64, u64, u64) = (17, 0, 0);
+    const TABLE_UNICODE_VERSION: (u64, u64, u64) = (18, 0, 0);
 
     /// The same 25 ranges, written independently of [`INVISIBLE_RANGES`] as
     /// numeric literals. Editing the table without editing this list is what
