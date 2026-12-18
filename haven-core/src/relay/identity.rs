@@ -31,9 +31,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use nostr::message::MachineReadablePrefix;
-use nostr::{ClientMessage, Event, RelayMessage, RelayUrl};
-use nostr_sdk::pool::relay::RelayNotification;
-use nostr_sdk::{ClientOptions, Relay, RelayOptions, RelayStatus};
+use nostr::prelude::{ClientMessage, Event, RelayMessage, RelayUrl};
+use nostr_sdk::prelude::{Relay, RelayNotification, RelayOptions, RelayStatus};
+use nostr_sdk::ClientOptions;
 use tokio::sync::broadcast::{self, error::RecvError};
 use tokio::time::Instant;
 

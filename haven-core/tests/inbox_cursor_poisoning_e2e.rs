@@ -69,14 +69,13 @@ use haven_core::relay::cursor::{
 };
 use haven_core::relay::live_sync::{Claim, LiveSyncCore, LiveSyncEvent, StopOutcome};
 use nostr::nips::nip59::RANGE_RANDOM_TIMESTAMP_TWEAK;
-use nostr::{
-    Event, EventBuilder, EventId, Filter, JsonUtil, Keys, Kind, PublicKey, RelayUrl, Tag, Timestamp,
+use nostr::prelude::{
+    Event, EventBuilder, EventId, Filter, Keys, Kind, PublicKey, RelayUrl, Tag, Timestamp,
 };
-use nostr_relay_builder::prelude::{
-    BoxedFuture, MemoryDatabase, MemoryDatabaseOptions, NostrDatabase, PolicyResult, QueryPolicy,
-};
-use nostr_relay_builder::{LocalRelay, MockRelay, RelayBuilder};
-use nostr_sdk::Client;
+use nostr_memory::MemoryDatabase;
+use nostr_relay_builder::prelude::{BoxedFuture, MemoryDatabaseOptions, PolicyResult};
+use nostr_sdk::local_relay::{LocalRelay, MockRelay, QueryPolicy, RelayBuilder};
+use nostr_sdk::prelude::{Client, NostrDatabase};
 use tempfile::TempDir;
 
 fn now_secs() -> i64 {
@@ -956,7 +955,7 @@ async fn a_start_cut_before_its_inbox_end_leaves_the_next_start_seven_days() {
             let inbox = filter
                 .kinds
                 .as_ref()
-                .is_some_and(|kinds| kinds.contains(&nostr::Kind::GiftWrap));
+                .is_some_and(|kinds| kinds.contains(&nostr::prelude::Kind::GiftWrap));
             if inbox {
                 recorded
                     .lock()

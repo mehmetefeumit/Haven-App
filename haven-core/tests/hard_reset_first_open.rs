@@ -25,7 +25,7 @@ use haven_core::storage_reset::{
     storage_reset_acknowledged, storage_reset_prefs_cleared, storage_reset_prefs_owed,
     STORAGE_RESET_NOTICE_MARKER, STORAGE_RESET_PREFS_MARKER,
 };
-use nostr::{Keys, Metadata};
+use nostr::prelude::{Keys, Metadata};
 use tempfile::TempDir;
 
 use helpers::{assert_no_needles, capture_haven_log, capture_haven_log_here, haven_core_lines};
@@ -186,7 +186,7 @@ async fn the_production_open_holds_a_nip42_signer_for_its_own_identity() {
     let signer = manager.nip42_signer();
 
     assert_eq!(signer.public_key(), keys.public_key());
-    let relay = nostr::RelayUrl::parse("wss://relay.example.com").expect("a relay url");
+    let relay = nostr::prelude::RelayUrl::parse("wss://relay.example.com").expect("a relay url");
     let answer = nostr::EventBuilder::auth("challenge", relay)
         .sign(&*signer)
         .await

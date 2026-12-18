@@ -50,9 +50,10 @@ use helpers::{
     assert_no_needles, assert_some_line_from, capture_haven_log_here, create_key_package_event,
     haven_core_lines, CircleMember,
 };
-use nostr::{Event, EventBuilder, Filter, JsonUtil as _, Keys, Kind, PublicKey, Tag, Timestamp};
-use nostr_relay_builder::builder::{RelayBuilder, RelayBuilderNip42, RelayBuilderNip42Mode};
-use nostr_relay_builder::{LocalRelay, MockRelay};
+use nostr::prelude::{Event, EventBuilder, Filter, Keys, Kind, PublicKey, Tag, Timestamp};
+use nostr_sdk::local_relay::{
+    LocalRelay, MockRelay, RelayBuilder, RelayBuilderNip42, RelayBuilderNip42Mode,
+};
 
 /// The longest a product outcome may take, unscaled.
 const WAIT: Duration = Duration::from_mins(1);

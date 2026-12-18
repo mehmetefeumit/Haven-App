@@ -2,7 +2,7 @@
 //!
 //! This module defines types for relay status and publish results.
 
-use nostr::{Event, EventId};
+use nostr::prelude::{Event, EventId};
 
 use crate::log_alias::{self, bucket};
 

@@ -7,7 +7,7 @@
 
 use std::fmt;
 
-use nostr::Metadata;
+use nostr::prelude::Metadata;
 use serde_json::Value;
 use zeroize::Zeroizing;
 
@@ -257,7 +257,6 @@ impl fmt::Debug for ProfileEdits {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nostr::JsonUtil;
 
     #[test]
     fn profile_metadata_debug_redacts_every_field() {

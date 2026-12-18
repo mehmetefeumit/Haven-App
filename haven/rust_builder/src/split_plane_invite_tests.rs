@@ -34,7 +34,7 @@ use haven_core::nostr::mls::KEY_PACKAGE_REPLACEMENT_GRACE_SECS;
 use haven_core::relay::live_sync::{LiveEvents, LiveSyncEvent};
 use haven_core::relay::maintenance::{read_kp_lifetime, TrackedKpLifetime};
 use haven_core::relay::recording_front::{RecordedFrame, RecordingFront};
-use nostr::{Keys, Kind};
+use nostr::prelude::{Keys, Kind};
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
@@ -258,7 +258,7 @@ async fn invitee(world: &World, tag: &str, inbox: &[&str], key_packages: &[&str]
 
 /// The relays a published list names, in order: its `relay` tags for a 10050,
 /// its `r` tags for a 10002.
-fn listed_relays(list: &nostr::Event) -> Vec<String> {
+fn listed_relays(list: &nostr::prelude::Event) -> Vec<String> {
     let name = if list.kind == Kind::RelayList {
         "r"
     } else {
@@ -427,8 +427,9 @@ fn assert_only_identity_connections_authenticated(world: &World) {
                 .filter_map(|frame| json(frame))
                 .filter(|frame| frame[0] == "AUTH")
                 .map(|frame| {
-                    let answer: nostr::Event = nostr::JsonUtil::from_json(frame[1].to_string())
-                        .expect("an answer to a challenge is an event");
+                    let answer: nostr::prelude::Event =
+                        nostr::JsonUtil::from_json(frame[1].to_string())
+                            .expect("an answer to a challenge is an event");
                     assert!(answer.verify().is_ok(), "an answer to a challenge verifies");
                     answer.pubkey.to_hex()
                 })
@@ -465,7 +466,7 @@ fn is_a_write_only_resend(frames: &[RecordedFrame], conn: usize, on: &[&Recorded
     if verbs != ["EVENT", "AUTH", "EVENT"] && verbs != ["AUTH", "EVENT"] {
         return false;
     }
-    let sent: Vec<nostr::Event> = parsed
+    let sent: Vec<nostr::prelude::Event> = parsed
         .iter()
         .filter(|frame| frame[0] == "EVENT")
         .filter_map(|frame| nostr::JsonUtil::from_json(frame[1].to_string()).ok())
@@ -501,7 +502,7 @@ fn answers_from(front: &RecordingFront, pubkey: &str) -> usize {
 }
 
 fn wrap_id(wrap_json: &str) -> String {
-    serde_json::from_str::<nostr::Event>(wrap_json)
+    serde_json::from_str::<nostr::prelude::Event>(wrap_json)
         .expect("a gift wrap is an event")
         .id
         .to_hex()
@@ -1106,7 +1107,7 @@ async fn a_welcome_stored_before_the_session_reaches_it(world: &World, alice: &A
         wrap_id(&heard_again) == wrap_id(&heard),
         "the Welcome nobody took in reached the restarted session",
     );
-    let created_at = serde_json::from_str::<nostr::Event>(&heard)
+    let created_at = serde_json::from_str::<nostr::prelude::Event>(&heard)
         .expect("a gift wrap is an event")
         .created_at
         .as_secs();

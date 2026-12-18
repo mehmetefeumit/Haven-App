@@ -26,11 +26,13 @@ use std::time::Duration;
 
 use haven_core::circle::CircleManager;
 use haven_core::relay::live_sync::{CircleSpec, LiveSyncCore, LiveSyncEvent, SyncStatusReason};
-use nostr::{Alphabet, EventBuilder, Filter, Keys, Kind, SingleLetterTag, Tag, TagKind, Timestamp};
-use nostr_relay_builder::builder::{RelayBuilder, RelayBuilderNip42, RelayBuilderNip42Mode};
-use nostr_relay_builder::{LocalRelay, MockRelay};
-use nostr_sdk::pool::RelayNotification;
-use nostr_sdk::{Client, ClientOptions, RelayPoolNotification};
+use nostr::prelude::{EventBuilder, Filter, Keys, Kind, SingleLetterTag, Tag, Timestamp};
+use nostr::{Alphabet, TagKind};
+use nostr_sdk::local_relay::{
+    LocalRelay, MockRelay, RelayBuilder, RelayBuilderNip42, RelayBuilderNip42Mode,
+};
+use nostr_sdk::prelude::{Client, RelayNotification};
+use nostr_sdk::{ClientOptions, RelayPoolNotification};
 use tempfile::TempDir;
 
 /// Scales every wall-clock budget in this file.
@@ -74,7 +76,7 @@ fn wait_budget(base: Duration) -> Duration {
 }
 
 /// Builds a `kind:445` carrying `#h = group_hex` (opaque ciphertext, random key).
-fn kind445_with_h(group_hex: &str) -> nostr::Event {
+fn kind445_with_h(group_hex: &str) -> nostr::prelude::Event {
     EventBuilder::new(Kind::Custom(445), "opaque-ciphertext")
         .tags([Tag::custom(
             TagKind::SingleLetter(SingleLetterTag::lowercase(Alphabet::H)),
@@ -205,8 +207,9 @@ async fn engine_never_authenticates_to_an_auth_required_relay() {
     // the relay's AUTH challenge it sends NO client AUTH and its REQ is CLOSED
     // (auth-required) — it can never read the stored event.
     let dir = TempDir::new().unwrap();
-    let circle =
-        Arc::new(CircleManager::new_unencrypted(dir.path(), &nostr::Keys::generate()).unwrap());
+    let circle = Arc::new(
+        CircleManager::new_unencrypted(dir.path(), &nostr::prelude::Keys::generate()).unwrap(),
+    );
     let engine = LiveSyncCore::new_local(circle, Arc::new(haven_core::relay::RelayManager::new()));
     let mut rx = engine.bus().subscribe(); // before start: capture any content emit
     engine
@@ -301,8 +304,9 @@ async fn engine_connects_only_to_configured_relays_never_gossip_discovered() {
 
     let identity = Keys::generate();
     let dir = TempDir::new().unwrap();
-    let circle =
-        Arc::new(CircleManager::new_unencrypted(dir.path(), &nostr::Keys::generate()).unwrap());
+    let circle = Arc::new(
+        CircleManager::new_unencrypted(dir.path(), &nostr::prelude::Keys::generate()).unwrap(),
+    );
     // A session lists the ids of circles its manager holds.
     circle.keep_circle_row_for_test([0x33; 32]);
     let engine = LiveSyncCore::new_local(circle, Arc::new(haven_core::relay::RelayManager::new()));

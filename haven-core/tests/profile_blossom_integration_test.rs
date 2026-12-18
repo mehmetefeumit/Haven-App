@@ -20,7 +20,7 @@ use haven_core::profile::{
     UploadServer,
 };
 use image::{codecs::jpeg::JpegEncoder, RgbImage};
-use nostr::Keys;
+use nostr::prelude::Keys;
 
 /// Resolves the live Blossom base URL from the env gate, or `None` (skip).
 fn blossom_url() -> Option<url::Url> {

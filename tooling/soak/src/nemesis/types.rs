@@ -17,7 +17,8 @@
 use std::fmt;
 
 use haven_core::nostr::KIND_GROUP_MESSAGE;
-use nostr::{Event, Kind, TagKind};
+use nostr::prelude::{Event, Kind};
+use nostr::TagKind;
 use serde::{Serialize, Serializer};
 use sha2::{Digest, Sha256};
 
@@ -813,7 +814,7 @@ mod tests {
 
     #[test]
     fn a_frames_class_is_read_off_the_wire_and_names_the_products_own_discriminator() {
-        use nostr::{EventBuilder, Keys, Tag, Timestamp};
+        use nostr::prelude::{EventBuilder, Keys, Tag, Timestamp};
 
         let keys = Keys::generate();
         let application = EventBuilder::new(Kind::Custom(KIND_GROUP_MESSAGE), "x")

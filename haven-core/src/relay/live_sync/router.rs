@@ -12,7 +12,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use nostr::SubscriptionId;
+use nostr::prelude::SubscriptionId;
 
 use super::planes::PlaneKind;
 

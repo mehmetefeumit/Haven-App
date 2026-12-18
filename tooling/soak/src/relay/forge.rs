@@ -23,7 +23,8 @@
 
 use std::borrow::Cow;
 
-use nostr::{Event, EventBuilder, EventId, Keys, Kind, Tag, TagStandard, Timestamp};
+use nostr::prelude::{Event, EventBuilder, EventId, Keys, Kind, Tag, Timestamp};
+use nostr::TagStandard;
 
 use crate::rig::{RigError, Step};
 

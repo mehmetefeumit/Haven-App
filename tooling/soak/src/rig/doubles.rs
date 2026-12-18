@@ -16,9 +16,10 @@ use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use nostr::{EventId, Filter};
-use nostr_relay_builder::MockRelay;
-use nostr_sdk::{Client, RelayPoolNotification};
+use nostr::prelude::{EventId, Filter};
+use nostr_sdk::local_relay::MockRelay;
+use nostr_sdk::prelude::Client;
+use nostr_sdk::RelayPoolNotification;
 
 use crate::nemesis::types::Fault;
 use crate::profiles::WorldShape;

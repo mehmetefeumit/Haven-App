@@ -28,7 +28,7 @@
 //! No group identifiers ever appear here: kind-0 events carry no `h` tag and
 //! no group id (test-pinned).
 
-use nostr::{Event, EventBuilder, Keys, Metadata, Timestamp};
+use nostr::prelude::{Event, EventBuilder, Keys, Metadata, Timestamp};
 
 use super::error::{ProfileError, Result};
 use super::merge::enforce_name_rule;
@@ -164,13 +164,18 @@ pub struct ProfileRetraction {
 /// Returns [`ProfileError::Build`] if signing fails.
 pub fn build_profile_retraction(
     keys: &Keys,
-    last_published: Option<nostr::EventId>,
+    last_published: Option<nostr::prelude::EventId>,
     previous_created_at: Option<u64>,
 ) -> Result<ProfileRetraction> {
     let blank = build_blank_metadata_event(keys, previous_created_at)?;
     let deletion = last_published
         .map(|id| {
-            build_nip09_deletion_before(keys, id, nostr::Kind::Metadata, blank.created_at.as_secs())
+            build_nip09_deletion_before(
+                keys,
+                id,
+                nostr::prelude::Kind::Metadata,
+                blank.created_at.as_secs(),
+            )
         })
         .transpose()
         .map_err(ProfileError::build)?;
@@ -262,7 +267,7 @@ mod tests {
     // `Kind` is used only by the assertions below — importing it at file scope
     // would make it dead code in a release build now that the relay-resolution
     // helpers have moved out of this module.
-    use nostr::{JsonUtil, Kind};
+    use nostr::prelude::Kind;
 
     fn md_from(json: &str) -> ProfileMetadata {
         ProfileMetadata::from_metadata(Metadata::from_json(json).expect("valid json"))

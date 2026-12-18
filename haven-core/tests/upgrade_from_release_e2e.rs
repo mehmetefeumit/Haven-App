@@ -32,7 +32,7 @@ use std::path::{Path, PathBuf};
 use haven_core::circle::{CircleEngineState, CircleSelection, RelayType, CIRCLES_DB_FILENAME};
 use haven_core::nostr::mls::storage::session_db_path;
 use haven_core::nostr::mls::types::GroupId;
-use nostr::{Event, Keys};
+use nostr::prelude::{Event, Keys};
 use upgrade_world::{
     carries, copy_tree, install_keyring, open, receive, send_fix, Fix, World, MEMBER_DIR, PEER_DIR,
     SENTINEL_INBOX, SENTINEL_NAME, SENTINEL_PETNAME, TRANSCRIPT_FILE, WORLD_FILE,

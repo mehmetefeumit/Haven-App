@@ -17,12 +17,12 @@ use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+use nostr::prelude::{
+    Event, EventBuilder, Keys, Kind, PublicKey, RelayUrl, SecretKey, UnsignedEvent,
+};
 use nostr::signer::SignerBackend;
 use nostr::util::BoxedFuture;
-use nostr::{
-    Event, EventBuilder, Keys, Kind, NostrSigner, PublicKey, RelayUrl, SecretKey, SignerError,
-    UnsignedEvent,
-};
+use nostr::{NostrSigner, SignerError};
 use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 /// The one refusal, fixed text: it names no challenge, relay or key, so it can
@@ -201,7 +201,7 @@ impl NostrSigner for Nip42Signer {
 
 #[cfg(test)]
 mod tests {
-    use nostr::Tag;
+    use nostr::prelude::Tag;
 
     use super::*;
 

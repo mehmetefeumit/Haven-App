@@ -69,10 +69,11 @@ use haven_core::relay::live_sync::config::WORKER_QUEUE_CAP;
 use haven_core::relay::live_sync::supervisor::{intake_queue, run_receiver, RawSignal};
 use haven_core::relay::live_sync::{group_cursor_stream, EngineProcessor, EventBus, PlaneKind};
 use nostr::nips::nip44;
-use nostr::{
-    Alphabet, Event, EventBuilder, JsonUtil as _, Keys, Kind, PublicKey, RelayUrl, SingleLetterTag,
-    SubscriptionId, Tag, TagKind, Timestamp,
+use nostr::prelude::{
+    Event, EventBuilder, Keys, Kind, PublicKey, RelayUrl, SingleLetterTag, SubscriptionId, Tag,
+    Timestamp,
 };
+use nostr::{Alphabet, TagKind};
 use nostr_sdk::RelayPoolNotification;
 use serde_json::Value;
 use tokio::sync::mpsc::error::TrySendError;
@@ -495,7 +496,7 @@ async fn deliver_through_receiver(
     for event in events {
         btx.send(RelayPoolNotification::Message {
             relay_url: RelayUrl::parse("wss://relay.example").expect("relay url"),
-            message: nostr::RelayMessage::Event {
+            message: nostr::prelude::RelayMessage::Event {
                 subscription_id: std::borrow::Cow::Owned(SubscriptionId::new("s_group_0")),
                 event: std::borrow::Cow::Owned(event.clone()),
             },

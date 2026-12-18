@@ -48,8 +48,8 @@ use helpers::{
     assert_no_needles, capture_haven_log, capture_haven_log_here, setup_circle, CircleFixture,
     CircleMember,
 };
-use nostr::{Event, JsonUtil as _, Kind};
-use nostr_relay_builder::MockRelay;
+use nostr::prelude::{Event, Kind};
+use nostr_sdk::local_relay::MockRelay;
 
 const RELAY: &str = "wss://one.live-canary7d2f.example.com";
 const OTHER: &str = "wss://two.live-canary7d2f.example.com";
@@ -118,7 +118,7 @@ impl UnrecordedPublisher for Recording {
     fn publish_authenticated<'a>(
         &'a self,
         _signer: std::sync::Arc<haven_core::relay::nip42::Nip42Signer>,
-        _event: &'a nostr::Event,
+        _event: &'a nostr::prelude::Event,
         _relay: &'a str,
     ) -> std::pin::Pin<
         Box<
@@ -232,7 +232,7 @@ async fn records_of(member: &CircleMember, group: &GroupId) -> Vec<FanoutProbe> 
 /// What a record is, for "nothing touched it": its event's id and bytes,
 /// where its commit stands, and each relay's status and attempt count.
 type Standing = (
-    nostr::EventId,
+    nostr::prelude::EventId,
     Vec<u8>,
     FanoutMls,
     Vec<FanoutTargetStatus>,
@@ -1812,7 +1812,7 @@ async fn an_event_arriving_while_the_engine_is_held_is_held_and_applied_once_it_
         .iter()
         .find_map(|work| match work {
             haven_core::nostr::mls::types::PublishWork::GroupEvolution { msg, .. } => {
-                nostr::EventId::from_slice(msg.id.as_slice()).ok()
+                nostr::prelude::EventId::from_slice(msg.id.as_slice()).ok()
             }
             _ => None,
         })
@@ -1959,7 +1959,7 @@ async fn the_legacy_sweep_leaves_a_recorded_commit_as_it_found_it() {
     fx.assert_untouched_by("the legacy sweep").await;
     let on_relay = relay_mgr
         .fetch_events(
-            nostr::Filter::new().kind(Kind::Custom(445)),
+            nostr::prelude::Filter::new().kind(Kind::Custom(445)),
             std::slice::from_ref(&fx.url),
             None,
         )
@@ -2482,7 +2482,7 @@ impl FanoutSend for Counting {
 
     async fn publish_location(
         &self,
-        event: &nostr::Event,
+        event: &nostr::prelude::Event,
         targets: &[String],
     ) -> haven_core::relay::RelayResult<haven_core::relay::PublishResult> {
         self.inner.publish_location(event, targets).await
@@ -3168,7 +3168,7 @@ impl FanoutSend for HeldAtTake {
 
     async fn publish_location(
         &self,
-        event: &nostr::Event,
+        event: &nostr::prelude::Event,
         targets: &[String],
     ) -> haven_core::relay::RelayResult<haven_core::relay::PublishResult> {
         self.inner.publish_location(event, targets).await

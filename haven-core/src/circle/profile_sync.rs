@@ -58,7 +58,7 @@
 //! of the race observes the committed state and reports
 //! [`ProfileSyncOutcome::NothingPending`].
 
-use nostr::{Event, Keys, PublicKey};
+use nostr::prelude::{Event, Keys, PublicKey};
 
 use super::error::Result;
 use super::manager::CircleManager;

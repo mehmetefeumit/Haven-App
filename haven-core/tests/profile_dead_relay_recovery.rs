@@ -22,8 +22,8 @@ use haven_core::profile::{
     ProfileRelaySalt,
 };
 use haven_core::relay::RelayManager;
-use nostr::{Keys, Metadata};
-use nostr_relay_builder::prelude::{LocalRelay, RelayBuilder};
+use nostr::prelude::{Keys, Metadata};
+use nostr_sdk::local_relay::{LocalRelay, RelayBuilder};
 
 /// Fixed salt — assignment must never depend on a random draw, or a failure
 /// would be irreproducible.

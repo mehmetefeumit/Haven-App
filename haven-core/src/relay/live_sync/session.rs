@@ -24,12 +24,11 @@ use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use futures::stream::{FuturesUnordered, StreamExt};
-use nostr::{Filter, PublicKey, RelayUrl, SubscriptionId};
-use nostr_sdk::pool::monitor::{Monitor, MonitorNotification};
-use nostr_sdk::pool::relay::RelayNotification;
-use nostr_sdk::{
-    Client, ClientOptions, RelayOptions, RelayPoolNotification, RelayPoolOptions, RelayStatus,
+use nostr::prelude::{Filter, PublicKey, RelayUrl, SubscriptionId};
+use nostr_sdk::prelude::{
+    Client, Monitor, MonitorNotification, RelayNotification, RelayOptions, RelayStatus,
 };
+use nostr_sdk::{ClientOptions, RelayPoolNotification, RelayPoolOptions};
 use tokio::sync::{broadcast, watch, Mutex as TokioMutex, MutexGuard as TokioMutexGuard, RwLock};
 use tokio::task::JoinHandle;
 use zeroize::Zeroizing;
@@ -93,7 +92,8 @@ const fn seed_ms(now: i64) -> i64 {
 /// plaintext too. A string that is no relay URL at all is not refused here;
 /// the pool refuses it at `add_relay`, as before.
 pub(crate) fn engine_relay_allowed(relay: &str) -> bool {
-    nostr::RelayUrl::parse(relay).map_or(true, |url| crate::relay::url_norm::may_dial(&url))
+    nostr::prelude::RelayUrl::parse(relay)
+        .map_or(true, |url| crate::relay::url_norm::may_dial(&url))
 }
 
 /// Builds the engine `Client` with the verified privacy-minimizing options.
@@ -189,7 +189,7 @@ async fn dial_fresh(client: &Client) {
 }
 
 /// Dials a fresh relay object: every dial of the live pools goes through here.
-fn dial(relay: &nostr_sdk::Relay) {
+fn dial(relay: &nostr_sdk::prelude::Relay) {
     #[cfg(test)]
     if relay.status() != RelayStatus::Initialized {
         REUSED_DIALS.set(REUSED_DIALS.get() + 1);
@@ -1204,7 +1204,7 @@ impl<M: Fn(&str) -> String + Send + Sync> crate::relay::fanout::UnrecordedPublis
 {
     fn publish_unrecorded<'a>(
         &'a self,
-        event: &'a nostr::Event,
+        event: &'a nostr::prelude::Event,
         relays: &'a [String],
     ) -> std::pin::Pin<
         Box<dyn Future<Output = Vec<crate::relay::fanout::UnrecordedAnswer>> + Send + 'a>,
@@ -1218,7 +1218,7 @@ impl<M: Fn(&str) -> String + Send + Sync> crate::relay::fanout::UnrecordedPublis
     fn publish_authenticated<'a>(
         &'a self,
         signer: Arc<crate::relay::nip42::Nip42Signer>,
-        event: &'a nostr::Event,
+        event: &'a nostr::prelude::Event,
         relay: &'a str,
     ) -> std::pin::Pin<Box<dyn Future<Output = crate::relay::identity::AuthSendOutcome> + Send + 'a>>
     {
@@ -1599,7 +1599,7 @@ impl LiveSyncCore {
         // the end of the start lists what the app did not.
         self.circle.reconcile_routing().await;
         let circles = &self.repair_plane().listing(circles).await;
-        let now = i64::try_from(nostr::Timestamp::now().as_secs()).unwrap_or(i64::MAX);
+        let now = i64::try_from(nostr::prelude::Timestamp::now().as_secs()).unwrap_or(i64::MAX);
         let inbox_phase = self.seed_cursors(circles, inbox_relays, now);
 
         let own_pk_bytes = self.own_pubkey.to_bytes();
@@ -2242,7 +2242,7 @@ impl LiveSyncCore {
     /// in the order they arrived — before any ordering of a held batch.
     #[cfg(any(test, feature = "test-utils"))]
     #[must_use]
-    pub fn group_events_taken_in_for_test(&self) -> Vec<nostr::EventId> {
+    pub fn group_events_taken_in_for_test(&self) -> Vec<nostr::prelude::EventId> {
         self.processor.group_events_taken_in_for_test()
     }
 
@@ -2812,7 +2812,7 @@ impl LiveSyncCore {
         // returns.
         self.processor.owe_come_back();
         if let Some(active) = active {
-            let now = i64::try_from(nostr::Timestamp::now().as_secs()).unwrap_or(i64::MAX);
+            let now = i64::try_from(nostr::prelude::Timestamp::now().as_secs()).unwrap_or(i64::MAX);
             // Re-anchor the STORED live set (base buckets + any dynamic singletons)
             // under their frozen sub-ids — NO re-bucketing, so nothing is orphaned
             // and a dynamically-added circle is re-anchored too. `Resubscribe`
@@ -4537,7 +4537,7 @@ impl RepairPlane {
         // seeded cursor the next burst's `bucket_since` reads `unwrap_or(0)` and
         // issues the forbidden `since = 0` REQ — this circle's entire history,
         // on a background wake.
-        let now = i64::try_from(nostr::Timestamp::now().as_secs()).unwrap_or(i64::MAX);
+        let now = i64::try_from(nostr::prelude::Timestamp::now().as_secs()).unwrap_or(i64::MAX);
         let _ = self
             .circle
             .seed_sync_cursor_if_unset(&group_cursor_stream(&hex), seed_ms(now));
@@ -4721,7 +4721,7 @@ impl RepairPlane {
 
             let mut remaining_vec: Vec<String> = remaining.iter().cloned().collect();
             remaining_vec.sort();
-            let now = i64::try_from(nostr::Timestamp::now().as_secs()).unwrap_or(i64::MAX);
+            let now = i64::try_from(nostr::prelude::Timestamp::now().as_secs()).unwrap_or(i64::MAX);
             // The bucket's REQ is being replaced, so every remaining circle
             // starts a fresh anchor generation at this local `now`; the leaving
             // circle's anchor is dropped outright.
@@ -4822,7 +4822,7 @@ impl RepairPlane {
         if !connected(pool, &key.relay_url).await {
             return None;
         }
-        let now = i64::try_from(nostr::Timestamp::now().as_secs()).unwrap_or(i64::MAX);
+        let now = i64::try_from(nostr::prelude::Timestamp::now().as_secs()).unwrap_or(i64::MAX);
         let ctx = self.ctx();
 
         if key.sub_id == active.inbox_sub_id {
@@ -5731,7 +5731,8 @@ impl LiveSyncCore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nostr::{Alphabet, Keys, SingleLetterTag};
+    use nostr::prelude::{Keys, SingleLetterTag};
+    use nostr::Alphabet;
     use std::sync::atomic::AtomicUsize;
     use tempfile::TempDir;
 
@@ -6032,7 +6033,7 @@ mod tests {
         // End-to-end proof that `subscribe_bucket` reads `Output.success`
         // correctly through the real engine `Client`: added + connected relay ⇒
         // the REQ lands in `success` ⇒ Ok on the first try.
-        let relay = nostr_relay_builder::MockRelay::run()
+        let relay = nostr_sdk::local_relay::MockRelay::run()
             .await
             .expect("mock relay starts");
         let url = relay.url().await.to_string();
@@ -6044,7 +6045,7 @@ mod tests {
             .await;
 
         let sub_id = SubscriptionId::new("test_group_0");
-        let filter = Filter::new().kind(nostr::Kind::Custom(445));
+        let filter = Filter::new().kind(nostr::prelude::Kind::Custom(445));
         let r = tokio::time::timeout(
             Duration::from_secs(10),
             core.subscribe_bucket(vec![url], sub_id, filter),
@@ -6075,7 +6076,7 @@ mod tests {
             .await;
         let sub_id = SubscriptionId::new("test_group_0");
         let inbox_sub_id = SubscriptionId::new("test_inbox_0");
-        let now = i64::try_from(nostr::Timestamp::now().as_secs()).unwrap();
+        let now = i64::try_from(nostr::prelude::Timestamp::now().as_secs()).unwrap();
         let relays = vec![url.to_string()];
         core.ctx()
             .issue_group(
@@ -6130,7 +6131,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_relay_closed_subscription_is_re_issued_with_a_fresh_anchor_generation() {
         let _ = crate::relay::allow_ws_loopback_for_test();
-        let relay = nostr_relay_builder::MockRelay::run()
+        let relay = nostr_sdk::local_relay::MockRelay::run()
             .await
             .expect("mock relay starts");
         let url = relay.url().await.to_string();
@@ -6201,7 +6202,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_repair_task_re_issues_a_closed_subscription_and_reports_it() {
         let _ = crate::relay::allow_ws_loopback_for_test();
-        let relay = nostr_relay_builder::MockRelay::run()
+        let relay = nostr_sdk::local_relay::MockRelay::run()
             .await
             .expect("mock relay starts");
         let url = relay.url().await.to_string();
@@ -6271,7 +6272,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn only_a_silent_group_req_is_re_issued_and_a_quiet_inbox_is_never_one() {
         let _ = crate::relay::allow_ws_loopback_for_test();
-        let relay = nostr_relay_builder::MockRelay::run()
+        let relay = nostr_sdk::local_relay::MockRelay::run()
             .await
             .expect("mock relay starts");
         let url = relay.url().await.to_string();
@@ -6302,7 +6303,7 @@ mod tests {
 
         // Age the INBOX endpoint far past the window. It must STILL not count:
         // a quiet inbox is the normal state, not a fault.
-        let now = i64::try_from(nostr::Timestamp::now().as_secs()).unwrap();
+        let now = i64::try_from(nostr::prelude::Timestamp::now().as_secs()).unwrap();
         let window = delivery_silence_window_secs();
         core.processor
             .open_delivery_window(&endpoint(&url, &inbox_sub), now - window * 10);
@@ -6373,7 +6374,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_successful_re_issue_reports_connected_and_a_failed_one_reports_nothing() {
         let _ = crate::relay::allow_ws_loopback_for_test();
-        let relay = nostr_relay_builder::MockRelay::run()
+        let relay = nostr_sdk::local_relay::MockRelay::run()
             .await
             .expect("mock relay starts");
         let url = relay.url().await.to_string();
@@ -6448,8 +6449,8 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_single_relay_re_issue_does_not_refresh_the_other_relays_windows() {
         let _ = crate::relay::allow_ws_loopback_for_test();
-        let relay_a = nostr_relay_builder::MockRelay::run().await.unwrap();
-        let relay_b = nostr_relay_builder::MockRelay::run().await.unwrap();
+        let relay_a = nostr_sdk::local_relay::MockRelay::run().await.unwrap();
+        let relay_b = nostr_sdk::local_relay::MockRelay::run().await.unwrap();
         let url_a = relay_a.url().await.to_string();
         let url_b = relay_b.url().await.to_string();
         let (core, _dir) = build_core();
@@ -6463,7 +6464,7 @@ mod tests {
         core.client
             .wait_for_connection(Duration::from_secs(5))
             .await;
-        let now = i64::try_from(nostr::Timestamp::now().as_secs()).unwrap();
+        let now = i64::try_from(nostr::prelude::Timestamp::now().as_secs()).unwrap();
         let relays = vec![url_a.clone(), url_b.clone()];
         core.ctx()
             .issue_group(
@@ -6672,7 +6673,7 @@ mod tests {
             .subscribe_bucket(
                 vec!["wss://relay.example".to_string()],
                 SubscriptionId::new("interrupted"),
-                Filter::new().kind(nostr::Kind::Custom(445)),
+                Filter::new().kind(nostr::prelude::Kind::Custom(445)),
             )
             .await;
         assert!(
@@ -6911,7 +6912,7 @@ mod tests {
     /// `scripts/ci/check_engine_client_options.sh`).
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn engine_pool_keeps_ping_while_subscribed() {
-        use nostr_relay_builder::{LocalRelay, RelayBuilder};
+        use nostr_sdk::local_relay::{LocalRelay, RelayBuilder};
 
         let _ = crate::relay::allow_ws_loopback_for_test();
         let server = LocalRelay::new(RelayBuilder::default());
@@ -6971,7 +6972,7 @@ mod tests {
             .subscribe_with_id_to(
                 vec!["ws://localhost:7777".to_string()],
                 SubscriptionId::new("regress"),
-                Filter::new().kind(nostr::Kind::Custom(445)),
+                Filter::new().kind(nostr::prelude::Kind::Custom(445)),
                 None,
             )
             .await;
@@ -7043,7 +7044,7 @@ mod tests {
         //
         // Runs many rounds so any residual interleaving window would be hit.
         let _ = crate::relay::allow_ws_loopback_for_test();
-        let relay = nostr_relay_builder::MockRelay::run()
+        let relay = nostr_sdk::local_relay::MockRelay::run()
             .await
             .expect("mock relay starts");
         let url = relay.url().await.to_string();
@@ -7206,12 +7207,12 @@ mod tests {
         hexes: &[&str],
     ) -> (
         Arc<LiveSyncCore>,
-        nostr_relay_builder::MockRelay,
+        nostr_sdk::local_relay::MockRelay,
         TempDir,
         String,
     ) {
         let _ = crate::relay::allow_ws_loopback_for_test();
-        let relay = nostr_relay_builder::MockRelay::run()
+        let relay = nostr_sdk::local_relay::MockRelay::run()
             .await
             .expect("mock relay starts");
         let url = relay.url().await.to_string();
@@ -7271,7 +7272,7 @@ mod tests {
         let read = || core.circle.read_sync_cursor(&key).ok().flatten();
         // The cold seed is `now − 24h`; the EOSE anchor is `now`, so "moved off
         // the seed" is an unambiguous, engine-independent signal.
-        let floor = i64::try_from(nostr::Timestamp::now().as_secs())
+        let floor = i64::try_from(nostr::prelude::Timestamp::now().as_secs())
             .unwrap_or(i64::MAX)
             .saturating_sub(SEED_LOOKBACK_SECS / 2)
             .saturating_mul(1000);
@@ -7574,7 +7575,7 @@ mod tests {
         // serializes them, so subscribe either completes (Ok, pool intact) or —
         // if stop won the lock first — fails closed as NoSession. Never "no relays".
         let _ = crate::relay::allow_ws_loopback_for_test();
-        let relay = nostr_relay_builder::MockRelay::run()
+        let relay = nostr_sdk::local_relay::MockRelay::run()
             .await
             .expect("mock relay starts");
         let url = relay.url().await.to_string();
@@ -7647,7 +7648,8 @@ mod tests {
         // SEQUENTIALLY, each awaited, so a missing delivery for A times out on
         // its own await instead of being masked by B's.
         // (Scary panic messages on stderr are expected.)
-        use nostr::{Alphabet, EventBuilder, Kind, SingleLetterTag, Tag, TagKind};
+        use nostr::prelude::{EventBuilder, Kind, SingleLetterTag, Tag};
+        use nostr::{Alphabet, TagKind};
 
         let a = "aa".repeat(32);
         let b = "bb".repeat(32);
@@ -8177,7 +8179,7 @@ mod tests {
         }
     }
 
-    impl nostr_relay_builder::builder::QueryPolicy for RecordingQueries {
+    impl nostr_sdk::local_relay::QueryPolicy for RecordingQueries {
         fn admit_query<'a>(
             &'a self,
             query: &'a Filter,
@@ -8196,14 +8198,14 @@ mod tests {
     /// Runs an in-process relay that records every REQ filter it is asked to
     /// serve, and returns `(relay, url, recorded)`.
     async fn recording_relay() -> (
-        nostr_relay_builder::LocalRelay,
+        nostr_sdk::local_relay::LocalRelay,
         String,
         Arc<StdMutex<Vec<Filter>>>,
     ) {
         let policy = RecordingQueries::default();
         let recorded = policy.handle();
-        let relay = nostr_relay_builder::LocalRelay::new(
-            nostr_relay_builder::RelayBuilder::default().query_policy(policy),
+        let relay = nostr_sdk::local_relay::LocalRelay::new(
+            nostr_sdk::local_relay::RelayBuilder::default().query_policy(policy),
         );
         relay.run().await.expect("local relay runs");
         let url = relay.url().await.to_string();
@@ -8283,23 +8285,24 @@ mod tests {
     /// waits for some later REQ to ask the lookback again.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_gift_wrap_replayed_before_the_consumer_attaches_reaches_it() {
-        use nostr::JsonUtil;
-        use nostr_relay_builder::prelude::{MemoryDatabase, MemoryDatabaseOptions, NostrDatabase};
+        use nostr_memory::MemoryDatabase;
+        use nostr_relay_builder::prelude::MemoryDatabaseOptions;
+        use nostr_sdk::prelude::NostrDatabase;
 
         let _ = crate::relay::allow_ws_loopback_for_test();
         let db = MemoryDatabase::with_opts(MemoryDatabaseOptions {
             events: true,
             max_events: None,
         });
-        let relay = nostr_relay_builder::LocalRelay::new(
-            nostr_relay_builder::RelayBuilder::default().database(db.clone()),
+        let relay = nostr_sdk::local_relay::LocalRelay::new(
+            nostr_sdk::local_relay::RelayBuilder::default().database(db.clone()),
         );
         relay.run().await.expect("local relay runs");
         let url = relay.url().await.to_string();
         let (core, _dir) = build_core();
         let core = Arc::new(core);
-        let wrap = nostr::EventBuilder::new(nostr::Kind::GiftWrap, "sealed")
-            .tags([nostr::Tag::public_key(core.own_pubkey)])
+        let wrap = nostr::prelude::EventBuilder::new(nostr::prelude::Kind::GiftWrap, "sealed")
+            .tags([nostr::prelude::Tag::public_key(core.own_pubkey)])
             .sign_with_keys(&Keys::generate())
             .expect("a wrap signs");
         assert!(db.save_event(&wrap).await.expect("save").is_success());
@@ -8432,7 +8435,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_socket_re_opened_while_the_radio_is_off_is_cut_and_counted() {
         let _ = crate::relay::allow_ws_loopback_for_test();
-        let relay = nostr_relay_builder::MockRelay::run()
+        let relay = nostr_sdk::local_relay::MockRelay::run()
             .await
             .expect("mock relay starts");
         let url = relay.url().await.to_string();
@@ -8533,7 +8536,7 @@ mod tests {
         statuses: &[RelayStatus],
     ) -> (Vec<SyncStatusReason>, usize, bool) {
         let _ = crate::relay::allow_ws_loopback_for_test();
-        let relay = nostr_relay_builder::MockRelay::run()
+        let relay = nostr_sdk::local_relay::MockRelay::run()
             .await
             .expect("mock relay starts");
         let url = relay.url().await.to_string();
@@ -8698,7 +8701,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn the_pause_leaves_no_relay_in_a_non_terminal_status() {
         let _ = crate::relay::allow_ws_loopback_for_test();
-        let relay = nostr_relay_builder::MockRelay::run()
+        let relay = nostr_sdk::local_relay::MockRelay::run()
             .await
             .expect("mock relay starts");
         let url = relay.url().await.to_string();
@@ -8754,7 +8757,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_non_kth_burst_settles_without_an_inbox_endpoint() {
         let _ = crate::relay::allow_ws_loopback_for_test();
-        let relay = nostr_relay_builder::MockRelay::run()
+        let relay = nostr_sdk::local_relay::MockRelay::run()
             .await
             .expect("mock relay starts");
         let url = relay.url().await.to_string();
@@ -8854,10 +8857,10 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_dead_relay_in_a_bucket_does_not_time_out_the_burst() {
         let _ = crate::relay::allow_ws_loopback_for_test();
-        let live = nostr_relay_builder::MockRelay::run()
+        let live = nostr_sdk::local_relay::MockRelay::run()
             .await
             .expect("mock relay starts");
-        let dead = nostr_relay_builder::MockRelay::run()
+        let dead = nostr_sdk::local_relay::MockRelay::run()
             .await
             .expect("mock relay starts");
         let live_url = live.url().await.to_string();
@@ -8930,11 +8933,11 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_failed_burst_open_never_reports_the_previous_bursts_settle() {
         let _ = crate::relay::allow_ws_loopback_for_test();
-        let relay = nostr_relay_builder::MockRelay::run()
+        let relay = nostr_sdk::local_relay::MockRelay::run()
             .await
             .expect("mock relay starts");
         let url = relay.url().await.to_string();
-        let refusing = nostr_relay_builder::MockRelay::run()
+        let refusing = nostr_sdk::local_relay::MockRelay::run()
             .await
             .expect("mock relay starts");
         let refusing_url = refusing.url().await.to_string();
@@ -9034,11 +9037,11 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_foreground_open_that_fails_leaves_the_session_out_of_the_foreground() {
         let _ = crate::relay::allow_ws_loopback_for_test();
-        let relay = nostr_relay_builder::MockRelay::run()
+        let relay = nostr_sdk::local_relay::MockRelay::run()
             .await
             .expect("mock relay starts");
         let url = relay.url().await.to_string();
-        let refusing = nostr_relay_builder::MockRelay::run()
+        let refusing = nostr_sdk::local_relay::MockRelay::run()
             .await
             .expect("mock relay starts");
         let refusing_url = refusing.url().await.to_string();
@@ -9087,7 +9090,7 @@ mod tests {
     #[derive(Debug)]
     struct ClosesEveryReq;
 
-    impl nostr_relay_builder::builder::QueryPolicy for ClosesEveryReq {
+    impl nostr_sdk::local_relay::QueryPolicy for ClosesEveryReq {
         fn admit_query<'a>(
             &'a self,
             _query: &'a Filter,
@@ -9121,8 +9124,8 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn nothing_a_req_owed_at_a_pause_is_released_after_it() {
         let _ = crate::relay::allow_ws_loopback_for_test();
-        let relay = nostr_relay_builder::LocalRelay::new(
-            nostr_relay_builder::RelayBuilder::default().query_policy(ClosesEveryReq),
+        let relay = nostr_sdk::local_relay::LocalRelay::new(
+            nostr_sdk::local_relay::RelayBuilder::default().query_policy(ClosesEveryReq),
         );
         relay.run().await.expect("local relay runs");
         let url = relay.url().await.to_string();
@@ -9229,11 +9232,11 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn nothing_a_failed_open_left_owed_is_released_after_it() {
         let _ = crate::relay::allow_ws_loopback_for_test();
-        let relay = nostr_relay_builder::MockRelay::run()
+        let relay = nostr_sdk::local_relay::MockRelay::run()
             .await
             .expect("mock relay starts");
         let url = relay.url().await.to_string();
-        let refusing = nostr_relay_builder::MockRelay::run()
+        let refusing = nostr_sdk::local_relay::MockRelay::run()
             .await
             .expect("mock relay starts");
         let refusing_url = refusing.url().await.to_string();
@@ -9333,9 +9336,9 @@ mod tests {
     /// Gives `core` a REQ its session models and its pool does not hold for a
     /// relay it holds connected — one the relay `CLOSED` — what sends a health
     /// tick to its whole-session repair. The relay is returned to be kept up.
-    async fn lose_a_req(core: &LiveSyncCore) -> nostr_relay_builder::MockRelay {
+    async fn lose_a_req(core: &LiveSyncCore) -> nostr_sdk::local_relay::MockRelay {
         let _ = crate::relay::allow_ws_loopback_for_test();
-        let relay = nostr_relay_builder::MockRelay::run()
+        let relay = nostr_sdk::local_relay::MockRelay::run()
             .await
             .expect("mock relay starts");
         let url = relay.url().await.to_string();
@@ -9389,7 +9392,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_relay_left_out_of_coverage_sends_no_stored_replay() {
         let _ = crate::relay::allow_ws_loopback_for_test();
-        let relay = nostr_relay_builder::MockRelay::run()
+        let relay = nostr_sdk::local_relay::MockRelay::run()
             .await
             .expect("mock relay starts");
         let live = relay.url().await.to_string();
@@ -9847,7 +9850,7 @@ mod tests {
     async fn a_start_claims_nothing_and_the_claim_behind_it_enters_the_foreground() {
         use super::super::Lifecycle;
         let _ = crate::relay::allow_ws_loopback_for_test();
-        let relay = nostr_relay_builder::MockRelay::run()
+        let relay = nostr_sdk::local_relay::MockRelay::run()
             .await
             .expect("mock relay starts");
         let url = relay.url().await.to_string();
@@ -9893,7 +9896,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_pause_leaves_no_settle_for_the_next_wait_to_inherit() {
         let _ = crate::relay::allow_ws_loopback_for_test();
-        let relay = nostr_relay_builder::MockRelay::run()
+        let relay = nostr_sdk::local_relay::MockRelay::run()
             .await
             .expect("mock relay starts");
         let url = relay.url().await.to_string();
@@ -9960,7 +9963,7 @@ mod tests {
     /// both before the socket. Not a ban, which races the connection task the
     /// way [`refuse_for_good`] says, and not the replacement that keeps it from
     /// racing, which would drop the registrations.
-    fn refuse_reqs_in_place(relay: &nostr_sdk::Relay) {
+    fn refuse_reqs_in_place(relay: &nostr_sdk::prelude::Relay) {
         // `READ` alone: the crate's `remove` toggles, so it would set a flag
         // the relay does not hold.
         relay
@@ -9979,7 +9982,7 @@ mod tests {
         core: &LiveSyncCore,
         circles: &[CircleSpec],
         url: &str,
-    ) -> nostr_sdk::Relay {
+    ) -> nostr_sdk::prelude::Relay {
         core.start(&circles[..1], &[url.to_owned()])
             .await
             .expect("session starts");
@@ -10017,7 +10020,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_partial_unsubscribe_all_is_swept_before_disconnect() {
         let _ = crate::relay::allow_ws_loopback_for_test();
-        let relay = nostr_relay_builder::MockRelay::run()
+        let relay = nostr_sdk::local_relay::MockRelay::run()
             .await
             .expect("mock relay starts");
         let url = relay.url().await.to_string();
@@ -10103,7 +10106,7 @@ mod tests {
         // Plant the stale registration while the socket is still LIVE, so it is
         // REGISTERED in the pool (the state `resubscribe()` replays from) rather
         // than merely queued on a dead relay's outbound channel.
-        let stale_since = nostr::Timestamp::from(1_000_u64);
+        let stale_since = nostr::prelude::Timestamp::from(1_000_u64);
         let planted = group_filter(std::slice::from_ref(&hex), 1_000);
         core.client
             .subscribe_with_id_to(vec![url.clone()], sub_id.clone(), planted, None)
@@ -10171,7 +10174,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn pause_emits_paused_not_disconnected() {
         let _ = crate::relay::allow_ws_loopback_for_test();
-        let relay = nostr_relay_builder::MockRelay::run()
+        let relay = nostr_sdk::local_relay::MockRelay::run()
             .await
             .expect("mock relay starts");
         let url = relay.url().await.to_string();
@@ -10235,7 +10238,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn maintain_subscription_health_while_paused_reports_paused_and_touches_no_socket() {
         let _ = crate::relay::allow_ws_loopback_for_test();
-        let relay = nostr_relay_builder::MockRelay::run()
+        let relay = nostr_sdk::local_relay::MockRelay::run()
             .await
             .expect("mock relay starts");
         let url = relay.url().await.to_string();
@@ -10301,7 +10304,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_health_tick_inside_the_probe_when_a_pause_lands_reopens_nothing() {
         let _ = crate::relay::allow_ws_loopback_for_test();
-        let relay = nostr_relay_builder::MockRelay::run()
+        let relay = nostr_sdk::local_relay::MockRelay::run()
             .await
             .expect("mock relay starts");
         let url = relay.url().await.to_string();
@@ -10370,7 +10373,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn subscribe_circle_while_paused_updates_the_model_but_opens_nothing() {
         let _ = crate::relay::allow_ws_loopback_for_test();
-        let relay = nostr_relay_builder::MockRelay::run()
+        let relay = nostr_sdk::local_relay::MockRelay::run()
             .await
             .expect("mock relay starts");
         let url = relay.url().await.to_string();
@@ -10497,7 +10500,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn pause_subscriptions_completes_within_the_lifecycle_bound_when_the_worker_is_dead() {
         let _ = crate::relay::allow_ws_loopback_for_test();
-        let relay = nostr_relay_builder::MockRelay::run()
+        let relay = nostr_sdk::local_relay::MockRelay::run()
             .await
             .expect("mock relay starts");
         let url = relay.url().await.to_string();
@@ -10568,7 +10571,7 @@ mod tests {
         const QUEUED: usize = 12;
 
         let _ = crate::relay::allow_ws_loopback_for_test();
-        let relay = nostr_relay_builder::MockRelay::run()
+        let relay = nostr_sdk::local_relay::MockRelay::run()
             .await
             .expect("mock relay starts");
         let url = relay.url().await.to_string();
@@ -10607,13 +10610,16 @@ mod tests {
                     pool: PlaneKind::Group,
                     relay_url: RelayUrl::parse(&url).expect("relay url"),
                     subscription_id: sub_id.clone(),
-                    event: nostr::EventBuilder::new(nostr::Kind::Custom(445), "__panic_for_test__")
-                        .tags([nostr::Tag::custom(
-                            nostr::TagKind::SingleLetter(SingleLetterTag::lowercase(Alphabet::H)),
-                            [hex.clone()],
-                        )])
-                        .sign_with_keys(&Keys::generate())
-                        .expect("sign"),
+                    event: nostr::prelude::EventBuilder::new(
+                        nostr::prelude::Kind::Custom(445),
+                        "__panic_for_test__",
+                    )
+                    .tags([nostr::prelude::Tag::custom(
+                        nostr::TagKind::SingleLetter(SingleLetterTag::lowercase(Alphabet::H)),
+                        [hex.clone()],
+                    )])
+                    .sign_with_keys(&Keys::generate())
+                    .expect("sign"),
                 }),
             ))
             .await
@@ -10661,7 +10667,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn pause_subscriptions_blocks_on_the_in_flight_publish_gauge() {
         let _ = crate::relay::allow_ws_loopback_for_test();
-        let relay = nostr_relay_builder::MockRelay::run()
+        let relay = nostr_sdk::local_relay::MockRelay::run()
             .await
             .expect("mock relay starts");
         let url = relay.url().await.to_string();
@@ -10723,7 +10729,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_network_change_blocks_on_the_in_flight_publish_gauge() {
         let _ = crate::relay::allow_ws_loopback_for_test();
-        let relay = nostr_relay_builder::MockRelay::run()
+        let relay = nostr_sdk::local_relay::MockRelay::run()
             .await
             .expect("mock relay starts");
         let url = relay.url().await.to_string();
@@ -11010,7 +11016,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_repair_armed_while_paused_is_deferred_and_opens_nothing() {
         let _ = crate::relay::allow_ws_loopback_for_test();
-        let relay = nostr_relay_builder::MockRelay::run()
+        let relay = nostr_sdk::local_relay::MockRelay::run()
             .await
             .expect("mock relay starts");
         let url = relay.url().await.to_string();
@@ -11172,7 +11178,8 @@ mod tests {
     /// than a race.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_marker_from_an_abandoned_pause_never_wipes_the_next_bursts_router() {
-        use nostr::{EventBuilder, Kind, Tag, TagKind};
+        use nostr::prelude::{EventBuilder, Kind, Tag};
+        use nostr::TagKind;
 
         let hex = "a7".repeat(32);
         let (core, _relay, _dir, url) = started_core_with(&[&hex]).await;
@@ -11394,7 +11401,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn stop_after_a_pause_still_drains_the_supervisor() {
         let _ = crate::relay::allow_ws_loopback_for_test();
-        let relay = nostr_relay_builder::MockRelay::run()
+        let relay = nostr_sdk::local_relay::MockRelay::run()
             .await
             .expect("mock relay starts");
         let url = relay.url().await.to_string();
@@ -11427,8 +11434,9 @@ mod tests {
     async fn a_closed_drive_pool_reaches_its_relays_again() {
         use futures::FutureExt;
         let _ = crate::relay::allow_ws_loopback_for_test();
-        let server =
-            nostr_relay_builder::LocalRelay::new(nostr_relay_builder::RelayBuilder::default());
+        let server = nostr_sdk::local_relay::LocalRelay::new(
+            nostr_sdk::local_relay::RelayBuilder::default(),
+        );
         server.run().await.expect("local relay runs");
         let url = server.url().await.to_string();
         let dir = TempDir::new().unwrap();
@@ -11436,7 +11444,14 @@ mod tests {
         let circle = Arc::new(CircleManager::new_unencrypted(dir.path(), &keys).unwrap());
         let pool = Arc::new(RelayManager::new());
         let core = LiveSyncCore::new_local(circle, Arc::clone(&pool));
-        let probe = || pool.neg_probe_ids(&url, &[0xab; 32], 0, nostr::Timestamp::now().as_secs());
+        let probe = || {
+            pool.neg_probe_ids(
+                &url,
+                &[0xab; 32],
+                0,
+                nostr::prelude::Timestamp::now().as_secs(),
+            )
+        };
 
         assert!(
             pool.neg_prepare(std::slice::from_ref(&url))
@@ -11454,11 +11469,11 @@ mod tests {
             matches!(probe().await, crate::relay::NegProbe::Ids(_)),
             "after the close a NIP-77 pass must reach the relay a cut dial stranded",
         );
-        let event = nostr::EventBuilder::new(
-            nostr::Kind::Custom(crate::nostr::KIND_GROUP_MESSAGE),
+        let event = nostr::prelude::EventBuilder::new(
+            nostr::prelude::Kind::Custom(crate::nostr::KIND_GROUP_MESSAGE),
             "ciphertext",
         )
-        .tag(nostr::Tag::parse(["h", &"ab".repeat(32)]).expect("an h tag"))
+        .tag(nostr::prelude::Tag::parse(["h", &"ab".repeat(32)]).expect("an h tag"))
         .sign_with_keys(&Keys::generate())
         .expect("sign");
         let message = crate::nostr::mls::SessionManager::event_to_transport_message(&event)
@@ -11536,7 +11551,7 @@ mod tests {
 
     /// The pool's frame type, which this crate can name only as what the
     /// transport's stream carries.
-    type Frame = <<nostr_sdk::pool::transport::websocket::WebSocketStream as futures::Stream>::Item as Carrying>::Carried;
+    type Frame = <<nostr_sdk::transport::websocket::WebSocketStream as futures::Stream>::Item as Carrying>::Carried;
 
     trait Carrying {
         type Carried;
@@ -11654,22 +11669,22 @@ mod tests {
         }
     }
 
-    impl nostr_sdk::pool::transport::websocket::WebSocketTransport for ScriptedDial {
+    impl nostr_sdk::transport::websocket::WebSocketTransport for ScriptedDial {
         fn support_ping(&self) -> bool {
             false
         }
 
         fn connect<'a>(
             &'a self,
-            url: &'a nostr::Url,
+            url: &'a nostr::prelude::Url,
             _mode: &'a nostr_sdk::pool::ConnectionMode,
             _timeout: Duration,
         ) -> nostr::util::BoxedFuture<
             'a,
             Result<
                 (
-                    nostr_sdk::pool::transport::websocket::WebSocketSink,
-                    nostr_sdk::pool::transport::websocket::WebSocketStream,
+                    nostr_sdk::transport::websocket::WebSocketSink,
+                    nostr_sdk::transport::websocket::WebSocketStream,
                 ),
                 nostr_sdk::pool::transport::error::TransportError,
             >,
@@ -11743,13 +11758,11 @@ mod tests {
                 };
                 let stream = match ends_after {
                     Some(after) => Box::pin(sent.take_until(tokio::time::sleep(after)))
-                        as nostr_sdk::pool::transport::websocket::WebSocketStream,
-                    None => {
-                        Box::pin(sent) as nostr_sdk::pool::transport::websocket::WebSocketStream
-                    }
+                        as nostr_sdk::transport::websocket::WebSocketStream,
+                    None => Box::pin(sent) as nostr_sdk::transport::websocket::WebSocketStream,
                 };
                 Ok((
-                    Box::new(socket) as nostr_sdk::pool::transport::websocket::WebSocketSink,
+                    Box::new(socket) as nostr_sdk::transport::websocket::WebSocketSink,
                     stream,
                 ))
             })
@@ -12199,7 +12212,7 @@ mod tests {
     }
 
     /// The relay object at `host` in `pool`.
-    async fn object(pool: &Client, host: &str) -> nostr_sdk::Relay {
+    async fn object(pool: &Client, host: &str) -> nostr_sdk::prelude::Relay {
         pool.relay(format!("wss://{host}"))
             .await
             .expect("the pool holds the relay")
@@ -12221,10 +12234,10 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn every_live_relay_is_registered_without_the_pools_retry() {
         let _ = crate::relay::allow_ws_loopback_for_test();
-        let first = nostr_relay_builder::MockRelay::run()
+        let first = nostr_sdk::local_relay::MockRelay::run()
             .await
             .expect("mock relay starts");
-        let second = nostr_relay_builder::MockRelay::run()
+        let second = nostr_sdk::local_relay::MockRelay::run()
             .await
             .expect("mock relay starts");
         let (first, second) = (
@@ -13390,7 +13403,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_monitor_that_falls_behind_still_has_every_connected_relay_asked() {
         let _ = crate::relay::allow_ws_loopback_for_test();
-        let relay = nostr_relay_builder::MockRelay::run()
+        let relay = nostr_sdk::local_relay::MockRelay::run()
             .await
             .expect("mock relay starts");
         let url = relay.url().await.to_string();

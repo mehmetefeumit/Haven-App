@@ -40,7 +40,7 @@ use std::time::Duration;
 use haven_core::location::LocationMessage;
 use haven_core::nostr::mls::types::GroupId;
 use haven_core::relay::live_sync::LiveSyncEvent;
-use nostr::{Event, EventId};
+use nostr::prelude::{Event, EventId};
 use tokio::sync::broadcast::error::TryRecvError;
 use tokio::sync::broadcast::Receiver;
 use tokio::time::{Instant, MissedTickBehavior};

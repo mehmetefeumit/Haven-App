@@ -39,7 +39,7 @@
 //!
 //! # Three connectivity buckets
 //!
-//! nostr-relay-pool's [`RelayStatus`](nostr_sdk::RelayStatus) has eight
+//! nostr-relay-pool's [`RelayStatus`](nostr_sdk::prelude::RelayStatus) has eight
 //! variants; the snapshot folds them into three presence-only buckets so a
 //! caller can tell "all good" from "some still connecting" from "some dropped →
 //! resubscribe":

@@ -19,7 +19,7 @@ use haven_core::relay::fanout::{
 };
 use haven_core::relay::live_sync::processor::group_cursor_stream;
 use haven_core::relay::live_sync::StopOutcome;
-use nostr::{Event, JsonUtil as _};
+use nostr::prelude::Event;
 use sha2::{Digest, Sha256};
 
 use crate::clock::WallNow;
@@ -199,7 +199,7 @@ pub enum Change<'a> {
         /// The circle.
         group: &'a GroupId,
         /// The new admin.
-        successor: &'a nostr::PublicKey,
+        successor: &'a nostr::prelude::PublicKey,
     },
     /// The caller stops being an admin.
     SelfDemote {
@@ -237,10 +237,12 @@ pub struct Changed {
     pub welcomes: Vec<Event>,
 }
 
-/// The frozen events of `device`'s commit records for `group` still pending:
-/// what a change's own commit is told apart from, and where it is read when
-/// no plane carried it yet.
-async fn pending_commits(device: &SimDevice, group: &GroupId) -> Result<Vec<Event>, RigError> {
+/// The event ids of `device`'s commit records for `group` still pending: what
+/// a change's own commit is told apart from.
+async fn pending_commit_ids(
+    device: &SimDevice,
+    group: &GroupId,
+) -> Result<Vec<nostr::prelude::EventId>, RigError> {
     let session = device.session()?;
     let mut commits = Vec::new();
     for id in session

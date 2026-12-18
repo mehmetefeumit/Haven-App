@@ -11,11 +11,11 @@ use std::sync::{Arc, Mutex, OnceLock};
 use haven_core::circle::CircleManager;
 use haven_core::relay::maintenance::build_kp_maintenance_events;
 use haven_core::relay::{allow_ws_loopback_for_test, set_discovery_relays_for_test, RelayManager};
-use nostr::{Event, EventBuilder, Filter, Keys, Kind, PublicKey, Tag};
-use nostr_relay_builder::prelude::{
-    BoxedFuture, MemoryDatabase, MemoryDatabaseOptions, NostrDatabase, PolicyResult, QueryPolicy,
-};
-use nostr_relay_builder::{LocalRelay, RelayBuilder};
+use nostr::prelude::{Event, EventBuilder, Filter, Keys, Kind, PublicKey, Tag};
+use nostr_memory::MemoryDatabase;
+use nostr_relay_builder::prelude::{BoxedFuture, MemoryDatabaseOptions, PolicyResult};
+use nostr_sdk::local_relay::{LocalRelay, QueryPolicy, RelayBuilder};
+use nostr_sdk::prelude::NostrDatabase;
 use tempfile::TempDir;
 
 /// Every REQ filter a relay admitted.

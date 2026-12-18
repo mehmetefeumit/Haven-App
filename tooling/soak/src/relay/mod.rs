@@ -35,10 +35,10 @@ use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr};
 use std::time::Duration;
 
-use nostr::{Event, EventId, Filter};
-use nostr_database::{DatabaseEventStatus, MemoryDatabase, MemoryDatabaseOptions, NostrDatabase};
-use nostr_relay_builder::builder::RateLimit;
-use nostr_relay_builder::{LocalRelay, RelayBuilder};
+use nostr::prelude::{Event, EventId, Filter};
+use nostr_database::{DatabaseEventStatus, MemoryDatabaseOptions, NostrDatabase};
+use nostr_memory::MemoryDatabase;
+use nostr_sdk::local_relay::{LocalRelay, RateLimit, RelayBuilder};
 
 use crate::nemesis::types::{Fault, RigCount};
 use crate::profiles::WorldShape;

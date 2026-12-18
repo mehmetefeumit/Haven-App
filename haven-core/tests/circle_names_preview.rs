@@ -20,7 +20,7 @@ use haven_core::circle::{
 };
 use haven_core::nostr::mls::types::{GroupId, GroupIdExt};
 use haven_core::storage_reset::reset_pre_v2_storage;
-use nostr::Keys;
+use nostr::prelude::Keys;
 use rusqlite::Connection;
 use tempfile::TempDir;
 use zeroize::Zeroizing;

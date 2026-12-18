@@ -1401,7 +1401,7 @@ check_live_pools_never_retry() { # <live-sync-dir> <session.rs>
   fi
   if [[ -z "${dial}" ]]; then
     lfail "(13) $(basename "${session}") defines no dial() outside its tests. It is the one place a live pool's relay is dialled, one fresh object at a time; without it this check cannot tell that dial from a pool-wide connect."
-  elif ! grep -qE '^fn dial\(relay:&(nostr_sdk::)?Relay\)' <<<"${dial}" \
+  elif ! grep -qE '^fn dial\(relay:&(nostr_sdk::(prelude::)?)?Relay\)' <<<"${dial}" \
     || [[ "${dial}" != *"relay.connect()"* ]] \
     || (( $(grep -oE "${_LIVE_CONNECT}" <<<"${dial}" | wc -l) != 1 )); then
     lfail "(13) dial() no longer dials the one relay object it is handed (\`fn dial(relay: &Relay)\` calling \`relay.connect()\`, once). A connect on a client or a pool dials every object it holds, used ones included."

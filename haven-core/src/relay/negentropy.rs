@@ -29,7 +29,7 @@
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
-use nostr::{Event, EventId, RelayUrl};
+use nostr::prelude::{Event, EventId, RelayUrl};
 use tokio::time::Instant;
 
 use super::RelayManager;

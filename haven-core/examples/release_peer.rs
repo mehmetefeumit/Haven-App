@@ -27,7 +27,7 @@ use haven_core::location::LocationMessage;
 use haven_core::nostr::mls::types::{GroupId, LocationMessageResult};
 use haven_core::relay::fanout::scripted::FixedClock;
 use haven_core::relay::fanout::{DriveMode, EvolutionStatus, Publishing};
-use nostr::{Event, JsonUtil as _, Keys};
+use nostr::prelude::{Event, Keys};
 use peer_protocol::{or_fail, Changed, Pinned, Point, Received, Taken};
 use upgrade_world::{accepting, driver, install_keyring, open, send_fix, Fix, Outbox, World};
 

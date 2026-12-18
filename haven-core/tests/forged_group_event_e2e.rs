@@ -30,7 +30,7 @@ use haven_core::relay::scripted_relay::{Frame, ScriptedRelay};
 use haven_core::relay::{
     discovery_relays, normalize_relay_url, set_discovery_relays_for_test, RelayManager,
 };
-use nostr::{Event, EventBuilder, Filter, JsonUtil as _, Keys, Kind, Tag};
+use nostr::prelude::{Event, EventBuilder, Filter, Keys, Kind, Tag};
 use tempfile::TempDir;
 use tokio::sync::broadcast::error::TryRecvError;
 
@@ -615,8 +615,10 @@ async fn an_invitation_with_its_unsigned_welcome_still_arrives_and_is_accepted()
 /// genuine copy is the one applied.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_forged_copy_served_to_a_reconciliation_fetch_never_reaches_the_engine() {
-    use nostr_relay_builder::prelude::{MemoryDatabase, MemoryDatabaseOptions, NostrDatabase};
-    use nostr_relay_builder::{LocalRelay, RelayBuilder};
+    use nostr_memory::MemoryDatabase;
+    use nostr_relay_builder::prelude::MemoryDatabaseOptions;
+    use nostr_sdk::local_relay::{LocalRelay, RelayBuilder};
+    use nostr_sdk::prelude::NostrDatabase;
 
     let _ = haven_core::relay::allow_ws_loopback_for_test();
     let mut backing = Vec::new();
@@ -654,7 +656,7 @@ async fn a_forged_copy_served_to_a_reconciliation_fetch_never_reaches_the_engine
                     Tag::parse(["h", &routing]).unwrap(),
                     Tag::parse(["h", &hex::encode([0x11u8; 32])]).unwrap(),
                 ])
-                .custom_created_at(nostr::Timestamp::from(above))
+                .custom_created_at(nostr::prelude::Timestamp::from(above))
                 .sign_with_keys(&Keys::generate())
                 .unwrap()
         })
@@ -664,7 +666,7 @@ async fn a_forged_copy_served_to_a_reconciliation_fetch_never_reaches_the_engine
             assert!(db.save_event(event).await.expect("seed").is_success());
         }
     }
-    while nostr::Timestamp::now().as_secs() <= above {
+    while nostr::prelude::Timestamp::now().as_secs() <= above {
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
     // The pool has verified the genuine copy once: it checks no later copy

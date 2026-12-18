@@ -12,10 +12,11 @@
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use nostr::prelude::Filter;
 use nostr::util::BoxedFuture;
-use nostr::Filter;
-use nostr_relay_builder::builder::{
-    PolicyResult, QueryPolicy, RateLimit, RelayBuilder, RelayBuilderNip42, RelayBuilderNip42Mode,
+use nostr_relay_builder::builder::PolicyResult;
+use nostr_sdk::local_relay::{
+    QueryPolicy, RateLimit, RelayBuilder, RelayBuilderNip42, RelayBuilderNip42Mode,
 };
 
 use crate::nemesis::types::{ClosedPrefix, RigCount};

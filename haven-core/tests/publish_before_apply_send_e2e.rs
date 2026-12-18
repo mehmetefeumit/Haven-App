@@ -41,10 +41,10 @@ use haven_core::relay::fanout::{
 };
 use haven_core::relay::maintenance::build_kp_maintenance_events;
 use haven_core::relay::{RelayManager, RelayResult};
+use nostr::prelude::{Event, Keys};
 use nostr::util::BoxedFuture;
-use nostr::{Event, Keys};
-use nostr_relay_builder::builder::{PolicyResult, WritePolicy};
-use nostr_relay_builder::{LocalRelay, MockRelay, RelayBuilder};
+use nostr_relay_builder::builder::PolicyResult;
+use nostr_sdk::local_relay::{LocalRelay, MockRelay, RelayBuilder, WritePolicy};
 use tempfile::TempDir;
 
 /// What a relay did with an event we put on its socket.
@@ -289,7 +289,7 @@ impl UnrecordedPublisher for OutcomePublisher {
     fn publish_authenticated<'a>(
         &'a self,
         _signer: std::sync::Arc<haven_core::relay::nip42::Nip42Signer>,
-        _event: &'a nostr::Event,
+        _event: &'a nostr::prelude::Event,
         _relay: &'a str,
     ) -> std::pin::Pin<
         Box<

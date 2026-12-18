@@ -57,13 +57,11 @@ use haven_core::profile::{
 use haven_core::relay::{
     allow_ws_loopback_for_test, normalize_relay_url, RelayManager, PRODUCTION_DISCOVERY_RELAYS,
 };
+use nostr::prelude::{EventBuilder, Filter, Keys, Kind, Metadata, SingleLetterTag, Tag};
 use nostr::util::BoxedFuture;
-use nostr::{
-    Alphabet, EventBuilder, Filter, JsonUtil, Keys, Kind, Metadata, SingleLetterTag, Tag, TagKind,
-};
-use nostr_relay_builder::builder::RelayBuilder;
-use nostr_relay_builder::prelude::{PolicyResult, QueryPolicy};
-use nostr_relay_builder::LocalRelay;
+use nostr::{Alphabet, TagKind};
+use nostr_relay_builder::prelude::PolicyResult;
+use nostr_sdk::local_relay::{LocalRelay, QueryPolicy, RelayBuilder};
 
 /// The last two DNS labels of `url`'s host.
 fn registrable_domain(url: &str) -> String {
@@ -261,7 +259,7 @@ async fn counting_relay() -> (LocalRelay, String, Arc<AtomicUsize>) {
 /// Only its ROUTING matters here — publishing it is what registers the circle
 /// relay in the shared client's pool — so the "ciphertext" is a literal and the
 /// group id is a throwaway constant.
-fn stand_in_circle_event() -> nostr::Event {
+fn stand_in_circle_event() -> nostr::prelude::Event {
     EventBuilder::new(Kind::Custom(445), "opaque-ciphertext")
         .tags([Tag::custom(
             TagKind::SingleLetter(SingleLetterTag::lowercase(Alphabet::H)),

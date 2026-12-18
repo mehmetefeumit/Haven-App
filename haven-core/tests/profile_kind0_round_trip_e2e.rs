@@ -25,9 +25,9 @@ use haven_core::profile::{
     ProfileEdits, ProfileMetadata, ProfileRelaySalt, ProfileState,
 };
 use haven_core::relay::{allow_ws_loopback_for_test, RelayManager};
-use nostr::{Event, EventBuilder, JsonUtil, Keys, Kind, Metadata, PublicKey, Timestamp};
-use nostr_relay_builder::MockRelay;
-use nostr_sdk::Client;
+use nostr::prelude::{Event, EventBuilder, Keys, Kind, Metadata, PublicKey, Timestamp};
+use nostr_sdk::local_relay::MockRelay;
+use nostr_sdk::prelude::Client;
 
 const NOW: i64 = 1_700_000_000;
 

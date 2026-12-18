@@ -16,7 +16,7 @@ use super::types::{GroupId, ScreenedIngest};
 use crate::log_alias::{self, LogAliasClass};
 use crate::nostr::error::{NostrError, Result};
 #[cfg(any(test, feature = "test-utils"))]
-use cgka_session::SessionEffects;
+use marmot_session::SessionEffects;
 
 /// Context for an MLS group used for location sharing.
 ///
@@ -150,7 +150,7 @@ impl std::fmt::Debug for MlsGroupContext {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nostr::Keys;
+    use nostr::prelude::Keys;
     use std::env;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};

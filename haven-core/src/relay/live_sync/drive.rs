@@ -27,7 +27,7 @@ use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 
 use cgka_traits::TransportEndpoint;
-use nostr::Event;
+use nostr::prelude::Event;
 use tokio::sync::watch;
 
 use crate::nostr::mls::types::{FanoutEndpointFailure, TransportMessage};
@@ -358,7 +358,7 @@ impl FanoutSend for Leashed<'_> {
 
     async fn publish_location(
         &self,
-        event: &nostr::Event,
+        event: &nostr::prelude::Event,
         targets: &[String],
     ) -> crate::relay::RelayResult<crate::relay::PublishResult> {
         // Given up when the session is stopped: nothing says a relay took it.
@@ -595,7 +595,7 @@ mod tests {
 
     /// The identity's signer, as a session holds it.
     fn signer() -> Arc<Nip42Signer> {
-        Arc::new(Nip42Signer::new(&nostr::Keys::generate()))
+        Arc::new(Nip42Signer::new(&nostr::prelude::Keys::generate()))
     }
 
     /// A relay the pass was still waiting for when the foreground ended is
@@ -655,8 +655,8 @@ mod tests {
             inner: &relay,
             leash: &leash,
         };
-        let event = nostr::EventBuilder::new(nostr::Kind::Custom(445), "sealed")
-            .sign_with_keys(&nostr::Keys::generate())
+        let event = nostr::prelude::EventBuilder::new(nostr::prelude::Kind::Custom(445), "sealed")
+            .sign_with_keys(&nostr::prelude::Keys::generate())
             .expect("a signed event");
         assert!(
             !publisher
@@ -699,8 +699,8 @@ mod tests {
             inner: &outbox,
             leash: &leash,
         };
-        let event = nostr::EventBuilder::new(nostr::Kind::Custom(445), "sealed")
-            .sign_with_keys(&nostr::Keys::generate())
+        let event = nostr::prelude::EventBuilder::new(nostr::prelude::Kind::Custom(445), "sealed")
+            .sign_with_keys(&nostr::prelude::Keys::generate())
             .expect("a signed event");
         let relays = ["wss://relay.example.com".to_owned()];
         assert!(publisher
@@ -779,8 +779,8 @@ mod tests {
             inner: &outbox,
             leash: &leash,
         };
-        let event = nostr::EventBuilder::new(nostr::Kind::Custom(445), "sealed")
-            .sign_with_keys(&nostr::Keys::generate())
+        let event = nostr::prelude::EventBuilder::new(nostr::prelude::Kind::Custom(445), "sealed")
+            .sign_with_keys(&nostr::prelude::Keys::generate())
             .expect("a signed event");
         let relays = ["wss://relay.example.com".to_owned()];
         {

@@ -82,7 +82,7 @@
 use std::time::Duration;
 
 use haven_core::nostr::mls::types::GroupId;
-use nostr::{Event, EventId, Filter};
+use nostr::prelude::{Event, EventId, Filter};
 
 use crate::clock::WallNow;
 use crate::oracle::vacuity::{ExpectationFloor, Observed};

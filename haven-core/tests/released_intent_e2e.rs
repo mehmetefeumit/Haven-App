@@ -28,8 +28,8 @@ use haven_core::relay::fanout::{DriveMode, FanoutClock, FanoutSend, Publishing};
 use haven_core::relay::live_sync::{EngineProcessor, EventBus};
 use haven_core::relay::maintenance::build_kp_maintenance_events;
 use haven_core::relay::{allow_ws_loopback_for_test, RelayManager};
-use nostr::{Event, Keys};
-use nostr_relay_builder::MockRelay;
+use nostr::prelude::{Event, Keys};
+use nostr_sdk::local_relay::MockRelay;
 use tempfile::TempDir;
 
 mod helpers;
@@ -266,7 +266,7 @@ impl UnrecordedPublisher for RecordingRelay {
     fn publish_authenticated<'a>(
         &'a self,
         _signer: std::sync::Arc<haven_core::relay::nip42::Nip42Signer>,
-        _event: &'a nostr::Event,
+        _event: &'a nostr::prelude::Event,
         _relay: &'a str,
     ) -> std::pin::Pin<
         Box<
@@ -397,7 +397,7 @@ async fn a_queued_removal_in_the_way_is_set_aside_and_told_by_the_catch_up_plane
 
     let stored = relay_mgr
         .fetch_events(
-            nostr::Filter::new().kind(nostr::Kind::Custom(445)),
+            nostr::prelude::Filter::new().kind(nostr::prelude::Kind::Custom(445)),
             std::slice::from_ref(&url),
             None,
         )

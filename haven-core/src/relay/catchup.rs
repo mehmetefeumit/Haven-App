@@ -362,7 +362,7 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use nostr::{Event, EventId, Filter, Kind, Timestamp};
+use nostr::prelude::{Event, EventId, Filter, Kind, Timestamp};
 
 use crate::circle::{CircleManager, DirectoryReconcile};
 use crate::nostr::mls::types::{
@@ -1293,7 +1293,7 @@ async fn ingest_judged(
 #[deny(clippy::wildcard_enum_match_arm)]
 pub(crate) async fn cursor_verdict(
     circle_mgr: &CircleManager,
-    id: &nostr::EventId,
+    id: &nostr::prelude::EventId,
     outcome: IngestOutcome,
     left_object_unpersisted: bool,
 ) -> ReceiveOnlyOutcome {
@@ -1921,7 +1921,7 @@ impl Refetch<'_> {
     /// one event the engine can open, among any number it cannot.
     async fn by_id(&self) {
         let session = self.circle_mgr.session();
-        let mut alone: Vec<nostr::EventId> = Vec::new();
+        let mut alone: Vec<nostr::prelude::EventId> = Vec::new();
         while Instant::now() < self.deadline && !self.relays.is_empty() {
             // Read for each REQ: what the last one left waiting is no longer
             // due, and what a new epoch made due again is.
@@ -1950,7 +1950,7 @@ impl Refetch<'_> {
                 .into_iter()
                 .map(|(_, event)| event)
                 .collect();
-            let mut discharged: Vec<nostr::EventId> = Vec::new();
+            let mut discharged: Vec<nostr::prelude::EventId> = Vec::new();
             let mut no_room = 0;
             for event in &events {
                 let (verdict, left) = ingest_judged(self.circle_mgr, self.plane, event).await;
@@ -2855,9 +2855,11 @@ mod tests {
         };
 
         let dir = tempfile::TempDir::new().expect("temp dir");
-        let circle =
-            crate::circle::CircleManager::new_unencrypted(dir.path(), &nostr::Keys::generate())
-                .expect("circle manager");
+        let circle = crate::circle::CircleManager::new_unencrypted(
+            dir.path(),
+            &nostr::prelude::Keys::generate(),
+        )
+        .expect("circle manager");
         let group = GroupId::new([0x5a; 32]);
         let refused = || IngestOutcome::ResourceRefused {
             group_id: group.clone(),
@@ -3277,7 +3279,7 @@ mod tests {
     /// length and the timestamps are read by the summary, so the filler events
     /// are clones — a page of 500 real signatures would cost far more than the
     /// property is worth.
-    fn page(count: usize, oldest_secs: i64) -> Vec<nostr::Event> {
+    fn page(count: usize, oldest_secs: i64) -> Vec<nostr::prelude::Event> {
         let at = |secs: i64| {
             EventBuilder::new(Kind::Custom(445), "b3BhcXVl")
                 .custom_created_at(Timestamp::from(u64::try_from(secs).unwrap()))
@@ -3291,7 +3293,7 @@ mod tests {
 
     /// A relay that FINISHED answering: it served `events` and then signalled
     /// end-of-stored-events, so this page is the whole of what it holds here.
-    fn answered(url: &str, events: Vec<nostr::Event>) -> RelayFetchOutcome {
+    fn answered(url: &str, events: Vec<nostr::prelude::Event>) -> RelayFetchOutcome {
         RelayFetchOutcome {
             relay_url: url.to_string(),
             responded: true,
@@ -3305,7 +3307,7 @@ mod tests {
     /// end-of-stored-events ever did. Byte-for-byte an `answered` page in its
     /// content — which is the entire reason `drained` has to be carried
     /// alongside it.
-    fn cut_off(url: &str, events: Vec<nostr::Event>) -> RelayFetchOutcome {
+    fn cut_off(url: &str, events: Vec<nostr::prelude::Event>) -> RelayFetchOutcome {
         RelayFetchOutcome {
             drained: false,
             ..answered(url, events)
@@ -3314,7 +3316,7 @@ mod tests {
 
     /// The state a previous round would have left behind after `url` served
     /// `page`: every id already seen, and `url` still being drained.
-    fn after_serving(url: &str, served: &[nostr::Event]) -> ChaseState {
+    fn after_serving(url: &str, served: &[nostr::prelude::Event]) -> ChaseState {
         ChaseState {
             chasing: std::iter::once(url.to_string()).collect(),
             silent: HashSet::new(),
@@ -3822,7 +3824,9 @@ mod tests {
         use crate::relay::live_sync::group_cursor_stream;
 
         let _ = crate::relay::allow_ws_loopback_for_test();
-        let relay = nostr_relay_builder::MockRelay::run().await.expect("relay");
+        let relay = nostr_sdk::local_relay::MockRelay::run()
+            .await
+            .expect("relay");
         let url = relay.url().await.to_string();
         let relay_mgr = RelayManager::new();
 
@@ -3897,12 +3901,12 @@ mod tests {
 
     use crate::circle::CircleManager;
     use crate::relay::RelayManager;
-    use nostr::{EventBuilder, Keys, Kind, Tag, Timestamp};
+    use nostr::prelude::{EventBuilder, Keys, Kind, Tag, Timestamp};
     use tempfile::TempDir;
 
     /// A `kind:445` routed at `h`, minted by a throwaway key that belongs to no
     /// member — exactly what any relay observer can produce.
-    fn unauthenticated_445(h: &str, expired: bool) -> nostr::Event {
+    fn unauthenticated_445(h: &str, expired: bool) -> nostr::prelude::Event {
         let mut tags = vec![Tag::parse(["h", h]).unwrap()];
         if expired {
             tags.push(Tag::expiration(Timestamp::from(
@@ -3987,7 +3991,7 @@ mod tests {
     /// conformant relay serves it to a `#h` subscription (or fetch) for either
     /// value, and the pure pre-engine transport parse then refuses it —
     /// "exactly one h tag" — without touching key material.
-    fn malformed_445(h: &str) -> nostr::Event {
+    fn malformed_445(h: &str) -> nostr::prelude::Event {
         EventBuilder::new(Kind::Custom(445), "b3BhcXVl")
             .tags(vec![
                 Tag::parse(["h", h]).unwrap(),
@@ -4057,7 +4061,7 @@ mod tests {
     use crate::nostr::mls::types::GroupId;
     use crate::nostr::mls::SessionManager;
     use crate::relay::maintenance::build_kp_maintenance_events;
-    use nostr::Event;
+    use nostr::prelude::Event;
 
     /// See `live_sync::processor::tests::DIR_READ_AT` for why this is a fixed
     /// far-past constant rather than a real clock reading.

@@ -24,7 +24,7 @@ use haven_core::relay::fanout::{
 use haven_core::relay::live_sync::{EngineProcessor, EventBus, LiveDriver};
 use helpers::drive::{through, ManualClock, Recorder, HOUR_MS, MINUTE_MS, SECOND_MS};
 use helpers::{setup_circle, CircleFixture, CircleMember};
-use nostr::{Event, JsonUtil as _};
+use nostr::prelude::Event;
 
 const RELAY: &str = "wss://one.self-update-canary4b1e.example.com";
 
@@ -851,7 +851,9 @@ async fn a_refused_self_updates_wait_is_not_read_as_a_departure_due() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_post_join_self_update_is_never_made_outside_a_full_drive() {
     let _ = haven_core::relay::allow_ws_loopback_for_test();
-    let relay = nostr_relay_builder::MockRelay::run().await.expect("relay");
+    let relay = nostr_sdk::local_relay::MockRelay::run()
+        .await
+        .expect("relay");
     let url = relay.url().await.to_string();
     let fx = setup_circle(2, &[url.as_str()]).await;
     let b = joiner(&fx);
@@ -970,15 +972,15 @@ fn undecryptable(routing: &[u8; 32]) -> Event {
     use rand::RngCore as _;
     let mut bytes = [0u8; 96];
     rand::rngs::OsRng.fill_bytes(&mut bytes);
-    nostr::EventBuilder::new(
-        nostr::Kind::Custom(445),
+    nostr::prelude::EventBuilder::new(
+        nostr::prelude::Kind::Custom(445),
         base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes),
     )
-    .tag(nostr::Tag::custom(
+    .tag(nostr::prelude::Tag::custom(
         nostr::TagKind::custom("h"),
         [hex::encode(routing)],
     ))
-    .sign_with_keys(&nostr::Keys::generate())
+    .sign_with_keys(&nostr::prelude::Keys::generate())
     .expect("a forged envelope")
 }
 
@@ -1156,7 +1158,9 @@ const TICK_HOURS: u64 = 4;
 #[allow(clippy::too_many_lines)]
 async fn no_wake_or_elapsed_time_ever_authors_a_self_update() {
     let _ = haven_core::relay::allow_ws_loopback_for_test();
-    let relay = nostr_relay_builder::MockRelay::run().await.expect("relay");
+    let relay = nostr_sdk::local_relay::MockRelay::run()
+        .await
+        .expect("relay");
     let url = relay.url().await.to_string();
     let fx = setup_circle(2, &[url.as_str()]).await;
     let (admin, b) = (fx.admin(), joiner(&fx));

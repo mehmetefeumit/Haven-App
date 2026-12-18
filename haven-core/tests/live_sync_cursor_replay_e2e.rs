@@ -48,12 +48,10 @@ use haven_core::relay::live_sync::{
     group_cursor_stream, CircleSpec, LiveSyncCore, LiveSyncEvent, StopOutcome,
 };
 use haven_core::relay::maintenance::build_kp_maintenance_events;
-use nostr::{
-    Alphabet, Event, EventBuilder, EventId, Keys, Kind, SingleLetterTag, Tag, TagKind, TagStandard,
-    Timestamp,
-};
-use nostr_relay_builder::MockRelay;
-use nostr_sdk::Client;
+use nostr::prelude::{Event, EventBuilder, EventId, Keys, Kind, SingleLetterTag, Tag, Timestamp};
+use nostr::{Alphabet, TagKind, TagStandard};
+use nostr_sdk::local_relay::MockRelay;
+use nostr_sdk::prelude::Client;
 use tempfile::TempDir;
 
 /// Scales the DELIVERY budgets in this file — the two waits whose expiry FAILS
@@ -135,7 +133,7 @@ async fn worker_done_with(
 /// comes after every event the REQ replayed: what the replay could do to a
 /// cursor is done by then.
 async fn answered_to_its_end(engine: &LiveSyncCore, url: &str) {
-    let relay_url = nostr::RelayUrl::parse(url).expect("a relay url");
+    let relay_url = nostr::prelude::RelayUrl::parse(url).expect("a relay url");
     tokio::time::timeout(
         wait_budget(Duration::from_secs(10)),
         engine.settles_until_for_test(|| engine.endpoint_settled_for_test(&relay_url)),
@@ -234,8 +232,9 @@ async fn delivered_445_never_sets_the_cursor_but_eose_does() {
     let url = relay.url().await.to_string();
 
     let dir = TempDir::new().unwrap();
-    let circle =
-        Arc::new(CircleManager::new_unencrypted(dir.path(), &nostr::Keys::generate()).unwrap());
+    let circle = Arc::new(
+        CircleManager::new_unencrypted(dir.path(), &nostr::prelude::Keys::generate()).unwrap(),
+    );
     // A session lists the ids of circles its manager holds.
     circle.keep_circle_row_for_test([0x8A; 32]);
     let group_hex = hex::encode([0x8Au8; 32]);
