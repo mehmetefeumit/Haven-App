@@ -19,7 +19,8 @@ use haven_local_relay::frame::{SENTINEL_ACK_VERB, SENTINEL_VERB};
 use haven_local_relay::journal::{Degraded, WireJournal, TYPE_FRAME};
 use haven_local_relay::loopback::RefusedAddr;
 use haven_local_relay::proxy::{MlsGroupIdSink, Proxy, ProxyConfig, Route};
-use nostr_relay_builder::prelude::*;
+use nostr_sdk::local_relay::LocalRelay;
+use nostr_sdk::prelude::{Event, EventBuilder, FinalizeEvent as _, Keys, Kind, Tag};
 use serde_json::Value;
 use tokio_tungstenite::tungstenite::Message;
 
@@ -101,9 +102,14 @@ fn signed_event(kind: u16) -> Event {
     if (30_000..40_000).contains(&kind) {
         tags.push(Tag::parse(["d", "slot-0"]).expect("d tag"));
     }
+    // A gift wrap names its one recipient in a `p` tag; the relay rejects one
+    // that names none.
+    if kind == 1059 {
+        tags.push(Tag::public_key(keys.public_key()));
+    }
     EventBuilder::new(Kind::Custom(kind), "Y2lwaGVydGV4dA==")
         .tags(tags)
-        .sign_with_keys(&keys)
+        .finalize(&keys)
         .expect("event signs")
 }
 

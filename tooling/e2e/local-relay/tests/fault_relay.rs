@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use haven_local_relay::fault::{FaultRelay, Mode, REFUSAL};
-use nostr_relay_builder::prelude::{EventBuilder, Keys, Kind, Tag};
+use nostr_sdk::prelude::{EventBuilder, FinalizeEvent as _, Keys, Kind, Tag};
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -72,7 +72,7 @@ async fn until_eose(client: &mut Client, sub: &str) -> Vec<Value> {
 fn list_event(keys: &Keys, kind: u16, relay: &str) -> Value {
     let event = EventBuilder::new(Kind::from(kind), "")
         .tag(Tag::parse(["relay", relay]).expect("tag"))
-        .sign_with_keys(keys)
+        .finalize(keys)
         .expect("sign");
     serde_json::to_value(&event).expect("event json")
 }

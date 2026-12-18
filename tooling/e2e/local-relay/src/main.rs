@@ -3,13 +3,13 @@
 //! macOS GitHub runners cannot run the Linux `strfry` Docker container the
 //! Android lane uses, so this binary provides an equivalent NIP-01 relay
 //! reachable at `ws://127.0.0.1:<port>` (default `7777`). It builds against
-//! the same `nostr` 0.44.x line the app uses (patch versions may differ but
-//! the wire format is compatible), so there is no wire-format drift between
-//! the relay and the system under test. The default in-memory store retains
-//! every kind Haven exchanges
+//! the same `nostr` git rev the app uses, so there is no wire-format drift
+//! between the relay and the system under test. The in-memory store
+//! (`haven_local_relay::relay`) retains every kind Haven exchanges
 //! (0/9/444/445/1059/10002/10050/30443, plus the Dark-Matter-retired
 //! 443/10051 that privacy oracles assert stay ABSENT) — none are ephemeral —
-//! for the lifetime of the process, which is exactly one CI run.
+//! for the lifetime of the process, which is exactly one CI run; what it
+//! holds past a NIP-40 `expiration` it no longer serves.
 //!
 //! The port can be overridden with `HAVEN_RELAY_PORT`. The process runs until
 //! it receives Ctrl-C / SIGTERM (the CI teardown step).
@@ -25,8 +25,6 @@
 
 use std::net::{IpAddr, Ipv4Addr};
 
-use nostr_relay_builder::prelude::*;
-
 /// Default listen port. Matches the `ws://localhost:7777` URL the iOS lane
 /// injects via `--dart-define=HAVEN_E2E_RELAY`.
 const DEFAULT_PORT: u16 = 7777;
@@ -40,13 +38,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Bind to loopback only — the relay is reachable from the simulator (which
     // shares the host network namespace) but never exposed off-host.
-    let builder = RelayBuilder::default()
-        .addr(IpAddr::V4(Ipv4Addr::LOCALHOST))
-        .port(port);
-
     // `run()` binds the listener and spawns the accept loop, then returns;
     // `relay` must stay alive (it owns the serving tasks) until teardown.
-    let relay = LocalRelay::new(builder);
+    let relay = haven_local_relay::relay::builder()
+        .addr(IpAddr::V4(Ipv4Addr::LOCALHOST))
+        .port(port)
+        .build();
     relay.run().await?;
 
     // stderr (not stdout) so it never pollutes a piped event stream; the CI

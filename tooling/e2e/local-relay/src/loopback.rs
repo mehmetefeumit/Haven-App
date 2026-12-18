@@ -14,10 +14,11 @@
 //! listener it already holds (the pattern `start_echo_upstream` uses, which
 //! cannot race) and has nothing to pass but a number.
 //!
-//! Omitting the port is worse, not better: `nostr-relay-builder`'s fallback
-//! (`local/util.rs::find_available_port`) is the same bind-drop-report probe
-//! over a random scan of `1024..=65535`, so it relocates the race into a
-//! dependency and adds the registered ports to the pool it may pick.
+//! Omitting the port is worse, not better: nostr-sdk's fallback
+//! (`local_relay/local/util.rs::find_available_port`) is the same
+//! bind-drop-report probe over a random scan of `1024..=65535`, so it
+//! relocates the race into a dependency and adds the registered ports to the
+//! pool it may pick.
 //!
 //! # Why a bounded re-acquisition is a fix and not a papered-over flake
 //!
@@ -27,19 +28,14 @@
 //! started — so this is acquisition of a contended external resource, not a
 //! retry hiding a defect in the code under test. It stays honest by being
 //! bounded, by returning every non-contention error (a permission failure, an
-//! address that does not exist) untouched on the FIRST attempt, and by failing
-//! with a message naming every port that was taken when the bound runs out.
+//! address that does not exist) under its own kind on the FIRST attempt, and by
+//! failing with a message naming every port that was taken when the bound runs
+//! out.
 
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
 
-// Named imports, not `prelude::*`: the prelude glob-re-exports both
-// `nostr::prelude::*` and `crate::*`, and each carries a DIFFERENT `Error`.
-// Under a glob the two are ambiguous (a hard error since the
-// `ambiguous_glob_imports` future-incompat lint became deny-by-default), and
-// the one that wins is not the relay-builder error this matches on.
-use nostr_relay_builder::error::Error as RelayBuilderError;
-use nostr_relay_builder::{LocalRelay, RelayBuilder};
+use nostr_sdk::local_relay::LocalRelay;
 use tokio::net::TcpSocket;
 
 /// How many ports [`start_local_relay`] will take before giving up.
@@ -55,7 +51,7 @@ const MAX_ACQUISITION_ATTEMPTS: usize = 8;
 ///
 /// # Errors
 ///
-/// Returns the underlying [`io::Error`] unchanged when the bind fails for any
+/// Returns an [`io::Error`] of the bind's own kind when the bind fails for any
 /// reason other than contention, and an `AddrInUse` error naming every
 /// contended port when [`MAX_ACQUISITION_ATTEMPTS`] are exhausted.
 pub async fn start_local_relay() -> io::Result<(LocalRelay, String)> {
@@ -74,17 +70,22 @@ where
         // A fresh builder per attempt: `InnerLocalRelay` memoizes its address in
         // a `OnceCell`, so re-running the relay that just lost a port would go
         // straight back to the port it lost.
-        let relay = LocalRelay::new(RelayBuilder::default().addr(addr.ip()).port(addr.port()));
-        match relay.run().await {
-            Ok(()) => {
-                let url = relay.url().await.to_string();
-                return Ok((relay, url));
-            }
-            Err(RelayBuilderError::IO(err)) if err.kind() == io::ErrorKind::AddrInUse => {
-                taken.push(addr.port());
-            }
-            Err(RelayBuilderError::IO(err)) => return Err(err),
-            Err(other) => return Err(io::Error::other(format!("local relay: {other}"))),
+        let relay = crate::relay::builder()
+            .addr(addr.ip())
+            .port(addr.port())
+            .build();
+        let Err(err) = relay.run().await else {
+            let url = relay.url().await.to_string();
+            return Ok((relay, url));
+        };
+        // The relay's error is opaque; the bind's `io::Error` is its source.
+        let bind = std::error::Error::source(&err)
+            .and_then(|source| source.downcast_ref::<io::Error>())
+            .map(io::Error::kind);
+        match bind {
+            Some(io::ErrorKind::AddrInUse) => taken.push(addr.port()),
+            Some(kind) => return Err(io::Error::new(kind, err)),
+            None => return Err(io::Error::other(format!("local relay: {err}"))),
         }
     }
 

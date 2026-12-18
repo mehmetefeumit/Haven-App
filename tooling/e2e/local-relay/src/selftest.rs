@@ -18,6 +18,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
+use nostr_sdk::local_relay::LocalRelay;
+use nostr_sdk::prelude::{EventBuilder, FinalizeEvent as _, Keys, Kind, Tag};
 use serde_json::Value;
 use tokio_tungstenite::tungstenite::Message;
 
@@ -89,7 +91,7 @@ pub async fn run() -> Result<(), String> {
 
 /// A relay + proxy + journal, all on loopback, all torn down on drop.
 struct Rig {
-    _relay: nostr_relay_builder::LocalRelay,
+    _relay: LocalRelay,
     proxy: Proxy,
     journal_path: std::path::PathBuf,
     _dir: TempDir,
@@ -129,7 +131,7 @@ impl Drop for TempDir {
     }
 }
 
-async fn start_relay() -> Result<(nostr_relay_builder::LocalRelay, String), String> {
+async fn start_relay() -> Result<(LocalRelay, String), String> {
     // The error is carried through rather than flattened: `loopback` already
     // distinguishes "another process took the port" from "this bind can never
     // work", and a self-test that printed only "relay failed to start" would
@@ -142,12 +144,10 @@ async fn start_relay() -> Result<(nostr_relay_builder::LocalRelay, String), Stri
 /// A properly SIGNED kind-445 event, shaped like the ones Haven publishes
 /// (`h` tag plus a NIP-40 `expiration`).
 ///
-/// Signed rather than stubbed because a real relay resets the connection on an
-/// invalid signature, which would make the round-trip case prove the relay's
-/// strictness instead of the proxy's fidelity.
+/// Signed rather than stubbed because a relay refuses an event it cannot
+/// verify, which would make the round-trip case prove the relay's strictness
+/// instead of the proxy's fidelity.
 fn signed_event_json() -> Result<String, String> {
-    use nostr_relay_builder::prelude::*;
-
     let keys = Keys::generate();
     let tags = vec![
         Tag::parse(["h", "deadbeefdeadbeefdeadbeefdeadbeef"]).map_err(|_| "h tag".to_owned())?,
@@ -155,7 +155,7 @@ fn signed_event_json() -> Result<String, String> {
     ];
     let event = EventBuilder::new(Kind::Custom(445), "Y2lwaGVydGV4dA==")
         .tags(tags)
-        .sign_with_keys(&keys)
+        .finalize(&keys)
         .map_err(|_| "event signing failed".to_owned())?;
     event
         .try_as_json()
@@ -165,10 +165,11 @@ fn signed_event_json() -> Result<String, String> {
 /// A minimal upstream that answers every text message with
 /// `["ECHO", <the message>]`.
 ///
-/// Used ONLY by the malformed-frame case. A real relay resets the connection
-/// on a garbage command, so "did the proxy forward it?" would be unanswerable
-/// against `LocalRelay` — and answering it is the whole point: a recorder that
-/// swallowed what it could not parse would be worse than no recorder.
+/// `LocalRelay` answers every frame it cannot parse with one fixed `NOTICE`,
+/// which says neither which frame it answers nor what arrived, so "did the
+/// proxy forward it, unaltered?" would be unanswerable against it — and
+/// answering it is the whole point: a recorder that swallowed what it could
+/// not parse would be worse than no recorder.
 async fn start_echo_upstream() -> Result<(String, tokio::task::JoinHandle<()>), String> {
     let listener = tokio::net::TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
         .await
@@ -438,10 +439,10 @@ async fn case_unparseable() -> Case {
 
     let dir = TempDir::new("unparseable")?;
     let journal_path = dir.0.join("journal.ndjson");
-    // Echo upstream, not a relay: a relay RESETS the connection on a garbage
-    // command, so "was it forwarded?" would be unanswerable — and that is the
-    // question, because a recorder that swallowed what it could not parse
-    // would be worse than no recorder at all.
+    // Echo upstream, not a relay: a relay answers a garbage command with a
+    // fixed NOTICE, so "was it forwarded unaltered?" would be unanswerable —
+    // and that is the question, because a recorder that swallowed what it
+    // could not parse would be worse than no recorder at all.
     let (upstream, echo) = start_echo_upstream().await?;
     let journal = Arc::new(WireJournal::open(&journal_path));
     let proxy = Proxy::start(
@@ -487,13 +488,14 @@ async fn case_unparseable() -> Case {
 /// with that seq and the connection's id, and NEVER reaches the upstream.
 ///
 /// The upstream is the ECHO server, not `LocalRelay`, and that is the whole
-/// point of this case. `LocalRelay` ignores an unknown verb in silence, so an
-/// earlier version of this case looked for a `NOTICE` that no relay was ever
-/// going to send — a check that could not fail, guarding the single most
-/// important claim the sentinel design makes ("no relay ever sees it"). The
-/// echo upstream answers EVERY message, so a forwarded marker is directly
-/// observable, and a later ordered message provides the barrier that makes
-/// the negative deterministic instead of a sleep.
+/// point of this case. `LocalRelay` answers an unknown verb with the one
+/// `NOTICE` it gives every frame it cannot parse, so a check for it could not
+/// tell a forwarded marker from any other stray frame — and it would guard the
+/// single most important claim the sentinel design makes ("no relay ever sees
+/// it"). The echo upstream answers EVERY message with the message, so a
+/// forwarded marker is directly observable, and a later ordered message
+/// provides the barrier that makes the negative deterministic instead of a
+/// sleep.
 async fn case_sentinel() -> Case {
     const TOKEN: &str = "HAVEN_WIRE_SENTINEL:tokselftest";
 
@@ -877,9 +879,10 @@ async fn case_endpoints() -> Case {
 ///   committed by this proxy).
 ///
 /// The upstream is the ECHO server rather than `LocalRelay` for the same
-/// reason case C uses it: a real relay ignores an unknown verb in silence, so
-/// a forwarded declaration would be invisible and the most important claim
-/// here would be guarded by a check that cannot fail.
+/// reason case C uses it: a relay's answer to an unknown verb does not say
+/// which frame it answers, so a forwarded declaration could not be told apart
+/// and the most important claim here would be guarded by a check that cannot
+/// see it.
 async fn case_mls_group_id() -> Case {
     // 32 bytes, the size MDK mints. Declared UPPERCASE to prove normalization.
     const ID: &str = "A1B2C3D4E5F60718293A4B5C6D7E8F90A1B2C3D4E5F60718293A4B5C6D7E8F90";
@@ -1004,9 +1007,10 @@ async fn case_mls_group_id() -> Case {
 /// * it never reaches the UPSTREAM (a needle forwarded to a relay is stored by
 ///   it and lands in a log the lane uploads).
 ///
-/// The upstream is the ECHO server for the reason cases C and G use it: a real
-/// relay ignores an unknown verb in silence, so a forwarded declaration would be
-/// invisible and the most important claim here would be unguarded.
+/// The upstream is the ECHO server for the reason cases C and G use it: a
+/// relay's answer to an unknown verb does not say which frame it answers, so a
+/// forwarded declaration could not be told apart and the most important claim
+/// here would be unguarded.
 async fn case_needles() -> Case {
     const DECL: &str = r#"{"class":"pubkey","value":"c0ffee0000000000000000000000000000000000000000000000000000000001"}"#;
     const MANIFEST: &str =
@@ -1329,34 +1333,26 @@ async fn case_unknown_control_verb() -> Case {
 /// A signed event of `kind`, tagged `p` to `to` when given: what the
 /// gated-read case publishes.
 fn signed_kind_json(kind: u16, to: Option<&str>) -> Result<String, String> {
-    use nostr_relay_builder::prelude::*;
-
     let tags = to
         .map(|to| Tag::parse(["p", to]).map_err(|_| "p tag".to_owned()))
         .transpose()?;
     EventBuilder::new(Kind::Custom(kind), "Y2lwaGVydGV4dA==")
         .tags(tags)
-        .sign_with_keys(&Keys::generate())
+        .finalize(&Keys::generate())
         .map_err(|_| "event signing failed".to_owned())?
         .try_as_json()
         .map_err(|_| "event encoding failed".to_owned())
 }
 
 /// `keys`' answer to `challenge` from the relay at `relay`, as a client frame.
-fn auth_answer(
-    keys: &nostr_relay_builder::prelude::Keys,
-    challenge: &str,
-    relay: &str,
-) -> Result<String, String> {
-    use nostr_relay_builder::prelude::*;
-
+fn auth_answer(keys: &Keys, challenge: &str, relay: &str) -> Result<String, String> {
     let tags = [
         Tag::parse(["challenge", challenge]).map_err(|_| "challenge tag".to_owned())?,
         Tag::parse(["relay", relay]).map_err(|_| "relay tag".to_owned())?,
     ];
     let event = EventBuilder::new(Kind::Authentication, "")
         .tags(tags)
-        .sign_with_keys(keys)
+        .finalize(keys)
         .map_err(|_| "answer signing failed".to_owned())?
         .try_as_json()
         .map_err(|_| "answer encoding failed".to_owned())?;
@@ -1376,8 +1372,6 @@ fn auth_answer(
 /// answer are journalled `c2p`, the gate's frames `p2c` and each withheld
 /// event `r2p` — none as `c2r`/`r2c`.
 async fn case_gated_read() -> Case {
-    use nostr_relay_builder::prelude::Keys;
-
     let dir = TempDir::new("gated")?;
     let journal_path = dir.0.join("journal.ndjson");
     let (_relay, relay_url) = start_relay().await?;

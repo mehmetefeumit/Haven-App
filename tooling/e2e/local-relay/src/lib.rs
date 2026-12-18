@@ -62,6 +62,7 @@ pub mod loopback;
 pub mod needles;
 pub mod planes;
 pub mod proxy;
+pub mod relay;
 pub mod selftest;
 pub mod summarize;
 

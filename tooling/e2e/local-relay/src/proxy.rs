@@ -1517,7 +1517,7 @@ const fn ws_error_label(err: &tokio_tungstenite::tungstenite::Error) -> &'static
         E::Capacity(_) => "capacity",
         E::Protocol(_) => "protocol",
         E::WriteBufferFull(_) => "write buffer full",
-        E::Utf8 => "invalid utf-8",
+        E::Utf8(_) => "invalid utf-8",
         E::AttackAttempt => "attack attempt",
         E::Url(_) => "bad url",
         E::Http(_) => "http",
