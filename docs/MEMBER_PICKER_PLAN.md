@@ -1035,11 +1035,11 @@ renders as nothing, and a `Cf`-only rule let `Al<U+3164>ice` through — a name
 that renders as `Alice`, compares unequal to it, and Haven would have signed and
 published it. The predicate is the union of `Cf` and
 **`Default_Ignorable_Code_Point`** (25 ranges, hand-enumerated from Unicode
-17.0.0 in `directory/invisible.rs`, pinned by a test that fails when
-`unicode-normalization` / `unicode-segmentation` move past that release). Note
-the fail-open direction is OPPOSITE for the two callers: a code point the table
-misses costs the fold a search miss, and costs the sanitizer an invisible
-character **on the screen**.
+17.0.0 and unchanged in 18.0.0, in `directory/invisible.rs`, pinned by a test
+that fails when `unicode-normalization` / `unicode-segmentation` move past
+18.0.0). Note the fail-open direction is OPPOSITE for the two callers: a
+code point the table misses costs the fold a search miss, and costs the
+sanitizer an invisible character **on the screen**.
 
 **[P0] "Non-empty" is not "renderable".** The keep-list is precisely the set of
 characters that are invisible *and* kept, so `{"display_name":"\u200E"}`
