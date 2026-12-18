@@ -76,7 +76,7 @@ struct Record {
 #[derive(Clone, Copy, Default)]
 pub struct Gate {
     /// Refuse in the unwrapped NIP-01 form (`auth-required: …`), which
-    /// `nostr-relay-pool` keeps the REQ for and resends once authenticated,
+    /// the pool keeps the REQ for and resends once authenticated,
     /// instead of strfry's `ERROR: auth-required: …`, which it deletes.
     pub unwrapped: bool,
     /// Challenge each connection the moment it opens, as well.
@@ -781,12 +781,12 @@ fn answer_auth(text: &str, conn: usize, front: &str, authed: &Mutex<Option<Publi
 mod tests {
     use std::time::Duration;
 
-    use nostr::prelude::{EventBuilder, Filter, Keys, Kind};
-    use nostr_sdk::ClientOptions;
+    use nostr::prelude::{EventBuilder, Filter, FinalizeEvent, Keys, Kind};
+    use nostr_sdk::prelude::ReqTarget;
 
     use super::*;
     use crate::relay::scripted_relay::ScriptedRelay;
-    use crate::relay::verified::verified_client;
+    use crate::relay::verified::{verified_client, VerifiedOptions};
 
     /// The longest a frame may take to reach the front, unscaled.
     const WAIT: Duration = Duration::from_secs(20);
@@ -813,24 +813,25 @@ mod tests {
     async fn recording_front_records_every_client_frame_in_order_per_connection() {
         let relay = ScriptedRelay::start();
         let front = RecordingFront::start(relay.url());
-        let client = verified_client(ClientOptions::default(), None);
+        let client = verified_client(VerifiedOptions::default(), None);
         client.add_relay(front.url()).await.expect("add the front");
         client.connect().await;
 
-        let event = EventBuilder::text_note("recorded")
-            .sign_with_keys(&Keys::generate())
+        let event = EventBuilder::new(Kind::TextNote, "recorded")
+            .finalize(&Keys::generate())
             .expect("a locally built event signs");
         client
-            .send_event_to([front.url()], &event)
+            .send_event(&event)
+            .to([front.url()])
             .await
             .expect("the relay acknowledges the event");
         let filter = Filter::new().kind(Kind::TextNote).limit(3);
         let sub = client
-            .subscribe_to([front.url()], filter.clone(), None)
+            .subscribe(ReqTarget::single(front.url(), [filter.clone()]))
             .await
             .expect("the subscription is sent")
-            .val;
-        client.unsubscribe(&sub).await;
+            .value;
+        client.unsubscribe(&sub).await.expect("the close is sent");
         tokio::time::timeout(budget(), front.wait_for(|frames| frames.len() >= 3))
             .await
             .expect("the close reaches the front");
@@ -954,12 +955,12 @@ mod tests {
         assert!(stored.is_empty(), "premise: the relay holds no note yet");
 
         front.black_hole();
-        let publisher = verified_client(ClientOptions::default(), None);
+        let publisher = verified_client(VerifiedOptions::default(), None);
         publisher.add_relay(&relay_url).await.expect("add relay");
         publisher.connect().await;
         let note = |content: &str| {
-            EventBuilder::text_note(content)
-                .sign_with_keys(&Keys::generate())
+            EventBuilder::new(Kind::TextNote, content)
+                .finalize(&Keys::generate())
                 .expect("a locally built event signs")
         };
         let first = note("into the hole");
@@ -1091,17 +1092,18 @@ mod tests {
             .tag(nostr::prelude::Tag::public_key(
                 Keys::generate().public_key(),
             ))
-            .sign_with_keys(&keys)
+            .finalize(&keys)
             .expect("a locally built event signs");
-        let note = EventBuilder::text_note("open")
-            .sign_with_keys(&keys)
+        let note = EventBuilder::new(Kind::TextNote, "open")
+            .finalize(&keys)
             .expect("a locally built event signs");
-        let client = verified_client(ClientOptions::default(), None);
+        let client = verified_client(VerifiedOptions::default(), None);
         client.add_relay(front.url()).await.expect("add the front");
         client.connect().await;
         for event in [&wrap, &note] {
             let output = client
-                .send_event_to([front.url()], event)
+                .send_event(event)
+                .to([front.url()])
                 .await
                 .expect("the publish runs");
             assert!(
