@@ -3,16 +3,18 @@
 # (haven-core, haven/rust_builder — the one that ships — and tooling/soak).
 #
 # Haven depends on exactly six crates from marmot-protocol/mdk —
-# cgka-session, cgka-engine, cgka-traits, storage-sqlite,
+# marmot-session, cgka-engine, cgka-traits, storage-sqlite,
 # transport-nostr-peeler, transport-nostr-adapter (for its kind-30443
-# KeyPackage event template and, behind its one feature `sdk`, its relay
+# KeyPackage event template and, behind its feature `sdk`, its relay
 # client) — pinned to the release rev in scripts/ci/mdk_pins.env (migration
-# plan §5.1).
+# plan §5.1). Four more arrive because those six require them
+# (MDK_TRANSITIVE_CRATES below), and nothing else from that repository may.
 # Everything else the mdk workspace ships is deliberately OUT of Haven's
-# graph: the uniffi/app/account layers duplicate Haven's own FFI + identity
-# planes, the QUIC transports and agent crates pull large unaudited surface,
-# and the legacy mdk-core stack must never resurrect alongside the new one
-# (two MLS stacks = divergent group state and duplicate storage). The
+# graph: the uniffi/C/app/account layers duplicate Haven's own FFI + identity
+# planes, the directory, markdown, observability, QUIC and agent crates pull
+# large unaudited surface, and the legacy mdk-core stack must never resurrect
+# alongside the new one (two MLS stacks = divergent group state and duplicate
+# storage). The
 # lockfile is the ground truth for what actually ships, so this gate reads
 # the lockfiles directly — no cargo invocation, no network (security
 # finding F8c). Whether the three lockfiles agree with EACH OTHER is
@@ -36,6 +38,9 @@
 #      more is a feature nobody reviewed, and `nostr-sdk` missing from one
 #      lockfile is a root that builds another adapter than the one Haven's
 #      fanout calls.
+#   6. Every crate resolved from the MDK repository is one of the six or one
+#      of MDK_TRANSITIVE_CRATES: a crate MDK adds to the path of the six at a
+#      later rev is reviewed here before it ships, not discovered afterwards.
 #
 # A feature that only gates code adds no dependency, so the lockfile cannot
 # show it. `--adapter-features` asks cargo instead: in each of the three roots
@@ -62,11 +67,12 @@ readonly -a LOCKFILES=(haven-core/Cargo.lock haven/rust_builder/Cargo.lock tooli
 
 # How many fixtures the self-test runs. Pinned, because a fixture that stops
 # running is the one way a deleted check reports success.
-readonly SELF_TEST_FIXTURES=18
+readonly SELF_TEST_FIXTURES=20
 
 # What the adapter links with `sdk` on and nothing else (its Cargo.toml at the
-# pinned rev: every non-optional dependency, plus `nostr-sdk`).
-readonly ADAPTER_DEPS='async-trait cgka-traits hex nostr nostr-sdk serde serde_json sha2 tokio tracing transport-nostr-peeler'
+# pinned rev: every non-optional dependency, plus the eleven `sdk` names —
+# `nostr-sdk`, and the WebSocket transport it hands that client).
+readonly ADAPTER_DEPS='async-trait async-wsocket base64 cgka-traits futures hex libcrux-ml-kem marmot-pairing nostr nostr-gossip nostr-sdk rustls serde serde_json sha2 socket2 tokio tokio-happy-eyeballs tokio-socks tokio-tungstenite tokio-util tracing transport-nostr-peeler webpki-roots zeroize'
 readonly ADAPTER_FEATURES='default sdk'
 
 # Crates from the mdk workspace (or its uniffi surface) that must NEVER enter
@@ -74,8 +80,21 @@ readonly ADAPTER_FEATURES='default sdk'
 # would drag it in as its top-level marker.
 readonly -a FORBIDDEN_CRATES=(
   marmot-uniffi
+  marmot-uniffi-macros
+  marmot-uniffi-bindgen
+  marmot-c
   marmot-app
+  marmot-app-tests
   marmot-account
+  marmot-observability
+  marmot-markdown
+  marmot-markdown-ast
+  nostr-directory
+  transport-nostr
+  convergence-campaign-runner
+  wn-cli
+  marmot-fuzz
+  workspace-hack
   transport-quic-stream
   transport-quic-broker
   agent-control
@@ -88,13 +107,25 @@ readonly -a FORBIDDEN_CRATES=(
 
 # The six crates Haven's Dark Matter port names directly (plan §5.1).
 readonly -a REQUIRED_CRATES=(
-  cgka-session
+  marmot-session
   cgka-engine
   cgka-traits
   storage-sqlite
   transport-nostr-peeler
   transport-nostr-adapter
 )
+
+# What the six pull from the same repository at the pinned rev, and why:
+# `marmot-forensics` (marmot-session, cgka-engine; its recorder is never
+# installed, check_no_forensic_recorder.sh), `fs-private` and `media-store`
+# (storage-sqlite), `marmot-pairing` (transport-nostr-adapter).
+readonly -a MDK_TRANSITIVE_CRATES=(
+  marmot-forensics
+  fs-private
+  media-store
+  marmot-pairing
+)
+readonly MDK_REPO_PREFIX='git+https://github.com/marmot-protocol/mdk'
 
 # Legacy pre-Dark-Matter crates; any survivor means the old MLS stack is
 # still in the graph next to the new one.
@@ -161,7 +192,7 @@ check_lockfile() { # <repo-relative lockfile>
   # Check 1: no forbidden mdk-workspace/uniffi crate in the graph.
   for crate in "${FORBIDDEN_CRATES[@]}"; do
     if grep -qE "^name = \"${crate}\"\$" "${lockfile}"; then
-      fail "forbidden crate '${crate}' is in ${rel} — Haven's graph must contain ONLY the six Dark Matter crates from marmot-protocol/mdk, never the uniffi/app/account/QUIC/agent/simulator layers (plan §5.1 / security F8c)"
+      fail "forbidden crate '${crate}' is in ${rel} — Haven's graph must contain ONLY the six Dark Matter crates from marmot-protocol/mdk and what they require, never the uniffi/C/app/account/directory/observability/QUIC/agent/simulator layers (plan §5.1 / security F8c)"
     fi
   done
 
@@ -176,7 +207,7 @@ check_lockfile() { # <repo-relative lockfile>
     fi
   done
   if [[ -n "${missing}" ]]; then
-    fail "required Dark Matter crate(s) missing from ${rel}:${missing} — Haven names all six directly (cgka-session imports engine types without re-exporting them, so cgka-engine must be a direct dependency; plan §5.1)"
+    fail "required Dark Matter crate(s) missing from ${rel}:${missing} — Haven names all six directly (plan §5.1)"
   fi
 
   # Check 3: exactly one libsqlite3-sys, from the pinned source (links-crate
@@ -207,6 +238,18 @@ check_lockfile() { # <repo-relative lockfile>
   if [[ "${got}" != "${ADAPTER_DEPS}" ]]; then
     fail "transport-nostr-adapter in ${rel} depends on '${got}', not exactly '${ADAPTER_DEPS}'. \`nostr-sdk\` there is its \`sdk\` feature — the relay client Haven's fanout publishes through; a missing one is a root building a different adapter, and anything extra is a feature or an MDK change nobody reviewed (re-derive ADAPTER_DEPS from its Cargo.toml when the pin moves)."
   fi
+
+  # Check 6: nothing else from the MDK repository.
+  local name
+  while read -r name; do
+    [[ -n "${name}" ]] || continue
+    [[ " ${REQUIRED_CRATES[*]} ${MDK_TRANSITIVE_CRATES[*]} " == *" ${name} "* ]] \
+      || fail "'${name}' in ${rel} resolves from the MDK repository and is neither one of the six crates Haven names nor one they are known to require (MDK_TRANSITIVE_CRATES). Read what it is and what pulls it before it ships."
+  done < <(awk -v p="${MDK_REPO_PREFIX}" '
+    /^\[/ { pkg = ($0 == "[[package]]"); n = ""; next }
+    pkg && /^name = / { n = $3; gsub(/"/, "", n) }
+    pkg && /^source = / { s = $3; gsub(/"/, "", s); if (index(s, p) == 1) print n }
+  ' "${lockfile}")
 }
 
 run_adapter_features() {
@@ -231,7 +274,7 @@ run_check() {
     log "Checking ${rel} ..."
     check_lockfile "${rel}"
   done
-  log "OK: MDK supply chain holds its shape in ${#LOCKFILES[@]} lockfiles — six Dark Matter crates on the pinned rev, no forbidden layers, no legacy mdk-*, one libsqlite3-sys from the pinned source, the adapter linking its relay client and nothing else."
+  log "OK: MDK supply chain holds its shape in ${#LOCKFILES[@]} lockfiles — six Dark Matter crates on the pinned rev and nothing from that repository but what they require, no forbidden layers, no legacy mdk-*, one libsqlite3-sys from the pinned source, the adapter linking its relay client and nothing else."
 }
 
 # ---------------------------------------------------------------------------
@@ -247,7 +290,7 @@ self_test() {
   trap "rm -rf '${tmp}'" RETURN
 
   local REG='registry+https://github.com/rust-lang/crates.io-index'
-  local REV='e391adc133a9b60e420da7a0446f014a180ac8d2' OTHER='fcc85edd8dbd07c8293c899ee52230f72c54c897'
+  local REV='e391adc133a9b60e420da7a0446f014a180ac8d2' OTHER='17ed88612429cab69d16886fd2660a4572bbfd75'
   local MDK="git+https://github.com/marmot-protocol/mdk?rev=${REV}#${REV}"
 
   _lock() { # <file> <name|version|source[|dependency ...]>...
@@ -306,12 +349,12 @@ self_test() {
 
   t="${tmp}/rev"; _tree "${t}"
   _lock "${t}/tooling/soak/Cargo.lock" "${GOOD[@]:0:4}" \
-    "transport-nostr-peeler|0.10.4|git+https://github.com/marmot-protocol/mdk?rev=${OTHER}#${OTHER}" "${GOOD[@]:5}"
+    "transport-nostr-peeler|0.24.0|git+https://github.com/marmot-protocol/mdk?rev=${OTHER}#${OTHER}" "${GOOD[@]:5}"
   _case "a required crate off the pinned rev fails" 1 "${t}"
 
   t="${tmp}/adapter-rev"; _tree "${t}"
   _lock "${t}/haven/rust_builder/Cargo.lock" "${GOOD[@]:0:5}" \
-    "transport-nostr-adapter|0.10.4|git+https://github.com/marmot-protocol/mdk?rev=${OTHER}#${OTHER}" "${GOOD[@]:6}"
+    "transport-nostr-adapter|0.24.0|git+https://github.com/marmot-protocol/mdk?rev=${OTHER}#${OTHER}" "${GOOD[@]:6}"
   _case "the adapter off the pinned rev fails" 1 "${t}"
 
   # Check 5, both directions, each in a lockfile other than haven-core's.
@@ -330,8 +373,17 @@ self_test() {
 
   t="${tmp}/sqlite-source"; _tree "${t}"
   _lock "${t}/haven/rust_builder/Cargo.lock" "${GOOD[@]:0:6}" \
-    "libsqlite3-sys|0.30.1|git+https://github.com/rusqlite/rusqlite.git?rev=5ae7fdf83085c595fd54f977b3a56ccacabaf16b#5ae7fdf83085c595fd54f977b3a56ccacabaf16b" "${GOOD[@]:7}"
+    "libsqlite3-sys|0.30.1|git+https://github.com/rusqlite/rusqlite.git?rev=0f1ab7393ae5d62d44a94a5a5107c00b23d4ed58#0f1ab7393ae5d62d44a94a5a5107c00b23d4ed58" "${GOOD[@]:7}"
   _case "one libsqlite3-sys from a source other than the pinned one fails" 1 "${t}"
+
+  # Check 6, both directions: what the six require passes, anything else from
+  # the repository fails, in the shipped lockfile alone.
+  t="${tmp}/transitive"; _tree "${t}" "marmot-forensics|0.9.4|${MDK}" "fs-private|0.9.4|${MDK}"
+  _case "a crate the six are known to require passes" 0 "${t}"
+
+  t="${tmp}/unreviewed-mdk"; _tree "${t}"
+  _lock "${t}/haven/rust_builder/Cargo.lock" "${GOOD[@]}" "marmot-new-layer|0.9.4|${MDK}"
+  _case "an MDK-repository crate nobody reviewed in the SHIPPED lockfile alone fails" 1 "${t}"
 
   t="${tmp}/legacy"; _tree "${t}" "mdk-core|0.7.1|${REG}"
   _case "a legacy mdk-* crate fails" 1 "${t}"
@@ -351,13 +403,16 @@ self_test() {
   _case "a missing pin file is a misconfiguration" 2 "${t}"
 
   # --adapter-features: the judgement over real `cargo tree -e features -i
-  # transport-nostr-adapter` output (haven/rust_builder, 2026-10-06), and over
+  # transport-nostr-adapter` output (haven/rust_builder, 2026-12-18), and over
   # that output with the relay client off and with a feature added.
-  local TREE='transport-nostr-adapter v0.10.4 (https://github.com/marmot-protocol/mdk?rev=fcc85edd8dbd07c8293c899ee52230f72c54c897#fcc85edd)
+  local TREE='transport-nostr-adapter v0.24.0 (https://github.com/marmot-protocol/mdk?rev=17ed88612429cab69d16886fd2660a4572bbfd75#17ed8861)
 ├── transport-nostr-adapter feature "default"
 │   └── haven-core v0.1.0 (/work/haven-core)
 │       ├── haven-core feature "default"
 │       │   └── rust_lib_haven v0.1.0 (/work/haven/rust_builder)
+│       │       └── rust_lib_haven feature "default" (command-line)
+│       │   [dev-dependencies]
+│       │   └── rust_lib_haven v0.1.0 (/work/haven/rust_builder) (*)
 │       └── haven-core feature "test-utils"
 │           [dev-dependencies]
 │           └── rust_lib_haven v0.1.0 (/work/haven/rust_builder) (*)
