@@ -194,7 +194,7 @@
       "id": "INV-L-CIPHERTEXT-ONLY-EGRESS",
       "title": "Location leaves the device only as MLS ciphertext",
       "statement": "Every coordinate that crosses the network boundary does so inside an MLS application message sealed by the group's exporter-derived key and framed as a kind-445 event; adding any publish path that writes a coordinate (or a geohash derived from one) into event content, a tag, or an HTTP body falsifies this.",
-      "status": "enforced",
+      "status": "ratcheted",
       "assertion_arb_keys": [
         "locationDisclosureHow"
       ],
@@ -257,7 +257,8 @@
       "guards": [
         "tooling/e2e/ci/check-wire-journal.sh#workflow=e2e-android.yml",
         "scripts/ci/check_inner_location_kind.sh"
-      ]
+      ],
+      "residual": "Red-drill fixture for the CI registry: a downgrade the ratchet must refuse. Reverted in the next commit."
     },
     {
       "id": "INV-L-PAYLOAD-FIELDS-MINIMAL",
