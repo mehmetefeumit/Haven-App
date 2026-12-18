@@ -540,14 +540,25 @@ red drill) has been shown.
 | Parity | `scripts/ci/migration/check_guard_parity.py` (temporary, deleted in 1b) parses the two old jobs and fails unless every command they run is a registry row of the same group, kind and cap, and unless the registry jobs run their whole group (no `--fast`; the static one against the baseline); an old step whose command it cannot read fails it. It runs in the registry job with its own self-test | it lists the five rows the old jobs never ran: the three self-tests C.1 names, the ratchet wrapper's and the runner's own. All five pass |
 | Jobs | `guards-registry` ("Static checks (registry)") and `harness-registry` ("E2E harness self-tests (registry)"), 30-minute caps, each step on the standard condition; `check_ci_verdict.sh` requires both names (its own guard holds the list to `ci.yml`'s jobs) | 1b renames them to the old names |
 
-**Measured here** (4 cores, 2026-12-18): the static group in 283 s; the
-harness group one row at a time in 1,136 s, its slowest rows the Android
-launch-gate self-test (441 s, cap 720), the photo scenario (179 s, cap 480)
-and the iOS launch gate (166 s). Every row passed except two, each also red
-or unrunnable on this machine alone: the privacy check's own self-test fails
-here on the base commit too (one fixture, an escaped split literal in Dart)
-and passes on runners; the two Dart self-tests need a Dart SDK, which the
-harness job installs, and pass with one.
+**Measured here** (4 cores, 2026-12-18): the static group in 283 to 321 s
+when nothing else ran; the harness group one row at a time in 1,136 s, its
+slowest rows the Android launch-gate self-test (441 s, cap 720), the photo
+scenario (179 s, cap 480) and the iOS launch gate (166 s). Every row passed
+except three, each red or unrunnable on this machine alone: the privacy
+check's own self-test fails here on the base commit too (one fixture, an
+escaped split literal in Dart) and passes on runners; the two Dart
+self-tests need a Dart SDK, which the harness job installs, and pass with
+one.
+
+**Where it was checked on runners.** `ci.yml` runs only for `main` and pull
+requests, so a temporary push-triggered workflow on the branch (deleted when
+1a closed) called `repo-guards.yml` as `ci.yml` does:
+
+| Run | Commit | What it showed |
+|---|---|---|
+| 50365770720 | `b3dd45b3` | The registry's static job green: 180 rows in 300 s, the job 5.5 min. Its other jobs were cancelled by the next round |
+| 50370889887 | `03780c50` (the review fixes) | All four jobs green. Old static 15.4 min, registry static 8.9 min (attempt 2: attempt 1's checkout could not reach github.com three times, before any guard ran). Old harness 17.7 min, registry harness 22.1 min, most of the difference in one row, the Android launch-gate self-test (532 s against the old step's 342 s on another runner). Timed locally three ways back to back, plain, stdin closed, and wrapped as the registry wraps it, it took 385, 395 and 388 s: the wrapping costs nothing, and the old step itself took 324 to 510 s (median 410) over the last 15 main runs that ran it. Its cap is 720 s on both paths |
+| 50383576757 | `db28baa9` (the red drill, reverted in the next commit) | Three guards broken in one commit — the privacy ratchet (one invariant's status downgraded), a grep check (INTERNET stripped from the manifest) and a harness self-test (the drive-log failure pattern lost a signal). Old jobs: red on exactly those three steps. Registry: static red on exactly those two rows, the ratchet naming `INV-L-CIPHERTEXT-ONLY-EGRESS.status`, and the parity step after them still ran; harness red on exactly the drive-log self-test (1 of 52 rows, every row after it run). Each path named all three |
 
 
 ## 9. Measures of success
