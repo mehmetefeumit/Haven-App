@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use haven_local_relay::loopback::start_local_relay;
-use nostr_relay_builder::prelude::*;
+use nostr_sdk::prelude::{EventBuilder, FinalizeEvent as _, Keys, Kind};
 use serde_json::Value;
 use tokio_tungstenite::tungstenite::Message;
 
@@ -23,7 +23,7 @@ use tokio_tungstenite::tungstenite::Message;
 const DUMP_LIMIT: usize = 500;
 
 /// Events one connection may publish inside the relay's per-session rate
-/// limit (`RateLimit::default()`: 60 per minute).
+/// limit (nostr-sdk's `RateLimit::default()`: 60 per minute).
 const PER_CONNECTION: usize = 56;
 
 type Client =
@@ -53,8 +53,8 @@ async fn next_frame(client: &mut Client) -> Value {
 async fn publish(url: &str, keys: &Keys, first: usize, count: usize) {
     let mut client = connect(url).await;
     for i in first..first + count {
-        let event = EventBuilder::text_note(i.to_string())
-            .sign_with_keys(keys)
+        let event = EventBuilder::new(Kind::TextNote, i.to_string())
+            .finalize(keys)
             .expect("sign");
         client
             .send(Message::Text(

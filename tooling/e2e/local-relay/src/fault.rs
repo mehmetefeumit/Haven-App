@@ -36,9 +36,9 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use futures_util::{SinkExt, StreamExt};
-use nostr_relay_builder::prelude::{
-    Filter, LocalRelay, MemoryDatabase, MemoryDatabaseOptions, NostrDatabase, RelayBuilder,
-};
+use nostr_memory::MemoryDatabase;
+use nostr_sdk::local_relay::LocalRelay;
+use nostr_sdk::prelude::{Filter, NostrDatabase};
 use serde_json::{json, Value};
 use tokio::io::AsyncReadExt;
 use tokio::net::{TcpListener, TcpStream};
@@ -145,11 +145,10 @@ impl FaultRelay {
     /// Serves `listener` in `mode`, on the current runtime.
     #[must_use]
     pub fn start(listener: TcpListener, mode: Mode) -> Self {
-        let database = Arc::new(MemoryDatabase::with_opts(MemoryDatabaseOptions {
-            events: true,
-            max_events: None,
-        }));
-        let relay = LocalRelay::new(RelayBuilder::default().database(Arc::clone(&database)));
+        let database = Arc::new(crate::relay::store().build());
+        let relay = crate::relay::builder()
+            .database(Arc::clone(&database))
+            .build();
         let shared = Arc::new(Shared {
             mode: AtomicU8::new(mode.code()),
             offers: Mutex::new(BTreeMap::new()),
@@ -315,7 +314,7 @@ async fn control(shared: &Shared, verb: &str, argument: Option<&Value>) -> Value
         }
         "HAVEN_FAULT_KEPT" => shared.database.query(Filter::new()).await.map_or_else(
             |_| json!(["HAVEN_FAULT_REFUSED", verb]),
-            |events| json!(["HAVEN_FAULT_KEPT_ACK", events.to_vec()]),
+            |events| json!(["HAVEN_FAULT_KEPT_ACK", events]),
         ),
         _ => json!(["HAVEN_FAULT_REFUSED", verb]),
     }
