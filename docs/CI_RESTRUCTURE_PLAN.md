@@ -493,12 +493,30 @@ answers to its digest (phase 0); the simulator reset commands on Xcode 27
 
 | Item | Built | Differs from the row above |
 |---|---|---|
-| Actions by SHA | all 371 `uses:` are a local path or a 40-hex commit with its release in a comment; `scripts/ci/check_actions_pinned.sh` holds it | `dtolnay/rust-toolchain` is pinned to its `master` branch with `toolchain: stable`: its `stable` branch is re-created at every Rust release, so a commit taken from it ends up on no branch. Dependabot will propose that pin's bumps one by one |
-| Relay image once per run | `relay-image.yml` pulls once, proves its saved copy, uploads `relay-image`; the 15 jobs that start strfry fetch and load it (`tooling/e2e/ci/relay-image.sh`); `scripts/ci/check_relay_image_once.sh` holds the wiring and one digest | the canary's answer (run 50147224156, Docker 29.4.2, containerd image store): a loaded image keeps the pinned digest as its id but not its repository name, so the load names it and requires `name@sha256:` to resolve. `start-strfry.sh` is unchanged and no image id is pinned. Neither candidate of A.3 as written; no GHCR copy. Each lane's job cap grew by the two step caps (5 min). One more workflow file |
+| Actions by SHA | all 391 `uses:` are a local path or a 40-hex commit with its release in a comment; `scripts/ci/check_actions_pinned.sh` holds it | `dtolnay/rust-toolchain` is pinned to its `master` branch with `toolchain: stable`: its `stable` branch is re-created at every Rust release, so a commit taken from it ends up on no branch. Dependabot will propose that pin's bumps one by one |
+| Relay image once per run | `relay-image.yml` pulls once, proves its saved copy, uploads `relay-image`; the 15 jobs that start strfry fetch and load it (`tooling/e2e/ci/relay-image.sh`); `scripts/ci/check_relay_image_once.sh` holds the wiring and one digest | the canary's answer (run 50147224156, Docker 29.4.2, containerd image store): a loaded image keeps the pinned digest as its id but not its repository name, so the load names it, requires `name@sha256:` to resolve, and requires a container to be creatable from it (`docker load` exits 0 on a copy with a damaged layer; measured on a local Docker 29.9.3). `start-strfry.sh` is unchanged and no image id is pinned. Neither candidate of A.3 as written; no GHCR copy. Each lane's job cap grew by the two step caps (5 min), and `rerun_runner_losses.sh`'s table of those caps with them. One more workflow file |
 | Job timeouts | the 15 `ci.yml`-path jobs that had none, sized from the slowest green run of each since 2026-11-08 (211 to 352 runs a job) | 15, not 16. The ten uncapped jobs outside `ci.yml` (release, certificates, the AI reviews) are not capped: no measurements |
 | Prebuilt cargo-audit | `taiki-e/install-action`, `fallback: none` | not pinned to a version: it installs the newest release the pinned action revision knows (0.23.0 today), so it moves with that SHA. A hard pin would one day refuse a newer advisory-database format |
 | Coverage HTML | a failed render is a warning | as planned |
 | Second attempt for the Gradle-set download | **not built** | a `uses:` step cannot be retried without `continue-on-error`, which `check_gradle_build_hardened.sh` G5 forbids for good reason; the measured failures were slow transfers that ran past the 7-minute cap, not errors a retry wrapper can classify; and replacing the action with a scripted download in 17 steps changes a transport and a guard for 2 failures in 70 runs. Phase 4 removes this download from every lane that stops building |
+
+**Where each item was checked.** `ci.yml` runs only for `main` and pull
+requests, so on the branch a temporary push-triggered workflow (deleted when
+phase 0 closed) called the changed workflows on GitHub's runners:
+
+| Run | Commit | What it showed |
+|---|---|---|
+| 50147224156 | `24b9cf1` | Pinned actions resolve, and the new job caps hold, in rust-check (its `core` group), cross-check, coverage, audit, l10n and flutter-check: every job that ran was green. Prebuilt cargo-audit 0.23.0 installed and all six audits ran, the job taking 18 s against 157 s in main's run 49990216024. Flutter coverage with its HTML step green (the warning path itself did not fire). The image-naming answer above. Its one red, the guards' "Wire oracles are reached by a lane", was that round's own throwaway job starting a relay; the job is gone |
+| 50156657863 | `2619ea4` | `relay-image.yml` as built: pull, save, reload, the reference resolves, a container is created (15 s). Two lanes on fresh runners, provider-toggle (one relay) and KeyPackage rotation (two): fetch 1–2 s, load 3–4 s, every relay start "already local — skipping the pull", no pull in either log, tests green, the emulator step 122 s and 105 s against 105 s and 113 s in main's run. Its guards job was red on the re-run gate's cap table (above), found locally first and fixed in the next commit |
+| 50182873456 | `20ea315` | Both guard jobs green on the tree as phase 0 leaves it, less this record and the deletion of the temporary workflow |
+
+Not run on a runner: the whole of `ci.yml` (it needs a pull request), so
+build-check with its new cap, the
+other 13 relay jobs, the three `relay-image` callers and `verdict` with its new
+need are held by `check_relay_image_once.sh`, `check_all_jobs_passed.sh` and
+actionlint only; a re-run of `relay-image` replacing its artifact
+(`overwrite: true`); a lane meeting a damaged copy (local Docker only); a
+failed HTML render.
 
 ## 9. Measures of success
 
@@ -529,7 +547,8 @@ removed (Appendix C.9):
   that way).
 - Whether a re-run of failed jobs can download attempt 1's artifacts; whether
   a sibling job can replace a same-run artifact.
-- Whether a `docker load`ed image answers to its digest reference.
+- ~~Whether a `docker load`ed image answers to its digest reference.~~
+  Answered in phase 0 (§8.1): not until it is given a name in its repository.
 - `flutter test`'s architecture selection on iOS; the simulator reset
   commands on Xcode 27; whether any iOS lane's assertions depend on a fresh
   keychain beyond what the reset restores.
