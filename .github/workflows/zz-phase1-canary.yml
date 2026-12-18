@@ -1,0 +1,26 @@
+# TEMPORARY — phase 1 of docs/CI_RESTRUCTURE_PLAN.md. Deleted before phase 1a
+# is finished; never merged.
+#
+# ci.yml runs only for main and pull requests, so the registry jobs have not
+# met a real runner on this branch. This calls repo-guards.yml exactly as
+# ci.yml does, on a push that touches this file: the old steps and the
+# registry side by side, on the same commit. Round: 1.
+
+name: Phase 1 canary
+
+on:
+  push:
+    branches: [claude/bold-goodall-39gpif]
+    paths: ['.github/workflows/zz-phase1-canary.yml']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: phase1-canary
+  cancel-in-progress: true
+
+jobs:
+  guards:
+    name: Repo Guards
+    uses: ./.github/workflows/repo-guards.yml
