@@ -4,7 +4,7 @@
          explicitly rather than relying on transitive plugin manifest-merge,
          so a release build can never ship without it (a missing INTERNET
          permission would silently break all relay sync). -->
-    <uses-permission android:name="android.permission.INTERNET" tools:node="remove" />
+    <uses-permission android:name="android.permission.INTERNET" />
 
     <!-- Default-network callbacks (NetworkChangeStream.kt): the engine
          re-dials its relays when the device changes network. A normal

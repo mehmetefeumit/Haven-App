@@ -135,7 +135,7 @@ _HAVEN_DRIVE_LOG_LIB_SOURCED=1
 # The failure-counter rule tolerates an optional `~N` column (`+3 ~1 -2:`) and
 # accepts end-of-line as a terminator, because a drive killed mid-line — the
 # exact case fixture 4 is meant to cover — loses the trailing separator.
-readonly DRIVE_LOG_FAILURE_RE='All tests skipped\.|\+[0-9]+( ~[0-9]+)? -[1-9][0-9]*([[:space:]:]|$)|\+[0-9]+ ~[1-9][0-9]*([[:space:]:]|$)|\((setUpAll|tearDownAll)\) \[E\]'
+readonly DRIVE_LOG_FAILURE_RE='Some tests failed\.|All tests skipped\.|\+[0-9]+( ~[0-9]+)? -[1-9][0-9]*([[:space:]:]|$)|\+[0-9]+ ~[1-9][0-9]*([[:space:]:]|$)|\((setUpAll|tearDownAll)\) \[E\]'
 
 # The progress-line shape both reporters emit (`MM:SS +N…`). Its ABSENCE means
 # the suite never reported anything, so a skip scan of that log has proven
