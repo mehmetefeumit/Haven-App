@@ -1096,6 +1096,23 @@
 #     source, a refusal per shape (an undeclared value never reaches an
 #     issue), nothing from the tree but verdict.log, dedup through a stateful
 #     `gh` stub, and the rules-only backstop scan that runs before any call.
+#
+#   Guard registry                    scripts/ci/run_guards.sh
+#     Phase 1 of docs/CI_RESTRUCTURE_PLAN.md: every guard and self-test above,
+#     discovered from the tree (exceptions in scripts/ci/guards.manifest), run
+#     in one loop by the jobs `guards-registry` and `harness-registry` beside
+#     the old steps. It is red when a check has no self-test and no recorded
+#     reason, a script said to run in another workflow does not run there, or
+#     a row the base commit ran is gone without a `retired` line.
+#
+#   Privacy ratchet                   scripts/ci/privacy_invariants_ratchet.sh
+#     The privacy-invariant check against the run's base commit, as the inline
+#     step below does — except that a pull_request or push run handed no base
+#     is red, not run without the ratchet.
+#
+#   Registry parity                   scripts/ci/migration/check_guard_parity.py
+#     Holds the registry to every old step (command, group, cap) while both
+#     run. Deleted with the old steps.
 
 name: Repo Guards
 
@@ -3245,3 +3262,68 @@ jobs:
       - name: E2E harness self-test (soak lane runner)
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         run: bash tooling/e2e/ci/run-soak-core.sh --self-test
+
+  # Phase 1 of docs/CI_RESTRUCTURE_PLAN.md: the same guards and self-tests,
+  # discovered from the tree and run by scripts/ci/run_guards.sh (rows and
+  # their exceptions: its header and scripts/ci/guards.manifest). The two jobs
+  # run beside the old steps above until both have been green and red
+  # together; then the old steps go, and these take the old jobs' names.
+  # check_guard_parity.py holds them to every old step meanwhile.
+  guards-registry:
+    name: Static checks (registry)
+    runs-on: ubuntu-latest
+    # The old job's cap. Its rows run side by side here: measured, they are
+    # 12 min of work one after another (run 50226643924).
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        id: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Ensure xmllint, jq and zstd
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        timeout-minutes: 7
+        run: bash scripts/ci/ensure_ci_tools.sh xmllint=libxml2-utils jq=jq zstd=zstd
+
+      # The baseline is the privacy ratchet's and the registry's own: a row
+      # the base commit ran and this one does not is red unless retired.
+      - name: Every static guard and self-test
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: bash scripts/ci/run_guards.sh --group static --baseline auto --out "${RUNNER_TEMP}/guards"
+
+      - name: The registry runs every old step
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: python3 -I scripts/ci/migration/check_guard_parity.py
+
+      - name: Registry parity check self-test
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: python3 -I scripts/ci/migration/check_guard_parity.py --self-test
+
+  harness-registry:
+    name: E2E harness self-tests (registry)
+    runs-on: ubuntu-latest
+    # The old job's cap: its rows run one at a time here too, 17 min of work
+    # in run 50226643924.
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        id: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Ensure xmllint, jq and zstd
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        timeout-minutes: 7
+        run: bash scripts/ci/ensure_ci_tools.sh xmllint=libxml2-utils jq=jq zstd=zstd
+
+      - name: Set up Dart
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        uses: dart-lang/setup-dart@cee4e449d4fea02e63936d7de06aebedcd436e91 # v1.9.0
+        with:
+          sdk: stable
+
+      - name: Every harness self-test
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash scripts/ci/run_guards.sh --group harness --out "${RUNNER_TEMP}/guards"

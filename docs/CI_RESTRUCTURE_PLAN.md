@@ -518,6 +518,38 @@ actionlint only; a re-run of `relay-image` replacing its artifact
 (`overwrite: true`); a lane meeting a damaged copy (local Docker only); a
 failed HTML render.
 
+### 8.2 Phase 1 as built: the registry beside the steps (2026-12-18)
+
+Phase 1 ships in two halves. **1a** (this record) adds the registry and runs
+it in two new jobs of `repo-guards.yml` beside the 228 old steps; nothing
+old is removed. **1b** deletes the old steps, their comments and
+`check_repo_guards_step_conditions.sh`, points `run_source_guards.sh` and
+privacy rule 6 at the registry, and gives the registry jobs the old jobs'
+names — after the parity of C.6 (five green main runs side by side, and a
+red drill) has been shown.
+
+| Item | Built | Differs from C.1 |
+|---|---|---|
+| Discovery | `scripts/ci/run_guards.sh`: every `scripts/ci/check_*.sh` is an enforcing row; every `.sh`, `.py` or `.dart` directly in `scripts/ci/` or `tooling/e2e/ci/` that mentions `--self-test` is a self-test row (`static` for the first, `harness` for the second); 85 + 96 static rows and 52 harness rows today | the launcher follows the extension (`bash`, `python3 -I`, `dart`), so there is no `interp` directive |
+| Manifest | `scripts/ci/guards.manifest`, directives as in C.1 plus `advisory-elsewhere` (a workflow runs it, but in a step that cannot gate: `check_ai_finding_anchors.sh`, whose step is `continue-on-error`) and `local-only` (`check_coverage.sh`, which no workflow runs) | `enforce-elsewhere` accepts a conditional step (`if: always()`, a tag, a skip output): four of the scripts it names run only that way today, and a condition is the workflow's decision, not a gap. A `continue-on-error` step does not count. `check_l10n_parity.sh` is enforced in `l10n-check.yml`, not `flutter-check.yml`; 13 `no-self-test` lines, not 12 (that one). The default cap is 600 s, not 300: the old steps had no cap of their own beyond the job's 30 minutes, and the slowest uncapped row took 166 s here (the iOS launch-gate self-test) |
+| Completeness (rc 2) | an unknown or malformed directive, a duplicate, a path that does not exist, two run forms for one script, a check with no self-test and no `no-self-test` line (or one with that line that has a self-test), an `*-elsewhere` workflow that does not run the script, a `timeout`/`network`/`serial` line naming no row, and an empty row set | as planned |
+| A guard cannot vanish | `--baseline auto` reads the run's base commit (`PR_BASE_SHA` on a pull request, `PUSH_BEFORE` on a push; `scripts/ci/lib/ci_baseline.sh`), lists its rows from `git archive` of the two script trees, and fails on any row gone without a `retired` line. A pull request or push with no base is rc 2; a base that has no registry yet compares with nothing and says so | as planned |
+| Privacy ratchet | `scripts/ci/privacy_invariants_ratchet.sh`: the old inline step, except that a pull request or push handed no base fails (rc 2) instead of running without the ratchet. `workflow_invocations` moved to `scripts/ci/lib/workflow_invocations.awk` so the registry reuses it; the privacy check's own output is byte-identical before and after | as planned |
+| Running | `static` rows side by side (`xargs -P $(nproc)`), `harness` rows and `serial` rows one at a time; each row under `timeout --kill-after=10`, stdin closed, its own log, rc and duration; every row runs whatever failed before it | as planned. No `serial` line was needed: three consecutive local runs of the static group side by side gave the same verdicts and left the tree and `/tmp` as they found them |
+| Reporting | a table (PASS, FAIL with rc, timed out, killed by a signal, never finished) to the log and the step summary; each failure's log in a group with one `::error` | as planned |
+| Parity | `scripts/ci/migration/check_guard_parity.py` (temporary, deleted in 1b) parses the two old jobs and fails unless every command they run is a registry row of the same group, kind and cap; it runs in the registry job with its own self-test | it lists the five rows the old jobs never ran: the three self-tests C.1 names, the ratchet wrapper's and the runner's own. All five pass |
+| Jobs | `guards-registry` ("Static checks (registry)") and `harness-registry` ("E2E harness self-tests (registry)"), 30-minute caps, each step on the standard condition; `check_ci_verdict.sh` requires both names (its own guard holds the list to `ci.yml`'s jobs) | 1b renames them to the old names |
+
+**Measured here** (4 cores, 2026-12-18): the static group in 283 s; the
+harness group one row at a time in 1,136 s, its slowest rows the Android
+launch-gate self-test (441 s, cap 720), the photo scenario (179 s, cap 480)
+and the iOS launch gate (166 s). Every row passed except two, each also red
+or unrunnable on this machine alone: the privacy check's own self-test fails
+here on the base commit too (one fixture, an escaped split literal in Dart)
+and passes on runners; the two Dart self-tests need a Dart SDK, which the
+harness job installs, and pass with one.
+
+
 ## 9. Measures of success
 
 Recomputed from the Actions API with the same queries, re-run copies of jobs
