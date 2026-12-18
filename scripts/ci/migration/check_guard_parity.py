@@ -10,7 +10,9 @@ run_guards.sh — this holds the registry to the old steps:
   - an old step's `timeout-minutes` is its row's timeout;
   - the privacy ratchet's inline step is the ratchet wrapper's row;
   - the registry jobs install the same tools first (ensure_ci_tools.sh, and
-    the same pinned Dart for the harness).
+    the same pinned Dart for the harness), and run their group whole: no
+    `--fast`, and the static job compares with the run's baseline;
+  - an old step whose command this cannot read is a failure, not a pass.
 
 Rows the old steps never ran are printed, not failed: the registry runs
 self-tests the old steps missed. Deleted with the old steps at the end of
@@ -37,6 +39,7 @@ NEW_JOBS = {"guards-registry": "static", "harness-registry": "harness"}
 PREREQ = "scripts/ci/ensure_ci_tools.sh"
 PRIVACY = "scripts/ci/check_privacy_invariants.sh"
 PRIVACY_CMD = "bash scripts/ci/privacy_invariants_ratchet.sh"
+RUNNER = "scripts/ci/run_guards.sh"
 COMMAND = re.compile(
     r"(?:^|[\s;&|(])(bash|python3 -I|dart)\s+((?:scripts|tooling)/[^\s\"';&|)]+)((?:\s+--?[a-z][a-z-]*)*)"
 )
@@ -85,6 +88,24 @@ def step_commands(step):
     return [(launch, path, " ".join(flags.split())) for launch, path, flags in out]
 
 
+def run_lines(step):
+    """The non-comment lines of the step's `run:`."""
+    out, in_run = [], False
+    for line in step.splitlines():
+        if re.match(r"^run:", line):
+            in_run = True
+            rest = line[4:].strip()
+            if rest and rest not in ("|", ">"):
+                out.append(rest)
+            continue
+        if in_run:
+            if re.match(r"^\S", line):
+                in_run = False
+            elif line.strip() and not line.strip().startswith("#"):
+                out.append(line)
+    return out
+
+
 def step_field(step, key):
     m = re.search(r"^" + re.escape(key) + r":\s*(.+?)\s*$", step, re.M)
     return m.group(1) if m else None
@@ -115,6 +136,8 @@ def check(workflow_text, rows):
             name = step_field(step, "name") or "(unnamed step)"
             cmds = step_commands(step)
             minutes = step_field(step, "timeout-minutes")
+            if not cmds and re.search(r"^run:", step, re.M):
+                problems.append(f"{job}: step '{name}' runs a command this check cannot read")
             for launch, path, flags in cmds:
                 if path == PREREQ and flags != "--self-test":
                     want = f"{launch} {path}"
@@ -140,6 +163,14 @@ def check(workflow_text, rows):
                     problems.append(
                         f"{job}: step '{name}' is capped at {minutes} min, its row at {row[3]} s"
                     )
+
+    for job, group in NEW_JOBS.items():
+        calls = [c for s in jobs[job] for c in run_lines(s) if RUNNER in c]
+        want = [f"--group {group}"] + (["--baseline auto"] if group == "static" else [])
+        if len(calls) != 1:
+            problems.append(f"{job} runs {RUNNER} {len(calls)} times, not once")
+        elif "--fast" in calls[0].split() or not all(w in calls[0] for w in want):
+            problems.append(f"{job} runs `{calls[0].strip()}`; it must run {' '.join(want)}, without --fast")
 
     old_dart = [step_field(s, "uses") for s in jobs["harness"] if "setup-dart" in (step_field(s, "uses") or "")]
     new_dart = [step_field(s, "uses") for s in jobs["harness-registry"] if "setup-dart" in (step_field(s, "uses") or "")]
@@ -208,12 +239,17 @@ jobs:
     steps:
       - name: Tools
         run: bash scripts/ci/ensure_ci_tools.sh jq=jq
+      - name: Registry
+        run: bash scripts/ci/run_guards.sh --group static --baseline auto --out "${o}"
   harness-registry:
     steps:
       - name: Tools
         run: bash scripts/ci/ensure_ci_tools.sh jq=jq
       - name: Dart
         uses: dart-lang/setup-dart@aaa # v1
+      - name: Registry
+        run: |
+          bash scripts/ci/run_guards.sh --group harness --out "${o}"
 """
     rows = {
         "bash scripts/ci/check_a.sh": ["scripts/ci/check_a.sh", "static", "enforce", "600", "-", "bash scripts/ci/check_a.sh"],
@@ -265,6 +301,19 @@ jobs:
     cut = wf.index("  harness-registry:")
     case("another Dart FAILS", wf[:cut] + wf[cut:].replace("setup-dart@aaa", "setup-dart@bbb"), rows,
          r"sets up Dart as")
+    case("an old step whose command cannot be read FAILS",
+         wf.replace("        run: bash scripts/ci/check_a.sh\n", "        run: ./scripts/ci/check_a.sh\n"), rows,
+         r"step 'A' runs a command this check cannot read")
+    case("a registry job run with --fast FAILS",
+         wf.replace("--group harness --out", "--group harness --fast --out"), rows,
+         r"harness-registry runs .*without --fast")
+    case("a static registry job that does not compare with the baseline FAILS",
+         wf.replace(" --baseline auto", ""), rows, r"guards-registry runs .*--baseline auto")
+    case("a registry job that runs the other group FAILS",
+         wf.replace("--group harness", "--group static"), rows, r"harness-registry runs .*--group harness")
+    case("a registry job that does not run the runner FAILS",
+         wf.replace("          bash scripts/ci/run_guards.sh --group harness --out \"${o}\"\n", "          echo\n"), rows,
+         r"harness-registry runs scripts/ci/run_guards\.sh 0 times")
     case("a missing registry job FAILS", wf.split("  guards-registry:")[0], rows, r"has no job `guards-registry`")
 
     if fails:

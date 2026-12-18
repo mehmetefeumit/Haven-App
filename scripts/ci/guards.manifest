@@ -16,6 +16,7 @@
 #   network <row>                       needs the network: not in --fast
 #   serial <row>                        must not run beside another row
 #   retired <row> <reason>              a row the baseline had and this tree does not
+#   changed <row> <reason>              a row the baseline ran another way (kind or command)
 #
 # A row is the path for an enforcing run, `<path>:self-test` for a self-test.
 

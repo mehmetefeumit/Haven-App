@@ -4,7 +4,7 @@
 # ci.yml runs only for main and pull requests, so the registry jobs have not
 # met a real runner on this branch. This calls repo-guards.yml exactly as
 # ci.yml does, on a push that touches this file: the old steps and the
-# registry side by side, on the same commit. Round: 1.
+# registry side by side, on the same commit. Round: 2.
 
 name: Phase 1 canary
 

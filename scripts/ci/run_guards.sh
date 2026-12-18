@@ -29,8 +29,10 @@
 #     `advisory-elsewhere` line whose workflow does not run it at all (the
 #     parser is the privacy guard's, scripts/ci/lib/workflow_invocations.awk);
 #   - with --baseline: a row the baseline commit had and this tree does not,
-#     with no `retired` line. Discovery means deleting a guard's file would
-#     otherwise just drop its row, green;
+#     with no `retired` line, or one it runs another way (its kind or its
+#     command), with no `changed` line. Discovery means deleting a guard's file
+#     would otherwise just drop its row, and one manifest line could turn an
+#     enforcing row into one nothing runs, both green;
 #   - an empty set of rows to run.
 #
 # ## Running
@@ -53,6 +55,8 @@
 #   --baseline   compare the row set with a commit's; `auto` takes the run's
 #                own baseline (scripts/ci/lib/ci_baseline.sh) and fails when a
 #                pull_request or push run is not handed one
+#   --out        where each row's log, exit code and duration go: a new or
+#                empty directory (default: a fresh temporary one)
 #   --list       print the rows, tab-separated:
 #                id, group, kind, timeout (s), flags (`-` for none), command
 #
@@ -75,7 +79,7 @@ die() { echo "run_guards: $*" >&2; exit 2; }
 
 # Manifest state, keyed by path (or by row id for timeout/network/serial/retired).
 declare -A M_ARGS=() M_CMD=() M_ELSEWHERE=() M_ADVISORY=() M_LOCAL=() M_NOSELF=() M_NOTSELF=() M_STELSE=()
-declare -A M_TIMEOUT=() M_NETWORK=() M_SERIAL=() M_RETIRED=()
+declare -A M_TIMEOUT=() M_NETWORK=() M_SERIAL=() M_RETIRED=() M_CHANGED=()
 ERRORS=()
 
 err() { ERRORS+=("$*"); }
@@ -93,7 +97,7 @@ parse_manifest() {
       continue
     fi
     case "${directive}" in
-      enforce-args|enforce-cmd|enforce-elsewhere|advisory-elsewhere|local-only|self-test-elsewhere|timeout|no-self-test|not-a-self-test|retired)
+      enforce-args|enforce-cmd|enforce-elsewhere|advisory-elsewhere|local-only|self-test-elsewhere|timeout|no-self-test|not-a-self-test|retired|changed)
         if [[ -z "${rest:-}" ]]; then
           (( strict )) && err "guards.manifest:${n}: \`${directive} ${key}\` needs a value"
           continue
@@ -110,7 +114,8 @@ parse_manifest() {
       enforce-args) map=M_ARGS ;; enforce-cmd) map=M_CMD ;; enforce-elsewhere) map=M_ELSEWHERE ;;
       advisory-elsewhere) map=M_ADVISORY ;; local-only) map=M_LOCAL ;;
       self-test-elsewhere) map=M_STELSE ;; timeout) map=M_TIMEOUT ;; no-self-test) map=M_NOSELF ;;
-      not-a-self-test) map=M_NOTSELF ;; retired) map=M_RETIRED ;; network) map=M_NETWORK ;;
+      not-a-self-test) map=M_NOTSELF ;; retired) map=M_RETIRED ;; changed) map=M_CHANGED ;;
+      network) map=M_NETWORK ;;
       serial) map=M_SERIAL ;;
     esac
     if ! store "${map}" "${key}" "${rest:-1}"; then
@@ -264,24 +269,36 @@ discover() {
     for key in "${!M_RETIRED[@]}"; do
       [[ -z "${ids[${key}]+x}" ]] || err "retired ${key}: the row is still there"
     done
+    for key in "${!M_CHANGED[@]}"; do
+      [[ -n "${ids[${key}]+x}" ]] || err "changed ${key}: no such row"
+    done
   fi
   shopt -u nullglob
 }
 
 load() { # load <root> <strict>
   M_ARGS=() M_CMD=() M_ELSEWHERE=() M_ADVISORY=() M_LOCAL=() M_NOSELF=() M_NOTSELF=() M_STELSE=()
-  M_TIMEOUT=() M_NETWORK=() M_SERIAL=() M_RETIRED=()
+  M_TIMEOUT=() M_NETWORK=() M_SERIAL=() M_RETIRED=() M_CHANGED=()
   parse_manifest "$1/scripts/ci/guards.manifest" "$2"
   discover "$1" "$2"
 }
 
-# compare_baseline <root> <ref>: every row the baseline had is here or retired.
+# run_form <row> -> its kind and command: what a `changed` line must explain.
+run_form() {
+  local id g kind t flags cmd
+  IFS=$'\t' read -r id g kind t flags cmd <<<"$1"
+  printf '%s %s' "${kind}" "${cmd}"
+}
+
+# compare_baseline <root> <ref>: every row the baseline had is here, run the
+# same way, or has a line saying why not.
 compare_baseline() {
-  local root="$1" ref="$2" tmp row
+  local root="$1" ref="$2" tmp row id
   local -a head_rows=("${ROWS[@]}")
-  declare -A head_ids=() retired=()
-  for row in "${ROWS[@]}"; do head_ids["${row%%$'\t'*}"]=1; done
+  declare -A head_form=() retired=() changed=()
+  for row in "${ROWS[@]}"; do head_form["${row%%$'\t'*}"]="$(run_form "${row}")"; done
   for row in "${!M_RETIRED[@]}"; do retired["${row}"]=1; done
+  for row in "${!M_CHANGED[@]}"; do changed["${row}"]=1; done
 
   if ! git -C "${root}" cat-file -e "${ref}:scripts/ci/guards.manifest" 2>/dev/null; then
     echo "run_guards: ${ref} has no guards.manifest — the commit that introduces the registry compares with nothing"
@@ -292,9 +309,13 @@ compare_baseline() {
   load "${tmp}" 0
   rm -rf "${tmp}"
   for row in "${ROWS[@]}"; do
-    row="${row%%$'\t'*}"
-    [[ -n "${head_ids[${row}]+x}" || -n "${retired[${row}]+x}" ]] \
-      || err "${row} ran at ${ref} and is gone here, with no \`retired\` line saying why"
+    id="${row%%$'\t'*}"
+    if [[ -z "${head_form[${id}]+x}" ]]; then
+      [[ -n "${retired[${id}]+x}" ]] \
+        || err "${id} ran at ${ref} and is gone here, with no \`retired\` line saying why"
+    elif [[ "${head_form[${id}]}" != "$(run_form "${row}")" && -z "${changed[${id}]+x}" ]]; then
+      err "${id} ran at ${ref} as \`$(run_form "${row}")\` and here as \`${head_form[${id}]}\`, with no \`changed\` line saying why"
+    fi
   done
   ROWS=("${head_rows[@]}")
 }
@@ -348,6 +369,8 @@ main() {
         || die "could not fetch the baseline commit"
       # The privacy ratchet's row needs the same commit; it is fetched now.
     fi
+    [[ -z "${baseline}" ]] || git -C "${root}" cat-file -e "${baseline}^{commit}" 2>/dev/null \
+      || die "no such baseline commit: ${baseline}"
     [[ -z "${baseline}" ]] || compare_baseline "${root}" "${baseline}"
   fi
   if (( ${#ERRORS[@]} )); then
@@ -373,6 +396,8 @@ main() {
   if [[ -z "${out}" ]]; then
     out="$(mktemp -d)"
   fi
+  # An earlier run's record of a row would read as this run's.
+  [[ ! -d "${out}" || -z "$(ls -A "${out}" 2>/dev/null)" ]] || die "${out} is not empty"
   mkdir -p "${out}" 2>/dev/null && : >"${out}/.writable" 2>/dev/null \
     || die "cannot write to ${out}"
 
@@ -444,6 +469,9 @@ report() {
 
 # _fx_script <root> <rel> <enforcing body> <self-test body>
 # A guard that handles --self-test; either body may be `-` for "no such mode".
+# _alive <pid>: running, not a zombie an orphan-reaping init has yet to collect.
+_alive() { [[ "$(ps -o stat= -p "$1" 2>/dev/null)" =~ ^[^Z] ]]; }
+
 _fx_script() {
   local file="$1/$2"
   mkdir -p "$(dirname "${file}")"
@@ -541,12 +569,12 @@ self_test() {
     "$(grep -qE '^\| FAIL \(rc 1\) \| [0-9]+ \| static \| `scripts/ci/check_b\.sh` \|$' "${tmp}/summary" 2>/dev/null && echo 0 || echo 1)"
 
   _fx_base "${fx}"
-  _fx_script "${fx}" scripts/ci/check_slow.sh 'sleep 3017 & wait' 'echo ok'
+  _fx_script "${fx}" scripts/ci/check_slow.sh "sleep 3017 & echo \$! >'${tmp}/slow.pid'; wait" 'echo ok'
   printf 'timeout scripts/ci/check_slow.sh 1\n' >"${fx}/scripts/ci/guards.manifest"
   local t0=${SECONDS}
   _case 'a row past its timeout fails the run' 1 'FAIL \(timed out after 1s\) .* scripts/ci/check_slow\.sh$' --group static
   _verdict '…is stopped, with what it started, long before it would end' \
-    "$( (( SECONDS - t0 < 20 )) && ! pgrep -f 'sleep 3017' >/dev/null && echo 0 || echo 1)"
+    "$( (( SECONDS - t0 < 20 )) && [[ -s "${tmp}/slow.pid" ]] && ! _alive "$(<"${tmp}/slow.pid")" && echo 0 || echo 1)"
   _verdict '…and the other rows complete' "$(_says '^PASS .* scripts/ci/check_a\.sh$' && echo 0 || echo 1)"
 
   _fx_base "${fx}"
@@ -651,6 +679,8 @@ self_test() {
 
   _fx_base "${fx}"
   _case 'an output directory that cannot be written is an error' 2 'cannot write' --out "${fx}/scripts/ci/check_a.sh/x"
+  mkdir -p "${tmp}/used" && : >"${tmp}/used/1.rc"
+  _case 'an output directory an earlier run used is an error' 2 'is not empty' --out "${tmp}/used"
 
   # --- a row cannot disappear silently ---------------------------------------
   _fx_base "${fx}"
@@ -672,11 +702,25 @@ self_test() {
   printf 'no-self-test scripts/ci/check_a.sh dropped\n' >"${fx}/scripts/ci/guards.manifest"
   _case 'a self-test dropped since the baseline is an error' 2 'check_a\.sh:self-test ran at' --baseline "${base}"
   _fx_base "${fx}"
+  printf 'local-only scripts/ci/check_a.sh moved\n' >"${fx}/scripts/ci/guards.manifest"
+  _case 'an enforcing row made local-only since the baseline is an error' 2 \
+    'check_a\.sh ran at .* as `enforce bash scripts/ci/check_a\.sh` and here as `local-only moved`' --baseline "${base}"
+  printf 'changed scripts/ci/check_a.sh run by hand from now on\n' >>"${fx}/scripts/ci/guards.manifest"
+  _case '…and saying why, in a changed line, passes' 0 'all 4 row\(s\) passed' --baseline "${base}"
+  printf 'changed scripts/ci/check_zz.sh x\n' >"${fx}/scripts/ci/guards.manifest"
+  _case 'a changed line naming no row is an error' 2 'changed scripts/ci/check_zz\.sh: no such row'
+  : >"${fx}/scripts/ci/guards.manifest"
+  _case 'a baseline commit that does not exist is an error' 2 'no such baseline commit' \
+    --baseline 0123456789abcdef0123456789abcdef01234567
+  _fx_base "${fx}"
   printf 'enforce-args tooling/e2e/ci/h.sh --check\n' >"${fx}/scripts/ci/guards.manifest"
   _fx_script "${fx}" tooling/e2e/ci/h.sh 'exit 0' 'echo ok'
   git -C "${fx}" -c user.name=t -c user.email=t@t add -A
   git -C "${fx}" -c user.name=t -c user.email=t@t commit -qm with-args
   base="$(git -C "${fx}" rev-parse HEAD)"
+  printf 'enforce-args tooling/e2e/ci/h.sh --other\n' >"${fx}/scripts/ci/guards.manifest"
+  _case 'a row whose arguments changed since the baseline is an error' 2 \
+    'h\.sh ran at .* as `enforce bash tooling/e2e/ci/h\.sh --check`' --baseline "${base}"
   : >"${fx}/scripts/ci/guards.manifest"
   _case 'a row only the manifest made, dropped from it, is an error' 2 'tooling/e2e/ci/h\.sh ran at' --baseline "${base}"
   git -C "${fx}" rm -q --cached scripts/ci/guards.manifest
