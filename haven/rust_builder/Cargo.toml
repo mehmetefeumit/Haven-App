@@ -11,7 +11,7 @@ crate-type = ["cdylib", "staticlib"]
 [dependencies]
 haven-core = { path = "../../haven-core" }
 flutter_rust_bridge = "=2.11.1"
-nostr = { version = "0.44", features = ["std"] }
+nostr = { git = "https://github.com/nostrdevkit/nostr", rev = "4904ffb85f60178375a1dda659a61793f36f03b8", features = ["std"] }
 serde_json = "1.0"
 tokio = { version = "1", features = ["sync", "macros"] }
 zeroize = "1.8"
@@ -34,16 +34,13 @@ haven-core = { path = "../../haven-core", features = ["test-utils"] }
 # In-process Nostr relay for hermetic real-FFI maintenance-orchestration tests
 # (drives the actual `RelayManagerFfi::maintain_key_package` glue over a real
 # socket — probe → decide → republish → 443-GC → record — not a hand-written
-# mirror). Matches the pinned 0.44 nostr-sdk. Dev-only.
-#
-# Pinned to an EXACT patch (`=0.44.1`), NOT a caret range: a future `cargo
-# update` resolving a different 0.44.x could split the `nostr` type graph from
-# MDK's pinned rev and break the test build. Keep in lockstep with `nostr-sdk`.
-nostr-relay-builder = "=0.44.1"
-# A publisher `Client` for seeding events onto the MockRelay + `#[tokio::test]`
-# (the crate's own tokio omits `rt-multi-thread`). Dev-only. Exact-pinned
-# for the same reason as `nostr-relay-builder` above.
-nostr-sdk = { version = "=0.44.1", default-features = false, features = ["nip44", "nip59"] }
+# mirror): nostr-sdk's `local-relay`, the `MemoryDatabase` a test shares with it,
+# and a publisher `Client` for seeding events onto it. The git rev haven-core
+# pins (`scripts/ci/mdk_pins.env`), so the test build stays one `nostr` type
+# graph with MDK's (`check_lockfile_universe.sh`). Dev-only.
+nostr-sdk = { git = "https://github.com/nostrdevkit/nostr", rev = "4904ffb85f60178375a1dda659a61793f36f03b8", features = ["local-relay"] }
+nostr-memory = { git = "https://github.com/nostrdevkit/nostr", rev = "4904ffb85f60178375a1dda659a61793f36f03b8" }
+# `#[tokio::test]` (the crate's own tokio omits `rt-multi-thread`). Dev-only.
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
 # The relay-plane judge, for the plane test in `api.rs`'s tests. Keyed `planes`
 # because check 1 of `scripts/ci/check_wire_proxy_test_only.sh` bans the crate's
@@ -52,12 +49,12 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"
 # also builds the recording wire proxy.
 planes = { package = "haven-local-relay", path = "../../tooling/e2e/local-relay" }
 
-# MDK's SQLCipher 4.17 source (tracked exception T-LIBSQLITE-PATCH). Only a
+# MDK's SQLCipher 4.20 source (tracked exception T-LIBSQLITE-PATCH). Only a
 # root's `[patch]` applies, and none is inherited through the haven-core path
 # dependency, so this repeats haven-core's entry byte for byte; without it the
-# `=0.38.1` pin in haven-core resolves the crates.io SQLCipher 4.14 build.
+# `=0.39.1` pin in haven-core resolves the crates.io SQLCipher 4.19 build.
 [patch.crates-io]
-libsqlite3-sys = { git = "https://github.com/rusqlite/rusqlite.git", rev = "5ae7fdf83085c595fd54f977b3a56ccacabaf16b" }
+libsqlite3-sys = { git = "https://github.com/rusqlite/rusqlite.git", rev = "0f1ab7393ae5d62d44a94a5a5107c00b23d4ed58" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 apple-native-keyring-store = { version = "0.2", features = ["keychain"] }

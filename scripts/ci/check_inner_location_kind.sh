@@ -482,10 +482,10 @@ legacy kind-9 receive window, so without it this check is scanning nothing."
     fail=1
   else
     local rev
-    rev="$(sed -nE 's/^[[:space:]]*cgka-session[[:space:]]*=.*[[:space:]]rev[[:space:]]*=[[:space:]]*"([0-9a-f]+)".*/\1/p' \
+    rev="$(sed -nE 's/^[[:space:]]*marmot-session[[:space:]]*=.*[[:space:]]rev[[:space:]]*=[[:space:]]*"([0-9a-f]+)".*/\1/p' \
       "${cargo}" | head -1)"
     if [[ -z "${rev}" ]]; then
-      fail_msg "[6] no \`cgka-session … rev = \"…\"\` pin in ${CARGO_TOML}. That rev is what \
+      fail_msg "[6] no \`marmot-session … rev = \"…\"\` pin in ${CARGO_TOML}. That rev is what \
 dates the legacy kind-9 receive arm; a dependency declaration this check cannot read leaves \
 the arm with no expiry at all."
       fail=1
@@ -548,7 +548,7 @@ fn location_rumor(sender: PublicKey, content: String) -> UnsignedEvent {
   # The MDK pin every fixture gets unless it is testing check 6, in which case
   # it names `haven-core/Cargo.toml` as its extra file and overwrites this.
   local good_cargo="[dependencies]
-cgka-session = { git = \"https://github.com/marmot-protocol/mdk\", rev = \"${LEGACY_WINDOW_MDK_REV}\" }"
+marmot-session = { git = \"https://github.com/marmot-protocol/mdk\", rev = \"${LEGACY_WINDOW_MDK_REV}\" }"
 
   # The expected CHECK MARKER is asserted alongside the exit code, not just the
   # code: a fixture that goes red for an unrelated reason reports coverage of a
@@ -729,7 +729,7 @@ pub const LEGACY_KIND_LOCATION_UPDATE: u16 = 9;" \
     "${good_manager}" \
     "${CARGO_TOML}" \
     '[dependencies]
-cgka-session = { git = "https://github.com/marmot-protocol/mdk", rev = "0123456789abcdef0123456789abcdef01234567" }'
+marmot-session = { git = "https://github.com/marmot-protocol/mdk", rev = "0123456789abcdef0123456789abcdef01234567" }'
 
   # (21) ...and the same bump with the arm deleted is exactly what this check
   #      asks for, so it must be silent.
@@ -737,7 +737,7 @@ cgka-session = { git = "https://github.com/marmot-protocol/mdk", rev = "01234567
     "${good_event}" "${good_manager}" \
     "${CARGO_TOML}" \
     '[dependencies]
-cgka-session = { git = "https://github.com/marmot-protocol/mdk", rev = "0123456789abcdef0123456789abcdef01234567" }'
+marmot-session = { git = "https://github.com/marmot-protocol/mdk", rev = "0123456789abcdef0123456789abcdef01234567" }'
 
   # (22) Fail-closed: a manifest this check cannot read leaves the arm with no
   #      expiry at all, which is the state finding 5 was filed about.

@@ -39,14 +39,15 @@ haven-logscan = { path = "../logscan" }
 # The relay-plane judge O7 grades with: the one policy every layer of the
 # relay-plane proof judges by.
 haven-local-relay = { path = "../e2e/local-relay" }
-# Every direct nostr-stack dependency is exact-pinned to the version
-# haven-core/Cargo.lock resolves. A different 0.44.x would split the `nostr`
-# type graph from MDK's pinned rev, and this is the one crate where haven-core's
-# `nostr` types and the relay's must be the same universe.
-nostr = { version = "=0.44.8", features = ["std", "nip44"] }
-nostr-sdk = { version = "=0.44.1", default-features = false, features = ["nip44", "nip59"] }
-nostr-relay-builder = "=0.44.1"
-nostr-database = "=0.44.0"
+# Every direct nostr-stack dependency is pinned to the git rev haven-core pins
+# (`scripts/ci/mdk_pins.env`, held by `check_lockfile_universe.sh`). Any other
+# source would split the `nostr` type graph from MDK's pinned rev, and this is
+# the one crate where haven-core's `nostr` types and the relay's must be the
+# same universe.
+nostr = { git = "https://github.com/nostrdevkit/nostr", rev = "4904ffb85f60178375a1dda659a61793f36f03b8", features = ["std", "nip44"] }
+nostr-sdk = { git = "https://github.com/nostrdevkit/nostr", rev = "4904ffb85f60178375a1dda659a61793f36f03b8", features = ["local-relay"] }
+nostr-database = { git = "https://github.com/nostrdevkit/nostr", rev = "4904ffb85f60178375a1dda659a61793f36f03b8" }
+nostr-memory = { git = "https://github.com/nostrdevkit/nostr", rev = "4904ffb85f60178375a1dda659a61793f36f03b8" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net", "io-util", "sync"] }
 # The product driver's transport trait (`FanoutSend`) is an `async_trait`, and
 # the rig wraps it to read what the driver sent. Already resolved through
@@ -74,35 +75,35 @@ toml = "1.2"
 # rev in `scripts/ci/mdk_pins.env`. Nothing here may format a value of its (Rule 15,
 # `check_soak_test_only.sh`'s `FOREIGN_RE`): the caps are matched and compared,
 # never rendered.
-cgka-engine = { git = "https://github.com/marmot-protocol/mdk", rev = "fcc85edd8dbd07c8293c899ee52230f72c54c897" }
+cgka-engine = { git = "https://github.com/marmot-protocol/mdk", rev = "17ed88612429cab69d16886fd2660a4572bbfd75" }
 # The routing component's encoder, for S24 alone: the arm commits a routing
 # update onto another circle's id the way another client's admin can, and no
 # haven-core surface builds one (Haven never would). Pinned as `cgka-engine` is
 # and for the same reasons; ZERO new crates, the same universe guard.
-cgka-traits = { git = "https://github.com/marmot-protocol/mdk", rev = "fcc85edd8dbd07c8293c899ee52230f72c54c897" }
+cgka-traits = { git = "https://github.com/marmot-protocol/mdk", rev = "17ed88612429cab69d16886fd2660a4572bbfd75" }
 # `OpenMLS`, for S12's `kp-expired-rejected` and nothing else: the arm mints an
 # expired KeyPackage in the device's own production shape (`KeyPackageBuilder`,
 # `Lifetime`), which no haven-core or engine surface exposes. The provider and
 # the basic-credential signer come with it, because `KeyPackageBuilder::build`
-# takes both. Pinned to the exact fork rev and features MDK's workspace pins
-# (`erskingardner/openmls@59e7d3b…`, `extensions-draft`), so this adds ZERO
+# takes both. Pinned to the exact rev and features MDK's workspace pins
+# (`openmls/openmls@d8f4c85c…`, `extensions-draft`), so this adds ZERO
 # crates. `check_lockfile_universe.sh` requires every openmls crate to resolve
 # to one (version, source) here, equal to haven-core's, so a `cargo update` in
 # this crate alone cannot drift a sibling. The same rule as the engine's caps:
 # a value of these crates is matched, never formatted.
-openmls = { git = "https://github.com/erskingardner/openmls.git", rev = "59e7d3b27a7e95237879dd5478de1fd90eff7ada", features = ["extensions-draft"] }
-openmls_rust_crypto = { git = "https://github.com/erskingardner/openmls.git", rev = "59e7d3b27a7e95237879dd5478de1fd90eff7ada" }
-openmls_basic_credential = { git = "https://github.com/erskingardner/openmls.git", rev = "59e7d3b27a7e95237879dd5478de1fd90eff7ada" }
+openmls = { git = "https://github.com/openmls/openmls.git", rev = "d8f4c85cd43e8ee62723e4ba1d28ec618dd90562", features = ["extensions-draft"] }
+openmls_rust_crypto = { git = "https://github.com/openmls/openmls.git", rev = "d8f4c85cd43e8ee62723e4ba1d28ec618dd90562", features = ["extensions-draft"] }
+openmls_basic_credential = { git = "https://github.com/openmls/openmls.git", rev = "d8f4c85cd43e8ee62723e4ba1d28ec618dd90562" }
 #
 # NOT here, deliberately: `rusqlite`, and `transport-nostr-peeler`, EVER:
 # `check_no_exporter_label_override.sh` roots at `haven-core/src` +
 # `haven/rust_builder/src` and would not see a Rule-11 exporter-label downgrade
 # written here. Adding it means extending that guard in the same change.
 
-# MDK's SQLCipher 4.17 source (tracked exception T-LIBSQLITE-PATCH), repeated
+# MDK's SQLCipher 4.20 source (tracked exception T-LIBSQLITE-PATCH), repeated
 # from haven-core: only a root's `[patch]` applies.
 [patch.crates-io]
-libsqlite3-sys = { git = "https://github.com/rusqlite/rusqlite.git", rev = "5ae7fdf83085c595fd54f977b3a56ccacabaf16b" }
+libsqlite3-sys = { git = "https://github.com/rusqlite/rusqlite.git", rev = "0f1ab7393ae5d62d44a94a5a5107c00b23d4ed58" }
 
 [profile.soak]
 inherits = "release"

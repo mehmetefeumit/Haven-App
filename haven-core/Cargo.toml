@@ -41,42 +41,46 @@ log = "0.4"
 # Error handling
 thiserror = "2.0"
 
-# Nostr protocol
-nostr = { version = "0.44", features = ["std", "nip44"] }
+# Nostr protocol. `nostr` and `nostr-sdk` are taken at the git rev MDK's
+# workspace pins (`scripts/ci/mdk_pins.env`): a registry `nostr` beside it would
+# be a second Nostr type universe (`check_lockfile_universe.sh`).
+nostr = { git = "https://github.com/nostrdevkit/nostr", rev = "4904ffb85f60178375a1dda659a61793f36f03b8", features = ["std", "os-rng", "nip44", "nip59"] }
 
-# Marmot "Dark Matter" MLS stack (MDK v0.10.4, marmot-protocol/mdk).
+# Marmot "Dark Matter" MLS stack (MDK v0.24.0, marmot-protocol/mdk).
 #
-# The CGKA engine (`cgka-engine`) drives an `AccountDeviceSession`
-# (`cgka-session`) over SQLCipher storage (`storage-sqlite`); shared value types
-# and traits live in `cgka-traits` (package `cgka-traits`, directory
+# The CGKA engine (`cgka-engine`) runs behind the account-device session
+# (`marmot-session`) over SQLCipher storage (`storage-sqlite`); shared value
+# types and traits live in `cgka-traits` (package `cgka-traits`, directory
 # `crates/traits`); the Nostr kind-445/1059 outer-layer crypto and welcome
 # gift-wrap live in `transport-nostr-peeler`; the kind-30443 KeyPackage event
 # template and the classified one-relay publish (`NostrSdkRelayClient`) live in
 # `transport-nostr-adapter`. Haven keeps its own relay /
 # subscription / cursor plane, and `marmot-account` / `marmot-app` /
 # `marmot-uniffi` are rejected (keyring / full-runtime / FFI overlap).
-# `marmot-forensics` enters the graph because `cgka-session` and `cgka-engine`
-# require it; no recorder is ever installed (`check_no_forensic_recorder.sh`).
+# Four more MDK crates enter the graph because the six require them:
+# `marmot-forensics` (`marmot-session`, `cgka-engine`; no recorder is ever
+# installed, `check_no_forensic_recorder.sh`), `fs-private` and `media-store`
+# (`storage-sqlite`) and `marmot-pairing` (`transport-nostr-adapter`).
 #
-# Pinned to the RELEASED tag v0.10.4 (`fcc85edd…`), never a master HEAD: the
+# Pinned to the RELEASED tag v0.24.0 (`17ed8861…`), never a master HEAD: the
 # monorepo is `publish = false` and self-describes as "not semver-stable", so a
 # released tag is the only acceptable supply-chain anchor. All six crates share
 # ONE rev so the workspace resolves as a unit; the rev lives in
 # `scripts/ci/mdk_pins.env` and `check_mdk_supply_chain.sh` /
 # `check_lockfile_universe.sh` hold every Cargo root to it. OpenMLS is NOT
-# declared as a production dependency: MDK pins a fork
-# (`erskingardner/openmls@59e7d3b…`), and a registry openmls beside it would be
+# declared as a production dependency: MDK pins it to a git rev
+# (`openmls/openmls@d8f4c85c…`), and a registry openmls beside it would be
 # a second MLS type universe. KeyPackage lifetimes are read from MDK's
 # `KeyPackageMetadata` (`relay::maintenance::kp_lifetime`).
-cgka-session = { git = "https://github.com/marmot-protocol/mdk", rev = "fcc85edd8dbd07c8293c899ee52230f72c54c897" }
-cgka-engine = { git = "https://github.com/marmot-protocol/mdk", rev = "fcc85edd8dbd07c8293c899ee52230f72c54c897" }
-cgka-traits = { git = "https://github.com/marmot-protocol/mdk", rev = "fcc85edd8dbd07c8293c899ee52230f72c54c897" }
-storage-sqlite = { git = "https://github.com/marmot-protocol/mdk", rev = "fcc85edd8dbd07c8293c899ee52230f72c54c897" }
-transport-nostr-peeler = { git = "https://github.com/marmot-protocol/mdk", rev = "fcc85edd8dbd07c8293c899ee52230f72c54c897" }
+marmot-session = { git = "https://github.com/marmot-protocol/mdk", rev = "17ed88612429cab69d16886fd2660a4572bbfd75" }
+cgka-engine = { git = "https://github.com/marmot-protocol/mdk", rev = "17ed88612429cab69d16886fd2660a4572bbfd75" }
+cgka-traits = { git = "https://github.com/marmot-protocol/mdk", rev = "17ed88612429cab69d16886fd2660a4572bbfd75" }
+storage-sqlite = { git = "https://github.com/marmot-protocol/mdk", rev = "17ed88612429cab69d16886fd2660a4572bbfd75" }
+transport-nostr-peeler = { git = "https://github.com/marmot-protocol/mdk", rev = "17ed88612429cab69d16886fd2660a4572bbfd75" }
 # `sdk` is the adapter's only feature: `NostrSdkRelayClient`, MDK's classified
 # publish over a `nostr_sdk::Client` it is handed and never builds. Haven hands
 # it the publish client (`RelayManager::fanout_transport`, Security Rule 16).
-transport-nostr-adapter = { git = "https://github.com/marmot-protocol/mdk", rev = "fcc85edd8dbd07c8293c899ee52230f72c54c897", features = ["sdk"] }
+transport-nostr-adapter = { git = "https://github.com/marmot-protocol/mdk", rev = "17ed88612429cab69d16886fd2660a4572bbfd75", features = ["sdk"] }
 
 # Keyring (system credential store) — declared directly so `keyring_policy` and
 # the MLS storage layer (`nostr::mls::storage`) can provision the SQLCipher
@@ -91,29 +95,30 @@ keyring-core = "0.7"
 # SQLite for local storage (circles-v2.db, tiles-v2.db, and — via
 # storage-sqlite — the MLS session-v2.sqlite). libsqlite3-sys is a
 # `links = "sqlite3"` crate, so exactly ONE version may exist in the graph; it
-# comes from MDK's `[patch.crates-io]` git rev (SQLCipher 4.17, tracked
+# comes from MDK's `[patch.crates-io]` git rev (SQLCipher 4.20, tracked
 # exception T-LIBSQLITE-PATCH). The patch below only applies when this crate's
 # requirements name the exact patched versions, hence the `=` pins; every
 # Cargo root that builds haven-core repeats the `[patch]` (the roots are listed
 # in scripts/ci/mdk_pins.env), because a patch is never inherited through a
 # path dependency.
-rusqlite = { version = "=0.40.1", features = ["bundled-sqlcipher-vendored-openssl"] }
+rusqlite = { version = "=0.41.1", features = ["bundled-sqlcipher-vendored-openssl"] }
 
 # SQLCipher requires OpenSSL. For Android cross-compilation, we must bundle OpenSSL
 # since Android NDK doesn't include OpenSSL headers.
-libsqlite3-sys = { version = "=0.38.1", features = ["bundled-sqlcipher-vendored-openssl"] }
+libsqlite3-sys = { version = "=0.39.1", features = ["bundled-sqlcipher-vendored-openssl"] }
 
 # Async runtime (required by MDK)
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "net", "time"] }
 
-# `cgka_traits::peeler::TransportPeeler` is declared with `#[async_trait]`, so
-# Haven's own implementation of it (`nostr::mls::retention`) must desugar the
-# same way. Already resolved at 0.1.x through cgka-traits, so naming it here
-# unifies rather than widening the dependency graph (check_mdk_supply_chain.sh).
+# Haven's own async traits (`relay::fanout::FanoutSend`) and MDK's
+# (`cgka_traits::peeler::InboxSealer`, `TransportAdapter`) are declared with
+# `#[async_trait]`, and an implementation must desugar the same way. Already
+# resolved at 0.1.x through cgka-traits, so naming it here unifies rather than
+# widening the dependency graph (check_mdk_supply_chain.sh).
 async-trait = "0.1"
 
 # Nostr relay communication
-nostr-sdk = { version = "0.44", default-features = false, features = ["nip44", "nip59"] }
+nostr-sdk = { git = "https://github.com/nostrdevkit/nostr", rev = "4904ffb85f60178375a1dda659a61793f36f03b8" }
 
 # Blossom (BUD-02/BUD-11) profile-picture upload + download are hand-rolled over
 # `reqwest` directly (see `src/profile/blossom.rs`). The `nostr-blossom` crate
@@ -133,7 +138,7 @@ nostr-sdk = { version = "0.44", default-features = false, features = ["nip44", "
 reqwest = { version = "=0.12", default-features = false, features = ["rustls-tls", "stream"] }
 
 # URL parsing/validation for the Blossom upload server + picture-download paths.
-# Re-exported by `nostr` (`nostr::Url == url::Url`), declared directly so the
+# Re-exported by `nostr` (`nostr::prelude::Url == url::Url`), declared directly so the
 # profile module can name `url::Url` in its public signatures and Wave 3 (FFI)
 # can construct one. Unifies with nostr's `url` (2.5) — no new transitive stack,
 # no aws-lc.
@@ -144,15 +149,15 @@ futures = "0.3"
 
 # The server half of `relay::scripted_relay`, compiled only with `test-utils`
 # (never in a shipped build: that feature is a compile error without debug
-# assertions). Already in the graph at 0.26 through nostr-relay-pool's
-# async-wsocket: zero new crates.
-tokio-tungstenite = { version = "0.26", optional = true, default-features = false, features = ["handshake"] }
+# assertions). Already in the graph at 0.28 through nostr-sdk's async-wsocket
+# and transport-nostr-adapter: zero new crates.
+tokio-tungstenite = { version = "0.28", optional = true, default-features = false, features = ["handshake"] }
 
 # Unicode text handling for the member directory (`src/directory`): NFKD +
 # combining-mark detection for the search fold, grapheme-cluster segmentation
 # for the display sanitizer's length cap.
 #
-# `unicode-normalization` already resolves at 0.1.25 through `nostr 0.44.7`
+# `unicode-normalization` already resolves at 0.1.25 through `nostr`
 # (`cargo tree -i unicode-normalization`), so naming it here unifies rather than
 # widening the dependency graph — same posture as `hmac` / `async-trait`.
 #
@@ -182,8 +187,8 @@ rand = "0.8"
 sha2 = "0.10"
 # Keyed PRF for the profile-plane relay assignment (HMAC-SHA256 rendezvous
 # weights, `profile::assignment`). Already present transitively at 0.12.1 via
-# openmls_rust_crypto / hkdf / pbkdf2, so naming it here unifies rather than
-# widening the dependency graph (check_mdk_supply_chain.sh).
+# hkdf / marmot-pairing, so naming it here unifies rather than widening the
+# dependency graph (check_mdk_supply_chain.sh).
 hmac = "0.12"
 
 # NOTE: the direct `chacha20poly1305` dependency was removed in DM-2. Its only
@@ -191,8 +196,8 @@ hmac = "0.12"
 # (`nostr::mls::peek_crypto`), which the Dark Matter peeler's public
 # `peel_group_message` supersedes; that module is deleted. The kind-445
 # outer-layer AEAD now lives entirely inside `transport-nostr-peeler`, which
-# still pulls `chacha20poly1305` transitively on the workspace `0.10` line
-# (`cargo tree -i chacha20poly1305` must still show a single version).
+# pulls `chacha20poly1305` transitively on the workspace `0.10` line; OpenMLS's
+# crypto provider resolves 0.11 beside it.
 
 # Image processing (avatar pipeline: decode/strip/downscale/re-encode).
 #
@@ -227,10 +232,6 @@ tempfile = "3.10"
 # pipeline structurally strips all EXIF/GPS metadata (and as a positive
 # control that the crafted test input *does* carry EXIF before stripping).
 kamadak-exif = "0.5"
-# In-process Nostr relay for hermetic live-sync engine integration tests
-# (proves the persistent receive engine connects, subscribes, receives, routes,
-# and processes real `kind:445` events over a real socket). Dev-only.
-nostr-relay-builder = "0.44"
 # `#[tokio::test]` (the lib's tokio omits `macros`) + a publisher `Client` for
 # the live-sync engine integration test. `net`/`io-util` are for the catch-up
 # tests' TCP front doors (`ColdFirstConnect`): both reach the test binary anyway
@@ -249,24 +250,31 @@ tokio = { version = "1", features = [
     "io-util",
     "test-util",
 ] }
-nostr-sdk = { version = "0.44", default-features = false, features = ["nip44", "nip59"] }
+# In-process Nostr relay for hermetic live-sync engine integration tests
+# (proves the persistent receive engine connects, subscribes, receives, routes,
+# and processes real `kind:445` events over a real socket): nostr-sdk's
+# `local-relay`, and the `MemoryDatabase` a test shares with it to seed what a
+# relay would refuse over a socket. MDK's workspace already enables the feature,
+# so both are in the shipped graph: zero new crates. Dev-only.
+nostr-sdk = { git = "https://github.com/nostrdevkit/nostr", rev = "4904ffb85f60178375a1dda659a61793f36f03b8", features = ["local-relay"] }
+nostr-memory = { git = "https://github.com/nostrdevkit/nostr", rev = "4904ffb85f60178375a1dda659a61793f36f03b8" }
 # OpenMLS itself, for the tests that need what no MDK API exposes:
 # `ratchet_forward_distance_e2e` drives a group directly (the sender-ratchet
 # exhaustion boundary cannot be walked through the engine's send path, which
 # re-scans every retained message per send, so 1000 sends is quadratic, and no
 # MDK API exposes a signer), and the KeyPackage tests build packages off the
 # engine's path (`kp_pre_migration_profile`, `kp_lifecycle_e2e`,
-# `helpers/twin_key_packages.rs`). The exact fork rev and features MDK's
+# `helpers/twin_key_packages.rs`). The exact rev and features MDK's
 # workspace pins, so the dev graph stays ONE MLS universe with the engine's
 # (`check_lockfile_universe.sh`); dev-only, so it never ships.
-openmls = { git = "https://github.com/erskingardner/openmls.git", rev = "59e7d3b27a7e95237879dd5478de1fd90eff7ada", features = ["extensions-draft"] }
-openmls_rust_crypto = { git = "https://github.com/erskingardner/openmls.git", rev = "59e7d3b27a7e95237879dd5478de1fd90eff7ada" }
-openmls_basic_credential = { git = "https://github.com/erskingardner/openmls.git", rev = "59e7d3b27a7e95237879dd5478de1fd90eff7ada" }
+openmls = { git = "https://github.com/openmls/openmls.git", rev = "d8f4c85cd43e8ee62723e4ba1d28ec618dd90562", features = ["extensions-draft"] }
+openmls_rust_crypto = { git = "https://github.com/openmls/openmls.git", rev = "d8f4c85cd43e8ee62723e4ba1d28ec618dd90562", features = ["extensions-draft"] }
+openmls_basic_credential = { git = "https://github.com/openmls/openmls.git", rev = "d8f4c85cd43e8ee62723e4ba1d28ec618dd90562" }
 # A bare WebSocket relay for `relay_pool_expiry_drop_point`, which must serve an
-# expired event (NIP-40 relays and `nostr-relay-builder` refuse to). Already in
-# the graph at 0.26 via `nostr-relay-pool`'s async-wsocket: zero new crates.
+# expired event (NIP-40 relays and nostr-sdk's local relay refuse to). Already in
+# the graph at 0.28 via nostr-sdk's async-wsocket: zero new crates.
 # `handshake` is the server-side accept, declared rather than inherited.
-tokio-tungstenite = { version = "0.26", default-features = false, features = ["handshake"] }
+tokio-tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }
 # The relay-plane judge (`planes::judge`, the one policy every layer of the
 # relay-plane proof judges with). Dev-only, and only ever dev-only: the crate
 # also builds the recording wire proxy (`check_wire_proxy_test_only.sh` check 2).
@@ -274,12 +282,13 @@ haven-local-relay = { path = "../tooling/e2e/local-relay" }
 # Enable test-utils feature for integration tests
 haven-core = { path = ".", features = ["test-utils"] }
 
-# MDK's SQLCipher 4.17 amalgamation (`mdk/Cargo.toml` `[patch.crates-io]`),
-# repeated here because a git dependent never inherits its patches. Tracked
-# exception T-LIBSQLITE-PATCH; removed when a crates.io libsqlite3-sys carries
-# SQLCipher >= 4.17 and MDK drops its patch.
+# MDK's SQLCipher 4.20 amalgamation (`mdk/Cargo.toml` `[patch.crates-io]`),
+# repeated here because a git dependent never inherits its patches; without it
+# the same libsqlite3-sys version resolves from crates.io with SQLCipher 4.19.
+# Tracked exception T-LIBSQLITE-PATCH; removed when a crates.io libsqlite3-sys
+# carries SQLCipher >= 4.20 and MDK drops its patch.
 [patch.crates-io]
-libsqlite3-sys = { git = "https://github.com/rusqlite/rusqlite.git", rev = "5ae7fdf83085c595fd54f977b3a56ccacabaf16b" }
+libsqlite3-sys = { git = "https://github.com/rusqlite/rusqlite.git", rev = "0f1ab7393ae5d62d44a94a5a5107c00b23d4ed58" }
 
 # SQLCipher's C code and the MLS crypto would otherwise run at -O0 under every
 # test; haven-core itself stays at the dev opt-level, so coverage is unaffected.

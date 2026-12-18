@@ -3,8 +3,8 @@
 # macOS GitHub runners have no Linux Docker daemon, so the Android lane's
 # `dockurr/strfry` container cannot run there. This tiny standalone binary
 # provides an equivalent NIP-01 relay reachable at `ws://127.0.0.1:7777`,
-# built against the same `nostr` 0.44.x line the app uses (patch versions may
-# differ but the wire format is compatible), so there is no wire-format drift.
+# built against the same `nostr` git rev the app uses
+# (`scripts/ci/mdk_pins.env`), so there is no wire-format drift.
 # It is a separate Cargo project (NOT a member
 # of haven-core) so it never enters the app build or the release binary.
 [package]
@@ -48,8 +48,11 @@ name = "haven-fault-relay"
 path = "src/bin/fault_relay.rs"
 
 [dependencies]
-# Pinned to the 0.44 line to match the app's nostr 0.44.x wire format.
-nostr-relay-builder = "0.44"
+# The app's nostr rev: haven-core, the FFI crate and the soak rig take this
+# crate by path, and its relay types must be theirs. `local-relay` is the
+# in-process relay; `nostr-memory` is its store, named to share it.
+nostr-sdk = { git = "https://github.com/nostrdevkit/nostr", rev = "4904ffb85f60178375a1dda659a61793f36f03b8", features = ["local-relay"] }
+nostr-memory = { git = "https://github.com/nostrdevkit/nostr", rev = "4904ffb85f60178375a1dda659a61793f36f03b8" }
 tokio = { version = "1", features = [
   "rt-multi-thread",
   "macros",
@@ -59,9 +62,9 @@ tokio = { version = "1", features = [
   "io-util",
   "sync",
 ] }
-# Already in the dependency graph via nostr-relay-builder's async-wsocket, so
+# Already in the dependency graph via nostr-sdk's async-wsocket, so
 # naming them directly adds no new supply-chain surface.
-tokio-tungstenite = "0.26"
+tokio-tungstenite = "0.28"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
