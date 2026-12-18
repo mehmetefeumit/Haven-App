@@ -14,7 +14,8 @@
 #   5. Build verification— debug builds for every mobile target
 #
 # All E2E lanes run in PARALLEL (each `needs:` only rust, and every Android
-# lane also gradle-deps, the run's offline Gradle dependency set, which runs
+# lane also gradle-deps, the run's offline Gradle dependency set, and
+# relay-image, the run's one copy of the relay's Docker image, which both run
 # beside rust; the soak lane only rust-tooling, which writes its cache on main
 # and restores it everywhere), so PR wall-clock is bounded by the slowest lane,
 # not the sum. haven-core's suite gates no lane: it runs in rust-suite (stable,
@@ -134,6 +135,13 @@ jobs:
       actions: read
     uses: ./.github/workflows/android-gradle-deps.yml
 
+  # The relay's Docker image, pulled once for the run: every lane that starts
+  # a strfry relay needs it and loads its copy (relay-image.yml). Its failure
+  # skips them and reddens `verdict`.
+  relay-image:
+    name: Relay Image
+    uses: ./.github/workflows/relay-image.yml
+
   # ---------------------------------------------------------------------------
   # Stage 4 — end-to-end suites. Each lane boots the real app (Android AVD or
   # iOS simulator) against hermetic infrastructure (strfry relay, and a
@@ -175,7 +183,7 @@ jobs:
   # the rollback path unproven.
   e2e-android:
     name: E2E Core Flow (Android)
-    needs: [rust, gradle-deps]
+    needs: [rust, gradle-deps, relay-image]
     uses: ./.github/workflows/e2e-android.yml
 
   # Same core flow on a booted iOS simulator against a host-native relay
@@ -192,7 +200,7 @@ jobs:
   # alongside the poll path above.
   e2e-android-live-sync:
     name: E2E Core Flow (Android, live-sync)
-    needs: [rust, gradle-deps]
+    needs: [rust, gradle-deps, relay-image]
     uses: ./.github/workflows/e2e-android.yml
     with:
       live_sync: true
@@ -210,7 +218,7 @@ jobs:
   # relay per target.
   e2e-integration:
     name: E2E Integration Tests (Android)
-    needs: [rust, gradle-deps]
+    needs: [rust, gradle-deps, relay-image]
     uses: ./.github/workflows/e2e-integration.yml
 
   # Proves a user-customized relay set is honored, against TWO distinct
@@ -218,7 +226,7 @@ jobs:
   # from "published to default").
   e2e-relay-management:
     name: E2E Relay Management (Android)
-    needs: [rust, gradle-deps]
+    needs: [rust, gradle-deps, relay-image]
     uses: ./.github/workflows/e2e-relay-management.yml
 
   # Runtime proof of the Android background catch-up worker: cold isolate
@@ -229,7 +237,7 @@ jobs:
   # entry.
   e2e-background-catchup:
     name: E2E Background Catch-up (Android)
-    needs: [rust, gradle-deps]
+    needs: [rust, gradle-deps, relay-image]
     uses: ./.github/workflows/e2e-background-catchup.yml
 
   # Runtime proof that Android background sharing comes back with no UI launch
@@ -241,7 +249,7 @@ jobs:
   # needs both.
   e2e-android-resume:
     name: E2E Android Resume
-    needs: [rust, gradle-deps]
+    needs: [rust, gradle-deps, relay-image]
     uses: ./.github/workflows/e2e-android-resume.yml
 
   # Runtime proof that the Android foreground service actually PUBLISHES while
@@ -260,7 +268,7 @@ jobs:
   # deleted gate until 2026-09-09.
   e2e-fgs-publish:
     name: E2E FGS Publish (Android)
-    needs: [rust, gradle-deps]
+    needs: [rust, gradle-deps, relay-image]
     uses: ./.github/workflows/e2e-fgs-publish.yml
 
   # Runtime proof of the REAL location stack (backlog B3): no
@@ -272,7 +280,7 @@ jobs:
   # constant.
   e2e-real-gps:
     name: E2E Real GPS (Android)
-    needs: [rust, gradle-deps]
+    needs: [rust, gradle-deps, relay-image]
     uses: ./.github/workflows/e2e-real-gps.yml
 
   # Runtime proof that a +/-6h device wall-clock jump does not silently kill
@@ -284,7 +292,7 @@ jobs:
   # real rather than self-consistent.
   e2e-clock-skew:
     name: E2E Clock Skew (Android)
-    needs: [rust, gradle-deps]
+    needs: [rust, gradle-deps, relay-image]
     uses: ./.github/workflows/e2e-clock-skew.yml
 
   # Runtime proof that a ROTATED KeyPackage still works for somebody ELSE.
@@ -301,7 +309,7 @@ jobs:
   # is exactly what a "did the Add succeed" check would miss.
   e2e-kp-rotation:
     name: E2E KeyPackage Rotation (Android)
-    needs: [rust, gradle-deps]
+    needs: [rust, gradle-deps, relay-image]
     uses: ./.github/workflows/e2e-kp-rotation.yml
 
   # The iOS twin of the lane above (backlog B4): `simctl privacy grant location`
@@ -326,7 +334,7 @@ jobs:
   # workflow header.
   e2e-location-provider-toggle:
     name: E2E Location Provider Toggle (Android)
-    needs: [rust, gradle-deps]
+    needs: [rust, gradle-deps, relay-image]
     uses: ./.github/workflows/e2e-location-provider-toggle.yml
 
   # Runtime proof that revoking the APP's location permission mid-session
@@ -341,7 +349,7 @@ jobs:
   # also covers the per-circle scheduler the app-side checks cannot see.
   e2e-permission-revocation:
     name: E2E Permission Revocation (Android)
-    needs: [rust, gradle-deps]
+    needs: [rust, gradle-deps, relay-image]
     uses: ./.github/workflows/e2e-permission-revocation.yml
 
   # iOS CoreLocation authorization tiers (backlog B7): the same drive target run
@@ -407,7 +415,7 @@ jobs:
   # restarts an engine torn down by `_onStreamClosed`.
   e2e-network-reconnect:
     name: E2E Network Reconnect (Android)
-    needs: [rust, gradle-deps]
+    needs: [rust, gradle-deps, relay-image]
     uses: ./.github/workflows/e2e-network-reconnect.yml
 
   # The public-profile flow (kind-0 + Blossom photo) on BOTH platforms:
@@ -418,7 +426,7 @@ jobs:
   # A release gate job (scripts/ci/check_ci_verdict.sh).
   e2e-profile:
     name: E2E Public Profile (Android + iOS)
-    needs: [rust, gradle-deps]
+    needs: [rust, gradle-deps, relay-image]
     uses: ./.github/workflows/e2e-profile.yml
 
   # The Tier-1 soak rig: several whole Haven devices in ONE process against
@@ -470,6 +478,7 @@ jobs:
       - guards
       - localization
       - gradle-deps
+      - relay-image
       - launch-gate-android
       - launch-gate-ios
       - e2e-android
@@ -499,7 +508,7 @@ jobs:
       contents: read
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           sparse-checkout: scripts/ci
 

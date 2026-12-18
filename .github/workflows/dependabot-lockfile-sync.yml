@@ -74,13 +74,15 @@ jobs:
     steps:
       # The branch head, not the merge commit: the re-lock is committed onto it.
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
 
       - name: Re-lock
         id: relock
@@ -100,7 +102,7 @@ jobs:
 
       - name: Upload the re-locked lockfiles
         if: ${{ steps.relock.outputs.changed == 'true' }}
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: relocked-cargo-lockfiles
           path: ${{ runner.temp }}/relocked
@@ -129,14 +131,14 @@ jobs:
       # The base, not the head: the code that holds the write token is code
       # main reviewed, whatever the branch carries.
       - name: Checkout the script
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.pull_request.base.sha }}
           persist-credentials: false
           sparse-checkout: scripts/ci
 
       - name: Download the re-locked lockfiles
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: relocked-cargo-lockfiles
           path: ${{ runner.temp }}/relocked
