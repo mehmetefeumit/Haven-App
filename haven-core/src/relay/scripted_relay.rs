@@ -2,7 +2,7 @@
 //! and every published event with the verdict a test scripted for it.
 //!
 //! Compiled only with `test-utils`. It exists for the forged-event tests: a
-//! NIP-01 relay, and `nostr-relay-builder`'s, will neither serve two events
+//! NIP-01 relay, and nostr-sdk's local relay, will neither serve two events
 //! under one id nor send an `EVENT` under a subscription the client never
 //! opened, and a relay that lies about an event needs both. The fanout
 //! transport's tests need what a real relay also will not do on request: keep
@@ -394,10 +394,8 @@ impl Script {
             .iter()
         {
             let coordinate = |e: &Event| {
-                (e.kind.is_replaceable() || e.kind.is_addressable()).then(|| {
-                    let d = e.tags.identifier().map(str::to_owned);
-                    (e.kind, e.pubkey, d)
-                })
+                (e.kind.is_replaceable() || e.kind.is_addressable())
+                    .then(|| (e.kind, e.pubkey, e.tags.identifier()))
             };
             match coordinate(event).and_then(|at| {
                 newest
