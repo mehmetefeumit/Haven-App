@@ -32,7 +32,7 @@
 
 use std::sync::Arc;
 
-use nostr::prelude::{Keys, SecretKey};
+use nostr::prelude::{FinalizeEvent, Keys, SecretKey};
 use zeroize::Zeroizing;
 
 use cgka_engine::account_identity_proof::{
@@ -121,7 +121,7 @@ impl AccountIdentityProofSigner for HavenIdentityProofSigner {
             .signing_keys()
             .map_err(|e| format!("proof signer key error: {e}"))?;
         let signed = unsigned
-            .sign_with_keys(&keys)
+            .finalize(&keys)
             .map_err(|e| format!("signing account identity proof failed: {e}"))?;
 
         // Re-validate against the request: this checks the signer == account
@@ -135,8 +135,7 @@ impl AccountIdentityProofSigner for HavenIdentityProofSigner {
 mod tests {
     use super::*;
     use cgka_traits::group::ProtocolProfile;
-    use nostr::prelude::PublicKey;
-    use nostr::secp256k1::schnorr::Signature;
+    use nostr::prelude::{PublicKey, Signature};
 
     /// The Marmot mandatory ciphersuite id (`0x0001`) and its Ed25519 signature
     /// scheme (`0x0807`). Named as raw `u16`s here so the test does not need a
@@ -186,11 +185,10 @@ mod tests {
         let sig = HavenIdentityProofSigner::new(&keys)
             .sign_account_identity_proof(&request)
             .expect("a request for our own identity must sign");
-        let message = nostr::secp256k1::Message::from_digest(id);
-        nostr::SECP256K1
+        secp256k1::Secp256k1::verification_only()
             .verify_schnorr(
-                &Signature::from_slice(&sig).expect("64-byte signature"),
-                &message,
+                &secp256k1::schnorr::Signature::from_byte_array(sig),
+                &id,
                 &keys.public_key().xonly().expect("x-only key"),
             )
             .expect("Haven's signature verifies over the spec's event id");
@@ -207,8 +205,11 @@ mod tests {
             .expect("a request for our own identity must sign");
 
         // The returned 64 bytes are a valid Schnorr signature over the canonical
-        // proof-event id (the signer re-verified before returning).
-        assert!(Signature::from_slice(&sig_bytes).is_ok());
+        // proof-event id: attaching them to that event verifies both.
+        let proof = request.proof_event().expect("the canonical event builds");
+        assert!(proof
+            .add_signature(Signature::from_byte_array(sig_bytes))
+            .is_ok());
     }
 
     #[test]

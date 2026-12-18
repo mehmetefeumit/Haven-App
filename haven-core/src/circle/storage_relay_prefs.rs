@@ -1888,11 +1888,11 @@ mod tests {
 
     #[test]
     fn published_event_round_trip() {
-        use nostr::prelude::Keys;
+        use nostr::prelude::{FinalizeEvent, Keys};
         let storage = make_storage();
         let keys = Keys::generate();
         let event = nostr::prelude::EventBuilder::new(nostr::prelude::Kind::InboxRelays, "")
-            .sign_with_keys(&keys)
+            .finalize(&keys)
             .unwrap();
         storage
             .record_published_event(10050, "", &event.id, &keys.public_key(), 1_000)
@@ -1906,7 +1906,7 @@ mod tests {
 
         // Re-record with newer timestamp must overwrite, not duplicate.
         let event2 = nostr::prelude::EventBuilder::new(nostr::prelude::Kind::InboxRelays, "")
-            .sign_with_keys(&keys)
+            .finalize(&keys)
             .unwrap();
         storage
             .record_published_event(10050, "", &event2.id, &keys.public_key(), 2_000)
@@ -1937,13 +1937,13 @@ mod tests {
         // recorded) must not regress the stored event_id. Otherwise a
         // future NIP-09 deletion would reference the older event_id and
         // fail to retract the newer one from cooperative relays.
-        use nostr::prelude::Keys;
+        use nostr::prelude::{FinalizeEvent, Keys};
         let storage = make_storage();
         let keys = Keys::generate();
 
         // First record: newer publication.
         let newer = nostr::prelude::EventBuilder::new(nostr::prelude::Kind::InboxRelays, "")
-            .sign_with_keys(&keys)
+            .finalize(&keys)
             .unwrap();
         storage
             .record_published_event(10050, "", &newer.id, &keys.public_key(), 2_000)
@@ -1951,7 +1951,7 @@ mod tests {
 
         // Late callback for an older publication tries to overwrite.
         let older = nostr::prelude::EventBuilder::new(nostr::prelude::Kind::InboxRelays, "")
-            .sign_with_keys(&keys)
+            .finalize(&keys)
             .unwrap();
         storage
             .record_published_event(10050, "", &older.id, &keys.public_key(), 500)

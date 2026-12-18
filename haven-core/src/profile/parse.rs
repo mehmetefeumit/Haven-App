@@ -79,13 +79,13 @@ fn replaces(candidate: &Event, current: &Event) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nostr::prelude::{EventBuilder, Keys, Tag, Timestamp};
+    use nostr::prelude::{EventBuilder, FinalizeEvent, Keys, Tag, Timestamp};
 
     /// Builds a signed kind-0 event with an explicit `created_at`.
     fn kind0(keys: &Keys, content: &str, created_at: u64) -> Event {
         EventBuilder::new(Kind::Metadata, content)
             .custom_created_at(Timestamp::from(created_at))
-            .sign_with_keys(keys)
+            .finalize(keys)
             .expect("sign kind0")
     }
 
@@ -157,8 +157,8 @@ mod tests {
     fn wrong_kind_dropped() {
         let keys = Keys::generate();
         // A non-metadata event from the same author is ignored.
-        let note = EventBuilder::text_note("hello")
-            .sign_with_keys(&keys)
+        let note = EventBuilder::new(Kind::TextNote, "hello")
+            .finalize(&keys)
             .expect("sign note");
         let (state, _, _) = parse_newest_metadata(&[note], &keys.public_key());
         assert_eq!(state, ProfileState::Unknown);
@@ -179,8 +179,8 @@ mod tests {
         // parses to metadata from its content, ignoring tags.
         let keys = Keys::generate();
         let ev = EventBuilder::new(Kind::Metadata, r#"{"name":"tagged"}"#)
-            .tag(Tag::alt("ignored"))
-            .sign_with_keys(&keys)
+            .tag(Tag::custom("alt", ["ignored"]))
+            .finalize(&keys)
             .expect("sign");
         let (state, md, _) = parse_newest_metadata(&[ev], &keys.public_key());
         assert_eq!(state, ProfileState::Known);

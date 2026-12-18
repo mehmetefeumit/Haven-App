@@ -4,29 +4,10 @@
 //! correlation between events. This module provides secure key generation
 //! and signing with automatic zeroization of secret material.
 
-use std::sync::LazyLock;
-
-use nostr::secp256k1::{rand::rngs::OsRng, Keypair, Message, Secp256k1, SecretKey};
+use nostr::prelude::{Keys, SecretKey};
 use zeroize::ZeroizeOnDrop;
 
 use crate::nostr::error::{NostrError, Result};
-
-/// Global secp256k1 context for cryptographic operations.
-///
-/// Creating a `Secp256k1` context is expensive as it precomputes tables
-/// for signing and verification. This shared context is initialized once
-/// and reused across all operations.
-///
-/// # Thread Safety
-///
-/// The `Secp256k1` context is `Send + Sync`, making it safe to share
-/// across threads.
-///
-/// # Performance
-///
-/// Reusing this context avoids the overhead of creating new precomputation
-/// tables for each cryptographic operation.
-pub static SECP: LazyLock<Secp256k1<nostr::secp256k1::All>> = LazyLock::new(Secp256k1::new);
 
 /// An ephemeral keypair for signing a single Nostr event.
 ///
@@ -65,16 +46,11 @@ impl EphemeralKeypair {
     /// Uses the operating system's secure random number generator.
     #[must_use]
     pub fn generate() -> Self {
-        let keypair = Keypair::new(&SECP, &mut OsRng);
-
-        // Extract and store the secret key bytes for proper zeroization
-        let secret_bytes = keypair.secret_key().secret_bytes();
-        let (public_key, _parity) = keypair.x_only_public_key();
-        let pubkey_bytes = public_key.serialize();
+        let keys = Keys::generate();
 
         Self {
-            secret_bytes,
-            pubkey_bytes,
+            secret_bytes: keys.secret_key().to_secret_bytes(),
+            pubkey_bytes: keys.public_key().to_bytes(),
         }
     }
 
@@ -100,9 +76,7 @@ impl EphemeralKeypair {
     pub fn from_bytes(secret_bytes: [u8; 32]) -> Result<Self> {
         let secret_key = SecretKey::from_slice(&secret_bytes)
             .map_err(|e| NostrError::KeyDerivation(e.to_string()))?;
-        let keypair = Keypair::from_secret_key(&SECP, &secret_key);
-        let (public_key, _parity) = keypair.x_only_public_key();
-        let pubkey_bytes = public_key.serialize();
+        let pubkey_bytes = Keys::new(secret_key).public_key().to_bytes();
 
         Ok(Self {
             secret_bytes,
@@ -140,25 +114,11 @@ impl EphemeralKeypair {
     ///
     /// Returns an error if signing fails.
     pub fn sign(&self, message_hash: &[u8; 32]) -> Result<String> {
-        use zeroize::Zeroize;
+        // `SecretKey` and `Keys` overwrite their copies of the key on drop.
+        let secret_key = SecretKey::from_slice(&self.secret_bytes)
+            .map_err(|e| NostrError::Signing(e.to_string()))?;
 
-        // Create a copy of secret bytes for reconstruction (will be zeroized)
-        let mut secret_bytes_copy = self.secret_bytes;
-
-        // Reconstruct keypair from stored secret bytes
-        let result = (|| {
-            let secret_key = SecretKey::from_slice(&secret_bytes_copy)
-                .map_err(|e| NostrError::Signing(e.to_string()))?;
-            let keypair = Keypair::from_secret_key(&SECP, &secret_key);
-            let message = Message::from_digest(*message_hash);
-            let signature = SECP.sign_schnorr(&message, &keypair);
-            Ok(hex::encode(signature.serialize()))
-        })();
-
-        // Zeroize the temporary copy regardless of success/failure
-        secret_bytes_copy.zeroize();
-
-        result
+        Ok(Keys::new(secret_key).sign_schnorr(message_hash).to_hex())
     }
 }
 

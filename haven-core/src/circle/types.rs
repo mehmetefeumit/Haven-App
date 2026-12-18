@@ -1071,10 +1071,11 @@ mod tests {
 
     #[test]
     fn member_key_package_debug_redacts_the_event_and_relays() {
+        use nostr::prelude::FinalizeEvent;
         let keys = nostr::prelude::Keys::generate();
         let signed_event =
             nostr::prelude::EventBuilder::new(nostr::prelude::Kind::Custom(443), "test-content")
-                .sign_with_keys(&keys)
+                .finalize(&keys)
                 .unwrap();
 
         let mkp = MemberKeyPackage {
@@ -1124,12 +1125,13 @@ mod tests {
 
     #[test]
     fn gift_wrapped_welcome_debug_redacts_recipient_and_event() {
+        use nostr::prelude::FinalizeEvent;
         let keys = nostr::prelude::Keys::generate();
         let signed_event = nostr::prelude::EventBuilder::new(
             nostr::prelude::Kind::Custom(1059),
             "wrapped-content",
         )
-        .sign_with_keys(&keys)
+        .finalize(&keys)
         .unwrap();
 
         let gww = GiftWrappedWelcome {
