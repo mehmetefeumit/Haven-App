@@ -1,0 +1,48 @@
+# TEMPORARY — phase 4 canary (docs/CI_RESTRUCTURE_PLAN.md A.2): can a re-run
+# of failed jobs read an artifact attempt 1 uploaded from a job that is not
+# re-run? `consume` fails on attempt 1 by design after proving the download;
+# a re-run of failed jobs then shows whether attempt 2 still finds it.
+# Deleted before phase 4's first step closes.
+name: Phase 4 canary
+on:
+  push:
+    branches: [claude/ci-phase4-android-lanes]
+    paths: [.github/workflows/zz-phase4-canary.yml]
+permissions:
+  contents: read
+jobs:
+  produce:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      sha: ${{ steps.mk.outputs.sha }}
+    steps:
+      - id: mk
+        run: |
+          mkdir -p out
+          head -c 4096 /dev/urandom > out/blob.bin
+          echo "attempt=${GITHUB_RUN_ATTEMPT}" > out/made.txt
+          echo "sha=$(sha256sum out/blob.bin | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: canary-blob
+          path: out/
+          retention-days: 1
+  consume:
+    needs: produce
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: canary-blob
+          path: in/
+      - name: Compare with the producer's digest (a job output)
+        env:
+          WANT: ${{ needs.produce.outputs.sha }}
+        run: |
+          got="$(sha256sum in/blob.bin | cut -d' ' -f1)"
+          echo "consumer attempt ${GITHUB_RUN_ATTEMPT}; producer $(cat in/made.txt); digest match: $([ "$got" = "$WANT" ] && echo yes || echo no)"
+          [ "$got" = "$WANT" ]
+      - name: Fail on attempt 1 only, so a re-run of failed jobs re-runs this job alone
+        run: '[ "${GITHUB_RUN_ATTEMPT}" -gt 1 ]'
