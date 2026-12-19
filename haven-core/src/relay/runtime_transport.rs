@@ -12,10 +12,11 @@
 //! its future is dropped half way, too.
 //!
 //! No client is built here and none is given a signer: sends go out on the
-//! publish client this module is handed, which answers no NIP-42 challenge, and
-//! an `auth-required:` resend goes through [`super::identity`] on a connection
-//! of its own (Security Rule 16). Every event is held to `Event::verify()`
-//! before it is written ([`Checked`]).
+//! publish client this module is handed, which answers no NIP-42 challenge,
+//! and nothing is sent again as the identity: `auth-required:` is that relay's
+//! final refusal (owner-directed 2026-12-19, tracker T-AUTH-TERMINAL; Security
+//! Rule 16). Every event is held to `Event::verify()` before it is written
+//! ([`Checked`]).
 //!
 //! Nothing here formats a relay URL, an id or anything a relay wrote: a relay's
 //! `OK` text is read once, by [`read_ok`], and dropped there, and every reason
@@ -23,7 +24,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::future::IntoFuture;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
@@ -42,7 +43,10 @@ use cgka_traits::{
 };
 use futures::future::{join_all, FusedFuture};
 use futures::FutureExt;
-use marmot_session::{MissingInboxRouteCause, TransportRoutingError, TransportRoutingPolicy};
+use marmot_session::{
+    KeyPackagePublishError, KeyPackagePublishReceipt, MissingInboxRouteCause,
+    TransportRoutingError, TransportRoutingPolicy,
+};
 use nostr::message::MachineReadablePrefix;
 use nostr::prelude::{Event, EventId, Kind, RelayUrl};
 use nostr_sdk::prelude::{Client, Relay};
@@ -51,15 +55,12 @@ use tokio::sync::watch;
 use transport_nostr_peeler::NostrTransportEvent;
 
 use super::clock_skew::{classify_clock_refusal, on_this_clock, DeviceClockComplaint};
-use super::identity::{auth_send_ceiling, send_signed_once_authenticated, AuthSendOutcome};
 use super::live_sync::repair::redial_delay;
 use super::manager::{
-    foreign_relay_dialable, fresh_publish_target, write_event, Written, AUTH_RETRY_ACK,
-    CONNECTION_TIMEOUT, LOCATION_ACK_WINDOW,
+    foreign_relay_dialable, fresh_publish_target, write_event, Written, CONNECTION_TIMEOUT,
+    LOCATION_ACK_WINDOW,
 };
-use super::nip42::Nip42Signer;
 use super::url_norm::may_dial;
-use super::RELAY_EVENT_CAP;
 
 // ── What a hold may send ─────────────────────────────────────────────────────
 
@@ -88,6 +89,61 @@ pub enum DriveMode {
 const CLOSED: u8 = 0;
 const FINISH_ONLY: u8 = 1;
 const FULL: u8 = 2;
+const BACKGROUND: u8 = 3;
+
+/// What a background hold may send, as its plane read it (owner-directed
+/// 2026-12-19).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BackgroundSends {
+    /// Haven would be allowed to restart sharing by itself.
+    pub permitted: bool,
+    /// How long the operating system leaves the plane, from the hold's start;
+    /// `None` where no window applies.
+    pub window: Option<Duration>,
+    /// [`SendsLatch::epoch`], read before `permitted` was: a latch that lands
+    /// after the read cuts the hold, however long it waited for the host.
+    pub epoch: u64,
+}
+
+/// Ends every background hold's sends.
+///
+/// The user turned background sharing off, answered "Not now", came back to
+/// the app, or the operating system's window ended. One per process, so a
+/// latch that lands while no session is installed still counts against every
+/// token read before it.
+#[derive(Default)]
+pub struct SendsLatch(AtomicU64);
+
+impl SendsLatch {
+    /// Cuts every hold whose token was read before this call.
+    pub fn end(&self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// The token a plane reads before its permission.
+    #[must_use]
+    pub fn epoch(&self) -> u64 {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+/// A background hold's [`BackgroundSends`], its window as an instant.
+#[derive(Clone, Copy)]
+struct Window {
+    permitted: bool,
+    epoch: u64,
+    ends_at: Option<Duration>,
+}
+
+/// How a commit was let go during the hold in progress.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LetGo {
+    /// By a [`DriveMode::Full`] answer: written even if the hold is cut before
+    /// its send.
+    Admitted,
+    /// Found already sent: the same bytes again, while the hold is not cut.
+    Resend,
+}
 
 /// What the relays answered during one hold: fieldless facts only, so a typed
 /// outcome can be built from it and no error string is ever inspected
@@ -116,23 +172,6 @@ pub struct CallTally {
     pub clock: Option<DeviceClockComplaint>,
 }
 
-/// One request's anonymous attempts of a location, counted until they end or
-/// are dropped: the send's one authenticated resend waits for them all.
-struct InFlight<'a>(&'a LocationSend);
-
-impl<'a> InFlight<'a> {
-    fn begin(send: &'a LocationSend) -> Self {
-        send.in_flight.0.send_modify(|count| *count += 1);
-        Self(send)
-    }
-}
-
-impl Drop for InFlight<'_> {
-    fn drop(&mut self) {
-        self.0.in_flight.0.send_modify(|count| *count -= 1);
-    }
-}
-
 /// One location send in progress: what its relays share.
 pub(crate) struct LocationSend {
     /// The circle's transport group id.
@@ -140,41 +179,55 @@ pub(crate) struct LocationSend {
     /// A relay acknowledged it: the half that says so, and the half each
     /// waiter reads through.
     accepted: (watch::Sender<bool>, watch::Receiver<bool>),
-    /// How many of its anonymous attempts have not ended, likewise.
-    in_flight: (watch::Sender<usize>, watch::Receiver<usize>),
-    /// The one authenticated resend of it has been claimed.
-    resent: AtomicBool,
 }
 
 /// What the hold in progress may put on the wire. One per session, shared by
 /// the host, the adapter, the routing policy and [`OneRelay`].
 ///
 /// It starts closed, and closed nothing is written to any relay: the host
-/// opens it for each hold ([`set`](Self::set)) and closes it when the session
+/// opens it for each hold ([`set`](Self::set),
+/// [`set_background`](Self::set_background)) and closes it when the session
 /// stops ([`close`](Self::close)).
 pub struct PublishGate {
     state: AtomicU8,
     maintenance: AtomicBool,
-    hold_replacement: AtomicBool,
+    background: Mutex<Option<Window>>,
+    latch: Arc<SendsLatch>,
+    uptime: Arc<dyn MonotonicClock>,
     location: Mutex<Option<Arc<LocationSend>>>,
-    /// Commits a `FinishOnly` hold found already sent, before the attempt in
-    /// progress was marked on their record.
-    resendable: Mutex<HashSet<MessageId>>,
+    /// Commits this hold has let go, before the attempt in progress was
+    /// marked on their record.
+    cleared: Mutex<HashMap<MessageId, LetGo>>,
     /// Commits known to remove a member that their record does not say so of.
     removals: Mutex<HashSet<MessageId>>,
     tally: Mutex<CallTally>,
 }
 
+/// The room a background hold must have left to begin a first transmission:
+/// one change attempt, the longest single send.
+pub(crate) const FIRST_SEND_ROOM: Duration =
+    CHANGE_BUDGET.dial.saturating_add(CHANGE_BUDGET.answer);
+const _: () = assert!(
+    FIRST_SEND_ROOM.as_millis()
+        >= LOCATION_BUDGET
+            .dial
+            .saturating_add(LOCATION_BUDGET.answer)
+            .as_millis()
+);
+
 impl PublishGate {
-    /// A gate through which nothing passes yet.
+    /// A gate through which nothing passes yet. `uptime` measures a
+    /// background hold's window and `latch` is the process's.
     #[must_use]
-    pub fn closed() -> Arc<Self> {
+    pub fn closed(uptime: Arc<dyn MonotonicClock>, latch: Arc<SendsLatch>) -> Arc<Self> {
         Arc::new(Self {
             state: AtomicU8::new(CLOSED),
             maintenance: AtomicBool::new(false),
-            hold_replacement: AtomicBool::new(false),
+            background: Mutex::new(None),
+            latch,
+            uptime,
             location: Mutex::new(None),
-            resendable: Mutex::new(HashSet::new()),
+            cleared: Mutex::new(HashMap::new()),
             removals: Mutex::new(HashSet::new()),
             tally: Mutex::new(CallTally::default()),
         })
@@ -188,6 +241,19 @@ impl PublishGate {
         });
     }
 
+    /// Opens the gate for a background hold, and starts its tally. What it
+    /// may send is decided at every call ([`mode`](Self::mode)).
+    pub fn set_background(&self, sends: BackgroundSends) {
+        *locked(&self.background) = Some(Window {
+            permitted: sends.permitted,
+            epoch: sends.epoch,
+            ends_at: sends
+                .window
+                .map(|window| self.uptime.elapsed().saturating_add(window)),
+        });
+        self.begin(BACKGROUND);
+    }
+
     /// Closes the gate: the session has stopped, and nothing is written to a
     /// relay until a hold opens it again.
     pub fn close(&self) {
@@ -196,59 +262,75 @@ impl PublishGate {
 
     fn begin(&self, state: u8) {
         self.state.store(state, Ordering::SeqCst);
-        locked(&self.resendable).clear();
+        locked(&self.cleared).clear();
         *locked(&self.tally) = CallTally::default();
     }
 
-    /// The mode of the hold in progress; `None` while the gate is closed.
+    /// The mode of the hold in progress, read anew at every call; `None` while
+    /// the gate is closed.
+    ///
+    /// A background hold is [`DriveMode::Full`] only while it is permitted,
+    /// not cut by the latch, and has [`FIRST_SEND_ROOM`] left of its window;
+    /// otherwise it receives and re-sends as a receive-only hold does.
     #[must_use]
     pub fn mode(&self) -> Option<DriveMode> {
         match self.state.load(Ordering::SeqCst) {
             FULL => Some(DriveMode::Full),
             FINISH_ONLY => Some(DriveMode::FinishOnly),
+            BACKGROUND => Some(if self.background_may_send() {
+                DriveMode::Full
+            } else {
+                DriveMode::FinishOnly
+            }),
             _ => None,
         }
     }
 
+    fn background_may_send(&self) -> bool {
+        let Some(window) = *locked(&self.background) else {
+            return false;
+        };
+        window.permitted
+            && window.epoch == self.latch.epoch()
+            && window.ends_at.is_none_or(|ends_at| {
+                ends_at.saturating_sub(self.uptime.elapsed()) >= FIRST_SEND_ROOM
+            })
+    }
+
+    /// Whether the background hold in progress has been cut by the latch,
+    /// permitted or not: it then sends nothing it had not let go already.
+    #[must_use]
+    pub fn cut_short(&self) -> bool {
+        self.state.load(Ordering::SeqCst) == BACKGROUND
+            && locked(&self.background).is_none_or(|window| window.epoch != self.latch.epoch())
+    }
+
     /// Lets a maintenance pass publish `KeyPackage`s until the permit is
     /// dropped. `None` unless the hold is [`DriveMode::Full`].
-    /// `hold_replacement` is what [`hold_replacement`](Self::hold_replacement)
-    /// answers meanwhile.
     #[must_use]
-    pub fn open_for_pass(self: &Arc<Self>, hold_replacement: bool) -> Option<PassPermit> {
+    pub fn open_for_pass(self: &Arc<Self>) -> Option<PassPermit> {
         (self.mode() == Some(DriveMode::Full)).then(|| {
-            self.hold_replacement
-                .store(hold_replacement, Ordering::SeqCst);
             self.maintenance.store(true, Ordering::SeqCst);
             PassPermit(Arc::clone(self))
         })
     }
 
     /// Whether a `KeyPackage` may be published now: only inside a maintenance
-    /// pass of a [`DriveMode::Full`] hold.
+    /// pass while the hold is [`DriveMode::Full`].
     #[must_use]
     pub fn key_packages_may_publish(&self) -> bool {
         self.mode() == Some(DriveMode::Full) && self.maintenance.load(Ordering::SeqCst)
     }
 
-    /// Whether the pass in progress asked for `KeyPackage` replacement to
-    /// wait.
-    #[must_use]
-    pub fn hold_replacement(&self) -> bool {
-        self.hold_replacement.load(Ordering::SeqCst)
-    }
-
     /// Marks the location send about to be made for the circle whose
     /// transport group id is `circle`, until the permit is dropped: every
     /// relay of the circle is then asked for its own answer, and its relays
-    /// share what the send's quorum and its one authenticated resend need.
+    /// share what the send's quorum needs.
     #[must_use]
     pub fn location_send(self: &Arc<Self>, circle: Vec<u8>) -> LocationPermit {
         *locked(&self.location) = Some(Arc::new(LocationSend {
             circle,
             accepted: watch::channel(false),
-            in_flight: watch::channel(0),
-            resent: AtomicBool::new(false),
         }));
         LocationPermit(Arc::clone(self))
     }
@@ -281,6 +363,14 @@ impl PublishGate {
     fn note(&self, fact: impl FnOnce(&mut CallTally)) {
         fact(&mut locked(&self.tally));
     }
+
+    fn clear(&self, commit: &MessageId, how: LetGo) {
+        locked(&self.cleared).insert(commit.clone(), how);
+    }
+
+    fn cleared(&self, commit: &MessageId) -> Option<LetGo> {
+        locked(&self.cleared).get(commit).copied()
+    }
 }
 
 /// A poisoned lock still holds what was last written to it, and every value
@@ -296,7 +386,6 @@ pub struct PassPermit(Arc<PublishGate>);
 impl Drop for PassPermit {
     fn drop(&mut self) {
         self.0.maintenance.store(false, Ordering::SeqCst);
-        self.0.hold_replacement.store(false, Ordering::SeqCst);
     }
 }
 
@@ -363,8 +452,6 @@ pub(crate) enum Unsent {
     Declined,
     /// Past the instant a send of it could still be of use.
     Expired,
-    /// A Welcome larger than Haven sends.
-    TooLarge,
 }
 
 /// One relay's answer to one `EVENT`.
@@ -385,9 +472,6 @@ pub(crate) enum Answer {
     Unclear { clock: Option<DeviceClockComplaint> },
     /// The frame may have been written, and no `OK` for it was read.
     Unanswered,
-    /// The relay asked for authentication and the resend as the identity
-    /// could not be made: it is still owed the event.
-    Owed,
     /// No frame was written.
     NotSent(Unsent),
 }
@@ -447,8 +531,6 @@ const RETRY_MAX: Duration = Duration::from_hours(1);
 /// wait: devices a relay limited at one moment must not all return at one
 /// moment.
 fn retry_delay(backoff: Backoff, calls: u32, seed: u64) -> Duration {
-    let doubling =
-        |base: Duration, doublings: u32| base.saturating_mul(1 << doublings.min(7)).min(RETRY_MAX);
     match backoff {
         Backoff::Ambiguous => doubling(AMBIGUOUS_RETRY_BASE, calls.saturating_sub(1)),
         Backoff::Unreachable if calls <= UNAVAILABLE_PROMPT_CALLS => UNAVAILABLE_RETRY,
@@ -463,6 +545,33 @@ fn retry_delay(backoff: Backoff, calls: u32, seed: u64) -> Duration {
                 .min(RETRY_MAX)
         }
     }
+}
+
+fn doubling(base: Duration, doublings: u32) -> Duration {
+    base.saturating_mul(1 << doublings.min(7)).min(RETRY_MAX)
+}
+
+/// A relay that refused an event `auth-required:`. On an anonymous connection
+/// that is final (T-AUTH-TERMINAL), so an engine-staged commit is not sent to
+/// it again until [`retest_at`](Self::retest_at) (T-AUTH-WALL).
+#[derive(Clone, Copy)]
+struct AuthWall {
+    /// The monotonic instant from which the relay is tried again.
+    retest_at: Duration,
+    /// Refusals in a row, each doubling the wait.
+    walls: u32,
+}
+
+/// Whether an engine-staged commit may be sent to a relay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Wall {
+    /// The relay has not refused for authentication since it last took an
+    /// event or refused one for another reason.
+    Open,
+    /// It has, and its re-test is not due.
+    Walled,
+    /// It has, and its re-test is due.
+    Due,
 }
 
 /// What [`OneRelay`] remembers of one relay; memory only, and no field of it
@@ -483,6 +592,8 @@ struct RelayState {
     tried: HashSet<EventId>,
     /// When a dial last failed.
     dial_failed: Option<Duration>,
+    /// Memory only: the first send after a restart learns it again.
+    auth_wall: Option<AuthWall>,
 }
 
 /// The one bounded single-relay send, over the publish client.
@@ -490,7 +601,6 @@ struct RelayState {
 /// **No `Debug`**: the client's own names every relay.
 pub struct OneRelay {
     client: Client,
-    signer: Option<Arc<Nip42Signer>>,
     gate: Arc<PublishGate>,
     wall: Arc<dyn WallClock>,
     uptime: Arc<dyn MonotonicClock>,
@@ -512,14 +622,12 @@ async fn quorum_met(send: Option<&LocationSend>, grace: Duration) {
 impl OneRelay {
     fn new(
         client: Client,
-        signer: Option<Arc<Nip42Signer>>,
         gate: Arc<PublishGate>,
         wall: Arc<dyn WallClock>,
         uptime: Arc<dyn MonotonicClock>,
     ) -> Self {
         Self {
             client,
-            signer,
             gate,
             wall,
             uptime,
@@ -593,6 +701,23 @@ impl OneRelay {
         let now = self.uptime.elapsed();
         let mut relays = locked(&self.relays);
         let state = relays.entry(url.clone()).or_default();
+        match answer {
+            Answer::Refused {
+                category: TransportEndpointRejectionCategory::AuthRequired,
+                ..
+            } => {
+                let walls = state
+                    .auth_wall
+                    .map_or(0, |wall| wall.walls)
+                    .saturating_add(1);
+                state.auth_wall = Some(AuthWall {
+                    retest_at: now.saturating_add(doubling(AMBIGUOUS_RETRY_BASE, walls - 1)),
+                    walls,
+                });
+            }
+            Answer::Refused { .. } => state.auth_wall = None,
+            _ => {}
+        }
         let backoff = match answer {
             Answer::Accepted { .. } => {
                 *state = RelayState {
@@ -611,7 +736,7 @@ impl OneRelay {
             } => Backoff::RateLimited,
             // A refused event is sent again where a refusal must not end it
             // (a removal), and then no sooner than an unanswered one.
-            Answer::Unanswered | Answer::Unclear { .. } | Answer::Owed | Answer::Refused { .. } => {
+            Answer::Unanswered | Answer::Unclear { .. } | Answer::Refused { .. } => {
                 Backoff::Ambiguous
             }
             // An attempt that was never begun says nothing about the relay.
@@ -699,27 +824,59 @@ impl OneRelay {
         }
     }
 
-    /// The same event once more as the identity, on a connection of its own,
-    /// to a relay that answered `auth-required:`.
-    async fn resend(&self, endpoint: &TransportEndpoint, event: Checked<'_>) -> Answer {
-        let (Some(signer), Ok(url)) = (&self.signer, RelayUrl::parse(endpoint.as_str())) else {
-            return Answer::Owed;
+    /// Whether an engine-staged commit may be sent to `endpoint` now.
+    pub(crate) fn wall(&self, endpoint: &TransportEndpoint) -> Wall {
+        let Ok(url) = RelayUrl::parse(endpoint.as_str()) else {
+            return Wall::Open;
         };
-        let turn = Arc::clone(&locked(&self.relays).entry(url.clone()).or_default().turn);
-        let _turn = turn.lock().await;
-        // The anonymous frame was refused; a resend that could outlive the
-        // event is not made, and the event is owed to no one.
-        if self.outlives(event.0, auth_send_ceiling(AUTH_RETRY_ACK)) {
-            return Answer::Refused {
-                category: TransportEndpointRejectionCategory::AuthRequired,
-                clock: None,
-            };
+        let now = self.uptime.elapsed();
+        let wall = locked(&self.relays)
+            .get(&url)
+            .and_then(|state| state.auth_wall);
+        match wall {
+            None => Wall::Open,
+            Some(wall) if now >= wall.retest_at => Wall::Due,
+            Some(_) => Wall::Walled,
         }
-        let answer = after_resend(
-            send_signed_once_authenticated(Arc::clone(signer), &url, event.0, AUTH_RETRY_ACK).await,
-        );
-        self.remember(&url, event.0.id, answer, true);
-        answer
+    }
+
+    /// One `KeyPackage` publication, or one deletion of a `KeyPackage`, to
+    /// `endpoints`, one relay at a time and each only while the pass may still
+    /// publish: a hold cut between two relays begins no attempt on the next.
+    ///
+    /// # Errors
+    ///
+    /// MDK's own reading of what crossed the transport: `unexposed` when no
+    /// frame can have been written, `exposed` when one may have been and no
+    /// relay acknowledged it.
+    pub async fn publish_in_pass(
+        &self,
+        endpoints: &[TransportEndpoint],
+        event: &Event,
+    ) -> Result<KeyPackagePublishReceipt, KeyPackagePublishError> {
+        let mut receipt = KeyPackagePublishReceipt::default();
+        let mut written = false;
+        for (index, endpoint) in endpoints.iter().enumerate() {
+            if !self.gate.key_packages_may_publish() {
+                receipt.failed.extend_from_slice(&endpoints[index..]);
+                break;
+            }
+            match self.publish_one(endpoint, event).await {
+                RelayAnswer::Accepted => receipt.accepted.push(endpoint.clone()),
+                RelayAnswer::NotSent => receipt.failed.push(endpoint.clone()),
+                RelayAnswer::Refused | RelayAnswer::Unanswered => {
+                    written = true;
+                    receipt.failed.push(endpoint.clone());
+                }
+            }
+        }
+        if !receipt.accepted.is_empty() {
+            Ok(receipt)
+        } else if written {
+            Err(KeyPackagePublishError::exposed(NONE_ACCEPTED))
+        } else {
+            Err(KeyPackagePublishError::unexposed(NOT_SENT))
+        }
     }
 }
 
@@ -736,7 +893,7 @@ impl SingleRelayPublish for OneRelay {
         match self.send(endpoint, event, CHANGE_BUDGET, None).await {
             Answer::Accepted { .. } => RelayAnswer::Accepted,
             Answer::Refused { .. } => RelayAnswer::Refused,
-            Answer::Unclear { .. } | Answer::Unanswered | Answer::Owed => RelayAnswer::Unanswered,
+            Answer::Unclear { .. } | Answer::Unanswered => RelayAnswer::Unanswered,
             Answer::NotSent(_) => RelayAnswer::NotSent,
         }
     }
@@ -780,29 +937,11 @@ fn says_too_large(message: &str) -> bool {
         .is_some_and(|count| !count.is_empty() && count.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// What the authenticated resend made of a relay's `auth-required:`.
-///
-/// The anonymous frame was read and refused, so only the resend can have left
-/// a copy: unanswered, it may have; refused or never authenticated, the
-/// refusal stands; not made, the relay is still owed the event.
-const fn after_resend(resent: AuthSendOutcome) -> Answer {
-    match resent {
-        AuthSendOutcome::Accepted => Answer::Accepted { duplicate: false },
-        AuthSendOutcome::Refused | AuthSendOutcome::NotAuthenticated => Answer::Refused {
-            category: TransportEndpointRejectionCategory::AuthRequired,
-            clock: None,
-        },
-        AuthSendOutcome::Unanswered => Answer::Unanswered,
-        AuthSendOutcome::NotSent => Answer::Owed,
-    }
-}
-
 const REFUSED: &str = "refused";
 const UNANSWERED: &str = "unanswered";
 const NOT_SENT: &str = "not sent";
 const HELD: &str = "held";
 const EXPIRED: &str = "expired";
-const NOT_RESENT: &str = "the authenticated resend was not made";
 const NONE_ACCEPTED: &str = "no relay acknowledged the event";
 
 /// What MDK is told `answer` was; `None` for an acknowledgement.
@@ -836,7 +975,6 @@ fn failure_of(
         Answer::Unclear { .. } | Answer::Unanswered => {
             (PossiblyExposed, UNANSWERED, None, None, false)
         }
-        Answer::Owed => (RetryableUnavailable, NOT_RESENT, None, None, false),
         Answer::NotSent(Unsent::Barred) => (NotExposed, NOT_SENT, None, None, false),
         Answer::NotSent(Unsent::Unreachable | Unsent::Early | Unsent::Abandoned) => {
             (RetryableUnavailable, NOT_SENT, None, None, true)
@@ -844,7 +982,6 @@ fn failure_of(
         Answer::NotSent(Unsent::Held) => (RetryableUnavailable, HELD, None, None, true),
         Answer::NotSent(Unsent::Declined) => (NotExposed, HELD, None, None, false),
         Answer::NotSent(Unsent::Expired) => (NotExposed, EXPIRED, None, None, false),
-        Answer::NotSent(Unsent::TooLarge) => (NotExposed, NOT_SENT, Some(TooLarge), size, false),
     };
     Some(TransportEndpointFailure {
         endpoint: endpoint.clone(),
@@ -902,6 +1039,12 @@ fn was_answered(row: &OutboundFanout) -> bool {
     })
 }
 
+/// Whether the commit `row` records is a change the host asked for — the
+/// user's, made now or queued — not one the engine staged by itself.
+fn asked_for(row: &OutboundFanout) -> bool {
+    row.host_change_kind().is_some() || row.queued_intent_id().is_some()
+}
+
 /// What a request carries, decided from the request alone.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Class {
@@ -950,8 +1093,7 @@ impl HavenAdapter {
         (event.kind == kind).then_some(event)
     }
 
-    /// Why the hold, the clock or the event's size keeps `event` from being
-    /// sent at all.
+    /// Why the hold or the clock keeps `event` from being sent at all.
     fn barred(
         &self,
         class: Class,
@@ -965,11 +1107,7 @@ impl HavenAdapter {
             // Its expiry is read by the send, once it holds the relay.
             Class::Location { .. } => mode.is_none().then_some(Unsent::Declined),
             Class::Welcome => {
-                if request.message.payload.len() > RELAY_EVENT_CAP {
-                    Some(Unsent::TooLarge)
-                } else if self.now_secs()
-                    >= event.created_at.as_secs().saturating_add(WELCOME_LIFE_SECS)
-                {
+                if self.now_secs() >= event.created_at.as_secs().saturating_add(WELCOME_LIFE_SECS) {
                     Some(Unsent::Expired)
                 } else {
                     (!full).then_some(Unsent::Held)
@@ -978,12 +1116,16 @@ impl HavenAdapter {
             Class::Proposal => {
                 let resend = mode == Some(DriveMode::FinishOnly)
                     && matches!(self.rows.fanout(id), Ok(Some(row)) if was_answered(&row));
-                (!full && !resend).then_some(Unsent::Held)
+                (self.gate.cut_short() || (!full && !resend)).then_some(Unsent::Held)
             }
+            // Let go only by `commit_size_refusals`; above the floor, only as
+            // a resend, so a record that could not be read holds it.
             Class::Commit => {
-                let resend = mode == Some(DriveMode::FinishOnly)
-                    && locked(&self.gate.resendable).contains(id);
-                (!full && !resend).then_some(Unsent::Held)
+                let cleared = self.gate.cleared(id);
+                let held = (!full && cleared.is_none())
+                    || (self.gate.cut_short() && cleared != Some(LetGo::Admitted))
+                    || (request.message.payload.len() > COMMIT_SIZE_FLOOR && cleared.is_none());
+                held.then_some(Unsent::Held)
             }
         }
     }
@@ -1046,8 +1188,7 @@ impl HavenAdapter {
         };
         let quorum = quorum.as_deref();
 
-        let in_flight = quorum.map(InFlight::begin);
-        let mut answers = join_all(endpoints.iter().map(|endpoint| async move {
+        join_all(endpoints.iter().map(|endpoint| async move {
             // Another client chose a circle's relays and an invitee's inbox.
             if !foreign_relay_dialable(endpoint.as_str()) {
                 return Answer::NotSent(Unsent::Barred);
@@ -1058,64 +1199,7 @@ impl HavenAdapter {
             }
             answer
         }))
-        .await;
-        drop(in_flight);
-
-        let asked_auth = |answer: &Answer| {
-            matches!(
-                answer,
-                Answer::Refused {
-                    category: TransportEndpointRejectionCategory::AuthRequired,
-                    ..
-                }
-            )
-        };
-        let accepted = answers
-            .iter()
-            .any(|answer| matches!(answer, Answer::Accepted { .. }));
-        let resends = match class {
-            _ if self.relay.signer.is_none() => 0,
-            Class::Commit | Class::Proposal => endpoints.len(),
-            // One copy on one inbox relay is the Welcome delivered.
-            Class::Welcome => usize::from(!accepted) * endpoints.len(),
-            Class::Location { expires_at } if answers.iter().any(asked_auth) => {
-                usize::from(self.may_resend_location(quorum, expires_at).await)
-            }
-            Class::Location { .. } => 0,
-        };
-        let resent = join_all(
-            endpoints
-                .iter()
-                .zip(&answers)
-                .enumerate()
-                .filter(|(_, (_, answer))| asked_auth(answer))
-                .take(resends)
-                .map(|(index, (endpoint, _))| async move {
-                    (index, self.relay.resend(endpoint, checked).await)
-                }),
-        )
-        .await;
-        for (index, answer) in resent {
-            answers[index] = answer;
-        }
-        answers
-    }
-
-    /// Whether the one authenticated resend of a location may be made: no
-    /// relay took it, its every anonymous attempt has ended, none has claimed
-    /// the resend, and the resend ends before the event expires.
-    async fn may_resend_location(&self, send: Option<&LocationSend>, expires_at: u64) -> bool {
-        let Some(send) = send else {
-            return false;
-        };
-        let mut in_flight = send.in_flight.1.clone();
-        if in_flight.wait_for(|count| *count == 0).await.is_err() || *send.accepted.1.borrow() {
-            return false;
-        }
-        let ends_by = self.relay.wall.now_ms().saturating_add(
-            u64::try_from(auth_send_ceiling(AUTH_RETRY_ACK).as_millis()).unwrap_or(u64::MAX),
-        );
-        ends_by < expires_at.saturating_mul(1_000) && !send.resent.swap(true, Ordering::SeqCst)
+        .await
     }
 
     /// Adds what `answers` say to the hold's tally.
@@ -1139,10 +1223,6 @@ impl HavenAdapter {
                         tally.unanswered = true;
                         None
                     }
-                    Answer::Owed => {
-                        tally.refused = true;
-                        None
-                    }
                     Answer::NotSent(unsent) => {
                         tally.not_sent = true;
                         tally.gate_declined |= matches!(unsent, Unsent::Held | Unsent::Declined);
@@ -1154,6 +1234,61 @@ impl HavenAdapter {
                 }
             }
         });
+    }
+
+    /// [`TransportAdapter::commit_size_refusals`] at one endpoint, as MDK
+    /// asks it: one endpoint at a time, the endpoints of a fanout
+    /// concurrently.
+    fn refusal_at(
+        &self,
+        commit: &TransportMessage,
+        endpoint: &TransportEndpoint,
+    ) -> Option<TransportEndpointFailure> {
+        let id = &commit.id;
+        if commit.payload.len() > COMMIT_SIZE_FLOOR {
+            return match self.rows.fanout(id) {
+                Ok(row) if row.as_ref().is_some_and(commit_was_sent) => {
+                    self.gate.clear(id, LetGo::Resend);
+                    None
+                }
+                Ok(_) => Some(TransportEndpointFailure::over_known_limit(
+                    endpoint.clone(),
+                    commit.payload.len(),
+                )),
+                Err(_) => None,
+            };
+        }
+        let declined = || {
+            self.gate.note(|tally| tally.gate_declined = true);
+            failure_of(endpoint, Answer::NotSent(Unsent::Declined), 0)
+        };
+        // Only a commit the engine staged by itself: a user's change is what
+        // re-tests the wall.
+        if self.relay.wall(endpoint) == Wall::Walled
+            && matches!(self.rows.fanout(id), Ok(Some(row)) if !commit_was_sent(&row) && !asked_for(&row))
+        {
+            return declined();
+        }
+        if self.gate.mode() == Some(DriveMode::Full) {
+            self.gate.clear(id, LetGo::Admitted);
+            return None;
+        }
+        // A sibling endpoint's check let it go: declined here, it would only
+        // reach fewer relays.
+        if self.gate.cleared(id).is_some() {
+            return None;
+        }
+        match self.rows.fanout(id) {
+            Ok(Some(row)) if commit_was_sent(&row) => {
+                self.gate.clear(id, LetGo::Resend);
+                None
+            }
+            // The user's change waits for a hold that may send (D3).
+            Ok(Some(row)) if asked_for(&row) => None,
+            Ok(_) => declined(),
+            // Neither undone nor sent: `publish_commit` holds it.
+            Err(_) => None,
+        }
     }
 
     async fn send_request(
@@ -1191,15 +1326,16 @@ impl HavenAdapter {
             }
         }
         // A removal the user asked for is never undone on a relay's refusal:
-        // the member would stay, silently. The same bytes are sent again.
-        if commit
-            && failed
-                .iter()
-                .any(|f| f.kind == TransportEndpointFailureKind::TerminalRejected)
-            && self.removes_a_member(&request.message.id)
-        {
+        // the member would stay, silently. The same bytes are sent again —
+        // except to a relay that asked for authentication, whose refusal no
+        // later send can change (T-AUTH-TERMINAL).
+        let ends_it = |f: &TransportEndpointFailure| {
+            f.kind == TransportEndpointFailureKind::TerminalRejected
+                && f.rejection_category != Some(TransportEndpointRejectionCategory::AuthRequired)
+        };
+        if commit && failed.iter().any(ends_it) && self.removes_a_member(&request.message.id) {
             for failure in &mut failed {
-                if failure.kind == TransportEndpointFailureKind::TerminalRejected {
+                if ends_it(failure) {
                     failure.kind = TransportEndpointFailureKind::PossiblyExposed;
                 }
             }
@@ -1219,13 +1355,23 @@ impl HavenAdapter {
     }
 }
 
-/// Every relay takes an event up to Haven's fixed cap, as far as the runtime
-/// is told: Haven reads no relay's limits document.
-struct FixedLimit;
+/// MDK's `COMMIT_SIZE_FLOOR_BYTES` (`transport-nostr`, mdk#2332), mirrored
+/// because Haven does not depend on `transport-nostr`: the largest commit sent
+/// to a relay whose limit is unknown, which every relay's is to Haven.
+pub(crate) const COMMIT_SIZE_FLOOR: usize = 128 * 1024;
 
-impl EventSizeLimits for FixedLimit {
+/// No relay's limit is known: Haven reads no relay's limits document
+/// (T-EVENT-SIZE-LIMITS). Spelled here because MDK's own is private.
+struct NoKnownLimit;
+
+#[deny(clippy::missing_trait_methods)]
+impl EventSizeLimits for NoKnownLimit {
     fn max_event_bytes(&self, _endpoint: &TransportEndpoint) -> Option<usize> {
-        Some(RELAY_EVENT_CAP)
+        None
+    }
+
+    fn publish_endpoints(&self, target: &TransportPublishTarget) -> Vec<TransportEndpoint> {
+        target.endpoints().to_vec()
     }
 }
 
@@ -1276,7 +1422,7 @@ impl TransportAdapter for HavenAdapter {
     async fn warm_event_limits(&self, _endpoints: &[TransportEndpoint]) {}
 
     fn event_size_limits(&self) -> Arc<dyn EventSizeLimits> {
-        Arc::new(FixedLimit)
+        Arc::new(NoKnownLimit)
     }
 
     /// No proof of work is ever mined.
@@ -1286,41 +1432,21 @@ impl TransportAdapter for HavenAdapter {
 
     fn note_relay_pow_difficulty(&self, _endpoint: &TransportEndpoint, _difficulty: u8) {}
 
-    /// The mode gate for a commit, asked before any attempt is marked.
+    /// The floor, the authentication wall and the mode gate for a commit,
+    /// asked for each endpoint before any attempt is marked.
     ///
-    /// A hold that is not [`DriveMode::Full`] undoes a commit no relay was
-    /// ever sent: `NotExposed` for every endpoint, so the runtime rolls it
-    /// back in this call with nothing written. Any other answer here would
-    /// leave the circle held behind a commit nothing may send.
+    /// `NotExposed` undoes a commit in this call with nothing written; any
+    /// commit left out is let go, or held by `publish_commit`.
     async fn commit_size_refusals(
         &self,
         commit: &TransportMessage,
         target: &TransportPublishTarget,
     ) -> Vec<TransportEndpointFailure> {
-        let mode = self.gate.mode();
-        if mode == Some(DriveMode::Full) {
-            return Vec::new();
-        }
-        match self.rows.fanout(&commit.id) {
-            Ok(row) if !row.as_ref().is_some_and(commit_was_sent) => {
-                self.gate.note(|tally| tally.gate_declined = true);
-                target
-                    .endpoints()
-                    .iter()
-                    .filter_map(|endpoint| {
-                        failure_of(endpoint, Answer::NotSent(Unsent::Declined), 0)
-                    })
-                    .collect()
-            }
-            Ok(_) => {
-                if mode == Some(DriveMode::FinishOnly) {
-                    locked(&self.gate.resendable).insert(commit.id.clone());
-                }
-                Vec::new()
-            }
-            // Neither undone nor sent: `publish_commit` holds it.
-            Err(_) => Vec::new(),
-        }
+        target
+            .endpoints()
+            .iter()
+            .filter_map(|endpoint| self.refusal_at(commit, endpoint))
+            .collect()
     }
 
     async fn publish_commit(
@@ -1372,26 +1498,36 @@ struct Routes {
 /// **No `Debug`**: the table is relay URLs.
 #[derive(Clone)]
 pub struct HavenRouting {
-    gate: Arc<PublishGate>,
+    relay: Arc<OneRelay>,
     routes: Arc<RwLock<Routes>>,
+}
+
+/// Each relay of `endpoints` once, under its first spelling: a relay a list
+/// names twice would be written twice and its answers counted twice.
+fn once_each<'a>(endpoints: impl Iterator<Item = &'a TransportEndpoint>) -> Vec<TransportEndpoint> {
+    let mut seen = HashSet::new();
+    endpoints
+        .filter(|endpoint| RelayUrl::parse(endpoint.as_str()).is_ok_and(|url| seen.insert(url)))
+        .cloned()
+        .collect()
 }
 
 /// The endpoints of `listed` another client's choice may be dialled at.
 fn foreign(listed: &[TransportEndpoint]) -> Vec<TransportEndpoint> {
-    listed
-        .iter()
-        .filter(|endpoint| foreign_relay_dialable(endpoint.as_str()))
-        .cloned()
-        .collect()
+    once_each(
+        listed
+            .iter()
+            .filter(|endpoint| foreign_relay_dialable(endpoint.as_str())),
+    )
 }
 
 /// The endpoints of `listed`, the account's own choice, that may be dialled.
 fn own(listed: &[TransportEndpoint]) -> Vec<TransportEndpoint> {
-    listed
-        .iter()
-        .filter(|endpoint| RelayUrl::parse(endpoint.as_str()).is_ok_and(|url| may_dial(&url)))
-        .cloned()
-        .collect()
+    once_each(
+        listed
+            .iter()
+            .filter(|endpoint| RelayUrl::parse(endpoint.as_str()).is_ok_and(|url| may_dial(&url))),
+    )
 }
 
 impl HavenRouting {
@@ -1423,6 +1559,24 @@ impl HavenRouting {
         let mut routes = self.write();
         routes.own_inbox = inbox;
         routes.own_key_package = key_package;
+    }
+
+    /// Whether every relay the circle whose transport group id is `id` is
+    /// sent to has refused `auth-required:` since it last took an event or
+    /// refused one for another reason. Memory only: a restart forgets it until
+    /// a send learns it again.
+    #[must_use]
+    pub fn route_walled(&self, id: &[u8]) -> bool {
+        let endpoints = self
+            .read()
+            .circles
+            .get(id)
+            .map(|route| foreign(&route.relays))
+            .unwrap_or_default();
+        !endpoints.is_empty()
+            && endpoints
+                .iter()
+                .all(|endpoint| self.relay.wall(endpoint) != Wall::Open)
     }
 }
 
@@ -1496,7 +1650,7 @@ impl TransportRoutingPolicy for HavenRouting {
                 transport_group_id,
                 endpoints,
                 ..
-            } if self.gate.location_for(transport_group_id).is_some() => endpoints.len(),
+            } if self.relay.gate.location_for(transport_group_id).is_some() => endpoints.len(),
             _ => 1,
         }
     }
@@ -1531,39 +1685,32 @@ pub struct RuntimeTransport {
 /// Builds a session's transport over `client`, the verified publish client.
 ///
 /// The client is used as it is: no relay client is built here and none is
-/// given a signer. `signer` answers a relay that asked for authentication, on
-/// a connection of its own, and `store` is the host's handle on the session's
-/// store.
+/// given a signer. `store` is the host's handle on the session's store, and
+/// `latch` the process's one [`SendsLatch`].
 #[must_use]
 pub fn runtime_transport(
     client: Client,
-    signer: Option<Arc<Nip42Signer>>,
     store: SqliteAccountStorage,
+    latch: Arc<SendsLatch>,
 ) -> RuntimeTransport {
     assemble(
         client,
-        signer,
         Arc::new(store),
         Arc::new(SystemWallClock),
         Arc::new(Uptime(std::time::Instant::now())),
+        latch,
     )
 }
 
 fn assemble(
     client: Client,
-    signer: Option<Arc<Nip42Signer>>,
     rows: Arc<dyn FanoutRows>,
     wall: Arc<dyn WallClock>,
     uptime: Arc<dyn MonotonicClock>,
+    latch: Arc<SendsLatch>,
 ) -> RuntimeTransport {
-    let gate = PublishGate::closed();
-    let relay = Arc::new(OneRelay::new(
-        client,
-        signer,
-        Arc::clone(&gate),
-        wall,
-        uptime,
-    ));
+    let gate = PublishGate::closed(Arc::clone(&uptime), latch);
+    let relay = Arc::new(OneRelay::new(client, Arc::clone(&gate), wall, uptime));
     RuntimeTransport {
         adapter: HavenAdapter {
             relay: Arc::clone(&relay),
@@ -1573,7 +1720,7 @@ fn assemble(
             location: LOCATION_BUDGET,
         },
         routing: HavenRouting {
-            gate: Arc::clone(&gate),
+            relay: Arc::clone(&relay),
             routes: Arc::default(),
         },
         gate,
@@ -1689,42 +1836,54 @@ mod tests {
 
     struct Rig {
         adapter: HavenAdapter,
+        routing: HavenRouting,
         gate: Arc<PublishGate>,
         relay: Arc<OneRelay>,
         rows: Arc<Rows>,
         clock: Arc<Manual>,
+        latch: Arc<SendsLatch>,
+    }
+
+    fn manual() -> Arc<Manual> {
+        Arc::new(Manual {
+            wall_ms: AtomicU64::new(SystemWallClock.now_ms()),
+            up_ms: AtomicU64::new(0),
+        })
     }
 
     /// A transport over a publish client of its own, its gate opened `Full`,
     /// with budgets for relays that answer.
-    fn rig(signer: Option<&Keys>) -> Rig {
-        let now_ms = SystemWallClock.now_ms();
-        let clock = Arc::new(Manual {
-            wall_ms: AtomicU64::new(now_ms),
-            up_ms: AtomicU64::new(0),
-        });
+    fn rig() -> Rig {
+        rig_on(Arc::default())
+    }
+
+    /// [`rig`], cut by `latch`.
+    fn rig_on(latch: Arc<SendsLatch>) -> Rig {
+        let clock = manual();
         let rows = Arc::new(Rows::default());
         let RuntimeTransport {
             mut adapter,
-            routing: _,
+            routing,
             gate,
             relay,
         } = assemble(
             verified_client(VerifiedOptions::default(), None),
-            signer.map(|keys| Arc::new(Nip42Signer::new(keys))),
             Arc::clone(&rows) as Arc<dyn FanoutRows>,
             Arc::clone(&clock) as Arc<dyn WallClock>,
             Arc::clone(&clock) as Arc<dyn MonotonicClock>,
+            Arc::clone(&latch),
         );
         adapter.change = AMPLE;
         adapter.location = unpaced(AMPLE);
         gate.set(DriveMode::Full);
         Rig {
             adapter,
+            routing,
             gate,
             relay,
             rows,
             clock,
+            latch,
         }
     }
 
@@ -2167,7 +2326,6 @@ mod tests {
             Answer::Accepted { duplicate: true },
             Answer::Unclear { clock: None },
             Answer::Unanswered,
-            Answer::Owed,
         ];
         all.extend(
             [
@@ -2196,7 +2354,6 @@ mod tests {
                 Unsent::Held,
                 Unsent::Declined,
                 Unsent::Expired,
-                Unsent::TooLarge,
             ]
             .map(Answer::NotSent),
         );
@@ -2224,7 +2381,7 @@ mod tests {
     #[test]
     fn every_reason_handed_to_mdk_is_one_of_the_fixed_strings() {
         let endpoint = TransportEndpoint(format!("wss://{PLANTED}.example"));
-        let fixed = [REFUSED, UNANSWERED, NOT_SENT, HELD, EXPIRED, NOT_RESENT];
+        let fixed = [REFUSED, UNANSWERED, NOT_SENT, HELD, EXPIRED];
         let spoken = read_ok(false, &format!("blocked: {PLANTED}"));
         for answer in every_answer().into_iter().chain([spoken]) {
             if let Some(failure) = failure_of(&endpoint, answer, 100) {
@@ -2234,40 +2391,12 @@ mod tests {
         }
     }
 
-    #[test]
-    fn an_authenticated_resend_is_decided_by_what_both_phases_prove() {
-        use TransportEndpointFailureKind::{
-            PossiblyExposed, RetryableUnavailable, TerminalRejected,
-        };
-        let endpoint = TransportEndpoint("wss://relay.example".to_owned());
-        let after = |resent| failure_of(&endpoint, after_resend(resent), 100);
-
-        assert!(after(AuthSendOutcome::Accepted).is_none());
-        for refused in [AuthSendOutcome::Refused, AuthSendOutcome::NotAuthenticated] {
-            let failure = after(refused).expect("a refusal");
-            assert_eq!(failure.kind, TerminalRejected);
-            assert_eq!(
-                failure.rejection_category,
-                Some(TransportEndpointRejectionCategory::AuthRequired)
-            );
-        }
-        // A resend that could not be made leaves the relay owed, never
-        // refused; and the anonymous frame it read was a frame sent.
-        let owed = after(AuthSendOutcome::NotSent).expect("a failure");
-        assert_eq!((owed.kind, owed.pre_send), (RetryableUnavailable, false));
-        assert_eq!(owed.reason, NOT_RESENT);
-        assert_eq!(
-            after(AuthSendOutcome::Unanswered).map(|failure| failure.kind),
-            Some(PossiblyExposed)
-        );
-    }
-
     // ── One relay, one attempt ───────────────────────────────────────────────
 
     #[tokio::test(flavor = "multi_thread")]
     async fn an_ok_true_is_an_acknowledgement_of_a_frame_written_once() {
         let relay = ScriptedRelay::start();
-        let rig = rig(None);
+        let rig = rig();
         let event = change_event(&rig);
 
         let result = rig
@@ -2301,7 +2430,7 @@ mod tests {
                 Verdict::Refuse("duplicate: already have this event".to_owned())
             }
         });
-        let rig = rig(None);
+        let rig = rig();
         let event = change_event(&rig);
         let request = to_circle(&event, &[relay.url()]);
 
@@ -2326,7 +2455,7 @@ mod tests {
         // The publish client is shared: another publish's `OK` arrives on the
         // same socket while this one waits, and a relay can name any id.
         let relay = ScriptedRelay::start();
-        let rig = rig(None);
+        let rig = rig();
         let (other, event) = (change_event(&rig), change_event(&rig));
         let other = other.id;
         relay.on_publish(move |offered| {
@@ -2358,7 +2487,7 @@ mod tests {
     async fn a_refusal_is_read_by_its_prefix_and_what_the_relay_wrote_goes_no_further() {
         let relay = ScriptedRelay::start();
         relay.on_publish(|_| Verdict::Refuse(format!("blocked: {PLANTED}")));
-        let rig = rig(None);
+        let rig = rig();
         let event = change_event(&rig);
         let request = to_circle(&event, &[relay.url()]);
         store(&rig, staged(&request));
@@ -2391,7 +2520,7 @@ mod tests {
     async fn a_refusal_as_too_old_is_a_clock_complaint_only_for_an_event_signed_just_now() {
         let relay = ScriptedRelay::start();
         relay.on_publish(|_| Verdict::Refuse("invalid: event too old".to_owned()));
-        let rig = rig(None);
+        let rig = rig();
         let _permit = rig.gate.location_send(CIRCLE.to_vec());
 
         let fresh = location_event(&rig, rig.clock.secs() + 228);
@@ -2419,7 +2548,7 @@ mod tests {
         // A relay that reads every frame and answers none.
         let mut silent = Below::start(Stall::BeforeReading);
         silent.release.send_replace(true);
-        let mut rig = rig(None);
+        let mut rig = rig();
         rig.adapter.change = SILENT;
         let event = change_event(&rig);
 
@@ -2441,7 +2570,7 @@ mod tests {
     async fn a_connection_closed_after_the_write_is_possibly_exposed() {
         let relay = ScriptedRelay::start();
         relay.on_publish(|_| Verdict::HangUp);
-        let rig = rig(None);
+        let rig = rig();
         let event = change_event(&rig);
 
         let failure = failure(
@@ -2466,7 +2595,7 @@ mod tests {
                 Verdict::Keep
             }
         });
-        let rig = rig(None);
+        let rig = rig();
         let (first, second) = (change_event(&rig), change_event(&rig));
 
         let cut = rig
@@ -2494,7 +2623,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_refused_dial_sent_nothing() {
         let mut closed = Below::start(Stall::Closes);
-        let mut rig = rig(None);
+        let mut rig = rig();
         rig.adapter.change = SHORT;
         let event = change_event(&rig);
 
@@ -2516,7 +2645,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_dial_that_is_never_answered_sent_nothing_and_leaves_nothing_to_send() {
         let mut silent = Below::start(Stall::BeforeUpgrade);
-        let mut rig = rig(None);
+        let mut rig = rig();
         rig.adapter.change = SHORT;
         let event = change_event(&rig);
 
@@ -2545,7 +2674,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_timed_out_send_writes_no_event_once_its_relay_reads_again() {
         let mut stalled = Below::start(Stall::BeforeReading);
-        let rig = rig(None);
+        let rig = rig();
         let event = bulky(&rig);
         let checked = Checked::of(&event).expect("a signed event");
         let endpoint = TransportEndpoint(stalled.url.clone());
@@ -2560,7 +2689,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn an_ok_read_before_the_frame_was_written_whole_is_not_its_answer() {
         let mut stalled = Below::start(Stall::BeforeReading);
-        let rig = rig(None);
+        let rig = rig();
         let event = bulky(&rig);
         // The relay says it took the event, over and over, having read none
         // of it.
@@ -2578,7 +2707,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_connection_closed_while_the_frame_is_being_written_is_possibly_exposed() {
         let cutting = Below::start(Stall::MidFrame);
-        let rig = rig(None);
+        let rig = rig();
         let event = bulky(&rig);
         let checked = Checked::of(&event).expect("a signed event");
         let endpoint = TransportEndpoint(cutting.url.clone());
@@ -2592,7 +2721,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_dropped_send_writes_no_event_once_its_relay_reads_again() {
         let mut stalled = Below::start(Stall::BeforeReading);
-        let rig = rig(None);
+        let rig = rig();
         let event = bulky(&rig);
         let checked = Checked::of(&event).expect("a signed event");
         let endpoint = TransportEndpoint(stalled.url.clone());
@@ -2614,7 +2743,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn an_event_that_does_not_verify_is_written_to_no_relay() {
         let relay = ScriptedRelay::start();
-        let rig = rig(None);
+        let rig = rig();
         let event = change_event(&rig);
         let mut forged = to_circle(&event, &[relay.url()]);
         let mut wire = NostrTransportEvent::from_nostr_event(&event).expect("a signed event");
@@ -2659,7 +2788,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn the_single_relay_send_writes_no_group_event_and_no_gift_wrap() {
         let relay = ScriptedRelay::start();
-        let rig = rig(None);
+        let rig = rig();
         let endpoint = TransportEndpoint(relay.url().to_owned());
 
         // Only a fanout, through the adapter, sends these (Security Rule 13).
@@ -2711,7 +2840,7 @@ mod tests {
     async fn a_refused_event_is_not_offered_again_before_its_relays_wait_has_passed() {
         let relay = ScriptedRelay::start();
         relay.on_publish(|_| Verdict::Refuse("blocked: not here".to_owned()));
-        let rig = rig(None);
+        let rig = rig();
         let event = change_event(&rig);
         let checked = Checked::of(&event).expect("a signed event");
         let endpoint = TransportEndpoint(relay.url().to_owned());
@@ -2732,7 +2861,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_relay_asked_too_early_is_not_dialled_and_is_reported_as_not_sent() {
         let closed = Below::start(Stall::Closes);
-        let rig = rig(None);
+        let rig = rig();
         let event = change_event(&rig);
         let checked = Checked::of(&event).expect("a signed event");
         let endpoint = TransportEndpoint(closed.url.clone());
@@ -2765,7 +2894,7 @@ mod tests {
             0 => Verdict::Refuse("rate-limited: slow down".to_owned()),
             _ => Verdict::Keep,
         });
-        let rig = rig(None);
+        let rig = rig();
         let (first, second) = (change_event(&rig), change_event(&rig));
         let endpoint = TransportEndpoint(relay.url().to_owned());
         let send = |event| rig.relay.send(&endpoint, event, AMPLE, None);
@@ -2790,7 +2919,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_commit_never_sent_is_undone_with_no_frame_in_a_receive_only_hold() {
         let relay = ScriptedRelay::start();
-        let rig = rig(None);
+        let rig = rig();
         rig.gate.set(DriveMode::FinishOnly);
         let event = change_event(&rig);
         let request = to_circle(&event, &[relay.url()]);
@@ -2815,7 +2944,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_commit_sent_before_is_sent_again_in_a_receive_only_hold() {
         let relay = ScriptedRelay::start();
-        let rig = rig(None);
+        let rig = rig();
         rig.gate.set(DriveMode::FinishOnly);
         let event = change_event(&rig);
         let request = to_circle(&event, &[relay.url()]);
@@ -2842,7 +2971,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_commit_left_mid_attempt_by_a_dead_process_is_never_undone_by_the_gate() {
         let relay = ScriptedRelay::start();
-        let rig = rig(None);
+        let rig = rig();
         rig.gate.set(DriveMode::FinishOnly);
         let event = change_event(&rig);
         let request = to_circle(&event, &[relay.url()]);
@@ -2861,7 +2990,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_commit_whose_record_cannot_be_read_is_neither_undone_nor_sent() {
         let relay = ScriptedRelay::start();
-        let rig = rig(None);
+        let rig = rig();
         rig.gate.set(DriveMode::FinishOnly);
         rig.rows.broken.store(true, Ordering::SeqCst);
         let event = change_event(&rig);
@@ -2884,7 +3013,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_full_hold_sends_a_commit_and_asks_the_store_nothing() {
         let relay = ScriptedRelay::start();
-        let rig = rig(None);
+        let rig = rig();
         rig.rows.broken.store(true, Ordering::SeqCst);
         let event = change_event(&rig);
         let request = to_circle(&event, &[relay.url()]);
@@ -2902,7 +3031,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_location_passes_in_a_receive_only_hold() {
         let relay = ScriptedRelay::start();
-        let rig = rig(None);
+        let rig = rig();
         rig.gate.set(DriveMode::FinishOnly);
         let event = location_event(&rig, rig.clock.secs() + 228);
 
@@ -2915,7 +3044,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_welcome_or_a_proposal_never_sent_waits_for_a_full_hold() {
         let relay = ScriptedRelay::start();
-        let rig = rig(None);
+        let rig = rig();
         rig.gate.set(DriveMode::FinishOnly);
 
         let welcome = welcome_event(rig.clock.secs());
@@ -2950,7 +3079,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn nothing_at_all_passes_a_closed_gate() {
         let relay = ScriptedRelay::start();
-        let rig = rig(None);
+        let rig = rig();
         rig.gate.close();
         assert_eq!(rig.gate.mode(), None);
 
@@ -3004,21 +3133,400 @@ mod tests {
 
     #[test]
     fn key_packages_may_be_published_only_inside_a_pass_of_a_full_hold() {
-        let gate = PublishGate::closed();
-        assert!(gate.open_for_pass(false).is_none());
+        let clock = manual();
+        let latch = Arc::new(SendsLatch::default());
+        let gate = PublishGate::closed(
+            Arc::clone(&clock) as Arc<dyn MonotonicClock>,
+            Arc::clone(&latch),
+        );
+        assert!(gate.open_for_pass().is_none());
         gate.set(DriveMode::FinishOnly);
-        assert!(gate.open_for_pass(false).is_none());
+        assert!(gate.open_for_pass().is_none());
         gate.set(DriveMode::Full);
         assert!(!gate.key_packages_may_publish());
 
-        let permit = gate.open_for_pass(true).expect("a full hold");
-        assert!(gate.key_packages_may_publish() && gate.hold_replacement());
+        let permit = gate.open_for_pass().expect("a full hold");
+        assert!(gate.key_packages_may_publish());
         // The hold ends under the pass: nothing more is published.
         gate.set(DriveMode::FinishOnly);
         assert!(!gate.key_packages_may_publish());
         gate.set(DriveMode::Full);
         drop(permit);
-        assert!(!gate.key_packages_may_publish() && !gate.hold_replacement());
+        assert!(!gate.key_packages_may_publish());
+
+        // A background hold: only while it may send.
+        let sends = |permitted, window| BackgroundSends {
+            permitted,
+            window,
+            epoch: latch.epoch(),
+        };
+        gate.set_background(sends(false, None));
+        assert!(gate.open_for_pass().is_none());
+        gate.set_background(sends(
+            true,
+            Some(FIRST_SEND_ROOM.saturating_sub(Duration::from_millis(1))),
+        ));
+        assert!(gate.open_for_pass().is_none());
+        gate.set_background(sends(true, Some(FIRST_SEND_ROOM)));
+        let permit = gate.open_for_pass().expect("a permitted hold with room");
+        assert!(gate.key_packages_may_publish());
+        clock.advance(Duration::from_millis(1));
+        assert!(
+            !gate.key_packages_may_publish(),
+            "the room ran out under the pass"
+        );
+        gate.set_background(sends(true, None));
+        assert!(gate.key_packages_may_publish());
+        latch.end();
+        assert!(!gate.key_packages_may_publish(), "cut under the pass");
+        drop(permit);
+    }
+
+    // ── Background holds ─────────────────────────────────────────────────────
+
+    /// A background hold of `rig`'s, its token read now.
+    fn background(rig: &Rig, permitted: bool, window: Option<Duration>) -> BackgroundSends {
+        BackgroundSends {
+            permitted,
+            window,
+            epoch: rig.latch.epoch(),
+        }
+    }
+
+    /// What the hold in progress makes of a commit the engine staged by
+    /// itself and no relay was sent, asked as MDK asks: `true` when it is let
+    /// go and written once, `false` when it is undone with no frame.
+    async fn sends_an_engine_commit(rig: &Rig) -> bool {
+        let relay = ScriptedRelay::start();
+        let request = to_circle(&change_event(rig), &[relay.url()]);
+        store(rig, staged(&request));
+        let refusals = rig
+            .adapter
+            .commit_size_refusals(&request.message, &request.target)
+            .await;
+        if refusals.is_empty() {
+            assert_eq!(accepted(&rig.adapter.publish_commit(request).await), 1);
+            assert_eq!(relay.offers(), 1);
+            return true;
+        }
+        assert_eq!(refusals.len(), 1);
+        assert_eq!(refusals[0].kind, TransportEndpointFailureKind::NotExposed);
+        assert!(refusals[0].proves_nothing_sent());
+        assert_eq!(relay.connections(), 0);
+        false
+    }
+
+    /// The same for a change the user asked for, made now or `queued`:
+    /// `true` when it is written once, `false` when it is held unsent. It is
+    /// never undone.
+    async fn sends_a_users_change(rig: &Rig, queued: bool) -> bool {
+        let relay = ScriptedRelay::start();
+        let request = to_circle(&change_event(rig), &[relay.url()]);
+        let mut row = staged(&request);
+        if queued {
+            row.set_queued_intent(MessageId::new(vec![5; 32]))
+                .expect("a queued intent");
+        } else {
+            row.set_host_change("remove_members")
+                .expect("a host change");
+        }
+        store(rig, row);
+        let refusals = rig
+            .adapter
+            .commit_size_refusals(&request.message, &request.target)
+            .await;
+        assert!(refusals.is_empty(), "the gate never undoes a user's change");
+        let result = rig.adapter.publish_commit(request).await;
+        if accepted(&result) == 1 {
+            assert_eq!(relay.offers(), 1);
+            return true;
+        }
+        let held = failure(result);
+        assert_eq!(
+            (held.kind, held.pre_send),
+            (TransportEndpointFailureKind::RetryableUnavailable, true)
+        );
+        assert_eq!(relay.connections(), 0);
+        false
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_background_hold_sends_only_while_permitted_unended_and_with_room() {
+        let rig = rig();
+
+        rig.gate.set_background(background(&rig, false, None));
+        assert!(!sends_an_engine_commit(&rig).await);
+        assert!(!sends_a_users_change(&rig, false).await);
+        assert!(!rig.gate.cut_short());
+
+        rig.gate.set_background(background(&rig, true, None));
+        assert!(sends_an_engine_commit(&rig).await);
+        assert!(sends_a_users_change(&rig, false).await);
+
+        // Room is read at every call: one change attempt's, and no less.
+        let room = FIRST_SEND_ROOM.saturating_sub(Duration::from_millis(100));
+        rig.gate.set_background(background(&rig, true, Some(room)));
+        assert!(!sends_an_engine_commit(&rig).await);
+        assert!(!rig.gate.cut_short(), "a short window is not a cut");
+        let window = FIRST_SEND_ROOM + Duration::from_secs(1);
+        rig.gate
+            .set_background(background(&rig, true, Some(window)));
+        rig.clock.advance(Duration::from_secs(1));
+        assert!(sends_an_engine_commit(&rig).await);
+        rig.clock.advance(Duration::from_millis(1));
+        assert!(!sends_an_engine_commit(&rig).await);
+
+        // The latch after the hold opened: undone at the next call.
+        rig.gate.set_background(background(&rig, true, None));
+        assert!(sends_an_engine_commit(&rig).await);
+        rig.latch.end();
+        assert!(rig.gate.cut_short());
+        assert!(!sends_an_engine_commit(&rig).await);
+
+        // A token read before the latch, in a hold opened after it.
+        let read_before = background(&rig, true, None);
+        rig.latch.end();
+        rig.gate.set_background(read_before);
+        assert!(rig.gate.cut_short(), "cut from its start");
+        assert!(!sends_an_engine_commit(&rig).await);
+
+        // A new hold whose token was read after the latch.
+        rig.gate.set_background(background(&rig, true, None));
+        assert!(!rig.gate.cut_short());
+        assert!(sends_an_engine_commit(&rig).await);
+
+        // A latch that landed while no session was installed still counts.
+        let latch = Arc::new(SendsLatch::default());
+        let token = latch.epoch();
+        latch.end();
+        let opened_after = rig_on(latch);
+        opened_after.gate.set_background(BackgroundSends {
+            permitted: true,
+            window: None,
+            epoch: token,
+        });
+        assert!(opened_after.gate.cut_short());
+        assert!(!sends_an_engine_commit(&opened_after).await);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_commit_a_full_answer_let_go_is_written_even_if_the_hold_is_cut_before_its_send() {
+        let relay = ScriptedRelay::start();
+        let rig = rig();
+        rig.gate.set_background(background(&rig, true, None));
+        let request = to_circle(&change_event(&rig), &[relay.url()]);
+        store(&rig, staged(&request));
+        assert!(rig
+            .adapter
+            .commit_size_refusals(&request.message, &request.target)
+            .await
+            .is_empty());
+
+        rig.latch.end();
+
+        assert_eq!(accepted(&rig.adapter.publish_commit(request).await), 1);
+        assert_eq!(relay.offers(), 1);
+        assert!(
+            !sends_an_engine_commit(&rig).await,
+            "nothing is let go after the cut"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cut_hold_holds_every_resend_but_a_commit_a_full_answer_admitted() {
+        use TransportEndpointFailureKind::RetryableUnavailable;
+        let relay = ScriptedRelay::start();
+        let rig = rig();
+        let url = relay.url();
+        // A pending commit a relay may hold.
+        let pending = to_circle(&change_event(&rig), &[url]);
+        let mut row = staged(&pending);
+        row.mark_attempt_started_at(0, 1).expect("a mark");
+        row.record_target_failure(
+            0,
+            failure_of(&pending.target.endpoints()[0], Answer::Unanswered, 0).expect("a failure"),
+        )
+        .expect("a record");
+        store(&rig, row);
+        // A confirmed commit's tail: another relay took it, this one is owed it.
+        let confirmed = change_event(&rig);
+        let mut row = staged(&to_circle(&confirmed, &["wss://relay.example", url]));
+        row.mark_target_accepted(0).expect("an acceptance");
+        store(&rig, row);
+        let tail = to_circle(&confirmed, &[url]);
+        // A proposal another relay answered.
+        let answered = change_event(&rig);
+        let mut row = staged(&to_circle(&answered, &["wss://relay.example", url]));
+        row.mark_target_accepted(0).expect("an acceptance");
+        store(&rig, row);
+        let proposal = to_circle(&answered, &[url]);
+
+        rig.gate.set_background(background(&rig, true, None));
+        rig.latch.end();
+        for commit in [&pending, &tail] {
+            assert!(
+                rig.adapter
+                    .commit_size_refusals(&commit.message, &commit.target)
+                    .await
+                    .is_empty(),
+                "a commit a relay may hold is never undone"
+            );
+            let held = failure(rig.adapter.publish_commit(commit.clone()).await);
+            assert_eq!((held.kind, held.pre_send), (RetryableUnavailable, true));
+        }
+        let held = failure(rig.adapter.publish(proposal.clone()).await);
+        assert_eq!((held.kind, held.pre_send), (RetryableUnavailable, true));
+        assert_eq!(relay.connections(), 0);
+
+        // The next hold re-sends each, receive-only as it is.
+        rig.gate.set(DriveMode::FinishOnly);
+        for commit in [pending, tail] {
+            assert!(rig
+                .adapter
+                .commit_size_refusals(&commit.message, &commit.target)
+                .await
+                .is_empty());
+            assert_eq!(accepted(&rig.adapter.publish_commit(commit).await), 1);
+        }
+        assert_eq!(accepted(&rig.adapter.publish(proposal).await), 1);
+        assert_eq!(relay.offers(), 3);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_commit_one_endpoint_let_go_is_not_declined_at_a_sibling_checked_after_the_latch() {
+        let (first, second) = (ScriptedRelay::start(), ScriptedRelay::start());
+        let rig = rig();
+        rig.gate.set_background(background(&rig, true, None));
+        let event = change_event(&rig);
+        store(
+            &rig,
+            staged(&to_circle(&event, &[first.url(), second.url()])),
+        );
+        // MDK asks for each endpoint on its own, and sends to each on its own.
+        let adapter = &rig.adapter;
+        let refusals = |url: &str| {
+            let request = to_circle(&event, &[url]);
+            async move {
+                adapter
+                    .commit_size_refusals(&request.message, &request.target)
+                    .await
+            }
+        };
+
+        assert!(refusals(first.url()).await.is_empty());
+        rig.latch.end();
+        assert!(
+            refusals(second.url()).await.is_empty(),
+            "declined here, it would only reach fewer relays"
+        );
+
+        for relay in [&first, &second] {
+            let sent = rig
+                .adapter
+                .publish_commit(to_circle(&event, &[relay.url()]))
+                .await;
+            assert_eq!(accepted(&sent), 1);
+        }
+        assert_eq!((first.offers(), second.offers()), (1, 1));
+        assert!(!sends_an_engine_commit(&rig).await);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cut_hold_begins_no_key_package_attempt_on_its_next_relay() {
+        let rig = rig();
+        let key_package = key_package_event(&rig);
+        let pair = || (ScriptedRelay::start(), ScriptedRelay::start());
+        let open_pass = || {
+            rig.gate.set_background(background(&rig, true, None));
+            rig.gate.open_for_pass().expect("a permitted hold")
+        };
+
+        // Uncut, the pass reaches every relay, one after another.
+        let (a, b) = pair();
+        let permit = open_pass();
+        let both = endpoints(&[a.url(), b.url()]);
+        let receipt = rig
+            .relay
+            .publish_in_pass(&both, &key_package)
+            .await
+            .expect("both took it");
+        assert_eq!((receipt.accepted, receipt.failed), (both, Vec::new()));
+        drop(permit);
+
+        // Cut before any write: nothing crossed.
+        let (a, b) = pair();
+        let permit = open_pass();
+        rig.latch.end();
+        let error = rig
+            .relay
+            .publish_in_pass(&endpoints(&[a.url(), b.url()]), &key_package)
+            .await
+            .expect_err("nothing was sent");
+        assert!(!error.externally_exposed);
+        assert_eq!(a.connections() + b.connections(), 0);
+        drop(permit);
+
+        // Cut while the first relay holds it: it took it, the next is owed it.
+        let (a, b) = pair();
+        let latch = Arc::clone(&rig.latch);
+        a.on_publish(move |_| {
+            latch.end();
+            Verdict::Keep
+        });
+        let permit = open_pass();
+        let receipt = rig
+            .relay
+            .publish_in_pass(&endpoints(&[a.url(), b.url()]), &key_package)
+            .await
+            .expect("one relay took it");
+        assert_eq!(receipt.accepted, endpoints(&[a.url()]));
+        assert_eq!(receipt.failed, endpoints(&[b.url()]));
+        assert_eq!(b.connections(), 0);
+        drop(permit);
+
+        // Cut while a frame no relay answered is out: it may have crossed.
+        let (a, b) = pair();
+        let latch = Arc::clone(&rig.latch);
+        a.on_publish(move |_| {
+            latch.end();
+            Verdict::HangUp
+        });
+        let permit = open_pass();
+        let error = rig
+            .relay
+            .publish_in_pass(&endpoints(&[a.url(), b.url()]), &key_package)
+            .await
+            .expect_err("no relay took it");
+        assert!(error.externally_exposed);
+        assert_eq!((a.offers(), b.connections()), (1, 0));
+        drop(permit);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_users_change_never_sent_is_held_not_undone_in_a_hold_that_may_not_send() {
+        let rig = rig();
+        let short = Some(FIRST_SEND_ROOM.saturating_sub(Duration::from_secs(1)));
+        let holds: [&dyn Fn(); 5] = [
+            &|| rig.gate.set(DriveMode::FinishOnly),
+            &|| rig.gate.set_background(background(&rig, false, None)),
+            &|| rig.gate.set_background(background(&rig, true, short)),
+            &|| {
+                rig.gate.set_background(background(&rig, true, None));
+                rig.latch.end();
+            },
+            &|| rig.gate.close(),
+        ];
+        for open in holds {
+            open();
+            assert!(!sends_a_users_change(&rig, false).await);
+            assert!(!sends_a_users_change(&rig, true).await);
+            // The engine's own is undone, as before.
+            assert!(!sends_an_engine_commit(&rig).await);
+        }
+        // A hold that may send makes it.
+        rig.gate.set_background(background(&rig, true, None));
+        assert!(sends_a_users_change(&rig, false).await);
+        assert!(sends_a_users_change(&rig, true).await);
     }
 
     // ── Lifetimes ────────────────────────────────────────────────────────────
@@ -3026,7 +3534,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_welcome_is_not_sent_once_95_hours_have_passed_since_its_wrap_was_made() {
         let relay = ScriptedRelay::start();
-        let rig = rig(None);
+        let rig = rig();
         let welcome = welcome_event(rig.clock.secs());
         let request = to_inbox(&welcome, &[relay.url()]);
 
@@ -3043,32 +3551,153 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_welcome_larger_than_haven_sends_is_refused_unsent_as_too_large() {
-        let relay = ScriptedRelay::start();
-        let rig = rig(None);
+    async fn a_welcome_larger_than_64_kib_is_sent_and_a_too_large_answer_is_classed_by_size() {
+        let (capped, taking) = (ScriptedRelay::start(), ScriptedRelay::start());
+        capped.on_publish(|_| Verdict::Refuse("invalid: event too large: 65536".to_owned()));
+        let rig = rig();
         let recipient = Tag::public_key(Keys::generate().public_key());
         let welcome = signed(
             Kind::GiftWrap,
             vec![recipient],
-            &"a".repeat(RELAY_EVENT_CAP),
+            &"a".repeat(64 * 1024),
             rig.clock.secs(),
         );
+        let request = to_inbox(&welcome, &[capped.url(), taking.url()]);
+        let len = request.message.payload.len();
 
-        let ended = failure(
-            rig.adapter
-                .publish(to_inbox(&welcome, &[relay.url()]))
-                .await,
+        let report = rig
+            .adapter
+            .publish(request)
+            .await
+            .expect("one relay took it");
+
+        assert_eq!(taking.published(), vec![welcome]);
+        assert_eq!(report.accepted.len(), 1);
+        assert_eq!(report.failed.len(), 1);
+        let refused = &report.failed[0];
+        assert_eq!(
+            (refused.kind, refused.rejection_category),
+            (
+                TransportEndpointFailureKind::TerminalRejected,
+                Some(TransportEndpointRejectionCategory::TooLarge)
+            )
         );
+        assert_eq!(refused.size_class, Some(EventSizeClass::of_bytes(len)));
+        assert_eq!((capped.offers(), taking.offers()), (1, 1));
+    }
 
-        assert_eq!(ended.kind, TransportEndpointFailureKind::NotExposed);
-        assert!(ended.is_size_refusal());
-        assert_eq!(relay.connections(), 0);
+    /// A commit whose signed event is `len` bytes, to `urls`.
+    fn commit_of_len(rig: &Rig, len: usize, urls: &[&str]) -> TransportPublishRequest {
+        let of = |content: usize| {
+            let event = signed(
+                Kind::MlsGroupMessage,
+                vec![h_tag()],
+                &"a".repeat(content),
+                rig.clock.secs(),
+            );
+            to_circle(&event, urls)
+        };
+        let request = of(len - of(0).message.payload.len());
+        assert_eq!(request.message.payload.len(), len);
+        request
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_commit_above_the_floor_never_sent_is_undone_with_no_frame_in_any_mode() {
+        let relay = ScriptedRelay::start();
+        let rig = rig();
+        let at_floor = commit_of_len(&rig, COMMIT_SIZE_FLOOR, &[relay.url()]);
+        store(&rig, staged(&at_floor));
+        assert!(rig
+            .adapter
+            .commit_size_refusals(&at_floor.message, &at_floor.target)
+            .await
+            .is_empty());
+        assert_eq!(accepted(&rig.adapter.publish_commit(at_floor).await), 1);
+
+        let holds: [&dyn Fn(); 4] = [
+            &|| rig.gate.set(DriveMode::Full),
+            &|| rig.gate.set(DriveMode::FinishOnly),
+            &|| rig.gate.set_background(background(&rig, true, None)),
+            &|| rig.gate.close(),
+        ];
+        for open in holds {
+            open();
+            for asked in [false, true] {
+                let over = commit_of_len(&rig, COMMIT_SIZE_FLOOR + 1, &[relay.url()]);
+                let mut row = staged(&over);
+                if asked {
+                    row.set_host_change("remove_members")
+                        .expect("a host change");
+                }
+                store(&rig, row);
+                let refusals = rig
+                    .adapter
+                    .commit_size_refusals(&over.message, &over.target)
+                    .await;
+                assert_eq!(refusals.len(), 1);
+                let refused = &refusals[0];
+                assert_eq!(refused.endpoint.as_str(), relay.url());
+                assert_eq!(
+                    (refused.kind, refused.rejection_category),
+                    (
+                        TransportEndpointFailureKind::NotExposed,
+                        Some(TransportEndpointRejectionCategory::TooLarge)
+                    )
+                );
+                assert_eq!(
+                    refused.size_class,
+                    Some(EventSizeClass::of_bytes(COMMIT_SIZE_FLOOR + 1))
+                );
+                assert!(refused.proves_nothing_sent() && refused.is_size_refusal());
+            }
+        }
+        assert_eq!(relay.offers(), 1, "only the commit at the floor");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_commit_above_the_floor_already_sent_is_sent_again_and_one_unread_is_held() {
+        let relay = ScriptedRelay::start();
+        let rig = rig();
+        rig.gate.set(DriveMode::FinishOnly);
+        let over = commit_of_len(&rig, COMMIT_SIZE_FLOOR + 1, &[relay.url()]);
+        let mut row = staged(&over);
+        row.mark_attempt_started_at(0, 1).expect("a mark");
+        row.record_target_failure(
+            0,
+            failure_of(&over.target.endpoints()[0], Answer::Unanswered, 0).expect("a failure"),
+        )
+        .expect("a record");
+        store(&rig, row);
+
+        assert!(rig
+            .adapter
+            .commit_size_refusals(&over.message, &over.target)
+            .await
+            .is_empty());
+        assert_eq!(accepted(&rig.adapter.publish_commit(over).await), 1);
+
+        // A record that cannot be read, in a full hold: neither undone nor sent.
+        rig.gate.set(DriveMode::Full);
+        rig.rows.broken.store(true, Ordering::SeqCst);
+        let unread = commit_of_len(&rig, COMMIT_SIZE_FLOOR + 1, &[relay.url()]);
+        assert!(rig
+            .adapter
+            .commit_size_refusals(&unread.message, &unread.target)
+            .await
+            .is_empty());
+        let held = failure(rig.adapter.publish_commit(unread).await);
+        assert_eq!(
+            (held.kind, held.pre_send),
+            (TransportEndpointFailureKind::RetryableUnavailable, true)
+        );
+        assert_eq!(relay.offers(), 1);
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_location_is_not_sent_when_a_send_could_outlive_its_own_expiration() {
         let relay = ScriptedRelay::start();
-        let mut rig = rig(None);
+        let mut rig = rig();
         rig.adapter.location = Budget {
             dial: Duration::from_secs(5),
             answer: Duration::from_secs(5),
@@ -3101,7 +3730,7 @@ mod tests {
             arrived.send_replace(true);
             Verdict::HoldThen(released.clone(), Box::new(Verdict::Keep))
         });
-        let mut rig = rig(None);
+        let mut rig = rig();
         rig.adapter.location = Budget {
             dial: Duration::from_secs(5),
             answer: Duration::from_secs(5),
@@ -3149,7 +3778,7 @@ mod tests {
     ) -> TransportEndpointFailure {
         let relay = ScriptedRelay::start();
         relay.on_publish(|_| Verdict::Refuse("blocked: not welcome".to_owned()));
-        let rig = rig(None);
+        let rig = rig();
         let event = change_event(&rig);
         let request = to_circle(&event, &[relay.url()]);
         prepare(&rig, &request);
@@ -3230,13 +3859,9 @@ mod tests {
 
     // ── Routing ──────────────────────────────────────────────────────────────
 
-    #[test]
-    fn routing_leaves_out_an_endpoint_haven_does_not_dial_and_keeps_the_rest() {
-        let gate = PublishGate::closed();
-        let routing = HavenRouting {
-            gate: Arc::clone(&gate),
-            routes: Arc::default(),
-        };
+    #[tokio::test(flavor = "multi_thread")]
+    async fn routing_leaves_out_an_endpoint_haven_does_not_dial_and_keeps_the_rest() {
+        let Rig { routing, gate, .. } = rig();
         let listed = endpoints(&[
             "wss://relay.example",
             "ws://plain.example",
@@ -3330,8 +3955,82 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_relay_a_route_names_twice_is_one_target_written_once_and_counted_once() {
+        let (taking, refusing) = (ScriptedRelay::start(), ScriptedRelay::start());
+        refusing.on_publish(|_| Verdict::Refuse("blocked: not here".to_owned()));
+        let mut rig = rig();
+        // No grace cut: the refusing relay's own answer is what is read.
+        rig.adapter.location.grace = AMPLE.answer;
+        let respelled = format!("{}/", taking.url());
+        rig.routing.set_circle(
+            CIRCLE.to_vec(),
+            Some(CircleRoute {
+                group: GroupId::new(vec![7; 32]),
+                relays: endpoints(&[taking.url(), refusing.url(), &respelled]),
+                retained_since: None,
+            }),
+        );
+        let event = location_event(&rig, rig.clock.secs() + 228);
+        let message = message(
+            &event,
+            TransportEnvelope::GroupMessage {
+                transport_group_id: CIRCLE.to_vec(),
+            },
+        );
+        let _permit = rig.gate.location_send(CIRCLE.to_vec());
+        let target = rig.routing.publish_target(&message).expect("a route");
+        let required_acks = rig.routing.required_acks(&target);
+
+        let report = rig
+            .adapter
+            .publish(TransportPublishRequest {
+                account_id: MemberId::new(vec![1; 32]),
+                message,
+                target,
+                required_acks,
+            })
+            .await
+            .expect("one relay took it");
+
+        assert_eq!((taking.offers(), refusing.offers()), (1, 1));
+        assert_eq!(required_acks, 2, "every relay answers for itself, once");
+        assert_eq!(report.accepted.len(), 1);
+        assert!(!report.met_required_acks());
+
+        // Host case, a default port and an empty path name one relay: its
+        // first spelling stays, in the list's order, wherever a list is routed.
+        let listed = endpoints(&[
+            "wss://Relay.Example",
+            "wss://other.example",
+            "wss://relay.example:443/",
+        ]);
+        let kept = endpoints(&["wss://Relay.Example", "wss://other.example"]);
+        rig.routing.set_circle(
+            CIRCLE.to_vec(),
+            Some(CircleRoute {
+                group: GroupId::new(vec![7; 32]),
+                relays: listed.clone(),
+                retained_since: None,
+            }),
+        );
+        assert_eq!(rig.routing.group_subscriptions()[0].endpoints, kept);
+        let member = MemberId::new(vec![2; 32]);
+        rig.routing.set_inbox(member.clone(), listed.clone());
+        assert_eq!(
+            rig.routing
+                .inbox_target(&member)
+                .expect("a route")
+                .endpoints(),
+            kept
+        );
+        rig.routing.set_own(listed.clone(), listed);
+        assert_eq!(rig.routing.local_inbox_endpoints(), kept);
+        assert_eq!(rig.routing.key_package_endpoints(), kept);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_target_another_client_chose_that_haven_does_not_dial_is_ended_unsent() {
-        let rig = rig(None);
+        let rig = rig();
         let event = change_event(&rig);
 
         let failed = failures(
@@ -3374,7 +4073,7 @@ mod tests {
             2 => Verdict::HangUp,
             _ => Verdict::Keep,
         });
-        let rig = rig(None);
+        let rig = rig();
         let client = &rig.relay.client;
         client
             .add_relay(bystander.url())
@@ -3410,7 +4109,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_send_takes_the_object_the_pool_holds_and_does_not_end_it() {
         let relay = ScriptedRelay::start();
-        let rig = rig(None);
+        let rig = rig();
         let url = RelayUrl::parse(relay.url()).expect("a relay url");
         // As another publish on this pool leaves it: registered, not yet
         // connected.
@@ -3431,7 +4130,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn two_sends_to_one_relay_are_never_under_way_at_once() {
         let relay = ScriptedRelay::start();
-        let rig = rig(None);
+        let rig = rig();
         let (first, second, third) = (change_event(&rig), change_event(&rig), change_event(&rig));
         let silent = first.id;
         relay.on_publish(move |offered| {
@@ -3489,7 +4188,7 @@ mod tests {
         quick
             .on_publish(move |_| Verdict::HoldThen(slow_holds_it.clone(), Box::new(Verdict::Keep)));
         let unanswering = Below::start(Stall::BeforeUpgrade);
-        let rig = rig(None);
+        let rig = rig();
         let event = location_event(&rig, rig.clock.secs() + 228);
         let _permit = rig.gate.location_send(CIRCLE.to_vec());
 
@@ -3516,7 +4215,7 @@ mod tests {
     async fn a_location_one_relay_took_and_another_refused_reports_both() {
         let (taking, refusing) = (ScriptedRelay::start(), ScriptedRelay::start());
         refusing.on_publish(|_| Verdict::Refuse("blocked: not here".to_owned()));
-        let mut rig = rig(None);
+        let mut rig = rig();
         // No grace cut: the refusing relay's own answer is what is read.
         rig.adapter.location.grace = AMPLE.answer;
         let event = location_event(&rig, rig.clock.secs() + 228);
@@ -3557,7 +4256,7 @@ mod tests {
                 Verdict::Keep
             }
         });
-        let mut rig = rig(None);
+        let mut rig = rig();
         rig.adapter.location = unpaced(SILENT);
         let send = |rig: &Rig| {
             let event = location_event(rig, rig.clock.secs() + 228);
@@ -3577,20 +4276,18 @@ mod tests {
         assert_eq!(relay.connections(), 2, "the wedged socket was given up");
     }
 
-    /// Every attempt of a location runs at once and its one resend follows
-    /// them, so this is the longest a send of it can take: the figure its
-    /// callers budget for.
+    /// Every attempt of a location runs at once, so this is the longest a
+    /// send of it can take: the figure its callers budget for.
     #[test]
     fn a_location_send_takes_no_longer_than_its_callers_are_told() {
-        let longest =
-            LOCATION_BUDGET.dial + LOCATION_BUDGET.answer + auth_send_ceiling(AUTH_RETRY_ACK);
+        let longest = LOCATION_BUDGET.dial + LOCATION_BUDGET.answer;
         assert_eq!(longest, Duration::from_millis(LOCATION_SEND_MS));
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_location_is_not_dialled_to_a_relay_whose_dial_just_failed() {
         let closed = Below::start(Stall::Closes);
-        let rig = rig(None);
+        let rig = rig();
         let endpoint = TransportEndpoint(closed.url.clone());
         let event = location_event(&rig, rig.clock.secs() + 228);
         let checked = Checked::of(&event).expect("a signed event");
@@ -3611,229 +4308,356 @@ mod tests {
         assert_eq!(closed.dials.load(Ordering::SeqCst), 2);
     }
 
-    // ── The authenticated resend ─────────────────────────────────────────────
+    // ── The authentication wall ──────────────────────────────────────────────
 
-    /// A relay that answers an anonymous write `auth-required:`, challenges
-    /// the identity connection's first write, and gives `then` to the write
-    /// that follows authentication.
-    fn auth_wall(then: fn() -> Verdict) -> ScriptedRelay {
+    /// A relay that answers every event `auth-required:` and challenges.
+    fn demanding_auth() -> ScriptedRelay {
         let relay = ScriptedRelay::start();
         relay.accept_auth();
-        let offers = AtomicUsize::new(0);
-        relay.on_publish(move |event| match offers.fetch_add(1, Ordering::SeqCst) {
-            0 => Verdict::Refuse("auth-required: sign in".to_owned()),
-            1 => Verdict::Frames(vec![
-                serde_json::json!(["OK", event.id.to_hex(), false, "auth-required: sign in"])
-                    .to_string(),
-                serde_json::json!(["AUTH", "challenge"]).to_string(),
-            ]),
-            _ => then(),
-        });
+        relay.on_publish(auth_required);
         relay
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_relay_that_asks_for_authentication_is_sent_the_same_event_once_more_as_the_identity()
-    {
-        let relay = auth_wall(|| Verdict::Keep);
-        let identity = Keys::generate();
-        let rig = rig(Some(&identity));
-        let event = change_event(&rig);
-
-        let result = rig
-            .adapter
-            .publish_commit(to_circle(&event, &[relay.url()]))
-            .await;
-
-        assert_eq!(accepted(&result), 1);
-        assert_eq!(relay.published(), vec![event], "the same event, as signed");
-        // One anonymous frame, one to draw the challenge, one authenticated.
-        assert_eq!(relay.offers(), 3);
-        assert_eq!(
-            relay.connections(),
-            2,
-            "the resend rides a connection of its own"
-        );
+    fn auth_required(event: &Event) -> Verdict {
+        Verdict::Frames(vec![
+            serde_json::json!(["OK", event.id.to_hex(), false, "auth-required: sign in"])
+                .to_string(),
+            serde_json::json!(["AUTH", "challenge"]).to_string(),
+        ])
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_location_resend_that_waited_for_its_relay_past_its_edge_is_not_made() {
-        let relay = auth_wall(|| Verdict::Keep);
-        let identity = Keys::generate();
-        let rig = rig(Some(&identity));
-        let ceiling = auth_send_ceiling(AUTH_RETRY_ACK).as_secs();
-        let event = location_event(&rig, rig.clock.secs() + ceiling + 2);
+    /// One send of a new commit straight to `relay`, past the gate.
+    async fn send_once(rig: &Rig, relay: &ScriptedRelay, budget: Budget) -> Answer {
+        let event = change_event(rig);
         let checked = Checked::of(&event).expect("a signed event");
         let endpoint = TransportEndpoint(relay.url().to_owned());
-        let url = RelayUrl::parse(relay.url()).expect("a relay url");
-        let turn = Arc::clone(&locked(&rig.relay.relays).entry(url).or_default().turn);
-        let held = turn.lock().await;
-
-        // Begun with time to spare, it waits for another send to the relay
-        // while three seconds pass.
-        let (answer, ()) = tokio::join!(rig.relay.resend(&endpoint, checked), async {
-            rig.clock.advance(Duration::from_secs(3));
-            drop(held);
-        });
-
-        assert_eq!(
-            answer,
-            Answer::Refused {
-                category: TransportEndpointRejectionCategory::AuthRequired,
-                clock: None
-            },
-            "the anonymous refusal stands"
-        );
-        assert_eq!(relay.connections(), 0, "no identity connection was made");
+        rig.relay.send(&endpoint, checked, budget, None).await
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_resend_the_relay_refuses_or_never_answers_is_classified_by_what_it_proved() {
-        let identity = Keys::generate();
-
-        let refusing = auth_wall(|| Verdict::Refuse("restricted: not a member".to_owned()));
-        let rig = rig(Some(&identity));
-        let event = change_event(&rig);
-        let request = to_circle(&event, &[refusing.url()]);
-        store(&rig, staged(&request));
-        let refused = failure(rig.adapter.publish_commit(request).await);
-        assert_eq!(refused.kind, TransportEndpointFailureKind::TerminalRejected);
-        assert_eq!(
-            refused.rejection_category,
-            Some(TransportEndpointRejectionCategory::AuthRequired)
-        );
-
-        let cutting = auth_wall(|| Verdict::HangUp);
-        let event = change_event(&rig);
-        let unanswered = failure(
-            rig.adapter
-                .publish_commit(to_circle(&event, &[cutting.url()]))
-                .await,
-        );
-        assert_eq!(
-            unanswered.kind,
-            TransportEndpointFailureKind::PossiblyExposed
-        );
-        assert_eq!(cutting.offers(), 3);
+    fn wall_of(rig: &Rig, relay: &ScriptedRelay) -> Wall {
+        rig.relay.wall(&TransportEndpoint(relay.url().to_owned()))
     }
 
+    const REFUSED_FOR_AUTH: Answer = Answer::Refused {
+        category: TransportEndpointRejectionCategory::AuthRequired,
+        clock: None,
+    };
+
     #[tokio::test(flavor = "multi_thread")]
-    async fn without_an_identity_an_auth_required_answer_is_a_refusal_and_nothing_is_resent() {
-        let relay = auth_wall(|| Verdict::Keep);
-        let rig = rig(None);
+    async fn an_auth_required_answer_is_a_final_refusal_and_walls_the_relay() {
+        let relay = demanding_auth();
+        let rig = rig();
         let event = change_event(&rig);
         let request = to_circle(&event, &[relay.url()]);
         store(&rig, staged(&request));
+        assert_eq!(wall_of(&rig, &relay), Wall::Open);
 
         let refused = failure(rig.adapter.publish_commit(request).await);
 
-        assert_eq!(refused.kind, TransportEndpointFailureKind::TerminalRejected);
+        assert_eq!(
+            (refused.kind, refused.rejection_category),
+            (
+                TransportEndpointFailureKind::TerminalRejected,
+                Some(TransportEndpointRejectionCategory::AuthRequired)
+            )
+        );
         assert_eq!(relay.offers(), 1);
         assert_eq!(relay.connections(), 1);
+        assert_eq!(wall_of(&rig, &relay), Wall::Walled);
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_location_or_a_welcome_another_relay_took_is_not_resent_as_the_identity() {
-        let identity = Keys::generate();
-        let mut rig = rig(Some(&identity));
-        // No grace cut here: the walled relay's own answer is what is read.
-        rig.adapter.location.grace = AMPLE.answer;
+    async fn a_removal_a_relay_refuses_for_authentication_is_refused_for_good() {
+        use TransportEndpointFailureKind::{PossiblyExposed, TerminalRejected};
+        let (walled, blocking) = (demanding_auth(), ScriptedRelay::start());
+        blocking.on_publish(|_| Verdict::Refuse("blocked: not welcome".to_owned()));
+        let rig = rig();
+        let request = to_circle(&change_event(&rig), &[walled.url(), blocking.url()]);
+        let mut row = staged(&request);
+        row.set_host_change("remove_members")
+            .expect("a host change");
+        store(&rig, row);
 
-        let (open, walled) = (ScriptedRelay::start(), auth_wall(|| Verdict::Keep));
-        // The open relay answers only once the walled relay's anonymous
-        // attempt has ended: the send it is part of is still under way then.
-        let (release, released) = watch::channel(false);
-        open.on_publish(move |_| Verdict::HoldThen(released.clone(), Box::new(Verdict::Keep)));
-        let location = location_event(&rig, rig.clock.secs() + 228);
-        let permit = rig.gate.location_send(CIRCLE.to_vec());
-        let send = rig.gate.location_for(&CIRCLE).expect("the permit's send");
-        let (taken, refused, ()) = tokio::join!(
-            rig.adapter.publish(to_circle(&location, &[open.url()])),
-            rig.adapter.publish(to_circle(&location, &[walled.url()])),
-            async {
-                let mut in_flight = send.in_flight.1.clone();
-                in_flight
-                    .wait_for(|count| *count == 1)
+        let failed = failures(rig.adapter.publish_commit(request).await);
+
+        assert_eq!(failed.len(), 2);
+        assert_eq!(
+            (failed[0].kind, failed[0].rejection_category),
+            (
+                TerminalRejected,
+                Some(TransportEndpointRejectionCategory::AuthRequired)
+            )
+        );
+        assert_eq!(
+            failed[1].kind, PossiblyExposed,
+            "a refusal another send can change"
+        );
+
+        // Refused for authentication everywhere: it ends.
+        let walled = demanding_auth();
+        let request = to_circle(&change_event(&rig), &[walled.url()]);
+        let mut row = staged(&request);
+        row.set_host_change("remove_members")
+            .expect("a host change");
+        store(&rig, row);
+        let refused = failure(rig.adapter.publish_commit(request).await);
+        assert_eq!(refused.kind, TerminalRejected);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_auth_required_answer_walls_the_relay_until_an_acceptance_or_another_refusal() {
+        let relay = ScriptedRelay::start();
+        let offers = AtomicUsize::new(0);
+        relay.on_publish(move |event| match offers.fetch_add(1, Ordering::SeqCst) {
+            1 => Verdict::KeepSilently,
+            2 => Verdict::HangUp,
+            3 => Verdict::Keep,
+            5 => Verdict::Refuse("blocked: not here".to_owned()),
+            7 => Verdict::KeepSaying("duplicate: already have this event".to_owned()),
+            _ => auth_required(event),
+        });
+        let rig = rig();
+
+        assert_eq!(send_once(&rig, &relay, AMPLE).await, REFUSED_FOR_AUTH);
+        assert_eq!(wall_of(&rig, &relay), Wall::Walled);
+        // A timeout and a lost `OK` say nothing about it.
+        assert_eq!(send_once(&rig, &relay, SILENT).await, Answer::Unanswered);
+        assert_eq!(wall_of(&rig, &relay), Wall::Walled);
+        assert_eq!(send_once(&rig, &relay, AMPLE).await, Answer::Unanswered);
+        assert_eq!(wall_of(&rig, &relay), Wall::Walled);
+        assert_eq!(
+            send_once(&rig, &relay, AMPLE).await,
+            Answer::Accepted { duplicate: false }
+        );
+        assert_eq!(wall_of(&rig, &relay), Wall::Open);
+
+        assert_eq!(send_once(&rig, &relay, AMPLE).await, REFUSED_FOR_AUTH);
+        assert_eq!(wall_of(&rig, &relay), Wall::Walled);
+        assert!(matches!(
+            send_once(&rig, &relay, AMPLE).await,
+            Answer::Refused {
+                category: TransportEndpointRejectionCategory::Blocked,
+                ..
+            }
+        ));
+        assert_eq!(wall_of(&rig, &relay), Wall::Open);
+
+        assert_eq!(send_once(&rig, &relay, AMPLE).await, REFUSED_FOR_AUTH);
+        assert_eq!(
+            send_once(&rig, &relay, AMPLE).await,
+            Answer::Accepted { duplicate: true }
+        );
+        assert_eq!(wall_of(&rig, &relay), Wall::Open);
+    }
+
+    /// A commit the engine staged by itself, recorded, to `relays`.
+    fn engine_commit(rig: &Rig, relays: &[&ScriptedRelay]) -> TransportPublishRequest {
+        let urls: Vec<&str> = relays.iter().map(|relay| relay.url()).collect();
+        let request = to_circle(&change_event(rig), &urls);
+        store(rig, staged(&request));
+        request
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_engine_commit_to_a_walled_route_is_undone_with_no_frame_in_every_mode_until_the_wall_is_due(
+    ) {
+        let relay = demanding_auth();
+        let rig = rig();
+        assert_eq!(send_once(&rig, &relay, AMPLE).await, REFUSED_FOR_AUTH);
+
+        let holds: [&dyn Fn(); 3] = [
+            &|| rig.gate.set(DriveMode::Full),
+            &|| rig.gate.set(DriveMode::FinishOnly),
+            &|| rig.gate.set_background(background(&rig, true, None)),
+        ];
+        for open in holds {
+            open();
+            let request = engine_commit(&rig, &[&relay]);
+            let refusals = rig
+                .adapter
+                .commit_size_refusals(&request.message, &request.target)
+                .await;
+            assert_eq!(refusals.len(), 1);
+            assert_eq!(refusals[0].kind, TransportEndpointFailureKind::NotExposed);
+            assert!(refusals[0].proves_nothing_sent());
+            assert!(rig.gate.take_tally().gate_declined);
+        }
+        assert_eq!(relay.offers(), 1, "no frame after the refusal");
+
+        rig.clock.advance(AMBIGUOUS_RETRY_BASE);
+        assert_eq!(wall_of(&rig, &relay), Wall::Due);
+        rig.gate.set(DriveMode::Full);
+        let request = engine_commit(&rig, &[&relay]);
+        assert!(rig
+            .adapter
+            .commit_size_refusals(&request.message, &request.target)
+            .await
+            .is_empty());
+        let _ = rig.adapter.publish_commit(request).await;
+        assert_eq!(relay.offers(), 2, "the re-test");
+        assert_eq!(wall_of(&rig, &relay), Wall::Walled);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_engine_commit_goes_to_the_open_relays_of_a_partly_walled_route_and_not_to_the_walled_one(
+    ) {
+        let (walled, open) = (demanding_auth(), ScriptedRelay::start());
+        let rig = rig();
+        assert_eq!(send_once(&rig, &walled, AMPLE).await, REFUSED_FOR_AUTH);
+        let event = change_event(&rig);
+        store(
+            &rig,
+            staged(&to_circle(&event, &[walled.url(), open.url()])),
+        );
+        // MDK asks for each endpoint on its own.
+        let adapter = &rig.adapter;
+        let refusals = |relay: &ScriptedRelay| {
+            let request = to_circle(&event, &[relay.url()]);
+            async move {
+                adapter
+                    .commit_size_refusals(&request.message, &request.target)
                     .await
-                    .expect("the send is held");
-                release.send_replace(true);
-            },
-        );
-        drop(permit);
-        assert_eq!(accepted(&taken), 1);
-        assert_eq!(
-            failure(refused).kind,
-            TransportEndpointFailureKind::TerminalRejected
-        );
-        assert_eq!(
-            walled.offers(),
-            1,
-            "the identity was not shown to the relay"
-        );
+            }
+        };
 
-        let (open, walled) = (ScriptedRelay::start(), auth_wall(|| Verdict::Keep));
-        let welcome = welcome_event(rig.clock.secs());
-        let result = rig
+        let at_walled = refusals(&walled).await;
+        assert_eq!(at_walled.len(), 1);
+        assert_eq!(at_walled[0].kind, TransportEndpointFailureKind::NotExposed);
+        assert!(refusals(&open).await.is_empty());
+        let sent = rig
             .adapter
-            .publish(to_inbox(&welcome, &[open.url(), walled.url()]))
+            .publish_commit(to_circle(&event, &[open.url()]))
             .await;
-        assert_eq!(accepted(&result), 1);
-        assert_eq!(failures(result).len(), 1);
-        assert_eq!(walled.offers(), 1);
+
+        assert_eq!(accepted(&sent), 1);
+        assert_eq!(
+            (walled.offers(), open.offers()),
+            (1, 1),
+            "the walled relay saw only the send that walled it"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_location_no_relay_took_is_resent_once_and_only_while_it_can_end_in_time() {
-        let identity = Keys::generate();
-        let rig = rig(Some(&identity));
+    async fn a_users_change_to_a_walled_route_is_sent() {
+        let relay = demanding_auth();
+        let rig = rig();
+        assert_eq!(send_once(&rig, &relay, AMPLE).await, REFUSED_FOR_AUTH);
 
-        let walled = auth_wall(|| Verdict::Keep);
-        let location = location_event(&rig, rig.clock.secs() + 228);
-        let permit = rig.gate.location_send(CIRCLE.to_vec());
-        let result = rig
-            .adapter
-            .publish(to_circle(&location, &[walled.url()]))
-            .await;
-        drop(permit);
-        assert_eq!(accepted(&result), 1);
-        assert_eq!(walled.offers(), 3);
-
-        // Too close to its expiration for a resend to end before it.
-        let walled = auth_wall(|| Verdict::Keep);
-        let ceiling = auth_send_ceiling(AUTH_RETRY_ACK).as_secs();
-        let closing = location_event(&rig, rig.clock.secs() + ceiling);
-        let mut rig = rig;
-        rig.adapter.location = Budget {
-            dial: Duration::from_secs(1),
-            answer: Duration::from_secs(1),
-            ..unpaced(AMPLE)
-        };
-        let permit = rig.gate.location_send(CIRCLE.to_vec());
-        let result = rig
-            .adapter
-            .publish(to_circle(&closing, &[walled.url()]))
-            .await;
-        drop(permit);
-        assert_eq!(accepted(&result), 0);
-        assert_eq!(walled.offers(), 1);
-
-        // And never outside a send the host marked: nothing says no other
-        // relay took it.
-        let walled = auth_wall(|| Verdict::Keep);
-        let unmarked = location_event(&rig, rig.clock.secs() + 228);
-        let result = rig
-            .adapter
-            .publish(to_circle(&unmarked, &[walled.url()]))
-            .await;
-        assert_eq!(accepted(&result), 0);
-        assert_eq!(walled.offers(), 1);
+        for queued in [false, true] {
+            let request = to_circle(&change_event(&rig), &[relay.url()]);
+            let mut row = staged(&request);
+            if queued {
+                row.set_queued_intent(MessageId::new(vec![5; 32]))
+                    .expect("a queued intent");
+            } else {
+                row.set_host_change("add_members").expect("a host change");
+            }
+            store(&rig, row);
+            assert!(rig
+                .adapter
+                .commit_size_refusals(&request.message, &request.target)
+                .await
+                .is_empty());
+            let refused = failure(rig.adapter.publish_commit(request).await);
+            assert_eq!(
+                refused.rejection_category,
+                Some(TransportEndpointRejectionCategory::AuthRequired)
+            );
+        }
+        assert_eq!(relay.offers(), 3, "each change re-tested the wall");
     }
 
-    // ── The rest of the trait ────────────────────────────────────────────────
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_wall_is_retested_at_most_once_per_wait() {
+        let relay = demanding_auth();
+        let rig = rig();
+        let ask = || async {
+            let request = engine_commit(&rig, &[&relay]);
+            let refusals = rig
+                .adapter
+                .commit_size_refusals(&request.message, &request.target)
+                .await;
+            if refusals.is_empty() {
+                let _ = rig.adapter.publish_commit(request).await;
+            }
+        };
+
+        ask().await;
+        assert_eq!(relay.offers(), 1);
+        for _ in 0..5 {
+            rig.clock.advance(Duration::from_secs(5));
+            ask().await;
+        }
+        assert_eq!(relay.offers(), 1, "inside the first 30 s");
+        rig.clock.advance(Duration::from_secs(5));
+        ask().await;
+        ask().await;
+        assert_eq!(relay.offers(), 2, "one re-test, then walled again");
+        // The next wait is twice as long.
+        rig.clock.advance(AMBIGUOUS_RETRY_BASE);
+        ask().await;
+        assert_eq!(relay.offers(), 2);
+        rig.clock.advance(AMBIGUOUS_RETRY_BASE);
+        ask().await;
+        assert_eq!(relay.offers(), 3);
+    }
+
+    #[test]
+    fn a_route_is_walled_only_while_every_relay_of_it_is() {
+        let Rig {
+            routing,
+            relay,
+            clock,
+            ..
+        } = rig();
+        let listed = endpoints(&[
+            "wss://relay.example",
+            "wss://other.example",
+            "wss://10.0.0.7",
+        ]);
+        let answer = |url: &str, answer: Answer| {
+            let url = RelayUrl::parse(url).expect("a relay url");
+            relay.remember(&url, EventId::from_byte_array([0; 32]), answer, true);
+        };
+        routing.set_circle(
+            CIRCLE.to_vec(),
+            Some(CircleRoute {
+                group: GroupId::new(vec![7; 32]),
+                relays: listed,
+                retained_since: None,
+            }),
+        );
+        assert!(!routing.route_walled(&CIRCLE));
+        assert!(!routing.route_walled(&[1; 32]), "no route");
+
+        answer("wss://relay.example", REFUSED_FOR_AUTH);
+        assert!(!routing.route_walled(&CIRCLE));
+        // A relay Haven does not send to is not part of the route.
+        answer("wss://other.example", REFUSED_FOR_AUTH);
+        assert!(routing.route_walled(&CIRCLE));
+        // A wall that is due still stands until a relay answers otherwise.
+        clock.advance(AMBIGUOUS_RETRY_BASE);
+        assert!(routing.route_walled(&CIRCLE));
+
+        answer("wss://other.example", Answer::Accepted { duplicate: false });
+        assert!(!routing.route_walled(&CIRCLE));
+    }
+
+    #[test]
+    fn a_latch_moves_the_token_and_every_end_moves_it_again() {
+        let latch = SendsLatch::default();
+        let read = latch.epoch();
+        latch.end();
+        let after = latch.epoch();
+        assert_ne!(read, after);
+        latch.end();
+        assert_ne!(after, latch.epoch());
+        assert_ne!(read, latch.epoch());
+    }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn the_adapter_fabricates_no_delivery_reads_nothing_back_and_measures_the_sent_bytes() {
-        let rig = rig(None);
+        let rig = rig();
         let event = change_event(&rig);
         let request = to_circle(&event, &["wss://relay.example", "wss://other.example"]);
 
@@ -3855,7 +4679,13 @@ mod tests {
             rig.adapter
                 .event_size_limits()
                 .max_event_bytes(&request.target.endpoints()[0]),
-            Some(RELAY_EVENT_CAP)
+            None
+        );
+        assert_eq!(
+            rig.adapter
+                .event_size_limits()
+                .publish_endpoints(&request.target),
+            request.target.endpoints()
         );
         assert_eq!(
             rig.adapter
@@ -3868,7 +4698,7 @@ mod tests {
     async fn one_request_for_several_relays_writes_one_frame_to_each_and_answers_for_each() {
         let (taking, refusing) = (ScriptedRelay::start(), ScriptedRelay::start());
         refusing.on_publish(|_| Verdict::Refuse("blocked: no".to_owned()));
-        let rig = rig(None);
+        let rig = rig();
         let welcome = welcome_event(rig.clock.secs());
 
         let report = rig

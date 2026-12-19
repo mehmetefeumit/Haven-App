@@ -37,9 +37,7 @@ use super::clock_skew;
 use super::discovery::discovery_relays;
 use super::error::{InvalidUrlReason, RelayError, RelayResult};
 use super::fanout;
-use super::identity::{
-    self, with_identity_relay, AuthTracker, AuthVerdict, IdentityUse, AUTH_WAIT,
-};
+use super::identity::{with_identity_relay, AuthTracker, AuthVerdict, AUTH_WAIT};
 use super::maintenance::key_package::{
     is_pre_migration_key_package_of, kp_event_d_tag, KeyPackageCandidate,
 };
@@ -223,23 +221,11 @@ pub const OFFER_ACK_TIMEOUT: Duration = PROFILE_PUBLISH_ACK_TIMEOUT;
 /// did, the late relay's copy is an extra archive.
 pub(super) const LOCATION_ACK_WINDOW: Duration = Duration::from_secs(5);
 
-/// The `OK` window of an authenticated resend: one to a relay that answered
-/// an anonymous send `auth-required:` (owner decisions D1b, D1c). The
-/// location's own, so a location's resend fits the window its send is
-/// priced in.
-pub const AUTH_RETRY_ACK: Duration = LOCATION_ACK_WINDOW;
-
-/// The longest one authenticated resend takes, in milliseconds
-/// ([`identity::auth_send_ceiling`]): what every budget a resend can run
-/// inside adds.
-pub const AUTH_RETRY_MS: u64 = identity::auth_send_ceiling(AUTH_RETRY_ACK).as_secs() * 1_000;
-
 /// The longest one location send holds the radio: the connect and the
-/// acknowledgement window, once, and then at most one authenticated resend
-/// to the relays that asked for one. What a location's record must have left
+/// acknowledgement window, once. What a location's record must have left
 /// before its expiration for a send to be begun.
 pub const LOCATION_SEND_MS: u64 =
-    (CONNECTION_TIMEOUT.as_secs() + LOCATION_ACK_WINDOW.as_secs()) * 1_000 + AUTH_RETRY_MS;
+    (CONNECTION_TIMEOUT.as_secs() + LOCATION_ACK_WINDOW.as_secs()) * 1_000;
 const _: () = assert!(
     LOCATION_ACK_WINDOW.as_millis() < DEFAULT_TIMEOUT.as_millis(),
     "a location's window must stay tighter than a change's, or a silent relay \
@@ -1955,27 +1941,22 @@ impl RelayManager {
                     log::debug!("[RelayManager] own inbox: skipping one invalid relay url");
                     return unreached(relay.clone());
                 };
-                let read = with_identity_relay(
-                    Arc::clone(signer),
-                    &url,
-                    IdentityUse::Read,
-                    |mut conn| async move {
-                        // A challenge answered before the REQ decides how its
-                        // refusal reads.
-                        let mut auth = AuthTracker::default();
-                        while let Some(notification) = conn.in_hand() {
-                            auth.observe(&notification);
-                        }
-                        Self::read_one_relays_answer(
-                            &conn.relay,
-                            conn.notifications,
-                            Some(auth),
-                            filter,
-                            DEFAULT_TIMEOUT,
-                        )
-                        .await
-                    },
-                )
+                let read = with_identity_relay(Arc::clone(signer), &url, |mut conn| async move {
+                    // A challenge answered before the REQ decides how its
+                    // refusal reads.
+                    let mut auth = AuthTracker::default();
+                    while let Some(notification) = conn.in_hand() {
+                        auth.observe(&notification);
+                    }
+                    Self::read_one_relays_answer(
+                        &conn.relay,
+                        conn.notifications,
+                        Some(auth),
+                        filter,
+                        DEFAULT_TIMEOUT,
+                    )
+                    .await
+                })
                 .await;
                 let Ok((drained, refused, events)) = read else {
                     log::debug!("[RelayManager] own inbox: one relay did not respond");
