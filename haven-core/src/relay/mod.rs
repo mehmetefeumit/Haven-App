@@ -47,6 +47,7 @@ pub mod publishers;
 #[cfg(any(test, feature = "test-utils"))]
 pub mod recording_front;
 pub mod retick;
+pub mod runtime_transport;
 #[cfg(any(test, feature = "test-utils"))]
 pub mod scripted_relay;
 mod types;
@@ -69,8 +70,8 @@ pub use error::{InvalidUrlReason, RelayError, RelayResult};
 #[cfg(feature = "test-utils")]
 pub use manager::NegProbe;
 pub use manager::{
-    allow_ws_loopback_for_test, ws_loopback_allowed_for_test, FanoutTransport, MemberLookup,
-    Nip65Relays, RelayManager, SendAck, AUTH_RETRY_MS, OFFER_ACK_TIMEOUT, OWN_INBOX_READ_CAP,
+    allow_ws_loopback_for_test, ws_loopback_allowed_for_test, MemberLookup, Nip65Relays,
+    RelayManager, SendAck, AUTH_RETRY_MS, OFFER_ACK_TIMEOUT, OWN_INBOX_READ_CAP,
 };
 pub(crate) use manager::{foreign_relay_dialable, retain_dialable_foreign_relays};
 #[cfg(any(test, feature = "test-utils"))]
@@ -82,6 +83,7 @@ pub use publishers::{
 };
 pub use types::{InboxRead, PublishResult, RelayConnectionStatus, RelayFetchOutcome, RelayStatus};
 pub use url_norm::{canonicalize, normalize_relay_url};
+pub use verified::{VerifiedEvent, VerifiedOptions};
 
 use crate::log_alias::{self, LogAliasClass, LogHandle};
 

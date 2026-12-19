@@ -1,23 +1,20 @@
 //! Haven's own NIP-77 pass: a by-id recovery of what a relay holds of a
 //! circle's window and this device lacks, inside wakes the app already has.
 //!
-//! # What a relay learns, and why MDK's call is not used
+//! # What a relay learns
 //!
-//! MDK's `NostrSdkRelayClient::reconcile_subscription` hands the relay the
-//! device's inventory as negentropy's local set, and a range of fewer than 32
-//! items goes out as raw ids (negentropy 0.5.0 `lib.rs` 311-319): the relay is
-//! told which ids the device holds, ids it never stored included. It also
-//! merges every relay's answer, fetches from every relay, and saves its cursor
-//! from inside the network call (v0.10.4 `transport-nostr-adapter/src/sdk_client.rs`
-//! 80-93, 398-428; `docs/MDK_UPSTREAM_TRACKER.md` T-NIP77-DRIVER). So each
-//! session here advertises an EMPTY set — its opening message is always
+//! Each session advertises an EMPTY set — its opening message is always
 //! `6100000200` and it never sends a fingerprint — as a dry run in the
 //! download direction, which sends no REQ and no EVENT
-//! ([`RelayManager::neg_remote_ids`]). The device then diffs the relay's ids
-//! against MDK's inventory locally and asks THAT relay alone, by id, for what
-//! it lacks: the relay learns which of its own events in the window the device
-//! does not hold, and by complement which it does — nothing about any other
-//! circle, and nothing it does not itself store.
+//! ([`RelayManager::neg_remote_ids`]). A local set would tell the relay which
+//! ids the device holds, ids the relay never stored included: negentropy
+//! sends a range of fewer than 32 items as raw ids. The device diffs the
+//! relay's ids against MDK's inventory locally and asks THAT relay alone, by
+//! id, for what it lacks: the relay learns which of its own events in the
+//! window the device does not hold, and by complement which it does — nothing
+//! about any other circle, and nothing it does not itself store. No relay's
+//! answer is merged with another's, and the cursors are saved here, outside
+//! the network call (`docs/MDK_UPSTREAM_TRACKER.md` T-NIP77-DRIVER).
 //!
 //! # When it runs
 //!
@@ -36,26 +33,25 @@ use super::RelayManager;
 use crate::nostr::mls::types::GroupId;
 use crate::nostr::mls::{IngestClass, SessionManager};
 
-/// How long one routing's session and its by-id fetch may take: MDK's
-/// per-route budget (`sdk_client.rs` 62, `SDK_RECONCILIATION_WAIT`).
+/// How long one routing's session and its by-id fetch may take.
 pub const NEG_ROUTE_WAIT: Duration = Duration::from_secs(2);
-/// How long a relay has to answer the opening message before it is read as
-/// not speaking NIP-77 (`sdk_client.rs` 63).
+/// How long a relay has to answer the opening message before the session is
+/// given up.
 pub const NEG_NEGOTIATION_WAIT: Duration = Duration::from_millis(500);
 /// The session filter's `limit`, and the size of an answer read as capped.
 ///
-/// MDK's inventory ceiling per route (`sdk_client.rs` 69, `storage-sqlite`
+/// MDK's inventory ceiling per route (`storage-sqlite`
 /// `TRANSPORT_RECONCILIATION_MAX_ITEMS_PER_ROUTE`).
 pub const NEG_SET_LIMIT: usize = 16_384;
-/// Ids asked for by id per relay per pass (`sdk_client.rs` 66).
+/// Ids asked for by id per relay per pass.
 pub const NEG_REPLAY_BATCH: usize = 128;
-/// Routings one pass reconciles (`marmot-app/src/client/sync.rs` 52).
+/// Routings one pass reconciles.
 pub const NEG_ROUTES_PER_PASS: usize = 4;
 /// Haven's own spacing between the starts of two passes.
 ///
-/// MDK's ten-second quantum is a budget for one whole pass (`sync.rs` 49); a
-/// burst's budget is shorter, so Haven runs the routes of a pass at once and
-/// spaces the passes.
+/// MDK's ten-second quantum is a budget for one whole pass (`marmot-app`
+/// `TRANSPORT_RECONCILIATION_QUANTUM`); a burst's budget is shorter, so Haven
+/// runs the routes of a pass at once and spaces the passes.
 pub const NEG_PASS_SPACING_MS: u64 = 10_000;
 /// How far back a session asks: MDK's retention window, read off the local
 /// clock alone.
@@ -68,9 +64,10 @@ const NEG_MEMO_SWEEP: usize = 1_024;
 /// What one routing's judged ids are cut to once past [`NEG_SET_LIMIT`].
 const NEG_MEMO_LOW_WATER: usize = NEG_SET_LIMIT / 4 * 3;
 
-/// The texts the pool gives an explicit refusal of NIP-77
-/// (`nostr-relay-pool` 0.44.3 `relay/error.rs` 169; negentropy 0.5.0
-/// `error.rs` 61-62). Compared, never kept or formatted (Security Rule 15).
+/// The texts the SDK gives an explicit refusal of NIP-77 (nostr-sdk's
+/// "negentropy not supported" error; negentropy's
+/// `Error::UnsupportedProtocolVersion`). Compared, never kept or logged
+/// (Security Rule 15).
 const NEG_REFUSALS: [&str; 2] = [
     "negentropy not supported",
     "server does not support our negentropy protocol version",
@@ -103,7 +100,7 @@ impl NegAnswer {
         Self::Saturated(lowest.into_iter().collect())
     }
 
-    /// The answer a session the pool failed with `text` gives.
+    /// The answer a session the SDK failed with `text` gives.
     pub(crate) fn from_failure(text: &str) -> Self {
         if NEG_REFUSALS.contains(&text) {
             Self::Unsupported
@@ -127,7 +124,7 @@ pub(crate) struct NegRoute {
 #[derive(Default)]
 pub(crate) struct NegMemo {
     /// Relays that refused NIP-77 outright; skipped from then on. A relay
-    /// that only failed to answer is never here (`sdk_client.rs` 180-183).
+    /// that only failed to answer is never here.
     unsupported: HashSet<String>,
     /// When the last pass began, on [`SessionManager::legacy_now_ms`].
     pass_began_ms: Option<u64>,
@@ -375,9 +372,8 @@ impl Drop for UnreadHold<'_> {
 /// Begins a pass over `routes` if the spacing allows: the routes, deduplicated
 /// and sorted by routing id, rotated to start after MDK's durable route cursor
 /// and cut to [`NEG_ROUTES_PER_PASS`]. The cursor moves to the last route
-/// taken before any network I/O, as MDK's does (`sync.rs` 931-932), so a pass
-/// a kill cuts short cannot pin the routes behind it. Empty when no pass may
-/// begin.
+/// taken before any network I/O, so a pass a kill cuts short cannot pin the
+/// routes behind it. Empty when no pass may begin.
 pub(crate) async fn begin_pass(
     session: &SessionManager,
     mut routes: Vec<NegRoute>,
@@ -480,7 +476,7 @@ pub(crate) async fn reconcile_route(
     let (asks, cursor, every_one) =
         batches(&missing, session.neg_replay_cursor(&route.routing_id).await);
     whole &= every_one;
-    // Saved before the fetch, as MDK's progress is (`sdk_client.rs` 72-74).
+    // Saved before the fetch, so a fetch a kill cuts short is not asked again.
     if let Some(cursor) = cursor {
         session
             .neg_advance_replay_cursor(&route.routing_id, &cursor)
@@ -589,8 +585,7 @@ async fn fetch_asks<'a>(
 }
 
 /// At most [`NEG_REPLAY_BATCH`] of `sorted`, starting after `after` and
-/// wrapping: MDK's `bounded_reconciliation_remote_ids` (`sdk_client.rs`
-/// 96-110), so a batch the engine keeps refusing cannot starve the ids
+/// wrapping, so a batch the engine keeps refusing cannot starve the ids
 /// behind it.
 fn choose(sorted: &[EventId], after: Option<EventId>) -> Vec<EventId> {
     let mut ids = sorted.to_vec();

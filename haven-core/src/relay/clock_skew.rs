@@ -23,7 +23,7 @@
 //!   same skewed clock, so the event expires early, or is born expired. The
 //!   relay still ACKs it (the publisher sees success!) but a NIP-40-honouring
 //!   relay may drop it and a correctly-clocked peer's relay pool
-//!   (`nostr-relay-pool`) discards it on receipt, before Haven sees it.
+//!   (nostr-sdk's) discards it on receipt, before Haven sees it.
 //!
 //! # The time reference, and what it deliberately is NOT
 //!
@@ -71,9 +71,9 @@ pub const DEVICE_CLOCK_REJECTED_TOKEN: &str = "haven.clock.device_clock_rejected
 /// Clock disagreement past which every location sent across it is lost
 /// (seconds).
 ///
-/// `nostr-relay-pool` drops an event whose NIP-40 expiration is behind the
-/// receiving device's own clock, on receipt and with no grace
-/// (`nostr-relay-pool-0.44.3/src/relay/inner.rs:1193`), and the expiration is
+/// nostr-sdk's relay pool drops an event whose NIP-40 expiration is behind
+/// the receiving device's own clock, on receipt and with no grace (its
+/// `relay/inner.rs`, `event.is_expired()`), and the expiration is
 /// `created_at + LOCATION_MESSAGE_RETENTION_SECS` by the sender's clock. At
 /// this disagreement a location's residency is zero: a publisher lagging by it
 /// loses **100 %** of its updates while still seeing a successful relay ACK,
@@ -199,7 +199,7 @@ const BEHIND_PHRASES: &[&str] = &[
 /// Deliberately excludes the bare word `time`: "connection timed out" and
 /// "operation timed out" are transport failures, not clock verdicts, and
 /// `rejected_by` carries transport errors alongside genuine `OK false`
-/// reasons (`nostr-relay-pool` folds both into `Output::failed`).
+/// reasons (the pool folds both into `Output::failed`).
 const UNSPECIFIED_PHRASES: &[&str] = &[
     "too far off",
     "created_at",
@@ -343,7 +343,7 @@ pub fn publish_retry_is_hopeless(any_accepted: bool, rejections: &[(String, Stri
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nostr::prelude::{EventBuilder, Keys, Kind, Tag, Timestamp};
+    use nostr::prelude::{EventBuilder, FinalizeEvent, Keys, Kind, Tag, Timestamp};
 
     // ---------------------------------------------------------------------
     // The threshold. Pinned against BOTH bounds it is derived from, so a
@@ -389,8 +389,8 @@ mod tests {
 
     #[test]
     fn total_loss_point_is_the_relay_pools_drop_point() {
-        // `Event::is_expired_at` is the predicate `nostr-relay-pool` applies to
-        // every received event (`relay/inner.rs:1193`, through `is_expired`),
+        // `Event::is_expired_at` is the predicate nostr-sdk's relay pool applies
+        // to every received event (`relay/inner.rs`, through `is_expired`),
         // and the expiration is stamped as the engine stamps a location. Fixed
         // instants make the boundary exact; the real pool is exercised by
         // `tests/relay_pool_expiry_drop_point.rs`.
@@ -402,17 +402,17 @@ mod tests {
                     created_at + LOCATION_MESSAGE_RETENTION_SECS,
                 ))
                 .custom_created_at(created_at)
-                .sign_with_keys(&Keys::generate())
+                .finalize(&Keys::generate())
                 .expect("a locally built event signs")
         };
 
         assert!(
-            !sent_lagging_by(TOTAL_LOSS_SKEW_SECS).is_expired_at(&receiver_now),
+            !sent_lagging_by(TOTAL_LOSS_SKEW_SECS).is_expired_at(receiver_now),
             "at the total-loss point the residency is zero, not negative: \
              the point is past where the pool starts dropping"
         );
         assert!(
-            sent_lagging_by(TOTAL_LOSS_SKEW_SECS + 1).is_expired_at(&receiver_now),
+            sent_lagging_by(TOTAL_LOSS_SKEW_SECS + 1).is_expired_at(receiver_now),
             "one second past the total-loss point the pool must already drop \
              the location: the point is short of where the pool starts dropping"
         );
