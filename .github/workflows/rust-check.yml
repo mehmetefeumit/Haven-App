@@ -228,8 +228,9 @@ jobs:
       # above this is every unit `cargo test --no-run` builds but the doctests,
       # which the haven-core job runs. The test profile, as
       # mixed_version_exchange.sh builds two of them below, so its build finds
-      # them done.
+      # them done. Built after a failed test run too, so one run reports both.
       - name: Build the examples
+        if: ${{ !cancelled() }}
         run: cargo build --profile test --examples
 
       # The mixed-version exchange (docs/LAUNCH_GATE.md, "Upgrade from the

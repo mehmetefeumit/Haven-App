@@ -446,8 +446,9 @@ jobs:
       # normal console reporter (unlike `--reporter`, which would replace it),
       # so the skip gate below gets per-test `skipped` verdicts without costing
       # a second full test run. This is the repo's only `flutter test` over the
-      # whole suite — flutter-check.yml runs `flutter analyze` only — so it is
-      # where the Dart half of the skip gate has to live.
+      # whole suite — flutter-check.yml runs `flutter analyze` and the l10n
+      # parity script only — so it is where the Dart half of the skip gate has
+      # to live.
       #
       # Tee'd for the scan step below; `set -o pipefail` because GitHub's
       # `bash -e` does not set it, and `tee` would otherwise mask a failing
