@@ -2,7 +2,7 @@
 # CI guard: the crop editor's AndroidX classes are Haven's own dependencies,
 # and the start-up initializers that ship are a decision, not a side effect.
 #
-# uCrop 2.2.11 (image_cropper 12.2.1's crop editor, from JitPack) publishes a
+# uCrop 2.2.11 (image_cropper 14.0.0's crop editor, from JitPack) publishes a
 # POM that declares NO dependencies. The AppCompat, Transition and
 # ExifInterface classes its activity loads reached the APK only through other
 # plugins' graphs (shared_preferences_android -> androidx.preference), so a
