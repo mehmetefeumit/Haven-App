@@ -476,7 +476,8 @@ Team alike. Three ways to lift it:
   Flutter job, with one less download from Google's storage per job.
 - *Drop it* (`cache: false` on the 29 `subosito/flutter-action` steps): its
   three entries hold 5.5 GB of a 10 GB store that one main run overfills by
-  two thirds (16.5 GB saved), and what it evicts returns more per byte: the
+  two thirds (16.5 GB saved, with four iOS lanes cancelled before they
+  saved), and what it evicts returns more per byte: the
   Rust caches of the jobs that start a run, haven-core's (1.0 GB) among them,
   whose job took 15.4 min with none. A miss already downloads today, on half
   the jobs measured.
