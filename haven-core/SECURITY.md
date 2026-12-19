@@ -18,13 +18,14 @@ yanked crate, every pub advisory and every vendored package behind upstream as
 a finding (owner decision D1, `docs/CI_RESTRUCTURE_PLAN.md` §8.5). A pull
 request or push fails only on a finding it brings; the daily run
 (`audit-daily.yml`) files one issue per finding in what is merged, and the
-release gate refuses to release while any finding stands. Document findings
-here as they appear. The only exceptions are the reviewed ignores in
+release gate refuses to release while any finding stands. The open issues
+labelled `dependency-audit` list every finding that stands; this file records
+the advisories below. The only exceptions are the reviewed ignores in
 `haven-core/.cargo/audit.toml`, each justified there; an ignore that stops
 matching any advisory is itself a finding, and is deleted rather than left to
 silence the advisory's return.
 
-### Open, non-blocking
+### Open
 
 - **RUSTSEC-2026-0620** — `curve25519-dalek`'s AVX-512 backend can return a
   wrong point for a scalar multiplication on an attacker-chosen Edwards or

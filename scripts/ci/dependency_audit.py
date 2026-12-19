@@ -24,11 +24,13 @@ Usage:
 
 Both trees of a change are judged against one advisory snapshot: a first pass
 fetches the RustSec database and the crates.io index entries of every lockfile,
-the second reads them offline and must name one database commit, and the pub
+the second reads them offline from the one database on disk, and the pub
 advisories are fetched once. cargo-audit skips a crate it cannot look up in the
 index with no more than a line on stderr, so any stderr in the second pass, a
-planted yanked crate it fails to report, or an ignore list other than the one
-the tree declares is "cannot vouch", never a pass.
+planted yanked crate it fails to report, an ignore list other than the one the
+tree declares, or settings other than cargo-audit's full defaults is "cannot
+vouch", never a pass. audit.toml may hold the ignore list and nothing else: any
+other key can turn off a class of findings, select targets or move the database.
 
 Exit: 0 nothing (or nothing new) found, 1 a finding, 2 cannot vouch.
 """
@@ -63,7 +65,7 @@ POLICY_DIR = "haven-core"
 # Yanked on crates.io; the offline pass must report at least one of them.
 CANARY = (("chacha20", "0.10.1"), ("yoke-derive", "0.8.3"))
 REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
-SELF_TEST_CASES = 28
+SELF_TEST_CASES = 31
 
 
 class CannotVouch(Exception):
@@ -88,9 +90,13 @@ def ignore_ids(tree):
         return []
     try:
         with open(path, "rb") as fh:
-            ids = tomllib.load(fh).get("advisories", {}).get("ignore", [])
+            policy = tomllib.load(fh)
     except (OSError, tomllib.TOMLDecodeError) as e:
         raise CannotVouch(f"{AUDIT_TOML} does not parse ({type(e).__name__})") from e
+    if set(policy) - {"advisories"} or not isinstance(policy.get("advisories", {}), dict) or set(
+            policy.get("advisories", {})) - {"ignore"}:
+        raise CannotVouch(f"{AUDIT_TOML} may hold [advisories] ignore and nothing else")
+    ids = policy.get("advisories", {}).get("ignore", [])
     if not isinstance(ids, list) or not all(
             isinstance(i, str) and re.fullmatch(r"RUSTSEC-\d{4}-\d{4}", i) for i in ids):
         raise CannotVouch(f"{AUDIT_TOML}: an ignore entry is not a RUSTSEC id")
@@ -103,8 +109,14 @@ def run_cargo_audit(lock, cwd, fetch):
     return p.returncode, p.stdout, p.stderr
 
 
-def report_of(run, lock, label, cwd, ignores, commits):
-    """One offline cargo-audit report, refused unless it is whole and applied `ignores`."""
+# cargo-audit's defaults: every informational kind, every severity, every target.
+FULL_SETTINGS = {"informational_warnings": ["notice", "unmaintained", "unsound"], "severity": None,
+                 "target_arch": [], "target_os": []}
+
+
+def report_of(run, lock, label, cwd, ignores):
+    """One offline cargo-audit report, refused unless it is whole, ran with the
+    full defaults and applied `ignores`."""
     rc, out, err = run(lock, cwd, False)
     if err.strip():
         raise CannotVouch(f"cargo audit {label}: {err.strip().splitlines()[0]}")
@@ -114,12 +126,15 @@ def report_of(run, lock, label, cwd, ignores, commits):
         report = json.loads(out)
         vulns = report["vulnerabilities"]["list"]
         warnings = report["warnings"]
-        applied = report["settings"]["ignore"]
-        commits.add(report["database"]["last-commit"])
+        settings = report["settings"]
+        applied = settings["ignore"]
+        narrowed = {k: (sorted(settings[k]) if isinstance(v, list) else settings[k]) for k, v in FULL_SETTINGS.items()}
     except (ValueError, KeyError, TypeError) as e:
         raise CannotVouch(f"cargo audit {label}: not a cargo-audit JSON report") from e
     if sorted(applied) != sorted(ignores):
         raise CannotVouch(f"cargo audit {label} applied another ignore list than {AUDIT_TOML}")
+    if narrowed != FULL_SETTINGS:
+        raise CannotVouch(f"cargo audit {label} ran with narrowed settings")
     return vulns, warnings
 
 
@@ -131,14 +146,14 @@ def advisory_ids(vulns, warnings):
     return ids
 
 
-def cargo_findings(tree, rels, run, commits):
+def cargo_findings(tree, rels, run):
     found = []
     ignores = ignore_ids(tree)
     seen = set()
     with tempfile.TemporaryDirectory() as bare:
         for rel in rels:
             lock = os.path.join(tree, rel)
-            vulns, warnings = report_of(run, lock, rel, os.path.join(tree, POLICY_DIR), ignores, commits)
+            vulns, warnings = report_of(run, lock, rel, os.path.join(tree, POLICY_DIR), ignores)
             for v in vulns:
                 a = v["advisory"]
                 found.append(finding("cargo", rel, a["id"], v["package"]["name"], v["package"]["version"],
@@ -149,7 +164,7 @@ def cargo_findings(tree, rels, run, commits):
                     found.append(finding("cargo", rel, a["id"] if a else kind, w["package"]["name"],
                                          w["package"]["version"], kind + (": " + (a.get("title") or "") if a else "")))
             # From an empty directory no audit.toml applies: what the ignores must still match.
-            seen |= advisory_ids(*report_of(run, lock, rel + " (no ignores)", bare, [], commits))
+            seen |= advisory_ids(*report_of(run, lock, rel + " (no ignores)", bare, []))
     found += [finding("cargo-ignore", AUDIT_TOML, i, detail="matches no advisory in any lockfile")
               for i in ignores if i not in seen]
     return found
@@ -164,8 +179,8 @@ def write_canary(d):
     return lock
 
 
-def check_canary(run, lock, commits):
-    _, warnings = report_of(run, lock, "canary", os.path.dirname(lock), [], commits)
+def check_canary(run, lock):
+    _, warnings = report_of(run, lock, "canary", os.path.dirname(lock), [])
     reported = {(w["package"]["name"], w["package"]["version"]) for w in warnings.get("yanked", [])}
     if not reported & set(CANARY):
         raise CannotVouch("the planted yanked crates were not reported: the yanked check did not run")
@@ -253,19 +268,16 @@ def audit(trees, cargo_run, pub_fetch, vendored_run, pub):
     """{tree: findings} for every tree, against one snapshot of every database."""
     present = {t: ([r for r in CARGO_LOCKFILES if os.path.exists(os.path.join(t, r))],
                    [r for r in PUB_LOCKFILES if os.path.exists(os.path.join(t, r))]) for t in trees}
-    commits = set()
     with tempfile.TemporaryDirectory() as d:
         canary = write_canary(d)
         warm(cargo_run, [canary] + [os.path.join(t, r) for t in trees for r in present[t][0]])
-        check_canary(cargo_run, canary, commits)
+        check_canary(cargo_run, canary)
     advisories = pub.fetch_checked(pub_fetch)
     if advisories is None:
         raise CannotVouch("the pub advisory database gave no verdict")
     vendored = vendored_findings(list(trees), vendored_run)
-    result = {t: cargo_findings(t, present[t][0], cargo_run, commits)
+    result = {t: cargo_findings(t, present[t][0], cargo_run)
               + pub_findings(t, present[t][1], pub, advisories) + vendored[t] for t in trees}
-    if len(commits) != 1:
-        raise CannotVouch("the offline reports name more than one advisory database commit")
     return result
 
 
@@ -302,8 +314,9 @@ def main(argv, cargo_run=run_cargo_audit, vendored_run=run_vendored, pub=None, p
                 base_tree(args[1], base)
                 trees.append(base)
             result = audit(trees, cargo_run, pub_fetch or pub.fetch_all, vendored_run, pub)
-    except CannotVouch as e:
-        print(f"::error title=Dependency audit cannot vouch::{e}")
+    except Exception as e:  # noqa: BLE001 - whatever stopped the audit, it found nothing
+        reason = str(e) if isinstance(e, CannotVouch) else f"the audit stopped ({type(e).__name__})"
+        print(f"::error title=Dependency audit cannot vouch::{reason}")
         write_out(out, mode, "unknown", [], [])
         return 2
     found = result[head]
@@ -349,15 +362,17 @@ def self_test():
         return {"kind": kind, "package": {"name": name, "version": version},
                 "advisory": {"id": ident, "title": "t", "aliases": [], "related": []} if ident else None}
 
-    def report(vulns=(), warnings=None, ignore=(), commit="c0"):
-        return json.dumps({"database": {"last-commit": commit}, "settings": {"ignore": list(ignore)},
+    def report(vulns=(), warnings=None, ignore=()):
+        settings = {"target_arch": [], "target_os": [], "severity": None, "ignore": list(ignore),
+                    "informational_warnings": ["unmaintained", "unsound", "notice"]}
+        return json.dumps({"database": {"last-commit": None}, "settings": settings,
                            "vulnerabilities": {"found": bool(vulns), "list": list(vulns)},
                            "warnings": warnings or {}})
 
     class FakeCargo:
         """cargo-audit over fixture trees: each lockfile's text names its fixture."""
-        def __init__(self, fixtures, stderr="", commit_of=None, canary=True):
-            self.fixtures, self.stderr, self.commit_of, self.canary = fixtures, stderr, commit_of or {}, canary
+        def __init__(self, fixtures, stderr="", canary=True):
+            self.fixtures, self.stderr, self.canary = fixtures, stderr, canary
             self.offline_before_warm = False
             self.warmed = set()
 
@@ -372,12 +387,12 @@ def self_test():
             applied = ignore_ids(os.path.dirname(cwd)) if policy else []
             if "[[package]]" in text:  # the canary
                 y = {"yanked": [warn("yanked", None, n, v) for n, v in CANARY]} if self.canary else {}
-                return 0, report(warnings=y, commit="c0"), ""
+                return 0, report(warnings=y), ""
             vulns, warnings = self.fixtures[text.strip()]
             vulns = [v for v in vulns if v["advisory"]["id"] not in applied]
             warnings = {k: [w for w in ws if not (w["advisory"] and w["advisory"]["id"] in applied)]
                         for k, ws in warnings.items()}
-            return (1 if vulns else 0), report(vulns, warnings, applied, self.commit_of.get(text.strip(), "c0")), self.stderr
+            return (1 if vulns else 0), report(vulns, warnings, applied), self.stderr
 
     class FakePub:
         def read_packages(self, path):
@@ -389,7 +404,7 @@ def self_test():
         def findings(self, packages, advisories):
             return [("http", packages["http"], g) for g, bad in advisories if packages["http"] == bad]
 
-    def tree(root, cargo, pub="1.0.0", ignores=(), vendored=True):
+    def tree(root, cargo, pub="1.0.0", ignores=(), vendored=True, policy=""):
         for rel in CARGO_LOCKFILES:
             os.makedirs(os.path.dirname(os.path.join(root, rel)), exist_ok=True)
             with open(os.path.join(root, rel), "w", encoding="utf-8") as fh:
@@ -400,7 +415,7 @@ def self_test():
                 fh.write(pub + "\n")
         os.makedirs(os.path.join(root, POLICY_DIR, ".cargo"), exist_ok=True)
         with open(os.path.join(root, AUDIT_TOML), "w", encoding="utf-8") as fh:
-            fh.write("# policy\n[advisories]\nignore = [\n" + "".join(f'  "{i}",  # why\n' for i in ignores) + "]\n")
+            fh.write("# policy\n[advisories]\nignore = [\n" + "".join(f'  "{i}",  # why\n' for i in ignores) + "]\n" + policy)
         if vendored:
             os.makedirs(os.path.join(root, "third_party", "pkg"), exist_ok=True)
 
@@ -484,9 +499,22 @@ def self_test():
     expect("every lockfile of both trees is fetched before any is read offline", fake.offline_before_warm, False)
     expect("a canary cargo-audit does not report is cannot-vouch",
            run_tree("full", {"cargo": {}}, cargo=FakeCargo(fixtures, canary=False))[0], 2)
-    expect("two database commits across the reports is cannot-vouch",
-           run_tree("change", {"cargo": {"haven-core/Cargo.lock": "vuln"}}, {"cargo": {}},
-                    cargo=FakeCargo(fixtures, commit_of={"vuln": "c1"}))[0], 2)
+    expect("an audit.toml that turns off the yanked check is cannot-vouch",
+           run_tree("full", {"cargo": {"haven-core/Cargo.lock": "yanked"}, "policy": "[yanked]\nenabled = false\n"})[0], 2)
+    expect("an audit.toml that narrows the informational warnings is cannot-vouch",
+           run_tree("full", {"cargo": {"haven-core/Cargo.lock": "warn"},
+                             "policy": "informational_warnings = []\n"})[0], 2)
+
+    class Narrowed(FakeCargo):
+        def __call__(self, lock, cwd, fetch):
+            rc, out, err = super().__call__(lock, cwd, fetch)
+            if not fetch and out:
+                r = json.loads(out)
+                r["settings"]["informational_warnings"] = ["notice"]
+                out = json.dumps(r)
+            return rc, out, err
+    expect("a report run with narrowed settings is cannot-vouch",
+           run_tree("full", {"cargo": {}}, cargo=Narrowed(fixtures))[0], 2)
 
     class WrongPolicy(FakeCargo):
         def __call__(self, lock, cwd, fetch):
@@ -525,6 +553,19 @@ def self_test():
     except CannotVouch:
         got = "refused"
     expect("a tracked lockfile the audit does not list is refused", got, "refused")
+
+    def missing_tool(lock, cwd, fetch):
+        raise FileNotFoundError("cargo")
+    with tempfile.TemporaryDirectory() as d:
+        tree(d, {})
+        with open(os.devnull, "w", encoding="utf-8") as quiet:
+            saved, sys.stdout = sys.stdout, quiet
+            try:
+                rc = main(["full"], cargo_run=missing_tool, vendored_run=vend_ok, pub=FakePub(),
+                          pub_fetch=lambda: [("GHSA-p", "9.9.9")], head=d)
+            finally:
+                sys.stdout = saved
+        expect("an audit that stops on an unexpected error is cannot-vouch", rc, 2)
 
     expect("every case ran", checked, SELF_TEST_CASES - 1)
     print("self-test: all cases passed" if fails == 0 else f"self-test: {fails} case(s) failed")
