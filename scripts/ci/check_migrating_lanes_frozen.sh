@@ -8,13 +8,15 @@
 # silently; so each such file is pinned here by its sha256, and changing it
 # takes changing the pin in the same diff, beside the row that must mirror it.
 #
-#   F1  every pinned file exists and hashes to its pin
+#   F1  every pinned file exists and hashes to its pin; a line whose pin is
+#       `retired` names a file that no longer exists
 #   F2  every pinned lane id is a row of the manifest
 #   F3  every row of the manifest is pinned: a lane moved without freezing
 #       its old file is the drift this guard exists for
 #
-# When an old file is deleted, its line goes with it; when the last one goes,
-# this guard is retired (guards.manifest `retired`).
+# The diff that deletes an old file writes `retired` in place of its hash, so
+# its row stays accounted for; when every line is `retired`, this guard is
+# retired (guards.manifest `retired`).
 #
 # Modes:
 #   check_migrating_lanes_frozen.sh               the repository
@@ -40,8 +42,13 @@ check() {
   fi
   while read -r id path pin; do
     [[ -n "${id}" ]] || continue
-    if [[ ! -f "${root}/${path}" ]]; then
-      echo "FAIL F1 ${path} (lane ${id}) is pinned but missing: delete its line here in the diff that deletes it" >&2
+    if [[ "${pin}" == retired ]]; then
+      if [[ -e "${root}/${path}" ]]; then
+        echo "FAIL F1 ${path} (lane ${id}) is marked retired but still exists" >&2
+        fail=1
+      fi
+    elif [[ ! -f "${root}/${path}" ]]; then
+      echo "FAIL F1 ${path} (lane ${id}) is pinned but missing: write 'retired' for its hash in the diff that deletes it" >&2
       fail=1
     else
       got="$(sha256sum "${root}/${path}" | cut -d' ' -f1)"
@@ -107,15 +114,22 @@ self_test() {
   fixture unpinned old new
   _case "a row with no frozen old workflow fails" 1 "F3" "${tmp}/unpinned" "${table}"
 
+  fixture retired old
+  rm "${tmp}/retired/.github/workflows/e2e-old.yml"
+  _case "a deleted old workflow marked retired passes, its row still accounted for" 0 - "${tmp}/retired" "old .github/workflows/e2e-old.yml retired"
+
+  fixture notgone old
+  _case "an old workflow marked retired that still exists fails" 1 "F1" "${tmp}/notgone" "old .github/workflows/e2e-old.yml retired"
+
   fixture nomanifest old
   rm "${tmp}/nomanifest/tooling/e2e/lanes.json"
   _case "no readable manifest fails" 1 "unreadable" "${tmp}/nomanifest" "${table}"
 
-  if ((failures > 0)); then
-    echo "check_migrating_lanes_frozen.sh: self-test FAILED (${failures}/${cases})" >&2
+  if ((failures > 0 || cases != 8)); then
+    echo "check_migrating_lanes_frozen.sh: self-test FAILED (${failures} failed, ${cases} of 8 cases ran)" >&2
     return 1
   fi
-  echo "check_migrating_lanes_frozen.sh: self-test passed (${cases}/${cases}: an unchanged pinned file passes; an edited or deleted one, a pinned lane with no row, a row with no pin and an unreadable manifest each fail)."
+  echo "check_migrating_lanes_frozen.sh: self-test passed (${cases}/${cases}: an unchanged pinned file and a deleted one marked retired pass; an edited one, one deleted unmarked or marked but present, a pinned lane with no row, a row with no pin and an unreadable manifest each fail)."
 }
 
 command -v jq >/dev/null || { echo "check_migrating_lanes_frozen.sh: jq is required" >&2; exit 2; }

@@ -126,7 +126,10 @@
 #      the one logscan-tooling built and tested, so the scanner path is a
 #      constant there, never read from the environment, and has exactly one
 #      writer, in `cmd_prepare`, after `verify_inputs` has checked the file
-#      against the digest that job published.
+#      against the digest that job published. Their rows, in
+#      tooling/e2e/lanes.json, become those lanes' environment, so no key in
+#      that manifest may name the scan's own variables (`HAVEN_LOGSCAN*`):
+#      a row could otherwise choose the binary, or turn the scan off.
 #
 # Pure grep/awk, no toolchain — belongs in repo-guards.yml.
 #
@@ -154,7 +157,7 @@ readonly SUMMARIZE_SH='tooling/e2e/ci/summarize-wire-journal.sh'
 readonly E2E_CI_DIR='tooling/e2e/ci'
 # Check 6's one scanned file outside both directories: it writes issue bodies.
 readonly FILE_SOAK_ISSUE='scripts/ci/file_soak_issue.sh'
-readonly SELF_TEST_FIXTURES=99
+readonly SELF_TEST_FIXTURES=102
 
 # Trees that ship. `haven/integration_test` is deliberately absent: that is the
 # harness, and it is where the sentinel emitter belongs.
@@ -505,8 +508,24 @@ check_logscan_binary_not_overridden() {
     fail "no .github/workflows/e2e-*.yml found — this check would pass vacuously."
     return 1
   fi
+  check_lane_manifest_scan_keys "${root}" || rc=1
   check_lane_scanner_writer "${root}" || rc=1
   return "${rc}"
+}
+
+# 7, for the lane manifest: a row's env is its lane's, so no key anywhere in
+# it may name the scan's variables.
+check_lane_manifest_scan_keys() {
+  local manifest="$1/tooling/e2e/lanes.json" keys
+  [[ -f "${manifest}" ]] || return 0
+  if ! keys="$(jq -r '[.. | objects | keys[] | select(test("^HAVEN_LOGSCAN"))] | unique | .[]' "${manifest}")"; then
+    fail "tooling/e2e/lanes.json does not parse; its rows' environment cannot be checked."
+    return 1
+  fi
+  if [[ -n "${keys}" ]]; then
+    fail "tooling/e2e/lanes.json sets $(tr '\n' ' ' <<<"${keys}")— a row's env is its lane's, and the scan's switch, profile and binary are lane.sh's alone: a row could point the log-privacy gate at a binary of its choosing or turn it off."
+    return 1
+  fi
 }
 
 # 7, for lane.sh: the scanner path is a constant with one writer, in prepare,
@@ -1480,6 +1499,17 @@ YAML
   lt="${tmp}/lane-env"; _mk "${lt}"; cp -r "${ok}/.github" "${lt}/"; _lane "${lt}" "${good_prep}"
   sed -i 's|^SCANNER_PATH=.*|SCANNER_PATH="${HAVEN_SCANNER:-${REPO_ROOT}/tooling/logscan/target/release/haven-logscan}"|' "${lt}/tooling/e2e/ci/lane.sh"
   _case "a scanner path the environment can move fails" 1 check_logscan_binary_not_overridden "${lt}"
+
+  _manifest() { # _manifest <tree> <env json>
+    mkdir -p "$1/tooling/e2e"
+    printf '{"schema":1,"lanes":[{"id":"fx","env":%s,"drive":[{"argv":["tooling/e2e/ci/run-x.sh"]}]}]}\n' "$2" > "$1/tooling/e2e/lanes.json"
+  }
+  lt="${tmp}/manifest-ok"; _mk "${lt}"; cp -r "${ok}/.github" "${lt}/"; _manifest "${lt}" '{"HAVEN_LIVE_SYNC":"false"}'
+  _case "a lane manifest whose rows leave the scan alone passes" 0 check_logscan_binary_not_overridden "${lt}"
+  lt="${tmp}/manifest-bin"; _mk "${lt}"; cp -r "${ok}/.github" "${lt}/"; _manifest "${lt}" '{"HAVEN_LIVE_SYNC":"false","HAVEN_LOGSCAN_BIN":"/bin/true"}'
+  _case "a lane manifest row choosing the scanner binary fails" 1 check_logscan_binary_not_overridden "${lt}"
+  lt="${tmp}/manifest-off"; _mk "${lt}"; cp -r "${ok}/.github" "${lt}/"; _manifest "${lt}" '{"HAVEN_LOGSCAN":"false"}'
+  _case "a lane manifest row turning the scan off fails" 1 check_logscan_binary_not_overridden "${lt}"
 
   local nolanes="${tmp}/nolanes"; _mk "${nolanes}"
   rm -f "${nolanes}/.github/workflows/e2e-lane.yml"

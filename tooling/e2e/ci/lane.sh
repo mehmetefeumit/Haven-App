@@ -121,7 +121,9 @@ validate() {
         (if ($r.env | type) != "object" then err($id; "env must be an object")
          else
            ($r.env | to_entries[] |
-             (if (.key | test("^HAVEN_[A-Z0-9_]+$") | not) then err($id; "env key \(.key) is not HAVEN_*") else empty end),
+             (if (.key | test("^HAVEN_[A-Z0-9_]+$") | not) then err($id; "env key \(.key) is not HAVEN_*")
+              elif (.key | test("^HAVEN_(LOGSCAN|LANE)")) then err($id; "env key \(.key) is lane.sh'"'"'s own: the scan switch, its profile and binary, and the lane'"'"'s paths are never a row'"'"'s to set")
+              else empty end),
              (if (.value | type) != "string" or (.value | test("^[^\n\r]*$") | not) then err($id; "env \(.key) must be a one-line string") else empty end)),
            (if ($r.env.HAVEN_LIVE_SYNC // "") | test("^(true|false)$") | not then err($id; "env must declare HAVEN_LIVE_SYNC as true or false") else empty end)
          end),
@@ -138,8 +140,9 @@ validate() {
          else ($r.drive[] |
            (if (.argv | type) != "array" or (.argv | length) == 0 or (.argv[0] | test("^tooling/e2e/ci/run-[a-z0-9-]+\\.sh$") | not)
             then err($id; "a drive argv must start with tooling/e2e/ci/run-*.sh") else empty end),
-           (if (keys - ["argv","drive_env"] | length) > 0 then err($id; "a drive entry holds only argv and drive_env") else empty end),
-           ((.drive_env // {}) | to_entries[] | if (.key | test("^[A-Z][A-Z0-9_]*$") | not) or (.value | type) != "string" then err($id; "bad drive_env \(.key)") else empty end))
+           (if keys != ["argv"] then err($id; "a drive entry holds only argv: the row'"'"'s env is the drive'"'"'s, and the rendered job carries it") else empty end),
+           (if (.argv | type) == "array" and any(.argv[]; (type) != "string" or test("^[A-Za-z0-9_./{}:=+,-]+$") | not)
+            then err($id; "a drive argv word may hold only [A-Za-z0-9_./{}:=+,-]: the rendered command is read as written") else empty end))
          end),
         (if ($r.deadline_min | type) != "number" or $r.deadline_min < 1 or ($r.deadline_min | floor) != $r.deadline_min then err($id; "deadline_min must be a positive integer") else empty end),
         (if ($r.uncapped_min | type) != "number" or $r.uncapped_min <= 0 then err($id; "uncapped_min must be positive") else empty end),
@@ -376,7 +379,7 @@ drive_words() {
 
 cmd_drive() {
   (( $# == 1 )) || die "usage: drive <id>"
-  local id="$1" row rc=0 k v
+  local id="$1" row rc=0
   require_valid
   row="$(row_of "${id}")"
   mkdir -p "${STATE}"
@@ -386,8 +389,6 @@ cmd_drive() {
   cd "${REPO_ROOT}"
   (
     export_row_env "${row}"
-    while IFS=$'\t' read -r k v; do export "${k}=${v}"; done \
-      < <(jq -r '.drive[0].drive_env // {} | to_entries[] | "\(.key)\t\(.value)"' <<<"${row}")
     exec "${words[@]}"
   ) || rc=$?
   echo "${rc}" > "${STATE}/drive.rc"
@@ -401,6 +402,7 @@ cmd_drive() {
 # check_android_sdk_provisioned.sh, …) read this, through
 # scripts/ci/lib/lane_render.sh, in place of the template, so each row's
 # derived caps and command meet the same rules a hand-written lane did.
+readonly TEMPLATE_DRIVE='bash tooling/e2e/ci/lane.sh drive "${HAVEN_LANE}"'
 cmd_render() {
   (( $# == 1 )) || die "usage: render <out-file>"
   local out="$1" plan lanes entry id row script w q env_lines uncapped
@@ -427,7 +429,7 @@ cmd_render() {
           skip && /^    [a-z-]+:/ { skip = 0 }
           skip { next }
           { print }
-        ' "${LANE_WORKFLOW}" | jq -Rr --argjson e "${entry}" --arg script "${script}" '
+        ' "${LANE_WORKFLOW}" | DRIVE_LINE="${TEMPLATE_DRIVE}" jq -Rr --argjson e "${entry}" --arg script "${script}" '
           gsub("\\$\\{\\{ matrix\\.id \\}\\}"; $e.id)
           | gsub("\\$\\{\\{ matrix\\.api \\}\\}"; ($e.api | tostring))
           | gsub("\\$\\{\\{ matrix\\.image \\}\\}"; $e.image)
@@ -436,7 +438,7 @@ cmd_render() {
           | gsub("\\$\\{\\{ matrix\\.step_cap \\}\\}"; ($e.step_cap | tostring))
           | gsub("\\$\\{\\{ matrix\\.job_cap \\}\\}"; ($e.job_cap | tostring))
           | if test("^  lane:$") then "  lane-\($e.id):"
-            elif test("^          script: bash tooling/e2e/ci/lane\\.sh drive ") then "          script: \($script)"
+            elif . == "          script: \(env.DRIVE_LINE)" then "          script: \($script)"
             else . end' \
         | awk -v env_lines="${env_lines}" -v uncapped="${uncapped}" '
             /^    timeout-minutes: [0-9]+$/ && !capped { print "    # job-uncapped-minutes: " uncapped; capped = 1 }
@@ -449,6 +451,14 @@ cmd_render() {
   # guard as text, and a guard that cannot parse it fails anyway — refuse here
   # with the reason.
   if grep -n 'matrix\.' "${out}" >&2; then die "render left a matrix reference in ${out}"; fi
+  # The drive line is replaced only in its exact form, so anything added to
+  # it (a second command, a block `script: |`) survives as `lane.sh drive`
+  # and is refused here rather than hidden from the guards.
+  if grep -nE '^[^#]*lane\.sh drive' "${out}" >&2; then
+    die "the lane workflow's drive step is not exactly 'script: ${TEMPLATE_DRIVE}'; render replaces only that line"
+  fi
+  [[ "$(grep -c '^          script: bash tooling/e2e/ci/run-with-deadline\.sh ' "${out}")" == "$(jq 'length' <<<"${lanes}")" ]] \
+    || die "render wrote a drive command for some rows only"
 }
 
 # The diagnostic slices, the old lane steps' text verbatim. `base` is the
@@ -537,10 +547,12 @@ readonly STAGE_MARKERS="LEAK_DETECTED.txt DIAG_LEAK.txt DIAG_UNSCANNABLE.txt"
 # Closed-world: a file is copied only if it is a `*.log` or a marker; the
 # copies are then scanned as a directory by the runners' own gate (same sink
 # classes, the run's sealed manifest), and a leak empties the directory.
-# Afterwards nothing may be in it that the scan did not see.
+# Afterwards nothing may be in it that the scan did not see. The copies are
+# made and scanned beside <out> and renamed to it only after the verdict, so a
+# cancel or a cap mid-scan leaves nothing for the always() upload.
 stage() {
-  local row="$1" out="$2" dir f base rel rc=0
-  rm -rf "${out:?}"
+  local row="$1" dest="$2" out="$2.staging" dir f base rel rc=0
+  rm -rf "${dest:?}" "${out:?}"
   mkdir -p "${out}"
   while IFS= read -r dir; do
     [[ -d "${dir}" ]] || continue
@@ -582,6 +594,7 @@ stage() {
       return 2
     fi
   done < <(find "${out}" -type f -print0)
+  mv "${out}" "${dest}"
   return "${rc}"
 }
 
@@ -667,6 +680,7 @@ cmd_teardown() {
 # options while both run.
 self_test() {
   local fails=0 n=0
+  local -r SELF_TEST_CASES=109
   # Globals, not locals: the EXIT trap that removes them runs after this
   # function has returned. The staging rule wants the fixture's log directory
   # directly under /tmp.
@@ -718,6 +732,17 @@ self_test() {
   else
     bad "the real manifest does not render: $(tail -3 "${tmp}/err")"
   fi
+  # A drive line render does not replace exactly is refused, not hidden.
+  local wf
+  for wf in '; sleep 7200' 'BLOCK'; do
+    if [[ "${wf}" == BLOCK ]]; then
+      sed 's|^          script: bash tooling/e2e/ci/lane\.sh drive "${HAVEN_LANE}"$|          script: \|\n            bash tooling/e2e/ci/lane.sh drive "${HAVEN_LANE}"|' "${LANE_WORKFLOW}" > "${tmp}/wf.yml"
+    else
+      sed "s|^\(          script: bash tooling/e2e/ci/lane\.sh drive \"\${HAVEN_LANE}\"\)\$|\1${wf}|" "${LANE_WORKFLOW}" > "${tmp}/wf.yml"
+    fi
+    if cmp -s "${tmp}/wf.yml" "${LANE_WORKFLOW}"; then bad "the drive-line mutation (${wf}) did not apply"; continue; fi
+    expect_rc 2 "render refuses a drive line it would not replace (${wf})" -- env HAVEN_LANE_WORKFLOW="${tmp}/wf.yml" bash "${self}" render "${tmp}/wf-rendered.yml"
+  done
   local sum
   sum="$(awk '/^    steps:/{seen=1} seen && /^ *timeout-minutes: [0-9]+ *(#.*)?$/ {s += $2} END{print s + 0}' "${LANE_WORKFLOW}")"
   [[ "${sum}" == "${TEMPLATE_FIXED_CAPS}" ]] \
@@ -731,7 +756,7 @@ self_test() {
   cat > "${root}/tooling/e2e/ci/run-fixture.sh" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$@" > "${FIXTURE_OUT}/argv.$$"
-printf 'HAVEN_LIVE_SYNC=%s HAVEN_LOGSCAN=%s PROFILE=%s EXTRA=%s\n' "${HAVEN_LIVE_SYNC:-}" "${HAVEN_LOGSCAN:-}" "${HAVEN_LOGSCAN_PROFILE:-}" "${FIXTURE_EXTRA:-}" > "${FIXTURE_OUT}/env.$$"
+printf 'HAVEN_LIVE_SYNC=%s HAVEN_LOGSCAN=%s PROFILE=%s\n' "${HAVEN_LIVE_SYNC:-}" "${HAVEN_LOGSCAN:-}" "${HAVEN_LOGSCAN_PROFILE:-}" > "${FIXTURE_OUT}/env.$$"
 echo ran >> "${FIXTURE_OUT}/ran"
 exit "${FIXTURE_RC:-0}"
 EOF
@@ -742,7 +767,7 @@ EOF
     "env":{"HAVEN_E2E_RELAY":"ws://10.0.2.2:7777","HAVEN_LIVE_SYNC":"false"},
     "apks":[{"target":"integration_test/a_test.dart"}],
     "device":{"api":34,"image":"google_apis","memory_mb":6144},"infra":["strfry"],
-    "drive":[{"argv":["tooling/e2e/ci/run-fixture.sh","{apk:a_test}","plain"],"drive_env":{"FIXTURE_EXTRA":"x"}}],
+    "drive":[{"argv":["tooling/e2e/ci/run-fixture.sh","{apk:a_test}","plain"]}],
     "deadline_min":2,"uncapped_min":1,"uncapped_measured":"1 runs, worst 1","logscan_profile":"host","logs":["FXLOGS"],
     "oracles":[],"diag":["base"],"caller":"e2e-android","release_gate":false,"nightly":false}]}'
   fx() { # fx <jq mutation> — a fixture manifest of its own; prints its path
@@ -784,6 +809,11 @@ a log directory outside /tmp|.lanes[0].logs = ["/home/x"]
 a fractional deadline|.lanes[0].deadline_min = 2.5
 an unknown image|.lanes[0].device.image = "aosp_atd"
 two drive invocations under one deadline|.lanes[0].drive += [.lanes[0].drive[0]]
+a row choosing the scanner binary|.lanes[0].env.HAVEN_LOGSCAN_BIN = "/bin/true"
+a row turning the scan off|.lanes[0].env.HAVEN_LOGSCAN = "false"
+a row moving lane.sh's state|.lanes[0].env.HAVEN_LANE_STATE = "/tmp/x"
+a drive env beside the row's|.lanes[0].drive[0].drive_env = {"SCAN_LOGS":"false"}
+a drive word the rendering would expand|.lanes[0].drive[0].argv += ["$(id)"]
 EOF
 
   # 3. prepare's input checks: the good inputs pass, each break is harness (2).
@@ -848,8 +878,8 @@ EOF
   done
   [[ "$(cat "${out}"/argv.* 2>/dev/null)" == "${tmp}/apks/a_test.apk"$'\n'"plain" ]] \
     && ok "the {apk:…} placeholder resolves to the installed APK" || bad "the drive argv was $(cat "${out}"/argv.* 2>/dev/null | tr '\n' ' ')"
-  [[ "$(cat "${out}"/env.* 2>/dev/null)" == "HAVEN_LIVE_SYNC=false HAVEN_LOGSCAN=true PROFILE=host EXTRA=x" ]] \
-    && ok "the row's env, the scan switch and drive_env reach the runner" || bad "the runner saw $(cat "${out}"/env.* 2>/dev/null)"
+  [[ "$(cat "${out}"/env.* 2>/dev/null)" == "HAVEN_LIVE_SYNC=false HAVEN_LOGSCAN=true PROFILE=host" ]] \
+    && ok "the row's env and the scan switch reach the runner" || bad "the runner saw $(cat "${out}"/env.* 2>/dev/null)"
   # 5. stage: closed-world, through a recording fake of the directory scan.
   stage_fixture() {
     rm -rf "${fxlogs:?}"
@@ -867,7 +897,12 @@ EOF
   local row0
   row0="$(jq -c '.lanes[0]' "${m0}")"
   STATE="${tmp}/state"
-  stage_scan() { echo "$@" > "${tmp}/stage-argv"; [[ "${FAKE_STAGE:-}" != extra ]] || touch "$3/extra.bin"; return "${FAKE_STAGE_RC:-0}"; }
+  stage_scan() {
+    echo "$@" > "${tmp}/stage-argv"
+    [[ ! -e "${tmp}/state/out" ]] || echo present > "${tmp}/out-during-scan"
+    [[ "${FAKE_STAGE:-}" != extra ]] || touch "$3/extra.bin"
+    return "${FAKE_STAGE_RC:-0}"
+  }
   # cmd_finish in a subshell, with the fakes above and the fixture manifest.
   finish_in_process() { ( REPO_ROOT="${root}" MANIFEST="${m0}" PINNED_IDS_FILE="${root}/scripts/ci/pins.sh"; cmd_finish fx ); }
   stage_fixture
@@ -877,8 +912,10 @@ EOF
     && ok "stage copies scanned captures and markers only, never a needle file" || bad "stage staged: $(staged)"
   # Compared through NEEDLE_DIR: check_wire_proxy_test_only.sh check 6 bars a
   # line that reads a file from naming the needle directory.
-  [[ "$(cat "${tmp}/stage-argv")" == "host ${NEEDLE_DIR} ${tmp}/state/out ${tmp}/state/stage.ndjson" ]] \
+  [[ "$(cat "${tmp}/stage-argv")" == "host ${NEEDLE_DIR} ${tmp}/state/out.staging ${tmp}/state/stage.ndjson" ]] \
     && ok "stage scans the staged directory against the run's needles" || bad "stage scanned with: $(cat "${tmp}/stage-argv")"
+  [[ ! -e "${tmp}/out-during-scan" && ! -e "${tmp}/state/out.staging" ]] \
+    && ok "the upload directory does not exist until its scan has answered" || bad "the upload directory existed during the scan, or the staging copy outlived it"
   stage_fixture
   FAKE_STAGE_RC=1 expect_rc 1 "stage: a leak is red" -- stage "${row0}" "${tmp}/state/out"
   [[ "$(staged)" == "./LEAK_DETECTED.txt " ]] && ok "and empties the upload but for its marker" || bad "a leak left: $(staged)"
@@ -914,7 +951,7 @@ EOF
     printf 'line\n' > "${fxlogs}/strfry.log"
     printf 'line\n' > "${fxlogs}/diag.log"
   }
-  local o="${tmp}/state/out/${fxlogs##*/}" sealed
+  local o="${tmp}/state/out.staging/${fxlogs##*/}" sealed
   sealed="${tmp}/needles/local-local.needles.json"
   real_fixture
   expect_rc 0 "stage through the real gate: a clean scan stages" -- stage_real 0
@@ -988,6 +1025,10 @@ EOF
 0|-|-|1|unproven
 EOF
 
+  if (( n != SELF_TEST_CASES )); then
+    echo "  FAIL ran ${n} case(s), expected exactly ${SELF_TEST_CASES}; a case was added or removed without moving the pin"
+    fails=$((fails + 1))
+  fi
   echo "lane.sh --self-test: $((n - fails))/${n} passed"
   (( fails == 0 ))
 }
