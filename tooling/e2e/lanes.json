@@ -20,6 +20,7 @@
       ],
       "deadline_min": 31,
       "uncapped_min": 3.1,
+      "uncapped_measured": "33 runs, worst 31507917222",
       "logscan_profile": "host",
       "logs": ["/tmp/b8-logs"],
       "oracles": [],

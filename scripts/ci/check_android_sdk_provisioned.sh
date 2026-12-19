@@ -665,8 +665,13 @@ if [[ "${1:-}" == "--self-test" && $# -eq 1 ]]; then
 fi
 (( $# == 0 )) || misconfig "usage: ${SCRIPT_NAME}.sh [--self-test]"
 
-WORKFLOW_DIR="${REPO_ROOT}/.github/workflows"
-[[ -d "${WORKFLOW_DIR}" ]] || misconfig "${WORKFLOW_DIR} does not exist"
+[[ -d "${REPO_ROOT}/.github/workflows" ]] || misconfig "${REPO_ROOT}/.github/workflows does not exist"
+# The Android lane template rendered per lanes.json row (scripts/ci/lib/lane_render.sh).
+# shellcheck source=lib/lane_render.sh
+source "${REPO_ROOT}/scripts/ci/lib/lane_render.sh"
+WORKFLOW_DIR="$(mktemp -d)"
+trap 'rm -rf "${WORKFLOW_DIR:?}"' EXIT
+lane_render_workflows "${REPO_ROOT}" "${WORKFLOW_DIR}" || misconfig "the lane workflow did not render"
 
 log "checking Android SDK provisioning in .github/workflows"
 check_dir "${WORKFLOW_DIR}"

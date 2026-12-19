@@ -121,6 +121,12 @@
 #      assign it (an `env:` key, an `export`, an inline `NAME=… cmd`); the one
 #      legitimate setter is rust-check.yml's logscan-tooling job, which is not
 #      an e2e lane and points it at the binary it just built.
+#      tooling/e2e/ci/lane.sh is held the same way outside its self_test(),
+#      and more: the manifest-driven lanes do not build the scanner but install
+#      the one logscan-tooling built and tested, so the scanner path is a
+#      constant there, never read from the environment, and has exactly one
+#      writer, in `cmd_prepare`, after `verify_inputs` has checked the file
+#      against the digest that job published.
 #
 # Pure grep/awk, no toolchain — belongs in repo-guards.yml.
 #
@@ -148,7 +154,7 @@ readonly SUMMARIZE_SH='tooling/e2e/ci/summarize-wire-journal.sh'
 readonly E2E_CI_DIR='tooling/e2e/ci'
 # Check 6's one scanned file outside both directories: it writes issue bodies.
 readonly FILE_SOAK_ISSUE='scripts/ci/file_soak_issue.sh'
-readonly SELF_TEST_FIXTURES=94
+readonly SELF_TEST_FIXTURES=99
 
 # Trees that ship. `haven/integration_test` is deliberately absent: that is the
 # harness, and it is where the sentinel emitter belongs.
@@ -499,7 +505,35 @@ check_logscan_binary_not_overridden() {
     fail "no .github/workflows/e2e-*.yml found — this check would pass vacuously."
     return 1
   fi
+  check_lane_scanner_writer "${root}" || rc=1
   return "${rc}"
+}
+
+# 7, for lane.sh: the scanner path is a constant with one writer, in prepare,
+# after the digest check.
+check_lane_scanner_writer() {
+  local root="$1" lane="$1/tooling/e2e/ci/lane.sh" code prep writes v i
+  [[ -f "${lane}" ]] || return 0
+  # Comments stripped, and the self-test's body dropped: it injects a fake.
+  code="$(awk '/^self_test\(\) \{/ { skip = 1 } !skip { line = $0; sub(/[[:space:]]*#.*$/, "", line); print line } skip && /^}/ { skip = 0 }' "${lane}")"
+  if grep -qE '(^|[^A-Za-z0-9_])HAVEN_LOGSCAN_BIN[[:space:]]*[:=]' <<<"${code}"; then
+    fail "lane.sh assigns HAVEN_LOGSCAN_BIN outside its self-test: a lane would point its log-privacy gate at a binary of its choosing."
+    return 1
+  fi
+  if [[ "$(grep -cxF 'SCANNER_PATH="${REPO_ROOT}/tooling/logscan/target/release/haven-logscan"' <<<"${code}")" != 1 ]] \
+     || [[ "$(grep -cE '(^|[^A-Za-z0-9_])SCANNER_PATH=' <<<"${code}")" != 1 ]]; then
+    fail "lane.sh: SCANNER_PATH is not the one constant \${REPO_ROOT}/tooling/logscan/target/release/haven-logscan, set once; the gate's default path is the only one a lane may fill."
+    return 1
+  fi
+  writes="$(grep -nE '(^|[[:space:]])(install|cp|mv|ln|tee|dd)[[:space:]].*"\$\{SCANNER_PATH\}"|>[[:space:]]*"\$\{SCANNER_PATH\}"' <<<"${code}" || true)"
+  prep="$(sed -n '/^cmd_prepare() {/,/^}/p' <<<"${code}")"
+  v="$(grep -nE '^[[:space:]]*verify_inputs ' <<<"${prep}" | head -n 1 | cut -d: -f1)"
+  i="$(grep -nE '(^|[[:space:]])install[[:space:]].*"\$\{SCANNER_PATH\}"' <<<"${prep}" | cut -d: -f1)"
+  if [[ "$(grep -c . <<<"${writes}")" != 1 || "$(grep -c . <<<"${i}")" != 1 || -z "${v}" ]] || (( v > i )); then
+    printf '%s\n' "${writes}" >&2
+    fail "lane.sh: the scanner path must be written exactly once, by an \`install\` in cmd_prepare after verify_inputs has checked the file's digest; found $(grep -c . <<<"${writes}") write(s)."
+    return 1
+  fi
 }
 
 # 4. The summary keeps being scanned before it can become an artifact.
@@ -1421,6 +1455,31 @@ jobs:
           bash ../e2e/ci/scan-logs.sh --manifest m.needles.json --sink drive=clean.log
 YAML
   _case "rust-check.yml pointing at the binary it built is allowed" 0 check_logscan_binary_not_overridden "${binrustcheck}"
+
+  # lane.sh: one writer of the scanner path, after the digest check; the
+  # self-test's own fake is not a lane's choice.
+  _lane() { # _lane <tree> <prepare body> [extra code]
+    mkdir -p "$1/tooling/e2e/ci"
+    printf '%s\n' '#!/usr/bin/env bash' \
+      'SCANNER_PATH="${REPO_ROOT}/tooling/logscan/target/release/haven-logscan"' \
+      'cmd_prepare() {' "$2" '}' "${3:-}" \
+      'self_test() {' '  export HAVEN_LOGSCAN_BIN="${tmp}/fake"' '}' > "$1/tooling/e2e/ci/lane.sh"
+  }
+  local good_prep='  verify_inputs "${id}" "${in}"
+  install -m 0755 "${in}/e2e-host-tools/haven-logscan" "${SCANNER_PATH}"'
+  local lt
+  lt="${tmp}/lane-ok"; _mk "${lt}"; cp -r "${ok}/.github" "${lt}/"; _lane "${lt}" "${good_prep}"
+  _case "lane.sh installing the checked scanner in prepare passes, its self-test's fake aside" 0 check_logscan_binary_not_overridden "${lt}"
+  lt="${tmp}/lane-bin"; _mk "${lt}"; cp -r "${ok}/.github" "${lt}/"; _lane "${lt}" "${good_prep}" 'export HAVEN_LOGSCAN_BIN=/bin/true'
+  _case "lane.sh setting HAVEN_LOGSCAN_BIN outside its self-test fails" 1 check_logscan_binary_not_overridden "${lt}"
+  lt="${tmp}/lane-order"; _mk "${lt}"; cp -r "${ok}/.github" "${lt}/"; _lane "${lt}" '  install -m 0755 "${in}/e2e-host-tools/haven-logscan" "${SCANNER_PATH}"
+  verify_inputs "${id}" "${in}"'
+  _case "lane.sh installing the scanner before its digest check fails" 1 check_logscan_binary_not_overridden "${lt}"
+  lt="${tmp}/lane-second"; _mk "${lt}"; cp -r "${ok}/.github" "${lt}/"; _lane "${lt}" "${good_prep}" 'cmd_drive() { cp /bin/true "${SCANNER_PATH}"; }'
+  _case "a second writer of the scanner path fails" 1 check_logscan_binary_not_overridden "${lt}"
+  lt="${tmp}/lane-env"; _mk "${lt}"; cp -r "${ok}/.github" "${lt}/"; _lane "${lt}" "${good_prep}"
+  sed -i 's|^SCANNER_PATH=.*|SCANNER_PATH="${HAVEN_SCANNER:-${REPO_ROOT}/tooling/logscan/target/release/haven-logscan}"|' "${lt}/tooling/e2e/ci/lane.sh"
+  _case "a scanner path the environment can move fails" 1 check_logscan_binary_not_overridden "${lt}"
 
   local nolanes="${tmp}/nolanes"; _mk "${nolanes}"
   rm -f "${nolanes}/.github/workflows/e2e-lane.yml"

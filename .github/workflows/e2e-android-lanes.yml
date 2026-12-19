@@ -49,7 +49,6 @@ jobs:
       HAVEN_LANE: ${{ matrix.id }}
       HAVEN_SCANNER_SHA256: ${{ inputs.scanner_sha256 }}
       FLUTTER_SUPPRESS_ANALYTICS: "true"
-      STRFRY_IMAGE: ${{ vars.STRFRY_IMAGE || 'dockurr/strfry@sha256:545555da5dd2c2b502f2c0d159f4dc4996d0e488e3bf25905ce881722d63d2c5' }}
 
     steps:
       - name: Checkout
@@ -102,8 +101,11 @@ jobs:
           flutter-version: ${{ env.HAVEN_FLUTTER_VERSION }}
           cache: true
 
+      # Starts the row's relays, from the image loaded above.
       - name: Prepare the lane
         timeout-minutes: 15
+        env:
+          STRFRY_IMAGE: ${{ vars.STRFRY_IMAGE || 'dockurr/strfry@sha256:545555da5dd2c2b502f2c0d159f4dc4996d0e488e3bf25905ce881722d63d2c5' }}
         run: bash tooling/e2e/ci/lane.sh prepare "${HAVEN_LANE}" "${RUNNER_TEMP}/in"
 
       - name: Enable KVM group perms
@@ -119,7 +121,7 @@ jobs:
       # 9.5 min, plus the step's own startup.
       - name: Provision the Android SDK
         timeout-minutes: 11
-        run: bash tooling/e2e/ci/provision-android-sdk.sh "${{ matrix.api }}" "${{ matrix.image }}" x86_64
+        run: bash tooling/e2e/ci/provision-android-sdk.sh ${{ matrix.api }} ${{ matrix.image }} x86_64
 
       # The runner's own exit code is the step's: `lane.sh drive` runs the
       # row's runner under its inner deadline (run-with-deadline.sh) and exits
@@ -128,6 +130,9 @@ jobs:
       - name: Drive
         timeout-minutes: ${{ matrix.step_cap }}
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
+        # A runner may restart its relay mid-drive (clock-skew does).
+        env:
+          STRFRY_IMAGE: ${{ vars.STRFRY_IMAGE || 'dockurr/strfry@sha256:545555da5dd2c2b502f2c0d159f4dc4996d0e488e3bf25905ce881722d63d2c5' }}
         with:
           api-level: ${{ matrix.api }}
           arch: x86_64
@@ -176,14 +181,15 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
-      # The manifest holds the run's declared identifiers verbatim and is
-      # never uploaded; removed on every outcome, after every upload.
-      - name: Discard needle manifests
-        if: always()
-        timeout-minutes: 1
-        run: bash tooling/e2e/ci/lane.sh discard-needles
-
       - name: Tear down the lane's relays
         if: always()
         timeout-minutes: 2
         run: bash tooling/e2e/ci/lane.sh teardown "${HAVEN_LANE}"
+
+      # The manifest holds the run's declared identifiers verbatim and is
+      # never uploaded; removed on every outcome, after every upload: the
+      # last step (check_logscan_wired_everywhere.sh (k)).
+      - name: Discard needle manifests
+        if: always()
+        timeout-minutes: 1
+        run: bash tooling/e2e/ci/lane.sh discard-needles

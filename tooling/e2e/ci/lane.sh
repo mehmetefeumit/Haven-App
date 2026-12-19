@@ -12,7 +12,7 @@
 # the failure diagnostics, and the staging of what a lane may upload.
 #
 # Subcommands, in a lane job's order:
-#   plan [--emit]                 validate the manifest; print the lane and
+#   plan                          validate the manifest; print the lane and
 #                                 build-shard matrices for $GITHUB_OUTPUT
 #   build <out-dir> <id>...       (android-build) build each row's APKs and
 #                                 write its build-info.json
@@ -22,12 +22,16 @@
 #                                 scanner digests, Flutter), install them,
 #                                 pub get, rotate the needle directory, start
 #                                 the row's relays
-#   drive <id>                    (inside the emulator action) run each drive
-#                                 invocation under its deadline; exit with the
+#   drive <id>                    (inside the emulator action) run the row's
+#                                 runner under its deadline; exit with the
 #                                 runner's own exit code
+#   render <out-file>             the lane workflow with each row's values and
+#                                 drive command written in, for the workflow
+#                                 guards (scripts/ci/lib/lane_render.sh)
 #   finish <id>                   diagnostics when the drive did not pass; the
 #                                 closed-world staging of the upload; exit
-#                                 non-zero on any scan failure
+#                                 1 on a leak, a scan's own code when it could
+#                                 not certify
 #   judge <id>                    backstop: non-zero unless the drive passed
 #                                 and finish passed; writes verdict.json
 #   discard-needles               remove this run's needle files
@@ -41,8 +45,9 @@
 #
 # Step 1 of phase 4 moves one lane (clock-skew). A row may list only what has
 # moved: `oracles` must be empty and `logscan_profile` must be `host` until the
-# wire oracles' dispatch table lands with the first proxy lane, and the
-# `infra` and `diag` names are the ones this file implements.
+# wire oracles' dispatch table lands with the first proxy lane, `drive` holds
+# one invocation (the step cap allows one deadline) until a lane with two
+# moves, and the `infra` and `diag` names are the ones this file implements.
 set -Eeuo pipefail
 
 LANE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -129,7 +134,7 @@ validate() {
             or (($r.device.memory_mb // 1) | type) != "number" or ($r.device | keys - ["api","image","memory_mb"] | length) > 0
          then err($id; "device must be {api, image: google_apis|default, memory_mb?}") else empty end),
         (if ($r.infra | type) != "array" then err($id; "infra must be an array") else empty end),
-        (if ($r.drive | type) != "array" or ($r.drive | length) == 0 then err($id; "no drive invocation")
+        (if ($r.drive | type) != "array" or ($r.drive | length) != 1 then err($id; "drive must hold exactly one invocation: the step cap allows one deadline")
          else ($r.drive[] |
            (if (.argv | type) != "array" or (.argv | length) == 0 or (.argv[0] | test("^tooling/e2e/ci/run-[a-z0-9-]+\\.sh$") | not)
             then err($id; "a drive argv must start with tooling/e2e/ci/run-*.sh") else empty end),
@@ -138,6 +143,8 @@ validate() {
          end),
         (if ($r.deadline_min | type) != "number" or $r.deadline_min < 1 or ($r.deadline_min | floor) != $r.deadline_min then err($id; "deadline_min must be a positive integer") else empty end),
         (if ($r.uncapped_min | type) != "number" or $r.uncapped_min <= 0 then err($id; "uncapped_min must be positive") else empty end),
+        (if ($r.uncapped_measured | type) != "string" or ($r.uncapped_measured | test("^[0-9]+ runs, worst [0-9]+") | not)
+         then err($id; "uncapped_measured must say \"<n> runs, worst <run id>\": the C6 provenance of uncapped_min") else empty end),
         (if $r.logscan_profile != "host" then err($id; "logscan_profile must be host until the wire oracles move") else empty end),
         (if ($r.logs | type) != "array" or ($r.logs | length) == 0 or any($r.logs[]; test("^/tmp/[A-Za-z0-9._-]+$") | not)
          then err($id; "logs must be absolute /tmp/<dir> paths") else empty end),
@@ -146,8 +153,8 @@ validate() {
         (if $r.caller != "e2e-android" then err($id; "caller must be e2e-android") else empty end),
         (if $r.release_gate != false then err($id; "release_gate rows need check_ci_verdict.sh to learn them first") else empty end),
         (if $r.nightly != false then err($id; "nightly rows need e2e-nightly.yml to call the lane workflow first") else empty end),
-        (if ($r | keys - ["id","platform","why","env","apks","device","infra","drive","deadline_min","uncapped_min","logscan_profile","logs","oracles","diag","caller","release_gate","nightly"] | length) > 0
-         then err($id; "unknown field(s) \($r | keys - ["id","platform","why","env","apks","device","infra","drive","deadline_min","uncapped_min","logscan_profile","logs","oracles","diag","caller","release_gate","nightly"] | join(","))") else empty end)
+        (if ($r | keys - ["id","platform","why","env","apks","device","infra","drive","deadline_min","uncapped_min","uncapped_measured","logscan_profile","logs","oracles","diag","caller","release_gate","nightly"] | length) > 0
+         then err($id; "unknown field(s) \($r | keys - ["id","platform","why","env","apks","device","infra","drive","deadline_min","uncapped_min","uncapped_measured","logscan_profile","logs","oracles","diag","caller","release_gate","nightly"] | join(","))") else empty end)
       )
     end
   ' "${MANIFEST}" || echo "manifest: does not parse as JSON"
@@ -351,36 +358,97 @@ export_row_env() {
   export HAVEN_LOGSCAN_PROFILE
 }
 
+# drive_words <row> — the drive step's command, one word per line: what
+# `drive` runs and what `render` writes into the step's `script:`, so the
+# command a guard reads is the command that runs. The APK placeholders
+# resolve to the directory `prepare` installs them in.
+drive_words() {
+  local row="$1" arg
+  printf '%s\n' bash tooling/e2e/ci/run-with-deadline.sh "$(jq '.deadline_min' <<<"${row}")m" \
+    "$(jq -r '.id' <<<"${row}") drive" -- bash
+  while IFS= read -r arg; do
+    if [[ "${arg}" =~ ^\{apk:([A-Za-z0-9_]+)\}$ ]]; then
+      arg="${APK_DIR}/${BASH_REMATCH[1]}.apk"
+    fi
+    printf '%s\n' "${arg}"
+  done < <(jq -r '.drive[0].argv[]' <<<"${row}")
+}
+
 cmd_drive() {
   (( $# == 1 )) || die "usage: drive <id>"
-  local id="$1" row deadline n i rc=0 arg
+  local id="$1" row rc=0 k v
   require_valid
   row="$(row_of "${id}")"
   mkdir -p "${STATE}"
   rm -f "${STATE}/drive.rc"
-  deadline="$(jq '.deadline_min' <<<"${row}")"
-  n="$(jq '.drive | length' <<<"${row}")"
+  local -a words=()
+  mapfile -t words < <(drive_words "${row}")
   cd "${REPO_ROOT}"
-  for (( i = 0; i < n; i++ )); do
-    local -a argv=()
-    while IFS= read -r arg; do
-      if [[ "${arg}" =~ ^\{apk:([A-Za-z0-9_]+)\}$ ]]; then
-        arg="${APK_DIR}/${BASH_REMATCH[1]}.apk"
-      fi
-      argv+=("${arg}")
-    done < <(jq -r --argjson i "${i}" '.drive[$i].argv[]' <<<"${row}")
-    (
-      export_row_env "${row}"
-      while IFS=$'\t' read -r k v; do export "${k}=${v}"; done \
-        < <(jq -r --argjson i "${i}" '.drive[$i].drive_env // {} | to_entries[] | "\(.key)\t\(.value)"' <<<"${row}")
-      exec bash "${LANE_DIR}/run-with-deadline.sh" "${deadline}m" "${id} drive" -- bash "${argv[@]}"
-    ) || rc=$?
-    # One deadline bounds the whole drive step; an invocation that fails ends
-    # it, as a failing line of the old step's `script:` did.
-    (( rc == 0 )) || break
-  done
+  (
+    export_row_env "${row}"
+    while IFS=$'\t' read -r k v; do export "${k}=${v}"; done \
+      < <(jq -r '.drive[0].drive_env // {} | to_entries[] | "\(.key)\t\(.value)"' <<<"${row}")
+    exec "${words[@]}"
+  ) || rc=$?
   echo "${rc}" > "${STATE}/drive.rc"
   exit "${rc}"
+}
+
+# render <out-file> — the lane workflow as each row runs it: the one `lane`
+# job becomes a job per planned row, `lane-<id>`, with that row's matrix
+# values, its env and its drive command written in, and the matrix gone.
+# The workflow guards (check_e2e_step_timeout_ordering.sh,
+# check_android_sdk_provisioned.sh, …) read this, through
+# scripts/ci/lib/lane_render.sh, in place of the template, so each row's
+# derived caps and command meet the same rules a hand-written lane did.
+cmd_render() {
+  (( $# == 1 )) || die "usage: render <out-file>"
+  local out="$1" plan lanes entry id row script w q env_lines uncapped
+  plan="$(cmd_plan)"
+  lanes="$(sed -n 's/^android=//p' <<<"${plan}")"
+  {
+    sed -n '1,/^jobs:$/p' "${LANE_WORKFLOW}"
+    while IFS= read -r entry; do
+      id="$(jq -r '.id' <<<"${entry}")"
+      row="$(row_of "${id}")"
+      script=""
+      while IFS= read -r w; do
+        q="${w}"
+        [[ "${w}" != *" "* ]] || q="\"${w}\""
+        script+="${script:+ }${q}"
+      done < <(drive_words "${row}")
+      env_lines="$(jq -r '(.env + {HAVEN_LOGSCAN: "true", HAVEN_LOGSCAN_PROFILE: .logscan_profile}) | to_entries[] | "      \(.key): \(.value | tojson)"' <<<"${row}")"
+      uncapped="$(jq -r '"\(.uncapped_min) (\(.uncapped_measured))"' <<<"${row}")"
+      awk '
+          BEGIN { in_jobs = 0 }
+          /^jobs:$/ { in_jobs = 1; next }
+          !in_jobs { next }
+          /^    strategy:$/ { skip = 1; next }
+          skip && /^    [a-z-]+:/ { skip = 0 }
+          skip { next }
+          { print }
+        ' "${LANE_WORKFLOW}" | jq -Rr --argjson e "${entry}" --arg script "${script}" '
+          gsub("\\$\\{\\{ matrix\\.id \\}\\}"; $e.id)
+          | gsub("\\$\\{\\{ matrix\\.api \\}\\}"; ($e.api | tostring))
+          | gsub("\\$\\{\\{ matrix\\.image \\}\\}"; $e.image)
+          | gsub("\\$\\{\\{ matrix\\.shard \\}\\}"; $e.shard)
+          | gsub("\\$\\{\\{ matrix\\.emulator_options \\}\\}"; $e.emulator_options)
+          | gsub("\\$\\{\\{ matrix\\.step_cap \\}\\}"; ($e.step_cap | tostring))
+          | gsub("\\$\\{\\{ matrix\\.job_cap \\}\\}"; ($e.job_cap | tostring))
+          | if test("^  lane:$") then "  lane-\($e.id):"
+            elif test("^          script: bash tooling/e2e/ci/lane\\.sh drive ") then "          script: \($script)"
+            else . end' \
+        | awk -v env_lines="${env_lines}" -v uncapped="${uncapped}" '
+            /^    timeout-minutes: [0-9]+$/ && !capped { print "    # job-uncapped-minutes: " uncapped; capped = 1 }
+            { print }
+            /^    env:$/ && !envd { print env_lines; envd = 1 }
+          '
+    done < <(jq -c '.[]' <<<"${lanes}")
+  } > "${out}"
+  # Nothing of the matrix may survive: a placeholder left would be read by a
+  # guard as text, and a guard that cannot parse it fails anyway — refuse here
+  # with the reason.
+  if grep -n 'matrix\.' "${out}" >&2; then die "render left a matrix reference in ${out}"; fi
 }
 
 # The diagnostic slices, the old lane steps' text verbatim. `base` is the
@@ -531,8 +599,11 @@ cmd_finish() {
     capture_diag "${row}" || diag_rc=$?
   fi
   stage "${row}" "${STATE}/out" || stage_rc=$?
-  (( diag_rc == 0 )) || rc=1
-  (( stage_rc == 0 )) || rc=1
+  # 1 means a leak and nothing else (check_diag_scan_exit_codes.sh's rule,
+  # kept here): a scan that could not certify keeps its own code.
+  if (( diag_rc == 1 || stage_rc == 1 )); then rc=1
+  elif (( diag_rc != 0 )); then rc="${diag_rc}"
+  else rc="${stage_rc}"; fi
   printf '%s %s\n' "${diag_rc}" "${stage_rc}" > "${STATE}/finish.scan"
   echo "${rc}" > "${STATE}/finish.rc"
   (( rc == 0 )) || note "finish: diagnostics scan rc ${diag_rc}, staging scan rc ${stage_rc}"
@@ -632,6 +703,21 @@ self_test() {
   else
     bad "the real manifest does not plan: $(tail -3 "${tmp}/err")"
   fi
+  # The rendering the workflow guards read: one job per row, no matrix
+  # reference left, and clock-skew's drive command the old step's argv but
+  # for the deadline's label (phase 4's argv diff, kept while both run).
+  if bash "${self}" render "${tmp}/rendered.yml" 2>"${tmp}/err"; then
+    ok "the real manifest renders"
+    [[ "$(grep -c '^  lane-[a-z0-9-]*:$' "${tmp}/rendered.yml")" == "$(jq '[.lanes[] | select(.caller == "e2e-android")] | length' "${MANIFEST}")" ]] \
+      && ok "the rendering has one job per row" || bad "the rendering's jobs are not the rows"
+    local new_cmd old_cmd
+    new_cmd="$(sed -n 's/^          script: //p' "${tmp}/rendered.yml")"
+    old_cmd="$(sed -n 's/^          script: //p' "${REPO_ROOT}/.github/workflows/e2e-clock-skew.yml")"
+    [[ -n "${old_cmd}" && "${new_cmd}" == "${old_cmd/\"e2e-clock-skew drive\"/\"clock-skew drive\"}" ]] \
+      && ok "clock-skew's drive command is the old step's" || bad "clock-skew's drive command differs: '${new_cmd}' vs '${old_cmd}'"
+  else
+    bad "the real manifest does not render: $(tail -3 "${tmp}/err")"
+  fi
   local sum
   sum="$(awk '/^    steps:/{seen=1} seen && /^ *timeout-minutes: [0-9]+ *(#.*)?$/ {s += $2} END{print s + 0}' "${LANE_WORKFLOW}")"
   [[ "${sum}" == "${TEMPLATE_FIXED_CAPS}" ]] \
@@ -649,6 +735,7 @@ printf 'HAVEN_LIVE_SYNC=%s HAVEN_LOGSCAN=%s PROFILE=%s EXTRA=%s\n' "${HAVEN_LIVE
 echo ran >> "${FIXTURE_OUT}/ran"
 exit "${FIXTURE_RC:-0}"
 EOF
+  cp "${LANE_DIR}/run-with-deadline.sh" "${root}/tooling/e2e/ci/"
   echo 'readonly PINNED_LANE_IDS="fx"' > "${root}/scripts/ci/pins.sh"
   git -C "${root}" init -q && git -C "${root}" -c user.email=t@t -c user.name=t commit -q --allow-empty -m fixture
   local good='{"schema":1,"why":"fixture","lanes":[{"id":"fx","platform":"android","why":"fixture",
@@ -656,12 +743,11 @@ EOF
     "apks":[{"target":"integration_test/a_test.dart"}],
     "device":{"api":34,"image":"google_apis","memory_mb":6144},"infra":["strfry"],
     "drive":[{"argv":["tooling/e2e/ci/run-fixture.sh","{apk:a_test}","plain"],"drive_env":{"FIXTURE_EXTRA":"x"}}],
-    "deadline_min":2,"uncapped_min":1,"logscan_profile":"host","logs":["FXLOGS"],
+    "deadline_min":2,"uncapped_min":1,"uncapped_measured":"1 runs, worst 1","logscan_profile":"host","logs":["FXLOGS"],
     "oracles":[],"diag":["base"],"caller":"e2e-android","release_gate":false,"nightly":false}]}'
-  local fxn=0
-  fx() { # fx <jq mutation> — a fixture manifest; prints its path
-    fxn=$((fxn + 1))
-    local f="${tmp}/m.${fxn}.json"
+  fx() { # fx <jq mutation> — a fixture manifest of its own; prints its path
+    local f
+    f="$(mktemp "${tmp}/m.XXXXXX")"
     jq --arg logs "${fxlogs}" '.lanes[0].logs = [$logs]' <<<"${good}" | jq "$1" > "${f}"
     echo "${f}"
   }
@@ -697,6 +783,7 @@ an unknown field|.lanes[0].retries = 1
 a log directory outside /tmp|.lanes[0].logs = ["/home/x"]
 a fractional deadline|.lanes[0].deadline_min = 2.5
 an unknown image|.lanes[0].device.image = "aosp_atd"
+two drive invocations under one deadline|.lanes[0].drive += [.lanes[0].drive[0]]
 EOF
 
   # 3. prepare's input checks: the good inputs pass, each break is harness (2).
@@ -748,8 +835,8 @@ EOF
   mv "${in}/android-apks-fx/build-info.json" "${tmp}/held.json"
   expect_rc 2 "refused: no build-info.json" -- verify
 
-  # 4. drive: the runner's exit code, its argv and env, and a failing
-  # invocation ends the step.
+  # 4. drive: the runner's exit code, its argv and env, under the row's
+  # deadline.
   local out="${tmp}/runner" rc
   mkdir -p "${out}"
   for rc in 0 1 75; do
@@ -763,14 +850,6 @@ EOF
     && ok "the {apk:…} placeholder resolves to the installed APK" || bad "the drive argv was $(cat "${out}"/argv.* 2>/dev/null | tr '\n' ' ')"
   [[ "$(cat "${out}"/env.* 2>/dev/null)" == "HAVEN_LIVE_SYNC=false HAVEN_LOGSCAN=true PROFILE=host EXTRA=x" ]] \
     && ok "the row's env, the scan switch and drive_env reach the runner" || bad "the runner saw $(cat "${out}"/env.* 2>/dev/null)"
-  local m2
-  m2="$(fx '.lanes[0].drive += [.lanes[0].drive[0]]')"
-  rm -f "${out:?}"/*
-  expect_rc 1 "a failing first invocation fails the drive" -- env FIXTURE_OUT="${out}" FIXTURE_RC=1 \
-    HAVEN_LANE_REPO_ROOT="${root}" HAVEN_LANES_MANIFEST="${m2}" HAVEN_LANE_PINNED_FILE="${root}/scripts/ci/pins.sh" \
-    HAVEN_LANE_STATE="${tmp}/state" HAVEN_LANE_APK_DIR="${tmp}/apks" bash "${self}" drive fx
-  [[ "$(wc -l < "${out}/ran")" -eq 1 ]] && ok "and the second invocation does not run" || bad "the second invocation ran after the first failed"
-
   # 5. stage: closed-world, through a recording fake of the directory scan.
   stage_fixture() {
     rm -rf "${fxlogs:?}"
@@ -789,12 +868,16 @@ EOF
   row0="$(jq -c '.lanes[0]' "${m0}")"
   STATE="${tmp}/state"
   stage_scan() { echo "$@" > "${tmp}/stage-argv"; [[ "${FAKE_STAGE:-}" != extra ]] || touch "$3/extra.bin"; return "${FAKE_STAGE_RC:-0}"; }
+  # cmd_finish in a subshell, with the fakes above and the fixture manifest.
+  finish_in_process() { ( REPO_ROOT="${root}" MANIFEST="${m0}" PINNED_IDS_FILE="${root}/scripts/ci/pins.sh"; cmd_finish fx ); }
   stage_fixture
   expect_rc 0 "stage: a clean scan stages" -- stage "${row0}" "${tmp}/state/out"
   local d0="./${fxlogs##*/}"
   [[ "$(staged)" == "${d0}/LEAK_DETECTED.txt ${d0}/drive.log ${d0}/sub/logcat.log " ]] \
     && ok "stage copies scanned captures and markers only, never a needle file" || bad "stage staged: $(staged)"
-  [[ "$(cat "${tmp}/stage-argv")" == "host /tmp/haven-soak/needles ${tmp}/state/out ${tmp}/state/stage.ndjson" ]] \
+  # Compared through NEEDLE_DIR: check_wire_proxy_test_only.sh check 6 bars a
+  # line that reads a file from naming the needle directory.
+  [[ "$(cat "${tmp}/stage-argv")" == "host ${NEEDLE_DIR} ${tmp}/state/out ${tmp}/state/stage.ndjson" ]] \
     && ok "stage scans the staged directory against the run's needles" || bad "stage scanned with: $(cat "${tmp}/stage-argv")"
   stage_fixture
   FAKE_STAGE_RC=1 expect_rc 1 "stage: a leak is red" -- stage "${row0}" "${tmp}/state/out"
@@ -805,6 +888,80 @@ EOF
   stage_fixture
   FAKE_STAGE=extra expect_rc 2 "stage: a file no scan covered empties the upload" -- stage "${row0}" "${tmp}/state/out"
   [[ ! -e "${tmp}/state/out" ]] && ok "and nothing is left to upload" || bad "the unscanned file's upload survived"
+
+  # 5a. The same staging through the REAL gate and wrapper — the runners' own
+  # logscan_gate_dir and scan-logs.sh — with only the binary the shared fake
+  # (logscan-gate.sh LOGSCAN_FAKE_BIN, tied to the real binary's argv by
+  # tooling/logscan/tests/cli_contract.rs). Each sink class reaches the scan
+  # under its own name; a leak verdict empties the upload whichever file it
+  # names, and an unusable one keeps its code. Its needle directory is the
+  # fixture's, never the run's.
+  stage_real() { # stage_real <scan rc>
+    (
+      # shellcheck source=tooling/e2e/ci/logscan-gate.sh
+      source "${LANE_DIR}/logscan-gate.sh"
+      stage_scan() { local p="$1"; shift 2; logscan_gate_dir "${p}" "${tmp}/needles" "$@"; }
+      export HAVEN_LOGSCAN=true HAVEN_LOGSCAN_BIN="${LOGSCAN_FAKE_BIN}" FAKE_SCAN_ARGV="${tmp}/scan-argv" \
+        FAKE_SCAN_RC="$1" GITHUB_RUN_ID= GITHUB_RUN_ATTEMPT=
+      stage "${row0}" "${tmp}/state/out"
+    )
+  }
+  real_fixture() {
+    rm -rf "${fxlogs:?}" "${tmp:?}/needles" "${tmp:?}/scan-argv"
+    mkdir -p "${fxlogs}" "${tmp}/needles"
+    printf 'line\n' > "${fxlogs}/logcat.log"
+    printf 'line\n' > "${fxlogs}/drive.log"
+    printf 'line\n' > "${fxlogs}/strfry.log"
+    printf 'line\n' > "${fxlogs}/diag.log"
+  }
+  local o="${tmp}/state/out/${fxlogs##*/}" sealed
+  sealed="${tmp}/needles/local-local.needles.json"
+  real_fixture
+  expect_rc 0 "stage through the real gate: a clean scan stages" -- stage_real 0
+  [[ "$(cat "${tmp}/scan-argv" 2>/dev/null)" == "$(printf '%s\n' scan --manifest "${sealed}" \
+       --sink "logcat=${o}/logcat.log" --sink "drive=${o}/drive.log" --sink "relay=${o}/strfry.log" \
+       --sink "diag=${o}/diag.log" --report "${tmp}/state/stage.ndjson")" ]] \
+    && ok "every sink class reaches the scan under its own name" || bad "the scan was asked: $(tr '\n' ' ' < "${tmp}/scan-argv" 2>/dev/null)"
+  real_fixture
+  expect_rc 1 "stage through the real gate: a leak is red" -- stage_real 1
+  [[ "$(staged)" == "./LEAK_DETECTED.txt " ]] && ok "and the upload holds only the marker" || bad "a real-gate leak left: $(staged)"
+  real_fixture
+  expect_rc 3 "stage through the real gate: an unusable scan keeps its code" -- stage_real 3
+  [[ "$(staged)" == *drive.log* ]] && ok "and keeps the captures for triage" || bad "an unusable real-gate scan dropped the captures"
+
+  # 5b. capture_diag and finish: 1 is a leak and only a leak; a scan that
+  # could not certify keeps its own code and leaves its own marker.
+  diag_scan() { echo "$@" > "${tmp}/diag-argv"; return "${FAKE_DIAG_RC:-0}"; }
+  local dr sr want marker
+  while IFS='|' read -r dr sr want marker; do
+    stage_fixture
+    rm -f "${fxlogs:?}/LEAK_DETECTED.txt"
+    echo 1 > "${tmp}/state/drive.rc"
+    FAKE_DIAG_RC="${dr}" FAKE_STAGE_RC="${sr}" expect_rc "${want}" "finish: diagnostics scan ${dr}, staging scan ${sr} -> ${want}" \
+      -- finish_in_process
+    if [[ "${marker}" == - ]]; then
+      [[ ! -e "${fxlogs}/DIAG_LEAK.txt" && ! -e "${fxlogs}/DIAG_UNSCANNABLE.txt" ]] && ok "and leaves no diagnostics marker" \
+        || bad "a clean diagnostics scan left a marker"
+    else
+      [[ -s "${fxlogs}/${marker}" ]] && ok "and leaves ${marker}" || bad "diagnostics scan ${dr} left no ${marker}"
+    fi
+  done <<'EOF'
+0|0|0|-
+1|0|1|DIAG_LEAK.txt
+3|0|3|DIAG_UNSCANNABLE.txt
+2|0|2|DIAG_UNSCANNABLE.txt
+4|0|4|DIAG_UNSCANNABLE.txt
+0|3|3|-
+3|1|1|DIAG_UNSCANNABLE.txt
+EOF
+  [[ "$(cat "${tmp}/diag-argv")" == "${fxlogs}/diag.log ${tmp}/state/diag.ndjson" ]] \
+    && ok "the diagnostics are written as diag.log in the row's first log directory and scanned there" \
+    || bad "the diagnostics scan was called with: $(cat "${tmp}/diag-argv")"
+  stage_fixture
+  echo 0 > "${tmp}/state/drive.rc"
+  rm -f "${tmp:?}/diag-argv"
+  expect_rc 0 "finish after a passed drive" -- finish_in_process
+  [[ ! -e "${tmp}/diag-argv" ]] && ok "captures no diagnostics" || bad "a passed drive captured diagnostics"
 
   # 6. judge: pass only on a passed drive and a clean finish; the label is
   # closed and the record carries nothing else.
@@ -847,9 +1004,10 @@ case "${1:-}" in
   prepare) shift; cmd_prepare "$@" ;;
   __verify) shift; require_valid; verify_inputs "$@" ;;
   drive) shift; cmd_drive "$@" ;;
+  render) shift; require_valid; cmd_render "$@" ;;
   finish) shift; cmd_finish "$@" ;;
   judge) shift; cmd_judge "$@" ;;
   discard-needles) shift; cmd_discard_needles ;;
   teardown) shift; cmd_teardown "$@" ;;
-  *) die "usage: lane.sh plan|build|flutter-version|prepare|drive|finish|judge|discard-needles|teardown|--self-test" ;;
+  *) die "usage: lane.sh plan|build|flutter-version|prepare|drive|render|finish|judge|discard-needles|teardown|--self-test" ;;
 esac
