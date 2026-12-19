@@ -1535,12 +1535,17 @@ if [[ "${1:-}" == "--self-test" ]]; then
   exit $?
 fi
 
-WF_DIR="${REPO_ROOT}/.github/workflows"
-[[ -d "${WF_DIR}" ]] || misconfig "missing ${WF_DIR}"
+[[ -d "${REPO_ROOT}/.github/workflows" ]] || misconfig "missing ${REPO_ROOT}/.github/workflows"
+# The Android lane template rendered per lanes.json row (scripts/ci/lib/lane_render.sh).
+# shellcheck source=lib/lane_render.sh
+source "${REPO_ROOT}/scripts/ci/lib/lane_render.sh"
+WF_DIR="$(mktemp -d)"
+trap 'rm -rf "${WF_DIR:?}"' EXIT
+lane_render_workflows "${REPO_ROOT}" "${WF_DIR}" || misconfig "the lane workflow did not render"
 [[ -f "${REPO_ROOT}/tooling/e2e/ci/run-with-deadline.sh" ]] \
   || misconfig "missing tooling/e2e/ci/run-with-deadline.sh (the inner-deadline helper this guard assumes)"
 
-log "checking emulator/simulator timeout ordering in ${WF_DIR#"${REPO_ROOT}"/}"
+log "checking emulator/simulator timeout ordering in .github/workflows (the Android lane template rendered per row)"
 check_dir "${WF_DIR}"
 emu_steps="${EMU_STEPS}"
 drive_steps="${DRIVE_STEPS}"

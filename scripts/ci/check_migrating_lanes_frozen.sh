@@ -1,0 +1,143 @@
+#!/usr/bin/env bash
+# CI guard: while a lane runs both in its old workflow and as a row of
+# tooling/e2e/lanes.json (phase 4's parity, docs/CI_RESTRUCTURE_PLAN.md C.6),
+# the old workflow file does not change.
+#
+# The old file is deleted once parity is shown. A capture, sink, oracle or
+# step added to it in the meantime and not to the row would be lost with it,
+# silently; so each such file is pinned here by its sha256, and changing it
+# takes changing the pin in the same diff, beside the row that must mirror it.
+#
+#   F1  every pinned file exists and hashes to its pin; a line whose pin is
+#       `retired` names a file that no longer exists
+#   F2  every pinned lane id is a row of the manifest
+#   F3  every row of the manifest is pinned: a lane moved without freezing
+#       its old file is the drift this guard exists for
+#
+# The diff that deletes an old file writes `retired` in place of its hash, so
+# its row stays accounted for; when every line is `retired`, this guard is
+# retired (guards.manifest `retired`).
+#
+# Modes:
+#   check_migrating_lanes_frozen.sh               the repository
+#   check_migrating_lanes_frozen.sh --self-test   hermetic fixtures
+#
+# Exit: 0 pass, 1 a violation, 2 usage or a missing tool.
+
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+
+# <lane id> <old workflow, from the repository root> <sha256>
+readonly FROZEN="
+clock-skew .github/workflows/e2e-clock-skew.yml 59c499495b0d43f432def70191dc70461c5ecc2f3432388528823af154a404a9
+"
+
+# check <root> <frozen table>
+check() {
+  local root="$1" table="$2" fail=0 ids id path pin got
+  if ! ids="$(jq -r 'if (.lanes | type) == "array" then .lanes[].id else error("no lanes") end' "${root}/tooling/e2e/lanes.json" 2>/dev/null)"; then
+    echo "FAIL the lane manifest is missing or unreadable: ${root}/tooling/e2e/lanes.json" >&2
+    return 1
+  fi
+  while read -r id path pin; do
+    [[ -n "${id}" ]] || continue
+    if [[ "${pin}" == retired ]]; then
+      if [[ -e "${root}/${path}" ]]; then
+        echo "FAIL F1 ${path} (lane ${id}) is marked retired but still exists" >&2
+        fail=1
+      fi
+    elif [[ ! -f "${root}/${path}" ]]; then
+      echo "FAIL F1 ${path} (lane ${id}) is pinned but missing: write 'retired' for its hash in the diff that deletes it" >&2
+      fail=1
+    else
+      got="$(sha256sum "${root}/${path}" | cut -d' ' -f1)"
+      if [[ "${got}" != "${pin}" ]]; then
+        echo "FAIL F1 ${path} changed while lane ${id} migrates: mirror the change in its lanes.json row and lane.sh, then pin ${got}" >&2
+        fail=1
+      fi
+    fi
+    if ! grep -qxF -- "${id}" <<<"${ids}"; then
+      echo "FAIL F2 lane ${id} is pinned but is no row of lanes.json" >&2
+      fail=1
+    fi
+  done <<<"${table}"
+  while read -r id; do
+    if ! awk -v id="${id}" '$1 == id { found = 1 } END { exit !found }' <<<"${table}"; then
+      echo "FAIL F3 lane ${id} is a row of lanes.json with no frozen old workflow here" >&2
+      fail=1
+    fi
+  done <<<"${ids}"
+  return "${fail}"
+}
+
+self_test() {
+  local tmp failures=0 cases=0 pin table
+  tmp="$(mktemp -d)"
+  trap 'rm -rf "${tmp:?}"' RETURN
+
+  # fixture <name> <row ids...>: a root with an old workflow and a manifest.
+  fixture() {
+    local d="${tmp}/$1"
+    shift
+    mkdir -p "${d}/.github/workflows" "${d}/tooling/e2e"
+    printf 'name: old lane\n' > "${d}/.github/workflows/e2e-old.yml"
+    jq -n '{schema: 1, lanes: [$ARGS.positional[] | {id: .}]}' --args "$@" > "${d}/tooling/e2e/lanes.json"
+  }
+  _case() { # <name> <want rc> <want text or -> <root> <table>
+    local name="$1" want="$2" text="$3" out got=0
+    cases=$((cases + 1))
+    out="$(check "$4" "$5" 2>&1)" || got=$?
+    if [[ "${got}" != "${want}" ]] || { [[ "${text}" != "-" ]] && [[ "${out}" != *"${text}"* ]]; }; then
+      echo "self-test FAILED [${name}]: expected exit ${want} saying '${text}', got ${got}: ${out}" >&2
+      failures=$((failures + 1))
+    fi
+  }
+
+  pin="$(printf 'name: old lane\n' | sha256sum | cut -d' ' -f1)"
+  table="old .github/workflows/e2e-old.yml ${pin}"
+
+  fixture pass old
+  _case "a pinned, unchanged file and its row pass" 0 - "${tmp}/pass" "${table}"
+
+  fixture edited old
+  printf '      - run: upload more\n' >> "${tmp}/edited/.github/workflows/e2e-old.yml"
+  _case "an edited old workflow fails" 1 "F1" "${tmp}/edited" "${table}"
+
+  fixture deleted old
+  rm "${tmp}/deleted/.github/workflows/e2e-old.yml"
+  _case "a pinned file deleted without its line fails" 1 "F1" "${tmp}/deleted" "${table}"
+
+  fixture norow
+  _case "a pinned lane with no row fails" 1 "F2" "${tmp}/norow" "${table}"
+
+  fixture unpinned old new
+  _case "a row with no frozen old workflow fails" 1 "F3" "${tmp}/unpinned" "${table}"
+
+  fixture retired old
+  rm "${tmp}/retired/.github/workflows/e2e-old.yml"
+  _case "a deleted old workflow marked retired passes, its row still accounted for" 0 - "${tmp}/retired" "old .github/workflows/e2e-old.yml retired"
+
+  fixture notgone old
+  _case "an old workflow marked retired that still exists fails" 1 "F1" "${tmp}/notgone" "old .github/workflows/e2e-old.yml retired"
+
+  fixture nomanifest old
+  rm "${tmp}/nomanifest/tooling/e2e/lanes.json"
+  _case "no readable manifest fails" 1 "unreadable" "${tmp}/nomanifest" "${table}"
+
+  if ((failures > 0 || cases != 8)); then
+    echo "check_migrating_lanes_frozen.sh: self-test FAILED (${failures} failed, ${cases} of 8 cases ran)" >&2
+    return 1
+  fi
+  echo "check_migrating_lanes_frozen.sh: self-test passed (${cases}/${cases}: an unchanged pinned file and a deleted one marked retired pass; an edited one, one deleted unmarked or marked but present, a pinned lane with no row, a row with no pin and an unreadable manifest each fail)."
+}
+
+command -v jq >/dev/null || { echo "check_migrating_lanes_frozen.sh: jq is required" >&2; exit 2; }
+case "${1:-}" in
+  --self-test) self_test ;;
+  "")
+    check "${REPO_ROOT}" "${FROZEN}" || exit 1
+    echo "check_migrating_lanes_frozen.sh: OK — every migrating lane's old workflow is unchanged and every lanes.json row has one pinned."
+    ;;
+  *) echo "usage: $0 [--self-test]" >&2; exit 2 ;;
+esac

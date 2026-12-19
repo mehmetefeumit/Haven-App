@@ -31,7 +31,10 @@
 #       `flutter build apk` is in BUILDERS, or says why CI never reaches its
 #       build, so a workflow step that runs it is seen as a build;
 #   C8  every line two spaces deep under `jobs:` is a job key this guard can
-#       read, so no job escapes the checks by its spelling.
+#       read, so no job escapes the checks by its spelling;
+#   G7  the manifest-driven lane workflow (LANE_TEMPLATE) builds nothing: its
+#       lanes install the APKs android-build.yml built, which `lane.sh build`
+#       makes and G1-G3 hold like any other build site.
 #
 # # Why
 #
@@ -103,8 +106,10 @@ readonly PIN="\${{ env.HAVEN_FLUTTER_VERSION }}"
 # the way (gawk does; mawk silently differs). A bracket expression means the
 # same thing to both and survives the hand-off intact.
 readonly BUILDERS=(build_apk_with_retry.sh build-integration-apks.sh build-b3-real-gps-apk.sh build-kp-rotation-apk.sh)
-BUILD_SITE_RE="$(printf '%s|' "${BUILDERS[@]//./[.]}")build_release[.]sh (apk|appbundle)"
+# `lane.sh build` builds a shard's lanes through build-integration-apks.sh.
+BUILD_SITE_RE="$(printf '%s|' "${BUILDERS[@]//./[.]}")build_release[.]sh (apk|appbundle)|lane[.]sh build "
 readonly BUILD_SITE_RE
+readonly LANE_TEMPLATE="e2e-android-lanes.yml"
 
 # A build that does NOT go through the wrapper: Flutter's Android builds and
 # Gradle itself. The iOS lanes build through `flutter test integration_test/`,
@@ -313,6 +318,9 @@ check_repo() { # $1 = workflow dir, $2 = tooling dir
     done
 
     for job in "${!first_build[@]}"; do
+      if [[ "${base}" == "${LANE_TEMPLATE}" ]]; then
+        fail "G7 ${base} :: ${job} line ${first_build[${job}]}: the lane workflow builds. Its lanes install what android-build.yml built once per shard; a build here is one per lane again, outside the set every build checks."
+      fi
       total_jobs=$(( total_jobs + 1 ))
       [[ -n "${exempt[${job}]:-}" ]] && continue
       building_files["${base}"]=1
@@ -401,7 +409,7 @@ check_repo() { # $1 = workflow dir, $2 = tooling dir
 # Self-test: hermetic workflow fixtures in a temp dir. Each negative differs
 # from the positive by exactly the property under test.
 # ---------------------------------------------------------------------------
-readonly SELF_TEST_FIXTURES=39
+readonly SELF_TEST_FIXTURES=42
 
 emit_fetch() {
   cat <<EOF
@@ -476,6 +484,23 @@ $(emit_build)"
 
   _new ok; write_lane "${d}" "${good}"
   _case "the hardened shape passes" 0 "${d}"
+
+  # `lane.sh build` is a build site like the builders it calls.
+  _new lanebuild; write_lane "${d}" "$(emit_fetch)
+$(emit_flutter)
+      - name: Build
+        env:
+          HAVEN_GRADLE_OFFLINE: \"1\"
+        run: bash tooling/e2e/ci/lane.sh build out clock-skew"
+  _case "a hardened lane.sh build passes" 0 "${d}"
+  _new lanebuildonline; write_lane "${d}" "$(emit_fetch)
+$(emit_flutter)
+      - name: Build
+        run: bash tooling/e2e/ci/lane.sh build out clock-skew"
+  _case "a lane.sh build without HAVEN_GRADLE_OFFLINE" 1 "${d}" "G3"
+  _new lanetemplate; write_lane "${d}" "${good}"; mv "${d}/a.yml" "${d}/${LANE_TEMPLATE}"
+  sed -i "s|uses: ./.github/workflows/a.yml|uses: ./.github/workflows/${LANE_TEMPLATE}|" "${d}/ci.yml"
+  _case "the lane workflow building, however hardened" 1 "${d}" "G7"
 
   _new nofetch; write_lane "${d}" "$(emit_flutter)
 $(emit_build)"
@@ -675,7 +700,7 @@ $(emit_flutter)
     echo "${SCRIPT_NAME}: SELF-TEST FAILED — ran ${ran} fixture(s), expected exactly ${SELF_TEST_FIXTURES}; a fixture was added or removed without moving the pin" >&2
     return 1
   fi
-  echo "${SCRIPT_NAME}: self-test passed (${ran}/${SELF_TEST_FIXTURES} fixtures: a hardened lane passes; a building job with no fetch, a set installed after Setup Flutter or after the build, a fetch with no install or of another artifact, a Flutter pinned to anything but the set's version, a build online or with HAVEN_GRADLE_OFFLINE other than 1, a caller that does not need the deps job or needs another, a deps call without actions: read, and a building workflow with a trigger of its own are each caught and named; a caller exemption with a reason is honoured and one with none refused; a ~/.gradle cache, a second uploader of the set, a fail-open fetch and an uncapped install are caught; a bare \`flutter build apk\` is caught while the same words in a comment pass; release-build.yml building from a set is caught at job-env level, as a run prefix, through gradle_deps.sh and through a gradle-deps download by name or by pattern; a job key with a comment or quotes is still checked and an unreadable one fails closed, an unnamed build step borrows nothing, the token quoted in prose exempts nothing, trailing comments on name and uses are read through, inline and commented trigger blocks are read, Gradle run directly is bare, and a tooling builder missing from BUILDERS is caught, a 256 KB one too, unless it says why CI never reaches it)."
+  echo "${SCRIPT_NAME}: self-test passed (${ran}/${SELF_TEST_FIXTURES} fixtures: a hardened lane passes, through \`lane.sh build\` too, while one of those online fails; the lane workflow building fails G7; a building job with no fetch, a set installed after Setup Flutter or after the build, a fetch with no install or of another artifact, a Flutter pinned to anything but the set's version, a build online or with HAVEN_GRADLE_OFFLINE other than 1, a caller that does not need the deps job or needs another, a deps call without actions: read, and a building workflow with a trigger of its own are each caught and named; a caller exemption with a reason is honoured and one with none refused; a ~/.gradle cache, a second uploader of the set, a fail-open fetch and an uncapped install are caught; a bare \`flutter build apk\` is caught while the same words in a comment pass; release-build.yml building from a set is caught at job-env level, as a run prefix, through gradle_deps.sh and through a gradle-deps download by name or by pattern; a job key with a comment or quotes is still checked and an unreadable one fails closed, an unnamed build step borrows nothing, the token quoted in prose exempts nothing, trailing comments on name and uses are read through, inline and commented trigger blocks are read, Gradle run directly is bare, and a tooling builder missing from BUILDERS is caught, a 256 KB one too, unless it says why CI never reaches it)."
   return 0
 }
 

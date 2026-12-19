@@ -93,6 +93,23 @@
 #       Lanes pass `--manifest-dir <dir>`; the wrapper matches, says what it
 #       found and refuses to choose.
 #
+#   (k) THE LANE TEMPLATE STAGES (docs/CI_RESTRUCTURE_PLAN.md A.4/A.5 row 3).
+#       e2e-android-lanes.yml captures through `lane.sh drive` and uploads
+#       what `lane.sh finish` staged, so (a)-(c) and (i) cannot read it;
+#       instead its one job runs `lane.sh prepare` (which rotates the needle
+#       directory) before `lane.sh drive`, then `lane.sh finish` (the one
+#       staging function, which scans every staged file through the runners'
+#       own gate) under the standard `if:`, never behind `||`, before every
+#       upload; no step of it is `continue-on-error` (the drive's and the
+#       judge's red is the lane's); it uploads only the staged
+#       directory and the verdict; and its last step is an `if: always()`
+#       `lane.sh discard-needles`. In lane.sh, `prepare` rotates, the drive
+#       env turns the scan on, `finish` stages, and `discard-needles` removes
+#       the three needle shapes; and every tooling/e2e/lanes.json row drives
+#       a runner in RUNNER_PINS, whose own gate scans before it echoes. What
+#       `stage` does with each sink class is lane.sh --self-test's, through
+#       the real gate and wrapper.
+#
 #   (h) and (i) are asked by what a job STARTS or DECLARES, not by what it
 #   captures: a proxy-starting or flag-on job whose capture this guard does
 #   not recognise still owes its profile, build, rotation and discard.
@@ -256,6 +273,12 @@ declare -A NO_CAPTURE_WORKFLOWS=(
 VIOLATIONS=0
 BROKEN=0
 violation() { printf 'FAIL: %s\n' "$*" >&2; VIOLATIONS=$((VIOLATIONS + 1)); }
+
+readonly LANE_TEMPLATE='e2e-android-lanes.yml'
+readonly LANE_SH='tooling/e2e/ci/lane[.]sh'
+readonly LANE_UPLOADS=('${{ runner.temp }}/lane/out/' '${{ runner.temp }}/lane/verdict.json')
+readonly STANDARD_IF="\${{ !cancelled() && steps.checkout.outcome == 'success' }}"
+LANES_MANIFEST="${LANES_MANIFEST:-${REPO_ROOT}/tooling/e2e/lanes.json}"
 broken()    { printf 'BROKEN: %s\n' "$*" >&2; BROKEN=$((BROKEN + 1)); }
 log()       { printf '[%s] %s\n' "${SELF_NAME}" "$*"; }
 
@@ -694,6 +717,83 @@ check_extractor_sees_the_tree() { # <records> <workflow-dir>
   done
 }
 
+# lane_step <job-records> <lane.sh verb> → the step indices that run it.
+lane_step() {
+  awk -F'\t' -v re="(^|[[:space:]])bash[[:space:]]+${LANE_SH}[[:space:]]+$2([[:space:]]|$)" \
+    '$5 == "cmd" && $6 ~ re { print $3 }' <<<"$1" | sort -un
+}
+
+# fn_body <file> <function> → the function's lines, comments dropped.
+fn_body() { sed -n "/^$2() {/,/^}/p" "$1" | grep -vE '^[[:space:]]*#' || true; }
+
+check_lane_template() { # check_lane_template <workflow-dir> <harness-dir>
+  local wf="$1" harness="$2" records jobs job recs verb n p s last u ok
+  local -A at=()
+  records="$(emit_records "${wf}/${LANE_TEMPLATE}")"
+  jobs="$(cut -f2 <<<"${records}" | awk 'NF && !seen[$0]++')"
+  if [[ "$(grep -c . <<<"${jobs}")" != 1 ]]; then
+    violation "(k) ${LANE_TEMPLATE}: holds $(grep -c . <<<"${jobs}") jobs; the lane template is one job, its matrix the rows."
+    return
+  fi
+  job="${jobs}"
+  recs="$(job_records "${records}" "${LANE_TEMPLATE}" "${job}")"
+  for verb in prepare drive finish discard-needles; do
+    n="$(lane_step "${recs}" "${verb}")"
+    if [[ "$(grep -c . <<<"${n}")" != 1 ]]; then
+      violation "(k) ${LANE_TEMPLATE}:${job}: runs \`lane.sh ${verb}\` in $(grep -c . <<<"${n}") steps, not one."
+      return
+    fi
+    at["${verb}"]="${n}"
+  done
+  (( at[prepare] < at[drive] )) || violation "(k) ${LANE_TEMPLATE}:${job}: \`lane.sh prepare\` (which rotates the needle directory) runs after the drive."
+  (( at[drive] < at[finish] )) || violation "(k) ${LANE_TEMPLATE}:${job}: \`lane.sh finish\` runs before the drive it stages."
+  [[ "$(step_if "${recs}" "${at[finish]}")" == "${STANDARD_IF}" ]] \
+    || violation "(k) ${LANE_TEMPLATE}:${job}: \`lane.sh finish\` does not run under ${STANDARD_IF}, so a failed drive's captures can go unstaged and unscanned."
+  if awk -F'\t' -v st="${at[finish]}" '$3 == st && $5 == "cmd" && $6 ~ /\|\|/' <<<"${recs}" | grep -q .; then
+    violation "(k) ${LANE_TEMPLATE}:${job}: \`lane.sh finish\` is behind \`||\`; a scan that did not pass must red the lane."
+  fi
+  if grep -nE '^[^#]*continue-on-error["'"'"']?[[:space:]]*:' "${wf}/${LANE_TEMPLATE}" >&2; then
+    violation "(k) ${LANE_TEMPLATE}: a step is continue-on-error; a drive, a scan or a verdict that did not pass must red the lane."
+  fi
+  last="$(cut -f3 <<<"${recs}" | sort -n | tail -n 1)"
+  [[ "${at[discard-needles]}" == "${last}" && "$(step_if "${recs}" "${last}")" == 'always()' ]] \
+    || violation "(k) ${LANE_TEMPLATE}:${job}: the last step is not an \`if: always()\` \`lane.sh discard-needles\`, so a needle manifest can outlive the job's uploads."
+  while IFS=$'\t' read -r s _ p; do
+    [[ -n "${s}" ]] || continue
+    (( s > at[finish] )) || violation "(k) ${LANE_TEMPLATE}:${job}: an upload (step ${s}) runs before \`lane.sh finish\` has staged and scanned."
+    ok=0
+    for u in "${LANE_UPLOADS[@]}"; do [[ "${p}" == "${u}" ]] && ok=1; done
+    (( ok )) || violation "(k) ${LANE_TEMPLATE}:${job}: uploads '${p}', which is neither the staged directory nor the verdict; only what \`lane.sh finish\` staged and scanned leaves the runner."
+  done < <(job_upload_paths "${recs}")
+
+  local lane="${harness}/lane.sh"
+  if [[ ! -f "${lane}" ]]; then
+    violation "(k) ${LANE_TEMPLATE} runs lane.sh, which is not in ${harness#"${REPO_ROOT}"/}."
+    return
+  fi
+  grep -qE 'rotate-needle-dir[.]sh' <<<"$(fn_body "${lane}" cmd_prepare)" \
+    || violation "(k) lane.sh: \`prepare\` does not run rotate-needle-dir.sh, so a lane scans against whatever needles a previous run left."
+  grep -qE '^[[:space:]]*export HAVEN_LOGSCAN=true$' <<<"$(fn_body "${lane}" export_row_env)" \
+    || violation "(k) lane.sh: the drive env does not export HAVEN_LOGSCAN=true, so the runner seals and scans nothing."
+  grep -qE '(^|[[:space:]])stage[[:space:]]' <<<"$(fn_body "${lane}" cmd_finish)" \
+    || violation "(k) lane.sh: \`finish\` does not call stage, the one writer of what a lane uploads."
+  for p in "${NEEDLE_DIR}/*.needles.decl" "${NEEDLE_DIR}/*.needles.json" "${NEEDLE_DIR}/*.canaries.json"; do
+    grep -qF -- "${p}" <<<"$(fn_body "${lane}" cmd_discard_needles | grep -E '^[[:space:]]*rm -f ')" \
+      || violation "(k) lane.sh: \`discard-needles\` does not \`rm -f ${p}\`."
+  done
+
+  local runner
+  if ! runner="$(jq -r '.lanes[].drive[].argv[0]' "${LANES_MANIFEST}" 2>/dev/null)"; then
+    broken "(k) ${LANES_MANIFEST#"${REPO_ROOT}"/} is missing or does not parse"
+    return
+  fi
+  while IFS= read -r p; do
+    [[ -n "${p}" ]] || continue
+    [[ -n "${RUNNER_PINS[${p##*/}]+x}" ]] \
+      || violation "(k) ${LANES_MANIFEST##*/}: a row drives ${p}, which is not in RUNNER_PINS; only a runner whose own gate scans before it echoes may be a lane's drive."
+  done <<<"${runner}"
+}
+
 check_tree() { # check_tree <workflow-dir> <harness-dir> <min-jobs> <min-tees> <scripts-dir>
   local wf="$1" harness="$2" min_jobs="$3" min_tees="$4" scripts="$5"
   local records="" f base jobs job
@@ -778,6 +878,8 @@ check_tree() { # check_tree <workflow-dir> <harness-dir> <min-jobs> <min-tees> <
       violation "${base}:${job}: NO_CAPTURE_WORKFLOWS records this workflow as capturing nothing (${NO_CAPTURE_WORKFLOWS[${base}]}), but this job captures a log now. Re-decide the record: wire the scan and delete the entry."
     fi
   done <<<"${jobs}"
+
+  [[ ! -f "${wf}/${LANE_TEMPLATE}" ]] || check_lane_template "${wf}" "${harness}"
 
   for base in "${!NO_CAPTURE_WORKFLOWS[@]}"; do
     [[ -f "${wf}/${base}" ]] || violation "NO_CAPTURE_WORKFLOWS names ${base}, which does not exist under ${wf#"${REPO_ROOT}"/}. A record of a workflow that is gone is a record nobody can re-derive; delete the entry."
@@ -1040,6 +1142,62 @@ jobs:
 YAML
 }
 
+write_lane_template() { # write_lane_template <tree> — the manifest-driven lane: template, lane.sh, lanes.json
+  cat > "$1/wf/${LANE_TEMPLATE}" <<'YML'
+name: E2E Android lanes
+on:
+  workflow_call:
+jobs:
+  lane:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        id: checkout
+        uses: actions/checkout@v4
+      - name: Prepare the lane
+        run: bash tooling/e2e/ci/lane.sh prepare "${HAVEN_LANE}" "${RUNNER_TEMP}/in"
+      - name: Drive
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          script: bash tooling/e2e/ci/lane.sh drive "${HAVEN_LANE}"
+      - name: Finish the lane
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash tooling/e2e/ci/lane.sh finish "${HAVEN_LANE}"
+      - name: Upload the lane verdict
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          path: ${{ runner.temp }}/lane/verdict.json
+      - name: Upload the lane's scanned logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          path: ${{ runner.temp }}/lane/out/
+      - name: Tear down the lane's relays
+        if: always()
+        run: bash tooling/e2e/ci/lane.sh teardown "${HAVEN_LANE}"
+      - name: Discard needle manifests
+        if: always()
+        run: bash tooling/e2e/ci/lane.sh discard-needles
+YML
+  cat > "$1/harness/lane.sh" <<'SH'
+#!/usr/bin/env bash
+export_row_env() {
+  export HAVEN_LOGSCAN=true
+}
+cmd_prepare() {
+  bash "${LANE_DIR}/rotate-needle-dir.sh"
+}
+cmd_finish() {
+  stage "${row}" "${STATE}/out" || stage_rc=$?
+}
+cmd_discard_needles() {
+  rm -f /tmp/haven-soak/needles/*.needles.decl /tmp/haven-soak/needles/*.needles.json /tmp/haven-soak/needles/*.canaries.json
+}
+SH
+  printf '{"schema":1,"lanes":[{"id":"fx","drive":[{"argv":["tooling/e2e/ci/run-good.sh"]}]}]}\n' > "$1/lanes.json"
+}
+
 write_plain_workflow() { # write_plain_workflow <wf-dir> <name> — captures nothing
   cat > "$1/$2" <<'YAML'
 name: analyze
@@ -1071,7 +1229,7 @@ YAML
 }
 
 self_test() {
-  local -r SELF_TEST_CASES=67
+  local -r SELF_TEST_CASES=79
   local tmp cases=0 failures=0
   tmp="$(mktemp -d)"
   # shellcheck disable=SC2064
@@ -1094,6 +1252,7 @@ self_test() {
     write_guards_workflow "$1/wf"
     write_runner "$1/harness" 'run-good.sh'
     printf '#!/usr/bin/env bash\nset -euo pipefail\nexec "$@"\n' > "$1/harness/run-with-deadline.sh"
+    write_lane_template "$1"
   }
 
   _expect() { # _expect <desc> <dir> <want-rc> [want-substring] [min-jobs] [min-tees]
@@ -1101,6 +1260,7 @@ self_test() {
     local out rc=0
     cases=$(( cases + 1 ))
     VIOLATIONS=0; BROKEN=0
+    LANES_MANIFEST="${dir}/lanes.json"
     check_tree "${dir}/wf" "${dir}/harness" "${mj}" "${mt}" "${dir}/scripts" >"${tmp}/out.txt" 2>"${tmp}/err.txt"
     out="$(cat "${tmp}/out.txt" "${tmp}/err.txt")"
     if (( BROKEN > 0 )); then rc=2; elif (( VIOLATIONS > 0 )); then rc=1; fi
@@ -1310,6 +1470,33 @@ self_test() {
   _expect "(i) the iOS lane without either rotation shape fails" "${d}" 1 "needle directory is not rotated"
   d="${tmp}/i5"; mut "${b}" "${d}" 'wf/e2e-android.yml' 's|HAVEN_LOGSCAN: "true"|HAVEN_LOGSCAN: "false"|; /Build the runtime log scanner/,+1d'
   _expect "(i) is asked only of a lane with the flag on (the proxy rules still hold)" "${d}" 0
+
+  # (k) — the base tree's lane template passes; each clause, broken alone.
+  local lt="wf/${LANE_TEMPLATE}"
+  d="${tmp}/k1"; mut "${b}" "${d}" "${lt}" '/Prepare the lane/,+1d' 's|^(      - name: Finish the lane)$|      - name: Prepare the lane\n        run: bash tooling/e2e/ci/lane.sh prepare "${HAVEN_LANE}" in\n\1|'
+  _expect "(k) prepare after the drive fails" "${d}" 1 "runs after the drive"
+  d="${tmp}/k2"; mut "${b}" "${d}" "${lt}" "/^      - name: Finish the lane/{n;d}"
+  _expect "(k) finish without the standard if: fails" "${d}" 1 "does not run under"
+  d="${tmp}/k3"; mut "${b}" "${d}" "${lt}" 's|lane.sh finish "\$\{HAVEN_LANE\}"|lane.sh finish "${HAVEN_LANE}" \|\| true|'
+  _expect "(k) finish behind || fails" "${d}" 1 "behind"
+  d="${tmp}/k3b"; mut "${b}" "${d}" "${lt}" 's|^(      - name: Drive)$|\1\n        continue-on-error: true|'
+  _expect "(k) a continue-on-error drive fails" "${d}" 1 "is continue-on-error"
+  d="${tmp}/k3c"; mut "${b}" "${d}" "${lt}" 's|^(      - name: Drive)$|\1\n        "continue-on-error" : true|'
+  _expect "(k) a quoted, spaced continue-on-error key fails too" "${d}" 1 "is continue-on-error"
+  d="${tmp}/k4"; mut "${b}" "${d}" "${lt}" 's|path: \$\{\{ runner.temp \}\}/lane/out/|path: /tmp/b8-logs/|'
+  _expect "(k) an upload of the raw log directory fails" "${d}" 1 "neither the staged directory"
+  d="${tmp}/k5"; mut "${b}" "${d}" "${lt}" '/Discard needle manifests/,+2d' 's|^(      - name: Tear down the lane.s relays)$|      - name: Discard needle manifests\n        if: always()\n        run: bash tooling/e2e/ci/lane.sh discard-needles\n\1|'
+  _expect "(k) discard-needles before the last step fails" "${d}" 1 "the last step is not"
+  d="${tmp}/k6"; mut "${b}" "${d}" 'harness/lane.sh' '/rotate-needle-dir/d'
+  _expect "(k) a prepare that does not rotate fails" "${d}" 1 "does not run rotate-needle-dir.sh"
+  d="${tmp}/k7"; mut "${b}" "${d}" 'harness/lane.sh' 's| /tmp/haven-soak/needles/\*.canaries.json||'
+  _expect "(k) a discard missing one needle shape fails" "${d}" 1 "canaries.json"
+  d="${tmp}/k8"; mut "${b}" "${d}" 'lanes.json' 's|run-good.sh|run-unpinned.sh|'
+  _expect "(k) a row driving a runner outside RUNNER_PINS fails" "${d}" 1 "not in RUNNER_PINS"
+  d="${tmp}/k9"; mut "${b}" "${d}" 'harness/lane.sh' '/export HAVEN_LOGSCAN=true/d'
+  _expect "(k) a drive env that does not turn the scan on fails" "${d}" 1 "HAVEN_LOGSCAN=true"
+  d="${tmp}/k10"; mut "${b}" "${d}" 'harness/lane.sh' 's|^  stage "|  copy_logs "|'
+  _expect "(k) a finish that does not stage fails" "${d}" 1 "does not call stage"
 
   # no-capture record, extractor cross-check
   d="${tmp}/n1"; mut "${b}" "${d}" 'wf/flutter-check.yml' 's|^(\s+)run: flutter analyze.*|\1run: flutter test 2>\&1 \| tee "${RUNNER_TEMP}/t.log"|'

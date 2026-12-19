@@ -206,6 +206,11 @@ readonly KNOWN_UNWIRED_LANES=(
   'e2e-permission-revocation.yml:e2e_permission_revocation'
   'e2e-location-provider-toggle.yml:e2e_location_provider_toggle'
   'e2e-clock-skew.yml:e2e_clock_skew'
+  # The manifest-driven Android lanes (docs/CI_RESTRUCTURE_PLAN.md A.2): every
+  # row today is one of the single-purpose lanes above (clock-skew), and
+  # lane.sh refuses a row with `wire-proxy` until the wire oracles' dispatch
+  # table lands, which re-keys this entry by lane id.
+  'e2e-android-lanes.yml:lane'
   'e2e-network-reconnect.yml:e2e_network_reconnect'
   'e2e-background-catchup.yml:e2e_background_catchup'
   'e2e-android-resume.yml:e2e_android_resume'
@@ -237,6 +242,12 @@ readonly KNOWN_UNWIRED_LANES=(
   # wire journal can see; its kind-0 plane is asserted per edit on every
   # profile relay and as zero kind-0 on the circle relay.
   'e2e-profile.yml:e2e_profile_android_ui'
+
+  # Not lanes: each reaches start-strfry.sh only through lane.sh, whose
+  # `prepare` starts relays, while the job itself runs `lane.sh plan` or
+  # `lane.sh build`, which start none.
+  'ci.yml:lane-plan'
+  'android-build.yml:build'
 )
 
 VIOLATIONS=0
