@@ -36,7 +36,7 @@ enforce-elsewhere scripts/ci/check_apk_resume_wiring.sh launch-gate-android.yml
 enforce-elsewhere scripts/ci/check_audit_ignores_live.sh audit.yml
 enforce-elsewhere scripts/ci/check_ios_app_loadable.sh launch-gate-ios.yml
 enforce-elsewhere scripts/ci/check_ios_app_sdk.sh build-check.yml
-enforce-elsewhere scripts/ci/check_l10n_parity.sh l10n-check.yml
+enforce-elsewhere scripts/ci/check_l10n_parity.sh flutter-check.yml
 enforce-elsewhere scripts/ci/check_lcov_aggregate.sh coverage.yml
 enforce-elsewhere scripts/ci/check_manifest_author_diff.sh privacy-manifest-author.yml
 enforce-elsewhere scripts/ci/check_no_undeclared_skips.sh coverage.yml
@@ -75,3 +75,6 @@ not-a-self-test scripts/ci/check_coverage.sh runs other scripts' self-tests; has
 # The old steps' caps (12 and 8 minutes).
 timeout tooling/e2e/ci/run-launch-gate-android.sh:self-test 720
 timeout tooling/e2e/ci/run-photo-ui-scenario.sh:self-test 480
+
+# Moved, not dropped: the same step in the job that runs flutter analyze.
+changed scripts/ci/check_l10n_parity.sh l10n-check.yml merged into flutter-check.yml, 2026-12-19

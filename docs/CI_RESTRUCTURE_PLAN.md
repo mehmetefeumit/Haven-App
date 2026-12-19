@@ -1,6 +1,6 @@
 # CI restructure plan
 
-Status: **PLAN — nothing here is implemented.** Drafted 2026-12-17 from a full
+Status: **phases 0, 1a and 3 built (§8.1–§8.3); the rest is PLAN.** Drafted 2026-12-17 from a full
 read of the CI tree and from GitHub Actions run history, then reviewed by
 three independent validators whose findings are folded in (§11). Five owner
 decisions (§7) are open; the phases in §8 do not start until they are
@@ -331,8 +331,9 @@ verdict        every ci.yml job green, and the lane ids equal the pinned list
 Two executions are removed, both recorded in the ledger and both checked by
 the validators: the duplicate bg-mirror run (§4.5), and haven-core's
 `cargo test --no-run`, whose test targets the suite job compiles and links on
-the same toolchain — with `--examples` added to the suite step, because that
-command was also the only place three example programs were linked.
+the same toolchain — with the examples built in a step of their own in the
+suite job (§8.3), because that command was also the only place three example
+programs were linked.
 
 ## 6. What it gains — and what it does not
 
@@ -468,6 +469,26 @@ Team alike. Three ways to lift it:
 - Recommendation: the Support request first. The rest is the owner's cost and
   trust call.
 
+**D6 — Should the Flutter SDK stay in the Actions cache?** (§8.3, measured
+2026-12-19)
+- *Keep it:* a hit sets Flutter up about 10–15 s sooner on Linux (17–24 s
+  against 33 s) and 20–50 s sooner on macOS (64 s against 83–117 s), on every
+  Flutter job, with one less download from Google's storage per job.
+- *Drop it* (`cache: false` on the 29 `subosito/flutter-action` steps): its
+  three entries hold 5.5 GB of a 10 GB store that one main run overfills by
+  two thirds (16.5 GB saved, with four iOS lanes cancelled before they
+  saved), and what it evicts returns more per byte: the
+  Rust caches of the jobs that start a run, haven-core's (1.0 GB) among them,
+  whose job took 15.4 min with none. A miss already downloads today, on half
+  the jobs measured.
+- Neither alone stops the eviction: Rust saves about 12.5 GB a run. Phase 4
+  removes about 3.4 GB of that (the Android lanes' own builds) and phase 5
+  part of the iOS lanes' 1 GB; with the SDK cache too, a run's saves come near
+  or under the limit, and without dropping it they stay well over.
+- Recommendation: drop it, now or with phase 4. The pub cache (91–98 MB an
+  entry) can stay: the pinned action takes `pub-cache: true` as an input of
+  its own, which `cache` only stands in for when it is unset.
+
 ## 8. Phases
 
 Each phase is shippable and revertible on its own, gated by the ledger and
@@ -531,7 +552,7 @@ red drill) has been shown.
 | Item | Built | Differs from C.1 |
 |---|---|---|
 | Discovery | `scripts/ci/run_guards.sh`: every `scripts/ci/check_*.sh` is an enforcing row; every `.sh`, `.py` or `.dart` directly in `scripts/ci/` or `tooling/e2e/ci/` that mentions `--self-test` is a self-test row (`static` for the scripts in `scripts/ci/`, `harness` for those in `tooling/e2e/ci/`). Today the static job runs 85 enforcing and 95 self-test rows, and the harness job 52; 17 more are recorded as run elsewhere or by hand | the launcher follows the extension (`bash`, `python3 -I`, `dart`), so there is no `interp` directive |
-| Manifest | `scripts/ci/guards.manifest`, directives as in C.1 plus `advisory-elsewhere` (a workflow runs it, but in a step that cannot gate: `check_ai_finding_anchors.sh`, whose step is `continue-on-error`) and `local-only` (`check_coverage.sh`, which no workflow runs) | `enforce-elsewhere` accepts a conditional step (`if: always()`, a tag, a skip output): four of the scripts it names run only that way today, and a condition is the workflow's decision, not a gap. A `continue-on-error` step does not count. `check_l10n_parity.sh` is enforced in `l10n-check.yml`, not `flutter-check.yml`; 13 `no-self-test` lines, not 12 (that one). The default cap is 600 s, not 300: the old steps had no cap of their own beyond the job's 30 minutes, and the slowest uncapped row took 166 s here (the iOS launch-gate self-test) |
+| Manifest | `scripts/ci/guards.manifest`, directives as in C.1 plus `advisory-elsewhere` (a workflow runs it, but in a step that cannot gate: `check_ai_finding_anchors.sh`, whose step is `continue-on-error`) and `local-only` (`check_coverage.sh`, which no workflow runs) | `enforce-elsewhere` accepts a conditional step (`if: always()`, a tag, a skip output): four of the scripts it names run only that way today, and a condition is the workflow's decision, not a gap. A `continue-on-error` step does not count. `check_l10n_parity.sh` is enforced in `l10n-check.yml`, not `flutter-check.yml` (phase 3 then merged the two, §8.3); 13 `no-self-test` lines, not 12 (that one). The default cap is 600 s, not 300: the old steps had no cap of their own beyond the job's 30 minutes, and the slowest uncapped row took 166 s here (the iOS launch-gate self-test) |
 | Completeness (rc 2) | an unknown or malformed directive, a duplicate, a path that does not exist, two run forms for one script, a check with no self-test and no `no-self-test` line (or one with that line that has a self-test), an `*-elsewhere` workflow that does not run the script, a `timeout`/`network`/`serial`/`changed` line naming no row, an output directory an earlier run used, and an empty row set | as planned |
 | A guard cannot vanish | `--baseline auto` reads the run's base commit (`PR_BASE_SHA` on a pull request, `PUSH_BEFORE` on a push; `scripts/ci/lib/ci_baseline.sh`), lists its rows from `git archive` of the two script trees, and fails on any row gone without a `retired` line, or run another way (its kind or command: an enforcing row made `local-only`, its arguments swapped) without a `changed` line. A pull request or push with no base is rc 2, and so is a base commit that does not exist; a base that has no registry yet compares with nothing and says so | C.1 compared the row set only, which a one-line manifest change could pass while turning a guard off; the plan's `retired` gains a twin, `changed` |
 | Privacy ratchet | `scripts/ci/privacy_invariants_ratchet.sh`: the old inline step, except that a pull request or push handed no base fails (rc 2) instead of running without the ratchet. `workflow_invocations` moved to `scripts/ci/lib/workflow_invocations.awk` so the registry reuses it; the privacy check's own output is byte-identical before and after | as planned |
@@ -559,6 +580,28 @@ requests, so a temporary push-triggered workflow on the branch (deleted when
 | 50365770720 | `b3dd45b3` | The registry's static job green: 180 rows in 300 s, the job 5.5 min. Its other jobs were cancelled by the next round |
 | 50370889887 | `03780c50` (the review fixes) | All four jobs green. Old static 15.4 min, registry static 8.9 min (attempt 2: attempt 1's checkout could not reach github.com three times, before any guard ran). Old harness 17.7 min, registry harness 22.1 min, most of the difference in one row, the Android launch-gate self-test (532 s against the old step's 342 s on another runner). Timed locally three ways back to back, plain, stdin closed, and wrapped as the registry wraps it, it took 385, 395 and 388 s: the wrapping costs nothing, and the old step itself took 324 to 510 s (median 410) over the last 15 main runs that ran it. Its cap is 720 s on both paths |
 | 50383576757 | `db28baa9` (the red drill, reverted in the next commit) | Three guards broken in one commit — the privacy ratchet (one invariant's status downgraded), a grep check (INTERNET stripped from the manifest) and a harness self-test (the drive-log failure pattern lost a signal). Old jobs: red on exactly those three steps. Registry: static red on exactly those two rows, the ratchet naming `INV-L-CIPHERTEXT-ONLY-EGRESS.status`, and the parity step after them still ran; harness red on exactly the drive-log self-test (1 of 52 rows, every row after it run). Each path named all three |
+
+
+### 8.3 Phase 3 as built: the unit tier (2026-12-19)
+
+| Item | Built | Differs from C.2 / C.6 |
+|---|---|---|
+| One test compile for haven-core | The `haven-core` job no longer runs `cargo test --no-run`. The suite job builds the three examples (`upgrade_fixture`, `release_peer`, `mixed_version_exchange`) after its tests, with `cargo build --profile test --examples` | Not `--examples` on the suite's `cargo test`: that builds each example as a test harness, with `cfg(test)` on, where `--no-run` builds it as the plain binary it ships as. On a scratch crate, an example whose `main` calls a `#[cfg(not(test))]` function builds under `--no-run` and fails under `cargo test --tests --examples`. Cargo's unit graph (`--unit-graph`, read locally with `RUSTC_BOOTSTRAP=1`; nothing built) shows `cargo test --tests` plus `cargo build --profile test --examples` producing every one of `--no-run`'s 526 units except the doctest unit, which the `haven-core` job's `cargo test --doc` compiles and runs; the two profiles' settings are identical here, and Cargo keys an artifact by a profile's settings, not its name. The test profile is the one `mixed_version_exchange.sh` already builds two of the examples with, so its build finds them done. A test or example that does not compile still reddens the `haven-core` job, at clippy (`--all-targets` type-checks both; the drill below shows it); only a link error, which clippy does not reach, now waits for the suite job, which no device lane waits for — the run is red either way, as C.2 says |
+| Analyze and l10n in one job | `flutter-check.yml`, job "flutter analyze + l10n parity": `flutter analyze --no-fatal-infos`, then `check_l10n_parity.sh` under `if: ${{ !cancelled() }}`, so it runs whatever the analysis concluded. The analysis runs first because the parity script regenerates `lib/l10n` in the checkout. Cap 15 min. `l10n-check.yml` and ci.yml's `localization` job are deleted, ci.yml has four stages, and the registry's row for the parity script names its new workflow with a `changed` line | `check_ci_verdict.sh` is unchanged: neither job is in the release gate's workflows |
+| Fast gate | The job every device lane waits for loses the duplicate compile (below) | The iOS tier's extra needs (guards static and analyze) wait for phase 1b. A `needs:` names a whole `ci.yml` job, and `guards` ends with the harness jobs today (17.7 and 22.1 min in run 50370889887); analyze alone would add an edge, and an infrastructure failure of the Flutter job would skip seven iOS jobs, for a gate that catches only part of a static break. Phase 1b, which renames the registry jobs, is where `ci.yml` can call the static group alone |
+| Timeouts | none left to add | phase 0 added every one C.2 lists |
+| Cache keys | measured; **no key changed** | see below |
+
+**The duplicate compile, measured.** Both cold (no cache restored), the `haven-core` job took 23 min in main's run 50439288045 and 15.4 min in the canary. Its `Compile the tests` step took 636 s there; without it, `Run doctests` grows from 27 s to 283 s, because the doctests now build the test-mode library themselves. The saving on the job every lane waits for is about 6.3 min, not C.2's 8.7. The suite job's new step took 6 s on the canary (`cargo build --profile test --examples`, 5.4 s of it the build), and `mixed_version_exchange.sh`'s own build of two of the examples after it finished in 0.2 s; the suite job took 45.5 min there against 43 min in that main run, its test step 44 min against 36 on another runner, with the release peer restored from the cache (the main run built it, 5.5 min).
+
+**The cache, measured** (a runner's token, 2026-12-19; this session's proxy refuses the cache API; decimal units). The store held 13.9 GB in 30 entries, all on `main`, against its 10 GB limit (the usage endpoint, read the same moment, counted 28). One main run (50439288045) saved 16.5 GB, read from its jobs' save steps, and more had four of its iOS lanes not been cancelled before saving, so the store cannot hold a single run's caches and evicts the least recently used: haven-core's (1.0 GB, saved at 04:11) was gone by 05:37, and the jobs that run first in a run find nothing — that run's haven-core, suite, Rust coverage, rust_builder (both), cross-compile (Android and Windows) and tooling jobs all restored no cache. The largest entries are the Flutter SDK caches `subosito/flutter-action` keeps under `cache: true`, 5.5 GB together (Linux 3.50.1 and 3.50.3 at 1.7 GB each, macOS 2.1 GB): on Linux a hit set Flutter up in 17–24 s against a miss in 33 s, on macOS 64 s against 83–117 s. Rust saves about 12.5 GB a run, 3.4 GB of it twelve Android lanes' near-identical builds of 0.28–0.30 GB. C.2's trims would free 0.16 GB and drop the three logscan scanner caches (53 MB each), which return the most per byte stored; the two `release-*` keys hold nothing (no entry exists). So no key is changed here: what overflows the store is the per-lane builds, which phase 4 (and phase 5 on macOS) removes, and whether to stop caching the Flutter SDK is an owner decision (D6, §7).
+
+**Where it was checked on runners.** As in phases 0 and 1, a temporary push-triggered workflow on the branch (deleted when phase 3 closed) called `rust-check.yml` (its `core` and `suite` groups) and `flutter-check.yml` as `ci.yml` does, and listed the cache store with a runner's token:
+
+| Run | Commit | What it showed |
+|---|---|---|
+| 50449790860 | `3272fb46` | Every job green. `haven-core` 15.4 min cold, without the test compile; the suite job compiled every test target, built the examples and ran the mixed-version exchange; the Flutter job ran both checks in about 1 min. The cache measurements above |
+| 50453962806 | `3cc1aa12` (the red drill, reverted after it) | Three breaks in one commit — an unused import (an analyzer warning), one German string removed, an example that does not compile. The Flutter job red on both steps, each naming its own break (the import; `appearanceThemeSystem` untranslated), the parity step run after the failed analysis. `haven-core` red at clippy (`--all-targets` builds the examples), so the job every lane waits for still catches a broken example, in 4 min. The suite job: `Run tests` green, `Build the examples` red on the example. Nothing else red |
 
 
 ## 9. Measures of success
@@ -625,7 +668,7 @@ review. None asked for a redesign. What they changed:
 | The host egress report, per-drive timeouts and the two-invocation relay lane had no home in the schema | — | `egress-report` oracle, `drive_env`, `drive[]` (A.1) |
 | Deleting a lane, a gate flag or a guard script would have been one silent edit | derived everywhere | pinned literals; `retired` rows (§5, C.1) |
 | Six workflow-text parsers were missing from the meta-guard table | 14 rows | 20 rows (A.5) |
-| `--no-run` was the only link of three example programs | "same tests" | `--examples` added (C.2) |
+| `--no-run` was the only link of three example programs | "same tests" | the suite job builds them (C.2; as built, §8.3) |
 | The launch gate would have depended on an artifact its release caller does not have | reuse the tools artifact | unchanged, builds its own (A.6) |
 | The simulator reset left the keychain; logs could span two lanes | — | keychain reset; export window asserted (B.1) |
 | Parity was "five green runs" | green only | green runs + argv diff + red drills (§5) |
@@ -1574,7 +1617,7 @@ rows prove parallel-safe.
 
 | Job (display name) | Runner | Median min (measured) | Change | Preserved |
 |---|---|---|---|---|
-| Rust Checks / haven-core | ubuntu | 20.7 | drop `cargo test --no-run` (8.7 min; rust-check.yml:113) — the suite job compiles and links the same test targets on the same toolchain, profile and features, and clippy `--all-targets` type-checks them here. `--no-run` also links the three `haven-core/examples/` (among them `upgrade_fixture`, the release-fixture writer), which `cargo test --tests` does not, so **the suite step gains `--examples`**. One timing change: a test tree that does not compile reddens the suite job, which no device lane waits for, instead of the job they do wait for — the run is red either way; add timeout | fmt, clippy, doctests + scan + skip gate, release `--lib` build |
+| Rust Checks / haven-core | ubuntu | 20.7 | drop `cargo test --no-run` (8.7 min; rust-check.yml:113) — the suite job compiles and links the same test targets on the same toolchain, profile and features, and clippy `--all-targets` type-checks them here. `--no-run` also links the three `haven-core/examples/` (among them `upgrade_fixture`, the release-fixture writer), which `cargo test --tests` does not, so **the suite step gains `--examples`** (built instead as `cargo build --profile test --examples`, §8.3). One timing change: a test tree that does not compile reddens the suite job, which no device lane waits for, instead of the job they do wait for — the run is red either way; add timeout | fmt, clippy, doctests + scan + skip gate, release `--lib` build |
 | Rust Checks / haven-core suite (stable) | ubuntu | 41.9 | none | whole suite, mixed-version exchange (G13) |
 | Rust Checks / rust_builder | ubuntu | 11.1 | timeout only | all |
 | Rust Checks / e2e tooling, logscan tooling | ubuntu | 2.5, 1.6 | timeouts; merge optional (C.0-3) | all incl. mutation check |
@@ -1822,7 +1865,7 @@ incidents whose fixes are likely but unproven. Phase 2 addresses a further 13 ex
 | G-NEW1 | self-test, unrun today | `check_e2e_publish_before_apply.sh --self-test` | — | discovered row (coverage gain) |
 | H-039 | harness self-test | "Android launch gate" step, 12-min cap | ~150 fixtures | harness row, `timeout 720` |
 | U-001 | unit suite | rust-check `haven-core-suite` `cargo test --tests` | any haven-core test | unchanged |
-| U-002 | compile proof | rust-check `haven-core` `cargo test --no-run` | tests or examples fail to compile or link | U-001 with `--examples` added (same toolchain, profile, features) |
+| U-002 | compile proof | rust-check `haven-core` `cargo test --no-run` | tests or examples fail to compile or link | U-001's test targets, and the suite job's `cargo build --profile test --examples` (same toolchain, profile settings and features; §8.3) |
 | U-010 | mixed-version | suite job, `mixed_version_exchange.sh run` | previous release cannot read current | unchanged (G13) |
 | C-001 | coverage gate | coverage.yml `check_lcov_aggregate.sh … 80` | haven-core < 80% | unchanged |
 | C-014 | rollback path | coverage.yml flag-off `flutter test … HAVEN_LIVE_SYNC=false` | poll path unit break | unchanged |

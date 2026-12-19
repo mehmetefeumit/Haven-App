@@ -19,9 +19,9 @@
 # haven-core's suite runs twice per push, on purpose: here (`haven-core-suite`)
 # on floating `stable`, uninstrumented and unscaled — the compiler the release
 # and debug builds use — and in coverage.yml on the pinned toolchain,
-# instrumented, for coverage. The `haven-core` job compiles every test target
-# (`cargo test --no-run`) and runs the doctests, which `cargo llvm-cov` cannot
-# run on stable.
+# instrumented, for coverage. The `haven-core` job runs the doctests, which
+# `cargo llvm-cov` cannot run on stable; the suite job compiles and links every
+# test target and example.
 #
 # `group` splits the jobs between three callers in ci.yml: the E2E lanes wait
 # for `core` (haven-core, rust_builder, e2e tooling, logscan tooling) only —
@@ -113,11 +113,6 @@ jobs:
       # never compiles either.
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
-
-      # Every test target compiles on the floating toolchain before an E2E lane
-      # starts. The suite runs in haven-core-suite below, which gates nothing.
-      - name: Compile the tests
-        run: cargo test --no-run
 
       # The scan step after the doctests treats an absent scanner as a broken
       # guard (rc 2), never as a skipped scan, so the binary is built before
@@ -226,6 +221,17 @@ jobs:
         run: |
           set -o pipefail
           cargo test --tests 2>&1 | tee "${RUNNER_TEMP}/haven-core-suite-cargo-test.log"
+
+      # The three examples (the upgrade-fixture writer and the mixed-version
+      # pair), as plain binaries: `--tests` builds none, and `cargo test
+      # --examples` would build them with cfg(test) instead. With the tests
+      # above this is every unit `cargo test --no-run` builds but the doctests,
+      # which the haven-core job runs. The test profile, as
+      # mixed_version_exchange.sh builds two of them below, so its build finds
+      # them done. Built after a failed test run too, so one run reports both.
+      - name: Build the examples
+        if: ${{ !cancelled() }}
+        run: cargo build --profile test --examples
 
       # The mixed-version exchange (docs/LAUNCH_GATE.md, "Upgrade from the
       # previous release's state"): the previous release's peer, built from
