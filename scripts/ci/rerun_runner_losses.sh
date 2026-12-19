@@ -165,7 +165,8 @@
 # "Re-run a job and its dependent jobs in a workflow run"
 # (https://docs.github.com/en/rest/actions/workflow-runs). Dependents exist only
 # for a job something `needs:` — in ci.yml that is `rust`, `rust-tooling`,
-# `guards` and `gradle-deps`, and every job is one of `verdict`'s. Whatever
+# `guards`, `gradle-deps` and `relay-image`, and every job is one of
+# `verdict`'s. Whatever
 # needed them was skipped when they failed, so re-running those too is the
 # correct result rather than collateral. A ci.yml E2E lane's one dependent is
 # `verdict`, which a re-run of the lane must re-judge.

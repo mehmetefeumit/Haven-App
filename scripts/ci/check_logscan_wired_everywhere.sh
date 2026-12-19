@@ -98,7 +98,8 @@
 #   not recognise still owes its profile, build, rotation and discard.
 #
 # Plus: NO_CAPTURE_WORKFLOWS records the workflows that run tests-shaped steps
-# without capturing anything (flutter-check.yml runs `flutter analyze` only);
+# without capturing anything (flutter-check.yml runs `flutter analyze` and the
+# l10n parity script only);
 # an entry whose workflow starts capturing is stale and reds, so the record
 # is re-decided rather than silently outgrown. A floor on the number of
 # capturing jobs found, a floor on the tee'd transcripts, and a raw-grep
@@ -249,7 +250,7 @@ declare -A UPLOAD_ALLOWLIST=(
 # Workflows with test-shaped steps that capture nothing. Pinned so that the
 # day one of them starts capturing, the record is re-decided in the diff.
 declare -A NO_CAPTURE_WORKFLOWS=(
-  ['flutter-check.yml']='its only job, analyze, runs `flutter analyze` and nothing else — no `flutter test`, no tee, no `.log`, no upload'
+  ['flutter-check.yml']='its only job, analyze, runs `flutter analyze` and `check_l10n_parity.sh` and nothing else — no `flutter test`, no tee, no `.log`, no upload'
 )
 
 VIOLATIONS=0
