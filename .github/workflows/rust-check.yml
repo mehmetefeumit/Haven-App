@@ -42,6 +42,14 @@ on:
         description: "Which jobs run: all | core (haven-core, rust_builder, e2e tooling, logscan tooling) | suite (haven-core suite on stable) | tooling (soak tooling)"
         type: string
         default: all
+    outputs:
+      scanner_sha256:
+        description: >-
+          The digest of the scanner logscan-tooling built, tested and uploaded
+          as `e2e-host-tools` (group core or all). The manifest-driven lanes
+          verify the binary against it: the digest travels outside the
+          artifact it protects.
+        value: ${{ jobs.logscan-tooling.outputs.scanner_sha256 }}
 
 jobs:
   # A misspelt group would skip every job below, and a reusable workflow whose
@@ -504,6 +512,8 @@ jobs:
     name: logscan tooling (runtime log-privacy scanner)
     if: ${{ inputs.group == 'all' || inputs.group == 'core' }}
     runs-on: ubuntu-latest
+    outputs:
+      scanner_sha256: ${{ steps.publish.outputs.sha256 }}
     # A hang otherwise holds the runner to GitHub's six-hour limit. The slowest
     # of 335 green runs, 2026-11-08..12-17 (run 44811957518), took 2.4 min; 15
     # is six times that.
@@ -645,6 +655,28 @@ jobs:
         run: |
           rm -f /tmp/haven-soak/needles/mutation-*.needles.json
           rm -rf "${RUNNER_TEMP}/logscan-mutation"
+
+      # The binary every step above proved, handed to the manifest-driven
+      # Android lanes (e2e-android-lanes.yml) so they scan with it instead of
+      # building their own: only after its tests, self-test and mutation check
+      # passed, and with its digest as a job output, which `lane.sh prepare`
+      # checks before it installs the file. `overwrite: true` for a re-run.
+      - name: Stage the scanner for the lanes
+        id: publish
+        run: |
+          mkdir -p "${RUNNER_TEMP}/e2e-host-tools"
+          install -m 0755 target/release/haven-logscan "${RUNNER_TEMP}/e2e-host-tools/haven-logscan"
+          echo "sha256=$(sha256sum "${RUNNER_TEMP}/e2e-host-tools/haven-logscan" | cut -d' ' -f1)" >> "${GITHUB_OUTPUT}"
+
+      - name: Upload the scanner for the lanes
+        timeout-minutes: 5
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: e2e-host-tools
+          path: ${{ runner.temp }}/e2e-host-tools/haven-logscan
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 3
 
   # ============================================================================
   # soak-tooling — tooling/soak: the Tier-1 soak rig (`haven-soak`).

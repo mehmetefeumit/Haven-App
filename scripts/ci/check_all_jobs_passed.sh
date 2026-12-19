@@ -29,6 +29,8 @@
 #     V4  judges with `bash scripts/ci/check_all_jobs_passed.sh --judge` and
 #         `NEEDS: ${{ toJSON(needs) }}`,
 #     V5  and is never `continue-on-error`.
+#   and the lane ids of tooling/e2e/lanes.json, one ci.yml job's matrix legs
+#   that `verdict.needs` cannot name, equal PINNED_LANE_IDS below (V6).
 #
 # Usage:
 #   check_all_jobs_passed.sh              # the static check (repo-guards.yml)
@@ -49,6 +51,12 @@ readonly VERDICT_JOB="verdict"
 readonly JUDGE_RUN='run: bash scripts/ci/check_all_jobs_passed.sh --judge'
 readonly JUDGE_ENV='NEEDS: ${{ toJSON(needs) }}'
 readonly DEPS_USES='uses: ./.github/workflows/android-gradle-deps.yml'
+# The manifest-driven lanes (tooling/e2e/lanes.json): a lane is a matrix leg
+# of one ci.yml job, so `verdict.needs` cannot name it. This literal list is
+# its second home, compared by equality with the manifest (V6) and read by
+# `lane.sh plan`, which refuses a different set: removing a lane takes this
+# edit as well as the manifest's, as removing a ci.yml job takes two.
+readonly PINNED_LANE_IDS="clock-skew"
 
 log() { printf '[%s] %s\n' "${SCRIPT_NAME}" "$*"; }
 fail() { printf '[%s] FAIL: %s\n' "${SCRIPT_NAME}" "$*" >&2; violations=$(( violations + 1 )); }
@@ -129,9 +137,20 @@ check_workflow() { # <file>
   fi
 }
 
+# V6: the manifest's lane ids are exactly the pinned ones.
+check_lanes() { # <manifest>
+  local m="$1" got want
+  want="$(tr ' ' '\n' <<<"${PINNED_LANE_IDS}" | grep -v '^$' | LC_ALL=C sort | paste -sd' ' -)"
+  got="$(jq -r '.lanes[].id' "${m}" 2>/dev/null | LC_ALL=C sort | paste -sd' ' -)" || got=""
+  if [[ -z "${got}" || "${got}" != "${want}" ]]; then
+    fail "V6 the lanes of ${m} (${got:-none readable}) differ from PINNED_LANE_IDS (${want}): a lane is a matrix leg verdict.needs cannot name, so this list is the second edit that adding or removing one takes."
+  fi
+}
+
 check_repo() { # <workflow dir>
   local dir="$1" f checked=0
   violations=0
+  check_lanes "${LANES_MANIFEST:-tooling/e2e/lanes.json}"
   for f in "${dir}"/*.yml; do
     [[ -e "${f}" ]] || continue
     if [[ "$(basename "${f}")" == ci.yml ]] || grep -qF -- "${DEPS_USES}" "${f}"; then
@@ -153,7 +172,7 @@ check_repo() { # <workflow dir>
 # Self-test: the judgement over planted needs contexts, and the static check
 # over planted workflows, each negative one property away from the positive.
 # ---------------------------------------------------------------------------
-readonly SELF_TEST_FIXTURES=19
+readonly SELF_TEST_FIXTURES=22
 
 run_self_test() {
   local tmp ran=0 failures=0 rc
@@ -191,7 +210,11 @@ run_self_test() {
       echo "SELF-TEST FAIL (${1}): rc ${rc}, want $2${3:+ saying '$3'}" >&2; sed 's/^/    /' "${tmp}/out" >&2; failures=1
     fi
   }
+  local lanes="${tmp}/lanes.json"
+  export LANES_MANIFEST="${lanes}"
+  _lanes() { jq -n --arg ids "$1" '{lanes: ($ids | split(" ") | map(select(. != "")) | map({id: .}))}' > "${lanes}"; }
   _reset() { rm -rf "${wf}"; mkdir -p "${wf}"; _write "${wf}/ci.yml" gradle-deps lane; _write "${wf}/e2e-nightly.yml" gradle-deps lane
+             _lanes "${PINNED_LANE_IDS}"
              printf 'name: Y\non:\n  push:\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n      - run: true\n' > "${wf}/other.yml"; }
 
   _reset; _expect_check "the wired shape passes" 0 ""
@@ -217,6 +240,11 @@ run_self_test() {
   _reset; sed -i 's/^      - name: Every job succeeded$/      - name: Every job succeeded\n        if: success()/' "${wf}/ci.yml"
   _expect_check "a judge step that can be skipped judges nothing" 1 "V4"
 
+  # V6: the manifest and the pinned list, each one edit away from the other.
+  _reset; _lanes "${PINNED_LANE_IDS} extra-lane"; _expect_check "a lane the pinned list lacks" 1 "V6"
+  _reset; _lanes ""; _expect_check "a pinned lane the manifest lacks" 1 "V6"
+  _reset; rm -f "${lanes}"; _expect_check "no readable manifest" 1 "V6"
+
   if (( failures )); then
     echo "${SCRIPT_NAME}: SELF-TEST FAILED" >&2
     return 1
@@ -225,7 +253,7 @@ run_self_test() {
     echo "${SCRIPT_NAME}: SELF-TEST FAILED — ran ${ran} fixture(s), expected exactly ${SELF_TEST_FIXTURES}" >&2
     return 1
   fi
-  echo "${SCRIPT_NAME}: self-test passed (${ran}/${SELF_TEST_FIXTURES} fixtures: the judgement passes a run whose every job succeeded and fails one with a skipped, cancelled or failed job, and refuses a missing or empty needs context; the static check passes the wired shape and catches a job left out of needs, a need that is no job, if: success(), a verdict that judges nothing, one that cannot fail, and a deps-calling workflow with no verdict, while a workflow that calls no deps job needs none; a job key with a comment or quotes is still held to the needs list and an unreadable one fails closed; and the judge only in a comment, or in a step with an if:, judges nothing)."
+  echo "${SCRIPT_NAME}: self-test passed (${ran}/${SELF_TEST_FIXTURES} fixtures: the judgement passes a run whose every job succeeded and fails one with a skipped, cancelled or failed job, and refuses a missing or empty needs context; the static check passes the wired shape and catches a job left out of needs, a need that is no job, if: success(), a verdict that judges nothing, one that cannot fail, and a deps-calling workflow with no verdict, while a workflow that calls no deps job needs none; a job key with a comment or quotes is still held to the needs list and an unreadable one fails closed; the judge only in a comment, or in a step with an if:, judges nothing; and the manifest's lane ids must equal the pinned list, neither side alone)."
 }
 
 case "${1:-}" in
