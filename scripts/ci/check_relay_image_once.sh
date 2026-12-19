@@ -8,8 +8,9 @@
 # still run only its pinned digest, so a lane without the load reads in review
 # exactly like one with it. Hence a check.
 #
-# A job STARTS A RELAY when a step of it sets `STRFRY_IMAGE:` or runs
-# start-strfry.sh (its `--self-test` aside). A job that reached the start only
+# A job STARTS A RELAY when a step of it sets `STRFRY_IMAGE:`, runs
+# start-strfry.sh (its `--self-test` aside) or runs `lane.sh prepare`, which
+# starts a manifest-driven lane's relays. A job that reached the start only
 # through another script, setting no `STRFRY_IMAGE:`, would not be seen; none
 # does. Rules:
 #   R1  such a job has the steps "Fetch this run's relay image" and "Load this
@@ -86,7 +87,7 @@ _jobs() {
     cur == "f" && /^          name: relay-image[[:space:]]*$/ { art = 1 }
     cur == "l" && /^        run: bash tooling\/e2e\/ci\/relay-image\.sh load "\$\{RUNNER_TEMP\}\/relay-image"[[:space:]]*$/ { runs = 1 }
     /free-disk-space\.sh|docker (image |system )?prune|docker (rmi|image rm)/ { prune = NR }
-    !start && (/^[[:space:]]+STRFRY_IMAGE:/ || (/start-strfry\.sh/ && !/start-strfry\.sh --self-test/)) { start = NR }
+    !start && (/^[[:space:]]+STRFRY_IMAGE:/ || (/start-strfry\.sh/ && !/start-strfry\.sh --self-test/) || /tooling\/e2e\/ci\/lane\.sh prepare/) { start = NR }
     END { emit() }
   ' "$1"
 }
@@ -230,6 +231,8 @@ self_test() {
   _case 'a start that names no image is still a relay start' 1 R1
   _tree; printf '%s\n' '      - name: Self-test' '        run: bash tooling/e2e/ci/start-strfry.sh --self-test' | _lane > "${wfd}/guards.yml"
   _case 'the start script'"'"'s self-test is no relay start' 0
+  _tree; printf '%s\n' '      - name: Prepare the lane' '        run: bash tooling/e2e/ci/lane.sh prepare "${HAVEN_LANE}" in' | _lane > "${wfd}/lane.yml"
+  _case 'a manifest lane'"'"'s prepare is a relay start' 1 R1
   _tree; sed -i 's/needs: \[rust, relay-image\]/needs: [rust]/' "${wfd}/ci.yml"; _case 'a caller that does not need the image job fails' 1 R2
   _tree; sed -i 's|uses: ./.github/workflows/relay-image.yml|uses: ./.github/workflows/other.yml|' "${wfd}/ci.yml"
   _case 'a caller needing a job that is not the image job fails' 1 R2
@@ -242,8 +245,8 @@ self_test() {
   _case 'no digest at all fails' 1 R4
   _tree; rm "${wfd}/lane.yml"; _case 'a tree where no job starts a relay is vacuous' 2
 
-  if (( failed > 0 || ran != 38 )); then
-    echo "check_relay_image_once --self-test: FAILED (${failed} failed, ${ran} of 38 cases ran)" >&2
+  if (( failed > 0 || ran != 39 )); then
+    echo "check_relay_image_once --self-test: FAILED (${failed} failed, ${ran} of 39 cases ran)" >&2
     return 2
   fi
   echo "check_relay_image_once --self-test: all ${ran} cases passed"

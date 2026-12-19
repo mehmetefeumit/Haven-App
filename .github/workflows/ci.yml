@@ -1,17 +1,17 @@
 # Main CI orchestrator.
 #
 # Every job calls a reusable workflow (one file per concern); add a new check
-# by creating a reusable workflow and wiring it here. The suite has five
+# by creating a reusable workflow and wiring it here. The suite has four
 # stages, visible in the job graph:
 #
-#   1. Code quality      — compile, lint, unit-test, coverage, dependency audit
+#   1. Code quality      — compile, lint, translation parity, unit-test,
+#                          coverage, dependency audit
 #   2. Repo guards       — fast grep/bash policy + privacy invariants, and the
 #                          E2E harness self-tests in a second job beside them
-#   3. Localization      — translation parity gate
-#   4. E2E suites        — real app on an Android emulator / iOS simulator
+#   3. E2E suites        — real app on an Android emulator / iOS simulator
 #                          against hermetic Nostr relays (gated on rust only:
 #                          E2E is a functional signal, not a coverage signal)
-#   5. Build verification— debug builds for every mobile target
+#   4. Build verification— debug builds for every mobile target
 #
 # All E2E lanes run in PARALLEL (each `needs:` only rust, and every Android
 # lane also gradle-deps, the run's offline Gradle dependency set, and
@@ -46,9 +46,9 @@ jobs:
   # ---------------------------------------------------------------------------
 
   # rustfmt + clippy + release-mode build for both shipped crates (haven-core
-  # and the rust_builder FFI surface); rust_builder's tests, haven-core's
-  # doctests and the compile of its tests; and the e2e relay + wire proxy and
-  # log scanner crates, whose scanner every lane runs over its sinks.
+  # and the rust_builder FFI surface); rust_builder's tests and haven-core's
+  # doctests; and the e2e relay + wire proxy and log scanner crates, whose
+  # scanner every lane runs over its sinks.
   rust:
     name: Rust Checks
     uses: ./.github/workflows/rust-check.yml
@@ -56,8 +56,8 @@ jobs:
       group: core
 
   # haven-core's suite on floating stable, uninstrumented and unscaled — the
-  # compiler the shipped builds use. Nothing `needs:` it; it is green or red on
-  # its own. Same display name, so every job keeps the name it had.
+  # compiler the shipped builds use — and the build of its examples. Nothing
+  # `needs:` it; it is green or red on its own. Same display name, so every job keeps the name it had.
   rust-suite:
     name: Rust Checks
     uses: ./.github/workflows/rust-check.yml
@@ -72,7 +72,11 @@ jobs:
     with:
       group: tooling
 
-  # `flutter analyze` (errors + warnings gate; pre-existing infos advisory).
+  # `flutter analyze` (errors + warnings gate; pre-existing infos advisory),
+  # then the localization gate: gen-l10n regeneration + cross-locale ARB
+  # parity (keys / placeholders / ICU plural categories / untranslated copy),
+  # in one job. The AI translation review (l10n-ai-review.yml) is a separate,
+  # advisory, PR-only layer. Locale PRIVACY is enforced in Repo Guards below.
   flutter:
     name: Flutter Checks
     uses: ./.github/workflows/flutter-check.yml
@@ -109,17 +113,6 @@ jobs:
     name: Repo Guards
     uses: ./.github/workflows/repo-guards.yml
 
-  # ---------------------------------------------------------------------------
-  # Stage 3 — localization: gen-l10n regeneration + cross-locale ARB parity
-  # (keys / placeholders / ICU plural categories / untranslated copy). The AI
-  # translation review (l10n-ai-review.yml) is a separate, advisory, PR-only
-  # layer. Locale PRIVACY is enforced in Repo Guards above.
-  # ---------------------------------------------------------------------------
-
-  localization:
-    name: Localization
-    uses: ./.github/workflows/l10n-check.yml
-
   # The run's Android Gradle dependency set (android-gradle-deps.yml): resolved
   # and proved complete OFFLINE once, so every Android lane and Debug Builds,
   # which need it, build offline and can no longer lose a run to a Plugin
@@ -143,7 +136,7 @@ jobs:
     uses: ./.github/workflows/relay-image.yml
 
   # ---------------------------------------------------------------------------
-  # Stage 4 — end-to-end suites. Each lane boots the real app (Android AVD or
+  # Stage 3 — end-to-end suites. Each lane boots the real app (Android AVD or
   # iOS simulator) against hermetic infrastructure (strfry relay, and a
   # Blossom server where profiles are involved) and drives a full user flow.
   # ---------------------------------------------------------------------------
@@ -295,6 +288,47 @@ jobs:
     needs: [rust, gradle-deps, relay-image]
     uses: ./.github/workflows/e2e-clock-skew.yml
 
+  # The manifest-driven Android lanes (docs/CI_RESTRUCTURE_PLAN.md Appendix
+  # A): a lane is a row of tooling/e2e/lanes.json, its APKs are built once per
+  # run in android-build.yml, and it runs as one leg of e2e-android-lanes.yml
+  # through tooling/e2e/ci/lane.sh, scanning with the binary the rust core
+  # group's logscan-tooling job tested. While phase 4 migrates, each lane runs
+  # here BESIDE its old workflow (clock-skew beside e2e-clock-skew above), and
+  # the old one is deleted only after five green main runs side by side and a
+  # red drill. `lane-plan` validates the manifest and derives every cap.
+  lane-plan:
+    name: Plan the Android lanes
+    runs-on: ubuntu-latest
+    # One jq pass over a small file; the cap bounds a runner that stalls.
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      android: ${{ steps.plan.outputs.android }}
+      build_shards: ${{ steps.plan.outputs.build_shards }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Plan the lanes
+        id: plan
+        run: bash tooling/e2e/ci/lane.sh plan >> "${GITHUB_OUTPUT}"
+
+  android-build:
+    name: Android Build
+    needs: [lane-plan, gradle-deps]
+    uses: ./.github/workflows/android-build.yml
+    with:
+      shards: ${{ needs.lane-plan.outputs.build_shards }}
+
+  e2e-android-lanes:
+    name: E2E Android Lanes
+    needs: [lane-plan, android-build, rust, relay-image]
+    uses: ./.github/workflows/e2e-android-lanes.yml
+    with:
+      lanes: ${{ needs.lane-plan.outputs.android }}
+      scanner_sha256: ${{ needs.rust.outputs.scanner_sha256 }}
+
   # Runtime proof that a ROTATED KeyPackage still works for somebody ELSE.
   # `decide_kp_maintenance` re-mints at 0.75 of a package's own MLS `Lifetime`,
   # and that is densely covered on the host — but every one of those tests
@@ -444,7 +478,7 @@ jobs:
       profile: pr
 
   # ---------------------------------------------------------------------------
-  # Stage 5 — build verification: debug builds for every mobile target
+  # Stage 4 — build verification: debug builds for every mobile target
   # (Android arm64/arm/x64 + iOS), proving the Flutter + Rust + toolchain
   # wiring end-to-end. Not gated on coverage: the builds consume nothing
   # from it.
@@ -476,7 +510,6 @@ jobs:
       - coverage
       - dependency-audit
       - guards
-      - localization
       - gradle-deps
       - relay-image
       - launch-gate-android
@@ -492,6 +525,9 @@ jobs:
       - e2e-fgs-publish
       - e2e-real-gps
       - e2e-clock-skew
+      - lane-plan
+      - android-build
+      - e2e-android-lanes
       - e2e-kp-rotation
       - e2e-ios-real-gps
       - e2e-location-provider-toggle

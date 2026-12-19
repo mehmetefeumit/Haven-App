@@ -773,6 +773,13 @@
 #     succeeded: a lane skipped because the deps job failed passes a required
 #     check, so a skip must never be what a run reports.
 #
+#   Migrating lanes frozen            scripts/ci/check_migrating_lanes_frozen.sh
+#     While a lane runs both in its old workflow and as a row of
+#     tooling/e2e/lanes.json (docs/CI_RESTRUCTURE_PLAN.md C.6), the old file is
+#     pinned by its sha256 and every row has one pinned, so a capture or
+#     oracle added to the old file mid-migration is mirrored in the row, never
+#     lost when the old file is deleted.
+#
 #   Relay image once per run          scripts/ci/check_relay_image_once.sh
 #     Every job that starts a strfry relay fetches and loads the copy
 #     relay-image.yml pulled for the run, before its first relay start, and
@@ -2206,6 +2213,16 @@ jobs:
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         run: bash scripts/ci/check_all_jobs_passed.sh --self-test
 
+      - name: Migrating lanes' old workflows are frozen
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash scripts/ci/check_migrating_lanes_frozen.sh
+
+      # An edited or deleted pinned file, a pinned lane with no row, a row with
+      # no pin and an unreadable manifest each fail.
+      - name: Migrating lanes frozen self-test
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash scripts/ci/check_migrating_lanes_frozen.sh --self-test
+
       - name: Every relay start loads this run's one relay image
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         run: bash scripts/ci/check_relay_image_once.sh
@@ -3084,6 +3101,19 @@ jobs:
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         timeout-minutes: 12
         run: bash tooling/e2e/ci/run-launch-gate-android.sh --self-test
+
+      # The manifest-driven Android lanes' one entry point, against a fixture
+      # tree and stubbed tools: every manifest rule refuses its mutation; the
+      # real manifest plans and renders, clock-skew's caps, emulator options and
+      # drive command equal its old workflow's; prepare refuses inputs from
+      # another commit, env, APK set or scanner digest; the drive runs the
+      # row's runner under its deadline and exits with its code; staging is
+      # closed-world and scans through the real gate (each sink class named, a
+      # leak empties the upload); 1 means a leak and only a leak; and the
+      # verdict is a closed class.
+      - name: E2E harness self-test (lane manifest and lane.sh)
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash tooling/e2e/ci/lane.sh --self-test
 
       # The screen reader the Android gate decides on: exact-line matching,
       # entity and apostrophe folding, and an empty or label-less dump read as

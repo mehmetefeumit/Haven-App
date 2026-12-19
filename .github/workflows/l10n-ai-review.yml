@@ -1,6 +1,7 @@
 # Advisory AI review of translation (.arb) changes.
 #
-# A SECOND, non-blocking layer on top of the deterministic l10n-check gate. It
+# A SECOND, non-blocking layer on top of the deterministic l10n gate (the
+# l10n parity step of flutter-check.yml). It
 # asks Claude to semantically QA the translation files changed in a PR
 # (placeholder/ICU/plural-category parity, accuracy, do-not-translate
 # preservation, tone). It is advisory: it posts a comment but never approves,

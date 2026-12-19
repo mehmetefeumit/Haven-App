@@ -1,0 +1,118 @@
+# Reusable workflow: the Android lanes' debug APKs, built once per run
+# (docs/CI_RESTRUCTURE_PLAN.md Appendix A.3).
+#
+# Every manifest-driven lane (tooling/e2e/lanes.json) drives an APK built
+# here instead of building its own: one cold Rust-NDK + Gradle build per shard
+# rather than one per lane, and no lane job needs the Rust toolchain, the NDK
+# or the 2 GB Gradle set. `tooling/e2e/ci/lane.sh build` builds each of the
+# shard's rows through the same builder the lanes used
+# (build-integration-apks.sh), with the row's env as the defines, and writes a
+# build-info.json the lane checks before it installs anything: this commit,
+# the row's env, each APK's digest, the Flutter that built them.
+#
+# The shards come from `lane.sh plan` (ci.yml's lane-plan job), never typed.
+# Each shard uploads one artifact, android-apks-shard-<n>, holding one
+# android-apks-<id>/ directory per lane it built; a lane downloads its own
+# shard's only. `overwrite: true`, because a re-run of a failed shard uploads
+# the same name again (v4+ artifacts are immutable per name otherwise).
+
+name: Android build
+
+on:
+  workflow_call:
+    inputs:
+      shards:
+        description: The build-shard matrix `lane.sh plan` printed.
+        type: string
+        required: true
+
+jobs:
+  build:
+    name: shard ${{ matrix.shard }}
+    runs-on: ubuntu-latest
+    # The clock-skew lane's build steps, as that lane capped them: Fetch 7 and
+    # Install 2 the Gradle set + Build 30 per lane + Upload 5 = 44 for one
+    # lane, + 3.1 for what no step cap bounds (that lane's measured value,
+    # 1.6 of it Free disk space) -> 48. A shard of more lanes raises the
+    # build step's cap and this one with it.
+    timeout-minutes: 48
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(inputs.shards) }}
+    env:
+      FLUTTER_SUPPRESS_ANALYTICS: "true"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Free disk space
+        run: bash tooling/e2e/ci/free-disk-space.sh
+
+      - name: Setup Java
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          targets: x86_64-linux-android
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: haven-core
+          key: android-build-x64-shard-${{ matrix.shard }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      # This run's Gradle dependency set, resolved once and proved complete
+      # offline by android-gradle-deps.yml (the job this one `needs:`), so the
+      # build below runs with HAVEN_GRADLE_OFFLINE=1 and never meets the
+      # network. Before Setup Flutter, which pins the Flutter version the set
+      # was resolved with. Not `continue-on-error`: a build without its set
+      # cannot run, and says so here (scripts/ci/check_gradle_build_hardened.sh).
+      - name: Fetch this run's Gradle dependencies
+        timeout-minutes: 7  # sized in android-gradle-deps.yml
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: gradle-deps
+          path: ${{ runner.temp }}/gradle-deps
+
+      - name: Install this run's Gradle dependencies
+        timeout-minutes: 2
+        run: bash scripts/ci/gradle_deps.sh unpack "${RUNNER_TEMP}/gradle-deps"
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2.24.0
+        with:
+          channel: stable
+          flutter-version: ${{ env.HAVEN_FLUTTER_VERSION }}
+          cache: true
+
+      - name: Get Flutter dependencies
+        working-directory: haven
+        run: flutter pub get
+
+      - name: Build the shard's APKs
+        timeout-minutes: 30
+        env:
+          HAVEN_GRADLE_OFFLINE: "1"
+          SHARD_LANES: ${{ matrix.lanes }}
+        # Word-split on purpose: the plan joins the shard's lane ids with spaces.
+        run: |
+          # shellcheck disable=SC2086
+          bash tooling/e2e/ci/lane.sh build "${RUNNER_TEMP}/apks" ${SHARD_LANES}
+
+      - name: Upload the shard's APKs
+        timeout-minutes: 5
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: android-apks-shard-${{ matrix.shard }}
+          path: ${{ runner.temp }}/apks/
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+          retention-days: 3

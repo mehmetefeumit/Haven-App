@@ -2335,8 +2335,11 @@ lb_check_repo() {
   LB_C_ONCE=(); LB_C_ANCHOR=(); LB_C_LN=(); LB_C_HIT=(); LB_GHENV=()
   lb_load_manifest "${root}/${LB_MANIFEST_REL}"
   local wfs=()
-  while IFS= read -r f; do wfs+=("${f}"); done < <(find "${root}/.github/workflows" -maxdepth 1 -name '*.yml' | sort)
-  (( ${#wfs[@]} > 0 )) || lb_die "no workflows under ${root}/.github/workflows"
+  # The workflows as the lanes run: lb_main points this at the copy with the
+  # Android lane template rendered per row (scripts/ci/lib/lane_render.sh).
+  local wfdir="${LB_WF_DIR:-${root}/.github/workflows}"
+  while IFS= read -r f; do wfs+=("${f}"); done < <(find "${wfdir}" -maxdepth 1 -name '*.yml' | sort)
+  (( ${#wfs[@]} > 0 )) || lb_die "no workflows under ${wfdir}"
   for wf in "${wfs[@]}"; do
     local base="${wf##*/}"
     # A step that writes GITHUB_ENV may set any name it assigns, on any of its
@@ -2522,9 +2525,9 @@ lb_check_repo() {
   # equal counts mean no drive step dropped out of this check before its
   # verdict.
   VIOLATIONS=0
-  check_dir "${root}/.github/workflows" 2>/dev/null || true
-  check_extractor_sees_the_repo "${root}/.github/workflows" >/dev/null
-  (( LB_LANES > 0 )) || lb_die "found no drive step under ${root}/.github/workflows: the extraction has gone blind"
+  check_dir "${wfdir}" 2>/dev/null || true
+  check_extractor_sees_the_repo "${wfdir}" >/dev/null
+  (( LB_LANES > 0 )) || lb_die "found no drive step under ${wfdir}: the extraction has gone blind"
   (( LB_LANES == DRIVE_STEPS )) \
     || lb_die "this check evaluated ${LB_LANES} drive step(s), check_e2e_step_timeout_ordering.sh counts ${DRIVE_STEPS}"
 }
@@ -2579,6 +2582,11 @@ lb_main() {
   # Which awk read the scripts: the analyzer is POSIX awk, run by whatever the
   # runner calls awk (mawk and gawk print their name on -W version's first line).
   lb_log "awk: $(awk -W version 2>&1 </dev/null | sed -n 1p)"
+  # shellcheck source=lib/lane_render.sh
+  source "${LB_DIR}/lib/lane_render.sh"
+  LB_WF_DIR="$(mktemp -d)"
+  trap 'rm -rf "${LB_WF_DIR:?}"' EXIT
+  lane_render_workflows "${root}" "${LB_WF_DIR}" || lb_die "the lane workflow did not render"
   lb_check_repo "${root}" "${explain}"
   for r in ${LB_REPORT[@]+"${LB_REPORT[@]}"}; do printf '  %s\n' "${r}"; done
   if (( LB_VIOL > 0 )); then

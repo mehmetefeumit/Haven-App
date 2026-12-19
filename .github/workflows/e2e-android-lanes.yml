@@ -1,0 +1,195 @@
+# Reusable workflow: the manifest-driven Android lanes
+# (docs/CI_RESTRUCTURE_PLAN.md Appendix A.2).
+#
+# One lane = one matrix leg = one job = one fresh emulator, as before: a
+# device fault mid-run stays inside its lane. What a lane is lives in its row
+# of tooling/e2e/lanes.json and in tooling/e2e/ci/lane.sh; this file holds no
+# lane logic, only the steps every lane takes and the step caps `lane.sh plan`
+# derives from the row (lane.sh --self-test re-adds the fixed caps below and
+# holds them to its TEMPLATE_FIXED_CAPS).
+#
+# A lane goes red as it did in its old workflow: the drive step fails on the
+# runner's own exit code, `finish` fails on a scan that did not pass, and
+# `judge` is a backstop that fails unless both passed. None of them is
+# `continue-on-error`.
+#
+# TEMPORARY NAME. While a lane runs here beside its old workflow (phase 4's
+# parity, Appendix C.6), this file is e2e-android-lanes.yml; the rename to
+# e2e-android.yml comes once every Android lane has moved.
+
+name: E2E Android lanes
+
+on:
+  workflow_call:
+    inputs:
+      lanes:
+        description: The lane matrix `lane.sh plan` printed.
+        type: string
+        required: true
+      scanner_sha256:
+        description: >-
+          The digest of the scanner the logscan-tooling job built, tested and
+          uploaded, published as that job's output so it travels outside the
+          artifact it protects.
+        type: string
+        required: true
+
+jobs:
+  lane:
+    name: lane (${{ matrix.id }})
+    runs-on: ubuntu-latest
+    # Derived by `lane.sh plan`: the fixed step caps below + the drive step's
+    # cap + the row's measured uncapped minutes.
+    timeout-minutes: ${{ matrix.job_cap }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(inputs.lanes) }}
+    env:
+      HAVEN_LANE: ${{ matrix.id }}
+      HAVEN_SCANNER_SHA256: ${{ inputs.scanner_sha256 }}
+      FLUTTER_SUPPRESS_ANALYTICS: "true"
+
+    steps:
+      - name: Checkout
+        id: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Fetch this lane's APKs
+        timeout-minutes: 5
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: android-apks-shard-${{ matrix.shard }}
+          path: ${{ runner.temp }}/in
+
+      - name: Fetch the host tools
+        timeout-minutes: 3
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: e2e-host-tools
+          path: ${{ runner.temp }}/in/e2e-host-tools
+
+      # One pull per run, not one per lane (relay-image.yml).
+      - name: Fetch this run's relay image
+        timeout-minutes: 3
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: relay-image
+          path: ${{ runner.temp }}/relay-image
+
+      - name: Load this run's relay image
+        timeout-minutes: 2
+        run: bash tooling/e2e/ci/relay-image.sh load "${RUNNER_TEMP}/relay-image"
+
+      # sdkmanager and avdmanager need a JDK; the pinned 21 stays the one they
+      # run on.
+      - name: Setup Java
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: 21
+
+      # The Flutter that drives is the Flutter that built the APKs.
+      - name: Read the build's Flutter version
+        timeout-minutes: 1
+        run: bash tooling/e2e/ci/lane.sh flutter-version "${RUNNER_TEMP}/in" "${HAVEN_LANE}" >> "${GITHUB_ENV}"
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2.24.0
+        with:
+          channel: stable
+          flutter-version: ${{ env.HAVEN_FLUTTER_VERSION }}
+          cache: true
+
+      # Starts the row's relays, from the image loaded above.
+      - name: Prepare the lane
+        timeout-minutes: 15
+        env:
+          STRFRY_IMAGE: ${{ vars.STRFRY_IMAGE || 'dockurr/strfry@sha256:545555da5dd2c2b502f2c0d159f4dc4996d0e488e3bf25905ce881722d63d2c5' }}
+        run: bash tooling/e2e/ci/lane.sh prepare "${HAVEN_LANE}" "${RUNNER_TEMP}/in"
+
+      - name: Enable KVM group perms
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      # Every SDK package the emulator action needs, installed and verified
+      # before its first use, with the same api/image/arch as the drive below
+      # (check_android_sdk_provisioned.sh). The cap is the script's worst case,
+      # 9.5 min, plus the step's own startup.
+      - name: Provision the Android SDK
+        timeout-minutes: 11
+        run: bash tooling/e2e/ci/provision-android-sdk.sh ${{ matrix.api }} ${{ matrix.image }} x86_64
+
+      # The runner's own exit code is the step's: `lane.sh drive` runs the
+      # row's runner under its inner deadline (run-with-deadline.sh) and exits
+      # with what it returned. The cap is the deadline + 1 kill grace + 7
+      # boot timeout + 2 for the action's own setup and teardown.
+      - name: Drive
+        timeout-minutes: ${{ matrix.step_cap }}
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
+        # A runner may restart its relay mid-drive (clock-skew does).
+        env:
+          STRFRY_IMAGE: ${{ vars.STRFRY_IMAGE || 'dockurr/strfry@sha256:545555da5dd2c2b502f2c0d159f4dc4996d0e488e3bf25905ce881722d63d2c5' }}
+        with:
+          api-level: ${{ matrix.api }}
+          arch: x86_64
+          target: ${{ matrix.image }}
+          profile: pixel_6
+          force-avd-creation: false
+          emulator-options: ${{ matrix.emulator_options }}
+          disable-animations: true
+          emulator-boot-timeout: 420
+          pre-emulator-launch-script: bash tooling/e2e/ci/require-adb.sh
+          script: bash tooling/e2e/ci/lane.sh drive "${HAVEN_LANE}"
+
+      # Diagnostics when the drive did not pass, then the one closed-world
+      # staging of what this lane uploads, every staged file scanned against
+      # the run's needles. Red on any scan that did not pass.
+      - name: Finish the lane
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        timeout-minutes: 10
+        run: bash tooling/e2e/ci/lane.sh finish "${HAVEN_LANE}"
+
+      - name: Judge the lane
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        timeout-minutes: 2
+        run: bash tooling/e2e/ci/lane.sh judge "${HAVEN_LANE}"
+
+      # verdict.json holds the lane id, a closed class and the drive's exit
+      # code: never captured text.
+      - name: Upload the lane verdict
+        if: always()
+        timeout-minutes: 5
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: lane-verdict-${{ matrix.id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/lane/verdict.json
+          if-no-files-found: ignore
+          retention-days: 14
+
+      # Only what `finish` staged: scanned captures and fixed-text markers.
+      - name: Upload the lane's scanned logs
+        if: always()
+        timeout-minutes: 5
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: lane-${{ matrix.id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/lane/out/
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Tear down the lane's relays
+        if: always()
+        timeout-minutes: 2
+        run: bash tooling/e2e/ci/lane.sh teardown "${HAVEN_LANE}"
+
+      # The manifest holds the run's declared identifiers verbatim and is
+      # never uploaded; removed on every outcome, after every upload: the
+      # last step (check_logscan_wired_everywhere.sh (k)).
+      - name: Discard needle manifests
+        if: always()
+        timeout-minutes: 1
+        run: bash tooling/e2e/ci/lane.sh discard-needles
