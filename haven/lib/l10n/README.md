@@ -36,7 +36,7 @@ lib/l10n/
 
 ## Consistency gate
 
-`scripts/ci/check_l10n_parity.sh` (CI: `.github/workflows/l10n-check.yml`)
+`scripts/ci/check_l10n_parity.sh` (CI: `.github/workflows/flutter-check.yml`)
 regenerates, fails on any untranslated message or generated-source drift, and
 runs `scripts/ci/arb_parity_check.dart` (cross-locale key/placeholder/empty/
 CLDR-plural-category parity + untranslated-copy detection). A separate advisory

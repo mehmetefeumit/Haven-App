@@ -370,7 +370,7 @@ void main() {
         for (final (key, value) in _rosterStrings(l)) {
           expect(value.trim(), isNotEmpty, reason: '$code/$key');
           // A literal `{limit}` cannot reach here — gen-l10n interpolates the
-          // declared placeholder and `l10n-check.yml` fails an undeclared one —
+          // declared placeholder and `check_l10n_parity.sh` fails an undeclared one —
           // so only the translator's own leftovers are worth sweeping for.
           expect(
             value,

@@ -1,14 +1,28 @@
-# Reusable workflow: Flutter static analysis.
+# Reusable workflow: Flutter static analysis and the localization gate.
 #
-# The Dart counterpart of rust-check.yml's clippy gate. `flutter analyze`
-# runs with --no-fatal-infos: errors and WARNINGS gate the build; the repo's
-# pre-existing info-level lints (very_good_analysis pedantry, ~380 at
+# Two independent checks in one job, sharing one Flutter setup; each still
+# fails the job on its own, and the second runs whatever the first did.
+#
+# `flutter analyze` is the Dart counterpart of rust-check.yml's clippy gate.
+# It runs with --no-fatal-infos: errors and WARNINGS gate the build; the
+# repo's pre-existing info-level lints (very_good_analysis pedantry, ~380 at
 # adoption) do not — mirroring the Rust posture where clippy gates lib/bins
 # while test-file pedantic lints don't. Tightening to fatal-infos is a
 # separate, deliberate cleanup, not a CI change.
 #
 # `dart format` is intentionally NOT checked: the repo predates the Dart
 # "tall style" formatter and a formatting gate would force massive churn.
+#
+# The localization gate (scripts/ci/check_l10n_parity.sh) is the
+# authoritative, dependency-minimal translation gate (the AI review in
+# l10n-ai-review.yml is advisory and separate): it regenerates gen-l10n,
+# fails on untranslated messages or generated-source drift, and runs the
+# cross-locale ARB parity checker (keys / placeholders / ICU plural
+# categories / empty / untranslated copy). It runs after the analysis because
+# it regenerates lib/l10n in the checkout: the analysis reads the tree as
+# committed. Locale PRIVACY (the app language must stay a device-local
+# preference and never reach a relay) is enforced by the "Locale stays
+# device-local" guard in repo-guards.yml.
 
 name: Flutter Check
 
@@ -17,12 +31,13 @@ on:
 
 jobs:
   analyze:
-    name: flutter analyze
+    name: flutter analyze + l10n parity
     runs-on: ubuntu-latest
     # A hang otherwise holds the runner to GitHub's six-hour limit. The slowest
-    # of 352 green runs, 2026-11-08..12-17 (run 45012531377), took 1.8 min; 10
-    # is over five times that.
-    timeout-minutes: 10
+    # of 352 green analyze runs and of 345 green l10n runs, 2026-11-08..12-17
+    # (runs 45012531377 and 44549536880), took 1.8 min each, Flutter's setup
+    # included in both; 15 is over four times their sum.
+    timeout-minutes: 15
     defaults:
       run:
         working-directory: haven
@@ -31,6 +46,9 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      # Floats on stable (coverage.yml and the Android lanes pin). A stable
+      # release can change gen-l10n output (3.50.2 did, flutter/191072); the
+      # parity script's drift check then fails until lib/l10n is regenerated.
       - name: Setup Flutter
         uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2.24.0
         with:
@@ -42,3 +60,11 @@ jobs:
 
       - name: Analyze (errors + warnings gate; infos advisory)
         run: flutter analyze --no-fatal-infos
+
+      # Runs whatever the analysis concluded, so one red job reports both.
+      # check_l10n_parity.sh runs `flutter pub get` + `flutter gen-l10n` itself
+      # and resolves every path from the repo root.
+      - name: Check l10n parity
+        if: ${{ !cancelled() }}
+        working-directory: ${{ github.workspace }}
+        run: bash scripts/ci/check_l10n_parity.sh

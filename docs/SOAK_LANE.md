@@ -13,7 +13,7 @@ down, wipe, close, reorder and lie to on a seeded schedule — and grades the
 result against oracles. There is no emulator, no simulator and no app: the
 subject is `haven-core`.
 
-- The lane: `.github/workflows/soak-core.yml`, called from `ci.yml` stage 4
+- The lane: `.github/workflows/soak-core.yml`, called from `ci.yml` stage 3
   with `profile: pr`, `needs: [rust-tooling]`.
 - The scheduler: `.github/workflows/soak-nightly.yml` (`Soak Nightly`), which
   calls the same lane with `profile: nightly` on four matrix slots, 00:23 UTC
