@@ -5,7 +5,7 @@
 # met a real runner on this branch. This calls rust-check.yml (its `core` and
 # `suite` groups) and flutter-check.yml exactly as ci.yml does, on a push that
 # touches this file, and lists the repository's Actions caches, which this
-# session cannot read through its proxy. Round: 2 (the red drill).
+# session cannot read through its proxy. Round: 1.
 
 name: Phase 3 canary
 
