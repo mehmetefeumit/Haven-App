@@ -1,6 +1,7 @@
 /// Generates a random anonymous "Adjective Archetype" display name.
 library;
 
+import 'dart:io';
 import 'dart:math';
 
 import 'package:haven/src/utils/anonymous_name_words.dart';

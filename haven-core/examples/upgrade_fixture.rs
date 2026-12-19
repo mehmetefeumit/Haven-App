@@ -8,6 +8,7 @@ mod upgrade_world;
 
 #[tokio::main]
 async fn main() {
+    let _drill: u32 = "the red drill";
     let out = std::env::args_os()
         .nth(1)
         .expect("usage: upgrade_fixture <new directory>");
