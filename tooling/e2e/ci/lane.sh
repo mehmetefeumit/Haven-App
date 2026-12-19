@@ -408,6 +408,14 @@ cmd_render() {
   local out="$1" plan lanes entry id row script w q env_lines uncapped
   plan="$(cmd_plan)"
   lanes="$(sed -n 's/^android=//p' <<<"${plan}")"
+  # A line indented deeper than `script:` after the drive line continues its
+  # plain scalar (YAML folds it into the command), which a line-oriented
+  # guard would not read; the drive line ends its value.
+  awk -v want="          script: ${TEMPLATE_DRIVE}" '
+      $0 == want { after = 1; next }
+      after && NF { match($0, /^ */); if (RLENGTH > 10) bad = 1; after = 0 }
+      END { exit bad }' "${LANE_WORKFLOW}" \
+    || die "the lane workflow's drive line is continued on the next line; render replaces only that line, so the drive step must be exactly 'script: ${TEMPLATE_DRIVE}'"
   {
     sed -n '1,/^jobs:$/p' "${LANE_WORKFLOW}"
     while IFS= read -r entry; do
@@ -680,7 +688,7 @@ cmd_teardown() {
 # options while both run.
 self_test() {
   local fails=0 n=0
-  local -r SELF_TEST_CASES=109
+  local -r SELF_TEST_CASES=110
   # Globals, not locals: the EXIT trap that removes them runs after this
   # function has returned. The staging rule wants the fixture's log directory
   # directly under /tmp.
@@ -734,8 +742,10 @@ self_test() {
   fi
   # A drive line render does not replace exactly is refused, not hidden.
   local wf
-  for wf in '; sleep 7200' 'BLOCK'; do
-    if [[ "${wf}" == BLOCK ]]; then
+  for wf in '; sleep 7200' 'BLOCK' 'CONTINUED'; do
+    if [[ "${wf}" == CONTINUED ]]; then
+      sed 's|^          script: bash tooling/e2e/ci/lane\.sh drive "${HAVEN_LANE}"$|&\n\n            ; sleep 7200|' "${LANE_WORKFLOW}" > "${tmp}/wf.yml"
+    elif [[ "${wf}" == BLOCK ]]; then
       sed 's|^          script: bash tooling/e2e/ci/lane\.sh drive "${HAVEN_LANE}"$|          script: \|\n            bash tooling/e2e/ci/lane.sh drive "${HAVEN_LANE}"|' "${LANE_WORKFLOW}" > "${tmp}/wf.yml"
     else
       sed "s|^\(          script: bash tooling/e2e/ci/lane\.sh drive \"\${HAVEN_LANE}\"\)\$|\1${wf}|" "${LANE_WORKFLOW}" > "${tmp}/wf.yml"

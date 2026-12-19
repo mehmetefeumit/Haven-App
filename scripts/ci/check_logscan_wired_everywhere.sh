@@ -752,7 +752,7 @@ check_lane_template() { # check_lane_template <workflow-dir> <harness-dir>
   if awk -F'\t' -v st="${at[finish]}" '$3 == st && $5 == "cmd" && $6 ~ /\|\|/' <<<"${recs}" | grep -q .; then
     violation "(k) ${LANE_TEMPLATE}:${job}: \`lane.sh finish\` is behind \`||\`; a scan that did not pass must red the lane."
   fi
-  if grep -nE '^[^#]*continue-on-error:' "${wf}/${LANE_TEMPLATE}" >&2; then
+  if grep -nE '^[^#]*continue-on-error["'"'"']?[[:space:]]*:' "${wf}/${LANE_TEMPLATE}" >&2; then
     violation "(k) ${LANE_TEMPLATE}: a step is continue-on-error; a drive, a scan or a verdict that did not pass must red the lane."
   fi
   last="$(cut -f3 <<<"${recs}" | sort -n | tail -n 1)"
@@ -1229,7 +1229,7 @@ YAML
 }
 
 self_test() {
-  local -r SELF_TEST_CASES=78
+  local -r SELF_TEST_CASES=79
   local tmp cases=0 failures=0
   tmp="$(mktemp -d)"
   # shellcheck disable=SC2064
@@ -1481,6 +1481,8 @@ self_test() {
   _expect "(k) finish behind || fails" "${d}" 1 "behind"
   d="${tmp}/k3b"; mut "${b}" "${d}" "${lt}" 's|^(      - name: Drive)$|\1\n        continue-on-error: true|'
   _expect "(k) a continue-on-error drive fails" "${d}" 1 "is continue-on-error"
+  d="${tmp}/k3c"; mut "${b}" "${d}" "${lt}" 's|^(      - name: Drive)$|\1\n        "continue-on-error" : true|'
+  _expect "(k) a quoted, spaced continue-on-error key fails too" "${d}" 1 "is continue-on-error"
   d="${tmp}/k4"; mut "${b}" "${d}" "${lt}" 's|path: \$\{\{ runner.temp \}\}/lane/out/|path: /tmp/b8-logs/|'
   _expect "(k) an upload of the raw log directory fails" "${d}" 1 "neither the staged directory"
   d="${tmp}/k5"; mut "${b}" "${d}" "${lt}" '/Discard needle manifests/,+2d' 's|^(      - name: Tear down the lane.s relays)$|      - name: Discard needle manifests\n        if: always()\n        run: bash tooling/e2e/ci/lane.sh discard-needles\n\1|'
