@@ -8,13 +8,15 @@
 //! - **WSS Only**: Plaintext ws:// connections are rejected
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashSet};
 use std::net::IpAddr;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
+#[cfg(debug_assertions)]
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use cgka_traits::app_components::{is_loopback_host, is_public_ip};
-use cgka_traits::TransportEndpoint;
+use futures::StreamExt;
 use nostr::message::MachineReadablePrefix;
 #[cfg(debug_assertions)]
 use nostr::prelude::Url;
@@ -22,23 +24,21 @@ use nostr::prelude::{
     ClientMessage, Event, EventId, Filter, Kind, PublicKey, RelayMessage, RelayUrl, SubscriptionId,
     Timestamp,
 };
-use nostr_sdk::pool::relay::RelayServiceFlags;
-use nostr_sdk::prelude::{RelayNotification, ReqExitPolicy};
 // The pool's own per-socket status, aliased because `super::types` exports a
 // Haven `RelayStatus` of its own (the UI-facing one).
 use nostr_sdk::prelude::{
-    Client, Relay, RelayOptions, RelayStatus as PoolRelayStatus, SubscribeAutoCloseOptions,
+    Client, EventSendStatus, NotificationStreamWithGaps, Output, Relay, RelayNotification,
+    RelayOptions, RelayStatus as PoolRelayStatus, ReqExitPolicy, ReqTarget, SleepWhenIdle,
+    SubscribeAutoCloseOptions, SyncDirection, SyncOptions,
 };
-use nostr_sdk::{ClientOptions, SubscribeOptions};
-use transport_nostr_adapter::{NostrRelayClient, NostrSdkRelayClient};
 use url::Host;
 
 use super::clock_skew;
 use super::discovery::discovery_relays;
 use super::error::{InvalidUrlReason, RelayError, RelayResult};
-use super::fanout::{self, FanoutTargetOutcome, UnrecordedAnswer};
+use super::fanout;
 use super::identity::{
-    self, with_identity_relay, AuthSendOutcome, AuthTracker, AuthVerdict, IdentityUse, AUTH_WAIT,
+    self, with_identity_relay, AuthTracker, AuthVerdict, IdentityUse, AUTH_WAIT,
 };
 use super::maintenance::key_package::{
     is_pre_migration_key_package_of, kp_event_d_tag, KeyPackageCandidate,
@@ -46,12 +46,10 @@ use super::maintenance::key_package::{
 use super::nip42::Nip42Signer;
 use super::types::{PublishResult, RelayConnectionStatus, RelayFetchOutcome, RelayStatus};
 use super::url_norm;
-use super::verified::verified_client;
+use super::verified::{verified_client, VerifiedOptions};
 use crate::circle::MemberKeyPackage;
 use crate::log_alias::{self, bucket, RelayUrl as AliasRelayUrl};
-use crate::nostr::mls::types::{
-    KeyPackageAdmissionRule, TransportEndpointFailureKind, TransportMessage,
-};
+use crate::nostr::mls::types::KeyPackageAdmissionRule;
 
 /// Default timeout for relay operations.
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -119,8 +117,8 @@ pub struct Nip65Relays {
 /// Most relays Haven takes from ONE other account's relay list (10002 or 10050).
 ///
 /// The list is that account's to write and every entry is a socket this device
-/// opens. MDK bounds a relay route at the same number (`marmot-app`
-/// `relay_plane/safety.rs:12` @v0.10.4; `transport-nostr-peeler`
+/// opens. MDK bounds a relay route at the same number (`transport-nostr`
+/// `MAX_RELAY_ENDPOINTS_PER_ROUTE`; `transport-nostr-peeler`
 /// `MAX_WELCOME_RELAYS`).
 const MAX_FOREIGN_LIST_RELAYS: usize = 16;
 
@@ -153,9 +151,8 @@ pub const OWN_INBOX_READ_CAP: usize = 1_000;
 ///
 /// This ladder is worth its cost precisely for what it carries: an event no
 /// fanout record holds, which nothing re-sends once this call gives up. A
-/// commit never comes here — it leaves only through the fanout driver
-/// (Security Rule 13) — and a location, superseded by the next tick, is sent
-/// once by the driver.
+/// kind 445 or a gift wrap never comes here — each leaves only through the
+/// runtime's transport (Security Rule 13).
 ///
 /// Worst case (a genuinely unreachable relay): ~3 × (`CONNECTION_TIMEOUT` +
 /// `DEFAULT_TIMEOUT`) + 2 × `PUBLISH_RETRY_BACKOFF` ≈ 49 s before
@@ -164,7 +161,7 @@ const MAX_PUBLISH_ATTEMPTS: u32 = 3;
 
 /// The longest [`RelayManager::publish_event`] takes with relays that never
 /// answer, in milliseconds: every attempt's connect and wait, and the pauses
-/// between them. The wait for a relay another send holds is not in it.
+/// between them.
 pub const PUBLISH_LADDER_MS: u64 = MAX_PUBLISH_ATTEMPTS as u64 * PUBLISH_ATTEMPT_MS
     + (MAX_PUBLISH_ATTEMPTS as u64 - 1) * PUBLISH_RETRY_BACKOFF.as_secs() * 1_000;
 
@@ -175,21 +172,21 @@ pub const PUBLISH_ATTEMPT_MS: u64 =
 
 /// Backoff between [`RelayManager::publish_event`] attempts.
 ///
-/// Short enough to keep worst-case publish latency bounded for foreground
-/// location ticks, long enough to let an in-flight WebSocket handshake finish
-/// before the next attempt sends into it.
+/// Short enough to keep worst-case publish latency bounded, long enough to
+/// let an in-flight WebSocket handshake finish before the next attempt sends
+/// into it.
 const PUBLISH_RETRY_BACKOFF: Duration = Duration::from_secs(2);
 
 /// Maximum attempts (initial try + one retry) for
 /// [`RelayManager::publish_profile_event`].
 ///
-/// Half the location ladder, because the two paths fail differently. A dropped
-/// location is gone: the next tick publishes a *different* position, so the
-/// retry budget is what buys back that sample. A profile publish is idempotent
-/// and durable — the edit stays in the local outbox and is re-published by the
-/// ordinary foreground/resume triggers — so a long in-call ladder buys nothing
-/// except a user watching a spinner. One retry still covers the case the ladder
-/// exists for (a cold socket losing the race against the first ack).
+/// Shorter than [`MAX_PUBLISH_ATTEMPTS`], because the two paths fail
+/// differently. What that ladder carries is lost when it gives up. A profile
+/// publish is idempotent and durable — the edit stays in the local outbox and
+/// is re-published by the ordinary foreground/resume triggers — so a long
+/// in-call ladder buys nothing except a user watching a spinner. One retry
+/// still covers the case the ladder exists for (a cold socket losing the race
+/// against the first ack).
 const PROFILE_PUBLISH_MAX_ATTEMPTS: u32 = 2;
 
 /// Backoff between [`RelayManager::publish_profile_event`] attempts.
@@ -200,38 +197,31 @@ const PROFILE_PUBLISH_RETRY_BACKOFF: Duration = Duration::from_secs(1);
 
 /// Per-relay bound on waiting for ONE relay's `OK` acknowledgement.
 ///
-/// Strictly tighter than the 10 s `WAIT_FOR_OK_TIMEOUT` that `nostr-relay-pool`
-/// applies inside `Relay::send_event`, so this is the deadline that fires and
-/// the per-relay cost stays a number this module chose. Worst case for one
-/// attempt is therefore `CONNECTION_TIMEOUT` (5 s) + this (6 s) = 11 s, and the
-/// full ladder is `2 × 11 + PROFILE_PUBLISH_RETRY_BACKOFF` ≈ 23 s — roughly half
-/// the commit path's ~49 s, and a bit over twice the location path's 10 s.
+/// Handed to the send as its own wait for the `OK` ([`send_to_one`]), so the
+/// per-relay cost is a number this module chose. Worst case for one attempt
+/// is therefore `CONNECTION_TIMEOUT` (5 s) + this (6 s) = 11 s, and the full
+/// ladder is `2 × 11 + PROFILE_PUBLISH_RETRY_BACKOFF` ≈ 23 s — roughly half
+/// [`PUBLISH_LADDER_MS`].
 ///
-/// The one upstream path that could exceed the pool's own bound is the NIP-42
-/// re-send: on `auth-required` it waits for authentication and sends AGAIN,
-/// doubling the wait. It cannot trigger here — the client is built with no
-/// signer, so `has_signer()` is false and the branch is skipped — but this
-/// timeout bounds it regardless of that fact.
+/// [`write_event`] reads the `OK` itself, so the SDK's NIP-42 re-send never
+/// runs here, and this bound covers the write and the `OK` together.
 const PROFILE_PUBLISH_ACK_TIMEOUT: Duration = Duration::from_secs(6);
 
 /// Per-relay bound on ONE relay's `OK` for [`RelayManager::offer_event_to`]:
-/// the profile plane's, for the same reason — strictly inside the pool's own
-/// 10 s wait, so this is the deadline that fires.
+/// the profile plane's.
 pub const OFFER_ACK_TIMEOUT: Duration = PROFILE_PUBLISH_ACK_TIMEOUT;
 
 /// Per-relay bound on ONE relay's `OK` for a kind-445 LOCATION publish.
 ///
-/// Tighter again than the profile plane's window, and strictly tighter than
-/// the 10 s wait `nostr-relay-pool` applies inside `Relay::send_event`, so
-/// this is the deadline that fires. With the connect it bounds the whole
-/// publish at `CONNECTION_TIMEOUT` + this = 10 s of radio — the number that
-/// decides how long one location tick keeps the modem awake.
+/// Tighter again than the profile plane's window. With the connect it bounds
+/// one relay's attempt at `CONNECTION_TIMEOUT` + this = 10 s of radio — the
+/// number that decides how long one location tick keeps the modem awake.
 ///
 /// Cutting at five seconds does not un-send the event: a relay that acks at
 /// six has stored it, Haven simply records that relay as silent. If no relay
 /// acked, the circle stays due and the next tick sends a fresh event; if one
 /// did, the late relay's copy is an extra archive.
-const LOCATION_ACK_WINDOW: Duration = Duration::from_secs(5);
+pub(super) const LOCATION_ACK_WINDOW: Duration = Duration::from_secs(5);
 
 /// The `OK` window of an authenticated resend: one to a relay that answered
 /// an anonymous send `auth-required:` (owner decisions D1b, D1c). The
@@ -250,46 +240,18 @@ pub const AUTH_RETRY_MS: u64 = identity::auth_send_ceiling(AUTH_RETRY_ACK).as_se
 /// before its expiration for a send to be begun.
 pub const LOCATION_SEND_MS: u64 =
     (CONNECTION_TIMEOUT.as_secs() + LOCATION_ACK_WINDOW.as_secs()) * 1_000 + AUTH_RETRY_MS;
-/// `DEFAULT_TIMEOUT` stands in for the pool's own `WAIT_FOR_OK_TIMEOUT`
-/// (`nostr-relay-pool-0.44.3 relay/constants.rs:10`), which is `pub(super)` and
-/// so unreachable from here; the two are both 10 s, and a crate bump that
-/// widened the upstream one would only make this proxy stricter. Strictly less
-/// than, not at most: at equality the two deadlines race and which one fires is
-/// scheduler-dependent — the whole point of this constant is that OURS is the
-/// one that decides how long the modem stays awake.
 const _: () = assert!(
     LOCATION_ACK_WINDOW.as_millis() < DEFAULT_TIMEOUT.as_millis(),
-    "the per-relay window must stay tighter than the pool's own ack wait, or \
-     it is not the deadline that fires",
-);
-
-/// Attempts (initial try + retries) for
-/// [`RelayManager::publish_location_event`] — exactly one, forever.
-///
-/// A retry buys back a dropped sample only when the sample still matters, and
-/// a location's does not: the next tick publishes a *fresher* position within
-/// 168 s, so a second attempt spends a second radio wake re-sending a stale
-/// one. That is the opposite trade from a COMMIT, which is neither superseded
-/// nor re-sendable later (Security Rule 13), and from a Welcome, which keeps
-/// [`MAX_PUBLISH_ATTEMPTS`].
-///
-/// The single attempt still runs through [`publish_with_retry`] so the ladder
-/// keeps supplying the error contract Dart already handles — zero acks →
-/// [`RelayError::AllRelaysFailed`], every answering relay blaming the clock →
-/// [`RelayError::DeviceClockRejected`].
-const LOCATION_PUBLISH_ATTEMPTS: u32 = 1;
-const _: () = assert!(
-    LOCATION_PUBLISH_ATTEMPTS == 1,
-    "a location publish is ONE bounded attempt; anything more keeps the radio \
-     awake to re-send a position the next tick already supersedes",
+    "a location's window must stay tighter than a change's, or a silent relay \
+     holds the radio for a fix the next tick supersedes",
 );
 
 /// How long a publish socket may sit idle before the pool closes it.
 ///
 /// Only has to be short enough that the FIRST idle poll after a burst already
-/// sees the socket idle: the pool polls once a minute from inside the
-/// connection task, so the real socket lifetime after the last send is
-/// (60 s, 70 s] whatever value below a minute is chosen here.
+/// sees the socket idle: the SDK polls once a minute from inside the
+/// connection task (`SLEEP_INTERVAL`), so the real socket lifetime after the
+/// last send is (60 s, 70 s] whatever value below a minute is chosen here.
 const PUBLISH_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The options every relay in the publish pool is registered with.
@@ -301,28 +263,19 @@ const PUBLISH_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 /// relay per 55 s), and `sleep_when_idle` lets the socket close between bursts
 /// instead of being held open for the same reason.
 ///
-/// `reconnect(false)` is not optional once sleeping is on: the idle monitor runs
-/// only inside a live connection task, so a relay that DROPS while reconnection
-/// is enabled never reaches `Sleeping` — it retries every 10–60 s forever,
+/// `reconnect(false)` is not optional once sleeping is on: the idle monitor
+/// runs only while a connection is up, so a relay that DROPS while
+/// reconnection is enabled never reaches `Sleeping` — it retries forever,
 /// waking the radio for a relay nobody is publishing to. Neither option can
-/// strand a publish, because every send path re-drives
-/// [`RelayManager::add_relays_and_connect`], and `try_connect_relay` reconnects
-/// from `Sleeping`, and from a `Terminated` its own task reached, inside the
-/// caller's own wake. A relay Haven disconnects is dropped from the pool instead
-/// (see [`RelayManager::shutdown`]).
+/// strand a publish: every send path re-drives
+/// [`RelayManager::add_relays_and_connect`], where a dial wakes a `Sleeping`
+/// relay and one whose connection ended is replaced by a fresh object, inside
+/// the caller's own wake.
 ///
-/// # These must be registered through `RelayPool::add_relay`, never `Client::add_relay`
-///
-/// For a URL already in the pool, `Client::add_relay` ORs its own flags onto the
-/// live ones — `relay.flags().add(flag)` with `RelayServiceFlags::default()` =
-/// `READ | WRITE | PING` (`nostr-sdk-0.44.1 client/mod.rs:300`,
-/// `nostr-relay-pool-0.44.3 flags.rs:24-28`) — and the pinger re-reads that flag
-/// on every tick (`inner.rs:982-994`), so one such call silently restores the
-/// keepalive on every socket. `RelayPool::add_relay` returns `Ok(false)` and
-/// leaves an existing relay untouched (`pool/mod.rs:281-284`). Pinned by
-/// `a_second_add_of_the_same_url_never_restores_ping`, which re-runs every
-/// path that registers a relay against one the pool already holds. They all
-/// register through [`RelayManager::register_publish_relays`].
+/// Both are options of the relay object, fixed when it is built: adding a URL
+/// the pool already holds changes neither (pinned by
+/// `a_second_add_of_the_same_url_never_restores_ping`). Every path registers
+/// through [`fresh_publish_target`].
 ///
 /// The ENGINE pool (`live_sync::session::build_engine_client`) deliberately does
 /// NOT get these options: it holds standing REQs, so its socket carries no other
@@ -332,116 +285,85 @@ pub(super) fn publish_relay_options() -> RelayOptions {
     RelayOptions::default()
         .ping(false)
         .reconnect(false)
-        .sleep_when_idle(true)
-        .idle_timeout(PUBLISH_POOL_IDLE_TIMEOUT)
+        .sleep_when_idle(SleepWhenIdle::Enabled {
+            timeout: PUBLISH_POOL_IDLE_TIMEOUT,
+        })
 }
 
-/// Terminates ONE publish target's socket when it is **wedged** — it reports
-/// itself `Connected` while the message Haven handed it is still sitting unread
-/// in its outbound channel — and reports whether it did.
+/// Whether a relay object has had a connection end or a dial fail, or is
+/// shut down or banned: `Idle` with reconnection off, `Shutdown`, `Banned`,
+/// and `Disconnected`, which only a reconnecting relay reads.
 ///
-/// # The wedge
-///
-/// `nostr-relay-pool` loses a live socket when `Relay::try_connect` completes a
-/// handshake in the instant a terminating connection task has already announced
-/// its exit (`nostr-relay-pool-0.44.3 inner.rs:600`) but has not yet cleared the
-/// flag the spawn gates on (`:609`): `_try_connect` sets `Connected` (`:678`),
-/// then `spawn_connection_task` sees `is_running()` (`:510-513`), logs and
-/// returns — **dropping the stream it was handed**. The relay is left
-/// `Connected` with no task, and `Connected` is the one status the pool will
-/// never re-dial (`can_connect()`, `status.rs:120-122`) while
-/// `ensure_operational` (`:238-274`) still accepts sends. Every later publish
-/// then queues into a channel nobody reads: no bytes leave, no relay answers,
-/// no error surfaces, and nothing ever recovers it for the life of the process.
-/// Haven's own burst options widen the window — `sleep_when_idle` announces
-/// `Sleeping` before `post_connection` runs `close_ws` on the way out (`:788`),
-/// and `Relay::disconnect` opens it too.
-///
-/// # Why `unsent`, and not simply "this relay did not acknowledge"
-///
-/// Because a relay that is merely SLOW must keep its socket. This pool hands a
-/// relay exactly one message per attempt and this check runs only once that
-/// attempt's ack window has closed, so an unread message is not backpressure —
-/// it is a socket with no reader. A relay that took the bytes and answered late
-/// (or never) reads zero here and is left alone, which is the difference between
-/// recovering a wedge and re-handshaking the whole pool on every publish.
-///
-/// One residual: the fetch paths and any concurrent publish share this pool, so
-/// a message of THEIRS enqueued in the microseconds before this reading lands
-/// reads as a wedge, and it costs more than the re-dial. `disconnect` announces
-/// `Terminated` and broadcasts `Shutdown` (`inner.rs:1255-1271`), so a
-/// concurrent `wait_for_ok` on that relay ends as `NotConnected` (`:1383-1388`)
-/// — that relay refuses that publish — and a concurrent per-relay REQ scores
-/// not-drained, holding that circle's catch-up cursor for one round. Both
-/// recover on the next tick, and both are spent against a relay that otherwise
-/// swallows everything until the process restarts.
-///
-/// # Why only `Connected`
-///
-/// It is the only status that is both un-dialable and dead: `Pending` and
-/// `Connecting` still have a task that will reach a dialable status by itself
-/// (save a dial its caller dropped, which leaves `Connecting` with none: the
-/// residual of tracker `T-POOL-TERMINATE-PERMIT`),
-/// `Disconnected` belongs to a retrying task this pool never has
-/// (`reconnect(false)`), and `Sleeping` / `Terminated` are dialable unless
-/// Haven disconnected the relay, which it then drops (see
-/// [`RelayManager::shutdown`]).
-/// Matched exhaustively so a crate bump that adds a status has to be decided
-/// rather than silently folded into "not wedged".
-fn terminate_wedged_socket(
-    status: PoolRelayStatus,
-    unsent: usize,
-    terminate: impl FnOnce(),
-) -> bool {
-    if unsent == 0 {
-        return false;
-    }
-    let wedged = match status {
-        PoolRelayStatus::Connected => true,
+/// An `Idle` object can be dialled again, and when it is the SDK writes every
+/// frame queued on it while it was down and re-sends every REQ still
+/// registered on it. So an ended object is never dialled: it is dropped and a
+/// fresh one registered ([`fresh_publish_target`]). `Sleeping` is not ended:
+/// the publish pool closed that socket itself and a send wakes it. A status
+/// this build does not know reads as ended.
+#[must_use]
+pub(super) const fn has_ended(status: PoolRelayStatus) -> bool {
+    !matches!(
+        status,
         PoolRelayStatus::Initialized
-        | PoolRelayStatus::Pending
-        | PoolRelayStatus::Connecting
-        | PoolRelayStatus::Disconnected
-        | PoolRelayStatus::Terminated
-        | PoolRelayStatus::Banned
-        | PoolRelayStatus::Sleeping => false,
-    };
-    if wedged {
-        terminate();
-    }
-    wedged
+            | PoolRelayStatus::Connecting
+            | PoolRelayStatus::Connected
+            | PoolRelayStatus::Sleeping
+    )
 }
 
-/// Frees every wedged publish target, so the NEXT send dials a live socket
-/// instead of queueing into a channel nobody reads.
+/// Whether a status a relay announces while a read waits on it says the
+/// read's connection is gone. A status this build does not know reads as
+/// gone.
+const fn connection_over(status: PoolRelayStatus) -> bool {
+    !matches!(
+        status,
+        PoolRelayStatus::Initialized | PoolRelayStatus::Connecting | PoolRelayStatus::Connected
+    )
+}
+
+/// Drops `relay` from the publish pool, whatever it is doing.
 ///
-/// Runs at the tail of every publish attempt, including a successful one and
-/// including a failed one: a publish that landed on two relays of three leaves
-/// the third wedged for the life of the process, silently spending the
-/// redundancy a user's peers depend on. It reads the attempt's outcome nowhere
-/// and changes it in no way — which relays acknowledged is decided before this
-/// runs and is never revisited, so Security Rule 13's "acked means acked" is
-/// untouched.
-///
-/// A freed relay is dropped from the pool, and the next send registers a fresh
-/// one: a wedge has no connection task, so its `disconnect` leaves a permit
-/// that would end the next dial (see [`RelayManager::shutdown`]). It touches
-/// nothing but the publish pool's own sockets.
-async fn recover_wedged_publish_sockets(client: &Client, relay_urls: &[RelayUrl]) {
-    let mut freed: usize = 0;
-    for url in relay_urls {
-        if let Ok(relay) = client.relay(url.as_str()).await {
-            if terminate_wedged_socket(relay.status(), relay.queue(), || relay.disconnect()) {
-                let _ = client.force_remove_relay(url.as_str()).await;
-                freed += 1;
-            }
+/// Shut down first: a clone of the object another call still holds can then
+/// never dial it again, so nothing queued on it can leave later. The pool's
+/// entry for its URL goes only if it has ended too, which `relay` now has:
+/// a fresh object another caller registered there since normally stays in
+/// use.
+pub(super) async fn drop_publish_target(client: &Client, relay: &Relay) {
+    relay.shutdown();
+    if let Ok(Some(held)) = client.relay(relay.url()).await {
+        if has_ended(held.status()) {
+            held.shutdown();
+            let _ = client.remove_relay(held.url()).force().await;
         }
     }
-    // Presence only: both which relay a device publishes to and how many it
-    // keeps are linkable metadata (Security Rule 15).
-    if freed > 0 {
-        log::warn!("[RelayManager] freed wedged publish socket(s)");
+}
+
+/// The publish pool's relay object for `url`, registered with
+/// [`publish_relay_options`] and not dialled: the one it holds, or a fresh one
+/// when it holds none or holds one that [`has_ended`]. `None` when the pool
+/// refuses the registration.
+pub(super) async fn fresh_publish_target(client: &Client, url: &RelayUrl) -> Option<Relay> {
+    if let Ok(Some(relay)) = client.relay(url).await {
+        if !has_ended(relay.status()) {
+            return Some(relay);
+        }
+        drop_publish_target(client, &relay).await;
     }
+    let added = client.add_relay(url).opts(publish_relay_options()).await;
+    let Ok(newly_added) = added else {
+        // The reason is the pool's own prose and can quote the URL, so only
+        // the failure's presence is logged (Security Rule 15).
+        log::debug!(
+            "[RelayManager] add_relay {} failed",
+            log_alias::relay(AliasRelayUrl(url.as_str()))
+        );
+        return None;
+    };
+    log::debug!(
+        "[RelayManager] add_relay {}: newly_added={newly_added}",
+        log_alias::relay(AliasRelayUrl(url.as_str()))
+    );
+    client.relay(url).await.ok().flatten()
 }
 
 /// Runs an idempotent publish `attempt` up to `max_attempts` times,
@@ -513,9 +435,6 @@ where
                     return Err(last_err);
                 }
             }
-            // Hopeless as a clock refusal is: the relays asked for what an
-            // anonymous resend cannot give.
-            Err(RelayError::AuthRequired) => return Err(RelayError::AuthRequired),
             Err(e) => last_err = e,
         }
         if i + 1 < attempts {
@@ -528,21 +447,17 @@ where
 /// What ONE relay did with a harvested publish, before it is folded into a
 /// [`PublishResult`].
 ///
-/// The third case is the one the pooled send cannot express and both harvesting
-/// callers need: a relay that neither accepted nor refused, because it never
-/// answered. The profile plane retries on it; the location plane reports it and
-/// moves on.
+/// The third case is the one the pooled send cannot express and the profile
+/// plane needs: a relay that neither accepted nor refused, because it never
+/// answered. Its ladder retries on it.
 enum AckOutcome {
     /// The relay returned `OK true`.
     Accepted,
-    /// The relay returned `OK false`, or the send failed against it. The
-    /// relay-controlled reason is carried for
+    /// The relay returned `OK false`. Its reason is carried for
     /// [`clock_skew::classify_publish_outcome`] and never rendered.
     Refused(String),
-    /// [`Self::Refused`], where the relay's own `OK` frame for the event said
-    /// `auth-required:` by its machine-readable prefix.
-    AuthRequired(String),
-    /// No answer inside the ack bound (or the relay was not in the pool).
+    /// No `OK` inside the ack bound: silence, a socket that went away, a
+    /// write the pool never confirmed, or a relay that was not in the pool.
     Unanswered,
 }
 
@@ -563,43 +478,153 @@ pub enum SendAck {
     Unanswered,
 }
 
+/// What ONE relay did with an `EVENT` frame [`write_event`] handed its relay
+/// object. No formatter: an answer carries the relay's own text.
+pub(super) enum Written {
+    /// The pool never confirmed the frame written: the object was not
+    /// connected, or the write did not finish within the bound. An object
+    /// the frame may be queued on is shut down, so it can never leave.
+    Unconfirmed,
+    /// Written whole, and no `OK` naming the event within the bound.
+    Unanswered,
+    /// The relay's `OK` for the event: whether it accepted, and its message,
+    /// which is never logged (Security Rule 15).
+    Answered(bool, String),
+}
+
+/// Ends its relay object for good unless disarmed, also when the write's
+/// future is dropped.
+struct Spend<'a> {
+    relay: &'a Relay,
+    armed: bool,
+}
+
+impl Drop for Spend<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.relay.shutdown();
+        }
+    }
+}
+
+/// Writes `event` to `relay`, connected, and waits for the `OK` naming it,
+/// `bound` in all.
+///
+/// The pool's confirmation of the write is waited for, not assumed: a frame
+/// only queued on a relay object has not left, and a dial of that object
+/// would write it after its caller was told otherwise. So every way out
+/// before the confirmation ends the object ([`Spend`]), and an object that
+/// reads `Connected` while nothing serves it costs the one write that finds
+/// it. A relay that took the frame and says nothing keeps its socket.
+pub(super) async fn write_event(relay: &Relay, event: &Event, bound: Duration) -> Written {
+    use std::future::IntoFuture;
+
+    // Subscribed before the write, so the `OK` cannot be missed; the status
+    // is read after, because a connection that ended before the stream
+    // began would say so to nobody.
+    let heard = relay.notifications().with_gaps();
+    if !relay.status().is_connected() {
+        return Written::Unconfirmed;
+    }
+    let mut spend = Spend { relay, armed: true };
+    let sent = relay
+        .send_msg(ClientMessage::Event(Cow::Borrowed(event)))
+        .wait_until_sent(bound)
+        .into_future();
+    answer_to(event.id, sent, heard, bound, &mut spend.armed).await
+}
+
+/// What the relay answered the frame `sent` writes, as `heard` tells it,
+/// waiting no longer than `bound`. `unwritten` is cleared when the write is
+/// confirmed.
+async fn answer_to<E, G>(
+    id: EventId,
+    sent: impl std::future::Future<Output = Result<(), E>>,
+    heard: impl futures::Stream<Item = Result<RelayNotification, G>>,
+    bound: Duration,
+    unwritten: &mut bool,
+) -> Written {
+    use futures::FutureExt;
+    use tokio::task::coop::unconstrained;
+
+    let sent = sent.fuse();
+    let ends = tokio::time::sleep(bound).fuse();
+    futures::pin_mut!(sent, heard, ends);
+    loop {
+        futures::select_biased! {
+            sent = sent => {
+                if sent.is_err() {
+                    break;
+                }
+                *unwritten = false;
+            }
+            notification = heard.next().fuse() => match notification {
+                Some(Ok(RelayNotification::Message { message })) => {
+                    if let RelayMessage::Ok { event_id, status, message } = message.as_ref() {
+                        if *event_id == id {
+                            // The pool confirms a write before it reads the
+                            // answer, but this task can be shown the answer
+                            // first: the write is asked about once more,
+                            // outside the scheduler's budget.
+                            if *unwritten {
+                                match unconstrained(sent.as_mut()).now_or_never() {
+                                    Some(Ok(())) => *unwritten = false,
+                                    Some(Err(_)) => break,
+                                    None => {}
+                                }
+                            }
+                            // An `OK` read before the frame was written
+                            // whole is not an answer to it.
+                            if !*unwritten {
+                                return Written::Answered(*status, message.to_string());
+                            }
+                        }
+                    }
+                }
+                Some(Ok(RelayNotification::RelayStatus { status })) if connection_over(status) => {
+                    break;
+                }
+                // A notification lost to a gap may have been the `OK`: one
+                // never read leaves the frame unanswered.
+                Some(_) => {}
+                None => break,
+            },
+            () = ends => break,
+        }
+    }
+    if *unwritten {
+        Written::Unconfirmed
+    } else {
+        Written::Unanswered
+    }
+}
+
 /// Sends `event` to ONE relay and waits at most `bound` for that relay's `OK`.
 ///
-/// The unit both harvesting fan-outs are built from, so the location and
-/// profile planes cannot drift on what "this relay answered" means: only
-/// `OK true` is [`AckOutcome::Accepted`]; an `OK false` and a transport-level
-/// send failure arrive as the same `Err` and are both
-/// [`AckOutcome::Refused`], exactly as they are in the pooled path's `failed`
-/// list, because both are answers from a relay that spoke to us; silence
-/// inside `bound` is [`AckOutcome::Unanswered`].
+/// The unit the profile plane's fan-outs are built from: only `OK true` is
+/// [`AckOutcome::Accepted`] and only `OK false` [`AckOutcome::Refused`];
+/// everything else [`write_event`] reports is [`AckOutcome::Unanswered`],
+/// because a relay that never answered did not refuse.
 ///
 /// A URL missing from the pool is `Unanswered` rather than an error:
-/// [`RelayManager::add_relays_and_connect`] logs and swallows an `add_relay`
-/// failure, so a URL can legitimately not be there, and that is this relay's
-/// outcome — never a verdict on the publish.
+/// [`RelayManager::add_relays_and_connect`] logs and swallows a failed
+/// registration, so a URL can legitimately not be there, and that is this
+/// relay's outcome — never a verdict on the publish.
 async fn send_to_one(
     client: &Client,
     url: &RelayUrl,
     event: &Event,
     bound: Duration,
 ) -> (String, AckOutcome) {
-    let Ok(relay) = client.relay(url.as_str()).await else {
+    let Ok(Some(relay)) = client.relay(url).await else {
         return (url.to_string(), AckOutcome::Unanswered);
     };
-    // Taken before the send: the prefix is read off the relay's own frame.
-    let mut heard = relay.notifications();
-    match tokio::time::timeout(bound, relay.send_event(event)).await {
-        Ok(Ok(_)) => (url.to_string(), AckOutcome::Accepted),
-        Ok(Err(e)) => {
-            let reason = e.to_string();
-            if UnrecordedAnswer::heard(&mut heard, &event.id) == UnrecordedAnswer::AuthRequired {
-                (url.to_string(), AckOutcome::AuthRequired(reason))
-            } else {
-                (url.to_string(), AckOutcome::Refused(reason))
-            }
-        }
-        Err(_) => (url.to_string(), AckOutcome::Unanswered),
-    }
+    let outcome = match write_event(&relay, event, bound).await {
+        Written::Answered(true, _) => AckOutcome::Accepted,
+        Written::Answered(false, reason) => AckOutcome::Refused(reason),
+        Written::Unconfirmed | Written::Unanswered => AckOutcome::Unanswered,
+    };
+    (url.to_string(), outcome)
 }
 
 /// Interprets ONE harvested profile-publish attempt for [`publish_with_retry`].
@@ -616,9 +641,6 @@ async fn send_to_one(
 /// event's timestamp on its behalf. Reporting that shape as an error keeps the
 /// retry alive and keeps the clock verdict for the case where every relay
 /// really did answer.
-///
-/// The location path never calls this: it has no second attempt to keep alive
-/// and one ack is all it wants, so its harvest reaches the ladder as it is.
 fn profile_attempt_outcome(result: PublishResult) -> RelayResult<PublishResult> {
     if result.is_success() || result.failed.is_empty() {
         return Ok(result);
@@ -652,12 +674,6 @@ pub struct RelayManager {
     client: Client,
     /// What a publish reads an event's age off ([`SecondsClock`]).
     clock: SecondsClock,
-    /// MDK's relay client over [`Self::client`], built on first use
-    /// ([`Self::fanout_transport`]).
-    relay_client: OnceLock<Arc<dyn NostrRelayClient>>,
-    /// One fanout call per relay at a time on this pool — see
-    /// [`FanoutTransport::publish`].
-    fanout_gates: FanoutGates,
 }
 
 /// Unix seconds now, as a publish reads off it how long ago an event was
@@ -674,10 +690,6 @@ fn age_on<'a>(clock: &'a SecondsClock, event: &Event) -> impl Fn() -> u64 + 'a {
     let signed_at = event.created_at.as_secs();
     move || clock().saturating_sub(signed_at)
 }
-
-/// A lock per relay a fanout has been sent to, shared by every
-/// [`FanoutTransport`] of one manager.
-type FanoutGates = Arc<std::sync::Mutex<HashMap<RelayUrl, Arc<tokio::sync::Mutex<()>>>>>;
 
 /// What [`RelayManager::neg_probe_ids`] heard from one relay. No formatter:
 /// it holds event ids.
@@ -697,20 +709,32 @@ impl RelayManager {
     ///
     /// The client holds no signer and is told never to answer a NIP-42
     /// challenge: an answer would be the identity key's signature over a
-    /// relay's challenge, on a socket that carries a circle's routing id. The
-    /// two facts are pinned apart (`the_publish_client_holds_no_signer_and_never_authenticates`,
-    /// and no source but `verified::identity_client` may install a signer:
-    /// `scripts/ci/check_engine_client_options.sh` check 11).
+    /// relay's challenge, on a socket that carries a circle's routing id. A
+    /// challenged connection writes no `AUTH` frame
+    /// (`the_publish_client_answers_no_nip42_challenge`), and no source but
+    /// `verified::identity_client` may install a signer
+    /// (`scripts/ci/check_engine_client_options.sh` check 11).
     #[must_use]
     pub fn new() -> Self {
         Self {
-            client: verified_client(
-                ClientOptions::default().automatic_authentication(false),
-                None,
-            ),
+            client: verified_client(VerifiedOptions::default(), None),
             clock: device_clock(),
-            relay_client: OnceLock::new(),
-            fanout_gates: FanoutGates::default(),
+        }
+    }
+
+    /// The publish client: what `runtime_transport`'s constructor is handed,
+    /// so the runtime's sends ride this pool and pass its admission policy
+    /// (Security Rule 16).
+    #[must_use]
+    pub(crate) const fn publish_client(&self) -> &Client {
+        &self.client
+    }
+
+    /// Drops `url`'s relay object from the publish pool
+    /// ([`drop_publish_target`]): the next send to it registers a fresh one.
+    pub(crate) async fn drop_target(&self, url: &RelayUrl) {
+        if let Ok(Some(relay)) = self.client.relay(url).await {
+            drop_publish_target(&self.client, &relay).await;
         }
     }
 
@@ -725,47 +749,8 @@ impl RelayManager {
         }
     }
 
-    /// The durable fanout's transport, on this manager's own publish client.
-    ///
-    /// MDK's relay client is handed that client and builds none of its own
-    /// (v0.10.4 `transport-nostr-adapter/src/sdk_client.rs` 258), so what it
-    /// reads from a relay passes the same admission policy (Security Rule 16)
-    /// and what it sends rides the sockets this pool already holds. One per
-    /// manager: its publish-relay bookkeeping is per instance.
-    #[must_use]
-    pub fn fanout_transport(&self) -> FanoutTransport {
-        let relay_client = self
-            .relay_client
-            .get_or_init(|| Arc::new(NostrSdkRelayClient::new(self.client.clone())));
-        FanoutTransport {
-            client: self.client.clone(),
-            relay_client: Arc::clone(relay_client),
-            gates: Arc::clone(&self.fanout_gates),
-            clock: Arc::clone(&self.clock),
-            signer: None,
-        }
-    }
-
-    /// [`Self::fanout_transport`] with `relay_client` in the place of MDK's:
-    /// the real classifier and the real pool, under a relay client a test
-    /// scripts. It dials nothing itself.
-    #[cfg(any(test, feature = "test-utils"))]
-    #[must_use]
-    pub fn fanout_transport_over_for_test(
-        &self,
-        relay_client: Arc<dyn NostrRelayClient>,
-    ) -> FanoutTransport {
-        FanoutTransport {
-            client: self.client.clone(),
-            relay_client,
-            gates: Arc::clone(&self.fanout_gates),
-            clock: Arc::clone(&self.clock),
-            signer: None,
-        }
-    }
-
-    /// Refuses an event that has a durable fanout row: the fanout driver is
-    /// its only sender on any publish pool ([`fanout::is_owned`]).
+    /// Refuses an event that has a durable fanout row: the runtime's
+    /// transport is its only sender on any publish pool ([`fanout::is_owned`]).
     fn refuse_fanout_owned(event: &Event) -> RelayResult<()> {
         if fanout::is_owned(&event.id) {
             return Err(RelayError::FanoutOwned);
@@ -773,91 +758,55 @@ impl RelayManager {
         Ok(())
     }
 
-    /// Registers `relay_urls` in the publish pool with
-    /// [`publish_relay_options`], dialling nothing.
-    ///
-    /// Sequential: a cheap metadata operation. Through the POOL, never
-    /// `Client::add_relay` — see `publish_relay_options`.
-    async fn register_publish_relays(client: &Client, relay_urls: &[RelayUrl]) {
-        for url in relay_urls {
-            // A relay the pool holds is found under its read lock. Adding it
-            // again would take the write lock, which queues behind every send
-            // still waiting for an `OK` and holds up every reader behind it.
-            if client.relay(url.as_str()).await.is_ok() {
-                continue;
-            }
-            match client
-                .pool()
-                .add_relay(url.as_str(), publish_relay_options())
-                .await
-            {
-                Ok(newly_added) => {
-                    log::debug!(
-                        "[RelayManager] add_relay {}: newly_added={newly_added}",
-                        log_alias::relay(AliasRelayUrl(url.as_str()))
-                    );
-                }
-                // The reason is the pool's own prose and can quote the URL, so
-                // only the failure's presence is logged (Security Rule 15).
-                Err(_) => {
-                    log::debug!(
-                        "[RelayManager] add_relay {} failed",
-                        log_alias::relay(AliasRelayUrl(url.as_str()))
-                    );
-                }
-            }
-        }
-    }
-
     /// Adds relays and connects only to the specified ones.
     ///
-    /// Uses `try_connect_relay` per URL to avoid reconnecting to every
-    /// previously-added relay in the pool, which would leak connection
+    /// Dials each URL's own relay object, never the pool, so no relay the
+    /// pool already holds is reconnected, which would leak connection
     /// metadata to unrelated relay operators.
     ///
     /// Takes the [`Client`] by reference (rather than `&self`) so the
     /// publish retry path can drive it from a closure that owns a cheap
     /// `Client` clone without borrowing the manager across `await` points.
     async fn add_relays_and_connect(client: &Client, relay_urls: &[RelayUrl]) {
-        Self::register_publish_relays(client, relay_urls).await;
-
         // Connect to all relays in parallel (each has CONNECTION_TIMEOUT)
-        let connect_futures = relay_urls.iter().map(|url| async move {
-            match client
-                .try_connect_relay(url.as_str(), CONNECTION_TIMEOUT)
-                .await
-            {
-                Ok(()) => {
-                    log::debug!(
-                        "[RelayManager] connected to {}",
-                        log_alias::relay(AliasRelayUrl(url.as_str()))
-                    );
-                }
-                Err(_) => {
-                    log::debug!(
-                        "[RelayManager] failed to connect to {}",
-                        log_alias::relay(AliasRelayUrl(url.as_str()))
-                    );
-                }
-            }
-        });
-
+        let connect_futures = relay_urls
+            .iter()
+            .map(|url| Self::connect_one(client, url, CONNECTION_TIMEOUT));
         futures::future::join_all(connect_futures).await;
+    }
+
+    /// Registers `url` in the publish pool and dials it within `bound`:
+    /// whether it is connected.
+    async fn connect_one(client: &Client, url: &RelayUrl, bound: Duration) -> bool {
+        let connected = match fresh_publish_target(client, url).await {
+            Some(relay) => relay.try_connect().timeout(bound).await.is_ok(),
+            None => false,
+        };
+        if connected {
+            log::debug!(
+                "[RelayManager] connected to {}",
+                log_alias::relay(AliasRelayUrl(url.as_str()))
+            );
+        } else {
+            log::debug!(
+                "[RelayManager] failed to connect to {}",
+                log_alias::relay(AliasRelayUrl(url.as_str()))
+            );
+        }
+        connected
     }
 
     /// Publishes an event to the specified relays, with a retry ladder.
     ///
     /// The path for a signed event no fanout record holds: the relay-removal
-    /// scrub, the `KeyPackage` slot retraction — and, read relay by relay
-    /// ([`Self::publish_unrecorded_answers`]), a Welcome and the one send of a
-    /// proposal no record could be written for. Each is lost for good if this
-    /// call gives up, so they pay [`MAX_PUBLISH_ATTEMPTS`]. The account's own
-    /// `KeyPackage` and relay lists are not among them: every maintenance pass
-    /// re-checks each relay and offers them once where they are missing
-    /// ([`offer_event_to`](Self::offer_event_to)). A commit never comes here: it leaves only
-    /// through the fanout driver, and an event a record holds is refused
-    /// (Security Rule 13). Locations take
-    /// [`publish_location_event`](Self::publish_location_event).
+    /// scrub and the `KeyPackage` slot retraction. Each is lost for good if
+    /// this call gives up, so they pay [`MAX_PUBLISH_ATTEMPTS`]. The account's
+    /// own `KeyPackage` and relay lists are not among them: every maintenance
+    /// pass re-checks each relay and offers them once where they are missing
+    /// ([`offer_event_to`](Self::offer_event_to)). A commit, a proposal, a
+    /// location or a Welcome never comes here: each leaves only through the
+    /// runtime's transport, and an event a record holds is refused (Security
+    /// Rule 13).
     ///
     /// Returns a [`PublishResult`] indicating which relays accepted or
     /// rejected the event.
@@ -893,132 +842,23 @@ impl RelayManager {
         // does not borrow `self` across `await` points. Republishing the
         // same event id is idempotent — relays dedupe by id.
         let client = self.client.clone();
-        let gates = Arc::clone(&self.fanout_gates);
         publish_with_retry(
             MAX_PUBLISH_ATTEMPTS,
             PUBLISH_RETRY_BACKOFF,
             age_on(&self.clock, event),
             move |attempt| {
                 let client = client.clone();
-                let gates = Arc::clone(&gates);
                 let relay_urls = relay_urls.clone();
                 let event = event.clone();
                 async move {
                     if attempt > 0 {
                         log::debug!("[RelayManager] publish_event: retry attempt {attempt}");
                     }
-                    // A fanout call under way to one of these relays can end
-                    // in MDK's client disconnecting it (`sdk_client.rs`
-                    // 1254-1274), which this send would read as that relay
-                    // failing, and a send here can cut a fanout call's answer
-                    // the same way. So neither runs while the other does.
-                    let _no_fanout_call = hold_fanout_gates(&gates, &relay_urls).await;
                     Self::try_publish_once(&client, &relay_urls, &event).await
                 }
             },
         )
         .await
-    }
-
-    /// [`Self::publish_event`], answered relay by relay: what each of
-    /// `relays` did with `event`, in their order, read off that relay's own
-    /// `OK` frames on this pool ([`UnrecordedAnswer::heard`]).
-    ///
-    /// The publisher of what has no record (a Welcome, a proposal no record
-    /// could be written for). Its ladder ends at once when no relay took the
-    /// event and every relay answered `auth-required:`
-    /// ([`RelayError::AuthRequired`]). Nothing here authenticates: a relay
-    /// that asked is answered, if at all, by [`Self::publish_authenticated`].
-    /// An event a fanout record holds, or a relay this device may not dial, is
-    /// sent nothing, and every relay is unanswered.
-    pub async fn publish_unrecorded_answers(
-        &self,
-        event: &Event,
-        relays: &[String],
-    ) -> Vec<UnrecordedAnswer> {
-        if Self::refuse_fanout_owned(event).is_err() {
-            return vec![UnrecordedAnswer::Unanswered; relays.len()];
-        }
-        let Ok(relay_urls) = Self::validate_relay_urls(relays) else {
-            return vec![UnrecordedAnswer::Unanswered; relays.len()];
-        };
-        let heard = Arc::new(std::sync::Mutex::new(vec![
-            UnrecordedAnswer::Unanswered;
-            relays.len()
-        ]));
-
-        let client = self.client.clone();
-        let gates = Arc::clone(&self.fanout_gates);
-        let _ = publish_with_retry(
-            MAX_PUBLISH_ATTEMPTS,
-            PUBLISH_RETRY_BACKOFF,
-            age_on(&self.clock, event),
-            |_| {
-                let (client, gates, heard) =
-                    (client.clone(), Arc::clone(&gates), Arc::clone(&heard));
-                let relay_urls = relay_urls.clone();
-                let event = event.clone();
-                async move {
-                    // As `publish_event`: never beside a fanout call to these relays.
-                    let _no_fanout_call = hold_fanout_gates(&gates, &relay_urls).await;
-                    let (result, this_attempt) =
-                        Self::try_publish_once_heard(&client, &relay_urls, &event).await;
-                    let accepted_by: &[String] = result
-                        .as_ref()
-                        .map_or(&[], |result| result.accepted_by.as_slice());
-                    let mut all = heard
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    for ((seen, answer), url) in
-                        all.iter_mut().zip(this_attempt.iter()).zip(&relay_urls)
-                    {
-                        *seen = seen.merge(*answer);
-                        if accepted_by.iter().any(|by| *by == url.to_string()) {
-                            *seen = UnrecordedAnswer::Accepted;
-                        }
-                    }
-                    drop(all);
-                    if !this_attempt.is_empty()
-                        && this_attempt
-                            .iter()
-                            .all(|answer| *answer == UnrecordedAnswer::AuthRequired)
-                    {
-                        return Err(RelayError::AuthRequired);
-                    }
-                    result
-                }
-            },
-        )
-        .await;
-        let answers = heard
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        answers
-    }
-
-    /// One authenticated resend of `event` to `relay` as `signer`'s
-    /// identity, on a connection of its own that holds that relay alone,
-    /// write-only, and is closed when the call ends
-    /// ([`identity::send_signed_once_authenticated`]).
-    ///
-    /// For a relay that answered this event's anonymous publish
-    /// `auth-required:` (owner decision D1b). The publish client is not
-    /// touched and never holds a signer. An event a fanout record holds, or a
-    /// relay this device may not dial, is sent nothing.
-    pub async fn publish_authenticated(
-        &self,
-        signer: Arc<Nip42Signer>,
-        event: &Event,
-        relay: &str,
-    ) -> AuthSendOutcome {
-        if Self::refuse_fanout_owned(event).is_err() {
-            return AuthSendOutcome::NotSent;
-        }
-        let Ok(url) = Self::validate_single_relay_url(relay) else {
-            return AuthSendOutcome::NotSent;
-        };
-        identity::send_signed_once_authenticated(signer, &url, event, AUTH_RETRY_ACK).await
     }
 
     /// Performs a single connect-and-publish attempt.
@@ -1033,62 +873,25 @@ impl RelayManager {
         relay_urls: &[RelayUrl],
         event: &Event,
     ) -> RelayResult<PublishResult> {
-        Self::try_publish_once_heard(client, relay_urls, event)
-            .await
-            .0
-    }
-
-    /// [`Self::try_publish_once`], with what each relay's own `OK` frames
-    /// said, in `relay_urls`' order.
-    async fn try_publish_once_heard(
-        client: &Client,
-        relay_urls: &[RelayUrl],
-        event: &Event,
-    ) -> (RelayResult<PublishResult>, Vec<UnrecordedAnswer>) {
         // Add relays, connect, and wait for WebSocket handshakes.
         Self::add_relays_and_connect(client, relay_urls).await;
 
-        // Taken before the send, so no answer to it precedes them.
-        let mut heard = Vec::with_capacity(relay_urls.len());
-        for url in relay_urls {
-            heard.push(
-                client
-                    .relay(url.as_str())
-                    .await
-                    .ok()
-                    .map(|relay| relay.notifications()),
-            );
-        }
-
         let sent = tokio::time::timeout(
             DEFAULT_TIMEOUT,
-            client.send_event_to(relay_urls.iter().map(RelayUrl::as_str), event),
+            client
+                .send_event(event)
+                .to(relay_urls)
+                .ok_timeout(DEFAULT_TIMEOUT),
         )
         .await;
-
-        // Before either failure is propagated: a socket that swallowed this
-        // event is precisely why a send times out, and the ladder's next
-        // attempt is worth nothing unless it dials a live one.
-        recover_wedged_publish_sockets(client, relay_urls).await;
-
-        let answers = heard
-            .iter_mut()
-            .map(|heard| {
-                heard
-                    .as_mut()
-                    .map_or(UnrecordedAnswer::Unanswered, |heard| {
-                        UnrecordedAnswer::heard(heard, &event.id)
-                    })
-            })
-            .collect();
-        (Self::publish_result(event, sent), answers)
+        Self::publish_result(event, sent)
     }
 
     /// What one pooled send came to, as [`Self::try_publish_once`] returns it.
     fn publish_result(
         event: &Event,
         sent: Result<
-            Result<nostr_sdk::prelude::Output<EventId>, nostr_sdk::prelude::Error>,
+            Result<Output<EventId, EventSendStatus>, nostr_sdk::error::Error>,
             tokio::time::error::Elapsed,
         >,
     ) -> RelayResult<PublishResult> {
@@ -1120,22 +923,18 @@ impl RelayManager {
             );
         }
 
-        // Build the result from Output<EventId>
-        let mut accepted_by = Vec::new();
-        let mut rejected_by = Vec::new();
-
-        for url in &send_result.success {
-            accepted_by.push(url.to_string());
-        }
-
-        for (url, error) in &send_result.failed {
-            rejected_by.push((url.to_string(), error.clone()));
-        }
-
         Ok(PublishResult {
             event_id: event.id,
-            accepted_by,
-            rejected_by,
+            accepted_by: send_result
+                .success
+                .keys()
+                .map(ToString::to_string)
+                .collect(),
+            rejected_by: send_result
+                .failed
+                .into_iter()
+                .map(|(url, error)| (url.to_string(), error))
+                .collect(),
             failed: Vec::new(),
         })
     }
@@ -1148,9 +947,8 @@ impl RelayManager {
     /// * **Every relay's outcome is reported.** The returned [`PublishResult`]
     ///   partitions the relay set into accepted / refused / unanswered, so a
     ///   caller can tell a full publish from a partial one and keep the edit
-    ///   pending until it is fully covered. A location publish only needs to
-    ///   know that it landed somewhere; a profile edit that landed on two of
-    ///   eight relays is still invisible to most peers reading it.
+    ///   pending until it is fully covered: a profile edit that landed on two
+    ///   of eight relays is still invisible to most peers reading it.
     /// * **A shorter, tighter ladder.** Each relay's ack is bounded by
     ///   [`PROFILE_PUBLISH_ACK_TIMEOUT`] and the ladder by
     ///   [`PROFILE_PUBLISH_MAX_ATTEMPTS`], because a user is waiting on this and
@@ -1236,7 +1034,6 @@ impl RelayManager {
             event.kind.as_u16(),
             bucket(relay_urls.len())
         );
-        Self::register_publish_relays(&self.client, &relay_urls).await;
         Ok(Self::offer_harvest(
             &self.client,
             &relay_urls,
@@ -1251,16 +1048,14 @@ impl RelayManager {
     /// what that relay did ([`SendAck`]): the own-event planes (kinds 30443,
     /// 10002 and 10050), which show the user each relay's answer.
     ///
-    /// Only an `OK false` is [`SendAck::Refused`]; a failed connect, a socket
-    /// that went away mid-wait and silence past `ack` are all
-    /// [`SendAck::Unanswered`], because a relay that never answered did not
-    /// refuse. That is stricter than the profile and location planes'
-    /// [`send_to_one`], whose callers fold every error into a refusal. The
-    /// relay's text is read for a clock complaint here and dropped (Rules 8,
-    /// 15). No in-call retry: the send follows its own connect, so the
-    /// cold-socket race [`MAX_PUBLISH_ATTEMPTS`] covers cannot occur, and the
-    /// next maintenance pass owns every retry. Held off any fanout call to the
-    /// same relay, as [`Self::publish_event`] is.
+    /// Only an `OK false` is [`SendAck::Refused`]; a failed connect, a write
+    /// the pool never confirmed, a socket that went away mid-wait and silence
+    /// past `ack` are all [`SendAck::Unanswered`], because a relay that never
+    /// answered did not refuse ([`write_event`]). The relay's text is read
+    /// for a clock complaint here and dropped (Rules 8, 15). No in-call
+    /// retry: the send follows its own connect, so the cold-socket race
+    /// [`MAX_PUBLISH_ATTEMPTS`] covers cannot occur, and the next maintenance
+    /// pass owns every retry.
     ///
     /// # Errors
     ///
@@ -1273,35 +1068,26 @@ impl RelayManager {
         ack: Duration,
     ) -> RelayResult<SendAck> {
         Self::refuse_fanout_owned(event)?;
-        let url = [Self::validate_single_relay_url(target)?];
-        Self::register_publish_relays(&self.client, &url).await;
-        let _no_fanout_call = hold_fanout_gates(&self.fanout_gates, &url).await;
-        let answered = if self
-            .client
-            .try_connect_relay(url[0].as_str(), CONNECTION_TIMEOUT)
-            .await
-            .is_err()
-        {
-            SendAck::Unanswered
-        } else if let Ok(relay) = self.client.relay(url[0].as_str()).await {
-            match tokio::time::timeout(ack, relay.send_event(event)).await {
-                Ok(Ok(_)) => SendAck::Accepted,
-                Ok(Err(nostr_sdk::pool::relay::Error::RelayMessage(reason))) => SendAck::Refused {
-                    clock: clock_skew::classify_clock_refusal(&reason).and_then(|complaint| {
-                        clock_skew::on_this_clock(complaint, age_on(&self.clock, event)())
-                    }),
-                },
-                Ok(Err(_)) | Err(_) => SendAck::Unanswered,
-            }
-        } else {
-            SendAck::Unanswered
+        let url = Self::validate_single_relay_url(target)?;
+        if !Self::connect_one(&self.client, &url, CONNECTION_TIMEOUT).await {
+            return Ok(SendAck::Unanswered);
+        }
+        let Ok(Some(relay)) = self.client.relay(&url).await else {
+            return Ok(SendAck::Unanswered);
         };
-        recover_wedged_publish_sockets(&self.client, &url).await;
-        Ok(answered)
+        Ok(match write_event(&relay, event, ack).await {
+            Written::Answered(true, _) => SendAck::Accepted,
+            Written::Answered(false, reason) => SendAck::Refused {
+                clock: clock_skew::classify_clock_refusal(&reason).and_then(|complaint| {
+                    clock_skew::on_this_clock(complaint, age_on(&self.clock, event)())
+                }),
+            },
+            Written::Unconfirmed | Written::Unanswered => SendAck::Unanswered,
+        })
     }
 
     /// Per relay concurrently: connect within `connect`, then send and wait
-    /// `ack` for its `OK`. The relays must already be registered.
+    /// `ack` for its `OK`.
     async fn offer_harvest(
         client: &Client,
         relay_urls: &[RelayUrl],
@@ -1310,161 +1096,12 @@ impl RelayManager {
         ack: Duration,
     ) -> PublishResult {
         let offers = relay_urls.iter().map(|url| async move {
-            if client
-                .try_connect_relay(url.as_str(), connect)
-                .await
-                .is_err()
-            {
+            if !Self::connect_one(client, url, connect).await {
                 return (url.to_string(), AckOutcome::Unanswered);
             }
             send_to_one(client, url, event, ack).await
         });
-        let outcomes = futures::future::join_all(offers).await;
-        recover_wedged_publish_sockets(client, relay_urls).await;
-        Self::fold_harvest(event, outcomes)
-    }
-
-    /// Publishes a kind-445 LOCATION event: one bounded fan-out, no retry.
-    ///
-    /// The third publish path, and the cheapest, because a location sample is
-    /// the only thing Haven publishes that is superseded rather than lost when
-    /// it misses: validate, connect once (≤ [`CONNECTION_TIMEOUT`]), offer the
-    /// event to every relay in parallel with each relay's `OK` bounded by
-    /// [`LOCATION_ACK_WINDOW`], and return at the slowest bounded relay. Worst
-    /// case 10 s of radio per tick, against ~49 s for the commit ladder. There
-    /// is no second attempt and no separate drain phase.
-    ///
-    /// Success is **one relay's `OK`**, not a full harvest: a location that
-    /// reached the network reached its circle. Relays that refused and relays
-    /// that stayed silent are still reported — that partition is where a clock
-    /// verdict is read from — but they never hold the publish back.
-    ///
-    /// # NEVER for anything carrying a `PendingStateRef` (Security Rule 13)
-    ///
-    /// Welcomes and proposals keep [`publish_event`](Self::publish_event)'s
-    /// 3-attempt ladder, commits the fanout driver. A location that misses is
-    /// superseded by the next tick; a commit that is
-    /// neither confirmed nor rolled back forks the group. Nothing that resolves
-    /// a `PendingStateRef` may be published through here, and nothing on this
-    /// path takes one — pinned by
-    /// `security_rule_gates::rule13_commits_keep_the_retry_ladder_and_locations_do_not`.
-    ///
-    /// # Errors
-    ///
-    /// The same contract [`publish_event`](Self::publish_event) has, minus the
-    /// retries: [`RelayError::AllRelaysFailed`] when no relay acknowledged, and
-    /// [`RelayError::DeviceClockRejected`] when every relay that answered
-    /// blamed the timestamp (the one publish failure a user can act on, which
-    /// reaches the caller as a typed clock complaint). Also errors when a
-    /// relay URL is not `wss://`.
-    pub async fn publish_location_event(
-        &self,
-        event: &Event,
-        relays: &[String],
-    ) -> RelayResult<PublishResult> {
-        Self::refuse_fanout_owned(event)?;
-        Self::send_location(&self.client, &self.clock, event, relays, None).await
-    }
-
-    /// [`Self::publish_location_event`] without the refusal of an event that
-    /// has a fanout record: the one send the record's own driver makes
-    /// ([`FanoutTransport`]), on the same pool, in the same window, read by
-    /// the same classifier.
-    ///
-    /// With `signer`, a relay that answered `auth-required:` is sent the same
-    /// event once more as that identity when no relay took it
-    /// ([`Self::authenticate_location`]).
-    async fn send_location(
-        client: &Client,
-        clock: &SecondsClock,
-        event: &Event,
-        relays: &[String],
-        signer: Option<&Arc<Nip42Signer>>,
-    ) -> RelayResult<PublishResult> {
-        let relay_urls = Self::validate_relay_urls(relays)?;
-
-        log::debug!(
-            "[RelayManager] publish_location_event: sending kind {} to {} relay(s)",
-            event.kind.as_u16(),
-            bucket(relay_urls.len())
-        );
-
-        let client = client.clone();
-        publish_with_retry(
-            LOCATION_PUBLISH_ATTEMPTS,
-            Duration::ZERO,
-            age_on(clock, event),
-            move |_| {
-                let client = client.clone();
-                let relay_urls = relay_urls.clone();
-                let event = event.clone();
-                // Always `Ok`: a relay that refused or stayed silent is that
-                // relay's outcome, and the ladder reads the fan-out's own
-                // partition — one ack is a success, no ack is classified for a
-                // clock verdict before it collapses to `AllRelaysFailed`.
-                async move {
-                    let (mut result, asked) =
-                        Self::harvest_heard(&client, &relay_urls, &event, LOCATION_ACK_WINDOW)
-                            .await;
-                    if let Some(signer) = signer.filter(|_| !result.is_success()) {
-                        Self::authenticate_location(
-                            signer,
-                            clock,
-                            &relay_urls,
-                            &asked,
-                            &event,
-                            &mut result,
-                        )
-                        .await;
-                    }
-                    Ok(result)
-                }
-            },
-        )
-        .await
-    }
-
-    /// The one authenticated resend of a location no relay took: to each
-    /// relay that `asked` for it (`auth-required:`), at once, and only while
-    /// the whole resend ends before the event's expiration, read on `clock`
-    /// just before it is begun. An event with no expiration is not resent.
-    ///
-    /// A relay that took it moves from `rejected_by` to `accepted_by`.
-    async fn authenticate_location(
-        signer: &Arc<Nip42Signer>,
-        clock: &SecondsClock,
-        relay_urls: &[RelayUrl],
-        asked: &[bool],
-        event: &Event,
-        result: &mut PublishResult,
-    ) {
-        let Some(expires) = event.tags.expiration() else {
-            return;
-        };
-        if clock().saturating_add(AUTH_RETRY_MS / 1_000) >= expires.as_secs() {
-            return;
-        }
-        let resends = relay_urls
-            .iter()
-            .zip(asked)
-            .filter(|(_, asked)| **asked)
-            .map(|(url, _)| async move {
-                let outcome = identity::send_signed_once_authenticated(
-                    Arc::clone(signer),
-                    url,
-                    event,
-                    AUTH_RETRY_ACK,
-                )
-                .await;
-                (url, outcome)
-            });
-        for (url, outcome) in futures::future::join_all(resends).await {
-            if outcome == AuthSendOutcome::Accepted {
-                let url = url.to_string();
-                result.rejected_by.retain(|(by, _)| *by != url);
-                result.accepted_by.push(url);
-            }
-        }
+        Self::fold_harvest(event, futures::future::join_all(offers).await)
     }
 
     /// Performs a single connect-and-publish attempt that waits for EVERY
@@ -1473,58 +1110,28 @@ impl RelayManager {
     /// Never returns an error: a relay's failure is that relay's outcome, and
     /// folding it into the result rather than propagating it is the whole point
     /// — one unreachable relay must not discard the acks the others gave.
-    /// `client.relay()` in particular is NOT propagated with `?`, because
-    /// [`add_relays_and_connect`](Self::add_relays_and_connect) logs and
-    /// swallows an `add_relay` failure, so a URL can legitimately be missing
-    /// from the pool here.
     ///
-    /// `ack_timeout` is a parameter because the two callers bound a relay
-    /// differently — [`PROFILE_PUBLISH_ACK_TIMEOUT`] for an edit a user is
-    /// waiting on, [`LOCATION_ACK_WINDOW`] for a sample the next tick replaces
-    /// — and because a test can then prove the harvest against a hung relay
-    /// without spending either bound in wall-clock time.
+    /// `ack_timeout` is a parameter so a test can prove the harvest against a
+    /// hung relay without spending [`PROFILE_PUBLISH_ACK_TIMEOUT`] in
+    /// wall-clock time.
     ///
-    /// # Why not `Client::send_event_to`
+    /// # Why not the pooled send
     ///
-    /// The pooled send returns one merged `Output` and applies its own internal
-    /// ack wait, which is looser than this one; it also saves the event into the
-    /// pool's in-memory database on the way through. Haven has no reader for
-    /// that database — nothing queries the pool's local store — so bypassing it
-    /// loses nothing and keeps one fewer copy of a published event in memory.
+    /// [`Self::try_publish_once`]'s send returns one merged output in which a
+    /// relay that never answered and one that refused are the same thing.
     async fn try_publish_once_harvesting(
         client: &Client,
         relay_urls: &[RelayUrl],
         event: &Event,
         ack_timeout: Duration,
     ) -> PublishResult {
-        Self::harvest_heard(client, relay_urls, event, ack_timeout)
-            .await
-            .0
-    }
-
-    /// [`Self::try_publish_once_harvesting`], with whether each relay, in
-    /// `relay_urls`' order, answered `auth-required:`.
-    async fn harvest_heard(
-        client: &Client,
-        relay_urls: &[RelayUrl],
-        event: &Event,
-        ack_timeout: Duration,
-    ) -> (PublishResult, Vec<bool>) {
         // Add relays, connect, and wait for WebSocket handshakes.
         Self::add_relays_and_connect(client, relay_urls).await;
 
         let sends = relay_urls
             .iter()
             .map(|url| send_to_one(client, url, event, ack_timeout));
-        let outcomes = futures::future::join_all(sends).await;
-        // A silent relay is EITHER slow or holding this event unsent forever;
-        // only the second is freed here, and only after the ack window closed.
-        recover_wedged_publish_sockets(client, relay_urls).await;
-        let asked = outcomes
-            .iter()
-            .map(|(_, outcome)| matches!(outcome, AckOutcome::AuthRequired(_)))
-            .collect();
-        (Self::fold_harvest(event, outcomes), asked)
+        Self::fold_harvest(event, futures::future::join_all(sends).await)
     }
 
     /// Folds each relay's [`AckOutcome`] into a [`PublishResult`].
@@ -1535,9 +1142,7 @@ impl RelayManager {
         for (url, outcome) in outcomes {
             match outcome {
                 AckOutcome::Accepted => accepted_by.push(url),
-                AckOutcome::Refused(reason) | AckOutcome::AuthRequired(reason) => {
-                    rejected_by.push((url, reason));
-                }
+                AckOutcome::Refused(reason) => rejected_by.push((url, reason)),
                 AckOutcome::Unanswered => failed.push(url),
             }
         }
@@ -1575,18 +1180,15 @@ impl RelayManager {
         let client = self.client.clone();
 
         tokio::spawn(async move {
-            Self::register_publish_relays(&client, &relay_urls).await;
-            let connect_futures = relay_urls.iter().map(|url| async {
-                let _ = client
-                    .try_connect_relay(url.as_str(), CONNECTION_TIMEOUT)
-                    .await;
-            });
-            futures::future::join_all(connect_futures).await;
+            Self::add_relays_and_connect(&client, &relay_urls).await;
 
             // Publish with timeout
             match tokio::time::timeout(
                 DEFAULT_TIMEOUT,
-                client.send_event_to(relay_urls.iter().map(RelayUrl::as_str), &event),
+                client
+                    .send_event(&event)
+                    .to(&relay_urls)
+                    .ok_timeout(DEFAULT_TIMEOUT),
             )
             .await
             {
@@ -1604,10 +1206,6 @@ impl RelayManager {
                     log::debug!("[RelayManager] background publish timed out");
                 }
             }
-
-            // This path has no retry of its own, so the wedge it would leave
-            // behind would be paid for by whatever publishes next.
-            recover_wedged_publish_sockets(&client, &relay_urls).await;
         });
 
         Ok(())
@@ -1619,7 +1217,7 @@ impl RelayManager {
         let mut statuses = Vec::new();
 
         for (url, relay) in relays {
-            let status = if relay.is_connected() {
+            let status = if relay.status().is_connected() {
                 RelayStatus::Connected
             } else {
                 RelayStatus::Disconnected
@@ -1663,20 +1261,28 @@ impl RelayManager {
         // Fetch events with timeout
         let timeout_duration = timeout.unwrap_or(DEFAULT_TIMEOUT);
 
-        let fetch_result = self
+        let targets = relay_urls.iter().map(|url| (url, [filter.clone()]));
+        // The stream's default exit policy closes each REQ at its EOSE, and
+        // dropping the stream closes whatever is still open.
+        let mut stream = self
             .client
-            .fetch_events_from(
-                relay_urls.iter().map(RelayUrl::as_str),
-                filter,
-                timeout_duration,
-            )
+            .stream_events(ReqTarget::manual(targets))
+            .timeout(timeout_duration)
             .await
             .map_err(|e| {
                 log::debug!("[RelayManager] fetch_events failed");
                 RelayError::Fetch(e.to_string())
             })?;
 
-        Ok(fetch_result.into_iter().collect())
+        // One relay's error ends that relay's part and no other's. Ordered
+        // and de-duplicated as the SDK orders events: newest first.
+        let mut events = BTreeSet::new();
+        while let Some((_, served)) = stream.next().await {
+            if let Ok(event) = served {
+                events.insert(event);
+            }
+        }
+        Ok(events.into_iter().collect())
     }
 
     /// Extracts the dialable relay URLs from `"relay"` tags — the
@@ -2085,7 +1691,7 @@ impl RelayManager {
     /// valid ones are filtered by the target's admission rule `admit`, and
     /// only then ranked ([`KeyPackageCandidate::rank`]) — the order
     /// `foundation/key-packages.md:65-66,72-75` requires, and MDK's own
-    /// (`marmot-app/src/key_package_records.rs:225-230`). Freshness therefore
+    /// (`marmot-app/src/key_package_records.rs`). Freshness therefore
     /// never puts a package the target cannot admit ahead of one it can.
     ///
     /// When nothing is admissible the best valid candidate is handed back, and
@@ -2139,7 +1745,7 @@ impl RelayManager {
     /// another kind (Marmot `transports/nostr.md:331-333`). Turning that option
     /// on would not replace this check, and is not done: its `limit` half drops
     /// a relay's over-limit events before [`Self::read_one_relays_answer`]
-    /// counts them (`nostr-relay-pool-0.44.3 inner.rs:1152-1171`), so a
+    /// counts them (the SDK's subscription check, `relay/inner.rs`), so a
     /// flooding relay's page would read as drained (Rule 12). Ties go to the lower
     /// event id (`transports/nostr.md:306-307`, NIP-01), so arrival order — the
     /// relay's choice — decides nothing.
@@ -2177,17 +1783,17 @@ impl RelayManager {
     /// is `responded == true` with an empty `events` list — distinct from an
     /// unreachable relay (`responded == false`).
     ///
-    /// # Why this drives the REQ itself instead of calling `fetch_events_from`
+    /// # Why this drives the REQ itself instead of calling the pooled fetch
     ///
     /// [`RelayFetchOutcome::drained`] cannot be derived from a pooled fetch.
-    /// `RelayPool::fetch_events_from` collects a merged stream and returns
-    /// `Ok(collected)` however that stream ended, and its driver task logs and
-    /// DROPS each per-relay stream error; `Relay::stream_events` is no better on
-    /// its own, because the timeout, an idle timeout and a mid-delivery
-    /// disconnect all end its stream with `None` — exactly as a clean `EOSE`
-    /// does. So a cut-off delivery is byte-for-byte a complete short page, and a
-    /// caller reading that page as "this relay is drained" advances over
-    /// whatever the relay had not sent yet.
+    /// `Client::fetch_events` collects a merged stream and returns
+    /// `Ok(collected)` however that stream ended, DROPPING each per-relay
+    /// stream error; `Relay::stream_events` is no better on its own, because
+    /// the timeout and a mid-delivery disconnect both end its stream with
+    /// `None` — exactly as a clean `EOSE` does. So a cut-off delivery is
+    /// byte-for-byte a complete short page, and a caller reading that page as
+    /// "this relay is drained" advances over whatever the relay had not sent
+    /// yet.
     ///
     /// Reading the relay's own notification stream recovers the one signal that
     /// distinguishes them: NIP-01 `EOSE`, the relay stating it has served
@@ -2259,17 +1865,11 @@ impl RelayManager {
                 };
                 let relay_url = url.as_str().to_string();
 
-                // Register the relay, then attempt a bounded handshake.
-                // `try_connect_relay` returns Ok if the socket is (or becomes)
-                // connected within CONNECTION_TIMEOUT — the transport-level
-                // equivalent of the relay answering our knock.
-                Self::register_publish_relays(client, std::slice::from_ref(&url)).await;
-                let responded = client
-                    .try_connect_relay(url.as_str(), CONNECTION_TIMEOUT)
-                    .await
-                    .is_ok();
-
-                if !responded {
+                // Register the relay, then attempt a bounded handshake: the
+                // socket is (or becomes) connected within CONNECTION_TIMEOUT —
+                // the transport-level equivalent of the relay answering our
+                // knock.
+                if !Self::connect_one(client, &url, CONNECTION_TIMEOUT).await {
                     // Presence-only: never log the own-relay URL (may be
                     // sensitive), matching the invalid-URL branch above.
                     log::debug!("[RelayManager] per-relay: one own relay did not respond");
@@ -2284,7 +1884,7 @@ impl RelayManager {
 
                 // Connected a moment ago, yet no handle in the pool: nothing was
                 // read, so nothing may be reported as this relay's whole answer.
-                let Ok(handle) = client.relay(url.as_str()).await else {
+                let Ok(Some(handle)) = client.relay(&url).await else {
                     log::debug!("[RelayManager] per-relay: one own relay left the pool");
                     return RelayFetchOutcome {
                         relay_url,
@@ -2295,7 +1895,7 @@ impl RelayManager {
                     };
                 };
 
-                let notifications = handle.notifications();
+                let notifications = handle.notifications().with_gaps();
                 let (drained, refused, events) =
                     Self::read_one_relays_answer(&handle, notifications, None, filter, req_timeout)
                         .await;
@@ -2363,7 +1963,7 @@ impl RelayManager {
                         // A challenge answered before the REQ decides how its
                         // refusal reads.
                         let mut auth = AuthTracker::default();
-                        while let Ok(notification) = conn.notifications.try_recv() {
+                        while let Some(notification) = conn.in_hand() {
                             auth.observe(&notification);
                         }
                         Self::read_one_relays_answer(
@@ -2394,9 +1994,8 @@ impl RelayManager {
     }
 
     /// Registers and dials every relay of `relays` that may be dialled, for a
-    /// NIP-77 pass, before any session of it opens: `sync_targeted` holds the
-    /// pool's relay read lock for a whole session, and a registration queued
-    /// behind it would hold up every reader after it.
+    /// NIP-77 pass, before any session of it opens: a session's own wait is
+    /// then spent on the session, never on a handshake.
     pub(crate) async fn neg_prepare(&self, relays: &[String]) {
         let urls: Vec<RelayUrl> = relays
             .iter()
@@ -2410,13 +2009,15 @@ impl RelayManager {
     /// `[since, until]`, ending by `ends`.
     ///
     /// The session advertises nothing the device holds: its local set is
-    /// empty (`Vec::new()`), so the opening message is `6100000200` and every
-    /// later client message an empty `IdList` or a `Skip`. As a dry run in
-    /// the download direction it sends no REQ and no EVENT
-    /// (`nostr-relay-pool` 0.44.3 `relay/options.rs` 331-338), only NEG-OPEN,
-    /// NEG-MSG and NEG-CLOSE. One relay per call: an answer is that relay's
-    /// alone. The filter is MDK's (`sdk_client.rs` 292-298). Logs nothing,
-    /// and keeps no relay text (Security Rule 15).
+    /// given, and empty, so the pool's database is never read for one, the
+    /// opening message is `6100000200` and every later client message an
+    /// empty `IdList` or a `Skip`. As a dry run in the download direction it
+    /// sends no REQ and no EVENT, only NEG-OPEN, NEG-MSG and NEG-CLOSE. A
+    /// session that fails or is cut at `ends` is closed by the SDK's own
+    /// guard, which writes NEG-CLOSE after a CLOSE for an id no REQ opened.
+    /// One relay's own handle per call: an answer is that relay's alone, and
+    /// what a failed session had reported is no answer. Logs nothing, and
+    /// keeps no relay text (Security Rule 15).
     pub(crate) async fn neg_remote_ids(
         &self,
         routing_id: &[u8; 32],
@@ -2429,10 +2030,10 @@ impl RelayManager {
         let Ok(url) = Self::validate_single_relay_url(relay) else {
             return NegAnswer::Failed;
         };
-        let Ok(handle) = self.client.relay(url.as_str()).await else {
+        let Ok(Some(handle)) = self.client.relay(&url).await else {
             return NegAnswer::Failed;
         };
-        if !handle.is_connected() {
+        if !handle.status().is_connected() {
             return NegAnswer::Failed;
         }
         let filter = super::live_sync::planes::group::group_filter(
@@ -2441,27 +2042,22 @@ impl RelayManager {
         )
         .until(nostr::prelude::Timestamp::from(until))
         .limit(NEG_SET_LIMIT);
-        let options = nostr_sdk::prelude::SyncOptions::new()
+        let options = SyncOptions::new()
             .initial_timeout(NEG_NEGOTIATION_WAIT)
-            .direction(nostr_sdk::prelude::SyncDirection::Down)
+            .direction(SyncDirection::Down)
             .dry_run();
-        let synced = tokio::time::timeout_at(
-            ends,
-            self.client
-                .pool()
-                .sync_targeted([(url.clone(), (filter, Vec::new()))], &options),
-        )
-        .await;
-        let Ok(Ok(output)) = synced else {
+        let session = handle
+            .sync(filter)
+            .items(std::iter::empty())
+            .opts(options)
+            .with_outcomes();
+        let Ok(Ok(outcome)) = tokio::time::timeout_at(ends, session).await else {
             return NegAnswer::Failed;
         };
-        if let Some(failure) = output.failed.get(&url) {
-            return NegAnswer::from_failure(failure);
+        match outcome.error {
+            Some(failure) => NegAnswer::from_failure(&failure.to_string()),
+            None => NegAnswer::from_remote(outcome.summary.remote),
         }
-        if !output.success.contains(&url) {
-            return NegAnswer::Failed;
-        }
-        NegAnswer::from_remote(output.val.remote)
     }
 
     /// [`Self::neg_prepare`] and [`Self::neg_remote_ids`] for one relay over
@@ -2577,7 +2173,7 @@ impl RelayManager {
     /// `Events` collection this replaced.
     async fn read_one_relays_answer(
         relay: &Relay,
-        mut notifications: tokio::sync::broadcast::Receiver<RelayNotification>,
+        mut notifications: NotificationStreamWithGaps<RelayNotification>,
         mut auth: Option<AuthTracker>,
         filter: Filter,
         req_timeout: Duration,
@@ -2599,17 +2195,19 @@ impl RelayManager {
         let mut chance = SecondChance::default();
         let mut wait_until = deadline;
         let drained = loop {
-            let Ok(received) = tokio::time::timeout_at(wait_until, notifications.recv()).await
+            // The stream ends when the relay object is shut down or banned,
+            // and a gap stands for deliveries this reader will never see —
+            // after which an `EOSE` would vouch for a page it did not receive
+            // whole. Neither is the relay saying it is done.
+            let Ok(Some(Ok(received))) =
+                tokio::time::timeout_at(wait_until, notifications.next()).await
             else {
                 break false;
             };
-            let verdict = auth
-                .as_mut()
-                .zip(received.as_ref().ok())
-                .and_then(|(auth, notification)| auth.observe(notification));
+            let verdict = auth.as_mut().and_then(|auth| auth.observe(&received));
             let mut reissue = false;
             match received {
-                Ok(RelayNotification::Message { message }) => match message {
+                RelayNotification::Message { message } => match *message {
                     RelayMessage::Event {
                         subscription_id,
                         event,
@@ -2622,7 +2220,9 @@ impl RelayManager {
                             events.push(event.into_owned());
                         }
                     }
-                    RelayMessage::EndOfStoredEvents(sub) if sub.as_ref() == &id => break true,
+                    RelayMessage::EndOfStoredEvents {
+                        subscription_id, ..
+                    } if subscription_id.as_ref() == &id => break true,
                     // The relay ended this subscription itself (rate limit,
                     // auth required, refusal). Whatever it had not sent, it
                     // is not going to — unless the connection can answer an
@@ -2645,23 +2245,13 @@ impl RelayManager {
                     }
                     _ => {}
                 },
-                // The socket went away mid-delivery, the pool shut down, or a
-                // lagged broadcast dropped deliveries we will never see —
-                // after which an `EOSE` would vouch for a page we did not
-                // receive whole. None of them is the relay saying it is
-                // done, which is the only thing that ends this read as
+                // The socket went away mid-delivery: not the relay saying it
+                // is done, which is the only thing that ends this read as
                 // drained.
-                Ok(
-                    RelayNotification::RelayStatus {
-                        status:
-                            nostr_sdk::prelude::RelayStatus::Disconnected
-                            | nostr_sdk::RelayStatus::Terminated
-                            | nostr_sdk::prelude::RelayStatus::Banned,
-                    }
-                    | RelayNotification::Shutdown,
-                )
-                | Err(_) => break false,
-                Ok(_) => {}
+                RelayNotification::RelayStatus { status } if connection_over(status) => {
+                    break false;
+                }
+                _ => {}
             }
             match verdict.and_then(|verdict| chance.on_verdict(verdict)) {
                 Some(AfterVerdict::End) => break false,
@@ -2685,7 +2275,7 @@ impl RelayManager {
         if !drained {
             // Nothing else closes this REQ until the auto-close handler spends
             // its own timeout; see above for what the relay does in between.
-            let _ = relay.send_msg(ClientMessage::Close(Cow::Owned(id)));
+            let _ = relay.send_msg(ClientMessage::Close(Cow::Owned(id))).await;
         }
 
         events.sort_unstable_by(|a, b| {
@@ -2705,20 +2295,18 @@ impl RelayManager {
         filter: Filter,
         deadline: tokio::time::Instant,
     ) -> bool {
-        let opts = SubscribeOptions::default().close_on(Some(
-            SubscribeAutoCloseOptions::default()
-                .exit_policy(ReqExitPolicy::ExitOnEOSE)
-                .timeout(Some(
-                    deadline.saturating_duration_since(tokio::time::Instant::now()),
-                )),
-        ));
+        let opts = SubscribeAutoCloseOptions::default()
+            .exit_policy(ReqExitPolicy::ExitOnEOSE)
+            .timeout(Some(
+                deadline.saturating_duration_since(tokio::time::Instant::now()),
+            ));
         // auto-closing REQ: `opts` exits on EOSE, so this registers nothing in
         // the pool's long-lived subscription map and the socket can still sleep.
         // The marker is what `check_engine_client_options.sh` check 7 allows it
         // by; an unmarked subscribe anywhere in this file is a standing REQ.
         // auto-closing REQ
-        let issued = relay.subscribe_with_id(id.clone(), filter, opts).await;
-        issued.is_ok()
+        let req = relay.subscribe(filter).with_id(id.clone());
+        req.close_on(opts).await.is_ok()
     }
 
     /// Validates relay URLs and ensures they use wss://.
@@ -2811,14 +2399,13 @@ impl RelayManager {
     /// Disconnects from all relays and drops them: every send path registers
     /// what it needs again.
     ///
-    /// Never kept: `disconnect` on a relay with no connection task stores a
-    /// termination permit that its next dial consumes, leaving it `Connecting`,
-    /// which no later dial leaves (`nostr-relay-pool-0.44.3 relay/inner.rs`
-    /// 1255-1271, 659-698). The `disconnect` first ends every in-flight wait,
-    /// so the removal's write lock is not queued behind a full `OK` timeout.
+    /// Never kept: a relay object whose connection ended is not dialled
+    /// again ([`has_ended`]). The `disconnect` first ends every in-flight
+    /// wait, so the removal's write lock is not queued behind a full `OK`
+    /// timeout.
     pub async fn shutdown(&self) {
         self.client.disconnect().await;
-        self.client.force_remove_all_relays().await;
+        let _ = self.client.remove_all_relays().force().await;
     }
 
     /// Removes a relay from the connection pool and tears down its WebSocket.
@@ -2828,31 +2415,17 @@ impl RelayManager {
     /// `nostr_sdk::Client` keeps an idle WebSocket open to the user-removed
     /// relay until process exit, leaking metadata.
     ///
-    /// The URL is rejected if it is not `wss://`. Relays the client never
-    /// connected to are silently ignored.
+    /// The relay object is dropped as [`Self::drop_target`] drops one, so
+    /// nothing still holding it can dial the removed relay again. The URL is
+    /// rejected if it is not `wss://`. Relays the client never connected to
+    /// are silently ignored.
     ///
     /// # Errors
     ///
-    /// Returns [`RelayError::InvalidUrl`] for non-`wss://` input. Other
-    /// failures from `nostr_sdk` are logged but not returned, since the
-    /// caller's intent ("stop talking to this relay") is satisfied by best
-    /// effort: even an error path leaves the relay disconnected on next
-    /// publish (because the storage no longer references it).
+    /// Returns [`RelayError::InvalidUrl`] for non-`wss://` input.
     pub async fn remove_relay(&self, url: &str) -> RelayResult<()> {
-        // Defense in depth: validate before passing to nostr-sdk so that
-        // operators reading logs cannot see surprising URL strings.
-        let _ = Self::validate_relay_urls(&[url.to_string()])?;
-        if self.client.remove_relay(url).await.is_err() {
-            log::debug!(
-                "[RelayManager] remove_relay {} failed",
-                log_alias::relay(AliasRelayUrl(url))
-            );
-        } else {
-            log::debug!(
-                "[RelayManager] remove_relay {} ok",
-                log_alias::relay(AliasRelayUrl(url))
-            );
-        }
+        let url = Self::validate_single_relay_url(url)?;
+        self.drop_target(&url).await;
         Ok(())
     }
 }
@@ -2863,232 +2436,12 @@ impl Default for RelayManager {
     }
 }
 
-/// Takes the fanout gate of each of `relay_urls`, waiting for whoever holds
-/// one: held until the guards drop. In URL order, so two callers that name
-/// the same relays can never each hold one the other waits for.
-async fn hold_fanout_gates(
-    gates: &FanoutGates,
-    relay_urls: &[RelayUrl],
-) -> Vec<tokio::sync::OwnedMutexGuard<()>> {
-    let mut wanted: Vec<&RelayUrl> = relay_urls.iter().collect();
-    wanted.sort();
-    wanted.dedup();
-    let mut held = Vec::with_capacity(wanted.len());
-    for url in wanted {
-        let gate = Arc::clone(
-            gates
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .entry(url.clone())
-                .or_default(),
-        );
-        held.push(gate.lock_owned().await);
-    }
-    held
-}
-
-/// Publishes one fanout event to one relay through MDK's relay client, on
-/// Haven's publish pool ([`RelayManager::fanout_transport`]).
-///
-/// A relay that answers a send `auth-required:` is sent the same signed event
-/// once more on a connection of its own, as the identity [`Self::authenticating`]
-/// names (owner decision D1c); the publish client and MDK's client never hold a
-/// signer.
-///
-/// No `Debug`: it holds the publish client, whose own names every relay.
-pub struct FanoutTransport {
-    client: Client,
-    relay_client: Arc<dyn NostrRelayClient>,
-    gates: FanoutGates,
-    clock: SecondsClock,
-    signer: Option<Arc<Nip42Signer>>,
-}
-
-/// The authenticated resend of one fanout call: to the call's own relay, as
-/// the transport's identity ([`identity::send_signed_once_authenticated`]).
-struct IdentityResend<'a> {
-    signer: &'a Arc<Nip42Signer>,
-    url: &'a RelayUrl,
-}
-
-impl fanout::AuthRetry for IdentityResend<'_> {
-    fn resend<'a>(
-        &'a self,
-        event: &'a Event,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = AuthSendOutcome> + Send + 'a>> {
-        Box::pin(identity::send_signed_once_authenticated(
-            Arc::clone(self.signer),
-            self.url,
-            event,
-            AUTH_RETRY_ACK,
-        ))
-    }
-}
-
-#[async_trait::async_trait]
-impl fanout::FanoutSend for FanoutTransport {
-    async fn take(&self, target: &str) -> Option<fanout::Taken> {
-        Self::take(self, target).await
-    }
-
-    async fn publish(
-        &self,
-        target: &str,
-        message: &TransportMessage,
-        taken: fanout::Taken,
-    ) -> FanoutTargetOutcome {
-        Self::publish(self, target, message, taken).await
-    }
-
-    async fn publish_location(
-        &self,
-        event: &Event,
-        targets: &[String],
-    ) -> RelayResult<PublishResult> {
-        RelayManager::send_location(
-            &self.client,
-            &self.clock,
-            event,
-            targets,
-            self.signer.as_ref(),
-        )
-        .await
-    }
-}
-
-impl FanoutTransport {
-    /// This transport, answering a relay's `auth-required:` with one
-    /// authenticated resend as `signer`'s identity: of a recorded event inside
-    /// the call ([`fanout::publish_to_target`]), and of a location no relay
-    /// took. Every product entry builds its transport through this.
-    #[must_use]
-    pub fn authenticating(self, signer: Arc<Nip42Signer>) -> Self {
-        Self {
-            signer: Some(signer),
-            ..self
-        }
-    }
-
-    /// Whether this transport answers `auth-required:` with an authenticated
-    /// resend ([`Self::authenticating`]).
-    #[must_use]
-    pub const fn authenticates(&self) -> bool {
-        self.signer.is_some()
-    }
-
-    /// Takes `target`'s relay for one fanout call, or `None` when another
-    /// send held it for the whole of [`fanout::GATE_WAIT_SECS`].
-    ///
-    /// One fanout call per relay at a time, whichever rows they are for, and
-    /// none beside a legacy commit publish to it: after an ambiguous answer
-    /// MDK's client disconnects the relay (`sdk_client.rs` 1254-1274), which
-    /// would cut the other send short — a second fanout call left possibly
-    /// exposed for good, a legacy publish read as a failure it then rolls
-    /// its commit back on.
-    ///
-    /// Bounded, so a drive's budget is a true one: behind a legacy publish's
-    /// whole ladder the wait could outlast the wake. The gate is a FIFO
-    /// lock, so a waiter is served ahead of every later one — but a waiter
-    /// that gives up here gives up its place.
-    ///
-    /// A target the relay policy refuses has no gate: it is never handed
-    /// over ([`Self::publish`]).
-    pub async fn take(&self, target: &str) -> Option<fanout::Taken> {
-        let Ok(url) = RelayManager::validate_single_relay_url(target) else {
-            return Some(fanout::Taken::nothing());
-        };
-        tokio::time::timeout(
-            Duration::from_secs(fanout::GATE_WAIT_SECS),
-            hold_fanout_gates(&self.gates, &[url]),
-        )
-        .await
-        .ok()
-        .map(fanout::Taken::holding)
-    }
-
-    /// Sends `message`'s signed event to `target` and returns MDK's
-    /// classification of that relay's answer ([`fanout::publish_to_target`]).
-    ///
-    /// MDK's client adds a relay it does not know as a write relay with the
-    /// SDK's defaults and takes no options (`sdk_client.rs` 1165-1190), and
-    /// leaves one the pool already holds alone (1161-1163). So the target is
-    /// registered here first, with [`publish_relay_options`].
-    ///
-    /// A target Haven's relay policy refuses is never handed over: MDK's client
-    /// dials any `ws://` URL, and a routing entry is another client's to write.
-    /// It comes back not exposed.
-    ///
-    /// `target` is the relay URL exactly as the fanout froze it; a failure is
-    /// returned under that spelling. `taken` is that relay, held for this
-    /// call ([`Self::take`]) until it has returned.
-    pub async fn publish(
-        &self,
-        target: &str,
-        message: &TransportMessage,
-        taken: fanout::Taken,
-    ) -> FanoutTargetOutcome {
-        let _one_call = taken;
-        let target = TransportEndpoint(target.to_owned());
-        let Ok(url) = RelayManager::validate_single_relay_url(target.as_str()) else {
-            return fanout::not_exposed(&target);
-        };
-        let relay_urls = [url];
-        RelayManager::register_publish_relays(&self.client, &relay_urls).await;
-        // Taken before the hand-over, so no answer to any attempt precedes it.
-        let heard = self
-            .client
-            .relay(relay_urls[0].as_str())
-            .await
-            .ok()
-            .map(|relay| relay.notifications());
-        // Inside this call, under this relay's gate: one attempt, stored once,
-        // resolved by what both connections heard.
-        let resend = self.signer.as_ref().map(|signer| IdentityResend {
-            signer,
-            url: &relay_urls[0],
-        });
-        let outcome = fanout::publish_to_target(
-            self.relay_client.as_ref(),
-            &target,
-            message,
-            heard,
-            (self.clock)(),
-            resend
-                .as_ref()
-                .map(|resend| resend as &dyn fanout::AuthRetry),
-        )
-        .await;
-        // MDK's client adds a target it does not find in the pool through the
-        // SDK, which ORs the keepalive onto a relay that appeared in between
-        // (`sdk_client.rs` 1161-1169) — for that relay's life, unless taken
-        // back off here. Only when set: the pool's `remove` is an XOR, so on a
-        // relay without the flag it would turn the keepalive ON
-        // (`nostr-relay-pool-0.44.3/src/relay/flags.rs` 58-61).
-        if let Ok(relay) = self.client.relay(relay_urls[0].as_str()).await {
-            if relay.flags().has_ping() {
-                relay.flags().remove(RelayServiceFlags::PING);
-            }
-        }
-        // MDK's client disconnects a relay after an ambiguous answer
-        // (`sdk_client.rs` 1254-1275); on one with no connection task that
-        // leaves a permit ending every later dial (see `RelayManager::shutdown`).
-        // This relay's gate is held, so no other fanout call is cut.
-        if matches!(&outcome, FanoutTargetOutcome::Failed(failure)
-            if failure.kind() == TransportEndpointFailureKind::PossiblyExposed)
-        {
-            let _ = self.client.force_remove_relay(relay_urls[0].as_str()).await;
-        }
-        recover_wedged_publish_sockets(&self.client, &relay_urls).await;
-        outcome
-    }
-}
-
 /// Keeps the entries of ANOTHER account's relay list (10002 / 10050) that this
 /// device may dial, without repeats, up to [`MAX_FOREIGN_LIST_RELAYS`].
 ///
 /// Entries are dropped, never the list: rejecting all of it over one bad entry
 /// would let an account make itself unresolvable (MDK draws the same line,
-/// `marmot-app` `RelaySafetyPolicy::retain_safe_endpoints` @v0.10.4).
+/// `transport-nostr` `retain_safe_endpoints`).
 pub fn retain_dialable_foreign_relays<'a>(
     candidates: impl Iterator<Item = &'a str>,
 ) -> Vec<String> {
@@ -3115,7 +2468,7 @@ pub fn retain_dialable_foreign_relays<'a>(
 /// own network, and a routing Haven wrote would steer every other member's. A
 /// domain is accepted unresolved: the relay pool resolves it and owns the
 /// socket, so a name resolving to a private address stays a residual, as it is
-/// for MDK (`marmot-app` `reject_unsafe_relay_host`). A `ws://` URL is
+/// for MDK (`transport-nostr` `reject_unsafe_relay_host`). A `ws://` URL is
 /// [`url_norm::may_dial`]'s to decide, so the debug-only hermetic-test loopback
 /// opt-in ([`ws_loopback_allowed_for_test`]) is the one exception; it names
 /// hosts, not schemes, so it is asked about `ws://` only.
@@ -3356,13 +2709,20 @@ pub const fn ws_loopback_allowed_for_test(_relay: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use nostr_relay_builder::prelude::{BoxedFuture, PolicyResult};
-    use nostr_sdk::local_relay::{LocalRelay, QueryPolicy, RelayBuilder};
+    use nostr::prelude::FinalizeEvent;
+    use nostr_sdk::local_relay::{
+        LocalRelay, QueryPolicy, QueryPolicyResult, WritePolicy, WritePolicyResult,
+    };
+    use nostr_sdk::prelude::NotificationStream;
 
     use super::*;
     use crate::nostr::mls::SessionManager;
     use crate::nostr::KIND_GROUP_MESSAGE;
+    use crate::relay::recording_front::{Gate, RecordingFront};
     use crate::relay::scripted_relay::{ScriptedRelay, Verdict};
+
+    /// What a local relay's policy hands back.
+    type PolicyFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
 
     #[test]
     fn validate_relay_urls_rejects_plaintext() {
@@ -4224,13 +3584,9 @@ mod tests {
         // the production 6 s) so the test spends only the connection timeout the
         // wedged socket forces, and no wall-clock assertion depends on either.
         let _ = allow_ws_loopback_for_test();
-        let alpha = nostr_sdk::local_relay::LocalRelay::new(
-            nostr_sdk::local_relay::RelayBuilder::default(),
-        );
+        let alpha = LocalRelay::new();
         alpha.run().await.expect("local relay alpha runs");
-        let beta = nostr_sdk::local_relay::LocalRelay::new(
-            nostr_sdk::local_relay::RelayBuilder::default(),
-        );
+        let beta = LocalRelay::new();
         beta.run().await.expect("local relay beta runs");
 
         let urls = RelayManager::validate_relay_urls(&[
@@ -4241,7 +3597,7 @@ mod tests {
         .expect("ws:// loopback urls validate with the opt-in installed");
 
         let event = nostr::prelude::EventBuilder::new(Kind::TextNote, "harvest me")
-            .sign_with_keys(&nostr::prelude::Keys::generate())
+            .finalize(&nostr::prelude::Keys::generate())
             .expect("sign");
 
         let manager = RelayManager::new();
@@ -4582,7 +3938,7 @@ mod tests {
         nostr::prelude::EventBuilder::new(kind, event.content.clone())
             .tags(event.tags.clone())
             .custom_created_at(nostr::prelude::Timestamp::from_secs(created_at_secs))
-            .sign_with_keys(keys)
+            .finalize(keys)
             .expect("event signing must succeed for tests")
     }
 
@@ -4917,862 +4273,15 @@ mod tests {
     }
 
     // ------------------------------------------------------------------
-    // Publish-pool relay options.
+    // The publish pool's relay objects.
     //
     // This pool connects, sends, collects the `OK`s and then has nothing more
     // to say until the next tick — it holds no standing REQ. These tests pin
     // what that makes possible (no keepalive frame, no self-driven retry loop,
-    // a socket that closes between bursts) and the crate trap that silently
-    // undoes the first of them.
+    // a socket that closes between bursts), what the runtime's transport is
+    // handed (`publish_client`, `drop_target`), and that a relay object whose
+    // connection ended is replaced, never dialled again.
     // ------------------------------------------------------------------
-
-    /// A relay that is never dialled: the flag assertions read what the pool
-    /// recorded at registration, which needs no socket.
-    const UNDIALLED_RELAY: &str = "wss://relay.example";
-
-    #[tokio::test]
-    async fn publish_relay_options_turn_ping_off() {
-        let manager = RelayManager::new();
-        manager
-            .client
-            .pool()
-            .add_relay(UNDIALLED_RELAY, publish_relay_options())
-            .await
-            .expect("register a relay in a fresh pool");
-
-        let relay = manager
-            .client
-            .relay(UNDIALLED_RELAY)
-            .await
-            .expect("the relay was just registered");
-
-        assert!(
-            !relay.flags().has_ping(),
-            "the publish pool must send no keepalive frame: nothing here listens \
-             between bursts, so a ping is a radio wake that keeps nothing alive",
-        );
-        assert!(
-            relay.flags().has_write(),
-            "a publish pool that cannot write is not a publish pool",
-        );
-        assert!(
-            relay.flags().has_read(),
-            "...and it has to read the OK acknowledging what it published",
-        );
-    }
-
-    /// The trap that would silently undo the whole thing: every publish and
-    /// every fetch RE-registers its relays, and on an already-known relay a bare
-    /// `Client::add_relay` ORs `PING` back on. So the assertion is made after
-    /// each of the three registration sites has run against a relay the pool
-    /// already knows — a bare call at any one of them turns this red.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_second_add_of_the_same_url_never_restores_ping() {
-        let _ = allow_ws_loopback_for_test();
-        let server = LocalRelay::new(RelayBuilder::default());
-        server.run().await.expect("local relay runs");
-        let url = server.url().await.to_string();
-        let relays = vec![url.clone()];
-
-        let manager = RelayManager::new();
-        manager
-            .publish_event(&throwaway_note("registers the relay"), &relays)
-            .await
-            .expect("the relay is up");
-        let relay = manager
-            .client
-            .relay(url.as_str())
-            .await
-            .expect("the publish added the relay to the pool");
-        assert!(!relay.flags().has_ping(), "the first publish registers it");
-
-        manager
-            .publish_event(&throwaway_note("re-registers it"), &relays)
-            .await
-            .expect("the relay is still up");
-        assert!(
-            !relay.flags().has_ping(),
-            "add_relays_and_connect must not OR the keepalive back onto a relay \
-             the pool already holds",
-        );
-
-        manager
-            .fetch_events_per_relay(Filter::new().kind(Kind::TextNote).limit(1), &relays)
-            .await
-            .expect("per-relay probe never fails as a whole");
-        assert!(
-            !relay.flags().has_ping(),
-            "nor may the per-relay fetch, which registers its relays itself",
-        );
-
-        let outcome = fanned_out(&manager.fanout_transport(), &url).await;
-        assert!(
-            matches!(outcome, FanoutTargetOutcome::Accepted),
-            "the fanout publish has to reach the relay before its registration \
-             can be judged",
-        );
-        assert!(
-            !relay.flags().has_ping(),
-            "nor may a fanout publish: it registers its target here, and MDK's \
-             client behind it must find the relay already held",
-        );
-
-        // Last: the background task goes on past the acknowledgement awaited
-        // here, to a wedge check that reads another send's queued message as a
-        // wedge and drops the relay, so any later send would race it.
-        let mut notifications = relay.notifications();
-        let backgrounded = throwaway_note("re-registers it from the background path");
-        let backgrounded_id = backgrounded.id;
-        manager
-            .publish_event_background(backgrounded, &relays)
-            .expect("the fire-and-forget path validates its urls");
-        assert!(
-            await_ok_for(&mut notifications, backgrounded_id, wait_budget(30)).await,
-            "the background publish has to reach the relay before its \
-             registration can be judged",
-        );
-        assert!(
-            !relay.flags().has_ping(),
-            "publish_event_background must not OR the keepalive back on either",
-        );
-    }
-
-    /// `true` once the relay has acknowledged `event_id`, which is the earliest
-    /// point at which the fire-and-forget publish is known to have registered
-    /// and used its relay.
-    async fn await_ok_for(
-        notifications: &mut tokio::sync::broadcast::Receiver<RelayNotification>,
-        event_id: EventId,
-        budget: Duration,
-    ) -> bool {
-        tokio::time::timeout(budget, async {
-            loop {
-                match notifications.recv().await {
-                    Ok(RelayNotification::Message {
-                        message: RelayMessage::Ok { event_id: id, .. },
-                    }) if id == event_id => return true,
-                    Ok(_) => {}
-                    Err(_) => return false,
-                }
-            }
-        })
-        .await
-        .unwrap_or(false)
-    }
-
-    /// Documents the crate behaviour the pool-level call exists to avoid, so a
-    /// silent change to it in a future `nostr-sdk` surfaces here rather than as
-    /// a keepalive nobody asked for.
-    ///
-    /// The ONE deliberate `Client::add_relay` in this file, kept on a single
-    /// line and marked, so the guard that bans the call everywhere else can
-    /// exclude exactly this one.
-    #[tokio::test]
-    async fn client_add_relay_ors_ping_back_onto_a_registered_relay() {
-        let manager = RelayManager::new();
-        manager
-            .client
-            .pool()
-            .add_relay(UNDIALLED_RELAY, publish_relay_options())
-            .await
-            .expect("register without a ping");
-
-        let client = manager.client.clone();
-        client.add_relay(UNDIALLED_RELAY).await.expect("re-add"); // negative control
-
-        let relay = manager
-            .client
-            .relay(UNDIALLED_RELAY)
-            .await
-            .expect("still registered");
-        assert!(
-            relay.flags().has_ping(),
-            "nostr-sdk 0.44.1 `Client::add_relay` ORs READ|WRITE|PING onto an \
-             existing relay (client/mod.rs:300); the day that stops being true \
-             the pool-level call is no longer load-bearing, and this is how we \
-             find out",
-        );
-    }
-
-    // ------------------------------------------------------------------
-    // The fanout transport: MDK's relay client on this pool.
-    //
-    // MDK's client takes no relay options and dials whatever it is named, so
-    // these pin what Haven keeps around each call: the target registered with
-    // the pool's own options, on the pool's own client, under Haven's relay
-    // policy, with the wedge check after.
-    // ------------------------------------------------------------------
-
-    /// A signed kind-445 event in the shape the engine's are, as the transport
-    /// message a fanout row freezes.
-    fn fanout_message() -> TransportMessage {
-        let event =
-            nostr::prelude::EventBuilder::new(Kind::Custom(KIND_GROUP_MESSAGE), "ciphertext")
-                .tag(nostr::prelude::Tag::parse(["h", &"ab".repeat(32)]).expect("an h tag"))
-                .sign_with_keys(&nostr::prelude::Keys::generate())
-                .expect("sign");
-        SessionManager::event_to_transport_message(&event).expect("a kind-445 event converts")
-    }
-
-    impl FanoutTransport {
-        /// One call as the driver makes it: the relay taken, then sent to.
-        pub(crate) async fn call(
-            &self,
-            target: &str,
-            message: &TransportMessage,
-        ) -> FanoutTargetOutcome {
-            let taken = self
-                .take(target)
-                .await
-                .expect("the relay could not be had within the gate's wait");
-            self.publish(target, message, taken).await
-        }
-    }
-
-    /// One fanout call to `target` over `transport`.
-    async fn fanned_out(transport: &FanoutTransport, target: &str) -> FanoutTargetOutcome {
-        transport.call(target, &fanout_message()).await
-    }
-
-    /// One fanout publish through `manager`'s transport.
-    async fn fanout_publish(
-        manager: &RelayManager,
-        url: &str,
-        message: &TransportMessage,
-    ) -> FanoutTargetOutcome {
-        manager.fanout_transport().call(url, message).await
-    }
-
-    /// The relay as the publish pool holds it now, which must be as Haven
-    /// registered it: MDK's client replaces a relay it added itself with a
-    /// re-configured one, so a handle taken earlier would prove nothing.
-    async fn assert_registered_with_haven_options(manager: &RelayManager, url: &str, after: &str) {
-        let relays = manager.client.relays().await;
-        assert!(
-            relays.len() == 1,
-            "{after}: the pool holds something other than the one target",
-        );
-        let relay = manager
-            .client
-            .relay(url)
-            .await
-            .unwrap_or_else(|_| panic!("{after}: the target is gone from the publish pool"));
-        let flags = relay.flags();
-        assert!(
-            flags.has_read() && flags.has_write() && !flags.has_ping(),
-            "{after}: the target's flags are no longer the publish pool's",
-        );
-        assert!(
-            format!("{:?}", relay.opts()) == format!("{:?}", publish_relay_options()),
-            "{after}: the target's options are no longer publish_relay_options()",
-        );
-    }
-
-    /// Whatever MDK's client does with a target — accepts on it, is refused on
-    /// it, tears its socket down after an ambiguous answer, dials it again — the
-    /// relay the publish pool holds has the options Haven registered. After the
-    /// ambiguous answer that is no relay at all: the one MDK reset is dropped,
-    /// and the next call registers a fresh one.
-    ///
-    /// Pays three 600 ms adapter backoffs twice over (the refused and the
-    /// ambiguous call each make three attempts); every answer is immediate.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn fanout_client_relays_keep_haven_options_across_every_adapter_call() {
-        let relay = ScriptedRelay::start();
-        let answer = std::sync::Arc::new(std::sync::Mutex::new(""));
-        let scripted = std::sync::Arc::clone(&answer);
-        relay.on_publish(move |_| match *scripted.lock().expect("script lock") {
-            "" => Verdict::Keep,
-            text => Verdict::Refuse(text.to_string()),
-        });
-        let manager = RelayManager::new();
-        let transport = manager.fanout_transport();
-        let target = relay.url();
-
-        let accepted = fanned_out(&transport, target).await;
-        assert!(matches!(accepted, FanoutTargetOutcome::Accepted));
-        assert_registered_with_haven_options(&manager, relay.url(), "after an accepted publish")
-            .await;
-
-        *answer.lock().expect("script lock") = "blocked: not here";
-        let refused = fanned_out(&transport, target).await;
-        assert!(matches!(
-            refused,
-            FanoutTargetOutcome::Failed(failure)
-                if failure.kind() == TransportEndpointFailureKind::TerminalRejected
-        ));
-        assert_registered_with_haven_options(&manager, relay.url(), "after a refused publish")
-            .await;
-
-        *answer.lock().expect("script lock") = "error: could not say";
-        let held = manager
-            .client
-            .relay(relay.url())
-            .await
-            .expect("registered by the calls above");
-        let ambiguous = fanned_out(&transport, target).await;
-        assert!(matches!(
-            ambiguous,
-            FanoutTargetOutcome::Failed(failure)
-                if failure.kind() == TransportEndpointFailureKind::PossiblyExposed
-        ));
-        assert_eq!(
-            held.status(),
-            PoolRelayStatus::Terminated,
-            "MDK's client resets a relay after an ambiguous publish; if it no \
-             longer does, the case below stops covering a re-dial",
-        );
-        assert!(
-            manager.client.relay(relay.url()).await.is_err(),
-            "the relay MDK reset must be dropped from the publish pool, not kept \
-             for a dial its termination permit may end",
-        );
-
-        *answer.lock().expect("script lock") = "";
-        let redialled = fanned_out(&transport, target).await;
-        assert!(
-            matches!(redialled, FanoutTargetOutcome::Accepted),
-            "the publish after the disconnect has to dial the relay again",
-        );
-        assert_registered_with_haven_options(&manager, relay.url(), "after the re-dial").await;
-    }
-
-    /// MDK's client publishes on the publish pool's OWN client — the one
-    /// `verified_client` built — not on one of its own: a relay the pool is
-    /// already connected to sees no second socket (Security Rule 16).
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn the_fanout_transport_rides_the_publish_clients_own_socket() {
-        let relay = ScriptedRelay::start();
-        let manager = RelayManager::new();
-        manager
-            .publish_event(
-                &throwaway_note("opens the socket"),
-                &[relay.url().to_string()],
-            )
-            .await
-            .expect("the relay is up");
-        assert!(relay.connections() == 1, "one publish, one socket");
-
-        let outcome = fanned_out(&manager.fanout_transport(), relay.url()).await;
-        assert!(matches!(outcome, FanoutTargetOutcome::Accepted));
-        assert!(
-            relay.published().len() == 2,
-            "both events reached the relay"
-        );
-        assert!(
-            relay.connections() == 1,
-            "the fanout publish opened a socket of its own: MDK's client was \
-             handed some other client than the publish pool's",
-        );
-    }
-
-    /// A fanout publish reaches its target and no other relay the pool holds:
-    /// which relays a device connects to, and when, is what an observer of
-    /// those relays learns. MDK's client connects every relay in the pool
-    /// when it subscribes; its publish must not.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_fanout_publish_dials_its_target_alone() {
-        let bystander = ScriptedRelay::start();
-        let target = ScriptedRelay::start();
-        let manager = RelayManager::new();
-        manager
-            .client
-            .pool()
-            .add_relay(bystander.url(), publish_relay_options())
-            .await
-            .expect("register a relay the pool holds and has not dialled");
-
-        let outcome = fanned_out(&manager.fanout_transport(), target.url()).await;
-        assert!(matches!(outcome, FanoutTargetOutcome::Accepted));
-        assert!(target.connections() == 1, "the target was dialled once");
-        // The pool's own status, which a dial changes before any socket opens:
-        // the relay's connection count alone would miss a dial still in flight.
-        let held = manager
-            .client
-            .relay(bystander.url())
-            .await
-            .expect("still registered");
-        assert_eq!(
-            held.status(),
-            PoolRelayStatus::Initialized,
-            "a fanout publish dialled a relay it was not sent to",
-        );
-        assert!(
-            bystander.connections() == 0 && bystander.offers() == 0,
-            "a fanout publish reached a relay it was not sent to",
-        );
-    }
-
-    /// Why a fanout target is registered `READ | WRITE` here rather than left
-    /// to MDK's client, which would add it write-only: this same client runs
-    /// Haven's targeted fetches, and the pool skips a relay without the read
-    /// flag — the fetch comes back empty, with no error to notice.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_targeted_fetch_on_the_publish_client_needs_the_read_flag() {
-        let relay = ScriptedRelay::start();
-        let stored = throwaway_note("stored on the relay");
-        relay.answer(
-            |_| true,
-            vec![
-                crate::relay::scripted_relay::Frame::Event(stored.clone()),
-                crate::relay::scripted_relay::Frame::Eose,
-            ],
-        );
-        let filter = Filter::new().kind(Kind::TextNote);
-        let relays = [relay.url().to_string()];
-
-        // The control: a relay registered as MDK's client registers one.
-        let write_only = RelayManager::new();
-        write_only
-            .client
-            .add_write_relay(relay.url())
-            .await
-            .expect("register write-only");
-        write_only.client.connect().await;
-        let unread = write_only
-            .client
-            .fetch_events_from(relays.clone(), filter.clone(), Duration::from_secs(30))
-            .await
-            .expect("the pool skips a relay it may not read, without an error");
-        assert!(
-            unread.is_empty(),
-            "the pool read from a write-only relay: the read flag is no longer \
-             what a targeted fetch needs, and this registration's reason is gone",
-        );
-
-        let manager = RelayManager::new();
-        let outcome = fanned_out(&manager.fanout_transport(), relay.url()).await;
-        assert!(matches!(outcome, FanoutTargetOutcome::Accepted));
-        let fetched = manager
-            .fetch_events(filter, &relays, Some(Duration::from_secs(30)))
-            .await
-            .expect("a fetch from a relay the fanout registered");
-        assert!(
-            fetched == [stored],
-            "a targeted fetch after a fanout publish did not return the \
-             relay's event",
-        );
-    }
-
-    /// A relay client that hands the relay one event nobody reads, the reading
-    /// a wedged socket gives, and answers as if it had been accepted.
-    struct LeavesAnEventUnread(Relay);
-
-    #[async_trait::async_trait]
-    impl NostrRelayClient for LeavesAnEventUnread {
-        async fn subscribe(
-            &self,
-            _subscription: transport_nostr_adapter::NostrSubscription,
-        ) -> Result<(), cgka_traits::TransportAdapterError> {
-            Err(cgka_traits::TransportAdapterError::Closed)
-        }
-
-        async fn unsubscribe(
-            &self,
-            _subscription: transport_nostr_adapter::NostrSubscription,
-        ) -> Result<(), cgka_traits::TransportAdapterError> {
-            Err(cgka_traits::TransportAdapterError::Closed)
-        }
-
-        async fn unsubscribe_account(
-            &self,
-            _account_id: &cgka_traits::MemberId,
-        ) -> Result<(), cgka_traits::TransportAdapterError> {
-            Err(cgka_traits::TransportAdapterError::Closed)
-        }
-
-        async fn publish_event(
-            &self,
-            endpoints: &[TransportEndpoint],
-            _event: &transport_nostr_peeler::NostrTransportEvent,
-            _required_acks: usize,
-        ) -> Result<transport_nostr_adapter::NostrPublishOutcome, cgka_traits::TransportAdapterError>
-        {
-            // The connection task gets an empty channel and a fresh
-            // cooperative budget here; nothing after this yields before the
-            // transport's wedge check reads the queue.
-            tokio::task::yield_now().await;
-            self.0
-                .batch_msg(vec![ClientMessage::event(throwaway_note("unread"))])
-                .expect("the pool accepts the send");
-            Ok(transport_nostr_adapter::NostrPublishOutcome::accepted(
-                endpoints.iter().cloned(),
-            ))
-        }
-    }
-
-    /// The wedge check runs after a fanout publish as it does after every
-    /// other send: a target left `Connected` with an event unread is freed, so
-    /// the next publish dials a live socket.
-    ///
-    /// Single-threaded, for the reason
-    /// `the_recovery_terminates_a_real_socket_that_holds_an_unread_message`
-    /// gives: the unread reading is the one the relay client created, not a
-    /// lucky sample.
-    #[tokio::test(flavor = "current_thread")]
-    async fn a_wedged_target_is_freed_after_a_fanout_publish() {
-        let _ = allow_ws_loopback_for_test();
-        let server = LocalRelay::new(RelayBuilder::default());
-        server.run().await.expect("local relay runs");
-        let url = server.url().await.to_string();
-        let target = url.as_str();
-
-        let manager = RelayManager::new();
-        assert!(matches!(
-            fanned_out(&manager.fanout_transport(), target).await,
-            FanoutTargetOutcome::Accepted
-        ));
-        let relay = manager
-            .client
-            .relay(url.as_str())
-            .await
-            .expect("the publish registered the relay");
-        assert_eq!(relay.status(), PoolRelayStatus::Connected);
-
-        let wedging = FanoutTransport {
-            client: manager.client.clone(),
-            relay_client: Arc::new(LeavesAnEventUnread(relay.clone())),
-            gates: FanoutGates::default(),
-            clock: device_clock(),
-            signer: None,
-        };
-        let _ = fanned_out(&wedging, target).await;
-        assert_eq!(
-            relay.status(),
-            PoolRelayStatus::Terminated,
-            "a fanout publish left its target connected with an event unread: \
-             nothing re-dials that socket, and every later publish to the \
-             relay queues behind it",
-        );
-
-        assert!(
-            matches!(
-                fanned_out(&manager.fanout_transport(), target).await,
-                FanoutTargetOutcome::Accepted
-            ),
-            "and the freed target must be one the very next publish reaches",
-        );
-    }
-
-    /// The fast shape of the masking the transport closes. Another publish
-    /// path's socket repair ends the first attempt with no answer while the
-    /// relay holds the event; that path re-dials; MDK's later attempts are
-    /// refused and MDK reports the refusal. No attempt count and no elapsed
-    /// time tells this from three clean refusals — only the relay's own
-    /// answers do.
-    ///
-    /// Possibly exposed in every interleaving: the first attempt is never
-    /// answered, whether or not the re-dial lands before MDK's next attempt.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_refusal_that_follows_a_concurrent_disconnect_is_possibly_exposed() {
-        let relay = ScriptedRelay::start();
-        let stored = Arc::new(tokio::sync::Notify::new());
-        let first = Arc::clone(&stored);
-        let offered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let counter = Arc::clone(&offered);
-        relay.on_publish(move |_| {
-            if counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
-                first.notify_one();
-                Verdict::KeepSilently
-            } else {
-                Verdict::Refuse("blocked: not any more".to_string())
-            }
-        });
-        let manager = RelayManager::new();
-        manager
-            .client
-            .pool()
-            .add_relay(relay.url(), publish_relay_options())
-            .await
-            .expect("register the target");
-        let socket = manager
-            .client
-            .relay(relay.url())
-            .await
-            .expect("the target was just registered");
-        let message = fanout_message();
-
-        let (outcome, ()) = tokio::join!(fanout_publish(&manager, relay.url(), &message), async {
-            // Bounded: a relay that never sees the event must fail the test,
-            // not hang it.
-            tokio::time::timeout(wait_budget(30), stored.notified())
-                .await
-                .expect("the relay stores the first attempt");
-            socket.disconnect();
-            let _ = manager
-                .client
-                .try_connect_relay(relay.url(), wait_budget(30))
-                .await;
-        });
-
-        assert!(
-            relay.published().len() == 1,
-            "the relay stored the first attempt: that is the case",
-        );
-        assert!(
-            matches!(
-                &outcome,
-                FanoutTargetOutcome::Failed(failure)
-                    if failure.kind() == TransportEndpointFailureKind::PossiblyExposed
-            ),
-            "a refusal that followed an unanswered attempt was returned as \
-             proof the relay does not hold the event",
-        );
-    }
-
-    /// "Can never authenticate" is two facts, either of which is enough and
-    /// both of which hold: the publish client has no signer to answer a NIP-42
-    /// challenge with, and is told not to answer one. An answer would sign a
-    /// relay's challenge with the identity key on a socket that carries a
-    /// circle's routing id.
-    #[tokio::test]
-    async fn the_publish_client_holds_no_signer_and_never_authenticates() {
-        let manager = RelayManager::new();
-        assert!(
-            !manager.client.has_signer().await,
-            "the publish client holds a signer: MDK's relay client signs an \
-             unsigned event with it, and the pool answers AUTH with it",
-        );
-        assert!(
-            !manager
-                .client
-                .pool()
-                .state()
-                .is_auto_authentication_enabled(),
-            "the publish client would answer a NIP-42 challenge the day it \
-             held a signer",
-        );
-    }
-
-    /// One MDK relay client per manager, however many transports are taken:
-    /// its publish-relay bookkeeping and its lifecycle lock are per instance.
-    #[tokio::test]
-    async fn every_fanout_transport_of_a_manager_shares_one_mdk_relay_client() {
-        let manager = RelayManager::new();
-        let (first, second) = (manager.fanout_transport(), manager.fanout_transport());
-        assert!(
-            Arc::ptr_eq(&first.relay_client, &second.relay_client),
-            "each fanout_transport() built an MDK relay client of its own",
-        );
-    }
-
-    /// A relay the pool already holds is found, not registered again: the
-    /// registration takes the pool's write lock, which waits behind a publish
-    /// that is still waiting for its `OK`.
-    #[tokio::test(flavor = "current_thread")]
-    async fn a_relay_the_pool_already_holds_is_not_registered_again() {
-        let relay = ScriptedRelay::start();
-        let relays = [relay.url().to_string()];
-        let manager = RelayManager::new();
-        let registrations = |lines: Vec<String>| {
-            lines
-                .iter()
-                .filter(|line| line.starts_with("[RelayManager] add_relay "))
-                .count()
-        };
-
-        let first = crate::test_log::capture_log_lines(async {
-            manager
-                .publish_event(&throwaway_note("registers the relay"), &relays)
-                .await
-                .expect("the relay is up");
-        })
-        .await;
-        assert!(registrations(first) == 1, "the first publish registers it");
-
-        let second = crate::test_log::capture_log_lines(async {
-            manager
-                .publish_event(&throwaway_note("finds it registered"), &relays)
-                .await
-                .expect("the relay is still up");
-        })
-        .await;
-        assert!(
-            registrations(second) == 0,
-            "a relay the pool already held was registered again",
-        );
-    }
-
-    /// The same holds for the two other paths that register relays: a
-    /// catch-up page or a fire-and-forget publish to a relay the pool holds
-    /// takes no write lock, so it never waits behind a send that is waiting
-    /// for its `OK` — and never makes the readers behind it wait either, MDK's
-    /// next fanout attempt among them.
-    ///
-    /// The silent send holds the pool's read lock for the pool's whole `OK`
-    /// wait (10 s). Each path must finish while it is still waiting; the red
-    /// outcome is the send finishing first, so the wait is only paid then.
-    #[tokio::test(flavor = "current_thread")]
-    async fn no_path_registers_a_held_relay_behind_a_send_awaiting_its_ok() {
-        let _ = allow_ws_loopback_for_test();
-        let relay = ScriptedRelay::start();
-        relay.on_publish(|event| {
-            if event.content == "never answered" {
-                Verdict::KeepSilently
-            } else {
-                Verdict::Keep
-            }
-        });
-        let relays = [relay.url().to_string()];
-        let manager = RelayManager::new();
-        manager
-            .publish_event(&throwaway_note("registers the relay"), &relays)
-            .await
-            .expect("the relay is up");
-        let held = manager
-            .client
-            .relay(relay.url())
-            .await
-            .expect("the publish registered the relay");
-
-        let silent = throwaway_note("never answered");
-        let waiting = manager.client.send_event_to([relay.url()], &silent);
-        tokio::pin!(waiting);
-
-        let fetched = tokio::select! {
-            biased;
-            _ = &mut waiting => None,
-            page = manager.fetch_events_per_relay(
-                Filter::new().kind(Kind::TextNote).limit(1),
-                &relays,
-            ) => Some(page),
-        };
-        assert!(
-            fetched.is_some_and(|page| page.is_ok_and(|outcomes| outcomes[0].responded)),
-            "a per-relay fetch from a relay the pool holds waited behind a send \
-             that was waiting for its OK",
-        );
-
-        let mut notifications = held.notifications();
-        let backgrounded = throwaway_note("sent from the background path");
-        let backgrounded_id = backgrounded.id;
-        manager
-            .publish_event_background(backgrounded, &relays)
-            .expect("the fire-and-forget path validates its urls");
-        let acked = tokio::select! {
-            biased;
-            _ = &mut waiting => false,
-            acked = await_ok_for(&mut notifications, backgrounded_id, wait_budget(30)) => acked,
-        };
-        assert!(
-            acked,
-            "a background publish to a relay the pool holds waited behind a \
-             send that was waiting for its OK",
-        );
-    }
-
-    /// A relay client that does to the pool what MDK's does when the target
-    /// appears between its check and its add (`sdk_client.rs` 1161-1169): adds
-    /// it as a write relay through the SDK, which ORs `PING` onto the relay
-    /// the pool already holds.
-    struct AddsItsTargetAgain(Client);
-
-    #[async_trait::async_trait]
-    impl NostrRelayClient for AddsItsTargetAgain {
-        async fn subscribe(
-            &self,
-            _: transport_nostr_adapter::NostrSubscription,
-        ) -> Result<(), cgka_traits::TransportAdapterError> {
-            Err(cgka_traits::TransportAdapterError::Closed)
-        }
-
-        async fn unsubscribe(
-            &self,
-            _: transport_nostr_adapter::NostrSubscription,
-        ) -> Result<(), cgka_traits::TransportAdapterError> {
-            Err(cgka_traits::TransportAdapterError::Closed)
-        }
-
-        async fn unsubscribe_account(
-            &self,
-            _: &cgka_traits::MemberId,
-        ) -> Result<(), cgka_traits::TransportAdapterError> {
-            Err(cgka_traits::TransportAdapterError::Closed)
-        }
-
-        async fn publish_event(
-            &self,
-            endpoints: &[TransportEndpoint],
-            _event: &transport_nostr_peeler::NostrTransportEvent,
-            _required_acks: usize,
-        ) -> Result<transport_nostr_adapter::NostrPublishOutcome, cgka_traits::TransportAdapterError>
-        {
-            for endpoint in endpoints {
-                self.0
-                    .add_write_relay(endpoint.as_str())
-                    .await
-                    .expect("the SDK takes a second add of a held relay");
-            }
-            Ok(transport_nostr_adapter::NostrPublishOutcome::accepted(
-                endpoints.iter().cloned(),
-            ))
-        }
-    }
-
-    /// No fanout call leaves its target with the keepalive: a publish-pool
-    /// relay that pings holds a NAT binding and the radio for nothing.
-    #[tokio::test]
-    async fn a_fanout_publish_never_leaves_its_target_pinging() {
-        let _ = allow_ws_loopback_for_test();
-        let relay = ScriptedRelay::start();
-        let manager = RelayManager::new();
-        let racing = FanoutTransport {
-            client: manager.client.clone(),
-            relay_client: Arc::new(AddsItsTargetAgain(manager.client.clone())),
-            gates: FanoutGates::default(),
-            clock: device_clock(),
-            signer: None,
-        };
-        let _ = fanned_out(&racing, relay.url()).await;
-        let held = manager
-            .client
-            .relay(relay.url())
-            .await
-            .expect("the publish registered the relay");
-        assert!(
-            held.flags().has_write() && held.flags().has_read(),
-            "premise: the target is still a relay this pool reads and writes",
-        );
-        assert!(
-            !held.flags().has_ping(),
-            "a fanout publish left its target with the keepalive on",
-        );
-    }
-
-    /// A target Haven's relay policy refuses is never registered, so never
-    /// dialled, however its scheme is spelled; the publish comes back not
-    /// exposed. The routing entry it comes from is another client's to write.
-    #[tokio::test]
-    async fn a_plaintext_fanout_target_is_never_dialled_however_it_is_spelled() {
-        let manager = RelayManager::new();
-        let transport = manager.fanout_transport();
-        for target in [
-            "ws://relay.example",
-            "WS://relay.example",
-            "ws:relay.example",
-            " ws://relay.example",
-            "https://relay.example",
-            "not a relay",
-        ] {
-            let outcome = fanned_out(&transport, target).await;
-            assert!(
-                matches!(
-                    &outcome,
-                    FanoutTargetOutcome::Failed(failure)
-                        if failure.kind() == TransportEndpointFailureKind::NotExposed
-                            && failure.rejection_category().is_none()
-                ),
-                "a target Haven refused to dial has to come back as not exposed: \
-                 nothing left the device, and a row that could only say \
-                 \"possibly exposed\" could never end",
-            );
-            assert!(
-                manager.client.relays().await.is_empty(),
-                "a target Haven refuses was registered in the publish pool, \
-                 which is what gets it dialled",
-            );
-        }
-    }
 
     /// Scales the wall-clock budget of the relay-backed waits below, as the
     /// `*_e2e` targets do. Each budget bounds how long a TRANSITION may take,
@@ -5785,37 +4294,6 @@ mod tests {
             .filter(|s| *s >= 1)
             .unwrap_or(1);
         Duration::from_secs(base_secs * scale)
-    }
-
-    /// The next relay status transition broadcast on `notifications`, or `None`
-    /// if the budget expires first. Panics if the channel closes, which is a
-    /// dropped relay handle rather than an answer about the relay.
-    ///
-    /// Event-driven on purpose: polling `status()` could both miss a transition
-    /// and pass on a lucky sample.
-    async fn next_relay_status(
-        notifications: &mut tokio::sync::broadcast::Receiver<RelayNotification>,
-        budget: Duration,
-    ) -> Option<nostr_sdk::prelude::RelayStatus> {
-        tokio::time::timeout(budget, async {
-            loop {
-                match notifications.recv().await {
-                    Ok(RelayNotification::RelayStatus { status }) => return status,
-                    // Any other notification — and an overrun, which means
-                    // messages were SKIPPED, not that the relay stood still.
-                    // Giving up on an overrun would turn a busy machine into a
-                    // `None` nobody can tell apart from a timeout.
-                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => panic!(
-                        "the relay's notification channel closed before any \
-                         status transition; the relay handle was dropped, so \
-                         this test cannot observe what it is asserting",
-                    ),
-                }
-            }
-        })
-        .await
-        .ok()
     }
 
     /// A loopback port that was free at the instant it was returned.
@@ -5884,847 +4362,11 @@ mod tests {
         }
     }
 
-    /// Refuses every REQ that names `0` as an author, so ONE relay can serve
-    /// both the ordinary `EOSE` read path and the `CLOSED` one.
-    #[derive(Debug)]
-    struct RefuseAuthor(PublicKey);
-
-    impl QueryPolicy for RefuseAuthor {
-        fn admit_query<'a>(
-            &'a self,
-            query: &'a Filter,
-            _addr: &'a std::net::SocketAddr,
-        ) -> BoxedFuture<'a, PolicyResult> {
-            Box::pin(async move {
-                if query
-                    .authors
-                    .as_ref()
-                    .is_some_and(|authors| authors.contains(&self.0))
-                {
-                    PolicyResult::Reject("author not served here".to_string())
-                } else {
-                    PolicyResult::Accept
-                }
-            })
-        }
-    }
-
     /// A signed note nobody reads, for driving one publish.
     fn throwaway_note(content: &str) -> Event {
         nostr::prelude::EventBuilder::new(Kind::TextNote, content)
-            .sign_with_keys(&nostr::prelude::Keys::generate())
+            .finalize(&nostr::prelude::Keys::generate())
             .expect("sign")
-    }
-
-    /// The socket a burst leaves behind must close itself, and the next burst
-    /// must bring it back.
-    ///
-    /// ~60–70 s of wall clock by construction: the pool's idle poll is a
-    /// one-minute crate constant evaluated inside the live connection task, so
-    /// no clock trick reaches it against a real socket. The wait is bounded and
-    /// event-driven, so a build whose socket never sleeps fails at the budget
-    /// rather than hanging.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn the_publish_socket_sleeps_after_a_burst_and_wakes_for_the_next() {
-        let _ = allow_ws_loopback_for_test();
-        let server = LocalRelay::new(RelayBuilder::default());
-        server.run().await.expect("local relay runs");
-        let url = server.url().await.to_string();
-
-        let manager = RelayManager::new();
-        assert!(manager
-            .publish_event(&throwaway_note("burst one"), std::slice::from_ref(&url))
-            .await
-            .expect("the first burst reaches the relay")
-            .is_success(),);
-
-        let relay = manager
-            .client
-            .relay(url.as_str())
-            .await
-            .expect("the publish added the relay to the pool");
-        let mut notifications = relay.notifications();
-        assert_eq!(
-            relay.queue(),
-            0,
-            "a finished burst leaves nothing unsent, so the wedge check cannot \
-             fire inside the burst model and never races the idle monitor for \
-             this socket",
-        );
-
-        assert_eq!(
-            next_relay_status(&mut notifications, wait_budget(180)).await,
-            Some(nostr_sdk::prelude::RelayStatus::Sleeping),
-            "an idle publish socket must close itself; with nothing else \
-             happening, the only transition after a finished burst is to sleep",
-        );
-
-        assert!(
-            manager
-                .publish_event(&throwaway_note("burst two"), &[url])
-                .await
-                .expect("the second burst reaches the relay")
-                .is_success(),
-            "a sleeping socket must be woken by the next publish, inside that \
-             publish's own wake",
-        );
-        assert!(relay.is_connected(), "the woken relay is connected again");
-        assert_eq!(
-            relay.queue(),
-            0,
-            "the woken socket sent what it was given, so the wake costs one \
-             handshake and no teardown",
-        );
-    }
-
-    /// `reconnect(false)`: a dropped publish socket goes straight to
-    /// `Terminated` and stays there.
-    ///
-    /// With reconnection on it would go `Disconnected` and retry every 10–60 s
-    /// forever — and never reach `Sleeping`, because the idle monitor lives
-    /// inside the connection task. The second half proves the option cannot
-    /// strand a later publish (a commit, a welcome): every send path re-drives
-    /// `add_relays_and_connect`, and `try_connect_relay` connects from
-    /// `Terminated`.
-    ///
-    /// Single-threaded on purpose, which HIDES an upstream defect rather than
-    /// fixing it. The pool announces `Terminated`
-    /// (`nostr-relay-pool-0.44.3 inner.rs:600`) BEFORE its connection task
-    /// clears the flag `spawn_connection_task` checks (`inner.rs:510-513` vs
-    /// `:609`), so a socket connected inside that window is silently dropped
-    /// and the relay left `Connected` with no task — every later send then
-    /// queues into a channel nobody reads. Nothing between those two lines
-    /// yields, so one thread cannot interleave them. A multi-threaded runtime
-    /// can: this body stranded ~2% of runs under CPU oversubscription (24-way,
-    /// 1127 runs), each one reporting `Connected` at the failed publish. Treat
-    /// that rate as harness-specific — a 16-worker run on 2 cores reproduced it
-    /// 0 times in 3000, which is consistent with a window of tens of ns rather
-    /// than evidence against it. The app's runtime IS multi-threaded
-    /// (`flutter_rust_bridge`'s `tokio::runtime::Runtime::new`), so this is a
-    /// product exposure, not a loopback artefact. It is mitigated on the
-    /// publish path by `terminate_wedged_socket`, which frees exactly that
-    /// socket at the tail of every attempt; this body is the ordering that
-    /// reaches it. The READ paths share the pool and are NOT mitigated.
-    #[tokio::test(flavor = "current_thread")]
-    async fn a_dropped_publish_socket_does_not_reconnect_on_its_own() {
-        let _ = allow_ws_loopback_for_test();
-        let server = LocalRelay::new(RelayBuilder::default());
-        server.run().await.expect("local relay runs");
-        let door = CuttableDoor::in_front_of(&server).await;
-        let url = door.url.clone();
-
-        let manager = RelayManager::new();
-        assert!(manager
-            .publish_event(
-                &throwaway_note("before the drop"),
-                std::slice::from_ref(&url)
-            )
-            .await
-            .expect("the relay is up")
-            .is_success(),);
-
-        let relay = manager
-            .client
-            .relay(url.as_str())
-            .await
-            .expect("the publish added the relay to the pool");
-        let mut notifications = relay.notifications();
-        door.cut().await;
-
-        assert_eq!(
-            next_relay_status(&mut notifications, wait_budget(30)).await,
-            Some(nostr_sdk::RelayStatus::Terminated),
-            "a dropped publish socket must terminate, not enter a retry loop \
-             that wakes the radio every 10-60 s for a relay nobody is \
-             publishing to",
-        );
-
-        assert!(
-            manager
-                .publish_event(&throwaway_note("after the drop"), &[url])
-                .await
-                .expect("the next publish reconnects")
-                .is_success(),
-            "reconnect(false) must never strand a later publish: the send path \
-             reconnects from Terminated inside its own attempt",
-        );
-    }
-
-    // ------------------------------------------------------------------
-    // The wedged publish socket.
-    //
-    // `nostr-relay-pool` drops a live socket when a handshake finishes in the
-    // instant a terminating connection task has announced its exit but not yet
-    // cleared the flag the spawn gates on, and leaves the relay `Connected`
-    // with no task: a status the pool will never re-dial, that accepts sends,
-    // and that writes none of them. One such relay in the publish pool swallows
-    // every location, commit and welcome aimed at it for the life of the
-    // process, with no error anywhere — see `terminate_wedged_socket`.
-    //
-    // The state CANNOT be built against a real pool in-process: it needs the
-    // pool's connection task interleaved between `inner.rs:600` (it announces
-    // `Terminated`) and `:609` (it clears the flag), and nothing between those
-    // two statements yields, so one thread cannot interleave them and a
-    // multi-threaded runtime cannot be made to on demand. So the recovery is
-    // driven through the real ladder against a modelled socket, the two
-    // readings the model stands on are measured separately on a real one
-    // (`a_real_publish_socket_reads_empty_until_nothing_is_reading_it`,
-    // `a_relay_that_took_the_publish_and_went_silent_keeps_its_socket`), and
-    // what the recovery DOES with those readings is measured on a real one too
-    // (`the_recovery_terminates_a_real_socket_that_holds_an_unread_message`).
-    //
-    // A proxy that stops READING client -> relay reaches the same two readings
-    // through TCP backpressure, and was rejected rather than written: pushing
-    // until `queue() > 0` proves nothing (the channel is 1024 deep and
-    // `batch_msg` is a `try_send`, so any push loop outruns a healthy writer),
-    // and the one shape that IS stable — a single message larger than every
-    // buffer between the pool and the proxy, which blocks the writer in
-    // `send_ws_msgs` — rests on this host's `tcp_wmem` ceiling and on
-    // tungstenite's unbounded write buffer, against `WEBSOCKET_TX_TIMEOUT`'s
-    // 10 s. It would observe the same status transition the test above already
-    // observes, on machine properties no test here can read.
-    // ------------------------------------------------------------------
-
-    /// Which sockets the wedge check touches, over every status the pool can
-    /// report. Both halves are promises, and they pull in opposite directions:
-    /// a wedged socket MUST be freed, or the pool swallows events until the
-    /// process restarts, and nothing else may be, because every needless
-    /// termination is a handshake the next publish pays for in radio time.
-    ///
-    /// The expectations are written out rather than recomputed from the
-    /// predicate, so the test states the intent instead of restating the code.
-    #[test]
-    fn only_a_connected_socket_holding_an_unread_message_is_freed() {
-        let cases = [
-            // The wedge: connected, and our bytes never left.
-            (PoolRelayStatus::Connected, 1usize, true),
-            (PoolRelayStatus::Connected, 9, true),
-            // Connected and empty — the shape of every healthy publish, and of
-            // a relay that took the event and answered slowly or not at all.
-            (PoolRelayStatus::Connected, 0, false),
-            // A task is still running towards a dialable status by itself.
-            (PoolRelayStatus::Pending, 1, false),
-            (PoolRelayStatus::Connecting, 1, false),
-            (PoolRelayStatus::Disconnected, 1, false),
-            // Already dialable: the next attempt reconnects without help.
-            (PoolRelayStatus::Initialized, 1, false),
-            (PoolRelayStatus::Terminated, 1, false),
-            (PoolRelayStatus::Sleeping, 1, false),
-            // Banned is the pool's refusal, never ours to overturn.
-            (PoolRelayStatus::Banned, 1, false),
-        ];
-
-        for (status, unsent, expected) in cases {
-            let terminated = std::cell::Cell::new(false);
-            let freed = terminate_wedged_socket(status, unsent, || terminated.set(true));
-            assert_eq!(
-                freed, expected,
-                "{status} with {unsent} unread message(s): freed={freed}, \
-                 expected={expected}",
-            );
-            assert_eq!(
-                terminated.get(),
-                expected,
-                "{status} with {unsent} unread message(s) must {} terminate \
-                 the socket",
-                if expected { "" } else { "not" },
-            );
-        }
-
-        let covered: std::collections::HashSet<PoolRelayStatus> =
-            cases.iter().map(|(status, ..)| *status).collect();
-        assert_eq!(
-            covered.len(),
-            8,
-            "every status the pool can report has to be decided here, or a \
-             status nobody thought about decides itself: {covered:?}",
-        );
-    }
-
-    /// One publish target's socket, modelling the three upstream rules that
-    /// decide whether a publish reaches a relay: the pool re-dials only from a
-    /// status `can_connect()` accepts (`status.rs:120-122`), a send is accepted
-    /// whenever the status is `Connected` (`ensure_operational`,
-    /// `inner.rs:238-274`), and a socket whose connection task was dropped
-    /// keeps what it is handed in its channel instead of writing it
-    /// (`inner.rs:74`, `:510-513`).
-    struct FakeSocket {
-        status: std::cell::Cell<PoolRelayStatus>,
-        /// Messages handed to the socket that nothing has read.
-        unsent: std::cell::Cell<usize>,
-        /// Whether a connection task is draining the outbound channel.
-        reading: std::cell::Cell<bool>,
-        /// Whether the relay behind the socket answers what it receives.
-        answers: std::cell::Cell<bool>,
-        dials: std::cell::Cell<u32>,
-        terminations: std::cell::Cell<u32>,
-    }
-
-    impl FakeSocket {
-        /// A socket the pool left `Connected` with no connection task.
-        fn wedged() -> Self {
-            Self {
-                status: std::cell::Cell::new(PoolRelayStatus::Connected),
-                unsent: std::cell::Cell::new(0),
-                reading: std::cell::Cell::new(false),
-                answers: std::cell::Cell::new(true),
-                dials: std::cell::Cell::new(0),
-                terminations: std::cell::Cell::new(0),
-            }
-        }
-
-        /// A live socket to a relay that never answers: it reads every byte
-        /// Haven hands it and returns no `OK` — a slow relay, or one whose
-        /// answer is lost on the way back.
-        fn silent() -> Self {
-            let socket = Self::wedged();
-            socket.reading.set(true);
-            socket.answers.set(false);
-            socket
-        }
-
-        /// What [`RelayManager::add_relays_and_connect`] does to this socket
-        /// before a send: a handshake, but only from a status the pool will
-        /// dial.
-        fn dial(&self) {
-            if matches!(
-                self.status.get(),
-                PoolRelayStatus::Initialized
-                    | PoolRelayStatus::Terminated
-                    | PoolRelayStatus::Sleeping
-            ) {
-                self.dials.set(self.dials.get() + 1);
-                self.status.set(PoolRelayStatus::Connected);
-                self.reading.set(true);
-            }
-        }
-
-        /// Offers one event; `true` when the relay acknowledged it. A reading
-        /// socket drains its whole backlog, which is what the pool's connection
-        /// task does with the channel it inherits.
-        fn offer_event(&self) -> bool {
-            if self.status.get() != PoolRelayStatus::Connected {
-                return false;
-            }
-            if self.reading.get() {
-                self.unsent.set(0);
-                return self.answers.get();
-            }
-            self.unsent.set(self.unsent.get() + 1);
-            false
-        }
-
-        /// `Relay::disconnect`: the socket goes, the channel's contents stay.
-        fn terminate(&self) {
-            self.terminations.set(self.terminations.get() + 1);
-            self.status.set(PoolRelayStatus::Terminated);
-            self.reading.set(false);
-        }
-
-        /// ONE publish attempt, in the order the production attempt runs it:
-        /// connect, send, then free the socket if it turned out to be wedged.
-        fn publish_attempt(&self) -> PublishResult {
-            self.dial();
-            let acked = self.offer_event();
-            terminate_wedged_socket(self.status.get(), self.unsent.get(), || self.terminate());
-            dummy_publish_result(acked)
-        }
-    }
-
-    /// A target wedged on the first attempt is freed, and the SAME publish
-    /// lands on the next one.
-    ///
-    /// This is the whole point of the mitigation: a welcome or a relay-removal
-    /// scrub is lost for good if the ladder gives up (Security Rule 13),
-    /// and before this every attempt after the first queued into the same dead
-    /// channel — three attempts, ~49 s of timeouts, zero bytes sent.
-    #[tokio::test]
-    async fn a_wedged_publish_target_is_freed_so_the_next_attempt_lands() {
-        let socket = FakeSocket::wedged();
-
-        let result = publish_with_retry(
-            MAX_PUBLISH_ATTEMPTS,
-            Duration::ZERO,
-            || 0,
-            |_| {
-                let outcome = socket.publish_attempt();
-                async move { Ok(outcome) }
-            },
-        )
-        .await;
-
-        assert!(
-            result
-                .expect("the freed socket carries the retry")
-                .is_success(),
-            "a wedged relay must cost ONE publish attempt, not every publish \
-             for the life of the process",
-        );
-        assert_eq!(
-            socket.terminations.get(),
-            1,
-            "freed once, on the attempt that found it wedged",
-        );
-        assert_eq!(
-            socket.dials.get(),
-            1,
-            "the worst case is ONE extra handshake per wedged target per \
-             publish: the dial the freed socket needs to send at all",
-        );
-    }
-
-    /// A relay that TOOK the publish and stayed silent keeps its socket, for
-    /// the whole ladder.
-    ///
-    /// The power promise, and the reason the trigger reads the unsent count
-    /// rather than "this relay did not acknowledge": a slow relay is
-    /// indistinguishable from a silent one inside the ack window, and tearing
-    /// it down would buy a fresh handshake on every publish — exactly the radio
-    /// work `publish_relay_options` exists to remove.
-    #[tokio::test]
-    async fn a_silent_target_that_took_the_publish_keeps_its_socket() {
-        let socket = FakeSocket::silent();
-
-        let result = publish_with_retry(
-            MAX_PUBLISH_ATTEMPTS,
-            Duration::ZERO,
-            || 0,
-            |_| {
-                let outcome = socket.publish_attempt();
-                async move { Ok(outcome) }
-            },
-        )
-        .await;
-
-        assert!(
-            matches!(result, Err(RelayError::AllRelaysFailed)),
-            "nothing acknowledged, so the publish still fails: {result:?}",
-        );
-        assert_eq!(
-            socket.terminations.get(),
-            0,
-            "a socket that sent what it was given is never torn down, however \
-             the publish ended",
-        );
-        assert_eq!(
-            socket.dials.get(),
-            0,
-            "and not one extra handshake is paid for across the full ladder",
-        );
-    }
-
-    /// On the LOCATION path a wedged target costs exactly one sample, and the
-    /// next sample lands.
-    ///
-    /// [`LOCATION_PUBLISH_ATTEMPTS`] is 1, so the recovery has no attempt of
-    /// its own to be rescued by: the sample that met the wedge is gone, and
-    /// what the user is promised is that the wedge does not outlive it — the
-    /// difference between one missing fix and a peer who never moves again
-    /// until the app restarts. Two successive single-attempt publishes over one
-    /// socket are exactly that promise, and the only place it is observable.
-    #[tokio::test]
-    async fn a_wedged_location_target_costs_one_sample_and_the_next_lands() {
-        let socket = FakeSocket::wedged();
-        let sample = || {
-            publish_with_retry(
-                LOCATION_PUBLISH_ATTEMPTS,
-                Duration::ZERO,
-                || 0,
-                |_| {
-                    let outcome = socket.publish_attempt();
-                    async move { Ok(outcome) }
-                },
-            )
-        };
-
-        let lost = sample().await;
-        assert!(
-            matches!(lost, Err(RelayError::AllRelaysFailed)),
-            "the one attempt queued into the wedged socket, so this sample is \
-             lost whatever the recovery does: {lost:?}",
-        );
-
-        assert!(
-            sample()
-                .await
-                .expect("the freed socket carries the next sample")
-                .is_success(),
-            "the NEXT sample must land: with one attempt per publish, a wedge \
-             that survives the publish that found it swallows every location \
-             this device sends to that relay for the life of the process",
-        );
-        assert_eq!(
-            socket.terminations.get(),
-            1,
-            "freed once, by the sample that found it wedged",
-        );
-        assert_eq!(
-            socket.dials.get(),
-            1,
-            "and the second sample pays the one handshake that costs",
-        );
-    }
-
-    /// The two readings the wedge check is built on, taken from a REAL pool
-    /// socket in both directions.
-    ///
-    /// `Relay::queue()` counts the messages Haven handed the socket that its
-    /// connection task has not read (`inner.rs:102-104` over the channel at
-    /// `:74`), and the whole mitigation rests on that being zero exactly when
-    /// the bytes left. Measured here after a publish the relay acknowledged,
-    /// and after a send into a relay with no connection task at all — the
-    /// second being the reading a wedged socket gives, on a relay the pool
-    /// still accepts sends for.
-    ///
-    /// Single-threaded, and no await between the send and the reading, so no
-    /// other task can run in between: the count is what the pool holds rather
-    /// than a lucky sample.
-    #[tokio::test(flavor = "current_thread")]
-    async fn a_real_publish_socket_reads_empty_until_nothing_is_reading_it() {
-        let _ = allow_ws_loopback_for_test();
-        let server = LocalRelay::new(RelayBuilder::default());
-        server.run().await.expect("local relay runs");
-        let url = server.url().await.to_string();
-
-        let manager = RelayManager::new();
-        assert!(manager
-            .publish_event(&throwaway_note("acknowledged"), std::slice::from_ref(&url))
-            .await
-            .expect("the relay is up")
-            .is_success(),);
-
-        let relay = manager
-            .client
-            .relay(url.as_str())
-            .await
-            .expect("the publish added the relay to the pool");
-        assert_eq!(relay.status(), PoolRelayStatus::Connected);
-        assert_eq!(
-            relay.queue(),
-            0,
-            "a relay that acknowledged the publish read every byte of it",
-        );
-        assert!(
-            !terminate_wedged_socket(relay.status(), relay.queue(), || panic!(
-                "a socket that sent what it was given must never be terminated"
-            )),
-            "the shape every healthy publish leaves behind must not be read as \
-             a wedge, or the pool re-handshakes on every send",
-        );
-
-        // Take the connection task away, then hand the socket another event:
-        // `ensure_operational` still accepts it (it gates on a success rate,
-        // not on the status), and nothing is left to read it.
-        relay.disconnect();
-        relay
-            .batch_msg(vec![ClientMessage::event(throwaway_note("unread"))])
-            .expect("the pool accepts a send it has nobody to write");
-        assert_eq!(
-            relay.queue(),
-            1,
-            "an unread message is what a socket with no reader looks like",
-        );
-        assert!(
-            terminate_wedged_socket(PoolRelayStatus::Connected, relay.queue(), || {}),
-            "that reading, on the `Connected` status the upstream race leaves \
-             behind, is the wedge the check has to recognise",
-        );
-    }
-
-    /// What the recovery DOES to a real pool socket it finds `Connected`
-    /// holding an unread message: it terminates it, and the next publish dials
-    /// a live one.
-    ///
-    /// The predicate's table above says which readings mean "wedged"; this says
-    /// that `recover_wedged_publish_sockets` acts on them — the one link a
-    /// modelled socket cannot make, because the thing being pinned is that the
-    /// closure it hands the predicate really is the pool's `disconnect`. A
-    /// mitigation whose closure did nothing would leave every reading below
-    /// unchanged and every other test in this file green.
-    ///
-    /// Single-threaded, and the reading the recovery takes is the one the
-    /// `batch_msg` two lines above it created: `yield_now` hands the connection
-    /// task an empty channel and a fresh cooperative budget, and nothing
-    /// between there and the recovery's own `client.relay()` (one uncontended
-    /// read lock) can return `Pending`, so on one thread nothing else runs in
-    /// between. The message is therefore unread for the same reason a wedged
-    /// socket's is — nothing is reading it — rather than by a lucky sample.
-    #[tokio::test(flavor = "current_thread")]
-    async fn the_recovery_terminates_a_real_socket_that_holds_an_unread_message() {
-        let _ = allow_ws_loopback_for_test();
-        let server = LocalRelay::new(RelayBuilder::default());
-        server.run().await.expect("local relay runs");
-        let url = server.url().await.to_string();
-        let relay_urls = vec![RelayUrl::parse(&url).expect("loopback url")];
-
-        let manager = RelayManager::new();
-        assert!(manager
-            .publish_event(
-                &throwaway_note("before the wedge"),
-                std::slice::from_ref(&url)
-            )
-            .await
-            .expect("the relay is up")
-            .is_success(),);
-
-        let relay = manager
-            .client
-            .relay(url.as_str())
-            .await
-            .expect("the publish added the relay to the pool");
-        tokio::task::yield_now().await;
-        assert_eq!(relay.status(), PoolRelayStatus::Connected);
-        assert_eq!(relay.queue(), 0, "the finished publish left nothing unsent");
-
-        relay
-            .batch_msg(vec![ClientMessage::event(throwaway_note("unread"))])
-            .expect("the pool accepts the send");
-        assert_eq!(relay.queue(), 1);
-        recover_wedged_publish_sockets(&manager.client, &relay_urls).await;
-
-        assert_eq!(
-            relay.status(),
-            PoolRelayStatus::Terminated,
-            "the recovery has to FREE the socket, not merely recognise it: a \
-             relay left `Connected` here is one the pool will never re-dial and \
-             will keep accepting sends it cannot write",
-        );
-        assert_eq!(
-            relay.queue(),
-            1,
-            "what was already queued is not recovered — the event is lost and \
-             only the socket comes back, which is why the ladder's next attempt \
-             is what lands it",
-        );
-        assert!(
-            manager.client.relay(url.as_str()).await.is_err(),
-            "the freed relay must be dropped from the pool: a wedge has no \
-             connection task, so the disconnect left a permit that would end \
-             the next dial of this same object",
-        );
-        assert!(
-            manager
-                .publish_event(&throwaway_note("after the wedge"), &[url])
-                .await
-                .expect("the next publish reconnects")
-                .is_success(),
-            "and freeing it must leave a target the very next publish reaches, \
-             or the recovery trades a silent wedge for a dead relay",
-        );
-    }
-
-    // ------------------------------------------------------------------
-    // A relay Haven disconnects is dropped, never dialled again.
-    //
-    // `disconnect` on a relay with no connection task stores a termination
-    // permit, and the next dial of that object consumes it: `TerminationRequest`,
-    // the status left `Connecting`, and every later dial a no-op while sends
-    // queue into a channel nobody reads. Each test below leaves a relay with no
-    // task in the state one product path does, has that path disconnect it, and
-    // requires the next send to land.
-    // ------------------------------------------------------------------
-
-    /// A local relay and a manager that has not touched it yet.
-    async fn local_relay_and_manager() -> (LocalRelay, String, RelayManager) {
-        let _ = allow_ws_loopback_for_test();
-        let server = LocalRelay::new(RelayBuilder::default());
-        server.run().await.expect("local relay runs");
-        let url = server.url().await.to_string();
-        (server, url, RelayManager::new())
-    }
-
-    /// Registers `url` and drops its first dial after one poll, as a send
-    /// cut short by its caller's bound does: `Connecting`, with no task.
-    ///
-    /// One poll on a single thread: the pool's locks are uncontended and the
-    /// admission policy is ready at once, while the handshake needs the server,
-    /// which cannot run until this returns.
-    async fn strand_mid_dial(manager: &RelayManager, url: &str) {
-        use futures::FutureExt;
-        let relay_url = RelayUrl::parse(url).expect("loopback url");
-        RelayManager::register_publish_relays(&manager.client, &[relay_url]).await;
-        assert!(
-            manager
-                .client
-                .try_connect_relay(url, CONNECTION_TIMEOUT)
-                .now_or_never()
-                .is_none(),
-            "the dial finished in one poll, so nothing was cut short",
-        );
-        assert_eq!(
-            manager
-                .client
-                .relay(url)
-                .await
-                .expect("registered")
-                .status(),
-            PoolRelayStatus::Connecting,
-        );
-    }
-
-    /// Whether the pool's relay at `url` is connected now.
-    async fn pool_relay_connected(manager: &RelayManager, url: &str) -> bool {
-        manager
-            .client
-            .relay(url)
-            .await
-            .is_ok_and(|relay| relay.is_connected())
-    }
-
-    /// A relay the pool holds but never dialled is `Initialized`, with no task,
-    /// and `disconnect` and `try_connect` take the same branches on it as on a
-    /// `Sleeping` one. The pool must also stay usable across shutdown after
-    /// shutdown: by the fanout, by a plain publish and by a NIP-77 pass.
-    #[tokio::test(flavor = "current_thread")]
-    async fn a_relay_registered_but_never_dialled_is_reachable_after_shutdown() {
-        let (_server, url, manager) = local_relay_and_manager().await;
-        let relay_url = RelayUrl::parse(&url).expect("loopback url");
-        RelayManager::register_publish_relays(&manager.client, &[relay_url]).await;
-        assert_eq!(
-            manager
-                .client
-                .relay(url.as_str())
-                .await
-                .expect("registered")
-                .status(),
-            PoolRelayStatus::Initialized,
-        );
-
-        manager.shutdown().await;
-        assert!(
-            matches!(
-                fanout_publish(&manager, &url, &fanout_message()).await,
-                FanoutTargetOutcome::Accepted
-            ),
-            "a relay the shutdown disconnected before it was ever dialled must \
-             still take the next fanout publish",
-        );
-        assert!(pool_relay_connected(&manager, &url).await);
-
-        manager.shutdown().await;
-        assert!(
-            manager
-                .publish_event(
-                    &throwaway_note("after the second shutdown"),
-                    std::slice::from_ref(&url)
-                )
-                .await
-                .expect("the relay is up")
-                .is_success(),
-            "the pool must take a plain publish after another shutdown",
-        );
-
-        manager.shutdown().await;
-        manager.neg_prepare(std::slice::from_ref(&url)).await;
-        let ends = tokio::time::Instant::now() + wait_budget(30);
-        assert!(
-            matches!(
-                manager
-                    .neg_remote_ids(
-                        &[0xab; 32],
-                        &url,
-                        0,
-                        nostr::prelude::Timestamp::now().as_secs(),
-                        ends
-                    )
-                    .await,
-                crate::relay::negentropy::NegAnswer::Complete(_)
-            ),
-            "and a NIP-77 pass after a third",
-        );
-    }
-
-    /// A dial its caller's bound cut short leaves the relay `Connecting` with
-    /// no task, which no later dial leaves; the shutdown has to retire it.
-    #[tokio::test(flavor = "current_thread")]
-    async fn a_dial_cancelled_mid_handshake_is_healed_by_shutdown() {
-        let (_server, url, manager) = local_relay_and_manager().await;
-        strand_mid_dial(&manager, &url).await;
-
-        manager.shutdown().await;
-        assert!(
-            matches!(
-                fanout_publish(&manager, &url, &fanout_message()).await,
-                FanoutTargetOutcome::Accepted
-            ),
-            "after the shutdown the relay a cut dial stranded must take the next \
-             fanout publish",
-        );
-        assert!(pool_relay_connected(&manager, &url).await);
-    }
-
-    /// The burst pool's own idle sleep: a relay that slept after a burst is
-    /// shut down at the pause and must take the next burst's send.
-    ///
-    /// The permit is stored whichever way the shutdown meets the sleeping
-    /// task: the `Sleeping` broadcast is made inside the poll that ends the
-    /// connection task's `select!`, and a termination waiter dropped notified
-    /// but unreceived hands its `notify_one` on to the next waiter, or stores
-    /// it when there is none (tokio 1.52.1 `sync/notify.rs` 1365-1374).
-    ///
-    /// ~60–70 s of wall clock, for the reason
-    /// `the_publish_socket_sleeps_after_a_burst_and_wakes_for_the_next` gives.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_sleeping_publish_socket_is_reachable_after_shutdown() {
-        let (_server, url, manager) = local_relay_and_manager().await;
-        assert!(manager
-            .publish_event(&throwaway_note("the burst"), std::slice::from_ref(&url))
-            .await
-            .expect("the burst reaches the relay")
-            .is_success());
-        let mut notifications = manager
-            .client
-            .relay(url.as_str())
-            .await
-            .expect("the publish added the relay to the pool")
-            .notifications();
-        assert_eq!(
-            next_relay_status(&mut notifications, wait_budget(180)).await,
-            Some(nostr_sdk::prelude::RelayStatus::Sleeping),
-        );
-
-        manager.shutdown().await;
-        assert!(
-            matches!(
-                fanout_publish(&manager, &url, &fanout_message()).await,
-                FanoutTargetOutcome::Accepted
-            ),
-            "a relay that slept before the shutdown must take the next fanout \
-             publish",
-        );
-        assert!(pool_relay_connected(&manager, &url).await);
-    }
-
-    /// A fanout call that ends possibly exposed makes MDK's client disconnect
-    /// the relay; on one with no task that stores the permit, and the target
-    /// would answer every later call unavailable or ambiguous, holding its
-    /// commit pending (Security Rule 13) until the next pause.
-    ///
-    /// The first call's ~20 s of MDK waits run on a paused clock: nothing is
-    /// dialled while the relay is stranded, so only MDK's own timers advance.
-    /// The clock is resumed before the call that does dial.
-    #[tokio::test(flavor = "current_thread")]
-    async fn a_relay_mdk_reset_after_an_ambiguous_publish_is_reachable_again() {
-        let (_server, url, manager) = local_relay_and_manager().await;
-        strand_mid_dial(&manager, &url).await;
-
-        tokio::time::pause();
-        let ambiguous = fanout_publish(&manager, &url, &fanout_message()).await;
-        tokio::time::resume();
-        assert!(matches!(
-            ambiguous,
-            FanoutTargetOutcome::Failed(failure)
-                if failure.kind() == TransportEndpointFailureKind::PossiblyExposed
-        ));
-
-        assert!(
-            matches!(
-                fanout_publish(&manager, &url, &fanout_message()).await,
-                FanoutTargetOutcome::Accepted
-            ),
-            "the relay MDK reset after the ambiguous call must take the next one",
-        );
-        assert!(pool_relay_connected(&manager, &url).await);
     }
 
     /// A loopback front door that can stop carrying what the relay SAYS while
@@ -6807,59 +4449,1217 @@ mod tests {
         }
     }
 
-    /// A real relay that received the publish and answered nothing keeps its
-    /// socket, and pays no new handshake.
+    /// A relay that acknowledges every event, ends every `REQ` at once, and
+    /// counts the WebSocket pings it is sent.
+    struct PingCounter {
+        url: String,
+        pings: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl PingCounter {
+        async fn start() -> Self {
+            let _ = allow_ws_loopback_for_test();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind the relay");
+            let url = format!("ws://{}", listener.local_addr().expect("local addr"));
+            let pings = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let counted = Arc::clone(&pings);
+            tokio::spawn(async move {
+                while let Ok((tcp, _)) = listener.accept().await {
+                    tokio::spawn(Self::serve(tcp, Arc::clone(&counted)));
+                }
+            });
+            Self { url, pings }
+        }
+
+        async fn serve(tcp: tokio::net::TcpStream, pings: Arc<std::sync::atomic::AtomicUsize>) {
+            use futures::SinkExt;
+            use tokio_tungstenite::tungstenite::Message;
+
+            let Ok(mut socket) = tokio_tungstenite::accept_async(tcp).await else {
+                return;
+            };
+            while let Some(Ok(frame)) = socket.next().await {
+                let text = match frame {
+                    Message::Ping(_) => {
+                        pings.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        continue;
+                    }
+                    Message::Text(text) => text,
+                    _ => continue,
+                };
+                let Ok(json) = serde_json::from_str::<serde_json::Value>(text.as_str()) else {
+                    continue;
+                };
+                let reply = match json[0].as_str() {
+                    Some("EVENT") => serde_json::json!(["OK", json[1]["id"], true, ""]),
+                    Some("REQ") => serde_json::json!(["EOSE", json[1]]),
+                    _ => continue,
+                };
+                if socket.send(Message::text(reply.to_string())).await.is_err() {
+                    return;
+                }
+            }
+        }
+
+        fn pings(&self) -> usize {
+            self.pings.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    /// The relay object the publish pool holds for `url` now.
+    async fn pool_relay(manager: &RelayManager, url: &str) -> Relay {
+        manager
+            .client
+            .relay(url)
+            .await
+            .expect("a relay url")
+            .expect("the pool holds the relay")
+    }
+
+    /// The publish pool sends no keepalive frame: nothing here listens between
+    /// bursts, so a ping is a radio wake that keeps nothing alive.
     ///
-    /// The power promise on a real socket, and the one case that separates this
-    /// trigger from "terminate every target that did not acknowledge": the
-    /// bytes DID leave, so there is nothing to recover — the relay was slow, or
-    /// its answer was lost, and its socket is still the cheapest way to reach
-    /// it.
-    ///
-    /// Costs one [`LOCATION_ACK_WINDOW`] of wall clock by construction: the
-    /// answer is dropped on the floor, so the only way out is the window
-    /// closing. Deterministic for the same reason — no `OK` can arrive.
+    /// A pinging socket asks for its first ping as it opens and writes it
+    /// before the second event it is handed, so the relay has counted it by
+    /// the time it acknowledges that event
+    /// (`a_relay_registered_with_the_sdks_defaults_pings`).
+    #[tokio::test]
+    async fn publish_relay_options_turn_ping_off() {
+        let relay = PingCounter::start().await;
+        let relays = [relay.url.clone()];
+        let manager = RelayManager::new();
+        for note in ["the first burst", "the second"] {
+            assert!(manager
+                .publish_event(&throwaway_note(note), &relays)
+                .await
+                .expect("the relay is up")
+                .is_success());
+        }
+
+        assert_eq!(relay.pings(), 0, "the publish pool sent a keepalive frame");
+        let held = pool_relay(&manager, &relay.url).await;
+        assert!(
+            held.capabilities().has_write(),
+            "a publish pool that cannot write is not a publish pool",
+        );
+        assert!(
+            held.capabilities().has_read(),
+            "...and it reads: the per-relay fetches and NIP-77 ride it too",
+        );
+        assert!(
+            format!("{:?}", held.opts()) == format!("{:?}", publish_relay_options()),
+            "the relay's options are not publish_relay_options()",
+        );
+    }
+
+    /// Every publish and every fetch registers its relays again. Each
+    /// registration site has run here against a relay the pool already holds,
+    /// and none of them leaves it pinging — a site that registered the relay
+    /// on other options would.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_relay_that_took_the_publish_and_went_silent_keeps_its_socket() {
-        let _ = allow_ws_loopback_for_test();
-        let server = LocalRelay::new(RelayBuilder::default());
-        server.run().await.expect("local relay runs");
-        let door = MutingDoor::in_front_of(&server).await;
-        let url = door.url.clone();
+    async fn a_second_add_of_the_same_url_never_restores_ping() {
+        let relay = PingCounter::start().await;
+        let relays = vec![relay.url.clone()];
 
         let manager = RelayManager::new();
+        manager
+            .publish_event(&throwaway_note("registers the relay"), &relays)
+            .await
+            .expect("the relay is up");
+        manager
+            .publish_event(&throwaway_note("re-registers it"), &relays)
+            .await
+            .expect("the relay is still up");
+        manager
+            .fetch_events_per_relay(Filter::new().kind(Kind::TextNote).limit(1), &relays)
+            .await
+            .expect("per-relay probe never fails as a whole");
+
+        let held = pool_relay(&manager, &relay.url).await;
+        let mut notifications = held.notifications();
+        let backgrounded = throwaway_note("re-registers it from the background path");
+        let backgrounded_id = backgrounded.id;
+        manager
+            .publish_event_background(backgrounded, &relays)
+            .expect("the fire-and-forget path validates its urls");
+        assert!(
+            await_ok_for(&mut notifications, backgrounded_id, wait_budget(30)).await,
+            "the background publish has to reach the relay before its \
+             registration can be judged",
+        );
+
+        // One more acknowledged event: the relay reads a ping any of the
+        // sites above caused before it reads this.
+        manager
+            .publish_event(&throwaway_note("the last word"), &relays)
+            .await
+            .expect("the relay is still up");
+        assert_eq!(
+            relay.pings(),
+            0,
+            "a registration site left the relay pinging",
+        );
+        assert!(
+            format!("{:?}", pool_relay(&manager, &relay.url).await.opts())
+                == format!("{:?}", publish_relay_options()),
+            "a registration site replaced the relay's options",
+        );
+    }
+
+    /// `true` once the relay has acknowledged `event_id`, which is the earliest
+    /// point at which the fire-and-forget publish is known to have registered
+    /// and used its relay.
+    async fn await_ok_for(
+        notifications: &mut NotificationStream<RelayNotification>,
+        event_id: EventId,
+        budget: Duration,
+    ) -> bool {
+        tokio::time::timeout(budget, async {
+            loop {
+                match notifications.next().await {
+                    Some(RelayNotification::Message { message }) => {
+                        if matches!(*message, RelayMessage::Ok { event_id: id, .. } if id == event_id)
+                        {
+                            return true;
+                        }
+                    }
+                    Some(_) => {}
+                    None => return false,
+                }
+            }
+        })
+        .await
+        .unwrap_or(false)
+    }
+
+    /// What `publish_relay_options` turns off, measured: a relay registered on
+    /// the SDK's own defaults pings, so the zero the two tests above read is
+    /// the options' doing and not the witness's.
+    ///
+    /// The ONE `add_relay` in this file without the publish pool's options,
+    /// kept on a single line and marked, so the guard that bans the call
+    /// everywhere else can exclude exactly this one.
+    #[tokio::test]
+    async fn a_relay_registered_with_the_sdks_defaults_pings() {
+        let relay = PingCounter::start().await;
+        let manager = RelayManager::new();
+        let added = manager.client.add_relay(relay.url.as_str()).await; // negative control
+        added.expect("register the relay");
+        let held = pool_relay(&manager, &relay.url).await;
+        held.try_connect()
+            .timeout(CONNECTION_TIMEOUT)
+            .await
+            .expect("the relay is up");
+        for note in ["the first burst", "the second"] {
+            held.send_event(&throwaway_note(note))
+                .await
+                .expect("the relay acknowledges");
+        }
+
+        assert!(
+            relay.pings() >= 1,
+            "a relay on the SDK's default options sent no ping before its \
+             second event: the witness no longer sees what \
+             `publish_relay_options` turns off",
+        );
+    }
+
+    // ---- what the runtime's transport is handed ------------------------------
+
+    /// A send on [`RelayManager::publish_client`] rides the publish pool's own
+    /// socket: a relay the pool is already connected to sees no second one, so
+    /// what the runtime sends passes this pool's admission policy and options
+    /// (Security Rule 16).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_send_on_the_publish_client_rides_the_socket_a_publish_opened() {
+        let relay = ScriptedRelay::start();
+        let manager = RelayManager::new();
+        manager
+            .publish_event(
+                &throwaway_note("opens the socket"),
+                &[relay.url().to_string()],
+            )
+            .await
+            .expect("the relay is up");
+        assert!(relay.connections() == 1, "one publish, one socket");
+
+        let sent = manager
+            .publish_client()
+            .send_event(&throwaway_note("sent on the client handed out"))
+            .to([relay.url()])
+            .await
+            .expect("the send is made");
+        assert!(sent.success.len() == 1, "the relay acknowledged");
+        assert!(
+            relay.published().len() == 2,
+            "both events reached the relay"
+        );
+        assert!(
+            relay.connections() == 1,
+            "the send opened a socket of its own: the client handed out is not \
+             the publish pool's",
+        );
+    }
+
+    /// [`RelayManager::drop_target`] retires the relay object for good — a
+    /// clone of it another call still holds can never dial again — and the
+    /// next send to that relay registers a fresh one on the pool's options.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_dropped_target_is_shut_down_and_the_next_send_registers_a_fresh_one() {
+        let relay = ScriptedRelay::start();
+        let relays = [relay.url().to_string()];
+        let url = RelayUrl::parse(relay.url()).expect("loopback url");
+        let manager = RelayManager::new();
+        manager
+            .publish_event(&throwaway_note("before the drop"), &relays)
+            .await
+            .expect("the relay is up");
+        let dropped = pool_relay(&manager, relay.url()).await;
+
+        manager.drop_target(&url).await;
+        assert_eq!(dropped.status(), PoolRelayStatus::Shutdown);
+        assert!(
+            manager
+                .client
+                .relay(&url)
+                .await
+                .expect("a relay url")
+                .is_none(),
+            "the pool still holds the relay it was told to drop",
+        );
+        assert!(
+            dropped
+                .try_connect()
+                .timeout(CONNECTION_TIMEOUT)
+                .await
+                .is_err(),
+            "a dropped relay object was dialled again",
+        );
+        // Dropping a relay the pool does not hold is not an error.
+        manager.drop_target(&url).await;
+
+        assert!(manager
+            .publish_event(&throwaway_note("after the drop"), &relays)
+            .await
+            .expect("the relay is still up")
+            .is_success());
+        let fresh = pool_relay(&manager, relay.url()).await;
+        assert!(fresh.status().is_connected());
+        assert!(
+            format!("{:?}", fresh.opts()) == format!("{:?}", publish_relay_options()),
+            "the relay registered after a drop is not on the pool's options",
+        );
+        assert!(
+            relay.connections() == 2,
+            "the send after a drop did not open a connection of its own",
+        );
+    }
+
+    /// [`RelayManager::remove_relay`] retires the relay object as a drop
+    /// does: a frame handed afterwards to a clone another call still holds
+    /// has no way out, because that object is never dialled again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_removed_relays_object_is_never_dialled_again() {
+        let relay = ScriptedRelay::start();
+        let manager = RelayManager::new();
+        assert!(manager
+            .publish_event(
+                &throwaway_note("before the removal"),
+                &[relay.url().to_string()]
+            )
+            .await
+            .expect("the relay is up")
+            .is_success());
+        let removed = pool_relay(&manager, relay.url()).await;
+
+        manager
+            .remove_relay(relay.url())
+            .await
+            .expect("a loopback url");
+        let handed = throwaway_note("handed to the removed relay's object");
+        let _ = removed
+            .send_msg(ClientMessage::Event(Cow::Borrowed(&handed)))
+            .await;
+        assert!(
+            removed
+                .try_connect()
+                .timeout(CONNECTION_TIMEOUT)
+                .await
+                .is_err(),
+            "a removed relay's object was dialled again",
+        );
+        assert_eq!(removed.status(), PoolRelayStatus::Shutdown);
+        assert_eq!((relay.offers(), relay.connections()), (1, 1));
+        assert!(
+            manager
+                .client
+                .relay(relay.url())
+                .await
+                .expect("a relay url")
+                .is_none(),
+            "the pool still holds the relay it was told to remove",
+        );
+    }
+
+    /// Dropping a relay object its caller judged ended ends that object and
+    /// no other: the fresh one another caller registered for the same relay
+    /// since stays connected and in the pool.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn dropping_an_ended_relay_object_spares_the_fresh_one_registered_since() {
+        let (server, _, manager) = local_relay_and_manager().await;
+        let door = CuttableDoor::in_front_of(&server).await;
+        let url = RelayUrl::parse(&door.url).expect("loopback url");
+        assert!(RelayManager::connect_one(&manager.client, &url, CONNECTION_TIMEOUT).await);
+        let ended = pool_relay(&manager, &door.url).await;
+        let mut notifications = ended.notifications();
+        door.cut().await;
+        assert_eq!(
+            next_relay_status(&mut notifications, wait_budget(30)).await,
+            Some(PoolRelayStatus::Idle),
+        );
+        assert!(RelayManager::connect_one(&manager.client, &url, CONNECTION_TIMEOUT).await);
+        let fresh = pool_relay(&manager, &door.url).await;
+
+        drop_publish_target(&manager.client, &ended).await;
+        assert_eq!(ended.status(), PoolRelayStatus::Shutdown);
+        assert!(
+            fresh.status().is_connected() && pool_relay_connected(&manager, &door.url).await,
+            "dropping an ended relay object took the fresh one with it",
+        );
+    }
+
+    /// The publish client answers no NIP-42 challenge: an answer would be the
+    /// identity key's signature over a relay's challenge, on a socket that
+    /// carries a circle's routing id. The relay challenges the connection as
+    /// it opens; two acknowledged publishes and the connection's end follow,
+    /// and no `AUTH` frame was written.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_publish_client_answers_no_nip42_challenge() {
+        let relay = ScriptedRelay::start();
+        relay.accept_auth();
+        let front = RecordingFront::start_gating_with(
+            relay.url(),
+            Gate {
+                challenge_on_connect: true,
+                ..Gate::default()
+            },
+        );
+        let relays = [front.url().to_string()];
+        let manager = RelayManager::new();
+        for note in ["after the challenge", "and again"] {
+            assert!(manager
+                .publish_event(&throwaway_note(note), &relays)
+                .await
+                .expect("the relay is up")
+                .is_success());
+        }
+        manager.shutdown().await;
+        tokio::time::timeout(wait_budget(30), front.wait_closed(1))
+            .await
+            .expect("the connection ends at the shutdown");
+
+        let verbs: Vec<String> = front
+            .frames()
+            .iter()
+            .filter_map(|frame| serde_json::from_str::<serde_json::Value>(&frame.text).ok())
+            .filter_map(|json| {
+                json.get(0)
+                    .and_then(|verb| verb.as_str().map(str::to_string))
+            })
+            .collect();
+        assert_eq!(
+            verbs.iter().filter(|verb| *verb == "EVENT").count(),
+            2,
+            "the front did not see this client's two publishes",
+        );
+        assert!(
+            !verbs.iter().any(|verb| verb == "AUTH"),
+            "the publish client answered a relay's challenge",
+        );
+    }
+
+    /// A relay the pool already holds is found, not registered again: the
+    /// registration takes the pool's write lock, which waits behind a publish
+    /// that is still waiting for its `OK`.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_relay_the_pool_already_holds_is_not_registered_again() {
+        let relay = ScriptedRelay::start();
+        let relays = [relay.url().to_string()];
+        let manager = RelayManager::new();
+        let registrations = |lines: Vec<String>| {
+            lines
+                .iter()
+                .filter(|line| line.starts_with("[RelayManager] add_relay "))
+                .count()
+        };
+
+        let first = crate::test_log::capture_log_lines(async {
+            manager
+                .publish_event(&throwaway_note("registers the relay"), &relays)
+                .await
+                .expect("the relay is up");
+        })
+        .await;
+        assert!(registrations(first) == 1, "the first publish registers it");
+
+        let second = crate::test_log::capture_log_lines(async {
+            manager
+                .publish_event(&throwaway_note("finds it registered"), &relays)
+                .await
+                .expect("the relay is still up");
+        })
+        .await;
+        assert!(
+            registrations(second) == 0,
+            "a relay the pool already held was registered again",
+        );
+    }
+
+    /// The same holds for the two other paths that register relays: a
+    /// catch-up page or a fire-and-forget publish to a relay the pool holds
+    /// takes no write lock, so it never waits behind a send that is waiting
+    /// for its `OK` — and never makes the readers behind it wait either, the
+    /// runtime's next send among them.
+    ///
+    /// The silent send holds the pool's read lock for the pool's whole `OK`
+    /// wait (10 s). Each path must finish while it is still waiting; the red
+    /// outcome is the send finishing first, so the wait is only paid then.
+    #[tokio::test(flavor = "current_thread")]
+    async fn no_path_registers_a_held_relay_behind_a_send_awaiting_its_ok() {
+        use std::future::IntoFuture;
+
+        let relay = ScriptedRelay::start();
+        relay.on_publish(|event| {
+            if event.content == "never answered" {
+                Verdict::KeepSilently
+            } else {
+                Verdict::Keep
+            }
+        });
+        let relays = [relay.url().to_string()];
+        let manager = RelayManager::new();
+        manager
+            .publish_event(&throwaway_note("registers the relay"), &relays)
+            .await
+            .expect("the relay is up");
+        let held = pool_relay(&manager, relay.url()).await;
+
+        let silent = throwaway_note("never answered");
+        let waiting = manager
+            .client
+            .send_event(&silent)
+            .to([relay.url()])
+            .into_future();
+        tokio::pin!(waiting);
+
+        let fetched = tokio::select! {
+            biased;
+            _ = &mut waiting => None,
+            page = manager.fetch_events_per_relay(
+                Filter::new().kind(Kind::TextNote).limit(1),
+                &relays,
+            ) => Some(page),
+        };
+        assert!(
+            fetched.is_some_and(|page| page.is_ok_and(|outcomes| outcomes[0].responded)),
+            "a per-relay fetch from a relay the pool holds waited behind a send \
+             that was waiting for its OK",
+        );
+
+        let mut notifications = held.notifications();
+        let backgrounded = throwaway_note("sent from the background path");
+        let backgrounded_id = backgrounded.id;
+        manager
+            .publish_event_background(backgrounded, &relays)
+            .expect("the fire-and-forget path validates its urls");
+        let acked = tokio::select! {
+            biased;
+            _ = &mut waiting => false,
+            acked = await_ok_for(&mut notifications, backgrounded_id, wait_budget(30)) => acked,
+        };
+        assert!(
+            acked,
+            "a background publish to a relay the pool holds waited behind a \
+             send that was waiting for its OK",
+        );
+    }
+
+    // ---- the life of a publish socket ----------------------------------------
+
+    /// The next relay status transition broadcast on `notifications`, or `None`
+    /// if the budget expires first. Panics if the stream ends, which is a
+    /// relay shut down rather than an answer about the relay.
+    ///
+    /// Event-driven on purpose: polling `status()` could both miss a transition
+    /// and pass on a lucky sample. An overrun is passed over by the stream
+    /// itself: it means messages were SKIPPED, not that the relay stood still.
+    async fn next_relay_status(
+        notifications: &mut NotificationStream<RelayNotification>,
+        budget: Duration,
+    ) -> Option<PoolRelayStatus> {
+        tokio::time::timeout(budget, async {
+            loop {
+                match notifications.next().await {
+                    Some(RelayNotification::RelayStatus { status }) => return status,
+                    Some(_) => {}
+                    None => panic!(
+                        "the relay's notification stream ended before any \
+                         status transition; the relay was shut down, so this \
+                         test cannot observe what it is asserting",
+                    ),
+                }
+            }
+        })
+        .await
+        .ok()
+    }
+
+    /// A local relay and a manager that has not touched it yet.
+    async fn local_relay_and_manager() -> (LocalRelay, String, RelayManager) {
+        let _ = allow_ws_loopback_for_test();
+        let server = LocalRelay::new();
+        server.run().await.expect("local relay runs");
+        let url = server.url().await.to_string();
+        (server, url, RelayManager::new())
+    }
+
+    /// The socket a burst leaves behind must close itself, and the next burst
+    /// must bring it back.
+    ///
+    /// ~60–70 s of wall clock by construction: the pool's idle poll is a
+    /// one-minute crate constant evaluated inside the live connection task, so
+    /// no clock trick reaches it against a real socket. The wait is bounded and
+    /// event-driven, so a build whose socket never sleeps fails at the budget
+    /// rather than hanging.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_publish_socket_sleeps_after_a_burst_and_wakes_for_the_next() {
+        let (_server, url, manager) = local_relay_and_manager().await;
+        assert!(manager
+            .publish_event(&throwaway_note("burst one"), std::slice::from_ref(&url))
+            .await
+            .expect("the first burst reaches the relay")
+            .is_success(),);
+
+        let relay = pool_relay(&manager, &url).await;
+        let handshakes = relay.stats().attempts();
+        let mut notifications = relay.notifications();
+        assert_eq!(
+            next_relay_status(&mut notifications, wait_budget(180)).await,
+            Some(PoolRelayStatus::Sleeping),
+            "an idle publish socket must close itself; with nothing else \
+             happening, the only transition after a finished burst is to sleep",
+        );
+
+        assert!(
+            manager
+                .publish_event(&throwaway_note("burst two"), &[url])
+                .await
+                .expect("the second burst reaches the relay")
+                .is_success(),
+            "a sleeping socket must be woken by the next publish, inside that \
+             publish's own wake",
+        );
+        assert!(
+            relay.status().is_connected(),
+            "the relay object that slept is the one the next burst woke",
+        );
+        assert_eq!(
+            relay.stats().attempts(),
+            handshakes + 1,
+            "the wake costs one handshake",
+        );
+    }
+
+    /// `reconnect(false)`: a dropped publish socket goes `Idle` and stays
+    /// there.
+    ///
+    /// With reconnection on it would go `Disconnected` and retry every 10–60 s
+    /// forever — and never reach `Sleeping`, because the idle monitor lives
+    /// inside the connection task. The second half proves the option cannot
+    /// strand a later publish (a relay list, a retraction): every send path
+    /// re-drives `add_relays_and_connect`, which replaces a relay object whose
+    /// connection ended, so the one that dropped is never dialled again.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_dropped_publish_socket_does_not_reconnect_on_its_own() {
+        let (server, _, manager) = local_relay_and_manager().await;
+        let door = CuttableDoor::in_front_of(&server).await;
+        let url = door.url.clone();
+        assert!(manager
+            .publish_event(
+                &throwaway_note("before the drop"),
+                std::slice::from_ref(&url)
+            )
+            .await
+            .expect("the relay is up")
+            .is_success(),);
+
+        let relay = pool_relay(&manager, &url).await;
+        let mut notifications = relay.notifications();
+        door.cut().await;
+
+        assert_eq!(
+            next_relay_status(&mut notifications, wait_budget(30)).await,
+            Some(PoolRelayStatus::Idle),
+            "a dropped publish socket must go idle, not enter a retry loop \
+             that wakes the radio every 10-60 s for a relay nobody is \
+             publishing to",
+        );
+
+        assert!(
+            manager
+                .publish_event(&throwaway_note("after the drop"), &[url])
+                .await
+                .expect("the next publish reconnects")
+                .is_success(),
+            "reconnect(false) must never strand a later publish: the send path \
+             connects a fresh relay object inside its own attempt",
+        );
+        assert_eq!(
+            (relay.status(), relay.stats().attempts()),
+            (PoolRelayStatus::Shutdown, 1),
+            "the relay object whose socket dropped was dialled again",
+        );
+    }
+
+    /// Which relay objects a registration replaces, over every status the SDK
+    /// has: one whose connection ended or whose dial failed, never one that is
+    /// connecting, connected or asleep. A read in flight ends on every status
+    /// but the three a live connection has.
+    #[test]
+    fn only_a_relay_whose_connection_is_over_is_replaced() {
+        use PoolRelayStatus::{
+            Banned, Connected, Connecting, Disconnected, Idle, Initialized, Shutdown, Sleeping,
+        };
+        for (status, ended, over) in [
+            (Initialized, false, false),
+            (Connecting, false, false),
+            (Connected, false, false),
+            (Sleeping, false, true),
+            (Disconnected, true, true),
+            (Idle, true, true),
+            (Banned, true, true),
+            (Shutdown, true, true),
+        ] {
+            assert_eq!(has_ended(status), ended, "has_ended({status:?})");
+            assert_eq!(connection_over(status), over, "connection_over({status:?})");
+        }
+    }
+
+    /// A frame handed to a relay object whose connection ended is queued on
+    /// it, and a dial of that object would write it. The per-relay send hands
+    /// such an object nothing; the pooled send does, and the next send
+    /// replaces the object instead, so the queued event — reported unanswered
+    /// to its caller — never reaches the relay behind a later one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_event_queued_on_an_ended_relay_object_never_leaves() {
+        let (server, _, manager) = local_relay_and_manager().await;
+        let door = CuttableDoor::in_front_of(&server).await;
+        let url = RelayUrl::parse(&door.url).expect("loopback url");
+        assert!(RelayManager::connect_one(&manager.client, &url, CONNECTION_TIMEOUT).await);
+        let ended = pool_relay(&manager, &door.url).await;
+        let mut notifications = ended.notifications();
+        door.cut().await;
+        assert_eq!(
+            next_relay_status(&mut notifications, wait_budget(30)).await,
+            Some(PoolRelayStatus::Idle),
+        );
+
+        // No socket carries either, so no `OK` can arrive: the bounds only
+        // end the waits.
+        let (_, unanswered) = send_to_one(
+            &manager.client,
+            &url,
+            &throwaway_note("never handed to the ended object"),
+            Duration::from_millis(200),
+        )
+        .await;
+        assert!(matches!(unanswered, AckOutcome::Unanswered));
+        let queued = throwaway_note("queued on the ended object");
+        let pooled = manager
+            .client
+            .send_event(&queued)
+            .to(std::slice::from_ref(&url))
+            .ok_timeout(Duration::from_millis(200))
+            .await
+            .expect("the pool holds the relay");
+        assert!(
+            pooled.success.is_empty(),
+            "nothing can have acknowledged it"
+        );
+
+        assert!(RelayManager::connect_one(&manager.client, &url, CONNECTION_TIMEOUT).await);
+        let sent = throwaway_note("sent on the fresh object");
+        let (_, accepted) = send_to_one(&manager.client, &url, &sent, wait_budget(30)).await;
+        assert!(matches!(accepted, AckOutcome::Accepted));
+        assert_eq!(
+            ended.status(),
+            PoolRelayStatus::Shutdown,
+            "the relay object whose connection ended was kept",
+        );
+
+        let held = manager
+            .fetch_events(
+                Filter::new().kind(Kind::TextNote),
+                std::slice::from_ref(&door.url),
+                Some(wait_budget(30)),
+            )
+            .await
+            .expect("the relay answers");
+        assert!(
+            held == [sent],
+            "the relay holds something other than the one event it \
+             acknowledged: an event reported unanswered left later",
+        );
+    }
+
+    /// A relay object the pool holds whose connection task is gone: it still
+    /// reads `Connected`, and nothing writes what it is handed.
+    ///
+    /// A connection task lives on the runtime its relay object was first
+    /// dialled on, so the object is dialled on a runtime of its own and that
+    /// runtime dropped.
+    fn relay_object_nothing_serves(relay: &ScriptedRelay) -> (RelayManager, Relay) {
+        let dialling = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime");
+        let (manager, unserved) = dialling.block_on(async {
+            let manager = RelayManager::new();
+            assert!(manager
+                .publish_event(&throwaway_note("served"), &[relay.url().to_string()])
+                .await
+                .expect("the relay is up")
+                .is_success());
+            let unserved = pool_relay(&manager, relay.url()).await;
+            (manager, unserved)
+        });
+        drop(dialling);
+        assert_eq!(
+            unserved.status(),
+            PoolRelayStatus::Connected,
+            "premise: an object whose connection task is gone still reads \
+             connected",
+        );
+        (manager, unserved)
+    }
+
+    /// The runtime the sends to a [`relay_object_nothing_serves`] run on.
+    fn sending_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("a runtime")
+    }
+
+    /// A relay object that reads `Connected` and that nothing serves costs
+    /// the one own-event offer that finds it: that offer's write is never
+    /// confirmed, so it is unanswered and the object is spent, and the next
+    /// offer lands on a fresh connection.
+    ///
+    /// The first offer's bound only ends its wait: with no connection task,
+    /// nothing can confirm the write however long it is.
+    #[test]
+    fn a_connected_relay_object_nothing_serves_costs_one_own_event_offer() {
+        let relay = ScriptedRelay::start();
+        let (manager, unserved) = relay_object_nothing_serves(&relay);
+        sending_runtime().block_on(async {
+            let lost = throwaway_note("handed to the object nothing serves");
+            let found_it = manager
+                .offer_event_to(&lost, relay.url(), Duration::from_millis(200))
+                .await
+                .expect("a loopback relay may be dialled");
+            assert_eq!(
+                found_it,
+                SendAck::Unanswered,
+                "a write nothing confirmed is not an answer from the relay",
+            );
+            assert_eq!(
+                unserved.status(),
+                PoolRelayStatus::Shutdown,
+                "the relay object whose write nothing confirmed was kept",
+            );
+
+            let next = throwaway_note("the next offer");
+            let landed = manager
+                .offer_event_to(&next, relay.url(), wait_budget(30))
+                .await
+                .expect("a loopback relay may be dialled");
+            assert_eq!(
+                landed,
+                SendAck::Accepted,
+                "a relay object nothing serves cost more than the one offer \
+                 that found it",
+            );
+            assert_eq!((relay.offers(), relay.connections()), (2, 2));
+            assert!(
+                relay.published().iter().all(|held| held.id != lost.id),
+                "the event whose write nothing confirmed left later",
+            );
+        });
+    }
+
+    /// The same for the profile plane's per-relay send: the offer that finds
+    /// the object reports its relay unanswered, never refused, and the next
+    /// one lands.
+    #[test]
+    fn a_connected_relay_object_nothing_serves_costs_one_profile_offer() {
+        let relay = ScriptedRelay::start();
+        let (manager, unserved) = relay_object_nothing_serves(&relay);
+        let relays = [relay.url().to_string()];
+        let expected = RelayManager::validate_relay_urls(&relays).expect("a loopback url");
+        sending_runtime().block_on(async {
+            let lost = throwaway_note("handed to the object nothing serves");
+            let (_, found_it) = send_to_one(
+                &manager.client,
+                &expected[0],
+                &lost,
+                Duration::from_millis(200),
+            )
+            .await;
+            assert!(
+                matches!(found_it, AckOutcome::Unanswered),
+                "a write nothing confirmed is not an answer from the relay",
+            );
+            assert_eq!(unserved.status(), PoolRelayStatus::Shutdown);
+
+            let next = throwaway_note("the next offer");
+            let landed = manager
+                .offer_profile_event(&next, &relays)
+                .await
+                .expect("an offer is always a harvest");
+            assert_eq!(
+                landed.accepted_by,
+                vec![expected[0].to_string()],
+                "a relay object nothing serves cost more than the one offer \
+                 that found it",
+            );
+            assert_eq!((relay.offers(), relay.connections()), (2, 2));
+            assert!(relay.published().iter().all(|held| held.id != lost.id));
+        });
+    }
+
+    /// An `OK` naming the event while its write is still unconfirmed is not
+    /// the relay's answer to that write: the wait goes on to its bound and
+    /// ends not written.
+    #[tokio::test(start_paused = true)]
+    async fn an_ok_shown_before_the_write_is_confirmed_is_not_its_answer() {
+        let id = throwaway_note("not written yet").id;
+        let early = RelayNotification::Message {
+            message: Box::new(RelayMessage::ok(id, false, "blocked: not here")),
+        };
+        let heard = futures::stream::iter([Ok::<_, ()>(early)]).chain(futures::stream::pending());
+        let unconfirmed = futures::future::pending::<Result<(), ()>>();
+        let mut unwritten = true;
+
+        let answer = answer_to(
+            id,
+            unconfirmed,
+            heard,
+            Duration::from_secs(1),
+            &mut unwritten,
+        )
+        .await;
+
+        assert!(matches!(answer, Written::Unconfirmed) && unwritten);
+    }
+
+    /// What a write answers, and whether it is still unwritten, when it ends
+    /// as `confirmed` says and the `OK` is read between this task's look at
+    /// the write and its look at the relay, with the task's scheduler budget
+    /// used up by then.
+    async fn ok_read_as_the_write_ends(confirmed: bool) -> (Written, bool) {
+        use std::task::Poll;
+
+        use tokio::task::coop::{has_budget_remaining, poll_proceed};
+
+        let id = throwaway_note("written as its answer is read").id;
+        let (confirm, sent) = tokio::sync::oneshot::channel::<()>();
+        let mut confirm = Some(confirm);
+        let heard = futures::stream::poll_fn(|cx| {
+            let Some(confirm) = confirm.take() else {
+                return Poll::Ready(None);
+            };
+            if confirmed {
+                confirm.send(()).expect("the write still waits");
+            }
+            while let Poll::Ready(budget) = poll_proceed(cx) {
+                budget.made_progress();
+            }
+            assert!(!has_budget_remaining());
+            let message = Box::new(RelayMessage::ok(id, true, ""));
+            Poll::Ready(Some(Ok::<_, ()>(RelayNotification::Message { message })))
+        });
+        let mut unwritten = true;
+        let answer = answer_to(id, sent, heard, wait_budget(30), &mut unwritten).await;
+        (answer, unwritten)
+    }
+
+    /// The pool confirms a write before it reads the relay's answer, and
+    /// this task can be shown the two the other way round: the answer read
+    /// in that instant is the relay's, and its socket is kept.
+    #[tokio::test]
+    async fn an_ok_read_in_the_instant_its_write_is_confirmed_is_the_relays_answer() {
+        assert!(matches!(
+            ok_read_as_the_write_ends(true).await,
+            (Written::Answered(true, _), false)
+        ));
+        assert!(
+            matches!(
+                ok_read_as_the_write_ends(false).await,
+                (Written::Unconfirmed, true)
+            ),
+            "a write that failed is answered by no `OK`",
+        );
+    }
+
+    /// A write confirmed whole that no `OK` naming it follows is unanswered
+    /// when its bound runs out, never refused: an `OK` for another event is
+    /// not its answer. Its relay object is kept.
+    #[tokio::test(start_paused = true)]
+    async fn a_confirmed_write_with_no_ok_of_its_own_is_unanswered_at_its_bound() {
+        let id = throwaway_note("written and never answered").id;
+        let other = RelayNotification::Message {
+            message: Box::new(RelayMessage::ok(
+                throwaway_note("another event").id,
+                false,
+                "blocked: not here",
+            )),
+        };
+        let heard = futures::stream::iter([Ok::<_, ()>(other)]).chain(futures::stream::pending());
+        let bound = Duration::from_secs(6);
+        let started = tokio::time::Instant::now();
+        let mut unwritten = true;
+
+        let answer = answer_to(id, async { Ok::<_, ()>(()) }, heard, bound, &mut unwritten).await;
+
+        assert!(matches!(answer, Written::Unanswered) && !unwritten);
+        assert_eq!(started.elapsed(), bound, "the wait ended before its bound");
+    }
+
+    /// A connection that ends before the write is confirmed ends the wait at
+    /// once, the frame not written and its relay object to be spent — also
+    /// when the pool put the socket to sleep in the instant after the status
+    /// was read, so a wake of that object can never write the frame later.
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_that_ends_before_the_write_is_confirmed_leaves_it_not_written() {
+        let id = throwaway_note("handed as the socket went").id;
+        for status in [
+            PoolRelayStatus::Sleeping,
+            PoolRelayStatus::Idle,
+            PoolRelayStatus::Shutdown,
+        ] {
+            let over = RelayNotification::RelayStatus { status };
+            let heard =
+                futures::stream::iter([Ok::<_, ()>(over)]).chain(futures::stream::pending());
+            let unconfirmed = futures::future::pending::<Result<(), ()>>();
+            let started = tokio::time::Instant::now();
+            let mut unwritten = true;
+
+            let answer = answer_to(id, unconfirmed, heard, wait_budget(30), &mut unwritten).await;
+
+            assert!(
+                matches!(answer, Written::Unconfirmed) && unwritten,
+                "{status:?}"
+            );
+            assert_eq!(
+                started.elapsed(),
+                Duration::ZERO,
+                "{status:?}: the wait outlived the connection",
+            );
+        }
+    }
+
+    /// Registers `url` and drops its first dial after one poll, as a send
+    /// cut short by its caller's bound does: `Connecting`.
+    ///
+    /// One poll on a single thread: the dial is requested at once, while the
+    /// handshake needs the server, which cannot run until this returns.
+    async fn cut_short_mid_dial(manager: &RelayManager, url: &str) {
+        use std::future::IntoFuture;
+
+        use futures::FutureExt;
+        let relay_url = RelayUrl::parse(url).expect("loopback url");
+        let relay = fresh_publish_target(&manager.client, &relay_url)
+            .await
+            .expect("the pool registers the relay");
+        assert!(
+            relay
+                .try_connect()
+                .timeout(CONNECTION_TIMEOUT)
+                .into_future()
+                .now_or_never()
+                .is_none(),
+            "the dial finished in one poll, so nothing was cut short",
+        );
+        assert_eq!(relay.status(), PoolRelayStatus::Connecting);
+    }
+
+    /// Whether the pool's relay at `url` is connected now.
+    async fn pool_relay_connected(manager: &RelayManager, url: &str) -> bool {
+        manager
+            .client
+            .relay(url)
+            .await
+            .is_ok_and(|relay| relay.is_some_and(|relay| relay.status().is_connected()))
+    }
+
+    /// A relay the pool holds but never dialled is `Initialized`. The pool
+    /// must stay usable across shutdown after shutdown: by a one-relay offer,
+    /// by a plain publish and by a NIP-77 pass.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_relay_registered_but_never_dialled_is_reachable_after_shutdown() {
+        let (_server, url, manager) = local_relay_and_manager().await;
+        let relay_url = RelayUrl::parse(&url).expect("loopback url");
+        let registered = fresh_publish_target(&manager.client, &relay_url)
+            .await
+            .expect("the pool registers the relay");
+        assert_eq!(registered.status(), PoolRelayStatus::Initialized);
+
+        manager.shutdown().await;
+        assert_eq!(
+            manager
+                .offer_event_to(
+                    &throwaway_note("after the first shutdown"),
+                    &url,
+                    wait_budget(30)
+                )
+                .await
+                .expect("a loopback relay may be dialled"),
+            SendAck::Accepted,
+            "a relay the shutdown disconnected before it was ever dialled must \
+             still take the next offer",
+        );
+        assert!(pool_relay_connected(&manager, &url).await);
+
+        manager.shutdown().await;
+        assert!(
+            manager
+                .publish_event(
+                    &throwaway_note("after the second shutdown"),
+                    std::slice::from_ref(&url)
+                )
+                .await
+                .expect("the relay is up")
+                .is_success(),
+            "the pool must take a plain publish after another shutdown",
+        );
+
+        manager.shutdown().await;
+        manager.neg_prepare(std::slice::from_ref(&url)).await;
+        let ends = tokio::time::Instant::now() + wait_budget(30);
+        assert!(
+            matches!(
+                manager
+                    .neg_remote_ids(
+                        &[0xab; 32],
+                        &url,
+                        0,
+                        nostr::prelude::Timestamp::now().as_secs(),
+                        ends
+                    )
+                    .await,
+                crate::relay::negentropy::NegAnswer::Complete(_)
+            ),
+            "and a NIP-77 pass after a third",
+        );
+    }
+
+    /// A dial its caller's bound cut short leaves the relay `Connecting`; the
+    /// shutdown retires it, and the next send finds the relay.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_dial_cancelled_mid_handshake_is_healed_by_shutdown() {
+        let (_server, url, manager) = local_relay_and_manager().await;
+        cut_short_mid_dial(&manager, &url).await;
+
+        manager.shutdown().await;
+        assert!(
+            manager
+                .publish_event(
+                    &throwaway_note("after the shutdown"),
+                    std::slice::from_ref(&url)
+                )
+                .await
+                .expect("the relay is up")
+                .is_success(),
+            "after the shutdown the relay a cut dial left connecting must take \
+             the next publish",
+        );
+        assert!(pool_relay_connected(&manager, &url).await);
+    }
+
+    /// The burst pool's own idle sleep: a relay that slept after a burst is
+    /// shut down at the pause and must take the next burst's send.
+    ///
+    /// ~60–70 s of wall clock, for the reason
+    /// `the_publish_socket_sleeps_after_a_burst_and_wakes_for_the_next` gives.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_sleeping_publish_socket_is_reachable_after_shutdown() {
+        let (_server, url, manager) = local_relay_and_manager().await;
+        assert!(manager
+            .publish_event(&throwaway_note("the burst"), std::slice::from_ref(&url))
+            .await
+            .expect("the burst reaches the relay")
+            .is_success());
+        let mut notifications = pool_relay(&manager, &url).await.notifications();
+        assert_eq!(
+            next_relay_status(&mut notifications, wait_budget(180)).await,
+            Some(PoolRelayStatus::Sleeping),
+        );
+
+        manager.shutdown().await;
+        assert!(
+            manager
+                .publish_event(
+                    &throwaway_note("the next burst"),
+                    std::slice::from_ref(&url)
+                )
+                .await
+                .expect("the relay is up")
+                .is_success(),
+            "a relay that slept before the shutdown must take the next publish",
+        );
+        assert!(pool_relay_connected(&manager, &url).await);
+    }
+
+    /// A real relay that received the offer and answered nothing keeps its
+    /// socket, and pays no new handshake: the bytes DID leave, so the relay
+    /// was slow, or its answer was lost, and its socket is still the cheapest
+    /// way to reach it.
+    ///
+    /// Costs the offer's one-second bound of wall clock by construction: the
+    /// answer is dropped on the floor, so the only way out is the bound.
+    /// Deterministic for the same reason — no `OK` can arrive.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_relay_that_took_the_publish_and_went_silent_keeps_its_socket() {
+        let (server, _, manager) = local_relay_and_manager().await;
+        let door = MutingDoor::in_front_of(&server).await;
+        let url = door.url.clone();
         assert!(manager
             .publish_event(&throwaway_note("heard"), std::slice::from_ref(&url))
             .await
             .expect("the relay is up")
             .is_success(),);
 
-        let relay = manager
-            .client
-            .relay(url.as_str())
-            .await
-            .expect("the publish added the relay to the pool");
+        let relay = pool_relay(&manager, &url).await;
         let handshakes = relay.stats().attempts();
         door.mute();
 
         let silent = manager
-            .publish_location_event(&throwaway_note("unanswered"), &[url])
-            .await;
-        assert!(
-            matches!(silent, Err(RelayError::AllRelaysFailed)),
-            "the relay's OK never reaches us, so nothing acknowledged: \
-             {silent:?}",
-        );
+            .offer_event_to(&throwaway_note("unanswered"), &url, Duration::from_secs(1))
+            .await
+            .expect("a loopback relay may be dialled");
         assert_eq!(
-            relay.queue(),
-            0,
-            "the publish LEFT — the socket read every byte of it, and what \
-             went missing is the answer",
+            silent,
+            SendAck::Unanswered,
+            "the relay's OK never reaches us, so nothing acknowledged",
         );
         assert_eq!(
             relay.status(),
             PoolRelayStatus::Connected,
-            "so the socket must survive: terminating a silent relay would \
+            "the socket must survive: dropping a silent relay would \
              re-handshake it on every publish for as long as it stays slow",
         );
         assert_eq!(
@@ -6869,41 +5669,216 @@ mod tests {
         );
     }
 
-    /// The call every send path owes, and the four ways this file hands an
-    /// event to a relay: the pooled fan-out, the harvest's per-relay unit, the
-    /// `Relay` handle's own send — which is what that unit uses, and what a
-    /// new function written against a relay handle directly would use — and
-    /// the fanout transport's hand-over to MDK's relay client.
-    const WEDGE_CHECK: &str = "recover_wedged_publish_sockets(";
-    const SENDS: [&str; 4] = [
-        "client.send_event_to(",
-        "send_to_one(client,",
-        "relay.send_event(",
-        "fanout::publish_to_target(",
-    ];
+    // ---- NIP-77 ---------------------------------------------------------------
+
+    /// A NIP-77 session advertises nothing the device holds and asks for
+    /// nothing: its `NEG-OPEN` carries the empty set, and no `REQ` and no
+    /// `EVENT` follows it on that connection, though the relay holds events
+    /// the session learns of.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_nip77_session_opens_with_the_empty_set_and_sends_no_req_and_no_event() {
+        let (server, _, manager) = local_relay_and_manager().await;
+        let routing_id = [0xab; 32];
+        let keys = nostr::prelude::Keys::generate();
+        let mut stored = HashSet::new();
+        for content in ["one", "two"] {
+            let event =
+                nostr::prelude::EventBuilder::new(Kind::Custom(KIND_GROUP_MESSAGE), content)
+                    .tag(
+                        nostr::prelude::Tag::parse(["h", &hex::encode(routing_id)])
+                            .expect("an h tag"),
+                    )
+                    .finalize(&keys)
+                    .expect("sign");
+            stored.insert(event.id);
+            server.add_event(event).await.expect("the relay stores it");
+        }
+        let front = RecordingFront::start(server.url().await.as_str_without_trailing_slash());
+        let url = front.url().to_string();
+
+        manager.neg_prepare(std::slice::from_ref(&url)).await;
+        let ends = tokio::time::Instant::now() + wait_budget(30);
+        let until = nostr::prelude::Timestamp::now().as_secs() + 60;
+        let answer = manager
+            .neg_remote_ids(&routing_id, &url, 0, until, ends)
+            .await;
+        assert!(
+            matches!(answer, crate::relay::negentropy::NegAnswer::Complete(ids) if ids == stored),
+            "the session did not report the relay's two events",
+        );
+        manager.shutdown().await;
+        tokio::time::timeout(wait_budget(30), front.wait_closed(1))
+            .await
+            .expect("the connection ends at the shutdown");
+
+        let frames: Vec<serde_json::Value> = front
+            .frames()
+            .iter()
+            .filter_map(|frame| serde_json::from_str(&frame.text).ok())
+            .collect();
+        let verbs: Vec<&str> = frames
+            .iter()
+            .filter_map(|frame| frame.get(0).and_then(serde_json::Value::as_str))
+            .collect();
+        assert_eq!(
+            verbs.iter().filter(|verb| **verb == "NEG-OPEN").count(),
+            1,
+            "one session, one NEG-OPEN: {verbs:?}",
+        );
+        let open = frames
+            .iter()
+            .find(|frame| frame[0] == "NEG-OPEN")
+            .expect("counted above");
+        assert_eq!(
+            open[3], "6100000200",
+            "the opening message is not the empty set",
+        );
+        assert!(
+            verbs
+                .iter()
+                .all(|verb| ["NEG-OPEN", "NEG-MSG", "NEG-CLOSE"].contains(verb)),
+            "a dry run sent something besides its own session: {verbs:?}",
+        );
+    }
+
+    /// A relay that answers a `NEG-OPEN` with one id and a fingerprint for
+    /// the rest of the window that no empty set matches, and the session's
+    /// next message by refusing the session. `went_on` is set by that next
+    /// message: the client had read the first answer by then.
+    async fn relay_failing_a_nip77_session_part_way(
+        reported: EventId,
+        went_on: Arc<std::sync::atomic::AtomicBool>,
+    ) -> String {
+        use futures::SinkExt;
+        use tokio_tungstenite::tungstenite::Message;
+
+        let _ = allow_ws_loopback_for_test();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind the relay");
+        let url = format!("ws://{}", listener.local_addr().expect("local addr"));
+        // Negentropy v1: the ids up to second 1, then a fingerprint to the
+        // end of time.
+        let first_answer = format!("6102000201{}000001{}", reported.to_hex(), "ff".repeat(16));
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                let (first_answer, went_on) = (first_answer.clone(), Arc::clone(&went_on));
+                tokio::spawn(async move {
+                    let Ok(mut socket) = tokio_tungstenite::accept_async(tcp).await else {
+                        return;
+                    };
+                    while let Some(Ok(frame)) = socket.next().await {
+                        let Message::Text(text) = frame else { continue };
+                        let Ok(json) = serde_json::from_str::<serde_json::Value>(text.as_str())
+                        else {
+                            continue;
+                        };
+                        let reply = match json[0].as_str() {
+                            Some("NEG-OPEN") => {
+                                serde_json::json!(["NEG-MSG", json[1], first_answer])
+                            }
+                            Some("NEG-MSG") => {
+                                went_on.store(true, std::sync::atomic::Ordering::SeqCst);
+                                serde_json::json!(["NEG-ERR", json[1], "blocked: this session"])
+                            }
+                            _ => continue,
+                        };
+                        if socket.send(Message::text(reply.to_string())).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        url
+    }
+
+    /// The ids a session reported before it failed are not its answer: a
+    /// window read as complete from them would end a catch-up that has not
+    /// seen the rest.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_nip77_session_that_fails_part_way_is_no_answer() {
+        let went_on = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reported = throwaway_note("reported before the session failed").id;
+        let url = relay_failing_a_nip77_session_part_way(reported, Arc::clone(&went_on)).await;
+        let manager = RelayManager::new();
+
+        manager.neg_prepare(std::slice::from_ref(&url)).await;
+        let ends = tokio::time::Instant::now() + wait_budget(30);
+        let until = nostr::prelude::Timestamp::now().as_secs() + 60;
+        let answer = manager
+            .neg_remote_ids(&[0xab; 32], &url, 0, until, ends)
+            .await;
+
+        assert!(
+            went_on.load(std::sync::atomic::Ordering::SeqCst),
+            "premise: the session read the relay's first answer and went on",
+        );
+        assert!(
+            matches!(answer, crate::relay::negentropy::NegAnswer::Failed),
+            "a failed session's partial report was read as the relay's answer",
+        );
+    }
+
+    /// A session is opened only on a connected relay object. One whose
+    /// connection ended would queue the session's frames, and they would be
+    /// written by a dial of that object: here that dial is made, and the
+    /// relay is sent nothing of a session.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_nip77_session_is_never_opened_on_a_relay_object_that_is_not_connected() {
+        let (server, _, manager) = local_relay_and_manager().await;
+        let front = RecordingFront::start(server.url().await.as_str_without_trailing_slash());
+        let url = front.url().to_string();
+        manager.neg_prepare(std::slice::from_ref(&url)).await;
+        let ended = pool_relay(&manager, &url).await;
+        let mut notifications = ended.notifications();
+        front.sever();
+        assert_eq!(
+            next_relay_status(&mut notifications, wait_budget(30)).await,
+            Some(PoolRelayStatus::Idle),
+        );
+
+        let ends = tokio::time::Instant::now() + wait_budget(30);
+        let until = nostr::prelude::Timestamp::now().as_secs() + 60;
+        let answer = manager
+            .neg_remote_ids(&[0xab; 32], &url, 0, until, ends)
+            .await;
+        assert!(matches!(
+            answer,
+            crate::relay::negentropy::NegAnswer::Failed
+        ));
+
+        // Frames leave a relay object in the order it was handed them, so
+        // once the relay acknowledges this one it has been sent everything
+        // handed before it.
+        ended
+            .try_connect()
+            .timeout(CONNECTION_TIMEOUT)
+            .await
+            .expect("the relay is still up");
+        ended
+            .send_event(&throwaway_note("the only frame this object was handed"))
+            .ok_timeout(wait_budget(30))
+            .await
+            .expect("the relay acknowledges it");
+        let verbs: Vec<String> = front
+            .frames()
+            .iter()
+            .filter_map(|frame| serde_json::from_str::<serde_json::Value>(&frame.text).ok())
+            .filter_map(|frame| frame[0].as_str().map(str::to_string))
+            .collect();
+        assert_eq!(
+            verbs,
+            ["EVENT"],
+            "a session's frames were queued on a relay object that was not \
+             connected",
+        );
+    }
 
     /// One production function, comment-free and whitespace-free.
     struct ScannedFn {
         name: String,
         code: String,
-    }
-
-    impl ScannedFn {
-        /// Whether this body runs the wedge check after the LAST event it hands
-        /// a relay — the promise itself. A check that runs before the send
-        /// cannot observe the attempt it exists to repair, and reads as
-        /// compliant to anything that only looks for the call.
-        fn checks_after_sending(&self) -> bool {
-            let last_send = SENDS.iter().filter_map(|send| self.code.rfind(send)).max();
-            match (last_send, self.code.rfind(WEDGE_CHECK)) {
-                (Some(send), Some(check)) => check > send,
-                _ => false,
-            }
-        }
-
-        fn sends(&self) -> bool {
-            SENDS.iter().any(|send| self.code.contains(send))
-        }
     }
 
     /// `line` up to the `//` that starts a comment, string literals respected.
@@ -6953,7 +5928,7 @@ mod tests {
     /// Every production function in `source`, in declaration order.
     ///
     /// Whitespace is squeezed out of each body so a call rustfmt broke over
-    /// three lines is still the same call: `self\n.client\n.send_event_to(`
+    /// three lines is still the same call: `self\n.client\n.send_event(`
     /// matches nothing a line-at-a-time substring search looks for.
     fn scan_production_functions(source: &str) -> Vec<ScannedFn> {
         let production = &source[..source
@@ -6984,25 +5959,87 @@ mod tests {
         functions
     }
 
+    /// Wraps a fixture as a whole production half, so the scan treats it the
+    /// way it treats this file.
+    fn fixture(production: &str) -> String {
+        format!("{production}\n#[cfg(test)]\nmod tests {{}}\n")
+    }
+
+    /// The two calls that register a relay in the publish pool and dial it,
+    /// and the ways an event is handed to a relay: a pool's or a relay
+    /// handle's own send, whatever the receiver is called, an `EVENT` frame
+    /// written through a handle, and this file's two per-relay units.
+    const DIALS: [&str; 2] = ["connect_one(", "add_relays_and_connect("];
+    const SENDS: [&str; 5] = [
+        ".send_event(",
+        ".send_msg(ClientMessage::Event(",
+        ".send_msg(ClientMessage::event(",
+        "send_to_one(client,",
+        "write_event(&relay,",
+    ];
+
+    impl ScannedFn {
+        fn first_of(&self, calls: &[&str]) -> Option<usize> {
+            calls.iter().filter_map(|call| self.code.find(call)).min()
+        }
+
+        /// Whether this body dials before the FIRST event it hands a relay —
+        /// the promise itself. A dial that follows the send registers nothing
+        /// the send could use, and reads as compliant to anything that only
+        /// looks for the call.
+        fn dials_before(&self, sends: &[&str]) -> bool {
+            match (self.first_of(&DIALS), self.first_of(sends)) {
+                (Some(dial), Some(send)) => dial < send,
+                _ => false,
+            }
+        }
+
+        fn sends(&self) -> bool {
+            self.first_of(&SENDS).is_some()
+        }
+    }
+
     /// How a send path breaks the promise. Named rather than described, so a
     /// fixture asserts the fault it means instead of counting faults — a
     /// different fault arriving at the same count is how a blind spot hides.
     #[derive(Debug, PartialEq, Eq)]
     enum SendPathFault {
-        /// Hands an event to a relay and nothing recovers the socket after: one
-        /// left `Connected` with the event unsent swallows every later publish
-        /// to that relay for the life of the process.
-        NoWedgeCheck(String),
-        /// Checks before the send it exists to repair, so it can only ever see
-        /// the previous attempt's socket.
-        CheckBeforeSend(String),
+        /// Hands an event to a relay it never registered: whatever object the
+        /// pool holds for that relay takes the event, one whose connection
+        /// ended included.
+        NoDial(String),
+        /// Dials after the send the dial exists for.
+        DialAfterSend(String),
         /// A per-relay unit is covered by its callers — and this caller does
-        /// not run the check after calling it.
-        DelegatedToUnchecked { sender: String, caller: String },
+        /// not dial before calling it, nor do all of its own callers.
+        DelegatedToUndialled { sender: String, caller: String },
+    }
+
+    /// The functions of `functions` that call `function`.
+    fn callers_of<'a>(
+        functions: &'a [ScannedFn],
+        function: &ScannedFn,
+    ) -> impl Iterator<Item = &'a ScannedFn> {
+        let (name, call) = (function.name.clone(), format!("{}(", function.name));
+        functions
+            .iter()
+            .filter(move |other| other.name != name && other.code.contains(&call))
+    }
+
+    /// Whether `function` dials before it calls `unit`, or leaves the dial
+    /// to callers that every one do.
+    fn dials_before_calling(functions: &[ScannedFn], function: &ScannedFn, unit: &str) -> bool {
+        if function.first_of(&DIALS).is_some() {
+            return function.dials_before(&[unit]);
+        }
+        let call = format!("{}(", function.name);
+        let mut callers = callers_of(functions, function).peekable();
+        callers.peek().is_some()
+            && callers.all(|caller| dials_before_calling(functions, caller, &call))
     }
 
     /// Which functions hand an event to a relay, and which of them break the
-    /// promise that the wedge check runs after they do.
+    /// promise that the relay is registered and dialled first.
     fn audit_send_paths(source: &str) -> (Vec<String>, Vec<SendPathFault>) {
         let functions = scan_production_functions(source);
         let mut senders = Vec::new();
@@ -7010,60 +6047,79 @@ mod tests {
 
         for function in functions.iter().filter(|f| f.sends()) {
             senders.push(function.name.clone());
-            if function.checks_after_sending() {
+            if function.dials_before(&SENDS) {
                 continue;
             }
-            if function.code.contains(WEDGE_CHECK) {
-                faults.push(SendPathFault::CheckBeforeSend(function.name.clone()));
+            if function.first_of(&DIALS).is_some() {
+                faults.push(SendPathFault::DialAfterSend(function.name.clone()));
                 continue;
             }
-            // Or it delegates: a per-relay unit whose every caller runs the
-            // check after calling it is covered, and tearing the socket down
-            // inside the unit would do it once per relay per attempt.
-            let mut callers = functions
-                .iter()
-                .filter(|other| other.name != function.name)
-                .filter(|other| other.code.contains(&format!("{}(", function.name)))
-                .peekable();
+            // Or it delegates: a per-relay unit whose every caller dials
+            // before calling it is covered.
+            let call = format!("{}(", function.name);
+            let mut callers = callers_of(&functions, function).peekable();
             if callers.peek().is_none() {
-                faults.push(SendPathFault::NoWedgeCheck(function.name.clone()));
-            } else if let Some(unchecked) = callers.find(|caller| !caller.checks_after_sending()) {
-                faults.push(SendPathFault::DelegatedToUnchecked {
+                faults.push(SendPathFault::NoDial(function.name.clone()));
+            } else if let Some(undialled) =
+                callers.find(|caller| !dials_before_calling(&functions, caller, &call))
+            {
+                faults.push(SendPathFault::DelegatedToUndialled {
                     sender: function.name.clone(),
-                    caller: unchecked.name.clone(),
+                    caller: undialled.name.clone(),
                 });
             }
         }
         (senders, faults)
     }
 
-    /// Every function that hands an event to a relay runs the wedge check
-    /// afterwards — including one written after this.
+    /// The functions of `source` that hand `send_msg` a frame the call does
+    /// not build: the scan knows an event by its spelling in the call, so it
+    /// cannot vouch for one of these.
+    fn frames_built_elsewhere(source: &str) -> Vec<String> {
+        scan_production_functions(source)
+            .into_iter()
+            .filter(|function| {
+                function.code.matches(".send_msg(").count()
+                    != function.code.matches(".send_msg(ClientMessage::").count()
+            })
+            .map(|function| function.name)
+            .collect()
+    }
+
+    /// Every function that hands an event to a relay registers and dials that
+    /// relay first — including one written after this.
     ///
-    /// Structural, and deliberately so for the ORDER: what the check does is
-    /// pinned against a real socket by
-    /// `the_recovery_terminates_a_real_socket_that_holds_an_unread_message`,
-    /// but that it runs after each production send cannot be, because a wedge
-    /// cannot be built against a real pool in-process (see this section's
-    /// header). A path that moved the call before its send, or stopped making
-    /// it, would look identical from outside until a relay went silent forever
-    /// in the field.
+    /// Structural, for the ORDER: what the registration does is pinned against
+    /// real sockets (`an_event_queued_on_an_ended_relay_object_never_leaves`),
+    /// but that every send path makes it first is a property of the source. A
+    /// path that sent on whatever object the pool held would look identical
+    /// from outside until that object was one whose connection had ended.
+    ///
+    /// The scan knows a frame by how its `send_msg` spells it, so every
+    /// `send_msg` here names its frame in the call.
     #[test]
-    fn every_function_that_sends_an_event_runs_the_wedge_check_after_sending() {
-        let (senders, faults) = audit_send_paths(include_str!("manager.rs"));
+    fn every_function_that_sends_an_event_dials_its_relay_first() {
+        let source = include_str!("manager.rs");
+        let (senders, faults) = audit_send_paths(source);
         assert!(
             faults.is_empty(),
-            "the publish paths have to recover a wedged socket AFTER handing it \
-             an event: {faults:?}",
+            "the publish paths have to register and dial a relay BEFORE handing \
+             it an event: {faults:?}",
+        );
+        let unread = frames_built_elsewhere(source);
+        assert!(
+            unread.is_empty(),
+            "{unread:?} hand `send_msg` a frame built elsewhere, which this scan \
+             cannot tell from an event",
         );
         for expected in [
-            "try_publish_once_heard",
-            "harvest_heard",
-            "offer_harvest",
-            "offer_event_to",
-            "publish_event_background",
+            "write_event",
             "send_to_one",
-            "publish",
+            "try_publish_once",
+            "offer_event_to",
+            "offer_harvest",
+            "try_publish_once_harvesting",
+            "publish_event_background",
         ] {
             assert!(
                 senders.iter().any(|name| name == expected),
@@ -7074,19 +6130,14 @@ mod tests {
     }
 
     /// Every method that publishes an event a CALLER hands it refuses one
-    /// that has a durable fanout row, before anything else: the fanout driver
-    /// is such an event's only sender on any publish pool. The driver's own
-    /// transport is the one sender that does not: its `publish_location` is
-    /// how a recorded location is sent at all, and it reaches the pool
-    /// through `send_location`, which is private to this module.
+    /// that has a durable fanout row, before anything else: the runtime's
+    /// transport is such an event's only sender on any publish pool, and it
+    /// is not in this file.
     #[test]
     fn every_method_that_publishes_a_callers_event_refuses_a_fanout_owned_one_first() {
         let takes_an_event = |function: &ScannedFn| {
             function.code.contains("(&self,event:&Event,")
                 || function.code.contains("(&self,event:Event,")
-                || function
-                    .code
-                    .contains("(&self,signer:Arc<Nip42Signer>,event:&Event,")
         };
         let publishers: Vec<ScannedFn> = scan_production_functions(include_str!("manager.rs"))
             .into_iter()
@@ -7097,38 +6148,18 @@ mod tests {
             names,
             [
                 "publish_event",
-                "publish_unrecorded_answers",
-                "publish_authenticated",
                 "publish_profile_event",
                 "offer_profile_event",
                 "offer_event_to",
-                "publish_location_event",
                 "publish_event_background",
-                "publish_location"
             ],
             "the scan reads the publish entry points, or it is reading nothing",
         );
-        let source: String = include_str!("manager.rs")
-            .split("#[cfg(test)]\nmod tests")
-            .next()
-            .unwrap_or_default()
-            .chars()
-            .filter(|c| !c.is_whitespace())
-            .collect();
-        assert!(
-            source.contains("implfanout::FanoutSendforFanoutTransport{")
-                && source.matches("Self::send_location(").count() == 1
-                && source.matches("RelayManager::send_location(").count() == 1
-                && source.contains("asyncfnsend_location(client:&Client,"),
-            "the send that refuses no fanout-owned event has a caller besides the legacy \
-             entry, which refuses first, and the driver's transport — or is no longer private",
-        );
-        for function in publishers.iter().filter(|f| f.name != "publish_location") {
+        for function in &publishers {
             let body = function.code.split_once('{').map_or("", |(_, body)| body);
             assert!(
                 body.starts_with("Self::refuse_fanout_owned(event)?;")
-                    || body.starts_with("Self::refuse_fanout_owned(&event)?;")
-                    || body.starts_with("ifSelf::refuse_fanout_owned(event).is_err(){"),
+                    || body.starts_with("Self::refuse_fanout_owned(&event)?;"),
                 "`{}` can send an event that has a fanout row: a second sender's \
                  relay answers would be counted as the fanout's own",
                 function.name,
@@ -7136,208 +6167,49 @@ mod tests {
         }
     }
 
-    /// One fanout call per relay at a time on a pool, whichever events they
-    /// carry: the relay sees one call's three attempts, then the other's.
-    ///
-    /// Two calls, each refused three times 600 ms apart by MDK's own loop
-    /// (about 2.5 s in all). Not a race: without the gate both calls send
-    /// their first attempt at once, so the order is interleaved from the
-    /// first frame.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn one_fanout_call_per_relay_at_a_time() {
-        let _ = allow_ws_loopback_for_test();
+    /// The refusal itself, at every entry that publishes a caller's event:
+    /// an event a fanout record owns is refused and its relay never dialled,
+    /// and the same event is taken once nothing owns it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn every_publish_entry_refuses_a_fanout_owned_event_and_dials_nothing() {
         let relay = ScriptedRelay::start();
-        let offered = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let seen = Arc::clone(&offered);
-        relay.on_publish(move |event| {
-            seen.lock().expect("offers").push(event.id);
-            Verdict::Refuse("blocked: not here".to_string())
-        });
+        let relays = [relay.url().to_string()];
         let manager = RelayManager::new();
-        let (first, second) = (fanout_message(), fanout_message());
-        // Two transports of one manager share the gate.
-        let (a, b) = (manager.fanout_transport(), manager.fanout_transport());
+        let owned = throwaway_note("a fanout record owns this");
+        fanout::own(&cgka_traits::MessageId::new(owned.id.as_bytes().to_vec()));
 
-        let outcomes: [FanoutTargetOutcome; 2] =
-            tokio::join!(a.call(relay.url(), &first), b.call(relay.url(), &second)).into();
-        for outcome in outcomes {
+        let refusals = [
+            manager.publish_event(&owned, &relays).await.err(),
+            manager.publish_profile_event(&owned, &relays).await.err(),
+            manager.offer_profile_event(&owned, &relays).await.err(),
+            manager
+                .offer_event_to(&owned, relay.url(), wait_budget(30))
+                .await
+                .err(),
+            manager
+                .publish_event_background(owned.clone(), &relays)
+                .err(),
+        ];
+        fanout::disown_for_test(&owned.id);
+        for (entry, refusal) in refusals.iter().enumerate() {
             assert!(
-                matches!(
-                    &outcome,
-                    FanoutTargetOutcome::Failed(failure)
-                        if failure.kind() == TransportEndpointFailureKind::TerminalRejected
-                ),
-                "premise: each call was refused on every attempt, and proved it",
+                matches!(refusal, Some(RelayError::FanoutOwned)),
+                "publish entry {entry} took an event a fanout record owns",
             );
         }
-        let order = offered.lock().expect("offers").clone();
-        assert_eq!(order.len(), 6, "premise: three attempts per call");
-        assert!(
-            order[..3].iter().all(|id| *id == order[0])
-                && order[3..].iter().all(|id| *id == order[3])
-                && order[0] != order[3],
-            "two fanout calls were under way to one relay at once",
+        assert_eq!(
+            (relay.connections(), relay.offers()),
+            (0, 0),
+            "a refused event's relay was dialled",
         );
-    }
-
-    /// Waits, without sleeping, until some task other than this test stands
-    /// at `gate`: a caller takes a handle on a relay's gate before it waits
-    /// for it.
-    async fn someone_waits_at(gate: &Arc<tokio::sync::Mutex<()>>, handles_before: usize) {
-        while Arc::strong_count(gate) <= handles_before {
-            tokio::task::yield_now().await;
-        }
-    }
-
-    /// A fanout call that ends ambiguously makes MDK's client disconnect its
-    /// relay, and a legacy commit publish under way to that relay would read
-    /// a failure and roll its commit back. So neither is under way to a relay
-    /// while the other is: each waits at that relay's gate.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_legacy_publish_and_a_fanout_call_never_run_to_one_relay_at_once() {
-        let _ = allow_ws_loopback_for_test();
-        let relay = ScriptedRelay::start();
-        let bystander = ScriptedRelay::start();
-        let manager = RelayManager::new();
-        let url = RelayManager::validate_single_relay_url(relay.url()).expect("a relay url");
-        let gate_of = |manager: &RelayManager| {
-            Arc::clone(
-                manager
-                    .fanout_gates
-                    .lock()
-                    .expect("gates")
-                    .get(&url)
-                    .expect("the relay has a gate"),
-            )
-        };
-
-        // A fanout call to the relay is under way: it holds the relay's gate.
-        let fanout_call =
-            hold_fanout_gates(&manager.fanout_gates, std::slice::from_ref(&url)).await;
-        let gate = gate_of(&manager);
-        let handles = Arc::strong_count(&gate);
-        let note = throwaway_note("a commit published the legacy way");
-        let targets = [relay.url().to_string(), bystander.url().to_string()];
-        let legacy = manager.publish_event(&note, &targets);
-        tokio::pin!(legacy);
-        tokio::select! {
-            biased;
-            _ = &mut legacy => panic!(
-                "a legacy publish ran to a relay while a fanout call to it was under way",
-            ),
-            () = someone_waits_at(&gate, handles) => {}
-        }
-        assert!(
-            relay.connections() == 0 && bystander.published().is_empty(),
-            "the legacy publish sent before it had the relay to itself",
-        );
-        drop(fanout_call);
-        assert!(legacy.await.expect("the relays are up").is_success());
-        assert!(relay.published().iter().any(|event| event.id == note.id));
-
-        // And the other way round: a legacy publish under way holds it.
-        let legacy_publish =
-            hold_fanout_gates(&manager.fanout_gates, std::slice::from_ref(&url)).await;
-        let handles = Arc::strong_count(&gate);
-        let message = fanout_message();
-        let transport = manager.fanout_transport();
-        let call = transport.call(relay.url(), &message);
-        tokio::pin!(call);
-        let before = relay.published().len();
-        tokio::select! {
-            biased;
-            _ = &mut call => panic!(
-                "a fanout call ran to a relay while a legacy publish to it was under way",
-            ),
-            () = someone_waits_at(&gate, handles) => {}
-        }
-        assert_eq!(relay.published().len(), before);
-        drop(legacy_publish);
-        assert!(matches!(call.await, FanoutTargetOutcome::Accepted));
-    }
-
-    /// A drive waits for a relay another send holds for a bounded time and
-    /// no longer: the relay is then not taken — nothing is registered,
-    /// dialled or handed over — and a drive's budget stays a true one. Once
-    /// the other send is done the relay is taken at once. On a paused clock,
-    /// which only the wait itself can move.
-    #[tokio::test(start_paused = true)]
-    async fn a_relay_another_send_holds_is_not_taken_for_a_fanout_call_until_it_is_free() {
-        let manager = RelayManager::new();
-        let target = "wss://busy.gate-canary4e7a.example.com";
-        let url = RelayManager::validate_single_relay_url(target).expect("a relay url");
-        let held = hold_fanout_gates(&manager.fanout_gates, std::slice::from_ref(&url)).await;
-        let transport = manager.fanout_transport();
-        let began = tokio::time::Instant::now();
-
-        let taken = transport.take(target).await.is_some();
 
         assert_eq!(
-            began.elapsed(),
-            Duration::from_secs(fanout::GATE_WAIT_SECS),
-            "the call did not wait exactly its bound for the relay",
+            manager
+                .offer_event_to(&owned, relay.url(), wait_budget(30))
+                .await
+                .expect("nothing owns the event now"),
+            SendAck::Accepted,
         );
-        assert!(
-            !taken,
-            "a relay another send held was taken for a fanout call",
-        );
-        assert!(
-            manager.client.relay(target).await.is_err(),
-            "a relay was registered, or dialled, for a call that never had it",
-        );
-        drop(held);
-        let began = tokio::time::Instant::now();
-        assert!(transport.take(target).await.is_some());
-        assert_eq!(
-            began.elapsed(),
-            Duration::ZERO,
-            "a free relay was waited for"
-        );
-    }
-
-    /// The relay's gate serves whoever waits for it in the order they came:
-    /// a fanout call waiting for a relay is let in ahead of every send that
-    /// asked after it, and that send waits until the call is done.
-    // What each task holds, and for how long, is what is being shown.
-    #[allow(clippy::significant_drop_tightening)]
-    #[tokio::test(start_paused = true)]
-    async fn a_fanout_call_waiting_for_a_relay_goes_ahead_of_every_later_send() {
-        let manager = RelayManager::new();
-        let target = "wss://queued.gate-canary4e7a.example.com";
-        let url = RelayManager::validate_single_relay_url(target).expect("a relay url");
-        let held = hold_fanout_gates(&manager.fanout_gates, std::slice::from_ref(&url)).await;
-        let transport = Arc::new(manager.fanout_transport());
-
-        let waiting = tokio::spawn({
-            let transport = Arc::clone(&transport);
-            async move { transport.take(target).await }
-        });
-        tokio::task::yield_now().await;
-        let later = tokio::spawn({
-            let gates = Arc::clone(&manager.fanout_gates);
-            async move { hold_fanout_gates(&gates, std::slice::from_ref(&url)).await }
-        });
-        tokio::task::yield_now().await;
-        assert!(!waiting.is_finished() && !later.is_finished(), "premise");
-
-        drop(held);
-        let taken = waiting
-            .await
-            .expect("the task ran")
-            .expect("the waiting call was not let in when the relay came free");
-        tokio::task::yield_now().await;
-        assert!(
-            !later.is_finished(),
-            "a later send was let in beside the fanout call that was waiting first",
-        );
-        drop(taken);
-        assert_eq!(later.await.expect("the task ran").len(), 1);
-    }
-
-    /// Wraps a fixture as a whole production half, so the scan treats it the
-    /// way it treats this file.
-    fn fixture(production: &str) -> String {
-        format!("{production}\n#[cfg(test)]\nmod tests {{}}\n")
     }
 
     /// A commented-out call site is not a call site.
@@ -7345,16 +6217,16 @@ mod tests {
     fn the_scan_reads_code_and_not_comments() {
         let (senders, faults) = audit_send_paths(&fixture(
             "async fn publish(client: &Client) {
-                 client.send_event_to(urls, event).await;
-                 // recover_wedged_publish_sockets(client, urls).await;
+                 // connect_one(client, url, bound).await;
+                 client.send_event(event).to(urls).await;
              }",
         ));
         assert_eq!(senders, ["publish"]);
         assert_eq!(
             faults,
-            [SendPathFault::NoWedgeCheck("publish".to_string())],
-            "a `//` in front of the call site is the whole of {WEDGE_CHECK}, \
-             and it cannot be allowed to read as a call",
+            [SendPathFault::NoDial("publish".to_string())],
+            "a `//` in front of the call site is the whole of the dial, and it \
+             cannot be allowed to read as a call",
         );
     }
 
@@ -7364,11 +6236,11 @@ mod tests {
     fn the_scan_keeps_a_line_that_carries_a_url_literal() {
         let (senders, faults) = audit_send_paths(&fixture(
             "async fn publish(client: &Client) {
-                 let urls = [\"wss://relay.example.com\"]; client.send_event_to(urls, event).await;
+                 let urls = [\"wss://relay.example.com\"]; client.send_event(event).to(urls).await;
              }",
         ));
         assert_eq!(senders, ["publish"]);
-        assert_eq!(faults, [SendPathFault::NoWedgeCheck("publish".to_string())]);
+        assert_eq!(faults, [SendPathFault::NoDial("publish".to_string())]);
     }
 
     /// A call rustfmt broke over lines is still that call.
@@ -7378,33 +6250,33 @@ mod tests {
             "async fn publish(&self) {
                  let _sent = self
                      .client
-                     .send_event_to(urls, event)
+                     .send_event(event)
                      .await;
              }",
         ));
         assert_eq!(senders, ["publish"], "the split send has to be found");
-        assert_eq!(faults, [SendPathFault::NoWedgeCheck("publish".to_string())]);
+        assert_eq!(faults, [SendPathFault::NoDial("publish".to_string())]);
     }
 
     /// A `pub(crate)` body belongs to itself, not to whatever came before it.
     #[test]
     fn the_scan_attributes_a_pub_crate_body_to_its_own_function() {
         let (senders, faults) = audit_send_paths(&fixture(
-            "async fn checked(client: &Client) {
-                 client.send_event_to(urls, event).await;
-                 recover_wedged_publish_sockets(client, urls).await;
+            "async fn dialled(client: &Client) {
+                 connect_one(client, url, bound).await;
+                 client.send_event(event).to(urls).await;
              }
 
-             pub(crate) async fn unchecked(client: &Client) {
-                 client.send_event_to(urls, event).await;
+             pub(crate) async fn undialled(client: &Client) {
+                 client.send_event(event).to(urls).await;
              }",
         ));
-        assert_eq!(senders, ["checked", "unchecked"], "{senders:?}");
+        assert_eq!(senders, ["dialled", "undialled"], "{senders:?}");
         assert_eq!(
             faults,
-            [SendPathFault::NoWedgeCheck("unchecked".to_string())],
+            [SendPathFault::NoDial("undialled".to_string())],
             "a declaration the scan misses appends its body to the function \
-             before it, where it inherits that one's check",
+             before it, where it inherits that one's dial",
         );
     }
 
@@ -7417,34 +6289,123 @@ mod tests {
              }",
         ));
         assert_eq!(senders, ["hand_it_over"], "{senders:?}");
+        assert_eq!(faults, [SendPathFault::NoDial("hand_it_over".to_string())],);
+    }
+
+    /// A send is a send whatever its receiver is called, and an `EVENT`
+    /// frame written through a handle is one too.
+    #[test]
+    fn the_scan_knows_a_send_by_its_call_and_not_by_its_receiver() {
+        for send in [
+            "handle.send_event(event)",
+            "self.pool.send_event(event).to(urls)",
+            "handle.send_msg(ClientMessage::event(event))",
+            "handle
+                 .send_msg(ClientMessage::Event(Cow::Borrowed(event)))
+                 .wait_until_sent(bound)",
+        ] {
+            let (senders, faults) = audit_send_paths(&fixture(&format!(
+                "async fn hand_it_over(handle: &Relay, event: &Event) {{
+                     let _ = {send}.await;
+                 }}",
+            )));
+            assert_eq!(senders, ["hand_it_over"], "{send}");
+            assert_eq!(
+                faults,
+                [SendPathFault::NoDial("hand_it_over".to_string())],
+                "{send}",
+            );
+        }
+    }
+
+    /// A `send_msg` handed a frame built elsewhere is named, whatever the
+    /// frame holds; one that builds a frame that is no event in the call is
+    /// neither a send nor such a frame.
+    #[test]
+    fn the_scan_names_a_frame_it_cannot_read() {
+        let source = fixture(
+            "async fn hand_it_over(handle: &Relay, frame: ClientMessage<'_>) {
+                 let _ = handle.send_msg(frame).await;
+             }
+
+             async fn close_it(handle: &Relay, id: SubscriptionId) {
+                 let _ = handle
+                     .send_msg(ClientMessage::Close(Cow::Owned(id)))
+                     .await;
+             }",
+        );
+        assert_eq!(frames_built_elsewhere(&source), ["hand_it_over"]);
+        let (senders, faults) = audit_send_paths(&source);
+        assert!(senders.is_empty() && faults.is_empty(), "{senders:?}");
+    }
+
+    /// A unit's caller may itself leave the dial to its callers: the chain
+    /// is covered while every path down it starts at a dial, and names the
+    /// caller under which one does not.
+    #[test]
+    fn the_scan_follows_a_send_unit_through_a_caller_that_delegates_too() {
+        let units = "async fn write_event(relay: &Relay, event: &Event) {
+                 let _ = relay.send_msg(ClientMessage::Event(frame)).await;
+             }
+
+             async fn send_to_one(client: &Client, url: &RelayUrl) {
+                 let _ = write_event(&relay, event, bound).await;
+             }";
+        let (senders, faults) = audit_send_paths(&fixture(&format!(
+            "{units}
+
+             async fn harvest(client: &Client) {{
+                 add_relays_and_connect(client, urls).await;
+                 let _outcomes = urls.map(|url| send_to_one(client, url, event, bound));
+             }}",
+        )));
+        assert_eq!(senders, ["write_event", "send_to_one", "harvest"]);
+        assert_eq!(faults, []);
+
+        let (_, undialled) = audit_send_paths(&fixture(&format!(
+            "{units}
+
+             async fn harvest(client: &Client) {{
+                 let _outcomes = urls.map(|url| send_to_one(client, url, event, bound));
+             }}",
+        )));
         assert_eq!(
-            faults,
-            [SendPathFault::NoWedgeCheck("hand_it_over".to_string())],
+            undialled,
+            [
+                SendPathFault::DelegatedToUndialled {
+                    sender: "write_event".to_string(),
+                    caller: "send_to_one".to_string(),
+                },
+                SendPathFault::DelegatedToUndialled {
+                    sender: "send_to_one".to_string(),
+                    caller: "harvest".to_string(),
+                },
+                SendPathFault::NoDial("harvest".to_string()),
+            ],
         );
     }
 
-    /// A check that runs before the send is not a check.
+    /// A dial that follows the send is not a dial.
     #[test]
-    fn the_scan_rejects_a_check_that_runs_before_the_send() {
+    fn the_scan_rejects_a_dial_that_follows_the_send() {
         let (_, faults) = audit_send_paths(&fixture(
             "async fn publish(client: &Client) {
-                 recover_wedged_publish_sockets(client, urls).await;
-                 client.send_event_to(urls, event).await;
+                 client.send_event(event).to(urls).await;
+                 add_relays_and_connect(client, urls).await;
              }",
         ));
         assert_eq!(
             faults,
-            [SendPathFault::CheckBeforeSend("publish".to_string())],
-            "a check that runs first never sees the socket its own attempt \
-             wedged, and reads as compliant to anything that only looks for \
-             the call",
+            [SendPathFault::DialAfterSend("publish".to_string())],
+            "a dial that runs second registers nothing its own send could use, \
+             and reads as compliant to anything that only looks for the call",
         );
     }
 
     /// A per-relay unit is covered by its callers, and only while they cover
     /// it.
     #[test]
-    fn the_scan_accepts_a_send_unit_every_caller_checks_after() {
+    fn the_scan_accepts_a_send_unit_every_caller_dials_before() {
         let delegating = "async fn send_to_one(client: &Client, url: &RelayUrl) {
                  let _ = relay.send_event(event).await;
              }";
@@ -7452,51 +6413,88 @@ mod tests {
             "{delegating}
 
              async fn harvest(client: &Client) {{
+                 add_relays_and_connect(client, urls).await;
                  let _outcomes = urls.map(|url| send_to_one(client, url, event, bound));
-                 recover_wedged_publish_sockets(client, urls).await;
              }}",
         )));
         assert_eq!(senders, ["send_to_one", "harvest"], "{senders:?}");
         assert_eq!(
             faults,
             [],
-            "the caller checks after the call, so both are covered and the unit \
-             must not be asked to tear a socket down once per relay"
+            "the caller dials before the call, so both are covered"
         );
 
         let (_, reversed) = audit_send_paths(&fixture(&format!(
             "{delegating}
 
              async fn harvest(client: &Client) {{
-                 recover_wedged_publish_sockets(client, urls).await;
                  let _outcomes = urls.map(|url| send_to_one(client, url, event, bound));
+                 add_relays_and_connect(client, urls).await;
              }}",
         )));
         assert_eq!(
             reversed,
             [
-                SendPathFault::DelegatedToUnchecked {
+                SendPathFault::DelegatedToUndialled {
                     sender: "send_to_one".to_string(),
                     caller: "harvest".to_string(),
                 },
-                SendPathFault::CheckBeforeSend("harvest".to_string()),
+                SendPathFault::DialAfterSend("harvest".to_string()),
             ],
-            "the delegation is good only while the caller's check follows the \
+            "the delegation is good only while the caller's dial precedes the \
              call",
         );
     }
 
-    /// A REQ Haven forgets to close is a socket that can never sleep:
-    /// `should_sleep` is false while ANY subscription is registered
-    /// (`nostr-relay-pool-0.44.3 inner.rs:444-456`), and this pool no longer
-    /// pings, so such a socket stays open carrying nothing at all.
+    /// Fails with the name of the primitive that left a REQ behind, so a red
+    /// run names the leak instead of only reporting a non-empty map.
+    async fn assert_no_long_lived_subscription(manager: &RelayManager, after: &str) {
+        let registered = manager.client.subscriptions().await;
+        assert!(
+            registered.is_empty(),
+            "{after} left a long-lived subscription registered; the socket can \
+             never sleep while one exists",
+        );
+    }
+
+    /// Refuses every REQ that names `0` as an author, so ONE relay can serve
+    /// both the ordinary `EOSE` read path and the `CLOSED` one.
+    #[derive(Debug)]
+    struct RefuseAuthor(PublicKey);
+
+    impl QueryPolicy for RefuseAuthor {
+        fn admit_query<'a>(
+            &'a self,
+            query: &'a mut Filter,
+            _addr: &'a std::net::SocketAddr,
+        ) -> PolicyFuture<'a, QueryPolicyResult> {
+            Box::pin(async move {
+                if query
+                    .authors
+                    .as_ref()
+                    .is_some_and(|authors| authors.contains(&self.0))
+                {
+                    QueryPolicyResult::reject(
+                        MachineReadablePrefix::Blocked,
+                        "author not served here",
+                    )
+                } else {
+                    QueryPolicyResult::Accept
+                }
+            })
+        }
+    }
+
+    /// A REQ Haven forgets to close is a socket that can never sleep: the
+    /// idle monitor leaves a socket open while ANY subscription is registered
+    /// on it, and this pool does not ping, so such a socket stays open
+    /// carrying nothing at all.
     ///
     /// Two assertions, because neither can see the other's leak.
-    /// `subscriptions()` reports only LONG-LIVED registrations (`inner.rs:294`
-    /// filters the auto-closing ones out) — the `subscribe_to` class, caught
-    /// the instant a fetch returns. The auto-closing REQs are invisible there
-    /// and are covered by the socket actually reaching `Sleeping`, which reads
-    /// the unfiltered map.
+    /// `subscriptions()` reports only LONG-LIVED registrations (it filters the
+    /// ones that close themselves out) — caught the instant a fetch returns.
+    /// Those are invisible there and are covered by the socket actually
+    /// reaching `Sleeping`, which reads the unfiltered map.
     ///
     /// # What is driven, and what is NOT
     ///
@@ -7517,8 +6515,9 @@ mod tests {
     async fn every_fetch_primitive_leaves_no_subscription_registered() {
         let _ = allow_ws_loopback_for_test();
         let refused_author = nostr::prelude::Keys::generate().public_key();
-        let server =
-            LocalRelay::new(RelayBuilder::default().query_policy(RefuseAuthor(refused_author)));
+        let server = LocalRelay::builder()
+            .query_policy(RefuseAuthor(refused_author))
+            .build();
         server.run().await.expect("local relay runs");
         let url = server.url().await.to_string();
         let relays = vec![url.clone()];
@@ -7554,104 +6553,12 @@ mod tests {
         );
         assert_no_long_lived_subscription(&manager, "fetch_events_per_relay (CLOSED)").await;
 
-        let relay = manager
-            .client
-            .relay(url.as_str())
-            .await
-            .expect("the fetches added the relay to the pool");
-        let mut notifications = relay.notifications();
+        let mut notifications = pool_relay(&manager, &url).await.notifications();
         assert_eq!(
             next_relay_status(&mut notifications, wait_budget(180)).await,
-            Some(nostr_sdk::prelude::RelayStatus::Sleeping),
+            Some(PoolRelayStatus::Sleeping),
             "a socket the fetches left a REQ on can never sleep, and this pool \
              sends no keepalive — it would stay open forever carrying nothing",
-        );
-    }
-
-    /// Fails with the name of the primitive that left a REQ behind, so a red
-    /// run names the leak instead of only reporting a non-empty map.
-    async fn assert_no_long_lived_subscription(manager: &RelayManager, after: &str) {
-        let registered = manager.client.subscriptions().await;
-        assert!(
-            registered.is_empty(),
-            "{after} left a long-lived subscription registered; the socket can \
-             never sleep while one exists: {registered:?}",
-        );
-    }
-
-    // ------------------------------------------------------------------
-    // Location publish: ONE bounded fan-out, never a retry.
-    //
-    // A location sample is neither durable nor worth a ladder — the next tick
-    // carries a fresher position within 168 s — so the entire budget is one
-    // attempt bounded by `CONNECTION_TIMEOUT + LOCATION_ACK_WINDOW`. What must
-    // survive from the 3-attempt ladder is its ERROR contract, which Dart
-    // matches on (`AllRelaysFailed`, `DeviceClockRejected`).
-    // ------------------------------------------------------------------
-
-    /// The whole location ladder costs one attempt and nothing else: no
-    /// backoff (there is no second attempt to space) and no second connect.
-    /// Worst case is `CONNECTION_TIMEOUT + LOCATION_ACK_WINDOW` = 10 s, which
-    /// is what bounds how long one publish keeps the radio awake.
-    ///
-    /// Driven through the REAL [`publish_with_retry`] with the REAL constants,
-    /// on a pure attempt future: the ladder's arithmetic is the thing under
-    /// test, and a socket would only add a race to it.
-    #[tokio::test(start_paused = true)]
-    async fn location_ladder_worst_case_equals_one_publish_attempt() {
-        let attempts = std::cell::Cell::new(0u32);
-
-        let started = tokio::time::Instant::now();
-        let result = publish_with_retry(
-            LOCATION_PUBLISH_ATTEMPTS,
-            Duration::ZERO,
-            || 0,
-            |_| {
-                attempts.set(attempts.get() + 1);
-                async {
-                    // The worst one attempt can cost: a full handshake against a
-                    // relay that never completes it, then a fan-out that returns
-                    // at its own window because nothing answered.
-                    tokio::time::sleep(CONNECTION_TIMEOUT).await;
-                    let _ =
-                        tokio::time::timeout(LOCATION_ACK_WINDOW, futures::future::pending::<()>())
-                            .await;
-                    Ok(dummy_publish_result(false))
-                }
-            },
-        )
-        .await;
-
-        assert!(
-            matches!(result, Err(RelayError::AllRelaysFailed)),
-            "a publish no relay acknowledged is still an error, so Dart's \
-             existing failure handling is unchanged",
-        );
-        assert_eq!(
-            attempts.get(),
-            1,
-            "a location is never re-sent: the retry would spend a second wake \
-             on a position the next tick already supersedes",
-        );
-        assert_eq!(
-            started.elapsed(),
-            CONNECTION_TIMEOUT + LOCATION_ACK_WINDOW,
-            "one connect plus one per-relay window is the whole budget",
-        );
-        assert_eq!(
-            started.elapsed(),
-            Duration::from_secs(10),
-            "the documented worst case moved",
-        );
-
-        let commit_ladder = (CONNECTION_TIMEOUT + DEFAULT_TIMEOUT)
-            .saturating_mul(MAX_PUBLISH_ATTEMPTS)
-            + PUBLISH_RETRY_BACKOFF.saturating_mul(MAX_PUBLISH_ATTEMPTS - 1);
-        assert!(
-            started.elapsed() * 4 < commit_ladder,
-            "the point of the location path is that it is a fraction of the \
-             ladder a commit still pays: {:?} vs {commit_ladder:?}",
-            started.elapsed(),
         );
     }
 
@@ -7664,15 +6571,15 @@ mod tests {
         seen: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     }
 
-    impl nostr_sdk::local_relay::WritePolicy for RefuseAndCount {
+    impl WritePolicy for RefuseAndCount {
         fn admit_event<'a>(
             &'a self,
             _event: &'a Event,
             _addr: &'a std::net::SocketAddr,
-        ) -> BoxedFuture<'a, PolicyResult> {
+        ) -> PolicyFuture<'a, WritePolicyResult> {
             Box::pin(async move {
                 self.seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                PolicyResult::Reject(self.reason.clone())
+                WritePolicyResult::reject(MachineReadablePrefix::Blocked, self.reason.clone())
             })
         }
     }
@@ -7687,336 +6594,18 @@ mod tests {
         std::sync::Arc<std::sync::atomic::AtomicUsize>,
     ) {
         let seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let server = LocalRelay::new(RelayBuilder::default().write_policy(RefuseAndCount {
-            reason: reason.to_string(),
-            seen: std::sync::Arc::clone(&seen),
-        }));
+        let server = LocalRelay::builder()
+            .write_policy(RefuseAndCount {
+                reason: reason.to_string(),
+                seen: std::sync::Arc::clone(&seen),
+            })
+            .build();
         server.run().await.expect("local relay runs");
         let url = server.url().await.to_string();
         (server, url, seen)
     }
 
-    /// One relay that never answers must not extend the publish past its own
-    /// window, and must not cost the ack the other relay gave.
-    ///
-    /// # Why the wall-clock bound is two-sided, and tight
-    ///
-    /// [`LOCATION_ACK_WINDOW`] is the only thing that decides how long ONE
-    /// location tick holds the modem awake, and nothing else pins its VALUE: a
-    /// window widened to [`DEFAULT_TIMEOUT`] keeps every other assertion in this
-    /// file green (the outcome partition is identical) while a wedged relay
-    /// holds the radio for 15 s instead of 10. So the upper bound is the
-    /// documented sum plus a small scaled slack, not "twice the contract".
-    ///
-    /// The lower bound is that same sum, because the wedged relay forces BOTH
-    /// phases in sequence: the WebSocket handshake can only end at
-    /// [`CONNECTION_TIMEOUT`], and the send that follows can only end at the ack
-    /// window. A timer never fires early, so this cannot flake — and it is what
-    /// catches the opposite regression, a window cut so short that a healthy but
-    /// slow relay is recorded silent.
-    ///
-    /// The arithmetic of the LADDER (one attempt, no backoff) is pinned without
-    /// a socket by `location_ladder_worst_case_equals_one_publish_attempt`.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn publish_location_event_folds_a_stalled_relay_after_its_own_window() {
-        let _ = allow_ws_loopback_for_test();
-        let fast = LocalRelay::new(RelayBuilder::default());
-        fast.run().await.expect("local relay runs");
-        let relays = vec![fast.url().await.to_string(), hung_relay_url().await];
-        let expected = RelayManager::validate_relay_urls(&relays)
-            .expect("ws:// loopback urls validate with the opt-in installed");
-
-        let manager = RelayManager::new();
-        let started = std::time::Instant::now();
-        let result = manager
-            .publish_location_event(&throwaway_note("one live relay is enough"), &relays)
-            .await
-            .expect("one relay accepted, so the publish succeeded");
-        let elapsed = started.elapsed();
-
-        assert_eq!(
-            result.accepted_by,
-            vec![expected[0].to_string()],
-            "a location needs one ack, and it got one: {result:?}",
-        );
-        assert_eq!(
-            result.failed,
-            vec![expected[1].to_string()],
-            "the relay that never spoke is silent, not a rejection: {result:?}",
-        );
-        assert!(
-            result.rejected_by.is_empty(),
-            "nobody refused this event: {result:?}",
-        );
-        assert!(
-            elapsed >= CONNECTION_TIMEOUT + LOCATION_ACK_WINDOW,
-            "the wedged relay forces the connect timeout and then the full ack \
-             window; finishing sooner means one of the two was shortened, and a \
-             shortened ack window records a healthy-but-slow relay as silent; \
-             took {elapsed:?}",
-        );
-        assert!(
-            elapsed < CONNECTION_TIMEOUT + LOCATION_ACK_WINDOW + wait_budget(3),
-            "a wedged relay must not hold the radio awake past this publish's \
-             own bound of {:?}; took {elapsed:?}. Widening LOCATION_ACK_WINDOW \
-             to DEFAULT_TIMEOUT changes no outcome anywhere else in this file — \
-             this is the assertion that costs it",
-            CONNECTION_TIMEOUT + LOCATION_ACK_WINDOW,
-        );
-    }
-
-    /// Zero acks is an error, and the refused event is offered exactly once.
-    ///
-    /// Both halves in one test on purpose: "never retries" is only meaningful
-    /// on the outcome that WOULD retry on the commit ladder.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn publish_location_event_never_retries() {
-        let _ = allow_ws_loopback_for_test();
-        let (_server, url, seen) = refusing_relay("rate-limited: slow down").await;
-
-        let manager = RelayManager::new();
-        let result = manager
-            .publish_location_event(&throwaway_note("refused everywhere"), &[url])
-            .await;
-
-        assert!(
-            matches!(result, Err(RelayError::AllRelaysFailed)),
-            "no relay acknowledged, so the publish failed: {result:?}",
-        );
-        assert_eq!(
-            seen.load(std::sync::atomic::Ordering::SeqCst),
-            1,
-            "the location was offered once; a retry spends another radio wake \
-             re-sending a position the next tick supersedes",
-        );
-    }
-
-    /// One relay's `OK true` is the whole success condition — but the relay
-    /// that said `OK false` still has to survive into the result, because that
-    /// is the only place a clock verdict can be read from.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn publish_location_event_succeeds_on_one_ok_and_still_reports_the_refusal() {
-        let _ = allow_ws_loopback_for_test();
-        let accepting = LocalRelay::new(RelayBuilder::default());
-        accepting.run().await.expect("local relay runs");
-        let (_refuser, refused_url, _seen) = refusing_relay("rate-limited: slow down").await;
-        let relays = vec![accepting.url().await.to_string(), refused_url];
-        let expected = RelayManager::validate_relay_urls(&relays)
-            .expect("ws:// loopback urls validate with the opt-in installed");
-
-        let manager = RelayManager::new();
-        let result = manager
-            .publish_location_event(&throwaway_note("one ack is enough"), &relays)
-            .await
-            .expect("one relay accepted");
-
-        assert!(result.is_success());
-        assert_eq!(
-            result.accepted_by,
-            vec![expected[0].to_string()],
-            "only the relay that returned OK true accepted it: {result:?}",
-        );
-        assert_eq!(
-            result.rejected_by.len(),
-            1,
-            "the refusal is an answer and must be reported: {result:?}",
-        );
-        assert_eq!(result.rejected_by[0].0, expected[1].to_string());
-        assert!(result.failed.is_empty(), "both relays answered: {result:?}");
-    }
-
-    /// The one error contract the user is told of rather than merely shown a
-    /// failure: the clock complaint, carried typed to the clock-skew check.
-    /// Dropping the ladder around the fan-out would silently flatten it to
-    /// `AllRelaysFailed` and the fast-clock outage would go quiet again.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn publish_location_event_reports_a_clock_rejection_without_retrying() {
-        // NIP-01's `invalid:` prefix, as a relay refusing a timestamp sends it:
-        // under a prefix other than `invalid:` or `blocked:` a timestamp
-        // mention is no clock complaint (`clock_skew::classify_clock_refusal`).
-        let relay = crate::relay::scripted_relay::ScriptedRelay::start();
-        relay.on_publish(|_| {
-            crate::relay::scripted_relay::Verdict::Refuse(
-                "invalid: created_at is in the future".to_string(),
-            )
-        });
-
-        let manager = RelayManager::new();
-        let result = manager
-            .publish_location_event(
-                &throwaway_note("too new for this relay"),
-                &[relay.url().to_string()],
-            )
-            .await;
-
-        assert!(
-            matches!(
-                result,
-                Err(RelayError::DeviceClockRejected {
-                    complaint: clock_skew::DeviceClockComplaint::Ahead,
-                }),
-            ),
-            "the relay said the timestamp was in the future, and that verdict \
-             is the one publish failure the user can act on: {result:?}",
-        );
-        assert_eq!(
-            relay.offers(),
-            1,
-            "a hopeless clock rejection is not retried either",
-        );
-    }
-
-    /// khatru answers a timestamp out of its window under `blocked:`, not
-    /// `invalid:` (its `handleNormal` prefixes every policy verdict so): the
-    /// clock verdict and the no-retry rule read it all the same.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_khatru_relay_refusing_the_timestamp_is_a_clock_rejection_without_a_retry() {
-        let relay = crate::relay::scripted_relay::ScriptedRelay::start();
-        relay.on_publish(|_| {
-            crate::relay::scripted_relay::Verdict::Refuse(
-                "blocked: event too much in the future".to_string(),
-            )
-        });
-
-        let result = RelayManager::new()
-            .publish_location_event(
-                &throwaway_note("too new for a khatru relay"),
-                &[relay.url().to_string()],
-            )
-            .await;
-
-        assert!(
-            matches!(
-                result,
-                Err(RelayError::DeviceClockRejected {
-                    complaint: clock_skew::DeviceClockComplaint::Ahead,
-                }),
-            ),
-            "khatru's timestamp refusal was not read as the clock verdict: {result:?}",
-        );
-        assert_eq!(
-            relay.offers(),
-            1,
-            "a hopeless clock rejection is not retried"
-        );
-    }
-
-    /// An event signed hours ago and refused as too old is refused for its
-    /// age: the publish fails as any unacknowledged one does, with no clock
-    /// verdict, where the same refusal of a fresh event is one.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn an_old_event_refused_as_too_old_is_no_clock_rejection() {
-        // The event's age is read off the manager's clock alone, never the
-        // wall clock, so no stall of the test can change it.
-        const NOW: u64 = 1_700_000_000;
-        let relay = crate::relay::scripted_relay::ScriptedRelay::start();
-        relay.on_publish(|_| {
-            crate::relay::scripted_relay::Verdict::Refuse("blocked: event too old".to_string())
-        });
-        let signed_at = |secs: u64, content: &str| {
-            nostr::prelude::EventBuilder::new(Kind::TextNote, content)
-                .custom_created_at(nostr::prelude::Timestamp::from(secs))
-                .sign_with_keys(&nostr::prelude::Keys::generate())
-                .expect("sign")
-        };
-        let result = RelayManager::at_for_test(NOW)
-            .publish_location_event(
-                &signed_at(NOW - 3 * 3600, "signed hours ago"),
-                &[relay.url().to_string()],
-            )
-            .await;
-        assert!(
-            !matches!(result, Err(RelayError::DeviceClockRejected { .. })),
-            "a refusal of an event for its age was read as this device's clock: {result:?}",
-        );
-
-        let fresh = RelayManager::at_for_test(NOW)
-            .publish_location_event(&signed_at(NOW, "fresh"), &[relay.url().to_string()])
-            .await;
-        assert!(
-            matches!(
-                fresh,
-                Err(RelayError::DeviceClockRejected {
-                    complaint: clock_skew::DeviceClockComplaint::Behind,
-                })
-            ),
-            "a fresh event refused as too old is no longer a clock rejection: {fresh:?}",
-        );
-    }
-
     use crate::test_log::capture_log_lines;
-
-    /// The location publish names no relay in its own log lines: the relay set
-    /// a device publishes to is linkable metadata, and a relay's refusal text
-    /// is remote prose (Rule 8).
-    ///
-    /// The connect helper's per-URL debug lines are shared by every publish
-    /// path and predate this packet, so they are exempted BY PREFIX — which
-    /// means a NEW url-bearing line, or a rename of one of theirs, fails here
-    /// rather than being silently swallowed by the exemption.
-    #[tokio::test]
-    async fn publish_location_event_logs_counts_only() {
-        /// The pre-existing per-URL debug lines of
-        /// [`RelayManager::add_relays_and_connect`], shared by every publish
-        /// path and unchanged by the location one.
-        const CONNECT_PHASE_PREFIXES: &[&str] = &[
-            "[RelayManager] add_relay(",
-            "[RelayManager] connected to ",
-            "[RelayManager] failed to connect to ",
-        ];
-
-        let _ = allow_ws_loopback_for_test();
-        // Every bucket of the fold is non-empty, so a summary that printed any
-        // of them instead of counting them leaks a url here: one relay refuses
-        // (with prose it chose), one accepts, and nothing listens on the third
-        // port at all.
-        let (_refuser, refused_url, _seen) =
-            refusing_relay("blocked because wss://leak.example said so").await;
-        let accepting = LocalRelay::new(RelayBuilder::default());
-        accepting.run().await.expect("local relay runs");
-        let relays = vec![
-            refused_url,
-            accepting.url().await.to_string(),
-            format!("ws://127.0.0.1:{}", ephemeral_port().await),
-        ];
-
-        let manager = RelayManager::new();
-        let lines = capture_log_lines(async {
-            manager
-                .publish_location_event(&throwaway_note("who is listening"), &relays)
-                .await
-                .expect("one relay accepted");
-        })
-        .await;
-
-        let is_connect_phase =
-            |line: &String| CONNECT_PHASE_PREFIXES.iter().any(|p| line.starts_with(p));
-
-        assert!(
-            lines.iter().any(is_connect_phase),
-            "nothing was captured, so this test proves nothing: {lines:?}",
-        );
-        assert!(
-            lines
-                .iter()
-                .any(|line| line.starts_with("[RelayManager] publish_location_event:")),
-            "the publish path has to have spoken for its silence to mean \
-             anything: {lines:?}",
-        );
-        assert!(
-            lines
-                .iter()
-                .any(|line| line.starts_with("[RelayManager] publish harvest:")),
-            "the fan-out's summary is the line most likely to grow a url, so \
-             it has to be present: {lines:?}",
-        );
-        for line in lines.iter().filter(|line| !is_connect_phase(line)) {
-            assert!(
-                !line.contains("ws://") && !line.contains("wss://"),
-                "a location publish must not name a relay: {line}",
-            );
-        }
-    }
 
     // ---- the profile offer and the per-relay read bound ----------------------
 
@@ -8052,7 +6641,6 @@ mod tests {
             RelayManager::validate_relay_urls(&[live.url().to_string(), hung_relay_url().await])
                 .expect("ws:// loopback urls validate with the opt-in installed");
         let manager = RelayManager::new();
-        RelayManager::register_publish_relays(&manager.client, &urls).await;
         let event = throwaway_note("offered past a hung handshake");
 
         let offering = RelayManager::offer_harvest(
@@ -8079,25 +6667,131 @@ mod tests {
         assert_eq!(live.offers(), 1);
     }
 
+    /// A front door to a relay that turns every connection away until it is
+    /// opened: a relay that cannot be connected and comes up later, on one
+    /// port the test holds throughout.
+    struct ShutDoor {
+        url: String,
+        open: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl ShutDoor {
+        async fn in_front_of(relay: &ScriptedRelay) -> Self {
+            let _ = allow_ws_loopback_for_test();
+            let target = relay.url().trim_start_matches("ws://").to_string();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind the front door");
+            let url = format!("ws://{}", listener.local_addr().expect("local addr"));
+            let open = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let admitting = Arc::clone(&open);
+            tokio::spawn(async move {
+                while let Ok((inbound, _)) = listener.accept().await {
+                    // Turned away: the socket closes under the handshake.
+                    if admitting.load(std::sync::atomic::Ordering::SeqCst) {
+                        tokio::spawn(CuttableDoor::splice(inbound, target.clone()));
+                    }
+                }
+            });
+            Self { url, open }
+        }
+
+        fn open(&self) {
+            self.open.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// Proves on the wire that a send which could not connect `door`'s relay
+    /// handed its relay object nothing: the door opens, that same object is
+    /// dialled and sent one event, and the relay holds that event alone.
+    /// Frames leave a relay object in the order it was handed them, so an
+    /// earlier one would have been written first.
+    async fn assert_nothing_was_handed_to_the_relay_behind(
+        door: &ShutDoor,
+        late: &ScriptedRelay,
+        manager: &RelayManager,
+    ) {
+        let undialled = pool_relay(manager, &door.url).await;
+        door.open();
+        undialled
+            .try_connect()
+            .timeout(CONNECTION_TIMEOUT)
+            .await
+            .expect("the relay is up now, and nothing ended the object whose dial failed");
+        let first = throwaway_note("the first event this relay object is handed");
+        undialled
+            .send_event(&first)
+            .ok_timeout(wait_budget(30))
+            .await
+            .expect("the relay acknowledges it");
+        assert_eq!(late.offers(), 1, "the relay was sent an earlier event");
+        assert_eq!(late.published(), [first]);
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_profile_offer_never_sends_to_a_relay_it_could_not_connect() {
         let live = ScriptedRelay::start();
-        let dead = dead_relay_for_offer().await;
-        let relays = vec![live.url().to_string(), dead];
+        let late = ScriptedRelay::start();
+        let door = ShutDoor::in_front_of(&late).await;
+        let relays = vec![live.url().to_string(), door.url.clone()];
         let expected = RelayManager::validate_relay_urls(&relays).expect("valid urls");
-        let event = throwaway_note("never sent to a dead relay");
+        let event = throwaway_note("never sent to a relay that was down");
+        let manager = RelayManager::new();
 
-        let result = RelayManager::new()
+        let result = manager
             .offer_profile_event(&event, &relays)
             .await
             .expect("an offer is always a harvest");
 
         assert_eq!(result.event_id, event.id);
         assert_eq!(result.accepted_by, vec![expected[0].to_string()]);
-        // A send into a socket that never opened would have been a refusal.
-        // Not connected means not sent, which is silence.
+        // Not connected means not sent, which is silence and no refusal.
         assert_eq!(result.failed, vec![expected[1].to_string()]);
         assert!(result.rejected_by.is_empty(), "{result:?}");
+        assert_nothing_was_handed_to_the_relay_behind(&door, &late, &manager).await;
+    }
+
+    /// The same for the profile ladder's attempt, which dials every relay
+    /// and then sends to each whatever its dial came to.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_profile_publish_attempt_never_sends_to_a_relay_it_could_not_connect() {
+        let late = ScriptedRelay::start();
+        let door = ShutDoor::in_front_of(&late).await;
+        let urls = RelayManager::validate_relay_urls(std::slice::from_ref(&door.url))
+            .expect("a loopback url");
+        let manager = RelayManager::new();
+
+        let attempt = RelayManager::try_publish_once_harvesting(
+            &manager.client,
+            &urls,
+            &throwaway_note("never sent to a relay that was down"),
+            wait_budget(30),
+        )
+        .await;
+
+        assert_eq!(attempt.failed, vec![urls[0].to_string()]);
+        assert!(attempt.accepted_by.is_empty() && attempt.rejected_by.is_empty());
+        assert_nothing_was_handed_to_the_relay_behind(&door, &late, &manager).await;
+    }
+
+    /// And for the own-event offer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_own_event_offer_never_sends_to_a_relay_it_could_not_connect() {
+        let late = ScriptedRelay::start();
+        let door = ShutDoor::in_front_of(&late).await;
+        let manager = RelayManager::new();
+
+        let offered = manager
+            .offer_event_to(
+                &throwaway_note("never sent to a relay that was down"),
+                &door.url,
+                wait_budget(30),
+            )
+            .await
+            .expect("a loopback relay may be dialled");
+
+        assert_eq!(offered, SendAck::Unanswered);
+        assert_nothing_was_handed_to_the_relay_behind(&door, &late, &manager).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -8144,7 +6838,7 @@ mod tests {
         let _ = allow_ws_loopback_for_test();
         let (_refuser, refused_url, _seen) =
             refusing_relay("blocked because wss://leak.example said so").await;
-        let accepting = LocalRelay::new(RelayBuilder::default());
+        let accepting = LocalRelay::new();
         accepting.run().await.expect("local relay runs");
         let relays = vec![
             refused_url,
@@ -8460,44 +7154,45 @@ mod tests {
         );
     }
 
-    /// An offer is under way to a relay only while no fanout call to it is,
-    /// as a ladder publish is.
+    /// The profile plane's per-relay send under the same rule: only an `OK`
+    /// is an answer, and only an `OK false` a refusal, carrying the relay's
+    /// reason for the clock classifier. A relay that hangs up on the event
+    /// or keeps it in silence never answered.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn an_own_event_offer_waits_for_a_fanout_call_to_the_same_relay() {
-        let _ = allow_ws_loopback_for_test();
-        let relay = ScriptedRelay::start();
+    async fn the_profile_planes_send_reports_only_an_ok_false_as_a_refusal() {
         let manager = RelayManager::new();
-        let url = RelayManager::validate_single_relay_url(relay.url()).expect("a relay url");
-        let fanout_call =
-            hold_fanout_gates(&manager.fanout_gates, std::slice::from_ref(&url)).await;
-        let gate = Arc::clone(
-            manager
-                .fanout_gates
-                .lock()
-                .expect("gates")
-                .get(&url)
-                .expect("the relay has a gate"),
-        );
-        let handles = Arc::strong_count(&gate);
-        let note = throwaway_note("own");
-        let offer = manager.offer_event_to(&note, relay.url(), OFFER_ACK_TIMEOUT);
-        tokio::pin!(offer);
-        tokio::select! {
-            biased;
-            _ = &mut offer => panic!("an offer ran to a relay while a fanout call to it was under way"),
-            () = someone_waits_at(&gate, handles) => {}
-        }
-        assert_eq!(
-            relay.connections(),
-            0,
-            "the offer dialled before it had the relay"
-        );
-        drop(fanout_call);
-        assert_eq!(
-            offer.await.expect("the relay may be dialled"),
-            SendAck::Accepted
-        );
-        assert!(relay.published().iter().any(|event| event.id == note.id));
+        // A relay that answers gets a budget no transition exhausts; a silent
+        // one never answers, so its short bound only decides when that is read.
+        let sent = |verdict: fn() -> Verdict, bound: Duration| {
+            let manager = &manager;
+            async move {
+                let relay = ScriptedRelay::start();
+                relay.on_publish(move |_| verdict());
+                let url = RelayUrl::parse(relay.url()).expect("loopback url");
+                assert!(RelayManager::connect_one(&manager.client, &url, CONNECTION_TIMEOUT).await);
+                let (_, outcome) =
+                    send_to_one(&manager.client, &url, &throwaway_note("a profile"), bound).await;
+                assert_eq!(relay.offers(), 1);
+                outcome
+            }
+        };
+        let silent = Duration::from_millis(300);
+        assert!(matches!(
+            sent(|| Verdict::Keep, wait_budget(30)).await,
+            AckOutcome::Accepted
+        ));
+        assert!(matches!(
+            sent(|| Verdict::Refuse("blocked: not here".to_string()), wait_budget(30)).await,
+            AckOutcome::Refused(reason) if reason == "blocked: not here"
+        ));
+        assert!(matches!(
+            sent(|| Verdict::HangUp, wait_budget(30)).await,
+            AckOutcome::Unanswered
+        ));
+        assert!(matches!(
+            sent(|| Verdict::KeepSilently, silent).await,
+            AckOutcome::Unanswered
+        ));
     }
 
     /// The relay's own words never reach a log: neither the relay nor what it

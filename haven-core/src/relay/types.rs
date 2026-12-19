@@ -192,7 +192,7 @@ mod tests {
     #[test]
     fn publish_result_is_success_with_accepted() {
         let result = PublishResult {
-            event_id: EventId::all_zeros(),
+            event_id: EventId::from_byte_array([0; 32]),
             accepted_by: vec!["wss://relay.example.com".to_string()],
             rejected_by: vec![],
             failed: vec![],
@@ -205,7 +205,7 @@ mod tests {
     #[test]
     fn publish_result_not_success_when_empty() {
         let result = PublishResult {
-            event_id: EventId::all_zeros(),
+            event_id: EventId::from_byte_array([0; 32]),
             accepted_by: vec![],
             rejected_by: vec![("wss://relay.com".to_string(), "rejected".to_string())],
             failed: vec!["wss://fail.com".to_string()],

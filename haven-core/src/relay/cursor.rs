@@ -104,7 +104,7 @@ pub const INBOX_GIFTWRAP_LOOKBACK_SECS: i64 = 604_800;
 /// # Why 4 days, exactly (decision 231)
 ///
 /// A NIP-59 sender subtracts a uniform random offset in `0..172_800` seconds
-/// from the wrapper's build time (`nostr::nips::nip59::RANGE_RANDOM_TIMESTAMP_TWEAK`
+/// from the wrapper's build time (`transport_nostr_adapter::NIP59_TIMESTAMP_TWEAK_SECS`
 /// — always subtracted, never added), so two days is the largest gap a
 /// conformant sender can put between a wrap's BUILD and its `created_at`. A
 /// Welcome is then sent again from its record, byte for byte, for up to a day
@@ -544,12 +544,12 @@ mod tests {
 
     #[test]
     fn inbox_resubscribe_lookback_covers_nip59_backdating_plus_skew() {
-        // Against the PINNED CRATE CONSTANT, not a literal: `RANGE_RANDOM_TIMESTAMP_TWEAK`
-        // is what every rust-nostr sender actually subtracts from a wrap's
-        // `created_at`, so a crate bump that widens it must fail here rather
-        // than silently start dropping invitations.
+        // Against the PINNED CRATE CONSTANT, not a literal:
+        // `NIP59_TIMESTAMP_TWEAK_SECS` is the backdating range MDK states for
+        // a wrap's `created_at`, so a bump that widens it must fail here
+        // rather than silently start dropping invitations.
         let max_backdate =
-            i64::try_from(nostr::nips::nip59::RANGE_RANDOM_TIMESTAMP_TWEAK.end).unwrap();
+            i64::try_from(transport_nostr_adapter::NIP59_TIMESTAMP_TWEAK_SECS).unwrap();
         assert_eq!(max_backdate, 2 * 86_400);
         assert!(
             INBOX_RESUBSCRIBE_LOOKBACK_SECS > max_backdate,
