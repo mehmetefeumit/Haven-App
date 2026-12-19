@@ -12,12 +12,17 @@ If you discover a security vulnerability, please report it privately by emailing
 
 ## Known Vulnerabilities
 
-New advisories are surfaced by the weekly `cargo audit` CI job; document them
-here as they appear. Advisories deliberately *not* blocking CI (unreachable
-transitive code, informational warnings) are justified individually in
-`haven-core/.cargo/audit.toml`, not here. An ignore that stops matching any
-advisory fails `audit.yml` (`scripts/ci/check_audit_ignores_live.sh`) and is
-deleted rather than left to silence the advisory's return.
+`scripts/ci/dependency_audit.py` (`audit.yml`) treats every RustSec
+vulnerability and informational warning (unmaintained, unsound, notice), every
+yanked crate, every pub advisory and every vendored package behind upstream as
+a finding (owner decision D1, `docs/CI_RESTRUCTURE_PLAN.md` §8.5). A pull
+request or push fails only on a finding it brings; the daily run
+(`audit-daily.yml`) files one issue per finding in what is merged, and the
+release gate refuses to release while any finding stands. Document findings
+here as they appear. The only exceptions are the reviewed ignores in
+`haven-core/.cargo/audit.toml`, each justified there; an ignore that stops
+matching any advisory is itself a finding, and is deleted rather than left to
+silence the advisory's return.
 
 ### Open, non-blocking
 
@@ -40,16 +45,16 @@ deleted rather than left to silence the advisory's return.
   dev-dependency of `haven-core` and of `haven/rust_builder`, a real dependency
   of `tooling/e2e/local-relay`, and a real dependency of `tooling/soak`
   (the Tier-1 soak rig, which embeds it to build the hermetic relays it breaks
-  on a schedule). It appears in four of the five audited lockfiles and is
-  measured non-blocking: `cargo audit` returns rc 0 and counts it among its
-  allowed warnings.
+  on a schedule). It appears in four of the six audited lockfiles. It reddens
+  no pull request that does not bring it, but it is a finding: the daily
+  audit keeps an issue open for it and the release gate refuses every release
+  while it stands (owner decision D1, 2026-12-19).
 
   **No `audit.toml` ignore, deliberately.** `cargo audit`'s ignore list has no
   expiry field, so an ignore is a silencing change with no end date and nothing
   that would ever bring it back for review. The controls instead are: the
-  per-lockfile `cargo audit` step for every crate that resolves it (five steps
-  in `audit.yml` since the soak crate landed), this row, and the residual
-  recorded in `docs/SOAK_LANE.md`.
+  audit of every lockfile that resolves it, its daily issue, the release gate,
+  this row, and the residual recorded in `docs/SOAK_LANE.md`.
 
   **What lifts it:** `nostr-sdk` ≥ 0.45 subsumes the crate. The whole tree is
   pinned to 0.44 against MDK's pinned `nostr` types, so lifting this is a

@@ -414,6 +414,10 @@ dependencies?** (Appendix C.3)
   known advisory; this closes that.
 - Recommendation: head-versus-base, with the daily run and the release-gate
   audit.
+- **Owner ruling (2026-12-19): head-versus-base.** Above all, Haven never ships
+  with a dependency on which any of these checks reports a finding: an audit
+  must no longer redden pull requests for a finding they did not bring, and the
+  release must refuse every one. Built in phase 2 (§8.5).
 
 **D2 — Should a pull request run only what it can affect?** (Appendix C.5)
 - *For:* 22 of the last 70 pull requests changed only CI, harness or tests,
@@ -427,6 +431,8 @@ dependencies?** (Appendix C.3)
   benefit sits in the per-lane class, the one hardest to get right.
 - Recommendation: **do not adopt.** Coverage per pull request stays exactly as
   today.
+- **Owner ruling (2026-12-19): not adopted.** Every pull request runs every
+  test; maximum coverage and reliability outrank speed. Phase 7 is dropped.
 
 **D3 — May anything new be retried automatically?** (Appendices A.4, B.8)
 - The first draft proposed one in-job retry on an infrastructure verdict.
@@ -443,6 +449,7 @@ dependencies?** (Appendix C.3)
   - *Against:* each widens a list the repository deliberately keeps at one
     admitted signature, for two failures in 70 runs.
 - Recommendation: decline for now; revisit if either recurs.
+- **Owner ruling (2026-12-19): declined for now**, to be revisited later.
 
 **D4 — One small tightening of what gates a release.** (Appendix B.4)
 - Merging the iOS device build into the Apple cross-check job makes the gate
@@ -452,6 +459,7 @@ dependencies?** (Appendix C.3)
 - Nothing else about the gate changes: the profile lanes and the launch gates
   keep their own jobs, their own names and today's retry behaviour.
 - Recommendation: accept.
+- **Owner ruling (2026-12-19): merge** (phase 5).
 
 **D5 — macOS capacity.** The cap is 5 concurrent macOS jobs on Free, Pro and
 Team alike. Three ways to lift it:
@@ -468,6 +476,7 @@ Team alike. Three ways to lift it:
   paths would appear in public logs.
 - Recommendation: the Support request first. The rest is the owner's cost and
   trust call.
+- **Owner ruling (2026-12-19): no change.** The 5-job macOS cap stands.
 
 **D6 — Should the Flutter SDK stay in the Actions cache?** (§8.3, measured
 2026-12-19)
@@ -488,6 +497,12 @@ Team alike. Three ways to lift it:
 - Recommendation: drop it, now or with phase 4. The pub cache (91–98 MB an
   entry) can stay: the pinned action takes `pub-cache: true` as an input of
   its own, which `cache` only stands in for when it is unset.
+- A third option, found after the recommendation: GitHub's documentation now
+  lets a repository administrator raise the cache store above 10 GB, billed
+  beyond it (about $2.80 a month for 50 GB, its own example), behind a
+  payment method and a budget that, set too low, makes the cache read-only.
+- **Owner ruling (2026-12-19): keep the Flutter SDK cache as it is.** No
+  `cache:` input changes; the store's eviction is what phases 4 and 5 reduce.
 
 ## 8. Phases
 
@@ -499,7 +514,7 @@ Appendix C.6.
 |---|---|---|
 | 0 Hygiene | pin actions by SHA; relay image obtained once per run (mechanism by canary); job timeouts on the 16 jobs that have none; prebuilt cargo-audit, version-pinned; coverage HTML rendering cannot fail a job; second attempt for the 2 GB download. No structural change | S |
 | 1 Guard registry | `run_guards.sh` beside the 218 steps, parity shown, then the steps and comments are deleted (each rationale first confirmed present in its script header) | M |
-| 2 Dependency-state checks | per decision D1 | S |
+| 2 Dependency-state checks | per decision D1 (built, §8.5) | S |
 | 3 Unit-tier tidy | drop the duplicate test compile (examples kept); analyze + l10n in one job; fast-tier gate; measure and trim cache keys (37 today against a 10 GB limit) | S–M |
 | 4 Android lanes | manifest, `lane.sh`, `android-build.yml`; one lane first (clock-skew), then in batches; rename at the end | L |
 | 5 iOS lanes | batch workflow, `ios-build`, lane-boundary reset; experiments E1/E2 measured first | L |
@@ -635,6 +650,24 @@ Not yet re-pointed, because nothing they key on has moved: privacy rule 6, `reru
 **Mechanics measured before building on them.** A re-run of failed jobs reads attempt 1's artifact: run 50456859878, a producer job uploading an artifact and its digest as an output, and a consumer job failing on attempt 1. On attempt 2 only the consumer ran, downloaded the artifact attempt 1 uploaded (the copy's start time unchanged), and read the same digest from the kept output. So a re-run lane needs no rebuild — within the 3 days the shard's APKs and the scanner are kept; a lane leg re-run later fails at its fetch, a harness red, and the whole run is re-run instead.
 
 **Parity (C.6), where it stands.** (2) The argv diff: the rendered drive command equals the old step's except the deadline's label (`"clock-skew drive"` against `"e2e-clock-skew drive"`), and the self-test holds that while both exist; the emulator options and both caps are equal too. (1) Five consecutive green main runs side by side, and (3) the red drill on this lane class, are recorded below as they happen; the old workflow is deleted only after both.
+
+### 8.5 Phase 2 as built: dependency audits by owner decision D1 (2026-12-19)
+
+The owner ruled head-versus-base (§7 D1), and above that: Haven never ships with a dependency on which any of these checks reports a finding. So an audit no longer reddens a pull request for what it did not bring, and the release refuses every finding.
+
+| Item | Built | Differs from C.3 |
+|---|---|---|
+| What a finding is | `scripts/ci/dependency_audit.py`: a RustSec vulnerability **or informational warning** (unmaintained, unsound, notice) **or yanked crate** in any Cargo lockfile, after the reviewed ignores of `haven-core/.cargo/audit.toml`; an ignore that matches no advisory with the list off (an alias or related id does not count); a reviewed GitHub advisory against a package either pubspec.lock resolves; a vendored package behind its latest pub.dev release | Stricter: cargo-audit fails only on vulnerabilities by default, so every warning passed before. `haven/rust_builder/cargokit/build_tool/pubspec.lock`, the build tool that runs inside every release build, is audited for the first time. The script refuses a tree whose tracked `Cargo.lock` / `pubspec.lock` files are not exactly the ones it lists |
+| One job | `audit.yml` is one job with a `mode` input; its three jobs (cargo, pub, vendored) are gone. `check_audit_ignores_live.sh` is folded into the script with its fixtures (registry `retired` lines); `check_pub_advisories.py` is imported, so one fetch of the pub database judges both trees; `check_vendored_current.sh --latest <root>...` asks pub.dev once and judges every tree named | C.3 kept the three jobs |
+| `change` (ci.yml) | The base comes from `ci_baseline.sh` (a pull request's base, a push's previous commit), is read with `git archive`, and is audited by the change's own script. A finding fails only when the base does not have it: keyed by check, lockfile, advisory and package, so a bump inside an advisory's range is not new, while a move to another yanked version, the same advisory reaching another lockfile, or an ignore the change makes stale is. What the base has too is printed as a notice | as planned |
+| One snapshot | Both trees are judged against one advisory snapshot: a first pass fetches the RustSec database and every lockfile's crates.io index entries, the second reads them offline and must name one database commit | New, found while building: cargo-audit reads the index per crate, and offline, a crate missing from the local copy is reported only as an `error:` line on stderr ("couldn't check if the package is yanked") and is left out of the JSON report — measured here on an empty cargo home. Any stderr in the offline pass is therefore "cannot vouch" (exit 2), as is a report that applied another ignore list than the tree declares |
+| Canary | A planted lockfile naming two crates.io-yanked versions (`chacha20` 0.10.1, `yoke-derive` 0.8.3) must come back with at least one yanked warning, or the run cannot vouch | New: with `--json`, cargo-audit prints nothing at all when it cannot update the index, so the yanked check can stop running silently |
+| `full` | Every finding fails: `audit-daily.yml` (`41 5 * * *`, and by hand) and the release gate | — |
+| Daily issues | `audit-daily.yml` calls `audit.yml` in `full` with `contents: read`, and a second job with `issues: write` runs `scripts/ci/file_audit_issues.py` on its findings: one open issue per advisory, yanked crate, stale ignore or vendored package, labelled `dependency-audit` and found again by a marker in its body, rewritten only when what it lists changes, closed with a comment when the finding is gone. An audit that could not vouch changes nothing | as planned (C.3's "~30-line find-or-create" also closes what is resolved) |
+| Release gate | `release-build.yml`'s `gate` job runs `python3 -I scripts/ci/dependency_audit.py full` right after the upgrade-fixture step, before it waits for ci.yml: a finding refuses the release in seconds, before anything is built. New G15 in `check_release_launch_gated.sh` holds it: every job of the release workflow that needs no other runs it as a whole step, with no `if:` and never continuing on error (5 mutations, 96 in all) | A step of the existing gate job, not a job of its own: G12 already holds every other job behind the jobs that need nothing |
+| Guards | Registry: `enforce-elsewhere scripts/ci/dependency_audit.py audit.yml` (mutation-checked: `audit.yml` without the call is rc 2); the two new self-tests also have their `repo-guards.yml` steps until phase 1b | — |
+
+**What it finds today** (2026-12-19, locally, cargo-audit 0.23.0; the pub database is not readable from this session and is read on the runners): 33 findings, all warnings, none a vulnerability — 9 in `haven-core/Cargo.lock`, 14 in `haven/rust_builder/Cargo.lock` (the lockfile that ships), 3 in `tooling/e2e/local-relay`, 7 in `tooling/soak`. In the shipped lockfile: unmaintained `nostr-relay-pool`, `nostr-relay-builder` (a dev-dependency), `chrono`, `proc-macro-error2`, `zbus_names`, `zvariant`, `zvariant_derive`; unsound `anyhow`, `event-listener`, `lru`, `rustix`, `tokio`; yanked `async-executor` 1.14.0 and `async-utility` 0.3.1. `anyhow`, `event-listener`, `rustix` and `tokio` have compatible fixed releases; `lru`'s fix is a major; the unmaintained crates have none. Until each is resolved the release gate refuses every release — which is the ruling. The six reviewed ignores already in `audit.toml` (each with a reachability argument there) still apply at the release; whether a release should refuse those too is the owner's call.
 
 ## 9. Measures of success
 
@@ -1810,7 +1843,7 @@ Couplings to update in the same PR as each change:
   `docs/LAUNCH_GATE.md`, prose inside `privacy_invariants.json`). A list will miss some, so a
   registered guard fails while any tracked file names a workflow file that does not exist.
 
-## C.5 Optional: change-scoped execution on PRs (OWNER DECISION D2) — not recommended now
+## C.5 Optional: change-scoped execution on PRs (OWNER DECISION D2) — not adopted (owner, 2026-12-19)
 
 **Design, if adopted.** A `plan` job (< 1 min) classifies the PR diff. Push to main, schedule
 and dispatch always run everything; the release gate reads main. On PRs: any changed path
@@ -1871,7 +1904,7 @@ cannot be lost at deletion.
 | **4 Android lanes** | Appendix A | — | Appendix A | — | — | L |
 | **5 iOS lanes** | Appendix B | — | Appendix B | — | — | L |
 | **6 Scheduled/manual** | C.4 file moves; delete `e2e-live-sync.yml` | 2–3 rows | nightly run green through the reusable | `check_all_jobs_passed.sh` targets | revert | S |
-| **7 Change-scoped** | only if D2 is taken | none (frequency, not coverage) | classifier fixtures; shadow mode logging "would skip" for 2 weeks with zero misses | judge semantics | flag off | M |
+| **7 Change-scoped** | dropped: D2 not adopted (owner, 2026-12-19) | none (frequency, not coverage) | classifier fixtures; shadow mode logging "would skip" for 2 weeks with zero misses | judge semantics | flag off | M |
 
 **Measured incidents phase 0 would have addressed** (from the 80 failed executions):
 (a) `subosito/flutter-action@v2` "unable to find version v2" — 7 jobs across 4 runs; a SHA

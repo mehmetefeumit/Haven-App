@@ -461,12 +461,18 @@
 #     start could lose one open. Every direct SQLite open, tests included, must
 #     call `sqlcipher_init::ensure()` first in the same function.
 #
-#   Audit ignores are live            scripts/ci/check_audit_ignores_live.sh
-#     Only the self-test runs here: the check re-audits every lockfile without
-#     the ignore list, which needs cargo-audit and the advisory database, so it
-#     runs in audit.yml. The fixtures are real cargo-audit JSON, and pin that a
-#     stale ignore, an id seen only as an alias, and a filtered or unreadable
-#     report each fail rather than pass.
+#   Dependency audit                  scripts/ci/dependency_audit.py
+#     Only the self-test runs here: the audit needs cargo-audit and the
+#     advisory databases, so it runs in audit.yml (owner decision D1). The
+#     fixtures pin that every kind of finding fails, that a change fails only
+#     on what it brings, and that a stale ignore, an id seen only as an alias,
+#     a filtered or unreadable report, stderr from the offline pass, a canary
+#     not reported and two database commits each fail rather than pass.
+#
+#   Audit issue filer                 scripts/ci/file_audit_issues.py
+#     Self-test only; audit-daily.yml runs it. One issue per finding, rewritten
+#     only when it changes, closed when the finding is gone, and nothing
+#     touched by an audit that could not vouch.
 #
 #   curve25519-dalek AVX-512 unreachable
 #                                     scripts/ci/check_dalek_avx512_unreachable.sh
@@ -547,8 +553,8 @@
 #   Vendored packages current         scripts/ci/check_vendored_current.sh
 #     A vendored copy (third_party/geolocator_android) is invisible to
 #     Dependabot. --static here: the copy, its HAVEN_PATCH.md and pubspec.lock
-#     name one version. The pub.dev comparison runs in audit.yml (every CI run
-#     and weekly) and fails once upstream publishes a newer release.
+#     name one version. The pub.dev comparison runs in audit.yml, through
+#     dependency_audit.py (every CI run, daily, and the release gate).
 #
 #   iOS archive loads                 scripts/ci/check_ios_app_loadable.sh
 #     The release-only load failures no simulator shows: every dylib the app
@@ -1674,9 +1680,13 @@ jobs:
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         run: bash scripts/ci/check_sqlcipher_first_use_gate.sh --self-test
 
-      - name: Audit-ignore liveness guard self-test
+      - name: Dependency audit self-test
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
-        run: bash scripts/ci/check_audit_ignores_live.sh --self-test
+        run: python3 -I scripts/ci/dependency_audit.py --self-test
+
+      - name: Audit issue filer self-test
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: python3 -I scripts/ci/file_audit_issues.py --self-test
 
       - name: curve25519-dalek AVX-512 backend unreachable
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
