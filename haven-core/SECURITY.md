@@ -21,7 +21,10 @@ request or push fails only on a finding it brings; the daily run
 release gate refuses to release while any finding stands. The open issues
 labelled `dependency-audit` list every finding that stands; this file records
 the advisories below. The only exceptions are the reviewed ignores in
-`haven-core/.cargo/audit.toml`, each justified there; an ignore that stops
+`haven-core/.cargo/audit.toml`, each justified there with a `# review-by:` date
+at most 90 days out, named in CLAUDE.md's "Audit exceptions" line and kept as an
+open issue (owner ruling 2026-12-20); one past its date, or an ignored advisory
+`cargo update` would clear from a lockfile, is a finding; an ignore that stops
 matching any advisory is itself a finding, and is deleted rather than left to
 silence the advisory's return.
 

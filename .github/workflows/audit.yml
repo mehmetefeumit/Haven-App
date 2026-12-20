@@ -14,8 +14,10 @@
 # sits in the app's socket path on every E2E lane, and haven-soak links
 # haven-core itself, so an advisory against any of them is still a finding.
 # haven-core/.cargo/audit.toml holds the reviewed ignores, each justified there;
-# the script proves every report applied exactly that list, and that each
-# ignore still matches an advisory with the list off.
+# the script proves every report applied exactly that list, that each ignore
+# still matches an advisory with the list off and is inside its review date,
+# and, in mode `full`, that no compatible update (`cargo update`, run in a copy
+# of the tree) would clear an ignored advisory from a lockfile.
 #
 # Mode `change` (ci.yml: every pull request and push to main) fails only on a
 # finding the change brings: one its base, read from the same advisory

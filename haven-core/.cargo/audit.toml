@@ -1,13 +1,21 @@
-# cargo-audit configuration
+# cargo-audit configuration: Haven's REVIEWED AUDIT EXCEPTIONS.
 #
-# Documents non-blocking RUSTSEC informational warnings (unmaintained / unsound)
-# and upstream-pinned advisories in COMPILED-BUT-UNREACHED transitive crates.
-# cargo-audit treats these as errors/warnings by default; ignoring them here keeps
-# the CI log focused on actionable findings and forces us to revisit each one when
-# bumping the upstream pin.
+# Each id below is an advisory a review found cannot reach Haven, in a crate no
+# compatible release fixes. The release gate honours these and refuses every
+# other finding (owner decisions, 2026-12-19 and 2026-12-20; the plan's §8.5).
+# They are kept from being forgotten (scripts/ci/dependency_audit.py):
+#   - CLAUDE.md's "Audit exceptions" line names exactly these ids;
+#   - the daily audit keeps one open issue per exception, holding its reason;
+#   - an ignore that matches no advisory any more is a finding;
+#   - an ignored advisory that `cargo update` would clear is a finding;
+#   - an ignore past its `# review-by:` date is a finding, and the release is
+#     refused until its reason is re-checked and the date moved.
 #
-# Each ignore MUST cite: (1) why it is acceptable today, (2) what would lift it.
-# Re-evaluate on every upstream bump (mdk, nostr-sdk, openmls, hpke-rs).
+# Each ignore MUST cite (1) why it is acceptable today and (2) what would lift
+# it, and carry `# review-by: YYYY-MM-DD`, at most 90 days out, in the comment
+# block directly above its id (ids under one block share it). Nothing but the
+# ignore list may be set here. Re-evaluate on every upstream bump (mdk,
+# nostr-sdk, openmls, hpke-rs).
 
 [advisories]
 ignore = [
@@ -17,16 +25,9 @@ ignore = [
   # Risk: none today (instant is a thin wrapper around std::time + js-sys; no CVE).
   # Lift when: nostr-sdk drops the `instant` dependency, or we bump to the
   # successor crate (`web-time`) via an upstream MDK/nostr-sdk release.
+  # Reviewed 2026-12-20: informational only, no CVE against it.
+  # review-by: 2027-03-20
   "RUSTSEC-2024-0384",
-
-  # Unsound: `rand` 0.8 / 0.9 / 0.10 — `rand::rng()` is unsound when the user
-  # installs a `log::Log` implementation that itself calls `rand::rng()`.
-  # Reachable via: secp256k1, tungstenite, proptest, hpke-rs-libcrux.
-  # Risk: none in Haven — our logger forwards to flutter_rust_bridge and never
-  # invokes rand. Confirmed by code review during 2026-05-10 CI fix.
-  # Lift when: rand 0.8/0.9/0.10 ship a fix, OR we audit and move all transitive
-  # dependents to a fixed major.
-  "RUSTSEC-2026-0097",
 
   # ── MDK v0.10.4 chain: no semver-compatible fix ───────────────────────────
   # Timing variability in crypto-bigint 0.5.5 (fixed only in 0.7.6, a major
@@ -46,6 +47,9 @@ ignore = [
   # Lift when: MDK/openmls/hpke-rs move to elliptic-curve 0.14 (crypto-bigint
   # ≥0.7.6). MUST RE-AUDIT if MDK admits a P-256/P-384/secp256k1 ciphersuite or
   # signs with k256 outside tests — either puts a secret scalar on this path.
+  # Reviewed 2026-12-20 (MDK fcc85ed): engine.rs still refuses any ciphersuite
+  # but the default; k256 signing appears only under cfg(test).
+  # review-by: 2027-03-20
   "RUSTSEC-2026-0387",
 
   # libcrux-kem 0.0.9 short-seed / short-key decode panics (fixed 0.0.10).
@@ -58,6 +62,9 @@ ignore = [
   # `openmls_rust_crypto::RustCrypto` (provider.rs). NOT COMPILED, so unreachable.
   # Lift when: hpke-rs ships a release pinning libcrux-kem ≥0.0.10. MUST
   # RE-AUDIT if anything enables hpke-rs `libcrux` or MDK changes provider.
+  # Reviewed 2026-12-20: `cargo tree -i hpke-rs-libcrux` still prints nothing
+  # in all three roots.
+  # review-by: 2027-03-20
   "RUSTSEC-2026-0330",
   "RUSTSEC-2026-0331",
 
@@ -86,5 +93,7 @@ ignore = [
   # resolve 5.1.0; tracker T-OPENMLS-FORK). MUST RE-AUDIT if any build — the
   # coverage pin included — switches to nightly or sets a
   # curve25519_dalek_backend cfg.
+  # Reviewed 2026-12-20: check_dalek_avx512_unreachable.sh passes.
+  # review-by: 2027-03-20
   "RUSTSEC-2026-0620",
 ]

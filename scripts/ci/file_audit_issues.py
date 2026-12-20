@@ -10,6 +10,10 @@ its body and rewritten only when what it lists changes. An issue whose finding
 the audit no longer reports is closed with a comment. An audit that could not
 vouch changes nothing, so a broken run never closes an issue.
 
+Each reviewed exception (an ignore in haven-core/.cargo/audit.toml, which the
+release honours) is kept as an open issue of its own too, holding the reason
+and lift condition written above it, so it stays in sight until it is deleted.
+
 Usage:
   python3 -I scripts/ci/file_audit_issues.py <findings.json>
       (GH_TOKEN, GITHUB_REPOSITORY; issues: write)
@@ -27,7 +31,7 @@ import urllib.request
 
 LABEL = "dependency-audit"
 MARKER = re.compile(r"<!-- dependency-audit: (.+?) -->")
-SELF_TEST_CASES = 10
+SELF_TEST_CASES = 14
 
 
 def issue_key(f):
@@ -35,6 +39,10 @@ def issue_key(f):
         return f"yanked {f['package']} {f['version']}"
     if f["check"] == "cargo-ignore":
         return f"stale ignore {f['id']}"
+    if f["check"] == "cargo-ignore-review":
+        return f"review due {f['id']}"
+    if f["check"] == "cargo-ignore-liftable":
+        return f"liftable ignore {f['id']}"
     if f["check"] == "vendored":
         return f"vendored {f['package']} behind upstream"
     return f["id"]
@@ -65,6 +73,18 @@ def render(k, group):
     return f"Dependency audit: {k}{what}", body
 
 
+def render_exception(e):
+    k = f"exception {e['id']}"
+    quoted = "\n".join("> " + ln for ln in e["reason"].splitlines())
+    body = (f"<!-- dependency-audit: {k} -->\n"
+            "`haven-core/.cargo/audit.toml` ignores this advisory: a review found it cannot reach Haven, and "
+            "the release honours it (owner decision, 2026-12-20). This issue stays open while the ignore does. "
+            "The daily audit reports it as a finding when its review date passes, when `cargo update` would "
+            "clear it, or when it matches nothing; delete it as soon as its lift condition holds.\n\n"
+            f"Advisory: {link(e)}\n\nThe reason and lift condition in `audit.toml`:\n\n{quoted}\n")
+    return k, f"Audit exception {e['id']}: reviewed, re-review by {e['review_by']}", body
+
+
 def api_call(method, path, body=None):
     req = urllib.request.Request(
         "https://api.github.com/" + path, method=method,
@@ -90,7 +110,7 @@ def reconcile(path, api, repo):
     try:
         with open(path, encoding="utf-8") as fh:
             result = json.load(fh)
-        verdict, found = result["verdict"], result["findings"]
+        verdict, found, exceptions = result["verdict"], result["findings"], result["exceptions"]
     except (OSError, ValueError, KeyError) as e:
         print(f"file_audit_issues: no readable audit verdict ({type(e).__name__}); nothing changed", file=sys.stderr)
         return 2
@@ -100,6 +120,8 @@ def reconcile(path, api, repo):
     groups = {}
     for f in found:
         groups.setdefault(issue_key(f), []).append(f)
+    wanted = {k: render(k, group) for k, group in groups.items()}
+    wanted.update((k, (title, body)) for k, title, body in map(render_exception, exceptions))
     try:
         try:
             api("POST", f"repos/{repo}/labels", {"name": LABEL, "color": "b60205",
@@ -112,8 +134,7 @@ def reconcile(path, api, repo):
             m = MARKER.search(issue.get("body") or "")
             if m:
                 existing[m.group(1)] = issue
-        for k, group in sorted(groups.items()):
-            title, body = render(k, group)
+        for k, (title, body) in sorted(wanted.items()):
             if k not in existing:
                 n = api("POST", f"repos/{repo}/issues", {"title": title, "body": body, "labels": [LABEL]})["number"]
                 print(f"opened #{n}: {title}")
@@ -121,15 +142,15 @@ def reconcile(path, api, repo):
                 api("PATCH", f"repos/{repo}/issues/{existing[k]['number']}", {"title": title, "body": body})
                 print(f"updated #{existing[k]['number']}: {title}")
         for k, issue in sorted(existing.items()):
-            if k not in groups:
+            if k not in wanted:
                 api("POST", f"repos/{repo}/issues/{issue['number']}/comments",
-                    {"body": "The daily dependency audit no longer reports this finding."})
+                    {"body": "The daily dependency audit no longer reports this."})
                 api("PATCH", f"repos/{repo}/issues/{issue['number']}", {"state": "closed", "state_reason": "completed"})
                 print(f"closed #{issue['number']}: {k}")
     except (urllib.error.URLError, OSError, ValueError, KeyError) as e:
         print(f"file_audit_issues: the issue API failed ({type(e).__name__})", file=sys.stderr)
         return 2
-    print(f"file_audit_issues: {len(groups)} finding(s) open as issues")
+    print(f"file_audit_issues: {len(groups)} finding(s) and {len(exceptions)} exception(s) open as issues")
     return 0
 
 
@@ -173,9 +194,9 @@ def self_test():
     def f(check, scope, ident, package="", version="", detail="unsound: t"):
         return {"check": check, "scope": scope, "id": ident, "package": package, "version": version, "detail": detail}
 
-    def run(api, verdict, found):
+    def run(api, verdict, found, exceptions=()):
         with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as fh:
-            json.dump({"verdict": verdict, "findings": found}, fh)
+            json.dump({"verdict": verdict, "findings": found, "exceptions": list(exceptions)}, fh)
         try:
             return reconcile(fh.name, api, "o/r")
         finally:
@@ -212,6 +233,15 @@ def self_test():
     expect("a missing verdict file changes nothing", reconcile("/nonexistent.json", a, "o/r"), 2)
     a.fail = True
     expect("a failing API is not a success", run(a, "findings", two), 2)
+
+    exc = [{"id": "RUSTSEC-2026-0009", "review_by": "2027-03-20", "reason": "Why: unreachable.\nLift when: x."}]
+    a = FakeApi()
+    expect("each exception gets an issue of its own, beside the findings",
+           (run(a, "clean", [], exc), open_keys(a)), (0, ["exception RUSTSEC-2026-0009"]))
+    expect("an exception's issue holds its reason", "> Lift when: x." in a.issues[1]["body"], True)
+    run(a, "clean", [], [{**exc[0], "review_by": "2027-06-18"}])
+    expect("moving the review date retitles the issue", "2027-06-18" in a.issues[1]["title"], True)
+    expect("a deleted exception's issue is closed", (run(a, "clean", []), open_keys(a)), (0, []))
     expect("every case ran", checked, SELF_TEST_CASES - 1)
     print("self-test: all cases passed" if fails == 0 else f"self-test: {fails} case(s) failed")
     return 1 if fails else 0
