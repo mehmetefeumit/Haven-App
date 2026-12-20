@@ -1,6 +1,6 @@
 //! How long the MLS session's open took, by stage, to a fixed bucket.
 //!
-//! MDK times its own open (`AccountDeviceSession::open_timings`). Haven keeps
+//! MDK times its own open (`AccountDeviceRuntime::open_timings`). Haven keeps
 //! each stage's bucket and nothing else — no duration, and not MDK's count of
 //! quarantined groups, which is exact (Security Rule 15). It is read to rank
 //! start-up work, and no log line carries it.
@@ -82,6 +82,44 @@ pub(super) const fn bucketed(timings: &SessionOpenTimings) -> SessionOpenBuckets
     ]
 }
 
+/// How many migrations an open ran, to the bucket the number falls in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MigrationCountBucket {
+    /// None: the store was already at this version's schema.
+    None,
+    /// 1 to 10.
+    UpTo10,
+    /// 11 to 100.
+    UpTo100,
+    /// More than 100.
+    Over100,
+}
+
+/// What the store's migration came to at one open: how many steps ran and
+/// how long they took, each to a bucket. The numbers themselves are not kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MigrationBuckets {
+    /// How many migrations ran.
+    pub ran: MigrationCountBucket,
+    /// How long they took together.
+    pub took: OpenDurationBucket,
+}
+
+impl MigrationBuckets {
+    /// Buckets the store's own summary of its open, `(migrations, elapsed)`.
+    pub(super) const fn of((ran, took): (usize, Duration)) -> Self {
+        Self {
+            ran: match ran {
+                0 => MigrationCountBucket::None,
+                1..=10 => MigrationCountBucket::UpTo10,
+                11..=100 => MigrationCountBucket::UpTo100,
+                _ => MigrationCountBucket::Over100,
+            },
+            took: OpenDurationBucket::of(took),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -139,18 +177,36 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_migration_keeps_a_bucket_for_how_many_steps_ran_and_one_for_how_long() {
+        use MigrationCountBucket as C;
+        for (lowest, highest, bucket) in [
+            (0, 0, C::None),
+            (1, 10, C::UpTo10),
+            (11, 100, C::UpTo100),
+            (101, usize::MAX, C::Over100),
+        ] {
+            for ran in [lowest, highest] {
+                assert_eq!(
+                    MigrationBuckets::of((ran, Duration::from_millis(40))),
+                    MigrationBuckets {
+                        ran: bucket,
+                        took: OpenDurationBucket::Under100Ms,
+                    }
+                );
+            }
+        }
+        // One byte each: neither the count nor the duration is kept.
+        assert_eq!(size_of::<MigrationBuckets>(), 2);
+    }
+
     /// The open hands its own timings on: every stage once, the whole first,
     /// and no stage in a longer bucket than the whole it is part of.
     #[test]
     fn a_session_carries_the_buckets_of_its_own_open() {
         use SessionOpenPhase as P;
-        let dir = tempfile::TempDir::new().unwrap();
-        let session = crate::nostr::mls::SessionManager::new_unencrypted(
-            dir.path(),
-            &nostr::prelude::Keys::generate(),
-        )
-        .expect("the session opens");
-        let buckets = session.open_timings();
+        let party = crate::nostr::mls::host::tests::Party::open();
+        let buckets = party.host.open_timings();
         assert_eq!(
             buckets.map(|(phase, _)| phase),
             [P::Total, P::StorageOpen, P::EngineBuild, P::GroupHydration]
@@ -159,15 +215,5 @@ mod tests {
         for (_, stage) in buckets {
             assert!(stage as u8 <= whole as u8);
         }
-
-        let manager = crate::circle::CircleManager::new_unencrypted(
-            &dir.path().join("m"),
-            &nostr::prelude::Keys::generate(),
-        )
-        .expect("the circle manager opens");
-        assert_eq!(
-            manager.session_open_timings(),
-            manager.session().open_timings()
-        );
     }
 }

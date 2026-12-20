@@ -37,10 +37,11 @@ use haven_core::circle::{
     circle_names_preview, CircleManager, CircleNamesPreview, CircleStorage, CIRCLES_DB_FILENAME,
 };
 use haven_core::nostr::mls::storage::openmls_group_keys_for_test;
-use haven_core::nostr::mls::{SessionManager, StorageConfig};
+use haven_core::nostr::mls::{SessionHost, StorageConfig};
 use haven_core::sqlcipher_init;
 use haven_core::tiles::TileCacheStorage;
 use nostr::prelude::Keys;
+use nostr_sdk::prelude::Client;
 
 const RAW_KEY: &str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
 /// More openers than any shipped process has isolates.
@@ -52,6 +53,12 @@ const BOUND: Duration = Duration::from_mins(2);
 const PER_OPENER_TEST: &str = "every_opener_passes_the_gate_before_it_opens";
 const OPENER: &str = "HAVEN_FIRST_USE_OPENER";
 const DIR: &str = "HAVEN_FIRST_USE_DIR";
+
+/// What a session is opened with here. It is never connected: no session
+/// these tests open sends, and none could, over a client that holds no relay.
+fn idle_client() -> Client {
+    Client::default()
+}
 
 /// One way into `SQLite`, run as a child process's first contact with it.
 struct Opener {
@@ -68,17 +75,17 @@ struct Opener {
 /// Every function in `haven-core/src` that opens `SQLite` and is reachable from
 /// outside the crate: the production openers first, then the `test-utils` ones.
 const EVERY_OPENER: &[Opener] = &[
-    // `SessionManager::open_session`: the second handle, then the session.
+    // `nostr::mls::open`'s `open_host`: the store, then MDK's runtime over it.
     Opener {
         name: "the session, under its keyring key",
         laid_down_by: None,
-        open: |dir| SessionManager::new(dir, &Keys::generate()).is_ok(),
+        open: |dir| SessionHost::open_keyed_for_test(dir, &Keys::generate(), idle_client()).is_ok(),
         opens: true,
     },
     Opener {
         name: "the session, under the test key",
         laid_down_by: None,
-        open: |dir| SessionManager::new_unencrypted(dir, &Keys::generate()).is_ok(),
+        open: |dir| SessionHost::open_unencrypted(dir, &Keys::generate(), idle_client()).is_ok(),
         opens: true,
     },
     // The app's one entry point: the session, then the circle store.
@@ -140,7 +147,7 @@ const EVERY_OPENER: &[Opener] = &[
         open: |dir| {
             std::fs::create_dir_all(StorageConfig::new(dir).database_path())
                 .expect("a directory where the database belongs");
-            SessionManager::new_unencrypted(dir, &Keys::generate()).is_ok()
+            SessionHost::open_unencrypted(dir, &Keys::generate(), idle_client()).is_ok()
         },
         opens: false,
     },
@@ -290,7 +297,7 @@ fn every_store_opened_as_the_process_starts_opens() {
 /// shipped process can open on two isolates at once.
 fn open_one(n: usize, dir: &Path, keys: &Keys) -> Result<(), &'static str> {
     match n {
-        0 => SessionManager::new_unencrypted(dir, keys)
+        0 => SessionHost::open_unencrypted(dir, keys, idle_client())
             .map(drop)
             .map_err(|_| "the session"),
         n if n % 2 == 0 => TileCacheStorage::open(&dir.join("tiles.db"), RAW_KEY)

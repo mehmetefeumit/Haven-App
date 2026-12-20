@@ -282,6 +282,10 @@ tokio-tungstenite = { version = "0.28", default-features = false, features = ["h
 # relay-plane proof judges with). Dev-only, and only ever dev-only: the crate
 # also builds the recording wire proxy (`check_wire_proxy_test_only.sh` check 2).
 haven-local-relay = { path = "../tooling/e2e/local-relay" }
+# MDK's convergence clock, which a test moves past the engine's window instead
+# of sleeping (`SessionConfig::convergence_clock_for_test`). `test-support`
+# adds no crate, and as a dev-dependency it never reaches the shipped build.
+marmot-session = { git = "https://github.com/marmot-protocol/mdk", rev = "17ed88612429cab69d16886fd2660a4572bbfd75", features = ["test-support"] }
 # Enable test-utils feature for integration tests
 haven-core = { path = ".", features = ["test-utils"] }
 

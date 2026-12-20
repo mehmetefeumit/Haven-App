@@ -1,7 +1,7 @@
 //! Shared types for the Marmot "Dark Matter" MLS integration.
 //!
 //! This module re-exports the value types Haven's MLS surface needs from the
-//! Dark Matter crate set (`cgka-traits` / `cgka-session`) and defines the
+//! Dark Matter crate set (`cgka-traits` / `marmot-session`) and defines the
 //! Haven-local location wrappers.
 //!
 //! # `GroupId` compatibility shim
@@ -15,7 +15,6 @@
 
 // ── Dark Matter re-exports (the DM-3 consumer surface) ───────────────────────
 pub use cgka_engine::openmls_projection::OpenMlsContentKind;
-pub use cgka_session::IngestEffects;
 pub use cgka_traits::app_components::{AppComponentData, ACCOUNT_IDENTITY_PROOF_COMPONENT_ID};
 pub use cgka_traits::engine::{
     CreateGroupRequest, GroupEvent, GroupStateChange, KeyPackage, KeyPackageSource, SendIntent,
@@ -33,7 +32,7 @@ pub use cgka_traits::types::{EpochId, GroupId, MemberId, MessageId};
 pub use cgka_traits::{
     FanoutTargetStatus, TransportEndpointFailureKind, TransportEndpointRejectionCategory,
 };
-pub use marmot_session::{CreateGroupEffects, PublishWork, QueuedIntentRef, SessionEffects};
+pub use marmot_session::{AccountDeviceEffects, AccountIngestEffects, QueuedIntentRef};
 pub use nostr::prelude::Event;
 
 // ── Typed engine errors — MATCHED, NEVER FORMATTED ───────────────────────────
@@ -43,7 +42,7 @@ pub use nostr::prelude::Event;
 // `Debug` prints a real MLS group id, and its `#[error(…)]` Display prints two
 // ABSOLUTE epochs. Production never sees them — every shipped path flattens
 // through `map_mls_err`, which is and stays the redaction boundary. They exist
-// here for exactly one consumer, `SessionManager::process_event_typed_for_test`,
+// here for exactly one consumer, the receive path's typed test seam,
 // whose caller classifies an undecryptable event by MATCHING the variant.
 //
 // The consuming rule, which is not negotiable: match, never format. No `{:?}`,
@@ -59,6 +58,150 @@ use cgka_traits::{FanoutMlsState, OutboundFanout, TransportEndpointFailure};
 use crate::log_alias::{self, LogAliasClass};
 use crate::nostr::NostrError;
 
+// ── MDK errors and effects: a fixed code or a shape, never their own text ───
+
+/// A fixed, Haven-renderable code for an MDK error value.
+///
+/// MDK's `Display` prints group-id and member hex and absolute epochs, so no
+/// MDK error's text crosses this boundary: only the code does (Security Rules
+/// 8 and 15; tracker T-DISPLAY).
+pub(crate) trait MdkErrorKind {
+    fn kind(&self) -> &'static str;
+}
+
+impl MdkErrorKind for cgka_traits::error::EngineError {
+    /// MDK's own `privacy_safe_kind`, unwrapped one layer further for
+    /// storage so a busy database stays distinguishable from a durable fault.
+    fn kind(&self) -> &'static str {
+        match self {
+            Self::Storage(e) => e.kind(),
+            other => other.privacy_safe_kind(),
+        }
+    }
+}
+
+impl MdkErrorKind for cgka_traits::storage::StorageError {
+    /// `StorageError` has no `privacy_safe_kind` upstream (tracker
+    /// T-STORAGE-KIND), so Haven names its variants itself.
+    fn kind(&self) -> &'static str {
+        match self {
+            Self::NotFound => "storage_not_found",
+            Self::AlreadyExists => "storage_already_exists",
+            Self::SnapshotMissing(_) => "storage_snapshot_missing",
+            Self::TimelineCursorExpired => "storage_timeline_cursor_expired",
+            Self::InvalidAttachmentBody(_) => "storage_invalid_attachment_body",
+            Self::Busy(_) => "storage_busy",
+            Self::Corruption(_) => "storage_corruption",
+            Self::Capacity(_) => "storage_capacity",
+            Self::Closed(_) => "storage_closed",
+            Self::UnsupportedSchemaVersion { .. } => "storage_unsupported_schema_version",
+            Self::Backend(_) => "storage_backend",
+            Self::Serialization(_) => "storage_serialization",
+        }
+    }
+}
+
+impl MdkErrorKind for marmot_session::SessionError {
+    fn kind(&self) -> &'static str {
+        match self {
+            Self::Engine(e) => e.kind(),
+        }
+    }
+}
+
+impl MdkErrorKind for marmot_session::AccountError {
+    /// The transport, routing and `KeyPackage` arms carry relay URLs and
+    /// relay-authored text, so each is its arm's name and nothing else.
+    fn kind(&self) -> &'static str {
+        match self {
+            Self::Session(e) => e.kind(),
+            Self::Engine(e) => e.kind(),
+            Self::Transport(_) => "transport",
+            Self::TransportRouting(_) => "transport_routing",
+            Self::KeyPackage(_) => "key_package_publish",
+            Self::ClockSkewBlocked => "clock_skew_blocked",
+            Self::KeyPackageRotationInProgress => "key_package_rotation_in_progress",
+            Self::KeyPackageAnnouncementPending => "key_package_announcement_pending",
+            Self::InvalidDeviceRosterEdit => "invalid_device_roster_edit",
+            Self::WrongAccountDelivery => "wrong_account_delivery",
+            _ => "account",
+        }
+    }
+}
+
+impl MdkErrorKind for cgka_traits::error::PeelerError {
+    fn kind(&self) -> &'static str {
+        "peeler"
+    }
+}
+
+/// Maps any engine, session, runtime or peeler error into Haven's MLS-error
+/// bucket, keeping the fixed code and nothing else.
+#[allow(clippy::needless_pass_by_value)] // by value so it can be a `map_err` argument
+pub(crate) fn map_mls_err<E: MdkErrorKind>(e: E) -> NostrError {
+    NostrError::MdkError(e.kind())
+}
+
+/// Maps a `storage-sqlite` failure into Haven's redacted storage-error bucket.
+#[must_use]
+#[allow(clippy::needless_pass_by_value)] // by value so it can be a `map_err` argument
+pub fn map_storage_err(e: cgka_traits::storage::StorageError) -> NostrError {
+    NostrError::StorageError(e.kind().to_string())
+}
+
+/// What a runtime call handed back, for a log line: which parts are present.
+///
+/// MDK's own rendering prints group ids, decrypted events, relay URLs and the
+/// text a relay answered with, so nothing of it is formatted (Rule 15); a
+/// count is an exact count, so none is printed either.
+pub struct RedactedEffects<'a>(pub &'a AccountDeviceEffects);
+
+impl std::fmt::Debug for RedactedEffects<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let e = self.0;
+        f.debug_struct("AccountDeviceEffects")
+            .field("events", &!e.events.is_empty())
+            .field("queued", &!e.queued.is_empty())
+            .field("pending_convergence", &!e.pending_convergence.is_empty())
+            .field("failures", &!e.failures.is_empty())
+            .field("unresolved_publishes", &!e.unresolved_publishes.is_empty())
+            .field("welcome_failures", &!e.welcome_failures.is_empty())
+            .field("pending", &!e.pending.is_empty())
+            .finish_non_exhaustive()
+    }
+}
+
+/// A publish MDK reports as failed, for a log line: its two typed causes.
+/// `reason` is free text and the message id an identifier; neither renders.
+pub struct RedactedPublishFailure<'a>(pub &'a marmot_session::PublishFailure);
+
+impl std::fmt::Debug for RedactedPublishFailure<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PublishFailure")
+            .field("oversized", &self.0.oversized.is_some())
+            .field("no_usable_relay", &self.0.no_usable_relay)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A circle's pending commit, for a log line: its state and whether any
+/// relay refused it. Its id, its intent label, its instant and its relays do
+/// not render.
+pub struct RedactedPendingCommit<'a>(pub &'a marmot_session::PendingCommit);
+
+impl std::fmt::Debug for RedactedPendingCommit<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let state = match self.0.state {
+            marmot_session::PendingCommitState::Sending => "Sending",
+            marmot_session::PendingCommitState::Stuck => "Stuck",
+        };
+        f.debug_struct("PendingCommit")
+            .field("state", &state)
+            .field("refused", &!self.0.refused_endpoints.is_empty())
+            .finish_non_exhaustive()
+    }
+}
+
 // ── Haven-local ingest screening ─────────────────────────────────────────────
 
 /// Why Haven's own receiver-side screen rejected an inbound event BEFORE the
@@ -72,7 +215,7 @@ pub enum PreAuthRejection {
     /// The PURE, pre-engine screen refused the event: it is not group traffic
     /// (any kind but 445 — a Welcome enters only through `accept_welcome`), or
     /// it could not be converted into a transport message
-    /// ([`SessionManager::event_to_transport_message`](crate::nostr::mls::SessionManager::event_to_transport_message)):
+    /// (the session's `event_to_transport_message`):
     /// a missing, duplicated, valueless or wrong-width `h`/`p` routing tag, an
     /// unsupported kind, or a self-reported id that does not match the event's
     /// own hash.
@@ -91,7 +234,7 @@ pub enum PreAuthRejection {
 }
 
 /// The disposition of one inbound Nostr event handed to
-/// [`crate::nostr::mls::SessionManager::process_event`].
+/// the session's `process_event`.
 ///
 /// # Why this type exists
 ///
@@ -110,11 +253,11 @@ pub enum PreAuthRejection {
 /// not a code reviewer, responsible for every call site: there is no field to
 /// forget to read and no default that means "advance".
 pub enum ScreenedIngest {
-    /// The event reached the engine. The carried [`IngestEffects`] holds the
+    /// The event reached the engine. The carried [`AccountIngestEffects`] holds the
     /// engine's own [`IngestOutcome`] (`Processed` / `Stale` / `Buffered`) and
     /// any drained events or publish work; the caller's normal cursor rules
     /// apply.
-    Ingested(IngestEffects),
+    Ingested(Box<AccountIngestEffects>),
     /// Haven's local receiver-side screen rejected the event before any MLS
     /// authentication ran.
     ///
@@ -131,16 +274,16 @@ pub enum ScreenedIngest {
 }
 
 impl ScreenedIngest {
-    /// The engine's [`IngestEffects`], or `None` when the local pre-auth screen
+    /// The engine's [`AccountIngestEffects`], or `None` when the local pre-auth screen
     /// rejected the event.
     ///
     /// Deliberately an [`Option`] and not a defaulting accessor: a caller that
     /// ignores the `None` arm loses the effects (fails safe) instead of
     /// inheriting a synthetic "engine said stale" (fails open).
     #[must_use]
-    pub fn ingested(self) -> Option<IngestEffects> {
+    pub fn ingested(self) -> Option<AccountIngestEffects> {
         match self {
-            Self::Ingested(effects) => Some(effects),
+            Self::Ingested(effects) => Some(*effects),
             Self::RejectedBeforeAuth(_) => None,
         }
     }
@@ -149,7 +292,7 @@ impl ScreenedIngest {
 // Presence-only: never prints the drained `GroupEvent`s (decrypted inner
 // locations) or the publish work (whose `h` tag carries the `nostr_group_id`).
 /// Whether a fetched `KeyPackage` event can be invited
-/// ([`SessionManager::key_package_admission`](crate::nostr::mls::SessionManager::key_package_admission)).
+/// (the session's `key_package_admission`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyPackageAdmission {
     /// It passes MDK's admission check for the target (a new circle, or the
@@ -169,7 +312,7 @@ pub enum KeyPackageAdmission {
 /// MDK's own admission snapshot (`KeyPackageRequirements`, v0.10.4
 /// `cgka-engine/src/key_package.rs:192-221`, "used to filter discovery
 /// candidates before ranking"), read once by
-/// [`SessionManager::key_package_admission_rule`](crate::nostr::mls::SessionManager::key_package_admission_rule).
+/// the session's `key_package_admission_rule`.
 ///
 /// `Debug` is hand-written: no MDK value is formatted (Security Rule 15).
 #[derive(Clone)]
@@ -194,10 +337,10 @@ impl std::fmt::Debug for KeyPackageAdmissionRule {
 }
 
 /// What accepting a held Welcome did
-/// ([`SessionManager::accept_welcome`](crate::nostr::mls::SessionManager::accept_welcome)).
+/// (the session's `accept_welcome`).
 pub enum WelcomeAcceptance {
     /// The engine ingested it; the effects carry `GroupJoined` when it joined.
-    Ingested(IngestEffects),
+    Ingested(Box<AccountIngestEffects>),
     /// The Welcome can never be processed on this device — its `KeyPackage`'s
     /// private bundle is gone, it is invalid, misaddressed or already
     /// processed: every `IngestOutcome::Ignored` MDK answers a Welcome with.
@@ -214,7 +357,7 @@ pub enum WelcomeAcceptance {
         /// The group the earlier accept joined.
         group_id: GroupId,
         /// The batch the answer came with.
-        effects: SessionEffects,
+        effects: Box<AccountDeviceEffects>,
     },
 }
 
@@ -245,7 +388,7 @@ impl std::fmt::Debug for ScreenedIngest {
 /// A group's roster plus the verdict on whether it may be persisted.
 ///
 /// Produced by
-/// [`SessionManager::converged_member_pubkeys`](crate::nostr::mls::SessionManager::converged_member_pubkeys).
+/// the session's `converged_member_pubkeys`.
 ///
 /// Deliberately three variants rather than `Option<Vec<String>>`, because the
 /// two non-roster cases are opposite caller obligations: a group whose commit is
@@ -582,10 +725,9 @@ pub enum HeldRowKind {
 /// have been re-fetched — the same outcome as any missed publish cycle, healed
 /// by the sender's next one. It is emphatically NOT a fork risk, because the
 /// rule is only ever applied to application messages, which change no group
-/// state (see [`SessionManager::sweep_unresolvable_inputs`]).
+/// state (see the session's `sweep_unresolvable_inputs`).
 ///
 /// [`RECEIVER_EXPIRATION_GRACE_SECS`]: crate::location::ttl::RECEIVER_EXPIRATION_GRACE_SECS
-/// [`SessionManager::sweep_unresolvable_inputs`]: crate::nostr::mls::SessionManager::sweep_unresolvable_inputs
 pub const UNRESOLVABLE_INPUT_MAX_AGE_SECS: u64 =
     crate::location::ttl::LOCATION_MESSAGE_RETENTION_SECS
         + crate::location::ttl::RECEIVER_EXPIRATION_GRACE_SECS;
@@ -602,7 +744,7 @@ pub const fn beyond_relay_retention(created_at_secs: u64, now_secs: u64) -> bool
 }
 
 /// What one pass of
-/// [`SessionManager::sweep_unresolvable_inputs`](crate::nostr::mls::SessionManager::sweep_unresolvable_inputs)
+/// the session's `sweep_unresolvable_inputs`
 /// found and did.
 ///
 /// Counts only — no group ids, message ids, epochs or payloads — so the derived
@@ -721,6 +863,7 @@ impl std::fmt::Debug for FanoutEndpointFailure {
             TransportEndpointRejectionCategory::Unsupported => "unsupported",
             TransportEndpointRejectionCategory::AuthRequired => "auth-required",
             TransportEndpointRejectionCategory::Restricted => "restricted",
+            TransportEndpointRejectionCategory::TooLarge => "too-large",
         });
         f.debug_struct("FanoutEndpointFailure")
             .field("kind", &kind)
@@ -819,7 +962,7 @@ impl std::fmt::Debug for StoredFanout {
 /// of the publish work, and the durable fanout each of them became before the
 /// session lock was released.
 ///
-/// **No `Debug`, deliberately**: [`SessionEffects`] is MDK's, and its own
+/// **No `Debug`, deliberately**: [`AccountDeviceEffects`] is MDK's, and its own
 /// rendering prints group ids and events.
 /// Which kind of change of this device's branch selection withdrew
 /// (MDK's `SupersededIntentKind`).
@@ -936,7 +1079,7 @@ pub enum ReinviteStanding {
 }
 
 /// Why MDK refused a re-invite's fresh key packages
-/// ([`crate::nostr::mls::SessionManager::reissue_invite`]).
+/// (the session's `reissue_invite`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReinviteRefusal {
     /// A package is one the withdrawn invite already spent, or names nobody
@@ -975,7 +1118,7 @@ pub struct Staged {
     /// The engine's effects. Its publish work carries no group evolution and
     /// no auto-commit — each is one of [`Self::fanouts`] — and a proposal
     /// only when its record could not be written.
-    pub effects: SessionEffects,
+    pub effects: AccountDeviceEffects,
     /// The fanouts written, in the order the engine handed the commits back.
     pub fanouts: Vec<FanoutId>,
     /// The Welcomes each group evolution among [`Self::fanouts`] carries, by
@@ -1327,15 +1470,10 @@ pub(crate) struct FanoutSettlement {
 
 impl FanoutSettlement {
     /// A call that was never made, for the reason `error` gives.
-    pub(crate) const fn refused(error: NostrError) -> Self {
+    pub(crate) fn refused(error: NostrError) -> Self {
         Self {
             staged: Staged {
-                effects: SessionEffects {
-                    events: Vec::new(),
-                    publish: Vec::new(),
-                    queued: Vec::new(),
-                    pending_convergence: Vec::new(),
-                },
+                effects: AccountDeviceEffects::default(),
                 fanouts: Vec::new(),
                 welcomes: Vec::new(),
                 proposals: Vec::new(),
@@ -1435,20 +1573,321 @@ mod tests {
     /// the ciphersuite and every required capability id.
     #[tokio::test]
     async fn key_package_admission_rule_debug_redacts_the_requirements() {
-        let dir = tempfile::TempDir::new().expect("temp dir");
-        let session = crate::nostr::mls::SessionManager::new_unencrypted(
-            dir.path(),
-            &nostr::prelude::Keys::generate(),
-        )
-        .expect("session");
-        let rule = session
-            .key_package_admission_rule(None)
-            .await
-            .expect("the rule for a new circle");
+        use crate::nostr::mls::host::tests::{circle_request, Party};
+        let party = Party::open();
+        let rule = KeyPackageAdmissionRule(
+            party
+                .host
+                .reading()
+                .await
+                .create_key_package_requirements(&circle_request(
+                    &[cgka_traits::TransportEndpoint(
+                        "wss://relay.example".to_owned(),
+                    )],
+                    vec![],
+                ))
+                .unwrap_or_else(|_| panic!("the rule for a new circle")),
+        );
         crate::assert_debug_redacted!(
             &rule,
             "KeyPackageAdmissionRule",
             &["GroupCapabilities", "ciphersuite", "required", "Current"]
+        );
+    }
+
+    /// Every rendering a log line or an FFI error string makes of a mapped MDK
+    /// error: `NostrError`'s own, and `CircleError`'s, which is what the FFI
+    /// hands Dart. Panics naming the rendering that carries any `planted` text,
+    /// or a hex run of eight or more.
+    fn assert_no_mdk_error_sink_carries(mapped: NostrError, planted: &[String]) {
+        let mut renders = vec![
+            mapped.to_string(),
+            format!("{mapped:?}"),
+            mapped.code().to_owned(),
+        ];
+        let surfaced = crate::circle::CircleError::from(mapped);
+        renders.extend([surfaced.to_string(), format!("{surfaced:?}")]);
+        for rendered in renders {
+            for needle in planted {
+                assert!(
+                    !rendered.contains(needle.as_str()),
+                    "{rendered:?} carries {needle:?}"
+                );
+            }
+            let longest_hex_run = rendered
+                .split(|c: char| !c.is_ascii_hexdigit())
+                .map(str::len)
+                .max()
+                .unwrap_or(0);
+            assert!(longest_hex_run < 8, "{rendered:?} carries a hex run");
+        }
+    }
+
+    /// Absolute epochs are Rule-15 identifiers, and MDK prints them in
+    /// `Display`: `ForkedEpoch` and `PeelerError::StaleEpoch` do, and
+    /// `Backend`/`Other`/`Serialize` and storage failures carry free text that
+    /// can quote an epoch beside a group id. None of it may reach a sink.
+    #[test]
+    fn mdk_errors_reach_no_sink_with_an_epoch() {
+        use cgka_traits::error::EngineError;
+        use cgka_traits::storage::StorageError;
+        use marmot_session::{AccountError, SessionError};
+        const LAST: u64 = 918_273;
+        const CONFLICTING: u64 = 918_274;
+        let group = GroupId::new(vec![0xA7; 32]);
+        let group_hex = hex::encode(group.as_slice());
+        let quoted = format!("group {group_hex} at epoch {LAST}");
+        let planted = [
+            LAST.to_string(),
+            CONFLICTING.to_string(),
+            group_hex[..8].to_owned(),
+            "167, 167".to_owned(),
+        ];
+        let stale = || cgka_traits::error::PeelerError::StaleEpoch {
+            message_epoch: EpochId(LAST),
+            context_epoch: EpochId(CONFLICTING),
+        };
+        let engine = |e: EngineError| map_mls_err(SessionError::Engine(e));
+        for mapped in [
+            engine(EngineError::ForkedEpoch {
+                group_id: group,
+                last_stable: EpochId(LAST),
+                conflicting_epoch: EpochId(CONFLICTING),
+            }),
+            engine(EngineError::Peeler(stale())),
+            map_mls_err(stale()),
+            engine(EngineError::AppMessageEpochMismatch {
+                expected: EpochId(LAST),
+                current: EpochId(CONFLICTING),
+            }),
+            engine(EngineError::AppMessageEpochUnsettled {
+                expected: EpochId(LAST),
+            }),
+            engine(EngineError::Backend(quoted.clone())),
+            engine(EngineError::Other(quoted.clone())),
+            engine(EngineError::Serialize(quoted.clone())),
+            map_mls_err(SessionError::from(StorageError::SnapshotMissing(
+                quoted.clone(),
+            ))),
+            map_mls_err(AccountError::Engine(EngineError::Backend(quoted.clone()))),
+            map_mls_err(AccountError::Session(SessionError::Engine(
+                EngineError::Other(quoted.clone()),
+            ))),
+            map_storage_err(StorageError::Backend(quoted)),
+        ] {
+            assert_no_mdk_error_sink_carries(mapped, &planted);
+        }
+    }
+
+    /// `StorageError` has no upstream `privacy_safe_kind` (tracker
+    /// T-STORAGE-KIND): every variant must cross as its own fixed code, so a
+    /// busy database stays distinguishable from a durable fault, and none may
+    /// carry the free text MDK's storage layer puts beside it.
+    #[test]
+    fn every_storage_error_crosses_as_its_own_fixed_code() {
+        use cgka_traits::error::EngineError;
+        use cgka_traits::storage::StorageError;
+        use marmot_session::{AccountError, SessionError};
+        let quoted = "group a7a7a7a7a7a7 at epoch 918273".to_owned();
+        let variants = || {
+            [
+                StorageError::NotFound,
+                StorageError::AlreadyExists,
+                StorageError::SnapshotMissing(quoted.clone()),
+                StorageError::TimelineCursorExpired,
+                StorageError::InvalidAttachmentBody("a body"),
+                StorageError::Busy(quoted.clone()),
+                StorageError::Corruption(quoted.clone()),
+                StorageError::Capacity(quoted.clone()),
+                StorageError::Closed(quoted.clone()),
+                StorageError::UnsupportedSchemaVersion {
+                    found: 918_273,
+                    latest_supported: 918_272,
+                },
+                StorageError::Backend(quoted.clone()),
+                StorageError::Serialization(quoted.clone()),
+            ]
+        };
+        let count = variants().len();
+        let mut codes = std::collections::BTreeSet::new();
+        for (variant, again) in variants().into_iter().zip(variants()) {
+            let code = variant.kind();
+            assert!(code.starts_with("storage_"), "{code}");
+            assert!(!code.chars().any(|c| c.is_ascii_digit()), "{code}");
+            codes.insert(code);
+            assert!(matches!(
+                map_mls_err(SessionError::Engine(EngineError::Storage(variant))),
+                NostrError::MdkError(engine_code) if engine_code == code
+            ));
+            assert!(matches!(
+                map_mls_err(AccountError::Engine(EngineError::Storage(again))),
+                NostrError::MdkError(account_code) if account_code == code
+            ));
+        }
+        assert_eq!(codes.len(), count, "two variants share a code");
+    }
+
+    /// The runtime's own refusals cross as their arm's name.
+    #[test]
+    fn a_runtime_refusal_crosses_as_its_arms_fixed_name() {
+        use marmot_session::AccountError;
+        for (refusal, code) in [
+            (AccountError::ClockSkewBlocked, "clock_skew_blocked"),
+            (
+                AccountError::KeyPackageRotationInProgress,
+                "key_package_rotation_in_progress",
+            ),
+            (
+                AccountError::KeyPackageAnnouncementPending,
+                "key_package_announcement_pending",
+            ),
+            (
+                AccountError::InvalidDeviceRosterEdit,
+                "invalid_device_roster_edit",
+            ),
+            (AccountError::WrongAccountDelivery, "wrong_account_delivery"),
+        ] {
+            assert!(matches!(
+                map_mls_err(refusal),
+                NostrError::MdkError(crossed) if crossed == code
+            ));
+        }
+    }
+
+    /// A member is a pubkey, and MDK's `InvalidCredentialIdentity` quotes
+    /// free text that can carry one; it may not reach a sink.
+    /// `UnknownMember` also holds a member, but `map_mls_err` keeps only the
+    /// fixed code, so it has no rendering here that could carry one.
+    #[test]
+    fn an_mdk_error_naming_a_member_never_formats_the_member() {
+        use cgka_traits::error::EngineError;
+        let keys = nostr::prelude::Keys::generate();
+        let member_hex = keys.public_key().to_hex();
+        let planted = [member_hex[..8].to_owned()];
+        assert_no_mdk_error_sink_carries(
+            map_mls_err(marmot_session::SessionError::Engine(
+                EngineError::InvalidCredentialIdentity(format!("identity {member_hex}")),
+            )),
+            &planted,
+        );
+    }
+
+    /// MDK rejects an invitee whose `KeyPackage` advertises RFC 9420's
+    /// forbidden default capabilities, carrying the invitee's member id.
+    #[test]
+    fn invalid_key_package_capabilities_never_formats_the_member() {
+        use cgka_traits::error::EngineError;
+        let keys = nostr::prelude::Keys::generate();
+        let member_hex = keys.public_key().to_hex();
+        let planted = [member_hex[..8].to_owned()];
+        let mapped = map_mls_err(marmot_session::SessionError::Engine(
+            EngineError::InvalidKeyPackageCapabilities {
+                member: MemberId::new(keys.public_key().to_bytes().to_vec()),
+            },
+        ));
+        assert!(
+            matches!(
+                mapped,
+                NostrError::MdkError("invalid_key_package_capabilities")
+            ),
+            "the typed kind survives the boundary, so a caller can still route on it"
+        );
+        assert_no_mdk_error_sink_carries(mapped, &planted);
+    }
+
+    /// What a runtime call hands back carries decrypted events, group ids
+    /// and the text of a failure; the wrapper says which parts are present.
+    #[test]
+    fn redacted_effects_debug_says_only_which_parts_are_present() {
+        let effects = AccountDeviceEffects {
+            events: vec![GroupEvent::MessageReceived {
+                group_id: GroupId::from_slice(&[0xAB; 32]),
+                message_id: MessageId::new(vec![0xEF; 32]),
+                sender: MemberId::new(vec![0xCD; 32]),
+                sender_leaf_index: None,
+                epoch: EpochId(1_234_567),
+                payload: b"SECRET_COORDS_12.3456789".to_vec(),
+                retention: None,
+                authority: None,
+                encrypted_media_secret: None,
+            }],
+            pending_convergence: vec![GroupId::from_slice(&[0xAB; 32])],
+            failures: vec![marmot_session::PublishFailure {
+                message_id: MessageId::new(vec![0xEF; 32]),
+                reason: RELAY_TEXT.to_owned(),
+                oversized: None,
+                no_usable_relay: true,
+            }],
+            ..AccountDeviceEffects::default()
+        };
+        let rendered = format!("{:?}", RedactedEffects(&effects));
+        for present in [
+            "events: true",
+            "pending_convergence: true",
+            "failures: true",
+        ] {
+            assert!(rendered.contains(present), "{present} is missing");
+        }
+        assert!(rendered.contains("queued: false"));
+        crate::assert_debug_redacted!(
+            RedactedEffects(&effects),
+            "RedactedEffects",
+            marker = "AccountDeviceEffects",
+            &[
+                "SECRET_COORDS_12.3456789",
+                &"ab".repeat(32),
+                &"cd".repeat(32),
+                &"ef".repeat(32),
+                "1234567",
+                "canary7f3a",
+            ]
+        );
+    }
+
+    #[test]
+    fn redacted_publish_failure_debug_drops_the_reason_and_the_id() {
+        let failure = marmot_session::PublishFailure {
+            message_id: MessageId::new(vec![0xEF; 32]),
+            reason: RELAY_TEXT.to_owned(),
+            oversized: None,
+            no_usable_relay: true,
+        };
+        assert!(format!("{:?}", RedactedPublishFailure(&failure)).contains("no_usable_relay: true"));
+        crate::assert_debug_redacted!(
+            RedactedPublishFailure(&failure),
+            "RedactedPublishFailure",
+            marker = "PublishFailure",
+            &[&"ef".repeat(32), "canary7f3a", "blocked", "said no"]
+        );
+    }
+
+    #[test]
+    fn redacted_pending_commit_debug_drops_the_id_the_relays_and_the_instant() {
+        let pending = marmot_session::PendingCommit {
+            message_id: MessageId::new(vec![0xEF; 32]),
+            origin: None,
+            intent_kind: Some("remove_members_canary".to_owned()),
+            first_attempt_at: Some(cgka_traits::Timestamp(1_765_432_109)),
+            state: marmot_session::PendingCommitState::Stuck,
+            unconfirmed_endpoints: vec![cgka_traits::TransportEndpoint(RELAY.to_owned())],
+            owed_endpoints: vec![cgka_traits::TransportEndpoint(RELAY.to_owned())],
+            refused_endpoints: Vec::new(),
+            endpoint_count: 7_777,
+        };
+        let rendered = format!("{:?}", RedactedPendingCommit(&pending));
+        assert!(rendered.contains("Stuck") && rendered.contains("refused: false"));
+        crate::assert_debug_redacted!(
+            RedactedPendingCommit(&pending),
+            "RedactedPendingCommit",
+            marker = "PendingCommit",
+            &[
+                &"ef".repeat(32),
+                "canary",
+                "1765432109",
+                "relay-",
+                "example.com",
+                "7777",
+            ]
         );
     }
 
@@ -1463,6 +1902,9 @@ mod tests {
             reason: RELAY_TEXT.to_string(),
             kind,
             rejection_category: Some(TransportEndpointRejectionCategory::Blocked),
+            size_class: None,
+            required_pow_difficulty: Some(21),
+            pre_send: false,
         }
     }
 
@@ -1611,19 +2053,18 @@ mod tests {
     #[test]
     fn welcome_acceptance_debug_redacts_the_joined_group() {
         let group = GroupId::new(vec![0xAB; 32]);
-        let accepted = WelcomeAcceptance::Ingested(IngestEffects {
+        let accepted = WelcomeAcceptance::Ingested(Box::new(AccountIngestEffects {
             outcome: IngestOutcome::Processed,
-            effects: SessionEffects {
+            effects: AccountDeviceEffects {
                 events: vec![GroupEvent::GroupCreated {
                     group_id: group.clone(),
                 }],
-                publish: Vec::new(),
-                queued: Vec::new(),
                 pending_convergence: vec![group.clone()],
+                ..AccountDeviceEffects::default()
             },
             left_object_unpersisted: false,
-            valid_proposal_groups: vec![group.clone()],
-        });
+            deferred_ratchet_tree_welcome: None,
+        }));
         crate::assert_debug_redacted!(
             accepted,
             "WelcomeAcceptance",
@@ -1639,12 +2080,10 @@ mod tests {
         crate::assert_debug_redacted!(
             WelcomeAcceptance::AlreadyJoined {
                 group_id: group.clone(),
-                effects: SessionEffects {
-                    events: Vec::new(),
-                    publish: Vec::new(),
-                    queued: Vec::new(),
+                effects: Box::new(AccountDeviceEffects {
                     pending_convergence: vec![group.clone()],
-                },
+                    ..AccountDeviceEffects::default()
+                }),
             },
             "WelcomeAcceptance",
             marker = "AlreadyJoined",
@@ -1679,25 +2118,26 @@ mod tests {
 
         // A POPULATED `Ingested`: a drained location payload and the group id
         // and sender it arrived under. None of the three may render.
-        let ingested = ScreenedIngest::Ingested(IngestEffects {
+        let ingested = ScreenedIngest::Ingested(Box::new(AccountIngestEffects {
             outcome: IngestOutcome::Processed,
             left_object_unpersisted: false,
-            effects: SessionEffects {
+            effects: AccountDeviceEffects {
                 events: vec![GroupEvent::MessageReceived {
                     group_id: GroupId::from_slice(&[0xAB; 32]),
                     message_id: MessageId::new(vec![0xEF; 32]),
                     sender: MemberId::new(vec![0xCD; 32]),
+                    sender_leaf_index: None,
                     epoch: EpochId(1_234_567),
                     payload: b"SECRET_COORDS_12.3456789".to_vec(),
                     retention: None,
                     authority: None,
+                    encrypted_media_secret: None,
                 }],
-                publish: Vec::new(),
-                queued: Vec::new(),
-                pending_convergence: Vec::new(),
+                pending_convergence: vec![GroupId::from_slice(&[0xAB; 32])],
+                ..AccountDeviceEffects::default()
             },
-            valid_proposal_groups: vec![GroupId::from_slice(&[0xAB; 32])],
-        });
+            deferred_ratchet_tree_welcome: None,
+        }));
         crate::assert_debug_redacted!(
             ingested,
             "ScreenedIngest",

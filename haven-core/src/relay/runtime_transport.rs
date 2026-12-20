@@ -1658,15 +1658,6 @@ impl TransportRoutingPolicy for HavenRouting {
 
 // ── Construction ─────────────────────────────────────────────────────────────
 
-/// Time since this process built its transport.
-struct Uptime(std::time::Instant);
-
-impl MonotonicClock for Uptime {
-    fn elapsed(&self) -> Duration {
-        self.0.elapsed()
-    }
-}
-
 /// Everything one session sends through: the adapter and the routing policy
 /// its runtime is opened with, and the gate and the single-relay send the
 /// host keeps.
@@ -1685,19 +1676,21 @@ pub struct RuntimeTransport {
 /// Builds a session's transport over `client`, the verified publish client.
 ///
 /// The client is used as it is: no relay client is built here and none is
-/// given a signer. `store` is the host's handle on the session's store, and
+/// given a signer. `store` is the host's handle on the session's store,
+/// `uptime` the clock the session measures a background window on, and
 /// `latch` the process's one [`SendsLatch`].
 #[must_use]
 pub fn runtime_transport(
     client: Client,
     store: SqliteAccountStorage,
+    uptime: Arc<dyn MonotonicClock>,
     latch: Arc<SendsLatch>,
 ) -> RuntimeTransport {
     assemble(
         client,
         Arc::new(store),
         Arc::new(SystemWallClock),
-        Arc::new(Uptime(std::time::Instant::now())),
+        uptime,
         latch,
     )
 }
