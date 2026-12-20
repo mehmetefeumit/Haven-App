@@ -200,6 +200,12 @@ pub struct PublishGate {
     cleared: Mutex<HashMap<MessageId, LetGo>>,
     /// Commits known to remove a member that their record does not say so of.
     removals: Mutex<HashSet<MessageId>>,
+    /// Queued changes, by intent, with their circle, whose drained commit a
+    /// relay refused `auth-required:`. MDK undoes a commit every relay so
+    /// refused and keeps its queued change, with no record of why: only this
+    /// says it will be refused again. Kept across holds until the fold that
+    /// settles each forgets it; at most one per queued change.
+    refused_drains: Mutex<HashMap<MessageId, GroupId>>,
     tally: Mutex<CallTally>,
 }
 
@@ -229,6 +235,7 @@ impl PublishGate {
             location: Mutex::new(None),
             cleared: Mutex::new(HashMap::new()),
             removals: Mutex::new(HashSet::new()),
+            refused_drains: Mutex::new(HashMap::new()),
             tally: Mutex::new(CallTally::default()),
         })
     }
@@ -351,6 +358,30 @@ impl PublishGate {
     /// confirmed or undone.
     pub fn unmark_removal(&self, commit: &MessageId) {
         locked(&self.removals).remove(commit);
+    }
+
+    /// The queued changes a relay refused a drained commit of for
+    /// authentication, each with its circle, that no fold has settled.
+    #[must_use]
+    pub fn refused_drains(&self) -> Vec<(GroupId, MessageId)> {
+        locked(&self.refused_drains)
+            .iter()
+            .map(|(intent, group)| (group.clone(), intent.clone()))
+            .collect()
+    }
+
+    /// Whether one of [`refused_drains`](Self::refused_drains) is `group`'s.
+    #[must_use]
+    pub fn holds_refused_drain(&self, group: &GroupId) -> bool {
+        locked(&self.refused_drains)
+            .values()
+            .any(|held| held == group)
+    }
+
+    /// Forgets the queued change `intent` of
+    /// [`refused_drains`](Self::refused_drains): it has been settled.
+    pub fn forget_refused_drain(&self, intent: &MessageId) {
+        locked(&self.refused_drains).remove(intent);
     }
 
     fn location_for(&self, circle: &[u8]) -> Option<Arc<LocationSend>> {
@@ -1003,6 +1034,9 @@ pub(crate) trait FanoutRows: Send + Sync {
     fn fanout(&self, id: &MessageId) -> StorageResult<Option<OutboundFanout>>;
     /// The changes queued for `group`.
     fn queued(&self, group: &GroupId) -> StorageResult<Vec<QueuedOutboundIntent>>;
+    /// Whether the intent kept for the commit whose stored message is
+    /// `origin` removes a member.
+    fn own_intent_removes(&self, origin: &MessageId) -> StorageResult<bool>;
 }
 
 impl FanoutRows for SqliteAccountStorage {
@@ -1012,6 +1046,12 @@ impl FanoutRows for SqliteAccountStorage {
 
     fn queued(&self, group: &GroupId) -> StorageResult<Vec<QueuedOutboundIntent>> {
         self.list_queued_outbound_intents(group)
+    }
+
+    fn own_intent_removes(&self, origin: &MessageId) -> StorageResult<bool> {
+        Ok(self
+            .own_commit_intent(origin)?
+            .is_some_and(|own| matches!(own.intent, SendIntent::RemoveMembers { .. })))
     }
 }
 
@@ -1142,6 +1182,15 @@ impl HavenAdapter {
         if row.host_change_kind() == Some("remove_members") {
             return true;
         }
+        // A commit an earlier version staged names its change only by the
+        // intent kept for its stored message.
+        if let (None, None, Some(origin)) = (
+            row.host_change_kind(),
+            row.queued_intent_id(),
+            row.pending_origin_message_id(),
+        ) {
+            return self.rows.own_intent_removes(origin).unwrap_or(true);
+        }
         let (Some(intent), Some(group)) = (row.queued_intent_id(), row.group_id()) else {
             return false;
         };
@@ -1150,6 +1199,16 @@ impl HavenAdapter {
                 queued.id == *intent && matches!(queued.intent, SendIntent::RemoveMembers { .. })
             })
         })
+    }
+
+    /// Keeps the queued change the commit `id` was drained from, if it was,
+    /// for the fold ([`PublishGate::refused_drains`]).
+    fn note_refused_drain(&self, id: &MessageId) {
+        if let Ok(Some(row)) = self.rows.fanout(id) {
+            if let (Some(intent), Some(group)) = (row.queued_intent_id(), row.group_id()) {
+                locked(&self.gate.refused_drains).insert(intent.clone(), group.clone());
+            }
+        }
     }
 
     /// One answer per endpoint of `request`, in its order.
@@ -1339,6 +1398,13 @@ impl HavenAdapter {
                     failure.kind = TransportEndpointFailureKind::PossiblyExposed;
                 }
             }
+        }
+        if commit
+            && failed.iter().any(|failure| {
+                failure.rejection_category == Some(TransportEndpointRejectionCategory::AuthRequired)
+            })
+        {
+            self.note_refused_drain(&request.message.id);
         }
         if accepted.is_empty() {
             return Err(TransportAdapterError::PublishEndpoints(
@@ -1803,13 +1869,16 @@ mod tests {
         }
     }
 
-    /// The store's two reads, scripted.
+    /// The store's reads, scripted.
     #[derive(Default)]
     struct Rows {
         fanouts: Mutex<HashMap<MessageId, OutboundFanout>>,
         queued: Mutex<Vec<QueuedOutboundIntent>>,
+        /// The intents kept for commits, by their stored message.
+        own: Mutex<HashMap<MessageId, SendIntent>>,
         broken: AtomicBool,
         queue_broken: AtomicBool,
+        own_broken: AtomicBool,
     }
 
     impl FanoutRows for Rows {
@@ -1824,6 +1893,14 @@ mod tests {
                 return Err(StorageError::NotFound);
             }
             Ok(locked(&self.queued).clone())
+        }
+        fn own_intent_removes(&self, origin: &MessageId) -> StorageResult<bool> {
+            if self.broken.load(Ordering::SeqCst) || self.own_broken.load(Ordering::SeqCst) {
+                return Err(StorageError::NotFound);
+            }
+            Ok(locked(&self.own)
+                .get(origin)
+                .is_some_and(|intent| matches!(intent, SendIntent::RemoveMembers { .. })))
         }
     }
 
@@ -3850,6 +3927,66 @@ mod tests {
         assert_eq!(unlisted.kind, PossiblyExposed);
     }
 
+    /// A commit an earlier version staged names no change on its record, only
+    /// by the intent kept for its stored message: a removal so named is held
+    /// to the same rule.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_removal_an_earlier_version_staged_is_never_reported_as_a_refusal_that_ends_it() {
+        use TransportEndpointFailureKind::{PossiblyExposed, TerminalRejected};
+        let blocked = Some(TransportEndpointRejectionCategory::Blocked);
+        let group = GroupId::new(vec![7; 32]);
+        let removal = SendIntent::RemoveMembers {
+            group_id: group.clone(),
+            members: vec![MemberId::new(vec![3; 32])],
+        };
+        let rename = SendIntent::UpdateGroupData {
+            group_id: group,
+            name: Some("renamed".to_owned()),
+            description: None,
+        };
+        // `staged` keeps the commit's own message as its origin.
+        let earlier = |intent: SendIntent| {
+            move |rig: &Rig, request: &TransportPublishRequest| {
+                let row = staged(request);
+                let origin = row.pending_origin_message_id().expect("an origin").clone();
+                locked(&rig.rows.own).insert(origin, intent);
+                store(rig, row);
+            }
+        };
+
+        let removed = refused_commit(earlier(removal.clone())).await;
+        assert_eq!(
+            (removed.kind, removed.rejection_category),
+            (PossiblyExposed, blocked)
+        );
+        let renamed = refused_commit(earlier(rename)).await;
+        assert_eq!(
+            (renamed.kind, renamed.rejection_category),
+            (TerminalRejected, blocked)
+        );
+        // An intent the store cannot read is read as "it is a removal".
+        let unread = refused_commit(|rig, request| {
+            store(rig, staged(request));
+            rig.rows.own_broken.store(true, Ordering::SeqCst);
+        })
+        .await;
+        assert_eq!(unread.kind, PossiblyExposed);
+
+        // Refused for authentication, it ends all the same.
+        let walled = demanding_auth();
+        let rig = rig();
+        let request = to_circle(&change_event(&rig), &[walled.url()]);
+        earlier(removal)(&rig, &request);
+        let refused = failure(rig.adapter.publish_commit(request).await);
+        assert_eq!(
+            (refused.kind, refused.rejection_category),
+            (
+                TerminalRejected,
+                Some(TransportEndpointRejectionCategory::AuthRequired)
+            )
+        );
+    }
+
     // ── Routing ──────────────────────────────────────────────────────────────
 
     #[tokio::test(flavor = "multi_thread")]
@@ -4395,6 +4532,83 @@ mod tests {
         store(&rig, row);
         let refused = failure(rig.adapter.publish_commit(request).await);
         assert_eq!(refused.kind, TerminalRejected);
+    }
+
+    /// A commit drained from a queued change and refused for authentication
+    /// keeps that change, with its circle, for the fold, across holds, until
+    /// the fold forgets it; nothing else is kept.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_queued_change_whose_commit_a_relay_refused_for_authentication_is_kept_until_settled()
+    {
+        let intent = MessageId::new(vec![5; 32]);
+        let group = GroupId::new(vec![7; 32]);
+        let drained = |rig: &Rig, request: &TransportPublishRequest| {
+            let mut row = staged(request);
+            row.set_queued_intent(intent.clone())
+                .expect("a queued intent");
+            store(rig, row);
+        };
+
+        let walled = demanding_auth();
+        let held = rig();
+        let request = to_circle(&change_event(&held), &[walled.url()]);
+        drained(&held, &request);
+        let refused = failure(held.adapter.publish_commit(request).await);
+        assert_eq!(
+            refused.rejection_category,
+            Some(TransportEndpointRejectionCategory::AuthRequired)
+        );
+        let kept = held.gate.refused_drains();
+        assert!(kept.len() == 1 && kept[0] == (group.clone(), intent.clone()));
+        assert!(held.gate.holds_refused_drain(&group));
+        assert!(!held.gate.holds_refused_drain(&GroupId::new(vec![8; 32])));
+        // Holds begin and end; it stays until the fold forgets it.
+        held.gate.set(DriveMode::FinishOnly);
+        held.gate.close();
+        assert_eq!(held.gate.refused_drains().len(), 1, "a hold forgot it");
+        held.gate.forget_refused_drain(&intent);
+        assert!(held.gate.refused_drains().is_empty());
+        assert!(!held.gate.holds_refused_drain(&group));
+
+        // Taken, refused otherwise, a commit no queued change carries, or an
+        // event that is not a commit: nothing is kept.
+        let kept = |verdict: fn(&Event) -> Verdict, queued: bool, commit: bool| {
+            let drained = &drained;
+            async move {
+                let relay = ScriptedRelay::start();
+                relay.on_publish(verdict);
+                let rig = rig();
+                let request = to_circle(&change_event(&rig), &[relay.url()]);
+                if queued {
+                    drained(&rig, &request);
+                } else {
+                    let mut row = staged(&request);
+                    row.set_host_change("remove_members")
+                        .expect("a host change");
+                    store(&rig, row);
+                }
+                let _ = if commit {
+                    rig.adapter.publish_commit(request).await
+                } else {
+                    rig.adapter.publish(request).await
+                };
+                assert!(relay.offers() > 0, "premise: the relay was asked");
+                rig.gate.refused_drains().len()
+            }
+        };
+        assert_eq!(kept(auth_required, true, true).await, 1, "premise");
+        assert_eq!(kept(|_| Verdict::Keep, true, true).await, 0);
+        assert_eq!(
+            kept(
+                |_| Verdict::Refuse("blocked: not welcome".to_owned()),
+                true,
+                true
+            )
+            .await,
+            0
+        );
+        assert_eq!(kept(auth_required, false, true).await, 0);
+        assert_eq!(kept(auth_required, true, false).await, 0);
     }
 
     #[tokio::test(flavor = "multi_thread")]

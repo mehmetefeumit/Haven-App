@@ -4503,7 +4503,17 @@ mod tests {
             .receive(DriveMode::FinishOnly)
             .await
             .expect("a hold");
-        let _ = crate::nostr::mls::send_location(&mut rx, &bob.host, CIRCLE, group, payload).await;
+        // Planted past `send_location`, which keeps no location's record.
+        if let Ok(rt) = rx.sealing(group) {
+            let _ = Box::pin(rt.send(SendIntent::AppMessage {
+                group_id: group.clone(),
+                payload,
+                expected_epoch: None,
+                only_to_members: None,
+            }))
+            .await;
+        }
+        rx.settled();
         drop(rx);
         relay.on_publish(|_| crate::relay::scripted_relay::Verdict::Keep);
         let rows = bob

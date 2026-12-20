@@ -1,0 +1,2881 @@
+//! What a circle change and a location send do with a hold in hand, and the
+//! one reading of what the runtime returns for them ([`fold_effects`]).
+//!
+//! MDK stages, records, sends, confirms and undoes every change (Security
+//! Rule 13). What is Haven's here is what MDK has no record of: whom a
+//! removal named once MDK has undone it, which change the user asked for, the
+//! notes a circle is told, and that a location never outlives the call that
+//! sealed it.
+
+use std::collections::HashSet;
+
+use cgka_traits::engine::{
+    GroupEvent, SendIntent, SupersededIntentKind, SupersededIntentOutcome, SupersededIntentReport,
+};
+use cgka_traits::message::MessageState;
+use cgka_traits::storage::{
+    ChangeNotDelivered, ChangeOrigin, GroupStorage, MessageStorage, OutboundFanoutStorage,
+    OutboundIntentStorage, StorageError, StorageResult,
+};
+use cgka_traits::FanoutMlsState;
+use marmot_session::AccountResult;
+use storage_sqlite::SqliteAccountStorage;
+
+use super::commit_notes::{AskedChange, ChangeNote, ChangeNotice, CommitNotes};
+use super::host::{intent_group, Drive, NotMade, Receive, SealHeld, SessionHost};
+use super::receive::MAX_REQUEUE_ATTEMPTS;
+use super::types::{AccountDeviceEffects, GroupId, MemberId, MessageId};
+
+/// MDK's name for a removal's intent kind (`SupersededIntentKind::as_str`,
+/// `send_intent_kind_str`), as its records and events carry it.
+const REMOVE_MEMBERS: &str = "remove_members";
+
+/// MDK's reason for an event that fits none of its relays.
+const EVENT_TOO_LARGE: &str = "event_too_large";
+
+const UNNOTED: &str = "a change's outcome could not be recorded";
+
+/// The key a removal is kept under while its call is in progress: before the
+/// call no commit or queued change carries it yet. One per circle, since a
+/// circle has one change in progress at a time.
+fn unstaged() -> MessageId {
+    MessageId::new(Vec::new())
+}
+
+// ── Before the runtime reads the store ──────────────────────────────────────
+
+/// Deletes every location a store holds unsent: each queued location and
+/// each location's fanout record, in every circle. A location is sent only
+/// by the call that sealed it ([`send_location`]); one left by a process that
+/// died mid-send is never sent by a later one.
+pub(super) fn sweep_location_rows(store: &SqliteAccountStorage) -> StorageResult<()> {
+    for group in store.list_groups()? {
+        for queued in store.list_queued_outbound_intents(&group)? {
+            if matches!(queued.intent, SendIntent::AppMessage { .. }) {
+                store.delete_queued_outbound_intent(&queued.id)?;
+            }
+        }
+    }
+    for row in store.list_outbound_fanouts()? {
+        if row.application_message().is_some() {
+            store.delete_outbound_fanout(row.message_id())?;
+        }
+    }
+    Ok(())
+}
+
+/// The intents that change a circle, as opposed to a location or the
+/// engine's own maintenance.
+const fn changes_group(intent: &SendIntent) -> bool {
+    matches!(
+        intent,
+        SendIntent::Invite { .. }
+            | SendIntent::RemoveMembers { .. }
+            | SendIntent::UpdateAppComponents { .. }
+            | SendIntent::UpdateGroupData { .. }
+            | SendIntent::EnableDisbanding { .. }
+            | SendIntent::Disband { .. }
+    )
+}
+
+/// Asks already spent on a queued removal: one MDK queued again after
+/// branch selection withdrew it has spent them all.
+const fn asks_spent(reissue_attempts: u32) -> u32 {
+    if reissue_attempts > 0 {
+        MAX_REQUEUE_ATTEMPTS
+    } else {
+        0
+    }
+}
+
+/// Drops every change an upgraded store holds queued, each circle told first
+/// ([`ChangeNote::QueuedChangeDropped`]; for a removal
+/// [`ChangeNote::QueuedRemovalDropped`], with whom it names kept beside it,
+/// which holds the circle's sends while one of them is listed). Run once, at
+/// the first open of a store an earlier version wrote: a change it queued is
+/// never made at a later epoch unasked. After that, the queue is MDK's.
+///
+/// The copy of a change that is being made — a pending commit's own intent
+/// carries the same intent — or that was made goes without a word. A change
+/// whose circle cannot be told stays queued, with everything queued behind
+/// it, and the pass fails, to run again.
+pub(super) fn drop_queued_changes(
+    store: &SqliteAccountStorage,
+    notes: &dyn CommitNotes,
+) -> StorageResult<()> {
+    let rows = store.list_outbound_fanouts()?;
+    for group_id in store.list_groups()? {
+        let mut being_made = Vec::new();
+        for origin in rows
+            .iter()
+            .filter(|row| row.group_id() == Some(&group_id))
+            .filter(|row| matches!(row.mls_state(), FanoutMlsState::Pending(_)))
+            .filter_map(|row| row.pending_origin_message_id())
+        {
+            being_made.extend(store.own_commit_intent(origin)?.map(|own| own.intent));
+        }
+        // And the copy of a change already made: MDK keeps a confirmed
+        // commit's intent through its rewind horizon. Never of a removal:
+        // one asked again for a member invited back since is a new removal.
+        for own in store.list_own_commit_intents(Some(&group_id))? {
+            if !matches!(own.intent, SendIntent::RemoveMembers { .. })
+                && matches!(
+                    store.get_message(&own.commit_id).map(|stored| stored.state),
+                    Ok(MessageState::Processed)
+                )
+            {
+                being_made.push(own.intent);
+            }
+        }
+        // A circle whose record cannot be read is still told, from epoch 0.
+        let epoch = store.get_group(&group_id).map_or(0, |group| group.epoch.0);
+        for queued in store.list_queued_outbound_intents(&group_id)? {
+            if !changes_group(&queued.intent) {
+                continue;
+            }
+            if !being_made.contains(&queued.intent) {
+                let named: &[MemberId] = match &queued.intent {
+                    SendIntent::RemoveMembers { members, .. } => members,
+                    _ => &[],
+                };
+                let dropped = if named.is_empty() {
+                    ChangeNote::QueuedChangeDropped
+                } else {
+                    ChangeNote::QueuedRemovalDropped
+                };
+                let told = (named.is_empty()
+                    || notes.keep_removal_targets(
+                        &group_id,
+                        named,
+                        epoch,
+                        asks_spent(queued.reissue_attempts),
+                    ))
+                    && notes.note(&group_id, dropped);
+                if !told {
+                    return Err(StorageError::Backend(UNNOTED.to_owned()));
+                }
+            }
+            store.delete_queued_outbound_intent(&queued.id)?;
+        }
+    }
+    Ok(())
+}
+
+/// Keeps, for each commit an upgraded store holds pending under a record
+/// that names no change, the change it carries ([`AskedChange`]), by its
+/// stored commit message: MDK keeps no record of such a commit's outcome,
+/// so Haven tells an undo of it and holds the circle for whom a removal
+/// named. Run once, last in the
+/// upgrade's pass, when only records that still describe their circle's
+/// pending commit are left.
+pub(super) fn mark_legacy_pending(
+    store: &SqliteAccountStorage,
+    notes: &dyn CommitNotes,
+) -> StorageResult<()> {
+    for row in store.list_outbound_fanouts()? {
+        let (FanoutMlsState::Pending(_), Some(group_id), None, None) = (
+            row.mls_state(),
+            row.group_id(),
+            row.host_change_kind(),
+            row.queued_intent_id(),
+        ) else {
+            continue;
+        };
+        let Some(origin) = row.pending_origin_message_id() else {
+            continue;
+        };
+        // A commit the engine made by itself names no intent: nobody asked.
+        let Some(intent) = store.own_commit_intent(origin)?.map(|own| own.intent) else {
+            continue;
+        };
+        let removes: &[MemberId] = match &intent {
+            SendIntent::RemoveMembers { members, .. } => members,
+            _ => &[],
+        };
+        if !notes.keep_asked_change(group_id, origin, removes) {
+            return Err(StorageError::Backend(UNNOTED.to_owned()));
+        }
+    }
+    Ok(())
+}
+
+// ── A location ──────────────────────────────────────────────────────────────
+
+/// Seals and sends one location for `group`, in whatever hold `rx` is.
+///
+/// `circle` is its transport group id. The location is pinned to the
+/// circle's current epoch, so it is refused rather than queued when the
+/// circle cannot take it now, and each of the circle's relays is asked once.
+///
+/// A location is never kept: its fanout record is deleted when the call
+/// returns, or when its future is dropped, while the hold is still held. A
+/// location that did not go out now is not sent by a later call.
+///
+/// # Errors
+///
+/// [`LocationHeld`]: nothing was sealed. Inside it, MDK's, typed.
+pub async fn send_location(
+    rx: &mut Receive<'_>,
+    host: &SessionHost,
+    circle: [u8; 32],
+    group: &GroupId,
+    payload: Vec<u8>,
+) -> Result<AccountResult<AccountDeviceEffects>, LocationHeld> {
+    settle_refused_drains(rx, host);
+    if removal_unmade(rx, host, group) {
+        return Err(LocationHeld::RemovalUnmade);
+    }
+    let rt = rx.sealing(group).map_err(LocationHeld::Sealing)?;
+    let _rows = LocationRows {
+        store: host.store(),
+        group,
+    };
+    let sent = match rt.epoch_pin(group) {
+        Ok(pin) => {
+            let _permit = host.gate().location_send(circle.to_vec());
+            Box::pin(rt.send(SendIntent::AppMessage {
+                group_id: group.clone(),
+                payload,
+                expected_epoch: Some(pin),
+                only_to_members: None,
+            }))
+            .await
+        }
+        Err(error) => Err(error),
+    };
+    rx.settled();
+    Ok(sent)
+}
+
+/// Why [`send_location`] sealed nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocationHeld {
+    /// As [`Receive::sealing`] answered.
+    Sealing(SealHeld),
+    /// Somebody a removal set aside unmade named is still listed, or a
+    /// removal is kept that no hold was written for, or a queued change its
+    /// relays refused for authentication is not settled yet, or the notes or
+    /// the roster could not say (decisions 238, 250).
+    RemovalUnmade,
+}
+
+/// Deletes the circle's location records when dropped: after the send
+/// returned, or with its future.
+struct LocationRows<'a> {
+    store: &'a SqliteAccountStorage,
+    group: &'a GroupId,
+}
+
+impl Drop for LocationRows<'_> {
+    fn drop(&mut self) {
+        let Ok(rows) = self.store.list_outbound_fanouts_for_group(self.group) else {
+            log::warn!("[Changes] a circle's location records could not be read");
+            return;
+        };
+        for row in rows
+            .iter()
+            .filter(|row| row.application_message().is_some())
+        {
+            if self.store.delete_outbound_fanout(row.message_id()).is_err() {
+                // The next open's sweep deletes it.
+                log::warn!("[Changes] a location record could not be deleted");
+            }
+        }
+    }
+}
+
+// ── A change the user asked for ─────────────────────────────────────────────
+
+/// What became of a change the user asked for, read once its call returned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Made {
+    /// A relay acknowledged its commit and it is applied.
+    Confirmed,
+    /// Every relay proved it refused it, or it fits none of them: undone.
+    RolledBack,
+    /// Its commit is recorded and no relay has acknowledged it yet: MDK
+    /// sends it again.
+    Unresolved,
+    /// It waits for the circle's convergence, and is made by the first hold
+    /// that may send.
+    Queued,
+    /// The circle already is as asked.
+    AlreadySo,
+}
+
+/// Makes one circle change the user asked for, and folds what the call
+/// returned ([`fold_effects`]).
+///
+/// A removal is kept with whom it names before the call, so that a rollback
+/// on this or any later pass holds the circle for them.
+///
+/// # Errors
+///
+/// [`NotMade`] when nothing was asked of the runtime; otherwise MDK's, typed:
+/// matched by the caller, never formatted. A change whose keeping could not
+/// be written or read is not asked for ([`ChangeError::Unkept`]).
+pub async fn change(
+    d: &mut Drive<'_>,
+    host: &SessionHost,
+    intent: SendIntent,
+) -> Result<(Made, AccountDeviceEffects), ChangeError> {
+    let group = intent_group(&intent).clone();
+    let (made, effects) = ask(d, host, intent).await?;
+    fold_effects(d, host, &effects);
+    // Read here whatever the batch resolved: this circle is named by it.
+    settle_asked(d, host, &group);
+    Ok((made, effects))
+}
+
+/// Asks the runtime for one change the user asked for, kept first as
+/// [`change`] keeps it, and keyed to what carries it once the call returns.
+/// The batch is the caller's to fold.
+///
+/// # Errors
+///
+/// As [`change`].
+pub(super) async fn ask(
+    d: &mut Drive<'_>,
+    host: &SessionHost,
+    intent: SendIntent,
+) -> Result<(Made, AccountDeviceEffects), ChangeError> {
+    let group = intent_group(&intent).clone();
+    let store = host.store();
+    let notes = host.notes();
+    let removes: Vec<MemberId> = match &intent {
+        SendIntent::RemoveMembers { members, .. } => members.clone(),
+        _ => Vec::new(),
+    };
+    // A change kept by a call that never returned is settled first: this
+    // call keeps its own under the same key.
+    settle_asked(d, host, &group);
+    let unsettled = notes
+        .asked_changes(&group)
+        .is_none_or(|kept| kept.iter().any(|change| change.asked == unstaged()));
+    if unsettled {
+        return Err(ChangeError::Unkept);
+    }
+    // Without them, what the call wrote cannot be told from what was there.
+    let Some(before) = Before::read(store, &group) else {
+        return Err(ChangeError::Unkept);
+    };
+    // What an undo of it is told as (`undone`), written ahead of it.
+    let kept = notes.set_removes_nobody(&group, removes.is_empty())
+        && notes.keep_asked_change(&group, &unstaged(), &removes);
+    if !kept {
+        notes.forget_asked_change(&group, &unstaged());
+        return Err(ChangeError::Unkept);
+    }
+    let effects = match d.send_host_change(intent.clone()).await {
+        Ok(Ok(effects)) => effects,
+        Ok(Err(error)) => {
+            // MDK can fail after it recorded or queued the change: what
+            // carries it keeps it.
+            let made = made_of(store, &group, &before, &intent, None);
+            rekey_unstaged(
+                d,
+                host,
+                &group,
+                made.as_ref(),
+                &AccountDeviceEffects::default(),
+            );
+            return Err(ChangeError::Engine(error));
+        }
+        Err(not_made) => {
+            notes.forget_asked_change(&group, &unstaged());
+            return Err(ChangeError::NotMade(not_made));
+        }
+    };
+    let made = made_of(store, &group, &before, &intent, Some(&effects));
+    rekey_unstaged(d, host, &group, made.as_ref(), &effects);
+    // A store that cannot say what the call made claims nothing of it.
+    Ok((made.map_or(Made::Unresolved, |made| made.made), effects))
+}
+
+/// Why [`change`] made nothing.
+///
+/// No `Debug`: MDK's error prints identifiers (Security Rule 15).
+pub enum ChangeError {
+    /// What an undo of it needs could not be kept or read: not asked.
+    Unkept,
+    /// The host asked the runtime nothing.
+    NotMade(NotMade),
+    /// MDK refused it: typed, never formatted.
+    Engine(marmot_session::AccountError),
+}
+
+/// The circle's commit records and queued changes before a change is asked.
+struct Before {
+    rows: HashSet<MessageId>,
+    queued: HashSet<MessageId>,
+}
+
+impl Before {
+    /// `None` when the store cannot say.
+    fn read(store: &SqliteAccountStorage, group: &GroupId) -> Option<Self> {
+        let rows = store
+            .list_outbound_fanouts_for_group(group)
+            .ok()?
+            .into_iter()
+            .filter(|row| row.application_message().is_none())
+            .map(|row| row.message_id().clone())
+            .collect();
+        let queued = store
+            .list_queued_outbound_intents(group)
+            .ok()?
+            .into_iter()
+            .map(|queued| queued.id)
+            .collect();
+        Some(Self { rows, queued })
+    }
+}
+
+/// A change's outcome and what carries it now.
+struct Outcome {
+    made: Made,
+    /// The commit or queued change that carries it.
+    carried_by: Option<MessageId>,
+}
+
+/// What the call made of `intent`: the commit record it wrote, or the queued
+/// change, or what its resolutions say. `effects` is `None` for a call that
+/// failed: what it neither recorded nor queued is carried by nothing.
+/// `None` when the store cannot say.
+fn made_of(
+    store: &SqliteAccountStorage,
+    group: &GroupId,
+    before: &Before,
+    intent: &SendIntent,
+    effects: Option<&AccountDeviceEffects>,
+) -> Option<Outcome> {
+    let carried = |made, carrier| {
+        Some(Outcome {
+            made,
+            carried_by: Some(carrier),
+        })
+    };
+    if let Some(queued) = effects
+        .into_iter()
+        .flat_map(|effects| &effects.queued)
+        .find(|queued| queued.group_id == *group)
+    {
+        return carried(Made::Queued, queued.intent_id.clone());
+    }
+    let written = store
+        .list_outbound_fanouts_for_group(group)
+        .ok()?
+        .into_iter()
+        .filter(|row| row.application_message().is_none() && row.host_change_kind().is_some())
+        .find(|row| !before.rows.contains(row.message_id()));
+    if let Some(row) = written {
+        let made = match row.mls_state() {
+            FanoutMlsState::Pending(_) => Made::Unresolved,
+            FanoutMlsState::RolledBack => Made::RolledBack,
+            FanoutMlsState::Confirmed | FanoutMlsState::NotApplicable => Made::Confirmed,
+        };
+        return carried(made, row.message_id().clone());
+    }
+    let Some(effects) = effects else {
+        let queued = store
+            .list_queued_outbound_intents(group)
+            .ok()?
+            .into_iter()
+            .find(|queued| !before.queued.contains(&queued.id) && queued.intent == *intent);
+        return Some(queued.map_or(
+            Outcome {
+                made: Made::AlreadySo,
+                carried_by: None,
+            },
+            |queued| Outcome {
+                made: Made::Queued,
+                carried_by: Some(queued.id),
+            },
+        ));
+    };
+    // Its record is gone already: what the call resolved says.
+    let resolved = |confirmed: bool| {
+        effects.pending.iter().any(|resolution| {
+            matches!(
+                (resolution, confirmed),
+                (marmot_session::PendingResolution::Confirmed { .. }, true)
+                    | (marmot_session::PendingResolution::RolledBack { .. }, false)
+            )
+        })
+    };
+    let made = if resolved(true) {
+        Made::Confirmed
+    } else if resolved(false) {
+        Made::RolledBack
+    } else {
+        Made::AlreadySo
+    };
+    Some(Outcome {
+        made,
+        carried_by: None,
+    })
+}
+
+/// Moves the change kept under [`unstaged`] to what carries it now, or
+/// forgets it once nothing does. One undone in the call is told and held at
+/// once. With no `outcome` — the store could not say — it stays as it is,
+/// for a later fold to settle.
+fn rekey_unstaged(
+    rx: &Receive<'_>,
+    host: &SessionHost,
+    group: &GroupId,
+    outcome: Option<&Outcome>,
+    effects: &AccountDeviceEffects,
+) {
+    let notes = host.notes();
+    let Some(outcome) = outcome else {
+        return;
+    };
+    let Some(kept) = asked(notes, group, &unstaged()) else {
+        return;
+    };
+    match (&outcome.made, &outcome.carried_by) {
+        (Made::RolledBack, carrier) => {
+            // Its record may be gone before any later fold reads it.
+            let recorded = carrier.as_ref().map_or_else(
+                || recorded_in(effects, group),
+                |carrier| has_record(host.store(), group, carrier) == Some(true),
+            );
+            undone(host, group, &kept, recorded);
+            if kept.removes.is_empty() || hold(rx, host, group, &kept.removes) != Hold::Unwritten {
+                notes.forget_asked_change(group, &unstaged());
+            }
+        }
+        (Made::Unresolved | Made::Queued, Some(carrier)) => {
+            if notes.keep_asked_change(group, carrier, &kept.removes) {
+                notes.forget_asked_change(group, &unstaged());
+            }
+        }
+        _ => notes.forget_asked_change(group, &unstaged()),
+    }
+}
+
+// ── The fold ────────────────────────────────────────────────────────────────
+
+/// What [`fold_effects`] read of a batch for its caller.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Folded {
+    /// A relay acknowledged a location of the batch.
+    pub location_accepted: bool,
+    /// The batch re-sent a stored record: a commit, a proposal or a Welcome
+    /// an earlier call had begun.
+    pub replayed: bool,
+    /// The kinds of the user's changes branch selection withdrew in the
+    /// batch, each once.
+    pub withdrawn: Vec<SupersededIntentKind>,
+}
+
+/// Reads one batch of what the runtime returned, for every circle it names.
+///
+/// Called inside the hold that made the call, on every plane's batch, each
+/// once: whatever call returned it, a change, a location, a receive plane's
+/// advance or a drain.
+///
+/// - A change the user asked for that the batch undid — on any pass, MDK's
+///   record or none — holds its circle for whom a removal named while one of
+///   them is listed ([`ChangeNote::QueuedRemovalDropped`]), and is told
+///   where MDK keeps no record of it.
+/// - A queued change MDK refused is told; a removal also holds its circle.
+/// - A removal branch selection withdrew and MDK queued again is not made
+///   again unattended: its queued copy is deleted, its circle held and told
+///   (decision 233).
+/// - A queued change whose commit its relays refused for authentication and
+///   MDK undid, keeping the change queued, ends as a direct one does: it is
+///   deleted and told, and a removal holds its circle (K3.3).
+/// - A Welcome every relay of its invitee refused as too large is told once.
+///
+/// It reads typed fields only: no reason string of MDK's is formatted.
+pub fn fold_effects(
+    rx: &Receive<'_>,
+    host: &SessionHost,
+    effects: &AccountDeviceEffects,
+) -> Folded {
+    settle_refused_drains(rx, host);
+    let store = host.store();
+    let notes = host.notes();
+    let mut folded = Folded {
+        location_accepted: !effects.published_app_messages.is_empty(),
+        replayed: !effects.fanout.is_empty(),
+        withdrawn: Vec::new(),
+    };
+    let mut named: HashSet<GroupId> = HashSet::new();
+
+    for report in &effects.superseded_intents {
+        named.insert(report.group_id.clone());
+        if !folded.withdrawn.contains(&report.kind)
+            && matches!(
+                report.outcome,
+                SupersededIntentOutcome::Conflict
+                    | SupersededIntentOutcome::Abandoned
+                    | SupersededIntentOutcome::ReinviteRequired
+            )
+        {
+            folded.withdrawn.push(report.kind);
+        }
+        fold_superseded(rx, host, report);
+    }
+
+    for event in &effects.events {
+        match event {
+            GroupEvent::QueuedIntentRefused {
+                group_id,
+                intent_id,
+                intent_kind,
+                reason,
+                ..
+            } => {
+                named.insert(group_id.clone());
+                let kept = asked(notes, group_id, intent_id);
+                if intent_kind == REMOVE_MEMBERS {
+                    refused_removal(rx, host, group_id, intent_id, kept);
+                    continue;
+                }
+                notes.forget_asked_change(group_id, intent_id);
+                if reason == EVENT_TOO_LARGE {
+                    notes.note(group_id, ChangeNote::CircleFull);
+                } else if has_record(store, group_id, intent_id) != Some(true) {
+                    notes.note(group_id, ChangeNote::QueuedChangeDropped);
+                }
+            }
+            GroupEvent::GroupChangeNotDelivered { group_id, .. }
+            | GroupEvent::EpochChanged { group_id, .. } => {
+                named.insert(group_id.clone());
+            }
+            _ => {}
+        }
+    }
+
+    for failure in &effects.failures {
+        if failure.oversized.is_some() {
+            if let Ok(Some(row)) = store.outbound_fanout(&failure.message_id) {
+                if let Some(group_id) = row.group_id() {
+                    named.insert(group_id.clone());
+                    notes.note(group_id, ChangeNote::CircleFull);
+                }
+            }
+        }
+    }
+
+    for failure in &effects.welcome_failures {
+        if let (Some(_), Some(group_id)) = (failure.size_class, failure.group_id.as_ref()) {
+            if notes.mark_welcome_too_large(group_id, &failure.message_id) == Some(true) {
+                notes.note(group_id, ChangeNote::WelcomeTooLarge);
+            }
+        }
+    }
+
+    for queued in &effects.queued {
+        named.insert(queued.group_id.clone());
+    }
+    // A rollback names no circle: every circle with a change kept is read.
+    if !effects.pending.is_empty() {
+        named.extend(store.list_groups().unwrap_or_default());
+    }
+    for group_id in named {
+        settle_asked(rx, host, &group_id);
+    }
+    folded
+}
+
+/// A queued removal MDK refused: held for whom it named who is still listed
+/// and told. Whom it named is gone, or not known — kept by no earlier
+/// version of this device's notes — it is told all the same.
+fn refused_removal(
+    rx: &Receive<'_>,
+    host: &SessionHost,
+    group: &GroupId,
+    intent: &MessageId,
+    kept: Option<AskedChange>,
+) {
+    let notes = host.notes();
+    let removes = kept.map(|kept| kept.removes);
+    match hold(rx, host, group, removes.as_deref().unwrap_or_default()) {
+        Hold::Held | Hold::Unwritten => {}
+        Hold::NobodyListed => {
+            if has_record(host.store(), group, intent) != Some(true) {
+                let note = match removes {
+                    Some(removes) if !removes.is_empty() => ChangeNote::QueuedChangeDropped,
+                    _ => ChangeNote::QueuedRemovalDropped,
+                };
+                notes.note(group, note);
+            }
+        }
+    }
+    notes.forget_asked_change(group, intent);
+}
+
+/// What branch selection did with one of this device's commits: a removal
+/// MDK queued again is taken back and held (decision 233), a change it
+/// dropped is told, an invite it could not replay is owed again.
+fn fold_superseded(rx: &Receive<'_>, host: &SessionHost, report: &SupersededIntentReport) {
+    let notes = host.notes();
+    match (report.kind, report.outcome) {
+        (SupersededIntentKind::Invite, SupersededIntentOutcome::ReinviteRequired) => {
+            notes.note(&report.group_id, ChangeNote::ReinviteOwed);
+        }
+        (SupersededIntentKind::RemoveMembers, SupersededIntentOutcome::Reissued) => {
+            stop_removal_reissue(rx, host, &report.group_id, &report.commit_id);
+        }
+        (
+            SupersededIntentKind::RemoveMembers,
+            SupersededIntentOutcome::Conflict | SupersededIntentOutcome::Abandoned,
+        ) => {
+            let removes = asked(notes, &report.group_id, &report.commit_id)
+                .map(|kept| kept.removes)
+                .unwrap_or_default();
+            hold(rx, host, &report.group_id, &removes);
+            notes.keep_dropped_removal(&report.group_id, &report.commit_id);
+            notes.forget_asked_change(&report.group_id, &report.commit_id);
+            notes.note(&report.group_id, ChangeNote::ChangeWithdrawn);
+        }
+        (_, SupersededIntentOutcome::Conflict | SupersededIntentOutcome::Abandoned) => {
+            notes.forget_asked_change(&report.group_id, &report.commit_id);
+            notes.note(&report.group_id, ChangeNote::ChangeWithdrawn);
+        }
+        _ => {}
+    }
+}
+
+/// The change kept for the circle as `id`, if it is kept.
+fn asked(notes: &dyn CommitNotes, group: &GroupId, id: &MessageId) -> Option<AskedChange> {
+    notes
+        .asked_changes(group)?
+        .into_iter()
+        .find(|kept| kept.asked == *id)
+}
+
+/// Whether MDK keeps a not-delivered record of the circle's change carried
+/// by `id`, which the circle is told from; `None` when the store cannot say.
+fn has_record(store: &SqliteAccountStorage, group: &GroupId, id: &MessageId) -> Option<bool> {
+    let records = store.changes_not_delivered(group).ok()?;
+    Some(records.iter().any(|record| {
+        record.commit_id == *id
+            || matches!(&record.origin, ChangeOrigin::QueuedIntent { intent_id } if intent_id == id)
+    }))
+}
+
+/// Whether `effects` announced a not-delivered record of one of the
+/// circle's changes.
+fn recorded_in(effects: &AccountDeviceEffects, group: &GroupId) -> bool {
+    effects.events.iter().any(|event| {
+        matches!(event, GroupEvent::GroupChangeNotDelivered { group_id, .. } if group_id == group)
+    })
+}
+
+/// Settles each change kept for the circle that the store says is no longer
+/// in progress: forgotten once made, held and told once undone.
+fn settle_asked(rx: &Receive<'_>, host: &SessionHost, group: &GroupId) {
+    let store = host.store();
+    let notes = host.notes();
+    let Some(kept) = notes.asked_changes(group) else {
+        return;
+    };
+    for change in kept {
+        if change.asked == unstaged() {
+            // A process that died in the call: whatever carries it now.
+            settle_unstaged(rx, host, group, &change);
+            continue;
+        }
+        let Ok(row) = store.outbound_fanout(&change.asked) else {
+            continue;
+        };
+        match row.map(|row| row.mls_state()) {
+            Some(FanoutMlsState::Pending(_)) => {}
+            Some(FanoutMlsState::Confirmed | FanoutMlsState::NotApplicable) => {
+                notes.forget_asked_change(group, &change.asked);
+            }
+            Some(FanoutMlsState::RolledBack) => {
+                settle_ended(rx, host, group, &change, true);
+            }
+            None => settle_ended(rx, host, group, &change, false),
+        }
+    }
+}
+
+/// A kept change its commit record no longer shows pending: while MDK holds
+/// it queued, or a commit drained from it is pending, it is still carried;
+/// otherwise it was made or undone. Undone is read from MDK's not-delivered
+/// record, from a record left rolled back, or — for a commit an earlier
+/// version staged, kept by its stored commit message — from the state MDK
+/// gives that message when it undoes it.
+fn settle_ended(
+    rx: &Receive<'_>,
+    host: &SessionHost,
+    group: &GroupId,
+    change: &AskedChange,
+    rolled_back: bool,
+) {
+    let store = host.store();
+    let queued = store
+        .list_queued_outbound_intents(group)
+        .map(|queue| queue.iter().any(|queued| queued.id == change.asked));
+    let drained = store.list_outbound_fanouts_for_group(group).map(|rows| {
+        rows.iter().any(|row| {
+            row.queued_intent_id() == Some(&change.asked)
+                && matches!(row.mls_state(), FanoutMlsState::Pending(_))
+        })
+    });
+    match (queued, drained) {
+        (Ok(false), Ok(false)) => {}
+        _ => return,
+    }
+    let Some(recorded) = has_record(store, group, &change.asked) else {
+        return;
+    };
+    let failed = matches!(
+        store
+            .get_message(&change.asked)
+            .map(|message| message.state),
+        Ok(MessageState::Failed)
+    );
+    if recorded || rolled_back || failed {
+        undone(host, group, change, recorded);
+        if !change.removes.is_empty() {
+            hold(rx, host, group, &change.removes);
+            return;
+        }
+    }
+    host.notes().forget_asked_change(group, &change.asked);
+}
+
+/// A removal kept before a call that never returned: what carries it now
+/// takes it over; with nothing carrying it, whom it named who is still
+/// listed holds the circle — it was not made.
+fn settle_unstaged(rx: &Receive<'_>, host: &SessionHost, group: &GroupId, change: &AskedChange) {
+    let notes = host.notes();
+    let carrier = rx.pending_commit(group).ok().flatten().and_then(|pending| {
+        matches!(pending.origin, Some(ChangeOrigin::Direct)).then_some(pending.message_id)
+    });
+    let carrier = carrier.or_else(|| {
+        host.store()
+            .list_queued_outbound_intents(group)
+            .ok()?
+            .into_iter()
+            .find(|queued| {
+                matches!(&queued.intent, SendIntent::RemoveMembers { members, .. } if *members == change.removes)
+            })
+            .map(|queued| queued.id)
+    });
+    if let Some(carrier) = carrier {
+        if notes.keep_asked_change(group, &carrier, &change.removes) {
+            notes.forget_asked_change(group, &unstaged());
+        }
+    } else if change.removes.is_empty() || hold(rx, host, group, &change.removes) != Hold::Unwritten
+    {
+        notes.forget_asked_change(group, &unstaged());
+    }
+}
+
+/// Tells the circle a change of the user's was undone, where MDK keeps no
+/// record to tell it from.
+fn undone(host: &SessionHost, group: &GroupId, change: &AskedChange, recorded: bool) {
+    if recorded {
+        return;
+    }
+    let notes = host.notes();
+    let note = if !change.removes.is_empty() || !notes.removes_nobody(group) {
+        ChangeNote::RemovalUndone
+    } else {
+        ChangeNote::ChangeUndone
+    };
+    notes.note(group, note);
+}
+
+/// What [`hold`] did.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Hold {
+    /// Somebody named is held, and the circle told.
+    Held,
+    /// Nobody named is listed: nothing to hold.
+    NobodyListed,
+    /// The hold could not be written.
+    Unwritten,
+}
+
+/// Holds the circle for each of `removes` still listed: nothing is sealed
+/// for it while one is ([`removal_unmade`]), and it is told the removal was
+/// not made ([`ChangeNote::QueuedRemovalDropped`]). A roster that cannot be
+/// read holds for every one of them (decision 250); one it does not list
+/// holds nothing. Every kept change that names one of them is then
+/// forgotten: the hold carries them.
+fn hold(rx: &Receive<'_>, host: &SessionHost, group: &GroupId, removes: &[MemberId]) -> Hold {
+    let notes = host.notes();
+    let listed: Vec<MemberId> = rx.members(group).map_or_else(
+        |_| removes.to_vec(),
+        |members| {
+            removes
+                .iter()
+                .filter(|target| members.iter().any(|member| member.id == **target))
+                .cloned()
+                .collect()
+        },
+    );
+    let epoch = rx.group_record(group).map_or(0, |record| record.epoch.0);
+    let held = listed.is_empty()
+        || (notes.keep_removal_targets(group, &listed, epoch, MAX_REQUEUE_ATTEMPTS)
+            && notes.note(group, ChangeNote::QueuedRemovalDropped));
+    if !held {
+        log::warn!("[Changes] a removal not made could not be held");
+        return Hold::Unwritten;
+    }
+    if let Some(kept) = notes.asked_changes(group) {
+        for change in kept {
+            if change.removes.iter().any(|member| removes.contains(member)) {
+                notes.forget_asked_change(group, &change.asked);
+            }
+        }
+    }
+    if listed.is_empty() {
+        Hold::NobodyListed
+    } else {
+        Hold::Held
+    }
+}
+
+/// Whether somebody a removal set aside unmade named is still listed, which
+/// holds every location of the circle (decision 238), or a removal is kept
+/// that nothing carries yet and no hold was written for, or a queued change
+/// of the circle its relays refused for authentication is not settled. A
+/// read that fails holds (decision 250).
+fn removal_unmade(rx: &Receive<'_>, host: &SessionHost, group: &GroupId) -> bool {
+    if host.gate().holds_refused_drain(group) {
+        return true;
+    }
+    let notes = host.notes();
+    let unsettled = notes.asked_changes(group).is_none_or(|kept| {
+        kept.iter()
+            .any(|change| change.asked == unstaged() && !change.removes.is_empty())
+    });
+    let Some(targets) = notes.removal_targets(group).filter(|_| !unsettled) else {
+        return true;
+    };
+    !targets.is_empty()
+        && rx.members(group).map_or(true, |members| {
+            members.iter().any(|member| targets.contains(&member.id))
+        })
+}
+
+/// A removal branch selection withdrew and MDK queued again: its circle is
+/// held for whom its queued copies name, and told, and the copies are then
+/// deleted before any later call drains them (decision 233); a re-adoption
+/// of the withdrawn commit takes the hold back (`take_dropped_removal`).
+/// Not held, the copies stay: MDK making the removal asked for again is
+/// better than nothing holding the circle (decision 250).
+fn stop_removal_reissue(rx: &Receive<'_>, host: &SessionHost, group: &GroupId, commit: &MessageId) {
+    let store = host.store();
+    let Ok(queue) = store.list_queued_outbound_intents(group) else {
+        log::warn!("[Changes] a removal queued again could not be read");
+        return;
+    };
+    let copies: Vec<_> = queue
+        .into_iter()
+        .filter(|queued| {
+            queued.reissue_attempts > 0 && matches!(queued.intent, SendIntent::RemoveMembers { .. })
+        })
+        .collect();
+    let mut named = Vec::new();
+    for copy in &copies {
+        if let SendIntent::RemoveMembers { members, .. } = &copy.intent {
+            for member in members {
+                if !named.contains(member) {
+                    named.push(member.clone());
+                }
+            }
+        }
+    }
+    if hold(rx, host, group, &named) == Hold::Unwritten {
+        return;
+    }
+    for copy in &copies {
+        if store.delete_queued_outbound_intent(&copy.id).is_err() {
+            log::warn!("[Changes] a removal queued again could not be taken back");
+        }
+    }
+    let notes = host.notes();
+    notes.keep_dropped_removal(group, commit);
+    notes.forget_asked_change(group, commit);
+    notes.note(group, ChangeNote::ChangeWithdrawn);
+}
+
+/// Ends each queued change a relay refused a drained commit of for
+/// authentication, once MDK has undone that commit and kept the change
+/// queued: no relay will take it (K3.3), and MDK would drain it again at
+/// every hold that may send. It is told and deleted; a removal holds its
+/// circle for whom it names who is still listed, and is told by that hold,
+/// or told as any other change when nobody it names is.
+/// One a pending commit still carries waits; one no longer queued was made,
+/// or ended by MDK, and is not this fold's. Each stays until settled, so a
+/// hold dropped before its fold leaves it to the next, holding the circle's
+/// locations meanwhile ([`removal_unmade`]).
+fn settle_refused_drains(rx: &Receive<'_>, host: &SessionHost) {
+    let store = host.store();
+    let notes = host.notes();
+    let gate = host.gate();
+    for (group, intent) in gate.refused_drains() {
+        let Ok(queue) = store.list_queued_outbound_intents(&group) else {
+            continue;
+        };
+        let Some(queued) = queue.into_iter().find(|queued| queued.id == intent) else {
+            gate.forget_refused_drain(&intent);
+            continue;
+        };
+        if !changes_group(&queued.intent) {
+            gate.forget_refused_drain(&intent);
+            continue;
+        }
+        let Ok(rows) = store.list_outbound_fanouts_for_group(&group) else {
+            continue;
+        };
+        let carried = rows.iter().any(|row| {
+            row.queued_intent_id() == Some(&intent)
+                && matches!(row.mls_state(), FanoutMlsState::Pending(_))
+        });
+        if carried {
+            continue;
+        }
+        let held_or_told = match &queued.intent {
+            SendIntent::RemoveMembers { members, .. } => match hold(rx, host, &group, members) {
+                Hold::Held => true,
+                Hold::NobodyListed => notes.note(&group, ChangeNote::QueuedChangeDropped),
+                Hold::Unwritten => false,
+            },
+            _ => notes.note(&group, ChangeNote::QueuedChangeDropped),
+        };
+        if held_or_told && store.delete_queued_outbound_intent(&intent).is_ok() {
+            gate.forget_refused_drain(&intent);
+        }
+    }
+}
+
+// ── What the circle is told ─────────────────────────────────────────────────
+
+/// What the circle has not been told: Haven's notes, and MDK's records of
+/// the circle's changes that were undone on a later pass, each as its note.
+pub fn change_notice(rx: &Receive<'_>, host: &SessionHost, group: &GroupId) -> ChangeNotice {
+    let mut notice = host.notes().notice(group);
+    if let Ok(records) = rx.group_changes_not_delivered(group) {
+        for record in records {
+            notice.add_undelivered(record.commit_id.clone(), note_of(&record));
+        }
+    }
+    notice
+}
+
+/// What an MDK not-delivered record is told as.
+fn note_of(record: &ChangeNotDelivered) -> ChangeNote {
+    let removal = record.intent_kind == REMOVE_MEMBERS;
+    match (&record.origin, removal) {
+        (_, false) if record.reason == EVENT_TOO_LARGE => ChangeNote::CircleFull,
+        (ChangeOrigin::Direct, true) => ChangeNote::RemovalUndone,
+        (ChangeOrigin::Direct, false) => ChangeNote::ChangeUndone,
+        (ChangeOrigin::QueuedIntent { .. }, true) => ChangeNote::QueuedRemovalDropped,
+        (ChangeOrigin::QueuedIntent { .. }, false) => ChangeNote::QueuedChangeDropped,
+    }
+}
+
+/// Acknowledges what `notice` read of the circle.
+///
+/// Haven's notes first ([`Receive::acknowledge_change_notice`]), then each
+/// MDK record it read. Returns `false`, acknowledging nothing, for a notice
+/// a later write superseded.
+///
+/// # Errors
+///
+/// When the store or the notes cannot say: nothing is acknowledged.
+pub async fn acknowledge_change_notice(
+    rx: &mut Receive<'_>,
+    group: &GroupId,
+    notice: &ChangeNotice,
+) -> StorageResult<bool> {
+    if !rx.acknowledge_change_notice(group, notice).await? {
+        return Ok(false);
+    }
+    rx.local(Some(group), |rt| {
+        for commit in notice.undelivered() {
+            if rt.acknowledge_change_not_delivered(group, commit).is_err() {
+                // Shown again with the next notice.
+                log::warn!("[Changes] a change's record could not be acknowledged");
+            }
+        }
+    });
+    Ok(true)
+}
+
+/// Whom a removal set aside unmade named who is still listed, while
+/// [`ChangeNote::QueuedRemovalDropped`] stands: whom "remove again" asks for.
+/// `None` when the roster or the notes cannot say.
+pub fn unmade_removal_members(
+    rx: &Receive<'_>,
+    host: &SessionHost,
+    group: &GroupId,
+) -> Option<Vec<MemberId>> {
+    let notes = host.notes();
+    if !notes.stands(group, ChangeNote::QueuedRemovalDropped)? {
+        return Some(Vec::new());
+    }
+    let kept = notes.removal_targets(group)?;
+    let members = rx.members(group).ok()?;
+    Some(
+        kept.into_iter()
+            .filter(|target| members.iter().any(|member| member.id == *target))
+            .collect(),
+    )
+}
+
+/// Ends the hold of a removal set aside unmade once the user asked for it
+/// again and it is made or staged: the new removal stands in its place, and
+/// holds the circle itself if it is undone.
+pub fn supersede_set_aside_removal(host: &SessionHost, group: &GroupId, made: Made) {
+    // A queued removal holds nothing yet: the hold stays until it is staged.
+    if matches!(made, Made::Confirmed | Made::Unresolved) {
+        let notes = host.notes();
+        notes.clear(group, ChangeNote::QueuedRemovalDropped);
+        notes.clear(group, ChangeNote::ChangeWithdrawn);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use cgka_traits::app_event::{MarmotAppEvent, MARMOT_APP_EVENT_KIND_CHAT};
+    use cgka_traits::engine::{KeyPackage, SupersededIntentReport};
+    use cgka_traits::group::ProtocolProfile;
+    use cgka_traits::storage::QueuedOutboundIntent;
+    use cgka_traits::{EventSizeClass, SystemWallClock, TransportEndpoint, WallClock};
+    use marmot_session::{
+        OversizedArtifact, OversizedEvent, PublishFailure, WelcomeDeliveryFailure,
+    };
+
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use super::super::commit_notes::{
+        InMemoryCommitNotes, KeptTarget, KeptWelcomeRoute, RestageWait, RouteUnread,
+    };
+    use super::super::host::tests::{
+        a_circle_bob_joined, a_peer_commit, found, takes_in, Beside, Clocks, Moved, Party,
+        UnreadTargets, WallAhead, CIRCLE,
+    };
+    use super::super::kept_input::KeptInput;
+    use super::*;
+    use crate::nostr::mls::storage::{
+        set_engine_write_fault_for_test, set_fanout_read_fault_for_test,
+        set_table_read_fault_for_test, EngineWrite, StorageConfig,
+    };
+    use crate::relay::fanout::DriveMode;
+    use crate::relay::runtime_transport::{BackgroundSends, CircleRoute};
+    use crate::relay::scripted_relay::{ScriptedRelay, Verdict};
+    use cgka_traits::transport::{TransportEnvelope, TransportMessage};
+    use cgka_traits::{
+        Timestamp, TransportDelivery, TransportDeliveryPlane, TransportDeliverySource,
+        TransportSource,
+    };
+    use transport_nostr_peeler::NostrTransportEvent;
+
+    fn endpoints(relays: &[&ScriptedRelay]) -> Vec<TransportEndpoint> {
+        relays
+            .iter()
+            .map(|relay| TransportEndpoint(relay.url().to_owned()))
+            .collect()
+    }
+
+    /// The `KeyPackage` `party` published to `relay`, named by its event.
+    async fn key_package(party: &Party, relay: &ScriptedRelay) -> KeyPackage {
+        let own = endpoints(&[relay]);
+        party.host.routing().set_own(own.clone(), own);
+        let mut drive = party.host.drive().await.expect("a hold");
+        let minted = drive
+            .publish_fresh_key_package()
+            .await
+            .unwrap_or_else(|_| panic!("a KeyPackage is minted"));
+        let published_in = drive
+            .key_package_maintenance_status()
+            .ok()
+            .flatten()
+            .and_then(|status| status.authored_event_id)
+            .expect("the event the KeyPackage was published in");
+        drop(drive);
+        KeyPackage::with_source_event_id(minted.bytes, published_in)
+            .with_protocol_profile(ProtocolProfile::Current)
+    }
+
+    /// Alice's circle on `relay` with Bob in it from its founding.
+    async fn with_bob(alice: &Party, bob: &Party, relay: &ScriptedRelay) -> GroupId {
+        let inbox = ScriptedRelay::start();
+        let invited = key_package(bob, &inbox).await;
+        alice
+            .host
+            .routing()
+            .set_inbox(bob.id(), endpoints(&[&inbox]));
+        found(alice, &[relay], vec![invited]).await
+    }
+
+    fn removal(group: &GroupId, bob: &Party) -> SendIntent {
+        SendIntent::RemoveMembers {
+            group_id: group.clone(),
+            members: vec![bob.id()],
+        }
+    }
+
+    fn a_fix(sender: &Party) -> Vec<u8> {
+        MarmotAppEvent::new(
+            sender.hex(),
+            SystemWallClock.now().0,
+            MARMOT_APP_EVENT_KIND_CHAT,
+            vec![],
+            "a fix".to_owned(),
+        )
+        .encode()
+        .expect("a payload")
+    }
+
+    fn listed(rx: &Receive<'_>, group: &GroupId, member: &MemberId) -> bool {
+        rx.members(group)
+            .unwrap_or_else(|_| panic!("the roster is read"))
+            .iter()
+            .any(|listed| listed.id == *member)
+    }
+
+    fn location_rows(host: &SessionHost, group: &GroupId) -> usize {
+        host.store()
+            .list_outbound_fanouts_for_group(group)
+            .unwrap_or_else(|_| panic!("the records are read"))
+            .iter()
+            .filter(|row| row.application_message().is_some())
+            .count()
+    }
+
+    fn queued(host: &SessionHost, group: &GroupId) -> Vec<QueuedOutboundIntent> {
+        host.store()
+            .list_queued_outbound_intents(group)
+            .unwrap_or_else(|_| panic!("the queue is read"))
+    }
+
+    fn queue(host: &SessionHost, group: &GroupId, id: u8, intent: SendIntent, reissued: u32) {
+        host.store()
+            .put_queued_outbound_intent(&QueuedOutboundIntent {
+                id: MessageId::new(vec![id; 32]),
+                group_id: group.clone(),
+                intent,
+                created_at_ms: 1,
+                reissue_attempts: reissued,
+            })
+            .unwrap_or_else(|_| panic!("the intent is queued"));
+    }
+
+    /// A removal staged by a hold that may not send it, so its commit is
+    /// recorded and no relay was sent it.
+    async fn held_removal(alice: &Party, group: &GroupId, bob: &Party) {
+        let mut d = alice
+            .host
+            .drive_background(BackgroundSends {
+                permitted: false,
+                window: None,
+                epoch: alice.latch.epoch(),
+            })
+            .await
+            .expect("a hold");
+        let made = change(&mut d, &alice.host, removal(group, bob))
+            .await
+            .unwrap_or_else(|_| panic!("the removal is asked"));
+        assert_eq!(made.0, Made::Unresolved, "premise: recorded and unsent");
+        drop(d);
+    }
+
+    /// A location leaves no record behind it: not after its call, and not
+    /// when its call is dropped mid-send.
+    #[tokio::test]
+    async fn a_location_is_never_kept_past_the_call_that_sealed_it() {
+        let alice = Party::open();
+        let relay = ScriptedRelay::start();
+        let group = found(&alice, &[&relay], vec![]).await;
+
+        let mut rx = alice.host.receive(DriveMode::Full).await.expect("a hold");
+        let sent = send_location(&mut rx, &alice.host, CIRCLE, &group, a_fix(&alice)).await;
+        assert!(matches!(sent, Ok(Ok(_))), "the location is sent");
+        assert_eq!(relay.published().len(), 1);
+        assert_eq!(
+            location_rows(&alice.host, &group),
+            0,
+            "a sent location was kept"
+        );
+        drop(rx);
+
+        let (answer, held) = tokio::sync::watch::channel(false);
+        let (arrived, mut arrivals) = tokio::sync::mpsc::unbounded_channel();
+        relay.on_publish(move |_| {
+            let _ = arrived.send(());
+            Verdict::HoldThen(held.clone(), Box::new(Verdict::Keep))
+        });
+        let host = Arc::clone(&alice.host);
+        let payload = a_fix(&alice);
+        let mut dropped = Box::pin(async {
+            let mut rx = host.receive(DriveMode::Full).await.expect("a hold");
+            send_location(&mut rx, &host, CIRCLE, &group, payload).await
+        });
+        tokio::select! {
+            biased;
+            _ = &mut dropped => panic!("the send ended before its relay answered"),
+            arrival = arrivals.recv() => arrival.expect("the relay was sent the location"),
+        }
+        assert_eq!(location_rows(&alice.host, &group), 1, "premise: in flight");
+        drop(dropped);
+        answer.send(true).expect("the relay is listening");
+        assert_eq!(
+            location_rows(&alice.host, &group),
+            0,
+            "a dropped location send left its record"
+        );
+    }
+
+    /// A location for a circle whose own commit no relay has acknowledged is
+    /// refused, never queued behind it (Security Rule 13.4).
+    #[tokio::test]
+    async fn a_location_behind_a_pending_commit_is_refused_and_never_queued() {
+        let (alice, bob) = (Party::open(), Party::open());
+        let relay = ScriptedRelay::start();
+        let group = with_bob(&alice, &bob, &relay).await;
+        relay.on_publish(|_| Verdict::KeepSilently);
+        let mut d = alice.host.drive().await.expect("a hold");
+        let made = change(&mut d, &alice.host, removal(&group, &bob))
+            .await
+            .unwrap_or_else(|_| panic!("the removal is asked"));
+        assert_eq!(
+            made.0,
+            Made::Unresolved,
+            "premise: no relay acknowledged it"
+        );
+        drop(d);
+
+        let mut rx = alice.host.receive(DriveMode::Full).await.expect("a hold");
+        let sent = send_location(&mut rx, &alice.host, CIRCLE, &group, a_fix(&alice)).await;
+        assert!(
+            matches!(sent, Ok(Err(_))),
+            "a location went behind a pending commit"
+        );
+        assert!(
+            queued(&alice.host, &group).is_empty(),
+            "a location was queued"
+        );
+        assert_eq!(location_rows(&alice.host, &group), 0);
+        drop(rx);
+    }
+
+    /// What an earlier process left of locations is deleted before the
+    /// runtime reads the store; a queued change is left to its own step.
+    #[tokio::test]
+    async fn the_open_deletes_every_location_left_unsent() {
+        let alice = Party::open();
+        let relay = ScriptedRelay::start();
+        let group = found(&alice, &[&relay], vec![]).await;
+        relay.on_publish(|_| Verdict::KeepSilently);
+        let mut rx = alice.host.receive(DriveMode::Full).await.expect("a hold");
+        let rt = rx
+            .sealing(&group)
+            .unwrap_or_else(|_| panic!("premise: sealable"));
+        let sent = Box::pin(rt.send(SendIntent::AppMessage {
+            group_id: group.clone(),
+            payload: a_fix(&alice),
+            expected_epoch: None,
+            only_to_members: None,
+        }))
+        .await;
+        rx.settled();
+        assert!(sent.is_ok());
+        assert_eq!(
+            location_rows(&alice.host, &group),
+            1,
+            "premise: a record left"
+        );
+        let location = SendIntent::AppMessage {
+            group_id: group.clone(),
+            payload: a_fix(&alice),
+            expected_epoch: None,
+            only_to_members: None,
+        };
+        queue(&alice.host, &group, 1, location, 0);
+        let rename = SendIntent::UpdateGroupData {
+            group_id: group.clone(),
+            name: Some("renamed".to_owned()),
+            description: None,
+        };
+        queue(&alice.host, &group, 2, rename.clone(), 0);
+
+        sweep_location_rows(alice.host.store()).unwrap_or_else(|_| panic!("swept"));
+        assert_eq!(location_rows(&alice.host, &group), 0);
+        let left: Vec<SendIntent> = queued(&alice.host, &group)
+            .into_iter()
+            .map(|q| q.intent)
+            .collect();
+        assert_eq!(left, [rename]);
+        drop(rx);
+    }
+
+    /// An upgraded store's queued changes are dropped, each circle told, and a
+    /// removal's members kept beside its note.
+    #[tokio::test]
+    async fn an_upgraded_stores_queued_changes_are_dropped_and_told() {
+        let (alice, bob) = (Party::open(), Party::open());
+        let relay = ScriptedRelay::start();
+        let group = with_bob(&alice, &bob, &relay).await;
+        let hold = alice.host.receive(DriveMode::Full).await.expect("a hold");
+        queue(&alice.host, &group, 1, removal(&group, &bob), 0);
+        let rename = SendIntent::UpdateGroupData {
+            group_id: group.clone(),
+            name: Some("renamed".to_owned()),
+            description: None,
+        };
+        queue(&alice.host, &group, 2, rename, 0);
+
+        let notes = alice.host.notes();
+        drop_queued_changes(alice.host.store(), notes).unwrap_or_else(|_| panic!("dropped"));
+        assert!(queued(&alice.host, &group).is_empty());
+        let told = notes.peek(&group);
+        assert!(told.contains(&ChangeNote::QueuedRemovalDropped));
+        assert!(told.contains(&ChangeNote::QueuedChangeDropped));
+        assert_eq!(notes.removal_targets(&group), Some(vec![bob.id()]));
+        drop(hold);
+    }
+
+    /// A pending commit an earlier version recorded without naming its change
+    /// is kept with whom it removes, so its undo is told and held.
+    #[tokio::test]
+    async fn a_pending_commit_with_no_named_change_is_kept_at_the_upgrade() {
+        let (alice, bob) = (Party::open(), Party::open());
+        let relay = ScriptedRelay::start();
+        let group = with_bob(&alice, &bob, &relay).await;
+        relay.on_publish(|_| Verdict::KeepSilently);
+        let mut d = alice.host.drive().await.expect("a hold");
+        assert!(matches!(d.send(removal(&group, &bob)).await, Ok(Ok(_))));
+        let pending = d
+            .pending_commit(&group)
+            .ok()
+            .flatten()
+            .expect("premise: pending");
+        assert!(
+            pending.origin.is_none(),
+            "premise: its record names no change"
+        );
+
+        mark_legacy_pending(alice.host.store(), alice.host.notes())
+            .unwrap_or_else(|_| panic!("marked"));
+        let origin = alice
+            .host
+            .store()
+            .outbound_fanout(&pending.message_id)
+            .ok()
+            .flatten()
+            .and_then(|row| row.pending_origin_message_id().cloned())
+            .expect("premise: the record names its commit");
+        let kept = alice.host.notes().asked_changes(&group).expect("read");
+        assert_eq!(kept.len(), 1);
+        assert!(kept[0].asked == origin && kept[0].removes == [bob.id()]);
+        drop(d);
+    }
+
+    /// The one fold of every plane: a removal its own call undid, and one a
+    /// receive plane's advance undid on a later pass, each hold the circle
+    /// for whom they named and are told.
+    #[tokio::test]
+    async fn a_removal_undone_in_its_own_call_is_held_and_told() {
+        let (alice, bob) = (Party::open(), Party::open());
+        let relay = ScriptedRelay::start();
+        let group = with_bob(&alice, &bob, &relay).await;
+        relay.on_publish(|_| Verdict::Refuse("auth-required: sign in".to_owned()));
+
+        let mut d = alice.host.drive().await.expect("a hold");
+        let made = change(&mut d, &alice.host, removal(&group, &bob))
+            .await
+            .unwrap_or_else(|_| panic!("the removal is asked"));
+        assert_eq!(made.0, Made::RolledBack);
+        assert!(
+            listed(&d, &group, &bob.id()),
+            "premise: Bob is still a member"
+        );
+        let notes = alice.host.notes();
+        assert_eq!(
+            notes.removal_targets(&group),
+            Some(vec![bob.id()]),
+            "not held"
+        );
+        let notice = change_notice(&d, &alice.host, &group);
+        assert!(notice.notes.contains(&ChangeNote::QueuedRemovalDropped));
+        assert!(
+            notice.notes.contains(&ChangeNote::RemovalUndone),
+            "not told"
+        );
+        assert_eq!(notes.asked_changes(&group).map(|kept| kept.len()), Some(0));
+        assert_eq!(
+            unmade_removal_members(&d, &alice.host, &group),
+            Some(vec![bob.id()])
+        );
+
+        // Asked again and made: the new removal stands in place of the hold.
+        relay.on_publish(|_| Verdict::Keep);
+        let again = change(&mut d, &alice.host, removal(&group, &bob))
+            .await
+            .unwrap_or_else(|_| panic!("the removal is asked again"));
+        assert_eq!(again.0, Made::Confirmed);
+        supersede_set_aside_removal(&alice.host, &group, again.0);
+        assert!(!notes
+            .peek(&group)
+            .contains(&ChangeNote::QueuedRemovalDropped));
+        assert!(!listed(&d, &group, &bob.id()));
+        drop(d);
+    }
+
+    #[tokio::test]
+    async fn a_removal_undone_by_a_receive_planes_advance_is_held_and_told() {
+        let wall = Arc::new(WallAhead::default());
+        let alice = Party::open().closed().opened_with(Clocks {
+            wall: wall.clone(),
+            ..Clocks::default()
+        });
+        let bob = Party::open();
+        let relay = ScriptedRelay::start();
+        let group = with_bob(&alice, &bob, &relay).await;
+        held_removal(&alice, &group, &bob).await;
+        assert!(alice.host.notes().peek(&group).is_empty());
+        relay.on_publish(|_| Verdict::Refuse("auth-required: sign in".to_owned()));
+        wall.pass();
+
+        let mut rx = alice.host.receive(DriveMode::Full).await.expect("a hold");
+        let effects = rx
+            .advance(&group, std::future::pending())
+            .await
+            .unwrap_or_else(|_| panic!("advanced"))
+            .unwrap_or_else(|_| panic!("the advance is made"));
+        assert!(relay.offers() > 0, "premise: the commit was sent");
+        assert!(
+            rx.pending_commit(&group).ok().flatten().is_none(),
+            "premise: undone"
+        );
+        fold_effects(&rx, &alice.host, &effects);
+
+        assert!(listed(&rx, &group, &bob.id()));
+        let notes = alice.host.notes();
+        assert_eq!(
+            notes.removal_targets(&group),
+            Some(vec![bob.id()]),
+            "not held"
+        );
+        let notice = change_notice(&rx, &alice.host, &group);
+        assert!(notice.notes.contains(&ChangeNote::QueuedRemovalDropped));
+        assert!(
+            notice.notes.contains(&ChangeNote::RemovalUndone),
+            "not told"
+        );
+        assert_eq!(
+            notice.undelivered().len(),
+            1,
+            "MDK's record is the told undo"
+        );
+        assert_eq!(
+            notes.peek(&group),
+            [ChangeNote::QueuedRemovalDropped],
+            "told twice"
+        );
+
+        // Acknowledged: Haven's note and MDK's record both go.
+        assert_eq!(
+            acknowledge_change_notice(&mut rx, &group, &notice)
+                .await
+                .ok(),
+            Some(true)
+        );
+        assert!(rx
+            .group_changes_not_delivered(&group)
+            .is_ok_and(|records| records.is_empty()));
+        assert!(notes.peek(&group).is_empty());
+        drop(rx);
+    }
+
+    /// A queued change MDK refused is told; a queued removal also holds its
+    /// circle for whom it named.
+    #[tokio::test]
+    async fn a_queued_change_mdk_refused_is_told_and_a_removal_held() {
+        let (alice, bob) = (Party::open(), Party::open());
+        let relay = ScriptedRelay::start();
+        let group = with_bob(&alice, &bob, &relay).await;
+        let rx = alice.host.receive(DriveMode::Full).await.expect("a hold");
+        let refused = |intent: u8, kind: &str| GroupEvent::QueuedIntentRefused {
+            group_id: group.clone(),
+            intent_id: MessageId::new(vec![intent; 32]),
+            intent_kind: kind.to_owned(),
+            reason: "not_group_admin".to_owned(),
+            artifact: None,
+            size_class: None,
+        };
+        let notes = alice.host.notes();
+        assert!(notes.keep_asked_change(&group, &MessageId::new(vec![1; 32]), &[bob.id()]));
+        let effects = AccountDeviceEffects {
+            events: vec![refused(1, REMOVE_MEMBERS), refused(2, "update_group_data")],
+            ..AccountDeviceEffects::default()
+        };
+        fold_effects(&rx, &alice.host, &effects);
+        let told = notes.peek(&group);
+        assert!(told.contains(&ChangeNote::QueuedRemovalDropped));
+        assert!(told.contains(&ChangeNote::QueuedChangeDropped));
+        assert_eq!(notes.removal_targets(&group), Some(vec![bob.id()]));
+        assert_eq!(notes.asked_changes(&group).map(|kept| kept.len()), Some(0));
+        drop(rx);
+    }
+
+    /// A removal branch selection withdrew and MDK queued again is not made
+    /// again unattended (decision 233).
+    #[tokio::test]
+    async fn a_withdrawn_removal_mdk_queued_again_is_taken_back_held_and_told() {
+        let (alice, bob) = (Party::open(), Party::open());
+        let relay = ScriptedRelay::start();
+        let group = with_bob(&alice, &bob, &relay).await;
+        let rx = alice.host.receive(DriveMode::Full).await.expect("a hold");
+        queue(&alice.host, &group, 3, removal(&group, &bob), 1);
+        let rename = SendIntent::UpdateGroupData {
+            group_id: group.clone(),
+            name: Some("renamed".to_owned()),
+            description: None,
+        };
+        queue(&alice.host, &group, 4, rename.clone(), 1);
+        let commit = MessageId::new(vec![7; 32]);
+        let effects = AccountDeviceEffects {
+            superseded_intents: vec![SupersededIntentReport {
+                group_id: group.clone(),
+                commit_id: commit.clone(),
+                kind: SupersededIntentKind::RemoveMembers,
+                outcome: SupersededIntentOutcome::Reissued,
+                reason: "reissued",
+            }],
+            ..AccountDeviceEffects::default()
+        };
+        fold_effects(&rx, &alice.host, &effects);
+        let left: Vec<SendIntent> = queued(&alice.host, &group)
+            .into_iter()
+            .map(|q| q.intent)
+            .collect();
+        assert_eq!(left, [rename], "the removal was left to be made again");
+        let notes = alice.host.notes();
+        assert_eq!(notes.removal_targets(&group), Some(vec![bob.id()]));
+        let told = notes.peek(&group);
+        assert!(told.contains(&ChangeNote::QueuedRemovalDropped));
+        assert!(told.contains(&ChangeNote::ChangeWithdrawn));
+        assert_eq!(notes.take_dropped_removal(&group, &commit), Some(true));
+        drop(rx);
+    }
+
+    /// A Welcome every inbox relay refused as too large is told once, and a
+    /// commit too large for its relays is told as a full circle.
+    #[tokio::test]
+    async fn sizes_relays_refuse_are_told_once_each() {
+        let alice = Party::open();
+        let relay = ScriptedRelay::start();
+        let group = found(&alice, &[&relay], vec![]).await;
+        relay.on_publish(|_| Verdict::KeepSilently);
+        let mut d = alice.host.drive().await.expect("a hold");
+        let updated = d
+            .send(SendIntent::SelfUpdate {
+                group_id: group.clone(),
+            })
+            .await;
+        assert!(matches!(updated, Ok(Ok(_))));
+        let commit = d
+            .pending_commit(&group)
+            .ok()
+            .flatten()
+            .expect("premise: pending")
+            .message_id;
+        let welcome = MessageId::new(vec![8; 32]);
+        let too_large = || WelcomeDeliveryFailure {
+            message_id: welcome.clone(),
+            recipient: MemberId::new(vec![9; 32]),
+            group_id: Some(group.clone()),
+            reason: String::new(),
+            size_class: Some(EventSizeClass::From64To128Kib),
+        };
+        let effects = AccountDeviceEffects {
+            welcome_failures: vec![too_large()],
+            failures: vec![PublishFailure {
+                message_id: commit,
+                reason: String::new(),
+                oversized: Some(OversizedEvent {
+                    artifact: OversizedArtifact::Commit,
+                    size_class: EventSizeClass::From128To256Kib,
+                }),
+                no_usable_relay: false,
+            }],
+            ..AccountDeviceEffects::default()
+        };
+        fold_effects(&d, &alice.host, &effects);
+        let notes = alice.host.notes();
+        let notice = notes.notice(&group);
+        assert!(notice.notes.contains(&ChangeNote::WelcomeTooLarge));
+        assert!(notice.notes.contains(&ChangeNote::CircleFull));
+        assert!(notes.acknowledge(&group, &notice));
+
+        let again = AccountDeviceEffects {
+            welcome_failures: vec![too_large()],
+            ..AccountDeviceEffects::default()
+        };
+        fold_effects(&d, &alice.host, &again);
+        assert!(
+            notes.peek(&group).is_empty(),
+            "the same Welcome was told twice"
+        );
+        let not_for_size = AccountDeviceEffects {
+            welcome_failures: vec![WelcomeDeliveryFailure {
+                message_id: MessageId::new(vec![6; 32]),
+                size_class: None,
+                ..too_large()
+            }],
+            ..AccountDeviceEffects::default()
+        };
+        fold_effects(&d, &alice.host, &not_for_size);
+        assert!(
+            notes.peek(&group).is_empty(),
+            "a refusal not for size was told as one"
+        );
+        drop(d);
+    }
+
+    fn refused(group: &GroupId, intent: u8, kind: &str, reason: &str) -> GroupEvent {
+        GroupEvent::QueuedIntentRefused {
+            group_id: group.clone(),
+            intent_id: MessageId::new(vec![intent; 32]),
+            intent_kind: kind.to_owned(),
+            reason: reason.to_owned(),
+            artifact: None,
+            size_class: None,
+        }
+    }
+
+    fn refusing(events: Vec<GroupEvent>) -> AccountDeviceEffects {
+        AccountDeviceEffects {
+            events,
+            ..AccountDeviceEffects::default()
+        }
+    }
+
+    fn removes_kept(host: &SessionHost, group: &GroupId) -> Vec<Vec<MemberId>> {
+        host.notes()
+            .asked_changes(group)
+            .expect("read")
+            .into_iter()
+            .map(|kept| kept.removes)
+            .collect()
+    }
+
+    /// A queued removal MDK refused is told even when whom it named was not
+    /// kept.
+    #[tokio::test]
+    async fn a_queued_removal_refused_with_nobody_kept_is_told() {
+        let (alice, bob) = (Party::open(), Party::open());
+        let relay = ScriptedRelay::start();
+        let group = with_bob(&alice, &bob, &relay).await;
+        let rx = alice.host.receive(DriveMode::Full).await.expect("a hold");
+        let effects = refusing(vec![refused(&group, 1, REMOVE_MEMBERS, "not_group_admin")]);
+        fold_effects(&rx, &alice.host, &effects);
+        assert_eq!(
+            alice.host.notes().peek(&group),
+            [ChangeNote::QueuedRemovalDropped]
+        );
+        drop(rx);
+    }
+
+    /// No location is sealed while somebody a removal set aside unmade named
+    /// is listed; once that member is removed the circle seals again.
+    #[tokio::test]
+    async fn no_location_is_sealed_while_a_removal_set_aside_names_a_listed_member() {
+        let (alice, bob) = (Party::open(), Party::open());
+        let relay = ScriptedRelay::start();
+        let group = with_bob(&alice, &bob, &relay).await;
+        let mut rx = alice.host.receive(DriveMode::Full).await.expect("a hold");
+        let intent = MessageId::new(vec![1; 32]);
+        assert!(alice
+            .host
+            .notes()
+            .keep_asked_change(&group, &intent, &[bob.id()]));
+        let effects = refusing(vec![refused(&group, 1, REMOVE_MEMBERS, "not_group_admin")]);
+        fold_effects(&rx, &alice.host, &effects);
+        let published = relay.published().len();
+        let sent = send_location(&mut rx, &alice.host, CIRCLE, &group, a_fix(&alice)).await;
+        assert!(matches!(sent, Err(LocationHeld::RemovalUnmade)), "sealed");
+        assert_eq!(relay.published().len(), published, "a location was sent");
+        assert_eq!(location_rows(&alice.host, &group), 0);
+        drop(rx);
+
+        let mut d = alice.host.drive().await.expect("a hold");
+        let made = change(&mut d, &alice.host, removal(&group, &bob))
+            .await
+            .unwrap_or_else(|_| panic!("the removal is asked"));
+        assert_eq!(made.0, Made::Confirmed, "premise: Bob is removed");
+        drop(d);
+        let published = relay.published().len();
+        let mut rx = alice.host.receive(DriveMode::Full).await.expect("a hold");
+        let sent = send_location(&mut rx, &alice.host, CIRCLE, &group, a_fix(&alice)).await;
+        assert!(matches!(sent, Ok(Ok(_))), "the circle was left held");
+        assert_eq!(relay.published().len(), published + 1);
+        drop(rx);
+    }
+
+    /// A circle whose roster cannot be read is held for every member a
+    /// refused removal named (decision 250).
+    #[tokio::test]
+    async fn a_removal_held_against_an_unread_roster_holds_for_everyone_it_named() {
+        let (alice, bob) = (Party::open(), Party::open());
+        let relay = ScriptedRelay::start();
+        let group = with_bob(&alice, &bob, &relay).await;
+        let unread = GroupId::new(vec![0xee; 32]);
+        let rx = alice.host.receive(DriveMode::Full).await.expect("a hold");
+        assert!(rx.members(&unread).is_err(), "premise: no roster");
+        let notes = alice.host.notes();
+        let intent = MessageId::new(vec![1; 32]);
+        assert!(notes.keep_asked_change(&unread, &intent, &[bob.id()]));
+        let effects = refusing(vec![refused(&unread, 1, REMOVE_MEMBERS, "not_group_admin")]);
+        fold_effects(&rx, &alice.host, &effects);
+        assert_eq!(notes.removal_targets(&unread), Some(vec![bob.id()]));
+        assert_eq!(notes.peek(&unread), [ChangeNote::QueuedRemovalDropped]);
+        assert!(removal_unmade(&rx, &alice.host, &unread));
+        assert!(!removal_unmade(&rx, &alice.host, &group), "premise");
+        drop(rx);
+    }
+
+    /// A removal kept by a call that never returned is settled before the
+    /// next change is asked: a change MDK then refuses takes nothing of it,
+    /// and its undo on a later pass holds the circle.
+    #[tokio::test]
+    async fn a_change_refused_behind_an_earlier_removal_leaves_that_removal_kept() {
+        let wall = Arc::new(WallAhead::default());
+        let alice = Party::open().closed().opened_with(Clocks {
+            wall: wall.clone(),
+            ..Clocks::default()
+        });
+        let bob = Party::open();
+        let relay = ScriptedRelay::start();
+        let group = with_bob(&alice, &bob, &relay).await;
+        let notes = alice.host.notes();
+        let mut d = alice
+            .host
+            .drive_background(BackgroundSends {
+                permitted: false,
+                window: None,
+                epoch: alice.latch.epoch(),
+            })
+            .await
+            .expect("a hold");
+        // The removal's call, kept as `ask` keeps it and then cut off.
+        assert!(notes.keep_asked_change(&group, &unstaged(), &[bob.id()]));
+        assert!(matches!(
+            d.send_host_change(removal(&group, &bob)).await,
+            Ok(Ok(_))
+        ));
+        let pending = d
+            .pending_commit(&group)
+            .ok()
+            .flatten()
+            .expect("premise: pending")
+            .message_id;
+        let rename = SendIntent::UpdateGroupData {
+            group_id: group.clone(),
+            name: Some("renamed".to_owned()),
+            description: None,
+        };
+        assert!(
+            change(&mut d, &alice.host, rename).await.is_err(),
+            "premise: refused behind the pending commit"
+        );
+        let kept = notes.asked_changes(&group).expect("read");
+        assert_eq!(kept.len(), 1, "the removal was not kept");
+        assert!(kept[0].asked == pending && kept[0].removes == [bob.id()]);
+        drop(d);
+
+        relay.on_publish(|_| Verdict::Refuse("auth-required: sign in".to_owned()));
+        wall.pass();
+        let mut rx = alice.host.receive(DriveMode::Full).await.expect("a hold");
+        let effects = rx
+            .advance(&group, std::future::pending())
+            .await
+            .unwrap_or_else(|_| panic!("advanced"))
+            .unwrap_or_else(|_| panic!("the advance is made"));
+        assert!(
+            rx.pending_commit(&group).ok().flatten().is_none(),
+            "premise: undone"
+        );
+        fold_effects(&rx, &alice.host, &effects);
+        assert!(listed(&rx, &group, &bob.id()));
+        assert_eq!(
+            notes.removal_targets(&group),
+            Some(vec![bob.id()]),
+            "not held"
+        );
+        drop(rx);
+    }
+
+    /// A removal whose call failed after MDK recorded its commit stays kept,
+    /// under that commit.
+    #[tokio::test]
+    async fn a_removal_whose_call_failed_after_its_record_stays_kept() {
+        let (alice, bob) = (Party::open(), Party::open());
+        let relay = ScriptedRelay::start();
+        let group = with_bob(&alice, &bob, &relay).await;
+        let (db, key) = (
+            alice.db_path(),
+            StorageConfig::test_sqlcipher_key().expect("the test key"),
+        );
+        let fault = (
+            db.clone(),
+            StorageConfig::test_sqlcipher_key().expect("the test key"),
+        );
+        let armed = AtomicBool::new(false);
+        relay.on_publish(move |_| {
+            if !armed.swap(true, Ordering::AcqRel) {
+                set_engine_write_fault_for_test(&fault.0, &fault.1, EngineWrite::FanoutPut, true)
+                    .expect("the fault is set");
+            }
+            Verdict::KeepSilently
+        });
+        let mut d = alice.host.drive().await.expect("a hold");
+        let made = change(&mut d, &alice.host, removal(&group, &bob)).await;
+        assert!(
+            matches!(made, Err(ChangeError::Engine(_))),
+            "premise: the call failed"
+        );
+        set_engine_write_fault_for_test(&db, &key, EngineWrite::FanoutPut, false)
+            .expect("the fault is cleared");
+        let pending = d
+            .pending_commit(&group)
+            .ok()
+            .flatten()
+            .expect("premise: recorded")
+            .message_id;
+        let kept = alice.host.notes().asked_changes(&group).expect("read");
+        assert_eq!(kept.len(), 1, "the removal was forgotten");
+        assert!(kept[0].asked == pending && kept[0].removes == [bob.id()]);
+        drop(d);
+    }
+
+    /// A change is not asked while the circle's records cannot be read: what
+    /// the call would write could not be told from what was there.
+    #[tokio::test]
+    async fn a_change_is_not_asked_while_its_circles_records_are_unread() {
+        let (alice, bob) = (Party::open(), Party::open());
+        let relay = ScriptedRelay::start();
+        let group = with_bob(&alice, &bob, &relay).await;
+        let key = StorageConfig::test_sqlcipher_key().expect("the test key");
+        let offered = relay.offers();
+        let mut d = alice.host.drive().await.expect("a hold");
+        set_fanout_read_fault_for_test(&alice.db_path(), &key, true).expect("the fault is set");
+        let made = change(&mut d, &alice.host, removal(&group, &bob)).await;
+        set_fanout_read_fault_for_test(&alice.db_path(), &key, false)
+            .expect("the fault is cleared");
+        assert!(matches!(made, Err(ChangeError::Unkept)));
+        assert_eq!(relay.offers(), offered, "sent");
+        assert!(d.pending_commit(&group).ok().flatten().is_none(), "staged");
+        assert_eq!(
+            removes_kept(&alice.host, &group),
+            Vec::<Vec<MemberId>>::new()
+        );
+        drop(d);
+    }
+
+    /// A removal whose outcome the store could not say once its call
+    /// returned stays kept and holds the circle until a later read settles
+    /// it.
+    #[tokio::test]
+    async fn a_removal_whose_outcome_cannot_be_read_stays_kept_and_holds() {
+        let (alice, bob) = (Party::open(), Party::open());
+        let relay = ScriptedRelay::start();
+        let group = with_bob(&alice, &bob, &relay).await;
+        let (db, key) = (
+            alice.db_path(),
+            StorageConfig::test_sqlcipher_key().expect("the test key"),
+        );
+        let fault = (
+            db.clone(),
+            StorageConfig::test_sqlcipher_key().expect("the test key"),
+        );
+        let armed = AtomicBool::new(false);
+        relay.on_publish(move |_| {
+            if !armed.swap(true, Ordering::AcqRel) {
+                set_fanout_read_fault_for_test(&fault.0, &fault.1, true).expect("the fault is set");
+            }
+            Verdict::KeepSilently
+        });
+        let mut d = alice.host.drive().await.expect("a hold");
+        let made = change(&mut d, &alice.host, removal(&group, &bob)).await;
+        assert!(!matches!(made, Ok((Made::AlreadySo, _))), "claimed made");
+        assert_eq!(removes_kept(&alice.host, &group), [vec![bob.id()]]);
+        drop(d);
+        let mut rx = alice.host.receive(DriveMode::Full).await.expect("a hold");
+        let sent = send_location(&mut rx, &alice.host, CIRCLE, &group, a_fix(&alice)).await;
+        assert!(matches!(sent, Err(LocationHeld::RemovalUnmade)), "sealed");
+        set_fanout_read_fault_for_test(&db, &key, false).expect("the fault is cleared");
+        relay.on_publish(|_| Verdict::KeepSilently);
+        let rename = SendIntent::UpdateGroupData {
+            group_id: group.clone(),
+            name: Some("renamed".to_owned()),
+            description: None,
+        };
+        drop(rx);
+        let mut d = alice.host.drive().await.expect("a hold");
+        let _ = change(&mut d, &alice.host, rename).await;
+        let pending = d
+            .pending_commit(&group)
+            .ok()
+            .flatten()
+            .expect("premise: the removal is pending")
+            .message_id;
+        let kept = alice.host.notes().asked_changes(&group).expect("read");
+        assert!(
+            kept.iter()
+                .any(|kept| kept.asked == pending && kept.removes == [bob.id()]),
+            "not settled onto its commit"
+        );
+        drop(d);
+    }
+
+    /// A refused queued change is told when MDK's records cannot be read:
+    /// a record nobody can read tells nothing.
+    #[tokio::test]
+    async fn a_refused_queued_change_is_told_when_mdks_records_are_unread() {
+        let alice = Party::open();
+        let relay = ScriptedRelay::start();
+        let group = found(&alice, &[&relay], vec![]).await;
+        let key = StorageConfig::test_sqlcipher_key().expect("the test key");
+        let rx = alice.host.receive(DriveMode::Full).await.expect("a hold");
+        set_table_read_fault_for_test(&alice.db_path(), &key, "cgka_changes_not_delivered", true)
+            .expect("the fault is set");
+        let effects = refusing(vec![refused(
+            &group,
+            2,
+            "update_group_data",
+            "not_group_admin",
+        )]);
+        fold_effects(&rx, &alice.host, &effects);
+        set_table_read_fault_for_test(&alice.db_path(), &key, "cgka_changes_not_delivered", false)
+            .expect("the fault is cleared");
+        assert_eq!(
+            alice.host.notes().peek(&group),
+            [ChangeNote::QueuedChangeDropped]
+        );
+        drop(rx);
+    }
+
+    /// At the upgrade, the queued copy of a change already made goes without
+    /// a word; another queued change, and the copy of a removal, are told.
+    #[tokio::test]
+    async fn an_upgraded_stores_copy_of_a_change_already_made_is_dropped_untold() {
+        let (alice, bob) = (Party::open(), Party::open());
+        let relay = ScriptedRelay::start();
+        let group = with_bob(&alice, &bob, &relay).await;
+        let rename = |name: &str| SendIntent::UpdateGroupData {
+            group_id: group.clone(),
+            name: Some(name.to_owned()),
+            description: None,
+        };
+        let mut d = alice.host.drive().await.expect("a hold");
+        for made in [rename("renamed"), removal(&group, &bob)] {
+            assert!(matches!(d.send(made).await, Ok(Ok(_))));
+            assert!(d.pending_commit(&group).ok().flatten().is_none(), "premise");
+        }
+        let store = alice.host.store();
+        let processed = store
+            .list_own_commit_intents(Some(&group))
+            .unwrap_or_else(|_| panic!("listed"))
+            .iter()
+            .filter(|own| {
+                matches!(
+                    store.get_message(&own.commit_id).map(|stored| stored.state),
+                    Ok(MessageState::Processed)
+                )
+            })
+            .count();
+        assert_eq!(processed, 2, "premise: both kept as made");
+        let notes = alice.host.notes();
+        let dropped = |id: u8, intent: SendIntent| {
+            queue(&alice.host, &group, id, intent, 0);
+            drop_queued_changes(store, notes).unwrap_or_else(|_| panic!("dropped"));
+            assert!(queued(&alice.host, &group).is_empty());
+            let told = notes.peek(&group);
+            for note in [
+                ChangeNote::QueuedChangeDropped,
+                ChangeNote::QueuedRemovalDropped,
+            ] {
+                notes.clear(&group, note);
+            }
+            told
+        };
+        assert_eq!(
+            dropped(1, rename("renamed")),
+            Vec::<ChangeNote>::new(),
+            "a made change was told"
+        );
+        assert_eq!(
+            dropped(2, rename("other")),
+            [ChangeNote::QueuedChangeDropped]
+        );
+        assert_eq!(
+            dropped(3, removal(&group, &bob)),
+            [ChangeNote::QueuedRemovalDropped]
+        );
+        drop(d);
+    }
+
+    // ── A queued change its relays refuse for authentication ────────────────
+
+    fn auth_required(_: &nostr::prelude::Event) -> Verdict {
+        Verdict::Refuse("auth-required: sign in".to_owned())
+    }
+
+    fn rename(group: &GroupId) -> SendIntent {
+        SendIntent::UpdateGroupData {
+            group_id: group.clone(),
+            name: Some("renamed".to_owned()),
+            description: None,
+        }
+    }
+
+    /// Alice's circle Bob joined, on its relay, with Alice's change `intent`
+    /// queued behind Bob's commit she holds unsettled. Her session reads
+    /// `moved` and keeps `beside`.
+    async fn a_queued_change(
+        moved: &Moved,
+        beside: Beside,
+        intent: impl FnOnce(&GroupId, &Party) -> SendIntent,
+    ) -> (Party, Party, ScriptedRelay, GroupId) {
+        let alice = Party::open_beside(moved.clocks(), beside);
+        let (bob, relay, group) = a_circle_bob_joined(&alice, Clocks::default()).await;
+        let commit = a_peer_commit(&bob, &relay, &group).await;
+        assert_eq!(takes_in(&alice, &group, &[commit]).await, 0);
+        let mut d = alice.host.drive().await.expect("a hold");
+        fold_asked_again(&alice, &d);
+        let made = change(&mut d, &alice.host, intent(&group, &bob))
+            .await
+            .unwrap_or_else(|_| panic!("the change is asked"));
+        assert_eq!(made.0, Made::Queued, "premise: queued behind Bob's commit");
+        drop(d);
+        (alice, bob, relay, group)
+    }
+
+    /// Folds what holds drained beyond their callers' own calls.
+    fn fold_asked_again(party: &Party, rx: &Receive<'_>) {
+        for effects in party.host.take_asked_again() {
+            fold_effects(rx, &party.host, &effects);
+        }
+    }
+
+    /// A hold that may send advances the circle and drains, folding each
+    /// batch, or none.
+    async fn advance_and_drain(party: &Party, group: &GroupId, folded: bool) {
+        let mut d = party.host.drive().await.expect("a hold");
+        let mut batches = party.host.take_asked_again();
+        batches.push(
+            d.advance(group, std::future::pending())
+                .await
+                .unwrap_or_else(|_| panic!("advanced"))
+                .unwrap_or_else(|_| panic!("the advance is made")),
+        );
+        batches.push(d.drain().await.unwrap_or_else(|_| panic!("drained")));
+        if folded {
+            for effects in &batches {
+                fold_effects(&d, &party.host, effects);
+            }
+        }
+        drop(d);
+    }
+
+    fn route(party: &Party, group: &GroupId, relays: &[&ScriptedRelay]) {
+        party.host.routing().set_circle(
+            CIRCLE.to_vec(),
+            Some(CircleRoute {
+                group: group.clone(),
+                relays: endpoints(relays),
+                retained_since: None,
+            }),
+        );
+    }
+
+    /// Bob is held and Alice told: no location is sealed for the circle.
+    async fn held_for(alice: &Party, relay: &ScriptedRelay, group: &GroupId, bob: &Party) {
+        let mut rx = alice.host.receive(DriveMode::Full).await.expect("a hold");
+        assert!(listed(&rx, group, &bob.id()), "premise: Bob is a member");
+        assert_eq!(
+            alice.host.notes().removal_targets(group),
+            Some(vec![bob.id()]),
+            "not held"
+        );
+        let notice = change_notice(&rx, &alice.host, group);
+        assert!(
+            notice.notes.contains(&ChangeNote::QueuedRemovalDropped),
+            "not told"
+        );
+        let offered = relay.offers();
+        let sent = send_location(&mut rx, &alice.host, CIRCLE, group, a_fix(alice)).await;
+        assert!(matches!(sent, Err(LocationHeld::RemovalUnmade)), "sealed");
+        assert_eq!(relay.offers(), offered, "a location was sent");
+        drop(rx);
+    }
+
+    /// A removal MDK queued, whose commit every relay refuses for
+    /// authentication, ends as a direct one does (K3.3): off the queue, its
+    /// circle held for Bob and told, never sent again; once the user
+    /// dismisses the note, locations are sealed again, Bob's included.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_queued_removal_every_relay_refuses_for_authentication_is_ended_held_and_told() {
+        let moved = Moved::new();
+        let (alice, bob, relay, group) = a_queued_change(&moved, Beside::default(), removal).await;
+        relay.on_publish(auth_required);
+        let offered = relay.offers();
+        moved.pass();
+        advance_and_drain(&alice, &group, true).await;
+        assert!(relay.offers() > offered, "premise: drained and sent");
+
+        assert!(queued(&alice.host, &group).is_empty(), "still queued");
+        assert!(!alice.host.gate().holds_refused_drain(&group));
+        held_for(&alice, &relay, &group, &bob).await;
+
+        let offered = relay.offers();
+        moved.pass();
+        advance_and_drain(&alice, &group, true).await;
+        assert_eq!(relay.offers(), offered, "the removal was sent again");
+        held_for(&alice, &relay, &group, &bob).await;
+
+        relay.on_publish(|_| Verdict::Keep);
+        let mut rx = alice.host.receive(DriveMode::Full).await.expect("a hold");
+        let notice = change_notice(&rx, &alice.host, &group);
+        assert_eq!(
+            acknowledge_change_notice(&mut rx, &group, &notice)
+                .await
+                .ok(),
+            Some(true)
+        );
+        let sent = send_location(&mut rx, &alice.host, CIRCLE, &group, a_fix(&alice)).await;
+        assert!(matches!(sent, Ok(Ok(_))), "not sealed once dismissed");
+        assert_eq!(relay.offers(), offered + 1, "the location was not sent");
+        assert!(listed(&rx, &group, &bob.id()));
+        drop(rx);
+    }
+
+    /// Any other queued change so refused is ended and told; it holds
+    /// nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_queued_change_every_relay_refuses_for_authentication_is_ended_and_told() {
+        let moved = Moved::new();
+        let (alice, _bob, relay, group) =
+            a_queued_change(&moved, Beside::default(), |group, _| rename(group)).await;
+        relay.on_publish(auth_required);
+        let offered = relay.offers();
+        moved.pass();
+        advance_and_drain(&alice, &group, true).await;
+        assert!(relay.offers() > offered, "premise: drained and sent");
+
+        assert!(queued(&alice.host, &group).is_empty(), "still queued");
+        let notes = alice.host.notes();
+        assert_eq!(notes.peek(&group), [ChangeNote::QueuedChangeDropped]);
+        assert_eq!(notes.removal_targets(&group), Some(Vec::new()));
+        assert_eq!(notes.asked_changes(&group).map(|kept| kept.len()), Some(0));
+        let offered = relay.offers();
+        moved.pass();
+        advance_and_drain(&alice, &group, true).await;
+        assert_eq!(relay.offers(), offered, "the change was sent again");
+        let mut rx = alice.host.receive(DriveMode::Full).await.expect("a hold");
+        relay.on_publish(|_| Verdict::Keep);
+        let sent = send_location(&mut rx, &alice.host, CIRCLE, &group, a_fix(&alice)).await;
+        assert!(matches!(sent, Ok(Ok(_))), "held");
+        drop(rx);
+    }
+
+    /// A queued change that is not one of the circle's — the engine's own
+    /// self-update — is left to MDK when its relays refuse it for
+    /// authentication: not ended, not told, nothing held.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_queued_self_update_its_relays_refuse_for_authentication_is_left_to_mdk() {
+        let moved = Moved::new();
+        let alice = Party::open_beside(moved.clocks(), Beside::default());
+        let (bob, relay, group) = a_circle_bob_joined(&alice, Clocks::default()).await;
+        let commit = a_peer_commit(&bob, &relay, &group).await;
+        assert_eq!(takes_in(&alice, &group, &[commit]).await, 0);
+        let mut d = alice.host.drive().await.expect("a hold");
+        let sent = d
+            .send(SendIntent::SelfUpdate {
+                group_id: group.clone(),
+            })
+            .await;
+        assert!(
+            matches!(&sent, Ok(Ok(effects)) if !effects.queued.is_empty()),
+            "premise: queued behind Bob's commit"
+        );
+        drop(d);
+        relay.on_publish(auth_required);
+        let offered = relay.offers();
+        moved.pass();
+        advance_and_drain(&alice, &group, true).await;
+        assert!(relay.offers() > offered, "premise: drained and sent");
+
+        assert_eq!(queued(&alice.host, &group).len(), 1, "ended");
+        assert!(alice.host.notes().peek(&group).is_empty(), "told");
+        assert!(!alice.host.gate().holds_refused_drain(&group));
+        let mut rx = alice.host.receive(DriveMode::Full).await.expect("a hold");
+        relay.on_publish(|_| Verdict::Keep);
+        let sent = send_location(&mut rx, &alice.host, CIRCLE, &group, a_fix(&alice)).await;
+        assert!(!matches!(sent, Err(LocationHeld::RemovalUnmade)), "held");
+        drop(rx);
+    }
+
+    /// A queued removal one relay refused for authentication while another
+    /// may hold its commit is not ended while that commit is pending.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_queued_removal_another_relay_may_hold_is_not_ended_while_pending() {
+        let moved = Moved::new();
+        let (alice, _bob, relay, group) = a_queued_change(&moved, Beside::default(), removal).await;
+        let other = ScriptedRelay::start();
+        route(&alice, &group, &[&relay, &other]);
+        relay.on_publish(auth_required);
+        other.on_publish(|_| Verdict::HangUp);
+        moved.pass();
+        advance_and_drain(&alice, &group, true).await;
+        assert!(other.offers() > 0, "premise: sent to the other relay");
+        assert!(
+            alice.host.gate().holds_refused_drain(&group),
+            "premise: the refusal is kept"
+        );
+
+        assert_eq!(queued(&alice.host, &group).len(), 1, "ended while pending");
+        let notes = alice.host.notes();
+        assert!(notes.peek(&group).is_empty(), "told");
+        assert_eq!(notes.removal_targets(&group), Some(Vec::new()));
+        let rx = alice.host.receive(DriveMode::Full).await.expect("a hold");
+        assert!(
+            rx.pending_commit(&group).ok().flatten().is_some(),
+            "premise: its commit is pending"
+        );
+        drop(rx);
+    }
+
+    /// A queued removal one relay refused for authentication and another
+    /// took is made, never ended.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_queued_removal_another_relay_took_is_made_not_ended() {
+        let moved = Moved::new();
+        let (alice, bob, relay, group) = a_queued_change(&moved, Beside::default(), removal).await;
+        let other = ScriptedRelay::start();
+        route(&alice, &group, &[&relay, &other]);
+        relay.on_publish(auth_required);
+        // The other relay answers once the refusal is read: taken first, the
+        // commit is confirmed without waiting for it.
+        let (release, released) = tokio::sync::watch::channel(false);
+        other.on_publish(move |_| Verdict::HoldThen(released.clone(), Box::new(Verdict::Keep)));
+        let (host, circle) = (Arc::clone(&alice.host), group.clone());
+        let done = Arc::new(AtomicBool::new(false));
+        let ended = Arc::clone(&done);
+        let releasing = tokio::spawn(async move {
+            while !host.gate().holds_refused_drain(&circle) {
+                if ended.load(Ordering::Acquire) {
+                    return false;
+                }
+                tokio::task::yield_now().await;
+            }
+            release.send_replace(true);
+            true
+        });
+        moved.pass();
+        advance_and_drain(&alice, &group, true).await;
+        done.store(true, Ordering::Release);
+        assert!(
+            releasing.await.expect("released"),
+            "premise: the refusal was kept"
+        );
+        assert!(!other.published().is_empty(), "premise: taken");
+
+        let rx = alice.host.receive(DriveMode::Full).await.expect("a hold");
+        assert!(!listed(&rx, &group, &bob.id()), "not made");
+        drop(rx);
+        assert!(queued(&alice.host, &group).is_empty());
+        assert!(!alice.host.gate().holds_refused_drain(&group));
+        let notes = alice.host.notes();
+        assert!(notes.peek(&group).is_empty(), "told");
+        assert_eq!(notes.removal_targets(&group), Some(Vec::new()));
+    }
+
+    /// A refusal whose hold ended before its batch was folded loses nothing:
+    /// the circle's locations are held while it cannot be settled, and the
+    /// first location asked for once it can settles it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refused_queued_removal_left_unfolded_holds_until_it_is_settled() {
+        let moved = Moved::new();
+        let (alice, bob, relay, group) = a_queued_change(&moved, Beside::default(), removal).await;
+        relay.on_publish(auth_required);
+        moved.pass();
+        advance_and_drain(&alice, &group, false).await;
+        assert!(
+            alice.host.gate().holds_refused_drain(&group),
+            "premise: kept"
+        );
+        assert_eq!(queued(&alice.host, &group).len(), 1, "premise: unsettled");
+
+        let key = StorageConfig::test_sqlcipher_key().expect("the test key");
+        set_fanout_read_fault_for_test(&alice.db_path(), &key, true).expect("the fault is set");
+        let mut rx = alice.host.receive(DriveMode::Full).await.expect("a hold");
+        let offered = relay.offers();
+        let sent = send_location(&mut rx, &alice.host, CIRCLE, &group, a_fix(&alice)).await;
+        assert!(matches!(sent, Err(LocationHeld::RemovalUnmade)), "sealed");
+        assert_eq!(relay.offers(), offered, "a location was sent");
+        assert_eq!(queued(&alice.host, &group).len(), 1, "ended unread");
+        drop(rx);
+        set_fanout_read_fault_for_test(&alice.db_path(), &key, false)
+            .expect("the fault is cleared");
+
+        let mut rx = alice.host.receive(DriveMode::Full).await.expect("a hold");
+        let sent = send_location(&mut rx, &alice.host, CIRCLE, &group, a_fix(&alice)).await;
+        assert!(matches!(sent, Err(LocationHeld::RemovalUnmade)), "sealed");
+        drop(rx);
+        assert!(queued(&alice.host, &group).is_empty(), "still queued");
+        assert!(!alice.host.gate().holds_refused_drain(&group));
+        held_for(&alice, &relay, &group, &bob).await;
+    }
+
+    /// A removal so refused whose hold cannot be written stays queued and
+    /// holds the circle's locations; once it can be written, it is ended and
+    /// held.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refused_queued_removal_whose_hold_cannot_be_written_stays_and_holds() {
+        let moved = Moved::new();
+        let targets = Arc::new(UnreadTargets::default());
+        let beside = Beside {
+            notes: targets.clone(),
+            ..Beside::default()
+        };
+        let (alice, bob, relay, group) = a_queued_change(&moved, beside, removal).await;
+        relay.on_publish(auth_required);
+        targets.unkept.store(true, Ordering::Release);
+        moved.pass();
+        advance_and_drain(&alice, &group, true).await;
+        assert!(
+            alice.host.gate().holds_refused_drain(&group),
+            "premise: kept"
+        );
+        assert_eq!(queued(&alice.host, &group).len(), 1, "ended unheld");
+        let mut rx = alice.host.receive(DriveMode::Full).await.expect("a hold");
+        let offered = relay.offers();
+        let sent = send_location(&mut rx, &alice.host, CIRCLE, &group, a_fix(&alice)).await;
+        assert!(matches!(sent, Err(LocationHeld::RemovalUnmade)), "sealed");
+        assert_eq!(relay.offers(), offered, "a location was sent");
+        drop(rx);
+
+        targets.unkept.store(false, Ordering::Release);
+        let mut rx = alice.host.receive(DriveMode::Full).await.expect("a hold");
+        let sent = send_location(&mut rx, &alice.host, CIRCLE, &group, a_fix(&alice)).await;
+        assert!(matches!(sent, Err(LocationHeld::RemovalUnmade)), "sealed");
+        drop(rx);
+        assert!(queued(&alice.host, &group).is_empty(), "still queued");
+        assert!(!alice.host.gate().holds_refused_drain(&group));
+        held_for(&alice, &relay, &group, &bob).await;
+    }
+
+    /// A refusal whose process ended before its batch was folded loses
+    /// nothing: the change is still queued at the next open, and is drained,
+    /// refused and ended there.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refused_queued_removal_whose_process_ended_unfolded_is_ended_at_its_next_refusal() {
+        let moved = Moved::new();
+        let beside = Beside::default();
+        let (alice, bob, relay, group) = a_queued_change(&moved, beside.clone(), removal).await;
+        relay.on_publish(auth_required);
+        moved.pass();
+        advance_and_drain(&alice, &group, false).await;
+        assert!(alice.host.gate().holds_refused_drain(&group), "premise");
+
+        let alice = alice.closed().opened_beside(moved.clocks(), beside);
+        route(&alice, &group, &[&relay]);
+        assert!(!alice.host.gate().holds_refused_drain(&group), "premise");
+        assert_eq!(queued(&alice.host, &group).len(), 1, "lost");
+        let offered = relay.offers();
+        moved.pass();
+        advance_and_drain(&alice, &group, true).await;
+        assert!(relay.offers() > offered, "not drained again");
+        assert!(queued(&alice.host, &group).is_empty(), "still queued");
+        held_for(&alice, &relay, &group, &bob).await;
+    }
+
+    /// A Welcome to the circle, as `invitee`'s inbox relay hands it over.
+    fn welcome_for(invitee: &Party, wrap: &nostr::prelude::Event) -> TransportDelivery {
+        let wire = NostrTransportEvent::from_nostr_event(wrap).expect("a signed event");
+        let nostr = || TransportSource("nostr".to_owned());
+        TransportDelivery {
+            account_id: invitee.id(),
+            group_id_hint: None,
+            message: TransportMessage {
+                id: MessageId::new(wrap.id.as_bytes().to_vec()),
+                payload: serde_json::to_vec(&wire).expect("serializes"),
+                timestamp: Timestamp(wrap.created_at.as_secs()),
+                causal_deps: Vec::new(),
+                source: nostr(),
+                envelope: TransportEnvelope::Welcome {
+                    recipient: invitee.id(),
+                },
+            },
+            received_at: SystemWallClock.now(),
+            source: TransportDeliverySource {
+                transport: nostr(),
+                plane: TransportDeliveryPlane::AccountInbox,
+                endpoint: None,
+                subscription_id: None,
+                wire: None,
+            },
+        }
+    }
+
+    /// Alice, Bob and Carol's circle, Alice's queued removal of Bob drained
+    /// and refused for authentication by every relay, left unfolded; Bob then
+    /// leaves, Carol makes his leave, and Alice's next hold that may send
+    /// takes it in while her store cannot delete a queued change, so the
+    /// removal stays queued naming nobody listed. Alice's session keeps
+    /// `beside`.
+    async fn a_refused_removal_of_bob_since_gone(
+        beside: Beside,
+    ) -> (Party, ScriptedRelay, GroupId) {
+        let (moved, carols_clocks) = (Moved::new(), Moved::new());
+        let alice = Party::open_beside(moved.clocks(), beside);
+        let bob = Party::open();
+        let carol = Party::open_beside(carols_clocks.clocks(), Beside::default());
+        let (relay, bobs, carols) = (
+            ScriptedRelay::start(),
+            ScriptedRelay::start(),
+            ScriptedRelay::start(),
+        );
+        let invited = vec![
+            key_package(&bob, &bobs).await,
+            key_package(&carol, &carols).await,
+        ];
+        for (party, inbox) in [(&bob, &bobs), (&carol, &carols)] {
+            alice
+                .host
+                .routing()
+                .set_inbox(party.id(), endpoints(&[inbox]));
+        }
+        let group = found(&alice, &[&relay], invited).await;
+        for (party, inbox) in [(&bob, &bobs), (&carol, &carols)] {
+            let mut rx = party
+                .host
+                .receive(DriveMode::FinishOnly)
+                .await
+                .expect("a hold");
+            assert!(rx
+                .ingest_delivery(&welcome_for(party, &inbox.published()[0]), None)
+                .await
+                .is_ok());
+            drop(rx);
+            route(party, &group, &[&relay]);
+        }
+        let commit = a_peer_commit(&bob, &relay, &group).await;
+        for party in [&alice, &carol] {
+            assert_eq!(
+                takes_in(party, &group, std::slice::from_ref(&commit)).await,
+                0
+            );
+        }
+        let mut d = alice.host.drive().await.expect("a hold");
+        fold_asked_again(&alice, &d);
+        let made = change(&mut d, &alice.host, removal(&group, &bob))
+            .await
+            .unwrap_or_else(|_| panic!("the removal is asked"));
+        assert_eq!(made.0, Made::Queued, "premise: queued behind Bob's commit");
+        drop(d);
+        relay.on_publish(auth_required);
+        moved.pass();
+        advance_and_drain(&alice, &group, false).await;
+        assert!(
+            alice.host.gate().holds_refused_drain(&group),
+            "premise: kept"
+        );
+
+        relay.on_publish(|_| Verdict::Keep);
+        let before = relay.published().len();
+        let mut d = bob.host.drive().await.expect("a hold");
+        let left = d
+            .send(SendIntent::Leave {
+                group_id: group.clone(),
+            })
+            .await;
+        assert!(matches!(left, Ok(Ok(_))), "premise: Bob leaves");
+        drop(d);
+        assert_eq!(
+            takes_in(&carol, &group, &relay.published()[before..]).await,
+            0
+        );
+        for _ in 0..2 {
+            carols_clocks.pass();
+            advance_and_drain(&carol, &group, true).await;
+        }
+        let since = relay.published()[before..].to_vec();
+        assert!(since.len() > 1, "premise: Carol made Bob's leave");
+        assert_eq!(takes_in(&alice, &group, &since).await, 0);
+        moved.pass();
+        let (db, key) = (
+            alice.db_path(),
+            StorageConfig::test_sqlcipher_key().expect("the test key"),
+        );
+        set_engine_write_fault_for_test(&db, &key, EngineWrite::QueuedIntentDelete, true)
+            .expect("the fault is set");
+        let mut d = alice.host.drive().await.expect("a hold");
+        let _ = d.advance(&group, std::future::pending()).await;
+        assert!(!listed(&d, &group, &bob.id()), "premise: Bob is gone");
+        drop(d);
+        set_engine_write_fault_for_test(&db, &key, EngineWrite::QueuedIntentDelete, false)
+            .expect("the fault is cleared");
+        assert_eq!(queued(&alice.host, &group).len(), 1, "premise: unsettled");
+        (alice, relay, group)
+    }
+
+    /// A queued removal so refused whose member is gone before it is settled
+    /// is ended and told as cancelled, as MDK's own refusal of it is: nobody
+    /// is held, and the circle's locations are sealed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refused_queued_removal_whose_member_is_gone_is_ended_and_told() {
+        let (alice, relay, group) = a_refused_removal_of_bob_since_gone(Beside::default()).await;
+        let mut rx = alice.host.receive(DriveMode::Full).await.expect("a hold");
+        let offered = relay.offers();
+        let sent = send_location(&mut rx, &alice.host, CIRCLE, &group, a_fix(&alice)).await;
+        assert!(matches!(sent, Ok(Ok(_))), "held");
+        assert_eq!(relay.offers(), offered + 1, "the location was not sent");
+        drop(rx);
+        assert!(queued(&alice.host, &group).is_empty(), "still queued");
+        assert!(!alice.host.gate().holds_refused_drain(&group));
+        let notes = alice.host.notes();
+        assert_eq!(notes.peek(&group), [ChangeNote::QueuedChangeDropped]);
+        assert_eq!(notes.removal_targets(&group), Some(Vec::new()));
+        assert_eq!(notes.asked_changes(&group).map(|kept| kept.len()), Some(0));
+    }
+
+    /// Notes kept in memory that write no note while `unwritten` is set.
+    #[derive(Default)]
+    struct Unnoted {
+        notes: InMemoryCommitNotes,
+        unwritten: AtomicBool,
+    }
+
+    impl KeptInput for Unnoted {}
+
+    impl CommitNotes for Unnoted {
+        fn set_removes_nobody(&self, group: &GroupId, known: bool) -> bool {
+            self.notes.set_removes_nobody(group, known)
+        }
+
+        fn removes_nobody(&self, group: &GroupId) -> bool {
+            self.notes.removes_nobody(group)
+        }
+
+        fn note(&self, group: &GroupId, note: ChangeNote) -> bool {
+            !self.unwritten.load(Ordering::Acquire) && self.notes.note(group, note)
+        }
+
+        fn note_all(&self, groups: &[&GroupId], note: ChangeNote) -> bool {
+            !self.unwritten.load(Ordering::Acquire) && self.notes.note_all(groups, note)
+        }
+
+        fn peek(&self, group: &GroupId) -> Vec<ChangeNote> {
+            self.notes.peek(group)
+        }
+
+        fn notice(&self, group: &GroupId) -> ChangeNotice {
+            self.notes.notice(group)
+        }
+
+        fn acknowledge(&self, group: &GroupId, notice: &ChangeNotice) -> bool {
+            self.notes.acknowledge(group, notice)
+        }
+
+        fn stands(&self, group: &GroupId, note: ChangeNote) -> Option<bool> {
+            self.notes.stands(group, note)
+        }
+
+        fn clear(&self, group: &GroupId, note: ChangeNote) {
+            self.notes.clear(group, note);
+        }
+
+        fn keep_removal_targets(
+            &self,
+            group: &GroupId,
+            targets: &[MemberId],
+            set_aside_epoch: u64,
+            asks: u32,
+        ) -> bool {
+            self.notes
+                .keep_removal_targets(group, targets, set_aside_epoch, asks)
+        }
+
+        fn removal_targets(&self, group: &GroupId) -> Option<Vec<MemberId>> {
+            self.notes.removal_targets(group)
+        }
+
+        fn kept_removals(&self, group: &GroupId) -> Option<Vec<KeptTarget>> {
+            self.notes.kept_removals(group)
+        }
+
+        fn take_out_removal_targets(
+            &self,
+            group: &GroupId,
+            members: &[MemberId],
+            epoch: u64,
+            by: Option<&MessageId>,
+        ) -> bool {
+            self.notes
+                .take_out_removal_targets(group, members, epoch, by)
+        }
+
+        fn bring_back_removal_targets(
+            &self,
+            group: &GroupId,
+            by: &MessageId,
+            unkeyed_asks: u32,
+        ) -> bool {
+            self.notes
+                .bring_back_removal_targets(group, by, unkeyed_asks)
+        }
+
+        fn spend_removal_asks(&self, group: &GroupId, asks: u32) -> bool {
+            self.notes.spend_removal_asks(group, asks)
+        }
+
+        fn spend_target_asks(&self, group: &GroupId, members: &[MemberId], asks: u32) -> bool {
+            self.notes.spend_target_asks(group, members, asks)
+        }
+
+        fn taken_out_by(&self, group: &GroupId, member: &MemberId) -> Option<MessageId> {
+            self.notes.taken_out_by(group, member)
+        }
+
+        fn forget_gone_removal_targets(&self, group: &GroupId, before_epoch: u64) {
+            self.notes.forget_gone_removal_targets(group, before_epoch);
+        }
+
+        fn count_removal_asks(
+            &self,
+            group: &GroupId,
+            members: &[MemberId],
+        ) -> Option<Vec<(MemberId, u32)>> {
+            self.notes.count_removal_asks(group, members)
+        }
+
+        fn refund_removal_asks(&self, group: &GroupId, counted: &[(MemberId, u32)]) {
+            self.notes.refund_removal_asks(group, counted);
+        }
+
+        fn settle_removal(&self, group: &GroupId) {
+            self.notes.settle_removal(group);
+        }
+
+        fn restage_wait(&self, group: &GroupId) -> Option<RestageWait> {
+            self.notes.restage_wait(group)
+        }
+
+        fn set_restage_wait(&self, group: &GroupId, wait: Option<RestageWait>) {
+            self.notes.set_restage_wait(group, wait);
+        }
+
+        fn leaving(&self, group: &GroupId) -> Option<bool> {
+            self.notes.leaving(group)
+        }
+
+        fn circle_stands(&self, group: &GroupId) -> Option<bool> {
+            self.notes.circle_stands(group)
+        }
+
+        fn keep_welcome_route(
+            &self,
+            group: &GroupId,
+            recipient: &str,
+            relays: &[String],
+            not_after: Option<u64>,
+        ) -> bool {
+            self.notes
+                .keep_welcome_route(group, recipient, relays, not_after)
+        }
+
+        fn welcome_route(
+            &self,
+            group: &GroupId,
+            recipient: &str,
+        ) -> Result<Option<KeptWelcomeRoute>, RouteUnread> {
+            self.notes.welcome_route(group, recipient)
+        }
+
+        fn forget_welcome_route(&self, group: &GroupId, recipient: &str) {
+            self.notes.forget_welcome_route(group, recipient);
+        }
+
+        fn mark_repair(&self, group: &GroupId, staging: bool) -> bool {
+            self.notes.mark_repair(group, staging)
+        }
+
+        fn repair_marked(&self, group: &GroupId) -> Option<bool> {
+            self.notes.repair_marked(group)
+        }
+
+        fn keep_dropped_removal(&self, group: &GroupId, commit: &MessageId) -> bool {
+            self.notes.keep_dropped_removal(group, commit)
+        }
+
+        fn take_dropped_removal(&self, group: &GroupId, commit: &MessageId) -> Option<bool> {
+            self.notes.take_dropped_removal(group, commit)
+        }
+
+        fn keep_asked_change(
+            &self,
+            group: &GroupId,
+            asked: &MessageId,
+            removes: &[MemberId],
+        ) -> bool {
+            self.notes.keep_asked_change(group, asked, removes)
+        }
+
+        fn asked_changes(&self, group: &GroupId) -> Option<Vec<AskedChange>> {
+            self.notes.asked_changes(group)
+        }
+
+        fn forget_asked_change(&self, group: &GroupId, asked: &MessageId) {
+            self.notes.forget_asked_change(group, asked);
+        }
+
+        fn mark_welcome_too_large(&self, group: &GroupId, welcome: &MessageId) -> Option<bool> {
+            self.notes.mark_welcome_too_large(group, welcome)
+        }
+
+        fn welcome_too_large(&self, group: &GroupId, welcome: &MessageId) -> Option<bool> {
+            self.notes.welcome_too_large(group, welcome)
+        }
+    }
+
+    /// A removal so refused whose member is gone, and whose note cannot be
+    /// written, stays queued and holds the circle's locations; once the note
+    /// can be written, it is ended and told, and the circle seals.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refused_queued_removal_whose_member_is_gone_and_note_unwritten_stays_and_holds() {
+        let notes = Arc::new(Unnoted::default());
+        let beside = Beside {
+            notes: notes.clone(),
+            ..Beside::default()
+        };
+        let (alice, relay, group) = a_refused_removal_of_bob_since_gone(beside).await;
+        notes.unwritten.store(true, Ordering::Release);
+        let mut rx = alice.host.receive(DriveMode::Full).await.expect("a hold");
+        let offered = relay.offers();
+        let sent = send_location(&mut rx, &alice.host, CIRCLE, &group, a_fix(&alice)).await;
+        assert!(matches!(sent, Err(LocationHeld::RemovalUnmade)), "sealed");
+        assert_eq!(relay.offers(), offered, "a location was sent");
+        drop(rx);
+        assert_eq!(queued(&alice.host, &group).len(), 1, "ended untold");
+        assert!(alice.host.gate().holds_refused_drain(&group), "forgotten");
+
+        notes.unwritten.store(false, Ordering::Release);
+        let mut rx = alice.host.receive(DriveMode::Full).await.expect("a hold");
+        let sent = send_location(&mut rx, &alice.host, CIRCLE, &group, a_fix(&alice)).await;
+        assert!(matches!(sent, Ok(Ok(_))), "held");
+        drop(rx);
+        assert!(queued(&alice.host, &group).is_empty(), "still queued");
+        assert!(!alice.host.gate().holds_refused_drain(&group));
+        assert_eq!(notes.peek(&group), [ChangeNote::QueuedChangeDropped]);
+    }
+}
