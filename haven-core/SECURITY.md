@@ -44,6 +44,27 @@ silence the advisory's return.
   setting, or if a 5.x below 5.1 resolves. Lifted by an MDK bump that leaves
   the fork (`docs/MDK_UPSTREAM_TRACKER.md` T-OPENMLS-FORK).
 
+- **RUSTSEC-2026-0459** — SQLite before 3.54.0 can return uninitialised
+  page-cache memory when it opens a database together with a `-wal` whose
+  frames are shorter than the database's pages. Haven builds SQLCipher 4.17.0
+  on SQLite 3.53.3 from `libsqlite3-sys` 0.38.1 at `rusqlite@5ae7fdf` in
+  `haven-core`, `haven/rust_builder` and `tooling/soak`; the audit reaches it
+  only since it judges git-sourced crates (2026-12-20). No compatible release
+  fixes it: MDK v0.10.4 needs `rusqlite ^0.40.1`, MDK v0.21.0 still uses this
+  rev, and crates.io's 0.39.x needs rusqlite 0.41 and carries SQLite 3.53.4
+  (RUSTSEC-2026-0502). It is ignored in `audit.toml` (owner decision
+  2026-12-20). Only a party that can write Haven's private data directory can
+  plant such a file: nothing a relay or peer sends becomes a file, Android
+  excludes the directory from backup and transfer, and on iOS the one writer
+  short of root is a tampered same-device backup restore (IOS-BACKUP). Every
+  keyed open checks each page's HMAC, held in the page's last 64 bytes, before
+  using it, so a short frame wipes the page and stale memory never reaches a
+  query. The residual is the one unkeyed open,
+  `CircleStorage::migrate_to_encrypted`, which reads a `circles-v2.db` its
+  key cannot open as plaintext. Lifted by MDK ≥ v0.22.0 (SQLCipher 4.20.0 /
+  SQLite 3.54.1; `docs/MDK_UPSTREAM_TRACKER.md` T-LIBSQLITE-PATCH), confirmed
+  by the compiled `SQLITE_VERSION`.
+
 - **RUSTSEC-2026-0237** — `nostr-relay-builder` is **unmaintained**
   (informational; `patched = []`, so there is no version to move to). It is a
   dev-dependency of `haven-core` and of `haven/rust_builder`, a real dependency

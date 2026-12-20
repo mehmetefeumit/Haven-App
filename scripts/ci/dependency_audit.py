@@ -84,7 +84,7 @@ REVIEW_WINDOW_DAYS = 90
 EXCEPTIONS_LINE = "- **Audit exceptions**"  # the CLAUDE.md bullet naming every ignore
 ID_LINE = re.compile(r'\s*"(RUSTSEC-\d{4}-\d{4})",?\s*(#.*)?')
 REVIEW_BY = re.compile(r"review-by:\s*(\S+)")
-SELF_TEST_CASES = 46
+SELF_TEST_CASES = 52
 
 
 class CannotVouch(Exception):
@@ -234,6 +234,51 @@ def report_of(run, lock, label, cwd, ignores, yanked=True):
     return vulns, warnings
 
 
+GIT_SOURCE = "git+"
+# A fork's version may not show a fix it carries, or may claim one it lacks.
+GIT_NOTE = "git source, matched by name and version: "
+
+
+def git_copy(lock, d):
+    """`lock`'s git-sourced packages, each named as crates.io's, in one lockfile
+    (None when it has none): cargo-audit judges only default-registry packages.
+    A source that is none of crates.io, git or a path (no source) is judged by
+    nothing here, so it cannot be vouched for."""
+    try:
+        with open(lock, "rb") as fh:
+            packages = tomllib.load(fh).get("package", [])
+        named = sorted({(p["name"], p["version"]) for p in packages
+                        if p.get("source", "").startswith(GIT_SOURCE)})
+        other = sorted({p["name"] for p in packages if p.get("source", REGISTRY) != REGISTRY
+                        and not p["source"].startswith(GIT_SOURCE)})
+    except (OSError, tomllib.TOMLDecodeError, KeyError, TypeError, AttributeError) as e:
+        raise CannotVouch(f"{lock} is not a lockfile ({type(e).__name__})") from e
+    if other:
+        raise CannotVouch(f"{lock}: no audit judges the source of {', '.join(other)}")
+    if not named:
+        return None
+    path = os.path.join(d, "Cargo.lock")
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write("version = 4\n")
+        for name, version in named:
+            fh.write(f'\n[[package]]\nname = "{name}"\nversion = "{version}"\nsource = "{REGISTRY}"\n')
+    return path
+
+
+def reports(run, lock, label, cwd, ignores, yanked=True):
+    """report_of over `lock`, and over its git-sourced packages as if crates.io
+    served them, without the yanked check: no index holds a git revision."""
+    vulns, warnings = report_of(run, lock, label, cwd, ignores, yanked)
+    with tempfile.TemporaryDirectory() as d:
+        if copy := git_copy(lock, d):
+            gv, gw = report_of(run, copy, label + " (git sources)", cwd, ignores, False)
+            for item in gv + [w for ws in gw.values() for w in ws]:
+                item["git"] = True
+            vulns = vulns + gv
+            warnings = {k: warnings.get(k, []) + gw.get(k, []) for k in set(warnings) | set(gw)}
+    return vulns, warnings
+
+
 def advisory_ids(vulns, warnings):
     """Ids of advisories a report names as its own (an alias or related id is not one)."""
     ids = {v["advisory"]["id"] for v in vulns}
@@ -250,18 +295,19 @@ def cargo_findings(tree, rels, run):
     with tempfile.TemporaryDirectory() as bare:
         for rel in rels:
             lock = os.path.join(tree, rel)
-            vulns, warnings = report_of(run, lock, rel, os.path.join(tree, POLICY_DIR), ignores)
+            vulns, warnings = reports(run, lock, rel, os.path.join(tree, POLICY_DIR), ignores)
             for v in vulns:
                 a = v["advisory"]
                 found.append(finding("cargo", rel, a["id"], v["package"]["name"], v["package"]["version"],
-                                     "vulnerability: " + (a.get("title") or "")))
+                                     GIT_NOTE * bool(v.get("git")) + "vulnerability: " + (a.get("title") or "")))
             for kind, items in warnings.items():
                 for w in items:
                     a = w.get("advisory")
                     found.append(finding("cargo", rel, a["id"] if a else kind, w["package"]["name"],
-                                         w["package"]["version"], kind + (": " + (a.get("title") or "") if a else "")))
+                                         w["package"]["version"], GIT_NOTE * bool(w.get("git"))
+                                         + kind + (": " + (a.get("title") or "") if a else "")))
             # From an empty directory no audit.toml applies: what the ignores must still match.
-            ids = advisory_ids(*report_of(run, lock, rel + " (no ignores)", bare, []))
+            ids = advisory_ids(*reports(run, lock, rel + " (no ignores)", bare, []))
             seen |= ids
             matched[rel] = ids & set(ignores)
     found += [finding("cargo-ignore", AUDIT_TOML, i, detail="matches no advisory in any lockfile")
@@ -298,7 +344,7 @@ def liftable_findings(tree, matched, run, update):
         for rel in rels:
             # Only which advisories still match is asked; the updated crates'
             # index entries are not in the snapshot, so no yanked check.
-            still = advisory_ids(*report_of(run, locks[rel], rel + " (all compatible updates)", bare, [], False))
+            still = advisory_ids(*reports(run, locks[rel], rel + " (all compatible updates)", bare, [], False))
             found += [finding("cargo-ignore-liftable", rel, i,
                               detail="taking every compatible update (cargo update) clears it here: take the update, "
                                      "then delete the ignore once no lockfile needs it")
@@ -536,10 +582,16 @@ def self_test():
                 self.offline_before_warm = True
             policy = os.path.exists(os.path.join(cwd, ".cargo", "audit.toml"))
             applied = ignore_ids(os.path.dirname(cwd)) if policy else []
-            if "[[package]]" in text:  # the canary
+            if f'name = "{CANARY[0][0]}"' in text:  # the canary
                 y = {"yanked": [warn("yanked", None, n, v) for n, v in CANARY]} if self.canary else {}
                 return 0, report(warnings=y), ""
-            vulns, warnings = self.fixtures[text.strip()]
+            if not text.startswith("# "):  # a git copy: no crates.io index holds these
+                if yanked:
+                    return 0, report(ignore=applied), "error: couldn't check if the package is yanked: x\n"
+                vulns = [vuln("RUSTSEC-2026-0004", "forked", "1.0.0")] if 'name = "forked"' in text else []
+                vulns = [v for v in vulns if v["advisory"]["id"] not in applied]
+                return (1 if vulns else 0), report(vulns, {}, applied), ""
+            vulns, warnings = self.fixtures[text.splitlines()[0][2:]]
             vulns = [v for v in vulns if v["advisory"]["id"] not in applied]
             warnings = {k: [w for w in ws if not (w["advisory"] and w["advisory"]["id"] in applied)]
                         for k, ws in warnings.items()}
@@ -556,12 +608,16 @@ def self_test():
             return [("http", packages["http"], g) for g, bad in advisories if packages["http"] == bad]
 
     today = date(2026, 12, 20)
+    GIT_FORK = '\n[[package]]\nname = "forked"\nversion = "1.0.0"\nsource = "git+https://example.invalid/f?rev=1#1"\n'
+    OTHER_SOURCE = '\n[[package]]\nname = "elsewhere"\nversion = "1.0.0"\nsource = "sparse+https://example.invalid/index/"\n'
 
     def tree(root, cargo, pub="1.0.0", ignores=(), vendored=True, policy="", review="2027-01-15"):
         for rel in CARGO_LOCKFILES:
             os.makedirs(os.path.dirname(os.path.join(root, rel)), exist_ok=True)
             with open(os.path.join(root, rel), "w", encoding="utf-8") as fh:
-                fh.write(cargo.get(rel, "clean") + "\n")
+                name = cargo.get(rel, "clean")
+                fh.write(f"# {name}\nversion = 4\n" + (GIT_FORK if name == "gitvuln" else "")
+                         + (OTHER_SOURCE if name == "othersource" else ""))
         for rel in PUB_LOCKFILES:
             os.makedirs(os.path.dirname(os.path.join(root, rel)), exist_ok=True)
             with open(os.path.join(root, rel), "w", encoding="utf-8") as fh:
@@ -587,6 +643,8 @@ def self_test():
                       "unsound": [warn("unsound", "RUSTSEC-2026-0003", "c", "2.0.0")]}),
         "yanked": ([], {"yanked": [warn("yanked", None, "d", "0.3.1")]}),
         "yanked-other": ([], {"yanked": [warn("yanked", None, "d", "0.3.3")]}),
+        "gitvuln": ([], {}),
+        "othersource": ([], {}),
     }
 
     def vend_ok(roots):
@@ -746,7 +804,7 @@ def self_test():
             for rel in rels:
                 locks[rel] = os.path.join(dest, rel.replace("/", "_"))
                 with open(locks[rel], "w", encoding="utf-8") as fh:
-                    fh.write(text + "\n")
+                    fh.write(f"# {text}\nversion = 4\n" + (GIT_FORK if text == "gitvuln" else ""))
             return locks
         return update
     expect("an ignored advisory a compatible update clears fails",
@@ -792,6 +850,19 @@ def self_test():
     expect("a release pub get without --enforce-lockfile is refused",
            pinned_verdict(locked, runner, release + "      - run: flutter pub get\n"), "refused")
 
+    gitvulned = {"cargo": {"haven/rust_builder/Cargo.lock": "gitvuln"}, "ignores": ["RUSTSEC-2026-0004"]}
+    expect("an advisory against a git-sourced crate fails",
+           run_tree("full", {"cargo": {"haven/rust_builder/Cargo.lock": "gitvuln"}})[0], 1)
+    expect("an ignore matched only by a git-sourced crate silences it and is live", run_tree("full", gitvulned)[0], 0)
+    expect("a compatible update does not lift an ignore a git-sourced crate still needs",
+           run_tree("full", gitvulned, update=updated_to("gitvuln"))[0], 0)
+    expect("a git-sourced advisory the base has too is not a new finding",
+           run_tree("change", {"cargo": {"tooling/soak/Cargo.lock": "gitvuln"}},
+                    {"cargo": {"tooling/soak/Cargo.lock": "gitvuln"}})[0], 0)
+    expect("a change that brings a git-sourced advisory fails",
+           run_tree("change", {"cargo": {"tooling/soak/Cargo.lock": "gitvuln"}}, {"cargo": {}})[0], 1)
+    expect("a package from a source no audit judges cannot be vouched for",
+           run_tree("full", {"cargo": {"haven/rust_builder/Cargo.lock": "othersource"}})[0], 2)
     expect("every case ran", checked, SELF_TEST_CASES - 1)
     print("self-test: all cases passed" if fails == 0 else f"self-test: {fails} case(s) failed")
     return 1 if fails else 0
