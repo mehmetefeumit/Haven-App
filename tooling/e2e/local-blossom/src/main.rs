@@ -435,6 +435,8 @@ fn verify_event(event: &Value) -> Result<(), Refusal> {
     }
     let key_bytes = hex::decode(pubkey).map_err(|_| Refusal::BadEvent)?;
     let sig_bytes = hex::decode(sig).map_err(|_| Refusal::BadEvent)?;
+    let key_bytes =
+        k256::FieldBytes::try_from(key_bytes.as_slice()).map_err(|_| Refusal::BadSig)?;
     let key = VerifyingKey::from_bytes(&key_bytes).map_err(|_| Refusal::BadSig)?;
     let signature = Signature::try_from(sig_bytes.as_slice()).map_err(|_| Refusal::BadSig)?;
     key.verify_raw(&computed, &signature)
@@ -750,7 +752,7 @@ mod tests {
     }
 
     fn signing_key() -> SigningKey {
-        SigningKey::from_bytes(&[7u8; 32]).expect("a valid scalar")
+        SigningKey::from_bytes(&[7u8; 32].into()).expect("a valid scalar")
     }
 
     /// A kind-24242 event signed as a client would sign it.
@@ -852,8 +854,12 @@ mod tests {
         // BIP-340 test vector 1, so `verify_raw` is proven to be BIP-340 over
         // the raw 32-byte message — the form a Nostr id is signed in.
         let key = VerifyingKey::from_bytes(
-            &hex::decode("DFF1D77F2A671C5F36183726DB2341BE58FEAE1DA2DECED843240F7B502BA659")
-                .unwrap(),
+            &k256::FieldBytes::try_from(
+                hex::decode("DFF1D77F2A671C5F36183726DB2341BE58FEAE1DA2DECED843240F7B502BA659")
+                    .unwrap()
+                    .as_slice(),
+            )
+            .unwrap(),
         )
         .unwrap();
         let msg = hex::decode("243F6A8885A308D313198A2E03707344A4093822299F31D0082EFA98EC4E6C89")

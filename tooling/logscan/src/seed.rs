@@ -22,7 +22,7 @@
 //! a CI runner is a safe place for a real key. It is not, and nothing in Haven
 //! puts one there.
 
-use k256::elliptic_curve::sec1::ToEncodedPoint;
+use k256::elliptic_curve::sec1::ToSec1Point;
 use k256::SecretKey;
 use zeroize::Zeroizing;
 
@@ -56,7 +56,7 @@ pub fn x_only_pubkey_hex(seed_hex: &str) -> Result<String, String> {
     let secret = SecretKey::from_slice(&bytes).map_err(|_| {
         "--host-seed is not a valid secp256k1 secret scalar (the value is withheld)".to_owned()
     })?;
-    let point = secret.public_key().to_encoded_point(true);
+    let point = secret.public_key().to_sec1_point(true);
     let x = point
         .x()
         .ok_or_else(|| "the derived public key has no x coordinate".to_owned())?;
