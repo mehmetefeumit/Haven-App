@@ -1342,8 +1342,10 @@ impl EngineProcessor {
         .await;
         if let Ok(ScreenedIngest::Ingested(ingested)) = &screened {
             fold_effects(&rx, host, &ingested.effects);
+            self.note_commits(&ingested.effects);
         }
         self.release(rx);
+        self.note_commits(&owed);
         drop(sending);
         let mut directory = self.take_in(&owed, created_at_secs).await;
 
@@ -1499,6 +1501,7 @@ impl EngineProcessor {
                     owed.absorb_account_effects(more);
                 }
                 self.release(rx);
+                self.note_commits(&owed);
                 drop(sending);
                 directory = directory.max(self.take_in(&owed, event_created_at_secs).await);
             }
@@ -1518,6 +1521,7 @@ impl EngineProcessor {
                 owe_unfinished(&mut rx, state, std::mem::take(&mut pending), &advanced);
             }
             self.release(rx);
+            self.note_commits(&owed);
             drop(sending);
             directory = directory.max(self.take_in(&owed, event_created_at_secs).await);
             if last {
@@ -1553,17 +1557,6 @@ impl EngineProcessor {
         effects: &AccountDeviceEffects,
         event_created_at_secs: i64,
     ) -> Option<DirectoryReconcile> {
-        // A commit of this plane's holds that a relay took, sent or sent
-        // again: a settle that begins while the convergence traffic it
-        // provokes may still be on its way knows the session is not quiet.
-        // A location or a proposal carries no MLS state of its own.
-        for _ in effects
-            .fanout
-            .iter()
-            .filter(|outcome| outcome.mls_confirmation_required || outcome.mls_confirmed)
-        {
-            self.note_commit_activity();
-        }
         // What the runtime keeps owed a send is the drive's to come back for,
         // when MDK's schedule says it is due ([`Self::drive_due_again`]).
         if self.driver.is_some()
@@ -1578,6 +1571,21 @@ impl EngineProcessor {
             .await;
         self.circle.note_inbound_group_events(&effects.events);
         self.circle.directory_verdict_for_events(&effects.events)
+    }
+
+    /// Stamps each commit of a hold that a relay took, sent or sent again,
+    /// before the hold's in-flight count is dropped: a settle that reads
+    /// the session quiet then has not missed it, nor the convergence
+    /// traffic it provokes. A location or a proposal carries no MLS state
+    /// of its own.
+    fn note_commits(&self, effects: &AccountDeviceEffects) {
+        for _ in effects
+            .fanout
+            .iter()
+            .filter(|outcome| outcome.mls_confirmation_required || outcome.mls_confirmed)
+        {
+            self.note_commit_activity();
+        }
     }
 
     /// Rewrites the member directory when a batch implied it.
@@ -1897,8 +1905,7 @@ impl EngineProcessor {
     /// signed event, which a relay that stored it answers as a duplicate;
     /// otherwise a send swallowed by a socket the old network carried would
     /// wait out its backoff, and hold its circle both ways while it is a
-    /// pending commit (Security Rule 13). A circle the open only seeded
-    /// lists its fanouts once hydrated. In a hold that writes the store
+    /// pending commit (Security Rule 13). In a hold that writes the store
     /// only; returns whether the wake was written.
     async fn wake_retained_sends(&self) -> bool {
         let Ok((sending, mut rx, owed)) = self.hold(DriveMode::FinishOnly).await else {
@@ -1918,6 +1925,7 @@ impl EngineProcessor {
             })
         });
         self.release(rx);
+        self.note_commits(&owed);
         drop(sending);
         let directory = self.take_in(&owed, now_secs()).await;
         self.reconcile(directory).await;
@@ -2007,6 +2015,8 @@ impl EngineProcessor {
         if let Some(complaint) = complaint {
             self.bus.send(LiveSyncEvent::ClockRejected { complaint });
         }
+        // Still inside the pass, which a settle counts.
+        self.note_commits(&owed);
         // A drive has no source event: the local clock, as for the session's
         // open-time advance.
         let directory = self.take_in(&owed, now_secs()).await;
@@ -2290,6 +2300,7 @@ impl EngineProcessor {
         };
         let ordered = order_for_ingest(&mut rx, self.receive_state(), &group, events);
         self.release(rx);
+        self.note_commits(&owed);
         drop(sending);
         let directory = self.take_in(&owed, now_secs()).await;
         self.reconcile(directory).await;
@@ -3706,6 +3717,7 @@ mod tests {
                 fanout: vec![outcome(required, confirmed)],
                 ..AccountDeviceEffects::default()
             };
+            processor.note_commits(&effects);
             assert_eq!(processor.take_in(&effects, now_secs()).await, None);
             assert_eq!(
                 processor.commit_activity_count(),
@@ -3713,6 +3725,41 @@ mod tests {
                 "confirmation required: {required}, confirmed: {confirmed}"
             );
         }
+    }
+
+    /// A hold's commits are stamped before its in-flight count is dropped,
+    /// so a settle that reads the session quiet in between has not missed
+    /// them; what the hold owes is taken in only after.
+    #[test]
+    fn a_hold_stamps_its_commits_before_it_stops_counting_as_in_flight() {
+        let source = include_str!("processor.rs");
+        let production = &source[..source.find("#[cfg(test)]\nmod tests").expect("the tests")];
+        let pieces: Vec<&str> = production.split("drop(sending);").collect();
+        let mut holds = 0;
+        for (before, after) in pieces.iter().zip(&pieces[1..]) {
+            let after = after.trim_start();
+            if [
+                "let directory = self.take_in(",
+                "let mut directory = self.take_in(",
+                "directory = directory.max(self.take_in(",
+            ]
+            .iter()
+            .any(|taking| after.starts_with(taking))
+            {
+                holds += 1;
+                assert!(
+                    before.trim_end().ends_with("self.note_commits(&owed);"),
+                    "a hold takes in what it owes without stamping its commits first"
+                );
+            }
+        }
+        assert_eq!(holds, 5, "the holds that take in what they owe");
+        let take_in = &production[production.find("async fn take_in(").expect("take_in")..];
+        let take_in = &take_in[..take_in.find("\n    }\n").expect("its end")];
+        assert!(
+            !take_in.contains("note_commit"),
+            "take_in stamps commits after the hold stopped counting"
+        );
     }
 
     /// The message id of the send [`fail_a_send`] stores.
