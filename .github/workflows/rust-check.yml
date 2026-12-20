@@ -19,9 +19,9 @@
 # haven-core's suite runs twice per push, on purpose: here (`haven-core-suite`)
 # on floating `stable`, uninstrumented and unscaled — the compiler the release
 # and debug builds use — and in coverage.yml on the pinned toolchain,
-# instrumented, for coverage. The `haven-core` job compiles every test target
-# (`cargo test --no-run`) and runs the doctests, which `cargo llvm-cov` cannot
-# run on stable.
+# instrumented, for coverage. The `haven-core` job runs the doctests, which
+# `cargo llvm-cov` cannot run on stable; the suite job compiles and links every
+# test target and example.
 #
 # `group` splits the jobs between three callers in ci.yml: the E2E lanes wait
 # for `core` (haven-core, rust_builder, e2e tooling, logscan tooling) only —
@@ -42,6 +42,14 @@ on:
         description: "Which jobs run: all | core (haven-core, rust_builder, e2e tooling, logscan tooling) | suite (haven-core suite on stable) | tooling (soak tooling)"
         type: string
         default: all
+    outputs:
+      scanner_sha256:
+        description: >-
+          The digest of the scanner logscan-tooling built, tested and uploaded
+          as `e2e-host-tools` (group core or all). The manifest-driven lanes
+          verify the binary against it: the digest travels outside the
+          artifact it protects.
+        value: ${{ jobs.logscan-tooling.outputs.scanner_sha256 }}
 
 jobs:
   # A misspelt group would skip every job below, and a reusable workflow whose
@@ -50,6 +58,8 @@ jobs:
     name: group input is known
     if: ${{ !contains(fromJSON('["all", "core", "suite", "tooling"]'), inputs.group) }}
     runs-on: ubuntu-latest
+    # One echo. The cap bounds a runner that stalls once it has the job.
+    timeout-minutes: 5
     steps:
       - name: Refuse an unknown group
         env:
@@ -62,21 +72,26 @@ jobs:
     name: haven-core
     if: ${{ inputs.group == 'all' || inputs.group == 'core' }}
     runs-on: ubuntu-latest
+    # A hang otherwise holds the runner to GitHub's six-hour limit. The slowest
+    # of 294 green runs, 2026-11-08..12-17 (run 49730357992), took 35.9 min; 75
+    # is over twice that.
+    timeout-minutes: 75
     defaults:
       run:
         working-directory: haven-core
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           components: rustfmt, clippy
 
       - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: |
             haven-core
@@ -106,11 +121,6 @@ jobs:
       # never compiles either.
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
-
-      # Every test target compiles on the floating toolchain before an E2E lane
-      # starts. The suite runs in haven-core-suite below, which gates nothing.
-      - name: Compile the tests
-        run: cargo test --no-run
 
       # The scan step after the doctests treats an absent scanner as a broken
       # guard (rc 2), never as a skipped scan, so the binary is built before
@@ -186,13 +196,15 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
 
       - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           # Distinct key so this job and haven-core don't fight over a shared
           # snapshot.
@@ -218,6 +230,17 @@ jobs:
           set -o pipefail
           cargo test --tests 2>&1 | tee "${RUNNER_TEMP}/haven-core-suite-cargo-test.log"
 
+      # The three examples (the upgrade-fixture writer and the mixed-version
+      # pair), as plain binaries: `--tests` builds none, and `cargo test
+      # --examples` would build them with cfg(test) instead. With the tests
+      # above this is every unit `cargo test --no-run` builds but the doctests,
+      # which the haven-core job runs. The test profile, as
+      # mixed_version_exchange.sh builds two of them below, so its build finds
+      # them done. Built after a failed test run too, so one run reports both.
+      - name: Build the examples
+        if: ${{ !cancelled() }}
+        run: cargo build --profile test --examples
+
       # The mixed-version exchange (docs/LAUNCH_GATE.md, "Upgrade from the
       # previous release's state"): the previous release's peer, built from
       # its tag, against this build. The newest fixture alone is built, so a
@@ -238,7 +261,7 @@ jobs:
 
       - name: Restore the release peer
         id: release-peers
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/release-peers
           key: ${{ steps.peer-key.outputs.key }}
@@ -251,7 +274,7 @@ jobs:
 
       - name: Keep the release peer for later runs
         if: ${{ github.ref == 'refs/heads/main' && steps.release-peers.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/release-peers
           key: ${{ steps.release-peers.outputs.cache-primary-key }}
@@ -276,21 +299,26 @@ jobs:
     name: rust_builder (FFI surface)
     if: ${{ inputs.group == 'all' || inputs.group == 'core' }}
     runs-on: ubuntu-latest
+    # A hang otherwise holds the runner to GitHub's six-hour limit. The slowest
+    # of 306 green runs, 2026-11-08..12-17 (run 47675803254), took 14.2 min; 30
+    # is over twice that.
+    timeout-minutes: 30
     defaults:
       run:
         working-directory: haven/rust_builder
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           components: rustfmt, clippy
 
       - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           # Distinct cache key so this job and haven-core don't fight
           # over a shared snapshot.
@@ -368,21 +396,26 @@ jobs:
     name: e2e tooling (hermetic relay + wire proxy)
     if: ${{ inputs.group == 'all' || inputs.group == 'core' }}
     runs-on: ubuntu-latest
+    # A hang otherwise holds the runner to GitHub's six-hour limit. The slowest
+    # of 331 green runs, 2026-11-08..12-17 (run 44493910305), took 4.6 min; 20
+    # is over four times that.
+    timeout-minutes: 20
     defaults:
       run:
         working-directory: tooling/e2e/local-relay
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           components: rustfmt, clippy
 
       - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: |
             tooling/e2e/local-relay
@@ -479,21 +512,28 @@ jobs:
     name: logscan tooling (runtime log-privacy scanner)
     if: ${{ inputs.group == 'all' || inputs.group == 'core' }}
     runs-on: ubuntu-latest
+    outputs:
+      scanner_sha256: ${{ steps.publish.outputs.sha256 }}
+    # A hang otherwise holds the runner to GitHub's six-hour limit. The slowest
+    # of 335 green runs, 2026-11-08..12-17 (run 44811957518), took 2.4 min; 15
+    # is six times that.
+    timeout-minutes: 15
     defaults:
       run:
         working-directory: tooling/logscan
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           components: rustfmt, clippy
 
       - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: tooling/logscan
           key: logscan-tooling
@@ -616,6 +656,28 @@ jobs:
           rm -f /tmp/haven-soak/needles/mutation-*.needles.json
           rm -rf "${RUNNER_TEMP}/logscan-mutation"
 
+      # The binary every step above proved, handed to the manifest-driven
+      # Android lanes (e2e-android-lanes.yml) so they scan with it instead of
+      # building their own: only after its tests, self-test and mutation check
+      # passed, and with its digest as a job output, which `lane.sh prepare`
+      # checks before it installs the file. `overwrite: true` for a re-run.
+      - name: Stage the scanner for the lanes
+        id: publish
+        run: |
+          mkdir -p "${RUNNER_TEMP}/e2e-host-tools"
+          install -m 0755 target/release/haven-logscan "${RUNNER_TEMP}/e2e-host-tools/haven-logscan"
+          echo "sha256=$(sha256sum "${RUNNER_TEMP}/e2e-host-tools/haven-logscan" | cut -d' ' -f1)" >> "${GITHUB_OUTPUT}"
+
+      - name: Upload the scanner for the lanes
+        timeout-minutes: 5
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: e2e-host-tools
+          path: ${{ runner.temp }}/e2e-host-tools/haven-logscan
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 3
+
   # ============================================================================
   # soak-tooling — tooling/soak: the Tier-1 soak rig (`haven-soak`).
   #
@@ -658,15 +720,16 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           components: rustfmt, clippy
 
       - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: |
             tooling/soak

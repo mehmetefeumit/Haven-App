@@ -165,7 +165,8 @@
 # "Re-run a job and its dependent jobs in a workflow run"
 # (https://docs.github.com/en/rest/actions/workflow-runs). Dependents exist only
 # for a job something `needs:` — in ci.yml that is `rust`, `rust-tooling`,
-# `guards` and `gradle-deps`, and every job is one of `verdict`'s. Whatever
+# `guards`, `gradle-deps` and `relay-image`, and every job is one of
+# `verdict`'s. Whatever
 # needed them was skipped when they failed, so re-running those too is the
 # correct result rather than collateral. A ci.yml E2E lane's one dependent is
 # `verdict`, which a re-run of the lane must re-judge.
@@ -329,10 +330,10 @@ rerun_attempt_allowed() { [[ "${1:-}" == "1" ]]; }
 readonly -a HOST_BLOCKED_STEPS=(
   'rerun|360|Launch the candidate offline'                   # launch-gate-ios.yml
   'rerun|163|Run the launch gate on the emulator'            # launch-gate-android.yml, API 34 178, API 35 163
-  'rerun|136|Run e2e_combined on the emulator'               # e2e-android.yml, poll 136, live-sync 152
-  'rerun|105|Run the provider-toggle proof on the emulator'  # e2e-location-provider-toggle.yml
-  'rerun|113|Run e2e_profile_sharing on the emulator'        # e2e-profile.yml
-  'rerun|129|Run e2e_profile_ui_photo on the emulator'       # e2e-profile.yml
+  'rerun|141|Run e2e_combined on the emulator'               # e2e-android.yml, poll 141, live-sync 157
+  'rerun|110|Run the provider-toggle proof on the emulator'  # e2e-location-provider-toggle.yml
+  'rerun|118|Run e2e_profile_sharing on the emulator'        # e2e-profile.yml
+  'rerun|134|Run e2e_profile_ui_photo on the emulator'       # e2e-profile.yml
 )
 
 # What installs such a block, as a step spells it: Python regular expressions,
@@ -2150,7 +2151,7 @@ _workflow_fixtures() { # <tmp>
   _mutant launch-gate-ios.yml 's.replace("\n    timeout-minutes: 360\n", "\n    timeout-minutes: 359\n", 1)'
   _w problem "${labels[13]}" "${m}" caps "'Launch the candidate offline' a job cap of 360; the smallest job holding it has 359"
   # shellcheck disable=SC2016 # a workflow expression, not a shell one
-  _mutant e2e-profile.yml 's.replace("\n    timeout-minutes: 113\n", "\n    timeout-minutes: ${{ inputs.cap }}\n", 1)'
+  _mutant e2e-profile.yml 's.replace("\n    timeout-minutes: 118\n", "\n    timeout-minutes: ${{ inputs.cap }}\n", 1)'
   _w problem "${labels[14]}" "${m}" caps "e2e-profile.yml:e2e_profile_android: its job timeout-minutes is not an integer this check can bound"
   # API 34's job is parsed before API 35's (163): below it, it must win.
   _mutant launch-gate-android.yml 's.replace("\n    timeout-minutes: 178\n", "\n    timeout-minutes: 150\n", 1)'

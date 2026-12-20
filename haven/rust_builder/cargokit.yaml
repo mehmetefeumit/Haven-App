@@ -3,21 +3,27 @@
 # SQLCipher logger and tracer flags (Security Rule 15) are passed here as well.
 # scripts/ci/check_sqlcipher_logger_omitted.sh keeps this value equal to the
 # root config's and probes every built artifact for it.
+#
+# `--locked`: the library is built from exactly the Cargo.lock the dependency
+# audit judges, or not at all (scripts/ci/dependency_audit.py checks it).
 cargo:
   debug:
     extra_flags:
+      - --locked
       - --config
       - env.LIBSQLITE3_FLAGS.value="-DSQLCIPHER_OMIT_LOG -DSQLCIPHER_OMIT_DEFAULT_LOGGING -DSQLITE_OMIT_TRACE"
       - --config
       - env.LIBSQLITE3_FLAGS.force=true
   profile:
     extra_flags:
+      - --locked
       - --config
       - env.LIBSQLITE3_FLAGS.value="-DSQLCIPHER_OMIT_LOG -DSQLCIPHER_OMIT_DEFAULT_LOGGING -DSQLITE_OMIT_TRACE"
       - --config
       - env.LIBSQLITE3_FLAGS.force=true
   release:
     extra_flags:
+      - --locked
       - --config
       - env.LIBSQLITE3_FLAGS.value="-DSQLCIPHER_OMIT_LOG -DSQLCIPHER_OMIT_DEFAULT_LOGGING -DSQLITE_OMIT_TRACE"
       - --config

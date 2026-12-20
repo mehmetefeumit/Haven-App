@@ -2,7 +2,7 @@
 # CI gate: localization (l10n) consistency for the Haven Flutter app.
 #
 # This is the authoritative, zero-extra-dependency translation gate (the
-# optional AI review in l10n-check.yml is advisory). It:
+# optional AI review in l10n-ai-review.yml is advisory). It:
 #
 #   1. regenerates the gen-l10n sources and fails if any template message is
 #      untranslated in a shipped locale (build/untranslated.json non-empty);

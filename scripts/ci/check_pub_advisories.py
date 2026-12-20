@@ -11,6 +11,10 @@ Usage:
 
 Exit: 0 none affected, 1 an affected package, 2 cannot vouch (unreadable
 lockfile, the database could not be read or answered nothing).
+
+CI runs it through dependency_audit.py, which imports read_packages,
+fetch_checked and findings so that every lockfile of both trees a change is
+judged on reads one fetch of the database.
 """
 
 import json
@@ -99,23 +103,39 @@ def fetch_all():
     return advisories
 
 
-def check(lock_path, fetch):
+def read_packages(lock_path):
+    """The lockfile's hosted packages, or None (said on stderr) when there is nothing to judge."""
     try:
         with open(lock_path, encoding="utf-8") as f:
             packages = hosted_packages(f.read())
     except OSError:
         print("check_pub_advisories: cannot read " + lock_path, file=sys.stderr)
-        return 2
+        return None
     if not packages:
         print("check_pub_advisories: no hosted package in " + lock_path, file=sys.stderr)
-        return 2
+        return None
+    return packages
+
+
+def fetch_checked(fetch):
+    """Every pub advisory, or None (said on stderr) when the database gave no verdict."""
     try:
         advisories = fetch()
     except Exception as e:  # noqa: BLE001 - any failure to read the database means no verdict
         print("check_pub_advisories: advisory database unreadable (" + type(e).__name__ + ")", file=sys.stderr)
-        return 2
+        return None
     if not advisories:
         print("check_pub_advisories: the advisory database answered no pub advisory", file=sys.stderr)
+        return None
+    return advisories
+
+
+def check(lock_path, fetch):
+    packages = read_packages(lock_path)
+    if packages is None:
+        return 2
+    advisories = fetch_checked(fetch)
+    if advisories is None:
         return 2
     try:
         hits = findings(packages, advisories)

@@ -1,0 +1,82 @@
+# The exceptions to run_guards.sh's discovery. Every scripts/ci/check_*.sh is
+# an enforcing row and every script that mentions `--self-test` is a
+# self-test row with no line here; a line here is a departure from that, and
+# says why where the reason is not the directive itself.
+#
+#   enforce-args <path> <args…>         the enforcing run takes arguments
+#   enforce-cmd <path> <wrapper>        the enforcing run is a wrapper
+#   enforce-elsewhere <path> <wf.yml>   enforced by another workflow, which must run it
+#                                       in a step that can fail its job
+#   advisory-elsewhere <path> <wf.yml>  run by another workflow that does not gate
+#   local-only <path> <reason>          run by hand; no workflow runs it
+#   self-test-elsewhere <path> <wf.yml> its self-test runs in another workflow, which must run it
+#   no-self-test <path> <reason>        a check with no fixtures
+#   not-a-self-test <path> <reason>     mentions the flag, has no self-test
+#   timeout <row> <seconds>             the row's cap; the default is 600
+#   network <row>                       needs the network: not in --fast
+#   serial <row>                        must not run beside another row
+#   retired <row> <reason>              a row the baseline had and this tree does not
+#   changed <row> <reason>              a row the baseline ran another way (kind or command)
+#
+# A row is the path for an enforcing run, `<path>:self-test` for a self-test.
+
+enforce-args scripts/ci/check_no_google_services.sh --static
+enforce-args scripts/ci/check_vendored_current.sh --static
+enforce-args scripts/ci/check_coverage_floors.sh --lint
+enforce-args tooling/e2e/ci/app-install-lib.sh --check-installs
+enforce-args tooling/e2e/ci/drive-log-lib.sh --check-manifest
+
+# The ratchet compares the manifest with the run's baseline commit, fetched.
+enforce-cmd scripts/ci/check_privacy_invariants.sh scripts/ci/privacy_invariants_ratchet.sh
+network scripts/ci/check_privacy_invariants.sh
+
+# Each needs a toolchain, a build output, a secret or an event this job does not have.
+enforce-elsewhere scripts/ci/check_apk_loadable.sh launch-gate-android.yml
+enforce-elsewhere scripts/ci/check_apk_resume_wiring.sh launch-gate-android.yml
+enforce-elsewhere scripts/ci/dependency_audit.py audit.yml
+enforce-elsewhere scripts/ci/check_ios_app_loadable.sh launch-gate-ios.yml
+enforce-elsewhere scripts/ci/check_ios_app_sdk.sh build-check.yml
+enforce-elsewhere scripts/ci/check_l10n_parity.sh flutter-check.yml
+enforce-elsewhere scripts/ci/check_lcov_aggregate.sh coverage.yml
+enforce-elsewhere scripts/ci/check_manifest_author_diff.sh privacy-manifest-author.yml
+enforce-elsewhere scripts/ci/check_no_undeclared_skips.sh coverage.yml
+enforce-elsewhere scripts/ci/check_upgrade_fixture_present.sh release-build.yml
+enforce-elsewhere scripts/ci/mixed_version_exchange.sh rust-check.yml
+enforce-elsewhere scripts/ci/rerun_runner_losses.sh rerun-runner-losses.yml
+enforce-elsewhere scripts/ci/report_manifest_author_failure.sh privacy-manifest-author.yml
+
+# Re-checks the AI review's citations; that review never gates a merge.
+advisory-elsewhere scripts/ci/check_ai_finding_anchors.sh privacy-invariants-ai-review.yml
+
+local-only scripts/ci/check_coverage.sh the local mirror of coverage.yml, run on demand
+
+self-test-elsewhere scripts/ci/sync_cargo_lockfiles.sh rust-check.yml
+
+# Checks that have no fixtures. Writing them is not part of moving to the registry.
+no-self-test scripts/ci/check_clock_skew_policy_parity.sh none written; recorded as found, 2026-12-18
+no-self-test scripts/ci/check_internet_permission.sh none written; recorded as found, 2026-12-18
+no-self-test scripts/ci/check_l10n_parity.sh none written; recorded as found, 2026-12-18
+no-self-test scripts/ci/check_liveness_port_single_owner.sh none written; recorded as found, 2026-12-18
+no-self-test scripts/ci/check_locale_privacy.sh none written; recorded as found, 2026-12-18
+no-self-test scripts/ci/check_no_committed_secrets.sh none written; recorded as found, 2026-12-18
+no-self-test scripts/ci/check_no_event_timestamp_cursor_advance.sh none written; recorded as found, 2026-12-18
+no-self-test scripts/ci/check_no_exporter_label_override.sh none written; recorded as found, 2026-12-18
+no-self-test scripts/ci/check_no_tile_cache_secrets.sh none written; recorded as found, 2026-12-18
+no-self-test scripts/ci/check_profile_override_single_site.sh none written; recorded as found, 2026-12-18
+no-self-test scripts/ci/check_release_version_stamp.sh none written; recorded as found, 2026-12-18
+no-self-test scripts/ci/check_session_busy_marker_not_routed.sh none written; recorded as found, 2026-12-18
+no-self-test scripts/ci/check_tile_provider.sh none written; recorded as found, 2026-12-18
+
+not-a-self-test scripts/ci/run_source_guards.sh names the flag in its header only
+not-a-self-test tooling/e2e/ci/guest-net-lib.sh names the runners' self-tests in its header only
+not-a-self-test scripts/ci/check_coverage.sh runs other scripts' self-tests; has none of its own
+
+# The old steps' caps (12 and 8 minutes).
+timeout tooling/e2e/ci/run-launch-gate-android.sh:self-test 720
+timeout tooling/e2e/ci/run-photo-ui-scenario.sh:self-test 480
+
+# Moved, not dropped: the same step in the job that runs flutter analyze.
+changed scripts/ci/check_l10n_parity.sh l10n-check.yml merged into flutter-check.yml, 2026-12-19
+retired scripts/ci/check_audit_ignores_live.sh folded into dependency_audit.py (owner decision D1), its fixtures with it, 2026-12-19
+retired scripts/ci/check_audit_ignores_live.sh:self-test folded into dependency_audit.py's self-test, 2026-12-19
+retired scripts/ci/check_pub_advisories.py its enforcing run is dependency_audit.py's in audit.yml, which imports it, 2026-12-19

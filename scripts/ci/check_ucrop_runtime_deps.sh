@@ -2,14 +2,14 @@
 # CI guard: the crop editor's AndroidX classes are Haven's own dependencies,
 # and the start-up initializers that ship are a decision, not a side effect.
 #
-# uCrop 2.2.11 (image_cropper 12.2.1's crop editor, from JitPack) publishes a
+# uCrop 2.2.11 (image_cropper 14.0.0's crop editor, from JitPack) publishes a
 # POM that declares NO dependencies. The AppCompat, Transition and
 # ExifInterface classes its activity loads reached the APK only through other
 # plugins' graphs (shared_preferences_android -> androidx.preference), so a
 # plugin bump that dropped them would kill the process the moment the editor
 # opened (hnvn/flutter_image_cropper#573: NoClassDefFoundError
-# AppCompatActivity). haven/android/app/build.gradle.kts declares them at the
-# versions uCrop 2.2.11 is built against.
+# AppCompatActivity). haven/android/app/build.gradle.kts declares them at no
+# lower than the versions uCrop 2.2.11 is built against.
 #
 # AppCompat brings emoji2, whose EmojiCompatInitializer asks the system font
 # provider for the emoji font at every cold start — a cross-app request naming

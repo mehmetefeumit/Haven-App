@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "why": "One row per Android emulator lane that runs through tooling/e2e/ci/lane.sh and the manifest-driven lane workflow (docs/CI_RESTRUCTURE_PLAN.md Appendix A). JSON has no comments, so each row carries its own `why`. Caps are derived by `lane.sh plan`, never typed. While a lane's old workflow still runs beside its row, the two must stay equal: the row's env, target, runner, deadline and emulator options are the old job's, verbatim.",
+  "lanes": [
+    {
+      "id": "clock-skew",
+      "platform": "android",
+      "why": "a +/-6 h device clock jump is classified, surfaced and does not kill sharing (B8)",
+      "env": {
+        "HAVEN_E2E_RELAY": "ws://10.0.2.2:7777",
+        "HAVEN_LIVE_SYNC": "false"
+      },
+      "apks": [
+        {"target": "integration_test/b8_clock_skew_test.dart"}
+      ],
+      "device": {"api": 34, "image": "google_apis", "memory_mb": 6144},
+      "infra": ["strfry"],
+      "drive": [
+        {"argv": ["tooling/e2e/ci/run-b8-clock-skew.sh", "{apk:b8_clock_skew_test}", "integration_test/b8_clock_skew_test.dart"]}
+      ],
+      "deadline_min": 31,
+      "uncapped_min": 3.1,
+      "uncapped_measured": "33 runs, worst 31507917222",
+      "logscan_profile": "host",
+      "logs": ["/tmp/b8-logs"],
+      "oracles": [],
+      "diag": ["base", "clock"],
+      "caller": "e2e-android",
+      "release_gate": false,
+      "nightly": false
+    }
+  ]
+}

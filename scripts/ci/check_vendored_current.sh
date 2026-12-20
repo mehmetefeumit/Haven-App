@@ -9,8 +9,13 @@
 # its patch record and pubspec.lock name the same version.
 #
 # Usage:
-#   check_vendored_current.sh             pub.dev over HTTPS (audit.yml)
-#   check_vendored_current.sh --static    versions agree, no network (repo-guards)
+#   check_vendored_current.sh --latest <root>...  pub.dev over HTTPS, one answer per
+#                                                 package judging every tree named
+#                                                 (dependency_audit.py: the change
+#                                                 and its base); a tree without the
+#                                                 package is skipped, since --static
+#                                                 holds the list to this tree
+#   check_vendored_current.sh --static            versions agree, no network (repo-guards)
 #   check_vendored_current.sh --self-test
 #
 # Exit: 0 current, 1 behind upstream or versions disagree, 2 cannot vouch.
@@ -44,20 +49,28 @@ check_static() {
   return "${rc}"
 }
 
-# check_latest <root> <fetch-command...> — the command prints pub.dev's JSON for
-# the package named by $PKG.
+# check_latest <fetch-command> <root>... — the command prints pub.dev's JSON for
+# the package named by $PKG; each package is asked once and every root judged
+# against that one answer.
 check_latest() {
-  local root="$1" rc=0 p v latest json; shift
+  local fetch="$1" rc=0 p v latest json root; shift
   for p in "${VENDORED[@]}"; do
-    v="$(vendored_version "${root}" "${p}")"
-    json="$(PKG="${p}" "$@")" || { echo "check_vendored_current: could not reach pub.dev for ${p}" >&2; return 2; }
+    json="$(PKG="${p}" "${fetch}")" || { echo "check_vendored_current: could not reach pub.dev for ${p}" >&2; return 2; }
     latest="$(python3 -I -c 'import json,sys; print(json.load(sys.stdin)["latest"]["version"])' <<<"${json}" 2>/dev/null)" \
       || { echo "check_vendored_current: pub.dev answered no latest version for ${p}" >&2; return 2; }
-    if [[ "${latest}" == "${v}" ]]; then
-      echo "ok ${p} ${v} is the latest release"
-    else
-      echo "FAIL ${p}: vendored ${v}, pub.dev's latest is ${latest} — upgrade third_party/${p} (HAVEN_PATCH.md, Upgrading)"; rc=1
-    fi
+    for root in "$@"; do
+      if [[ ! -e "${root}/third_party/${p}" ]]; then
+        echo "skip ${root} ${p}: not vendored in this tree"
+        continue
+      fi
+      v="$(vendored_version "${root}" "${p}" 2>/dev/null || true)"
+      [[ -n "${v}" ]] || { echo "check_vendored_current: no version in ${root}/third_party/${p}/pubspec.yaml" >&2; return 2; }
+      if [[ "${latest}" == "${v}" ]]; then
+        echo "ok ${root} ${p} ${v} is the latest release"
+      else
+        echo "FAIL ${root} ${p}: vendored ${v}, pub.dev's latest is ${latest} — upgrade third_party/${p} (HAVEN_PATCH.md, Upgrading)"; rc=1
+      fi
+    done
   done
   return "${rc}"
 }
@@ -80,15 +93,35 @@ self_test() {
   cp "${REPO_ROOT}/haven/pubspec.lock" "${tmp}/repo/haven/"
   cp -R "${REPO_ROOT}/third_party/geolocator_android" "${tmp}/repo/third_party/"
   v="$(vendored_version "${tmp}/repo" geolocator_android)"
-  _answer() { printf '{"name":"%s","latest":{"version":"%s"}}' "${PKG}" "${ANSWER}"; }
+  _answer() { echo x >>"${tmp}/asked"; printf '{"name":"%s","latest":{"version":"%s"}}' "${PKG}" "${ANSWER}"; }
   _refuse() { return 7; }
   _garbage() { printf 'not json'; }
 
   expect "--static passes on this tree" 0 check_static "${tmp}/repo"
-  ANSWER="${v}" expect "the latest release passes" 0 check_latest "${tmp}/repo" _answer
-  ANSWER="99.0.0" expect "a newer upstream release fails" 1 check_latest "${tmp}/repo" _answer
-  expect "an unreachable pub.dev is refused" 2 check_latest "${tmp}/repo" _refuse
-  expect "an answer with no version is refused" 2 check_latest "${tmp}/repo" _garbage
+  ANSWER="${v}" expect "the latest release passes" 0 check_latest _answer "${tmp}/repo"
+  ANSWER="99.0.0" expect "a newer upstream release fails" 1 check_latest _answer "${tmp}/repo"
+  expect "an unreachable pub.dev is refused" 2 check_latest _refuse "${tmp}/repo"
+  expect "an answer with no version is refused" 2 check_latest _garbage "${tmp}/repo"
+
+  # Two trees, one answer: a change and its base are judged by the same reply,
+  # and each verdict line names its tree.
+  mkdir -p "${tmp}/bare/haven"
+  cp -R "${tmp}/repo" "${tmp}/older"
+  sed -i "s/^version: ${v}$/version: 0.0.1/" "${tmp}/older/third_party/geolocator_android/pubspec.yaml"
+  rm -f "${tmp}/asked"
+  ANSWER="${v}" expect "each tree is judged against one answer" 1 check_latest _answer "${tmp}/repo" "${tmp}/older"
+  if [[ "$(wc -l <"${tmp}/asked")" -eq 1 ]] \
+    && grep -qx "ok ${tmp}/repo geolocator_android ${v} is the latest release" "${tmp}/out" \
+    && grep -q "^FAIL ${tmp}/older geolocator_android: vendored 0.0.1, pub.dev's latest is ${v} " "${tmp}/out"; then
+    echo "  ok   pub.dev is asked once, and each line names its tree"
+  else
+    echo "  FAIL pub.dev is asked once, and each line names its tree"; sed 's/^/       /' "${tmp}/out"; fails=$((fails + 1))
+  fi
+  ANSWER="${v}" expect "a tree that vendors nothing is skipped" 0 check_latest _answer "${tmp}/bare"
+  grep -qx "skip ${tmp}/bare geolocator_android: not vendored in this tree" "${tmp}/out" \
+    || { echo "  FAIL the skip names the tree"; fails=$((fails + 1)); }
+  mkdir -p "${tmp}/noversion/third_party/geolocator_android"
+  ANSWER="${v}" expect "a copy with no version is refused" 2 check_latest _answer "${tmp}/noversion"
 
   cp -R "${tmp}/repo" "${tmp}/m1"
   sed -i "s/^# geolocator_android ${v}, patched for Haven$/# geolocator_android 0.0.1, patched for Haven/" \
@@ -105,6 +138,6 @@ self_test() {
 case "${1:-}" in
   --self-test) self_test ;;
   --static) check_static "${REPO_ROOT}" ;;
-  '') check_static "${REPO_ROOT}" && check_latest "${REPO_ROOT}" fetch_pub ;;
-  *) echo "usage: $0 [--static | --self-test]" >&2; exit 2 ;;
+  --latest) shift; (( $# > 0 )) || { echo "usage: $0 --latest <root>..." >&2; exit 2; }; check_latest fetch_pub "$@" ;;
+  *) echo "usage: $0 --static | --latest <root>... | --self-test" >&2; exit 2 ;;
 esac

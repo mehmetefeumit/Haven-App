@@ -160,7 +160,7 @@ tokio-tungstenite = { version = "0.28", optional = true, default-features = fals
 # combining-mark detection for the search fold, grapheme-cluster segmentation
 # for the display sanitizer's length cap.
 #
-# `unicode-normalization` already resolves at 0.1.25 through `nostr`
+# `unicode-normalization` already resolves through `nostr`
 # (`cargo tree -i unicode-normalization`), so naming it here unifies rather than
 # widening the dependency graph — same posture as `hmac` / `async-trait`.
 #
@@ -175,7 +175,7 @@ tokio-tungstenite = { version = "0.28", optional = true, default-features = fals
 # `unicode-normalization` nor `std` segments.
 #
 # General categories are deliberately NOT taken from a crate: see
-# `src/directory/format_chars.rs` for why the `Cf` table is spelled out.
+# `src/directory/invisible.rs` for why the `Cf` table is spelled out.
 unicode-normalization = "0.1"
 unicode-segmentation = "1.12"
 
@@ -234,7 +234,7 @@ tempfile = "3.10"
 # EXIF parser — used ONLY in avatar tests to assert that the re-encode
 # pipeline structurally strips all EXIF/GPS metadata (and as a positive
 # control that the crafted test input *does* carry EXIF before stripping).
-kamadak-exif = "0.5"
+kamadak-exif = "0.6"
 # `#[tokio::test]` (the lib's tokio omits `macros`) + a publisher `Client` for
 # the live-sync engine integration test. `net`/`io-util` are for the catch-up
 # tests' TCP front doors (`ColdFirstConnect`): both reach the test binary anyway
