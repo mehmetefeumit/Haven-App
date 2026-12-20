@@ -51,12 +51,13 @@ silence the advisory's return.
   `haven-core`, `haven/rust_builder` and `tooling/soak`; the audit reaches it
   only since it judges git-sourced crates (2026-12-20). No compatible release
   fixes it: MDK v0.10.4 needs `rusqlite ^0.40.1`, MDK v0.21.0 still uses this
-  rev, and crates.io's 0.39.x needs rusqlite 0.41 and carries SQLite 3.53.4
-  (RUSTSEC-2026-0502). It is ignored in `audit.toml` (owner decision
+  rev, and crates.io's 0.39.x needs rusqlite 0.41 and builds SQLCipher on
+  SQLite 3.53.4 (`sqlcipher-src` 419.0.6, RUSTSEC-2026-0502). It is ignored in `audit.toml` (owner decision
   2026-12-20). Only a party that can write Haven's private data directory can
   plant such a file: nothing a relay or peer sends becomes a file, Android
   excludes the directory from backup and transfer, and on iOS the one writer
-  short of root is a tampered same-device backup restore (IOS-BACKUP). Every
+  short of root is a tampered backup restored onto a device, this one or
+  another (IOS-BACKUP: the directory is backed up, its keys stay on the device). Every
   keyed open checks each page's HMAC, held in the page's last 64 bytes, before
   using it, so a short frame wipes the page and stale memory never reaches a
   query. The residual is the one unkeyed open,

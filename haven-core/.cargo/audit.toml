@@ -80,7 +80,8 @@ ignore = [
   # only. Nothing a relay or peer sends becomes a file; Android excludes the
   # directory from backup and device transfer (check_android_no_backup.sh); iOS
   # has no App Group or file sharing, so the one writer short of root is a
-  # tampered backup restored onto the same device (IOS-BACKUP).
+  # tampered backup restored onto a device, this one or another (IOS-BACKUP:
+  # the data directory is backed up; only its keys stay on this device).
   # Risk: none through the keyed opens of session-v2.sqlite, circles-v2.db and
   # tiles-v2.db. SQLCipher checks each page's HMAC, held in the page's last 64
   # bytes, before using any byte of it (on by default; neither Haven nor MDK

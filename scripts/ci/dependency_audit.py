@@ -236,7 +236,7 @@ def report_of(run, lock, label, cwd, ignores, yanked=True):
 
 GIT_SOURCE = "git+"
 # A fork's version may not show a fix it carries, or may claim one it lacks.
-GIT_NOTE = "git source, matched by name and version: "
+GIT_NOTE = " (git source, matched by name and version)"
 
 
 def git_copy(lock, d):
@@ -299,13 +299,13 @@ def cargo_findings(tree, rels, run):
             for v in vulns:
                 a = v["advisory"]
                 found.append(finding("cargo", rel, a["id"], v["package"]["name"], v["package"]["version"],
-                                     GIT_NOTE * bool(v.get("git")) + "vulnerability: " + (a.get("title") or "")))
+                                     "vulnerability: " + (a.get("title") or "") + GIT_NOTE * bool(v.get("git"))))
             for kind, items in warnings.items():
                 for w in items:
                     a = w.get("advisory")
                     found.append(finding("cargo", rel, a["id"] if a else kind, w["package"]["name"],
-                                         w["package"]["version"], GIT_NOTE * bool(w.get("git"))
-                                         + kind + (": " + (a.get("title") or "") if a else "")))
+                                         w["package"]["version"], kind + (": " + (a.get("title") or "") if a else "")
+                                         + GIT_NOTE * bool(w.get("git"))))
             # From an empty directory no audit.toml applies: what the ignores must still match.
             ids = advisory_ids(*reports(run, lock, rel + " (no ignores)", bare, []))
             seen |= ids
