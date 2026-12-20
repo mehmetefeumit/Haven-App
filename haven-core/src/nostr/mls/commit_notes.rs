@@ -1,30 +1,28 @@
-//! What Haven keeps, per circle, about a commit under a durable fanout that
-//! the fanout record itself has no place for.
+//! What Haven keeps, per circle, about its changes that MDK's own records
+//! have no place for.
 //!
-//! Three things, each read long after the call that wrote it and possibly in
-//! another process:
+//! Each is read long after the call that wrote it and possibly in another
+//! process:
 //!
-//! * whether the circle's recorded pending commit is KNOWN to remove nobody.
-//!   Only such a commit may be undone when no relay could be reached for a
-//!   day ([`crate::relay::fanout::FANOUT_BOUND_MS`]): undoing a removal would
-//!   let the circle's queued locations go out to the member the user had just
-//!   removed. The mark is cleared before every commit's record is written and
-//!   set after it, so whatever a kill leaves reads as "may remove a member";
+//! * whether the circle's pending commit, staged by a version whose records
+//!   did not name the change, is KNOWN to remove nobody: what an undone one
+//!   is told as. Whatever cannot be read says "may remove a member";
 //! * what became of a change while nobody was waiting for the answer
 //!   ([`ChangeNote`]), until it is acknowledged — and, beside those, what the
 //!   engine holds of the circle's traffic that it has not read
 //!   ([`ChangeNote::UnreadChange`], [`ChangeNote::UnreadLocation`]), for as
 //!   long as it holds it;
-//! * how long the circle waits before the engine's own commit — the eviction
-//!   of a member who left — is staged again after the fanout driver rolled
-//!   one back ([`RestageWait`]). Kept durably so that a run of short
-//!   sessions does not each stage and send a commit every relay has just
-//!   refused.
+//! * the changes the user asked for that are not yet made, by the commit or
+//!   queued change that carries each, with whom each removes
+//!   ([`CommitNotes::keep_asked_change`]): MDK forgets whom a removal named
+//!   when it undoes it, and the circle is held for them all the same;
+//! * which Welcomes of the circle every relay of their invitee refused as too
+//!   large, so that is told once for each ([`ChangeNote::WelcomeTooLarge`]).
 //!
-//! And one thing that names somebody: who a removal the user asked for named,
-//! when it was set aside unmade ([`CommitNotes::keep_removal_targets`]) —
-//! member ids, at rest in this store only, for as long as the note that says
-//! so stands.
+//! And one thing more that names somebody: who a removal the user asked for
+//! named, when it was set aside unmade
+//! ([`CommitNotes::keep_removal_targets`]) — member ids, at rest in this
+//! store only, for as long as the note that says so stands.
 //!
 //! Nothing here is ever logged, and an implementation never logs a circle or
 //! a member.
@@ -139,16 +137,18 @@ pub enum ChangeNote {
     /// left, whatever becomes of the other: nothing in Haven can tell when
     /// the engine routes both again.
     RoutingCollision,
-    /// An invite that waited in the engine's queue was taken out of it
-    /// unsent: a Welcome it carries is larger than a relay takes
-    /// ([`crate::relay::RELAY_EVENT_CAP`]), so the circle has no room for
-    /// everyone it would add. Nobody was added and nothing was sent. Kept
-    /// until the user has been shown it.
+    /// A change was undone before anything of it was sent: an event it
+    /// carries is larger than its relays take, so the circle has no room for
+    /// it — an invite's Welcome, or the commit itself. Nobody was added and
+    /// nothing was sent. Kept until the user has been shown it.
     CircleFull,
+    /// An invitation to the circle reached none of its invitee's inbox
+    /// relays: every one of them refused it as too large. Sending it again
+    /// cannot help; the invitee has to receive invitations on a relay that
+    /// takes larger events. Said once for each Welcome, and kept until the
+    /// user has been shown it.
+    WelcomeTooLarge,
 }
-
-/// The notes that say what the engine holds unread.
-pub(super) const UNREAD: [ChangeNote; 2] = [ChangeNote::UnreadChange, ChangeNote::UnreadLocation];
 
 /// The notes that say what IS rather than what happened: Haven clears each
 /// where it stops being so, and none is acknowledged away.
@@ -161,7 +161,7 @@ pub(super) const LEVELS: [ChangeNote; 4] = [
 
 impl ChangeNote {
     /// Every note, in the order a reader is handed them.
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 16] = [
         Self::RemovalUndone,
         Self::ChangeUndone,
         Self::MayBeOutOfStep,
@@ -177,6 +177,7 @@ impl ChangeNote {
         Self::WelcomeOwed,
         Self::RoutingCollision,
         Self::CircleFull,
+        Self::WelcomeTooLarge,
     ];
 
     /// The note's bit in a circle's stored set.
@@ -198,6 +199,7 @@ impl ChangeNote {
             Self::WelcomeOwed => 4096,
             Self::RoutingCollision => 8192,
             Self::CircleFull => 16384,
+            Self::WelcomeTooLarge => 32768,
         }
     }
 
@@ -222,6 +224,11 @@ pub struct ChangeNotice {
     /// member — a note written again while it stands is none; `None` when
     /// the read failed, which no acknowledgement can match.
     seen: Option<u64>,
+    /// The notes read from this store, which its acknowledgement drops.
+    kept: u16,
+    /// The commits of MDK's not-delivered records read beside them, which
+    /// their acknowledgement deletes.
+    undelivered: Vec<MessageId>,
 }
 
 /// The notes alone: the write count is the circle's activity.
@@ -240,7 +247,25 @@ impl ChangeNotice {
         Self {
             notes: ChangeNote::of(bits),
             seen,
+            kept: bits,
+            undelivered: Vec::new(),
         }
+    }
+
+    /// Adds what MDK's not-delivered record of `commit` is told as.
+    pub fn add_undelivered(&mut self, commit: MessageId, note: ChangeNote) {
+        self.undelivered.push(commit);
+        if !self.notes.contains(&note) {
+            self.notes.push(note);
+            self.notes
+                .sort_by_key(|note| ChangeNote::ALL.iter().position(|all| all == note));
+        }
+    }
+
+    /// The commits of MDK's records the notice read.
+    #[must_use]
+    pub fn undelivered(&self) -> &[MessageId] {
+        &self.undelivered
     }
 
     /// The writes the read saw.
@@ -253,18 +278,21 @@ impl ChangeNotice {
     /// which end when what they say does.
     #[must_use]
     pub fn dropped_bits(&self) -> u16 {
-        self.notes
+        LEVELS
             .iter()
-            .filter(|note| !LEVELS.contains(note))
-            .fold(0, |bits, note| bits | note.bit())
+            .fold(self.kept, |bits, level| bits & !level.bit())
     }
 }
 
 /// How long a circle waits before the engine's own commit is staged again.
+///
+/// As a store written by an earlier version keeps it: nothing writes one
+/// now, MDK schedules its own commits, and the first epoch the circle moves
+/// to ends it.
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub struct RestageWait {
-    /// How many commits of the circle the fanout driver has rolled back in a
-    /// row. A magnitude kept to double the wait; never logged.
+    /// How many commits of the circle were rolled back in a row. A magnitude
+    /// kept to double the wait; never logged.
     pub rollbacks: u32,
     /// The instant before which none is staged again, in the fanout clock's
     /// milliseconds. Never logged.
@@ -293,9 +321,8 @@ pub struct KeptTarget {
     pub asks: u32,
 }
 
-/// Where a circle's commit notes are kept. Durable when the session was
-/// opened with a store (`SessionManager::new_with_notes`), as a
-/// `CircleManager`'s is.
+/// Where a circle's commit notes are kept: durable behind a
+/// `CircleManager`, in memory behind a session opened with none.
 ///
 /// The same store keeps what Haven takes over of a circle's parked input
 /// ([`KeptInput`]): the note that says input is waiting is written before
@@ -503,6 +530,47 @@ pub trait CommitNotes: KeptInput {
     /// Takes the record of the dropped removal by `commit` away, answering
     /// whether there was one; `None` when that cannot be read.
     fn take_dropped_removal(&self, group_id: &GroupId, commit: &MessageId) -> Option<bool>;
+
+    /// Keeps a change the user asked for that is not yet made, by `asked` —
+    /// the commit that carries it (its event's id, the one MDK's
+    /// not-delivered record names), or the queued change MDK will make it
+    /// from — with the members it removes, none for any other change.
+    /// Written again for the same `asked`, it replaces what was kept.
+    /// Returns whether the write landed.
+    fn keep_asked_change(
+        &self,
+        group_id: &GroupId,
+        asked: &MessageId,
+        removes: &[MemberId],
+    ) -> bool;
+
+    /// The changes kept for the circle by [`Self::keep_asked_change`];
+    /// `None` when that cannot be read.
+    fn asked_changes(&self, group_id: &GroupId) -> Option<Vec<AskedChange>>;
+
+    /// Forgets the change kept as `asked`: it was made, undone or dropped.
+    fn forget_asked_change(&self, group_id: &GroupId, asked: &MessageId);
+
+    /// Records that every inbox relay refused the circle's Welcome `welcome`
+    /// as too large. `Some(true)` the first time, `Some(false)` once it is
+    /// recorded, `None` when the write did not land.
+    fn mark_welcome_too_large(&self, group_id: &GroupId, welcome: &MessageId) -> Option<bool>;
+
+    /// Whether [`Self::mark_welcome_too_large`] recorded `welcome`; `None`
+    /// when that cannot be read.
+    fn welcome_too_large(&self, group_id: &GroupId, welcome: &MessageId) -> Option<bool>;
+}
+
+/// A change the user asked for that is not yet made
+/// ([`CommitNotes::keep_asked_change`]).
+///
+/// No `Debug`: it carries a commit id and member ids (Security Rule 15).
+#[derive(Clone, PartialEq, Eq)]
+pub struct AskedChange {
+    /// The commit that carries it, or the queued change it is made from.
+    pub asked: MessageId,
+    /// Whom it removes; empty for a change that removes nobody.
+    pub removes: Vec<MemberId>,
 }
 
 /// A Welcome's kept route: its invitee's inbox relays, and the `not_after`
@@ -528,6 +596,8 @@ struct Kept {
     restage: Option<RestageWait>,
     removal_targets: Vec<(KeptTarget, TakenOut)>,
     welcome_routes: HashMap<String, KeptWelcomeRoute>,
+    asked: Vec<AskedChange>,
+    welcomes_too_large: Vec<MessageId>,
     /// Writes that raised a note or held a member ([`ChangeNotice`]).
     writes: u64,
 }
@@ -617,6 +687,56 @@ impl CommitNotes for InMemoryCommitNotes {
         }
         drop(held);
         true
+    }
+
+    fn keep_asked_change(
+        &self,
+        group_id: &GroupId,
+        asked: &MessageId,
+        removes: &[MemberId],
+    ) -> bool {
+        let mut held = self.held();
+        let kept = held.entry(group_id.clone()).or_default();
+        kept.asked.retain(|change| change.asked != *asked);
+        kept.asked.push(AskedChange {
+            asked: asked.clone(),
+            removes: removes.to_vec(),
+        });
+        drop(held);
+        true
+    }
+
+    fn asked_changes(&self, group_id: &GroupId) -> Option<Vec<AskedChange>> {
+        Some(
+            self.held()
+                .get(group_id)
+                .map_or_else(Vec::new, |kept| kept.asked.clone()),
+        )
+    }
+
+    fn forget_asked_change(&self, group_id: &GroupId, asked: &MessageId) {
+        if let Some(kept) = self.held().get_mut(group_id) {
+            kept.asked.retain(|change| change.asked != *asked);
+        }
+    }
+
+    fn mark_welcome_too_large(&self, group_id: &GroupId, welcome: &MessageId) -> Option<bool> {
+        let mut held = self.held();
+        let kept = held.entry(group_id.clone()).or_default();
+        let first = !kept.welcomes_too_large.contains(welcome);
+        if first {
+            kept.welcomes_too_large.push(welcome.clone());
+        }
+        drop(held);
+        Some(first)
+    }
+
+    fn welcome_too_large(&self, group_id: &GroupId, welcome: &MessageId) -> Option<bool> {
+        Some(
+            self.held()
+                .get(group_id)
+                .is_some_and(|kept| kept.welcomes_too_large.contains(welcome)),
+        )
     }
 
     fn take_dropped_removal(&self, group_id: &GroupId, commit: &MessageId) -> Option<bool> {
@@ -927,10 +1047,77 @@ pub fn a_notice_drops_only_what_it_read(notes: &dyn CommitNotes) {
     );
 }
 
+/// What every store keeps of the changes the user asked for and of the
+/// Welcomes too large to deliver: per circle, by the id each is kept under,
+/// the latest write for an id standing, and a Welcome marked once.
+#[cfg(test)]
+pub fn asked_changes_and_oversized_welcomes_are_kept_per_circle(notes: &dyn CommitNotes) {
+    use crate::nostr::mls::types::GroupIdExt;
+    let (circle, other) = (GroupId::from_slice(&[5; 32]), GroupId::from_slice(&[6; 32]));
+    let (removal, change) = (MessageId::new(vec![1; 32]), MessageId::new(vec![2; 32]));
+    let (first, second) = (MemberId::new(vec![3; 32]), MemberId::new(vec![4; 32]));
+    let kept = |group: &GroupId| -> Vec<(MessageId, Vec<MemberId>)> {
+        let mut kept: Vec<_> = notes
+            .asked_changes(group)
+            .expect("read")
+            .into_iter()
+            .map(|change| (change.asked, change.removes))
+            .collect();
+        kept.sort_by(|a, b| a.0.as_slice().cmp(b.0.as_slice()));
+        kept
+    };
+
+    assert!(kept(&circle).is_empty());
+    assert!(notes.keep_asked_change(&circle, &removal, std::slice::from_ref(&first)));
+    assert!(notes.keep_asked_change(&circle, &change, &[]));
+    assert!(notes.keep_asked_change(&circle, &removal, &[first.clone(), second.clone()]));
+    assert_eq!(
+        kept(&circle),
+        [
+            (removal.clone(), vec![first, second]),
+            (change.clone(), Vec::new())
+        ],
+        "a change kept again replaces what was kept for its id",
+    );
+    assert!(kept(&other).is_empty(), "a circle reads another's changes");
+    notes.forget_asked_change(&circle, &removal);
+    assert_eq!(kept(&circle), [(change, Vec::new())]);
+    assert!(
+        notes.peek(&circle).is_empty(),
+        "keeping a change raised a note"
+    );
+
+    let welcome = MessageId::new(vec![9; 32]);
+    assert_eq!(notes.welcome_too_large(&circle, &welcome), Some(false));
+    assert_eq!(notes.mark_welcome_too_large(&circle, &welcome), Some(true));
+    assert_eq!(notes.mark_welcome_too_large(&circle, &welcome), Some(false));
+    assert_eq!(notes.welcome_too_large(&circle, &welcome), Some(true));
+    assert_eq!(notes.welcome_too_large(&other, &welcome), Some(false));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::nostr::mls::types::GroupIdExt;
+
+    #[test]
+    fn a_bare_sessions_asked_changes_and_oversized_welcomes_are_kept_per_circle() {
+        asked_changes_and_oversized_welcomes_are_kept_per_circle(&InMemoryCommitNotes::default());
+    }
+
+    /// A Welcome too large for every relay is told as its own note, which
+    /// an acknowledgement drops like any outcome.
+    #[test]
+    fn a_welcome_too_large_is_an_outcome_its_notice_drops() {
+        let notes = InMemoryCommitNotes::default();
+        let circle = GroupId::from_slice(&[1; 32]);
+        assert!(!LEVELS.contains(&ChangeNote::WelcomeTooLarge));
+        assert!(notes.note(&circle, ChangeNote::WelcomeTooLarge));
+        let notice = notes.notice(&circle);
+        assert_eq!(notice.notes, [ChangeNote::WelcomeTooLarge]);
+        assert!(notes.acknowledge(&circle, &notice));
+        assert!(notes.peek(&circle).is_empty());
+    }
 
     /// A notice renders its notes and nothing of how often its circle was
     /// written to: that count is the circle's activity.

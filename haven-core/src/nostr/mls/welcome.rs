@@ -249,14 +249,14 @@ impl std::fmt::Debug for PendingWelcomeStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nostr::prelude::{EventBuilder, Keys, Kind};
+    use nostr::prelude::{EventBuilder, FinalizeEvent, Keys, Kind};
 
     /// Builds a throwaway signed event to stand in for a held 1059 in store
     /// mechanics tests. (A real gift wrap is produced by the peeler; the store
     /// only ever treats the event as opaque held bytes keyed by its id.)
     fn fake_gift_wrap(tag: &str) -> Event {
         EventBuilder::new(Kind::Custom(1059), tag)
-            .sign_with_keys(&Keys::generate())
+            .finalize(&Keys::generate())
             .expect("sign test event")
     }
 

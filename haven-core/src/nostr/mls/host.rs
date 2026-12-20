@@ -32,6 +32,7 @@ use cgka_traits::engine::{
     CreateGroupRequest, GroupHydrationQuarantineReason, KeyPackage, SendIntent,
 };
 use cgka_traits::engine_state::EpochState;
+use cgka_traits::error::EngineError;
 use cgka_traits::maintenance::{KeyPackageLifecycleState, PeriodicMaintenancePolicy};
 use cgka_traits::storage::{
     ChangeNotDelivered, GroupStorage, OutboundFanoutStorage, OutboundIntentStorage, StorageError,
@@ -57,8 +58,8 @@ use super::open_timings::{MigrationBuckets, SessionOpenBuckets};
 use super::reads::SessionHeld;
 use super::storage::LiveSessionGuard;
 use super::types::{
-    AccountDeviceEffects, AccountIngestEffects, EngineError, EpochId, GroupId, MdkErrorKind,
-    MemberId, MessageId, MlsGroup, MlsMember,
+    AccountDeviceEffects, AccountIngestEffects, EpochId, GroupId, MdkErrorKind, MemberId,
+    MessageId, MlsGroup, MlsMember,
 };
 use crate::relay::fanout::DriveMode;
 use crate::relay::runtime_transport::{BackgroundSends, HavenAdapter, HavenRouting, PublishGate};
@@ -308,7 +309,7 @@ const UNREAD: &str = "a circle's record could not be read";
 const UNKEPT: &str = "who a removal set aside named could not be read";
 
 /// The circle a send is for.
-const fn intent_group(intent: &SendIntent) -> &GroupId {
+pub(super) const fn intent_group(intent: &SendIntent) -> &GroupId {
     match intent {
         SendIntent::AppMessage { group_id, .. }
         | SendIntent::Invite { group_id, .. }
@@ -726,6 +727,12 @@ impl SessionHost {
     /// The gate the adapter reads, for a location's permit.
     pub(crate) const fn gate(&self) -> &Arc<PublishGate> {
         &self.gate
+    }
+
+    /// The session's uptime: the clock a background hold's window is
+    /// measured on.
+    pub(crate) fn uptime(&self) -> std::time::Duration {
+        self.uptime.elapsed()
     }
 
     /// Where the runtime's sends are routed.
@@ -1452,7 +1459,8 @@ impl Drive<'_> {
         Ok(sent)
     }
 
-    /// Asks again, as the user's change, for each removal
+    /// Asks again, as the user's change ([`super::changes::ask`]: kept, so
+    /// its undo holds the circle and is told), for each removal
     /// [`Receive::removals_to_ask`] finds, keeping what the hold drained.
     /// Returns whether none is left for a later hold.
     async fn ask_again(&mut self) -> bool {
@@ -1468,10 +1476,11 @@ impl Drive<'_> {
             |_| (AccountDeviceEffects::default(), false),
             |drained| (drained, !later),
         );
+        let host = self.0.host;
         for ask in asks {
-            match self.send_host_change(ask).await {
-                Ok(Ok(effects)) => kept.absorb_account_effects(effects),
-                _ => done = false,
+            match super::changes::ask(self, host, ask).await {
+                Ok((_, effects)) => kept.absorb_account_effects(effects),
+                Err(_) => done = false,
             }
         }
         self.0
@@ -1623,10 +1632,12 @@ pub mod tests {
 
     use futures::FutureExt;
 
-    use crate::nostr::mls::changes::send_location;
+    use crate::nostr::mls::changes::{
+        change, change_notice, fold_effects, send_location, ChangeError, LocationHeld, Made,
+    };
     use crate::nostr::mls::commit_notes::{
-        ChangeNote, ChangeNotice, InMemoryCommitNotes, KeptTarget, KeptWelcomeRoute, RestageWait,
-        RouteUnread,
+        AskedChange, ChangeNote, ChangeNotice, InMemoryCommitNotes, KeptTarget, KeptWelcomeRoute,
+        RestageWait, RouteUnread,
     };
     use crate::nostr::mls::kept_input::KeptInput;
     use crate::nostr::mls::open::TestOpening;
@@ -1678,9 +1689,9 @@ pub mod tests {
     /// What a session keeps beside the store: its notes and its upgrade
     /// marker. A fresh one is a store nothing was kept for.
     #[derive(Clone)]
-    struct Beside {
-        notes: Arc<dyn CommitNotes>,
-        marker: Arc<AtomicBool>,
+    pub struct Beside {
+        pub notes: Arc<dyn CommitNotes>,
+        pub marker: Arc<AtomicBool>,
     }
 
     impl Default for Beside {
@@ -1735,7 +1746,7 @@ pub mod tests {
         }
 
         /// [`Self::open_with`], keeping `beside`.
-        fn open_beside(clocks: Clocks, beside: Beside) -> Self {
+        pub fn open_beside(clocks: Clocks, beside: Beside) -> Self {
             let dir = tempfile::TempDir::new().expect("a directory");
             let keys = Keys::generate();
             let latch = Arc::default();
@@ -1819,7 +1830,7 @@ pub mod tests {
         }
 
         /// [`Self::opened_with`], keeping `beside`.
-        fn opened_beside(self, clocks: Clocks, beside: Beside) -> Party {
+        pub fn opened_beside(self, clocks: Clocks, beside: Beside) -> Party {
             let host = session_in(&self.dir, &self.keys, &self.latch, clocks, beside);
             Party {
                 keys: self.keys,
@@ -2163,10 +2174,10 @@ pub mod tests {
 
     /// Time that moves only when a test moves it.
     #[derive(Default)]
-    struct HandUptime(AtomicU64);
+    pub struct HandUptime(AtomicU64);
 
     impl HandUptime {
-        fn advance(&self, by: std::time::Duration) {
+        pub fn advance(&self, by: std::time::Duration) {
             let by = u64::try_from(by.as_millis()).expect("a short advance");
             self.0.fetch_add(by, Ordering::AcqRel);
         }
@@ -2188,7 +2199,9 @@ pub mod tests {
 
     /// Alice's circle that Carol has left, its eviction due: Alice's session
     /// reads `uptime`, and the circle's relay.
-    async fn an_owed_eviction(uptime: Arc<dyn MonotonicClock>) -> (Party, ScriptedRelay, GroupId) {
+    pub async fn an_owed_eviction(
+        uptime: Arc<dyn MonotonicClock>,
+    ) -> (Party, ScriptedRelay, GroupId) {
         let convergence = still_convergence();
         let alice = Party::open_with(Clocks {
             uptime,
@@ -2936,7 +2949,7 @@ pub mod tests {
 
     /// A circle `founder` founded and Bob, a new account reading `clocks`,
     /// joined: Bob, the circle's relay and the circle.
-    async fn a_circle_bob_joined(
+    pub async fn a_circle_bob_joined(
         founder: &Party,
         clocks: Clocks,
     ) -> (Party, ScriptedRelay, GroupId) {
@@ -3065,7 +3078,7 @@ pub mod tests {
     }
 
     /// Bob's self-update of the circle, as its relay was sent it.
-    async fn a_peer_commit(
+    pub async fn a_peer_commit(
         bob: &Party,
         relay: &ScriptedRelay,
         group: &GroupId,
@@ -3283,20 +3296,20 @@ pub mod tests {
 
     /// A session's clocks, which a test moves instead of sleeping.
     #[derive(Clone)]
-    struct Moved {
+    pub struct Moved {
         wall: Arc<WallAhead>,
         convergence: Arc<cgka_engine::ManualConvergenceClock>,
     }
 
     impl Moved {
-        fn new() -> Self {
+        pub fn new() -> Self {
             Self {
                 wall: Arc::default(),
                 convergence: still_convergence(),
             }
         }
 
-        fn clocks(&self) -> Clocks {
+        pub fn clocks(&self) -> Clocks {
             Clocks {
                 wall: self.wall.clone(),
                 convergence: Some(self.convergence.clone()),
@@ -3305,7 +3318,7 @@ pub mod tests {
         }
 
         /// Past MDK's convergence window and every relay's retry wait.
-        fn pass(&self) {
+        pub fn pass(&self) {
             self.convergence.advance_ms(10_000);
             self.wall.pass();
         }
@@ -3326,7 +3339,11 @@ pub mod tests {
     }
 
     /// `party` takes in `events` of the circle; how many messages it read.
-    async fn takes_in(party: &Party, group: &GroupId, events: &[nostr::prelude::Event]) -> usize {
+    pub async fn takes_in(
+        party: &Party,
+        group: &GroupId,
+        events: &[nostr::prelude::Event],
+    ) -> usize {
         let mut read = 0;
         for event in events {
             let mut rx = party
@@ -3981,12 +3998,13 @@ pub mod tests {
 
     /// Notes kept in memory, whose removals set aside cannot be read while
     /// `unread` is set, and which keep no acknowledgement while `unwritten`
-    /// is.
+    /// is, and no removal set aside while `unkept` is.
     #[derive(Default)]
-    struct UnreadTargets {
+    pub struct UnreadTargets {
         notes: InMemoryCommitNotes,
         unread: AtomicBool,
         unwritten: AtomicBool,
+        pub unkept: AtomicBool,
     }
 
     impl KeptInput for UnreadTargets {}
@@ -4035,8 +4053,10 @@ pub mod tests {
             set_aside_epoch: u64,
             asks: u32,
         ) -> bool {
-            self.notes
-                .keep_removal_targets(group, targets, set_aside_epoch, asks)
+            !self.unkept.load(Ordering::Acquire)
+                && self
+                    .notes
+                    .keep_removal_targets(group, targets, set_aside_epoch, asks)
         }
 
         fn removal_targets(&self, group: &GroupId) -> Option<Vec<MemberId>> {
@@ -4159,6 +4179,31 @@ pub mod tests {
 
         fn take_dropped_removal(&self, group: &GroupId, commit: &MessageId) -> Option<bool> {
             self.notes.take_dropped_removal(group, commit)
+        }
+
+        fn keep_asked_change(
+            &self,
+            group: &GroupId,
+            asked: &MessageId,
+            removes: &[MemberId],
+        ) -> bool {
+            self.notes.keep_asked_change(group, asked, removes)
+        }
+
+        fn asked_changes(&self, group: &GroupId) -> Option<Vec<AskedChange>> {
+            self.notes.asked_changes(group)
+        }
+
+        fn forget_asked_change(&self, group: &GroupId, asked: &MessageId) {
+            self.notes.forget_asked_change(group, asked);
+        }
+
+        fn mark_welcome_too_large(&self, group: &GroupId, welcome: &MessageId) -> Option<bool> {
+            self.notes.mark_welcome_too_large(group, welcome)
+        }
+
+        fn welcome_too_large(&self, group: &GroupId, welcome: &MessageId) -> Option<bool> {
+            self.notes.welcome_too_large(group, welcome)
         }
     }
 
@@ -4944,5 +4989,237 @@ pub mod tests {
                 hex::encode(&commit[..4]).as_str(),
             ]
         );
+    }
+
+    /// Folds what holds drained beyond their callers' own calls.
+    fn fold_asked_again(party: &Party, rx: &Receive<'_>) {
+        for effects in party.host.take_asked_again() {
+            fold_effects(rx, &party.host, &effects);
+        }
+    }
+
+    /// The circle is held for `member` and told: no location is sealed for
+    /// it, and none reaches the relay.
+    async fn held_and_told(
+        party: &Party,
+        relay: &ScriptedRelay,
+        rx: &mut Receive<'_>,
+        group: &GroupId,
+        member: &Party,
+    ) {
+        assert_eq!(
+            party.host.notes().removal_targets(group),
+            Some(vec![member.id()]),
+            "not held"
+        );
+        let notice = change_notice(rx, &party.host, group);
+        for note in [ChangeNote::QueuedRemovalDropped, ChangeNote::RemovalUndone] {
+            assert!(notice.notes.contains(&note), "not told");
+        }
+        let published = relay.published().len();
+        let sent = send_location(rx, &party.host, CIRCLE, group, a_fix(party)).await;
+        assert!(matches!(sent, Err(LocationHeld::RemovalUnmade)), "sealed");
+        assert_eq!(relay.published().len(), published, "a location was sent");
+    }
+
+    /// A removal the first full hold asks for again, which every relay
+    /// refuses `auth-required:` so that its own call undoes it, holds the
+    /// circle for the member and is told; it is not sent again unasked.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_removal_asked_again_and_undone_in_its_own_call_is_held_and_told() {
+        let moved = Moved::new();
+        let (alice, bob, relay, group, _) =
+            a_killed_removal_reopened_with(moved.clocks(), true).await;
+        relay.on_publish(|_| Verdict::Refuse("auth-required: sign in".to_owned()));
+        let offered = relay.offers();
+        let mut drive = alice.host.drive().await.expect("a hold");
+        fold_asked_again(&alice, &drive);
+        assert!(relay.offers() > offered, "premise: asked again and sent");
+        assert!(
+            drive.pending_commit(&group).ok().flatten().is_none(),
+            "premise: undone"
+        );
+        held_and_told(&alice, &relay, &mut drive, &group, &bob).await;
+        drop(drive);
+        assert!(lists(&alice, &group, &bob));
+
+        let offered = relay.offers();
+        moved.pass();
+        let mut drive = alice.host.drive().await.expect("a hold");
+        fold_asked_again(&alice, &drive);
+        let drained = drive.drain().await.unwrap_or_else(|_| panic!("drained"));
+        fold_effects(&drive, &alice.host, &drained);
+        assert_eq!(relay.offers(), offered, "sent again unasked");
+        held_and_told(&alice, &relay, &mut drive, &group, &bob).await;
+        drop(drive);
+    }
+
+    /// A removal a receive-only first hold asks for again, which every relay
+    /// refuses `auth-required:` on a later pass, holds the circle for the
+    /// member until the user acknowledges it, and is told.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_removal_asked_again_and_undone_on_a_later_pass_is_held_and_told() {
+        let moved = Moved::new();
+        let (alice, bob, relay, group, _) =
+            a_killed_removal_reopened_with(moved.clocks(), true).await;
+        let rx = alice
+            .host
+            .receive(DriveMode::FinishOnly)
+            .await
+            .expect("a hold");
+        fold_asked_again(&alice, &rx);
+        assert!(
+            rx.pending_commit(&group).ok().flatten().is_some(),
+            "premise: asked again, unsent"
+        );
+        drop(rx);
+        relay.on_publish(|_| Verdict::Refuse("auth-required: sign in".to_owned()));
+        moved.pass();
+        let mut drive = alice.host.drive().await.expect("a hold");
+        fold_asked_again(&alice, &drive);
+        let effects = drive
+            .advance(&group, std::future::pending())
+            .await
+            .unwrap_or_else(|_| panic!("advanced"))
+            .unwrap_or_else(|_| panic!("the advance is made"));
+        fold_effects(&drive, &alice.host, &effects);
+        assert!(
+            drive.pending_commit(&group).ok().flatten().is_none(),
+            "premise: undone"
+        );
+        held_and_told(&alice, &relay, &mut drive, &group, &bob).await;
+        drop(drive);
+        assert!(lists(&alice, &group, &bob));
+    }
+
+    /// No location is sealed while who was set aside unmade cannot be read
+    /// (decision 250).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn no_location_is_sealed_while_who_was_set_aside_cannot_be_read() {
+        let targets = Arc::new(UnreadTargets::default());
+        let alice = Party::open_beside(
+            Clocks::default(),
+            Beside {
+                notes: targets.clone(),
+                ..Beside::default()
+            },
+        );
+        let relay = ScriptedRelay::start();
+        let group = found(&alice, &[&relay], vec![]).await;
+        let mut rx = alice.host.receive(DriveMode::Full).await.expect("a hold");
+        targets.unread.store(true, Ordering::Release);
+        let sent = send_location(&mut rx, &alice.host, CIRCLE, &group, a_fix(&alice)).await;
+        assert!(matches!(sent, Err(LocationHeld::RemovalUnmade)), "sealed");
+        assert!(relay.published().is_empty(), "a location was sent");
+        targets.unread.store(false, Ordering::Release);
+        let sent = send_location(&mut rx, &alice.host, CIRCLE, &group, a_fix(&alice)).await;
+        assert!(matches!(sent, Ok(Ok(_))), "premise: sealable once read");
+        drop(rx);
+    }
+
+    /// A removal undone in its own call whose hold cannot be written stays
+    /// kept and holds the circle; the next change asked settles it into the
+    /// hold.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_removal_whose_hold_cannot_be_written_stays_kept_and_holds() {
+        let targets = Arc::new(UnreadTargets::default());
+        let alice = Party::open_beside(
+            Clocks::default(),
+            Beside {
+                notes: targets.clone(),
+                ..Beside::default()
+            },
+        );
+        let (bob, relay, group) = a_circle_bob_joined(&alice, Clocks::default()).await;
+        relay.on_publish(|_| Verdict::Refuse("auth-required: sign in".to_owned()));
+        targets.unkept.store(true, Ordering::Release);
+        let mut drive = alice.host.drive().await.expect("a hold");
+        let made = change(&mut drive, &alice.host, remove(&group, &bob))
+            .await
+            .unwrap_or_else(|_| panic!("the removal is asked"));
+        assert_eq!(made.0, Made::RolledBack, "premise: undone in its call");
+        assert_eq!(targets.removal_targets(&group), Some(Vec::new()));
+        let kept = targets.asked_changes(&group).expect("read");
+        assert!(
+            kept.len() == 1 && kept[0].removes == [bob.id()],
+            "forgotten"
+        );
+        let sent = send_location(&mut drive, &alice.host, CIRCLE, &group, a_fix(&alice)).await;
+        assert!(matches!(sent, Err(LocationHeld::RemovalUnmade)), "sealed");
+        let rename = || SendIntent::UpdateGroupData {
+            group_id: group.clone(),
+            name: Some("renamed".to_owned()),
+            description: None,
+        };
+        // Still unwritten: the next change is not asked over it.
+        let offered = relay.offers();
+        let refused = change(&mut drive, &alice.host, rename()).await;
+        assert!(matches!(refused, Err(ChangeError::Unkept)), "asked over it");
+        assert_eq!(relay.offers(), offered);
+        let kept = targets.asked_changes(&group).expect("read");
+        assert!(
+            kept.len() == 1 && kept[0].removes == [bob.id()],
+            "forgotten"
+        );
+
+        targets.unkept.store(false, Ordering::Release);
+        relay.on_publish(|_| Verdict::Keep);
+        assert!(change(&mut drive, &alice.host, rename()).await.is_ok());
+        held_and_told(&alice, &relay, &mut drive, &group, &bob).await;
+        drop(drive);
+    }
+
+    /// A removal MDK queued again whose hold cannot be written keeps its
+    /// queued copy: MDK making the removal asked for is better than nothing
+    /// holding the circle.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_removal_queued_again_is_taken_back_only_once_held() {
+        let targets = Arc::new(UnreadTargets::default());
+        let alice = Party::open_beside(
+            Clocks::default(),
+            Beside {
+                notes: targets.clone(),
+                ..Beside::default()
+            },
+        );
+        let (bob, _relay, group) = a_circle_bob_joined(&alice, Clocks::default()).await;
+        let rx = alice.host.receive(DriveMode::Full).await.expect("a hold");
+        alice
+            .host
+            .store()
+            .put_queued_outbound_intent(&cgka_traits::storage::QueuedOutboundIntent {
+                id: MessageId::new(vec![3; 32]),
+                group_id: group.clone(),
+                intent: remove(&group, &bob),
+                created_at_ms: 1,
+                reissue_attempts: 1,
+            })
+            .unwrap_or_else(|_| panic!("queued"));
+        let reissued = AccountDeviceEffects {
+            superseded_intents: vec![cgka_traits::engine::SupersededIntentReport {
+                group_id: group.clone(),
+                commit_id: MessageId::new(vec![7; 32]),
+                kind: cgka_traits::engine::SupersededIntentKind::RemoveMembers,
+                outcome: cgka_traits::engine::SupersededIntentOutcome::Reissued,
+                reason: "reissued",
+            }],
+            ..AccountDeviceEffects::default()
+        };
+        let queued = |party: &Party| {
+            party
+                .host
+                .store()
+                .list_queued_outbound_intents(&group)
+                .unwrap_or_else(|_| panic!("the queue is read"))
+                .len()
+        };
+        targets.unkept.store(true, Ordering::Release);
+        fold_effects(&rx, &alice.host, &reissued);
+        assert_eq!(queued(&alice), 1, "taken back unheld");
+        targets.unkept.store(false, Ordering::Release);
+        fold_effects(&rx, &alice.host, &reissued);
+        assert_eq!(queued(&alice), 0);
+        assert_eq!(targets.removal_targets(&group), Some(vec![bob.id()]));
+        drop(rx);
     }
 }
