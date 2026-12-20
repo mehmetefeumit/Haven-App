@@ -1348,7 +1348,8 @@ impl ReceiveState {
 
     /// `group` was joined in this hold over whatever copy `listed` was read
     /// before: that copy's records and owed Welcomes end
-    /// ([`end_replaced_copy`]), and so does the pager's hold on its commits.
+    /// ([`end_replaced_copy`]), and so do the pager's hold on its commits and
+    /// this session's catch-up with it: the new copy is caught up anew.
     fn replaced(
         &self,
         rx: &mut Receive<'_>,
@@ -1358,6 +1359,7 @@ impl ReceiveState {
     ) {
         end_replaced_copy(rx, host, group, listed);
         self.forget_held_commits(group);
+        host.forget_caught_up(Some(group));
     }
 
     /// A live REQ began holding stored replay for `group`.
@@ -2236,10 +2238,10 @@ pub async fn accept_welcome(
 /// still holds, on the user's confirmation with the token they were shown.
 ///
 /// MDK checks the token again in the replacement's own transaction. In the
-/// same hold, what the replaced copy left to send ends, and so does the
-/// pager's hold on its commits ([`ReceiveState::forget_held_commits`]). MDK
-/// announces the join only in a later batch, so nothing that reads a
-/// `GroupJoined` can do either.
+/// same hold, what the replaced copy left to send ends, and so do the pager's
+/// hold on its commits ([`ReceiveState::forget_held_commits`]) and this
+/// session's catch-up with the circle. MDK announces the join only in a later
+/// batch, so nothing that reads a `GroupJoined` can do either.
 ///
 /// # Errors
 ///
@@ -2375,7 +2377,7 @@ mod tests {
         EpochStallEvidence, EPOCH_STALL_BACKFILL_THRESHOLD, EPOCH_STALL_ESCALATION_ARM_THRESHOLD,
         EPOCH_STALL_FRUITLESS_COMPLETION_THRESHOLD, EPOCH_STALL_WEDGE_REARM_INTERVAL_MS,
     };
-    use super::super::host::tests::{found, Clocks, Party, WallAhead, CIRCLE};
+    use super::super::host::tests::{found, Clocks, HandUptime, Party, WallAhead, CIRCLE};
     use super::super::ledger_test_support;
     use super::*;
     use crate::relay::fanout::DriveMode;
@@ -2407,11 +2409,17 @@ mod tests {
         );
     }
 
-    /// The `KeyPackage` `party` published to `relay`, named by its event.
+    /// The `KeyPackage` `party` published, its inbox on `relay`, named by
+    /// its event. Published to a relay of its own, so the inbox holds only
+    /// what is sent to it.
     async fn key_package(party: &Party, relay: &ScriptedRelay) -> KeyPackage {
-        let own = endpoints(&[relay]);
-        party.host.routing().set_own(own.clone(), own);
+        let published_to = ScriptedRelay::start();
+        party
+            .host
+            .routing()
+            .set_own(endpoints(&[relay]), endpoints(&[&published_to]));
         let mut drive = party.host.drive().await.expect("a hold");
+        let _pass = crate::nostr::mls::key_packages::ready_to_publish(&drive);
         let minted = drive
             .publish_fresh_key_package()
             .await
@@ -4746,6 +4754,78 @@ mod tests {
             "the replaced copy's owed Welcome is still noted or routed"
         );
         nothing_of_the_replaced_copy_is_sent(&bob, &copy, &wall).await;
+    }
+
+    /// A consented rejoin over a copy this session had caught up with is not
+    /// caught up: a self-update the user asks for waits until the new copy
+    /// is, as it would for any circle not caught up.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_consented_rejoin_is_caught_up_anew() {
+        let (wall, uptime) = (
+            Arc::new(WallAhead::default()),
+            Arc::new(HandUptime::default()),
+        );
+        let bob = Party::open().closed().opened_with(Clocks {
+            wall: wall.clone(),
+            uptime: uptime.clone(),
+            ..Clocks::default()
+        });
+        let copy = a_replaced_copy(&bob).await;
+        let state = a_state();
+        bob.host.mark_caught_up(&copy.group);
+        assert!(matches!(
+            accepted(&bob, &state, &copy.rejoin).await,
+            WelcomeAcceptance::RejoinConfirmationRequired
+        ));
+        let mut rx = bob
+            .host
+            .receive(DriveMode::FinishOnly)
+            .await
+            .expect("a hold");
+        let (welcome, token) = the_offer(&mut rx, &copy.group);
+        let joined = confirm_rejoin(&mut rx, &bob.host, &state, &welcome, &token).await;
+        assert!(joined.is_ok_and(|group| group == copy.group), "premise: rejoined");
+        drop(rx);
+        assert!(
+            !bob.host.is_caught_up(&copy.group),
+            "the replaced copy's catch-up stands for the new one"
+        );
+
+        let mut drive = bob.host.drive().await.expect("a hold");
+        let asked = drive.local(Some(&copy.group), |rt| {
+            rt.schedule_manual_self_update(&copy.group)
+        });
+        drop(drive);
+        assert!(asked.is_ok(), "premise: the self-update is owed");
+        let commits = || {
+            copy.relay
+                .published()
+                .iter()
+                .filter(|event| event.kind.as_u16() == 445)
+                .count()
+        };
+        let sent = commits();
+        let passes = |n: usize| {
+            let (bob, state, wall, uptime) = (&bob, &state, &wall, &uptime);
+            async move {
+                for _ in 0..n {
+                    for _ in 0..10 {
+                        wall.pass();
+                    }
+                    uptime.advance(std::time::Duration::from_mins(10));
+                    let mut drive = bob.host.drive().await.expect("a hold");
+                    let ran = drive.run_maintenance(state).await;
+                    drop(drive);
+                    assert!(ran.is_ok());
+                }
+            }
+        };
+        passes(4).await;
+        assert_eq!(commits(), sent, "a self-update before catch-up");
+
+        bob.host.mark_caught_up(&copy.group);
+        passes(4).await;
+        assert!(commits() > sent, "no self-update once caught up");
     }
 
     /// Only what was listed before the join goes with it: a record written

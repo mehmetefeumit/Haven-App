@@ -1645,7 +1645,7 @@ async fn sweep_all_circles(circle_mgr: &CircleManager, plane: &Plane<'_>) -> Cat
             .await;
         }
         if caught_up {
-            host.mark_caught_up(group_id).await;
+            host.mark_caught_up(group_id);
         }
         let addresses = circle_mgr
             .routing_addresses(&cwm.circle.mls_group_id, &relays)
