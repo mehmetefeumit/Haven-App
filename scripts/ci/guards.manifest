@@ -60,7 +60,6 @@ no-self-test scripts/ci/check_liveness_port_single_owner.sh none written; record
 no-self-test scripts/ci/check_locale_privacy.sh none written; recorded as found, 2026-12-18
 no-self-test scripts/ci/check_no_committed_secrets.sh none written; recorded as found, 2026-12-18
 no-self-test scripts/ci/check_no_event_timestamp_cursor_advance.sh none written; recorded as found, 2026-12-18
-no-self-test scripts/ci/check_no_exporter_label_override.sh none written; recorded as found, 2026-12-18
 no-self-test scripts/ci/check_no_tile_cache_secrets.sh none written; recorded as found, 2026-12-18
 no-self-test scripts/ci/check_profile_override_single_site.sh none written; recorded as found, 2026-12-18
 no-self-test scripts/ci/check_release_version_stamp.sh none written; recorded as found, 2026-12-18
