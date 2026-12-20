@@ -547,7 +547,8 @@ impl CircleStorage {
     ///
     /// # Errors
     ///
-    /// Returns an error if the database cannot be created or initialized.
+    /// Returns an error if the database cannot be created or initialized, or,
+    /// with a key, if an existing file does not open with it.
     pub fn new(path: &Path, encryption_hex_key: Option<&str>) -> Result<Self> {
         crate::sqlcipher_init::ensure()?;
         let db_exists = path.exists();
@@ -831,8 +832,9 @@ impl CircleStorage {
         //
         // Applied via `apply_hardening_pragmas` so EVERY connection path (`new`
         // encrypted + unencrypted, `new_unencrypted`/`in_memory`) gets the
-        // identical set, including `busy_timeout` on `circles.db`. On the encrypted path this runs AFTER
-        // `PRAGMA key` (as before), preserving the codec binding.
+        // identical set, including `busy_timeout` on `circles.db`. On the
+        // encrypted path this runs before `PRAGMA key`, so
+        // `cipher_memory_security` binds to the codec.
         //
         // We deliberately do NOT touch `PRAGMA journal_mode`: SQLCipher
         // encrypts the WAL/rollback journal by default, and overriding it
