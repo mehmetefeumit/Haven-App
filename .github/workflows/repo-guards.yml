@@ -800,9 +800,10 @@
 #
 #   Flutter SDK pinned                scripts/ci/check_flutter_pinned.sh
 #     Every Setup Flutter step but coverage's installs the SDK
-#     scripts/ci/flutter_pin.env pins and is followed by a step proving the
-#     installed SDK's version and framework revision are the pin's; the pin
-#     file holds nothing else. The dependency audit judges that pin.
+#     scripts/ci/flutter_pin.env pins and is followed, under the same `if:`
+#     and by a path that holds from any working directory, by a step proving
+#     the installed SDK's version and framework revision are the pin's; the
+#     pin file holds nothing else. The dependency audit judges that pin.
 #
 #   Diag-scan exit codes              scripts/ci/check_diag_scan_exit_codes.sh
 #     In a step that writes a `*_LEAK.txt` marker, exit code 1 means a leak
@@ -2272,7 +2273,8 @@ jobs:
 
       # A step with no version, a literal one or coverage's outside
       # coverage.yml, no verify right after it (none, two steps later, only in
-      # a comment, the last step), and a pin file with a missing, doubled or
+      # a comment, the last step), a verify by a relative path or under
+      # another condition, and a pin file with a missing, doubled or
       # malformed line or one declining its own release each fail; the verify
       # refuses another version or the same version at another revision.
       # Pinned count.

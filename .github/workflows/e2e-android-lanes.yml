@@ -101,10 +101,10 @@ jobs:
           flutter-version: ${{ env.HAVEN_FLUTTER_VERSION }}
           cache: true
 
-      # Starts the row's relays, from the image loaded above.
-
       - name: Verify the pinned Flutter
-        run: bash scripts/ci/check_flutter_pinned.sh --verify
+        run: bash "${GITHUB_WORKSPACE}/scripts/ci/check_flutter_pinned.sh" --verify
+
+      # Starts the row's relays, from the image loaded above.
       - name: Prepare the lane
         timeout-minutes: 15
         env:

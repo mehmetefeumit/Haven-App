@@ -56,7 +56,7 @@ jobs:
           java-version: 21
 
       - name: Pin Flutter
-        run: bash scripts/ci/check_flutter_pinned.sh --env
+        run: bash "${GITHUB_WORKSPACE}/scripts/ci/check_flutter_pinned.sh" --env
 
       # The SDK scripts/ci/flutter_pin.env pins. Its version is recorded with
       # the set and every lane of the run installs it: flutter_tools' own build and the engine jars
@@ -70,7 +70,7 @@ jobs:
           cache: true
 
       - name: Verify the pinned Flutter
-        run: bash scripts/ci/check_flutter_pinned.sh --verify
+        run: bash "${GITHUB_WORKSPACE}/scripts/ci/check_flutter_pinned.sh" --verify
 
       - name: Get Flutter dependencies
         working-directory: haven

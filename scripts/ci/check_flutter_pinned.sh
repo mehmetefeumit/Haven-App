@@ -13,9 +13,12 @@
 #       `flutter-version: ${{ env.HAVEN_FLUTTER_VERSION }}`; the one exception
 #       is coverage.yml's, which measures with its own pin
 #       (`${{ steps.toolchain.outputs.flutter }}`, coverage_toolchain.env);
-#   F2  the step right after each of the others runs `--verify` (below), so a
-#       job whose SDK is not the pin, by version or by framework revision,
-#       fails before it builds or tests anything;
+#   F2  the step right after each of the others runs `--verify` (below) under
+#       the same `if:` as the Setup step, by its path from $GITHUB_WORKSPACE
+#       (a job whose steps run from haven/ finds it all the same), so a job
+#       whose SDK is not the pin, by version or by framework revision, fails
+#       before it builds or tests anything, and a job that installed no SDK
+#       verifies none;
 #   F3  flutter_pin.env holds one version, one framework revision and any
 #       declined releases, each well formed, and nothing else.
 # Where HAVEN_FLUTTER_VERSION comes from is not checked: unset, the action
@@ -38,7 +41,7 @@ readonly REPO_ROOT
 readonly PIN_FILE="scripts/ci/flutter_pin.env"
 readonly PINNED='${{ env.HAVEN_FLUTTER_VERSION }}'
 readonly COVERAGE_PIN='${{ steps.toolchain.outputs.flutter }}'
-readonly VERIFY_RUN="bash scripts/ci/check_flutter_pinned.sh --verify"
+readonly VERIFY_RUN='bash "${GITHUB_WORKSPACE}/scripts/ci/check_flutter_pinned.sh" --verify'
 
 err() { printf 'check_flutter_pinned: %s\n' "$*" >&2; }
 
@@ -62,13 +65,21 @@ check_pin() {
   fi
 }
 
-# setup_steps <workflow> — one line per `subosito/flutter-action` step:
-# <line>\t<1 if the next step runs the verify, else 0>\t<flutter-version value>
-# (the value last: read collapses an empty field between tabs)
+# setup_steps <workflow> — one line per `subosito/flutter-action` step, its
+# fields separated by \x1f (never whitespace, so an empty field survives read):
+# <line> <1 if the next step runs the verify, else 0> <the Setup step's if:>
+# <the next step's if:> <flutter-version value>
 setup_steps() {
   awk -v verify="${VERIFY_RUN}" '
     function indent(s) { match(s, /^ */); return RLENGTH }
     function boundary(s, d) { return s !~ /^[[:space:]]*(#.*)?$/ && indent(s) <= d }
+    function cond(s,   t) {
+      t = s
+      sub(/^[[:space:]]*(- )?if:[[:space:]]*/, "", t)
+      sub(/[[:space:]]+$/, "", t)
+      return t
+    }
+    function is_if(s) { return s ~ /^[[:space:]]*(- )?if:/ }
     function runs_verify(s,   t) {
       t = s
       sub(/^[[:space:]]*(- )?run:[[:space:]]*/, "", t)
@@ -83,7 +94,9 @@ setup_steps() {
         while (s > 1 && L[s] !~ /^ *- /) s--
         d = indent(L[s])
         ver = ""
+        sif = is_if(L[s]) ? cond(L[s]) : ""
         for (e = s + 1; e <= NR && !boundary(L[e], d); e++) {
+          if (is_if(L[e])) sif = cond(L[e])
           if (L[e] ~ /^[[:space:]]*flutter-version:/) {
             ver = L[e]
             sub(/^[[:space:]]*flutter-version:[[:space:]]*/, "", ver)
@@ -91,23 +104,27 @@ setup_steps() {
             sub(/[[:space:]]+$/, "", ver)
           }
         }
-        ok = 0
+        ok = 0; vif = ""
         if (e <= NR && indent(L[e]) == d && L[e] ~ /^ *- /) {
           ok = runs_verify(L[e])
-          for (n = e + 1; n <= NR && !boundary(L[n], d); n++) if (runs_verify(L[n])) ok = 1
+          if (is_if(L[e])) vif = cond(L[e])
+          for (n = e + 1; n <= NR && !boundary(L[n], d); n++) {
+            if (runs_verify(L[n])) ok = 1
+            if (is_if(L[n])) vif = cond(L[n])
+          }
         }
-        printf "%d\t%d\t%s\n", i, ok, ver
+        printf "%d\037%d\037%s\037%s\037%s\n", i, ok, sif, vif, ver
       }
     }' "$1"
 }
 
 # check_tree <root> — F1–F3.
 check_tree() {
-  local root="$1" rc=0 found=0 wf base line ver ok
+  local root="$1" rc=0 found=0 wf base line ver ok sif vif
   check_pin "${root}/${PIN_FILE}" || return $?
   for wf in "${root}"/.github/workflows/*.yml; do
     base="${wf##*/}"
-    while IFS=$'\t' read -r line ok ver; do
+    while IFS=$'\037' read -r line ok sif vif ver; do
       found=$(( found + 1 ))
       if [[ "${base}" == coverage.yml && "${ver}" == "${COVERAGE_PIN}" ]]; then
         continue
@@ -118,6 +135,9 @@ check_tree() {
       fi
       if [[ "${ok}" != 1 ]]; then
         err "F2 ${base}:${line}: the step after Setup Flutter must run \`${VERIFY_RUN}\`"
+        rc=1
+      elif [[ "${vif}" != "${sif}" ]]; then
+        err "F2 ${base}:${line}: the verify step must run under the Setup step's condition ('${sif:-none}'), not '${vif:-none}'"
         rc=1
       fi
     done < <(setup_steps "${wf}")
@@ -196,6 +216,15 @@ self_test() {
   _case 'a verify with an inline run passes' 0 "${setup[@]}" "${pinned}" "      - run: ${VERIFY_RUN}"
   _case 'the pin after a comment line in the step passes' 0 "${setup[@]}" "          # pinned" "${pinned}" "${verified[@]}"
   _case 'a Setup Flutter that is the last step fails F2' 1 "${setup[@]}" "${pinned}"
+  _case 'a verify by a path relative to the step'"'"'s directory fails F2' 1 "${setup[@]}" "${pinned}" \
+    "      - run: bash scripts/ci/check_flutter_pinned.sh --verify"
+  local gated=("    steps:" "      - name: Setup Flutter" "        if: env.MODE == 'build'"
+               "        uses: subosito/flutter-action@${rev} # v2.24.0" "        with:" "          channel: stable")
+  _case 'a verify under the Setup step'"'"'s condition passes' 0 "${gated[@]}" "${pinned}" \
+    "      - name: Verify" "        if: env.MODE == 'build'" "        run: ${VERIFY_RUN}"
+  _case 'a verify with no condition after a conditional Setup fails F2' 1 "${gated[@]}" "${pinned}" "${verified[@]}"
+  _case 'a conditional verify after an unconditional Setup fails F2' 1 "${setup[@]}" "${pinned}" \
+    "      - name: Verify" "        if: always()" "        run: ${VERIFY_RUN}"
   _case 'a Setup Flutter in a comment is not a step' 2 "      # uses: subosito/flutter-action@${rev}"
   _case "coverage's own pin outside coverage.yml fails" 1 "${setup[@]}" "          flutter-version: ${COVERAGE_PIN}" "${verified[@]}"
   local d="${tmp}/cov" rc=0
@@ -232,7 +261,7 @@ EOF
   _verify 'the pinned version at another revision fails' 1 3.50.3 "${rev/4/5}"
   _verify 'no answer fails' 1 "" ""
 
-  if (( checked != 24 )); then echo "  FAIL every case ran: ${checked} of 24"; fails=$(( fails + 1 )); fi
+  if (( checked != 28 )); then echo "  FAIL every case ran: ${checked} of 28"; fails=$(( fails + 1 )); fi
   if (( fails )); then echo "self-test: ${fails} case(s) failed"; return 2; fi
   echo "self-test: all cases passed"
 }

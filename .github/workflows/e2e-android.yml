@@ -226,7 +226,7 @@ jobs:
           cache: true
 
       - name: Verify the pinned Flutter
-        run: bash scripts/ci/check_flutter_pinned.sh --verify
+        run: bash "${GITHUB_WORKSPACE}/scripts/ci/check_flutter_pinned.sh" --verify
 
       - name: Get Flutter dependencies
         working-directory: haven

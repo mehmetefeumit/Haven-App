@@ -189,7 +189,8 @@ jobs:
           cache: true
 
       - name: Verify the pinned Flutter
-        run: bash scripts/ci/check_flutter_pinned.sh --verify
+        if: env.MODE == 'build'
+        run: bash "${GITHUB_WORKSPACE}/scripts/ci/check_flutter_pinned.sh" --verify
 
       - name: Get Flutter dependencies
         if: env.MODE == 'build'
