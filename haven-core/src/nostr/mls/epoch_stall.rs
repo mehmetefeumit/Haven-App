@@ -26,6 +26,15 @@
 //! * Haven reads it at the account level as MDK's app does: a circle armed
 //!   here owes its own history walk, and only relay-confirmed fruitless walks
 //!   — never the arm count — make it read `Stalled`.
+//! * Fed as MDK v0.24.0's app feeds it
+//!   (`marmot-app/src/client/history_recovery/epoch_backfill.rs`): live
+//!   ingests, and the undecryptable objects the runtime retained
+//!   (`deferred_stall_evidence`), which a restart sees again only as
+//!   duplicates — read at every full drive, where MDK's app reads them once
+//!   at its open, as a plane that only finishes may retain some between two
+//!   full drives. [`EpochStallDetector::threshold`] and
+//!   [`EpochStallDetector::has_signalled_at`] are that version's, with its
+//!   test.
 //!
 //! # Upstream module documentation
 //!
@@ -851,8 +860,8 @@ impl EpochStallDetector {
         // Below the observed epoch it is not a step the device is taking now,
         // and reporting it would make the next feed misread which epoch is
         // being left.
-        if from.next() > stall.epoch {
-            stall.observe_epoch(from.next());
+        if let Some(step) = from.next().filter(|step| *step > stall.epoch) {
+            stall.observe_epoch(step);
         }
         stall.observe_epoch(to);
     }
@@ -1009,6 +1018,21 @@ impl EpochStallDetector {
     /// advance alone never calls this method.
     pub fn clear_recovered_group(&mut self, group: &GroupId) {
         self.groups.remove(group);
+    }
+
+    /// The distinct-undecryptable count at which this detector arms a
+    /// backfill: how many retained objects a seed from the runtime's rows
+    /// need read.
+    pub fn threshold(&self) -> usize {
+        self.threshold
+    }
+
+    /// Whether this detector has already signalled a backfill for `group` at
+    /// `epoch` in this process.
+    pub fn has_signalled_at(&self, group: &GroupId, epoch: EpochId) -> bool {
+        self.groups
+            .get(group)
+            .is_some_and(|stall| stall.fired_at_epoch == Some(epoch))
     }
 
     /// The durable frozen-epoch evidence for `group`, for the storage row that
@@ -1214,6 +1238,20 @@ mod tests {
     /// threshold, for the tests that are not about escalation.
     fn stall_detector(threshold: usize) -> EpochStallDetector {
         EpochStallDetector::new(threshold, EPOCH_STALL_ESCALATION_ARM_THRESHOLD)
+    }
+
+    #[test]
+    fn has_signalled_at_reports_live_arms_at_their_epoch_only() {
+        let mut detector = EpochStallDetector::new(1, 3).with_wedge_rearm_interval_ms(HOUR_MS);
+        let fresh = group(2);
+        assert!(!detector.has_signalled_at(&fresh, EpochId(4)));
+        assert_eq!(
+            detector.observe_undecryptable(fresh.clone(), "m".into(), EpochId(4), T0),
+            BackfillDecision::Arm
+        );
+        assert!(detector.has_signalled_at(&fresh, EpochId(4)));
+        detector.observe_group_epoch(&fresh, EpochId(5));
+        assert!(!detector.has_signalled_at(&fresh, EpochId(5)));
     }
 
     #[test]
