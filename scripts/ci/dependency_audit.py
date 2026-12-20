@@ -84,7 +84,7 @@ REVIEW_WINDOW_DAYS = 90
 EXCEPTIONS_LINE = "- **Audit exceptions**"  # the CLAUDE.md bullet naming every ignore
 ID_LINE = re.compile(r'\s*"(RUSTSEC-\d{4}-\d{4})",?\s*(#.*)?')
 REVIEW_BY = re.compile(r"review-by:\s*(\S+)")
-SELF_TEST_CASES = 42
+SELF_TEST_CASES = 46
 
 
 class CannotVouch(Exception):
@@ -173,6 +173,29 @@ def require_documented(root, ids):
     named = [set(re.findall(r"RUSTSEC-\d{4}-\d{4}", ln)) for ln in lines if ln.startswith(EXCEPTIONS_LINE)]
     if len(named) != 1 or named[0] != set(ids):
         raise CannotVouch(f"CLAUDE.md's \"Audit exceptions\" line must name exactly the ignores of {AUDIT_TOML}")
+
+
+# What the app is built from: cargokit's cargo build, its build tool's
+# `pub get`, and the release's `flutter pub get`.
+CARGOKIT_YAML = "haven/rust_builder/cargokit.yaml"
+BUILD_TOOL_RUNNER = "haven/rust_builder/cargokit/run_build_tool.sh"
+RELEASE_WORKFLOW = ".github/workflows/release-build.yml"
+
+
+def require_pinned_builds(root):
+    """The app is built from the lockfiles audited here, or not at all: an
+    audit of a lockfile the build re-resolves vouches for nothing."""
+    def text(rel):
+        path = os.path.join(root, rel)
+        return open(path, encoding="utf-8").read() if os.path.exists(path) else ""
+    for conf in ("debug", "profile", "release"):
+        block = re.search(rf"^  {conf}:\n((?:    .*\n)*)", text(CARGOKIT_YAML), re.M)
+        if not block or "      - --locked\n" not in block.group(1):
+            raise CannotVouch(f"{CARGOKIT_YAML} must pass --locked to the {conf} build")
+    for rel, cmd in ((BUILD_TOOL_RUNNER, "pub get"), (RELEASE_WORKFLOW, "flutter pub get")):
+        gets = [ln for ln in text(rel).splitlines() if cmd in ln and not ln.lstrip().startswith("#")]
+        if not gets or any("--enforce-lockfile" not in ln for ln in gets):
+            raise CannotVouch(f"every `{cmd}` in {rel} must pass --enforce-lockfile")
 
 
 def run_cargo_audit(lock, cwd, fetch, yanked=True):
@@ -432,6 +455,7 @@ def main(argv, cargo_run=run_cargo_audit, vendored_run=run_vendored, pub=None, p
         if head == REPO_ROOT:
             require_complete(tracked("*Cargo.lock"), tracked("*pubspec.lock"))
             require_documented(REPO_ROOT, ignore_ids(REPO_ROOT))
+            require_pinned_builds(REPO_ROOT)
         with tempfile.TemporaryDirectory() as base:
             trees = [head]
             if mode == "change":
@@ -742,6 +766,31 @@ def self_test():
                 verdicts.append("refused")
         expect("CLAUDE.md naming every ignore is accepted", verdicts[0], "accepted")
         expect("CLAUDE.md missing an ignore is refused", verdicts[1], "refused")
+
+    def pinned_verdict(cargokit, runner, release):
+        with tempfile.TemporaryDirectory() as d:
+            for rel, body in ((CARGOKIT_YAML, cargokit), (BUILD_TOOL_RUNNER, runner), (RELEASE_WORKFLOW, release)):
+                os.makedirs(os.path.dirname(os.path.join(d, rel)), exist_ok=True)
+                with open(os.path.join(d, rel), "w", encoding="utf-8") as fh:
+                    fh.write(body)
+            try:
+                require_pinned_builds(d)
+                return "accepted"
+            except CannotVouch:
+                return "refused"
+
+    locked = "cargo:\n" + "".join(f"  {c}:\n    extra_flags:\n      - --locked\n      - --config\n"
+                                   for c in ("debug", "profile", "release"))
+    runner = '  (cd build_tool && "$DART" pub get --enforce-lockfile --no-precompile)\n'
+    release = "      - run: flutter pub get --enforce-lockfile\n      - run: flutter pub get --enforce-lockfile\n"
+    expect("a build pinned to the audited lockfiles is accepted", pinned_verdict(locked, runner, release), "accepted")
+    expect("a cargokit configuration without --locked is refused",
+           pinned_verdict(locked.replace("  release:\n    extra_flags:\n      - --locked\n",
+                                         "  release:\n    extra_flags:\n"), runner, release), "refused")
+    expect("a build tool resolved without its lockfile is refused",
+           pinned_verdict(locked, runner + '"$DART" pub get --no-precompile\n', release), "refused")
+    expect("a release pub get without --enforce-lockfile is refused",
+           pinned_verdict(locked, runner, release + "      - run: flutter pub get\n"), "refused")
 
     expect("every case ran", checked, SELF_TEST_CASES - 1)
     print("self-test: all cases passed" if fails == 0 else f"self-test: {fails} case(s) failed")

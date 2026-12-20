@@ -135,7 +135,7 @@ jobs:
           cache: true
 
       - name: Get dependencies
-        run: flutter pub get
+        run: flutter pub get --enforce-lockfile
 
       # Offline, from the run's set: a gap in it fails once, named as the deps
       # job's, and disk/OOM fail at once, so neither is retried into a green
@@ -222,7 +222,7 @@ jobs:
           cache: true
 
       - name: Get dependencies
-        run: flutter pub get
+        run: flutter pub get --enforce-lockfile
 
       - name: Build iOS
         run: flutter build ios --debug --no-codesign

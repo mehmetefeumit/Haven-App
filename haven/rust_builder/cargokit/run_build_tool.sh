@@ -8,10 +8,6 @@ mkdir -p "$CARGOKIT_TOOL_TEMP_DIR"
 
 cd "$CARGOKIT_TOOL_TEMP_DIR"
 
-# Write a very simple bin package in temp folder that depends on build_tool package
-# from Cargokit. This is done to ensure that we don't pollute Cargokit folder
-# with .dart_tool contents.
-
 BUILD_TOOL_PKG_DIR="$BASEDIR/build_tool"
 
 if [[ -z $FLUTTER_ROOT ]]; then # not defined
@@ -20,27 +16,21 @@ else
   DART="$FLUTTER_ROOT/bin/cache/dart-sdk/bin/dart"
 fi
 
-cat << EOF > "pubspec.yaml"
-name: build_tool_runner
-version: 1.0.0
-publish_to: none
-
-environment:
-  sdk: '>=3.0.0 <4.0.0'
-
-dependencies:
-  build_tool:
-    path: "$BUILD_TOOL_PKG_DIR"
-EOF
-
-mkdir -p "bin"
-
-cat << EOF > "bin/build_tool_runner.dart"
-import 'package:build_tool/build_tool.dart' as build_tool;
-void main(List<String> args) {
-  build_tool.runMain(args);
-}
-EOF
+# The tool is resolved from its own pubspec.lock, the one the dependency audit
+# judges, and nothing else (`--enforce-lockfile`; scripts/ci/dependency_audit.py
+# holds this): a path dependency's lockfile is ignored, so a wrapper package
+# would resolve afresh. It is resolved in a copy here, so the Cargokit folder
+# gets no .dart_tool.
+compile_tool() (
+  set -e
+  rm -rf build_tool
+  cp -R "$BUILD_TOOL_PKG_DIR" build_tool
+  rm -rf build_tool/.dart_tool
+  (cd build_tool && "$DART" pub get --enforce-lockfile --no-precompile)
+  mkdir -p bin
+  "$DART" compile kernel --packages build_tool/.dart_tool/package_config.json \
+    build_tool/bin/build_tool.dart -o bin/build_tool_runner.dill
+)
 
 # Create alias for `shasum` if it does not exist and `sha1sum` exists
 if ! [ -x "$(command -v shasum)" ] && [ -x "$(command -v sha1sum)" ]; then
@@ -72,14 +62,13 @@ fi
 
 # Run pub get if needed.
 if [ ! -f "$PACKAGE_HASH_FILE" ]; then
-    "$DART" pub get --no-precompile
-    "$DART" compile kernel bin/build_tool_runner.dart
+    compile_tool
     echo "$PACKAGE_HASH" > "$PACKAGE_HASH_FILE"
 fi
 
 # Rebuild the tool if it was deleted by Android Studio
 if [ ! -f "bin/build_tool_runner.dill" ]; then
-  "$DART" compile kernel bin/build_tool_runner.dart
+  compile_tool
 fi
 
 set +e
@@ -90,8 +79,7 @@ exit_code=$?
 
 # 253 means invalid snapshot version.
 if [ $exit_code == 253 ]; then
-  "$DART" pub get --no-precompile
-  "$DART" compile kernel bin/build_tool_runner.dart
+  compile_tool
   "$DART" bin/build_tool_runner.dill "$@"
   exit_code=$?
 fi
