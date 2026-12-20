@@ -368,8 +368,8 @@ stack_flutter() {
   # `flutter test` reuses build/unit_test_assets whenever the bundle is newer
   # than pubspec.yaml and the asset sources; which SDK compiled the shaders in
   # it is not part of that decision (flutter_tools `_needsRebuild`,
-  # flutter/flutter#128563). Pinning the coverage SDK while everything else
-  # floats on stable means switching SDKs is routine here, and a bundle left
+  # flutter/flutter#128563). Pinning the coverage SDK apart from the one the
+  # app builds with (flutter_pin.env) means switching SDKs is routine here, and a bundle left
   # behind by the other one fails every Material-ink widget test with
   # "Unsupported runtime stages format version" — dozens of red tests that
   # look like a broken suite. Cost when the SDK has not changed: one stat.

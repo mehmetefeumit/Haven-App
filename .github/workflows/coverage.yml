@@ -404,9 +404,10 @@ jobs:
 
       # Pinned for the same reason the Rust job pins rustc: `channel: stable`
       # already moved this measurement from 3.41 to 3.44.8 underneath a manifest
-      # of per-path floors. Every OTHER Flutter job keeps `channel: stable` — a
-      # new SDK breaking the app must still surface, just not as a coverage
-      # number nobody changed.
+      # of per-path floors. Every OTHER Flutter job installs the SDK Haven
+      # ships, scripts/ci/flutter_pin.env, which the dependency audit holds to
+      # the current stable release: a new SDK breaking the app surfaces in the
+      # change that moves that pin, not as a coverage number nobody changed.
       - name: Setup Flutter
         uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2.24.0
         with:

@@ -30,7 +30,7 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 
 # <lane id> <old workflow, from the repository root> <sha256>
 readonly FROZEN="
-clock-skew .github/workflows/e2e-clock-skew.yml 59c499495b0d43f432def70191dc70461c5ecc2f3432388528823af154a404a9
+clock-skew .github/workflows/e2e-clock-skew.yml 7bd4a1bc99822571722624bd0e939e1f445c1e6e1a0461bdbd0f28bcf255abe6
 "
 
 # check <root> <frozen table>

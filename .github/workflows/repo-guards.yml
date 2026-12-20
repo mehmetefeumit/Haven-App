@@ -798,6 +798,12 @@
 #     its release in a comment: a tag or branch is a name its owner can move,
 #     and resolving one is a network call a run can lose.
 #
+#   Flutter SDK pinned                scripts/ci/check_flutter_pinned.sh
+#     Every Setup Flutter step but coverage's installs the SDK
+#     scripts/ci/flutter_pin.env pins and is followed by a step proving the
+#     installed SDK's version and framework revision are the pin's; the pin
+#     file holds nothing else. The dependency audit judges that pin.
+#
 #   Diag-scan exit codes              scripts/ci/check_diag_scan_exit_codes.sh
 #     In a step that writes a `*_LEAK.txt` marker, exit code 1 means a leak
 #     and nothing else: the only literal `exit 1` is the leak branch's, and
@@ -2259,6 +2265,20 @@ jobs:
       - name: Action-pin guard self-test
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         run: bash scripts/ci/check_actions_pinned.sh --self-test
+
+      - name: Every job installs the pinned Flutter SDK
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash scripts/ci/check_flutter_pinned.sh
+
+      # A step with no version, a literal one or coverage's outside
+      # coverage.yml, no verify right after it (none, two steps later, only in
+      # a comment, the last step), and a pin file with a missing, doubled or
+      # malformed line or one declining its own release each fail; the verify
+      # refuses another version or the same version at another revision.
+      # Pinned count.
+      - name: Flutter-pin guard self-test
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash scripts/ci/check_flutter_pinned.sh --self-test
 
       # The ENFORCING half: no lane installs the app except through that
       # library, none redefines it, and every adb-using run-*.sh that launches

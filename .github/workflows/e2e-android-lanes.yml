@@ -102,6 +102,9 @@ jobs:
           cache: true
 
       # Starts the row's relays, from the image loaded above.
+
+      - name: Verify the pinned Flutter
+        run: bash scripts/ci/check_flutter_pinned.sh --verify
       - name: Prepare the lane
         timeout-minutes: 15
         env:

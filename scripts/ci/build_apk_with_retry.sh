@@ -830,7 +830,7 @@ provision_sdk() {
 # ---------------------------------------------------------------------------
 # Self-test: hermetic. A fake `flutter` on PATH, no network, no real waiting.
 # ---------------------------------------------------------------------------
-readonly SELF_TEST_FIXTURES=37
+readonly SELF_TEST_FIXTURES=38
 
 # The verbatim Gradle output of CI run 35622556197 job 106414462454. Fixtures
 # assert against what the runner actually printed, not a paraphrase of it: a
@@ -927,15 +927,25 @@ Execution failed for task ':app:compileDebugNavigationResources' (registered by 
 #
 # The fake models MEASURED behaviour and CARRIES ITS OWN CONTROL: it refuses any
 # argv that is not the `build apk --debug --target-platform <x>` this script
-# actually issues. A fake that answers the same way to everything proves nothing
+# actually issues. The one other argv it answers is `--version --machine`,
+# which scripts/build_release.sh asks before it builds (check_flutter_pinned.sh
+# --verify): the pinned SDK's version and revision, or FAKE_FLUTTER_VERSION's
+# where a case sets one; it is no build and is not counted. A fake that answers the same way to everything proves nothing
 # about what was passed to it — the lesson of the emulator probe that exited 255
 # on a headless runner while its self-test stayed green.
 write_fake_flutter() {
-  local bindir="$1" mode="$2"
+  local bindir="$1" mode="$2" pin pin_version pin_revision
+  pin="$(dirname "${BASH_SOURCE[0]}")/flutter_pin.env"
+  pin_version="$(sed -n 's/^HAVEN_FLUTTER_VERSION=//p' "${pin}")"
+  pin_revision="$(sed -n 's/^HAVEN_FLUTTER_REVISION=//p' "${pin}")"
   mkdir -p "${bindir}"
   {
     printf '#!/usr/bin/env bash\n'
     printf 'set -u\n'
+    printf 'if [[ "$*" == "--version --machine" ]]; then\n'
+    printf '  printf "{\\"frameworkVersion\\":\\"%%s\\",\\"frameworkRevision\\":\\"%s\\"}\\n" "${FAKE_FLUTTER_VERSION:-%s}"\n' \
+      "${pin_revision}" "${pin_version}"
+    printf '  exit 0\nfi\n'
     printf 'printf "%%s\\n" "$*" >> "%s/argv.log"\n' "${bindir}"
     # The control. Anything but a real build invocation is refused, loudly.
     printf 'if [[ "${1:-}" != "build" || "${2:-}" != "apk" ]]; then\n'
@@ -1713,6 +1723,22 @@ cmake;${CMAKE_VERSION} ${tmp}/p13-home/.android" ]]; then
     _fail p12 "build_release.sh must stop with its own rc 4 before Flutter when the NDK cannot be provisioned; got rc=${rc}, $(fake_invocations "${bin}") build(s): ${out}"
   fi
 
+  # (pf) scripts/build_release.sh builds only with the pinned Flutter SDK: a
+  #       `flutter` reporting another version stops it with ITS code 5 before
+  #       it provisions anything or builds.
+  ran=$(( ran + 1 ))
+  sdk="${tmp}/pf"; write_fake_sdkmanager "${sdk}" nothing ok
+  bin="${tmp}/pf-bin"; write_fake_flutter "${bin}" ok
+  rc=0
+  out="$(PATH="${bin}:${PATH}" GITHUB_ACTIONS=true FLUTTER_ROOT="${fr}" ANDROID_HOME="${sdk}" HAVEN_GRADLE_OFFLINE=1 \
+         FAKE_FLUTTER_VERSION=0.0.1 STADIA_API_KEY=self-test-not-a-key HAVEN_BUILD_MAX_ATTEMPTS=1 \
+         HAVEN_BUILD_RETRY_STATE="${tmp}/pf.budget" GRADLE_USER_HOME="${tmp}/pf-guh" \
+         bash "$(dirname "${BASH_SOURCE[0]}")/../build_release.sh" apk 2>&1)" || rc=$?
+  if (( rc != 5 )) || [[ "$(fake_invocations "${bin}")" != "0" ]] || [[ -e "${sdk}/user-home" ]] \
+     || [[ "${out}" != *"not the SDK scripts/ci/flutter_pin.env pins"* ]]; then
+    _fail pf "build_release.sh must refuse another Flutter SDK with its own rc 5 before it provisions or builds; got rc=${rc}, $(fake_invocations "${bin}") build(s): ${out}"
+  fi
+
   # ---- Offline (HAVEN_GRADLE_OFFLINE=1) and --resolve-only.
 
   # (q1) The classifier offline: Gradle's offline wording is a gap whether or
@@ -1923,7 +1949,7 @@ java.io.IOException: No space left on device"
     echo "${SCRIPT_NAME}: SELF-TEST FAILED — ran ${ran} fixture(s), expected exactly ${SELF_TEST_FIXTURES}; a fixture was added or removed without moving the pin" >&2
     return 1
   fi
-  echo "${SCRIPT_NAME}: self-test passed (${ran}/${SELF_TEST_FIXTURES} fixtures: a transient 429 is ridden out on the second attempt after exactly one ladder pause, and so is the wrapper's 504 fetching the Gradle distribution, and the fake proves it refuses both a non-build argv and a build missing the flags this script adds; a compile error and a disk exhaustion each fail once with their own exit code, their original output and the right verdict; a persistent 429 stops at exactly ${MAX_ATTEMPTS} attempts with one ::error:: saying INFRASTRUCTURE and that no test ran, the Gradle error still shown; a budget spent by an earlier build in the step starts no further attempt, and a retried build charges the shared budget while a clean one charges nothing; an attempt long enough that repeating it would not fit the budget is never started, while a short one under the same injected clock still is; every retriable signature is load-bearing on its own, this repo's real wrapped 403 is retried while a bare status line decides nothing, a plugin marker Gradle reports missing is retried while a version-less plugin request is not, the wrapper's distribution download is retried on a 5xx but not on a 404, a checksum mismatch or another URL, and a capacity signature beats a resolution one; the annotation names a rate limit only where a 429 says so, names a failed distribution download with its status, names the missing-coordinate shape as the ambiguity it is without reprinting the coordinate, and otherwise admits the cause is not knowable; a spent budget left by another run is not read; the script itself issues the build argv the lanes depend on; on CI the NDK Flutter asks for is installed in one call when missing, left alone when present and complete and reinstalled when its package.xml is missing, a truncated install is graded failed despite its manifest, its download cache cleared and the charged retry installs it, another revision is replaced, a yes-machine sdkmanager fails closed at ${MAX_ATTEMPTS} calls with one INFRASTRUCTURE annotation, a hung one is killed at the attempt bound and not repeated past the budget, and every input this script owns fails as broken before any call; end to end the script installs the Maven Central fallback init script and provisions before it builds against the real app build file, stops before Gradle when the NDK cannot be had, and off CI never touches the SDK or GRADLE_USER_HOME; CMake, which an offline AGP cannot install, is provisioned too — installed when missing, left alone when present, refused when its cmake does not run, failing closed with one annotation naming it — and --provision-only provisions both on CI, builds nothing and touches nothing off CI, and build_release.sh turns its failure into its own rc 4; every sdkmanager call runs with ANDROID_USER_HOME=\$HOME/.android, so none creates the XDG folder AGP would keep its debug keystore in; offline, Gradle's offline wording is a gap and so is every Gradle resolution wording (a missing plugin marker says nothing about offline), while rustup's reset, cargo's curl timeout and curl's failed lookup stay retriable, capacity still wins and a compile error stays one, a gap is tried once and uncharged with one ::error:: naming the coordinate (or marker) as the deps job's and no URL, the offline init script is in init.d for exactly the build and gone after it on a red build as on a green one, absent without HAVEN_GRADLE_OFFLINE, and any value but 1 is refused before a build; --resolve-only runs havenResolveAll and the aapt2 witness from haven/android through the engine with the Central fallback installed, and offline tries a gap once; --gradle-task provisions on CI and runs exactly its task line with -Ptarget-platform from haven/android through the engine, online without the offline init script, offline with the init script for exactly the task, a gap and a failing test each tried once, and a missing task line refused; one backoff per pause, the ladder fits the budget, and more attempts than the ladder repeat its last pause)."
+  echo "${SCRIPT_NAME}: self-test passed (${ran}/${SELF_TEST_FIXTURES} fixtures: a transient 429 is ridden out on the second attempt after exactly one ladder pause, and so is the wrapper's 504 fetching the Gradle distribution, and the fake proves it refuses both a non-build argv and a build missing the flags this script adds; a compile error and a disk exhaustion each fail once with their own exit code, their original output and the right verdict; a persistent 429 stops at exactly ${MAX_ATTEMPTS} attempts with one ::error:: saying INFRASTRUCTURE and that no test ran, the Gradle error still shown; a budget spent by an earlier build in the step starts no further attempt, and a retried build charges the shared budget while a clean one charges nothing; an attempt long enough that repeating it would not fit the budget is never started, while a short one under the same injected clock still is; every retriable signature is load-bearing on its own, this repo's real wrapped 403 is retried while a bare status line decides nothing, a plugin marker Gradle reports missing is retried while a version-less plugin request is not, the wrapper's distribution download is retried on a 5xx but not on a 404, a checksum mismatch or another URL, and a capacity signature beats a resolution one; the annotation names a rate limit only where a 429 says so, names a failed distribution download with its status, names the missing-coordinate shape as the ambiguity it is without reprinting the coordinate, and otherwise admits the cause is not knowable; a spent budget left by another run is not read; the script itself issues the build argv the lanes depend on; on CI the NDK Flutter asks for is installed in one call when missing, left alone when present and complete and reinstalled when its package.xml is missing, a truncated install is graded failed despite its manifest, its download cache cleared and the charged retry installs it, another revision is replaced, a yes-machine sdkmanager fails closed at ${MAX_ATTEMPTS} calls with one INFRASTRUCTURE annotation, a hung one is killed at the attempt bound and not repeated past the budget, and every input this script owns fails as broken before any call; end to end the script installs the Maven Central fallback init script and provisions before it builds against the real app build file, stops before Gradle when the NDK cannot be had, and off CI never touches the SDK or GRADLE_USER_HOME; CMake, which an offline AGP cannot install, is provisioned too — installed when missing, left alone when present, refused when its cmake does not run, failing closed with one annotation naming it — and --provision-only provisions both on CI, builds nothing and touches nothing off CI, and build_release.sh turns its failure into its own rc 4, and refuses a Flutter SDK other than the pinned one with its own rc 5 before it provisions or builds; every sdkmanager call runs with ANDROID_USER_HOME=\$HOME/.android, so none creates the XDG folder AGP would keep its debug keystore in; offline, Gradle's offline wording is a gap and so is every Gradle resolution wording (a missing plugin marker says nothing about offline), while rustup's reset, cargo's curl timeout and curl's failed lookup stay retriable, capacity still wins and a compile error stays one, a gap is tried once and uncharged with one ::error:: naming the coordinate (or marker) as the deps job's and no URL, the offline init script is in init.d for exactly the build and gone after it on a red build as on a green one, absent without HAVEN_GRADLE_OFFLINE, and any value but 1 is refused before a build; --resolve-only runs havenResolveAll and the aapt2 witness from haven/android through the engine with the Central fallback installed, and offline tries a gap once; --gradle-task provisions on CI and runs exactly its task line with -Ptarget-platform from haven/android through the engine, online without the offline init script, offline with the init script for exactly the task, a gap and a failing test each tried once, and a missing task line refused; one backoff per pause, the ladder fits the budget, and more attempts than the ladder repeat its last pause)."
   return 0
 }
 

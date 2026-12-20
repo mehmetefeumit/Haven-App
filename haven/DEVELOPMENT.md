@@ -4,7 +4,7 @@
 
 | Dependency | Purpose | Installation |
 |------------|---------|--------------|
-| [Flutter SDK](https://docs.flutter.dev/get-started/install/linux/android) | App framework | See Flutter docs |
+| [Flutter SDK](https://docs.flutter.dev/get-started/install/linux/android), the version in `scripts/ci/flutter_pin.env` | App framework | See Flutter docs. CI installs exactly that SDK, and `scripts/build_release.sh` refuses any other (`scripts/ci/check_flutter_pinned.sh --verify`) |
 | [Android SDK](https://developer.android.com/studio) | Android build tools | Via Android Studio or command-line tools |
 | [Android NDK](https://developer.android.com/ndk) | Native development (for Rust FFI) | Installed automatically by Flutter |
 | [Rust](https://rustup.rs) ≥ 1.97.1 | `haven-core` and the FFI crate | `rustup toolchain install 1.97.1` — MDK v0.10.4's SQLCipher build (`libsqlite3-sys` from `rusqlite@5ae7fdf`) uses `cfg_select!`, which older compilers reject |

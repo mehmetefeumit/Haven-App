@@ -46,14 +46,22 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      # Floats on stable (coverage.yml and the Android lanes pin). A stable
-      # release can change gen-l10n output (3.50.2 did, flutter/191072); the
-      # parity script's drift check then fails until lib/l10n is regenerated.
+      - name: Pin Flutter
+        run: bash scripts/ci/check_flutter_pinned.sh --env
+
+      # The pinned SDK (scripts/ci/flutter_pin.env). A Flutter release can
+      # change gen-l10n output (3.50.2 did, flutter/191072); the parity
+      # script's drift check then fails the change that moves the pin until
+      # lib/l10n is regenerated with it.
       - name: Setup Flutter
         uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2.24.0
         with:
           channel: stable
+          flutter-version: ${{ env.HAVEN_FLUTTER_VERSION }}
           cache: true
+
+      - name: Verify the pinned Flutter
+        run: bash scripts/ci/check_flutter_pinned.sh --verify
 
       - name: Get dependencies
         run: flutter pub get --enforce-lockfile
