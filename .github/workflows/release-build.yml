@@ -239,7 +239,7 @@ jobs:
           }
 
       - name: Get dependencies
-        run: flutter pub get
+        run: flutter pub get --enforce-lockfile
 
       # No Gradle dependency set here, on purpose — see the
       # HAVEN_GRADLE_DEPS-EXEMPT reason on this job. This build resolves its
@@ -464,7 +464,7 @@ jobs:
           working-directory: haven/ios
 
       - name: Get dependencies
-        run: flutter pub get
+        run: flutter pub get --enforce-lockfile
 
       # Install the Match-provisioned Apple Distribution cert + "match AppStore
       # com.oblivioustech.haven" profile READ-ONLY into a temporary CI keychain, and switch

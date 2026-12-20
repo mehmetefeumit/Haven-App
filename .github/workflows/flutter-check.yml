@@ -56,7 +56,7 @@ jobs:
           cache: true
 
       - name: Get dependencies
-        run: flutter pub get
+        run: flutter pub get --enforce-lockfile
 
       - name: Analyze (errors + warnings gate; infos advisory)
         run: flutter analyze --no-fatal-infos
