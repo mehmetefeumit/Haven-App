@@ -1,12 +1,13 @@
-//! How long a receive pass waits for the engine's own deadlines in place.
+//! How long a receive pass waits for the engine's own deadlines in place,
+//! and how a receive plane takes each of its holds.
 //!
 //! Under MDK's pinned convergence policy v1 a received commit or proposal is
 //! `Buffered` until its convergence pass closes, `V1_SETTLEMENT_QUIESCENCE_MS`
 //! after the last convergence-relevant input, and a peer's `SelfRemove`
 //! eviction falls due a small jitter after that. Neither is signalled in the
-//! ingest's own effects: the engine reports them only as cutoffs
-//! ([`SessionManager::receive_retick_after`]). A pass that advanced once would
-//! strand them until an unrelated later event.
+//! ingest's own effects: the runtime reports them only as cutoffs
+//! ([`receive_retick_after`]). A pass that advanced once would strand them
+//! until an unrelated later event.
 //!
 //! # Rule 15
 //!
@@ -17,8 +18,12 @@
 
 use std::time::Duration;
 
-use crate::nostr::mls::types::GroupId;
-use crate::nostr::mls::SessionManager;
+use crate::nostr::mls::types::{AccountDeviceEffects, GroupId};
+use crate::nostr::mls::{
+    fold_effects, receive_retick_after, still_owes_advance, ChangeNote, Held, Receive,
+    ReceiveState, SessionHost,
+};
+use crate::relay::runtime_transport::DriveMode;
 
 /// How many times a receive path re-advances a group the engine still owes a
 /// deadline before yielding for this pass.
@@ -42,26 +47,24 @@ pub const RECEIVE_RETICK_HORIZON: Duration =
 /// The groups a receive pass re-ticks next and how long it waits first.
 ///
 /// Every group the last batch left owing an advance, plus every group it just
-/// advanced that the engine still owes a deadline within
+/// advanced that the runtime still owes a deadline within
 /// [`RECEIVE_RETICK_HORIZON`]. The wait is the nearest such deadline, or none.
-pub async fn next_receive_retick(
-    session: &SessionManager,
+///
+/// A `SelfRemove` eviction's deadline counts only where the hold `rx` may
+/// stage it: a [`DriveMode::Full`] hold, of a circle whose routing no other
+/// client's collides with. Any other hold would wake for a commit it will not
+/// make.
+pub fn next_receive_retick(
+    rx: &mut Receive<'_>,
+    host: &SessionHost,
     advanced: &[GroupId],
     mut owing: Vec<GroupId>,
 ) -> (Vec<GroupId>, Duration) {
-    // A group whose eviction this pass just rolled back owes nothing more to
-    // it while its epoch stands: the engine re-arms that eviction for its next
-    // advance, not for this pass.
-    let mut kept = Vec::with_capacity(owing.len());
-    for gid in owing {
-        if !session.eviction_retick_held(&gid).await {
-            kept.push(gid);
-        }
-    }
-    owing = kept;
+    let full = host.gate().mode() == Some(DriveMode::Full);
     let mut deadlines = Vec::with_capacity(advanced.len());
     for gid in advanced {
-        if let Some(after) = session.receive_retick_after(gid).await {
+        let commits = full && !routing_collided(host, gid);
+        if let Some(after) = receive_retick_after(rx, gid, commits) {
             deadlines.push(after);
             if !owing.contains(gid) {
                 owing.push(gid.clone());
@@ -71,21 +74,70 @@ pub async fn next_receive_retick(
     (owing, deadlines.into_iter().min().unwrap_or(Duration::ZERO))
 }
 
-/// Owes the next plane that drains (`SessionManager::take_owed_advance`)
-/// every group a drain leaves unfinished: each one `pending` still names —
-/// cut by the drain's deadline or out of the deadlines it may wait out — and
-/// each one it advanced that the engine still owes work it named no deadline
-/// for (`SessionManager::still_owes_advance`): an advance whose pass was not
-/// yet settled returns without naming its group again.
-pub(crate) async fn owe_unfinished(
-    session: &SessionManager,
+/// Whether `group`'s routing collides with another circle's, or the notes
+/// cannot say: its sends are held, so no eviction is staged for it.
+fn routing_collided(host: &SessionHost, group: &GroupId) -> bool {
+    host.notes().stands(group, ChangeNote::RoutingCollision) != Some(false)
+}
+
+/// Owes the next plane that drains every group a drain leaves unfinished.
+///
+/// That is each one `pending` still names — cut by the drain's deadline or
+/// out of the deadlines it may wait out — and each one it advanced that the
+/// runtime still owes work it named no deadline for ([`still_owes_advance`]):
+/// an advance whose pass was not yet settled returns without naming its group
+/// again. The next plane takes them ([`ReceiveState::take_owed_advance`]).
+pub fn owe_unfinished(
+    rx: &mut Receive<'_>,
+    state: &ReceiveState,
     mut pending: Vec<GroupId>,
     advanced: &[GroupId],
 ) {
     for group_id in advanced {
-        if !pending.contains(group_id) && session.still_owes_advance(group_id).await {
+        if !pending.contains(group_id) && still_owes_advance(rx, group_id) {
             pending.push(group_id.clone());
         }
     }
-    session.owe_advance(&pending);
+    state.owe_advance(&pending);
+}
+
+/// A receive plane's hold in `mode`, and what the hold owed before the
+/// plane's own calls (see [`begin_hold`]).
+///
+/// # Errors
+///
+/// [`Held`] while the open's pass over the store is unfinished.
+pub async fn plane_hold<'h>(
+    host: &'h SessionHost,
+    state: &ReceiveState,
+    mode: DriveMode,
+) -> Result<(Receive<'h>, AccountDeviceEffects), Held> {
+    let mut rx = host.receive(mode).await?;
+    let owed = begin_hold(&mut rx, host, state).await;
+    Ok((rx, owed))
+}
+
+/// What every hold a plane takes is owed before its own calls, folded.
+///
+/// That is the drain an earlier hold left unfinished when a runtime call of
+/// its own was dropped, then what holds drained beyond their callers' calls
+/// ([`ReceiveState::fold_asked_again`]). The events are the plane's to
+/// deliver, as an advance's are.
+pub async fn begin_hold(
+    rx: &mut Receive<'_>,
+    host: &SessionHost,
+    state: &ReceiveState,
+) -> AccountDeviceEffects {
+    let mut owed = AccountDeviceEffects::default();
+    if host.take_redrain_owed() {
+        if let Ok(drained) = rx.drain_events().await {
+            state.fold(rx, host, &drained);
+            fold_effects(rx, host, &drained);
+            owed.absorb_account_effects(drained);
+        }
+    }
+    let asked = state.fold_asked_again(rx, host);
+    fold_effects(rx, host, &asked);
+    owed.absorb_account_effects(asked);
+    owed
 }

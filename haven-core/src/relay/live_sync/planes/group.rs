@@ -5,7 +5,6 @@
 //! socket.
 
 use nostr::prelude::{Filter, Kind, SingleLetterTag, Timestamp};
-use nostr::Alphabet;
 
 /// The group-message kind this plane subscribes to (MIP-04 `kind:445`).
 ///
@@ -35,10 +34,7 @@ pub fn group_filter(group_ids_hex: &[String], since_secs: i64) -> Filter {
     let since = u64::try_from(since_secs).unwrap_or(0);
     Filter::new()
         .kind(GROUP_EVENT_KIND)
-        .custom_tags(
-            SingleLetterTag::lowercase(Alphabet::H),
-            group_ids_hex.iter().cloned(),
-        )
+        .custom_tags(SingleLetterTag::LOWERCASE_H, group_ids_hex.iter().cloned())
         .since(Timestamp::from(since))
 }
 
@@ -55,7 +51,7 @@ mod tests {
         assert_eq!(f.since, Some(Timestamp::from(1_234)));
 
         // The `#h` generic tag must contain exactly the supplied hex ids.
-        let h = SingleLetterTag::lowercase(Alphabet::H);
+        let h = SingleLetterTag::LOWERCASE_H;
         let values = f.generic_tags.get(&h).expect("#h tag present");
         assert!(values.contains("aa00"));
         assert!(values.contains("bb11"));
