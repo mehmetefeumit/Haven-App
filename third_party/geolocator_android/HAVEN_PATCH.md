@@ -2,9 +2,10 @@
 
 Upstream: pub.dev `geolocator_android` 5.3.1 (MIT, Baseflow), archive
 sha256 `913c686ad80c3d1bc6b9997298c0a6dadff69e5ce6c23a31e0543985df7fe25c`.
-`haven/pubspec.yaml` selects this copy through `dependency_overrides`, and
-`scripts/ci/check_vendored_current.sh` fails the dependency audit (every CI
-run, and weekly) once pub.dev publishes a newer version.
+`haven/pubspec.yaml` selects this copy through `dependency_overrides`. Once
+pub.dev publishes a newer version, `scripts/ci/check_vendored_current.sh` makes
+it a dependency-audit finding: the daily audit opens an issue for it and the
+release gate refuses to release until this copy is moved.
 
 ## Why
 

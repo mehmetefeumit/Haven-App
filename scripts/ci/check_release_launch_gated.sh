@@ -64,6 +64,13 @@
 #      through darwin's legacy Keychain fallback — in one uncommented
 #      `readonly BASELINE_TAG='v0.1.19'`, and its main() runs the baseline leg
 #      once: after the first 11.x release the upgrade leg stores no such item.
+#   G15 nothing is released with a dependency finding (owner decision D1):
+#      every job of release-build.yml that needs no other runs
+#      `python3 -I scripts/ci/dependency_audit.py full` as its step's whole
+#      command, under no `if:` and never continuing on error. G12 holds every
+#      other job behind those jobs, and the audit refuses any finding on the
+#      tagged tree, including one ci.yml's change-scoped audit let through
+#      because the change did not bring it.
 #
 # G4 and G9 read a script only from a step's `run:` line whose whole command is
 # `bash <script> <args>` (no prefix, and no `||`, `&&`, `;`, pipe, subshell or
@@ -92,7 +99,7 @@ readonly IOS_RUNNER_REL='tooling/e2e/ci/run-launch-gate-ios.sh'
 # simulator. Read from lines that are neither comments nor a --self-test.
 export APPLE_BUILD_ERE='boot-ios-sim\.sh|flutter build (ios|ipa)|build_release\.sh ipa|xcodebuild|aarch64-apple-ios'
 # Pinned, because a mutation that stops running is a deleted check.
-readonly SELF_TEST_MUTATIONS=91
+readonly SELF_TEST_MUTATIONS=96
 
 # The block of one top-level job (`  <key>:` up to the next one).
 job_block() { # <workflow> <job key>
@@ -390,6 +397,16 @@ check() { # <root>
   done
   ! grep -Eq '^    if:.*(always|failure|cancelled)\(\)' "${rel}" \
     || err "G12: a job's if: runs it past a failed need, so past the fixture check"
+  for key in ${roots}; do
+    job_block "${rel}" "${key}" | awk '
+      function done_step() { if (audit && !cond && !lenient) ok = 1; audit = cond = lenient = 0 }
+      /^      - / { done_step() }
+      /^        if:/ { cond = 1 }
+      /^        continue-on-error:/ { lenient = 1 }
+      /^        run: python3 -I scripts\/ci\/dependency_audit\.py full$/ { audit = 1 }
+      END { done_step(); exit !ok }' \
+      || err "G15: ${key} needs no job, so it must run python3 -I scripts/ci/dependency_audit.py full as a whole step, with no if: and never continuing on error"
+  done
 
   local suite step phase cmd n
   suite="$(job_block "${rc}" haven-core-suite)"
@@ -427,7 +444,7 @@ check() { # <root>
     || err "G14: run-launch-gate-ios.sh main() must run leg_upgrade baseline from BASELINE_TAG once"
 
   (( errs == 0 )) || return 1
-  echo "release launch gates wired (G1-G14)"
+  echo "release launch gates wired (G1-G15)"
 }
 
 self_test() {
@@ -538,6 +555,11 @@ self_test() {
   expect "the iOS baseline yields to the environment" 1 "${IOS_RUNNER_REL}" "s/^readonly BASELINE_TAG='v0\.1\.19'$/readonly BASELINE_TAG=\"\$\{HAVEN_BASELINE:-v0.1.19\}\"/"
   expect "the iOS baseline leg is commented out" 1 "${IOS_RUNNER_REL}" 's/^(    )(leg_upgrade baseline )/\1# \2/'
   expect "the iOS baseline leg is dropped" 1 "${IOS_RUNNER_REL}" '/^    leg_upgrade baseline /d'
+  expect "the release's dependency audit is dropped" 1 "${RELEASE_REL}" '/- name: Refuse to release with any dependency finding/,/dependency_audit\.py full$/d'
+  expect "the release's dependency audit runs on a tag only" 1 "${RELEASE_REL}" 's/^(      - name: Refuse to release with any dependency finding)$/\1\n        if: github.ref_type != .tag./'
+  expect "the release's dependency audit continues on error" 1 "${RELEASE_REL}" 's/^(      - name: Refuse to release with any dependency finding)$/\1\n        continue-on-error: true/'
+  expect "the release's dependency audit's failure is swallowed" 1 "${RELEASE_REL}" 's/^(        run: python3 -I scripts\/ci\/dependency_audit\.py full)$/\1 || true/'
+  expect "the release's dependency audit judges a change only" 1 "${RELEASE_REL}" 's/dependency_audit\.py full$/dependency_audit.py change HEAD~1/'
   expect "the peer is built after the exchange" 1 "${RUST_CHECK_REL}" '/^      - name: Build the release peer$/,/mixed_version_exchange\.sh peers /{H;d}; /mixed_version_exchange\.sh run /G'
   # A mutation whose sed matches nothing leaves rc 0 and fails above; this
   # catches a case that stopped running at all.

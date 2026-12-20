@@ -112,6 +112,25 @@ jobs:
           # shellcheck disable=SC2086 # one tag per word
           bash scripts/ci/check_upgrade_fixture_present.sh ${tags}
 
+      # Haven never ships with a dependency finding (owner decision D1,
+      # docs/CI_RESTRUCTURE_PLAN.md §8.5): every finding dependency_audit.py
+      # reports on the tagged tree, in any lockfile or vendored package,
+      # refuses the release here, before anything is built. ci.yml's audit
+      # judges a change only by what it brings, so this is the one place a
+      # finding already merged stops a release; a reviewed ignore in
+      # haven-core/.cargo/audit.toml is the only way past one.
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        with:
+          tool: cargo-audit
+          fallback: none
+
+      - name: Refuse to release with any dependency finding
+        timeout-minutes: 10
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 -I scripts/ci/dependency_audit.py full
+
       - name: Require ci.yml's gate jobs to have passed on this commit
         env:
           GH_TOKEN: ${{ github.token }}

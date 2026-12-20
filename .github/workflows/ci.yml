@@ -94,11 +94,15 @@ jobs:
     name: Coverage
     uses: ./.github/workflows/coverage.yml
 
-  # cargo-audit against the RustSec advisory DB, and every vendored package
-  # against its latest upstream release (also runs weekly on its own).
+  # Every lockfile against the RustSec and GitHub advisory databases, and every
+  # vendored package against its latest release: red only for a finding this
+  # change brings (owner decision D1). What is already merged is filed daily
+  # by audit-daily.yml and refused by release-build.yml's gate.
   dependency-audit:
     name: Dependency Audit
     uses: ./.github/workflows/audit.yml
+    with:
+      mode: change
 
   # ---------------------------------------------------------------------------
   # Stage 2 — repo guards: every fast, deterministic policy/privacy invariant,

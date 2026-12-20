@@ -28,8 +28,8 @@
 #       reached through indirection (a matrix value, a repository variable)
 #       is not seen.
 #
-# When 4.x leaves every lockfile, check_audit_ignores_live.sh fails on the
-# stale ignore; this guard is deleted with it.
+# When 4.x leaves every lockfile, dependency_audit.py reports the stale ignore
+# as a finding; this guard is deleted with it.
 #
 # Pure grep/awk, no toolchain.
 #

@@ -1,0 +1,65 @@
+# The daily dependency audit (owner decision D1, docs/CI_RESTRUCTURE_PLAN.md §7, §8.5).
+#
+# Pull requests and pushes are judged only by the findings they bring
+# (audit.yml mode `change`), so a finding a new advisory makes in code already
+# merged is surfaced here: audit.yml in mode `full` over main every day, and
+# one open issue per finding, closed once the audit stops reporting it. The
+# release gate refuses every finding as well; this is what makes one visible
+# before a release is attempted.
+#
+# The filer holds `issues: write`, so it lives in this scheduled workflow and
+# never in a job a pull request can reach; the audit itself gets
+# `contents: read` only.
+#
+# The cron, `41 5 * * *`, is off the hour and shares its (minute, hour) with no
+# other `- cron:` in the tree (check_soak_lane_reachable.sh L8 reds one that
+# does).
+
+name: Dependency Audit (daily)
+
+on:
+  schedule:
+    - cron: '41 5 * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+jobs:
+  audit:
+    name: Dependency Audit
+    uses: ./.github/workflows/audit.yml
+    with:
+      mode: full
+    permissions:
+      contents: read
+
+  # Runs after a red audit too, since findings are what turn it red; an audit
+  # that could not vouch leaves its verdict `unknown` and the filer changes
+  # nothing.
+  issues:
+    name: one issue per finding
+    needs: [audit]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Fetch the audit's findings
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dependency-audit-findings
+          path: ${{ runner.temp }}/audit
+
+      - name: Keep one open issue per finding
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I scripts/ci/file_audit_issues.py "${RUNNER_TEMP}/audit/dependency-audit.json"
