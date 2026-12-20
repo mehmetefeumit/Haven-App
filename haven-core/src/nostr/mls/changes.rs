@@ -1183,11 +1183,17 @@ mod tests {
             .collect()
     }
 
-    /// The `KeyPackage` `party` published to `relay`, named by its event.
+    /// The `KeyPackage` `party` published, its inbox on `relay`, named by
+    /// its event. Published to a relay of its own, so the inbox holds only
+    /// what is sent to it.
     async fn key_package(party: &Party, relay: &ScriptedRelay) -> KeyPackage {
-        let own = endpoints(&[relay]);
-        party.host.routing().set_own(own.clone(), own);
+        let published_to = ScriptedRelay::start();
+        party
+            .host
+            .routing()
+            .set_own(endpoints(&[relay]), endpoints(&[&published_to]));
         let mut drive = party.host.drive().await.expect("a hold");
+        let _pass = crate::nostr::mls::key_packages::ready_to_publish(&drive);
         let minted = drive
             .publish_fresh_key_package()
             .await

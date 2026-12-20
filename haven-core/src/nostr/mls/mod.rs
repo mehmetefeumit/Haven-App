@@ -38,6 +38,7 @@ mod kept_input;
 mod key_packages;
 #[cfg(test)]
 pub(crate) mod ledger_test_support;
+mod maintenance;
 mod open;
 mod open_timings;
 mod reads;
@@ -66,11 +67,15 @@ pub(crate) use epoch_stall::{EpochStallEvidence, StallEvidence};
 #[cfg(test)]
 pub(crate) use host::tests as host_tests;
 pub use host::{
-    owns_event, CircleView, Drive, Held, NotMade, Reading, Receive, Runtime, RuntimeReads,
+    owns_event, CircleView, Drive, Held, Locked, NotMade, Reading, Receive, Runtime, RuntimeReads,
     SealHeld, SessionHost, Standing, UnsentRemoval,
 };
 pub use kept_input::{KeptEvent, KeptInput, KEPT_BYTES_PER_CIRCLE, KEPT_EVENTS_PER_CIRCLE};
-pub use key_packages::HavenKeyPackagePublisher;
+pub use key_packages::{
+    is_conformant_slot_id, mint_slot_id, HavenKeyPackagePublisher, KeyPackageState, SlotRead,
+};
+#[cfg(any(test, feature = "test-utils"))]
+pub use maintenance::{build_kp_maintenance_events, MintedKeyPackage};
 #[cfg(any(test, feature = "test-utils"))]
 pub use open::TestOpening;
 pub use open::{

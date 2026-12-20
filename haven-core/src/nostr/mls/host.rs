@@ -53,6 +53,7 @@ use transport_nostr_peeler::NostrInboxSealer;
 
 use super::commit_notes::{ChangeNote, ChangeNotice, CommitNotes};
 use super::key_packages::HavenKeyPackagePublisher;
+use super::maintenance::MaintenanceMarks;
 use super::open::OpenPass;
 use super::open_timings::{MigrationBuckets, SessionOpenBuckets};
 use super::reads::SessionHeld;
@@ -516,6 +517,7 @@ pub struct SessionHost {
     open_timings: SessionOpenBuckets,
     migration: MigrationBuckets,
     groups_at_open: Vec<GroupId>,
+    marks: MaintenanceMarks,
     /// This session's entry in [`LIVE_STORES`].
     registered: u64,
     /// Declared last so it is dropped last: the store's path is released only
@@ -594,6 +596,7 @@ impl SessionHost {
             open_timings: parts.open_timings,
             migration: parts.migration,
             groups_at_open,
+            marks: MaintenanceMarks::default(),
             registered,
             _live: parts.live,
         }
@@ -685,17 +688,22 @@ impl SessionHost {
     ///
     /// As [`Self::receive`].
     pub async fn drive_background(&self, sends: BackgroundSends) -> Result<Drive<'_>, Held> {
-        // The window runs from the plane's call: what the wait for the lock
-        // took is gone from it.
+        self.locked()
+            .await
+            .drive_background_with(sends, || true)
+            .await
+    }
+
+    /// The lock alone, for a background plane that bounds its wait for it
+    /// ([`Locked::drive_background_with`]): dropped before it is ready, it
+    /// has held and called nothing.
+    pub async fn locked(&self) -> Locked<'_> {
         let asked = self.uptime.elapsed();
-        let rt = self.runtime.lock().await;
-        let waited = self.uptime.elapsed().saturating_sub(asked);
-        let sends = BackgroundSends {
-            window: sends.window.map(|window| window.saturating_sub(waited)),
-            ..sends
-        };
-        let rx = self.hold(rt, Gate::Background(sends))?;
-        Ok(Drive(self.asked_again(rx).await))
+        Locked {
+            host: self,
+            asked,
+            rt: self.runtime.lock().await,
+        }
     }
 
     /// `rx`, having asked again for the removals the open found unsent if a
@@ -734,12 +742,14 @@ impl SessionHost {
             Gate::Mode(mode) => self.gate.set(mode),
             Gate::Background(sends) => self.gate.set_background(sends),
         }
+        // In every hold, whatever it may send: the sweep sends nothing.
         Ok(Receive {
             rt,
             host: self,
             touched: Touched::default(),
             in_flight: false,
-        })
+        }
+        .swept())
     }
 
     /// The host's handle on the session's store: the runtime's own
@@ -769,6 +779,11 @@ impl SessionHost {
     /// Where the runtime's sends are routed.
     pub(crate) const fn routing(&self) -> &HavenRouting {
         &self.routing
+    }
+
+    /// What the maintenance passes keep.
+    pub(super) const fn marks(&self) -> &MaintenanceMarks {
+        &self.marks
     }
 
     /// What is kept per circle about its commits.
@@ -944,6 +959,7 @@ pub trait RuntimeReads {
     fn periodic_maintenance_policy(&self) -> AccountResult<PeriodicMaintenancePolicy>;
     fn maintenance_is_paused(&self) -> bool;
     fn open_timings(&self) -> &SessionOpenTimings;
+    fn wall_clock_now(&self) -> Timestamp;
 }
 
 impl RuntimeReads for Runtime {
@@ -1032,6 +1048,46 @@ impl RuntimeReads for Runtime {
     fn open_timings(&self) -> &SessionOpenTimings {
         Self::open_timings(self)
     }
+    fn wall_clock_now(&self) -> Timestamp {
+        Self::wall_clock_now(self)
+    }
+}
+
+/// The lock, held for a background hold not yet begun
+/// ([`SessionHost::locked`]).
+pub struct Locked<'a> {
+    host: &'a SessionHost,
+    asked: std::time::Duration,
+    rt: MutexGuard<'a, Runtime>,
+}
+
+impl<'a> Locked<'a> {
+    /// The lock for a background plane, as [`SessionHost::drive_background`]
+    /// takes it, if `stands` still answers `true` now that it is held: what
+    /// the caller reads to decide it — a burst a pause may end — is read
+    /// after the wait. The window runs from the call that asked for the
+    /// lock: what the wait took is gone from it.
+    ///
+    /// # Errors
+    ///
+    /// [`Held`] when `stands` answers `false`, or as
+    /// [`SessionHost::receive`].
+    pub async fn drive_background_with(
+        self,
+        sends: BackgroundSends,
+        stands: impl FnOnce() -> bool + Send,
+    ) -> Result<Drive<'a>, Held> {
+        if !stands() {
+            return Err(Held);
+        }
+        let waited = self.host.uptime.elapsed().saturating_sub(self.asked);
+        let sends = BackgroundSends {
+            window: sends.window.map(|window| window.saturating_sub(waited)),
+            ..sends
+        };
+        let rx = self.host.hold(self.rt, Gate::Background(sends))?;
+        Ok(Drive(self.host.asked_again(rx).await))
+    }
 }
 
 /// The lock, for reads: the runtime's [`RuntimeReads`].
@@ -1066,6 +1122,13 @@ impl std::ops::Deref for Receive<'_> {
 
     fn deref(&self) -> &(dyn RuntimeReads + 'static) {
         &*self.rt
+    }
+}
+
+impl<'a> Receive<'a> {
+    /// The host this hold is of.
+    pub(super) const fn host(&self) -> &'a SessionHost {
+        self.host
     }
 }
 
@@ -1820,13 +1883,17 @@ pub mod tests {
             self.keys.public_key().to_hex()
         }
 
-        /// A `KeyPackage` another account can invite this one with: the one
-        /// this session published to `relay`, named by the event it was
-        /// published in.
+        /// A `KeyPackage` another account can invite this one with, its
+        /// inbox on `relay`: the one this session published, named by the
+        /// event it was published in. Published to a relay of its own, so
+        /// the inbox holds only what is sent to it.
         async fn key_package(&self, relay: &ScriptedRelay) -> KeyPackage {
-            let own = endpoints(&[relay]);
-            self.host.routing().set_own(own.clone(), own);
+            let published_to = ScriptedRelay::start();
+            self.host
+                .routing()
+                .set_own(endpoints(&[relay]), endpoints(&[&published_to]));
             let mut drive = self.host.drive().await.expect("a hold");
+            let _pass = crate::nostr::mls::key_packages::ready_to_publish(&drive);
             let minted = drive
                 .publish_fresh_key_package()
                 .await
