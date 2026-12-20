@@ -19,17 +19,35 @@ fi
 # The tool is resolved from its own pubspec.lock, the one the dependency audit
 # judges, and nothing else (`--enforce-lockfile`; scripts/ci/dependency_audit.py
 # holds this): a path dependency's lockfile is ignored, so a wrapper package
-# would resolve afresh. It is resolved in a copy here, so the Cargokit folder
-# gets no .dart_tool.
+# would resolve afresh. It is resolved in a copy, so the Cargokit folder gets no
+# .dart_tool, and the copy's package config is then pointed back at the
+# original: the Android build finds its linker, this script, next to the
+# build_tool package it runs from.
 compile_tool() (
   set -e
-  rm -rf build_tool
+  rm -rf build_tool .dart_tool
   cp -R "$BUILD_TOOL_PKG_DIR" build_tool
   rm -rf build_tool/.dart_tool
   (cd build_tool && "$DART" pub get --enforce-lockfile --no-precompile)
+  cat << 'EOF' > repoint_config.dart
+import 'dart:convert';
+import 'dart:io';
+
+void main(List<String> args) {
+  final config = jsonDecode(File(args[0]).readAsStringSync()) as Map<String, dynamic>;
+  final packages = config['packages'] as List<dynamic>;
+  final tool = packages.singleWhere((p) => p['name'] == 'build_tool') as Map<String, dynamic>;
+  tool['rootUri'] = Directory(args[2]).absolute.uri.toString();
+  File(args[1])
+    ..createSync(recursive: true)
+    ..writeAsStringSync(jsonEncode(config));
+}
+EOF
+  "$DART" repoint_config.dart build_tool/.dart_tool/package_config.json \
+    .dart_tool/package_config.json "$BUILD_TOOL_PKG_DIR"
   mkdir -p bin
-  "$DART" compile kernel --packages build_tool/.dart_tool/package_config.json \
-    build_tool/bin/build_tool.dart -o bin/build_tool_runner.dill
+  "$DART" compile kernel --packages .dart_tool/package_config.json \
+    "$BUILD_TOOL_PKG_DIR/bin/build_tool.dart" -o bin/build_tool_runner.dill
 )
 
 # Create alias for `shasum` if it does not exist and `sha1sum` exists
@@ -42,13 +60,14 @@ fi
 # is the case for our build_tool_runner. So instead we precompile the package
 # ourselves.
 # To invalidate the cached kernel we use the hash of ls -LR of the build_tool
-# package directory. This should be good enough, as the build_tool package
+# package directory and of this script, which decides how the tool is
+# resolved. This should be good enough, as the build_tool package
 # itself is not meant to have any path dependencies.
 
 if [[ "$OSTYPE" == "darwin"* ]]; then
-  PACKAGE_HASH=$(ls -lTR "$BUILD_TOOL_PKG_DIR" | shasum)
+  PACKAGE_HASH=$(ls -lTR "$BUILD_TOOL_PKG_DIR" "$BASEDIR/run_build_tool.sh" | shasum)
 else
-  PACKAGE_HASH=$(ls -lR --full-time "$BUILD_TOOL_PKG_DIR" | shasum)
+  PACKAGE_HASH=$(ls -lR --full-time "$BUILD_TOOL_PKG_DIR" "$BASEDIR/run_build_tool.sh" | shasum)
 fi
 
 PACKAGE_HASH_FILE=".package_hash"
