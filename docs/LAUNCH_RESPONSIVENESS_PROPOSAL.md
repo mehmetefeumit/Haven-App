@@ -548,8 +548,7 @@ and assert the camera is where the user put it.
      before the session.
    - **Every phase-one failure is "unknown, retry", never an empty list.**
      The store uses a 2 s busy timeout, and a keyed read that fails for any
-     reason, a busy store included, falls into the "migrate an unencrypted
-     database" branch and returns an error (`circle/storage.rs:563-580`).
+     reason, a busy store included, returns an error (`CircleStorage::new`).
    - **Phase-one rows carry an explicit "not yet known" health state.** The
      Dart `Circle` defaults to "live" (`services/circle_service.dart:299`),
      and the publish filter, the sheet and the attention badge would treat

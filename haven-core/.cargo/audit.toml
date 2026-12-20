@@ -1,7 +1,7 @@
 # cargo-audit configuration: Haven's REVIEWED AUDIT EXCEPTIONS.
 #
-# Each id below is an advisory a review found cannot reach Haven, or can reach
-# it only by the path its block names, in a crate no compatible release fixes. The release gate honours these and refuses every
+# Each id below is an advisory a review found cannot reach Haven, in a crate no
+# compatible release fixes. The release gate honours these and refuses every
 # other finding (owner decisions, 2026-12-19 and 2026-12-20; the plan's §8.5).
 # They are kept from being forgotten (scripts/ci/dependency_audit.py):
 #   - CLAUDE.md's "Audit exceptions" line names exactly these ids;
@@ -82,14 +82,13 @@ ignore = [
   # has no App Group or file sharing, so the one writer short of root is a
   # tampered backup restored onto a device, this one or another (IOS-BACKUP:
   # the data directory is backed up; only its keys stay on this device).
-  # Risk: none through the keyed opens of session-v2.sqlite, circles-v2.db and
-  # tiles-v2.db. SQLCipher checks each page's HMAC, held in the page's last 64
-  # bytes, before using any byte of it (on by default; neither Haven nor MDK
-  # turns it off), so a short frame fails the check and the page is wiped.
-  # Residual: CircleStorage::migrate_to_encrypted opens a circles-v2.db its key
-  # cannot read WITHOUT a key and copies it into the encrypted store, so a
-  # planted plaintext file with a crafted -wal could carry stale process memory
-  # into circle rows (pre-existing; needs write access to the data directory).
+  # Risk: none. Every shipped open (session-v2.sqlite, circles-v2.db,
+  # tiles-v2.db) is keyed, and SQLCipher checks each page's HMAC, held in the
+  # page's last 64 bytes, before using any byte of it (on by default; neither
+  # Haven nor MDK turns it off), so a short frame fails the check and the page
+  # is wiped. A circles-v2.db its key cannot read is refused, never read
+  # without the key (the unkeyed migration was deleted 2026-12-20,
+  # a_plaintext_file_is_refused_and_left_untouched).
   # Lift when: MDK >= v0.22.0 (rusqlite 0.41; libsqlite3-sys at rusqlite@0f1ab73,
   # SQLCipher 4.20.0 / SQLite 3.54.1) and the compiled sqlite3.c reads
   # SQLITE_VERSION >= 3.54.0 (the advisory matches by version alone).
@@ -97,8 +96,8 @@ ignore = [
   # cipher_use_hmac or sets a plaintext header, writes remote bytes to a file in
   # the data directory, or moves that directory somewhere shared (App Group,
   # external storage, a desktop build).
-  # Reviewed 2026-12-20 (rusqlite 5ae7fdf, MDK fcc85ed): every shipped open but
-  # migrate_to_encrypted keys SQLCipher before its first read.
+  # Reviewed 2026-12-20 (rusqlite 5ae7fdf, MDK fcc85ed): every shipped open
+  # keys SQLCipher before its first read.
   # review-by: 2027-03-20
   "RUSTSEC-2026-0459",
 

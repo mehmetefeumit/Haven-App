@@ -60,9 +60,9 @@ silence the advisory's return.
   another (IOS-BACKUP: the directory is backed up, its keys stay on the device). Every
   keyed open checks each page's HMAC, held in the page's last 64 bytes, before
   using it, so a short frame wipes the page and stale memory never reaches a
-  query. The residual is the one unkeyed open,
-  `CircleStorage::migrate_to_encrypted`, which reads a `circles-v2.db` its
-  key cannot open as plaintext. Lifted by MDK ≥ v0.22.0 (SQLCipher 4.20.0 /
+  query, and every shipped open is keyed: a `circles-v2.db` its key cannot
+  read is refused, never read without it (the unkeyed migration was deleted
+  on 2026-12-20). Lifted by MDK ≥ v0.22.0 (SQLCipher 4.20.0 /
   SQLite 3.54.1; `docs/MDK_UPSTREAM_TRACKER.md` T-LIBSQLITE-PATCH), confirmed
   by the compiled `SQLITE_VERSION`.
 

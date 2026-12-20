@@ -578,16 +578,18 @@ impl CircleStorage {
                     })
                     .is_ok()
                 {
-                    // Key works (DB already encrypted with this key, or new)
                     let storage = Self {
                         conn: Mutex::new(conn),
                     };
                     storage.initialize_schema()?;
                     return Ok(storage);
                 }
-                // Existing DB is unencrypted — migrate it
-                drop(conn);
-                return Self::migrate_to_encrypted(path, hex_key);
+                // Never read without the key: every shipped open of this file is
+                // keyed, and a keyless read is the one way a planted plaintext
+                // file (with a crafted `-wal`, RUSTSEC-2026-0459) reaches a row.
+                return Err(CircleError::Storage(
+                    "Database is encrypted with a different key, or not encrypted".to_string(),
+                ));
             }
 
             // New database — schema will be created encrypted
@@ -601,82 +603,6 @@ impl CircleStorage {
         // No encryption key — open normally
         let conn = Connection::open(path)?;
         Self::apply_hardening_pragmas(&conn)?;
-        let storage = Self {
-            conn: Mutex::new(conn),
-        };
-        storage.initialize_schema()?;
-        Ok(storage)
-    }
-
-    /// Migrates an existing unencrypted database to encrypted storage.
-    ///
-    /// Uses `SQLCipher`'s `ATTACH` + `sqlcipher_export()` to copy all data
-    /// from the unencrypted database into a new encrypted database, then
-    /// replaces the original file.
-    fn migrate_to_encrypted(path: &Path, hex_key: &str) -> Result<Self> {
-        crate::sqlcipher_init::ensure()?;
-        // First, verify the existing DB is actually unencrypted by reading without a key.
-        // If we can't read it, it's encrypted with a different key — don't corrupt it.
-        {
-            let verify_conn = Connection::open(path)?;
-            verify_conn
-                .query_row("SELECT count(*) FROM sqlite_master", [], |r| {
-                    r.get::<_, i64>(0)
-                })
-                .map_err(|_| {
-                    CircleError::Storage(
-                        "Database appears encrypted with a different key; cannot migrate"
-                            .to_string(),
-                    )
-                })?;
-        }
-
-        let temp_path = path.with_extension("db.encrypting");
-
-        // Clean up any leftover temp file from a previous failed migration
-        if temp_path.exists() {
-            let _ = std::fs::remove_file(&temp_path);
-        }
-
-        // Open old unencrypted DB (no PRAGMA key)
-        let old_conn = Connection::open(path)?;
-
-        // Attach a new encrypted database
-        let temp_str = temp_path.to_string_lossy();
-        old_conn.execute_batch(&format!(
-            "ATTACH DATABASE '{temp_str}' AS encrypted KEY \"x'{hex_key}'\""
-        ))?;
-
-        // Export all data to the encrypted database
-        let export_result = old_conn.execute_batch("SELECT sqlcipher_export('encrypted')");
-
-        if let Err(e) = export_result {
-            // Clean up temp file on export failure
-            old_conn.execute_batch("DETACH DATABASE encrypted").ok();
-            drop(old_conn);
-            let _ = std::fs::remove_file(&temp_path);
-            return Err(CircleError::Storage(format!(
-                "Failed to export data during migration: {e}"
-            )));
-        }
-
-        old_conn.execute_batch("DETACH DATABASE encrypted")?;
-        drop(old_conn);
-
-        // Replace old DB with encrypted one
-        std::fs::rename(&temp_path, path).map_err(|e| {
-            // Clean up temp file if rename fails
-            let _ = std::fs::remove_file(&temp_path);
-            CircleError::Storage(format!("Failed to replace database during migration: {e}"))
-        })?;
-
-        log::info!("circles.db migrated from unencrypted to encrypted storage");
-
-        // Open the new encrypted DB
-        let conn = Connection::open(path)?;
-        Self::apply_hardening_pragmas(&conn)?;
-        conn.execute_batch(&format!("PRAGMA key = \"x'{hex_key}'\""))?;
-
         let storage = Self {
             conn: Mutex::new(conn),
         };
@@ -904,9 +830,8 @@ impl CircleStorage {
         // see `apply_hardening_pragmas`.
         //
         // Applied via `apply_hardening_pragmas` so EVERY connection path (`new`
-        // encrypted + unencrypted, `migrate_to_encrypted`,
-        // `new_unencrypted`/`in_memory`) gets the identical set, including
-        // `busy_timeout` on `circles.db`. On the encrypted path this runs AFTER
+        // encrypted + unencrypted, `new_unencrypted`/`in_memory`) gets the
+        // identical set, including `busy_timeout` on `circles.db`. On the encrypted path this runs AFTER
         // `PRAGMA key` (as before), preserving the codec binding.
         //
         // We deliberately do NOT touch `PRAGMA journal_mode`: SQLCipher
@@ -5135,50 +5060,44 @@ mod tests {
             storage.save_circle(&circle).unwrap();
         }
 
-        // Attempt to open with key2 — should trigger migration (treats as unencrypted)
-        // which will fail because the DB is encrypted, not unencrypted
         let result = CircleStorage::new(&db_path, Some(&key2));
-        // The migration attempt should fail (can't read encrypted DB without key)
         assert!(
             result.is_err(),
             "Wrong key should fail to open encrypted DB"
         );
     }
 
+    /// A file the key cannot read is never read without it (RUSTSEC-2026-0459:
+    /// a planted plaintext file with a crafted `-wal` reaches a row only
+    /// through a keyless read): the keyed open refuses it and leaves it as it
+    /// was, with nothing copied out of it.
     #[test]
-    fn migrate_unencrypted_to_encrypted() {
+    fn a_plaintext_file_is_refused_and_left_untouched() {
         let dir = tempfile::TempDir::new().unwrap();
-        let db_path = dir.path().join("migrate_test.db");
-        let key = test_hex_key();
-
-        // Create unencrypted DB with data
+        let db_path = dir.path().join("plaintext.db");
         {
             let storage = CircleStorage::new(&db_path, None).expect("should create unencrypted DB");
-            let circle = create_test_circle(1);
-            storage.save_circle(&circle).unwrap();
-            let contact = create_test_contact(2);
-            storage.save_contact(&contact).unwrap();
+            storage.save_circle(&create_test_circle(1)).unwrap();
         }
+        let before = std::fs::read(&db_path).unwrap();
 
-        // Reopen with encryption — should auto-migrate
-        {
-            let storage =
-                CircleStorage::new(&db_path, Some(&key)).expect("should migrate to encrypted DB");
-            let circles = storage.get_all_circles().unwrap();
-            assert_eq!(circles.len(), 1, "Circle data should survive migration");
-            assert_eq!(circles[0].display_name, "Test Circle 1");
+        let Err(err) = CircleStorage::new(&db_path, Some(&test_hex_key())) else {
+            panic!("a keyed open must refuse a file its key cannot read")
+        };
+        assert!(matches!(err, CircleError::Storage(_)), "{err:?}");
 
-            let contacts = storage.get_all_contacts().unwrap();
-            assert_eq!(contacts.len(), 1, "Contact data should survive migration");
-        }
-
-        // Verify the DB is now encrypted (can reopen with key)
-        {
-            let storage = CircleStorage::new(&db_path, Some(&key))
-                .expect("should reopen encrypted DB after migration");
-            let circles = storage.get_all_circles().unwrap();
-            assert_eq!(circles.len(), 1);
-        }
+        assert_eq!(
+            std::fs::read(&db_path).unwrap(),
+            before,
+            "the file was changed"
+        );
+        let names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["plaintext.db"], "something was written beside it");
+        let storage = CircleStorage::new(&db_path, None).expect("still plaintext");
+        assert_eq!(storage.get_all_circles().unwrap().len(), 1);
     }
 
     #[test]
@@ -5239,7 +5158,7 @@ mod tests {
     }
 
     #[test]
-    fn migration_does_not_corrupt_encrypted_db() {
+    fn a_wrong_key_does_not_corrupt_the_encrypted_db() {
         let dir = tempfile::TempDir::new().unwrap();
         let db_path = dir.path().join("no_corrupt.db");
         let key1 = test_hex_key();
@@ -5280,30 +5199,6 @@ mod tests {
                 "Data should be intact after wrong-key attempt"
             );
         }
-    }
-
-    #[test]
-    fn no_temp_file_left_after_migration() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let db_path = dir.path().join("clean_migrate.db");
-        let temp_path = db_path.with_extension("db.encrypting");
-        let key = test_hex_key();
-
-        // Create unencrypted DB
-        {
-            let storage = CircleStorage::new(&db_path, None).expect("should create unencrypted DB");
-            let circle = create_test_circle(1);
-            storage.save_circle(&circle).unwrap();
-        }
-
-        // Migrate to encrypted
-        CircleStorage::new(&db_path, Some(&key)).expect("should migrate");
-
-        // Verify no temp file left behind
-        assert!(
-            !temp_path.exists(),
-            "Temp file should be cleaned up after successful migration"
-        );
     }
 
     // ==================== Last-Known Location Tests ====================
