@@ -41,6 +41,7 @@ pub(crate) mod ledger_test_support;
 mod open;
 mod open_timings;
 mod reads;
+mod receive;
 mod retention;
 mod signer;
 pub mod storage;
@@ -72,6 +73,18 @@ pub use open_timings::{
     SessionOpenPhase,
 };
 pub use reads::{CommitStanding, EngineRecovery, GroupReads, SessionHeld};
+#[cfg(any(test, feature = "test-utils"))]
+pub use receive::ORDER_PANIC_FOR_TEST;
+pub use receive::{
+    accept_welcome, acknowledge_outputs, confirm_rejoin, event_group_id,
+    event_to_transport_message, groups_of, groups_owing_advance, groups_owing_service, ingest,
+    inner_location_content, location_result_from_event, order_for_ingest, owed_joins,
+    preview_welcome, receive_retick_after, reconciliation_inventory, refetch_spacing_secs,
+    screen_before_auth, still_owes_advance, IngestClass, NotAnInvitation, OwedJoin, OwedRange,
+    RangePass, ReceiveState, RefusedRedeliveryLedger, DEFERRED_PEEL_DRAIN_ADVANCES,
+    DEFERRED_PEEL_DRAIN_BUDGET, MAX_REFUSED_IDS_PER_GROUP, MAX_REQUEUE_ATTEMPTS,
+    REFETCH_SPACING_BASE_SECS, REFETCH_SPACING_CAP_SECS, SEND_PEEL_DRAIN_ADVANCES,
+};
 pub use retention::{bounded_retention_secs, RetentionBoundPeeler};
 pub use signer::HavenIdentityProofSigner;
 pub use storage::StorageConfig;
