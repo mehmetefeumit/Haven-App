@@ -1,16 +1,14 @@
 //! The receive supervisor: a RAW `client.notifications()` loop, decoupled from
 //! ingest by a bounded channel.
 //!
-//! # Why a raw loop (not `handle_notifications`)
+//! # Why a raw loop
 //!
-//! `Client::handle_notifications` exits permanently on a single broadcast
-//! `Lagged` (it treats both `Lagged` and `Closed` as a clean stop). A slow
-//! `SQLCipher` ingest could lag the pool's notification channel and silently
-//! kill the receive path forever. Instead [`run_receiver`] consumes
-//! `client.notifications()` directly, treats `Lagged` as `continue` (losing
-//! deliveries beats losing the plane, and what the skip costs the CURSOR is
-//! suppressed — see the `Lagged` arm) and only `Closed`/`Shutdown` as a stop.
-//! It also **decouples**
+//! A slow `SQLCipher` ingest could lag the pool's notification channel, and a
+//! gap must cost neither the plane nor the cursor. [`run_receiver`] consumes
+//! `client.notifications().with_gaps()` directly, treats a gap as `continue`
+//! (losing deliveries beats losing the plane, and what the skip costs the
+//! CURSOR is suppressed — see the gap arm) and only the stream's end or
+//! `Shutdown` as a stop. It also **decouples**
 //! receive from ingest: it only `try_send`s onto a bounded channel so the
 //! notification consumer never blocks, while a separate [`run_worker`] drains
 //! that channel and awaits the engine ingest.
@@ -25,10 +23,10 @@
 //! reaches no worker and no engine, and this generation's `EOSE` would otherwise
 //! advance the persisted cursor straight over it.
 //!
-//! A broadcast `Lagged` on the notification stream is the same loss with no
-//! event left to hold: it reports a count. The receiver suppresses the pending
-//! advance of every generation open at that moment instead, which is as narrow
-//! as an unattributable skip allows (see the `Lagged` arm).
+//! A gap in the notification stream is the same loss with no event left to
+//! hold: it reports a count. The receiver suppresses the pending advance of
+//! every generation open at that moment instead, which is as narrow as an
+//! unattributable skip allows (see the gap arm).
 //!
 //! # The stored replay
 //!
@@ -46,19 +44,18 @@
 //!
 //! # Write serialization (Rule 14)
 //!
-//! Every MLS-mutating call runs through the one process-global
-//! [`crate::nostr::mls::SessionManager`] behind its single `tokio` mutex, so the
-//! engine ingest and any foreground send serialize automatically — no per-circle
-//! write gate is needed anymore (plan §5.4).
+//! Every MLS-mutating call runs in a hold of the one process-global
+//! [`crate::nostr::mls::SessionHost`] behind its single lock, so the engine
+//! ingest and any foreground send serialize automatically — no per-circle
+//! write gate is needed (plan §5.4).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+use futures::{Stream, StreamExt};
 use nostr::prelude::{Event, Kind, PublicKey, RelayMessage, RelayUrl, SubscriptionId};
-use nostr_sdk::prelude::{RelayNotification, RelayStatus};
-use nostr_sdk::RelayPoolNotification;
-use tokio::sync::broadcast::error::RecvError;
-use tokio::sync::{broadcast, mpsc, oneshot, watch, RwLock};
+use nostr_sdk::prelude::{ClientNotification, RelayNotification, RelayStatus};
+use tokio::sync::{mpsc, oneshot, watch, RwLock};
 
 use crate::relay::circle_handle;
 use crate::relay::identity::{AuthTracker, AuthVerdict};
@@ -264,8 +261,9 @@ pub enum NotifDisposition {
 ///
 /// `Event` is forwarded from HERE, every time a relay sends it, and the pool's
 /// own `Event` notification is ignored. The pool raises that one only for an id
-/// its per-client tracker has not seen (`nostr-relay-pool` 0.44
-/// `relay/inner.rs:1211-1243`), so it drops every redelivery for the life of the
+/// its database has not saved (`nostr-sdk` 0.45 `relay/inner.rs:1656-1692`; the
+/// `Message` form is sent for every frame, `:1500-1506`), so it drops every
+/// redelivery for the life of the
 /// session — including the one a held cursor exists to obtain, for an object the
 /// engine refused and kept nothing of (Security Rule 12; Marmot
 /// `transports/nostr.md`, `resource_refused`). The engine is the one dedupe: it
@@ -276,7 +274,7 @@ pub enum NotifDisposition {
 /// which is what lets the cursor advance to that REQ's LOCAL open time instead
 /// of to an event's remotely-chosen `created_at`.
 ///
-/// `Closed` is the only one that can END a REQ. nostr-relay-pool deletes the
+/// `Closed` is the only one that can END a REQ. The pool deletes the
 /// subscription for most `CLOSED` reasons and never re-issues it, not even on a
 /// later socket reconnect — a permanent receive blackout behind a `Connected`
 /// relay (see [`super::repair`]). Forwarding it is what lets the worker repair
@@ -290,13 +288,13 @@ pub enum NotifDisposition {
 /// work and status churn on demand, which is precisely what the `CLOSED` screen
 /// exists to deny.
 #[must_use]
-pub const fn notification_disposition(n: &RelayPoolNotification) -> NotifDisposition {
+pub fn notification_disposition(n: &ClientNotification) -> NotifDisposition {
     match n {
-        RelayPoolNotification::Event { .. } => NotifDisposition::Ignore,
-        RelayPoolNotification::Shutdown => NotifDisposition::Stop,
-        RelayPoolNotification::Message { message, .. } => match message {
+        ClientNotification::Event { .. } => NotifDisposition::Ignore,
+        ClientNotification::Shutdown => NotifDisposition::Stop,
+        ClientNotification::Message { message, .. } => match message.as_ref() {
             RelayMessage::Event { .. } => NotifDisposition::Forward,
-            RelayMessage::EndOfStoredEvents(_) => NotifDisposition::ForwardEose,
+            RelayMessage::EndOfStoredEvents { .. } => NotifDisposition::ForwardEose,
             RelayMessage::Closed { .. } => NotifDisposition::ForwardClosed,
             _ => NotifDisposition::Ignore,
         },
@@ -347,7 +345,7 @@ pub fn plane_wants_event(ctx: &SubCtx, event: &Event, own_pubkey: &PublicKey) ->
         // A gift wrap is authored by a throwaway key by construction (NIP-59),
         // so the `#p` routing tag — never the author — is what says it is ours.
         PlaneKind::Inbox => {
-            event.kind == Kind::GiftWrap && event.tags.public_keys().any(|pk| pk == own_pubkey)
+            event.kind == Kind::GiftWrap && event.tags.public_keys().any(|pk| pk == *own_pubkey)
         }
     }
 }
@@ -427,21 +425,21 @@ fn report_worker_gone(processor: &EngineProcessor, wedged: &AtomicBool) {
     log::warn!("[live_sync::receiver] ingest worker exited; receive plane is down");
 }
 
-/// The RAW notifications receiver: forwards first-seen events onto `tx`, never
-/// blocking on decrypt, surviving `Lagged`, stopping only on `Closed`/`Shutdown`,
-/// the explicit `shutdown` flag, or `cancel`.
+/// The RAW notifications receiver: forwards every relay `EVENT` frame onto
+/// `tx`, never blocking on decrypt.
+///
+/// It survives a gap, and stops only at the stream's end or `Shutdown`, the
+/// explicit `shutdown` flag, or `cancel`.
 ///
 /// # Why `cancel` exists (and why `shutdown` is not enough)
 ///
 /// `shutdown` is polled at the TOP of the loop, so a task parked in
-/// `notifications.recv().await` never observes it. Before this parameter the
-/// only other wake path was the pool's `Shutdown` notification — and that is
-/// **not guaranteed to arrive**. `RelayPool::shutdown` latches an atomic
-/// *before* awaiting `force_remove_all_relays()` and only then sends the
-/// notification, so a caller that bounds the shutdown with a timeout (as
-/// `LiveSyncCore::stop_inner` does) can drop the future in between: the
-/// notification is never sent, and because the latch is already set, no retry
-/// will ever send it.
+/// `notifications.next().await` never observes it. The only other wake path is
+/// the pool's `Shutdown` notification — and that is **not guaranteed to
+/// arrive**. The pool sends it only once its shutdown holds the pool's relay
+/// lock (nostr-sdk 0.45 `pool/mod.rs:87-93, 945-962`), so a caller that bounds
+/// the shutdown with a timeout (as `LiveSyncCore::stop_inner` does) can drop
+/// the future first, and the notification is never sent.
 ///
 /// That leaves this task parked forever holding its `mpsc::Sender`, which keeps
 /// `run_worker` alive, which holds `Arc<EngineProcessor>` → `Arc<CircleManager>`
@@ -466,8 +464,8 @@ fn report_worker_gone(processor: &EngineProcessor, wedged: &AtomicBool) {
 /// silently while `is_running()` (a shutdown flag) still answered `true`, so
 /// neither the Dart self-heal nor the health tick had any reason to restart the
 /// session. See [`super::session::LiveSyncCore::is_running`].
-pub async fn run_receiver(
-    mut notifications: broadcast::Receiver<RelayPoolNotification>,
+pub async fn run_receiver<G>(
+    notifications: impl Stream<Item = Result<ClientNotification, G>>,
     pool: PlaneKind,
     tx: mpsc::Sender<RawSignal>,
     processor: Arc<EngineProcessor>,
@@ -475,6 +473,7 @@ pub async fn run_receiver(
     wedged: Arc<AtomicBool>,
     mut cancel: watch::Receiver<bool>,
 ) {
+    futures::pin_mut!(notifications);
     loop {
         if shutdown.load(Ordering::Acquire) {
             break;
@@ -487,19 +486,18 @@ pub async fn run_receiver(
             // — which is the case that matters, because `stop` raises cancel
             // before it touches anything else.
             _ = cancel.wait_for(|cancelled| *cancelled) => break,
-            received = notifications.recv() => received,
+            received = notifications.next() => received,
         };
         match notification {
-            Ok(n) => match notification_disposition(&n) {
+            Some(Ok(n)) => match notification_disposition(&n) {
                 NotifDisposition::Forward => {
-                    if let RelayPoolNotification::Message {
-                        relay_url,
-                        message:
-                            RelayMessage::Event {
-                                subscription_id,
-                                event,
-                            },
-                    } = n
+                    let ClientNotification::Message { relay_url, message } = n else {
+                        continue;
+                    };
+                    if let RelayMessage::Event {
+                        subscription_id,
+                        event,
+                    } = *message
                     {
                         // try_send (never await) so the notification consumer
                         // cannot lag the pool; a full channel drops to cursor
@@ -525,10 +523,12 @@ pub async fn run_receiver(
                     }
                 }
                 NotifDisposition::ForwardEose => {
-                    if let RelayPoolNotification::Message {
-                        relay_url,
-                        message: RelayMessage::EndOfStoredEvents(subscription_id),
-                    } = n
+                    let ClientNotification::Message { relay_url, message } = n else {
+                        continue;
+                    };
+                    if let RelayMessage::EndOfStoredEvents {
+                        subscription_id, ..
+                    } = *message
                     {
                         // Dropped on a full channel like any other signal — and
                         // dropping it is the SAFE direction: a missed EOSE only
@@ -547,14 +547,13 @@ pub async fn run_receiver(
                     }
                 }
                 NotifDisposition::ForwardClosed => {
-                    if let RelayPoolNotification::Message {
-                        relay_url,
-                        message:
-                            RelayMessage::Closed {
-                                subscription_id,
-                                message,
-                            },
-                    } = n
+                    let ClientNotification::Message { relay_url, message } = n else {
+                        continue;
+                    };
+                    if let RelayMessage::Closed {
+                        subscription_id,
+                        message,
+                    } = *message
                     {
                         // Classify at the edge: the reason is attacker-chosen
                         // free text whose only use is its NIP-01 prefix, so it
@@ -604,10 +603,10 @@ pub async fn run_receiver(
                 NotifDisposition::Stop => break,
                 NotifDisposition::Ignore => {}
             },
-            // A lagged broadcast must NOT kill the receiver; the loop simply
-            // iterates again. Only a closed channel stops it.
+            // A gap must NOT kill the receiver; the loop simply iterates
+            // again. Only the stream's end stops it.
             //
-            // Rule 12, coarsely: `Lagged` reports a COUNT, not the events, so
+            // Rule 12, coarsely: a gap reports a COUNT, not the events, so
             // there is no `created_at` to hold a cursor at and no circle to hold
             // — but "an unknown set was skipped" is still expressible. Every
             // generation still OWED an advance loses it, so no EOSE this session
@@ -617,17 +616,17 @@ pub async fn run_receiver(
             // the alternative is the silent backlog loss the rule names,
             // permanent and across restarts.
             //
-            // Reaching this needs the pool's `POOL_NOTIF_CAP` broadcast to
+            // Reaching this needs the pool's `POOL_NOTIF_CAP` channel to
             // overrun while this loop — which does nothing but `try_send` and,
             // on overflow, one anchor write — is unscheduled. Not necessarily
-            // 8192 EVENTS, though: the pool broadcasts every relay MESSAGE too,
+            // that many EVENTS, though: the pool sends every relay MESSAGE too,
             // and those cost the sender no signature, so a connected relay can
             // reach the cap with chatter. That is why the suppression is the
             // safe side of the trade — under exactly that flood, advancing
             // would let the flooder choose which of its own deliveries we lose
             // for good.
-            Err(RecvError::Lagged(_)) => processor.note_delivery_gap(),
-            Err(RecvError::Closed) => break,
+            Some(Err(_)) => processor.note_delivery_gap(),
+            None => break,
         }
     }
 }
@@ -655,18 +654,17 @@ impl InboxAuthWatch {
     /// strfry's `already authenticated` to a second challenge's answer — is no
     /// verdict ([`AuthTracker`]).
     pub(crate) fn observe(&mut self, notification: &RelayNotification) -> Option<SubscriptionId> {
-        if let RelayNotification::Message {
-            message:
-                RelayMessage::Closed {
-                    subscription_id,
-                    message,
-                },
-        } = notification
-        {
-            if !self.auth.is_authenticated() && refuses_read(message) {
-                self.refused = Some(subscription_id.clone().into_owned());
+        if let RelayNotification::Message { message } = notification {
+            if let RelayMessage::Closed {
+                subscription_id,
+                message,
+            } = message.as_ref()
+            {
+                if !self.auth.is_authenticated() && refuses_read(message) {
+                    self.refused = Some(subscription_id.clone().into_owned());
+                }
+                return None;
             }
-            return None;
         }
         match self.auth.observe(notification) {
             Some(AuthVerdict::Authenticated) => self.refused.take(),
@@ -693,38 +691,42 @@ impl InboxAuthWatch {
 /// the worker [`RawSignal::Authenticated`] when a REQ it refused until this
 /// device authenticated may be asked again.
 ///
-/// Its receiver is taken before the relay is dialled, so a relay that
+/// Its stream is taken before the relay is dialled, so a relay that
 /// challenges on connect is read from the first frame. It ends at `cancel`,
 /// when `generation` moves past `mine` (the relay object it reads was
-/// replaced after a pause), when the relay's channel closes (the object was
-/// replaced and dropped: a re-dial, or an open's rebuild in the foreground),
-/// or at a `Shutdown` once the session is shutting down. The `Shutdown` a
-/// pause's disconnect sends is left to those: the object is replaced
-/// whenever it is dialled again.
-pub(crate) async fn run_auth_watch(
+/// replaced after a pause), when the relay's stream ends, or when the relay
+/// object is shut down: it is replaced whenever it is dialled again, and a
+/// pause's disconnect leaves it `Idle` (`nostr-sdk` 0.45
+/// `relay/inner.rs:1707-1719`).
+pub(crate) async fn run_auth_watch<G>(
     relay_url: RelayUrl,
-    mut notifications: broadcast::Receiver<RelayNotification>,
+    notifications: impl Stream<Item = Result<RelayNotification, G>>,
     tx: mpsc::Sender<RawSignal>,
-    shutdown: Arc<AtomicBool>,
     mut generation: watch::Receiver<u64>,
     mine: u64,
     mut cancel: watch::Receiver<bool>,
 ) {
+    futures::pin_mut!(notifications);
     let mut watch = InboxAuthWatch::default();
     loop {
         let notification = tokio::select! {
             biased;
             _ = cancel.wait_for(|cancelled| *cancelled) => break,
             _ = generation.wait_for(|current| *current != mine) => break,
-            received = notifications.recv() => received,
+            received = notifications.next() => received,
         };
         let notification = match notification {
-            Ok(notification) => notification,
+            Some(Ok(notification)) => notification,
             // A skipped verdict leaves the refusal on the gated schedule.
-            Err(RecvError::Lagged(_)) => continue,
-            Err(RecvError::Closed) => break,
+            Some(Err(_)) => continue,
+            None => break,
         };
-        if matches!(notification, RelayNotification::Shutdown) && shutdown.load(Ordering::Acquire) {
+        if matches!(
+            notification,
+            RelayNotification::RelayStatus {
+                status: RelayStatus::Shutdown
+            }
+        ) {
             break;
         }
         if let Some(subscription_id) = watch.observe(&notification) {
@@ -848,9 +850,9 @@ fn anchor_end_of_stored_events(processor: &EngineProcessor, ctx: &SubCtx, key: &
                     );
                 }
             }
-            // An eviction left due is staged by the drive alone, once its
-            // circle is caught up (`SessionManager::may_stage_left_due`):
-            // nothing else would ask for that drive now.
+            // The circle is caught up: what waited on that — maintenance
+            // authors nothing for a circle that is not — is a full drive's,
+            // and nothing else would ask for that drive now.
             processor.request_drive();
         }
         // The inbox cursor used to be advanced by the FOREGROUND, from the gift
@@ -1111,7 +1113,7 @@ async fn work(
                         // Counted under the lock a flush releases under, so
                         // no release can come before the count it ends.
                         if let Some(circle) = &held.began {
-                            processor.session().hold_live_replay(circle);
+                            processor.receive_state().hold_live_replay(circle);
                         }
                         drop(stored);
                         if held.count >= hold_cap || held.bytes >= hold_bytes {
@@ -1159,7 +1161,7 @@ pub(super) async fn flush_stored(
     }
     // Only once what they held is in may their circles seal again.
     for circle in &held_circles {
-        processor.session().release_live_replay(circle);
+        processor.receive_state().release_live_replay(circle);
     }
     drop(stored);
 }
@@ -1184,7 +1186,7 @@ impl crate::relay::negentropy::NegSink for LiveSink<'_> {
         route: &crate::relay::negentropy::NegRoute,
         events: Vec<(crate::nostr::mls::IngestClass, Event)>,
     ) -> bool {
-        self.processor.session().hold_pager_commits(
+        self.processor.receive_state().hold_pager_commits(
             &route.group_id,
             events
                 .iter()
@@ -1249,25 +1251,21 @@ async fn ingest_group_event(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nostr::prelude::{EventBuilder, Keys, Kind, SingleLetterTag};
-    use nostr::Alphabet;
+    use nostr::prelude::{EventBuilder, FinalizeEvent as _, Keys, Kind};
 
     fn commit_event_with_h(h_value: &str) -> Event {
         EventBuilder::new(Kind::Custom(445), "ciphertext")
-            .tags(vec![nostr::prelude::Tag::custom(
-                nostr::TagKind::SingleLetter(SingleLetterTag::lowercase(Alphabet::H)),
-                [h_value],
-            )])
-            .sign_with_keys(&Keys::generate())
+            .tags(vec![nostr::prelude::Tag::custom("h", [h_value])])
+            .finalize(&Keys::generate())
             .unwrap()
     }
 
     fn closed(sub: &str, message: &str) -> RelayNotification {
         RelayNotification::Message {
-            message: RelayMessage::Closed {
+            message: Box::new(RelayMessage::Closed {
                 subscription_id: std::borrow::Cow::Owned(SubscriptionId::new(sub)),
                 message: std::borrow::Cow::Owned(message.to_owned()),
-            },
+            }),
         }
     }
 
@@ -1426,7 +1424,7 @@ mod tests {
     #[test]
     fn extract_h_tag_absent_yields_none() {
         let ev = EventBuilder::new(Kind::Custom(445), "x")
-            .sign_with_keys(&Keys::generate())
+            .finalize(&Keys::generate())
             .unwrap();
         assert_eq!(extract_group_id_hex(&ev), None);
     }
@@ -1434,7 +1432,7 @@ mod tests {
     fn giftwrap_routed_to(recipient: &nostr::prelude::PublicKey) -> Event {
         EventBuilder::new(Kind::GiftWrap, "sealed")
             .tags(vec![nostr::prelude::Tag::public_key(*recipient)])
-            .sign_with_keys(&Keys::generate())
+            .finalize(&Keys::generate())
             .unwrap()
     }
 
@@ -1473,16 +1471,13 @@ mod tests {
         ));
         // A 445 with no `#h` at all cannot be routed to a circle.
         let no_h = EventBuilder::new(Kind::Custom(445), "x")
-            .sign_with_keys(&Keys::generate())
+            .finalize(&Keys::generate())
             .unwrap();
         assert!(!plane_wants_event(&ctx, &no_h, &stranger));
         // Right routing tag, wrong kind: the group REQ asked for 445 only.
         let wrong_kind = EventBuilder::new(Kind::Custom(446), "x")
-            .tags(vec![nostr::prelude::Tag::custom(
-                nostr::TagKind::SingleLetter(SingleLetterTag::lowercase(Alphabet::H)),
-                ["aa00"],
-            )])
-            .sign_with_keys(&Keys::generate())
+            .tags(vec![nostr::prelude::Tag::custom("h", ["aa00"])])
+            .finalize(&Keys::generate())
             .unwrap();
         assert!(!plane_wants_event(&ctx, &wrong_kind, &stranger));
     }
@@ -1504,14 +1499,14 @@ mod tests {
         ));
         // No routing tag at all.
         let untagged = EventBuilder::new(Kind::GiftWrap, "sealed")
-            .sign_with_keys(&Keys::generate())
+            .finalize(&Keys::generate())
             .unwrap();
         assert!(!plane_wants_event(&ctx, &untagged, &own));
         // Our `#p`, but not a gift wrap: the inbox consumer peels with NIP-59
         // alone, so anything else on this REQ is a relay speaking out of turn.
         let wrong_kind = EventBuilder::new(Kind::Custom(445), "x")
             .tags(vec![nostr::prelude::Tag::public_key(own)])
-            .sign_with_keys(&Keys::generate())
+            .finalize(&Keys::generate())
             .unwrap();
         assert!(!plane_wants_event(&ctx, &wrong_kind, &own));
     }
@@ -1537,19 +1532,19 @@ mod tests {
     fn notification_disposition_classifies_each_arm() {
         let relay_url = RelayUrl::parse("wss://relay.example").unwrap();
         let ev = commit_event_with_h("aa00");
-        let relay_event = RelayPoolNotification::Message {
+        let relay_event = ClientNotification::Message {
             relay_url: relay_url.clone(),
-            message: RelayMessage::Event {
+            message: Box::new(RelayMessage::Event {
                 subscription_id: std::borrow::Cow::Owned(SubscriptionId::new("sub")),
                 event: std::borrow::Cow::Owned(ev.clone()),
-            },
+            }),
         };
         assert_eq!(
             notification_disposition(&relay_event),
             NotifDisposition::Forward,
             "every EVENT a relay sends is forwarded, a redelivery included"
         );
-        let first_seen = RelayPoolNotification::Event {
+        let first_seen = ClientNotification::Event {
             relay_url,
             subscription_id: SubscriptionId::new("sub"),
             event: Box::new(ev),
@@ -1560,7 +1555,7 @@ mod tests {
             "the pool's first-seen copy of the same EVENT is not forwarded twice"
         );
         assert_eq!(
-            notification_disposition(&RelayPoolNotification::Shutdown),
+            notification_disposition(&ClientNotification::Shutdown),
             NotifDisposition::Stop
         );
     }
@@ -1574,23 +1569,21 @@ mod tests {
         // the receive blackout permanent. The complement matters just as much:
         // no other relay message may be mistaken for either.
         let relay_url = RelayUrl::parse("wss://relay.example").unwrap();
-        let eose = RelayPoolNotification::Message {
+        let eose = ClientNotification::Message {
             relay_url: relay_url.clone(),
-            message: RelayMessage::EndOfStoredEvents(std::borrow::Cow::Owned(SubscriptionId::new(
-                "sub",
-            ))),
+            message: Box::new(RelayMessage::eose(SubscriptionId::new("sub"))),
         };
         assert_eq!(
             notification_disposition(&eose),
             NotifDisposition::ForwardEose
         );
 
-        let closed = RelayPoolNotification::Message {
+        let closed = ClientNotification::Message {
             relay_url: relay_url.clone(),
-            message: RelayMessage::Closed {
+            message: Box::new(RelayMessage::Closed {
                 subscription_id: std::borrow::Cow::Owned(SubscriptionId::new("sub")),
                 message: std::borrow::Cow::Borrowed("closed"),
-            },
+            }),
         };
         assert_eq!(
             notification_disposition(&closed),
@@ -1604,7 +1597,7 @@ mod tests {
             // repair, so acting on it would be a relay-triggered work lever.
             RelayMessage::Notice(std::borrow::Cow::Borrowed("hello")),
             RelayMessage::Ok {
-                event_id: nostr::EventId::all_zeros(),
+                event_id: nostr::prelude::EventId::from_byte_array([0; 32]),
                 status: false,
                 message: std::borrow::Cow::Borrowed("rejected"),
             },
@@ -1613,9 +1606,9 @@ mod tests {
             },
         ] {
             assert_eq!(
-                notification_disposition(&RelayPoolNotification::Message {
+                notification_disposition(&ClientNotification::Message {
                     relay_url: relay_url.clone(),
-                    message: other,
+                    message: Box::new(other),
                 }),
                 NotifDisposition::Ignore,
                 "only EOSE and CLOSED are acted on",
@@ -1634,11 +1627,9 @@ mod supervisor_isolation_tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use nostr::prelude::{
-        EventBuilder, Keys, Kind, RelayUrl, SingleLetterTag, SubscriptionId, Tag,
-    };
-    use nostr::{Alphabet, TagKind};
-    use nostr_sdk::RelayPoolNotification;
+    use nostr::prelude::FinalizeEvent as _;
+    use nostr::prelude::{EventBuilder, Keys, Kind, RelayUrl, SubscriptionId, Tag};
+    use nostr_sdk::prelude::ClientNotification;
     use tempfile::TempDir;
     use tokio::sync::{broadcast, mpsc, RwLock};
 
@@ -1658,6 +1649,21 @@ mod supervisor_isolation_tests {
         let circle =
             Arc::new(CircleManager::new_unencrypted(dir.path(), &Keys::generate()).unwrap());
         (Arc::new(EngineProcessor::new(circle, EventBus::new())), dir)
+    }
+
+    /// `rx` as the gap-reporting stream the pool hands the receiver
+    /// (`client.notifications().with_gaps()`): a lag is a gap, and a closed
+    /// channel the stream's end.
+    fn notifications(
+        rx: broadcast::Receiver<ClientNotification>,
+    ) -> impl futures::Stream<Item = Result<ClientNotification, u64>> {
+        futures::stream::unfold(rx, |mut rx| async move {
+            match rx.recv().await {
+                Ok(notification) => Some((Ok(notification), rx)),
+                Err(broadcast::error::RecvError::Lagged(skipped)) => Some((Err(skipped), rx)),
+                Err(broadcast::error::RecvError::Closed) => None,
+            }
+        })
     }
 
     /// The live plane's NIP-77 sink holds, at its cut, every current-epoch
@@ -1688,12 +1694,16 @@ mod supervisor_isolation_tests {
                 .await
         );
         assert!(
-            processor.session().holds_unread_input_for_test(&group),
+            processor
+                .receive_state()
+                .holds_unread_input(processor.host(), &group),
             "a fetched commit the sink did not reach left the circle's seals free"
         );
-        let _ = processor.session().process_event(&commit).await;
+        let _ = processor.process_group_event(&commit, &routing).await;
         assert!(
-            !processor.session().holds_unread_input_for_test(&group),
+            !processor
+                .receive_state()
+                .holds_unread_input(processor.host(), &group),
             "an ingest that takes the commit in ends the hold"
         );
     }
@@ -1701,22 +1711,19 @@ mod supervisor_isolation_tests {
     /// A `kind:445` carrying `#h = group_hex`, with `content`.
     fn event_445(group_hex: &str, content: &str) -> nostr::prelude::Event {
         EventBuilder::new(Kind::Custom(445), content)
-            .tags(vec![Tag::custom(
-                TagKind::SingleLetter(SingleLetterTag::lowercase(Alphabet::H)),
-                [group_hex.to_string()],
-            )])
-            .sign_with_keys(&Keys::generate())
+            .tags(vec![Tag::custom("h", [group_hex.to_string()])])
+            .finalize(&Keys::generate())
             .unwrap()
     }
 
     /// `event` as the relay-message notification the receiver forwards.
-    fn relay_event_notification(event: nostr::prelude::Event) -> RelayPoolNotification {
-        RelayPoolNotification::Message {
+    fn relay_event_notification(event: nostr::prelude::Event) -> ClientNotification {
+        ClientNotification::Message {
             relay_url: RelayUrl::parse("wss://relay.example").unwrap(),
-            message: nostr::prelude::RelayMessage::Event {
+            message: Box::new(nostr::prelude::RelayMessage::Event {
                 subscription_id: std::borrow::Cow::Owned(SubscriptionId::new("s")),
                 event: std::borrow::Cow::Owned(event),
-            },
+            }),
         }
     }
 
@@ -1766,7 +1773,7 @@ mod supervisor_isolation_tests {
         let wrap_for = |recipient: nostr::prelude::PublicKey| {
             EventBuilder::new(Kind::GiftWrap, "sealed")
                 .tags(vec![Tag::public_key(recipient)])
-                .sign_with_keys(&Keys::generate())
+                .finalize(&Keys::generate())
                 .unwrap()
         };
         let deliver = |event: nostr::prelude::Event| {
@@ -2349,12 +2356,12 @@ mod supervisor_isolation_tests {
     /// one that decides whether the pool kept the subscription.
     #[tokio::test]
     async fn the_receiver_forwards_a_closed_with_its_pool_disposition() {
-        let (btx, brx) = broadcast::channel::<RelayPoolNotification>(8);
+        let (btx, brx) = broadcast::channel::<ClientNotification>(8);
         let (mtx, mut mrx) = mpsc::channel::<RawSignal>(8);
         let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
         let (processor, _dir) = bare_processor();
         let handle = tokio::spawn(run_receiver(
-            brx,
+            notifications(brx),
             PlaneKind::Group,
             mtx,
             processor,
@@ -2363,12 +2370,12 @@ mod supervisor_isolation_tests {
             cancel_rx,
         ));
 
-        let closed = |message: &'static str| RelayPoolNotification::Message {
+        let closed = |message: &'static str| ClientNotification::Message {
             relay_url: RelayUrl::parse("wss://relay.example").unwrap(),
-            message: nostr::prelude::RelayMessage::Closed {
+            message: Box::new(nostr::prelude::RelayMessage::Closed {
                 subscription_id: std::borrow::Cow::Owned(SubscriptionId::new("s")),
                 message: std::borrow::Cow::Borrowed(message),
-            },
+            }),
         };
         btx.send(closed("")).unwrap();
         btx.send(closed("rate-limited: slow down")).unwrap();
@@ -2420,7 +2427,7 @@ mod supervisor_isolation_tests {
     /// unreceived and time out here.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_closed_dropped_by_a_full_intake_queue_neither_wedges_nor_stops_the_receiver() {
-        let (btx, brx) = broadcast::channel::<RelayPoolNotification>(8);
+        let (btx, brx) = broadcast::channel::<ClientNotification>(8);
         // Capacity 1, filled through a second sender and never drained: every
         // try_send from here on reports Full, never Closed.
         let (mtx, _mrx) = mpsc::channel::<RawSignal>(1);
@@ -2436,7 +2443,7 @@ mod supervisor_isolation_tests {
         let wedged = Arc::new(AtomicBool::new(false));
         let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
         let handle = tokio::spawn(run_receiver(
-            brx,
+            notifications(brx),
             PlaneKind::Group,
             mtx,
             processor,
@@ -2446,19 +2453,19 @@ mod supervisor_isolation_tests {
         ));
 
         let relay_url = RelayUrl::parse("wss://relay.example").unwrap();
-        btx.send(RelayPoolNotification::Message {
+        btx.send(ClientNotification::Message {
             relay_url: relay_url.clone(),
-            message: nostr::prelude::RelayMessage::Closed {
+            message: Box::new(nostr::prelude::RelayMessage::Closed {
                 subscription_id: std::borrow::Cow::Owned(SubscriptionId::new("s")),
                 message: std::borrow::Cow::Borrowed(""),
-            },
+            }),
         })
         .unwrap();
-        btx.send(RelayPoolNotification::Message {
+        btx.send(ClientNotification::Message {
             relay_url,
-            message: nostr::prelude::RelayMessage::EndOfStoredEvents(std::borrow::Cow::Owned(
-                SubscriptionId::new("after_the_drop"),
-            )),
+            message: Box::new(nostr::prelude::RelayMessage::eose(SubscriptionId::new(
+                "after_the_drop",
+            ))),
         })
         .unwrap();
 
@@ -2492,7 +2499,7 @@ mod supervisor_isolation_tests {
     /// surface a status, and stop.
     #[tokio::test]
     async fn a_dead_worker_raises_the_wedged_flag_and_surfaces_a_status() {
-        let (btx, brx) = broadcast::channel::<RelayPoolNotification>(8);
+        let (btx, brx) = broadcast::channel::<ClientNotification>(8);
         // Drop the worker end immediately: every try_send now reports `Closed`.
         let (mtx, mrx) = mpsc::channel::<RawSignal>(8);
         drop(mrx);
@@ -2507,7 +2514,7 @@ mod supervisor_isolation_tests {
         let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
 
         let handle = tokio::spawn(run_receiver(
-            brx,
+            notifications(brx),
             PlaneKind::Group,
             mtx,
             processor,
@@ -2547,12 +2554,12 @@ mod supervisor_isolation_tests {
     /// its first `recv()` yields `Lagged`, then require a post-lag MARKER to
     /// still be forwarded; then drop the sender and require the task to exit.
     ///
-    /// What the skip costs the CURSOR is the other half, and it is not visible
-    /// here: this processor has no open generation to suppress. It is gated in
-    /// `security_rule_gates.rs` (Rule 12) against real cursors.
+    /// The skip also burns the advance of every generation then open, so no
+    /// later `EOSE` moves a cursor over what it lost (Rule 12); what that does
+    /// to real cursors is gated in `security_rule_gates.rs`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn run_receiver_survives_lagged_then_stops_on_closed() {
-        let (btx, brx) = broadcast::channel::<RelayPoolNotification>(4);
+        let (btx, brx) = broadcast::channel::<ClientNotification>(4);
         let (mtx, mut mrx) = mpsc::channel::<RawSignal>(64);
         let shutdown = Arc::new(AtomicBool::new(false));
 
@@ -2569,11 +2576,16 @@ mod supervisor_isolation_tests {
         }
         let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
         let (processor, _dir) = bare_processor();
+        processor.note_subscription_opened("aa00", chrono::Utc::now().timestamp() - 10);
+        assert!(
+            !processor.all_advances_consumed(),
+            "precondition: an open generation owes its advance"
+        );
         let handle = tokio::spawn(run_receiver(
-            brx,
+            notifications(brx),
             PlaneKind::Group,
             mtx,
-            processor,
+            Arc::clone(&processor),
             Arc::clone(&shutdown),
             Arc::new(AtomicBool::new(false)),
             cancel_rx,
@@ -2603,19 +2615,117 @@ mod supervisor_isolation_tests {
             .await
             .expect("run_receiver must exit promptly on Closed")
             .expect("the receiver task must join cleanly");
+        assert!(
+            processor.all_advances_consumed(),
+            "a gap must burn the advance of every generation open across it"
+        );
+    }
+
+    /// What a full intake queue drops holds the cursor at the OLDEST dropped
+    /// event instead of discarding it (Security Rule 12): a dropped delivery
+    /// reaches no engine, so nothing else records it, and an advance to the
+    /// REQ's open time would step over it for good. The control — a queue
+    /// with room — advances to the open time.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_intake_drop_holds_the_cursor_at_the_oldest_dropped_event() {
+        use nostr::prelude::Timestamp;
+
+        use crate::relay::live_sync::group_cursor_stream;
+
+        let backlog_445 = |group_hex: &str, at: i64| {
+            EventBuilder::new(Kind::Custom(445), "x")
+                .tags(vec![Tag::custom("h", [group_hex.to_string()])])
+                .custom_created_at(Timestamp::from(u64::try_from(at).unwrap()))
+                .finalize(&Keys::generate())
+                .unwrap()
+        };
+        // Every delivery queued before the receiver runs, then the channel
+        // closed: the receiver forwards what fits in a queue of `cap` nobody
+        // drains, and stops. Returns how many it forwarded.
+        let deliver = |processor: Arc<EngineProcessor>,
+                       cap: usize,
+                       events: Vec<nostr::prelude::Event>| async move {
+            let (btx, brx) = broadcast::channel::<ClientNotification>(64);
+            let (tx, mut rx) = mpsc::channel::<RawSignal>(cap);
+            for event in events {
+                btx.send(relay_event_notification(event)).unwrap();
+            }
+            drop(btx);
+            let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+            run_receiver(
+                notifications(brx),
+                PlaneKind::Group,
+                tx,
+                processor,
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(AtomicBool::new(false)),
+                cancel_rx,
+            )
+            .await;
+            let mut forwarded = 0;
+            while rx.try_recv().is_ok() {
+                forwarded += 1;
+            }
+            forwarded
+        };
+        let dir = TempDir::new().unwrap();
+        let circle =
+            Arc::new(CircleManager::new_unencrypted(dir.path(), &Keys::generate()).unwrap());
+        let processor = Arc::new(EngineProcessor::new(Arc::clone(&circle), EventBus::new()));
+        // In the recent past: the EOSE's advance is capped at the wall
+        // clock, which a window opened before now never reaches.
+        let opened_at = chrono::Utc::now().timestamp() - 10;
+        let cursor = |group_hex: &str| {
+            circle
+                .read_sync_cursor(&group_cursor_stream(group_hex))
+                .unwrap()
+        };
+
+        let quiet = hex::encode([0x11u8; 32]);
+        processor.note_subscription_opened(&quiet, opened_at);
+        let forwarded = deliver(
+            Arc::clone(&processor),
+            8,
+            vec![backlog_445(&quiet, opened_at - 100)],
+        )
+        .await;
+        assert_eq!(forwarded, 1, "premise: a queue with room drops nothing");
+        assert!(processor.note_end_of_stored_events(&quiet));
+        assert_eq!(cursor(&quiet), Some(opened_at * 1000), "control");
+
+        let flooded = hex::encode([0x22u8; 32]);
+        processor.note_subscription_opened(&flooded, opened_at);
+        let oldest = opened_at - 7_200;
+        let forwarded = deliver(
+            Arc::clone(&processor),
+            1,
+            vec![
+                backlog_445(&flooded, opened_at - 100),
+                backlog_445(&flooded, opened_at - 3_600),
+                // Dropped last and the oldest: a hold that kept the first drop
+                // it saw fails here.
+                backlog_445(&flooded, oldest),
+            ],
+        )
+        .await;
+        assert_eq!(forwarded, 1, "premise: a queue of one dropped two");
+        assert!(processor.note_end_of_stored_events(&flooded));
+        assert_eq!(
+            cursor(&flooded),
+            Some(oldest * 1000),
+            "the generation advanced over what the intake queue dropped"
+        );
     }
 
     /// The regression test for a permanent, unrecoverable wedge.
     ///
     /// `run_receiver` used to have exactly two exits: the `shutdown` flag —
     /// which it only polls at the TOP of the loop, so a task parked in
-    /// `recv().await` never sees it — and the pool's `Shutdown`/`Closed`
-    /// notification. That second exit is NOT guaranteed:
-    /// `RelayPool::shutdown` latches an atomic BEFORE awaiting relay removal
-    /// and only then sends the notification, so a bounded caller
+    /// `next().await` never sees it — and the pool's `Shutdown` notification
+    /// or the stream's end. Neither is guaranteed: the pool sends `Shutdown`
+    /// only once its shutdown holds the pool's relay lock, so a bounded caller
     /// (`LiveSyncCore::stop_inner` wraps it in a 10s timeout) can drop the
-    /// future in between. The notification is then never sent, and the latch
-    /// makes every retry a no-op.
+    /// future first, and the notification is then never sent.
     ///
     /// A receiver stuck there holds its `mpsc::Sender`, which keeps
     /// `run_worker` alive, which holds `Arc<EngineProcessor>` →
@@ -2627,14 +2737,14 @@ mod supervisor_isolation_tests {
     /// and require the task to exit on `cancel` alone.
     #[tokio::test]
     async fn run_receiver_exits_on_cancel_without_any_pool_notification() {
-        let (btx, brx) = broadcast::channel::<RelayPoolNotification>(4);
+        let (btx, brx) = broadcast::channel::<ClientNotification>(4);
         let (mtx, _mrx) = mpsc::channel::<RawSignal>(4);
         let shutdown = Arc::new(AtomicBool::new(false));
         let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
         let (processor, _dir) = bare_processor();
 
         let handle = tokio::spawn(run_receiver(
-            brx,
+            notifications(brx),
             PlaneKind::Group,
             mtx,
             processor,
@@ -2668,7 +2778,7 @@ mod supervisor_isolation_tests {
     /// forever on a session that was already told to stop.
     #[tokio::test]
     async fn run_receiver_observes_a_cancel_raised_before_it_subscribed() {
-        let (btx, brx) = broadcast::channel::<RelayPoolNotification>(4);
+        let (btx, brx) = broadcast::channel::<ClientNotification>(4);
         let (mtx, _mrx) = mpsc::channel::<RawSignal>(4);
         let shutdown = Arc::new(AtomicBool::new(false));
         // Mirror `LiveSyncCore`'s construction EXACTLY, because the details are
@@ -2689,7 +2799,7 @@ mod supervisor_isolation_tests {
 
         let (processor, _dir) = bare_processor();
         let handle = tokio::spawn(run_receiver(
-            brx,
+            notifications(brx),
             PlaneKind::Group,
             mtx,
             processor,
@@ -2717,10 +2827,8 @@ mod stored_replay_tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use nostr::prelude::{
-        EventBuilder, Keys, Kind, RelayUrl, SingleLetterTag, SubscriptionId, Tag,
-    };
-    use nostr::{Alphabet, TagKind};
+    use nostr::prelude::FinalizeEvent as _;
+    use nostr::prelude::{EventBuilder, Keys, Kind, RelayUrl, SubscriptionId, Tag};
     use tempfile::TempDir;
     use tokio::sync::{broadcast, mpsc, RwLock};
 
@@ -2809,11 +2917,8 @@ mod stored_replay_tests {
         async fn send_held(&self, count: usize) {
             for _ in 0..count {
                 let event = EventBuilder::new(Kind::Custom(445), "__panic_for_test__")
-                    .tags(vec![Tag::custom(
-                        TagKind::SingleLetter(SingleLetterTag::lowercase(Alphabet::H)),
-                        [self.group_hex.clone()],
-                    )])
-                    .sign_with_keys(&Keys::generate())
+                    .tags(vec![Tag::custom("h", [self.group_hex.clone()])])
+                    .finalize(&Keys::generate())
                     .unwrap();
                 self.tx
                     .send(RawSignal::Event(Box::new(RawEvent {
@@ -2831,7 +2936,7 @@ mod stored_replay_tests {
         async fn ingested_by_probe(&mut self) -> usize {
             let probe = EventBuilder::new(Kind::GiftWrap, "sealed")
                 .tags(vec![Tag::public_key(self.own.public_key())])
-                .sign_with_keys(&Keys::generate())
+                .finalize(&Keys::generate())
                 .unwrap();
             let id = probe.id.to_hex();
             self.tx

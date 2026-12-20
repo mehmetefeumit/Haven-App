@@ -614,7 +614,23 @@ impl SessionHost {
     ///
     /// [`Held`] while the open's pass over the store is unfinished.
     pub async fn receive(&self, mode: DriveMode) -> Result<Receive<'_>, Held> {
-        let rx = self.hold(self.runtime.lock().await, Gate::Mode(mode))?;
+        self.receive_with(|| Some(mode)).await
+    }
+
+    /// [`Self::receive`] in the mode `mode` answers once the lock is held, so
+    /// what a caller reads to decide it — a lifecycle a pause may end — is
+    /// read after the wait and not before it.
+    ///
+    /// # Errors
+    ///
+    /// [`Held`] when `mode` answers `None`, or as [`Self::receive`].
+    pub async fn receive_with(
+        &self,
+        mode: impl FnOnce() -> Option<DriveMode> + Send,
+    ) -> Result<Receive<'_>, Held> {
+        let rt = self.runtime.lock().await;
+        let mode = mode().ok_or(Held)?;
+        let rx = self.hold(rt, Gate::Mode(mode))?;
         Ok(self.asked_again(rx).await)
     }
 
@@ -643,7 +659,22 @@ impl SessionHost {
     ///
     /// As [`Self::receive`].
     pub async fn drive(&self) -> Result<Drive<'_>, Held> {
-        self.receive(DriveMode::Full).await.map(Drive)
+        self.drive_with(|| true).await
+    }
+
+    /// [`Self::drive`] if `stands` still answers `true` once the lock is
+    /// held ([`Self::receive_with`]).
+    ///
+    /// # Errors
+    ///
+    /// [`Held`] when `stands` answers `false`, or as [`Self::receive`].
+    pub async fn drive_with(
+        &self,
+        stands: impl FnOnce() -> bool + Send,
+    ) -> Result<Drive<'_>, Held> {
+        self.receive_with(|| stands().then_some(DriveMode::Full))
+            .await
+            .map(Drive)
     }
 
     /// The lock for a background plane: what the hold may send is what the

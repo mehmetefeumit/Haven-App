@@ -34,7 +34,6 @@ pub fn inbox_filter(own_pubkey: PublicKey, since_secs: i64) -> Filter {
 mod tests {
     use super::*;
     use nostr::prelude::{Keys, SingleLetterTag};
-    use nostr::Alphabet;
 
     #[test]
     fn filter_targets_giftwrap_and_p_tag_is_recipient_not_author() {
@@ -47,7 +46,7 @@ mod tests {
 
         // `#p` carries the recipient pubkey; `authors` must stay unset (the
         // author is an ephemeral gift-wrap key, never our identity).
-        let p = SingleLetterTag::lowercase(Alphabet::P);
+        let p = SingleLetterTag::LOWERCASE_P;
         let values = f.generic_tags.get(&p).expect("#p tag present");
         assert!(values.contains(&pk.to_hex()));
         assert!(
