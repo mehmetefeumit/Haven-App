@@ -144,10 +144,10 @@ pub const COMMIT_SETTLE_WINDOW_SECS: u64 = 8;
 /// Upper bound (seconds) on a single engine relay control-plane op before the
 /// engine gives up on a wedged pool call.
 ///
-/// Covers `subscribe_with_id_to`, `unsubscribe_all`, and `client.shutdown`.
+/// Covers `subscribe`, `unsubscribe_all`, and `client.shutdown`.
 /// Mirrors the engine's publish timeout magnitude (10 s) and is 2x the 5 s
-/// transport `CONNECTION_TIMEOUT`. These ops are local in nostr-sdk 0.44 (a
-/// non-blocking channel `try_send` + an in-memory lock update), so a legitimate
+/// transport `CONNECTION_TIMEOUT`. These ops are local in nostr-sdk 0.45 (a
+/// message queued on the relay's channel + an in-memory lock update), so a legitimate
 /// call completes in << 1 s; 10 s is pure headroom that never trips a working
 /// relay while bounding a true internal wedge. Defense-in-depth + consistency
 /// with the publish timeout; REVISIT UPWARD only if the SDK is upgraded to a
@@ -164,9 +164,9 @@ pub const RELAY_LIFECYCLE_OP_TIMEOUT_SECS: u64 = 10;
 /// `connect()` is fire-and-forget, so a REQ sent right after can hit a relay
 /// still mid-handshake: it lands in the subscribe `Output.failed` set while the
 /// call still returns `Ok`, or is only queued and the relay left out of the
-/// REQ's coverage. This is a BOUNDED WAIT on the pool's `wait_for_connection`
-/// (each relay's own, for a start), which RETURNS EARLY as soon as the relays
-/// connect. It bounds a wait, NEVER the subscribe call itself — a bound on
+/// REQ's coverage. This is a BOUNDED WAIT on each relay's own
+/// `wait_for_connection` (the client's would dial first), which RETURNS EARLY
+/// as soon as the relays connect. It bounds a wait, NEVER the subscribe call itself — a bound on
 /// the `verify_subscriptions` cold subscribe previously regressed engine start
 /// (run b7dba45) — so it cannot reintroduce that regression.
 ///
@@ -179,8 +179,8 @@ pub const SUBSCRIBE_CONNECT_WAIT_SECS: u64 = 5;
 /// [`super::LiveSyncCore`]'s bucket subscribe.
 ///
 /// When a subscribe returns an EMPTY `Output.success` set (every relay in the
-/// bucket dropped the REQ mid-handshake), the engine waits this long — again via
-/// [`nostr_sdk::Client::wait_for_connection`], which returns early once connected
+/// bucket dropped the REQ mid-handshake), the engine waits this long — again on
+/// each relay's own `wait_for_connection`, which returns early once connected
 /// — for the sockets to finish before re-issuing the REQ. Shorter than
 /// [`SUBSCRIBE_CONNECT_WAIT_SECS`] because that initial wait already absorbed the
 /// bulk of a cold handshake; a retry only needs to cover the tail.
@@ -209,8 +209,8 @@ const _: () = assert!(SUBSCRIBE_MAX_ATTEMPTS >= 1);
 /// per-circle gate + run the network-free MDK converge (sub-second), so 3 s is
 /// ample headroom while keeping logout/teardown/session-replace snappy. On
 /// timeout `stop` proceeds: an escaped task's writes are fork-safe — the single
-/// process-global `SessionManager` (`tokio::sync::Mutex<AccountDeviceSession>`,
-/// Rule 14) serializes all MLS writes into one epoch lineage (a raced late
+/// process-global `SessionHost` (its one `tokio::sync::Mutex` over the engine
+/// runtime, Rule 14) serializes all MLS writes into one epoch lineage (a raced late
 /// converge degrades to `RolledBack`/retryable, never a fork). Kept below
 /// `COMMIT_SETTLE_WINDOW_SECS` so a (precluded) missed interrupt degrades to a
 /// 3 s wait, never the full window.
@@ -274,7 +274,7 @@ const _: () = assert!(BACKOFF_JITTER_FRACTION_BP < 10_000);
 /// First wait (seconds) before the session re-dials an ended live relay.
 ///
 /// One more of it is added for every two dials that failed since the relay
-/// last connected: nostr-relay-pool 0.44.3's `DEFAULT_RETRY_INTERVAL` and
+/// last connected: the relay pool's own `DEFAULT_RETRY_INTERVAL` and
 /// step, which these pools no longer run (`session::live_relay_options`).
 /// The pool counted failures over a relay object's whole life, so a relay
 /// that has connected since its failures is dialled sooner here.
