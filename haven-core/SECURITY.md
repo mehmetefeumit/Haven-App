@@ -60,9 +60,9 @@ silence the advisory's return.
   another (IOS-BACKUP: the directory is backed up, its keys stay on the device). Every
   keyed open checks each page's HMAC, held in the page's last 64 bytes, before
   using it, so a short frame wipes the page and stale memory never reaches a
-  query. The residual is the one unkeyed open,
-  `CircleStorage::migrate_to_encrypted`, which reads a `circles-v2.db` its
-  key cannot open as plaintext. Lifted by MDK ≥ v0.22.0 (SQLCipher 4.20.0 /
+  query, and every shipped open is keyed: a `circles-v2.db` its key cannot
+  read is refused, never read without it (the unkeyed migration was deleted
+  on 2026-12-20). Lifted by MDK ≥ v0.22.0 (SQLCipher 4.20.0 /
   SQLite 3.54.1; `docs/MDK_UPSTREAM_TRACKER.md` T-LIBSQLITE-PATCH), confirmed
   by the compiled `SQLITE_VERSION`.
 
@@ -3450,7 +3450,7 @@ file is opened only if it exists, with `SQLITE_OPEN_READ_ONLY` and without
 migration, because that writes keyring entries; on Android the keyring
 store's own read creates its Keystore wrapping key when that is missing, as
 the opener's read does, and no entry with it); none of the opener's schema
-steps run, nor its re-encryption of a plaintext file; no `LiveSessionGuard` is
+steps run; no `LiveSessionGuard` is
 taken, no MLS database is opened and no identity secret is passed in. So it
 cannot re-create a store or a key a logout wipe removed. It answers only for a
 store whose `PRAGMA user_version` is exactly this build's (`SCHEMA_VERSION`,
@@ -3579,8 +3579,9 @@ that cannot be resolved, a pass with a failed removal and a pass that could not
 write its marker leave none, so the next opener runs the deletions in full, and
 so does every new process.
 
-Existing unencrypted `circles-v2.db` files are automatically migrated to encrypted
-storage on first access via SQLCipher's `sqlcipher_export()` function.
+A `circles-v2.db` its key cannot read, encrypted under another key or not
+encrypted at all, is refused and left as it was: it is never read without the
+key (`a_plaintext_file_is_refused_and_left_untouched`).
 
 **First open at process start.** SQLCipher finishes its own start-up after
 SQLite has already told every other thread the library is ready, and until it
