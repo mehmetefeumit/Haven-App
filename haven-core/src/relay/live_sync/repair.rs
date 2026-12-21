@@ -3,15 +3,16 @@
 //!
 //! # Why anything has to be done at all
 //!
-//! nostr-relay-pool 0.44.3 (`relay/inner.rs::handle_relay_message`) reacts to a
+//! nostr-sdk 0.45's relay (`relay/inner.rs`, its `CLOSED` arm) reacts to a
 //! `CLOSED` in one of two ways, chosen by the message's machine-readable prefix:
 //!
-//! * `rate-limited:` / `auth-required:` → `MarkAsClosed`. The subscription stays
-//!   in the relay's table with `closed = true`, which makes `should_resubscribe`
-//!   answer `true`, so the pool re-issues the REQ on its next socket reconnect.
+//! * `rate-limited:`, and `auth-required:` on a pool that can authenticate (the
+//!   inbox socket's) → `MarkAsClosed`. The subscription stays in the relay's
+//!   table, marked closed, for the pool to re-issue.
 //! * every other prefix — `duplicate:`, `pow:`, `blocked:`, `invalid:`,
-//!   `error:`, `unsupported:`, `restricted:` — **and a `CLOSED` with no prefix
-//!   at all** → `Remove`. The entry is deleted outright, and
+//!   `error:`, `unsupported:`, `restricted:`, and `auth-required:` on the engine
+//!   pool, which never authenticates — **and a `CLOSED` with no prefix at all**
+//!   → `Remove`. The entry is deleted outright, and
 //!   `should_resubscribe` answers `false` for a subscription that is not there.
 //!   **Nothing upstream ever re-issues it**, not even on a later reconnect.
 //!
@@ -77,19 +78,17 @@ use super::planes::PlaneKind;
 
 /// What a relay's `CLOSED` reason means for how soon the REQ may be re-issued.
 ///
-/// The first two mirror nostr-relay-pool's own `HandleClosedMsg` exactly,
-/// because that is what decides whether the pool kept the subscription:
-/// re-issuing over a `MarkAsClosed` would ignore a relay that just asked us, in
-/// machine-readable terms, to slow down, and on the inbox socket race the
-/// pool's own resend after its NIP-42 AUTH. The third is Haven's, for the inbox
-/// alone.
+/// The first two follow the relay's machine-readable prefix, not whether the
+/// pool kept the subscription: re-issuing at once over a `rate-limited:` or an
+/// `auth-required:` would ignore a relay that just asked us to slow down or to
+/// authenticate, and on the inbox socket race the pool's own resend after its
+/// NIP-42 AUTH. The third is Haven's, for the inbox alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClosedKind {
     /// The pool DELETED the subscription and will never re-issue it. Haven must.
     Dropped,
-    /// The pool kept it and only marked it closed (`rate-limited:` /
-    /// `auth-required:`): the relay is throttling us, or wants a NIP-42 AUTH the
-    /// engine deliberately never sends. Wait the full backoff.
+    /// `rate-limited:` / `auth-required:`: the relay is throttling us, or wants
+    /// a NIP-42 AUTH the engine deliberately never sends. Wait the full backoff.
     Throttled,
     /// The INBOX REQ, refused until this device authenticates
     /// ([`refuses_read`]). The inbox socket answers the challenge that came
@@ -500,8 +499,8 @@ impl RedialSchedule {
 
 /// The wait before the next dial of a relay after `failures` failed dials
 /// since it was last connected, moved by `jitter_secs`: the step, cap and
-/// jitter of nostr-relay-pool 0.44.3's retry (`calculate_retry_interval`),
-/// which counted failures over the relay object's whole life.
+/// jitter of the relay pool's own retry (`calculate_retry_interval`), which
+/// counts failures over the relay object's whole life.
 pub(crate) fn redial_delay(failures: u32, jitter_secs: i64) -> Duration {
     let base = REDIAL_INTERVAL_SECS
         .saturating_mul(u64::from(failures / 2) + 1)
@@ -844,7 +843,7 @@ mod tests {
 
     #[test]
     fn a_closed_with_no_prefix_is_the_dropped_case() {
-        // The default a plain relay sends, and the one nostr-relay-pool deletes
+        // The default a plain relay sends, and the one the relay pool deletes
         // the subscription for — so it is the case Haven MUST repair. Reading it
         // as merely throttled would leave the blackout in place for the full max
         // backoff on every incident.
@@ -866,7 +865,7 @@ mod tests {
             assert_eq!(
                 ClosedKind::classify(m),
                 ClosedKind::Dropped,
-                "nostr-relay-pool REMOVES the subscription for {m:?}, so nothing \
+                "the relay pool REMOVES the subscription for {m:?}, so nothing \
                  upstream re-issues it"
             );
         }
@@ -1330,7 +1329,7 @@ mod tests {
 
     #[test]
     fn redial_delay_mirrors_the_pools_schedule() {
-        // nostr-relay-pool 0.44.3 `calculate_retry_interval`: 10 s, plus 10 s
+        // The relay pool's `calculate_retry_interval`: 10 s, plus 10 s
         // for every two failed attempts, at most 60 s, then ±3 s of jitter.
         let unjittered: Vec<u64> = (0..=12).map(|k| redial_delay(k, 0).as_secs()).collect();
         assert_eq!(

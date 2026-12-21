@@ -72,8 +72,8 @@ use crate::nostr::mls::types::{
     ScreenedIngest,
 };
 use crate::nostr::mls::{
-    fold_effects, groups_owing_advance, groups_owing_service, ingest, order_for_ingest, Receive,
-    ReceiveState, SessionHost, DEFERRED_PEEL_DRAIN_BUDGET,
+    fold_effects, groups_owing_advance, groups_owing_service, ingest, order_for_ingest, Drive,
+    Receive, ReceiveState, SessionHost, DEFERRED_PEEL_DRAIN_BUDGET,
 };
 pub(super) use crate::relay::fanout::BurstEnd;
 use crate::relay::fanout::{
@@ -82,7 +82,7 @@ use crate::relay::fanout::{
 use crate::relay::retick::{
     begin_hold, next_receive_retick, owe_unfinished, MAX_CONVERGENCE_RETICKS,
 };
-use crate::relay::runtime_transport::DriveMode;
+use crate::relay::runtime_transport::{BackgroundSends, DriveMode};
 use crate::relay::{DeviceClockComplaint, VerifiedEvent};
 
 use super::anchor::{CursorAnchors, InboxAnchor};
@@ -1704,22 +1704,25 @@ impl EngineProcessor {
     /// and what the hold owed before the call
     /// ([`begin_hold`](crate::relay::retick::begin_hold)).
     ///
-    /// Counted as a call that may send until the count is dropped, and
-    /// counted BEFORE the lifecycle is read, which is read with the lock
-    /// held: a pause writes the lifecycle and then waits for the count, so it
-    /// either waits for this hold or this hold reads the narrowed lifecycle,
-    /// however long the hold waited for the lock. Every runtime call of a
-    /// hold may send — a stored fanout due again, or what the hold's mode
-    /// lets the engine stage — and a socket closed under a commit between
-    /// SEND and OK leaves it possibly exposed (Security Rule 13).
+    /// Counted as a call that may send until the count is dropped, from the
+    /// moment the lock is held and BEFORE the lifecycle is read under it: a
+    /// pause writes the lifecycle and then waits for the count, so it either
+    /// waits for this hold or this hold reads the narrowed lifecycle. Never
+    /// across the wait for the lock, which would have a pause wait out
+    /// whatever holds it. Every runtime call of a hold may send — a stored
+    /// fanout due again, or what the hold's mode lets the engine stage — and
+    /// a socket closed under a commit between SEND and OK leaves it possibly
+    /// exposed (Security Rule 13).
     async fn hold(
         &self,
         mode: DriveMode,
-    ) -> Result<(Counted<'_>, Receive<'_>, AccountDeviceEffects), crate::nostr::mls::Held> {
-        let sending = self.in_flight.count();
+    ) -> Result<(Option<Counted<'_>>, Receive<'_>, AccountDeviceEffects), crate::nostr::mls::Held>
+    {
+        let mut sending = None;
         let host = self.host();
         let mut rx = host
             .receive_with(|| {
+                sending = Some(self.in_flight.count());
                 Some(if self.lifecycle.get().receives() == DriveMode::Full {
                     mode
                 } else {
@@ -1973,12 +1976,19 @@ impl EngineProcessor {
         let deadline_ms = self.wake_deadline_ms(clock);
         let host = self.host();
         let state = self.receive_state();
-        // Counted before the leash is read again, which is read with the
-        // lock held: a pause that lands while the hold waits for the lock
-        // ends the pass before its hold begins.
-        let sending = self.in_flight.count();
+        // Counted once the lock is held, before the leash is read again
+        // under it: a pause that lands while the hold waits for the lock
+        // ends the pass before its hold begins, and the wait is no call that
+        // may send.
+        let mut sending = None;
         let (owed, retry_after_ms, complaint) = if leash.mode() == DriveMode::Full {
-            let Ok(mut drive) = host.drive_with(|| leash.stands()).await else {
+            let Ok(mut drive) = host
+                .drive_with(|| {
+                    sending = Some(self.in_flight.count());
+                    leash.stands()
+                })
+                .await
+            else {
                 return;
             };
             let mut owed = begin_hold(&mut drive, host, state).await;
@@ -1997,7 +2007,10 @@ impl EngineProcessor {
             (owed, retry, complaint)
         } else {
             let Ok(mut rx) = host
-                .receive_with(|| leash.stands().then_some(DriveMode::FinishOnly))
+                .receive_with(|| {
+                    sending = Some(self.in_flight.count());
+                    leash.stands().then_some(DriveMode::FinishOnly)
+                })
                 .await
             else {
                 return;
@@ -2036,6 +2049,146 @@ impl EngineProcessor {
                     .now_ms()
                     .saturating_add(wait.max(DRIVE_TIMER_FLOOR_MS))
             });
+    }
+
+    /// The drive a background burst's open runs first (K1.4): every circle
+    /// advanced in a hold whose sends the gate decides per call from
+    /// `permitted` and `epoch`, an owed eviction included — a circle that
+    /// owes one seals nothing until it lands, and a receive-only advance
+    /// would decline it — and no maintenance. The open runs it under the
+    /// session's lifecycle lock before it writes the burst's lifecycle, so
+    /// no other drive of the burst comes first; a stop ends it at the next
+    /// circle. `ends` is the burst's measured end: no circle is begun past
+    /// it, and the hold's window is what is left of it.
+    pub(super) async fn drive_burst_open(
+        &self,
+        permitted: bool,
+        epoch: u64,
+        ends: Option<BurstEnd>,
+    ) {
+        let Some(driver) = &self.driver else {
+            return;
+        };
+        let _pass = self.pass_under_way();
+        let leash = Leash::opening(&self.lifecycle, self.halt.clone());
+        let clock: &dyn FanoutClock = driver.clock.as_ref();
+        let now_ms = clock.now_ms();
+        let budget_ms = now_ms.saturating_add(RESUME_BUDGET_MS);
+        let deadline_ms = ends.map_or(budget_ms, |ends| ends.on(clock).min(budget_ms));
+        let sends = BackgroundSends {
+            permitted,
+            window: ends.map(|ends| Duration::from_millis(ends.on(clock).saturating_sub(now_ms))),
+            epoch,
+        };
+        let host = self.host();
+        let state = self.receive_state();
+        let (sending, held) = self.background_hold(sends, &leash).await;
+        let Ok(mut drive) = held else {
+            return;
+        };
+        let mut owed = begin_hold(&mut drive, host, state).await;
+        drop(sending);
+        let advanced = self
+            .drive_circles(&mut drive, &leash, clock, deadline_ms, &mut owed)
+            .await;
+        let (_, complaint) = drive_ended(&mut drive, host, &advanced);
+        drop(drive);
+        self.take_in_drive(&owed, complaint).await;
+    }
+
+    /// A burst's maintenance (K1.4): after its location pass, in a hold
+    /// whose window is what is left of the burst, `run_maintenance` when the
+    /// gate lets the hold make first transmissions. Nothing outside a burst,
+    /// nor once the burst it was asked in has been paused or the session
+    /// stopped, read again once the lock is held. Answers whether it ran
+    /// the maintenance.
+    pub(super) async fn burst_maintenance(&self, permitted: bool, epoch: u64) -> bool {
+        let Some(driver) = &self.driver else {
+            return false;
+        };
+        let _pass = self.pass_under_way();
+        let leash = Leash::over(&self.lifecycle, self.halt.clone());
+        if self.lifecycle.get() != Lifecycle::Burst || !leash.stands() {
+            return false;
+        }
+        let clock: &dyn FanoutClock = driver.clock.as_ref();
+        let ends = *self
+            .burst_end
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let sends = BackgroundSends {
+            permitted,
+            window: ends
+                .map(|ends| Duration::from_millis(ends.on(clock).saturating_sub(clock.now_ms()))),
+            epoch,
+        };
+        let host = self.host();
+        let state = self.receive_state();
+        let (sending, held) = self.background_hold(sends, &leash).await;
+        let Ok(mut drive) = held else {
+            return false;
+        };
+        let mut owed = begin_hold(&mut drive, host, state).await;
+        let ran = host.gate().mode() == Some(DriveMode::Full);
+        if ran {
+            if let Ok(effects) = drive.run_maintenance(state).await {
+                owed.absorb_account_effects(effects);
+            }
+        }
+        drop(sending);
+        let (_, complaint) = drive_ended(&mut drive, host, &[]);
+        drop(drive);
+        self.take_in_drive(&owed, complaint).await;
+        ran
+    }
+
+    /// A background hold for a pass held to `leash`, counted as a call that
+    /// may send from the moment the lock is held — never across the wait
+    /// for it, which a pause's settle would otherwise wait out behind
+    /// another hold — and refused if the leash no longer stands then. The
+    /// count before the read, as [`Self::hold`] takes them: a pause writes
+    /// the lifecycle and then waits for the count.
+    async fn background_hold(
+        &self,
+        sends: BackgroundSends,
+        leash: &Leash<'_>,
+    ) -> (
+        Option<Counted<'_>>,
+        Result<Drive<'_>, crate::nostr::mls::Held>,
+    ) {
+        let host = self.host();
+        let mut sending = None;
+        // Only the wait for the lock is bounded, never a call: a hold that
+        // would have it only once its window has passed could send nothing.
+        let held = match sends.window {
+            Some(window) => match tokio::time::timeout(window, host.locked()).await {
+                Ok(locked) => locked,
+                Err(_) => return (None, Err(crate::nostr::mls::Held)),
+            },
+            None => host.locked().await,
+        }
+        .drive_background_with(sends, || {
+            sending = Some(self.in_flight.count());
+            leash.stands()
+        })
+        .await;
+        (sending, held)
+    }
+
+    /// What a drive of a burst hands back once its hold is released, still
+    /// inside the pass a settle counts: its commits stamped, the clock
+    /// evidence on the bus, its batch taken in as a drive's is.
+    async fn take_in_drive(
+        &self,
+        owed: &AccountDeviceEffects,
+        complaint: Option<DeviceClockComplaint>,
+    ) {
+        if let Some(complaint) = complaint {
+            self.bus.send(LiveSyncEvent::ClockRejected { complaint });
+        }
+        self.note_commits(owed);
+        let directory = self.take_in(owed, now_secs()).await;
+        self.reconcile(directory).await;
     }
 
     /// Advances each circle `rx` holds, one at a time, while the lifecycle

@@ -9,6 +9,12 @@
 //! Registration happens *before* the REQ is issued; if the subscribe call
 //! fails, [`Router::rollback_subscription`] removes the context so no stale
 //! entry leaks.
+//!
+//! It also knows, per relay, the id each subscription's REQ goes out under
+//! there. No two REQs go out to a relay under one id, a pause between them
+//! included ([`Router::ready`], [`Router::clear`]): a relay can still be
+//! sending what answers the earlier one, and its `EOSE` would vouch for
+//! history the later REQ asked from somewhere else (Security Rule 12).
 
 use std::collections::{HashMap, HashSet};
 
@@ -26,17 +32,34 @@ pub struct SubCtx {
     pub group_ids_hex: HashSet<String>,
 }
 
+/// Whether a REQ id is the one a relay now holds for its subscription.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Wire {
+    /// The REQ standing on that relay.
+    Standing,
+    /// A REQ a later one on that relay replaced.
+    Retired,
+}
+
 /// Maps `(relay_url, subscription_id)` to its [`SubCtx`].
 #[derive(Debug, Default)]
 pub struct Router {
     subs: HashMap<(String, SubscriptionId), SubCtx>,
-    /// How many REQ registrations this router has recorded, ever.
+    /// Per relay, the id a subscription's REQ goes out under where a
+    /// [`Self::ready`] moved it off the subscription's own.
+    wire: HashMap<(String, SubscriptionId), SubscriptionId>,
+    /// Per relay, each REQ id a [`Self::ready`] named: the subscription it
+    /// serves, and whether it still stands.
+    serves: HashMap<(String, SubscriptionId), (SubscriptionId, Wire)>,
+    /// Per relay, each REQ id a REQ was readied under ([`Self::ready`]).
+    sent: HashSet<(String, SubscriptionId)>,
+    /// How many REQ registrations and readies this router has recorded, ever.
     ///
     /// The pause's drain marker travels through the ingest queue and can be
     /// ABANDONED (its ack is bounded, the lifecycle lock is not held until it
     /// is processed), so the worker may reach a marker after a LATER burst has
-    /// already registered its own REQs. The count is what tells those two
-    /// apart; see [`Self::clear_if_unchanged`].
+    /// already readied or registered its own REQs. The count is what tells
+    /// those two apart; see [`Self::clear_if_unchanged`].
     registrations: u64,
 }
 
@@ -117,12 +140,92 @@ impl Router {
         before - self.subs.len()
     }
 
-    /// Removes every registered subscription (session teardown).
-    pub fn clear(&mut self) {
-        self.subs.clear();
+    /// The id `relay_url`'s REQ for `sub_id` goes out under: its own,
+    /// until [`Self::ready`] names another.
+    #[must_use]
+    pub fn wire_id(&self, relay_url: &str, sub_id: &SubscriptionId) -> SubscriptionId {
+        self.wire
+            .get(&(relay_url.to_string(), sub_id.clone()))
+            .cloned()
+            .unwrap_or_else(|| sub_id.clone())
     }
 
-    /// How many REQ registrations this router has recorded.
+    /// Readies `relay_url` for a REQ for `sub_id`. When one was readied
+    /// there under the id it would go out under, that id is retired for
+    /// `fresh()` — an id never sent — and answered, for the caller to CLOSE
+    /// where the relay's pool holds it before the REQ goes out.
+    pub fn ready(
+        &mut self,
+        relay_url: &str,
+        sub_id: &SubscriptionId,
+        fresh: impl FnOnce() -> SubscriptionId,
+    ) -> Option<SubscriptionId> {
+        self.registrations = self.registrations.wrapping_add(1);
+        let wire = self.wire_id(relay_url, sub_id);
+        if self.sent.insert((relay_url.to_string(), wire)) {
+            return None;
+        }
+        let next = fresh();
+        self.sent.insert((relay_url.to_string(), next.clone()));
+        Some(self.retire(relay_url, sub_id, next))
+    }
+
+    /// Retires the id `relay_url`'s REQ for `sub_id` went out under and
+    /// makes `next` the one its next REQ goes out under. Answers the retired
+    /// id.
+    fn retire(
+        &mut self,
+        relay_url: &str,
+        sub_id: &SubscriptionId,
+        next: SubscriptionId,
+    ) -> SubscriptionId {
+        let retired = self.wire_id(relay_url, sub_id);
+        self.serves.insert(
+            (relay_url.to_string(), retired.clone()),
+            (sub_id.clone(), Wire::Retired),
+        );
+        self.serves.insert(
+            (relay_url.to_string(), next.clone()),
+            (sub_id.clone(), Wire::Standing),
+        );
+        self.wire
+            .insert((relay_url.to_string(), sub_id.clone()), next);
+        retired
+    }
+
+    /// The subscription a frame `relay_url` sent under `wire_id` answers,
+    /// and whether the REQ it answers still stands there. An id no
+    /// [`Self::ready`] named is its subscription's own, standing.
+    #[must_use]
+    pub fn resolve(&self, relay_url: &str, wire_id: &SubscriptionId) -> (SubscriptionId, Wire) {
+        self.serves
+            .get(&(relay_url.to_string(), wire_id.clone()))
+            .cloned()
+            .unwrap_or_else(|| (wire_id.clone(), Wire::Standing))
+    }
+
+    /// Removes every registered subscription (a pause or a stop). Each
+    /// subscription's own id stays retired on every relay a REQ for it was
+    /// readied on: a frame the ended connection still delivers under it
+    /// redeems nothing, and the next REQ there goes out under a fresh id. A
+    /// fresh id is forgotten: it resolves to itself, which no registration
+    /// names.
+    pub fn clear(&mut self) {
+        let asked: HashSet<(String, SubscriptionId)> = self
+            .sent
+            .iter()
+            .map(|(relay, id)| (relay.clone(), self.resolve(relay, id).0))
+            .collect();
+        self.subs.clear();
+        self.wire.clear();
+        self.serves = asked
+            .iter()
+            .map(|(relay, id)| ((relay.clone(), id.clone()), (id.clone(), Wire::Retired)))
+            .collect();
+        self.sent = asked;
+    }
+
+    /// How many REQ registrations and readies this router has recorded.
     ///
     /// Read by [`super::session::LiveSyncCore::pause_subscriptions`] under the
     /// lifecycle lock, carried on its drain marker, and compared here.
@@ -152,7 +255,7 @@ impl Router {
         if self.registrations != seen {
             return false;
         }
-        self.subs.clear();
+        self.clear();
         true
     }
 
@@ -265,6 +368,89 @@ mod tests {
         let now = r.registrations();
         assert!(r.clear_if_unchanged(now));
         assert!(r.is_empty());
+    }
+
+    /// The first REQ to a relay goes out under the subscription's own id;
+    /// each one after it under a fresh id, the one before retired and
+    /// answered for its subscription as such, on that relay alone. A clear
+    /// keeps the subscription's own id retired wherever it went out, so the
+    /// next REQ there goes out under a fresh id, and forgets the fresh ones.
+    #[test]
+    fn a_retired_req_id_is_told_apart_from_the_one_after_it() {
+        let mut r = Router::new();
+        let id = sub("abc_group_0");
+        let unused = || unreachable!("a first REQ names no fresh id");
+        assert_eq!(r.ready("wss://r1", &id, unused), None);
+        assert_eq!(r.wire_id("wss://r1", &id), id);
+        assert_eq!(r.resolve("wss://r1", &id), (id.clone(), Wire::Standing));
+        assert_eq!(r.ready("wss://r2", &id, unused), None);
+
+        let next = sub("def_group_0");
+        assert_eq!(r.ready("wss://r1", &id, || next.clone()), Some(id.clone()));
+        assert_eq!(r.wire_id("wss://r1", &id), next);
+        assert_eq!(r.resolve("wss://r1", &id), (id.clone(), Wire::Retired));
+        assert_eq!(r.resolve("wss://r1", &next), (id.clone(), Wire::Standing));
+        assert_eq!(
+            r.resolve("wss://r2", &id),
+            (id.clone(), Wire::Standing),
+            "another relay still holds the subscription's own id"
+        );
+
+        let last = sub("0aa_group_0");
+        assert_eq!(
+            r.ready("wss://r1", &id, || last.clone()),
+            Some(next.clone())
+        );
+        assert_eq!(r.resolve("wss://r1", &next), (id.clone(), Wire::Retired));
+        assert_eq!(r.resolve("wss://r1", &last), (id.clone(), Wire::Standing));
+
+        r.clear();
+        assert_eq!(r.resolve("wss://r1", &id), (id.clone(), Wire::Retired));
+        assert_eq!(
+            r.resolve("wss://r2", &id),
+            (id.clone(), Wire::Retired),
+            "a clear left a subscription's own id standing where it went out"
+        );
+        assert_eq!(r.resolve("wss://r1", &last), (last, Wire::Standing));
+        let after = sub("1bb_group_0");
+        assert_eq!(
+            r.ready("wss://r1", &id, || after.clone()),
+            Some(id.clone()),
+            "the first REQ after a clear went out under an id sent before it"
+        );
+        assert_eq!(r.resolve("wss://r1", &after), (id.clone(), Wire::Standing));
+        assert_eq!(r.ready("wss://r3", &id, unused), None);
+    }
+
+    /// A pause's marker abandoned before an open readies its first REQ, and
+    /// reached by the worker before that REQ is registered, clears nothing
+    /// the open readied: the REQ after it on that relay retires the id the
+    /// open's went out under.
+    #[test]
+    fn a_marker_abandoned_before_a_ready_clears_nothing_it_readied() {
+        let mut r = Router::new();
+        let id = sub("abc_group_0");
+        let unused = || unreachable!("a first REQ names no fresh id");
+        assert_eq!(r.ready("wss://r1", &id, unused), None);
+        r.register_group(&["wss://r1".to_string()], &id, &group_ids(&["aa00"]));
+        let seen = r.registrations();
+        r.clear();
+
+        let opened = sub("def_group_0");
+        assert_eq!(
+            r.ready("wss://r1", &id, || opened.clone()),
+            Some(id.clone())
+        );
+        assert!(
+            !r.clear_if_unchanged(seen),
+            "the abandoned marker cleared what the open readied"
+        );
+        let next = sub("0aa_group_0");
+        assert_eq!(
+            r.ready("wss://r1", &id, || next.clone()),
+            Some(opened),
+            "the REQ after the open's did not retire the id the open's went out under"
+        );
     }
 
     #[test]

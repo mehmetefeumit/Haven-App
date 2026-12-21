@@ -6,8 +6,8 @@
 //! (group) subscriptions on the engine pool and the `#p` (inbox) subscription
 //! on the inbox socket's.
 //!
-//! The engine `Client` is built WITHOUT `verify_subscriptions` (it would drop
-//! the first stored events of every fresh REQ — see [`build_engine_client`];
+//! The engine `Client` is built WITHOUT `verify_subscriptions` (a silent drop
+//! ahead of the cursor — see [`build_engine_client`];
 //! [`super::supervisor::plane_wants_event`] holds the relay to the filter
 //! instead), `automatic_authentication(false)` (never send a
 //! NIP-42 AUTH on this socket — no nsec↔circle linkage), a generously-sized
@@ -26,9 +26,9 @@ use std::time::{Duration, Instant};
 use futures::stream::{FuturesUnordered, StreamExt};
 use nostr::prelude::{Filter, PublicKey, RelayUrl, SubscriptionId};
 use nostr_sdk::prelude::{
-    Client, Monitor, MonitorNotification, RelayNotification, RelayOptions, RelayStatus,
+    Client, ClientNotification, Monitor, MonitorNotification, NotificationStreamWithGaps,
+    RelayNotification, RelayOptions, RelayStatus, ReqTarget,
 };
-use nostr_sdk::{ClientOptions, RelayPoolNotification, RelayPoolOptions};
 use tokio::sync::{broadcast, watch, Mutex as TokioMutex, MutexGuard as TokioMutexGuard, RwLock};
 use tokio::task::JoinHandle;
 use zeroize::Zeroizing;
@@ -36,17 +36,18 @@ use zeroize::Zeroizing;
 use crate::circle::CircleManager;
 use crate::relay::circle_handle;
 use crate::relay::cursor::{since_for_stream, SubscribePhase, STREAM_INBOX_1059};
-use crate::relay::fanout::{RESUME_BUDGET_MS, ROW_BUDGET_MS};
+use crate::relay::fanout::RESUME_BUDGET_MS;
 use crate::relay::negentropy;
 use crate::relay::nip42::Nip42Signer;
-use crate::relay::verified::{identity_client, verified_client};
+use crate::relay::runtime_transport::FIRST_SEND_ROOM;
+use crate::relay::verified::{identity_client, verified_client, VerifiedOptions};
 use crate::relay::RelayManager;
 
 use super::config::{
     burst_issues_inbox, delivery_silence_window_secs, BURST_BACKLOG_WAIT_SECS,
     BURST_SETTLE_CAP_SECS, BUS_CAP, COMMIT_SETTLE_WINDOW_SECS, INBOX_BURSTS_PER_REQ,
     POOL_NOTIF_CAP, RELAY_LIFECYCLE_OP_TIMEOUT_SECS, SUBSCRIBE_CONNECT_WAIT_SECS,
-    SUBSCRIBE_MAX_ATTEMPTS, SUBSCRIBE_RETRY_WAIT_SECS,
+    SUBSCRIBE_MAX_ATTEMPTS, SUBSCRIBE_RETRY_WAIT_SECS, SUB_ID_PREFIX_BYTES,
 };
 use super::drive::{Claim, Lifecycle, LiveDriver};
 use super::error::{LiveSyncError, LiveSyncResult};
@@ -64,7 +65,7 @@ use super::planes::{
 };
 use super::processor::{group_cursor_stream, BacklogOutcome, BurstEnd, EngineProcessor};
 use super::repair::{ClosedKind, RedialKey, RepairKey, RepairQueue};
-use super::router::{Router, SubCtx};
+use super::router::{Router, SubCtx, Wire};
 use super::supervisor::{
     flush_stored, intake_queue, run_auth_watch, run_receiver, run_worker, RawSignal,
 };
@@ -100,38 +101,35 @@ pub(crate) fn engine_relay_allowed(relay: &str) -> bool {
 ///
 /// # Why `verify_subscriptions` stays OFF
 ///
-/// nostr-sdk's own filter re-check drops the FIRST stored events of every fresh
-/// REQ. `Relay::subscribe_long_lived` (nostr-relay-pool 0.44.3) sends the REQ
-/// and only THEN registers the filter locally; an `EVENT` that comes back inside
-/// that window finds no registered subscription and is discarded with
-/// `SubscriptionNotFound` — silently, with no signal any caller can observe.
-/// Its `EOSE` is not subject to the same check, so it still lands and still
-/// anchors the cursor to the REQ's open time, i.e. PAST the events that were
-/// just dropped: this generation never comes back for them, and only the next
-/// REQ's lookback re-requests them. On the inbox plane that is a gift-wrapped
-/// invitation that does not arrive until the next session.
-///
-/// The window is a task-scheduling gap, so it widens exactly when the app is
-/// busy and the relay is quick. It is what made
-/// `inbox_cursor_poisoning_e2e::a_future_dated_gift_wrap_never_pushes_the_inbox_cursor_past_the_local_clock`
-/// flaky (CI runs 31216078806, 31555665220), reproducible locally on two cores.
+/// nostr-sdk's own filter re-check drops an `EVENT` that does not match a
+/// registered filter silently, with no signal any caller can observe, while the
+/// REQ's `EOSE` still lands and anchors the cursor, so an event it drops is
+/// one this generation never asks for again.
 ///
 /// Nothing is given up: [`super::supervisor::plane_wants_event`] re-checks the
 /// same identity dimensions in the worker, where the router context is
-/// registered BEFORE the REQ goes out and no such window exists. Turning this
-/// back on would restore the silent drop (guarded by
-/// `scripts/ci/check_engine_client_options.sh`).
+/// registered BEFORE the REQ goes out. Turning this on would put a silent drop
+/// back in front of it (guarded by `scripts/ci/check_engine_client_options.sh`).
+///
+/// The check is a property of each relay's options in nostr-sdk 0.45, and every
+/// relay of the live pools is registered with [`live_relay_options`], which
+/// leaves it off (`relay_options_leave_the_filter_recheck_off` pins it). No
+/// authenticator is installed, so the pool never answers a NIP-42 challenge on
+/// this socket.
 fn build_engine_client() -> Client {
-    let pool_opts = RelayPoolOptions::default().notification_channel_size(POOL_NOTIF_CAP);
-    let client_opts = ClientOptions::default()
-        .verify_subscriptions(false)
-        .automatic_authentication(false)
-        .pool(pool_opts);
-    // NO `.gossip(...)` — own-relays-only (PSI-8). The `Monitor` is consumed by
+    // NO gossip — own-relays-only (PSI-8). The `Monitor` is consumed by
     // `run_monitor`, spawned with the supervisor tasks: it is the only place a
     // relay's connect/drop transition becomes a status the UI can show, and
     // without a consumer a dead socket was invisible to the user.
-    verified_client(client_opts, Some(Monitor::new(64)))
+    verified_client(live_pool_options(), Some(Monitor::new(64)))
+}
+
+/// What both live pools are built with: a notification channel deep enough
+/// that a slow decrypt cannot lag the pool.
+const fn live_pool_options() -> VerifiedOptions {
+    VerifiedOptions {
+        notification_channel_size: std::num::NonZeroUsize::new(POOL_NOTIF_CAP),
+    }
 }
 
 /// Builds the inbox socket's `Client`: the engine pool's options, on the one
@@ -145,41 +143,41 @@ fn build_engine_client() -> Client {
 /// radio-off watch and the reconnect re-anchor see its relays apart from the
 /// engine's even where both pools hold the same relay.
 fn build_inbox_client(signer: Arc<Nip42Signer>) -> Client {
-    let pool_opts = RelayPoolOptions::default().notification_channel_size(POOL_NOTIF_CAP);
-    let client_opts = ClientOptions::default()
-        .verify_subscriptions(false)
-        .pool(pool_opts);
-    identity_client(signer, client_opts, Some(Monitor::new(64)))
+    identity_client(signer, live_pool_options(), Some(Monitor::new(64)))
 }
 
-/// Every relay of the engine and inbox pools: what `Client::add_relay`
-/// composes on their builders, with `reconnect(false)`. A connection task then
-/// makes one dial and exits when that connection ends, so none can sleep on a
-/// retry across a pause or a stop and dial again behind it (the pool's
-/// `disconnect` wakes the task before it writes `Terminated`); the repair task
-/// re-dials instead ([`RepairPlane::redial`]). Ping stays on: it is how a dead
-/// path is noticed.
+/// Every relay of the engine and inbox pools: the SDK's defaults, with
+/// `reconnect(false)`. A connection then makes one dial and goes `Idle` when
+/// it ends, so none can sleep on a retry across a pause or a stop and dial
+/// again behind it; the repair task re-dials instead
+/// ([`RepairPlane::redial`]). Ping stays on: it is how a dead path is noticed.
 fn live_relay_options() -> RelayOptions {
     RelayOptions::new().reconnect(false)
 }
 
-/// Puts `url` in `client`'s pool with [`live_relay_options`]: the one way a
-/// relay enters either live pool. A url already there keeps its object.
+/// Puts `url` in `client`'s pool with [`live_relay_options`], which replace
+/// every option the client would compose (`AddRelay::opts`): the one way a
+/// relay enters either live pool. A url already there keeps its object and
+/// its options.
 async fn register_live(client: &Client, url: &str) {
-    let _ = client.pool().add_relay(url, live_relay_options()).await;
+    let _ = client.add_relay(url).opts(live_relay_options()).await;
 }
 
-/// Whether a relay object's connection has ended: its task has exited, or is
-/// exiting, and it will not dial again.
+/// Whether a relay object's connection has ended and it will not dial again
+/// by itself: `Idle` after a connection or a dial ended, or after a
+/// disconnect; `Shutdown` for good. `Disconnected` is a retry the pool has
+/// scheduled, which [`live_relay_options`] never lets it make.
 const fn has_ended(status: RelayStatus) -> bool {
-    matches!(status, RelayStatus::Terminated | RelayStatus::Disconnected)
+    matches!(
+        status,
+        RelayStatus::Idle | RelayStatus::Shutdown | RelayStatus::Disconnected
+    )
 }
 
 /// Dials each of `client`'s relay objects that is fresh: never `connect()` on
-/// one used before. On an ended object whose task has not yet exited it
-/// spawns nothing, and the exiting task then writes `Terminated` over the
-/// dial; a `disconnect` that found no task waiting latches, and aborts the next
-/// dial. A relay whose connection ended is rebuilt first ([`rebuild_ended`]).
+/// one used before, whose attempts and counters belong to the connection
+/// that ended. A relay whose connection ended is rebuilt first
+/// ([`rebuild_ended`]).
 async fn dial_fresh(client: &Client) {
     for relay in client.relays().await.values() {
         if relay.status() == RelayStatus::Initialized {
@@ -218,7 +216,7 @@ async fn rebuild_ended(client: &Client) -> Vec<RelayUrl> {
         .map(|(url, _)| url)
         .collect();
     for url in &ended {
-        let _ = client.force_remove_relay(url.clone()).await;
+        let _ = client.remove_relay(url).force().await;
         register_live(client, url.as_str()).await;
     }
     ended
@@ -408,12 +406,12 @@ pub struct LiveSyncCore {
     active: Arc<RwLock<Option<ActiveSession>>>,
     /// Serializes the connection-lifecycle operations — [`Self::start`],
     /// [`Self::stop`], and [`Self::resume_after_background`] — so a `stop`'s
-    /// `client.shutdown()` (which clears the engine pool via
-    /// `force_remove_all_relays`) can never interleave between a `start`'s
+    /// `client.shutdown()` (which shuts down and drops every relay of the
+    /// engine pool) can never interleave between a `start`'s
     /// `add_relay` and its `subscribe`. Without this, a concurrent `stop_session`
     /// / replacing `start_session` (both act on the SAME `Arc<LiveSyncCore>` this
     /// core is installed as) empties the pool mid-start, so the in-flight
-    /// `subscribe_with_id_to` returns `Error::NoRelays` ("no relays") — the
+    /// `subscribe` fails, the relay it names not found in the pool — the
     /// iOS-lane live-sync-start failure. The lock forces a total order: a start
     /// runs to completion (pool intact) before any stop tears it down.
     ///
@@ -432,7 +430,7 @@ pub struct LiveSyncCore {
     /// task join) is closed by acquiring it under `cancel`; see [`run_repair`].
     ///
     /// INVARIANT this lock relies on: `client.shutdown()` (via [`Self::stop`]),
-    /// the `force_remove_relay` of an open's rebuild ([`rebuild_ended`]) and of
+    /// the forced `remove_relay` of an open's rebuild ([`rebuild_ended`]) and of
     /// the repair task's re-dial ([`RepairPlane::redial`]), and the follow's
     /// `remove_relay` of a relay no listed REQ uses (`let_go_of_unused_relays`)
     /// are the ONLY operations that take a relay OUT of the engine client's
@@ -444,9 +442,9 @@ pub struct LiveSyncCore {
     /// this pool — the session's drives go out on its own drive pool. Any
     /// further `client.remove_relay(...)` must hold this lock too, or it could
     /// empty the pool outside the start/stop order and re-introduce the
-    /// `NoRelays` race. Relatedly, `register_and_subscribe`
+    /// emptied-pool race. Relatedly, `register_and_subscribe`
     /// is deliberately NOT `bounded()` (a subscribe bound regressed engine start
-    /// in run b7dba45); under the pinned nostr-sdk 0.44 subscribe is local, so this
+    /// in run b7dba45); under the pinned nostr-sdk 0.45 subscribe is local, so this
     /// is safe — but because a concurrent `stop` (logout) now WAITS for `start` to
     /// release this lock, that un-bounded subscribe is the sole thing that could
     /// delay logout. Revisit (bound the subscribe) only alongside an SDK upgrade
@@ -576,8 +574,9 @@ const BURST_SETTLE_WINDOW: Duration = Duration::from_secs(COMMIT_SETTLE_WINDOW_S
 const BURST_SETTLE_CAP: Duration = Duration::from_secs(BURST_SETTLE_CAP_SECS);
 
 /// How long a drive or NIP-77 pass runs before it is said to have outlived
-/// its wake: the wake's whole budget, and one row's more.
-const PASS_OVERRUN: Duration = Duration::from_millis(RESUME_BUDGET_MS + ROW_BUDGET_MS);
+/// its wake: the wake's whole budget, and one change send's more.
+const PASS_OVERRUN: Duration =
+    Duration::from_millis(RESUME_BUDGET_MS).saturating_add(FIRST_SEND_ROOM);
 
 /// Awaits `fut` under `dur`, mapping an elapsed deadline to
 /// [`LiveSyncError::Timeout`]. The caller decides whether a timeout is fatal
@@ -591,17 +590,37 @@ async fn bounded<T>(dur: Duration, fut: impl Future<Output = T>) -> LiveSyncResu
 
 /// CLOSEs `sub_id` on the relays whose own subscription map holds it, and on
 /// no other. The pool's `unsubscribe` sends the CLOSE to every relay it holds,
-/// so one circle's subscription id reached the inbox relay and every other
-/// circle's relays: a handle joining those planes. Every live-plane REQ is
-/// targeted (`subscribe_targeted`), which registers nothing at the pool, so
-/// there is no pool-level entry to remove. A relay's send error is ignored, as
-/// the pool ignores it.
+/// so one circle's subscription id would reach the inbox relay and every other
+/// circle's relays: a handle joining those planes. A subscription lives in
+/// each relay's own map (`Client::subscription` gathers them), so there is no
+/// pool-level entry to remove. A relay's send error is ignored, as the pool
+/// ignores it.
 async fn close_where_held(client: &Client, sub_id: &SubscriptionId) {
     for url in client.subscription(sub_id).await.into_keys() {
-        if let Ok(relay) = client.relay(url).await {
+        if let Ok(Some(relay)) = client.relay(url).await {
             let _ = relay.unsubscribe(sub_id).await;
         }
     }
+}
+
+/// An id for a REQ of `sub_id` never sent: `sub_id` with its digest prefix
+/// replaced by as many random bytes, so it keeps its shape — and its place
+/// at the redaction floor — and ties no two REQs of one subscription
+/// together.
+fn fresh_wire_id(sub_id: &SubscriptionId) -> SubscriptionId {
+    use rand::RngCore;
+    let mut prefix = [0u8; SUB_ID_PREFIX_BYTES];
+    rand::rngs::OsRng.fill_bytes(&mut prefix);
+    let rest = sub_id.as_str().split_once('_').map_or("", |(_, rest)| rest);
+    SubscriptionId::new(format!("{}_{rest}", hex::encode(prefix)))
+}
+
+/// Waits until each relay `client` holds is connected or will not connect,
+/// and no longer than `wait`. Only waits: `Client`'s own wait asks every relay
+/// to connect first, which would dial an object used before ([`dial`]).
+async fn wait_connected(client: &Client, wait: Duration) {
+    let relays = client.relays().await;
+    futures::future::join_all(relays.values().map(|relay| relay.wait_for_connection(wait))).await;
 }
 
 /// Retries an async subscribe `attempt` until at least one relay in the bucket
@@ -613,7 +632,7 @@ async fn close_where_held(client: &Client, sub_id: &SubscriptionId) {
 ///   Returns that set.
 /// - `Ok(accepted)` with an EMPTY set — EVERY relay dropped the REQ (e.g. a
 ///   relay still mid-handshake). Retryable: `wait`, then re-attempt.
-/// - `Err` — a POOL-level failure (no relays / relay-not-found). Not
+/// - `Err` — a POOL-level failure (no relay named / a relay not found). Not
 ///   self-healing, so it propagates immediately without retrying.
 ///
 /// The ACCEPTED set — not the requested one — is what comes back, because it is
@@ -708,7 +727,7 @@ impl SubscribeCtx<'_> {
     /// Issues ONE bucket subscription (`sub_id` + `filter` over `relays`) with a
     /// BOUNDED accept-retry.
     ///
-    /// [`nostr_sdk::Client::subscribe_with_id_to`] returns `Ok(Output)` even when
+    /// [`nostr_sdk::Client::subscribe`] returns `Ok(Output)` even when
     /// a relay dropped the REQ mid-handshake — the drop lands in `Output.failed`,
     /// NOT in the `Result` — so a fire-and-forget `.await?` would proceed as
     /// SUBSCRIBED while the circle is silently orphaned (no events ever
@@ -719,7 +738,7 @@ impl SubscribeCtx<'_> {
     /// [`LiveSyncError::Relay`] so `start` tears the session down VISIBLY instead
     /// of leaving a half-started engine with an orphaned circle.
     ///
-    /// It bounds a WAIT (`wait_for_connection`, which returns early on connect),
+    /// It bounds a WAIT ([`wait_connected`], which returns early on connect),
     /// never the subscribe call itself — a bound on the `verify_subscriptions`
     /// cold subscribe previously regressed engine start (run b7dba45) — so it does
     /// not reintroduce that regression.
@@ -739,13 +758,24 @@ impl SubscribeCtx<'_> {
     }
 
     /// [`Self::subscribe_bucket`] on `client`, with a filter of its own for
-    /// each relay.
+    /// each relay, each relay's REQ under the id it goes out under there
+    /// ([`Router::wire_id`]).
     async fn subscribe_targets(
         &self,
         client: &Client,
         sub_id: &SubscriptionId,
         targets: Vec<(RelayUrl, Filter)>,
     ) -> LiveSyncResult<Vec<RelayUrl>> {
+        let mut by_wire: Vec<(SubscriptionId, Vec<(RelayUrl, Filter)>)> = Vec::new();
+        let router = self.router.read().await;
+        for (relay_url, filter) in targets {
+            let wire = router.wire_id(relay_url.as_str(), sub_id);
+            match by_wire.iter_mut().find(|(id, _)| *id == wire) {
+                Some((_, same)) => same.push((relay_url, filter)),
+                None => by_wire.push((wire, vec![(relay_url, filter)])),
+            }
+        }
+        drop(router);
         retry_until_accepted(
             SUBSCRIBE_MAX_ATTEMPTS,
             || async {
@@ -759,23 +789,67 @@ impl SubscribeCtx<'_> {
                 if self.shutdown.load(Ordering::Acquire) {
                     return Err(LiveSyncError::NoSession);
                 }
-                let output = client
-                    .subscribe_targeted(
-                        sub_id.clone(),
-                        targets.clone(),
-                        nostr_sdk::SubscribeOptions::default(),
-                    )
-                    .await
-                    .map_err(LiveSyncError::relay)?;
+                let mut accepted = Vec::new();
+                for (wire, targets) in &by_wire {
+                    let output = client
+                        .subscribe(ReqTarget::manual(targets.iter().map(
+                            |(relay_url, filter)| (relay_url.clone(), vec![filter.clone()]),
+                        )))
+                        .with_id(wire.clone())
+                        .await
+                        // Fixed text: the pool's own error can name the relay.
+                        .map_err(|_| LiveSyncError::relay("subscribe: the pool refused the REQ"))?;
+                    accepted.extend(output.success.into_keys());
+                }
                 // >= 1 relay accepted the REQ ⇒ the bucket is subscribed (a shared
                 // relay set multiplexes, so one live socket still delivers). The
                 // ACCEPTING relays come back: they are the endpoints a burst may
                 // expect an answer from.
-                Ok(output.success.into_iter().collect())
+                Ok(accepted)
             },
-            || client.wait_for_connection(SUBSCRIBE_RETRY_WAIT),
+            || wait_connected(client, SUBSCRIBE_RETRY_WAIT),
         )
         .await
+    }
+
+    /// Readies each of `relays` on `client` for a REQ for `sub_id`
+    /// ([`Router::ready`]). Where a REQ for it went out before, the id it went
+    /// out under is retired, and closed where the relay's pool holds it, before
+    /// anything records what the next REQ expects or asks: what answers the
+    /// earlier REQ is then never redeemed against the next one, and the pool
+    /// never sends the earlier one again once the relay authenticates or
+    /// reconnects (Security Rule 12). A relay's send error is ignored, as the
+    /// pool ignores it: the pool forgets the REQ before it sends the CLOSE.
+    async fn ready(&self, client: &Client, relays: &[String], sub_id: &SubscriptionId) {
+        for relay in relays {
+            let Ok(relay_url) = RelayUrl::parse(relay) else {
+                continue;
+            };
+            let retired = self
+                .router
+                .write()
+                .await
+                .ready(relay_url.as_str(), sub_id, || fresh_wire_id(sub_id));
+            let Some(retired) = retired else {
+                continue;
+            };
+            if let Ok(Some(relay)) = client.relay(&relay_url).await {
+                if relay.subscription(&retired).await.is_some() {
+                    let _ = relay.unsubscribe(&retired).await;
+                }
+            }
+        }
+    }
+
+    /// [`close_where_held`] for `sub_id`'s REQ, under the id it went out
+    /// under on each relay.
+    async fn close_req(&self, client: &Client, sub_id: &SubscriptionId) {
+        for (url, relay) in client.relays().await {
+            let wire = self.router.read().await.wire_id(url.as_str(), sub_id);
+            if relay.subscription(&wire).await.is_some() {
+                let _ = relay.unsubscribe(&wire).await;
+            }
+        }
     }
 
     /// Starts the per-endpoint silence window for every relay this REQ is issued
@@ -820,6 +894,7 @@ impl SubscribeCtx<'_> {
         now: i64,
     ) -> LiveSyncResult<Vec<RepairKey>> {
         let group_ids: HashSet<String> = group_ids_hex.iter().cloned().collect();
+        self.ready(self.client, relays, sub_id).await;
         self.router
             .write()
             .await
@@ -1004,6 +1079,7 @@ impl SubscribeCtx<'_> {
         phase: SubscribePhase,
         now: i64,
     ) -> LiveSyncResult<Vec<RepairKey>> {
+        self.ready(self.inbox, relays, sub_id).await;
         {
             let mut router = self.router.write().await;
             for relay in relays {
@@ -1079,7 +1155,7 @@ async fn connected(client: &Client, relay_url: &RelayUrl) -> bool {
     client
         .relay(relay_url)
         .await
-        .is_ok_and(|relay| relay.status() == RelayStatus::Connected)
+        .is_ok_and(|relay| relay.is_some_and(|relay| relay.status() == RelayStatus::Connected))
 }
 
 /// Waits until `client`'s pool holds each of `relays` connected, and no later
@@ -1089,7 +1165,7 @@ async fn connected(client: &Client, relay_url: &RelayUrl) -> bool {
 async fn connected_by(client: &Client, relays: &[String], by: tokio::time::Instant) {
     let mut held = Vec::with_capacity(relays.len());
     for relay in relays {
-        if let Ok(relay) = client.relay(relay.as_str()).await {
+        if let Ok(Some(relay)) = client.relay(relay.as_str()).await {
             held.push(relay);
         }
     }
@@ -1097,14 +1173,17 @@ async fn connected_by(client: &Client, relays: &[String], by: tokio::time::Insta
     futures::future::join_all(held.iter().map(|relay| relay.wait_for_connection(left))).await;
 }
 
-/// What `client`'s pool holds: its subscriptions, and its relays connected.
+/// What `client`'s pool holds: per subscription, the relays holding its REQ
+/// under the id it now goes out under there — one a relay `CLOSED` and the
+/// pool keeps to send again included — and its relays connected.
 async fn pool_view(
     client: &Client,
+    router: &RwLock<Router>,
 ) -> (
-    HashMap<SubscriptionId, HashMap<RelayUrl, Vec<Filter>>>,
+    HashMap<SubscriptionId, HashSet<RelayUrl>>,
     HashSet<RelayUrl>,
 ) {
-    let live = client.subscriptions().await;
+    let live = held_reqs(client, router).await;
     let connected = client
         .relays()
         .await
@@ -1113,6 +1192,28 @@ async fn pool_view(
         .map(|(url, _)| url)
         .collect();
     (live, connected)
+}
+
+/// The REQs `client`'s pool holds: per subscription, the relays holding it
+/// under the id it now goes out under there ([`Router::resolve`]). A REQ
+/// under a retired id is no subscription's.
+async fn held_reqs(
+    client: &Client,
+    router: &RwLock<Router>,
+) -> HashMap<SubscriptionId, HashSet<RelayUrl>> {
+    let pooled = client.subscriptions().await;
+    let router = router.read().await;
+    let mut held: HashMap<SubscriptionId, HashSet<RelayUrl>> = HashMap::new();
+    for (wire, relays) in pooled {
+        for url in relays.into_keys() {
+            let (sub_id, standing) = router.resolve(url.as_str(), &wire);
+            if standing == Wire::Standing {
+                held.entry(sub_id).or_default().insert(url);
+            }
+        }
+    }
+    drop(router);
+    held
 }
 
 /// Which caller opened a set of REQs.
@@ -1191,61 +1292,20 @@ fn endpoints(accepted: &[RelayUrl], sub_id: &SubscriptionId) -> Vec<RepairKey> {
         .collect()
 }
 
-/// The drive pool's own publish ladder with a harness address map in front
-/// of it, for what a drive sends without a record.
-#[cfg(any(test, feature = "test-utils"))]
-struct RelayMappedPool<M> {
-    pool: Arc<RelayManager>,
-    map: M,
-}
-
-#[cfg(any(test, feature = "test-utils"))]
-impl<M: Fn(&str) -> String + Send + Sync> crate::relay::fanout::UnrecordedPublisher
-    for RelayMappedPool<M>
-{
-    fn publish_unrecorded<'a>(
-        &'a self,
-        event: &'a nostr::prelude::Event,
-        relays: &'a [String],
-    ) -> std::pin::Pin<
-        Box<dyn Future<Output = Vec<crate::relay::fanout::UnrecordedAnswer>> + Send + 'a>,
-    > {
-        Box::pin(async move {
-            let mapped: Vec<String> = relays.iter().map(|relay| (self.map)(relay)).collect();
-            self.pool.publish_unrecorded_answers(event, &mapped).await
-        })
-    }
-
-    fn publish_authenticated<'a>(
-        &'a self,
-        signer: Arc<crate::relay::nip42::Nip42Signer>,
-        event: &'a nostr::prelude::Event,
-        relay: &'a str,
-    ) -> std::pin::Pin<Box<dyn Future<Output = crate::relay::identity::AuthSendOutcome> + Send + 'a>>
-    {
-        Box::pin(async move {
-            let mapped = (self.map)(relay);
-            self.pool
-                .publish_authenticated(signer, event, &mapped)
-                .await
-        })
-    }
-}
-
 impl LiveSyncCore {
     /// Builds an engine over `circle` for the identity `circle` was opened
     /// with, with a fresh ephemeral sub-id salt, a dedicated engine `Client`
     /// and the inbox socket's own. Does not connect or subscribe — call
     /// [`Self::start`].
     ///
-    /// `drive_pool` is the publish pool the session's fanout drives are sent
-    /// through while it is in the foreground. It is this session's ALONE:
-    /// the session closes it whenever it cuts its own radio, which would cut
-    /// any other publish riding it between its send and its relay's answer.
+    /// `drive_pool` is the publish pool the session's NIP-77 passes and its
+    /// by-id fetches run on, and the client the session transport sends
+    /// through. It is this session's ALONE: the session closes it whenever
+    /// it cuts its own radio, which would cut any other publish riding it
+    /// between its send and its relay's answer.
     #[must_use]
     pub fn new_local(circle: Arc<CircleManager>, drive_pool: Arc<RelayManager>) -> Self {
-        let driver = LiveDriver::over(&drive_pool, circle.nip42_signer());
-        Self::assemble(circle, driver, Some(drive_pool))
+        Self::assemble(circle, LiveDriver::default(), Some(drive_pool))
     }
 
     /// [`Self::new_local`] with the driver a test scripts in the drive
@@ -1256,15 +1316,14 @@ impl LiveSyncCore {
         Self::assemble(circle, driver, None)
     }
 
-    /// [`Self::new_local`], with every address the fanout drive and the
-    /// publish of what has no record target passed through `map` first.
+    /// [`Self::new_local`], with every address the live pools dial passed
+    /// through `map` first.
     ///
     /// Test-only. A harness that fronts one relay with a distinct address per
     /// device holds only its own address in the pool while storage names the
-    /// relay's shared one, and the pool refuses an address it does not hold
-    /// (`RelayNotFound`). `map` changes the address and nothing else: the
-    /// sends are still production's drive pool, so the ≥1-relay OK rule
-    /// (Rule 13) cannot be substituted.
+    /// relay's shared one. `map` changes the address the session's own pools
+    /// dial and nothing else; what the session host sends goes through the
+    /// transport it was opened with.
     #[cfg(any(test, feature = "test-utils"))]
     #[must_use]
     pub fn new_local_with_relay_map_for_test(
@@ -1272,23 +1331,8 @@ impl LiveSyncCore {
         drive_pool: Arc<RelayManager>,
         map: impl Fn(&str) -> String + Send + Sync + 'static,
     ) -> Self {
-        let map = Arc::new(map);
-        let (to_fanout, to_pool, to_dial) = (Arc::clone(&map), Arc::clone(&map), map);
-        let driver = LiveDriver {
-            fanout: Arc::new(crate::relay::fanout::RelayMappedFanout::new(
-                drive_pool
-                    .fanout_transport()
-                    .authenticating(circle.nip42_signer()),
-                move |relay| to_fanout(relay),
-            )),
-            publisher: Arc::new(RelayMappedPool {
-                pool: Arc::clone(&drive_pool),
-                map: move |relay: &str| to_pool(relay),
-            }),
-            clock: Arc::new(crate::relay::fanout::WallClock),
-        };
-        let mut core = Self::assemble(circle, driver, Some(drive_pool));
-        core.dial = Some(Arc::new(move |relay: &str| to_dial(relay)));
+        let mut core = Self::assemble(circle, LiveDriver::default(), Some(drive_pool));
+        core.dial = Some(Arc::new(map));
         core
     }
 
@@ -1403,11 +1447,11 @@ impl LiveSyncCore {
     }
 
     /// The shared MLS state owner — the SAME `Arc<CircleManager>` (one
-    /// process-global [`SessionManager`], Rule 14) the engine processor mutates.
-    /// The engine owns convergence internally now, so all writes serialize
-    /// through the session's single `tokio` mutex.
+    /// [`SessionHost`], Rule 14) the engine processor mutates. The engine owns
+    /// convergence internally now, so all writes serialize through the host's
+    /// single lock.
     ///
-    /// [`SessionManager`]: crate::nostr::mls::SessionManager
+    /// [`SessionHost`]: crate::nostr::mls::SessionHost
     // Dark Matter: consumed by DM-3/DM-4 engine-loop wiring; currently exercised
     // only by the live-sync session unit tests.
     #[allow(dead_code)]
@@ -1585,7 +1629,7 @@ impl LiveSyncCore {
         if self.shutdown.load(Ordering::Acquire) {
             // A stop already ran (or won the lock first): the `Client` is shut
             // down and its pool cleared, so a subscribe here would return the
-            // opaque pool `NoRelays` ("no relays"). Fail closed with a precise
+            // pool's "relay not found". Fail closed with a precise
             // error instead — the caller rebuilds a fresh core to restart.
             return Err(LiveSyncError::NoSession);
         }
@@ -1662,7 +1706,7 @@ impl LiveSyncCore {
         // Spawn the supervisor BEFORE the first subscribe so no event delivered
         // during the subscribe round-trip is missed (notifications() only yields
         // events seen after the receiver exists).
-        let notifications: broadcast::Receiver<RelayPoolNotification> = self.client.notifications();
+        let notifications = self.client.notifications().with_gaps();
         let (tx, rx) = intake_queue();
         // Keep a `Sender` clone so a pause can push its marker in BEHIND
         // everything already queued (drain-then-clear, Rule 12). `stop_inner`
@@ -1867,14 +1911,14 @@ impl LiveSyncCore {
     /// hazard (see the `tasks` field doc).
     fn spawn_supervisor(
         &self,
-        notifications: broadcast::Receiver<RelayPoolNotification>,
+        notifications: NotificationStreamWithGaps<ClientNotification>,
         tx: tokio::sync::mpsc::Sender<super::supervisor::RawSignal>,
         rx: tokio::sync::mpsc::Receiver<super::supervisor::RawSignal>,
     ) {
         // The inbox socket's pool feeds the same intake: one worker, one
         // order, and the router tells the planes apart by relay and id.
         let inbox_receiver_task = tokio::spawn(run_receiver(
-            self.inbox.notifications(),
+            self.inbox.notifications().with_gaps(),
             PlaneKind::Inbox,
             tx.clone(),
             Arc::clone(&self.processor),
@@ -1971,8 +2015,8 @@ impl LiveSyncCore {
     async fn connect_both(&self) {
         self.dial_both().await;
         tokio::join!(
-            self.client.wait_for_connection(SUBSCRIBE_CONNECT_WAIT),
-            self.inbox.wait_for_connection(SUBSCRIBE_CONNECT_WAIT),
+            wait_connected(&self.client, SUBSCRIBE_CONNECT_WAIT),
+            wait_connected(&self.inbox, SUBSCRIBE_CONNECT_WAIT),
         );
     }
 
@@ -1980,12 +2024,12 @@ impl LiveSyncCore {
     /// NIP-42 verdicts reach.
     async fn inbox_relay_notifications(
         &self,
-    ) -> Vec<(RelayUrl, broadcast::Receiver<RelayNotification>)> {
+    ) -> Vec<(RelayUrl, NotificationStreamWithGaps<RelayNotification>)> {
         self.inbox
             .relays()
             .await
             .into_iter()
-            .map(|(url, relay)| (url, relay.notifications()))
+            .map(|(url, relay)| (url, relay.notifications().with_gaps()))
             .collect()
     }
 
@@ -2008,7 +2052,7 @@ impl LiveSyncCore {
     /// read again here.
     fn watch_inbox_auth(
         &self,
-        watched: Vec<(RelayUrl, broadcast::Receiver<RelayNotification>)>,
+        watched: Vec<(RelayUrl, NotificationStreamWithGaps<RelayNotification>)>,
         tx: &tokio::sync::mpsc::Sender<RawSignal>,
     ) {
         self.auth_watch.send_modify(|generation| *generation += 1);
@@ -2029,8 +2073,8 @@ impl LiveSyncCore {
         };
         let mut watched = Vec::with_capacity(rebuilt.len());
         for url in rebuilt {
-            if let Ok(relay) = self.inbox.relay(url).await {
-                watched.push((url.clone(), relay.notifications()));
+            if let Ok(Some(relay)) = self.inbox.relay(url).await {
+                watched.push((url.clone(), relay.notifications().with_gaps()));
             }
         }
         self.auth_watches().spawn(watched, &tx);
@@ -2183,7 +2227,7 @@ impl LiveSyncCore {
     /// Serialized against [`Self::start`] / [`Self::resume_after_background`] via
     /// the lifecycle lock: a stop requested while a start is in flight waits for
     /// that start to finish (pool intact) before tearing the `Client` down, so
-    /// the start's subscribe never observes an emptied pool ("no relays").
+    /// the start's subscribe never observes an emptied pool (a relay not found).
     ///
     /// The `shutdown` flag is raised BEFORE contending for the lifecycle lock so a
     /// holder mid-flight in its (network-touching) connect + subscribe sequence
@@ -2562,7 +2606,7 @@ impl LiveSyncCore {
             return Err(LiveSyncError::NotForeground);
         };
         let lifecycle = self.lifecycle.lock().await;
-        self.resume_burst(&lifecycle, kind, INBOX_BURSTS_PER_REQ, None)
+        self.resume_burst(&lifecycle, kind, INBOX_BURSTS_PER_REQ, None, None)
             .await
     }
 
@@ -2594,7 +2638,7 @@ impl LiveSyncCore {
         if !self.paused.load(Ordering::Acquire) {
             self.pause_locked(&lifecycle).await?;
         }
-        self.resume_burst(&lifecycle, kind, INBOX_BURSTS_PER_REQ, None)
+        self.resume_burst(&lifecycle, kind, INBOX_BURSTS_PER_REQ, None, None)
             .await?;
         self.repair.note_network_back();
         Ok(())
@@ -2619,6 +2663,7 @@ impl LiveSyncCore {
             BurstKind::Background,
             INBOX_BURSTS_PER_REQ,
             None,
+            None,
         )
         .await
     }
@@ -2630,10 +2675,23 @@ impl LiveSyncCore {
     /// call and set under the lock, as the burst is entered: a pause that has
     /// the lock first writes a lifecycle that would clear it.
     ///
+    /// `sends_permitted` is whether Haven may restart sharing by itself, read
+    /// after `sends_epoch`, the token of the process's sends latch (K1.4,
+    /// K1.5). When permitted, the open's first drive is the burst's own
+    /// background drive, before any other drive of the burst: what a circle
+    /// owes — an eviction, a queued change — goes in the room the budget
+    /// leaves for a first send, and none of it is declined first by a drive
+    /// that may only receive.
+    ///
     /// # Errors
     ///
     /// As [`Self::open_background_burst`].
-    pub async fn open_background_burst_within(&self, budget_ms: u64) -> LiveSyncResult<()> {
+    pub async fn open_background_burst_within(
+        &self,
+        budget_ms: u64,
+        sends_permitted: bool,
+        sends_epoch: u64,
+    ) -> LiveSyncResult<()> {
         let ends = self.processor.burst_end(Some(budget_ms));
         let lifecycle = self.lifecycle.lock().await;
         self.resume_burst(
@@ -2641,8 +2699,21 @@ impl LiveSyncCore {
             BurstKind::Background,
             INBOX_BURSTS_PER_REQ,
             ends,
+            sends_permitted.then_some(sends_epoch),
         )
         .await
+    }
+
+    /// A background burst's maintenance (K1.4), for its caller to ask after
+    /// the burst's location pass: the `KeyPackage` and stored-send work of
+    /// `run_maintenance`, in a hold whose window is what is left of the
+    /// burst, when `sends_permitted` (read after `sends_epoch`, as at the
+    /// open) lets the hold send and the room is there. Nothing outside a
+    /// burst, or once it has been paused or the session stopped.
+    pub async fn run_burst_maintenance(&self, sends_permitted: bool, sends_epoch: u64) {
+        if sends_permitted {
+            let _ran = self.processor.burst_maintenance(true, sends_epoch).await;
+        }
     }
 
     /// [`Self::resume_after_background`] / [`Self::open_background_burst`] with
@@ -2680,7 +2751,7 @@ impl LiveSyncCore {
     /// * **re-sweeps `unsubscribe_all` when the pool view is non-empty** — a
     ///   partial pause sweep leaves ids REGISTERED, and an object this open does
     ///   not rebuild, up or with a dial in flight, replays those OLD REQs through
-    ///   nostr-relay-pool's own `resubscribe()` AHEAD of the ones this burst is
+    ///   the relay pool's own `resubscribe()` AHEAD of the ones this burst is
     ///   about to issue. A stale REQ's `EOSE` would then consume
     ///   the new generation's advance for a window it never asked for. Sweeping
     ///   BEFORE `connect()` means the CLOSEs are flushed first.
@@ -2696,7 +2767,7 @@ impl LiveSyncCore {
     /// (and `start`, and a draining `pause`) is what the lock buys everyone
     /// else: an open re-issues subscriptions, so it must not race a `stop`'s
     /// pool-clearing shutdown, which would make the re-subscribe fail with the
-    /// opaque "no relays". Under the lock, the shutdown check below is
+    /// pool's "relay not found". Under the lock, the shutdown check below is
     /// authoritative.
     ///
     /// # Errors
@@ -2708,6 +2779,7 @@ impl LiveSyncCore {
         kind: BurstKind,
         inbox_every: u32,
         ends: Option<BurstEnd>,
+        sends_epoch: Option<u64>,
     ) -> LiveSyncResult<()> {
         // Close the window BEFORE anything that can fail. Everything below —
         // the shutdown checks, and `register_and_subscribe`'s short-circuit on
@@ -2740,6 +2812,17 @@ impl LiveSyncCore {
             self.circle.reconcile_routing().await;
             self.repair_plane().follow_routing_locked().await;
         }
+        // This burst's settle window is measured from THIS burst's commit
+        // traffic, its own drive's below included; a commit the previous
+        // burst already settled must not hold the radio open again.
+        self.processor.reset_commit_activity();
+        // The burst's own background drive, when it may send: before the
+        // burst's lifecycle is written, so no drive of the burst — the drive
+        // task's, a come-back — runs ahead of it and declines what it owes.
+        // On the publish pool; this open's sockets are not needed for it.
+        if let Some(epoch) = sends_epoch {
+            self.processor.drive_burst_open(true, epoch, ends).await;
+        }
         let was_paused = self.paused.swap(false, Ordering::AcqRel);
         self.radio_off.store(false, Ordering::Release);
         // The inbox fold, decided ONCE and only for a background burst. The
@@ -2749,10 +2832,6 @@ impl LiveSyncCore {
         // arrive for as long as the app stayed open. They neither read nor
         // advance the period.
         let issues_inbox = self.issues_inbox(kind, inbox_every);
-        // This burst's settle window is measured from THIS burst's commit
-        // traffic; a commit the previous burst already settled must not hold the
-        // radio open again.
-        self.processor.reset_commit_activity();
         // Set before any REQ is issued, so no event this open delivers can be
         // resolved under the previous open's lifecycle.
         self.enter_burst(kind, ends)?;
@@ -2968,11 +3047,11 @@ impl LiveSyncCore {
         }
     }
 
-    /// How many pool relays are NOT in a terminal state right now.
+    /// How many pool relays are neither down nor out right now.
     ///
-    /// Presence-only (a count, never a url). `Banned` counts as terminal: the
-    /// crate documents it as a sticky, permanent refusal, and its connection
-    /// task has exited exactly as a `Terminated` one has.
+    /// Presence-only (a count, never a url). Down is `Idle`, where a
+    /// disconnect leaves a relay; out is `Shutdown` or `Banned`, which the
+    /// crate never connects again.
     async fn unterminated_relay_count(&self) -> usize {
         let mut count = 0;
         for client in self.pools() {
@@ -2983,7 +3062,7 @@ impl LiveSyncCore {
                 .filter(|relay| {
                     !matches!(
                         relay.status(),
-                        RelayStatus::Terminated | RelayStatus::Banned
+                        RelayStatus::Idle | RelayStatus::Shutdown | RelayStatus::Banned
                     )
                 })
                 .count();
@@ -2997,20 +3076,18 @@ impl LiveSyncCore {
     /// # Why one `disconnect()` is not always the end of it
     ///
     /// Every relay of these pools is registered with reconnection off
-    /// ([`live_relay_options`]), so its connection task makes one dial and
-    /// exits when that connection ends: no task sleeps on a retry behind the
-    /// pause to dial again later. What one `disconnect()` cannot end at once
-    /// is a dial already in flight. `nostr-relay-pool`'s
-    /// `InnerRelay::disconnect` wakes the task and only THEN stores
-    /// `Terminated`, and a handshake that completes in between writes
-    /// `Connected` over it. The task closes that socket at its first poll, on
-    /// the termination it was handed, and writes `Terminated` itself — until
-    /// then the relay reads up.
+    /// ([`live_relay_options`]), so no connection retries behind the pause.
+    /// A disconnect ends the attempt in flight under the relay's connection
+    /// lock and writes `Idle` there, and a handshake of that attempt that
+    /// completes afterwards is superseded and writes nothing (`nostr-sdk`
+    /// 0.45 `relay/inner.rs` `accept_connection`, `stop_connection`). What
+    /// one round cannot end is a dial asked for after it: a re-dial that read
+    /// the session live just before the pause.
     ///
     /// # Why re-asserting works
     ///
-    /// `disconnect` early-returns ONLY on a status that is already `Terminated`
-    /// or `Banned`, so a relay that still reads up is terminated again.
+    /// `disconnect` returns early only on a status that is already `Idle` or
+    /// terminal, so a relay that reads up again is disconnected again.
     ///
     /// # The bound, and what happens when it is not enough
     ///
@@ -3102,8 +3179,9 @@ impl LiveSyncCore {
 
     /// `unsubscribe_all` on both pools.
     async fn unsubscribe_both(&self) {
-        self.client.unsubscribe_all().await;
-        self.inbox.unsubscribe_all().await;
+        // What either leaves behind is swept by id after it.
+        let _ = self.client.unsubscribe_all().await;
+        let _ = self.inbox.unsubscribe_all().await;
     }
 
     /// How many of the drive pool's relays are connected right now, or `None`
@@ -3331,9 +3409,9 @@ impl LiveSyncCore {
     /// needs. A pass the flip above overtook begins no call after it.
     ///
     /// **(d) `disconnect`, never `shutdown` — and verified.** Terminating leaves
-    /// every relay `Terminated` while the pool keeps its relays, so the next
+    /// every relay `Idle` while the pool keeps its relays, so the next
     /// open rebuilds and dials them; `shutdown` would EMPTY the pool and that
-    /// subscribe would fail with the opaque `no relays`. But ONE
+    /// subscribe would fail, its relays not found. But ONE
     /// `disconnect()` does not end a dial already in flight at once: its
     /// handshake can still write `Connected` before the task closes it.
     /// [`Self::terminate_all_relays`] re-asserts until the pool proves quiet,
@@ -3474,7 +3552,7 @@ impl LiveSyncCore {
         // (d) Radio off. `disconnect`, never `shutdown` — the pool keeps its
         //     relays so the next burst has something to rebuild. Verified and
         //     re-asserted, never fired once and assumed: a dial in flight can
-        //     still bring its socket up over the pause's `Terminated` (see
+        //     still bring its socket up over the pause's `Idle` (see
         //     [`Self::terminate_all_relays`]).
         self.terminate_all_relays().await;
         // And the pool the fanout drives rode: (c) saw the last of their
@@ -3514,7 +3592,7 @@ impl LiveSyncCore {
     ///
     /// Holds the [`Self::lifecycle`] lock for the whole body — no callee re-takes
     /// it — so a concurrent [`Self::stop`] cannot empty the pool mid-subscribe
-    /// (the `NoRelays` race). Idempotent: an already-subscribed circle is `Ok`.
+    /// (the emptied-pool race). Idempotent: an already-subscribed circle is `Ok`.
     ///
     /// # Errors
     ///
@@ -3544,8 +3622,9 @@ impl LiveSyncCore {
     /// converge (fork-safety), and never removes a relay from the pool (a relay
     /// may still serve other subs / an in-flight converge publish). A dynamic
     /// singleton (or the last member of a bucket) is closed outright; a
-    /// still-multiplexed bucket is re-issued under the SAME sub-id with the left
-    /// circle's `#h` removed (dropping it from the wire filter) at `MIN(remaining)`
+    /// still-multiplexed bucket is re-issued, each relay's REQ under an id never
+    /// sent there, with the left circle's `#h` removed (dropping it from the
+    /// wire filter) at `MIN(remaining)`
     /// `Resubscribe` `since` — which only NARROWS the shared floor, never skipping
     /// a remaining circle's un-applied event. The router is updated to the
     /// remaining set BEFORE the replace-REQ so a straggler `kind:445` for the left
@@ -3554,7 +3633,7 @@ impl LiveSyncCore {
     ///
     /// Holds the [`Self::lifecycle`] lock for the whole body (no callee re-takes
     /// it): `client.unsubscribe` empties no relay pool (only `client.shutdown`
-    /// does), so this cannot re-introduce the `NoRelays` race.
+    /// does), so this cannot re-introduce the emptied-pool race.
     ///
     /// # Errors
     ///
@@ -3641,7 +3720,7 @@ impl LiveSyncCore {
     /// Returns `(expected, live, silent_keys)`, all empty when no session is
     /// active.
     ///
-    /// Registration in nostr-relay-pool is LOCAL and survives a disconnect (the
+    /// Registration in the relay pool is LOCAL and survives a disconnect (the
     /// pool replays it on reconnect), so a shortfall between `expected` and
     /// `live` is not a relay that is merely mid-handshake — it is a REQ a
     /// `CLOSED` deleted, which `should_resubscribe` will never bring back.
@@ -3669,12 +3748,12 @@ impl LiveSyncCore {
         let Some(active) = self.active.read().await.clone() else {
             return (0, 0, Vec::new());
         };
-        let (live, connected) = pool_view(&self.client).await;
-        let (inbox_live, inbox_connected) = pool_view(&self.inbox).await;
+        let (live, connected) = pool_view(&self.client, &self.router).await;
+        let (inbox_live, inbox_connected) = pool_view(&self.inbox, &self.router).await;
         let now = chrono::Utc::now().timestamp();
         let window = delivery_silence_window_secs();
         let is_live = |sub_id: &SubscriptionId, url: &RelayUrl| {
-            live.get(sub_id).is_some_and(|m| m.contains_key(url))
+            live.get(sub_id).is_some_and(|m| m.contains(url))
         };
         // A REQ the pool does not hold for a relay it does not hold connected
         // is no shortfall to re-anchor for: the pool refused or never sent
@@ -3685,7 +3764,7 @@ impl LiveSyncCore {
         let inbox_is_live = |url: &RelayUrl| {
             inbox_live
                 .get(&active.inbox_sub_id)
-                .is_some_and(|m| m.contains_key(url))
+                .is_some_and(|m| m.contains(url))
         };
 
         let mut expected = 0usize;
@@ -3742,16 +3821,17 @@ impl LiveSyncCore {
 
     /// Presence-only snapshot of the engine pool's relay connectivity (M8-4).
     ///
-    /// Folds nostr-relay-pool's eight [`RelayStatus`] variants into three
-    /// disjoint buckets so a caller can tell "all good" from "some still
-    /// connecting" from "some dropped":
+    /// Folds nostr-sdk's [`RelayStatus`] variants into three disjoint buckets
+    /// so a caller can tell "all good" from "some still connecting" from
+    /// "some dropped":
     ///
     /// - **connected** — `Connected`.
-    /// - **still-connecting** — `Initialized` / `Pending` / `Connecting`: the
-    ///   relay is mid-setup. Transient, so it is neither a drop (no resubscribe)
-    ///   nor healthy-subscribed yet (does not read as all-healthy).
-    /// - **dropped** — `Disconnected` / `Terminated` / `Banned` (mirroring
-    ///   nostr-relay-pool's own `is_disconnected`): this warrants a re-anchor.
+    /// - **still-connecting** — `Initialized` / `Connecting`: the relay is
+    ///   mid-setup. Transient, so it is neither a drop (no resubscribe) nor
+    ///   healthy-subscribed yet (does not read as all-healthy).
+    /// - **dropped** — `Disconnected` / `Idle` / `Shutdown` / `Banned`: the
+    ///   connection ended, and none of the live pools retries it by itself;
+    ///   this warrants a re-anchor.
     ///
     /// Returns only counts, never a relay url (Security Rule 4/6).
     ///
@@ -3771,14 +3851,14 @@ impl LiveSyncCore {
         for relay in &relays {
             match relay.status() {
                 RelayStatus::Connected => connected += 1,
-                RelayStatus::Initialized | RelayStatus::Pending | RelayStatus::Connecting => {
+                RelayStatus::Initialized | RelayStatus::Connecting => {
                     still_connecting += 1;
-                }
-                RelayStatus::Disconnected | RelayStatus::Terminated | RelayStatus::Banned => {
-                    disconnected += 1;
                 }
                 // Intentional idle — counted in `total` only, never a drop.
                 RelayStatus::Sleeping => {}
+                // `Disconnected`, `Idle`, `Shutdown`, `Banned`, and whatever
+                // a later crate adds: no socket, and nothing will open one.
+                _ => disconnected += 1,
             }
         }
         let (subscriptions_expected, subscriptions_live, silent) = self.probe_subscriptions().await;
@@ -3845,8 +3925,8 @@ impl LiveSyncCore {
     /// * a **dropped relay or a missing REQ** → the whole-session foreground
     ///   re-anchor ([`Self::resume_after_background`]'s body, run under this
     ///   tick's own lock acquisition): reconnect the pool and re-issue every
-    ///   subscription at its persisted cursor under the same subscription ids (no
-    ///   miss window). Sockets are involved, so nothing narrower would do. It
+    ///   subscription at its persisted cursor (no miss window). Sockets are
+    ///   involved, so nothing narrower would do. It
     ///   is a foreground open, so it is made on [`Claim::Foreground`] alone;
     ///   on [`Claim::Nothing`] the tick leaves the session as it found it and
     ///   answers [`HealthAction::AwaitingForeground`];
@@ -3888,7 +3968,7 @@ impl LiveSyncCore {
             return Ok(SubscriptionHealthOutcome::engine_off());
         }
         // PAUSED: short-circuit BEFORE the probe, and this is the single most
-        // important gate in the burst design. A paused pool is `Terminated`
+        // important gate in the burst design. A paused pool is `Idle`
         // across the board, which `health_needs_resubscribe` reads as "dropped"
         // — so a tick that reached `health_probe` would call
         // `resume_after_background` and silently re-open standing REQs in the
@@ -3901,7 +3981,7 @@ impl LiveSyncCore {
         let (snapshot, silent) = self.health_probe().await;
         // And AGAIN, under the lifecycle lock, because the gate above cannot
         // stop a tick that was already inside `health_probe` when a pause began.
-        // Such a tick sees the pause's own all-`Terminated` pool, reads it as
+        // Such a tick sees the pause's own all-`Idle` pool, reads it as
         // "dropped", and re-opens the entire session — standing REQs, a socket,
         // the 55 s pinger and the 96-hour `#p` inbox REQ — at an instant that is
         // not a publish, with no burst left to close it again. Re-reading the
@@ -3931,7 +4011,7 @@ impl LiveSyncCore {
             // that claims the foreground may open.
             match BurstKind::claimed(claim) {
                 Some(kind) => {
-                    self.resume_burst(&lifecycle, kind, INBOX_BURSTS_PER_REQ, None)
+                    self.resume_burst(&lifecycle, kind, INBOX_BURSTS_PER_REQ, None, None)
                         .await?;
                     HealthAction::Resubscribed
                 }
@@ -4036,7 +4116,7 @@ impl AuthWatches {
     /// re-dials holds no more of them than it has relays watched.
     fn spawn(
         &self,
-        watched: Vec<(RelayUrl, broadcast::Receiver<RelayNotification>)>,
+        watched: Vec<(RelayUrl, NotificationStreamWithGaps<RelayNotification>)>,
         tx: &tokio::sync::mpsc::Sender<RawSignal>,
     ) {
         let mine = *self.generation.borrow();
@@ -4047,7 +4127,6 @@ impl AuthWatches {
                 relay_url,
                 notifications,
                 tx.clone(),
-                Arc::clone(&self.shutdown),
                 self.generation.subscribe(),
                 mine,
                 self.cancel.clone(),
@@ -4112,15 +4191,15 @@ impl RepairPlane {
         let Some(active) = self.active.read().await.clone() else {
             return Vec::new();
         };
-        let live = self.client.subscriptions().await;
-        let inbox_live = self.inbox.subscriptions().await;
+        let live = held_reqs(&self.client, &self.router).await;
+        let inbox_live = held_reqs(&self.inbox, &self.router).await;
         let held = |sub_id: &SubscriptionId, url: &RelayUrl| {
-            live.get(sub_id).is_some_and(|m| m.contains_key(url))
+            live.get(sub_id).is_some_and(|m| m.contains(url))
         };
         let inbox_held = |url: &RelayUrl| {
             inbox_live
                 .get(&active.inbox_sub_id)
-                .is_some_and(|m| m.contains_key(url))
+                .is_some_and(|m| m.contains(url))
         };
         let mut unheld = Vec::new();
         for url in relays {
@@ -4467,7 +4546,10 @@ impl RepairPlane {
         // next follow, and nothing else would act on a line about it.
         for url in self.client.relays().await.into_keys() {
             if !used.contains(&url) {
-                let _ = bounded(RELAY_LIFECYCLE_OP_TIMEOUT, self.client.remove_relay(url)).await;
+                let _ = bounded(RELAY_LIFECYCLE_OP_TIMEOUT, async {
+                    self.client.remove_relay(url).await
+                })
+                .await;
             }
         }
     }
@@ -4577,9 +4659,7 @@ impl RepairPlane {
             register_live(&self.client, relay.as_str()).await;
         }
         dial_fresh(&self.client).await;
-        self.client
-            .wait_for_connection(SUBSCRIBE_CONNECT_WAIT)
-            .await;
+        wait_connected(&self.client, SUBSCRIBE_CONNECT_WAIT).await;
 
         // Interruptible: a concurrent `stop` may have raised `shutdown` during the
         // connect wait. Bail (fail closed) before registering the router / issuing
@@ -4591,6 +4671,7 @@ impl RepairPlane {
 
         // Register the router BEFORE the REQ; roll back on a subscribe failure so
         // no stale context leaks.
+        self.ctx().ready(&self.client, &relays, &sub_id).await;
         self.router
             .write()
             .await
@@ -4693,7 +4774,7 @@ impl RepairPlane {
             // wire). Bounded so a wedged pool op can't stall the lifecycle lock.
             if bounded(
                 RELAY_LIFECYCLE_OP_TIMEOUT,
-                close_where_held(&self.client, &sub_id),
+                self.ctx().close_req(&self.client, &sub_id),
             )
             .await
             .is_err()
@@ -4711,11 +4792,14 @@ impl RepairPlane {
                 active.group_subs.retain(|s| s.sub_id != sub_id);
             }
         } else {
-            // Still-multiplexed bucket: re-issue `#h = remaining` under the SAME
-            // sub-id. Update the router to the remaining set FIRST so a straggler
-            // for the left circle is dropped pre-decryption during the replace.
+            // Still-multiplexed bucket: re-issue `#h = remaining` for the same
+            // subscription, each relay's REQ under an id never sent there
+            // ([`SubscribeCtx::ready`]). Update the router to the remaining set
+            // FIRST so a straggler for the left circle is dropped
+            // pre-decryption during the replace.
             let mut remaining = sub_hexes.clone();
             remaining.remove(group_id_hex);
+            self.ctx().ready(&self.client, &relays, &sub_id).await;
             self.router
                 .write()
                 .await
@@ -4733,8 +4817,8 @@ impl RepairPlane {
             }
             let ctx = self.ctx();
             let since = ctx.remove_reissue_since(&remaining_vec, now);
-            // A new REQ under the old sub-id: an answer the replaced one got
-            // must not count towards it.
+            // A new REQ for the same subscription: an answer the replaced one
+            // got must not count towards it.
             let asked = ctx.open_delivery_windows(&relays, &sub_id, now);
             self.processor.expect_eose_from(&sub_id, &asked, &asked);
             let accepted = ctx
@@ -4784,7 +4868,7 @@ impl RepairPlane {
     /// **The caller MUST hold the lifecycle lock** for the whole re-issue: that
     /// is the invariant the lock documents — `client.shutdown()` (via `stop`)
     /// empties the pool, so a subscribe not serialized against it can land on an
-    /// emptied pool and fail with the opaque `NoRelays`. Acquiring it is the
+    /// emptied pool and fail, its relays not found. Acquiring it is the
     /// CALLER's job because it must be acquired cancellably; see [`run_repair`].
     /// The subscribe's own shutdown check keeps a `stop` waiting on the lock
     /// from being delayed by a network round-trip.
@@ -4965,7 +5049,7 @@ impl RepairPlane {
         if !client
             .relay(url)
             .await
-            .is_ok_and(|relay| has_ended(relay.status()))
+            .is_ok_and(|relay| relay.is_some_and(|relay| has_ended(relay.status())))
         {
             return;
         }
@@ -4977,14 +5061,14 @@ impl RepairPlane {
         let Some(tx) = tx else {
             return;
         };
-        let _ = client.force_remove_relay(url).await;
+        let _ = client.remove_relay(url).force().await;
         register_live(client, url.as_str()).await;
-        let Ok(fresh) = client.relay(url).await else {
+        let Ok(Some(fresh)) = client.relay(url).await else {
             return;
         };
         if plane == PlaneKind::Inbox {
             self.auth
-                .spawn(vec![(url.clone(), fresh.notifications())], &tx);
+                .spawn(vec![(url.clone(), fresh.notifications().with_gaps())], &tx);
         }
         dial(&fresh);
     }
@@ -5351,9 +5435,10 @@ async fn run_drive(
 /// Its relay work — from the dial to the end of the session wait, and only
 /// in the stretch of lifecycle the pass began in — is counted with the
 /// drive's relay calls, so a pause closes the drive pool only once that has
-/// ended; it is bounded by one connection and one session's wait, so the
-/// pause waits no longer than that for it, and never for the reads before
-/// it. A stop does NOT wait on the count: what ends a foreground pass at a
+/// ended; it is bounded by one connection and one session's wait, and an
+/// ingest begun before that wait ended runs to its end — a runtime call is
+/// never cut by a deadline — so the pause waits no longer than that for it,
+/// and never for the reads before it. A stop does NOT wait on the count: what ends a foreground pass at a
 /// stop is the cancel `select!` around it in [`run_drive`], which drops it
 /// where it stands — the one line between `neg_prepare` and the fetch, where
 /// no fence is read. The fences: before it dials, before each fetch and
@@ -5381,9 +5466,9 @@ async fn reconcile_live(
     if !processor.still_serves(serves) {
         return;
     }
-    let session = processor.session();
+    let state = processor.receive_state();
     let routes = said_if_overrun(
-        async { negentropy::begin_pass(session, live_routes(active, processor).await).await },
+        async { negentropy::begin_pass(state, live_routes(active, processor).await) },
         || log::warn!("[live_sync] reconcile: a pass outlived its wake budget"),
     )
     .await;
@@ -5401,7 +5486,9 @@ async fn reconcile_live(
         serves,
         ends: Instant::now() + bound,
     };
-    let _ = tokio::time::timeout(bound, negentropy::run_pass(pool, session, &routes, &sink)).await;
+    // No timeout around it: the sink takes nothing in past `ends`, and a
+    // pass's relay waits are bounded inside it.
+    negentropy::run_pass(pool, processor.host(), state, &routes, &sink).await;
 }
 
 /// One drive of the stored records ([`EngineProcessor::drive_due`]), said
@@ -5526,15 +5613,14 @@ impl RadioOffWatch {
     /// Whether the pool holds that relay in a connected or connecting state
     /// RIGHT NOW — the question a stale status notification cannot answer.
     async fn is_up(&self, relay_url: &RelayUrl) -> bool {
-        self.client
-            .relay(relay_url.clone())
-            .await
-            .is_ok_and(|relay| {
+        self.client.relay(relay_url).await.is_ok_and(|relay| {
+            relay.is_some_and(|relay| {
                 matches!(
                     relay.status(),
                     RelayStatus::Connected | RelayStatus::Connecting
                 )
             })
+        })
     }
 }
 
@@ -5635,22 +5721,24 @@ async fn run_monitor(
                     } else {
                         SyncStatusReason::Connecting
                     }),
-                    // A PAUSE terminates every relay on purpose. Reporting that
+                    // Not transitions a user can act on: `Initialized` precedes
+                    // the connect attempt, and the engine never enables
+                    // `sleep_when_idle` so `Sleeping` cannot occur.
+                    RelayStatus::Initialized | RelayStatus::Sleeping => None,
+                    // A PAUSE disconnects every relay on purpose. Reporting that
                     // as `Disconnected` would have the health model stamp a
                     // "disconnected since" and — a burst interval can be as long
                     // as the receive-silence threshold — confirm a relay outage
                     // on a deliberate pause. The pause emits ONE `Paused`
-                    // instead; a genuine drop while LIVE still reports here.
-                    RelayStatus::Disconnected | RelayStatus::Terminated | RelayStatus::Banned => {
+                    // instead; a genuine drop while LIVE still reports here:
+                    // `Idle` once a connection or a dial ended, `Disconnected`,
+                    // `Shutdown`, `Banned`, and whatever a later crate adds.
+                    _ => {
                         if live {
                             watch.repair.note_pools_changed();
                         }
                         live.then_some(SyncStatusReason::Disconnected)
                     }
-                    // Not transitions a user can act on: `Initialized`/`Pending`
-                    // precede the connect attempt, and the engine never enables
-                    // `sleep_when_idle` so `Sleeping` cannot occur.
-                    RelayStatus::Initialized | RelayStatus::Pending | RelayStatus::Sleeping => None,
                 };
                 if let Some(reason) = reason {
                     bus.send(LiveSyncEvent::Status { reason });
@@ -5681,7 +5769,8 @@ impl LiveSyncCore {
     /// without each restating an acquisition production callers own.
     async fn resume_burst_for_test(&self, kind: BurstKind, inbox_every: u32) -> LiveSyncResult<()> {
         let lifecycle = self.lifecycle.lock().await;
-        self.resume_burst(&lifecycle, kind, inbox_every, None).await
+        self.resume_burst(&lifecycle, kind, inbox_every, None, None)
+            .await
     }
 
     /// Test accessor: the session shutdown flag, so a test can prove the
@@ -5716,10 +5805,13 @@ impl LiveSyncCore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nostr::prelude::{Keys, SingleLetterTag};
-    use nostr::Alphabet;
+    use nostr::prelude::{FinalizeEvent as _, Keys, SingleLetterTag};
     use std::sync::atomic::AtomicUsize;
     use tempfile::TempDir;
+
+    use crate::nostr::mls::host_tests::{an_owed_eviction, HandUptime, Party};
+    use crate::relay::runtime_transport::DriveMode;
+    use crate::relay::scripted_relay::ScriptedRelay;
 
     /// A relay url for the retry tests' "a relay accepted" fixture.
     fn accepting_relay() -> RelayUrl {
@@ -5763,11 +5855,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let keys = Keys::generate();
         let circle = Arc::new(CircleManager::new_unencrypted(dir.path(), &keys).unwrap());
-        let signer = circle.nip42_signer();
-        let driven = LiveSyncCore::new_local_with_driver_for_test(
-            circle,
-            LiveDriver::over(&Arc::new(RelayManager::new()), signer),
-        );
+        let driven = LiveSyncCore::new_local_with_driver_for_test(circle, LiveDriver::default());
         assert_eq!(driven.drive_pool_connected_relays().await, None);
     }
 
@@ -6024,10 +6112,7 @@ mod tests {
         let url = relay.url().await.to_string();
         let (core, _dir) = build_core();
         let _ = core.client.add_relay(url.as_str()).await;
-        core.client.connect().await;
-        core.client
-            .wait_for_connection(Duration::from_secs(5))
-            .await;
+        core.client.connect().and_wait(Duration::from_secs(5)).await;
 
         let sub_id = SubscriptionId::new("test_group_0");
         let filter = Filter::new().kind(nostr::prelude::Kind::Custom(445));
@@ -6055,10 +6140,7 @@ mod tests {
         with_inbox: bool,
     ) -> (SubscriptionId, SubscriptionId) {
         let _ = core.client.add_relay(url).await;
-        core.client.connect().await;
-        core.client
-            .wait_for_connection(Duration::from_secs(5))
-            .await;
+        core.client.connect().and_wait(Duration::from_secs(5)).await;
         let sub_id = SubscriptionId::new("test_group_0");
         let inbox_sub_id = SubscriptionId::new("test_inbox_0");
         let now = i64::try_from(nostr::prelude::Timestamp::now().as_secs()).unwrap();
@@ -6075,8 +6157,7 @@ mod tests {
             .expect("the initial REQ must be accepted by a connected relay");
         if with_inbox {
             let _ = core.inbox.add_relay(url).await;
-            core.inbox.connect().await;
-            core.inbox.wait_for_connection(Duration::from_secs(5)).await;
+            core.inbox.connect().and_wait(Duration::from_secs(5)).await;
             core.ctx()
                 .issue_inbox(&relays, &inbox_sub_id, SubscribePhase::Initial, now)
                 .await
@@ -6104,9 +6185,9 @@ mod tests {
 
     /// The C3 repair, end to end against a real relay.
     ///
-    /// nostr-relay-pool deletes a subscription on most `CLOSED` reasons and
-    /// `should_resubscribe` then answers `false` for the missing entry — so the
-    /// REQ is gone forever while the socket stays `Connected`. `client
+    /// The relay pool deletes a subscription on most `CLOSED` reasons and
+    /// never re-issues it — so the REQ is gone forever while the socket stays
+    /// `Connected`. `client
     /// .unsubscribe` reproduces exactly that pool state.
     ///
     /// Three things must follow: the health tick must SEE it with every relay
@@ -6136,7 +6217,7 @@ mod tests {
         );
 
         // What a `CLOSED` does inside the pool.
-        core.client.unsubscribe(&sub_id).await;
+        let _ = core.client.unsubscribe(&sub_id).await;
         assert!(
             core.client.subscription(&sub_id).await.is_empty(),
             "precondition: the pool no longer holds the REQ"
@@ -6171,7 +6252,9 @@ mod tests {
         }
 
         assert!(
-            !core.client.subscription(&sub_id).await.is_empty(),
+            held_reqs(&core.client, &core.router)
+                .await
+                .contains_key(&sub_id),
             "the repair must put a fresh REQ back on the wire"
         );
         assert!(
@@ -6194,7 +6277,7 @@ mod tests {
         let (core, _dir) = build_core();
         let hex = "bb".repeat(32);
         let (sub_id, _) = issue_live_subs(&core, &url, &hex, false).await;
-        core.client.unsubscribe(&sub_id).await;
+        let _ = core.client.unsubscribe(&sub_id).await;
 
         let mut bus = core.bus().subscribe();
         let task = tokio::spawn(run_repair(core.repair_plane(), core.cancel_tx.subscribe()));
@@ -6228,7 +6311,10 @@ mod tests {
         // as the task is scheduled; the timeout only bounds a hang.
         let restored = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
-                if !core.client.subscription(&sub_id).await.is_empty() {
+                if held_reqs(&core.client, &core.router)
+                    .await
+                    .contains_key(&sub_id)
+                {
                     return true;
                 }
                 tokio::task::yield_now().await;
@@ -6366,7 +6452,7 @@ mod tests {
         let (core, _dir) = build_core();
         let hex = "ff".repeat(32);
         let (sub_id, _) = issue_live_subs(&core, &url, &hex, false).await;
-        core.client.unsubscribe(&sub_id).await;
+        let _ = core.client.unsubscribe(&sub_id).await;
 
         let mut bus = core.bus().subscribe();
         super::super::supervisor::note_subscription_closed(
@@ -6381,7 +6467,9 @@ mod tests {
             core.repair_plane().reissue(&endpoint(&url, &sub_id)).await;
         }
         assert!(
-            !core.client.subscription(&sub_id).await.is_empty(),
+            held_reqs(&core.client, &core.router)
+                .await
+                .contains_key(&sub_id),
             "precondition: the repair really did re-issue the REQ"
         );
 
@@ -6445,10 +6533,7 @@ mod tests {
         for url in [&url_a, &url_b] {
             let _ = core.client.add_relay(url.as_str()).await;
         }
-        core.client.connect().await;
-        core.client
-            .wait_for_connection(Duration::from_secs(5))
-            .await;
+        core.client.connect().and_wait(Duration::from_secs(5)).await;
         let now = i64::try_from(nostr::prelude::Timestamp::now().as_secs()).unwrap();
         let relays = vec![url_a.clone(), url_b.clone()];
         core.ctx()
@@ -6863,8 +6948,8 @@ mod tests {
         // Root-cause pin: `Client::add_relay` on the engine client is NOT the
         // failure. Both e2e-lane URL forms — iOS `ws://localhost:7777` and
         // Android `ws://10.0.2.2:7777` — parse, pass the WSS loopback gate, and
-        // land in the pool. So an empty pool at subscribe time (Error::NoRelays,
-        // "no relays") is NEVER a localhost-rejection at add time; it is an
+        // land in the pool. So a relay missing from the pool at subscribe time
+        // (relay not found) is NEVER a localhost-rejection at add time; it is an
         // emptied pool (a lifecycle race), which the lifecycle lock now closes.
         let _ = crate::relay::allow_ws_loopback_for_test();
         for url in [
@@ -6897,10 +6982,10 @@ mod tests {
     /// `scripts/ci/check_engine_client_options.sh`).
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn engine_pool_keeps_ping_while_subscribed() {
-        use nostr_sdk::local_relay::{LocalRelay, RelayBuilder};
+        use nostr_sdk::local_relay::LocalRelay;
 
         let _ = crate::relay::allow_ws_loopback_for_test();
-        let server = LocalRelay::new(RelayBuilder::default());
+        let server = LocalRelay::new();
         server.run().await.expect("local relay runs");
         let url = server.url().await.to_string();
 
@@ -6920,6 +7005,8 @@ mod tests {
             .client
             .relay(url.as_str())
             .await
+            .ok()
+            .flatten()
             .expect("the started engine registered its circle relay");
 
         // Anti-vacuity first: the keepalive is only load-bearing because this
@@ -6929,8 +7016,9 @@ mod tests {
             !relay.subscriptions().await.is_empty(),
             "the engine must be holding a standing REQ on this relay"
         );
+        // The pool keeps no getter for it: its options' rendering is the read.
         assert!(
-            relay.flags().has_ping(),
+            format!("{:?}", relay.opts()).contains("ping: true"),
             "the engine pool must keep its keepalive: registering these relays \
              the publish pool's way (pool().add_relay(url, publish_relay_options())) \
              strips PING, and a dropped standing REQ then stays silently dead \
@@ -6941,12 +7029,12 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_shutdown_engine_client_subscribe_yields_the_no_relays_error() {
+    async fn a_shutdown_engine_client_subscribe_finds_no_relay() {
         // Documents the mechanism the fix guards against: `client.shutdown()`
-        // clears the pool (`force_remove_all_relays`), so any subsequent
-        // subscribe returns the pool `NoRelays` ("no relays") — the exact string
-        // seen in the iOS live-sync-start failure. This is WHY `start` must fail
-        // closed (NoSession) rather than reach a subscribe on a shut-down client.
+        // shuts down and drops every relay of the pool, so any subsequent
+        // subscribe fails: the relay it names is not found. This is WHY `start`
+        // must fail closed (NoSession) rather than reach a subscribe on a
+        // shut-down client.
         let _ = crate::relay::allow_ws_loopback_for_test();
         let client = build_engine_client();
         let _ = client.add_relay("ws://localhost:7777").await;
@@ -6954,19 +7042,17 @@ mod tests {
         client.shutdown().await;
         assert_eq!(client.relays().await.len(), 0, "shutdown clears the pool");
         let sub = client
-            .subscribe_with_id_to(
-                vec!["ws://localhost:7777".to_string()],
-                SubscriptionId::new("regress"),
-                Filter::new().kind(nostr::prelude::Kind::Custom(445)),
-                None,
-            )
+            .subscribe(ReqTarget::manual([(
+                "ws://localhost:7777",
+                vec![Filter::new().kind(nostr::prelude::Kind::Custom(445))],
+            )]))
+            .with_id(SubscriptionId::new("regress"))
             .await;
-        let msg = sub
-            .expect_err("subscribe on an empty pool must error")
-            .to_string();
         assert_eq!(
-            msg, "no relays",
-            "the emptied-pool error is verbatim 'no relays'"
+            sub.expect_err("subscribe on an empty pool must error")
+                .kind(),
+            nostr_sdk::prelude::ErrorKind::NotFound,
+            "the emptied pool did not answer that the relay is not found"
         );
     }
 
@@ -6975,7 +7061,7 @@ mod tests {
         // Rules out the shared-pool hypothesis: `start_session` does
         // `previous.stop()` (shuts the PRIOR core's client down) right before the
         // new core subscribes. If pools were shared, that would empty the new
-        // core's pool → NoRelays. They are not: shutting one client down leaves
+        // core's pool → relay not found. They are not: shutting one client down leaves
         // the other's pool intact, so the emptied-pool must come from stopping
         // the SAME core mid-start (the race the lifecycle lock closes).
         let _ = crate::relay::allow_ws_loopback_for_test();
@@ -7022,10 +7108,10 @@ mod tests {
     async fn concurrent_stop_during_start_never_yields_no_relays() {
         // REGRESSION for the exact iOS symptom: a `stop` requested while `start`
         // is in flight on the SAME core must NOT empty the pool between `start`'s
-        // add_relay and its subscribe (which produced Error::NoRelays, "no
-        // relays"). The lifecycle lock serializes them, so `start` either
+        // add_relay and its subscribe (which failed it: the relay was not
+        // found). The lifecycle lock serializes them, so `start` either
         // completes fully (Ok, against the live MockRelay) or — if `stop` won the
-        // lock first — fails closed as NoSession. Never "no relays".
+        // lock first — fails closed as NoSession. Never "relay not found".
         //
         // Runs many rounds so any residual interleaving window would be hit.
         let _ = crate::relay::allow_ws_loopback_for_test();
@@ -7460,7 +7546,18 @@ mod tests {
         );
         assert_eq!(
             after[0].0, bucket_sub_id,
-            "same sub_id (NIP-01 replace, not a new REQ)"
+            "the bucket keeps its subscription; only its REQ goes out anew"
+        );
+        let bucket_sub_id = SubscriptionId::new(bucket_sub_id);
+        assert!(
+            held_reqs(&core.client, &core.router)
+                .await
+                .contains_key(&bucket_sub_id),
+            "the pool holds the remaining circle's REQ"
+        );
+        assert!(
+            core.client.subscription(&bucket_sub_id).await.is_empty(),
+            "the pool still holds the REQ it replaced"
         );
     }
 
@@ -7633,8 +7730,7 @@ mod tests {
         // SEQUENTIALLY, each awaited, so a missing delivery for A times out on
         // its own await instead of being masked by B's.
         // (Scary panic messages on stderr are expected.)
-        use nostr::prelude::{EventBuilder, Kind, SingleLetterTag, Tag};
-        use nostr::{Alphabet, TagKind};
+        use nostr::prelude::{EventBuilder, Kind, Tag};
 
         let a = "aa".repeat(32);
         let b = "bb".repeat(32);
@@ -7651,20 +7747,16 @@ mod tests {
 
         let publisher = Client::builder().build(); // test witness
         let _ = publisher.add_relay(url.as_str()).await;
-        publisher.connect().await;
-        publisher.wait_for_connection(Duration::from_secs(5)).await;
+        publisher.connect().and_wait(Duration::from_secs(5)).await;
         let event_445 = |h: &str| {
             EventBuilder::new(Kind::Custom(445), "__panic_for_test__")
-                .tags(vec![Tag::custom(
-                    TagKind::SingleLetter(SingleLetterTag::lowercase(Alphabet::H)),
-                    [h.to_string()],
-                )])
-                .sign_with_keys(&Keys::generate())
+                .tags(vec![Tag::custom("h", [h.to_string()])])
+                .finalize(&Keys::generate())
                 .unwrap()
         };
 
         publisher
-            .send_event_to([url.as_str()], &event_445(&a))
+            .send_event(&event_445(&a))
             .await
             .expect("publish for A");
         assert!(
@@ -7674,7 +7766,7 @@ mod tests {
         );
 
         publisher
-            .send_event_to([url.as_str()], &event_445(&b))
+            .send_event(&event_445(&b))
             .await
             .expect("publish for B");
         assert!(
@@ -8007,6 +8099,131 @@ mod tests {
         );
     }
 
+    /// A session over Alice's store from [`an_owed_eviction`], whose circle
+    /// owes the eviction of a member who left; and the relay it is sent to.
+    async fn core_owing_an_eviction() -> (LiveSyncCore, Party, ScriptedRelay) {
+        let (alice, relay, _group) = an_owed_eviction(Arc::new(HandUptime::default())).await;
+        let circle = Arc::new(CircleManager::over_host_for_test(
+            Arc::clone(&alice.host),
+            &alice.keys,
+        ));
+        let core = LiveSyncCore::new_local(circle, Arc::new(RelayManager::new()));
+        (core, alice, relay)
+    }
+
+    /// The kind-445 frames `relay` was sent after its first `before`.
+    fn group_frames(relay: &ScriptedRelay, before: usize) -> usize {
+        relay.published()[before..]
+            .iter()
+            .filter(|event| event.kind == nostr::prelude::Kind::MlsGroupMessage)
+            .count()
+    }
+
+    /// K1.4: a background burst whose caller may send opens with its own
+    /// drive, ahead of every other drive of the burst. While that drive waits
+    /// for the host, the burst's lifecycle is not yet written, so no drive of
+    /// the burst can begin before it and decline what a circle owes; then it
+    /// sends the eviction. Not permitted, the open takes no hold and sends
+    /// nothing; with a token the latch has moved past, it receives only.
+    #[tokio::test]
+    async fn a_burst_that_may_send_opens_with_its_own_drive_before_any_other() {
+        for (permitted, latched, sent) in [(true, false, 1), (true, true, 0), (false, false, 0)] {
+            let (core, alice, relay) = core_owing_an_eviction().await;
+            let epoch = alice.latch.epoch();
+            if latched {
+                alice.latch.end();
+            }
+            let before = relay.published().len();
+            let other = alice
+                .host
+                .receive(DriveMode::FinishOnly)
+                .await
+                .expect("a hold");
+            let mut open = Box::pin(core.open_background_burst_within(60_000, permitted, epoch));
+            if permitted {
+                assert!(futures::poll!(&mut open).is_pending());
+                assert_ne!(
+                    core.processor.lifecycle(),
+                    Lifecycle::Burst,
+                    "the burst was entered before its own drive ({latched} latched)"
+                );
+                drop(other);
+                open.await.expect("the burst opens");
+            } else {
+                tokio::time::timeout(Duration::from_secs(30), open)
+                    .await
+                    .expect("an open that may not send waited for the host")
+                    .expect("the burst opens");
+                drop(other);
+            }
+            assert_eq!(core.processor.lifecycle(), Lifecycle::Burst);
+            assert_eq!(
+                group_frames(&relay, before),
+                sent,
+                "{permitted} permitted, {latched} latched"
+            );
+            let _ = core.stop().await;
+        }
+    }
+
+    /// K1.4: a burst whose host stays busy past the burst's window opens
+    /// without its drive once that window has passed: it waits for the lock
+    /// no longer than the burst could use it.
+    #[tokio::test]
+    async fn a_burst_whose_host_stays_busy_past_its_window_opens_without_its_drive() {
+        let (core, alice, _relay) = core_owing_an_eviction().await;
+        let other = alice
+            .host
+            .receive(DriveMode::FinishOnly)
+            .await
+            .expect("a hold");
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            core.open_background_burst_within(1_000, true, alice.latch.epoch()),
+        )
+        .await
+        .expect("the open waited for the host past its burst's window")
+        .expect("the burst opens");
+        assert_eq!(core.processor.lifecycle(), Lifecycle::Burst);
+        drop(other);
+        let _ = core.stop().await;
+    }
+
+    /// K1.4 with the settle (Rule 13): a burst's maintenance waiting for the
+    /// host is not yet a call that may send, so a pause's settle, which waits
+    /// for every such call, does not wait it out behind another hold; and it
+    /// reads the burst again once the lock is held, so one paused meanwhile
+    /// runs nothing. Unpaused, the same wait ends in the maintenance.
+    #[tokio::test]
+    async fn a_bursts_maintenance_counts_from_the_lock_and_runs_only_in_the_burst_it_was_asked_in()
+    {
+        for paused in [false, true] {
+            let (core, alice, _relay) = core_owing_an_eviction().await;
+            core.resume_burst_for_test(BurstKind::Background, INBOX_BURSTS_PER_REQ)
+                .await
+                .expect("the burst opens");
+            let other = alice
+                .host
+                .receive(DriveMode::FinishOnly)
+                .await
+                .expect("a hold");
+            let mut maintenance =
+                Box::pin(core.processor.burst_maintenance(true, alice.latch.epoch()));
+            assert!(futures::poll!(&mut maintenance).is_pending());
+            assert_eq!(
+                core.processor.in_flight_publishes(),
+                0,
+                "a wait for the lock was counted as a call that may send"
+            );
+            if paused {
+                core.pause_subscriptions().await.expect("the pause");
+            }
+            drop(other);
+            assert_eq!(maintenance.await, !paused, "{paused} paused");
+            let _ = core.stop().await;
+        }
+    }
+
     /// A relay that never `EOSE`s costs one bounded wait, reported honestly.
     ///
     /// Pure: an endpoint nobody ever settles cannot become settled by chance, so
@@ -8140,15 +8357,21 @@ mod tests {
     impl nostr_sdk::local_relay::QueryPolicy for RecordingQueries {
         fn admit_query<'a>(
             &'a self,
-            query: &'a Filter,
+            query: &'a mut Filter,
             _addr: &'a std::net::SocketAddr,
-        ) -> nostr::util::BoxedFuture<'a, nostr_relay_builder::builder::PolicyResult> {
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = nostr_sdk::local_relay::QueryPolicyResult>
+                    + Send
+                    + 'a,
+            >,
+        > {
             Box::pin(async move {
                 self.seen
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .push(query.clone());
-                nostr_relay_builder::builder::PolicyResult::Accept
+                nostr_sdk::local_relay::QueryPolicyResult::Accept
             })
         }
     }
@@ -8162,9 +8385,9 @@ mod tests {
     ) {
         let policy = RecordingQueries::default();
         let recorded = policy.handle();
-        let relay = nostr_sdk::local_relay::LocalRelay::new(
-            nostr_sdk::local_relay::RelayBuilder::default().query_policy(policy),
-        );
+        let relay = nostr_sdk::local_relay::LocalRelay::builder()
+            .query_policy(policy)
+            .build();
         relay.run().await.expect("local relay runs");
         let url = relay.url().await.to_string();
         (relay, url, recorded)
@@ -8176,10 +8399,7 @@ mod tests {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .iter()
-            .filter(|f| {
-                f.generic_tags
-                    .contains_key(&SingleLetterTag::lowercase(Alphabet::P))
-            })
+            .filter(|f| f.generic_tags.contains_key(&SingleLetterTag::LOWERCASE_P))
             .count()
     }
 
@@ -8244,24 +8464,20 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_gift_wrap_replayed_before_the_consumer_attaches_reaches_it() {
         use nostr_memory::MemoryDatabase;
-        use nostr_relay_builder::prelude::MemoryDatabaseOptions;
         use nostr_sdk::prelude::NostrDatabase;
 
         let _ = crate::relay::allow_ws_loopback_for_test();
-        let db = MemoryDatabase::with_opts(MemoryDatabaseOptions {
-            events: true,
-            max_events: None,
-        });
-        let relay = nostr_sdk::local_relay::LocalRelay::new(
-            nostr_sdk::local_relay::RelayBuilder::default().database(db.clone()),
-        );
+        let db = Arc::new(MemoryDatabase::unbounded());
+        let relay = nostr_sdk::local_relay::LocalRelay::builder()
+            .database(Arc::clone(&db))
+            .build();
         relay.run().await.expect("local relay runs");
         let url = relay.url().await.to_string();
         let (core, _dir) = build_core();
         let core = Arc::new(core);
         let wrap = nostr::prelude::EventBuilder::new(nostr::prelude::Kind::GiftWrap, "sealed")
             .tags([nostr::prelude::Tag::public_key(core.own_pubkey)])
-            .sign_with_keys(&Keys::generate())
+            .finalize(&Keys::generate())
             .expect("a wrap signs");
         assert!(db.save_event(&wrap).await.expect("save").is_success());
 
@@ -8380,7 +8596,7 @@ mod tests {
     /// between publish ticks — and the invariant
     /// `INV-R-BACKGROUND-PRESENCE-ONLY-AT-PUBLISH` — under the one thing that
     /// can falsify it: a dial in flight when the pause cut the radio getting
-    /// its socket up over the pause's `Terminated` (see
+    /// its socket up over the pause's `Idle` (see
     /// [`LiveSyncCore::terminate_all_relays`] for the mechanism).
     ///
     /// The socket is INJECTED with `Relay::connect()` rather than raced for,
@@ -8416,7 +8632,7 @@ mod tests {
                 .relays()
                 .await
                 .values()
-                .all(|r| r.status() == RelayStatus::Terminated),
+                .all(|r| r.status() == RelayStatus::Idle),
             "the pause terminates every relay before anything is injected"
         );
         assert_eq!(
@@ -8444,7 +8660,7 @@ mod tests {
             .map(ToString::to_string)
             .collect();
         for url in &urls {
-            let _ = core.client.force_remove_relay(url.as_str()).await;
+            let _ = core.client.remove_relay(url.as_str()).force().await;
             let _ = core.client.add_relay(url.as_str()).await;
         }
         core.client.connect().await;
@@ -8462,7 +8678,7 @@ mod tests {
                     .relays()
                     .await
                     .values()
-                    .all(|r| matches!(r.status(), RelayStatus::Terminated | RelayStatus::Banned))
+                    .all(|r| matches!(r.status(), RelayStatus::Idle | RelayStatus::Banned))
             })
             .await,
             "and it must be cut back to a terminal status, not merely counted"
@@ -8495,8 +8711,7 @@ mod tests {
         let url = relay.url().await.to_string();
         let client = build_engine_client();
         client.add_relay(url.as_str()).await.expect("add relay");
-        client.connect().await;
-        client.wait_for_connection(SUBSCRIBE_CONNECT_WAIT).await;
+        client.connect().and_wait(SUBSCRIBE_CONNECT_WAIT).await;
         let relay_url = RelayUrl::parse(&url).expect("the relay url parses");
         let watch = RadioOffWatch {
             radio_off: Arc::new(AtomicBool::new(radio_off)),
@@ -8548,10 +8763,11 @@ mod tests {
                 reported.push(reason);
             }
         }
-        let still_up = client
-            .relay(relay_url)
-            .await
-            .is_ok_and(|r| matches!(r.status(), RelayStatus::Connected | RelayStatus::Connecting));
+        let still_up = client.relay(relay_url).await.is_ok_and(|r| {
+            r.is_some_and(|r| {
+                matches!(r.status(), RelayStatus::Connected | RelayStatus::Connecting)
+            })
+        });
         (reported, cut.load(Ordering::Acquire), still_up)
     }
 
@@ -8777,22 +8993,25 @@ mod tests {
     }
 
     /// Makes `url` refuse every REQ and CLOSE the engine pool sends it, for
-    /// good: its object is replaced by one banned before anything dials it.
-    /// Banning the live object is no such device: `InnerRelay::ban` wakes the
-    /// connection task before it stores `Banned`, and a task woken under
-    /// `reconnect(false)` stores `Terminated`, so the relay can read ended for
-    /// an instant, or for good and be rebuilt by the next open. An object that
-    /// never had a task has nothing to write over its ban, and the lifecycle
-    /// lock keeps every open and re-dial from dialling it first.
+    /// good: its object is replaced by one banned before anything dials it, so
+    /// no connection of the old object is left to end behind the ban, and the
+    /// lifecycle lock keeps every open and re-dial from dialling it first.
     async fn refuse_for_good(core: &LiveSyncCore, url: &str) {
         let _lifecycle = core.lifecycle.lock().await;
         let url = RelayUrl::parse(url).expect("the relay's url parses");
         core.client
-            .force_remove_relay(url.clone())
+            .remove_relay(url.clone())
+            .force()
             .await
             .expect("the session registered the relay");
         register_live(&core.client, url.as_str()).await;
-        let relay = core.client.relay(&url).await.expect("the relay is back");
+        let relay = core
+            .client
+            .relay(&url)
+            .await
+            .ok()
+            .flatten()
+            .expect("the relay is back");
         assert_eq!(
             relay.status(),
             RelayStatus::Initialized,
@@ -9046,11 +9265,20 @@ mod tests {
     impl nostr_sdk::local_relay::QueryPolicy for ClosesEveryReq {
         fn admit_query<'a>(
             &'a self,
-            _query: &'a Filter,
+            _query: &'a mut Filter,
             _addr: &'a std::net::SocketAddr,
-        ) -> nostr::util::BoxedFuture<'a, nostr_relay_builder::builder::PolicyResult> {
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = nostr_sdk::local_relay::QueryPolicyResult>
+                    + Send
+                    + 'a,
+            >,
+        > {
             Box::pin(async {
-                nostr_relay_builder::builder::PolicyResult::Reject("auth-required: no".to_string())
+                nostr_sdk::local_relay::QueryPolicyResult::reject(
+                    nostr::prelude::MachineReadablePrefix::AuthRequired,
+                    "no",
+                )
             })
         }
     }
@@ -9059,7 +9287,6 @@ mod tests {
     /// any relay owes it a floor: what a release of a REQ's coverage leaves.
     fn released(core: &LiveSyncCore, byte: u8, relays: &[&str]) -> bool {
         core.circle
-            .session()
             .caught_up_for_test(&<crate::nostr::mls::types::GroupId as crate::nostr::mls::types::GroupIdExt>::from_slice(&[byte; 32]))
             || relays.iter().any(|relay| {
                 core.circle
@@ -9077,9 +9304,9 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn nothing_a_req_owed_at_a_pause_is_released_after_it() {
         let _ = crate::relay::allow_ws_loopback_for_test();
-        let relay = nostr_sdk::local_relay::LocalRelay::new(
-            nostr_sdk::local_relay::RelayBuilder::default().query_policy(ClosesEveryReq),
-        );
+        let relay = nostr_sdk::local_relay::LocalRelay::builder()
+            .query_policy(ClosesEveryReq)
+            .build();
         relay.run().await.expect("local relay runs");
         let url = relay.url().await.to_string();
         let (core, _dir) = build_core();
@@ -9123,7 +9350,7 @@ mod tests {
             );
         tokio::time::timeout(
             Duration::from_secs(10),
-            core.circle.session().until_caught_up_for_test(&group_id),
+            core.circle.until_caught_up_for_test(&group_id),
         )
         .await
         .expect("premise: the relay's EOSE marks its circle caught up");
@@ -9172,7 +9399,7 @@ mod tests {
             .expect("the pause succeeds");
 
         assert!(
-            !core.circle.session().caught_up_for_test(&group_id),
+            !core.circle.caught_up_for_test(&group_id),
             "a circle was left caught up by a pause",
         );
         let _ = core.stop().await;
@@ -9299,10 +9526,7 @@ mod tests {
             .add_relay(url.as_str())
             .await
             .expect("add relay");
-        core.client.connect().await;
-        core.client
-            .wait_for_connection(SUBSCRIBE_CONNECT_WAIT)
-            .await;
+        core.client.connect().and_wait(SUBSCRIBE_CONNECT_WAIT).await;
         *core.active.write().await = Some(ActiveSession {
             group_subs: vec![LiveGroupSub {
                 sub_id: SubscriptionId::new("closed-by-its-relay"),
@@ -9912,19 +10136,17 @@ mod tests {
     }
 
     /// Makes `relay` refuse every REQ and CLOSE from now on, in place, keeping
-    /// what it holds registered: with no read-capable flag, `batch_msg` refuses
+    /// what it holds registered: with no read capability, `send_msg` refuses
     /// both before the socket. Not a ban, which races the connection task the
     /// way [`refuse_for_good`] says, and not the replacement that keeps it from
     /// racing, which would drop the registrations.
     fn refuse_reqs_in_place(relay: &nostr_sdk::prelude::Relay) {
-        // `READ` alone: the crate's `remove` toggles, so it would set a flag
-        // the relay does not hold.
         relay
-            .flags()
-            .remove(nostr_sdk::pool::relay::RelayServiceFlags::READ);
+            .capabilities()
+            .remove(nostr_sdk::prelude::RelayCapabilities::READ);
         assert!(
-            !relay.flags().can_read(),
-            "premise: no read-capable flag left"
+            !relay.capabilities().can_read(),
+            "premise: no read capability left"
         );
     }
 
@@ -9948,6 +10170,8 @@ mod tests {
             .client
             .relay(url)
             .await
+            .ok()
+            .flatten()
             .expect("the session registered its relay");
         assert!(
             relay.subscriptions().await.len() > 1,
@@ -10028,7 +10252,7 @@ mod tests {
     /// Models F27: a registration under the SAME sub-id carrying an OLDER
     /// `since` is live at pause time — the residue a partial `unsubscribe_all`
     /// leaves, and precisely what a dial in flight replays through
-    /// nostr-relay-pool's own `resubscribe()` once its socket is up, AHEAD of
+    /// the relay pool's own `resubscribe()` once its socket is up, AHEAD of
     /// anything the session issues. If it were
     /// served first, its `EOSE` would consume the burst's fresh generation and
     /// advance the cursor for a window the burst never asked for.
@@ -10061,8 +10285,12 @@ mod tests {
         // than merely queued on a dead relay's outbound channel.
         let stale_since = nostr::prelude::Timestamp::from(1_000_u64);
         let planted = group_filter(std::slice::from_ref(&hex), 1_000);
+        // The pool registers an id once per relay: the session's own goes
+        // first.
+        close_where_held(&core.client, &sub_id).await;
         core.client
-            .subscribe_with_id_to(vec![url.clone()], sub_id.clone(), planted, None)
+            .subscribe(ReqTarget::manual([(url.as_str(), vec![planted])]))
+            .with_id(sub_id.clone())
             .await
             .expect("the stale registration is planted");
         assert!(
@@ -10101,12 +10329,22 @@ mod tests {
         core.open_background_burst().await.expect("burst opens");
         assert_eq!(core.wait_backlog_settled().await, BacklogOutcome::Settled);
 
+        // A relay not yet connected when the burst asked is left out of what
+        // the burst waits on, and takes its REQ once it connects.
+        assert!(
+            poll_until(|| !recorded
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_empty())
+            .await,
+            "the burst's open must have made the relay serve at least one REQ"
+        );
         let first = recorded
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .first()
             .cloned()
-            .expect("the burst's open must have made the relay serve at least one REQ");
+            .expect("the relay served a REQ");
         assert!(
             first.since.is_some_and(|since| since > stale_since),
             "the FIRST REQ the relay admits after a burst open must carry the SESSION's \
@@ -10184,7 +10422,7 @@ mod tests {
     /// The health tick short-circuits while paused — the single most important
     /// gate in the burst design.
     ///
-    /// A paused pool is `Terminated` across the board, which
+    /// A paused pool is `Idle` across the board, which
     /// `health_needs_resubscribe` reads as "dropped". A tick that reached the
     /// probe would therefore call `resume_after_background` and silently re-open
     /// standing REQs in the background, undoing the pause on a 15-minute timer.
@@ -10217,7 +10455,7 @@ mod tests {
             (outcome.relays_total, outcome.relays_disconnected),
             (0, 0),
             "the tick must not even SNAPSHOT the pool: reporting its real \
-             all-Terminated counters would publish a relay-outage-shaped snapshot for a \
+             all-Idle counters would publish a relay-outage-shaped snapshot for a \
              deliberate pause"
         );
         assert_eq!(
@@ -10236,7 +10474,7 @@ mod tests {
     ///
     /// The gate before the probe cannot reach it: the call is in flight, and
     /// nothing above cancels one. Such a tick then reads the pause's own
-    /// all-`Terminated` pool as "every relay dropped" and — before the second
+    /// all-`Idle` pool as "every relay dropped" and — before the second
     /// gate — re-anchored the WHOLE session: standing REQs, a socket, the 55 s
     /// pinger and the 96-hour `#p` inbox REQ, at an instant that is not a
     /// publish. A pause that drove no burst has no next burst to close that
@@ -10567,11 +10805,8 @@ mod tests {
                         nostr::prelude::Kind::Custom(445),
                         "__panic_for_test__",
                     )
-                    .tags([nostr::prelude::Tag::custom(
-                        nostr::TagKind::SingleLetter(SingleLetterTag::lowercase(Alphabet::H)),
-                        [hex.clone()],
-                    )])
-                    .sign_with_keys(&Keys::generate())
+                    .tags([nostr::prelude::Tag::custom("h", [hex.clone()])])
+                    .finalize(&Keys::generate())
                     .expect("sign"),
                 }),
             ))
@@ -10638,8 +10873,7 @@ mod tests {
         .expect("session starts");
 
         // A publish is between SEND and OK, held on the REAL production gauge.
-        let gauge = core.processor.hold_publish_for_test();
-        assert_eq!(core.in_flight_publishes(), 1);
+        let gauge = hold_the_gauge_alone(&core).await;
 
         let pausing = Arc::clone(&core);
         let pause = tokio::spawn(async move { pausing.pause_subscriptions().await });
@@ -10676,6 +10910,18 @@ mod tests {
         let _ = core.stop().await;
     }
 
+    /// Holds the in-flight publish gauge as the one call counted: a drive is
+    /// counted only while it holds the host, so none is while the host is
+    /// held for the reading.
+    async fn hold_the_gauge_alone(core: &LiveSyncCore) -> impl Drop + '_ {
+        let held = core.circle.host().reading().await;
+        assert_eq!(core.in_flight_publishes(), 0);
+        let gauge = core.processor.hold_publish_for_test();
+        assert_eq!(core.in_flight_publishes(), 1);
+        drop(held);
+        gauge
+    }
+
     /// A network change's pause BLOCKS on the in-flight publish gauge before
     /// it cuts a socket, as every pause does (Security Rule 13): the change
     /// re-dials, but never between a commit's SEND and its OK.
@@ -10699,8 +10945,7 @@ mod tests {
         .await
         .expect("session starts");
 
-        let gauge = core.processor.hold_publish_for_test();
-        assert_eq!(core.in_flight_publishes(), 1);
+        let gauge = hold_the_gauge_alone(&core).await;
 
         let changing = Arc::clone(&core);
         let change = tokio::spawn(async move {
@@ -10738,6 +10983,44 @@ mod tests {
         let _ = core.stop().await;
     }
 
+    /// A network change, once it has re-opened the session, tells the repair
+    /// task the network is back, so what a pending record could not reach is
+    /// due again; a change no lifecycle claims tells it nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_network_change_tells_the_repair_task_the_network_is_back() {
+        let _ = crate::relay::allow_ws_loopback_for_test();
+        let relay = nostr_sdk::local_relay::MockRelay::run()
+            .await
+            .expect("mock relay starts");
+        let url = relay.url().await.to_string();
+        let (core, _dir) = build_core();
+        keep_rows(&core, &[0x3d]);
+        core.start(
+            &[CircleSpec {
+                group_id_hex: "3d".repeat(32),
+                relays: vec![url],
+            }],
+            &[],
+        )
+        .await
+        .expect("session starts");
+        assert_eq!(core.repair.network_backs(), 0, "nothing came back yet");
+
+        assert!(matches!(
+            core.reconnect_after_network_change(Claim::Nothing).await,
+            Err(LiveSyncError::NotForeground)
+        ));
+        assert_eq!(core.repair.network_backs(), 0);
+
+        core.reconnect_after_network_change(Claim::Foreground)
+            .await
+            .expect("the change re-opens the session");
+        assert!(!core.is_paused());
+        assert_eq!(core.repair.network_backs(), 1);
+
+        let _ = core.stop().await;
+    }
+
     /// Lists one circle at one relay in the session's model, as a start
     /// would: what a NIP-77 pass reads its routes from.
     async fn list_one_route(core: &LiveSyncCore) {
@@ -10763,7 +11046,7 @@ mod tests {
     async fn a_drive_pass_stalled_on_the_session_holds_neither_the_pause_nor_the_lifecycle_lock() {
         let (core, _dir) = build_core();
         core.processor.for_test().set_background_burst(true);
-        let held = core.circle.session().hold_session_for_test().await;
+        let held = core.circle.host().reading().await;
         let pass = core.processor.for_test().drive_due();
         tokio::pin!(pass);
         assert!(
@@ -10828,7 +11111,7 @@ mod tests {
         list_one_route(&core).await;
         core.processor.for_test().set_background_burst(true);
         let pool = RelayManager::new();
-        let held = core.circle.session().hold_session_for_test().await;
+        let held = core.circle.host().reading().await;
         let pass = reconcile_live(
             &core.processor,
             &core.active,
@@ -10868,7 +11151,7 @@ mod tests {
     async fn a_pass_stalled_in_local_work_holds_the_settle_no_longer_than_the_wake() {
         let (core, _dir) = build_core();
         core.processor.for_test().set_background_burst(true);
-        let held = core.circle.session().hold_session_for_test().await;
+        let held = core.circle.host().reading().await;
         let pass = core.processor.for_test().drive_due();
         tokio::pin!(pass);
         assert!(futures::poll!(&mut pass).is_pending());
@@ -10906,7 +11189,7 @@ mod tests {
         );
 
         let lines = crate::test_log::capture_log_lines(async {
-            let held = core.circle.session().hold_session_for_test().await;
+            let held = core.circle.host().reading().await;
             let drive = drive_once(&core.processor);
             tokio::pin!(drive);
             let reconcile = reconcile_live(
@@ -11132,7 +11415,6 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_marker_from_an_abandoned_pause_never_wipes_the_next_bursts_router() {
         use nostr::prelude::{EventBuilder, Kind, Tag};
-        use nostr::TagKind;
 
         let hex = "a7".repeat(32);
         let (core, _relay, _dir, url) = started_core_with(&[&hex]).await;
@@ -11174,17 +11456,12 @@ mod tests {
         // `#[cfg(test)]` seam inside `process_group_event`.)
         let publisher = Client::builder().build(); // test witness
         let _ = publisher.add_relay(url.as_str()).await;
-        publisher.connect().await;
-        publisher.wait_for_connection(Duration::from_secs(5)).await;
+        publisher.connect().and_wait(Duration::from_secs(5)).await;
         publisher
-            .send_event_to(
-                [url.as_str()],
+            .send_event(
                 &EventBuilder::new(Kind::Custom(445), "__panic_for_test__")
-                    .tags(vec![Tag::custom(
-                        TagKind::SingleLetter(SingleLetterTag::lowercase(Alphabet::H)),
-                        [hex.clone()],
-                    )])
-                    .sign_with_keys(&Keys::generate())
+                    .tags(vec![Tag::custom("h", [hex.clone()])])
+                    .finalize(&Keys::generate())
                     .expect("sign the peer's event"),
             )
             .await
@@ -11380,16 +11657,14 @@ mod tests {
     }
 
     /// The pause's close leaves the drive pool able to reach its relays again,
-    /// by the NIP-77 pass and by the fanout, whatever state a burst left a
+    /// by the NIP-77 pass and by a send, whatever state a burst left a
     /// relay in. Here: a pass's dial cut short by its bound, which leaves the
     /// relay `Connecting` with no connection task.
     #[tokio::test(flavor = "current_thread")]
     async fn a_closed_drive_pool_reaches_its_relays_again() {
         use futures::FutureExt;
         let _ = crate::relay::allow_ws_loopback_for_test();
-        let server = nostr_sdk::local_relay::LocalRelay::new(
-            nostr_sdk::local_relay::RelayBuilder::default(),
-        );
+        let server = nostr_sdk::local_relay::LocalRelay::new();
         server.run().await.expect("local relay runs");
         let url = server.url().await.to_string();
         let dir = TempDir::new().unwrap();
@@ -11422,29 +11697,17 @@ mod tests {
             matches!(probe().await, crate::relay::NegProbe::Ids(_)),
             "after the close a NIP-77 pass must reach the relay a cut dial stranded",
         );
-        let event = nostr::prelude::EventBuilder::new(
-            nostr::prelude::Kind::Custom(crate::nostr::KIND_GROUP_MESSAGE),
-            "ciphertext",
-        )
-        .tag(nostr::prelude::Tag::parse(["h", &"ab".repeat(32)]).expect("an h tag"))
-        .sign_with_keys(&Keys::generate())
-        .expect("sign");
-        let message = crate::nostr::mls::SessionManager::event_to_transport_message(&event)
-            .expect("a kind-445 event converts");
-        let transport = pool.fanout_transport();
-        let sent = transport
-            .publish(
-                &url,
-                &message,
-                transport
-                    .take(&url)
-                    .await
-                    .expect("the relay's gate is free"),
-            )
-            .await;
+        // The session's sends ride this same publish client.
+        let event = nostr::prelude::EventBuilder::new(nostr::prelude::Kind::TextNote, "note")
+            .finalize(&Keys::generate())
+            .expect("sign");
         assert!(
-            matches!(sent, crate::relay::fanout::FanoutTargetOutcome::Accepted),
-            "and so must a fanout send",
+            matches!(
+                pool.offer_event_to(&event, &url, crate::relay::OFFER_ACK_TIMEOUT)
+                    .await,
+                Ok(crate::relay::SendAck::Accepted)
+            ),
+            "and so must a send",
         );
         assert_eq!(core.drive_pool_connected_relays().await, Some(1));
     }
@@ -11458,7 +11721,8 @@ mod tests {
     /// relay is recorded with the instant it was written and the `since` it
     /// asks from. A relay given [`Self::ending_stored_events`] answers each
     /// `REQ` with its end of stored events, and no relay sends anything
-    /// else. A relay given [`Self::refuses`] fails every dial at once, one
+    /// else. Every `REQ` and `CLOSE` written is recorded in order
+    /// ([`Self::written_to`]). A relay given [`Self::refuses`] fails every dial at once, one
     /// given [`Self::closes_after`] ends each socket that long after its
     /// handshake, and every dial is recorded ([`Self::dials_to`]).
     #[derive(Debug, Clone, Default)]
@@ -11466,6 +11730,7 @@ mod tests {
         up_after: Arc<StdMutex<HashMap<String, Duration>>>,
         ending: Arc<StdMutex<HashSet<String>>>,
         reqs: Arc<StdMutex<Vec<ScriptedReq>>>,
+        written: Arc<StdMutex<Vec<ScriptedFrame>>>,
         refusing: Arc<StdMutex<HashSet<String>>>,
         closing: Arc<StdMutex<HashMap<String, Duration>>>,
         dials: Arc<StdMutex<Vec<(String, tokio::time::Instant)>>>,
@@ -11501,6 +11766,10 @@ mod tests {
     /// A `REQ` a scripted relay was written: the relay's host, when, and the
     /// `since` of its filter.
     type ScriptedReq = (String, tokio::time::Instant, Option<i64>);
+
+    /// A `REQ` or `CLOSE` a scripted relay was written: the relay's host, the
+    /// verb, the subscription id it names, and a `REQ`'s `since`.
+    type ScriptedFrame = (String, String, String, Option<i64>);
 
     /// The pool's frame type, which this crate can name only as what the
     /// transport's stream carries.
@@ -11606,6 +11875,20 @@ mod tests {
                 .collect()
         }
 
+        /// Each `REQ` and `CLOSE` written to `host`, in order — its verb, the
+        /// id it names and a `REQ`'s `since` — once the pool has written every
+        /// frame it was handed.
+        async fn written_to(&self, host: &str) -> Vec<(String, String, Option<i64>)> {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            self.written
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .iter()
+                .filter(|(to, ..)| to == host)
+                .map(|(_, verb, id, since)| (verb.clone(), id.clone(), *since))
+                .collect()
+        }
+
         /// When each `REQ` written to `host` was, counted from `began`, once
         /// the pool has written every frame it was handed: the paused clock
         /// moves only when no task can run, so the instants read are those
@@ -11630,16 +11913,19 @@ mod tests {
         fn connect<'a>(
             &'a self,
             url: &'a nostr::prelude::Url,
-            _mode: &'a nostr_sdk::pool::ConnectionMode,
-            _timeout: Duration,
-        ) -> nostr::util::BoxedFuture<
-            'a,
-            Result<
-                (
-                    nostr_sdk::transport::websocket::WebSocketSink,
-                    nostr_sdk::transport::websocket::WebSocketStream,
-                ),
-                nostr_sdk::pool::transport::error::TransportError,
+            _proxy: Option<std::net::SocketAddr>,
+        ) -> std::pin::Pin<
+            Box<
+                dyn Future<
+                        Output = Result<
+                            (
+                                nostr_sdk::transport::websocket::WebSocketSink,
+                                nostr_sdk::transport::websocket::WebSocketStream,
+                            ),
+                            nostr_sdk::prelude::Error,
+                        >,
+                    > + Send
+                    + 'a,
             >,
         > {
             Box::pin(async move {
@@ -11649,9 +11935,9 @@ mod tests {
                     .unwrap_or_else(PoisonError::into_inner)
                     .push((host.clone(), tokio::time::Instant::now()));
                 let refused = || {
-                    nostr_sdk::pool::transport::error::TransportError::backend(
-                        std::io::Error::from(std::io::ErrorKind::ConnectionRefused),
-                    )
+                    nostr_sdk::prelude::Error::transport(std::io::Error::from(
+                        std::io::ErrorKind::ConnectionRefused,
+                    ))
                 };
                 if self
                     .held_dials
@@ -11704,6 +11990,7 @@ mod tests {
                 let socket = ScriptedSocket {
                     host,
                     reqs: Arc::clone(&self.reqs),
+                    written: Arc::clone(&self.written),
                     answers,
                     ends_stored_events,
                     close_held,
@@ -11715,21 +12002,21 @@ mod tests {
                     None => Box::pin(sent) as nostr_sdk::transport::websocket::WebSocketStream,
                 };
                 Ok((
-                    Box::new(socket) as nostr_sdk::transport::websocket::WebSocketSink,
+                    Box::pin(socket) as nostr_sdk::transport::websocket::WebSocketSink,
                     stream,
                 ))
             })
         }
     }
 
-    /// A scripted relay's socket: it takes every frame, records a `REQ`, and
-    /// answers it with its end of stored events when its relay does.
+    /// A scripted relay's socket: it takes every frame, records a `REQ` and a
+    /// `CLOSE`, and answers a `REQ` with its end of stored events when its
+    /// relay does.
     struct ScriptedSocket {
         host: String,
         reqs: Arc<StdMutex<Vec<ScriptedReq>>>,
-        answers: futures::channel::mpsc::UnboundedSender<
-            Result<Frame, nostr_sdk::pool::transport::error::TransportError>,
-        >,
+        written: Arc<StdMutex<Vec<ScriptedFrame>>>,
+        answers: futures::channel::mpsc::UnboundedSender<Result<Frame, nostr_sdk::prelude::Error>>,
         ends_stored_events: bool,
         /// The gate this socket's close waits on, if its relay holds closes.
         close_held: Option<Arc<tokio::sync::Semaphore>>,
@@ -11737,7 +12024,7 @@ mod tests {
     }
 
     impl futures::Sink<Frame> for ScriptedSocket {
-        type Error = nostr_sdk::pool::transport::error::TransportError;
+        type Error = nostr_sdk::prelude::Error;
 
         fn poll_ready(
             self: std::pin::Pin<&mut Self>,
@@ -11753,6 +12040,23 @@ mod tests {
             let Ok(serde_json::Value::Array(parts)) = serde_json::from_str(&text) else {
                 return Ok(());
             };
+            if let [verb @ ("REQ" | "CLOSE"), id, ..] = parts
+                .iter()
+                .map(|part| part.as_str().unwrap_or_default())
+                .collect::<Vec<_>>()
+                .as_slice()
+            {
+                let since = parts.get(2).and_then(|filter| filter["since"].as_i64());
+                self.written
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push((
+                        self.host.clone(),
+                        (*verb).to_owned(),
+                        (*id).to_owned(),
+                        since,
+                    ));
+            }
             let [verb, sub_id, filter] = parts.as_slice() else {
                 return Ok(());
             };
@@ -11852,6 +12156,8 @@ mod tests {
         core.client
             .relay(url.as_str())
             .await
+            .ok()
+            .flatten()
             .expect("the relay is in the pool")
             .subscriptions()
             .await
@@ -12168,6 +12474,8 @@ mod tests {
     async fn object(pool: &Client, host: &str) -> nostr_sdk::prelude::Relay {
         pool.relay(format!("wss://{host}"))
             .await
+            .ok()
+            .flatten()
             .expect("the pool holds the relay")
     }
 
@@ -12179,6 +12487,21 @@ mod tests {
             }
         }
         reported
+    }
+
+    /// The live pools' relays leave nostr-sdk's filter re-check off: an event
+    /// it dropped would be gone before the worker's own check could see it.
+    #[test]
+    fn relay_options_leave_the_filter_recheck_off() {
+        assert_eq!(
+            format!("{:?}", live_relay_options()),
+            format!(
+                "{:?}",
+                RelayOptions::new()
+                    .reconnect(false)
+                    .verify_subscriptions(false)
+            ),
+        );
     }
 
     /// Every relay of both live pools is registered as `Client::add_relay`
@@ -12206,6 +12529,8 @@ mod tests {
                 let opts = probe
                     .relay(url.as_str())
                     .await
+                    .ok()
+                    .flatten()
                     .expect("the probe holds the relay")
                     .opts()
                     .clone()
@@ -12428,6 +12753,319 @@ mod tests {
         let _ = core.stop().await;
     }
 
+    /// A re-issue onto a relay that holds the REQ writes it exactly a
+    /// `CLOSE` of the REQ it holds and then a `REQ` under an id of the same
+    /// shape never sent there: no relay is asked twice under one id, which
+    /// it could still be answering for the first ask (Security Rule 12), and
+    /// the pool keeps only the new one.
+    #[tokio::test(start_paused = true)]
+    async fn a_re_issue_onto_a_relay_holding_the_req_closes_it_then_asks_under_a_new_id() {
+        let dial = ScriptedDial::default()
+            .up_after("stay.test", Duration::ZERO)
+            .ending_stored_events("stay.test");
+        let (core, _dir) = dialling_through(&dial);
+        keep_rows(&core, &[0xaa]);
+        let began = tokio::time::Instant::now();
+        core.start(&[circle_on(0xaa, &["stay.test"])], &[])
+            .await
+            .expect("session starts");
+        run_until(began, secs(2)).await;
+        let key = endpoint_of(&core, 0xaa, "stay.test").await;
+        let first = dial.written_to("stay.test").await;
+        assert!(
+            matches!(
+                first.as_slice(),
+                [(verb, id, Some(_))] if verb == "REQ" && id == key.sub_id.as_str()
+            ),
+            "premise: one REQ, under the subscription's own id"
+        );
+
+        core.repair.note_closed(&key, ClosedKind::Dropped);
+        run_until(began, secs(4)).await;
+        let written = dial.written_to("stay.test").await;
+        let [_, (close, closed, None), (req, fresh, Some(_))] = written.as_slice() else {
+            panic!(
+                "the re-issue wrote {} frames, not one CLOSE and then one REQ",
+                written.len() - 1
+            );
+        };
+        assert_eq!((close.as_str(), req.as_str()), ("CLOSE", "REQ"));
+        assert_eq!(
+            closed,
+            key.sub_id.as_str(),
+            "the CLOSE names the REQ the relay holds"
+        );
+        assert_ne!(
+            fresh, closed,
+            "the new REQ went out under the id the relay held"
+        );
+        let (prefix, rest) = fresh.split_once('_').expect("the new id keeps its shape");
+        assert!(
+            prefix.len() == SUB_ID_PREFIX_BYTES * 2
+                && prefix.bytes().all(|byte| byte.is_ascii_hexdigit())
+                && closed.split_once('_').map(|(_, own)| own) == Some(rest),
+            "the new id is not the subscription's shape"
+        );
+        let relay = object(&core.client, "stay.test").await;
+        assert!(relay
+            .subscription(&SubscriptionId::new(closed))
+            .await
+            .is_none());
+        assert!(relay
+            .subscription(&SubscriptionId::new(fresh))
+            .await
+            .is_some());
+        let _ = core.stop().await;
+    }
+
+    /// An `EOSE` under the id of a REQ a re-issue replaced releases nothing
+    /// the REQ after it owes and settles none of its endpoint; the `EOSE`
+    /// under the new REQ's id does both (Security Rule 12).
+    #[tokio::test(start_paused = true)]
+    async fn an_eose_to_a_replaced_req_releases_nothing_the_next_one_owes() {
+        let dial = ScriptedDial::default().up_after("slow.test", Duration::ZERO);
+        let (core, _dir) = dialling_through(&dial);
+        keep_rows(&core, &[0xaa]);
+        let hex = hex::encode([0xaa; 32]);
+        let floor = || core.circle.relay_floor(&hex, "wss://slow.test");
+        let began = tokio::time::Instant::now();
+        core.start(&[circle_on(0xaa, &["slow.test"])], &[])
+            .await
+            .expect("session starts");
+        run_until(began, secs(2)).await;
+        let key = endpoint_of(&core, 0xaa, "slow.test").await;
+        let asked = dial.asked_since("slow.test").await[0].expect("premise: a since");
+        let owed = asked - 3_600;
+        assert!(core.circle.owe_relay_floor(&hex, "wss://slow.test", owed));
+
+        core.repair.note_closed(&key, ClosedKind::Dropped);
+        run_until(began, secs(4)).await;
+        let written = dial.written_to("slow.test").await;
+        let [(_, replaced, _), (_, _, None), (_, fresh, Some(since))] = written.as_slice() else {
+            panic!(
+                "premise: a CLOSE and a new REQ, not {} frames",
+                written.len()
+            );
+        };
+        assert_eq!(*since, owed, "premise: the new REQ asks from the floor");
+        assert!(!core.endpoint_settled_for_test(&key.relay_url));
+
+        let intake = core
+            .intake
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .expect("a started session holds the intake sender");
+        let eose = |id: &str| RawSignal::EndOfStoredEvents {
+            relay_url: key.relay_url.clone(),
+            subscription_id: SubscriptionId::new(id),
+            pool: PlaneKind::Group,
+        };
+        intake.send(eose(replaced)).await.expect("queued");
+        run_until(began, secs(5)).await;
+        assert_eq!(
+            floor(),
+            Some(owed),
+            "an EOSE to the replaced REQ released what the new one owes"
+        );
+        assert!(
+            !core.endpoint_settled_for_test(&key.relay_url),
+            "an EOSE to the replaced REQ settled the new one"
+        );
+
+        intake.send(eose(fresh)).await.expect("queued");
+        run_until(began, secs(6)).await;
+        assert_eq!(floor(), None, "the new REQ's own EOSE released nothing");
+        assert!(core.endpoint_settled_for_test(&key.relay_url));
+        let _ = core.stop().await;
+    }
+
+    /// The first REQ to a relay after a pause goes out under an id never sent
+    /// there, so an `EOSE` the paused connection delivers late, under the id
+    /// it was asked under, releases nothing the new REQ owes and settles none
+    /// of its endpoint; the new REQ's own `EOSE` does both (Security Rule 12).
+    #[tokio::test(start_paused = true)]
+    async fn an_eose_from_before_a_pause_releases_nothing_the_next_open_owes() {
+        let dial = ScriptedDial::default().up_after("slow.test", Duration::ZERO);
+        let (core, _dir) = dialling_through(&dial);
+        keep_rows(&core, &[0xaa]);
+        let hex = hex::encode([0xaa; 32]);
+        let floor = || core.circle.relay_floor(&hex, "wss://slow.test");
+        let began = tokio::time::Instant::now();
+        core.start(&[circle_on(0xaa, &["slow.test"])], &[])
+            .await
+            .expect("session starts");
+        run_until(began, secs(2)).await;
+        let key = endpoint_of(&core, 0xaa, "slow.test").await;
+        let asked = dial.asked_since("slow.test").await[0].expect("premise: a since");
+        core.pause_subscriptions().await.expect("pause");
+        let owed = asked - 3_600;
+        assert!(core.circle.owe_relay_floor(&hex, "wss://slow.test", owed));
+
+        core.resume_after_background(Claim::Foreground)
+            .await
+            .expect("the open");
+        let written = dial.written_to("slow.test").await;
+        let Some((verb, opened, Some(since))) = written.last() else {
+            panic!("premise: the open wrote a REQ last");
+        };
+        assert_eq!(
+            (verb.as_str(), *since),
+            ("REQ", owed),
+            "premise: the open asks from the floor"
+        );
+        assert_ne!(
+            opened,
+            key.sub_id.as_str(),
+            "the REQ after the pause went out under the id the paused one was asked under"
+        );
+        assert!(!core.endpoint_settled_for_test(&key.relay_url));
+
+        let intake = core
+            .intake
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .expect("a resumed session holds the intake sender");
+        let eose = |id: &str| RawSignal::EndOfStoredEvents {
+            relay_url: key.relay_url.clone(),
+            subscription_id: SubscriptionId::new(id),
+            pool: PlaneKind::Group,
+        };
+        intake
+            .send(eose(key.sub_id.as_str()))
+            .await
+            .expect("queued");
+        tokio::time::sleep(secs(1)).await;
+        assert_eq!(
+            floor(),
+            Some(owed),
+            "an EOSE to the paused REQ released what the open owes"
+        );
+        assert!(
+            !core.endpoint_settled_for_test(&key.relay_url),
+            "an EOSE to the paused REQ settled the open's"
+        );
+
+        intake.send(eose(opened)).await.expect("queued");
+        tokio::time::sleep(secs(1)).await;
+        assert_eq!(floor(), None, "the open's own EOSE released nothing");
+        assert!(core.endpoint_settled_for_test(&key.relay_url));
+        let _ = core.stop().await;
+    }
+
+    /// The `REQ` and `CLOSE` frames among what a gating front recorded: the
+    /// verb, the id and a `REQ`'s `since`.
+    fn reqs_and_closes(
+        frames: &[crate::relay::recording_front::RecordedFrame],
+    ) -> Vec<(String, String, Option<i64>)> {
+        frames
+            .iter()
+            .filter_map(|frame| serde_json::from_str::<serde_json::Value>(&frame.text).ok())
+            .filter_map(|frame| {
+                let verb = frame[0].as_str()?;
+                matches!(verb, "REQ" | "CLOSE").then(|| {
+                    (
+                        verb.to_owned(),
+                        frame[1].as_str().unwrap_or_default().to_owned(),
+                        frame[2]["since"].as_i64(),
+                    )
+                })
+            })
+            .collect()
+    }
+
+    /// An inbox REQ a re-issue replaced while its relay refused it until
+    /// this device authenticates is not what the pool asks once the device
+    /// has: it asks the new REQ alone, under its own id and from what it
+    /// asked, so its `EOSE` releases exactly the floor it reached back to
+    /// (Security Rule 12).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn once_authenticated_the_pool_asks_only_the_inbox_req_that_replaced_a_refused_one() {
+        use crate::relay::recording_front::{Gate, RecordingFront};
+        let _ = crate::relay::allow_ws_loopback_for_test();
+        let upstream = nostr_sdk::local_relay::MockRelay::run()
+            .await
+            .expect("a relay");
+        let front = RecordingFront::start_gating_with(
+            upstream.url().await.as_str(),
+            Gate {
+                unwrapped: true,
+                hold_challenges: true,
+                ..Gate::default()
+            },
+        );
+        let url = RelayUrl::parse(front.url()).expect("the front's url parses");
+        let (core, _dir) = build_core();
+        async fn within<F: Future>(what: F) -> Result<F::Output, tokio::time::error::Elapsed> {
+            tokio::time::timeout(Duration::from_secs(10), what).await
+        }
+        core.start(&[], &[front.url().to_owned()])
+            .await
+            .expect("session starts");
+        within(front.wait_for(|frames| reqs_and_closes(frames).len() == 1))
+            .await
+            .expect("the inbox REQ goes out");
+        within(front.wait_for(|_| !front.refused().is_empty()))
+            .await
+            .expect("premise: the relay refuses it until the device authenticates");
+        let asked = reqs_and_closes(&front.frames())[0]
+            .2
+            .expect("premise: a since");
+        let owed = asked - 3_600;
+        assert!(core.circle.owe_inbox_floor(url.as_str(), owed));
+
+        let inbox_sub_id = core
+            .active
+            .read()
+            .await
+            .as_ref()
+            .expect("a session")
+            .inbox_sub_id
+            .clone();
+        let key = RepairKey {
+            relay_url: url.clone(),
+            sub_id: inbox_sub_id.clone(),
+        };
+        {
+            let _lifecycle = core.lifecycle.lock().await;
+            assert_eq!(core.repair_plane().reissue(&key).await, Some(true));
+        }
+        within(front.wait_for(|_| front.refused().len() == 2))
+            .await
+            .expect("premise: the relay refuses the new REQ too");
+        let reissued = reqs_and_closes(&front.frames());
+        let [(_, replaced, _), (close, closed, None), (req, fresh, Some(since))] =
+            reissued.as_slice()
+        else {
+            panic!(
+                "premise: a CLOSE and a new REQ, not {} frames",
+                reissued.len()
+            );
+        };
+        assert_eq!((close.as_str(), req.as_str()), ("CLOSE", "REQ"));
+        assert_eq!(closed, replaced, "the CLOSE names the refused REQ");
+        assert_eq!(replaced, inbox_sub_id.as_str());
+        assert_ne!(fresh, replaced);
+        assert_eq!(*since, owed, "premise: the new REQ asks from the floor");
+
+        front.release_challenges();
+        within(core.settles_until_for_test(|| core.circle.inbox_floor(url.as_str()).is_none()))
+            .await
+            .expect("the EOSE to the REQ asked from the floor never released it");
+        let frames = front.frames();
+        let authenticated = frames
+            .iter()
+            .position(|frame| frame.text.starts_with("[\"AUTH\""))
+            .expect("the device authenticated");
+        assert_eq!(
+            reqs_and_closes(&frames[authenticated..]),
+            [("REQ".to_owned(), fresh.clone(), Some(owed))],
+            "once authenticated, the pool asked other than the new REQ alone"
+        );
+        let _ = core.stop().await;
+    }
+
     /// The inbox relay, dropped after its `EOSE`, is asked again from no
     /// later than it was asked before, and owes that until its own `EOSE`.
     #[tokio::test(start_paused = true)]
@@ -12493,6 +13131,7 @@ mod tests {
             BurstKind::Foreground,
             INBOX_BURSTS_PER_REQ,
             None,
+            None,
         )
         .await
         .expect("the re-anchor opens");
@@ -12557,7 +13196,7 @@ mod tests {
         let relay = object(&core.client, "refuse.test").await;
         super::dial(&relay);
         relay.wait_for_connection(secs(1)).await;
-        assert_eq!(relay.status(), RelayStatus::Terminated, "premise");
+        assert_eq!(relay.status(), RelayStatus::Idle, "premise");
         let began = tokio::time::Instant::now();
         core.start(&[circle_on(0xaa, &["refuse.test"])], &[])
             .await
@@ -12634,6 +13273,7 @@ mod tests {
             &lifecycle,
             BurstKind::Foreground,
             INBOX_BURSTS_PER_REQ,
+            None,
             None,
         )
         .await
@@ -12871,6 +13511,42 @@ mod tests {
             dials_since(&dial, "drop.test", began),
             [Duration::ZERO],
             "a re-dial parked behind the pause dialled"
+        );
+        assert_eq!(
+            core.repair.next_redial(),
+            None,
+            "a pass parked behind the pause scheduled a re-dial while paused"
+        );
+        let _ = core.stop().await;
+    }
+
+    /// A status the monitor read as live before a pause, and noted only
+    /// after the pause cleared the repair state, neither dials nor schedules
+    /// a re-dial through a pass parked on the lifecycle lock behind that
+    /// pause.
+    #[tokio::test(start_paused = true)]
+    async fn a_pools_change_noted_behind_a_pause_dials_nothing() {
+        pin_redial_jitter(Some(0));
+        let dial = ScriptedDial::default()
+            .up_after("drop.test", Duration::ZERO)
+            .closes_after("drop.test", secs(2));
+        let (core, _dir) = dialling_through(&dial);
+        keep_rows(&core, &[0xaa]);
+        let began = tokio::time::Instant::now();
+        core.start(&[circle_on(0xaa, &["drop.test"])], &[])
+            .await
+            .expect("session starts");
+        run_until(began, secs(11)).await;
+        let lifecycle = core.lifecycle.lock().await;
+        run_until(began, secs(13)).await;
+        core.pause_locked(&lifecycle).await.expect("pause");
+        core.repair.note_pools_changed();
+        drop(lifecycle);
+        run_until(began, secs(3_600)).await;
+        assert_eq!(
+            dials_since(&dial, "drop.test", began),
+            [Duration::ZERO],
+            "a pass parked behind the pause dialled for a change noted after it"
         );
         assert_eq!(
             core.repair.next_redial(),
@@ -13170,7 +13846,7 @@ mod tests {
             <crate::nostr::mls::types::GroupId as crate::nostr::mls::types::GroupIdExt>::from_slice(
                 &[0xaa; 32],
             );
-        let caught_up = || core.circle.session().caught_up_for_test(&group);
+        let caught_up = || core.circle.caught_up_for_test(&group);
         let began = tokio::time::Instant::now();
         core.start(&[circle_on(0xaa, &["flap.test"])], &[])
             .await
@@ -13193,7 +13869,7 @@ mod tests {
         let _ = core.stop().await;
     }
 
-    /// Which removal a relay object meets after nostr-relay-pool's retry
+    /// Which removal a relay object meets after the relay pool's retry
     /// would have orphaned its connection task.
     #[derive(Debug, Clone, Copy)]
     enum Removal {
@@ -13204,32 +13880,34 @@ mod tests {
         Redial,
     }
 
-    /// Leaves `host`'s object in `pool` as the pool's retry orphans one: its
-    /// connection task, woken by a termination, finishes closing while a
-    /// dial on the same object is under way, so it reads that dial's
-    /// `Connecting` — then the dial fails and the object reads `Terminated`.
-    /// With the retry on, the task now sleeps on it, unseen by any
-    /// `disconnect` (which returns early on `Terminated`), and dials again
-    /// whatever is done to the object; with it off, the task has exited.
+    /// Leaves `host`'s object in `pool` as the pool's retry orphans one: a
+    /// disconnect while its socket's close is held, a dial on the same object
+    /// asked meanwhile and made once that close ends, then that dial
+    /// refused, so the object reads `Idle`. A connection task that retried
+    /// would now sleep on the refusal and dial again whatever is done to the
+    /// object; with the retry off, it waits for a dial to be asked of it.
     async fn leave_as_the_retry_orphans(dial: &ScriptedDial, pool: &Client, host: &str) {
         let relay = object(pool, host).await;
         dial.hold_next_dial(host);
+        let dialled = dial.dials_to(host).len();
         relay.disconnect();
         let again = {
             let relay = relay.clone();
-            tokio::spawn(async move { relay.try_connect(secs(60)).await })
+            tokio::spawn(async move { relay.try_connect().timeout(secs(60)).await })
         };
         // Yields, never sleeps: the clock stands until the task has decided.
         while relay.status() != RelayStatus::Connecting {
             tokio::task::yield_now().await;
         }
         dial.release_closes();
-        while relay.status() == RelayStatus::Connecting {
+        // The relay's one connection task makes the new dial only once the
+        // old connection has closed.
+        while dial.dials_to(host).len() == dialled {
             tokio::task::yield_now().await;
         }
         dial.release_dials();
         assert!(again.await.expect("the dial ends").is_err());
-        assert_eq!(relay.status(), RelayStatus::Terminated);
+        assert_eq!(relay.status(), RelayStatus::Idle);
     }
 
     /// No connection task outlives what the session does to its relay: a
@@ -13363,7 +14041,7 @@ mod tests {
         let client = build_engine_client();
         register_live(&client, url.as_str()).await;
         dial_fresh(&client).await;
-        client.wait_for_connection(SUBSCRIBE_CONNECT_WAIT).await;
+        wait_connected(&client, SUBSCRIBE_CONNECT_WAIT).await;
         let relay_url = RelayUrl::parse(&url).expect("the url parses");
         let repair = Arc::new(RepairQueue::default());
         let watch = RadioOffWatch {

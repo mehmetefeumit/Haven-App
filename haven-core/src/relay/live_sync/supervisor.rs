@@ -65,7 +65,7 @@ use super::event::SyncStatusReason;
 use super::planes::{group::GROUP_EVENT_KIND, PlaneKind};
 use super::processor::EngineProcessor;
 use super::repair::{refuses_read, ClosedKind, RepairKey, RepairQueue};
-use super::router::{Router, SubCtx};
+use super::router::{Router, SubCtx, Wire};
 
 /// One routed relay event handed from the receiver to the worker.
 ///
@@ -970,6 +970,45 @@ fn endpoint_of(signal: &RawSignal) -> Option<(RepairKey, PlaneKind)> {
     ))
 }
 
+/// The router, held, and the context of the subscription `sent` names, if
+/// the REQ id it was sent under still stands on its relay.
+///
+/// What a frame redeems is redeemed under this guard: a re-issue retires the
+/// id it CLOSEs under the write lock before it records what the next REQ
+/// asks, so a frame answering the closed REQ is either redeemed against what
+/// that REQ asked or not at all (Security Rule 12).
+async fn standing<'a>(
+    router: &'a RwLock<Router>,
+    sent: &RepairKey,
+) -> Option<(tokio::sync::RwLockReadGuard<'a, Router>, SubCtx)> {
+    let router = router.read().await;
+    let (sub_id, wire) = router.resolve(sent.relay_url.as_str(), &sent.sub_id);
+    if wire == Wire::Retired {
+        return None;
+    }
+    let ctx = router.lookup(sent.relay_url.as_str(), &sub_id).cloned()?;
+    Some((router, ctx))
+}
+
+/// The subscription a frame sent under `sent`'s REQ id answers, and its
+/// context, cloned so the router lock is not held across the ingest. Of a
+/// REQ a later one replaced on its relay, only an event is answered, held to
+/// the standing REQ's filter: its `EOSE` vouches for nothing the standing REQ
+/// asked, and its `CLOSED` or authentication ends or gates nothing that
+/// stands (Security Rule 12).
+fn resolved(router: &Router, sent: &RepairKey, signal: &RawSignal) -> Option<(RepairKey, SubCtx)> {
+    let (sub_id, wire) = router.resolve(sent.relay_url.as_str(), &sent.sub_id);
+    if wire == Wire::Retired && !matches!(signal, RawSignal::Event(_)) {
+        return None;
+    }
+    let ctx = router.lookup(sent.relay_url.as_str(), &sub_id).cloned()?;
+    let key = RepairKey {
+        relay_url: sent.relay_url.clone(),
+        sub_id,
+    };
+    Some((key, ctx))
+}
+
 /// [`run_worker`], taking in what it holds of the stored replay once
 /// `hold_cap` events, or `hold_bytes` bytes of their content, are held.
 async fn work(
@@ -994,20 +1033,13 @@ async fn work(
         }
 
         // Handled above; the marker never reaches the router.
-        let Some((key, carried)) = endpoint_of(&signal) else {
+        let Some((sent, carried)) = endpoint_of(&signal) else {
             continue;
         };
 
-        // Resolve the subscription context (cloned so the router lock is not held
-        // across the ingest).
-        let ctx = {
-            router
-                .read()
-                .await
-                .lookup(key.relay_url.as_str(), &key.sub_id)
-                .cloned()
+        let Some((key, ctx)) = resolved(&*router.read().await, &sent, &signal) else {
+            continue;
         };
-        let Some(ctx) = ctx else { continue };
         // Each plane's REQs ride one pool: what names one of them on the other
         // pool's socket — a relay both pools hold, echoing the id — was never
         // asked of that socket.
@@ -1034,28 +1066,35 @@ async fn work(
                 // waiting on it has its answer — waiting for an `EOSE` that can
                 // no longer come would spend the whole backlog budget.
                 flush_stored(&processor, Some(&key.sub_id)).await;
-                processor.note_endpoint_settled(&key);
-                note_subscription_closed(
-                    &processor,
-                    &repair,
-                    &key,
-                    closed_kind(kind, refuses_read, ctx.plane),
-                    kind,
-                );
+                if let Some((_router, ctx)) = standing(&router, &sent).await {
+                    processor.note_endpoint_settled(&key);
+                    note_subscription_closed(
+                        &processor,
+                        &repair,
+                        &key,
+                        closed_kind(kind, refuses_read, ctx.plane),
+                        kind,
+                    );
+                }
                 continue;
             }
             RawSignal::Authenticated { .. } => {
-                repair.note_authenticated(&key);
+                if let Some((_router, _)) = standing(&router, &sent).await {
+                    repair.note_authenticated(&key);
+                }
                 continue;
             }
             RawSignal::EndOfStoredEvents { .. } => {
                 flush_stored(&processor, Some(&key.sub_id)).await;
-                anchor_end_of_stored_events(&processor, &ctx, &key);
-                // Recorded AFTER the anchor, and after every stored event this
-                // relay sent ahead of the EOSE was ingested by this serial loop:
-                // that ordering is what lets a burst treat a settled endpoint as
-                // "its backlog is applied" rather than merely "downloaded".
-                processor.note_endpoint_settled(&key);
+                if let Some((_router, ctx)) = standing(&router, &sent).await {
+                    anchor_end_of_stored_events(&processor, &ctx, &key);
+                    // Recorded AFTER the anchor, and after every stored event
+                    // this relay sent ahead of the EOSE was ingested by this
+                    // serial loop: that ordering is what lets a burst treat a
+                    // settled endpoint as "its backlog is applied" rather than
+                    // merely "downloaded".
+                    processor.note_endpoint_settled(&key);
+                }
                 processor.come_back_if_owed().await;
                 continue;
             }

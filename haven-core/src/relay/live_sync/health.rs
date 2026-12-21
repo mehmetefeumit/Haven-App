@@ -4,16 +4,15 @@
 //! snapshots the engine's relay connectivity, its live subscription set and its
 //! per-REQ delivery liveness, and re-anchors every subscription at its persisted
 //! cursor via [`super::session::LiveSyncCore::resume_after_background`] (which
-//! reconnects the pool and re-issues the same subscription ids — no miss window)
+//! reconnects the pool and re-issues every subscription — no miss window)
 //! whenever any of the three says the plane is not being served.
 //!
 //! # Why connectivity alone is not health
 //!
 //! A relay can keep the WebSocket open — `Connected` to every connectivity check
 //! — while the REQ that carries this device's circles no longer exists on it.
-//! nostr-relay-pool deletes a subscription on most `CLOSED` reasons and its
-//! `should_resubscribe` then answers `false` for the missing entry, so not even
-//! a later socket reconnect brings it back (see [`super::repair`]). That is a
+//! The relay pool deletes a subscription on most `CLOSED` reasons, so nothing
+//! in the pool ever re-issues it, not even a later socket reconnect (see [`super::repair`]). That is a
 //! permanent, silent receive blackout behind a green connection light, and it is
 //! the failure this module exists to catch. Two arms measure it directly:
 //!
@@ -39,26 +38,26 @@
 //!
 //! # Three connectivity buckets
 //!
-//! nostr-relay-pool's [`RelayStatus`](nostr_sdk::prelude::RelayStatus) has eight
+//! nostr-sdk's [`RelayStatus`](nostr_sdk::prelude::RelayStatus) has eight
 //! variants; the snapshot folds them into three presence-only buckets so a
 //! caller can tell "all good" from "some still connecting" from "some dropped →
 //! resubscribe":
 //!
-//! | `RelayStatus`                             | bucket            | resubscribe? |
-//! |-------------------------------------------|-------------------|--------------|
-//! | `Connected`                               | connected         | no           |
-//! | `Initialized` / `Pending` / `Connecting`  | still-connecting  | no (transient) |
-//! | `Disconnected` / `Terminated` / `Banned`  | dropped           | **yes**      |
-//! | `Sleeping`                                | (neither)         | no (idle)    |
+//! | `RelayStatus`                                     | bucket            | resubscribe? |
+//! |---------------------------------------------------|-------------------|--------------|
+//! | `Connected`                                       | connected         | no           |
+//! | `Initialized` / `Connecting`                      | still-connecting  | no (transient) |
+//! | `Disconnected` / `Idle` / `Banned` / `Shutdown`   | dropped           | **yes**      |
+//! | `Sleeping`                                        | (neither)         | no (idle)    |
 //!
 //! While the session is PAUSED between background bursts, none of the three
 //! buckets is even sampled: the tick answers [`HealthAction::Paused`] before it
-//! probes. A paused pool is `Terminated` by construction, which the table above
+//! probes. A paused pool is `Idle` by construction, which the table above
 //! reads as "dropped → resubscribe", so probing would re-open in the background
 //! the standing REQs the pause exists to close.
 //!
 //! Only a **dropped** relay warrants a re-anchor. Relays that are merely
-//! mid-setup (`Initialized` / `Pending` / `Connecting`) are counted in a
+//! mid-setup (`Initialized` / `Connecting`) are counted in a
 //! separate `still_connecting` bucket: re-anchoring them would thrash a
 //! connection that is coming up, yet they are *not* healthy-subscribed either,
 //! so they must not let the snapshot read as a premature all-healthy that
@@ -117,7 +116,7 @@ pub enum HealthAction {
     ///
     /// The single most important gate in the burst design, and it is read
     /// TWICE: once before the connectivity probe, and once under the lifecycle
-    /// lock the remedy runs in. A paused engine's relays are all `Terminated`,
+    /// lock the remedy runs in. A paused engine's relays are all `Idle`,
     /// which [`health_needs_resubscribe`] reads as "dropped" — so a tick that
     /// reached the probe would re-anchor and silently re-open standing REQs in
     /// the background, undoing the whole pause. The first read cannot stop a
@@ -141,11 +140,11 @@ pub struct RelayHealthSnapshot {
     pub total: usize,
     /// Relays that are fully connected (`RelayStatus::Connected`).
     pub connected: usize,
-    /// Relays still coming up (`Initialized` / `Pending` / `Connecting`) — a
+    /// Relays still coming up (`Initialized` / `Connecting`) — a
     /// transient state that is neither healthy-subscribed nor a drop, so it is
     /// tracked separately and never triggers a resubscribe.
     pub still_connecting: usize,
-    /// Relays in a dropped state (`Disconnected` / `Terminated` / `Banned`).
+    /// Relays in a dropped state (`Disconnected` / `Idle` / `Banned` / `Shutdown`).
     pub disconnected: usize,
     /// `(relay, subscription)` REQ pairs the ACTIVE SESSION expects to be live.
     /// `0` when no session has started.
@@ -170,7 +169,7 @@ pub struct RelayHealthSnapshot {
 /// One reason: the pool holds **fewer subscriptions than the session
 /// expects** — a REQ a relay ended and nothing upstream will re-issue.
 ///
-/// A dropped relay (`Disconnected` / `Terminated` / `Banned`) is NOT a reason.
+/// A dropped relay (`Disconnected` / `Idle` / `Banned` / `Shutdown`) is NOT a reason.
 /// The session re-dials that relay alone on the pool's own retry schedule
 /// (about 10 to 60 s, longer the more dials fail) and re-issues its REQs when
 /// it reconnects, each asked from the floor it owes (`relay_floors`, Security
@@ -329,7 +328,7 @@ pub struct SubscriptionHealthOutcome {
     pub action: HealthAction,
     /// Relays in the engine pool at check time (`0` when `EngineOff`).
     pub relays_total: usize,
-    /// Relays still coming up at check time (`Initialized` / `Pending` /
+    /// Relays still coming up at check time (`Initialized` /
     /// `Connecting`); `0` when `EngineOff`. These did not trigger the tick's
     /// action — they are reported so a caller can distinguish "all healthy"
     /// from "some still connecting".
@@ -368,7 +367,7 @@ impl SubscriptionHealthOutcome {
     /// The no-op returned while the session is paused between background bursts.
     ///
     /// Every counter is zero because a paused pool has no honest reading to
-    /// report: its relays are all `Terminated` by design, and publishing that
+    /// report: its relays are all `Idle` by design, and publishing that
     /// would be a relay-outage-shaped snapshot of a deliberate pause. The tick
     /// that short-circuits before `health_probe` never took one; the one that
     /// finds the pause under the lifecycle lock DISCARDS the snapshot it took,
@@ -457,7 +456,7 @@ mod tests {
 
     #[test]
     fn a_missing_subscription_warrants_a_resubscribe_with_every_relay_connected() {
-        // The C3 blackout in one assertion: nostr-relay-pool deletes a
+        // The C3 blackout in one assertion: the relay pool deletes a
         // subscription on a `CLOSED` and never re-issues it, while the socket
         // stays up. Connectivity says "perfect"; the REQ that carried this
         // device's circles is gone.
