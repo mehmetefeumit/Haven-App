@@ -239,18 +239,50 @@ impl Drive<'_> {
         let Some(permit) = host.gate().open_for_pass() else {
             return Ok(AccountDeviceEffects::default());
         };
-        let before = current_package(self).map(|(package, _)| package);
         let ran = self.run_due_maintenance_holding(&held).await;
         drop(permit);
         let effects = ran.map_err(|_| NostrError::MdkError(PASS_FAILED))?;
         state.fold(self, host, &effects);
         crate::nostr::mls::fold_effects(self, host, &effects);
+        Ok(effects)
+    }
+
+    /// The maintenance that is due, authoring nothing for a circle this
+    /// session has not caught up with or that stalls ([`SessionHost::held`],
+    /// as [`Self::run_maintenance`] holds): a self-update made from an epoch
+    /// the circle has moved past forks it. Nothing is folded here.
+    ///
+    /// # Errors
+    ///
+    /// When the circles cannot be listed, run nothing; otherwise MDK's.
+    pub async fn run_due_maintenance(
+        &mut self,
+        state: &ReceiveState,
+    ) -> AccountResult<AccountDeviceEffects> {
+        let groups = self.live_group_ids()?;
+        let held = self.host().held(state, &groups);
+        self.run_due_maintenance_holding(&held).await
+    }
+
+    /// The current `KeyPackage`'s reference before a pass, `None` when there
+    /// is none.
+    pub(super) fn package_before_pass(&self) -> AccountResult<Option<Vec<u8>>> {
+        self.key_package_maintenance_status()
+            .map(|record| record.and_then(|record| record.current_key_package_ref))
+    }
+
+    /// Notes what a pass made the current `KeyPackage`, if it is not the one
+    /// `before` read; nothing when `before` could not be read, which cannot
+    /// tell a replacement from the package already current.
+    pub(super) fn note_pass_replaced(&self, before: AccountResult<Option<Vec<u8>>>) {
+        let Ok(before) = before else {
+            return;
+        };
         if let Some((current, replacement)) = current_package(self) {
             if before != Some(current) {
-                host.marks().note_replaced(replacement);
+                self.host().marks().note_replaced(replacement);
             }
         }
-        Ok(effects)
     }
 
     /// Starts MDK's post-join grace for each caught-up circle of `groups`
@@ -1666,6 +1698,70 @@ mod tests {
             "premise: a replacement was offered"
         );
         assert_eq!(replaced(), None);
+    }
+
+    /// A pass that fails after it made a package current still says so.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pass_failing_after_it_made_a_package_current_still_tells_it() {
+        use crate::nostr::mls::storage::{set_table_read_fault_for_test, StorageConfig};
+
+        let hands = Hands::new();
+        let (party, state, relay) = (hands.party(), hands.state(), ScriptedRelay::start());
+        publishing_to(&party, &[&relay]);
+        provisioned(&party).await;
+        let key = StorageConfig::test_sqlcipher_key().expect("the test key");
+        let fault = |on: bool| {
+            set_table_read_fault_for_test(
+                &party.db_path(),
+                &key,
+                "cgka_maintenance_obligations",
+                on,
+            )
+            .expect("the fault is set or cleared");
+        };
+        let mut drive = party.host.drive().await.expect("a hold");
+        fault(true);
+        let ran = drive.run_maintenance(&state).await;
+        fault(false);
+        drop(drive);
+        assert!(ran.is_err(), "premise: the pass failed");
+        assert_eq!(
+            key_packages_on(&relay).len(),
+            1,
+            "premise: after publishing"
+        );
+        let replaced = || party.host.take_key_package_replaced();
+        assert_eq!(replaced(), Some(Replacement::Unconsumed));
+        assert_eq!(replaced(), None, "told twice");
+    }
+
+    /// What a pass made current is told against the package before it, and
+    /// not at all when that could not be read: a package already current
+    /// would read as a replacement.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pass_whose_package_before_it_was_unread_tells_nothing() {
+        let hands = Hands::new();
+        let (party, state, relay) = (hands.party(), hands.state(), ScriptedRelay::start());
+        publishing_to(&party, &[&relay]);
+        provisioned(&party).await;
+        foreground_pass(&party, &state).await;
+        let replaced = || party.host.take_key_package_replaced();
+        assert_eq!(replaced(), Some(Replacement::Unconsumed), "premise");
+        let drive = party.host.drive().await.expect("a hold");
+        let current = drive.package_before_pass();
+        assert!(current.as_ref().is_ok_and(Option::is_some), "premise");
+        drive.note_pass_replaced(current);
+        assert_eq!(replaced(), None, "the package already current");
+        let unread = cgka_traits::storage::StorageError::Backend("unread".to_owned());
+        drive.note_pass_replaced(Err(cgka_traits::EngineError::Storage(unread).into()));
+        assert_eq!(replaced(), None, "unread before the pass");
+        drive.note_pass_replaced(Ok(None));
+        drop(drive);
+        assert_eq!(
+            replaced(),
+            Some(Replacement::Unconsumed),
+            "premise: a first"
+        );
     }
 
     /// Of the replacements nobody asked about in between, an unconsumed one

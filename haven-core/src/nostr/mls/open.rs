@@ -1940,6 +1940,13 @@ mod tests {
             ),
         ] {
             let up = upgraded(store);
+            // Unrouted: the open could not read the circle's routing component.
+            let routing = up.host.routing();
+            for held in marmot_session::TransportRoutingPolicy::group_subscriptions(routing) {
+                if held.group_id == up.circle {
+                    routing.set_circle(held.transport_group_id, None);
+                }
+            }
             assert!(!up.host.open_pass_unfinished(), "{store}");
             assert!(records_left(up.host.store()).is_empty(), "{store}");
             assert_eq!(up.notes.peek(&up.circle), told, "{store}");
