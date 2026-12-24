@@ -9,13 +9,17 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashSet};
+use std::future::Future;
 use std::net::IpAddr;
+use std::pin::Pin;
 use std::sync::Arc;
 #[cfg(debug_assertions)]
 use std::sync::OnceLock;
 use std::time::Duration;
 
 use cgka_traits::app_components::{is_loopback_host, is_public_ip};
+use cgka_traits::engine::KeyPackage;
+use cgka_traits::TransportEndpoint;
 use futures::StreamExt;
 use nostr::message::MachineReadablePrefix;
 #[cfg(debug_assertions)]
@@ -36,10 +40,10 @@ use url::Host;
 use super::clock_skew;
 use super::discovery::discovery_relays;
 use super::error::{InvalidUrlReason, RelayError, RelayResult};
-use super::fanout;
+use super::fanout::{InboxLookup, MemberFound, ReinviteLookup};
 use super::identity::{with_identity_relay, AuthTracker, AuthVerdict, AUTH_WAIT};
 use super::maintenance::key_package::{
-    is_pre_migration_key_package_of, kp_event_d_tag, KeyPackageCandidate,
+    is_pre_migration_key_package_of, key_package_from_event, kp_event_d_tag, KeyPackageCandidate,
 };
 use super::nip42::Nip42Signer;
 use super::types::{PublishResult, RelayConnectionStatus, RelayFetchOutcome, RelayStatus};
@@ -736,9 +740,10 @@ impl RelayManager {
     }
 
     /// Refuses an event that has a durable fanout row: the runtime's
-    /// transport is its only sender on any publish pool ([`fanout::is_owned`]).
+    /// transport is its only sender on any publish pool
+    /// ([`owns_event`](crate::nostr::mls::owns_event)).
     fn refuse_fanout_owned(event: &Event) -> RelayResult<()> {
-        if fanout::is_owned(&event.id) {
+        if crate::nostr::mls::owns_event(&event.id, event.kind) {
             return Err(RelayError::FanoutOwned);
         }
         Ok(())
@@ -2509,6 +2514,94 @@ fn answered_whole(answers: &[RelayFetchOutcome]) -> bool {
             .all(|answer| answer.drained || !answer.responded)
 }
 
+impl RelayManager {
+    /// The inbox relays Haven may dial that `recipient`'s newest kind 10050
+    /// read from `relays` lists ([`Self::extract_relay_tag_urls`]), empty when
+    /// it lists none or no relay serves one; `None` for a `recipient` that
+    /// does not parse, or unless the read was whole ([`answered_whole`]).
+    /// Asked on a client of its own, shut down before this returns.
+    async fn inbox_lookup_on(
+        relays: &[String],
+        recipient: &str,
+        req_timeout: Duration,
+    ) -> Option<Vec<String>> {
+        let account = PublicKey::parse(recipient).ok()?;
+        let filter = Filter::new()
+            .kind(Kind::InboxRelays)
+            .author(account)
+            .limit(1);
+        let lookup = Self::new();
+        let answers = lookup
+            .fetch_events_per_relay_within(filter, relays, req_timeout)
+            .await;
+        lookup.shutdown().await;
+        let answers = answers.ok().filter(|answers| answered_whole(answers))?;
+        Some(
+            Self::newest_authored(all_events(&answers), &account, Kind::InboxRelays, |_| true)
+                .map_or_else(Vec::new, |list| Self::extract_relay_tag_urls(&list.tags)),
+        )
+    }
+
+    /// What a re-invite may take of `found`: a package `admit` admits, and the
+    /// inbox relays it found. The lookup does not say whether its 10050 read
+    /// was whole, so an empty list is read again from `discovery` before it
+    /// stands as one that lists none.
+    async fn reinvite_member(
+        found: MemberLookup,
+        admit: &KeyPackageAdmissionRule,
+        invitee: &str,
+        discovery: &[String],
+        req_timeout: Duration,
+    ) -> Option<(KeyPackage, Vec<String>)> {
+        let MemberLookup::Found(member) = found else {
+            return None;
+        };
+        let package = key_package_from_event(&member.key_package_event).ok()?;
+        if !admit.admits(&package) {
+            return None;
+        }
+        let inbox = if member.inbox_relays.is_empty() {
+            Self::inbox_lookup_on(discovery, invitee, req_timeout).await?
+        } else {
+            member.inbox_relays
+        };
+        Some((package, inbox))
+    }
+}
+
+fn endpoints(relays: Vec<String>) -> Vec<TransportEndpoint> {
+    relays.into_iter().map(TransportEndpoint).collect()
+}
+
+impl ReinviteLookup for RelayManager {
+    fn member<'a>(
+        &'a self,
+        invitee: &'a str,
+        admit: &'a KeyPackageAdmissionRule,
+    ) -> MemberFound<'a> {
+        Box::pin(async move {
+            let found = Self::lookup_member_for_invite(invitee, admit).await.ok()?;
+            let (package, inbox) =
+                Self::reinvite_member(found, admit, invitee, &discovery_relays(), DEFAULT_TIMEOUT)
+                    .await?;
+            Some((package, endpoints(inbox)))
+        })
+    }
+}
+
+impl InboxLookup for RelayManager {
+    fn inbox<'a>(
+        &'a self,
+        recipient: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Option<Vec<TransportEndpoint>>> + Send + 'a>> {
+        Box::pin(async move {
+            Self::inbox_lookup_on(&discovery_relays(), recipient, DEFAULT_TIMEOUT)
+                .await
+                .map(endpoints)
+        })
+    }
+}
+
 /// An authenticating page read's one second chance after `auth-required:`.
 #[derive(Default)]
 struct SecondChance {
@@ -2697,10 +2790,10 @@ mod tests {
     use nostr_sdk::prelude::NotificationStream;
 
     use super::*;
-    use crate::nostr::mls::SessionManager;
+    use crate::nostr::mls::SessionHost;
     use crate::nostr::KIND_GROUP_MESSAGE;
     use crate::relay::recording_front::{Gate, RecordingFront};
-    use crate::relay::scripted_relay::{ScriptedRelay, Verdict};
+    use crate::relay::scripted_relay::{Frame, ScriptedRelay, Verdict};
 
     /// What a local relay's policy hands back.
     type PolicyFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
@@ -3895,9 +3988,14 @@ mod tests {
     /// own session minted, tagged by the production builder.
     async fn published_key_package(keys: &nostr::prelude::Keys, d: &str) -> Event {
         let dir = tempfile::TempDir::new().expect("temp dir");
-        let session = SessionManager::new_unencrypted(dir.path(), keys).expect("session");
+        let host = SessionHost::open_unencrypted(
+            dir.path(),
+            keys,
+            RelayManager::new().publish_client().clone(),
+        )
+        .unwrap_or_else(|_| panic!("a session opens"));
         crate::relay::maintenance::build_kp_maintenance_events(
-            &session,
+            &host,
             keys,
             &["wss://own.example.com".to_string()],
             Some(d),
@@ -4645,6 +4743,270 @@ mod tests {
              second event: the witness no longer sees what \
              `publish_relay_options` turns off",
         );
+    }
+
+    // ---- the fanout's lookups --------------------------------------------------
+
+    /// `keys`'s kind-10050 inbox list naming `relays`.
+    fn inbox_list(keys: &nostr::prelude::Keys, relays: &[&str]) -> Event {
+        nostr::prelude::EventBuilder::new(Kind::InboxRelays, "")
+            .tags(
+                relays
+                    .iter()
+                    .map(|relay| nostr::prelude::Tag::parse(["relay", relay]).expect("a tag")),
+            )
+            .finalize(keys)
+            .expect("sign")
+    }
+
+    fn asks_inbox(filter: &Filter) -> bool {
+        filter
+            .kinds
+            .as_ref()
+            .is_some_and(|kinds| kinds.contains(&Kind::InboxRelays))
+    }
+
+    /// A relay that serves `keys`'s inbox list naming `relays`, then `EOSE`.
+    fn serving_inbox(keys: &nostr::prelude::Keys, relays: &[&str]) -> ScriptedRelay {
+        let relay = ScriptedRelay::start();
+        relay.answer(
+            asks_inbox,
+            vec![Frame::Event(inbox_list(keys, relays)), Frame::Eose],
+        );
+        relay
+    }
+
+    /// A relay that ends the inbox REQ with `CLOSED`, never saying it sent all.
+    fn closing_inbox() -> ScriptedRelay {
+        let relay = ScriptedRelay::start();
+        relay.answer(asks_inbox, vec![Frame::Closed("error: not now".to_owned())]);
+        relay
+    }
+
+    /// The inbox lookup a Welcome with no route waits on (Security Rule 16):
+    /// a listed relay Haven may not dial never comes back, so a list of only
+    /// such entries answers "lists none" rather than handing one on; and a read
+    /// that was not whole answers nothing, so an unread list never stands as
+    /// an empty one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_inbox_lookup_answers_some_empty_when_no_listed_relay_is_dialable_and_none_when_unread(
+    ) {
+        let keys = nostr::prelude::Keys::generate();
+        let recipient = keys.public_key().to_hex();
+        let budget = wait_budget(10);
+        let on = |relays: &[&ScriptedRelay]| -> Vec<String> {
+            relays.iter().map(|relay| relay.url().to_owned()).collect()
+        };
+
+        let undialable = serving_inbox(
+            &keys,
+            &[
+                "ws://inbox.example",
+                "https://inbox.example",
+                "wss://localhost",
+                "wss://127.0.0.1",
+                "wss://10.0.0.7",
+                "wss://[::1]",
+            ],
+        );
+        assert_eq!(
+            RelayManager::inbox_lookup_on(&on(&[&undialable]), &recipient, budget).await,
+            Some(Vec::new()),
+            "a listed relay Haven may not dial was handed on",
+        );
+
+        let bare = ScriptedRelay::start();
+        assert_eq!(
+            RelayManager::inbox_lookup_on(&on(&[&bare]), &recipient, budget).await,
+            Some(Vec::new()),
+            "a whole read that served no list lists none",
+        );
+
+        let listed: Vec<String> = (0..20).map(|n| format!("wss://inbox{n}.example")).collect();
+        let mut named: Vec<&str> = vec!["wss://10.0.0.7"];
+        named.extend(listed.iter().map(String::as_str));
+        let serving = serving_inbox(&keys, &named);
+        assert_eq!(
+            RelayManager::inbox_lookup_on(&on(&[&serving]), &recipient, budget).await,
+            Some(listed[..MAX_FOREIGN_LIST_RELAYS].to_vec()),
+            "the dialable entries, in order and capped",
+        );
+        let other = nostr::prelude::Keys::generate();
+        let foreign = serving_inbox(&other, &["wss://inbox.example"]);
+        assert_eq!(
+            RelayManager::inbox_lookup_on(&on(&[&foreign]), &recipient, budget).await,
+            Some(Vec::new()),
+            "another account's list was read as the recipient's",
+        );
+
+        let closing = closing_inbox();
+        assert_eq!(
+            RelayManager::inbox_lookup_on(&on(&[&closing]), &recipient, budget).await,
+            None,
+            "a relay that never finished answered for the list",
+        );
+        assert_eq!(
+            RelayManager::inbox_lookup_on(&on(&[&serving, &closing]), &recipient, budget).await,
+            None,
+            "a relay that connected and stopped short may hold a newer list",
+        );
+        // Still bound, and never ends its answer: only the read's own bound
+        // stops it, and at zero that is immediate.
+        let (_never_opened, held) = tokio::sync::watch::channel(false);
+        let holding = ScriptedRelay::start();
+        holding.answer(asks_inbox, vec![Frame::Hold(held)]);
+        assert_eq!(
+            RelayManager::inbox_lookup_on(&on(&[&holding]), &recipient, Duration::ZERO).await,
+            None,
+            "no relay answered",
+        );
+        assert_eq!(
+            RelayManager::inbox_lookup_on(&on(&[&serving]), "not an account", budget).await,
+            None,
+        );
+    }
+
+    /// A circle's admission rule, the account `keys` it may invite, and a
+    /// package of that account's it admits.
+    async fn reinvite_fixture() -> (KeyPackageAdmissionRule, nostr::prelude::Keys, Event) {
+        use crate::nostr::mls::host_tests::{circle_request, Party};
+
+        let founder = Party::open();
+        let admit = KeyPackageAdmissionRule(
+            founder
+                .host
+                .reading()
+                .await
+                .create_key_package_requirements(&circle_request(
+                    &[TransportEndpoint("wss://relay.example".to_owned())],
+                    vec![],
+                ))
+                .unwrap_or_else(|_| panic!("the rule for a new circle")),
+        );
+        let keys = nostr::prelude::Keys::generate();
+        let event = published_key_package(&keys, &slot(1)).await;
+        (admit, keys, event)
+    }
+
+    /// A found member whose package is `event` and whose lookup read `inbox`.
+    fn found_member(event: &Event, inbox: &[&str]) -> MemberLookup {
+        MemberLookup::Found(Box::new(MemberKeyPackage {
+            key_package_event: event.clone(),
+            inbox_relays: inbox.iter().map(|relay| (*relay).to_owned()).collect(),
+            nip65_relays: Vec::new(),
+            nip65_write_relays: Vec::new(),
+        }))
+    }
+
+    /// The re-invite lookup: a member whose lookup could not finish, or that
+    /// has no package, gives the re-invite nothing, and a package the circle
+    /// does not admit is never handed on.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_reinvite_lookup_returns_none_for_an_incomplete_member() {
+        use base64::Engine as _;
+
+        let (admit, keys, event) = reinvite_fixture().await;
+        let account = keys.public_key().to_hex();
+        let budget = wait_budget(10);
+        let nowhere: [String; 0] = [];
+
+        for unfound in [MemberLookup::Incomplete, MemberLookup::NotFound] {
+            assert!(
+                RelayManager::reinvite_member(unfound, &admit, &account, &nowhere, budget)
+                    .await
+                    .is_none(),
+                "a member the lookup did not find was handed on",
+            );
+        }
+
+        let (package, inbox) = RelayManager::reinvite_member(
+            found_member(&event, &["wss://inbox.example"]),
+            &admit,
+            &account,
+            &nowhere,
+            budget,
+        )
+        .await
+        .expect("a package the circle admits");
+        assert_eq!(inbox, ["wss://inbox.example"]);
+        assert_eq!(
+            package.bytes,
+            key_package_from_event(&event).expect("decodes").bytes
+        );
+        assert!(
+            package.source.map(|source| source.event_id)
+                == Some(cgka_traits::MessageId::new(event.id.to_bytes().to_vec())),
+            "the package does not name the event its Welcome cites",
+        );
+
+        for content in [
+            "not base64".to_owned(),
+            base64::engine::general_purpose::STANDARD.encode(b"no key package"),
+        ] {
+            let refused = nostr::prelude::EventBuilder::new(event.kind, content)
+                .tags(event.tags.clone())
+                .finalize(&keys)
+                .expect("sign");
+            assert!(
+                RelayManager::reinvite_member(
+                    found_member(&refused, &["wss://inbox.example"]),
+                    &admit,
+                    &account,
+                    &nowhere,
+                    budget,
+                )
+                .await
+                .is_none(),
+                "a package the circle does not admit was handed on",
+            );
+        }
+    }
+
+    /// The lookup does not say whether its inbox read was whole, so an empty
+    /// list is read again: only a whole read stands as one that lists none,
+    /// and what it lists passes the same filter.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_empty_inbox_list_is_read_again_before_the_reinvite_takes_it() {
+        let (admit, keys, event) = reinvite_fixture().await;
+        let account = keys.public_key().to_hex();
+        let budget = wait_budget(10);
+        let reread = |relay: &ScriptedRelay| vec![relay.url().to_owned()];
+
+        let closing = closing_inbox();
+        assert!(
+            RelayManager::reinvite_member(
+                found_member(&event, &[]),
+                &admit,
+                &account,
+                &reread(&closing),
+                budget,
+            )
+            .await
+            .is_none(),
+            "an unread inbox list stood as one that lists none",
+        );
+        let bare = ScriptedRelay::start();
+        let (_, inbox) = RelayManager::reinvite_member(
+            found_member(&event, &[]),
+            &admit,
+            &account,
+            &reread(&bare),
+            budget,
+        )
+        .await
+        .expect("a whole read");
+        assert!(inbox.is_empty(), "a whole read that served no list");
+        let serving = serving_inbox(&keys, &["wss://inbox.example", "wss://10.0.0.7"]);
+        let (_, inbox) = RelayManager::reinvite_member(
+            found_member(&event, &[]),
+            &admit,
+            &account,
+            &reread(&serving),
+            budget,
+        )
+        .await
+        .expect("a whole read");
+        assert_eq!(inbox, ["wss://inbox.example"]);
     }
 
     // ---- what the runtime's transport is handed ------------------------------
@@ -6153,11 +6515,26 @@ mod tests {
     /// and the same event is taken once nothing owns it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn every_publish_entry_refuses_a_fanout_owned_event_and_dials_nothing() {
+        use cgka_traits::storage::OutboundFanoutStorage;
+
+        use crate::nostr::mls::host_tests::{found, row_for, Party};
+        use crate::relay::fanout::DriveMode;
+
         let relay = ScriptedRelay::start();
         let relays = [relay.url().to_string()];
         let manager = RelayManager::new();
-        let owned = throwaway_note("a fanout record owns this");
-        fanout::own(&cgka_traits::MessageId::new(owned.id.as_bytes().to_vec()));
+        // A row's event is a group message; a session of this process holds
+        // the row, founded on a relay of its own.
+        let owned = nostr::prelude::EventBuilder::new(Kind::MlsGroupMessage, "owned")
+            .finalize(&nostr::prelude::Keys::generate())
+            .expect("sign");
+        let holder = Party::open();
+        let circle = found(&holder, &[&ScriptedRelay::start()], vec![]).await;
+        holder
+            .host
+            .store()
+            .put_outbound_fanout(&row_for(&circle, owned.id.to_bytes(), 9))
+            .unwrap_or_else(|_| panic!("a row is stored"));
 
         let refusals = [
             manager.publish_event(&owned, &relays).await.err(),
@@ -6171,7 +6548,18 @@ mod tests {
                 .publish_event_background(owned.clone(), &relays)
                 .err(),
         ];
-        fanout::disown_for_test(&owned.id);
+        {
+            let _hold = holder
+                .host
+                .receive(DriveMode::FinishOnly)
+                .await
+                .unwrap_or_else(|_| panic!("a hold"));
+            holder
+                .host
+                .store()
+                .delete_outbound_fanout(&cgka_traits::MessageId::new(owned.id.to_bytes().to_vec()))
+                .unwrap_or_else(|_| panic!("the row is deleted"));
+        }
         for (entry, refusal) in refusals.iter().enumerate() {
             assert!(
                 matches!(refusal, Some(RelayError::FanoutOwned)),
