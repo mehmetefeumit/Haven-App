@@ -258,7 +258,8 @@ jobs:
       # The lock the build below is held to must be what this tree resolves to
       # afresh: a stale one pins a dependency down and the release ships it
       # (scripts/ci/gradle_lock.sh). Online, through the classified retry with
-      # the deps job's budget; a mismatch uploads the fresh lock. No step cap,
+      # a 900 s budget of its own, so the one the provisioning below reads is
+      # not spent here; a mismatch uploads the fresh lock. No step cap,
       # as no step of this job has one: a cap needs a job cap above it
       # (check_e2e_step_timeout_ordering.sh C3), and this job has never had one.
       - name: Check the Gradle lockfile is fresh

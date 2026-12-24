@@ -29,7 +29,8 @@
 #
 # `--commit` puts the re-locked files on the branch through the REST API (these,
 # and haven/android/app/gradle.lockfile, which the same workflow re-writes with
-# scripts/ci/gradle_lock.sh), as one commit on the exact head that was
+# scripts/ci/gradle_lock.sh in a job of its own, each job's files held to what
+# that job writes), as one commit on the exact head that was
 # re-locked: no checkout, no cargo and no Gradle beside the write token, a ref
 # update GitHub refuses unless it fast-forwards, and, made by an app with no
 # author given, a commit GitHub signs. Its message
@@ -39,9 +40,12 @@
 # Usage:
 #   bash scripts/ci/sync_cargo_lockfiles.sh              re-lock the repository
 #   GH_TOKEN=… GITHUB_REPOSITORY=owner/name HEAD_SHA=… HEAD_REF=… \
-#     bash scripts/ci/sync_cargo_lockfiles.sh --commit <dir>
-#                                                        commit <dir>'s files,
-#                                                        each at its path
+#     bash scripts/ci/sync_cargo_lockfiles.sh --commit [--cargo <dir>] [--gradle <dir>]
+#                                                        commit the Cargo job's
+#                                                        <dir> (Cargo.lock files,
+#                                                        each at its path) and
+#                                                        the Gradle job's <dir>
+#                                                        (one gradle.lockfile)
 #   bash scripts/ci/sync_cargo_lockfiles.sh --self-test  hermetic fixtures
 #
 # Exit: 0 every root agrees with its manifests (each lockfile it changed is
@@ -128,27 +132,57 @@ run_sync() {
   fi
 }
 
-commit_relocked() { # <dir>
-  local dir="$1" repo="${GITHUB_REPOSITORY:?}" head="${HEAD_SHA:?}" ref="${HEAD_REF:?}"
-  local -a files=()
-  [[ -d "${dir}" ]] || { echo "ERROR: ${dir} is not a directory" >&2; return 2; }
-  mapfile -t files < <(cd "${dir}" && find . -type f -printf '%P\n' | LC_ALL=C sort)
-  (( ${#files[@]} > 0 )) || { echo "ERROR: ${dir} holds no file" >&2; return 2; }
+readonly GRADLE_LOCK="haven/android/app/gradle.lockfile"
 
-  # Only a Cargo.lock, or the one Gradle lockfile, that the head already
-  # tracks: the write token never carries a path the re-lock did not own.
-  local f
+# commit_relocked [--cargo <dir>] [--gradle <dir>]. Each directory is one
+# producer's, and is held to what that producer writes: the Cargo job's to
+# Cargo.lock paths, the Gradle job's, which runs a bump's own build code, to
+# exactly one file, `gradle.lockfile`, committed at ${GRADLE_LOCK} whatever
+# that job wrote. Either way, only a path the head already tracks: the write
+# token never carries a path the re-lock did not own.
+commit_relocked() {
+  local repo="${GITHUB_REPOSITORY:?}" head="${HEAD_SHA:?}" ref="${HEAD_REF:?}" cargo="" gradle=""
+  while (( $# )); do
+    case "$1" in
+      --cargo) [[ $# -ge 2 && -z "${cargo}" ]] || { echo "usage: --commit [--cargo <dir>] [--gradle <dir>]" >&2; return 2; }; cargo="$2"; shift 2 ;;
+      --gradle) [[ $# -ge 2 && -z "${gradle}" ]] || { echo "usage: --commit [--cargo <dir>] [--gradle <dir>]" >&2; return 2; }; gradle="$2"; shift 2 ;;
+      *) echo "usage: --commit [--cargo <dir>] [--gradle <dir>]" >&2; return 2 ;;
+    esac
+  done
+  [[ -n "${cargo}${gradle}" ]] || { echo "usage: --commit [--cargo <dir>] [--gradle <dir>]" >&2; return 2; }
+
+  local -a files=() sources=() found=()
+  local f d
+  for d in "${cargo}" "${gradle}"; do
+    [[ -z "${d}" || -d "${d}" ]] || { echo "ERROR: ${d} is not a directory" >&2; return 2; }
+  done
+  if [[ -n "${cargo}" ]]; then
+    mapfile -t found < <(cd "${cargo}" && find . ! -type d -printf '%P\n' | LC_ALL=C sort)
+    (( ${#found[@]} > 0 )) || { echo "ERROR: ${cargo} holds no file" >&2; return 2; }
+    for f in "${found[@]}"; do
+      [[ "${f}" =~ ^([A-Za-z0-9_-][A-Za-z0-9._-]*/)*Cargo\.lock$ && -f "${cargo}/${f}" && ! -L "${cargo}/${f}" ]] \
+        || { echo "FAIL: the Cargo re-lock staged ${f}, which is not a Cargo.lock; nothing was committed." >&2; return 1; }
+      files+=("${f}"); sources+=("${cargo}/${f}")
+    done
+  fi
+  if [[ -n "${gradle}" ]]; then
+    mapfile -t found < <(cd "${gradle}" && find . ! -type d -printf '%P\n' | LC_ALL=C sort)
+    [[ "${#found[@]}" -eq 1 && "${found[0]}" == gradle.lockfile && -f "${gradle}/gradle.lockfile" && ! -L "${gradle}/gradle.lockfile" ]] \
+      || { echo "FAIL: the Gradle re-lock staged $(printf '%s ' "${found[@]}")rather than exactly gradle.lockfile; nothing was committed." >&2; return 1; }
+    files+=("${GRADLE_LOCK}"); sources+=("${gradle}/gradle.lockfile")
+  fi
+
   for f in "${files[@]}"; do
-    if [[ ! "${f}" =~ ^([A-Za-z0-9_-][A-Za-z0-9._-]*/)*Cargo\.lock$ && "${f}" != haven/android/app/gradle.lockfile ]] \
-       || [[ "$(gh api "repos/${repo}/contents/${f}?ref=${head}" --jq .type)" != file ]]; then
-      echo "FAIL: ${f} is not a lockfile the re-lock owns that ${head} tracks; nothing was committed." >&2
+    if [[ "$(gh api "repos/${repo}/contents/${f}?ref=${head}" --jq .type)" != file ]]; then
+      echo "FAIL: ${f} is not a lockfile that ${head} tracks; nothing was committed." >&2
       return 1
     fi
   done
 
-  local entries='[]' blob tree commit
-  for f in "${files[@]}"; do
-    blob="$(jq -n --rawfile c "${dir}/${f}" '{content: $c, encoding: "utf-8"}' \
+  local entries='[]' blob tree commit i
+  for i in "${!files[@]}"; do
+    f="${files[i]}"
+    blob="$(jq -n --rawfile c "${sources[i]}" '{content: $c, encoding: "utf-8"}' \
               | gh api "repos/${repo}/git/blobs" --input - --jq .sha)"
     entries="$(jq -c --arg p "${f}" --arg s "${blob}" '. + [{path: $p, mode: "100644", type: "blob", sha: $s}]' <<<"${entries}")"
   done
@@ -313,47 +347,84 @@ case "$*" in
 esac
 STUB
   chmod +x "${tmp}/bin/gh"
-  _commit_case() { # <case> <tracked paths> <staged path>...
-    local c="${tmp}/commit-$1" tracked="$2" p; shift 2
-    mkdir -p "${c}/staged"
+  # _commit_case <case> <tracked paths> <Cargo job's staged paths|-> <Gradle job's staged paths|->
+  # — each producer's files staged in a directory of its own, as the commit
+  # job downloads them, and passed as --cargo / --gradle when given.
+  _commit_case() {
+    local c="${tmp}/commit-$1" tracked="$2" cargo="$3" gradle="$4" p
+    local -a args=()
+    mkdir -p "${c}"
     tr ' ' '\n' <<<"${tracked}" >"${c}/tracked"
-    for p in "$@"; do mkdir -p "$(dirname "${c}/staged/${p}")"; printf 'lock of %s\n' "${p}" >"${c}/staged/${p}"; done
+    if [[ "${cargo}" != - ]]; then
+      mkdir -p "${c}/cargo"; args+=(--cargo "${c}/cargo")
+      for p in ${cargo}; do mkdir -p "$(dirname "${c}/cargo/${p}")"; printf 'lock of %s\n' "${p}" >"${c}/cargo/${p}"; done
+    fi
+    if [[ "${gradle}" != - ]]; then
+      mkdir -p "${c}/gradle"; args+=(--gradle "${c}/gradle")
+      for p in ${gradle}; do mkdir -p "$(dirname "${c}/gradle/${p}")"; printf 'gradle job wrote %s\n' "${p}" >"${c}/gradle/${p}"; done
+    fi
     : >"${c}/log"
     PATH="${tmp}/bin:${PATH}" GH_STUB_LOG="${c}/log" GH_STUB_TRACKED="${c}/tracked" \
       GITHUB_REPOSITORY=o/r HEAD_SHA=head0 HEAD_REF=dependabot/cargo/x \
-      bash "${BASH_SOURCE[0]}" --commit "${c}/staged" >"${c}/out" 2>"${c}/err"
+      bash "${BASH_SOURCE[0]}" --commit "${args[@]}" >"${c}/out" 2>"${c}/err"
   }
+  _nothing_called() { [[ ! -s "${tmp}/commit-$1/log" ]]; }
 
   rc=0; _commit_case ok 'app/Cargo.lock haven/android/app/gradle.lockfile tooling/x/Cargo.lock' \
-    app/Cargo.lock haven/android/app/gradle.lockfile tooling/x/Cargo.lock || rc=$?
+    'app/Cargo.lock tooling/x/Cargo.lock' gradle.lockfile || rc=$?
   t="${tmp}/commit-ok/log"
   ok=0
   [[ "${rc}" -eq 0 ]] \
     && [[ "$(jq -r .content "${t}.blob.1")" == 'lock of app/Cargo.lock' ]] \
-    && [[ "$(jq -r .content "${t}.blob.2")" == 'lock of haven/android/app/gradle.lockfile' ]] \
-    && [[ "$(jq -r .content "${t}.blob.3")" == 'lock of tooling/x/Cargo.lock' ]] \
+    && [[ "$(jq -r .content "${t}.blob.2")" == 'lock of tooling/x/Cargo.lock' ]] \
+    && [[ "$(jq -r .content "${t}.blob.3")" == 'gradle job wrote gradle.lockfile' ]] \
     && [[ "$(jq -c '[.base_tree, (.tree | map([.path, .mode, .type, .sha]))]' "${t}.tree")" \
-          == '["basetree",[["app/Cargo.lock","100644","blob","blob1"],["haven/android/app/gradle.lockfile","100644","blob","blob2"],["tooling/x/Cargo.lock","100644","blob","blob3"]]]' ]] \
+          == '["basetree",[["app/Cargo.lock","100644","blob","blob1"],["tooling/x/Cargo.lock","100644","blob","blob2"],["haven/android/app/gradle.lockfile","100644","blob","blob3"]]]' ]] \
     && [[ "$(jq -c '[.tree, .parents, has("author"), has("committer")]' "${t}.commit")" == '["newtree",["head0"],false,false]' ]] \
     && jq -r .message "${t}.commit" | head -n 1 | grep -qF '[dependabot skip]' \
     && [[ "$(jq -c . "${t}.ref")" == '{"sha":"newcommit","force":false}' ]] || ok=1
-  _verdict "--commit makes one unauthored commit on the head, Cargo and Gradle lockfiles alike, fast-forward only, with [dependabot skip]" "${ok}"
+  _verdict "--commit makes one unauthored commit on the head of both jobs' lockfiles, the Gradle one at the app's path, fast-forward only, with [dependabot skip]" "${ok}"
 
-  rc=0; _commit_case untracked 'app/Cargo.lock' app/Cargo.lock other/Cargo.lock || rc=$?
+  rc=0; _commit_case gradleonly 'haven/android/app/gradle.lockfile' - gradle.lockfile || rc=$?
+  ok=0; [[ "${rc}" -eq 0 ]] && [[ "$(jq -c '[.tree | map(.path)]' "${tmp}/commit-gradleonly/log.tree")" == '[["haven/android/app/gradle.lockfile"]]' ]] || ok=1
+  _verdict "--commit takes the Gradle job's lockfile alone" "${ok}"
+
+  rc=0; _commit_case untracked 'app/Cargo.lock' 'app/Cargo.lock other/Cargo.lock' - || rc=$?
   ok=0; [[ "${rc}" -eq 1 ]] && ! grep -q '/git/' "${tmp}/commit-untracked/log" || ok=1
   _verdict "--commit writes nothing when a staged Cargo.lock is not tracked at the head" "${ok}"
 
-  rc=0; _commit_case foreign '.github/workflows/ci.yml app/Cargo.lock' .github/workflows/ci.yml app/Cargo.lock || rc=$?
-  ok=0; [[ "${rc}" -eq 1 && ! -s "${tmp}/commit-foreign/log" ]] || ok=1
-  _verdict "--commit writes nothing when a staged file is not a Cargo.lock" "${ok}"
+  rc=0; _commit_case foreign '.github/workflows/ci.yml app/Cargo.lock' '.github/workflows/ci.yml app/Cargo.lock' - || rc=$?
+  ok=0; [[ "${rc}" -eq 1 ]] && _nothing_called foreign || ok=1
+  _verdict "--commit writes nothing when the Cargo job staged a file that is not a Cargo.lock" "${ok}"
 
-  # Only the app's Gradle lockfile: another one the head tracks is no file the
-  # re-lock writes.
-  rc=0; _commit_case gradle 'haven/android/gradle.lockfile app/Cargo.lock' haven/android/gradle.lockfile app/Cargo.lock || rc=$?
-  ok=0; [[ "${rc}" -eq 1 ]] && ! grep -q '/git/' "${tmp}/commit-gradle/log" || ok=1
-  _verdict "--commit writes nothing when a staged Gradle lockfile is not the app's" "${ok}"
+  # The Gradle job runs the bump's build code, so what it stages is held to
+  # its one file: a Cargo.lock it planted, even one the head tracks, or a
+  # second file beside its lockfile, commits nothing.
+  rc=0; _commit_case planted 'haven-core/Cargo.lock haven/android/app/gradle.lockfile' - 'gradle.lockfile haven-core/Cargo.lock' || rc=$?
+  ok=0; [[ "${rc}" -eq 1 ]] && _nothing_called planted || ok=1
+  _verdict "--commit writes nothing when the Gradle job staged a Cargo.lock beside its lockfile" "${ok}"
+  rc=0; _commit_case plantedalone 'haven-core/Cargo.lock' - haven-core/Cargo.lock || rc=$?
+  ok=0; [[ "${rc}" -eq 1 ]] && _nothing_called plantedalone || ok=1
+  _verdict "--commit writes nothing when the Gradle job staged a Cargo.lock in place of its lockfile" "${ok}"
+  rc=0; _commit_case gradlepath 'haven/android/app/gradle.lockfile' - haven/android/app/gradle.lockfile || rc=$?
+  ok=0; [[ "${rc}" -eq 1 ]] && _nothing_called gradlepath || ok=1
+  _verdict "--commit writes nothing when the Gradle job staged anything but its one gradle.lockfile" "${ok}"
+  rc=0; _commit_case cargogradle 'haven/android/app/gradle.lockfile' haven/android/app/gradle.lockfile - || rc=$?
+  ok=0; [[ "${rc}" -eq 1 ]] && _nothing_called cargogradle || ok=1
+  _verdict "--commit writes nothing when the Cargo job staged the Gradle lockfile" "${ok}"
+  mkdir -p "${tmp}/commit-link/gradle"; printf 'haven/android/app/gradle.lockfile\n' >"${tmp}/commit-link/tracked"
+  printf 'not a lockfile\n' >"${tmp}/commit-link/target"; ln -s "${tmp}/commit-link/target" "${tmp}/commit-link/gradle/gradle.lockfile"
+  : >"${tmp}/commit-link/log"
+  rc=0; PATH="${tmp}/bin:${PATH}" GH_STUB_LOG="${tmp}/commit-link/log" GH_STUB_TRACKED="${tmp}/commit-link/tracked" \
+    GITHUB_REPOSITORY=o/r HEAD_SHA=head0 HEAD_REF=dependabot/cargo/x \
+    bash "${BASH_SOURCE[0]}" --commit --gradle "${tmp}/commit-link/gradle" >/dev/null 2>&1 || rc=$?
+  ok=0; [[ "${rc}" -eq 1 ]] && _nothing_called link || ok=1
+  _verdict "--commit writes nothing when the Gradle job's lockfile is a link" "${ok}"
+  rc=0; _commit_case none 'app/Cargo.lock' - - || rc=$?
+  ok=0; [[ "${rc}" -eq 2 ]] && _nothing_called none || ok=1
+  _verdict "--commit with neither job's directory is a usage error" "${ok}"
 
-  rc=0; GH_STUB_PATCH_RC=1 _commit_case moved 'app/Cargo.lock' app/Cargo.lock || rc=$?
+  rc=0; GH_STUB_PATCH_RC=1 _commit_case moved 'app/Cargo.lock' app/Cargo.lock - || rc=$?
   ok=0; [[ "${rc}" -eq 1 ]] && grep -qF 'moved past the re-locked head' "${tmp}/commit-moved/err" || ok=1
   _verdict "--commit fails when the branch no longer fast-forwards" "${ok}"
 
@@ -363,7 +434,7 @@ STUB
 
 case "${1:-}" in
   --self-test) self_test ;;
-  --commit) [[ $# -eq 2 ]] || { echo "usage: $0 --commit <dir>" >&2; exit 2; }; commit_relocked "$2" ;;
+  --commit) shift; commit_relocked "$@" ;;
   '') run_sync ;;
   *) echo "usage: $0 [--commit <dir> | --self-test]" >&2; exit 2 ;;
 esac

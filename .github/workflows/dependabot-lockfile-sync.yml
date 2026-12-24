@@ -15,11 +15,18 @@
 # android-gradle-deps.yml then refuses. `resolve-gradle` re-writes it with
 # scripts/ci/gradle_lock.sh, under the pinned Flutter.
 #
-# Three jobs, so neither cargo nor Gradle runs beside a write credential. The
-# two `resolve` jobs re-lock with a read-only token and no secret, and hand the
-# changed lockfiles on as artifacts; `commit` mints a token for the
-# lockfile-sync GitHub App, and with no checkout of anything but scripts/ci, no
-# cargo and no Gradle, commits them through the REST API.
+# Neither cargo nor Gradle runs beside a write credential. The two `resolve`
+# jobs re-lock with a read-only token and no secret, and hand the changed
+# lockfiles on as artifacts; `commit` mints a token for the lockfile-sync
+# GitHub App, and with no checkout of anything but scripts/ci, no cargo and no
+# Gradle, commits them through the REST API. `resolve-gradle` runs the bump's
+# own build code, so it hands on one file, and `commit` takes each job's
+# artifact by name into a directory of its own and holds it to what that job
+# writes (sync_cargo_lockfiles.sh --commit): nothing the Gradle job stages can
+# land anywhere but haven/android/app/gradle.lockfile. It runs only when the
+# pull request changes pubspec.lock or an Android Gradle file
+# (`android-touched`), and `commit` commits what each job that succeeded
+# re-locked, whatever the other did.
 #
 # `pull_request`, not `pull_request_target`: a run Dependabot triggers gets
 # Dependabot secrets and a read-only GITHUB_TOKEN, and that token could not
@@ -120,12 +127,45 @@ jobs:
           retention-days: 1
           if-no-files-found: error
 
-  resolve-gradle:
-    name: Re-lock the Android Gradle lockfile
+  # The API, not a checkout: nothing of the pull request runs here.
+  android-touched:
+    name: Does the bump change the Android build
     if: >-
       github.event.pull_request.user.login == 'dependabot[bot]'
       && github.actor == 'dependabot[bot]'
       && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      touched: ${{ steps.files.outputs.touched }}
+    steps:
+      - name: List what the pull request changes
+        id: files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          gh api "repos/${REPO}/compare/${BASE_SHA}...${HEAD_SHA}" --jq '(.files | length), .files[]?.filename' >"${RUNNER_TEMP}/files.txt"
+          # The compare API lists at most 300 files: past that, assume it does.
+          if (( $(head -n 1 "${RUNNER_TEMP}/files.txt") >= 300 )) \
+             || tail -n +2 "${RUNNER_TEMP}/files.txt" | grep -qE '^haven/pubspec\.lock$|^haven/android/(.*/)?[^/]*\.gradle[^/]*$|^haven/android/gradle\.properties$|^haven/android/gradle/'; then
+            echo "touched=true" >>"${GITHUB_OUTPUT}"
+          else
+            echo "Nothing of the Android build changed; the Gradle lockfile is not re-locked."
+            echo "touched=false" >>"${GITHUB_OUTPUT}"
+          fi
+
+  resolve-gradle:
+    name: Re-lock the Android Gradle lockfile
+    needs: android-touched
+    if: >-
+      github.event.pull_request.user.login == 'dependabot[bot]'
+      && github.actor == 'dependabot[bot]'
+      && github.event.pull_request.head.repo.full_name == github.repository
+      && needs.android-touched.outputs.touched == 'true'
     runs-on: ubuntu-latest
     # Setup Flutter 15 + the re-lock 30 (the deps job's 900 s retry budget
     # plus a cold resolution) + the upload, checkout, Java and pub get.
@@ -178,7 +218,7 @@ jobs:
             echo "changed=false" >>"${GITHUB_OUTPUT}"
           else
             git diff -- "${lock}"
-            install -D -m 0644 "${lock}" "${RUNNER_TEMP}/relocked/${lock}"
+            install -D -m 0644 "${lock}" "${RUNNER_TEMP}/relocked-gradle/gradle.lockfile"
             echo "changed=true" >>"${GITHUB_OUTPUT}"
           fi
 
@@ -187,14 +227,14 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: relocked-gradle-lockfile
-          path: ${{ runner.temp }}/relocked
+          path: ${{ runner.temp }}/relocked-gradle/gradle.lockfile
           retention-days: 1
           if-no-files-found: error
 
   commit:
     name: Commit the re-locked lockfiles
     needs: [resolve, resolve-gradle]
-    if: ${{ needs.resolve.outputs.changed == 'true' || needs.resolve-gradle.outputs.changed == 'true' }}
+    if: ${{ !cancelled() && ((needs.resolve.result == 'success' && needs.resolve.outputs.changed == 'true') || (needs.resolve-gradle.result == 'success' && needs.resolve-gradle.outputs.changed == 'true')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -220,12 +260,21 @@ jobs:
           persist-credentials: false
           sparse-checkout: scripts/ci
 
-      - name: Download the re-locked lockfiles
+      # Each job's artifact by its exact name, into a directory of its own,
+      # and only from a job that succeeded.
+      - name: Download the re-locked Cargo lockfiles
+        if: ${{ needs.resolve.result == 'success' && needs.resolve.outputs.changed == 'true' }}
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: relocked-*
-          merge-multiple: true
-          path: ${{ runner.temp }}/relocked
+          name: relocked-cargo-lockfiles
+          path: ${{ runner.temp }}/relocked-cargo
+
+      - name: Download the re-locked Gradle lockfile
+        if: ${{ needs.resolve-gradle.result == 'success' && needs.resolve-gradle.outputs.changed == 'true' }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: relocked-gradle-lockfile
+          path: ${{ runner.temp }}/relocked-gradle
 
       # Contents write on this repository only, for this job only. Pinned to
       # a commit: this step is handed the app's long-lived private key.
@@ -242,4 +291,11 @@ jobs:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           HEAD_REF: ${{ github.event.pull_request.head.ref }}
-        run: bash scripts/ci/sync_cargo_lockfiles.sh --commit "${RUNNER_TEMP}/relocked"
+          CARGO: ${{ needs.resolve.result == 'success' && needs.resolve.outputs.changed == 'true' }}
+          GRADLE: ${{ needs.resolve-gradle.result == 'success' && needs.resolve-gradle.outputs.changed == 'true' }}
+        run: |
+          set -euo pipefail
+          args=()
+          if [[ "${CARGO}" == true ]]; then args+=(--cargo "${RUNNER_TEMP}/relocked-cargo"); fi
+          if [[ "${GRADLE}" == true ]]; then args+=(--gradle "${RUNNER_TEMP}/relocked-gradle"); fi
+          bash scripts/ci/sync_cargo_lockfiles.sh --commit "${args[@]}"

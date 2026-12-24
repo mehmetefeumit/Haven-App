@@ -20,8 +20,10 @@
 # and the APK ships the old version (reproduced on Gradle 9.9.4). So `check`
 # re-writes the lock from nothing and compares it with the committed one.
 #
-# It is written only through havenResolveAll (gradle-resolve-all.init.gradle.kts),
-# which resolves non-leniently. The lockfile's own header suggests
+# It is written only through `:app:havenResolveLock`
+# (gradle-lock-settings.init.gradle.kts), which resolves the one locked
+# configuration non-leniently, so the check needs the network only for what
+# that configuration lacks. The lockfile's own header suggests
 # `:app:dependencies --write-locks`, a report task that resolves leniently:
 # it exits 0 over a module it could not resolve, and writes a lock without it.
 # The lock is deleted before the resolution, because `--write-locks` leaves an
@@ -39,8 +41,10 @@
 #
 # Neither pass can see a build file that changes the locking itself (widens the
 # ignored set, turns STRICT off): the lock written and the lock committed then
-# agree. So both resolutions carry gradle-lock-settings.init.gradle.kts, which
-# fails unless the settings Gradle applied are the committed ones.
+# agree. So the same init script fails both resolutions unless the settings
+# Gradle applied are the committed ones, and `check` proves that assertion
+# still refuses on a throwaway build of its own (the canary), whose four
+# drifted builds must each fail and whose committed one must pass.
 #
 # A dynamic version (`1.+`, a range) anywhere in the graph would make the check
 # fail when upstream publishes a release that matches it. The graph holds none.
@@ -50,8 +54,10 @@
 #
 # ## Where it runs
 #
-# `check`: android-gradle-deps.yml, before the run's dependency set is made
-# from the lock, and release-build.yml's Android job, before its build. Each
+# `check`: android-gradle-deps.yml, after the run's dependency set is packed
+# and before it is uploaded, in the Gradle home that set was made in, so it
+# goes online only for what the set lacks (a stale lock's newer versions); and
+# release-build.yml's Android job, before its build. Each
 # uploads the fresh lock as the artifact `gradle-lockfile` when they differ, so
 # a lock can be adopted with no local toolchain. `write`:
 # dependabot-lockfile-sync.yml, on a Dependabot bump of pubspec.lock or a
@@ -100,18 +106,106 @@ retry_wrapper() { printf '%s' "${SCRIPT_DIR}/build_apk_with_retry.sh"; }
 verify_flutter() { bash "${SCRIPT_DIR}/check_flutter_pinned.sh" --verify; }
 configure_tree() { (cd "${REPO_ROOT}/haven" && flutter build apk --config-only); }
 
+# A retry budget of the check's own (write_lock's state file), so the per-run
+# budget a later build in the same job reads is not spent here.
 resolve() { # <lock-mode args...> [gradle args...]
   HAVEN_BUILD_RETRY_BUDGET_SECS="${BUDGET_SECS}" HAVEN_BUILD_MAX_ATTEMPTS="${MAX_ATTEMPTS}" \
-    bash "$(retry_wrapper)" --resolve-only --no-daemon -I "${SETTINGS_INIT}" "$@"
+    bash "$(retry_wrapper)" --resolve-lock --no-daemon "$@"
+}
+
+canary_gradle() { # <project dir> — the Gradle the check ran, offline, on a throwaway build
+  "${REPO_ROOT}/haven/android/gradlew" -p "$1" --offline --no-daemon -I "${SETTINGS_INIT}" :app:havenResolveLock
 }
 
 locked() { # <lock> — it holds lock state for the locked configuration
   [[ -f "$1" ]] && grep -qE "^[^#=]+:[^#=]+:[^#=]+=([^,]+,)*${LOCKED_CONFIGURATION}(,|$)" "$1"
 }
 
+# The canary's builds: the app's locking as committed, and four drifts the
+# assertion must refuse, each spelled as a build file could. No dependency, so
+# each resolves offline in seconds.
+readonly CANARY_CASES="committed lenient widened deactivated elsewhere"
+
+write_canary() { # <dir>
+  local d="$1" c drift
+  for c in ${CANARY_CASES}; do
+    mkdir -p "${d}/${c}/app"
+    printf 'rootProject.name = "haven-lock-canary"\ninclude(":app")\n' > "${d}/${c}/settings.gradle.kts"
+    : > "${d}/${c}/build.gradle.kts"
+    printf 'empty=releaseRuntimeClasspath\n' > "${d}/${c}/app/gradle.lockfile"
+    case "${c}" in
+      committed) drift='' ;;
+      lenient) drift='afterEvaluate { dependencyLocking.getLockMode().set(LockMode.LENIENT) }' ;;
+      widened) drift=''; printf 'rootProject.allprojects { dependencyLocking { ignoredDependencies.add("ex:*") } }\n' > "${d}/${c}/build.gradle.kts" ;;
+      deactivated) drift='configurations.named("releaseRuntimeClasspath") { resolutionStrategy.deactivateDependencyLocking() }' ;;
+      elsewhere) drift='dependencyLocking.lockFile.set(file("elsewhere.lockfile"))'; cp "${d}/${c}/app/gradle.lockfile" "${d}/${c}/app/elsewhere.lockfile" ;;
+    esac
+    cat > "${d}/${c}/app/build.gradle.kts" <<EOF
+configurations.create("releaseRuntimeClasspath")
+dependencyLocking {
+    lockMode = LockMode.STRICT
+    ignoredDependencies.add("io.flutter:*")
+}
+configurations.matching { it.name == "releaseRuntimeClasspath" }.configureEach {
+    resolutionStrategy.activateDependencyLocking()
+}
+${drift}
+EOF
+  done
+}
+
+# judge_canary <rc> <output> per case, in CANARY_CASES order — apart from the
+# Gradle calls, so the self-test holds it to both directions.
+judge_canary() {
+  local ok=0 c want
+  for c in ${CANARY_CASES}; do
+    case "${c}" in
+      committed) want='' ;;
+      lenient) want='lockMode is LENIENT, not STRICT' ;;
+      widened) want='ignoredDependencies is [ex:*, io.flutter:*], not exactly [io.flutter:*]' ;;
+      deactivated) want='dependency locking is not active on it' ;;
+      elsewhere) want='the lock is read from ' ;;
+    esac
+    if [[ -z "${want}" ]]; then
+      if [[ "$1" != 0 ]]; then
+        printf '::error::the lock-settings canary'"'"'s committed build failed, so the assertion cannot tell a drift from the settings build.gradle.kts declares:\n' >&2
+        printf '%s\n' "$2" | tail -n 25 | sed 's/^/    | /' >&2
+        ok=1
+      fi
+    elif [[ "$1" == 0 || "$2" != *"dependency lock settings for :app 'releaseRuntimeClasspath' are not the committed ones"*"${want}"* ]]; then
+      printf '::error::the lock-settings canary'"'"'s %s build was not refused for "%s", so gradle-lock-settings.init.gradle.kts no longer holds the locking it exists to hold:\n' "${c}" "${want}" >&2
+      printf '%s\n' "$2" | tail -n 25 | sed 's/^/    | /' >&2
+      ok=1
+    fi
+    shift 2
+  done
+  return "${ok}"
+}
+
+run_canary() {
+  local d c rc out args=()
+  d="$(mktemp -d)"
+  write_canary "${d}"
+  for c in ${CANARY_CASES}; do
+    rc=0; out="$(canary_gradle "${d}/${c}" 2>&1)" || rc=$?
+    args+=("${rc}" "${out}")
+  done
+  rm -rf "${d}"
+  judge_canary "${args[@]}"
+}
+
 # write_lock [gradle args...] — the lock, from nothing. The caller restores it
 # on failure.
 write_lock() {
+  local rc=0
+  HAVEN_BUILD_RETRY_STATE="$(mktemp)"
+  export HAVEN_BUILD_RETRY_STATE
+  write_lock_passes "$@" || rc=$?
+  rm -f "${HAVEN_BUILD_RETRY_STATE}"
+  return "${rc}"
+}
+
+write_lock_passes() {
   local lock="${REPO_ROOT}/${LOCK}" pass
   verify_flutter || { err "refusing to write the lock with a Flutter SDK that is not scripts/ci/flutter_pin.env's."; return "${RC_BROKEN}"; }
   configure_tree || { err "flutter build apk --config-only failed; the Android project cannot be configured."; return 1; }
@@ -134,12 +228,15 @@ write() { # [gradle args...]
 }
 
 check() { # <dir> [gradle args...]
-  local out="$1" lock="${REPO_ROOT}/${LOCK}" committed rc=0 adopt
+  local out="$1" lock="${REPO_ROOT}/${LOCK}" committed rc=0 canary_rc=0 adopt
   shift
   [[ -f "${lock}" ]] || { err "${LOCK} is missing; there is no lock to check."; return "${RC_BROKEN}"; }
   committed="$(mktemp)"
   cp "${lock}" "${committed}"
   write_lock "$@" || rc=$?
+  # The comparison runs whatever the canary says, so a stale lock is still
+  # left to upload.
+  if (( rc == 0 )); then run_canary || canary_rc=1; fi
   if (( rc == 0 )) && ! cmp -s "${committed}" "${lock}"; then
     mkdir -p "${out}"
     cp "${lock}" "${out}/gradle.lockfile"
@@ -156,6 +253,7 @@ check() { # <dir> [gradle args...]
   cp "${committed}" "${lock}"
   rm -f "${committed}"
   (( rc == 0 )) && log "${LOCK} is what this tree resolves to afresh."
+  (( rc == 0 && canary_rc != 0 )) && rc=1
   return "${rc}"
 }
 
@@ -164,7 +262,7 @@ check() { # <dir> [gradle args...]
 # fake that writes what each fixture says Gradle would, and a stub `flutter`
 # for the pin. No network, no Gradle.
 # ---------------------------------------------------------------------------
-readonly SELF_TEST_FIXTURES=12
+readonly SELF_TEST_FIXTURES=14
 
 run_self_test() {
   local tmp ran=0 failures=0 rc out pin_version pin_revision
@@ -203,10 +301,11 @@ empty=}"
   # `bumped` the same one version up; `none` writes nothing (and leaves
   # whatever is there); `unlocked` a lock without the configuration's state;
   # `fail` fails; `failupdate` fails the second pass only. Each call's argv is
-  # appended to ${tmp}/argv.
+  # appended to ${tmp}/argv and its retry budget file to ${tmp}/budget. The
+  # canary is replaced too: it records that it ran and answers CANARY_RC.
   _run() {
     local mode="$1" fake="$2"; shift 2
-    rm -rf "${tree}" "${outdir}" "${tmp}/argv"
+    rm -rf "${tree}" "${outdir}" "${tmp}/argv" "${tmp}/budget" "${tmp}/canary"
     mkdir -p "${tree}/$(dirname "${LOCK}")"
     printf '%s\n' "${committed}" > "${tree}/${LOCK}"
     rc=0
@@ -214,8 +313,10 @@ empty=}"
       export PATH="${tmp}/bin:${PATH}" FAKE="${fake}" TMPD="${tmp}" FRESH="${fresh}" ENFORCED="${enforced}"
       REPO_ROOT="${tree}"
       configure_tree() { :; }
+      run_canary() { : > "${TMPD}/canary"; return "${CANARY_RC:-0}"; }
       resolve() {
         printf '%s\n' "$*" >> "${TMPD}/argv"
+        printf '%s\n' "${HAVEN_BUILD_RETRY_STATE:-}" >> "${TMPD}/budget"
         local lock="${REPO_ROOT}/${LOCK}"
         case "${FAKE}:$1" in
           same:--write-locks|failupdate:--write-locks) printf '%s\n' "${FRESH}" > "${lock}" ;;
@@ -236,10 +337,17 @@ empty=}"
   #     and leaves nothing to adopt.
   ran=$(( ran + 1 ))
   _run check same "${outdir}" -I m.gradle.kts
+  local budget_first budget_count
+  budget_first="$(head -n 1 "${tmp}/budget" 2>/dev/null)"; budget_count="$(sort -u "${tmp}/budget" 2>/dev/null | wc -l)"
   if (( rc != 0 )) || ! _lock_is "${committed}" || [[ -e "${outdir}" ]] || [[ "${out}" == *"::error::"* ]] \
      || ! _passes "--write-locks -I m.gradle.kts
---update-locks ${NO_MODULE} -I m.gradle.kts"; then
-    _fail 1 "a fresh lock must pass, unchanged, with nothing to adopt, after a fresh pass and one under its own lock, each with the caller's args; got rc=${rc}, passes '$(cat "${tmp}/argv" 2>/dev/null)': ${out}"
+--update-locks ${NO_MODULE} -I m.gradle.kts" || [[ ! -e "${tmp}/canary" ]]; then
+    _fail 1 "a fresh lock must pass, unchanged, with nothing to adopt, after a fresh pass and one under its own lock, each with the caller's args, and the canary run; got rc=${rc}, passes '$(cat "${tmp}/argv" 2>/dev/null)': ${out}"
+  fi
+  # Both passes charge one budget of the check's own, gone after it: never the
+  # per-run file a later build in the job reads.
+  if [[ -z "${budget_first}" || "${budget_count}" != 1 || "${budget_first}" == *haven-build-retry-budget* || -e "${budget_first}" ]]; then
+    _fail 1 "both passes must share one retry budget file of the check's own, deleted after it; got '$(paste -sd' ' "${tmp}/budget" 2>/dev/null)'"
   fi
 
   # (2) The mutation canary: a lock one version behind what the tree resolves
@@ -324,18 +432,53 @@ empty=}"
     fi
   done
 
-  # (11) There must be a lock to check.
+  # (11) A canary that fails fails the check, however fresh the lock; and a
+  #      stale lock is still compared and left to upload beside it.
+  ran=$(( ran + 1 ))
+  CANARY_RC=1 _run check same "${outdir}"
+  if (( rc != 1 )) || ! _lock_is "${committed}" || [[ -e "${outdir}" ]]; then
+    _fail 11 "a failed canary must fail a check whose lock is fresh; got rc=${rc}: ${out}"
+  fi
+  CANARY_RC=1 _run check bumped "${outdir}"
+  if (( rc != 1 )) || [[ "$(cat "${outdir}/gradle.lockfile" 2>/dev/null)" != "${bumped}" ]] || [[ "${out}" != *"is not what this tree resolves to afresh"* ]]; then
+    _fail 11 "a failed canary must not stop a stale lock being reported and left to upload; got rc=${rc}: ${out}"
+  fi
+
+  # (12) The canary's judgement, both ways: what Gradle 9.9.4 printed for each
+  #      build (measured on the real canary) passes; the committed build
+  #      failing, any drifted build passing, or refused for another reason
+  #      fails.
+  ran=$(( ran + 1 ))
+  local refusal="Haven's dependency lock settings for :app 'releaseRuntimeClasspath' are not the committed ones: "
+  local -a good=(0 "BUILD SUCCESSFUL in 4s"
+    1 "${refusal}lockMode is LENIENT, not STRICT. Something in the build"
+    1 "${refusal}ignoredDependencies is [ex:*, io.flutter:*], not exactly [io.flutter:*]. Something in the build"
+    1 "${refusal}dependency locking is not active on it. Something in the build"
+    1 "${refusal}the lock is read from /x/app/elsewhere.lockfile, not app/gradle.lockfile. Something in the build")
+  judge_canary "${good[@]}" 2>/dev/null || _fail 12 "the measured canary outputs must be judged sound"
+  local i bad
+  for i in 0 2 4 6 8; do
+    bad=("${good[@]}")
+    if (( i == 0 )); then bad[0]=1; else bad[i]=0; fi
+    judge_canary "${bad[@]}" 2>/dev/null && _fail 12 "a canary whose case $(( i / 2 )) flipped its exit must be judged unsound"
+    bad=("${good[@]}")
+    (( i == 0 )) && continue
+    bad[i+1]="Could not resolve all files for configuration ':app:releaseRuntimeClasspath'."
+    judge_canary "${bad[@]}" 2>/dev/null && _fail 12 "a drifted canary build refused for another reason (case $(( i / 2 ))) must be judged unsound"
+  done
+
+  # (13) There must be a lock to check.
   ran=$(( ran + 1 ))
   rm -rf "${tree}"; mkdir -p "${tree}"
   rc=0; (REPO_ROOT="${tree}"; check "${outdir}") >/dev/null 2>&1 || rc=$?
-  (( rc == RC_BROKEN )) || _fail 11 "a tree with no lock must be refused with rc ${RC_BROKEN}; got rc=${rc}"
+  (( rc == RC_BROKEN )) || _fail 13 "a tree with no lock must be refused with rc ${RC_BROKEN}; got rc=${rc}"
 
-  # (12) The real resolution: the retry wrapper's non-lenient --resolve-only,
-  #      without a daemon, with the deps job's budget, the init script that
-  #      asserts the locking settings, then the pass's lock mode and the
-  #      caller's Gradle args. Running the assertion is Gradle's (proved on the
-  #      real tree, docs/CI_RESTRUCTURE_PLAN.md §8.5); here it must exist and
-  #      name the settings build.gradle.kts declares.
+  # (14) The real resolution: the retry wrapper's --resolve-lock (the
+  #      settings init script's non-lenient :app:havenResolveLock), without a
+  #      daemon, with the deps job's budget, then the pass's lock mode and the
+  #      caller's Gradle args. The assertion's refusals are the canary's to
+  #      prove, on real Gradle; here it must name the settings
+  #      build.gradle.kts declares.
   ran=$(( ran + 1 ))
   cat > "${tmp}/wrapper" <<'EOF'
 #!/usr/bin/env bash
@@ -343,13 +486,13 @@ printf '%s|%s|%s\n' "$*" "${HAVEN_BUILD_RETRY_BUDGET_SECS}" "${HAVEN_BUILD_MAX_A
 EOF
   rc=0
   (retry_wrapper() { printf '%s' "${tmp}/wrapper"; }; WRAPPER_LOG="${tmp}/wrapper.log" resolve --write-locks -I mirror.init.gradle.kts) || rc=$?
-  if (( rc != 0 )) || [[ "$(cat "${tmp}/wrapper.log" 2>/dev/null)" != "--resolve-only --no-daemon -I ${SETTINGS_INIT} --write-locks -I mirror.init.gradle.kts|${BUDGET_SECS}|${MAX_ATTEMPTS}" ]]; then
-    _fail 12 "the resolution must be the wrapper's --resolve-only --no-daemon with the lock-settings assertion, the pass's mode, the caller's args and a ${BUDGET_SECS} s / ${MAX_ATTEMPTS}-attempt budget; got rc=${rc}, '$(cat "${tmp}/wrapper.log" 2>/dev/null)'"
+  if (( rc != 0 )) || [[ "$(cat "${tmp}/wrapper.log" 2>/dev/null)" != "--resolve-lock --no-daemon --write-locks -I mirror.init.gradle.kts|${BUDGET_SECS}|${MAX_ATTEMPTS}" ]]; then
+    _fail 14 "the resolution must be the wrapper's --resolve-lock --no-daemon (the lock-settings init script's task), the pass's mode, the caller's args and a ${BUDGET_SECS} s / ${MAX_ATTEMPTS}-attempt budget; got rc=${rc}, '$(cat "${tmp}/wrapper.log" 2>/dev/null)'"
   fi
   if ! grep -qF 'setOf("io.flutter:*")' "${SETTINGS_INIT}" || ! grep -qF 'mode != LockMode.STRICT' "${SETTINGS_INIT}" \
      || ! grep -qF 'ignoredDependencies.add("io.flutter:*")' "${REPO_ROOT}/haven/android/app/build.gradle.kts" \
      || ! grep -qF 'lockMode = LockMode.STRICT' "${REPO_ROOT}/haven/android/app/build.gradle.kts"; then
-    _fail 12 "${SETTINGS_INIT} must require what haven/android/app/build.gradle.kts declares: STRICT, exactly io.flutter:* ignored"
+    _fail 14 "${SETTINGS_INIT} must require what haven/android/app/build.gradle.kts declares: STRICT, exactly io.flutter:* ignored"
   fi
 
   if (( failures )); then
@@ -360,7 +503,7 @@ EOF
     echo "${SCRIPT_NAME}: SELF-TEST FAILED — ran ${ran} fixture(s), expected exactly ${SELF_TEST_FIXTURES}" >&2
     return 1
   fi
-  echo "${SCRIPT_NAME}: self-test passed (${ran}/${SELF_TEST_FIXTURES} fixtures: a fresh lock passes untouched with nothing to adopt, after a fresh pass and one under its own lock; a stale one fails with its diff and the command that adopts it from the run's artifact, or off CI its path, leaving the fresh lock to upload and the committed one restored; a resolution that writes nothing or no ${LOCKED_CONFIGURATION} state fails, which only deleting the lock first makes visible, and so does a failed one, each restoring the committed lock; a Flutter that is not the pin is refused before anything resolves; write re-writes in place and keeps the previous lock when it fails; a failed second pass fails both modes; a tree with no lock is refused; the resolution is the retry wrapper's non-lenient --resolve-only, with no daemon, the deps job's budget and the locking-settings assertion, which requires what build.gradle.kts declares)."
+  echo "${SCRIPT_NAME}: self-test passed (${ran}/${SELF_TEST_FIXTURES} fixtures: a fresh lock passes untouched with nothing to adopt, after a fresh pass and one under its own lock; a stale one fails with its diff and the command that adopts it from the run's artifact, or off CI its path, leaving the fresh lock to upload and the committed one restored; a resolution that writes nothing or no ${LOCKED_CONFIGURATION} state fails, which only deleting the lock first makes visible, and so does a failed one, each restoring the committed lock; a Flutter that is not the pin is refused before anything resolves; write re-writes in place and keeps the previous lock when it fails; a failed second pass fails both modes; a failed settings canary fails the check without hiding a stale lock, and its judgement refuses the committed build failing and any drifted build passing or refused for another reason; both passes charge one budget of the check's own; a tree with no lock is refused; the resolution is the retry wrapper's --resolve-lock, with no daemon and the deps job's budget, and the assertion requires what build.gradle.kts declares)."
 }
 
 case "${1:-}" in

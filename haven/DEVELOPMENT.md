@@ -151,14 +151,17 @@ Output: `build/app/outputs/flutter-apk/app-debug.apk` (debug) /
 `android/app/gradle.lockfile` names every Maven module the release APK packages,
 each Flutter plugin's included (the Flutter engine's own `io.flutter` artifacts
 excepted: `scripts/ci/flutter_pin.env` holds those). A release build fails on a
-module or version it does not list, and CI fails a lock that is not what the
-tree resolves to afresh, since a stale one can pin a dependency down without
-failing any build (`scripts/ci/gradle_lock.sh` has the why).
+module the lock does not list, on one it lists that the build no longer
+reaches, and on a version `android/app/build.gradle.kts` itself declares above
+the lock; but a plugin's or a transitive dependency's bump above its locked
+version is pinned back down to it, and nothing fails. What catches that is CI,
+which re-writes the lock from nothing and fails when it differs from the
+committed one (`scripts/ci/gradle_lock.sh` has the why).
 
 Re-write it whenever a dependency changes: an `implementation(...)` in
 `android/app/build.gradle.kts`, a plugin bump in `pubspec.lock`, an AGP or Gradle
 bump, or a new Flutter pin. From the repo root, with the pinned Flutter on `PATH`
-and Java 21 (about 4 minutes on a warm Gradle cache, two full resolutions):
+and Java 21 (about 2 minutes on a warm Gradle cache):
 
 ```bash
 scripts/ci/gradle_lock.sh write               # re-write it in place

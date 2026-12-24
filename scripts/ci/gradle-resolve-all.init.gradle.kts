@@ -14,9 +14,7 @@
 // scripts/ci/build_apk_with_retry.sh --resolve-only has AGP resolve itself.
 //
 // Run by scripts/ci/gradle_deps.sh (the android-gradle-deps.yml job) through
-// that --resolve-only mode, by its strictness canary and by
-// scripts/ci/gradle_lock.sh, whose `--write-locks` this non-lenient resolution
-// is what makes trustworthy; never by a lane.
+// that --resolve-only mode, and by its strictness canary; never by a lane.
 
 // A failure with its whole cause tree: Gradle's top message is only "Could not
 // resolve all files for configuration ...", and what build_apk_with_retry.sh

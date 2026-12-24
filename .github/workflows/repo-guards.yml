@@ -778,8 +778,9 @@
 #     stale lock fails with its diff and the adoption command and is restored,
 #     a resolution that wrote nothing fails (the lock is deleted first), the
 #     write takes a fresh pass and one under its own lock, each asserting the
-#     locking settings Gradle applied, and a Flutter that is not the pin is
-#     refused. Its Gradle runs for real in those two jobs.
+#     locking settings Gradle applied, a failed settings canary fails the
+#     check, and a Flutter that is not the pin is refused. Its Gradle, the
+#     canary's included, runs for real in those two jobs.
 #
 #   Every job passed                  scripts/ci/check_all_jobs_passed.sh
 #     ci.yml and every workflow that calls the deps job end in one `verdict`
