@@ -111,6 +111,13 @@ dependencies {
     // kotlinx-coroutines-android 1.9.0.
     implementation("androidx.work:work-runtime:2.11.2")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
+    // Haven declares no guava; CameraX's camera-video and media3-common bring
+    // it in at 33.3.1-android, inside GHSA-xxph-c9ww-hj94 (unbounded allocation
+    // on Java deserialization), fixed in 33.7.2-android, and GHSA-v5x9-67m3-7m56
+    // (hash flooding), fixed in 33.8.0.
+    constraints {
+        implementation("com.google.guava:guava:33.8.0-android")
+    }
     // JVM unit tests of the boot/update resume rule and the user's-Stop
     // verdict (BootResumeTest.kt, UserStopTest.kt), run by build-check.yml.
     // Test-only: nothing of it reaches the APK, and JUnit 4 with its one
