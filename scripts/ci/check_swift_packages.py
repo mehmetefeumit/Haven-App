@@ -18,6 +18,10 @@ The requirement is read from the plugin's Package.swift inside the pub.dev
 archive pubspec.lock resolves, checked against the lockfile's sha256, so it is
 the requirement of exactly the version Haven builds.
 
+The workspace and the project each keep a Package.resolved (flutter_tools'
+prefetch resolves in the project's), so judge takes both: they must hold the
+same pins, or neither can be vouched for, and their pins are judged once.
+
 dependency_audit.py imports fetch_checked, judge and Unjudgeable; run alone,
 this only self-tests:
   python3 -I scripts/ci/check_swift_packages.py --self-test
@@ -62,7 +66,7 @@ def package_name(name):
 
 
 def read_pins(text):
-    """[(name, location, version, revision)] of a version 2 or 3 Package.resolved."""
+    """[(name, location, version, revision, identity)] of a version 2 or 3 Package.resolved."""
     try:
         resolved = json.loads(text)
         if resolved["version"] not in (2, 3):
@@ -74,7 +78,7 @@ def read_pins(text):
                 raise Unjudgeable(f"{pin['identity']} is a {pin['kind']} pin, which no advisory names")
             if not isinstance(state.get("version"), str) or not re.fullmatch(RELEASE, state["version"]):
                 raise Unjudgeable(f"{pin['identity']} is pinned to no released version")
-            pins.append((package_name(location), location, state["version"], state["revision"]))
+            pins.append((package_name(location), location, state["version"], state["revision"], pin["identity"]))
     except (ValueError, KeyError, TypeError, AttributeError) as e:
         raise Unjudgeable(f"Package.resolved does not parse ({type(e).__name__})") from e
     if len({p[0] for p in pins}) != len(pins):
@@ -178,19 +182,25 @@ def fetch_checked(fetch=None):
     return pub.fetch_checked(fetch or (lambda: pub.fetch_all("swift")), "swift")
 
 
-def judge(tree, rel, advisories, sources=SOURCES):
-    """[(check, id, package, version, detail)] for the Package.resolved at `rel`."""
+def judge(tree, rels, advisories, sources=SOURCES):
+    """[(check, id, package, version, detail)] for the pins every Package.resolved
+    of `rels` holds alike."""
     try:
-        with open(os.path.join(tree, rel), encoding="utf-8") as fh:
-            pins = read_pins(fh.read())
+        pin_sets = []
+        for rel in rels:
+            with open(os.path.join(tree, rel), encoding="utf-8") as fh:
+                pin_sets.append(sorted(read_pins(fh.read())))
         with open(os.path.join(tree, PLUGIN_LOCK), encoding="utf-8") as fh:
             lock = fh.read()
     except OSError as e:
-        raise Unjudgeable(f"cannot read {rel} or {PLUGIN_LOCK}") from e
+        raise Unjudgeable(f"cannot read {' or '.join(rels)} or {PLUGIN_LOCK}") from e
+    if any(p != pin_sets[0] for p in pin_sets):
+        raise Unjudgeable(f"{' and '.join(rels)} do not hold the same pins")
+    pins = pin_sets[0]
     try:
         found = [("swift", ghsa, name, version, "reviewed GitHub advisory")
                  for name, version, ghsa in pub.findings({p[0]: p[2] for p in pins}, advisories, "swift", package_name)]
-        for name, location, version, revision in pins:
+        for name, location, version, revision, _ in pins:
             if name not in REQUIRED_BY:
                 raise Unjudgeable(f"no plugin is known to require {name} (check_swift_packages.py REQUIRED_BY)")
             plugin = REQUIRED_BY[name]
@@ -221,7 +231,8 @@ def judge(tree, rel, advisories, sources=SOURCES):
 # them for TOCropViewController (R340 aside, which is made up), and the
 # Package.swift is image_cropper 14.0.0's own.
 # ---------------------------------------------------------------------------
-SELF_TEST_CASES = 39
+SELF_TEST_CASES = 45
+MISSING = "\0missing"
 NAME = "github.com/timoliver/tocropviewcontroller"
 LOCATION = "https://github.com/TimOliver/TOCropViewController.git"
 R330, R320, R274, R340 = "ed49bd95ed34debf02968fe1ec0d9bdb3577ba93", "9782ecf30b5d16dfc95c89c939180adf457a2e82", \
@@ -322,17 +333,21 @@ def self_test():
             self.asked.append((plugin, version))
             return self.blob
 
-    def verdict(pins=None, advisories=(), sources=None, lock_text=None, details=False):
+    rels = ("haven/ios/Runner.xcworkspace/xcshareddata/swiftpm/Package.resolved",
+            "haven/ios/Runner.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved")
+
+    def verdict(pins=None, advisories=(), sources=None, lock_text=None, details=False, project=None):
         sources = sources or Fake()
         with tempfile.TemporaryDirectory() as d:
-            rel = "haven/ios/Runner.xcworkspace/xcshareddata/swiftpm/Package.resolved"
-            for path, body in ((rel, pins or resolved()),
+            for path, body in ((rels[0], pins or resolved()), (rels[1], project or pins or resolved()),
                                (PLUGIN_LOCK, lock_text or lock(hashlib.sha256(sources.blob).hexdigest()))):
+                if body is MISSING:
+                    continue
                 os.makedirs(os.path.dirname(os.path.join(d, path)), exist_ok=True)
                 with open(os.path.join(d, path), "w", encoding="utf-8") as fh:
                     fh.write(body)
             try:
-                found = judge(d, rel, list(advisories), sources)
+                found = judge(d, rels, list(advisories), sources)
                 return [f[4] for f in found] if details else [(c, i, v) for c, i, _, v, _ in found]
             except Unjudgeable:
                 return "cannot vouch"
@@ -434,6 +449,24 @@ def self_test():
            {package_name("https://github.com/TimOliver/TOCropViewController.git/"),
             package_name("github.com/TimOliver/TOCropViewController")}, {NAME})
     expect("an empty swift answer is no verdict", fetch_checked(lambda: []), None)
+    fake = Fake(newer)
+    expect("two files holding the same pins, written differently, are judged once",
+           (verdict(resolved(), advisories=[advisory("GHSA-hhhh", NAME, "<= 3.3.0")], sources=fake,
+                    project=json.dumps(json.loads(resolved()), indent=4)), fake.asked.count(LOCATION)),
+           ([("swift", "GHSA-hhhh", "3.3.0"), ("swift-upstream", "behind-upstream", "3.3.0")], 1))
+    expect("files whose pins disagree on the revision are cannot-vouch",
+           verdict(project=resolved("3.2.0", R320)), "cannot vouch")
+    expect("files whose pins disagree on the identity are cannot-vouch",
+           verdict(project=resolved().replace('"identity": "tocropviewcontroller"', '"identity": "tocrop"')),
+           "cannot vouch")
+    expect("files whose pins disagree on the location's spelling are cannot-vouch",
+           verdict(project=resolved(location=LOCATION.removesuffix(".git"))), "cannot vouch")
+    expect("a file with a pin the other lacks is cannot-vouch",
+           verdict(project=resolved(extra=[{"identity": "x", "kind": "remoteSourceControl",
+                                            "location": "https://github.com/a/x", "state": {"revision": R274,
+                                                                                         "version": "1.0.0"}}])),
+           "cannot vouch")
+    expect("one file missing is cannot-vouch", verdict(project=MISSING), "cannot vouch")
     expect("every case ran", checked, SELF_TEST_CASES - 1)
     print("self-test: all cases passed" if fails == 0 else f"self-test: {fails} case(s) failed")
     return 1 if fails else 0

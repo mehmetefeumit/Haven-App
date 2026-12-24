@@ -479,7 +479,8 @@
 #     advisory against a pinned Swift package and a newer release its plugin's
 #     requirement allows are findings; a pin that is not a remote package at a
 #     released version whose tag is its revision, a requirement that cannot be
-#     read, or an archive that is not pubspec.lock's cannot be vouched for.
+#     read, an archive that is not pubspec.lock's, or two Package.resolved
+#     files that do not hold the same pins cannot be vouched for.
 #
 #   curve25519-dalek AVX-512 unreachable
 #                                     scripts/ci/check_dalek_avx512_unreachable.sh

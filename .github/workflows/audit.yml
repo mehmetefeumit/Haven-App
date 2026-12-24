@@ -1,7 +1,7 @@
 # Reusable workflow: Dependency audit (owner decision D1, docs/CI_RESTRUCTURE_PLAN.md §7, §8.5)
 #
 # One job runs scripts/ci/dependency_audit.py over every Cargo and pub lockfile,
-# the vendored packages and the iOS app's Package.resolved: a RustSec
+# the vendored packages and the iOS app's two Package.resolved: a RustSec
 # vulnerability or informational warning (unmaintained, unsound, notice), a
 # yanked crate, an audit.toml ignore that matches nothing, a reviewed GitHub
 # advisory against a pub or Swift package, a vendored package behind its latest

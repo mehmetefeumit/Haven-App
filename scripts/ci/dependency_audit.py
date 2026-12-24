@@ -19,7 +19,9 @@ A finding is any of:
   vendored      a vendored package behind its latest upstream release
                 (check_vendored_current.sh)
   swift         a reviewed GitHub advisory against a Swift package the iOS
-                app's Package.resolved pins (check_swift_packages.py)
+                app pins (check_swift_packages.py): the workspace's and the
+                project's Package.resolved must hold the same pins, judged
+                once and named by the workspace's
   swift-upstream
                 a pinned Swift package behind the newest release the
                 requirement of the plugin depending on it allows
@@ -54,8 +56,8 @@ defaults is "cannot vouch", never a pass. audit.toml may hold the ignore list
 and nothing else: any other key can turn off a class of findings, select
 targets or move the database. A Swift pin is judged only at a released version
 whose upstream tag is its revision, against the requirement read from the
-pub.dev archive pubspec.lock resolves for its plugin; anything else is "cannot
-vouch" too.
+pub.dev archive pubspec.lock resolves for its plugin, and only when both
+Package.resolved files hold it; anything else is "cannot vouch" too.
 
 The ignores are reviewed exceptions the release honours (owner decision,
 2026-12-20), kept from being forgotten: each carries a `# review-by:
@@ -97,7 +99,12 @@ PUB_LOCKFILES = (
     "haven/pubspec.lock",
     "haven/rust_builder/cargokit/build_tool/pubspec.lock",
 )
-SWIFT_RESOLVED = ("haven/ios/Runner.xcworkspace/xcshareddata/swiftpm/Package.resolved",)
+# The workspace's and the project's (flutter_tools' prefetch resolves in the
+# project): one set of pins, judged once, its findings named by the first.
+SWIFT_RESOLVED = (
+    "haven/ios/Runner.xcworkspace/xcshareddata/swiftpm/Package.resolved",
+    "haven/ios/Runner.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved",
+)
 AUDIT_TOML = "haven-core/.cargo/audit.toml"
 # cargo-audit reads `.cargo/audit.toml` from where it runs.
 POLICY_DIR = "haven-core"
@@ -108,7 +115,7 @@ REVIEW_WINDOW_DAYS = 90
 EXCEPTIONS_LINE = "- **Audit exceptions**"  # the CLAUDE.md bullet naming every ignore
 ID_LINE = re.compile(r'\s*"(RUSTSEC-\d{4}-\d{4})",?\s*(#.*)?')
 REVIEW_BY = re.compile(r"review-by:\s*(\S+)")
-SELF_TEST_CASES = 81
+SELF_TEST_CASES = 86
 FLUTTER_PIN = "scripts/ci/flutter_pin.env"
 FLUTTER_RELEASES = "https://storage.googleapis.com/flutter_infra_release/releases/releases_linux.json"
 PIN_LINE = re.compile(r"HAVEN_FLUTTER_(VERSION|REVISION|DECLINED)=(\S+)")
@@ -511,18 +518,19 @@ def load_swift_module():
     return module
 
 
-def swift_findings(tree, rels, swift, advisories, strict):
-    """A pin the tree under judgement holds that cannot be judged is cannot-vouch;
-    in its base, the file is judged as having no finding."""
-    found = []
-    for rel in rels:
-        try:
-            found += [finding(check, rel, ident, package, version, detail)
-                      for check, ident, package, version, detail in swift.judge(tree, rel, advisories)]
-        except swift.Unjudgeable as e:
-            if strict:
-                raise CannotVouch(f"{rel}: {e}") from e
-    return found
+def swift_findings(tree, swift, advisories, strict):
+    """A tree with any Package.resolved needs every one, holding the same pins.
+    Pins the tree under judgement holds that cannot be judged are cannot-vouch;
+    in its base, they are judged as having no finding."""
+    if not any(os.path.exists(os.path.join(tree, r)) for r in SWIFT_RESOLVED):
+        return []
+    try:
+        return [finding(check, SWIFT_RESOLVED[0], ident, package, version, detail)
+                for check, ident, package, version, detail in swift.judge(tree, SWIFT_RESOLVED, advisories)]
+    except swift.Unjudgeable as e:
+        if strict:
+            raise CannotVouch(str(e)) from e
+        return []
 
 
 def run_vendored(roots):
@@ -603,8 +611,7 @@ def audit(trees, cargo_run, pub_fetch, vendored_run, pub, today, update=None, fl
         result[t] = (cargo + review_findings(exception_notes(t, ignore_ids(t)), today, t == trees[0])
                      + pub_findings(t, present[t][1], pub, advisories) + vendored[t]
                      + flutter_findings(t, stable, today, t == trees[0])
-                     + swift_findings(t, [r for r in SWIFT_RESOLVED if os.path.exists(os.path.join(t, r))], swift,
-                                      swift_advisories, t == trees[0]))
+                     + swift_findings(t, swift, swift_advisories, t == trees[0]))
         if update and t == trees[0]:
             result[t] += liftable_findings(t, matched, cargo_run, update)
     return result
@@ -760,10 +767,13 @@ def self_test():
         def fetch_checked(self):
             return [{"ghsa_id": "GHSA-s"}] if self.answers else None
 
-        def judge(self, tree, rel, advisories):
+        def judge(self, tree, rels, advisories):
             pkg = "github.com/timoliver/tocropviewcontroller"
-            state = open(os.path.join(tree, rel), encoding="utf-8").read().strip()
-            if state == "unjudgeable":
+            if not all(os.path.exists(os.path.join(tree, r)) for r in rels):
+                raise self.Unjudgeable("a Package.resolved is missing")
+            states = {open(os.path.join(tree, r), encoding="utf-8").read().strip() for r in rels}
+            state = states.pop()
+            if states or state == "unjudgeable":
                 raise self.Unjudgeable("pinned to no released version")
             return {"clean": [], "advisory": [("swift", advisories[0]["ghsa_id"], pkg, "3.3.0", "reviewed")],
                     "behind": [("swift-upstream", "behind-upstream", pkg, "3.2.0", "3.3.0 is the newest")],
@@ -780,7 +790,7 @@ def self_test():
                              {"channel": "stable", "version": "3.50.2", "hash": H2}]}
 
     def tree(root, cargo, pub="1.0.0", ignores=(), vendored=True, policy="", review="2027-01-15",
-             flutter=("3.50.3", H3), declined=(), swift=None):
+             flutter=("3.50.3", H3), declined=(), swift=None, swift_project=None):
         for rel in CARGO_LOCKFILES:
             os.makedirs(os.path.dirname(os.path.join(root, rel)), exist_ok=True)
             with open(os.path.join(root, rel), "w", encoding="utf-8") as fh:
@@ -803,10 +813,11 @@ def self_test():
                 fh.write(text)
         if vendored:
             os.makedirs(os.path.join(root, "third_party", "pkg"), exist_ok=True)
-        for rel in SWIFT_RESOLVED if swift else ():
-            os.makedirs(os.path.dirname(os.path.join(root, rel)), exist_ok=True)
-            with open(os.path.join(root, rel), "w", encoding="utf-8") as fh:
-                fh.write(swift + "\n")
+        for rel, state in zip(SWIFT_RESOLVED, (swift, swift_project or swift)) if swift else ():
+            if state != "missing":
+                os.makedirs(os.path.dirname(os.path.join(root, rel)), exist_ok=True)
+                with open(os.path.join(root, rel), "w", encoding="utf-8") as fh:
+                    fh.write(state + "\n")
         if flutter:
             os.makedirs(os.path.join(root, os.path.dirname(FLUTTER_PIN)), exist_ok=True)
             with open(os.path.join(root, FLUTTER_PIN), "w", encoding="utf-8") as fh:
@@ -1125,6 +1136,24 @@ def self_test():
             globals()["REPO_ROOT"] = saved
         expect("the base a change is judged against holds its Package.resolved",
                all(os.path.exists(os.path.join(dest, r)) for r in SWIFT_RESOLVED), True)
+    with tempfile.TemporaryDirectory() as d:
+        tree(d, {}, swift="advisory")
+        found = [f for f in audit([d], FakeCargo(fixtures), lambda: [("GHSA-p", "9.9.9")], vend_ok, FakePub(), today,
+                                  flutter_fetch=lambda: RELEASES, swift=FakeSwift())[d] if f["check"] == "swift"]
+        expect("the two Package.resolved files are judged once, named by the workspace's",
+               [f["scope"] for f in found], [SWIFT_RESOLVED[0]])
+    expect("a tree holding only the workspace's Package.resolved is cannot-vouch",
+           run_tree("full", {"cargo": {}, "swift": "clean", "swift_project": "missing"})[0], 2)
+    expect("a tree holding only the project's Package.resolved is cannot-vouch",
+           run_tree("full", {"cargo": {}, "swift": "missing", "swift_project": "clean"})[0], 2)
+    expect("Package.resolved files that disagree are cannot-vouch",
+           run_tree("full", {"cargo": {}, "swift": "clean", "swift_project": "behind"})[0], 2)
+    try:
+        require_complete(set(CARGO_LOCKFILES), set(PUB_LOCKFILES), set(SWIFT_RESOLVED[:1]))
+        got = "accepted"
+    except CannotVouch:
+        got = "refused"
+    expect("a tree tracking one Package.resolved of the two is refused", got, "refused")
     expect("every case ran", checked, SELF_TEST_CASES - 1)
     print("self-test: all cases passed" if fails == 0 else f"self-test: {fails} case(s) failed")
     return 1 if fails else 0
