@@ -11,7 +11,8 @@
 #     collects the OKs and then has nothing to say until the next location
 #     tick. Nothing there holds a standing REQ, so a keepalive frame keeps
 #     nothing alive — it is ~65 radio wakes an hour for an idle socket. Hence
-#     `publish_relay_options()` = `ping(false).reconnect(false).sleep_when_idle(true)`.
+#     `publish_relay_options()` = `ping(false).reconnect(false)` and
+#     `sleep_when_idle(SleepWhenIdle::Enabled { .. })`.
 #   * the ENGINE pool (`haven-core/src/relay/live_sync/session.rs`) exists to
 #     hold a standing REQ. Its socket carries no other traffic, so a NAT box
 #     that drops it produces a silent receive blackout nothing notices until
@@ -59,14 +60,21 @@
 # Checks (each is a function returning an rc; ALL of them run, so one red run
 # reports every violation instead of only the first):
 #   1. `verify_subscriptions(true)` appears nowhere under haven-core/src or
-#      haven/rust_builder/src.
+#      haven/rust_builder/src, and neither does `ban_relay_on_mismatch(true)`,
+#      which runs the same filter re-check (`nostr-sdk` 0.45.6
+#      `relay/inner.rs:1579`).
 #   2. The engine client builder still pins that option OFF explicitly, so
 #      deleting the line (and inheriting a future upstream default of `true`)
 #      is caught too.
 #   3. `manager.rs` defines `fn publish_relay_options`, and its BODY still
-#      carries `.ping(false)`, `.reconnect(false)` and `.sleep_when_idle(true)`.
-#   4. Every `.add_relay(` call in `manager.rs` passes `publish_relay_options()`,
-#      with exactly one allowlisted exception (see below).
+#      carries `.ping(false)`, `.reconnect(false)` and
+#      `.sleep_when_idle(SleepWhenIdle::Enabled { .. })`, each set once.
+#   4. Every `.add_relay(` call in `manager.rs` is followed by
+#      `.opts(publish_relay_options())` and by no other builder call, with
+#      exactly one allowlisted exception (see below), and none is written by
+#      path; and no product code in the three trees registers a relay through
+#      the SDK's shortcuts (`add_read_relay`, `add_write_relay`,
+#      `add_discovery_relay`, `add_gossip_relay`).
 #   5. `session.rs` contains no `.ping(false)` and no `.sleep_when_idle(` CALL:
 #      the engine keeps the ping its standing REQ depends on, and its socket
 #      may never sleep.
@@ -182,29 +190,41 @@
 #      `expect_used` are restriction lints this repo does not enable.
 #  11. Every relay client is built by `relay/verified.rs` — `verified_client`,
 #      or `identity_client`, the one client that answers a NIP-42 challenge
-#      (owner-directed 2026-11-16) — each installing the policy that verifies
-#      each relay event's id AND signature before the pool acts on it. No other
-#      source file under haven-core/src, haven/rust_builder/src or
-#      tooling/soak/src names a `Client` or `RelayPool` construction, other
-#      than the test witnesses marked `// test witness` in the files and test
-#      modules listed for them; nothing reads a client's database; no source
-#      but `identity_client` gives a relay client a signer, and that one is
-#      its `Arc<Nip42Signer>` parameter; and MDK's relay client, which builds
-#      no client and is handed one, is handed the publish client and nothing
-#      else, at one site. It is a text scan: integration tests under `tests/`
-#      are not read, and a construction it cannot spell is not seen. See check
-#      11's own block for what that leaves open.
+#      (owner-directed 2026-11-16) — both through its one construction,
+#      `fn build`, which installs the policy that verifies each relay event's
+#      id AND signature before the pool acts on it. No other source file under
+#      haven-core/src, haven/rust_builder/src or tooling/soak/src names a
+#      `Client`, `RelayPool` or `Relay` construction, other than the test
+#      witnesses marked `// test witness` in the files and test modules listed
+#      for them; nothing reads a client's database; no source but `fn build`
+#      gives a relay client an authenticator, and the only one it is handed is
+#      `identity_client`'s `Arc<Nip42Signer>` parameter; MDK's own adapter and
+#      relay client, and the SDK client builder its adapter crate exports,
+#      are named nowhere; and the adapter the MDK runtime is
+#      handed is built once, over RelayManager's publish client. It is a text
+#      scan: integration tests under `tests/` are not read, and a construction
+#      it cannot spell is not seen. See check 11's own block for what that
+#      leaves open.
 #  12. The identity's NIP-42 reach: `identity_client` and the per-call identity
-#      helpers are named only in the files listed for them, a kind-22242 event
-#      is made only by the signer (and tests), the signer is built only in
-#      `CircleManager`, the per-call relay keeps the publish options for one
-#      direction, and the profile module and the discovery plane never touch
-#      any of it. See check 12's own block.
+#      helper are named only in the files listed for them, those files send
+#      nothing, the authenticated resend is named nowhere, the send path never
+#      names the identity's signer or connections, a kind-22242 event is made
+#      only by the signer (and tests), the signer is built only in
+#      `CircleManager`, the per-call relay keeps the publish options and is
+#      registered for reading only, no product code takes a relay's capability
+#      handle, the live session builds its engine pool with `verified_client`
+#      and its inbox socket's as the one identity client there, and the
+#      profile module and the discovery plane never touch any of it. See
+#      check 12's own block.
 #  13. The live pools never retry: outside its tests, `relay/live_sync/`
-#      registers a relay only in `register_live`, with `live_relay_options()`
-#      = `RelayOptions::new().reconnect(false)` and nothing chained after it,
-#      and dials only in `dial`, one relay object at a time. See check 13's
-#      own block.
+#      registers a relay only in `register_live`, as
+#      `client.add_relay(url).opts(live_relay_options())` with
+#      `live_relay_options()` = `RelayOptions::new().reconnect(false)` and
+#      nothing chained after either, and dials only in `dial`, one relay
+#      object at a time. See check 13's own block.
+#
+# Every function whose body a check pins by name is defined once in the view
+# that check reads: a pin reads the first definition it meets.
 #
 # # Why check 7 reads every spelling, and how the one legitimate call is told apart
 #
@@ -226,34 +246,34 @@
 # through, none means the one call this check knows about is gone and the
 # scanner is no longer reading anything real.
 #
-# # Why check 4 is not the plan's literal wording
+# # What check 4 reads
 #
-# The plan asked for "every `.add_relay(` line also matches `pool().add_relay(`".
-# That is unsatisfiable: rustfmt breaks the builder chain, so the production
-# sites read `client\n.pool()\n.add_relay(url, publish_relay_options())` and
-# `pool()` is never on the same line as `.add_relay(`. What distinguishes a safe
-# registration is the OPTIONS argument — and since `Client::add_relay` takes a
-# URL and nothing else, an options argument is only reachable through
-# `RelayPool::add_relay`, so it is an exact proxy for the pool-level call under
-# any formatting. The check therefore reads each `.add_relay(` call's full
-# argument list (joined across lines until the parentheses balance, on a
-# comment-stripped view) and requires `publish_relay_options()` in it. A bare
-# `Client::add_relay` — the call that ORs `READ|WRITE|PING` back onto an
-# already-registered relay and silently restores the keepalive on every socket —
-# has no such argument and fails.
+# In `nostr-sdk` 0.45.6 `Client::add_relay(url)` returns a builder, and the
+# relay is registered when it is awaited. A bare one registers the relay with
+# the SDK's defaults — ping on, retry on, no idle sleep — and a url already in
+# the pool keeps the options it was first registered with. What distinguishes a
+# safe registration is therefore the builder's chain, under any formatting: the
+# check reads each `.add_relay(` call with the chain that follows it (joined
+# across lines until the parentheses balance and while the next line continues
+# the chain, on a comment-stripped view) and requires
+# `.opts(publish_relay_options())` in it.
 #
-# The one exception is the test that DOCUMENTS that crate behaviour
-# (`client_add_relay_ors_ping_back_onto_a_registered_relay`); it is allowlisted
-# by a trailing `// negative control` marker, and the marker must appear on
-# exactly one line: more means it is being used to smuggle a real call past the
-# check, none means the canary that justifies this whole check is gone.
+# The one exception is the test that MEASURES what the options turn off
+# (`a_relay_registered_with_the_sdks_defaults_pings`); it is allowlisted by a
+# trailing `// negative control` marker, and the marker must appear on exactly
+# one line: more means it is being used to smuggle a real call past the check,
+# none means the canary that justifies this whole check is gone.
 #
-# Passing `publish_relay_options()` is necessary but not sufficient: the type is
-# a builder, so `publish_relay_options().ping(true)` satisfies the substring
-# while restoring the very keepalive check 3 exists to remove. Check 4
-# therefore ALSO rejects a registration whose call text overrides any of the
-# four power/flag options the pinned defaults settle (`.ping(`, `.flags(`,
-# `.read(`, `.write(`).
+# Carrying `.opts(publish_relay_options())` is necessary but not sufficient:
+# the builder's own setters run after it, so
+# `.opts(publish_relay_options()).ping(true)` satisfies the substring while
+# restoring the very keepalive check 3 exists to remove, and a second `.opts(`
+# replaces the first. Check 4 therefore ALSO rejects a registration whose chain
+# calls any option or capability setter of the builder (`.ping(`,
+# `.reconnect(`, `.sleep_when_idle(`, `.verify_subscriptions(`,
+# `.ban_relay_on_mismatch(`, `.retry_interval(`, `.adjust_retry_interval(`,
+# `.capabilities(`, and the earlier API's `.flags(`, `.read(`, `.write(`) or
+# `.opts(` more than once.
 #
 # Usage:
 #   check_engine_client_options.sh              # check the tree
@@ -318,11 +338,13 @@ code_view() {
     }' "$1"
 }
 
-# The body of `fn <name>`, comment-stripped and flattened onto one line, so a
-# chain rustfmt split (or joined) reads the same either way.
+# The body of the first `fn <name>` in the file, comment-stripped and flattened
+# onto one line, so a chain rustfmt split (or joined) reads the same either
+# way. The name is matched whole: `fn pause_subscriptions_for_test` is not
+# `fn pause_subscriptions`.
 fn_body_flat() { # <fn-name> <file>
-  code_view "$2" | awk -v sig="fn $1" "${LITERAL_FREE}"'
-    index($0, sig) > 0 { inbody = 1 }
+  code_view "$2" | awk -v sig="(^|[^A-Za-z0-9_])fn $1[ \t]*[(<]" "${LITERAL_FREE}"'
+    $0 ~ sig { inbody = 1 }
     inbody {
       print
       lfree = literal_free($0); o = gsub(/[{]/, "&", lfree); c = gsub(/[}]/, "&", lfree)
@@ -370,7 +392,7 @@ add_relay_calls() { # <file>
         if (p == 0) continue
         text = substr(code[n], p)
         m = n
-        while (depth_of(text) > 0 && m < NR) { m++; text = text " " code[m] }
+        while (m < NR && (depth_of(text) > 0 || code[m + 1] ~ /^[ \t]*[.?]/)) { m++; text = text " " code[m] }
         gsub(/[ \t]+/, " ", text)
         print n "\t" text
       }
@@ -378,16 +400,17 @@ add_relay_calls() { # <file>
 }
 
 # ---------------------------------------------------------------------------
-# 1. Nobody turns `verify_subscriptions` on, anywhere in either crate's source.
+# 1. Nobody turns `verify_subscriptions` on, anywhere in either crate's source,
+#    nor `ban_relay_on_mismatch`, which runs the same re-check.
 #    Whitespace-tolerant so `verify_subscriptions( true )` cannot slip through.
 # ---------------------------------------------------------------------------
 check_no_verify_subscriptions_enabled() { # <dir>...
   _lf=0
   local enabled
-  enabled="$(grep -rnE 'verify_subscriptions[[:space:]]*\([[:space:]]*true[[:space:]]*\)' "$@" 2>/dev/null)"
+  enabled="$(grep -rnE '(verify_subscriptions|ban_relay_on_mismatch)[[:space:]]*\([[:space:]]*true[[:space:]]*\)' "$@" 2>/dev/null)"
   if [[ -n "${enabled}" ]]; then
     printf '%s\n' "${enabled}" >&2
-    lfail "(1) verify_subscriptions(true) drops the stored events a REQ replays before nostr-relay-pool registers that REQ's filter — silently, while the EOSE still advances the cursor past them. The filter is re-checked in live_sync::supervisor::plane_wants_event instead."
+    lfail "(1) verify_subscriptions(true) — or ban_relay_on_mismatch(true), which runs the same filter re-check — drops the stored events a REQ replays before nostr-relay-pool registers that REQ's filter — silently, while the EOSE still advances the cursor past them. The filter is re-checked in live_sync::supervisor::plane_wants_event instead."
   fi
   return "$_lf"
 }
@@ -421,6 +444,8 @@ check_engine_pool_options() { # <session.rs>
     printf '%s\n' "${hits}" >&2
     lfail "(5) the engine pool set sleep_when_idle. The engine is the always-listening half: a socket allowed to sleep between REQ generations stops delivering, and no caller learns it went away."
   fi
+
+  _defined_once 8 file "${session}" pause_subscriptions pause_locked terminate_all_relays resume_burst
 
   # (8) The background burst's close path.
   local pause
@@ -486,6 +511,11 @@ check_engine_pool_options() { # <session.rs>
     lfail "(8) $(basename "${session}") defines no resume_burst() — the burst entry point this check scans is gone, so the standing-REQ scan below reads nothing."
   else
     local spelling
+    # `.subscribe(` with an argument is a REQ (nostr-sdk 0.45.6 has no other
+    # spelling); with none it is a broadcast channel's receiver.
+    if grep -qE '\.subscribe\([^)]' <<<"$(tr -d '[:space:]' <<<"${burst}")"; then
+      lfail "(8) resume_burst() opens a standing REQ directly (\`.subscribe(\`). Every REQ a burst issues must go through register_and_subscribe, which opens the cursor-anchor generation at the same instant it derives the REQ's \`since\` and records the accepted endpoints the burst waits on. A REQ issued around that path anchors nothing and is waited on by nobody."
+    fi
     for spelling in 'subscribe_long_lived' 'subscribe_to(' 'subscribe_with_id(' 'subscribe_with_id_to(' 'subscribe_targeted('; do
       if [[ "${burst}" == *"${spelling}"* ]]; then
         lfail "(8) resume_burst() opens a standing REQ directly (\`${spelling}\`). Every REQ a burst issues must go through register_and_subscribe, which opens the cursor-anchor generation at the same instant it derives the REQ's \`since\` and records the accepted endpoints the burst waits on. A REQ issued around that path anchors nothing and is waited on by nobody."
@@ -507,57 +537,76 @@ check_publish_pool_options() { # <manager.rs>
 
   # (3) The options function still says what it says.
   local body
+  _defined_once 3 file "${manager}" publish_relay_options
   body="$(fn_body_flat 'publish_relay_options' "${manager}")"
   if [[ -z "${body}" ]]; then
-    lfail "(3) ${base} defines no publish_relay_options() — the publish pool would fall back to the SDK default (READ|WRITE|PING, no idle sleep) and resume waking the radio every 55 s per relay for a socket nothing is listening on"
+    lfail "(3) ${base} defines no publish_relay_options() — the publish pool would fall back to the SDK default (ping on, retry on, no idle sleep) and resume waking the radio every 55 s per relay for a socket nothing is listening on"
   else
     local want
     for want in 'ping[[:space:]]*\([[:space:]]*false' \
       'reconnect[[:space:]]*\([[:space:]]*false' \
-      'sleep_when_idle[[:space:]]*\([[:space:]]*true'; do
+      'sleep_when_idle[[:space:]]*\([[:space:]]*SleepWhenIdle::Enabled'; do
       if ! grep -qE "\.${want}" <<<"${body}"; then
         case "${want}" in
           ping*) lfail "(3) publish_relay_options() no longer sets .ping(false) — that keepalive is ~65 radio wakes an hour keeping alive a socket that holds no subscription" ;;
           reconnect*) lfail "(3) publish_relay_options() no longer sets .reconnect(false) — the idle monitor runs only inside a live connection task, so a DROPPED relay with reconnection on never reaches Sleeping and retries every 10-60 s forever" ;;
-          *) lfail "(3) publish_relay_options() no longer sets .sleep_when_idle(true) — the burst socket would be held open between publishes for nothing" ;;
+          *) lfail "(3) publish_relay_options() no longer sets .sleep_when_idle(SleepWhenIdle::Enabled { .. }) — the burst socket would be held open between publishes for nothing" ;;
         esac
+      fi
+    done
+    for want in ping reconnect sleep_when_idle; do
+      if (( $(grep -oE "\.${want}[[:space:]]*\(" <<<"${body}" | wc -l) > 1 )); then
+        lfail "(3) publish_relay_options() sets .${want}( more than once. The options are a builder that keeps the LAST value it is given, so a second call undoes the one this check read."
       fi
     done
   fi
 
   # (4) Every registration passes those options; exactly one marked exception.
-  local allowlisted=0 lineno call raw
+  local allowlisted=0 lineno call raw chain
   while IFS=$'\t' read -r lineno call; do
     [[ -n "${lineno}" ]] || continue
     raw="$(sed -n "${lineno}p" "${manager}")"
-    if [[ "${call}" == *"publish_relay_options()"* ]]; then
-      # ...but the options type is a BUILDER, so carrying the call is not the
-      # same as keeping what it returns. Any override of the four settings the
-      # pinned defaults decide is the regression check 3 forbids, re-introduced
-      # one method call further along the chain.
+    chain="$(tr -d '[:space:]' <<<"${call}")"
+    if [[ "${chain}" == *".opts(publish_relay_options())"* ]]; then
+      # ...but the registration is a BUILDER, so carrying the call is not the
+      # same as keeping what it sets. Any setter of the options the pinned
+      # defaults decide is the regression check 3 forbids, re-introduced one
+      # method call further along the chain; a second `.opts(` replaces the
+      # first.
       local override
-      for override in '.ping(' '.flags(' '.read(' '.write('; do
-        if [[ "${call}" == *"${override}"* ]]; then
-          lfail "(4) ${base}:${lineno}: add_relay passes publish_relay_options() and then overrides it with \`${override}\`. The builder returns a new value, so this registers a relay with options the pinned defaults never agreed to — a restored keepalive, or read/write flags the publish pool does not use."
+      for override in '.ping(' '.reconnect(' '.sleep_when_idle(' '.verify_subscriptions(' \
+        '.ban_relay_on_mismatch(' '.retry_interval(' '.adjust_retry_interval(' '.capabilities(' \
+        '.flags(' '.read(' '.write('; do
+        if [[ "${chain}" == *"${override}"* ]]; then
+          lfail "(4) ${base}:${lineno}: add_relay passes publish_relay_options() and then overrides it with \`${override}\`. The builder's own setters run after \`.opts(\`, so this registers a relay with options the pinned defaults never agreed to — a restored keepalive or retry, or capabilities the publish pool does not use."
         fi
       done
+      if (( $(grep -o '\.opts(' <<<"${chain}" | wc -l) != 1 )); then
+        lfail "(4) ${base}:${lineno}: add_relay passes publish_relay_options() and then overrides it with \`.opts(\` a second time. The builder keeps the LAST options it is given."
+      fi
       continue
     fi
     if [[ "${raw}" == *"// negative control"* ]]; then
       allowlisted=$((allowlisted + 1))
       continue
     fi
-    lfail "(4) ${base}:${lineno}: add_relay called without publish_relay_options(). A bare Client::add_relay ORs READ|WRITE|PING onto an already-registered relay (nostr-sdk 0.44.1 client/mod.rs:300) and the pinger re-reads that flag live, so one such call silently restores the keepalive on every publish socket. Register through client.pool().add_relay(url, publish_relay_options())."
+    lfail "(4) ${base}:${lineno}: add_relay called without publish_relay_options(). A bare Client::add_relay registers the relay with the SDK's defaults — ping on, retry on, no idle sleep (nostr-sdk 0.45.6 relay/options.rs) — and a url already in the pool keeps the options it was first registered with. Register through client.add_relay(url).opts(publish_relay_options())."
   done < <(add_relay_calls "${manager}")
 
   if (( allowlisted != 1 )); then
-    lfail "(4) ${base}: found ${allowlisted} '// negative control' add_relay marker(s), expected exactly 1. More than one means the marker is being used to smuggle a real registration past this check; none means client_add_relay_ors_ping_back_onto_a_registered_relay — the test that proves the crate still ORs PING back, and therefore the reason this check exists — is gone."
+    lfail "(4) ${base}: found ${allowlisted} '// negative control' add_relay marker(s), expected exactly 1. More than one means the marker is being used to smuggle a real registration past this check; none means a_relay_registered_with_the_sdks_defaults_pings — the test that measures what the options turn off, and therefore the reason this check exists — is gone."
   fi
 
   # (7) No standing REQ on the publish pool — every spelling, not just the two
   #     `*_to` ones. The auto-closing page read declares itself with a marker.
   local code hit lineno auto_closing=0
   code="$(code_view "${manager}")"
+
+  # (4) ...and a registration written by path, with the client as an argument,
+  #     is one the reader above does not see.
+  if grep -qE '::add_relay[[:space:]]*\(' <<<"${code}"; then
+    lfail "(4) ${base} registers a relay by a path call (\`::add_relay(\`). The registrations this check reads are method calls, so one written by path — with the SDK's defaults, or with anything else — passes unread. Register through client.add_relay(url).opts(publish_relay_options())."
+  fi
   while IFS= read -r hit; do
     [[ -n "${hit}" ]] || continue
     lineno="${hit%%:*}"
@@ -573,6 +622,34 @@ check_publish_pool_options() { # <manager.rs>
     lfail "(7) ${base}: found ${auto_closing} '// auto-closing REQ' marker(s), expected exactly 1. More than one means the marker is being used to wave a standing REQ through; none means read_one_relays_answer's per-relay page — the only subscribe this pool may make, and the call that proves this scanner still matches anything — is gone."
   fi
 
+  return "$_lf"
+}
+
+# ---------------------------------------------------------------------------
+# 4, in every tree. The SDK's registration shortcuts are used by no product
+# code. `nostr-sdk` 0.45.6's `Client` registers a relay through `add_relay`
+# (a builder) and through four deprecated shortcuts and nothing else
+# (`client/mod.rs`; its pool is private): `add_read_relay`, `add_write_relay`,
+# `add_discovery_relay` and `add_gossip_relay`, each
+# `add_relay(url).capabilities(..)` with the SDK's default options. Checks 4,
+# 6, 12 and 13 read `add_relay`; none would see a shortcut outside
+# `relay/live_sync/`. A test builds its witnesses its own way.
+# ---------------------------------------------------------------------------
+readonly _SHORTCUT_ADD='(\.|::)add_(read|write|discovery|gossip)_relay([^A-Za-z0-9_]|$)'
+
+check_no_shortcut_registration() { # <core-src-dir> <ffi-src-dir> <soak-src-dir>
+  local soak_dir="$3" file product hits
+  _lf=0
+  while IFS= read -r file; do
+    if [[ "${file}" == "${soak_dir}/"* ]]; then
+      product="$(code_view "${file}")"
+    else
+      product="$(_outside_test_modules "${file}")"
+    fi
+    hits="$(grep -oE "${_SHORTCUT_ADD}" <<<"${product}" | sed -E 's/^(\.|::)//; s/[^A-Za-z0-9_]$//' | LC_ALL=C sort -u | tr '\n' ' ')"
+    [[ -n "${hits}" ]] || continue
+    lfail "(4) ${file#"${REPO_ROOT}/"} registers a relay through an SDK shortcut (${hits% }). Each is \`add_relay(url).capabilities(..)\` with the SDK's default options — ping on, retry on, no idle sleep — and on a url the pool already holds it adds a capability to the relay registered there. The checks that read registrations read \`add_relay\`: register through the pool's own helper."
+  done < <(grep -rlE --include='*.rs' 'add_(read|write|discovery|gossip)_relay' "$@" 2>/dev/null | sort)
   return "$_lf"
 }
 
@@ -680,6 +757,7 @@ check_ffi_core_delegations() { # <api.rs>
   _lf=0
 
   local name body calls rets errs
+  _defined_once 9 file "${api}" "${FFI_DELEGATIONS[@]}"
   for name in "${FFI_DELEGATIONS[@]}"; do
     body="$(fn_body_flat "${name}" "${api}")"
     body="${body// /}"
@@ -777,6 +855,7 @@ check_ffi_sync_reads_cannot_panic() { # <api.rs>
   _lf=0
 
   local name body panicky
+  _defined_once 10 file "${api}" is_running is_paused
   for name in is_running is_paused; do
     body="$(fn_body_flat "${name}" "${api}")"
     body="${body// /}"
@@ -807,97 +886,117 @@ check_ffi_sync_reads_cannot_panic() { # <api.rs>
 # ---------------------------------------------------------------------------
 # 11. Every relay event is verified by Haven before anything acts on it.
 #
-#     `nostr-relay-pool` 0.44.3 skips verification for an event whose CLAIMED
-#     id it has verified before (`SharedState::verify_and_cache`), so a relay
-#     that holds no key can replay a seen id over another author, other content
-#     or another signature and be believed — on every plane Haven reads a relay.
-#     The policy in `relay/verified.rs` re-verifies each event in the pool's
-#     admission hook, which runs before the pool's database, before its
-#     id-keyed stream de-duplication and before every notification. It only
-#     runs on a client that was built with it, so the whole guarantee is "no
-#     client is built anywhere else" — and a second construction is one
+#     The policy in `relay/verified.rs` calls `Event::verify()` — id AND
+#     signature — on each event in the pool's admission hook, which runs
+#     before the pool's database, before its id-keyed stream de-duplication
+#     and before every notification (`nostr-sdk` 0.45.6
+#     `relay/inner.rs:1643-1698`). The pool checks an event itself before it
+#     asks (`shared.rs:40-69`); Haven's check does not rest on that one, so
+#     what a relay event must pass does not move with the pool's. The policy
+#     only runs on a client that was built with it, so the whole guarantee is
+#     "no client is built anywhere else" — and a second construction is one
 #     plausible line (`Client::builder().build()`) that passes every test,
 #     because an honest relay never forges.
 #
 #     What is pinned:
-#       * the constructor still installs THAT policy (`.admit_policy(VerifiedEvents)`),
-#         names `admit_policy` exactly once, and with `identity_client` holds
-#         the file's only two constructions outside its test module — above the
-#         module or below it. Once, because the builder keeps the LAST policy it is given, so a
-#         second `.admit_policy(...)` after the first silently replaces it; and
+#       * one construction: `fn build` holds the file's only client
+#         construction outside its test module — above the module or below
+#         it — and installs THAT policy on it
+#         (`.admit_policy(VerifiedEvents { answers_auth: authenticator.is_some() })`);
+#         the file names `admit_policy` exactly once. Once, because the
+#         builder keeps the LAST policy it is given, so a second
+#         `.admit_policy(...)` after the first silently replaces it; and
 #         never as an assignment, because the builder's field is public and
 #         `builder.admit_policy = None` unsets it;
-#       * the client is given no gossip store: the file's product code does
-#         not say `gossip` at all, so neither the builder call (`.gossip(`)
-#         nor an assignment to the builder's public field passes. The SDK
-#         hands every event to a gossip store BEFORE it asks the policy
-#         (`nostr-sdk-0.44.1/src/client/middleware.rs:34-46`), so a forged
-#         relay list would be taken in there and refused only afterwards;
+#       * `verified_client` is `build(None, opts, monitor)`, `identity_client`
+#         is `build(Some(signer), opts, monitor)`, and nothing else calls
+#         `build`;
+#       * the client is given no gossip store, no database and no websocket
+#         transport of its own: the file's product code does not say
+#         `gossip`, `database` or `websocket_transport` at all, so neither a
+#         builder call nor an assignment to the builder's public field
+#         passes. Haven's clients read their own relays only (PSI-8), and a
+#         store or a transport handed to the builder is a path for relay data
+#         this check has not read;
 #       * the policy still calls `verify()` — id AND signature — and neither
 #         half alone: a signature covers only the claimed id, so
 #         `verify_signature()` passes any fields swapped under a genuine id;
+#         and `impl AdmitPolicy for VerifiedEvents` opens with exactly
+#         `admit_event`, admitting on `event.verify().is_ok()` and nothing
+#         else, then `admit_auth` — a result dropped, or-ed, asked of some
+#         kinds only or left in a method the trait does not call would each
+#         still spell the call;
+#       * the policy holds one flag and nothing else
+#         (`struct VerifiedEvents { answers_auth: bool }`), written once, from
+#         `authenticator.is_some()`, and `admit_auth` refuses unless it is
+#         set: the pool asks the policy before it answers a NIP-42 challenge
+#         (`relay/inner.rs:1835`), so a client built without the identity's
+#         authenticator refuses to answer one whatever it is later given;
 #       * the policy says nothing: no log macro and no rejection reason. It runs
 #         once per frame a relay chooses to send, and anything it rendered would
 #         be relay-chosen (Security Rule 15);
-#       * no other file constructs a `Client`, a `RelayPool` or a `Relay`. Read
-#         over a comment-stripped view flattened onto one line with no space
-#         beside punctuation, so a chain rustfmt wrapped (`Client::⏎builder(`)
-#         is one token; an import alias, a type alias and the `<Client>::`
-#         form are refused because the scan could not follow them;
+#       * no other file constructs a `Client`, a `RelayPool`, a `Relay` or a
+#         `RelayBuilder` (`Relay::builder(url)` and `RelayBuilder::new(url)`
+#         build one relay outside any client, with a policy field of its
+#         own). Read over a comment-stripped view flattened onto one line
+#         with no space beside punctuation, so a chain rustfmt wrapped
+#         (`Client::⏎builder(`) is one token; an import alias, a type alias
+#         and the `<Client>::` form are refused because the scan could not
+#         follow them;
 #       * no `.database()` read: the pool's database is a second source of
 #         events this guard does not reason about;
-#       * no signer on any relay client but the identity's: the words
-#         `set_signer` and `unset_signer`, and `.signer(` / `::signer(` with or
-#         without a turbofish (`.signer::<Keys>(`), appear nowhere in the three
-#         trees outside `identity_client` —
-#         so `set_signer::<Keys>(`, the path-qualified call
-#         (`ClientBuilder::signer(b, k)`) and a method reference to
-#         `set_signer` or to a builder's `signer` (`ClientBuilder::signer`,
-#         passed as a function) are refused with the plain call, and so is a
-#         write to a builder's public `signer` field (`builder.signer = …`,
-#         `nostr-sdk-0.44.1/src/client/builder.rs:26`); a path THROUGH a
-#         module named `signer` (`nostr::signer::…`) is not one, and neither
-#         is a comparison (`.signer == …`). With a signer the pool
-#         answers a relay's NIP-42 challenge with the identity key on a socket
-#         that carries a circle's routing id, and MDK's relay client signs an
-#         unsigned non-445 event it is handed
-#         (`transport-nostr-adapter/src/sdk_client.rs:668-682`);
-#       * no relay client is told to authenticate but the identity's: every
-#         `automatic_authentication(` is `automatic_authentication(false)`
-#         outside `identity_client`, and `verified_client` says so itself.
-#         Two things can be changed on a client AFTER it is built — its signer
-#         (`Client::set_signer`) and this switch
-#         (`Client::automatic_authentication(&self, enable)`,
-#         `nostr-sdk-0.44.1/src/client/mod.rs:116`) — so both are held here,
-#         and the publish client's values are read back by the test
-#         `the_publish_client_holds_no_signer_and_never_authenticates`. Either
-#         alone keeps the pool from answering a challenge;
-#       * the identity's client (owner-directed 2026-11-16: its own inbox
-#         reads, and a Welcome or kind-445 resend a relay refused with
-#         `auth-required:`) is `identity_client`, in this file: its first
-#         parameter is `signer: Arc<Nip42Signer>` — relay/nip42.rs's type,
-#         imported, never one declared here — and its body installs that
-#         parameter as its one signer, the policy once, and
-#         `automatic_authentication(true)` once. Nip42Signer signs a kind-22242
-#         answer under the identity key and refuses everything else, so the
-#         TYPE is what keeps a signer on a relay client from signing anything
-#         a relay or MDK hands it; who may call it is check 12;
-#       * NOT read: `tests/`. The NIP-42 control client there holds a signer
-#         and authenticates on purpose; a macro that spells either call is
-#         not followed either;
-#       * MDK's relay client is handed the publish client, once. MDK's adapter
-#         is linked with its `sdk` feature, and `NostrSdkRelayClient` builds no
-#         client: its only constructor outside its own tests is
-#         `NostrSdkRelayClient::new(client: Client)`
-#         (`transport-nostr-adapter/src/sdk_client.rs:258` at the pinned rev),
-#         and no other linked MDK crate depends on nostr-sdk. So what it reads
-#         from a relay is verified exactly when the client it is given came
-#         from `verified_client`. Pinned: the type is named in
-#         `relay/manager.rs` and no other source file; that file spells
-#         `NostrSdkRelayClient::new(` once, tests included, inside
-#         `fn fanout_transport`, as `NostrSdkRelayClient::new(self.client.clone())`;
-#         and every `Self { client … }` there is `client: verified_client(…)`,
-#         so `self.client` has one origin.
+#       * no authenticator on any relay client but the identity's. In
+#         `nostr-sdk` 0.45.6 a client answers a NIP-42 challenge with the
+#         `Authenticator` its builder was given and with nothing else: it
+#         holds no signer and has no switch to flip after it is built. So
+#         `.authenticator(` / `::authenticator(`, with or without a
+#         turbofish, a method reference to it and a write to a builder's
+#         public `authenticator` field appear nowhere in the three trees but
+#         `fn build`'s one `builder.authenticator = authenticator;`, whose
+#         only `Some` is `identity_client`'s parameter; the SDK's
+#         `SignerAuthenticator`, which answers with any key it wraps, is
+#         named nowhere; and `impl Authenticator for` appears only in
+#         `relay/nip42.rs`. A path THROUGH a module named `authenticator`
+#         (`nostr_sdk::authenticator::…`) is not one, and neither is a
+#         comparison (`.authenticator == …`). With an authenticator the pool
+#         answers a relay's NIP-42 challenge with the identity key on a
+#         socket that carries a circle's routing id;
+#       * the spellings of the SDK's earlier client API stay refused, so
+#         nothing brings them back with a dependency change: the words
+#         `set_signer` and `unset_signer`, `.signer(` / `::signer(` with or
+#         without a turbofish, a method reference to either, a write to a
+#         `signer` field (`.signer = …`), and any
+#         `automatic_authentication(` that is not the literal `(false)`. A
+#         path THROUGH a module named `signer` (`nostr::signer::…`) is not
+#         one, and neither is a comparison (`.signer == …`);
+#       * the identity's client (owner-directed 2026-11-16; its own inbox
+#         reads, read-only since 2026-12-19) is `identity_client`, in this
+#         file: its first parameter is `signer: Arc<Nip42Signer>` —
+#         relay/nip42.rs's type, imported, never one declared here.
+#         Nip42Signer builds and signs a kind-22242 answer under the identity
+#         key and implements none of the signing or encryption traits, so
+#         the TYPE is what keeps a client that holds it from signing anything
+#         else; who may call it is check 12;
+#       * NOT read: `tests/`. The NIP-42 control client there authenticates
+#         on purpose; a macro that spells a call is not followed either;
+#       * the adapter the MDK runtime is handed rides the publish client.
+#         Haven implements the transport adapter itself
+#         (`relay/runtime_transport.rs`, held by
+#         check_publish_client_no_subscription.sh), and MDK's own adapter and
+#         relay client are named nowhere — nor is the SDK client builder its
+#         adapter crate exports under the `sdk` feature Haven links
+#         (`network_proxy::nostr_builder`, and `FiniteRequests::install`,
+#         which takes and returns one): it hands back a `ClientBuilder`, so
+#         `.build()` on it is a client construction that spells no SDK type.
+#         Pinned: `runtime_transport(` is
+#         called once outside tests, in `nostr/mls/open.rs`, as
+#         `runtime_transport(o.client, …)`; every `SessionHost::open…(` call
+#         outside tests passes `….publish_client().clone()`, and there is at
+#         least one; `RelayManager::publish_client` is `&self.client`; and
+#         every `Self { client … }` in `relay/manager.rs` is
+#         `client: verified_client(…)`, so that client has one origin. A
+#         client that answers a NIP-42 challenge handed over there would put
+#         what Haven publishes on an authenticated connection.
 #
 #     A test that needs a client of its own — a publisher, a witness of what a
 #     relay broadcasts, or a pool whose scripted transport opens no socket —
@@ -915,6 +1014,13 @@ check_ffi_sync_reads_cannot_panic() { # <api.rs>
 #     policy; only a construction that bypasses it is a defect.
 #
 #     What this scan cannot see, so nobody reads more into a green run:
+#       * a type alias of `SessionHost`, behind which an opening that passes
+#         some other client spells no `SessionHost::open…(`;
+#       * a write inside `fn build` to a builder field other than the four
+#         refused by name, or to `authenticator` through an `Option` method
+#         rather than an assignment;
+#       * a `RelayBuilder { … }` struct literal, which reads like a return
+#         type and has to spell every field, a transport included;
 #       * a construction it cannot spell — `let c: Client = Default::default()`
 #         or a `#[derive(Default)]` on a struct holding a `Client`, where the
 #         compiler infers the type; a `macro_rules!` that takes the type as an
@@ -924,13 +1030,14 @@ check_ffi_sync_reads_cannot_panic() { # <api.rs>
 #         structurally; it is not done;
 #       * a client built in a crate outside the three scanned trees. MDK's
 #         relay adapter is such a crate and is linked with its `sdk` feature;
-#         that it builds no client outside its own tests is read from its
-#         source at the pinned rev, not by this scan, and has to be re-read on
-#         every MDK bump (tracker `T-FORGED-COPY-SEEN`);
+#         Haven names none of its client types, and that what Haven does call
+#         in it builds no client is read from its source at the pinned rev,
+#         not by this scan, and has to be re-read on every MDK bump (tracker
+#         `T-FORGED-COPY-SEEN`);
 #       * a `RelayManager` given its client some other way than a `Self { … }`
-#         literal — a field assignment after construction, or a second struct
-#         in `manager.rs` whose own `self.client` reaches `fanout_transport`'s
-#         spelling through a method of the same name;
+#         literal — a field assignment after construction — and the plumbing
+#         inside `nostr/mls/open.rs` between `SessionHost::open`'s `client`
+#         parameter and `o.client`;
 #       * integration tests under `tests/`, which build bare clients freely and
 #         cannot reach the product's;
 #       * text inside a string literal, which reads as code here — and the
@@ -960,12 +1067,18 @@ readonly -a TEST_WITNESS_FILES=(
 )
 # `reqwest::Client` is the Blossom HTTP client and reads no relay; it is
 # renamed out of the view before the scan rather than excused after it.
-readonly _CLIENT_CONSTRUCTION='(^|[^A-Za-z0-9_])(Client::(builder|new|default)|ClientBuilder|RelayPoolBuilder|RelayPool::(builder|new|default)|Relay::new|(Client|RelayPool|Relay)>::)'
-readonly _SDK_RELAY_CLIENT='(^|[^A-Za-z0-9_])NostrSdkRelayClient([^A-Za-z0-9_]|$)'
+# `RelayBuilder::default()` is not in the list: the SDK's relay builder has no
+# `Default` (it is built from a url), and the in-process test relay's builder
+# is `LocalRelayBuilder`.
+readonly _CLIENT_CONSTRUCTION='(^|[^A-Za-z0-9_])(Client::(builder|new|default)|ClientBuilder|RelayPoolBuilder|RelayPool::(builder|new|default)|Relay::(new|builder)|RelayBuilder::new|(Client|RelayPool|Relay|RelayBuilder)>::)'
+readonly _MDK_RELAY_CLIENT='(^|[^A-Za-z0-9_])(NostrSdkRelayClient|NostrRelayClient|NostrTransportAdapter|network_proxy|nostr_builder|FiniteRequests)([^A-Za-z0-9_]|$)'
 # A signer given to, set on or taken off a relay client, in every spelling
 # check 11's block lists.
 readonly _SIGNER='(^|[^A-Za-z0-9_])(un)?set_signer([^A-Za-z0-9_]|$)|\.signer(::<|\(|=[^=])|::signer(::<|[^A-Za-z0-9_:]|$)'
-readonly _CLIENT_ALIAS='(^|[^A-Za-z0-9_])(Client|ClientBuilder|RelayPool|RelayPoolBuilder|Relay) as |=([A-Za-z0-9_]+::)*(Client|RelayPool|Relay);'
+# An authenticator given to a relay client, in every spelling check 11's block
+# lists, and the SDK's any-key authenticator by name.
+readonly _AUTHENTICATOR='\.authenticator(::<|\(|=[^=])|::authenticator(::<|[^A-Za-z0-9_:]|$)|(^|[^A-Za-z0-9_])SignerAuthenticator([^A-Za-z0-9_]|$)'
+readonly _CLIENT_ALIAS='(^|[^A-Za-z0-9_])(Client|ClientBuilder|RelayPool|RelayPoolBuilder|Relay|RelayBuilder) as |=([A-Za-z0-9_]+::)*(Client|RelayPool|Relay|RelayBuilder);'
 
 # stdin, flattened onto one line with no space beside punctuation.
 _tight() {
@@ -1001,6 +1114,45 @@ _outside_test_modules() { # <file>
   code_view "$1" | awk -v want=0 "${_TEST_MODULE_AWK}"
 }
 
+# A body pin reads the first `fn <name>` it meets, so a second definition of a
+# pinned name is a body no check has read. <scope> is the view the pin's reader
+# takes: `file` (fn_body_flat, tests included) or `product`
+# (_product_fn_tight, outside the test modules).
+_defined_once() { # <check> <scope> <file> <fn-name>...
+  local check="$1" scope="$2" file="$3" view name n where=''
+  shift 3
+  if [[ "${scope}" == product ]]; then
+    view="$(_outside_test_modules "${file}")"
+    where=' outside its tests'
+  else
+    view="$(code_view "${file}")"
+  fi
+  for name in "$@"; do
+    n="$(grep -cE "(^|[^A-Za-z0-9_])fn ${name}[[:space:]]*[(<]" <<<"${view}")"
+    if (( n > 1 )); then
+      lfail "(${check}) $(basename "${file}") defines fn ${name} ${n} times${where}, expected once. The pin on its body reads the first definition it meets, so the other is a body this check has not read — and may be the one that is called."
+    fi
+  done
+}
+
+# The arguments of every call of <callee ERE> in a tight view (stdin), one call
+# per line, read to the parenthesis that closes it.
+_call_args() { # <callee ERE>
+  awk -v callee="$1" '{
+    s = $0
+    while (match(s, callee "\\(")) {
+      s = substr(s, RSTART + RLENGTH); depth = 1; out = ""
+      for (k = 1; k <= length(s) && depth > 0; k++) {
+        ch = substr(s, k, 1)
+        if (ch == "(") depth++
+        else if (ch == ")") depth--
+        if (depth > 0) out = out ch
+      }
+      print out
+    }
+  }'
+}
+
 check_relay_events_verified() { # <core-src-dir> <ffi-src-dir> <soak-src-dir>
   local core_dir="$1" ffi_dir="$2" soak_dir="$3" verified="$1/relay/verified.rs"
   _lf=0
@@ -1010,79 +1162,93 @@ check_relay_events_verified() { # <core-src-dir> <ffi-src-dir> <soak-src-dir>
     return "$_lf"
   fi
 
-  # The file outside its tests: the policy and the constructor.
+  # The file outside its tests: the policy and the one construction.
   local product
   product="$(_outside_test_modules "${verified}" | _tight)"
 
   local constructor
-  constructor="$(fn_body_flat 'verified_client' "${verified}" | _tight)"
+  constructor="$(_product_fn_tight 'build' "${verified}")"
   if [[ -z "${constructor}" ]]; then
-    lfail "(11) relay/verified.rs defines no verified_client(). That function is the one place a relay client is built, so that none can be built without the policy."
-  elif [[ "${constructor}" != *".admit_policy(VerifiedEvents)"* ]]; then
-    lfail "(11) verified_client() no longer installs the policy (\`.admit_policy(VerifiedEvents)\`). nostr-relay-pool 0.44.3 hands on an event whose claimed id it has seen before without checking it, so every client built here would act on a relay's forgery — and no test with an honest relay can tell."
-  elif (( $(grep -o 'admit_policy' <<<"${constructor}" | wc -l) != 1 )); then
-    lfail "(11) verified_client() names admit_policy more than once. The builder keeps the LAST policy it is given and its field is public, so a second \`.admit_policy(...)\` or an assignment after the first replaces VerifiedEvents while the first call still reads as installed."
+    lfail "(11) relay/verified.rs defines no build(). That function is the one place a relay client is built, so that none can be built without the policy."
+  else
+    if [[ "${constructor}" != *"Client::builder().admit_policy(VerifiedEvents{answers_auth:authenticator.is_some(),})"* ]]; then
+      lfail "(11) build() no longer installs the policy on the client it builds (\`Client::builder().admit_policy(VerifiedEvents { answers_auth: authenticator.is_some() })\`). The policy is the check on a relay's events that Haven holds itself; a client built without it rests on the pool's own check alone — and no test with an honest relay can tell."
+    fi
+    if ! grep -qE '^fn build\(authenticator:Option<Arc<dyn Authenticator>>,' <<<"${constructor}" \
+      || [[ "${constructor}" != *"builder.authenticator=authenticator;"* ]]; then
+      lfail "(11) build() no longer gives the client exactly the authenticator it is handed (\`builder.authenticator = authenticator;\`, its first parameter). What answers a relay's NIP-42 challenge is decided by build()'s two callers and nowhere else."
+    fi
+  fi
+  if (( $(grep -o 'admit_policy' <<<"${product}" | wc -l) != 1 )); then
+    lfail "(11) relay/verified.rs does not name admit_policy exactly once outside its tests. The builder keeps the LAST policy it is given and its field is public, so a second \`.admit_policy(...)\` or an assignment after the first replaces VerifiedEvents while the first call still reads as installed."
   fi
   local disarm
-  for disarm in 'gossip' 'admit_policy='; do
+  for disarm in 'gossip' 'admit_policy=' 'database' 'websocket_transport'; do
     if [[ "${product}" == *"${disarm}"* ]]; then
-      lfail "(11) relay/verified.rs disarms the policy (\`${disarm}\`). The SDK hands every event to a gossip store BEFORE it asks the admission policy, so a client given one — by the builder's call or by assigning its public field — takes in a forged relay list and refuses it only afterwards; and assigning the builder's admit_policy field replaces or unsets what verified_client() installs."
+      lfail "(11) relay/verified.rs disarms the policy (\`${disarm}\`). A gossip store, a database or a websocket transport given to the client — by the builder's call or by assigning its public field — is a path for relay data this check has not read; and assigning the builder's admit_policy field replaces or unsets what build() installs."
     fi
   done
-  if (( $(grep -oE "${_CLIENT_CONSTRUCTION}" <<<"${product}" | wc -l) != 2 )); then
-    lfail "(11) relay/verified.rs must hold exactly two client constructions outside its test module — verified_client()'s and identity_client()'s. A third one, above the tests or below them, is a client built without the policy, in the one file this check does not scan for them."
+  if (( $(grep -oE "${_CLIENT_CONSTRUCTION}" <<<"${product}" | wc -l) != 1 )); then
+    lfail "(11) relay/verified.rs must hold exactly one client construction outside its test module — build()'s. A second one, above the tests or below them, is a client built without the policy, in the one file this check does not scan for them."
   fi
 
-  # The anonymous constructor: no signer, never told to authenticate.
-  if [[ -n "${constructor}" ]]; then
-    if grep -qE "${_SIGNER}" <<<"${constructor}" \
-      || [[ "${constructor}" != *"automatic_authentication(false)"* || "${constructor}" == *"automatic_authentication(true)"* ]]; then
-      lfail "(11) verified_client() holds a signer or does not switch authentication off (\`automatic_authentication(false)\`). It builds the engine, publish and every other anonymous client: answering a challenge there signs a relay's challenge with the identity key on a socket that carries a circle's routing id."
-    fi
+  # The two constructors: the anonymous one, and the one that answers a NIP-42
+  # challenge (owner-directed, 2026-11-16) with the authenticator it is handed —
+  # one that signs the answer to a challenge and nothing else.
+  local anonymous identity
+  anonymous="$(_product_fn_tight 'verified_client' "${verified}")"
+  identity="$(_product_fn_tight 'identity_client' "${verified}")"
+  if [[ -z "${anonymous}" ]]; then
+    lfail "(11) relay/verified.rs defines no verified_client(). It builds the engine, publish and every other anonymous client; without it they have no constructor this check can hold."
+  elif [[ "${anonymous}" != 'fn verified_client('*')->Client{build(None,opts,monitor)}' ]]; then
+    lfail "(11) verified_client() is not exactly \`build(None, opts, monitor)\`. It builds the engine, publish and every other anonymous client: with an authenticator there the pool answers a relay's NIP-42 challenge with the identity key on a socket that carries a circle's routing id."
   fi
-
-  # The one authenticating constructor (owner-directed, 2026-11-16): the same
-  # policy, and the NIP-42 signer it is handed — a signer that signs the answer
-  # to a challenge and nothing else — as its only signer.
-  local identity
-  identity="$(fn_body_flat 'identity_client' "${verified}" | _tight)"
   if [[ -z "${identity}" ]]; then
-    lfail "(11) relay/verified.rs defines no identity_client(). It is the one place a client that answers a NIP-42 challenge is built; without it the inbox reads and auth-required retries have no constructor this check can hold."
+    lfail "(11) relay/verified.rs defines no identity_client(). It is the one place a client that answers a NIP-42 challenge is built; without it the inbox reads have no constructor this check can hold."
   else
-    if ! grep -qE 'fn identity_client\(signer:Arc<Nip42Signer>,' <<<"${identity}"; then
-      lfail "(11) identity_client()'s first parameter is no longer \`signer: Arc<Nip42Signer>\`. The signer type is the scope: Nip42Signer signs a kind-22242 answer under the identity key and refuses everything else, while \`Keys\` or any other NostrSigner would let the pool — and whatever reaches the client — sign anything."
+    if ! grep -qE '^fn identity_client\(signer:Arc<Nip42Signer>,' <<<"${identity}"; then
+      lfail "(11) identity_client()'s first parameter is no longer \`signer: Arc<Nip42Signer>\`. The type is the scope: Nip42Signer builds and signs a kind-22242 answer under the identity key and nothing else, while any other authenticator would answer with a key whose scope this check cannot see."
     fi
-    if [[ "${identity}" != *".admit_policy(VerifiedEvents)"* ]] \
-      || (( $(grep -o 'admit_policy' <<<"${identity}" | wc -l) != 1 )); then
-      lfail "(11) identity_client() does not install the policy exactly once (\`.admit_policy(VerifiedEvents)\`). An authenticated client reads the account's own inbox; without the policy it acts on a relay's forgery under an id it has seen."
-    fi
-    if (( $(grep -oE "${_SIGNER}" <<<"${identity}" | wc -l) != 1 )) \
-      || ! grep -qE '\.signer\(signer( as Arc<dyn NostrSigner>)?\)' <<<"${identity}"; then
-      lfail "(11) identity_client() must install exactly one signer, its own \`signer\` parameter (\`.signer(signer as Arc<dyn NostrSigner>)\`). Any other signer would answer challenges — and sign whatever the pool or MDK hands it — with a key whose scope this check cannot see."
-    fi
-    if (( $(grep -o 'automatic_authentication(true)' <<<"${identity}" | wc -l) != 1 )); then
-      lfail "(11) identity_client() must switch authentication on exactly once (\`automatic_authentication(true)\`). It is the client the inbox reads and auth-required retries are made on; one that does not answer a challenge is refused by every relay that gates them."
+    if [[ "${identity}" != *')->Client{build(Some(signer),opts,monitor)}' ]]; then
+      lfail "(11) identity_client() is not exactly \`build(Some(signer), opts, monitor)\`. Its own \`signer\` parameter is the one authenticator a relay client of Haven's holds, on the one construction that carries the policy."
     fi
   fi
-  if (( $(grep -oE "${_SIGNER}" <<<"${product}" | wc -l) != 1 )) \
-    || (( $(grep -o 'automatic_authentication(true)' <<<"${product}" | wc -l) != 1 )) \
-    || (( $(grep -o 'automatic_authentication(' <<<"${product}" | wc -l) != $(grep -o 'automatic_authentication(false)' <<<"${product}" | wc -l) + 1 )); then
-    lfail "(11) relay/verified.rs gives a relay client a signer, or switches authentication, outside identity_client(). The file holds exactly one signer and one \`automatic_authentication(true)\`, both in identity_client(); every other switch is the literal \`false\`."
+  if (( $(grep -oE '(^|[^.A-Za-z0-9_])build\(' <<<"${product}" | wc -l) != 3 )); then
+    lfail "(11) relay/verified.rs calls build() from somewhere other than verified_client() and identity_client(), once each. A third caller is a client whose authenticator this check has not read."
+  fi
+  if (( $(grep -oE "${_AUTHENTICATOR}" <<<"${product}" | wc -l) != 1 )) \
+    || grep -qE "${_SIGNER}" <<<"${product}" \
+    || [[ "${product}" == *"automatic_authentication("* ]]; then
+    lfail "(11) relay/verified.rs gives a relay client an authenticator or a signer outside build()'s one assignment. The file holds exactly one \`builder.authenticator = authenticator;\`, whose only \`Some\` is identity_client()'s parameter."
   fi
   if [[ "${product}" != *"use super::nip42::Nip42Signer;"* || "${product}" == *"struct Nip42Signer"* ]]; then
     lfail "(11) relay/verified.rs's Nip42Signer is not relay/nip42.rs's. identity_client() is held by the TYPE it takes; a type of the same name declared or imported from elsewhere carries none of that signer's refusals."
   fi
 
-  local policy
-  policy="$(fn_body_flat 'admit_event' "${verified}" | _tight)"
+  _defined_once 11 product "${verified}" build verified_client identity_client admit_event admit_auth
+  local policy auth named=0
+  policy="$(_product_fn_tight 'admit_event' "${verified}")"
   if [[ "${policy}" != *"event.verify()"* ]]; then
-    lfail "(11) the policy's admit_event() no longer calls event.verify(). verify() checks the id AND the signature; nothing else in Haven or in the pool does once an id has been seen."
+    named=1
+    lfail "(11) the policy's admit_event() no longer calls event.verify(). verify() checks the id AND the signature, and it is the check on a relay's events that Haven holds itself."
   fi
   if [[ "${policy}" == *"verify_signature"* || "${policy}" == *"verify_id"* ]]; then
+    named=1
     lfail "(11) the policy's admit_event() checks half an event. A signature covers the claimed id alone, so verify_signature() passes any author, content, kind, tag or timestamp swapped under a genuine id; verify_id() alone passes any signature. Only verify() is both."
   fi
-  if [[ "${product}" != *"struct VerifiedEvents;"* ]]; then
-    lfail "(11) VerifiedEvents is no longer a field-less struct. It must hold no state: anything it kept would be state a relay can reach, one frame at a time."
+  auth="$(_product_fn_tight 'admit_auth' "${verified}")"
+  if [[ "${auth}" != *"{let status=if self.answers_auth{AdmitStatus::Success}else{AdmitStatus::Rejected{reason:None}};Box::pin(async move{Ok(status)})}" ]]; then
+    named=1
+    lfail "(11) the policy's admit_auth() no longer refuses unless the client holds the identity's authenticator (\`if self.answers_auth { Success } else { Rejected { reason: None } }\`). The pool asks it before it answers a NIP-42 challenge, so it is what keeps an anonymous client from answering one whatever it is later given."
+  fi
+  # The two methods as they are, first in the trait's own impl, each deciding
+  # on its one test and nothing else.
+  if (( named == 0 )) && [[ "${product}" != *"impl AdmitPolicy for VerifiedEvents{fn admit_event<'a>(&'a self,_relay_url:&'a RelayUrl,_subscription_id:&'a SubscriptionId,event:&'a Event,)->Admission<'a>{let status=if event.verify().is_ok(){AdmitStatus::Success}else{AdmitStatus::Rejected{reason:None}};Box::pin(async move{Ok(status)})}fn admit_auth<'a>(&'a self,_relay_url:&'a RelayUrl)->Admission<'a>{let status=if self.answers_auth{AdmitStatus::Success}else{AdmitStatus::Rejected{reason:None}};Box::pin(async move{Ok(status)})}"* ]]; then
+    lfail "(11) the policy no longer opens exactly as \`impl AdmitPolicy for VerifiedEvents\` with admit_event() as \`if event.verify().is_ok() { Success } else { Rejected { reason: None } }\` and admit_auth() after it. admit_event() admits on verify()'s result alone, for every event, in the method the pool calls: a verify() whose result is dropped, or-ed with anything, asked of some kinds only, or left in a method of another name admits what it reads as refusing — and the trait's own admit_event() admits everything."
+  fi
+  if [[ "${product}" != *"struct VerifiedEvents{answers_auth:bool,}"* ]] \
+    || (( $(grep -o 'answers_auth' <<<"${product}" | wc -l) != 3 )); then
+    lfail "(11) VerifiedEvents is no longer a struct holding the one flag \`answers_auth: bool\`, written by build() and read by admit_auth() alone. It must hold no other state: anything it kept would be state a relay can reach, one frame at a time."
   fi
   local said
   for said in 'log::' 'println!' 'eprintln!' 'dbg!' 'tracing::' 'reason:Some' 'AdmitStatus::rejected('; do
@@ -1134,41 +1300,74 @@ check_relay_events_verified() { # <core-src-dir> <ffi-src-dir> <soak-src-dir>
 
     hits="$(grep -oE "${_CLIENT_CONSTRUCTION}" <<<"${view}" | sort -u | tr '\n' ' ')"
     if [[ -n "${hits}" ]]; then
-      lfail "(11) ${rel} builds a relay client of its own (${hits}). Only relay/verified.rs may: a client built anywhere else carries no policy, so it acts on an event a relay forged under an id it has seen. Call verified_client(); a test's own publisher or witness is declared with a trailing '${TEST_WITNESS_MARKER}'."
+      lfail "(11) ${rel} builds a relay client of its own (${hits}). Only relay/verified.rs may: a client built anywhere else carries no policy, so what it reads from a relay is not held to Haven's check. Call verified_client(); a test's own publisher or witness is declared with a trailing '${TEST_WITNESS_MARKER}'."
     fi
     if grep -qE "${_CLIENT_ALIAS}" <<<"${view}"; then
-      lfail "(11) ${rel} renames a relay client type (an \`as\` import or a type alias of Client / RelayPool / Relay). This scan reads constructions by the type's own name, so a renamed one would be built unseen."
+      lfail "(11) ${rel} renames a relay client type (an \`as\` import or a type alias of Client / RelayPool / Relay / RelayBuilder). This scan reads constructions by the type's own name, so a renamed one would be built unseen."
     fi
     if [[ "${view}" == *".database()"* ]]; then
       lfail "(11) ${rel} reads a client's database (\`.database()\`). The pool's database is a second source of relay events; Haven reads a relay only through a fetch or a notification of a client verified_client() built."
     fi
+    if grep -qE "${_AUTHENTICATOR}" <<<"${view}"; then
+      lfail "(11) ${rel} gives a relay client an authenticator (\`.authenticator(\` / \`::authenticator(\` / \`.authenticator =\` / SignerAuthenticator). No relay client of Haven's holds one but the client relay/verified.rs's identity_client() builds around the NIP-42 signer: with one the pool answers a relay's NIP-42 challenge with it — on the publish client that is the identity key, bound by its signature to a circle's routing id, the device's address and the time."
+    fi
+    if [[ "${view}" == *"impl Authenticator for"* && "${file}" != "${core_dir}/relay/nip42.rs" ]]; then
+      lfail "(11) ${rel} implements the SDK's Authenticator. relay/nip42.rs's Nip42Signer is the one type that answers a relay's NIP-42 challenge, with a kind-22242 event and nothing else."
+    fi
     if grep -qE "${_SIGNER}" <<<"${view}"; then
-      lfail "(11) ${rel} gives a relay client a signer (\`set_signer\` / \`.signer(\` / \`::signer(\` / \`.signer =\`). No relay client of Haven's holds a key but the one relay/verified.rs's identity_client() builds around the NIP-42 signer: with one the pool answers a relay's NIP-42 challenge with it — on the publish client that is the identity key, bound by its signature to a circle's routing id, the device's address and the time — and MDK's relay client signs an unsigned non-445 event it is handed. Events are signed where they are built, never by a client."
+      lfail "(11) ${rel} gives a relay client a signer (\`set_signer\` / \`.signer(\` / \`::signer(\` / \`.signer =\`). No relay client of Haven's holds a key: the one client that answers a relay's NIP-42 challenge is built by relay/verified.rs's identity_client(), around an authenticator that signs that answer and nothing else. Events are signed where they are built, never by a client."
     fi
     if (( $(grep -o 'automatic_authentication(' <<<"${view}" | wc -l) != $(grep -o 'automatic_authentication(false)' <<<"${view}" | wc -l) )); then
-      lfail "(11) ${rel} sets a relay client's \`automatic_authentication\` to something other than the literal \`false\`. It can be switched on a built client (\`Client::automatic_authentication(&self, enable)\`), and a client that authenticates answers a relay's NIP-42 challenge the day it holds a signer. Every relay client of Haven's is built with \`automatic_authentication(false)\` and none is ever told otherwise."
+      lfail "(11) ${rel} sets a relay client's \`automatic_authentication\` to something other than the literal \`false\`. Every relay client of Haven's but identity_client()'s refuses a relay's NIP-42 challenge, and nothing may switch that."
     fi
-  done < <(grep -rlE --include='*.rs' 'Client|RelayPool|Relay|database|signer|automatic_authentication' "$@" 2>/dev/null | sort)
+    if grep -qE "${_MDK_RELAY_CLIENT}" <<<"${view}"; then
+      lfail "(11) ${rel} names MDK's relay client or adapter, or its SDK client builder (NostrSdkRelayClient / NostrRelayClient / NostrTransportAdapter / network_proxy / nostr_builder / FiniteRequests). The first three act on whichever client they are handed and verify nothing themselves; the builder hands back the SDK's own ClientBuilder — a relay client built outside relay/verified.rs, with no policy of Haven's on it. The MDK runtime is handed Haven's own adapter (relay/runtime_transport.rs), over the publish client verified_client() built."
+    fi
+  done < <(grep -rlE --include='*.rs' 'Client|RelayPool|Relay|database|signer|automatic_authentication|uthenticator|NostrTransportAdapter|network_proxy|nostr_builder|FiniteRequests' "$@" 2>/dev/null | sort)
 
-  # MDK's relay client: handed the publish client, once, in manager.rs.
-  local manager="${core_dir}/relay/manager.rs" named handover mgr_all mgr_product
-  named="$(grep -rlE --include='*.rs' "${_SDK_RELAY_CLIENT}" "$@" 2>/dev/null | sort | tr '\n' ' ')"
-  for file in ${named}; do
-    if [[ "${file}" != "${manager}" ]] && grep -qE "${_SDK_RELAY_CLIENT}" <<<"$(code_view "${file}")"; then
-      lfail "(11) ${file#"${REPO_ROOT}/"} names MDK's relay client (NostrSdkRelayClient). It builds no client and acts on whichever one it is handed, so it is handed one in relay/manager.rs alone — RelayManager::fanout_transport(), over the publish client verified_client() built. Take the transport from there."
+  # The adapter the MDK runtime is handed rides the publish client: built once,
+  # over the client the session was opened with, and every session is opened
+  # with RelayManager's.
+  local manager="${core_dir}/relay/manager.rs" opening="${core_dir}/nostr/mls/open.rs"
+  local mgr_product shipped calls built=0 opened=0 statement
+  while IFS= read -r file; do
+    rel="${file#"${REPO_ROOT}/"}"
+    if [[ "${file}" == "${soak_dir}/"* ]]; then
+      shipped="$(code_view "${file}" | _tight)"
+    else
+      shipped="$(_outside_test_modules "${file}" | _tight)"
     fi
-  done
+    calls=$(( $(grep -o 'runtime_transport(' <<<"${shipped}" | wc -l) - $(grep -o 'fn runtime_transport(' <<<"${shipped}" | wc -l) ))
+    if [[ "${file}" == "${opening}" ]]; then
+      built="${calls}"
+      if (( calls != 1 )) || [[ "${shipped}" != *"runtime_transport(o.client,"* ]]; then
+        lfail "(11) nostr/mls/open.rs must build the runtime's transport exactly once outside its tests, over the client the session was opened with (\`runtime_transport(o.client, …)\`). The adapter sends every commit, Welcome and location on the client it is handed."
+      fi
+    elif (( calls > 0 )); then
+      lfail "(11) ${rel} calls runtime_transport( outside a test module. The runtime's transport is built once, in nostr/mls/open.rs, over the publish client; a second one built here rides a client this check has not read."
+    fi
+    while IFS= read -r statement; do
+      [[ -n "${statement}" ]] || continue
+      opened=$(( opened + 1 ))
+      if [[ "${statement}" != *".publish_client().clone()"* ]]; then
+        lfail "(11) ${rel} opens a session without handing it RelayManager's publish client (a \`SessionHost::open…(\` call that does not pass \`….publish_client().clone()\`). Whatever client it is handed is the one every commit, Welcome and location is sent on; the identity's would put them on a connection that answered a NIP-42 challenge."
+      fi
+    done < <(_call_args 'SessionHost::open[a-z_]*' <<<"${shipped}")
+  done < <(grep -rlE --include='*.rs' 'runtime_transport|SessionHost' "$@" 2>/dev/null | sort)
+  if (( built == 0 )) && { [[ ! -f "${opening}" ]] || ! grep -q 'runtime_transport' "${opening}"; }; then
+    lfail "(11) nostr/mls/open.rs is gone, or no longer names runtime_transport. It is where the runtime's transport is built over the publish client; without it this check cannot tell which client the adapter rides."
+  fi
+  if (( opened == 0 )); then
+    lfail "(11) no \`SessionHost::open…(\` call outside a test module. The session's one opening is where the publish client is handed over; without it this check reads nothing and the handover is pinned nowhere."
+  fi
   if [[ -f "${manager}" ]]; then
-    mgr_all="$(code_view "${manager}" | _tight)"
     mgr_product="$(_outside_test_modules "${manager}" | _tight)"
-    handover="$(fn_body_flat 'fanout_transport' "${manager}" | _tight)"
-    if (( $(grep -o 'NostrSdkRelayClient::new(' <<<"${mgr_all}" | wc -l) != 1 )) \
-      || [[ "${handover}" != *'NostrSdkRelayClient::new(self.client.clone())'* ]]; then
-      lfail "(11) relay/manager.rs must hand MDK's relay client the publish client exactly once: \`NostrSdkRelayClient::new(self.client.clone())\` inside fn fanout_transport, and nowhere else in the file, tests included. MDK's client verifies nothing itself (it forwards what the client it holds admits), so handed any other client it would act on a relay's forgery, and send on sockets the publish pool does not own."
-    fi
     if (( $(grep -o 'Self{client' <<<"${mgr_product}" | wc -l) != $(grep -o 'Self{client:verified_client(' <<<"${mgr_product}" | wc -l) )) \
       || [[ "${mgr_product}" != *'Self{client:verified_client('* ]]; then
-      lfail "(11) relay/manager.rs builds a value whose \`client\` is not \`verified_client(…)\`. fanout_transport() hands \`self.client\` to MDK's relay client, so every \`Self { client … }\` in this file has to spell where that client came from."
+      lfail "(11) relay/manager.rs builds a value whose \`client\` is not \`verified_client(…)\`. publish_client() hands \`self.client\` to the session's transport, so every \`Self { client … }\` in this file has to spell where that client came from."
+    fi
+    if [[ "${mgr_product}" != *'fn publish_client(&self)->&Client{&self.client}'* ]]; then
+      lfail "(11) relay/manager.rs's publish_client() is no longer \`&self.client\`. It is the client the session's transport sends on, and the one this file builds with verified_client()."
     fi
   fi
 
@@ -1192,44 +1391,83 @@ check_relay_events_verified() { # <core-src-dir> <ffi-src-dir> <soak-src-dir>
 # ---------------------------------------------------------------------------
 # 12. The identity's NIP-42 reach stays where the owner put it.
 #
-#     Owner-directed (2026-11-16, matching White Noise): Haven answers a
-#     relay's NIP-42 challenge with the identity key for its own inbox reads,
-#     and for a Welcome or kind-445 resend a relay refused with
-#     `auth-required:` — nowhere else. Check 11 holds the one constructor; this
+#     Owner-directed (2026-11-16, matching White Noise; narrowed 2026-12-19):
+#     Haven answers a relay's NIP-42 challenge with the identity key for its
+#     own inbox reads — nowhere else, and nothing Haven publishes is sent on a
+#     connection that answered one: `auth-required:` to an anonymous send is
+#     that relay's final refusal. Check 11 holds the one constructor; this
 #     holds who may reach it. Each piece is one plausible line that every test
 #     of an honest relay passes: a profile lookup on an identity client signs
 #     the user in to a relay the user never chose (and makes
 #     `memberPickerStrangerLookupNote`'s "the request carries no signature"
 #     false), a circle REQ on one binds the identity to the circle's routing
-#     id, and a second construction of the signer is a second copy of the key.
+#     id, a send on one binds it to what is sent, and a second construction of
+#     the signer is a second copy of the key.
 #
 #     What is pinned, over each file's comment-stripped view:
 #       * `identity_client` is named outside relay/verified.rs only in
 #         IDENTITY_CLIENT_FILES — the per-call connections and the live
-#         session's inbox socket;
-#       * the per-call helpers (`with_identity_relay`,
-#         `send_signed_once_authenticated`) only in IDENTITY_CALL_FILES — their
-#         own module, and the inbox reads and auth-required retries;
-#       * a kind-22242 event (`Kind::Authentication`, `EventBuilder::auth(`, the
-#         number) only in AUTH_EVENT_FILES or inside a top-level
-#         `#[cfg(test)] mod`: the pool builds the answer and the signer checks
-#         it, and nothing else in the product has a reason to make one;
+#         session's inbox socket — and outside their tests those files send
+#         nothing on any client (`.send_event(`, `.send_msg(`, `.batch_msg(`,
+#         `ClientMessage::Event`);
+#       * the per-call helper (`with_identity_relay`) only in
+#         IDENTITY_CALL_FILES — its own module, and the inbox reads;
+#       * the authenticated resend is named nowhere, tests included
+#         (`send_signed_once_authenticated`, `send_once_authenticated`,
+#         `publish_authenticated`, `AuthSendOutcome`, `auth_send_ceiling`,
+#         `IdentityUse`, `.authenticating(`);
+#       * the path every commit, Welcome and location leaves by — every file
+#         under `nostr/mls/`, `relay/runtime_transport.rs` and
+#         `relay/fanout.rs` — never names the signer, the constructor, the
+#         helper or the module that holds them;
+#       * a kind-22242 event (`Kind::Authentication`, `ClientAuthentication`,
+#         `EventBuilder::auth(`, the number) only in AUTH_EVENT_FILES or inside
+#         a top-level `#[cfg(test)] mod`: the signer builds the answer, and
+#         nothing else in the product has a reason to make one;
 #       * `Nip42Signer::new(` outside test modules only in circle/manager.rs,
 #         from the session's own keys;
 #       * the profile module and the discovery plane never name the signer,
-#         the constructor, the helpers or the module that holds them.
+#         the constructor, the helpers or the module that holds them;
+#       * relay/identity.rs registers one relay, with the publish pool's
+#         options as they are and for reading only
+#         (`.opts(publish_relay_options()).capabilities(RelayCapabilities::READ)`),
+#         and names no other capability: the SDK sends no `EVENT` to a relay
+#         registered without WRITE;
+#       * no file takes a relay's capability handle outside a test
+#         (`.capabilities()` with no argument, `::capabilities(`,
+#         `AtomicRelayCapabilities`): its `add` and `store` give a
+#         registered relay a direction it was not registered with — in
+#         `nostr-sdk` 0.45.6 the only way besides a second registration
+#         (`pool/mod.rs`) — so read-only stays decided where the relay is
+#         registered. `leaf_node().capabilities()`, an MLS leaf's list, is
+#         set aside by that spelling;
+#       * in relay/live_sync/session.rs `build_engine_client` is exactly
+#         `verified_client(live_pool_options(), Some(Monitor::new(64)))` and
+#         takes no signer; `build_inbox_client` is exactly
+#         `identity_client(signer, live_pool_options(), Some(Monitor::new(64)))`
+#         and is called once; and `identity_client(` appears nowhere else
+#         there outside the tests. The inbox socket's pool answers a
+#         challenge (owner-directed 2026-11-16); the engine's never does.
 #     A name, not a call: a function passed by name reaches the same code. Not
-#     read: `tests/`, and a re-export under another name.
+#     read: `tests/`, and a re-export under another name. Not seen: the live
+#     inbox pool's relays are registered by `register_live` with the SDK's
+#     default capabilities, so that nothing is sent on them rests on the
+#     no-send pin above, not on a capability; and which of the two clients
+#     the session then uses for what.
 # ---------------------------------------------------------------------------
 readonly -a IDENTITY_CLIENT_FILES=('relay/identity.rs' 'relay/live_sync/session.rs')
-readonly -a IDENTITY_CALL_FILES=('relay/identity.rs' 'relay/manager.rs' 'relay/fanout.rs')
+readonly -a IDENTITY_CALL_FILES=('relay/identity.rs' 'relay/manager.rs')
 # recording_front.rs is compiled only with `test-utils`: the gating front that
 # checks the AUTH frames it is sent.
 readonly -a AUTH_EVENT_FILES=('relay/nip42.rs' 'relay/recording_front.rs')
+# With every file under nostr/mls/, the path what Haven publishes leaves by.
+readonly -a ANONYMOUS_SEND_FILES=('relay/runtime_transport.rs' 'relay/fanout.rs')
 readonly _IDENTITY_CLIENT_NAME='(^|[^A-Za-z0-9_])identity_client([^A-Za-z0-9_]|$)'
-readonly _IDENTITY_CALL_NAME='(^|[^A-Za-z0-9_])(with_identity_relay|send_signed_once_authenticated)([^A-Za-z0-9_]|$)'
-readonly _AUTH_EVENT='Kind::Authentication|EventBuilder::auth\(|(^|[^0-9A-Za-z_])22242([^0-9A-Za-z_]|$)'
-readonly _IDENTITY_ANY='(^|[^A-Za-z0-9_])(Nip42Signer|nip42_signer|identity_client|with_identity_relay|send_signed_once_authenticated|IdentityRelay)([^A-Za-z0-9_]|$)|relay::(identity|nip42)([^A-Za-z0-9_]|$)'
+readonly _IDENTITY_CALL_NAME='(^|[^A-Za-z0-9_])with_identity_relay([^A-Za-z0-9_]|$)'
+readonly _AUTH_RESEND='(^|[^A-Za-z0-9_])(send_signed_once_authenticated|send_once_authenticated|publish_authenticated|AuthSendOutcome|auth_send_ceiling|IdentityUse)([^A-Za-z0-9_]|$)|\.authenticating\('
+readonly _AUTH_EVENT='Kind::Authentication|ClientAuthentication|EventBuilder::auth\(|(^|[^0-9A-Za-z_])22242([^0-9A-Za-z_]|$)'
+readonly _IDENTITY_ANY='(^|[^A-Za-z0-9_])(Nip42Signer|nip42_signer|identity_client|with_identity_relay|IdentityRelay)([^A-Za-z0-9_]|$)|relay::(identity|nip42)([^A-Za-z0-9_]|$)'
+readonly _CLIENT_SEND='\.(send_event|send_event_to|send_event_builder|send_msg|batch_msg)\(|ClientMessage::(Event|event)([^A-Za-z0-9_]|$)'
 
 # Whether <file> is <core-dir>/<one of the remaining args>.
 _core_file_in() { # <file> <core-dir> <rel>...
@@ -1261,11 +1499,18 @@ check_identity_scope() { # <core-src-dir> <ffi-src-dir> <soak-src-dir>
     fi
     if grep -qE "${_IDENTITY_CALL_NAME}" <<<"${view}" \
       && ! _core_file_in "${file}" "${core_dir}" "${IDENTITY_CALL_FILES[@]}"; then
-      lfail "(12) ${rel} names an identity connection helper (with_identity_relay / send_signed_once_authenticated). They authenticate as the user, and are for the inbox reads and the auth-required retries alone. Change IDENTITY_CALL_FILES only with the owner's decision that needs it."
+      lfail "(12) ${rel} names an identity connection helper (with_identity_relay). It authenticates as the user, and is for the account's own inbox reads alone. Change IDENTITY_CALL_FILES only with the owner's decision that needs it."
+    fi
+    if grep -qE "${_AUTH_RESEND}" <<<"${view}"; then
+      lfail "(12) ${rel} names the authenticated resend (send_signed_once_authenticated / send_once_authenticated / publish_authenticated / AuthSendOutcome / auth_send_ceiling / IdentityUse / .authenticating(). Nothing Haven publishes is sent on a connection that answered a NIP-42 challenge (owner-directed 2026-12-19): \`auth-required:\` is a relay's final refusal, and the identity's connections only read."
+    fi
+    if { [[ "${file}" == "${core_dir}/nostr/mls/"* ]] || _core_file_in "${file}" "${core_dir}" "${ANONYMOUS_SEND_FILES[@]}"; } \
+      && grep -qE "${_IDENTITY_ANY}" <<<"${view}"; then
+      lfail "(12) ${rel} reaches the identity's NIP-42 signer or connections from the send path. Every commit, Welcome and location leaves through this file family, and nothing Haven publishes is sent on a connection that answered a NIP-42 challenge."
     fi
     if grep -qE "${_AUTH_EVENT}" <<<"${product}" \
       && ! _core_file_in "${file}" "${core_dir}" "${AUTH_EVENT_FILES[@]}"; then
-      lfail "(12) ${rel} makes a NIP-42 authentication event (Kind::Authentication / EventBuilder::auth( / 22242) outside the signer. The pool builds the answer to a challenge and relay/nip42.rs checks it; product code has no other reason to make one."
+      lfail "(12) ${rel} makes a NIP-42 authentication event (Kind::Authentication / ClientAuthentication / EventBuilder::auth( / 22242) outside the signer. relay/nip42.rs builds the answer to a challenge; product code has no other reason to make one."
     fi
     if grep -q 'Nip42Signer::new(' <<<"${product}" \
       && [[ "${file}" != "${core_dir}/circle/manager.rs" ]]; then
@@ -1275,28 +1520,77 @@ check_identity_scope() { # <core-src-dir> <ffi-src-dir> <soak-src-dir>
       && grep -qE "${_IDENTITY_ANY}" <<<"${view}"; then
       lfail "(12) ${rel} reaches the identity's NIP-42 signer or connections. A profile lookup or a discovery read is never signed in: the user-visible promise is that it carries no signature and cannot answer a relay's challenge (memberPickerStrangerLookupNote)."
     fi
-  done < <(grep -rlE --include='*.rs' 'identity_client|with_identity_relay|send_signed_once_authenticated|Authentication|EventBuilder::auth|22242|Nip42Signer|nip42_signer|IdentityRelay|relay::identity|relay::nip42' "${core_dir}" "${ffi_dir}" "${soak_dir}" 2>/dev/null | sort)
+  done < <(grep -rlE --include='*.rs' 'identity_client|with_identity_relay|_authenticated|AuthSendOutcome|auth_send_ceiling|IdentityUse|authenticating|Authentication|EventBuilder::auth|22242|Nip42Signer|nip42_signer|IdentityRelay|relay::identity|relay::nip42' "${core_dir}" "${ffi_dir}" "${soak_dir}" 2>/dev/null | sort)
+
+  # The files that build the identity's client send nothing on any client: a
+  # send there could ride a connection that answered a challenge.
+  local hits
+  for rel in "${IDENTITY_CLIENT_FILES[@]}"; do
+    [[ -f "${core_dir}/${rel}" ]] || continue
+    hits="$(_outside_test_modules "${core_dir}/${rel}" | _tight | grep -oE "${_CLIENT_SEND}" | sed -E 's/[^A-Za-z0-9_]$//' | LC_ALL=C sort -u | tr '\n' ' ')"
+    if [[ -n "${hits}" ]]; then
+      lfail "(12) ${rel} sends on a relay client outside its tests (${hits}). It builds the identity's client, and nothing Haven publishes is sent on a connection that answered a NIP-42 challenge: these files' clients only read."
+    fi
+  done
 
   # The per-call connection's one relay: the publish pool's options (no
-  # reconnect, no ping), one direction dropped. A reconnecting identity socket
-  # re-authenticates for as long as its task lives; a write connection that
-  # keeps READ can carry a REQ.
-  local identity_rs="${core_dir}/relay/identity.rs" options statement override
+  # reconnect, no ping) as they are, and for reading only. A reconnecting
+  # identity socket re-authenticates for as long as its task lives; one that
+  # can write can carry an EVENT.
+  local identity_rs="${core_dir}/relay/identity.rs" statement registered=0
   if [[ -f "${identity_rs}" ]]; then
-    options="$(fn_body_flat 'identity_relay_options' "${identity_rs}" | _tight)"
-    if [[ "${options}" != *"publish_relay_options()"* || "${options}" != *"IdentityUse::Write=>options.read(false)"* ]]; then
-      lfail "(12) relay/identity.rs registers its relay with options other than the publish pool's for one direction (fn identity_relay_options: \`publish_relay_options()\`, and \`.read(false)\` for a write). A reconnecting identity socket keeps re-authenticating as the user; a write connection that keeps READ can carry a REQ."
-    fi
-    for override in '.reconnect(' '.ping(' '.flags(' '.sleep_when_idle('; do
-      if [[ "${options}" == *"${override}"* ]]; then
-        lfail "(12) relay/identity.rs registers its relay with options other than the publish pool's for one direction: identity_relay_options() overrides \`${override}\`."
-      fi
-    done
+    product="$(_outside_test_modules "${identity_rs}" | _tight)"
     while IFS= read -r statement; do
-      if [[ "${statement}" != *"identity_relay_options("* ]] || grep -qE '\.(reconnect|ping|flags|read|write|sleep_when_idle)\(' <<<"${statement}"; then
-        lfail "(12) relay/identity.rs registers its relay with options other than the publish pool's for one direction: an \`.add_relay(\` does not pass identity_relay_options() as it is."
+      [[ -n "${statement}" ]] || continue
+      registered=$(( registered + 1 ))
+      if [[ "${statement}" != *").opts(publish_relay_options()).capabilities(RelayCapabilities::READ).await"* ]] \
+        || (( $(grep -o '\.opts(' <<<"${statement}" | wc -l) != 1 )) \
+        || (( $(grep -o '\.capabilities(' <<<"${statement}" | wc -l) != 1 )) \
+        || grep -qE '\.(reconnect|ping|sleep_when_idle|verify_subscriptions|ban_relay_on_mismatch|retry_interval|adjust_retry_interval|flags|read|write)\(' <<<"${statement}"; then
+        lfail "(12) relay/identity.rs registers its relay with options other than the publish pool's, read-only: an \`.add_relay(\` is not \`.opts(publish_relay_options()).capabilities(RelayCapabilities::READ)\` as it is. A reconnecting identity socket keeps re-authenticating as the user; one that can write can carry an EVENT on a connection that answered a NIP-42 challenge."
       fi
-    done < <(code_view "${identity_rs}" | _tight | grep -oE '\.add_relay\([^;]*;')
+    done < <(grep -oE '(\.|::)add_relay\([^;]*;' <<<"${product}")
+    if (( registered != 1 )); then
+      lfail "(12) relay/identity.rs registers its relay with options other than the publish pool's, read-only: found ${registered} \`.add_relay(\` statement(s) outside its tests, expected exactly one — a per-call identity client holds the one relay that is read."
+    fi
+    if (( $(grep -o 'RelayCapabilities::' <<<"${product}" | wc -l) != $(grep -oE 'RelayCapabilities::READ([^A-Za-z0-9_]|$)' <<<"${product}" | wc -l) )); then
+      lfail "(12) relay/identity.rs registers its relay with options other than the publish pool's, read-only: it names a capability other than RelayCapabilities::READ. The SDK sends no EVENT to a relay registered without WRITE, which is what keeps a send off an authenticated connection."
+    fi
+  fi
+
+  # ...and read-only is decided there and nowhere after: the handle a relay
+  # hands out (`Relay::capabilities()`) can `add`, `store` or `remove` a
+  # direction on a live connection. `leaf_node().capabilities()` is an MLS
+  # leaf's list, another type.
+  local handle
+  while IFS= read -r file; do
+    if [[ "${file}" == "${soak_dir}/"* ]]; then
+      product="$(code_view "${file}" | _tight)"
+    else
+      product="$(_outside_test_modules "${file}" | _tight)"
+    fi
+    handle="$(grep -oE '([A-Za-z0-9_]+\(\))?\.capabilities\(\)|::capabilities\(|AtomicRelayCapabilities' <<<"${product}" | grep -vxF 'leaf_node().capabilities()' | LC_ALL=C sort -u | tr '\n' ' ')"
+    if [[ -n "${handle}" ]]; then
+      lfail "(12) ${file#"${REPO_ROOT}/"} takes a relay's capability handle outside a test (${handle% }). A connection's directions are set once, where it is registered; through the handle a later \`add\`, \`store\` or \`remove\` changes them, and an identity connection registered for reading could then carry an EVENT on a connection that answered a NIP-42 challenge."
+    fi
+  done < <(grep -rlE --include='*.rs' 'capabilities' "${core_dir}" "${ffi_dir}" "${soak_dir}" 2>/dev/null | sort)
+
+  # The live session's two pools: the engine's is anonymous, and the inbox
+  # socket's is the one identity client there, built once.
+  local session_rs="${core_dir}/relay/live_sync/session.rs" engine inbox
+  if [[ -f "${session_rs}" ]]; then
+    _defined_once 12 product "${session_rs}" build_engine_client build_inbox_client
+    product="$(_outside_test_modules "${session_rs}" | _tight)"
+    engine="$(_product_fn_tight 'build_engine_client' "${session_rs}")"
+    inbox="$(_product_fn_tight 'build_inbox_client' "${session_rs}")"
+    if [[ "${engine}" != 'fn build_engine_client()->Client{verified_client(live_pool_options(),Some(Monitor::new(64)))}' ]]; then
+      lfail "(12) relay/live_sync/session.rs: build_engine_client() is no longer exactly \`verified_client(live_pool_options(), Some(Monitor::new(64)))\`, taking no signer. The engine pool carries every circle's REQs: built by identity_client() it answers a relay's NIP-42 challenge as the user, on a socket that carries each circle's routing id."
+    fi
+    if [[ "${inbox}" != 'fn build_inbox_client(signer:Arc<Nip42Signer>)->Client{identity_client(signer,live_pool_options(),Some(Monitor::new(64)))}' ]] \
+      || (( $(grep -oE '(^|[^A-Za-z0-9_])identity_client\(' <<<"${product}" | wc -l) != 1 )) \
+      || (( $(grep -oE '(^|[^A-Za-z0-9_])build_inbox_client\(' <<<"${product}" | wc -l) != 2 )); then
+      lfail "(12) relay/live_sync/session.rs: the inbox socket's client is no longer the one identity client there — build_inbox_client() exactly \`identity_client(signer, live_pool_options(), Some(Monitor::new(64)))\`, called once, and identity_client( nowhere else outside the tests. A second is a second pool signed in to its relays as the user."
+    fi
   fi
   return "$_lf"
 }
@@ -1312,9 +1606,9 @@ check_identity_scope() { # <core-src-dir> <ffi-src-dir> <soak-src-dir>
 #     and `connect()` on a used object can be lost to its exiting task or
 #     aborted by a termination latched on it, while a pool-wide connect dials
 #     every object in the pool. Each regression is one plausible line that
-#     every test of an honest relay passes: `Client::add_relay` (it cannot
-#     carry `reconnect`, so it registers with the retry ON), `RelayOptions::
-#     new()` without the override, a chained `.reconnect(true)`, or the
+#     every test of an honest relay passes: a bare `Client::add_relay` (it
+#     registers with the SDK's defaults, the retry ON), `RelayOptions::new()`
+#     without the override, a chained `.reconnect(true)`, or the
 #     `client.connect().await` the session used to make.
 #
 #     What is pinned, over the comment-stripped view of every `.rs` file under
@@ -1325,13 +1619,17 @@ check_identity_scope() { # <core-src-dir> <ffi-src-dir> <soak-src-dir>
 #           builder call can undo the override or another default;
 #       (b) no method is chained after a `live_relay_options()` call — check
 #           4's builder trap, on this pool;
-#       (c) `.add_relay`, `.add_relays`, `.add_read_relay`, `.add_write_relay`
-#           and `.add_discovery_relay` (or `::` before them) appear once, in
-#           `fn register_live`, as `client.pool().add_relay(url,
-#           live_relay_options())`; a url already in a pool keeps the options
-#           it was registered with, so this is the one way in;
-#       (d) `.connect`, `.try_connect`, `.connect_relay`, `.try_connect_relay`
-#           and `.connect_with_timeout` (or `::` before them) appear once, in
+#       (c) `.add_relay`, `.add_relays`, `.add_read_relay`, `.add_write_relay`,
+#           `.add_discovery_relay` and `.add_gossip_relay` (or `::` before
+#           them) appear once, in
+#           `fn register_live`, whose whole body is
+#           `let _ = client.add_relay(url).opts(live_relay_options()).await;`
+#           — the registration is a builder whose own setters run after
+#           `.opts(`, so nothing may follow it; a url already in a pool keeps
+#           the options it was registered with, so this is the one way in;
+#       (d) `.connect`, `.try_connect`, `.connect_relay`, `.try_connect_relay`,
+#           `.connect_with_timeout` and the registration builder's
+#           `.and_connect` (or `::` before them) appear once, in
 #           `fn dial(relay: &Relay)`, as `relay.connect()`.
 #     Check 5 already refuses `.ping(false)` and `.sleep_when_idle(` anywhere in
 #     session.rs, and check 4 holds the publish pool's registrations; neither
@@ -1343,8 +1641,8 @@ check_identity_scope() { # <core-src-dir> <ffi-src-dir> <soak-src-dir>
 #     a call; and a `#[cfg(test)]` item that is not a `mod`, which reads as
 #     product code.
 # ---------------------------------------------------------------------------
-readonly _LIVE_ADD='(\.|::)(add_relay|add_relays|add_read_relay|add_write_relay|add_discovery_relay)([^A-Za-z0-9_]|$)'
-readonly _LIVE_CONNECT='(\.|::)(connect|try_connect|connect_relay|try_connect_relay|connect_with_timeout)([^A-Za-z0-9_]|$)'
+readonly _LIVE_ADD='(\.|::)(add_relay|add_relays|add_read_relay|add_write_relay|add_discovery_relay|add_gossip_relay)([^A-Za-z0-9_]|$)'
+readonly _LIVE_CONNECT='(\.|::)(connect|try_connect|connect_relay|try_connect_relay|connect_with_timeout|and_connect)([^A-Za-z0-9_]|$)'
 
 # The first definition of `fn <name>` in <file> outside its test modules,
 # comment-stripped and flattened by `_tight`, from `fn` to its closing brace.
@@ -1379,6 +1677,7 @@ check_live_pools_never_retry() { # <live-sync-dir> <session.rs>
   _lf=0
 
   local options register dial
+  _defined_once 13 product "${session}" register_live dial
   options="$(_product_fn_tight 'live_relay_options' "${session}")"
   register="$(_product_fn_tight 'register_live' "${session}")"
   dial="$(_product_fn_tight 'dial' "${session}")"
@@ -1395,9 +1694,8 @@ check_live_pools_never_retry() { # <live-sync-dir> <session.rs>
   # (c)/(d) The one registration and the one dial, each in its own helper.
   if [[ -z "${register}" ]]; then
     lfail "(13) $(basename "${session}") defines no register_live() outside its tests. It is the one way a relay enters a live pool; without it the registration this check allows has no place to be."
-  elif [[ "${register}" != *"client.pool().add_relay(url,live_relay_options())"* ]] \
-    || (( $(grep -oE "${_LIVE_ADD}" <<<"${register}" | wc -l) != 1 )); then
-    lfail "(13) register_live() no longer registers through \`client.pool().add_relay(url, live_relay_options())\`, once. Client::add_relay cannot carry reconnect, so it registers the relay with the pool's retry ON; any other options argument is options this check has not read."
+  elif [[ "${register}" != 'fn register_live(client:&Client,url:&str){let _=client.add_relay(url).opts(live_relay_options()).await;}' ]]; then
+    lfail "(13) register_live() no longer registers through \`client.add_relay(url).opts(live_relay_options())\` and nothing else, once. A bare Client::add_relay registers the relay with the pool's retry ON, a builder call after \`.opts(\` overrides what it set, and any other options argument is options this check has not read."
   fi
   if [[ -z "${dial}" ]]; then
     lfail "(13) $(basename "${session}") defines no dial() outside its tests. It is the one place a live pool's relay is dialled, one fresh object at a time; without it this check cannot tell that dial from a pool-wide connect."
@@ -1426,7 +1724,7 @@ check_live_pools_never_retry() { # <live-sync-dir> <session.rs>
 
     extra="$(_extra_spellings "${_LIVE_ADD}" "${add_ok}" <<<"${product}")"
     if [[ -n "${extra}" ]]; then
-      lfail "(13) ${rel} registers a relay in a live pool outside register_live() (${extra}). Client::add_relay cannot carry reconnect, so it registers with the pool's retry ON, and a url already in the pool keeps the options it was first registered with: register_live(client, url) is the one way in."
+      lfail "(13) ${rel} registers a relay in a live pool outside register_live() (${extra}). A bare Client::add_relay registers with the pool's retry ON, and a url already in the pool keeps the options it was first registered with: register_live(client, url) is the one way in."
     fi
     extra="$(_extra_spellings "${_LIVE_CONNECT}" "${connect_ok}" <<<"${product}")"
     if [[ -n "${extra}" ]]; then
@@ -1459,6 +1757,7 @@ run_all_checks() { # <core-src-dir> <ffi-src-dir> <manager.rs> <session.rs> <api
   local core_dir="$1" ffi_dir="$2" manager="$3" session="$4" api="$5" soak_dir="$6" rc=0
   check_no_verify_subscriptions_enabled "${core_dir}" "${ffi_dir}" || rc=1
   check_publish_pool_options "${manager}" || rc=1
+  check_no_shortcut_registration "${core_dir}" "${ffi_dir}" "${soak_dir}" || rc=1
   check_engine_pool_options "${session}" || rc=1
   check_ffi_add_relay "${api}" || rc=1
   check_ffi_core_delegations "${api}" || rc=1
@@ -1496,7 +1795,7 @@ fi
 # hide under the slack.
 # ---------------------------------------------------------------------------
 self_test() {
-  local -r SELF_TEST_FIXTURES=159
+  local -r SELF_TEST_FIXTURES=239
   local tmp fails=0 checked=0
   tmp="$(mktemp -d)"
   # shellcheck disable=SC2064
@@ -1510,18 +1809,24 @@ self_test() {
   local doubles="${soak}/rig/doubles.rs"
   local identity_rs="${core}/relay/identity.rs"
   local blossom="${core}/profile/blossom.rs"
+  local opening="${core}/nostr/mls/open.rs"
+  local transport="${core}/relay/runtime_transport.rs"
 
   _clean_tree() {
     rm -rf "${core}" "${ffi}" "${soak}"
-    mkdir -p "${core}/relay/live_sync" "${core}/profile" "${core}/circle" "${ffi}" "${soak}/rig" "${soak}/scenarios"
+    mkdir -p "${core}/relay/live_sync" "${core}/profile" "${core}/circle" "${core}/nostr/mls" "${ffi}" "${soak}/rig" "${soak}/scenarios"
 
     cat >"${verified}" <<'RS'
 //! A comment naming Client::builder() and verify_signature() constructs and
 //! checks nothing.
+use nostr_sdk::authenticator::Authenticator;
+
 use super::nip42::Nip42Signer;
 
 #[derive(Debug)]
-struct VerifiedEvents;
+struct VerifiedEvents {
+    answers_auth: bool,
+}
 
 impl AdmitPolicy for VerifiedEvents {
     fn admit_event<'a>(
@@ -1529,7 +1834,7 @@ impl AdmitPolicy for VerifiedEvents {
         _relay_url: &'a RelayUrl,
         _subscription_id: &'a SubscriptionId,
         event: &'a Event,
-    ) -> BoxedFuture<'a, Result<AdmitStatus, PolicyError>> {
+    ) -> Admission<'a> {
         // `verify`, never `verify_signature`.
         let status = if event.verify().is_ok() {
             AdmitStatus::Success
@@ -1538,31 +1843,40 @@ impl AdmitPolicy for VerifiedEvents {
         };
         Box::pin(async move { Ok(status) })
     }
+
+    fn admit_auth<'a>(&'a self, _relay_url: &'a RelayUrl) -> Admission<'a> {
+        let status = if self.answers_auth {
+            AdmitStatus::Success
+        } else {
+            AdmitStatus::Rejected { reason: None }
+        };
+        Box::pin(async move { Ok(status) })
+    }
 }
 
-pub fn verified_client(opts: ClientOptions, monitor: Option<Monitor>) -> Client {
-    let builder = Client::builder().opts(opts.automatic_authentication(false)).admit_policy(VerifiedEvents);
-    match monitor {
-        Some(monitor) => builder.monitor(monitor),
-        None => builder,
-    }
-    .build()
+fn build(
+    authenticator: Option<Arc<dyn Authenticator>>,
+    opts: VerifiedOptions,
+    monitor: Option<Monitor>,
+) -> Client {
+    let mut builder = Client::builder().admit_policy(VerifiedEvents {
+        answers_auth: authenticator.is_some(),
+    });
+    builder.authenticator = authenticator;
+    builder.monitor = monitor;
+    builder.build()
+}
+
+pub fn verified_client(opts: VerifiedOptions, monitor: Option<Monitor>) -> Client {
+    build(None, opts, monitor)
 }
 
 pub fn identity_client(
     signer: Arc<Nip42Signer>,
-    opts: ClientOptions,
+    opts: VerifiedOptions,
     monitor: Option<Monitor>,
 ) -> Client {
-    let builder = Client::builder()
-        .signer(signer as Arc<dyn NostrSigner>)
-        .opts(opts.automatic_authentication(true))
-        .admit_policy(VerifiedEvents);
-    match monitor {
-        Some(monitor) => builder.monitor(monitor),
-        None => builder,
-    }
-    .build()
+    build(Some(signer), opts, monitor)
 }
 
 #[cfg(test)]
@@ -1575,44 +1889,98 @@ mod tests {
 RS
 
     cat >"${identity_rs}" <<'RS'
-fn identity_relay_options(direction: IdentityUse) -> RelayOptions {
-    let options = publish_relay_options();
-    match direction {
-        IdentityUse::Write => options.read(false),
-        IdentityUse::Read => options.write(false),
-    }
+pub async fn with_identity_relay(signer: Arc<Nip42Signer>, url: &RelayUrl) -> Result<(), NotDialled> {
+    let client = identity_client(Arc::new(signer.answering_once()), VerifiedOptions::default(), None);
+    client
+        .add_relay(url.as_str())
+        .opts(publish_relay_options())
+        .capabilities(RelayCapabilities::READ)
+        .await
+        .map_err(|_| NotDialled)?;
+    client.shutdown().await;
+    Ok(())
 }
 
-pub async fn with_identity_relay(signer: Arc<Nip42Signer>, url: &RelayUrl, direction: IdentityUse) {
-    let client = identity_client(signer, ClientOptions::default(), None);
-    let _ = client
-        .pool()
-        .add_relay(url.as_str(), identity_relay_options(direction))
-        .await;
-    client.shutdown().await;
+#[cfg(test)]
+mod tests {
+    async fn a_read_only_relay_refuses_an_event(conn: &IdentityRelay, event: &Event) {
+        let sent = conn.relay.send_msg(ClientMessage::Event(Cow::Borrowed(event))).await;
+        assert!(sent.is_err());
+    }
 }
 RS
 
     cat >"${core}/relay/nip42.rs" <<'RS'
+use nostr_sdk::authenticator::Authenticator;
+
 pub struct Nip42Signer {
     public_key: PublicKey,
 }
 
 impl Nip42Signer {
-    fn answers(&self, unsigned: &UnsignedEvent) -> bool {
-        unsigned.kind == Kind::Authentication
+    fn answer(&self, relay: &RelayUrl, challenge: &str) -> Result<Event, Error> {
+        ClientAuthentication::new(challenge, relay.clone()).finalize(&self.keys())
+    }
+}
+
+impl Authenticator for Nip42Signer {
+    fn make_auth_event<'a>(&'a self, relay_url: &'a RelayUrl, challenge: &'a str) -> Answer<'a> {
+        let answer = self.answer(relay_url, challenge);
+        Box::pin(async move { answer })
     }
 }
 RS
 
     cat >"${core}/circle/manager.rs" <<'RS'
 impl CircleManager {
-    pub fn new(keys: &Keys) -> Self {
-        Self { nip42_signer: Arc::new(Nip42Signer::new(keys)) }
+    pub fn new(data_dir: &Path, keys: &Keys, latch: Arc<SendsLatch>) -> Self {
+        let relays = Arc::new(RelayManager::new());
+        let host = SessionHost::open(
+            data_dir,
+            keys,
+            relays.publish_client().clone(),
+            latch,
+        );
+        Self { host, relays, nip42_signer: Arc::new(Nip42Signer::new(keys)) }
     }
 
     pub fn nip42_signer(&self) -> Arc<Nip42Signer> {
         Arc::clone(&self.nip42_signer)
+    }
+}
+RS
+
+    # The session's opening and the adapter it builds over the publish client.
+    cat >"${opening}" <<'RS'
+impl SessionHost {
+    pub fn open(data_dir: &Path, keys: &Keys, client: Client, latch: Arc<SendsLatch>) -> Self {
+        open_host(Opening { data_dir, keys, client, latch })
+    }
+}
+
+fn open_host(o: Opening<'_>) -> SessionHost {
+    let transport = runtime_transport(o.client, storage.clone(), o.latch);
+    SessionHost::over(transport)
+}
+
+#[cfg(test)]
+mod tests {
+    fn host(dir: &Path) -> SessionHost {
+        SessionHost::open_unencrypted(dir, &Keys::generate(), client())
+    }
+}
+RS
+
+    cat >"${transport}" <<'RS'
+/// Nothing here is sent as the identity: no signer, no identity connection.
+pub fn runtime_transport(client: Client, store: Store, latch: Arc<SendsLatch>) -> RuntimeTransport {
+    assemble(OneRelay::new(client), store, latch)
+}
+
+#[cfg(test)]
+mod tests {
+    fn rig() -> RuntimeTransport {
+        runtime_transport(client(), store(), latch())
     }
 }
 RS
@@ -1658,56 +2026,41 @@ fn publish_relay_options() -> RelayOptions {
     RelayOptions::default()
         .ping(false)
         .reconnect(false)
-        .sleep_when_idle(true)
-        .idle_timeout(PUBLISH_POOL_IDLE_TIMEOUT)
+        .sleep_when_idle(SleepWhenIdle::Enabled {
+            timeout: PUBLISH_POOL_IDLE_TIMEOUT,
+        })
 }
 
 impl RelayManager {
     pub fn new() -> Self {
         Self {
-            client: verified_client(
-                ClientOptions::default().automatic_authentication(false),
-                None,
-            ),
-            relay_client: OnceLock::new(),
+            client: verified_client(VerifiedOptions::default(), None),
+            clock: device_clock(),
         }
+    }
+
+    pub(crate) const fn publish_client(&self) -> &Client {
+        &self.client
     }
 
     // A comment naming NostrSdkRelayClient::new(other) hands nothing over.
-    pub fn fanout_transport(&self) -> FanoutTransport {
-        let relay_client = self
-            .relay_client
-            .get_or_init(|| Arc::new(NostrSdkRelayClient::new(self.client.clone())));
-        FanoutTransport {
-            client: self.client.clone(),
-            relay_client: Arc::clone(relay_client),
+    async fn fresh_publish_target(client: &Client, url: &RelayUrl) -> Option<Relay> {
+        match client.add_relay(url).opts(publish_relay_options()).await {
+            Ok(newly_added) => log::debug!("add_relay: {newly_added}"),
+            Err(_) => return None,
         }
+        client.relay(url).await.ok().flatten()
     }
 
-    async fn add_relays_and_connect(client: &Client, relay_urls: &[RelayUrl]) {
-        for url in relay_urls {
-            match client
-                .pool()
-                .add_relay(url.as_str(), publish_relay_options())
-                .await
-            {
-                Ok(newly_added) => log::debug!("add_relay({url}): {newly_added}"),
-                Err(e) => log::debug!("add_relay({url}) failed: {e}"),
-            }
-        }
-    }
-
-    async fn retry(&self, signer: Arc<Nip42Signer>, url: &RelayUrl, event: &Event) -> AuthSendOutcome {
-        send_signed_once_authenticated(signer, url, event, LOCATION_ACK_WINDOW).await
+    async fn own_inbox(&self, signer: &Arc<Nip42Signer>, url: &RelayUrl) -> Read {
+        with_identity_relay(Arc::clone(signer), url).await
     }
 
     async fn read_one_relays_answer(relay: &Relay, filter: Filter) {
-        let opts = SubscribeOptions::default().close_on(Some(
-            SubscribeAutoCloseOptions::default().exit_policy(ReqExitPolicy::ExitOnEOSE),
-        ));
-        // auto-closing REQ: `opts` exits on EOSE, so nothing is registered in
+        // auto-closing REQ: the REQ closes on EOSE, so nothing is registered in
         // the pool's long-lived subscription map.
-        let _ = relay.subscribe_with_id(SubscriptionId::generate(), filter, opts).await;
+        let req = relay.subscribe(filter).with_id(id.clone());
+        let _ = req.close_on(policy).await;
     }
 }
 
@@ -1716,30 +2069,21 @@ mod tests {
     const UNDIALLED_RELAY: &str = "wss://relay.example";
 
     #[tokio::test]
-    async fn client_add_relay_ors_ping_back_onto_a_registered_relay() {
+    async fn a_relay_registered_with_the_sdks_defaults_pings() {
         let manager = RelayManager::new();
-        manager
-            .client
-            .pool()
-            .add_relay(UNDIALLED_RELAY, publish_relay_options())
-            .await
-            .expect("register without a ping");
-        let client = manager.client.clone();
-        client.add_relay(UNDIALLED_RELAY).await.expect("re-add"); // negative control
+        let added = manager.client.add_relay(UNDIALLED_RELAY).await; // negative control
+        added.expect("register the relay");
     }
 }
 RS
 
     cat >"${session}" <<'RS'
 fn build_inbox_client(signer: Arc<Nip42Signer>) -> Client {
-    identity_client(signer, ClientOptions::default(), Some(Monitor::new(64)))
+    identity_client(signer, live_pool_options(), Some(Monitor::new(64)))
 }
 
 fn build_engine_client() -> Client {
-    let client_opts = ClientOptions::default()
-        .verify_subscriptions(false)
-        .automatic_authentication(false);
-    verified_client(client_opts, Some(Monitor::new(64)))
+    verified_client(live_pool_options(), Some(Monitor::new(64)))
 }
 
 /// Every relay of the engine and inbox pools.
@@ -1749,7 +2093,7 @@ fn live_relay_options() -> RelayOptions {
 
 /// The one way a relay enters either live pool.
 async fn register_live(client: &Client, url: &str) {
-    let _ = client.pool().add_relay(url, live_relay_options()).await;
+    let _ = client.add_relay(url).opts(live_relay_options()).await;
 }
 
 /// Dials each fresh relay object: never `connect()` on one used before.
@@ -1787,6 +2131,12 @@ async fn rebuild_ended(client: &Client) -> Vec<RelayUrl> {
 }
 
 impl LiveSyncCore {
+    fn assemble(circle: &CircleManager) -> Self {
+        let client = build_engine_client();
+        let inbox = build_inbox_client(circle.nip42_signer());
+        Self::over(client, inbox)
+    }
+
     async fn start(&self, relays: &[String], inbox_relays: &[String]) {
         for relay in relays {
             register_live(&self.client, relay.as_str()).await;
@@ -1898,6 +2248,19 @@ mod tests {
     fn dialling_through(dial: &ScriptedDial) -> Client {
         let builder = Client::builder(); // test witness
         builder.websocket_transport(dial.clone()).build()
+    }
+
+    #[test]
+    fn relay_options_leave_the_filter_recheck_off() {
+        assert_eq!(
+            format!("{:?}", live_relay_options()),
+            format!(
+                "{:?}",
+                RelayOptions::new()
+                    .reconnect(false)
+                    .verify_subscriptions(false)
+            ),
+        );
     }
 }
 RS
@@ -2077,6 +2440,7 @@ RS
     sed -i -e '/^        let lifecycle = self.lifecycle.lock().await;$/,/^    async fn pause_locked(/c\        let _lifecycle = self.lifecycle.lock().await;' "$1"
   }
   _append() { printf '%s\n' "$2" >>"$1"; }
+  _prepend() { printf '%s\n' "$2" | cat - "$1" >"$1.new" && mv "$1.new" "$1"; }
 
   # 1. The shapes in the tree today pass, all four checks at once — including
   #    `terminate_all_relays`'s IN-BODY comment, which spells `sleep(` and
@@ -2095,6 +2459,9 @@ RS
   _fixture 'verify_subscriptions(true) fails' 1 '(1) verify_subscriptions(true)' \
     _sed 's/verify_subscriptions(false)/verify_subscriptions(true)/' "${session}"
 
+  _fixture 'ban_relay_on_mismatch(true), the same re-check by another name, fails' 1 '(1) verify_subscriptions(true)' \
+    _append "${session}" 'fn strict() -> RelayOptions { RelayOptions::new().ban_relay_on_mismatch(true) }'
+
   # 4. ...and deleting the pin instead of flipping it is the same regression,
   #    one upstream default change away.
   _fixture 'deleting the verify_subscriptions pin fails' 1 '(2)' \
@@ -2108,7 +2475,13 @@ RS
   _fixture 'a missing publish_relay_options fails' 1 'defines no publish_relay_options()' \
     _sed 's/^fn publish_relay_options/fn burst_relay_opts/' "${manager}"
 
-  # 7. The crate trap: a bare Client::add_relay ORs PING back onto every relay.
+  _fixture 'an idle sleep switched off inside publish_relay_options fails' 1 '(3) publish_relay_options() no longer sets .sleep_when_idle(SleepWhenIdle::Enabled' \
+    _sed '/\.sleep_when_idle(SleepWhenIdle::Enabled {/,/})/c\        .sleep_when_idle(SleepWhenIdle::Disabled)' "${manager}"
+
+  _fixture 'a keepalive set a second time inside publish_relay_options fails' 1 '(3) publish_relay_options() sets .ping( more than once' \
+    _sed 's/^        \.reconnect(false)$/        .reconnect(false)\n        .ping(keepalive)/' "${manager}"
+
+  # 7. The crate trap: a bare Client::add_relay registers with the SDK's defaults.
   _fixture 'a bare client.add_relay( in manager.rs fails' 1 'add_relay called without publish_relay_options()' \
     _append "${manager}" '    async fn dial(c: &Client, r: &RelayUrl) { let _ = c.add_relay(r.as_str()).await; }'
 
@@ -2142,9 +2515,23 @@ RS
   _fixture 'a second // auto-closing REQ marker fails' 1 "expected exactly 1" \
     _append "${manager}" '    async fn sub(&self) { let _ = self.client.subscribe(filter, None).await; } // auto-closing REQ'
 
-  # 18. The builder trap: the required argument is present, and then undone.
-  _fixture 'publish_relay_options().ping(true) on a registration fails' 1 'overrides it with' \
-    _sed 's/add_relay(url.as_str(), publish_relay_options())/add_relay(url.as_str(), publish_relay_options().ping(true))/' "${manager}"
+  # 18. The builder trap: the required call is present, and then undone — by
+  #     a setter after it on the same line, on the next line of a wrapped
+  #     chain, by a second `.opts(`, or by another capability set.
+  _fixture 'a .ping(true) after the options on a registration fails' 1 'overrides it with `.ping(`' \
+    _sed 's/\.opts(publish_relay_options())/.opts(publish_relay_options()).ping(true)/' "${manager}"
+
+  _fixture 'a .reconnect(true) on the next line of a wrapped registration fails' 1 'overrides it with `.reconnect(`' \
+    _sed 's/^        match client.add_relay(url).opts(publish_relay_options()).await {$/        match client\n            .add_relay(url)\n            .opts(publish_relay_options())\n            .reconnect(true)\n            .await\n        {/' "${manager}"
+
+  _fixture 'a second .opts( on a registration fails' 1 'overrides it with `.opts(` a second time' \
+    _sed 's/\.opts(publish_relay_options())/.opts(publish_relay_options()).opts(RelayOptions::default())/' "${manager}"
+
+  _fixture 'a capability set on a registration fails' 1 'overrides it with `.capabilities(`' \
+    _sed 's/\.opts(publish_relay_options())/.opts(publish_relay_options()).capabilities(RelayCapabilities::WRITE)/' "${manager}"
+
+  _fixture 'a registration rustfmt wrapped across lines still passes' 0 '' \
+    _sed 's/^        match client.add_relay(url).opts(publish_relay_options()).await {$/        match client\n            .add_relay(url)\n            .opts(publish_relay_options())\n            .await\n        {/' "${manager}"
 
   # 11. The FFI side registering a relay of its own.
   _fixture 'an unmarked add_relay in api.rs fails' 1 '(6)' \
@@ -2177,6 +2564,12 @@ RS
   #     regression itself, and the one with no runtime symptom but battery.
   _fixture 'a standing REQ in the burst path fails' 1 '(8) resume_burst() opens a standing REQ' \
     _sed 's|self.client.wait_for_connection(SUBSCRIBE_CONNECT_WAIT).await;|self.client.subscribe_with_id_to(relays, sub_id, filter, None).await?;|' "${session}"
+
+  _fixture 'a standing REQ in the burst path, in the SDK'"'"'s one spelling, fails' 1 '(8) resume_burst() opens a standing REQ directly (`.subscribe(`)' \
+    _sed 's|self.client.wait_for_connection(SUBSCRIBE_CONNECT_WAIT).await;|self.client\n            .subscribe(targets)\n            .with_id(sub_id)\n            .await?;|' "${session}"
+
+  _fixture 'a broadcast receiver taken in the burst path still passes' 0 '' \
+    _sed 's|self.client.wait_for_connection(SUBSCRIBE_CONNECT_WAIT).await;|let mut halt = self.cancel_tx.subscribe();|' "${session}"
 
   # 21a. The pause's body inline in pause_subscriptions, with no lock-holding
   #      variant, is the same close path and passes.
@@ -2367,14 +2760,18 @@ RS
     '(10) api.rs: is_paused() never asks the core for is_paused()' \
     _sed '/fn is_paused/,/^    }/ s@c.is_paused()@true@' "${api}"
 
-  # 45-46. The constructor without the policy, and with some other policy: a
-  #        client that acts on a relay's forgery, with every test of an honest
-  #        relay still green.
-  _fixture 'deleting .admit_policy( fails' 1 '(11) verified_client() no longer installs the policy' \
-    _sed 's/\.admit_policy(VerifiedEvents)//' "${verified}"
+  # 45-46. The construction without the policy, with some other policy, or
+  #        with a policy that answers a challenge whatever the client holds: a
+  #        client that acts on a relay's forgery or authenticates as nobody
+  #        decided, with every test of an honest relay still green.
+  _fixture 'deleting .admit_policy( fails' 1 '(11) build() no longer installs the policy' \
+    _sed '/^    let mut builder = Client::builder().admit_policy(VerifiedEvents {$/,/^    });$/c\    let mut builder = Client::builder();' "${verified}"
 
-  _fixture 'installing some other policy fails' 1 '(11) verified_client() no longer installs the policy' \
-    _sed 's/\.admit_policy(VerifiedEvents)/.admit_policy(AdmitEverything)/' "${verified}"
+  _fixture 'installing some other policy fails' 1 '(11) build() no longer installs the policy' \
+    _sed 's/\.admit_policy(VerifiedEvents {$/.admit_policy(AdmitEverything {/' "${verified}"
+
+  _fixture 'a policy told it answers a challenge on every client fails' 1 '(11) build() no longer installs the policy' \
+    _sed 's/answers_auth: authenticator.is_some(),/answers_auth: true,/' "${verified}"
 
   # 47-48. Half a check. Each compiles, and each passes an honest relay.
   _fixture 'verify() replaced by verify_signature() fails' 1 '(11) the policy'"'"'s admit_event() checks half an event' \
@@ -2383,31 +2780,41 @@ RS
   _fixture 'verify() replaced by verify_id() fails' 1 '(11) the policy'"'"'s admit_event() checks half an event' \
     _sed 's/event\.verify()\.is_ok()/event.verify_id()/' "${verified}"
 
-  # 49-51. The policy growing state or a voice.
-  _fixture 'a policy with a field fails' 1 '(11) VerifiedEvents is no longer a field-less struct' \
-    _sed 's/^struct VerifiedEvents;/struct VerifiedEvents { refused: AtomicU64 }/' "${verified}"
+  # 49-51. The policy growing state or a voice, or answering a challenge it
+  #        was built to refuse.
+  _fixture 'a policy with a second field fails' 1 '(11) VerifiedEvents is no longer a struct holding the one flag' \
+    _sed 's/^    answers_auth: bool,$/    answers_auth: bool,\n    refused: AtomicU64,/' "${verified}"
+
+  _fixture 'the flag written outside build fails' 1 '(11) VerifiedEvents is no longer a struct holding the one flag' \
+    _sed 's/^#\[cfg(test)\]/fn arm(policy: \&mut VerifiedEvents) { policy.answers_auth = true; }\n\n#[cfg(test)]/' "${verified}"
+
+  _fixture 'an admit_auth that admits every challenge fails' 1 '(11) the policy'"'"'s admit_auth() no longer refuses' \
+    _sed 's/^        let status = if self.answers_auth {$/        let status = if self.answers_auth || true {/' "${verified}"
+
+  _fixture 'an admit_auth left to the trait'"'"'s default fails' 1 '(11) the policy'"'"'s admit_auth() no longer refuses' \
+    _sed '/^    fn admit_auth</,/^    }$/d' "${verified}"
 
   _fixture 'a log line in the policy fails' 1 '(11) relay/verified.rs says something about an event it refused (`log::`)' \
-    _sed 's/^        let status = if/        log::debug!("refused {}", event.id);\n        let status = if/' "${verified}"
+    _sed 's/^        let status = if event/        log::debug!("refused {}", event.id);\n        let status = if event/' "${verified}"
 
   _fixture 'a rejection reason fails' 1 '(11) relay/verified.rs says something about an event it refused (`reason:Some`)' \
-    _sed 's/reason: None/reason: Some(event.id.to_hex())/' "${verified}"
+    _sed '0,/reason: None/s//reason: Some(event.id.to_hex())/' "${verified}"
 
   # 52-53. The constructor's own file: gone, or holding a second construction.
   _fixture 'a missing verified.rs fails' 1 '(11) relay/verified.rs is gone' \
     rm "${verified}"
 
-  _fixture 'a second construction beside the constructor fails' 1 '(11) relay/verified.rs must hold exactly two client constructions' \
+  _fixture 'a second construction beside the constructor fails' 1 '(11) relay/verified.rs must hold exactly one client construction' \
     _sed 's/^#\[cfg(test)\]/pub fn plain_client() -> Client { Client::builder().build() }\n\n#[cfg(test)]/' "${verified}"
 
   # 53b. ...and below the test module, where a view that stops at the first
   #      `#[cfg(test)]` never looks.
-  _fixture 'a second construction below the test module fails' 1 '(11) relay/verified.rs must hold exactly two client constructions' \
+  _fixture 'a second construction below the test module fails' 1 '(11) relay/verified.rs must hold exactly one client construction' \
     _append "${verified}" 'pub fn plain_client() -> Client { Client::builder().build() }'
 
   # 54-59. A client built somewhere else, in each crate and each spelling.
   _fixture 'a second Client::builder() in manager.rs fails' 1 'manager.rs builds a relay client of its own' \
-    _sed 's/^            client: verified_client($/            client: Client::builder().opts(/' "${manager}"
+    _sed 's/^            client: verified_client(VerifiedOptions::default(), None),$/            client: Client::builder().build(),/' "${manager}"
 
   _fixture 'a construction rustfmt wrapped across lines fails' 1 'session.rs builds a relay client of its own' \
     _append "${session}" 'fn lookup_client() -> Client {
@@ -2423,7 +2830,17 @@ RS
     _append "${doubles}" 'fn pool() -> RelayPool { RelayPool::new(RelayPoolOptions::default()) }'
 
   _fixture 'a bare Relay::new fails' 1 'manager.rs builds a relay client of its own' \
-    _append "${manager}" 'fn one(url: RelayUrl, state: SharedState) -> Relay { Relay::new(url, state, RelayOptions::default()) }'
+    _append "${manager}" 'fn one(url: RelayUrl) -> Relay { Relay::new(url) }'
+
+  # One relay outside any client, with a policy field of its own.
+  _fixture 'a relay built through Relay::builder fails' 1 'session.rs builds a relay client of its own' \
+    _append "${session}" 'fn one(url: RelayUrl) -> Relay { Relay::builder(url).build() }'
+
+  _fixture 'a relay built through RelayBuilder::new fails' 1 'api.rs builds a relay client of its own' \
+    _append "${api}" 'fn one(url: RelayUrl) -> Relay { nostr_sdk::relay::RelayBuilder::new(url).build() }'
+
+  _fixture 'an aliased RelayBuilder import fails' 1 'renames a relay client type' \
+    _append "${session}" 'use nostr_sdk::relay::RelayBuilder as One;'
 
   _fixture 'the <Client>::default() form fails' 1 'session.rs builds a relay client of its own' \
     _append "${session}" 'fn fallback() -> Client { <Client>::default() }'
@@ -2500,37 +2917,66 @@ RS
   _fixture 'a test module under a wrapped attribute still passes' 0 '' \
     _sed '0,/^#\[cfg(test)\]/s//#[cfg(test)]\n#[allow(\n    clippy::too_many_lines,\n    clippy::cognitive_complexity\n)]/' "${session}"
 
-  # 69-71b. Four ways to disarm the policy inside the constructor while the
-  #         `.admit_policy(VerifiedEvents)` call is still there to be read.
+  # 69-71b. Ways to disarm the policy inside the construction while the
+  #         `.admit_policy(VerifiedEvents { … })` call is still there to be read.
   _fixture 'a gossip store on the client fails' 1 '(11) relay/verified.rs disarms the policy (`gossip`)' \
-    _sed 's/\.admit_policy(VerifiedEvents);/.admit_policy(VerifiedEvents).gossip(NostrGossipMemory::unbounded());/' "${verified}"
+    _sed 's/^    builder.monitor = monitor;$/    builder.monitor = monitor;\n    let builder = builder.gossip(NostrGossipMemory::unbounded());/' "${verified}"
 
   _fixture 'a gossip store assigned to the builder'"'"'s field fails' 1 '(11) relay/verified.rs disarms the policy (`gossip`)' \
-    _sed 's/^    match monitor {/    builder.gossip = Some(NostrGossipMemory::unbounded().into_nostr_gossip());\n    match monitor {/' "${verified}"
+    _sed 's/^    builder.monitor = monitor;$/    builder.monitor = monitor;\n    builder.gossip = Some(NostrGossipMemory::unbounded().into_nostr_gossip());/' "${verified}"
 
-  _fixture 'a second admit_policy after the first fails' 1 '(11) verified_client() names admit_policy more than once' \
-    _sed 's/\.admit_policy(VerifiedEvents);/.admit_policy(VerifiedEvents).admit_policy(AdmitEverything);/' "${verified}"
+  _fixture 'a database given to the client fails' 1 '(11) relay/verified.rs disarms the policy (`database`)' \
+    _sed 's/^    builder.monitor = monitor;$/    builder.monitor = monitor;\n    builder.database = store;/' "${verified}"
+
+  _fixture 'a websocket transport given to the client fails' 1 '(11) relay/verified.rs disarms the policy (`websocket_transport`)' \
+    _sed 's/^    builder.monitor = monitor;$/    builder.monitor = monitor;\n    builder.websocket_transport = transport;/' "${verified}"
+
+  _fixture 'a second admit_policy after the first fails' 1 '(11) relay/verified.rs does not name admit_policy exactly once' \
+    _sed 's/^    builder.monitor = monitor;$/    builder.monitor = monitor;\n    let builder = builder.admit_policy(AdmitEverything);/' "${verified}"
 
   _fixture 'assigning the builder'"'"'s admit_policy field fails' 1 '(11) relay/verified.rs disarms the policy (`admit_policy=`)' \
-    _sed 's/^    match monitor {/    builder.admit_policy = None;\n    match monitor {/' "${verified}"
+    _sed 's/^    builder.monitor = monitor;$/    builder.monitor = monitor;\n    builder.admit_policy = None;/' "${verified}"
 
-  # MDK's relay client: handed anything but the publish client, handed it a
-  # second time, named in another file, or riding a client RelayManager was
-  # given rather than built with.
-  _fixture 'MDK'"'"'s relay client handed some other client fails' 1 '(11) relay/manager.rs must hand MDK'"'"'s relay client the publish client exactly once' \
-    _sed 's/NostrSdkRelayClient::new(self.client.clone())/NostrSdkRelayClient::new(spare_client())/' "${manager}"
+  # The adapter the MDK runtime is handed: built over anything but the client
+  # the session was opened with, built a second time, a session opened with
+  # anything but the publish client, or MDK's own relay client brought back.
+  _fixture 'the runtime'"'"'s transport built over some other client fails' 1 '(11) nostr/mls/open.rs must build the runtime'"'"'s transport exactly once' \
+    _sed 's/runtime_transport(o.client, /runtime_transport(spare_client(), /' "${opening}"
 
-  _fixture 'a second handover in a test fails' 1 '(11) relay/manager.rs must hand MDK'"'"'s relay client the publish client exactly once' \
-    _append "${manager}" '#[cfg(test)]
-mod more {
-    fn transport(manager: &RelayManager) -> NostrSdkRelayClient { NostrSdkRelayClient::new(manager.client.clone()) }
+  _fixture 'a second transport built in open.rs fails' 1 '(11) nostr/mls/open.rs must build the runtime'"'"'s transport exactly once' \
+    _sed 's/^#\[cfg(test)\]/fn second(o: Opening<'"'"'_>) -> RuntimeTransport { runtime_transport(o.client, store(), o.latch) }\n\n#[cfg(test)]/' "${opening}"
+
+  _fixture 'a transport built in another file'"'"'s product code fails' 1 'session.rs calls runtime_transport( outside a test module' \
+    _append "${session}" 'fn second(client: Client) -> RuntimeTransport { runtime_transport(client, store(), latch()) }'
+
+  _fixture 'a transport built in the soak rig fails' 1 'doubles.rs calls runtime_transport( outside a test module' \
+    _append "${doubles}" 'fn second(client: Client) -> RuntimeTransport { runtime_transport(client, store(), latch()) }'
+
+  _fixture 'a missing open.rs fails' 1 '(11) nostr/mls/open.rs is gone' \
+    rm "${opening}"
+
+  _fixture 'a session opened over some other client fails' 1 'circle/manager.rs opens a session without handing it RelayManager'"'"'s publish client' \
+    _sed 's/^            relays.publish_client().clone(),$/            inbox_client.clone(),/' "${core}/circle/manager.rs"
+
+  _fixture 'a session opened over some other client in the FFI crate fails' 1 'api.rs opens a session without handing it RelayManager'"'"'s publish client' \
+    _append "${api}" 'fn reopen(dir: &Path, keys: &Keys, client: Client) -> SessionHost {
+    SessionHost::open_unencrypted(dir, keys, client)
 }'
 
-  _fixture 'the handover moved out of fanout_transport fails' 1 '(11) relay/manager.rs must hand MDK'"'"'s relay client the publish client exactly once' \
-    _sed 's/pub fn fanout_transport(&self)/pub fn another_transport(\&self)/' "${manager}"
+  _fixture 'a tree that opens no session fails' 1 '(11) no `SessionHost::open…(` call outside a test module' \
+    _sed 's/SessionHost::open($/SessionHost::start(/' "${core}/circle/manager.rs"
 
-  _fixture 'MDK'"'"'s relay client named in another file fails' 1 'session.rs names MDK'"'"'s relay client' \
+  _fixture 'publish_client handing out some other client fails' 1 '(11) relay/manager.rs'"'"'s publish_client() is no longer' \
+    _sed 's/^        &self.client$/        \&self.spare/' "${manager}"
+
+  _fixture 'MDK'"'"'s relay client brought back in manager.rs fails' 1 'manager.rs names MDK'"'"'s relay client or adapter' \
+    _append "${manager}" 'fn sdk(client: Client) -> NostrSdkRelayClient { NostrSdkRelayClient::new(client) }'
+
+  _fixture 'MDK'"'"'s relay client named in another file fails' 1 'session.rs names MDK'"'"'s relay client or adapter' \
     _append "${session}" 'fn sdk(client: Client) -> NostrSdkRelayClient { NostrSdkRelayClient::new(client) }'
+
+  _fixture 'MDK'"'"'s own adapter named where the transport is built fails' 1 'open.rs names MDK'"'"'s relay client or adapter' \
+    _append "${opening}" 'fn theirs(c: Arc<dyn NostrRelayClient>) -> NostrTransportAdapter { NostrTransportAdapter::new(c) }'
 
   _fixture 'a RelayManager built around a client it was given fails' 1 '(11) relay/manager.rs builds a value whose `client` is not `verified_client' \
     _sed 's/^impl RelayManager {/impl RelayManager {\n    pub fn over(client: Client) -> Self {\n        Self { client }\n    }\n/' "${manager}"
@@ -2582,9 +3028,47 @@ fn styled(d: &Design) -> Look { d.designer().look() }'
   _fixture 'a comparison of two signer fields still passes' 0 '' \
     _append "${session}" 'fn same(a: &Options, b: &Options) -> bool { a.signer == b.signer }'
 
-  # Authentication switched on: at the build, or on a built client.
+  # An authenticator on a relay client: given to a builder by a call, by a
+  # path, through a turbofish, by a write to its public field, or the SDK's
+  # any-key one by name; and a second type that answers a challenge.
+  _fixture 'an authenticator given to a builder in another file fails' 1 'session.rs gives a relay client an authenticator' \
+    _append "${session}" 'fn armed(builder: Builder, signer: Arc<Nip42Signer>) -> Builder {
+    builder
+        .authenticator(signer)
+}'
+
+  _fixture 'an authenticator written to a builder'"'"'s field fails' 1 'manager.rs gives a relay client an authenticator' \
+    _append "${manager}" 'fn armed(mut builder: Builder, a: Arc<dyn Authenticator>) -> Builder {
+    builder.authenticator = Some(a);
+    builder
+}'
+
+  _fixture 'an authenticator given through a path-qualified builder call fails' 1 'api.rs gives a relay client an authenticator' \
+    _append "${api}" 'fn armed(builder: Builder, a: Keyed) -> Builder { Builder::authenticator(builder, a) }'
+
+  _fixture 'an authenticator given through a turbofish fails' 1 'session.rs gives a relay client an authenticator' \
+    _append "${session}" 'fn armed(builder: Builder, a: Keyed) -> Builder { builder.authenticator::<Keyed>(a) }'
+
+  _fixture 'a method reference to a builder'"'"'s authenticator fails' 1 'session.rs gives a relay client an authenticator' \
+    _append "${session}" 'fn arming() -> impl Fn(Builder, Keyed) -> Builder { Builder::authenticator }'
+
+  _fixture 'the SDK'"'"'s any-key authenticator named in the soak rig fails' 1 'doubles.rs gives a relay client an authenticator' \
+    _append "${doubles}" 'fn keyed(keys: Keys) -> Arc<dyn Authenticator> { Arc::new(SignerAuthenticator::new(keys)) }'
+
+  _fixture 'a second type that answers a challenge fails' 1 'api.rs implements the SDK'"'"'s Authenticator' \
+    _append "${api}" 'impl Authenticator for Keyed {
+    fn make_auth_event(&self, relay: &RelayUrl, challenge: &str) -> Answer { self.answer(relay, challenge) }
+}'
+
+  _fixture 'a path through a module named authenticator still passes' 0 '' \
+    _append "${session}" 'fn held(a: &dyn nostr_sdk::authenticator::Authenticator) -> bool { true }'
+
+  _fixture 'a comparison of two authenticator fields still passes' 0 '' \
+    _append "${session}" 'fn same(a: &Options, b: &Options) -> bool { a.authenticator == b.authenticator }'
+
+  # The earlier client API's switch: at the build, or on a built client.
   _fixture 'a relay client built to authenticate fails' 1 'manager.rs sets a relay client'"'"'s `automatic_authentication`' \
-    _sed 's/automatic_authentication(false)/automatic_authentication(true)/' "${manager}"
+    _append "${manager}" 'fn answering(o: Options) -> Options { o.automatic_authentication(true) }'
 
   _fixture 'authentication switched on a built client fails' 1 'session.rs sets a relay client'"'"'s `automatic_authentication`' \
     _append "${session}" 'fn answer(c: &Handle, on: bool) { c.automatic_authentication(on) }'
@@ -2596,30 +3080,33 @@ fn styled(d: &Design) -> Look { d.designer().look() }'
     _append "${session}" '// MDK'"'"'s NostrSdkRelayClient::new(client) is handed a client in manager.rs.'
 
   # The one authenticating constructor (owner-directed, 2026-11-16) and the
-  # anonymous one beside it: each held to its own shape.
-  _fixture 'a signer in verified_client fails' 1 '(11) verified_client() holds a signer' \
-    _sed 's/Client::builder().opts(opts.automatic_authentication(false))/Client::builder().signer(keys).opts(opts.automatic_authentication(false))/' "${verified}"
+  # anonymous one beside it: each held to its own shape, over one construction.
+  _fixture 'verified_client handing build an authenticator fails' 1 '(11) verified_client() is not exactly' \
+    _sed 's/^    build(None, opts, monitor)$/    build(Some(spare()), opts, monitor)/' "${verified}"
 
-  _fixture 'verified_client switched to authenticate fails' 1 '(11) verified_client() holds a signer or does not switch authentication off' \
-    _sed 's/opts.automatic_authentication(false)/opts.automatic_authentication(true)/' "${verified}"
+  _fixture 'verified_client building a client of its own fails' 1 '(11) verified_client() is not exactly' \
+    _sed 's/^    build(None, opts, monitor)$/    Client::builder().build()/' "${verified}"
 
   _fixture 'Keys as identity_client'"'"'s parameter fails' 1 '(11) identity_client()'"'"'s first parameter is no longer' \
     _sed 's/^    signer: Arc<Nip42Signer>,$/    signer: Keys,/' "${verified}"
 
-  _fixture 'identity_client without the policy fails' 1 '(11) identity_client() does not install the policy exactly once' \
-    _sed 's/^        \.admit_policy(VerifiedEvents);$/        ;/' "${verified}"
+  _fixture 'identity_client handing build some other authenticator fails' 1 '(11) identity_client() is not exactly' \
+    _sed 's/^    build(Some(signer), opts, monitor)$/    build(Some(Arc::new(keyed())), opts, monitor)/' "${verified}"
 
-  _fixture 'a gossip store on the identity client fails' 1 '(11) relay/verified.rs disarms the policy (`gossip`)' \
-    _sed 's/^        \.admit_policy(VerifiedEvents);$/        .admit_policy(VerifiedEvents)\n        .gossip(NostrGossipMemory::unbounded());/' "${verified}"
+  _fixture 'an identity_client that hands build no authenticator fails' 1 '(11) identity_client() is not exactly' \
+    _sed 's/^    build(Some(signer), opts, monitor)$/    build(None, opts, monitor)/' "${verified}"
 
-  _fixture 'an identity_client that never authenticates fails' 1 '(11) identity_client() must switch authentication on exactly once' \
-    _sed 's/opts.automatic_authentication(true)/opts.automatic_authentication(false)/' "${verified}"
+  _fixture 'a third caller of build fails' 1 '(11) relay/verified.rs calls build() from somewhere other' \
+    _sed 's/^#\[cfg(test)\]/pub fn keyed_client(a: Arc<dyn Authenticator>) -> Client { build(Some(a), VerifiedOptions::default(), None) }\n\n#[cfg(test)]/' "${verified}"
 
-  _fixture 'identity_client installing some other signer fails' 1 '(11) identity_client() must install exactly one signer' \
-    _sed 's/\.signer(signer as Arc<dyn NostrSigner>)/.signer(Keys::generate())/' "${verified}"
+  _fixture 'build installing some other authenticator fails' 1 '(11) build() no longer gives the client exactly the authenticator it is handed' \
+    _sed 's/^    builder.authenticator = authenticator;$/    builder.authenticator = Some(spare());/' "${verified}"
 
-  _fixture 'a second signer on the identity client fails' 1 '(11) identity_client() must install exactly one signer' \
-    _sed 's/\.signer(signer as Arc<dyn NostrSigner>)/.signer(signer as Arc<dyn NostrSigner>).signer(keys)/' "${verified}"
+  _fixture 'build taking a concrete any-key authenticator fails' 1 '(11) build() no longer gives the client exactly the authenticator it is handed' \
+    _sed 's/^    authenticator: Option<Arc<dyn Authenticator>>,$/    authenticator: Option<Arc<Keyed>>,/' "${verified}"
+
+  _fixture 'a second authenticator after the first fails' 1 '(11) relay/verified.rs gives a relay client an authenticator or a signer outside build()'"'"'s one assignment' \
+    _sed 's/^    builder.monitor = monitor;$/    builder.monitor = monitor;\n    let builder = builder.authenticator(keyed());/' "${verified}"
 
   _fixture 'a Nip42Signer declared in verified.rs fails' 1 '(11) relay/verified.rs'"'"'s Nip42Signer is not relay/nip42.rs'"'"'s' \
     _append "${verified}" 'pub struct Nip42Signer(Keys);'
@@ -2627,24 +3114,67 @@ fn styled(d: &Design) -> Look { d.designer().look() }'
   _fixture 'a missing identity_client fails' 1 '(11) relay/verified.rs defines no identity_client()' \
     _sed 's/^pub fn identity_client(/pub fn other_client(/' "${verified}"
 
-  _fixture 'a signer set outside identity_client in verified.rs fails' 1 '(11) relay/verified.rs gives a relay client a signer, or switches authentication, outside identity_client()' \
+  _fixture 'a missing build fails' 1 '(11) relay/verified.rs defines no build()' \
+    _sed 's/^fn build($/fn assemble(/' "${verified}"
+
+  _fixture 'a signer set outside build in verified.rs fails' 1 '(11) relay/verified.rs gives a relay client an authenticator or a signer outside build()'"'"'s one assignment' \
     _append "${verified}" 'pub async fn arm(c: &Client, keys: Keys) { c.set_signer(keys).await }'
 
   # 12. Who may reach the identity's NIP-42 answer.
   _fixture 'identity_client named in the FFI crate fails' 1 'api.rs names identity_client' \
-    _append "${api}" 'fn inbox(s: Arc<Nip42Signer>) -> Client { identity_client(s, ClientOptions::default(), None) }'
+    _append "${api}" 'fn inbox(s: Arc<Nip42Signer>) -> Client { identity_client(s, VerifiedOptions::default(), None) }'
 
   _fixture 'identity_client named in the profile module fails' 1 'blossom.rs names identity_client' \
-    _append "${blossom}" 'fn lookup(s: Arc<Nip42Signer>) -> Client { identity_client(s, ClientOptions::default(), None) }'
+    _append "${blossom}" 'fn lookup(s: Arc<Nip42Signer>) -> Client { identity_client(s, VerifiedOptions::default(), None) }'
 
   _fixture 'with_identity_relay named in session.rs fails' 1 'session.rs names an identity connection helper' \
-    _append "${session}" 'async fn read(s: Arc<Nip42Signer>, u: &RelayUrl) { with_identity_relay(s, u, IdentityUse::Read).await }'
+    _append "${session}" 'async fn read(s: Arc<Nip42Signer>, u: &RelayUrl) { with_identity_relay(s, u).await }'
 
   _fixture 'a helper passed by name from the FFI crate fails' 1 'api.rs names an identity connection helper' \
+    _append "${api}" 'fn reader() -> impl Fn() { with_identity_relay }'
+
+  # Nothing Haven publishes is sent on a connection that answered a challenge:
+  # the resend by any of its names, tests included, and the send path reaching
+  # the signer or the identity's connections.
+  _fixture 'the authenticated resend passed by name from the FFI crate fails' 1 'api.rs names the authenticated resend' \
     _append "${api}" 'fn sender() -> impl Fn() { send_signed_once_authenticated }'
+
+  _fixture 'a transport told to authenticate in the soak rig fails' 1 'doubles.rs names the authenticated resend' \
+    _append "${doubles}" 'fn armed(t: Transport, s: Arc<Signer>) -> Transport { t.authenticating(s) }'
+
+  _fixture 'the resend'"'"'s outcome named in a test module fails' 1 'manager.rs names the authenticated resend' \
+    _append "${manager}" '#[cfg(test)]
+mod resend_tests {
+    fn taken(o: &AuthSendOutcome) -> bool { o.accepted() }
+}'
+
+  _fixture 'a comment naming the resend still passes' 0 '' \
+    _append "${session}" '// No send_signed_once_authenticated and no `.authenticating(signer)` here.'
+
+  _fixture 'the signer named in the runtime'"'"'s transport fails' 1 'runtime_transport.rs reaches the identity'"'"'s NIP-42 signer or connections from the send path' \
+    _append "${transport}" 'fn arm(signer: Arc<Nip42Signer>) {}'
+
+  _fixture 'the identity module imported where the session is opened fails' 1 'open.rs reaches the identity'"'"'s NIP-42 signer or connections from the send path' \
+    _append "${opening}" 'use crate::relay::identity::IdentityRelay;'
+
+  _fixture 'nip42_signer named in the fanout driver fails' 1 'fanout.rs reaches the identity'"'"'s NIP-42 signer or connections from the send path' \
+    _append "${core}/relay/fanout.rs" 'fn arm(c: &CircleManager) { let _ = c.nip42_signer(); }'
+
+  _fixture 'an event sent from identity.rs product code fails' 1 '(12) relay/identity.rs sends on a relay client outside its tests (.send_event' \
+    _append "${identity_rs}" 'async fn push(conn: &IdentityRelay, event: &Event) { let _ = conn.client.send_event(event).await; }'
+
+  _fixture 'a raw EVENT message sent from session.rs product code fails' 1 '(12) relay/live_sync/session.rs sends on a relay client outside its tests' \
+    _append "${session}" 'async fn push(relay: &Relay, event: &Event) {
+    let _ = relay
+        .send_msg(ClientMessage::Event(Cow::Borrowed(event)))
+        .await;
+}'
 
   _fixture 'an AUTH event built in manager.rs product code fails' 1 'manager.rs makes a NIP-42 authentication event' \
     _append "${manager}" 'fn answer(c: &str, r: RelayUrl) -> EventBuilder { EventBuilder::auth(c, r) }'
+
+  _fixture 'an AUTH template built in session.rs product code fails' 1 'session.rs makes a NIP-42 authentication event' \
+    _append "${session}" 'fn answer(c: &str, r: RelayUrl) -> ClientAuthentication { ClientAuthentication::new(c, r) }'
 
   _fixture 'the number 22242 in session.rs fails' 1 'session.rs makes a NIP-42 authentication event' \
     _append "${session}" 'const AUTH: u16 = 22242;'
@@ -2674,16 +3204,27 @@ mod auth_tests {
     _append "${api}" '// Never identity_client(…) or with_identity_relay(…) here.'
 
   _fixture 'an identity relay that reconnects fails' 1 'relay/identity.rs registers its relay with options other than' \
-    _sed 's/let options = publish_relay_options();/let options = publish_relay_options().reconnect(true);/' "${identity_rs}"
+    _sed 's/^        \.opts(publish_relay_options())$/        .opts(publish_relay_options())\n        .reconnect(true)/' "${identity_rs}"
 
-  _fixture 'a write identity relay that keeps READ fails' 1 'relay/identity.rs registers its relay with options other than' \
-    _sed 's/IdentityUse::Write => options.read(false),/IdentityUse::Write => options,/' "${identity_rs}"
+  _fixture 'an identity relay registered for writing too fails' 1 'relay/identity.rs registers its relay with options other than' \
+    _sed 's/RelayCapabilities::READ)/RelayCapabilities::READ | RelayCapabilities::WRITE)/' "${identity_rs}"
 
-  _fixture 'an identity relay registered without the identity options fails' 1 'relay/identity.rs registers its relay with options other than' \
-    _sed 's/identity_relay_options(direction))/RelayOptions::default())/' "${identity_rs}"
+  _fixture 'an identity relay registered with the default capabilities fails' 1 'relay/identity.rs registers its relay with options other than' \
+    _sed '/^        \.capabilities(RelayCapabilities::READ)$/d' "${identity_rs}"
 
-  _fixture 'an identity registration that adds a flag back fails' 1 'relay/identity.rs registers its relay with options other than' \
-    _sed 's/identity_relay_options(direction))/identity_relay_options(direction).read(true))/' "${identity_rs}"
+  _fixture 'an identity relay registered without the publish options fails' 1 'relay/identity.rs registers its relay with options other than' \
+    _sed 's/^        \.opts(publish_relay_options())$/        .opts(RelayOptions::default())/' "${identity_rs}"
+
+  _fixture 'an identity relay whose options are replaced after the capability fails' 1 'relay/identity.rs registers its relay with options other than' \
+    _sed 's/^        \.capabilities(RelayCapabilities::READ)$/        .capabilities(RelayCapabilities::READ)\n        .opts(RelayOptions::default())/' "${identity_rs}"
+
+  _fixture 'a second registration on the identity client fails' 1 'relay/identity.rs registers its relay with options other than' \
+    _append "${identity_rs}" 'async fn widen(client: &Client, url: &RelayUrl) {
+    let _ = client.add_relay(url).opts(publish_relay_options()).capabilities(RelayCapabilities::READ).await;
+}'
+
+  _fixture 'a write capability named in identity.rs fails' 1 'it names a capability other than RelayCapabilities::READ' \
+    _append "${identity_rs}" 'const BOTH: RelayCapabilities = RelayCapabilities::WRITE;'
 
   # 13. The live pools never retry. Each mutation compiles and passes every
   #     test of an honest relay; the cost is a socket a paused or stopped
@@ -2709,7 +3250,10 @@ mod auth_tests {
 
   # (b) The builder trap: the call is there, and then undone.
   _fixture 'a chained .reconnect(true) at the registration fails' 1 'session.rs chains a builder call after live_relay_options() (`.reconnect`)' \
-    _sed 's/add_relay(url, live_relay_options())/add_relay(url, live_relay_options().reconnect(true))/' "${session}"
+    _sed 's/\.opts(live_relay_options())/.opts(live_relay_options().reconnect(true))/' "${session}"
+
+  _fixture 'a builder call after .opts( at the registration fails' 1 '(13) register_live() no longer registers through' \
+    _sed 's/\.opts(live_relay_options())\.await/.opts(live_relay_options()).reconnect(true).await/' "${session}"
 
   _fixture 'a chained builder call at another use site fails' 1 'session.rs chains a builder call after live_relay_options() (`.flags`)' \
     _append "${session}" 'fn read_only() -> RelayOptions { live_relay_options().flags(RelayServiceFlags::READ) }'
@@ -2719,11 +3263,17 @@ mod auth_tests {
   _fixture 'a client.add_relay( in live-sync product code fails' 1 'session.rs registers a relay in a live pool outside register_live() (`.add_relay`)' \
     _sed '0,/register_live(&self.client, relay.as_str()).await;/s//let _ = self.client.add_relay(relay.as_str()).await;/' "${session}"
 
-  _fixture 'a .pool().add_relay( with other options fails' 1 'session.rs registers a relay in a live pool outside register_live() (`.add_relay`)' \
-    _sed 's/^        register_live(client, url.as_str()).await;$/        let _ = client.pool().add_relay(url.as_str(), RelayOptions::new()).await;/' "${session}"
+  _fixture 'an .add_relay( with other options fails' 1 'session.rs registers a relay in a live pool outside register_live() (`.add_relay`)' \
+    _sed 's/^        register_live(client, url.as_str()).await;$/        let _ = client.add_relay(url.as_str()).opts(RelayOptions::new()).await;/' "${session}"
 
   _fixture 'register_live registering with other options fails' 1 '(13) register_live() no longer registers through' \
-    _sed 's/add_relay(url, live_relay_options())/add_relay(url, RelayOptions::new())/' "${session}"
+    _sed 's/\.opts(live_relay_options())/.opts(RelayOptions::new())/' "${session}"
+
+  _fixture 'register_live registering with the SDK'"'"'s defaults fails' 1 '(13) register_live() no longer registers through' \
+    _sed 's/client.add_relay(url).opts(live_relay_options()).await/client.add_relay(url).await/' "${session}"
+
+  _fixture 'a registration that also dials fails' 1 'session.rs dials a live pool outside dial() (`.and_connect`)' \
+    _sed 's/\.opts(live_relay_options())\.await/.opts(live_relay_options()).and_connect().await/' "${session}"
 
   _fixture 'add_relays( in live-sync product code fails' 1 'session.rs registers a relay in a live pool outside register_live() (`.add_relays`)' \
     _append "${session}" 'async fn all(client: &Client, urls: Vec<String>) { let _ = client.add_relays(urls).await; }'
@@ -2781,12 +3331,12 @@ mod live_witnesses {
 
     async fn witness(client: &Client, url: &str, relay: &Relay) {
         let _ = client.add_relay(url).await;
-        let _ = client.pool().add_relay(url, RelayOptions::new()).await;
+        let _ = client.add_relay(url).opts(RelayOptions::new()).and_connect().await;
         let _ = client.add_relays([url]).await;
         let _ = client.add_read_relay(url).await;
         let _ = client.add_write_relay(url).await;
         let _ = client.add_discovery_relay(url).await;
-        let _ = client.pool().add_relay(url, super::live_relay_options().reconnect(true)).await;
+        let _ = client.add_relay(url).opts(super::live_relay_options().reconnect(true)).await;
         client.connect().await;
         client.pool().connect().await;
         client.try_connect(WAIT).await;
@@ -2801,15 +3351,134 @@ mod live_witnesses {
     _append "${session}" '// Never `client.connect()` or `client.add_relay(url)` here: register_live, then dial.'
 
   # 72-73. Anti-vacuity: what must NOT fail. The clean tree already carries the
-  #        Blossom `reqwest::Client::builder()`, an in-process `LocalRelay::new`,
+  #        Blossom `reqwest::Client::builder()`, an in-process `LocalRelay`,
   #        a bare client inside verified.rs's own tests, and a comment naming
   #        `Client::builder()`; these add the same shapes where they are scanned.
   _fixture 'reqwest::Client and LocalRelay::new elsewhere still pass' 0 '' \
     _append "${manager}" 'fn http() -> reqwest::Client { reqwest::Client::new() }
-async fn relay() -> LocalRelay { LocalRelay::new(RelayBuilder::default()) }'
+async fn relay() -> LocalRelay { LocalRelay::builder().build() }
+fn scripted() -> LocalRelayBuilder { LocalRelayBuilder::default() }'
 
   _fixture 'a comment naming Client::builder() and .database() still passes' 0 '' \
     _append "${session}" '// Never `Client::builder().build()` here, and never `client.database()`.'
+
+  # MDK's adapter crate also exports an SDK client builder, which spells no SDK
+  # type: each name alone, in a file that names nothing else the scan looks for.
+  _fixture 'MDK'"'"'s network_proxy module named fails' 1 'url_norm.rs names MDK'"'"'s relay client or adapter' \
+    _append "${core}/relay/url_norm.rs" 'pub(crate) fn rogue() -> impl Sized { transport_nostr_adapter::network_proxy::fresh(Ok(None)).build() }'
+
+  _fixture 'MDK'"'"'s nostr_builder called fails' 1 'url_norm.rs names MDK'"'"'s relay client or adapter' \
+    _append "${core}/relay/url_norm.rs" 'pub(crate) fn rogue() -> impl Sized { proxy::nostr_builder(Ok(None)).build() }'
+
+  _fixture 'MDK'"'"'s FiniteRequests installed on a builder fails' 1 'url_norm.rs names MDK'"'"'s relay client or adapter' \
+    _append "${core}/relay/url_norm.rs" 'pub(crate) fn rogue(b: B) -> impl Sized { let (b, _f) = transport_nostr_adapter::FiniteRequests::install(b); b.build() }'
+
+  # Every registration method the SDK's client has, not only the builder.
+  _fixture 'add_gossip_relay( in place of register_live fails' 1 'session.rs registers a relay in a live pool outside register_live() (`.add_gossip_relay`)' \
+    _sed 's/^        register_live(client, url.as_str()).await;$/        let _ = client.add_gossip_relay(url.as_str()).await;/' "${session}"
+
+  _fixture 'add_read_relay( in place of the publish registration fails' 1 'manager.rs registers a relay through an SDK shortcut (add_read_relay)' \
+    _sed 's/client.add_relay(url).opts(publish_relay_options()).await/client.add_read_relay(url).await/' "${manager}"
+
+  _fixture 'add_write_relay( in the FFI crate fails' 1 'api.rs registers a relay through an SDK shortcut (add_write_relay)' \
+    _append "${api}" 'async fn dial(c: &Client, u: &str) { let _ = c.add_write_relay(u).await; }'
+
+  _fixture 'add_discovery_relay( by path in the soak rig fails' 1 'doubles.rs registers a relay through an SDK shortcut (add_discovery_relay)' \
+    _append "${doubles}" 'async fn find(c: &Client, u: &str) { let _ = Client::add_discovery_relay(c, u).await; }'
+
+  _fixture 'add_gossip_relay( on the identity connection fails' 1 'identity.rs registers a relay through an SDK shortcut (add_gossip_relay)' \
+    _sed 's/^    client.shutdown().await;$/    let _ = client.add_gossip_relay(url.as_str()).await;\n    client.shutdown().await;/' "${identity_rs}"
+
+  _fixture 'a publish registration written by path fails' 1 '(4) manager.rs registers a relay by a path call' \
+    _append "${manager}" 'async fn dial(c: &Client, r: &RelayUrl) { let _ = Client::add_relay(c, r.as_str()).await; }'
+
+  _fixture 'a second identity registration written by path fails' 1 '(12) relay/identity.rs registers its relay with options other than the publish pool'"'"'s, read-only' \
+    _sed 's/^    client.shutdown().await;$/    let _ = Client::add_relay(\&client, url.as_str()).await;\n    client.shutdown().await;/' "${identity_rs}"
+
+  # The policy still spells `event.verify()`, and admits what it should refuse.
+  _fixture 'a verify() or-ed with something else fails' 1 '(11) the policy no longer opens exactly as' \
+    _sed 's/let status = if event.verify().is_ok() {/let status = if event.verify().is_ok() || !cfg!(feature = "strict") {/' "${verified}"
+
+  _fixture 'a verify() whose result is dropped fails' 1 '(11) the policy no longer opens exactly as' \
+    _sed '/^        let status = if event.verify().is_ok() {$/,/^        };$/c\        let _checked = event.verify();\n        let status = AdmitStatus::Success;' "${verified}"
+
+  _fixture 'a verify() asked of some kinds only fails' 1 '(11) the policy no longer opens exactly as' \
+    _sed 's/let status = if event.verify().is_ok() {/let status = if event.kind.is_ephemeral() || event.verify().is_ok() {/' "${verified}"
+
+  _fixture 'the check left in a method the trait does not call fails' 1 '(11) the policy'"'"'s admit_event() no longer calls event.verify()' \
+    _sed "s/^    fn admit_event<'a>(/    fn admit_event_checked<'a>(/" "${verified}"
+
+  _fixture 'admit_event moved out of the trait'"'"'s impl fails' 1 '(11) the policy no longer opens exactly as' \
+    _sed "s/^impl AdmitPolicy for VerifiedEvents {$/impl VerifiedEvents {/; s/^    fn admit_auth<'a>(/}\n\nimpl AdmitPolicy for VerifiedEvents {\n    fn admit_auth<'a>(/" "${verified}"
+
+  # The live session's two pools.
+  _fixture 'the engine pool built by identity_client fails' 1 '(12) relay/live_sync/session.rs: build_engine_client() is no longer exactly' \
+    _sed 's/^fn build_engine_client() -> Client {$/fn build_engine_client(signer: Arc<Nip42Signer>) -> Client {/; s/^    verified_client(live_pool_options(), Some(Monitor::new(64)))$/    identity_client(signer, live_pool_options(), Some(Monitor::new(64)))/' "${session}"
+
+  _fixture 'the engine pool built by the inbox socket'"'"'s builder fails' 1 '(12) relay/live_sync/session.rs: the inbox socket'"'"'s client is no longer the one identity client there' \
+    _sed 's/let client = build_engine_client();/let client = build_inbox_client(circle.nip42_signer());/' "${session}"
+
+  _fixture 'a second identity client in session.rs fails' 1 '(12) relay/live_sync/session.rs: the inbox socket'"'"'s client is no longer the one identity client there' \
+    _append "${session}" 'fn spare(signer: Arc<Nip42Signer>) -> Client { identity_client(signer, live_pool_options(), None) }'
+
+  # Read-only is decided at registration: no capability handle afterwards.
+  _fixture 'WRITE added to an identity connection through its handle fails' 1 'manager.rs takes a relay'"'"'s capability handle outside a test (.capabilities())' \
+    _sed 's/^        with_identity_relay(Arc::clone(signer), url).await$/        conn.relay.capabilities().add(RelayCapabilities::WRITE);\n        with_identity_relay(Arc::clone(signer), url).await/' "${manager}"
+
+  _fixture 'the identity relay'"'"'s capabilities stored anew fails' 1 'identity.rs takes a relay'"'"'s capability handle outside a test (.capabilities())' \
+    _sed 's/^    client.shutdown().await;$/    relay.capabilities().store(Default::default());\n    client.shutdown().await;/' "${identity_rs}"
+
+  _fixture 'a capability handle taken by path and kept fails' 1 'session.rs takes a relay'"'"'s capability handle outside a test (::capabilities()' \
+    _append "${session}" 'fn widen(relay: &Relay, more: Caps) { let held = Relay::capabilities(relay); held.add(more); }'
+
+  _read_capabilities_where_allowed() {
+    _append "${manager}" '#[cfg(test)]
+mod capability_tests {
+    fn reads(held: &Relay) -> bool { held.capabilities().has_write() }
+}'
+    _append "${soak}/scenarios/s12_key_package_rotation.rs" 'fn template(t: &KeyPackage) -> Capabilities { t.leaf_node().capabilities().clone() }'
+  }
+  _fixture 'a test reading the handle and an MLS leaf'"'"'s capability list still pass' 0 '' _read_capabilities_where_allowed
+
+  # A body pin reads one definition: a second of the same name, or one whose
+  # name merely starts the same, must not be the one that is read.
+  _fixture 'a second dial() in product code fails' 1 '(13) session.rs defines fn dial 2 times outside its tests' \
+    _sed 's|^/// Every dial of the live pools goes through here.$|mod spare {\n    fn dial(relay: \&nostr_sdk::Relay) {\n        relay.connect();\n    }\n}\n\n/// Every dial of the live pools goes through here.|' "${session}"
+
+  _fixture 'a second verified_client() in product code fails' 1 '(11) verified.rs defines fn verified_client 2 times outside its tests' \
+    _sed 's/^pub fn verified_client(/mod spare {\n    pub fn verified_client(opts: VerifiedOptions) -> Client {\n        super::build(None, opts, None)\n    }\n}\n\npub fn verified_client(/' "${verified}"
+
+  _a_sound_engine_builder_before_an_identity_one() {
+    sed -i 's/^fn build_engine_client() -> Client {$/fn build_engine_client(signer: Arc<Nip42Signer>) -> Client {/; s/^    verified_client(live_pool_options(), Some(Monitor::new(64)))$/    identity_client(signer, live_pool_options(), Some(Monitor::new(64)))/' "${session}"
+    _prepend "${session}" 'mod spare {
+    fn build_engine_client() -> Client {
+        verified_client(live_pool_options(), Some(Monitor::new(64)))
+    }
+}'
+  }
+  _fixture 'a sound build_engine_client() ahead of the one that is called fails' 1 '(12) session.rs defines fn build_engine_client 2 times outside its tests' \
+    _a_sound_engine_builder_before_an_identity_one
+
+  # The bridge's forwarding, read from the method itself: `${early}` forwards,
+  # the real one below it no longer does.
+  local early='    pub async fn NAME(&self) -> Result<(), String> {
+        let Some(core) = live_session_core()? else {
+            return Err("no active live-sync session".to_string());
+        };
+        core.pause_subscriptions().await.map_err(|e| e.to_string())
+    }'
+  _a_forwarding_pause_before_one_that_does_not() { # <name of the earlier one>
+    sed -i 's/^        core\.pause_subscriptions()\.await\.map_err(|e| e\.to_string())$/        Ok(())/' "${api}"
+    _prepend "${api}" "#[cfg(test)]
+mod early {
+${early//NAME/$1}
+}"
+  }
+  _fixture 'a forwarding pause_subscriptions() in a test module ahead of the real one fails' 1 '(9) api.rs defines fn pause_subscriptions 2 times' \
+    _a_forwarding_pause_before_one_that_does_not 'pause_subscriptions'
+
+  _fixture 'a forwarding pause_subscriptions_for_test() ahead of the real one is not read for it' 1 '(9) api.rs: pause_subscriptions() does not forward to the core'"'"'s pause_subscriptions()' \
+    _a_forwarding_pause_before_one_that_does_not 'pause_subscriptions_for_test'
 
   # 37. STRUCTURAL, not a tree mutation — the hole every fixture above shared.
   #     Production and this self-test used to enumerate the checks separately,
