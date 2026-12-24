@@ -854,6 +854,11 @@ impl CommitNotes for InMemoryCommitNotes {
     }
 }
 
+/// A Welcome's route the circle store could not read: the caller holds the
+/// Welcome for the next drive rather than take the absence for "no route".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RouteUnread;
+
 /// What an acknowledgement drops, held for each store: exactly what its
 /// notice read. A member held after the read, and its note, stand; a notice
 /// acknowledged once drops nothing more when acknowledged again; and a note
@@ -1134,8 +1139,3 @@ mod tests {
         assert_eq!(notes.peek(&circle), [ChangeNote::ChangeUndone]);
     }
 }
-
-/// A Welcome's route the circle store could not read: the caller holds the
-/// Welcome for the next drive rather than take the absence for "no route".
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RouteUnread;
