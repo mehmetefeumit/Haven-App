@@ -286,6 +286,11 @@ pub(super) fn provision_slot(store: &SqliteAccountStorage, slot: &str) -> Storag
 /// marked by `replaced_at` 0, and one the consumption marker names. So is one
 /// replaced later than the clock reads now, whose grace no instant can start.
 ///
+/// A slot that is not conformant is given up, and nothing published into it
+/// retracted: the next own-relay read provisions one ([`provision_slot`]),
+/// and MDK retains the current package through its grace when the replacement
+/// published there is acknowledged.
+///
 /// # Errors
 ///
 /// When a record cannot be read or written; nothing after it is rewritten.
@@ -307,6 +312,9 @@ pub(super) fn upgrade_lifecycle_record(store: &SqliteAccountStorage) -> StorageR
         if moved {
             record.last_consumed_key_package_ref = None;
             record.last_consumed_at = None;
+        }
+        if !is_conformant_slot_id(&record.stable_slot_id) {
+            record.stable_slot_id.clear();
         }
         store.put_key_package_lifecycle(suite, &record)?;
     }
@@ -901,6 +909,50 @@ mod tests {
             store.key_package_lifecycle(suite).expect("read"),
             Some(upgraded)
         );
+    }
+
+    /// The upgrade gives up a slot of any shape but the conformant one, and
+    /// nothing else of the record; a store it left with no slot is
+    /// provisioned one, and a second upgrade changes nothing.
+    #[test]
+    fn the_upgrade_gives_up_only_a_slot_that_is_not_conformant() {
+        let suite = cgka_traits::DEFAULT_CIPHERSUITE_ID;
+        let upgraded = |slot: String| {
+            let store = StorageConfig::in_memory_storage().expect("a store");
+            let mut planted = KeyPackageLifecycleState::slot_only(slot);
+            planted.current_key_package_ref = Some(vec![9; 4]);
+            planted.retained_private_material = vec![retained(1, 5_000, false)];
+            store
+                .put_key_package_lifecycle(suite, &planted)
+                .expect("planted");
+            upgrade_lifecycle_record(&store).expect("upgraded");
+            let kept = store.key_package_lifecycle(suite).expect("read");
+            upgrade_lifecycle_record(&store).expect("again");
+            assert_eq!(store.key_package_lifecycle(suite).expect("read"), kept);
+            (store, planted, kept.expect("kept"))
+        };
+
+        for other in [
+            "ab".repeat(16),
+            "AB".repeat(32),
+            "ab".repeat(33),
+            "zz".repeat(32),
+        ] {
+            let (store, mut planted, kept) = upgraded(other);
+            planted.stable_slot_id.clear();
+            assert_eq!(kept, planted, "more or less than the slot was given up");
+            let next = mint_slot_id();
+            assert!(provision_slot(&store, &next).expect("provisioned"));
+            planted.stable_slot_id = next;
+            assert_eq!(
+                store.key_package_lifecycle(suite).expect("read"),
+                Some(planted)
+            );
+        }
+        for stays in [mint_slot_id(), String::new()] {
+            let (_, planted, kept) = upgraded(stays);
+            assert_eq!(kept, planted);
+        }
     }
 
     /// A retained package replaced later than the clock reads at the
