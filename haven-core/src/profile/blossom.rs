@@ -853,7 +853,14 @@ mod tests {
         let key = rustls::pki_types::PrivateKeyDer::Pkcs8(
             rustls::pki_types::PrivatePkcs8KeyDer::from(pkcs8.clone()),
         );
-        let config = rustls::ServerConfig::builder()
+        // rustls deprecates its ring provider for having no post-quantum key
+        // exchange; this loopback server needs none, and aws-lc is not an
+        // option here (Cargo.toml).
+        #[expect(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("the default protocol versions")
             .with_no_client_auth()
             .with_single_cert(certs, key)
             .expect("the server certificate");

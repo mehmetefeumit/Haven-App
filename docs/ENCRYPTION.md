@@ -125,7 +125,7 @@ platform secure storage:
 | `aead` | 0.5.2 | AEAD traits | https://github.com/RustCrypto/traits |
 | `libcrux-ml-kem` | 0.0.10 | ML-KEM (post-quantum; alt MLS suites, unused) | https://github.com/cryspen/libcrux |
 | `zeroize` | 1.9.0 (1.9.2 in the app's lockfile) | Secret zeroization | https://github.com/RustCrypto/utils/tree/master/zeroize |
-| `rustls` | 0.23.48 | TLS for relay connections | https://github.com/rustls/rustls |
+| `rustls` | 0.23.49 | TLS for relay connections | https://github.com/rustls/rustls |
 | `ring` | 0.17.14 | rustls crypto backend | https://github.com/briansmith/ring |
 | `rusqlite` | 0.40.1 | SQLite bindings | https://github.com/rusqlite/rusqlite |
 | `libsqlite3-sys` | 0.38.1, git `5ae7fdf` | SQLCipher 4.17 (bundled, vendored OpenSSL) | https://github.com/rusqlite/rusqlite |
