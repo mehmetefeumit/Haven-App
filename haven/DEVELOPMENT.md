@@ -5,7 +5,7 @@
 | Dependency | Purpose | Installation |
 |------------|---------|--------------|
 | [Flutter SDK](https://docs.flutter.dev/get-started/install/linux/android), the version in `scripts/ci/flutter_pin.env` | App framework | See Flutter docs. Every CI job but coverage (which measures with its own pin, `scripts/ci/coverage_toolchain.env`) installs exactly that SDK, and `scripts/build_release.sh` refuses any other (`scripts/ci/check_flutter_pinned.sh --verify`) |
-| [Android SDK](https://developer.android.com/studio) | Android build tools | Via Android Studio or command-line tools |
+| [Android SDK](https://developer.android.com/studio) | Android build tools | Via Android Studio or command-line tools. The Maven modules the release APK packages are locked in `haven/android/app/gradle.lockfile` (STRICT), and the dependency audit judges each against GitHub's maven advisories (`scripts/ci/check_maven_advisories.py`) |
 | [Android NDK](https://developer.android.com/ndk) | Native development (for Rust FFI) | Installed automatically by Flutter |
 | [Rust](https://rustup.rs) ≥ 1.97.1 | `haven-core` and the FFI crate | `rustup toolchain install 1.97.1` — MDK v0.10.4's SQLCipher build (`libsqlite3-sys` from `rusqlite@5ae7fdf`) uses `cfg_select!`, which older compilers reject |
 | [Xcode](https://developer.apple.com/xcode/) 27 or newer (iOS only) | iOS builds, simulator and `RunnerTests` | Requires macOS Tahoe 26.6 or newer. The app targets iOS 15.0 and adopts UIScene; App Store Connect refuses an upload built below the iOS 27 SDK from April 2027, and CI builds every iOS job with the newest stable Xcode on GitHub's `xcode-27` image (`scripts/ci/check_ios_app_sdk.sh` checks the built bundle) |

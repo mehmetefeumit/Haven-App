@@ -1,10 +1,11 @@
 # Reusable workflow: Dependency audit (owner decision D1, docs/CI_RESTRUCTURE_PLAN.md §7, §8.5)
 #
-# One job runs scripts/ci/dependency_audit.py over every Cargo and pub lockfile
-# and the vendored packages: a RustSec vulnerability or informational warning
-# (unmaintained, unsound, notice), a yanked crate, an audit.toml ignore that
-# matches nothing, a reviewed GitHub advisory against a pub package, and a
-# vendored package behind its latest upstream release are each a finding.
+# One job runs scripts/ci/dependency_audit.py over every Cargo, pub and Gradle
+# lockfile and the vendored packages: a RustSec vulnerability or informational
+# warning (unmaintained, unsound, notice), a yanked crate, an audit.toml ignore
+# that matches nothing, a reviewed GitHub advisory against a pub package or
+# against a Maven module the release APK packages, and a vendored package
+# behind its latest upstream release are each a finding.
 #
 # EVERY lockfile is audited, and the script refuses a tree whose lockfiles are
 # not exactly the ones it lists. `rust_builder`'s Cargo.lock is the resolution
@@ -61,7 +62,9 @@ jobs:
       - name: Audit every dependency
         env:
           MODE: ${{ inputs.mode }}
-          # Raises the advisory database's rate limit; read-only.
+          # Read-only. Raises the advisory database's rate limit to the 1,000
+          # requests an hour per repository a workflow token has; the Maven
+          # check makes about ten, and a refused one is cannot-vouch.
           GITHUB_TOKEN: ${{ github.token }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PUSH_BEFORE: ${{ github.event.before }}

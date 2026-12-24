@@ -32,7 +32,7 @@ import urllib.request
 
 LABEL = "dependency-audit"
 MARKER = re.compile(r"<!-- dependency-audit: (.+?) -->")
-SELF_TEST_CASES = 18
+SELF_TEST_CASES = 20
 
 
 def issue_key(f):
@@ -52,6 +52,8 @@ def issue_key(f):
         return f"stale exception {f['id']}"
     if f["check"] == "flutter-exception-review":
         return f"review due {f['id']}"
+    if f["check"] == "maven":
+        return f"maven {f['id']}"
     return f["id"]
 
 
@@ -78,6 +80,10 @@ def render(k, group):
             + ("\nIt is resolved by moving `scripts/ci/flutter_pin.env` to the current stable release. Declining "
                "that release instead is a reviewed exception, and is the owner's call.\n"
                if first["check"] == "flutter" else
+               "\nIt is resolved by moving the module, or the dependency that brings it, to a release the advisory "
+               "does not reach and locking it in `haven/android/app/gradle.lockfile`. No reviewed exception exists "
+               "for a Maven finding.\n"
+               if first["check"] == "maven" else
                "\nIt is resolved by a version the finding does not reach. A reviewed ignore in "
                "`haven-core/.cargo/audit.toml` is for code proven unreachable, and is the owner's call.\n"))
     return f"Dependency audit: {k}{what}", body
@@ -274,6 +280,14 @@ def self_test():
            (run(a, "clean", [], fexc), open_keys(a)), (0, ["exception Flutter 3.50.4"]))
     expect("that issue names the pin file and quotes its reason",
            all(t in a.issues[1]["body"] for t in ("flutter_pin.env", "> Lift when: 3.50.5.")), True)
+    a = FakeApi()
+    maven = [f("maven", "haven/android/app/gradle.lockfile", "GHSA-7g45-4rm6-3mm3", "com.google.guava:guava",
+               "31.1-android", "reviewed GitHub advisory, first patched in 32.0.0-android")]
+    expect("a Maven advisory gets one issue of its own", (run(a, "findings", maven), open_keys(a)),
+           (0, ["maven GHSA-7g45-4rm6-3mm3"]))
+    expect("its issue names the module, the lockfile and how it is resolved",
+           all(t in a.issues[1]["body"] for t in ("com.google.guava:guava", "31.1-android",
+                                                   "locking it in `haven/android/app/gradle.lockfile`")), True)
     expect("every case ran", checked, SELF_TEST_CASES - 1)
     print("self-test: all cases passed" if fails == 0 else f"self-test: {fails} case(s) failed")
     return 1 if fails else 0

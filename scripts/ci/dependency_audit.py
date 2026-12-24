@@ -16,6 +16,11 @@ A finding is any of:
                 take the update, and the ignore goes once no lockfile needs it
   pub           a reviewed GitHub advisory against a package a pubspec.lock
                 resolves (check_pub_advisories.py)
+  maven         a reviewed GitHub advisory against a Maven module the release
+                APK packages, as haven/android/app/gradle.lockfile locks it
+                (check_maven_advisories.py, whose live canaries and second
+                judgement of GitHub's version match are cannot-vouch when they
+                fail)
   vendored      a vendored package behind its latest upstream release
                 (check_vendored_current.sh)
   flutter       the Flutter SDK scripts/ci/flutter_pin.env pins is behind the
@@ -40,7 +45,8 @@ Usage:
 Both trees of a change are judged against one advisory snapshot: a first pass
 fetches the RustSec database and the crates.io index entries of every lockfile,
 the second reads them offline from the one database on disk, and the pub
-advisories are fetched once. cargo-audit skips a crate it cannot look up in the
+advisories are fetched once, as is GitHub's answer for every Maven module
+either tree locks. cargo-audit skips a crate it cannot look up in the
 index with no more than a line on stderr, so any stderr in the second pass, a
 planted yanked crate it fails to report, an ignore list other than the one the
 tree declares, or settings other than cargo-audit's full defaults is "cannot
@@ -87,6 +93,7 @@ PUB_LOCKFILES = (
     "haven/pubspec.lock",
     "haven/rust_builder/cargokit/build_tool/pubspec.lock",
 )
+MAVEN_LOCKFILES = ("haven/android/app/gradle.lockfile",)
 AUDIT_TOML = "haven-core/.cargo/audit.toml"
 # cargo-audit reads `.cargo/audit.toml` from where it runs.
 POLICY_DIR = "haven-core"
@@ -97,7 +104,7 @@ REVIEW_WINDOW_DAYS = 90
 EXCEPTIONS_LINE = "- **Audit exceptions**"  # the CLAUDE.md bullet naming every ignore
 ID_LINE = re.compile(r'\s*"(RUSTSEC-\d{4}-\d{4})",?\s*(#.*)?')
 REVIEW_BY = re.compile(r"review-by:\s*(\S+)")
-SELF_TEST_CASES = 69
+SELF_TEST_CASES = 92
 FLUTTER_PIN = "scripts/ci/flutter_pin.env"
 FLUTTER_RELEASES = "https://storage.googleapis.com/flutter_infra_release/releases/releases_linux.json"
 PIN_LINE = re.compile(r"HAVEN_FLUTTER_(VERSION|REVISION|DECLINED)=(\S+)")
@@ -288,6 +295,62 @@ def require_pinned_builds(root):
         gets = [ln for ln in text(rel).splitlines() if cmd in ln and not ln.lstrip().startswith("#")]
         if not gets or any("--enforce-lockfile" not in ln for ln in gets):
             raise CannotVouch(f"every `{cmd}` in {rel} must pass --enforce-lockfile")
+    require_locked_maven(root)
+
+
+# The Gradle lockfile is what the release resolves only while every one of
+# these holds; each pattern is the one spelling the check accepts or refuses.
+APP_GRADLE = "haven/android/app/build.gradle.kts"
+LOCK_MODE = re.compile(r"\blockMode\s*(?:=|\.set\()\s*LockMode\.(\w+)")
+LOCK_ACTIVATED = re.compile(r'configurations\.matching\s*\{\s*it\.name\s*==\s*"releaseRuntimeClasspath"\s*\}'
+                            r"\s*\.configureEach\s*\{\s*resolutionStrategy\.activateDependencyLocking\(\)\s*\}")
+LOCK_IGNORED = 'ignoredDependencies.add("io.flutter:*")'  # the engine: the Flutter pin covers it
+# Another lockfile, or locking turned off, for any configuration.
+LOCK_ELSEWHERE = re.compile(r"\blockFile\b|deactivateDependencyLocking")
+# Rewrites the lockfile from whatever resolves, so STRICT never refuses.
+LOCK_WRITE = re.compile(r"--(?:write|update)-locks|[wW]riteDependencyLocks|[lL]ockedDependenciesToUpdate")
+BUILD_RELEASE = "scripts/build_release.sh"
+BUILD_APK = "scripts/ci/build_apk_with_retry.sh"
+# build_release.sh runs build_apk_with_retry.sh in this mode alone.
+PROVISION_ONLY = re.compile(r'^if \[\[ "\$1" == "--provision-only".*?^fi$', re.M | re.S)
+RELEASE_GRADLE = ("haven/android/settings.gradle.kts", "haven/android/build.gradle.kts", APP_GRADLE)
+
+
+def require_locked_maven(root):
+    """The release APK packages exactly the Maven modules the audited lockfile
+    lists: Gradle refuses any other (STRICT on releaseRuntimeClasspath), only the
+    engine is left out, and nothing on the release path rewrites the lockfile."""
+    def code(text):
+        return "\n".join(ln for ln in text.splitlines() if not ln.lstrip().startswith(("#", "//")))
+
+    def read(rel):
+        path = os.path.join(root, rel)
+        return open(path, encoding="utf-8").read() if os.path.exists(path) else ""
+    gradle = {rel: code(read(rel)) for rel in RELEASE_GRADLE}
+    app = gradle[APP_GRADLE]
+    if ([m.group(1) for m in LOCK_MODE.finditer(app)] != ["STRICT"]
+            or sum(len(re.findall(r"\blockMode\b", t)) for t in gradle.values()) != 1
+            or any(LOCK_ELSEWHERE.search(t) for t in gradle.values())):
+        raise CannotVouch(f"{APP_GRADLE} must set lockMode once, to LockMode.STRICT, and no build file may move "
+                          "the lockfile or turn locking off")
+    if not LOCK_ACTIVATED.search(app):
+        raise CannotVouch(f"{APP_GRADLE} must activate dependency locking on releaseRuntimeClasspath")
+    if any("ignoredDependencies" in ln and ln.strip() != LOCK_IGNORED for ln in app.splitlines()):
+        raise CannotVouch(f"{APP_GRADLE} may leave only io.flutter:* out of the lockfile")
+    release = code(read(BUILD_RELEASE))
+    if any("build_apk_with_retry.sh" in ln and "--provision-only" not in ln for ln in release.splitlines()):
+        raise CannotVouch(f"{BUILD_RELEASE} may run {BUILD_APK} only with --provision-only")
+    provision = PROVISION_ONLY.search(read(BUILD_APK))
+    if not provision:
+        raise CannotVouch(f"{BUILD_APK} has no --provision-only branch to judge")
+    inits = sorted(set(re.findall(r"scripts/ci/[\w.-]+\.init\.gradle\.kts", release)))
+    paths = {RELEASE_WORKFLOW: code(read(RELEASE_WORKFLOW)), BUILD_RELEASE: release,
+             BUILD_APK + " --provision-only": code(provision.group(0))}
+    paths.update(gradle)
+    paths.update((rel, code(read(rel))) for rel in inits)
+    for rel, text in paths.items():
+        if LOCK_WRITE.search(text):
+            raise CannotVouch(f"{rel} is on the release path and rewrites the Gradle lockfile")
 
 
 def run_cargo_audit(lock, cwd, fetch, yanked=True):
@@ -490,6 +553,37 @@ def pub_findings(tree, rels, pub, advisories):
     return found
 
 
+def load_maven_module():
+    sys.dont_write_bytecode = True
+    spec = importlib.util.spec_from_file_location("check_maven_advisories",
+                                                  os.path.join(SCRIPT_DIR, "check_maven_advisories.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def maven_findings(trees, maven):
+    """{tree: findings} from one judgement of every Maven module any tree locks.
+    The tree under judgement must have its lockfile; a base from before it has none."""
+    locked = {}
+    try:
+        for t in trees:
+            for rel in MAVEN_LOCKFILES:
+                if os.path.exists(os.path.join(t, rel)):
+                    locked[(t, rel)] = maven.read_lockfile(os.path.join(t, rel))
+                elif t == trees[0]:
+                    raise CannotVouch(f"{rel} is missing: nothing records which Maven modules the release APK packages")
+        hits = maven.judge(set().union(*locked.values()))
+    except maven.NoVerdict as e:
+        raise CannotVouch(str(e)) from e
+    found = {t: [] for t in trees}
+    for (t, rel), modules in sorted(locked.items()):
+        found[t] += [finding("maven", rel, ghsa, name, version, "reviewed GitHub advisory, "
+                             + (f"first patched in {patched}" if patched else "no patched release"))
+                     for name, version in sorted(modules) for ghsa, patched in hits.get((name, version), [])]
+    return found
+
+
 def run_vendored(roots):
     p = subprocess.run(["bash", os.path.join(SCRIPT_DIR, "check_vendored_current.sh"), "--latest", *roots],
                        capture_output=True, text=True, stdin=subprocess.DEVNULL, check=False)
@@ -520,25 +614,30 @@ def tracked(pattern):
     return set(out)
 
 
-def require_complete(cargo, pub):
-    """Every lockfile in the tree is audited, and every audited one exists."""
-    for listed, found, what in ((set(CARGO_LOCKFILES), cargo, "Cargo.lock"), (set(PUB_LOCKFILES), pub, "pubspec.lock")):
+def require_complete(cargo, pub, maven=frozenset(MAVEN_LOCKFILES)):
+    """Every lockfile in the tree is audited, and every audited one exists. A
+    Gradle lockfile is written beside the build file whose configuration it
+    locks, and plugins' build files live outside haven/android, so every
+    *.lockfile counts."""
+    for listed, found, what in ((set(CARGO_LOCKFILES), cargo, "Cargo.lock"), (set(PUB_LOCKFILES), pub, "pubspec.lock"),
+                                (set(MAVEN_LOCKFILES), maven, "Gradle lockfile")):
         if listed != found:
             raise CannotVouch(f"the {what} files in the tree ({sorted(found)}) are not the ones audited ({sorted(listed)})")
 
 
-def base_tree(commit, dest):
-    present = [p for p in CARGO_LOCKFILES + PUB_LOCKFILES + (AUDIT_TOML, FLUTTER_PIN, "third_party")
-               if subprocess.run(["git", "-C", REPO_ROOT, "cat-file", "-e", f"{commit}:{p}"],
+def base_tree(commit, dest, repo=REPO_ROOT):
+    present = [p for p in CARGO_LOCKFILES + PUB_LOCKFILES + MAVEN_LOCKFILES + (AUDIT_TOML, FLUTTER_PIN, "third_party")
+               if subprocess.run(["git", "-C", repo, "cat-file", "-e", f"{commit}:{p}"],
                                  capture_output=True, check=False).returncode == 0]
-    archive = subprocess.run(["git", "-C", REPO_ROOT, "archive", "--format=tar", commit, "--", *present],
+    archive = subprocess.run(["git", "-C", repo, "archive", "--format=tar", commit, "--", *present],
                              capture_output=True, check=False)
     if archive.returncode != 0:
         raise CannotVouch(f"cannot read the base commit {commit}")
     subprocess.run(["tar", "-x", "-C", dest], input=archive.stdout, check=True)
 
 
-def audit(trees, cargo_run, pub_fetch, vendored_run, pub, today, update=None, flutter_fetch=fetch_flutter_releases):
+def audit(trees, cargo_run, pub_fetch, vendored_run, pub, today, update=None, flutter_fetch=fetch_flutter_releases,
+          maven=None):
     """{tree: findings} for every tree, against one snapshot of every database.
     `trees[0]` is the tree under judgement; with `update`, it alone is asked
     which ignores a compatible update would lift."""
@@ -556,12 +655,13 @@ def audit(trees, cargo_run, pub_fetch, vendored_run, pub, today, update=None, fl
         stable = flutter_stable(flutter_fetch())
     except OSError as e:
         raise CannotVouch("Flutter's release list could not be fetched") from e
+    maven_found = maven_findings(trees, maven)
     result = {}
     for t in trees:
         cargo, matched = cargo_findings(t, present[t][0], cargo_run)
         result[t] = (cargo + review_findings(exception_notes(t, ignore_ids(t)), today, t == trees[0])
                      + pub_findings(t, present[t][1], pub, advisories) + vendored[t]
-                     + flutter_findings(t, stable, today, t == trees[0]))
+                     + flutter_findings(t, stable, today, t == trees[0]) + maven_found[t])
         if update and t == trees[0]:
             result[t] += liftable_findings(t, matched, cargo_run, update)
     return result
@@ -580,7 +680,7 @@ def write_out(path, mode, verdict, findings, introduced, exceptions=()):
 
 
 def main(argv, cargo_run=run_cargo_audit, vendored_run=run_vendored, pub=None, pub_fetch=None, head=REPO_ROOT,
-         update=update_locks, today=None, flutter_fetch=fetch_flutter_releases):
+         update=update_locks, today=None, flutter_fetch=fetch_flutter_releases, maven=None):
     args = list(argv)
     out = None
     if "--out" in args:
@@ -596,7 +696,7 @@ def main(argv, cargo_run=run_cargo_audit, vendored_run=run_vendored, pub=None, p
     today = today or datetime.now(timezone.utc).date()
     try:
         if head == REPO_ROOT:
-            require_complete(tracked("*Cargo.lock"), tracked("*pubspec.lock"))
+            require_complete(tracked("*Cargo.lock"), tracked("*pubspec.lock"), tracked("*.lockfile"))
             require_documented(REPO_ROOT, ignore_ids(REPO_ROOT), (flutter_pin(REPO_ROOT) or ("", "", {}))[2])
             require_pinned_builds(REPO_ROOT)
         with tempfile.TemporaryDirectory() as base:
@@ -605,7 +705,7 @@ def main(argv, cargo_run=run_cargo_audit, vendored_run=run_vendored, pub=None, p
                 base_tree(args[1], base)
                 trees.append(base)
             result = audit(trees, cargo_run, pub_fetch or pub.fetch_all, vendored_run, pub, today,
-                           update if mode == "full" else None, flutter_fetch)
+                           update if mode == "full" else None, flutter_fetch, maven or load_maven_module())
         exceptions = [{"id": i, "file": AUDIT_TOML, "review_by": str(due) if due else None, "reason": reason}
                       for i, (due, reason) in sorted(exception_notes(head, ignore_ids(head)).items())]
         exceptions += [{"id": f"Flutter {v}", "file": FLUTTER_PIN, "review_by": str(due) if due else None,
@@ -707,6 +807,25 @@ def self_test():
         def findings(self, packages, advisories):
             return [("http", packages["http"], g) for g, bad in advisories if packages["http"] == bad]
 
+    class FakeMaven:
+        """Each fixture lockfile line is `module version`; `hits` is GitHub's answer."""
+        class NoVerdict(Exception):
+            pass
+
+        hits = {("m:affected", "1.0"): [("GHSA-m", "1.1")], ("m:affected", "1.0.1"): [("GHSA-m", "1.1")]}
+
+        def __init__(self, verdict=True):
+            self.verdict, self.asked = verdict, []
+
+        def read_lockfile(self, path):
+            return {tuple(ln.split()) for ln in open(path, encoding="utf-8").read().splitlines()}
+
+        def judge(self, modules):
+            self.asked.append(set(modules))
+            if not self.verdict:
+                raise self.NoVerdict("the advisory database refused a query (HTTP 429)")
+            return {m: self.hits[m] for m in modules if m in self.hits}
+
     today = date(2026, 12, 20)
     GIT_FORK = '\n[[package]]\nname = "forked"\nversion = "1.0.0"\nsource = "git+https://example.invalid/f?rev=1#1"\n'
     OTHER_SOURCE = '\n[[package]]\nname = "elsewhere"\nversion = "1.0.0"\nsource = "sparse+https://example.invalid/index/"\n'
@@ -718,7 +837,7 @@ def self_test():
                              {"channel": "stable", "version": "3.50.2", "hash": H2}]}
 
     def tree(root, cargo, pub="1.0.0", ignores=(), vendored=True, policy="", review="2027-01-15",
-             flutter=("3.50.3", H3), declined=()):
+             flutter=("3.50.3", H3), declined=(), maven="m:clean 2.0"):
         for rel in CARGO_LOCKFILES:
             os.makedirs(os.path.dirname(os.path.join(root, rel)), exist_ok=True)
             with open(os.path.join(root, rel), "w", encoding="utf-8") as fh:
@@ -741,6 +860,10 @@ def self_test():
                 fh.write(text)
         if vendored:
             os.makedirs(os.path.join(root, "third_party", "pkg"), exist_ok=True)
+        if maven is not None:
+            os.makedirs(os.path.dirname(os.path.join(root, MAVEN_LOCKFILES[0])), exist_ok=True)
+            with open(os.path.join(root, MAVEN_LOCKFILES[0]), "w", encoding="utf-8") as fh:
+                fh.write(maven + "\n")
         if flutter:
             os.makedirs(os.path.join(root, os.path.dirname(FLUTTER_PIN)), exist_ok=True)
             with open(os.path.join(root, FLUTTER_PIN), "w", encoding="utf-8") as fh:
@@ -764,7 +887,7 @@ def self_test():
         return 0, "".join(f"ok {r} pkg 1.0.0 is the latest release\n" for r in roots), ""
 
     def run_tree(mode, head_spec, base_spec=None, cargo=None, vendored_run=vend_ok, advisories=(("GHSA-p", "9.9.9"),),
-                 update=None, when=today, releases=RELEASES, flutter_fetch=None):
+                 update=None, when=today, releases=RELEASES, flutter_fetch=None, maven=None):
         with tempfile.TemporaryDirectory() as d:
             head = os.path.join(d, "head")
             tree(head, **head_spec)
@@ -776,7 +899,7 @@ def self_test():
             fake = cargo or FakeCargo(fixtures)
             try:
                 result = audit(trees, fake, lambda: list(advisories), vendored_run, FakePub(), when, update,
-                               flutter_fetch or (lambda: releases))
+                               flutter_fetch or (lambda: releases), maven or FakeMaven())
             except CannotVouch:
                 return 2, fake
             found = result[head]
@@ -886,6 +1009,13 @@ def self_test():
     except CannotVouch:
         got = "refused"
     expect("a tracked lockfile the audit does not list is refused", got, "refused")
+    try:
+        require_complete(set(CARGO_LOCKFILES), set(PUB_LOCKFILES),
+                         {*MAVEN_LOCKFILES, "third_party/geolocator_android/android/gradle.lockfile"})
+        got = "accepted"
+    except CannotVouch:
+        got = "refused"
+    expect("a tracked Gradle lockfile the audit does not list is refused", got, "refused")
 
     def missing_tool(lock, cwd, fetch, yanked=True):
         raise FileNotFoundError("cargo")
@@ -896,7 +1026,7 @@ def self_test():
             try:
                 rc = main(["full"], cargo_run=missing_tool, vendored_run=vend_ok, pub=FakePub(),
                           pub_fetch=lambda: [("GHSA-p", "9.9.9")], head=d, today=today,
-                          flutter_fetch=lambda: RELEASES)
+                          flutter_fetch=lambda: RELEASES, maven=FakeMaven())
             finally:
                 sys.stdout = saved
         expect("an audit that stops on an unexpected error is cannot-vouch", rc, 2)
@@ -940,9 +1070,27 @@ def self_test():
         expect("CLAUDE.md naming every ignore is accepted", verdicts[0], "accepted")
         expect("CLAUDE.md missing an ignore is refused", verdicts[1], "refused")
 
-    def pinned_verdict(cargokit, runner, release):
+    gradle_ok = {
+        APP_GRADLE: ("// gradle.lockfile: scripts/ci/gradle_lock.sh rewrites it with --write-locks\n"
+                     "dependencyLocking {\n    lockMode = LockMode.STRICT\n"
+                     '    ignoredDependencies.add("io.flutter:*")\n}\n'
+                     'configurations.matching { it.name == "releaseRuntimeClasspath" }.configureEach {\n'
+                     "    resolutionStrategy.activateDependencyLocking()\n}\n"),
+        "haven/android/build.gradle.kts": "allprojects { repositories { google() } }\n",
+        "haven/android/settings.gradle.kts": 'include(":app")\n',
+        BUILD_RELEASE: ('# never --write-locks: the release builds from the committed lockfile\n'
+                        'cp "${REPO_ROOT}/scripts/ci/maven-central-fallback.init.gradle.kts" "${init_d}/f.init.gradle.kts"\n'
+                        'bash "${REPO_ROOT}/scripts/ci/build_apk_with_retry.sh" --provision-only \\\n'
+                        '  || fail "no NDK" 4\nflutter build "${build_args[@]}" --release\n'),
+        "scripts/ci/maven-central-fallback.init.gradle.kts": "settingsEvaluated { }\n",
+        BUILD_APK: ('if [[ "$1" == "--provision-only" && $# -eq 1 ]]; then\n  provision_sdk\n  exit $?\nfi\n'
+                    "build_with_retry ./gradlew havenResolveAll --write-locks\n"),
+    }
+
+    def pinned_verdict(cargokit, runner, release, files=None):
         with tempfile.TemporaryDirectory() as d:
-            for rel, body in ((CARGOKIT_YAML, cargokit), (BUILD_TOOL_RUNNER, runner), (RELEASE_WORKFLOW, release)):
+            for rel, body in ((CARGOKIT_YAML, cargokit), (BUILD_TOOL_RUNNER, runner), (RELEASE_WORKFLOW, release),
+                              *{**gradle_ok, **(files or {})}.items()):
                 os.makedirs(os.path.dirname(os.path.join(d, rel)), exist_ok=True)
                 with open(os.path.join(d, rel), "w", encoding="utf-8") as fh:
                     fh.write(body)
@@ -964,6 +1112,36 @@ def self_test():
            pinned_verdict(locked, runner + '"$DART" pub get --no-precompile\n', release), "refused")
     expect("a release pub get without --enforce-lockfile is refused",
            pinned_verdict(locked, runner, release + "      - run: flutter pub get\n"), "refused")
+
+    def gradle_verdict(rel, old, new):
+        assert old in gradle_ok[rel]
+        return pinned_verdict(locked, runner, release, {rel: gradle_ok[rel].replace(old, new)})
+    for label, rel, old, new in (
+            ("a lenient lock", APP_GRADLE, "LockMode.STRICT", "LockMode.LENIENT"),
+            ("a second lockMode", APP_GRADLE, "}\nconfigurations", "}\ndependencyLocking.lockMode.set(LockMode.DEFAULT)\n"
+                                                                    "configurations"),
+            ("a lockMode set from the root build file", "haven/android/build.gradle.kts", "google() }",
+             "google() }; dependencyLocking { lockMode = LockMode.STRICT }"),
+            ("locking another configuration than releaseRuntimeClasspath", APP_GRADLE,
+             '"releaseRuntimeClasspath"', '"debugRuntimeClasspath"'),
+            ("a module beside the engine left out of the lockfile", APP_GRADLE, '"io.flutter:*")',
+             '"io.flutter:*")\n    ignoredDependencies.add("androidx.*:*")'),
+            ("a lockfile moved elsewhere", APP_GRADLE, "lockMode = LockMode.STRICT",
+             'lockMode = LockMode.STRICT\n    lockFile = file("elsewhere.lockfile")'),
+            ("locking turned off in the root build file", "haven/android/build.gradle.kts", "google() }",
+             "google() }; configurations.all { resolutionStrategy.deactivateDependencyLocking() }"),
+            ("a release build that rewrites the lockfile", BUILD_RELEASE, "--release", "--release --write-locks"),
+            ("an init script the release installs that rewrites it", "scripts/ci/maven-central-fallback.init.gradle.kts",
+             "{ }", "{ gradle.startParameter.isWriteDependencyLocks = true }"),
+            ("a release build through another mode of build_apk_with_retry.sh", BUILD_RELEASE, "--provision-only",
+             "arm64"),
+            ("the release path of build_apk_with_retry.sh rewriting it", BUILD_APK, "provision_sdk",
+             "./gradlew --update-locks 'x:*'"),
+            ("a build_apk_with_retry.sh with no --provision-only branch", BUILD_APK, '"--provision-only"',
+             '"--provision"')):
+        expect(f"{label} is refused", gradle_verdict(rel, old, new), "refused")
+    expect("a release workflow that rewrites the lockfile is refused",
+           pinned_verdict(locked, runner, release + "      - run: ./gradlew assembleRelease --write-locks\n"), "refused")
 
     gitvulned = {"cargo": {"haven/rust_builder/Cargo.lock": "gitvuln"}, "ignores": ["RUSTSEC-2026-0004"]}
     expect("an advisory against a git-sourced crate fails",
@@ -1019,6 +1197,31 @@ def self_test():
                 verdicts.append("refused")
         expect("CLAUDE.md naming every declined Flutter release is accepted", verdicts[0], "accepted")
         expect("CLAUDE.md missing a declined Flutter release is refused", verdicts[1], "refused")
+    affected = {"cargo": {}, "maven": "m:affected 1.0"}
+    expect("a Maven advisory fails", run_tree("full", affected)[0], 1)
+    expect("a Maven finding the base has too is not a new finding", run_tree("change", affected, affected)[0], 0)
+    expect("a bump inside the Maven advisory's range is not a new finding",
+           run_tree("change", {"cargo": {}, "maven": "m:affected 1.0.1"}, affected)[0], 0)
+    expect("a change that brings a Maven advisory fails", run_tree("change", affected, {"cargo": {}})[0], 1)
+    expect("a base with no Gradle lockfile is judged as having no Maven finding",
+           run_tree("change", {"cargo": {}}, {"cargo": {}, "maven": None})[0], 0)
+    expect("a tree with no Gradle lockfile is cannot-vouch", run_tree("full", {"cargo": {}, "maven": None})[0], 2)
+    expect("a Maven judgement the database could not give is cannot-vouch",
+           run_tree("full", {"cargo": {}}, maven=FakeMaven(verdict=False))[0], 2)
+    with tempfile.TemporaryDirectory() as d:
+        repo, base = os.path.join(d, "repo"), os.path.join(d, "base")
+        tree(repo, {})
+        os.makedirs(base)
+        git = ["git", "-C", repo, "-c", "user.name=t", "-c", "user.email=t@invalid", "-c", "commit.gpgsign=false"]
+        for cmd in (["init", "-q"], ["add", "-A"], ["commit", "-q", "-m", "base"]):
+            subprocess.run(git + cmd, capture_output=True, check=True)
+        base_tree("HEAD", base, repo)
+        expect("the base tree holds the Gradle lockfile, so its Maven findings are the base's",
+               os.path.exists(os.path.join(base, MAVEN_LOCKFILES[0])), True)
+    fake_maven = FakeMaven()
+    run_tree("change", affected, {"cargo": {}, "maven": "m:clean 2.0"}, maven=fake_maven)
+    expect("every Maven module of both trees is judged in one set of answers",
+           fake_maven.asked, [{("m:affected", "1.0"), ("m:clean", "2.0")}])
     expect("every case ran", checked, SELF_TEST_CASES - 1)
     print("self-test: all cases passed" if fails == 0 else f"self-test: {fails} case(s) failed")
     return 1 if fails else 0
