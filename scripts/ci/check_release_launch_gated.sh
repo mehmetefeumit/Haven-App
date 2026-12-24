@@ -71,12 +71,20 @@
 #      other job behind those jobs, and the audit refuses any finding on the
 #      tagged tree, including one ci.yml's change-scoped audit let through
 #      because the change did not bring it.
+#   G16 what ships compiled the committed native pins: the TestFlight job runs
+#      check_ios_native_pinned.py on build/ios/SourcePackages before uploading,
+#      launch-gate-ios.yml runs it on haven/build/ios/SourcePackages before
+#      launching the candidate, and the candidate's xcodebuild clones there
+#      (-clonedSourcePackagesDirPath): the config pass's prefetch clones there
+#      as well, so without it the check would read a resolution nothing
+#      compiled.
 #
-# G4 and G9 read a script only from a step's `run:` line whose whole command is
-# `bash <script> <args>` (no prefix, and no `||`, `&&`, `;`, pipe, subshell or
-# comment after it) in a step that is neither conditional nor
-# continue-on-error: a comment naming it, the call commented out, echoed, or
-# with its failure swallowed is not a check that runs.
+# G4, G9 and G16 read a script only from a step's `run:` line whose whole
+# command is `bash <script> <args>` (`python3 -I` for a .py; no prefix, and no
+# `||`, `&&`, `;`, pipe, subshell or comment after it) in a step that is
+# neither conditional nor continue-on-error: a comment naming it, the call
+# commented out, echoed, or with its failure swallowed is not a check that
+# runs.
 #
 # Usage:
 #   bash scripts/ci/check_release_launch_gated.sh             # check the tree
@@ -99,7 +107,7 @@ readonly IOS_RUNNER_REL='tooling/e2e/ci/run-launch-gate-ios.sh'
 # simulator. Read from lines that are neither comments nor a --self-test.
 export APPLE_BUILD_ERE='boot-ios-sim\.sh|flutter build (ios|ipa)|build_release\.sh ipa|xcodebuild|aarch64-apple-ios'
 # Pinned, because a mutation that stops running is a deleted check.
-readonly SELF_TEST_MUTATIONS=96
+readonly SELF_TEST_MUTATIONS=108
 
 # The block of one top-level job (`  <key>:` up to the next one).
 job_block() { # <workflow> <job key>
@@ -128,10 +136,11 @@ needs_has() { # <workflow> <job key> <needed>
     | tr ',' '\n' | grep -qx -- "$3"
 }
 
-# A `run:` line whose whole command is `bash <script> <args>`; the default
-# <args> refuse `||`, `&&`, `;`, a pipe, a subshell, a redirect and a comment.
-run_line() { # <script path ERE> [<args ERE>]
-  printf '^[[:space:]]*(-[[:space:]]+)?run:[[:space:]]+bash %s %s' "$1" "${2:-[^|;&#\`()<>]+$}"
+# A `run:` line whose whole command is `<launcher> <script> <args>`; the
+# default <args> refuse `||`, `&&`, `;`, a pipe, a subshell, a redirect and a
+# comment.
+run_line() { # <script path ERE> [<args ERE>] [<launcher>]
+  printf '^[[:space:]]*(-[[:space:]]+)?run:[[:space:]]+%s %s %s' "${3:-bash}" "$1" "${2:-[^|;&#\`()<>]+$}"
 }
 
 # Whether a step whose line matches <run ERE> is neither conditional nor
@@ -232,7 +241,16 @@ check() { # <root>
       || err "G4: ${key} must run check_ios_app_loadable.sh before fastlane ios upload, unconditionally and as its step's whole command"
     job_block "${rel}" "${key}" | gated_step "$(run_line '\.\./scripts/ci/check_ios_app_sdk\.sh')" "${upload}" \
       || err "G9: ${key} must run check_ios_app_sdk.sh before fastlane ios upload, unconditionally and as its step's whole command"
+    job_block "${rel}" "${key}" \
+      | gated_step "$(run_line '\.\./scripts/ci/check_ios_native_pinned\.py' 'build/ios/SourcePackages[[:space:]]*$' 'python3 -I')" "${upload}" \
+      || err "G16: ${key} must run check_ios_native_pinned.py build/ios/SourcePackages before fastlane ios upload, unconditionally and as its step's whole command"
   done
+  gated_step "$(run_line 'scripts/ci/check_ios_native_pinned\.py' 'haven/build/ios/SourcePackages[[:space:]]*$' 'python3 -I')" "${drive}" <"${lg}" \
+    || err "G16: launch-gate-ios.yml must run check_ios_native_pinned.py haven/build/ios/SourcePackages before launching the candidate, unconditionally and as its step's whole command"
+  steps_with '\(cd ios && xcodebuild -workspace Runner\.xcworkspace ' <"${lg}" | run_body \
+    | grep -E '^\(cd ios && xcodebuild -workspace Runner\.xcworkspace ' \
+    | grep -Fq ' -clonedSourcePackagesDirPath "${PWD}/../build/ios/SourcePackages" ' \
+    || err "G16: launch-gate-ios.yml's candidate xcodebuild must clone into haven/build/ios/SourcePackages (-clonedSourcePackagesDirPath), where the pin check reads"
   gated_step "$(run_line 'scripts/ci/check_ios_app_sdk\.sh' '--simulator "\$\{CANDIDATE_APP\}"[[:space:]]*$')" "${drive}" <"${lg}" \
     || err "G9: launch-gate-ios.yml must run check_ios_app_sdk.sh --simulator on the candidate before launching it, unconditionally and as its step's whole command"
   builders="$(jobs_matching "${bc}" '^[[:space:]]*(-[[:space:]]+)?run:[[:space:]]+flutter build ios ')"
@@ -444,7 +462,7 @@ check() { # <root>
     || err "G14: run-launch-gate-ios.sh main() must run leg_upgrade baseline from BASELINE_TAG once"
 
   (( errs == 0 )) || return 1
-  echo "release launch gates wired (G1-G15)"
+  echo "release launch gates wired (G1-G16)"
 }
 
 self_test() {
@@ -560,6 +578,18 @@ self_test() {
   expect "the release's dependency audit continues on error" 1 "${RELEASE_REL}" 's/^(      - name: Refuse to release with any dependency finding)$/\1\n        continue-on-error: true/'
   expect "the release's dependency audit's failure is swallowed" 1 "${RELEASE_REL}" 's/^(        run: python3 -I scripts\/ci\/dependency_audit\.py full)$/\1 || true/'
   expect "the release's dependency audit judges a change only" 1 "${RELEASE_REL}" 's/dependency_audit\.py full$/dependency_audit.py change HEAD~1/'
+  expect "the archive's native-pin check is dropped" 1 "${RELEASE_REL}" '/check_ios_native_pinned\.py/d'
+  expect "the archive's native-pin check is commented out" 1 "${RELEASE_REL}" 's/^        run: (python3 -I \.\.\/scripts\/ci\/check_ios_native_pinned\.py .*)$/        # run: \1/'
+  expect "the archive's native-pin check runs after the upload" 1 "${RELEASE_REL}" '/check_ios_native_pinned\.py/d; s/^(        run: bundle exec fastlane ios upload)$/\1\n      - run: python3 -I ..\/scripts\/ci\/check_ios_native_pinned.py build\/ios\/SourcePackages/'
+  expect "the archive's native-pin check's failure is ignored" 1 "${RELEASE_REL}" 's/^(        run: python3 -I \.\.\/scripts\/ci\/check_ios_native_pinned\.py .*)$/\1 || true/'
+  expect "the archive's native-pin check is skipped" 1 "${RELEASE_REL}" 's/^(        run: python3 -I \.\.\/scripts\/ci\/check_ios_native_pinned\.py .*)$/        if: false\n\1/'
+  expect "the archive's native-pin check reads another directory" 1 "${RELEASE_REL}" 's/(check_ios_native_pinned\.py )build\/ios\/SourcePackages$/\1build\/ios\/Elsewhere/'
+  expect "the gate's native-pin check is dropped" 1 "${LAUNCH_GATE_IOS_REL}" '/check_ios_native_pinned\.py/d'
+  expect "the gate's native-pin check is continue-on-error" 1 "${LAUNCH_GATE_IOS_REL}" 's/^(        run: python3 -I scripts\/ci\/check_ios_native_pinned\.py .*)$/        continue-on-error: true\n\1/'
+  expect "the gate's native-pin check reads another directory" 1 "${LAUNCH_GATE_IOS_REL}" 's/(check_ios_native_pinned\.py )haven\/build\/ios\/SourcePackages$/\1build\/ios\/SourcePackages/'
+  expect "the gate's native-pin check runs after the launch" 1 "${LAUNCH_GATE_IOS_REL}" '/check_ios_native_pinned\.py/d; s/^(          command: bash tooling\/e2e\/ci\/run-launch-gate-ios\.sh .*)$/\1\n      - run: python3 -I scripts\/ci\/check_ios_native_pinned.py haven\/build\/ios\/SourcePackages/'
+  expect "the gate's build clones its packages elsewhere" 1 "${LAUNCH_GATE_IOS_REL}" 's/-clonedSourcePackagesDirPath "\$\{PWD\}\/\.\.\/build\/ios\/SourcePackages"/-clonedSourcePackagesDirPath "${RUNNER_TEMP}\/spm"/'
+  expect "the gate's build drops its clone directory" 1 "${LAUNCH_GATE_IOS_REL}" '/-clonedSourcePackagesDirPath/d'
   expect "the peer is built after the exchange" 1 "${RUST_CHECK_REL}" '/^      - name: Build the release peer$/,/mixed_version_exchange\.sh peers /{H;d}; /mixed_version_exchange\.sh run /G'
   # A mutation whose sed matches nothing leaves rc 0 and fails above; this
   # catches a case that stopped running at all.

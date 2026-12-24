@@ -237,6 +237,12 @@ jobs:
       - name: Build iOS
         run: flutter build ios --debug --no-codesign
 
+      # The native packages the build compiled are the committed pins
+      # (ios/Runner.xcworkspace/xcshareddata/swiftpm/Package.resolved);
+      # flutter build clones them into build/ios/SourcePackages.
+      - name: Check the iOS build's native pins
+        run: python3 -I ../scripts/ci/check_ios_native_pinned.py build/ios/SourcePackages
+
       # A per-PR proof of the iOS SDK floor App Store Connect enforces; the
       # TestFlight archive is checked the same way, but only on a tag.
       - name: Check the iOS build's SDK

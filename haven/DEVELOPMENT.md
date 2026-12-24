@@ -398,7 +398,8 @@ guard always apply.
 Pipeline (in `.github/workflows/release-build.yml`, `ios` job): install signing
 assets read-only via Match → render the Team ID into `ios/ExportOptions.plist` →
 `scripts/build_release.sh ipa` (single archive: compiles the Rust pod, injects the
-key, obfuscates, exports a signed `.ipa`) → `check_ios_app_loadable.sh` and
+key, obfuscates, exports a signed `.ipa`) → `check_ios_native_pinned.py` on the
+packages it compiled (below) → `check_ios_app_loadable.sh` and
 `check_ios_app_sdk.sh` on the archive's `Runner.app` → upload to TestFlight via
 `fastlane ios upload`. The build number is the GitHub Actions run number
 (`--build-number`), which is unique and monotonic — never set it in Fastlane (a
@@ -470,6 +471,39 @@ the per-build prompt.
 > **Local builds:** day-to-day development uses Debug (`flutter run`), which needs
 > no signing. `scripts/build_release.sh ipa` expects the Match-provisioned cert and
 > a real Team ID in `ExportOptions.plist`, so it is really a CI/release path.
+
+### iOS native packages (`Package.resolved`)
+
+A plugin's remote Swift packages are resolved by Xcode, not by pub: today the
+only one is `image_cropper`'s TOCropViewController. The committed
+`ios/Runner.xcworkspace/xcshareddata/swiftpm/Package.resolved` pins its
+revision. Xcode builds the pin while the plugin's `Package.swift` still allows
+it, and otherwise re-resolves to the newest allowed release without saying so;
+`scripts/ci/check_ios_native_pinned.py`, run after build-check's iOS build, the
+launch gate's candidate and the TestFlight archive, then fails with the
+revision the build used and the one pinned. So a bump of `image_cropper` (or
+of any plugin that brings a remote Swift package) needs the pin bumped by hand,
+in the same pull request:
+
+1. Read the requirement from the new plugin version's `ios/<plugin>/Package.swift`
+   (from its pub.dev archive, or `~/.pub-cache/hosted/pub.dev/<plugin>-<version>/`
+   after `flutter pub get`), e.g.
+   `.package(url: "https://github.com/TimOliver/TOCropViewController.git", from: "3.2.0")`.
+2. Pick the newest release that requirement allows and read its commit:
+   `git ls-remote --tags https://github.com/TimOliver/TOCropViewController.git`.
+   For an annotated tag take the `^{}` line, the commit the tag points at.
+3. In `Package.resolved`, set that pin's `version` and `revision`. `location` is
+   spelled exactly as in `Package.swift`; `identity` is its last path component,
+   lowercased, without `.git`. A package the plugin newly brings is a new native
+   dependency: review it, then add a pin of the same shape.
+4. Let CI prove it: build-check's iOS job runs the check. On a Mac,
+   `flutter build ios --debug --no-codesign && python3 -I ../scripts/ci/check_ios_native_pinned.py build/ios/SourcePackages`
+   from `haven/` does the same. The build adds an `originHash` line to the file;
+   do not commit it — it hashes the plugins' versioned paths, so any plugin bump
+   makes it stale, and the check does not compare it.
+
+Every pod must come from a path as well: the check refuses a `Podfile.lock` with
+a spec repo or a `:git`, `:podspec` or `:http` pod.
 
 ## Verification Commands
 

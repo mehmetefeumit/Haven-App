@@ -532,7 +532,7 @@ legs; no predecessor asset yet).
 |---|---|
 | `ci.yml` → `launch-gate-ios` (every PR and push to main) | `.github/workflows/launch-gate-ios.yml`, job `Simulator launch, relaunch and upgrade`: builds the candidate from the checked-out tree, launches it on a simulator, offline. A release gate job: `scripts/ci/check_ci_verdict.sh` requires it on the tagged commit. |
 | `release-build.yml` → `ios-launch-gate` | The same workflow on the tag's tree. TestFlight waits for it; on a tag (only) it uploads the simulator app it launched as `haven-ios-simulator-app`, which `publish` attaches to the GitHub Release with the APKs: every asset goes onto a draft that is published last, because releases are immutable here and a published one takes no new asset (v0.1.16 lost its simulator asset that way). |
-| `release-build.yml` → `ios` | `scripts/ci/check_ios_app_loadable.sh` and `scripts/ci/check_ios_app_sdk.sh` on the signed archive's `Runner.app`, before the TestFlight upload. |
+| `release-build.yml` → `ios` | `scripts/ci/check_ios_native_pinned.py` on the Swift packages the archive compiled, then `scripts/ci/check_ios_app_loadable.sh` and `scripts/ci/check_ios_app_sdk.sh` on the signed archive's `Runner.app`, before the TestFlight upload. |
 
 Every one of these jobs runs on GitHub's `xcode-27` image and selects Xcode
 `latest-stable` with `maxim-lobanov/setup-xcode` before it builds
@@ -572,7 +572,10 @@ the Release Info.plist and settings apply; the Dart is JIT. No `--dart-define`
 is passed: the receive path is `live_sync_provider.dart`'s `defaultValue`, as in
 what ships (`HAVEN_LIVE_SYNC-INTENT: production-default`).
 
-Before anything starts, `check_ios_app_loadable.sh`, `check_ios_app_sdk.sh
+Before anything starts, `check_ios_native_pinned.py` reads the Swift packages
+the build checked out (it clones them into `haven/build/ios/SourcePackages`,
+`-clonedSourcePackagesDirPath`) and holds them to the committed
+`Package.resolved`, and `check_ios_app_loadable.sh`, `check_ios_app_sdk.sh
 --simulator` (the bundle's own `DTSDKName`, `DTPlatformVersion` and `DTXcode`,
 held to `IOS_SDK_FLOOR` = 27, fail-closed) and the SQLCipher logger probe run on
 the candidate. On a tag it is also packaged as

@@ -127,6 +127,19 @@ meets the network at its Gradle build. The pieces:
 The shell scripts take `--self-test`. `docs/E2E_TROUBLESHOOTING.md` failure modes 6 and 6b
 say what to do when the deps job or an offline build is red.
 
+## iOS native packages in CI
+
+A plugin's remote Swift packages (today only `image_cropper`'s
+TOCropViewController) are pinned by the committed
+`haven/ios/Runner.xcworkspace/xcshareddata/swiftpm/Package.resolved`, and Xcode
+re-resolves without a word when a plugin's manifest no longer allows a pin.
+`ci/check_ios_native_pinned.py <SourcePackages dir>` runs after build-check's
+iOS build, the launch gate's candidate and the TestFlight archive: the pins the
+build left and the checkouts `workspace-state.json` records must be HEAD's
+pins, and every pod in `Podfile.lock` must come from a path. A plugin bump that
+moves a pin needs the file bumped by hand (`haven/DEVELOPMENT.md`, "iOS native
+packages"). `--self-test` runs its fixtures.
+
 ### `generate_map_style_previews.sh`
 
 Renders the Map style page's bundled preview images from Stadia's cacheable
