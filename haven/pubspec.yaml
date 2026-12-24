@@ -38,7 +38,7 @@ dependencies:
   # Map dependencies. Stadia Maps is the production tile provider; pin
   # flutter_map >=8.3.0 — 8.3.0 removed the in-package OSMF unblock workaround,
   # so a correct User-Agent is now load-bearing (see constants/tiles.dart).
-  flutter_map: ^8.3.0
+  flutter_map: ^8.4.0
   latlong2: ^0.10.1
   # Direct dep for the certificate-pinned tile HTTP client
   # (lib/src/network/pinned_tile_client.dart). Tracks flutter_map's transitive
