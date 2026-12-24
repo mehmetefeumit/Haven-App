@@ -55,15 +55,22 @@ jobs:
           distribution: temurin
           java-version: 21
 
-      # Whatever stable is now. Its version is recorded with the set and every
-      # lane of the run pins it: flutter_tools' own build and the engine jars
+      - name: Pin Flutter
+        run: bash "${GITHUB_WORKSPACE}/scripts/ci/check_flutter_pinned.sh" --env
+
+      # The SDK scripts/ci/flutter_pin.env pins. Its version is recorded with
+      # the set and every lane of the run installs it: flutter_tools' own build and the engine jars
       # follow the Flutter revision, which is part of the set's key.
       - name: Setup Flutter
         timeout-minutes: 15
         uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2.24.0
         with:
           channel: stable
+          flutter-version: ${{ env.HAVEN_FLUTTER_VERSION }}
           cache: true
+
+      - name: Verify the pinned Flutter
+        run: bash "${GITHUB_WORKSPACE}/scripts/ci/check_flutter_pinned.sh" --verify
 
       - name: Get Flutter dependencies
         working-directory: haven

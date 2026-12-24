@@ -48,8 +48,11 @@ not a smaller number.
 `scripts/ci/coverage_toolchain.env` fixes the rustc and Flutter versions the
 coverage job measures with, because a coverage percentage is a ratio whose
 denominator is instrumented lines — a property of the compiler, not of the
-tests. Every other workflow keeps floating on `stable`, so new-SDK breakage
-still surfaces; it just no longer surfaces as a coverage number nobody changed.
+tests. Every other workflow keeps floating on Rust `stable`, so new-compiler
+breakage still surfaces; it just no longer surfaces as a coverage number nobody
+changed. Every other Flutter install is the SDK the app ships,
+`scripts/ci/flutter_pin.env`, which the dependency audit holds to the current
+stable release.
 The local Rust gate refuses to run on a different rustc; a Flutter mismatch is
 reported and its percentages marked advisory.
 
@@ -71,7 +74,8 @@ View coverage reports:
 ### `build_release.sh`
 
 The **blessed path for release builds**. Injects the Stadia Maps API key,
-forces Dart obfuscation, runs the secret guard, and passes the native release
+forces Dart obfuscation, runs the secret guard, refuses any Flutter SDK but
+the pinned one (`scripts/ci/flutter_pin.env`), and passes the native release
 gate. A bare `flutter build --release` is intentionally gated to fail; use this
 instead. See `haven/DEVELOPMENT.md` → "Build APK".
 

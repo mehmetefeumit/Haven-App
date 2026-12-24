@@ -57,9 +57,14 @@
 # over the set android-gradle-deps.yml verified for its run; release-build.yml
 # never does (scripts/ci/check_gradle_build_hardened.sh).
 #
+# Flutter SDK: only the one scripts/ci/flutter_pin.env pins, version and
+# framework revision (scripts/ci/check_flutter_pinned.sh --verify), builds a
+# release; the dependency audit judges that pin and no other SDK.
+#
 # Exit codes: 0 ok | 1 bad args | 2 no usable key | 3 key is empty/placeholder
 #             | 4 (HAVEN_GRADLE_OFFLINE=1, CI) the NDK or CMake could not be
 #               provisioned — scripts/ci/build_apk_with_retry.sh's annotation says why
+#             | 5 the `flutter` on PATH is not the pinned SDK
 
 set -euo pipefail
 
@@ -181,6 +186,10 @@ unset STADIA_API_KEY || true
 # --- 3. Fail fast if any secret is committed -------------------------------
 log "running no-committed-secrets guard..."
 bash "${GUARD}"
+
+# --- 3a. Only the audited SDK builds a release ------------------------------
+bash "${REPO_ROOT}/scripts/ci/check_flutter_pinned.sh" --verify \
+  || fail "the flutter on PATH is not the SDK scripts/ci/flutter_pin.env pins; install that one" 5
 
 # --- 3b. CI: Flutter's included Gradle build gets the Maven Central fallback
 #         (why: scripts/ci/maven-central-fallback.init.gradle.kts). Same

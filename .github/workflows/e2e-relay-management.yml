@@ -216,6 +216,9 @@ jobs:
           flutter-version: ${{ env.HAVEN_FLUTTER_VERSION }}
           cache: true
 
+      - name: Verify the pinned Flutter
+        run: bash "${GITHUB_WORKSPACE}/scripts/ci/check_flutter_pinned.sh" --verify
+
       - name: Get Flutter dependencies
         working-directory: haven
         run: flutter pub get
