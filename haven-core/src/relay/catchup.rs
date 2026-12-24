@@ -1424,6 +1424,7 @@ pub async fn run_catchup_in_background(
     );
     let mut out = sweep_all_circles(circle_mgr, &plane).await;
     let owed = drive_owed(host, circle_mgr.receive_state(), sends, entered, &mut out).await;
+    circle_mgr.after_maintenance().await;
     let directory = plane.deliver(circle_mgr, &owed.events).await;
     reconcile_directory(circle_mgr, directory).await;
     out
@@ -1500,6 +1501,7 @@ pub async fn run_catchup_in_foreground(
         let past_deadline = || Instant::now() >= plane.deadline;
         let state = circle_mgr.receive_state();
         let owed = drive_circles(host, state, drive, past_deadline, &mut driven).await;
+        circle_mgr.after_maintenance().await;
         let directory = plane.deliver(circle_mgr, &owed.events).await;
         reconcile_directory(circle_mgr, directory).await;
     }
@@ -1528,6 +1530,9 @@ async fn drive_circles(
     out: &mut CatchupOutcome,
 ) -> AccountDeviceEffects {
     let mut owed = begin_hold(&mut drive, host, state).await;
+    if host.gate().mode() == Some(DriveMode::Full) {
+        state.seed_stall_from_retained(&mut drive);
+    }
     let groups = drive.live_group_ids().unwrap_or_default();
     for group in &groups {
         if host.gate().cut_short() {
@@ -4025,8 +4030,12 @@ mod tests {
             .find("pub async fn run_catchup_in_background(")
             .expect("the background entry");
         let body = &production[from..];
-        let body = &body[..body[1..].find("\npub async fn ").map_or(body.len(), |n| n + 1)];
-        let entered = body.find("host.uptime()").expect("the wake's start is read");
+        let body = &body[..body[1..]
+            .find("\npub async fn ")
+            .map_or(body.len(), |n| n + 1)];
+        let entered = body
+            .find("host.uptime()")
+            .expect("the wake's start is read");
         let swept = body.find("sweep_all_circles(").expect("the sweep");
         assert!(entered < swept, "the wake's start is read after the sweep");
     }
@@ -4220,7 +4229,7 @@ mod tests {
     /// applies it, and leaves the circle owing nothing.
     #[tokio::test]
     async fn the_catchup_convergence_drain_stops_at_the_sweep_deadline() {
-        let fx = setup_alice_bob().await;
+        let fx = Box::pin(setup_alice_bob()).await;
         let relay_mgr = RelayManager::new();
         let commit = fx
             .alice
@@ -4288,7 +4297,7 @@ mod tests {
         // (`drain_convergence`) and the advance after an ingested input
         // (`ingest_one`) — must leave the user's queued change queued; see the
         // live plane's twin in `live_sync::processor`.
-        let fx = setup_alice_bob().await;
+        let fx = Box::pin(setup_alice_bob()).await;
         let relay_mgr = RelayManager::new();
         let bob_key: [u8; 32] = fx
             .bob
@@ -4354,7 +4363,7 @@ mod tests {
         // `live_sync::processor::tests::a_real_inbound_add_commit_drained_through_process_group_event_writes_a_directory_row`.
         // Isolated the same way: Carol's pubkey never reaches Bob except
         // through this call.
-        let fx = setup_alice_bob().await;
+        let fx = Box::pin(setup_alice_bob()).await;
         let relay_mgr = RelayManager::new();
         let carol = make_member_with_relays(fx.relays.clone()).await;
         let carol_hex = carol.key_package_event.pubkey.to_hex();
@@ -4403,7 +4412,7 @@ mod tests {
         // after setup.
         const FAR_PAST_DAY_SECS: i64 = 20_000 * 86_400; // 2024-10-04.
 
-        let fx = setup_alice_bob().await;
+        let fx = Box::pin(setup_alice_bob()).await;
         let relay_mgr = RelayManager::new();
         let alice_hex = fx.alice_keys.public_key().to_hex();
 
