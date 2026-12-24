@@ -475,15 +475,20 @@ the per-build prompt.
 ### iOS native packages (`Package.resolved`)
 
 A plugin's remote Swift packages are resolved by Xcode, not by pub: today the
-only one is `image_cropper`'s TOCropViewController. The committed
-`ios/Runner.xcworkspace/xcshareddata/swiftpm/Package.resolved` pins its
-revision. Xcode builds the pin while the plugin's `Package.swift` still allows
-it, and otherwise re-resolves to the newest allowed release without saying so;
+only one is `image_cropper`'s TOCropViewController. Two committed files pin
+its revision, with the same pins:
+`ios/Runner.xcworkspace/xcshareddata/swiftpm/Package.resolved` and
+`ios/Runner.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved`.
+A `flutter build ios` resolves twice into one checkout directory: first its
+prefetch (`xcodebuild -resolvePackageDependencies`, naming no workspace)
+against the project's file, then the build against the workspace's. When the
+plugin's `Package.swift` no longer allows a pin, Xcode re-resolves to the
+newest allowed release without saying so;
 `scripts/ci/check_ios_native_pinned.py`, run after build-check's iOS build, the
 launch gate's candidate and the TestFlight archive, then fails with the
 revision the build used and the one pinned. So a bump of `image_cropper` (or
-of any plugin that brings a remote Swift package) needs the pin bumped by hand,
-in the same pull request:
+of any plugin that brings a remote Swift package) needs both files bumped by
+hand, in the same pull request:
 
 1. Read the requirement from the new plugin version's `ios/<plugin>/Package.swift`
    (from its pub.dev archive, or `~/.pub-cache/hosted/pub.dev/<plugin>-<version>/`
@@ -492,15 +497,19 @@ in the same pull request:
 2. Pick the newest release that requirement allows and read its commit:
    `git ls-remote --tags https://github.com/TimOliver/TOCropViewController.git`.
    For an annotated tag take the `^{}` line, the commit the tag points at.
-3. In `Package.resolved`, set that pin's `version` and `revision`. `location` is
+3. In both `Package.resolved` files, set that pin's `version` and `revision`
+   (the check fails while they differ). `location` is
    spelled exactly as in `Package.swift`; `identity` is its last path component,
    lowercased, without `.git`. A package the plugin newly brings is a new native
    dependency: review it, then add a pin of the same shape.
-4. Let CI prove it: build-check's iOS job runs the check. On a Mac,
-   `flutter build ios --debug --no-codesign && python3 -I ../scripts/ci/check_ios_native_pinned.py build/ios/SourcePackages`
-   from `haven/` does the same. The build adds an `originHash` line to the file;
-   do not commit it — it hashes the plugins' versioned paths, so any plugin bump
-   makes it stale, and the check does not compare it.
+4. Let CI prove it: build-check's iOS job runs the check. On a Mac, after
+   committing the bump (the check reads HEAD's pins), `flutter clean &&
+   flutter build ios --debug --no-codesign && python3 -I ../scripts/ci/check_ios_native_pinned.py build/ios/SourcePackages`
+   from `haven/` does the same; `flutter clean` drops the checkout an earlier
+   build left in `build/ios/SourcePackages`. The build adds an `originHash`
+   line to each file; do not commit it — it hashes the plugins' versioned
+   paths, so any plugin bump makes it stale, and the check does not compare
+   it.
 
 Every pod must come from a path as well: the check refuses a `Podfile.lock` with
 a spec repo or a `:git`, `:podspec` or `:http` pod.

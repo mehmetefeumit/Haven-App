@@ -570,8 +570,9 @@
 #
 #   iOS native packages pinned        scripts/ci/check_ios_native_pinned.py
 #     Xcode re-resolves a plugin's remote Swift package to whatever its
-#     manifest allows when the committed Package.resolved no longer fits, and
-#     says nothing. After a build, the pins it left and the checkouts it
+#     manifest allows when the committed Package.resolved files (the
+#     workspace's and the project's, the same pins) no longer fit, and says
+#     nothing. After a build, the pins it left in both and the checkouts it
 #     recorded must be the committed pins, and no pod or package may come from
 #     anywhere but a pinned git revision or a path. Self-test here; the real
 #     run is after the TestFlight archive, the launch gate's simulator build

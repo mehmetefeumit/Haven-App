@@ -74,7 +74,8 @@
 #   G16 what ships compiled the committed native pins: the TestFlight job runs
 #      check_ios_native_pinned.py on build/ios/SourcePackages before uploading,
 #      launch-gate-ios.yml runs it on haven/build/ios/SourcePackages before
-#      launching the candidate, and the candidate's xcodebuild clones there
+#      launching the candidate, and every xcodebuild of the step that names
+#      the candidate (CANDIDATE_APP=) clones there
 #      (-clonedSourcePackagesDirPath): the config pass's prefetch clones there
 #      as well, so without it the check would read a resolution nothing
 #      compiled.
@@ -82,7 +83,8 @@
 # G4, G9 and G16 read a script only from a step's `run:` line whose whole
 # command is `bash <script> <args>` (`python3 -I` for a .py; no prefix, and no
 # `||`, `&&`, `;`, pipe, subshell or comment after it) in a step that is
-# neither conditional nor continue-on-error: a comment naming it, the call
+# neither conditional nor continue-on-error and names no `shell:` (a shell
+# template can run anything in its place): a comment naming it, the call
 # commented out, echoed, or with its failure swallowed is not a check that
 # runs.
 #
@@ -107,7 +109,7 @@ readonly IOS_RUNNER_REL='tooling/e2e/ci/run-launch-gate-ios.sh'
 # simulator. Read from lines that are neither comments nor a --self-test.
 export APPLE_BUILD_ERE='boot-ios-sim\.sh|flutter build (ios|ipa)|build_release\.sh ipa|xcodebuild|aarch64-apple-ios'
 # Pinned, because a mutation that stops running is a deleted check.
-readonly SELF_TEST_MUTATIONS=108
+readonly SELF_TEST_MUTATIONS=113
 
 # The block of one top-level job (`  <key>:` up to the next one).
 job_block() { # <workflow> <job key>
@@ -150,7 +152,7 @@ gated_step() { # <run ERE> <later ERE>
   E="$1" B="$2" awk '
     function flush() { if (hit && !soft && !late) ok = 1; hit = 0; soft = 0; late = 0 }
     /^      - / { flush() }
-    /^      (- |  )(if|continue-on-error):/ { soft = 1 }
+    /^      (- |  )(if|continue-on-error|shell):/ { soft = 1 }
     $0 ~ ENVIRON["E"] { hit = 1; late = later }
     ENVIRON["B"] != "" && $0 ~ ENVIRON["B"] { later = 1 }
     END { flush(); exit !(ok && (ENVIRON["B"] == "" || later)) }'
@@ -247,10 +249,10 @@ check() { # <root>
   done
   gated_step "$(run_line 'scripts/ci/check_ios_native_pinned\.py' 'haven/build/ios/SourcePackages[[:space:]]*$' 'python3 -I')" "${drive}" <"${lg}" \
     || err "G16: launch-gate-ios.yml must run check_ios_native_pinned.py haven/build/ios/SourcePackages before launching the candidate, unconditionally and as its step's whole command"
-  steps_with '\(cd ios && xcodebuild -workspace Runner\.xcworkspace ' <"${lg}" | run_body \
-    | grep -E '^\(cd ios && xcodebuild -workspace Runner\.xcworkspace ' \
-    | grep -Fq ' -clonedSourcePackagesDirPath "${PWD}/../build/ios/SourcePackages" ' \
-    || err "G16: launch-gate-ios.yml's candidate xcodebuild must clone into haven/build/ios/SourcePackages (-clonedSourcePackagesDirPath), where the pin check reads"
+  builds="$(steps_with 'CANDIDATE_APP=' <"${lg}" | run_body | grep -E 'xcodebuild' || true)"
+  [[ -n "${builds}" ]] \
+    && ! grep -vFq ' -clonedSourcePackagesDirPath "${PWD}/../build/ios/SourcePackages" ' <<<"${builds}" \
+    || err "G16: every xcodebuild of launch-gate-ios.yml's candidate step (the one setting CANDIDATE_APP) must clone into haven/build/ios/SourcePackages (-clonedSourcePackagesDirPath), where the pin check reads"
   gated_step "$(run_line 'scripts/ci/check_ios_app_sdk\.sh' '--simulator "\$\{CANDIDATE_APP\}"[[:space:]]*$')" "${drive}" <"${lg}" \
     || err "G9: launch-gate-ios.yml must run check_ios_app_sdk.sh --simulator on the candidate before launching it, unconditionally and as its step's whole command"
   builders="$(jobs_matching "${bc}" '^[[:space:]]*(-[[:space:]]+)?run:[[:space:]]+flutter build ios ')"
@@ -590,6 +592,11 @@ self_test() {
   expect "the gate's native-pin check runs after the launch" 1 "${LAUNCH_GATE_IOS_REL}" '/check_ios_native_pinned\.py/d; s/^(          command: bash tooling\/e2e\/ci\/run-launch-gate-ios\.sh .*)$/\1\n      - run: python3 -I scripts\/ci\/check_ios_native_pinned.py haven\/build\/ios\/SourcePackages/'
   expect "the gate's build clones its packages elsewhere" 1 "${LAUNCH_GATE_IOS_REL}" 's/-clonedSourcePackagesDirPath "\$\{PWD\}\/\.\.\/build\/ios\/SourcePackages"/-clonedSourcePackagesDirPath "${RUNNER_TEMP}\/spm"/'
   expect "the gate's build drops its clone directory" 1 "${LAUNCH_GATE_IOS_REL}" '/-clonedSourcePackagesDirPath/d'
+  expect "the archive's native-pin check names a shell" 1 "${RELEASE_REL}" 's/^(        run: python3 -I \.\.\/scripts\/ci\/check_ios_native_pinned\.py .*)$/        shell: true {0}\n\1/'
+  expect "the gate's native-pin check names a shell" 1 "${LAUNCH_GATE_IOS_REL}" 's/^(        run: python3 -I scripts\/ci\/check_ios_native_pinned\.py .*)$/        shell: true {0}\n\1/'
+  expect "a second candidate build clones nowhere" 1 "${LAUNCH_GATE_IOS_REL}" 's/^(            SYMROOT="\$\{PWD\}\/\.\.\/build\/ios" build\))$/\1\n          (cd ios \&\& xcodebuild -workspace Runner.xcworkspace -scheme Runner build)/'
+  expect "a candidate build spelled otherwise clones nowhere" 1 "${LAUNCH_GATE_IOS_REL}" 's/^(            SYMROOT="\$\{PWD\}\/\.\.\/build\/ios" build\))$/\1\n          xcodebuild -workspace ios\/Runner.xcworkspace -scheme Runner build/'
+  expect "the candidate is named by a step that built nothing" 1 "${LAUNCH_GATE_IOS_REL}" 's/^(          app="\$\{PWD\}\/build\/ios\/Release-iphonesimulator\/Runner\.app")$/      - name: Name the candidate\n        working-directory: haven\n        run: |\n\1/'
   expect "the peer is built after the exchange" 1 "${RUST_CHECK_REL}" '/^      - name: Build the release peer$/,/mixed_version_exchange\.sh peers /{H;d}; /mixed_version_exchange\.sh run /G'
   # A mutation whose sed matches nothing leaves rc 0 and fails above; this
   # catches a case that stopped running at all.

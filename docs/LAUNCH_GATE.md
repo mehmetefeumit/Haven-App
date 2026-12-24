@@ -574,8 +574,8 @@ what ships (`HAVEN_LIVE_SYNC-INTENT: production-default`).
 
 Before anything starts, `check_ios_native_pinned.py` reads the Swift packages
 the build checked out (it clones them into `haven/build/ios/SourcePackages`,
-`-clonedSourcePackagesDirPath`) and holds them to the committed
-`Package.resolved`, and `check_ios_app_loadable.sh`, `check_ios_app_sdk.sh
+`-clonedSourcePackagesDirPath`) and holds them to the two committed
+`Package.resolved` files, and `check_ios_app_loadable.sh`, `check_ios_app_sdk.sh
 --simulator` (the bundle's own `DTSDKName`, `DTPlatformVersion` and `DTXcode`,
 held to `IOS_SDK_FLOOR` = 27, fail-closed) and the SQLCipher logger probe run on
 the candidate. On a tag it is also packaged as

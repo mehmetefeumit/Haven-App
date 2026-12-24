@@ -3,15 +3,20 @@
 Flutter's Swift Package Manager integration resolves the remote Swift packages
 a plugin's Package.swift names (today image_cropper's TOCropViewController) at
 every build, to the newest release that manifest allows, and nothing recorded
-which. haven/ios/Runner.xcworkspace/xcshareddata/swiftpm/Package.resolved now
-pins them. Xcode builds a pinned revision while the manifests allow it, and
-re-resolves without a word when they do not, so this runs after the build and
-fails unless:
+which. Two committed Package.resolved files now pin them, because a build
+resolves twice into one checkout directory: flutter_tools' prefetch runs
+`xcodebuild -resolvePackageDependencies` naming no workspace, so against the
+project's pins (Runner.xcodeproj/project.xcworkspace), and the build then
+resolves against the workspace's (Runner.xcworkspace). With the same pins in
+both, each resolution prefers the same release, and neither rests on how
+Xcode reconciles a checkout the other left. A pin the manifests no longer
+allow is re-resolved without a word, so this runs after the build and fails
+unless:
 
-  - the Package.resolved the build left holds the pins committed at HEAD, by
-    identity, location and revision, none added, removed or changed; its
-    originHash is not compared, because it hashes the root manifests, whose
-    plugin paths Flutter names with each plugin's version;
+  - both files pin the same at HEAD, and the copy of each the build left holds
+    those pins, by identity, location and revision, none added, removed or
+    changed; originHash is not compared, because it hashes the root
+    manifests, whose plugin paths Flutter names with each plugin's version;
   - the checkouts Xcode recorded in <SourcePackages>/workspace-state.json are
     exactly those pins, revision for revision, every other dependency is a
     local path (the plugins pub resolved), and nothing is a remote binary
@@ -41,11 +46,13 @@ import sys
 import tempfile
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-RESOLVED = "haven/ios/Runner.xcworkspace/xcshareddata/swiftpm/Package.resolved"
+WORKSPACE_RESOLVED = "haven/ios/Runner.xcworkspace/xcshareddata/swiftpm/Package.resolved"
+PROJECT_RESOLVED = "haven/ios/Runner.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved"
+RESOLVED_FILES = (WORKSPACE_RESOLVED, PROJECT_RESOLVED)
 PODFILE = "haven/ios/Podfile"
 PODFILE_LOCK = "haven/ios/Podfile.lock"
 REVISION = re.compile(r"[0-9a-f]{40}")
-HOW_TO_BUMP = f"bump the pin in {RESOLVED} as haven/DEVELOPMENT.md describes"
+HOW_TO_BUMP = f"bump the pins in {WORKSPACE_RESOLVED} and {PROJECT_RESOLVED} as haven/DEVELOPMENT.md describes"
 
 
 class CannotVouch(Exception):
@@ -147,34 +154,41 @@ def pod_sources(text):
     return sorted(set(refused))
 
 
-def compare(committed, built, checked_out):
-    """Every way the build's pins and checkouts differ from the committed pins."""
-    def show(pin):
-        location, revision, version = pin
-        return f"{version or 'no version'} at {revision} from {location}"
+def show(pin):
+    location, revision, version = pin
+    return f"{version or 'no version'} at {revision} from {location}"
 
+
+def compare(committed, built, what, against="HEAD"):
+    """Every way the pins in `built` differ from the committed pins."""
     out = []
     for identity in sorted(set(committed) | set(built)):
         want, got = committed.get(identity), built.get(identity)
         if want is None:
-            out.append(f"the build added {identity} ({show(got)}), which {RESOLVED} does not pin")
+            out.append(f"{what} pins {identity} ({show(got)}), which {against} does not")
         elif got is None:
-            out.append(f"the build dropped {identity}, which {RESOLVED} pins ({show(want)})")
+            out.append(f"{what} does not pin {identity}, which {against} pins ({show(want)})")
         elif want[:2] != got[:2]:
-            out.append(f"the build resolved {identity} to {show(got)}; {RESOLVED} pins {show(want)}")
+            out.append(f"{what} pins {identity} to {show(got)}; {against} pins {show(want)}")
+    return out
+
+
+def compare_checkouts(committed, checked_out):
+    """Every way the checkouts Xcode recorded differ from the committed pins."""
+    out = []
     for identity in sorted(set(committed) | set(checked_out)):
         want, got = committed.get(identity), checked_out.get(identity)
         if want is None:
-            out.append(f"Xcode checked out {identity} at {got[1]} from {got[0]}, which {RESOLVED} does not pin")
+            out.append(f"Xcode checked out {identity} at {got[1]} from {got[0]}, which HEAD does not pin")
         elif got is None:
-            out.append(f"Xcode checked out no {identity}, which {RESOLVED} pins ({show(want)})")
+            out.append(f"Xcode checked out no {identity}, which HEAD pins ({show(want)})")
         elif want[:2] != got:
-            out.append(f"Xcode checked out {identity} at {got[1]} from {got[0]}; {RESOLVED} pins {show(want)}")
+            out.append(f"Xcode checked out {identity} at {got[1]} from {got[0]}; HEAD pins {show(want)}")
     return out
 
 
 def read_inputs(root, source_packages):
-    """(committed Package.resolved, the build's, workspace-state.json, Podfile.lock or None)."""
+    """({file: (HEAD's text, the build's text)}, workspace-state.json, Podfile.lock or None)."""
     def read(path, what):
         try:
             with open(path, encoding="utf-8") as fh:
@@ -182,23 +196,34 @@ def read_inputs(root, source_packages):
         except OSError as e:
             raise CannotVouch(f"{what} cannot be read; this check runs after an iOS build") from e
 
-    shown = subprocess.run(["git", "-C", root, "show", f"HEAD:{RESOLVED}"], capture_output=True, text=True, check=False)
-    if shown.returncode != 0:
-        raise CannotVouch(f"HEAD has no {RESOLVED}")
+    resolved = {}
+    for rel in RESOLVED_FILES:
+        shown = subprocess.run(["git", "-C", root, "show", f"HEAD:{rel}"], capture_output=True, text=True, check=False)
+        if shown.returncode != 0:
+            raise CannotVouch(f"HEAD has no {rel}")
+        resolved[rel] = (shown.stdout, read(os.path.join(root, rel), f"the build's {rel}"))
     state = os.path.join(source_packages, "workspace-state.json")
     lock = None
     if os.path.exists(os.path.join(root, PODFILE)) or os.path.exists(os.path.join(root, PODFILE_LOCK)):
         lock = read(os.path.join(root, PODFILE_LOCK), f"{PODFILE_LOCK}, which the build's {PODFILE} needs,")
-    return (shown.stdout, read(os.path.join(root, RESOLVED), f"the build's {RESOLVED}"),
-            read(state, state), lock)
+    return resolved, read(state, state), lock
 
 
 def check(root, source_packages):
-    committed_text, built_text, state_text, lock_text = read_inputs(root, source_packages)
-    committed, refused = pins(committed_text, f"HEAD's {RESOLVED}")
-    built, more = pins(built_text, f"the build's {RESOLVED}")
-    checked_out, most = checkouts(state_text, "workspace-state.json")
-    problems = refused + more + most + compare(committed, built, checked_out)
+    resolved, state_text, lock_text = read_inputs(root, source_packages)
+    problems, committed = [], None
+    for rel in RESOLVED_FILES:
+        head, refused = pins(resolved[rel][0], f"HEAD's {rel}")
+        problems += refused
+        if committed is None:
+            committed = head
+        else:
+            problems += compare(committed, head, f"HEAD's {rel}", f"HEAD's {WORKSPACE_RESOLVED}")
+    for rel in RESOLVED_FILES:
+        built, refused = pins(resolved[rel][1], f"the build's {rel}")
+        problems += refused + compare(committed, built, f"the build's {rel}")
+    checked_out, refused = checkouts(state_text, "workspace-state.json")
+    problems += refused + compare_checkouts(committed, checked_out)
     if lock_text is not None:
         problems += pod_sources(lock_text)
     for p in problems:
@@ -206,8 +231,8 @@ def check(root, source_packages):
     if problems:
         print(f"the iOS build did not compile the committed native pins; {HOW_TO_BUMP}", file=sys.stderr)
         return 1
-    for identity, (location, revision, version) in sorted(committed.items()):
-        print(f"pinned and checked out: {identity} {version or 'no version'} at {revision} from {location}")
+    for identity, pin in sorted(committed.items()):
+        print(f"pinned and checked out: {identity} {show(pin)}")
     print("CocoaPods: every pod from a path" if lock_text is not None else "CocoaPods: not used")
     return 0
 
@@ -273,10 +298,15 @@ def self_test():
             print(f"  FAIL {label}: got {got!r}, want {want!r}")
             fails += 1
 
+    same = object()
+
     def run(committed=resolved(toc_pin + (v330,)), built=resolved(toc_pin + (v330,), origin="1" * 64),
-            ws=state(), podfile_lock=lock, podfile=True, sp_name="SourcePackages"):
+            ws=state(), podfile_lock=lock, podfile=True, sp_name="SourcePackages",
+            committed_project=same, built_project=same):
         """(exit code, stderr) of check() on a scratch repository whose HEAD
-        commits `committed`; None for a file leaves it absent."""
+        commits `committed` as both pin files (`committed_project` for the
+        project's, when given) and whose build left `built` (`built_project`);
+        None for a file leaves it absent."""
         with tempfile.TemporaryDirectory() as d:
             def put(rel, text):
                 os.makedirs(os.path.dirname(os.path.join(d, rel)), exist_ok=True)
@@ -285,15 +315,18 @@ def self_test():
             git = ["git", "-C", d, "-c", "user.name=t", "-c", "user.email=t@invalid", "-c", "commit.gpgsign=false"]
             subprocess.run(git + ["init", "-q"], check=True)
             put("README", "x\n")
-            if committed is not None:
-                put(RESOLVED, committed)
+            head = {WORKSPACE_RESOLVED: committed, PROJECT_RESOLVED: committed if committed_project is same else committed_project}
+            after = {WORKSPACE_RESOLVED: built, PROJECT_RESOLVED: built if built_project is same else built_project}
+            for rel, text in head.items():
+                if text is not None:
+                    put(rel, text)
             subprocess.run(git + ["add", "-A"], check=True)
             subprocess.run(git + ["commit", "-q", "-m", "fixture"], check=True)
-            if built is None:
-                if committed is not None:
-                    os.remove(os.path.join(d, RESOLVED))
-            else:
-                put(RESOLVED, built)
+            for rel, text in after.items():
+                if text is not None:
+                    put(rel, text)
+                elif os.path.exists(os.path.join(d, rel)):
+                    os.remove(os.path.join(d, rel))
             os.makedirs(os.path.join(d, "haven/build/ios", sp_name))
             if ws is not None:
                 put(os.path.join("haven/build/ios", sp_name, "workspace-state.json"), ws)
@@ -343,8 +376,9 @@ def self_test():
     rc, err = run(committed=resolved(toc_pin + (v274,)))
     expect("a pin the build re-resolved fails (canary 2)", rc, 1)
     expect("its message names what the build resolved and what is pinned",
-           f"the build resolved tocropviewcontroller to 3.3.0 at {v330[1]} from {toc}; {RESOLVED} pins 2.7.4 at {v274[1]} from {toc}" in err, True)
-    expect("and what Xcode checked out", f"Xcode checked out tocropviewcontroller at {v330[1]} from {toc}; {RESOLVED} pins 2.7.4" in err, True)
+           all(f"the build's {rel} pins tocropviewcontroller to 3.3.0 at {v330[1]} from {toc}; HEAD pins 2.7.4 at {v274[1]} from {toc}" in err
+               for rel in RESOLVED_FILES), True)
+    expect("and what Xcode checked out", f"Xcode checked out tocropviewcontroller at {v330[1]} from {toc}; HEAD pins 2.7.4" in err, True)
     expect("and how to bump the pin", HOW_TO_BUMP in err, True)
     expect_rc("the committed pin is read from HEAD, not the file the build rewrote", 1, f"Xcode checked out tocropviewcontroller at {v330[1]}",
               committed=resolved(toc_pin + (v274,)), built=resolved(toc_pin + (v274,)))
@@ -352,13 +386,29 @@ def self_test():
               ws=state(remotes=((toc, v320[1]),)))
     expect_rc("a checkout from another location fails", 1, "from https://github.com/attacker/TOCropViewController.git;",
               ws=state(remotes=(("https://github.com/attacker/TOCropViewController.git", v330[1]),)))
-    expect_rc("a pin moved to another location fails", 1, "the build resolved tocropviewcontroller to 3.3.0 at",
+    expect_rc("a pin moved to another location fails", 1, f"the build's {WORKSPACE_RESOLVED} pins tocropviewcontroller to 3.3.0 at",
               built=resolved(("tocropviewcontroller", "remoteSourceControl", "https://example.invalid/TOC.git", v330)))
-    expect_rc("a package the build added fails", 1, "the build added swift-log", built=resolved(toc_pin + (v330,), swift_log))
-    expect_rc("a pinned package the build dropped fails", 1, "the build dropped tocropviewcontroller", built=resolved())
+    expect_rc("a package the build added fails", 1, f"the build's {WORKSPACE_RESOLVED} pins swift-log",
+              built=resolved(toc_pin + (v330,), swift_log))
+    expect_rc("a pinned package the build dropped fails", 1, f"the build's {WORKSPACE_RESOLVED} does not pin tocropviewcontroller",
+              built=resolved())
+    expect_rc("a project pin unlike the workspace's at HEAD fails", 1,
+              f"HEAD's {PROJECT_RESOLVED} pins tocropviewcontroller to 3.2.0 at {v320[1]} from {toc}; HEAD's {WORKSPACE_RESOLVED} pins 3.3.0",
+              committed_project=resolved(toc_pin + (v320,)))
+    expect_rc("a project file at HEAD pinning one more package fails", 1, f"HEAD's {PROJECT_RESOLVED} pins swift-log",
+              committed_project=resolved(toc_pin + (v330,), swift_log), built_project=resolved(toc_pin + (v330,)))
+    expect_rc("the project's pin the build rewrote fails though the workspace's held", 1,
+              f"the build's {PROJECT_RESOLVED} pins tocropviewcontroller to 3.2.0", built_project=resolved(toc_pin + (v320,)))
+    expect_rc("the workspace's pin the build rewrote fails though the project's held", 1,
+              f"the build's {WORKSPACE_RESOLVED} pins tocropviewcontroller to 3.2.0",
+              built=resolved(toc_pin + (v320,)), built_project=resolved(toc_pin + (v330,)))
+    expect_rc("a project file the build emptied fails", 1, f"the build's {PROJECT_RESOLVED} does not pin tocropviewcontroller",
+              built_project=resolved())
     expect_rc("a pin no checkout matches fails", 1, "Xcode checked out no tocropviewcontroller", ws=state(remotes=()))
     expect_rc("a registry pin is refused", 1, "pins mona.linkedlist as registry",
               committed=resolved(toc_pin + (v330,), registry), built=resolved(toc_pin + (v330,), registry))
+    expect_rc("a registry pin in HEAD's project file alone is refused", 1, f"HEAD's {PROJECT_RESOLVED} pins mona.linkedlist as registry",
+              committed_project=resolved(toc_pin + (v330,), registry), built_project=resolved(toc_pin + (v330,)))
     expect_rc("a local git pin is refused", 1, "pins tocropviewcontroller as localSourceControl",
               committed=resolved(local_git), built=resolved(local_git), ws=state(remotes=()))
     expect_rc("an edited dependency is refused", 1, "holds x as a remoteSourceControl dependency in state edited", ws=state(extra=[edited]))
@@ -379,8 +429,13 @@ def self_test():
     expect_rc("a Podfile.lock is read even without the Podfile", 1, "has a SPEC REPOS section", podfile=False, podfile_lock=trunk)
     expect("a quoted pod name is read", pod_sources(lock.replace("  rust_lib_haven:\n", '  "rust_lib_haven":\n')), [])
 
-    expect_rc("no committed Package.resolved cannot vouch", 2, f"HEAD has no {RESOLVED}", committed=None)
-    expect_rc("no Package.resolved after the build cannot vouch", 2, f"the build's {RESOLVED} cannot be read", built=None)
+    expect_rc("no committed workspace Package.resolved cannot vouch", 2, f"HEAD has no {WORKSPACE_RESOLVED}",
+              committed=None, committed_project=resolved(toc_pin + (v330,)))
+    expect_rc("no committed project Package.resolved cannot vouch", 2, f"HEAD has no {PROJECT_RESOLVED}", committed_project=None)
+    expect_rc("no workspace Package.resolved after the build cannot vouch", 2, f"the build's {WORKSPACE_RESOLVED} cannot be read",
+              built=None, built_project=resolved(toc_pin + (v330,)))
+    expect_rc("no project Package.resolved after the build cannot vouch", 2, f"the build's {PROJECT_RESOLVED} cannot be read",
+              built_project=None)
     expect_rc("no workspace state cannot vouch", 2, "workspace-state.json cannot be read", ws=None)
     expect_rc("a workspace state somewhere else cannot vouch", 2, "workspace-state.json cannot be read", sp_name="Elsewhere")
     expect_rc("a Podfile without its lock cannot vouch", 2, f"{PODFILE_LOCK}, which the build's {PODFILE} needs, cannot be read",
