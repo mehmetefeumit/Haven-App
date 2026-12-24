@@ -1,4 +1,4 @@
-# Re-lock the Cargo roots a Dependabot bump left stale, and commit them to its
+# Re-lock the lockfiles a Dependabot bump left stale, and commit them to its
 # pull request.
 #
 # haven/rust_builder and tooling/soak path-depend on haven-core,
@@ -8,11 +8,18 @@
 # it by hand. What is re-locked, and why it is minimal, is
 # scripts/ci/sync_cargo_lockfiles.sh's header; this file is the trigger.
 #
-# Two jobs, so cargo never runs beside a write credential. `resolve` re-locks
-# with a read-only token and no secret, and hands the changed lockfiles on as
-# an artifact; `commit` mints a token for the lockfile-sync GitHub App, and
-# with no checkout of anything but scripts/ci and no cargo, commits them
-# through the REST API.
+# haven/android/app/gradle.lockfile goes stale on a bump of pubspec.lock (a
+# plugin's Android dependencies) or of a Gradle file, and Dependabot cannot
+# re-write it: its Gradle updater has no Flutter SDK, so this build does not
+# configure there, and it opens the pull request with the old lock, which
+# android-gradle-deps.yml then refuses. `resolve-gradle` re-writes it with
+# scripts/ci/gradle_lock.sh, under the pinned Flutter.
+#
+# Three jobs, so neither cargo nor Gradle runs beside a write credential. The
+# two `resolve` jobs re-lock with a read-only token and no secret, and hand the
+# changed lockfiles on as artifacts; `commit` mints a token for the
+# lockfile-sync GitHub App, and with no checkout of anything but scripts/ci, no
+# cargo and no Gradle, commits them through the REST API.
 #
 # `pull_request`, not `pull_request_target`: a run Dependabot triggers gets
 # Dependabot secrets and a read-only GITHUB_TOKEN, and that token could not
@@ -52,6 +59,10 @@ on:
     paths:
       - '**/Cargo.toml'
       - '**/Cargo.lock'
+      - 'haven/pubspec.lock'
+      - 'haven/android/**/*.gradle*'
+      - 'haven/android/gradle.properties'
+      - 'haven/android/gradle/**'
 
 concurrency:
   group: dependabot-lockfile-sync-${{ github.event.pull_request.number }}
@@ -109,22 +120,94 @@ jobs:
           retention-days: 1
           if-no-files-found: error
 
+  resolve-gradle:
+    name: Re-lock the Android Gradle lockfile
+    if: >-
+      github.event.pull_request.user.login == 'dependabot[bot]'
+      && github.actor == 'dependabot[bot]'
+      && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    # Setup Flutter 15 + the re-lock 30 (the deps job's 900 s retry budget
+    # plus a cold resolution) + the upload, checkout, Java and pub get.
+    timeout-minutes: 55
+    outputs:
+      changed: ${{ steps.relock.outputs.changed }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+
+      # gradle-daemon-jvm.properties asks for an Adoptium 21. The runner
+      # image's Android SDK is what AGP resolves against, as in the deps job.
+      - name: Setup Java
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Pin Flutter
+        run: bash "${GITHUB_WORKSPACE}/scripts/ci/check_flutter_pinned.sh" --env
+
+      - name: Setup Flutter
+        timeout-minutes: 15
+        uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2.24.0
+        with:
+          channel: stable
+          flutter-version: ${{ env.HAVEN_FLUTTER_VERSION }}
+
+      - name: Verify the pinned Flutter
+        run: bash "${GITHUB_WORKSPACE}/scripts/ci/check_flutter_pinned.sh" --verify
+
+      # Dependabot's pubspec.lock as it is: the plugins it names are what the
+      # lock must cover.
+      - name: Get Flutter dependencies
+        working-directory: haven
+        run: bash ../scripts/ci/retry_on_network_failure.sh -- flutter pub get --enforce-lockfile
+
+      - name: Re-lock
+        id: relock
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          lock=haven/android/app/gradle.lockfile
+          bash scripts/ci/gradle_lock.sh write
+          if git diff --quiet -- "${lock}"; then
+            echo "The Gradle lockfile already agrees with this tree; nothing to commit."
+            echo "changed=false" >>"${GITHUB_OUTPUT}"
+          else
+            git diff -- "${lock}"
+            install -D -m 0644 "${lock}" "${RUNNER_TEMP}/relocked/${lock}"
+            echo "changed=true" >>"${GITHUB_OUTPUT}"
+          fi
+
+      - name: Upload the re-locked lockfile
+        if: ${{ steps.relock.outputs.changed == 'true' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: relocked-gradle-lockfile
+          path: ${{ runner.temp }}/relocked
+          retention-days: 1
+          if-no-files-found: error
+
   commit:
     name: Commit the re-locked lockfiles
-    needs: resolve
-    if: ${{ needs.resolve.outputs.changed == 'true' }}
+    needs: [resolve, resolve-gradle]
+    if: ${{ needs.resolve.outputs.changed == 'true' || needs.resolve-gradle.outputs.changed == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       # Red, not skipped: without the app the pull request stays red at
-      # rust-check.yml's `--locked` step, and this names why.
+      # rust-check.yml's `--locked` step or the Gradle lock check, and this
+      # names why.
       - name: The lockfile-sync app is configured
         env:
           HAS_CLIENT_ID: ${{ secrets.LOCKFILE_SYNC_APP_CLIENT_ID != '' }}
           HAS_KEY: ${{ secrets.LOCKFILE_SYNC_APP_PRIVATE_KEY != '' }}
         run: |
           if [[ "${HAS_CLIENT_ID}" != true || "${HAS_KEY}" != true ]]; then
-            echo "::error::The Dependabot secrets LOCKFILE_SYNC_APP_CLIENT_ID and LOCKFILE_SYNC_APP_PRIVATE_KEY are not both set, so the re-locked Cargo lockfiles cannot be committed and this pull request's --locked checks will fail. Set them up as the header of .github/workflows/dependabot-lockfile-sync.yml describes, then comment '@dependabot recreate'."
+            echo "::error::The Dependabot secrets LOCKFILE_SYNC_APP_CLIENT_ID and LOCKFILE_SYNC_APP_PRIVATE_KEY are not both set, so the re-locked lockfiles cannot be committed and this pull request's lockfile checks will fail. Set them up as the header of .github/workflows/dependabot-lockfile-sync.yml describes, then comment '@dependabot recreate'."
             exit 1
           fi
 
@@ -140,7 +223,8 @@ jobs:
       - name: Download the re-locked lockfiles
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: relocked-cargo-lockfiles
+          pattern: relocked-*
+          merge-multiple: true
           path: ${{ runner.temp }}/relocked
 
       # Contents write on this repository only, for this job only. Pinned to

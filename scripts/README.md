@@ -120,8 +120,9 @@ meets the network at its Gradle build. The pieces:
 | `ci/gradle_deps.sh unpack <dir>` | A lane: install the set into `~/.gradle` and pin Flutter to the version it was resolved with. |
 | `ci/gradle-resolve-all.init.gradle.kts` | `havenResolveAll`: every resolvable configuration of the composite, Flutter's included build too, non-leniently. |
 | `ci/gradle-offline.init.gradle.kts` | Offline for the build and every build it includes. |
-| `ci/build_apk_with_retry.sh` | The one build site: `HAVEN_GRADLE_OFFLINE=1` installs the offline switch for the build only, a gap is tried once and named as the deps job's; `--resolve-only` is the deps job's resolution; `--provision-only` the NDK and CMake. |
+| `ci/build_apk_with_retry.sh` | The one build site: `HAVEN_GRADLE_OFFLINE=1` installs the offline switch for the build only, a gap is tried once and named as the deps job's, and so is Gradle's refusal of a stale dependency lock; `--resolve-only` is the deps job's resolution; `--provision-only` the NDK and CMake. |
 | `ci/check_gradle_build_hardened.sh` | Holds every Gradle-building job to that shape. |
+| `ci/gradle_lock.sh write \| check <dir>` | `haven/android/app/gradle.lockfile`, the STRICT lock of the release APK's Maven modules: `write` re-writes it from nothing through `havenResolveAll` under the pinned Flutter; `check` (the deps job, before any set is made, and the release job) re-writes it, fails on any difference or on locking settings that are not the committed ones (`ci/gradle-lock-settings.init.gradle.kts`) and leaves the fresh lock in `<dir>` for the `gradle-lockfile` artifact. `dependabot-lockfile-sync.yml` runs `write` on a Dependabot bump. |
 | `ci/check_all_jobs_passed.sh` | The `verdict` job: a run whose deps job failed is red, never passed by skipped lanes. |
 
 The shell scripts take `--self-test`. `docs/E2E_TROUBLESHOOTING.md` failure modes 6 and 6b

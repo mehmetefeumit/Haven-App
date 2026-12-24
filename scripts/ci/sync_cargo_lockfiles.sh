@@ -27,10 +27,12 @@
 # with no compatible version held), it fails, and `@dependabot recreate`
 # resolves the bump afresh.
 #
-# `--commit` puts the re-locked files on the branch through the REST API, as
-# one commit on the exact head that was re-locked: no checkout and no cargo
-# beside the write token, a ref update GitHub refuses unless it fast-forwards,
-# and, made by an app with no author given, a commit GitHub signs. Its message
+# `--commit` puts the re-locked files on the branch through the REST API (these,
+# and haven/android/app/gradle.lockfile, which the same workflow re-writes with
+# scripts/ci/gradle_lock.sh), as one commit on the exact head that was
+# re-locked: no checkout, no cargo and no Gradle beside the write token, a ref
+# update GitHub refuses unless it fast-forwards, and, made by an app with no
+# author given, a commit GitHub signs. Its message
 # carries `[dependabot skip]`, which lets Dependabot rebase over it; the sync
 # then runs again on Dependabot's push.
 #
@@ -44,7 +46,7 @@
 #
 # Exit: 0 every root agrees with its manifests (each lockfile it changed is
 # listed on stdout) or the commit landed, 1 a root needs a version no lockfile
-# held, cargo could not resolve, a staged file is not a Cargo.lock the head
+# held, cargo could not resolve, a staged file is not a lockfile the head
 # tracks, the API refused a step, or the self-test failed, 2 no tracked
 # Cargo.lock or a usage error.
 
@@ -133,13 +135,13 @@ commit_relocked() { # <dir>
   mapfile -t files < <(cd "${dir}" && find . -type f -printf '%P\n' | LC_ALL=C sort)
   (( ${#files[@]} > 0 )) || { echo "ERROR: ${dir} holds no file" >&2; return 2; }
 
-  # Only a Cargo.lock the head already tracks: the write token never carries a
-  # path the re-lock did not own.
+  # Only a Cargo.lock, or the one Gradle lockfile, that the head already
+  # tracks: the write token never carries a path the re-lock did not own.
   local f
   for f in "${files[@]}"; do
-    if [[ ! "${f}" =~ ^([A-Za-z0-9_-][A-Za-z0-9._-]*/)*Cargo\.lock$ ]] \
+    if [[ ! "${f}" =~ ^([A-Za-z0-9_-][A-Za-z0-9._-]*/)*Cargo\.lock$ && "${f}" != haven/android/app/gradle.lockfile ]] \
        || [[ "$(gh api "repos/${repo}/contents/${f}?ref=${head}" --jq .type)" != file ]]; then
-      echo "FAIL: ${f} is not a Cargo.lock that ${head} tracks; nothing was committed." >&2
+      echo "FAIL: ${f} is not a lockfile the re-lock owns that ${head} tracks; nothing was committed." >&2
       return 1
     fi
   done
@@ -154,7 +156,7 @@ commit_relocked() { # <dir>
   tree="$(jq -n --arg b "${tree}" --argjson t "${entries}" '{base_tree: $b, tree: $t}' \
             | gh api "repos/${repo}/git/trees" --input - --jq .sha)"
   commit="$(jq -n --arg t "${tree}" --arg p "${head}" \
-              --arg m "$(printf 'build(deps): re-lock the Cargo roots the bump left stale [dependabot skip]\n\nRe-locked by scripts/ci/sync_cargo_lockfiles.sh:\n%s\n' "$(printf '  %s\n' "${files[@]}")")" \
+              --arg m "$(printf 'build(deps): re-lock the lockfiles the bump left stale [dependabot skip]\n\nRe-locked by dependabot-lockfile-sync.yml:\n%s\n' "$(printf '  %s\n' "${files[@]}")")" \
               '{message: $m, tree: $t, parents: [$p]}' \
               | gh api "repos/${repo}/git/commits" --input - --jq .sha)"
   # `force: false`: refused unless the branch is still at ${head}.
@@ -322,18 +324,20 @@ STUB
       bash "${BASH_SOURCE[0]}" --commit "${c}/staged" >"${c}/out" 2>"${c}/err"
   }
 
-  rc=0; _commit_case ok 'app/Cargo.lock tooling/x/Cargo.lock' app/Cargo.lock tooling/x/Cargo.lock || rc=$?
+  rc=0; _commit_case ok 'app/Cargo.lock haven/android/app/gradle.lockfile tooling/x/Cargo.lock' \
+    app/Cargo.lock haven/android/app/gradle.lockfile tooling/x/Cargo.lock || rc=$?
   t="${tmp}/commit-ok/log"
   ok=0
   [[ "${rc}" -eq 0 ]] \
     && [[ "$(jq -r .content "${t}.blob.1")" == 'lock of app/Cargo.lock' ]] \
-    && [[ "$(jq -r .content "${t}.blob.2")" == 'lock of tooling/x/Cargo.lock' ]] \
+    && [[ "$(jq -r .content "${t}.blob.2")" == 'lock of haven/android/app/gradle.lockfile' ]] \
+    && [[ "$(jq -r .content "${t}.blob.3")" == 'lock of tooling/x/Cargo.lock' ]] \
     && [[ "$(jq -c '[.base_tree, (.tree | map([.path, .mode, .type, .sha]))]' "${t}.tree")" \
-          == '["basetree",[["app/Cargo.lock","100644","blob","blob1"],["tooling/x/Cargo.lock","100644","blob","blob2"]]]' ]] \
+          == '["basetree",[["app/Cargo.lock","100644","blob","blob1"],["haven/android/app/gradle.lockfile","100644","blob","blob2"],["tooling/x/Cargo.lock","100644","blob","blob3"]]]' ]] \
     && [[ "$(jq -c '[.tree, .parents, has("author"), has("committer")]' "${t}.commit")" == '["newtree",["head0"],false,false]' ]] \
     && jq -r .message "${t}.commit" | head -n 1 | grep -qF '[dependabot skip]' \
     && [[ "$(jq -c . "${t}.ref")" == '{"sha":"newcommit","force":false}' ]] || ok=1
-  _verdict "--commit makes one unauthored commit on the head, fast-forward only, with [dependabot skip]" "${ok}"
+  _verdict "--commit makes one unauthored commit on the head, Cargo and Gradle lockfiles alike, fast-forward only, with [dependabot skip]" "${ok}"
 
   rc=0; _commit_case untracked 'app/Cargo.lock' app/Cargo.lock other/Cargo.lock || rc=$?
   ok=0; [[ "${rc}" -eq 1 ]] && ! grep -q '/git/' "${tmp}/commit-untracked/log" || ok=1
@@ -342,6 +346,12 @@ STUB
   rc=0; _commit_case foreign '.github/workflows/ci.yml app/Cargo.lock' .github/workflows/ci.yml app/Cargo.lock || rc=$?
   ok=0; [[ "${rc}" -eq 1 && ! -s "${tmp}/commit-foreign/log" ]] || ok=1
   _verdict "--commit writes nothing when a staged file is not a Cargo.lock" "${ok}"
+
+  # Only the app's Gradle lockfile: another one the head tracks is no file the
+  # re-lock writes.
+  rc=0; _commit_case gradle 'haven/android/gradle.lockfile app/Cargo.lock' haven/android/gradle.lockfile app/Cargo.lock || rc=$?
+  ok=0; [[ "${rc}" -eq 1 ]] && ! grep -q '/git/' "${tmp}/commit-gradle/log" || ok=1
+  _verdict "--commit writes nothing when a staged Gradle lockfile is not the app's" "${ok}"
 
   rc=0; GH_STUB_PATCH_RC=1 _commit_case moved 'app/Cargo.lock' app/Cargo.lock || rc=$?
   ok=0; [[ "${rc}" -eq 1 ]] && grep -qF 'moved past the re-locked head' "${tmp}/commit-moved/err" || ok=1

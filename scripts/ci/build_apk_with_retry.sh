@@ -386,6 +386,18 @@ readonly OFFLINE_MISS_RE='available for offline mode'
 # failure of something Gradle does not fetch.
 readonly OFFLINE_GAP_RE="Could not resolve [A-Za-z0-9._-]+:[A-Za-z0-9._-]+|Could not resolve all (artifacts|dependencies|files) for configuration|could not resolve plugin artifact '|Error resolving plugin"
 
+# Gradle's refusals of a build whose graph and dependency lock
+# (haven/android/app/gradle.lockfile, STRICT) disagree: deterministic, so a
+# retry only spends the budget. Checked after FATAL_RE and before every
+# resolution class, since the same output carries "Could not resolve all files"
+# and, for a version above the lock, "Could not resolve <coordinate>". Measured,
+# Gradle 9.9.4: a module the lock lacks, one it lists that the graph no longer
+# reaches, a version the build declares above the lock (whose constraint Gradle
+# says is "enforced by Dependency Locking"), and no lock at all; and
+# gradle-lock-settings.init.gradle.kts's refusal of locking settings that are
+# not the committed ones.
+readonly LOCK_STATE_RE='which is (not )?part of the dependency lock state|enforced by Dependency Locking|is locked but does not have lock state|dependency lock settings for :app .* are not the committed ones'
+
 log() { printf '[%s] %s\n' "${SCRIPT_NAME}" "$*"; }
 err() { printf '[%s] %s\n' "${SCRIPT_NAME}" "$*" >&2; }
 
@@ -427,13 +439,14 @@ budget_charge() { # $1 seconds to add
   printf '%s' "$(( now + $1 ))" > "${f}"
 }
 
-# classify <text> -> fatal | offline | retry | fail
+# classify <text> -> fatal | lock | offline | retry | fail
 #
 # The text is passed as a value, never piped in: under `pipefail` a
 # `producer | grep -q` fails OPEN when grep exits early on its first match, and
 # "fails open" here means classifying a capacity failure as retriable.
 classify() {
   if grep -qE "${FATAL_RE}" <<<"$1"; then printf 'fatal'
+  elif grep -qE "${LOCK_STATE_RE}" <<<"$1"; then printf 'lock'
   elif grep -qE "${OFFLINE_MISS_RE}" <<<"$1"; then printf 'offline'
   elif [[ "${HAVEN_GRADLE_OFFLINE:-}" == 1 ]] && grep -qE "${OFFLINE_GAP_RE}" <<<"$1"; then printf 'offline'
   elif grep -qE "${RETRIABLE_RE}" <<<"$1"; then printf 'retry'
@@ -458,6 +471,11 @@ offline_error() { # $1 rc, $2 the captured build output
   printf '::error::Gradle built OFFLINE from this run'"'"'s dependency set (android-gradle-deps.yml) and the set lacks %s. That is a gap in what the deps job resolved, not a network failure: no retry can fetch it, so none was made, and no test ran in this job. If this commit changed a dependency, scripts/ci/gradle_deps.sh'"'"'s key should have moved with it; otherwise havenResolveAll (scripts/ci/gradle-resolve-all.init.gradle.kts) is missing the configuration that asked for it. The original Gradle error is above, unaltered.\n' \
     "${coords:-a coordinate Gradle did not name (see its error above)}" >&2
   err "build failed offline (rc=$1) on a gap in this run's Gradle dependency set — not retrying."
+}
+
+lock_error() { # $1 rc
+  printf '::error::Gradle refused this build on its dependency lock (the lines above): haven/android/app/gradle.lockfile and the dependency graph disagree, or the locking settings Gradle applied are not the committed ones. That is not a network failure: no retry can change it, so none was made, and no test ran in this job. If this commit changed a dependency, re-write the lock with scripts/ci/gradle_lock.sh write (haven/DEVELOPMENT.md), or adopt the one android-gradle-deps.yml'"'"'s lock check uploads as the artifact gradle-lockfile.\n' >&2
+  err "build failed (rc=$1) on the dependency lock — not retrying."
 }
 
 # The one-line verdict a human scrolling a red job needs. `::error::` puts it in
@@ -524,6 +542,11 @@ build_with_retry() {
     if [[ "${verdict}" == "fatal" ]]; then
       err "build failed on a CAPACITY condition (disk or memory) — not retrying."
       err "That is intermittent but real; a retry would hide it. Original output above."
+      return "${rc}"
+    fi
+
+    if [[ "${verdict}" == "lock" ]]; then
+      lock_error "${rc}"
       return "${rc}"
     fi
 
@@ -830,7 +853,7 @@ provision_sdk() {
 # ---------------------------------------------------------------------------
 # Self-test: hermetic. A fake `flutter` on PATH, no network, no real waiting.
 # ---------------------------------------------------------------------------
-readonly SELF_TEST_FIXTURES=38
+readonly SELF_TEST_FIXTURES=39
 
 # The verbatim Gradle output of CI run 35622556197 job 106414462454. Fixtures
 # assert against what the runner actually printed, not a paraphrase of it: a
@@ -923,6 +946,21 @@ Execution failed for task ':app:compileDebugNavigationResources' (registered by 
                project ':app'
             > No cached version of com.android.tools.build:aapt2:9.3.1-15703166 available for offline mode."
 
+# Gradle 9.9.4 refusing this repository's lock through havenResolveAll, from
+# the local run that found the lock a fresh resolution writes is not one STRICT
+# accepts (the checkout path shortened). The other three refusals'
+# wordings, measured on a toy build with the same Gradle, and the settings
+# assertion's, measured on this tree, are fixture (l)'s.
+readonly MEASURED_LOCK_STATE_TEXT="FAILURE: Build failed with an exception.
+
+* What went wrong:
+Execution failed for task ':app:havenResolveAll' (registered in initialization script '<checkout>/scripts/ci/gradle-resolve-all.init.gradle.kts').
+> havenResolveAll: 1 configuration(s) did not resolve:
+  android:app project 'releaseRuntimeClasspath': Could not resolve all files for configuration ':app:releaseRuntimeClasspath'.
+      > Resolved 'org.jetbrains.kotlin:kotlin-stdlib-common:2.4.21' which is not part of the dependency lock state
+
+BUILD FAILED in 3m"
+
 # write_fake_flutter <bindir> <mode>
 #
 # The fake models MEASURED behaviour and CARRIES ITS OWN CONTROL: it refuses any
@@ -987,6 +1025,9 @@ write_fake_flutter() {
       # lanes printed it for AGP's aapt2.
       offlinemiss)
         printf 'cat <<%s\n%s\n%s\nexit 1\n' "'GRADLE_EOF'" "${MEASURED_OFFLINE_MISS_TEXT}" "GRADLE_EOF"
+        ;;
+      lockstate)
+        printf 'cat <<%s\n%s\n%s\nexit 1\n' "'GRADLE_EOF'" "${MEASURED_LOCK_STATE_TEXT}" "GRADLE_EOF"
         ;;
       ok)
         printf 'echo "Built build/app/outputs/flutter-apk/app-debug.apk"\nexit 0\n'
@@ -1741,6 +1782,36 @@ cmake;${CMAKE_VERSION} ${tmp}/p13-home/.android" ]]; then
 
   # ---- Offline (HAVEN_GRADLE_OFFLINE=1) and --resolve-only.
 
+  # (l) A dependency-lock refusal is never retried, online or offline, and
+  #     capacity still wins over it: through the engine ONE invocation, no
+  #     pause, nothing charged, its own rc and one ::error:: naming the lock.
+  ran=$(( ran + 1 ))
+  local sample
+  for sample in "${MEASURED_LOCK_STATE_TEXT}" \
+      "      > Did not resolve 'ex:zzz:1.0' which is part of the dependency lock state" \
+      "      > Could not resolve ex:a:1.1.
+      > Cannot find a version of 'ex:a' that satisfies the version constraints:
+     Constraint path: project ':app' (runtimeClasspath) --> 'ex:a:{strictly 1.0}' because of the following reason: Dependency version enforced by Dependency Locking" \
+      "  toy:app project 'runtimeClasspath': Could not resolve all dependencies for configuration ':app:runtimeClasspath'.
+      > Locking strict mode: Configuration ':app:runtimeClasspath' is locked but does not have lock state." \
+      "  android:app project 'releaseRuntimeClasspath': Haven's dependency lock settings for :app 'releaseRuntimeClasspath' are not the committed ones: lockMode is LENIENT, not STRICT. Something in the build (any build file of the composite, a plugin's included) changed them; haven/android/app/build.gradle.kts's dependencyLocking block is the only place they are set."; do
+    [[ "$(HAVEN_GRADLE_OFFLINE= classify "${sample}")" == lock && "$(HAVEN_GRADLE_OFFLINE=1 classify "${sample}")" == lock ]] \
+      || _fail l "a lock-state refusal must classify as lock online and offline: ${sample}"
+  done
+  [[ "$(classify "${MEASURED_LOCK_STATE_TEXT}
+java.io.IOException: No space left on device")" == fatal ]] || _fail l "capacity must win over a lock-state refusal"
+  bin="${tmp}/l"; write_fake_flutter "${bin}" lockstate
+  rm -f "${tmp}/sleeps" "${tmp}/l.budget"
+  rc=0
+  out="$(export PATH="${bin}:${PATH}" HAVEN_BUILD_RETRY_STATE="${tmp}/l.budget"; \
+         build_with_retry flutter build apk --debug --target-platform android-x64 2>&1)" || rc=$?
+  if (( rc != 1 )) || [[ "$(fake_invocations "${bin}")" != "1" ]] || (( $(_sleeps) != 0 )) || [[ -s "${tmp}/l.budget" ]] \
+     || [[ "$(grep -c '::error::' <<<"${out}")" != "1" ]] \
+     || [[ "${out}" != *"::error::Gradle refused this build on its dependency lock"*"haven/android/app/gradle.lockfile"*"no test ran in this job"*"gradle_lock.sh write"* ]] \
+     || [[ "${out}" != *"which is not part of the dependency lock state"* ]]; then
+    _fail l "a lock-state refusal must fail once, uncharged, with its own rc, Gradle's lines and one ::error:: naming the lock; got rc=${rc}, $(fake_invocations "${bin}") invocation(s), $(_sleeps) pause(s): ${out}"
+  fi
+
   # (q1) The classifier offline: Gradle's offline wording is a gap whether or
   #      not this script was asked for offline, a missing plugin marker (which
   #      offline says only "could not resolve plugin artifact") is a gap when it
@@ -1949,7 +2020,7 @@ java.io.IOException: No space left on device"
     echo "${SCRIPT_NAME}: SELF-TEST FAILED — ran ${ran} fixture(s), expected exactly ${SELF_TEST_FIXTURES}; a fixture was added or removed without moving the pin" >&2
     return 1
   fi
-  echo "${SCRIPT_NAME}: self-test passed (${ran}/${SELF_TEST_FIXTURES} fixtures: a transient 429 is ridden out on the second attempt after exactly one ladder pause, and so is the wrapper's 504 fetching the Gradle distribution, and the fake proves it refuses both a non-build argv and a build missing the flags this script adds; a compile error and a disk exhaustion each fail once with their own exit code, their original output and the right verdict; a persistent 429 stops at exactly ${MAX_ATTEMPTS} attempts with one ::error:: saying INFRASTRUCTURE and that no test ran, the Gradle error still shown; a budget spent by an earlier build in the step starts no further attempt, and a retried build charges the shared budget while a clean one charges nothing; an attempt long enough that repeating it would not fit the budget is never started, while a short one under the same injected clock still is; every retriable signature is load-bearing on its own, this repo's real wrapped 403 is retried while a bare status line decides nothing, a plugin marker Gradle reports missing is retried while a version-less plugin request is not, the wrapper's distribution download is retried on a 5xx but not on a 404, a checksum mismatch or another URL, and a capacity signature beats a resolution one; the annotation names a rate limit only where a 429 says so, names a failed distribution download with its status, names the missing-coordinate shape as the ambiguity it is without reprinting the coordinate, and otherwise admits the cause is not knowable; a spent budget left by another run is not read; the script itself issues the build argv the lanes depend on; on CI the NDK Flutter asks for is installed in one call when missing, left alone when present and complete and reinstalled when its package.xml is missing, a truncated install is graded failed despite its manifest, its download cache cleared and the charged retry installs it, another revision is replaced, a yes-machine sdkmanager fails closed at ${MAX_ATTEMPTS} calls with one INFRASTRUCTURE annotation, a hung one is killed at the attempt bound and not repeated past the budget, and every input this script owns fails as broken before any call; end to end the script installs the Maven Central fallback init script and provisions before it builds against the real app build file, stops before Gradle when the NDK cannot be had, and off CI never touches the SDK or GRADLE_USER_HOME; CMake, which an offline AGP cannot install, is provisioned too — installed when missing, left alone when present, refused when its cmake does not run, failing closed with one annotation naming it — and --provision-only provisions both on CI, builds nothing and touches nothing off CI, and build_release.sh turns its failure into its own rc 4, and refuses a Flutter SDK other than the pinned one with its own rc 5 before it provisions or builds; every sdkmanager call runs with ANDROID_USER_HOME=\$HOME/.android, so none creates the XDG folder AGP would keep its debug keystore in; offline, Gradle's offline wording is a gap and so is every Gradle resolution wording (a missing plugin marker says nothing about offline), while rustup's reset, cargo's curl timeout and curl's failed lookup stay retriable, capacity still wins and a compile error stays one, a gap is tried once and uncharged with one ::error:: naming the coordinate (or marker) as the deps job's and no URL, the offline init script is in init.d for exactly the build and gone after it on a red build as on a green one, absent without HAVEN_GRADLE_OFFLINE, and any value but 1 is refused before a build; --resolve-only runs havenResolveAll and the aapt2 witness from haven/android through the engine with the Central fallback installed, and offline tries a gap once; --gradle-task provisions on CI and runs exactly its task line with -Ptarget-platform from haven/android through the engine, online without the offline init script, offline with the init script for exactly the task, a gap and a failing test each tried once, and a missing task line refused; one backoff per pause, the ladder fits the budget, and more attempts than the ladder repeat its last pause)."
+  echo "${SCRIPT_NAME}: self-test passed (${ran}/${SELF_TEST_FIXTURES} fixtures: a transient 429 is ridden out on the second attempt after exactly one ladder pause, and so is the wrapper's 504 fetching the Gradle distribution, and the fake proves it refuses both a non-build argv and a build missing the flags this script adds; a compile error and a disk exhaustion each fail once with their own exit code, their original output and the right verdict; a persistent 429 stops at exactly ${MAX_ATTEMPTS} attempts with one ::error:: saying INFRASTRUCTURE and that no test ran, the Gradle error still shown; a budget spent by an earlier build in the step starts no further attempt, and a retried build charges the shared budget while a clean one charges nothing; an attempt long enough that repeating it would not fit the budget is never started, while a short one under the same injected clock still is; every retriable signature is load-bearing on its own, this repo's real wrapped 403 is retried while a bare status line decides nothing, a plugin marker Gradle reports missing is retried while a version-less plugin request is not, the wrapper's distribution download is retried on a 5xx but not on a 404, a checksum mismatch or another URL, and a capacity signature beats a resolution one; a dependency-lock refusal, in each of Gradle's four wordings and the locking-settings assertion's, is tried once, uncharged, online and offline, with one ::error:: naming the lockfile, and capacity still beats it; the annotation names a rate limit only where a 429 says so, names a failed distribution download with its status, names the missing-coordinate shape as the ambiguity it is without reprinting the coordinate, and otherwise admits the cause is not knowable; a spent budget left by another run is not read; the script itself issues the build argv the lanes depend on; on CI the NDK Flutter asks for is installed in one call when missing, left alone when present and complete and reinstalled when its package.xml is missing, a truncated install is graded failed despite its manifest, its download cache cleared and the charged retry installs it, another revision is replaced, a yes-machine sdkmanager fails closed at ${MAX_ATTEMPTS} calls with one INFRASTRUCTURE annotation, a hung one is killed at the attempt bound and not repeated past the budget, and every input this script owns fails as broken before any call; end to end the script installs the Maven Central fallback init script and provisions before it builds against the real app build file, stops before Gradle when the NDK cannot be had, and off CI never touches the SDK or GRADLE_USER_HOME; CMake, which an offline AGP cannot install, is provisioned too — installed when missing, left alone when present, refused when its cmake does not run, failing closed with one annotation naming it — and --provision-only provisions both on CI, builds nothing and touches nothing off CI, and build_release.sh turns its failure into its own rc 4, and refuses a Flutter SDK other than the pinned one with its own rc 5 before it provisions or builds; every sdkmanager call runs with ANDROID_USER_HOME=\$HOME/.android, so none creates the XDG folder AGP would keep its debug keystore in; offline, Gradle's offline wording is a gap and so is every Gradle resolution wording (a missing plugin marker says nothing about offline), while rustup's reset, cargo's curl timeout and curl's failed lookup stay retriable, capacity still wins and a compile error stays one, a gap is tried once and uncharged with one ::error:: naming the coordinate (or marker) as the deps job's and no URL, the offline init script is in init.d for exactly the build and gone after it on a red build as on a green one, absent without HAVEN_GRADLE_OFFLINE, and any value but 1 is refused before a build; --resolve-only runs havenResolveAll and the aapt2 witness from haven/android through the engine with the Central fallback installed, and offline tries a gap once; --gradle-task provisions on CI and runs exactly its task line with -Ptarget-platform from haven/android through the engine, online without the offline init script, offline with the init script for exactly the task, a gap and a failing test each tried once, and a missing task line refused; one backoff per pause, the ladder fits the budget, and more attempts than the ladder repeat its last pause)."
   return 0
 }
 

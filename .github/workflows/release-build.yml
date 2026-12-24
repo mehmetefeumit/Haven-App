@@ -255,6 +255,25 @@ jobs:
       # because that is the only path anything upstream is in a position to
       # authenticate.
 
+      # The lock the build below is held to must be what this tree resolves to
+      # afresh: a stale one pins a dependency down and the release ships it
+      # (scripts/ci/gradle_lock.sh). Online, through the classified retry with
+      # the deps job's budget; a mismatch uploads the fresh lock. No step cap,
+      # as no step of this job has one: a cap needs a job cap above it
+      # (check_e2e_step_timeout_ordering.sh C3), and this job has never had one.
+      - name: Check the Gradle lockfile is fresh
+        id: lock
+        run: bash ../scripts/ci/gradle_lock.sh check "${RUNNER_TEMP}/gradle-lock"
+
+      - name: Upload the fresh Gradle lockfile
+        if: ${{ failure() && steps.lock.outcome == 'failure' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gradle-lockfile
+          path: ${{ runner.temp }}/gradle-lock/
+          retention-days: 7
+          if-no-files-found: ignore
+
       # Version is single-sourced from the trigger: the git tag (vX.Y.Z -> X.Y.Z)
       # gives the marketing version; the run number gives a unique build number.
       # A manual (workflow_dispatch) run has no tag, so BUILD_NAME stays unset and

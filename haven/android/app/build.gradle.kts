@@ -118,6 +118,23 @@ dependencies {
     testImplementation("junit:junit:4.13.2")
 }
 
+// The lock beside this file records every Maven module the release APK
+// packages, the plugins' included, so the dependency audit can judge them and a
+// release cannot take a version nobody committed. The Flutter engine
+// (`io.flutter`, versioned by its engine stamp) is held by
+// scripts/ci/flutter_pin.env instead; what it depends on is still locked. A lock
+// that no longer matches what the tree resolves to afresh pins a dependency down
+// without failing anything, so CI re-writes it and compares, and fails unless
+// these settings are the ones Gradle applied (scripts/ci/gradle_lock.sh, which
+// also updates it). Set them here and nowhere else.
+dependencyLocking {
+    lockMode = LockMode.STRICT
+    ignoredDependencies.add("io.flutter:*")
+}
+configurations.matching { it.name == "releaseRuntimeClasspath" }.configureEach {
+    resolutionStrategy.activateDependencyLocking()
+}
+
 kotlin {
     compilerOptions {
         jvmTarget = org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17

@@ -41,8 +41,8 @@
 # revision (flutter_tools' own build and the engine jars follow it, which is
 # also why every lane pins the Flutter version this job recorded), and every
 # tracked Gradle file of the app, rust_builder and third_party, the wrapper and
-# gradle.properties, pubspec.lock, the three init scripts, the retry wrapper
-# that drives the resolution, and this script.
+# gradle.properties, the app's gradle.lockfile, pubspec.lock, the three init
+# scripts, the retry wrapper that drives the resolution, and this script.
 #
 # Usage:
 #   gradle_deps.sh key            print this tree's key (Flutter on PATH)
@@ -86,6 +86,7 @@ KEYED_PATHSPECS=(
   ':(glob)third_party/**/*.gradle*'
   'haven/android/gradle.properties'
   'haven/android/gradle/wrapper/gradle-wrapper.properties'
+  'haven/android/app/gradle.lockfile'
   'haven/pubspec.lock'
   'scripts/ci/maven-central-fallback.init.gradle.kts'
   'scripts/ci/gradle-resolve-all.init.gradle.kts'
@@ -419,7 +420,8 @@ EOF
   local -a keyed=(haven/android/build.gradle.kts haven/android/app/build.gradle.kts
     haven/rust_builder/android/build.gradle haven/rust_builder/cargokit/gradle/plugin.gradle
     third_party/geolocator_android/android/build.gradle haven/android/gradle.properties
-    haven/android/gradle/wrapper/gradle-wrapper.properties haven/pubspec.lock
+    haven/android/gradle/wrapper/gradle-wrapper.properties haven/android/app/gradle.lockfile
+    haven/pubspec.lock
     scripts/ci/maven-central-fallback.init.gradle.kts scripts/ci/gradle-resolve-all.init.gradle.kts
     scripts/ci/gradle-offline.init.gradle.kts scripts/ci/build_apk_with_retry.sh scripts/ci/gradle_deps.sh)
   for f in "${keyed[@]}" haven/lib/main.dart; do mkdir -p "${repo}/$(dirname "${f}")"; echo v1 > "${repo}/${f}"; done

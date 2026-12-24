@@ -146,6 +146,40 @@ Output: `build/app/outputs/flutter-apk/app-debug.apk` (debug) /
 `app-{arm64-v8a,armeabi-v7a,x86_64}-release.apk` (release, per-ABI splits — see
 "Cutting a release" below).
 
+### Android dependency lock
+
+`android/app/gradle.lockfile` names every Maven module the release APK packages,
+each Flutter plugin's included (the Flutter engine's own `io.flutter` artifacts
+excepted: `scripts/ci/flutter_pin.env` holds those). A release build fails on a
+module or version it does not list, and CI fails a lock that is not what the
+tree resolves to afresh, since a stale one can pin a dependency down without
+failing any build (`scripts/ci/gradle_lock.sh` has the why).
+
+Re-write it whenever a dependency changes: an `implementation(...)` in
+`android/app/build.gradle.kts`, a plugin bump in `pubspec.lock`, an AGP or Gradle
+bump, or a new Flutter pin. From the repo root, with the pinned Flutter on `PATH`
+and Java 21 (about 4 minutes on a warm Gradle cache, two full resolutions):
+
+```bash
+scripts/ci/gradle_lock.sh write               # re-write it in place
+scripts/ci/gradle_lock.sh check /tmp/lock     # what CI runs; a fresh lock that differs lands in /tmp/lock
+```
+
+Review the diff like any dependency change: every version in it ships. Never use
+the command in the lockfile's own header (`./gradlew :app:dependencies
+--write-locks`): that report resolves leniently and can write a lock without a
+module it failed to fetch. Both commands also fail when the locking settings
+Gradle applies are not the ones `build.gradle.kts`'s `dependencyLocking` block
+declares (STRICT, only `io.flutter:*` ignored): set them there and nowhere else,
+a plugin's build file included.
+
+With no local Android toolchain, push the change: the `gradle-deps` job's lock
+check fails and uploads the lock the tree resolves to as the artifact
+`gradle-lockfile`, and its error names the command,
+`gh run download <run id> -n gradle-lockfile -D haven/android/app`. A Dependabot
+pull request needs neither: `dependabot-lockfile-sync.yml` commits the re-written
+lock to it.
+
 ### Map-style previews
 
 Settings → Map style shows each style over two fixed scenes, City (Amsterdam's
