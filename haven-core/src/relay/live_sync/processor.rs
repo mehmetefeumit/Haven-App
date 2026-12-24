@@ -1993,6 +1993,7 @@ impl EngineProcessor {
             };
             let mut owed = begin_hold(&mut drive, host, state).await;
             drop(sending);
+            state.seed_stall_from_retained(&mut drive);
             let advanced = self
                 .drive_circles(&mut drive, &leash, clock, deadline_ms, &mut owed)
                 .await;
@@ -2001,6 +2002,7 @@ impl EngineProcessor {
                 if let Ok(effects) = drive.run_maintenance(state).await {
                     owed.absorb_account_effects(effects);
                 }
+                self.circle.after_maintenance().await;
             }
             drop(sending);
             let (retry, complaint) = drive_ended(&mut drive, host, &advanced);
@@ -2088,6 +2090,9 @@ impl EngineProcessor {
         };
         let mut owed = begin_hold(&mut drive, host, state).await;
         drop(sending);
+        if host.gate().mode() == Some(DriveMode::Full) {
+            state.seed_stall_from_retained(&mut drive);
+        }
         let advanced = self
             .drive_circles(&mut drive, &leash, clock, deadline_ms, &mut owed)
             .await;
@@ -2134,6 +2139,7 @@ impl EngineProcessor {
             if let Ok(effects) = drive.run_maintenance(state).await {
                 owed.absorb_account_effects(effects);
             }
+            self.circle.after_maintenance().await;
         }
         drop(sending);
         let (_, complaint) = drive_ended(&mut drive, host, &[]);
@@ -2252,7 +2258,8 @@ impl EngineProcessor {
                     Lifecycle::Foreground | Lifecycle::Burst
                 ) =>
             {
-                driver.clock.until(at_ms).await;
+                let wait = at_ms.saturating_sub(driver.clock.now_ms());
+                tokio::time::sleep(Duration::from_millis(wait)).await;
             }
             _ => std::future::pending().await,
         }
@@ -3499,7 +3506,7 @@ mod tests {
         // Carol's pubkey never reaches Bob any other way in this test — not
         // through a welcome (Bob never processes Carol's), so her row can only
         // be explained by this call.
-        let fx = setup_alice_bob().await;
+        let fx = Box::pin(setup_alice_bob()).await;
         let carol = make_member_with_relays(fx.relays.clone()).await;
         let carol_hex = carol.key_package_event.pubkey.to_hex();
 
@@ -3556,7 +3563,7 @@ mod tests {
         // constant below now or in the future.
         const FAR_PAST_DAY_SECS: i64 = 20_000 * 86_400; // 2024-10-04.
 
-        let fx = setup_alice_bob().await;
+        let fx = Box::pin(setup_alice_bob()).await;
         let alice_hex = fx.alice_keys.public_key().to_hex();
 
         assert!(
@@ -3695,7 +3702,7 @@ mod tests {
         // real group id, a plausible epoch/reason) is exactly what the fold
         // switches on, so hand-building it exercises the same match arm a real
         // one would.
-        let fx = setup_alice_bob().await;
+        let fx = Box::pin(setup_alice_bob()).await;
         let carol = make_member_with_relays(fx.relays.clone()).await;
         let add = fx
             .alice

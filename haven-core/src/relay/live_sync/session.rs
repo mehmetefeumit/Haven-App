@@ -1298,13 +1298,15 @@ impl LiveSyncCore {
     /// and the inbox socket's own. Does not connect or subscribe — call
     /// [`Self::start`].
     ///
-    /// `drive_pool` is the publish pool the session's NIP-77 passes and its
-    /// by-id fetches run on, and the client the session transport sends
-    /// through. It is this session's ALONE: the session closes it whenever
-    /// it cuts its own radio, which would cut any other publish riding it
-    /// between its send and its relay's answer.
+    /// The session's NIP-77 passes and its by-id fetches run on the pool
+    /// `circle` sends on ([`CircleManager::drive_pool`]): one pool, so the
+    /// pause's close reaches the sockets the session transport's sends ride.
+    /// It is this session's ALONE: the session closes it whenever it cuts
+    /// its own radio, which would cut any other publish riding it between
+    /// its send and its relay's answer.
     #[must_use]
-    pub fn new_local(circle: Arc<CircleManager>, drive_pool: Arc<RelayManager>) -> Self {
+    pub fn new_local(circle: Arc<CircleManager>) -> Self {
+        let drive_pool = circle.drive_pool();
         Self::assemble(circle, LiveDriver::default(), Some(drive_pool))
     }
 
@@ -1328,10 +1330,9 @@ impl LiveSyncCore {
     #[must_use]
     pub fn new_local_with_relay_map_for_test(
         circle: Arc<CircleManager>,
-        drive_pool: Arc<RelayManager>,
         map: impl Fn(&str) -> String + Send + Sync + 'static,
     ) -> Self {
-        let mut core = Self::assemble(circle, LiveDriver::default(), Some(drive_pool));
+        let mut core = Self::new_local(circle);
         core.dial = Some(Arc::new(map));
         core
     }
@@ -2085,7 +2086,6 @@ impl LiveSyncCore {
         AuthWatches {
             tasks: Arc::clone(&self.tasks),
             generation: Arc::clone(&self.auth_watch),
-            shutdown: Arc::clone(&self.shutdown),
             cancel: self.cancel_tx.subscribe(),
         }
     }
@@ -4106,7 +4106,6 @@ struct AuthWatches {
     tasks: Arc<StdMutex<Vec<JoinHandle<()>>>>,
     /// [`LiveSyncCore::auth_watch`].
     generation: Arc<watch::Sender<u64>>,
-    shutdown: Arc<AtomicBool>,
     cancel: watch::Receiver<bool>,
 }
 
@@ -5839,10 +5838,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let keys = Keys::generate();
         let circle = Arc::new(CircleManager::new_unencrypted(dir.path(), &keys).unwrap());
-        (
-            LiveSyncCore::new_local(circle, Arc::new(RelayManager::new())),
-            dir,
-        )
+        (LiveSyncCore::new_local(circle), dir)
     }
 
     /// A session without a drive pool has no socket count to give, so the
@@ -7950,7 +7946,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let keys = Keys::generate();
         let circle = Arc::new(CircleManager::new_unencrypted(dir.path(), &keys).unwrap());
-        let core = LiveSyncCore::new_local(Arc::clone(&circle), Arc::new(RelayManager::new()));
+        let core = LiveSyncCore::new_local(Arc::clone(&circle));
 
         assert!(
             Arc::ptr_eq(core.circle(), &circle),
@@ -8107,7 +8103,7 @@ mod tests {
             Arc::clone(&alice.host),
             &alice.keys,
         ));
-        let core = LiveSyncCore::new_local(circle, Arc::new(RelayManager::new()));
+        let core = LiveSyncCore::new_local(circle);
         (core, alice, relay)
     }
 
@@ -9287,7 +9283,8 @@ mod tests {
     /// any relay owes it a floor: what a release of a REQ's coverage leaves.
     fn released(core: &LiveSyncCore, byte: u8, relays: &[&str]) -> bool {
         core.circle
-            .caught_up_for_test(&<crate::nostr::mls::types::GroupId as crate::nostr::mls::types::GroupIdExt>::from_slice(&[byte; 32]))
+            .host()
+            .is_caught_up(&<crate::nostr::mls::types::GroupId as crate::nostr::mls::types::GroupIdExt>::from_slice(&[byte; 32]))
             || relays.iter().any(|relay| {
                 core.circle
                     .relay_floor_for_test(&hex::encode([byte; 32]), relay)
@@ -9348,9 +9345,10 @@ mod tests {
             <crate::nostr::mls::types::GroupId as crate::nostr::mls::types::GroupIdExt>::from_slice(
                 &[0xb8; 32],
             );
+        // The mark is made before the endpoint is recorded settled.
         tokio::time::timeout(
             Duration::from_secs(10),
-            core.circle.until_caught_up_for_test(&group_id),
+            core.settles_until_for_test(|| core.circle.host().is_caught_up(&group_id)),
         )
         .await
         .expect("premise: the relay's EOSE marks its circle caught up");
@@ -9399,7 +9397,7 @@ mod tests {
             .expect("the pause succeeds");
 
         assert!(
-            !core.circle.caught_up_for_test(&group_id),
+            !core.circle.host().is_caught_up(&group_id),
             "a circle was left caught up by a pause",
         );
         let _ = core.stop().await;
@@ -11083,8 +11081,9 @@ mod tests {
         assert_eq!(core.drive_pool_connected_relays().await, Some(0));
     }
 
-    /// A NIP-77 pass stalled in its reads before the dial holds no pause, and
-    /// dials nothing once the pause has overtaken it — not even in the burst
+    /// A NIP-77 pass stalled in its one wait before the dial — its read of
+    /// the session's model, here behind a writer — holds no pause, and dials
+    /// nothing once the pause has overtaken it — not even in the burst
     /// opened after that pause, which serves the lifecycle the pass began
     /// for, in a stretch it did not begin in. Without the pause, the same pass
     /// dials its route's relay: the route is real.
@@ -11111,7 +11110,7 @@ mod tests {
         list_one_route(&core).await;
         core.processor.for_test().set_background_burst(true);
         let pool = RelayManager::new();
-        let held = core.circle.host().reading().await;
+        let held = core.active.write().await;
         let pass = reconcile_live(
             &core.processor,
             &core.active,
@@ -11122,7 +11121,7 @@ mod tests {
         tokio::pin!(pass);
         assert!(
             futures::poll!(&mut pass).is_pending(),
-            "premise: the pass waits on the session before its dial",
+            "premise: the pass waits on the session's model before its dial",
         );
         assert_eq!(core.in_flight_publishes(), 0);
         assert!(
@@ -11189,7 +11188,10 @@ mod tests {
         );
 
         let lines = crate::test_log::capture_log_lines(async {
+            // The drive waits on the session, the NIP-77 pass on the
+            // session's model.
             let held = core.circle.host().reading().await;
+            let model = core.active.write().await;
             let drive = drive_once(&core.processor);
             tokio::pin!(drive);
             let reconcile = reconcile_live(
@@ -11207,7 +11209,7 @@ mod tests {
             assert!(futures::poll!(&mut reconcile).is_pending());
             // Ended before either wakes, so the NIP-77 pass dials nothing.
             core.processor.for_test().leave_foreground();
-            drop(held);
+            drop((held, model));
             // Together: the session is handed to its waiters in turn, polled
             // or not.
             tokio::join!(drive, reconcile);
@@ -11658,8 +11660,8 @@ mod tests {
 
     /// The pause's close leaves the drive pool able to reach its relays again,
     /// by the NIP-77 pass and by a send, whatever state a burst left a
-    /// relay in. Here: a pass's dial cut short by its bound, which leaves the
-    /// relay `Connecting` with no connection task.
+    /// relay in. Here: a pass's dial cut short, then a relay the close finds
+    /// connected.
     #[tokio::test(flavor = "current_thread")]
     async fn a_closed_drive_pool_reaches_its_relays_again() {
         use futures::FutureExt;
@@ -11670,8 +11672,8 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let keys = Keys::generate();
         let circle = Arc::new(CircleManager::new_unencrypted(dir.path(), &keys).unwrap());
-        let pool = Arc::new(RelayManager::new());
-        let core = LiveSyncCore::new_local(circle, Arc::clone(&pool));
+        let pool = circle.drive_pool();
+        let core = LiveSyncCore::new_local(circle);
         let probe = || {
             pool.neg_probe_ids(
                 &url,
@@ -11687,15 +11689,22 @@ mod tests {
                 .is_none(),
             "the dial finished in one poll, so nothing was cut short",
         );
-        assert!(
-            matches!(probe().await, crate::relay::NegProbe::NoAnswer),
-            "the cut dial did not strand the relay, so the close below heals nothing",
-        );
-
         core.close_drive_pool().await;
         assert!(
             matches!(probe().await, crate::relay::NegProbe::Ids(_)),
-            "after the close a NIP-77 pass must reach the relay a cut dial stranded",
+            "after the close a NIP-77 pass must reach the relay whose dial was cut",
+        );
+        assert_eq!(core.drive_pool_connected_relays().await, Some(1));
+
+        core.close_drive_pool().await;
+        assert_eq!(
+            core.drive_pool_connected_relays().await,
+            Some(0),
+            "the close left a socket up, so what follows reaches nothing anew",
+        );
+        assert!(
+            matches!(probe().await, crate::relay::NegProbe::Ids(_)),
+            "after the close a NIP-77 pass must reach the relay it closed",
         );
         // The session's sends ride this same publish client.
         let event = nostr::prelude::EventBuilder::new(nostr::prelude::Kind::TextNote, "note")
@@ -12410,7 +12419,7 @@ mod tests {
         circle
             .advance_sync_cursor(&group_cursor_stream(&hex), began_at * 1_000)
             .expect("the cursor is written");
-        let mut core = LiveSyncCore::new_local(circle, Arc::new(RelayManager::new()));
+        let mut core = LiveSyncCore::new_local(circle);
         dial_through(&mut core, &dial);
 
         let listed = CircleSpec {
@@ -12983,6 +12992,9 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn once_authenticated_the_pool_asks_only_the_inbox_req_that_replaced_a_refused_one() {
         use crate::relay::recording_front::{Gate, RecordingFront};
+        async fn within<F: Future>(what: F) -> Result<F::Output, tokio::time::error::Elapsed> {
+            tokio::time::timeout(Duration::from_secs(10), what).await
+        }
         let _ = crate::relay::allow_ws_loopback_for_test();
         let upstream = nostr_sdk::local_relay::MockRelay::run()
             .await
@@ -12997,9 +13009,6 @@ mod tests {
         );
         let url = RelayUrl::parse(front.url()).expect("the front's url parses");
         let (core, _dir) = build_core();
-        async fn within<F: Future>(what: F) -> Result<F::Output, tokio::time::error::Elapsed> {
-            tokio::time::timeout(Duration::from_secs(10), what).await
-        }
         core.start(&[], &[front.url().to_owned()])
             .await
             .expect("session starts");
@@ -13846,7 +13855,7 @@ mod tests {
             <crate::nostr::mls::types::GroupId as crate::nostr::mls::types::GroupIdExt>::from_slice(
                 &[0xaa; 32],
             );
-        let caught_up = || core.circle.caught_up_for_test(&group);
+        let caught_up = || core.circle.host().is_caught_up(&group);
         let began = tokio::time::Instant::now();
         core.start(&[circle_on(0xaa, &["flap.test"])], &[])
             .await
