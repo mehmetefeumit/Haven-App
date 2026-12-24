@@ -35,11 +35,14 @@
 #   K2. The kind-30443 event is MDK's own template, not a hand-built tag list:
 #       (a) no production `const MLS_EXTENSIONS`, `MLS_PROPOSALS` or
 #           `APP_COMPONENTS` (the hard-coded id-lists this replaced);
-#       (b) a production file that signs a kind-30443 (`EventBuilder::new(`
-#           with `KIND_MARMOT_KEY_PACKAGE` or `30443` in the same expression)
-#           fills `NostrKeyPackagePublication` and calls `.to_event_at(` —
-#           never `.to_event()`, which stamps the wall clock and loses the
-#           slot's monotonic `created_at`;
+#       (b) a production file that signs a kind-30443 fills
+#           `NostrKeyPackagePublication` and calls `.to_event_at(` — never
+#           `.to_event()`, which stamps the wall clock and loses the slot's
+#           monotonic `created_at`. A signing site is an `EventBuilder::new(`
+#           with `KIND_MARMOT_KEY_PACKAGE` or `30443` in the same expression,
+#           or one in a function that names either: the signer that signs
+#           MDK's template takes the kind from the template and checks it
+#           (`nostr/mls/key_packages.rs`), so its builder call names no kind;
 #       (c) `client_name` is only ever `None`: a client label on a public,
 #           identity-signed event names the app to every relay;
 #       (d) `NostrKeyPackagePublisher` is not used: Haven signs a package's
@@ -76,7 +79,7 @@ readonly PROD_DIRS=("haven-core/src" "haven/rust_builder/src")
 
 # How many fixtures the self-test runs. Pinned, because a fixture that stops
 # running is the one way a deleted check reports success.
-readonly SELF_TEST_FIXTURES=36
+readonly SELF_TEST_FIXTURES=40
 
 log() { printf '\033[1;34m[%s]\033[0m %s\n' "${SCRIPT_NAME}" "$*"; }
 fail_msg() { printf '\033[1;31m[%s] FAIL:\033[0m %s\n' "${SCRIPT_NAME}" "$*" >&2; }
@@ -253,12 +256,17 @@ scanning a renamed API, not a clean tree."
 }
 
 # Whether a production view (stdin) signs a kind-30443: an `EventBuilder::new(`
-# whose first argument, read across at most three lines, names the kind.
+# whose first argument, read across at most three lines, names the kind, or
+# one in a function (from its `fn` line to the next) that names the kind.
 signs_key_package_event() {
   awk '
     { n = index($0, ":"); TXT[NR] = substr($0, n + 1) }
     END {
       for (i = 1; i <= NR; i++) {
+        if (TXT[i] ~ /(^|[^A-Za-z0-9_])fn[ \t]+[A-Za-z_]/) { builds = 0; names = 0 }
+        if (TXT[i] ~ /KIND_MARMOT_KEY_PACKAGE|30443/) names = 1
+        if (index(TXT[i], "EventBuilder::new(")) builds = 1
+        if (builds && names) { found = 1; exit }
         if (index(TXT[i], "EventBuilder::new(") == 0) continue
         e = substr(TXT[i], index(TXT[i], "EventBuilder::new("))
         for (j = i + 1; j <= NR && j <= i + 2; j++) e = e " " TXT[j]
@@ -391,6 +399,29 @@ const MLS_PROPOSALS: [u16; 2] = [8, 10];"
     EventBuilder::new(Kind::Custom(KIND_MARMOT_KEY_PACKAGE), t.content).sign_with_keys(keys).unwrap()
 }'
   _case "a tree that signs no 30443 at all FAILS (K2b)" 1 "${ok}" ''
+  # The signer that signs MDK's template: the kind is the template's, checked
+  # in the same function, and the builder call names none.
+  local checked_kind='fn sign(t: &NostrTransportEvent, keys: &Keys) -> Option<Event> {
+    let kind = u16::try_from(t.kind).ok()?;
+    if u64::from(kind) != KIND_MARMOT_KEY_PACKAGE {
+        return None;
+    }
+    EventBuilder::new(Kind::from(kind), t.content.clone())
+        .finalize(keys)
+        .ok()
+}'
+  _case "a signer of the template's own checked kind is a signing site (K2b)" 0 "${ok}" \
+"fn template(p: NostrKeyPackagePublication) -> NostrTransportEvent { p.to_event_at(1).unwrap() }
+${checked_kind}"
+  _case "that signer in a file with no template FAILS (K2b)" 1 "${ok}" "${checked_kind}"
+  _case "that signer beside the wall-clock template call FAILS (K2b)" 1 "${ok}" \
+"fn template(p: NostrKeyPackagePublication) -> NostrTransportEvent { p.to_event().unwrap() }
+fn at(p: NostrKeyPackagePublication) -> NostrTransportEvent { p.to_event_at(1).unwrap() }
+${checked_kind}"
+  _case "a kind named in one function and another event built in the next is no signing site" 0 \
+"${ok}
+fn is_key_package(e: &Event) -> bool { e.kind == Kind::Custom(KIND_MARMOT_KEY_PACKAGE) }
+fn note(keys: &Keys) -> Event { EventBuilder::new(Kind::TextNote, String::new()).finalize(keys).unwrap() }"
   _case "a client label FAILS (K2c)" 1 \
 "${ok}
 fn p() -> NostrKeyPackagePublication { NostrKeyPackagePublication { client_name: Some(\"haven\".into()), ..d() } }"

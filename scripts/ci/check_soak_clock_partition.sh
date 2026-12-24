@@ -10,8 +10,8 @@
 # KINDS of seam, and only one of them may see that offset:
 #
 #   POLICY seams decide whether something has aged out — `sweep_unresolvable_
-#   inputs`, `decide_kp_maintenance`, `rotation_decision`,
-#   `prune_expired_last_known`, `prune_processed_gift_wraps`, `complete_leave`.
+#   inputs`, `rotation_decision`, `prune_expired_last_known`,
+#   `prune_processed_gift_wraps`, `complete_leave`.
 #   Stepping this clock is the whole mechanism.
 #
 #   WALL seams decide where a relay cursor sits and when a delivery or
@@ -65,6 +65,11 @@
 # raw integer. `tooling/soak/tests/` is deliberately out of scope for C2/C3:
 # a test may legitimately construct either clock to prove the partition itself.
 #
+# A clock OBJECT. KeyPackage rotation has no seam of haven-core's to name: the
+# MDK runtime decides it against the wall clock the session was opened with
+# (`TestOpening::wall`), so a rig that reaches that horizon hands a clock over
+# once, at the open, and no call site carries an instant for C2/C3 to read.
+#
 # ## Absent crate
 #
 # While `tooling/soak/src` is not in the tree, C1–C3 print that they are inert
@@ -112,7 +117,6 @@ readonly WALL_SEAMS=(
 # purpose.
 readonly POLICY_SEAMS=(
   'sweep_unresolvable_inputs'
-  'decide_kp_maintenance'
   'rotation_decision'
   'prune_expired_last_known'
   'prune_processed_gift_wraps'
