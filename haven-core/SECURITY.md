@@ -30,67 +30,34 @@ silence the advisory's return.
 
 ### Open
 
-- **RUSTSEC-2026-0459** — SQLite before 3.54.0 can return uninitialised
-  page-cache memory when it opens a database together with a `-wal` whose
-  frames are shorter than the database's pages. Haven builds SQLCipher 4.17.0
-  on SQLite 3.53.3 from `libsqlite3-sys` 0.38.1 at `rusqlite@5ae7fdf` in
-  `haven-core`, `haven/rust_builder` and `tooling/soak`; the audit reaches it
-  only since it judges git-sourced crates (2026-12-20). No compatible release
-  fixes it: MDK v0.10.4 needs `rusqlite ^0.40.1`, MDK v0.21.0 still uses this
-  rev, and crates.io's 0.39.x needs rusqlite 0.41 and builds SQLCipher on
-  SQLite 3.53.4 (`sqlcipher-src` 419.0.6, RUSTSEC-2026-0502). It is ignored in `audit.toml` (owner decision
-  2026-12-20). Only a party that can write Haven's private data directory can
-  plant such a file: nothing a relay or peer sends becomes a file, Android
-  excludes the directory from backup and transfer, and on iOS the one writer
-  short of root is a tampered backup restored onto a device, this one or
-  another (IOS-BACKUP: the directory is backed up, its keys stay on the device). Every
-  keyed open checks each page's HMAC, held in the page's last 64 bytes, before
-  using it, so a short frame wipes the page and stale memory never reaches a
-  query, and every shipped open is keyed: a `circles-v2.db` its key cannot
-  read is refused, never read without it (the unkeyed migration was deleted
-  on 2026-12-20). Lifted by MDK ≥ v0.22.0 (SQLCipher 4.20.0 /
-  SQLite 3.54.1; `docs/MDK_UPSTREAM_TRACKER.md` T-LIBSQLITE-PATCH), confirmed
-  by the compiled `SQLITE_VERSION`.
-
-- **RUSTSEC-2026-0237** — `nostr-relay-builder` is **unmaintained**
-  (informational; `patched = []`, so there is no version to move to). It is a
-  dev-dependency of `haven-core` and of `haven/rust_builder`, a real dependency
-  of `tooling/e2e/local-relay`, and a real dependency of `tooling/soak`
-  (the Tier-1 soak rig, which embeds it to build the hermetic relays it breaks
-  on a schedule). It appears in four of the six audited lockfiles. It reddens
-  no pull request that does not bring it, but it is a finding: the daily
-  audit keeps an issue open for it and the release gate refuses every release
-  while it stands (owner decision D1, 2026-12-19).
-
-  **No `audit.toml` ignore, deliberately.** `cargo audit`'s ignore list has no
-  expiry field, so an ignore is a silencing change with no end date and nothing
-  that would ever bring it back for review. The controls instead are: the
-  audit of every lockfile that resolves it, its daily issue, the release gate,
-  this row, and the residual recorded in `docs/SOAK_LANE.md`.
-
-  **What lifts it:** `nostr-sdk` ≥ 0.45 subsumes the crate. The whole tree is
-  pinned to 0.44 against MDK's pinned `nostr` types, so lifting this is a
-  graph-wide bump, not a dependency edit. Nothing about it reaches a shipped
-  build: the crate is a harness relay, and
-  `scripts/ci/check_soak_test_only.sh` / `check_wire_proxy_test_only.sh` are
-  what keep it that way.
+- **RUSTSEC-2026-0574 to -0582** — nine unsoundness advisories against
+  `heapless` 0.8.0, fixed only in 0.9.4. `faster-hex` 0.10 (`^0.8`) brings it
+  in under `nostr` 0.45.7, at the rev MDK v0.24.0 pins, in every root that
+  resolves `nostr`, and no compatible update clears it. It is compiled but
+  never called: `faster-hex` lists it in a `cfg(not(feature = "alloc"))`
+  target table, which Cargo builds whatever the features, and its one use is
+  `#[cfg(not(feature = "alloc"))]`, while `nostr`'s `std` enables `alloc`.
+  Ignored in `audit.toml` on that ground (owner ruling 2026-12-20). Lifted by
+  an MDK bump to a `nostr` rev that allows `faster-hex` ≥ 1.0, where
+  `heapless` is optional (`docs/MDK_UPSTREAM_TRACKER.md` T-NOSTR-FASTER-HEX).
 
 ### Resolved
 
-- **RUSTSEC-2026-0620** (2026-12-30, lockfile-only) — `curve25519-dalek`'s
-  AVX-512 backend could return a wrong point for a scalar multiplication on an
-  attacker-chosen Edwards or Ristretto point (x86_64 only). 4.1.3 → **4.1.4**,
-  the backported fix, in `haven-core`, `haven/rust_builder` and `tooling/soak`;
-  it serves `ed25519-dalek` 2 (the MLS signature key) and `x25519-dalek` 2
-  (HPKE). The 5.x copy under `x-wing` has been at the fixed 5.1.0 since
-  2026-12-04. No Haven build compiled that backend: 4.x builds it only on a
-  nightly compiler, and 5.0.0, resolved until 2026-12-04, only with AVX-512
-  target features or its own `cfg`, which Haven never set. The `audit.toml`
-  exception and the guard that kept nightly out for it are gone.
-- **RUSTSEC-2026-0729 / -0730** (2026-12-30, lockfile-only) — `tiny_http`
-  0.12.0 → **0.12.2**: header injection and request smuggling. It is only in
-  `tooling/e2e/local-blossom`, the Blossom server the E2E lanes run on
-  loopback, and is never shipped.
+- **The MDK v0.24.0 migration** (lockfiles only where named):
+  - **RUSTSEC-2026-0620** (`curve25519-dalek` AVX-512 backend): every lockfile
+    resolves only 5.1.0, so the ignore and
+    `scripts/ci/check_dalek_avx512_unreachable.sh` were deleted.
+  - **RUSTSEC-2026-0330 / -0331** (`libcrux-kem`): 0.0.10 everywhere; ignore
+    deleted. **RUSTSEC-2024-0384** (`instant`): no longer resolved; ignore
+    deleted.
+  - **RUSTSEC-2026-0237 / -0243** (`nostr-relay-builder` / `nostr-relay-pool`,
+    unmaintained): `nostr-sdk` 0.45 holds what they did; no lockfile resolves
+    either.
+  - **RUSTSEC-2026-0253** (`lru` 0.18.0) → 0.18.5 and **RUSTSEC-2026-0306**
+    (`faster-hex` 0.10.0) → 0.10.1, both compatible.
+  - **RUSTSEC-2026-0387** (`crypto-bigint` 0.5.5): the MDK graph resolves
+    0.7.12, and `haven-logscan` and `haven-local-blossom` moved to `k256`
+    0.14, so no lockfile resolves 0.5.5 and the ignore was deleted.
 - **The 2026-10-29 batch**, lockfile-only, with no manifest change, in every
   root that resolved each crate:
   - **RUSTSEC-2026-0365** (`negentropy` 0.5.0 / 0.5.1 → 0.5.2; also yanked).
@@ -108,10 +75,8 @@ silence the advisory's return.
     not compiled, because `reqwest`'s `http3` is off. Moving it in
     `haven/rust_builder` also moved `rand` 0.10.0 → 0.10.1.
   - **RUSTSEC-2026-0387** (`crypto-bigint` 0.5.5) and **RUSTSEC-2026-0330 /
-    -0331** (`libcrux-kem` 0.0.9) have no semver-compatible fix. They are
-    ignored in `audit.toml`, which carries the reachability argument for each:
-    no secret reaches the affected `crypto-bigint` code, and `libcrux-kem` is
-    not compiled.
+    -0331** (`libcrux-kem` 0.0.9) had no semver-compatible fix then and were
+    ignored in `audit.toml` until the MDK v0.24.0 migration (above).
 - **RUSTSEC-2026-0073 / -0075 / -0124 / -0207 / -0208 / -0209 / -0211 /
   -0212** (the `libcrux` crypto family) — compiled but unreached under MDK
   v0.9.4, and ignored in `audit.toml` on that ground. The MDK v0.10.4 graph
