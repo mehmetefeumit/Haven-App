@@ -19,81 +19,28 @@
 
 [advisories]
 ignore = [
-  # ── Pre-existing (unchanged) ─────────────────────────────────────────────
-  # Unmaintained: `instant` 0.1.x.
-  # Reachable via: nostr 0.44.x ← nostr-sdk 0.44.1 ← haven-core
-  # Risk: none today (instant is a thin wrapper around std::time + js-sys; no CVE).
-  # Lift when: nostr-sdk drops the `instant` dependency, or we bump to the
-  # successor crate (`web-time`) via an upstream MDK/nostr-sdk release.
-  # Reviewed 2026-12-20: informational only, no CVE against it.
+  # heapless 0.8.0 unsoundness (fixed only in 0.9.4, which faster-hex 0.10's
+  # `^0.8` cannot select; no compatible update clears it). Reachable via:
+  # faster-hex 0.10.1 <- nostr 0.45.7 (the git rev MDK v0.24.0 pins), in every
+  # root that resolves nostr. Compiled, never called: faster-hex declares
+  # heapless under `[target.'cfg(not(feature = "alloc"))'.dependencies]`,
+  # which Cargo builds whatever the features, while its one use (`encode.rs`,
+  # `use heapless::{String, Vec}`) is `#[cfg(not(feature = "alloc"))]`, and
+  # nostr's `std` enables faster-hex's `alloc` (`cargo tree -e features -i
+  # faster-hex`).
+  # Lift when: MDK moves to a nostr rev that allows faster-hex >= 1.0, where
+  # heapless is optional (nostr master and nostr 0.45.11 allow
+  # `>=0.10.0, <2.2.0`). MUST RE-AUDIT if anything builds nostr or faster-hex
+  # without `alloc`.
+  # Reviewed 2026-12-20 (MDK 17ed886, nostr 4904ffb, faster-hex 0.10.1).
   # review-by: 2027-03-20
-  "RUSTSEC-2024-0384",
-
-  # ── MDK v0.10.4 chain: no semver-compatible fix ───────────────────────────
-  # Timing variability in crypto-bigint 0.5.5 (fixed only in 0.7.6, a major
-  # that elliptic-curve 0.13's `^0.5` cannot select; `cargo update -p
-  # crypto-bigint` locks 0 packages). Compiled under k256/p256/p384 0.13, pulled
-  # by cgka-engine (k256 `schnorr`), openmls_basic_credential / openmls_rust_crypto
-  # (p256, p384) and hpke-rs-rust-crypto (all three); no Haven crate names them
-  # (Haven's secp256k1 keys sign through libsecp256k1, `nostr::secp256k1`).
-  # Risk: none in the shipped build — no secret reaches these curves. cgka-engine
-  # accepts only ciphersuite 0x0001 (engine.rs `UnsupportedCiphersuite`), so the
-  # MLS signature key is Ed25519 (ed25519-dalek) and HPKE is X25519
-  # (x25519-dalek); its one non-test k256 call is `schnorr::VerifyingKey::
-  # from_bytes` on a peer's PUBLIC credential identity (identity.rs). At most a
-  # peer's foreign-ciphersuite KeyPackage has its signature verified (public
-  # key, public bytes) before key_package.rs refuses it. haven-logscan's k256 derives CI-only E2E test
-  # identities on the CI host and never ships.
-  # Lift when: MDK/openmls/hpke-rs move to elliptic-curve 0.14 (crypto-bigint
-  # ≥0.7.6). MUST RE-AUDIT if MDK admits a P-256/P-384/secp256k1 ciphersuite or
-  # signs with k256 outside tests — either puts a secret scalar on this path.
-  # Reviewed 2026-12-20 (MDK fcc85ed): engine.rs still refuses any ciphersuite
-  # but the default; k256 signing appears only under cfg(test).
-  # review-by: 2027-03-20
-  "RUSTSEC-2026-0387",
-
-  # libcrux-kem 0.0.9 short-seed / short-key decode panics (fixed 0.0.10).
-  # In the lockfile only: hpke-rs 0.7.0 declares `hpke-rs-libcrux` (which pins
-  # `libcrux-kem = "=0.0.9"`) as an optional dep behind its `libcrux` feature,
-  # and Cargo locks an optional dep named by a weak feature (`hpke-rs-libcrux?/std`)
-  # even when nothing enables it. Nothing does: `cargo tree --target all
-  # --all-features -i hpke-rs-libcrux` prints nothing in haven-core, rust_builder
-  # or soak, and cgka-engine's only OpenMLS provider is
-  # `openmls_rust_crypto::RustCrypto` (provider.rs). NOT COMPILED, so unreachable.
-  # Lift when: hpke-rs ships a release pinning libcrux-kem ≥0.0.10. MUST
-  # RE-AUDIT if anything enables hpke-rs `libcrux` or MDK changes provider.
-  # Reviewed 2026-12-20: `cargo tree -i hpke-rs-libcrux` still prints nothing
-  # in all three roots.
-  # review-by: 2027-03-20
-  "RUSTSEC-2026-0330",
-  "RUSTSEC-2026-0331",
-
-  # curve25519-dalek AVX-512 backend scalar-multiplication bug (patched 5.1.0).
-  # The 5.x copy (x25519-dalek 3 ← x-wing ← hpke-rs-rust-crypto) is locked at
-  # 5.1.0. The 4.1.3 copy stays: ed25519-dalek 2.2 (openmls_basic_credential /
-  # openmls_rust_crypto) and x25519-dalek 2.0 (hpke-rs-rust-crypto ←
-  # openmls_rust_crypto), all under cgka-engine and the OpenMLS fork rev MDK
-  # v0.10.4 requires, need curve25519-dalek ^4, and no 4.x release is patched.
-  # Risk: none in any Haven build — 4.0.0–4.1.3 compiles the AVX-512 backend
-  # only under `cfg(nightly)`, which its build.rs sets only for a NIGHTLY rustc
-  # (and selects it at run time only on an avx512ifma+avx512vl x86_64 CPU).
-  # Every Haven build is stable: no rust-toolchain file, every workflow installs
-  # a stable toolchain (dtolnay/rust-toolchain@stable, or coverage.yml's pinned
-  # stable HAVEN_COVERAGE_RUST_TOOLCHAIN), and cargokit builds the app's Rust
-  # with its default `stable` toolchain (haven/rust_builder/cargokit.yaml names
-  # none). The x86_64 Android APK does ship (Intel Chromebooks, emulators) and
-  # is covered only by that stable build. check_dalek_avx512_unreachable.sh
-  # (repo-guards.yml) fails on a toolchain file, a nightly selection, a stable
-  # compiler unlocked for nightly features, a nightly cfg, or a 5.x below 5.1
-  # (which this id would also silence). Worst case if the backend were
-  # selected: x25519 is unaffected, and ed25519 could reject a valid signature
-  # under an attacker-chosen key (never accept a forged one).
-  # Lift when: MDK leaves the OpenMLS fork (MDK 0.16.0, per its CHANGELOG,
-  # moved to upstream OpenMLS, whose ed25519-dalek 3 / hpke-rs-rust-crypto 0.8
-  # resolve 5.1.0; tracker T-OPENMLS-FORK). MUST RE-AUDIT if any build — the
-  # coverage pin included — switches to nightly or sets a
-  # curve25519_dalek_backend cfg.
-  # Reviewed 2026-12-20: check_dalek_avx512_unreachable.sh passes.
-  # review-by: 2027-03-20
-  "RUSTSEC-2026-0620",
+  "RUSTSEC-2026-0574",
+  "RUSTSEC-2026-0575",
+  "RUSTSEC-2026-0576",
+  "RUSTSEC-2026-0577",
+  "RUSTSEC-2026-0578",
+  "RUSTSEC-2026-0579",
+  "RUSTSEC-2026-0580",
+  "RUSTSEC-2026-0581",
+  "RUSTSEC-2026-0582",
 ]

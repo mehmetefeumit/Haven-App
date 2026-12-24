@@ -1735,21 +1735,6 @@ than resolved silently (owner decision Q4).
 
 ## Residuals
 
-* **RUSTSEC-2026-0237** — `nostr-relay-builder` is unmaintained
-  (informational, `patched = []`, no version to move to). The soak crate embeds
-  it to build the relays it breaks; it is already carried by three of the five
-  other audited lockfiles. Since owner decision D1 (2026-12-19) every warning
-  is a finding: it reddens no pull request that does not bring it, the daily
-  audit keeps an issue open for it, and the release gate refuses every release
-  while it stands. **There is deliberately no `audit.toml`
-  ignore** — cargo-audit's ignore list has no expiry field, so an ignore is a
-  silencing change with no end date. The controls are the audit of this
-  lockfile in `audit.yml`, the row in `haven-core/SECURITY.md`, and this line. What
-  lifts it: `nostr-sdk` ≥ 0.45 subsumes the crate, and the tree is pinned to
-  0.44 against MDK's `nostr` types, so lifting it is a graph-wide bump.
-  What this crate resolves is also held by `check_mdk_supply_chain.sh` and
-  `check_lockfile_universe.sh`, which read this lockfile next to haven-core's
-  and rust_builder's.
 * **`nostr::Keys` cannot be zeroized.** Every raw secret byte the harness
   materialises is `Zeroizing`, and `SimDevice`'s secret-bearing fields derive
   `ZeroizeOnDrop`, but `nostr::Keys` holds a `ConversationKey` shape the
