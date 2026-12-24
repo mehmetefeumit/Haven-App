@@ -8229,20 +8229,17 @@ mod tests {
 
         for (index, (reported, recorded)) in cases.into_iter().enumerate() {
             let client = Scripted::answering(move || {
-                reported.map_or_else(
-                    || Err(TransportAdapterError::Closed),
-                    |(kind, category)| {
-                        Ok(NostrPublishOutcome {
-                            message_id: None,
-                            accepted: Vec::new(),
-                            failed: vec![failure_of(
-                                &format!("wss://relay{index}.example.com"),
-                                kind,
-                                category,
-                            )],
-                        })
-                    },
-                )
+                reported.map_or(Err(TransportAdapterError::Closed), |(kind, category)| {
+                    Ok(NostrPublishOutcome {
+                        message_id: None,
+                        accepted: Vec::new(),
+                        failed: vec![failure_of(
+                            &format!("wss://relay{index}.example.com"),
+                            kind,
+                            category,
+                        )],
+                    })
+                })
             });
             let (_said, refusals) = heard(&[(id, false); 3]);
             let outcome = publish_to_target(
