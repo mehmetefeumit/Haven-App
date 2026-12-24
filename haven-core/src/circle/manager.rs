@@ -1,7 +1,7 @@
 //! High-level circle management API.
 //!
 //! This module provides the [`CircleManager`] which combines MLS operations
-//! (via [`SessionManager`]) with application-level storage ([`CircleStorage`])
+//! (via [`SessionHost`]) with application-level storage ([`CircleStorage`])
 //! to provide a unified API for circle management.
 //!
 //! # Privacy Model
@@ -12,22 +12,19 @@
 //! - Contact info (petnames) is stored locally only
 //! - Relays only see pubkeys and the pseudonymous `nostr_group_id`
 //!
-//! # Dark Matter engine (DM-3)
+//! # The session
 //!
-//! The circle layer sits on the Dark Matter [`SessionManager`] (one hydrated
-//! `AccountDeviceSession` behind a `tokio` mutex). Its mutating calls are
-//! `async` and take `&mut self` internally, so every `CircleManager` method
-//! that touches the session is `async`. The engine owns convergence,
-//! out-of-order sequencing, and publish-before-apply (`PendingStateRef`); the
-//! hand-rolled settle-window / staged-commit / un-poison machinery that used to
-//! live here is deleted (plan §5.3/§5.4).
-//!
-//! [`SessionManager`]: crate::nostr::mls::SessionManager
+//! The circle layer sits on one [`SessionHost`] (Security Rule 14): a call
+//! that changes the engine's state takes a hold of it, and a read for the
+//! screen takes none — it reads the host's snapshot of every circle, so it
+//! never waits behind a hold. The engine owns convergence, out-of-order
+//! sequencing and publish-before-apply.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+use cgka_traits::TransportEndpoint;
 use nostr::prelude::{Event, EventId, Keys, PublicKey};
 
 use super::contamination::ContaminationSource;
@@ -35,7 +32,6 @@ use super::error::{CircleError, Result};
 use super::leave::{plan_leave, LeavePlan};
 use super::rotation::{rotation_decision, RotationDecision, RotationInputs, SkipReason};
 use super::storage::{CircleStorage, PriorRouting};
-use super::storage_key_packages::CONSUMED_HOLD_OVER;
 use super::storage_member_directory::DirectoryTier;
 use super::storage_relay_floor::INBOX_FLOOR_KEY;
 use super::types::{
@@ -52,8 +48,12 @@ use crate::nostr::mls::types::{
     WelcomeAcceptance,
 };
 use crate::nostr::mls::{bounded_retention_secs, redact_hex_sequences};
+use crate::nostr::mls::{ChangeNote, GroupReads, OpenError, ReceiveState, SessionHost, Standing};
 use crate::nostr::mls::{CommitNotes as _, PendingWelcome, PendingWelcomeStore, SessionManager};
+use crate::relay::fanout::{CircleRows, Publishing, RecoveryCause, RoutingClaim, RowsUnread};
 use crate::relay::fanout::{DriveMode, Still};
+use crate::relay::runtime_transport::SendsLatch;
+use crate::relay::RelayManager;
 
 /// How long a prior routing keeps a standing REQ after its row was written
 /// (decision 237): a day.
@@ -121,30 +121,61 @@ pub fn redact_storage_error(err: &CircleError) -> CircleError {
     CircleError::Storage(redact_hex_sequences(&err.to_string()))
 }
 
+/// A session that did not open, at the circle boundary: each cause as the
+/// session error it has always been there, whose sentence carries no
+/// payload. A store another live session holds keeps its own sentence
+/// (Security Rule 14).
+fn open_refused(error: OpenError) -> CircleError {
+    use crate::nostr::NostrError;
+    CircleError::from_session(match error {
+        OpenError::SessionHeld => NostrError::SessionBusy,
+        OpenError::StoreUnreadable => NostrError::StorageError("store".to_owned()),
+        OpenError::Keyring => NostrError::StorageError("keyring".to_owned()),
+        OpenError::Engine => NostrError::MdkError("open"),
+    })
+}
+
+/// The account's stored inbox list and its stored NIP-65 list, in that
+/// order, as the endpoints the session is told: each relay held to the one
+/// relay policy (`relay::url_norm::may_dial`).
+fn stored_own_endpoints(
+    storage: &CircleStorage,
+) -> Result<(Vec<TransportEndpoint>, Vec<TransportEndpoint>)> {
+    use super::relay_prefs::RelayType;
+    let own = |relay_type| -> Result<Vec<TransportEndpoint>> {
+        Ok(storage
+            .list_user_relays(relay_type)?
+            .into_iter()
+            .filter(|relay| crate::relay::url_norm::may_dial_str(relay))
+            .map(TransportEndpoint)
+            .collect())
+    };
+    Ok((own(RelayType::Inbox)?, own(RelayType::KeyPackage)?))
+}
+
+/// Where the session holds `group`, as every circle read reports it. A
+/// record the engine cannot read is not a verdict: it reads live.
+fn engine_state_of(groups: &GroupReads<'_>, group: &GroupId) -> CircleEngineState {
+    if groups
+        .view(group)
+        .is_some_and(|view| view.standing == Standing::Quarantined)
+    {
+        CircleEngineState::Quarantined
+    } else if groups.disbanded(group) {
+        CircleEngineState::Disbanded
+    } else if groups.removed(group) {
+        CircleEngineState::Removed
+    } else if groups.unrecoverable(group) == Some(true) {
+        CircleEngineState::Unrecoverable
+    } else {
+        CircleEngineState::Live
+    }
+}
+
 /// File name of the encrypted circle-metadata database. New with the MDK
 /// v0.10.4 store, so a pre-migration file is never opened
 /// (`crate::storage_reset` deletes it).
 pub const CIRCLES_DB_FILENAME: &str = "circles-v2.db";
-
-/// How long a consumed `KeyPackage` waits for a held invitation: 72 hours.
-///
-/// Counted from the first maintenance tick that waited
-/// ([`CircleManager::consumed_key_package_replacement_waits`]). Long enough to
-/// answer an invitation over a weekend; short enough that a stranger's
-/// unanswerable invitation costs three days of one init key and no more.
-pub const CONSUMED_KEY_PACKAGE_HOLD_SECS: u64 = 72 * 60 * 60;
-
-/// What a circle whose epoch cannot be read is taken as when it names a
-/// routing id under a prior routing ([`CircleManager::other_circle_with_routing_id`]).
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum UnreadEpoch {
-    /// Holding it: MDK has already moved the route, and a store that cannot
-    /// say must not leave the circle it may have taken it from sharing.
-    Holds,
-    /// An error, asked again at the next reconcile: the hold a reconcile
-    /// sets ends only with a leave, never on a transient read.
-    Errs,
-}
 
 /// What [`CircleManager::during_next_profile_sync_for_test`] runs.
 #[cfg(any(test, feature = "test-utils"))]
@@ -155,10 +186,17 @@ type MidProfileSync = Box<dyn FnOnce(&CircleManager) + Send>;
 /// Combines MLS operations with application-level storage to provide a unified
 /// interface for creating and managing circles.
 pub struct CircleManager {
-    /// The single, process-global Dark Matter session (Rule 14: one live
-    /// [`SessionManager`] per DB file across ALL isolates — the M7 background
-    /// catch-up path MUST reuse this handle, never open a second session).
-    session: Arc<SessionManager>,
+    /// The single, process-global session (Rule 14: one live [`SessionHost`]
+    /// per DB file across ALL isolates — the background catch-up path MUST
+    /// reuse this handle, never open a second session).
+    host: SessionHost,
+    /// What the receive planes keep between holds: one per manager, as the
+    /// session is.
+    receive: ReceiveState,
+    /// The relay pools. The session's transport sends on this manager's
+    /// publish client and nothing else's, so a pause that drops this pool's
+    /// connections drops the session's with them.
+    relays: Arc<RelayManager>,
     /// Hold-before-ingest pending-welcome store (F3): the still-encrypted 1059
     /// gift wraps awaiting the user's accept / decline. In-memory; re-seeded
     /// from relays on each poll (gift wraps are permanent on relays).
@@ -166,11 +204,6 @@ pub struct CircleManager {
     /// The data directory both stores live in, where the storage reset's
     /// notice marker is read (`crate::storage_reset`).
     data_dir: std::path::PathBuf,
-    /// Binds each repair rotation staged under a durable fanout, keyed by
-    /// that fanout's commit, to the circle whose 24-hour rate limit it
-    /// spends: spent when the fanout driver's confirm applies it
-    /// ([`Self::confirm_fanout`]).
-    rotation_fanouts: Mutex<HashMap<MessageId, [u8; 32]>>,
     /// Fired whenever a circle's row moved to new relays, by whichever plane
     /// applied the change: the live session's follow waits on it
     /// ([`Self::routing_moved`]).
@@ -213,19 +246,6 @@ pub struct CircleManager {
     /// Whether as many invitations as were held at the open have been held
     /// again since.
     held_polled_back: std::sync::atomic::AtomicBool,
-    /// How many convergence re-ticks the publish-resolution fold has SLEPT for
-    /// over this manager's life.
-    ///
-    /// The only observable that separates "this confirm did not sleep" from
-    /// "this confirm slept and happened to be quick", which is what makes the
-    /// quiet-path guarantee (a circle with nothing pending pays no delay) a
-    /// testable promise rather than a wall-clock guess.
-    ///
-    /// Compiled into shipped builds for a `cfg(test)`-only reader, deliberately:
-    /// one relaxed `fetch_add` on a path that is about to sleep 20 ms is cheaper
-    /// than a `cfg`-split field, and a field that exists only under test is a
-    /// field the shipped code path is not the one being measured.
-    convergence_reticks: std::sync::atomic::AtomicUsize,
     /// The identity key's answer to a relay's NIP-42 challenge, and nothing
     /// else: built from the same keys as the session, here, so no key is
     /// handed anywhere new (Security Rules 7 and 9).
@@ -283,9 +303,11 @@ fn circle_relays(new_relays: &[String]) -> Result<Vec<String>> {
 impl CircleManager {
     /// Creates a new circle manager bound to the device identity `keys`.
     ///
-    /// Initializes both the MLS session and circle storage at the given path.
-    /// The identity keys bind the engine's account identity, its NIP-59 welcome
-    /// signer, and its hardened account-identity-proof signer (Rule 1).
+    /// Opens the circle storage and the session at the given path. The
+    /// identity keys bind the engine's account identity, its NIP-59 welcome
+    /// signer, and its hardened account-identity-proof signer (Rule 1). The
+    /// session sends on this manager's own relay pools ([`Self::drive_pool`]),
+    /// and `latch` is the process's one latch that ends background sends.
     ///
     /// # Arguments
     ///
@@ -293,11 +315,18 @@ impl CircleManager {
     /// * `keys` - The device's Nostr identity keys
     /// * `circle_db_hex_key` - Optional hex-encoded encryption key for
     ///   circles.db. When provided, the database is encrypted with `SQLCipher`.
+    /// * `latch` - The process's latch on background sends
     ///
     /// # Errors
     ///
-    /// Returns an error if initialization fails.
-    pub fn new(data_dir: &Path, keys: &Keys, circle_db_hex_key: Option<&str>) -> Result<Self> {
+    /// Returns an error if initialization fails; a store another live
+    /// session holds is refused (Security Rule 14).
+    pub fn new(
+        data_dir: &Path,
+        keys: &Keys,
+        circle_db_hex_key: Option<&str>,
+        latch: Arc<SendsLatch>,
+    ) -> Result<Self> {
         std::fs::create_dir_all(data_dir)
             .map_err(|e| CircleError::Storage(format!("Failed to create data directory: {e}")))?;
         // Before either store opens, in every isolate: whichever process opens
@@ -308,21 +337,54 @@ impl CircleManager {
         // it.
         let db_path = data_dir.join(CIRCLES_DB_FILENAME);
         let storage = Arc::new(CircleStorage::new(&db_path, circle_db_hex_key)?);
-        let mut session = SessionManager::new_with_notes(data_dir, keys, Some(storage.clone()))
-            .map_err(CircleError::from_session)?;
+        let relays = Arc::new(RelayManager::new());
+        let host = SessionHost::open(
+            data_dir,
+            keys,
+            relays.publish_client().clone(),
+            latch,
+            storage.clone(),
+            storage.clone(),
+            &|_| {},
+        )
+        .map_err(open_refused)?;
+        Ok(Self::over(data_dir, keys, storage, relays, host))
+    }
+
+    /// The manager over an opened store and session: what every constructor
+    /// does once both are open, before anything can take a hold.
+    fn over(
+        data_dir: &Path,
+        keys: &Keys,
+        storage: Arc<CircleStorage>,
+        relays: Arc<RelayManager>,
+        host: SessionHost,
+    ) -> Self {
+        // The row of a hold no build keeps any more: nothing reads it.
+        if let Err(e) = storage.delete_retired_key_package_hold() {
+            log::debug!("a retired setting was not deleted: {}", e.code());
+        }
+        if let Err(e) = storage.purge_welcome_routes_once() {
+            log::debug!("the kept Welcome routes were not purged: {}", e.code());
+        }
         let held_at_open = storage.held_invitation_count().unwrap_or(usize::MAX);
-        session.install_refused_ledger(storage.clone());
-        session.install_stall_evidence(storage.clone());
+        let mut receive = ReceiveState::new(
+            Arc::new(marmot_session::SystemWallClock),
+            Arc::new(marmot_session::SystemMonotonicClock::default()),
+        );
+        receive.install_refused_ledger(storage.clone());
+        receive.install_stall_evidence(storage.clone());
         Self::backfill_contamination_ledger(&storage);
         Self::prune_retired_profile_pool(&storage);
         Self::retire_gated_inbox_seed(&storage);
         Self::sweep_expired_directory_members(&storage);
 
-        Ok(Self {
-            session: Arc::new(session),
+        let manager = Self {
+            host,
+            receive,
+            relays,
             pending_welcomes: PendingWelcomeStore::new(),
             data_dir: data_dir.to_path_buf(),
-            rotation_fanouts: Mutex::new(HashMap::new()),
             routing_moved: tokio::sync::Notify::new(),
             #[cfg(any(test, feature = "test-utils"))]
             skip_next_follow: std::sync::atomic::AtomicBool::new(false),
@@ -333,11 +395,16 @@ impl CircleManager {
             directory_flight: Mutex::new(DirectoryFlight::default()),
             held_at_open,
             held_polled_back: std::sync::atomic::AtomicBool::new(held_at_open == 0),
-            convergence_reticks: std::sync::atomic::AtomicUsize::new(0),
             nip42_signer: Arc::new(crate::relay::nip42::Nip42Signer::new(keys)),
             own_relay_board: crate::relay::maintenance::OwnRelayBoard::default(),
             storage,
-        })
+        };
+        // After the inbox seed's retirement above, and before any hold: the
+        // session publishes a `KeyPackage` only where these say.
+        if let Err(e) = manager.refresh_own_endpoints() {
+            log::warn!("the account's own relays were not read: {}", e.code());
+        }
+        manager
     }
 
     /// Runs the startup contamination fold, best-effort.
@@ -449,7 +516,8 @@ impl CircleManager {
         }
     }
 
-    /// Creates a new circle manager with a fixed-key (test) MLS session.
+    /// Creates a new circle manager with a fixed-key (test) MLS session,
+    /// over a latch and relay pools of its own.
     ///
     /// # Warning
     ///
@@ -461,42 +529,50 @@ impl CircleManager {
     /// Returns an error if initialization fails.
     #[cfg(any(test, feature = "test-utils"))]
     pub fn new_unencrypted(data_dir: &Path, keys: &Keys) -> Result<Self> {
+        Self::new_with_relays_for_test(
+            data_dir,
+            keys,
+            Arc::new(RelayManager::new()),
+            Arc::default(),
+        )
+    }
+
+    /// [`Self::new_unencrypted`] over the caller's relay pools and latch:
+    /// how a test holds the pool the session sends on, and ends its
+    /// background sends.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if initialization fails.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn new_with_relays_for_test(
+        data_dir: &Path,
+        keys: &Keys,
+        relays: Arc<RelayManager>,
+        latch: Arc<SendsLatch>,
+    ) -> Result<Self> {
+        use crate::nostr::mls::{StorageConfig, TestOpening};
         std::fs::create_dir_all(data_dir)
             .map_err(|e| CircleError::Storage(format!("Failed to create data directory: {e}")))?;
 
         let db_path = data_dir.join(CIRCLES_DB_FILENAME);
         let storage = Arc::new(CircleStorage::new(&db_path, None)?);
-        let mut session =
-            SessionManager::new_unencrypted_with_notes(data_dir, keys, Some(storage.clone()))
-                .map_err(CircleError::from_session)?;
-        let held_at_open = storage.held_invitation_count().unwrap_or(usize::MAX);
-        session.install_refused_ledger(storage.clone());
-        session.install_stall_evidence(storage.clone());
-        Self::backfill_contamination_ledger(&storage);
-        Self::prune_retired_profile_pool(&storage);
-        Self::retire_gated_inbox_seed(&storage);
-        Self::sweep_expired_directory_members(&storage);
-
-        Ok(Self {
-            session: Arc::new(session),
-            pending_welcomes: PendingWelcomeStore::new(),
-            data_dir: data_dir.to_path_buf(),
-            rotation_fanouts: Mutex::new(HashMap::new()),
-            routing_moved: tokio::sync::Notify::new(),
-            #[cfg(any(test, feature = "test-utils"))]
-            skip_next_follow: std::sync::atomic::AtomicBool::new(false),
-            #[cfg(any(test, feature = "test-utils"))]
-            mid_profile_sync: Mutex::new(None),
-            profile_sync_lock: tokio::sync::Mutex::new(()),
-            directory_lock: tokio::sync::Mutex::new(()),
-            directory_flight: Mutex::new(DirectoryFlight::default()),
-            held_at_open,
-            held_polled_back: std::sync::atomic::AtomicBool::new(held_at_open == 0),
-            convergence_reticks: std::sync::atomic::AtomicUsize::new(0),
-            nip42_signer: Arc::new(crate::relay::nip42::Nip42Signer::new(keys)),
-            own_relay_board: crate::relay::maintenance::OwnRelayBoard::default(),
-            storage,
+        let host = SessionHost::open_for_test(TestOpening {
+            db_path: StorageConfig::new(data_dir).database_path(),
+            key: StorageConfig::test_sqlcipher_key().map_err(CircleError::from_session)?,
+            keys,
+            client: relays.publish_client().clone(),
+            latch,
+            notes: storage.clone(),
+            marker: storage.clone(),
+            wall: Arc::new(marmot_session::SystemWallClock),
+            uptime: Arc::new(marmot_session::SystemMonotonicClock::default()),
+            entropy: Arc::new(marmot_session::OsEntropy),
+            #[cfg(test)]
+            convergence: None,
         })
+        .map_err(open_refused)?;
+        Ok(Self::over(data_dir, keys, storage, relays, host))
     }
 
     /// Whether no storage-reset notice is waiting for the user
@@ -521,10 +597,94 @@ impl CircleManager {
             .map_err(CircleError::from)
     }
 
-    /// A shared handle to the underlying session (for a group-scoped context).
+    /// The session: every hold of the engine, and every snapshot read.
     #[must_use]
-    pub const fn session(&self) -> &Arc<SessionManager> {
-        &self.session
+    pub const fn host(&self) -> &SessionHost {
+        &self.host
+    }
+
+    /// What the receive planes keep between holds.
+    #[must_use]
+    pub const fn receive_state(&self) -> &ReceiveState {
+        &self.receive
+    }
+
+    /// The relay pools the session sends on: a caller that connects or drops
+    /// a pool for the session's sends uses this one.
+    #[must_use]
+    pub fn drive_pool(&self) -> Arc<RelayManager> {
+        Arc::clone(&self.relays)
+    }
+
+    /// Opens the session anew, in place, when its open's once-only steps
+    /// outran its runtime, then takes in what that open owes
+    /// ([`Self::recover_owed_outputs`]). Whether it was reopened: `false`
+    /// when nothing was outrun, and when it could not be reopened yet — the
+    /// next foreground drive asks again.
+    pub async fn ensure_session(&self) -> bool {
+        if !matches!(self.host.reopen_if_outrun().await, Ok(true)) {
+            return false;
+        }
+        self.recover_owed_outputs().await;
+        true
+    }
+
+    /// What follows a maintenance pass, whichever plane ran it: a pass that
+    /// replaced the `KeyPackage` ends the wait for the invitations held
+    /// from before a restart ([`Self::note_key_package_replaced`]). The one
+    /// reader of that fact, so no plane's pass loses it to another's.
+    // Awaited by the bridge and the receive planes: the signature stays.
+    #[allow(clippy::unused_async)]
+    pub async fn after_maintenance(&self) {
+        if self.host.take_key_package_replaced() {
+            self.note_key_package_replaced(false);
+        }
+    }
+
+    /// Tells the session where this account's own events go: its stored
+    /// inbox list and its stored NIP-65 list, each relay held to the one
+    /// relay policy (`relay::url_norm::may_dial`). Run at the open and after
+    /// every write of either list.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store's error, with both lists cleared: a list that
+    /// cannot be read names no relay, so nothing is published to one the
+    /// user has since removed.
+    pub fn refresh_own_endpoints(&self) -> Result<()> {
+        let read = stored_own_endpoints(&self.storage);
+        let (inbox, key_package) = read.as_ref().cloned().unwrap_or_default();
+        self.host.routing().set_own(inbox, key_package);
+        read.map(|_| ())
+    }
+
+    /// What the user is told first about `mls_group_id`, read in a hold of
+    /// `mode`. While the session hands out no hold at all, every circle
+    /// answers [`RecoveryCause::Quarantined`], read without one.
+    ///
+    /// # Errors
+    ///
+    /// [`CircleError::NotFound`] when the session holds no record of the
+    /// circle, [`CircleError::EngineHeld`] when no hold was to be had.
+    pub async fn circle_recovery(
+        &self,
+        mls_group_id: &GroupId,
+        mode: DriveMode,
+    ) -> Result<Option<RecoveryCause>> {
+        if self.host.session_held().is_some() {
+            return Ok(Some(RecoveryCause::Quarantined));
+        }
+        let mut rx = self
+            .host
+            .receive(mode)
+            .await
+            .map_err(|_| CircleError::EngineHeld)?;
+        Publishing {
+            host: &self.host,
+            state: &self.receive,
+            circles: self,
+        }
+        .circle_recovery(&mut rx, mls_group_id)
     }
 
     /// The signer that answers a relay's NIP-42 challenge with the identity
@@ -546,14 +706,13 @@ impl CircleManager {
     ///
     /// Returns [`CircleError::NotFound`] if the group does not exist, or
     /// [`CircleError::Mls`] if the query fails.
+    // Awaited by the bridge and the receive planes: the signature stays.
+    #[allow(clippy::unused_async)]
     pub async fn group_epoch(&self, mls_group_id: &GroupId) -> Result<u64> {
-        let group = self
-            .session
-            .find_group(mls_group_id)
-            .await
-            .map_err(CircleError::from_session)?
-            .ok_or_else(|| CircleError::NotFound("Group not found: <redacted>".to_string()))?;
-        Ok(group.epoch.0)
+        self.host
+            .read_groups(|groups| groups.find_group(mls_group_id))
+            .map(|group| group.epoch.0)
+            .ok_or_else(|| CircleError::NotFound("Group not found: <redacted>".to_string()))
     }
 
     /// The NIP-40 window Haven asks relays to keep the location messages **this
@@ -578,24 +737,20 @@ impl CircleManager {
     ///
     /// Returns [`CircleError::NotFound`] if the group does not exist, or
     /// [`CircleError::Mls`] if the component cannot be read.
+    // Awaited by the bridge and the receive planes: the signature stays.
+    #[allow(clippy::unused_async)]
     pub async fn outgoing_location_expiry_secs(&self, mls_group_id: &GroupId) -> Result<u64> {
-        if self
-            .session
-            .find_group(mls_group_id)
-            .await
-            .map_err(CircleError::from_session)?
-            .is_none()
-        {
-            return Err(CircleError::NotFound(
-                "Group not found: <redacted>".to_string(),
-            ));
-        }
-        let declared = self
-            .session
-            .group_message_retention_secs(mls_group_id)
-            .await
-            .map_err(CircleError::from_session)?;
-        Ok(bounded_retention_secs(declared))
+        self.host.read_groups(|groups| {
+            if groups.find_group(mls_group_id).is_none() {
+                return Err(CircleError::NotFound(
+                    "Group not found: <redacted>".to_string(),
+                ));
+            }
+            let declared = groups
+                .group_message_retention_secs(mls_group_id)
+                .map_err(CircleError::from_session)?;
+            Ok(bounded_retention_secs(declared))
+        })
     }
 
     /// Returns whether `pubkey_hex` is still present in the group's current
@@ -607,24 +762,12 @@ impl CircleManager {
     /// # Errors
     ///
     /// Returns [`CircleError::Mls`] if the roster cannot be read.
+    // Awaited by the bridge and the receive planes: the signature stays.
+    #[allow(clippy::unused_async)]
     pub async fn still_a_member(&self, mls_group_id: &GroupId, pubkey_hex: &str) -> Result<bool> {
-        if self
-            .session
-            .find_group(mls_group_id)
-            .await
-            .map_err(CircleError::from_session)?
-            .is_none()
-        {
-            return Ok(false);
-        }
-
-        Ok(self
-            .session
-            .member_pubkeys(mls_group_id)
-            .await
-            .map_err(CircleError::from_session)?
-            .iter()
-            .any(|pk| pk == pubkey_hex))
+        self.host
+            .read_groups(|groups| groups.still_a_member(mls_group_id, pubkey_hex))
+            .map_err(CircleError::from_session)
     }
 
     // ==================== Circle Lifecycle ====================
@@ -962,6 +1105,8 @@ impl CircleManager {
     /// # Errors
     ///
     /// Returns an error if the database operation fails.
+    // Awaited by the bridge and the receive planes: the signature stays.
+    #[allow(clippy::unused_async)]
     pub async fn get_circle(&self, mls_group_id: &GroupId) -> Result<Option<CircleWithMembers>> {
         let Some(circle) = self.storage.get_circle(mls_group_id)? else {
             return Ok(None);
@@ -986,25 +1131,12 @@ impl CircleManager {
         }))
     }
 
-    /// Where MDK holds `mls_group_id`, as every circle read reports it. A
-    /// record the engine cannot read is not a verdict: it reads live.
+    /// Where MDK holds `mls_group_id` ([`engine_state_of`]).
+    // Awaited by the bridge and the receive planes: the signature stays.
+    #[allow(clippy::unused_async)]
     pub(crate) async fn engine_state(&self, mls_group_id: &GroupId) -> CircleEngineState {
-        if self
-            .session
-            .quarantined_group_ids()
-            .await
-            .contains(mls_group_id)
-        {
-            CircleEngineState::Quarantined
-        } else if self.session.disbanded(mls_group_id).await {
-            CircleEngineState::Disbanded
-        } else if self.session.removed(mls_group_id).await {
-            CircleEngineState::Removed
-        } else if self.session.unrecoverable(mls_group_id).await == Some(true) {
-            CircleEngineState::Unrecoverable
-        } else {
-            CircleEngineState::Live
-        }
+        self.host
+            .read_groups(|groups| engine_state_of(groups, mls_group_id))
     }
 
     /// Retrieves all circles.
@@ -1012,6 +1144,8 @@ impl CircleManager {
     /// # Errors
     ///
     /// Returns an error if the database operation fails.
+    // Awaited by the bridge and the receive planes: the signature stays.
+    #[allow(clippy::unused_async)]
     pub async fn get_circles(&self) -> Result<Vec<CircleWithMembers>> {
         let mut listed = Vec::new();
         for circle in self.storage.get_all_circles()? {
@@ -1019,42 +1153,28 @@ impl CircleManager {
                 listed.push((circle, membership));
             }
         }
-        // One hold of the session lock for every circle's engine reads: made
-        // one at a time, each would wait for the lock again, behind whatever
-        // began to wait meanwhile.
-        let read = self
-            .session
-            .read_groups(|groups| {
-                let quarantined = groups.quarantined_group_ids();
-                listed
-                    .iter()
-                    .map(|(circle, _)| {
-                        let group = &circle.mls_group_id;
-                        let engine_state = if quarantined.contains(group) {
-                            CircleEngineState::Quarantined
-                        } else if groups.disbanded(group) {
-                            CircleEngineState::Disbanded
-                        } else if groups.removed(group) {
-                            CircleEngineState::Removed
-                        } else if groups.unrecoverable(group) == Some(true) {
-                            // A record the engine cannot read is not a verdict: one
-                            // circle never fails the list (AM-R3-5).
-                            CircleEngineState::Unrecoverable
-                        } else {
-                            CircleEngineState::Live
-                        };
-                        let roster = if engine_state.follows() {
-                            groups.member_pubkeys(group).ok().map(|members| {
-                                (members, groups.admin_pubkeys(group).unwrap_or_default())
-                            })
-                        } else {
-                            None
-                        };
-                        (engine_state, roster)
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .await;
+        // One look at the session's circles for the whole list, so no two
+        // rows are read across a change. It takes no hold: the screen never
+        // waits behind one.
+        let read = self.host.read_groups(|groups| {
+            listed
+                .iter()
+                .map(|(circle, _)| {
+                    let group = &circle.mls_group_id;
+                    // A record the engine cannot read is not a verdict: one
+                    // circle never fails the list (AM-R3-5).
+                    let engine_state = engine_state_of(groups, group);
+                    let roster = if engine_state.follows() {
+                        groups.member_pubkeys(group).ok().map(|members| {
+                            (members, groups.admin_pubkeys(group).unwrap_or_default())
+                        })
+                    } else {
+                        None
+                    };
+                    (engine_state, roster)
+                })
+                .collect::<Vec<_>>()
+        });
 
         let mut result = Vec::with_capacity(listed.len());
         for ((circle, membership), (engine_state, roster)) in listed.into_iter().zip(read) {
@@ -1098,8 +1218,14 @@ impl CircleManager {
     /// Who disbanded the circle of `mls_group_id`, as lowercase hex, for the
     /// notice the user is shown (`app-components/group-lifecycle-v1.md` 97);
     /// `None` for a circle not disbanded. Never logged.
+    // Awaited by the bridge and the receive planes: the signature stays.
+    #[allow(clippy::unused_async)]
     pub async fn disbanded_by(&self, mls_group_id: &GroupId) -> Option<String> {
-        self.session.disbanded_by(mls_group_id).await
+        let tombstone = self
+            .host
+            .read_groups(|groups| groups.find_group(mls_group_id))?
+            .disbanded?;
+        Some(hex::encode(tombstone.actor.as_slice()))
     }
 
     /// Clears what Haven keeps for a disbanded circle that nothing can use
@@ -1134,14 +1260,17 @@ impl CircleManager {
     ///
     /// # Errors
     ///
-    /// Returns [`CircleError::Mls`] if the engine query fails for a reason other
-    /// than "group not found" (which maps to `OrphanLocalOnly`).
+    /// Returns [`CircleError::Mls`] if the session holds the circle and
+    /// cannot read it ("group not found" maps to `OrphanLocalOnly`).
+    // Awaited by the bridge and the receive planes: the signature stays.
+    #[allow(clippy::unused_async)]
     pub async fn plan_leave(
         &self,
         mls_group_id: &GroupId,
         self_pubkey: &PublicKey,
     ) -> Result<LeavePlan> {
-        plan_leave(&self.session, mls_group_id, self_pubkey).await
+        self.host
+            .read_groups(|groups| plan_leave(groups, mls_group_id, self_pubkey))
     }
 
     /// The group's current admin set plus `successor`.
@@ -1466,62 +1595,10 @@ impl CircleManager {
         Ok(true)
     }
 
-    /// A circle other than `mls_group_id` whose route MDK may give away to
-    /// a group naming `routing_id`: one whose routing id it is, or one whose
-    /// prior routing used it while an epoch that used it is still retained
-    /// (`app-components/nostr-routing-v1.md` 56-62). A prior routing past
-    /// that window is nobody's: MDK's in-memory index still keeps its route
-    /// until the session ends (mdk#896), but nothing sent under it can be
-    /// peeled any more, the epochs' exporter secrets being gone. A circle
-    /// whose epoch cannot be read is taken as `unread` says.
-    ///
-    /// # Errors
-    ///
-    /// Returns the store's error: a store that cannot say is not read as an
-    /// answer either way.
-    async fn other_circle_with_routing_id(
-        &self,
-        routing_id: &[u8; 32],
-        mls_group_id: &GroupId,
-        unread: UnreadEpoch,
-    ) -> Result<Option<GroupId>> {
-        for (holder, until_epoch) in self.storage.routing_id_holders(routing_id, mls_group_id)? {
-            let Some(until_epoch) = until_epoch else {
-                return Ok(Some(holder));
-            };
-            let stands = match self.session.epoch(&holder).await {
-                Ok(epoch) => until_epoch >= epoch.saturating_sub(routing_retained_epochs()),
-                Err(e) if unread == UnreadEpoch::Errs => return Err(CircleError::from_session(e)),
-                Err(_) => true,
-            };
-            if stands {
-                return Ok(Some(holder));
-            }
-        }
-        Ok(None)
-    }
-
-    /// Holds `mls_group_id` as a routing collision does
-    /// ([`ChangeNote::RoutingCollision`](crate::nostr::mls::ChangeNote::RoutingCollision)),
-    /// for a routing id MDK has given it
-    /// that the store could not check: whether another circle held the id is
-    /// not known, and the circle that would have lost its route cannot be
-    /// named here — [`Self::hold_shared`] names it at the next reconcile
-    /// that reads the store, and until then it is not held. Like a
-    /// collision's, the hold ends when the circle is left — a transient store
-    /// error costs this circle its sharing until then.
-    fn hold_unchecked(&self, mls_group_id: &GroupId) -> Result<()> {
-        self.session
-            .note_routing_collision(&[mls_group_id])
-            .map_err(CircleError::from_session)
-    }
-
     /// Follows, for every circle this device holds, the routing its engine
     /// state names and its row does not: a follow a kill between a commit
-    /// and its persist missed, or one an error stopped. First it holds every
-    /// circle the store says shares its routing id ([`Self::hold_shared`]).
-    /// Best-effort; one line says how many failed, in buckets, and names
-    /// none.
+    /// and its persist missed, or one an error stopped. Best-effort; one
+    /// line says how many failed, in buckets, and names none.
     pub async fn reconcile_routing(&self) {
         let circles = match self.storage.get_all_circles() {
             Ok(circles) => circles,
@@ -1531,11 +1608,6 @@ impl CircleManager {
             }
         };
         let mut failed = 0;
-        for circle in &circles {
-            if self.hold_shared(circle).await.is_err() {
-                failed += 1;
-            }
-        }
         for circle in circles {
             if self
                 .resync_circle_relays_from_mdk(&circle.mls_group_id)
@@ -1551,41 +1623,6 @@ impl CircleManager {
                 bucket(failed)
             );
         }
-    }
-
-    /// Holds `circle` and the other circle that names its routing id — as its
-    /// own, or as a prior routing still inside its window
-    /// ([`Self::other_circle_with_routing_id`]) — as a routing collision,
-    /// unless both are held already. What a Welcome joined under a store
-    /// error leaves is the joined circle held and the one MDK took the route
-    /// from not: this holds that one from the next reconcile on, a repair
-    /// after the fact rather than a prevention.
-    ///
-    /// # Errors
-    ///
-    /// The store's error, or the note's: nothing was held, and the next
-    /// reconcile asks again.
-    async fn hold_shared(&self, circle: &Circle) -> Result<()> {
-        let Some(other) = self
-            .other_circle_with_routing_id(
-                &circle.nostr_group_id,
-                &circle.mls_group_id,
-                UnreadEpoch::Errs,
-            )
-            .await?
-        else {
-            return Ok(());
-        };
-        if self.session.routing_collided(&circle.mls_group_id)
-            && self.session.routing_collided(&other)
-        {
-            return Ok(());
-        }
-        self.session
-            .note_routing_collision(&[&circle.mls_group_id, &other])
-            .map_err(CircleError::from_session)?;
-        log::warn!("two circles were found to share a routing id; both circles' sends are held");
-        Ok(())
     }
 
     /// The circle routed by `routing_id`: the one whose routing id it is, or
@@ -1604,10 +1641,16 @@ impl CircleManager {
             // said.
             _ => None,
         };
-        // A circle held for a routing collision is routed by nothing: MDK may
-        // give its id's traffic to the other circle, which would then be
-        // published to this one's relays or mark it caught up.
-        Ok(found.filter(|circle| !self.session.routing_collided(&circle.mls_group_id)))
+        // A circle held for a routing collision is routed by nothing: its
+        // id's traffic may be the other circle's, which would then be
+        // published to this one's relays or mark it caught up. A note that
+        // cannot be read holds it too.
+        Ok(found.filter(|circle| {
+            self.host
+                .notes()
+                .stands(&circle.mls_group_id, ChangeNote::RoutingCollision)
+                == Some(false)
+        }))
     }
 
     /// Resolves once a circle's row has moved to new relays since the last
@@ -2207,12 +2250,15 @@ impl CircleManager {
         ids
     }
 
+    // Awaited by the planes that list a circle's addresses: the signature
+    // stays.
+    #[allow(clippy::unused_async)]
     async fn prior_routings(
         &self,
         mls_group_id: &GroupId,
         written_since: Option<(i64, i64)>,
     ) -> Vec<([u8; 32], Vec<String>)> {
-        let Ok(epoch) = self.session.epoch(mls_group_id).await else {
+        let Ok(epoch) = self.host.read_groups(|groups| groups.epoch(mls_group_id)) else {
             return Vec::new();
         };
         match self.storage.prior_routings(
@@ -3635,18 +3681,20 @@ impl CircleManager {
     /// # Errors
     ///
     /// Returns an error if retrieving members fails.
+    // Awaited by the bridge and the receive planes: the signature stays.
+    #[allow(clippy::unused_async)]
     pub async fn get_members(&self, mls_group_id: &GroupId) -> Result<Vec<CircleMember>> {
-        let member_hexes = self
-            .session
-            .member_pubkeys(mls_group_id)
-            .await
+        let (member_hexes, admins) = self
+            .host
+            .read_groups(|groups| {
+                groups.member_pubkeys(mls_group_id).map(|members| {
+                    (
+                        members,
+                        groups.admin_pubkeys(mls_group_id).unwrap_or_default(),
+                    )
+                })
+            })
             .map_err(CircleError::from_session)?;
-
-        let admins = self
-            .session
-            .admin_pubkeys(mls_group_id)
-            .await
-            .unwrap_or_default();
         self.members_with_contacts(member_hexes, &admins)
     }
 
@@ -4804,66 +4852,14 @@ impl CircleManager {
         Ok(!self.pending_welcomes.is_empty() || self.storage.held_invitation_outstanding()?)
     }
 
-    /// Whether, at `now_secs`, the replacement of a `KeyPackage` a Welcome
-    /// consumed still waits for an invitation the user holds unanswered.
-    ///
-    /// Replacing a consumed package deletes its private material at the first
-    /// relay acknowledgement, and every other invitation made for that
-    /// package would die unanswered. So the maintenance tick leaves it in
-    /// place while one is held — for at most
-    /// [`CONSUMED_KEY_PACKAGE_HOLD_SECS`], counted from the first call that
-    /// found one held. The preview that makes Haven hold an invitation is
-    /// only seal-authenticated, so a stranger can cause a hold; the bound is
-    /// what stops them extending it, and an invitation that arrives later
-    /// does not move it. Nor does the clock: a start that is ahead of it ends
-    /// the hold, and a hold that has ended stays ended until the replacement
-    /// is acknowledged. Rotation, a lost bundle and the `not_after` deletion
-    /// are never held back by it.
-    ///
-    /// # Errors
-    ///
-    /// Returns a database error on failure.
-    pub fn consumed_key_package_replacement_waits(&self, now_secs: u64) -> Result<bool> {
-        if !self.held_invitations_outstanding()? {
-            return Ok(false);
-        }
-        match self.storage.consumed_hold_since()? {
-            None => {
-                self.storage.set_consumed_hold_since(Some(now_secs))?;
-                Ok(true)
-            }
-            Some(CONSUMED_HOLD_OVER) => Ok(false),
-            Some(since)
-                if now_secs
-                    .checked_sub(since)
-                    .is_some_and(|waited| waited < CONSUMED_KEY_PACKAGE_HOLD_SECS) =>
-            {
-                Ok(true)
-            }
-            // Past the bound, or the clock reads earlier than the start:
-            // counting again from "now" would let a clock set back keep the
-            // consumed key. A failed write only lets a later clock step
-            // resume the same window; it never widens it.
-            Some(_) => {
-                let _ = self
-                    .storage
-                    .set_consumed_hold_since(Some(CONSUMED_HOLD_OVER));
-                Ok(false)
-            }
-        }
-    }
-
     /// A replacement `KeyPackage` was acknowledged and promoted.
     ///
-    /// The hold it ended is over, so a later consumption starts its own. The
-    /// durable held-invitation marker goes too when nothing is held in memory
+    /// The durable held-invitation marker goes when nothing is held in memory
     /// — nothing held from before a restart can still open the superseded
     /// package — unless `replacement_consumed`: the package just promoted was
     /// itself consumed while its publish was in flight, and an invitation
     /// from before a restart may be the other one made for it.
     pub fn note_key_package_replaced(&self, replacement_consumed: bool) {
-        // A failed clear only shortens the next hold; it never lengthens one.
-        let _ = self.storage.set_consumed_hold_since(None);
         if !replacement_consumed {
             self.pending_welcomes.unmark_if_empty(|| {
                 // Nothing held before the restart can open a superseded
@@ -5096,18 +5092,18 @@ impl CircleManager {
     }
 
     /// Forgets that the circle routed by `ngid` is caught up
-    /// (`SessionManager::forget_caught_up`).
+    /// ([`SessionHost::forget_caught_up`]).
     pub(crate) fn forget_caught_up(&self, ngid: &[u8; 32]) {
         // A store that cannot say which circle is meant forgets them all.
         match self.circle_routed_by(ngid) {
-            Ok(Some(circle)) => self.session.forget_caught_up(Some(&circle.mls_group_id)),
+            Ok(Some(circle)) => self.host.forget_caught_up(Some(&circle.mls_group_id)),
             Ok(None) => {}
-            Err(_) => self.session.forget_caught_up(None),
+            Err(_) => self.host.forget_caught_up(None),
         }
     }
 
     /// Records the circle routed by `ngid` as caught up in this session
-    /// (`SessionManager::mark_caught_up`) — unless another routing id of
+    /// ([`SessionHost::mark_caught_up`]) — unless another routing id of
     /// the circle's is still owed its end of stored events
     /// (`awaits_eose`, by hex): a commit sealed under a prior id by a member
     /// that had not yet taken the rotation in is a branch at the circle's
@@ -5121,7 +5117,7 @@ impl CircleManager {
             .iter()
             .any(|id| id != ngid && awaits_eose(&hex::encode(id)))
         {
-            self.session.mark_caught_up(&circle.mls_group_id);
+            self.host.mark_caught_up(&circle.mls_group_id);
         }
     }
 
@@ -5653,10 +5649,10 @@ impl CircleManager {
     }
 
     /// How long each stage of this manager's session open took, to a fixed
-    /// bucket ([`SessionManager::open_timings`]).
+    /// bucket ([`SessionHost::open_timings`]).
     #[must_use]
-    pub fn session_open_timings(&self) -> crate::nostr::mls::SessionOpenBuckets {
-        self.session.open_timings()
+    pub const fn session_open_timings(&self) -> crate::nostr::mls::SessionOpenBuckets {
+        self.host.open_timings()
     }
 
     /// The circle the user last selected, as the store holds it
@@ -5858,7 +5854,11 @@ impl CircleManager {
     ///
     /// Propagates database errors.
     pub fn seed_relay_defaults_if_unseeded(&self) -> Result<bool> {
-        self.storage.seed_defaults_if_unseeded()
+        let seeded = self.storage.seed_defaults_if_unseeded()?;
+        if seeded {
+            self.refresh_own_endpoints()?;
+        }
+        Ok(seeded)
     }
 
     /// See [`CircleStorage::list_user_relays`].
@@ -5947,10 +5947,15 @@ impl CircleManager {
     /// old one. A `KeyPackage` stays what it was on every relay but the one
     /// added or removed (`edited`; every relay for a restore or a wipe). An
     /// inbox edit also forgets every gift-wrap answer, so a warning a removed
-    /// relay raised never stands for the list that replaced it.
+    /// relay raised never stands for the list that replaced it. The
+    /// session's own endpoints follow the write
+    /// ([`Self::refresh_own_endpoints`]).
     fn relay_list_edited(&self, relay_type: super::relay_prefs::RelayType, edited: Option<&str>) {
         use super::relay_prefs::RelayType;
         use crate::relay::maintenance::OwnKind;
+        if let Err(e) = self.refresh_own_endpoints() {
+            log::warn!("the account's own relays were not read: {}", e.code());
+        }
         let board = &self.own_relay_board;
         match relay_type {
             RelayType::KeyPackage => {
@@ -7098,6 +7103,1299 @@ impl DirectoryReconcile {
                 .and_then(|result| Self::for_receive_results(&[result]));
             verdict.max(implied)
         })
+    }
+}
+
+// ── The circle rows the session's send side reads and writes ────────────────
+
+impl CircleManager {
+    /// Each circle's roster once `events` are applied: the session's
+    /// snapshot of it, plus every member the batch adds and less every one it
+    /// removes, so a removal and that member's location in one batch are
+    /// judged together. Only the circles the batch carries a message for;
+    /// `None` for a roster that cannot be read, which declines nothing
+    /// (Security Rule 12).
+    fn rosters_after(&self, events: &[GroupEvent]) -> HashMap<GroupId, Option<HashSet<String>>> {
+        let mut rosters: HashMap<GroupId, Option<HashSet<String>>> =
+            self.host.read_groups(|groups| {
+                events
+                    .iter()
+                    .filter_map(|event| match event {
+                        GroupEvent::MessageReceived { group_id, .. } => Some(group_id),
+                        _ => None,
+                    })
+                    .map(|group| {
+                        let roster = groups.member_pubkeys(group).ok();
+                        (group.clone(), roster.map(HashSet::from_iter))
+                    })
+                    .collect()
+            });
+        let hex = |member: &MemberId| hex::encode(member.as_slice());
+        for event in events {
+            match event {
+                GroupEvent::GroupStateChanged {
+                    group_id, change, ..
+                } => {
+                    let Some(Some(roster)) = rosters.get_mut(group_id) else {
+                        continue;
+                    };
+                    match change {
+                        GroupStateChange::MemberAdded { member } => {
+                            roster.insert(hex(member));
+                        }
+                        GroupStateChange::MemberRemoved { member }
+                        | GroupStateChange::MemberLeft { member } => {
+                            roster.remove(&hex(member));
+                        }
+                        _ => {}
+                    }
+                }
+                GroupEvent::GroupMemberLeavesRemoved {
+                    group_id,
+                    departed_members,
+                    ..
+                } => {
+                    if let Some(Some(roster)) = rosters.get_mut(group_id) {
+                        for member in departed_members {
+                            roster.remove(&hex(member));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        rosters
+    }
+
+    /// Stores the peer location `event` carries, if it carries one this
+    /// device keeps. Whether its sender is still on the circle's roster:
+    /// `false` stores nothing, and the caller hands nothing of it on.
+    fn persist_location(
+        &self,
+        event: &GroupEvent,
+        own_hex: &str,
+        rosters: &HashMap<GroupId, Option<HashSet<String>>>,
+    ) -> bool {
+        let Some(LocationMessageResult::Location {
+            sender_pubkey,
+            content,
+            group_id,
+            ..
+        }) = crate::nostr::mls::location_result_from_event(event)
+        else {
+            return true;
+        };
+        if rosters
+            .get(&group_id)
+            .and_then(Option::as_ref)
+            .is_some_and(|roster| !roster.contains(&sender_pubkey))
+        {
+            return false;
+        }
+        if sender_pubkey == own_hex {
+            return true;
+        }
+        let Some(nostr_group_id) = self.nostr_group_id_for(&group_id) else {
+            return true;
+        };
+        let Ok(msg) = serde_json::from_str::<LocationMessage>(&content) else {
+            return true;
+        };
+        let row = super::LastKnownLocation {
+            nostr_group_id,
+            sender_pubkey,
+            latitude: msg.latitude,
+            longitude: msg.longitude,
+            geohash: msg.geohash,
+            display_name: msg.display_name,
+            timestamp: msg.timestamp.timestamp(),
+            expires_at: msg.expires_at.timestamp(),
+            purge_after: 0, // recomputed authoritatively by upsert
+            updated_at: chrono::Utc::now().timestamp(),
+        };
+        if let Err(e) = self.upsert_last_known_location(&row) {
+            log::warn!("a peer location was not stored: {}", e.code());
+        }
+        true
+    }
+}
+
+impl CircleRows for CircleManager {
+    fn persist(&self, events: &[GroupEvent]) -> Vec<LocationMessageResult> {
+        let own_hex = self.host.identity_pubkey().to_hex();
+        let rosters = self.rosters_after(events);
+        events
+            .iter()
+            // One roster decision for both halves: a fix that is not stored
+            // is not handed on either, or the caller's side would store it.
+            .filter(|event| self.persist_location(event, &own_hex, &rosters))
+            .filter_map(crate::nostr::mls::location_result_from_event)
+            .collect()
+    }
+
+    fn leave_asked_at(&self, group: &GroupId) -> std::result::Result<Option<u64>, RowsUnread> {
+        let asked = self
+            .storage
+            .leave_intent_at(group)
+            .map_err(|_| RowsUnread)?;
+        // An instant before the epoch is one no clock that asked could have
+        // read: it counts as the epoch, whose bound is long past.
+        Ok(asked.map(|secs| secs.max(0).unsigned_abs().saturating_mul(1_000)))
+    }
+
+    fn mark_leave(&self, group: &GroupId, at_ms: u64) -> std::result::Result<(), RowsUnread> {
+        let at_secs = i64::try_from(at_ms / 1_000).unwrap_or(i64::MAX);
+        self.storage
+            .mark_leave_intent(group, at_secs)
+            .map_err(|_| RowsUnread)
+    }
+
+    fn end_leave(&self, group: &GroupId) -> std::result::Result<(), RowsUnread> {
+        self.storage
+            .delete_left_circle(group, true)
+            .map_err(|_| RowsUnread)?;
+        // Every routing id the circle held is now no one's: the session's
+        // follow stops listening for each.
+        self.wake_routing_follow();
+        Ok(())
+    }
+
+    fn routing_claims(&self) -> std::result::Result<Vec<RoutingClaim>, RowsUnread> {
+        let rows = self.storage.routing_id_rows().map_err(|_| RowsUnread)?;
+        Ok(self
+            .host
+            .read_groups(|groups| claims_of(rows, |group| groups.epoch(group).ok())))
+    }
+}
+
+/// The routing ids `rows` hold: each circle's own (no epoch beside it), and
+/// each a prior routing of it used while an epoch that used it is retained
+/// (`app-components/nostr-routing-v1.md` 56-62). A circle that has ended on
+/// this device claims like any other while its rows are kept: two circles
+/// that shared an id stay held until each is left, whichever ended first. A
+/// circle whose epoch cannot be read holds every id it ever named: the
+/// window cannot be placed, and an id read as free could be given to
+/// another circle.
+fn claims_of(
+    rows: Vec<super::storage_commit_notes::RoutingIdRow>,
+    epoch_of: impl Fn(&GroupId) -> Option<u64>,
+) -> Vec<RoutingClaim> {
+    let retained = routing_retained_epochs();
+    rows.into_iter()
+        .filter(|(group, _, until_epoch)| {
+            until_epoch.is_none_or(|until_epoch| {
+                epoch_of(group).is_none_or(|epoch| until_epoch >= epoch.saturating_sub(retained))
+            })
+        })
+        .map(|(group_id, routing_id, _)| RoutingClaim {
+            group_id,
+            routing_id,
+        })
+        .collect()
+}
+
+// ── The spine's tests: the open, the session reads, the circle rows ─────────
+//
+// A module of its own, outside `mod tests` below.
+#[cfg(test)]
+mod spine_tests {
+    use futures::FutureExt as _;
+    use marmot_session::TransportRoutingPolicy as _;
+
+    use super::*;
+    use crate::circle::relay_prefs::RelayType;
+    use crate::circle::storage::PriorRouting;
+    use crate::circle::types::CircleType;
+    use crate::nostr::mls::host_tests::circle_request_at;
+    use crate::nostr::mls::{ready_to_publish, StorageConfig, TestOpening, UpgradeMarker};
+    use crate::relay::scripted_relay::ScriptedRelay;
+
+    const ROUTING: [u8; 32] = [0x5b; 32];
+
+    fn opened_in(dir: &tempfile::TempDir, keys: &Keys) -> CircleManager {
+        CircleManager::new_unencrypted(dir.path(), keys).expect("the manager opens")
+    }
+
+    fn opened() -> (CircleManager, Keys, tempfile::TempDir) {
+        let dir = tempfile::TempDir::new().expect("a directory");
+        let keys = Keys::generate();
+        let manager = opened_in(&dir, &keys);
+        (manager, keys, dir)
+    }
+
+    /// The circle store of `dir`, as a process that is not running holds it.
+    fn store_of(dir: &tempfile::TempDir) -> CircleStorage {
+        CircleStorage::new(&dir.path().join(CIRCLES_DB_FILENAME), None).expect("the store opens")
+    }
+
+    fn row(manager: &CircleManager, group: &GroupId, routing_id: [u8; 32]) {
+        manager
+            .storage
+            .save_circle(&Circle {
+                mls_group_id: group.clone(),
+                nostr_group_id: routing_id,
+                display_name: "Test".to_string(),
+                circle_type: CircleType::LocationSharing,
+                relays: Vec::new(),
+                created_at: 1,
+                updated_at: 1,
+            })
+            .expect("the row is kept");
+        manager
+            .storage
+            .save_membership(&CircleMembership {
+                mls_group_id: group.clone(),
+                status: MembershipStatus::Accepted,
+                inviter_pubkey: None,
+                invited_at: 1,
+                responded_at: None,
+            })
+            .expect("the membership is kept");
+    }
+
+    /// A circle the session holds, founded on `relay`, with its row.
+    async fn founded(manager: &CircleManager, relay: &ScriptedRelay) -> GroupId {
+        let on = [TransportEndpoint(relay.url().to_owned())];
+        let request = circle_request_at(ROUTING, &on, vec![]);
+        let (group, _unread) = manager
+            .host()
+            .drive()
+            .await
+            .expect("a hold")
+            .create_group(request)
+            .await
+            .unwrap_or_else(|_| panic!("the circle is created"));
+        row(manager, &group, ROUTING);
+        group
+    }
+
+    /// A row no session group stands behind: its roster and epoch cannot be
+    /// read.
+    fn unread_circle(manager: &CircleManager, routing_id: [u8; 32]) -> GroupId {
+        let group = GroupId::from_slice(&routing_id);
+        row(manager, &group, routing_id);
+        group
+    }
+
+    fn member(byte: u8) -> MemberId {
+        MemberId::new(vec![byte; 32])
+    }
+
+    fn location_from(group: &GroupId, sender: &MemberId, message: u8) -> GroupEvent {
+        let fix = serde_json::to_string(&LocationMessage::new(48.2, 16.3)).expect("a fix");
+        let inner = serde_json::json!({
+            "kind": crate::nostr::KIND_LOCATION_UPDATE,
+            "content": fix,
+        });
+        GroupEvent::MessageReceived {
+            group_id: group.clone(),
+            message_id: crate::nostr::mls::types::MessageId::new(vec![message; 32]),
+            sender: sender.clone(),
+            sender_leaf_index: None,
+            epoch: cgka_traits::types::EpochId(0),
+            payload: inner.to_string().into_bytes(),
+            retention: None,
+            authority: None,
+            encrypted_media_secret: None,
+        }
+    }
+
+    fn roster_change(group: &GroupId, change: GroupStateChange) -> GroupEvent {
+        GroupEvent::GroupStateChanged {
+            group_id: group.clone(),
+            epoch: cgka_traits::types::EpochId(1),
+            actor: None,
+            change,
+            origin_commit_id: None,
+        }
+    }
+
+    /// The senders whose fix is stored under `routing_id`.
+    fn stored_senders(manager: &CircleManager, routing_id: &[u8; 32]) -> Vec<String> {
+        let mut senders: Vec<String> = manager
+            .snapshot_last_known_for_circle(routing_id, chrono::Utc::now().timestamp())
+            .expect("the rows are read")
+            .into_iter()
+            .map(|row| row.sender_pubkey)
+            .collect();
+        senders.sort();
+        senders
+    }
+
+    fn locations(results: &[LocationMessageResult]) -> Vec<String> {
+        results
+            .iter()
+            .filter_map(|result| match result {
+                LocationMessageResult::Location { sender_pubkey, .. } => {
+                    Some(sender_pubkey.clone())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn poison(storage: &Arc<CircleStorage>) {
+        let storage = Arc::clone(storage);
+        let _ = std::thread::spawn(move || {
+            let _held = storage.conn().lock();
+            panic!("the test poisons the store's lock");
+        })
+        .join();
+    }
+
+    fn claimed(claims: &[RoutingClaim]) -> Vec<(Vec<u8>, [u8; 32])> {
+        let mut claimed: Vec<_> = claims
+            .iter()
+            .map(|claim| (claim.group_id.as_slice().to_vec(), claim.routing_id))
+            .collect();
+        claimed.sort();
+        claimed
+    }
+
+    fn own_endpoints(manager: &CircleManager) -> (Vec<String>, Vec<String>) {
+        let routing = manager.host().routing();
+        let urls = |endpoints: Vec<TransportEndpoint>| {
+            endpoints.into_iter().map(|endpoint| endpoint.0).collect()
+        };
+        (
+            urls(routing.local_inbox_endpoints()),
+            urls(routing.key_package_endpoints()),
+        )
+    }
+
+    fn stored(manager: &CircleManager, relay_type: RelayType) -> Vec<String> {
+        manager.list_user_relays(relay_type).expect("the list")
+    }
+
+    // ── The open ─────────────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn the_retired_key_package_hold_row_is_deleted_at_open() {
+        const RETIRED: &str = "kp_consumed_hold_since_v1";
+        let dir = tempfile::TempDir::new().expect("a directory");
+        let held = |storage: &CircleStorage| -> i64 {
+            storage
+                .conn()
+                .lock()
+                .expect("the store's lock")
+                .query_row(
+                    "SELECT COUNT(*) FROM user_settings WHERE key = ?1",
+                    [RETIRED],
+                    |row| row.get(0),
+                )
+                .expect("counted")
+        };
+        let before = store_of(&dir);
+        before
+            .conn()
+            .lock()
+            .expect("the store's lock")
+            .execute(
+                "INSERT INTO user_settings (key, value) VALUES (?1, '1700000000')",
+                [RETIRED],
+            )
+            .expect("an earlier build's row");
+        assert_eq!(held(&before), 1, "premise: the row is there");
+        drop(before);
+
+        let manager = opened_in(&dir, &Keys::generate());
+
+        assert_eq!(held(&manager.storage), 0);
+    }
+
+    /// Security Rule 14: a second manager over the same store is refused
+    /// while the first lives, in the fixed sentence a busy session has
+    /// always had, and opens once the first is gone.
+    #[tokio::test]
+    async fn a_second_manager_on_the_same_store_is_refused_as_a_held_session() {
+        let (first, keys, dir) = opened();
+
+        let Err(refused) = CircleManager::new_unencrypted(dir.path(), &keys) else {
+            panic!("a second session was opened on a held store");
+        };
+
+        let CircleError::Mls(said) = &refused else {
+            panic!("a held store was not refused as a session error");
+        };
+        assert!(said.contains(crate::nostr::mls::storage::SESSION_BUSY_MARKER));
+        drop(first);
+        let _second = opened_in(&dir, &keys);
+    }
+
+    /// A store another session holds is told apart from every other failed
+    /// open, and no cause's sentence carries anything of the store.
+    #[test]
+    fn a_held_store_is_the_only_failed_open_told_as_a_busy_session() {
+        let busy = crate::nostr::mls::storage::SESSION_BUSY_MARKER;
+        let said = |cause| match open_refused(cause) {
+            CircleError::Mls(said) => said,
+            _ => panic!("a failed open was not a session error"),
+        };
+
+        assert!(said(OpenError::SessionHeld).contains(busy));
+        for cause in [
+            OpenError::StoreUnreadable,
+            OpenError::Engine,
+            OpenError::Keyring,
+        ] {
+            assert!(!said(cause).is_empty());
+            assert!(!said(cause).contains(busy));
+        }
+        assert_ne!(said(OpenError::Engine), said(OpenError::StoreUnreadable));
+        assert_eq!(said(OpenError::Keyring), "Storage error");
+    }
+
+    /// The session's upgrade marker is the circle store's: the first open
+    /// writes it there, and the next reads it and is handed its holds.
+    #[tokio::test]
+    async fn the_sessions_upgrade_marker_is_kept_in_the_circle_store() {
+        let dir = tempfile::TempDir::new().expect("a directory");
+        let keys = Keys::generate();
+        assert_eq!(store_of(&dir).upgraded(), Some(false), "premise: unmarked");
+
+        let first = opened_in(&dir, &keys);
+        assert_eq!(first.storage.upgraded(), Some(true));
+        assert_eq!(first.host().session_held(), None);
+        drop(first);
+
+        let again = opened_in(&dir, &keys);
+        assert_eq!(again.storage.upgraded(), Some(true));
+        assert_eq!(again.host().session_held(), None);
+        assert!(again.host().drive().await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn old_welcome_route_rows_are_purged_once_at_open() {
+        let dir = tempfile::TempDir::new().expect("a directory");
+        let keys = Keys::generate();
+        let group = GroupId::from_slice(&[7; 32]);
+        let invited = "invited";
+        let route = ["wss://inbox.example".to_owned()];
+        let kept = |storage: &CircleStorage| -> i64 {
+            storage
+                .conn()
+                .lock()
+                .expect("the store's lock")
+                .query_row("SELECT COUNT(*) FROM welcome_routes", [], |row| row.get(0))
+                .expect("counted")
+        };
+        let before = store_of(&dir);
+        assert!(before.keep_welcome_route(&group, invited, &route, None));
+        assert_eq!(kept(&before), 1, "premise: an earlier version's row");
+        drop(before);
+
+        let manager = opened_in(&dir, &keys);
+        assert_eq!(kept(&manager.storage), 0);
+
+        // Once: a row written after the purge is not this purge's to delete.
+        assert!(manager
+            .storage
+            .keep_welcome_route(&group, invited, &route, None));
+        drop(manager);
+        assert_eq!(kept(&opened_in(&dir, &keys).storage), 1);
+    }
+
+    #[tokio::test]
+    async fn the_managers_open_timings_are_its_sessions() {
+        let (manager, _keys, _dir) = opened();
+
+        assert_eq!(
+            manager.session_open_timings(),
+            manager.host().open_timings()
+        );
+    }
+
+    // ── The account's own endpoints ──────────────────────────────────────────
+
+    #[tokio::test]
+    async fn the_key_package_endpoints_are_the_stored_nip65_list_after_open() {
+        let dir = tempfile::TempDir::new().expect("a directory");
+        let keys = Keys::generate();
+        let first = opened_in(&dir, &keys);
+        first
+            .add_user_relay("wss://packages.example", RelayType::KeyPackage)
+            .expect("added");
+        first
+            .add_user_relay("wss://inbox.example", RelayType::Inbox)
+            .expect("added");
+        drop(first);
+
+        let manager = opened_in(&dir, &keys);
+
+        let (inbox, key_package) = own_endpoints(&manager);
+        assert_eq!(key_package, stored(&manager, RelayType::KeyPackage));
+        assert_eq!(inbox, stored(&manager, RelayType::Inbox));
+        assert!(key_package
+            .iter()
+            .any(|relay| relay.contains("packages.example")));
+        assert!(inbox.iter().any(|relay| relay.contains("inbox.example")));
+        assert!(!key_package
+            .iter()
+            .any(|relay| relay.contains("inbox.example")));
+    }
+
+    #[tokio::test]
+    async fn an_own_list_write_moves_the_endpoints() {
+        let (manager, _keys, _dir) = opened();
+        let agree = |after: &str| {
+            let (inbox, key_package) = own_endpoints(&manager);
+            assert_eq!(
+                key_package,
+                stored(&manager, RelayType::KeyPackage),
+                "{after}"
+            );
+            assert_eq!(inbox, stored(&manager, RelayType::Inbox), "{after}");
+        };
+
+        manager.seed_relay_defaults_if_unseeded().expect("seeded");
+        agree("a seed");
+        assert!(
+            !own_endpoints(&manager).1.is_empty(),
+            "premise: a seeded list"
+        );
+
+        manager
+            .add_user_relay("wss://added.example", RelayType::KeyPackage)
+            .expect("added");
+        agree("an add");
+        assert!(own_endpoints(&manager)
+            .1
+            .iter()
+            .any(|relay| relay.contains("added.example")));
+
+        manager
+            .remove_user_relay("wss://added.example", RelayType::KeyPackage)
+            .expect("removed");
+        agree("a removal");
+        assert!(!own_endpoints(&manager)
+            .1
+            .iter()
+            .any(|relay| relay.contains("added.example")));
+
+        manager
+            .add_user_relay("wss://inbox-added.example", RelayType::Inbox)
+            .expect("added");
+        agree("an inbox add");
+        manager
+            .wipe_and_reset_relay_defaults_for(RelayType::Inbox)
+            .expect("wiped");
+        agree("a wipe");
+        assert!(!own_endpoints(&manager)
+            .0
+            .iter()
+            .any(|relay| relay.contains("inbox-added")));
+        manager
+            .restore_relay_defaults_for(RelayType::KeyPackage)
+            .expect("restored");
+        agree("a restore");
+    }
+
+    #[tokio::test]
+    async fn an_undialable_own_relay_is_not_an_endpoint() {
+        let (manager, _keys, _dir) = opened();
+        manager
+            .add_user_relay("wss://dialable.example", RelayType::KeyPackage)
+            .expect("added");
+        // A row no current write path would make: plain `ws` to a public host.
+        manager
+            .storage
+            .conn()
+            .lock()
+            .expect("the store's lock")
+            .execute(
+                "UPDATE user_relays SET url = 'ws://plain.example' WHERE url LIKE '%dialable%'",
+                [],
+            )
+            .expect("the row is rewritten");
+        manager
+            .add_user_relay("wss://dialable.example", RelayType::KeyPackage)
+            .expect("added");
+        assert!(
+            stored(&manager, RelayType::KeyPackage)
+                .iter()
+                .any(|relay| relay.starts_with("ws://plain.example")),
+            "premise: the stored list names it"
+        );
+
+        manager.refresh_own_endpoints().expect("the lists are read");
+
+        let (_, key_package) = own_endpoints(&manager);
+        assert!(key_package
+            .iter()
+            .any(|relay| relay.contains("dialable.example")));
+        assert!(!key_package
+            .iter()
+            .any(|relay| relay.contains("plain.example")));
+        // What the session is told, before its own read filters it again.
+        let (_, told) = stored_own_endpoints(&manager.storage).expect("the lists are read");
+        assert!(told
+            .iter()
+            .any(|relay| relay.0.contains("dialable.example")));
+        assert!(!told.iter().any(|relay| relay.0.contains("plain.example")));
+    }
+
+    /// A list that cannot be read names no relay: nothing stays published
+    /// to one the user has since removed.
+    #[tokio::test]
+    async fn own_lists_that_cannot_be_read_leave_no_endpoint() {
+        let (manager, _keys, _dir) = opened();
+        manager
+            .add_user_relay("wss://packages.example", RelayType::KeyPackage)
+            .expect("added");
+        assert!(
+            !own_endpoints(&manager).1.is_empty(),
+            "premise: an endpoint"
+        );
+        poison(&manager.storage);
+
+        assert!(manager.refresh_own_endpoints().is_err());
+
+        assert_eq!(own_endpoints(&manager), (Vec::new(), Vec::new()));
+    }
+
+    /// The session sends on the pool its owner holds: a `KeyPackage` goes to
+    /// the stored own relay, and once the held pool is shut down the session
+    /// reaches no relay.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_session_transport_client_is_the_drive_pool() {
+        let dir = tempfile::TempDir::new().expect("a directory");
+        let relays = Arc::new(RelayManager::new());
+        let manager = CircleManager::new_with_relays_for_test(
+            dir.path(),
+            &Keys::generate(),
+            Arc::clone(&relays),
+            Arc::default(),
+        )
+        .expect("the manager opens");
+        assert!(Arc::ptr_eq(&manager.drive_pool(), &relays));
+        let relay = ScriptedRelay::start();
+        manager
+            .add_user_relay(relay.url(), RelayType::KeyPackage)
+            .expect("the own relay is stored");
+
+        let mut drive = manager.host().drive().await.expect("a hold");
+        let _pass = ready_to_publish(&drive);
+        drive
+            .publish_fresh_key_package()
+            .await
+            .unwrap_or_else(|_| panic!("the KeyPackage is published"));
+        let took = relay.published().len();
+        assert_eq!(took, 1, "the stored own relay took the KeyPackage");
+
+        relays.publish_client().shutdown().await;
+        let _unsent = drive.publish_fresh_key_package().await;
+        drop(drive);
+
+        assert_eq!(relay.published().len(), took);
+    }
+
+    /// Only a pass that replaced the `KeyPackage` ends the wait for the
+    /// invitations held from before a restart, and it is told once.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pass_that_replaced_the_key_package_ends_the_wait_for_held_invitations() {
+        let (manager, _keys, _dir) = opened();
+        let relay = ScriptedRelay::start();
+        manager
+            .add_user_relay(relay.url(), RelayType::KeyPackage)
+            .expect("the own relay is stored");
+        let wait = |held: bool| {
+            manager
+                .storage
+                .set_held_invitation_outstanding(held)
+                .expect("the marker is written");
+        };
+        let waiting = || manager.held_invitations_outstanding().expect("read");
+        wait(true);
+
+        manager.after_maintenance().await;
+        assert!(waiting(), "no pass replaced anything");
+
+        let mut drive = manager.host().drive().await.expect("a hold");
+        drop(ready_to_publish(&drive));
+        let ran = drive.run_maintenance(manager.receive_state()).await;
+        drop(drive);
+        assert!(ran.is_ok());
+        assert_eq!(relay.published().len(), 1, "premise: a first KeyPackage");
+        manager.after_maintenance().await;
+        assert!(!waiting());
+
+        wait(true);
+        manager.after_maintenance().await;
+        assert!(waiting(), "one replacement ends one wait");
+    }
+
+    // ── Reads for the screen ─────────────────────────────────────────────────
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn ui_reads_do_not_wait_for_a_hold() {
+        let (manager, keys, _dir) = opened();
+        let relay = ScriptedRelay::start();
+        let group = founded(&manager, &relay).await;
+        let own_hex = keys.public_key().to_hex();
+
+        let hold = manager.host().drive().await.expect("a hold");
+
+        let circles = manager
+            .get_circles()
+            .now_or_never()
+            .expect("the list waited for the hold")
+            .expect("the list");
+        assert_eq!(circles.len(), 1);
+        assert_eq!(circles[0].engine_state, CircleEngineState::Live);
+        assert_eq!(circles[0].members.len(), 1);
+        let circle = manager
+            .get_circle(&group)
+            .now_or_never()
+            .expect("the circle waited for the hold")
+            .expect("the circle")
+            .expect("held");
+        assert_eq!(circle.members[0].pubkey, own_hex);
+        assert!(circle.members[0].is_admin);
+        let members = manager.get_members(&group).now_or_never();
+        assert_eq!(members.expect("waited").expect("members").len(), 1);
+        assert!(manager
+            .group_epoch(&group)
+            .now_or_never()
+            .expect("waited")
+            .is_ok());
+        assert!(manager
+            .still_a_member(&group, &own_hex)
+            .now_or_never()
+            .expect("waited")
+            .expect("read"));
+        assert_eq!(
+            manager.engine_state(&group).now_or_never(),
+            Some(CircleEngineState::Live)
+        );
+        assert_eq!(manager.disbanded_by(&group).now_or_never(), Some(None));
+        assert_eq!(
+            manager
+                .outgoing_location_expiry_secs(&group)
+                .now_or_never()
+                .expect("waited")
+                .expect("read"),
+            228
+        );
+        let plan = manager
+            .plan_leave(&group, &keys.public_key())
+            .now_or_never()
+            .expect("waited")
+            .expect("a plan");
+        assert!(matches!(plan, LeavePlan::Abandon));
+        assert!(!manager.routing_claims().unwrap_or_default().is_empty());
+        drop(hold);
+    }
+
+    /// What the session does not hold is told as it always was: no circle,
+    /// no member, and a leave that only removes the row.
+    #[tokio::test]
+    async fn a_circle_the_session_does_not_hold_reads_as_not_found() {
+        let (manager, keys, _dir) = opened();
+        let group = unread_circle(&manager, ROUTING);
+
+        assert!(matches!(
+            manager.group_epoch(&group).await,
+            Err(CircleError::NotFound(_))
+        ));
+        assert!(matches!(
+            manager.outgoing_location_expiry_secs(&group).await,
+            Err(CircleError::NotFound(_))
+        ));
+        assert_eq!(
+            manager
+                .still_a_member(&group, &keys.public_key().to_hex())
+                .await
+                .ok(),
+            Some(false)
+        );
+        assert!(manager.get_members(&group).await.is_err());
+        assert_eq!(manager.disbanded_by(&group).await, None);
+        assert_eq!(manager.engine_state(&group).await, CircleEngineState::Live);
+        assert!(matches!(
+            manager.plan_leave(&group, &keys.public_key()).await,
+            Ok(LeavePlan::OrphanLocalOnly)
+        ));
+        let listed = manager.get_circles().await.expect("the list");
+        assert_eq!(listed.len(), 1, "one circle never fails the list");
+        assert!(listed[0].members.is_empty());
+    }
+
+    // ── The session-held card ────────────────────────────────────────────────
+
+    /// A marker that can neither be read nor written: the open's pass over
+    /// the store stays unfinished, and the session hands out no hold.
+    struct Unmarked;
+
+    impl UpgradeMarker for Unmarked {
+        fn upgraded(&self) -> Option<bool> {
+            None
+        }
+
+        fn mark_upgraded(&self) -> bool {
+            false
+        }
+    }
+
+    #[tokio::test]
+    async fn a_held_session_shows_a_card_for_every_circle_without_a_hold() {
+        let dir = tempfile::TempDir::new().expect("a directory");
+        let keys = Keys::generate();
+        let storage = Arc::new(store_of(&dir));
+        let relays = Arc::new(RelayManager::new());
+        let host = SessionHost::open_for_test(TestOpening {
+            db_path: StorageConfig::new(dir.path()).database_path(),
+            key: StorageConfig::test_sqlcipher_key().expect("the test key"),
+            keys: &keys,
+            client: relays.publish_client().clone(),
+            latch: Arc::default(),
+            notes: storage.clone(),
+            marker: Arc::new(Unmarked),
+            wall: Arc::new(marmot_session::SystemWallClock),
+            uptime: Arc::new(marmot_session::SystemMonotonicClock::default()),
+            entropy: Arc::new(marmot_session::OsEntropy),
+            convergence: None,
+        })
+        .unwrap_or_else(|_| panic!("a pass that did not finish does not fail the open"));
+        let manager = CircleManager::over(dir.path(), &keys, storage, relays, host);
+        assert!(manager.host().session_held().is_some(), "premise: no hold");
+        let circles = [
+            unread_circle(&manager, [1; 32]),
+            unread_circle(&manager, [2; 32]),
+        ];
+
+        // With the session's lock taken: the card waits for nothing.
+        let lock = manager.host().reading().await;
+        for circle in &circles {
+            for mode in [DriveMode::Full, DriveMode::FinishOnly] {
+                let card = manager
+                    .circle_recovery(circle, mode)
+                    .now_or_never()
+                    .expect("the card waited for the session")
+                    .expect("a card");
+                assert_eq!(card, Some(RecoveryCause::Quarantined));
+            }
+        }
+        drop(lock);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_session_that_hands_out_holds_reads_each_circles_own_card() {
+        let (manager, _keys, _dir) = opened();
+        let relay = ScriptedRelay::start();
+        let group = founded(&manager, &relay).await;
+        assert_eq!(
+            manager.host().session_held(),
+            None,
+            "premise: holds are had"
+        );
+
+        let live = manager.circle_recovery(&group, DriveMode::Full).await;
+        let unknown = manager
+            .circle_recovery(&GroupId::from_slice(&[9; 32]), DriveMode::Full)
+            .await;
+
+        assert_eq!(live.expect("a card"), None);
+        assert!(matches!(unknown, Err(CircleError::NotFound(_))));
+    }
+
+    // ── The circle rows ──────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn a_leave_asked_twice_keeps_the_earlier_instant() {
+        let (manager, _keys, _dir) = opened();
+        let rows: &dyn CircleRows = &manager;
+        let (leaving, staying) = (GroupId::from_slice(&[1; 32]), GroupId::from_slice(&[2; 32]));
+        assert!(matches!(rows.leave_asked_at(&leaving), Ok(None)));
+
+        assert!(rows.mark_leave(&leaving, 5_000).is_ok());
+        assert!(rows.mark_leave(&leaving, 9_000).is_ok());
+
+        assert!(matches!(rows.leave_asked_at(&leaving), Ok(Some(5_000))));
+        assert!(matches!(rows.leave_asked_at(&staying), Ok(None)));
+    }
+
+    #[tokio::test]
+    async fn ending_a_leave_puts_the_circle_on_the_durable_forget_list() {
+        let dir = tempfile::TempDir::new().expect("a directory");
+        let manager = opened_in(&dir, &Keys::generate());
+        let (leaving, staying) = (
+            unread_circle(&manager, [1; 32]),
+            unread_circle(&manager, [2; 32]),
+        );
+        let rows: &dyn CircleRows = &manager;
+        assert!(rows.mark_leave(&leaving, 5_000).is_ok());
+
+        assert!(rows.end_leave(&leaving).is_ok());
+
+        assert!(manager
+            .storage
+            .get_circle(&leaving)
+            .expect("read")
+            .is_none());
+        assert!(manager
+            .storage
+            .get_circle(&staying)
+            .expect("read")
+            .is_some());
+        assert!(matches!(rows.leave_asked_at(&leaving), Ok(None)));
+        // The session's follow is woken: the left circle's ids are no one's.
+        assert!(manager.routing_moved().now_or_never().is_some());
+        drop(manager);
+        assert_eq!(store_of(&dir).left_groups().expect("the list"), [leaving]);
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_store_answers_rows_unread_for_every_predicate() {
+        let (manager, _keys, _dir) = opened();
+        let group = unread_circle(&manager, ROUTING);
+        let rows: &dyn CircleRows = &manager;
+        assert!(rows.mark_leave(&group, 5_000).is_ok());
+        assert!(rows.routing_claims().is_ok(), "premise: a store that reads");
+        poison(&manager.storage);
+
+        assert!(rows.leave_asked_at(&group).is_err());
+        assert!(rows.mark_leave(&group, 6_000).is_err());
+        assert!(rows.end_leave(&group).is_err());
+        assert!(rows.routing_claims().is_err());
+        // Nothing is stored, and nothing but the store is consulted.
+        let peer = member(0x33);
+        assert_eq!(rows.persist(&[location_from(&group, &peer, 1)]).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn persist_writes_each_location_once() {
+        let (manager, keys, _dir) = opened();
+        let group = unread_circle(&manager, ROUTING);
+        let (peer, own) = (
+            member(0x33),
+            MemberId::new(keys.public_key().to_bytes().to_vec()),
+        );
+        let batch = [
+            location_from(&group, &peer, 1),
+            location_from(&group, &own, 2),
+            location_from(&GroupId::from_slice(&[9; 32]), &peer, 3),
+        ];
+        let peer_hex = hex::encode(peer.as_slice());
+
+        let first = manager.persist(&batch);
+        let replayed = manager.persist(&batch);
+
+        // The peer's fix has one row; this device's own echo and a circle
+        // with no row have none.
+        assert_eq!(stored_senders(&manager, &ROUTING), [peer_hex]);
+        assert_eq!(stored_senders(&manager, &[9; 32]), Vec::<String>::new());
+        assert_eq!(locations(&first).len(), 3);
+        assert_eq!(locations(&first), locations(&replayed));
+    }
+
+    /// A fix is judged against the roster its batch leaves: a member the
+    /// batch adds is on it, one it removes is not, and a fix that is not
+    /// stored is not handed on either.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_location_is_judged_against_the_roster_its_batch_leaves() {
+        let (manager, _keys, _dir) = opened();
+        let relay = ScriptedRelay::start();
+        let group = founded(&manager, &relay).await;
+        let (stranger, joiner, leaver, departed, gone) = (
+            member(0x31),
+            member(0x32),
+            member(0x33),
+            member(0x34),
+            member(0x35),
+        );
+        let hex = |member: &MemberId| hex::encode(member.as_slice());
+
+        let batch = [
+            location_from(&group, &stranger, 1),
+            roster_change(
+                &group,
+                GroupStateChange::MemberAdded {
+                    member: joiner.clone(),
+                },
+            ),
+            location_from(&group, &joiner, 2),
+            roster_change(
+                &group,
+                GroupStateChange::MemberAdded {
+                    member: leaver.clone(),
+                },
+            ),
+            location_from(&group, &leaver, 3),
+            roster_change(
+                &group,
+                GroupStateChange::MemberLeft {
+                    member: leaver.clone(),
+                },
+            ),
+            roster_change(
+                &group,
+                GroupStateChange::MemberAdded {
+                    member: departed.clone(),
+                },
+            ),
+            location_from(&group, &departed, 4),
+            roster_change(
+                &group,
+                GroupStateChange::MemberRemoved {
+                    member: departed.clone(),
+                },
+            ),
+            roster_change(
+                &group,
+                GroupStateChange::MemberAdded {
+                    member: gone.clone(),
+                },
+            ),
+            location_from(&group, &gone, 5),
+            GroupEvent::GroupMemberLeavesRemoved {
+                group_id: group.clone(),
+                epoch: cgka_traits::types::EpochId(1),
+                leaves: Vec::new(),
+                departed_members: vec![gone.clone()],
+            },
+        ];
+        let handed = manager.persist(&batch);
+
+        assert_eq!(stored_senders(&manager, &ROUTING), [hex(&joiner)]);
+        assert_eq!(locations(&handed), [hex(&joiner)]);
+        // What is not a location is handed on whatever the roster says.
+        let others = batch
+            .iter()
+            .filter(|event| !matches!(event, GroupEvent::MessageReceived { .. }))
+            .filter_map(crate::nostr::mls::location_result_from_event)
+            .count();
+        assert!(others > 0, "premise: the batch holds more than fixes");
+        assert_eq!(handed.len(), others + 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_routing_claims_are_each_rows_own_id_and_its_prior_ids() {
+        let (manager, _keys, _dir) = opened();
+        let relay = ScriptedRelay::start();
+        let live = founded(&manager, &relay).await;
+        let set_aside = unread_circle(&manager, [0x21; 32]);
+        let prior = |id: u8, until_epoch| PriorRouting {
+            nostr_group_id: [id; 32],
+            relays: &[],
+            until_epoch,
+            oldest_kept: 0,
+            written_at: 1,
+        };
+        manager
+            .storage
+            .keep_prior_routing(&live, &prior(0x11, 0))
+            .expect("kept");
+        manager
+            .storage
+            .keep_prior_routing(&set_aside, &prior(0x22, 0))
+            .expect("kept");
+
+        let claims = manager
+            .routing_claims()
+            .unwrap_or_else(|_| panic!("the rows are read"));
+
+        let of = |group: &GroupId| group.as_slice().to_vec();
+        let mut expected = vec![
+            (of(&live), ROUTING),
+            (of(&live), [0x11; 32]),
+            (of(&set_aside), [0x21; 32]),
+            (of(&set_aside), [0x22; 32]),
+        ];
+        expected.sort();
+        assert_eq!(claimed(&claims), expected);
+    }
+
+    /// A circle that has ended on this device, and one the session set aside
+    /// at its open, are read as such, and each still claims every routing id
+    /// its rows name.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_ended_circle_is_read_as_ended_and_still_claims_its_routing_ids() {
+        use crate::nostr::mls::storage::{
+            delete_openmls_group_state_for_test, mark_group_removed_for_test,
+            openmls_group_keys_for_test, set_group_unrecoverable_for_test,
+        };
+        let dir = tempfile::TempDir::new().expect("a directory");
+        let keys = Keys::generate();
+        let manager = opened_in(&dir, &keys);
+        let relay = ScriptedRelay::start();
+        let group = founded(&manager, &relay).await;
+        manager
+            .storage
+            .keep_prior_routing(
+                &group,
+                &PriorRouting {
+                    nostr_group_id: [0x11; 32],
+                    relays: &[],
+                    until_epoch: 0,
+                    oldest_kept: 0,
+                    written_at: 1,
+                },
+            )
+            .expect("kept");
+        let of = group.as_slice().to_vec();
+        let both = [(of.clone(), [0x11; 32]), (of, ROUTING)];
+        let claims = |manager: &CircleManager| {
+            claimed(
+                &manager
+                    .routing_claims()
+                    .unwrap_or_else(|_| panic!("the rows are read")),
+            )
+        };
+        let listed = |manager: &CircleManager| {
+            let mut listed = manager
+                .get_circles()
+                .now_or_never()
+                .expect("the list took no hold")
+                .expect("the list");
+            assert_eq!(listed.len(), 1);
+            listed.remove(0)
+        };
+        assert_eq!(claims(&manager), both, "premise: a live circle's claims");
+        assert_eq!(listed(&manager).engine_state, CircleEngineState::Live);
+        let db = StorageConfig::new(dir.path()).database_path();
+        let key = StorageConfig::test_sqlcipher_key().expect("the test key");
+        drop(manager);
+
+        set_group_unrecoverable_for_test(&db, &key, &group, true).expect("halted");
+        let manager = opened_in(&dir, &keys);
+        assert_eq!(
+            manager.engine_state(&group).await,
+            CircleEngineState::Unrecoverable
+        );
+        assert!(listed(&manager).members.is_empty());
+        assert_eq!(claims(&manager), both);
+        drop(manager);
+
+        mark_group_removed_for_test(&db, &key, &group).expect("marked");
+        let manager = opened_in(&dir, &keys);
+        assert_eq!(
+            manager.engine_state(&group).await,
+            CircleEngineState::Removed
+        );
+        assert_eq!(listed(&manager).engine_state, CircleEngineState::Removed);
+        assert_eq!(claims(&manager), both);
+        drop(manager);
+
+        let state = openmls_group_keys_for_test(&db, &key).expect("the circle's MLS state");
+        assert!(delete_openmls_group_state_for_test(&db, &key, &state[0]).expect("deleted") > 0);
+        let manager = opened_in(&dir, &keys);
+        let set_aside = listed(&manager);
+        assert_eq!(set_aside.engine_state, CircleEngineState::Quarantined);
+        assert!(set_aside.members.is_empty());
+        assert_eq!(claims(&manager), both);
+        assert!(matches!(
+            manager.plan_leave(&group, &keys.public_key()).await,
+            Ok(LeavePlan::OrphanLocalOnly)
+        ));
+    }
+
+    /// A prior id is claimed while an epoch that used it is retained, and no
+    /// longer; a circle whose epoch cannot be read — one that has ended on
+    /// this device among them — claims every id it named, for as long as its
+    /// row is kept.
+    #[test]
+    fn a_prior_routing_id_is_claimed_only_inside_its_window() {
+        let retained = routing_retained_epochs();
+        let epoch = retained + 10;
+        let group = GroupId::from_slice(&[1; 32]);
+        let rows = || {
+            vec![
+                (group.clone(), [0xa0; 32], None),
+                (group.clone(), [0xa1; 32], Some(epoch)),
+                (group.clone(), [0xa2; 32], Some(epoch - retained)),
+                (group.clone(), [0xa3; 32], Some(epoch - retained - 1)),
+                (group.clone(), [0xa4; 32], Some(0)),
+            ]
+        };
+        let ids = |claims: Vec<RoutingClaim>| -> Vec<u8> {
+            claims.iter().map(|claim| claim.routing_id[0]).collect()
+        };
+
+        assert_eq!(ids(claims_of(rows(), |_| Some(epoch))), [0xa0, 0xa1, 0xa2]);
+        assert_eq!(
+            ids(claims_of(rows(), |_| None)),
+            [0xa0, 0xa1, 0xa2, 0xa3, 0xa4]
+        );
+        // A young circle has retained every epoch it had.
+        assert_eq!(
+            ids(claims_of(rows(), |_| Some(retained))),
+            [0xa0, 0xa1, 0xa2, 0xa3, 0xa4]
+        );
+    }
+
+    // ── Security Rule 15 ─────────────────────────────────────────────────────
+
+    /// Nothing the open, the own-endpoint path or the circle rows log names
+    /// a circle, a routing id, a key or a relay.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_open_and_the_own_endpoints_log_no_identifier() {
+        let dir = tempfile::TempDir::new().expect("a directory");
+        let keys = Keys::generate();
+        let planted_group = [0x41_u8; 32];
+        let planted_routing = [0x42_u8; 32];
+        let before = opened_in(&dir, &keys);
+        before
+            .add_user_relay("wss://planted-relay.example", RelayType::KeyPackage)
+            .expect("added");
+        before
+            .add_user_relay("wss://planted-inbox.example", RelayType::Inbox)
+            .expect("added");
+        row(
+            &before,
+            &GroupId::from_slice(&planted_group),
+            planted_routing,
+        );
+        drop(before);
+
+        let mut refusal = String::new();
+        let mut lines = Box::pin(crate::test_log::capture_log_lines(async {
+            let manager = opened_in(&dir, &keys);
+            let group = GroupId::from_slice(&planted_group);
+            let Err(refused) = CircleManager::new_unencrypted(dir.path(), &keys) else {
+                panic!("a second session was opened on a held store");
+            };
+            refusal = format!("{refused} / {refused:?}");
+            manager
+                .add_user_relay("wss://planted-added.example", RelayType::KeyPackage)
+                .expect("added");
+            let _ = manager.persist(&[location_from(&group, &member(0x43), 1)]);
+            let _ = manager.routing_claims();
+            let _ = manager.circle_recovery(&group, DriveMode::FinishOnly).await;
+            poison(&manager.storage);
+            assert!(manager.refresh_own_endpoints().is_err());
+            manager.relay_list_edited(RelayType::Inbox, None);
+            let _ = manager.persist(&[location_from(&group, &member(0x43), 2)]);
+            assert!(manager.mark_leave(&group, 1).is_err());
+        }))
+        .await;
+        // What a refused open says of itself is held to the same rule.
+        lines.push(refusal);
+
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("own relays were not read")),
+            "premise: the failed read was logged"
+        );
+        let own = keys.public_key();
+        let forbidden = [
+            hex::encode(planted_group)[..8].to_owned(),
+            hex::encode(planted_routing)[..8].to_owned(),
+            hex::encode([0x43_u8; 32])[..8].to_owned(),
+            own.to_hex()[..8].to_owned(),
+            "planted".to_owned(),
+            "wss://".to_owned(),
+            "npub1".to_owned(),
+            dir.path().to_string_lossy().into_owned(),
+        ];
+        for line in &lines {
+            for planted in &forbidden {
+                assert!(
+                    !line.contains(planted.as_str()),
+                    "a line named an identifier"
+                );
+            }
+        }
     }
 }
 

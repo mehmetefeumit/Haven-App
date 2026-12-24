@@ -59,6 +59,7 @@ pub use location_pool::{
     RELAYS_PER_NEW_CIRCLE,
 };
 pub(crate) use manager::redact_storage_error;
+pub use manager::CIRCLES_DB_FILENAME;
 pub(crate) use manager::{
     key_packages_of, welcome_routes_of, FanoutResolution, LeaveStep, StagedSeal,
 };
@@ -66,7 +67,6 @@ pub use manager::{
     CircleCreationResult, CircleManager, DecryptedIngest, DirectoryReconcile, StagedChange,
     StagedPostJoin, StagedRepair,
 };
-pub use manager::{CIRCLES_DB_FILENAME, CONSUMED_KEY_PACKAGE_HOLD_SECS};
 pub use names_preview::{circle_names_preview, CircleNamesPreview};
 pub use profile_sync::{ProfileSyncOutcome, ProfileSyncReport};
 pub use relay_prefs::RelayType;

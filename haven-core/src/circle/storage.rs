@@ -1333,6 +1333,27 @@ impl CircleStorage {
                 PRIMARY KEY (mls_group_id, recipient)
             ) WITHOUT ROWID;
 
+            -- A change the user asked for that is not yet made: the id of
+            -- the commit that carries it, or of the queued change it will be
+            -- made from, and the members it removes (each id behind its
+            -- two-byte length; none for any other change), until it is made,
+            -- undone or dropped. Dropped with the circle.
+            CREATE TABLE IF NOT EXISTS asked_changes (
+                mls_group_id BLOB NOT NULL,
+                asked BLOB NOT NULL,
+                removes BLOB NOT NULL,
+                PRIMARY KEY (mls_group_id, asked)
+            ) WITHOUT ROWID;
+
+            -- A Welcome every inbox relay refused as too large, by its id:
+            -- what says the refusal was already told. Dropped with the
+            -- circle.
+            CREATE TABLE IF NOT EXISTS welcomes_too_large (
+                mls_group_id BLOB NOT NULL,
+                message_id BLOB NOT NULL,
+                PRIMARY KEY (mls_group_id, message_id)
+            ) WITHOUT ROWID;
+
             -- What Haven has taken over of a circle's input that the engine
             -- left parked unopened and would not read again by itself: the
             -- signed event exactly as a relay served it (ciphertext under
@@ -2245,6 +2266,8 @@ impl CircleStorage {
             "repair_marks",
             "epoch_stall_evidence",
             "dropped_removals",
+            "asked_changes",
+            "welcomes_too_large",
         ] {
             tx.execute(
                 &format!("DELETE FROM {table} WHERE mls_group_id = ?1"),
@@ -4112,6 +4135,53 @@ impl CircleStorage {
             params![wrapper_event_id.as_bytes()],
         )?;
         Ok(())
+    }
+}
+
+/// The `user_settings` key under which the session store's one-time upgrade
+/// pass is recorded as finished.
+const SESSION_UPGRADED_KEY: &str = "mdk_v024_upgraded";
+
+impl CircleStorage {
+    fn read_session_upgraded(&self) -> Result<bool> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| CircleError::Storage("Failed to acquire database lock".into()))?;
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT value FROM user_settings WHERE key = ?1",
+                params![SESSION_UPGRADED_KEY],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(raw.as_deref() == Some("1"))
+    }
+
+    fn write_session_upgraded(&self) -> Result<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| CircleError::Storage("Failed to acquire database lock".into()))?;
+        conn.execute(
+            "INSERT OR REPLACE INTO user_settings (key, value) VALUES (?1, '1')",
+            params![SESSION_UPGRADED_KEY],
+        )?;
+        Ok(())
+    }
+}
+
+impl crate::nostr::mls::UpgradeMarker for CircleStorage {
+    fn upgraded(&self) -> Option<bool> {
+        self.read_session_upgraded()
+            .inspect_err(|e| log::warn!("the session's upgrade mark was not read: {}", e.code()))
+            .ok()
+    }
+
+    fn mark_upgraded(&self) -> bool {
+        self.write_session_upgraded()
+            .inspect_err(|e| log::warn!("the session's upgrade mark was not written: {}", e.code()))
+            .is_ok()
     }
 }
 
