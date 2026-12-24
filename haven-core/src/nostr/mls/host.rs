@@ -574,6 +574,12 @@ impl SessionHost {
                 groups_at_open.push(group.clone());
             }
         }
+        crate::relay::fanout::route_at_open(
+            &parts.runtime,
+            &parts.routing,
+            &*parts.notes,
+            &groups_at_open,
+        );
         let registered = NEXT_STORE.fetch_add(1, Ordering::Relaxed);
         LIVE_STORES
             .lock()
@@ -1640,20 +1646,26 @@ impl Drive<'_> {
     }
 
     /// Runs the maintenance that is due, authoring nothing for a circle in
-    /// `held` or for one that owes an [`UnsentRemoval`].
+    /// `held` or for one that owes an [`UnsentRemoval`]. What it made the
+    /// current `KeyPackage` is noted here, failed or not, for every pass
+    /// runs through this call ([`SessionHost::take_key_package_replaced`]).
+    /// Outside this module a pass is `run_due_maintenance`, which holds
+    /// every circle not caught up.
     ///
     /// # Errors
     ///
     /// MDK's, typed: matched by the caller, never formatted.
-    pub async fn run_due_maintenance_holding(
+    pub(super) async fn run_due_maintenance_holding(
         &mut self,
         held: &[GroupId],
     ) -> AccountResult<AccountDeviceEffects> {
         self.0.touch(None);
         let held = self.holding(held);
+        let before = self.package_before_pass();
         self.0.in_flight = true;
         let ran = Box::pin(self.0.rt.run_due_maintenance_holding(&held)).await;
         self.0.in_flight = false;
+        self.note_pass_replaced(before);
         ran
     }
 
@@ -1950,8 +1962,17 @@ pub mod tests {
         relays: &[TransportEndpoint],
         members: Vec<KeyPackage>,
     ) -> CreateGroupRequest {
+        circle_request_at(CIRCLE, relays, members)
+    }
+
+    /// [`circle_request`], routed by `routing_id`.
+    pub fn circle_request_at(
+        routing_id: [u8; 32],
+        relays: &[TransportEndpoint],
+        members: Vec<KeyPackage>,
+    ) -> CreateGroupRequest {
         let routing = NostrRoutingV1::new(
-            CIRCLE,
+            routing_id,
             relays.iter().map(|endpoint| endpoint.0.clone()).collect(),
         )
         .expect("a routing component");
@@ -1981,15 +2002,33 @@ pub mod tests {
         relays: &[&ScriptedRelay],
         members: Vec<KeyPackage>,
     ) -> GroupId {
+        found_at(founder, CIRCLE, relays, members).await
+    }
+
+    /// [`found`], routed by `routing_id`: a second circle of one account
+    /// needs one of its own.
+    pub async fn found_at(
+        founder: &Party,
+        routing_id: [u8; 32],
+        relays: &[&ScriptedRelay],
+        members: Vec<KeyPackage>,
+    ) -> GroupId {
         let (group, _unread) = founder
             .host
             .drive()
             .await
             .expect("a hold")
-            .create_group(circle_request(&endpoints(relays), members))
+            .create_group(circle_request_at(routing_id, &endpoints(relays), members))
             .await
             .unwrap_or_else(|_| panic!("the circle is created"));
-        route(founder, &group, relays);
+        founder.host.routing().set_circle(
+            routing_id.to_vec(),
+            Some(CircleRoute {
+                group: group.clone(),
+                relays: endpoints(relays),
+                retained_since: None,
+            }),
+        );
         group
     }
 
@@ -2003,6 +2042,17 @@ pub mod tests {
                 retained_since: None,
             }),
         );
+    }
+
+    /// Drops every route of `group`, the one the open gave it included: an
+    /// open that could not read the circle's routing component gives none.
+    fn unroute(party: &Party, group: &GroupId) {
+        let routing = party.host.routing();
+        for held in routing.group_subscriptions() {
+            if held.group_id == *group {
+                routing.set_circle(held.transport_group_id, None);
+            }
+        }
     }
 
     fn a_fix(sender: &Party) -> Vec<u8> {
@@ -3013,6 +3063,8 @@ pub mod tests {
         let alice = alice.opened_with(clocks);
         if routed {
             route(&alice, &group, &[&relay]);
+        } else {
+            unroute(&alice, &group);
         }
         (alice, bob, relay, group, sent_before)
     }
@@ -3674,6 +3726,8 @@ pub mod tests {
             let alice = alice.closed().opened_with(clocks[0].clocks());
             if routed {
                 route(&alice, &group, &[&relay]);
+            } else {
+                unroute(&alice, &group);
             }
             let seen = [relay.published().len(); 3];
             Self {

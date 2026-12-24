@@ -25,6 +25,7 @@ use super::commit_notes::{AskedChange, ChangeNote, ChangeNotice, CommitNotes};
 use super::host::{intent_group, Drive, NotMade, Receive, SealHeld, SessionHost};
 use super::receive::MAX_REQUEUE_ATTEMPTS;
 use super::types::{AccountDeviceEffects, GroupId, MemberId, MessageId};
+use crate::relay::fanout::reroute_named;
 
 /// MDK's name for a removal's intent kind (`SupersededIntentKind::as_str`,
 /// `send_intent_kind_str`), as its records and events carry it.
@@ -221,6 +222,31 @@ pub async fn send_location(
     group: &GroupId,
     payload: Vec<u8>,
 ) -> Result<AccountResult<AccountDeviceEffects>, LocationHeld> {
+    send_location_read(rx, host, circle, group, payload)
+        .await
+        .map(|(sent, _event)| sent)
+}
+
+/// [`send_location`], also handing back the event it sent, read from its
+/// record before the record is deleted: `None` when nothing was recorded, or
+/// the record could not be read.
+///
+/// # Errors
+///
+/// As [`send_location`].
+pub async fn send_location_read(
+    rx: &mut Receive<'_>,
+    host: &SessionHost,
+    circle: [u8; 32],
+    group: &GroupId,
+    payload: Vec<u8>,
+) -> Result<
+    (
+        AccountResult<AccountDeviceEffects>,
+        Option<nostr::prelude::Event>,
+    ),
+    LocationHeld,
+> {
     settle_refused_drains(rx, host);
     if removal_unmade(rx, host, group) {
         return Err(LocationHeld::RemovalUnmade);
@@ -244,7 +270,21 @@ pub async fn send_location(
         Err(error) => Err(error),
     };
     rx.settled();
-    Ok(sent)
+    // Read while `_rows` still keeps the record.
+    let event = sent_location(host.store(), group);
+    Ok((sent, event))
+}
+
+/// The location event recorded for `group`, if one is.
+fn sent_location(store: &SqliteAccountStorage, group: &GroupId) -> Option<nostr::prelude::Event> {
+    let rows = store.list_outbound_fanouts_for_group(group).ok()?;
+    let row = rows
+        .iter()
+        .find(|row| row.application_message().is_some())?;
+    transport_nostr_peeler::NostrTransportEvent::from_transport_message(&row.request().message)
+        .ok()?
+        .to_verified_nostr_event()
+        .ok()
 }
 
 /// Why [`send_location`] sealed nothing.
@@ -678,6 +718,7 @@ pub fn fold_effects(
     for group_id in named {
         settle_asked(rx, host, &group_id);
     }
+    reroute_named(&**rx, host, &[], effects);
     folded
 }
 
@@ -936,12 +977,14 @@ fn hold(rx: &Receive<'_>, host: &SessionHost, group: &GroupId, removes: &[Member
     }
 }
 
-/// Whether somebody a removal set aside unmade named is still listed, which
-/// holds every location of the circle (decision 238), or a removal is kept
-/// that nothing carries yet and no hold was written for, or a queued change
-/// of the circle its relays refused for authentication is not settled. A
-/// read that fails holds (decision 250).
-fn removal_unmade(rx: &Receive<'_>, host: &SessionHost, group: &GroupId) -> bool {
+/// Whether a removal the user asked for holds every location of the circle.
+///
+/// It does while somebody a removal set aside unmade named is still listed
+/// (decision 238), while a removal is kept that nothing carries yet and no
+/// hold was written for, and while a queued change of the circle its relays
+/// refused for authentication is not settled. A read that fails holds
+/// (decision 250).
+pub fn removal_unmade(rx: &Receive<'_>, host: &SessionHost, group: &GroupId) -> bool {
     if host.gate().holds_refused_drain(group) {
         return true;
     }
@@ -1126,20 +1169,8 @@ pub fn unmade_removal_members(
     )
 }
 
-/// Ends the hold of a removal set aside unmade once the user asked for it
-/// again and it is made or staged: the new removal stands in its place, and
-/// holds the circle itself if it is undone.
-pub fn supersede_set_aside_removal(host: &SessionHost, group: &GroupId, made: Made) {
-    // A queued removal holds nothing yet: the hold stays until it is staged.
-    if matches!(made, Made::Confirmed | Made::Unresolved) {
-        let notes = host.notes();
-        notes.clear(group, ChangeNote::QueuedRemovalDropped);
-        notes.clear(group, ChangeNote::ChangeWithdrawn);
-    }
-}
-
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use std::sync::Arc;
 
     use cgka_traits::app_event::{MarmotAppEvent, MARMOT_APP_EVENT_KIND_CHAT};
@@ -1520,13 +1551,18 @@ mod tests {
             Some(vec![bob.id()])
         );
 
-        // Asked again and made: the new removal stands in place of the hold.
+        // Asked again and made: the hold ends with the last member it named,
+        // when the batch is folded as every plane folds one.
         relay.on_publish(|_| Verdict::Keep);
         let again = change(&mut d, &alice.host, removal(&group, &bob))
             .await
             .unwrap_or_else(|_| panic!("the removal is asked again"));
         assert_eq!(again.0, Made::Confirmed);
-        supersede_set_aside_removal(&alice.host, &group, again.0);
+        crate::nostr::mls::ReceiveState::new(
+            Arc::new(SystemWallClock),
+            Arc::new(marmot_session::SystemMonotonicClock::default()),
+        )
+        .fold(&mut d, &alice.host, &again.1);
         assert!(!notes
             .peek(&group)
             .contains(&ChangeNote::QueuedRemovalDropped));
@@ -2657,9 +2693,9 @@ mod tests {
 
     /// Notes kept in memory that write no note while `unwritten` is set.
     #[derive(Default)]
-    struct Unnoted {
+    pub struct Unnoted {
         notes: InMemoryCommitNotes,
-        unwritten: AtomicBool,
+        pub unwritten: AtomicBool,
     }
 
     impl KeptInput for Unnoted {}

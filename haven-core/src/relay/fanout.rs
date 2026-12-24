@@ -1,593 +1,62 @@
-//! The transport half of the durable fanout: one signed event, one relay, and
-//! what that relay did with it.
+//! What makes bytes leave the device for a circle or an invitee, over MDK's
+//! runtime (Security Rule 13).
 //!
-//! A fanout decision — confirm, retry, roll back — reads nothing but
-//! [`TransportEndpointFailureKind`], so this is where each kind gets its one
-//! meaning:
+//! Each circle change the user asks for, a location, the foreground drive,
+//! and what holds a circle's sends. Nothing here sends an event itself.
+//! Every commit, proposal, Welcome and location is sent by a runtime call,
+//! which writes its fanout record before anything leaves the device,
+//! confirms a commit on the first relay acknowledgement and rolls it back
+//! only when every relay proved it refused it and none may hold it;
+//! [`crate::relay::runtime_transport`] is the one code that writes to a
+//! relay. A relay that answers `auth-required:` is refused, never answered
+//! as the identity.
 //!
-//! * **`TerminalRejected`** and **`RetryableUnavailable` with a category** are
-//!   a relay's own words, and are returned only when the relay's `OK` frames
-//!   for this event prove it answered EVERY attempt of the call `OK false`.
-//!   MDK's relay client makes several attempts in one call and reports the
-//!   last; an attempt that went unanswered may have been stored.
-//! * **`NotExposed`** is Haven's own refusal, made before anything was handed
-//!   to MDK's client.
-//! * **`RetryableUnavailable` with no category** is MDK's client failing to
-//!   reach the relay before it sent anything.
-//! * **`PossiblyExposed`** is everything else. Nothing proved the relay does
-//!   not hold the event, so nothing may roll it back.
-//!
-//! # The driver (Security Rule 13)
-//!
-//! [`drive_one`] takes one stored fanout of a staged commit through one pass:
-//! it sends the frozen event to each relay that is still owed an attempt and
-//! due one, records what each did, confirms the commit on an acknowledgement,
-//! and rolls it back only when every relay proved it did not take it and none
-//! was ever possibly exposed. One call makes at most one transport call per
-//! distinct relay and retries nothing; what is still owed afterwards is left
-//! for the next call. It does wait: for every relay it called to answer —
-//! MDK's relay client gives up on one after twenty seconds — and, once the
-//! commit is resolved, for the deadlines the engine announces while what the
-//! resolution released is folded.
-//!
-//! [`drive_due`] is the same for every stored commit fanout, read from the
-//! store: after a restart, the rows MDK's hydrate restored pending commits
-//! from.
-//!
-//! [`Publishing`] is what calls them. Each send-side change — a removal, an
-//! invite, a relay update, an admin's hand-over and step-down, the
-//! epoch-rotation repair — is one call that first resumes its circle's older
-//! records, stages the change under its record, drives it, and answers
-//! [`EvolutionStatus`]: applied, awaiting relays, undone, queued, set aside
-//! by the engine, or staged with no record. Only "undone" says every relay
-//! refused the change. [`Publishing::resume`] is the session's drive of
-//! everything stored. [`Publishing::settle_staged`] is what a receive
-//! plane that drives calls with what its own engine call recorded: the
-//! catch-up sweep [`run_catchup_in_foreground`](super::catchup::run_catchup_in_foreground).
-//!
-//! A bare proposal — the user's own leave, minted again by the engine for
-//! each epoch its circle reaches — rides a record too, with no commit behind
-//! it: nothing to confirm and nothing to roll back, only relays that are
-//! still owed its event. It is driven as an applied commit's record is and
-//! ends the same way — and sooner, once nothing can act on it: its circle
-//! has left the epoch it was proposed for, or this device is no longer in
-//! the circle. A commit's record is driven ahead of a proposal's, and a
-//! proposal makes no call outside a relay's wait. Within a circle nothing
-//! staged after a commit that is still pending is sent before that commit is
-//! resolved.
-//!
-//! A LOCATION has a record too, and it is neither a commit's nor a retry
-//! ([`Publishing::seal_location`], [`Publishing::publish_location`],
-//! `docs/MDK_UPSTREAM_TRACKER.md` T-APP-TRANSPORT). It is written in the
-//! engine hold that seals the event, sent once through Haven's own location
-//! transport, and deleted with that send's answer, whatever it is. The send
-//! is made only if a fresh location would be sealed for the circle then. A
-//! record this session did not seal — one a process died before deleting —
-//! is deleted unsent by the next drive, and no record is sent within a
-//! send's window of its event's expiration; any drive deletes one that has
-//! reached it. A commit's driver reads none of it: a location paces no
-//! relay, holds no change, and is taken up after every commit and proposal.
-//!
-//! An APPLIED commit's row is not a hold on its circle: it is what the device
-//! still owes the relays that have not taken the commit. It is driven like a
-//! pending one until two distinct relays hold the commit or a day has passed
-//! since the later of its staging and its first acknowledgement
-//! ([`FANOUT_BOUND_MS`]) — never before each frozen relay has answered one
-//! attempt. From then on it makes no call, and it is deleted once that
-//! changes no relay's wait. Only a commit still pending holds its circle's
-//! next change. A pending commit that was never possibly exposed, that
-//! removes nobody, and that no relay took within that day is undone through
-//! the engine; one a relay may hold never is, and neither is one that removes
-//! a member.
-//!
-//! What a drive did to a change with nobody waiting on it is recorded for the
-//! circle as a [`ChangeNote`], typed and durable, until the app acknowledges
-//! it.
-//!
-//! A confirm that returns an error is not a failed publish. The engine may
-//! have applied the commit already, so the STORED ROW says what is true and
-//! the next drive reads it; what the failed call had delivered comes back
-//! beside the error, never instead of it.
-//!
-//! An invite's Welcomes are handed to the caller once their commit is
-//! applied — the engine's own promoted copies — and to nobody before. The
-//! record keeps them, and so keeps which commit each belongs to, until each
-//! delivery is completed in the engine: a process that dies in between hands
-//! them over again.
-//!
-//! What a relay's refusal proves rests on this module being the only sender
-//! of a fanout row's event on the publish client, and on every call's outcome
-//! being stored before the next call to that relay:
-//!
-//! * an event that has a row is refused by every other publish path of
-//!   [`RelayManager`](super::RelayManager) ([`is_owned`]); the rows are read
-//!   into that registry before the engine opens;
-//! * one drive per row at a time (`Driving`), and one call per relay at a
-//!   time across rows (chosen under the session lock, and the transport's
-//!   own gate, which a plain publish to that relay also takes);
-//! * a target is stored `Attempting` before its call and resolved after it,
-//!   and one found `Attempting` — its call never returned — is stored
-//!   possibly exposed before it is tried again.
-//!
-//! # Pacing
-//!
-//! A relay is sent a fanout's event again only when [`relay_due`] says so:
-//! per relay across every row that owes it, with MDK's schedule after an
-//! ambiguous answer and Haven's own after an unreachable or rate-limited one
-//! (`docs/MDK_UPSTREAM_TRACKER.md` T-ADAPTER-ATTEMPTS). The most a relay is
-//! called is ten times in the hour after its first failure and once an hour
-//! after that, however many rows are waiting on it. Four things add one call
-//! each: a commit newly staged meanwhile, whose first call is never held
-//! back; an older row the relay still owes when it acknowledges a newer one;
-//! a stored attempt further ahead of the clock than the longest wait; and a
-//! relay that could not be reached, when [`wake_unreachable`] is called. A
-//! relay another send holds is not attempted at all ([`FanoutSend::take`]):
-//! nothing is stored for it and nothing is counted.
-//! After its first day a pending commit a relay may hold asks for no wake of
-//! its own and goes to a relay once an hour at most ([`hourly_floor`]).
+//! Every call that returns effects is folded in the hold that made it, once:
+//! the receive side ([`ReceiveState::fold`]), the send side
+//! ([`fold_effects`]) and the circles' own rows ([`CircleRows::persist`]).
 
-use std::collections::{BTreeSet, HashSet, VecDeque};
+use std::collections::HashSet;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
 
-use cgka_traits::{
-    FanoutMlsState, FanoutTargetStatus, OutboundFanout, TransportAdapterError, TransportEndpoint,
-    TransportEndpointFailure, TransportEndpointFailureKind, TransportEndpointRejectionCategory,
+use cgka_engine::key_package::key_package_metadata;
+use cgka_traits::app_components::{
+    decode_nostr_routing_v1, encode_nostr_routing_v1, encode_quic_varint, AppComponentData,
+    NostrRoutingV1, GROUP_ADMIN_POLICY_COMPONENT_ID, NOSTR_ROUTING_COMPONENT_ID,
 };
-use nostr::message::MachineReadablePrefix;
-use nostr::prelude::{EventId, PublicKey, RelayMessage, RelayUrl};
-use nostr_sdk::prelude::RelayNotification;
-use tokio::sync::broadcast::{error::TryRecvError, Receiver};
-use transport_nostr_adapter::NostrRelayClient;
-use transport_nostr_peeler::NostrTransportEvent;
+use cgka_traits::engine::{
+    CreateGroupRequest, GroupEvent, GroupStateChange, KeyPackage, SendIntent, SupersededIntentKind,
+    SupersededIntentOutcome,
+};
+use cgka_traits::engine_state::EpochState;
+use cgka_traits::error::EngineError;
+use cgka_traits::maintenance::WelcomeDeliveryState;
+use cgka_traits::storage::{LeaveBlockReason, LeaveRequestStorage, OwnCommitIntent, StorageError};
+use cgka_traits::transport::TransportEnvelope;
+use cgka_traits::{TransportDeliveryPlane, TransportEndpoint};
+use marmot_session::{AccountError, SessionError, TransportRoutingPolicy, WelcomeRouteLookup};
+use nostr::prelude::RelayUrl;
 
-use crate::circle::{
-    CircleError, CircleManager, DecryptedIngest, FanoutResolution, LeavePlan, LeaveStep,
-    MemberKeyPackage, SkipReason, StagedChange, StagedPostJoin, StagedRepair, StagedSeal,
-};
-use crate::location::LocationMessage;
-use crate::nostr::mls::types::LocationMessageResult;
+use crate::circle::CircleError;
 use crate::nostr::mls::types::{
-    AppliedCommit, FanoutEndpointFailure, FanoutId, FanoutStanding, GroupId, MessageId,
-    MessageState, StoredFanout, TransportMessage, WelcomeEnd, WelcomeFate, WelcomeRecord,
-    WithdrawnChange, WithdrawnOutcome,
+    AccountDeviceEffects, GroupId, KeyPackageAdmissionRule, LocationMessageResult, MemberId,
+    MlsGroup, MlsMember,
 };
-use crate::nostr::mls::types::{RequeueOutcome, RequeuedRemoval};
-use crate::nostr::mls::AwayHold;
-use crate::nostr::mls::ChangeNote;
-use crate::nostr::mls::RemovalRequeue;
-use crate::nostr::mls::SessionManager;
-use crate::relay::catchup::ReceiveOnlyOutcome;
-use crate::relay::identity::AuthSendOutcome;
-use crate::relay::nip42::Nip42Signer;
-use crate::relay::{PublishResult, RelayResult};
+use crate::nostr::mls::{
+    change, event_group_id, fold_effects, groups_owing_advance, groups_owing_service, ingest,
+    removal_unmade, send_location_read, ChangeError, ChangeNote, CommitNotes, Drive, Held,
+    LocationHeld, Made, Receive, ReceiveState, RuntimeReads, ScreenedIngest, SealHeld, SessionHost,
+};
+use crate::relay::catchup::{cursor_verdict, ReceiveOnlyOutcome};
+use crate::relay::clock_skew::DeviceClockComplaint;
+use crate::relay::manager::foreign_relay_dialable;
+use crate::relay::retick::{next_receive_retick, owe_unfinished, plane_hold};
+pub use crate::relay::runtime_transport::DriveMode;
+use crate::relay::runtime_transport::{CircleRoute, HavenRouting, FIRST_SEND_ROOM};
+use crate::relay::VerifiedEvent;
 
-/// How many times MDK's relay client sends an event to a relay that keeps
-/// refusing it, inside one `publish_event`.
-///
-/// `SDK_RELAY_PUBLISH_ATTEMPTS`, private to `transport-nostr-adapter`
-/// `src/sdk_client.rs`; read back from MDK's source by
-/// `mdks_in_call_attempt_count_is_the_one_the_transport_counts_against`.
-pub const MDK_ATTEMPTS_PER_CALL: usize = 3;
-
-/// The longest one call of MDK's relay client waits for a relay, in seconds.
-///
-/// `SDK_RELAY_PUBLISH_OVERALL_WAIT`, private to `transport-nostr-adapter`
-/// `src/sdk_client.rs` and read back from MDK's source by
-/// `mdks_call_ceiling_is_the_one_a_drive_is_said_to_wait`. It is what a drive
-/// waits when a relay it called never answers.
-pub const MDK_CALL_CEILING_SECS: u64 = 20;
-
-/// What one relay did with one fanout publish.
-#[derive(Debug)]
-pub enum FanoutTargetOutcome {
-    /// The relay said it holds the event: `OK true`, or `OK false` with the
-    /// `duplicate:` prefix, whether MDK's client or this module's own listener
-    /// heard it.
-    Accepted,
-    /// It did not: [`FanoutEndpointFailure::kind`] says what is known instead.
-    Failed(FanoutEndpointFailure),
-}
-
-/// Sends `message`'s signed event to `target` alone and returns what that
-/// relay did with it.
-///
-/// `now_secs` is the caller's clock, which the event's age is read off for a
-/// refusal's clock verdict ([`crate::relay::clock_skew::on_this_clock`]).
-///
-/// `heard` is the target relay's own notification stream, taken before this
-/// call: every `OK` it sends for the event is counted there, whichever of MDK's
-/// attempts it answers and whether or not MDK was still waiting for it. Without
-/// it no relay-spoken refusal can be proven, and none is returned. An `OK`
-/// names an event, not an attempt, so the count is a proof only while no other
-/// frame for this event is outstanding on `target`: none in flight from
-/// another sender, and none an earlier send left queued for the next
-/// connection to write. The fanout driver keeps that true and records every
-/// call's outcome, a call that never returned included, before the next.
-///
-/// One relay per call, one acknowledgement required: a call that names several
-/// and misses its quorum comes back as an error with the receipts it did
-/// collect thrown away (v0.10.4 `transport-nostr-adapter/src/sdk_client.rs`
-/// 1276-1316), which would read an accepted commit as failed everywhere.
-///
-/// `resend`, when the transport authenticates, answers an `auth-required:`
-/// failure — proven or not — inside this call: the same verified event, byte
-/// for byte, sent once more as the identity on a connection of its own
-/// (owner decision D1c), and the two phases classified together
-/// ([`after_resend`]). Without it, a proven `auth-required:` is a refusal
-/// that cannot change ([`proven`]).
-pub(crate) async fn publish_to_target(
-    relay_client: &dyn NostrRelayClient,
-    target: &TransportEndpoint,
-    message: &TransportMessage,
-    mut heard: Option<Receiver<RelayNotification>>,
-    now_secs: u64,
-    resend: Option<&dyn AuthRetry>,
-) -> FanoutTargetOutcome {
-    // The frozen bytes are sent as the signed event they are, or not at all:
-    // MDK's client signs an unsigned event with whatever signer its client has.
-    let Some((event, verified)) = NostrTransportEvent::from_transport_message(message)
-        .ok()
-        .and_then(|event| {
-            let verified = event.to_verified_nostr_event().ok()?;
-            Some((event, verified))
-        })
-    else {
-        return not_exposed(target);
-    };
-    let (id, signed_at) = (verified.id, verified.created_at.as_secs());
-    let age_secs = now_secs.saturating_sub(signed_at);
-    let result = relay_client
-        .publish_event(std::slice::from_ref(target), &event, 1)
-        .await;
-    let answers = heard
-        .as_mut()
-        .map_or(Answers::UNHEARD, |heard| Answers::drain(heard, &id));
-
-    let (accepted, failed) = match &result {
-        Ok(outcome) => (outcome.accepted.as_slice(), outcome.failed.as_slice()),
-        Err(error) => (&[][..], error.publish_endpoint_failures()),
-    };
-    // Acked means acked (Security Rule 13): an `OK true` for this event from
-    // this relay is its acknowledgement whether or not MDK's client was still
-    // waiting when it arrived, and no later answer takes it back.
-    if answers.accepted
-        || accepted
-            .iter()
-            .any(|receipt| same_relay(&receipt.endpoint, target))
-    {
-        return FanoutTargetOutcome::Accepted;
-    }
-    let Some(failure) = failed
-        .iter()
-        .find(|failure| same_relay(&failure.endpoint, target))
-    else {
-        log::warn!("[Fanout] a relay client's answer classified nothing for its relay");
-        return failed_as(target, possibly_exposed(target));
-    };
-    let mut failure = proven(failure.clone(), answers);
-    if let Some(resend) = resend.filter(|_| {
-        failure.rejection_category == Some(TransportEndpointRejectionCategory::AuthRequired)
-    }) {
-        match after_resend(failure, resend.resend(&verified).await) {
-            Some(after) => failure = after,
-            None => return FanoutTargetOutcome::Accepted,
-        }
-    }
-    match failed_as(target, failure) {
-        FanoutTargetOutcome::Failed(failed) => {
-            FanoutTargetOutcome::Failed(failed.blaming_the_clock(answers.clock.and_then(
-                |complaint| crate::relay::clock_skew::on_this_clock(complaint, age_secs),
-            )))
-        }
-        accepted @ FanoutTargetOutcome::Accepted => accepted,
-    }
-}
-
-/// One authenticated resend of a frozen, verified event to the relay a fanout
-/// call is for (owner decision D1c): what `relay::identity` reads off that
-/// relay's own `OK` frames on its own connection.
-pub(crate) trait AuthRetry: Send + Sync {
-    /// Sends `event`, unchanged, at most once after authenticating.
-    fn resend<'a>(
-        &'a self,
-        event: &'a nostr::prelude::Event,
-    ) -> Pin<Box<dyn Future<Output = AuthSendOutcome> + Send + 'a>>;
-}
-
-/// The reason stored for a target whose authenticated resend could not be
-/// made: Haven's own words, fixed.
-pub const NOT_RESENT: &str = "the authenticated resend was not made";
-
-/// What a call whose anonymous phase ended in `anonymous` — an
-/// `auth-required:` failure, `TerminalRejected` when every attempt was proven
-/// refused and `PossiblyExposed` when not — comes to once its authenticated
-/// resend answered `resent`. `None` is an acceptance.
-///
-/// Rolled back only on proof (Security Rule 13): a refusal stands only when
-/// BOTH phases are proven — the anonymous call answered `OK false` on every
-/// attempt, and the authenticated one either sent nothing after
-/// authenticating or was answered `OK false` for everything it sent. A frame
-/// left unanswered on either connection may be stored. A resend that could
-/// not be made after a proven anonymous refusal leaves the relay owed, as
-/// one that could not be reached is: never a refusal the record would end
-/// the target on.
-fn after_resend(
-    anonymous: TransportEndpointFailure,
-    resent: AuthSendOutcome,
-) -> Option<TransportEndpointFailure> {
-    use TransportEndpointFailureKind::{PossiblyExposed, RetryableUnavailable, TerminalRejected};
-    let proven = anonymous.kind == TerminalRejected;
-    match resent {
-        AuthSendOutcome::Accepted => None,
-        AuthSendOutcome::Refused | AuthSendOutcome::NotAuthenticated if proven => Some(anonymous),
-        AuthSendOutcome::NotSent if proven => Some(TransportEndpointFailure {
-            reason: NOT_RESENT.to_owned(),
-            kind: RetryableUnavailable,
-            rejection_category: None,
-            ..anonymous
-        }),
-        AuthSendOutcome::Refused
-        | AuthSendOutcome::NotAuthenticated
-        | AuthSendOutcome::NotSent
-        | AuthSendOutcome::Unanswered => Some(TransportEndpointFailure {
-            kind: PossiblyExposed,
-            ..anonymous
-        }),
-    }
-}
-
-/// The target relay's `OK` frames for one event across one call.
-#[derive(Clone, Copy)]
-struct Answers {
-    /// It said it holds the event at least once: `OK true`, or `OK false`
-    /// with `duplicate:`.
-    accepted: bool,
-    /// How many times it said `OK false`.
-    refusals: usize,
-    /// Nothing it said can have been missed.
-    complete: bool,
-    /// What a refusal blamed on this device's clock, its words discarded.
-    clock: Option<crate::relay::clock_skew::DeviceClockComplaint>,
-}
-
-impl Answers {
-    /// No stream to listen on: the relay was not in the pool.
-    const UNHEARD: Self = Self {
-        accepted: false,
-        refusals: 0,
-        complete: false,
-        clock: None,
-    };
-
-    /// Everything `heard` holds, without waiting: MDK's client learns of an
-    /// `OK` from this same broadcast, so whatever it acted on is already here.
-    fn drain(heard: &mut Receiver<RelayNotification>, id: &EventId) -> Self {
-        let mut answers = Self {
-            accepted: false,
-            refusals: 0,
-            complete: true,
-            clock: None,
-        };
-        loop {
-            match heard.try_recv() {
-                Ok(RelayNotification::Message {
-                    message:
-                        RelayMessage::Ok {
-                            event_id,
-                            status,
-                            message,
-                        },
-                }) if event_id == *id => {
-                    // `duplicate:` is the relay saying it already holds the
-                    // event, as MDK's client reads it (`sdk_client.rs`
-                    // 1621-1630) when its own wait is the one that hears it.
-                    if status
-                        || MachineReadablePrefix::parse(&message)
-                            == Some(MachineReadablePrefix::Duplicate)
-                    {
-                        answers.accepted = true;
-                    } else {
-                        answers.refusals += 1;
-                        if let Some(complaint) =
-                            crate::relay::clock_skew::classify_clock_refusal(&message)
-                        {
-                            answers.clock = Some(
-                                answers
-                                    .clock
-                                    .map_or(complaint, |seen| seen.merge(complaint)),
-                            );
-                        }
-                    }
-                }
-                Ok(_) => {}
-                Err(TryRecvError::Empty) => return answers,
-                // Frames were dropped: keep reading for an `OK true`, which
-                // still counts, but nothing can be proven from a count.
-                Err(TryRecvError::Lagged(_)) => answers.complete = false,
-                Err(TryRecvError::Closed) => {
-                    answers.complete = false;
-                    return answers;
-                }
-            }
-        }
-    }
-
-    /// Whether the relay answered every one of MDK's attempts `OK false`. One
-    /// answer short is an attempt that may have been stored; one too many is a
-    /// relay whose answers cannot be matched to attempts.
-    const fn prove_every_attempt_refused(self) -> bool {
-        self.complete && !self.accepted && self.refusals == MDK_ATTEMPTS_PER_CALL
-    }
-}
-
-/// MDK's classification of the call's LAST attempt, as far as the relay's own
-/// answers bear it out for every attempt.
-fn proven(failure: TransportEndpointFailure, answers: Answers) -> TransportEndpointFailure {
-    use TransportEndpointFailureKind::{
-        NotExposed, PossiblyExposed, RetryableUnavailable, TerminalRejected,
-    };
-    let relay_spoken = match (failure.kind, failure.rejection_category) {
-        (TerminalRejected, _) | (RetryableUnavailable, Some(_)) => true,
-        // Nothing was sent (MDK could not reach the relay), or nothing is
-        // claimed: neither rests on what the relay said.
-        (RetryableUnavailable, None) | (NotExposed | PossiblyExposed, _) => false,
-    };
-    if !relay_spoken {
-        return failure;
-    }
-    if !answers.prove_every_attempt_refused() {
-        log::warn!("[Fanout] a relay's refusal was not proven for every attempt");
-        return TransportEndpointFailure {
-            kind: PossiblyExposed,
-            ..failure
-        };
-    }
-    // The publish client holds no signer and never authenticates, so on its
-    // own this answer cannot change: a refusal, not an outage to wait out. An
-    // authenticating transport's resend is what decides it (`after_resend`).
-    if failure.rejection_category == Some(TransportEndpointRejectionCategory::AuthRequired) {
-        return TransportEndpointFailure {
-            kind: TerminalRejected,
-            ..failure
-        };
-    }
-    failure
-}
-
-/// Whether two endpoints name one relay. MDK answers with the URL as it parsed
-/// it, which need not be the caller's spelling.
-fn same_relay(a: &TransportEndpoint, b: &TransportEndpoint) -> bool {
-    matches!(
-        (RelayUrl::parse(a.as_str()), RelayUrl::parse(b.as_str())),
-        (Ok(a), Ok(b)) if a == b
-    )
-}
-
-/// `failure` under the caller's own spelling of `target`: a stored fanout
-/// accepts a failure only for the exact endpoint it froze
-/// (`traits/src/transport_adapter.rs` 578-582).
-fn failed_as(target: &TransportEndpoint, failure: TransportEndpointFailure) -> FanoutTargetOutcome {
-    FanoutTargetOutcome::Failed(FanoutEndpointFailure::new(TransportEndpointFailure {
-        endpoint: target.clone(),
-        ..failure
-    }))
-}
-
-/// MDK's own shape for an answer that says nothing about the relay
-/// (`marmot-account/src/runtime.rs` 4468-4475).
-pub(crate) fn possibly_exposed(target: &TransportEndpoint) -> TransportEndpointFailure {
-    TransportEndpointFailure {
-        endpoint: target.clone(),
-        reason: "publish acknowledgement unknown".to_owned(),
-        kind: TransportEndpointFailureKind::PossiblyExposed,
-        rejection_category: None,
-    }
-}
-
-/// What a target is stored with when no attempt at it has run to an answer
-/// and one may have been made.
-///
-/// A call that never returned ([`record_interrupted`]), and a relay of a
-/// commit the open found staged with no record. Haven's own words, replaced
-/// by the next attempt's answer.
-///
-/// MDK's record has no status for this, so the text is what says it; that is
-/// sound only while nothing else writes it there, which
-/// `every_failure_reason_mdks_relay_client_writes_is_fixed_and_none_is_the_drivers_marker`
-/// re-reads from MDK's source.
-pub const INTERRUPTED: &str = "the attempt never returned";
-
-pub(crate) fn interrupted(target: &TransportEndpoint) -> TransportEndpointFailure {
-    TransportEndpointFailure {
-        reason: INTERRUPTED.to_owned(),
-        ..possibly_exposed(target)
-    }
-}
-
-/// The answer for a publish Haven itself refused before anything was handed to
-/// MDK's client: a target its relay policy will not dial, or bytes that are not
-/// a signed event. Nothing left the device.
-pub(super) fn not_exposed(target: &TransportEndpoint) -> FanoutTargetOutcome {
-    log::warn!("[Fanout] a publish was refused before anything was handed to a relay");
-    failed_as(
-        target,
-        TransportEndpointFailure {
-            endpoint: target.clone(),
-            reason: "refused before the hand-over".to_owned(),
-            kind: TransportEndpointFailureKind::NotExposed,
-            rejection_category: None,
-        },
-    )
-}
-
-// ── The driver ───────────────────────────────────────────────────────────────
-
-/// What a drive may do with the records it finds (Security Rule 13).
-///
-/// Mandatory wherever a drive is asked for: there is no default, because the
-/// two differ in exactly what must not happen while the operating system may
-/// end the process at any moment.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DriveMode {
-    /// Everything this module describes: records are written for what the
-    /// engine stages, sent, confirmed, rolled back on every relay's proven
-    /// refusal, undone at their bound; the user's queue is drained and
-    /// Welcomes are delivered. For a caller that knows the app is in front
-    /// of its user.
-    Full,
-    /// Finishes what was begun and a relay has decided, and begins nothing:
-    /// for a caller the operating system may end at any moment — a
-    /// background burst, a session nobody has claimed the foreground for, a
-    /// pass the foreground ended under.
-    ///
-    /// A pending commit's record that has been sent before and that the
-    /// engine holds is sent again — the same bytes — to each relay that is
-    /// due, and each answer is stored. And a pending commit whose STORED
-    /// record holds a relay's acknowledgement is confirmed, with no relay
-    /// called for it: the acknowledgement is what releases
-    /// publish-before-apply (`marmot/protocol-core/publish-lifecycle.md`
-    /// 57-59), and MDK's host confirms a stored one before it calls any
-    /// relay, in every app state (`marmot-account/src/runtime.rs` 3824,
-    /// 4029-4040). Left unconfirmed, the circle neither sends nor reads on
-    /// this device, and everything it receives is stored unopened behind the
-    /// commit. Only while the wake has a whole fold's budget left
-    /// ([`FOLD_BUDGET_MS`]); and never for a change of the circle's relays,
-    /// whose confirm moves where the circle is heard — the session's
-    /// subscriptions are the app's to move, so that one waits for a full
-    /// drive.
-    ///
-    /// Never, in this mode: a rollback of a record, on any proof; the bound;
-    /// a record for a new commit; the full advance, so nothing queued is
-    /// made and no eviction is staged; a first send of a record no relay
-    /// has been sent; a Welcome; a publish of anything that has no record; a
-    /// relay call the wake has not a whole row's budget left for
-    /// ([`ROW_BUDGET_MS`]); anything at all for a record once its commit is
-    /// applied — its other relays, its Welcomes and its end are a full
-    /// drive's.
-    ///
-    /// The fold of such a confirm is inputs-only: what the engine replays is
-    /// applied and stored, and nothing new is made. Four things can come of
-    /// it. A confirm whose transaction an earlier call landed and whose
-    /// engine half then failed is finished the same way. A leave the engine
-    /// has minted again is given the one record nothing else would keep; a
-    /// full drive sends it. A commit found staged with no record — handed
-    /// to nobody — is rolled back through the engine. And a
-    /// queued change of the group is retired, its circle told first, where
-    /// it is what holds the circle at its epoch.
-    ///
-    /// A process that dies between a confirm's transaction and the engine's
-    /// replay leaves what was stored behind the commit stranded
-    /// (`docs/MDK_UPSTREAM_TRACKER.md` T-PARKED-REPLAY). That is detected at
-    /// the next open and after every confirm, said to the circle, and handed
-    /// back to the engine ahead of anything else of that circle
-    /// (`SessionManager::hand_back_stranded`); a confirm made here ends with
-    /// that hand-back made, or with its circle told.
-    FinishOnly,
-}
+// ── Modes, counts and clocks the live plane shares ───────────────────────────
 
 /// Where a call reads its [`DriveMode`], each time it decides something.
 ///
@@ -599,18 +68,9 @@ pub trait ModeSource: Send + Sync {
     fn mode(&self) -> DriveMode;
 
     /// Whether what this call began under still stands. A call it has ended
-    /// under — the live plane's pass, once its lifecycle has changed — has
-    /// no budget left for anything it had not begun ([`budget`]): it stores
-    /// what its calls answer, and the next call decides.
+    /// under begins nothing more: the next call decides.
     fn stands(&self) -> bool {
         true
-    }
-
-    /// What counts each relay call this source's pass marks as begun, until
-    /// its answer: what a pause waits on before it closes the socket the
-    /// call rides (Security Rule 13). `None` counts nothing.
-    fn in_flight(&self) -> Option<&InFlight> {
-        None
     }
 }
 
@@ -672,2890 +132,26 @@ impl Drop for Counted<'_> {
     }
 }
 
-/// The mode of a call the app makes through the bridge.
-///
-/// The full one only while its caller says the app is in front of its user
-/// AND, where a live plane shares the session, that plane's own lifecycle is
-/// the claimed foreground; the one that only finishes otherwise.
-///
-/// Beside a live plane the plane's lifecycle — set by its own claim, in Rust
-/// — decides, and the caller's word can only narrow it: a stale `true` from a
-/// caller that has since gone to the background widens nothing. The word
-/// alone is what a process with no live plane has — Android's background
-/// service passes `false`. Read again at each decision, so it can only
-/// narrow: a pause that lands under the call ends what it had not begun.
-pub struct Claimed<'a> {
-    session: &'a SessionManager,
-    began: DriveMode,
-    /// Whether this call holds the claim of a process with no live plane.
-    holds_claim: bool,
-}
-
-impl<'a> Claimed<'a> {
-    /// The mode `circle`'s call is made in, `foreground` being its caller's
-    /// word. In a process with no live plane the word is also the claim the
-    /// away-holds read, for as long as the call lasts.
-    #[must_use]
-    pub fn new(circle: &'a CircleManager, foreground: bool) -> Self {
-        let session = circle.session();
-        let began = if foreground && session.bridge_may_commit() {
-            DriveMode::Full
-        } else {
-            DriveMode::FinishOnly
-        };
-        let holds_claim = began == DriveMode::Full && session.count_bridge_claim();
-        Self {
-            session,
-            began,
-            holds_claim,
-        }
-    }
-}
-
-impl Drop for Claimed<'_> {
-    fn drop(&mut self) {
-        if self.holds_claim {
-            self.session.release_claim();
-        }
-    }
-}
-
-impl ModeSource for Claimed<'_> {
-    fn mode(&self) -> DriveMode {
-        if self.began == DriveMode::Full && self.session.bridge_may_commit() {
-            DriveMode::Full
-        } else {
-            DriveMode::FinishOnly
-        }
-    }
-
-    fn stands(&self) -> bool {
-        self.mode() == self.began
-    }
-}
-
-/// What a pass decided something under, for the place the thing is done to
-/// read again.
-///
-/// A pass reads its mode, decides, and then waits for the engine — for as
-/// long as whatever holds it takes, a whole hand-back of stranded input
-/// included. The lifecycle it decided under can end in that wait. So each
-/// act that may not outlive it asks again with the engine held: a rollback,
-/// the bound, a confirm, a Welcome's hand-over, a full advance. One that no
-/// longer holds is not made, and its record stays as it is stored.
-#[derive(Clone, Copy)]
-pub(crate) struct Still<'a> {
-    source: &'a dyn ModeSource,
-    decided: DriveMode,
-}
-
-impl<'a> Still<'a> {
-    pub(crate) const fn new(source: &'a dyn ModeSource, decided: DriveMode) -> Self {
-        Self { source, decided }
-    }
-
-    /// For a caller whose mode cannot change under it.
-    pub(crate) const fn always(mode: &'a DriveMode) -> Self {
-        Self {
-            source: mode,
-            decided: *mode,
-        }
-    }
-
-    /// Whether what was decided may still be done: the call's lifecycle
-    /// stands, and its mode is the one the decision was made in.
-    pub(crate) fn holds(&self) -> bool {
-        self.source.stands() && self.source.mode() == self.decided
-    }
-
-    /// The mode the decision was made in.
-    pub(crate) const fn decided(&self) -> DriveMode {
-        self.decided
-    }
-}
-
-/// Transport message ids — relay-visible event ids — that have a stored
-/// fanout row. Process-wide: a row belongs to one session, and every relay
-/// manager of the process must refuse its event.
-static OWNED: Mutex<BTreeSet<Vec<u8>>> = Mutex::new(BTreeSet::new());
-
-/// Rows a drive is under way for.
-static DRIVING: Mutex<BTreeSet<Vec<u8>>> = Mutex::new(BTreeSet::new());
-
-/// Woken each time a drive lets go of a row.
-static RELEASED: std::sync::LazyLock<tokio::sync::Notify> =
-    std::sync::LazyLock::new(tokio::sync::Notify::new);
-
-/// Records that `message` has a stored fanout row.
-pub(crate) fn own(message: &MessageId) {
-    OWNED
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .insert(message.as_slice().to_vec());
-}
-
-/// Records that `message`'s fanout row is gone.
-pub(crate) fn release(message: &MessageId) {
-    OWNED
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .remove(message.as_slice());
-}
-
-/// Whether the event `id` names has a stored fanout row, so only
-/// [`drive_one`] may send it.
-///
-/// A relay's `OK` names an event and nothing else. A second sender of a
-/// fanout's event on the publish client — at any time, since a send made
-/// while a socket is down is queued and written by the next connection —
-/// would have its answers counted as the fanout's own, and three refusals
-/// would stop proving that every attempt was refused.
-#[must_use]
-pub fn is_owned(id: &EventId) -> bool {
-    OWNED
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .contains(id.as_bytes().as_slice())
-}
-
-/// The one drive a row may have at a time, released on drop.
-struct Driving(Vec<u8>);
-
-impl Driving {
-    fn claim(id: &FanoutId) -> Option<Self> {
-        Self::claim_message(id.message())
-    }
-
-    fn claim_message(message: &MessageId) -> Option<Self> {
-        let key = message.as_slice().to_vec();
-        let free = DRIVING
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(key.clone());
-        // Built only when the claim is this one's: dropping a `Driving`
-        // releases the row.
-        free.then(|| Self(key))
-    }
-
-    /// Whether a drive of the row `message` names is under way in this
-    /// process.
-    fn under_way(message: &MessageId) -> bool {
-        DRIVING
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .contains(message.as_slice())
-    }
-
-    /// Completes once no drive of the row `message` names is under way.
-    async fn let_go(message: &MessageId) {
-        loop {
-            let released = RELEASED.notified();
-            tokio::pin!(released);
-            // Registered before the read, so a release between the two wakes it.
-            released.as_mut().enable();
-            if !Self::under_way(message) {
-                return;
-            }
-            #[cfg(any(test, feature = "test-utils"))]
-            ROW_WAITED.notify_one();
-            released.await;
-        }
-    }
-}
-
-impl Drop for Driving {
-    fn drop(&mut self) {
-        DRIVING
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&self.0);
-        RELEASED.notify_waiters();
-    }
-}
-
-/// Woken when a call starts waiting for a row another drive holds.
-#[cfg(any(test, feature = "test-utils"))]
-static ROW_WAITED: std::sync::LazyLock<tokio::sync::Notify> =
-    std::sync::LazyLock::new(tokio::sync::Notify::new);
-
-/// What [`hold_fanout_row_for_test`] holds: the row is another drive's until
-/// this is dropped.
-#[cfg(any(test, feature = "test-utils"))]
-pub struct RowHoldForTest(#[allow(dead_code)] Driving);
-
-/// Holds `id`'s row as a drive under way does, if no drive holds it.
-#[cfg(any(test, feature = "test-utils"))]
-#[must_use]
-pub fn hold_fanout_row_for_test(id: &FanoutId) -> Option<RowHoldForTest> {
-    Driving::claim(id).map(RowHoldForTest)
-}
-
-/// Completes once a call starts waiting for a row another drive holds.
-#[cfg(any(test, feature = "test-utils"))]
-pub async fn a_row_is_waited_for_test() {
-    ROW_WAITED.notified().await;
-}
-
-/// Completes once no drive of `id`'s row is under way: what a test seam that
-/// drives a record beside a live plane waits on instead of the clock.
-#[cfg(any(test, feature = "test-utils"))]
-pub async fn fanout_row_let_go_for_test(id: &FanoutId) {
-    Driving::let_go(id.message()).await;
-}
-
-/// Called with a change's own row just before its call first drives it.
-#[cfg(any(test, feature = "test-utils"))]
-type ChangeDriveHook = Box<dyn FnOnce(&FanoutId) + Send>;
-
-#[cfg(any(test, feature = "test-utils"))]
-static BEFORE_CHANGE_DRIVE: Mutex<Vec<(GroupId, ChangeDriveHook)>> = Mutex::new(Vec::new());
-
-/// Runs `hook` with the row of `group_id`'s next change just before its call
-/// drives it.
-#[cfg(any(test, feature = "test-utils"))]
-pub fn before_next_change_drive_for_test(
-    group_id: &GroupId,
-    hook: impl FnOnce(&FanoutId) + Send + 'static,
-) {
-    BEFORE_CHANGE_DRIVE
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .push((group_id.clone(), Box::new(hook)));
-}
-
-/// What a drive sends through: one fanout's signed event to one relay,
-/// answered with what that relay did. [`FanoutTransport`](super::FanoutTransport)
-/// in the product.
-#[async_trait::async_trait]
-pub trait FanoutSend: Send + Sync {
-    /// Takes `target`'s relay for one call, waiting no longer than
-    /// [`GATE_WAIT_SECS`] for whoever has it. `None` when it could not be
-    /// had: the driver then begins no attempt for that relay.
-    async fn take(&self, target: &str) -> Option<Taken>;
-
-    /// Sends `message`'s event to `target`, a relay URL exactly as the fanout
-    /// froze it, under `taken`, which is held until the call has returned.
-    async fn publish(
-        &self,
-        target: &str,
-        message: &TransportMessage,
-        taken: Taken,
-    ) -> FanoutTargetOutcome;
-
-    /// Offers a location's `event` to every one of `targets` — relay URLs
-    /// exactly as its record froze them — once (an authenticating transport
-    /// once more, as the identity, to a relay that answered `auth-required:`
-    /// when no relay took it), inside the location window, and answers what
-    /// the transport did, unchanged: one relay's `OK` is a
-    /// success, and when no relay took it and a relay's `invalid:`,
-    /// `blocked:` or unprefixed refusal blamed the timestamp it is
-    /// [`RelayError::DeviceClockRejected`](crate::relay::RelayError::DeviceClockRejected)
-    /// (`clock_skew::classify_publish_outcome`).
-    ///
-    /// Haven's own transport, not MDK's relay client: one anonymous attempt
-    /// a relay where that client makes up to three, and the relay's words kept
-    /// for the clock verdict where it discards them
-    /// (`docs/MDK_UPSTREAM_TRACKER.md` T-APP-TRANSPORT). No relay is taken
-    /// for it ([`Self::take`]): a location never waits behind a commit's
-    /// call, and never makes one wait.
-    async fn publish_location(
-        &self,
-        event: &nostr::prelude::Event,
-        targets: &[String],
-    ) -> RelayResult<PublishResult>;
-}
-
-/// A relay held for one fanout call ([`FanoutSend::take`]): nothing else is
-/// sent to it through the same transport until this is dropped.
-///
-/// It is taken BEFORE the attempt is stored, because MDK's record counts an
-/// attempt from the moment it is marked as begun
-/// (`traits/src/transport_adapter.rs` 553-557) and that count is what paces
-/// the relay: a call that waited behind another send and never left the
-/// device must not be stored at all.
-pub struct Taken {
-    _gates: Vec<tokio::sync::OwnedMutexGuard<()>>,
-}
-
-impl Taken {
-    /// Holding `gates`.
-    pub(super) const fn holding(gates: Vec<tokio::sync::OwnedMutexGuard<()>>) -> Self {
-        Self { _gates: gates }
-    }
-
-    /// For a transport, or a target, with nothing to hold.
-    #[must_use]
-    pub const fn nothing() -> Self {
-        Self { _gates: Vec::new() }
-    }
-}
-
-/// The clock a fanout's staging and attempt times are read from.
+/// The wall clock a pass measures its deadlines on, in milliseconds.
 pub trait FanoutClock: Send + Sync {
     /// Milliseconds since the Unix epoch.
     fn now_ms(&self) -> u64;
-
-    /// Completes once this clock reads `at_ms`: how a call's budget ends a
-    /// wait on a relay. The device's clock waits the difference out; a clock
-    /// a test sets completes when the test moves it there.
-    fn until<'a>(&'a self, at_ms: u64) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
-        let wait = Duration::from_millis(at_ms.saturating_sub(self.now_ms()));
-        Box::pin(tokio::time::sleep(wait))
-    }
 }
 
-/// The device's wall clock.
+/// The system's clock.
 pub struct WallClock;
 
 impl FanoutClock for WallClock {
     fn now_ms(&self) -> u64 {
-        u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0)
-    }
-}
-
-// ── Pacing: when a relay may be sent to again ────────────────────────────────
-
-/// The first wait before an event is sent again to a relay whose answer left
-/// nothing proven: a timeout, a lost `OK`, an interrupted call.
-///
-/// MDK's `FROZEN_FANOUT_AMBIGUOUS_RETRY_BASE_MS`, by value (v0.10.4
-/// `marmot-account/src/runtime.rs` 71).
-pub const AMBIGUOUS_RETRY_BASE_MS: u64 = 30_000;
-
-/// The longest wait between two calls to one relay. MDK's
-/// `FROZEN_FANOUT_AMBIGUOUS_RETRY_MAX_MS`, by value (`runtime.rs` 72).
-pub const RETRY_MAX_MS: u64 = 3_600_000;
-
-/// The wait after a call that could not reach the relay at all, for the first
-/// [`UNAVAILABLE_PROMPT_CALLS`] such calls. MDK's
-/// `FROZEN_FANOUT_UNAVAILABLE_RETRY_DELAY_MS`, by value (`runtime.rs` 76).
-pub const UNAVAILABLE_RETRY_DELAY_MS: u64 = 5_000;
-
-/// How many unreachable calls in a row are retried promptly.
-///
-/// Each of them at [`UNAVAILABLE_RETRY_DELAY_MS`]; after that the waits
-/// double from [`AMBIGUOUS_RETRY_BASE_MS`]. Haven's: MDK's host retries an
-/// unreachable relay at five seconds without end.
-pub const UNAVAILABLE_PROMPT_CALLS: u32 = 3;
-
-/// The first wait after a relay answered `rate-limited:`; it doubles from
-/// there. Haven's: MDK's host retries such a relay after five seconds.
-pub const RATE_LIMITED_RETRY_BASE_MS: u64 = 60_000;
-
-/// A rate-limited wait is stretched by up to one part in this many.
-pub const RATE_LIMITED_JITTER_DIVISOR: u64 = 4;
-
-/// How many times one drive asks the engine to confirm an acknowledged
-/// commit when the store answers that it is busy.
-///
-/// MDK's host's `MAX_CONFIRM_ATTEMPTS`, by value (`runtime.rs` 3118): the
-/// confirm is idempotent, and its durable transaction either lands whole or
-/// not at all.
-pub const CONFIRM_ATTEMPTS: u32 = 4;
-
-/// How long after it was staged a fanout is still retried.
-///
-/// Haven's bound, with two uses: an applied commit's record ends then, and a
-/// pending commit that was never possibly exposed is undone then. The figure
-/// is MDK's `TRANSPORT_FANOUT_RETENTION_SECS` (`runtime.rs` 70), which MDK
-/// applies to its Welcome records only: its host retries a commit's fanout
-/// without end (`docs/MDK_UPSTREAM_TRACKER.md` T-FANOUT).
-pub const FANOUT_BOUND_MS: u64 = 24 * 60 * 60 * 1_000;
-
-/// The first wait before the engine's own commit for a circle — the eviction
-/// of a member who left — is staged again after the driver rolled one back.
-///
-/// It doubles with each rollback in a row, to [`RETRY_MAX_MS`]
-/// (`SessionManager::restaging_held`). Haven's: MDK re-arms a rolled-back
-/// eviction for its next pass.
-pub const RESTAGE_BASE_MS: u64 = 60_000;
-
-/// How long a drive waits for a relay another send holds before it leaves
-/// that relay for its next pass ([`FanoutSend::take`]).
-///
-/// The other send is another record's call, a location send, or a plain
-/// publish of an event with no record (a Welcome, a relay list). Nothing has
-/// been begun by then, and nothing is stored.
-pub const GATE_WAIT_SECS: u64 = 5;
-
-/// The longest one row can take in a drive, and so what a wake must still
-/// have left for a row to be begun in it.
-///
-/// The wait for its relays, MDK's client's own ceiling for a call, the one
-/// authenticated resend a relay that answered `auth-required:` is made inside
-/// that call ([`AUTH_RETRY_MS`](crate::relay::manager::AUTH_RETRY_MS)), and
-/// every deadline the fold of its resolution may wait out.
-pub const ROW_BUDGET_MS: u64 = (GATE_WAIT_SECS + MDK_CALL_CEILING_SECS) * 1_000
-    + crate::relay::manager::AUTH_RETRY_MS
-    + FOLD_BUDGET_MS;
-
-/// The longest the fold of one resolution waits for the engine's own
-/// deadlines.
-pub const FOLD_BUDGET_MS: u64 = crate::relay::retick::MAX_CONVERGENCE_RETICKS as u64
-    * cgka_engine::canonicalization::V1_SETTLEMENT_QUIESCENCE_MS;
-
-/// What a wake must still have left for a publish of something with no
-/// record to be begun.
-///
-/// A Welcome sent from its record, or a proposal no record could be
-/// written for: the figure is that publisher's own longest run against
-/// relays that never answer, and then the one authenticated resend to the
-/// relays that asked for it.
-pub const PUBLISHER_BUDGET_MS: u64 =
-    crate::relay::manager::PUBLISH_LADDER_MS + crate::relay::manager::AUTH_RETRY_MS;
-
-/// How long after a pass of Welcome sends began its other sends are still
-/// waited for once every record of the pass has been acknowledged.
-///
-/// One attempt of the publisher's ladder: the connect and the `OK` window.
-/// What a relay that answers within it acknowledges is still a copy of the
-/// Welcome on that relay; what it cuts off is a copy nothing owes, never a
-/// record's delivery. A relay that would take the Welcome only on a later
-/// attempt of its ladder is not sent it by this pass.
-pub const WELCOME_COPY_WINDOW_MS: u64 = crate::relay::manager::PUBLISH_ATTEMPT_MS;
-
-/// What a drive asks to be woken after when a relay it wants was not free.
-///
-/// The relay is being called for another record, or was held by another
-/// send for the whole of [`GATE_WAIT_SECS`]: that call ends within MDK's
-/// ceiling, and a zero would have a scheduler spin until it does.
-pub const BUSY_RETRY_MS: u64 = UNAVAILABLE_RETRY_DELAY_MS;
-
-/// What a relay's last unresolved answer was, which decides how long it is
-/// left alone.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Backoff {
-    /// Nothing was proven: MDK's schedule for a possibly exposed target.
-    Ambiguous,
-    /// The relay could not be reached and nothing was sent.
-    Unreachable,
-    /// The relay said to slow down.
-    RateLimited,
-}
-
-/// How long a relay is left alone after its `calls`-th unresolved call in a
-/// row, the last of which ended as `backoff`. `seed` spreads a rate-limited
-/// wait: devices a relay limited at one moment must not all return at one
-/// moment.
-fn retry_delay_ms(backoff: Backoff, calls: u32, seed: u64) -> u64 {
-    let doubling = |base: u64, doublings: u32| {
-        base.saturating_mul(1_u64 << doublings.min(7))
-            .min(RETRY_MAX_MS)
-    };
-    match backoff {
-        // MDK's rule, by value (`runtime.rs` 4491-4500).
-        Backoff::Ambiguous => doubling(AMBIGUOUS_RETRY_BASE_MS, calls.saturating_sub(1)),
-        Backoff::Unreachable if calls <= UNAVAILABLE_PROMPT_CALLS => UNAVAILABLE_RETRY_DELAY_MS,
-        Backoff::Unreachable => doubling(
-            AMBIGUOUS_RETRY_BASE_MS,
-            calls - UNAVAILABLE_PROMPT_CALLS - 1,
-        ),
-        Backoff::RateLimited => {
-            let wait = doubling(RATE_LIMITED_RETRY_BASE_MS, calls.saturating_sub(1));
-            wait.saturating_add(seed % (wait / RATE_LIMITED_JITTER_DIVISOR + 1))
-                .min(RETRY_MAX_MS)
-        }
-    }
-}
-
-/// When one relay may next be sent a fanout's event, from every stored fanout
-/// that still owes it one.
-///
-/// Per RELAY, never per row: several rows can owe one relay, and a relay that
-/// is failing is failing for all of them. Every unresolved call to it —
-/// whichever row made it — lengthens the wait, so the calls a relay receives
-/// follow one schedule however many rows are waiting on it. MDK's host paces
-/// each row on its own (`marmot-account/src/runtime.rs` 4481-4512).
-///
-/// An acknowledgement from the relay that is later than its latest unresolved
-/// call ends the wait: a newer commit it has just taken is followed by the
-/// older ones it still owes in the same pass, in staging order. And what
-/// failed BEFORE that acknowledgement is history, not part of the relay's
-/// present trouble: only unresolved calls begun since count towards its
-/// wait, so a record kept long after it ended does not leave a relay that
-/// has since proved itself at the longest wait after one new failure.
-///
-/// A stored instant ahead of `now_ms` is not read at all: the clock was
-/// stepped back since it was written. Its own row is then due and is stamped
-/// again by the call that follows; but a row that is never stamped again — a
-/// finished record kept inert, one the engine no longer holds — would
-/// otherwise make every other row owing that relay due on every drive, for
-/// the size of the step. Until the clock passes it, that row's part of the
-/// relay's history is simply not counted.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RelayDue {
-    /// Nothing unresolved is on record: it may be sent to now.
-    Now,
-    /// A call to it is under way for another row.
-    Busy,
-    /// Not before this instant, in the fanout clock's milliseconds.
-    At(u64),
-}
-
-fn relay_due(
-    all: &[OutboundFanout],
-    driven: &OutboundFanout,
-    relay: &RelayUrl,
-    now_ms: u64,
-) -> RelayDue {
-    let readable = |at: u64| at <= now_ms;
-    let names_relay = |endpoint: &TransportEndpoint| {
-        RelayUrl::parse(endpoint.as_str()).ok().as_ref() == Some(relay)
-    };
-    // The most recent call the relay acknowledged, for any row.
-    let acknowledged: Option<u64> = all
-        .iter()
-        .map(|row| {
-            if row.message_id() == driven.message_id() {
-                driven
-            } else {
-                row
-            }
-        })
-        .flat_map(|row| {
-            row.request()
-                .target
-                .endpoints()
-                .iter()
-                .enumerate()
-                .filter(|(index, endpoint)| {
-                    names_relay(endpoint)
-                        && row.target_status(*index) == Some(FanoutTargetStatus::Accepted)
-                })
-                .filter_map(|(index, _)| row.target_last_attempt_at_ms(index))
-                .collect::<Vec<_>>()
-        })
-        .filter(|at| readable(*at))
-        .max();
-    let mut calls = 0_u32;
-    // The most recent unresolved call: when it began, how it ended, and the
-    // row it was made for.
-    let mut latest: Option<(u64, Backoff, u64)> = None;
-    for row in all {
-        // The driven row is read from the drive's own copy, which already
-        // carries what this drive recorded.
-        let is_driven = row.message_id() == driven.message_id();
-        let row = if is_driven { driven } else { row };
-        let mut row_calls = 0_u32;
-        for (index, endpoint) in row.request().target.endpoints().iter().enumerate() {
-            if !names_relay(endpoint) {
-                continue;
-            }
-            let began = row.target_last_attempt_at_ms(index).unwrap_or(0);
-            if !readable(began) {
-                continue;
-            }
-            let backoff = match row.target_status(index) {
-                Some(FanoutTargetStatus::Attempting) if !is_driven => {
-                    if Driving::under_way(row.message_id()) {
-                        return RelayDue::Busy;
-                    }
-                    // Left by a call that never returned.
-                    Backoff::Ambiguous
-                }
-                Some(FanoutTargetStatus::PossiblyExposed) => Backoff::Ambiguous,
-                Some(FanoutTargetStatus::RetryableUnavailable) => {
-                    if row
-                        .target_failure(index)
-                        .is_some_and(|failure| failure.rejection_category.is_some())
-                    {
-                        Backoff::RateLimited
-                    } else {
-                        Backoff::Unreachable
-                    }
-                }
-                _ => continue,
-            };
-            // Failed before the relay last took something: over.
-            if acknowledged.is_some_and(|at| at > began) {
-                continue;
-            }
-            // Two spellings of one relay in one row are one call.
-            row_calls = row_calls.max(row.target_attempt_count(index));
-            if latest.is_none_or(|(at, _, _)| began >= at) {
-                let seed = row
-                    .message_id()
-                    .as_slice()
-                    .iter()
-                    .take(8)
-                    .fold(0_u64, |seed, byte| (seed << 8) | u64::from(*byte));
-                latest = Some((began, backoff, seed));
-            }
-        }
-        calls = calls.saturating_add(row_calls);
-    }
-    // With nothing unresolved since the relay last took an event, what it is
-    // still owed follows at once rather than waiting out a back-off it has
-    // just shown to be over.
-    latest.map_or(RelayDue::Now, |(began, backoff, seed)| {
-        RelayDue::At(began.saturating_add(retry_delay_ms(backoff, calls, seed)))
-    })
-}
-
-/// Where one drive left a commit's fanout.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FanoutStatus {
-    /// A relay acknowledged the commit and the engine applied it — in this
-    /// drive or an earlier one. Its record lives on while a relay is still
-    /// owed an attempt or a retry, and is gone when this drive ended it.
-    Confirmed,
-    /// Every relay proved it did not take the commit and none was ever
-    /// possibly exposed: the engine discarded it.
-    RolledBack,
-    /// No relay has acknowledged it, and at least one may hold it or could
-    /// not be reached. The commit stays staged.
-    Unresolved,
-    /// The row no longer described a commit the engine holds, and was
-    /// removed: its commit had been discarded by some other path (a
-    /// different commit the engine held under its ref was rolled back), or
-    /// nothing was staged behind it and nothing had been sent under it.
-    Stale,
-    /// Another drive of this row is under way.
-    Busy,
-    /// The row is a bare proposal's: there is nothing to confirm or roll
-    /// back. It was sent to each relay that was due, and is gone once enough
-    /// of them hold it, its day is over, or nothing can act on it any more:
-    /// its circle has left its epoch, or this device is no longer in the
-    /// circle.
-    Proposal,
-    /// The row is an application message's: not this function's to drive.
-    NotACommit,
-    /// No such row: it has ended, or its group is not live.
-    Gone,
-}
-
-/// What one [`drive_one`] did.
-///
-/// **No `Debug`, deliberately**: it carries handles, Welcomes and a folded
-/// engine batch.
-#[must_use]
-pub struct DriveOutcome {
-    /// Where the commit stands.
-    pub status: FanoutStatus,
-    /// What resolving the commit released: the locations the engine
-    /// replayed, and a proposal whose record could not be written, to be
-    /// published once as it is. Never a commit: whatever the resolution and
-    /// the advances after it staged is in [`Self::staged`].
-    pub replayed: DecryptedIngest,
-    /// Fanouts staged while resolving this one: the next eviction of a
-    /// cascade, a change the user had queued, a leave proposed again.
-    pub staged: Vec<FanoutId>,
-    /// The record holds Welcomes that were NOT handed over because their
-    /// invite's commit is provisionally set aside. They wait with it.
-    pub welcomes_withheld: bool,
-    /// The record's commit is still stored as sent, a relay may hold it, and
-    /// the engine no longer holds it staged: nothing here can resolve it. The
-    /// engine disposes of it in its next convergence pass, which it opens
-    /// only when a plane asks for the circle's deadline.
-    pub unheld: bool,
-    /// What this drive did that its circle must be told whoever was waiting:
-    /// each is also kept durably until it is acknowledged
-    /// (`SessionManager::change_notice`, `acknowledge_change_notice`).
-    pub notes: Vec<ChangeNote>,
-    /// How long until a relay this row still owes a call may be sent to
-    /// again, or until its bound could end it, when the row is still stored
-    /// and something can be done for it then. Nothing for a pending commit a
-    /// relay may hold once a day has passed since it was staged: it is sent
-    /// again only on a wake the device has for some other reason, so that an
-    /// unanswering relay is not handed a timetable of where the device is.
-    /// Relative, and never logged.
-    pub retry_after_ms: Option<u64>,
-    /// What a relay's refusal during this drive blamed on this device's
-    /// clock: evidence for the clock check, never the relay's words.
-    pub clock_rejected: Option<crate::relay::clock_skew::DeviceClockComplaint>,
-    /// The error that cut the drive short after it had already collected
-    /// what is above. It is never a reason to roll anything back: the stored
-    /// row says where the commit stands.
-    pub error: Option<CircleError>,
-}
-
-impl DriveOutcome {
-    fn of(status: FanoutStatus) -> Self {
-        Self {
-            status,
-            replayed: DecryptedIngest::default(),
-            staged: Vec::new(),
-            welcomes_withheld: false,
-            unheld: false,
-            notes: Vec::new(),
-            retry_after_ms: None,
-            clock_rejected: None,
-            error: None,
-        }
-    }
-
-    /// Takes in what a resolution left, whether or not it failed. `status`
-    /// is where the commit stands if it did not.
-    fn resolved(
-        &mut self,
-        status: FanoutStatus,
-        resolution: FanoutResolution,
-    ) -> Result<(), CircleError> {
-        self.replayed.results.extend(resolution.replayed.results);
-        self.replayed
-            .proposals
-            .extend(resolution.replayed.proposals);
-        self.staged.extend(resolution.staged);
-        match resolution.error {
-            None => {
-                self.status = status;
-                Ok(())
-            }
-            Some(e) => Err(e),
-        }
-    }
-
-    /// Whether an error may still be returned in this outcome's place.
-    fn carries_nothing(&self) -> bool {
-        self.status == FanoutStatus::Unresolved
-            && self.replayed.results.is_empty()
-            && self.replayed.proposals.is_empty()
-            && self.staged.is_empty()
-            && !self.welcomes_withheld
-            && self.notes.is_empty()
-            && self.clock_rejected.is_none()
-    }
-}
-
-/// What Security Rule 13 lets a drive do with a commit's fanout.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Decision {
-    Confirm,
-    RollBack,
-    Leave,
-}
-
-/// Confirm on the first acknowledgement and never before. Roll back only when
-/// every frozen target is terminal, none accepted, and none was EVER possibly
-/// exposed — read from the record's sticky exposure flags, which outlive a
-/// later refusal, never from the targets' current statuses. The engine checks
-/// the first two (v0.10.4 `cgka-engine/src/publish.rs` 393-411) and not the
-/// third; MDK's host does (`marmot-account/src/runtime.rs` 4041-4044).
-///
-/// A record frozen for no relay proves nothing about its commit — it is the
-/// trial an open wrote for a removal it found staged, not yet given the
-/// relays it may already be on — and is never rolled back.
-///
-/// Only [`DriveMode::Full`] rolls a commit back: [`DriveMode::FinishOnly`]
-/// leaves a record every relay refused exactly as it is stored. Either mode
-/// confirms on an acknowledgement — whether a drive that only finishes has
-/// the room to is [`settle`]'s to say.
-fn decide(fanout: &OutboundFanout, mode: DriveMode) -> Decision {
-    let outcome = fanout.outcome();
-    if outcome.mls_confirmation_required {
-        Decision::Confirm
-    } else if mode == DriveMode::FinishOnly {
-        Decision::Leave
-    } else if fanout.pending_ref().is_some()
-        && !fanout.request().target.endpoints().is_empty()
-        && outcome.fanout_complete
-        && outcome.accepted_targets == 0
-        && !fanout.possible_exposure()
-    {
-        Decision::RollBack
-    } else {
-        Decision::Leave
-    }
-}
-
-/// One relay a drive sends to: every frozen target that names it, the first
-/// being the spelling it is sent under.
-struct Attempt {
-    spellings: Vec<usize>,
-}
-
-/// The relays `fanout` still owes an attempt and that may be sent to at
-/// `now_ms`, each once, and how long until the soonest of the others may be.
-///
-/// A routing component is unique by bytes only, so two of its entries can
-/// spell one relay: a second call would be answered `duplicate:` and count
-/// one operator's acknowledgement twice.
-///
-/// Two things are due whatever the schedule says. A wait longer than any the
-/// schedule gives means the stored attempt lies ahead of the clock — the
-/// clock was stepped back — and waiting it out would leave a pending removal
-/// unsent for the size of the step. And a commit nothing has yet been sent
-/// for is not left behind a back-off some other commit earned: when none of
-/// its relays is free, its first drive calls the soonest one anyway — one
-/// call per commit, ever.
-fn due_attempts(
-    all: &[OutboundFanout],
-    fanout: &OutboundFanout,
-    now_ms: u64,
-) -> (Vec<Attempt>, Option<u64>) {
-    let (due, retry_after_ms, _) = due_or_busy(all, fanout, now_ms);
-    (due, retry_after_ms)
-}
-
-/// [`due_attempts`], and whether a relay `fanout` still owes an attempt is
-/// being called for another row: owed, not due only because it is taken, and
-/// so not tried by a drive that finds it so.
-fn due_or_busy(
-    all: &[OutboundFanout],
-    fanout: &OutboundFanout,
-    now_ms: u64,
-) -> (Vec<Attempt>, Option<u64>, bool) {
-    let mut owed: Vec<(Option<RelayUrl>, Attempt)> = Vec::new();
-    for (index, endpoint) in fanout.request().target.endpoints().iter().enumerate() {
-        if !fanout
-            .target_status(index)
-            .is_some_and(FanoutTargetStatus::is_outstanding)
-        {
-            continue;
-        }
-        let relay = RelayUrl::parse(endpoint.as_str()).ok();
-        match owed
-            .iter_mut()
-            .find(|(known, _)| relay.is_some() && *known == relay)
-        {
-            Some((_, attempt)) => attempt.spellings.push(index),
-            None => owed.push((
-                relay,
-                Attempt {
-                    spellings: vec![index],
-                },
-            )),
-        }
-    }
-    let mut retry_after_ms: Option<u64> = None;
-    let mut due = Vec::new();
-    let mut soonest: Option<(u64, Attempt)> = None;
-    let mut a_relay_is_busy = false;
-    for (relay, attempt) in owed {
-        // A target that parses as no relay is refused by the transport before
-        // anything is handed over: nothing to pace.
-        let wait = match relay.map_or(RelayDue::Now, |relay| {
-            relay_due(all, fanout, &relay, now_ms)
-        }) {
-            RelayDue::Now => None,
-            RelayDue::At(at) => {
-                let at = at.max(hourly_floor(fanout, &attempt, now_ms));
-                (at > now_ms && at - now_ms <= RETRY_MAX_MS).then(|| (at - now_ms, false))
-            }
-            // The other row's call ends within the transport's own ceiling;
-            // this row asks again on its next drive.
-            RelayDue::Busy => Some((BUSY_RETRY_MS, true)),
-        };
-        match wait {
-            None => due.push(attempt),
-            Some((wait, busy)) => {
-                a_relay_is_busy |= busy;
-                retry_after_ms = Some(retry_after_ms.map_or(wait, |least| least.min(wait)));
-                if !busy && soonest.as_ref().is_none_or(|(least, _)| wait < *least) {
-                    soonest = Some((wait, attempt));
-                }
-            }
-        }
-    }
-    // A commit only. A leave is proposed again at every epoch its circle
-    // reaches, and any member can move the epoch: a first call that ignored
-    // the relay's wait would be a call per epoch to a relay that is backing
-    // off.
-    let a_commit_nothing_was_sent_for = fanout.mls_state() != FanoutMlsState::NotApplicable
-        && fanout
-            .target_statuses()
-            .iter()
-            .all(|status| *status == FanoutTargetStatus::NotAttempted);
-    if due.is_empty() && a_commit_nothing_was_sent_for {
-        due.extend(soonest.map(|(_, attempt)| attempt));
-    }
-    (due, retry_after_ms, a_relay_is_busy)
-}
-
-/// Whether `fanout` is a pending commit a relay may hold whose first day is
-/// over: one that is sent again only on wakes the app has anyway
-/// ([`wake_after_ms`]), and to a relay at most once an hour
-/// ([`hourly_floor`]).
-fn exposed_past_its_first_day(fanout: &OutboundFanout, now_ms: u64) -> bool {
-    fanout.pending_ref().is_some()
-        && fanout.possible_exposure()
-        && now_ms.saturating_sub(fanout.created_at_ms()) >= FANOUT_BOUND_MS
-}
-
-/// The earliest `fanout` may next be sent to the relay `attempt` names when
-/// it is [`exposed_past_its_first_day`]: an hour after its own last call
-/// there. Zero for every other record.
-///
-/// The schedule's waits grow with the calls a relay has been made, so a
-/// commit whose device was off for its first day would otherwise be sent
-/// every few minutes of the second — the same bytes, from wherever the
-/// device then is, to a relay that may be answering nothing on purpose.
-fn hourly_floor(fanout: &OutboundFanout, attempt: &Attempt, now_ms: u64) -> u64 {
-    if !exposed_past_its_first_day(fanout, now_ms) {
-        return 0;
-    }
-    attempt
-        .spellings
-        .iter()
-        .filter_map(|index| fanout.target_last_attempt_at_ms(*index))
-        .max()
-        .map_or(0, |last| last.saturating_add(RETRY_MAX_MS))
-}
-
-/// A stored fanout refused an update the driver built from its own targets.
-fn refused(_: TransportAdapterError) -> CircleError {
-    CircleError::Mls("the stored fanout refused an update".to_string())
-}
-
-/// Stores a target found `Attempting` as possibly exposed: its call never
-/// returned — the process died, or the drive's future was dropped — and the
-/// frame it may have queued or sent is still out there to be answered.
-fn record_interrupted(fanout: &mut OutboundFanout) -> Result<bool, CircleError> {
-    let endpoints = fanout.request().target.endpoints().to_vec();
-    let mut any = false;
-    for (index, endpoint) in endpoints.iter().enumerate() {
-        if fanout.target_status(index) == Some(FanoutTargetStatus::Attempting) {
-            fanout
-                .record_target_failure(index, interrupted(endpoint))
-                .map_err(refused)?;
-            any = true;
-        }
-    }
-    Ok(any)
-}
-
-/// Records one relay's answer on every frozen target that spells it.
-fn record(
-    fanout: &mut OutboundFanout,
-    attempt: &Attempt,
-    answer: FanoutTargetOutcome,
-) -> Result<(), CircleError> {
-    let failure = match answer {
-        FanoutTargetOutcome::Accepted => None,
-        FanoutTargetOutcome::Failed(failure) => Some(failure.into_mdk_failure()),
-    };
-    for &index in &attempt.spellings {
-        match &failure {
-            None => fanout.mark_target_accepted(index).map_err(refused)?,
-            Some(failure) => {
-                let endpoint = fanout.request().target.endpoints()[index].clone();
-                fanout
-                    .record_target_failure(
-                        index,
-                        TransportEndpointFailure {
-                            endpoint,
-                            ..failure.clone()
-                        },
-                    )
-                    .map_err(refused)?
-            }
-        };
-    }
-    Ok(())
-}
-
-// ── When a fanout ends ───────────────────────────────────────────────────────
-
-/// How many distinct relays have acknowledged `fanout`'s event. Two frozen
-/// spellings of one relay are one acknowledgement, as they were one call.
-fn accepted_relays(fanout: &OutboundFanout) -> usize {
-    let mut relays: Vec<RelayUrl> = Vec::new();
-    for (index, endpoint) in fanout.request().target.endpoints().iter().enumerate() {
-        if fanout.target_status(index) != Some(FanoutTargetStatus::Accepted) {
-            continue;
-        }
-        if let Ok(relay) = RelayUrl::parse(endpoint.as_str()) {
-            if !relays.contains(&relay) {
-                relays.push(relay);
-            }
-        }
-    }
-    relays.len()
-}
-
-/// Whether a frozen relay has not had one attempt run to an answer: never
-/// begun, or begun and never returned. Such a target is owed that attempt
-/// whatever else is true of the record (`transports/nostr.md`, "Publish
-/// targets and acknowledgements": every snapshotted relay is attempted).
-fn owes_an_attempt(fanout: &OutboundFanout) -> bool {
-    (0..fanout.target_statuses().len()).any(|index| match fanout.target_status(index) {
-        Some(FanoutTargetStatus::NotAttempted) => true,
-        Some(FanoutTargetStatus::PossiblyExposed) => fanout
-            .target_failure(index)
-            .is_some_and(|failure| failure.reason == INTERRUPTED),
-        _ => false,
-    })
-}
-
-/// The instant an APPLIED commit's day of retries is counted from: when it
-/// was staged, or when the first relay that holds it was sent it, whichever
-/// is later. A commit a relay took only after a long silence would otherwise
-/// end in the pass that applied it, held by that one relay.
-fn retried_since_ms(fanout: &OutboundFanout) -> u64 {
-    let first_held = (0..fanout.target_statuses().len())
-        .filter(|index| fanout.target_status(*index) == Some(FanoutTargetStatus::Accepted))
-        .filter_map(|index| fanout.target_last_attempt_at_ms(index))
-        .min();
-    fanout.created_at_ms().max(first_held.unwrap_or(0))
-}
-
-/// Whether an APPLIED commit's record has nothing left to do: every frozen
-/// relay has answered an attempt, and either none is left to retry, or two
-/// distinct relays hold the commit (one, when one is all it was frozen for:
-/// the count frozen at staging), or the bound has passed
-/// ([`retried_since_ms`]).
-///
-/// The bound is read off the device's clock, so a clock may end a record
-/// early: that costs retries, never the commit. A stored instant that lies
-/// AHEAD of the clock by more than the schedule's longest wait means the
-/// clock was stepped back and the record's age can no longer be known; it
-/// ends then too, rather than live on for the size of the step. A smaller
-/// difference is an ordinary correction and ends nothing.
-fn finished(fanout: &OutboundFanout, now_ms: u64) -> bool {
-    if owes_an_attempt(fanout) {
-        return false;
-    }
-    let stepped_back = far_ahead(fanout.created_at_ms(), now_ms)
-        || (0..fanout.target_statuses().len()).any(|index| {
-            fanout
-                .target_last_attempt_at_ms(index)
-                .is_some_and(|instant| far_ahead(instant, now_ms))
-        });
-    fanout.outcome().fanout_complete
-        || accepted_relays(fanout) >= fanout.request().required_acks
-        || stepped_back
-        || now_ms.saturating_sub(retried_since_ms(fanout)) >= FANOUT_BOUND_MS
-}
-
-/// Whether a stored `instant` lies ahead of the clock by more than the
-/// schedule's longest wait: the clock was stepped back, and an age read off
-/// it can no longer be known.
-const fn far_ahead(instant: u64, now_ms: u64) -> bool {
-    instant.saturating_sub(now_ms) > RETRY_MAX_MS
-}
-
-/// Ends the record of a group finished on this device
-/// ([`FanoutStanding::GroupGone`]) as a finished record ends, and sends
-/// nothing of it: the commit or proposal it holds belongs to a copy that is
-/// removed, disbanded or gone.
-async fn end_dead(
-    session: &crate::nostr::mls::SessionManager,
-    fanout: &StoredFanout,
-    clock: &dyn FanoutClock,
-    out: &mut DriveOutcome,
-) -> Result<Option<(StoredFanout, bool)>, CircleError> {
-    let (record, now_ms) = (fanout.as_mdk_fanout(), clock.now_ms());
-    session
-        .end_fanout(fanout, |all| changes_a_wait(all, record, now_ms))
-        .await?;
-    out.status = FanoutStatus::Gone;
-    Ok(None)
-}
-
-/// Whether deleting `fanout` would change when some relay is next called for
-/// a record that still has calls to make.
-///
-/// A relay's wait is worked out from what is on record for it across every
-/// stored fanout ([`relay_due`]): its unanswered calls, and its latest
-/// acknowledgement. A record that ends takes its part of that with it — the
-/// records that remain would start a failing relay's schedule over, or lose
-/// sight of a relay that has just shown it is back. So a finished record is
-/// kept — inert: it makes no call — until its end changes no such wait.
-fn changes_a_wait(all: &[OutboundFanout], fanout: &OutboundFanout, now_ms: u64) -> bool {
-    let rest: Vec<OutboundFanout> = all
-        .iter()
-        .filter(|row| row.message_id() != fanout.message_id())
-        .cloned()
-        .collect();
-    let mut relays: Vec<RelayUrl> = Vec::new();
-    for (index, endpoint) in fanout.request().target.endpoints().iter().enumerate() {
-        let on_record = matches!(
-            fanout.target_status(index),
-            Some(
-                FanoutTargetStatus::Accepted
-                    | FanoutTargetStatus::PossiblyExposed
-                    | FanoutTargetStatus::RetryableUnavailable
-                    | FanoutTargetStatus::Attempting
-            )
-        );
-        if let Some(relay) = RelayUrl::parse(endpoint.as_str())
-            .ok()
-            .filter(|relay| on_record && !relays.contains(relay))
-        {
-            relays.push(relay);
-        }
-    }
-    relays.iter().any(|relay| {
-        rest.iter().any(|other| {
-            // A record that has itself ended makes no call to wait for.
-            let calls = other.pending_ref().is_some() || !finished(other, now_ms);
-            let owes =
-                other
-                    .request()
-                    .target
-                    .endpoints()
-                    .iter()
-                    .enumerate()
-                    .any(|(index, endpoint)| {
-                        other
-                            .target_status(index)
-                            .is_some_and(FanoutTargetStatus::is_outstanding)
-                            && RelayUrl::parse(endpoint.as_str()).ok().as_ref() == Some(relay)
-                    });
-            calls
-                && owes
-                && relay_due(all, other, relay, now_ms) != relay_due(&rest, other, relay, now_ms)
-        })
-    })
-}
-
-/// Whether a PENDING commit has reached the end Haven gives a change no relay
-/// took: the bound has passed on the device's clock, nothing was ever
-/// possibly exposed, and every relay still outstanding has answered an
-/// attempt with "could not be reached" or "not now".
-///
-/// This says only what the record shows. Whether the commit may be undone at
-/// all is its caller's question: one that removes a member never is
-/// (`SessionManager::commit_removes_nobody`).
-///
-/// Ending it is a rollback, so the clock is believed only in the direction
-/// that keeps the commit: a clock that reads before the bound — stepped back,
-/// or never past it — undoes nothing, however long that keeps the commit
-/// pending. A clock stepped forward by more than the schedule's longest wait
-/// finds every relay due, and each is tried once more before this is asked.
-fn unreachable_past_the_bound(fanout: &OutboundFanout, now_ms: u64) -> bool {
-    let outstanding = fanout.outstanding_target_indexes();
-    fanout.pending_ref().is_some()
-        && !outstanding.is_empty()
-        && !fanout.possible_exposure()
-        && fanout.outcome().accepted_targets == 0
-        && now_ms
-            .checked_sub(fanout.created_at_ms())
-            .is_some_and(|age| age >= FANOUT_BOUND_MS)
-        && outstanding.iter().all(|index| {
-            fanout.target_status(*index) == Some(FanoutTargetStatus::RetryableUnavailable)
-        })
-}
-
-/// How long until `fanout`'s driver has something to do for it: the soonest
-/// relay it still owes a call, across every stored fanout, or the bound that
-/// could end it. `None` when no wake of its own is wanted.
-///
-/// `undoable` says a pending commit may be undone at its bound.
-fn wake_after_ms(
-    all: &[OutboundFanout],
-    fanout: &OutboundFanout,
-    now_ms: u64,
-    undoable: bool,
-) -> Option<u64> {
-    let pending = fanout.pending_ref().is_some();
-    if exposed_past_its_first_day(fanout, now_ms) {
-        return None;
-    }
-    let relays = due_attempts(all, fanout, now_ms).1;
-    let age = now_ms.saturating_sub(fanout.created_at_ms());
-    let bound = if pending {
-        (undoable && !fanout.possible_exposure()).then(|| FANOUT_BOUND_MS.saturating_sub(age))
-    } else {
-        Some(
-            retried_since_ms(fanout)
-                .saturating_add(FANOUT_BOUND_MS)
-                .saturating_sub(now_ms),
+        u64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis(),
         )
-    }
-    // A bound already past that did not end the record in this drive cannot:
-    // a relay is still owed its attempt, and that relay's wait is the hint.
-    .filter(|wait| *wait > 0);
-    match (relays, bound) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (a, b) => a.or(b),
+        .unwrap_or(u64::MAX)
     }
 }
-
-/// Where [`settle`] left a row.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Settled {
-    /// The row is gone.
-    Gone,
-    /// The row has nothing left to do and is kept, making no call, so that
-    /// its end does not restart a relay's schedule ([`changes_a_wait`]).
-    Inert,
-    /// The row may still have a relay to call.
-    Open,
-}
-
-/// One step of [`settle`]: what the drive has done so far, the mode it is
-/// in at that moment, and when its wake ends.
-#[derive(Clone, Copy)]
-struct Step<'a> {
-    /// Whether this drive has tried every relay that was due.
-    tried: bool,
-    /// The mode, read at this step.
-    mode: DriveMode,
-    /// Where it was read, for each act to read again where it is made.
-    source: &'a dyn ModeSource,
-    /// The end of the wake's budget, an instant on the drive's clock.
-    deadline_ms: Option<u64>,
-}
-
-/// Whether a wake that ends at `deadline_ms` still has `needs_ms` left. A
-/// drive that only finishes begins nothing outside a known budget.
-fn has_room(
-    clock: &dyn FanoutClock,
-    deadline_ms: Option<u64>,
-    needs_ms: u64,
-    mode: DriveMode,
-) -> bool {
-    deadline_ms.map_or(mode == DriveMode::Full, |deadline| {
-        clock.now_ms().saturating_add(needs_ms) <= deadline
-    })
-}
-
-/// Whether this step may confirm `id`'s acknowledged commit. A full drive
-/// may. A drive that only finishes may not confirm a change of the circle's
-/// relays, which is a full drive's — a record whose intent cannot be read is
-/// taken for one — and confirms anything else only in a wake that can see
-/// the fold through, which waits out the engine's own deadlines: without,
-/// the call asks to be driven again.
-fn may_confirm(
-    session: &SessionManager,
-    id: &FanoutId,
-    clock: &dyn FanoutClock,
-    step: Step<'_>,
-    out: &mut DriveOutcome,
-) -> bool {
-    if step.mode == DriveMode::Full {
-        return true;
-    }
-    if session.changes_routing(id) {
-        return false;
-    }
-    let room = has_room(clock, step.deadline_ms, FOLD_BUDGET_MS, step.mode);
-    if !room {
-        out.retry_after_ms = Some(0);
-    }
-    room
-}
-
-/// The wake's end as a step may count on it: already past, once what the
-/// call began under has ended. Nothing that needs room is then begun — no
-/// confirm of a stored acknowledgement, no further call.
-fn budget(mode: &dyn ModeSource, deadline_ms: Option<u64>) -> Option<u64> {
-    if mode.stands() {
-        deadline_ms
-    } else {
-        Some(0)
-    }
-}
-
-/// Does what the stored answers allow.
-///
-/// A pending commit is confirmed on an acknowledgement, rolled back on proof,
-/// and — `after_attempts`, once this drive has tried what was due — undone
-/// when it is [`unreachable_past_the_bound`] and known to remove nobody. An
-/// applied commit's Welcomes are released, and once it is [`finished`] its
-/// record makes no further call and is deleted as soon as that shortens no
-/// relay's wait.
-async fn settle(
-    circle: &CircleManager,
-    id: &FanoutId,
-    fanout: &mut StoredFanout,
-    clock: &dyn FanoutClock,
-    out: &mut DriveOutcome,
-    applied: &mut bool,
-    step: Step<'_>,
-) -> Result<Settled, CircleError> {
-    let mode = step.mode;
-    let still = Still::new(step.source, mode);
-    let session = circle.session();
-    if !*applied {
-        // Known only from a mark written in the hold that staged the commit;
-        // anything else reads as a commit that removes a member, which is
-        // never undone for want of a relay: it shares nothing with anybody
-        // while it waits, and undone it would let the circle's queued
-        // locations go out to the member just removed.
-        let removes_nobody = session.commit_removes_nobody(id.group());
-        let at_its_bound = mode == DriveMode::Full
-            && step.tried
-            && removes_nobody
-            && unreachable_past_the_bound(fanout.as_mdk_fanout(), clock.now_ms());
-        if at_its_bound && !end_untaken_targets(session, fanout, clock, still).await? {
-            return Ok(Settled::Inert);
-        }
-        match decide(fanout.as_mdk_fanout(), mode) {
-            Decision::Confirm => {
-                if !may_confirm(session, id, clock, step, out) {
-                    return Ok(Settled::Inert);
-                }
-                let Some(resolution) = circle
-                    .confirm_fanout(fanout, clock.now_ms(), mode, still)
-                    .await
-                else {
-                    return Ok(Settled::Inert);
-                };
-                if let Err(e) = out.resolved(FanoutStatus::Confirmed, resolution) {
-                    // The stored row says whether the commit was applied; the
-                    // error does not. Applied beside an error is applied.
-                    if matches!(
-                        session.fanout_standing(id).await,
-                        Ok(FanoutStanding::Confirmed { .. })
-                    ) {
-                        out.status = FanoutStatus::Confirmed;
-                    }
-                    return Err(e);
-                }
-                *applied = true;
-            }
-            Decision::RollBack => {
-                let Some(resolution) = circle.roll_back_fanout(fanout, clock.now_ms(), still).await
-                else {
-                    return Ok(Settled::Inert);
-                };
-                let rolled_back = fanout.rolled_back();
-                if rolled_back {
-                    out.status = FanoutStatus::RolledBack;
-                    out.notes.push(if removes_nobody {
-                        ChangeNote::ChangeUndone
-                    } else {
-                        ChangeNote::RemovalUndone
-                    });
-                    if at_its_bound {
-                        log::warn!("[Fanout] a change no relay took within its bound was undone");
-                    }
-                }
-                out.resolved(FanoutStatus::RolledBack, resolution)?;
-                return Ok(Settled::Gone);
-            }
-            Decision::Leave => return Ok(Settled::Open),
-        }
-    }
-    // An applied commit's record is a full drive's: its Welcomes, the relays
-    // it still owes and its end. A leave's proposal is driven in either mode
-    // ([`take_up_to_finish`]).
-    if mode == DriveMode::FinishOnly
-        && fanout.as_mdk_fanout().mls_state() != FanoutMlsState::NotApplicable
-    {
-        return Ok(Settled::Inert);
-    }
-    if !fanout
-        .as_mdk_fanout()
-        .pending_post_confirmation_welcomes()
-        .is_empty()
-    {
-        let Some(handed) = session
-            .hand_over_welcomes(fanout, clock.now_ms(), still)
-            .await?
-        else {
-            return Ok(Settled::Inert);
-        };
-        out.welcomes_withheld |= handed.withheld;
-        if handed.reinvite {
-            out.notes.push(ChangeNote::ReinviteOwed);
-        }
-    }
-    if !finished(fanout.as_mdk_fanout(), clock.now_ms()) {
-        return Ok(Settled::Open);
-    }
-    // A record still holding a Welcome — its hand-over left it there: an
-    // unread route, an engine that could not answer — keeps it for the next
-    // drive's hand-over: it makes no call, and stays.
-    if !fanout
-        .as_mdk_fanout()
-        .pending_post_confirmation_welcomes()
-        .is_empty()
-    {
-        return Ok(Settled::Inert);
-    }
-    let record = fanout.as_mdk_fanout();
-    let now_ms = clock.now_ms();
-    let ended = session
-        .end_fanout(fanout, |all| changes_a_wait(all, record, now_ms))
-        .await?;
-    Ok(if ended { Settled::Gone } else { Settled::Inert })
-}
-
-/// Ends, at the bound, every target `fanout` still owes as one no relay
-/// took. Answers `false`, with nothing stored, when what the pass decided
-/// under no longer holds once the engine is had.
-///
-/// `RetryableUnavailable` reaches `Failed` only through `Attempting`, and
-/// the store checks each step (`traits/src/transport_adapter.rs` 784-802).
-/// Nothing is sent between the two: a row found between them reads as an
-/// interrupted attempt, possibly exposed, and is kept.
-async fn end_untaken_targets(
-    session: &SessionManager,
-    fanout: &mut StoredFanout,
-    clock: &dyn FanoutClock,
-    still: Still<'_>,
-) -> Result<bool, CircleError> {
-    let endpoints = fanout.as_mdk_fanout().request().target.endpoints().to_vec();
-    let outstanding = fanout.as_mdk_fanout().outstanding_target_indexes();
-    for index in &outstanding {
-        fanout
-            .as_mdk_fanout_mut()
-            .mark_attempt_started_at(*index, clock.now_ms())
-            .map_err(refused)?;
-    }
-    if !session.put_fanout_while(fanout, still).await? {
-        return Ok(false);
-    }
-    for index in outstanding {
-        fanout
-            .as_mdk_fanout_mut()
-            .record_target_failure(index, not_taken(&endpoints[index]))
-            .map_err(refused)?;
-    }
-    session.put_fanout(fanout).await?;
-    Ok(true)
-}
-
-/// A target no relay took, ended at the bound: nothing was sent under this
-/// failure. Not "not reached": a relay that answered `rate-limited:` was.
-fn not_taken(target: &TransportEndpoint) -> TransportEndpointFailure {
-    TransportEndpointFailure {
-        endpoint: target.clone(),
-        reason: "not taken within the bound".to_owned(),
-        kind: TransportEndpointFailureKind::NotExposed,
-        rejection_category: None,
-    }
-}
-
-/// Whether a relay may already hold `fanout`'s event: one acknowledged it,
-/// an attempt may have exposed it, or one was begun and never returned.
-/// Not an attempt that found its relay unreachable: nothing left the device.
-fn a_relay_may_hold(fanout: &OutboundFanout) -> bool {
-    fanout.outcome().accepted_targets > 0
-        || fanout.possible_exposure()
-        || fanout
-            .target_statuses()
-            .contains(&FanoutTargetStatus::Attempting)
-}
-
-/// Whether no spelling of the relay `attempt` names has had an attempt.
-fn never_attempted(fanout: &OutboundFanout, attempt: &Attempt) -> bool {
-    attempt
-        .spellings
-        .iter()
-        .all(|index| fanout.target_status(*index) == Some(FanoutTargetStatus::NotAttempted))
-}
-
-/// [`take_up`] for a drive that only finishes. One record alone is taken
-/// up: a pending commit the engine holds that a relay may already hold
-/// ([`a_relay_may_hold`]) — a first transmission the operating system cut
-/// would leave a commit nobody held stored as possibly exposed for good, and
-/// so never undone. A confirm the engine stored and did not finish is
-/// finished. Everything else is left exactly as it is stored.
-async fn take_up_to_finish(
-    circle: &CircleManager,
-    clock: &dyn FanoutClock,
-    id: &FanoutId,
-    standing: FanoutStanding,
-    out: &mut DriveOutcome,
-) -> Result<Option<(StoredFanout, bool)>, CircleError> {
-    match standing {
-        FanoutStanding::Staged(fanout) if a_relay_may_hold(fanout.as_mdk_fanout()) => {
-            Ok(Some((fanout, false)))
-        }
-        FanoutStanding::Confirmed {
-            unfinished: Some(pending),
-            ..
-        } => {
-            out.status = FanoutStatus::Confirmed;
-            // Finished, this device seals at the new epoch for the circle's
-            // new relays while its subscriptions are still on the set the
-            // app last gave it: it would miss a later removal and seal for
-            // whoever was removed. So a change of the relays is finished
-            // here only once its circle is durably waiting for the
-            // foreground, which is what holds its background sends.
-            if circle.session().changes_routing(id)
-                && !circle.session().await_foreground(id.group())
-            {
-                return Ok(None);
-            }
-            let resolution = circle
-                .finish_confirmed_fanout(
-                    pending,
-                    clock.now_ms(),
-                    Still::always(&DriveMode::FinishOnly),
-                )
-                .await;
-            out.resolved(FanoutStatus::Confirmed, resolution)?;
-            Ok(None)
-        }
-        FanoutStanding::Confirmed { .. } => {
-            out.status = FanoutStatus::Confirmed;
-            Ok(None)
-        }
-        // A leave the user asked for in front of the app is sent from the
-        // background too, its first attempt included (`send_what_is_due`),
-        // and so is the engine's own proposal for a later epoch: holding it
-        // would keep them in a circle they asked to leave. Its record ends
-        // as in the full mode.
-        FanoutStanding::Proposal {
-            fanout,
-            spent: false,
-        } => {
-            out.status = FanoutStatus::Proposal;
-            Ok(Some((fanout, true)))
-        }
-        FanoutStanding::Proposal {
-            fanout,
-            spent: true,
-        } => {
-            out.status = FanoutStatus::Proposal;
-            let (record, now_ms) = (fanout.as_mdk_fanout(), clock.now_ms());
-            circle
-                .session()
-                .end_fanout(&fanout, |all| changes_a_wait(all, record, now_ms))
-                .await?;
-            Ok(None)
-        }
-        // Local, and nothing sent: a background drive may end it too.
-        FanoutStanding::GroupGone(fanout) => end_dead(circle.session(), &fanout, clock, out).await,
-        _ => Ok(None),
-    }
-}
-
-/// Drives one commit's stored fanout through one pass.
-///
-/// Reads the STORED row, never a copy from an earlier call — after a restart
-/// that is the row MDK's hydrate restored the staged commit from, so what is
-/// sent is the frozen event, byte for byte, never a commit staged again.
-/// Calls `transport` at most once per distinct relay that is both still owed
-/// an attempt and due one ([`relay_due`]), with the session lock released;
-/// when every such call has answered, stores the answers and resolves.
-/// Nothing is retried inside the call.
-///
-/// Every answer is collected before anything is stored or resolved, as MDK's
-/// host does (`marmot-account/src/runtime.rs` 3864-3927): a call holds its
-/// relay's gate until it returns, and a drive that stopped to store or to
-/// fold after the first answer would leave the others unpolled behind a held
-/// gate, where their own timeouts turn a prompt answer into an ambiguous one.
-///
-/// An applied commit's record is driven the same way for the relays it still
-/// owes: each frozen relay gets one attempt that runs to an answer, and the
-/// rest are retried on the same schedule until two distinct relays hold the
-/// commit or [`FANOUT_BOUND_MS`] has passed ([`retried_since_ms`]). From then
-/// on it makes no call, and it is deleted once that would have no relay
-/// called sooner ([`changes_a_wait`]) — the last thing a drive does with a
-/// row, so no answer can be stored after it; and the store refuses an update
-/// of a row it no longer holds, so nothing can bring one back. The commit's
-/// stored state is read for one thing only: a record no relay holds and none
-/// may hold is not sent at all once its commit has lost to a rival branch.
-///
-/// # Errors
-///
-/// Returns the engine's or the store's error when the drive collected
-/// nothing; once it has — a resolution's replay, a staged handle, a released
-/// Welcome, a commit applied or discarded — the error is in
-/// [`DriveOutcome::error`] beside it. A failed confirm is never a reason to
-/// roll back: the stored row says whether the commit was applied, and
-/// [`DriveOutcome::status`] reads it. Whatever the error, a target whose
-/// answer was not stored stays `Attempting`, and the next drive records it
-/// possibly exposed.
-pub async fn drive_one<T: FanoutSend + ?Sized>(
-    circle: &CircleManager,
-    transport: &T,
-    clock: &dyn FanoutClock,
-    id: &FanoutId,
-    mode: &dyn ModeSource,
-) -> Result<DriveOutcome, CircleError> {
-    drive_one_until(circle, transport, clock, id, None, mode).await
-}
-
-/// [`drive_one`] inside a wake that ends at `deadline_ms` on `clock`: a relay
-/// that has not answered by then is no longer waited for. Its target stays
-/// stored as begun, which the next drive records as possibly exposed —
-/// exactly what a call the operating system cut off leaves, and never a
-/// reason to roll anything back.
-async fn drive_one_until<T: FanoutSend + ?Sized>(
-    circle: &CircleManager,
-    transport: &T,
-    clock: &dyn FanoutClock,
-    id: &FanoutId,
-    deadline_ms: Option<u64>,
-    mode: &dyn ModeSource,
-) -> Result<DriveOutcome, CircleError> {
-    let Some(_driving) = Driving::claim(id) else {
-        return Ok(DriveOutcome::of(FanoutStatus::Busy));
-    };
-    let mut out = DriveOutcome::of(FanoutStatus::Unresolved);
-    match drive(circle, transport, clock, id, deadline_ms, mode, &mut out).await {
-        Ok(()) => Ok(out),
-        // The record went with its group under the drive — the settle of a
-        // disband deleted it: nothing more of it is sent, nothing is written
-        // back, and that is no error. A record that ended while its group
-        // lives is still the error below.
-        Err(_) if circle.session().fanout_ended(id).await => {
-            out.status = FanoutStatus::Gone;
-            Ok(out)
-        }
-        Err(e) if out.carries_nothing() => Err(e),
-        Err(e) => {
-            out.error = Some(e);
-            Ok(out)
-        }
-    }
-}
-
-/// Reads where `id`'s record stands and does what needs no relay: `None`
-/// when that was all there was to do for it, else the record and whether its
-/// commit is applied.
-///
-/// In [`DriveMode::FinishOnly`] see [`take_up_to_finish`].
-#[allow(clippy::too_many_lines)]
-async fn take_up(
-    circle: &CircleManager,
-    clock: &dyn FanoutClock,
-    id: &FanoutId,
-    source: &dyn ModeSource,
-    out: &mut DriveOutcome,
-) -> Result<Option<(StoredFanout, bool)>, CircleError> {
-    let session = circle.session();
-    let mode = source.mode();
-    let mut discarded = false;
-    loop {
-        let standing = session.fanout_standing(id).await?;
-        if mode == DriveMode::FinishOnly {
-            return take_up_to_finish(circle, clock, id, standing, out).await;
-        }
-        match standing {
-            FanoutStanding::Staged(fanout) => return Ok(Some((fanout, false))),
-            FanoutStanding::Confirmed {
-                fanout,
-                unfinished,
-                commit,
-            } => {
-                // Applied, whatever follows: the row says so.
-                out.status = FanoutStatus::Confirmed;
-                if let Some(pending) = unfinished {
-                    // The engine merged the commit and stored this row, and
-                    // an error then kept it from leaving `PendingPublish`
-                    // (`cgka-engine/src/publish.rs` 257-272). The fanout
-                    // form needs a pending row; the plain confirm finishes.
-                    log::warn!(
-                        "[Fanout] a confirm the engine stored but did not finish is finished"
-                    );
-                    let resolution = circle
-                        .finish_confirmed_fanout(pending, clock.now_ms(), Still::new(source, mode))
-                        .await;
-                    out.resolved(FanoutStatus::Confirmed, resolution)?;
-                }
-                match unsent_and_set_aside(session, fanout, commit, clock.now_ms(), out).await? {
-                    Some(fanout) => return Ok(Some((fanout, true))),
-                    None => return Ok(None),
-                }
-            }
-            FanoutStanding::Absent => {
-                if !discarded {
-                    out.status = FanoutStatus::Gone;
-                }
-                return Ok(None);
-            }
-            FanoutStanding::GroupGone(fanout) => {
-                return end_dead(session, &fanout, clock, out).await
-            }
-            // Nothing can act on it any more: no relay is sent it again, and
-            // its record goes as a finished one does, once that changes no
-            // relay's wait.
-            FanoutStanding::Proposal {
-                fanout,
-                spent: true,
-            } => {
-                out.status = FanoutStatus::Proposal;
-                let (record, now_ms) = (fanout.as_mdk_fanout(), clock.now_ms());
-                session
-                    .end_fanout(&fanout, |all| changes_a_wait(all, record, now_ms))
-                    .await?;
-                return Ok(None);
-            }
-            // Driven as an applied commit's record is, for the relays it
-            // still owes: nothing about it waits on the engine.
-            FanoutStanding::Proposal {
-                fanout,
-                spent: false,
-            } => {
-                out.status = FanoutStatus::Proposal;
-                return Ok(Some((fanout, true)));
-            }
-            FanoutStanding::NoCommit => {
-                out.status = FanoutStatus::NotACommit;
-                return Ok(None);
-            }
-            FanoutStanding::Unread => {
-                out.status = FanoutStatus::Proposal;
-                return Ok(None);
-            }
-            FanoutStanding::RolledBack(fanout) => {
-                session.finish_rolled_back(&fanout).await?;
-                out.status = FanoutStatus::RolledBack;
-                return Ok(None);
-            }
-            FanoutStanding::Unheld { unsent: true } => {
-                if !session.abandon_unsent_fanout(id).await? {
-                    return Ok(None);
-                }
-                // Read again, as below: between the read above and that hold
-                // a pass may have applied the commit, and then the record
-                // was kept, confirmed, for the relays it still owes.
-                out.status = FanoutStatus::Stale;
-                discarded = true;
-            }
-            // A relay may hold the commit and nothing here can resolve it;
-            // the open that found it said so once. The engine's own next
-            // convergence pass disposes of it, and the row then reads stale.
-            FanoutStanding::Unheld { unsent: false } => {
-                out.unheld = true;
-                return Ok(None);
-            }
-            // The engine holds some other commit under this record's ref — a
-            // failed pass before the open let its hydrate bind them. Nothing
-            // says whether a relay holds THAT commit: whoever staged it
-            // without a record may have published it. So it is neither
-            // rolled back nor retired; the next open settles this record
-            // before the engine can bind it and gives the commit one of its
-            // own, stored as possibly exposed.
-            FanoutStanding::Stale { bound: true } => {
-                log::warn!(
-                    "[Fanout] a commit found staged under another commit's record is left \
-                     staged; the next open gives it its own"
-                );
-                return Ok(None);
-            }
-            FanoutStanding::Stale { bound: false } => {
-                log::warn!(
-                    "[Fanout] a pending fanout's commit was resolved elsewhere; the fanout is \
-                     settled to match"
-                );
-                session.discard_stale_fanout(id).await?;
-                out.status = FanoutStatus::Stale;
-                // Read again: a commit this device applied keeps its record,
-                // now confirmed, for the relays it still owes.
-                discarded = true;
-            }
-        }
-    }
-}
-
-async fn drive<T: FanoutSend + ?Sized>(
-    circle: &CircleManager,
-    transport: &T,
-    clock: &dyn FanoutClock,
-    id: &FanoutId,
-    deadline_ms: Option<u64>,
-    mode: &dyn ModeSource,
-    out: &mut DriveOutcome,
-) -> Result<(), CircleError> {
-    let session = circle.session();
-    let Some((mut fanout, mut applied)) = take_up(circle, clock, id, mode, out).await? else {
-        return Ok(());
-    };
-
-    if record_interrupted(fanout.as_mdk_fanout_mut())? {
-        log::warn!("[Fanout] an attempt that never returned is recorded as possibly exposed");
-        session.put_fanout(&fanout).await?;
-    }
-    let before = mode.mode();
-    match settle(
-        circle,
-        id,
-        &mut fanout,
-        clock,
-        out,
-        &mut applied,
-        Step {
-            tried: false,
-            mode: before,
-            source: mode,
-            deadline_ms: budget(mode, deadline_ms),
-        },
-    )
-    .await?
-    {
-        Settled::Open => {}
-        Settled::Gone | Settled::Inert => return Ok(()),
-    }
-
-    // A drive that only finishes calls a relay only in a wake that could
-    // wait the call out and fold what its answer allows: a call the wake cut
-    // would be stored possibly exposed for good.
-    if before == DriveMode::FinishOnly
-        && !has_room(
-            clock,
-            budget(mode, deadline_ms),
-            ROW_BUDGET_MS,
-            DriveMode::FinishOnly,
-        )
-    {
-        out.retry_after_ms = Some(0);
-        return Ok(());
-    }
-    // What the calls answer is stored before it is acted on
-    // (`send_what_is_due` ends in the record's write, or in an error): the
-    // settlement below reads a stored acknowledgement, never one in hand.
-    let (sent, clock_blamed) = send_what_is_due(
-        circle,
-        transport,
-        clock,
-        deadline_ms,
-        mode,
-        before,
-        &mut fanout,
-    )
-    .await?;
-    out.clock_rejected = out.clock_rejected.or(clock_blamed);
-    if sent == Sent::Cut {
-        log::warn!("[Fanout] a wake ended before a relay answered; its attempt stays begun");
-        out.retry_after_ms = Some(0);
-        return Ok(());
-    }
-    // The bound is asked only of a drive that tried every relay that was
-    // due: one another send held is owed its try first.
-    // The mode is read again: the calls above are where a drive waits, and
-    // what it may do with their answers is decided by what is true now.
-    let tried = sent == Sent::All;
-    let after = mode.mode();
-    match settle(
-        circle,
-        id,
-        &mut fanout,
-        clock,
-        out,
-        &mut applied,
-        Step {
-            tried,
-            mode: after,
-            source: mode,
-            deadline_ms: budget(mode, deadline_ms),
-        },
-    )
-    .await?
-    {
-        Settled::Open => {}
-        Settled::Gone | Settled::Inert => return Ok(()),
-    }
-    // When there is next something to do for this row, read against every
-    // stored row: its relays' waits are shared with the other rows' calls.
-    let now_ms = clock.now_ms();
-    let undoable = session.commit_removes_nobody(id.group());
-    let record = fanout.as_mdk_fanout();
-    out.retry_after_ms = session
-        .with_fanouts(|all| wake_after_ms(all, record, now_ms, undoable))
-        .await?;
-    // A relay that was due and could not be had is still due: the stored
-    // record says "now", and a scheduler told that would spin.
-    if sent == Sent::NotAll && out.status != FanoutStatus::Gone {
-        out.retry_after_ms = Some(
-            out.retry_after_ms
-                .filter(|wait| *wait > 0)
-                .map_or(BUSY_RETRY_MS, |wait| wait.min(BUSY_RETRY_MS)),
-        );
-    }
-    Ok(())
-}
-
-/// Decides whether an applied commit's record is driven at all, handing it
-/// back when it is.
-///
-/// A commit no relay holds and none may is this device's alone to send.
-/// While it has lost to a rival branch it is not sent — that would hand the
-/// circle a rival this device has itself set aside — and once it has lost
-/// for good its record ends unsent, with whatever the engine still owed its
-/// Welcomes. A commit some relay holds or may hold keeps its one attempt per
-/// relay whatever becomes of it: other members may have built on it.
-async fn unsent_and_set_aside(
-    session: &crate::nostr::mls::SessionManager,
-    mut fanout: StoredFanout,
-    commit: AppliedCommit,
-    now_ms: u64,
-    out: &mut DriveOutcome,
-) -> Result<Option<StoredFanout>, CircleError> {
-    let record = fanout.as_mdk_fanout();
-    let unheld = record.outcome().accepted_targets == 0 && !record.possible_exposure();
-    match commit {
-        AppliedCommit::Provisional if unheld => Ok(None),
-        AppliedCommit::Lost if unheld => {
-            if !record.pending_post_confirmation_welcomes().is_empty() {
-                // Nothing is delivered here: a commit lost for good ends its
-                // Welcomes as failed with its record.
-                session
-                    .hand_over_welcomes(&mut fanout, now_ms, Still::always(&DriveMode::Full))
-                    .await?;
-            }
-            session.end_fanout(&fanout, |_| false).await?;
-            out.status = FanoutStatus::Stale;
-            Ok(None)
-        }
-        _ => Ok(Some(fanout)),
-    }
-}
-
-/// What became of the calls a drive had to make.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Sent {
-    /// Every relay that was due was called and answered, or none was due.
-    All,
-    /// A relay that was due was held by another send for the whole of the
-    /// transport's wait ([`GATE_WAIT_SECS`]), or a relay this record still
-    /// owes was being called for another row: no attempt was begun for it and
-    /// nothing was stored. Every other one was called and answered.
-    NotAll,
-    /// The wake's budget ended before every call had answered: nothing was
-    /// stored, and each target stays as it was marked before its call.
-    Cut,
-}
-
-/// Sends `fanout`'s event to each relay that is owed an attempt, due one and
-/// free to be called, and stores what each answered.
-///
-/// A relay is taken for the call BEFORE its attempt is stored
-/// ([`FanoutSend::take`]): one that another send holds for the whole of the
-/// transport's wait is left exactly as it was, so a call that never left the
-/// device is no attempt, counts towards nothing and lengthens no wait.
-///
-/// The takes are where a drive waits, and `mode` may narrow there. A record
-/// never sent to any relay is then not sent by this call at all: nothing is
-/// marked, nothing is called and every relay taken is given back — a first
-/// send the operating system cut would leave a commit nobody may hold stored
-/// as possibly exposed for good.
-#[allow(clippy::too_many_lines)]
-async fn send_what_is_due<T: FanoutSend + ?Sized>(
-    circle: &CircleManager,
-    transport: &T,
-    clock: &dyn FanoutClock,
-    deadline_ms: Option<u64>,
-    mode: &dyn ModeSource,
-    began: DriveMode,
-    fanout: &mut StoredFanout,
-) -> Result<(Sent, Option<crate::relay::clock_skew::DeviceClockComplaint>), CircleError> {
-    let session = circle.session();
-    let first_send = fanout
-        .as_mdk_fanout()
-        .target_statuses()
-        .iter()
-        .all(|status| *status == FanoutTargetStatus::NotAttempted);
-    // A leave's proposal is the user's own act: any drive may begin it.
-    let a_leave = fanout.as_mdk_fanout().mls_state() == FanoutMlsState::NotApplicable;
-    let may_begin = || a_leave || !first_send || mode.mode() == DriveMode::Full;
-    let request = fanout.as_mdk_fanout().request().clone();
-    let target = |attempt: &Attempt| request.target.endpoints()[attempt.spellings[0]].as_str();
-    // Read first, to know which relays to take. Nothing is marked here.
-    let stored = fanout.as_mdk_fanout();
-    let (mut wanted, busy) = session
-        .with_fanouts(|all| {
-            let (due, _, busy) = due_or_busy(all, stored, clock.now_ms());
-            (due, busy)
-        })
-        .await?;
-    // A drive that only finishes sends again what a relay was sent before,
-    // and gives no relay its first attempt: that is a full drive's.
-    if began == DriveMode::FinishOnly && !a_leave {
-        wanted.retain(|attempt| !never_attempted(stored, attempt));
-    }
-    if wanted.is_empty() {
-        // A relay this record still owes that another row's call has taken
-        // was not tried: the bound is not asked of this drive.
-        return Ok((if busy { Sent::NotAll } else { Sent::All }, None));
-    }
-    let mut taken: Vec<(usize, Taken)> = Vec::new();
-    for (attempt, held) in wanted.iter().zip(
-        futures::future::join_all(wanted.iter().map(|attempt| transport.take(target(attempt))))
-            .await,
-    ) {
-        if let Some(held) = held {
-            taken.push((attempt.spellings[0], held));
-        }
-    }
-    if !may_begin() {
-        return Ok((Sent::NotAll, None));
-    }
-    let mut all_taken = taken.len() == wanted.len();
-    // Chosen and stored in one hold, with every other row before it: two
-    // drives can never both find one relay free, and a call that never
-    // returns is found `Attempting`, which is how the next drive knows it
-    // was made. Chosen AGAIN, since the wait above let other rows move: only
-    // a relay that is still due and that this call holds is marked — and
-    // the mode is read again there, where nothing can fall between the read
-    // and the mark.
-    let now_ms = clock.now_ms();
-    let mut attempts: Vec<(Attempt, Taken)> = Vec::new();
-    let mut marked = Ok(());
-    let mut admitted = None;
-    session
-        .begin_fanout_attempts(fanout, |all, fanout| {
-            // Counted under the store, before the lifecycle is read: a pause
-            // that closes this call's socket waits for it or finds none begun.
-            admitted = mode.in_flight().map(InFlight::count);
-            let ended = admitted.is_some() && !mode.stands();
-            let full = a_leave || mode.mode() == DriveMode::Full;
-            if (first_send && !full) || ended {
-                all_taken = false;
-                return false;
-            }
-            let (due, _, busy) = due_or_busy(all, fanout, now_ms);
-            all_taken &= !busy;
-            for attempt in due {
-                if !full && never_attempted(fanout, &attempt) {
-                    continue;
-                }
-                let Some(held) = taken
-                    .iter()
-                    .position(|(first, _)| *first == attempt.spellings[0])
-                else {
-                    continue;
-                };
-                for index in &attempt.spellings {
-                    if let Err(e) = fanout.mark_attempt_started_at(*index, now_ms) {
-                        marked = Err(refused(e));
-                        return false;
-                    }
-                }
-                attempts.push((attempt, taken.swap_remove(held).1));
-            }
-            !attempts.is_empty()
-        })
-        .await?;
-    marked?;
-    drop(taken);
-    let not_all = if all_taken { Sent::All } else { Sent::NotAll };
-    if attempts.is_empty() {
-        return Ok((not_all, None));
-    }
-    let (attempts, held): (Vec<Attempt>, Vec<Taken>) = attempts.into_iter().unzip();
-    let calls = futures::future::join_all(
-        attempts
-            .iter()
-            .zip(held)
-            .map(|(attempt, held)| transport.publish(target(attempt), &request.message, held)),
-    );
-    let Some(answers) = within(clock, deadline_ms, calls).await else {
-        return Ok((Sent::Cut, None));
-    };
-    // Before the store: a pause waits for the calls, never for the store.
-    drop(admitted);
-    let mut clock_blamed: Option<crate::relay::clock_skew::DeviceClockComplaint> = None;
-    for (attempt, answer) in attempts.iter().zip(answers) {
-        if let FanoutTargetOutcome::Failed(failed) = &answer {
-            if let Some(complaint) = failed.clock_blamed() {
-                clock_blamed = Some(clock_blamed.map_or(complaint, |seen| seen.merge(complaint)));
-            }
-        }
-        record(fanout.as_mdk_fanout_mut(), attempt, answer)?;
-    }
-    session.put_fanout(fanout).await?;
-    // As the plain publish's verdict (`clock_skew::classify_publish_outcome`):
-    // a commit some relay holds is no clock alarm.
-    let held = accepted_relays(fanout.as_mdk_fanout()) > 0;
-    Ok((not_all, clock_blamed.filter(|_| !held)))
-}
-
-/// `work`, for no longer than the wake lasts: `None` when `deadline_ms` came
-/// first, and `work` is then dropped where it stood.
-async fn within<F: Future>(
-    clock: &dyn FanoutClock,
-    deadline_ms: Option<u64>,
-    work: F,
-) -> Option<F::Output> {
-    let Some(deadline_ms) = deadline_ms else {
-        return Some(work.await);
-    };
-    // Polled first, so an answer that is already there is never read as cut.
-    match futures::future::select(std::pin::pin!(work), clock.until(deadline_ms)).await {
-        futures::future::Either::Left((done, _)) => Some(done),
-        futures::future::Either::Right(((), _)) => None,
-    }
-}
-
-/// What one [`drive_due`] did.
-///
-/// **No `Debug`, deliberately**, as [`DriveOutcome`].
-#[must_use]
-pub struct DueOutcome {
-    /// Every commit fanout it took up, in the order it took them, with what
-    /// its drive did.
-    pub driven: Vec<(FanoutId, DriveOutcome)>,
-    /// How long until the soonest relay any of them still owes a call may be
-    /// sent to again; zero when rows were left for the next wake. Relative,
-    /// and never logged.
-    pub retry_after_ms: Option<u64>,
-    /// The first error a row's drive ended on. Everything driven is still in
-    /// [`Self::driven`]: what those drives released is never dropped with
-    /// another row's failure.
-    pub error: Option<CircleError>,
-    /// The circles a row's drive ended on an error in; `None` when an error
-    /// could not be placed in one (the rows could not be listed).
-    pub erred: Option<Vec<GroupId>>,
-}
-
-/// Drives every stored commit and proposal fanout — `group_id`'s, or every
-/// circle's — each through one [`drive_one`].
-///
-/// The rows that still owe a relay its first attempt go first, then the
-/// rest, each in staging order; within a circle nothing staged after a
-/// commit that is still pending is taken up before that commit is resolved.
-/// A row a commit's resolution staged is driven in the same call.
-///
-/// This is how a commit a kill interrupted is resumed: the rows are read from
-/// the store, and a row MDK's hydrate restored a pending commit from is
-/// driven like any other. It waits for nothing: a relay that is not due is
-/// left for a later call, [`DueOutcome::retry_after_ms`] saying how much
-/// later.
-///
-/// `deadline_ms` is the end of the wake's budget, an instant on `clock`. A
-/// row is taken up only while [`ROW_BUDGET_MS`] of it remain: a call the wake
-/// cannot wait out would be cut off unanswered, and an unanswered attempt is
-/// stored possibly exposed for good. The rows left are untouched.
-///
-/// A row whose drive ends on an error stops the rest of ITS circle's rows,
-/// which were staged after it, and no other circle's.
-pub async fn drive_due<T: FanoutSend + ?Sized>(
-    circle: &CircleManager,
-    transport: &T,
-    clock: &dyn FanoutClock,
-    group_id: Option<&GroupId>,
-    deadline_ms: Option<u64>,
-    mode: &dyn ModeSource,
-) -> DueOutcome {
-    let due = match circle.session().stored_fanouts(group_id).await {
-        Ok(rows) => {
-            let wake = Wake {
-                deadline_ms,
-                mode,
-                follow: true,
-            };
-            Box::pin(drive_rows(circle, transport, clock, rows.into(), &wake)).await
-        }
-        Err(e) => DueOutcome {
-            driven: Vec::new(),
-            retry_after_ms: None,
-            error: Some(CircleError::Mls(e.code().to_string())),
-            erred: group_id.map(|group_id| vec![group_id.clone()]),
-        },
-    };
-    // After every commit and proposal: a location never comes before one.
-    Box::pin(settle_locations(circle, clock, group_id)).await;
-    due
-}
-
-/// The longest one location send holds the radio — the connect and the
-/// acknowledgement window, once: what a location's record must have left
-/// before its event expires for a send of it to be begun.
-pub const LOCATION_SEND_MS: u64 = crate::relay::manager::LOCATION_SEND_MS;
-
-/// Whether a location whose event expires at `expires_at_secs` can no
-/// longer be sent at `now_ms`: a send begun now could still be on its way
-/// to a relay ([`LOCATION_SEND_MS`]) at or after the instant the relays and
-/// every member drop the event.
-const fn location_is_spent(expires_at_secs: u64, now_ms: u64) -> bool {
-    now_ms.saturating_add(LOCATION_SEND_MS) >= expires_at_secs.saturating_mul(1_000)
-}
-
-/// What became of a location handed to [`Publishing::publish_location`].
-///
-/// **No `Debug`**: the transport's result names relays.
-pub enum LocationPublish {
-    /// It was offered to its record's relays once, and this is what the
-    /// transport answered. The record is gone; nothing sends it again.
-    Sent(RelayResult<PublishResult>),
-    /// Not sent, and its record ended: the event had expired, or a send
-    /// begun now could not have ended before it did.
-    Expired,
-    /// Not sent, and its record ended: a fresh seal would not be made for
-    /// its circle now — this device was removed from it, it has left the
-    /// epoch the location was sealed at, or a commit, a hold or a departure
-    /// stands in the way (`SessionManager::location_may_be_sent`). A member
-    /// removed since could still read it, and no relay that does not already
-    /// hold it is handed it now.
-    Superseded,
-    /// Not sent: no record of it is stored — its one send was already made,
-    /// or it was never sealed by this driver.
-    Ended,
-    /// Not sent by this call: a send of it is under way.
-    InFlight,
-}
-
-/// Ends, unsent, every stored location record but one this session sealed
-/// and has not yet sent while its event can still be sent; one whose send is
-/// under way is not touched.
-///
-/// A record another process left is never sent (decision 212): the core
-/// cannot tell whether its user still shares — they may have turned sharing
-/// off, or stopped the app to stop it — and every change runs this first, so
-/// a stale fix would go out just before a removal or to the relays being
-/// left. The spec makes the obligation end at expiration and leaves the rest
-/// to local policy (`transports/nostr.md` 346-355); the next tick seals a
-/// fresher one.
-async fn settle_locations(
-    circle: &CircleManager,
-    clock: &dyn FanoutClock,
-    group_id: Option<&GroupId>,
-) {
-    let session = circle.session();
-    let Ok(records) = session.location_fanouts(group_id).await else {
-        return;
-    };
-    for record in records {
-        // Its own send is under way or still to come, and is never made to
-        // wait for this drive — not even for the instant of a claim — unless
-        // its circle is being left.
-        if record.here
-            && !location_is_spent(record.expires_at_secs, clock.now_ms())
-            && !session.leaving(record.id.group())
-        {
-            continue;
-        }
-        let Some(_driving) = Driving::claim(&record.id) else {
-            continue;
-        };
-        let _ = session.end_location(record.id.message()).await;
-    }
-}
-
-/// What bounds one pass over rows.
-struct Wake<'a> {
-    /// The end of the wake's budget, an instant on the drive's clock.
-    deadline_ms: Option<u64>,
-    /// What the pass may do, read before each row and again after its calls.
-    mode: &'a dyn ModeSource,
-    /// Whether a row a resolution records is taken up in the same pass. Never
-    /// in [`DriveMode::FinishOnly`], whatever this says.
-    follow: bool,
-}
-
-/// [`drive_due`] over `work`.
-///
-/// In [`DriveMode::FinishOnly`] a row is taken up only inside a known
-/// budget, with a fold's worth of it left — what confirming a stored
-/// acknowledgement needs — and a relay is called for it only with a whole
-/// row's ([`drive`]): a pass with no deadline begins none.
-async fn drive_rows<T: FanoutSend + ?Sized>(
-    circle: &CircleManager,
-    transport: &T,
-    clock: &dyn FanoutClock,
-    mut work: VecDeque<FanoutId>,
-    wake: &Wake<'_>,
-) -> DueOutcome {
-    let deadline_ms = wake.deadline_ms;
-    let mut due = DueOutcome {
-        driven: Vec::new(),
-        retry_after_ms: None,
-        error: None,
-        erred: None,
-    };
-    let mut stopped: Vec<GroupId> = Vec::new();
-    while let Some(id) = work.pop_front() {
-        if stopped.contains(id.group()) {
-            continue;
-        }
-        let full = wake.mode.mode() == DriveMode::Full;
-        let needs_ms = if full { ROW_BUDGET_MS } else { FOLD_BUDGET_MS };
-        match deadline_ms {
-            Some(deadline) if clock.now_ms().saturating_add(needs_ms) > deadline => {
-                due.retry_after_ms = Some(0);
-                break;
-            }
-            None if !full => break,
-            _ => {}
-        }
-        let driven = drive_one_until(circle, transport, clock, &id, deadline_ms, wake.mode).await;
-        let mut outcome = match driven {
-            Ok(outcome) => outcome,
-            Err(e) => {
-                due.error.get_or_insert(e);
-                stopped.push(id.group().clone());
-                continue;
-            }
-        };
-        // Read again: a pass that has become finish-only sends nothing it
-        // has just recorded.
-        let full = wake.mode.mode() == DriveMode::Full;
-        for staged in &outcome.staged {
-            if !full {
-                break;
-            }
-            if !wake.follow {
-                // Left for the next drive, which is due at once.
-                due.retry_after_ms = Some(0);
-                break;
-            }
-            if !work.contains(staged) && !due.driven.iter().any(|(driven, _)| driven == staged) {
-                work.push_back(staged.clone());
-            }
-        }
-        due.retry_after_ms = match (due.retry_after_ms, outcome.retry_after_ms) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        };
-        if outcome.error.is_some() {
-            stopped.push(id.group().clone());
-            if due.error.is_none() {
-                due.error = outcome.error.take();
-            }
-        }
-        due.driven.push((id, outcome));
-    }
-    due.erred = Some(stopped);
-    due
-}
-
-/// Makes every relay that could not be reached due again, now that the
-/// device is back on a network.
-///
-/// MDK's own `OutboundFanout::wake_retryable_unavailable_targets`
-/// (`traits/src/transport_adapter.rs` 471-486), which its host calls on that
-/// edge. A record with a relay that answered `rate-limited:` is left as it
-/// is: that relay was reached, and a network coming back says nothing new
-/// about it.
-///
-/// # Errors
-///
-/// Returns the store's error, redacted.
-pub async fn wake_unreachable(circle: &CircleManager) -> Result<(), CircleError> {
-    circle
-        .session()
-        .wake_unreachable_fanout_targets()
-        .await
-        .map_err(|e| CircleError::Mls(e.code().to_string()))
-}
-
-// ── Send-side changes ────────────────────────────────────────────────────────
-
-/// Where a send-side change stands when the call that made it returns.
-///
-/// Only [`Self::RolledBack`] says every relay refused the change and the
-/// circle is as it was. A change no
-/// relay has answered for yet is [`Self::Unresolved`] — awaiting relays —
-/// however long the call waited: its commit is staged and durable, and every
-/// later drive sends the same bytes again.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EvolutionStatus {
-    /// A relay acknowledged the commit and the engine applied it.
-    Confirmed,
-    /// The circle already was as the change asks: nothing was staged and no
-    /// relay was asked, so nothing here says any relay took anything.
-    AlreadySo,
-    /// Staged and recorded, and no relay has acknowledged it yet: awaiting
-    /// relays. The circle's sends wait behind it.
-    Unresolved,
-    /// Every relay proved it refused the commit and none may hold it: the
-    /// engine discarded it, and the circle is as it was.
-    RolledBack,
-    /// The engine accepted the change and queued it behind what the circle
-    /// is still resolving. It is durable, and staged by a later advance.
-    Queued,
-    /// The engine set the commit aside by a path of its own before any relay
-    /// answered for it, and its record was settled to match. It was not
-    /// applied by this call. That is NOT "every relay refused it": a relay
-    /// may have been sent it, and the circle is then told it may be out of
-    /// step ([`ChangeNote::MayBeOutOfStep`]).
-    Stale,
-    /// The commit is staged on this device and could be neither recorded
-    /// nor undone. It was not sent, and the circle's sends wait behind it.
-    /// Its rollback is tried again at the next call that stages; failing
-    /// that, the next start gives an admin's removal its record and MDK's
-    /// hydrate clears any other change, whose stored row the open then
-    /// retires before the first engine call, so no pass applies it on this
-    /// device alone (`docs/MDK_UPSTREAM_TRACKER.md` T-KILL-WINDOW).
-    /// [`ChangeNote::ChangeUnrecorded`] is kept until it is acknowledged.
-    Unrecorded,
-}
-
-/// What a send-side change did.
-#[must_use]
-pub struct EvolutionOutcome {
-    /// Where the change stands.
-    pub status: EvolutionStatus,
-    /// How many of this change's Welcomes a relay they were addressed to
-    /// acknowledged during the call.
-    pub welcomes_sent: usize,
-    /// How many Welcomes this change carries: one per invitee.
-    pub welcomes_total: usize,
-    /// What the circle must be told about THIS change beyond its status: an
-    /// invite applied with no Welcome left to deliver.
-    pub notes: Vec<ChangeNote>,
-    /// What resolving it handed back: the locations and group updates that
-    /// had waited behind the commit. Every location is already stored.
-    pub replayed: Vec<LocationMessageResult>,
-    /// How long until there is next something to do for what this call left
-    /// stored — a relay due again, a bound reached — when there is: when to
-    /// call [`Publishing::resume`]. Relative, and never logged.
-    pub retry_after_ms: Option<u64>,
-    /// What a relay's refusal during the call blamed on this device's clock:
-    /// evidence for the clock check, never the relay's words.
-    pub clock_rejected: Option<crate::relay::clock_skew::DeviceClockComplaint>,
-}
-
-/// What a driven circle creation did ([`Publishing::create_circle`]).
-///
-/// **No `Debug`, deliberately**: it names the circle and its invitees, and
-/// its counts are how many were invited (Security Rule 15).
-#[must_use]
-pub struct CreateOutcome {
-    /// The circle, as stored.
-    pub circle: crate::circle::Circle,
-    /// How many of its founding Welcomes a relay of their invitee's inbox
-    /// acknowledged during the call.
-    pub welcomes_sent: usize,
-    /// How many founding Welcomes it has: one per invitee.
-    pub welcomes_total: usize,
-    /// The invitees, as lowercase hex, whose founding Welcome is still owed:
-    /// later foreground drives send it from its record.
-    pub unsent_recipients: Vec<String>,
-}
-
-/// The status and nothing else: the two counts are how many people were
-/// invited (Security Rule 15), and the rest names circles.
-impl std::fmt::Debug for EvolutionOutcome {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("EvolutionOutcome")
-            .field("status", &self.status)
-            .finish_non_exhaustive()
-    }
-}
-
-/// What [`Publishing::repair_rotation`] did.
-#[must_use]
-pub enum RepairOutcome {
-    /// The rotation commit was staged; where it stands.
-    Rotated(EvolutionOutcome),
-    /// A gate declined the repair; nothing was staged and nothing changed.
-    Skipped(SkipReason),
-    /// The circle is send-gated: the deferred-send repair ran instead, and
-    /// what it handed back has been published or recorded.
-    Deferred {
-        /// What still holds the circle's sends, read after the repair.
-        held_by: SendHeld,
-        /// What the repair replayed.
-        replayed: Vec<LocationMessageResult>,
-    },
-}
-
-/// What holds a circle's location sends, read from what is stored when the
-/// call that asked returns. Fieldless: what the user is told is fixed copy
-/// chosen by the variant.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SendHeld {
-    /// A change of the circle is recorded and no relay has acknowledged it
-    /// yet: awaiting relays. Each later drive sends the same bytes again.
-    AwaitingRelays,
-    /// A change of the circle is recorded and a relay HAS acknowledged it;
-    /// what it awaits is the confirm, which this call did not make: its
-    /// wake had no room left to fold what a confirm hands back, or the
-    /// change moves the circle's relays and the call was one that only
-    /// finishes. The next drive with room applies it without calling a
-    /// relay — a full one, for a change of the relays.
-    Acknowledged,
-    /// A commit is staged in the circle with no record: one that could be
-    /// neither recorded nor undone ([`ChangeNote::ChangeUnrecorded`]), or an
-    /// eviction a process died inside the staging of, which hydrate keeps.
-    /// Nothing here sends it.
-    StagedWithoutRecord,
-    /// The removal of a member who left is due and was not made by this
-    /// call: every relay refused the last one and the wait that earned is
-    /// still running, or the call's mode makes no new commit. Nothing is
-    /// sealed for the circle meanwhile, so that member reads nothing new.
-    DepartureDue,
-    /// A change of the circle's relays was applied while the app was away,
-    /// and the call is not a claimed foreground's. Nothing is sealed for the
-    /// circle except by one until a full drive has completed in one
-    /// ([`ChangeNote::AwaitsForeground`]).
-    AwaitsForeground,
-    /// A removal the user asked for was set aside or dropped unmade and a
-    /// member it named is still in the circle. Nothing is sealed for the
-    /// circle by any call, a claimed foreground's included, until that
-    /// member is no longer listed or the user has acknowledged being told
-    /// ([`ChangeNote::QueuedRemovalDropped`]).
-    RemovalUnmade,
-    /// This device asked to leave the circle: nothing is sealed for it, by
-    /// any call, until the leave ends or is refused for good
-    /// ([`Publishing::leave`]).
-    Leaving,
-    /// An admin disbanded the circle: nothing is sealed for it, by any call,
-    /// ever again; it can only be left.
-    Disbanded,
-    /// The circle's routing id is another circle's on this device too, so
-    /// one of the two hears none of its commits: nothing is sealed for
-    /// either until the circle is left ([`ChangeNote::RoutingCollision`]).
-    RoutingCollision,
-    /// Stored input the engine cannot settle still gates the circle's sends,
-    /// or retained rows MDK queues a send behind are still untried — a wake
-    /// too short for the pre-send drain leaves them — or the engine could not
-    /// be had for the send at all: input stranded in the circle is still
-    /// owed to it, or a rolled-back commit is not yet retired. Or this device
-    /// fetched input for the circle it has not taken in: a commit the
-    /// catch-up pager held back, which no ingest took in and the engine does
-    /// not record, or stored replay a live REQ holds until its relay's
-    /// `EOSE` (`SessionManager::holds_unread_input`). The next call carries
-    /// on from there.
-    StoredInput,
-    /// Nothing: whatever deferred the send was resolved in the call, and the
-    /// next one is sealed.
-    Nothing,
-}
-
-/// What a user needs to know first about a circle that is not sharing.
-///
-/// Worst first: the cause whose remedy comes first ([`worst_recovery`]).
-/// Fieldless: what the user is told is fixed copy chosen by the variant.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RecoveryCause {
-    /// An admin disbanded the circle: nothing is ever sent for it again.
-    Disbanded,
-    /// This device is no longer in the circle, and did not ask to leave it:
-    /// MDK's record of its copy says removed. Nothing is sealed for it; it
-    /// ends when this device is invited back, and it can be left.
-    Removed,
-    /// MDK halted the circle at its last stable epoch: it is repaired when
-    /// an admin adds this device again, or left.
-    Unrecoverable,
-    /// The circle failed to load at the open; a retry may bring it back.
-    Quarantined,
-    /// The circle's routing id is another circle's on this device too: it
-    /// can only be left ([`SendHeld::RoutingCollision`]).
-    RoutingCollision,
-    /// This device asked to leave: every other remedy is moot.
-    Leaving,
-    /// This device cannot read its peers: walks of the circle's history the
-    /// relays answered in full brought back nothing that moves it. A removal
-    /// asked for now would be made from an epoch the circle has left.
-    Stalled,
-    /// See [`SendHeld::RemovalUnmade`].
-    RemovalUnmade,
-    /// See [`SendHeld::DepartureDue`].
-    DepartureDue,
-    /// See [`SendHeld::AwaitsForeground`].
-    AwaitsForeground,
-    /// See [`SendHeld::AwaitingRelays`].
-    AwaitingRelays,
-    /// See [`SendHeld::Acknowledged`].
-    Acknowledged,
-    /// See [`SendHeld::StagedWithoutRecord`].
-    StagedWithoutRecord,
-    /// See [`SendHeld::StoredInput`]: also what a store fault that does not
-    /// clear reads as, since nothing without a timer tells it from a slow
-    /// one; a relay-confirmed stall outranks it.
-    StoredInput,
-}
-
-/// Everything [`worst_recovery`] weighs, read at one instant.
-#[derive(Clone, Copy)]
-#[allow(
-    clippy::struct_excessive_bools,
-    reason = "five independent facts of one instant, each read from its own store"
-)]
-pub struct RecoveryFacts {
-    /// MDK's tombstone stands.
-    pub disbanded: bool,
-    /// MDK's record marks this device's copy removed
-    /// (`SessionManager::removed`). A pure roster diff: a peer committing
-    /// this device's own leave sets it too.
-    pub removed: bool,
-    /// MDK's persisted `unrecoverable` stands.
-    pub unrecoverable: bool,
-    /// The circle is quarantined.
-    pub quarantined: bool,
-    /// The epoch-stall detector reports the circle (`SessionManager::stalled`).
-    pub stalled: bool,
-    /// What holds its sends ([`Publishing::circle_recovery`]).
-    pub held: SendHeld,
-}
-
-/// The worst of `facts`, in the order the user needs a remedy.
-///
-/// A circle that can never send again, then one this device is out of, one
-/// that needs re-adding, one a retry may bring back, one that can only be
-/// left, one being left, one whose device cannot read its peers, and then
-/// what holds its sends, worst first. `None` when nothing holds it.
-#[must_use]
-pub const fn worst_recovery(facts: RecoveryFacts) -> Option<RecoveryCause> {
-    if facts.disbanded || matches!(facts.held, SendHeld::Disbanded) {
-        return Some(RecoveryCause::Disbanded);
-    }
-    // A removal this device asked for is its leave. Otherwise it outranks a
-    // halt and every hold: re-adding is the halt's own remedy, and nothing
-    // done in a circle this device is out of reaches it.
-    if facts.removed && !matches!(facts.held, SendHeld::Leaving) {
-        return Some(RecoveryCause::Removed);
-    }
-    if facts.unrecoverable {
-        return Some(RecoveryCause::Unrecoverable);
-    }
-    if facts.quarantined {
-        return Some(RecoveryCause::Quarantined);
-    }
-    match facts.held {
-        SendHeld::RoutingCollision => return Some(RecoveryCause::RoutingCollision),
-        SendHeld::Leaving => return Some(RecoveryCause::Leaving),
-        _ => {}
-    }
-    if facts.stalled {
-        return Some(RecoveryCause::Stalled);
-    }
-    match facts.held {
-        SendHeld::RemovalUnmade => Some(RecoveryCause::RemovalUnmade),
-        SendHeld::DepartureDue => Some(RecoveryCause::DepartureDue),
-        SendHeld::AwaitsForeground => Some(RecoveryCause::AwaitsForeground),
-        SendHeld::AwaitingRelays => Some(RecoveryCause::AwaitingRelays),
-        SendHeld::Acknowledged => Some(RecoveryCause::Acknowledged),
-        SendHeld::StagedWithoutRecord => Some(RecoveryCause::StagedWithoutRecord),
-        SendHeld::StoredInput => Some(RecoveryCause::StoredInput),
-        SendHeld::Disbanded
-        | SendHeld::RoutingCollision
-        | SendHeld::Leaving
-        | SendHeld::Nothing => None,
-    }
-}
-
-/// How long a leave may stand before this device leaves its circle on its
-/// own: a day from the intent, whatever the relays or the peers did.
-pub const LEAVE_BOUND_MS: u64 = 24 * 3_600_000;
-
-/// Where a leave stands ([`Publishing::leave`], [`Publishing::resume_leave`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LeaveStatus {
-    /// The proposal is recorded and driven to the circle's relays; a peer
-    /// commits it.
-    Proposed,
-    /// Not proposed yet — the circle is not stable, or an admin step awaits
-    /// its relays. Nothing is shared with the circle, and the next call
-    /// carries on.
-    Pending,
-    /// Left on this device: a peer committed the leave, or its bound passed.
-    Completed,
-    /// No leave was asked for.
-    NotLeaving,
-}
-
-/// What a leave call did. **No `Debug`**: its wait is the driver's
-/// schedule, which no rendering carries (as [`SealOutcome`]'s).
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct LeaveOutcome {
-    /// Where the leave stands.
-    pub status: LeaveStatus,
-    /// How long until a record the call drove next has something to do.
-    pub retry_after_ms: Option<u64>,
-    /// What a relay's refusal during the call blamed on this device's clock:
-    /// evidence for the clock check, never the relay's words.
-    pub clock_rejected: Option<crate::relay::clock_skew::DeviceClockComplaint>,
-}
-
-impl LeaveOutcome {
-    const fn now(status: LeaveStatus) -> Self {
-        Self {
-            status,
-            retry_after_ms: None,
-            clock_rejected: None,
-        }
-    }
-}
-
-/// What [`Publishing::seal_location`] made of a location.
-///
-/// **No derived `Debug`**: the event is a relay-visible id and bytes.
-pub enum LocationSeal {
-    /// Encrypted for the circle's current epoch: publish `event` to `relays`.
-    Sealed {
-        /// The kind-445 event.
-        event: Box<nostr::prelude::Event>,
-        /// The circle's public routing id.
-        nostr_group_id: [u8; 32],
-        /// The circle's relays.
-        relays: Vec<String>,
-    },
-    /// Not encrypted, and not kept: the fix is dropped, and the next one is
-    /// sealed when it is asked for and nothing holds the circle.
-    Deferred(SendHeld),
-}
-
-impl std::fmt::Debug for LocationSeal {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Sealed { .. } => f.write_str("Sealed"),
-            Self::Deferred(held_by) => f.debug_tuple("Deferred").field(held_by).finish(),
-        }
-    }
-}
-
-/// What one [`Publishing::seal_location`] did.
-#[must_use]
-pub struct SealOutcome {
-    /// The location, or what holds it.
-    pub seal: LocationSeal,
-    /// What the call's drives and its repair handed back: every location is
-    /// stored already.
-    pub replayed: Vec<LocationMessageResult>,
-    /// See [`ResumeOutcome::retry_after_ms`].
-    pub retry_after_ms: Option<u64>,
-    /// See [`ResumeOutcome::errored`].
-    pub errored: bool,
-    /// What a relay's refusal during the call blamed on this device's clock:
-    /// evidence for the clock check, never the relay's words.
-    pub clock_rejected: Option<crate::relay::clock_skew::DeviceClockComplaint>,
-}
-
-/// The seal and nothing else: what was replayed names circles.
-impl std::fmt::Debug for SealOutcome {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SealOutcome")
-            .field("seal", &self.seal)
-            .finish_non_exhaustive()
-    }
-}
-
-impl std::fmt::Debug for RepairOutcome {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Rotated(outcome) => f.debug_tuple("Rotated").field(&outcome.status).finish(),
-            Self::Skipped(reason) => f.debug_tuple("Skipped").field(reason).finish(),
-            Self::Deferred { held_by, .. } => f
-                .debug_struct("Deferred")
-                .field("held_by", held_by)
-                .finish_non_exhaustive(),
-        }
-    }
-}
-
-/// What [`Publishing::resume`] did.
-///
-/// **No `Debug`, deliberately**: what it replayed names circles.
-#[must_use]
-pub struct ResumeOutcome {
-    /// What the resolutions it made handed back; every location is stored.
-    pub replayed: Vec<LocationMessageResult>,
-    /// How many Welcomes a relay they were addressed to acknowledged.
-    pub welcomes_sent: usize,
-    /// How long until there is next something to do for a stored record:
-    /// see [`DriveOutcome::retry_after_ms`] and [`DueOutcome::retry_after_ms`].
-    pub retry_after_ms: Option<u64>,
-    /// Whether a drive ended on an error. What it had done stands, and the
-    /// stored records say where each commit is.
-    pub errored: bool,
-    /// The changes of this device's that branch selection withdrew and this
-    /// drive asked MDK about, each with what became of it.
-    pub withdrawn: Vec<WithdrawnChange>,
-    /// The removals set aside unmade that this drive took up, each with
-    /// what became of it (decision 180).
-    pub requeued: Vec<RequeuedRemoval>,
-    /// What a relay's refusal during the call blamed on this device's clock:
-    /// evidence for the clock check, never the relay's words.
-    pub clock_rejected: Option<crate::relay::clock_skew::DeviceClockComplaint>,
-}
-
-/// What became of one re-invite MDK owed ([`Publishing::reinvite`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ReinviteResult {
-    /// Asked for again with fresh key packages and staged under a record:
-    /// awaiting its relays, not yet made. Its Welcomes go from records of
-    /// their own once a relay takes the commit.
-    Reissued,
-    /// Asked for again and queued by MDK, not staged by this call: the
-    /// circle's next full advance makes it.
-    Queued,
-    /// MDK's next lookup for it is not due yet.
-    NotDue,
-    /// Not looked for: its circle is not caught up, stable and settled, and
-    /// an invite made from a stale epoch could fork it and spend the fresh
-    /// key packages for nothing. No lookup is spent; a later drive looks.
-    Unsettled,
-    /// An invitee has no key package a relay serves that the circle can
-    /// admit, or MDK refused the one found — one the withdrawn invite already
-    /// spent, which an invitee keeps published while the invitation is
-    /// unanswered: looked for again on MDK's schedule.
-    KeyPackageMissing,
-    /// An invitee lists no inbox relay Haven may dial, so no Welcome could
-    /// reach them: looked for again on MDK's schedule.
-    NoInbox,
-    /// MDK has spent its lookups on it: the invite is the user's to make
-    /// again ([`ChangeNote::ReinviteOwed`] stands).
-    GaveUp,
-    /// MDK ended it: this device is no member, the invitees are already in,
-    /// or the winner touched the same thing; or the invite it queued again
-    /// left the queue unmade, as one no relay would take the Welcome of
-    /// does ([`ChangeNote::CircleFull`]). Nothing is owed after.
-    Ended,
-    /// A lookup was spent and the re-invite was not made: MDK or the store
-    /// failed. MDK still owes it, and its next due lookup tries again.
-    Unmade,
-}
-
-/// One re-invite and what became of it. **No `Debug`**: it names its
-/// circle.
-pub struct Reinvite {
-    /// The circle.
-    pub group_id: GroupId,
-    /// What became of it.
-    pub result: ReinviteResult,
-}
-
-/// Where a re-invite finds a fresh `KeyPackage` for one invitee.
-///
-/// It also gives the relays the invitee's Welcome reaches. In the product:
-/// the relay manager's own invite lookup ([`RelayManager`](super::RelayManager)).
-pub trait ReinviteLookup: Send + Sync {
-    /// The invitee `invitee` (hex) as an inviter of `group_id` holds them:
-    /// `None` when no package was found, or the lookup could not finish.
-    fn member<'a>(
-        &'a self,
-        circle: &'a CircleManager,
-        group_id: &'a GroupId,
-        invitee: &'a str,
-    ) -> Pin<Box<dyn Future<Output = Option<MemberKeyPackage>> + Send + 'a>>;
-}
-
-/// The invite lookup the app's own invite makes: the invitee's kind-10050
-/// list, their NIP-65 list, and a `KeyPackage` from their write relays (the
-/// discovery relays as the fallback) that the circle admits.
-impl ReinviteLookup for super::RelayManager {
-    fn member<'a>(
-        &'a self,
-        circle: &'a CircleManager,
-        group_id: &'a GroupId,
-        invitee: &'a str,
-    ) -> Pin<Box<dyn Future<Output = Option<MemberKeyPackage>> + Send + 'a>> {
-        Box::pin(async move {
-            let admit = circle
-                .session()
-                .key_package_admission_rule(Some(group_id))
-                .await
-                .ok()?;
-            match Self::lookup_member_for_invite(invitee, &admit).await.ok()? {
-                super::MemberLookup::Found(member) => Some(*member),
-                super::MemberLookup::NotFound | super::MemberLookup::Incomplete => None,
-            }
-        })
-    }
-}
-
-/// What [`Publishing::ingest_for_poll`] did with one polled event.
-///
-/// **No `Debug`, deliberately**, as [`ResumeOutcome`].
-#[must_use]
-pub struct PollOutcome {
-    /// Whether a cursor may pass the event (Security Rule 12):
-    /// [`ReceiveOnlyOutcome::Deferred`] holds it at or below the event, which
-    /// is fetched again; the others do not. Nothing here moves a cursor
-    /// forward: the event's own time is not bound to what the engine
-    /// authenticated.
-    pub verdict: ReceiveOnlyOutcome,
-    /// See [`ResumeOutcome::replayed`].
-    pub replayed: Vec<LocationMessageResult>,
-    /// See [`ResumeOutcome::welcomes_sent`].
-    pub welcomes_sent: usize,
-    /// See [`ResumeOutcome::retry_after_ms`].
-    pub retry_after_ms: Option<u64>,
-    /// See [`ResumeOutcome::errored`].
-    pub errored: bool,
-    /// What a relay's refusal during the call blamed on this device's clock:
-    /// evidence for the clock check, never the relay's words.
-    pub clock_rejected: Option<crate::relay::clock_skew::DeviceClockComplaint>,
-}
-
-impl PollOutcome {
-    fn of(verdict: ReceiveOnlyOutcome, pass: Pass) -> Self {
-        Self {
-            verdict,
-            replayed: pass.replayed,
-            welcomes_sent: pass.welcomes_sent,
-            retry_after_ms: pass.retry_after_ms,
-            errored: pass.errored,
-            clock_rejected: pass.clock_rejected,
-        }
-    }
-}
-
-/// How long the product's own resume may run: two rows' worth
-/// ([`ROW_BUDGET_MS`]), so one silent relay cannot use the whole of it.
-pub const RESUME_BUDGET_MS: u64 = 2 * ROW_BUDGET_MS;
 
 /// When a background burst's OS budget ends: on the driver's clock, and on
 /// the monotonic one, so that a wall clock set back during the burst — an
@@ -3586,5195 +182,6398 @@ impl BurstEnd {
     }
 }
 
-/// The deadline of a wake given `budget_ms` on `clock`, cut at the end of a
-/// burst.
-///
-/// The burst is the one `circle`'s live plane is in: work begun inside it —
-/// the plane's own drive or a call the bridge makes — never begins what the
-/// OS would cut.
-#[must_use]
-pub fn wake_deadline(circle: &CircleManager, clock: &dyn FanoutClock, budget_ms: u64) -> u64 {
-    let deadline = clock.now_ms().saturating_add(budget_ms);
-    circle
-        .session()
-        .burst_end()
-        .map_or(deadline, |ends| deadline.min(ends.on(clock)))
-}
+/// The longest one location send holds the radio: what a location must have
+/// left before its event expires for a send of it to be begun.
+pub const LOCATION_SEND_MS: u64 = crate::relay::manager::LOCATION_SEND_MS;
 
-/// What one relay did with an event no fanout record holds, read off that
-/// relay's own `OK` frames for the event: the category from the
-/// machine-readable prefix, never the relay's words.
+/// The longest the fold of one resolution waits for the engine's own
+/// deadlines.
+pub const FOLD_BUDGET_MS: u64 = crate::relay::retick::MAX_CONVERGENCE_RETICKS as u64
+    * cgka_engine::canonicalization::V1_SETTLEMENT_QUIESCENCE_MS;
+
+/// The longest one runtime call holds the session behind a silent relay —
+/// one attempt of a change ([`FIRST_SEND_ROOM`]) — and the fold of what it
+/// resolved.
+pub const ROW_BUDGET_MS: u64 = FIRST_SEND_ROOM.as_secs() * 1_000 + FOLD_BUDGET_MS;
+
+/// How long the product's own resume may run: two calls' worth
+/// ([`ROW_BUDGET_MS`]), so one silent relay cannot use the whole of it.
+pub const RESUME_BUDGET_MS: u64 = 2 * ROW_BUDGET_MS;
+
+/// What a drive asks to be woken after when it could not run now: another
+/// hold had the session. Its call ends within one change attempt's room, and
+/// a zero would have a scheduler spin until it does.
+pub const BUSY_RETRY_MS: u64 = 5_000;
+
+/// How long a leave may stand before this device leaves its circle on its
+/// own: a day from the intent, whatever the relays or the peers did.
+pub const LEAVE_BOUND_MS: u64 = 24 * 3_600_000;
+
+// ── What holds a circle ──────────────────────────────────────────────────────
+
+/// What holds a circle's location sends, read in the hold that asks. Fieldless:
+/// what the user is told is fixed copy chosen by the variant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum UnrecordedAnswer {
-    /// `OK true`, or `OK false` with `duplicate:`: the relay holds the event.
+pub enum SendHeld {
+    /// A change of the circle is recorded and no relay has acknowledged it
+    /// yet: awaiting relays. MDK sends the same bytes again.
+    AwaitingRelays,
+    /// A change of the circle is recorded and a relay HAS acknowledged it;
+    /// what it awaits is the confirm, which MDK makes at the circle's next
+    /// advance from the stored acknowledgement, calling no relay.
+    Acknowledged,
+    /// A commit of this device's is staged with no record of its sending, so
+    /// nothing sends it: a removal staged and never sent, or a change a
+    /// process died inside the staging of.
+    StagedWithoutRecord,
+    /// The removal of a member who left is due and was not made: every relay
+    /// refused the last one and the wait that earned is still running, or
+    /// no hold that may send has made it yet. Nothing is sealed for the
+    /// circle meanwhile, so that member reads nothing new.
+    DepartureDue,
+    /// A change of the circle's relays was applied while the app was away,
+    /// and the call is not a claimed foreground's. Nothing is sealed for the
+    /// circle except by one until a full drive has completed in one
+    /// ([`ChangeNote::AwaitsForeground`]).
+    AwaitsForeground,
+    /// A removal the user asked for was set aside or dropped unmade and a
+    /// member it named is still in the circle, or the notes cannot say.
+    /// Nothing is sealed for the circle by any call until that member is no
+    /// longer listed or the user has acknowledged being told
+    /// ([`ChangeNote::QueuedRemovalDropped`]).
+    RemovalUnmade,
+    /// This device asked to leave the circle: nothing is sealed for it, by
+    /// any call, until the leave ends.
+    Leaving,
+    /// An admin disbanded the circle, or it was replaced by a successor this
+    /// device does not follow: nothing is sealed for it again; it can only
+    /// be left.
+    Disbanded,
+    /// The circle's routing id is another circle's on this device too, so
+    /// one of the two hears none of its commits: nothing is sealed for
+    /// either until the circle is left ([`ChangeNote::RoutingCollision`]).
+    RoutingCollision,
+    /// The circle holds input it has not taken in: input MDK buffered or
+    /// parked, input this device fetched and has not handed to MDK
+    /// ([`ReceiveState::holds_unread_input`]), or a read that cannot say.
+    /// The next call carries on from there.
+    StoredInput,
+    /// Nothing: the next location is sealed.
+    Nothing,
+}
+
+/// What a user needs to know first about a circle that is not sharing.
+///
+/// Worst first: the cause whose remedy comes first ([`worst_recovery`]).
+/// Fieldless: what the user is told is fixed copy chosen by the variant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecoveryCause {
+    /// An admin disbanded the circle: nothing is ever sent for it again.
+    Disbanded,
+    /// The circle was replaced by a successor this device does not follow:
+    /// nothing is sent for it again, and it can only be left.
+    Reinitialized,
+    /// This device is no longer in the circle, and did not ask to leave it.
+    /// Nothing is sealed for it; it ends when this device is invited back,
+    /// and it can be left.
+    Removed,
+    /// MDK halted the circle at its last stable epoch: it is repaired when
+    /// an admin adds this device again, or left.
+    Unrecoverable,
+    /// The circle failed to load at the open, or the session cannot read
+    /// it; a retry may bring it back.
+    Quarantined,
+    /// See [`SendHeld::RoutingCollision`].
+    RoutingCollision,
+    /// This device asked to leave: every other remedy is moot.
+    Leaving,
+    /// This device cannot read its peers: walks of the circle's history the
+    /// relays answered in full brought back nothing that moves it.
+    Stalled,
+    /// Every relay of the circle refused this device's last send until it
+    /// authenticates, which Haven never does with group traffic: a new
+    /// circle on other relays is the remedy. Reported, holding no send.
+    RelaysRequireAuth,
+    /// See [`SendHeld::RemovalUnmade`].
+    RemovalUnmade,
+    /// See [`SendHeld::DepartureDue`].
+    DepartureDue,
+    /// See [`SendHeld::AwaitsForeground`].
+    AwaitsForeground,
+    /// See [`SendHeld::AwaitingRelays`].
+    AwaitingRelays,
+    /// See [`SendHeld::Acknowledged`].
+    Acknowledged,
+    /// See [`SendHeld::StagedWithoutRecord`].
+    StagedWithoutRecord,
+    /// See [`SendHeld::StoredInput`].
+    StoredInput,
+}
+
+/// Everything [`worst_recovery`] weighs, read at one instant.
+#[derive(Clone, Copy)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent facts of one instant, each read from its own store"
+)]
+pub struct RecoveryFacts {
+    /// MDK's tombstone stands.
+    pub disbanded: bool,
+    /// MDK's record says the circle was replaced by a successor.
+    pub reinitialized: bool,
+    /// MDK's record marks this device's copy removed.
+    pub removed: bool,
+    /// MDK's persisted `unrecoverable` stands.
+    pub unrecoverable: bool,
+    /// The circle is quarantined, or the session does not answer for it.
+    pub quarantined: bool,
+    /// The epoch-stall detector reports the circle.
+    pub stalled: bool,
+    /// Every relay of the circle's route refused this device until it
+    /// authenticates ([`crate::relay::runtime_transport::HavenRouting::route_walled`]).
+    pub relays_require_auth: bool,
+    /// What holds its sends ([`Publishing::send_held`]).
+    pub held: SendHeld,
+}
+
+/// The worst of `facts`, in the order the user needs a remedy.
+///
+/// A circle that can never send again, then one this device is out of, one
+/// that needs re-adding, one a retry may bring back, one that can only be
+/// left, one being left, one whose device cannot read its peers, one whose
+/// relays all want authentication — whose remedy, a new circle, comes before
+/// a retry that cannot work while they refuse — and then what holds its
+/// sends, worst first. `None` when nothing holds it.
+#[must_use]
+pub const fn worst_recovery(facts: RecoveryFacts) -> Option<RecoveryCause> {
+    if facts.disbanded {
+        return Some(RecoveryCause::Disbanded);
+    }
+    if facts.reinitialized {
+        return Some(RecoveryCause::Reinitialized);
+    }
+    if matches!(facts.held, SendHeld::Disbanded) {
+        return Some(RecoveryCause::Disbanded);
+    }
+    // A removal this device asked for is its leave. Otherwise it outranks a
+    // halt and every hold: re-adding is the halt's own remedy, and nothing
+    // done in a circle this device is out of reaches it.
+    if facts.removed && !matches!(facts.held, SendHeld::Leaving) {
+        return Some(RecoveryCause::Removed);
+    }
+    if facts.unrecoverable {
+        return Some(RecoveryCause::Unrecoverable);
+    }
+    if facts.quarantined {
+        return Some(RecoveryCause::Quarantined);
+    }
+    match facts.held {
+        SendHeld::RoutingCollision => return Some(RecoveryCause::RoutingCollision),
+        SendHeld::Leaving => return Some(RecoveryCause::Leaving),
+        _ => {}
+    }
+    if facts.stalled {
+        return Some(RecoveryCause::Stalled);
+    }
+    if facts.relays_require_auth {
+        return Some(RecoveryCause::RelaysRequireAuth);
+    }
+    match facts.held {
+        SendHeld::RemovalUnmade => Some(RecoveryCause::RemovalUnmade),
+        SendHeld::DepartureDue => Some(RecoveryCause::DepartureDue),
+        SendHeld::AwaitsForeground => Some(RecoveryCause::AwaitsForeground),
+        SendHeld::AwaitingRelays => Some(RecoveryCause::AwaitingRelays),
+        SendHeld::Acknowledged => Some(RecoveryCause::Acknowledged),
+        SendHeld::StagedWithoutRecord => Some(RecoveryCause::StagedWithoutRecord),
+        SendHeld::StoredInput => Some(RecoveryCause::StoredInput),
+        SendHeld::Disbanded
+        | SendHeld::RoutingCollision
+        | SendHeld::Leaving
+        | SendHeld::Nothing => None,
+    }
+}
+
+// ── Outcomes ─────────────────────────────────────────────────────────────────
+
+/// Where a change the user asked for stands when its call returns.
+///
+/// Only [`Self::RolledBack`] says every relay refused the change and the
+/// circle is as it was. A change no relay has answered for yet is
+/// [`Self::Unresolved`] — awaiting relays — however long the call waited: its
+/// commit is recorded, and MDK sends the same bytes again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EvolutionStatus {
+    /// A relay acknowledged the commit and the engine applied it.
+    Confirmed,
+    /// The circle already was as the change asks: nothing was staged and no
+    /// relay was asked.
+    AlreadySo,
+    /// Recorded, and no relay has acknowledged it yet: awaiting relays. The
+    /// circle's sends wait behind it.
+    Unresolved,
+    /// Every relay proved it refused the commit and none may hold it: the
+    /// engine discarded it, and the circle is as it was.
+    RolledBack,
+    /// The engine accepted the change and queued it behind what the circle
+    /// is still resolving. It is durable, and made by a later advance that
+    /// may send.
+    Queued,
+}
+
+impl From<Made> for EvolutionStatus {
+    fn from(made: Made) -> Self {
+        match made {
+            Made::Confirmed => Self::Confirmed,
+            Made::RolledBack => Self::RolledBack,
+            Made::Unresolved => Self::Unresolved,
+            Made::Queued => Self::Queued,
+            Made::AlreadySo => Self::AlreadySo,
+        }
+    }
+}
+
+/// What a change the user asked for did.
+#[must_use]
+pub struct EvolutionOutcome {
+    /// Where the change stands.
+    pub status: EvolutionStatus,
+    /// How many of this change's invitees' Welcomes an inbox relay of theirs
+    /// has taken.
+    pub welcomes_sent: usize,
+    /// How many invitees this change carries a Welcome for.
+    pub welcomes_total: usize,
+    /// What the call's advance handed back: every location is stored.
+    pub replayed: Vec<LocationMessageResult>,
+    /// How long until MDK next has something to send for the circle, when it
+    /// has: when to call [`Publishing::resume`]. Relative, and never logged.
+    pub retry_after_ms: Option<u64>,
+    /// What a relay's refusal during the call blamed on this device's clock:
+    /// evidence for the clock check, never the relay's words.
+    pub clock_rejected: Option<DeviceClockComplaint>,
+}
+
+/// The status and nothing else: the counts are how many people were invited
+/// (Security Rule 15), and the rest names circles.
+impl std::fmt::Debug for EvolutionOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EvolutionOutcome")
+            .field("status", &self.status)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What a circle's creation did ([`Publishing::create_circle`]).
+///
+/// **No `Debug`, deliberately**: it names the circle and its invitees, and
+/// its counts are how many were invited (Security Rule 15).
+#[must_use]
+pub struct CreateOutcome {
+    /// The circle.
+    pub group_id: GroupId,
+    /// How many founding Welcomes an inbox relay of their invitee has taken.
+    pub welcomes_sent: usize,
+    /// How many founding Welcomes it has: one per invitee.
+    pub welcomes_total: usize,
+    /// The invitees whose founding Welcome is still owed: MDK sends it again
+    /// from its record.
+    pub unsent_recipients: Vec<MemberId>,
+}
+
+/// Where an invitee's Welcome stands, as the UI tells it ([`welcome_states`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WelcomeState {
+    /// An inbox relay of the invitee has taken it. Not proof they read it.
+    Sent,
+    /// Owed and being sent, or waiting for its commit's acknowledgement.
+    Pending,
+    /// It will not be sent again: no relay will take it, its invitee's key
+    /// package is gone, it was withdrawn, or the change that carried it lost.
+    NotDeliverable,
+}
+
+/// Where a leave stands ([`Publishing::leave`], [`Publishing::resume_leave`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeaveStatus {
+    /// The leave's proposal reached a relay; a peer commits it.
+    Proposed,
+    /// Asked of MDK and not seen on a relay since the app started, or waiting
+    /// for the circle. Nothing is shared with the circle, and the next drive
+    /// carries on.
+    Pending,
+    /// Left on this device: removed, halted, or its bound passed.
+    Completed,
+    /// No leave was asked for.
+    NotLeaving,
+}
+
+/// What a leave call did. **No `Debug`**: its wait is MDK's schedule, which
+/// no rendering carries.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct LeaveOutcome {
+    /// Where the leave stands.
+    pub status: LeaveStatus,
+    /// How long until MDK next has something to send for the circle.
+    pub retry_after_ms: Option<u64>,
+    /// See [`EvolutionOutcome::clock_rejected`].
+    pub clock_rejected: Option<DeviceClockComplaint>,
+}
+
+/// What became of a location [`Publishing::seal_location`] sent, as its
+/// relays answered: kept beside the sealed event and handed back once by the
+/// bridge's publish, which calls no relay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocationPublish {
+    /// A relay acknowledged it.
     Accepted,
-    /// `OK false` with `auth-required:`, and nothing it said took the event.
-    AuthRequired,
-    /// `OK false` otherwise.
+    /// No relay acknowledged it, and one blamed this device's clock.
+    Clock(DeviceClockComplaint),
+    /// No relay acknowledged it, and each that answered refused it.
     Refused,
-    /// No `OK` for the event was heard.
-    Unanswered,
+    /// No relay acknowledged it, and one did not answer or was not reached.
+    Unreachable,
+    /// Not sent: the event would have expired before a send of it could end.
+    Expired,
 }
 
-impl UnrecordedAnswer {
-    /// Everything `heard` holds for `id`, without waiting.
-    pub(crate) fn heard(heard: &mut Receiver<RelayNotification>, id: &EventId) -> Self {
-        let mut answer = Self::Unanswered;
-        loop {
-            match heard.try_recv() {
-                Ok(RelayNotification::Message {
-                    message:
-                        RelayMessage::Ok {
-                            event_id,
-                            status,
-                            message,
-                        },
-                }) if event_id == *id => {
-                    let prefix = MachineReadablePrefix::parse(&message);
-                    answer = answer.merge(
-                        if status || prefix == Some(MachineReadablePrefix::Duplicate) {
-                            Self::Accepted
-                        } else if prefix == Some(MachineReadablePrefix::AuthRequired) {
-                            Self::AuthRequired
-                        } else {
-                            Self::Refused
-                        },
-                    );
-                }
-                Ok(_) | Err(TryRecvError::Lagged(_)) => {}
-                Err(TryRecvError::Empty | TryRecvError::Closed) => return answer,
+/// What [`Publishing::seal_location`] made of a location.
+pub enum LocationSeal {
+    /// Encrypted for the circle's current epoch and sent once to each of its
+    /// relays; its record is gone, and nothing sends it again.
+    Sealed {
+        /// The kind-445 event, read from its record before the record was
+        /// deleted; `None` when that read failed.
+        event: Option<Box<nostr::prelude::Event>>,
+        /// The circle's public routing id.
+        nostr_group_id: [u8; 32],
+        /// What its relays answered.
+        publish: LocationPublish,
+    },
+    /// Not encrypted, and not kept: the fix is dropped, and the next one is
+    /// sealed when it is asked for and nothing holds the circle.
+    Deferred(SendHeld),
+}
+
+/// The variant and the answer only: the event is a relay-visible id and
+/// bytes, and the routing id names the circle.
+impl std::fmt::Debug for LocationSeal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Sealed { publish, .. } => f
+                .debug_struct("Sealed")
+                .field("publish", publish)
+                .finish_non_exhaustive(),
+            Self::Deferred(held_by) => f.debug_tuple("Deferred").field(held_by).finish(),
+        }
+    }
+}
+
+/// What one [`Publishing::seal_location`] did.
+#[must_use]
+pub struct SealOutcome {
+    /// The location, or what holds it.
+    pub seal: LocationSeal,
+    /// What the call's advance handed back: every location is stored.
+    pub replayed: Vec<LocationMessageResult>,
+    /// See [`EvolutionOutcome::retry_after_ms`].
+    pub retry_after_ms: Option<u64>,
+    /// Whether the advance before the seal failed. The seal was still asked.
+    pub errored: bool,
+    /// See [`EvolutionOutcome::clock_rejected`].
+    pub clock_rejected: Option<DeviceClockComplaint>,
+}
+
+/// The seal and nothing else: what was replayed names circles.
+impl std::fmt::Debug for SealOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SealOutcome")
+            .field("seal", &self.seal)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What [`Publishing::resume`] did.
+///
+/// **No `Debug`, deliberately**: what it replayed names circles.
+#[must_use]
+pub struct ResumeOutcome {
+    /// What its advances handed back; every location is stored.
+    pub replayed: Vec<LocationMessageResult>,
+    /// The kinds of the user's changes branch selection withdrew in the
+    /// pass, each once.
+    pub withdrawn: Vec<SupersededIntentKind>,
+    /// How long until MDK next has something to send, for any circle.
+    pub retry_after_ms: Option<u64>,
+    /// Whether a runtime call of the pass failed. What it had done stands.
+    pub errored: bool,
+    /// Whether the pass stopped early, its background hold cut short: what
+    /// it left is the next hold's.
+    pub cut_short: bool,
+    /// See [`EvolutionOutcome::clock_rejected`].
+    pub clock_rejected: Option<DeviceClockComplaint>,
+}
+
+/// What became of one re-invite MDK owes ([`Publishing::reinvite`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReinviteResult {
+    /// Queued again with fresh key packages and staged by the same drive:
+    /// awaiting its relays, or already made. Its Welcomes go once a relay
+    /// takes the commit.
+    Reissued,
+    /// Queued again with fresh key packages and not staged by this drive:
+    /// the circle's next full advance makes it.
+    Queued,
+    /// MDK's next lookup for it is not due yet.
+    NotDue,
+    /// Not looked for: its circle is not stable and settled, or cannot be
+    /// read, and an invite made from an epoch about to move spends the fresh
+    /// key packages for nothing. No lookup is spent; a later drive looks.
+    Unsettled,
+    /// An invitee has no key package a relay serves that the circle admits,
+    /// or only the one the withdrawn invite spent: looked for again on
+    /// MDK's schedule.
+    KeyPackageMissing,
+    /// An invitee lists no inbox relay Haven may dial, so no Welcome could
+    /// reach them: looked for again on MDK's schedule.
+    NoInbox,
+    /// MDK has spent its lookups on it: the invite is the user's to make
+    /// again ([`ChangeNote::ReinviteOwed`] stands).
+    GaveUp,
+    /// MDK ended it: this device is no member, the invitees are already in,
+    /// or what was queued again left the queue unmade, as an invite whose
+    /// Welcome no relay could take does. Nothing is owed after.
+    Ended,
+    /// A lookup was spent and the re-invite was not made: MDK or the store
+    /// failed. MDK still owes it, and its next due lookup tries again.
+    Unmade,
+}
+
+/// One re-invite and what became of it. **No `Debug`**: it names its
+/// circle.
+pub struct Reinvite {
+    /// The circle.
+    pub group_id: GroupId,
+    /// What became of it.
+    pub result: ReinviteResult,
+}
+
+/// An invitee's key package and the inbox relays their Welcome reaches, as
+/// a [`ReinviteLookup`] answers.
+pub type MemberFound<'a> =
+    Pin<Box<dyn Future<Output = Option<(KeyPackage, Vec<TransportEndpoint>)>> + Send + 'a>>;
+
+/// Where a re-invite finds a fresh key package for one invitee.
+pub trait ReinviteLookup: Send + Sync {
+    /// The invitee `invitee` (their account, hex) as a circle that admits
+    /// by `admit` may invite them: a key package it admits, and the inbox
+    /// relays Haven may dial that their Welcome reaches. `None` when none
+    /// was found or the lookup could not finish.
+    fn member<'a>(
+        &'a self,
+        invitee: &'a str,
+        admit: &'a KeyPackageAdmissionRule,
+    ) -> MemberFound<'a>;
+}
+
+/// How many invitees' inbox lists one call looks up for Welcomes that found
+/// no route: each is one fetch from the discovery relays.
+pub const ROUTE_LOOKUPS_PER_CALL: usize = 4;
+
+/// Where an invitee's inbox relays are looked up, for a Welcome that found
+/// no route.
+pub trait InboxLookup: Send + Sync {
+    /// The inbox relays Haven may dial that `recipient` (their account, hex)
+    /// lists, empty when they list none; `None` when no relay answered in
+    /// full or in time.
+    fn inbox<'a>(
+        &'a self,
+        recipient: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Option<Vec<TransportEndpoint>>> + Send + 'a>>;
+}
+
+/// What [`Publishing::ingest_for_poll`] did with one polled event.
+///
+/// No `Debug`: nothing of it is a log's.
+#[must_use]
+pub struct PollOutcome {
+    /// Whether a cursor may pass the event (Security Rule 12):
+    /// [`ReceiveOnlyOutcome::Deferred`] holds it at or below the event, which
+    /// is fetched again; the others do not. Nothing here moves a cursor
+    /// forward: the event's own time is not bound to what MDK authenticated.
+    pub verdict: ReceiveOnlyOutcome,
+    /// See [`ResumeOutcome::replayed`].
+    pub replayed: Vec<LocationMessageResult>,
+    /// When a circle the event touched is next owed an advance or a send,
+    /// in milliseconds; `None` when nothing is owed.
+    pub retry_after_ms: Option<u64>,
+    /// See [`ResumeOutcome::errored`].
+    pub errored: bool,
+    /// See [`ResumeOutcome::clock_rejected`].
+    pub clock_rejected: Option<DeviceClockComplaint>,
+}
+
+// ── The circle rows Haven keeps beside the session ──────────────────────────
+
+/// A circle row's read or write failed: nothing is known of it.
+///
+/// No `Debug` bound and no field: it names nothing.
+pub struct RowsUnread;
+
+/// What [`Publishing`] reads and writes of Haven's own circle rows.
+///
+/// Every method is synchronous, takes only its own store's locks — never the
+/// session's — and keeps nothing between calls. A read that cannot answer
+/// says so, and each caller treats that as the answer that holds the circle.
+pub trait CircleRows: Send + Sync {
+    /// Stores what `events` carry for the circles — locations, roster and
+    /// relay changes — and returns the locations it stored.
+    fn persist(&self, events: &[GroupEvent]) -> Vec<LocationMessageResult>;
+
+    /// When this device asked to leave `group`, in milliseconds since the
+    /// Unix epoch; `None` when it did not.
+    ///
+    /// # Errors
+    ///
+    /// [`RowsUnread`]: the caller holds the circle as being left.
+    fn leave_asked_at(&self, group: &GroupId) -> Result<Option<u64>, RowsUnread>;
+
+    /// Records that this device asked to leave `group` at `at_ms`, keeping
+    /// an earlier request's instant.
+    ///
+    /// # Errors
+    ///
+    /// [`RowsUnread`]: nothing was asked of MDK.
+    fn mark_leave(&self, group: &GroupId, at_ms: u64) -> Result<(), RowsUnread>;
+
+    /// Ends the leave on this device: the circle's row goes, and the circle
+    /// joins the durable list whose MLS state is forgotten as the session's
+    /// owner forgets a left circle's.
+    ///
+    /// # Errors
+    ///
+    /// [`RowsUnread`]: the leave stands, and the next call ends it.
+    fn end_leave(&self, group: &GroupId) -> Result<(), RowsUnread>;
+
+    /// Every routing id each stored circle row holds or held of late, ended
+    /// circles' included: its current one and those still inside its
+    /// prior-routing window.
+    ///
+    /// # Errors
+    ///
+    /// [`RowsUnread`]: every circle is held as colliding, and no collision
+    /// is ended.
+    fn routing_claims(&self) -> Result<Vec<RoutingClaim>, RowsUnread>;
+}
+
+/// A routing id a circle row holds, or held of late.
+#[derive(Clone)]
+pub struct RoutingClaim {
+    pub group_id: GroupId,
+    pub routing_id: [u8; 32],
+}
+
+// ── Routes ───────────────────────────────────────────────────────────────────
+
+/// How a circle's route stands against the routing component it is sent by.
+enum RouteStanding {
+    /// The route sends where the component says.
+    Same,
+    /// The circle has no route.
+    Unrouted([u8; 32], CircleRoute),
+    /// The component names other relays, or another routing id.
+    Moved([u8; 32], CircleRoute),
+    /// A routing id the circle holds is another circle's too — routed to
+    /// it, named by its component, or held by its row: neither is routed by
+    /// any of them.
+    Collided(Vec<Vec<u8>>, Vec<GroupId>),
+    /// The circle is ended or gone on this device: it has no route.
+    Gone,
+    /// Not known now: the route is left as it is.
+    Unread,
+}
+
+/// Whether the runtime answered that it holds no record of the group.
+fn not_held(error: &AccountError) -> bool {
+    matches!(
+        error.as_engine_error(),
+        Some(EngineError::Storage(StorageError::NotFound))
+    )
+}
+
+/// The relays of `endpoints` Haven dials, each once.
+fn dialable(endpoints: &[TransportEndpoint]) -> HashSet<RelayUrl> {
+    endpoints
+        .iter()
+        .filter(|endpoint| foreign_relay_dialable(endpoint.as_str()))
+        .filter_map(|endpoint| RelayUrl::parse(endpoint.as_str()).ok())
+        .collect()
+}
+
+/// `claims` is what the circle rows hold; empty where they are not read.
+fn route_standing(
+    reads: &dyn RuntimeReads,
+    routing: &HavenRouting,
+    claims: &[RoutingClaim],
+    group: &GroupId,
+) -> RouteStanding {
+    match reads.group_record(group) {
+        Ok(record) if record.is_terminal() => return RouteStanding::Gone,
+        Ok(_) => {}
+        Err(error) if not_held(&error) => return RouteStanding::Gone,
+        Err(_) => return RouteStanding::Unread,
+    }
+    let Some(component) = reads
+        .app_component(group, NOSTR_ROUTING_COMPONENT_ID)
+        .ok()
+        .flatten()
+        .and_then(|raw| decode_nostr_routing_v1(&raw).ok())
+    else {
+        return RouteStanding::Unread;
+    };
+    let id = component.nostr_group_id;
+    let route = CircleRoute {
+        group: group.clone(),
+        relays: component
+            .relays
+            .into_iter()
+            .map(TransportEndpoint)
+            .collect(),
+        retained_since: None,
+    };
+    let routes = routing.group_subscriptions();
+    // Every routing id each circle holds: routed by it, named by a live
+    // circle's component, or held by its row.
+    let mut held: Vec<(GroupId, Vec<u8>)> = routes
+        .iter()
+        .map(|route| (route.group_id.clone(), route.transport_group_id.clone()))
+        .collect();
+    let Ok(live) = reads.live_group_ids() else {
+        return RouteStanding::Unread;
+    };
+    for other in live.into_iter().filter(|other| other != group) {
+        let Ok(raw) = reads.app_component(&other, NOSTR_ROUTING_COMPONENT_ID) else {
+            return RouteStanding::Unread;
+        };
+        if let Some(named) = raw.and_then(|raw| decode_nostr_routing_v1(&raw).ok()) {
+            held.push((other, named.nostr_group_id.to_vec()));
+        }
+    }
+    held.extend(
+        claims
+            .iter()
+            .map(|claim| (claim.group_id.clone(), claim.routing_id.to_vec())),
+    );
+    let mine: Vec<&Vec<u8>> = held
+        .iter()
+        .filter(|(holder, _)| holder == group)
+        .map(|(_, held_id)| held_id)
+        .collect();
+    let own_id = id.to_vec();
+    let (mut ids, mut others): (Vec<Vec<u8>>, Vec<GroupId>) = (Vec::new(), Vec::new());
+    for (holder, held_id) in &held {
+        if holder != group && (*held_id == own_id || mine.contains(&held_id)) {
+            if !others.contains(holder) {
+                others.push(holder.clone());
+            }
+            if !ids.contains(held_id) {
+                ids.push(held_id.clone());
             }
         }
     }
+    if !others.is_empty() {
+        return RouteStanding::Collided(ids, others);
+    }
+    let own: Vec<_> = routes
+        .into_iter()
+        .filter(|held| held.group_id == *group)
+        .collect();
+    match own.as_slice() {
+        [] => RouteStanding::Unrouted(id, route),
+        [held]
+            if held.transport_group_id == id
+                && dialable(&held.endpoints) == dialable(&route.relays) =>
+        {
+            RouteStanding::Same
+        }
+        _ => RouteStanding::Moved(id, route),
+    }
+}
 
-    /// What two answers of one relay to the same event say together: an
-    /// acceptance stands, and a demand for authentication outranks any other
-    /// refusal, which outranks silence.
-    #[must_use]
-    pub const fn merge(self, other: Self) -> Self {
-        const fn rank(answer: UnrecordedAnswer) -> u8 {
-            match answer {
-                UnrecordedAnswer::Accepted => 3,
-                UnrecordedAnswer::AuthRequired => 2,
-                UnrecordedAnswer::Refused => 1,
-                UnrecordedAnswer::Unanswered => 0,
+/// Every route of `group` but the one at `keep`, dropped.
+fn drop_routes(routing: &HavenRouting, group: &GroupId, keep: Option<&[u8; 32]>) {
+    for held in routing.group_subscriptions() {
+        if held.group_id == *group && keep.is_none_or(|id| held.transport_group_id != id) {
+            routing.set_circle(held.transport_group_id, None);
+        }
+    }
+}
+
+fn install(routing: &HavenRouting, group: &GroupId, id: [u8; 32], route: CircleRoute) {
+    drop_routes(routing, group, Some(&id));
+    routing.set_circle(id.to_vec(), Some(route));
+}
+
+/// A circle's own route, standing for one runtime call of its leave while a
+/// routing collision holds it unrouted: dropped with this value, early
+/// returns and unwinding included, and never one another route stands on.
+///
+/// MDK resolves a new group message by its routing id alone, and only new
+/// messages ask: a fanout row keeps the targets it was frozen with, and a
+/// call resumes only the rows of the circle it names and makes only the
+/// changes queued for it. What else a call publishes is what the engine
+/// left buffered, filled only for the circle a call works on; it is drained
+/// without this route before the route is laid ([`Publishing::leave_route`]).
+/// So nothing of the circle sharing the routing id is sent, confirmed or
+/// rolled back by it.
+struct LeaveRoute<'a> {
+    routing: &'a HavenRouting,
+    laid: Option<(Vec<u8>, GroupId)>,
+    /// The circle is held by the collision and no route was laid: its call
+    /// is not made, for MDK would mark a leave proposal it made then as sent
+    /// with nothing sent, and never propose again at that epoch.
+    withheld: bool,
+}
+
+impl Drop for LeaveRoute<'_> {
+    fn drop(&mut self) {
+        let Some((id, group)) = self.laid.take() else {
+            return;
+        };
+        if self
+            .routing
+            .group_subscriptions()
+            .iter()
+            .any(|held| held.transport_group_id == id && held.group_id == group)
+        {
+            self.routing.set_circle(id, None);
+        }
+    }
+}
+
+/// Brings `group`'s route to what its routing component lists, as
+/// [`reroute`] says, the move held for the foreground unless `full`.
+fn route_one(
+    reads: &dyn RuntimeReads,
+    routing: &HavenRouting,
+    notes: &dyn CommitNotes,
+    claims: &[RoutingClaim],
+    full: bool,
+    group: &GroupId,
+) {
+    let standing = route_standing(reads, routing, claims, group);
+    match standing {
+        RouteStanding::Collided(ids, others) => {
+            let held: Vec<&GroupId> = std::iter::once(group).chain(&others).collect();
+            // Unwritten, the hold is still read where a send is asked.
+            let _ = notes.note_all(&held, ChangeNote::RoutingCollision);
+            drop_routes(routing, group, None);
+            for id in ids {
+                routing.set_circle(id, None);
             }
         }
-        if rank(other) > rank(self) {
-            other
-        } else {
-            self
+        RouteStanding::Gone => drop_routes(routing, group, None),
+        // MDK resolves an id to one group and restores no other holder when
+        // that one is forgotten, so a collided circle is never routed again.
+        _ if notes.stands(group, ChangeNote::RoutingCollision) != Some(false) => {}
+        RouteStanding::Unrouted(id, route) => install(routing, group, id, route),
+        RouteStanding::Moved(id, route)
+            if full || notes.note(group, ChangeNote::AwaitsForeground) =>
+        {
+            install(routing, group, id, route);
+        }
+        _ => {}
+    }
+}
+
+/// Brings `group`'s route to what its routing component lists: an entry
+/// Haven does not dial is never sent to, and a routing id moved from is
+/// dropped. An ended or forgotten circle loses its route.
+///
+/// A routing id two circles of this device hold — routed, named by a
+/// component, or held by a row ([`CircleRows::routing_claims`]) — routes
+/// neither, and holds both ([`ChangeNote::RoutingCollision`]) until each is
+/// left: what is sent or received for one would otherwise be the other's.
+///
+/// A move in a hold that is not a full one is held for the foreground
+/// first ([`ChangeNote::AwaitsForeground`]); one that cannot be held is not
+/// made, and the circle stays held by the move itself
+/// ([`Publishing::send_held`]): this device would otherwise seal for the
+/// new relays while what it receives may still be read from the old.
+pub(crate) fn reroute(
+    reads: &dyn RuntimeReads,
+    host: &SessionHost,
+    claims: &[RoutingClaim],
+    group: &GroupId,
+) {
+    let full = host.gate().mode() == Some(DriveMode::Full);
+    route_one(reads, host.routing(), host.notes(), claims, full, group);
+}
+
+/// [`reroute`] for every circle a batch's events name but a location's,
+/// and for every circle when it resolved a commit, which names none.
+pub(crate) fn reroute_named(
+    reads: &dyn RuntimeReads,
+    host: &SessionHost,
+    claims: &[RoutingClaim],
+    effects: &AccountDeviceEffects,
+) {
+    let mut groups: Vec<GroupId> = Vec::new();
+    for event in &effects.events {
+        if matches!(
+            event,
+            GroupEvent::MessageReceived { .. }
+                | GroupEvent::AppMessageInvalidated { .. }
+                | GroupEvent::TransportObjectResourceRefused { .. }
+        ) {
+            continue;
+        }
+        let group = event_group_id(event);
+        if !groups.contains(group) {
+            groups.push(group.clone());
         }
     }
-
-    /// One answer per relay of `relays`: all accepted when `acked`, all
-    /// refused when not — for a publisher that knows no more than that.
-    #[must_use]
-    pub fn all(relays: &[String], acked: bool) -> Vec<Self> {
-        vec![if acked { Self::Accepted } else { Self::Refused }; relays.len()]
+    if !effects.pending.is_empty() {
+        for group in reads.live_group_ids().unwrap_or_default() {
+            if !groups.contains(&group) {
+                groups.push(group);
+            }
+        }
+    }
+    for group in &groups {
+        reroute(reads, host, claims, group);
     }
 }
 
-/// A relay plane that publishes an event no fanout record holds.
-///
-/// It sends a Welcome, or a proposal no record could be written for, and
-/// reports what each relay did with it; never a commit (Security Rule 13).
-/// A relay that answered `auth-required:` may be sent the same event once
-/// more as the user's identity ([`Self::publish_authenticated`], owner
-/// decision D1b) — never pre-emptively, and never on the anonymous publish
-/// client.
-///
-/// "Acked" means a relay returned OK, never merely "sent": a transport error
-/// or a zero-ack outcome is no acceptance. A boxed future keeps the trait
-/// object-safe without `async-trait`.
-pub trait UnrecordedPublisher: Send + Sync {
-    /// Publishes `event` to `relays`, anonymously: one answer per relay, in
-    /// `relays`' order.
-    fn publish_unrecorded<'a>(
-        &'a self,
-        event: &'a nostr::prelude::Event,
-        relays: &'a [String],
-    ) -> Pin<Box<dyn Future<Output = Vec<UnrecordedAnswer>> + Send + 'a>>;
-
-    /// Sends `event` to `relay` once more, as `signer`'s identity, on a
-    /// connection that authenticates and is closed when the call ends.
-    fn publish_authenticated<'a>(
-        &'a self,
-        signer: Arc<Nip42Signer>,
-        event: &'a nostr::prelude::Event,
-        relay: &'a str,
-    ) -> Pin<Box<dyn Future<Output = AuthSendOutcome> + Send + 'a>>;
-}
-
-/// The product's publisher of what has no record: `publish_event`'s ladder,
-/// read relay by relay, which refuses an event a fanout record owns
-/// ([`is_owned`]); and the identity's per-call connection for the resend.
-impl UnrecordedPublisher for super::RelayManager {
-    fn publish_unrecorded<'a>(
-        &'a self,
-        event: &'a nostr::prelude::Event,
-        relays: &'a [String],
-    ) -> Pin<Box<dyn Future<Output = Vec<UnrecordedAnswer>> + Send + 'a>> {
-        Box::pin(self.publish_unrecorded_answers(event, relays))
-    }
-
-    fn publish_authenticated<'a>(
-        &'a self,
-        signer: Arc<Nip42Signer>,
-        event: &'a nostr::prelude::Event,
-        relay: &'a str,
-    ) -> Pin<Box<dyn Future<Output = AuthSendOutcome> + Send + 'a>> {
-        Box::pin(Self::publish_authenticated(self, signer, event, relay))
+/// Routes each of `groups` as its routing component lists, at the open,
+/// before anything can be sent.
+pub(crate) fn route_at_open(
+    reads: &dyn RuntimeReads,
+    routing: &HavenRouting,
+    notes: &dyn CommitNotes,
+    groups: &[GroupId],
+) {
+    for group in groups {
+        route_one(reads, routing, notes, &[], true, group);
     }
 }
 
-/// What a send-side change, a receive or send entry, or a resume publishes
-/// through, and what it may do.
-///
-/// Two things leave the device in one of these calls, and each has its own
-/// way out. A commit or proposal under a fanout record goes through
-/// `fanout`, one relay per call, and through nothing else. A proposal no
-/// record could be written for and a Welcome go through `publisher`, which
-/// answers whether a relay it was given acknowledged that exact event. No
-/// commit goes through it: every engine call these entries make records what
-/// it stages. In the product both are the one
-/// [`RelayManager`](super::RelayManager).
-pub struct Publishing<'a, T: FanoutSend + ?Sized> {
-    /// Where a recorded commit is sent.
-    pub fanout: &'a T,
-    /// Where everything without a record is sent. Acked means acked.
-    pub publisher: &'a dyn UnrecordedPublisher,
-    /// The clock records are staged, paced and bounded on.
-    pub clock: &'a dyn FanoutClock,
-    /// The end of the wake's budget, an instant on `clock`, when it has one.
-    /// It bounds the whole call. Nothing is begun that the wake could not
-    /// see through — a row ([`ROW_BUDGET_MS`]), the wait for an engine
-    /// deadline ([`FOLD_BUDGET_MS`]), a publish of something with no record
-    /// ([`PUBLISHER_BUDGET_MS`]) — and no relay is waited for past it. What
-    /// is not begun stays stored as it was, for the next drive; an attempt
-    /// the budget cuts off stays stored as begun, and is treated as
-    /// possibly exposed from then on.
-    pub deadline_ms: Option<u64>,
-    /// What the call may do ([`DriveMode`]), read wherever something is
-    /// decided. No default.
-    pub mode: &'a dyn ModeSource,
-}
+// ── Publishing ───────────────────────────────────────────────────────────────
 
-/// What one call's drives have handed back so far.
+/// What one pass folded, across its holds' batches.
 #[derive(Default)]
 struct Pass {
     replayed: Vec<LocationMessageResult>,
-    welcomes_sent: usize,
-    retry_after_ms: Option<u64>,
+    withdrawn: Vec<SupersededIntentKind>,
+    location_accepted: bool,
     errored: bool,
-    /// The circles whose own record a drive of this call ended on an error
-    /// in ([`DueOutcome::erred`]).
-    erred: HashSet<GroupId>,
-    /// An error this call could not place in a circle.
-    unplaced: bool,
-    withdrawn: Vec<WithdrawnChange>,
-    requeued: Vec<RequeuedRemoval>,
-    clock_rejected: Option<crate::relay::clock_skew::DeviceClockComplaint>,
+    /// The circles whose advance this pass did not make, or made in error.
+    erred: Vec<GroupId>,
+    /// A batch it folded added someone to a roster, took someone off one,
+    /// or ended a circle.
+    roster_changed: bool,
 }
 
-impl From<Pass> for ResumeOutcome {
-    fn from(pass: Pass) -> Self {
-        Self {
-            replayed: pass.replayed,
-            welcomes_sent: pass.welcomes_sent,
-            retry_after_ms: pass.retry_after_ms,
-            clock_rejected: pass.clock_rejected,
-            errored: pass.errored,
-            withdrawn: pass.withdrawn,
-            requeued: pass.requeued,
+/// Whether `events` change who a Welcome is wanted by.
+fn roster_changed(events: &[GroupEvent]) -> bool {
+    events.iter().any(|event| {
+        matches!(
+            event,
+            GroupEvent::GroupStateChanged {
+                change: GroupStateChange::MemberAdded { .. }
+                    | GroupStateChange::MemberRemoved { .. }
+                    | GroupStateChange::MemberLeft { .. }
+                    | GroupStateChange::GroupDisbanded
+                    | GroupStateChange::GroupReinitialized { .. },
+                ..
+            } | GroupEvent::GroupMemberLeavesRemoved { .. }
+                | GroupEvent::LocalGroupCopyTerminated { .. }
+        )
+    })
+}
+
+/// Whether the Welcome to `recipient` is still wanted, from the circle's
+/// record and epoch state: not when the circle is gone or ended on this
+/// device, or the recipient is not on its roster. `None` when that cannot
+/// be told now — the record cannot be read, or a commit of this device's
+/// is staged unpublished, whose roster is only what that commit would make
+/// it.
+fn welcome_still_wanted(
+    record: &Result<MlsGroup, AccountError>,
+    state: Option<&EpochState>,
+    recipient: &MemberId,
+) -> Option<bool> {
+    let record = match record {
+        Ok(record) => record,
+        Err(error) if not_held(error) => return Some(false),
+        Err(_) => return None,
+    };
+    if record.is_terminal() {
+        return Some(false);
+    }
+    if matches!(state, Some(EpochState::PendingPublish(_))) {
+        return None;
+    }
+    Some(record.members.iter().any(|member| &member.id == recipient))
+}
+
+/// The send side of one session: its host, the receive state beside it, and
+/// Haven's circle rows.
+///
+/// Each method takes the hold its caller holds, decided by the caller's
+/// lifecycle; the gate of that hold decides what may leave.
+pub struct Publishing<'a> {
+    /// The session.
+    pub host: &'a SessionHost,
+    /// The receive state the session's owner keeps beside it.
+    pub state: &'a ReceiveState,
+    /// Haven's circle rows.
+    pub circles: &'a dyn CircleRows,
+}
+
+/// What MDK refused a change for, as the circle's typed error. Matched by
+/// variant; nothing of MDK's is formatted (Security Rules 8 and 15).
+fn refusal(error: &AccountError) -> CircleError {
+    let (AccountError::Engine(engine) | AccountError::Session(SessionError::Engine(engine))) =
+        error
+    else {
+        return CircleError::Mls("session".to_owned());
+    };
+    match engine {
+        EngineError::EventTooLarge { .. } => CircleError::CircleFull,
+        EngineError::AdminDepletion { .. } | EngineError::AdminCannotSelfRemove { .. } => {
+            CircleError::AdminSelfDemoteRequired
         }
+        other => CircleError::Mls(other.privacy_safe_kind().to_owned()),
     }
 }
 
-/// What the drive of a call's own commit left.
-struct Own {
-    status: FanoutStatus,
-    notes: Vec<ChangeNote>,
+/// Whether MDK refused a location because the circle's epoch is not settled
+/// enough to seal at: nothing was written or sent.
+const fn epoch_unsettled(error: &AccountError) -> bool {
+    matches!(
+        error,
+        AccountError::Engine(
+            EngineError::AppMessageEpochUnsettled { .. }
+                | EngineError::AppMessageEpochMismatch { .. }
+        ) | AccountError::Session(SessionError::Engine(
+            EngineError::AppMessageEpochUnsettled { .. }
+                | EngineError::AppMessageEpochMismatch { .. }
+        ))
+    )
 }
 
-impl<T: FanoutSend + ?Sized> Publishing<'_, T> {
-    /// Whether the wake still has `needs_ms` left: nothing is begun that it
-    /// could not wait out.
-    fn allows(&self, needs_ms: u64) -> bool {
-        self.deadline_ms
-            .is_none_or(|deadline| self.clock.now_ms().saturating_add(needs_ms) <= deadline)
+/// The admin policy component's bytes for `admins`: a QUIC varint byte
+/// length, then the 32-byte keys ascending with no repeat — MDK's decoder
+/// refuses anything else. `None` for an empty set, which MDK refuses too.
+fn admin_policy(admins: &[[u8; 32]]) -> Option<Vec<u8>> {
+    let mut admins = admins.to_vec();
+    admins.sort_unstable();
+    admins.dedup();
+    if admins.is_empty() {
+        return None;
     }
+    let mut out = Vec::new();
+    encode_quic_varint(u64::try_from(admins.len().checked_mul(32)?).ok()?, &mut out).ok()?;
+    for admin in &admins {
+        out.extend_from_slice(admin);
+    }
+    Some(out)
+}
 
-    /// What bounds a pass of this call over rows.
-    fn wake(&self, follow: bool) -> Wake<'_> {
-        Wake {
-            deadline_ms: self.deadline_ms,
-            mode: self.mode,
-            follow,
+/// The accounts of the key packages a lost invite spent that are not on
+/// `roster`, each once; `None` when a package cannot be read. No roster:
+/// the circle ended the invite, and nobody is owed.
+fn lost_invitees(spent: &[KeyPackage], roster: Option<&[MlsMember]>) -> Option<Vec<String>> {
+    let mut invitees = Vec::new();
+    for package in spent {
+        let account = key_package_metadata(package).ok()?.credential_identity_hex;
+        let on_roster = roster.is_some_and(|members| {
+            members
+                .iter()
+                .any(|member| hex::encode(member.id.as_slice()) == account)
+        });
+        if roster.is_some() && !on_roster && !invitees.contains(&account) {
+            invitees.push(account);
         }
     }
+    Some(invitees)
+}
 
-    /// Refuses a change asked of a drive that makes no new commit.
-    fn makes_changes(&self) -> Result<(), CircleError> {
-        match self.mode.mode() {
-            DriveMode::Full => Ok(()),
-            DriveMode::FinishOnly => Err(CircleError::ForegroundOnly),
-        }
+/// Where each invitee's newest Welcome to `group` stands, read in a hold.
+/// One the runtime cannot read is left out.
+pub fn welcome_states(rx: &mut Receive<'_>, group: &GroupId) -> Vec<(MemberId, WelcomeState)> {
+    let Ok(invites) = rx.local(None, |rt| rt.welcome_delivery_outcomes(Some(group), None)) else {
+        return Vec::new();
+    };
+    invites
+        .into_iter()
+        .filter_map(|welcomes| welcomes.into_iter().last())
+        .map(|outcome| {
+            let state = match outcome.state {
+                WelcomeDeliveryState::RelayAccepted => WelcomeState::Sent,
+                WelcomeDeliveryState::Waiting | WelcomeDeliveryState::Sending { .. } => {
+                    WelcomeState::Pending
+                }
+                WelcomeDeliveryState::Undeliverable { .. }
+                | WelcomeDeliveryState::Cancelled { .. } => WelcomeState::NotDeliverable,
+            };
+            (outcome.record.recipient, state)
+        })
+        .collect()
+}
+
+impl Publishing<'_> {
+    /// Folds one batch the caller's own runtime call returned: the receive
+    /// side, the send side, and the circles' rows.
+    fn fold(&self, rx: &mut Receive<'_>, effects: &AccountDeviceEffects, pass: &mut Pass) {
+        self.state.fold(rx, self.host, effects);
+        self.fold_sent(rx, effects, pass);
     }
 
-    /// [`Self::makes_changes`] for a change of `group_id`'s membership,
-    /// admins or relays: none is made for a circle whose routing id is
-    /// another circle's on this device too, whose engine may not be applying
-    /// its commits ([`CircleError::RoutingCollision`]). The leave, and the
-    /// admin steps it takes, are made all the same: leaving is the one way out
-    /// of the hold.
-    fn changes_circle(
+    /// [`Self::fold`] of a batch whose receive side is folded.
+    fn fold_sent(&self, rx: &Receive<'_>, effects: &AccountDeviceEffects, pass: &mut Pass) {
+        let folded = fold_effects(rx, self.host, effects);
+        // Decided again over the rows' claims, which only this side reads.
+        if let Ok(claims) = self.circles.routing_claims() {
+            reroute_named(&**rx, self.host, &claims, effects);
+        }
+        pass.location_accepted |= folded.location_accepted;
+        pass.roster_changed |= roster_changed(&effects.events);
+        for kind in folded.withdrawn {
+            if !pass.withdrawn.contains(&kind) {
+                pass.withdrawn.push(kind);
+            }
+        }
+        pass.replayed.extend(self.circles.persist(&effects.events));
+    }
+
+    /// [`Self::fold`] of a batch whose send side [`change`] has folded.
+    fn fold_received(&self, rx: &mut Receive<'_>, effects: &AccountDeviceEffects, pass: &mut Pass) {
+        self.state.fold(rx, self.host, effects);
+        pass.roster_changed |= roster_changed(&effects.events);
+        pass.replayed.extend(self.circles.persist(&effects.events));
+    }
+
+    /// What holds drained beyond their callers' calls, folded first in every
+    /// hold this module is handed.
+    fn begin(&self, rx: &mut Receive<'_>, pass: &mut Pass) {
+        // `fold_asked_again` folds the receive side itself.
+        let drained = self.state.fold_asked_again(rx, self.host);
+        self.fold_sent(rx, &drained, pass);
+    }
+
+    /// The circle's advance before anything new is made for it: its stored
+    /// fanouts are sent again where due and its inbound settled, each
+    /// advance's receive side folded as it returns. Whether it was made.
+    async fn advance(&self, rx: &mut Receive<'_>, group: &GroupId, pass: &mut Pass) -> bool {
+        let budget = std::time::Duration::from_millis(ROW_BUDGET_MS);
+        match self.state.advance(rx, self.host, group, budget).await {
+            Ok(Ok(effects)) => {
+                self.fold_sent(rx, &effects, pass);
+                return true;
+            }
+            Ok(Err(_)) => pass.errored = true,
+            // A circle owing an unsent removal is advanced by nothing else.
+            Err(_) => {}
+        }
+        pass.erred.push(group.clone());
+        false
+    }
+
+    /// When MDK next has something to send for `group`.
+    fn retry_after_ms(rx: &mut Receive<'_>, group: &GroupId) -> Option<u64> {
+        rx.local(None, |rt| rt.outbound_fanout_retry_delay_ms(group))
+            .ok()
+            .flatten()
+    }
+
+    /// Whether a leave of `group` stands; a row or a read that cannot say
+    /// counts as one.
+    fn leaving(&self, rx: &Receive<'_>, group: &GroupId) -> bool {
+        !matches!(self.circles.leave_asked_at(group), Ok(None))
+            || rx.leave_in_progress(group).unwrap_or(true)
+    }
+
+    /// Whether `group`'s routing id is another circle's on this device too;
+    /// notes that cannot say count as yes.
+    fn routing_collided(&self, standing: &RouteStanding, group: &GroupId) -> bool {
+        matches!(standing, RouteStanding::Collided(..))
+            || self
+                .host
+                .notes()
+                .stands(group, ChangeNote::RoutingCollision)
+                .unwrap_or(true)
+    }
+
+    /// Whether `group` is held by a routing collision now; rows that cannot
+    /// say hold it.
+    fn collided_now(&self, reads: &dyn RuntimeReads, group: &GroupId) -> bool {
+        let Ok(claims) = self.circles.routing_claims() else {
+            return true;
+        };
+        let standing = route_standing(reads, self.host.routing(), &claims, group);
+        self.routing_collided(&standing, group)
+    }
+
+    /// The route `group`'s leave sends by in its next runtime call, laid only
+    /// while a routing collision holds the circle ([`LeaveRoute`]). What MDK
+    /// holds buffered is drained and folded first, without it. A drain that
+    /// fails, a routing component that cannot be read, or a route already on
+    /// its id lays none and withholds the call ([`LeaveRoute::withheld`]).
+    async fn leave_route(
         &self,
-        circle: &CircleManager,
-        group_id: &GroupId,
+        rx: &mut Receive<'_>,
+        group: &GroupId,
+        pass: &mut Pass,
+    ) -> LeaveRoute<'_> {
+        let routing = self.host.routing();
+        let mut route = LeaveRoute {
+            routing,
+            laid: None,
+            withheld: false,
+        };
+        if !self.collided_now(&**rx, group) {
+            return route;
+        }
+        route.withheld = true;
+        // An advance can fail before it hands over what it buffered, so a
+        // proposal of the other circle may wait here: under this route it
+        // would go to this circle's relays, a proposal having no target check.
+        let Ok(drained) = rx.drain_events().await else {
+            return route;
+        };
+        self.fold(rx, &drained, pass);
+        let Some(component) = rx
+            .app_component(group, NOSTR_ROUTING_COMPONENT_ID)
+            .ok()
+            .flatten()
+            .and_then(|raw| decode_nostr_routing_v1(&raw).ok())
+        else {
+            return route;
+        };
+        let id = component.nostr_group_id.to_vec();
+        if routing
+            .group_subscriptions()
+            .iter()
+            .any(|held| held.transport_group_id == id || held.group_id == *group)
+        {
+            return route;
+        }
+        routing.set_circle(
+            id.clone(),
+            Some(CircleRoute {
+                group: group.clone(),
+                relays: component
+                    .relays
+                    .into_iter()
+                    .map(TransportEndpoint)
+                    .collect(),
+                retained_since: None,
+            }),
+        );
+        route.laid = Some((id, group.clone()));
+        route.withheld = false;
+        route
+    }
+
+    /// What holds `group`'s location sends now, read in the hold `rx` and
+    /// its mode. One definition, for the seal and for the card.
+    pub fn send_held(&self, rx: &mut Receive<'_>, group: &GroupId) -> SendHeld {
+        if self.leaving(rx, group) {
+            return SendHeld::Leaving;
+        }
+        match rx.group_record(group) {
+            Ok(record) if record.disbanded.is_some() || record.reinitialized.is_some() => {
+                return SendHeld::Disbanded;
+            }
+            Ok(_) => {}
+            Err(_) => return SendHeld::StoredInput,
+        }
+        if matches!(
+            rx.epoch_state(group),
+            Some(EpochState::Disbanded(_) | EpochState::Reinitialized(_))
+        ) {
+            return SendHeld::Disbanded;
+        }
+        match rx.pending_commit(group) {
+            Ok(Some(pending)) => {
+                let acknowledged = rx
+                    .local(None, |rt| rt.outbound_fanouts_for_group(group))
+                    .is_ok_and(|rows| {
+                        rows.iter().any(|row| {
+                            row.message_id() == &pending.message_id
+                                && row.outcome().accepted_targets > 0
+                        })
+                    });
+                return if acknowledged {
+                    SendHeld::Acknowledged
+                } else {
+                    SendHeld::AwaitingRelays
+                };
+            }
+            Ok(None) => {}
+            Err(_) => return SendHeld::StoredInput,
+        }
+        if !matches!(rx.unsent_removal(group), Ok(None))
+            || matches!(rx.epoch_state(group), Some(EpochState::PendingPublish(_)))
+        {
+            return SendHeld::StagedWithoutRecord;
+        }
+        let claims = self.circles.routing_claims();
+        let standing = route_standing(
+            &**rx,
+            self.host.routing(),
+            claims.as_deref().unwrap_or_default(),
+            group,
+        );
+        if self.host.gate().mode() != Some(DriveMode::Full)
+            && (self
+                .host
+                .notes()
+                .stands(group, ChangeNote::AwaitsForeground)
+                .unwrap_or(true)
+                || matches!(
+                    standing,
+                    RouteStanding::Moved(..) | RouteStanding::Unrouted(..)
+                ))
+        {
+            return SendHeld::AwaitsForeground;
+        }
+        if removal_unmade(rx, self.host, group) {
+            return SendHeld::RemovalUnmade;
+        }
+        if claims.is_err() || self.routing_collided(&standing, group) {
+            return SendHeld::RoutingCollision;
+        }
+        if !matches!(
+            rx.local(None, |rt| rt
+                .scheduled_self_remove_auto_commit_delay_ms(group)),
+            Ok(None)
+        ) {
+            return SendHeld::DepartureDue;
+        }
+        if rx.has_pending_convergence_inputs(group).unwrap_or(true)
+            || rx.convergence_pass_parked(group).unwrap_or(true)
+            || self.state.holds_unread_input(self.host, group)
+        {
+            return SendHeld::StoredInput;
+        }
+        SendHeld::Nothing
+    }
+
+    /// The worst of what keeps `group` from sharing, read in the hold `rx`.
+    ///
+    /// # Errors
+    ///
+    /// [`CircleError::NotFound`] when the session holds no record of it.
+    pub fn circle_recovery(
+        &self,
+        rx: &mut Receive<'_>,
+        group: &GroupId,
+    ) -> Result<Option<RecoveryCause>, CircleError> {
+        let Some(engine) = self.host.read_groups(|groups| groups.recovery(group)) else {
+            return Err(CircleError::NotFound(
+                "Circle not found: <redacted>".to_owned(),
+            ));
+        };
+        if engine.quarantined || engine.unread {
+            return Ok(Some(RecoveryCause::Quarantined));
+        }
+        let walled = rx
+            .app_component(group, NOSTR_ROUTING_COMPONENT_ID)
+            .ok()
+            .flatten()
+            .and_then(|raw| decode_nostr_routing_v1(&raw).ok())
+            .is_some_and(|routing| self.host.routing().route_walled(&routing.nostr_group_id));
+        Ok(worst_recovery(RecoveryFacts {
+            disbanded: engine.disbanded,
+            reinitialized: engine.reinitialized,
+            removed: engine.removed,
+            unrecoverable: engine.unrecoverable,
+            quarantined: false,
+            stalled: self.state.stalled(group),
+            relays_require_auth: walled,
+            held: self.send_held(rx, group),
+        }))
+    }
+
+    // ── Circle changes ───────────────────────────────────────────────────────
+
+    /// Refuses a change the hold may not make, or that the circle may not
+    /// take now. A leave's hand-over (`for_leave`) is exempt from the
+    /// collision: leaving is the one way out of it.
+    fn may_change(
+        &self,
+        rx: &Receive<'_>,
+        group: &GroupId,
+        for_leave: bool,
     ) -> Result<(), CircleError> {
-        self.makes_changes()?;
-        if circle.session().routing_collided(group_id) {
+        if self.host.gate().mode() != Some(DriveMode::Full) {
+            return Err(CircleError::ForegroundOnly);
+        }
+        if !for_leave && self.collided_now(&**rx, group) {
             return Err(CircleError::RoutingCollision);
+        }
+        if self.leaving(rx, group) {
+            return Err(CircleError::LeaveInProgress);
         }
         Ok(())
     }
 
-    /// Whether a publish of what has no record may be begun now: in
-    /// [`DriveMode::Full`] alone, and only while the wake has that
-    /// publisher's longest run left ([`PUBLISHER_BUDGET_MS`]). Asked by each
-    /// caller of [`Self::send_unrecorded`] before it — once for a whole pass
-    /// of Welcomes, whose sends begin at one instant.
-    fn may_send_unrecorded(&self) -> bool {
-        self.mode.mode() == DriveMode::Full && self.allows(PUBLISHER_BUDGET_MS)
-    }
-
-    /// Hands `event` to the publisher of what has no record, for no longer
-    /// than the wake lasts: the driver's one way to a relay for an event no
-    /// record holds — a Welcome, or a proposal no record could be written
-    /// for. Its caller has asked [`Self::may_send_unrecorded`]. `None` when
-    /// the wake ended first: nothing says a relay took it.
-    ///
-    /// When no relay took it, each relay that answered `auth-required:` is
-    /// sent it once more as `circle`'s identity, all at once (owner decision
-    /// D1b) — unless `taken` says another send of the same event has been
-    /// acknowledged by then, read just before each dial: a resend after that
-    /// only discloses who sent it. An acknowledgement here sets `taken`.
-    async fn send_unrecorded(
+    /// Makes one change of `group` the user asked for: the circle is
+    /// advanced first, then the change is asked of MDK and folded, and where
+    /// it stands is read from what MDK made of it.
+    async fn make(
         &self,
-        circle: &CircleManager,
-        event: &nostr::prelude::Event,
-        relays: &[String],
-        taken: &std::sync::atomic::AtomicBool,
-    ) -> Option<bool> {
-        within(self.clock, self.deadline_ms, async {
-            let answers = self.publisher.publish_unrecorded(event, relays).await;
-            let accepted = answers.contains(&UnrecordedAnswer::Accepted) || {
-                let resends = relays
-                    .iter()
-                    .zip(&answers)
-                    .filter(|(_, answer)| **answer == UnrecordedAnswer::AuthRequired)
-                    .map(|(relay, _)| async move {
-                        !taken.load(Ordering::SeqCst)
-                            && self
-                                .publisher
-                                .publish_authenticated(circle.nip42_signer(), event, relay)
-                                .await
-                                == AuthSendOutcome::Accepted
-                    });
-                futures::future::join_all(resends).await.contains(&true)
-            };
-            if accepted {
-                taken.store(true, Ordering::SeqCst);
-            }
-            accepted
-        })
-        .await
+        d: &mut Drive<'_>,
+        group: &GroupId,
+        intent: SendIntent,
+        invitees: &[MemberId],
+    ) -> Result<EvolutionOutcome, CircleError> {
+        self.make_as(d, group, intent, invitees, false).await
     }
 
-    /// Removes `member_pubkeys` from the circle.
+    /// [`Self::make`], or with `for_leave` the hand-over a leave needs,
+    /// which a routing collision does not refuse and which sends by the
+    /// circle's own route ([`Self::leave_route`]); refused as the collision
+    /// refuses a change, nothing asked of MDK, when that route is withheld.
+    async fn make_as(
+        &self,
+        d: &mut Drive<'_>,
+        group: &GroupId,
+        intent: SendIntent,
+        invitees: &[MemberId],
+        for_leave: bool,
+    ) -> Result<EvolutionOutcome, CircleError> {
+        let mut pass = Pass::default();
+        self.begin(d, &mut pass);
+        self.may_change(d, group, for_leave)?;
+        let route = if for_leave {
+            Some(self.leave_route(d, group, &mut pass).await)
+        } else {
+            None
+        };
+        if route.as_ref().is_some_and(|route| route.withheld) {
+            return Err(CircleError::RoutingCollision);
+        }
+        self.advance(d, group, &mut pass).await;
+        drop(route);
+        let tally = self.host.gate().take_tally();
+        let route = if for_leave {
+            Some(self.leave_route(d, group, &mut pass).await)
+        } else {
+            None
+        };
+        if route.as_ref().is_some_and(|route| route.withheld) {
+            return Err(CircleError::RoutingCollision);
+        }
+        let changed = change(d, self.host, intent).await;
+        drop(route);
+        let (made, effects) = match changed {
+            Ok(made) => made,
+            Err(ChangeError::Engine(error)) => return Err(refusal(&error)),
+            // Nothing was asked of MDK: kept state could not be written, or
+            // the circle owes a removal this is not.
+            Err(ChangeError::Unkept | ChangeError::NotMade(_)) => {
+                return Err(CircleError::EngineHeld);
+            }
+        };
+        self.fold_received(d, &effects, &mut pass);
+        if pass.roster_changed {
+            self.withdraw_unwanted_welcomes(d);
+        }
+        if made == Made::RolledBack && effects.failures.iter().any(|f| f.oversized.is_some()) {
+            return Err(CircleError::CircleFull);
+        }
+        let sent = welcome_states(d, group)
+            .into_iter()
+            .filter(|(member, state)| invitees.contains(member) && *state == WelcomeState::Sent)
+            .count();
+        Ok(EvolutionOutcome {
+            status: made.into(),
+            welcomes_sent: sent,
+            welcomes_total: invitees.len(),
+            replayed: pass.replayed,
+            retry_after_ms: Self::retry_after_ms(d, group),
+            clock_rejected: self.host.gate().take_tally().clock.or(tally.clock),
+        })
+    }
+
+    /// Removes `members` from the circle.
     ///
     /// # Errors
     ///
-    /// Returns an error when the engine refuses the removal (the caller is
-    /// not an admin, the group is unknown). Nothing was staged. A removal no
-    /// relay has answered for is NOT an error: see [`EvolutionStatus`].
+    /// The refusal of the hold, of the circle or of MDK; nothing was staged.
+    /// A removal no relay has answered for is not an error: see
+    /// [`EvolutionStatus`].
     pub async fn remove_members(
         &self,
-        circle: &CircleManager,
-        group_id: &GroupId,
-        member_pubkeys: &[String],
+        d: &mut Drive<'_>,
+        group: &GroupId,
+        members: Vec<MemberId>,
     ) -> Result<EvolutionOutcome, CircleError> {
-        self.changes_circle(circle, group_id)?;
-        let pass = self.older(circle, group_id).await;
-        let staged = circle
-            .remove_members_staging(group_id, member_pubkeys, self.clock.now_ms())
-            .await?;
-        Ok(self.drive_change(circle, group_id, staged, 0, pass).await)
+        let intent = SendIntent::RemoveMembers {
+            group_id: group.clone(),
+            members,
+        };
+        self.make(d, group, intent, &[]).await
     }
 
-    /// Replaces the circle's relay list.
+    /// Invites each of `invitees` — a key package and the inbox relays its
+    /// Welcome goes to — to the circle.
     ///
     /// # Errors
     ///
-    /// As [`CircleManager::update_circle_relays_staging`]; nothing was staged.
+    /// As [`Self::remove_members`]; [`CircleError::CircleFull`] when its
+    /// Welcomes fit none of its relays and MDK undid it.
+    pub async fn add_members(
+        &self,
+        d: &mut Drive<'_>,
+        group: &GroupId,
+        invitees: Vec<(MemberId, KeyPackage, Vec<TransportEndpoint>)>,
+    ) -> Result<EvolutionOutcome, CircleError> {
+        let mut ids = Vec::with_capacity(invitees.len());
+        let mut key_packages = Vec::with_capacity(invitees.len());
+        for (member, key_package, inbox) in invitees {
+            self.host.routing().set_inbox(member.clone(), inbox);
+            ids.push(member);
+            key_packages.push(key_package);
+        }
+        let intent = SendIntent::Invite {
+            group_id: group.clone(),
+            key_packages,
+            initial_admins: Vec::new(),
+        };
+        self.make(d, group, intent, &ids).await
+    }
+
+    /// Replaces the circle's relays, keeping its routing id.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::remove_members`]; the routing component's bounds (one to
+    /// sixteen relays) refuse a list before anything is asked.
     pub async fn update_relays(
         &self,
-        circle: &CircleManager,
-        group_id: &GroupId,
-        new_relays: &[String],
+        d: &mut Drive<'_>,
+        group: &GroupId,
+        relays: Vec<String>,
     ) -> Result<EvolutionOutcome, CircleError> {
-        self.changes_circle(circle, group_id)?;
-        let pass = self.older(circle, group_id).await;
-        let staged = circle
-            .update_circle_relays_staging(group_id, new_relays, self.clock.now_ms())
-            .await?;
-        Ok(self.drive_change(circle, group_id, staged, 0, pass).await)
+        let data = d
+            .app_component(group, NOSTR_ROUTING_COMPONENT_ID)
+            .ok()
+            .flatten()
+            .and_then(|raw| decode_nostr_routing_v1(&raw).ok())
+            .and_then(|routing| NostrRoutingV1::new(routing.nostr_group_id, relays).ok())
+            .and_then(|routing| encode_nostr_routing_v1(&routing).ok())
+            .ok_or_else(|| CircleError::Mls("routing".to_owned()))?;
+        let intent = SendIntent::UpdateAppComponents {
+            group_id: group.clone(),
+            updates: vec![AppComponentData {
+                component_id: NOSTR_ROUTING_COMPONENT_ID,
+                data,
+            }],
+        };
+        self.make(d, group, intent, &[]).await
     }
 
-    /// Makes `successor` an admin beside the caller: the first step of an
-    /// admin's leave.
+    /// The circle's admins changed by `edit`, as the change that makes it.
+    fn admin_change(
+        d: &Drive<'_>,
+        group: &GroupId,
+        edit: impl FnOnce(&mut Vec<[u8; 32]>),
+    ) -> Result<SendIntent, CircleError> {
+        let mut admins = d
+            .admin_pubkeys(group)
+            .map_err(|_| CircleError::Mls("admins".to_owned()))?;
+        edit(&mut admins);
+        let data = admin_policy(&admins).ok_or(CircleError::AdminSelfDemoteRequired)?;
+        Ok(SendIntent::UpdateAppComponents {
+            group_id: group.clone(),
+            updates: vec![AppComponentData {
+                component_id: GROUP_ADMIN_POLICY_COMPONENT_ID,
+                data,
+            }],
+        })
+    }
+
+    /// Makes `successor` an admin beside the admins there are.
     ///
     /// # Errors
     ///
-    /// As `CircleManager::propose_admin_handoff_staging`; nothing was staged.
+    /// As [`Self::remove_members`].
     pub async fn admin_handoff(
         &self,
-        circle: &CircleManager,
-        group_id: &GroupId,
-        successor: &PublicKey,
+        d: &mut Drive<'_>,
+        group: &GroupId,
+        successor: [u8; 32],
     ) -> Result<EvolutionOutcome, CircleError> {
-        self.changes_circle(circle, group_id)?;
-        self.hand_over(circle, group_id, successor).await
+        let intent = Self::admin_change(d, group, |admins| admins.push(successor))?;
+        self.make(d, group, intent, &[]).await
     }
 
-    /// [`Self::admin_handoff`] as a step of the user's leave.
-    async fn hand_over(
-        &self,
-        circle: &CircleManager,
-        group_id: &GroupId,
-        successor: &PublicKey,
-    ) -> Result<EvolutionOutcome, CircleError> {
-        self.makes_changes()?;
-        let pass = self.older(circle, group_id).await;
-        let staged = circle
-            .propose_admin_handoff_staging(
-                group_id,
-                successor,
-                self.clock.now_ms(),
-                Still::new(self.mode, DriveMode::Full),
-            )
-            .await?;
-        Ok(self.drive_change(circle, group_id, staged, 0, pass).await)
-    }
-
-    /// Drops the caller from the circle's admins.
+    /// Takes this device's account out of the circle's admins.
     ///
     /// # Errors
     ///
-    /// As `CircleManager::propose_self_demote_staging`; nothing was staged.
+    /// As [`Self::remove_members`]; [`CircleError::AdminSelfDemoteRequired`]
+    /// when no admin would be left: another must be made one first.
     pub async fn self_demote(
         &self,
-        circle: &CircleManager,
-        group_id: &GroupId,
+        d: &mut Drive<'_>,
+        group: &GroupId,
     ) -> Result<EvolutionOutcome, CircleError> {
-        self.changes_circle(circle, group_id)?;
-        self.step_down(circle, group_id).await
+        let me = self.host.identity_pubkey().to_bytes();
+        let intent = Self::admin_change(d, group, |admins| admins.retain(|admin| *admin != me))?;
+        self.make(d, group, intent, &[]).await
     }
 
-    /// [`Self::self_demote`] as a step of the user's leave.
-    async fn step_down(
-        &self,
-        circle: &CircleManager,
-        group_id: &GroupId,
-    ) -> Result<EvolutionOutcome, CircleError> {
-        self.makes_changes()?;
-        let pass = self.older(circle, group_id).await;
-        let staged = circle
-            .propose_self_demote_staging(
-                group_id,
-                self.clock.now_ms(),
-                Still::new(self.mode, DriveMode::Full),
-            )
-            .await?;
-        Ok(self.drive_change(circle, group_id, staged, 0, pass).await)
-    }
-
-    /// Leaves `group_id`: the intent is written first, on this driver's
-    /// clock, and from that instant no location of the circle is sealed or
-    /// sent on any plane ([`SendHeld::Leaving`], [`CircleError::LeaveInProgress`]);
-    /// then the leave's plan runs as [`Self::resume_leave`] runs it. The
-    /// bound runs from the first press, or from the latest press that found
-    /// no proposal ever minted (MDK holds no `LeaveRequest` with
-    /// `last_proposed_epoch`; one it cannot read counts as minted).
+    /// The leave of the last admin of a circle others are in: `successor`
+    /// is made an admin, and once that is applied the leave is asked as
+    /// [`Self::leave`] asks it. The one change of a circle a routing
+    /// collision holds besides the leave itself, and it sends by the
+    /// circle's own route for its calls only ([`Self::leave_route`]).
+    ///
+    /// [`LeaveStatus::Pending`] while the hand-over waits for its relays or
+    /// for a change MDK holds: the leave is not asked yet, and the caller
+    /// asks again. What MDK holds queued is made first, by the same route,
+    /// and once nothing is held the call carries on. Once the leave is
+    /// asked, a call is [`Self::resume_leave`].
     ///
     /// # Errors
     ///
-    /// The store's error when the intent cannot be written — nothing was
-    /// asked of the engine — and as [`Self::resume_leave`].
+    /// As [`Self::admin_handoff`], a routing collision excepted; then as
+    /// [`Self::leave`].
+    pub async fn hand_over_and_leave(
+        &self,
+        d: &mut Drive<'_>,
+        group: &GroupId,
+        successor: [u8; 32],
+        now_ms: u64,
+    ) -> Result<LeaveOutcome, CircleError> {
+        let waits = |d: &mut Drive<'_>| LeaveOutcome {
+            status: LeaveStatus::Pending,
+            retry_after_ms: Self::retry_after_ms(d, group),
+            clock_rejected: None,
+        };
+        if self
+            .circles
+            .leave_asked_at(group)
+            .map_err(|RowsUnread| CircleError::Mls("rows".to_owned()))?
+            .is_some()
+        {
+            return self.resume_leave(d, group, now_ms).await;
+        }
+        self.may_change(d, group, true)?;
+        // A second hand-over behind one still unresolved would only queue.
+        let held = |d: &mut Drive<'_>| {
+            !matches!(d.pending_commit(group), Ok(None))
+                || d.local(None, |rt| rt.has_queued_outbound_intents(group))
+                    .unwrap_or(true)
+        };
+        if !matches!(d.pending_commit(group), Ok(None)) {
+            return Ok(waits(d));
+        }
+        if held(d) {
+            let mut pass = Pass::default();
+            self.begin(d, &mut pass);
+            let route = self.leave_route(d, group, &mut pass).await;
+            if !route.withheld {
+                self.advance(d, group, &mut pass).await;
+            }
+            drop(route);
+            if pass.roster_changed {
+                self.withdraw_unwanted_welcomes(d);
+            }
+            if held(d) {
+                return Ok(LeaveOutcome {
+                    clock_rejected: self.host.gate().take_tally().clock,
+                    ..waits(d)
+                });
+            }
+        }
+        // MDK commits an admin list it already holds again, so a successor
+        // made an admin already, by what was queued or by an earlier call,
+        // is not handed the circle twice.
+        if !d
+            .admin_pubkeys(group)
+            .is_ok_and(|admins| admins.contains(&successor))
+        {
+            let intent = Self::admin_change(d, group, |admins| admins.push(successor))?;
+            let handed = match self.make_as(d, group, intent, &[], true).await {
+                Err(CircleError::RoutingCollision) => return Ok(waits(d)),
+                made => made?,
+            };
+            if !matches!(
+                handed.status,
+                EvolutionStatus::Confirmed | EvolutionStatus::AlreadySo
+            ) {
+                return Ok(LeaveOutcome {
+                    clock_rejected: handed.clock_rejected,
+                    ..waits(d)
+                });
+            }
+        }
+        self.leave(d, group, now_ms).await
+    }
+
+    /// Founds a circle from `request`, each founding invitee's Welcome going
+    /// to the inbox relays beside it, and routes it to the relays its routing
+    /// component names. The circle's row is its caller's to write.
+    ///
+    /// # Errors
+    ///
+    /// [`CircleError::ForegroundOnly`] in a hold that may not send, and
+    /// MDK's refusal; nothing was created.
+    pub async fn create_circle(
+        &self,
+        d: &mut Drive<'_>,
+        request: CreateGroupRequest,
+        inboxes: Vec<(MemberId, Vec<TransportEndpoint>)>,
+    ) -> Result<CreateOutcome, CircleError> {
+        let mut pass = Pass::default();
+        self.begin(d, &mut pass);
+        if self.host.gate().mode() != Some(DriveMode::Full) {
+            return Err(CircleError::ForegroundOnly);
+        }
+        let routed = request.app_components.iter().any(|component| {
+            component.component_id == NOSTR_ROUTING_COMPONENT_ID
+                && decode_nostr_routing_v1(&component.data).is_ok()
+        });
+        if !routed {
+            return Err(CircleError::Mls("routing".to_owned()));
+        }
+        let invitees: Vec<MemberId> = inboxes.iter().map(|(member, _)| member.clone()).collect();
+        for (member, inbox) in inboxes {
+            self.host.routing().set_inbox(member, inbox);
+        }
+        let (group, effects) = d
+            .create_group(request)
+            .await
+            .map_err(|error| refusal(&error))?;
+        reroute(
+            &***d,
+            self.host,
+            &self.circles.routing_claims().unwrap_or_default(),
+            &group,
+        );
+        self.fold(d, &effects, &mut pass);
+        let states = welcome_states(d, &group);
+        let sent = |member: &MemberId| {
+            states
+                .iter()
+                .any(|(to, state)| to == member && *state == WelcomeState::Sent)
+        };
+        Ok(CreateOutcome {
+            welcomes_sent: invitees.iter().filter(|member| sent(member)).count(),
+            welcomes_total: invitees.len(),
+            unsent_recipients: invitees
+                .into_iter()
+                .filter(|member| !sent(member))
+                .collect(),
+            group_id: group,
+        })
+    }
+
+    // ── Leaving ──────────────────────────────────────────────────────────────
+
+    /// Asks to leave the circle at `now_ms`: from this instant nothing is
+    /// sealed for it on any plane ([`SendHeld::Leaving`]); then the leave
+    /// carries on as [`Self::resume_leave`] carries it.
+    ///
+    /// # Errors
+    ///
+    /// [`CircleError::ForegroundOnly`] in a hold that may not send, and the
+    /// rows' failure: nothing was asked of MDK. Otherwise as
+    /// [`Self::resume_leave`].
     pub async fn leave(
         &self,
-        circle: &CircleManager,
-        group_id: &GroupId,
-        self_pubkey: &PublicKey,
+        d: &mut Drive<'_>,
+        group: &GroupId,
+        now_ms: u64,
     ) -> Result<LeaveOutcome, CircleError> {
-        let at_secs = i64::try_from(self.clock.now_ms() / 1_000).unwrap_or(i64::MAX);
-        // The bound limits the wait once a proposal can exist: a press that
-        // finds none ever minted is the user's renewed request (decision 218).
-        let renewed = !circle.session().leave_proposed(group_id);
-        circle.mark_leave_intent(group_id, at_secs, renewed)?;
-        self.resume_leave(circle, group_id, self_pubkey).await
+        if self.host.gate().mode() != Some(DriveMode::Full) {
+            return Err(CircleError::ForegroundOnly);
+        }
+        // The last admin of a circle others are still in cannot leave it:
+        // refused before the mark, which would hold the circle for a day. A
+        // read that cannot say refuses it too; a circle the runtime does not
+        // hold, or holds quarantined, is left as its leave can end it.
+        let me = self.host.identity_pubkey().to_bytes();
+        let others = match d.members(group) {
+            Ok(members) => members.iter().any(|member| member.id != d.self_id()),
+            Err(error)
+                if not_held(&error)
+                    || matches!(error.as_engine_error(), Some(EngineError::UnknownGroup(_))) =>
+            {
+                false
+            }
+            Err(_) => return Err(CircleError::Mls("roster".to_owned())),
+        };
+        if others
+            && d.admin_pubkeys(group)
+                .map_err(|_| CircleError::Mls("admins".to_owned()))?
+                == [me]
+        {
+            return Err(CircleError::AdminSelfDemoteRequired);
+        }
+        self.circles
+            .mark_leave(group, now_ms)
+            .map_err(|RowsUnread| CircleError::Mls("rows".to_owned()))?;
+        self.resume_leave(d, group, now_ms).await
     }
 
     /// Carries a leave on from where it stands: what a restart calls, and
     /// what every later attempt is.
     ///
-    /// A leave whose copy this call finds marked removed or held
-    /// unrecoverable by MDK — which refuses every outbound intent on a halted
-    /// group, so neither a proposal nor a hand-over can ever leave — or one
-    /// [`LEAVE_BOUND_MS`] past its intent — or whose intent lies more than an
-    /// hour ([`RETRY_MAX_MS`]) ahead of the clock, which was stepped back —
-    /// ends here, on this device ([`CircleManager::complete_leave`]). Nothing
-    /// calls this on a timer. At the bound the circle is left whether or not
-    /// anybody committed the proposal, and its members keep this device on
-    /// their roster until a member commits a `SelfRemove` they hold, or an
-    /// admin removes it. Otherwise the plan runs: an admin hands the circle
-    /// on and steps down first (each a change, in the full mode only); then
-    /// the engine's own leave proposal is recorded and driven. Within an
-    /// epoch the retry is that frozen record, byte for byte — the engine
-    /// refuses a second proposal for one epoch — and for a later epoch the
-    /// engine mints the next proposal itself, recorded by whichever hold it
-    /// hands it to, while the stale epoch's record ends. A circle that is not
-    /// stable is proposed for on a later call; its sharing stays off.
+    /// It ends on this device ([`CircleRows::end_leave`]) once this device's
+    /// copy is removed or halted, once it is the circle's only member, or
+    /// [`LEAVE_BOUND_MS`] after the request — or when the request lies more
+    /// than a bound ahead of the clock, which was stepped back. Otherwise MDK
+    /// is asked once for the leave — a member's `SelfRemove` proposal, or
+    /// for an admin the step-down and then the proposal — and every later
+    /// call advances the circle while MDK owes the leave another drive. A
+    /// circle a routing collision holds sends these by its own route, for
+    /// those calls only, and makes neither while that route is withheld
+    /// ([`Self::leave_route`]).
     ///
     /// # Errors
     ///
-    /// [`CircleError::NotFound`] — the leave is refused for good and its
-    /// intent ends; [`CircleError::ForegroundOnly`] for an admin step asked
-    /// of a drive that makes no new commit; and the store's or engine's
-    /// error otherwise, the intent standing. A proposal the engine refuses
-    /// because this device is an admin again — its own preflight can settle
-    /// a promotion inside the call — is planned again with the intent kept,
-    /// so the driver never answers
-    /// [`CircleError::AdminSelfDemoteRequired`]; three plans that never reach
-    /// a proposal stand pending.
+    /// [`CircleError::AdminSelfDemoteRequired`] when MDK refuses because no
+    /// admin would be left; [`CircleError::ForegroundOnly`] when the leave
+    /// still has to be asked of MDK in a hold that may not send; the rows'
+    /// failure.
     pub async fn resume_leave(
         &self,
-        circle: &CircleManager,
-        group_id: &GroupId,
-        self_pubkey: &PublicKey,
+        d: &mut Drive<'_>,
+        group: &GroupId,
+        now_ms: u64,
     ) -> Result<LeaveOutcome, CircleError> {
-        let Some(since_secs) = circle.leave_intent_at(group_id)? else {
-            return Ok(LeaveOutcome::now(LeaveStatus::NotLeaving));
-        };
-        let now_ms = self.clock.now_ms();
-        let since_ms = u64::try_from(since_secs).unwrap_or(0).saturating_mul(1_000);
-        // An intent far ahead of the clock means the clock was stepped back
-        // and the leave's age is unknown: it ends, as a record does
-        // ([`finished`]).
-        let stepped_back = far_ahead(since_ms, now_ms);
-        if now_ms >= since_ms.saturating_add(LEAVE_BOUND_MS)
-            || stepped_back
-            || circle.session().removed(group_id).await
-            || circle.session().unrecoverable(group_id).await == Some(true)
-        {
-            return self.left(circle, group_id).await;
-        }
-        let waits = |retry_after_ms| LeaveOutcome {
-            status: LeaveStatus::Pending,
-            retry_after_ms,
-            clock_rejected: None,
-        };
-        // Inside the wait a refused eviction earned, every step the plan
-        // asks for would have the engine stage that eviction first, the hold
-        // undo it and queue the step behind it, once per call: the leave
-        // waits the wait out, its intent standing and its circle's sends held.
-        if circle
-            .session()
-            .refused_eviction_waits(group_id, now_ms)
-            .await
-        {
-            return Ok(waits(
-                circle.session().restage_wait_left_ms(group_id, now_ms),
-            ));
-        }
-        for _ in 0..3 {
-            let step = match circle.plan_leave(group_id, self_pubkey).await? {
-                LeavePlan::OrphanLocalOnly | LeavePlan::Abandon => {
-                    return self.left(circle, group_id).await
-                }
-                LeavePlan::AdminHandoff { successor } => {
-                    self.hand_over(circle, group_id, &successor).await?
-                }
-                LeavePlan::AdminDemote => self.step_down(circle, group_id).await?,
-                // The engine's own preflight can re-admit this device between
-                // the plan's read and the proposal (it settles its inputs
-                // first): the plan is read again, the intent kept.
-                LeavePlan::NonAdmin => match self.propose_leave(circle, group_id).await {
-                    Err(CircleError::AdminSelfDemoteRequired) => continue,
-                    other => return other,
-                },
-            };
-            if !matches!(
-                step.status,
-                EvolutionStatus::Confirmed | EvolutionStatus::AlreadySo
-            ) {
-                return Ok(waits(Some(0)));
-            }
-        }
-        Ok(waits(Some(BUSY_RETRY_MS)))
-    }
-
-    /// The leave's proposal, recorded and driven.
-    async fn propose_leave(
-        &self,
-        circle: &CircleManager,
-        group_id: &GroupId,
-    ) -> Result<LeaveOutcome, CircleError> {
-        let mut pass = self.older(circle, group_id).await;
-        let (status, rows) = match circle
-            .propose_leave_staging(
-                group_id,
-                self.clock.now_ms(),
-                Still::new(self.mode, self.mode.mode()),
-            )
-            .await?
-        {
-            LeaveStep::Recorded(rows) => (LeaveStatus::Proposed, rows),
-            LeaveStep::AlreadyProposed => (LeaveStatus::Proposed, Vec::new()),
-            LeaveStep::AwaitsStable(rows) | LeaveStep::Unrecorded(rows) => {
-                (LeaveStatus::Pending, rows)
-            }
-        };
-        let due = drive_rows(
-            circle,
-            self.fanout,
-            self.clock,
-            rows.into(),
-            &self.wake(true),
-        )
-        .await;
-        let _ = self.absorb(circle, due, None, &mut pass).await;
-        Ok(LeaveOutcome {
-            status,
-            retry_after_ms: pass.retry_after_ms,
-            clock_rejected: pass.clock_rejected,
-        })
-    }
-
-    async fn left(
-        &self,
-        circle: &CircleManager,
-        group_id: &GroupId,
-    ) -> Result<LeaveOutcome, CircleError> {
-        let now_secs = i64::try_from(self.clock.now_ms() / 1_000).unwrap_or(i64::MAX);
-        circle.complete_leave(group_id, now_secs).await?;
-        Ok(LeaveOutcome::now(LeaveStatus::Completed))
-    }
-
-    /// Repairs a circle whose sender ratchets are exhausted
-    /// (`CircleManager::repair_epoch_rotation_staging`).
-    ///
-    /// # Errors
-    ///
-    /// As `CircleManager::repair_epoch_rotation_staging`; nothing was staged.
-    pub async fn repair_rotation(
-        &self,
-        circle: &CircleManager,
-        group_id: &GroupId,
-    ) -> Result<RepairOutcome, CircleError> {
-        self.changes_circle(circle, group_id)?;
-        let mut pass = self.older(circle, group_id).await;
-        let now_ms = self.clock.now_ms();
-        match circle
-            .repair_epoch_rotation_staging(
-                group_id,
-                now_ms / 1_000,
-                now_ms,
-                Still::new(self.mode, DriveMode::Full),
-            )
-            .await?
-        {
-            StagedRepair::Skipped(reason) => Ok(RepairOutcome::Skipped(reason)),
-            StagedRepair::Rotated(staged) => Ok(RepairOutcome::Rotated(
-                self.drive_change(circle, group_id, staged, 0, pass).await,
-            )),
-            StagedRepair::Deferred {
-                recorded,
-                handed_back,
-            } => {
-                self.settle(circle, recorded, handed_back, true, &mut pass)
-                    .await;
-                Ok(RepairOutcome::Deferred {
-                    held_by: self.send_held(circle, group_id, false).await,
-                    replayed: pass.replayed,
-                })
-            }
-        }
-    }
-
-    /// Creates a circle with `members` and sends each of its founding
-    /// Welcomes from the delivery record the create wrote for it before
-    /// returning ([`CircleManager::create_circle`]): the exact stored event,
-    /// to its invitee's inbox relays alone, completed only on one of them
-    /// acknowledging that event. A Welcome no relay took stays owed, and the
-    /// foreground drives that follow send it on its relay's schedule for a
-    /// day. In the full mode only: nothing is created otherwise.
-    ///
-    /// # Errors
-    ///
-    /// [`CircleError::ForegroundOnly`] outside the full mode, and as
-    /// [`CircleManager::create_circle`]: then nothing was created.
-    pub async fn create_circle(
-        &self,
-        circle: &CircleManager,
-        sender_keys: &nostr::prelude::Keys,
-        members: Vec<MemberKeyPackage>,
-        config: &crate::circle::CircleConfig,
-    ) -> Result<CreateOutcome, CircleError> {
-        self.makes_changes()?;
-        let welcomes_total = members.len();
-        let created = circle
-            .create_circle_at(sender_keys, members, config, self.clock.now_ms())
-            .await?;
-        self.deliver_welcomes(circle).await;
-        // Counted by the Welcomes' own rows: the live plane's drive may have
-        // delivered one and ended its record before this drive listed it.
-        let (welcomes_sent, unsent_recipients) = circle
-            .session()
-            .founding_welcomes_standing(&created.circle.mls_group_id, &created.founding_welcomes)
-            .await;
-        Ok(CreateOutcome {
-            circle: created.circle,
-            welcomes_sent,
-            welcomes_total,
-            unsent_recipients,
-        })
-    }
-
-    /// Invites `members` to the circle.
-    ///
-    /// Each Welcome is sent only once its invite's commit is applied on this
-    /// device and still its canonical one, to the relays resolved for that
-    /// invitee before anything was staged, and counted as sent only when one
-    /// of them acknowledged that exact event. An invite still awaiting
-    /// relays keeps its Welcomes; they go out with the drive that confirms
-    /// it, while this session lasts.
-    ///
-    /// # Errors
-    ///
-    /// As [`CircleManager::add_members_staging`]; nothing was staged.
-    pub async fn add_members(
-        &self,
-        circle: &CircleManager,
-        group_id: &GroupId,
-        members: &[MemberKeyPackage],
-    ) -> Result<EvolutionOutcome, CircleError> {
-        self.changes_circle(circle, group_id)?;
-        let pass = self.older(circle, group_id).await;
-        let staged = circle
-            .add_members_staging(group_id, members, self.clock.now_ms())
-            .await?;
-        Ok(self
-            .drive_change(circle, group_id, staged, members.len(), pass)
-            .await)
-    }
-
-    /// Drives every stored record that has something due, in every circle:
-    /// what a session does at its first foreground tick and at each one
-    /// after it, so that a commit a kill interrupted — or one the open
-    /// itself found staged with no record — is sent again without the user
-    /// doing anything.
-    ///
-    /// A relay that is not due is not called. A circle whose record the
-    /// engine no longer holds staged is served the engine's own deadline
-    /// here, because nothing else asks for it: the engine disposes of such a
-    /// commit only in a convergence pass, and opens one only when asked.
-    ///
-    /// The wake's budget bounds the whole call: no row, no deadline to wait
-    /// out, no Welcome and no other publish is begun unless the wake has its
-    /// longest run left, and no relay is waited for past the wake's end. A
-    /// record still unheld when the call returns asks to be resumed when the
-    /// engine's own deadline for its circle falls due.
-    ///
-    /// In [`DriveMode::Full`] it first gives the full advance to each circle
-    /// whose eviction of a member who left is due and not made — a plane
-    /// that makes no commit left it so, or every relay refused the last one
-    /// and the wait that earned is over
-    /// (`SessionManager::evictions_left_due`) — so that the eviction is
-    /// staged under a record and sent in this pass: nothing else stages it
-    /// for a device that is not sending. A wait still running is part of
-    /// what the call asks to be resumed for
-    /// ([`ResumeOutcome::retry_after_ms`]). In [`DriveMode::FinishOnly`]
-    /// neither that nor the engine's deadline is served: both make the
-    /// advance that can make a commit.
-    pub async fn resume(&self, circle: &CircleManager) -> ResumeOutcome {
         let mut pass = Pass::default();
-        let now_ms = self.clock.now_ms();
-        if self.mode.mode() == DriveMode::Full {
-            circle.forget_left_groups().await;
-            self.reissue_withdrawn(circle, now_ms, &mut pass).await;
-            self.requeue_set_aside_removals(circle, &mut pass).await;
-            for group_id in circle.session().evictions_left_due(now_ms).await {
-                if self.mode.mode() != DriveMode::Full || !self.allows(FOLD_BUDGET_MS) {
-                    break;
-                }
-                if !circle.session().may_stage_left_due(&group_id).await {
-                    continue;
-                }
-                let (served, _recorded) = circle
-                    .stage_due_eviction(&group_id, now_ms, Still::new(self.mode, DriveMode::Full))
-                    .await;
-                self.dispose(circle, served, &mut pass.replayed).await;
-            }
-        }
-        let due = drive_due(
-            circle,
-            self.fanout,
-            self.clock,
-            None,
-            self.deadline_ms,
-            self.mode,
-        )
-        .await;
-        let unheld: Vec<FanoutId> = due
-            .driven
-            .iter()
-            .filter(|(_, outcome)| outcome.unheld)
-            .map(|(id, _)| id.clone())
-            .collect();
-        self.absorb(circle, due, None, &mut pass).await;
-        for id in unheld {
-            if self.mode.mode() != DriveMode::Full {
-                break;
-            }
-            let mut work = VecDeque::from([id.clone()]);
-            if self.allows(FOLD_BUDGET_MS) {
-                let (served, staged) = circle
-                    .serve_deadlines(
-                        id.group(),
-                        self.clock.now_ms(),
-                        Still::new(self.mode, DriveMode::Full),
-                    )
-                    .await;
-                self.dispose(circle, served, &mut pass.replayed).await;
-                work = staged.into_iter().chain(work).collect();
-            }
-            let again = drive_rows(circle, self.fanout, self.clock, work, &self.wake(true)).await;
-            let still_unheld = again
-                .driven
-                .iter()
-                .any(|(driven, outcome)| *driven == id && outcome.unheld);
-            self.absorb(circle, again, None, &mut pass).await;
-            if still_unheld {
-                // Nothing here can resolve it: the engine's next pass does,
-                // and the engine says when that is due. Never sooner than a
-                // busy relay is asked again, so a scheduler does not spin.
-                if let Some(due) = circle.session().receive_retick_after(id.group()).await {
-                    let wait = u64::try_from(due.as_millis())
-                        .unwrap_or(u64::MAX)
-                        .max(BUSY_RETRY_MS);
-                    pass.retry_after_ms =
-                        Some(pass.retry_after_ms.map_or(wait, |least| least.min(wait)));
-                }
-            }
-        }
-        // Last, once every stored record has been driven and every deadline
-        // served: a circle a resolution in this call settled is read as it
-        // now stands.
-        if self.mode.mode() == DriveMode::Full {
-            self.post_join(circle, &mut pass).await;
-        }
-        // The drive a circle was left waiting for is this one, once it has
-        // run to its end: not cut short by its wake, and not on an error of
-        // the circle's own record — one circle's error holds no other's.
-        if self.mode.mode() == DriveMode::Full && !pass.unplaced && self.allows(ROW_BUDGET_MS) {
-            circle
-                .session()
-                .foreground_drove(Still::new(self.mode, DriveMode::Full), &pass.erred)
-                .await;
-        }
-        // A wait a refused eviction earned is something to come back for:
-        // nothing else stages that eviction again for a device that is not
-        // sending, and only a full drive does.
-        if self.mode.mode() == DriveMode::Full {
-            let soonest = circle
-                .session()
-                .restage_due_after_ms(self.clock.now_ms())
-                .await;
-            if let Some(wait) = soonest.map(|wait| wait.max(BUSY_RETRY_MS)) {
-                pass.retry_after_ms =
-                    Some(pass.retry_after_ms.map_or(wait, |least| least.min(wait)));
-            }
-        }
-        pass.into()
-    }
-
-    /// Makes at most one post-join self-update MDK's obligation owes
-    /// (`SessionManager::post_join_due`), under a record, and drives it:
-    /// one per call, so no two circles' commits leave in one second. When
-    /// a circle waits only for its windows, the call asks to be resumed then
-    /// ([`ResumeOutcome::retry_after_ms`]), and no timer is armed here.
-    /// Never in [`DriveMode::FinishOnly`]: the caller runs it in a full
-    /// block alone, after every record and deadline of the call.
-    async fn post_join(&self, circle: &CircleManager, pass: &mut Pass) {
-        let session = circle.session();
-        let (due, wait) = session.post_join_due(session.legacy_now_ms()).await;
-        if let Some(wait) = wait {
-            pass.retry_after_ms = Some(pass.retry_after_ms.map_or(wait, |least| least.min(wait)));
-        }
-        let Some(group_id) = due.first() else {
-            return;
+        self.begin(d, &mut pass);
+        let unread = |RowsUnread| CircleError::Mls("rows".to_owned());
+        let Some(since_ms) = self.circles.leave_asked_at(group).map_err(unread)? else {
+            return Ok(LeaveOutcome {
+                status: LeaveStatus::NotLeaving,
+                retry_after_ms: None,
+                clock_rejected: None,
+            });
         };
-        if self.mode.mode() != DriveMode::Full || !self.allows(FOLD_BUDGET_MS) {
-            return;
-        }
-        let made_at = session.legacy_now_ms();
-        match circle
-            .post_join_self_update_staging(
-                group_id,
-                self.clock.now_ms(),
-                Still::new(self.mode, DriveMode::Full),
-            )
-            .await
+        self.state.watch_leave(group);
+        let alone = d
+            .members(group)
+            .is_ok_and(|members| members.iter().all(|member| member.id == d.self_id()));
+        let halted = d
+            .group_record(group)
+            .is_ok_and(|record| record.removed || record.unrecoverable);
+        if now_ms >= since_ms.saturating_add(LEAVE_BOUND_MS)
+            || since_ms > now_ms.saturating_add(LEAVE_BOUND_MS)
+            || halted
+            || alone
         {
-            StagedPostJoin::Made(change) => {
-                if change.commit.is_some() {
-                    session.post_join_made(made_at);
+            self.circles.end_leave(group).map_err(unread)?;
+            self.state.forget_leave_taken(group);
+            return Ok(LeaveOutcome {
+                status: LeaveStatus::Completed,
+                retry_after_ms: None,
+                clock_rejected: None,
+            });
+        }
+        if d.leave_in_progress(group).unwrap_or(true) {
+            if d.local(Some(group), |rt| rt.leave_redrive_owed(group))
+                .unwrap_or(true)
+            {
+                let route = self.leave_route(d, group, &mut pass).await;
+                if !route.withheld {
+                    self.advance(d, group, &mut pass).await;
                 }
-                let outcome = self
-                    .drive_change(circle, group_id, change, 0, Pass::default())
-                    .await;
-                pass.replayed.extend(outcome.replayed);
-                pass.clock_rejected = pass.clock_rejected.or(outcome.clock_rejected);
-                pass.retry_after_ms = match (pass.retry_after_ms, outcome.retry_after_ms) {
-                    (Some(a), Some(b)) => Some(a.min(b)),
-                    (a, b) => a.or(b),
-                };
+                drop(route);
             }
-            StagedPostJoin::NotMade(recorded, handed_back) => {
-                self.settle(circle, recorded, handed_back, true, pass).await;
+        } else {
+            if self.host.gate().mode() != Some(DriveMode::Full) {
+                return Err(CircleError::ForegroundOnly);
+            }
+            let me = self.host.identity_pubkey().to_bytes();
+            let admin = d
+                .admin_pubkeys(group)
+                .is_ok_and(|admins| admins.contains(&me));
+            let group_id = group.clone();
+            let intent = if admin {
+                SendIntent::StepDownAndLeave { group_id }
+            } else {
+                SendIntent::Leave { group_id }
+            };
+            let route = self.leave_route(d, group, &mut pass).await;
+            if !route.withheld {
+                let sent = d.send_host_change(intent).await;
+                drop(route);
+                match sent {
+                    Ok(Ok(effects)) => self.fold(d, &effects, &mut pass),
+                    Ok(Err(error)) => return Err(refusal(&error)),
+                    Err(_) => return Err(CircleError::EngineHeld),
+                }
             }
         }
-        // Read again: the obligation the drive confirmed is completed, and
-        // the next circle due waits out its spacing after this one.
-        let (_, wait) = session.post_join_due(session.legacy_now_ms()).await;
-        if let Some(wait) = wait {
-            pass.retry_after_ms = Some(pass.retry_after_ms.map_or(wait, |least| least.min(wait)));
+        if pass.roster_changed {
+            self.withdraw_unwanted_welcomes(d);
         }
+        let request = self.host.store().leave_request(group).ok().flatten();
+        if request
+            .as_ref()
+            .is_some_and(|request| request.blocked == Some(LeaveBlockReason::LastActiveAdmin))
+        {
+            return Err(CircleError::AdminSelfDemoteRequired);
+        }
+        // Proposed at the circle's epoch, and a relay was seen to take that
+        // proposal, or a record of it a relay took is still kept: a peer
+        // commits it.
+        let epoch = d.group_record(group).ok().map(|record| record.epoch);
+        let proposed = epoch.is_some_and(|epoch| {
+            request.is_some_and(|request| request.last_proposed_epoch == Some(epoch))
+                && (self.state.leave_taken(group) == Some(epoch)
+                    || d.local(None, |rt| rt.outbound_fanouts_for_group(group))
+                        .is_ok_and(|rows| {
+                            rows.iter().any(|row| {
+                                row.outcome().accepted_targets > 0
+                                    && self.host.sent_proposal(row.message_id())
+                                        == Some((group.clone(), epoch))
+                            })
+                        }))
+        });
+        Ok(LeaveOutcome {
+            status: if proposed {
+                LeaveStatus::Proposed
+            } else {
+                LeaveStatus::Pending
+            },
+            retry_after_ms: Self::retry_after_ms(d, group),
+            clock_rejected: self.host.gate().take_tally().clock,
+        })
     }
 
-    /// Drives the re-invites MDK owes (`docs/MDK_UPSTREAM_TRACKER.md`
-    /// T-REINVITE-DRIVER): for each, MDK reserves a lookup — its own budget
-    /// and pacing, kept durably (5 s, 30 s, 2 min, 10 min, 1 h, 6 h, then a
-    /// day, eight lookups in all) — fresh key packages are looked up for its
-    /// invitees through `lookup`, where each Welcome is to go is kept, and
-    /// MDK queues the invite again; the advance that stages the circle's
-    /// queue is made in the same call, under a record.
+    // ── The drive ────────────────────────────────────────────────────────────
+
+    /// The drive over every circle, in the hold its caller took.
     ///
-    /// Only in [`DriveMode::Full`]: it makes a change. Each lookup asks the
-    /// relays of one invitee for three lists (10050, 10002, 30443).
-    pub async fn reinvite(
-        &self,
-        circle: &CircleManager,
-        lookup: &dyn ReinviteLookup,
-    ) -> Vec<Reinvite> {
-        let mut out = Vec::new();
-        for owed in circle.session().owed_reinvites().await {
-            if self.mode.mode() != DriveMode::Full || !self.allows(ROW_BUDGET_MS) {
+    /// Each circle MDK has something due for — a stored fanout whose relay
+    /// is due, an advance the receive side owes it, a leave owed another
+    /// drive, and in a hold that may make changes a change MDK holds queued
+    /// — is advanced and folded. A background hold the latch cuts
+    /// short stops between circles and owes the rest; an advance owed and
+    /// not made is owed again. The Welcomes nobody wants any more are
+    /// withdrawn ([`Self::withdraw_unwanted_welcomes`]) when a batch changed
+    /// a roster, and in a hold that may make changes in any case; there every
+    /// circle but one a routing collision holds is routed as its routing
+    /// component lists, a relay change
+    /// applied away from the foreground stops holding its circle unless its
+    /// advance was not made, and the maintenance MDK has due runs last.
+    /// MDK's own resume of every fanout is never called: each circle's
+    /// advance resumes its own.
+    pub async fn resume(&self, d: &mut Drive<'_>) -> ResumeOutcome {
+        let mut pass = Pass::default();
+        self.begin(d, &mut pass);
+        let gate = self.host.gate();
+        let mut owed = self.state.take_owed_advance();
+        let circles = d.live_group_ids().unwrap_or_else(|_| {
+            // Owed to the next hold, which reads them again.
+            self.state.owe_advance(&owed);
+            pass.errored = true;
+            Vec::new()
+        });
+        let mut cut_short = false;
+        for (at, group) in circles.iter().enumerate() {
+            if gate.cut_short() {
+                // Owed, with whatever the receive side owed, to the next hold.
+                let rest: Vec<GroupId> = circles[at..]
+                    .iter()
+                    .filter(|left| owed.contains(left))
+                    .cloned()
+                    .collect();
+                self.state.owe_advance(&rest);
+                cut_short = true;
                 break;
             }
-            // An invite into a circle whose engine may not be applying its
-            // commits waits, owed, for the hold to end with the circle.
-            if circle.session().routing_collided(&owed.group_id) {
+            let was_owed = owed.contains(group);
+            let due = was_owed
+                || Self::retry_after_ms(d, group) == Some(0)
+                || d.local(Some(group), |rt| rt.leave_redrive_owed(group))
+                    .unwrap_or(false)
+                || (gate.mode() == Some(DriveMode::Full)
+                    && d.local(Some(group), |rt| rt.has_queued_outbound_intents(group))
+                        .unwrap_or(false));
+            owed.retain(|other| other != group);
+            if !due {
                 continue;
             }
-            let result = self.reinvite_one(circle, &owed, lookup).await;
+            // A circle being left advances as its leave's call does, whether
+            // MDK or the row holds the leave; rows that cannot say lay none.
+            let route = if d.leave_in_progress(group).unwrap_or(false)
+                || matches!(self.circles.leave_asked_at(group), Ok(Some(_)))
+            {
+                Some(self.leave_route(d, group, &mut pass).await)
+            } else {
+                None
+            };
+            let advanced = if route.as_ref().is_some_and(|route| route.withheld) {
+                pass.erred.push(group.clone());
+                false
+            } else {
+                self.advance(d, group, &mut pass).await
+            };
+            drop(route);
+            if !advanced && was_owed {
+                self.state.owe_advance(std::slice::from_ref(group));
+            }
+        }
+        let full = !cut_short && gate.mode() == Some(DriveMode::Full);
+        if full || pass.roster_changed {
+            self.withdraw_unwanted_welcomes(d);
+        }
+        if full {
+            let routed: Vec<GroupId> = self
+                .host
+                .routing()
+                .group_subscriptions()
+                .into_iter()
+                .map(|held| held.group_id)
+                .filter(|group| !circles.contains(group))
+                .collect();
+            let claims = self.circles.routing_claims().unwrap_or_default();
+            for group in circles.iter().chain(&routed) {
+                reroute(&***d, self.host, &claims, group);
+            }
+            for group in &circles {
+                if !pass.erred.contains(group) {
+                    self.host.notes().clear(group, ChangeNote::AwaitsForeground);
+                }
+            }
+            let _pass = gate.open_for_pass();
+            match d.run_due_maintenance(self.state).await {
+                Ok(effects) => self.fold(d, &effects, &mut pass),
+                Err(_) => pass.errored = true,
+            }
+        }
+        let retry_after_ms = circles
+            .iter()
+            .filter_map(|group| Self::retry_after_ms(d, group))
+            .min();
+        ResumeOutcome {
+            replayed: pass.replayed,
+            withdrawn: pass.withdrawn,
+            retry_after_ms,
+            errored: pass.errored,
+            cut_short,
+            clock_rejected: gate.take_tally().clock,
+        }
+    }
+
+    /// Withdraws each Welcome MDK still owes that is no longer wanted
+    /// ([`welcome_still_wanted`]): its circle is gone or ended on this
+    /// device, or its invitee was removed before they joined. One that
+    /// cannot be judged now is left owed. A Welcome a relay already took is
+    /// not withdrawn by this: the invitee may hold it.
+    pub fn withdraw_unwanted_welcomes(&self, rx: &mut Receive<'_>) {
+        let Ok(owed) = rx.local(None, |rt| rt.outstanding_welcome_deliveries()) else {
+            return;
+        };
+        for (group, message) in owed {
+            let TransportEnvelope::Welcome { recipient } = &message.envelope else {
+                continue;
+            };
+            let wanted = welcome_still_wanted(
+                &rx.group_record(&group),
+                rx.epoch_state(&group).as_ref(),
+                recipient,
+            );
+            if wanted == Some(false) {
+                // One that fails is owed still, and asked again at the next drive.
+                let _ = rx.local(Some(&group), |rt| rt.withdraw_welcome(&message.id));
+            }
+        }
+    }
+
+    // ── Re-invites and Welcome routes ────────────────────────────────────────
+
+    /// Looks up the inbox list of each invitee MDK names whose owed Welcome
+    /// found no route, as MDK's protocol for them asks (`marmot-session`
+    /// `runtime/welcome_routes.rs`), in full drives of its own with none held
+    /// while the relays are asked. A route found is installed before MDK is
+    /// told, so its next maintenance pass sends the Welcome; MDK paces the
+    /// rest.
+    ///
+    /// # Errors
+    ///
+    /// [`CircleError::EngineHeld`] when no drive can be taken: nothing was
+    /// looked up.
+    pub async fn route_welcomes(&self, lookup: &dyn InboxLookup) -> Result<(), CircleError> {
+        let plan = {
+            let mut d = self
+                .host
+                .drive()
+                .await
+                .map_err(|Held| CircleError::EngineHeld)?;
+            let mut pass = Pass::default();
+            self.begin(&mut d, &mut pass);
+            d.local(None, |rt| {
+                rt.plan_welcome_route_lookups(ROUTE_LOOKUPS_PER_CALL, &[])
+            })
+            .unwrap_or_default()
+        };
+        for recipient in plan.start {
+            let found = lookup.inbox(&hex::encode(recipient.as_slice())).await;
+            // Left unanswered when no drive can be taken: MDK owes the
+            // lookup again at its next paced attempt.
+            let Ok(mut d) = self.host.drive().await else {
+                break;
+            };
+            let outcome = match found {
+                Some(inbox) if !inbox.is_empty() => {
+                    self.host.routing().set_inbox(recipient.clone(), inbox);
+                    WelcomeRouteLookup::Routed
+                }
+                Some(_) => WelcomeRouteLookup::NoRoute,
+                None => WelcomeRouteLookup::Failed,
+            };
+            d.local(None, |rt| {
+                rt.finish_welcome_route_lookup(&recipient, outcome);
+            });
+        }
+        Ok(())
+    }
+
+    /// Drives the re-invites MDK owes this device, in a full drive of its
+    /// own, as MDK's own app recovers them (`marmot-app`
+    /// `client/invite_recovery.rs`): for each one due, MDK reserves a lookup
+    /// — its own budget and pacing, kept durably — fresh key packages are
+    /// looked up for the invitees no longer on the roster, with the hold
+    /// released while the relays are asked, and MDK queues the invite again;
+    /// the circle's advance in the same call stages it. A circle whose
+    /// routing collides is left owing.
+    ///
+    /// # Errors
+    ///
+    /// [`CircleError::EngineHeld`] when no drive can be taken: nothing was
+    /// looked up.
+    pub async fn reinvite(
+        &self,
+        lookup: &dyn ReinviteLookup,
+        now_ms: u64,
+    ) -> Result<Vec<Reinvite>, CircleError> {
+        let owed = {
+            let mut d = self
+                .host
+                .drive()
+                .await
+                .map_err(|Held| CircleError::EngineHeld)?;
+            let mut pass = Pass::default();
+            self.begin(&mut d, &mut pass);
+            let owed: Vec<_> = d
+                .local(None, |rt| rt.pending_reinvites())
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|record| !self.collided_now(&**d, &record.group_id))
+                .collect();
+            drop(d);
+            owed
+        };
+        let mut out = Vec::with_capacity(owed.len());
+        for record in owed {
+            // A drive refused now leaves the rest owed to the next call.
+            let Ok(d) = self.host.drive().await else {
+                break;
+            };
+            let result = self.reinvite_one(d, &record, lookup, now_ms).await;
             out.push(Reinvite {
-                group_id: owed.group_id,
+                group_id: record.group_id,
                 result,
             });
         }
-        out
+        Ok(out)
     }
 
     async fn reinvite_one(
         &self,
-        circle: &CircleManager,
-        owed: &crate::nostr::mls::types::OwedReinvite,
+        mut d: Drive<'_>,
+        record: &OwnCommitIntent,
         lookup: &dyn ReinviteLookup,
+        now_ms: u64,
     ) -> ReinviteResult {
-        use crate::nostr::mls::types::{ReinviteRefusal, ReinviteReservation, ReinviteStanding};
-        if owed.standing == ReinviteStanding::Unsettled {
+        let group = &record.group_id;
+        let SendIntent::Invite {
+            key_packages: spent,
+            ..
+        } = &record.intent
+        else {
+            return ReinviteResult::Ended;
+        };
+        if record
+            .reinvite
+            .as_ref()
+            .is_some_and(|retry| retry.next_attempt_at_ms > now_ms)
+        {
+            return ReinviteResult::NotDue;
+        }
+        let mut pass = Pass::default();
+        self.begin(&mut d, &mut pass);
+        if !d
+            .local(Some(group), |rt| rt.ensure_group_hydrated(group))
+            .unwrap_or(false)
+        {
             return ReinviteResult::Unsettled;
         }
-        let now_ms = self.clock.now_ms();
-        match circle
-            .session()
-            .reserve_reinvite(&owed.commit_id, now_ms)
-            .await
-        {
-            ReinviteReservation::Reserved => {}
-            ReinviteReservation::NotDue => return ReinviteResult::NotDue,
-            ReinviteReservation::GaveUp => return ReinviteResult::GaveUp,
-        }
-        // A circle that ends it names nobody: no relay is asked, and MDK
-        // ends it on no key packages.
-        let mut members = Vec::with_capacity(owed.invitees.len());
-        for invitee in &owed.invitees {
-            match lookup.member(circle, &owed.group_id, invitee).await {
-                Some(member) if member.key_package_event.pubkey.to_hex() == *invitee => {
-                    members.push(member);
-                }
-                _ => return ReinviteResult::KeyPackageMissing,
+        // `None`: the circle ends the invite, MDK's own reading.
+        let roster = match d.group_record(group) {
+            Ok(record) if !record.is_terminal() => Some(record.members),
+            Ok(_) => None,
+            Err(error)
+                if matches!(
+                    error.as_engine_error(),
+                    Some(EngineError::Storage(StorageError::NotFound))
+                ) =>
+            {
+                None
             }
+            Err(_) => return ReinviteResult::Unsettled,
+        };
+        if roster.is_some()
+            && (!matches!(d.epoch_state(group), Some(EpochState::Stable { .. }))
+                || d.has_pending_convergence_inputs(group).unwrap_or(true))
+        {
+            return ReinviteResult::Unsettled;
         }
-        let Ok(routes) = crate::circle::welcome_routes_of(&members) else {
-            return ReinviteResult::NoInbox;
-        };
-        let Ok(packages) = crate::circle::key_packages_of(&members) else {
-            return ReinviteResult::KeyPackageMissing;
-        };
-        // Kept before MDK queues the invite: the advance that stages it hands
-        // its Welcomes to records with these routes.
-        let Ok(prior) = circle.keep_welcome_routes(&owed.group_id, &routes) else {
+        match d.local(Some(group), |rt| {
+            rt.reserve_reinvite_lookup(&record.commit_id, now_ms)
+        }) {
+            Ok(true) => {}
+            Ok(false)
+                if d.local(None, |rt| rt.reinvite_recovery_records())
+                    .is_ok_and(|owed| {
+                        owed.iter().any(|owed| {
+                            owed.commit_id == record.commit_id
+                                && owed.reinvite.as_ref().is_some_and(|retry| retry.abandoned)
+                        })
+                    }) =>
+            {
+                return ReinviteResult::GaveUp;
+            }
+            Ok(false) => return ReinviteResult::NotDue,
+            Err(_) => return ReinviteResult::Unmade,
+        }
+        let Some(invitees) = lost_invitees(spent, roster.as_deref()) else {
             return ReinviteResult::Unmade;
         };
-        let reissued = circle
-            .session()
-            .reissue_invite(&owed.commit_id, packages)
-            .await;
-        let (change, queued) = match reissued {
-            Ok(Some((change, queued))) if change.outcome == WithdrawnOutcome::Reissued => {
-                (change, queued)
-            }
-            other => {
-                circle.restore_welcome_routes(&owed.group_id, &prior);
-                return match other {
-                    Err(ReinviteRefusal::KeyPackage) => ReinviteResult::KeyPackageMissing,
-                    Err(ReinviteRefusal::Failed) => ReinviteResult::Unmade,
-                    Ok(_) => ReinviteResult::Ended,
+        // A circle that ends it names nobody: MDK ends it on no key packages.
+        // MDK refuses a package of another account or one the lost invite
+        // spent ([`ReinviteResult::KeyPackageMissing`]).
+        let mut packages = Vec::with_capacity(invitees.len());
+        if !invitees.is_empty() {
+            let Ok(admit) = d.invite_key_package_requirements(group) else {
+                return ReinviteResult::Unmade;
+            };
+            let admit = KeyPackageAdmissionRule(admit);
+            // No hold while the relays are asked.
+            drop(d);
+            let mut routes = Vec::with_capacity(invitees.len());
+            for invitee in &invitees {
+                let Some((package, inbox)) = lookup.member(invitee, &admit).await else {
+                    return ReinviteResult::KeyPackageMissing;
                 };
+                if inbox.is_empty() {
+                    return ReinviteResult::NoInbox;
+                }
+                let Ok(member) = hex::decode(invitee) else {
+                    return ReinviteResult::Unmade;
+                };
+                routes.push((MemberId::new(member), inbox));
+                packages.push(package);
             }
-        };
-        let (served, recorded) = circle
-            .stage_due_eviction(
-                &change.group_id,
-                now_ms,
-                Still::new(self.mode, DriveMode::Full),
-            )
-            .await;
-        let released = match &queued {
-            Some(queued) => {
-                circle
-                    .session()
-                    .released_into_record(&change.group_id, queued, &recorded)
-                    .await
+            let Ok(held) = self.host.drive().await else {
+                return ReinviteResult::Unmade;
+            };
+            d = held;
+            self.begin(&mut d, &mut pass);
+            for (member, inbox) in routes {
+                self.host.routing().set_inbox(member, inbox);
             }
-            None => false,
-        };
-        let mut replayed = Vec::new();
-        self.dispose(circle, served, &mut replayed).await;
-        if released {
-            ReinviteResult::Reissued
-        } else if owed
-            .invitees
-            .iter()
-            .all(|invitee| circle.session().invite_is_queued(&change.group_id, invitee))
-        {
+        }
+        self.reissue(&mut d, record, packages, &invitees, &mut pass)
+            .await
+    }
+
+    /// MDK queues the invite again with `packages`, and the circle's advance
+    /// stages it; what became of it is read after.
+    async fn reissue(
+        &self,
+        d: &mut Drive<'_>,
+        record: &OwnCommitIntent,
+        packages: Vec<KeyPackage>,
+        invitees: &[String],
+        pass: &mut Pass,
+    ) -> ReinviteResult {
+        let group = &record.group_id;
+        let reissued = d.local(Some(group), |rt| {
+            rt.reissue_invite_with_key_packages(&record.commit_id, packages)
+        });
+        match reissued {
+            Ok(Some(report)) => match report.outcome {
+                SupersededIntentOutcome::Reissued | SupersededIntentOutcome::Conflict => {}
+                SupersededIntentOutcome::Abandoned => return ReinviteResult::GaveUp,
+                SupersededIntentOutcome::AlreadySatisfied
+                | SupersededIntentOutcome::ReinviteRequired
+                | SupersededIntentOutcome::NotMember => return ReinviteResult::Ended,
+            },
+            Ok(None) => return ReinviteResult::Ended,
+            Err(error) if matches!(error.as_engine_error(), EngineError::InvalidWelcome) => {
+                return ReinviteResult::KeyPackageMissing;
+            }
+            Err(_) => return ReinviteResult::Unmade,
+        }
+        self.advance(d, group, pass).await;
+        let queued = d
+            .local(Some(group), |rt| rt.has_queued_outbound_intents(group))
+            .unwrap_or(true);
+        let made = !matches!(d.pending_commit(group), Ok(None))
+            || d.members(group).is_ok_and(|members| {
+                invitees.iter().all(|invitee| {
+                    members
+                        .iter()
+                        .any(|member| hex::encode(member.id.as_slice()) == *invitee)
+                })
+            });
+        if queued {
             ReinviteResult::Queued
+        } else if made {
+            ReinviteResult::Reissued
         } else {
-            // Its queued copy left the queue unmade — moot, or undone because
-            // no relay would take its Welcome — and MDK owes it no more.
             ReinviteResult::Ended
         }
     }
 
-    /// Hands MDK this device's withdrawn changes one at a time
-    /// (`SessionManager::reissue_next_withdrawn`), each only while the drive
-    /// may still make what MDK queues again, and makes it under a record in
-    /// the same drive: left queued it would hold its circle. `Reissued` only
-    /// when the advance released MDK's new queued copy into a record; one it
-    /// did not is returned `Queued`: the circle's next full advance makes it,
-    /// or the next open retires it, saying it was dropped.
-    async fn reissue_withdrawn(&self, circle: &CircleManager, now_ms: u64, pass: &mut Pass) {
-        while self.mode.mode() == DriveMode::Full && self.allows(FOLD_BUDGET_MS) {
-            let Some((mut change, requeued)) = circle.session().reissue_next_withdrawn().await
-            else {
-                break;
-            };
-            if change.outcome == WithdrawnOutcome::Reissued {
-                let (served, recorded) = circle
-                    .stage_due_eviction(
-                        &change.group_id,
-                        now_ms,
-                        Still::new(self.mode, DriveMode::Full),
-                    )
-                    .await;
-                let released = match &requeued {
-                    Some(queued) => {
-                        circle
-                            .session()
-                            .released_into_record(&change.group_id, queued, &recorded)
-                            .await
-                    }
-                    None => false,
-                };
-                if !released {
-                    change.outcome = WithdrawnOutcome::Queued;
-                }
-                self.dispose(circle, served, &mut pass.replayed).await;
-            }
-            pass.withdrawn.push(change);
-        }
-    }
+    // ── Polling ──────────────────────────────────────────────────────────────
 
-    /// Takes up each removal set aside unmade that the session says to ask
-    /// for again (`SessionManager::removals_to_requeue`): through this
-    /// driver's own change entry, so it is staged under a record and driven
-    /// on every relay's own schedule like any removal the user asks for. An
-    /// ask is spent before the removal is asked for — one whose spend cannot
-    /// be written is not asked for — and given back when nothing was staged
-    /// under a record; one the engine queued instead is taken back in its
-    /// hold.
-    async fn requeue_set_aside_removals(&self, circle: &CircleManager, pass: &mut Pass) {
-        for (group_id, decided) in circle.session().removals_to_requeue().await {
-            let outcome = match decided {
-                RemovalRequeue::AlreadyMade => RequeueOutcome::AlreadyMade,
-                RemovalRequeue::Abandoned => RequeueOutcome::Abandoned,
-                RemovalRequeue::Expired => RequeueOutcome::Expired,
-                RemovalRequeue::Remove(members) => {
-                    if self.mode.mode() != DriveMode::Full || !self.allows(ROW_BUDGET_MS) {
-                        continue;
-                    }
-                    let Some(counted) = circle.session().spend_requeue_ask(&group_id, &members)
-                    else {
-                        continue;
-                    };
-                    let named: Vec<String> = members
-                        .iter()
-                        .map(|member| hex::encode(member.as_slice()))
-                        .collect();
-                    let outcome = match self.requeue_removal(circle, &group_id, &named).await {
-                        Ok(made) => match made.status {
-                            EvolutionStatus::Confirmed | EvolutionStatus::AlreadySo => {
-                                RequeueOutcome::Made
-                            }
-                            EvolutionStatus::Unresolved => RequeueOutcome::Pending,
-                            EvolutionStatus::RolledBack | EvolutionStatus::Stale => {
-                                RequeueOutcome::Undone
-                            }
-                            EvolutionStatus::Queued | EvolutionStatus::Unrecorded => {
-                                RequeueOutcome::NotMade
-                            }
-                        },
-                        Err(_) => RequeueOutcome::NotMade,
-                    };
-                    if outcome == RequeueOutcome::NotMade {
-                        circle.session().refund_requeue_ask(&group_id, &counted);
-                    }
-                    outcome
-                }
-            };
-            pass.requeued.push(RequeuedRemoval { group_id, outcome });
-        }
-    }
-
-    /// [`Self::remove_members`] for decision 180's ask: a removal the engine
-    /// queues rather than stages is taken back in the hold that queued it.
-    async fn requeue_removal(
-        &self,
-        circle: &CircleManager,
-        group_id: &GroupId,
-        member_pubkeys: &[String],
-    ) -> Result<EvolutionOutcome, CircleError> {
-        self.changes_circle(circle, group_id)?;
-        let pass = self.older(circle, group_id).await;
-        let staged = circle
-            .requeue_removal_staging(group_id, member_pubkeys, self.clock.now_ms())
-            .await?;
-        Ok(self.drive_change(circle, group_id, staged, 0, pass).await)
-    }
-
-    /// Drives what a receive plane's own engine call recorded — `staged`,
-    /// each in the hold that released it — and publishes once what it could
-    /// write no record for (`handed_back`).
-    pub async fn settle_staged(
-        &self,
-        circle: &CircleManager,
-        staged: Vec<FanoutId>,
-        handed_back: DecryptedIngest,
-    ) -> ResumeOutcome {
-        let mut pass = Pass::default();
-        self.settle(circle, staged, handed_back, true, &mut pass)
-            .await;
-        pass.into()
-    }
-
-    /// [`Self::settle_staged`] into `pass`. With `follow` off, a record a
-    /// resolution makes in turn is left for the next drive: how an entry
-    /// that is not itself a drive keeps to one row per record it made.
-    async fn settle(
-        &self,
-        circle: &CircleManager,
-        recorded: Vec<FanoutId>,
-        handed_back: DecryptedIngest,
-        follow: bool,
-        pass: &mut Pass,
-    ) {
-        self.dispose(circle, handed_back, &mut pass.replayed).await;
-        if !recorded.is_empty() {
-            let wake = self.wake(follow);
-            let due = drive_rows(circle, self.fanout, self.clock, recorded.into(), &wake).await;
-            self.absorb(circle, due, None, pass).await;
-        }
-    }
-
-    /// Drives `group_id`'s pending commit record, when it has one, through
-    /// one row: what a receive or send entry does before its own engine
-    /// call. A commit still pending holds its circle's sends and leaves what
-    /// the circle receives unread, so an acknowledgement that is due
-    /// unblocks the very call that asked. Nothing else of the circle is
-    /// driven here — an applied commit's remaining relays and a proposal are
-    /// [`Self::resume`]'s — so a circle with no pending commit costs one
-    /// read of the store and no relay is called for it.
-    async fn unblock(&self, circle: &CircleManager, group_id: &GroupId, pass: &mut Pass) {
-        match circle.session().pending_commit_fanout(group_id).await {
-            Ok(Some(id)) => {
-                let wake = self.wake(false);
-                let due = drive_rows(circle, self.fanout, self.clock, [id].into(), &wake).await;
-                self.absorb(circle, due, None, pass).await;
-            }
-            Ok(None) => {}
-            Err(_) => {
-                pass.errored = true;
-                pass.erred.insert(group_id.clone());
-            }
-        }
-    }
-
-    /// What the user needs to know first about `group_id`, read now, worst
-    /// first ([`worst_recovery`]); `None` when nothing holds it. What holds
-    /// its sends is [`Self::send_held`]'s one definition, read in this call's
-    /// mode. A quarantined circle reads as such, and its other facts are not
-    /// asked of an engine that does not hold it.
+    /// One polled event, for a receive plane that polls, in a hold of its
+    /// own in `mode`: taken in, then each circle it leaves owing an advance
+    /// advanced once, everything folded.
+    ///
+    /// What the advances leave owing — a convergence pass still collecting,
+    /// an eviction falling due — is owed to the next plane that drains
+    /// ([`ReceiveState::owe_advance`]) and its wait is
+    /// [`PollOutcome::retry_after_ms`]: no wait is made with the hold held.
+    /// The verdict is read after the hold is dropped, by the function the
+    /// catch-up sweep classifies the same answer with: the advances may have
+    /// carried the circle past what MDK had only buffered.
     ///
     /// # Errors
     ///
-    /// [`CircleError::NotFound`] when no circle row names `group_id`, or a
-    /// redacted storage error.
-    pub async fn circle_recovery(
-        &self,
-        circle: &CircleManager,
-        group_id: &GroupId,
-    ) -> Result<Option<RecoveryCause>, CircleError> {
-        if circle
-            .storage
-            .get_circle(group_id)
-            .map_err(|e| crate::circle::redact_storage_error(&e))?
-            .is_none()
-        {
-            return Err(CircleError::NotFound(
-                "Circle not found: <redacted>".to_string(),
-            ));
-        }
-        let session = circle.session();
-        let quarantined = session.quarantined_group_ids().await.contains(group_id);
-        let facts = if quarantined {
-            RecoveryFacts {
-                disbanded: false,
-                removed: false,
-                unrecoverable: false,
-                quarantined,
-                stalled: false,
-                held: SendHeld::Nothing,
-            }
-        } else {
-            RecoveryFacts {
-                disbanded: session.disbanded(group_id).await,
-                removed: session.removed(group_id).await,
-                unrecoverable: session.unrecoverable(group_id).await == Some(true),
-                quarantined,
-                stalled: session.stalled(group_id),
-                held: self.send_held(circle, group_id, false).await,
-            }
-        };
-        Ok(worst_recovery(facts))
-    }
-
-    /// What holds `group_id`'s sends now. `departure_due` says the call
-    /// itself held a send back for a departure it could not make.
-    async fn send_held(
-        &self,
-        circle: &CircleManager,
-        group_id: &GroupId,
-        departure_due: bool,
-    ) -> SendHeld {
-        let session = circle.session();
-        if session.leaving(group_id) {
-            return SendHeld::Leaving;
-        }
-        match session.staged_commit(group_id).await {
-            Some(true) if session.pending_commit_acknowledged(group_id).await => {
-                SendHeld::Acknowledged
-            }
-            Some(true) => SendHeld::AwaitingRelays,
-            Some(false) => SendHeld::StagedWithoutRecord,
-            None => match session.held_away(group_id, self.mode.mode()).await {
-                Some(AwayHold::RelayChange) => SendHeld::AwaitsForeground,
-                Some(AwayHold::RemovalUnmade) => SendHeld::RemovalUnmade,
-                Some(AwayHold::Leaving) => SendHeld::Leaving,
-                Some(AwayHold::RoutingCollision) => SendHeld::RoutingCollision,
-                // A refused commit's wait holds sends only while the engine
-                // announces an eviction: a refused self-update holds none.
-                None if departure_due
-                    || session
-                        .refused_eviction_waits(group_id, self.clock.now_ms())
-                        .await =>
-                {
-                    SendHeld::DepartureDue
-                }
-                None if session.holds_unread_input(group_id)
-                    || session.send_gated(group_id).await
-                    || session.deferred_peels_due(group_id).await =>
-                {
-                    SendHeld::StoredInput
-                }
-                None => SendHeld::Nothing,
-            },
-        }
-    }
-
-    /// One polled `kind:445`, for a receive plane that polls: ingested in
-    /// staging mode, with what it staged driven in the same call.
-    ///
-    /// The circle the event is addressed to has its pending commit driven
-    /// first ([`Self::unblock`]). The event is then ingested with every
-    /// commit and proposal the engine hands back recorded in the hold that
-    /// took it, and the circles it leaves owing an advance are advanced as a
-    /// plane that drives advances them. In [`DriveMode::Full`] that is the
-    /// full advance, and every circle that holds a queued change of the
-    /// group is given it too, so no such change keeps its circle from
-    /// applying what it receives past one polled event; in
-    /// [`DriveMode::FinishOnly`] it is the inputs-only advance, and nothing
-    /// new is made. What was recorded is driven, one row each.
-    ///
-    /// What comes back is every location and group update the call produced
-    /// — ingested, released by an advance, or replayed by a confirm — each
-    /// already stored and stamped as arrived — and whether the caller's
-    /// cursor may pass the event ([`PollOutcome::verdict`], Security Rule
-    /// 12): the classification the catch-up sweep makes of the same engine
-    /// answer, by the same function. An event Haven's own screen rejected
-    /// before authentication yields nothing and is no evidence either way.
-    ///
-    /// The advances wait out the engine's own deadlines, so they are made
-    /// only with [`FOLD_BUDGET_MS`] of the wake left; without, the event is
-    /// ingested, nothing is advanced, and [`PollOutcome::retry_after_ms`] is
-    /// zero.
-    ///
-    /// # Errors
-    ///
-    /// Returns the ingest's error, typed where the caller must tell it apart
-    /// ([`CircleError::EngineHeld`]), when nothing had been collected; after
-    /// that it is [`PollOutcome::errored`], and the event is held.
+    /// [`CircleError::EngineHeld`] when no hold can be taken, and the
+    /// ingest's error when nothing had been folded; after that it is
+    /// [`PollOutcome::errored`], and the event is held.
     pub async fn ingest_for_poll(
         &self,
-        circle: &CircleManager,
-        event: &nostr::prelude::Event,
+        mode: DriveMode,
+        event: &VerifiedEvent,
     ) -> Result<PollOutcome, CircleError> {
         let mut pass = Pass::default();
-        if let Some(group_id) = circle.group_of_event(event) {
-            self.unblock(circle, &group_id, &mut pass).await;
-        }
-        let (mode, now_ms) = (self.mode.mode(), self.clock.now_ms());
-        let session = circle.session();
-        let (screened, mut recorded) = match session
-            .process_event_staging(event, now_ms, Still::new(self.mode, mode))
+        let (mut rx, owed) = plane_hold(self.host, self.state, mode)
             .await
-        {
-            Ok(ingested) => ingested,
-            Err(e) if pass.replayed.is_empty() && !pass.errored => {
-                return Err(CircleError::from_session(e));
+            .map_err(|Held| CircleError::EngineHeld)?;
+        pass.replayed.extend(self.circles.persist(&owed.events));
+        let outcome = |verdict, pass: Pass, retry_after_ms, clock| PollOutcome {
+            verdict,
+            replayed: pass.replayed,
+            retry_after_ms,
+            errored: pass.errored,
+            clock_rejected: clock,
+        };
+        let observe = mode == DriveMode::Full;
+        let screened = ingest(
+            &mut rx,
+            self.host,
+            self.state,
+            event,
+            TransportDeliveryPlane::Group,
+            observe,
+        )
+        .await;
+        let ingested = match screened {
+            Ok(ScreenedIngest::Ingested(ingested)) => *ingested,
+            Ok(ScreenedIngest::RejectedBeforeAuth(_)) => {
+                let clock = self.host.gate().take_tally().clock;
+                return Ok(outcome(ReceiveOnlyOutcome::NoEvidence, pass, None, clock));
             }
+            Err(error) if pass.replayed.is_empty() => return Err(CircleError::from(error)),
             Err(_) => {
                 pass.errored = true;
-                return Ok(PollOutcome::of(ReceiveOnlyOutcome::Deferred, pass));
+                let clock = self.host.gate().take_tally().clock;
+                return Ok(outcome(ReceiveOnlyOutcome::Deferred, pass, None, clock));
             }
         };
-        let Some(ingest) = screened.ingested() else {
-            return Ok(PollOutcome::of(ReceiveOnlyOutcome::NoEvidence, pass));
-        };
-        let mut owing = SessionManager::groups_owing_service(&ingest);
-        if mode == DriveMode::Full {
-            owing.extend(session.groups_holding_queued_changes().await);
-        }
-        let (answer, unpersisted) = (ingest.outcome, ingest.left_object_unpersisted);
-        let mut effects = ingest.effects;
-        for group_id in owing {
-            if !effects.pending_convergence.contains(&group_id) {
-                effects.pending_convergence.push(group_id);
+        // `ingest` folded the receive side.
+        self.fold_sent(&rx, &ingested.effects, &mut pass);
+        let advanced = groups_owing_service(&ingested);
+        let mut owing = Vec::new();
+        let budget = std::time::Duration::from_millis(ROW_BUDGET_MS);
+        for group in &advanced {
+            match self.state.advance(&mut rx, self.host, group, budget).await {
+                Ok(Ok(effects)) => {
+                    self.fold_sent(&rx, &effects, &mut pass);
+                    for owes in groups_owing_advance(&effects) {
+                        if !owing.contains(&owes) {
+                            owing.push(owes);
+                        }
+                    }
+                }
+                Ok(Err(_)) => pass.errored = true,
+                // A circle owing an unsent removal is advanced by nothing else.
+                Err(_) => {}
             }
         }
-        let advance = self.allows(FOLD_BUDGET_MS);
-        let (handed_back, further) = circle
-            .fold_staged(effects, advance, now_ms, Still::new(self.mode, mode))
-            .await;
-        recorded.extend(further);
-        self.settle(circle, recorded, handed_back, false, &mut pass)
-            .await;
-        if !advance {
-            pass.retry_after_ms = Some(0);
-        }
-        // After the advances, as the sweep classifies: they may have carried
-        // the circle past what the engine had only buffered.
-        let verdict = super::catchup::cursor_verdict(circle, &event.id, answer, unpersisted).await;
-        Ok(PollOutcome::of(verdict, pass))
+        let (next, wait) = next_receive_retick(&mut rx, self.host, &advanced, owing);
+        let retry_after_ms = advanced
+            .iter()
+            .filter_map(|group| Self::retry_after_ms(&mut rx, group))
+            .chain((!next.is_empty()).then(|| u64::try_from(wait.as_millis()).unwrap_or(u64::MAX)))
+            .min();
+        owe_unfinished(&mut rx, self.state, next, &advanced);
+        let clock = self.host.gate().take_tally().clock;
+        drop(rx);
+        let verdict = cursor_verdict(
+            self.host,
+            &ingested.outcome,
+            ingested.left_object_unpersisted,
+        )
+        .await;
+        Ok(outcome(verdict, pass, retry_after_ms, clock))
     }
 
-    /// Encrypts `location` for the circle, for a plane whose commits ride
-    /// durable fanouts.
+    // ── Locations ────────────────────────────────────────────────────────────
+
+    /// Seals `payload` for the circle and sends it once to each of its
+    /// relays, in the hold `rx`, of either mode.
     ///
-    /// The circle's pending commit is driven first ([`Self::unblock`]): a
-    /// relay's acknowledgement that is due applies it, and this very send is
-    /// then sealed at the epoch it leaves. The send is made in staging mode:
-    /// an eviction the engine's preflight commits ahead of the location is
-    /// recorded in that hold and driven here, one row — never handed back to
-    /// a ladder — and the send it queued is answered as deferred, its fix
-    /// discarded. A deferral with nothing staged behind it runs the
-    /// deferred-send repair as a plane that drives runs it
-    /// (`CircleManager::repair_deferred_send_staging`). Nothing is retried:
-    /// the next send carries a fresher fix.
-    ///
-    /// Inside the wait a refused eviction earned, and in
-    /// [`DriveMode::FinishOnly`] while an eviction is due, the send is not
-    /// made at all and nothing is staged: the answer is
-    /// [`SendHeld::DepartureDue`].
-    ///
-    /// The repair waits out the engine's own deadlines, so it is begun only
-    /// with [`FOLD_BUDGET_MS`] of the wake left, and only when the pre-send
-    /// drain was not cut short at the wake's end ([`wake_deadline`]: a burst
-    /// ends it); otherwise nothing is folded, the answer is what the store
-    /// shows still holds the circle, and [`SealOutcome::retry_after_ms`] is
-    /// zero.
+    /// The circle is advanced first, so that a relay's due acknowledgement
+    /// applies a pending commit and the location is sealed at the epoch it
+    /// leaves. Then, when anything holds the circle ([`Self::send_held`]),
+    /// nothing is sealed and nothing is kept. Otherwise the location is
+    /// pinned to the circle's epoch, so MDK refuses rather than queues it
+    /// when the circle cannot take it now; its record is deleted when the
+    /// send returns, so nothing sends it again.
     ///
     /// # Errors
     ///
-    /// Returns [`CircleError::EngineHeld`] and
-    /// [`CircleError::SendBlockedByDeparture`] as the send met them, once —
-    /// nothing here retries either — and any other failure of the send by
-    /// its kind. A deferral is not an error: see [`LocationSeal::Deferred`].
+    /// [`CircleError::NotFound`] for a circle with no routing component, and
+    /// MDK's refusal of the send by its kind. A hold is not an error: see
+    /// [`LocationSeal::Deferred`].
     pub async fn seal_location(
         &self,
-        circle: &CircleManager,
-        group_id: &GroupId,
-        location: &LocationMessage,
+        rx: &mut Receive<'_>,
+        group: &GroupId,
+        payload: Vec<u8>,
     ) -> Result<SealOutcome, CircleError> {
         let mut pass = Pass::default();
-        if circle.session().disbanded(group_id).await {
-            return Ok(SealOutcome {
-                seal: LocationSeal::Deferred(SendHeld::Disbanded),
-                replayed: pass.replayed,
-                retry_after_ms: None,
-                errored: pass.errored,
-                clock_rejected: pass.clock_rejected,
-            });
-        }
-        if circle.session().leaving(group_id) {
-            return Ok(SealOutcome {
-                seal: LocationSeal::Deferred(SendHeld::Leaving),
-                replayed: pass.replayed,
-                retry_after_ms: None,
-                errored: pass.errored,
-                clock_rejected: pass.clock_rejected,
-            });
-        }
-        self.unblock(circle, group_id, &mut pass).await;
-        // Read after the hand-back: a commit this device fetched and has not
-        // taken in may remove a member, who would read what is sealed now.
-        if circle.session().holds_unread_input(group_id) {
-            return Ok(SealOutcome {
-                seal: LocationSeal::Deferred(SendHeld::StoredInput),
-                replayed: pass.replayed,
-                retry_after_ms: None,
-                errored: pass.errored,
-                clock_rejected: pass.clock_rejected,
-            });
-        }
-        let (mode, now_ms) = (self.mode.mode(), self.clock.now_ms());
-        let StagedSeal {
-            sealed,
-            mut recorded,
-            mut handed_back,
-            departure_due,
-            drain_cut,
-        } = match circle
-            .seal_location_staging(
-                group_id,
-                location,
-                now_ms,
-                Still::new(self.mode, mode),
-                self.clock,
-                self.deadline_ms,
-            )
-            .await
-        {
-            Ok(seal) => seal,
-            // Stranded input still owed to the circle, or a rolled-back
-            // commit not yet retired: nothing is sealed, and the next call —
-            // at once — carries on. What the settle ahead of the send took in
-            // is stored already, and any commit it recorded is that call's
-            // to drive.
-            Err(CircleError::EngineHeld) => {
-                return Ok(SealOutcome {
-                    seal: LocationSeal::Deferred(SendHeld::StoredInput),
-                    replayed: pass.replayed,
-                    retry_after_ms: Some(0),
-                    errored: pass.errored,
-                    clock_rejected: pass.clock_rejected,
-                });
-            }
-            Err(e) => return Err(e),
+        self.begin(rx, &mut pass);
+        let Some(circle) = rx
+            .app_component(group, NOSTR_ROUTING_COMPONENT_ID)
+            .ok()
+            .flatten()
+            .and_then(|raw| decode_nostr_routing_v1(&raw).ok())
+            .map(|routing| routing.nostr_group_id)
+        else {
+            return Err(CircleError::NotFound(
+                "Circle not found: <redacted>".to_owned(),
+            ));
         };
-        let staged_here = recorded.iter().any(|id| id.group() == group_id);
-        // The repair waits out the engine's deadlines: not begun in a wake
-        // that could not see it through, nor in one with no room left for
-        // the drain it would continue.
-        let unrepaired = sealed.is_none()
-            && !staged_here
-            && !departure_due
-            && (drain_cut || !self.allows(FOLD_BUDGET_MS));
-        if sealed.is_none() && !staged_here && !departure_due && !unrepaired {
-            let (repaired, further) = circle
-                .repair_deferred_send_staging(
-                    group_id,
-                    now_ms / 1_000,
-                    now_ms,
-                    Still::new(self.mode, mode),
-                )
-                .await;
-            handed_back.results.extend(repaired.results);
-            handed_back.proposals.extend(repaired.proposals);
-            recorded.extend(further);
-        }
-        self.settle(circle, recorded, handed_back, false, &mut pass)
-            .await;
-        if unrepaired {
-            pass.retry_after_ms = Some(0);
-        }
-        let seal = match sealed {
-            Some((event, nostr_group_id, relays)) => LocationSeal::Sealed {
-                event: Box::new(event),
-                nostr_group_id,
-                relays,
-            },
-            None => LocationSeal::Deferred(self.send_held(circle, group_id, departure_due).await),
-        };
-        Ok(SealOutcome {
+        self.advance(rx, group, &mut pass).await;
+        let before = self.host.gate().take_tally();
+        let outcome = |seal, pass: Pass, rx: &mut Receive<'_>, clock| SealOutcome {
             seal,
             replayed: pass.replayed,
-            retry_after_ms: pass.retry_after_ms,
+            retry_after_ms: Self::retry_after_ms(rx, group),
             errored: pass.errored,
-            clock_rejected: pass.clock_rejected,
-        })
-    }
-
-    /// Sends a location [`Self::seal_location`] sealed — `event` — to the
-    /// relays its record was frozen for, ONCE, and ends the record whatever
-    /// the transport answers: a location that missed is superseded by the
-    /// next, never retried.
-    ///
-    /// The record was written in the hold that sealed the event; this is
-    /// its first relay write, and the delete that follows is its last store
-    /// write — two for a send. A process that dies between them leaves the
-    /// record for [`drive_due`], which ends it unsent. A second call for the
-    /// same event finds no record and sends nothing; so does a call for an
-    /// event that has expired, or that could not be sent before it does, and
-    /// one a fresh seal would no longer be made for — however long the caller
-    /// took between the seal and this.
-    ///
-    /// Made in any mode: a burst exists to send the location it has just
-    /// sealed. No relay is taken and no commit's call is waited for.
-    pub async fn publish_location(
-        &self,
-        circle: &CircleManager,
-        event: &nostr::prelude::Event,
-    ) -> LocationPublish {
-        let message = MessageId::new(event.id.as_bytes().to_vec());
-        let Some(_driving) = Driving::claim_message(&message) else {
-            return LocationPublish::InFlight;
+            clock_rejected: clock,
         };
-        let session = circle.session();
-        let now_ms = self.clock.now_ms();
-        let record = match session
-            .location_to_send(&message, now_ms, self.mode.mode())
-            .await
-        {
-            Ok(Some(record)) => record,
-            Ok(None) => return LocationPublish::Ended,
-            // What it would be sent past cannot be read: not sent.
-            Err(_) => {
-                let _ = session.end_location(&message).await;
-                return LocationPublish::Superseded;
-            }
-        };
-        if location_is_spent(record.expires_at_secs, now_ms) {
-            let _ = session.end_location(&message).await;
-            return LocationPublish::Expired;
-        }
-        if !record.may_be_sent {
-            let _ = session.end_location(&message).await;
-            return LocationPublish::Superseded;
-        }
-        let sent = self.fanout.publish_location(event, &record.relays).await;
-        let _ = session.end_location(&message).await;
-        LocationPublish::Sent(sent)
-    }
-
-    /// The circle's older records first, as MDK's host resumes a group's
-    /// frozen fanouts before it produces newer work for it
-    /// (`marmot-account/src/runtime.rs` 2397-2402).
-    async fn older(&self, circle: &CircleManager, group_id: &GroupId) -> Pass {
-        let mut pass = Pass::default();
-        let due = drive_due(
-            circle,
-            self.fanout,
-            self.clock,
-            Some(group_id),
-            self.deadline_ms,
-            self.mode,
-        )
-        .await;
-        self.absorb(circle, due, None, &mut pass).await;
-        pass
-    }
-
-    /// Drives what a change staged and says where the change stands.
-    async fn drive_change(
-        &self,
-        circle: &CircleManager,
-        group_id: &GroupId,
-        staged: StagedChange,
-        welcomes_total: usize,
-        mut pass: Pass,
-    ) -> EvolutionOutcome {
-        let StagedChange {
-            commit,
-            also,
-            welcomes,
-            unrecorded,
-            already,
-        } = staged;
-        // What the circle had not been told before this change was driven
-        // is an earlier change's, and stays untold.
-        let untold_before = circle.session().peek_change_notes(group_id);
-        // Read while the record is stored: another drive may end it before
-        // this call's own drive reads it, and then only the commit's own row
-        // says how it ended.
-        let origin = match &commit {
-            Some(id) => circle.session().fanout_origin(id).await,
-            None => None,
-        };
-        #[cfg(any(test, feature = "test-utils"))]
-        if let Some(id) = commit.as_ref() {
-            let hook = {
-                let mut hooks = BEFORE_CHANGE_DRIVE
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                hooks
-                    .iter()
-                    .position(|(group, _)| group == id.group())
-                    .map(|at| hooks.remove(at).1)
-            };
-            if let Some(hook) = hook {
-                hook(id);
-            }
-        }
-        let work: VecDeque<FanoutId> = commit.iter().cloned().chain(also).collect();
-        let due = drive_rows(circle, self.fanout, self.clock, work, &self.wake(true)).await;
-        let mut own = self.absorb(circle, due, commit.as_ref(), &mut pass).await;
-        // Another drive held the change's row — the live plane's, say — and
-        // a busy row asks for no wake: driven once more when that drive lets
-        // go, within a row's budget, so the user's change is not left for
-        // the next trigger.
-        if let (Some(id), Some(FanoutStatus::Busy)) = (&commit, own.as_ref().map(|own| own.status))
-        {
-            if self.allows(ROW_BUDGET_MS) {
-                let cap = self.clock.now_ms().saturating_add(ROW_BUDGET_MS);
-                tokio::select! {
-                    () = Driving::let_go(id.message()) => {}
-                    () = self.clock.until(cap) => {}
-                }
-                let again = drive_rows(
-                    circle,
-                    self.fanout,
-                    self.clock,
-                    [id.clone()].into(),
-                    &self.wake(true),
-                )
-                .await;
-                own = self
-                    .absorb(circle, again, Some(id), &mut pass)
-                    .await
-                    .or(own);
-            }
-        }
-        // Another drive ended the record first: the commit's own row is
-        // `Processed` once applied here (`cgka-engine/src/publish.rs`
-        // 226-237), and `Failed` once retired rewound (`retire_commit`) — or,
-        // in a chain no change call reaches in practice, set aside by MDK's
-        // canonicalisation, which that drive notes as out of step. Anything
-        // else proves neither.
-        let ended = match (&origin, own.as_ref().map(|own| own.status)) {
-            (Some(origin), Some(FanoutStatus::Gone)) => circle.session().commit_state(origin).await,
-            _ => None,
-        };
-        // The row decides, never an error beside it: a commit applied
-        // beside an error is applied, and one not yet resolved is awaiting
-        // relays, not failed.
-        let status = match (&commit, own.as_ref().map(|own| own.status)) {
-            (None, _) if already => EvolutionStatus::AlreadySo,
-            (None, _) if unrecorded => EvolutionStatus::Unrecorded,
-            (None, _) => EvolutionStatus::Queued,
-            (Some(_), Some(FanoutStatus::Confirmed)) => EvolutionStatus::Confirmed,
-            (Some(_), Some(FanoutStatus::RolledBack)) => EvolutionStatus::RolledBack,
-            (Some(_), Some(FanoutStatus::Stale)) => EvolutionStatus::Stale,
-            (Some(_), _) => match ended {
-                Some(MessageState::Processed) => EvolutionStatus::Confirmed,
-                Some(MessageState::Failed) => EvolutionStatus::RolledBack,
-                _ => EvolutionStatus::Unresolved,
-            },
-        };
-        // This call is the one being told, here: what its own drive noted
-        // need not wait to be read.
-        let mut notes = Vec::new();
-        for note in own.iter().flat_map(|own| &own.notes) {
-            if !untold_before.contains(note) {
-                circle.session().clear_change_note(group_id, *note);
-            }
-            if *note == ChangeNote::ReinviteOwed {
-                notes.push(*note);
-            }
-        }
-        EvolutionOutcome {
-            status,
-            // Its own Welcomes, by their rows: another drive may have
-            // delivered one and ended its record before this call listed it.
-            welcomes_sent: circle.session().welcomes_delivered(&welcomes).await,
-            welcomes_total,
-            notes,
-            replayed: pass.replayed,
-            retry_after_ms: pass.retry_after_ms,
-            clock_rejected: pass.clock_rejected,
-        }
-    }
-
-    /// Takes in what a round of drives handed back: every replayed batch
-    /// goes through [`Self::dispose`] and every released Welcome is
-    /// sent, whether or not a drive ended on an error. Returns what the
-    /// drive of `own` left, when it was driven.
-    async fn absorb(
-        &self,
-        circle: &CircleManager,
-        due: DueOutcome,
-        own: Option<&FanoutId>,
-        pass: &mut Pass,
-    ) -> Option<Own> {
-        let DueOutcome {
-            driven,
-            retry_after_ms,
-            error,
-            erred,
-        } = due;
-        match erred {
-            Some(erred) => pass.erred.extend(erred),
-            None => pass.unplaced = true,
-        }
-        pass.retry_after_ms = match (pass.retry_after_ms, retry_after_ms) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        };
-        let mut errored = error.is_some();
-        let mut found = None;
-        for (id, outcome) in driven {
-            let DriveOutcome {
-                status,
-                replayed,
-                notes,
-                error,
-                clock_rejected,
-                ..
-            } = outcome;
-            errored |= error.is_some();
-            pass.clock_rejected = pass.clock_rejected.or(clock_rejected);
-            self.dispose(circle, replayed, &mut pass.replayed).await;
-            if own == Some(&id) {
-                found = Some(Own { status, notes });
-            }
-        }
-        let (delivered, due_after_ms) = self.deliver_welcomes(circle).await;
-        pass.welcomes_sent += delivered.len();
-        if let Some(wait) = due_after_ms.map(|wait| wait.max(BUSY_RETRY_MS)) {
-            pass.retry_after_ms = Some(pass.retry_after_ms.map_or(wait, |least| least.min(wait)));
-        }
-        if errored {
-            pass.errored = true;
-            log::warn!(
-                "[Fanout] a drive ended on an error; what it had done stands and its records \
-                 say where each commit is"
-            );
-        }
-        found
-    }
-
-    /// The disposition of what was handed back WITHOUT a record
-    /// (Security Rule 13): only a proposal no record could be written for,
-    /// which is published once — in [`DriveMode::Full`] alone; in any other
-    /// mode it is not sent, and the engine proposes it again at its circle's
-    /// next epoch. Never a commit: every engine call behind these entries
-    /// records what it stages in its hold, and a fold of such a batch leaves
-    /// a commit it finds there staged and unsent
-    /// (`CircleManager::dispose_publish_work`).
-    async fn dispose(
-        &self,
-        circle: &CircleManager,
-        handed_back: DecryptedIngest,
-        results: &mut Vec<LocationMessageResult>,
-    ) {
-        let DecryptedIngest {
-            results: replayed,
-            proposals,
-        } = handed_back;
-        results.extend(replayed);
-        for proposal in proposals {
-            let relays = circle
-                .relays_for_commit_event(&proposal)
-                .unwrap_or_default();
-            if !relays.is_empty() {
-                // Nothing to confirm and nothing to roll back: an unacked
-                // proposal is minted again by the next commit applied.
-                if self.may_send_unrecorded() {
-                    let taken = std::sync::atomic::AtomicBool::new(false);
-                    let _ = self
-                        .send_unrecorded(circle, &proposal, &relays, &taken)
-                        .await;
-                }
-            }
-        }
-    }
-
-    /// Sends every Welcome still owed from its delivery record
-    /// (`SessionManager::welcome_records`): the exact stored event, byte for
-    /// byte, to every relay of its invitee's inbox that is due by MDK's own
-    /// schedule for such a record — at once, then 30 seconds after an
-    /// unanswered attempt, the wait doubling to an hour — until one of those
-    /// relays acknowledges that event, which completes the Welcome in the
-    /// engine and ends the record. Every due relay of every record is sent to
-    /// in one concurrent pass: a relay that never answers delays neither
-    /// another relay of the same inbox, which may be the only one its invitee
-    /// can read, nor another invitee's Welcome. Returns the circle of each
-    /// Welcome delivered, and how long until a record still owed has a relay
-    /// due — the drive's own ask to be resumed.
-    ///
-    /// Asked again immediately before each record's sends whether the
-    /// invite's commit is still this device's canonical one and the engine
-    /// still owes the Welcome: a Welcome into an epoch the circle never
-    /// reached must not go out (Security Rule 3). One whose commit lost for
-    /// good ends as failed; one past its bound (a day) is no longer sent, and
-    /// its circle's note that a Welcome is still owed stands. A send that was
-    /// not begun — the mode narrowed, or the wake has no room — or that the
-    /// wake cut short is no send, and its relay stays due.
-    async fn deliver_welcomes(&self, circle: &CircleManager) -> (Vec<GroupId>, Option<u64>) {
-        let mut delivered = Vec::new();
-        if self.mode.mode() != DriveMode::Full {
-            return (delivered, None);
-        }
-        let mut records = Vec::new();
-        let mut sends = Vec::new();
-        let mut cut_short = None;
-        for record in circle.session().welcome_records().await {
-            if !self.allows(PUBLISHER_BUDGET_MS) {
-                cut_short = Some(0);
-                break;
-            }
-            if !still_owed(circle, &record).await {
-                // Another drive — the live plane's, beside this call — may
-                // have delivered it from the same record.
-                if circle.session().welcome_delivered(&record).await {
-                    delivered.extend(record.group().cloned());
-                }
-                continue;
-            }
-            if record.inert() {
-                // Kept for the circle's note alone: gone once it was shown.
-                let shown = record.group().is_some_and(|group_id| {
-                    !circle
-                        .session()
-                        .peek_change_notes(group_id)
-                        .contains(&ChangeNote::WelcomeOwed)
-                });
-                if shown {
-                    circle
-                        .session()
-                        .end_welcome_record(&record, WelcomeEnd::Shown)
-                        .await;
-                }
-                continue;
-            }
-            if record.acknowledged() {
-                if circle
-                    .session()
-                    .complete_acknowledged_welcome(&record)
-                    .await
-                {
-                    if let Some(group_id) = record.group() {
-                        delivered.push(group_id.clone());
-                    }
-                }
-                continue;
-            }
-            let now_ms = self.clock.now_ms();
-            if record.expired(now_ms) {
-                circle
-                    .session()
-                    .end_welcome_record(&record, WelcomeEnd::Expired)
-                    .await;
-                continue;
-            }
-            let Ok(event) = SessionManager::transport_message_to_event(record.welcome()) else {
-                continue;
-            };
-            let mut due = record.due(now_ms);
-            let urls: Vec<String> = due.iter().map(|(_, url)| url.clone()).collect();
-            if !urls.is_empty() && !circle.record_welcome_relays(&urls) {
-                due.clear();
-            }
-            records.push(record);
-            sends.push((event, due));
-        }
-        let ended = self.send_welcomes(circle, &mut records, &sends).await;
-        delivered.extend(
-            records
-                .iter()
-                .zip(&ended)
-                .filter(|(_, ended)| **ended)
-                .filter_map(|(record, _)| record.group().cloned()),
+        // A move whose note could not be written left its route behind.
+        reroute(
+            &**rx,
+            self.host,
+            &self.circles.routing_claims().unwrap_or_default(),
+            group,
         );
-        let now_ms = self.clock.now_ms();
-        let soonest = records
-            .iter()
-            .zip(&ended)
-            .filter(|(_, ended)| !**ended)
-            .filter_map(|(record, _)| record.due_after_ms(now_ms))
-            .chain(cut_short)
-            .min();
-        (delivered, soonest)
-    }
-
-    /// Sends each record's Welcome (`sends[i]`, the event and its due relays,
-    /// for `records[i]`) in one concurrent pass and stores every answer, and
-    /// returns which records an acknowledgement delivered. Once every record
-    /// is delivered, the sends still under way are waited for only until
-    /// [`WELCOME_COPY_WINDOW_MS`] after the pass began, and then dropped.
-    ///
-    /// Each send is anonymous. A relay that answers it `auth-required:` is
-    /// sent the same bytes once more, as the inviter's identity (owner
-    /// decision D1b), unless a relay has already taken that Welcome in this
-    /// pass — read just before the dial, since an authenticated send after
-    /// that only discloses who sent it. The relay's turn is one answer: either
-    /// send's acceptance. Its next turn starts anonymous again.
-    async fn send_welcomes(
-        &self,
-        circle: &CircleManager,
-        records: &mut [WelcomeRecord],
-        sends: &[(nostr::prelude::Event, Vec<(usize, String)>)],
-    ) -> Vec<bool> {
-        use futures::stream::{FuturesUnordered, StreamExt};
-        use std::sync::atomic::AtomicBool;
-
-        let taken: Vec<AtomicBool> = records.iter().map(|_| AtomicBool::new(false)).collect();
-        let taken = taken.as_slice();
-        // Every send of the pass is begun at one instant, so the wake's room
-        // is read once for all of them.
-        let copies_until_ms = self.clock.now_ms().saturating_add(WELCOME_COPY_WINDOW_MS);
-        let mut answers = FuturesUnordered::new();
-        if self.may_send_unrecorded() {
-            for (index, (event, due)) in sends.iter().enumerate() {
-                for (relay, url) in due {
-                    answers.push(async move {
-                        let relays = std::slice::from_ref(url);
-                        let answer = self
-                            .send_unrecorded(circle, event, relays, &taken[index])
-                            .await;
-                        (index, *relay, answer)
-                    });
-                }
+        let held = self.send_held(rx, group);
+        if held != SendHeld::Nothing {
+            return Ok(outcome(
+                LocationSeal::Deferred(held),
+                pass,
+                rx,
+                before.clock,
+            ));
+        }
+        let (effects, event) = match send_location_read(rx, self.host, circle, group, payload).await
+        {
+            Ok((Ok(effects), event)) => (effects, event),
+            Ok((Err(error), _)) if epoch_unsettled(&error) => {
+                let seal = LocationSeal::Deferred(SendHeld::StoredInput);
+                return Ok(outcome(seal, pass, rx, before.clock));
             }
-        }
-
-        let mut ended = vec![false; records.len()];
-        loop {
-            // A user's create or invite waits on this pass: once every record
-            // is delivered, a relay that takes the socket and never answers
-            // must not hold it for a whole ladder. Polled first, so an answer
-            // already there is never cut.
-            let next = if ended.iter().all(|ended| *ended) {
-                match futures::future::select(answers.next(), self.clock.until(copies_until_ms))
-                    .await
-                {
-                    futures::future::Either::Left((next, _)) => next,
-                    futures::future::Either::Right(((), _)) => None,
-                }
-            } else {
-                answers.next().await
-            };
-            let Some((index, relay, answer)) = next else {
-                break;
-            };
-            // Once one relay's acknowledgement ended the record, every later
-            // answer of the pass reads as that same delivery.
-            let (Some(accepted), false) = (answer, ended[index]) else {
-                continue;
-            };
-            // An answer that is not stored leaves the relay due again: the
-            // same bytes go to it at its next turn, which a relay that took
-            // them answers `duplicate:`.
-            ended[index] = circle
-                .session()
-                .note_welcome_answer(&mut records[index], relay, accepted, self.clock.now_ms())
-                .await
-                .unwrap_or(false);
-        }
-        ended
-    }
-}
-
-/// Whether `record`'s Welcome is still owed a send, read now; one that is
-/// not is ended as its fate says.
-async fn still_owed(circle: &CircleManager, record: &WelcomeRecord) -> bool {
-    let end = match circle.session().welcome_fate(record).await {
-        WelcomeFate::Owed => return true,
-        WelcomeFate::Waiting => return false,
-        WelcomeFate::Done => WelcomeEnd::Done,
-        WelcomeFate::Lost => WelcomeEnd::Lost,
-        WelcomeFate::Undeliverable => WelcomeEnd::Undeliverable,
-    };
-    circle.session().end_welcome_record(record, end).await;
-    false
-}
-
-/// A fanout transport that sends nothing: it answers each relay as a test
-/// scripted it and records what the driver asked of it.
-#[cfg(any(test, feature = "test-utils"))]
-pub mod scripted {
-    use std::collections::{HashMap, VecDeque};
-    use std::future::Future;
-    use std::pin::Pin;
-    use std::sync::{Arc, Mutex, PoisonError};
-
-    use cgka_traits::{
-        TransportEndpoint, TransportEndpointFailure, TransportEndpointFailureKind,
-        TransportEndpointRejectionCategory,
-    };
-    use nostr::prelude::{EventId, RelayUrl};
-    use tokio::sync::Semaphore;
-
-    use crate::relay::{PublishResult, RelayResult};
-
-    use super::{FanoutSend, FanoutTargetOutcome, Taken, UnrecordedAnswer};
-    use crate::nostr::mls::types::{FanoutEndpointFailure, TransportMessage};
-    use crate::relay::identity::AuthSendOutcome;
-    use crate::relay::nip42::Nip42Signer;
-
-    /// What a scripted relay does with one fanout publish, as the transport
-    /// reports it.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum Answer {
-        /// It said it holds the event.
-        Accepted,
-        /// It answered every attempt `OK false blocked:` — a proven refusal.
-        Refused,
-        /// It answered every attempt `OK false invalid:` — a proven refusal,
-        /// and what a relay says of an event whose timestamp it will not
-        /// take, as when the device's clock is wrong.
-        Invalid,
-        /// Haven refused before anything was handed over.
-        NotExposed,
-        /// It could not be reached; nothing was sent.
-        Unreachable,
-        /// It answered every attempt `OK false rate-limited:`.
-        RateLimited,
-        /// Nothing proved what it did: an `OK` that never came, or an answer
-        /// that classified nothing.
-        Silent,
-        /// It could not be taken for the call: another send held it for the
-        /// whole of the transport's wait, and it is not called.
-        Busy,
-    }
-
-    /// One call the driver made.
-    pub struct Call {
-        /// The relay URL exactly as the driver passed it.
-        pub target: String,
-        /// The id of the event it was asked to send.
-        pub event_id: EventId,
-        /// The event's exact bytes.
-        pub payload: Vec<u8>,
-    }
-
-    /// What the transport answers a location's send.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-    pub enum LocationAnswer {
-        /// Every relay acknowledged it.
-        #[default]
-        Accepted,
-        /// No relay acknowledged it.
-        Unanswered,
-        /// Every relay that answered blamed this device's clock.
-        ClockRejected,
-    }
-
-    /// One location send the driver made.
-    pub struct LocationCall {
-        /// The relay URLs exactly as the driver passed them.
-        pub targets: Vec<String>,
-        /// The event it was asked to send.
-        pub event: nostr::prelude::Event,
-    }
-
-    #[derive(Default)]
-    struct Script {
-        location_answer: LocationAnswer,
-        location_calls: Vec<LocationCall>,
-        locations_to_park: usize,
-        answers: HashMap<String, VecDeque<Answer>>,
-        calls: Vec<Call>,
-        in_flight: HashMap<(EventId, String), usize>,
-        most_at_once: usize,
-        parking: bool,
-    }
-
-    /// See the module.
-    pub struct ScriptedFanout {
-        script: Mutex<Script>,
-        parked: Semaphore,
-        released: Semaphore,
-    }
-
-    impl Default for ScriptedFanout {
-        fn default() -> Self {
-            Self {
-                script: Mutex::new(Script::default()),
-                parked: Semaphore::new(0),
-                released: Semaphore::new(0),
-            }
-        }
-    }
-
-    impl ScriptedFanout {
-        fn script(&self) -> std::sync::MutexGuard<'_, Script> {
-            self.script.lock().unwrap_or_else(PoisonError::into_inner)
-        }
-
-        /// Scripts `target`'s answers, one per call; the last one repeats. A
-        /// relay never scripted answers [`Answer::Silent`].
-        pub fn answer(&self, target: &str, answers: impl IntoIterator<Item = Answer>) {
-            self.script()
-                .answers
-                .insert(target.to_owned(), answers.into_iter().collect());
-        }
-
-        /// Every call made so far, in order.
-        pub fn calls(&self) -> Vec<Call> {
-            std::mem::take(&mut self.script().calls)
-        }
-
-        /// Makes the NEXT location send wait, after it is recorded, until
-        /// [`Self::release`] lets it answer. A commit's call is not held, and
-        /// neither is a location send after that one: a send that should
-        /// never have been made is then seen in the calls, not in a test
-        /// that never ends.
-        pub fn park_next_location(&self) {
-            self.script().locations_to_park += 1;
-        }
-
-        /// How many location sends have been made and not yet taken by
-        /// [`Self::location_calls`].
-        pub fn location_call_count(&self) -> usize {
-            self.script().location_calls.len()
-        }
-
-        /// Scripts what every later location send is answered.
-        pub fn answer_locations(&self, answer: LocationAnswer) {
-            self.script().location_answer = answer;
-        }
-
-        /// Every location send made so far, in order.
-        pub fn location_calls(&self) -> Vec<LocationCall> {
-            std::mem::take(&mut self.script().location_calls)
-        }
-
-        /// How many calls have been made and not yet taken by [`Self::calls`].
-        pub fn call_count(&self) -> usize {
-            self.script().calls.len()
-        }
-
-        /// The most calls that were ever under way at once for one event to
-        /// one relay.
-        pub fn most_at_once(&self) -> usize {
-            self.script().most_at_once
-        }
-
-        /// Makes every later call wait, after it is recorded, until
-        /// [`Self::release`] lets it answer.
-        pub fn park(&self) {
-            self.script().parking = true;
-        }
-
-        /// Stops parking and lets every waiting call answer.
-        pub fn unpark(&self) {
-            self.script().parking = false;
-            self.released.add_permits(Semaphore::MAX_PERMITS / 2);
-        }
-
-        /// Waits until one more call is parked.
-        pub async fn parked(&self) {
-            self.parked
-                .acquire()
-                .await
-                .unwrap_or_else(|_| unreachable!("the semaphore is never closed"))
-                .forget();
-        }
-
-        /// Lets `calls` parked calls answer.
-        pub fn release(&self, calls: usize) {
-            self.released.add_permits(calls);
-        }
-
-        fn next_answer(&self, target: &str) -> Answer {
-            let mut script = self.script();
-            let answer = script.answers.get_mut(target).and_then(|queue| {
-                if queue.len() > 1 {
-                    queue.pop_front()
-                } else {
-                    queue.front().copied()
-                }
-            });
-            drop(script);
-            answer.unwrap_or(Answer::Silent)
-        }
-    }
-
-    fn failed(
-        target: &str,
-        kind: TransportEndpointFailureKind,
-        category: Option<TransportEndpointRejectionCategory>,
-    ) -> FanoutTargetOutcome {
-        FanoutTargetOutcome::Failed(FanoutEndpointFailure::new(TransportEndpointFailure {
-            endpoint: TransportEndpoint(target.to_owned()),
-            reason: "scripted".to_owned(),
-            kind,
-            rejection_category: category,
-        }))
-    }
-
-    /// A clock that reads one instant, ms since the Unix epoch.
-    pub struct FixedClock(pub u64);
-
-    impl super::FanoutClock for FixedClock {
-        fn now_ms(&self) -> u64 {
-            self.0
-        }
-    }
-
-    /// A transport, and a publisher of what has no record, on which every
-    /// relay accepts: what each was handed is kept, in order. How a test
-    /// lands a change.
-    #[derive(Default)]
-    pub struct Accepting {
-        sent: Mutex<Vec<nostr::prelude::Event>>,
-        handed: Mutex<Vec<nostr::prelude::Event>>,
-    }
-
-    impl Accepting {
-        /// Each event sent under a record, once, in the order first sent.
-        pub fn sent(&self) -> Vec<nostr::prelude::Event> {
-            self.sent
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clone()
-        }
-
-        /// What was published with no record — a Welcome, a proposal — in
-        /// order.
-        pub fn handed(&self) -> Vec<nostr::prelude::Event> {
-            self.handed
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clone()
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl FanoutSend for Accepting {
-        async fn take(&self, _target: &str) -> Option<Taken> {
-            Some(Taken::nothing())
-        }
-
-        async fn publish(
-            &self,
-            _target: &str,
-            message: &TransportMessage,
-            _taken: Taken,
-        ) -> FanoutTargetOutcome {
-            if let Ok(event) =
-                <nostr::prelude::Event as nostr::JsonUtil>::from_json(&message.payload)
-            {
-                let mut sent = self.sent.lock().unwrap_or_else(PoisonError::into_inner);
-                if !sent.iter().any(|kept| kept.id == event.id) {
-                    sent.push(event);
-                }
-            }
-            FanoutTargetOutcome::Accepted
-        }
-
-        async fn publish_location(
-            &self,
-            event: &nostr::prelude::Event,
-            targets: &[String],
-        ) -> RelayResult<PublishResult> {
-            Ok(PublishResult {
-                event_id: event.id,
-                accepted_by: targets.to_vec(),
-                rejected_by: Vec::new(),
-                failed: Vec::new(),
-            })
-        }
-    }
-
-    impl crate::relay::fanout::UnrecordedPublisher for Accepting {
-        fn publish_unrecorded<'a>(
-            &'a self,
-            event: &'a nostr::prelude::Event,
-            relays: &'a [String],
-        ) -> Pin<Box<dyn Future<Output = Vec<UnrecordedAnswer>> + Send + 'a>> {
-            self.handed
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push(event.clone());
-            Box::pin(async { UnrecordedAnswer::all(relays, true) })
-        }
-
-        fn publish_authenticated<'a>(
-            &'a self,
-            _signer: Arc<Nip42Signer>,
-            _event: &'a nostr::prelude::Event,
-            _relay: &'a str,
-        ) -> Pin<Box<dyn Future<Output = AuthSendOutcome> + Send + 'a>> {
-            not_resent()
-        }
-    }
-
-    /// The answer of a publisher that makes no authenticated resend.
-    #[must_use = "a resend answer that is never awaited decides nothing"]
-    pub fn not_resent<'a>() -> Pin<Box<dyn Future<Output = AuthSendOutcome> + Send + 'a>> {
-        Box::pin(async { AuthSendOutcome::NotSent })
-    }
-
-    /// A transport, and a publisher of what has no record, on which every
-    /// relay refuses — `OK false blocked:`, a proven refusal — and nothing is
-    /// kept.
-    pub struct Refusing;
-
-    #[async_trait::async_trait]
-    impl FanoutSend for Refusing {
-        async fn take(&self, _target: &str) -> Option<Taken> {
-            Some(Taken::nothing())
-        }
-
-        async fn publish(
-            &self,
-            target: &str,
-            _message: &TransportMessage,
-            _taken: Taken,
-        ) -> FanoutTargetOutcome {
-            failed(
-                target,
-                TransportEndpointFailureKind::TerminalRejected,
-                Some(TransportEndpointRejectionCategory::Blocked),
-            )
-        }
-
-        async fn publish_location(
-            &self,
-            _event: &nostr::prelude::Event,
-            _targets: &[String],
-        ) -> RelayResult<PublishResult> {
-            Err(crate::relay::RelayError::AllRelaysFailed)
-        }
-    }
-
-    impl crate::relay::fanout::UnrecordedPublisher for Refusing {
-        fn publish_unrecorded<'a>(
-            &'a self,
-            _event: &'a nostr::prelude::Event,
-            relays: &'a [String],
-        ) -> Pin<Box<dyn Future<Output = Vec<UnrecordedAnswer>> + Send + 'a>> {
-            Box::pin(async { UnrecordedAnswer::all(relays, false) })
-        }
-
-        fn publish_authenticated<'a>(
-            &'a self,
-            _signer: Arc<Nip42Signer>,
-            _event: &'a nostr::prelude::Event,
-            _relay: &'a str,
-        ) -> Pin<Box<dyn Future<Output = AuthSendOutcome> + Send + 'a>> {
-            not_resent()
-        }
-    }
-
-    /// A transport that takes no relay.
-    ///
-    /// The driver begins no attempt, every record stays as it was, and a
-    /// location reaches nobody: what a test seals or reads through when it
-    /// wants a plane's answer and no relay call.
-    pub struct Inert;
-
-    #[async_trait::async_trait]
-    impl FanoutSend for Inert {
-        async fn take(&self, _target: &str) -> Option<Taken> {
-            None
-        }
-
-        async fn publish(
-            &self,
-            target: &str,
-            _message: &TransportMessage,
-            _taken: Taken,
-        ) -> FanoutTargetOutcome {
-            failed(target, TransportEndpointFailureKind::NotExposed, None)
-        }
-
-        async fn publish_location(
-            &self,
-            _event: &nostr::prelude::Event,
-            _targets: &[String],
-        ) -> RelayResult<PublishResult> {
-            Err(crate::relay::RelayError::AllRelaysFailed)
-        }
-    }
-
-    impl crate::relay::fanout::UnrecordedPublisher for Inert {
-        fn publish_unrecorded<'a>(
-            &'a self,
-            _event: &'a nostr::prelude::Event,
-            relays: &'a [String],
-        ) -> Pin<Box<dyn Future<Output = Vec<UnrecordedAnswer>> + Send + 'a>> {
-            Box::pin(async { vec![UnrecordedAnswer::Unanswered; relays.len()] })
-        }
-
-        fn publish_authenticated<'a>(
-            &'a self,
-            _signer: Arc<Nip42Signer>,
-            _event: &'a nostr::prelude::Event,
-            _relay: &'a str,
-        ) -> Pin<Box<dyn Future<Output = AuthSendOutcome> + Send + 'a>> {
-            not_resent()
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl FanoutSend for ScriptedFanout {
-        async fn take(&self, target: &str) -> Option<Taken> {
-            let mut script = self.script();
-            let Some(queue) = script.answers.get_mut(target) else {
-                return Some(Taken::nothing());
-            };
-            if queue.front() != Some(&Answer::Busy) {
-                return Some(Taken::nothing());
-            }
-            if queue.len() > 1 {
-                queue.pop_front();
-            }
-            None
-        }
-
-        async fn publish(
-            &self,
-            target: &str,
-            message: &TransportMessage,
-            _taken: Taken,
-        ) -> FanoutTargetOutcome {
-            use TransportEndpointFailureKind as Class;
-            let event_id =
-                EventId::from_slice(message.id.as_slice()).unwrap_or_else(|_| EventId::all_zeros());
-            let relay =
-                RelayUrl::parse(target).map_or_else(|_| target.to_owned(), |u| u.to_string());
-            let key = (event_id, relay);
-            let parking = {
-                let mut script = self.script();
-                script.calls.push(Call {
-                    target: target.to_owned(),
-                    event_id,
-                    payload: message.payload.clone(),
-                });
-                let under_way = {
-                    let count = script.in_flight.entry(key.clone()).or_insert(0);
-                    *count += 1;
-                    *count
+            Ok((Err(error), _)) => return Err(refusal(&error)),
+            Err(held) => {
+                let held = match held {
+                    LocationHeld::RemovalUnmade => SendHeld::RemovalUnmade,
+                    LocationHeld::Sealing(SealHeld::RemovalUnsent) => SendHeld::StagedWithoutRecord,
+                    LocationHeld::Sealing(SealHeld::StoredInput) => SendHeld::StoredInput,
                 };
-                script.most_at_once = script.most_at_once.max(under_way);
-                script.parking
-            };
-            if parking {
-                self.parked.add_permits(1);
-                if let Ok(permit) = self.released.acquire().await {
-                    permit.forget();
-                }
+                return Ok(outcome(
+                    LocationSeal::Deferred(held),
+                    pass,
+                    rx,
+                    before.clock,
+                ));
             }
-            if let Some(count) = self.script().in_flight.get_mut(&key) {
-                *count -= 1;
-            }
-            match self.next_answer(target) {
-                Answer::Accepted => FanoutTargetOutcome::Accepted,
-                Answer::Refused => failed(
-                    target,
-                    Class::TerminalRejected,
-                    Some(TransportEndpointRejectionCategory::Blocked),
-                ),
-                Answer::Invalid => failed(
-                    target,
-                    Class::TerminalRejected,
-                    Some(TransportEndpointRejectionCategory::Invalid),
-                ),
-                Answer::NotExposed => failed(target, Class::NotExposed, None),
-                Answer::Unreachable => failed(target, Class::RetryableUnavailable, None),
-                Answer::RateLimited => failed(
-                    target,
-                    Class::RetryableUnavailable,
-                    Some(TransportEndpointRejectionCategory::RateLimited),
-                ),
-                // A relay that could not be taken is never called.
-                Answer::Silent | Answer::Busy => failed(target, Class::PossiblyExposed, None),
-            }
-        }
-
-        async fn publish_location(
-            &self,
-            event: &nostr::prelude::Event,
-            targets: &[String],
-        ) -> RelayResult<PublishResult> {
-            let (parking, answer) = {
-                let mut script = self.script();
-                script.location_calls.push(LocationCall {
-                    targets: targets.to_vec(),
-                    event: event.clone(),
-                });
-                let parks = script.locations_to_park > 0;
-                script.locations_to_park = script.locations_to_park.saturating_sub(1);
-                (script.parking || parks, script.location_answer)
-            };
-            if parking {
-                self.parked.add_permits(1);
-                if let Ok(permit) = self.released.acquire().await {
-                    permit.forget();
-                }
-            }
-            match answer {
-                LocationAnswer::Accepted => Ok(PublishResult {
-                    event_id: event.id,
-                    accepted_by: targets.to_vec(),
-                    rejected_by: Vec::new(),
-                    failed: Vec::new(),
-                }),
-                LocationAnswer::Unanswered => Err(crate::relay::RelayError::AllRelaysFailed),
-                LocationAnswer::ClockRejected => {
-                    Err(crate::relay::RelayError::DeviceClockRejected {
-                        complaint: crate::relay::DeviceClockComplaint::Ahead,
-                    })
-                }
-            }
-        }
+        };
+        pass.location_accepted = false;
+        self.fold(rx, &effects, &mut pass);
+        let tally = self.host.gate().take_tally();
+        let publish = if pass.location_accepted {
+            LocationPublish::Accepted
+        } else if let Some(complaint) = tally.clock {
+            LocationPublish::Clock(complaint)
+        } else if tally.expired {
+            LocationPublish::Expired
+        } else if tally.refused && !tally.unanswered && !tally.not_sent {
+            LocationPublish::Refused
+        } else {
+            LocationPublish::Unreachable
+        };
+        let seal = LocationSeal::Sealed {
+            event: event.map(Box::new),
+            nostr_group_id: circle,
+            publish,
+        };
+        Ok(outcome(seal, pass, rx, tally.clock.or(before.clock)))
     }
 }
 
-/// A fanout transport behind an address map.
-///
-/// For a rig whose devices each reach a relay at an address of their own
-/// while their circles store the relay's canonical one: each frozen target is
-/// sent to the address `route` gives for it, through `inner` — the product's
-/// transport, so the pool, the classifier and the per-relay gate are
-/// production's. The driver records every answer under the target's frozen
-/// spelling whatever address answered.
-#[cfg(any(test, feature = "test-utils"))]
-pub struct RelayMappedFanout<T> {
-    inner: T,
-    route: Box<dyn Fn(&str) -> String + Send + Sync>,
+/// [`admin_policy`], for the bridge's own tests of what it hands MDK.
+#[cfg(test)]
+pub(crate) fn admin_policy_payload_for_test(admins: &[[u8; 32]]) -> Option<Vec<u8>> {
+    admin_policy(admins)
 }
 
-#[cfg(any(test, feature = "test-utils"))]
-impl<T> RelayMappedFanout<T> {
-    /// `inner`, with every target sent to `route(target)`.
-    pub fn new(inner: T, route: impl Fn(&str) -> String + Send + Sync + 'static) -> Self {
-        Self {
-            inner,
-            route: Box::new(route),
-        }
-    }
+/// Queues a change of `group`'s admin policy to `payload` in MDK's own
+/// outbound queue, as MDK queues a change it cannot make yet.
+#[cfg(test)]
+pub(crate) async fn queue_admin_policy_intent_for_test(
+    host: &SessionHost,
+    group: &GroupId,
+    payload: Vec<u8>,
+) -> cgka_traits::storage::StorageResult<()> {
+    use cgka_traits::storage::{OutboundIntentStorage, QueuedOutboundIntent};
+    use rand::RngCore;
+
+    // Written under the session's lock, as every store write is.
+    let _held = host.reading().await;
+    let mut id = vec![0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut id);
+    host.store()
+        .put_queued_outbound_intent(&QueuedOutboundIntent {
+            id: cgka_traits::types::MessageId::new(id),
+            group_id: group.clone(),
+            intent: SendIntent::UpdateAppComponents {
+                group_id: group.clone(),
+                updates: vec![AppComponentData {
+                    component_id: GROUP_ADMIN_POLICY_COMPONENT_ID,
+                    data: payload,
+                }],
+            },
+            created_at_ms: 0,
+            reissue_attempts: 0,
+        })
 }
 
-#[cfg(any(test, feature = "test-utils"))]
-#[async_trait::async_trait]
-impl<T: FanoutSend> FanoutSend for RelayMappedFanout<T> {
-    async fn take(&self, target: &str) -> Option<Taken> {
-        self.inner.take(&(self.route)(target)).await
-    }
+/// The admin-policy payload of every change MDK holds queued for `group`.
+#[cfg(test)]
+pub(crate) fn queued_admin_policy_payloads_for_test(
+    host: &SessionHost,
+    group: &GroupId,
+) -> cgka_traits::storage::StorageResult<Vec<Vec<u8>>> {
+    use cgka_traits::storage::OutboundIntentStorage;
 
-    async fn publish(
-        &self,
-        target: &str,
-        message: &TransportMessage,
-        taken: Taken,
-    ) -> FanoutTargetOutcome {
-        self.inner
-            .publish(&(self.route)(target), message, taken)
-            .await
-    }
-
-    async fn publish_location(
-        &self,
-        event: &nostr::prelude::Event,
-        targets: &[String],
-    ) -> RelayResult<PublishResult> {
-        let routed: Vec<String> = targets.iter().map(|target| (self.route)(target)).collect();
-        self.inner.publish_location(event, &routed).await
-    }
-}
-
-/// Forgets that `id` has a stored fanout row, as a new process has before its
-/// session opens.
-#[cfg(any(test, feature = "test-utils"))]
-pub fn disown_for_test(id: &EventId) {
-    OWNED
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .remove(id.as_bytes().as_slice());
+    Ok(host
+        .store()
+        .list_queued_outbound_intents(group)?
+        .into_iter()
+        .filter_map(|queued| match queued.intent {
+            SendIntent::UpdateAppComponents { updates, .. } => Some(updates),
+            _ => None,
+        })
+        .flatten()
+        .filter(|update| update.component_id == GROUP_ADMIN_POLICY_COMPONENT_ID)
+        .map(|update| update.data)
+        .collect())
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
 
-    use cgka_traits::engine_state::PendingStateRef;
-    use cgka_traits::transport::TransportEnvelope;
-    use cgka_traits::{
-        GroupId, MemberId, TransportEndpointReceipt, TransportPublishFailure,
-        TransportPublishRequest, TransportPublishTarget,
-    };
-    use tokio::sync::broadcast;
-    use transport_nostr_adapter::{NostrPublishOutcome, NostrSubscription};
+    use cgka_traits::app_event::{MarmotAppEvent, MARMOT_APP_EVENT_KIND_CHAT};
+    use cgka_traits::storage::OutboundFanoutStorage;
+    use cgka_traits::{EventSizeClass, OversizedArtifact, SystemWallClock};
+    use nostr::event::FinalizeEvent;
+    use nostr::prelude::{EventId, Kind};
 
     use super::*;
+    use crate::nostr::mls::host_tests::{
+        a_circle_bob_joined, a_peer_commit, found, found_at, Beside, Clocks, HandUptime, Moved,
+        Party, CIRCLE,
+    };
+    use crate::nostr::mls::storage::{
+        set_engine_write_fault_for_test, set_table_read_fault_for_test, EngineWrite, StorageConfig,
+    };
+    use crate::nostr::mls::types::{EpochId, ProtocolProfile};
+    use crate::nostr::mls::{unmade_removal_members, Unnoted, DEFERRED_PEEL_DRAIN_BUDGET};
+    use crate::relay::runtime_transport::BackgroundSends;
+    use crate::relay::scripted_relay::{ScriptedRelay, Verdict};
 
-    /// The recovery read's order, exhaustively over its facts: the cause
-    /// whose remedy comes first wins, and nothing holds a healthy circle.
+    /// Haven's rows for one circle, kept in memory.
+    struct Rows {
+        leave: Mutex<Option<u64>>,
+        ended: Mutex<usize>,
+        /// What the rows hold of routing ids; `None` reads as unread.
+        claims: Mutex<Option<Vec<RoutingClaim>>>,
+    }
+
+    impl Rows {
+        /// The rows now hold `claims`, each a routing id and its circle;
+        /// `None`, they cannot be read.
+        fn claim(&self, claims: Option<&[([u8; 32], &GroupId)]>) {
+            *self.claims.lock().expect("rows") = claims.map(|claims| {
+                claims
+                    .iter()
+                    .map(|(routing_id, group_id)| RoutingClaim {
+                        group_id: (*group_id).clone(),
+                        routing_id: *routing_id,
+                    })
+                    .collect()
+            });
+        }
+    }
+
+    impl Default for Rows {
+        fn default() -> Self {
+            Self {
+                leave: Mutex::default(),
+                ended: Mutex::default(),
+                claims: Mutex::new(Some(Vec::new())),
+            }
+        }
+    }
+
+    impl CircleRows for Rows {
+        fn persist(&self, _events: &[GroupEvent]) -> Vec<LocationMessageResult> {
+            Vec::new()
+        }
+
+        fn leave_asked_at(&self, _group: &GroupId) -> Result<Option<u64>, RowsUnread> {
+            Ok(*self.leave.lock().expect("rows"))
+        }
+
+        fn mark_leave(&self, _group: &GroupId, at_ms: u64) -> Result<(), RowsUnread> {
+            self.leave.lock().expect("rows").get_or_insert(at_ms);
+            Ok(())
+        }
+
+        fn end_leave(&self, _group: &GroupId) -> Result<(), RowsUnread> {
+            *self.leave.lock().expect("rows") = None;
+            *self.ended.lock().expect("rows") += 1;
+            Ok(())
+        }
+
+        fn routing_claims(&self) -> Result<Vec<RoutingClaim>, RowsUnread> {
+            self.claims.lock().expect("rows").clone().ok_or(RowsUnread)
+        }
+    }
+
+    fn a_state() -> ReceiveState {
+        ReceiveState::new(
+            Arc::new(SystemWallClock),
+            Arc::new(marmot_session::SystemMonotonicClock::default()),
+        )
+    }
+
+    fn publishing<'a>(party: &'a Party, state: &'a ReceiveState, rows: &'a Rows) -> Publishing<'a> {
+        Publishing {
+            host: &party.host,
+            state,
+            circles: rows,
+        }
+    }
+
+    fn endpoints(relays: &[&ScriptedRelay]) -> Vec<TransportEndpoint> {
+        relays
+            .iter()
+            .map(|relay| TransportEndpoint(relay.url().to_owned()))
+            .collect()
+    }
+
+    /// The `KeyPackage` `party` published, its inbox on `relay`, named by
+    /// its event. Published to a relay of its own, so the inbox holds only
+    /// what is sent to it.
+    async fn key_package(party: &Party, relay: &ScriptedRelay) -> KeyPackage {
+        let published_to = ScriptedRelay::start();
+        party
+            .host
+            .routing()
+            .set_own(endpoints(&[relay]), endpoints(&[&published_to]));
+        let mut drive = party.host.drive().await.expect("a hold");
+        let _pass = crate::nostr::mls::ready_to_publish(&drive);
+        let minted = drive
+            .publish_fresh_key_package()
+            .await
+            .unwrap_or_else(|_| panic!("a KeyPackage is minted"));
+        let published_in = drive
+            .key_package_maintenance_status()
+            .ok()
+            .flatten()
+            .and_then(|status| status.authored_event_id)
+            .expect("the event the KeyPackage was published in");
+        drop(drive);
+        KeyPackage::with_source_event_id(minted.bytes, published_in)
+            .with_protocol_profile(ProtocolProfile::Current)
+    }
+
+    /// Alice's circle on `relay` with Bob in it from its founding, his
+    /// Welcome sent to `inbox`.
+    async fn with_bob(
+        alice: &Party,
+        bob: &Party,
+        relay: &ScriptedRelay,
+        inbox: &ScriptedRelay,
+    ) -> GroupId {
+        let invited = key_package(bob, inbox).await;
+        alice
+            .host
+            .routing()
+            .set_inbox(bob.id(), endpoints(&[inbox]));
+        found(alice, &[relay], vec![invited]).await
+    }
+
+    fn a_fix(sender: &Party) -> Vec<u8> {
+        MarmotAppEvent::new(
+            sender.hex(),
+            cgka_traits::WallClock::now(&SystemWallClock).0,
+            MARMOT_APP_EVENT_KIND_CHAT,
+            vec![],
+            "a fix".to_owned(),
+        )
+        .encode()
+        .expect("a payload")
+    }
+
+    fn listed(rx: &Receive<'_>, group: &GroupId, member: &MemberId) -> bool {
+        rx.members(group)
+            .unwrap_or_else(|_| panic!("the roster is read"))
+            .iter()
+            .any(|listed| listed.id == *member)
+    }
+
+    fn epoch(rx: &Receive<'_>, group: &GroupId) -> u64 {
+        rx.group_record(group)
+            .unwrap_or_else(|_| panic!("the record is read"))
+            .epoch
+            .0
+    }
+
+    /// A drive that may make no change: a background hold not permitted to.
+    async fn finish_only(party: &Party) -> Drive<'_> {
+        party
+            .host
+            .drive_background(BackgroundSends {
+                permitted: false,
+                window: None,
+                epoch: party.latch.epoch(),
+            })
+            .await
+            .unwrap_or_else(|_| panic!("a hold"))
+    }
+
+    fn sealed(
+        outcome: SealOutcome,
+    ) -> (
+        Option<Box<nostr::prelude::Event>>,
+        [u8; 32],
+        LocationPublish,
+    ) {
+        match outcome.seal {
+            LocationSeal::Sealed {
+                event,
+                nostr_group_id,
+                publish,
+            } => (event, nostr_group_id, publish),
+            LocationSeal::Deferred(held) => panic!("held by {held:?}"),
+        }
+    }
+
+    fn deferred(outcome: &SealOutcome) -> Option<SendHeld> {
+        match outcome.seal {
+            LocationSeal::Deferred(held) => Some(held),
+            LocationSeal::Sealed { .. } => None,
+        }
+    }
+
+    // ── The order of causes ──────────────────────────────────────────────────
+
+    fn nothing_holds() -> RecoveryFacts {
+        RecoveryFacts {
+            disbanded: false,
+            reinitialized: false,
+            removed: false,
+            unrecoverable: false,
+            quarantined: false,
+            stalled: false,
+            relays_require_auth: false,
+            held: SendHeld::Nothing,
+        }
+    }
+
+    /// Both facts' causes at once.
+    fn merged(a: RecoveryFacts, b: RecoveryFacts) -> RecoveryFacts {
+        RecoveryFacts {
+            disbanded: a.disbanded || b.disbanded,
+            reinitialized: a.reinitialized || b.reinitialized,
+            removed: a.removed || b.removed,
+            unrecoverable: a.unrecoverable || b.unrecoverable,
+            quarantined: a.quarantined || b.quarantined,
+            stalled: a.stalled || b.stalled,
+            relays_require_auth: a.relays_require_auth || b.relays_require_auth,
+            held: if a.held == SendHeld::Nothing {
+                b.held
+            } else {
+                a.held
+            },
+        }
+    }
+
+    #[test]
+    fn each_cause_alone_is_the_one_named() {
+        let base = nothing_holds();
+        assert_eq!(worst_recovery(base), None);
+        // Each fact, alone, is the cause it names.
+        let alone = [
+            (
+                RecoveryFacts {
+                    disbanded: true,
+                    ..base
+                },
+                RecoveryCause::Disbanded,
+            ),
+            (
+                RecoveryFacts {
+                    reinitialized: true,
+                    ..base
+                },
+                RecoveryCause::Reinitialized,
+            ),
+            (
+                RecoveryFacts {
+                    removed: true,
+                    ..base
+                },
+                RecoveryCause::Removed,
+            ),
+            (
+                RecoveryFacts {
+                    unrecoverable: true,
+                    ..base
+                },
+                RecoveryCause::Unrecoverable,
+            ),
+            (
+                RecoveryFacts {
+                    quarantined: true,
+                    ..base
+                },
+                RecoveryCause::Quarantined,
+            ),
+            (
+                RecoveryFacts {
+                    stalled: true,
+                    ..base
+                },
+                RecoveryCause::Stalled,
+            ),
+            (
+                RecoveryFacts {
+                    relays_require_auth: true,
+                    ..base
+                },
+                RecoveryCause::RelaysRequireAuth,
+            ),
+        ];
+        for (facts, cause) in alone {
+            assert_eq!(worst_recovery(facts), Some(cause));
+        }
+        let held = [
+            (SendHeld::Disbanded, Some(RecoveryCause::Disbanded)),
+            (
+                SendHeld::RoutingCollision,
+                Some(RecoveryCause::RoutingCollision),
+            ),
+            (SendHeld::Leaving, Some(RecoveryCause::Leaving)),
+            (SendHeld::RemovalUnmade, Some(RecoveryCause::RemovalUnmade)),
+            (SendHeld::DepartureDue, Some(RecoveryCause::DepartureDue)),
+            (
+                SendHeld::AwaitsForeground,
+                Some(RecoveryCause::AwaitsForeground),
+            ),
+            (
+                SendHeld::AwaitingRelays,
+                Some(RecoveryCause::AwaitingRelays),
+            ),
+            (SendHeld::Acknowledged, Some(RecoveryCause::Acknowledged)),
+            (
+                SendHeld::StagedWithoutRecord,
+                Some(RecoveryCause::StagedWithoutRecord),
+            ),
+            (SendHeld::StoredInput, Some(RecoveryCause::StoredInput)),
+            (SendHeld::Nothing, None),
+        ];
+        for (held, cause) in held {
+            assert_eq!(worst_recovery(RecoveryFacts { held, ..base }), cause);
+        }
+    }
+
     #[test]
     fn circle_recovery_names_the_worst_cause_first() {
-        use super::{worst_recovery, RecoveryCause as C, RecoveryFacts, SendHeld as H};
-        let helds = [
-            H::AwaitingRelays,
-            H::Acknowledged,
-            H::StagedWithoutRecord,
-            H::DepartureDue,
-            H::AwaitsForeground,
-            H::RemovalUnmade,
-            H::Leaving,
-            H::Disbanded,
-            H::RoutingCollision,
-            H::StoredInput,
-            H::Nothing,
-        ];
-        // The order the user is told in, worst first.
-        let order = [
-            C::Disbanded,
-            C::Removed,
-            C::Unrecoverable,
-            C::Quarantined,
-            C::RoutingCollision,
-            C::Leaving,
-            C::Stalled,
-            C::RemovalUnmade,
-            C::DepartureDue,
-            C::AwaitsForeground,
-            C::AwaitingRelays,
-            C::Acknowledged,
-            C::StagedWithoutRecord,
-            C::StoredInput,
-        ];
-        let rank = |cause: C| order.iter().position(|c| *c == cause).expect("ranked");
-        let of_held = |held: H| match held {
-            H::AwaitingRelays => Some(C::AwaitingRelays),
-            H::Acknowledged => Some(C::Acknowledged),
-            H::StagedWithoutRecord => Some(C::StagedWithoutRecord),
-            H::DepartureDue => Some(C::DepartureDue),
-            H::AwaitsForeground => Some(C::AwaitsForeground),
-            H::RemovalUnmade => Some(C::RemovalUnmade),
-            H::Leaving => Some(C::Leaving),
-            H::Disbanded => Some(C::Disbanded),
-            H::RoutingCollision => Some(C::RoutingCollision),
-            H::StoredInput => Some(C::StoredInput),
-            H::Nothing => None,
-        };
-        for bits in 0..32_u8 {
-            for held in helds {
-                let facts = RecoveryFacts {
-                    disbanded: bits & 1 != 0,
-                    unrecoverable: bits & 2 != 0,
-                    quarantined: bits & 4 != 0,
-                    stalled: bits & 8 != 0,
-                    removed: bits & 16 != 0,
-                    held,
-                };
-                // A removal with this device's own leave asked for is that
-                // leave, never a removal to tell the user of.
-                let removed = facts.removed && !matches!(held, H::Leaving);
-                let present: Vec<C> = [
-                    facts.disbanded.then_some(C::Disbanded),
-                    removed.then_some(C::Removed),
-                    facts.unrecoverable.then_some(C::Unrecoverable),
-                    facts.quarantined.then_some(C::Quarantined),
-                    facts.stalled.then_some(C::Stalled),
-                    of_held(held),
-                ]
-                .into_iter()
-                .flatten()
-                .collect();
-                let worst = present.iter().copied().min_by_key(|cause| rank(*cause));
-                assert_eq!(
-                    worst_recovery(facts),
-                    worst,
-                    "facts {bits:05b} with {held:?}"
-                );
-            }
-        }
-        assert_eq!(
-            worst_recovery(RecoveryFacts {
-                disbanded: false,
-                removed: false,
-                unrecoverable: false,
-                quarantined: false,
-                stalled: false,
-                held: H::Nothing,
-            }),
-            None,
-            "nothing holds a healthy circle"
-        );
-    }
-    use crate::nostr::mls::SessionManager;
-    use crate::nostr::KIND_GROUP_MESSAGE;
-    use crate::relay::scripted_relay::{ScriptedRelay, Verdict};
-    use crate::relay::RelayManager;
-    use crate::test_log::capture_log_lines;
-
-    type Answer = Result<NostrPublishOutcome, TransportAdapterError>;
-    type Answering = Box<dyn Fn() -> Answer + Send + Sync>;
-
-    /// A relay client that answers every publish as scripted and records what
-    /// it was asked for.
-    struct Scripted {
-        answer: Answering,
-        asked: Mutex<Vec<(Vec<TransportEndpoint>, usize)>>,
-    }
-
-    impl Scripted {
-        fn answering(answer: impl Fn() -> Answer + Send + Sync + 'static) -> Self {
-            Self {
-                answer: Box::new(answer),
-                asked: Mutex::new(Vec::new()),
-            }
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl NostrRelayClient for Scripted {
-        async fn subscribe(&self, _: NostrSubscription) -> Result<(), TransportAdapterError> {
-            Err(TransportAdapterError::Closed)
-        }
-
-        async fn unsubscribe(&self, _: NostrSubscription) -> Result<(), TransportAdapterError> {
-            Err(TransportAdapterError::Closed)
-        }
-
-        async fn unsubscribe_account(&self, _: &MemberId) -> Result<(), TransportAdapterError> {
-            Err(TransportAdapterError::Closed)
-        }
-
-        async fn publish_event(
-            &self,
-            endpoints: &[TransportEndpoint],
-            _event: &NostrTransportEvent,
-            required_acks: usize,
-        ) -> Answer {
-            self.asked
-                .lock()
-                .expect("asked lock")
-                .push((endpoints.to_vec(), required_acks));
-            (self.answer)()
-        }
-    }
-
-    /// A signed kind-445 event in the shape the engine's are, as the transport
-    /// message a fanout row freezes.
-    /// A clock reading from before any event here was signed, which reads
-    /// each as just signed.
-    const BEFORE_EVERY_SIGNING: u64 = 0;
-
-    fn fanout_message() -> TransportMessage {
-        let event = nostr::prelude::EventBuilder::new(
-            nostr::prelude::Kind::Custom(KIND_GROUP_MESSAGE),
-            "ciphertext",
-        )
-        .tag(nostr::prelude::Tag::parse(["h", &"ab".repeat(32)]).expect("an h tag"))
-        .sign_with_keys(&nostr::prelude::Keys::generate())
-        .expect("sign");
-        SessionManager::event_to_transport_message(&event).expect("a kind-445 event converts")
-    }
-
-    fn id_of(message: &TransportMessage) -> EventId {
-        EventId::from_slice(message.id.as_slice()).expect("a 32-byte event id")
-    }
-
-    fn endpoint(url: &str) -> TransportEndpoint {
-        TransportEndpoint(url.to_string())
-    }
-
-    const RELAY: &str = "wss://relay.example.com";
-
-    fn failure_of(
-        url: &str,
-        kind: TransportEndpointFailureKind,
-        category: Option<TransportEndpointRejectionCategory>,
-    ) -> TransportEndpointFailure {
-        TransportEndpointFailure {
-            endpoint: endpoint(url),
-            reason: "relay rejected event".to_string(),
-            kind,
-            rejection_category: category,
-        }
-    }
-
-    fn failure(url: &str, kind: TransportEndpointFailureKind) -> TransportEndpointFailure {
-        failure_of(url, kind, Some(TransportEndpointRejectionCategory::Blocked))
-    }
-
-    /// A relay client whose every publish ends in `failure` for [`RELAY`].
-    fn failing(
-        kind: TransportEndpointFailureKind,
-        category: Option<TransportEndpointRejectionCategory>,
-    ) -> Scripted {
-        Scripted::answering(move || {
-            Ok(NostrPublishOutcome {
-                message_id: None,
-                accepted: Vec::new(),
-                failed: vec![failure_of(RELAY, kind, category)],
-            })
-        })
-    }
-
-    fn receipt(url: &str) -> TransportEndpointReceipt {
-        TransportEndpointReceipt {
-            endpoint: endpoint(url),
-            accepted_at: None,
-        }
-    }
-
-    /// A relay's notification stream on which it has said `oks`, each an `OK`
-    /// for the event named beside it. The sender is returned because a stream
-    /// whose relay is gone proves nothing.
-    fn heard(
-        oks: &[(EventId, bool)],
-    ) -> (
-        broadcast::Sender<RelayNotification>,
-        Receiver<RelayNotification>,
-    ) {
-        let (said, heard) = broadcast::channel(64);
-        for (id, status) in oks {
-            said.send(RelayNotification::Message {
-                message: RelayMessage::ok(*id, *status, ""),
-            })
-            .unwrap_or_else(|_| panic!("the stream has its listener"));
-        }
-        (said, heard)
-    }
-
-    fn classified(
-        outcome: &FanoutTargetOutcome,
-    ) -> Option<(
-        TransportEndpointFailureKind,
-        Option<TransportEndpointRejectionCategory>,
-    )> {
-        match outcome {
-            FanoutTargetOutcome::Accepted => None,
-            FanoutTargetOutcome::Failed(failure) => {
-                Some((failure.kind(), failure.rejection_category()))
-            }
-        }
-    }
-
-    fn is_unclassified(outcome: &FanoutTargetOutcome) -> bool {
-        classified(outcome) == Some((TransportEndpointFailureKind::PossiblyExposed, None))
-    }
-
-    #[tokio::test]
-    async fn one_relay_and_one_acknowledgement_are_asked_for_per_call() {
-        let client = Scripted::answering(|| Ok(NostrPublishOutcome::default()));
-        let target = endpoint(RELAY);
-        let _ = publish_to_target(
-            &client,
-            &target,
-            &fanout_message(),
-            None,
-            BEFORE_EVERY_SIGNING,
-            None,
-        )
-        .await;
-
-        let asked = client.asked.lock().expect("asked lock").clone();
-        assert!(
-            asked == [(vec![target], 1)],
-            "a fanout publish names its one target and requires its one ack: a \
-             call that names more and misses the quorum loses the receipts it got",
-        );
-    }
-
-    /// MDK's client answers with the relay URL as it parsed it. Another client
-    /// may have written the routing entry with a different spelling of the same
-    /// relay, and the answer still has to be read as that target's.
-    #[tokio::test]
-    async fn mdks_answer_is_read_under_the_callers_own_spelling_of_the_relay() {
-        let target = endpoint("wss://Relay.Example.com:443");
-        let message = fanout_message();
-
-        let accepting = Scripted::answering(|| {
-            Ok(NostrPublishOutcome {
-                message_id: None,
-                accepted: vec![receipt(RELAY)],
-                failed: Vec::new(),
-            })
-        });
-        assert!(
-            matches!(
-                publish_to_target(
-                    &accepting,
-                    &target,
-                    &message,
-                    None,
-                    BEFORE_EVERY_SIGNING,
-                    None
-                )
-                .await,
-                FanoutTargetOutcome::Accepted
-            ),
-            "an acceptance for the same relay under MDK's spelling was not \
-             taken: that commit would stay pending for ever",
-        );
-
-        let refusing = Scripted::answering(|| {
-            Err(TransportAdapterError::PublishEndpoints(
-                TransportPublishFailure::with_endpoint_failures(
-                    "relay rejected event (blocked)",
-                    vec![failure(
-                        RELAY,
-                        TransportEndpointFailureKind::TerminalRejected,
-                    )],
-                ),
-            ))
-        });
-        let id = id_of(&message);
-        let (_said, refusals) = heard(&[(id, false); MDK_ATTEMPTS_PER_CALL]);
-        let refused = publish_to_target(
-            &refusing,
-            &target,
-            &message,
-            Some(refusals),
-            BEFORE_EVERY_SIGNING,
-            None,
-        )
-        .await;
-        assert!(
-            classified(&refused)
-                == Some((
-                    TransportEndpointFailureKind::TerminalRejected,
-                    Some(TransportEndpointRejectionCategory::Blocked)
-                )),
-            "MDK's classification did not come through as it was given",
-        );
-    }
-
-    /// A verdict about some other relay, or about none, proves nothing about
-    /// this one.
-    #[tokio::test]
-    async fn an_answer_that_classifies_some_other_relay_is_possibly_exposed() {
-        const OTHER: &str = "wss://other.example.com";
-        let answers: [(&str, Answering); 4] = [
-            (
-                "an acceptance by another relay",
-                Box::new(|| {
-                    Ok(NostrPublishOutcome {
-                        message_id: None,
-                        accepted: vec![receipt(OTHER)],
-                        failed: Vec::new(),
-                    })
-                }),
-            ),
-            (
-                "another relay's terminal rejection",
-                Box::new(|| {
-                    Ok(NostrPublishOutcome {
-                        message_id: None,
-                        accepted: Vec::new(),
-                        failed: vec![failure(
-                            OTHER,
-                            TransportEndpointFailureKind::TerminalRejected,
-                        )],
-                    })
-                }),
-            ),
-            (
-                "an outcome naming nobody",
-                Box::new(|| Ok(NostrPublishOutcome::default())),
-            ),
-            (
-                "an error carrying another relay's rejection",
-                Box::new(|| {
-                    Err(TransportAdapterError::PublishEndpoints(
-                        TransportPublishFailure::with_endpoint_failures(
-                            "relay rejected event (blocked)",
-                            vec![failure(OTHER, TransportEndpointFailureKind::NotExposed)],
-                        ),
-                    ))
-                }),
-            ),
-        ];
-        for (shape, answer) in answers {
-            let client = Scripted::answering(answer);
-            let outcome = publish_to_target(
-                &client,
-                &endpoint(RELAY),
-                &fanout_message(),
-                None,
-                BEFORE_EVERY_SIGNING,
-                None,
-            )
-            .await;
-            assert!(
-                is_unclassified(&outcome),
-                "{shape} was read as a verdict on a relay it does not name",
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn a_whole_call_error_naming_no_relay_is_possibly_exposed_whatever_it_says() {
-        let errors: [fn() -> TransportAdapterError; 6] = [
-            || TransportAdapterError::Publish("invalid signed event".to_string()),
-            || TransportAdapterError::Subscription("publish: invalid relay endpoint".to_string()),
-            || TransportAdapterError::Closed,
-            || TransportAdapterError::Backend("backend".to_string()),
-            || TransportAdapterError::Other("other".to_string()),
-            || {
-                TransportAdapterError::PublishEndpoints(
-                    TransportPublishFailure::with_endpoint_failures("nothing listed", Vec::new()),
-                )
+        let base = nothing_holds();
+        // Worst first, each over everything after it.
+        let ladder = [
+            RecoveryFacts {
+                disbanded: true,
+                ..base
+            },
+            RecoveryFacts {
+                reinitialized: true,
+                ..base
+            },
+            RecoveryFacts {
+                held: SendHeld::Disbanded,
+                ..base
+            },
+            RecoveryFacts {
+                removed: true,
+                ..base
+            },
+            RecoveryFacts {
+                unrecoverable: true,
+                ..base
+            },
+            RecoveryFacts {
+                quarantined: true,
+                ..base
+            },
+            RecoveryFacts {
+                held: SendHeld::RoutingCollision,
+                ..base
+            },
+            RecoveryFacts {
+                held: SendHeld::Leaving,
+                ..base
+            },
+            RecoveryFacts {
+                stalled: true,
+                ..base
+            },
+            RecoveryFacts {
+                relays_require_auth: true,
+                ..base
+            },
+            RecoveryFacts {
+                held: SendHeld::RemovalUnmade,
+                ..base
             },
         ];
-        for error in errors {
-            let client = Scripted::answering(move || Err(error()));
-            let outcome = publish_to_target(
-                &client,
-                &endpoint(RELAY),
-                &fanout_message(),
-                None,
-                BEFORE_EVERY_SIGNING,
-                None,
-            )
-            .await;
-            assert!(
-                is_unclassified(&outcome),
-                "an error that names no relay was read as a relay's refusal",
-            );
-        }
-    }
-
-    /// `message` with one field of its event replaced, or removed.
-    fn with_field(
-        message: &TransportMessage,
-        name: &str,
-        value: Option<serde_json::Value>,
-    ) -> TransportMessage {
-        let mut event: serde_json::Value =
-            serde_json::from_slice(&message.payload).expect("event json");
-        let fields = event.as_object_mut().expect("an event object");
-        match value {
-            Some(value) => fields.insert(name.to_string(), value),
-            None => fields.remove(name),
-        };
-        let mut changed = message.clone();
-        changed.payload = serde_json::to_vec(&event).expect("event json");
-        changed
-    }
-
-    /// The frozen bytes go to MDK's client as the signed event they are, or
-    /// not at all: MDK's client signs an unsigned event with whatever signer
-    /// the client it holds has. What Haven refuses here never left the device.
-    #[tokio::test]
-    async fn only_a_verifiable_signed_event_is_handed_to_the_relay_client() {
-        let message = fanout_message();
-        let borrowed: serde_json::Value =
-            serde_json::from_slice(&fanout_message().payload).expect("event json");
-        let mut not_json = message.clone();
-        not_json.payload = b"not an event".to_vec();
-        let refused = [
-            ("bytes that are not an event", not_json),
-            ("an unsigned event", with_field(&message, "sig", None)),
-            (
-                "an event under another event's signature",
-                with_field(&message, "sig", Some(borrowed["sig"].clone())),
-            ),
-            (
-                "an event whose content was changed under its id",
-                with_field(&message, "content", Some("other".into())),
-            ),
-        ];
-        for (shape, payload) in refused {
-            let client = Scripted::answering(|| Ok(NostrPublishOutcome::default()));
-            let outcome = publish_to_target(
-                &client,
-                &endpoint(RELAY),
-                &payload,
-                None,
-                BEFORE_EVERY_SIGNING,
-                None,
-            )
-            .await;
-            assert!(
-                classified(&outcome) == Some((TransportEndpointFailureKind::NotExposed, None)),
-                "{shape}: what Haven refused to hand over was not returned as not exposed",
-            );
-            assert!(
-                client.asked.lock().expect("asked lock").is_empty(),
-                "{shape} went to the relay client",
-            );
-        }
-
-        let client = Scripted::answering(|| Ok(NostrPublishOutcome::default()));
-        let _ = publish_to_target(
-            &client,
-            &endpoint(RELAY),
-            &message,
-            None,
-            BEFORE_EVERY_SIGNING,
-            None,
-        )
-        .await;
-        assert!(
-            client.asked.lock().expect("asked lock").len() == 1,
-            "the signed event itself was refused: the check refuses everything",
-        );
-    }
-
-    /// Security Rule 13's "proven non-acceptance", in the one place it is
-    /// decided. MDK's client makes three attempts in a call and reports the
-    /// last; a relay's refusal is returned only when the relay answered every
-    /// one of them `OK false`.
-    #[tokio::test]
-    async fn a_relay_spoken_refusal_is_returned_only_when_every_attempt_was_answered_ok_false() {
-        use TransportEndpointFailureKind::{
-            PossiblyExposed, RetryableUnavailable, TerminalRejected,
-        };
-        use TransportEndpointRejectionCategory::{Blocked, RateLimited};
-        let message = fanout_message();
-        let (id, other) = (id_of(&message), id_of(&fanout_message()));
-        let spoken = [
-            (TerminalRejected, Blocked),
-            (RetryableUnavailable, RateLimited),
-        ];
-
-        for (kind, category) in spoken {
-            let client = failing(kind, Some(category));
-            let run = |oks: Vec<(EventId, bool)>| {
-                let (client, message) = (&client, &message);
-                async move {
-                    let (_said, stream) = heard(&oks);
-                    classified(
-                        &publish_to_target(
-                            client,
-                            &endpoint(RELAY),
-                            message,
-                            Some(stream),
-                            BEFORE_EVERY_SIGNING,
-                            None,
-                        )
-                        .await,
-                    )
-                }
-            };
-
-            assert!(
-                run(vec![(id, false); 3]).await == Some((kind, Some(category))),
-                "three attempts, three refusals: the relay's answer was not returned",
-            );
-            let unproven = [
-                ("one attempt went unanswered", vec![(id, false); 2]),
-                ("no attempt was answered", Vec::new()),
-                ("more answers than attempts", vec![(id, false); 4]),
-                (
-                    "one of three answers names another event",
-                    vec![(id, false), (other, false), (id, false)],
-                ),
-            ];
-            for (shape, oks) in unproven {
-                assert!(
-                    run(oks).await == Some((PossiblyExposed, Some(category))),
-                    "{shape}, and the relay's refusal was still returned as proven",
-                );
-            }
-
-            // No stream at all: the relay was not in the pool.
-            let unheard = publish_to_target(
-                &client,
-                &endpoint(RELAY),
-                &message,
-                None,
-                BEFORE_EVERY_SIGNING,
-                None,
-            )
-            .await;
-            assert!(
-                classified(&unheard) == Some((PossiblyExposed, Some(category))),
-                "a refusal nobody listened for was returned as proven",
-            );
-
-            // A stream that dropped a frame: three refusals are still there to
-            // count, and what was dropped may be what answered — or did not
-            // answer — an attempt. (The channel holds four; five were said.)
-            let (said, lagged) = broadcast::channel(4);
-            for named in [other, other, id, id, id] {
-                said.send(RelayNotification::Message {
-                    message: RelayMessage::ok(named, false, ""),
-                })
-                .unwrap_or_else(|_| panic!("the stream has its listener"));
-            }
-            let outcome = publish_to_target(
-                &client,
-                &endpoint(RELAY),
-                &message,
-                Some(lagged),
-                BEFORE_EVERY_SIGNING,
-                None,
-            )
-            .await;
-            assert!(
-                classified(&outcome) == Some((PossiblyExposed, Some(category))),
-                "a count taken from a stream that dropped frames was believed",
-            );
-
-            // A stream whose relay is gone.
-            let (said, closed) = heard(&[(id, false); 3]);
-            drop(said);
-            let outcome = publish_to_target(
-                &client,
-                &endpoint(RELAY),
-                &message,
-                Some(closed),
-                BEFORE_EVERY_SIGNING,
-                None,
-            )
-            .await;
-            assert!(
-                classified(&outcome) == Some((PossiblyExposed, Some(category))),
-                "a count taken from a relay that is no longer there was believed",
-            );
-        }
-    }
-
-    // ── The driver's rule ────────────────────────────────────────────────────
-
-    /// [`staged_fanout`] for another commit.
-    fn other_fanout(targets: &[&str]) -> OutboundFanout {
-        let mut message = fanout_message();
-        message.id = MessageId::new(vec![9; 32]);
-        fanout_of(message, targets)
-    }
-
-    /// A commit's fanout frozen for `targets`, nothing attempted.
-    fn staged_fanout(targets: &[&str]) -> OutboundFanout {
-        fanout_of(fanout_message(), targets)
-    }
-
-    fn fanout_of(message: TransportMessage, targets: &[&str]) -> OutboundFanout {
-        let group = GroupId::new(vec![7; 16]);
-        let TransportEnvelope::GroupMessage { transport_group_id } = message.envelope.clone()
-        else {
-            panic!("a kind-445 event is a group message");
-        };
-        OutboundFanout::stage(
-            TransportPublishRequest {
-                account_id: MemberId::new(vec![1; 32]),
-                message,
-                target: TransportPublishTarget::Group {
-                    group_id: group.clone(),
-                    transport_group_id,
-                    endpoints: targets.iter().map(|target| endpoint(target)).collect(),
-                },
-                required_acks: 1,
-            },
-            Some(PendingStateRef::new(1)),
-            Some(group),
-            0,
-        )
-        .expect("a commit's fanout stages")
-    }
-
-    /// Records `answers`, one per target, as the driver does.
-    fn answered(
-        targets: &[&str],
-        answers: &[Option<TransportEndpointFailureKind>],
-    ) -> OutboundFanout {
-        let mut fanout = staged_fanout(targets);
-        for (index, answer) in answers.iter().enumerate() {
-            fanout.mark_attempt_started(index).expect("attempt");
-            let attempt = Attempt {
-                spellings: vec![index],
-            };
-            let answer = answer.map_or(FanoutTargetOutcome::Accepted, |kind| {
-                failed_as(
-                    &endpoint(targets[index]),
-                    failure_of(targets[index], kind, None),
-                )
-            });
-            record(&mut fanout, &attempt, answer).expect("the answer is recorded");
-        }
-        fanout
-    }
-
-    const SECOND: &str = "wss://second.example.com";
-
-    /// A record with `id`'s message, frozen for `RELAY`, whose one target was
-    /// called at each of `at` and never answered.
-    fn unanswered(id: u8, at: &[u64]) -> OutboundFanout {
-        let mut message = fanout_message();
-        message.id = MessageId::new(vec![id; 32]);
-        let mut fanout = fanout_of(message, &[RELAY]);
-        for began in at {
-            fanout.mark_attempt_started_at(0, *began).expect("attempt");
-            let attempt = Attempt { spellings: vec![0] };
-            let silent = failed_as(
-                &endpoint(RELAY),
-                failure_of(RELAY, TransportEndpointFailureKind::PossiblyExposed, None),
-            );
-            record(&mut fanout, &attempt, silent).expect("recorded");
-        }
-        fanout
-    }
-
-    /// A stored attempt that lies ahead of a clock stepped back is read by
-    /// nobody. The record it is on is due once and stamped again; a record
-    /// that is never stamped again — one kept after it ended — must not make
-    /// every other record owing that relay due on every drive for the size of
-    /// the step. A drive a minute for three hours calls the relay exactly as
-    /// often with such a record beside it as without.
-    #[test]
-    fn a_stamp_ahead_of_a_stepped_back_clock_makes_no_other_record_due() {
-        const NOW: u64 = 100 * RETRY_MAX_MS;
-        let relay = relay_url(RELAY);
-        // Stamped three hours ahead of the clock as it now reads.
-        let kept = applied(unanswered(8, &[NOW + 3 * RETRY_MAX_MS]));
-        let waiting = unanswered(9, &[NOW - 10_000]);
-        assert_eq!(
-            relay_due(&[kept.clone(), waiting.clone()], &waiting, &relay, NOW),
-            relay_due(std::slice::from_ref(&waiting), &waiting, &relay, NOW),
-            "a stamp ahead of the clock decided when another record's relay is due",
-        );
-
-        let calls_in_three_hours = |beside: Option<&OutboundFanout>| {
-            let mut waiting = waiting.clone();
-            let mut calls = 0;
-            for minute in 0..180 {
-                let now_ms = NOW + minute * 60_000;
-                let all: Vec<OutboundFanout> = beside
-                    .into_iter()
-                    .cloned()
-                    .chain([waiting.clone()])
-                    .collect();
-                if due_attempts(&all, &waiting, now_ms).0.is_empty() {
+        for (at, worse) in ladder.iter().enumerate() {
+            for better in &ladder[at + 1..] {
+                // A held cause cannot sit beside another held cause.
+                if worse.held != SendHeld::Nothing && better.held != SendHeld::Nothing {
                     continue;
                 }
-                calls += 1;
-                waiting.mark_attempt_started_at(0, now_ms).expect("attempt");
-                let attempt = Attempt { spellings: vec![0] };
-                let silent = failed_as(
-                    &endpoint(RELAY),
-                    failure_of(RELAY, TransportEndpointFailureKind::PossiblyExposed, None),
-                );
-                record(&mut waiting, &attempt, silent).expect("recorded");
-            }
-            calls
-        };
-        let alone = calls_in_three_hours(None);
-        assert!(alone <= 9, "premise: the schedule itself, {alone} calls");
-        assert_eq!(calls_in_three_hours(Some(&kept)), alone);
-    }
-
-    /// What failed at a relay before it last took an event is over. A record
-    /// kept long after it ended, with many unanswered calls to a relay that
-    /// has since acknowledged another commit, does not put that relay at the
-    /// longest wait when one new commit then fails there once.
-    #[test]
-    fn what_failed_before_a_relays_last_acknowledgement_does_not_lengthen_its_wait() {
-        let relay = relay_url(RELAY);
-        let stamps: Vec<u64> = (1..=11).map(|call| call * 10).collect();
-        let kept = applied(unanswered(7, &stamps));
-        let mut taken = unanswered(8, &[]);
-        taken.mark_attempt_started_at(0, 2_000).expect("attempt");
-        let attempt = Attempt { spellings: vec![0] };
-        record(&mut taken, &attempt, FanoutTargetOutcome::Accepted).expect("recorded");
-        let fresh = unanswered(9, &[3_000]);
-
-        assert_eq!(
-            relay_due(
-                &[kept.clone(), taken.clone(), fresh.clone()],
-                &fresh,
-                &relay,
-                3_000
-            ),
-            RelayDue::At(3_000 + AMBIGUOUS_RETRY_BASE_MS),
-            "calls that failed before the relay's last acknowledgement were counted \
-             against it",
-        );
-        // And the kept record's own relay is not waited for at all.
-        assert_eq!(
-            relay_due(&[kept.clone(), taken], &kept, &relay, 3_000),
-            RelayDue::Now
-        );
-        // Premise: without the acknowledgement between them, they do count.
-        let RelayDue::At(at) = relay_due(&[kept, fresh.clone()], &fresh, &relay, 3_000) else {
-            panic!("an unanswered relay is waited for");
-        };
-        assert!(at > 3_000 + AMBIGUOUS_RETRY_BASE_MS);
-    }
-
-    /// Security Rule 13, over every pair of answers two relays can give.
-    #[test]
-    fn a_commit_is_confirmed_on_an_acknowledgement_and_rolled_back_only_on_proof() {
-        use TransportEndpointFailureKind::{
-            NotExposed, PossiblyExposed, RetryableUnavailable, TerminalRejected,
-        };
-        let answers = [
-            None,
-            Some(TerminalRejected),
-            Some(NotExposed),
-            Some(PossiblyExposed),
-            Some(RetryableUnavailable),
-        ];
-        let proves_refusal = |answer: Option<TransportEndpointFailureKind>| {
-            matches!(answer, Some(TerminalRejected | NotExposed))
-        };
-        for one in answers {
-            for two in answers {
-                let expected = if one.is_none() || two.is_none() {
-                    Decision::Confirm
-                } else if proves_refusal(one) && proves_refusal(two) {
-                    Decision::RollBack
-                } else {
-                    Decision::Leave
-                };
+                // A removal this device asked for is its leave.
+                if (better.removed && worse.held == SendHeld::Leaving)
+                    || (worse.removed && better.held == SendHeld::Leaving)
+                {
+                    continue;
+                }
                 assert_eq!(
-                    decide(&answered(&[RELAY, SECOND], &[one, two]), DriveMode::Full),
-                    expected,
-                    "for the answers {one:?} and {two:?}",
+                    worst_recovery(merged(*worse, *better)),
+                    worst_recovery(*worse),
+                    "cause {at} was outranked"
                 );
             }
         }
-        // Nothing attempted yet, and one relay still to answer.
+        // A removal this device asked for is its leave.
         assert_eq!(
-            decide(&staged_fanout(&[RELAY, SECOND]), DriveMode::Full),
-            Decision::Leave
+            worst_recovery(RecoveryFacts {
+                removed: true,
+                held: SendHeld::Leaving,
+                ..base
+            }),
+            Some(RecoveryCause::Leaving)
         );
-        assert_eq!(
-            decide(
-                &answered(&[RELAY, SECOND], &[Some(TerminalRejected)]),
-                DriveMode::Full
-            ),
-            Decision::Leave,
-            "a relay that has not answered has not refused",
-        );
-        // A record frozen for no relay proves nothing about its commit: it
-        // is the trial an open wrote for a removal that may already be on a
-        // relay, and is never rolled back.
-        assert_eq!(
-            decide(&staged_fanout(&[]), DriveMode::Full),
-            Decision::Leave
-        );
-    }
-
-    // ── When a fanout ends ───────────────────────────────────────────────────
-
-    /// A confirmed copy of `fanout`.
-    fn applied(mut fanout: OutboundFanout) -> OutboundFanout {
-        fanout.mark_mls_confirmed().expect("a pending commit");
-        fanout
-    }
-
-    /// The frozen count is met by DISTINCT relays: two spellings of one relay
-    /// that both took the commit are one acknowledgement.
-    #[test]
-    fn two_spellings_of_one_relay_are_one_acknowledgement() {
-        let spelled_twice = "wss://Relay.Example.com:443";
-        let one_relay = answered(&[RELAY, spelled_twice, SECOND], &[None, None]);
-        assert_eq!(one_relay.outcome().accepted_targets, 2);
-        assert_eq!(accepted_relays(&one_relay), 1);
-        let two_relays = answered(&[RELAY, spelled_twice, SECOND], &[None, None, None]);
-        assert_eq!(accepted_relays(&two_relays), 2);
-        assert_eq!(accepted_relays(&staged_fanout(&[RELAY])), 0);
-    }
-
-    /// An applied commit's record ends when nothing is left to retry, when
-    /// its frozen count of distinct relays hold the commit, or at the bound —
-    /// and in none of those cases while a relay has yet to answer one attempt.
-    #[test]
-    fn an_applied_commits_record_ends_by_count_or_bound_and_never_before_each_relay_was_asked() {
-        use TransportEndpointFailureKind::{RetryableUnavailable, TerminalRejected};
-        let now = 1_000;
-        // The frozen count (here one) is met, a relay still failing.
-        let met = applied(answered(
-            &[RELAY, SECOND],
-            &[None, Some(RetryableUnavailable)],
-        ));
-        assert!(finished(&met, now));
-        // Not met, a relay still to retry: only the bound ends it.
-        let mut unmet = answered(&[RELAY, SECOND], &[None, Some(RetryableUnavailable)]);
-        let request = serde_json::to_value(&unmet).expect("the record serializes");
-        let mut request = request;
-        request["request"]["required_acks"] = serde_json::json!(2);
-        unmet = serde_json::from_value(request).expect("the record deserializes");
-        let unmet = applied(unmet);
-        assert!(!finished(&unmet, now));
-        assert!(!finished(&unmet, FANOUT_BOUND_MS - 1));
-        assert!(finished(&unmet, FANOUT_BOUND_MS));
-        // Nothing left to retry: ended, though the count is not met.
-        let mut complete =
-            serde_json::to_value(answered(&[RELAY, SECOND], &[None, Some(TerminalRejected)]))
-                .expect("the record serializes");
-        complete["request"]["required_acks"] = serde_json::json!(2);
-        let complete: OutboundFanout =
-            serde_json::from_value(complete).expect("the record deserializes");
-        assert!(finished(&applied(complete), now));
-
-        // Two acknowledgements from two spellings of ONE relay are one: the
-        // count of two is not met, and the relay still failing is retried.
-        let spelled_twice = "wss://Relay.Example.com:443";
-        let mut one_relay = serde_json::to_value(answered(
-            &[RELAY, spelled_twice, SECOND],
-            &[None, None, Some(RetryableUnavailable)],
-        ))
-        .expect("the record serializes");
-        one_relay["request"]["required_acks"] = serde_json::json!(2);
-        let one_relay: OutboundFanout =
-            serde_json::from_value(one_relay).expect("the record deserializes");
-        assert!(!finished(&applied(one_relay), now));
-
-        // A relay never asked keeps the record, met or past its bound.
-        let never_asked = applied(answered(&[RELAY, SECOND], &[None]));
-        assert!(owes_an_attempt(&never_asked));
-        assert!(!finished(&never_asked, now) && !finished(&never_asked, 10 * FANOUT_BOUND_MS));
-        // So does one whose only attempt never returned.
-        let mut cut_off = answered(&[RELAY, SECOND], &[None]);
-        cut_off.mark_attempt_started_at(1, 500).expect("attempt");
-        assert!(record_interrupted(&mut cut_off).expect("recorded"));
-        let cut_off = applied(cut_off);
-        assert!(owes_an_attempt(&cut_off));
-        assert!(!finished(&cut_off, 10 * FANOUT_BOUND_MS));
-        // Once that relay has answered an attempt, it no longer does.
-        let mut asked = cut_off;
-        asked.mark_attempt_started_at(1, 600).expect("attempt");
-        asked
-            .record_target_failure(1, failure(SECOND, RetryableUnavailable))
-            .expect("recorded");
-        assert!(!owes_an_attempt(&asked));
-        assert!(finished(&asked, 10 * FANOUT_BOUND_MS));
-    }
-
-    /// A stored instant far ahead of the clock — the clock was stepped back
-    /// by more than the schedule's longest wait — ends an applied commit's
-    /// record: its age can no longer be known. A smaller difference is an
-    /// ordinary correction and ends nothing.
-    #[test]
-    fn only_a_clock_stepped_back_past_the_longest_wait_ends_an_applied_commits_record() {
-        use TransportEndpointFailureKind::RetryableUnavailable;
-        const STAGED: u64 = 10 * RETRY_MAX_MS;
-        const ATTEMPTED: u64 = STAGED + 10_000;
-        let mut record =
-            serde_json::to_value(staged_fanout(&[RELAY, SECOND])).expect("the record serializes");
-        record["request"]["required_acks"] = serde_json::json!(2);
-        record["created_at_ms"] = serde_json::json!(STAGED);
-        let mut record: OutboundFanout =
-            serde_json::from_value(record).expect("the record deserializes");
-        record
-            .mark_attempt_started_at(0, ATTEMPTED)
-            .expect("attempt");
-        record.mark_target_accepted(0).expect("accepted");
-        record
-            .mark_attempt_started_at(1, ATTEMPTED)
-            .expect("attempt");
-        record
-            .record_target_failure(1, failure(SECOND, RetryableUnavailable))
-            .expect("recorded");
-        let record = applied(record);
-        assert!(!finished(&record, ATTEMPTED) && !finished(&record, ATTEMPTED + 10_000));
-        assert!(
-            !finished(&record, ATTEMPTED - 1) && !finished(&record, ATTEMPTED - RETRY_MAX_MS),
-            "a clock corrected by no more than the longest wait ended a record",
-        );
-        assert!(
-            finished(&record, ATTEMPTED - RETRY_MAX_MS - 1),
-            "an attempt lies further ahead of the clock than any wait",
-        );
-        assert!(
-            !finished(&record, STAGED - RETRY_MAX_MS)
-                || ATTEMPTED - (STAGED - RETRY_MAX_MS) > RETRY_MAX_MS,
-            "premise: the attempt, not the staging, is what lies ahead here",
-        );
-    }
-
-    /// An applied commit's day of retries is counted from the later of its
-    /// staging and the moment the first relay that holds it was sent it.
-    #[test]
-    fn an_applied_commits_bound_runs_from_its_first_acknowledged_attempt() {
-        use TransportEndpointFailureKind::RetryableUnavailable;
-        const ACKED: u64 = 30 * 60 * 60 * 1_000;
-        let mut record =
-            serde_json::to_value(staged_fanout(&[RELAY, SECOND])).expect("the record serializes");
-        record["request"]["required_acks"] = serde_json::json!(2);
-        let mut record: OutboundFanout =
-            serde_json::from_value(record).expect("the record deserializes");
-        record.mark_attempt_started_at(0, ACKED).expect("attempt");
-        record.mark_target_accepted(0).expect("accepted");
-        record.mark_attempt_started_at(1, ACKED).expect("attempt");
-        record
-            .record_target_failure(1, failure(SECOND, RetryableUnavailable))
-            .expect("recorded");
-        let record = applied(record);
-        assert_eq!(
-            record.created_at_ms(),
-            0,
-            "premise: staged thirty hours before"
-        );
-        assert_eq!(retried_since_ms(&record), ACKED);
-        assert!(
-            !finished(&record, ACKED) && !finished(&record, ACKED + FANOUT_BOUND_MS - 1),
-            "a commit first acknowledged after its staging bound ended with one relay holding it",
-        );
-        assert!(finished(&record, ACKED + FANOUT_BOUND_MS));
-        // Nobody has acknowledged it: the staging is all there is to count from.
-        assert_eq!(retried_since_ms(&staged_fanout(&[RELAY])), 0);
-    }
-
-    /// A pending commit is undone at the bound only when nothing was ever
-    /// possibly exposed, every relay still outstanding has answered "could
-    /// not be reached" or "not now", and the clock reads at or past the
-    /// bound — never before it, and never when it reads before the staging.
-    #[test]
-    fn a_pending_commit_is_undone_at_the_bound_only_when_no_relay_was_reached() {
-        use TransportEndpointFailureKind::{
-            PossiblyExposed, RetryableUnavailable, TerminalRejected,
-        };
-        let at = |created: u64, fanout: OutboundFanout| {
-            let mut record = serde_json::to_value(fanout).expect("the record serializes");
-            record["created_at_ms"] = serde_json::json!(created);
-            serde_json::from_value::<OutboundFanout>(record).expect("the record deserializes")
-        };
-        let unreachable = at(
-            10_000,
-            answered(
-                &[RELAY, SECOND],
-                &[Some(RetryableUnavailable), Some(TerminalRejected)],
-            ),
-        );
-        assert!(!unreachable_past_the_bound(
-            &unreachable,
-            10_000 + FANOUT_BOUND_MS - 1
-        ));
-        assert!(unreachable_past_the_bound(
-            &unreachable,
-            10_000 + FANOUT_BOUND_MS
-        ));
-        assert!(
-            !unreachable_past_the_bound(&unreachable, 9_999)
-                && !unreachable_past_the_bound(&at(2 * FANOUT_BOUND_MS, unreachable), 0),
-            "a clock that reads before the staging undid a commit",
-        );
-        // A relay never asked, one that may hold the commit, one that took
-        // it, and a commit already applied: none is undone.
-        for kept in [
-            answered(&[RELAY, SECOND], &[Some(RetryableUnavailable)]),
-            answered(
-                &[RELAY, SECOND],
-                &[Some(RetryableUnavailable), Some(PossiblyExposed)],
-            ),
-            answered(&[RELAY, SECOND], &[Some(RetryableUnavailable), None]),
-            applied(answered(
-                &[RELAY, SECOND],
-                &[Some(RetryableUnavailable), None],
-            )),
-        ] {
-            assert!(!unreachable_past_the_bound(
-                &at(0, kept),
-                10 * FANOUT_BOUND_MS
-            ));
-        }
-        // An attempt that never returned may have been sent.
-        let mut cut_off = answered(&[RELAY], &[]);
-        cut_off.mark_attempt_started_at(0, 5).expect("attempt");
-        record_interrupted(&mut cut_off).expect("recorded");
-        assert!(!unreachable_past_the_bound(
-            &at(0, cut_off),
-            10 * FANOUT_BOUND_MS
-        ));
-        // The exposure FLAG decides, as it does for any rollback: a record
-        // whose statuses read "could not be reached" beside a set flag —
-        // written by another version of the record — is never undone.
-        let mut flagged = serde_json::to_value(answered(&[RELAY], &[Some(RetryableUnavailable)]))
-            .expect("the record serializes");
-        flagged["target_possible_exposure"] = serde_json::json!([true]);
-        let flagged: OutboundFanout =
-            serde_json::from_value(flagged).expect("the record deserializes");
-        assert!(flagged.possible_exposure());
-        assert!(!unreachable_past_the_bound(&flagged, 10 * FANOUT_BOUND_MS));
-    }
-
-    /// The wake a record asks for: its soonest relay across every stored
-    /// record, or its bound where the bound can end it — and none of its own
-    /// for a pending commit a relay may hold once a day has passed.
-    #[test]
-    fn a_record_asks_to_be_woken_only_when_something_can_be_done_for_it() {
-        const LAST_CALL: u64 = FANOUT_BOUND_MS - RETRY_MAX_MS / 2;
-        // Unreachable once at t = 0: due again five seconds later, and the
-        // bound is offered only for a commit that may be undone.
-        let mut unreachable = staged_fanout(&[RELAY]);
-        failed_call(&mut unreachable, RELAY, 0, UNREACHABLE);
-        let all = [unreachable.clone()];
-        assert_eq!(
-            wake_after_ms(&all, &unreachable, 1_000, true),
-            Some(UNAVAILABLE_RETRY_DELAY_MS - 1_000)
-        );
-        let mut waited_out = unreachable.clone();
-        for began in 1..=9 {
-            failed_call(
-                &mut waited_out,
-                RELAY,
-                LAST_CALL - (9 - began) * RETRY_MAX_MS,
-                UNREACHABLE,
-            );
-        }
-        let relay_due_at = LAST_CALL + retry_delay_ms(Backoff::Unreachable, 10, 0);
-        let now = FANOUT_BOUND_MS - 60_000;
-        let all = [waited_out.clone()];
-        assert_eq!(wake_after_ms(&all, &waited_out, now, true), Some(60_000));
-        assert_eq!(
-            wake_after_ms(&all, &waited_out, now, false),
-            Some(relay_due_at - now),
-            "a removal has no bound to wake for: only its relay's wait",
-        );
-        // A bound already past that did not end the record cannot: no zero.
-        assert_eq!(
-            wake_after_ms(&all, &waited_out, FANOUT_BOUND_MS + 1, true),
-            Some(relay_due_at - FANOUT_BOUND_MS - 1),
-        );
-
-        // A pending commit a relay may hold: its relay's wait for a day, and
-        // after that no wake of its own.
-        let mut exposed = staged_fanout(&[RELAY]);
-        failed_call(&mut exposed, RELAY, 0, AMBIGUOUS);
-        let all = [exposed.clone()];
-        assert_eq!(
-            wake_after_ms(&all, &exposed, 1_000, true),
-            Some(AMBIGUOUS_RETRY_BASE_MS - 1_000)
-        );
-        assert_eq!(
-            wake_after_ms(&all, &exposed, FANOUT_BOUND_MS - 1, true),
-            None
-        );
-        let mut retried = exposed.clone();
-        failed_call(&mut retried, RELAY, FANOUT_BOUND_MS - 10_000, AMBIGUOUS);
-        let all = [retried.clone()];
-        assert!(wake_after_ms(&all, &retried, FANOUT_BOUND_MS - 1, true).is_some());
-        assert_eq!(
-            wake_after_ms(&all, &retried, FANOUT_BOUND_MS, true),
-            None,
-            "a commit a relay may hold still asked for a wake of its own after a day",
-        );
-
-        // Two records owe one relay: the newer one's wait is the relay's,
-        // not the five seconds its own single call would earn.
-        let mut older = staged_fanout(&[RELAY]);
-        for began in [0, 5_000, 10_000, 40_000] {
-            failed_call(&mut older, RELAY, began, UNREACHABLE);
-        }
-        let mut newer = other_fanout(&[RELAY]);
-        failed_call(&mut newer, RELAY, 41_000, UNREACHABLE);
-        let all = [older.clone(), newer.clone()];
-        assert_eq!(
-            wake_after_ms(&all, &newer, 42_000, false),
-            Some(41_000 + 2 * AMBIGUOUS_RETRY_BASE_MS - 42_000),
-            "a record's wake ignored the calls another record made to its relay",
-        );
-        let alone = [newer.clone()];
-        assert_eq!(
-            wake_after_ms(&alone, &newer, 42_000, false),
-            Some(41_000 + UNAVAILABLE_RETRY_DELAY_MS - 42_000),
-            "premise: on its own it would be due in five seconds",
-        );
-    }
-
-    /// What a change did says how many people were invited, and what it
-    /// replayed names a circle, a member and where that member is: none of
-    /// it is in its `Debug`, which a log line or an FFI error string could
-    /// carry (Security Rule 15).
-    #[test]
-    #[allow(clippy::too_many_lines)]
-    fn an_outcomes_debug_redacts_everything_but_where_the_change_stands() {
-        use crate::nostr::mls::types::GroupIdExt as _;
-
-        const SENDER: &str = "5e9de75e9de75e9de75e9de75e9de75e9de75e9de75e9de75e9de75e9de75e9d";
-        const FIX: &str = "51.50735,-0.12776";
-        const SEAL_RELAY: &str = "wss://seal-canary7a1c.example.com";
-        let group = GroupId::from_slice(&[0xc1; 32]);
-        let needles = [SENDER, FIX, &hex::encode(group.as_slice()), "31337"];
-        let replayed = || {
-            vec![LocationMessageResult::Location {
-                sender_pubkey: SENDER.to_owned(),
-                content: FIX.to_owned(),
-                group_id: group.clone(),
-                epoch: 4,
-            }]
-        };
-        let outcome = || EvolutionOutcome {
-            status: EvolutionStatus::Unresolved,
-            welcomes_sent: 7,
-            welcomes_total: 9,
-            notes: vec![ChangeNote::ReinviteOwed],
-            replayed: replayed(),
-            retry_after_ms: Some(31_337),
-            clock_rejected: None,
-        };
-        crate::assert_debug_redacted!(outcome(), "EvolutionOutcome", &needles);
-        crate::assert_debug_redacted!(
-            RepairOutcome::Rotated(outcome()),
-            "RepairOutcome",
-            marker = "Rotated",
-            &needles
-        );
-        crate::assert_debug_redacted!(
-            RepairOutcome::Deferred {
-                held_by: SendHeld::AwaitingRelays,
-                replayed: replayed(),
-            },
-            "RepairOutcome",
-            marker = "Deferred",
-            &needles
-        );
-        let event =
-            SessionManager::transport_message_to_event(&fanout_message()).expect("a signed event");
-        let event_id = event.id.to_hex();
-        let ngid = hex::encode([0xC7_u8; 32]);
-        let needles = [
-            SENDER,
-            FIX,
-            &hex::encode(group.as_slice()),
-            "31337",
-            &event_id,
-            &ngid,
-            "seal-canary7a1c",
-        ];
-        crate::assert_debug_redacted!(
-            LocationSeal::Sealed {
-                event: Box::new(event.clone()),
-                nostr_group_id: [0xC7; 32],
-                relays: vec![SEAL_RELAY.to_owned()],
-            },
-            "LocationSeal",
-            marker = "Sealed",
-            &needles
-        );
-        crate::assert_debug_redacted!(
-            SealOutcome {
-                seal: LocationSeal::Sealed {
-                    event: Box::new(event),
-                    nostr_group_id: [0xC7; 32],
-                    relays: vec![SEAL_RELAY.to_owned()],
-                },
-                replayed: replayed(),
-                retry_after_ms: Some(31_337),
-                clock_rejected: None,
-                errored: false,
-            },
-            "SealOutcome",
-            marker = "Sealed",
-            &needles
-        );
-        crate::assert_debug_redacted!(
-            SealOutcome {
-                seal: LocationSeal::Deferred(SendHeld::DepartureDue),
-                replayed: replayed(),
-                retry_after_ms: None,
-                clock_rejected: None,
-                errored: true,
-            },
-            "SealOutcome",
-            marker = "DepartureDue",
-            &needles
-        );
-        // Every reason a send is held, by its name and nothing else.
+        // Relays that want authentication outrank every hold a retry ends.
         for held in [
+            SendHeld::RemovalUnmade,
+            SendHeld::DepartureDue,
+            SendHeld::AwaitsForeground,
             SendHeld::AwaitingRelays,
             SendHeld::Acknowledged,
             SendHeld::StagedWithoutRecord,
-            SendHeld::DepartureDue,
-            SendHeld::AwaitsForeground,
-            SendHeld::RemovalUnmade,
-            SendHeld::Leaving,
-            SendHeld::Disbanded,
-            SendHeld::RoutingCollision,
             SendHeld::StoredInput,
-            SendHeld::Nothing,
         ] {
-            let name = match held {
-                SendHeld::AwaitingRelays => "AwaitingRelays",
-                SendHeld::Acknowledged => "Acknowledged",
-                SendHeld::StagedWithoutRecord => "StagedWithoutRecord",
-                SendHeld::DepartureDue => "DepartureDue",
-                SendHeld::AwaitsForeground => "AwaitsForeground",
-                SendHeld::RemovalUnmade => "RemovalUnmade",
-                SendHeld::Leaving => "Leaving",
-                SendHeld::Disbanded => "Disbanded",
-                SendHeld::RoutingCollision => "RoutingCollision",
-                SendHeld::StoredInput => "StoredInput",
-                SendHeld::Nothing => "Nothing",
-            };
-            assert_eq!(format!("{held:?}"), name);
-            crate::assert_debug_redacted!(
-                SealOutcome {
-                    seal: LocationSeal::Deferred(held),
-                    replayed: replayed(),
-                    retry_after_ms: Some(31_337),
-                    clock_rejected: None,
-                    errored: false,
-                },
-                "SealOutcome",
-                marker = name,
-                &needles
+            assert_eq!(
+                worst_recovery(RecoveryFacts {
+                    relays_require_auth: true,
+                    held,
+                    ..base
+                }),
+                Some(RecoveryCause::RelaysRequireAuth)
             );
         }
-        // The two counts are single digits no needle can carry.
-        for rendered in [
-            format!("{:?}", outcome()),
-            format!("{:#?}", outcome()),
-            format!("{:?}", RepairOutcome::Rotated(outcome())),
-        ] {
-            assert!(
-                !rendered.contains(['7', '9']) && !rendered.contains("Reinvite"),
-                "a count or a note is rendered: {rendered}",
-            );
-            assert!(rendered.contains("Unresolved"), "{rendered}");
-        }
     }
 
-    /// The schedule's waits grow with the calls a relay has been made, so a
-    /// commit whose device was off for its first day would be sent every few
-    /// minutes of its second. Past that day a pending commit a relay may
-    /// hold goes to a relay once an hour at most; before it, and for a
-    /// commit no relay can hold, the schedule alone decides.
     #[test]
-    fn a_day_old_commit_a_relay_may_hold_is_sent_to_it_once_an_hour_at_most() {
-        let due = |fanout: &OutboundFanout, now_ms: u64| {
-            let (due, wait) = due_attempts(std::slice::from_ref(fanout), fanout, now_ms);
-            (due.len(), wait)
-        };
-        let after = AMBIGUOUS_RETRY_BASE_MS + 1;
-
-        let mut young = staged_fanout(&[RELAY]);
-        failed_call(&mut young, RELAY, 1_000, AMBIGUOUS);
-        assert_eq!(
-            due(&young, 1_000 + after),
-            (1, None),
-            "control: in its first day the schedule's own wait decides",
-        );
-
-        let called = FANOUT_BOUND_MS + 1_000;
-        let mut old = staged_fanout(&[RELAY]);
-        failed_call(&mut old, RELAY, called, AMBIGUOUS);
-        assert_eq!(
-            due(&old, called + after),
-            (0, Some(RETRY_MAX_MS - after)),
-            "a day-old commit a relay may hold was sent again inside the hour",
-        );
-        assert_eq!(due(&old, called + RETRY_MAX_MS), (1, None));
-        // A stored call that lies ahead of the clock by more than any wait
-        // is a clock stepped back, and is not waited out.
-        assert_eq!(due(&old, FANOUT_BOUND_MS + 10), (1, None));
-
-        let mut unreachable = staged_fanout(&[RELAY]);
-        failed_call(&mut unreachable, RELAY, called, UNREACHABLE);
-        assert_eq!(
-            due(&unreachable, called + UNAVAILABLE_RETRY_DELAY_MS),
-            (1, None),
-            "control: a commit no relay can hold keeps the schedule's own wait",
-        );
-    }
-
-    /// A relay that acknowledges an event is there: what it is still owed
-    /// follows at once, whatever wait its last failure earned.
-    #[test]
-    fn an_acknowledgement_ends_the_relays_wait_for_the_records_it_still_owes() {
-        let mut older = staged_fanout(&[RELAY, SECOND]);
-        for began in [0, 5_000, 10_000, 40_000] {
-            failed_call(&mut older, RELAY, began, UNREACHABLE);
-        }
-        let all = [older.clone()];
-        assert_eq!(
-            relay_due(&all, &older, &relay_url(RELAY), u64::MAX),
-            RelayDue::At(40_000 + AMBIGUOUS_RETRY_BASE_MS)
-        );
-        // A newer record the relay took BEFORE that last failure says
-        // nothing new; one it took after it does.
-        let mut newer = other_fanout(&[RELAY]);
-        newer.mark_attempt_started_at(0, 39_999).expect("attempt");
-        newer.mark_target_accepted(0).expect("accepted");
-        let all = [older.clone(), newer];
-        assert_eq!(
-            relay_due(&all, &older, &relay_url(RELAY), u64::MAX),
-            RelayDue::At(40_000 + AMBIGUOUS_RETRY_BASE_MS)
-        );
-        let mut newer = other_fanout(&[RELAY]);
-        newer.mark_attempt_started_at(0, 40_001).expect("attempt");
-        newer.mark_target_accepted(0).expect("accepted");
-        let all = [older.clone(), newer];
-        assert_eq!(
-            relay_due(&all, &older, &relay_url(RELAY), u64::MAX),
-            RelayDue::Now
-        );
-        // And a failure after the acknowledgement puts the wait back.
-        failed_call(&mut older, RELAY, 40_002, UNREACHABLE);
-        assert!(matches!(
-            relay_due(&all, &older, &relay_url(RELAY), u64::MAX),
-            RelayDue::At(_)
-        ));
-    }
-
-    /// A finished record is kept while deleting it would have a relay called
-    /// sooner, and only then.
-    #[test]
-    fn a_finished_record_is_kept_only_while_its_end_would_change_a_relays_wait() {
-        const NOW: u64 = 40 * RETRY_MAX_MS;
-        // Eleven unresolved calls to one relay on the older record; one on
-        // the newer. Without the older, the relay's schedule starts over.
-        let mut older = staged_fanout(&[RELAY]);
-        let mut began = 0;
-        for call in 0..11_u64 {
-            began = call * RETRY_MAX_MS;
-            failed_call(&mut older, RELAY, began, UNREACHABLE);
-        }
-        let mut newer = other_fanout(&[RELAY]);
-        failed_call(&mut newer, RELAY, began + 1, UNREACHABLE);
-        let all = [older.clone(), newer.clone()];
-        assert!(changes_a_wait(&all, &older, NOW));
-        // Nobody else owes that relay: nothing to shorten.
-        assert!(!changes_a_wait(&[older.clone()], &older, NOW));
-        let elsewhere = other_fanout(&[SECOND]);
-        assert!(!changes_a_wait(&[older.clone(), elsewhere], &older, NOW));
-        // The newer record's own calls have reached the longest wait: the
-        // older one's count no longer changes anything.
-        for call in 1..=10_u64 {
-            failed_call(
-                &mut newer,
-                RELAY,
-                began + 1 + call * RETRY_MAX_MS,
-                UNREACHABLE,
-            );
-        }
-        assert!(!changes_a_wait(
-            &[older.clone(), newer.clone()],
-            &older,
-            NOW
-        ));
-        // A record whose relays all answered holds nothing a wait rests on.
-        let mut answered_all = staged_fanout(&[RELAY]);
-        answered_all.mark_attempt_started_at(0, 5).expect("attempt");
-        answered_all.mark_target_accepted(0).expect("accepted");
-        assert!(
-            !changes_a_wait(&[answered_all.clone(), newer.clone()], &answered_all, NOW),
-            "an acknowledgement older than the relay's last failure changed a wait",
-        );
-        // One the relay acknowledged AFTER its last failure is what makes it
-        // due now for the record still waiting: kept until that call is made.
-        let mut just_taken = staged_fanout(&[RELAY]);
-        just_taken.mark_attempt_started_at(0, NOW).expect("attempt");
-        just_taken.mark_target_accepted(0).expect("accepted");
-        assert!(changes_a_wait(
-            &[just_taken.clone(), newer.clone()],
-            &just_taken,
-            NOW
-        ));
-        // A record that has itself ended has no call to wait for.
-        let ended = applied(newer);
-        assert!(finished(&ended, NOW + 2 * FANOUT_BOUND_MS));
-        assert!(!changes_a_wait(
-            &[just_taken.clone(), ended],
-            &just_taken,
-            NOW + 2 * FANOUT_BOUND_MS
-        ));
-    }
-
-    /// A wait longer than any the schedule gives is a stored attempt ahead of
-    /// the clock: due now. And a commit nothing was ever sent for calls the
-    /// soonest of its relays on its first drive, though none is free.
-    #[test]
-    fn a_relay_is_due_when_its_wait_exceeds_the_schedule_and_on_a_commits_first_drive() {
-        use TransportEndpointFailureKind::PossiblyExposed;
-        // Ten hours ahead of the clock.
-        let mut ahead = staged_fanout(&[RELAY]);
-        failed_call(&mut ahead, RELAY, 36_000_000, AMBIGUOUS);
-        let all = [ahead.clone()];
-        assert_eq!(due_attempts(&all, &ahead, 0).0.len(), 1);
-        // One millisecond inside the schedule's longest wait: not due.
-        let mut inside = staged_fanout(&[RELAY]);
-        for began in [0, 1, 2, 3, 4, 5, 6, RETRY_MAX_MS] {
-            failed_call(&mut inside, RELAY, began, AMBIGUOUS);
-        }
-        let all = [inside.clone()];
-        let (due, wait) = due_attempts(&all, &inside, RETRY_MAX_MS + 1);
-        assert!(due.is_empty());
-        assert_eq!(wait, Some(RETRY_MAX_MS - 1));
-
-        // A new commit behind two relays another commit left backing off.
-        let mut older = staged_fanout(&[RELAY, SECOND]);
-        failed_call(&mut older, RELAY, 1_000, UNREACHABLE);
-        failed_call(&mut older, SECOND, 1_000, AMBIGUOUS);
-        let new = staged_fanout(&[RELAY, SECOND]);
-        let all = [older.clone(), new.clone()];
-        let (due, _) = due_attempts(&all, &new, 2_000);
-        assert_eq!(
-            due.iter()
-                .map(|attempt| attempt.spellings.clone())
-                .collect::<Vec<_>>(),
-            [vec![0]],
-            "a commit's first drive called no relay, or not the soonest one",
-        );
-        // Once it has been sent to one relay, it waits like any other.
-        let mut sent_once = new;
-        sent_once
-            .mark_attempt_started_at(0, 2_000)
-            .expect("attempt");
-        sent_once
-            .record_target_failure(0, failure(RELAY, PossiblyExposed))
-            .expect("recorded");
-        let all = [older, sent_once.clone()];
-        assert!(due_attempts(&all, &sent_once, 2_001).0.is_empty());
-    }
-
-    /// The rollback reads the record's exposure FLAG. Today's record keeps an
-    /// exposed target outstanding, so its status says the same thing; a record
-    /// whose statuses read "everything refused" beside a set flag — written by
-    /// another version, or by a later change to how MDK records a refusal —
-    /// must still never be rolled back.
-    #[test]
-    fn a_target_ever_possibly_exposed_forbids_the_rollback_whatever_its_status_says() {
-        let refused = answered(
-            &[RELAY],
-            &[Some(TransportEndpointFailureKind::TerminalRejected)],
-        );
-        assert_eq!(
-            decide(&refused, DriveMode::Full),
-            Decision::RollBack,
-            "premise"
-        );
-
-        let mut stored = serde_json::to_value(&refused).expect("a fanout serialises");
-        assert_eq!(
-            stored["target_possible_exposure"],
-            serde_json::json!([false]),
-            "premise: this is the flag the record keeps",
-        );
-        stored["target_possible_exposure"] = serde_json::json!([true]);
-        let once_exposed: OutboundFanout =
-            serde_json::from_value(stored).expect("the record deserialises");
-        assert!(
-            once_exposed.outcome().fanout_complete && once_exposed.outcome().accepted_targets == 0,
-            "premise: by its statuses alone this fanout is complete and unaccepted",
-        );
-        assert_eq!(
-            decide(&once_exposed, DriveMode::Full),
-            Decision::Leave,
-            "a commit a relay may hold was rolled back on its targets' statuses",
-        );
-    }
-
-    /// One attempt per distinct relay, covering every frozen spelling of it;
-    /// terminal targets are not attempted again.
-    #[test]
-    fn each_relay_is_attempted_once_however_often_it_is_spelled() {
-        let spelled_twice = "wss://Relay.Example.com:443";
-        let mut fanout = staged_fanout(&[RELAY, SECOND, spelled_twice, "not a relay"]);
-        let spellings = |fanout: &OutboundFanout| -> Vec<Vec<usize>> {
-            due_attempts(std::slice::from_ref(fanout), fanout, 0)
-                .0
-                .into_iter()
-                .map(|attempt| attempt.spellings)
-                .collect()
-        };
-        assert_eq!(spellings(&fanout), [vec![0, 2], vec![1], vec![3]]);
-
-        // The answer to one spelling is the answer of both.
-        for index in [0, 2] {
-            fanout.mark_attempt_started(index).expect("attempt");
-        }
-        record(
-            &mut fanout,
-            &Attempt {
-                spellings: vec![0, 2],
+    fn an_outcomes_debug_redacts_everything_but_where_the_change_stands() {
+        let keys = nostr::prelude::Keys::generate();
+        let event = nostr::prelude::EventBuilder::new(Kind::from(445_u16), "x")
+            .finalize(&keys)
+            .expect("an event");
+        let id_hex = event.id.to_hex();
+        let routing = [0xab_u8; 32];
+        let seal = SealOutcome {
+            seal: LocationSeal::Sealed {
+                event: Some(Box::new(event)),
+                nostr_group_id: routing,
+                publish: LocationPublish::Accepted,
             },
-            failed_as(
-                &endpoint(RELAY),
-                failure(RELAY, TransportEndpointFailureKind::TerminalRejected),
-            ),
-        )
-        .expect("the refusal is recorded under each spelling");
-        assert_eq!(
-            [fanout.target_status(0), fanout.target_status(2)],
-            [Some(FanoutTargetStatus::Failed); 2],
-        );
-        assert_eq!(spellings(&fanout), [vec![1], vec![3]]);
+            replayed: Vec::new(),
+            retry_after_ms: Some(31_337),
+            errored: false,
+            clock_rejected: None,
+        };
+        let evolution = EvolutionOutcome {
+            status: EvolutionStatus::Unresolved,
+            welcomes_sent: 7,
+            welcomes_total: 9,
+            replayed: Vec::new(),
+            retry_after_ms: Some(31_337),
+            clock_rejected: None,
+        };
+        let rendered = format!("{seal:?} {evolution:?}");
+        for planted in [id_hex.as_str(), &hex::encode(routing), "31337", "7", "9"] {
+            assert!(!rendered.contains(planted), "{planted} was rendered");
+        }
+        assert!(rendered.contains("Accepted") && rendered.contains("Unresolved"));
     }
 
-    /// A target found `Attempting` was handed to the transport and never
-    /// answered for: stored possibly exposed, and so it stays.
     #[test]
-    fn an_attempt_found_begun_is_stored_possibly_exposed() {
-        let mut fanout = staged_fanout(&[RELAY, SECOND]);
-        assert!(!record_interrupted(&mut fanout).expect("nothing begun"));
-        fanout.mark_attempt_started(0).expect("attempt");
+    fn mdks_refusals_are_told_by_their_kind_and_carry_nothing_of_mdks() {
+        let group = GroupId::new(vec![0xcd; 32]);
+        let engine = |error| AccountError::Session(SessionError::Engine(error));
+        assert!(matches!(
+            refusal(&engine(EngineError::AdminDepletion {
+                group_id: group.clone()
+            })),
+            CircleError::AdminSelfDemoteRequired
+        ));
+        assert!(matches!(
+            refusal(&AccountError::Engine(EngineError::AdminCannotSelfRemove {
+                group_id: group.clone()
+            })),
+            CircleError::AdminSelfDemoteRequired
+        ));
+        assert!(matches!(
+            refusal(&engine(EngineError::EventTooLarge {
+                artifact: OversizedArtifact::Welcome,
+                size_class: EventSizeClass::From64To128Kib,
+            })),
+            CircleError::CircleFull
+        ));
+        let CircleError::Mls(kind) = refusal(&engine(EngineError::UnknownGroup(group.clone())))
+        else {
+            panic!("an unknown group is MDK's refusal");
+        };
+        assert!(!kind.contains("cd"), "the group was carried");
+        assert!(epoch_unsettled(&engine(
+            EngineError::AppMessageEpochUnsettled {
+                expected: EpochId(1)
+            }
+        )));
+        assert!(epoch_unsettled(&AccountError::Engine(
+            EngineError::AppMessageEpochMismatch {
+                expected: EpochId(1),
+                current: EpochId(2)
+            }
+        )));
+        assert!(!epoch_unsettled(&engine(EngineError::AdminDepletion {
+            group_id: group
+        })));
+    }
 
-        assert!(record_interrupted(&mut fanout).expect("recorded"));
+    #[test]
+    fn the_admin_policy_mdk_is_handed_is_its_own_encoding() {
+        let (a, b) = ([1_u8; 32], [2_u8; 32]);
+        let payload = admin_policy(&[b, a, b]).expect("a payload");
+        // 64 takes QUIC's two-byte form.
+        let mut expected = vec![0x40, 64];
+        expected.extend_from_slice(&a);
+        expected.extend_from_slice(&b);
         assert_eq!(
-            [fanout.target_status(0), fanout.target_status(1)],
-            [
-                Some(FanoutTargetStatus::PossiblyExposed),
-                Some(FanoutTargetStatus::NotAttempted)
-            ],
+            payload, expected,
+            "not ascending, unique and length-prefixed"
         );
-        assert!(fanout.possible_exposure());
-        // A proven refusal afterwards does not clear it.
-        fanout.mark_attempt_started(0).expect("retry");
-        record(
-            &mut fanout,
-            &Attempt { spellings: vec![0] },
-            failed_as(
-                &endpoint(RELAY),
-                failure(RELAY, TransportEndpointFailureKind::TerminalRejected),
-            ),
-        )
-        .expect("recorded");
+        assert_eq!(admin_policy(&[]), None);
+    }
+
+    #[tokio::test]
+    async fn a_count_is_waited_for_until_its_guard_drops() {
+        let flight = InFlight::default();
+        flight.drained().await;
+        let counted = flight.count();
+        assert_eq!(flight.now(), 1);
+        let (waited, ()) = tokio::join!(flight.drained(), async move { drop(counted) });
+        let () = waited;
+        assert_eq!(flight.now(), 0);
+    }
+
+    struct SetBack(Mutex<u64>);
+
+    impl FanoutClock for SetBack {
+        fn now_ms(&self) -> u64 {
+            *self.0.lock().expect("clock")
+        }
+    }
+
+    #[test]
+    fn a_wall_clock_set_back_during_a_burst_does_not_stretch_it() {
+        let clock = SetBack(Mutex::new(1_000_000));
+        let end = BurstEnd::after(&clock, 30_000);
+        assert!(end.on(&clock) <= 1_030_000);
+        *clock.0.lock().expect("clock") = 500_000;
+        assert!(end.on(&clock) <= 530_000, "the burst outlived its budget");
+    }
+
+    // ── Rule 13: what the user's changes stand on ───────────────────────────
+
+    /// A change is confirmed on a relay's acknowledgement and on nothing
+    /// less: a relay that may hold it without having said so leaves it
+    /// awaiting relays — the circle's locations held — until MDK's resend of
+    /// the same bytes is acknowledged.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_change_is_confirmed_only_on_an_acknowledgement() {
+        let (moved, uptime) = (Moved::new(), Arc::new(HandUptime::default()));
+        let clocks = Clocks {
+            uptime: uptime.clone(),
+            ..moved.clocks()
+        };
+        let alice = Party::open_beside(clocks, Beside::default());
+        let bob = Party::open();
+        let (relay, inbox) = (ScriptedRelay::start(), ScriptedRelay::start());
+        let group = with_bob(&alice, &bob, &relay, &inbox).await;
+        let offered: Arc<Mutex<Vec<EventId>>> = Arc::default();
+        let seen = Arc::clone(&offered);
+        relay.on_publish(move |event| {
+            seen.lock().expect("ids").push(event.id);
+            Verdict::HangUp
+        });
+        let (state, rows) = (a_state(), Rows::default());
+        let p = publishing(&alice, &state, &rows);
+
+        let mut d = alice.host.drive().await.expect("a hold");
+        let before = epoch(&d, &group);
+        let outcome = p
+            .remove_members(&mut d, &group, vec![bob.id()])
+            .await
+            .unwrap_or_else(|_| panic!("the removal is asked"));
+        assert_eq!(outcome.status, EvolutionStatus::Unresolved);
+        assert_eq!(epoch(&d, &group), before, "applied with no acknowledgement");
+        assert!(matches!(
+            d.epoch_state(&group),
+            Some(EpochState::PendingPublish(_))
+        ));
+        assert_eq!(p.send_held(&mut d, &group), SendHeld::AwaitingRelays);
+        let held = p
+            .seal_location(&mut d, &group, a_fix(&alice))
+            .await
+            .unwrap_or_else(|_| panic!("the seal is asked"));
+        assert_eq!(deferred(&held), Some(SendHeld::AwaitingRelays));
+        drop(d);
+        let commit = offered.lock().expect("ids")[0];
+
+        relay.on_publish(|_| Verdict::Keep);
+        moved.pass();
+        uptime.advance(std::time::Duration::from_mins(1));
+        let mut d = alice.host.drive().await.expect("a hold");
+        let resumed = p.resume(&mut d).await;
+        assert!(!resumed.errored);
+        assert_eq!(epoch(&d, &group), before + 1, "the acknowledged removal");
+        assert!(!listed(&d, &group, &bob.id()));
+        assert_eq!(p.send_held(&mut d, &group), SendHeld::Nothing);
+        drop(d);
         assert_eq!(
-            fanout.target_status(0),
-            Some(FanoutTargetStatus::PossiblyExposed)
+            relay.published().first().map(|event| event.id),
+            Some(commit),
+            "not the same bytes"
         );
     }
 
-    /// `OK false duplicate:` is the relay saying it already holds the event.
-    /// MDK's client reads it so only when its own wait is the one that heard
-    /// it (`transport-nostr-adapter/src/sdk_client.rs` 1621-1630); an answer
-    /// that lands between two of its attempts reaches this stream alone.
-    #[tokio::test]
-    async fn an_ok_false_duplicate_heard_from_the_relay_is_its_acknowledgement() {
-        let message = fanout_message();
-        let id = id_of(&message);
-        for (kind, category) in [
-            (
-                TransportEndpointFailureKind::TerminalRejected,
-                TransportEndpointRejectionCategory::Blocked,
-            ),
-            (
-                TransportEndpointFailureKind::RetryableUnavailable,
-                TransportEndpointRejectionCategory::RateLimited,
-            ),
-        ] {
-            let (said, stream) = broadcast::channel(64);
-            for text in ["duplicate: already have this event", "", ""] {
-                said.send(RelayNotification::Message {
-                    message: RelayMessage::ok(id, false, text),
-                })
-                .unwrap_or_else(|_| panic!("the stream has its listener"));
-            }
-            let outcome = publish_to_target(
-                &failing(kind, Some(category)),
-                &endpoint(RELAY),
-                &message,
-                Some(stream),
-                BEFORE_EVERY_SIGNING,
-                None,
-            )
-            .await;
-            assert!(
-                matches!(outcome, FanoutTargetOutcome::Accepted),
-                "a relay that said it already holds the event was returned as \
-                 having refused it three times",
+    /// A change is rolled back only when every relay proved it refused it:
+    /// the circle is as it was, and nothing holds it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_change_every_relay_refused_is_rolled_back_and_holds_nothing() {
+        let alice = Party::open();
+        let (relay, other) = (ScriptedRelay::start(), ScriptedRelay::start());
+        let group = found(&alice, &[&relay], vec![]).await;
+        relay.refuse(|_| true);
+        let (state, rows) = (a_state(), Rows::default());
+        let p = publishing(&alice, &state, &rows);
+
+        let mut d = alice.host.drive().await.expect("a hold");
+        let before = d
+            .app_component(&group, NOSTR_ROUTING_COMPONENT_ID)
+            .ok()
+            .flatten();
+        let outcome = p
+            .update_relays(&mut d, &group, vec![other.url().to_owned()])
+            .await
+            .unwrap_or_else(|_| panic!("the change is asked"));
+        assert_eq!(outcome.status, EvolutionStatus::RolledBack);
+        assert_eq!(
+            d.app_component(&group, NOSTR_ROUTING_COMPONENT_ID)
+                .ok()
+                .flatten(),
+            before
+        );
+        assert_eq!(p.send_held(&mut d, &group), SendHeld::Nothing);
+        let refused = p
+            .seal_location(&mut d, &group, a_fix(&alice))
+            .await
+            .unwrap_or_else(|_| panic!("the seal is asked"));
+        assert_eq!(sealed(refused).2, LocationPublish::Refused);
+        drop(d);
+        assert_eq!(other.offers(), 0);
+    }
+
+    /// A relay change keeps the circle's routing id, and is made in full.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_relay_change_keeps_the_routing_id() {
+        let alice = Party::open();
+        let (relay, other) = (ScriptedRelay::start(), ScriptedRelay::start());
+        let group = found(&alice, &[&relay], vec![]).await;
+        let (state, rows) = (a_state(), Rows::default());
+        let p = publishing(&alice, &state, &rows);
+
+        let mut d = alice.host.drive().await.expect("a hold");
+        let outcome = p
+            .update_relays(&mut d, &group, vec![other.url().to_owned()])
+            .await
+            .unwrap_or_else(|_| panic!("the change is asked"));
+        assert_eq!(outcome.status, EvolutionStatus::Confirmed);
+        let routing = d
+            .app_component(&group, NOSTR_ROUTING_COMPONENT_ID)
+            .ok()
+            .flatten()
+            .and_then(|raw| decode_nostr_routing_v1(&raw).ok())
+            .expect("the routing component");
+        let expected = NostrRoutingV1::new(CIRCLE, vec![other.url().to_owned()]).expect("valid");
+        assert_eq!(routing.nostr_group_id, CIRCLE);
+        assert_eq!(routing.relays, expected.relays);
+        drop(d);
+    }
+
+    /// A relay that asks this device to authenticate is refused, never
+    /// answered as the identity: a removal it refused is rolled back and
+    /// holds the circle as unmade, and the circle reports relays that require
+    /// authentication.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_relay_that_asks_for_authentication_is_refused_and_never_answered_as_the_identity() {
+        let alice = Party::open();
+        let bob = Party::open();
+        let (relay, inbox) = (ScriptedRelay::start(), ScriptedRelay::start());
+        let group = with_bob(&alice, &bob, &relay, &inbox).await;
+        relay.on_publish(|_| Verdict::Refuse("auth-required: members only".to_owned()));
+        relay.accept_auth();
+        let (state, rows) = (a_state(), Rows::default());
+        let p = publishing(&alice, &state, &rows);
+
+        let mut d = alice.host.drive().await.expect("a hold");
+        let outcome = p
+            .remove_members(&mut d, &group, vec![bob.id()])
+            .await
+            .unwrap_or_else(|_| panic!("the removal is asked"));
+        assert_eq!(outcome.status, EvolutionStatus::RolledBack);
+        assert!(listed(&d, &group, &bob.id()));
+        assert_eq!(p.send_held(&mut d, &group), SendHeld::RemovalUnmade);
+        let held = p
+            .seal_location(&mut d, &group, a_fix(&alice))
+            .await
+            .unwrap_or_else(|_| panic!("the seal is asked"));
+        assert_eq!(deferred(&held), Some(SendHeld::RemovalUnmade));
+        assert_eq!(
+            p.circle_recovery(&mut d, &group).ok().flatten(),
+            Some(RecoveryCause::RelaysRequireAuth)
+        );
+        drop(d);
+        assert_eq!(relay.offers(), 1, "the refused removal was sent again");
+        assert!(relay
+            .published()
+            .iter()
+            .all(|event| event.pubkey != alice.keys.public_key()));
+    }
+
+    /// Alice's circle on `relay` with Bob and Carol in it from its founding,
+    /// their Welcomes sent to `inbox`.
+    async fn with_bob_and_carol(
+        alice: &Party,
+        bob: &Party,
+        carol: &Party,
+        relay: &ScriptedRelay,
+        inbox: &ScriptedRelay,
+    ) -> GroupId {
+        let invited = vec![
+            key_package(bob, inbox).await,
+            key_package(carol, inbox).await,
+        ];
+        for member in [bob.id(), carol.id()] {
+            alice.host.routing().set_inbox(member, endpoints(&[inbox]));
+        }
+        found(alice, &[relay], invited).await
+    }
+
+    /// Refuses everything, the identity's resend included: the one refusal
+    /// a removal is rolled back on.
+    fn refusing(relay: &ScriptedRelay) {
+        relay.on_publish(|_| Verdict::Refuse("auth-required: members only".to_owned()));
+        relay.accept_auth();
+    }
+
+    /// A removal made while another is set aside takes out only whom it
+    /// names: the one set aside holds the circle while any member it named
+    /// is still listed, and nothing is sealed for the circle meanwhile.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_later_removal_takes_out_only_whom_it_names() {
+        for case in 0..2 {
+            let (alice, bob, carol) = (Party::open(), Party::open(), Party::open());
+            let (relay, inbox) = (ScriptedRelay::start(), ScriptedRelay::start());
+            let group = with_bob_and_carol(&alice, &bob, &carol, &relay, &inbox).await;
+            // An unrelated removal, then one of part of the set aside.
+            let (set_aside, then, held) = if case == 0 {
+                (vec![bob.id()], vec![carol.id()], vec![bob.id()])
+            } else {
+                (vec![bob.id(), carol.id()], vec![bob.id()], vec![carol.id()])
+            };
+            let (state, rows) = (a_state(), Rows::default());
+            let p = publishing(&alice, &state, &rows);
+
+            let mut d = alice.host.drive().await.expect("a hold");
+            refusing(&relay);
+            let refused = p
+                .remove_members(&mut d, &group, set_aside)
+                .await
+                .unwrap_or_else(|_| panic!("the removal is asked"));
+            assert_eq!(refused.status, EvolutionStatus::RolledBack);
+            relay.on_publish(|_| Verdict::Keep);
+            let made = p
+                .remove_members(&mut d, &group, then.clone())
+                .await
+                .unwrap_or_else(|_| panic!("the later removal is asked"));
+            assert_eq!(made.status, EvolutionStatus::Confirmed);
+            assert!(then.iter().all(|member| !listed(&d, &group, member)));
+            assert!(held.iter().all(|member| listed(&d, &group, member)));
+            assert_eq!(
+                unmade_removal_members(&d, &alice.host, &group),
+                Some(held),
+                "case {case}: the hold is not whom the removal set aside still names"
             );
+            assert_eq!(p.send_held(&mut d, &group), SendHeld::RemovalUnmade);
+            let sent = relay.published().len();
+            let fix = p
+                .seal_location(&mut d, &group, a_fix(&alice))
+                .await
+                .unwrap_or_else(|_| panic!("the seal is asked"));
+            assert_eq!(deferred(&fix), Some(SendHeld::RemovalUnmade));
+            drop(d);
+            assert_eq!(relay.published().len(), sent, "a location was sent");
+        }
+    }
+
+    /// "Remove again" of whom a removal set aside named: while it awaits its
+    /// relays the hold stands, and once a relay acknowledges it the member
+    /// is gone and nothing holds the circle.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn removing_again_ends_the_hold_once_whom_it_named_is_gone() {
+        let (moved, uptime) = (Moved::new(), Arc::new(HandUptime::default()));
+        let clocks = Clocks {
+            uptime: uptime.clone(),
+            ..moved.clocks()
+        };
+        let alice = Party::open_beside(clocks, Beside::default());
+        let bob = Party::open();
+        let (relay, inbox) = (ScriptedRelay::start(), ScriptedRelay::start());
+        let group = with_bob(&alice, &bob, &relay, &inbox).await;
+        let (state, rows) = (a_state(), Rows::default());
+        let p = publishing(&alice, &state, &rows);
+        let set_aside = || {
+            alice
+                .host
+                .notes()
+                .stands(&group, ChangeNote::QueuedRemovalDropped)
+        };
+
+        let mut d = alice.host.drive().await.expect("a hold");
+        refusing(&relay);
+        let refused = p
+            .remove_members(&mut d, &group, vec![bob.id()])
+            .await
+            .unwrap_or_else(|_| panic!("the removal is asked"));
+        assert_eq!(refused.status, EvolutionStatus::RolledBack);
+        assert_eq!(set_aside(), Some(true));
+        relay.on_publish(|_| Verdict::HangUp);
+        let again = p
+            .remove_members(&mut d, &group, vec![bob.id()])
+            .await
+            .unwrap_or_else(|_| panic!("the removal is asked again"));
+        assert_eq!(again.status, EvolutionStatus::Unresolved);
+        assert_eq!(
+            set_aside(),
+            Some(true),
+            "the hold ended before Bob was gone"
+        );
+        assert_eq!(p.send_held(&mut d, &group), SendHeld::AwaitingRelays);
+        drop(d);
+
+        relay.on_publish(|_| Verdict::Keep);
+        moved.pass();
+        uptime.advance(std::time::Duration::from_mins(1));
+        let mut d = alice.host.drive().await.expect("a hold");
+        let _ = p.resume(&mut d).await;
+        assert!(!listed(&d, &group, &bob.id()), "premise: acknowledged");
+        assert_eq!(set_aside(), Some(false));
+        assert_eq!(p.send_held(&mut d, &group), SendHeld::Nothing);
+        drop(d);
+    }
+
+    /// A removal asked again and refused again leaves the circle held as
+    /// before.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_removal_refused_again_keeps_its_circle_held() {
+        let alice = Party::open();
+        let bob = Party::open();
+        let (relay, inbox) = (ScriptedRelay::start(), ScriptedRelay::start());
+        let group = with_bob(&alice, &bob, &relay, &inbox).await;
+        refusing(&relay);
+        let (state, rows) = (a_state(), Rows::default());
+        let p = publishing(&alice, &state, &rows);
+
+        let mut d = alice.host.drive().await.expect("a hold");
+        for _ in 0..2 {
+            let refused = p
+                .remove_members(&mut d, &group, vec![bob.id()])
+                .await
+                .unwrap_or_else(|_| panic!("the removal is asked"));
+            assert_eq!(refused.status, EvolutionStatus::RolledBack);
+        }
+        assert!(listed(&d, &group, &bob.id()));
+        assert_eq!(
+            alice
+                .host
+                .notes()
+                .stands(&group, ChangeNote::QueuedRemovalDropped),
+            Some(true)
+        );
+        assert_eq!(p.send_held(&mut d, &group), SendHeld::RemovalUnmade);
+        drop(d);
+    }
+
+    // ── What may make a change ───────────────────────────────────────────────
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_hold_that_may_not_make_a_change_stages_none() {
+        let alice = Party::open();
+        let bob = Party::open();
+        let (relay, inbox) = (ScriptedRelay::start(), ScriptedRelay::start());
+        let group = with_bob(&alice, &bob, &relay, &inbox).await;
+        let offers = relay.offers();
+        let (state, rows) = (a_state(), Rows::default());
+        let p = publishing(&alice, &state, &rows);
+
+        let mut d = finish_only(&alice).await;
+        assert!(matches!(
+            p.remove_members(&mut d, &group, vec![bob.id()]).await,
+            Err(CircleError::ForegroundOnly)
+        ));
+        assert!(matches!(
+            p.update_relays(&mut d, &group, vec![relay.url().to_owned()])
+                .await,
+            Err(CircleError::ForegroundOnly)
+        ));
+        assert!(matches!(
+            p.create_circle(
+                &mut d,
+                crate::nostr::mls::host_tests::circle_request(&endpoints(&[&relay]), vec![]),
+                vec![]
+            )
+            .await,
+            Err(CircleError::ForegroundOnly)
+        ));
+        assert!(matches!(
+            p.leave(&mut d, &group, 1).await,
+            Err(CircleError::ForegroundOnly)
+        ));
+        assert_eq!(
+            *rows.leave.lock().expect("rows"),
+            None,
+            "a leave was marked"
+        );
+        assert!(d.pending_commit(&group).ok().flatten().is_none());
+        drop(d);
+        assert_eq!(relay.offers(), offers);
+    }
+
+    /// A circle a routing collision holds takes no change but its leave,
+    /// whose proposal reaches its own relay by its own route for that call
+    /// alone, and a hand-over asked once it is left carries the leave on; a
+    /// circle being left takes no change.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_circle_colliding_or_being_left_takes_no_change_but_its_leave() {
+        let two = two_circles().await;
+        let rows = Rows::default();
+        moved_onto(&two, [1; 32], &rows).await;
+        let state = a_state();
+        let p = publishing(&two.alice, &state, &rows);
+        let (sent, own) = (two.relay.published().len(), two.own.offers());
+
+        let mut d = two.alice.host.drive().await.expect("a hold");
+        assert!(matches!(
+            p.remove_members(&mut d, &two.theirs, vec![two.bob.id()])
+                .await,
+            Err(CircleError::RoutingCollision)
+        ));
+        assert!(matches!(
+            p.update_relays(&mut d, &two.theirs, vec![two.relay.url().to_owned()])
+                .await,
+            Err(CircleError::RoutingCollision)
+        ));
+        assert!(matches!(
+            p.admin_handoff(&mut d, &two.theirs, two.alice.keys.public_key().to_bytes())
+                .await,
+            Err(CircleError::RoutingCollision)
+        ));
+        let left = p
+            .leave(&mut d, &two.theirs, 1)
+            .await
+            .unwrap_or_else(|_| panic!("the leave is asked"));
+        assert_eq!(left.status, LeaveStatus::Proposed);
+        assert!(
+            routes_of(&two.alice, &two.theirs).is_empty(),
+            "a route stands"
+        );
+        let again = p
+            .hand_over_and_leave(&mut d, &two.theirs, two.bob.keys.public_key().to_bytes(), 1)
+            .await
+            .unwrap_or_else(|_| panic!("the leave carries on"));
+        assert_eq!(again.status, LeaveStatus::Proposed);
+        assert_eq!(p.send_held(&mut d, &two.theirs), SendHeld::Leaving);
+        drop(d);
+        assert_eq!(
+            two.relay.published().len(),
+            sent + 1,
+            "not the proposal alone"
+        );
+        assert_eq!(two.own.offers(), own);
+
+        let (alice, bob) = (Party::open(), Party::open());
+        let (relay, inbox) = (ScriptedRelay::start(), ScriptedRelay::start());
+        let group = with_bob(&alice, &bob, &relay, &inbox).await;
+        let offers = relay.offers();
+        let (state, rows) = (a_state(), Rows::default());
+        let p = publishing(&alice, &state, &rows);
+        *rows.leave.lock().expect("rows") = Some(1);
+        let mut d = alice.host.drive().await.expect("a hold");
+        assert!(matches!(
+            p.remove_members(&mut d, &group, vec![bob.id()]).await,
+            Err(CircleError::LeaveInProgress)
+        ));
+        assert_eq!(p.send_held(&mut d, &group), SendHeld::Leaving);
+        drop(d);
+        assert_eq!(relay.offers(), offers);
+    }
+
+    /// Whether any route stands on `id`, whosever it is.
+    fn routed_on(party: &Party, id: [u8; 32]) -> bool {
+        party
+            .host
+            .routing()
+            .group_subscriptions()
+            .iter()
+            .any(|held| held.transport_group_id == id)
+    }
+
+    /// The leave of a collided circle sends nothing of the circle it collides
+    /// with: that one's pending commit is neither offered nor resolved, its
+    /// location is not sealed, and once the leave ends it is still held.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_collided_circles_leave_sends_nothing_of_the_circle_it_collides_with() {
+        let uptime = Arc::new(HandUptime::default());
+        let two = two_circles_on(Some(uptime.clone())).await;
+        let rows = Rows::default();
+        let state = a_state();
+        let p = publishing(&two.alice, &state, &rows);
+        let spare = ScriptedRelay::start();
+        two.own.on_publish(|_| Verdict::HangUp);
+        let mut d = two.alice.host.drive().await.expect("a hold");
+        let changed = p
+            .update_relays(
+                &mut d,
+                &two.mine,
+                vec![two.own.url().to_owned(), spare.url().to_owned()],
+            )
+            .await
+            .unwrap_or_else(|_| panic!("the change is asked"));
+        assert_eq!(changed.status, EvolutionStatus::Unresolved, "premise");
+        drop(d);
+        moved_onto(&two, [1; 32], &rows).await;
+
+        let pending = |d: &mut Drive<'_>| {
+            d.pending_commit(&two.mine)
+                .ok()
+                .flatten()
+                .map(|pending| pending.message_id)
+        };
+        let mut d = two.alice.host.drive().await.expect("a hold");
+        let held = pending(&mut d).expect("premise: the other circle's commit is pending");
+        let fix = p
+            .seal_location(&mut d, &two.mine, a_fix(&two.alice))
+            .await
+            .unwrap_or_else(|_| panic!("the seal is asked"));
+        assert!(
+            deferred(&fix).is_some(),
+            "premise: its location is deferred"
+        );
+        // The other circle's record is due again: only a call that worked on
+        // that circle would offer it.
+        two.moved.pass();
+        uptime.advance(std::time::Duration::from_mins(1));
+        let offered = (two.own.offers(), spare.offers());
+        let sent = two.relay.published().len();
+        let left = p
+            .leave(&mut d, &two.theirs, 1)
+            .await
+            .unwrap_or_else(|_| panic!("the leave is asked"));
+        assert_eq!(left.status, LeaveStatus::Proposed);
+        assert!(
+            pending(&mut d) == Some(held.clone()),
+            "the other circle's commit was resolved"
+        );
+        assert!(!routed_on(&two.alice, [1; 32]), "a route stands");
+        drop(d);
+        assert_eq!(
+            (two.own.offers(), spare.offers()),
+            offered,
+            "the other circle's work was offered"
+        );
+        assert_eq!(
+            two.relay.published().len(),
+            sent + 1,
+            "not the proposal alone"
+        );
+
+        let mut d = two.alice.host.drive().await.expect("a hold");
+        let ended = p
+            .resume_leave(&mut d, &two.theirs, 1 + LEAVE_BOUND_MS)
+            .await
+            .unwrap_or_else(|_| panic!("the leave ends"));
+        assert_eq!(ended.status, LeaveStatus::Completed);
+        drop(d);
+        forgotten(&two, &two.theirs).await;
+        let mut d = two.alice.host.drive().await.expect("a hold");
+        let _ = p.resume(&mut d).await;
+        assert!(
+            pending(&mut d) == Some(held),
+            "the other circle's commit was resolved"
+        );
+        let fix = p
+            .seal_location(&mut d, &two.mine, a_fix(&two.alice))
+            .await
+            .unwrap_or_else(|_| panic!("the seal is asked"));
+        assert!(
+            deferred(&fix).is_some(),
+            "the other circle's location was sealed"
+        );
+        drop(d);
+        assert!(
+            !routed_on(&two.alice, [1; 32]),
+            "the other circle is routed"
+        );
+        assert_eq!(
+            two.alice
+                .host
+                .notes()
+                .stands(&two.mine, ChangeNote::RoutingCollision),
+            Some(true)
+        );
+    }
+
+    /// The last admin of a collided circle hands it over and leaves it, each
+    /// step — the hand-over, the step-down a drive makes, the proposal —
+    /// reaching the circle's own relay only; the hand-over is refused outside
+    /// the leave.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_sole_admin_of_a_collided_circle_hands_it_over_and_leaves() {
+        let (alice, bob, carol) = (Party::open(), Party::open(), Party::open());
+        let (relay, inbox) = (ScriptedRelay::start(), ScriptedRelay::start());
+        let group = with_bob(&alice, &bob, &relay, &inbox).await;
+        let (hers, her_inbox) = (ScriptedRelay::start(), ScriptedRelay::start());
+        let invited = key_package(&alice, &her_inbox).await;
+        carol
+            .host
+            .routing()
+            .set_inbox(alice.id(), endpoints(&[&her_inbox]));
+        let newcomer = found_at(&carol, CIRCLE, &[&hers], vec![invited]).await;
+        let wrap = VerifiedEvent::from_local(her_inbox.published()[0].clone());
+        let mut rx = alice
+            .host
+            .receive(DriveMode::FinishOnly)
+            .await
+            .expect("a hold");
+        let joined =
+            crate::nostr::mls::accept_welcome(&mut rx, &alice.host, &a_state(), &wrap).await;
+        drop(rx);
+        assert!(joined.is_ok(), "premise: joined");
+        let (state, rows) = (a_state(), Rows::default());
+        let p = publishing(&alice, &state, &rows);
+        let (me, him) = (
+            alice.keys.public_key().to_bytes(),
+            bob.keys.public_key().to_bytes(),
+        );
+        let (sent, offered) = (relay.published().len(), hers.offers());
+
+        let mut d = alice.host.drive().await.expect("a hold");
+        assert_eq!(p.send_held(&mut d, &group), SendHeld::RoutingCollision);
+        assert!(matches!(
+            p.admin_handoff(&mut d, &group, him).await,
+            Err(CircleError::RoutingCollision)
+        ));
+        assert!(matches!(
+            p.leave(&mut d, &group, 1).await,
+            Err(CircleError::AdminSelfDemoteRequired)
+        ));
+        let left = p
+            .hand_over_and_leave(&mut d, &group, him, 1)
+            .await
+            .unwrap_or_else(|_| panic!("the leave is asked"));
+        assert_eq!(left.status, LeaveStatus::Pending, "the hand-over alone");
+        assert_eq!(*rows.leave.lock().expect("rows"), Some(1));
+        assert_eq!(relay.published().len(), sent + 1, "not the hand-over");
+        let mut admins = d.admin_pubkeys(&group).unwrap_or_default();
+        admins.sort_unstable();
+        let mut both = vec![me, him];
+        both.sort_unstable();
+        assert_eq!(admins, both, "the hand-over is not confirmed");
+        assert!(!routed_on(&alice, CIRCLE), "a route stands");
+
+        // The drive carries the leave on as the leave's own call does.
+        let _ = p.resume(&mut d).await;
+        assert_eq!(relay.published().len(), sent + 2, "not the step-down");
+        assert_eq!(d.admin_pubkeys(&group).unwrap_or_default(), vec![him]);
+        let proposed = p
+            .resume_leave(&mut d, &group, 3)
+            .await
+            .unwrap_or_else(|_| panic!("the leave carries on"));
+        assert_eq!(proposed.status, LeaveStatus::Proposed);
+        assert_eq!(relay.published().len(), sent + 3, "not the proposal");
+        assert!(!routed_on(&alice, CIRCLE), "a route stands");
+        drop(d);
+        // The test rows hold one leave for every circle: the collision is read
+        // from its note.
+        assert_eq!(
+            alice
+                .host
+                .notes()
+                .stands(&newcomer, ChangeNote::RoutingCollision),
+            Some(true)
+        );
+        assert_eq!(
+            hers.offers(),
+            offered,
+            "the other circle's relay was offered"
+        );
+    }
+
+    /// A collided circle's leave reads pending until a relay takes its
+    /// proposal, and while MDK holds no record of it at all; the route it
+    /// sent by stands after none of its calls, a failed one included.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_collided_circles_leave_is_pending_until_a_relay_takes_its_proposal() {
+        let uptime = Arc::new(HandUptime::default());
+        let two = two_circles_on(Some(uptime.clone())).await;
+        let rows = Rows::default();
+        moved_onto(&two, [1; 32], &rows).await;
+        let state = a_state();
+        let p = publishing(&two.alice, &state, &rows);
+        two.relay.on_publish(|_| Verdict::HangUp);
+
+        let mut d = two.alice.host.drive().await.expect("a hold");
+        let left = p
+            .leave(&mut d, &two.theirs, 1)
+            .await
+            .unwrap_or_else(|_| panic!("the leave is asked"));
+        assert_eq!(left.status, LeaveStatus::Pending);
+        let carried = p
+            .resume_leave(&mut d, &two.theirs, 2)
+            .await
+            .unwrap_or_else(|_| panic!("the leave carries on"));
+        assert_eq!(carried.status, LeaveStatus::Pending);
+        assert!(!routed_on(&two.alice, [1; 32]), "a route stands");
+        drop(d);
+
+        two.relay.on_publish(|_| Verdict::Keep);
+        two.moved.pass();
+        uptime.advance(std::time::Duration::from_mins(1));
+        let mut d = two.alice.host.drive().await.expect("a hold");
+        let _ = p.resume(&mut d).await;
+        let carried = p
+            .resume_leave(&mut d, &two.theirs, 3)
+            .await
+            .unwrap_or_else(|_| panic!("the leave carries on"));
+        drop(d);
+        assert_eq!(carried.status, LeaveStatus::Proposed);
+    }
+
+    /// A collided circle's leave whose proposal MDK could not record reads
+    /// pending, and the route its failed call sent by does not stand.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_collided_circles_leave_mdk_holds_no_record_of_is_pending() {
+        let two = two_circles().await;
+        let rows = Rows::default();
+        moved_onto(&two, [1; 32], &rows).await;
+        let state = a_state();
+        let p = publishing(&two.alice, &state, &rows);
+        let (db, key) = (
+            two.alice.db_path(),
+            StorageConfig::test_sqlcipher_key().expect("the test key"),
+        );
+        let sent = two.relay.offers();
+
+        let mut d = two.alice.host.drive().await.expect("a hold");
+        set_engine_write_fault_for_test(&db, &key, EngineWrite::FanoutPut, true)
+            .expect("the fault is set");
+        let failed = p.leave(&mut d, &two.theirs, 1).await;
+        set_engine_write_fault_for_test(&db, &key, EngineWrite::FanoutPut, false)
+            .expect("the fault is cleared");
+        assert!(failed.is_err(), "premise: the call failed");
+        assert!(!routed_on(&two.alice, [1; 32]), "a route stands");
+        let carried = p
+            .resume_leave(&mut d, &two.theirs, 2)
+            .await
+            .unwrap_or_else(|_| panic!("the leave carries on"));
+        assert!(d
+            .local(None, |rt| rt.outbound_fanouts_for_group(&two.theirs))
+            .is_ok_and(|rows| rows.is_empty()));
+        drop(d);
+        assert_eq!(carried.status, LeaveStatus::Pending);
+        assert_eq!(two.relay.offers(), sent);
+    }
+
+    /// Haven's rows of every circle, each with a leave of its own.
+    #[derive(Default)]
+    struct Leaves(Mutex<std::collections::HashMap<GroupId, u64>>);
+
+    impl Leaves {
+        fn of(&self, group: &GroupId) -> Option<u64> {
+            self.0.lock().expect("rows").get(group).copied()
+        }
+    }
+
+    impl CircleRows for Leaves {
+        fn persist(&self, _events: &[GroupEvent]) -> Vec<LocationMessageResult> {
+            Vec::new()
         }
 
-        // Some other event's `duplicate:` says nothing about this one.
-        let (said, stream) = broadcast::channel(64);
-        for (named, text) in [
-            (id_of(&fanout_message()), "duplicate: another event"),
-            (id, ""),
-            (id, ""),
-            (id, ""),
-        ] {
-            said.send(RelayNotification::Message {
-                message: RelayMessage::ok(named, false, text),
-            })
-            .unwrap_or_else(|_| panic!("the stream has its listener"));
+        fn leave_asked_at(&self, group: &GroupId) -> Result<Option<u64>, RowsUnread> {
+            Ok(self.of(group))
         }
-        let outcome = publish_to_target(
-            &failing(
-                TransportEndpointFailureKind::TerminalRejected,
-                Some(TransportEndpointRejectionCategory::Blocked),
-            ),
-            &endpoint(RELAY),
-            &message,
-            Some(stream),
-            BEFORE_EVERY_SIGNING,
-            None,
+
+        fn mark_leave(&self, group: &GroupId, at_ms: u64) -> Result<(), RowsUnread> {
+            self.0
+                .lock()
+                .expect("rows")
+                .entry(group.clone())
+                .or_insert(at_ms);
+            Ok(())
+        }
+
+        fn end_leave(&self, group: &GroupId) -> Result<(), RowsUnread> {
+            self.0.lock().expect("rows").remove(group);
+            Ok(())
+        }
+
+        fn routing_claims(&self) -> Result<Vec<RoutingClaim>, RowsUnread> {
+            Ok(Vec::new())
+        }
+    }
+
+    /// Carol's circle on a relay of her own, routed by `routing_id`, which
+    /// `party` joins: Carol, her relay and the circle.
+    async fn joined_on(party: &Party, routing_id: [u8; 32]) -> (Party, ScriptedRelay, GroupId) {
+        let carol = Party::open();
+        let (hers, her_inbox) = (ScriptedRelay::start(), ScriptedRelay::start());
+        let invited = key_package(party, &her_inbox).await;
+        carol
+            .host
+            .routing()
+            .set_inbox(party.id(), endpoints(&[&her_inbox]));
+        let newcomer = found_at(&carol, routing_id, &[&hers], vec![invited]).await;
+        let wrap = VerifiedEvent::from_local(her_inbox.published()[0].clone());
+        let mut rx = party
+            .host
+            .receive(DriveMode::FinishOnly)
+            .await
+            .expect("a hold");
+        let joined =
+            crate::nostr::mls::accept_welcome(&mut rx, &party.host, &a_state(), &wrap).await;
+        drop(rx);
+        assert!(joined.is_ok(), "premise: joined");
+        (carol, hers, newcomer)
+    }
+
+    /// `bob`'s commit of `group`, taken in by `p` while it still settles.
+    async fn settling(p: &Publishing<'_>, bob: &Party, relay: &ScriptedRelay, group: &GroupId) {
+        let commit = a_peer_commit(bob, relay, group).await;
+        let polled = p
+            .ingest_for_poll(DriveMode::FinishOnly, &VerifiedEvent::from_local(commit))
+            .await;
+        assert!(polled.is_ok(), "premise: the commit is taken in");
+    }
+
+    /// Asks `p` to hand `group` over to `successor` and leave it, a drive
+    /// between attempts as the app makes one, until it is proposed or
+    /// `attempts` are spent: the last status.
+    async fn handed_over_and_left(
+        p: &Publishing<'_>,
+        d: &mut Drive<'_>,
+        group: &GroupId,
+        successor: [u8; 32],
+        (moved, uptime): (&Moved, &HandUptime),
+    ) -> LeaveStatus {
+        let mut status = LeaveStatus::Pending;
+        for at in 10..15 {
+            status = p
+                .hand_over_and_leave(d, group, successor, at)
+                .await
+                .unwrap_or_else(|_| panic!("the leave is asked"))
+                .status;
+            if status == LeaveStatus::Proposed {
+                break;
+            }
+            moved.pass();
+            uptime.advance(std::time::Duration::from_mins(1));
+            let _ = p.resume(d).await;
+        }
+        status
+    }
+
+    /// Drives `p` and carries `group`'s leave on, the clocks moved past every
+    /// wait first, at each instant of `ats` until it is proposed: the last
+    /// status.
+    async fn carried_until_proposed(
+        p: &Publishing<'_>,
+        d: &mut Drive<'_>,
+        group: &GroupId,
+        (moved, uptime): (&Moved, &HandUptime),
+        ats: std::ops::Range<u64>,
+    ) -> LeaveStatus {
+        let mut status = LeaveStatus::Pending;
+        for at in ats {
+            moved.pass();
+            uptime.advance(std::time::Duration::from_mins(1));
+            let _ = p.resume(d).await;
+            status = p
+                .resume_leave(d, group, at)
+                .await
+                .unwrap_or_else(|_| panic!("the leave carries on"))
+                .status;
+            if status == LeaveStatus::Proposed {
+                break;
+            }
+        }
+        status
+    }
+
+    /// The sole admin of a collided circle asks to leave it while a peer's
+    /// commit still settles: the hand-over MDK queued is made by the
+    /// circle's own route, then the step-down and the proposal, and nothing
+    /// reaches the other circle's relay.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_sole_admin_asking_to_leave_while_a_peer_commit_settles_hands_over_and_leaves() {
+        let (moved, uptime) = (Moved::new(), Arc::new(HandUptime::default()));
+        let alice = Party::open_beside(
+            Clocks {
+                uptime: uptime.clone(),
+                ..moved.clocks()
+            },
+            Beside::default(),
+        );
+        let (bob, relay, group) = a_circle_bob_joined(&alice, Moved::new().clocks()).await;
+        let (state, rows) = (a_state(), Leaves::default());
+        let p = Publishing {
+            host: &alice.host,
+            state: &state,
+            circles: &rows,
+        };
+        let him = bob.keys.public_key().to_bytes();
+        settling(&p, &bob, &relay, &group).await;
+        let (_carol, hers, _newcomer) = joined_on(&alice, CIRCLE).await;
+        let (sent, offered) = (relay.published().len(), hers.offers());
+
+        let mut d = alice.host.drive().await.expect("a hold");
+        assert_eq!(p.send_held(&mut d, &group), SendHeld::RoutingCollision);
+        let status = handed_over_and_left(&p, &mut d, &group, him, (&moved, &uptime)).await;
+        assert_eq!(status, LeaveStatus::Proposed);
+        assert_eq!(d.admin_pubkeys(&group).unwrap_or_default(), vec![him]);
+        assert!(rows.of(&group).is_some(), "the leave is not marked");
+        assert!(!routed_on(&alice, CIRCLE), "a route stands");
+        drop(d);
+        assert_eq!(
+            relay.published().len(),
+            sent + 3,
+            "not the hand-over, the step-down and the proposal"
+        );
+        assert_eq!(
+            hers.offers(),
+            offered,
+            "the other circle's relay was offered"
+        );
+    }
+
+    /// A collided circle's sole admin whose leave's route cannot be laid —
+    /// another route stands on its routing id — hands nothing over and sends
+    /// nothing; once that route is gone the circle is handed over and left.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_collided_circles_hand_over_whose_route_cannot_be_laid_makes_nothing() {
+        let (moved, uptime) = (Moved::new(), Arc::new(HandUptime::default()));
+        let alice = Party::open_beside(
+            Clocks {
+                uptime: uptime.clone(),
+                ..moved.clocks()
+            },
+            Beside::default(),
+        );
+        let (bob, relay, group) = a_circle_bob_joined(&alice, Moved::new().clocks()).await;
+        let (state, rows) = (a_state(), Leaves::default());
+        let p = Publishing {
+            host: &alice.host,
+            state: &state,
+            circles: &rows,
+        };
+        let him = bob.keys.public_key().to_bytes();
+        let (_carol, hers, newcomer) = joined_on(&alice, CIRCLE).await;
+        let routing = alice.host.routing();
+        routing.set_circle(
+            CIRCLE.to_vec(),
+            Some(CircleRoute {
+                group: newcomer,
+                relays: endpoints(&[&hers]),
+                retained_since: None,
+            }),
+        );
+        let (sent, offered) = (relay.offers(), hers.offers());
+
+        let mut d = alice.host.drive().await.expect("a hold");
+        let admins = d.admin_pubkeys(&group).unwrap_or_default();
+        let held = p
+            .hand_over_and_leave(&mut d, &group, him, 1)
+            .await
+            .unwrap_or_else(|_| panic!("the leave waits"));
+        assert_eq!(held.status, LeaveStatus::Pending);
+        assert_eq!(d.admin_pubkeys(&group).unwrap_or_default(), admins);
+        assert!(
+            matches!(d.pending_commit(&group), Ok(None)),
+            "a hand-over was staged"
+        );
+        assert_eq!(relay.offers(), sent, "the circle's relay was offered");
+        assert_eq!(hers.offers(), offered, "the other circle's relay");
+
+        routing.set_circle(CIRCLE.to_vec(), None);
+        let status = handed_over_and_left(&p, &mut d, &group, him, (&moved, &uptime)).await;
+        assert_eq!(status, LeaveStatus::Proposed);
+        assert_eq!(d.admin_pubkeys(&group).unwrap_or_default(), vec![him]);
+        drop(d);
+        assert_eq!(hers.offers(), offered, "the other circle's relay");
+    }
+
+    /// A change of a circle queued before a collision holds it is made by
+    /// the circle's own route once its sole admin asks to leave, and the
+    /// leave then completes with no second hand-over.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_change_queued_before_a_collision_is_made_and_the_leave_then_completes() {
+        let (moved, uptime) = (Moved::new(), Arc::new(HandUptime::default()));
+        let alice = Party::open_beside(
+            Clocks {
+                uptime: uptime.clone(),
+                ..moved.clocks()
+            },
+            Beside::default(),
+        );
+        let (bob, relay, group) = a_circle_bob_joined(&alice, Moved::new().clocks()).await;
+        let (state, rows) = (a_state(), Leaves::default());
+        let p = Publishing {
+            host: &alice.host,
+            state: &state,
+            circles: &rows,
+        };
+        let him = bob.keys.public_key().to_bytes();
+        settling(&p, &bob, &relay, &group).await;
+        let mut d = alice.host.drive().await.expect("a hold");
+        let asked = p
+            .admin_handoff(&mut d, &group, him)
+            .await
+            .unwrap_or_else(|_| panic!("the change is asked"));
+        assert_eq!(asked.status, EvolutionStatus::Queued, "premise: queued");
+        drop(d);
+        let (_carol, hers, _newcomer) = joined_on(&alice, CIRCLE).await;
+        let (sent, offered) = (relay.published().len(), hers.offers());
+        moved.pass();
+        uptime.advance(std::time::Duration::from_mins(1));
+
+        let mut d = alice.host.drive().await.expect("a hold");
+        assert_eq!(p.send_held(&mut d, &group), SendHeld::RoutingCollision);
+        let status = handed_over_and_left(&p, &mut d, &group, him, (&moved, &uptime)).await;
+        assert_eq!(status, LeaveStatus::Proposed);
+        assert_eq!(d.admin_pubkeys(&group).unwrap_or_default(), vec![him]);
+        assert!(!routed_on(&alice, CIRCLE), "a route stands");
+        drop(d);
+        assert_eq!(
+            relay.published().len(),
+            sent + 3,
+            "not the queued change, the step-down and the proposal"
+        );
+        assert_eq!(
+            hers.offers(),
+            offered,
+            "the other circle's relay was offered"
+        );
+    }
+
+    /// A member's leave of a collided circle asked while a peer's commit
+    /// still settles is queued by MDK, made by a drive by the circle's own
+    /// route, and taken in by the circle's admin, who removes her.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_members_leave_asked_while_a_peer_commit_settles_reaches_its_relay_and_its_peers() {
+        let (moved, uptime) = (Moved::new(), Arc::new(HandUptime::default()));
+        let bobs = Moved::new();
+        let bob = Party::open_beside(bobs.clocks(), Beside::default());
+        let (alice, relay, group) = a_circle_bob_joined(
+            &bob,
+            Clocks {
+                uptime: uptime.clone(),
+                ..moved.clocks()
+            },
         )
         .await;
-        assert!(
-            classified(&outcome)
-                == Some((
-                    TransportEndpointFailureKind::TerminalRejected,
-                    Some(TransportEndpointRejectionCategory::Blocked)
-                )),
-            "another event's acknowledgement was taken for this one's",
-        );
-    }
+        let (state, rows) = (a_state(), Leaves::default());
+        let p = Publishing {
+            host: &alice.host,
+            state: &state,
+            circles: &rows,
+        };
+        settling(&p, &bob, &relay, &group).await;
+        let (_carol, hers, _newcomer) = joined_on(&alice, CIRCLE).await;
+        let (sent, offered) = (relay.published().len(), hers.offers());
 
-    /// What does not rest on the relay's words needs no proof of them: MDK
-    /// could not reach the relay, or claims nothing.
-    #[tokio::test]
-    async fn an_answer_that_is_not_the_relays_own_is_returned_as_mdk_gave_it() {
-        use TransportEndpointFailureKind::{NotExposed, PossiblyExposed, RetryableUnavailable};
-        let cases = [
-            (RetryableUnavailable, None),
-            (PossiblyExposed, None),
-            (
-                PossiblyExposed,
-                Some(TransportEndpointRejectionCategory::Error),
-            ),
-            (NotExposed, None),
-        ];
-        for (kind, category) in cases {
-            let outcome = publish_to_target(
-                &failing(kind, category),
-                &endpoint(RELAY),
-                &fanout_message(),
-                None,
-                BEFORE_EVERY_SIGNING,
-                None,
+        let mut d = alice.host.drive().await.expect("a hold");
+        assert_eq!(p.send_held(&mut d, &group), SendHeld::RoutingCollision);
+        let left = p
+            .leave(&mut d, &group, 1)
+            .await
+            .unwrap_or_else(|_| panic!("the leave is asked"));
+        assert_eq!(left.status, LeaveStatus::Pending, "premise: queued");
+        let status = carried_until_proposed(&p, &mut d, &group, (&moved, &uptime), 2..5).await;
+        assert_eq!(status, LeaveStatus::Proposed);
+        assert!(!routed_on(&alice, CIRCLE), "a route stands");
+        drop(d);
+        let published = relay.published();
+        assert_eq!(published.len(), sent + 1, "not the proposal alone");
+        assert_eq!(
+            hers.offers(),
+            offered,
+            "the other circle's relay was offered"
+        );
+
+        // The circle's admin takes the proposal in and commits her departure.
+        let (bobs_state, bobs_rows) = (a_state(), Leaves::default());
+        let bp = Publishing {
+            host: &bob.host,
+            state: &bobs_state,
+            circles: &bobs_rows,
+        };
+        let polled = bp
+            .ingest_for_poll(
+                DriveMode::Full,
+                &VerifiedEvent::from_local(published[sent].clone()),
             )
             .await;
-            assert!(
-                classified(&outcome) == Some((kind, category)),
-                "an answer that needs no proof was changed on the way",
-            );
-        }
+        assert!(polled.is_ok(), "the proposal is taken in");
+        bobs.pass();
+        let mut d = bob.host.drive().await.expect("a hold");
+        let _ = bp.resume(&mut d).await;
+        assert!(
+            !listed(&d, &group, &alice.id()),
+            "her peer did not take her leave"
+        );
+        drop(d);
     }
 
-    /// Acked means acked: an `OK true` for this event from this relay is its
-    /// acknowledgement whether or not MDK's client was still waiting when it
-    /// arrived, and whatever MDK's last attempt was told afterwards.
-    #[tokio::test]
-    async fn an_ok_true_from_the_relay_is_its_acknowledgement_whatever_mdk_reports() {
-        use TransportEndpointFailureKind::{PossiblyExposed, TerminalRejected};
-        let message = fanout_message();
-        let (id, other) = (id_of(&message), id_of(&fanout_message()));
-        let blocked = Some(TransportEndpointRejectionCategory::Blocked);
-
-        for reported in [(TerminalRejected, blocked), (PossiblyExposed, None)] {
-            let client = failing(reported.0, reported.1);
-            let (_said, stream) = heard(&[(id, true), (id, false), (id, false)]);
-            assert!(
-                matches!(
-                    publish_to_target(
-                        &client,
-                        &endpoint(RELAY),
-                        &message,
-                        Some(stream),
-                        BEFORE_EVERY_SIGNING,
-                        None
-                    )
-                    .await,
-                    FanoutTargetOutcome::Accepted
-                ),
-                "the relay acknowledged the event and the publish was reported failed",
-            );
-
-            let (_said, stream) = heard(&[(other, true), (id, false), (id, false), (id, false)]);
-            assert!(
-                !matches!(
-                    publish_to_target(
-                        &client,
-                        &endpoint(RELAY),
-                        &message,
-                        Some(stream),
-                        BEFORE_EVERY_SIGNING,
-                        None
-                    )
-                    .await,
-                    FanoutTargetOutcome::Accepted
-                ),
-                "an acknowledgement of some other event was taken for this one",
-            );
+    /// Each of `relays` hangs up on what it is sent from now on, and counts
+    /// what reaches it while a route of `party` stands on [`CIRCLE`].
+    fn hung_up_while_routed(
+        party: &Party,
+        relays: &[&ScriptedRelay],
+    ) -> Arc<std::sync::atomic::AtomicUsize> {
+        let crossed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        for relay in relays {
+            let (routing, crossed) = (party.host.routing().clone(), crossed.clone());
+            relay.on_publish(move |_| {
+                if routing
+                    .group_subscriptions()
+                    .iter()
+                    .any(|held| held.transport_group_id == CIRCLE)
+                {
+                    crossed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                Verdict::HangUp
+            });
         }
+        crossed
+    }
 
-        // Even on a stream that dropped frames: what is still there is real.
-        let (said, lagged) = broadcast::channel(2);
-        for (named, status) in [(other, false), (other, false), (id, true)] {
-            said.send(RelayNotification::Message {
-                message: RelayMessage::ok(named, status, ""),
-            })
-            .unwrap_or_else(|_| panic!("the stream has its listener"));
-        }
-        let erring = Scripted::answering(|| Err(TransportAdapterError::Closed));
-        assert!(
-            matches!(
-                publish_to_target(
-                    &erring,
-                    &endpoint(RELAY),
-                    &message,
-                    Some(lagged),
-                    BEFORE_EVERY_SIGNING,
-                    None
+    /// The queued case of
+    /// [`a_collided_circles_leave_sends_nothing_of_the_circle_it_collides_with`]:
+    /// a leave MDK queued is made by drives under the circle's own route
+    /// while the circle it collides with holds a due pending commit and a
+    /// queued change. Nothing of that circle is offered while the route
+    /// stands, and its commit and its change are neither resolved nor made.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_collided_circles_queued_leave_sends_nothing_of_the_circle_it_collides_with() {
+        use cgka_traits::storage::OutboundIntentStorage;
+
+        let (moved, uptime) = (Moved::new(), Arc::new(HandUptime::default()));
+        let alice = Party::open_beside(
+            Clocks {
+                uptime: uptime.clone(),
+                ..moved.clocks()
+            },
+            Beside::default(),
+        );
+        let (bob, own, mine) = a_circle_bob_joined(&alice, Moved::new().clocks()).await;
+        let (state, rows) = (a_state(), Leaves::default());
+        let p = Publishing {
+            host: &alice.host,
+            state: &state,
+            circles: &rows,
+        };
+        let (spare, more) = (ScriptedRelay::start(), ScriptedRelay::start());
+
+        // Two relay changes of the circle queued while a peer's commit
+        // settles: the drive after it makes the first, which no relay takes.
+        settling(&p, &bob, &own, &mine).await;
+        own.on_publish(|_| Verdict::HangUp);
+        let mut d = alice.host.drive().await.expect("a hold");
+        for relay in [&spare, &more] {
+            let changed = p
+                .update_relays(
+                    &mut d,
+                    &mine,
+                    vec![own.url().to_owned(), relay.url().to_owned()],
                 )
-                .await,
-                FanoutTargetOutcome::Accepted
-            ),
-            "an acknowledgement still on the stream was lost with the frames before it",
+                .await
+                .unwrap_or_else(|_| panic!("the change is asked"));
+            assert_eq!(changed.status, EvolutionStatus::Queued, "premise");
+        }
+        let pending = |d: &mut Drive<'_>| {
+            d.pending_commit(&mine)
+                .ok()
+                .flatten()
+                .map(|pending| pending.message_id)
+        };
+        for _ in 0..3 {
+            moved.pass();
+            uptime.advance(std::time::Duration::from_mins(1));
+            let _ = p.resume(&mut d).await;
+            if pending(&mut d).is_some() {
+                break;
+            }
+        }
+        drop(d);
+        let queued = || {
+            alice
+                .host
+                .store()
+                .list_queued_outbound_intents(&mine)
+                .map(|queued| queued.len())
+                .ok()
+        };
+
+        // The collision, and a leave of the other circle MDK queues.
+        let (carol, hers, newcomer) = joined_on(&alice, CIRCLE).await;
+        settling(&p, &carol, &hers, &newcomer).await;
+        let crossed = hung_up_while_routed(&alice, &[&own, &spare, &more]);
+        let offers = || own.offers() + spare.offers() + more.offers();
+        let mut d = alice.host.drive().await.expect("a hold");
+        let held = pending(&mut d).expect("premise: the circle's commit is pending");
+        // The first stays queued until its commit resolves.
+        assert_eq!(queued(), Some(2), "premise: its second change is queued");
+        assert_eq!(
+            alice
+                .host
+                .notes()
+                .stands(&mine, ChangeNote::RoutingCollision),
+            Some(true),
+            "premise: collided"
+        );
+        let (sent, offered) = (hers.published().len(), offers());
+        let left = p
+            .leave(&mut d, &newcomer, 1)
+            .await
+            .unwrap_or_else(|_| panic!("the leave is asked"));
+        assert_eq!(left.status, LeaveStatus::Pending, "premise: queued");
+        // The other circle's record is due again at every drive.
+        let status = carried_until_proposed(&p, &mut d, &newcomer, (&moved, &uptime), 2..5).await;
+        assert_eq!(status, LeaveStatus::Proposed);
+        assert!(
+            offers() > offered,
+            "premise: the other circle's record was due"
+        );
+        assert_eq!(
+            crossed.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the other circle's work was offered while the route stood"
+        );
+        assert!(
+            pending(&mut d) == Some(held),
+            "the other circle's commit was resolved"
+        );
+        assert_eq!(queued(), Some(2), "the other circle's change was made");
+        assert!(!routed_on(&alice, CIRCLE), "a route stands");
+        drop(d);
+        assert_eq!(hers.published().len(), sent + 1, "not the proposal alone");
+    }
+
+    /// A collided circle's leave whose route cannot be laid — another route
+    /// stands on its routing id — asks MDK nothing and sends nothing, and a
+    /// drive does not carry it on; once that route is gone the leave is
+    /// asked, and proposed again, by its own.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_collided_circles_leave_whose_route_cannot_be_laid_asks_nothing() {
+        let uptime = Arc::new(HandUptime::default());
+        let two = two_circles_on(Some(uptime.clone())).await;
+        moved_onto(&two, [1; 32], &Rows::default()).await;
+        let (state, rows) = (a_state(), Leaves::default());
+        let p = Publishing {
+            host: &two.alice.host,
+            state: &state,
+            circles: &rows,
+        };
+        let routing = two.alice.host.routing();
+        let other = || CircleRoute {
+            group: two.mine.clone(),
+            relays: endpoints(&[&two.own]),
+            retained_since: None,
+        };
+        routing.set_circle([1; 32].to_vec(), Some(other()));
+        let proposed_at = |party: &Party| {
+            party
+                .host
+                .store()
+                .leave_request(&two.theirs)
+                .ok()
+                .flatten()
+                .and_then(|request| request.last_proposed_epoch)
+        };
+        let sent = (two.own.offers(), two.relay.offers());
+
+        let mut d = two.alice.host.drive().await.expect("a hold");
+        let left = p
+            .leave(&mut d, &two.theirs, 1)
+            .await
+            .unwrap_or_else(|_| panic!("the leave is asked"));
+        assert_eq!(left.status, LeaveStatus::Pending);
+        assert_eq!(proposed_at(&two.alice), None, "MDK was asked");
+        assert_eq!((two.own.offers(), two.relay.offers()), sent, "sent");
+
+        routing.set_circle([1; 32].to_vec(), None);
+        let carried = p
+            .resume_leave(&mut d, &two.theirs, 2)
+            .await
+            .unwrap_or_else(|_| panic!("the leave carries on"));
+        assert_eq!(carried.status, LeaveStatus::Proposed);
+        let first = proposed_at(&two.alice);
+        assert!(first.is_some());
+        assert!(!routed_on(&two.alice, [1; 32]), "a route stands");
+        drop(d);
+        assert_eq!(two.own.offers(), sent.0, "the other circle's relay");
+        assert_eq!(two.relay.offers(), sent.1 + 1, "not the proposal alone");
+
+        // A peer's commit moves the circle on: its leave is owed again.
+        settling(&p, &two.bob, &two.relay, &two.theirs).await;
+        let again = two.relay.offers();
+        routing.set_circle([1; 32].to_vec(), Some(other()));
+        two.moved.pass();
+        uptime.advance(std::time::Duration::from_mins(1));
+        let mut d = two.alice.host.drive().await.expect("a hold");
+        let _ = p.resume(&mut d).await;
+        assert_eq!(proposed_at(&two.alice), first, "MDK was asked");
+        routing.set_circle([1; 32].to_vec(), None);
+        let status =
+            carried_until_proposed(&p, &mut d, &two.theirs, (&two.moved, &uptime), 3..5).await;
+        assert_eq!(status, LeaveStatus::Proposed);
+        assert!(
+            proposed_at(&two.alice).map(|epoch| epoch.0) > first.map(|epoch| epoch.0),
+            "premise: proposed again"
+        );
+        drop(d);
+        assert_eq!(two.own.offers(), sent.0, "the other circle's relay");
+        assert_eq!(two.relay.offers(), again + 1, "not the proposal alone");
+    }
+
+    /// A leave proposal a relay took at an earlier epoch is not the leave
+    /// proposed now: once the circle moves on, the proposal made again,
+    /// which no relay took, reads pending.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_proposal_taken_at_an_earlier_epoch_is_not_the_leave_proposed_now() {
+        let alice = Party::open();
+        let (moved, uptime) = (Moved::new(), Arc::new(HandUptime::default()));
+        let bob = Party::open_beside(
+            Clocks {
+                uptime: uptime.clone(),
+                ..moved.clocks()
+            },
+            Beside::default(),
+        );
+        let (took, hangs, inbox) = (
+            ScriptedRelay::start(),
+            ScriptedRelay::start(),
+            ScriptedRelay::start(),
+        );
+        let invited = key_package(&bob, &inbox).await;
+        alice
+            .host
+            .routing()
+            .set_inbox(bob.id(), endpoints(&[&inbox]));
+        let group = found(&alice, &[&took, &hangs], vec![invited]).await;
+        let wrap = VerifiedEvent::from_local(inbox.published()[0].clone());
+        let mut rx = bob
+            .host
+            .receive(DriveMode::FinishOnly)
+            .await
+            .expect("a hold");
+        let joined = crate::nostr::mls::accept_welcome(&mut rx, &bob.host, &a_state(), &wrap).await;
+        drop(rx);
+        assert!(joined.is_ok(), "premise: joined");
+        bob.host.routing().set_circle(
+            CIRCLE.to_vec(),
+            Some(CircleRoute {
+                group: group.clone(),
+                relays: endpoints(&[&took, &hangs]),
+                retained_since: None,
+            }),
+        );
+        let (state, rows) = (a_state(), Rows::default());
+        let p = publishing(&bob, &state, &rows);
+        hangs.on_publish(|_| Verdict::HangUp);
+        let mut d = bob.host.drive().await.expect("a hold");
+        let left = p
+            .leave(&mut d, &group, 1)
+            .await
+            .unwrap_or_else(|_| panic!("the leave is asked"));
+        assert_eq!(
+            left.status,
+            LeaveStatus::Proposed,
+            "premise: a relay took it"
+        );
+        let first = epoch(&d, &group);
+        drop(d);
+
+        // Alice's commit, made without the proposal, moves the circle on.
+        let commit = a_peer_commit(&alice, &took, &group).await;
+        took.on_publish(|_| Verdict::Refuse("blocked: no".to_owned()));
+        let polled = p
+            .ingest_for_poll(DriveMode::FinishOnly, &VerifiedEvent::from_local(commit))
+            .await;
+        assert!(polled.is_ok(), "premise: the commit is taken in");
+        let mut d = bob.host.drive().await.expect("a hold");
+        let mut carried = left;
+        for at in 2..4 {
+            moved.pass();
+            uptime.advance(std::time::Duration::from_mins(1));
+            let _ = p.resume(&mut d).await;
+            carried = p
+                .resume_leave(&mut d, &group, at)
+                .await
+                .unwrap_or_else(|_| panic!("the leave carries on"));
+        }
+        let now = epoch(&d, &group);
+        assert!(now > first, "premise: the circle moved on");
+        assert_eq!(
+            bob.host
+                .store()
+                .leave_request(&group)
+                .ok()
+                .flatten()
+                .and_then(|request| request.last_proposed_epoch)
+                .map(|epoch| epoch.0),
+            Some(now),
+            "premise: proposed again"
+        );
+        drop(d);
+        assert_eq!(carried.status, LeaveStatus::Pending);
+    }
+
+    /// The epoch MDK last proposed `group`'s leave at, if it holds one.
+    fn leave_proposed_at(party: &Party, group: &GroupId) -> Option<u64> {
+        use cgka_traits::storage::LeaveRequestStorage;
+        party
+            .host
+            .store()
+            .leave_request(group)
+            .ok()
+            .flatten()
+            .and_then(|request| request.last_proposed_epoch)
+            .map(|epoch| epoch.0)
+    }
+
+    /// The sole admin of a collided circle hands it over and asks to leave;
+    /// the step-down's first send meets a relay that hangs up, and the
+    /// advance that next comes is a location tick's. The tick advances
+    /// nothing, and the leave is proposed by the circle's own route.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_location_tick_does_not_advance_a_collided_circle_its_admin_is_leaving() {
+        let (moved, uptime) = (Moved::new(), Arc::new(HandUptime::default()));
+        let alice = Party::open_beside(
+            Clocks {
+                uptime: uptime.clone(),
+                ..moved.clocks()
+            },
+            Beside::default(),
+        );
+        let (bob, relay, group) = a_circle_bob_joined(&alice, Moved::new().clocks()).await;
+        let (state, rows) = (a_state(), Leaves::default());
+        let p = Publishing {
+            host: &alice.host,
+            state: &state,
+            circles: &rows,
+        };
+        let him = bob.keys.public_key().to_bytes();
+        let (_carol, hers, _newcomer) = joined_on(&alice, CIRCLE).await;
+        let (sent, offered) = (relay.published().len(), hers.offers());
+
+        let mut d = alice.host.drive().await.expect("a hold");
+        let _ = p.hand_over_and_leave(&mut d, &group, him, 10).await;
+        assert!(rows.of(&group).is_some(), "premise: the leave is asked");
+        relay.on_publish(|_| Verdict::HangUp);
+        moved.pass();
+        uptime.advance(std::time::Duration::from_mins(1));
+        let _ = p.resume(&mut d).await;
+        assert!(
+            matches!(d.pending_commit(&group), Ok(Some(_))),
+            "premise: the step-down waits on its relay"
+        );
+        relay.on_publish(|_| Verdict::Keep);
+        moved.pass();
+        uptime.advance(std::time::Duration::from_mins(1));
+        let proposed = leave_proposed_at(&alice, &group);
+        let sealed = p
+            .seal_location(&mut d, &group, a_fix(&alice))
+            .await
+            .unwrap_or_else(|_| panic!("the seal is answered"));
+        assert!(matches!(
+            sealed.seal,
+            LocationSeal::Deferred(SendHeld::Leaving)
+        ));
+        assert_eq!(
+            leave_proposed_at(&alice, &group),
+            proposed,
+            "the tick proposed"
+        );
+
+        let status = handed_over_and_left(&p, &mut d, &group, him, (&moved, &uptime)).await;
+        assert_eq!(status, LeaveStatus::Proposed);
+        assert_eq!(d.admin_pubkeys(&group).unwrap_or_default(), vec![him]);
+        assert!(!routed_on(&alice, CIRCLE), "a route stands");
+        drop(d);
+        assert_eq!(
+            relay.published().len(),
+            sent + 3,
+            "not the hand-over, the step-down and the proposal"
+        );
+        assert_eq!(
+            hers.offers(),
+            offered,
+            "the other circle's relay was offered"
         );
     }
 
-    /// An authenticated resend that answers as a test scripted it, keeping
-    /// every event it was handed.
-    struct Resend {
-        answer: AuthSendOutcome,
-        handed: Mutex<Vec<nostr::prelude::Event>>,
+    /// What advances a circle before the next drive.
+    #[derive(Clone, Copy)]
+    enum Next {
+        /// A location tick's seal call.
+        Seal,
+        /// A receive plane's advance, as the catch-up and live planes make one.
+        Plane,
     }
 
-    impl Resend {
-        fn answering(answer: AuthSendOutcome) -> Self {
-            Self {
-                answer,
-                handed: Mutex::new(Vec::new()),
+    /// A member's leave of a collided circle, queued by MDK while a peer's
+    /// commit settles, then `next` before the next drive: nothing is
+    /// proposed by it, and the drives that follow propose the leave by the
+    /// circle's own route, the other circle's relay offered nothing.
+    async fn a_queued_leave_of_a_collided_circle_meets(next: Next) {
+        use cgka_traits::storage::OutboundIntentStorage;
+        let (moved, uptime) = (Moved::new(), Arc::new(HandUptime::default()));
+        let bob = Party::open();
+        let (alice, relay, group) = a_circle_bob_joined(
+            &bob,
+            Clocks {
+                uptime: uptime.clone(),
+                ..moved.clocks()
+            },
+        )
+        .await;
+        let (state, rows) = (a_state(), Leaves::default());
+        let p = Publishing {
+            host: &alice.host,
+            state: &state,
+            circles: &rows,
+        };
+        settling(&p, &bob, &relay, &group).await;
+        let (_carol, hers, _newcomer) = joined_on(&alice, CIRCLE).await;
+        let (sent, offered) = (relay.published().len(), hers.offers());
+
+        let mut d = alice.host.drive().await.expect("a hold");
+        let left = p
+            .leave(&mut d, &group, 1)
+            .await
+            .unwrap_or_else(|_| panic!("the leave is asked"));
+        assert_eq!(left.status, LeaveStatus::Pending, "premise: queued");
+        assert!(
+            alice
+                .host
+                .store()
+                .list_queued_outbound_intents(&group)
+                .is_ok_and(|queued| queued
+                    .iter()
+                    .any(|queued| matches!(queued.intent, SendIntent::Leave { .. }))),
+            "premise: MDK queued the leave"
+        );
+        moved.pass();
+        uptime.advance(std::time::Duration::from_mins(1));
+        match next {
+            Next::Seal => {
+                let sealed = p
+                    .seal_location(&mut d, &group, a_fix(&alice))
+                    .await
+                    .unwrap_or_else(|_| panic!("the seal is answered"));
+                assert!(matches!(
+                    sealed.seal,
+                    LocationSeal::Deferred(SendHeld::Leaving)
+                ));
+            }
+            Next::Plane => {
+                let advanced = state
+                    .advance(&mut d, &alice.host, &group, DEFERRED_PEEL_DRAIN_BUDGET)
+                    .await;
+                assert!(matches!(advanced, Ok(Ok(_))), "the advance is answered");
             }
         }
+        assert_eq!(
+            leave_proposed_at(&alice, &group),
+            None,
+            "the advance proposed"
+        );
+        assert_eq!(relay.published().len(), sent, "the advance sent");
 
-        fn handed(&self) -> Vec<nostr::prelude::Event> {
-            self.handed
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clone()
+        let status = carried_until_proposed(&p, &mut d, &group, (&moved, &uptime), 2..6).await;
+        assert_eq!(status, LeaveStatus::Proposed);
+        assert!(!routed_on(&alice, CIRCLE), "a route stands");
+        drop(d);
+        assert_eq!(relay.published().len(), sent + 1, "not the proposal alone");
+        assert_eq!(
+            hers.offers(),
+            offered,
+            "the other circle's relay was offered"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_location_tick_does_not_advance_a_collided_circle_a_member_is_leaving() {
+        a_queued_leave_of_a_collided_circle_meets(Next::Seal).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_planes_advance_proposes_nothing_for_a_collided_circle_being_left() {
+        a_queued_leave_of_a_collided_circle_meets(Next::Plane).await;
+    }
+
+    /// Kind-445 events `relay` holds: the commits a pass makes here.
+    fn commits_on(relay: &ScriptedRelay) -> usize {
+        relay
+            .published()
+            .iter()
+            .filter(|event| event.kind.as_u16() == 445)
+            .count()
+    }
+
+    /// Drives `p` `rounds` times, every wait of MDK's maintenance passed
+    /// first: the commits `relay` took meanwhile.
+    async fn commits_over_drives(
+        p: &Publishing<'_>,
+        d: &mut Drive<'_>,
+        relay: &ScriptedRelay,
+        (moved, uptime): (&Moved, &HandUptime),
+        rounds: usize,
+    ) -> usize {
+        let before = commits_on(relay);
+        for _ in 0..rounds {
+            for _ in 0..10 {
+                moved.pass();
+            }
+            uptime.advance(std::time::Duration::from_mins(10));
+            let _ = p.resume(d).await;
+        }
+        commits_on(relay) - before
+    }
+
+    /// A self-update MDK owes for a circle this session has not caught up
+    /// with is not made by a drive's maintenance pass; once the circle is
+    /// caught up, it is.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_drive_makes_no_self_update_for_a_circle_not_caught_up() {
+        let (moved, uptime) = (Moved::new(), Arc::new(HandUptime::default()));
+        let alice = Party::open_beside(
+            Clocks {
+                uptime: uptime.clone(),
+                ..moved.clocks()
+            },
+            Beside::default(),
+        );
+        let (_bob, relay, group) = a_circle_bob_joined(&alice, Moved::new().clocks()).await;
+        let (state, rows) = (a_state(), Leaves::default());
+        let p = Publishing {
+            host: &alice.host,
+            state: &state,
+            circles: &rows,
+        };
+        let mut d = alice.host.drive().await.expect("a hold");
+        assert!(
+            d.local(Some(&group), |rt| rt.schedule_manual_self_update(&group))
+                .is_ok(),
+            "premise: a self-update is owed"
+        );
+        assert!(!alice.host.is_caught_up(&group), "premise: not caught up");
+        let clocks = (&moved, &*uptime);
+        assert_eq!(commits_over_drives(&p, &mut d, &relay, clocks, 4).await, 0);
+        alice.host.mark_caught_up(&group);
+        assert_eq!(commits_over_drives(&p, &mut d, &relay, clocks, 4).await, 1);
+        drop(d);
+    }
+
+    /// A joiner's post-join self-update, a peer's commit applied while the
+    /// joiner has not caught up, is not made by a drive's maintenance pass;
+    /// once the circle is caught up, it is.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_drive_makes_no_post_join_self_update_before_catch_up() {
+        let (moved, uptime) = (Moved::new(), Arc::new(HandUptime::default()));
+        let founder = Party::open();
+        let (joiner, relay, group) = a_circle_bob_joined(
+            &founder,
+            Clocks {
+                uptime: uptime.clone(),
+                ..moved.clocks()
+            },
+        )
+        .await;
+        let (state, rows) = (a_state(), Leaves::default());
+        let p = Publishing {
+            host: &joiner.host,
+            state: &state,
+            circles: &rows,
+        };
+        settling(&p, &founder, &relay, &group).await;
+        let mut d = joiner.host.drive().await.expect("a hold");
+        assert!(!joiner.host.is_caught_up(&group), "premise: not caught up");
+        let clocks = (&moved, &*uptime);
+        assert_eq!(commits_over_drives(&p, &mut d, &relay, clocks, 5).await, 0);
+        joiner.host.mark_caught_up(&group);
+        assert_eq!(commits_over_drives(&p, &mut d, &relay, clocks, 6).await, 1);
+        drop(d);
+    }
+
+    /// A drive's maintenance pass that makes a `KeyPackage` current says so,
+    /// once.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_package_a_drive_makes_current_is_told_once() {
+        let alice = Party::open();
+        let relay = ScriptedRelay::start();
+        alice
+            .host
+            .routing()
+            .set_own(endpoints(&[&relay]), endpoints(&[&relay]));
+        let (state, rows) = (a_state(), Rows::default());
+        let p = publishing(&alice, &state, &rows);
+        let mut d = alice.host.drive().await.expect("a hold");
+        let read = crate::nostr::mls::SlotRead {
+            provision: Some(crate::nostr::mls::mint_slot_id()),
+            ..crate::nostr::mls::SlotRead::default()
+        };
+        assert!(d.note_own_slot_read(&read).await.is_ok(), "premise");
+        let _ = p.resume(&mut d).await;
+        drop(d);
+        assert!(
+            relay
+                .published()
+                .iter()
+                .any(|event| event.kind.as_u16() == 30443),
+            "premise: a package was published"
+        );
+        let told = || alice.host.take_key_package_replaced();
+        assert!(
+            told().is_some_and(|replaced| !replaced.consumed()),
+            "not told as a replacement no Welcome consumed"
+        );
+        assert!(told().is_none(), "told twice");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn admins_are_handed_over_and_the_last_is_never_demoted() {
+        let alice = Party::open();
+        let (bob, relay, group) = a_circle_bob_joined(&alice, Moved::new().clocks()).await;
+        let (state, rows) = (a_state(), Rows::default());
+        let p = publishing(&alice, &state, &rows);
+        let me = alice.keys.public_key().to_bytes();
+        let him = bob.keys.public_key().to_bytes();
+
+        let mut d = alice.host.drive().await.expect("a hold");
+        let offers = relay.offers();
+        assert!(matches!(
+            p.self_demote(&mut d, &group).await,
+            Err(CircleError::AdminSelfDemoteRequired)
+        ));
+        assert!(matches!(
+            p.leave(&mut d, &group, 1).await,
+            Err(CircleError::AdminSelfDemoteRequired)
+        ));
+        assert_eq!(
+            *rows.leave.lock().expect("rows"),
+            None,
+            "the refused leave was marked"
+        );
+        assert_eq!(relay.offers(), offers);
+        let handed = p
+            .admin_handoff(&mut d, &group, him)
+            .await
+            .unwrap_or_else(|_| panic!("the hand-over is asked"));
+        assert_eq!(handed.status, EvolutionStatus::Confirmed);
+        let mut admins = d.admin_pubkeys(&group).unwrap_or_default();
+        admins.sort_unstable();
+        let mut both = vec![me, him];
+        both.sort_unstable();
+        assert_eq!(admins, both);
+        let demoted = p
+            .self_demote(&mut d, &group)
+            .await
+            .unwrap_or_else(|_| panic!("the demotion is asked"));
+        assert_eq!(demoted.status, EvolutionStatus::Confirmed);
+        assert_eq!(d.admin_pubkeys(&group).unwrap_or_default(), vec![him]);
+        let left = p
+            .leave(&mut d, &group, 1)
+            .await
+            .unwrap_or_else(|_| panic!("the leave is asked"));
+        assert_eq!(left.status, LeaveStatus::Proposed);
+        drop(d);
+    }
+
+    // ── Creating a circle ────────────────────────────────────────────────────
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_circle_is_created_routed_and_its_welcomes_counted() {
+        for (inbox_takes, sent) in [(true, 1), (false, 0)] {
+            let alice = Party::open();
+            let bob = Party::open();
+            let (relay, inbox) = (ScriptedRelay::start(), ScriptedRelay::start());
+            let invited = key_package(&bob, &inbox).await;
+            if !inbox_takes {
+                inbox.on_publish(|event| {
+                    if event.kind == Kind::GiftWrap {
+                        Verdict::HangUp
+                    } else {
+                        Verdict::Keep
+                    }
+                });
+            }
+            let (state, rows) = (a_state(), Rows::default());
+            let p = publishing(&alice, &state, &rows);
+            let mut d = alice.host.drive().await.expect("a hold");
+            let request =
+                crate::nostr::mls::host_tests::circle_request(&endpoints(&[&relay]), vec![invited]);
+            let created = p
+                .create_circle(&mut d, request, vec![(bob.id(), endpoints(&[&inbox]))])
+                .await
+                .unwrap_or_else(|_| panic!("the circle is created"));
+            assert_eq!((created.welcomes_sent, created.welcomes_total), (sent, 1));
+            assert_eq!(
+                created.unsent_recipients.is_empty(),
+                inbox_takes,
+                "the unsent invitees"
+            );
+            // Routed: a location reaches the circle's relay.
+            let fix = p
+                .seal_location(&mut d, &created.group_id, a_fix(&alice))
+                .await
+                .unwrap_or_else(|_| panic!("the seal is asked"));
+            let (event, routing, publish) = sealed(fix);
+            assert_eq!((routing, publish), (CIRCLE, LocationPublish::Accepted));
+            let event = event.expect("the sealed event");
+            assert_eq!(event.kind, Kind::from(445_u16));
+            drop(d);
+            assert!(relay.published().iter().any(|kept| kept.id == event.id));
         }
     }
 
-    impl AuthRetry for Resend {
-        fn resend<'a>(
+    // ── Routes ───────────────────────────────────────────────────────────────
+
+    /// The circle's routes `party` holds: each routing id and the relays it
+    /// sends to.
+    fn routes_of(party: &Party, group: &GroupId) -> Vec<(Vec<u8>, Vec<TransportEndpoint>)> {
+        party
+            .host
+            .routing()
+            .group_subscriptions()
+            .into_iter()
+            .filter(|held| held.group_id == *group)
+            .map(|held| (held.transport_group_id, held.endpoints))
+            .collect()
+    }
+
+    fn sent_to(relay: &ScriptedRelay, event: Option<&nostr::prelude::Event>) -> bool {
+        let id = event.expect("the sealed event").id;
+        relay.published().iter().any(|kept| kept.id == id)
+    }
+
+    /// Once a change of relays is acknowledged, the circle's next location
+    /// and its next change go to the new relays, and nothing more to the one
+    /// it dropped; made in the foreground, it holds nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_confirmed_relay_change_sends_what_follows_to_the_new_relays() {
+        let alice = Party::open();
+        let bob = Party::open();
+        let (relay, other, inbox) = (
+            ScriptedRelay::start(),
+            ScriptedRelay::start(),
+            ScriptedRelay::start(),
+        );
+        let group = with_bob(&alice, &bob, &relay, &inbox).await;
+        let (state, rows) = (a_state(), Rows::default());
+        let p = publishing(&alice, &state, &rows);
+
+        let mut d = alice.host.drive().await.expect("a hold");
+        let changed = p
+            .update_relays(&mut d, &group, vec![other.url().to_owned()])
+            .await
+            .unwrap_or_else(|_| panic!("the change is asked"));
+        assert_eq!(changed.status, EvolutionStatus::Confirmed);
+        assert_eq!(
+            alice
+                .host
+                .notes()
+                .stands(&group, ChangeNote::AwaitsForeground),
+            Some(false)
+        );
+        assert_eq!(
+            routes_of(&alice, &group),
+            vec![(CIRCLE.to_vec(), endpoints(&[&other]))]
+        );
+        let on_dropped = relay.published().len();
+        let (event, _, publish) = sealed(
+            p.seal_location(&mut d, &group, a_fix(&alice))
+                .await
+                .unwrap_or_else(|_| panic!("the seal is asked")),
+        );
+        assert_eq!(publish, LocationPublish::Accepted);
+        let removed = p
+            .remove_members(&mut d, &group, vec![bob.id()])
+            .await
+            .unwrap_or_else(|_| panic!("the removal is asked"));
+        assert_eq!(removed.status, EvolutionStatus::Confirmed);
+        drop(d);
+        assert!(sent_to(&other, event.as_deref()));
+        assert_eq!(
+            other.published().len(),
+            2,
+            "the removal did not go to the new relay"
+        );
+        assert_eq!(
+            relay.published().len(),
+            on_dropped,
+            "the dropped relay was sent to"
+        );
+    }
+
+    /// Bob, a member, polls Alice's change of the circle's relays.
+    async fn a_peer_relay_change(
+        alice: &Party,
+        bob: &Party,
+        relay: &ScriptedRelay,
+        group: &GroupId,
+        other: &ScriptedRelay,
+        state: &ReceiveState,
+    ) {
+        let (alices, rows) = (a_state(), Rows::default());
+        let mut d = alice.host.drive().await.expect("a hold");
+        let changed = publishing(alice, &alices, &rows)
+            .update_relays(&mut d, group, vec![other.url().to_owned()])
+            .await
+            .unwrap_or_else(|_| panic!("the change is asked"));
+        assert_eq!(changed.status, EvolutionStatus::Confirmed);
+        drop(d);
+        let commit = relay.published().last().cloned().expect("the change");
+        let rows = Rows::default();
+        let polled = publishing(bob, state, &rows)
+            .ingest_for_poll(DriveMode::FinishOnly, &VerifiedEvent::from_local(commit))
+            .await;
+        assert!(polled.is_ok(), "the change is polled");
+    }
+
+    /// A member that applies another's change of the circle's relays in the
+    /// foreground sends its next location to the new relays.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_peers_relay_change_reroutes_the_next_location() {
+        let moved = Moved::new();
+        let alice = Party::open();
+        let (bob, relay, group) = a_circle_bob_joined(&alice, moved.clocks()).await;
+        let other = ScriptedRelay::start();
+        let (state, rows) = (a_state(), Rows::default());
+        a_peer_relay_change(&alice, &bob, &relay, &group, &other, &state).await;
+        moved.pass();
+        let p = publishing(&bob, &state, &rows);
+
+        let mut d = bob.host.drive().await.expect("a hold");
+        let before = epoch(&d, &group);
+        let _ = p.resume(&mut d).await;
+        assert_eq!(epoch(&d, &group), before + 1, "premise: applied");
+        assert_eq!(
+            routes_of(&bob, &group),
+            vec![(CIRCLE.to_vec(), endpoints(&[&other]))]
+        );
+        let on_dropped = relay.published().len();
+        let (event, _, _) = sealed(
+            p.seal_location(&mut d, &group, a_fix(&bob))
+                .await
+                .unwrap_or_else(|_| panic!("the seal is asked")),
+        );
+        drop(d);
+        assert!(sent_to(&other, event.as_deref()));
+        assert_eq!(
+            relay.published().len(),
+            on_dropped,
+            "the dropped relay was sent to"
+        );
+    }
+
+    /// A change of relays applied away from the foreground — another's, or
+    /// this device's acknowledged there — holds the circle's locations, and
+    /// is what its card names, until a full drive; then they go to the new
+    /// relays.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_relay_change_applied_away_holds_its_circle_until_a_full_drive() {
+        for own in [false, true] {
+            let (moved, uptime) = (Moved::new(), Arc::new(HandUptime::default()));
+            let clocks = Clocks {
+                uptime: uptime.clone(),
+                ..moved.clocks()
+            };
+            let other = ScriptedRelay::start();
+            let (state, rows) = (a_state(), Rows::default());
+            let (party, relay, group) = if own {
+                let alice = Party::open_beside(clocks, Beside::default());
+                let relay = ScriptedRelay::start();
+                let group = found(&alice, &[&relay], vec![]).await;
+                relay.on_publish(|_| Verdict::HangUp);
+                let mut d = alice.host.drive().await.expect("a hold");
+                let changed = publishing(&alice, &state, &rows)
+                    .update_relays(&mut d, &group, vec![other.url().to_owned()])
+                    .await
+                    .unwrap_or_else(|_| panic!("the change is asked"));
+                assert_eq!(changed.status, EvolutionStatus::Unresolved);
+                drop(d);
+                relay.on_publish(|_| Verdict::Keep);
+                (alice, relay, group)
+            } else {
+                let alice = Party::open();
+                let (bob, relay, group) = a_circle_bob_joined(&alice, clocks).await;
+                a_peer_relay_change(&alice, &bob, &relay, &group, &other, &state).await;
+                (bob, relay, group)
+            };
+            moved.pass();
+            uptime.advance(std::time::Duration::from_mins(1));
+            let p = publishing(&party, &state, &rows);
+            let awaits = || {
+                party
+                    .host
+                    .notes()
+                    .stands(&group, ChangeNote::AwaitsForeground)
+            };
+
+            let mut d = finish_only(&party).await;
+            let before = epoch(&d, &group);
+            let _ = p.resume(&mut d).await;
+            assert_eq!(epoch(&d, &group), before + 1, "premise: applied");
+            assert_eq!(awaits(), Some(true), "own: {own}");
+            assert_eq!(p.send_held(&mut d, &group), SendHeld::AwaitsForeground);
+            assert_eq!(
+                p.circle_recovery(&mut d, &group).ok().flatten(),
+                Some(RecoveryCause::AwaitsForeground)
+            );
+            let held = p
+                .seal_location(&mut d, &group, a_fix(&party))
+                .await
+                .unwrap_or_else(|_| panic!("the seal is asked"));
+            assert_eq!(deferred(&held), Some(SendHeld::AwaitsForeground));
+            drop(d);
+
+            let mut d = party.host.drive().await.expect("a hold");
+            let _ = p.resume(&mut d).await;
+            assert_eq!(awaits(), Some(false));
+            drop(d);
+            let on_dropped = relay.published().len();
+            let mut d = finish_only(&party).await;
+            assert_eq!(p.send_held(&mut d, &group), SendHeld::Nothing);
+            let (event, _, _) = sealed(
+                p.seal_location(&mut d, &group, a_fix(&party))
+                    .await
+                    .unwrap_or_else(|_| panic!("the seal is asked")),
+            );
+            drop(d);
+            assert!(sent_to(&other, event.as_deref()));
+            assert_eq!(relay.published().len(), on_dropped);
+        }
+    }
+
+    /// Away from the foreground, a circle whose route is not what its
+    /// routing component lists is held, whether or not that was written
+    /// down; a full drive routes it again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_route_its_component_does_not_list_holds_the_circle_away_from_the_foreground() {
+        let alice = Party::open();
+        let (relay, other) = (ScriptedRelay::start(), ScriptedRelay::start());
+        let group = found(&alice, &[&relay], vec![]).await;
+        let (state, rows) = (a_state(), Rows::default());
+        let p = publishing(&alice, &state, &rows);
+        alice.host.routing().set_circle(
+            CIRCLE.to_vec(),
+            Some(CircleRoute {
+                group: group.clone(),
+                relays: endpoints(&[&other]),
+                retained_since: None,
+            }),
+        );
+
+        let mut d = finish_only(&alice).await;
+        assert_eq!(p.send_held(&mut d, &group), SendHeld::AwaitsForeground);
+        drop(d);
+        assert_eq!(
+            alice
+                .host
+                .notes()
+                .stands(&group, ChangeNote::AwaitsForeground),
+            Some(false),
+            "premise: nothing written"
+        );
+        let mut d = alice.host.drive().await.expect("a hold");
+        let _ = p.resume(&mut d).await;
+        drop(d);
+        assert_eq!(
+            routes_of(&alice, &group),
+            vec![(CIRCLE.to_vec(), endpoints(&[&relay]))]
+        );
+        let mut d = finish_only(&alice).await;
+        assert_eq!(p.send_held(&mut d, &group), SendHeld::Nothing);
+        drop(d);
+    }
+
+    /// A relay change whose note could not be written away from the
+    /// foreground holds its circle there, and the next location a full hold
+    /// seals goes to the new relays, before any full drive.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_relay_change_left_unnoted_is_routed_by_the_next_full_seal() {
+        let (moved, uptime) = (Moved::new(), Arc::new(HandUptime::default()));
+        let clocks = Clocks {
+            uptime: uptime.clone(),
+            ..moved.clocks()
+        };
+        let notes = Arc::new(Unnoted::default());
+        let alice = Party::open_beside(
+            clocks,
+            Beside {
+                notes: notes.clone(),
+                ..Beside::default()
+            },
+        );
+        let (relay, other) = (ScriptedRelay::start(), ScriptedRelay::start());
+        let group = found(&alice, &[&relay], vec![]).await;
+        let (state, rows) = (a_state(), Rows::default());
+        let p = publishing(&alice, &state, &rows);
+        relay.on_publish(|_| Verdict::HangUp);
+        let mut d = alice.host.drive().await.expect("a hold");
+        let changed = p
+            .update_relays(&mut d, &group, vec![other.url().to_owned()])
+            .await
+            .unwrap_or_else(|_| panic!("the change is asked"));
+        assert_eq!(changed.status, EvolutionStatus::Unresolved);
+        drop(d);
+        relay.on_publish(|_| Verdict::Keep);
+        moved.pass();
+        uptime.advance(std::time::Duration::from_mins(1));
+        notes.unwritten.store(true, Ordering::Release);
+
+        let mut d = finish_only(&alice).await;
+        let before = epoch(&d, &group);
+        let _ = p.resume(&mut d).await;
+        assert_eq!(epoch(&d, &group), before + 1, "premise: applied");
+        assert_eq!(p.send_held(&mut d, &group), SendHeld::AwaitsForeground);
+        drop(d);
+        assert_eq!(
+            routes_of(&alice, &group),
+            vec![(CIRCLE.to_vec(), endpoints(&[&relay]))],
+            "premise: the route stayed"
+        );
+
+        let on_dropped = relay.published().len();
+        let mut d = alice.host.drive().await.expect("a hold");
+        let (event, _, _) = sealed(
+            p.seal_location(&mut d, &group, a_fix(&alice))
+                .await
+                .unwrap_or_else(|_| panic!("the seal is asked")),
+        );
+        drop(d);
+        assert!(sent_to(&other, event.as_deref()));
+        assert_eq!(
+            relay.published().len(),
+            on_dropped,
+            "the dropped relay was sent to"
+        );
+    }
+
+    /// An entry of a circle's relays Haven does not dial is left out of its
+    /// route, the rest kept, and holds nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_relay_haven_does_not_dial_is_left_out_of_the_route_and_the_rest_kept() {
+        let alice = Party::open();
+        let (relay, other) = (ScriptedRelay::start(), ScriptedRelay::start());
+        let group = found(&alice, &[&relay], vec![]).await;
+        let (state, rows) = (a_state(), Rows::default());
+        let p = publishing(&alice, &state, &rows);
+
+        let mut d = alice.host.drive().await.expect("a hold");
+        let changed = p
+            .update_relays(
+                &mut d,
+                &group,
+                vec![other.url().to_owned(), "wss://10.0.0.1".to_owned()],
+            )
+            .await
+            .unwrap_or_else(|_| panic!("the change is asked"));
+        assert_eq!(changed.status, EvolutionStatus::Confirmed);
+        drop(d);
+        assert_eq!(
+            routes_of(&alice, &group),
+            vec![(CIRCLE.to_vec(), endpoints(&[&other]))]
+        );
+        let mut d = finish_only(&alice).await;
+        assert_eq!(p.send_held(&mut d, &group), SendHeld::Nothing);
+        let (event, _, publish) = sealed(
+            p.seal_location(&mut d, &group, a_fix(&alice))
+                .await
+                .unwrap_or_else(|_| panic!("the seal is asked")),
+        );
+        drop(d);
+        assert_eq!(publish, LocationPublish::Accepted);
+        assert!(sent_to(&other, event.as_deref()));
+    }
+
+    /// At an open every live circle is routed as its routing component
+    /// lists, before anything can be sent.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn every_live_circle_is_routed_at_the_open() {
+        let alice = Party::open();
+        let relay = ScriptedRelay::start();
+        let group = found(&alice, &[&relay], vec![]).await;
+        let alice = alice.reopened();
+        assert_eq!(
+            routes_of(&alice, &group),
+            vec![(CIRCLE.to_vec(), endpoints(&[&relay]))]
+        );
+    }
+
+    /// A circle joined on the user's consent is routed by the join itself,
+    /// as its routing component lists.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_circle_joined_is_routed_by_its_join() {
+        let (alice, bob) = (Party::open(), Party::open());
+        let (relay, inbox) = (ScriptedRelay::start(), ScriptedRelay::start());
+        let group = with_bob(&alice, &bob, &relay, &inbox).await;
+        let wrap = VerifiedEvent::from_local(inbox.published()[0].clone());
+        assert!(routes_of(&bob, &group).is_empty(), "premise: no route yet");
+
+        let mut rx = bob
+            .host
+            .receive(DriveMode::FinishOnly)
+            .await
+            .expect("a hold");
+        let joined = crate::nostr::mls::accept_welcome(&mut rx, &bob.host, &a_state(), &wrap).await;
+        drop(rx);
+        assert!(joined.is_ok(), "the Welcome is handed to the runtime");
+        assert_eq!(
+            routes_of(&bob, &group),
+            vec![(CIRCLE.to_vec(), endpoints(&[&relay]))]
+        );
+    }
+
+    /// A circle this device forgot has no route.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_forgotten_circle_has_no_route() {
+        let alice = Party::open();
+        let relay = ScriptedRelay::start();
+        let group = found(&alice, &[&relay], vec![]).await;
+        let (state, rows) = (a_state(), Rows::default());
+        let p = publishing(&alice, &state, &rows);
+
+        let mut d = alice.host.drive().await.expect("a hold");
+        assert!(d
+            .local(Some(&group), |rt| rt.forget_group_local(&group))
+            .unwrap_or(false));
+        let _ = p.resume(&mut d).await;
+        drop(d);
+        assert!(routes_of(&alice, &group).is_empty());
+    }
+
+    /// Alice's own circle, routed by `[1; 32]` on `own`, and Bob's with her
+    /// in it, routed by `[2; 32]` on `relay`.
+    struct Two {
+        alice: Party,
+        bob: Party,
+        moved: Moved,
+        own: ScriptedRelay,
+        relay: ScriptedRelay,
+        mine: GroupId,
+        theirs: GroupId,
+    }
+
+    async fn two_circles() -> Two {
+        two_circles_on(None).await
+    }
+
+    /// [`two_circles`], Alice's uptime on `uptime` when one is given.
+    async fn two_circles_on(uptime: Option<Arc<HandUptime>>) -> Two {
+        let moved = Moved::new();
+        let clocks = uptime.map_or_else(
+            || moved.clocks(),
+            |uptime| Clocks {
+                uptime,
+                ..moved.clocks()
+            },
+        );
+        let alice = Party::open_beside(clocks, Beside::default());
+        let bob = Party::open();
+        let (own, relay, inbox) = (
+            ScriptedRelay::start(),
+            ScriptedRelay::start(),
+            ScriptedRelay::start(),
+        );
+        let mine = found_at(&alice, [1; 32], &[&own], vec![]).await;
+        let invited = key_package(&alice, &inbox).await;
+        bob.host
+            .routing()
+            .set_inbox(alice.id(), endpoints(&[&inbox]));
+        let theirs = found_at(&bob, [2; 32], &[&relay], vec![invited]).await;
+        let wrap = VerifiedEvent::from_local(inbox.published()[0].clone());
+        let mut rx = alice
+            .host
+            .receive(DriveMode::FinishOnly)
+            .await
+            .expect("a hold");
+        let joined =
+            crate::nostr::mls::accept_welcome(&mut rx, &alice.host, &a_state(), &wrap).await;
+        drop(rx);
+        assert!(joined.is_ok(), "premise: Alice joined");
+        Two {
+            alice,
+            bob,
+            moved,
+            own,
+            relay,
+            mine,
+            theirs,
+        }
+    }
+
+    /// Bob moves his circle onto `onto`; Alice takes the move in, in a full
+    /// drive, with `rows`.
+    async fn moved_onto(two: &Two, onto: [u8; 32], rows: &Rows) {
+        let (bobs, bob_rows) = (a_state(), Rows::default());
+        let routing =
+            NostrRoutingV1::new(onto, vec![two.relay.url().to_owned()]).expect("a routing");
+        let intent = SendIntent::UpdateAppComponents {
+            group_id: two.theirs.clone(),
+            updates: vec![AppComponentData {
+                component_id: NOSTR_ROUTING_COMPONENT_ID,
+                data: encode_nostr_routing_v1(&routing).expect("encodes"),
+            }],
+        };
+        let mut d = two.bob.host.drive().await.expect("a hold");
+        let made = publishing(&two.bob, &bobs, &bob_rows)
+            .make(&mut d, &two.theirs, intent, &[])
+            .await
+            .unwrap_or_else(|_| panic!("the move is asked"));
+        assert_eq!(made.status, EvolutionStatus::Confirmed);
+        drop(d);
+        let commit = two.relay.published().last().cloned().expect("the move");
+        let state = a_state();
+        let p = publishing(&two.alice, &state, rows);
+        let polled = p
+            .ingest_for_poll(DriveMode::FinishOnly, &VerifiedEvent::from_local(commit))
+            .await;
+        assert!(polled.is_ok(), "the move is polled");
+        two.moved.pass();
+        let mut d = two.alice.host.drive().await.expect("a hold");
+        let before = epoch(&d, &two.theirs);
+        let _ = p.resume(&mut d).await;
+        assert_eq!(epoch(&d, &two.theirs), before + 1, "premise: applied");
+        drop(d);
+    }
+
+    /// Asserts each of `groups` held by a routing collision: no route,
+    /// nothing sealed or sent, the card naming it.
+    async fn held_by_collision(two: &Two, rows: &Rows, groups: &[&GroupId]) {
+        let state = a_state();
+        let p = publishing(&two.alice, &state, rows);
+        let sent = (two.own.published().len(), two.relay.published().len());
+        let mut d = two.alice.host.drive().await.expect("a hold");
+        for group in groups {
+            assert!(routes_of(&two.alice, group).is_empty(), "a route stands");
+            assert_eq!(p.send_held(&mut d, group), SendHeld::RoutingCollision);
+            assert_eq!(
+                p.circle_recovery(&mut d, group).ok().flatten(),
+                Some(RecoveryCause::RoutingCollision)
+            );
+            let held = p
+                .seal_location(&mut d, group, a_fix(&two.alice))
+                .await
+                .unwrap_or_else(|_| panic!("the seal is asked"));
+            assert_eq!(deferred(&held), Some(SendHeld::RoutingCollision));
+        }
+        drop(d);
+        let now = (two.own.published().len(), two.relay.published().len());
+        assert_eq!(now, sent, "something was sent");
+    }
+
+    /// `group` is forgotten on this device and its route brought to that,
+    /// as the session's owner does when a leave ends.
+    async fn forgotten(two: &Two, group: &GroupId) {
+        let mut d = two.alice.host.drive().await.expect("a hold");
+        assert!(d
+            .local(Some(group), |rt| rt.forget_group_local(group))
+            .unwrap_or(false));
+        reroute(&**d, &two.alice.host, &[], group);
+        drop(d);
+    }
+
+    /// After a full drive with `rows`, and a route refresh of each of
+    /// `groups` with nothing colliding, each is still held by the collision.
+    async fn still_held(two: &Two, rows: &Rows, groups: &[&GroupId]) {
+        let state = a_state();
+        let p = publishing(&two.alice, &state, rows);
+        let mut d = two.alice.host.drive().await.expect("a hold");
+        let _ = p.resume(&mut d).await;
+        for group in groups {
+            reroute(&**d, &two.alice.host, &[], group);
+        }
+        drop(d);
+        for group in groups {
+            assert_eq!(
+                two.alice
+                    .host
+                    .notes()
+                    .stands(group, ChangeNote::RoutingCollision),
+                Some(true)
+            );
+        }
+        held_by_collision(two, rows, groups).await;
+    }
+
+    /// A peer's move of a circle onto the routing id of another circle of
+    /// this device holds both, and the one moved stays held once the other
+    /// is left.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_circle_moved_onto_another_circles_routing_id_holds_both_and_one_left_frees_none() {
+        let two = two_circles().await;
+        let rows = Rows::default();
+        moved_onto(&two, [1; 32], &rows).await;
+        held_by_collision(&two, &rows, &[&two.mine, &two.theirs]).await;
+
+        forgotten(&two, &two.mine).await;
+        still_held(&two, &rows, &[&two.theirs]).await;
+    }
+
+    /// A circle this device holds stays held once a newcomer that collided
+    /// with its routing id is left — the newcomer joined by a Welcome naming
+    /// the id, or moved onto it: the engine routes the id to neither then.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_circle_stays_held_once_a_newcomer_on_its_routing_id_is_left() {
+        for welcome in [true, false] {
+            let two = two_circles().await;
+            let rows = Rows::default();
+            let newcomer = if welcome {
+                let carol = Party::open();
+                let (hers, inbox) = (ScriptedRelay::start(), ScriptedRelay::start());
+                let invited = key_package(&two.alice, &inbox).await;
+                carol
+                    .host
+                    .routing()
+                    .set_inbox(two.alice.id(), endpoints(&[&inbox]));
+                let group = found_at(&carol, [2; 32], &[&hers], vec![invited]).await;
+                let wrap = VerifiedEvent::from_local(inbox.published()[0].clone());
+                let mut rx = two
+                    .alice
+                    .host
+                    .receive(DriveMode::FinishOnly)
+                    .await
+                    .expect("a hold");
+                let joined =
+                    crate::nostr::mls::accept_welcome(&mut rx, &two.alice.host, &a_state(), &wrap)
+                        .await;
+                drop(rx);
+                assert!(joined.is_ok(), "premise: Alice joined Carol's circle");
+                group
+            } else {
+                let state = a_state();
+                let p = publishing(&two.alice, &state, &rows);
+                let routing = NostrRoutingV1::new([2; 32], vec![two.own.url().to_owned()])
+                    .expect("a routing");
+                let intent = SendIntent::UpdateAppComponents {
+                    group_id: two.mine.clone(),
+                    updates: vec![AppComponentData {
+                        component_id: NOSTR_ROUTING_COMPONENT_ID,
+                        data: encode_nostr_routing_v1(&routing).expect("encodes"),
+                    }],
+                };
+                let mut d = two.alice.host.drive().await.expect("a hold");
+                let made = p
+                    .make(&mut d, &two.mine, intent, &[])
+                    .await
+                    .unwrap_or_else(|_| panic!("the move is asked"));
+                drop(d);
+                assert_eq!(made.status, EvolutionStatus::Confirmed, "premise: moved");
+                two.mine.clone()
+            };
+            held_by_collision(&two, &rows, &[&two.theirs, &newcomer]).await;
+
+            forgotten(&two, &newcomer).await;
+            still_held(&two, &rows, &[&two.theirs]).await;
+        }
+    }
+
+    /// A move onto a routing id the rows say another circle held of late
+    /// holds both, and neither is freed by a route refresh, with the rows or
+    /// without them, nor once the rows no longer hold it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_move_onto_another_circles_earlier_routing_id_holds_both_after_its_claim_is_gone() {
+        let two = two_circles().await;
+        let rows = Rows::default();
+        rows.claim(Some(&[([1; 32], &two.mine), ([3; 32], &two.mine)]));
+        moved_onto(&two, [3; 32], &rows).await;
+        held_by_collision(&two, &rows, &[&two.mine, &two.theirs]).await;
+        still_held(&two, &rows, &[&two.mine, &two.theirs]).await;
+
+        rows.claim(Some(&[([1; 32], &two.mine)]));
+        still_held(&two, &rows, &[&two.mine, &two.theirs]).await;
+    }
+
+    /// A move onto the routing id of a circle the rows hold and the
+    /// runtime does not (quarantined) holds the moved circle, and only it,
+    /// after the claim is gone too.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_move_onto_a_quarantined_circles_routing_id_holds_it() {
+        let two = two_circles().await;
+        let rows = Rows::default();
+        let quarantined = GroupId::new(vec![0x71; 32]);
+        rows.claim(Some(&[([4; 32], &quarantined)]));
+        moved_onto(&two, [4; 32], &rows).await;
+        held_by_collision(&two, &rows, &[&two.theirs]).await;
+        let state = a_state();
+        let p = publishing(&two.alice, &state, &rows);
+        let mut d = two.alice.host.drive().await.expect("a hold");
+        assert_eq!(p.send_held(&mut d, &two.mine), SendHeld::Nothing);
+        drop(d);
+
+        rows.claim(Some(&[]));
+        still_held(&two, &rows, &[&two.theirs]).await;
+    }
+
+    /// Rows that cannot say what they hold hold every circle, and a
+    /// collision stays once they can.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rows_that_cannot_be_read_hold_every_circle_and_end_no_collision() {
+        let two = two_circles().await;
+        let rows = Rows::default();
+        rows.claim(None);
+        let state = a_state();
+        let p = publishing(&two.alice, &state, &rows);
+        let mut d = two.alice.host.drive().await.expect("a hold");
+        for group in [&two.mine, &two.theirs] {
+            assert_eq!(p.send_held(&mut d, group), SendHeld::RoutingCollision);
+        }
+        drop(d);
+
+        rows.claim(Some(&[]));
+        moved_onto(&two, [1; 32], &rows).await;
+        forgotten(&two, &two.mine).await;
+        rows.claim(None);
+        still_held(&two, &rows, &[&two.theirs]).await;
+        rows.claim(Some(&[]));
+        still_held(&two, &rows, &[&two.theirs]).await;
+    }
+
+    /// A roster change folded in a drive that may make no change withdraws
+    /// the Welcomes it leaves unwanted.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_roster_change_folded_away_from_the_foreground_withdraws_what_it_leaves_unwanted() {
+        let (moved, uptime) = (Moved::new(), Arc::new(HandUptime::default()));
+        let clocks = Clocks {
+            uptime: uptime.clone(),
+            ..moved.clocks()
+        };
+        let alice = Party::open_beside(clocks, Beside::default());
+        let bob = Party::open();
+        let (relay, inbox) = (ScriptedRelay::start(), ScriptedRelay::start());
+        let invited = key_package(&bob, &inbox).await;
+        inbox.on_publish(|event| {
+            if event.kind == Kind::GiftWrap {
+                Verdict::HangUp
+            } else {
+                Verdict::Keep
+            }
+        });
+        alice
+            .host
+            .routing()
+            .set_inbox(bob.id(), endpoints(&[&inbox]));
+        let group = found(&alice, &[&relay], vec![invited]).await;
+        let (state, rows) = (a_state(), Rows::default());
+        let p = publishing(&alice, &state, &rows);
+
+        relay.on_publish(|_| Verdict::HangUp);
+        let mut d = alice.host.drive().await.expect("a hold");
+        let removed = p
+            .remove_members(&mut d, &group, vec![bob.id()])
+            .await
+            .unwrap_or_else(|_| panic!("the removal is asked"));
+        assert_eq!(removed.status, EvolutionStatus::Unresolved);
+        drop(d);
+
+        relay.on_publish(|_| Verdict::Keep);
+        moved.pass();
+        uptime.advance(std::time::Duration::from_mins(1));
+        let mut d = finish_only(&alice).await;
+        let _ = p.resume(&mut d).await;
+        assert!(!listed(&d, &group, &bob.id()), "premise: acknowledged");
+        assert_eq!(
+            welcome_states(&mut d, &group),
+            vec![(bob.id(), WelcomeState::NotDeliverable)]
+        );
+        drop(d);
+    }
+
+    // ── Locations ────────────────────────────────────────────────────────────
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_location_is_told_as_its_relays_answered_and_never_kept() {
+        for (verdict, told) in [
+            (0, LocationPublish::Accepted),
+            (1, LocationPublish::Refused),
+            (2, LocationPublish::Unreachable),
+        ] {
+            let alice = Party::open();
+            let relay = ScriptedRelay::start();
+            let group = found(&alice, &[&relay], vec![]).await;
+            relay.on_publish(move |_| match verdict {
+                0 => Verdict::Keep,
+                1 => Verdict::Refuse("blocked: not here".to_owned()),
+                _ => Verdict::HangUp,
+            });
+            let (state, rows) = (a_state(), Rows::default());
+            let p = publishing(&alice, &state, &rows);
+            let mut rx = alice
+                .host
+                .receive(DriveMode::FinishOnly)
+                .await
+                .expect("a hold");
+            let fix = p
+                .seal_location(&mut rx, &group, a_fix(&alice))
+                .await
+                .unwrap_or_else(|_| panic!("the seal is asked"));
+            assert_eq!(sealed(fix).2, told);
+            let kept = alice
+                .host
+                .store()
+                .list_outbound_fanouts_for_group(&group)
+                .unwrap_or_else(|_| panic!("the records are read"))
+                .iter()
+                .filter(|row| row.application_message().is_some())
+                .count();
+            assert_eq!(kept, 0, "a location was kept");
+            drop(rx);
+        }
+    }
+
+    // ── Leaving ──────────────────────────────────────────────────────────────
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_leave_holds_every_seal_and_ends_only_at_its_bound() {
+        let alice = Party::open();
+        let (bob, relay, group) = a_circle_bob_joined(&alice, Moved::new().clocks()).await;
+        let (state, rows) = (a_state(), Rows::default());
+        let p = publishing(&bob, &state, &rows);
+        let at = 1_000_000_u64;
+
+        let mut d = bob.host.drive().await.expect("a hold");
+        let left = p
+            .leave(&mut d, &group, at)
+            .await
+            .unwrap_or_else(|_| panic!("the leave is asked"));
+        assert_eq!(left.status, LeaveStatus::Proposed);
+        assert_eq!(*rows.leave.lock().expect("rows"), Some(at));
+        let held = p
+            .seal_location(&mut d, &group, a_fix(&bob))
+            .await
+            .unwrap_or_else(|_| panic!("the seal is asked"));
+        assert_eq!(deferred(&held), Some(SendHeld::Leaving));
+        let offers = relay.offers();
+        let inside = p
+            .resume_leave(&mut d, &group, at + LEAVE_BOUND_MS - 1)
+            .await
+            .unwrap_or_else(|_| panic!("the leave carries on"));
+        assert_ne!(inside.status, LeaveStatus::Completed);
+        assert_eq!(relay.offers(), offers, "the leave was asked twice");
+        assert_eq!(*rows.ended.lock().expect("rows"), 0);
+        let past = p
+            .resume_leave(&mut d, &group, at + LEAVE_BOUND_MS)
+            .await
+            .unwrap_or_else(|_| panic!("the leave ends"));
+        assert_eq!(past.status, LeaveStatus::Completed);
+        assert_eq!(*rows.ended.lock().expect("rows"), 1);
+        let after = p
+            .resume_leave(&mut d, &group, at + LEAVE_BOUND_MS)
+            .await
+            .unwrap_or_else(|_| panic!("nothing to carry on"));
+        assert_eq!(after.status, LeaveStatus::NotLeaving);
+        drop(d);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_leave_asked_ahead_of_a_clock_set_back_or_from_a_circle_of_one_ends_at_once() {
+        let alice = Party::open();
+        let (bob, _relay, group) = a_circle_bob_joined(&alice, Moved::new().clocks()).await;
+        let (state, rows) = (a_state(), Rows::default());
+        let p = publishing(&bob, &state, &rows);
+        let at = 10 * LEAVE_BOUND_MS;
+        *rows.leave.lock().expect("rows") = Some(at);
+        let mut d = bob.host.drive().await.expect("a hold");
+        let ahead = p
+            .resume_leave(&mut d, &group, at - LEAVE_BOUND_MS - 1)
+            .await
+            .unwrap_or_else(|_| panic!("the leave ends"));
+        assert_eq!(ahead.status, LeaveStatus::Completed);
+        drop(d);
+
+        let carol = Party::open();
+        let alone = found(&carol, &[&ScriptedRelay::start()], vec![]).await;
+        let rows = Rows::default();
+        let p = publishing(&carol, &state, &rows);
+        let mut d = carol.host.drive().await.expect("a hold");
+        let left = p
+            .leave(&mut d, &alone, at)
+            .await
+            .unwrap_or_else(|_| panic!("the leave ends"));
+        assert_eq!(left.status, LeaveStatus::Completed);
+        assert_eq!(*rows.ended.lock().expect("rows"), 1);
+        drop(d);
+    }
+
+    /// A leave whose circle's roster or admins cannot be read is refused
+    /// before it is marked: the circle is not held as being left, and
+    /// nothing is sent.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_leave_whose_roster_cannot_be_read_is_refused_unmarked() {
+        // The roster is the circle's record; its admins are read from its
+        // MLS state, loaded afresh once the cache's generation is unread.
+        for unread in [
+            &["cgka_groups"][..],
+            &["cgka_openmls_write_epoch", "openmls_values"][..],
+        ] {
+            let alice = Party::open();
+            let (_bob, relay, group) = a_circle_bob_joined(&alice, Moved::new().clocks()).await;
+            let (state, rows) = (a_state(), Rows::default());
+            let p = publishing(&alice, &state, &rows);
+            let key = StorageConfig::test_sqlcipher_key().expect("the test key");
+            let offers = relay.offers();
+            let fault = |on: bool| {
+                for table in unread {
+                    set_table_read_fault_for_test(&alice.db_path(), &key, table, on)
+                        .expect("the fault is set or cleared");
+                }
+            };
+
+            let mut d = alice.host.drive().await.expect("a hold");
+            fault(true);
+            let left = p.leave(&mut d, &group, 1).await;
+            fault(false);
+            assert!(
+                matches!(left, Err(CircleError::Mls(_))),
+                "{unread:?}: the leave was not refused"
+            );
+            assert_eq!(
+                *rows.leave.lock().expect("rows"),
+                None,
+                "{unread:?}: the refused leave was marked"
+            );
+            assert_eq!(p.send_held(&mut d, &group), SendHeld::Nothing);
+            drop(d);
+            assert_eq!(relay.offers(), offers);
+        }
+    }
+
+    // ── The drive ────────────────────────────────────────────────────────────
+    /// An advance a drive owed and could not make — its circle's records or
+    /// the circles themselves unreadable — is owed again, and a relay change
+    /// it applied away from the foreground still holds that circle.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_advance_owed_and_not_made_is_owed_again_and_its_circle_still_held() {
+        for table in ["cgka_own_commit_intents", "cgka_groups"] {
+            let alice = Party::open();
+            let relay = ScriptedRelay::start();
+            let group = found(&alice, &[&relay], vec![]).await;
+            let (state, rows) = (a_state(), Rows::default());
+            state.owe_advance(std::slice::from_ref(&group));
+            assert!(alice
+                .host
+                .notes()
+                .note(&group, ChangeNote::AwaitsForeground));
+            let p = publishing(&alice, &state, &rows);
+            let key = StorageConfig::test_sqlcipher_key().expect("the test key");
+
+            let mut d = alice.host.drive().await.expect("a hold");
+            set_table_read_fault_for_test(&alice.db_path(), &key, table, true)
+                .expect("the fault is set");
+            let _ = p.resume(&mut d).await;
+            set_table_read_fault_for_test(&alice.db_path(), &key, table, false)
+                .expect("the fault is cleared");
+            drop(d);
+            assert_eq!(
+                state.take_owed_advance(),
+                vec![group.clone()],
+                "{table}: the owed advance was dropped"
+            );
+            assert_eq!(
+                alice
+                    .host
+                    .notes()
+                    .stands(&group, ChangeNote::AwaitsForeground),
+                Some(true),
+                "{table}: the hold ended with the circle not advanced"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_resume_cut_short_owes_back_what_it_took() {
+        let alice = Party::open();
+        let relay = ScriptedRelay::start();
+        let group = found(&alice, &[&relay], vec![]).await;
+        let (state, rows) = (a_state(), Rows::default());
+        state.owe_advance(std::slice::from_ref(&group));
+        let p = publishing(&alice, &state, &rows);
+        let mut d = alice
+            .host
+            .drive_background(BackgroundSends {
+                permitted: true,
+                window: None,
+                epoch: alice.latch.epoch(),
+            })
+            .await
+            .unwrap_or_else(|_| panic!("a hold"));
+        alice.latch.end();
+        let resumed = p.resume(&mut d).await;
+        assert!(resumed.cut_short);
+        drop(d);
+        assert_eq!(state.take_owed_advance(), vec![group]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_relay_change_made_away_holds_its_circle_until_a_full_resume() {
+        let alice = Party::open();
+        let relay = ScriptedRelay::start();
+        let group = found(&alice, &[&relay], vec![]).await;
+        assert!(alice
+            .host
+            .notes()
+            .note(&group, ChangeNote::AwaitsForeground));
+        let (state, rows) = (a_state(), Rows::default());
+        let p = publishing(&alice, &state, &rows);
+
+        let mut d = finish_only(&alice).await;
+        assert_eq!(p.send_held(&mut d, &group), SendHeld::AwaitsForeground);
+        let resumed = p.resume(&mut d).await;
+        assert!(!resumed.cut_short);
+        assert_eq!(p.send_held(&mut d, &group), SendHeld::AwaitsForeground);
+        drop(d);
+
+        let mut d = alice.host.drive().await.expect("a hold");
+        let _ = p.resume(&mut d).await;
+        assert_eq!(
+            alice
+                .host
+                .notes()
+                .stands(&group, ChangeNote::AwaitsForeground),
+            Some(false)
+        );
+        drop(d);
+        let mut d = finish_only(&alice).await;
+        assert_eq!(p.send_held(&mut d, &group), SendHeld::Nothing);
+    }
+
+    /// A Welcome still owed to someone removed before they joined is
+    /// withdrawn; one whose circle holds a commit of this device's
+    /// unpublished cannot be judged, and stays owed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_welcome_nobody_wants_is_withdrawn_and_one_that_cannot_be_judged_is_kept() {
+        for (acknowledged, told) in [
+            (true, WelcomeState::NotDeliverable),
+            (false, WelcomeState::Pending),
+        ] {
+            let alice = Party::open();
+            let bob = Party::open();
+            let (relay, inbox) = (ScriptedRelay::start(), ScriptedRelay::start());
+            let invited_package = key_package(&bob, &inbox).await;
+            inbox.on_publish(|event| {
+                if event.kind == Kind::GiftWrap {
+                    Verdict::HangUp
+                } else {
+                    Verdict::Keep
+                }
+            });
+            alice
+                .host
+                .routing()
+                .set_inbox(bob.id(), endpoints(&[&inbox]));
+            let group = found(&alice, &[&relay], vec![invited_package]).await;
+            if !acknowledged {
+                relay.on_publish(|_| Verdict::HangUp);
+            }
+            let (state, rows) = (a_state(), Rows::default());
+            let p = publishing(&alice, &state, &rows);
+
+            let mut d = alice.host.drive().await.expect("a hold");
+            assert_eq!(
+                welcome_states(&mut d, &group),
+                vec![(bob.id(), WelcomeState::Pending)]
+            );
+            let removed = p
+                .remove_members(&mut d, &group, vec![bob.id()])
+                .await
+                .unwrap_or_else(|_| panic!("the removal is asked"));
+            assert_eq!(
+                removed.status,
+                if acknowledged {
+                    EvolutionStatus::Confirmed
+                } else {
+                    EvolutionStatus::Unresolved
+                }
+            );
+            p.withdraw_unwanted_welcomes(&mut d);
+            assert_eq!(welcome_states(&mut d, &group), vec![(bob.id(), told)]);
+            drop(d);
+        }
+    }
+
+    /// A Welcome is wanted while its circle is held and not ended on this
+    /// device and lists its invitee; it cannot be judged while the record
+    /// cannot be read or a commit of this device's is staged unpublished.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_welcome_is_wanted_only_while_its_circle_lists_its_invitee() {
+        let alice = Party::open();
+        let bob = Party::open();
+        let (relay, inbox) = (ScriptedRelay::start(), ScriptedRelay::start());
+        let group = with_bob(&alice, &bob, &relay, &inbox).await;
+        let (state, rows) = (a_state(), Rows::default());
+        let p = publishing(&alice, &state, &rows);
+        let mut d = alice.host.drive().await.expect("a hold");
+        let record = d
+            .group_record(&group)
+            .unwrap_or_else(|_| panic!("the record is read"));
+        let stable = d.epoch_state(&group);
+        let wanted = |record: Result<MlsGroup, AccountError>, state: Option<&EpochState>| {
+            welcome_still_wanted(&record, state, &bob.id())
+        };
+        let mut unlisted = record.clone();
+        unlisted.members.retain(|member| member.id != bob.id());
+        let mut removed = record.clone();
+        removed.removed = true;
+
+        assert_eq!(wanted(Ok(record.clone()), stable.as_ref()), Some(true));
+        assert_eq!(wanted(Ok(unlisted.clone()), stable.as_ref()), Some(false));
+        assert_eq!(wanted(Ok(removed), stable.as_ref()), Some(false));
+        let not_held = AccountError::Engine(EngineError::Storage(StorageError::NotFound));
+        assert_eq!(wanted(Err(not_held), None), Some(false));
+        let quarantined = AccountError::Engine(EngineError::UnknownGroup(group.clone()));
+        assert_eq!(wanted(Err(quarantined), None), None);
+
+        relay.on_publish(|_| Verdict::HangUp);
+        let staged = p
+            .remove_members(&mut d, &group, vec![bob.id()])
+            .await
+            .unwrap_or_else(|_| panic!("the removal is asked"));
+        assert_eq!(staged.status, EvolutionStatus::Unresolved);
+        let pending = d.epoch_state(&group);
+        assert!(matches!(pending, Some(EpochState::PendingPublish(_))));
+        assert_eq!(wanted(Ok(unlisted), pending.as_ref()), None);
+        drop(d);
+    }
+
+    // ── A change MDK holds queued ────────────────────────────────────────────
+
+    /// A change MDK holds queued is made by a drive that may make changes,
+    /// and by no other.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_queued_change_is_made_only_by_a_drive_that_may_make_it() {
+        let alice = Party::open();
+        let (bob, _relay, group) = a_circle_bob_joined(&alice, Moved::new().clocks()).await;
+        let (state, rows) = (a_state(), Rows::default());
+        let p = publishing(&alice, &state, &rows);
+        let (me, him) = (
+            alice.keys.public_key().to_bytes(),
+            bob.keys.public_key().to_bytes(),
+        );
+        let payload = admin_policy_payload_for_test(&[me, him]).expect("a payload");
+        queue_admin_policy_intent_for_test(&alice.host, &group, payload.clone())
+            .await
+            .unwrap_or_else(|_| panic!("the change is queued"));
+        let queued = || {
+            queued_admin_policy_payloads_for_test(&alice.host, &group)
+                .unwrap_or_else(|_| panic!("the queue is read"))
+        };
+        assert_eq!(queued(), vec![payload.clone()]);
+
+        let mut d = finish_only(&alice).await;
+        let _ = p.resume(&mut d).await;
+        assert_eq!(d.admin_pubkeys(&group).unwrap_or_default(), vec![me]);
+        drop(d);
+        assert_eq!(
+            queued(),
+            vec![payload],
+            "a hold that may not make it took it"
+        );
+
+        let mut d = alice.host.drive().await.expect("a hold");
+        let resumed = p.resume(&mut d).await;
+        assert!(!resumed.errored);
+        let mut admins = d.admin_pubkeys(&group).unwrap_or_default();
+        admins.sort_unstable();
+        let mut both = vec![me, him];
+        both.sort_unstable();
+        assert_eq!(admins, both, "the queued change was not made");
+        drop(d);
+        assert!(queued().is_empty());
+    }
+
+    // ── Polling ──────────────────────────────────────────────────────────────
+
+    /// A polled commit MDK can only buffer holds the cursor, and its circle
+    /// is owed to the next plane with the wait; once the window has passed,
+    /// that plane applies it. An event Haven's screen refuses is no evidence.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_polled_commit_left_buffered_holds_the_cursor_and_is_owed_on() {
+        let moved = Moved::new();
+        let alice = Party::open_beside(moved.clocks(), Beside::default());
+        let (bob, relay, group) = a_circle_bob_joined(&alice, Moved::new().clocks()).await;
+        let commit = a_peer_commit(&bob, &relay, &group).await;
+        let (state, rows) = (a_state(), Rows::default());
+        let p = publishing(&alice, &state, &rows);
+        let before = {
+            let d = alice.host.drive().await.expect("a hold");
+            epoch(&d, &group)
+        };
+
+        let polled = p
+            .ingest_for_poll(DriveMode::Full, &VerifiedEvent::from_local(commit))
+            .await
+            .unwrap_or_else(|_| panic!("the event is polled"));
+        assert_eq!(polled.verdict, ReceiveOnlyOutcome::Deferred);
+        assert!(!polled.errored);
+        assert!(
+            polled.retry_after_ms.is_some_and(|ms| ms
+                <= u64::try_from(crate::relay::retick::RECEIVE_RETICK_HORIZON.as_millis())
+                    .unwrap_or(u64::MAX)),
+            "no wait was named for the window"
+        );
+        assert_eq!(state.take_owed_advance(), vec![group.clone()]);
+        state.owe_advance(std::slice::from_ref(&group));
+
+        let keys = nostr::prelude::Keys::generate();
+        let forged = nostr::prelude::EventBuilder::new(Kind::from(445_u16), "x")
+            .finalize(&keys)
+            .expect("an event");
+        let refused = p
+            .ingest_for_poll(DriveMode::Full, &VerifiedEvent::from_local(forged))
+            .await
+            .unwrap_or_else(|_| panic!("the event is polled"));
+        assert_eq!(refused.verdict, ReceiveOnlyOutcome::NoEvidence);
+        assert_eq!(refused.retry_after_ms, None);
+
+        moved.pass();
+        let mut d = alice.host.drive().await.expect("a hold");
+        let _ = p.resume(&mut d).await;
+        assert_eq!(
+            epoch(&d, &group),
+            before + 1,
+            "the owed circle was not advanced"
+        );
+    }
+
+    // ── Re-invites ───────────────────────────────────────────────────────────
+
+    type Answer = (KeyPackage, Vec<TransportEndpoint>);
+
+    /// A lookup answering from a script, counting what it was asked.
+    #[derive(Default)]
+    struct Lookup {
+        answers: Mutex<Vec<Option<Answer>>>,
+        asked: AtomicUsize,
+    }
+
+    impl ReinviteLookup for Lookup {
+        fn member<'a>(
             &'a self,
-            event: &'a nostr::prelude::Event,
-        ) -> Pin<Box<dyn Future<Output = AuthSendOutcome> + Send + 'a>> {
-            self.handed
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push(event.clone());
-            let answer = self.answer;
+            _invitee: &'a str,
+            _admit: &'a KeyPackageAdmissionRule,
+        ) -> MemberFound<'a> {
+            self.asked.fetch_add(1, Ordering::AcqRel);
+            let mut answers = self.answers.lock().expect("answers");
+            let answer = if answers.is_empty() {
+                None
+            } else {
+                answers.remove(0)
+            };
             Box::pin(async move { answer })
         }
     }
 
-    /// `auth-required:` is answered by ONE resend of the same signed event,
-    /// and the call is what both phases prove together (owner decision D1c,
-    /// Security Rule 13): acked on either connection is acked; a refusal only
-    /// when the anonymous call was refused on every attempt AND the resend
-    /// was refused or never got past authentication; anything unanswered, or
-    /// an unproven anonymous phase, is possibly exposed; and a resend that
-    /// could not be made leaves the relay owed, never refused. A transport
-    /// that makes no resend keeps the anonymous verdict: proven, a refusal
-    /// that cannot change.
-    #[tokio::test]
-    async fn auth_required_is_decided_by_one_resend_and_what_both_phases_prove() {
-        use AuthSendOutcome::{Accepted, NotAuthenticated, NotSent, Refused, Unanswered};
-        use TransportEndpointFailureKind::{
-            PossiblyExposed, RetryableUnavailable, TerminalRejected,
-        };
-        let auth = Some(TransportEndpointRejectionCategory::AuthRequired);
-        let client = failing(RetryableUnavailable, auth);
-        let message = fanout_message();
-        let id = id_of(&message);
-        let frozen = SessionManager::transport_message_to_event(&message)
-            .unwrap_or_else(|_| panic!("the frozen event"));
-
-        // (anonymous phase proven, what the resend answered) → the call.
-        let cases = [
-            (true, Accepted, None),
-            (false, Accepted, None),
-            (true, Refused, Some((TerminalRejected, auth))),
-            (true, NotAuthenticated, Some((TerminalRejected, auth))),
-            (false, Refused, Some((PossiblyExposed, auth))),
-            (false, NotAuthenticated, Some((PossiblyExposed, auth))),
-            (true, Unanswered, Some((PossiblyExposed, auth))),
-            (false, Unanswered, Some((PossiblyExposed, auth))),
-            (true, NotSent, Some((RetryableUnavailable, None))),
-            (false, NotSent, Some((PossiblyExposed, auth))),
-        ];
-        for (anonymous_proven, answer, expected) in cases {
-            let refusals = if anonymous_proven { 3 } else { 2 };
-            let (_said, stream) = heard(&vec![(id, false); refusals]);
-            let resend = Resend::answering(answer);
-            let outcome = publish_to_target(
-                &client,
-                &endpoint(RELAY),
-                &message,
-                Some(stream),
-                BEFORE_EVERY_SIGNING,
-                Some(&resend),
-            )
-            .await;
-            assert!(
-                classified(&outcome) == expected,
-                "anonymous phase proven={anonymous_proven}, resend {answer:?}: the call \
-                 was classified as something its two phases do not prove",
-            );
-            let handed = resend.handed();
-            assert!(
-                handed.len() == 1
-                    && handed[0].id == frozen.id
-                    && handed[0].sig == frozen.sig
-                    && nostr::JsonUtil::as_json(&handed[0]) == nostr::JsonUtil::as_json(&frozen),
-                "the resend was not exactly one copy of the frozen event",
-            );
-        }
-
-        // A transport that resends nothing: proven, a refusal it can never
-        // change; unproven, what every unproven refusal is.
-        for (refusals, expected) in [(3, (TerminalRejected, auth)), (2, (PossiblyExposed, auth))] {
-            let (_said, stream) = heard(&vec![(id, false); refusals]);
-            let outcome = publish_to_target(
-                &client,
-                &endpoint(RELAY),
-                &message,
-                Some(stream),
-                BEFORE_EVERY_SIGNING,
-                None,
-            )
-            .await;
-            assert!(
-                classified(&outcome) == Some(expected),
-                "with no resend, a demand for authentication was classified otherwise",
-            );
-        }
-    }
-
-    /// Only `auth-required:` is resent: an acceptance, another refusal, a
-    /// relay that could not be reached and an unclassified answer are each
-    /// what they were, and no identity connection is made for them.
-    #[tokio::test]
-    async fn nothing_but_auth_required_is_resent() {
-        use TransportEndpointFailureKind::{
-            PossiblyExposed, RetryableUnavailable, TerminalRejected,
-        };
-        let message = fanout_message();
-        let id = id_of(&message);
-        let blocked = Some(TransportEndpointRejectionCategory::Blocked);
-        let limited = Some(TransportEndpointRejectionCategory::RateLimited);
-        for (kind, category) in [
-            (TerminalRejected, blocked),
-            (RetryableUnavailable, limited),
-            (RetryableUnavailable, None),
-            (PossiblyExposed, None),
-        ] {
-            let resend = Resend::answering(AuthSendOutcome::Accepted);
-            let (_said, stream) = heard(&[(id, false); 3]);
-            let outcome = publish_to_target(
-                &failing(kind, category),
-                &endpoint(RELAY),
-                &message,
-                Some(stream),
-                BEFORE_EVERY_SIGNING,
-                Some(&resend),
-            )
-            .await;
-            assert!(
-                resend.handed().is_empty() && classified(&outcome) == Some((kind, category)),
-                "a failure that was not a demand for authentication was resent as the identity",
-            );
-        }
-        let resend = Resend::answering(AuthSendOutcome::Refused);
-        let (_said, stream) = heard(&[(id, true)]);
-        let outcome = publish_to_target(
-            &failing(
-                RetryableUnavailable,
-                Some(TransportEndpointRejectionCategory::AuthRequired),
-            ),
-            &endpoint(RELAY),
-            &message,
-            Some(stream),
-            BEFORE_EVERY_SIGNING,
-            Some(&resend),
-        )
-        .await;
-        assert!(
-            matches!(outcome, FanoutTargetOutcome::Accepted) && resend.handed().is_empty(),
-            "a relay that acknowledged the anonymous send was signed in to all the same",
-        );
-    }
-
-    /// MDK's durable record of one group message frozen for `targets`.
-    fn staged(message: &TransportMessage, targets: &[TransportEndpoint]) -> OutboundFanout {
-        let cgka_traits::transport::TransportEnvelope::GroupMessage { transport_group_id } =
-            message.envelope.clone()
-        else {
-            panic!("a kind-445 message is a group message");
-        };
-        OutboundFanout::stage(
-            TransportPublishRequest {
-                account_id: MemberId::new(vec![1; 32]),
-                message: message.clone(),
-                target: TransportPublishTarget::Group {
-                    group_id: GroupId::new(vec![2; 16]),
-                    transport_group_id,
-                    endpoints: targets.to_vec(),
-                },
-                required_acks: 1,
-            },
-            None,
-            None,
-            0,
-        )
-        .unwrap_or_else(|_| panic!("the fanout stages"))
-    }
-
-    /// The hand-off the driver depends on: a stored fanout takes a failure
-    /// only for the exact endpoint it froze, and what it records decides
-    /// whether the target is still owed an attempt.
-    #[tokio::test]
-    async fn a_stored_fanout_takes_each_classification_for_the_target_it_froze() {
-        use TransportEndpointFailureKind::{
-            NotExposed, PossiblyExposed, RetryableUnavailable, TerminalRejected,
-        };
-        use TransportEndpointRejectionCategory::{AuthRequired, Blocked, RateLimited};
-        // What MDK's client reports, and the status MDK's record gives Haven's
-        // answer to it. Every relay-spoken one is proven: three refusals heard.
-        let cases = [
-            (
-                Some((TerminalRejected, Some(Blocked))),
-                FanoutTargetStatus::Failed,
-            ),
-            (
-                Some((RetryableUnavailable, Some(AuthRequired))),
-                FanoutTargetStatus::Failed,
-            ),
-            (Some((NotExposed, None)), FanoutTargetStatus::Failed),
-            (
-                Some((RetryableUnavailable, Some(RateLimited))),
-                FanoutTargetStatus::RetryableUnavailable,
-            ),
-            (
-                Some((RetryableUnavailable, None)),
-                FanoutTargetStatus::RetryableUnavailable,
-            ),
-            (
-                Some((PossiblyExposed, None)),
-                FanoutTargetStatus::PossiblyExposed,
-            ),
-            (None, FanoutTargetStatus::PossiblyExposed),
-        ];
-        let message = fanout_message();
-        let id = id_of(&message);
-        // Each target spelled as another client might, never as MDK answers.
-        let targets: Vec<TransportEndpoint> = (0..=cases.len())
-            .map(|n| endpoint(&format!("wss://Relay{n}.Example.com:443")))
-            .collect();
-        let mut fanout = staged(&message, &targets);
-        let mut record = |index: usize, outcome: FanoutTargetOutcome, recorded| {
-            let FanoutTargetOutcome::Failed(failure) = outcome else {
-                panic!("a failure read as an acceptance");
-            };
-            assert!(fanout
-                .mark_attempt_started(index)
-                .is_ok_and(|started| started));
-            assert!(
-                fanout
-                    .record_target_failure(index, failure.into_mdk_failure())
-                    .is_ok_and(|recorded| recorded),
-                "the stored fanout refused the failure: it is not under the \
-                 endpoint the fanout froze",
-            );
-            assert!(
-                fanout.target_status(index) == Some(recorded),
-                "MDK recorded a classification as another status than the one \
-                 the driver's decisions assume",
-            );
-        };
-
-        for (index, (reported, recorded)) in cases.into_iter().enumerate() {
-            let client = Scripted::answering(move || {
-                reported.map_or_else(
-                    || Err(TransportAdapterError::Closed),
-                    |(kind, category)| {
-                        Ok(NostrPublishOutcome {
-                            message_id: None,
-                            accepted: Vec::new(),
-                            failed: vec![failure_of(
-                                &format!("wss://relay{index}.example.com"),
-                                kind,
-                                category,
-                            )],
-                        })
-                    },
-                )
-            });
-            let (_said, refusals) = heard(&[(id, false); 3]);
-            let outcome = publish_to_target(
-                &client,
-                &targets[index],
-                &message,
-                Some(refusals),
-                BEFORE_EVERY_SIGNING,
-                None,
-            )
-            .await;
-            record(index, outcome, recorded);
-        }
-        // Haven's own refusal before the hand-over completes its target too.
-        let last = cases.len();
-        record(
-            last,
-            not_exposed(&targets[last]),
-            FanoutTargetStatus::Failed,
-        );
-
-        // A rate limit and an unreachable relay stay owed an attempt, so the
-        // fanout is not complete; nothing above but the two ambiguous answers
-        // counts as possible exposure.
-        assert!(FanoutTargetStatus::RetryableUnavailable.is_outstanding());
-        assert!(!fanout.outcome().fanout_complete);
-        assert!(fanout.possible_exposure());
-    }
-
-    const CANARY: &str = "canary7f3a";
-
-    /// Nothing a relay says, and nothing that names it, reaches a Haven log
-    /// line or a rendering of what the transport returns — on any of the
-    /// transport's own lines, each of which is made to speak here.
-    ///
-    /// The relay answers `OK false` with the canary in its text, the target's
-    /// URL carries the canary in its path, one publish is refused before the
-    /// hand-over, and a relay client that quotes the relay is driven beside
-    /// MDK's. Each wrapper's own rendering over MDK values that carry a canary
-    /// is proved beside its `Debug`, in `nostr::mls::types`.
-    #[tokio::test(flavor = "current_thread")]
-    #[allow(clippy::too_many_lines)]
-    async fn an_ok_false_reason_never_reaches_a_log() {
-        let relay = ScriptedRelay::start();
-        let text = std::sync::Arc::new(Mutex::new(format!("blocked: {CANARY}")));
-        let scripted = std::sync::Arc::clone(&text);
-        relay.on_publish(move |_| Verdict::Refuse(scripted.lock().expect("script lock").clone()));
-        let target = format!("{}/{CANARY}", relay.url());
-        let port = relay.url().rsplit(':').next().expect("a port").to_string();
-        let transport = RelayManager::new().fanout_transport();
-
-        let mut rendered = Vec::new();
-        let lines = capture_log_lines(async {
-            let refused = transport.call(&target, &fanout_message()).await;
-            assert!(
-                classified(&refused)
-                    == Some((
-                        TransportEndpointFailureKind::TerminalRejected,
-                        Some(TransportEndpointRejectionCategory::Blocked)
-                    )),
-                "three clean refusals are still a proven refusal",
-            );
-            rendered.push(format!("{refused:?}"));
-
-            *text.lock().expect("script lock") = format!("error: {CANARY}");
-            let ambiguous = transport.call(&target, &fanout_message()).await;
-            rendered.push(format!("{ambiguous:?}"));
-
-            // Refused by Haven before the hand-over: an unsigned event.
-            let unsigned = with_field(&fanout_message(), "sig", None);
-            let refused_first = transport.call(&target, &unsigned).await;
-            rendered.push(format!("{refused_first:?}"));
-
-            // MDK's client keeps a relay's words out of what it returns. The
-            // trait does not promise that, so a client that hands them back —
-            // in a failure's reason, in an error's text — is driven too. Its
-            // refusal is unproven (nobody heard the relay), its error
-            // classifies nothing.
-            let wordy = endpoint(&target);
-            let quoting = Scripted::answering(move || {
-                Err(TransportAdapterError::PublishEndpoints(
-                    TransportPublishFailure::with_endpoint_failures(
-                        format!("relay said {CANARY}"),
-                        vec![TransportEndpointFailure {
-                            endpoint: wordy.clone(),
-                            reason: format!("blocked: {CANARY}"),
-                            kind: TransportEndpointFailureKind::TerminalRejected,
-                            rejection_category: Some(TransportEndpointRejectionCategory::Blocked),
-                        }],
-                    ),
-                ))
-            });
-            let quoted = publish_to_target(
-                &quoting,
-                &endpoint(&target),
-                &fanout_message(),
-                None,
-                BEFORE_EVERY_SIGNING,
-                None,
-            )
-            .await;
-            rendered.push(format!("{quoted:?}"));
-            let erring = Scripted::answering(|| {
-                Err(TransportAdapterError::Publish(format!(
-                    "relay said {CANARY}"
-                )))
-            });
-            let errored = publish_to_target(
-                &erring,
-                &endpoint(&target),
-                &fanout_message(),
-                None,
-                BEFORE_EVERY_SIGNING,
-                None,
-            )
-            .await;
-            rendered.push(format!("{errored:?}"));
-        })
-        .await;
-
-        assert!(
-            relay.offers() >= 2,
-            "the relay was never offered the events, so nothing it said was heard",
-        );
-        for own_line in [
-            "[Fanout] a publish was refused before anything was handed to a relay",
-            "[Fanout] a relay's refusal was not proven for every attempt",
-            "[Fanout] a relay client's answer classified nothing for its relay",
-        ] {
-            assert!(
-                lines.iter().any(|line| line == own_line),
-                "one of the transport's own lines was not captured, so its \
-                 silence about the relay means nothing",
-            );
-        }
-        assert!(
-            lines
-                .iter()
-                .any(|line| line.starts_with("[RelayManager] add_relay ")),
-            "the registration's line names the relay, by a handle",
-        );
-
-        // The canary, and the relay's address: its port is the one part of a
-        // loopback URL that tells two relays apart.
-        for needle in [CANARY, port.as_str(), "127.0.0.1"] {
-            assert!(
-                !lines.iter().any(|line| line.contains(needle)),
-                "a Haven log line carries what a relay said or what names it",
-            );
-            assert!(
-                !rendered.iter().any(|text| text.contains(needle)),
-                "a rendering of what the transport returned carries what a \
-                 relay said or what names it",
-            );
-        }
-        assert!(
-            rendered.iter().all(|text| text.contains("Failed")),
-            "every outcome has to render something for its silence to count",
-        );
-    }
-
-    // ── Pacing ───────────────────────────────────────────────────────────────
-
-    /// MDK's own host, `marmot-account/src/runtime.rs`, from the checkout
-    /// cargo resolved the MDK crates this one links from. Haven does not
-    /// depend on that crate; its source ships in the same repository.
-    fn mdk_host_source() -> String {
-        // For the host alone: the whole graph also needs every other platform's
-        // crates, which a cache filled by building the tests for the host lacks.
-        let version = std::process::Command::new(env!("CARGO"))
-            .arg("-vV")
-            .output()
-            .expect("run cargo -vV");
-        let version = String::from_utf8(version.stdout).expect("cargo -vV is UTF-8");
-        let host = version
-            .lines()
-            .find_map(|line| line.strip_prefix("host: "))
-            .expect("cargo names its host");
-        let metadata = std::process::Command::new(env!("CARGO"))
-            .args(["metadata", "--format-version", "1", "--offline"])
-            .args(["--filter-platform", host])
-            .current_dir(env!("CARGO_MANIFEST_DIR"))
-            .output()
-            .expect("run cargo metadata");
-        assert!(metadata.status.success(), "cargo metadata failed");
-        let metadata: serde_json::Value =
-            serde_json::from_slice(&metadata.stdout).expect("cargo metadata JSON");
-        let manifest = metadata["packages"]
-            .as_array()
-            .expect("packages")
-            .iter()
-            .find(|package| package["name"] == "transport-nostr-adapter")
-            .and_then(|package| package["manifest_path"].as_str())
-            .expect("the adapter is in the graph");
-        let crates = std::path::Path::new(manifest)
-            .parent()
-            .and_then(std::path::Path::parent)
-            .expect("the MDK crates directory");
-        std::fs::read_to_string(crates.join("marmot-account/src/runtime.rs"))
-            .expect("read MDK's host")
-    }
-
-    const SECOND_MS: u64 = 1_000;
-    const HOUR_MS: u64 = 3_600 * SECOND_MS;
-
-    /// Where Haven's pacing is MDK's, it is MDK's to the millisecond — read
-    /// from MDK's source, so a bump that moves a value fails here — and where
-    /// it is Haven's own, the difference is the one the tracker records
-    /// (T-ADAPTER-ATTEMPTS).
-    #[test]
-    fn fanout_pacing_is_mdks_by_value() {
-        let source = mdk_host_source();
-        for (name, value, ours) in [
-            (
-                "FROZEN_FANOUT_AMBIGUOUS_RETRY_BASE_MS",
-                "30 * 1_000",
-                AMBIGUOUS_RETRY_BASE_MS,
-            ),
-            (
-                "FROZEN_FANOUT_AMBIGUOUS_RETRY_MAX_MS",
-                "60 * 60 * 1_000",
-                RETRY_MAX_MS,
-            ),
-            (
-                "FROZEN_FANOUT_UNAVAILABLE_RETRY_DELAY_MS",
-                "5 * 1_000",
-                UNAVAILABLE_RETRY_DELAY_MS,
-            ),
-        ] {
-            assert!(
-                source.contains(&format!("const {name}: u64 = {value};")),
-                "MDK's host no longer paces a fanout by the value Haven copied",
-            );
-            let product: u64 = value
-                .split(" * ")
-                .map(|factor| factor.replace('_', "").parse::<u64>().expect("a factor"))
-                .product();
-            assert_eq!(ours, product);
-        }
-
-        // Kept: MDK's wait after an ambiguous answer.
-        assert!(
-            source.contains("let shift = attempt_count.saturating_sub(1).min(7);")
-                && source.contains(".saturating_mul(1_u64 << shift)")
-                && source.contains(".min(FROZEN_FANOUT_AMBIGUOUS_RETRY_MAX_MS);"),
-            "MDK's rule for a possibly exposed target moved",
-        );
-        for calls in 1..=12_u32 {
-            let mdk = (30 * SECOND_MS)
-                .saturating_mul(1 << calls.saturating_sub(1).min(7))
-                .min(HOUR_MS);
-            assert_eq!(retry_delay_ms(Backoff::Ambiguous, calls, u64::MAX), mdk);
-        }
-        assert_eq!(
-            (1..=8)
-                .map(|calls| retry_delay_ms(Backoff::Ambiguous, calls, 0) / SECOND_MS)
-                .collect::<Vec<_>>(),
-            [30, 60, 120, 240, 480, 960, 1_920, 3_600],
-        );
-
-        // NOT kept: MDK retries every unavailable target — an unreachable
-        // relay and one that said `rate-limited:` alike — after a flat five
-        // seconds, for ever. The day MDK changes that, re-read the difference.
-        assert!(
-            source.contains("last.saturating_add(FROZEN_FANOUT_UNAVAILABLE_RETRY_DELAY_MS)"),
-            "MDK's rule for an unavailable target moved: re-read Haven's difference",
-        );
-        assert_eq!(
-            (1..=12)
-                .map(|calls| retry_delay_ms(Backoff::Unreachable, calls, u64::MAX) / SECOND_MS)
-                .collect::<Vec<_>>(),
-            [5, 5, 5, 30, 60, 120, 240, 480, 960, 1_920, 3_600, 3_600],
-            "five seconds for the first three unreachable calls, then doubling \
-             from thirty to an hour",
-        );
-        for seed in [0, 1, 0x1234_5678_9abc_def0, u64::MAX] {
-            for calls in 1..=12_u32 {
-                let base = (60 * SECOND_MS)
-                    .saturating_mul(1 << calls.saturating_sub(1).min(7))
-                    .min(HOUR_MS);
-                let wait = retry_delay_ms(Backoff::RateLimited, calls, seed);
-                assert!(
-                    wait >= base && wait <= (base + base / 4).min(HOUR_MS),
-                    "a rate-limited relay is left alone for at least a minute, \
-                     doubling, stretched by a quarter at most, never past an hour",
-                );
-            }
-        }
-        assert!(
-            retry_delay_ms(Backoff::RateLimited, 1, 3)
-                != retry_delay_ms(Backoff::RateLimited, 1, 4),
-            "a rate-limited wait is not spread at all",
-        );
-    }
-
-    /// When a relay is called, from its first unresolved call on, if every
-    /// call ends the way `ends` says for the count so far.
-    fn call_times(hours: u64, seed: u64, ends: impl Fn(u32) -> Backoff) -> Vec<u64> {
-        let mut times = vec![0_u64];
-        let mut calls = 1_u32;
-        loop {
-            let next = times[times.len() - 1] + retry_delay_ms(ends(calls), calls, seed);
-            if next >= hours * HOUR_MS {
-                return times;
-            }
-            times.push(next);
-            calls += 1;
-        }
-    }
-
-    /// The whole of what a relay that keeps failing is sent: ten calls at
-    /// most in the hour after the first, one an hour after that — whichever
-    /// way each call fails, and in whatever order.
-    #[test]
-    fn a_failing_relay_is_called_ten_times_in_its_first_hour_and_once_an_hour_after() {
-        let quickest = |calls| {
-            [
-                Backoff::Ambiguous,
-                Backoff::Unreachable,
-                Backoff::RateLimited,
-            ]
-            .into_iter()
-            .min_by_key(|backoff| retry_delay_ms(*backoff, calls, 0))
-            .expect("three")
-        };
-        let schedules: [(&str, Vec<u64>, usize); 4] = [
-            (
-                "unreachable",
-                call_times(6, 0, |_| Backoff::Unreachable),
-                10,
-            ),
-            ("ambiguous", call_times(6, 0, |_| Backoff::Ambiguous), 7),
-            (
-                "rate-limited",
-                call_times(6, 0, |_| Backoff::RateLimited),
-                6,
-            ),
-            (
-                "whichever is soonest each time",
-                call_times(6, 0, quickest),
-                10,
-            ),
-        ];
-        for (shape, times, first_hour) in schedules {
-            assert_eq!(
-                times.iter().filter(|at| **at < HOUR_MS).count(),
-                first_hour,
-                "calls in the first hour when every call ends {shape}",
-            );
-            let later: Vec<u64> = times.iter().copied().filter(|at| *at >= HOUR_MS).collect();
-            assert!(
-                later.len() >= 4,
-                "premise: the relay is still being tried, hours later"
-            );
-            assert!(
-                later.windows(2).all(|pair| pair[1] - pair[0] >= HOUR_MS),
-                "more than one call in an hour, after the first hour ({shape})",
-            );
-        }
-        // Stretched to the limit, a rate-limited relay is called no sooner.
-        assert!(call_times(6, u64::MAX, |_| Backoff::RateLimited).len() <= 6 + 5);
-        assert!(call_times(1, u64::MAX, |_| Backoff::RateLimited)[1] >= 60 * SECOND_MS);
-    }
-
-    /// One call to `relay` for `fanout`, begun at `at_ms` and ended `how`.
-    fn failed_call(
-        fanout: &mut OutboundFanout,
-        relay: &str,
-        at_ms: u64,
-        how: (
-            TransportEndpointFailureKind,
-            Option<TransportEndpointRejectionCategory>,
-        ),
+    /// Writes, in MDK's own record, that the invite of `spent` into `group`
+    /// lost to another commit and is owed again.
+    async fn owe_reinvite(
+        party: &Party,
+        group: &GroupId,
+        id: u8,
+        spent: KeyPackage,
+        retry: cgka_traits::storage::ReinviteRetry,
     ) {
-        let endpoints = fanout.request().target.endpoints().to_vec();
-        for (index, target) in endpoints.iter().enumerate() {
-            if same_relay(target, &endpoint(relay)) {
-                fanout
-                    .mark_attempt_started_at(index, at_ms)
-                    .expect("attempt");
-                fanout
-                    .record_target_failure(index, failure_of(target.as_str(), how.0, how.1))
-                    .expect("the answer is recorded");
-            }
+        use cgka_traits::storage::{OutboundIntentStorage, OwnCommitBaseline};
+
+        let _held = party.host.reading().await;
+        party
+            .host
+            .store()
+            .put_own_commit_intent(&OwnCommitIntent {
+                commit_id: cgka_traits::types::MessageId::new(vec![id; 32]),
+                group_id: group.clone(),
+                source_epoch: EpochId(0),
+                intent: SendIntent::Invite {
+                    group_id: group.clone(),
+                    key_packages: vec![spent],
+                    initial_admins: Vec::new(),
+                },
+                baseline: OwnCommitBaseline::None,
+                reinvite: Some(retry),
+                reissue_attempts: 0,
+                created_at_ms: 0,
+            })
+            .unwrap_or_else(|_| panic!("the record is written"));
+    }
+
+    fn results(reinvites: Vec<Reinvite>) -> Vec<ReinviteResult> {
+        reinvites.into_iter().map(|owed| owed.result).collect()
+    }
+
+    /// A re-invite is looked for only on MDK's schedule and in a settled
+    /// circle; a missing, spent or unroutable key package spends the lookup
+    /// and makes nothing; fresh ones make the invite, its Welcome going to
+    /// the inbox found; MDK's spent budget gives it up unasked.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_reinvite_is_looked_for_on_mdks_schedule_and_made_from_fresh_key_packages() {
+        let (moved, uptime) = (Moved::new(), Arc::new(HandUptime::default()));
+        let clocks = Clocks {
+            uptime: uptime.clone(),
+            ..moved.clocks()
+        };
+        let alice = Party::open_beside(clocks, Beside::default());
+        let carol = Party::open();
+        let (relay, inbox) = (ScriptedRelay::start(), ScriptedRelay::start());
+        let group = found(&alice, &[&relay], vec![]).await;
+        let spent = key_package(&carol, &inbox).await;
+        let fresh = key_package(&carol, &inbox).await;
+        let (state, rows) = (a_state(), Rows::default());
+        let p = publishing(&alice, &state, &rows);
+        let lookup = Lookup::default();
+        let t0 = 1_000_000;
+
+        let budget_spent = cgka_traits::storage::ReinviteRetry {
+            next_attempt_at_ms: 0,
+            lookup_attempts: 8,
+            abandoned: false,
+        };
+        owe_reinvite(&alice, &group, 1, spent.clone(), budget_spent).await;
+        let gave_up = p
+            .reinvite(&lookup, t0)
+            .await
+            .unwrap_or_else(|_| panic!("a drive"));
+        assert_eq!(results(gave_up), vec![ReinviteResult::GaveUp]);
+        assert_eq!(lookup.asked.load(Ordering::Acquire), 0);
+
+        owe_reinvite(
+            &alice,
+            &group,
+            2,
+            spent.clone(),
+            cgka_traits::storage::ReinviteRetry::default(),
+        )
+        .await;
+        relay.on_publish(|_| Verdict::HangUp);
+        let mut d = alice.host.drive().await.expect("a hold");
+        let _ = p
+            .update_relays(&mut d, &group, vec![relay.url().to_owned()])
+            .await
+            .unwrap_or_else(|_| panic!("the change is asked"));
+        drop(d);
+        let unsettled = p
+            .reinvite(&lookup, t0)
+            .await
+            .unwrap_or_else(|_| panic!("a drive"));
+        assert_eq!(results(unsettled), vec![ReinviteResult::Unsettled]);
+        assert_eq!(lookup.asked.load(Ordering::Acquire), 0);
+        relay.on_publish(|_| Verdict::Keep);
+        moved.pass();
+        uptime.advance(std::time::Duration::from_mins(1));
+        let mut d = alice.host.drive().await.expect("a hold");
+        let _ = p.resume(&mut d).await;
+        assert!(matches!(d.pending_commit(&group), Ok(None)));
+        drop(d);
+
+        *lookup.answers.lock().expect("answers") = vec![
+            None,
+            Some((spent, endpoints(&[&inbox]))),
+            Some((fresh.clone(), Vec::new())),
+            Some((fresh, endpoints(&[&inbox]))),
+        ];
+        let at = |ms: u64| t0 + ms;
+        for (now, told, asked) in [
+            (at(0), ReinviteResult::KeyPackageMissing, 1),
+            (at(4_999), ReinviteResult::NotDue, 1),
+            (at(5_000), ReinviteResult::KeyPackageMissing, 2),
+            (at(35_000), ReinviteResult::NoInbox, 3),
+            (at(155_000), ReinviteResult::Reissued, 4),
+        ] {
+            let owed = p
+                .reinvite(&lookup, now)
+                .await
+                .unwrap_or_else(|_| panic!("a drive"));
+            assert_eq!(results(owed), vec![told]);
+            assert_eq!(lookup.asked.load(Ordering::Acquire), asked);
         }
-    }
-
-    fn relay_url(url: &str) -> RelayUrl {
-        RelayUrl::parse(url).expect("a relay url")
-    }
-
-    const UNREACHABLE: (
-        TransportEndpointFailureKind,
-        Option<TransportEndpointRejectionCategory>,
-    ) = (TransportEndpointFailureKind::RetryableUnavailable, None);
-    const RATE_LIMITED: (
-        TransportEndpointFailureKind,
-        Option<TransportEndpointRejectionCategory>,
-    ) = (
-        TransportEndpointFailureKind::RetryableUnavailable,
-        Some(TransportEndpointRejectionCategory::RateLimited),
-    );
-    const AMBIGUOUS: (
-        TransportEndpointFailureKind,
-        Option<TransportEndpointRejectionCategory>,
-    ) = (TransportEndpointFailureKind::PossiblyExposed, None);
-
-    /// A relay is paced by every unresolved call made to it, whichever row
-    /// made each: two rows owing one relay do not double what it is sent.
-    #[test]
-    fn a_relay_is_paced_across_every_row_that_owes_it() {
-        let relay = relay_url(RELAY);
-        let mut one = staged_fanout(&[RELAY, SECOND]);
-        let mut two = staged_fanout(&[RELAY]);
-        let due = |one: &OutboundFanout, two: &OutboundFanout| {
-            let all = [one.clone(), two.clone()];
-            (
-                relay_due(&all, one, &relay, u64::MAX),
-                relay_due(&all, two, &relay, u64::MAX),
-            )
-        };
-        assert_eq!(due(&one, &two), (RelayDue::Now, RelayDue::Now));
-
-        // Each row's call lengthens the wait for both.
-        failed_call(&mut one, RELAY, 1_000, UNREACHABLE);
-        assert_eq!(due(&one, &two), (RelayDue::At(6_000), RelayDue::At(6_000)));
-        failed_call(&mut two, RELAY, 6_000, UNREACHABLE);
-        assert_eq!(due(&one, &two).0, RelayDue::At(11_000));
-        failed_call(&mut one, RELAY, 11_000, UNREACHABLE);
-        assert_eq!(due(&one, &two).1, RelayDue::At(16_000));
-        failed_call(&mut two, RELAY, 16_000, UNREACHABLE);
-        assert_eq!(
-            due(&one, &two),
-            (RelayDue::At(46_000), RelayDue::At(46_000)),
-            "the fourth unreachable call to a relay was not followed by the \
-             longer wait because the calls were split between two rows",
-        );
-        // Another relay of the same row is not held back by this one.
-        let all = [one.clone(), two.clone()];
-        assert_eq!(
-            relay_due(&all, &one, &relay_url(SECOND), u64::MAX),
-            RelayDue::Now
-        );
-
-        // A target that has ended says nothing about the relay any more.
-        let index = 0;
-        one.mark_attempt_started_at(index, 46_000).expect("attempt");
-        one.mark_target_accepted(index).expect("accepted");
-        assert_eq!(
-            due(&one, &two).1,
-            RelayDue::Now,
-            "a relay that has since acknowledged an event is still being waited out",
-        );
-    }
-
-    /// How the most recent unresolved call ended decides the wait, and a
-    /// second spelling of the relay in one row is the same call, not another.
-    #[test]
-    fn the_latest_answer_decides_how_long_a_relay_is_left_alone() {
-        let relay = relay_url(RELAY);
-        let spelled_twice = "wss://Relay.Example.com:443";
-        let mut ambiguous = staged_fanout(&[RELAY, spelled_twice]);
-        let mut limited = staged_fanout(&[RELAY]);
-        failed_call(&mut ambiguous, RELAY, 10_000, AMBIGUOUS);
-        let all = [ambiguous.clone(), limited.clone()];
-        assert_eq!(
-            relay_due(&all, &limited, &relay, u64::MAX),
-            RelayDue::At(10_000 + 30_000),
-            "one call under two spellings was counted as two",
-        );
-
-        failed_call(&mut limited, RELAY, 50_000, RATE_LIMITED);
-        let all = [ambiguous.clone(), limited.clone()];
-        let RelayDue::At(at) = relay_due(&all, &ambiguous, &relay, u64::MAX) else {
-            panic!("a relay with unresolved calls is not free");
-        };
+        let d = alice.host.drive().await.expect("a hold");
         assert!(
-            (50_000 + 120_000..=50_000 + 150_000).contains(&at),
-            "after a second unresolved call, a rate limit, the relay was not \
-             left alone for two minutes",
+            listed(&d, &group, &carol.id()),
+            "the re-invite was not made"
         );
-
-        failed_call(&mut ambiguous, RELAY, 400_000, AMBIGUOUS);
-        let all = [ambiguous.clone(), limited.clone()];
-        assert_eq!(
-            relay_due(&all, &limited, &relay, u64::MAX),
-            RelayDue::At(400_000 + 120_000),
+        drop(d);
+        assert!(
+            inbox
+                .published()
+                .iter()
+                .any(|event| event.kind == Kind::GiftWrap),
+            "no Welcome reached the inbox found"
         );
+        let after = p
+            .reinvite(&lookup, at(10_000_000))
+            .await
+            .unwrap_or_else(|_| panic!("a drive"));
+        assert!(after.is_empty());
     }
 
-    /// A call under way for another row keeps its relay to itself — even
-    /// from a commit's first drive; one whose drive is gone was never
-    /// answered, and counts as the ambiguous outcome it will be recorded as.
-    #[test]
-    fn a_call_under_way_for_another_row_keeps_its_relay_busy() {
-        let relay = relay_url(RELAY);
-        let mut calling = staged_fanout(&[RELAY]);
-        // A row that has been sent to another relay already: it waits its
-        // turn. (One nothing was sent for yet does not: see the first-drive
-        // rule.)
-        let mut waiting = staged_fanout(&[RELAY, SECOND]);
-        waiting.mark_attempt_started_at(1, 6_000).expect("attempt");
-        waiting.mark_target_accepted(1).expect("accepted");
-        let new = staged_fanout(&[RELAY]);
-        calling.mark_attempt_started_at(0, 7_000).expect("attempt");
-        let all = [calling.clone(), waiting.clone(), new.clone()];
-        let calling_id = FanoutId::new(
-            calling.group_id().expect("a group").clone(),
-            calling.message_id().clone(),
-        );
+    /// An inbox lookup answering from a script, counting what it was asked.
+    #[derive(Default)]
+    struct Inboxes {
+        answers: Mutex<Vec<Option<Vec<TransportEndpoint>>>>,
+        asked: Mutex<Vec<String>>,
+    }
 
-        let under_way = Driving::claim(&calling_id).expect("the row is free");
-        assert_eq!(relay_due(&all, &waiting, &relay, u64::MAX), RelayDue::Busy);
-        for row in [&waiting, &new] {
-            assert!(
-                due_attempts(&all, row, 7_001).0.is_empty(),
-                "a second call was made to a relay while one was under way",
-            );
+    impl InboxLookup for Inboxes {
+        fn inbox<'a>(
+            &'a self,
+            recipient: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Option<Vec<TransportEndpoint>>> + Send + 'a>> {
+            self.asked.lock().expect("asked").push(recipient.to_owned());
+            let mut answers = self.answers.lock().expect("answers");
+            let answer = if answers.is_empty() {
+                None
+            } else {
+                answers.remove(0)
+            };
+            Box::pin(async move { answer })
         }
-        drop(under_way);
+    }
+
+    /// An invitee whose Welcome found no route is looked up once per paced
+    /// attempt MDK makes; the route found is installed, and the next pass
+    /// sends the Welcome there.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_welcome_that_found_no_route_is_looked_up_once_per_attempt_and_sent_where_found() {
+        let moved = Moved::new();
+        let alice = Party::open_beside(moved.clocks(), Beside::default());
+        let bob = Party::open();
+        let (relay, inbox) = (ScriptedRelay::start(), ScriptedRelay::start());
+        let invited = key_package(&bob, &inbox).await;
+        let group = found(&alice, &[&relay], vec![invited]).await;
+        let (state, rows) = (a_state(), Rows::default());
+        let p = publishing(&alice, &state, &rows);
+        let lookup = Inboxes::default();
+        *lookup.answers.lock().expect("answers") =
+            vec![Some(Vec::new()), Some(endpoints(&[&inbox]))];
+        let asked = || lookup.asked.lock().expect("asked").clone();
+        let wraps = || {
+            inbox
+                .published()
+                .iter()
+                .filter(|event| event.kind == Kind::GiftWrap)
+                .count()
+        };
+
+        let mut d = alice.host.drive().await.expect("a hold");
+        let _ = p.resume(&mut d).await;
+        drop(d);
+        p.route_welcomes(&lookup)
+            .await
+            .unwrap_or_else(|_| panic!("a drive"));
+        assert_eq!(asked(), vec![bob.hex()]);
+        p.route_welcomes(&lookup)
+            .await
+            .unwrap_or_else(|_| panic!("a drive"));
         assert_eq!(
-            relay_due(&all, &waiting, &relay, u64::MAX),
-            RelayDue::At(7_000 + 30_000)
+            asked().len(),
+            1,
+            "looked up again before MDK's next attempt"
         );
-        let (due, retry_after_ms) = due_attempts(&all, &waiting, 7_001);
-        assert!(due.is_empty());
-        assert_eq!(retry_after_ms, Some(29_999));
-        assert_eq!(due_attempts(&all, &waiting, 37_000).0.len(), 1);
+        assert_eq!(wraps(), 0);
+
+        for _ in 0..11 {
+            moved.pass();
+        }
+        let mut d = alice.host.drive().await.expect("a hold");
+        let _ = p.resume(&mut d).await;
+        drop(d);
+        p.route_welcomes(&lookup)
+            .await
+            .unwrap_or_else(|_| panic!("a drive"));
+        assert_eq!(asked(), vec![bob.hex(), bob.hex()]);
+        let mut d = alice.host.drive().await.expect("a hold");
+        let _ = p.resume(&mut d).await;
+        assert_eq!(
+            welcome_states(&mut d, &group),
+            vec![(bob.id(), WelcomeState::Sent)]
+        );
+        drop(d);
+        assert_eq!(wraps(), 1, "the Welcome did not go where it was found");
+    }
+
+    /// A leave whose proposal no relay has taken is pending, not proposed,
+    /// until a relay takes it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_leave_no_relay_has_taken_is_pending_until_one_does() {
+        let alice = Party::open();
+        let (moved, uptime) = (Moved::new(), Arc::new(HandUptime::default()));
+        let clocks = Clocks {
+            uptime: uptime.clone(),
+            ..moved.clocks()
+        };
+        let (bob, relay, group) = a_circle_bob_joined(&alice, clocks).await;
+        let (state, rows) = (a_state(), Rows::default());
+        let p = publishing(&bob, &state, &rows);
+        let at = 1_000_000_u64;
+        relay.on_publish(|_| Verdict::HangUp);
+
+        let mut d = bob.host.drive().await.expect("a hold");
+        let left = p
+            .leave(&mut d, &group, at)
+            .await
+            .unwrap_or_else(|_| panic!("the leave is asked"));
+        assert_eq!(left.status, LeaveStatus::Pending);
+        drop(d);
+
+        relay.on_publish(|_| Verdict::Keep);
+        moved.pass();
+        uptime.advance(std::time::Duration::from_mins(1));
+        let mut d = bob.host.drive().await.expect("a hold");
+        let _ = p.resume(&mut d).await;
+        let carried = p
+            .resume_leave(&mut d, &group, at + 1)
+            .await
+            .unwrap_or_else(|_| panic!("the leave carries on"));
+        drop(d);
+        assert_eq!(carried.status, LeaveStatus::Proposed);
+    }
+
+    /// An invite every relay refused as too large is undone and told as the
+    /// circle being full; nothing of it holds the circle.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_invite_refused_as_too_large_is_undone_and_told_as_full() {
+        let alice = Party::open();
+        let carol = Party::open();
+        let (relay, inbox) = (ScriptedRelay::start(), ScriptedRelay::start());
+        let group = found(&alice, &[&relay], vec![]).await;
+        let invited = key_package(&carol, &inbox).await;
+        let (state, rows) = (a_state(), Rows::default());
+        let p = publishing(&alice, &state, &rows);
+        relay.on_publish(|_| Verdict::Refuse("invalid: event too large: 65536".to_owned()));
+
+        let mut d = alice.host.drive().await.expect("a hold");
+        let before = epoch(&d, &group);
+        let invite = p
+            .add_members(
+                &mut d,
+                &group,
+                vec![(carol.id(), invited, endpoints(&[&inbox]))],
+            )
+            .await;
+        assert!(matches!(invite, Err(CircleError::CircleFull)));
+        assert_eq!(epoch(&d, &group), before);
+        assert!(!listed(&d, &group, &carol.id()));
+        assert_eq!(p.send_held(&mut d, &group), SendHeld::Nothing);
+        drop(d);
     }
 }

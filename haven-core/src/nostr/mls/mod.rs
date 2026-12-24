@@ -49,10 +49,17 @@ pub mod storage;
 pub mod types;
 mod welcome;
 
+#[cfg(test)]
+pub(crate) use crate::relay::fanout::{
+    admin_policy_payload_for_test, queue_admin_policy_intent_for_test,
+    queued_admin_policy_payloads_for_test,
+};
 pub use crate::util::redact_hex_sequences;
+#[cfg(test)]
+pub(crate) use changes::tests::Unnoted;
 pub use changes::{
-    acknowledge_change_notice, change, change_notice, fold_effects, send_location,
-    supersede_set_aside_removal, unmade_removal_members, ChangeError, Folded, LocationHeld, Made,
+    acknowledge_change_notice, change, change_notice, fold_effects, removal_unmade, send_location,
+    send_location_read, unmade_removal_members, ChangeError, Folded, LocationHeld, Made,
 };
 #[cfg(test)]
 pub(crate) use commit_notes::{
@@ -71,6 +78,8 @@ pub use host::{
     SealHeld, SessionHost, Standing, UnsentRemoval,
 };
 pub use kept_input::{KeptEvent, KeptInput, KEPT_BYTES_PER_CIRCLE, KEPT_EVENTS_PER_CIRCLE};
+#[cfg(test)]
+pub(crate) use key_packages::ready_to_publish;
 pub use key_packages::{
     is_conformant_slot_id, mint_slot_id, HavenKeyPackagePublisher, KeyPackageState, SlotRead,
 };

@@ -17,14 +17,19 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use cgka_engine::openmls_projection::{project_mls_message, OpenMlsContentKind};
-use cgka_traits::engine::{GroupEvent, GroupStateChange, GroupStateInvalidationReason};
+use cgka_traits::app_components::{decode_nostr_routing_v1, NOSTR_ROUTING_COMPONENT_ID};
+use cgka_traits::engine::{GroupEvent, GroupStateChange, GroupStateInvalidationReason, SendIntent};
 use cgka_traits::group_context::GroupContextSnapshot;
 use cgka_traits::ingest::{
     InboundResourceLimit, IngestOutcome, InputRejectionCategory, LocalIngestState, PeeledContent,
 };
 use cgka_traits::maintenance::DurableTransportFanout;
+use cgka_traits::message::{MessageState, StoredMessagePayload};
 use cgka_traits::peeler::{InboxSealer, TransportPeeler};
-use cgka_traits::storage::{MaintenanceStorage, MessageStorage, OutboundFanoutStorage};
+use cgka_traits::storage::{
+    LeaveRequestStorage, MaintenanceStorage, MessageStorage, OutboundFanoutStorage,
+    OutboundIntentStorage,
+};
 use cgka_traits::transport::{TransportEnvelope, TransportMessage, TransportSource};
 use cgka_traits::{
     MonotonicClock, OutboundFanout, TransportDelivery, TransportDeliveryPlane,
@@ -511,6 +516,43 @@ fn held_for_removal(rx: &Receive<'_>, group: &GroupId) -> bool {
     rx.unsent_removal(group).map_or(true, |owed| owed.is_some())
 }
 
+/// Whether `group` is being left — MDK holds its leave request or a queued
+/// leave — with no route of its own on its routing id. An advance would then
+/// make the leave's proposal with nowhere to send it, and MDK proposes once
+/// per epoch (cgka-engine `message_processor/send.rs` 1697-1729); a leave's
+/// own calls lay the circle's route first. Reads that cannot say count as
+/// leaving and unrouted.
+fn leave_unrouted(rx: &Receive<'_>, host: &SessionHost, group: &GroupId) -> bool {
+    let leaving = rx.leave_in_progress(group).unwrap_or(true)
+        || host
+            .store()
+            .list_queued_outbound_intents(group)
+            .map_or(true, |queued| {
+                queued.iter().any(|queued| {
+                    matches!(
+                        queued.intent,
+                        SendIntent::Leave { .. } | SendIntent::StepDownAndLeave { .. }
+                    )
+                })
+            });
+    if !leaving {
+        return false;
+    }
+    let Some(routing) = rx
+        .app_component(group, NOSTR_ROUTING_COMPONENT_ID)
+        .ok()
+        .flatten()
+        .and_then(|raw| decode_nostr_routing_v1(&raw).ok())
+    else {
+        return true;
+    };
+    !host
+        .routing()
+        .group_subscriptions()
+        .iter()
+        .any(|held| held.transport_group_id == routing.nostr_group_id && held.group_id == *group)
+}
+
 /// Rows remain untried under the current peel context and no convergence
 /// pass is collecting, so another advance makes progress now. The pass
 /// query can open a pass, so it is asked only when rows are untried.
@@ -713,6 +755,24 @@ fn delivery(
             subscription_id: None,
             wire: None,
         },
+    }
+}
+
+impl SessionHost {
+    /// The circle and epoch of the proposal this device sent as `id`, if it
+    /// is one.
+    pub(crate) fn sent_proposal(&self, id: &MessageId) -> Option<(GroupId, EpochId)> {
+        let record = self.store().get_message(id).ok()?;
+        if record.state != MessageState::Sent {
+            return None;
+        }
+        let payload = StoredMessagePayload::decode(&record.payload).ok()?;
+        let wire = payload.as_openmls_wire()?;
+        matches!(
+            project_mls_message(&wire.payload),
+            Ok(projection) if matches!(projection.kind, OpenMlsContentKind::Proposal)
+        )
+        .then_some((record.group_id, record.epoch))
     }
 }
 
@@ -1054,6 +1114,10 @@ pub struct ReceiveState {
     stall_armed: AtomicBool,
     unread: Mutex<UnreadInput>,
     owed_advance: Mutex<Vec<GroupId>>,
+    /// The circles whose leave proposal is watched for, each with the epoch
+    /// of the last one a relay took: MDK retires a proposal's fanout record
+    /// once its relays have answered ([`Self::leave_taken`]).
+    leaves_taken: Mutex<HashMap<GroupId, Option<EpochId>>>,
     negentropy: Mutex<NegMemo>,
     /// Until the first plane claims the recovery of what the runtime held
     /// at the open ([`Self::take_open_recovery`]).
@@ -1085,6 +1149,7 @@ impl ReceiveState {
             stall_armed: AtomicBool::new(false),
             unread: Mutex::default(),
             owed_advance: Mutex::default(),
+            leaves_taken: Mutex::default(),
             negentropy: Mutex::default(),
             open_recovery_owed: AtomicBool::new(true),
             #[cfg(any(test, feature = "test-utils"))]
@@ -1134,6 +1199,7 @@ impl ReceiveState {
     /// undone".
     pub fn fold(&self, rx: &mut Receive<'_>, host: &SessionHost, effects: &AccountDeviceEffects) {
         self.owe_advance(&groups_owing_advance(effects));
+        self.note_leaves_taken(host, effects);
         let mut refused: HashMap<GroupId, Vec<EventId>> = HashMap::new();
         for event in &effects.events {
             match event {
@@ -1216,6 +1282,59 @@ impl ReceiveState {
         }
     }
 
+    // ── Leave proposals a relay took ─────────────────────────────────────────
+
+    /// Watches for a relay to take `group`'s leave proposal, from now on.
+    pub fn watch_leave(&self, group: &GroupId) {
+        self.leaves().entry(group.clone()).or_default();
+    }
+
+    /// The epoch of the last leave proposal of `group` a relay was seen to
+    /// take since [`Self::watch_leave`].
+    pub fn leave_taken(&self, group: &GroupId) -> Option<EpochId> {
+        self.leaves().get(group).copied().flatten()
+    }
+
+    /// Notes each leave proposal of a watched circle that `effects` say a
+    /// relay took: a proposal this device sent at the epoch its circle's
+    /// leave request names. A record that cannot be read notes nothing.
+    fn note_leaves_taken(&self, host: &SessionHost, effects: &AccountDeviceEffects) {
+        if self.leaves().is_empty() {
+            return;
+        }
+        for outcome in &effects.fanout {
+            if outcome.accepted_targets == 0 || outcome.mls_confirmation_required {
+                continue;
+            }
+            let Some((group, epoch)) = host.sent_proposal(&outcome.message_id) else {
+                continue;
+            };
+            let asked = host
+                .store()
+                .leave_request(&group)
+                .ok()
+                .flatten()
+                .and_then(|request| request.last_proposed_epoch);
+            if asked != Some(epoch) {
+                continue;
+            }
+            if let Some(taken) = self.leaves().get_mut(&group) {
+                *taken = Some(epoch);
+            }
+        }
+    }
+
+    fn leaves(&self) -> MutexGuard<'_, HashMap<GroupId, Option<EpochId>>> {
+        self.leaves_taken
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Forgets [`Self::leave_taken`] for a leave that ended.
+    pub fn forget_leave_taken(&self, group: &GroupId) {
+        self.leaves().remove(group);
+    }
+
     /// A receive plane's advance of `group`: one advance, then more while
     /// deferred-peel rows are untried and no convergence pass is collecting,
     /// up to [`DEFERRED_PEEL_DRAIN_ADVANCES`] and `budget` of the monotonic
@@ -1226,6 +1345,9 @@ impl ReceiveState {
     /// advance may stage and send is the gate's. A rows drain is bounded by
     /// MDK itself (`BACKGROUND_CONVERGENCE_BUDGET_MS` per advance) and by
     /// `budget` here; the hold lasts the whole drain.
+    ///
+    /// A circle being left with no route of its own ([`leave_unrouted`]) is
+    /// not advanced: the call answers as an advance with nothing to do.
     ///
     /// # Errors
     ///
@@ -1238,6 +1360,9 @@ impl ReceiveState {
         group: &GroupId,
         budget: std::time::Duration,
     ) -> Result<AccountResult<AccountDeviceEffects>, NotMade> {
+        if leave_unrouted(rx, host, group) {
+            return Ok(Ok(AccountDeviceEffects::default()));
+        }
         let started = self.uptime.elapsed();
         let mut all = match self.advance_once(rx, host, group).await? {
             Ok(effects) => effects,
@@ -2213,6 +2338,7 @@ pub async fn accept_welcome(
         }
     }
     state.fold(rx, host, &accepted.effects);
+    crate::relay::fanout::reroute_named(&**rx, host, &[], &accepted.effects);
     if accepted.deferred_ratchet_tree_welcome.is_some() {
         return Ok(WelcomeAcceptance::NeedsNewInvite);
     }
@@ -2377,7 +2503,9 @@ mod tests {
         EpochStallEvidence, EPOCH_STALL_BACKFILL_THRESHOLD, EPOCH_STALL_ESCALATION_ARM_THRESHOLD,
         EPOCH_STALL_FRUITLESS_COMPLETION_THRESHOLD, EPOCH_STALL_WEDGE_REARM_INTERVAL_MS,
     };
-    use super::super::host::tests::{found, Clocks, HandUptime, Party, WallAhead, CIRCLE};
+    use super::super::host::tests::{
+        found, found_at, Clocks, HandUptime, Party, WallAhead, CIRCLE,
+    };
     use super::super::ledger_test_support;
     use super::*;
     use crate::relay::fanout::DriveMode;
@@ -2438,13 +2566,22 @@ mod tests {
     /// Alice's circle on `relay`, Bob invited to it through `inbox`; the
     /// gift wrap is the inbox relay's one event.
     async fn bob_invited(alice: &Party, bob: &Party) -> (ScriptedRelay, GroupId, VerifiedEvent) {
+        bob_invited_at(alice, bob, CIRCLE).await
+    }
+
+    /// [`bob_invited`], to a circle routed by `routing_id`.
+    async fn bob_invited_at(
+        alice: &Party,
+        bob: &Party,
+        routing_id: [u8; 32],
+    ) -> (ScriptedRelay, GroupId, VerifiedEvent) {
         let (relay, inbox) = (ScriptedRelay::start(), ScriptedRelay::start());
         let invited = key_package(bob, &inbox).await;
         alice
             .host
             .routing()
             .set_inbox(bob.id(), endpoints(&[&inbox]));
-        let group = found(alice, &[&relay], vec![invited]).await;
+        let group = found_at(alice, routing_id, &[&relay], vec![invited]).await;
         let wraps = inbox.published();
         assert_eq!(wraps.len(), 1, "premise: one Welcome reached the inbox");
         (relay, group, VerifiedEvent::from_pool(wraps[0].clone()))
@@ -4671,7 +4808,7 @@ mod tests {
             "premise: the repeat hands the join out again"
         );
         let bob = bob.reopened();
-        let (_other_relay, other, other_wrap) = bob_invited(&alice, &bob).await;
+        let (_other_relay, other, other_wrap) = bob_invited_at(&alice, &bob, [0x5b; 32]).await;
         let another = accepted(&bob, &state, &other_wrap).await;
         assert!(
             matches!(&another, WelcomeAcceptance::Ingested(ingested)
@@ -4784,7 +4921,10 @@ mod tests {
             .expect("a hold");
         let (welcome, token) = the_offer(&mut rx, &copy.group);
         let joined = confirm_rejoin(&mut rx, &bob.host, &state, &welcome, &token).await;
-        assert!(joined.is_ok_and(|group| group == copy.group), "premise: rejoined");
+        assert!(
+            joined.is_ok_and(|group| group == copy.group),
+            "premise: rejoined"
+        );
         drop(rx);
         assert!(
             !bob.host.is_caught_up(&copy.group),

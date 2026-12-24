@@ -100,16 +100,16 @@ pub enum ChangeNote {
     /// As [`Self::UnreadChange`], for an event that by its tags is a
     /// location: one or more fixes of this circle were not delivered.
     UnreadLocation,
-    /// A change of the circle's relays was applied while the app was away,
-    /// and this device's subscriptions have not followed it: it could miss a
-    /// removal and seal for whoever was removed. Nothing is sealed for the
-    /// circle except by a claimed foreground until a full drive has
-    /// completed in one.
+    /// A change of the circle's relays was applied in a hold that only
+    /// finishes, and this device's subscriptions have not followed it: it
+    /// could miss a removal and seal for whoever was removed. Nothing is
+    /// sealed for the circle except in a full hold until a full drive has
+    /// completed.
     ///
-    /// A level, as the two above: written where a drive that only finishes
+    /// A level, as the two above: written where a hold that only finishes
     /// applies such a change, and cleared at the end of a full drive that
-    /// was still the foreground's. That drive is all it waits for: nothing
-    /// here reads whether the subscriptions have followed.
+    /// was still full. That drive is all it waits for: nothing here reads
+    /// whether the subscriptions have followed.
     AwaitsForeground,
     /// A change the user made was withdrawn by branch selection and could
     /// not be made again: the winning change touched the same thing, or it
@@ -124,18 +124,21 @@ pub enum ChangeNote {
     /// becomes of the circle's other Welcomes.
     WelcomeOwed,
     /// The circle's routing id is also another circle's on this device: a
-    /// rotation another client's admin made, or a Welcome, named one this
-    /// device already held — or one the store could not check. MDK then
-    /// resolves that id's traffic to one of the two, so the other can apply
-    /// none of its commits — removals included. While it stands nothing is
-    /// sealed for the circle by any call, and no commit of this device's is
-    /// made for it but what its leave needs: the proposal, the admin steps
-    /// the leave takes, and an eviction already due, which the engine's
-    /// leave call stages first. A change asked for is refused; one the
-    /// engine owes — a withdrawn change, a re-invite, an eviction or another
-    /// deadline's commit — waits, owed. It stands until the circle itself is
-    /// left, whatever becomes of the other: nothing in Haven can tell when
-    /// the engine routes both again.
+    /// rotation, or a Welcome, named one this device already held — routed,
+    /// named by another circle's routing component, or held by a circle
+    /// row. MDK then resolves that id's traffic to one of the two, so the
+    /// other can apply none of its commits — removals included. While it
+    /// stands nothing is sealed for the circle by any call, and nothing new
+    /// of this device's is staged for it but in a call of its leave, sent by
+    /// the circle's own route for that call alone: the changes the engine
+    /// holds queued for it, in the engine's order, the hand-over and
+    /// step-down an admin's leave takes, the proposal, and what else the
+    /// engine owes the circle then — a withdrawn change, a re-invite, an
+    /// eviction or another deadline's commit; what was staged before goes
+    /// again only to the relays it was staged for. A change asked for is
+    /// refused, and what the engine owes outside the leave waits, owed. It
+    /// stands until the circle itself is left, whatever becomes of the
+    /// other: nothing in Haven can tell when the engine routes both again.
     RoutingCollision,
     /// A change was undone before anything of it was sent: an event it
     /// carries is larger than its relays take, so the circle has no room for
