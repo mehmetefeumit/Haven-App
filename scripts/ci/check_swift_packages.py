@@ -203,6 +203,8 @@ def judge(tree, rel, advisories, sources=SOURCES):
             if tags.get(version) != revision:
                 raise Unjudgeable(f"{name}'s tag {version} is not the pinned revision")
             spec = requirement(swift, name)
+            if not pub.in_range(version, spec):
+                raise Unjudgeable(f"{name} {version} is outside what {plugin} {plugin_version} allows ({spec})")
             newest = max((v for v in tags if pub.in_range(v, spec)), key=pub.version_key, default=version)
             if pub.version_key(newest) > pub.version_key(version):
                 found.append(("swift-upstream", "behind-upstream", name, version,
@@ -219,7 +221,7 @@ def judge(tree, rel, advisories, sources=SOURCES):
 # them for TOCropViewController (R340 aside, which is made up), and the
 # Package.swift is image_cropper 14.0.0's own.
 # ---------------------------------------------------------------------------
-SELF_TEST_CASES = 38
+SELF_TEST_CASES = 39
 NAME = "github.com/timoliver/tocropviewcontroller"
 LOCATION = "https://github.com/TimOliver/TOCropViewController.git"
 R330, R320, R274, R340 = "ed49bd95ed34debf02968fe1ec0d9bdb3577ba93", "9782ecf30b5d16dfc95c89c939180adf457a2e82", \
@@ -394,6 +396,9 @@ def self_test():
     expect("an archive that is not the lockfile's is cannot-vouch", verdict(lock_text=lock("0" * 64)), "cannot vouch")
     expect("a Package.swift that does not name the pin is cannot-vouch",
            verdict(sources=Fake(blob=archive(IMAGE_CROPPER_SWIFT.replace("TOCropViewController.git", "Other.git")))),
+           "cannot vouch")
+    expect("a pin outside the plugin's requirement is cannot-vouch",
+           verdict(sources=Fake(blob=archive(IMAGE_CROPPER_SWIFT.replace('from: "3.2.0"', 'from: "4.0.0"')))),
            "cannot vouch")
     expect("a branch requirement is cannot-vouch",
            verdict(sources=Fake(blob=archive(IMAGE_CROPPER_SWIFT.replace('from: "3.2.0"', 'branch: "main"')))),
