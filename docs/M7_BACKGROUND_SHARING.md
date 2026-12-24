@@ -1993,4 +1993,10 @@ nostr_group_id_hex=?` in the `delete_circle` cascade (`storage.rs:824-877`) = wi
   arms either job, so the user's Stop holds as before. Proof: `ResumeWatchdogArmTest.kt` (Robolectric,
   a real WorkManager 2.11.2: the orphan is registered again at the next arm, red under `KEEP`; a
   healthy schedule's next run does not move, red under `REPLACE`), guard 14p (`UPDATE` required,
-  any other policy refused), `background_catchup_rearm_test.dart`.
+  any other policy refused), `background_catchup_rearm_test.dart`. Residuals: the repair is the next
+  arm, so an orphan left by a kill of the whole process inside a run's own post-run reschedule
+  stays until the next task start (a boot or update resume, or the user opening Haven), and the
+  sharing service is not watched until then if Android does not restart it; the test emulates
+  Android 13, as Robolectric has no shadow of the JobScheduler namespace WorkManager uses from
+  Android 14; there the cancel, the pending-job read and the schedule go through that namespace by
+  the same code path (read in the source, not run).
