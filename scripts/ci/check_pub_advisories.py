@@ -14,7 +14,8 @@ lockfile, the database could not be read or answered nothing).
 
 CI runs it through dependency_audit.py, which imports read_packages,
 fetch_checked and findings so that every lockfile of both trees a change is
-judged on reads one fetch of the database.
+judged on reads one fetch of the database. check_swift_packages.py reads the
+swift ecosystem through the same fetch, ranges and matching.
 """
 
 import json
@@ -23,7 +24,7 @@ import re
 import sys
 import urllib.request
 
-API = "https://api.github.com/advisories?ecosystem=pub&type=reviewed&per_page=100"
+API = "https://api.github.com/advisories?ecosystem={}&type=reviewed&per_page=100"
 
 
 def hosted_packages(lock_text):
@@ -74,8 +75,9 @@ def in_range(version, spec):
     return True
 
 
-def findings(packages, advisories):
-    """(package, version, advisory id) for each affected resolution."""
+def findings(packages, advisories, ecosystem="pub", normalise=lambda name: name):
+    """(package, version, advisory id) for each affected resolution; `normalise`
+    maps an advisory's package name onto the keys of `packages`."""
     out = []
     for advisory in advisories:
         if advisory.get("withdrawn_at"):
@@ -83,15 +85,16 @@ def findings(packages, advisories):
         for vuln in advisory.get("vulnerabilities") or []:
             package = (vuln.get("package") or {})
             name = package.get("name")
-            if package.get("ecosystem") != "pub" or name not in packages:
+            if package.get("ecosystem") != ecosystem or name is None or normalise(name) not in packages:
                 continue
+            name = normalise(name)
             if in_range(packages[name], vuln.get("vulnerable_version_range") or ""):
                 out.append((name, packages[name], advisory["ghsa_id"]))
     return out
 
 
-def fetch_all():
-    advisories, url = [], API
+def fetch_all(ecosystem="pub"):
+    advisories, url = [], API.format(ecosystem)
     headers = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
     if os.environ.get("GITHUB_TOKEN"):
         headers["Authorization"] = "Bearer " + os.environ["GITHUB_TOKEN"]
@@ -117,15 +120,15 @@ def read_packages(lock_path):
     return packages
 
 
-def fetch_checked(fetch):
-    """Every pub advisory, or None (said on stderr) when the database gave no verdict."""
+def fetch_checked(fetch, ecosystem="pub"):
+    """Every advisory of the ecosystem, or None (said on stderr) when the database gave no verdict."""
     try:
         advisories = fetch()
     except Exception as e:  # noqa: BLE001 - any failure to read the database means no verdict
         print("check_pub_advisories: advisory database unreadable (" + type(e).__name__ + ")", file=sys.stderr)
         return None
     if not advisories:
-        print("check_pub_advisories: the advisory database answered no pub advisory", file=sys.stderr)
+        print(f"check_pub_advisories: the advisory database answered no {ecosystem} advisory", file=sys.stderr)
         return None
     return advisories
 
@@ -216,6 +219,50 @@ sdks:
         expect("an unparsable range is refused", "accepted", "ValueError")
     except ValueError:
         expect("an unparsable range is refused", "ValueError", "ValueError")
+
+    def swift_adv(ghsa, name, spec, ecosystem="swift"):
+        return {"ghsa_id": ghsa, "withdrawn_at": None,
+                "vulnerabilities": [{"package": {"ecosystem": ecosystem, "name": name},
+                                     "vulnerable_version_range": spec, "first_patched_version": None}]}
+
+    pinned = {"github.com/owner/repo": "4.84.1"}
+    lower = str.lower
+    expect("an advisory of another ecosystem is not read as this one's",
+           findings(pinned, [swift_adv("GHSA-ffff", "github.com/owner/repo", "< 9.0.0", "pub")], "swift", lower), [])
+    expect("an advisory's package name is matched through the ecosystem's name map",
+           findings(pinned, [swift_adv("GHSA-gggg", "github.com/Owner/Repo", ">= 4.0.0, < 4.84.2"),
+                             swift_adv("GHSA-hhhh", "github.com/Owner/Repo", "<= 4.84.0")], "swift", lower),
+           [("github.com/owner/repo", "4.84.1", "GHSA-gggg")])
+
+    class Page:
+        def __init__(self, body, link):
+            self.body, self.headers = body, {"Link": link} if link else {}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return False
+
+        def read(self):
+            return json.dumps(self.body).encode()
+
+    asked, saved = [], urllib.request.urlopen
+
+    def pages(req, timeout):
+        asked.append(req.full_url)
+        if len(asked) == 1:
+            return Page([swift_adv("GHSA-1", "a", "< 1")], '<https://api.github.com/advisories?after=x>; rel="next"')
+        return Page([swift_adv("GHSA-2", "b", "< 1")], None)
+
+    urllib.request.urlopen = pages
+    try:
+        got = [a["ghsa_id"] for a in fetch_all("swift")]
+    finally:
+        urllib.request.urlopen = saved
+    expect("the fetch asks for the ecosystem's reviewed advisories and reads every page",
+           (asked[0], got), (API.format("swift"), ["GHSA-1", "GHSA-2"]))
+    expect("that query names the ecosystem", "ecosystem=swift&type=reviewed" in asked[0], True)
 
     lock_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "haven", "pubspec.lock")
     expect("this tree's lockfile has hosted packages", len(hosted_packages(open(lock_path, encoding="utf-8").read())) > 50, True)
