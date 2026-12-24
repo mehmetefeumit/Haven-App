@@ -20,12 +20,10 @@ use std::time::{Duration, Instant};
 use futures::stream::{FuturesUnordered, StreamExt};
 use nostr::prelude::{Event, Kind, PublicKey, Timestamp};
 
-use super::key_package::{kp_event_d_tag, kp_event_is_pre_migration, RelayKpEntry};
-use super::key_package::{RelayKpPerRelay, RelayKpSnapshot};
-use super::kp_lifetime::TrackedKpLifetime;
+use super::key_package::{in_slot, InSlot};
 use super::relay_list::list_relay_healthy;
 use crate::log_alias;
-use crate::nostr::mls::TrackedKeyPackage;
+use crate::nostr::mls::{is_conformant_slot_id, KeyPackageState};
 use crate::relay::clock_skew::DeviceClockComplaint;
 use crate::relay::nip42::Nip42Signer;
 use crate::relay::publishers::dedup_key;
@@ -625,21 +623,21 @@ pub fn probe_verdict(
     }
 }
 
-/// Whether one relay's own kind-30443 events serve `tracked` as maintenance
-/// counts it ([`RelayKpSnapshot::serves_current_package`]).
+/// Whether one relay's own kind-30443 events, `mine`, serve `state`'s
+/// package as one an inviter can use.
+///
+/// In a slot a conformant inviter accepts, the relay keeps the current
+/// publication, or one this device holds that is not older, and this device
+/// still holds the current one's private material. The relay is judged by the
+/// event it keeps, as the maintenance tick judges it
+/// ([`super::key_package::classify_own_slot`]).
 #[must_use]
-pub fn serves_tracked_package(
-    mine: &[&Event],
-    tracked: Option<&TrackedKeyPackage>,
-    lifetime: TrackedKpLifetime,
-) -> bool {
-    RelayKpSnapshot {
-        responders: vec![RelayKpPerRelay {
-            relay_url: String::new(),
-            canonical: mine.iter().copied().map(kp_entry).collect(),
-        }],
-    }
-    .serves_current_package(tracked, lifetime)
+pub fn serves_tracked_package(mine: &[&Event], own: &PublicKey, state: &KeyPackageState) -> bool {
+    state
+        .current
+        .is_some_and(|(current, _)| state.held.contains(&current))
+        && state.slot.as_deref().is_some_and(is_conformant_slot_id)
+        && in_slot(mine, own, state) == Some(InSlot::Current)
 }
 
 /// Whether one relay's newest own relay list names exactly `configured`
@@ -654,15 +652,6 @@ pub fn names_configured_list(mine: &[&Event], configured: &[String]) -> bool {
         };
         list_relay_healthy(&tagged_urls(newest, tag), configured)
     })
-}
-
-fn kp_entry(event: &Event) -> RelayKpEntry {
-    RelayKpEntry {
-        d_tag: kp_event_d_tag(event).unwrap_or_default(),
-        event_id: event.id.to_hex(),
-        created_at: event.created_at.as_secs(),
-        pre_migration: kp_event_is_pre_migration(event),
-    }
 }
 
 /// The relay list an event names, as maintenance reads it: every such tag,
@@ -724,13 +713,13 @@ impl<T: Clone> Coalesced<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::relay::maintenance::{KeyPackageLifetime, KIND_MARMOT_KEY_PACKAGE};
+    use crate::relay::maintenance::KIND_MARMOT_KEY_PACKAGE;
     use crate::relay::recording_front::RecordingFront;
     use crate::relay::scripted_relay::{Frame, ScriptedRelay};
+    use nostr::event::FinalizeEvent;
     use nostr::prelude::{EventBuilder, Filter, Keys, Tag, Timestamp};
     use OwnCell::{Checking, Current, Missing, NoAnswer, Publishing, Refused};
 
-    const VALID: TrackedKpLifetime = TrackedKpLifetime::Known(KeyPackageLifetime::new(0, u64::MAX));
     const GONE: &str = "wss://gone.example.com";
     /// A slot a conformant inviter accepts.
     const SLOT: &str = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1";
@@ -1290,7 +1279,7 @@ mod tests {
         EventBuilder::new(kind, "")
             .tags(tags)
             .custom_created_at(Timestamp::from_secs(at))
-            .sign_with_keys(keys)
+            .finalize(keys)
             .expect("a locally built event signs")
     }
 
@@ -1329,17 +1318,14 @@ mod tests {
             .collect()
     }
 
-    /// This device's record of `event`, published and still openable.
-    fn tracked_in_slot(event: &Event) -> TrackedKeyPackage {
-        TrackedKeyPackage {
-            slot: kp_event_d_tag(event).expect("a slot"),
-            published: Some(event.clone()),
-            created_at: Some(event.created_at.as_secs()),
-            package: vec![1],
-            pending: None,
-            adopted: false,
-            replacement_owed: false,
-            consumed_but_held: false,
+    /// This device's state with `event` its current publication, holding
+    /// its private material.
+    fn current_in_slot(event: &Event) -> KeyPackageState {
+        KeyPackageState {
+            slot: crate::relay::maintenance::kp_event_d_tag(event),
+            current: Some((event.id, event.created_at.as_secs())),
+            accepted: Vec::new(),
+            held: vec![event.id],
         }
     }
 
@@ -1420,85 +1406,76 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn only_this_devices_valid_tracked_package_reads_current() {
+    async fn only_this_devices_current_package_reads_current() {
         let own = Keys::generate();
         let relay = ScriptedRelay::start();
         let kp_list = vec![relay.url().to_owned()];
-        let tracked_event = key_package(&own, SLOT, 1_000);
-        let record = tracked_in_slot(&tracked_event);
-        let tracked = Some(&record);
-        let newer = key_package(&own, SLOT, 2_000);
+        let current = key_package(&own, SLOT, 1_000);
+        let state = current_in_slot(&current);
+        let replacement = key_package(&own, SLOT, 2_000);
+        let holding_the_replacement = KeyPackageState {
+            held: vec![current.id, replacement.id],
+            ..state.clone()
+        };
         let older = key_package(&own, SLOT, 500);
         let other_slot = key_package(&own, &"b2".repeat(32), 2_000);
         let cases = [
+            ("the current event", &current, &state, Probed::Current),
             (
-                "the tracked event",
-                &tracked_event,
-                tracked,
-                VALID,
+                "a newer event this device holds",
+                &replacement,
+                &holding_the_replacement,
                 Probed::Current,
             ),
             (
-                "a newer event in the slot",
-                &newer,
-                tracked,
-                VALID,
-                Probed::Current,
+                "a newer event this device did not make",
+                &replacement,
+                &state,
+                Probed::Outdated,
             ),
             (
                 "an older event in the slot",
                 &older,
-                tracked,
-                VALID,
+                &state,
+                Probed::Outdated,
+            ),
+            ("only another slot", &other_slot, &state, Probed::Outdated),
+            (
+                "nothing published",
+                &current,
+                &KeyPackageState {
+                    current: None,
+                    ..state.clone()
+                },
                 Probed::Outdated,
             ),
             (
-                "only another slot",
-                &other_slot,
-                tracked,
-                VALID,
-                Probed::Outdated,
-            ),
-            (
-                "an adopted slot",
-                &tracked_event,
-                tracked,
-                TrackedKpLifetime::Absent,
-                Probed::Outdated,
-            ),
-            (
-                "an expired package",
-                &tracked_event,
-                tracked,
-                TrackedKpLifetime::NotCurrent,
-                Probed::Outdated,
-            ),
-            (
-                "an unreadable package",
-                &tracked_event,
-                tracked,
-                TrackedKpLifetime::Unreadable,
-                Probed::Outdated,
-            ),
-            (
-                "nothing tracked",
-                &tracked_event,
-                None,
-                VALID,
+                "no slot",
+                &current,
+                &KeyPackageState::default(),
                 Probed::Outdated,
             ),
         ];
-        for (case, event, tracked, lifetime, expected) in cases {
+        for (case, event, state, expected) in cases {
             answer(&relay, KP, served(vec![event.clone()]));
-            let serves = |mine: &[&Event]| serves_tracked_package(mine, tracked, lifetime);
+            let serves = |mine: &[&Event]| serves_tracked_package(mine, &own.public_key(), state);
             assert_eq!(
                 probed(&own, KP, &kp_list, &serves).await,
                 [expected],
                 "{case}"
             );
         }
+        // The relay keeps the newest: an older event beside the current one
+        // changes nothing, a newer one this device did not make does.
+        answer(&relay, KP, served(vec![older, current.clone()]));
+        let serves = |mine: &[&Event]| serves_tracked_package(mine, &own.public_key(), &state);
+        assert_eq!(probed(&own, KP, &kp_list, &serves).await, [Probed::Current]);
+        answer(&relay, KP, served(vec![current, replacement]));
+        assert_eq!(
+            probed(&own, KP, &kp_list, &serves).await,
+            [Probed::Outdated]
+        );
         answer(&relay, KP, served(vec![]));
-        let serves = |mine: &[&Event]| serves_tracked_package(mine, tracked, VALID);
         assert_eq!(
             probed(&own, KP, &kp_list, &serves).await,
             [Probed::Missing],
@@ -1506,59 +1483,33 @@ mod tests {
         );
     }
 
-    /// A package maintenance would replace never reads current, however the
-    /// relay serves it: the board and the pass share one rule.
+    /// A package whose private material this device no longer holds opens
+    /// nothing, however the relay serves it: the board and the tick share one
+    /// rule.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_package_maintenance_would_replace_reads_outdated() {
+    async fn a_package_whose_key_is_gone_reads_outdated() {
         let own = Keys::generate();
         let relay = ScriptedRelay::start();
         let kp_list = vec![relay.url().to_owned()];
-        let tracked_event = key_package(&own, SLOT, 1_000);
-        let record = tracked_in_slot(&tracked_event);
-        // Maintenance's own rule: a Welcome consumed the package and its key
-        // is gone, so it is owed a replacement and opens nothing.
-        let consumed_not_held = TrackedKeyPackage {
-            replacement_owed: true,
-            ..record.clone()
+        let current = key_package(&own, SLOT, 1_000);
+        let state = current_in_slot(&current);
+        // Expired, or consumed by a Welcome and released: still the current
+        // publication, no longer held.
+        let not_held = KeyPackageState {
+            held: Vec::new(),
+            ..state.clone()
         };
-        let consumed_but_held = TrackedKeyPackage {
-            replacement_owed: true,
-            consumed_but_held: true,
-            ..record.clone()
-        };
-        let bundle_lost = TrackedKeyPackage {
-            package: Vec::new(),
-            ..record.clone()
-        };
-        let never_acknowledged = TrackedKeyPackage {
-            published: None,
-            ..record
-        };
-        let cases = [
-            (
-                "a consumed package whose key is not held",
-                &consumed_not_held,
-                Probed::Outdated,
-            ),
+        let consumed_but_held = state.clone();
+        answer(&relay, KP, served(vec![current]));
+        for (case, state, expected) in [
+            ("a package whose key is gone", &not_held, Probed::Outdated),
             (
                 "a consumed package whose key is still held",
                 &consumed_but_held,
                 Probed::Current,
             ),
-            (
-                "a package whose bundle is lost",
-                &bundle_lost,
-                Probed::Outdated,
-            ),
-            (
-                "a package no relay acknowledged",
-                &never_acknowledged,
-                Probed::Outdated,
-            ),
-        ];
-        answer(&relay, KP, served(vec![tracked_event]));
-        for (case, tracked, expected) in cases {
-            let serves = |mine: &[&Event]| serves_tracked_package(mine, Some(tracked), VALID);
+        ] {
+            let serves = |mine: &[&Event]| serves_tracked_package(mine, &own.public_key(), state);
             assert_eq!(
                 probed(&own, KP, &kp_list, &serves).await,
                 [expected],
@@ -1567,8 +1518,8 @@ mod tests {
         }
     }
 
-    /// A slot a conformant inviter rejects is retired by maintenance before
-    /// anything is published into it, so the package there is not current.
+    /// A slot a conformant inviter rejects: the package there is not
+    /// current.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_package_in_a_non_conformant_slot_is_outdated() {
         let own = Keys::generate();
@@ -1577,8 +1528,8 @@ mod tests {
         for (slot, expected) in [("slot", Probed::Outdated), (SLOT, Probed::Current)] {
             let event = key_package(&own, slot, 1_000);
             answer(&relay, KP, served(vec![event.clone()]));
-            let record = tracked_in_slot(&event);
-            let serves = |mine: &[&Event]| serves_tracked_package(mine, Some(&record), VALID);
+            let state = current_in_slot(&event);
+            let serves = |mine: &[&Event]| serves_tracked_package(mine, &own.public_key(), &state);
             assert_eq!(
                 probed(&own, KP, &kp_list, &serves).await,
                 [expected],
@@ -1592,9 +1543,14 @@ mod tests {
         let (own, other) = (Keys::generate(), Keys::generate());
         let relay = ScriptedRelay::start();
         let lists = vec![relay.url().to_owned()];
-        let record = tracked_in_slot(&key_package(&own, SLOT, 1_000));
+        let state = current_in_slot(&key_package(&own, SLOT, 1_000));
         // Each would read current were its author not checked.
-        answer(&relay, KP, served(vec![key_package(&other, SLOT, 2_000)]));
+        let foreign_copy = key_package(&other, SLOT, 2_000);
+        let state = KeyPackageState {
+            held: vec![state.held[0], foreign_copy.id],
+            ..state
+        };
+        answer(&relay, KP, served(vec![foreign_copy]));
         answer(
             &relay,
             Kind::RelayList,
@@ -1606,7 +1562,7 @@ mod tests {
             served(vec![list(&other, Kind::InboxRelays, &[relay.url()], 2_000)]),
         );
 
-        let serves = |mine: &[&Event]| serves_tracked_package(mine, Some(&record), VALID);
+        let serves = |mine: &[&Event]| serves_tracked_package(mine, &own.public_key(), &state);
         let names = |mine: &[&Event]| names_configured_list(mine, &lists);
         assert_eq!(probed(&own, KP, &lists, &serves).await, [Probed::Missing]);
         assert_eq!(
@@ -1617,6 +1573,17 @@ mod tests {
             probed(&own, Kind::InboxRelays, &lists, &names).await,
             [Probed::Missing]
         );
+        // Handed another author's event directly, the board still refuses it.
+        let other_in_slot = key_package(&other, SLOT, 2_000);
+        let state = KeyPackageState {
+            held: vec![state.held[0], other_in_slot.id],
+            ..state
+        };
+        assert!(!serves_tracked_package(
+            &[&other_in_slot],
+            &own.public_key(),
+            &state
+        ));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1642,7 +1609,9 @@ mod tests {
                 closed(),
             ],
         );
-        let serves = |mine: &[&Event]| serves_tracked_package(mine, None, VALID);
+        let serves = |mine: &[&Event]| {
+            serves_tracked_package(mine, &own.public_key(), &KeyPackageState::default())
+        };
         let names = |mine: &[&Event]| names_configured_list(mine, &lists);
         assert_eq!(probed(&own, KP, &lists, &serves).await, [Probed::NoAnswer]);
         assert_eq!(

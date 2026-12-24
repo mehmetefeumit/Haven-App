@@ -8,17 +8,12 @@
 //!
 //! # Module layout
 //!
-//! * [`key_package`] — `KeyPackageMaintenance` (Dark Matter DM-2b): stable-`d`
-//!   reuse/rotation and republish-if-missing for the user's own kind-30443
-//!   `KeyPackage`, the one-time retirement of a pre-width-fix (malformed) `d`
-//!   slot, and the validation and ranking of another account's fetched
-//!   `KeyPackage`s. This module holds the pure,
-//!   unit-testable decision + event-building logic; the network probe / publish
-//!   orchestration is composed at the FFI boundary (which owns the identity
-//!   secret and the `RelayManager`).
-//! * [`kp_lifetime`] — the lifetime-aware rotation policy: read a
-//!   `KeyPackage`'s OWN MLS `Lifetime` and decide from that (never from a Nostr
-//!   event timestamp) whether it must be re-minted.
+//! * [`key_package`] — what the user's own relays serve of their kind-30443
+//!   `KeyPackage`, classified for MDK's runtime, which owns the package's
+//!   lifecycle ([`classify_own_slot`]); the tick's presence-only outcome; and
+//!   the validation and ranking of another account's fetched `KeyPackage`s.
+//!   Pure; the network read and the runtime's pass are composed at the FFI
+//!   boundary.
 //! * [`relay_list`] — B1 `RelayListMaintenance` (M8-1): republish-if-missing /
 //!   -drifted for the user's kind 10050 (inbox) + 10002 (`KeyPackage`-discovery)
 //!   relay lists, on the user's own relays and the lookup relays. Pure decision
@@ -31,22 +26,12 @@
 //!   network-free snapshot.
 
 pub mod key_package;
-pub mod kp_lifetime;
 pub mod own_board;
 pub mod relay_list;
 
-pub use kp_lifetime::{
-    now_secs, read_kp_lifetime, KeyPackageLifetime, TrackedKpLifetime,
-    KP_ROTATE_AT_LIFETIME_FRACTION,
-};
-
 pub use key_package::{
-    build_kp_maintenance_events, build_kp_maintenance_events_reusing, build_kp_slot_repoint_event,
-    build_kp_slot_retraction, decide_kp_maintenance, decide_kp_slot_retirement,
-    find_adoptable_kp_slot, is_conformant_slot_id, kp_event_d_tag, kp_event_is_pre_migration,
-    monotonic_kp_created_at, KpMaintenanceAction, KpMaintenanceDecision, KpMaintenanceEvents,
-    KpMaintenanceOutcome, KpSlotRetirement, RelayKpEntry, RelayKpPerRelay, RelayKpSnapshot,
-    TrackedKpSlot, KIND_MARMOT_KEY_PACKAGE,
+    classify_own_slot, find_adoptable_kp_slot, key_package_from_event, kp_event_d_tag,
+    kp_event_is_pre_migration, KpMaintenanceAction, KpMaintenanceOutcome, KIND_MARMOT_KEY_PACKAGE,
 };
 pub use own_board::{
     names_configured_list, probe_verdict, serves_tracked_package, Coalesced, OfferMode, Offered,
@@ -58,3 +43,24 @@ pub use relay_list::{
     RelayListCategoryOutcome, RelayListDecision, RelayListMaintenanceOutcome, RelayListPerRelay,
     RelayListSnapshot,
 };
+
+pub use crate::nostr::mls::is_conformant_slot_id;
+#[cfg(any(test, feature = "test-utils"))]
+pub use crate::nostr::mls::{build_kp_maintenance_events, MintedKeyPackage};
+
+/// The device clock, in Unix seconds; `0` before the epoch.
+#[must_use]
+pub fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn now_secs_is_after_the_2020s_epoch() {
+        // Unix seconds, not millis or a monotonic counter.
+        assert!(super::now_secs() > 1_700_000_000);
+    }
+}
