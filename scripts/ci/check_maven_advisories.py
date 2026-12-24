@@ -49,7 +49,7 @@ CANARIES = (
     ("com.google.guava:guava", "33.4.0-android", "GHSA-7g45-4rm6-3mm3", False),
 )
 LOCK_LINE = re.compile(r"([\w.-]+:[\w.-]+):([^\s:=,]+)=\w+(?:,\w+)*")
-SELF_TEST_CASES = 32
+SELF_TEST_CASES = 33
 
 
 class NoVerdict(Exception):
@@ -403,6 +403,8 @@ def self_test():
     expect("a version inside a range is affected", in_range("2.14.1", ">= 2.13.0, < 2.15.0"), True)
     expect("the first patched version is not", in_range("2.15.0", ">= 2.13.0, < 2.15.0"), False)
     expect("a release candidate of a bound sorts before it", in_range("4.28.0", ">= 4.28.0.RC1, < 4.28.2"), True)
+    expect("an exact range holds the version in each spelling and nothing else",
+           [in_range(v, "= 1.0") for v in ("1.0", "1.0.0", "1.0.1", "0.9")], [True, True, False, False])
     for spec in ("~> 1.0", None, ">= 1.0, "):
         try:
             in_range("1.0", spec)

@@ -104,7 +104,7 @@ REVIEW_WINDOW_DAYS = 90
 EXCEPTIONS_LINE = "- **Audit exceptions**"  # the CLAUDE.md bullet naming every ignore
 ID_LINE = re.compile(r'\s*"(RUSTSEC-\d{4}-\d{4})",?\s*(#.*)?')
 REVIEW_BY = re.compile(r"review-by:\s*(\S+)")
-SELF_TEST_CASES = 92
+SELF_TEST_CASES = 101
 FLUTTER_PIN = "scripts/ci/flutter_pin.env"
 FLUTTER_RELEASES = "https://storage.googleapis.com/flutter_infra_release/releases/releases_linux.json"
 PIN_LINE = re.compile(r"HAVEN_FLUTTER_(VERSION|REVISION|DECLINED)=(\S+)")
@@ -301,19 +301,35 @@ def require_pinned_builds(root):
 # The Gradle lockfile is what the release resolves only while every one of
 # these holds; each pattern is the one spelling the check accepts or refuses.
 APP_GRADLE = "haven/android/app/build.gradle.kts"
-LOCK_MODE = re.compile(r"\blockMode\s*(?:=|\.set\()\s*LockMode\.(\w+)")
+# The one place locking is configured: STRICT, and only the engine left out
+# (the Flutter pin covers it).
+LOCK_BLOCK = re.compile(r'dependencyLocking\s*\{\s*lockMode\s*=\s*LockMode\.STRICT\s*'
+                        r'(?:ignoredDependencies\.add\("io\.flutter:\*"\)\s*)?\}')
 LOCK_ACTIVATED = re.compile(r'configurations\.matching\s*\{\s*it\.name\s*==\s*"releaseRuntimeClasspath"\s*\}'
                             r"\s*\.configureEach\s*\{\s*resolutionStrategy\.activateDependencyLocking\(\)\s*\}")
-LOCK_IGNORED = 'ignoredDependencies.add("io.flutter:*")'  # the engine: the Flutter pin covers it
-# Another lockfile, or locking turned off, for any configuration.
-LOCK_ELSEWHERE = re.compile(r"\blockFile\b|deactivateDependencyLocking")
+# Anything else that touches locking, in any spelling Gradle takes (a getter,
+# a setter, another mode, another lockfile, locking off), in any build file.
+LOCKING = re.compile(r"dependencylocking|lockmode|ignoreddependencies|\blockfile\b", re.I)
 # Rewrites the lockfile from whatever resolves, so STRICT never refuses.
 LOCK_WRITE = re.compile(r"--(?:write|update)-locks|[wW]riteDependencyLocks|[lL]ockedDependenciesToUpdate")
 BUILD_RELEASE = "scripts/build_release.sh"
 BUILD_APK = "scripts/ci/build_apk_with_retry.sh"
 # build_release.sh runs build_apk_with_retry.sh in this mode alone.
 PROVISION_ONLY = re.compile(r'^if \[\[ "\$1" == "--provision-only".*?^fi$', re.M | re.S)
-RELEASE_GRADLE = ("haven/android/settings.gradle.kts", "haven/android/build.gradle.kts", APP_GRADLE)
+# Every build file of the app and its in-tree plugins (cargokit included)
+# joins the release build; generated and cache directories do not.
+GRADLE_ROOTS = ("haven", "third_party")
+NOT_SOURCE = {"build", ".gradle", ".dart_tool", ".cxx", "node_modules"}
+
+
+def gradle_files(root):
+    found = []
+    for top in GRADLE_ROOTS:
+        for d, dirs, files in os.walk(os.path.join(root, top)):
+            dirs[:] = sorted(x for x in dirs if x not in NOT_SOURCE and not x.startswith("."))
+            found += [os.path.relpath(os.path.join(d, f), root) for f in sorted(files)
+                      if f.endswith((".gradle", ".gradle.kts"))]
+    return found
 
 
 def require_locked_maven(root):
@@ -326,17 +342,6 @@ def require_locked_maven(root):
     def read(rel):
         path = os.path.join(root, rel)
         return open(path, encoding="utf-8").read() if os.path.exists(path) else ""
-    gradle = {rel: code(read(rel)) for rel in RELEASE_GRADLE}
-    app = gradle[APP_GRADLE]
-    if ([m.group(1) for m in LOCK_MODE.finditer(app)] != ["STRICT"]
-            or sum(len(re.findall(r"\blockMode\b", t)) for t in gradle.values()) != 1
-            or any(LOCK_ELSEWHERE.search(t) for t in gradle.values())):
-        raise CannotVouch(f"{APP_GRADLE} must set lockMode once, to LockMode.STRICT, and no build file may move "
-                          "the lockfile or turn locking off")
-    if not LOCK_ACTIVATED.search(app):
-        raise CannotVouch(f"{APP_GRADLE} must activate dependency locking on releaseRuntimeClasspath")
-    if any("ignoredDependencies" in ln and ln.strip() != LOCK_IGNORED for ln in app.splitlines()):
-        raise CannotVouch(f"{APP_GRADLE} may leave only io.flutter:* out of the lockfile")
     release = code(read(BUILD_RELEASE))
     if any("build_apk_with_retry.sh" in ln and "--provision-only" not in ln for ln in release.splitlines()):
         raise CannotVouch(f"{BUILD_RELEASE} may run {BUILD_APK} only with --provision-only")
@@ -344,10 +349,17 @@ def require_locked_maven(root):
     if not provision:
         raise CannotVouch(f"{BUILD_APK} has no --provision-only branch to judge")
     inits = sorted(set(re.findall(r"scripts/ci/[\w.-]+\.init\.gradle\.kts", release)))
+    gradle = {rel: code(read(rel)) for rel in gradle_files(root) + inits}
+    app = gradle.get(APP_GRADLE, "")
+    if len(LOCK_BLOCK.findall(app)) != 1 or len(LOCK_ACTIVATED.findall(app)) != 1:
+        raise CannotVouch(f"{APP_GRADLE} must lock releaseRuntimeClasspath in one dependencyLocking block, "
+                          "lockMode LockMode.STRICT, leaving only io.flutter:* out")
+    gradle[APP_GRADLE] = LOCK_ACTIVATED.sub("", LOCK_BLOCK.sub("", app))
+    for rel, text in gradle.items():
+        if LOCKING.search(text):
+            raise CannotVouch(f"{rel} changes dependency locking outside {APP_GRADLE}'s one block")
     paths = {RELEASE_WORKFLOW: code(read(RELEASE_WORKFLOW)), BUILD_RELEASE: release,
-             BUILD_APK + " --provision-only": code(provision.group(0))}
-    paths.update(gradle)
-    paths.update((rel, code(read(rel))) for rel in inits)
+             BUILD_APK + " --provision-only": code(provision.group(0)), **gradle}
     for rel, text in paths.items():
         if LOCK_WRITE.search(text):
             raise CannotVouch(f"{rel} is on the release path and rewrites the Gradle lockfile")
@@ -1078,6 +1090,9 @@ def self_test():
                      "    resolutionStrategy.activateDependencyLocking()\n}\n"),
         "haven/android/build.gradle.kts": "allprojects { repositories { google() } }\n",
         "haven/android/settings.gradle.kts": 'include(":app")\n',
+        "third_party/geolocator_android/android/build.gradle": "android { namespace 'com.baseflow.geolocator' }\n",
+        "haven/rust_builder/android/build.gradle": "apply from: '../cargokit/gradle/plugin.gradle'\n",
+        "haven/rust_builder/cargokit/gradle/plugin.gradle": "class CargoKitPlugin implements Plugin<Project> { }\n",
         BUILD_RELEASE: ('# never --write-locks: the release builds from the committed lockfile\n'
                         'cp "${REPO_ROOT}/scripts/ci/maven-central-fallback.init.gradle.kts" "${init_d}/f.init.gradle.kts"\n'
                         'bash "${REPO_ROOT}/scripts/ci/build_apk_with_retry.sh" --provision-only \\\n'
@@ -1138,8 +1153,33 @@ def self_test():
             ("the release path of build_apk_with_retry.sh rewriting it", BUILD_APK, "provision_sdk",
              "./gradlew --update-locks 'x:*'"),
             ("a build_apk_with_retry.sh with no --provision-only branch", BUILD_APK, '"--provision-only"',
-             '"--provision"')):
+             '"--provision"'),
+            ("another module left out through the getter", APP_GRADLE, '"io.flutter:*")\n}',
+             '"io.flutter:*")\n}\ndependencyLocking.getIgnoredDependencies().add("com.google.guava:*")'),
+            ("a module left out from the root build file", "haven/android/build.gradle.kts", "google() }",
+             'google() }\nallprojects { dependencyLocking { ignoredDependencies.add("com.google.guava:*") } }'),
+            ("a lenient lock set through the getter", APP_GRADLE, "configurations.matching",
+             "dependencyLocking.getLockMode().set(LockMode.LENIENT)\nconfigurations.matching"),
+            ("a lenient lock set from the settings file after evaluation", "haven/android/settings.gradle.kts",
+             'include(":app")', 'include(":app")\ngradle.allprojects { afterEvaluate { '
+                                'dependencyLocking.getLockMode().set(LockMode.LENIENT) } }'),
+            ("a module left out from a plugin's build file", "third_party/geolocator_android/android/build.gradle",
+             "}\n", '}\nrootProject.allprojects { dependencyLocking { ignoredDependencies.add("androidx.*:*") } }\n'),
+            ("locking changed from cargokit's plugin script", "haven/rust_builder/cargokit/gradle/plugin.gradle",
+             "{ }", "{ void apply(Project p) { p.rootProject.allprojects { dependencyLocking.lockMode = "
+                    "LockMode.LENIENT } } }")):
         expect(f"{label} is refused", gradle_verdict(rel, old, new), "refused")
+    expect("a build with no locking block is refused",
+           gradle_verdict(APP_GRADLE, gradle_ok[APP_GRADLE][gradle_ok[APP_GRADLE].index("dependencyLocking"):
+                                                            gradle_ok[APP_GRADLE].index("configurations")], ""),
+           "refused")
+    expect("a build that activates locking on no configuration is refused",
+           gradle_verdict(APP_GRADLE, gradle_ok[APP_GRADLE][gradle_ok[APP_GRADLE].index("configurations"):], ""),
+           "refused")
+    expect("a generated file under a build directory is not read as a build file",
+           pinned_verdict(locked, runner, release, {"haven/build/generated/x.gradle": "dependencyLocking { }\n",
+                                                    "haven/android/.gradle/y.gradle.kts": "lockMode = x\n"}),
+           "accepted")
     expect("a release workflow that rewrites the lockfile is refused",
            pinned_verdict(locked, runner, release + "      - run: ./gradlew assembleRelease --write-locks\n"), "refused")
 
