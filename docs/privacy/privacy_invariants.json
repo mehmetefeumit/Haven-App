@@ -1510,7 +1510,7 @@
       "tests": [
         {
           "file": "haven/test/services/background_catchup_rearm_test.dart",
-          "name": "on Android registers the catch-up, KEEP, and never initializes: the UI isolate's stored dispatcher stays the one that runs"
+          "name": "on Android registers the catch-up, UPDATE, and never initializes: the UI isolate's stored dispatcher stays the one that runs"
         },
         {
           "file": "haven/test/services/background_catchup_rearm_test.dart",

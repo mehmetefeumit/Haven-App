@@ -1910,7 +1910,8 @@ nostr_group_id_hex=?` in the `delete_circle` cascade (`storage.rs:824-877`) = wi
   9f, 9g; `check_m7_native_wake_guards.sh` check 5 (both identifiers, both modes). §6 items 1, 2c and
   2h amended; items 2t and 2u added, DEFERRED for want of hardware.
 - 2026-12-11 — **Android resume watchdog.** `ResumeWatchdog` (`ResumeWatchdog.kt`), WorkManager
-  periodic work at the 15-minute minimum with no constraint, unique and kept (`KEEP`), is armed at
+  periodic work at the 15-minute minimum with no constraint, unique and kept (`KEEP`; `UPDATE` since
+  2026-12-24, entry below), is armed at
   every start of the sharing task and runs the boot path's own rule (`BootResume.watch`): it restarts
   the service after a stop Android gives Haven no callback for (Task Manager's Stop, a kill Android
   does not follow with a restart), and cancels itself once sharing is off or the plugin status reads
@@ -1976,3 +1977,20 @@ nostr_group_id_hex=?` in the `delete_circle` cascade (`storage.rs:824-877`) = wi
   `check_ucrop_runtime_deps.sh` (WorkManager's initializer stays out of the APK); JVM
   `UserStopTest.kt` and `BootResumeTest.kt`; the lane split into two jobs, legs U1 R U2 B1 B2 U3 WU F
   and K S N W W2 C; `INV-L-ANDROID-USER-STOP-HOLDS`.
+- 2026-12-24 — **The watchdog and the catch-up are armed with `UPDATE`.** WorkManager schedules a
+  periodic work's next period in two transactions: `Schedulers.schedule` commits the work as
+  schedule-requested, then `SystemJobScheduler.schedule` writes its `SystemIdInfo` and registers the
+  JobScheduler job. CI run 51654857302 caught an update's force stop landing between them, 4 ms into
+  the watchdog's post-run reschedule: the work stayed enqueued and marked scheduled with no
+  `SystemIdInfo` and no job, which WorkManager's start-up repair never sees (`reconcileJobs` reads
+  only works that have a `SystemIdInfo`, and `ForceStopRunnable` schedules only works not yet marked
+  scheduled, short of a detected force stop), and `KEEP` made every later arm a no-op, so the
+  watchdog stayed dead across task starts and reboots. `ResumeWatchdog.arm` and
+  `_registerCatchupTask` now pass `UPDATE` (the plugin maps Dart's `update` to it): an existing
+  work keeps its state, run count, last enqueue time and period count, so its next run, and unless
+  it is running in the app's process its job is cancelled and registered again under the next
+  generation. A cancelled work is enqueued afresh exactly as under `KEEP`, and no new call site
+  arms either job, so the user's Stop holds as before. Proof: `ResumeWatchdogArmTest.kt` (Robolectric,
+  a real WorkManager 2.11.2: the orphan is registered again at the next arm, red under `KEEP`; a
+  healthy schedule's next run does not move, red under `REPLACE`), guard 14p (`UPDATE` required,
+  any other policy refused), `background_catchup_rearm_test.dart`.
