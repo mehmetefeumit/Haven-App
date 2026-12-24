@@ -8,7 +8,6 @@
 //! material is deleted at the start of every hold, whatever it may send.
 
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex as StdMutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -51,11 +50,36 @@ pub struct MaintenanceMarks {
     /// Caught-up circles whose post-join grace this session has started.
     grace_started: StdMutex<HashSet<GroupId>>,
     last_run: StdMutex<Option<Run>>,
-    key_package_replaced: AtomicBool,
+    key_package_replaced: StdMutex<Option<Replacement>>,
+}
+
+/// What a pass that replaced the current `KeyPackage` made current.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Replacement {
+    /// A package a Welcome consumed before a relay acknowledged it.
+    Consumed,
+    /// A package no Welcome has consumed. Ordered last: of the replacements
+    /// nobody has asked about yet, it is the one told.
+    Unconsumed,
+}
+
+impl Replacement {
+    /// Whether a Welcome had consumed the package when it became current.
+    #[must_use]
+    pub const fn consumed(self) -> bool {
+        matches!(self, Self::Consumed)
+    }
 }
 
 fn locked<T>(mutex: &StdMutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl MaintenanceMarks {
+    fn note_replaced(&self, replacement: Replacement) {
+        let mut kept = locked(&self.key_package_replaced);
+        *kept = (*kept).max(Some(replacement));
+    }
 }
 
 impl SessionHost {
@@ -85,12 +109,10 @@ impl SessionHost {
         locked(&self.marks().caught_up).contains(group)
     }
 
-    /// Whether a pass replaced the current `KeyPackage` since this was last
-    /// asked.
-    pub fn take_key_package_replaced(&self) -> bool {
-        self.marks()
-            .key_package_replaced
-            .swap(false, Ordering::AcqRel)
+    /// What a pass replaced the current `KeyPackage` with since this was last
+    /// asked; `None` when none did.
+    pub fn take_key_package_replaced(&self) -> Option<Replacement> {
+        locked(&self.marks().key_package_replaced).take()
     }
 
     /// The account's `KeyPackage`, as the runtime keeps it.
@@ -217,16 +239,16 @@ impl Drive<'_> {
         let Some(permit) = host.gate().open_for_pass() else {
             return Ok(AccountDeviceEffects::default());
         };
-        let before = current_package(self);
+        let before = current_package(self).map(|(package, _)| package);
         let ran = self.run_due_maintenance_holding(&held).await;
         drop(permit);
         let effects = ran.map_err(|_| NostrError::MdkError(PASS_FAILED))?;
         state.fold(self, host, &effects);
         crate::nostr::mls::fold_effects(self, host, &effects);
-        if current_package(self) != before {
-            host.marks()
-                .key_package_replaced
-                .store(true, Ordering::Release);
+        if let Some((current, replacement)) = current_package(self) {
+            if before != Some(current) {
+                host.marks().note_replaced(replacement);
+            }
         }
         Ok(effects)
     }
@@ -315,13 +337,18 @@ fn has_expired(record: &KeyPackageLifecycleState, now: Timestamp) -> bool {
             .any(|kept| kept.delete_at() <= now)
 }
 
-/// The current `KeyPackage`'s reference; `None` when there is none or it
+/// The current `KeyPackage`'s reference, and what a pass replaced the last
+/// with when it made that package current; `None` when there is none or it
 /// cannot be read.
-fn current_package(rx: &Receive<'_>) -> Option<Vec<u8>> {
-    rx.key_package_maintenance_status()
-        .ok()
-        .flatten()
-        .and_then(|record| record.current_key_package_ref)
+fn current_package(rx: &Receive<'_>) -> Option<(Vec<u8>, Replacement)> {
+    let record = rx.key_package_maintenance_status().ok().flatten()?;
+    let current = record.current_key_package_ref?;
+    let replacement = if record.last_consumed_key_package_ref.as_ref() == Some(&current) {
+        Replacement::Consumed
+    } else {
+        Replacement::Unconsumed
+    };
+    Some((current, replacement))
 }
 
 impl Receive<'_> {
@@ -452,23 +479,34 @@ pub async fn build_kp_maintenance_events(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::AtomicU64;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Arc;
 
+    use base64::Engine as _;
+    use cgka_traits::engine::KeyPackage;
+    use cgka_traits::group::ProtocolProfile;
     use cgka_traits::maintenance::{
         KeyPackageLifecycleState, MaintenancePhase, MaintenanceTrigger,
     };
     use cgka_traits::storage::{KeyPackageBundleStorage, MaintenanceStorage};
     use cgka_traits::types::MessageId;
-    use cgka_traits::{SystemWallClock, TransportEndpoint, WallClock, DEFAULT_CIPHERSUITE_ID};
+    use cgka_traits::{
+        SystemWallClock, TransportEndpoint, TransportFanoutAttemptState, WallClock,
+        DEFAULT_CIPHERSUITE_ID,
+    };
     use marmot_session::ForeignSlotPublication;
     use nostr::prelude::{Event, Kind};
 
-    use super::super::host::tests::{a_circle_bob_joined, Beside, Clocks, HandUptime, Party};
+    use super::super::host::tests::{
+        a_circle_bob_joined, found, Beside, Clocks, HandUptime, Party,
+    };
+    use super::super::receive::accept_welcome;
+    use super::super::types::WelcomeAcceptance;
     use super::*;
     use crate::relay::fanout::DriveMode;
     use crate::relay::runtime_transport::BackgroundSends;
-    use crate::relay::scripted_relay::ScriptedRelay;
+    use crate::relay::scripted_relay::{ScriptedRelay, Verdict};
+    use crate::relay::VerifiedEvent;
 
     const DAY: u64 = 86_400;
 
@@ -639,6 +677,49 @@ mod tests {
 
     fn retained(record: Option<KeyPackageLifecycleState>) -> usize {
         record.map_or(0, |record| record.retained_private_material.len())
+    }
+
+    /// The slot a kind-30443 event is in.
+    fn slot_of(event: &Event) -> Option<String> {
+        event.tags.iter().find_map(|tag| {
+            let tag = tag.clone().to_vec();
+            (tag[0] == "d").then(|| tag[1].clone())
+        })
+    }
+
+    /// The gift wrap of a Welcome to a circle founded with the package
+    /// `party` signed into `publication`, as a founder that read it there
+    /// founds one.
+    async fn invited(party: &Party, publication: &Event) -> VerifiedEvent {
+        let founder = Party::open();
+        let (relay, inbox) = (ScriptedRelay::start(), ScriptedRelay::start());
+        founder
+            .host
+            .routing()
+            .set_inbox(party.id(), endpoints(&[&inbox]));
+        let package = base64::engine::general_purpose::STANDARD
+            .decode(&publication.content)
+            .expect("base64 content");
+        let read_in = MessageId::new(publication.id.to_bytes().to_vec());
+        let member = KeyPackage::with_source_event_id(package, read_in)
+            .with_protocol_profile(ProtocolProfile::Current);
+        found(&founder, &[&relay], vec![member]).await;
+        let wraps = inbox.published();
+        assert_eq!(wraps.len(), 1, "premise: one Welcome reached the inbox");
+        VerifiedEvent::from_pool(wraps[0].clone())
+    }
+
+    /// Whether `party`, accepting the Welcome in `wrap`, joins its circle.
+    async fn joins(party: &Party, state: &ReceiveState, wrap: &VerifiedEvent) -> bool {
+        let mut rx = party
+            .host
+            .receive(DriveMode::FinishOnly)
+            .await
+            .expect("a hold");
+        let accepted = accept_welcome(&mut rx, &party.host, state, wrap).await;
+        let joined = rx.live_group_ids().map_or(0, |groups| groups.len());
+        drop(rx);
+        matches!(accepted, Ok(WelcomeAcceptance::Ingested(_))) && joined == 1
     }
 
     /// Rule 5: a replaced package is kept through the 24 h grace from the
@@ -964,6 +1045,232 @@ mod tests {
         assert_eq!(relay.offers(), offers);
     }
 
+    /// A slot of 32 hex characters, half the width a slot has.
+    fn a_short_slot() -> String {
+        "ab".repeat(16)
+    }
+
+    /// A party whose store keeps [`a_short_slot`], and its `KeyPackage` as
+    /// `relay` took it in that slot.
+    async fn published_into_a_short_slot(hands: &Hands, relay: &ScriptedRelay) -> (Party, Event) {
+        let party = hands.party();
+        party
+            .host
+            .store()
+            .put_key_package_lifecycle(
+                DEFAULT_CIPHERSUITE_ID,
+                &KeyPackageLifecycleState::slot_only(a_short_slot()),
+            )
+            .expect("planted");
+        publishing_to(&party, &[relay]);
+        foreground_pass(&party, &hands.state()).await;
+        let first = key_packages_on(relay).pop().expect("published");
+        assert_eq!(
+            slot_of(&first),
+            Some(a_short_slot()),
+            "premise: published into the short slot"
+        );
+        (party, first)
+    }
+
+    async fn slot(party: &Party) -> Option<String> {
+        party.host.key_package_state().await.expect("a state").slot
+    }
+
+    /// The upgrade gives up a slot that is not 64 lowercase hex characters:
+    /// the next own-relay read provisions a conformant one, the next
+    /// replacement is published into it, and the package published into the
+    /// slot given up still opens a Welcome made for it through its 24 h
+    /// grace. Nothing published into that slot is retracted, and a later
+    /// open changes nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_slot_of_another_width_is_given_up_at_the_upgrade_for_a_conformant_one() {
+        let hands = Hands::new();
+        let relay = ScriptedRelay::start();
+        let (party, first) = published_into_a_short_slot(&hands, &relay).await;
+        let wrap = invited(&party, &first).await;
+
+        let beside = Beside::default();
+        let party = party.closed().opened_beside(hands.clocks(), beside.clone());
+        let state = hands.state();
+        publishing_to(&party, &[&relay]);
+        assert_eq!(slot(&party).await, None, "the short slot is kept");
+        assert_eq!(
+            record(&party)
+                .await
+                .and_then(|record| record.authored_event_id),
+            Some(MessageId::new(first.id.to_bytes().to_vec())),
+            "the package is no longer the current one"
+        );
+        hands.to(hands.wall.now_secs() + 1);
+        foreground_pass(&party, &state).await;
+        assert_eq!(key_packages_on(&relay).len(), 1, "published with no slot");
+
+        provisioned(&party).await;
+        let conformant = slot(&party).await.expect("a slot");
+        assert!(key_packages::is_conformant_slot_id(&conformant));
+        let refresh = record(&party)
+            .await
+            .and_then(|record| record.refresh_at)
+            .expect("a refresh time");
+        hands.to(refresh.0);
+        foreground_pass(&party, &state).await;
+        let published = key_packages_on(&relay);
+        assert_eq!(published.len(), 2, "no replacement was published");
+        assert_eq!(slot_of(&published[1]), Some(conformant.clone()));
+
+        hands.to(refresh.0 + DAY - 1);
+        assert!(
+            joins(&party, &state, &wrap).await,
+            "a Welcome for the package of the slot given up is refused in its grace"
+        );
+        assert!(
+            relay
+                .published()
+                .iter()
+                .all(|event| event.kind != Kind::EventDeletion),
+            "a retraction was sent"
+        );
+
+        let kept = record(&party).await;
+        let party = party.closed().opened_beside(hands.clocks(), beside);
+        assert_eq!(slot(&party).await, Some(conformant));
+        assert_eq!(
+            record(&party).await,
+            kept,
+            "a later open rewrote the record"
+        );
+    }
+
+    /// A store as a released build kept it — no relay recorded as having
+    /// taken the current package — publishes into the conformant slot at the
+    /// first pass after one is provisioned, with no wait for the refresh,
+    /// whether or not a pass ran while it had no slot.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_released_builds_store_publishes_into_the_conformant_slot_at_the_first_pass() {
+        for pass_with_no_slot in [true, false] {
+            let hands = Hands::new();
+            let relay = ScriptedRelay::start();
+            let (party, first) = published_into_a_short_slot(&hands, &relay).await;
+            let store = party.host.store();
+            let mut kept = store
+                .key_package_lifecycle(DEFAULT_CIPHERSUITE_ID)
+                .expect("read")
+                .expect("a record");
+            for target in &mut kept.publication_targets {
+                target.state = TransportFanoutAttemptState::Unattempted;
+                target.attempt_count = 0;
+                target.last_attempt_at = None;
+            }
+            store
+                .put_key_package_lifecycle(DEFAULT_CIPHERSUITE_ID, &kept)
+                .expect("planted");
+
+            let party = party
+                .closed()
+                .opened_beside(hands.clocks(), Beside::default());
+            let state = hands.state();
+            publishing_to(&party, &[&relay]);
+            assert_eq!(slot(&party).await, None);
+            if pass_with_no_slot {
+                let offers = relay.offers();
+                hands.to(hands.wall.now_secs() + 1);
+                foreground_pass(&party, &state).await;
+                assert_eq!(relay.offers(), offers, "an event was sent with no slot");
+            }
+
+            provisioned(&party).await;
+            let conformant = slot(&party).await.expect("a slot");
+            hands.to(hands.wall.now_secs() + 1);
+            foreground_pass(&party, &state).await;
+            let published = key_packages_on(&relay);
+            assert_eq!(published.len(), 2, "the replacement waited");
+            assert_eq!(slot_of(&published[1]), Some(conformant));
+            assert!(published[1].created_at > first.created_at);
+            assert!(
+                joins(&party, &state, &invited(&party, &first).await).await,
+                "the package of the slot given up no longer opens a Welcome"
+            );
+        }
+    }
+
+    /// A replacement signed into the slot given up, which no relay was sent,
+    /// is never sent: the one published is signed into the conformant slot.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_replacement_signed_into_the_slot_given_up_is_never_sent() {
+        let hands = Hands::new();
+        let relay = ScriptedRelay::start();
+        let (party, _) = published_into_a_short_slot(&hands, &relay).await;
+        let mut drive = party.host.drive().await.expect("a hold");
+        let unsent = drive.publish_fresh_key_package().await;
+        drop(drive);
+        assert!(unsent.is_err(), "premise: no pass, so no relay is sent it");
+        let staged = record(&party)
+            .await
+            .and_then(|record| record.pending_replacement)
+            .and_then(|pending| pending.signed_event)
+            .expect("premise: signed")
+            .id;
+
+        let party = party
+            .closed()
+            .opened_beside(hands.clocks(), Beside::default());
+        let state = hands.state();
+        publishing_to(&party, &[&relay]);
+        provisioned(&party).await;
+        let conformant = slot(&party).await;
+        // MDK tries a replacement no relay took again 30 s later.
+        hands.to(hands.wall.now_secs() + 30);
+        foreground_pass(&party, &state).await;
+        let published = key_packages_on(&relay);
+        assert_eq!(published.len(), 2, "no replacement was published");
+        assert_eq!(slot_of(&published[1]), conformant);
+        assert_ne!(published[1].id.as_bytes(), staged.as_slice());
+    }
+
+    /// A conformant slot stays through the upgrade, and the next replacement
+    /// goes into it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_conformant_slot_is_kept_at_the_upgrade() {
+        let hands = Hands::new();
+        let (party, state, relay) = (hands.party(), hands.state(), ScriptedRelay::start());
+        publishing_to(&party, &[&relay]);
+        provisioned(&party).await;
+        foreground_pass(&party, &state).await;
+        let kept = slot(&party).await;
+        assert!(kept.is_some(), "premise: a slot");
+
+        let party = party
+            .closed()
+            .opened_beside(hands.clocks(), Beside::default());
+        publishing_to(&party, &[&relay]);
+        assert_eq!(slot(&party).await, kept);
+        let refresh = record(&party)
+            .await
+            .and_then(|record| record.refresh_at)
+            .expect("a refresh time");
+        hands.to(refresh.0);
+        foreground_pass(&party, &hands.state()).await;
+        let published = key_packages_on(&relay);
+        assert_eq!(published.len(), 2);
+        assert_eq!(slot_of(&published[1]), kept);
+    }
+
+    /// The slot is judged at the upgrade only: a store already upgraded keeps
+    /// the slot it has at a later open.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_store_already_upgraded_keeps_its_slot_at_a_later_open() {
+        let hands = Hands::new();
+        let relay = ScriptedRelay::start();
+        let (party, _) = published_into_a_short_slot(&hands, &relay).await;
+        let upgraded = Beside {
+            marker: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            ..Beside::default()
+        };
+        let party = party.closed().opened_beside(hands.clocks(), upgraded);
+        assert_eq!(slot(&party).await, Some(a_short_slot()));
+    }
+
     /// A store already upgraded is not rewritten again: a package MDK keeps
     /// waiting for its replacement stays waiting.
     #[tokio::test(flavor = "multi_thread")]
@@ -1055,8 +1362,9 @@ mod tests {
         assert!(drive.note_own_slot_read(&SlotRead::default()).await.is_ok());
         drop(drive);
         assert!(record(&party).await.is_none());
-        assert!(
-            !party.host.take_key_package_replaced(),
+        assert_eq!(
+            party.host.take_key_package_replaced(),
+            None,
             "nothing was replaced"
         );
 
@@ -1064,11 +1372,12 @@ mod tests {
         hands.to(hands.wall.now_secs() + 60);
         foreground_pass(&party, &state).await;
         assert_eq!(key_packages_on(&relay).len(), 1);
-        assert!(
+        assert_eq!(
             party.host.take_key_package_replaced(),
+            Some(Replacement::Unconsumed),
             "the first is a change"
         );
-        assert!(!party.host.take_key_package_replaced(), "told once");
+        assert_eq!(party.host.take_key_package_replaced(), None, "told once");
     }
 
     /// The obligations of `group` MDK keeps for the join.
@@ -1265,6 +1574,116 @@ mod tests {
                 .and_then(|record| record.authored_event_id)
                 .and_then(|id| nostr::prelude::EventId::from_slice(id.as_slice()).ok())
         );
+    }
+
+    /// MDK stamps a replacement one second after the latest publication
+    /// signed into the slot when the clock has not passed it — standing
+    /// still, or set back — so a relay never keeps the older one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_replacement_is_stamped_after_every_earlier_publication_into_the_slot() {
+        let hands = Hands::new();
+        let (party, relay) = (hands.party(), ScriptedRelay::start());
+        publishing_to(&party, &[&relay]);
+        provisioned(&party).await;
+        let publish = || async {
+            let mut drive = party.host.drive().await.expect("a hold");
+            let pass = party.host.gate().open_for_pass().expect("a full hold");
+            let published = drive.publish_fresh_key_package().await;
+            drop((pass, drive));
+            assert!(published.is_ok(), "the KeyPackage is published");
+        };
+
+        let now = hands.wall.now_secs();
+        publish().await;
+        publish().await;
+        publish().await;
+        assert_eq!(hands.wall.now_secs(), now, "premise: the clock stood still");
+        hands.wall.set_secs(now - 100);
+        publish().await;
+
+        let published = key_packages_on(&relay);
+        let stamps: Vec<u64> = published
+            .iter()
+            .map(|event| event.created_at.as_secs())
+            .collect();
+        assert_eq!(stamps, [now, now + 1, now + 2, now + 3]);
+        let slots: Vec<Option<String>> = published.iter().map(slot_of).collect();
+        assert!(slots[0].is_some() && slots.iter().all(|slot| *slot == slots[0]));
+    }
+
+    /// A pass that replaces the `KeyPackage` says, once, whether a Welcome
+    /// had consumed the package it made current.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pass_says_once_whether_the_package_it_made_current_was_consumed() {
+        let hands = Hands::new();
+        let (party, state, relay) = (hands.party(), hands.state(), ScriptedRelay::start());
+        let replaced = || party.host.take_key_package_replaced();
+        assert_eq!(replaced(), None);
+        publishing_to(&party, &[&relay]);
+        provisioned(&party).await;
+        foreground_pass(&party, &state).await;
+        assert_eq!(key_packages_on(&relay).len(), 1, "premise: the first");
+        assert_eq!(replaced(), Some(Replacement::Unconsumed));
+        assert_eq!(replaced(), None, "told twice");
+
+        // A replacement signed and not sent, and a Welcome made for it.
+        let relays = [relay.url().to_owned()];
+        let minted = build_kp_maintenance_events(&party.host, &party.keys, &relays, None, None)
+            .await
+            .expect("minted");
+        assert!(joins(&party, &state, &invited(&party, &minted.event).await).await);
+        assert_eq!(replaced(), None, "replaced before a relay took it");
+
+        // MDK tries a replacement no relay took again 30 s later.
+        hands.to(hands.wall.now_secs() + 30);
+        foreground_pass(&party, &state).await;
+        assert_eq!(
+            key_packages_on(&relay).last().map(|event| event.id),
+            Some(minted.event.id),
+            "premise: the consumed package was published"
+        );
+        assert_eq!(replaced(), Some(Replacement::Consumed));
+        assert!(Replacement::Consumed.consumed() && !Replacement::Unconsumed.consumed());
+
+        // MDK owes a consumed package a replacement in turn.
+        hands.to(hands.wall.now_secs() + 60);
+        foreground_pass(&party, &state).await;
+        assert_eq!(key_packages_on(&relay).len(), 3, "premise: replaced again");
+        assert_eq!(replaced(), Some(Replacement::Unconsumed));
+
+        // A pass whose replacement no relay takes leaves the current package
+        // in place, and tells nothing.
+        relay.on_publish(|_| Verdict::Refuse("blocked: no".to_owned()));
+        let offers = relay.offers();
+        let refresh = record(&party)
+            .await
+            .and_then(|record| record.refresh_at)
+            .expect("a refresh time");
+        hands.to(refresh.0);
+        foreground_pass(&party, &state).await;
+        assert!(
+            relay.offers() > offers,
+            "premise: a replacement was offered"
+        );
+        assert_eq!(replaced(), None);
+    }
+
+    /// Of the replacements nobody asked about in between, an unconsumed one
+    /// is the one told: it ends a wait a consumed one does not.
+    #[test]
+    fn of_replacements_not_yet_asked_about_an_unconsumed_one_is_told() {
+        use Replacement::{Consumed, Unconsumed};
+        for (passes, told) in [
+            ([Unconsumed, Consumed], Unconsumed),
+            ([Consumed, Unconsumed], Unconsumed),
+            ([Consumed, Consumed], Consumed),
+        ] {
+            let marks = MaintenanceMarks::default();
+            for replacement in passes {
+                marks.note_replaced(replacement);
+            }
+            assert_eq!(locked(&marks.key_package_replaced).take(), Some(told));
+        }
     }
 
     /// The test mint signs a package of the host's account into its slot and

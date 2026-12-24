@@ -631,13 +631,14 @@ impl CircleManager {
 
     /// What follows a maintenance pass, whichever plane ran it: a pass that
     /// replaced the `KeyPackage` ends the wait for the invitations held
-    /// from before a restart ([`Self::note_key_package_replaced`]). The one
-    /// reader of that fact, so no plane's pass loses it to another's.
+    /// from before a restart, unless a Welcome had consumed the package it
+    /// made current ([`Self::note_key_package_replaced`]). The one reader
+    /// of that fact, so no plane's pass loses it to another's.
     // Awaited by the bridge and the receive planes: the signature stays.
     #[allow(clippy::unused_async)]
     pub async fn after_maintenance(&self) {
-        if self.host.take_key_package_replaced() {
-            self.note_key_package_replaced(false);
+        if let Some(replacement) = self.host.take_key_package_replaced() {
+            self.note_key_package_replaced(replacement.consumed());
         }
     }
 
@@ -7822,6 +7823,57 @@ mod spine_tests {
         wait(true);
         manager.after_maintenance().await;
         assert!(waiting(), "one replacement ends one wait");
+    }
+
+    /// A pass that made current a `KeyPackage` a Welcome had already consumed
+    /// does not end the wait: an invitation held from before a restart may be
+    /// another made for that package.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pass_that_made_a_consumed_key_package_current_does_not_end_the_wait() {
+        use cgka_traits::storage::MaintenanceStorage as _;
+
+        let (manager, keys, _dir) = opened();
+        let relay = ScriptedRelay::start();
+        manager
+            .add_user_relay(relay.url(), RelayType::KeyPackage)
+            .expect("the own relay is stored");
+        manager
+            .storage
+            .set_held_invitation_outstanding(true)
+            .expect("the marker is written");
+
+        // Signed and not sent, then consumed as MDK records it of a Welcome,
+        // and tried long enough ago that MDK tries it again at once.
+        let relays = [relay.url().to_owned()];
+        crate::nostr::mls::build_kp_maintenance_events(manager.host(), &keys, &relays, None, None)
+            .await
+            .expect("minted");
+        let store = manager.host().store();
+        let suite = cgka_traits::DEFAULT_CIPHERSUITE_ID;
+        let mut record = store
+            .key_package_lifecycle(suite)
+            .expect("read")
+            .expect("a record");
+        let unsent = record
+            .pending_replacement
+            .as_mut()
+            .expect("premise: unsent");
+        for target in &mut unsent.targets {
+            target.last_attempt_at = Some(cgka_traits::Timestamp(1));
+        }
+        let unsent = unsent.key_package_ref.clone();
+        record.record_consumed_key_package(&unsent, cgka_traits::Timestamp(1));
+        store
+            .put_key_package_lifecycle(suite, &record)
+            .expect("planted");
+
+        let mut drive = manager.host().drive().await.expect("a hold");
+        let ran = drive.run_maintenance(manager.receive_state()).await;
+        drop(drive);
+        assert!(ran.is_ok());
+        assert_eq!(relay.published().len(), 1, "premise: it was published");
+        manager.after_maintenance().await;
+        assert!(manager.held_invitations_outstanding().expect("read"));
     }
 
     // ── Reads for the screen ─────────────────────────────────────────────────
