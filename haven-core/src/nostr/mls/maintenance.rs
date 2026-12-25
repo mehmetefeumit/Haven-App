@@ -6,20 +6,31 @@
 //! and authors no self-update for a circle this session has not caught up
 //! with or that the epoch-stall detector holds. Expired `KeyPackage` private
 //! material is deleted at the start of every hold, whatever it may send.
+//!
+//! A pass starts at most one circle's self-update, and the next circle's only
+//! after a random gap ([`SessionHost::spaced`]): the commits stay on their
+//! relays, and two made in the same second would link their circles. One the
+//! engine makes outside a pass, from its queue or as its own rotation after a
+//! restored epoch, begins the gap when it is first found made.
 
 use std::collections::HashSet;
 use std::sync::{Mutex as StdMutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use cgka_traits::maintenance::KeyPackageLifecycleState;
-use cgka_traits::storage::MaintenanceStorage;
+use cgka_traits::maintenance::{
+    GroupEvolutionSemantic, KeyPackageLifecycleState, MaintenanceObligation, MaintenancePhase,
+    MaintenanceTrigger,
+};
+use cgka_traits::storage::{MaintenanceStorage, OutboundIntentStorage};
 use cgka_traits::Timestamp;
 use marmot_session::{AccountResult, ForeignSlotOutcome, MaintenanceDue};
+use rand::rngs::OsRng;
+use rand::RngCore as _;
 
 use super::host::{Drive, Receive, Runtime, SessionHost};
 use super::key_packages::{self, KeyPackageState, SlotRead};
 use super::receive::ReceiveState;
-use super::types::{AccountDeviceEffects, GroupId};
+use super::types::{AccountDeviceEffects, EpochState, GroupId, MessageId, SendIntent};
 use crate::nostr::error::NostrError;
 
 /// How long after a run owed work, and a stored time that run saw, are tried
@@ -29,6 +40,20 @@ const OWED_RETRY: Duration = Duration::from_secs(15);
 /// A held circle's hold ends when its catch-up completes or its stall clears,
 /// each of which starts a drive of its own, never at an instant.
 const HOLD_HAS_NO_CLOCK_END: Timestamp = Timestamp(u64::MAX);
+
+/// The gap between a pass that started one circle's self-update and a pass
+/// that may start another's.
+const SELF_UPDATE_GAP_MIN_MS: u64 = 2_000;
+const SELF_UPDATE_GAP_MAX_MS: u64 = 30_000;
+
+/// How long a self-update the engine holds queued keeps every other
+/// circle's from being started, from when one is first found: the longest gap
+/// and two of the spacings passes are tried at. MDK makes a queued intent at
+/// its circle's next advance and never expires one, so with no end a circle
+/// whose relays refuse it would hold the rest for good.
+const QUEUED_HOLD: Duration = Duration::from_millis(SELF_UPDATE_GAP_MAX_MS)
+    .saturating_add(OWED_RETRY)
+    .saturating_add(OWED_RETRY);
 
 const UNLISTED: &str = "the circles cannot be listed";
 const PASS_FAILED: &str = "the maintenance pass failed";
@@ -51,6 +76,179 @@ pub struct MaintenanceMarks {
     grace_started: StdMutex<HashSet<GroupId>>,
     last_run: StdMutex<Option<Run>>,
     key_package_replaced: StdMutex<Option<Replacement>>,
+    spacing: StdMutex<Spacing>,
+}
+
+/// An obligation as it stood when its circle had the slot: a repair asked of
+/// it since, or a new one, has not had it.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct Turn {
+    group: GroupId,
+    obligation: MessageId,
+    /// Where its trigger puts it in MDK's pass.
+    rank: u8,
+}
+
+/// How this session spaces the self-updates its passes start. Kept in memory:
+/// a new session starts with no gap.
+#[derive(Default)]
+struct Spacing {
+    /// The uptime at which the gap after the last self-update ends.
+    until: Option<Duration>,
+    /// The circle whose start began that gap, whose own retry does not wait
+    /// for it; `None` after a self-update made outside a pass.
+    of: Option<GroupId>,
+    /// The turns taken this round: the next passes leave another circle
+    /// unheld first, so one whose self-update MDK will not start starves
+    /// none.
+    had_slot: HashSet<Turn>,
+    /// The uptime since which every look has found a self-update queued,
+    /// made outside a pass or waited after, and whether one made past
+    /// [`QUEUED_HOLD`] from then has begun a gap, which no later one does.
+    outside: Option<(Duration, bool)>,
+    /// The self-update commits found made so far; `None` until first read.
+    made: Option<HashSet<MessageId>>,
+    /// The draw a test's gaps are made from, in place of the CSPRNG's.
+    #[cfg(test)]
+    draw: Option<u64>,
+}
+
+impl Spacing {
+    /// Begins the gap at `uptime`, drawn anew, after `of`'s start.
+    fn begin_gap(&mut self, uptime: Duration, of: Option<GroupId>) {
+        #[cfg(test)]
+        let draw = self.draw.unwrap_or_else(|| OsRng.next_u64());
+        #[cfg(not(test))]
+        let draw = OsRng.next_u64();
+        self.until = Some(uptime.saturating_add(gap_of(draw)));
+        self.of = of;
+    }
+
+    /// At `uptime`: the slot among `ready`, in pass order; the uptime at
+    /// which a circle that could start stops waiting for the gap or for a
+    /// queued self-update; and whether one waits for a pass because another
+    /// has the slot or `made` is unknown.
+    ///
+    /// A self-update in `made` that no pass noted was made outside one, and
+    /// the gap begins here. One `queued` can be made at any advance, so it
+    /// holds every circle. Neither may hold them for good: the hold ends
+    /// [`QUEUED_HOLD`] after such were first found, and of those found made
+    /// later only the first begins a gap.
+    fn turn(
+        &mut self,
+        uptime: Duration,
+        ready: &[Turn],
+        queued: bool,
+        made: Option<HashSet<MessageId>>,
+    ) -> (Option<Turn>, Option<Duration>, bool) {
+        self.had_slot.retain(|turn| ready.contains(turn));
+        let known = made.is_some();
+        let mut found = false;
+        if let Some(made) = made {
+            found = self.made.as_ref().is_some_and(|seen| !made.is_subset(seen));
+            self.made = Some(made);
+        }
+        let waits = |until: Option<Duration>| until.is_some_and(|until| uptime < until);
+        let outside = queued || found || (self.of.is_none() && waits(self.until));
+        let (since, spent) = self.outside.unwrap_or((uptime, false));
+        let end = since.saturating_add(QUEUED_HOLD);
+        let late = found && end <= uptime;
+        if found && !(late && spent) {
+            self.begin_gap(uptime, None);
+        }
+        self.outside = outside.then_some((since, spent || late));
+        let queued_until = queued.then_some(end);
+        let others = ready
+            .iter()
+            .any(|turn| Some(&turn.group) != self.of.as_ref());
+        let slot = if !known || waits(queued_until) || (others && waits(self.until)) {
+            None
+        } else {
+            ready
+                .iter()
+                .find(|turn| !self.had_slot.contains(*turn))
+                .or_else(|| ready.first())
+                .cloned()
+        };
+        let gap = [
+            self.until.filter(|_| others),
+            queued_until.filter(|_| !ready.is_empty()),
+        ]
+        .into_iter()
+        .flatten()
+        .max();
+        let owed = slot.as_ref().map_or_else(
+            || !known && !ready.is_empty(),
+            |slot| {
+                ready
+                    .iter()
+                    .any(|turn| turn.group != slot.group && !self.had_slot.contains(turn))
+            },
+        );
+        (slot, gap, owed)
+    }
+}
+
+/// The gap a CSPRNG draw gives: whole milliseconds, uniform over the range.
+const fn gap_of(draw: u64) -> Duration {
+    let span = SELF_UPDATE_GAP_MAX_MS - SELF_UPDATE_GAP_MIN_MS + 1;
+    Duration::from_millis(SELF_UPDATE_GAP_MIN_MS + draw % span)
+}
+
+/// What a pass holds, and what it may start.
+struct Spaced {
+    /// The circles no self-update is authored for: [`SessionHost::held`]'s,
+    /// and every other that owes one but [`Self::slot`].
+    held: Vec<GroupId>,
+    /// Circles that owe one behind an unsent removal: never the slot, and
+    /// held in the pass. Apart from `held`, because to the wait their
+    /// self-update stays owed work, tried at the spacing.
+    removal_unsent: Vec<GroupId>,
+    /// The one circle whose self-update the pass may start.
+    slot: Option<Turn>,
+    /// The uptime at which a circle whose self-update could be started stops
+    /// waiting for the gap, or for a queued one ([`QUEUED_HOLD`]).
+    gap: Option<Duration>,
+    /// A circle that could start waits for a pass: another has the slot, or
+    /// the store cannot say what was made. Owed work, tried at the spacing.
+    owed: bool,
+}
+
+/// Whether a pass at `now` starts the obligation's self-update unless
+/// something holds it: MDK starts none from a phase that still waits, and one
+/// in its jitter only once that has ended.
+fn startable(obligation: &MaintenanceObligation, now: Timestamp) -> bool {
+    match obligation.phase {
+        MaintenancePhase::CatchUp
+        | MaintenancePhase::EoseTimeout
+        | MaintenancePhase::Grace
+        | MaintenancePhase::Quiet
+        | MaintenancePhase::Complete
+        | MaintenancePhase::Failed => false,
+        MaintenancePhase::Jitter => obligation.not_before.is_some_and(|at| at <= now),
+        MaintenancePhase::Overdue
+        | MaintenancePhase::Paused
+        | MaintenancePhase::ClockSkewBlocked
+        | MaintenancePhase::PendingPublication
+        | MaintenancePhase::Fanout
+        | MaintenancePhase::Retry
+        | MaintenancePhase::SupersededByConvergence => true,
+    }
+}
+
+/// The order MDK's pass reaches the obligations in.
+fn pass_order(obligation: &MaintenanceObligation) -> (u32, u8, Timestamp, Timestamp) {
+    let priority = match obligation.trigger {
+        MaintenanceTrigger::Manual => 0,
+        MaintenanceTrigger::PostJoin => 1,
+        MaintenanceTrigger::Periodic => 2,
+    };
+    (
+        obligation.attempt_count,
+        priority,
+        obligation.not_before.unwrap_or(obligation.created_at),
+        obligation.created_at,
+    )
 }
 
 /// What a pass that replaced the current `KeyPackage` made current.
@@ -135,11 +333,23 @@ impl SessionHost {
     pub async fn maintenance_wait_ms(&self, state: &ReceiveState) -> Option<u64> {
         let rt = self.reading().await.ok()?;
         let groups = rt.live_group_ids().ok()?;
-        let due = due_or_owed(rt.maintenance_due(&held_until(&self.held(state, &groups))));
         let now = rt.wall_clock_now();
+        let spaced = self.spaced(state, &groups, now);
+        let due = due_or_owed(rt.maintenance_due(&held_until(&spaced.held)));
         drop(rt);
-        let wait = wait_for(due, now, *locked(&self.marks().last_run), self.uptime())?;
+        let wait = self.wait(due, now, &spaced)?;
         Some(u64::try_from(wait.as_millis()).unwrap_or(u64::MAX))
+    }
+
+    /// [`wait_for`], counting what `spaced` owes a pass for, or sooner the
+    /// end of what a circle's self-update waits for ([`gap_wait`]).
+    fn wait(&self, mut due: MaintenanceDue, now: Timestamp, spaced: &Spaced) -> Option<Duration> {
+        due.retry_while_owed |= spaced.owed;
+        let (last, uptime) = (*locked(&self.marks().last_run), self.uptime());
+        wait_for(due, now, last, uptime)
+            .into_iter()
+            .chain(gap_wait(spaced.gap, last, uptime))
+            .min()
     }
 
     fn note_run(&self, wall: Timestamp) {
@@ -165,6 +375,152 @@ impl SessionHost {
             }
         }
         held
+    }
+
+    /// What a pass at `now` holds so that it starts at most one circle's
+    /// self-update, and none while the gap after the last one runs:
+    /// [`Self::held`] and every other circle that owes a self-update but the
+    /// slot.
+    ///
+    /// The slot goes round the circles whose self-update the pass can start,
+    /// in the order MDK's pass reaches them, so the hold changes how many are
+    /// started and no circle starves. MDK counts no attempt against an
+    /// obligation it finds held and starts it at the first pass that leaves
+    /// it unheld.
+    ///
+    /// The engine makes a queued intent at its circle's next advance, in no
+    /// pass, and queues a send behind one: such a circle has no slot. Every
+    /// self-update the engine makes is staged under a stored record that
+    /// names its event, so one made outside a pass is found here
+    /// ([`Spacing::turn`]).
+    fn spaced(&self, state: &ReceiveState, groups: &[GroupId], now: Timestamp) -> Spaced {
+        let mut held = self.held(state, groups);
+        let Ok(mut owed) = self.store().list_maintenance_obligations() else {
+            return Spaced {
+                held: groups.to_vec(),
+                removal_unsent: Vec::new(),
+                slot: None,
+                gap: None,
+                owed: false,
+            };
+        };
+        let (queued, queued_self_update) = self.queued(groups, &held);
+        owed.retain(|obligation| {
+            !matches!(
+                obligation.phase,
+                MaintenancePhase::Complete | MaintenancePhase::Failed
+            ) && groups.contains(&obligation.group_id)
+                && !held.contains(&obligation.group_id)
+        });
+        // Read from the snapshot, so the wait and the pass it arms judge
+        // alike.
+        let (removal_unsent, mut owed): (Vec<_>, Vec<_>) =
+            owed.into_iter().partition(|obligation| {
+                self.view(&obligation.group_id)
+                    .is_some_and(|view| view.removal_unsent)
+            });
+        owed.sort_by_key(pass_order);
+        let ready: Vec<Turn> = owed
+            .iter()
+            .filter(|obligation| {
+                startable(obligation, now) && !queued.contains(&obligation.group_id)
+            })
+            .map(|obligation| Turn {
+                group: obligation.group_id.clone(),
+                obligation: obligation.id.clone(),
+                rank: pass_order(obligation).1,
+            })
+            .collect();
+        let made = self.self_updates_made();
+        let (slot, gap, owed_pass) =
+            locked(&self.marks().spacing).turn(self.uptime(), &ready, queued_self_update, made);
+        for obligation in &owed {
+            let group = &obligation.group_id;
+            let slot = slot.as_ref().map(|slot| &slot.group);
+            if slot != Some(group) && !held.contains(group) {
+                held.push(group.clone());
+            }
+        }
+        Spaced {
+            held,
+            removal_unsent: removal_unsent
+                .into_iter()
+                .map(|obligation| obligation.group_id)
+                .collect(),
+            slot,
+            gap,
+            owed: owed_pass,
+        }
+    }
+
+    /// Of `groups` outside `held`, those holding an intent the engine has
+    /// queued, and whether any of those is a self-update. A queue that
+    /// cannot be read counts as holding one.
+    fn queued(&self, groups: &[GroupId], held: &[GroupId]) -> (Vec<GroupId>, bool) {
+        let (mut queued, mut self_update) = (Vec::new(), false);
+        for group in groups.iter().filter(|group| !held.contains(group)) {
+            let Ok(intents) = self.store().list_queued_outbound_intents(group) else {
+                queued.push(group.clone());
+                self_update = true;
+                continue;
+            };
+            if !intents.is_empty() {
+                queued.push(group.clone());
+            }
+            self_update |= intents
+                .iter()
+                .any(|queued| matches!(queued.intent, SendIntent::SelfUpdate { .. }));
+        }
+        (queued, self_update)
+    }
+
+    /// The events of the self-updates MDK's store records as made, each
+    /// staged under a record that names it; `None` when it cannot say.
+    fn self_updates_made(&self) -> Option<HashSet<MessageId>> {
+        let evolutions = self.store().list_group_evolutions().ok()?;
+        Some(
+            evolutions
+                .into_iter()
+                .filter(|evolution| {
+                    matches!(
+                        evolution.semantic,
+                        GroupEvolutionSemantic::SelfUpdate { .. }
+                    )
+                })
+                .filter_map(|evolution| evolution.signed_message_id)
+                .collect(),
+        )
+    }
+
+    /// Reads the self-updates made before this session's first hold can make
+    /// one, so that one its first advance makes is found made by its pass.
+    fn note_made_before(&self) {
+        if locked(&self.marks().spacing).made.is_some() {
+            return;
+        }
+        let made = self.self_updates_made();
+        let mut spacing = locked(&self.marks().spacing);
+        spacing.made = spacing.made.take().or(made);
+    }
+
+    /// Records that a pass has ended that left `slot` unheld: the gap starts
+    /// here if it started the self-update, and the slot goes to the next
+    /// circle either way.
+    fn note_slot(&self, slot: &Turn, started: bool) {
+        let made = self.self_updates_made();
+        let mut spacing = locked(&self.marks().spacing);
+        if started {
+            spacing.begin_gap(self.uptime(), Some(slot.group.clone()));
+        }
+        // The pass's own is not one made outside it.
+        if made.is_some() {
+            spacing.made = made;
+        }
+        if !spacing.had_slot.insert(slot.clone()) {
+            // Every circle that could start has had it: a new round.
+            spacing.had_slot.clear();
+            spacing.had_slot.insert(slot.clone());
+        }
     }
 }
 
@@ -207,6 +563,14 @@ fn wait_for(
     owed.into_iter().chain(timed).min()
 }
 
+/// How long until what ends at uptime `gap` lets a pass start the
+/// self-update waiting for it; `None` for an end `last` already saw, after
+/// which the self-update is owed work like any other.
+fn gap_wait(gap: Option<Duration>, last: Option<Run>, uptime: Duration) -> Option<Duration> {
+    gap.filter(|until| last.is_none_or(|run| run.uptime < *until))
+        .map(|until| until.saturating_sub(uptime))
+}
+
 impl Drive<'_> {
     /// The maintenance pass, if the hold may send and the runtime has work:
     /// expired `KeyPackage` material deleted, the `KeyPackage` published or
@@ -231,15 +595,15 @@ impl Drive<'_> {
             .live_group_ids()
             .map_err(|_| NostrError::MdkError(UNLISTED))?;
         self.start_post_join_grace(&groups);
-        let held = host.held(state, &groups);
-        if !self.pass_due(&held, now) {
+        let spaced = host.spaced(state, &groups, now);
+        if !self.pass_due(&spaced, now) {
             return Ok(AccountDeviceEffects::default());
         }
         host.note_run(now);
         let Some(permit) = host.gate().open_for_pass() else {
             return Ok(AccountDeviceEffects::default());
         };
-        let ran = self.run_due_maintenance_holding(&held).await;
+        let ran = self.run_spaced(spaced).await;
         drop(permit);
         let effects = ran.map_err(|_| NostrError::MdkError(PASS_FAILED))?;
         state.fold(self, host, &effects);
@@ -250,7 +614,8 @@ impl Drive<'_> {
     /// The maintenance that is due, authoring nothing for a circle this
     /// session has not caught up with or that stalls ([`SessionHost::held`],
     /// as [`Self::run_maintenance`] holds): a self-update made from an epoch
-    /// the circle has moved past forks it. Nothing is folded here.
+    /// the circle has moved past forks it. Self-updates are spaced as there
+    /// ([`SessionHost::spaced`]). Nothing is folded here.
     ///
     /// # Errors
     ///
@@ -260,8 +625,41 @@ impl Drive<'_> {
         state: &ReceiveState,
     ) -> AccountResult<AccountDeviceEffects> {
         let groups = self.live_group_ids()?;
-        let held = self.host().held(state, &groups);
-        self.run_due_maintenance_holding(&held).await
+        let spaced = self.host().spaced(state, &groups, self.wall_clock_now());
+        self.run_spaced(spaced).await
+    }
+
+    /// MDK's pass under `spaced`'s holds, and what it did with the slot
+    /// noted. A pass that failed, or whose circle's mark cannot be read,
+    /// counts as having started the slot's self-update.
+    async fn run_spaced(&mut self, spaced: Spaced) -> AccountResult<AccountDeviceEffects> {
+        let slot = spaced.slot.as_ref().map(|slot| &slot.group);
+        let before = slot.map(|slot| self.self_update_mark(slot));
+        let held = [spaced.held, spaced.removal_unsent].concat();
+        let ran = self.run_due_maintenance_holding(&held).await;
+        if let (Some(slot), Some(before)) = (&spaced.slot, before) {
+            let moved = self.self_update_mark(&slot.group) != before;
+            self.host()
+                .note_slot(slot, ran.is_err() || before.is_none() || moved);
+        }
+        ran
+    }
+
+    /// What differs after a pass that started `group`'s self-update: MDK
+    /// moves the circle's epoch state when it stages or confirms the commit,
+    /// and counts an attempt on the obligation for one it made and did not
+    /// confirm. `None` when the store cannot say.
+    fn self_update_mark(&self, group: &GroupId) -> Option<(Option<EpochState>, u64)> {
+        let owed = self
+            .host()
+            .store()
+            .list_maintenance_obligations_for_group(group)
+            .ok()?;
+        let attempts = owed
+            .iter()
+            .map(|obligation| u64::from(obligation.attempt_count))
+            .sum();
+        Some((self.epoch_state(group), attempts))
     }
 
     /// The current `KeyPackage`'s reference before a pass, `None` when there
@@ -310,12 +708,10 @@ impl Drive<'_> {
         }
     }
 
-    /// Whether the runtime has work at `now` ([`wait_for`]).
-    fn pass_due(&self, held: &[GroupId], now: Timestamp) -> bool {
-        let host = self.host();
-        let due = due_or_owed(self.maintenance_due(&held_until(held)));
-        let last = *locked(&host.marks().last_run);
-        wait_for(due, now, last, host.uptime()) == Some(Duration::ZERO)
+    /// Whether the runtime has work at `now` ([`SessionHost::wait`]).
+    fn pass_due(&self, spaced: &Spaced, now: Timestamp) -> bool {
+        let due = due_or_owed(self.maintenance_due(&held_until(&spaced.held)));
+        self.host().wait(due, now, spaced) == Some(Duration::ZERO)
     }
 
     /// Acts on what the account's own relays were found serving: provisions
@@ -389,6 +785,7 @@ impl Receive<'_> {
     /// every hold makes this call first, whatever it may send. What fails is
     /// tried at the next hold.
     pub(super) fn swept(mut self) -> Self {
+        self.host().note_made_before();
         let now = self.wall_clock_now();
         let expired = self
             .host()
@@ -530,7 +927,7 @@ mod tests {
     use nostr::prelude::{Event, Kind};
 
     use super::super::host::tests::{
-        a_circle_bob_joined, found, Beside, Clocks, HandUptime, Party,
+        a_circle_bob_joined, found, found_at, Beside, Clocks, HandUptime, Party,
     };
     use super::super::receive::accept_welcome;
     use super::super::types::WelcomeAcceptance;
@@ -1541,6 +1938,1088 @@ mod tests {
             .is_ok_and(|groups| !groups.contains(&group)));
         drop(rx);
         assert!(!bob.host.is_caught_up(&group));
+    }
+
+    /// A circle `party` founded on a relay of its own, routed by `rank` and
+    /// caught up in this session.
+    async fn a_circle(party: &Party, rank: u8) -> (GroupId, ScriptedRelay) {
+        let relay = ScriptedRelay::start();
+        let group = found_at(party, [rank; 32], &[&relay], vec![]).await;
+        party.host.mark_caught_up(&group);
+        (group, relay)
+    }
+
+    /// `group` owes a self-update `trigger` asked for, past its quiet window
+    /// and its jitter, which ended at `since`: of two asked for alike, MDK's
+    /// pass reaches the earlier first.
+    async fn owes(party: &Party, group: &GroupId, trigger: MaintenanceTrigger, since: u64) {
+        let mut drive = party.host.drive().await.expect("a hold");
+        let asked = drive.local(Some(group), |rt| rt.schedule_manual_self_update(group));
+        drop(drive);
+        assert!(asked.is_ok(), "premise: the self-update is owed");
+        let store = party.host.store();
+        let owed = store
+            .list_maintenance_obligations_for_group(group)
+            .expect("listed");
+        let open: Vec<_> = owed
+            .into_iter()
+            .filter(|obligation| obligation.phase != MaintenancePhase::Complete)
+            .collect();
+        assert_eq!(open.len(), 1, "premise: one obligation");
+        for mut obligation in open {
+            obligation.trigger = trigger;
+            obligation.phase = MaintenancePhase::Jitter;
+            obligation.not_before = Some(Timestamp(since));
+            store
+                .put_maintenance_obligation(&obligation)
+                .expect("planted");
+        }
+    }
+
+    /// `n` circles of `party`, each owing a self-update that is due: the
+    /// circles in the order MDK's pass reaches them.
+    async fn circles_owing_a_self_update(party: &Party, n: u8) -> Vec<(GroupId, ScriptedRelay)> {
+        let mut circles = Vec::new();
+        for rank in 0..n {
+            let (group, relay) = a_circle(party, rank).await;
+            owes(party, &group, MaintenanceTrigger::Periodic, u64::from(rank)).await;
+            circles.push((group, relay));
+        }
+        circles
+    }
+
+    /// How many self-updates each circle's relay was sent.
+    fn made(circles: &[(GroupId, ScriptedRelay)]) -> Vec<usize> {
+        circles.iter().map(|(_, relay)| commits_on(relay)).collect()
+    }
+
+    /// Every gap `party` draws from here on lasts `ms`.
+    fn drawing_a_gap_of(party: &Party, ms: u64) {
+        locked(&party.host.marks().spacing).draw = Some(ms - SELF_UPDATE_GAP_MIN_MS);
+    }
+
+    /// The pass a resume makes: no spacing of its own gates it.
+    async fn resume_pass(party: &Party, state: &ReceiveState) -> bool {
+        let mut drive = party.host.drive().await.expect("a hold");
+        let permit = party.host.gate().open_for_pass();
+        let ran = drive.run_due_maintenance(state).await;
+        drop((permit, drive));
+        ran.is_ok()
+    }
+
+    async fn wait_ms(party: &Party, state: &ReceiveState) -> Option<u64> {
+        party.host.maintenance_wait_ms(state).await
+    }
+
+    /// The wait the runtime's own schedule gives, with nothing held and no
+    /// gap counted.
+    async fn runtimes_own_wait_ms(party: &Party) -> Option<u64> {
+        let drive = party.host.drive().await.expect("a hold");
+        let due = due_or_owed(drive.maintenance_due(&[]));
+        let now = drive.wall_clock_now();
+        drop(drive);
+        let last = *locked(&party.host.marks().last_run);
+        wait_for(due, now, last, party.host.uptime())
+            .map(|wait| u64::try_from(wait.as_millis()).expect("short"))
+    }
+
+    /// Two circles of one device both owe a self-update that is due: a pass
+    /// starts one, so their commits never leave in the same pass.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pass_starts_one_circles_self_update_when_several_are_due() {
+        let hands = Hands::new();
+        let (party, state) = (hands.party(), hands.state());
+        let circles = circles_owing_a_self_update(&party, 2).await;
+        assert_eq!(made(&circles), [0, 0], "premise: none made yet");
+
+        foreground_pass(&party, &state).await;
+        assert_eq!(made(&circles), [1, 0], "one pass, one circle");
+    }
+
+    /// The resume's pass starts one too, and the foreground pass after it
+    /// waits for the gap that one began.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_resumes_pass_starts_one_and_begins_the_gap() {
+        let hands = Hands::new();
+        let (party, state) = (hands.party(), hands.state());
+        let circles = circles_owing_a_self_update(&party, 2).await;
+        drawing_a_gap_of(&party, 9_000);
+
+        assert!(resume_pass(&party, &state).await);
+        assert_eq!(made(&circles), [1, 0], "one pass, one circle");
+        assert_eq!(wait_ms(&party, &state).await, Some(9_000));
+        foreground_pass(&party, &state).await;
+        assert!(resume_pass(&party, &state).await);
+        assert_eq!(made(&circles), [1, 0], "made inside the gap");
+    }
+
+    /// Four circles owe a self-update: each pass starts one, in the order
+    /// MDK reaches them, and the next is made when the gap drawn after the
+    /// last has passed, not a millisecond sooner and no later. None starves.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn each_circles_self_update_is_made_one_gap_after_the_last() {
+        let hands = Hands::new();
+        let (party, state) = (hands.party(), hands.state());
+        let circles = circles_owing_a_self_update(&party, 4).await;
+        let gaps = [2_000, 30_000, 16_000];
+
+        drawing_a_gap_of(&party, gaps[0]);
+        foreground_pass(&party, &state).await;
+        let mut expected = vec![1, 0, 0, 0];
+        assert_eq!(made(&circles), expected);
+        for (last, gap) in gaps.into_iter().enumerate() {
+            assert_eq!(wait_ms(&party, &state).await, Some(gap));
+            hands.uptime.advance(Duration::from_millis(gap - 1));
+            foreground_pass(&party, &state).await;
+            assert!(resume_pass(&party, &state).await);
+            assert_eq!(made(&circles), expected, "made inside the gap");
+            assert_eq!(wait_ms(&party, &state).await, Some(1));
+
+            hands.uptime.advance(Duration::from_millis(1));
+            assert_eq!(wait_ms(&party, &state).await, Some(0));
+            drawing_a_gap_of(&party, gaps.get(last + 1).copied().unwrap_or(gaps[0]));
+            foreground_pass(&party, &state).await;
+            expected[last + 1] = 1;
+            assert_eq!(made(&circles), expected, "made at the gap's end");
+        }
+        // With none left to start, nothing waits for the gap after the last.
+        let own = runtimes_own_wait_ms(&party).await;
+        assert_eq!(wait_ms(&party, &state).await, own);
+    }
+
+    /// The gap is two to thirty seconds whatever the CSPRNG draws, each
+    /// millisecond of the range as likely as the next.
+    #[test]
+    fn the_gap_is_two_to_thirty_seconds_whatever_is_drawn() {
+        let ms = |draw| gap_of(draw).as_millis();
+        assert_eq!((ms(0), ms(1), ms(27_999)), (2_000, 2_001, 29_999));
+        assert_eq!((ms(28_000), ms(28_001)), (30_000, 2_000));
+        for draw in [u64::MAX / 3, u64::MAX / 2, u64::MAX - 1, u64::MAX] {
+            assert!((2_000..=30_000).contains(&ms(draw)));
+        }
+    }
+
+    /// With no draw given, the gap after a started self-update is the
+    /// CSPRNG's, and lies in the range.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_gap_after_a_started_self_update_is_drawn_in_the_range() {
+        let hands = Hands::new();
+        let (party, state) = (hands.party(), hands.state());
+        let circles = circles_owing_a_self_update(&party, 2).await;
+
+        foreground_pass(&party, &state).await;
+        assert_eq!(made(&circles), [1, 0], "premise: one was started");
+        let gap = wait_ms(&party, &state).await.expect("the gap is waited");
+        assert!((2_000..=30_000).contains(&gap));
+        hands.uptime.advance(Duration::from_millis(gap));
+        foreground_pass(&party, &state).await;
+        assert_eq!(made(&circles), [1, 1], "made at the gap's end");
+    }
+
+    /// `group` owes a removal nothing sends, and the snapshot reads it so.
+    async fn owing_an_unsent_removal(party: &Party, group: &GroupId) {
+        use cgka_traits::storage::{
+            OutboundIntentStorage as _, OwnCommitBaseline, OwnCommitIntent,
+        };
+
+        use super::super::types::{MemberId, SendIntent};
+
+        let mut drive = party.host.drive().await.expect("a hold");
+        let epoch = drive.group_record(group).expect("the circle").epoch;
+        party
+            .host
+            .store()
+            .put_own_commit_intent(&OwnCommitIntent {
+                commit_id: MessageId::new(vec![0x91; 32]),
+                group_id: group.clone(),
+                source_epoch: epoch,
+                intent: SendIntent::RemoveMembers {
+                    group_id: group.clone(),
+                    members: vec![MemberId::new(vec![0x92; 32])],
+                },
+                baseline: OwnCommitBaseline::None,
+                reinvite: None,
+                reissue_attempts: 0,
+                created_at_ms: 0,
+            })
+            .expect("the intent is written");
+        drive.local(Some(group), |_| ());
+        drop(drive);
+        let view = party.host.view(group).expect("the circle is read");
+        assert!(view.removal_unsent, "premise: the removal is unsent");
+    }
+
+    /// A circle held for another reason does not take the one slot: with the
+    /// first not caught up and the second owing an unsent removal, the pass
+    /// starts the third's. The first's is made once it is caught up.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_circle_held_for_another_reason_does_not_take_the_one_slot() {
+        let hands = Hands::new();
+        let (party, state) = (hands.party(), hands.state());
+        let circles = circles_owing_a_self_update(&party, 3).await;
+        party.host.forget_caught_up(Some(&circles[0].0));
+        owing_an_unsent_removal(&party, &circles[1].0).await;
+        drawing_a_gap_of(&party, 5_000);
+
+        foreground_pass(&party, &state).await;
+        assert_eq!(made(&circles), [0, 0, 1], "the one that could start");
+
+        party.host.mark_caught_up(&circles[0].0);
+        assert_eq!(wait_ms(&party, &state).await, Some(5_000));
+        hands.uptime.advance(Duration::from_secs(5));
+        foreground_pass(&party, &state).await;
+        assert_eq!(made(&circles), [1, 0, 1], "made once caught up");
+    }
+
+    /// A circle the snapshot still reads as owing a removal, when the store
+    /// no longer does, is held all the same: the pass starts one circle's.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_circle_read_as_owing_a_removal_it_no_longer_owes_is_still_held() {
+        use cgka_traits::storage::OutboundIntentStorage as _;
+
+        let hands = Hands::new();
+        let (party, state) = (hands.party(), hands.state());
+        let circles = circles_owing_a_self_update(&party, 2).await;
+        owing_an_unsent_removal(&party, &circles[0].0).await;
+        let store = party.host.store();
+        for intent in store
+            .list_own_commit_intents(Some(&circles[0].0))
+            .expect("listed")
+        {
+            store
+                .delete_own_commit_intent(&intent.commit_id)
+                .expect("retired");
+        }
+
+        foreground_pass(&party, &state).await;
+        assert_eq!(made(&circles), [0, 1], "one pass, one circle");
+    }
+
+    /// A circle whose jitter has not ended does not take the slot, though
+    /// MDK's pass reaches it first.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_circle_still_in_its_jitter_does_not_take_the_one_slot() {
+        let hands = Hands::new();
+        let (party, state) = (hands.party(), hands.state());
+        let (waiting, due) = (a_circle(&party, 0).await, a_circle(&party, 1).await);
+        let later = hands.wall.now_secs() + 600;
+        owes(&party, &waiting.0, MaintenanceTrigger::Manual, later).await;
+        owes(&party, &due.0, MaintenanceTrigger::Periodic, 0).await;
+
+        foreground_pass(&party, &state).await;
+        assert_eq!((commits_on(&waiting.1), commits_on(&due.1)), (0, 1));
+    }
+
+    /// A self-update every relay refused was still sent: the gap follows it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_self_update_its_relay_refused_is_followed_by_the_gap() {
+        let hands = Hands::new();
+        let (party, state) = (hands.party(), hands.state());
+        let circles = circles_owing_a_self_update(&party, 2).await;
+        circles[0]
+            .1
+            .on_publish(|_| Verdict::Refuse("blocked: full".to_owned()));
+        drawing_a_gap_of(&party, 8_000);
+
+        foreground_pass(&party, &state).await;
+        assert_eq!(circles[0].1.offers(), 1, "premise: it was sent");
+        assert_eq!(wait_ms(&party, &state).await, Some(8_000));
+        hands.uptime.advance(Duration::from_millis(7_999));
+        assert!(resume_pass(&party, &state).await);
+        assert_eq!(commits_on(&circles[1].1), 0, "made inside the gap");
+        hands.uptime.advance(Duration::from_millis(1));
+        assert!(resume_pass(&party, &state).await);
+        assert_eq!(commits_on(&circles[1].1), 1, "made at the gap's end");
+    }
+
+    /// The user's repair is a self-update like any other on the wire, so it
+    /// waits for another circle's gap and begins one; it is the first made
+    /// when the gap ends, ahead of a circle that waited longer.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_users_repair_waits_for_the_gap_and_is_then_the_first_made() {
+        let hands = Hands::new();
+        let (party, state) = (hands.party(), hands.state());
+        let mut circles = circles_owing_a_self_update(&party, 2).await;
+        drawing_a_gap_of(&party, 4_000);
+        foreground_pass(&party, &state).await;
+        assert_eq!(made(&circles), [1, 0], "premise: the gap runs");
+
+        let (repaired, relay) = a_circle(&party, 2).await;
+        owes(&party, &repaired, MaintenanceTrigger::Manual, 2).await;
+        circles.push((repaired, relay));
+        hands.uptime.advance(Duration::from_millis(3_999));
+        foreground_pass(&party, &state).await;
+        assert!(resume_pass(&party, &state).await);
+        assert_eq!(made(&circles), [1, 0, 0], "made inside the gap");
+
+        hands.uptime.advance(Duration::from_millis(1));
+        foreground_pass(&party, &state).await;
+        assert_eq!(made(&circles), [1, 0, 1], "the repair comes first");
+        assert_eq!(wait_ms(&party, &state).await, Some(4_000));
+        hands.uptime.advance(Duration::from_secs(4));
+        foreground_pass(&party, &state).await;
+        assert_eq!(made(&circles), [1, 1, 1], "the other after its gap");
+    }
+
+    /// The wait ends with the gap, though the last run is more recent than
+    /// the owed work's spacing; a run that saw the gap's end and could start
+    /// nothing is followed by that spacing, not by a wait of nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_wait_ends_with_the_gap_and_never_reads_nothing_twice() {
+        let hands = Hands::new();
+        let (party, state) = (hands.party(), hands.state());
+        let circles = circles_owing_a_self_update(&party, 2).await;
+        drawing_a_gap_of(&party, 7_000);
+        foreground_pass(&party, &state).await;
+        assert_eq!(made(&circles), [1, 0], "premise: the gap runs");
+
+        assert_eq!(wait_ms(&party, &state).await, Some(7_000));
+        hands.uptime.advance(Duration::from_secs(3));
+        assert_eq!(wait_ms(&party, &state).await, Some(4_000));
+        hands.uptime.advance(Duration::from_secs(4));
+        assert_eq!(wait_ms(&party, &state).await, Some(0));
+
+        // Cut by the latch: the hold counts as a run and sends nothing.
+        let read = BackgroundSends {
+            permitted: true,
+            window: None,
+            epoch: party.latch.epoch(),
+        };
+        party.latch.end();
+        background_pass(&party, &state, read).await;
+        assert_eq!(made(&circles), [1, 0]);
+        let spaced = u64::try_from(OWED_RETRY.as_millis()).expect("short");
+        assert_eq!(wait_ms(&party, &state).await, Some(spaced));
+        hands.uptime.advance(OWED_RETRY);
+        foreground_pass(&party, &state).await;
+        assert_eq!(made(&circles), [1, 1], "made at the next run");
+    }
+
+    /// The gap starts when the pass that started the self-update ends: a
+    /// pass that took five seconds is followed by the whole gap.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_gap_starts_when_the_pass_ends() {
+        let hands = Hands::new();
+        let (party, state) = (hands.party(), hands.state());
+        let circles = circles_owing_a_self_update(&party, 2).await;
+        drawing_a_gap_of(&party, 7_000);
+        let uptime = hands.uptime.clone();
+        circles[0].1.on_publish(move |_| {
+            uptime.advance(Duration::from_secs(5));
+            Verdict::Keep
+        });
+
+        foreground_pass(&party, &state).await;
+        assert_eq!(made(&circles), [1, 0], "premise: one was started");
+        assert_eq!(wait_ms(&party, &state).await, Some(7_000));
+    }
+
+    /// A circle whose self-update MDK will not start — here it waits for a
+    /// relay to take the circle's last commit — gives way: the next pass
+    /// starts another circle's, with no gap, for nothing was started.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_circle_whose_self_update_is_not_started_gives_way_to_the_next() {
+        let hands = Hands::new();
+        let (party, state) = (hands.party(), hands.state());
+        let (waiting, taking, _refusing) = a_circle_awaiting_delivery(&party, 7).await;
+        owes(&party, &waiting, MaintenanceTrigger::Periodic, 0).await;
+        let (other, relay) = a_circle(&party, 8).await;
+        owes(&party, &other, MaintenanceTrigger::Periodic, 1).await;
+
+        foreground_pass(&party, &state).await;
+        assert_eq!((commits_on(&taking), commits_on(&relay)), (1, 0));
+        let spaced = u64::try_from(OWED_RETRY.as_millis()).expect("short");
+        assert_eq!(wait_ms(&party, &state).await, Some(spaced));
+        hands.uptime.advance(OWED_RETRY);
+        foreground_pass(&party, &state).await;
+        assert_eq!((commits_on(&taking), commits_on(&relay)), (1, 1));
+    }
+
+    /// A pass that failed may have started the self-update it was let, so
+    /// the gap runs after it and the slot goes on, as after one that did.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_pass_is_followed_by_the_gap() {
+        use crate::nostr::mls::storage::{set_table_read_fault_for_test, StorageConfig};
+
+        let hands = Hands::new();
+        let (party, state) = (hands.party(), hands.state());
+        let circles = circles_owing_a_self_update(&party, 2).await;
+        drawing_a_gap_of(&party, 6_000);
+        let key = StorageConfig::test_sqlcipher_key().expect("the test key");
+        let fault = |on: bool| {
+            set_table_read_fault_for_test(&party.db_path(), &key, "cgka_outbound_fanout", on)
+                .expect("the fault is set or cleared");
+        };
+
+        fault(true);
+        let failed = !resume_pass(&party, &state).await;
+        fault(false);
+        assert!(failed, "premise: the pass failed");
+        foreground_pass(&party, &state).await;
+        assert_eq!(wait_ms(&party, &state).await, Some(6_000));
+        hands.uptime.advance(Duration::from_millis(5_999));
+        assert!(resume_pass(&party, &state).await);
+        assert_eq!(made(&circles), [0, 0], "made inside the gap");
+        hands.uptime.advance(Duration::from_millis(1));
+        assert!(resume_pass(&party, &state).await);
+        assert_eq!(made(&circles), [0, 1], "the next circle's, at the end");
+        hands.uptime.advance(Duration::from_secs(6));
+        assert!(resume_pass(&party, &state).await);
+        assert_eq!(made(&circles), [1, 1], "and then the first's");
+    }
+
+    /// `group` holds `intent` in MDK's queue, not yet made.
+    fn queues(party: &Party, group: &GroupId, intent: super::super::types::SendIntent) {
+        use cgka_traits::storage::{OutboundIntentStorage as _, QueuedOutboundIntent};
+
+        party
+            .host
+            .store()
+            .put_queued_outbound_intent(&QueuedOutboundIntent {
+                id: MessageId::new(vec![0x77; 32]),
+                group_id: group.clone(),
+                intent,
+                created_at_ms: 1,
+                reissue_attempts: 0,
+            })
+            .expect("queued");
+    }
+
+    fn a_queued_self_update(party: &Party, group: &GroupId) {
+        let group_id = group.clone();
+        queues(
+            party,
+            group,
+            super::super::types::SendIntent::SelfUpdate { group_id },
+        );
+    }
+
+    /// Advances `group` and then runs the pass in one hold, as a full drive
+    /// does.
+    async fn a_full_drive(party: &Party, state: &ReceiveState, group: &GroupId) {
+        let mut drive = party.host.drive().await.expect("a hold");
+        let advanced = drive.advance(group, std::future::pending()).await;
+        assert!(matches!(advanced, Ok(Ok(_))), "premise: advanced");
+        let ran = drive.run_maintenance(state).await;
+        drop(drive);
+        assert!(ran.is_ok(), "premise: the pass runs");
+    }
+
+    /// A self-update MDK holds queued is made by its circle's next advance,
+    /// outside any pass. The pass of the drive whose advance made it starts
+    /// no other circle's, though the gap before it has ended, and the next
+    /// circle's is started one gap later.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_pass_of_a_drive_that_made_a_queued_self_update_starts_no_other() {
+        let hands = Hands::new();
+        let (party, state) = (hands.party(), hands.state());
+        let circles = circles_owing_a_self_update(&party, 2).await;
+        a_queued_self_update(&party, &circles[0].0);
+        drawing_a_gap_of(&party, 5_000);
+        foreground_pass(&party, &state).await;
+        assert_eq!(made(&circles), [0, 0], "premise: none made by the pass");
+
+        hands.uptime.advance(Duration::from_secs(5));
+        a_full_drive(&party, &state, &circles[0].0).await;
+        assert_eq!(made(&circles), [1, 0], "started beside the one made");
+        assert!(resume_pass(&party, &state).await);
+        assert_eq!(made(&circles), [1, 0], "started beside the one made");
+
+        assert_eq!(wait_ms(&party, &state).await, Some(5_000));
+        hands.uptime.advance(Duration::from_secs(5));
+        foreground_pass(&party, &state).await;
+        assert_eq!(made(&circles), [1, 1], "made at the gap's end");
+    }
+
+    /// The first drive of a session finds the queued self-update its advance
+    /// made: read before the session's first hold could make one, the store
+    /// did not hold it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_sessions_first_drive_that_made_a_queued_self_update_starts_no_other() {
+        let hands = Hands::new();
+        let (party, state) = (hands.party(), hands.state());
+        let (queued, making) = a_circle(&party, 0x21).await;
+        let (owing, relay) = a_circle(&party, 0x22).await;
+        owes(&party, &owing, MaintenanceTrigger::Periodic, 0).await;
+        a_queued_self_update(&party, &queued);
+        drawing_a_gap_of(&party, 5_000);
+
+        a_full_drive(&party, &state, &queued).await;
+        assert_eq!(commits_on(&making), 1, "premise: made by the advance");
+        assert_eq!(commits_on(&relay), 0, "started beside the one made");
+        hands.uptime.advance(Duration::from_secs(5));
+        assert!(resume_pass(&party, &state).await);
+        assert_eq!(commits_on(&relay), 1, "made at the gap's end");
+    }
+
+    /// A self-update made outside any pass with nothing queued, as the
+    /// engine makes its own rotation after a restored epoch, is found by the
+    /// stored record it is staged under: the next pass starts no circle's,
+    /// and the gap begins there.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_self_update_made_outside_a_pass_is_followed_by_the_gap() {
+        let hands = Hands::new();
+        let (party, state) = (hands.party(), hands.state());
+        let (rotated, rotating) = a_circle(&party, 0x31).await;
+        let (owing, relay) = a_circle(&party, 0x32).await;
+        owes(&party, &owing, MaintenanceTrigger::Periodic, 0).await;
+        drawing_a_gap_of(&party, 6_000);
+        assert_eq!(
+            wait_ms(&party, &state).await,
+            Some(0),
+            "premise: it can start"
+        );
+        let mut drive = party.host.drive().await.expect("a hold");
+        let sent = drive
+            .send(super::super::types::SendIntent::SelfUpdate { group_id: rotated })
+            .await;
+        drop(drive);
+        assert!(matches!(sent, Ok(Ok(_))), "premise: sent");
+        assert_eq!(commits_on(&rotating), 1, "premise: made outside a pass");
+
+        foreground_pass(&party, &state).await;
+        assert_eq!(commits_on(&relay), 0, "started beside the one made");
+        assert_eq!(wait_ms(&party, &state).await, Some(6_000));
+        hands.uptime.advance(Duration::from_millis(5_999));
+        assert!(resume_pass(&party, &state).await);
+        assert_eq!(commits_on(&relay), 0, "made inside the gap");
+        hands.uptime.advance(Duration::from_millis(1));
+        assert!(resume_pass(&party, &state).await);
+        assert_eq!(commits_on(&relay), 1, "made at the gap's end");
+    }
+
+    /// While a circle's self-update waits in MDK's queue no other circle's
+    /// is started; once an advance has made it, the next circle's is started
+    /// one gap after the first pass that finds it made.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_queued_self_update_holds_the_others_and_is_followed_by_the_gap() {
+        let hands = Hands::new();
+        let (party, state) = (hands.party(), hands.state());
+        let circles = circles_owing_a_self_update(&party, 2).await;
+        a_queued_self_update(&party, &circles[1].0);
+        drawing_a_gap_of(&party, 5_000);
+
+        foreground_pass(&party, &state).await;
+        assert_eq!(made(&circles), [0, 0], "started while one waits queued");
+        hands.uptime.advance(Duration::from_secs(20));
+        assert!(resume_pass(&party, &state).await);
+        assert_eq!(made(&circles), [0, 0], "started while one waits queued");
+
+        a_full_drive(&party, &state, &circles[1].0).await;
+        assert_eq!(made(&circles), [0, 1], "started beside the one made");
+        assert_eq!(wait_ms(&party, &state).await, Some(5_000));
+        hands.uptime.advance(Duration::from_millis(4_999));
+        assert!(resume_pass(&party, &state).await);
+        assert_eq!(made(&circles), [0, 1], "made inside the gap");
+        hands.uptime.advance(Duration::from_millis(1));
+        assert!(resume_pass(&party, &state).await);
+        assert_eq!(made(&circles), [1, 1], "made at the gap's end");
+    }
+
+    /// A queued self-update MDK does not make holds the others for a minute
+    /// from when it was first found, and no longer: theirs are then made,
+    /// spaced as ever, while it stays queued.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_self_update_left_queued_holds_the_others_for_a_minute_only() {
+        use cgka_traits::storage::OutboundIntentStorage as _;
+
+        let hands = Hands::new();
+        let (party, state) = (hands.party(), hands.state());
+        let circles = circles_owing_a_self_update(&party, 3).await;
+        a_queued_self_update(&party, &circles[0].0);
+        drawing_a_gap_of(&party, 3_000);
+
+        foreground_pass(&party, &state).await;
+        assert_eq!(made(&circles), [0, 0, 0], "started while one waits queued");
+        assert_eq!(wait_ms(&party, &state).await, Some(60_000));
+        hands.uptime.advance(Duration::from_millis(59_999));
+        assert!(resume_pass(&party, &state).await);
+        assert_eq!(made(&circles), [0, 0, 0], "started while one waits queued");
+
+        hands.uptime.advance(Duration::from_millis(1));
+        assert_eq!(wait_ms(&party, &state).await, Some(0));
+        foreground_pass(&party, &state).await;
+        assert_eq!(made(&circles), [0, 1, 0], "held past the minute");
+        assert_eq!(wait_ms(&party, &state).await, Some(3_000));
+        hands.uptime.advance(Duration::from_secs(3));
+        foreground_pass(&party, &state).await;
+        assert_eq!(made(&circles), [0, 1, 1], "held past the minute");
+        let queue = party
+            .host
+            .store()
+            .list_queued_outbound_intents(&circles[0].0)
+            .expect("listed");
+        assert_eq!(queue.len(), 1, "premise: it stayed queued");
+    }
+
+    /// Past that minute the first self-update found made outside a pass
+    /// still begins the gap, and no later one does while any is queued or
+    /// waited after: a circle whose queued one is made again and again
+    /// cannot keep the others' from being made.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn past_the_minute_one_self_update_made_outside_a_pass_begins_the_gap() {
+        let hands = Hands::new();
+        let (party, state) = (hands.party(), hands.state());
+        let (queued, making) = a_circle(&party, 0x71).await;
+        let circles = circles_owing_a_self_update(&party, 2).await;
+        a_queued_self_update(&party, &queued);
+        drawing_a_gap_of(&party, 3_000);
+        foreground_pass(&party, &state).await;
+        hands.uptime.advance(Duration::from_mins(1));
+        foreground_pass(&party, &state).await;
+        assert_eq!(made(&circles), [1, 0], "premise: one made past the minute");
+
+        hands.uptime.advance(Duration::from_secs(3));
+        a_full_drive(&party, &state, &queued).await;
+        assert_eq!(commits_on(&making), 1, "premise: made by the advance");
+        assert_eq!(made(&circles), [1, 0], "started beside the one made");
+
+        hands.uptime.advance(Duration::from_secs(2));
+        let mut drive = party.host.drive().await.expect("a hold");
+        let sent = drive
+            .send(super::super::types::SendIntent::SelfUpdate { group_id: queued })
+            .await;
+        drop(drive);
+        assert!(matches!(sent, Ok(Ok(_))), "premise: sent");
+        assert_eq!(commits_on(&making), 2, "premise: another made outside");
+        hands.uptime.advance(Duration::from_secs(1));
+        foreground_pass(&party, &state).await;
+        assert_eq!(made(&circles), [1, 1], "held past the minute");
+    }
+
+    /// A circle whose self-update is made outside a pass before every pass,
+    /// as a rotation a peer keeps forcing would be, holds the others for a
+    /// minute from the first found and no longer, whatever reads the wait in
+    /// between: one of theirs is started at the first pass after that minute
+    /// and the one gap that follows it, and the next a minute after it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn self_updates_made_outside_every_pass_hold_the_others_a_minute_at_a_time() {
+        let hands = Hands::new();
+        let (party, state) = (hands.party(), hands.state());
+        let (rotated, rotating) = a_circle(&party, 0x31).await;
+        let circles = circles_owing_a_self_update(&party, 2).await;
+        drawing_a_gap_of(&party, 3_000);
+        let mut started = Vec::new();
+        for step in 0..28 {
+            let mut drive = party.host.drive().await.expect("a hold");
+            let sent = drive
+                .send(super::super::types::SendIntent::SelfUpdate {
+                    group_id: rotated.clone(),
+                })
+                .await;
+            let ran = drive.run_maintenance(&state).await;
+            drop(drive);
+            assert!(matches!(sent, Ok(Ok(_))), "premise: sent");
+            assert!(ran.is_ok(), "premise: the pass runs");
+            assert_eq!(commits_on(&rotating), step + 1, "premise: made outside");
+            started.push(made(&circles));
+            wait_ms(&party, &state).await;
+            hands.uptime.advance(Duration::from_secs(5));
+        }
+        let secs = |circle: usize| {
+            let first = started.iter().position(|made| made[circle] == 1);
+            first.map(|step| step * 5)
+        };
+        assert_eq!(
+            secs(0),
+            Some(65),
+            "started inside the minute, or held past it"
+        );
+        assert_eq!(
+            secs(1),
+            Some(135),
+            "started inside the minute, or held past it"
+        );
+    }
+
+    /// The minute is counted anew for a self-update queued once none was:
+    /// one queued late in a session holds the others as long as the first.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_self_update_queued_later_holds_the_others_as_long() {
+        use cgka_traits::storage::OutboundIntentStorage as _;
+
+        let hands = Hands::new();
+        let (party, state) = (hands.party(), hands.state());
+        let (queued, _making) = a_circle(&party, 0x81).await;
+        let circles = circles_owing_a_self_update(&party, 1).await;
+        a_queued_self_update(&party, &queued);
+        foreground_pass(&party, &state).await;
+        assert_eq!(wait_ms(&party, &state).await, Some(60_000));
+        hands.uptime.advance(Duration::from_secs(50));
+        party
+            .host
+            .store()
+            .delete_queued_outbound_intent(&MessageId::new(vec![0x77; 32]))
+            .expect("retired");
+        assert_eq!(
+            wait_ms(&party, &state).await,
+            Some(0),
+            "held by none queued"
+        );
+
+        hands.uptime.advance(Duration::from_secs(50));
+        a_queued_self_update(&party, &queued);
+        foreground_pass(&party, &state).await;
+        assert_eq!(made(&circles), [0], "started while one waits queued");
+        assert_eq!(wait_ms(&party, &state).await, Some(60_000));
+    }
+
+    /// A commit of another kind MDK records as made begins no gap: the gap
+    /// is between self-updates.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_commit_of_another_kind_begins_no_gap() {
+        use cgka_traits::maintenance::{DurableGroupEvolution, GroupEvolutionPhase};
+
+        let hands = Hands::new();
+        let (party, state) = (hands.party(), hands.state());
+        let circles = circles_owing_a_self_update(&party, 1).await;
+        let (other, _relay) = a_circle(&party, 0x33).await;
+        let drive = party.host.drive().await.expect("a hold");
+        let epoch = drive.group_record(&other).expect("the circle").epoch;
+        drop(drive);
+        party
+            .host
+            .store()
+            .put_group_evolution(&DurableGroupEvolution {
+                id: MessageId::new(vec![0x34; 32]),
+                group_id: other,
+                source_epoch: epoch,
+                target_epoch: epoch,
+                phase: GroupEvolutionPhase::Confirmed,
+                semantic: GroupEvolutionSemantic::Invite,
+                own_leaf_before_hash: None,
+                removal_members: Vec::new(),
+                signed_message_id: Some(MessageId::new(vec![0x35; 32])),
+                pending_ref: None,
+            })
+            .expect("recorded");
+
+        foreground_pass(&party, &state).await;
+        assert_eq!(made(&circles), [1], "held after a commit of another kind");
+    }
+
+    /// A circle holding a queued change of another kind does not take the
+    /// one slot, and holds no other circle: the pass starts the next one's,
+    /// and its own once the queue is empty.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_circle_holding_a_queued_change_does_not_take_the_one_slot() {
+        use cgka_traits::storage::OutboundIntentStorage as _;
+
+        let hands = Hands::new();
+        let (party, state) = (hands.party(), hands.state());
+        let circles = circles_owing_a_self_update(&party, 3).await;
+        let first = circles[0].0.clone();
+        queues(
+            &party,
+            &first,
+            super::super::types::SendIntent::AppMessage {
+                group_id: first.clone(),
+                payload: vec![1],
+                expected_epoch: None,
+                only_to_members: None,
+            },
+        );
+        drawing_a_gap_of(&party, 4_000);
+
+        foreground_pass(&party, &state).await;
+        assert_eq!(made(&circles), [0, 1, 0], "the one that could start");
+        hands.uptime.advance(Duration::from_secs(4));
+        foreground_pass(&party, &state).await;
+        assert_eq!(made(&circles), [0, 1, 1], "the round goes on");
+
+        let store = party.host.store();
+        assert_eq!(
+            store
+                .list_queued_outbound_intents(&first)
+                .expect("listed")
+                .len(),
+            1
+        );
+        store
+            .delete_queued_outbound_intent(&MessageId::new(vec![0x77; 32]))
+            .expect("retired");
+        hands.uptime.advance(Duration::from_secs(4));
+        foreground_pass(&party, &state).await;
+        assert_eq!(made(&circles), [1, 1, 1], "made once nothing is queued");
+    }
+
+    /// What `party` has made so far, a test's premise, is read as made
+    /// before this session's first hold.
+    fn made_before_this_session(party: &Party) {
+        locked(&party.host.marks().spacing).made = None;
+    }
+
+    /// A circle MDK holds for the delivery of its last commit, which its
+    /// first relay took and its second refused.
+    async fn a_circle_awaiting_delivery(
+        party: &Party,
+        rank: u8,
+    ) -> (GroupId, ScriptedRelay, ScriptedRelay) {
+        let (taking, refusing) = (ScriptedRelay::start(), ScriptedRelay::start());
+        refusing.on_publish(|_| Verdict::Refuse("blocked: full".to_owned()));
+        let group = found_at(party, [rank; 32], &[&taking, &refusing], vec![]).await;
+        party.host.mark_caught_up(&group);
+        let mut drive = party.host.drive().await.expect("a hold");
+        let sent = drive
+            .send(super::super::types::SendIntent::SelfUpdate {
+                group_id: group.clone(),
+            })
+            .await;
+        drop(drive);
+        assert!(
+            matches!(sent, Ok(Ok(_))),
+            "premise: a commit one relay took"
+        );
+        assert_eq!(commits_on(&taking), 1);
+        made_before_this_session(party);
+        (group, taking, refusing)
+    }
+
+    /// Two circles whose self-update MDK will not start are ahead of one it
+    /// will: each takes one pass, a spacing apart, and the third pass makes
+    /// the one that can be made. No pass is due back to back, and with none
+    /// left that could start the wait is MDK's own again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_circle_behind_two_mdk_will_not_start_is_made_two_spacings_on() {
+        let hands = Hands::new();
+        let (party, state) = (hands.party(), hands.state());
+        let waiting = [
+            a_circle_awaiting_delivery(&party, 0x41).await,
+            a_circle_awaiting_delivery(&party, 0x42).await,
+        ];
+        for (since, (group, ..)) in (0..).zip(&waiting) {
+            owes(&party, group, MaintenanceTrigger::Periodic, since).await;
+        }
+        let (other, relay) = a_circle(&party, 0x43).await;
+        owes(&party, &other, MaintenanceTrigger::Periodic, 0x43).await;
+        drawing_a_gap_of(&party, 9_000);
+        let spaced = Some(u64::try_from(OWED_RETRY.as_millis()).expect("short"));
+
+        for _ in 0..2 {
+            foreground_pass(&party, &state).await;
+            assert_eq!(commits_on(&relay), 0, "premise: another had the slot");
+            assert_eq!(wait_ms(&party, &state).await, spaced);
+            hands.uptime.advance(OWED_RETRY);
+        }
+        foreground_pass(&party, &state).await;
+        assert_eq!(commits_on(&relay), 1, "made at the third pass");
+
+        assert_eq!(wait_ms(&party, &state).await, Some(9_000));
+        hands.uptime.advance(Duration::from_secs(9));
+        foreground_pass(&party, &state).await;
+        let own = runtimes_own_wait_ms(&party).await;
+        assert_eq!(wait_ms(&party, &state).await, own);
+        assert!(
+            own.is_some_and(|wait| wait > 15_000),
+            "premise: a long hold"
+        );
+        assert_eq!(commits_on(&relay), 1);
+        assert_eq!(
+            (commits_on(&waiting[0].1), commits_on(&waiting[1].1)),
+            (1, 1)
+        );
+    }
+
+    /// The user's repair comes first though its circle had the slot in a
+    /// round that has ended, ahead of a circle that has not had it since.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_users_repair_comes_first_after_an_earlier_round() {
+        let hands = Hands::new();
+        let (party, state) = (hands.party(), hands.state());
+        let mut circles = circles_owing_a_self_update(&party, 2).await;
+        drawing_a_gap_of(&party, 4_000);
+        foreground_pass(&party, &state).await;
+        hands.uptime.advance(Duration::from_secs(4));
+        foreground_pass(&party, &state).await;
+        assert_eq!(made(&circles), [1, 1], "premise: a round has ended");
+
+        hands.uptime.advance(Duration::from_hours(3));
+        owes(&party, &circles[0].0, MaintenanceTrigger::Manual, 5).await;
+        let (newer, relay) = a_circle(&party, 9).await;
+        owes(&party, &newer, MaintenanceTrigger::Periodic, 4).await;
+        circles.push((newer, relay));
+        foreground_pass(&party, &state).await;
+        assert_eq!(made(&circles), [2, 1, 0], "the repair comes first");
+    }
+
+    /// No turn is kept of a circle that can no longer start: what is kept
+    /// does not grow with the self-updates a session makes.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn no_turn_is_kept_of_a_circle_that_owes_nothing() {
+        let hands = Hands::new();
+        let (party, state) = (hands.party(), hands.state());
+        let circles = circles_owing_a_self_update(&party, 2).await;
+        drawing_a_gap_of(&party, 4_000);
+        foreground_pass(&party, &state).await;
+        hands.uptime.advance(Duration::from_secs(4));
+        foreground_pass(&party, &state).await;
+        assert_eq!(made(&circles), [1, 1], "premise: a round has ended");
+
+        wait_ms(&party, &state).await;
+        assert!(locked(&party.host.marks().spacing).had_slot.is_empty());
+    }
+
+    /// The user's repair comes first though its circle has had the slot this
+    /// round: asked of an obligation that had its turn, the repair has not.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_users_repair_comes_first_though_its_circle_had_the_slot() {
+        let hands = Hands::new();
+        let (party, state) = (hands.party(), hands.state());
+        let repaired = a_circle_awaiting_delivery(&party, 0x51).await;
+        owes(&party, &repaired.0, MaintenanceTrigger::Periodic, 0).await;
+        let others = [a_circle(&party, 0x52).await, a_circle(&party, 0x53).await];
+        for (since, (group, _)) in (1..).zip(&others) {
+            owes(&party, group, MaintenanceTrigger::Periodic, since).await;
+        }
+        foreground_pass(&party, &state).await;
+        assert_eq!(commits_on(&repaired.1), 1, "premise: MDK did not start it");
+        assert_eq!(made(&others), [0, 0], "premise: it had the slot");
+
+        // MDK's hold for the delivery of its last commit ends within the hour.
+        hands.to(hands.wall.now_secs() + 3_601);
+        owes(&party, &repaired.0, MaintenanceTrigger::Manual, 0).await;
+        hands.uptime.advance(OWED_RETRY);
+        foreground_pass(&party, &state).await;
+        assert_eq!(commits_on(&repaired.1), 2, "the repair comes first");
+        assert_eq!(made(&others), [0, 0]);
+    }
+
+    /// One circle alone whose self-update keeps failing is tried again at
+    /// MDK's own time: the gap its own start began never brings a pass
+    /// sooner.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_lone_circle_whose_self_update_fails_is_retried_at_mdks_own_time() {
+        let hands = Hands::new();
+        let (party, state) = (hands.party(), hands.state());
+        let (alone, relay) = a_circle(&party, 0x61).await;
+        relay.on_publish(|_| Verdict::KeepSilently);
+        let mut drive = party.host.drive().await.expect("a hold");
+        let sent = drive
+            .send(super::super::types::SendIntent::SelfUpdate {
+                group_id: alone.clone(),
+            })
+            .await;
+        drop(drive);
+        assert!(
+            matches!(sent, Ok(Ok(_))),
+            "premise: a commit no relay answers"
+        );
+        made_before_this_session(&party);
+        owes(&party, &alone, MaintenanceTrigger::Periodic, 0).await;
+        drawing_a_gap_of(&party, 2_000);
+        let attempts = |party: &Party| -> u32 {
+            let owed = party
+                .host
+                .store()
+                .list_maintenance_obligations_for_group(&alone);
+            owed.expect("listed")
+                .iter()
+                .map(|obligation| obligation.attempt_count)
+                .sum()
+        };
+
+        for tried in 1..=3 {
+            foreground_pass(&party, &state).await;
+            assert_eq!(attempts(&party), tried, "premise: tried and failed");
+            let own = runtimes_own_wait_ms(&party).await;
+            assert_eq!(own, Some(15_000), "premise: MDK's own time");
+            assert_eq!(wait_ms(&party, &state).await, own);
+            hands.uptime.advance(OWED_RETRY);
+        }
+    }
+
+    /// A store that cannot say which self-updates were made lets a pass
+    /// start none, and begins no gap: nothing could have been started.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_store_that_cannot_say_which_self_updates_were_made_starts_none() {
+        use crate::nostr::mls::storage::{set_table_read_fault_for_test, StorageConfig};
+
+        let hands = Hands::new();
+        let (party, state) = (hands.party(), hands.state());
+        let circles = circles_owing_a_self_update(&party, 2).await;
+        let key = StorageConfig::test_sqlcipher_key().expect("the test key");
+        let fault = |on: bool| {
+            set_table_read_fault_for_test(&party.db_path(), &key, "cgka_group_evolutions", on)
+                .expect("the fault is set or cleared");
+        };
+
+        fault(true);
+        resume_pass(&party, &state).await;
+        fault(false);
+        assert_eq!(made(&circles), [0, 0], "started with what was made unknown");
+        assert!(resume_pass(&party, &state).await);
+        assert_eq!(
+            made(&circles),
+            [1, 0],
+            "a gap ran after a pass that started none"
+        );
+    }
+
+    /// While the store cannot say, a circle that could start is owed a pass
+    /// at the spacing: MDK's own schedule, which reads it held, has no time
+    /// for it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_circle_waiting_on_a_store_that_cannot_say_is_tried_at_the_spacing() {
+        use crate::nostr::mls::storage::{set_table_read_fault_for_test, StorageConfig};
+
+        let hands = Hands::new();
+        let (party, state) = (hands.party(), hands.state());
+        let waiting = a_circle_awaiting_delivery(&party, 0x91).await;
+        owes(&party, &waiting.0, MaintenanceTrigger::Periodic, 0).await;
+        foreground_pass(&party, &state).await;
+        let own = runtimes_own_wait_ms(&party).await;
+        assert_eq!(wait_ms(&party, &state).await, own);
+        assert!(
+            own.is_some_and(|wait| wait > 15_000),
+            "premise: a long hold"
+        );
+
+        let key = StorageConfig::test_sqlcipher_key().expect("the test key");
+        set_table_read_fault_for_test(&party.db_path(), &key, "cgka_group_evolutions", true)
+            .expect("the fault is set");
+        assert_eq!(wait_ms(&party, &state).await, Some(15_000));
+    }
+
+    /// A circle whose queue cannot be read is held as one holding a queued
+    /// self-update: a pass starts none, and one once the queue is read.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_circle_whose_queue_cannot_be_read_holds_every_circle() {
+        use crate::nostr::mls::storage::{set_table_read_fault_for_test, StorageConfig};
+
+        let hands = Hands::new();
+        let (party, state) = (hands.party(), hands.state());
+        let circles = circles_owing_a_self_update(&party, 2).await;
+        let key = StorageConfig::test_sqlcipher_key().expect("the test key");
+        let fault = |on: bool| {
+            set_table_read_fault_for_test(&party.db_path(), &key, "cgka_queued_outbound", on)
+                .expect("the fault is set or cleared");
+        };
+
+        fault(true);
+        resume_pass(&party, &state).await;
+        fault(false);
+        assert_eq!(made(&circles), [0, 0], "started with a queue unread");
+        assert!(resume_pass(&party, &state).await);
+        assert_eq!(made(&circles), [1, 0], "held once the queue is read");
+    }
+
+    /// When the obligations cannot be listed, a pass holds every circle and
+    /// lets none start.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_store_that_cannot_list_what_is_owed_holds_every_circle() {
+        use crate::nostr::mls::storage::{set_table_read_fault_for_test, StorageConfig};
+
+        let hands = Hands::new();
+        let (party, state) = (hands.party(), hands.state());
+        let circles = circles_owing_a_self_update(&party, 2).await;
+        let groups: Vec<GroupId> = circles.iter().map(|(group, _)| group.clone()).collect();
+        let key = StorageConfig::test_sqlcipher_key().expect("the test key");
+        set_table_read_fault_for_test(&party.db_path(), &key, "cgka_maintenance_obligations", true)
+            .expect("the fault is set");
+
+        let spaced = party.host.spaced(&state, &groups, hands.wall.now());
+        assert!(spaced.slot.is_none(), "a circle may start");
+        assert!(groups.iter().all(|group| spaced.held.contains(group)));
     }
 
     /// A relay found serving an older publication is sent the current one's
