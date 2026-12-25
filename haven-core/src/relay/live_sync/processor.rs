@@ -1397,7 +1397,7 @@ impl EngineProcessor {
         // anchor is then not held.
         let moved_past = if let IngestOutcome::Buffered { group_id, epoch } = &ingest.outcome {
             matches!(
-                host.reading().await.epoch_state(group_id),
+                host.reading().await.ok().and_then(|rt| rt.epoch_state(group_id)),
                 Some(EpochState::Stable { epoch: now }) if now > *epoch
             )
         } else {
@@ -2237,9 +2237,9 @@ impl EngineProcessor {
     }
 
     /// Completes when the last drive's own hint falls due on the driver's
-    /// clock: a stored fanout it left waiting may be sent again. Never
-    /// completes while there is no such hint, or in a lifecycle that does not
-    /// drive.
+    /// clock: a stored fanout it left waiting may be sent again. A hint
+    /// completes it once. Never completes while there is no such hint, or in
+    /// a lifecycle that does not drive.
     ///
     /// It adds a drive, never a send: a drive sends to a relay only when
     /// MDK's schedule for it says it is due.
@@ -2260,6 +2260,15 @@ impl EngineProcessor {
             {
                 let wait = at_ms.saturating_sub(driver.clock.now_ms());
                 tokio::time::sleep(Duration::from_millis(wait)).await;
+                // Spent as it fires: a drive refused its hold leaves no hint
+                // of its own, and this one must not wake it again.
+                let mut due = self
+                    .drive_due_at_ms
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if *due == Some(at_ms) {
+                    *due = None;
+                }
             }
             _ => std::future::pending().await,
         }
@@ -3792,7 +3801,7 @@ mod tests {
 
         for (pause, expected) in [(false, DriveMode::Full), (true, DriveMode::FinishOnly)] {
             processor.set_background_burst(false);
-            let reading = processor.host().reading().await;
+            let reading = processor.host().reading().await.expect("a runtime");
             let mut hold = Box::pin(mode_of_a_hold(&processor, DriveMode::Full));
             assert!(
                 futures::poll!(&mut hold).is_pending(),
@@ -3829,7 +3838,7 @@ mod tests {
                 .drive_retry_after_ms
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner) = UNTOUCHED;
-            let reading = processor.host().reading().await;
+            let reading = processor.host().reading().await.expect("a runtime");
             let mut drive = Box::pin(processor.drive_due());
             assert!(
                 futures::poll!(&mut drive).is_pending(),
@@ -3845,6 +3854,63 @@ mod tests {
                 pause,
                 "whether the drive's pass ran (burst: {burst}, paused while waiting: {pause})"
             );
+        }
+    }
+
+    /// A hint that has fallen due wakes the drive task once. The drive it
+    /// wakes is refused its hold by a session waiting to be opened anew, and
+    /// leaves no hint of its own: the timer then waits for the next drive
+    /// that does, and once the session is opened anew a drive runs its pass.
+    #[tokio::test(start_paused = true)]
+    async fn a_hint_whose_drive_is_refused_its_hold_wakes_the_drive_task_once() {
+        const UNTOUCHED: Option<u64> = Some(7);
+        for burst in [false, true] {
+            let dir = TempDir::new().unwrap();
+            let circle =
+                Arc::new(CircleManager::new_unencrypted(dir.path(), &Keys::generate()).unwrap());
+            let processor = driven(Arc::clone(&circle), Arc::new(HandClock(1_000.into())));
+            processor.set_background_burst(burst);
+            circle.host().outrun_for_test();
+            *processor
+                .drive_retry_after_ms
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = UNTOUCHED;
+            *processor
+                .drive_due_at_ms
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(1_000);
+
+            // The drive task's loop with the timer its only wake, for an
+            // hour of the runtime's paused clock.
+            let drives = std::sync::atomic::AtomicUsize::new(0);
+            let woken_by_the_timer = async {
+                for _ in 0..8 {
+                    processor.drive_due_again().await;
+                    processor.drive_due().await;
+                    drives.fetch_add(1, Ordering::SeqCst);
+                }
+            };
+            let ended = tokio::time::timeout(Duration::from_hours(1), woken_by_the_timer).await;
+            assert_eq!(
+                (drives.load(Ordering::SeqCst), ended.is_err()),
+                (1, true),
+                "the drives one hint woke, and whether the timer then waited (burst: {burst})"
+            );
+            assert_eq!(
+                processor.drive_retry_after_ms(),
+                UNTOUCHED,
+                "premise: the drive was refused its hold (burst: {burst})"
+            );
+
+            assert!(matches!(circle.host().reopen_if_outrun().await, Ok(true)));
+            if burst {
+                processor.drive_due().await;
+                assert_ne!(
+                    processor.drive_retry_after_ms(),
+                    UNTOUCHED,
+                    "a drive of the session opened anew ran no pass"
+                );
+            }
         }
     }
 
@@ -4305,7 +4371,7 @@ mod tests {
         }
         assert_eq!(arms(), 0, "premise: one short of the threshold");
 
-        let reading = processor.host().reading().await;
+        let reading = processor.host().reading().await.expect("a runtime");
         let narrowed = undecryptable();
         let mut process = Box::pin(processor.process_group_event(&narrowed, &[1u8; 32]));
         assert!(

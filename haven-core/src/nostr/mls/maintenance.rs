@@ -121,7 +121,7 @@ impl SessionHost {
     ///
     /// When the record cannot be read.
     pub async fn key_package_state(&self) -> Result<KeyPackageState, NostrError> {
-        let status = self.reading().await.key_package_maintenance_status();
+        let status = self.reading().await?.key_package_maintenance_status();
         status
             .map(|record| KeyPackageState::of(record.as_ref()))
             .map_err(|_| NostrError::MdkError(UNRECORDED))
@@ -133,7 +133,7 @@ impl SessionHost {
     /// from this never fires back to back; one is armed only where a hold can
     /// make a pass.
     pub async fn maintenance_wait_ms(&self, state: &ReceiveState) -> Option<u64> {
-        let rt = self.reading().await;
+        let rt = self.reading().await.ok()?;
         let groups = rt.live_group_ids().ok()?;
         let due = due_or_owed(rt.maintenance_due(&held_until(&self.held(state, &groups))));
         let now = rt.wall_clock_now();
@@ -654,6 +654,7 @@ mod tests {
             .host
             .reading()
             .await
+            .expect("a runtime")
             .key_package_maintenance_status()
             .ok()
             .flatten()

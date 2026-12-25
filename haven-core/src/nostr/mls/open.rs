@@ -11,6 +11,7 @@ use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use cgka_engine::canonicalization::CanonicalizationPolicy;
 use cgka_engine::feature_registry::FeatureRegistry;
@@ -20,7 +21,7 @@ use cgka_traits::app_components::{
     NOSTR_ROUTING_COMPONENT_ID,
 };
 use cgka_traits::capabilities::{Capability, CapabilityRequirement, Feature, RequirementLevel};
-use cgka_traits::engine::SendIntent;
+use cgka_traits::engine::{GroupEvent, SendIntent};
 use cgka_traits::engine_state::EpochState;
 use cgka_traits::maintenance::{
     GroupEvolutionPhase, GroupEvolutionSemantic, PeriodicMaintenancePolicy,
@@ -53,7 +54,9 @@ use super::storage::{LiveSessionGuard, StorageConfig};
 use super::types::{EpochId, GroupId, MessageId, MlsGroup};
 use super::{changes, key_packages};
 use crate::nostr::error::NostrError;
-use crate::relay::runtime_transport::{runtime_transport, SendsLatch};
+use crate::relay::runtime_transport::{
+    runtime_transport, HavenAdapter, HavenRouting, OneRelay, PublishGate, SendsLatch,
+};
 
 /// Group-message exporter label used by MDK's peeler
 /// (`MLS-Exporter("marmot", "group-event", 32)`), for the Rule-5
@@ -296,6 +299,44 @@ impl OpenPass {
 
     pub(super) fn owed(&self) -> bool {
         self.owed.load(Ordering::Acquire)
+    }
+
+    /// Whether once-only steps changed the store after the runtime had read
+    /// it: the one reason a session is opened anew in place.
+    pub(super) fn outrun(&self) -> bool {
+        self.outrun.load(Ordering::Acquire)
+    }
+
+    /// The steps on the bare handle again, as an open runs them, for a
+    /// session about to be given another runtime.
+    ///
+    /// # Errors
+    ///
+    /// [`Held`] when a step failed: the pass is owed as it was.
+    pub(super) fn sweep_again(
+        &self,
+        store: &SqliteAccountStorage,
+        notes: &dyn CommitNotes,
+    ) -> Result<(), Held> {
+        self.swept.store(false, Ordering::Release);
+        if self.sweep(store, notes) {
+            Ok(())
+        } else {
+            Err(Held)
+        }
+    }
+
+    /// The session's runtime was built over what the once-only steps left.
+    pub(super) fn caught_up(&self) {
+        self.outrun.store(false, Ordering::Release);
+    }
+
+    /// Reads from here on as a pass whose once-only steps ran behind the
+    /// runtime.
+    #[cfg(test)]
+    pub(super) fn outrun_for_test(&self) {
+        self.owed.store(true, Ordering::Release);
+        self.outrun.store(true, Ordering::Release);
     }
 
     /// Why [`Self::finish`] refuses every hold, if it does.
@@ -581,6 +622,60 @@ fn recordless_change(store: &SqliteAccountStorage, group_id: &GroupId) -> Storag
     }))
 }
 
+/// What the first hold of `rt` would have been told its open cleared, for a
+/// runtime no hold is ever granted of.
+///
+/// A runtime's open clears the commit of this device's it finds staged with
+/// no record, whatever else the circle stores, unless the commit carries a
+/// removal, and names it only in what it hands its next drain (`cgka-engine`
+/// `engine.rs`, the hydration's `PendingCommitRecovered`). What that leaves
+/// is read from the store, for the circles `rt` holds settled: the newest
+/// commit the circle stores as sent ([`cleared_commit`]). A circle that
+/// cannot be read is left out.
+pub(super) fn cleared_at_open(store: &SqliteAccountStorage, rt: &Runtime) -> Vec<GroupEvent> {
+    let (Ok(fanouts), Ok(groups)) = (store.list_outbound_fanouts(), store.list_groups()) else {
+        return Vec::new();
+    };
+    let recorded: HashSet<&GroupId> = fanouts
+        .iter()
+        .filter(|fanout| matches!(fanout.mls_state(), FanoutMlsState::Pending(_)))
+        .filter_map(OutboundFanout::group_id)
+        .collect();
+    groups
+        .into_iter()
+        .filter(|group_id| !recorded.contains(group_id))
+        .filter(|group_id| matches!(cleared_commit(store, group_id), Ok(true)))
+        .filter_map(|group_id| match rt.epoch_state(&group_id) {
+            Some(EpochState::Stable { epoch }) => Some(GroupEvent::PendingCommitRecovered {
+                group_id,
+                recovered_epoch: epoch,
+            }),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Whether the newest commit of this device's the circle stores as sent was
+/// staged from the epoch the circle is at and is not a removal: one that
+/// was never applied, and that an open with no record of it clears. Only
+/// the newest can have been staged at the open, a commit being staged only
+/// where none is; one stored without its signed event, or beside earlier
+/// ones, is cleared like any other. A removal is left staged, and read as
+/// [`super::UnsentRemoval`].
+fn cleared_commit(store: &SqliteAccountStorage, group_id: &GroupId) -> StorageResult<bool> {
+    let group = store.get_group(group_id)?;
+    if group.is_terminal() || group.unrecoverable {
+        return Ok(false);
+    }
+    let Some((newest, source, _)) = own_sent_commits(store, &group)?.pop() else {
+        return Ok(false);
+    };
+    Ok(source == group.epoch.0
+        && !store
+            .own_commit_intent(&newest)?
+            .is_some_and(|intent| matches!(intent.intent, SendIntent::RemoveMembers { .. })))
+}
+
 /// The app components Haven's circles carry beyond MDK's defaults.
 fn haven_app_components() -> BTreeSet<AppComponentId> {
     let mut components = default_group_components();
@@ -754,6 +849,22 @@ impl SessionHost {
         keys: &Keys,
         client: Client,
     ) -> Result<Self, OpenError> {
+        Self::open_keyed_reporting_for_test(data_dir, keys, client, &|_| {})
+    }
+
+    /// [`Self::open_keyed_for_test`], its migration and its loading reported
+    /// to `progress` as [`Self::open`] reports them.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::open`].
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn open_keyed_reporting_for_test(
+        data_dir: &Path,
+        keys: &Keys,
+        client: Client,
+        progress: &dyn Fn(OpenProgress),
+    ) -> Result<Self, OpenError> {
         Self::open(
             data_dir,
             keys,
@@ -761,7 +872,7 @@ impl SessionHost {
             Arc::default(),
             Arc::new(super::commit_notes::InMemoryCommitNotes::default()),
             Arc::new(AtomicBool::new(false)),
-            &|_| {},
+            progress,
         )
     }
 
@@ -825,52 +936,33 @@ fn open_host(o: Opening<'_>) -> Result<SessionHost, OpenError> {
     let swept = pass.sweep(&storage, o.notes.as_ref());
 
     let identity = o.keys.public_key();
+    let keys = Arc::new(o.keys.clone());
     let sealer = Arc::new(NostrInboxSealer::new(
-        Arc::new(o.keys.clone()),
+        Arc::clone(&keys) as _,
         Arc::clone(&o.wall),
     ));
-    let config = SessionConfig::with_storage(
-        storage.clone(),
+    let transport = runtime_transport(o.client, storage.clone(), Arc::clone(&o.uptime), o.latch);
+    let parts = RuntimeParts {
+        keys,
+        sealer: Arc::clone(&sealer),
+        adapter: transport.adapter,
+        routing: transport.routing.clone(),
+        gate: Arc::clone(&transport.gate),
+        relay: transport.relay,
         opened_in,
-        identity.to_bytes().to_vec(),
-        Box::new(RetentionBoundPeeler::default()),
-        Arc::clone(&sealer) as _,
-    )
-    .account_identity_proof_signer(HavenIdentityProofSigner::arc(o.keys))
-    .supported_app_components(haven_app_components())
-    .feature_registry(self_remove_feature_registry())
-    .maintenance_sources(Arc::clone(&o.wall), Arc::clone(&o.entropy));
+        wall: o.wall,
+        uptime: Arc::clone(&o.uptime),
+        entropy: o.entropy,
+    };
+    let config = session_config(&parts, &storage);
+    // Where a test moves MDK's convergence clock; a session opened anew in
+    // place runs on MDK's own.
     #[cfg(test)]
     let config = match o.convergence {
         Some(clock) => config.convergence_clock_for_test(clock),
         None => config,
     };
-
-    let transport = runtime_transport(o.client, storage.clone(), Arc::clone(&o.uptime), o.latch);
-    let publisher = HavenKeyPackagePublisher::new(
-        o.keys,
-        Arc::clone(&transport.gate),
-        Arc::clone(&transport.relay),
-    );
-    let (adapter, routing) = (transport.adapter, transport.routing.clone());
-    let mut runtime: Runtime = AccountDeviceRuntime::open(config, move || {
-        Ok::<_, AccountError>((adapter, routing, publisher))
-    })
-    .map_err(|_| OpenError::Engine)?
-    .with_maintenance_sources(o.wall, Arc::clone(&o.uptime), o.entropy);
-
-    // At every open. The policy is stored; the two below are held in memory
-    // only and default to on. Maintenance is never paused: a pass is kept
-    // out of a background hold by where it can be called from, and an
-    // unpaused pass would answer a reinit request unless both are set.
-    runtime
-        .set_periodic_maintenance_policy(PeriodicMaintenancePolicy::Disabled)
-        .map_err(|_| OpenError::Engine)?;
-    runtime.set_reinit_auto_upgrade_tiers(ReInitAutoUpgradeTiers {
-        direct_messages: false,
-        multi_member_groups: false,
-    });
-    runtime.set_post_quantum_upgrade_hold(Some(POST_QUANTUM_HOLD));
+    let runtime = build_runtime(&parts, config)?;
 
     // The steps that read the runtime, and the marker: before the session
     // exists, so before anything can advance or drain it.
@@ -881,6 +973,7 @@ fn open_host(o: Opening<'_>) -> Result<SessionHost, OpenError> {
     let open_timings = bucketed(runtime.open_timings());
     Ok(SessionHost::assemble(HostParts {
         runtime,
+        parts,
         store: storage,
         sealer,
         gate: transport.gate,
@@ -895,20 +988,101 @@ fn open_host(o: Opening<'_>) -> Result<SessionHost, OpenError> {
     }))
 }
 
+/// What a runtime over the session's store is built from, kept by the host
+/// for as long as the session lasts ([`SessionHost::reopen_if_outrun`]).
+///
+/// **No `Debug`**: it holds the identity's keys and the publish client.
+pub(super) struct RuntimeParts {
+    /// The sealer's own handle on the identity's keys: the session keeps no
+    /// other.
+    keys: Arc<Keys>,
+    sealer: Arc<NostrInboxSealer>,
+    adapter: HavenAdapter,
+    routing: HavenRouting,
+    gate: Arc<PublishGate>,
+    relay: Arc<OneRelay>,
+    opened_in: Duration,
+    wall: Arc<dyn WallClock>,
+    uptime: Arc<dyn MonotonicClock>,
+    entropy: Arc<dyn EntropySource>,
+}
+
+/// What a runtime of this session is configured with, over `storage`.
+pub(super) fn session_config(
+    parts: &RuntimeParts,
+    storage: &SqliteAccountStorage,
+) -> SessionConfig {
+    SessionConfig::with_storage(
+        storage.clone(),
+        parts.opened_in,
+        parts.keys.public_key().to_bytes().to_vec(),
+        Box::new(RetentionBoundPeeler::default()),
+        Arc::clone(&parts.sealer) as _,
+    )
+    .account_identity_proof_signer(HavenIdentityProofSigner::arc(&parts.keys))
+    .supported_app_components(haven_app_components())
+    .feature_registry(self_remove_feature_registry())
+    .maintenance_sources(Arc::clone(&parts.wall), Arc::clone(&parts.entropy))
+}
+
+/// Builds MDK's runtime from `config`: the one place a runtime is made, at
+/// the open and when a session is opened anew in place, so each holds the
+/// three settings.
+pub(super) fn build_runtime(
+    parts: &RuntimeParts,
+    config: SessionConfig,
+) -> Result<Runtime, OpenError> {
+    let publisher = HavenKeyPackagePublisher::new(
+        &parts.keys,
+        Arc::clone(&parts.gate),
+        Arc::clone(&parts.relay),
+    );
+    let (adapter, routing) = (parts.adapter.clone(), parts.routing.clone());
+    let mut runtime: Runtime = AccountDeviceRuntime::open(config, move || {
+        Ok::<_, AccountError>((adapter, routing, publisher))
+    })
+    .map_err(|_| OpenError::Engine)?
+    .with_maintenance_sources(
+        Arc::clone(&parts.wall),
+        Arc::clone(&parts.uptime),
+        Arc::clone(&parts.entropy),
+    );
+
+    // On every runtime. The policy is stored; the two below are held in
+    // memory only and default to on. Maintenance is never paused: a pass is
+    // kept out of a background hold by where it can be called from, and an
+    // unpaused pass would answer a reinit request unless both are set.
+    runtime
+        .set_periodic_maintenance_policy(PeriodicMaintenancePolicy::Disabled)
+        .map_err(|_| OpenError::Engine)?;
+    runtime.set_reinit_auto_upgrade_tiers(ReInitAutoUpgradeTiers {
+        direct_messages: false,
+        multi_member_groups: false,
+    });
+    runtime.set_post_quantum_upgrade_hold(Some(POST_QUANTUM_HOLD));
+    Ok(runtime)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
     use cgka_engine::canonicalization::V1_APP_MESSAGE_PAST_EPOCH_LIMIT;
     use cgka_traits::maintenance::{DurableGroupEvolution, MaintenanceTrigger};
+    use cgka_traits::TransportEndpoint;
 
     use crate::nostr::mls::commit_notes::InMemoryCommitNotes;
     use crate::nostr::mls::host::tests::{
-        client, pending_record, shipped, Party, WallAhead, RELAY_HOST,
+        client, pending_record, shipped, watch_reopening, Party, WallAhead, RELAY_HOST,
     };
     use crate::nostr::mls::host::{NotMade, SealHeld, Standing};
     use crate::nostr::mls::reads::{CommitStanding, GroupReads};
-    use crate::nostr::mls::storage::corrupt_group_record_for_test;
+    use crate::nostr::mls::storage::{
+        corrupt_group_record_for_test, set_table_read_fault_for_test,
+    };
     use crate::relay::fanout::DriveMode;
     use crate::relay::runtime_transport::CallTally;
 
@@ -1083,7 +1257,11 @@ mod tests {
         assert!(matches!(host.drive().await, Err(Held)));
         assert!(!marker.is_set(), "a refused hold wrote the marker");
         assert_eq!(
-            host.reading().await.self_id().as_slice(),
+            host.reading()
+                .await
+                .expect("a runtime")
+                .self_id()
+                .as_slice(),
             keys.public_key().as_bytes()
         );
         trail_of(&trail);
@@ -1202,6 +1380,757 @@ mod tests {
             SessionHost::open_with_passes(opening(dir.path(), &keys, marker), passes(&trail, None))
                 .expect("the session opens again");
         assert!(next.try_receive(DriveMode::FinishOnly).is_ok());
+    }
+
+    /// A session over the store in `dir` that its once-only steps outran:
+    /// the first hold asked ran them after the runtime had read the store.
+    /// One of them fails while what is handed back beside it is set.
+    fn outrun(
+        dir: &Path,
+        keys: &Keys,
+        trail: &Trail,
+        marker: &Arc<Marker>,
+    ) -> (SessionHost, Arc<AtomicBool>) {
+        let failing = Arc::new(AtomicBool::new(true));
+        let host = SessionHost::open_with_passes(
+            opening(dir, keys, marker.clone()),
+            passes(trail, Some(&failing)),
+        )
+        .expect("the session opens");
+        assert!(matches!(host.try_receive(DriveMode::FinishOnly), Err(Held)));
+        assert_eq!(host.session_held(), Some(SessionHeld::UntilReopened));
+        trail_of(trail);
+        (host, failing)
+    }
+
+    /// A session its once-only steps outran is given a runtime that read
+    /// what they left, in place: the pass is run as an open runs it, and
+    /// holds are granted again. While a step still fails, nothing is
+    /// replaced.
+    #[tokio::test]
+    async fn an_outrun_session_reopens_in_place_and_grants_holds_again() {
+        for finished_late in [false, true] {
+            let dir = tempfile::TempDir::new().expect("a directory");
+            let keys = Keys::generate();
+            let trail = Trail::default();
+            let marker = Marker::new(&trail);
+            let (host, failing) = outrun(dir.path(), &keys, &trail, &marker);
+
+            assert!(matches!(host.reopen_if_outrun().await, Err(Held)));
+            assert_eq!(
+                trail_of(&trail),
+                ["every-1", "every-2", "once-1", "once-2"],
+                "{finished_late}"
+            );
+            assert_eq!(host.session_held(), Some(SessionHeld::UntilReopened));
+            assert!(
+                host.reading().await.is_ok(),
+                "a refused reopen took the runtime"
+            );
+
+            failing.store(false, Ordering::Release);
+            let steps: &[&str] = if finished_late {
+                // The pass finished in a hold this session could not grant.
+                assert!(matches!(
+                    host.receive(DriveMode::FinishOnly).await,
+                    Err(Held)
+                ));
+                assert!(marker.is_set());
+                trail_of(&trail);
+                &["every-1", "every-2"]
+            } else {
+                &[
+                    "every-1", "every-2", "once-1", "once-2", "once-3", "opened-1", "marker",
+                ]
+            };
+            assert!(matches!(host.reopen_if_outrun().await, Ok(true)));
+            assert_eq!(trail_of(&trail), steps, "{finished_late}");
+            assert!(marker.is_set());
+            assert!(!host.open_pass_unfinished());
+            assert_eq!(host.session_held(), None);
+            assert_eq!(host.read_groups(held_told), None);
+            let hold = host.receive(DriveMode::FinishOnly).await.expect("a hold");
+            assert_eq!(host.gate().mode(), Some(DriveMode::FinishOnly));
+            drop(hold);
+            assert!(host.drive().await.is_ok());
+            assert_eq!(
+                host.reading()
+                    .await
+                    .expect("a runtime")
+                    .self_id()
+                    .as_slice(),
+                keys.public_key().as_bytes()
+            );
+
+            // Once: a session that grants holds is not opened anew.
+            assert!(matches!(host.reopen_if_outrun().await, Ok(false)));
+            assert!(trail_of(&trail).is_empty(), "{finished_late}");
+        }
+    }
+
+    /// A session that has granted a hold keeps its runtime, and so does one
+    /// whose pass is unfinished with no once-only step run behind its
+    /// runtime: neither is opened anew.
+    #[tokio::test]
+    async fn a_host_that_granted_a_hold_is_never_reopened() {
+        let dir = tempfile::TempDir::new().expect("a directory");
+        let keys = Keys::generate();
+        let trail = Trail::default();
+        let _watch = watch_reopening(|step| panic!("a reopen reached {step}"));
+
+        let host = SessionHost::open_with_passes(
+            opening(dir.path(), &keys, Marker::new(&trail)),
+            passes(&trail, None),
+        )
+        .expect("the session opens");
+        drop(host.receive(DriveMode::FinishOnly).await.expect("a hold"));
+        trail_of(&trail);
+        assert!(matches!(host.reopen_if_outrun().await, Ok(false)));
+        assert!(trail_of(&trail).is_empty(), "a step ran again");
+        assert!(host.drive().await.is_ok());
+        drop(host);
+
+        // The marker is set, so the step that fails is an every-open one.
+        let failing = Arc::new(AtomicBool::new(true));
+        let marker = Marker::new(&trail);
+        marker.set.store(true, Ordering::Release);
+        let host = SessionHost::open_with_passes(
+            opening(dir.path(), &keys, marker),
+            Passes {
+                every_open: vec![step(&trail, "every-1", Some(&failing))],
+                ..passes(&trail, None)
+            },
+        )
+        .expect("the session opens");
+        assert!(matches!(host.try_receive(DriveMode::FinishOnly), Err(Held)));
+        assert_eq!(host.session_held(), Some(SessionHeld::PassUnfinished));
+        assert!(matches!(host.reopen_if_outrun().await, Ok(false)));
+        failing.store(false, Ordering::Release);
+        assert!(
+            host.drive().await.is_ok(),
+            "the hold that finishes the pass"
+        );
+    }
+
+    /// The store stays this session's alone through a reopen: a second
+    /// session over it is refused while the runtime is being replaced and
+    /// afterwards, until the session is dropped.
+    #[tokio::test]
+    async fn a_reopen_keeps_the_live_session_guard() {
+        let dir = tempfile::TempDir::new().expect("a directory");
+        let keys = Keys::generate();
+        let trail = Trail::default();
+        let (host, failing) = outrun(dir.path(), &keys, &trail, &Marker::new(&trail));
+        failing.store(false, Ordering::Release);
+
+        let second = {
+            let (dir, keys) = (dir.path().to_owned(), keys.clone());
+            move || {
+                let trail = Trail::default();
+                SessionHost::open_with_passes(
+                    opening(&dir, &keys, Marker::new(&trail)),
+                    passes(&trail, None),
+                )
+            }
+        };
+        let refused = Rc::new(RefCell::new(Vec::new()));
+        let watch = watch_reopening({
+            let (second, refused) = (second.clone(), Rc::clone(&refused));
+            move |step| {
+                let held = matches!(second(), Err(OpenError::SessionHeld));
+                refused.borrow_mut().push((step, held));
+            }
+        });
+        assert!(matches!(host.reopen_if_outrun().await, Ok(true)));
+        drop(watch);
+        assert_eq!(
+            *refused.borrow(),
+            [("dropped-old", true), ("built", true)],
+            "a second session opened while the first had no runtime"
+        );
+        assert!(matches!(second(), Err(OpenError::SessionHeld)));
+        drop(host);
+        assert!(second().is_ok(), "the store opens once its session is gone");
+    }
+
+    /// The runtime a session had is gone before the next one is built over
+    /// its store: at no instant are there two.
+    #[tokio::test]
+    async fn a_reopen_drops_the_runtime_it_had_before_it_builds_the_next() {
+        let dir = tempfile::TempDir::new().expect("a directory");
+        let keys = Keys::generate();
+        let trail = Trail::default();
+        let (host, failing) = outrun(dir.path(), &keys, &trail, &Marker::new(&trail));
+        failing.store(false, Ordering::Release);
+
+        // Each runtime holds the session's sealer: how many hold it says
+        // how many runtimes there are.
+        let sealer = Arc::downgrade(host.sealer());
+        let before = sealer.strong_count();
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let watch = watch_reopening({
+            let (sealer, seen) = (sealer.clone(), Rc::clone(&seen));
+            move |step| seen.borrow_mut().push((step, sealer.strong_count()))
+        });
+        assert!(matches!(host.reopen_if_outrun().await, Ok(true)));
+        drop(watch);
+
+        let seen = seen.borrow();
+        let [(first, with_none), (then, with_the_next)] = seen[..] else {
+            panic!("the reopen reached other steps than its two");
+        };
+        assert_eq!((first, then), ("dropped-old", "built"));
+        assert!(
+            with_none < before,
+            "the runtime the session had was alive when the next was built"
+        );
+        assert_eq!(with_the_next, before);
+        assert_eq!(sealer.strong_count(), before);
+    }
+
+    /// A reopen whose runtime cannot be built leaves the session with none:
+    /// nothing reads it, every hold is refused, the session still says it
+    /// waits to be opened anew, and the next call builds it.
+    #[tokio::test]
+    async fn a_reopen_that_cannot_build_its_runtime_stays_held_and_the_next_one_retries() {
+        let dir = tempfile::TempDir::new().expect("a directory");
+        let keys = Keys::generate();
+        let trail = Trail::default();
+        let marker = Marker::new(&trail);
+        let (host, failing) = outrun(dir.path(), &keys, &trail, &marker);
+        failing.store(false, Ordering::Release);
+        let db = StorageConfig::new(dir.path()).database_path();
+        let key = StorageConfig::test_sqlcipher_key().expect("the test key");
+
+        set_table_read_fault_for_test(&db, &key, "cgka_groups", true).expect("the fault is set");
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let watch = watch_reopening({
+            let seen = Rc::clone(&seen);
+            move |step| seen.borrow_mut().push(step)
+        });
+        assert!(matches!(host.reopen_if_outrun().await, Err(Held)));
+        assert_eq!(*seen.borrow(), ["dropped-old"], "a runtime was built");
+        assert!(host.reading().await.is_err(), "a runtime is read");
+        assert_eq!(host.session_held(), Some(SessionHeld::UntilReopened));
+        assert_eq!(
+            host.read_groups(held_told),
+            Some(SessionHeld::UntilReopened)
+        );
+        assert_held_for_everything_but_reads(&host);
+        assert!(matches!(
+            host.receive(DriveMode::FinishOnly).await,
+            Err(Held)
+        ));
+        assert!(matches!(host.drive().await, Err(Held)));
+        assert!(!marker.is_set(), "the marker was written with no runtime");
+        // Still refused, and still this session's store.
+        assert!(matches!(host.reopen_if_outrun().await, Err(Held)));
+        assert!(matches!(
+            SessionHost::open_with_passes(
+                opening(dir.path(), &keys, Marker::new(&trail)),
+                passes(&trail, None),
+            ),
+            Err(OpenError::SessionHeld)
+        ));
+
+        set_table_read_fault_for_test(&db, &key, "cgka_groups", false)
+            .expect("the fault is cleared");
+        seen.borrow_mut().clear();
+        assert!(matches!(host.reopen_if_outrun().await, Ok(true)));
+        drop(watch);
+        assert_eq!(*seen.borrow(), ["dropped-old", "built"]);
+        assert!(marker.is_set());
+        assert_eq!(host.session_held(), None);
+        assert!(host.reading().await.is_ok());
+        assert!(host.drive().await.is_ok());
+    }
+
+    /// While the session holds no runtime, what reads one outside a hold
+    /// says so and goes on: the `KeyPackage`'s state is unread, no
+    /// maintenance is scheduled, and the cursor holds on a buffered input.
+    #[tokio::test]
+    async fn what_reads_the_runtime_outside_a_hold_says_unread_while_none_is_held() {
+        use crate::nostr::mls::types::IngestOutcome;
+        use crate::relay::catchup::{cursor_verdict, ReceiveOnlyOutcome};
+
+        let dir = tempfile::TempDir::new().expect("a directory");
+        let keys = Keys::generate();
+        let trail = Trail::default();
+        let (host, failing) = outrun(dir.path(), &keys, &trail, &Marker::new(&trail));
+        failing.store(false, Ordering::Release);
+        let db = StorageConfig::new(dir.path()).database_path();
+        let key = StorageConfig::test_sqlcipher_key().expect("the test key");
+        set_table_read_fault_for_test(&db, &key, "cgka_groups", true).expect("the fault is set");
+        assert!(matches!(host.reopen_if_outrun().await, Err(Held)));
+        assert!(host.reading().await.is_err(), "premise: no runtime is held");
+
+        assert!(host.key_package_state().await.is_err());
+        let state = crate::nostr::mls::ReceiveState::new(
+            Arc::new(SystemWallClock),
+            Arc::new(SystemMonotonicClock::default()),
+        );
+        assert_eq!(host.maintenance_wait_ms(&state).await, None);
+        let buffered = IngestOutcome::Buffered {
+            group_id: GroupId::new(vec![7; 32]),
+            epoch: EpochId(1),
+        };
+        assert_eq!(
+            cursor_verdict(&host, &buffered, false).await,
+            ReceiveOnlyOutcome::Deferred
+        );
+
+        set_table_read_fault_for_test(&db, &key, "cgka_groups", false)
+            .expect("the fault is cleared");
+        assert!(matches!(host.reopen_if_outrun().await, Ok(true)));
+        assert!(host.key_package_state().await.is_ok());
+    }
+
+    /// After a reopen every live circle is routed as its routing component
+    /// lists, whatever the routing held before, and circles that share a
+    /// routing id are still unrouted and told.
+    #[tokio::test]
+    async fn a_reopen_routes_each_circle_as_its_component_lists_and_a_collision_stays_held() {
+        use crate::nostr::mls::host::tests::circle_request_at;
+        use crate::relay::runtime_transport::CircleRoute;
+        use crate::relay::scripted_relay::ScriptedRelay;
+        use marmot_session::TransportRoutingPolicy;
+
+        let dir = tempfile::TempDir::new().expect("a directory");
+        let keys = Keys::generate();
+        let trail = Trail::default();
+        let (alone, shared) = ([0x11; 32], [0x22; 32]);
+        let relays = [(); 4].map(|()| ScriptedRelay::start());
+        let on = |relay: &ScriptedRelay| vec![TransportEndpoint(relay.url().to_owned())];
+        let [routed, first, second]: [GroupId; 3] = {
+            let host = SessionHost::open_with_passes(
+                opening(dir.path(), &keys, Marker::new(&trail)),
+                passes(&trail, None),
+            )
+            .expect("the session opens");
+            let mut drive = host.drive().await.expect("a hold");
+            let mut made = Vec::new();
+            for (id, relay) in [(alone, 0), (shared, 1), (shared, 2)] {
+                let (circle, _unread) = drive
+                    .create_group(circle_request_at(id, &on(&relays[relay]), vec![]))
+                    .await
+                    .unwrap_or_else(|_| panic!("the circle is created"));
+                made.push(circle);
+            }
+            drop(drive);
+            made.try_into().unwrap_or_else(|_| panic!("three circles"))
+        };
+
+        let notes = Arc::new(InMemoryCommitNotes::default());
+        let failing = Arc::new(AtomicBool::new(true));
+        let host = SessionHost::open_with_passes(
+            TestOpening {
+                notes: notes.clone(),
+                ..opening(dir.path(), &keys, Marker::new(&trail))
+            },
+            passes(&trail, Some(&failing)),
+        )
+        .expect("the session opens");
+        assert!(matches!(host.try_receive(DriveMode::FinishOnly), Err(Held)));
+        failing.store(false, Ordering::Release);
+        // What stands in the routing when the session is opened anew: the
+        // lone circle sent elsewhere, a circle that collides routed, and a
+        // route of a circle the store does not hold.
+        let routing = host.routing();
+        let gone = GroupId::new(vec![0x99; 32]);
+        for (id, circle) in [(alone, &routed), (shared, &first), ([0x33; 32], &gone)] {
+            routing.set_circle(
+                id.to_vec(),
+                Some(CircleRoute {
+                    group: circle.clone(),
+                    relays: on(&relays[3]),
+                    retained_since: None,
+                }),
+            );
+        }
+
+        assert!(matches!(host.reopen_if_outrun().await, Ok(true)));
+        let held = routing.group_subscriptions();
+        let [only] = held.as_slice() else {
+            panic!("the circles routed are not the one that collides with none");
+        };
+        assert_eq!(only.group_id, routed);
+        assert_eq!(only.transport_group_id, alone.to_vec());
+        assert_eq!(only.endpoints, on(&relays[0]));
+        assert!(notes.peek(&routed).is_empty());
+        for circle in [&first, &second] {
+            assert_eq!(notes.peek(circle), [ChangeNote::RoutingCollision]);
+        }
+    }
+
+    /// The session's reads are taken again from the runtime a reopen
+    /// builds: what a once-only step wrote behind the runtime it replaced is
+    /// what they say.
+    #[tokio::test]
+    async fn a_reopen_reads_its_circles_from_the_runtime_it_built() {
+        use crate::nostr::mls::host::tests::circle_request_at;
+
+        let dir = tempfile::TempDir::new().expect("a directory");
+        let keys = Keys::generate();
+        let trail = Trail::default();
+        let relay = [TransportEndpoint(format!("wss://{RELAY_HOST}"))];
+        let circle = {
+            let host = SessionHost::open_with_passes(
+                opening(dir.path(), &keys, Marker::new(&trail)),
+                passes(&trail, None),
+            )
+            .expect("the session opens");
+            let mut drive = host.drive().await.expect("a hold");
+            drive
+                .create_group(circle_request_at([0x11; 32], &relay, vec![]))
+                .await
+                .unwrap_or_else(|_| panic!("the circle is created"))
+                .0
+        };
+
+        // The step after the one that fails at the open halts the circle:
+        // it first runs in a hold, behind the runtime.
+        let failing = Arc::new(AtomicBool::new(true));
+        let halted = circle.clone();
+        let halts: Step = Box::new(move |cx| {
+            let mut group = cx.store.get_group(&halted)?;
+            group.unrecoverable = true;
+            cx.store.put_group_keeping_roster(&group)
+        });
+        let host = SessionHost::open_with_passes(
+            opening(dir.path(), &keys, Marker::new(&trail)),
+            Passes {
+                every_open: Vec::new(),
+                once: vec![step(&trail, "once", Some(&failing)), halts],
+                once_opened: Vec::new(),
+            },
+        )
+        .expect("the session opens");
+        failing.store(false, Ordering::Release);
+        assert!(matches!(host.try_receive(DriveMode::FinishOnly), Err(Held)));
+        let stable = || host.view(&circle).expect("the circle is read").stable;
+        assert!(
+            stable(),
+            "premise: the runtime read the circle before the step"
+        );
+
+        assert!(matches!(host.reopen_if_outrun().await, Ok(true)));
+        assert!(
+            !stable(),
+            "the circle is read as the runtime it replaced read it"
+        );
+    }
+
+    /// A reopen logs nothing of the circle, the identity, the relays or the
+    /// store, whether it is refused, cannot build its runtime or succeeds.
+    #[tokio::test]
+    async fn a_reopen_logs_no_circle_identity_relay_or_store() {
+        use crate::nostr::mls::host::tests::circle_request_at;
+
+        let parent = tempfile::TempDir::new().expect("a directory");
+        let dir = parent.path().join("NeedleStoreDirQuux9");
+        let keys = Keys::generate();
+        let trail = Trail::default();
+        let circle = {
+            let host = SessionHost::open_with_passes(
+                opening(&dir, &keys, Marker::new(&trail)),
+                passes(&trail, None),
+            )
+            .expect("the session opens");
+            let relay = [TransportEndpoint(format!("wss://{RELAY_HOST}"))];
+            let (circle, _unread) = host
+                .drive()
+                .await
+                .expect("a hold")
+                .create_group(circle_request_at([0x33; 32], &relay, vec![]))
+                .await
+                .unwrap_or_else(|_| panic!("the circle is created"));
+            circle
+        };
+        let db = StorageConfig::new(&dir).database_path();
+        let key = StorageConfig::test_sqlcipher_key().expect("the test key");
+
+        let lines = Box::pin(crate::test_log::capture_log_lines(async {
+            let (host, failing) = outrun(&dir, &keys, &trail, &Marker::new(&trail));
+            assert!(matches!(host.reopen_if_outrun().await, Err(Held)));
+            failing.store(false, Ordering::Release);
+            set_table_read_fault_for_test(&db, &key, "cgka_groups", true)
+                .expect("the fault is set");
+            assert!(matches!(host.reopen_if_outrun().await, Err(Held)));
+            set_table_read_fault_for_test(&db, &key, "cgka_groups", false)
+                .expect("the fault is cleared");
+            assert!(matches!(host.reopen_if_outrun().await, Ok(true)));
+            assert!(host.view(&circle).is_some(), "premise: the circle is read");
+            assert!(host.drive().await.is_ok());
+        }))
+        .await;
+
+        assert!(
+            lines.iter().any(|line| line.contains("[Open]")),
+            "premise: the session logged"
+        );
+        let identity = keys.public_key().to_hex();
+        let circle = hex::encode(circle.as_slice());
+        for line in &lines {
+            for planted in [
+                "Quux9",
+                RELAY_HOST,
+                identity.as_str(),
+                &identity[..8],
+                circle.as_str(),
+                &circle[..8],
+                &hex::encode([0x33; 4]),
+                "made to fail",
+            ] {
+                assert!(!line.contains(planted), "a log line names what it must not");
+            }
+        }
+    }
+
+    /// The commit the runtime a session had cleared when it read the store
+    /// is told once the session is opened anew, as that runtime would have
+    /// told it: the circle's change is told as not made, the circle's fold
+    /// is owed the clearing, and nothing of the commit is left to send.
+    #[tokio::test]
+    async fn a_reopen_tells_the_commit_the_runtime_it_had_cleared_at_its_open() {
+        let trail = Trail::default();
+        let failing = Arc::new(AtomicBool::new(true));
+        let mut passes = Passes::production();
+        passes.once.insert(0, step(&trail, "once", Some(&failing)));
+        let up = upgraded_with("invite-staged", Arc::new(SystemWallClock), passes);
+        assert!(matches!(
+            up.host.try_receive(DriveMode::FinishOnly),
+            Err(Held)
+        ));
+        assert_eq!(up.host.session_held(), Some(SessionHeld::UntilReopened));
+        assert!(
+            up.host.take_asked_again().is_empty(),
+            "premise: nothing is owed the fold yet"
+        );
+
+        failing.store(false, Ordering::Release);
+        assert!(matches!(up.host.reopen_if_outrun().await, Ok(true)));
+        assert!(up.marker.load(Ordering::Acquire));
+        assert_eq!(up.notes.peek(&up.circle), [ChangeNote::ChangeUndone]);
+        let owed = up.host.take_asked_again();
+        let [cleared] = owed.as_slice() else {
+            panic!("the fold is owed something other than the one clearing");
+        };
+        assert!(
+            matches!(
+                cleared.events.as_slice(),
+                [GroupEvent::PendingCommitRecovered { group_id, .. }] if *group_id == up.circle
+            ),
+            "the clearing is not what the fold is owed"
+        );
+
+        // Unrouted, so anything left to send would be seen as a relay asked.
+        let routing = up.host.routing();
+        for held in marmot_session::TransportRoutingPolicy::group_subscriptions(routing) {
+            routing.set_circle(held.transport_group_id, None);
+        }
+        assert!(records_left(up.host.store()).is_empty());
+        assert_eq!(
+            up.host
+                .read_groups(|groups| groups.recovery(&up.circle))
+                .map(|recovery| recovery.commit),
+            Some(CommitStanding::None)
+        );
+        assert_eq!(carried_on(&up).await, (Ok(()), false, CallTally::default()));
+    }
+
+    /// The commit a runtime clears at its open is the one staged last,
+    /// whatever else the circle stores: one the circle already stores an
+    /// earlier commit beside, or one stored without its signed event, is
+    /// told at a reopen as any other is.
+    #[tokio::test]
+    async fn a_reopen_tells_a_cleared_commit_stored_beside_another_or_without_its_event() {
+        for shape in ["beside-another", "without-its-event"] {
+            let trail = Trail::default();
+            let failing = Arc::new(AtomicBool::new(true));
+            let mut passes = Passes::production();
+            // Before every other step, so the pass reads the store as an
+            // earlier session left it.
+            passes.every_open.insert(
+                0,
+                Box::new(move |cx| {
+                    for group in cx.store.list_groups()? {
+                        let record = cx.store.get_group(&group)?;
+                        let Some((id, ..)) = own_sent_commits(cx.store, &record)?.pop() else {
+                            continue;
+                        };
+                        let mut stored = cx.store.get_message(&id)?;
+                        let payload = StoredMessagePayload::decode(&stored.payload)
+                            .expect("the commit's payload");
+                        if shape == "beside-another" {
+                            if own_sent_commits(cx.store, &record)?.len() == 1 {
+                                stored.id = MessageId::new(vec![0x5a; 32]);
+                                cx.store.put_message(&stored)?;
+                            }
+                        } else if payload.as_exact_transport().is_some() {
+                            let wire = payload.as_openmls_wire().expect("the commit").clone();
+                            stored.payload = StoredMessagePayload::openmls_wire(wire)
+                                .encode()
+                                .expect("the payload is encoded");
+                            cx.store.put_message(&stored)?;
+                        }
+                    }
+                    Ok(())
+                }),
+            );
+            passes.once.insert(0, step(&trail, "once", Some(&failing)));
+            let up = upgraded_with("invite-staged", Arc::new(SystemWallClock), passes);
+            assert!(
+                matches!(up.host.try_receive(DriveMode::FinishOnly), Err(Held)),
+                "{shape}"
+            );
+            assert_eq!(up.host.session_held(), Some(SessionHeld::UntilReopened));
+            let group = up.host.store().get_group(&up.circle).expect("the circle");
+            let commits = own_sent_commits(up.host.store(), &group).expect("its commits");
+            assert_eq!(
+                commits
+                    .iter()
+                    .map(|(_, source, exact)| (*source == group.epoch.0, *exact))
+                    .collect::<Vec<_>>(),
+                if shape == "beside-another" {
+                    vec![(true, true), (true, true)]
+                } else {
+                    vec![(true, false)]
+                },
+                "{shape}: premise: what the circle stores of its commits"
+            );
+            assert!(
+                up.notes.peek(&up.circle).is_empty(),
+                "{shape}: premise: the pass told nothing of the commit"
+            );
+
+            failing.store(false, Ordering::Release);
+            assert!(matches!(up.host.reopen_if_outrun().await, Ok(true)));
+            let owed = up.host.take_asked_again();
+            let [cleared] = owed.as_slice() else {
+                panic!("{shape}: the fold is not owed the one clearing");
+            };
+            assert!(
+                matches!(
+                    cleared.events.as_slice(),
+                    [GroupEvent::PendingCommitRecovered { group_id, recovered_epoch }]
+                        if *group_id == up.circle && *recovered_epoch == group.epoch
+                ),
+                "{shape}: the clearing is not what the fold is owed"
+            );
+            assert_eq!(
+                carried_on(&up).await,
+                (Ok(()), false, CallTally::default()),
+                "{shape}"
+            );
+        }
+    }
+
+    /// A reopen tells no clearing where the open cleared nothing: of a
+    /// removal left staged with no record, which stays staged, or of a
+    /// commit that is no longer staged — whatever record an earlier session
+    /// left of it, and though the circle stores it as sent, staged from an
+    /// epoch the circle has left.
+    #[tokio::test]
+    async fn a_reopen_tells_no_clearing_of_a_commit_the_open_did_not_clear() {
+        for (store, read_as_sent) in [
+            ("removal-staged", false),
+            ("removal-pending", false),
+            ("removal-applied", false),
+            ("removal-applied", true),
+            ("removal-undone", false),
+            ("self-update-superseded", false),
+        ] {
+            let trail = Trail::default();
+            let failing = Arc::new(AtomicBool::new(true));
+            let mut passes = Passes::production();
+            if read_as_sent {
+                // The commit the circle applied, stored as sent and as no
+                // removal: after the steps that settle what an earlier
+                // session recorded, so the reopen reads it so.
+                passes.once.push(Box::new(|cx| {
+                    for group in cx.store.list_groups()? {
+                        let left = cx.store.get_group(&group)?.epoch.0.saturating_sub(1);
+                        for mut stored in cx.store.list_messages(&group, EpochId(left))? {
+                            let applied = StoredMessagePayload::decode(&stored.payload)
+                                .ok()
+                                .and_then(|payload| {
+                                    let wire = payload.as_openmls_wire()?;
+                                    project_mls_message(&wire.payload).ok()
+                                })
+                                .is_some_and(|commit| {
+                                    commit.kind == OpenMlsContentKind::Commit
+                                        && commit.source_epoch == Some(left)
+                                });
+                            if applied {
+                                stored.state = MessageState::Sent;
+                                cx.store.put_message(&stored)?;
+                                cx.store.delete_own_commit_intent(&stored.id)?;
+                            }
+                        }
+                    }
+                    Ok(())
+                }));
+            }
+            passes.once.insert(0, step(&trail, "once", Some(&failing)));
+            let up = upgraded_with(store, Arc::new(SystemWallClock), passes);
+            assert!(
+                matches!(up.host.try_receive(DriveMode::FinishOnly), Err(Held)),
+                "{store}"
+            );
+            failing.store(false, Ordering::Release);
+            assert!(
+                matches!(up.host.reopen_if_outrun().await, Ok(true)),
+                "{store}"
+            );
+            if read_as_sent {
+                let group = up.host.store().get_group(&up.circle).expect("the circle");
+                let newest = own_sent_commits(up.host.store(), &group)
+                    .expect("its commits")
+                    .pop()
+                    .map(|(_, source, _)| source);
+                assert_eq!(
+                    newest.map(|source| source + 1),
+                    Some(group.epoch.0),
+                    "premise: a commit of the epoch before is stored as sent"
+                );
+                assert_eq!(
+                    pending_records(&up),
+                    0,
+                    "premise: no record is pending for it"
+                );
+            }
+            assert!(
+                up.host.take_asked_again().is_empty(),
+                "{store}: a clearing is told of a commit the open did not clear"
+            );
+        }
+    }
+
+    /// A circle reads stable only while the runtime holds it at a settled
+    /// epoch: not with a commit of this device's staged, and not halted.
+    #[tokio::test]
+    async fn a_recovering_circle_reads_not_stable() {
+        let (party, [circle]) = party_with_circles().await;
+        let stable = |host: &SessionHost| host.view(&circle).expect("the circle is read").stable;
+        assert!(stable(&party.host), "a circle just founded");
+
+        let (db, key) = (
+            party.db_path(),
+            StorageConfig::test_sqlcipher_key().expect("the test key"),
+        );
+        let closed = party.closed();
+        crate::nostr::mls::storage::set_group_unrecoverable_for_test(&db, &key, &circle, true)
+            .expect("the circle is halted");
+        let party = closed.opened();
+        assert!(!stable(&party.host), "a halted circle");
+
+        let staged = upgraded("removal-pending");
+        let view = staged
+            .host
+            .view(&staged.circle)
+            .expect("the circle is read");
+        assert!(view.pending_commit.is_some(), "premise: a commit is staged");
+        assert!(!view.stable, "a circle whose commit awaits its relays");
     }
 
     /// The line a held session logs is fixed text.
@@ -1477,7 +2406,7 @@ mod tests {
         for _ in 0..2 {
             let host = SessionHost::open_unencrypted(dir.path(), &keys, client())
                 .expect("the session opens");
-            let reading = host.reading().await;
+            let reading = host.reading().await.expect("a runtime");
             assert_eq!(
                 reading.reinit_auto_upgrade_tiers(),
                 ReInitAutoUpgradeTiers {
@@ -1501,31 +2430,50 @@ mod tests {
         &body[..body.find(end).expect("its end")]
     }
 
-    /// The order of the open, held where no test can read it back: the
-    /// `SQLite` gate, the single-session guard, the store, the pass, the
-    /// runtime, and then the three settings, none of them behind a branch.
-    #[test]
-    fn the_open_runs_in_its_order_and_sets_the_hold_on_every_path() {
-        let open = shipped(include_str!("open.rs"));
-        let body = body_of(open, "fn open_host(", "\n}\n");
+    /// Asserts that `body` holds each of `steps`, in their order.
+    fn assert_in_order(body: &str, steps: &[&str]) {
         let mut at = 0;
-        for next in [
-            "crate::sqlcipher_init::ensure()",
-            "LiveSessionGuard::acquire(",
-            "SqliteAccountStorage::open_encrypted",
-            "pass.sweep(",
-            "AccountDeviceRuntime::open(",
-            ".set_periodic_maintenance_policy(PeriodicMaintenancePolicy::Disabled)",
-            "runtime.set_reinit_auto_upgrade_tiers(ReInitAutoUpgradeTiers {\n        direct_messages: false,\n        multi_member_groups: false,\n    });",
-            "runtime.set_post_quantum_upgrade_hold(Some(POST_QUANTUM_HOLD));",
-            "pass.finish(",
-            "SessionHost::assemble(",
-        ] {
+        for next in steps {
             let found = body[at..]
                 .find(next)
                 .unwrap_or_else(|| panic!("{next} is missing or out of order"));
             at += found + next.len();
         }
+    }
+
+    /// The order of the open, held where no test can read it back: the
+    /// `SQLite` gate, the single-session guard, the store, the pass, the
+    /// runtime, and then the three settings, none of them behind a branch.
+    /// The runtime and its settings are one function, the only one that
+    /// makes a runtime, so one made for a session opened anew has them too.
+    #[test]
+    fn the_open_runs_in_its_order_and_sets_the_hold_on_every_path() {
+        let open = shipped(include_str!("open.rs"));
+        assert_in_order(
+            body_of(open, "fn open_host(", "\n}\n"),
+            &[
+                "crate::sqlcipher_init::ensure()",
+                "LiveSessionGuard::acquire(",
+                "SqliteAccountStorage::open_encrypted",
+                "pass.sweep(",
+                "session_config(&parts, &storage)",
+                "build_runtime(&parts, config)?",
+                "pass.finish(",
+                "SessionHost::assemble(",
+            ],
+        );
+        assert_in_order(
+            body_of(open, "fn build_runtime(", "\n}\n"),
+            &[
+                "AccountDeviceRuntime::open(",
+                ".set_periodic_maintenance_policy(PeriodicMaintenancePolicy::Disabled)",
+                "runtime.set_reinit_auto_upgrade_tiers(ReInitAutoUpgradeTiers {\n        direct_messages: false,\n        multi_member_groups: false,\n    });",
+                "runtime.set_post_quantum_upgrade_hold(Some(POST_QUANTUM_HOLD));",
+                "Ok(runtime)",
+            ],
+        );
+        assert_eq!(open.matches("AccountDeviceRuntime::open(").count(), 1);
+        assert_eq!(open.matches("build_runtime(").count(), 2);
         assert_eq!(open.matches("set_post_quantum_upgrade_hold(").count(), 1);
         assert_eq!(open.matches("set_reinit_auto_upgrade_tiers(").count(), 1);
         assert_eq!(open.matches("SessionHost::assemble(").count(), 1);
@@ -1541,6 +2489,28 @@ mod tests {
         assert!(finished < hold.find("self.gate.set(").expect("the gate"));
         assert!(finished < hold.find("self.gate.set_background(").expect("the gate"));
         assert!(finished < hold.find("Ok(Receive").expect("the guard"));
+
+        // A session opened anew runs the pass on the bare handle, lets go of
+        // the runtime it had, and only then builds the next with the same
+        // function, waiting on nothing while it has none.
+        let reopen = body_of(host, "pub async fn reopen_if_outrun(", "\n    }\n");
+        assert_in_order(
+            reopen,
+            &[
+                "self.pass.sweep_again(",
+                "drop(slot.take());",
+                "super::open::session_config(&self.parts, &self.store)",
+                "super::open::build_runtime(&self.parts, config)",
+                "slot.insert(",
+                "route_at_open(",
+                "self.pass.caught_up();",
+                "self.pass.finish(",
+            ],
+        );
+        let dropped = reopen.find("drop(slot.take());").expect("the drop");
+        let stored = reopen.find("slot.insert(").expect("the store-back");
+        assert!(!reopen[dropped..stored].contains(".await"));
+        assert_eq!(host.matches("build_runtime(").count(), 1);
     }
 
     /// A shipped open draws from the operating system's entropy: no
@@ -1572,6 +2542,7 @@ mod tests {
             "pub fn open_for_test(",
             "pub fn open_unencrypted(",
             "pub fn open_keyed_for_test(",
+            "pub fn open_keyed_reporting_for_test(",
             "pub(super) fn open_with_passes(",
             "impl UpgradeMarker for AtomicBool",
         ] {
@@ -1641,45 +2612,6 @@ mod tests {
         std::fs::remove_dir_all(StorageConfig::new(&dir).database_path()).expect("removed");
         SessionHost::open_unencrypted(&dir, &Keys::generate(), client())
             .expect("the store opens once it can");
-    }
-
-    /// The shipped entry: the keyring's key, MDK's own storage options, and
-    /// the migration reported as it runs.
-    #[test]
-    fn a_shipped_open_reports_its_migration_and_then_that_it_is_loading() {
-        static KEYRING: std::sync::Once = std::sync::Once::new();
-        KEYRING.call_once(|| {
-            keyring_core::set_default_store(
-                keyring_core::mock::Store::new().expect("a mock keyring"),
-            );
-        });
-        let dir = tempfile::TempDir::new().expect("a directory");
-        let keys = Keys::generate();
-        let seen = Mutex::new(Vec::new());
-        let host = SessionHost::open(
-            dir.path(),
-            &keys,
-            client(),
-            Arc::default(),
-            Arc::new(InMemoryCommitNotes::default()),
-            Arc::new(AtomicBool::new(false)),
-            &|progress| seen.lock().expect("the list").push(progress),
-        )
-        .expect("the session opens");
-        let seen = seen.into_inner().expect("the list");
-        let (last, migrations) = seen.split_last().expect("progress was reported");
-        assert_eq!(*last, OpenProgress::Hydrating);
-        assert!(!migrations.is_empty(), "a new store is migrated");
-        for (nth, progress) in migrations.iter().enumerate() {
-            let done = u32::try_from(nth + 1).expect("few migrations");
-            assert_eq!(*progress, OpenProgress::Migrating { done });
-        }
-        assert_ne!(
-            host.migration_at_open().ran,
-            crate::nostr::mls::MigrationCountBucket::None
-        );
-        assert!(!host.open_pass_unfinished());
-        assert_eq!(host.identity_pubkey(), keys.public_key());
     }
 
     #[test]
@@ -1765,6 +2697,11 @@ mod tests {
 
     /// [`upgraded`], the session reading `wall` for the time.
     fn upgraded_on(store: &str, wall: Arc<dyn WallClock>) -> Upgraded {
+        upgraded_with(store, wall, Passes::production())
+    }
+
+    /// [`upgraded_on`], the session's pass made of `passes`.
+    fn upgraded_with(store: &str, wall: Arc<dyn WallClock>, passes: Passes) -> Upgraded {
         let from = Path::new(ENGINE_STORES).join(store);
         let dir = tempfile::TempDir::new().expect("a directory");
         let db_path = dir.path().join("store.sqlite");
@@ -1774,19 +2711,22 @@ mod tests {
         let notes = Arc::new(InMemoryCommitNotes::default());
         let marker = Arc::new(AtomicBool::new(false));
         let keys = store_identity();
-        let host = SessionHost::open_for_test(TestOpening {
-            db_path,
-            key: SqlCipherKey::new("probe 0175 sqlcipher key").expect("the stores' key"),
-            keys: &keys,
-            client: client(),
-            latch: Arc::default(),
-            notes: notes.clone(),
-            marker: marker.clone(),
-            wall,
-            uptime: Arc::new(SystemMonotonicClock::default()),
-            entropy: Arc::new(OsEntropy),
-            convergence: None,
-        })
+        let host = SessionHost::open_with_passes(
+            TestOpening {
+                db_path,
+                key: SqlCipherKey::new("probe 0175 sqlcipher key").expect("the stores' key"),
+                keys: &keys,
+                client: client(),
+                latch: Arc::default(),
+                notes: notes.clone(),
+                marker: marker.clone(),
+                wall,
+                uptime: Arc::new(SystemMonotonicClock::default()),
+                entropy: Arc::new(OsEntropy),
+                convergence: None,
+            },
+            passes,
+        )
         .expect("the store opens");
         Upgraded {
             host,

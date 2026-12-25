@@ -470,6 +470,7 @@ mod tests {
             retention_secs: Err(UNKNOWN_GROUP),
             pending_commit: None,
             staged,
+            stable: !staged,
             removal_unsent: false,
             changes_not_delivered: true,
             leaving: true,

@@ -10912,7 +10912,7 @@ mod tests {
     /// counted only while it holds the host, so none is while the host is
     /// held for the reading.
     async fn hold_the_gauge_alone(core: &LiveSyncCore) -> impl Drop + '_ {
-        let held = core.circle.host().reading().await;
+        let held = core.circle.host().reading().await.expect("a runtime");
         assert_eq!(core.in_flight_publishes(), 0);
         let gauge = core.processor.hold_publish_for_test();
         assert_eq!(core.in_flight_publishes(), 1);
@@ -11044,7 +11044,7 @@ mod tests {
     async fn a_drive_pass_stalled_on_the_session_holds_neither_the_pause_nor_the_lifecycle_lock() {
         let (core, _dir) = build_core();
         core.processor.for_test().set_background_burst(true);
-        let held = core.circle.host().reading().await;
+        let held = core.circle.host().reading().await.expect("a runtime");
         let pass = core.processor.for_test().drive_due();
         tokio::pin!(pass);
         assert!(
@@ -11150,7 +11150,7 @@ mod tests {
     async fn a_pass_stalled_in_local_work_holds_the_settle_no_longer_than_the_wake() {
         let (core, _dir) = build_core();
         core.processor.for_test().set_background_burst(true);
-        let held = core.circle.host().reading().await;
+        let held = core.circle.host().reading().await.expect("a runtime");
         let pass = core.processor.for_test().drive_due();
         tokio::pin!(pass);
         assert!(futures::poll!(&mut pass).is_pending());
@@ -11190,7 +11190,7 @@ mod tests {
         let lines = crate::test_log::capture_log_lines(async {
             // The drive waits on the session, the NIP-77 pass on the
             // session's model.
-            let held = core.circle.host().reading().await;
+            let held = core.circle.host().reading().await.expect("a runtime");
             let model = core.active.write().await;
             let drive = drive_once(&core.processor);
             tokio::pin!(drive);

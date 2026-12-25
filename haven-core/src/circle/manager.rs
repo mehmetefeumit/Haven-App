@@ -8016,7 +8016,7 @@ mod spine_tests {
         ];
 
         // With the session's lock taken: the card waits for nothing.
-        let lock = manager.host().reading().await;
+        let lock = manager.host().reading().await.expect("a runtime");
         for circle in &circles {
             for mode in [DriveMode::Full, DriveMode::FinishOnly] {
                 let card = manager

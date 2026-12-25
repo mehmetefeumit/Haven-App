@@ -41,20 +41,20 @@ use cgka_traits::storage::{
 use cgka_traits::welcome::PendingWelcome;
 use cgka_traits::{FanoutMlsState, Timestamp, TransportDelivery};
 use marmot_session::{
-    AccountDeviceRuntime, AccountError, AccountResult, ForeignSlotOutcome, ForeignSlotPublication,
-    KeyPackageRequirements, MaintenanceDue, MaintenanceTiming, MonotonicClock, PendingCommit,
-    PreparedSessionSend, ReInitAutoUpgradeTiers, SessionError, SessionOpenTimings, SessionResult,
-    TransportRoutingPolicy,
+    AccountDeviceRuntime, AccountError, AccountResult, CreateGroupEffects, ForeignSlotOutcome,
+    ForeignSlotPublication, KeyPackageRequirements, MaintenanceDue, MaintenanceTiming,
+    MonotonicClock, PendingCommit, PreparedSessionSend, ReInitAutoUpgradeTiers, SessionEffects,
+    SessionError, SessionOpenTimings, SessionResult, TransportRoutingPolicy,
 };
 use nostr::prelude::{EventId, Kind, PublicKey};
 use storage_sqlite::SqliteAccountStorage;
-use tokio::sync::{Mutex, MutexGuard};
+use tokio::sync::{MappedMutexGuard, Mutex, MutexGuard};
 use transport_nostr_peeler::NostrInboxSealer;
 
 use super::commit_notes::{ChangeNote, ChangeNotice, CommitNotes};
 use super::key_packages::HavenKeyPackagePublisher;
 use super::maintenance::MaintenanceMarks;
-use super::open::OpenPass;
+use super::open::{OpenPass, RuntimeParts};
 use super::open_timings::{MigrationBuckets, SessionOpenBuckets};
 use super::reads::SessionHeld;
 use super::storage::LiveSessionGuard;
@@ -124,6 +124,9 @@ pub struct CircleView {
     /// A commit of this device's is staged: with [`Self::pending_commit`]
     /// `None`, staged with no record of its sending.
     pub staged: bool,
+    /// The runtime holds the circle at a settled epoch: nothing of its own
+    /// is staged, and it is neither halted nor ended.
+    pub stable: bool,
     /// A removal of this device's is staged and nothing sends it
     /// ([`UnsentRemoval`]); a read the store refused counts as one.
     pub removal_unsent: bool,
@@ -411,6 +414,7 @@ fn view_of(
         retention_secs,
         pending_commit: rt.pending_commit(group).ok().flatten(),
         staged: matches!(state, Some(EpochState::PendingPublish(_))),
+        stable: matches!(state, Some(EpochState::Stable { .. })),
         removal_unsent,
         changes_not_delivered: rt
             .group_changes_not_delivered(group)
@@ -438,6 +442,7 @@ struct Touched {
 /// What [`SessionHost::assemble`] is given by the open.
 pub(super) struct HostParts {
     pub(super) runtime: Runtime,
+    pub(super) parts: RuntimeParts,
     pub(super) store: SqliteAccountStorage,
     pub(super) sealer: Arc<NostrInboxSealer>,
     pub(super) gate: Arc<PublishGate>,
@@ -492,8 +497,11 @@ pub fn owns_event(id: &EventId, kind: Kind) -> bool {
 /// The one live session over an account's MLS store (Security Rule 14).
 pub struct SessionHost {
     /// The one engine lock. Private to this module: a guard is the only way
-    /// to the runtime.
-    runtime: Mutex<Runtime>,
+    /// to the runtime. `None` only after [`Self::reopen_if_outrun`] dropped
+    /// the runtime and could build no other.
+    runtime: Mutex<Option<Runtime>>,
+    /// What a runtime over the store is built from.
+    parts: RuntimeParts,
     /// A clone of the handle the runtime was opened with: one connection.
     /// Written only with the lock held, or before the runtime exists.
     store: SqliteAccountStorage,
@@ -563,17 +571,7 @@ impl SessionHost {
                 groups: HashSet::new(),
             },
         ));
-        let mut groups_at_open: Vec<GroupId> = snapshot
-            .circles
-            .iter()
-            .filter(|(_, view)| view.standing == Standing::Live)
-            .map(|(group, _)| group.clone())
-            .collect();
-        for group in &snapshot.unhydrated {
-            if !groups_at_open.contains(group) {
-                groups_at_open.push(group.clone());
-            }
-        }
+        let groups_at_open = snapshot.answered_for();
         crate::relay::fanout::route_at_open(
             &parts.runtime,
             &parts.routing,
@@ -586,7 +584,8 @@ impl SessionHost {
             .unwrap_or_else(PoisonError::into_inner)
             .push((registered, parts.store.clone()));
         Self {
-            runtime: Mutex::new(parts.runtime),
+            runtime: Mutex::new(Some(parts.runtime)),
+            parts: parts.parts,
             store: parts.store,
             sealer: parts.sealer,
             gate: parts.gate,
@@ -610,8 +609,100 @@ impl SessionHost {
 
     /// The lock, for reads only. Changes nothing the gate or the snapshot
     /// hold.
-    pub async fn reading(&self) -> Reading<'_> {
-        Reading(self.runtime.lock().await)
+    ///
+    /// # Errors
+    ///
+    /// [`Held`] while the session has no runtime
+    /// ([`Self::reopen_if_outrun`]).
+    pub async fn reading(&self) -> Result<Reading<'_>, Held> {
+        runtime_of(self.runtime.lock().await).map(Reading)
+    }
+
+    /// Opens the session anew, in place, when the once-only steps of its
+    /// open's pass ran over a store its runtime had already read: that
+    /// runtime is dropped and another is built over what the steps left,
+    /// under the same single-session guard (Security Rule 14). Returns
+    /// whether it was; `false` for a session nothing outran, which a hold
+    /// may have been granted of and which is never reopened.
+    ///
+    /// # Errors
+    ///
+    /// [`Held`] when it could not be reopened yet, and a later call asks
+    /// again: the pass could not finish, and the runtime stands as it was;
+    /// or no runtime could be built, and the session has none until one is.
+    pub async fn reopen_if_outrun(&self) -> Result<bool, Held> {
+        let mut slot = self.runtime.lock().await;
+        if !self.pass.outrun() {
+            return Ok(false);
+        }
+        // As at an open, on the bare handle; what fails here has dropped
+        // nothing.
+        self.pass.sweep_again(&self.store, self.notes.as_ref())?;
+        if let Some(outrun) = slot.as_ref() {
+            // That runtime tells nobody what its open cleared: no hold of it
+            // was granted, and none will be.
+            let cleared = super::open::cleared_at_open(&self.store, outrun);
+            if !cleared.is_empty() {
+                self.asked_again
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(AccountDeviceEffects {
+                        events: cleared,
+                        ..AccountDeviceEffects::default()
+                    });
+            }
+        }
+        // Rule 14: gone before another runtime reads the store, and nothing
+        // is awaited until that one is stored.
+        drop(slot.take());
+        #[cfg(test)]
+        tests::reopening("dropped-old");
+        let config = super::open::session_config(&self.parts, &self.store);
+        let built = super::open::build_runtime(&self.parts, config).map_err(|_| Held)?;
+        #[cfg(test)]
+        tests::reopening("built");
+        let runtime = slot.insert(built);
+        let known = {
+            let snapshot = self.snapshot.read().unwrap_or_else(PoisonError::into_inner);
+            snapshot.circles.keys().cloned().collect()
+        };
+        let fresh = read_views(
+            known,
+            runtime,
+            &self.store,
+            &Touched {
+                all: true,
+                groups: HashSet::new(),
+            },
+        );
+        let groups = {
+            let mut snapshot = self
+                .snapshot
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            snapshot.apply(fresh);
+            snapshot.answered_for()
+        };
+        // The routes are laid as at an open, into a table that holds none:
+        // one the outrun runtime's open laid is not this one's to keep.
+        for held in self.routing.group_subscriptions() {
+            self.routing.set_circle(held.transport_group_id, None);
+        }
+        crate::relay::fanout::route_at_open(&*runtime, &self.routing, &*self.notes, &groups);
+        // Last: until here every hold was refused, and every read of the
+        // circles said why.
+        self.pass.caught_up();
+        let _ = self.pass.finish(&self.store, self.notes.as_ref(), runtime);
+        // Held to here: nothing reads or holds a session half opened.
+        drop(slot);
+        Ok(true)
+    }
+
+    /// Makes this session one its once-only steps outran: every hold is
+    /// refused until it is opened anew ([`Self::reopen_if_outrun`]).
+    #[cfg(test)]
+    pub(crate) fn outrun_for_test(&self) {
+        self.pass.outrun_for_test();
     }
 
     /// The lock for a receive plane, the gate set to `mode` before any
@@ -637,7 +728,7 @@ impl SessionHost {
         &self,
         mode: impl FnOnce() -> Option<DriveMode> + Send,
     ) -> Result<Receive<'_>, Held> {
-        let rt = self.runtime.lock().await;
+        let rt = runtime_of(self.runtime.lock().await)?;
         let mode = mode().ok_or(Held)?;
         let rx = self.hold(rt, Gate::Mode(mode))?;
         Ok(self.asked_again(rx).await)
@@ -650,7 +741,8 @@ impl SessionHost {
     /// [`Held`] when the lock is held, while a removal is owed that a hold
     /// may ask again for now, or as [`Self::receive`].
     pub fn try_receive(&self, mode: DriveMode) -> Result<Receive<'_>, Held> {
-        let rx = self.hold(self.runtime.try_lock().map_err(|_| Held)?, Gate::Mode(mode))?;
+        let rt = runtime_of(self.runtime.try_lock().map_err(|_| Held)?)?;
+        let rx = self.hold(rt, Gate::Mode(mode))?;
         if self.asks_owed.load(Ordering::Acquire)
             && rx
                 .removals_to_ask()
@@ -740,7 +832,11 @@ impl SessionHost {
         )
     }
 
-    fn hold<'a>(&'a self, rt: MutexGuard<'a, Runtime>, gate: Gate) -> Result<Receive<'a>, Held> {
+    fn hold<'a>(
+        &'a self,
+        rt: MappedMutexGuard<'a, Runtime>,
+        gate: Gate,
+    ) -> Result<Receive<'a>, Held> {
         // Before any runtime call of this hold, and with the lock held: the
         // open's pass over the store is finished, or the hold is refused.
         self.pass.finish(&self.store, self.notes.as_ref(), &rt)?;
@@ -855,6 +951,13 @@ impl SessionHost {
     }
 }
 
+/// The runtime under the lock; [`Held`] while the session has none.
+fn runtime_of(
+    slot: MutexGuard<'_, Option<Runtime>>,
+) -> Result<MappedMutexGuard<'_, Runtime>, Held> {
+    MutexGuard::try_map(slot, Option::as_mut).map_err(|_| Held)
+}
+
 /// What a refresh read from the runtime, to be swapped into the snapshot.
 struct Fresh {
     quarantined: Vec<GroupId>,
@@ -903,6 +1006,22 @@ fn read_views(
 }
 
 impl Snapshot {
+    /// The circles the runtime answers for, or has not hydrated.
+    fn answered_for(&self) -> Vec<GroupId> {
+        let mut groups: Vec<GroupId> = self
+            .circles
+            .iter()
+            .filter(|(_, view)| view.standing == Standing::Live)
+            .map(|(group, _)| group.clone())
+            .collect();
+        for group in &self.unhydrated {
+            if !groups.contains(group) {
+                groups.push(group.clone());
+            }
+        }
+        groups
+    }
+
     fn apply(&mut self, fresh: Fresh) {
         self.quarantined = fresh.quarantined;
         self.unhydrated = fresh.unhydrated;
@@ -1064,7 +1183,7 @@ impl RuntimeReads for Runtime {
 pub struct Locked<'a> {
     host: &'a SessionHost,
     asked: std::time::Duration,
-    rt: MutexGuard<'a, Runtime>,
+    rt: MutexGuard<'a, Option<Runtime>>,
 }
 
 impl<'a> Locked<'a> {
@@ -1091,13 +1210,15 @@ impl<'a> Locked<'a> {
             window: sends.window.map(|window| window.saturating_sub(waited)),
             ..sends
         };
-        let rx = self.host.hold(self.rt, Gate::Background(sends))?;
+        let rx = self
+            .host
+            .hold(runtime_of(self.rt)?, Gate::Background(sends))?;
         Ok(Drive(self.host.asked_again(rx).await))
     }
 }
 
 /// The lock, for reads: the runtime's [`RuntimeReads`].
-pub struct Reading<'a>(MutexGuard<'a, Runtime>);
+pub struct Reading<'a>(MappedMutexGuard<'a, Runtime>);
 
 impl std::ops::Deref for Reading<'_> {
     type Target = dyn RuntimeReads + 'static;
@@ -1116,7 +1237,7 @@ impl std::ops::Deref for Reading<'_> {
 /// ([`Self::acknowledge_change_notice`]), and, through [`Self::local`], the
 /// synchronous ones, none of which sends.
 pub struct Receive<'a> {
-    rt: MutexGuard<'a, Runtime>,
+    rt: MappedMutexGuard<'a, Runtime>,
     host: &'a SessionHost,
     touched: Touched,
     /// A runtime future of this hold was started and has not returned.
@@ -1174,7 +1295,7 @@ impl Receive<'_> {
     ///
     /// [`NotMade::RemovalUnsent`]: the circle owes an [`UnsentRemoval`], and
     /// what it holds stays held. Otherwise, as [`Self::ingest_delivery`].
-    pub async fn advance(
+    pub(super) async fn advance(
         &mut self,
         group: &GroupId,
         yield_requested: impl Future<Output = ()> + Send + 'static,
@@ -1606,6 +1727,60 @@ impl Drive<'_> {
         let created = Box::pin(self.0.rt.create_group(request)).await;
         self.0.in_flight = false;
         created
+    }
+
+    /// Founds a circle in the store and sends nothing: what is owed its
+    /// relays and its invitees is handed back, for
+    /// [`Self::publish_prepared`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::run_due_maintenance_holding`].
+    pub async fn prepare_create_group(
+        &mut self,
+        request: CreateGroupRequest,
+    ) -> AccountResult<CreateGroupEffects> {
+        self.0.touch(None);
+        self.0.in_flight = true;
+        let prepared = Box::pin(self.0.rt.prepare_create_group_with_audit_context(
+            request,
+            #[expect(
+                clippy::default_trait_access,
+                reason = "MDK's audit context type is not exported; no recorder is installed"
+            )]
+            Default::default(),
+        ))
+        .await;
+        self.0.in_flight = false;
+        prepared
+    }
+
+    /// Sends what [`Self::prepare_create_group`] handed back.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::run_due_maintenance_holding`].
+    pub async fn publish_prepared(
+        &mut self,
+        effects: SessionEffects,
+    ) -> AccountResult<AccountDeviceEffects> {
+        self.0.touch(None);
+        self.0.in_flight = true;
+        let published = Box::pin(
+            self.0
+                .rt
+                .publish_prepared_session_effects_with_audit_context(
+                    effects,
+                    #[expect(
+                        clippy::default_trait_access,
+                        reason = "MDK's audit context type is not exported; no recorder is installed"
+                    )]
+                    Default::default(),
+                ),
+        )
+        .await;
+        self.0.in_flight = false;
+        published
     }
 
     /// Drains, resuming what the runtime owes its relays.
@@ -2315,7 +2490,7 @@ pub mod tests {
         assert_eq!(gate.mode(), Some(DriveMode::Full));
         drop(drive);
         assert_eq!(gate.mode(), None);
-        let reading = alice.host.reading().await;
+        let reading = alice.host.reading().await.expect("a runtime");
         assert_eq!(gate.mode(), None, "a read opened the gate");
         drop(reading);
     }
@@ -2644,7 +2819,7 @@ pub mod tests {
                 GROUP_MESSAGE,
                 Kind::GiftWrap,
                 Kind::TextNote,
-                Kind::Metadata,
+                Kind::RelayList,
             ]
             .map(|kind| owns_event(id, kind))
         };
@@ -2712,7 +2887,10 @@ pub mod tests {
     async fn it_opens_as_its_identity_and_reads_an_unknown_circle_as_unknown() {
         let alice = Party::open();
         assert_eq!(alice.host.identity_pubkey(), alice.keys.public_key());
-        assert_eq!(alice.host.reading().await.self_id(), alice.id());
+        assert_eq!(
+            alice.host.reading().await.expect("a runtime").self_id(),
+            alice.id()
+        );
         assert!(alice.host.groups_at_open().is_empty());
 
         assert!(matches!(
@@ -2867,6 +3045,8 @@ pub mod tests {
             ".send(",
             "send_host_change_with_audit_context(",
             ".create_group(",
+            "prepare_create_group_with_audit_context(",
+            "publish_prepared_session_effects_with_audit_context(",
             ".drain()",
             "run_due_maintenance",
             "publish_fresh_key_package(",
@@ -2922,10 +3102,36 @@ pub mod tests {
         }
     }
 
+    /// What a test watches a reopen with: it is told each step reached.
+    type ReopenWatch = Box<dyn FnMut(&'static str)>;
+
     thread_local! {
+        static REOPENING: RefCell<Option<ReopenWatch>> = const { RefCell::new(None) };
         static DURING_REFRESH: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
         static BETWEEN_PREPARE_AND_ROLLBACK: RefCell<Option<Box<dyn FnOnce()>>> =
             const { RefCell::new(None) };
+    }
+
+    /// Tells what a test set to watch a reopen that `step` of it was reached.
+    pub(super) fn reopening(step: &'static str) {
+        REOPENING.with(|watch| {
+            if let Some(watch) = watch.borrow_mut().as_mut() {
+                watch(step);
+            }
+        });
+    }
+
+    /// Watches the reopens this thread makes with `watch`, for as long as
+    /// what it returns is kept.
+    pub fn watch_reopening(watch: impl FnMut(&'static str) + 'static) -> impl Drop {
+        struct Unwatch;
+        impl Drop for Unwatch {
+            fn drop(&mut self) {
+                REOPENING.with(|slot| *slot.borrow_mut() = None);
+            }
+        }
+        REOPENING.with(|slot| *slot.borrow_mut() = Some(Box::new(watch)));
+        Unwatch
     }
 
     /// Runs what a test set to run while a refresh is between its reads and
@@ -4548,7 +4754,7 @@ pub mod tests {
     /// device's left behind: no intent, no record of a change not
     /// delivered, no self-update.
     async fn nothing_left(party: &Party, group: &GroupId) -> bool {
-        let rt = party.host.reading().await;
+        let rt = party.host.reading().await.expect("a runtime");
         let store = party.host.store();
         rt.epoch_state(group).is_some_and(|state| state.is_stable())
             && own_intents(party, group) == 0

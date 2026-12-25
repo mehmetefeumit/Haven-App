@@ -458,6 +458,7 @@ mod tests {
             .host
             .reading()
             .await
+            .expect("a runtime")
             .key_package_maintenance_status()
             .ok()
             .flatten()
