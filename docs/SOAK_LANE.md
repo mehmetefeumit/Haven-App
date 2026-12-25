@@ -179,7 +179,12 @@ A circle an arm builds beside running engines can have a founding Welcome
 taken from its record by the admin's live plane before the create's own drive
 reaches it; the rig then takes that Welcome from the invitee's inbox — the
 one wrap that was not there before the create — and accepts it, and the
-create is reported unacknowledged only when no Welcome reached anyone. MDK's windows (15 s grace, 60 s quiet, up to 30 s jitter) are served on
+create is reported unacknowledged only when no Welcome reached anyone. A
+change an arm makes beside running engines (`SimWorld::change_on`) can likewise
+have its commit and Welcomes sent by the device's live plane before the
+change's own drive reaches its record; the rig then reads them off the planes
+the device's own endpoint carried them to, and the commit from its record when
+no plane has it yet. MDK's windows (15 s grace, 60 s quiet, up to 30 s jitter) are served on
 the joiner's injectable session clock, set a day ahead for that one drive and
 given back after it; when an earlier circle's post-join on the same device
 still spaces this one, the drive runs at the instant the session names. No scenario's measured phase therefore meets a joiner's
