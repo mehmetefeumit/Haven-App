@@ -479,6 +479,13 @@
 #     fake of GitHub's advisory endpoint: a malformed lockfile line, a refused
 #     or failed query, a failed canary and a match Maven's version order
 #     disagrees with each give no verdict, never a pass.
+#   Swift packages                    scripts/ci/check_swift_packages.py
+#     Self-test only; dependency_audit.py imports it in audit.yml. A GitHub
+#     advisory against a pinned Swift package and a newer release its plugin's
+#     requirement allows are findings; a pin that is not a remote package at a
+#     released version whose tag is its revision, a requirement that cannot be
+#     read, an archive that is not pubspec.lock's, or two Package.resolved
+#     files that do not hold the same pins cannot be vouched for.
 #
 #   curve25519-dalek AVX-512 unreachable
 #                                     scripts/ci/check_dalek_avx512_unreachable.sh
@@ -573,6 +580,16 @@
 #     iOS 27 SDK, and only the built bundle's Info.plist says which SDK built
 #     it. Self-test here; the real run is on the archive before TestFlight, on
 #     the launch gate's simulator app and on build-check.yml's device build.
+#
+#   iOS native packages pinned        scripts/ci/check_ios_native_pinned.py
+#     Xcode re-resolves a plugin's remote Swift package to whatever its
+#     manifest allows when the committed Package.resolved files (the
+#     workspace's and the project's, the same pins) no longer fit, and says
+#     nothing. After a build, the pins it left in both and the checkouts it
+#     recorded must be the committed pins, and no pod or package may come from
+#     anywhere but a pinned git revision or a path. Self-test here; the real
+#     run is after the TestFlight archive, the launch gate's simulator build
+#     and build-check.yml's device build.
 #
 #   Session-busy marker is log-only   scripts/ci/check_session_busy_marker_not_routed.sh
 #     The Rule-14 "an MLS session is already open" marker must never drive a
@@ -1710,6 +1727,10 @@ jobs:
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         run: python3 -I scripts/ci/file_audit_issues.py --self-test
 
+      - name: Swift packages self-test
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: python3 -I scripts/ci/check_swift_packages.py --self-test
+
       - name: curve25519-dalek AVX-512 backend unreachable
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         run: bash scripts/ci/check_dalek_avx512_unreachable.sh
@@ -1768,6 +1789,14 @@ jobs:
       - name: iOS app SDK floor self-test
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         run: bash scripts/ci/check_ios_app_sdk.sh --self-test
+
+      # Fixtures shaped as Xcode and CocoaPods write them, in a scratch
+      # repository: a drift, an added or dropped package, a checkout at another
+      # revision or location and every non-path source fail, and an absent or
+      # unreadable file cannot vouch.
+      - name: iOS native packages pinned self-test
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: python3 -I scripts/ci/check_ios_native_pinned.py --self-test
 
       - name: Release APK loadable self-test
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}

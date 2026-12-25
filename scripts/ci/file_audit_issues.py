@@ -4,11 +4,12 @@
 A pull request is judged only by the findings it brings, so what a new advisory
 finds in code already merged is surfaced here instead: every finding in
 dependency_audit.py's --out file is kept as one open issue labelled
-`dependency-audit` (one per advisory, yanked crate, stale ignore or vendored
-package, listing every lockfile it reaches), found again by the marker line in
-its body and rewritten only when what it lists changes. An issue whose finding
-the audit no longer reports is closed with a comment. An audit that could not
-vouch changes nothing, so a broken run never closes an issue.
+`dependency-audit` (one per advisory, yanked crate, stale ignore, vendored
+package or Swift package behind upstream, listing every lockfile it reaches),
+found again by the marker line in its body and rewritten only when what it
+lists changes. An issue whose finding the audit no longer reports is closed
+with a comment. An audit that could not vouch changes nothing, so a broken run
+never closes an issue.
 
 Each reviewed exception (an ignore in haven-core/.cargo/audit.toml, or a Flutter
 release scripts/ci/flutter_pin.env declines, which the release honours) is kept
@@ -32,7 +33,8 @@ import urllib.request
 
 LABEL = "dependency-audit"
 MARKER = re.compile(r"<!-- dependency-audit: (.+?) -->")
-SELF_TEST_CASES = 20
+SELF_TEST_CASES = 23
+SWIFT_RESOLVED = "haven/ios/Runner.xcworkspace/xcshareddata/swiftpm/Package.resolved"
 
 
 def issue_key(f):
@@ -48,6 +50,8 @@ def issue_key(f):
         return f"vendored {f['package']} behind upstream"
     if f["check"] == "flutter":
         return "flutter behind stable"
+    if f["check"] == "swift-upstream":
+        return f"swift {f['package']} behind upstream"
     if f["check"] == "flutter-exception":
         return f"stale exception {f['id']}"
     if f["check"] == "flutter-exception-review":
@@ -71,21 +75,27 @@ def render(k, group):
     rows = "".join(f"| `{f['scope']}` | {f['package'] or '—'} | {f['version'] or '—'} | {f['detail']} |\n"
                    for f in sorted(group, key=lambda f: (f["scope"], f["package"], f["version"])))
     ref = link(first)
+    if first["check"] == "flutter":
+        how = ("It is resolved by moving `scripts/ci/flutter_pin.env` to the current stable release. Declining "
+               "that release instead is a reviewed exception, and is the owner's call.")
+    elif first["check"] in ("swift", "swift-upstream"):
+        how = (f"It is resolved by moving the pin in `{SWIFT_RESOLVED}`, version and revision, to "
+               + ("the newest release the plugin's requirement allows." if first["check"] == "swift-upstream" else
+                  "a release the advisory does not reach."))
+    elif first["check"] == "maven":
+        how = ("It is resolved by moving the module, or the dependency that brings it, to a release the advisory "
+               "does not reach and locking it in `haven/android/app/gradle.lockfile`. No reviewed exception exists "
+               "for a Maven finding.")
+    else:
+        how = ("It is resolved by a version the finding does not reach. A reviewed ignore in "
+               "`haven-core/.cargo/audit.toml` is for code proven unreachable, and is the owner's call.")
     body = (f"<!-- dependency-audit: {k} -->\n"
             "The daily dependency audit reports this finding. While it stands, "
             "`release-build.yml` refuses every release (owner decision D1, "
             "`docs/CI_RESTRUCTURE_PLAN.md` §7).\n\n"
             "| Where | Package | Version | Finding |\n|---|---|---|---|\n" + rows
             + (f"\nAdvisory: {ref}\n" if ref else "")
-            + ("\nIt is resolved by moving `scripts/ci/flutter_pin.env` to the current stable release. Declining "
-               "that release instead is a reviewed exception, and is the owner's call.\n"
-               if first["check"] == "flutter" else
-               "\nIt is resolved by moving the module, or the dependency that brings it, to a release the advisory "
-               "does not reach and locking it in `haven/android/app/gradle.lockfile`. No reviewed exception exists "
-               "for a Maven finding.\n"
-               if first["check"] == "maven" else
-               "\nIt is resolved by a version the finding does not reach. A reviewed ignore in "
-               "`haven-core/.cargo/audit.toml` is for code proven unreachable, and is the owner's call.\n"))
+            + f"\n{how}\n")
     return f"Dependency audit: {k}{what}", body
 
 
@@ -288,6 +298,18 @@ def self_test():
     expect("its issue names the module, the lockfile and how it is resolved",
            all(t in a.issues[1]["body"] for t in ("com.google.guava:guava", "31.1-android",
                                                    "locking it in `haven/android/app/gradle.lockfile`")), True)
+    a = FakeApi()
+    pkg = "github.com/timoliver/tocropviewcontroller"
+    swift = [f("swift-upstream", SWIFT_RESOLVED, "behind-upstream", pkg, "3.2.0", "3.3.0 is the newest release")]
+    expect("a Swift package behind upstream gets one issue", (run(a, "findings", swift), open_keys(a)),
+           (0, [f"swift {pkg} behind upstream"]))
+    expect("its issue says the pin moves to the newest allowed release",
+           "`, version and revision, to the newest release the plugin's requirement allows" in a.issues[1]["body"], True)
+    a = FakeApi()
+    run(a, "findings", [f("swift", SWIFT_RESOLVED, "GHSA-abcd-efgh-ijkl", pkg, "3.3.0", "reviewed GitHub advisory")])
+    expect("a Swift advisory is one issue under its id, resolved by moving the pin and not by an ignore",
+           (open_keys(a), "a release the advisory does not reach" in a.issues[1]["body"],
+            "audit.toml" in a.issues[1]["body"]), (["GHSA-abcd-efgh-ijkl"], True, False))
     expect("every case ran", checked, SELF_TEST_CASES - 1)
     print("self-test: all cases passed" if fails == 0 else f"self-test: {fails} case(s) failed")
     return 1 if fails else 0
