@@ -18,7 +18,8 @@
 #          The update kills by whichever of its two kills reaches the process
 #          first, the installer's freeze (REASON_PACKAGE_UPDATED) or the
 #          replace broadcast's force stop (REASON_USER_REQUESTED, the text
-#          isUpdateKill matches); the lane cannot choose, and both must pass.
+#          isUpdateKill matches); the lane cannot choose, and both must pass
+#          (a failing leg names the one that ran first, RESUME-LANE-STATE).
 #   R      `install -r` again, nothing changed: the update cancels U1's notice
 #          and no run posts it again (once per cause); no service; the cause
 #          stays latched.
@@ -97,9 +98,16 @@ readonly DRIVE_KILL_AFTER_SECS=30
 # first, and only when it passes the leg's context lines (LEG_CONTEXT_RE, the
 # last LEG_CONTEXT_MAX) and then the tail (none for <lines> 0). A file that is
 # not a logcat capture is gated as `diag`, the class no rule is scoped out of.
+# A leg's capture is gated beside the setup's, as the directory gate gates
+# them all: alone it holds too few lines and not every plant the class needs.
 echo_log_tail() {
-  local log="$1" lines="${2:-60}" class="${3:-logcat}" rc=0
-  logscan_gate host "${NEEDLE_DIR}" -- --sink "${class}=${log}" --report "${LOGSCAN_REPORT}" || rc=$?
+  local log="$1" lines="${2:-60}" class="${3:-logcat}" rc=0 sink
+  local setup="${log%/*}/logcat.setup.log"
+  sink="${class}=${log}"
+  if [[ "${class}" == logcat && "${log}" != "${setup}" && -f "${setup}" ]]; then
+    sink="${sink},${setup}"
+  fi
+  logscan_gate host "${NEEDLE_DIR}" -- --sink "${sink}" --report "${LOGSCAN_REPORT}" || rc=$?
   if (( rc != 0 )); then
     echo "(tail of ${log##*/} withheld: log-privacy gate rc ${rc})" >&2
     return 0
@@ -181,6 +189,24 @@ run_self_test() {
     echo "SELF-TEST FAIL (echo_log_tail): a refusing gate must withhold the service's lines with the tail (rc ${rc})" >&2
     fail=1
   fi
+  # A leg's capture is gated with the setup's beside it, and only a leg's.
+  printf '%s\n' '#!/usr/bin/env bash' 'printf "%s\n" "${@##*/}" > "${FAKE_SCAN_ARGS}"' > "${tmp}/record-scan.sh"
+  printf 'x\n' > "${tmp}/logcat.setup.log"
+  printf 'x\n' > "${tmp}/location-state.x.log"
+  local gated want_gated
+  for want_gated in 'logcat.x.log logcat.setup.log|logcat.x.log|logcat' 'logcat.setup.log|logcat.setup.log|logcat' \
+    'location-state.x.log|location-state.x.log|diag' 'logcat.x.log|logcat.x.log|logcat|alone'; do
+    [[ "${want_gated}" != *'|alone' ]] || rm -f "${tmp}/logcat.setup.log"
+    IFS='|' read -r want_gated fn gated _ <<<"${want_gated}"
+    rc=0
+    HAVEN_LOGSCAN= SECRET_SCAN="${tmp}/record-scan.sh" FAKE_SCAN_ARGS="${tmp}/args" \
+      echo_log_tail "${tmp}/${fn}" 0 "${gated}" > "${tmp}/out" 2>&1 || rc=$?
+    gated="$(paste -sd' ' "${tmp}/args")"
+    if (( rc != 0 )) || [[ "${gated}" != "${want_gated}" ]]; then
+      echo "SELF-TEST FAIL (echo_log_tail): ${fn} was gated as '${gated}', want '${want_gated}' (rc ${rc})" >&2
+      fail=1
+    fi
+  done
   rm -rf "${tmp}"
 
   resume_lane_lib_self_test || fail=1
@@ -204,6 +230,11 @@ run_self_test() {
      || ! grep -qF 'U3) echo_leg_state U2; echo_leg_state B1 ;;' <<<"${body}" \
      || ! grep -qF 'echo_log_tail "${STATE_DIR}/location-state.${RL_FAIL_STATE,,}.log" "${STATE_MAX}" diag' <<<"${body}"; then
     echo "SELF-TEST FAIL (wiring): the EXIT trap no longer puts the guest clock back, or no longer shows a failing leg's log, the publishing legs before it and its location state through the gate" >&2
+    fail=1
+  fi
+  if ! grep -qxF '  (( rc == 0 )) || rl_state_line || true' <<<"${body}" \
+     || (( $(grep -n -m1 'rl_state_line' <<<"${body}" | cut -d: -f1) < $(grep -n -m1 'stop_logcat' <<<"${body}" | cut -d: -f1) )); then
+    echo "SELF-TEST FAIL (wiring): the EXIT trap no longer prints a failure's resume state, once the leg's capture has ended" >&2
     fail=1
   fi
   for fn in echo_log_tail drive_target; do
@@ -266,7 +297,7 @@ run_self_test() {
     echo "run-android-resume.sh: self-test FAILED" >&2
     return 1
   fi
-  echo "run-android-resume.sh: self-test passed (echo_log_tail withholds a tail the gate refuses and prints the service's lines before it; the location state keeps no line that carries a position and is echoed only as diag; resume-lane-lib.sh's parsers, network toggle and prefs readers hold against fixtures and a stubbed guest; the gate and the library are sourced, the EXIT trap gates LOG_DIR, puts the clock back and shows a failing leg's log only through the gate, every echo of a captured log is gated first, the manifest is sealed before the trap, and job A's legs run in order: setup U1 R U2 B1 B2 U3 WU F, both restarts normal, F force-stopping only once the start's first runs have ended)."
+  echo "run-android-resume.sh: self-test passed (echo_log_tail withholds a tail the gate refuses, gates a leg's capture beside the setup's and prints the service's lines before it; the location state keeps no line that carries a position and is echoed only as diag; resume-lane-lib.sh's parsers, network toggle and prefs readers hold against fixtures and a stubbed guest; the gate and the library are sourced, the EXIT trap gates LOG_DIR, prints a failure's resume state in fixed tokens, puts the clock back and shows a failing leg's log only through the gate, every echo of a captured log is gated first, the manifest is sealed before the trap, and job A's legs run in order: setup U1 R U2 B1 B2 U3 WU F, both restarts normal, F force-stopping only once the start's first runs have ended)."
 }
 
 if [[ "${1:-}" == "--self-test" ]]; then
@@ -283,6 +314,8 @@ cleanup() {
   trap - EXIT
   stop_geo
   stop_logcat
+  # Never let the diagnostic end the trap before the restores below it.
+  (( rc == 0 )) || rl_state_line || true
   if ! restore_clock; then
     echo "ERROR: the guest clock could not be put back." >&2
     rc=1

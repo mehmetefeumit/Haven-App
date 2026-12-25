@@ -126,6 +126,8 @@ NET_OFF=0
 SYN_RULE=0
 REOPENED_AT=""
 RL_FAIL_LOG=""
+# The capture start_logcat last started: the leg a failure ends in.
+RL_LEG_LOG=""
 # A publishing leg that did not publish: the runner's EXIT trap shows the
 # location state it ended in, beside the publishing legs before it.
 RL_FAIL_STATE=""
@@ -248,6 +250,39 @@ notice_cause_latched_in() {
   [[ "${v}" =~ ^[0-9]+$ ]] && (( (v & $1) != 0 ))
 }
 
+# update_kill_first_in — reads a leg's logcat on stdin: which of an update's
+# two kills ended Haven's process first, the only one whose exit record is
+# written — `replace-broadcast` (the replace broadcast's force stop, which
+# reads as REASON_USER_REQUESTED), `installer` (the installer's freeze kill)
+# or `none`. Prints the token alone, never the line.
+update_kill_first_in() {
+  tr -d '\r' | awk -v pkg="${PKG}" '
+    !found && index($0, "ActivityManager: Killing ") && index($0, ": stop " pkg " due to ") {
+      if ($0 ~ / due to pkg removed$/) { print "replace-broadcast"; found = 1 }
+      else if ($0 ~ / due to installPackageLI$/) { print "installer"; found = 1 }
+    }
+    END { if (!found) print "none" }'
+}
+
+# rl_state_line_in <kill token> — reads haven_resume_state.xml on stdin and
+# prints a failing leg's resume state in fixed tokens: both latches, the
+# notice causes' bits and <kill token>; `prefs=unread` when no map was read.
+# No pid, instant, exit-record key or URL is ever printed.
+rl_state_line_in() {
+  local prefs causes stopped=0 unproven=0
+  prefs="$(cat)"
+  if ! grep -qE '<map ?/?>' <<<"${prefs}"; then
+    echo "RESUME-LANE-STATE: prefs=unread update_kill=$1"
+    return 0
+  fi
+  pref_set_in user_stopped <<<"${prefs}" && stopped=1
+  pref_set_in stop_unproven <<<"${prefs}" && unproven=1
+  causes="$(sed -nE 's/.*<int name="notice_causes" value="([0-9]+)" ?\/>.*/\1/p' <<<"${prefs}")"
+  causes="${causes%%$'\n'*}"
+  [[ "${causes}" =~ ^[0-9]+$ ]] || causes=unset
+  echo "RESUME-LANE-STATE: user_stopped=${stopped} stop_unproven=${unproven} notice_causes=${causes} update_kill=$1"
+}
+
 # package_stopped_in — reads `dumpsys package` on stdin: whether user 0's
 # record carries the stopped state a force stop sets.
 package_stopped_in() {
@@ -303,6 +338,7 @@ start_logcat() {
   fi
   adb -s "${DEVICE}" logcat -v threadtime > "$1" 2>&1 &
   LOGCAT_PID=$!
+  RL_LEG_LOG="$1"
 }
 
 stop_logcat() {
@@ -414,6 +450,16 @@ stop_unproven_latched() {
 
 notice_cause_latched() {
   resume_prefs | notice_cause_latched_in "$1"
+}
+
+# rl_state_line — the runners' EXIT trap, on a failure: the guest's resume
+# state and which update kill came first in the leg it ended in, to stderr.
+rl_state_line() {
+  local kill=none
+  if [[ -n "${RL_LEG_LOG}" && -f "${RL_LEG_LOG}" ]]; then
+    kill="$(update_kill_first_in < "${RL_LEG_LOG}")"
+  fi
+  resume_prefs | rl_state_line_in "${kill}" >&2
 }
 
 # wait_for_stop_latch <leg> — either stop verdict latched: the positive marker
@@ -1278,6 +1324,44 @@ Job history:"
 0|4|
 FIXTURES
 
+  # Which kill ended the process first, from its own kill line only: the
+  # force-stop lines name no process, another app's kill is not Haven's, and
+  # nothing is a token of its own.
+  local am='12-25 03:00:05.271   519   570 I ActivityManager:'
+  while IFS='|' read -r want line; do
+    got="$(printf '%s\r\n' "${line//@/${am}}" | update_kill_first_in)"
+    [[ "${got}" == "${want}" ]] || { echo "SELF-TEST FAIL (update kill): '${line}' read '${got}', want ${want}" >&2; fail=1; }
+  done <<FIXTURES
+replace-broadcast|@ Killing 4757:${PKG}/u0a192 (adj 0): stop ${PKG} due to pkg removed
+installer|@ Killing 4645:${PKG}/u0a192 (adj 0): stop ${PKG} due to installPackageLI
+none|@ Force stopping ${PKG} appid=10192 user=0: pkg removed
+none|@ Force stopping ${PKG} appid=10192 user=-1: installPackageLI
+none|@ Killing 4001:com.other.app/u0a201 (adj 0): stop com.other.app due to pkg removed
+none|@ Killing 4757:${PKG}/u0a192 (adj 0): stop ${PKG} due to user request after error
+none|
+FIXTURES
+  got="$(printf '%s\n' "${am} Force stopping ${PKG} appid=10192 user=0: pkg removed" \
+    "${am} Killing 4645:${PKG}/u0a192 (adj 0): stop ${PKG} due to installPackageLI" \
+    "${am} Killing 4757:${PKG}/u0a192 (adj 0): stop ${PKG} due to pkg removed" | update_kill_first_in)"
+  [[ "${got}" == installer ]] || { echo "SELF-TEST FAIL (update kill): the first kill must decide, read '${got}'" >&2; fail=1; }
+  # The state line: fixed tokens only, whatever else the file holds; a read
+  # that found no map says so rather than reading as no latch.
+  while IFS='|' read -r want xml; do
+    got="$(rl_state_line_in installer <<<"${xml}")"
+    [[ "${got}" == "RESUME-LANE-STATE: ${want} update_kill=installer" ]] \
+      || { echo "SELF-TEST FAIL (state line): '${xml}' read '${got}', want '${want}'" >&2; fail=1; }
+  done <<'FIXTURES'
+user_stopped=1 stop_unproven=0 notice_causes=unset|<map><boolean name="user_stopped" value="true" /><int name="sharing_pid" value="4757" /><long name="sharing_started_at" value="1798164005271" /><string name="known_exits">4757:1798164005271</string></map>
+user_stopped=0 stop_unproven=1 notice_causes=16|<map><boolean name="stop_unproven" value="true" /><int name="notice_causes" value="16" /></map>
+user_stopped=0 stop_unproven=0 notice_causes=4|<map><boolean name="user_stopped" value="false" /><int name="notice_causes" value="4"/></map>
+user_stopped=0 stop_unproven=0 notice_causes=unset|<map />
+prefs=unread|run-as: package not debuggable: com.oblivioustech.haven
+prefs=unread|
+FIXTURES
+  got="$(rl_state_line_in none <<<$'<map>\n    <int name="notice_causes" value="20" />\n    <boolean name="stop_unproven" value="true" />\n</map>')"
+  [[ "${got}" == 'RESUME-LANE-STATE: user_stopped=0 stop_unproven=1 notice_causes=20 update_kill=none' ]] \
+    || { echo "SELF-TEST FAIL (state line): SharedPreferences' own layout read '${got}'" >&2; fail=1; }
+
   # The stopped state of user 0 only, as a whole flag.
   package_stopped_in <<<$'Packages:\n  Package [com.oblivioustech.haven] (1a2b):\n    User 0: ceDataInode=1 installed=true hidden=false suspended=false distractionFlags=0 stopped=true notLaunched=false enabled=0' \
     || { echo "SELF-TEST FAIL (stopped state): a stopped package read as running" >&2; fail=1; }
@@ -1339,6 +1423,18 @@ FIXTURES
     RESUME_NET_TIMEOUT=2 bash -c 'set -euo pipefail; source "$1"; NET_OFF=1; network_restore' _ "${BASH_SOURCE[0]}" ) >/dev/null 2>&1 || rc=$?
   (( rc != 0 )) || { echo "SELF-TEST FAIL (network): a network that does not come back passed network_restore" >&2; fail=1; }
   rm -f "${stub}/stuck"
+
+  # The EXIT trap's state line reads the guest's prefs and the leg's capture
+  # start_logcat last started, and prints its tokens alone.
+  printf '%s\n' '<map><boolean name="user_stopped" value="true" /><string name="known_exits">4757:1798164005271</string></map>' > "${stub}/prefs"
+  printf '%s\n' "${am} Killing 4757:${PKG}/u0a192 (adj 0): stop ${PKG} due to pkg removed" > "${tmp}/logcat.leg.log"
+  got="$(PATH="${stub}:${PATH}" bash -c 'set -euo pipefail; source "$1"; start_logcat "$2"; stop_logcat; wait
+      printf "%s\n" "$3" > "$2"; rl_state_line' _ "${BASH_SOURCE[0]}" "${tmp}/logcat.leg.log" "$(cat "${tmp}/logcat.leg.log")" 2>&1)"
+  [[ "${got}" == 'RESUME-LANE-STATE: user_stopped=1 stop_unproven=0 notice_causes=unset update_kill=replace-broadcast' ]] \
+    || { echo "SELF-TEST FAIL (state line): the trap's read of the stubbed guest printed '${got}'" >&2; fail=1; }
+  got="$(PATH="${stub}:${PATH}" bash -c 'set -euo pipefail; source "$1"; rl_state_line' _ "${BASH_SOURCE[0]}" 2>&1)"
+  [[ "${got}" == 'RESUME-LANE-STATE: user_stopped=1 stop_unproven=0 notice_causes=unset update_kill=none' ]] \
+    || { echo "SELF-TEST FAIL (state line): with no leg captured it printed '${got}'" >&2; fail=1; }
 
   # A force stop waits for both of the start's first runs to end: a job due
   # now, or one held to run before REOPENED_AT + REARM_MIN_SECS, keeps it
