@@ -15,6 +15,10 @@
 #          NOT granted.
 #   U1     `install -r` (MY_PACKAGE_REPLACED, the process killed): the resume
 #          notice is posted and its cause, BACKGROUND, latched; no service.
+#          The update kills by whichever of its two kills reaches the process
+#          first, the installer's freeze (REASON_PACKAGE_UPDATED) or the
+#          replace broadcast's force stop (REASON_USER_REQUESTED, the text
+#          isUpdateKill matches); the lane cannot choose, and both must pass.
 #   R      `install -r` again, nothing changed: the update cancels U1's notice
 #          and no run posts it again (once per cause); no service; the cause
 #          stays latched.
@@ -33,8 +37,9 @@
 #   U3     granted again, `install -r`: running and publishing again.
 #   WU     Task Manager's Stop (`cmd activity stop-app`), then `install -r`:
 #          nothing starts and no notice; the replaced run reads the stop from
-#          Android's exit record, exact on API 34, and latches user_stopped;
-#          the watchdog's and the catch-up's jobs are cancelled.
+#          Android's exit record (`[STOP APP] …`, never the update's
+#          force-stop text) and latches user_stopped; the watchdog's and the
+#          catch-up's jobs are cancelled.
 #   F      Haven opened (sharing started by the user, WU's latch cleared),
 #          Force stop, then `install -r`: `dumpsys package` still shows the
 #          stopped state after the install, and nothing starts.
@@ -414,11 +419,12 @@ main() {
   start_logcat "${LOG_DIR}/logcat.wu.log"
   stop_app WU
   install_app "${DEVICE}" "${apk}" || fail "WU: install -r did not complete."
-  # API 34 records the Stop exactly (REASON_USER_REQUESTED; the update finds
-  # no process to kill, so no later record hides it), so the verdict is the
-  # user's stop, whichever run read it first.
+  # The Stop's record is REASON_USER_REQUESTED in Task Manager's own words,
+  # not the update's force-stop text, and the update finds no process to kill,
+  # so no later record hides it: the verdict is the user's stop, whichever
+  # run read it first.
   wait_for_user_stop WU
-  stop_unproven_latched && fail "WU: the unproven-end latch is set although API 34 records the Stop exactly."
+  stop_unproven_latched && fail "WU: the unproven-end latch is set although the Stop's own record names it."
   wait_for_no_jobs WU
   expect_quiet WU "${LOG_DIR}/logcat.wu.log"
   echo "[WU] PASS: the Stop latched across the update; nothing started, no notice, no job left."
