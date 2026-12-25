@@ -1616,6 +1616,7 @@ mod tests {
                 .host
                 .reading()
                 .await
+                .expect("a runtime")
                 .create_key_package_requirements(&circle_request(
                     &[cgka_traits::TransportEndpoint(
                         "wss://relay.example".to_owned(),

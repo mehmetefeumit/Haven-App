@@ -34,7 +34,7 @@ use cgka_traits::error::EngineError;
 use cgka_traits::maintenance::WelcomeDeliveryState;
 use cgka_traits::storage::{LeaveBlockReason, LeaveRequestStorage, OwnCommitIntent, StorageError};
 use cgka_traits::transport::TransportEnvelope;
-use cgka_traits::{TransportDeliveryPlane, TransportEndpoint};
+use cgka_traits::{TransportDeliveryPlane, TransportEndpoint, TransportPublishTarget};
 use marmot_session::{AccountError, SessionError, TransportRoutingPolicy, WelcomeRouteLookup};
 use nostr::prelude::RelayUrl;
 
@@ -477,6 +477,9 @@ pub struct CreateOutcome {
     /// The invitees whose founding Welcome is still owed: MDK sends it again
     /// from its record.
     pub unsent_recipients: Vec<MemberId>,
+    /// MDK refused the send once the circle's row was written: the circle
+    /// stands, and a later drive sends its Welcomes from their records.
+    pub send_owed: bool,
 }
 
 /// Where an invitee's Welcome stands, as the UI tells it ([`welcome_states`]).
@@ -656,6 +659,11 @@ pub struct Reinvite {
     pub result: ReinviteResult,
 }
 
+/// What [`Publishing::create_circle`] hands the relays a create will reach
+/// to, before it routes any: the circle's, then its invitees' inboxes.
+pub type RecordRelays<'a> =
+    dyn Fn(&[TransportEndpoint], &[TransportEndpoint]) -> Result<(), CircleError> + Sync + 'a;
+
 /// An invitee's key package and the inbox relays their Welcome reaches, as
 /// a [`ReinviteLookup`] answers.
 pub type MemberFound<'a> =
@@ -762,6 +770,20 @@ pub trait CircleRows: Send + Sync {
     /// [`RowsUnread`]: every circle is held as colliding, and no collision
     /// is ended.
     fn routing_claims(&self) -> Result<Vec<RoutingClaim>, RowsUnread>;
+
+    /// Whether a circle row names `group`. Every stored row claims its own
+    /// routing id, so the claims say it.
+    ///
+    /// # Errors
+    ///
+    /// [`RowsUnread`]: a Welcome of the circle is neither withdrawn nor
+    /// delivered by the pass that asked.
+    fn names(&self, group: &GroupId) -> Result<bool, RowsUnread> {
+        Ok(self
+            .routing_claims()?
+            .iter()
+            .any(|claim| claim.group_id == *group))
+    }
 }
 
 /// A routing id a circle row holds, or held of late.
@@ -1090,17 +1112,26 @@ fn roster_changed(events: &[GroupEvent]) -> bool {
     })
 }
 
-/// Whether the Welcome to `recipient` is still wanted, from the circle's
-/// record and epoch state: not when the circle is gone or ended on this
-/// device, or the recipient is not on its roster. `None` when that cannot
-/// be told now — the record cannot be read, or a commit of this device's
-/// is staged unpublished, whose roster is only what that commit would make
-/// it.
+/// Whether the Welcome to `recipient` is still wanted, from whether a
+/// circle row names its circle (`named`; `None`, the rows cannot say) and
+/// the circle's record and epoch state: not when no row names the circle,
+/// the circle is gone or ended on this device, or the recipient is not on
+/// its roster. `None` when that cannot be told now — the rows or the record
+/// cannot be read, or a commit of this device's is staged unpublished, whose
+/// roster is only what that commit would make it.
+///
+/// A circle no row names is one a create left before its caller wrote the
+/// row, or could not forget once the row was refused: the user was told of
+/// no such circle, and no row is written for it later.
 fn welcome_still_wanted(
+    named: Option<bool>,
     record: &Result<MlsGroup, AccountError>,
     state: Option<&EpochState>,
     recipient: &MemberId,
 ) -> Option<bool> {
+    if named == Some(false) {
+        return Some(false);
+    }
     let record = match record {
         Ok(record) => record,
         Err(error) if not_held(error) => return Some(false),
@@ -1109,7 +1140,7 @@ fn welcome_still_wanted(
     if record.is_terminal() {
         return Some(false);
     }
-    if matches!(state, Some(EpochState::PendingPublish(_))) {
+    if named.is_none() || matches!(state, Some(EpochState::PendingPublish(_))) {
         return None;
     }
     Some(record.members.iter().any(|member| &member.id == recipient))
@@ -1624,13 +1655,18 @@ impl Publishing<'_> {
     /// # Errors
     ///
     /// As [`Self::remove_members`]; [`CircleError::CircleFull`] when its
-    /// Welcomes fit none of its relays and MDK undid it.
+    /// Welcomes fit none of its relays and MDK undid it;
+    /// [`CircleError::EngineHeld`] while a Welcome owed is not known to be
+    /// of a circle a row names ([`Self::withdraw_unwanted_welcomes`]).
     pub async fn add_members(
         &self,
         d: &mut Drive<'_>,
         group: &GroupId,
         invitees: Vec<(MemberId, KeyPackage, Vec<TransportEndpoint>)>,
     ) -> Result<EvolutionOutcome, CircleError> {
+        if !self.withdraw_unwanted_welcomes(d) {
+            return Err(CircleError::EngineHeld);
+        }
         let mut ids = Vec::with_capacity(invitees.len());
         let mut key_packages = Vec::with_capacity(invitees.len());
         for (member, key_package, inbox) in invitees {
@@ -1818,45 +1854,119 @@ impl Publishing<'_> {
 
     /// Founds a circle from `request`, each founding invitee's Welcome going
     /// to the inbox relays beside it, and routes it to the relays its routing
-    /// component names. The circle's row is its caller's to write.
+    /// component names. In two steps: the circle is made and its Welcomes
+    /// owed durably with nothing sent, `before_publish` writes the circle's
+    /// row, and only then is anything sent.
+    ///
+    /// `record_relays` is handed the circle's relays and its invitees' inbox
+    /// relays before any of them is routed and before the circle is made: a
+    /// relay this create can reach is on its caller's ledger first.
+    ///
+    /// Once `before_publish` has returned `Ok` the circle stands and this
+    /// returns `Ok`: a send MDK then refuses is told in
+    /// [`CreateOutcome::send_owed`], never as an error.
     ///
     /// # Errors
     ///
-    /// [`CircleError::ForegroundOnly`] in a hold that may not send, and
-    /// MDK's refusal; nothing was created.
+    /// [`CircleError::ForegroundOnly`] in a hold that may not send,
+    /// [`CircleError::EngineHeld`] while a Welcome owed is not known to be
+    /// of a circle a row names ([`Self::withdraw_unwanted_welcomes`]),
+    /// either hook's refusal, and MDK's refusal to make the circle: nothing
+    /// was sent and each invitee's inbox route is as it was, one that had
+    /// none having none. No circle is left, unless `before_publish` refused
+    /// and the circle could not be forgotten: its Welcomes are then
+    /// withdrawn here. Failing that too, its invitees are left with no
+    /// inbox route, so that nothing delivers one before the next hold that
+    /// reads the rows withdraws it.
     pub async fn create_circle(
         &self,
         d: &mut Drive<'_>,
         request: CreateGroupRequest,
         inboxes: Vec<(MemberId, Vec<TransportEndpoint>)>,
+        record_relays: &RecordRelays<'_>,
+        before_publish: &(dyn Fn(&GroupId) -> Result<(), CircleError> + Sync),
     ) -> Result<CreateOutcome, CircleError> {
         let mut pass = Pass::default();
         self.begin(d, &mut pass);
         if self.host.gate().mode() != Some(DriveMode::Full) {
             return Err(CircleError::ForegroundOnly);
         }
-        let routed = request.app_components.iter().any(|component| {
-            component.component_id == NOSTR_ROUTING_COMPONENT_ID
-                && decode_nostr_routing_v1(&component.data).is_ok()
-        });
-        if !routed {
+        if !self.withdraw_unwanted_welcomes(d) {
+            return Err(CircleError::EngineHeld);
+        }
+        let Some(named) = request.app_components.iter().find_map(|component| {
+            (component.component_id == NOSTR_ROUTING_COMPONENT_ID)
+                .then(|| decode_nostr_routing_v1(&component.data).ok())
+                .flatten()
+        }) else {
             return Err(CircleError::Mls("routing".to_owned()));
-        }
-        let invitees: Vec<MemberId> = inboxes.iter().map(|(member, _)| member.clone()).collect();
+        };
+        let relays: Vec<TransportEndpoint> =
+            named.relays.into_iter().map(TransportEndpoint).collect();
+        let inbox_relays: Vec<TransportEndpoint> = inboxes
+            .iter()
+            .flat_map(|(_, inbox)| inbox.iter().cloned())
+            .collect();
+        record_relays(&relays, &inbox_relays)?;
+
+        let routing = self.host.routing();
+        let mut invitees = Vec::with_capacity(inboxes.len());
+        // What each invitee's Welcomes were routed to before, which a refusal
+        // puts back: the list as it was set, or none. MDK sends a Welcome
+        // whose invitee has no list to the relays it was stored with, and
+        // drops those of one whose list is empty.
+        let mut routed_before = Vec::with_capacity(inboxes.len());
         for (member, inbox) in inboxes {
-            self.host.routing().set_inbox(member, inbox);
+            routed_before.push(routing.forget_inbox(&member));
+            routing.set_inbox(member.clone(), inbox);
+            invitees.push(member);
         }
-        let (group, effects) = d
-            .create_group(request)
-            .await
-            .map_err(|error| refusal(&error))?;
+        let unroute = || {
+            // Newest first, so an invitee named twice ends as it began.
+            for (member, before) in invitees.iter().zip(&routed_before).rev() {
+                match before {
+                    Some(before) => routing.set_inbox(member.clone(), before.clone()),
+                    None => drop(routing.forget_inbox(member)),
+                }
+            }
+        };
+        let prepared = match d.prepare_create_group(request).await {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                unroute();
+                return Err(refusal(&error));
+            }
+        };
+        let group = prepared.group_id;
+        if let Err(refused) = before_publish(&group) {
+            // Nothing has left the device, so the circle goes with what it
+            // owed. One that cannot be forgotten is named by no row: its
+            // Welcomes are withdrawn, here or by the next hold that reads
+            // the rows.
+            let owed_still = d.forget_group_local(self.state, &group).is_err()
+                && !self.withdraw_unwanted_welcomes(d);
+            unroute();
+            if owed_still {
+                // A receive plane's pass reads no row, and delivers every
+                // Welcome owed that has a route.
+                for member in &invitees {
+                    drop(routing.forget_inbox(member));
+                }
+            }
+            return Err(refused);
+        }
         reroute(
             &***d,
             self.host,
             &self.circles.routing_claims().unwrap_or_default(),
             &group,
         );
-        self.fold(d, &effects, &mut pass);
+        // The row is written: from here the circle stands whatever MDK
+        // answers, and what was not sent is sent from its record.
+        let published = d.publish_prepared(prepared.effects).await;
+        if let Ok(effects) = &published {
+            self.fold(d, effects, &mut pass);
+        }
         let states = welcome_states(d, &group);
         let sent = |member: &MemberId| {
             states
@@ -1871,6 +1981,7 @@ impl Publishing<'_> {
                 .filter(|member| !sent(member))
                 .collect(),
             group_id: group,
+            send_owed: published.is_err(),
         })
     }
 
@@ -2065,7 +2176,10 @@ impl Publishing<'_> {
     /// circle but one a routing collision holds is routed as its routing
     /// component lists, a relay change
     /// applied away from the foreground stops holding its circle unless its
-    /// advance was not made, and the maintenance MDK has due runs last.
+    /// advance was not made, and the maintenance MDK has due runs last —
+    /// not in a pass that left a Welcome owed it could not tell a circle
+    /// row names, which reads as failed. The maintenance delivers every
+    /// Welcome owed; an advance delivers only those of a commit it confirms.
     /// MDK's own resume of every fanout is never called: each circle's
     /// advance resumes its own.
     pub async fn resume(&self, d: &mut Drive<'_>) -> ResumeOutcome {
@@ -2125,9 +2239,7 @@ impl Publishing<'_> {
             }
         }
         let full = !cut_short && gate.mode() == Some(DriveMode::Full);
-        if full || pass.roster_changed {
-            self.withdraw_unwanted_welcomes(d);
-        }
+        let all_named = !(full || pass.roster_changed) || self.withdraw_unwanted_welcomes(d);
         if full {
             let routed: Vec<GroupId> = self
                 .host
@@ -2147,9 +2259,13 @@ impl Publishing<'_> {
                 }
             }
             let _pass = gate.open_for_pass();
-            match d.run_due_maintenance(self.state).await {
-                Ok(effects) => self.fold(d, &effects, &mut pass),
-                Err(_) => pass.errored = true,
+            if all_named {
+                match d.run_due_maintenance(self.state).await {
+                    Ok(effects) => self.fold(d, &effects, &mut pass),
+                    Err(_) => pass.errored = true,
+                }
+            } else {
+                pass.errored = true;
             }
         }
         let retry_after_ms = circles
@@ -2167,28 +2283,49 @@ impl Publishing<'_> {
     }
 
     /// Withdraws each Welcome MDK still owes that is no longer wanted
-    /// ([`welcome_still_wanted`]): its circle is gone or ended on this
-    /// device, or its invitee was removed before they joined. One that
-    /// cannot be judged now is left owed. A Welcome a relay already took is
-    /// not withdrawn by this: the invitee may hold it.
-    pub fn withdraw_unwanted_welcomes(&self, rx: &mut Receive<'_>) {
+    /// ([`welcome_still_wanted`]): no circle row names its circle, its
+    /// circle is gone or ended on this device, or its invitee was removed
+    /// before they joined. One that cannot be judged now is left owed. A
+    /// Welcome a relay already took is not withdrawn by this: the invitee
+    /// may hold it.
+    ///
+    /// Whether every Welcome left owed is of a circle a row names. While
+    /// one is not — the rows or what is owed cannot be read, or one no row
+    /// names could not be withdrawn — the hold delivers no Welcome and sets
+    /// no inbox route: MDK withdraws for good, so a row that cannot be read
+    /// withdraws nothing, and the rows are read again at the next drive.
+    /// They are read only while a Welcome is owed.
+    pub fn withdraw_unwanted_welcomes(&self, rx: &mut Receive<'_>) -> bool {
         let Ok(owed) = rx.local(None, |rt| rt.outstanding_welcome_deliveries()) else {
-            return;
+            return false;
         };
+        let mut rows: Vec<(GroupId, Option<bool>)> = Vec::new();
+        let mut all_named = true;
         for (group, message) in owed {
             let TransportEnvelope::Welcome { recipient } = &message.envelope else {
                 continue;
             };
+            let named = if let Some((_, named)) = rows.iter().find(|(read, _)| *read == group) {
+                *named
+            } else {
+                let named = self.circles.names(&group).ok();
+                rows.push((group.clone(), named));
+                named
+            };
             let wanted = welcome_still_wanted(
+                named,
                 &rx.group_record(&group),
                 rx.epoch_state(&group).as_ref(),
                 recipient,
             );
-            if wanted == Some(false) {
-                // One that fails is owed still, and asked again at the next drive.
-                let _ = rx.local(Some(&group), |rt| rt.withdraw_welcome(&message.id));
-            }
+            // One that fails is owed still, and asked again at the next drive.
+            let withdrawn = wanted == Some(false)
+                && rx
+                    .local(Some(&group), |rt| rt.withdraw_welcome(&message.id))
+                    .is_ok();
+            all_named &= withdrawn || named == Some(true);
         }
+        all_named
     }
 
     // ── Re-invites and Welcome routes ────────────────────────────────────────
@@ -2198,7 +2335,9 @@ impl Publishing<'_> {
     /// `runtime/welcome_routes.rs`), in full drives of its own with none held
     /// while the relays are asked. A route found is installed before MDK is
     /// told, so its next maintenance pass sends the Welcome; MDK paces the
-    /// rest.
+    /// rest. No inbox is looked up, and no route found is installed, while
+    /// a Welcome owed is not known to be of a circle a row names
+    /// ([`Self::withdraw_unwanted_welcomes`]).
     ///
     /// # Errors
     ///
@@ -2213,6 +2352,9 @@ impl Publishing<'_> {
                 .map_err(|Held| CircleError::EngineHeld)?;
             let mut pass = Pass::default();
             self.begin(&mut d, &mut pass);
+            if !self.withdraw_unwanted_welcomes(&mut d) {
+                return Ok(());
+            }
             d.local(None, |rt| {
                 rt.plan_welcome_route_lookups(ROUTE_LOOKUPS_PER_CALL, &[])
             })
@@ -2227,6 +2369,10 @@ impl Publishing<'_> {
             };
             let outcome = match found {
                 Some(inbox) if !inbox.is_empty() => {
+                    // A create refused since the plan can have left one.
+                    if !self.withdraw_unwanted_welcomes(&mut d) {
+                        break;
+                    }
                     self.host.routing().set_inbox(recipient.clone(), inbox);
                     WelcomeRouteLookup::Routed
                 }
@@ -2391,6 +2537,9 @@ impl Publishing<'_> {
             };
             d = held;
             self.begin(&mut d, &mut pass);
+            if !self.withdraw_unwanted_welcomes(&mut d) {
+                return ReinviteResult::Unmade;
+            }
             for (member, inbox) in routes {
                 self.host.routing().set_inbox(member, inbox);
             }
@@ -2670,7 +2819,7 @@ pub(crate) async fn queue_admin_policy_intent_for_test(
     use rand::RngCore;
 
     // Written under the session's lock, as every store write is.
-    let _held = host.reading().await;
+    let _held = host.reading().await.expect("a runtime");
     let mut id = vec![0u8; 32];
     rand::rngs::OsRng.fill_bytes(&mut id);
     host.store()
@@ -2740,9 +2889,26 @@ mod tests {
         ended: Mutex<usize>,
         /// What the rows hold of routing ids; `None` reads as unread.
         claims: Mutex<Option<Vec<RoutingClaim>>>,
+        /// The circles a row names; `None`, every circle.
+        named: Mutex<Option<Vec<GroupId>>>,
     }
 
     impl Rows {
+        /// Rows that name no circle until [`Self::name`] is called for it.
+        fn naming_none() -> Self {
+            Self {
+                named: Mutex::new(Some(Vec::new())),
+                ..Self::default()
+            }
+        }
+
+        /// Writes `group`'s row.
+        fn name(&self, group: &GroupId) {
+            if let Some(named) = self.named.lock().expect("rows").as_mut() {
+                named.push(group.clone());
+            }
+        }
+
         /// The rows now hold `claims`, each a routing id and its circle;
         /// `None`, they cannot be read.
         fn claim(&self, claims: Option<&[([u8; 32], &GroupId)]>) {
@@ -2764,6 +2930,7 @@ mod tests {
                 leave: Mutex::default(),
                 ended: Mutex::default(),
                 claims: Mutex::new(Some(Vec::new())),
+                named: Mutex::new(None),
             }
         }
     }
@@ -2790,6 +2957,16 @@ mod tests {
 
         fn routing_claims(&self) -> Result<Vec<RoutingClaim>, RowsUnread> {
             self.claims.lock().expect("rows").clone().ok_or(RowsUnread)
+        }
+
+        fn names(&self, group: &GroupId) -> Result<bool, RowsUnread> {
+            self.routing_claims()?;
+            Ok(self
+                .named
+                .lock()
+                .expect("rows")
+                .as_ref()
+                .is_none_or(|named| named.contains(group)))
         }
     }
 
@@ -3620,7 +3797,9 @@ mod tests {
             p.create_circle(
                 &mut d,
                 crate::nostr::mls::host_tests::circle_request(&endpoints(&[&relay]), vec![]),
-                vec![]
+                vec![],
+                &|_, _| panic!("a relay was recorded for a create that is refused"),
+                &|_| panic!("a row was asked for a create that is refused"),
             )
             .await,
             Err(CircleError::ForegroundOnly)
@@ -4019,6 +4198,10 @@ mod tests {
 
         fn routing_claims(&self) -> Result<Vec<RoutingClaim>, RowsUnread> {
             Ok(Vec::new())
+        }
+
+        fn names(&self, _group: &GroupId) -> Result<bool, RowsUnread> {
+            Ok(true)
         }
     }
 
@@ -5024,7 +5207,13 @@ mod tests {
             let request =
                 crate::nostr::mls::host_tests::circle_request(&endpoints(&[&relay]), vec![invited]);
             let created = p
-                .create_circle(&mut d, request, vec![(bob.id(), endpoints(&[&inbox]))])
+                .create_circle(
+                    &mut d,
+                    request,
+                    vec![(bob.id(), endpoints(&[&inbox]))],
+                    &|_, _| Ok(()),
+                    &|_| Ok(()),
+                )
                 .await
                 .unwrap_or_else(|_| panic!("the circle is created"));
             assert_eq!((created.welcomes_sent, created.welcomes_total), (sent, 1));
@@ -5045,6 +5234,973 @@ mod tests {
             drop(d);
             assert!(relay.published().iter().any(|kept| kept.id == event.id));
         }
+    }
+
+    /// What one of a create's hooks found when it was called: how many
+    /// events `relays` had been offered, whether the invitee's Welcomes had
+    /// a route, and whether the store held a circle.
+    fn found_by(
+        hook: &'static str,
+        alice: &Party,
+        invitee: &MemberId,
+        relays: &[&ScriptedRelay],
+    ) -> (&'static str, usize, bool, bool) {
+        use cgka_traits::storage::GroupStorage;
+        (
+            hook,
+            relays.iter().map(|relay| relay.offers()).sum(),
+            alice.host.routing().inbox_target(invitee).is_ok(),
+            alice
+                .host
+                .store()
+                .list_groups()
+                .is_ok_and(|groups| !groups.is_empty()),
+        )
+    }
+
+    /// A create is made in two steps with its caller between them. The
+    /// relays it will reach are handed over before any is routed and before
+    /// the circle is made, and nothing is sent until the caller has written
+    /// the circle's row.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn nothing_leaves_before_the_before_publish_hook_returns() {
+        let alice = Party::open();
+        let bob = Party::open();
+        let (relay, inbox) = (ScriptedRelay::start(), ScriptedRelay::start());
+        let invited = key_package(&bob, &inbox).await;
+        let (state, rows) = (a_state(), Rows::default());
+        let p = publishing(&alice, &state, &rows);
+        let guest = bob.id();
+        let (found, handed) = (Mutex::new(Vec::new()), Mutex::new(Vec::new()));
+        let find = |hook| {
+            let at = found_by(hook, &alice, &guest, &[&relay, &inbox]);
+            found.lock().expect("found").push(at);
+        };
+
+        let mut d = alice.host.drive().await.expect("a hold");
+        let created = p
+            .create_circle(
+                &mut d,
+                crate::nostr::mls::host_tests::circle_request(&endpoints(&[&relay]), vec![invited]),
+                vec![(bob.id(), endpoints(&[&inbox]))],
+                &|circle, inboxes| {
+                    find("relays");
+                    handed
+                        .lock()
+                        .expect("handed")
+                        .push((circle.to_vec(), inboxes.to_vec()));
+                    Ok(())
+                },
+                &|_| {
+                    find("row");
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap_or_else(|_| panic!("the circle is created"));
+        drop(d);
+
+        assert_eq!(
+            *found.lock().expect("found"),
+            [("relays", 0, false, false), ("row", 0, true, true)],
+            "what each hook found: events offered, the inbox routed, a circle stored"
+        );
+        assert_eq!(
+            *handed.lock().expect("handed"),
+            [(endpoints(&[&relay]), endpoints(&[&inbox]))]
+        );
+        assert_eq!((created.welcomes_sent, created.welcomes_total), (1, 1));
+        assert!(!created.send_owed);
+        assert!(inbox
+            .published()
+            .iter()
+            .any(|event| event.kind == Kind::GiftWrap));
+    }
+
+    /// The pass a receive plane makes, which reads no circle row: MDK tries
+    /// every Welcome it owes, and owes a lookup for one it finds no route
+    /// for.
+    async fn plane_pass(host: &SessionHost, state: &ReceiveState) {
+        let mut d = host.drive().await.expect("a hold");
+        let ran = d.run_due_maintenance(state).await;
+        drop(d);
+        assert!(ran.is_ok());
+    }
+
+    /// Three more rounds of everything that delivers or routes a Welcome: a
+    /// full pass, a lookup of the inboxes MDK asks for, each answered with
+    /// `inbox`, and a receive plane's pass. The inboxes looked up.
+    async fn later_passes(p: &Publishing<'_>, inbox: &ScriptedRelay) -> Vec<String> {
+        let lookup = Inboxes::default();
+        *lookup.answers.lock().expect("answers") = vec![Some(endpoints(&[inbox])); 3];
+        for _ in 0..3 {
+            let mut d = p.host.drive().await.expect("a hold");
+            let _ = p.resume(&mut d).await;
+            drop(d);
+            p.route_welcomes(&lookup)
+                .await
+                .unwrap_or_else(|_| panic!("a drive"));
+            plane_pass(p.host, p.state).await;
+        }
+        lookup.asked.into_inner().expect("asked")
+    }
+
+    /// Whether MDK fails to forget a circle in `party`'s store, and to
+    /// withdraw a Welcome.
+    fn store_fails(party: &Party, forget: bool, withdraw: bool) {
+        let (db, key) = (
+            party.db_path(),
+            StorageConfig::test_sqlcipher_key().expect("the test key"),
+        );
+        set_engine_write_fault_for_test(&db, &key, EngineWrite::ForgetGroup, forget)
+            .expect("the fault is set or cleared");
+        crate::nostr::mls::storage::set_stored_message_write_fault_for_test(&db, &key, withdraw)
+            .expect("the fault is set or cleared");
+    }
+
+    /// What a create left: the circles the runtime and the store hold, the
+    /// invitees a Welcome is on record for, and the Welcomes still owed.
+    fn left_by_create(p: &Publishing<'_>, d: &mut Drive<'_>) -> [Option<usize>; 4] {
+        use cgka_traits::storage::GroupStorage;
+        [
+            d.live_group_ids().map(|held| held.len()).ok(),
+            p.host.store().list_groups().map(|held| held.len()).ok(),
+            d.local(None, |rt| rt.welcome_delivery_outcomes(None, None))
+                .map(|on_record| on_record.len())
+                .ok(),
+            d.local(None, |rt| rt.outstanding_welcome_deliveries())
+                .map(|owed| owed.len())
+                .ok(),
+        ]
+    }
+
+    /// A create its caller refuses at either hook, or MDK refuses to make,
+    /// leaves nothing: no circle, no Welcome owed, nothing sent then or by a
+    /// later pass, no inbox looked up, and the invitee's Welcomes routed
+    /// exactly as they were before it — nowhere, or to the list that was set.
+    /// One whose circle cannot be forgotten leaves the circle, and still
+    /// nothing of the rest; one whose Welcome cannot be withdrawn either
+    /// leaves it owed and its invitee with no route, so that a pass that
+    /// reads no row delivers nothing before a later hold withdraws it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_hook_refusal_forgets_the_group_and_sends_nothing() {
+        for (refused_at, routed_before) in [
+            ("relays", false),
+            ("prepare", false),
+            ("prepare", true),
+            ("row", false),
+            ("row", true),
+            ("forget", false),
+            ("forget", true),
+            ("withdraw", false),
+            ("withdraw", true),
+        ] {
+            let alice = Party::open();
+            let bob = Party::open();
+            let (relay, inbox, earlier) = (
+                ScriptedRelay::start(),
+                ScriptedRelay::start(),
+                ScriptedRelay::start(),
+            );
+            let mut invited = key_package(&bob, &inbox).await;
+            if refused_at == "prepare" {
+                invited.bytes.truncate(8);
+            }
+            let routing = alice.host.routing();
+            // A list that is not the one it is dialled by: put back as set.
+            let before = endpoints(&[&earlier, &earlier]);
+            if routed_before {
+                routing.set_inbox(bob.id(), before.clone());
+            }
+            let (state, rows) = (a_state(), Rows::naming_none());
+            let p = publishing(&alice, &state, &rows);
+            let rows_asked = AtomicUsize::new(0);
+            // The hook that refuses, and whether the circle outlives it and
+            // its Welcome stays owed.
+            let owed = refused_at == "withdraw";
+            let (hook, kept) = match refused_at {
+                "forget" | "withdraw" => ("row", true),
+                other => (other, false),
+            };
+
+            let mut d = alice.host.drive().await.expect("a hold");
+            let refused = p
+                .create_circle(
+                    &mut d,
+                    crate::nostr::mls::host_tests::circle_request(
+                        &endpoints(&[&relay]),
+                        vec![invited],
+                    ),
+                    vec![(bob.id(), endpoints(&[&inbox]))],
+                    &|_, _| {
+                        if refused_at == "relays" {
+                            return Err(CircleError::Mls("relays".to_owned()));
+                        }
+                        Ok(())
+                    },
+                    &|_| {
+                        rows_asked.fetch_add(1, Ordering::Relaxed);
+                        store_fails(&alice, kept, owed);
+                        Err(CircleError::Mls("row".to_owned()))
+                    },
+                )
+                .await;
+            store_fails(&alice, false, false);
+            if refused_at == "prepare" {
+                assert!(
+                    refused.is_err(),
+                    "a circle was made of a KeyPackage cut short"
+                );
+            } else {
+                assert!(
+                    matches!(refused, Err(CircleError::Mls(at)) if at == hook),
+                    "{refused_at}: the refusal is not the hook's"
+                );
+            }
+            assert_eq!(
+                rows_asked.load(Ordering::Relaxed),
+                usize::from(hook == "row"),
+                "{refused_at}"
+            );
+
+            let kept = Some(usize::from(kept));
+            assert_eq!(
+                left_by_create(&p, &mut d),
+                [kept, kept, kept, Some(usize::from(owed))],
+                "{refused_at}: the circles held and stored, the Welcomes on record and owed"
+            );
+            assert!(routing.group_subscriptions().is_empty(), "{refused_at}");
+            drop(d);
+            // Before any hold reads the rows.
+            plane_pass(&alice.host, &state).await;
+
+            assert!(
+                later_passes(&p, &inbox).await.is_empty(),
+                "{refused_at}: an inbox was looked up"
+            );
+            assert_eq!(
+                relay.offers() + inbox.offers() + earlier.offers(),
+                0,
+                "{refused_at}: something was sent"
+            );
+            assert_eq!(
+                routing.forget_inbox(&bob.id()),
+                (routed_before && !owed).then_some(before),
+                "{refused_at}: the invitee's route is not as it was"
+            );
+        }
+    }
+
+    /// A create refused once its invitees were routed leaves one who had no
+    /// route with none, so a Welcome another circle still owes them goes
+    /// again to the relays it was stored with.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refused_create_leaves_another_circles_owed_welcome_to_be_sent() {
+        let moved = Moved::new();
+        let alice = Party::open_beside(moved.clocks(), Beside::default());
+        let bob = Party::open();
+        let (relay, inbox) = (ScriptedRelay::start(), ScriptedRelay::start());
+        let request = |invited| {
+            crate::nostr::mls::host_tests::circle_request(&endpoints(&[&relay]), vec![invited])
+        };
+        let invited = key_package(&bob, &inbox).await;
+        inbox.on_publish(|event| {
+            if event.kind == Kind::GiftWrap {
+                Verdict::HangUp
+            } else {
+                Verdict::Keep
+            }
+        });
+        let first = {
+            let (state, rows) = (a_state(), Rows::default());
+            let p = publishing(&alice, &state, &rows);
+            let mut d = alice.host.drive().await.expect("a hold");
+            let created = p
+                .create_circle(
+                    &mut d,
+                    request(invited),
+                    vec![(bob.id(), endpoints(&[&inbox]))],
+                    &|_, _| Ok(()),
+                    &|_| Ok(()),
+                )
+                .await
+                .unwrap_or_else(|_| panic!("the first circle is created"));
+            drop(d);
+            assert_eq!(created.welcomes_sent, 0, "premise: its Welcome is owed");
+            created.group_id
+        };
+
+        // The inbox route was held in memory only.
+        let alice = alice
+            .closed()
+            .opened_beside(moved.clocks(), Beside::default());
+        inbox.on_publish(|_| Verdict::Keep);
+        let (state, rows) = (a_state(), Rows::default());
+        let p = publishing(&alice, &state, &rows);
+        let again = key_package(&bob, &inbox).await;
+        let mut d = alice.host.drive().await.expect("a hold");
+        let refused = p
+            .create_circle(
+                &mut d,
+                request(again),
+                vec![(bob.id(), endpoints(&[&inbox]))],
+                &|_, _| Ok(()),
+                &|_| Err(CircleError::Mls("row".to_owned())),
+            )
+            .await;
+        drop(d);
+        assert!(refused.is_err(), "premise: the second create is refused");
+
+        for _ in 0..3 {
+            moved.pass();
+            moved.pass();
+            let mut d = alice.host.drive().await.expect("a hold");
+            let _ = p.resume(&mut d).await;
+        }
+        let mut d = alice.host.drive().await.expect("a hold");
+        assert_eq!(
+            welcome_states(&mut d, &first),
+            vec![(bob.id(), WelcomeState::Sent)],
+            "the first circle's Welcome was not sent again"
+        );
+        drop(d);
+        assert_eq!(
+            inbox
+                .published()
+                .iter()
+                .filter(|event| event.kind == Kind::GiftWrap)
+                .count(),
+            1
+        );
+    }
+
+    /// A create that stopped once its row was written, with nothing sent,
+    /// sends its Welcomes from their records in the session after it: the
+    /// first full pass finds the invitee's Welcome owed and unrouted, its
+    /// inbox is looked up, and the pass after that sends it.
+    ///
+    /// Between the hook that writes the row and the send, a create writes
+    /// nothing: what the store holds there is what the first step left.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_create_killed_after_its_row_sends_its_welcomes_at_the_next_drive() {
+        let alice = Party::open();
+        let bob = Party::open();
+        let (relay, inbox) = (ScriptedRelay::start(), ScriptedRelay::start());
+        let invited = key_package(&bob, &inbox).await;
+        alice
+            .host
+            .routing()
+            .set_inbox(bob.id(), endpoints(&[&inbox]));
+        let group = alice
+            .host
+            .drive()
+            .await
+            .expect("a hold")
+            .prepare_create_group(crate::nostr::mls::host_tests::circle_request(
+                &endpoints(&[&relay]),
+                vec![invited],
+            ))
+            .await
+            .unwrap_or_else(|_| panic!("the circle is made"))
+            .group_id;
+        assert_eq!(inbox.offers(), 0, "premise: nothing was sent");
+
+        // The inbox route was held in memory only.
+        let alice = alice.reopened();
+        let (state, rows) = (a_state(), Rows::naming_none());
+        rows.name(&group);
+        let p = publishing(&alice, &state, &rows);
+        let lookup = Inboxes::default();
+        *lookup.answers.lock().expect("answers") = vec![Some(endpoints(&[&inbox]))];
+        let wraps = || {
+            inbox
+                .published()
+                .iter()
+                .filter(|event| event.kind == Kind::GiftWrap)
+                .count()
+        };
+
+        let mut d = alice.host.drive().await.expect("a hold");
+        let _ = p.resume(&mut d).await;
+        assert_eq!(
+            welcome_states(&mut d, &group),
+            vec![(bob.id(), WelcomeState::Pending)],
+            "the Welcome is not owed"
+        );
+        drop(d);
+        assert_eq!(wraps(), 0, "a Welcome went where nothing routed it");
+        p.route_welcomes(&lookup)
+            .await
+            .unwrap_or_else(|_| panic!("a drive"));
+        assert_eq!(
+            *lookup.asked.lock().expect("asked"),
+            vec![bob.hex()],
+            "the invitee's inbox was not looked up"
+        );
+
+        let mut d = alice.host.drive().await.expect("a hold");
+        let _ = p.resume(&mut d).await;
+        assert_eq!(
+            welcome_states(&mut d, &group),
+            vec![(bob.id(), WelcomeState::Sent)]
+        );
+        drop(d);
+        assert_eq!(wraps(), 1, "the Welcome did not reach the inbox");
+    }
+
+    /// A circle made with its Welcome owed and nothing sent: what a create
+    /// leaves when it stops between its two steps. The session after it,
+    /// which routes the invitee's inbox nowhere, the circle, and the relays.
+    async fn made_unsent(bob: &Party) -> (Party, GroupId, ScriptedRelay, ScriptedRelay) {
+        let alice = Party::open();
+        let (relay, inbox) = (ScriptedRelay::start(), ScriptedRelay::start());
+        let invited = key_package(bob, &inbox).await;
+        let group = alice
+            .host
+            .drive()
+            .await
+            .expect("a hold")
+            .prepare_create_group(crate::nostr::mls::host_tests::circle_request(
+                &endpoints(&[&relay]),
+                vec![invited],
+            ))
+            .await
+            .unwrap_or_else(|_| panic!("the circle is made"))
+            .group_id;
+        (alice.reopened(), group, relay, inbox)
+    }
+
+    /// A circle no row names sends its Welcome in no pass: a create that
+    /// stopped before its row was written is told to nobody. The Welcome is
+    /// withdrawn before a pass can deliver it, whether its invitee's inbox
+    /// is routed or MDK owes a lookup for it, and no inbox is looked up.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_circle_no_row_names_sends_no_welcome() {
+        for routed in [true, false] {
+            let bob = Party::open();
+            let (alice, group, relay, inbox) = made_unsent(&bob).await;
+            let (state, rows) = (a_state(), Rows::naming_none());
+            let p = publishing(&alice, &state, &rows);
+            let first = Inboxes::default();
+            *first.answers.lock().expect("answers") = vec![Some(endpoints(&[&inbox]))];
+            if routed {
+                alice
+                    .host
+                    .routing()
+                    .set_inbox(bob.id(), endpoints(&[&inbox]));
+            } else {
+                // The lookup comes before any full pass.
+                plane_pass(&alice.host, &state).await;
+                p.route_welcomes(&first)
+                    .await
+                    .unwrap_or_else(|_| panic!("a drive"));
+            }
+
+            let mut asked = later_passes(&p, &inbox).await;
+            asked.extend(first.asked.into_inner().expect("asked"));
+            assert!(asked.is_empty(), "{routed}: an inbox was looked up");
+            assert_eq!(
+                relay.offers() + inbox.offers(),
+                0,
+                "{routed}: something was sent"
+            );
+            let mut d = alice.host.drive().await.expect("a hold");
+            let told = welcome_states(&mut d, &group);
+            drop(d);
+            assert_eq!(
+                told,
+                vec![(bob.id(), WelcomeState::NotDeliverable)],
+                "{routed}"
+            );
+        }
+    }
+
+    /// A Welcome no row names that cannot be withdrawn is delivered by no
+    /// pass meanwhile: the pass reads as failed and runs no maintenance, and
+    /// the next that can withdraws it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_welcome_no_row_names_that_cannot_be_withdrawn_is_not_delivered() {
+        use crate::nostr::mls::storage::set_stored_message_write_fault_for_test;
+
+        let bob = Party::open();
+        let (alice, group, _relay, inbox) = made_unsent(&bob).await;
+        alice
+            .host
+            .routing()
+            .set_inbox(bob.id(), endpoints(&[&inbox]));
+        let (state, rows) = (a_state(), Rows::naming_none());
+        let p = publishing(&alice, &state, &rows);
+        let (db, key) = (
+            alice.db_path(),
+            StorageConfig::test_sqlcipher_key().expect("the test key"),
+        );
+        let withdrawal_fails = |on: bool| {
+            set_stored_message_write_fault_for_test(&db, &key, on)
+                .expect("the fault is set or cleared");
+        };
+
+        let mut d = alice.host.drive().await.expect("a hold");
+        withdrawal_fails(true);
+        let passed = p.resume(&mut d).await;
+        assert!(passed.errored, "the pass reads as made");
+        assert_eq!(
+            welcome_states(&mut d, &group),
+            vec![(bob.id(), WelcomeState::Pending)],
+            "premise: the Welcome was not withdrawn"
+        );
+        withdrawal_fails(false);
+        assert_eq!(inbox.offers(), 0, "the Welcome was delivered");
+
+        let _ = p.resume(&mut d).await;
+        assert_eq!(
+            welcome_states(&mut d, &group),
+            vec![(bob.id(), WelcomeState::NotDeliverable)]
+        );
+        drop(d);
+        assert_eq!(inbox.offers(), 0);
+    }
+
+    /// While the circle rows cannot be read a Welcome is neither delivered
+    /// nor withdrawn, and no inbox is looked up for it; once they can be,
+    /// the one a row names is routed and sent.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_welcome_waits_while_the_circle_rows_cannot_be_read() {
+        let bob = Party::open();
+        let (alice, group, _relay, inbox) = made_unsent(&bob).await;
+        let (state, rows) = (a_state(), Rows::naming_none());
+        rows.name(&group);
+        rows.claim(None);
+        let p = publishing(&alice, &state, &rows);
+        let lookup = Inboxes::default();
+        *lookup.answers.lock().expect("answers") = vec![Some(endpoints(&[&inbox])); 3];
+
+        // MDK owes a lookup of the invitee's inbox, which finds it nowhere.
+        plane_pass(&alice.host, &state).await;
+        p.route_welcomes(&lookup)
+            .await
+            .unwrap_or_else(|_| panic!("a drive"));
+        assert!(
+            lookup.asked.lock().expect("asked").is_empty(),
+            "an inbox was looked up"
+        );
+        alice
+            .host
+            .routing()
+            .set_inbox(bob.id(), endpoints(&[&inbox]));
+        for _ in 0..2 {
+            let mut d = alice.host.drive().await.expect("a hold");
+            let passed = p.resume(&mut d).await;
+            let told = welcome_states(&mut d, &group);
+            drop(d);
+            assert!(passed.errored, "the pass reads as made");
+            assert_eq!(told, vec![(bob.id(), WelcomeState::Pending)]);
+        }
+        assert_eq!(
+            inbox.offers(),
+            0,
+            "a Welcome left while its rows were unread"
+        );
+
+        let _ = alice.host.routing().forget_inbox(&bob.id());
+        rows.claim(Some(&[]));
+        p.route_welcomes(&lookup)
+            .await
+            .unwrap_or_else(|_| panic!("a drive"));
+        assert_eq!(*lookup.asked.lock().expect("asked"), vec![bob.hex()]);
+        let mut d = alice.host.drive().await.expect("a hold");
+        let passed = p.resume(&mut d).await;
+        let told = welcome_states(&mut d, &group);
+        drop(d);
+        assert!(!passed.errored);
+        assert_eq!(
+            told,
+            vec![(bob.id(), WelcomeState::Sent)],
+            "the Welcome was not sent once its rows were read"
+        );
+    }
+
+    /// While a Welcome is owed and the circle rows cannot say whether a row
+    /// names its circle, nothing sets an invitee's inbox route: a create and
+    /// an invite are refused with nothing asked of MDK, and a re-invite is
+    /// not looked up.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn no_inbox_is_routed_while_the_rows_cannot_say_whose_circle_a_welcome_owed_is_of() {
+        let (bob, carol) = (Party::open(), Party::open());
+        let (alice, owing, relay, inbox) = made_unsent(&bob).await;
+        // A routing id of its own: the two circles are one account's.
+        let group = found_at(&alice, [0x22; 32], &[&relay], vec![]).await;
+        let (state, rows) = (a_state(), Rows::default());
+        let p = publishing(&alice, &state, &rows);
+        let package = || key_package(&carol, &inbox);
+        owe_reinvite(
+            &alice,
+            &group,
+            2,
+            package().await,
+            cgka_traits::storage::ReinviteRetry::default(),
+        )
+        .await;
+        let lookup = Lookup::default();
+        let hooks = AtomicUsize::new(0);
+        let hooked = || {
+            hooks.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        };
+        rows.claim(None);
+
+        let mut d = alice.host.drive().await.expect("a hold");
+        let created = p
+            .create_circle(
+                &mut d,
+                crate::nostr::mls::host_tests::circle_request(
+                    &endpoints(&[&relay]),
+                    vec![package().await],
+                ),
+                vec![(carol.id(), endpoints(&[&inbox]))],
+                &|_, _| hooked(),
+                &|_| hooked(),
+            )
+            .await;
+        assert!(matches!(created, Err(CircleError::EngineHeld)));
+        assert_eq!(hooks.load(Ordering::Relaxed), 0, "a hook was called");
+        let invited = p
+            .add_members(
+                &mut d,
+                &group,
+                vec![(carol.id(), package().await, endpoints(&[&inbox]))],
+            )
+            .await;
+        assert!(matches!(invited, Err(CircleError::EngineHeld)));
+        assert!(
+            d.live_group_ids().is_ok_and(|held| held.len() == 2),
+            "a circle was made"
+        );
+        assert!(!listed(&d, &group, &carol.id()), "the invite was made");
+        drop(d);
+        let owed = p
+            .reinvite(&lookup, 1_000_000)
+            .await
+            .unwrap_or_else(|_| panic!("a drive"));
+        assert!(owed.is_empty(), "a re-invite was tried");
+        assert_eq!(lookup.asked.load(Ordering::Acquire), 0);
+
+        assert!(
+            alice.host.routing().inbox_target(&carol.id()).is_err(),
+            "an inbox was routed"
+        );
+        assert_eq!(inbox.offers(), 0, "something was sent");
+        let mut d = alice.host.drive().await.expect("a hold");
+        assert_eq!(
+            welcome_states(&mut d, &owing),
+            vec![(bob.id(), WelcomeState::Pending)],
+            "the Welcome owed was withdrawn or sent"
+        );
+    }
+
+    /// Whatever sets an invitee's inbox route first withdraws the Welcomes
+    /// of circles no row names: a create, an invite and a re-invite that
+    /// name the invitee of one leave it withdrawn before their own is
+    /// routed, so the maintenance of no later hold delivers it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_welcome_no_row_names_is_withdrawn_before_its_invitee_is_routed_again() {
+        for routed_by in ["create", "invite", "re-invite"] {
+            let carol = Party::open();
+            let (alice, unnamed, relay, inbox) = made_unsent(&carol).await;
+            let group = found_at(&alice, [0x22; 32], &[&relay], vec![]).await;
+            let (state, rows) = (a_state(), Rows::naming_none());
+            rows.name(&group);
+            let p = publishing(&alice, &state, &rows);
+            let package = || key_package(&carol, &inbox);
+            let to_carol = || vec![(carol.id(), endpoints(&[&inbox]))];
+
+            match routed_by {
+                "create" => {
+                    let mut d = alice.host.drive().await.expect("a hold");
+                    let created = p
+                        .create_circle(
+                            &mut d,
+                            crate::nostr::mls::host_tests::circle_request_at(
+                                [0x33; 32],
+                                &endpoints(&[&relay]),
+                                vec![package().await],
+                            ),
+                            to_carol(),
+                            &|_, _| Ok(()),
+                            &|made| {
+                                rows.name(made);
+                                Ok(())
+                            },
+                        )
+                        .await
+                        .unwrap_or_else(|_| panic!("the circle is created"));
+                    drop(d);
+                    assert_eq!(created.welcomes_sent, 1);
+                }
+                "invite" => {
+                    let mut d = alice.host.drive().await.expect("a hold");
+                    let invited = p
+                        .add_members(
+                            &mut d,
+                            &group,
+                            vec![(carol.id(), package().await, endpoints(&[&inbox]))],
+                        )
+                        .await
+                        .unwrap_or_else(|_| panic!("the invite is asked"));
+                    drop(d);
+                    assert_eq!(invited.status, EvolutionStatus::Confirmed);
+                }
+                _ => {
+                    owe_reinvite(
+                        &alice,
+                        &group,
+                        2,
+                        package().await,
+                        cgka_traits::storage::ReinviteRetry::default(),
+                    )
+                    .await;
+                    let lookup = Lookup::default();
+                    *lookup.answers.lock().expect("answers") =
+                        vec![Some((package().await, endpoints(&[&inbox])))];
+                    let owed = p
+                        .reinvite(&lookup, 1_000_000)
+                        .await
+                        .unwrap_or_else(|_| panic!("a drive"));
+                    assert_eq!(results(owed), vec![ReinviteResult::Reissued]);
+                }
+            }
+
+            let mut d = alice.host.drive().await.expect("a hold");
+            let told = welcome_states(&mut d, &unnamed);
+            drop(d);
+            assert_eq!(
+                told,
+                vec![(carol.id(), WelcomeState::NotDeliverable)],
+                "{routed_by}: the Welcome no row names is still owed"
+            );
+            for _ in 0..2 {
+                plane_pass(&alice.host, &state).await;
+            }
+            assert!(
+                inbox
+                    .published()
+                    .iter()
+                    .filter(|event| event.kind == Kind::GiftWrap)
+                    .count()
+                    <= 1,
+                "{routed_by}: a Welcome beside its own reached the inbox"
+            );
+        }
+    }
+
+    /// An inbox lookup that, once asked, waits to be let go on.
+    struct GatedInbox {
+        asked: tokio::sync::Notify,
+        go_on: tokio::sync::Notify,
+        found: Vec<TransportEndpoint>,
+    }
+
+    impl InboxLookup for GatedInbox {
+        fn inbox<'a>(
+            &'a self,
+            _recipient: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Option<Vec<TransportEndpoint>>> + Send + 'a>> {
+            Box::pin(async move {
+                self.asked.notify_one();
+                self.go_on.notified().await;
+                Some(self.found.clone())
+            })
+        }
+    }
+
+    /// A route a lookup found is installed only once every Welcome owed is
+    /// of a circle a row names: a create refused while the inbox was being
+    /// looked up, whose circle could be neither forgotten nor its Welcome
+    /// withdrawn, has that Welcome withdrawn first, and the invitee is sent
+    /// only the Welcome of the circle the row names.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_welcome_left_owed_during_a_lookup_is_withdrawn_before_the_route_found_is_set() {
+        use cgka_traits::storage::GroupStorage;
+
+        let bob = Party::open();
+        let (alice, named, relay, inbox) = made_unsent(&bob).await;
+        let (state, rows) = (a_state(), Rows::naming_none());
+        rows.name(&named);
+        let p = publishing(&alice, &state, &rows);
+        // MDK owes a lookup of the invitee's inbox.
+        plane_pass(&alice.host, &state).await;
+
+        let lookup = GatedInbox {
+            asked: tokio::sync::Notify::new(),
+            go_on: tokio::sync::Notify::new(),
+            found: endpoints(&[&inbox]),
+        };
+        let invited = key_package(&bob, &inbox).await;
+        let refused_meanwhile = async {
+            lookup.asked.notified().await;
+            let mut d = alice.host.drive().await.expect("a hold");
+            let refused = p
+                .create_circle(
+                    &mut d,
+                    crate::nostr::mls::host_tests::circle_request_at(
+                        [0x33; 32],
+                        &endpoints(&[&relay]),
+                        vec![invited],
+                    ),
+                    vec![(bob.id(), endpoints(&[&inbox]))],
+                    &|_, _| Ok(()),
+                    &|_| {
+                        store_fails(&alice, true, true);
+                        Err(CircleError::Mls("row".to_owned()))
+                    },
+                )
+                .await;
+            store_fails(&alice, false, false);
+            let left = left_by_create(&p, &mut d);
+            drop(d);
+            assert!(refused.is_err());
+            assert_eq!(
+                left,
+                [Some(2); 4],
+                "premise: both circles stand, each with its Welcome owed"
+            );
+            lookup.go_on.notify_one();
+        };
+        let (looked_up, ()) = tokio::join!(p.route_welcomes(&lookup), refused_meanwhile);
+        assert!(looked_up.is_ok());
+        for _ in 0..2 {
+            plane_pass(&alice.host, &state).await;
+        }
+
+        let unnamed = alice
+            .host
+            .store()
+            .list_groups()
+            .unwrap_or_else(|_| panic!("the circles are listed"))
+            .into_iter()
+            .find(|group| *group != named)
+            .expect("the circle that was not forgotten");
+        let mut d = alice.host.drive().await.expect("a hold");
+        let told = [&named, &unnamed].map(|group| welcome_states(&mut d, group));
+        drop(d);
+        assert_eq!(
+            told,
+            [
+                vec![(bob.id(), WelcomeState::Sent)],
+                vec![(bob.id(), WelcomeState::NotDeliverable)]
+            ],
+            "the Welcome of the circle a row names, and of the one none does"
+        );
+        assert_eq!(
+            inbox
+                .published()
+                .iter()
+                .filter(|event| event.kind == Kind::GiftWrap)
+                .count(),
+            1,
+            "the gift wraps the invitee's inbox took"
+        );
+    }
+
+    /// Once its row is written a create is never told as refused: a send MDK
+    /// refuses is told as owed, the circle stands, and a later drive sends
+    /// its Welcome.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_send_refused_once_the_row_is_written_is_owed_and_the_circle_stands() {
+        let alice = Party::open();
+        let bob = Party::open();
+        let (relay, inbox) = (ScriptedRelay::start(), ScriptedRelay::start());
+        let invited = key_package(&bob, &inbox).await;
+        let (state, rows) = (a_state(), Rows::naming_none());
+        let p = publishing(&alice, &state, &rows);
+        let (db, key) = (
+            alice.db_path(),
+            StorageConfig::test_sqlcipher_key().expect("the test key"),
+        );
+        let send_fails = |on: bool| {
+            set_table_read_fault_for_test(&db, &key, "cgka_transport_fanout", on)
+                .expect("the fault is set or cleared");
+        };
+        let wraps = || {
+            inbox
+                .published()
+                .iter()
+                .filter(|event| event.kind == Kind::GiftWrap)
+                .count()
+        };
+
+        let mut d = alice.host.drive().await.expect("a hold");
+        let created = p
+            .create_circle(
+                &mut d,
+                crate::nostr::mls::host_tests::circle_request(&endpoints(&[&relay]), vec![invited]),
+                vec![(bob.id(), endpoints(&[&inbox]))],
+                &|_, _| Ok(()),
+                &|group| {
+                    rows.name(group);
+                    send_fails(true);
+                    Ok(())
+                },
+            )
+            .await;
+        send_fails(false);
+        let Ok(created) = created else {
+            panic!("a circle whose row is written was told as refused");
+        };
+        assert!(created.send_owed, "premise: MDK refused the send");
+        assert_eq!((created.welcomes_sent, created.welcomes_total), (0, 1));
+        assert_eq!(created.unsent_recipients, vec![bob.id()]);
+        assert!(d
+            .live_group_ids()
+            .is_ok_and(|held| held == [created.group_id.clone()]));
+        assert_eq!(wraps(), 0);
+
+        for _ in 0..3 {
+            let _ = p.resume(&mut d).await;
+        }
+        assert_eq!(
+            welcome_states(&mut d, &created.group_id),
+            vec![(bob.id(), WelcomeState::Sent)]
+        );
+        drop(d);
+        assert_eq!(wraps(), 1, "the Welcome did not reach the inbox");
+    }
+
+    /// Rows that override nothing answer `names` from their claims: a circle
+    /// a row holds is named, another is not, and unread claims say neither.
+    #[test]
+    fn rows_name_a_circle_by_their_claims_and_say_neither_when_unread() {
+        struct ClaimsOnly(Result<Vec<RoutingClaim>, RowsUnread>);
+        impl CircleRows for ClaimsOnly {
+            fn persist(&self, _events: &[GroupEvent]) -> Vec<LocationMessageResult> {
+                Vec::new()
+            }
+            fn leave_asked_at(&self, _group: &GroupId) -> Result<Option<u64>, RowsUnread> {
+                Ok(None)
+            }
+            fn mark_leave(&self, _group: &GroupId, _at_ms: u64) -> Result<(), RowsUnread> {
+                Ok(())
+            }
+            fn end_leave(&self, _group: &GroupId) -> Result<(), RowsUnread> {
+                Ok(())
+            }
+            fn routing_claims(&self) -> Result<Vec<RoutingClaim>, RowsUnread> {
+                match &self.0 {
+                    Ok(claims) => Ok(claims.clone()),
+                    Err(RowsUnread) => Err(RowsUnread),
+                }
+            }
+        }
+        let (held, other) = (GroupId::new(vec![1; 32]), GroupId::new(vec![2; 32]));
+        let rows = ClaimsOnly(Ok(vec![RoutingClaim {
+            group_id: held.clone(),
+            routing_id: [9; 32],
+        }]));
+        assert!(matches!(rows.names(&held), Ok(true)));
+        assert!(matches!(rows.names(&other), Ok(false)));
+        assert!(matches!(
+            ClaimsOnly(Err(RowsUnread)).names(&held),
+            Err(RowsUnread)
+        ));
     }
 
     // ── Routes ───────────────────────────────────────────────────────────────
@@ -6113,9 +7269,10 @@ mod tests {
         }
     }
 
-    /// A Welcome is wanted while its circle is held and not ended on this
-    /// device and lists its invitee; it cannot be judged while the record
-    /// cannot be read or a commit of this device's is staged unpublished.
+    /// A Welcome is wanted while a circle row names its circle, the circle
+    /// is held and not ended on this device and lists its invitee; it cannot
+    /// be judged while the rows or the record cannot be read or a commit of
+    /// this device's is staged unpublished.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_welcome_is_wanted_only_while_its_circle_lists_its_invitee() {
         let alice = Party::open();
@@ -6129,9 +7286,18 @@ mod tests {
             .group_record(&group)
             .unwrap_or_else(|_| panic!("the record is read"));
         let stable = d.epoch_state(&group);
-        let wanted = |record: Result<MlsGroup, AccountError>, state: Option<&EpochState>| {
-            welcome_still_wanted(&record, state, &bob.id())
+        let judged = |named, record: Result<MlsGroup, AccountError>, state: Option<&EpochState>| {
+            welcome_still_wanted(named, &record, state, &bob.id())
         };
+        let wanted = |record, state| judged(Some(true), record, state);
+        let not_held = || AccountError::Engine(EngineError::Storage(StorageError::NotFound));
+        let quarantined = || AccountError::Engine(EngineError::UnknownGroup(group.clone()));
+        for record in [Ok(record.clone()), Err(not_held()), Err(quarantined())] {
+            assert_eq!(judged(Some(false), record, stable.as_ref()), Some(false));
+        }
+        assert_eq!(judged(None, Ok(record.clone()), stable.as_ref()), None);
+        assert_eq!(judged(None, Err(not_held()), None), Some(false));
+        assert_eq!(judged(None, Err(quarantined()), None), None);
         let mut unlisted = record.clone();
         unlisted.members.retain(|member| member.id != bob.id());
         let mut removed = record.clone();
@@ -6140,10 +7306,8 @@ mod tests {
         assert_eq!(wanted(Ok(record.clone()), stable.as_ref()), Some(true));
         assert_eq!(wanted(Ok(unlisted.clone()), stable.as_ref()), Some(false));
         assert_eq!(wanted(Ok(removed), stable.as_ref()), Some(false));
-        let not_held = AccountError::Engine(EngineError::Storage(StorageError::NotFound));
-        assert_eq!(wanted(Err(not_held), None), Some(false));
-        let quarantined = AccountError::Engine(EngineError::UnknownGroup(group.clone()));
-        assert_eq!(wanted(Err(quarantined), None), None);
+        assert_eq!(wanted(Err(not_held()), None), Some(false));
+        assert_eq!(wanted(Err(quarantined()), None), None);
 
         relay.on_publish(|_| Verdict::HangUp);
         let staged = p
@@ -6296,7 +7460,7 @@ mod tests {
     ) {
         use cgka_traits::storage::{OutboundIntentStorage, OwnCommitBaseline};
 
-        let _held = party.host.reading().await;
+        let _held = party.host.reading().await.expect("a runtime");
         party
             .host
             .store()

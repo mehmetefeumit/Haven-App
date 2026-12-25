@@ -1256,7 +1256,7 @@ pub(crate) async fn cursor_verdict(
         // then passes.
         IngestOutcome::Buffered { group_id, epoch }
             if matches!(
-                host.reading().await.epoch_state(group_id),
+                host.reading().await.ok().and_then(|rt| rt.epoch_state(group_id)),
                 Some(EpochState::Stable { epoch: now }) if now > *epoch
             ) =>
         {
@@ -1951,7 +1951,11 @@ impl Refetch<'_> {
             if chunk.is_empty() || !self.plane.take_refetch_req(self.group_id) {
                 break;
             }
-            let epoch_asked_in = host.reading().await.epoch_state(self.group_id);
+            let epoch_asked_in = host
+                .reading()
+                .await
+                .ok()
+                .and_then(|rt| rt.epoch_state(self.group_id));
             let outcomes = fetch_ids(self.plane.relays, &chunk, None, self.relays).await;
             let every_relay_answered = !self.relays.is_empty()
                 && outcomes.len() == self.relays.len()
@@ -1993,7 +1997,12 @@ impl Refetch<'_> {
             // An id the engine refused before a later event of the same
             // answer moved the circle's epoch is due at once, as every owed
             // id is at a new epoch: it earns no wait here.
-            if host.reading().await.epoch_state(self.group_id) != epoch_asked_in {
+            let epoch_now = host
+                .reading()
+                .await
+                .ok()
+                .and_then(|rt| rt.epoch_state(self.group_id));
+            if epoch_now != epoch_asked_in {
                 continue;
             }
             let still_owed: Vec<_> = chunk
@@ -4304,6 +4313,7 @@ mod tests {
             .host()
             .reading()
             .await
+            .expect("a runtime")
             .self_id()
             .as_slice()
             .try_into()
@@ -4333,6 +4343,7 @@ mod tests {
                         .host()
                         .reading()
                         .await
+                        .expect("a runtime")
                         .epoch_state(&fx.mls_group_id),
                     Some(crate::nostr::mls::types::EpochState::Stable { .. })
                 )

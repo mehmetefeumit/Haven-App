@@ -1106,6 +1106,7 @@ const WELCOME_LIFE_SECS: u64 = 95 * 3_600;
 /// The transport the runtime publishes through.
 ///
 /// **No `Debug`**: it holds the publish client.
+#[derive(Clone)]
 pub struct HavenAdapter {
     relay: Arc<OneRelay>,
     gate: Arc<PublishGate>,
@@ -1618,6 +1619,13 @@ impl HavenRouting {
     /// Sets the inbox relays a Welcome for `member` is sent to.
     pub fn set_inbox(&self, member: MemberId, relays: Vec<TransportEndpoint>) {
         self.write().inboxes.insert(member, relays);
+    }
+
+    /// Forgets the inbox relays set for `member`, and returns them as they
+    /// were set: a member with none is told apart from one set an empty list.
+    #[must_use]
+    pub fn forget_inbox(&self, member: &MemberId) -> Option<Vec<TransportEndpoint>> {
+        self.write().inboxes.remove(member)
     }
 
     /// Sets the account's own inbox and `KeyPackage` relays.

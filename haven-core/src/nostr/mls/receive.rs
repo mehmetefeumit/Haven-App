@@ -4741,6 +4741,7 @@ mod tests {
             bob.host
                 .reading()
                 .await
+                .expect("a runtime")
                 .group_record(&copy.group)
                 .is_ok_and(|group| group.removed),
             "premise: Bob's copy reads removed"
