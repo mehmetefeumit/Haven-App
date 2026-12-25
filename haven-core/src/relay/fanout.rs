@@ -606,6 +606,11 @@ pub struct ResumeOutcome {
     pub withdrawn: Vec<SupersededIntentKind>,
     /// How long until MDK next has something to send, for any circle.
     pub retry_after_ms: Option<u64>,
+    /// After a full pass that ran its maintenance, how long until that next
+    /// has work ([`Drive::maintenance_wait_ms`]), 0 when work came due while
+    /// the pass ran: a time to drive again by, never a reason to hold a
+    /// drive back.
+    pub maintenance_after_ms: Option<u64>,
     /// Whether a runtime call of the pass failed. What it had done stands.
     pub errored: bool,
     /// Whether the pass stopped early, its background hold cut short: what
@@ -2268,6 +2273,11 @@ impl Publishing<'_> {
                 pass.errored = true;
             }
         }
+        // Only of a pass that ran: one the Welcomes refused is no run, and
+        // what it left owed would read as due now at every drive.
+        let maintenance_after_ms = (full && all_named)
+            .then(|| d.maintenance_wait_ms(self.state))
+            .flatten();
         let retry_after_ms = circles
             .iter()
             .filter_map(|group| Self::retry_after_ms(d, group))
@@ -2276,6 +2286,7 @@ impl Publishing<'_> {
             replayed: pass.replayed,
             withdrawn: pass.withdrawn,
             retry_after_ms,
+            maintenance_after_ms,
             errored: pass.errored,
             cut_short,
             clock_rejected: gate.take_tally().clock,
@@ -5132,6 +5143,288 @@ mod tests {
             "not told as a replacement no Welcome consumed"
         );
         assert!(told().is_none(), "told twice");
+    }
+
+    /// A circle of `party` on a relay of its own, routed by `rank`, caught
+    /// up in this session and owing a self-update past its quiet window and
+    /// its jitter: of two, MDK's pass reaches the lower `rank` first.
+    async fn owing_a_self_update(party: &Party, rank: u8) -> (GroupId, ScriptedRelay) {
+        use cgka_traits::maintenance::MaintenancePhase;
+        use cgka_traits::storage::MaintenanceStorage;
+
+        let relay = ScriptedRelay::start();
+        let group = found_at(party, [rank; 32], &[&relay], vec![]).await;
+        party.host.mark_caught_up(&group);
+        let mut d = party.host.drive().await.expect("a hold");
+        let asked = d.local(Some(&group), |rt| rt.schedule_manual_self_update(&group));
+        drop(d);
+        assert!(asked.is_ok(), "premise: the self-update is owed");
+        let store = party.host.store();
+        let owed = store
+            .list_maintenance_obligations_for_group(&group)
+            .expect("listed");
+        assert_eq!(owed.len(), 1, "premise: one obligation");
+        for mut obligation in owed {
+            obligation.phase = MaintenancePhase::Jitter;
+            obligation.not_before = Some(cgka_traits::Timestamp(u64::from(rank)));
+            store
+                .put_maintenance_obligation(&obligation)
+                .expect("planted");
+        }
+        (group, relay)
+    }
+
+    async fn full_resume(p: &Publishing<'_>) -> ResumeOutcome {
+        let mut d = p.host.drive().await.expect("a hold");
+        p.resume(&mut d).await
+    }
+
+    /// A full drive that leaves a circle waiting its turn for a self-update
+    /// names the wait its maintenance has for it, which is the host's own,
+    /// apart from the relays' wait, which stays what it was: a caller that
+    /// drives again by then makes that self-update, and one that drives
+    /// sooner does not.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_full_drive_names_when_the_next_circles_self_update_is_made() {
+        let uptime = Arc::new(HandUptime::default());
+        let clocks = Clocks {
+            uptime: uptime.clone(),
+            ..Clocks::default()
+        };
+        let alice = Party::open_beside(clocks, Beside::default());
+        let relays = [
+            owing_a_self_update(&alice, 0).await.1,
+            owing_a_self_update(&alice, 1).await.1,
+        ];
+        let made = || relays.each_ref().map(commits_on);
+        let (state, rows) = (a_state(), Rows::default());
+        let p = publishing(&alice, &state, &rows);
+
+        let first = full_resume(&p).await;
+        assert_eq!(made(), [1, 0], "premise: one was made and one waits");
+        assert_eq!(first.retry_after_ms, None, "no relay is owed anything");
+        let wait = first.maintenance_after_ms.expect("no wait is named");
+        assert!(wait > 0, "a wait of nothing, which a caller would spin on");
+        assert_eq!(alice.host.maintenance_wait_ms(&state).await, Some(wait));
+
+        uptime.advance(std::time::Duration::from_millis(wait - 1));
+        let early = full_resume(&p).await;
+        assert_eq!(made(), [1, 0], "made before the wait named had passed");
+        assert_eq!(
+            (early.retry_after_ms, early.maintenance_after_ms),
+            (None, Some(1))
+        );
+        uptime.advance(std::time::Duration::from_millis(1));
+        let _ = full_resume(&p).await;
+        assert_eq!(made(), [1, 1], "not made by the drive the wait named");
+    }
+
+    /// Wall time that moves only when a test moves it, in milliseconds.
+    struct HandWall(std::sync::atomic::AtomicU64);
+
+    impl cgka_traits::WallClock for HandWall {
+        fn now(&self) -> cgka_traits::Timestamp {
+            cgka_traits::Timestamp(self.now_ms() / 1_000)
+        }
+
+        fn now_ms(&self) -> u64 {
+            self.0.load(Ordering::Acquire)
+        }
+    }
+
+    /// A party whose wall time and uptime move only by hand.
+    fn on_hand_clocks() -> (Party, Arc<HandWall>, Arc<HandUptime>) {
+        let now_ms = cgka_traits::WallClock::now(&SystemWallClock).0 * 1_000;
+        let wall = Arc::new(HandWall(now_ms.into()));
+        let uptime = Arc::new(HandUptime::default());
+        let clocks = Clocks {
+            wall: wall.clone(),
+            uptime: uptime.clone(),
+            convergence: None,
+        };
+        let party = Party::open_beside(clocks, Beside::default());
+        (party, wall, uptime)
+    }
+
+    /// A full drive names its two waits apart, neither bounding the other:
+    /// the relay's a commit is owed to, and its maintenance's, whichever is
+    /// the sooner. A drive that runs no maintenance names the relay's alone.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_full_drive_names_a_relays_wait_and_its_maintenances_apart() {
+        let (alice, wall, uptime) = on_hand_clocks();
+        let (group, relay) = owing_a_self_update(&alice, 0).await;
+        relay.on_publish(|_| Verdict::HangUp);
+        let (state, rows) = (a_state(), Rows::default());
+        let p = publishing(&alice, &state, &rows);
+
+        let mut d = alice.host.drive().await.expect("a hold");
+        let first = p.resume(&mut d).await;
+        let relays = Publishing::retry_after_ms(&mut d, &group);
+        drop(d);
+        let relays = relays.expect("premise: the relay is owed the commit again");
+        assert_eq!(first.retry_after_ms, Some(relays));
+        let maintenances = alice.host.maintenance_wait_ms(&state).await;
+        assert!(
+            maintenances.is_some_and(|wait| 0 < wait && wait < relays - 1_000),
+            "premise: the maintenance's wait is the sooner"
+        );
+        assert_eq!(first.maintenance_after_ms, maintenances);
+
+        let mut d = finish_only(&alice).await;
+        let narrow = p.resume(&mut d).await;
+        drop(d);
+        assert_eq!(
+            (narrow.retry_after_ms, narrow.maintenance_after_ms),
+            (Some(relays), None)
+        );
+
+        let by = relays - 1_000;
+        wall.0.fetch_add(by, Ordering::AcqRel);
+        uptime.advance(std::time::Duration::from_millis(by));
+        let later = full_resume(&p).await;
+        assert_eq!(
+            relay.offers(),
+            1,
+            "premise: the relay is not asked again yet"
+        );
+        assert_eq!(later.retry_after_ms, Some(1_000));
+        let maintenances = alice.host.maintenance_wait_ms(&state).await;
+        assert!(
+            maintenances.is_some_and(|wait| wait > 1_000),
+            "premise: the relay's wait is the sooner"
+        );
+        assert_eq!(later.maintenance_after_ms, maintenances);
+    }
+
+    /// A full drive whose pass outlasted MDK's spacing and left its work owed
+    /// names a wait of nothing, that work being due again, and the drive made
+    /// at once after it names a wait: a caller that drives when told does
+    /// not spin.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_full_drive_that_outlasted_the_spacing_names_a_wait_of_nothing_once() {
+        let (alice, wall, uptime) = on_hand_clocks();
+        let (_group, relay) = owing_a_self_update(&alice, 0).await;
+        relay.on_publish(move |_| {
+            wall.0.fetch_add(20_000, Ordering::AcqRel);
+            uptime.advance(std::time::Duration::from_secs(20));
+            Verdict::HangUp
+        });
+        let (state, rows) = (a_state(), Rows::default());
+        let p = publishing(&alice, &state, &rows);
+
+        let slow = full_resume(&p).await;
+        assert_eq!(relay.offers(), 1, "premise: the commit was offered");
+        assert_eq!(slow.maintenance_after_ms, Some(0));
+
+        let next = full_resume(&p).await;
+        assert_eq!(relay.offers(), 1, "premise: nothing was sent again");
+        assert!(
+            next.maintenance_after_ms.is_some_and(|wait| wait > 0),
+            "a wait of nothing again, which a caller would spin on"
+        );
+    }
+
+    /// A full drive whose maintenance ran and failed still names its wait,
+    /// which is the host's own.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_full_drive_whose_maintenance_failed_still_names_its_wait() {
+        let (alice, _wall, _uptime) = on_hand_clocks();
+        let _relay = owing_a_self_update(&alice, 0).await.1;
+        let (state, rows) = (a_state(), Rows::default());
+        let p = publishing(&alice, &state, &rows);
+        let key = StorageConfig::test_sqlcipher_key().expect("the test key");
+        let fault = |on: bool| {
+            set_table_read_fault_for_test(&alice.db_path(), &key, "cgka_outbound_fanout", on)
+                .expect("the fault is set or cleared");
+        };
+
+        fault(true);
+        let failed = full_resume(&p).await;
+        fault(false);
+        assert!(failed.errored, "premise: the pass failed");
+        let wait = alice.host.maintenance_wait_ms(&state).await;
+        assert!(wait.is_some(), "premise: the maintenance has a wait");
+        assert_eq!(failed.maintenance_after_ms, wait);
+    }
+
+    /// A drive that runs no maintenance names no wait for it, though the
+    /// maintenance has work: one that may make no change, and one its latch
+    /// cut short.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_drive_that_runs_no_maintenance_names_no_wait_for_it() {
+        let alice = Party::open();
+        let _relays = [
+            owing_a_self_update(&alice, 0).await.1,
+            owing_a_self_update(&alice, 1).await.1,
+        ];
+        let (state, rows) = (a_state(), Rows::default());
+        let p = publishing(&alice, &state, &rows);
+        assert_eq!(
+            alice.host.maintenance_wait_ms(&state).await,
+            Some(0),
+            "premise: the maintenance has work"
+        );
+
+        let mut d = finish_only(&alice).await;
+        let narrow = p.resume(&mut d).await;
+        drop(d);
+        assert_eq!(
+            (narrow.maintenance_after_ms, narrow.cut_short),
+            (None, false)
+        );
+
+        let mut d = alice
+            .host
+            .drive_background(BackgroundSends {
+                permitted: true,
+                window: None,
+                epoch: alice.latch.epoch(),
+            })
+            .await
+            .unwrap_or_else(|_| panic!("a hold"));
+        alice.latch.end();
+        let cut = p.resume(&mut d).await;
+        drop(d);
+        assert_eq!((cut.maintenance_after_ms, cut.cut_short), (None, true));
+    }
+
+    /// A full drive whose maintenance the Welcomes owed refused ran no pass,
+    /// and names no wait for one: what it left reads as due at once, and
+    /// would at every drive until the rows can be read.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_drive_whose_maintenance_was_refused_names_no_wait_for_it() {
+        let bob = Party::open();
+        let (alice, group, _relay, _inbox) = made_unsent(&bob).await;
+        let (state, rows) = (a_state(), Rows::naming_none());
+        rows.name(&group);
+        rows.claim(None);
+        let p = publishing(&alice, &state, &rows);
+
+        let refused = full_resume(&p).await;
+        assert!(refused.errored, "premise: the pass read as failed");
+        assert_eq!(
+            alice.host.maintenance_wait_ms(&state).await,
+            Some(0),
+            "premise: the maintenance has work"
+        );
+        assert_eq!(refused.maintenance_after_ms, None);
+    }
+
+    /// With no circle and nothing scheduled, a full drive names no wait.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_full_drive_with_nothing_scheduled_names_no_wait() {
+        let alice = Party::open();
+        let (state, rows) = (a_state(), Rows::default());
+        let p = publishing(&alice, &state, &rows);
+
+        let resumed = full_resume(&p).await;
+        assert!(!resumed.errored, "premise: the pass ran");
+        assert_eq!(
+            alice.host.maintenance_wait_ms(&state).await,
+            None,
+            "premise: nothing is scheduled"
+        );
+        assert_eq!(resumed.maintenance_after_ms, None);
     }
 
     #[tokio::test(flavor = "multi_thread")]

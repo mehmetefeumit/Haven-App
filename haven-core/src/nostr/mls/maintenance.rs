@@ -27,7 +27,7 @@ use marmot_session::{AccountResult, ForeignSlotOutcome, MaintenanceDue};
 use rand::rngs::OsRng;
 use rand::RngCore as _;
 
-use super::host::{Drive, Receive, Runtime, SessionHost};
+use super::host::{Drive, Receive, Runtime, RuntimeReads, SessionHost};
 use super::key_packages::{self, KeyPackageState, SlotRead};
 use super::receive::ReceiveState;
 use super::types::{AccountDeviceEffects, EpochState, GroupId, MessageId, SendIntent};
@@ -332,11 +332,15 @@ impl SessionHost {
     /// make a pass.
     pub async fn maintenance_wait_ms(&self, state: &ReceiveState) -> Option<u64> {
         let rt = self.reading().await.ok()?;
+        self.wait_ms(&*rt, state)
+    }
+
+    /// [`Self::maintenance_wait_ms`], read through the lock its caller holds.
+    fn wait_ms(&self, rt: &dyn RuntimeReads, state: &ReceiveState) -> Option<u64> {
         let groups = rt.live_group_ids().ok()?;
         let now = rt.wall_clock_now();
         let spaced = self.spaced(state, &groups, now);
         let due = due_or_owed(rt.maintenance_due(&held_until(&spaced.held)));
-        drop(rt);
         let wait = self.wait(due, now, &spaced)?;
         Some(u64::try_from(wait.as_millis()).unwrap_or(u64::MAX))
     }
@@ -615,7 +619,9 @@ impl Drive<'_> {
     /// session has not caught up with or that stalls ([`SessionHost::held`],
     /// as [`Self::run_maintenance`] holds): a self-update made from an epoch
     /// the circle has moved past forks it. Self-updates are spaced as there
-    /// ([`SessionHost::spaced`]). Nothing is folded here.
+    /// ([`SessionHost::spaced`]), and the pass is a run as one made there
+    /// is: what it leaves owed is tried at the spacing, by any hold. Nothing
+    /// is folded here.
     ///
     /// # Errors
     ///
@@ -625,8 +631,17 @@ impl Drive<'_> {
         state: &ReceiveState,
     ) -> AccountResult<AccountDeviceEffects> {
         let groups = self.live_group_ids()?;
-        let spaced = self.host().spaced(state, &groups, self.wall_clock_now());
+        let (host, now) = (self.host(), self.wall_clock_now());
+        let spaced = host.spaced(state, &groups, now);
+        host.note_run(now);
         self.run_spaced(spaced).await
+    }
+
+    /// [`SessionHost::maintenance_wait_ms`], read in this hold, whose lock
+    /// that one would wait for.
+    #[must_use]
+    pub fn maintenance_wait_ms(&self, state: &ReceiveState) -> Option<u64> {
+        self.host().wait_ms(&***self, state)
     }
 
     /// MDK's pass under `spaced`'s holds, and what it did with the slot
@@ -2051,6 +2066,60 @@ mod tests {
         foreground_pass(&party, &state).await;
         assert!(resume_pass(&party, &state).await);
         assert_eq!(made(&circles), [1, 0], "made inside the gap");
+    }
+
+    /// The resume's pass is a run, noted at the time it began: a time still
+    /// to come is waited for as it stands, and one the pass saw come due and
+    /// left, here by failing, is tried at MDK's spacing after it, by the wait
+    /// and by another hold's pass alike, never at once.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_a_resumes_pass_saw_due_and_left_is_tried_at_the_spacing() {
+        use crate::nostr::mls::storage::{set_table_read_fault_for_test, StorageConfig};
+
+        let hands = Hands::new();
+        let (party, state) = (hands.party(), hands.state());
+        let (coming, _relay) = a_circle(&party, 0).await;
+        let jitter_ends = hands.wall.now_secs() + 5;
+        owes(&party, &coming, MaintenanceTrigger::Periodic, jitter_ends).await;
+        assert!(resume_pass(&party, &state).await);
+        assert_eq!(wait_ms(&party, &state).await, Some(5_000));
+
+        let (due, relay) = a_circle(&party, 1).await;
+        owes(&party, &due, MaintenanceTrigger::Periodic, 5).await;
+        let key = StorageConfig::test_sqlcipher_key().expect("the test key");
+        let fault = |on: bool| {
+            set_table_read_fault_for_test(&party.db_path(), &key, "cgka_outbound_fanout", on)
+                .expect("the fault is set or cleared");
+        };
+        fault(true);
+        let failed = !resume_pass(&party, &state).await;
+        fault(false);
+        assert!(failed, "premise: the pass failed");
+        let spacing = u64::try_from(OWED_RETRY.as_millis()).expect("short");
+        assert_eq!(wait_ms(&party, &state).await, Some(spacing));
+        foreground_pass(&party, &state).await;
+        assert_eq!(commits_on(&relay), 0, "a pass at once");
+    }
+
+    /// The spacing after the resume's pass counts from when the pass began,
+    /// as after any other: one that took five seconds is followed by the
+    /// rest.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_spacing_after_a_resumes_pass_counts_from_its_start() {
+        let hands = Hands::new();
+        let (party, state) = (hands.party(), hands.state());
+        let (group, relay) = a_circle(&party, 0).await;
+        owes(&party, &group, MaintenanceTrigger::Periodic, 0).await;
+        let uptime = hands.uptime.clone();
+        relay.on_publish(move |_| {
+            uptime.advance(Duration::from_secs(5));
+            Verdict::HangUp
+        });
+
+        assert!(resume_pass(&party, &state).await);
+        assert_eq!(relay.offers(), 1, "premise: the pass sent the self-update");
+        let rest = u64::try_from(OWED_RETRY.as_millis()).expect("short") - 5_000;
+        assert_eq!(wait_ms(&party, &state).await, Some(rest));
     }
 
     /// Four circles owe a self-update: each pass starts one, in the order
