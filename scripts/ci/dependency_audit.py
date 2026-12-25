@@ -97,7 +97,7 @@ REVIEW_WINDOW_DAYS = 90
 EXCEPTIONS_LINE = "- **Audit exceptions**"  # the CLAUDE.md bullet naming every ignore
 ID_LINE = re.compile(r'\s*"(RUSTSEC-\d{4}-\d{4})",?\s*(#.*)?')
 REVIEW_BY = re.compile(r"review-by:\s*(\S+)")
-SELF_TEST_CASES = 69
+SELF_TEST_CASES = 71
 FLUTTER_PIN = "scripts/ci/flutter_pin.env"
 FLUTTER_RELEASES = "https://storage.googleapis.com/flutter_infra_release/releases/releases_linux.json"
 PIN_LINE = re.compile(r"HAVEN_FLUTTER_(VERSION|REVISION|DECLINED)=(\S+)")
@@ -268,10 +268,12 @@ def flutter_findings(tree, stable, today, strict):
 
 
 # What the app is built from: cargokit's cargo build, its build tool's
-# `pub get`, and the release's `flutter pub get`.
+# `pub get`, and the `flutter pub get` of the release and of the iOS launch
+# gate, whose simulator build is a release asset.
 CARGOKIT_YAML = "haven/rust_builder/cargokit.yaml"
 BUILD_TOOL_RUNNER = "haven/rust_builder/cargokit/run_build_tool.sh"
 RELEASE_WORKFLOW = ".github/workflows/release-build.yml"
+LAUNCH_GATE_IOS = ".github/workflows/launch-gate-ios.yml"
 
 
 def require_pinned_builds(root):
@@ -284,7 +286,7 @@ def require_pinned_builds(root):
         block = re.search(rf"^  {conf}:\n((?:    .*\n)*)", text(CARGOKIT_YAML), re.M)
         if not block or "      - --locked\n" not in block.group(1):
             raise CannotVouch(f"{CARGOKIT_YAML} must pass --locked to the {conf} build")
-    for rel, cmd in ((BUILD_TOOL_RUNNER, "pub get"), (RELEASE_WORKFLOW, "flutter pub get")):
+    for rel, cmd in ((BUILD_TOOL_RUNNER, "pub get"), (RELEASE_WORKFLOW, "flutter pub get"), (LAUNCH_GATE_IOS, "flutter pub get")):
         gets = [ln for ln in text(rel).splitlines() if cmd in ln and not ln.lstrip().startswith("#")]
         if not gets or any("--enforce-lockfile" not in ln for ln in gets):
             raise CannotVouch(f"every `{cmd}` in {rel} must pass --enforce-lockfile")
@@ -940,9 +942,10 @@ def self_test():
         expect("CLAUDE.md naming every ignore is accepted", verdicts[0], "accepted")
         expect("CLAUDE.md missing an ignore is refused", verdicts[1], "refused")
 
-    def pinned_verdict(cargokit, runner, release):
+    def pinned_verdict(cargokit, runner, release, gate=None):
         with tempfile.TemporaryDirectory() as d:
-            for rel, body in ((CARGOKIT_YAML, cargokit), (BUILD_TOOL_RUNNER, runner), (RELEASE_WORKFLOW, release)):
+            for rel, body in ((CARGOKIT_YAML, cargokit), (BUILD_TOOL_RUNNER, runner), (RELEASE_WORKFLOW, release),
+                              (LAUNCH_GATE_IOS, release if gate is None else gate)):
                 os.makedirs(os.path.dirname(os.path.join(d, rel)), exist_ok=True)
                 with open(os.path.join(d, rel), "w", encoding="utf-8") as fh:
                     fh.write(body)
@@ -964,6 +967,9 @@ def self_test():
            pinned_verdict(locked, runner + '"$DART" pub get --no-precompile\n', release), "refused")
     expect("a release pub get without --enforce-lockfile is refused",
            pinned_verdict(locked, runner, release + "      - run: flutter pub get\n"), "refused")
+    expect("the iOS launch gate's pub get without --enforce-lockfile is refused",
+           pinned_verdict(locked, runner, release, "        run: flutter pub get\n"), "refused")
+    expect("an iOS launch gate with no pub get is refused", pinned_verdict(locked, runner, release, ""), "refused")
 
     gitvulned = {"cargo": {"haven/rust_builder/Cargo.lock": "gitvuln"}, "ignores": ["RUSTSEC-2026-0004"]}
     expect("an advisory against a git-sourced crate fails",
