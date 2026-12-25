@@ -474,6 +474,14 @@
 #     only when it changes, closed when the finding is gone, and nothing
 #     touched by an audit that could not vouch.
 #
+#   Swift packages                    scripts/ci/check_swift_packages.py
+#     Self-test only; dependency_audit.py imports it in audit.yml. A GitHub
+#     advisory against a pinned Swift package and a newer release its plugin's
+#     requirement allows are findings; a pin that is not a remote package at a
+#     released version whose tag is its revision, a requirement that cannot be
+#     read, an archive that is not pubspec.lock's, or two Package.resolved
+#     files that do not hold the same pins cannot be vouched for.
+#
 #   curve25519-dalek AVX-512 unreachable
 #                                     scripts/ci/check_dalek_avx512_unreachable.sh
 #     The RUSTSEC-2026-0620 ignore holds only while 4.x is built on a stable
@@ -1704,6 +1712,10 @@ jobs:
       - name: Audit issue filer self-test
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         run: python3 -I scripts/ci/file_audit_issues.py --self-test
+
+      - name: Swift packages self-test
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: python3 -I scripts/ci/check_swift_packages.py --self-test
 
       - name: curve25519-dalek AVX-512 backend unreachable
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
