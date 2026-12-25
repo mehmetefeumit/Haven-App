@@ -933,8 +933,8 @@ impl Run {
             .graded
             .iter()
             .find(|(_, verdict)| *verdict != Verdict::Holds)
-            .map_or_else(
-                || match report.floor {
+            .map_or(
+                match report.floor {
                     Verdict::Failed(finding) => Some((None, finding)),
                     Verdict::Holds => None,
                 },
