@@ -195,7 +195,7 @@ jobs:
       - name: Get Flutter dependencies
         if: env.MODE == 'build'
         working-directory: haven
-        run: flutter pub get
+        run: flutter pub get --enforce-lockfile
 
       # The shipped build path, unchanged: R8, obfuscation, every ABI. No
       # keystore, so Gradle signs with this runner's debug key; the upgrade

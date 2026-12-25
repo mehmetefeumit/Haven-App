@@ -57,10 +57,11 @@ jobs:
     # passes no define (scripts/ci/check_live_sync_define_declared.sh).
     runs-on: xcode-27
     # The job cap clears every step cap it can run plus the uncapped work:
-    #   scanner 10 + app 45 + UI tests 15 + load check 5 + SDK check 5
-    #   + SQLCipher probe 5 + package 5 + boot 15 + drive 183 + egress release 5
-    #   + cancel cause 1 + verdict 5 + XCTest build 35 + XCTest run 10
-    #   + XCTest report 5 + scan 5 = 354 + uncapped 4.6 = 358.6 -> 360,
+    #   scanner 10 + app 45 + native pins 1 + UI tests 15 + load check 5
+    #   + SDK check 5 + SQLCipher probe 5 + package 5 + boot 15 + drive 183
+    #   + egress release 5 + cancel cause 1 + verdict 5 + XCTest build 35
+    #   + XCTest run 10 + XCTest report 5 + scan 5 = 355 + uncapped 4.6
+    #   = 359.6 -> 360,
     #   GitHub's limit for a job on a hosted runner, so a further leg needs a
     #   job of its own.
     # The uncapped work (job wall time less its capped steps) took 140-271 s
@@ -118,7 +119,7 @@ jobs:
 
       - name: Get Flutter dependencies
         working-directory: haven
-        run: flutter pub get
+        run: flutter pub get --enforce-lockfile
 
       # Before the simulator boots, so the build's peak never meets it. The
       # config pass runs `pod install`, and CocoaPods does not retry adding its
@@ -136,10 +137,19 @@ jobs:
             -destination 'generic/platform=iOS Simulator' \
             FLUTTER_BUILD_MODE=debug SUPPORTED_PLATFORMS="iphoneos iphonesimulator" \
             ARCHS=arm64 ONLY_ACTIVE_ARCH=YES COMPILER_INDEX_STORE_ENABLE=NO \
+            -clonedSourcePackagesDirPath "${PWD}/../build/ios/SourcePackages" \
             SYMROOT="${PWD}/../build/ios" build)
           app="${PWD}/build/ios/Release-iphonesimulator/Runner.app"
           test -x "${app}/Runner"
           echo "CANDIDATE_APP=${app}" >> "${GITHUB_ENV}"
+
+      # The candidate compiled the committed native pins (both Package.resolved
+      # files), read from where the build above cloned them: the config pass's
+      # prefetch clones there too, so without the build's own flag this would
+      # read the prefetch's resolution, not the one compiled.
+      - name: Check the candidate's native pins
+        timeout-minutes: 1
+        run: python3 -I scripts/ci/check_ios_native_pinned.py haven/build/ios/SourcePackages
 
       - name: Build the launch-gate UI tests
         timeout-minutes: 15

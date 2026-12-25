@@ -1,10 +1,13 @@
 # Reusable workflow: Dependency audit (owner decision D1, docs/CI_RESTRUCTURE_PLAN.md §7, §8.5)
 #
-# One job runs scripts/ci/dependency_audit.py over every Cargo and pub lockfile
-# and the vendored packages: a RustSec vulnerability or informational warning
-# (unmaintained, unsound, notice), a yanked crate, an audit.toml ignore that
-# matches nothing, a reviewed GitHub advisory against a pub package, and a
-# vendored package behind its latest upstream release are each a finding.
+# One job runs scripts/ci/dependency_audit.py over every Cargo and pub lockfile,
+# the vendored packages and the iOS app's two Package.resolved: a RustSec
+# vulnerability or informational warning (unmaintained, unsound, notice), a
+# yanked crate, an audit.toml ignore that matches nothing, a reviewed GitHub
+# advisory against a pub or Swift package, a vendored package behind its latest
+# upstream release, and a pinned Swift package behind the newest release its
+# plugin's requirement allows (its tags read with `git ls-remote`, the
+# requirement from the plugin's pub.dev archive) are each a finding.
 #
 # EVERY lockfile is audited, and the script refuses a tree whose lockfiles are
 # not exactly the ones it lists. `rust_builder`'s Cargo.lock is the resolution

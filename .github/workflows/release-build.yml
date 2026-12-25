@@ -539,6 +539,11 @@ jobs:
           if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then export BUILD_NAME="${GITHUB_REF_NAME#v}"; fi
           bash ../scripts/ci/retry_on_network_failure.sh -- bash ../scripts/build_release.sh ipa
 
+      # The archive compiled the committed native pins (both Package.resolved
+      # files), not whatever the Swift packages' manifests allow today.
+      - name: Check the archive's native pins
+        run: python3 -I ../scripts/ci/check_ios_native_pinned.py build/ios/SourcePackages
+
       # Security Rule 15: nothing reaches TestFlight with SQLCipher's native
       # logger compiled in.
       - name: Probe the archive for SQLCipher's logger
