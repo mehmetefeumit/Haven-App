@@ -368,7 +368,7 @@ RED and a human re-runs it; nothing is skipped into a pass
    top build, in a build it includes, and in one it includes through
    `pluginManagement`, as Flutter's `flutter_tools` is.
 5. Packs `~/.gradle/caches/modules-2` and the unpacked wrapper distribution
-   (~2.3 GB, zstd) with the Flutter version, and uploads `gradle-deps` (7 days).
+   (~2.4 GB, zstd) with the Flutter version, and uploads `gradle-deps` (7 days).
 
 **Read the red step.**
 

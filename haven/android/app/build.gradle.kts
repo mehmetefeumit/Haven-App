@@ -146,6 +146,11 @@ tasks.withType<Test>().configureEach {
             )
         },
     )
+    // Name every test in the job log, so CI shows which ones ran, not only
+    // that the task passed.
+    testLogging {
+        events("passed", "skipped", "failed")
+    }
 }
 
 kotlin {
