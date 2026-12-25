@@ -18,6 +18,13 @@ A finding is any of:
                 resolves (check_pub_advisories.py)
   vendored      a vendored package behind its latest upstream release
                 (check_vendored_current.sh)
+  swift         a reviewed GitHub advisory against a Swift package the iOS
+                app pins (check_swift_packages.py): the workspace's and the
+                project's Package.resolved must hold the same pins, judged
+                once and named by the workspace's
+  swift-upstream
+                a pinned Swift package behind the newest release the
+                requirement of the plugin depending on it allows
   flutter       the Flutter SDK scripts/ci/flutter_pin.env pins is behind the
                 current stable release, which the release list Flutter
                 publishes names, and the owner has not declined that release
@@ -39,13 +46,18 @@ Usage:
 
 Both trees of a change are judged against one advisory snapshot: a first pass
 fetches the RustSec database and the crates.io index entries of every lockfile,
-the second reads them offline from the one database on disk, and the pub
-advisories are fetched once. cargo-audit skips a crate it cannot look up in the
-index with no more than a line on stderr, so any stderr in the second pass, a
-planted yanked crate it fails to report, an ignore list other than the one the
-tree declares, or settings other than cargo-audit's full defaults is "cannot
-vouch", never a pass. audit.toml may hold the ignore list and nothing else: any
-other key can turn off a class of findings, select targets or move the database.
+the second reads them offline from the one database on disk, and the pub and
+Swift advisories are fetched once, as are each Swift package's tags and each
+plugin archive its requirement is read from. cargo-audit skips a crate it
+cannot look up in the index with no more than a line on stderr, so any stderr
+in the second pass, a planted yanked crate it fails to report, an ignore list
+other than the one the tree declares, or settings other than cargo-audit's full
+defaults is "cannot vouch", never a pass. audit.toml may hold the ignore list
+and nothing else: any other key can turn off a class of findings, select
+targets or move the database. A Swift pin is judged only at a released version
+whose upstream tag is its revision, against the requirement read from the
+pub.dev archive pubspec.lock resolves for its plugin, and only when both
+Package.resolved files hold it; anything else is "cannot vouch" too.
 
 The ignores are reviewed exceptions the release honours (owner decision,
 2026-12-20), kept from being forgotten: each carries a `# review-by:
@@ -87,6 +99,12 @@ PUB_LOCKFILES = (
     "haven/pubspec.lock",
     "haven/rust_builder/cargokit/build_tool/pubspec.lock",
 )
+# The workspace's and the project's (flutter_tools' prefetch resolves in the
+# project): one set of pins, judged once, its findings named by the first.
+SWIFT_RESOLVED = (
+    "haven/ios/Runner.xcworkspace/xcshareddata/swiftpm/Package.resolved",
+    "haven/ios/Runner.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved",
+)
 AUDIT_TOML = "haven-core/.cargo/audit.toml"
 # cargo-audit reads `.cargo/audit.toml` from where it runs.
 POLICY_DIR = "haven-core"
@@ -97,7 +115,7 @@ REVIEW_WINDOW_DAYS = 90
 EXCEPTIONS_LINE = "- **Audit exceptions**"  # the CLAUDE.md bullet naming every ignore
 ID_LINE = re.compile(r'\s*"(RUSTSEC-\d{4}-\d{4})",?\s*(#.*)?')
 REVIEW_BY = re.compile(r"review-by:\s*(\S+)")
-SELF_TEST_CASES = 69
+SELF_TEST_CASES = 86
 FLUTTER_PIN = "scripts/ci/flutter_pin.env"
 FLUTTER_RELEASES = "https://storage.googleapis.com/flutter_infra_release/releases/releases_linux.json"
 PIN_LINE = re.compile(r"HAVEN_FLUTTER_(VERSION|REVISION|DECLINED)=(\S+)")
@@ -268,10 +286,12 @@ def flutter_findings(tree, stable, today, strict):
 
 
 # What the app is built from: cargokit's cargo build, its build tool's
-# `pub get`, and the release's `flutter pub get`.
+# `pub get`, and the `flutter pub get` of the release and of the iOS launch
+# gate, whose simulator build is a release asset.
 CARGOKIT_YAML = "haven/rust_builder/cargokit.yaml"
 BUILD_TOOL_RUNNER = "haven/rust_builder/cargokit/run_build_tool.sh"
 RELEASE_WORKFLOW = ".github/workflows/release-build.yml"
+LAUNCH_GATE_IOS = ".github/workflows/launch-gate-ios.yml"
 
 
 def require_pinned_builds(root):
@@ -284,7 +304,7 @@ def require_pinned_builds(root):
         block = re.search(rf"^  {conf}:\n((?:    .*\n)*)", text(CARGOKIT_YAML), re.M)
         if not block or "      - --locked\n" not in block.group(1):
             raise CannotVouch(f"{CARGOKIT_YAML} must pass --locked to the {conf} build")
-    for rel, cmd in ((BUILD_TOOL_RUNNER, "pub get"), (RELEASE_WORKFLOW, "flutter pub get")):
+    for rel, cmd in ((BUILD_TOOL_RUNNER, "pub get"), (RELEASE_WORKFLOW, "flutter pub get"), (LAUNCH_GATE_IOS, "flutter pub get")):
         gets = [ln for ln in text(rel).splitlines() if cmd in ln and not ln.lstrip().startswith("#")]
         if not gets or any("--enforce-lockfile" not in ln for ln in gets):
             raise CannotVouch(f"every `{cmd}` in {rel} must pass --enforce-lockfile")
@@ -490,6 +510,29 @@ def pub_findings(tree, rels, pub, advisories):
     return found
 
 
+def load_swift_module():
+    sys.dont_write_bytecode = True
+    spec = importlib.util.spec_from_file_location("check_swift_packages", os.path.join(SCRIPT_DIR, "check_swift_packages.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def swift_findings(tree, swift, advisories, strict):
+    """A tree with any Package.resolved needs every one, holding the same pins.
+    Pins the tree under judgement holds that cannot be judged are cannot-vouch;
+    in its base, they are judged as having no finding."""
+    if not any(os.path.exists(os.path.join(tree, r)) for r in SWIFT_RESOLVED):
+        return []
+    try:
+        return [finding(check, SWIFT_RESOLVED[0], ident, package, version, detail)
+                for check, ident, package, version, detail in swift.judge(tree, SWIFT_RESOLVED, advisories)]
+    except swift.Unjudgeable as e:
+        if strict:
+            raise CannotVouch(str(e)) from e
+        return []
+
+
 def run_vendored(roots):
     p = subprocess.run(["bash", os.path.join(SCRIPT_DIR, "check_vendored_current.sh"), "--latest", *roots],
                        capture_output=True, text=True, stdin=subprocess.DEVNULL, check=False)
@@ -520,15 +563,16 @@ def tracked(pattern):
     return set(out)
 
 
-def require_complete(cargo, pub):
+def require_complete(cargo, pub, swift):
     """Every lockfile in the tree is audited, and every audited one exists."""
-    for listed, found, what in ((set(CARGO_LOCKFILES), cargo, "Cargo.lock"), (set(PUB_LOCKFILES), pub, "pubspec.lock")):
+    for listed, found, what in ((set(CARGO_LOCKFILES), cargo, "Cargo.lock"), (set(PUB_LOCKFILES), pub, "pubspec.lock"),
+                                (set(SWIFT_RESOLVED), swift, "Package.resolved")):
         if listed != found:
             raise CannotVouch(f"the {what} files in the tree ({sorted(found)}) are not the ones audited ({sorted(listed)})")
 
 
 def base_tree(commit, dest):
-    present = [p for p in CARGO_LOCKFILES + PUB_LOCKFILES + (AUDIT_TOML, FLUTTER_PIN, "third_party")
+    present = [p for p in CARGO_LOCKFILES + PUB_LOCKFILES + SWIFT_RESOLVED + (AUDIT_TOML, FLUTTER_PIN, "third_party")
                if subprocess.run(["git", "-C", REPO_ROOT, "cat-file", "-e", f"{commit}:{p}"],
                                  capture_output=True, check=False).returncode == 0]
     archive = subprocess.run(["git", "-C", REPO_ROOT, "archive", "--format=tar", commit, "--", *present],
@@ -538,7 +582,8 @@ def base_tree(commit, dest):
     subprocess.run(["tar", "-x", "-C", dest], input=archive.stdout, check=True)
 
 
-def audit(trees, cargo_run, pub_fetch, vendored_run, pub, today, update=None, flutter_fetch=fetch_flutter_releases):
+def audit(trees, cargo_run, pub_fetch, vendored_run, pub, today, update=None, flutter_fetch=fetch_flutter_releases,
+          swift=None):
     """{tree: findings} for every tree, against one snapshot of every database.
     `trees[0]` is the tree under judgement; with `update`, it alone is asked
     which ignores a compatible update would lift."""
@@ -552,6 +597,10 @@ def audit(trees, cargo_run, pub_fetch, vendored_run, pub, today, update=None, fl
     if advisories is None:
         raise CannotVouch("the pub advisory database gave no verdict")
     vendored = vendored_findings(list(trees), vendored_run)
+    swift = swift or load_swift_module()
+    swift_advisories = swift.fetch_checked()
+    if swift_advisories is None:
+        raise CannotVouch("the swift advisory database gave no verdict")
     try:
         stable = flutter_stable(flutter_fetch())
     except OSError as e:
@@ -561,7 +610,8 @@ def audit(trees, cargo_run, pub_fetch, vendored_run, pub, today, update=None, fl
         cargo, matched = cargo_findings(t, present[t][0], cargo_run)
         result[t] = (cargo + review_findings(exception_notes(t, ignore_ids(t)), today, t == trees[0])
                      + pub_findings(t, present[t][1], pub, advisories) + vendored[t]
-                     + flutter_findings(t, stable, today, t == trees[0]))
+                     + flutter_findings(t, stable, today, t == trees[0])
+                     + swift_findings(t, swift, swift_advisories, t == trees[0]))
         if update and t == trees[0]:
             result[t] += liftable_findings(t, matched, cargo_run, update)
     return result
@@ -580,7 +630,7 @@ def write_out(path, mode, verdict, findings, introduced, exceptions=()):
 
 
 def main(argv, cargo_run=run_cargo_audit, vendored_run=run_vendored, pub=None, pub_fetch=None, head=REPO_ROOT,
-         update=update_locks, today=None, flutter_fetch=fetch_flutter_releases):
+         update=update_locks, today=None, flutter_fetch=fetch_flutter_releases, swift=None):
     args = list(argv)
     out = None
     if "--out" in args:
@@ -596,7 +646,7 @@ def main(argv, cargo_run=run_cargo_audit, vendored_run=run_vendored, pub=None, p
     today = today or datetime.now(timezone.utc).date()
     try:
         if head == REPO_ROOT:
-            require_complete(tracked("*Cargo.lock"), tracked("*pubspec.lock"))
+            require_complete(tracked("*Cargo.lock"), tracked("*pubspec.lock"), tracked("*Package.resolved"))
             require_documented(REPO_ROOT, ignore_ids(REPO_ROOT), (flutter_pin(REPO_ROOT) or ("", "", {}))[2])
             require_pinned_builds(REPO_ROOT)
         with tempfile.TemporaryDirectory() as base:
@@ -605,7 +655,7 @@ def main(argv, cargo_run=run_cargo_audit, vendored_run=run_vendored, pub=None, p
                 base_tree(args[1], base)
                 trees.append(base)
             result = audit(trees, cargo_run, pub_fetch or pub.fetch_all, vendored_run, pub, today,
-                           update if mode == "full" else None, flutter_fetch)
+                           update if mode == "full" else None, flutter_fetch, swift)
         exceptions = [{"id": i, "file": AUDIT_TOML, "review_by": str(due) if due else None, "reason": reason}
                       for i, (due, reason) in sorted(exception_notes(head, ignore_ids(head)).items())]
         exceptions += [{"id": f"Flutter {v}", "file": FLUTTER_PIN, "review_by": str(due) if due else None,
@@ -707,6 +757,28 @@ def self_test():
         def findings(self, packages, advisories):
             return [("http", packages["http"], g) for g, bad in advisories if packages["http"] == bad]
 
+    class FakeSwift:
+        """check_swift_packages over fixture trees: each Package.resolved's text names its verdict."""
+        Unjudgeable = type("Unjudgeable", (Exception,), {})
+
+        def __init__(self, answers=True):
+            self.answers = answers
+
+        def fetch_checked(self):
+            return [{"ghsa_id": "GHSA-s"}] if self.answers else None
+
+        def judge(self, tree, rels, advisories):
+            pkg = "github.com/timoliver/tocropviewcontroller"
+            if not all(os.path.exists(os.path.join(tree, r)) for r in rels):
+                raise self.Unjudgeable("a Package.resolved is missing")
+            states = {open(os.path.join(tree, r), encoding="utf-8").read().strip() for r in rels}
+            state = states.pop()
+            if states or state == "unjudgeable":
+                raise self.Unjudgeable("pinned to no released version")
+            return {"clean": [], "advisory": [("swift", advisories[0]["ghsa_id"], pkg, "3.3.0", "reviewed")],
+                    "behind": [("swift-upstream", "behind-upstream", pkg, "3.2.0", "3.3.0 is the newest")],
+                    "behind-further": [("swift-upstream", "behind-upstream", pkg, "3.1.0", "3.4.0 is the newest")]}[state]
+
     today = date(2026, 12, 20)
     GIT_FORK = '\n[[package]]\nname = "forked"\nversion = "1.0.0"\nsource = "git+https://example.invalid/f?rev=1#1"\n'
     OTHER_SOURCE = '\n[[package]]\nname = "elsewhere"\nversion = "1.0.0"\nsource = "sparse+https://example.invalid/index/"\n'
@@ -718,7 +790,7 @@ def self_test():
                              {"channel": "stable", "version": "3.50.2", "hash": H2}]}
 
     def tree(root, cargo, pub="1.0.0", ignores=(), vendored=True, policy="", review="2027-01-15",
-             flutter=("3.50.3", H3), declined=()):
+             flutter=("3.50.3", H3), declined=(), swift=None, swift_project=None):
         for rel in CARGO_LOCKFILES:
             os.makedirs(os.path.dirname(os.path.join(root, rel)), exist_ok=True)
             with open(os.path.join(root, rel), "w", encoding="utf-8") as fh:
@@ -741,6 +813,11 @@ def self_test():
                 fh.write(text)
         if vendored:
             os.makedirs(os.path.join(root, "third_party", "pkg"), exist_ok=True)
+        for rel, state in zip(SWIFT_RESOLVED, (swift, swift_project or swift)) if swift else ():
+            if state != "missing":
+                os.makedirs(os.path.dirname(os.path.join(root, rel)), exist_ok=True)
+                with open(os.path.join(root, rel), "w", encoding="utf-8") as fh:
+                    fh.write(state + "\n")
         if flutter:
             os.makedirs(os.path.join(root, os.path.dirname(FLUTTER_PIN)), exist_ok=True)
             with open(os.path.join(root, FLUTTER_PIN), "w", encoding="utf-8") as fh:
@@ -764,7 +841,7 @@ def self_test():
         return 0, "".join(f"ok {r} pkg 1.0.0 is the latest release\n" for r in roots), ""
 
     def run_tree(mode, head_spec, base_spec=None, cargo=None, vendored_run=vend_ok, advisories=(("GHSA-p", "9.9.9"),),
-                 update=None, when=today, releases=RELEASES, flutter_fetch=None):
+                 update=None, when=today, releases=RELEASES, flutter_fetch=None, swift=None):
         with tempfile.TemporaryDirectory() as d:
             head = os.path.join(d, "head")
             tree(head, **head_spec)
@@ -776,7 +853,7 @@ def self_test():
             fake = cargo or FakeCargo(fixtures)
             try:
                 result = audit(trees, fake, lambda: list(advisories), vendored_run, FakePub(), when, update,
-                               flutter_fetch or (lambda: releases))
+                               flutter_fetch or (lambda: releases), swift or FakeSwift())
             except CannotVouch:
                 return 2, fake
             found = result[head]
@@ -881,7 +958,7 @@ def self_test():
         expect("a malformed ignore id is refused", got, "refused")
 
     try:
-        require_complete({"a/Cargo.lock", *CARGO_LOCKFILES}, set(PUB_LOCKFILES))
+        require_complete({"a/Cargo.lock", *CARGO_LOCKFILES}, set(PUB_LOCKFILES), set(SWIFT_RESOLVED))
         got = "accepted"
     except CannotVouch:
         got = "refused"
@@ -896,7 +973,7 @@ def self_test():
             try:
                 rc = main(["full"], cargo_run=missing_tool, vendored_run=vend_ok, pub=FakePub(),
                           pub_fetch=lambda: [("GHSA-p", "9.9.9")], head=d, today=today,
-                          flutter_fetch=lambda: RELEASES)
+                          flutter_fetch=lambda: RELEASES, swift=FakeSwift())
             finally:
                 sys.stdout = saved
         expect("an audit that stops on an unexpected error is cannot-vouch", rc, 2)
@@ -940,9 +1017,10 @@ def self_test():
         expect("CLAUDE.md naming every ignore is accepted", verdicts[0], "accepted")
         expect("CLAUDE.md missing an ignore is refused", verdicts[1], "refused")
 
-    def pinned_verdict(cargokit, runner, release):
+    def pinned_verdict(cargokit, runner, release, gate=None):
         with tempfile.TemporaryDirectory() as d:
-            for rel, body in ((CARGOKIT_YAML, cargokit), (BUILD_TOOL_RUNNER, runner), (RELEASE_WORKFLOW, release)):
+            for rel, body in ((CARGOKIT_YAML, cargokit), (BUILD_TOOL_RUNNER, runner), (RELEASE_WORKFLOW, release),
+                              (LAUNCH_GATE_IOS, release if gate is None else gate)):
                 os.makedirs(os.path.dirname(os.path.join(d, rel)), exist_ok=True)
                 with open(os.path.join(d, rel), "w", encoding="utf-8") as fh:
                     fh.write(body)
@@ -964,6 +1042,9 @@ def self_test():
            pinned_verdict(locked, runner + '"$DART" pub get --no-precompile\n', release), "refused")
     expect("a release pub get without --enforce-lockfile is refused",
            pinned_verdict(locked, runner, release + "      - run: flutter pub get\n"), "refused")
+    expect("the iOS launch gate's pub get without --enforce-lockfile is refused",
+           pinned_verdict(locked, runner, release, "        run: flutter pub get\n"), "refused")
+    expect("an iOS launch gate with no pub get is refused", pinned_verdict(locked, runner, release, ""), "refused")
 
     gitvulned = {"cargo": {"haven/rust_builder/Cargo.lock": "gitvuln"}, "ignores": ["RUSTSEC-2026-0004"]}
     expect("an advisory against a git-sourced crate fails",
@@ -1019,6 +1100,60 @@ def self_test():
                 verdicts.append("refused")
         expect("CLAUDE.md naming every declined Flutter release is accepted", verdicts[0], "accepted")
         expect("CLAUDE.md missing a declined Flutter release is refused", verdicts[1], "refused")
+    expect("a Swift advisory against a pinned package fails", run_tree("full", {"cargo": {}, "swift": "advisory"})[0], 1)
+    expect("a pinned Swift package behind upstream fails", run_tree("full", {"cargo": {}, "swift": "behind"})[0], 1)
+    expect("a Swift package the base has behind upstream too is not a new finding",
+           run_tree("change", {"cargo": {}, "swift": "behind-further"}, {"cargo": {}, "swift": "behind"})[0], 0)
+    expect("a change that brings a Swift advisory fails",
+           run_tree("change", {"cargo": {}, "swift": "advisory"}, {"cargo": {}, "swift": "clean"})[0], 1)
+    expect("a change that adds a Package.resolved behind upstream fails",
+           run_tree("change", {"cargo": {}, "swift": "behind"}, {"cargo": {}})[0], 1)
+    expect("a Swift pin that cannot be judged is cannot-vouch",
+           run_tree("full", {"cargo": {}, "swift": "unjudgeable"})[0], 2)
+    expect("a base Swift pin that cannot be judged is judged as having no finding",
+           run_tree("change", {"cargo": {}, "swift": "clean"}, {"cargo": {}, "swift": "unjudgeable"})[0], 0)
+    expect("an unreadable Swift advisory database is cannot-vouch",
+           run_tree("full", {"cargo": {}}, swift=FakeSwift(answers=False))[0], 2)
+    try:
+        require_complete(set(CARGO_LOCKFILES), set(PUB_LOCKFILES), {"haven/ios/Other.xcworkspace/Package.resolved"})
+        got = "accepted"
+    except CannotVouch:
+        got = "refused"
+    expect("a tracked Package.resolved the audit does not list is refused", got, "refused")
+
+    with tempfile.TemporaryDirectory() as d:
+        repo, dest = os.path.join(d, "repo"), os.path.join(d, "base")
+        os.makedirs(dest)
+        tree(repo, {}, swift="clean")
+        git = ["git", "-C", repo, "-c", "user.name=t", "-c", "user.email=t@t.invalid", "-c", "commit.gpgsign=false"]
+        for cmd in (["init", "-q"], ["add", "-A"], ["commit", "-q", "-m", "t"]):
+            subprocess.run(git + cmd, check=True, capture_output=True)
+        saved = globals()["REPO_ROOT"]
+        globals()["REPO_ROOT"] = repo
+        try:
+            base_tree("HEAD", dest)
+        finally:
+            globals()["REPO_ROOT"] = saved
+        expect("the base a change is judged against holds its Package.resolved",
+               all(os.path.exists(os.path.join(dest, r)) for r in SWIFT_RESOLVED), True)
+    with tempfile.TemporaryDirectory() as d:
+        tree(d, {}, swift="advisory")
+        found = [f for f in audit([d], FakeCargo(fixtures), lambda: [("GHSA-p", "9.9.9")], vend_ok, FakePub(), today,
+                                  flutter_fetch=lambda: RELEASES, swift=FakeSwift())[d] if f["check"] == "swift"]
+        expect("the two Package.resolved files are judged once, named by the workspace's",
+               [f["scope"] for f in found], [SWIFT_RESOLVED[0]])
+    expect("a tree holding only the workspace's Package.resolved is cannot-vouch",
+           run_tree("full", {"cargo": {}, "swift": "clean", "swift_project": "missing"})[0], 2)
+    expect("a tree holding only the project's Package.resolved is cannot-vouch",
+           run_tree("full", {"cargo": {}, "swift": "missing", "swift_project": "clean"})[0], 2)
+    expect("Package.resolved files that disagree are cannot-vouch",
+           run_tree("full", {"cargo": {}, "swift": "clean", "swift_project": "behind"})[0], 2)
+    try:
+        require_complete(set(CARGO_LOCKFILES), set(PUB_LOCKFILES), set(SWIFT_RESOLVED[:1]))
+        got = "accepted"
+    except CannotVouch:
+        got = "refused"
+    expect("a tree tracking one Package.resolved of the two is refused", got, "refused")
     expect("every case ran", checked, SELF_TEST_CASES - 1)
     print("self-test: all cases passed" if fails == 0 else f"self-test: {fails} case(s) failed")
     return 1 if fails else 0
