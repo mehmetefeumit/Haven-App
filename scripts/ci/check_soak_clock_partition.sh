@@ -17,11 +17,12 @@
 #   WALL seams decide where a relay cursor sits and when a delivery or
 #   subscription window opened — `cap_timestamp_to_now`, `cursor_ms_for_event`,
 #   `cursor_ms_for_window`, `since_for_stream`, `note_subscription_opened`,
-#   `note_inbox_subscription_opened`, `note_dropped_before_ingest`,
-#   `open_delivery_window`. Every one of these is compared against a timestamp
-#   a RELAY or a PEER produced. An offset instant here does not accelerate
-#   anything: it fabricates a fork, a replay or a silently-dropped event out of
-#   nothing, and the rig then grades the subject on a defect the rig invented.
+#   `reopen_generation`, `note_inbox_subscription_opened`,
+#   `note_dropped_before_ingest`, `open_delivery_window`. Every one of these is
+#   compared against a timestamp a RELAY or a PEER produced. An offset instant
+#   here does not accelerate anything: it fabricates a fork, a replay or a
+#   silently-dropped event out of nothing, and the rig then grades the subject
+#   on a defect the rig invented.
 #   That failure is indistinguishable from a real one in the timeline, which is
 #   what makes it worth a guard of its own.
 #
@@ -104,6 +105,7 @@ readonly WALL_SEAMS=(
   'cursor_ms_for_window'
   'since_for_stream'
   'note_subscription_opened'
+  'reopen_generation'
   'note_inbox_subscription_opened'
   'note_dropped_before_ingest'
   'open_delivery_window'

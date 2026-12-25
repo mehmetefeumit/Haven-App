@@ -625,6 +625,13 @@ pub struct EngineProcessor {
     /// Per-circle cursor anchors: one of the only two things in this module that
     /// may move a sync cursor forward, and it moves it to a local clock reading.
     anchors: CursorAnchors,
+    /// Held across [`Self::redeem_end_of_stored_events`],
+    /// [`Self::reopen_generation`] and [`Self::recheck_caught_up`], so an end
+    /// of stored events is redeemed whole before a re-issue or after it: a
+    /// mark decided off the generation a re-issue replaces, or an end redeemed
+    /// against the one it opens, holds the circle caught up beside a REQ that
+    /// has not ended.
+    caught_up_gate: Mutex<()>,
     /// The inbox (`kind:1059`) cursor anchor — the other one, and likewise a
     /// local clock reading. A gift wrap's own `created_at` reaches it in no
     /// direction; see [`InboxAnchor`].
@@ -793,6 +800,7 @@ impl EngineProcessor {
             plane: PLANES.fetch_add(1, Ordering::SeqCst),
             bus,
             anchors: CursorAnchors::default(),
+            caught_up_gate: Mutex::new(()),
             inbox_anchor: InboxAnchor::default(),
             inbox_floors_unrecorded: Mutex::new(HashSet::new()),
             delivery: DeliveryLog::default(),
@@ -887,31 +895,59 @@ impl EngineProcessor {
         self.circle.session().forget_caught_up(None);
     }
 
-    /// Forgets that the circle routed by `group_id_hex` is caught up: a REQ is
+    /// Forgets that the circle routed by `group_id_hex` is caught up and
+    /// opens its new generation ([`Self::note_subscription_opened`]): a REQ is
     /// being issued for it again — a reconnect, a repair, a change of its
     /// relays — and only that REQ's own end of stored events says so again.
-    pub fn forget_caught_up(&self, group_id_hex: &str) {
+    pub fn reopen_generation(&self, group_id_hex: &str, opened_at_secs: i64) {
+        let gate = self
+            .caught_up_gate
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         if let Some(ngid) = hex::decode(group_id_hex)
             .ok()
             .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
         {
             self.circle.forget_caught_up(&ngid);
         }
+        self.anchors.open_generation(group_id_hex, opened_at_secs);
+        drop(gate);
     }
 
-    /// [`Self::note_caught_up`] again for the circle routed by `group_id_hex`
-    /// when its own REQ has answered to its end: another id of the circle's,
-    /// which it waited on, is no longer listed.
+    /// Records the circle routed by `group_id_hex` as caught up again when its
+    /// own REQ has answered to its end: another id of the circle's, which it
+    /// waited on, is no longer listed.
     pub fn recheck_caught_up(&self, group_id_hex: &str) {
+        let gate = self
+            .caught_up_gate
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         if self.anchors.answered(group_id_hex) {
-            self.note_caught_up(group_id_hex);
+            self.mark_caught_up(group_id_hex);
         }
+        drop(gate);
     }
 
-    /// Records the circle routed by `group_id_hex` as caught up: every relay
-    /// its subscription was issued to has sent its end of stored events, and
-    /// so has every other REQ open for one of the circle's routing ids.
-    pub fn note_caught_up(&self, group_id_hex: &str) {
+    /// Every relay the REQ for `group_id_hex` still waits on has ended its
+    /// stored events: records the circle caught up, unless a REQ open for
+    /// another of its routing ids has not, and redeems the generation's
+    /// advance ([`Self::note_end_of_stored_events`]). Whether an advance was
+    /// issued.
+    pub fn redeem_end_of_stored_events(&self, group_id_hex: &str) -> bool {
+        let gate = self
+            .caught_up_gate
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.mark_caught_up(group_id_hex);
+        let advanced = self.note_end_of_stored_events(group_id_hex);
+        drop(gate);
+        advanced
+    }
+
+    /// Records the circle routed by `group_id_hex` as caught up, unless
+    /// another REQ open for one of the circle's routing ids has not ended its
+    /// stored events.
+    fn mark_caught_up(&self, group_id_hex: &str) {
         if let Some(ngid) = hex::decode(group_id_hex)
             .ok()
             .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())

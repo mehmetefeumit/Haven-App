@@ -84,6 +84,8 @@ struct Script {
     offers: AtomicUsize,
     connections: AtomicUsize,
     accepts_auth: AtomicBool,
+    /// The filters of every `REQ` answered, in arrival order.
+    reqs: tokio::sync::watch::Sender<Vec<Vec<Filter>>>,
 }
 
 /// The relay. It stops when dropped.
@@ -213,6 +215,23 @@ impl ScriptedRelay {
     pub fn connections(&self) -> usize {
         self.script.connections.load(Ordering::SeqCst)
     }
+
+    /// Resolves once the relay has answered `n` `REQ`s carrying a filter
+    /// `asked` accepts. Each was answered as the script stood when it was
+    /// read, so an answer scripted after this resolves reaches none of them.
+    pub async fn until_answered(&self, asked: impl Fn(&Filter) -> bool + Send + Sync, n: usize) {
+        let _ = self
+            .script
+            .reqs
+            .subscribe()
+            .wait_for(|reqs| {
+                reqs.iter()
+                    .filter(|filters| filters.iter().any(&asked))
+                    .count()
+                    >= n
+            })
+            .await;
+    }
 }
 
 async fn accept(listener: TcpListener, script: Arc<Script>) {
@@ -331,6 +350,7 @@ impl Script {
                             .collect()
                     });
                 drop(answers);
+                self.reqs.send_modify(|reqs| reqs.push(filters.clone()));
                 scripted.unwrap_or_else(|| {
                     let kept = if self.serve_kept.load(Ordering::SeqCst) {
                         self.kept_matching(&filters)

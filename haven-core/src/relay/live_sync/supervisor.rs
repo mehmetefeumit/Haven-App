@@ -840,8 +840,7 @@ fn anchor_end_of_stored_events(processor: &EngineProcessor, ctx: &SubCtx, key: &
                 return;
             }
             for group_hex in &ctx.group_ids_hex {
-                processor.note_caught_up(group_hex);
-                if processor.note_end_of_stored_events(group_hex) {
+                if processor.redeem_end_of_stored_events(group_hex) {
                     log::debug!(
                         "[live_sync::worker] EOSE anchored cursor for {}",
                         circle_handle(group_hex)
