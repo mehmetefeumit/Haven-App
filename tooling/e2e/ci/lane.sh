@@ -1479,11 +1479,14 @@ EOF
     # `finish` writes the diagnostics, and the recorder's summary, into the
     # row's first log directory; a row that names its files has only them in it.
     # The APK is the build job's artifact, and the final attempt's slice is one
-    # the old jobs scanned and did not upload.
+    # the old jobs scanned and did not upload. The old glob over the profile
+    # relays' logs stands for one file per port it started them on.
+    d="$(sed -nE 's/^ *run: .*start-profile-relays[.]sh docker ([0-9 ]+)$/\1/p' <<<"${old}")"
     same "what is uploaded" \
-      "$(for d in 1 2 3; do step_text "${old}" 'uses: actions/upload-artifact' "${d}"; done | sed -nE 's|^ +(/tmp/[^ ]+)$|\1|p' | grep -vxE '/tmp/(diag[.]log|scenario[.]apk|wire-summary[.]log)' | LC_ALL=C sort)" \
+      "$(for d in 1 2 3; do step_text "${old}" 'uses: actions/upload-artifact' "${d}"; done | sed -nE 's|^ +(/tmp/[^ ]+)$|\1|p' | grep -vxE '/tmp/(diag[.]log|scenario[.]apk|wire-summary[.]log)' \
+           | awk -v ports="${d}" '/[*]/ { n = split(ports, p, " "); for (i = 1; i <= n; i++) { f = $0; sub(/[*]/, p[i], f); print f } next } { print }' | LC_ALL=C sort)" \
       "$({ jq -r 'if any(.logs[]; endswith(".log")) then .logs[1:][] else .logs[] + "/" end' <<<"${row}" \
-             | sed 's/strfry-profile-[0-9]*/strfry-profile-*/' | grep -vxF /tmp/flutter-drive.final-attempt.log | uniq
+             | grep -vxF /tmp/flutter-drive.final-attempt.log
            ! has_infra "${row}" egress-guard || printf "${EGRESS_DIR}/%s\n" ${EGRESS_FILES}; } | LC_ALL=C sort)"
 
     # What reaches the one Gradle wrapper from the old build step and from
