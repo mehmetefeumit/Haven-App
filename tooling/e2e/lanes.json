@@ -5,7 +5,7 @@
     {
       "id": "clock-skew",
       "platform": "android",
-      "why": "a +/-6 h device clock jump is classified, surfaced and does not kill sharing (B8)",
+      "why": "a +/-6 h device clock jump is classified, surfaced and does not kill sharing (B8). HAVEN_LIVE_SYNC is false on purpose: the receive oracle is the cursor-anchored catch-up sweep, whose `since` floor the backward-skew phase measures, and a standing live subscription would deliver those events on another path and mask it. 6144 MB: the drive holds three MLS sessions at once.",
       "env": {
         "HAVEN_E2E_RELAY": "ws://10.0.2.2:7777",
         "HAVEN_LIVE_SYNC": "false"
