@@ -1497,9 +1497,15 @@ pub async fn run_catchup_in_foreground(
     // traffic unread, so sweeping before it is resolved would only buffer.
     let mut driven = CatchupOutcome::default();
     let host = circle_mgr.host();
+    let state = circle_mgr.receive_state();
+    // What the runtime handed back at the open before the hold's maintenance
+    // pass, which sends whatever a live group owes: a group no row names is
+    // forgotten by the recovery first.
+    if state.take_open_recovery() {
+        circle_mgr.recover_owed_outputs().await;
+    }
     if let Ok(drive) = host.drive().await {
         let past_deadline = || Instant::now() >= plane.deadline;
-        let state = circle_mgr.receive_state();
         let owed = drive_circles(host, state, drive, past_deadline, &mut driven).await;
         circle_mgr.after_maintenance().await;
         let directory = plane.deliver(circle_mgr, &owed.events).await;
