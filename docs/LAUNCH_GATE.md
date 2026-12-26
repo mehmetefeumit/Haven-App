@@ -934,7 +934,7 @@ a person re-runs it (owner decision D7, docs/CI_RESTRUCTURE_PLAN.md §7). Until
 
 **Telling such a loss apart.** GitHub records the same `cancelled` for a
 concurrency cancel, a person's cancel and a job that ran out its
-`timeout-minutes`. It is a runner loss only when:
+`timeout-minutes`. It is certainly a runner loss when all of these hold:
 
 * the job is the attempt's only `cancelled` job, and another job, created before
   it ended, finished `success` or `failure` after it: a run-level cancel stops
@@ -942,6 +942,11 @@ concurrency cancel, a person's cancel and a job that ran out its
   and refused all six run-level cancels that could have passed for one;
 * its first cancelled step is one that installs a host-wide block;
 * it ran for less than its job cap.
+
+A real loss can also fail them: two gates lost in one attempt, a gate no other
+job outlived, a loss in the last minute of the cap, or one in a later step while
+the block is still installed. Then a person decides from the job's log and
+annotations.
 
 A re-run keeps the run's ref, so re-running an old run joins the concurrency
 group of a newer run for the same ref and cancels it. Read the newer run

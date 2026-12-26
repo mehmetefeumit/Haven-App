@@ -339,7 +339,7 @@ programs were linked.
 
 | | Today (measured) | After (estimate) |
 |---|---|---|
-| Workflow files / lines | 44 / 19,510 | 29 / roughly a third |
+| Workflow files / lines | 44 / 19,510 | 28 / roughly a third |
 | `repo-guards.yml` | 3,199 lines, 221 copied conditions | ~60 lines |
 | Guards wall-clock | 13.6 + 16.0 min | ~5–6 + 16 min; harness ~6–7 once its rows are shown parallel-safe |
 | Add a guard | script + 2–3 YAML edits | the script |
@@ -442,7 +442,7 @@ dependencies?** (Appendix C.3)
 - The first draft proposed one in-job retry on an infrastructure verdict.
   Validation showed it would retry after a test had reported (the
   `system_server` verdict is set after the drive, and an app regression can
-  cause it), which the repository's three existing mechanisms each forbid in
+  cause it), which the repository's existing mechanisms each forbid in
   their own words. **It is withdrawn.**
 - What remains for the owner: two narrow candidates where no app has run —
   the simulator boot crash inside `boot-ios-sim.sh`, and Xcode's "No Xcode
@@ -1931,7 +1931,7 @@ moves to the schedule.
 release-gate audit. It keeps every pull request audited, removes the reds that say nothing
 about the pull request, and makes the release strictly better checked than it is today.
 
-## C.4 Workflow files: 44 → 29
+## C.4 Workflow files: 44 → 28
 
 | Outcome | Files |
 |---|---|
@@ -1940,10 +1940,10 @@ about the pull request, and makes the release strictly better checked than it is
 | Merged into `e2e-android.yml` (12) | `e2e-integration`, `e2e-relay-management`, `e2e-background-catchup`, `e2e-android-resume`, `e2e-fgs-publish`, `e2e-real-gps`, `e2e-clock-skew`, `e2e-kp-rotation`, `e2e-location-provider-toggle`, `e2e-permission-revocation`, `e2e-network-reconnect`, `e2e-profile` (Android jobs; iOS job → `e2e-ios.yml`) |
 | Merged into `e2e-ios.yml` (3) | `e2e-ios-real-gps`, `e2e-ios-auth-tier`, `e2e-ios-background-publish` |
 | Merged into `flutter-check.yml` (1) | `l10n-check.yml` |
-| Deleted (1) | `e2e-live-sync.yml` — its two jobs are `ci.yml`'s `*-live-sync` jobs run by hand; replaced by `e2e-nightly.yml`'s dispatch `filter` (Android: a lane id; iOS: a one-lane batch, B.2) |
+| Deleted (2) | `e2e-live-sync.yml` — its two jobs are `ci.yml`'s `*-live-sync` jobs run by hand; replaced by `e2e-nightly.yml`'s dispatch `filter` (Android: a lane id; iOS: a one-lane batch, B.2); `rerun-runner-losses.yml` (D7) |
 | New (2) | `android-build.yml` (Appendix A.3); the scheduled dependency-audit workflow with its issue filer (C.3) |
 
-27 of today's 44 files remain; with the two new ones the tree holds 29.
+26 of today's 44 files remain; with the two new ones the tree holds 28.
 
 Couplings to update in the same PR as each change:
 - **`check_ci_verdict.sh`**: `GATE_WORKFLOWS` loses `e2e-profile.yml`; the three profile jobs

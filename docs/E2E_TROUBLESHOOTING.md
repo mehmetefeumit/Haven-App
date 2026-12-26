@@ -772,6 +772,10 @@ died.
    at 07:00:54 — 44 minutes later. That overshoot is the signature.
 3. No artifact was uploaded, including the `if: always()` diagnostics.
 
+A machine GitHub takes away in good order leaves another shape: a `failure` job
+whose log holds a runner-written shutdown-signal line, then `The operation was
+canceled.`, with every later step `cancelled` or `skipped` (run 32672237999).
+
 **Do not read it as a lane defect, and do not tune the lane for it.** In run
 32622119290 the lane that died builds ONE APK; `e2e_integration`, which builds
 SEVEN through the same `build-integration-apks.sh` on the same runner image,
@@ -2596,8 +2600,9 @@ launch/attach stall `ios-flake-lib.sh` admits is still retried.
 
 **Symptom.** The step that holds the runner host offline is `cancelled`, not
 failed. The steps affected are the iOS gate's `Launch the candidate offline`,
-the Android gates' `Run the launch gate on the emulator`, and the other
-emulator steps that run `setup-network-guard.sh install`. The job shows the
+the Android gates' `Run the launch gate on the emulator`, the other emulator
+steps that run `setup-network-guard.sh install`, and the `Drive` step of each
+`tooling/e2e/lanes.json` row with `egress-guard`. The job shows the
 runner's `##[error]The operation was canceled.` and no rc. Nothing else in the
 run was cancelled, and the run may conclude `cancelled` or `failure`.
 
