@@ -242,29 +242,25 @@ emulator_options_of() {
 
 cmd_plan() {
   require_valid
-  # At most two build shards, halved by APK count over the rows sorted by
-  # receive path and env, so rows of one env are built together and `build`
-  # clears its Dart outputs as seldom as it can. Each lane carries its shard:
-  # it downloads that shard's APKs and nothing else.
+  # One build shard per receive path: no define is read back from an APK, and a
+  # lane whose APK kept another row's HAVEN_LIVE_SYNC would still run, proving
+  # the other path. Within a shard the rows are sorted by env, so `build` clears
+  # its Dart outputs as seldom as it can. Each lane carries its shard: it
+  # downloads that shard's APKs and nothing else.
   local assign refused
   assign="$(jq -c '
-    ([.lanes[].apks | length] | add) as $total
-    | reduce (.lanes | sort_by(.env.HAVEN_LIVE_SYNC, .env, .id))[] as $l ({before: 0, out: []};
-        ($l.apks | length) as $n
-        | .out += [{id: $l.id, shard: ((2 * .before + $n) / $total | ceil | tostring)}]
-        | .before += $n)
-    | .out' "${MANIFEST}")"
+    .lanes | group_by(.env.HAVEN_LIVE_SYNC) | to_entries
+    | map((.key + 1 | tostring) as $shard | .value | sort_by(.env, .id)[] | {id, shard: $shard})
+  ' "${MANIFEST}")"
   # A shard that outgrew the Build step's cap is refused here, not by a CI
-  # timeout. So is one that mixes the receive paths: no define is read back
-  # from an APK, and a lane whose APK kept the other row's would still run.
+  # timeout.
   refused="$(jq -r --argjson assign "${assign}" --argjson cap "${BUILD_STEP_CAP_SECS}" \
     --argjson cold "${BUILD_COLD_SECS}" --argjson warm "${BUILD_WARM_SECS}" --argjson retry "${BUILD_RETRY_SECS}" '
     INDEX(.lanes[]; .id) as $rows | $assign | group_by(.shard)[]
     | .[0].shard as $shard | map($rows[.id]) as $r
     | ($r | map(.env) | unique | length) as $envs | ($r | map(.apks | length) | add) as $apks
     | ($envs * $cold + ($apks - $envs) * $warm + $retry) as $worst
-    | (if $worst > $cap then "build shard \($shard): \($apks) APK(s) of \($envs) env(s) can take \($worst) s, over the \($cap / 60) min cap of android-build.yml\u0027s Build step (BUILD_STEP_CAP_SECS)" else empty end),
-      (if ($r | map(.env.HAVEN_LIVE_SYNC) | unique | length) > 1 then "build shard \($shard) mixes HAVEN_LIVE_SYNC values, and nothing reads a define back from an APK" else empty end)
+    | (if $worst > $cap then "build shard \($shard): \($apks) APK(s) of \($envs) env(s) can take \($worst) s, over the \($cap / 60) min cap of android-build.yml\u0027s Build step (BUILD_STEP_CAP_SECS)" else empty end)
   ' "${MANIFEST}")"
   [[ -z "${refused}" ]] || die "${refused}"
   local id row lanes='[]' entry
@@ -539,7 +535,7 @@ cmd_restore() {
   while IFS= read -r name; do
     case "${name}" in
       network)
-        timeout 30 adb shell cmd connectivity airplane-mode disable || true
+        timeout 30 adb shell cmd connectivity airplane-mode disable </dev/null || true
         sudo iptables -D OUTPUT -j "${OUTAGE_CHAIN}" 2>/dev/null || true
         sudo iptables -F "${OUTAGE_CHAIN}" 2>/dev/null || true
         sudo iptables -X "${OUTAGE_CHAIN}" 2>/dev/null || true
@@ -619,7 +615,8 @@ diag_slice() {
 diag_adb() {
   local left=$(( DIAG_DEADLINE - SECONDS )) rc=0
   (( left < DIAG_CALL_SECS )) || left="${DIAG_CALL_SECS}"
-  if (( left > 0 )); then timeout -k 5 "${left}" adb "$@" || rc=$?; else rc=124; fi
+  # `adb shell` reads stdin, which in diag_text is the list of slices to come.
+  if (( left > 0 )); then timeout -k 5 "${left}" adb "$@" </dev/null || rc=$?; else rc=124; fi
   (( rc != 124 && rc != 137 )) || echo "no answer in time: adb $*" >> "${STATE}/diag.timeouts"
   return "${rc}"
 }
@@ -831,7 +828,7 @@ self_test() {
   frozen="$(awk '/^readonly FROZEN="$/ { f = 1; next } f && /^"$/ { exit } f' "${REPO_ROOT}/scripts/ci/check_migrating_lanes_frozen.sh")"
   migrating="$(awk '$3 != "retired" && $3 != "new" { print $1 "\t" $2 }' <<<"${frozen}")"
   local -r COMPARED=8
-  local -r SELF_TEST_CASES=$(( 132 + COMPARED * $(grep -c . <<<"${migrating}" || true) ))
+  local -r SELF_TEST_CASES=$(( 131 + COMPARED * $(grep -c . <<<"${migrating}" || true) ))
   # Globals, not locals: the EXIT trap that removes them runs after this
   # function has returned. The staging rule wants the fixture's log directory
   # directly under /tmp.
@@ -940,11 +937,11 @@ self_test() {
 
     # The failure diagnostics, and the belt.
     want="$(run_text "$(step_text "${old}" 'name: Capture host [+] emulator diagnostics')" | awk '/^\{$/ { f = 1; next } /^\} > / { exit } f')"
-    [[ -z "${want}" ]] || want="$(PATH="${tmp}/stub:${PATH}" adb_state=resolved device_state=present bash -c "${want}" 2>&1)"
+    [[ -z "${want}" ]] || want="$(PATH="${tmp}/stub:${PATH}" adb_state=resolved device_state=present bash -c "${want}" 2>&1 </dev/null)"
     got="$(PATH="${tmp}/stub:${PATH}"; DIAG_DEADLINE=$(( SECONDS + 600 )); diag_text "${row}" resolved present 2>&1)"
     same "failure diagnostics" "${want}" "${got}"
     want="$(run_text "$(step_text "${old}" 'name: Restore ')")"
-    want="belt: $(PATH="${tmp}/stub:${PATH}" bash -c "${want}" 2>&1)"
+    want="belt: $(PATH="${tmp}/stub:${PATH}" bash -c "${want}" 2>&1 </dev/null)"
     got="belt: $(PATH="${tmp}/stub:${PATH}"; cmd_restore "${id}" 2>&1)"
     same "connectivity belt" "${want}" "${got}"
   }
@@ -981,13 +978,15 @@ self_test() {
     bad "the real manifest does not render: $(tail -3 "${tmp}/err")"
   fi
   # Stubs that say what they were called with, and answer enough for a filter
-  # or a `head` a slice lost to show.
+  # or a `head` a slice lost to show. `adb shell` reads its stdin, as the real
+  # one does.
   mkdir -p "${tmp}/stub"
   local c
   for c in adb sudo df free; do
     printf '%s\n' '#!/usr/bin/env bash' 'echo "${0##*/} $*"' 'printf "%s\n" ACCESS_{FINE,COARSE,BACKGROUND,MOCK}_LOCATION' 'seq 40' \
       > "${tmp}/stub/${c}"
   done
+  echo '[[ "${0##*/} ${1:-}" != "adb shell" ]] || cat >/dev/null' >> "${tmp}/stub/adb"
   chmod +x "${tmp}"/stub/*
   # A table this cannot read would compare nothing and pass.
   [[ -n "${frozen}" && "$(awk '{ print $1 }' <<<"${frozen}" | LC_ALL=C sort)" == "$(jq -r '.lanes[].id' "${MANIFEST}" | LC_ALL=C sort)" ]] \
@@ -1161,23 +1160,21 @@ EOF
   mv "${in}/android-apks-fx/build-info.json" "${tmp}/held.json"
   expect_rc 2 "refused: no build-info.json" -- verify
 
-  # 3a. plan's shards and build, over four rows of two envs: rows of one env
-  # share a shard; a row's env reaches the builder as its defines; what the
+  # 3a. plan's shards and build, over four rows of three envs: a shard is one
+  # receive path, its rows of one env together; a row's env reaches the builder as its defines; what the
   # previous row's defines were compiled into is gone before the next env's
   # build and kept before the same env's; and prepare accepts what build wrote.
   local m4 b4="${tmp}/built" seen
   echo 'readonly PINNED_LANE_IDS="fa fb fc fd"' > "${root}/scripts/ci/pins4.sh"
   m4="$(fx '.lanes[0] as $l | .lanes = [("fa","fc","fb","fd") | . as $id | $l + {id: $id}
-    | if ($id | IN("fc", "fd")) then .env.HAVEN_FX_LAT = "-1.5" else . end]')"
+    | if $id == "fc" then .env.HAVEN_FX_LAT = "-1.5" elif $id == "fb" then .env.HAVEN_LIVE_SYNC = "true" else . end]')"
   run4() { env PATH="${bin}:${PATH}" HAVEN_LANE_PINNED_FILE="${root}/scripts/ci/pins4.sh" HAVEN_LANE_REPO_ROOT="${root}" HAVEN_LANES_MANIFEST="${m4}" \
     HAVEN_LANE_STATE="${tmp}/state" HAVEN_LANE_APK_DIR="${tmp}/apks4" BUILDS="${tmp}/builds" HAVEN_SCANNER_SHA256="${scanner_sum}" bash "${self}" "$@"; }
   seen="$(run4 plan 2>&1 | sed -n 's/^build_shards=//p')"
-  [[ "$(jq -c 'map(.lanes)' <<<"${seen}")" == '["fc fd","fa fb"]' ]] \
-    && ok "the shards halve the APKs, rows of one env together" || bad "the shards are ${seen}"
-  # plan refuses what the shards were not argued for. Six rows of six envs are
-  # three cold builds a shard; one env fits 16 APKs and not 17; three rows
-  # whose receive path changes inside a shard are never built together.
-  echo 'readonly PINNED_LANE_IDS="fa fb fc fd fe ff"' > "${root}/scripts/ci/pins6.sh"
+  [[ "$(jq -c 'map(.lanes)' <<<"${seen}")" == '["fc fa fd","fb"]' ]] \
+    && ok "a shard is one receive path, its rows of one env together" || bad "the shards are ${seen}"
+  # plan refuses what the Build step's cap was not argued for: three cold
+  # builds in a shard, or one env's 17 APKs where 16 fit.
   echo 'readonly PINNED_LANE_IDS="fa fb fc"' > "${root}/scripts/ci/pins3.sh"
   plan_as() { env HAVEN_LANE_PINNED_FILE="${root}/scripts/ci/$1.sh" HAVEN_LANE_REPO_ROOT="${root}" HAVEN_LANES_MANIFEST="$2" bash "${self}" plan; }
   local k
@@ -1185,13 +1182,10 @@ EOF
   many() { fx ".lanes[0].drive[0].argv = [\"tooling/e2e/ci/run-fixture.sh\"] | .lanes[0].apks = [range(1; $1 + 1) | {target: \"integration_test/n\(.)_test.dart\"}]"; }
   expect_rc 0 "a shard of 16 APKs of one env plans" -- plan_as pins "$(many 16)"
   expect_rc 2 "a shard of 17 APKs is refused" -- plan_as pins "$(many 17)"
-  expect_rc 2 "a shard of three envs is refused" -- plan_as pins6 \
-    "$(fx '.lanes[0] as $l | .lanes = [("fa","fb","fc","fd","fe","ff") | . as $id | $l + {id: $id} | .env.HAVEN_FX = $id]')"
-  local mixed
-  mixed="$(fx '.lanes[0] as $l | .lanes = [("fa","fb","fc") | . as $id | $l + {id: $id} | .env.HAVEN_LIVE_SYNC = (if $id == "fa" then "false" else "true" end)]')"
-  expect_rc 2 "a shard of both receive paths is refused" -- plan_as pins3 "${mixed}"
-  [[ "$(plan_as pins "$(many 17)" 2>&1)" == *"over the 30 min cap of android-build.yml's Build step"* && "$(plan_as pins3 "${mixed}" 2>&1)" == *"mixes HAVEN_LIVE_SYNC"* ]] \
-    && ok "and each refusal names its reason" || bad "a shard's refusal does not name its reason"
+  expect_rc 2 "a shard of three envs is refused" -- plan_as pins3 \
+    "$(fx '.lanes[0] as $l | .lanes = [("fa","fb","fc") | . as $id | $l + {id: $id} | .env.HAVEN_FX = $id]')"
+  [[ "$(plan_as pins "$(many 17)" 2>&1)" == *"over the 30 min cap of android-build.yml's Build step"* ]] \
+    && ok "and the refusal names the cap" || bad "a shard's refusal does not name the cap"
   cat > "${root}/tooling/e2e/ci/build-integration-apks.sh" <<'EOF'
 #!/usr/bin/env bash
 [[ -e build/app/kept ]] && app=kept || app=clean
@@ -1202,7 +1196,7 @@ mkdir -p build/app build/rust_lib_haven .dart_tool/flutter_build "${HAVEN_LANE_A
 touch build/app/kept build/rust_lib_haven/kept .dart_tool/flutter_build/kept
 echo apk > "${HAVEN_LANE_APK_DIR}/a_test.apk"
 EOF
-  expect_rc 0 "build builds a shard whose rows' env differ" -- run4 build "${b4}" fa fb fc
+  expect_rc 0 "build builds a shard whose rows' env differ" -- run4 build "${b4}" fa fd fc
   [[ "$(cat "${tmp}/builds")" == "clean clean clean live=false integration_test/a_test.dart
 kept kept kept live=false integration_test/a_test.dart
 clean clean kept live=false --dart-define=HAVEN_FX_LAT=-1.5 integration_test/a_test.dart" ]] \
