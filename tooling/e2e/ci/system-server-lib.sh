@@ -6,9 +6,10 @@
 # --self-test.
 #
 # A lane reads the identity before its drive and again after it (B5, which
-# drives twice, in `fail()` itself), and its `fail()` reports infrastructure (rc 75) instead of a product finding only
-# when the two prove a restart. Fixed words only on the way out: the pid and
-# the start count are compared, never printed (Security Rule 15).
+# drives twice, in `fail()` itself), and its `fail()` reports infrastructure
+# (rc 75) instead of a product finding only when the two prove a restart. Fixed
+# words only on the way out: the pid and the start count are compared, never
+# printed (Security Rule 15).
 #
 # ## Usage
 #

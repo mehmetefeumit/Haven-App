@@ -185,8 +185,8 @@ b3_fused_state() {
 }
 
 # b3_drop_fused — takes the `fused` provider away from everything registered on
-# it and gives it back. Echoes `<state before>-<state while away>`, which is
-# `enabled-mock` when the loss was made.
+# it and gives it back. Echoes `<state before>-<state while away>`: the loss was
+# made when the second half is `mock`, whatever the read before it brought back.
 #
 # The app-op is what the shell needs to install a test provider; the emulator
 # is thrown away after this drive, so it stays.
@@ -206,7 +206,7 @@ b3_drop_fused() {
 b3_loss_not_made() {
   grep -aqF -- "${MARK_AWAITING_LOSS}" "${DRIVE_LOG}" "${LOGCAT_FILE}" 2>/dev/null \
     && ! grep -aqF -- "${MARK_STREAM_LOST}" "${DRIVE_LOG}" "${LOGCAT_FILE}" 2>/dev/null \
-    && [[ "$(cat "${STREAM_LOSS_FILE}" 2>/dev/null)" != "enabled-mock" ]]
+    && [[ "$(cat "${STREAM_LOSS_FILE}" 2>/dev/null)" != *-mock ]]
 }
 
 # The reads around the drive that `system_server_restarted` compares. Empty
@@ -261,7 +261,7 @@ fail() {
 # ---------------------------------------------------------------------------
 run_self_test() {
   local tmp fails=0 checked=0
-  local -r SELF_TEST_FIXTURES=48
+  local -r SELF_TEST_FIXTURES=49
   tmp="$(mktemp -d)"
   # shellcheck disable=SC2064
   trap "rm -rf '${tmp}'" RETURN
@@ -618,6 +618,7 @@ run_self_test() {
   for fail_case in \
     "75;${MARK_AWAITING_LOSS};enabled-enabled;a loss that was never made is infrastructure" \
     "1;${MARK_AWAITING_LOSS};enabled-mock;a loss the stream never reported is a product red" \
+    "1;${MARK_AWAITING_LOSS};absent-mock;…even when the read before the loss brought nothing back" \
     "1;${MARK_AWAITING_LOSS}|${MARK_STREAM_LOST};enabled-enabled;a loss the stream reported and never outlived is a product red" \
     '1;[b3] PUBLISHED n=1;enabled-enabled;a failure before the leg is a product red'; do
     IFS=';' read -r want_rc lines loss label <<<"${fail_case}"

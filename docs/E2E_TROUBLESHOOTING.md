@@ -1695,13 +1695,19 @@ system process died during the drive and the oracle blamed the app for it.
 LocationManagerService while holding its own lock, and LocationManagerService
 calls the HAL while holding the lock that report needs. A change to a running
 GPS session at the wrong instant deadlocks the two, and about 100 s later the
-Watchdog kills `system_server`. What makes the change in B3 and B5 is Play
-services' one restart after a fresh boot: it met an open session in 11 of 114
-captures read, and one of those deadlocked (job 152703712305: `binder thread
-pool (2 threads) starved`, then a Watchdog stack in `native_stop`). The three
-lanes therefore wait for that restart before their first session (failure mode
-15c). B1's deaths fit the same two locks, but no capture shows what triggered
-them, so there the wait may not be enough.
+Watchdog kills `system_server`. One job shows Play services' one restart after
+a fresh boot making that change (job 152703712305: `binder thread pool (2
+threads) starved` right after it, then a Watchdog stack in `native_stop`); for
+the other B3 and B5 deaths it is inferred, from sessions that never delivered a
+fix. The restart met an open session in 11 of 114 captures read, and only that
+one deadlocked. The three lanes therefore wait for it before their first session
+(failure mode 15c). B1's deaths fit the same two locks, but no capture shows
+what triggered them, so there the wait may not be enough.
+
+**A deadlock inside B3's stream-loss leg reads as a product red.** Each wait of
+that leg is 60 s and the Watchdog takes about 100 s, so the lane ends
+`B3-LANE-FAIL`, rc 1, before `system_server` has restarted: look for `binder
+thread pool (2 threads) starved` in the logcat before suspecting the app.
 
 **If it recurs.** The lane is still red, and rc 75 is special-cased nowhere: it
 is never retried and never read as a pass. Re-run it, and read the logcat
