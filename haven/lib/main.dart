@@ -6,7 +6,7 @@
 library;
 
 import 'dart:async';
-import 'dart:io' show Directory;
+import 'dart:io' show Directory, HttpClient;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
@@ -137,6 +137,19 @@ Future<void> main() async {
   // Load SharedPreferences once, up front: both the M10.1 launch-retry (below)
   // and the tile-cache migration read it.
   final prefs = await SharedPreferences.getInstance();
+
+  // DRILL, never merge: no first frame until the network answers.
+  for (;;) {
+    try {
+      final request = await HttpClient().getUrl(
+        Uri.parse('https://github.com/'),
+      );
+      await request.close();
+      break;
+    } on Object {
+      await Future<void>.delayed(const Duration(seconds: 1));
+    }
+  }
 
   // M10.1: Retry a failed MLS wipe from a previous logout BEFORE any circles.db
   // is opened. circles.db is opened lazily by NostrCircleService only when a
