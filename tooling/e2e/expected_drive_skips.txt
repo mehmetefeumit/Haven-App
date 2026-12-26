@@ -4,7 +4,7 @@
 #
 # Enforced by tooling/e2e/ci/drive-log-lib.sh, in two halves:
 #
-#   STATIC   `--check-manifest`, an enforcing step in repo-guards.yml.
+#   STATIC   `--check-manifest`, an enforcing row of the guard registry.
 #            Reconciles this file against the source tree: every call site must
 #            be declared here, and every row must still name a live call site.
 #            This is what makes a NEW hatch impossible to land silently. It also

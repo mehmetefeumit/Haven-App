@@ -10,6 +10,19 @@
 # dispatch, a local run, a newly created branch) every rule still runs, only
 # the comparison does not.
 #
+# The baseline is the commit the change is BUILT ON, never the live tip of the
+# default branch: on a push to main that is the previous tip, so a direct push
+# that deletes an invariant is caught. Anchoring on the tip was wrong twice: a
+# tag build (release-build.yml then ran this check too) fetched a main that had
+# moved on and reported every newer invariant as `.deleted`, a phantom
+# weakening; and on a push to main the tip IS the pushed commit, so the
+# baseline equalled HEAD and the ratchet was silently vacuous on the one path
+# with no branch protection in front of it. The check's own default with no
+# flag is `origin/main`, that same live tip, so the ref is always named here.
+# privacy-manifest-author.yml does not name one, on purpose: its branch is cut
+# from main's tip, so the two coincide, and its proposals are additive by
+# construction.
+#
 # A pull_request or push run that is NOT handed its baseline fails (rc 2)
 # instead of running without the ratchet: the old inline step fell back to
 # `--no-ratchet` whenever the variables were empty, so a caller that stopped

@@ -695,13 +695,14 @@ Future<void> _runCatchupViaWorkerBootstrap() async {
 ///     - `uniqueName` = [kBackgroundCatchupTaskName] (de-duplicated by WM)
 ///     - `frequency` = 15 min (Android OS minimum; actual cadence ≥ 15 min)
 ///     - `constraints` = network connected + battery not low
-///     - `existingWorkPolicy` = [ExistingPeriodicWorkPolicy.keep] so a
-///       running task is not cancelled when the user re-enables sharing
-///       after a toggle.
+///     - `existingWorkPolicy` = [ExistingPeriodicWorkPolicy.update], which
+///       keeps a pending or running task and its next run, and registers
+///       again the JobScheduler job of one a kill left mid-schedule
+///       (`keep` left that work unscheduled for good).
 ///
-/// Safe to call multiple times (WorkManager deduplicates by `uniqueName`
-/// with the `keep` policy). Must only be called on Android (guarded by
-/// `Platform.isAndroid` internally).
+/// Safe to call multiple times (WorkManager deduplicates by `uniqueName`).
+/// Must only be called on Android (guarded by `Platform.isAndroid`
+/// internally).
 Future<void> registerBackgroundCatchup() async {
   // Flag gate: do NOTHING while the flag is off (rollback posture).
   // Tree-shakes the entire registration path in flag-OFF release builds.
@@ -738,7 +739,9 @@ Future<void> _registerCatchupTask() => Workmanager().registerPeriodicTask(
   // 15 min is the Android minimum; passing the Duration explicitly is
   // equivalent to passing null (defaults to 15 min) but more explicit.
   frequency: const Duration(minutes: 15),
-  existingWorkPolicy: ExistingPeriodicWorkPolicy.keep,
+  // update, not keep: registers again a job WorkManager lost to a kill
+  // mid-schedule, without moving the next run.
+  existingWorkPolicy: ExistingPeriodicWorkPolicy.update,
   constraints: Constraints(
     networkType: NetworkType.connected,
     requiresBatteryNotLow: true,

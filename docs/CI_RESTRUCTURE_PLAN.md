@@ -1,6 +1,6 @@
 # CI restructure plan
 
-Status: **phases 0, 1a and 3 built (§8.1–§8.3); phase 4 step 1 built beside the old lane (§8.4); the rest is PLAN.** Drafted 2026-12-17 from a full
+Status: **phases 0, 1 and 3 built (§8.1–§8.3); phase 4 step 1 built beside the old lane (§8.4); the rest is PLAN.** Drafted 2026-12-17 from a full
 read of the CI tree and from GitHub Actions run history, then reviewed by
 three independent validators whose findings are folded in (§11). Five owner
 decisions (§7) are open; the phases in §8 do not start until they are
@@ -558,15 +558,15 @@ actionlint only; a re-run of `relay-image` replacing its artifact
 (`overwrite: true`); a lane meeting a damaged copy (local Docker only); a
 failed HTML render.
 
-### 8.2 Phase 1 as built: the registry beside the steps (2026-12-18)
+### 8.2 Phase 1 as built: the registry beside the steps (2026-12-18), then in their place (2026-12-26)
 
-Phase 1 ships in two halves. **1a** (this record) adds the registry and runs
+Phase 1 ships in two halves. **1a** (the first record below) adds the registry and runs
 it in two new jobs of `repo-guards.yml` beside the 228 old steps; nothing
 old is removed. **1b** deletes the old steps, their comments and
 `check_repo_guards_step_conditions.sh`, points `run_source_guards.sh` and
 privacy rule 6 at the registry, and gives the registry jobs the old jobs'
 names — after the parity of C.6 (five green main runs side by side, and a
-red drill) has been shown.
+red drill) has been shown. Its record follows 1a's.
 
 | Item | Built | Differs from C.1 |
 |---|---|---|
@@ -601,13 +601,44 @@ requests, so a temporary push-triggered workflow on the branch (deleted when
 | 50383576757 | `db28baa9` (the red drill, reverted in the next commit) | Three guards broken in one commit — the privacy ratchet (one invariant's status downgraded), a grep check (INTERNET stripped from the manifest) and a harness self-test (the drive-log failure pattern lost a signal). Old jobs: red on exactly those three steps. Registry: static red on exactly those two rows, the ratchet naming `INV-L-CIPHERTEXT-ONLY-EGRESS.status`, and the parity step after them still ran; harness red on exactly the drive-log self-test (1 of 52 rows, every row after it run). Each path named all three |
 
 
+**1b as built (2026-12-26).** The precondition held: the old jobs ("Static
+checks", "E2E harness self-tests") and the registry jobs beside them were all
+four green on each of the 11 consecutive completed main `ci.yml` push runs
+50447447716, 50509191253, 50590032925, 50654452372, 50685881877,
+50720387300, 50846762331, 51524942587, 51625832487, 51691257989 and
+51817294543 (read from the jobs API, both pages, `filter=latest`; the runs
+cancelled between them ran no guard to completion; seven of the 11 were red
+elsewhere), against C.6's five, and the red drill was run 50383576757 (above).
+
+| Item | Built | Differs from C.1 / C.6 |
+|---|---|---|
+| The steps | `repo-guards.yml` has no guard step: 3,447 lines and 247 steps become 130 lines, two jobs, each a checkout, the tool install, the harness job's Dart and its own run of privacy rule 6, and one `run_guards.sh` step (`--group static --baseline auto`; `--group harness`). Before each step was deleted its rationale was found in its script's header, or moved there: eleven were moved (`check_lcov_aggregate.sh`, `check_no_tile_cache_secrets.sh`, `check_gradle_build_hardened.sh`, `check_sqlcipher_logger_omitted.sh`, `check_ios_app_sdk.sh`, `check-wire-planes.sh`, `check_e2e_step_timeout_ordering.sh`, `ensure_ci_tools.sh`, `summarize-created-at-gaps.sh`, `privacy_invariants_ratchet.sh`, and the harness job's own reason, into the workflow header); the rest were already there or said only where a step ran, which `guards.manifest` now says | — |
+| Job names | the registry jobs are "Static checks" and "E2E harness self-tests", the names the release gate pins; `check_ci_verdict.sh` no longer requires the "(registry)" pair | — |
+| Groups | `repo-guards.yml` takes a `group` input (`all`, `static`, `harness`) and refuses another in a `group` job, as `rust-check.yml` does; `ci.yml` calls it twice, `guards` (static) and `guards-harness` (harness), both named "Repo Guards", and `verdict` needs both. `check_ci_verdict.sh` exempts the skipped `group` job and accepts each group's skipped copy of the other's job | C.1 kept one caller. Two let a `needs:` name the static checks alone (§8.3) |
+| Retired | `check_repo_guards_step_conditions.sh` and its self-test, with `retired` lines: its rule moved into privacy rule 6 (below), over the two jobs left, and `run_guards.sh --self-test` already proves the runner keeps going after a failing, timed-out or killed row. `scripts/ci/migration/check_guard_parity.py`, which ran only in the registry job and held nothing once the old jobs were gone | — |
+| Pre-commit | `run_source_guards.sh` runs `run_guards.sh --fast` in a temporary output directory: 85 rows where its grep of the workflow found 81, the five it missed (`check_coverage_floors.sh --lint`, `check_no_google_services.sh --static`, `check_vendored_current.sh --static`, `app-install-lib.sh --check-installs`, `drive-log-lib.sh --check-manifest`) now in, the retired check out | — |
+| Privacy rule 6 | a citation without `#workflow=` is wired when `run_guards.sh --list` has an enforcing row for it, and both runner steps of `repo-guards.yml` are intact whatever is cited: each is exactly its command (so no `--fast`, no `\|\| true`, the static one against the baseline), not `continue-on-error`, in a job whose `if:` selects its group alone, and some push/pull_request caller asks for each group; each job that runs the registry begins with `id: checkout` (no `if:`, no `continue-on-error`) and every later step carries exactly `${{ !cancelled() && steps.checkout.outcome == 'success' }}`. The check is a row of the static step, so an edit that skips that step, or swallows its failure, would hide the check with it and leave the job, `verdict` and the release gate green; the harness job therefore runs it too, in one step with no `if:` (so no step id can skip it), which the rule requires. A cited guard counts only when its row runs exactly `bash <path>`: a row with arguments (`enforce-args`) or a wrapper (`enforce-cmd`) may run a self-test, another mode or nothing, which no text check can tell from enforcement; such a guard is cited by `#workflow=`. `run_guards.sh` also refuses (rc 2) an enforcing row that runs a `--self-test`. `#workflow=` citations are read step by step as before. The fixtures are re-expressed against a fixture registry, with an excluded guard, a path named only in a manifest comment, a self-test-only row, a `--fast` step, an enforce-elsewhere path, `\|\| true`, a job `if:` naming no group, callers asking for one group only, and an unreadable registry, and the retired check's fixtures ported (a misspelt step id, a checkout without its `id:`, not first or conditional, a setup step with no `if:`, one commented out or inside `with:`), plus an `enforce-args` row (`--self-test`, any other argument) and an `enforce-cmd` wrapper (one that never runs its guard, one that runs its `--self-test`, one that runs it plainly), and the harness job's own run of the check missing, conditional, `continue-on-error`, swallowed or moved to the static job, and `continue-on-error` on either job; 139 fixtures | the caller check is new: a reusable workflow whose jobs all skip reports success to its caller, so `ci.yml` asking only for the harness group would have left every static row unrun and green. C.1 allowed a runner step with no `if:` and checked no setup step: a condition on a misspelt step id, or a checkout that lost its `id:`, skips every step and the job ends green with no row run, and a setup step with no `if:` is run 44523702729's wrong-cause cascade, so the retired check's whole rule is kept |
+| iOS tier | the six iOS-only jobs (`launch-gate-ios`, `e2e-ios`, `e2e-ios-live-sync`, `e2e-ios-real-gps`, `e2e-ios-auth-tier`, `e2e-ios-background-publish`) need `[rust, guards, flutter]`, the static checks and analysis, which usually end before `rust` | `e2e-profile` is not among them: it runs the Android and iOS jobs in one workflow, and an analysis or guard failure would hold its Android job back too. Debug Builds keeps both guard jobs, as it had the one |
+
+**Coverage, re-proved.** Every command the two old jobs ran at `origin/main`
+(239, read with the parity script's own parser before it was deleted) is a
+row of HEAD's registry with the same group, kind and cap, except the tool
+install (still a step of both jobs, its self-test a row), the privacy check's
+two inline forms (one row, run through `privacy_invariants_ratchet.sh`), and
+the two retired rows. HEAD's `--list --group all` differs from `origin/main`'s
+by those two rows and nothing else; the five rows the old jobs never ran stay.
+
+Not run on a runner: the two-caller shape, the `group` input and the iOS
+jobs' new edges; `check_all_jobs_passed.sh`, `check_ci_verdict.sh` and rule 6
+hold them, and actionlint read the workflows.
+
 ### 8.3 Phase 3 as built: the unit tier (2026-12-19)
 
 | Item | Built | Differs from C.2 / C.6 |
 |---|---|---|
 | One test compile for haven-core | The `haven-core` job no longer runs `cargo test --no-run`. The suite job builds the three examples (`upgrade_fixture`, `release_peer`, `mixed_version_exchange`) after its tests, with `cargo build --profile test --examples` | Not `--examples` on the suite's `cargo test`: that builds each example as a test harness, with `cfg(test)` on, where `--no-run` builds it as the plain binary it ships as. On a scratch crate, an example whose `main` calls a `#[cfg(not(test))]` function builds under `--no-run` and fails under `cargo test --tests --examples`. Cargo's unit graph (`--unit-graph`, read locally with `RUSTC_BOOTSTRAP=1`; nothing built) shows `cargo test --tests` plus `cargo build --profile test --examples` producing every one of `--no-run`'s 526 units except the doctest unit, which the `haven-core` job's `cargo test --doc` compiles and runs; the two profiles' settings are identical here, and Cargo keys an artifact by a profile's settings, not its name. The test profile is the one `mixed_version_exchange.sh` already builds two of the examples with, so its build finds them done. A test or example that does not compile still reddens the `haven-core` job, at clippy (`--all-targets` type-checks both; the drill below shows it); only a link error, which clippy does not reach, now waits for the suite job, which no device lane waits for — the run is red either way, as C.2 says |
 | Analyze and l10n in one job | `flutter-check.yml`, job "flutter analyze + l10n parity": `flutter analyze --no-fatal-infos`, then `check_l10n_parity.sh` under `if: ${{ !cancelled() }}`, so it runs whatever the analysis concluded. The analysis runs first because the parity script regenerates `lib/l10n` in the checkout. Cap 15 min. `l10n-check.yml` and ci.yml's `localization` job are deleted, ci.yml has four stages, and the registry's row for the parity script names its new workflow with a `changed` line | `check_ci_verdict.sh` is unchanged: neither job is in the release gate's workflows |
-| Fast gate | The job every device lane waits for loses the duplicate compile (below) | The iOS tier's extra needs (guards static and analyze) wait for phase 1b. A `needs:` names a whole `ci.yml` job, and `guards` ends with the harness jobs today (17.7 and 22.1 min in run 50370889887); analyze alone would add an edge, and an infrastructure failure of the Flutter job would skip seven iOS jobs, for a gate that catches only part of a static break. Phase 1b, which renames the registry jobs, is where `ci.yml` can call the static group alone |
+| Fast gate | The job every device lane waits for loses the duplicate compile (below) | The iOS tier's extra needs (guards static and analyze) waited for phase 1b, which built them (§8.2). A `needs:` names a whole `ci.yml` job, and `guards` ends with the harness jobs today (17.7 and 22.1 min in run 50370889887); analyze alone would add an edge, and an infrastructure failure of the Flutter job would skip seven iOS jobs, for a gate that catches only part of a static break. Phase 1b, which renames the registry jobs, is where `ci.yml` can call the static group alone |
 | Timeouts | none left to add | phase 0 added every one C.2 lists |
 | Cache keys | measured; **no key changed** | see below |
 
@@ -625,7 +656,7 @@ requests, so a temporary push-triggered workflow on the branch (deleted when
 
 ### 8.4 Phase 4, step 1 as built: the first lane beside its old workflow (2026-12-19)
 
-One lane moves first, clock-skew, chosen because it has no oracle, no proxy and one APK. It runs twice in every run until parity is shown: as before in `e2e-clock-skew.yml`, and as the one row of `tooling/e2e/lanes.json` through the new path.
+One lane moves first, clock-skew, chosen because it has no oracle, no proxy and one APK. It ran twice in every run until parity was shown: as before in `e2e-clock-skew.yml`, and as the one row of `tooling/e2e/lanes.json` through the new path. Parity is shown (below), and the old workflow and its `ci.yml` job are deleted.
 
 | Item | Built | Differs from Appendix A |
 |---|---|---|
@@ -653,7 +684,15 @@ Not yet re-pointed, because nothing they key on has moved: privacy rule 6, `reru
 
 **Mechanics measured before building on them.** A re-run of failed jobs reads attempt 1's artifact: run 50456859878, a producer job uploading an artifact and its digest as an output, and a consumer job failing on attempt 1. On attempt 2 only the consumer ran, downloaded the artifact attempt 1 uploaded (the copy's start time unchanged), and read the same digest from the kept output. So a re-run lane needs no rebuild — within the 3 days the shard's APKs and the scanner are kept; a lane leg re-run later fails at its fetch, a harness red, and the whole run is re-run instead.
 
-**Parity (C.6), where it stands.** (2) The argv diff: the rendered drive command equals the old step's except the deadline's label (`"clock-skew drive"` against `"e2e-clock-skew drive"`), and the self-test holds that while both exist; the emulator options and both caps are equal too. (1) Five consecutive green main runs side by side, and (3) the red drill on this lane class, are recorded below as they happen; the old workflow is deleted only after both.
+**Parity (C.6), shown.** (1) Nine consecutive completed main runs ran both paths, each green on both: 50509191253, 50590032925, 50654452372, 50685881877, 50720387300, 50846762331, 51524942587, 51691257989 and 51817294543 (51625832487, between the seventh and the eighth, skipped both). (2) The argv diff: the rendered drive command equals the old step's except the deadline's label (`"clock-skew drive"` against `"e2e-clock-skew drive"`); the emulator options and both caps are equal too. `lane.sh --self-test` compared them with the old file while both existed, and holds the old step's drive command and emulator options as literals since. (3) The red drill, run 51889295690 on draft pull request #209, closed unmerged: three breaks in one commit (`a4878ee2`). One lane run gives one runner exit code, and a leak in the logcat deletes the captures the oracle reads, so each break sits where it cannot hide another:
+
+| Break | Old job (`e2e_clock_skew`) | New job (`lane (clock-skew)`) |
+|---|---|---|
+| `ClockSkewDetector.minCorroboratingSources` 2 → 3 | the emulator step red: the oracle's check 4 names `peer-corroborated`, `surface-behind` and `surface-distinct` and nothing else, then `B8-LANE-FAIL` and the NOTE that `flutter drive` exited 1 | `Drive` red on the same lines |
+| the relay dump cut to one line, under its sealed floor of 7 | the same step: `sink class relay holds 1 line(s), below its declared floor of 7`, `META-FLOOR (rc 4)`, the captures kept for triage | the same in `Drive`; `Finish the lane`'s staging scan rc 4 as well |
+| the canary coordinate mounted where the failure diagnostics' `df -h` prints it | the diagnostics step red: ten `LEAK:` lines on `diag.log:18` (nine coordinate encodings and `S5`), `scan-logs: LEAK (rc 1)` | `Finish the lane` red with the same ten lines, `finish: diagnostics scan rc 1, staging scan rc 4`; `Judge the lane` red, `product (drive rc 1, finish rc 1)` |
+
+The artifacts were not opened (their storage host is outside this record's network), so that each path uploaded `DIAG_LEAK.txt` in place of the diag rests on the step code the leak verdict runs, not on a listing. The run was cancelled once these jobs and `Coverage / flutter-coverage` had finished, to free the macOS runners other pull requests waited on; of the 42 jobs that had finished, only those three were red. `flutter-coverage` failed exactly the tests that pin the two-source rule (four in `clock_skew_detector_test.dart`, one in `location_sharing_clock_skew_test.dart`, one in `test/e2e/clock_skew_oracles_test.dart`), as the product break must. So the old workflow and its `ci.yml` job are deleted, and three guards move with them: `check_migrating_lanes_frozen.sh` reads `retired` for it; `check_diag_scan_exit_codes.sh`'s floor of leak-reporting diagnostics steps falls from 7 to 6, re-counted by hand (A.5 row 14), the seventh now `lane.sh finish`'s, whose codes its self-test (5b) holds; and `check_wire_oracle_lane_reachable.sh` drops the old job's exemption, which it reds as stale once the job is gone. The guards left un-re-pointed above key on nothing of clock-skew's.
 
 ### 8.5 Phase 2 as built: dependency audits by owner decision D1 (2026-12-19)
 
@@ -809,7 +848,7 @@ comments, so each row carries a `why` string. Schema (Android fields):
 Step and job caps are **derived**, never typed: `step_cap = deadline_min + 1
 (kill grace) + 7 (boot timeout 420 s) + 2`, `job_cap = fixed template step caps
 + step_cap + uncapped_min` — the same arithmetic the lane headers do by hand
-today (e2e-clock-skew.yml:263: "41m = 31 + 1 + 7 …").
+today (e2e-clock-skew.yml:263, before §8.4 deleted it: "41m = 31 + 1 + 7 …").
 
 Worked rows:
 
