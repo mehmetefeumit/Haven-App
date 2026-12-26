@@ -29,7 +29,7 @@ use haven_core::relay::fanout::{
     Claimed, EvolutionStatus, FanoutClock, FanoutSend, FanoutTargetOutcome, Publishing,
     RelayMappedFanout, Taken, RESUME_BUDGET_MS,
 };
-use haven_core::relay::live_sync::{CircleSpec, Claim};
+use haven_core::relay::live_sync::CircleSpec;
 use haven_core::relay::{FanoutTransport, PublishResult, RelayManager, RelayResult};
 use nostr::Event;
 
@@ -678,19 +678,13 @@ pub(crate) async fn settle_post_join(
     devices: &[SimDevice],
     group: &GroupId,
 ) -> Result<(), RigError> {
-    let live = joiner.engine().ok().filter(|_| !joiner.offline);
-    if let Some(core) = live {
-        // Production's order: settle first, then close every REQ.
-        core.settle_before_pause().await;
-        core.pause_subscriptions()
-            .await
-            .map_err(|_| RigError::Core(Step::PauseEngine))?;
+    let live = joiner.engine().is_ok() && !joiner.offline;
+    if live {
+        joiner.pause_engine().await?;
     }
     let settled = make_post_join(joiner, devices, group).await;
-    if let Some(core) = live {
-        core.resume_after_background(Claim::Foreground)
-            .await
-            .map_err(|_| RigError::Core(Step::ResumeEngine))?;
+    if live {
+        joiner.resume_engine().await?;
     }
     settled
 }
