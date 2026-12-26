@@ -677,7 +677,7 @@ pub(crate) async fn settle_post_join(
 ) -> Result<(), RigError> {
     let session = joiner.session()?;
     let ahead =
-        u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0) + 24 * 60 * 60 * 1_000;
+        u64::try_from(haven_core::util::unix_now_millis()).unwrap_or(0) + 24 * 60 * 60 * 1_000;
     session.set_legacy_clock_for_test(ahead);
     session.mark_caught_up_for_test(group);
     // Past grace, quiet and jitter; and past the spacing an earlier circle's

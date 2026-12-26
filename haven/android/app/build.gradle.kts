@@ -79,6 +79,15 @@ android {
     }
 }
 
+// The Android 13 framework Robolectric runs ResumeWatchdogArmTest.kt on (its
+// @Config sdk), resolved by Gradle so that the deps job's havenResolveAll puts
+// it in the run's offline set; Robolectric would otherwise fetch it from Maven
+// Central itself, at test time, past Gradle's offline mode.
+val robolectricAndroidAll: Configuration by configurations.creating {
+    isCanBeConsumed = false
+    isTransitive = false
+}
+
 dependencies {
     // Workaround for https://github.com/flutter/flutter/issues/56591
     // The integration_test plugin is registered in GeneratedPluginRegistrant
@@ -123,6 +132,32 @@ dependencies {
     // Test-only: nothing of it reaches the APK, and JUnit 4 with its one
     // dependency (hamcrest-core) carries no Google class.
     testImplementation("junit:junit:4.13.2")
+    // ResumeWatchdogArmTest.kt drives a real WorkManager against Robolectric's
+    // JobScheduler and SQLite. Test-only, like JUnit: no Robolectric class
+    // reaches the APK. Room at the version work-runtime 2.11.2 already brings
+    // the APK: WorkDatabase extends RoomDatabase, which work-runtime keeps off
+    // the compile classpath.
+    testImplementation("org.robolectric:robolectric:4.18.1")
+    testImplementation("androidx.room:room-runtime:2.7.0")
+    robolectricAndroidAll("org.robolectric:android-all-instrumented:13-robolectric-9030017-i7")
+}
+
+tasks.withType<Test>().configureEach {
+    inputs.files(robolectricAndroidAll).withPropertyName("robolectricAndroidAll")
+    val androidAll: FileCollection = robolectricAndroidAll
+    jvmArgumentProviders.add(
+        CommandLineArgumentProvider {
+            listOf(
+                "-Drobolectric.offline=true",
+                "-Drobolectric.dependency.dir=${androidAll.singleFile.parentFile.absolutePath}",
+            )
+        },
+    )
+    // Name every test in the job log, so CI shows which ones ran, not only
+    // that the task passed.
+    testLogging {
+        events("passed", "skipped", "failed")
+    }
 }
 
 // The lock beside this file records every Maven module the release APK

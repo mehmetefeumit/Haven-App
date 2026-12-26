@@ -307,7 +307,15 @@ fn a_tick_is_carried_as_given_and_never_becomes_an_instant() {
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/coverage.rs"),
     )
     .expect("the module's source is readable");
-    for clock in ["SystemTime", "Instant", "Utc", "chrono", "now()"] {
+    for clock in [
+        "SystemTime",
+        "Instant",
+        "Utc",
+        "chrono",
+        "jiff",
+        "unix_now",
+        "now()",
+    ] {
         assert!(
             !source.contains(clock),
             "coverage.rs reads no clock, so no field of it can be an instant"

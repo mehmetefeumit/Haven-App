@@ -5361,7 +5361,7 @@ impl SessionManager {
                 return set;
             }
         }
-        u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0)
+        u64::try_from(crate::util::unix_now_millis()).unwrap_or(0)
     }
 
     /// Sets what [`Self::legacy_now_ms`] answers: a driver test's clock is
@@ -14904,7 +14904,7 @@ fn try_recordless_removals(
     mut highest_ref: u64,
     notes: &dyn CommitNotes,
 ) -> StorageResult<()> {
-    let now_ms = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0);
+    let now_ms = u64::try_from(crate::util::unix_now_millis()).unwrap_or(0);
     for group_id in store.list_groups()? {
         if settled.contains(&group_id) {
             continue;

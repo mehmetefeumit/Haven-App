@@ -370,7 +370,7 @@ RED and a human re-runs it; nothing is skipped into a pass
    top build, in a build it includes, and in one it includes through
    `pluginManagement`, as Flutter's `flutter_tools` is.
 5. Packs `~/.gradle/caches/modules-2` and the unpacked wrapper distribution
-   (~2.3 GB, zstd) with the Flutter version, and uploads `gradle-deps` (7 days).
+   (~2.4 GB, zstd) with the Flutter version, and uploads `gradle-deps` (7 days).
 
 **Read the red step.**
 
@@ -2836,11 +2836,21 @@ JobScheduler from AOSP `android14-release`.
   S1's gap.
 
 **From the product code and WorkManager's API documentation.** *S3, the
-arming leaves no gap.* Both jobs are armed at every task start with `KEEP`
-(`ResumeWatchdog.arm`; `_registerCatchupTask`, which the workmanager plugin
-maps to `ExistingPeriodicWorkPolicy.KEEP`), established from this repository.
-That `KEEP` leaves pending work as it is is the API's documented behaviour;
-`EnqueueRunnable` was not read.
+arming left no gap.* When these runs were read, both jobs were armed at every
+task start with `KEEP` (`ResumeWatchdog.arm`; `_registerCatchupTask`, which
+the workmanager plugin maps to `ExistingPeriodicWorkPolicy.KEEP`), which leaves
+pending work as it is. Since 2026-12-24 both arm with `UPDATE` (read in
+2.11.2's `WorkerUpdater.kt`): work running in the app's process is left to
+finish, the update applying from its next run; otherwise the arm cancels the
+work's job and schedules it again under the next generation, so under a new
+`SystemIdInfo` and job id, from the same next run. `KEEP` left for good a job
+that a kill between WorkManager's two scheduling transactions had lost (CI run
+51654857302: the work enqueued and marked scheduled, with no `SystemIdInfo` and
+no job, which neither `reconcileJobs` nor `ForceStopRunnable` repairs); the
+arm now registers it again (`ResumeWatchdogArmTest.kt`). The arm itself opens
+a gap of one serial-executor task between that cancel and that schedule; a
+kill inside it leaves the same orphan, which the next task start's arm
+registers again.
 
 **Inferred, not proven.** That S4 is what happened in run 49509346722: a
 catch-up run (setup's, or one in the restarted process) ended after the move,

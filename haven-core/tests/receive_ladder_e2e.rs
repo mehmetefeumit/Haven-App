@@ -524,7 +524,7 @@ async fn a_location_replayed_by_a_drives_confirm_reaches_the_plane() {
     );
     let rows = fx
         .alice
-        .snapshot_last_known_for_circle(&fx.nostr_group_id, chrono::Utc::now().timestamp())
+        .snapshot_last_known_for_circle(&fx.nostr_group_id, haven_core::util::unix_now_secs())
         .expect("snapshot");
     assert!(
         rows.iter().any(|r| r.sender_pubkey == carol.hex()),

@@ -735,14 +735,14 @@ async fn circle_rotation_state_reads_back_what_the_write_side_stamped() {
          gate must read that as 'no evidence' rather than as 'just now'"
     );
 
-    let floor_ms = chrono::Utc::now().timestamp_millis();
+    let floor_ms = haven_core::util::unix_now_millis();
     let commit = commit_relay_update(&c.alice, &c.mls_group_id, "wss://rotation.example.com").await;
     c.bob
         .manager
         .ingest_for_test(&commit)
         .await
         .expect("bob applies the commit");
-    let ceiling_ms = chrono::Utc::now().timestamp_millis();
+    let ceiling_ms = haven_core::util::unix_now_millis();
 
     let after = c
         .bob

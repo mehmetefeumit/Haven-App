@@ -4,6 +4,8 @@
 
 use nostr::{Event, EventId};
 
+use crate::log_alias::{self, bucket};
+
 /// Connection status for a relay.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RelayStatus {
@@ -24,7 +26,7 @@ pub enum RelayStatus {
 }
 
 /// Status of a single relay connection.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct RelayConnectionStatus {
     /// The relay URL.
     pub url: String,
@@ -35,7 +37,7 @@ pub struct RelayConnectionStatus {
 }
 
 /// Result of publishing an event to relays.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct PublishResult {
     /// The event ID that was published.
     pub event_id: EventId,
@@ -45,6 +47,19 @@ pub struct PublishResult {
     pub rejected_by: Vec<(String, String)>,
     /// Relays that failed to respond.
     pub failed: Vec<String>,
+}
+
+/// The id names the event, the relays are URLs and a rejection's reason is the
+/// relay's own text: only how many relays answered each way renders, bucketed
+/// (Rule 15).
+impl std::fmt::Debug for PublishResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PublishResult")
+            .field("accepted_by", &bucket(self.accepted_by.len()))
+            .field("rejected_by", &bucket(self.rejected_by.len()))
+            .field("failed", &bucket(self.failed.len()))
+            .finish_non_exhaustive()
+    }
 }
 
 /// Outcome of a per-relay event fetch.
@@ -65,7 +80,7 @@ pub struct PublishResult {
 /// trade-off for a simple, truthful "reachable" count. Whether the relay
 /// answered THIS query is a different fact, and it has its own field —
 /// [`drained`](Self::drained).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct RelayFetchOutcome {
     /// The relay URL that was queried.
     pub relay_url: String,
@@ -97,6 +112,24 @@ pub struct RelayFetchOutcome {
     /// ambiguity positionally would otherwise be resolving it by whatever order
     /// the relay chose to deliver in.
     pub events: Vec<Event>,
+}
+
+/// The relay renders as a per-process handle, so two outcomes stay apart in a
+/// failed assertion; the events carry keys, ids and content, so only their
+/// count's bucket renders (Rule 15).
+impl std::fmt::Debug for RelayFetchOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RelayFetchOutcome")
+            .field(
+                "relay",
+                &log_alias::relay(log_alias::RelayUrl(&self.relay_url)),
+            )
+            .field("responded", &self.responded)
+            .field("drained", &self.drained)
+            .field("refused", &self.refused)
+            .field("events", &bucket(self.events.len()))
+            .finish()
+    }
 }
 
 /// How one relay answered a read of the user's own inbox (`kind:1059`).
@@ -153,6 +186,65 @@ impl PublishResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const RELAY: &str = "wss://relay-canary7f3a.example.com/inbox";
+    const RELAY_TEXT: &str = "blocked: canary7f3a said no";
+
+    #[test]
+    fn publish_result_debug_redacts_the_event_the_relays_and_their_text() {
+        let event_id = EventId::from_byte_array([0x5a; 32]);
+        let result = PublishResult {
+            event_id,
+            accepted_by: vec![RELAY.to_owned()],
+            rejected_by: vec![(
+                "wss://second-canary.example.net".to_owned(),
+                RELAY_TEXT.to_owned(),
+            )],
+            failed: vec!["wss://third-canary.example.org".to_owned()],
+        };
+        assert!(
+            format!("{result:?}").contains(r#"accepted_by: "1", rejected_by: "1", failed: "1""#)
+        );
+        crate::assert_debug_redacted!(
+            result,
+            "PublishResult",
+            &[
+                &event_id.to_hex(),
+                RELAY,
+                "second-canary.example.net",
+                "third-canary.example.org",
+                RELAY_TEXT,
+            ]
+        );
+    }
+
+    #[test]
+    fn relay_fetch_outcome_debug_redacts_the_relay_and_the_events() {
+        use nostr::{EventBuilder, Keys};
+        let keys = Keys::generate();
+        let event = EventBuilder::text_note("canary note 7f3a")
+            .sign_with_keys(&keys)
+            .expect("sign");
+        let outcome = RelayFetchOutcome {
+            relay_url: RELAY.to_owned(),
+            responded: true,
+            drained: true,
+            refused: false,
+            events: vec![event.clone()],
+        };
+        assert!(format!("{outcome:?}").contains("events: \"1\""));
+        crate::assert_debug_redacted!(
+            outcome,
+            "RelayFetchOutcome",
+            &[
+                RELAY,
+                "relay-canary7f3a.example.com",
+                &event.id.to_hex(),
+                &event.pubkey.to_hex(),
+                "canary note 7f3a",
+            ]
+        );
+    }
 
     #[test]
     fn only_an_eose_serves_an_inbox_read_and_only_a_gating_close_refuses_one() {
@@ -213,17 +305,5 @@ mod tests {
         assert!(!result.is_success());
         assert_eq!(result.success_count(), 0);
         assert_eq!(result.total_attempted(), 2);
-    }
-
-    #[test]
-    fn relay_connection_status_debug() {
-        let status = RelayConnectionStatus {
-            url: "wss://relay.example.com".to_string(),
-            status: RelayStatus::Connected,
-            last_seen: Some(1_234_567_890),
-        };
-        let debug_str = format!("{status:?}");
-        assert!(debug_str.contains("RelayConnectionStatus"));
-        assert!(debug_str.contains("wss://relay.example.com"));
     }
 }
