@@ -436,7 +436,7 @@ pub(crate) async fn reconcile_route(
     route: &NegRoute,
     sink: &dyn NegSink,
 ) -> NegCoverage {
-    let until = u64::try_from(chrono::Utc::now().timestamp()).unwrap_or(0);
+    let until = u64::try_from(crate::util::unix_now_secs()).unwrap_or(0);
     let since = until.saturating_sub(NEG_WINDOW_SECS);
     let mut coverage = NegCoverage {
         since_secs: i64::try_from(since).unwrap_or(i64::MAX),
@@ -491,7 +491,7 @@ pub(crate) async fn reconcile_route(
     }
     let _unread = UnreadHold::take(session, &route.group_id);
     let fetched = fetch_asks(relays, route, asks, ends, sink).await;
-    let now_secs = u64::try_from(chrono::Utc::now().timestamp()).unwrap_or(0);
+    let now_secs = u64::try_from(crate::util::unix_now_secs()).unwrap_or(0);
     let (mut events, all_drained) = session.neg_memo().judge(route, fetched, now_secs);
     whole &= all_drained;
     events.sort_by_key(|event| (event.created_at, event.id));

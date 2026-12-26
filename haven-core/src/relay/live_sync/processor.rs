@@ -871,7 +871,7 @@ impl EngineProcessor {
     /// relay's completeness claim; it says nothing about the window a slower
     /// co-bucketed relay is still replaying.
     pub fn note_end_of_stored_events(&self, group_id_hex: &str) -> bool {
-        let now_secs = chrono::Utc::now().timestamp();
+        let now_secs = crate::util::unix_now_secs();
         let Some(ms) = self.anchors.note_eose(group_id_hex, now_secs) else {
             return false;
         };
@@ -1211,7 +1211,7 @@ impl EngineProcessor {
     /// see [`InboxAnchor`] for the full argument and for why the FUTURE
     /// direction is the one that kills invitation delivery outright.
     pub fn note_inbox_end_of_stored_events(&self) -> bool {
-        let now_secs = chrono::Utc::now().timestamp();
+        let now_secs = crate::util::unix_now_secs();
         let Some(ms) = self.inbox_anchor.consume_eose(now_secs) else {
             return false;
         };
@@ -2543,7 +2543,7 @@ impl EngineProcessor {
     /// it is remote-chosen, and would let one backdated event mint permanent
     /// silence or one future-dated one mask a real blackout.
     pub fn note_delivery(&self, key: &RepairKey) {
-        self.delivery.note(key, chrono::Utc::now().timestamp());
+        self.delivery.note(key, crate::util::unix_now_secs());
     }
 
     /// When this REQ endpoint last delivered anything (seconds), or `None` if it

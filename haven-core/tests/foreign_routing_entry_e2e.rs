@@ -794,7 +794,7 @@ async fn a_routing_rotation_another_client_makes_is_followed_with_what_the_circl
     let foreign = Foreign::found_with(&device, GOOD).await;
     let group = &foreign.group;
     let joined = routing_id_of(&device, group).await;
-    let now = chrono::Utc::now().timestamp();
+    let now = haven_core::util::unix_now_secs();
     let peer = Keys::generate().public_key().to_hex();
     let stream = |id: &[u8; 32]| group_cursor_stream(&hex::encode(id));
     let prior_cursor = now * 1000 - 5_000;
@@ -1666,7 +1666,7 @@ async fn a_routing_id_two_rows_name_is_listed_once_at_both_rows_relays() {
             i64::try_from(epoch).expect("an epoch"),
             &own.nostr_group_id[..],
             serde_json::to_string(&[&left]).expect("the relays encode"),
-            chrono::Utc::now().timestamp(),
+            haven_core::util::unix_now_secs(),
         ],
     )
     .expect("the prior routing is kept");
@@ -1709,7 +1709,7 @@ async fn a_shared_id_is_nobodys(device: &Member, joined: &GroupId, shared: [u8; 
     );
     device
         .circle
-        .note_peer_event(&shared, chrono::Utc::now().timestamp() * 1000)
+        .note_peer_event(&shared, haven_core::util::unix_now_secs() * 1000)
         .expect("the stamp is taken");
     assert_eq!(
         device
@@ -1744,7 +1744,7 @@ async fn a_shared_id_is_nobodys(device: &Member, joined: &GroupId, shared: [u8; 
     );
     device
         .circle
-        .complete_leave(joined, chrono::Utc::now().timestamp())
+        .complete_leave(joined, haven_core::util::unix_now_secs())
         .await
         .expect("the joined circle is left");
     let kept: i64 = store
@@ -1879,7 +1879,7 @@ async fn writes_made_with_a_rotated_circles_prior_id_land_on_it_and_go_with_it()
         "premise: followed"
     );
 
-    let now = chrono::Utc::now().timestamp();
+    let now = haven_core::util::unix_now_secs();
     let peer = Keys::generate().public_key().to_hex();
     keep_under(&device, prior, &peer, now, now * 1000);
     device

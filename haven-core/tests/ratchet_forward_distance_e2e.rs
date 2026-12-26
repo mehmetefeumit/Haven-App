@@ -529,7 +529,7 @@ async fn rotation_uses_a_real_self_update_and_advances_every_sender_ratchet() {
     // exhaustively by `circle::rotation`'s unit tests and by the manager tests;
     // what this asserts is that the commit the gates let through is a real
     // self-update that lands on the peer and leaves the circle working.
-    let now = u64::try_from(chrono::Utc::now().timestamp()).expect("a positive unix clock")
+    let now = u64::try_from(haven_core::util::unix_now_secs()).expect("a positive unix clock")
         + 25 * 60 * 60;
     let (outcome, commit) = alice
         .repair_rotation_for_test(&mls_group_id, now)
@@ -620,7 +620,7 @@ async fn rotation_uses_a_real_self_update_and_advances_every_sender_ratchet() {
     // And the repair is rate-limited: the epoch it just moved is itself the
     // evidence gate 3 reads, so a second tap at the REAL clock (which is what
     // production passes) is declined.
-    let real_now = u64::try_from(chrono::Utc::now().timestamp()).expect("a positive unix clock");
+    let real_now = u64::try_from(haven_core::util::unix_now_secs()).expect("a positive unix clock");
     assert!(
         matches!(
             alice

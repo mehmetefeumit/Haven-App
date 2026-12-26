@@ -313,7 +313,7 @@ async fn a_forged_copy_of_a_held_location_does_not_cost_it_when_its_commit_arriv
     let group_events = || asks_for_kind(Kind::Custom(445));
     let delivered = || {
         fx.bob
-            .snapshot_last_known_for_circle(&fx.nostr_group_id, chrono::Utc::now().timestamp())
+            .snapshot_last_known_for_circle(&fx.nostr_group_id, haven_core::util::unix_now_secs())
             .expect("bob's stored peer locations")
     };
 
