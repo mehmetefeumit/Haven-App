@@ -3184,7 +3184,7 @@ jobs:
       # The manifest-driven Android lanes' one entry point, against a fixture
       # tree and stubbed tools: every manifest rule refuses its mutation; the
       # real manifest plans and renders, clock-skew's caps, emulator options and
-      # drive command equal its old workflow's; prepare refuses inputs from
+      # drive command equal those its deleted old workflow ran; prepare refuses inputs from
       # another commit, env, APK set or scanner digest; the drive runs the
       # row's runner under its deadline and exits with its code; staging is
       # closed-world and scans through the real gate (each sink class named, a

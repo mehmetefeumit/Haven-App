@@ -625,7 +625,7 @@ requests, so a temporary push-triggered workflow on the branch (deleted when
 
 ### 8.4 Phase 4, step 1 as built: the first lane beside its old workflow (2026-12-19)
 
-One lane moves first, clock-skew, chosen because it has no oracle, no proxy and one APK. It runs twice in every run until parity is shown: as before in `e2e-clock-skew.yml`, and as the one row of `tooling/e2e/lanes.json` through the new path.
+One lane moves first, clock-skew, chosen because it has no oracle, no proxy and one APK. It ran twice in every run until parity was shown: as before in `e2e-clock-skew.yml`, and as the one row of `tooling/e2e/lanes.json` through the new path. Parity is shown (below), and the old workflow and its `ci.yml` job are deleted.
 
 | Item | Built | Differs from Appendix A |
 |---|---|---|
@@ -653,7 +653,15 @@ Not yet re-pointed, because nothing they key on has moved: privacy rule 6, `reru
 
 **Mechanics measured before building on them.** A re-run of failed jobs reads attempt 1's artifact: run 50456859878, a producer job uploading an artifact and its digest as an output, and a consumer job failing on attempt 1. On attempt 2 only the consumer ran, downloaded the artifact attempt 1 uploaded (the copy's start time unchanged), and read the same digest from the kept output. So a re-run lane needs no rebuild — within the 3 days the shard's APKs and the scanner are kept; a lane leg re-run later fails at its fetch, a harness red, and the whole run is re-run instead.
 
-**Parity (C.6), where it stands.** (2) The argv diff: the rendered drive command equals the old step's except the deadline's label (`"clock-skew drive"` against `"e2e-clock-skew drive"`), and the self-test holds that while both exist; the emulator options and both caps are equal too. (1) Five consecutive green main runs side by side, and (3) the red drill on this lane class, are recorded below as they happen; the old workflow is deleted only after both.
+**Parity (C.6), shown.** (1) Nine consecutive completed main runs ran both paths, each green on both: 50509191253, 50590032925, 50654452372, 50685881877, 50720387300, 50846762331, 51524942587, 51691257989 and 51817294543 (51625832487, between the seventh and the eighth, skipped both). (2) The argv diff: the rendered drive command equals the old step's except the deadline's label (`"clock-skew drive"` against `"e2e-clock-skew drive"`); the emulator options and both caps are equal too. `lane.sh --self-test` compared them with the old file while both existed, and holds the old step's drive command and emulator options as literals since. (3) The red drill, run 51889295690 on draft pull request #209, closed unmerged: three breaks in one commit (`a4878ee2`). One lane run gives one runner exit code, and a leak in the logcat deletes the captures the oracle reads, so each break sits where it cannot hide another:
+
+| Break | Old job (`e2e_clock_skew`) | New job (`lane (clock-skew)`) |
+|---|---|---|
+| `ClockSkewDetector.minCorroboratingSources` 2 → 3 | the emulator step red: the oracle's check 4 names `peer-corroborated`, `surface-behind` and `surface-distinct` and nothing else, then `B8-LANE-FAIL` and the NOTE that `flutter drive` exited 1 | `Drive` red on the same lines |
+| the relay dump cut to one line, under its sealed floor of 7 | the same step: `sink class relay holds 1 line(s), below its declared floor of 7`, `META-FLOOR (rc 4)`, the captures kept for triage | the same in `Drive`; `Finish the lane`'s staging scan rc 4 as well |
+| the canary coordinate mounted where the failure diagnostics' `df -h` prints it | the diagnostics step red: ten `LEAK:` lines on `diag.log:18` (nine coordinate encodings and `S5`), `scan-logs: LEAK (rc 1)` | `Finish the lane` red with the same ten lines, `finish: diagnostics scan rc 1, staging scan rc 4`; `Judge the lane` red, `product (drive rc 1, finish rc 1)` |
+
+The artifacts were not opened (their storage host is outside this record's network), so that each path uploaded `DIAG_LEAK.txt` in place of the diag rests on the step code the leak verdict runs, not on a listing. The run was cancelled once these jobs and `Coverage / flutter-coverage` had finished, to free the macOS runners other pull requests waited on; of the 42 jobs that had finished, only those three were red. `flutter-coverage` failed exactly the tests that pin the two-source rule (four in `clock_skew_detector_test.dart`, one in `location_sharing_clock_skew_test.dart`, one in `test/e2e/clock_skew_oracles_test.dart`), as the product break must. So the old workflow and its `ci.yml` job are deleted, and three guards move with them: `check_migrating_lanes_frozen.sh` reads `retired` for it; `check_diag_scan_exit_codes.sh`'s floor of leak-reporting diagnostics steps falls from 7 to 6, re-counted by hand (A.5 row 14), the seventh now `lane.sh finish`'s, whose codes its self-test (5b) holds; and `check_wire_oracle_lane_reachable.sh` drops the old job's exemption, which it reds as stale once the job is gone. The guards left un-re-pointed above key on nothing of clock-skew's.
 
 ### 8.5 Phase 2 as built: dependency audits by owner decision D1 (2026-12-19)
 
@@ -808,7 +816,7 @@ comments, so each row carries a `why` string. Schema (Android fields):
 Step and job caps are **derived**, never typed: `step_cap = deadline_min + 1
 (kill grace) + 7 (boot timeout 420 s) + 2`, `job_cap = fixed template step caps
 + step_cap + uncapped_min` — the same arithmetic the lane headers do by hand
-today (e2e-clock-skew.yml:263: "41m = 31 + 1 + 7 …").
+today (e2e-clock-skew.yml:263, before §8.4 deleted it: "41m = 31 + 1 + 7 …").
 
 Worked rows:
 
