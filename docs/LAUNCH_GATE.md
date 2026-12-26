@@ -929,8 +929,9 @@ its own Settings (`simctl launch … com.apple.Preferences`):
   repeat on a re-run is the build's to answer.
 - Settings launches: rc 1 for the candidate, rc 4 for the predecessor or the
   baseline, "cause unproven". A simulator that recovered in between reads the
-  same as a fault of the build. A human re-runs the job; nothing is yanked or
-  re-pinned on this run alone.
+  same as a fault of the build. A human re-runs the job once; nothing is yanked
+  or re-pinned on this run alone. The same failure on that re-run is the
+  build's: fix the candidate, never re-run it to green; yank or re-pin a source.
 
 With a crash report, or with the app gone, Settings is not asked and the leg
 ends as any other failure of that build.

@@ -2411,8 +2411,9 @@ upgrade-source, the baseline-source (the released builds) and the upgrade leg.
 With no crash report and the app's process still there, the runner asks the
 simulator to launch its own Settings: if that fails or hangs the class is
 infrastructure (3); if it works the class stays product (1), or rc 4 for a
-source, and the verdict line says `cause unproven`: re-run the job, and yank or
-re-pin nothing on that run alone (docs/LAUNCH_GATE.md "A launch that never came
+source, and the verdict line says `cause unproven`: re-run the job once, and yank
+or re-pin nothing on that run alone. The same failure on the re-run is the
+build's, the candidate's included (docs/LAUNCH_GATE.md "A launch that never came
 up"). The leg's notes say what happened to each read: `sample was still
 running after 25 s`, `sample exited <status>` or `sample wrote nothing`, and
 `the simulator's log was still being read after 25 s` or `the simulator's log
