@@ -1704,12 +1704,12 @@ Future<void> armBackgroundCatchup({
 # 14r also the app manifest and the Dart worker; each returns 1 on a failure.
 # The JVM tests (BootResumeTest, UserStopTest) hold the rules; these pin the
 # wiring they cannot reach.
-_kt_count() { # <fixed string> <dir>: code occurrences across every .kt file in <dir>
-  local f v n=0 c
+_kt_count() { # <fixed string> <dir> [-E]: code occurrences across every .kt file in <dir> (-E: <ERE>)
+  local f v n=0 c mode="${3:--F}"
   for f in "$2"/*.kt; do
     [[ -f "$f" ]] || continue
     v="$(code_view "$f")"
-    c="$(grep -oF -- "$1" <<<"$v" | wc -l)"
+    c="$(grep -o "$mode" -- "$1" <<<"$v" | wc -l)"
     n=$(( n + c ))
   done
   echo "$n"
@@ -1849,9 +1849,12 @@ check_shutdown_proof() { # <kotlin dir>
 #      WorkManager otherwise, the gate names the plugin's worker class and the
 #      Dart unique name, refuses by the documented throw (after queueing the
 #      enforcement, with no message to log), and the verdict reads the real SDK,
-#      every exit record, and the settings copy's Android 11-13 range.
+#      every exit record, and the settings copy's Android 11-13 range. An
+#      update's force stop is told from a Stop only by an == match of its whole
+#      text and its reason, from Android 14, over every record UserStop reads,
+#      and the description is read there alone and never kept (Rule 15).
 check_catchup_gate() { # <kotlin dir> <AndroidManifest.xml> <background_catchup_worker.dart>
-  local d="$1" rc=0 removed want got create decline enforce_l throw_l read stopread status
+  local d="$1" rc=0 removed want got create decline enforce_l throw_l read stopread status rule kill verdict exits decl
   removed="$(xmllint --nonet --xpath "count(/manifest/application/provider[@*[local-name()='name']='androidx.startup.InitializationProvider'][@*[local-name()='node']='merge']/meta-data[@*[local-name()='name']='androidx.work.WorkManagerInitializer'][@*[local-name()='node']='remove'])" "$2" 2>/dev/null || echo 0)"
   [[ "$removed" == "1" ]] ||
     { fail "14r: androidx.work.WorkManagerInitializer is not tools:node=\"remove\" under the merged InitializationProvider — WorkManager would start with the default factory and run the catch-up after the user's Stop"; rc=1; }
@@ -1891,6 +1894,27 @@ check_catchup_gate() { # <kotlin dir> <AndroidManifest.xml> <background_catchup_
     { fail "14r: UserStop.read no longer hands the device's real Build.VERSION.SDK_INT to stopVerdict — the Android 11-13 update rule would apply to the wrong devices"; rc=1; }
   code_has 'getHistoricalProcessExitReasons(context.packageName, 0, 0)' "$d/BootResume.kt" ||
     { fail "14r: UserStop no longer reads every exit record of the package (pid 0, max 0) — a Stop followed by a later exit would be missed"; rc=1; }
+  rule="$(code_view "$d/ResumeRule.kt")"
+  # An expression body: no brace ends it, the blank line after it does.
+  kill="$(sed -n '/^fun isUpdateKill(/,/^[[:space:]]*$/p' <<<"$rule" | grep -v '^[[:space:]]*$' || true)"
+  grep -qxF 'fun isUpdateKill(reason: Int, description: String?, packageName: String): Boolean =' <<<"$kill" &&
+    grep -qxE '[[:space:]]*reason == ApplicationExitInfo\.REASON_USER_REQUESTED &&[[:space:]]*' <<<"$kill" &&
+    grep -qxE '[[:space:]]*description == "\[FORCE STOP\] stop \$packageName due to pkg removed"[[:space:]]*' <<<"$kill" &&
+    [[ "$(wc -l <<<"$kill")" == "3" ]] ||
+    { fail "14r: isUpdateKill is no longer REASON_USER_REQUESTED and an == match of the replace broadcast's whole force-stop text, and nothing else — a looser match could take a user's Stop for an update"; rc=1; }
+  verdict="$(fn_slice 'fun stopVerdict(' "$d/ResumeRule.kt")"
+  grep -qxE '[[:space:]]*const val UPDATE_KILL_SDK = Build\.VERSION_CODES\.UPSIDE_DOWN_CAKE[[:space:]]*' <<<"$rule" &&
+    grep -qF 'val updates = fresh.filter { sdk >= UPDATE_KILL_SDK && it.updateKill }' <<<"$verdict" &&
+    [[ "$(_kt_count '\.updateKill\b' "$d" -E)" == "1" ]] ||
+    { fail "14r: stopVerdict no longer excuses an update's force stop from Android 14 only (UPDATE_KILL_SDK = UPSIDE_DOWN_CAKE) — below it an update would resume where the settings copy says sharing stays stopped"; rc=1; }
+  exits="$(fn_slice 'private fun exits(context: Context): List<ExitRecord>?' "$d/BootResume.kt")"
+  grep -qxE '[[:space:]]*val updateKill = isUpdateKill\(it\.reason, it\.description, context\.packageName\)[[:space:]]*' <<<"$exits" &&
+    grep -qxE '[[:space:]]*ExitRecord\(it\.pid, it\.timestamp, it\.reason, updateKill\)[[:space:]]*' <<<"$exits" ||
+    { fail "14r: UserStop.exits no longer classifies every record by isUpdateKill over its own reason and description and Haven's package — an update's force stop would read as the user's Stop"; rc=1; }
+  decl="$(grep -E '^data class ExitRecord\(' <<<"$rule" || true)"
+  [[ -n "$decl" ]] && ! grep -qE ':[[:space:]]*String' <<<"$decl" &&
+    [[ "$(_kt_count '.description' "$d")" == "1" ]] && grep -qF 'it.description' <<<"$exits" ||
+    { fail "14r: an exit record's description is kept, or read outside UserStop.exits' isUpdateKill — it names the package and a caller (Security Rule 15)"; rc=1; }
   status="$(code_view "$d/BackgroundLocation.kt")"
   grep -A1 -F '"resumesAfterUpdate" to' <<<"$status" |
     grep -qF '(Build.VERSION.SDK_INT !in Build.VERSION_CODES.R..Build.VERSION_CODES.TIRAMISU)' ||
@@ -1926,7 +1950,7 @@ check_notice_claim() { # <kotlin dir>
   return "$rc"
 }
 
-EXPECTED_STOP_FIXTURES=49
+EXPECTED_STOP_FIXTURES=60
 
 resume_stop_self_test() {
   local tmp fails=0 checked=0
@@ -1953,6 +1977,21 @@ fun resumeAction(
     decision == ResumeDecision.START -> ResumeAction.START
     decision == ResumeDecision.NOTIFY && !(watchdog && stopUnknown) -> ResumeAction.NOTIFY
     else -> ResumeAction.NOTHING
+}
+
+const val UPDATE_KILL_SDK = Build.VERSION_CODES.UPSIDE_DOWN_CAKE
+
+fun isUpdateKill(reason: Int, description: String?, packageName: String): Boolean =
+    reason == ApplicationExitInfo.REASON_USER_REQUESTED &&
+        description == "[FORCE STOP] stop $packageName due to pkg removed"
+
+data class ExitRecord(val pid: Int, val timestampMs: Long, val reason: Int, val updateKill: Boolean = false)
+
+fun stopVerdict(
+    sdk: Int,
+): StopRead {
+    val updates = fresh.filter { sdk >= UPDATE_KILL_SDK && it.updateKill }
+    return answer(StopVerdict.NONE, latched = false)
 }
 
 object ResumeState {
@@ -2019,10 +2058,14 @@ object UserStop {
         sdk = Build.VERSION.SDK_INT,
     )
 
-    private fun exits(context: Context): List<ExitRecord>? =
-        context.getSystemService(ActivityManager::class.java)
+    private fun exits(context: Context): List<ExitRecord>? {
+        return context.getSystemService(ActivityManager::class.java)
             ?.getHistoricalProcessExitReasons(context.packageName, 0, 0)
-            ?.map { ExitRecord(it.pid, it.timestamp, it.reason) }
+            ?.map {
+                val updateKill = isUpdateKill(it.reason, it.description, context.packageName)
+                ExitRecord(it.pid, it.timestamp, it.reason, updateKill)
+            }
+    }
 
     fun enforce(context: Context): StopRead {
         val stop = read(context)
@@ -2293,6 +2336,31 @@ class CatchupDeclined : IllegalStateException()'
     "BackgroundLocation.kt=${engine/(Build.VERSION.SDK_INT !in Build.VERSION_CODES.R..Build.VERSION_CODES.TIRAMISU)/true}"
   _stop_case '14r: the Android 11-13 range moved FAILS' 1 "$c" \
     "BackgroundLocation.kt=${engine/Build.VERSION_CODES.R..Build.VERSION_CODES.TIRAMISU/Build.VERSION_CODES.R..Build.VERSION_CODES.S}"
+  _stop_case '14r: an update kill matched by contains FAILS' 1 "$c" \
+    "ResumeRule.kt=${rule/description == \"\[FORCE STOP\] stop \$packageName due to pkg removed\"/description?.contains(\"due to pkg removed\") == true}"
+  _stop_case '14r: an update kill matched by prefix FAILS' 1 "$c" \
+    "ResumeRule.kt=${rule/description == \"\[FORCE STOP\] stop \$packageName due to pkg removed\"/description?.startsWith(\"[FORCE STOP] stop \$packageName\") == true}"
+  _stop_case '14r: an update kill matched by a regex FAILS' 1 "$c" \
+    "ResumeRule.kt=${rule/description == \"\[FORCE STOP\] stop \$packageName due to pkg removed\"/description?.matches(Regex(\".*pkg removed\")) == true}"
+  _stop_case '14r: an update kill of any reason FAILS' 1 "$c" \
+    "ResumeRule.kt=${rule/    reason == ApplicationExitInfo.REASON_USER_REQUESTED &&
+/}"
+  _stop_case '14r: an update kill with a second way in FAILS' 1 "$c" \
+    "ResumeRule.kt=${rule/due to pkg removed\"/due to pkg removed\" ||
+        description == null}"
+  _stop_case '14r: an update kill excused below Android 14 FAILS' 1 "$c" \
+    "ResumeRule.kt=${rule/UPDATE_KILL_SDK = Build.VERSION_CODES.UPSIDE_DOWN_CAKE/UPDATE_KILL_SDK = Build.VERSION_CODES.R}"
+  _stop_case '14r: the update kill read on every SDK FAILS' 1 "$c" \
+    "ResumeRule.kt=${rule/fresh.filter \{ sdk >= UPDATE_KILL_SDK && it.updateKill \}/fresh.filter \{ it.updateKill \}}"
+  _stop_case '14r: the records left unclassified FAILS' 1 "$c" \
+    "BootResume.kt=${boot/ExitRecord(it.pid, it.timestamp, it.reason, updateKill)/ExitRecord(it.pid, it.timestamp, it.reason)}"
+  _stop_case '14r: the text of another package FAILS' 1 "$c" \
+    "BootResume.kt=${boot/isUpdateKill(it.reason, it.description, context.packageName)/isUpdateKill(it.reason, it.description, \"com.example\")}"
+  _stop_case '14r: the description kept in a record FAILS' 1 "$c" \
+    "ResumeRule.kt=${rule/val updateKill: Boolean = false)/val updateKill: Boolean = false, val description: String? = null)}"
+  _stop_case '14r: the description read elsewhere FAILS' 1 "$c" \
+    "BackgroundLocation.kt=${engine/        val now = System.currentTimeMillis()/        val now = System.currentTimeMillis()
+        val text = exit.description}"
 
   c=check_notice_claim
   _stop_case '14s: a second post FAILS' 1 "$c" \

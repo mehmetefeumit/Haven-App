@@ -539,7 +539,7 @@ xmllint checks:
 | 14b | `liveSyncEnabled` defaults to `true`: `defaultValue: true` within 3 lines of the `bool.fromEnvironment` declaration (`check_m7_native_wake_guards.sh`, check 14b). At M7-E this pinned `= false`; M11 Phase B flipped the flag and updated the check with it |
 | 14c | RebootReceiver `android:enabled="true"` — *rewritten 2026-11-26 (OD-R2): the plugin RebootReceiver is `tools:node="remove"` and `.BootResumeReceiver` is `exported="false"` filtering exactly BOOT_COMPLETED and MY_PACKAGE_REPLACED* |
 | 14d | RestartReceiver STILL `android:enabled="false"` AND carries `tools:node="replace"` |
-| 14e | `autoRunOnBoot: true` present in executable code of `background_location_manager.dart` — *rewritten 2026-11-26: `autoRunOnBoot` and `autoRunOnMyPackageReplaced` are ABSENT; checks 14j–14n (no `stopWithTask`, the resume rule's keys, the notice's fixed text and silent logging, the plugin version pin, the system-start gate first in `onStart`) were added with it, and 14o (a stop Haven makes is recorded natively even when no service runs) in the review round; 14p (the watchdog, and the user's Stop in every run) was added 2026-12-11, and 14q–14t (the shutdown proof, the catch-up's native refusal, the notice's one way out, the catch-up's re-arm at a task start) 2026-12-12* |
+| 14e | `autoRunOnBoot: true` present in executable code of `background_location_manager.dart` — *rewritten 2026-11-26: `autoRunOnBoot` and `autoRunOnMyPackageReplaced` are ABSENT; checks 14j–14n (no `stopWithTask`, the resume rule's keys, the notice's fixed text and silent logging, the plugin version pin, the system-start gate first in `onStart`) were added with it, and 14o (a stop Haven makes is recorded natively even when no service runs) in the review round; 14p (the watchdog, and the user's Stop in every run) was added 2026-12-11, and 14q–14t (the shutdown proof, the catch-up's native refusal, the notice's one way out, the catch-up's re-arm at a task start) 2026-12-12; 14r extended 2026-12-25 (an update's force stop is told from a Stop only by an `==` match of its whole text and reason, from Android 14, over every record `UserStop.exits` reads, the one place a description is read, and no exit record keeps one)* |
 | 14f | Worker terminates in the chokepoint: `runCatchup(isBackgroundWake: true` in executable worker code (stub gone) |
 | 14g | Pending-wipe gate present: `kPendingMlsWipeKey` read in executable worker code, positioned BEFORE the `runCatchup(` line |
 | 14h | (A8) pin `writeCatchupEnabledMirror()` + `registerIosBackgroundCatchupHandler(` call-sites in executable `main.dart` |
@@ -2000,3 +2000,25 @@ nostr_group_id_hex=?` in the `delete_circle` cascade (`storage.rs:824-877`) = wi
   Android 13, as Robolectric has no shadow of the JobScheduler namespace WorkManager uses from
   Android 14; there the cancel, the pending-job read and the schedule go through that namespace by
   the same code path (read in the source, not run).
+- 2026-12-25 — **An Android 14+ update is no longer read as the user's Stop (owner-directed; corrects
+  the 2026-12-12 entry, which assumed Android 14+ records an update's kill apart).** An update kills
+  Haven by whichever of two system paths reaches the process first: the installer's freeze kill,
+  `REASON_PACKAGE_UPDATED`, or the force stop AOSP's `ActivityManagerService` makes on the
+  system-only `PACKAGE_REMOVED` broadcast with `EXTRA_REPLACING`, `REASON_USER_REQUESTED` (CI run
+  51706723370, leg U1: the second order latched `user_stopped` and posted nothing). From Android 14 a
+  record whose `getDescription()` is exactly `[FORCE STOP] stop <package> due to pkg removed`
+  (`isUpdateKill`, compared in memory in `UserStop.exits`, never kept or logged) is not a Stop; no
+  Stop a user makes writes that text, and a Stop record beside it still counts. Owner decision
+  (option b): an Archive on Android 15+ sends the same broadcast and keeps the record, Haven's data
+  and its jobs, so such a record is the update's only when it is no older than the installed
+  version's `lastUpdateTime` (an update's is written after its own install, an Archive's before the
+  restore's) or an earlier read took it so (`update_kills` in `haven_resume_state`, keys of records
+  still new, dropped at every task start); any other is UNKNOWN, ahead of a boot's proof. Android
+  11–13 unchanged. Residuals: a device that words the update's force stop otherwise reads such an
+  update as a Stop (the safe direction); the getter's `[FORCE STOP] ` prefix is verified from AOSP
+  source only, and the lane cannot choose which kill runs first (a root-sent replacing broadcast
+  before the install would write its record before `lastUpdateTime`, which this rule reads as an
+  Archive's); an update's kill first read only after a later update reads UNKNOWN; an Archive whose
+  delete freeze kills Haven first is recorded `REASON_OTHER` (pre-existing: its restore can resume
+  sharing). JVM `UserStopTest.kt` and `BootResumeTest.kt`; guard 14r extended;
+  `INV-L-ANDROID-USER-STOP-HOLDS`.
