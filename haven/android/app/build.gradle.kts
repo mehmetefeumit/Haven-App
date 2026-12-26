@@ -111,11 +111,35 @@ dependencies {
     // kotlinx-coroutines-android 1.9.0.
     implementation("androidx.work:work-runtime:2.11.2")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
+    // Haven declares no guava; CameraX's camera-video and media3-common bring
+    // it in at 33.3.1-android, inside GHSA-xxph-c9ww-hj94 (unbounded allocation
+    // on Java deserialization), fixed in 33.7.2-android, and GHSA-v5x9-67m3-7m56
+    // (hash flooding), fixed in 33.8.0.
+    constraints {
+        implementation("com.google.guava:guava:33.8.0-android")
+    }
     // JVM unit tests of the boot/update resume rule and the user's-Stop
     // verdict (BootResumeTest.kt, UserStopTest.kt), run by build-check.yml.
     // Test-only: nothing of it reaches the APK, and JUnit 4 with its one
     // dependency (hamcrest-core) carries no Google class.
     testImplementation("junit:junit:4.13.2")
+}
+
+// The lock beside this file records every Maven module the release APK
+// packages, the plugins' included, so the dependency audit can judge them and a
+// release cannot take a version nobody committed. The Flutter engine
+// (`io.flutter`, versioned by its engine stamp) is held by
+// scripts/ci/flutter_pin.env instead; what it depends on is still locked. A lock
+// that no longer matches what the tree resolves to afresh pins a dependency down
+// without failing anything, so CI re-writes it and compares, and fails unless
+// these settings are the ones Gradle applied (scripts/ci/gradle_lock.sh, which
+// also updates it). Set them here and nowhere else.
+dependencyLocking {
+    lockMode = LockMode.STRICT
+    ignoredDependencies.add("io.flutter:*")
+}
+configurations.matching { it.name == "releaseRuntimeClasspath" }.configureEach {
+    resolutionStrategy.activateDependencyLocking()
 }
 
 kotlin {

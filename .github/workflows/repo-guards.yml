@@ -791,6 +791,15 @@
 #     Flutter; an incomplete source is topped up and replaced; nothing is
 #     packed unless the offline verification and both canaries hold.
 #
+#   Gradle lockfile                   scripts/ci/gradle_lock.sh --self-test
+#     The lock check that android-gradle-deps.yml and the release run: a
+#     stale lock fails with its diff and the adoption command and is restored,
+#     a resolution that wrote nothing fails (the lock is deleted first), the
+#     write takes a fresh pass and one under its own lock, each asserting the
+#     locking settings Gradle applied, a failed settings canary fails the
+#     check, and a Flutter that is not the pin is refused. Its Gradle, the
+#     canary's included, runs for real in those two jobs.
+#
 #   Every job passed                  scripts/ci/check_all_jobs_passed.sh
 #     ci.yml and every workflow that calls the deps job end in one `verdict`
 #     job that needs every other job, runs always and is red unless each
@@ -2247,6 +2256,14 @@ jobs:
       - name: Gradle dependency set self-test
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         run: bash scripts/ci/gradle_deps.sh --self-test
+
+      # The lock check's decisions against a fake resolution: a stale lock
+      # fails with its diff and the artifact to adopt, a resolution that wrote
+      # nothing cannot pass, the committed lock is always restored, and a
+      # Flutter that is not the pin is refused. Pinned count.
+      - name: Gradle lockfile check self-test
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash scripts/ci/gradle_lock.sh --self-test
 
       - name: Every workflow ends in an all-jobs-passed verdict
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
