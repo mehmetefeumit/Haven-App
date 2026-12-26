@@ -1,0 +1,17 @@
+# DRILL, never merge: the iOS launch gate alone, on a pushed drill branch.
+name: Launch gate drill (iOS)
+
+on:
+  push:
+    branches: ['claude/bold-goodall-39gpif-gate-drill-*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  launch-gate:
+    uses: ./.github/workflows/launch-gate-ios.yml
