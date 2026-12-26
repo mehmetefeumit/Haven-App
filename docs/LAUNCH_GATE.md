@@ -717,8 +717,11 @@ pair before attaching it) and a simulator that refuses to install the build are
 infrastructure (rc 3). A `.sha256` that is not one SHA-256 line naming
 `app-ios-simulator.zip` alone, an asset that does not unpack to one simulator
 `Runner.app` of Haven's bundle id, a tag whose ARB lacks a journey label, or a
-build that installs but does not onboard offline is rc 4 — upgrade source
-unusable: yank it for `ios`. If no eligible release carries the pair, the run
+build that installs but does not onboard offline is rc 4. Yank it for `ios`
+when its asset is unusable; when it did not onboard, only on a crash report, a
+failed journey, or the same failure again on a human re-run, because
+[a launch that never came up](#a-launch-that-never-came-up) does not show the
+build at fault. If no eligible release carries the pair, the run
 ends rc 5 after the fresh legs passed and the job succeeds with a notice:
 expected until the first release that publishes the asset.
 
@@ -742,9 +745,11 @@ blocked. A download that does not match its checksum is infrastructure (rc 3,
 before any leg runs). A `.sha256` that does not name the zip alone, an asset
 that does not unpack to one simulator `Runner.app`, an ARB missing a journey
 label, or a build that does not onboard offline is rc 4, after the legs before
-it ran: re-pin `BASELINE_TAG` to an
+it ran. Re-pin `BASELINE_TAG` on the same evidence as a yank
+([above](#the-predecessor)), and to an
 older release whose identity is still a darwin 0.2.0 item, never to a newer
-one. A baseline yanked for `ios` or `all` is rc 2.
+one: a re-pin for no reason loses the coverage of the build it leaves. A
+baseline yanked for `ios` or `all` is rc 2.
 
 ### Offline
 
@@ -858,8 +863,8 @@ or Linux runner is proven only by its first run on each.
 | 0 | every leg passed | green |
 | 1 | the candidate failed (product); also a leak the log-privacy gate contained | red |
 | 2 | misuse, a missing or malformed yanked-release list, or a baseline yanked for iOS | red |
-| 3 | infrastructure | red, after at most one retry |
-| 4 | the predecessor, or the baseline, cannot be the upgrade source | red |
+| 3 | infrastructure, a simulator that cannot launch its own Settings either included | red, after at most one retry, and none once a test case has started |
+| 4 | the predecessor, or the baseline, failed as the upgrade source; the verdict line says whether its launch never came up, cause unproven | red |
 | 5 | fresh legs passed; no iOS predecessor build | green, with a notice |
 
 A second attempt runs only on rc 3 and only when the first attempt's
@@ -871,8 +876,10 @@ namespace, code and terminating process name, and the crashed thread's frames
 plus the main thread's when another thread faulted (image name and symbol only)
 go into the summary. A leg that started and failed also records, because a
 stall and a vanished process leave no crash report: whether the app was still
-running after the test, and if so the heaviest path of its main thread from one
-`sample` (image and symbol, leaf last); a line when no crash report arrived
+running after the test, and if so its process in fixed words from `ps`
+(running, suspended or exiting; under a minute old or not; whether it had used
+any CPU time) and the heaviest path of its main thread from one `sample` (image
+and symbol, leaf last); a line when no crash report arrived
 within the settle window; and the termination records the simulator's unified
 log holds for the app since the leg began (`runningboardd`, `launchd_sim` and
 friends: signal, exit code, `OS_REASON_*`, the `RBSTerminateContext` domain,
@@ -902,6 +909,31 @@ bundles, transcripts, crash reports and screenshots never leave the runner:
 they hold the screen and the display name. The display name is never printed:
 the tests compare it in memory, and across the upgrade it crosses only as a
 SHA-256 digest salted with a value drawn per run and never printed.
+
+#### A launch that never came up
+
+XCTest can give up on the launch itself, before any journey step:
+`Application '…' does not have a process ID` or `Timed out attempting to launch
+app`. In 350 gate jobs with a verdict, 11 launches ended so (7 of about 1,042
+of the candidate, 3 of 247 of v0.1.19, 1 of 46 of v0.1.20), none with a crash
+report. No build stands out, so the simulator or its host is likely at fault;
+that is not proven.
+
+When such a leg has no crash report and the app's process is still there, the
+runner asks the simulator once, for at most 25 s and a 2 s kill grace, to launch
+its own Settings (`simctl launch … com.apple.Preferences`):
+
+- Settings does not launch, or hangs: rc 3, "the simulator could not launch its
+  own Settings either". A test case had started, so there is no second attempt.
+  A build that took the simulator down with it would read the same, so a
+  repeat on a re-run is the build's to answer.
+- Settings launches: rc 1 for the candidate, rc 4 for the predecessor or the
+  baseline, "cause unproven". A simulator that recovered in between reads the
+  same as a fault of the build. A human re-runs the job; nothing is yanked or
+  re-pinned on this run alone.
+
+With a crash report, or with the app gone, Settings is not asked and the leg
+ends as any other failure of that build.
 
 ### What iOS CI cannot prove
 

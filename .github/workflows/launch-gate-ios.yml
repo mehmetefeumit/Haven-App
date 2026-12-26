@@ -208,10 +208,12 @@ jobs:
       # One attempt is five xcodebuild runs (fresh, and two for each of the
       # upgrade and baseline legs) of at most 900 s each, their kill grace and
       # crash-report settle, a failed run's sample and log read (25 s and a 2 s
-      # grace each), the two openings of the egress block (120 s, and the wait
-      # for the app to be gone, its app list bounded like the log read), the
-      # uninstall at exit, and the unbounded-work allowance, which pays for the
-      # probes: 5634 s by check_e2e_lane_budget.sh, under 94 minutes.
+      # grace each; a failed run ends the gate, so its launch of Settings fits
+      # in the reads the other four never make), the two openings of the egress
+      # block (120 s, and the wait for the app to be gone, its app list bounded
+      # like the log read), the uninstall at exit, and the unbounded-work
+      # allowance, which pays for the probes: 5634 s by
+      # check_e2e_lane_budget.sh, under 94 minutes.
       # A second attempt runs only on rc 3 (retry_on_exit_code), and the runner
       # itself refuses it unless the first attempt started no test case.
       # continue-on-error: rc 5 (no iOS predecessor build yet) is a pass with
@@ -263,7 +265,7 @@ jobs:
           case "${rc}" in
             0) [[ "${DRIVE_OUTCOME}" == success ]] || { echo "::error::iOS launch gate: rc 0 recorded but the drive step ended ${DRIVE_OUTCOME}"; exit 1; } ;;
             5) echo "No iOS predecessor build to upgrade from; the fresh and relaunch legs passed." ;;
-            *) echo "::error::iOS launch gate failed with rc ${rc} (1 product, 2 misuse, a malformed yanked list or a yanked baseline, 3 infrastructure, 4 upgrade source unusable)"; exit 1 ;;
+            *) echo "::error::iOS launch gate failed with rc ${rc} (1 product, 2 misuse, a malformed yanked list or a yanked baseline, 3 infrastructure, 4 upgrade source failed; the drive step's verdict line says why)"; exit 1 ;;
           esac
 
       # The app's own XCTest bundle (haven/ios/RunnerTests): the scene, the one

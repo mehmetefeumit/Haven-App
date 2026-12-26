@@ -535,6 +535,11 @@ diag */run_test#*/*#1/run_bounded#1/sleep:1#1 charge DIAG_SECS + 1
 diag-grace */run_test#*/*#1/run_bounded#1/sleep:1#2 charge DIAG_GRACE_SECS + 1
 test */run_test#*/run_bounded#1/sleep:1#1 charge TEST_SECS + 1
 kill-grace */run_test#*/run_bounded#1/sleep:1#2 charge KILL_GRACE_SECS + 1
+# Only a failed run asks the simulator to launch Settings, and it ends the gate:
+# at most one of these waits is ever made, while `diag` charges all five runs
+# the reads that only a failed one makes.
+settings */run_test#*/run_bounded#2/sleep:1#1 within diag a failed run ends the gate, so the other four runs' diag charges go unspent
+settings-grace */run_test#*/run_bounded#2/sleep:1#2 within diag-grace a failed run ends the gate, so the other four runs' diag-grace charges go unspent
 crash-report */run_test#*/sleep:1#1 charge IPS_SETTLE_SECS + 1
 # Between legs, once before each upgrade: the wait for the app to be gone (it
 # returns on the first pass in a healthy run), whose last pass can start just

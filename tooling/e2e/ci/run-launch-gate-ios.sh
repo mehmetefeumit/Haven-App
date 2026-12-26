@@ -68,18 +68,19 @@
 # Output: /tmp/launch-gate-ios/launch-gate-summary.log, the one file a lane
 # uploads, written by this script alone (legs, verdicts, the allowlisted lines
 # of each xcodebuild transcript and, for a failed leg, the main thread of an
-# app left running, crash-report fields and frames, and the termination records
-# the simulator logged) and passed through the log-privacy gate before it is
-# echoed. Transcripts, result bundles, samples, log exports and the downloaded
-# build stay in an owner-only work directory deleted on exit.
+# app left running and its process state in fixed words, crash-report fields
+# and frames, and the termination records the simulator logged) and passed
+# through the log-privacy gate before it is echoed. Transcripts, result
+# bundles, samples, log exports and the downloaded build stay in an owner-only
+# work directory deleted on exit.
 #
 # Exit: 0 every leg passed; 1 the candidate failed (product); 3 infrastructure
 # (a second attempt runs only when this one started no test case); 4 the
-# previous release's build cannot serve as the upgrade source (yank it), or the
-# baseline's (re-pin it); 5 the fresh legs passed and no iOS predecessor build
-# exists to upgrade from; 2 misuse, a missing or malformed yanked-release list,
-# or a yanked baseline. Written for bash 3.2, macOS's /bin/bash, whichever bash
-# PATH resolves.
+# previous release's build, or the baseline's, failed as the upgrade source
+# (docs/LAUNCH_GATE.md says when to yank or re-pin it); 5 the fresh legs passed
+# and no iOS predecessor build exists to upgrade from; 2 misuse, a missing or
+# malformed yanked-release list, or a yanked baseline. Written for bash 3.2,
+# macOS's /bin/bash, whichever bash PATH resolves.
 
 set -euo pipefail
 
@@ -111,9 +112,9 @@ readonly TEST_ALLOWANCE_SECS=600
 readonly KILL_GRACE_SECS="${HAVEN_LAUNCH_GATE_KILL_GRACE_SECS:-30}"
 # How long ReportCrash may take to write a failed leg's report.
 readonly IPS_SETTLE_SECS="${HAVEN_LAUNCH_GATE_IPS_SETTLE_SECS:-30}"
-# A failed leg's `sample` and simulator-log read, an opening's app list, and
-# the uninstall at exit: a wedged simulator can hold any of them past the
-# attempt's timeout.
+# A failed leg's `sample`, simulator-log read and launch of Settings, an
+# opening's app list, and the uninstall at exit: a wedged simulator can hold
+# any of them past the attempt's timeout.
 readonly DIAG_SECS="${HAVEN_LAUNCH_GATE_DIAG_SECS:-25}"
 readonly DIAG_GRACE_SECS=2
 readonly PROBE_SECS=10
@@ -140,6 +141,9 @@ TEST_STARTED=0
 FINAL_RC=0
 GATE_REASON=""
 BLOCKED_SINCE=0
+# Why run_test's last run failed, when the app's launch never came up. Not
+# GATE_REASON, which holds an unusable source's reason while the other legs run.
+LAUNCH_REASON=""
 
 note() { printf '%s\n' "$*" >>"${SUMMARY_LOG}"; }
 
@@ -587,6 +591,23 @@ for line in sys.stdin:
 '
 }
 
+# The app's process in fixed words: one spawned and never resumed, or stuck
+# exiting, is not one that ran and stalled. One -o per keyword, because macOS's
+# ps takes everything after an `=` as that column's header.
+process_state() { # <leg> <pid>
+  local stat etime cputime state age='a minute or more' cpu='no CPU time'
+  read -r stat etime cputime <<<"$(ps -o stat= -o etime= -o time= -p "$2" 2>/dev/null)" || true
+  case "${stat}" in
+    '') note "leg $1: the app's process state could not be read"; return 0 ;;
+    Z*|*E*) state='exiting' ;;
+    T*) state='suspended' ;;
+    *) state='running' ;;
+  esac
+  [[ "${etime}" != 00:* ]] || age='under a minute'
+  [[ "${cputime}" != *[1-9]* ]] || cpu='some CPU time'
+  note "leg $1: the app's process was ${state}, ${age} old, and had used ${cpu}"
+}
+
 # A stalled launch writes no crash report, and a test that fails on it can
 # leave it running: a one-second sample of the simulator app (a host process)
 # says where its main thread is held. Its heaviest path, leaf last, as image
@@ -598,6 +619,7 @@ app_main_thread() { # <leg>
     note "leg $1: the app was not running after the test"
     return 0
   fi
+  process_state "$1" "${pid}"
   # Which of the three it was tells a read that never finished from a refusal.
   run_bounded "${DIAG_SECS}" "${DIAG_GRACE_SECS}" /dev/null sample "${pid}" 1 -mayDie -file "${out}" || rc=$?
   if (( rc == 124 )); then
@@ -754,10 +776,13 @@ with open(sys.argv[1], encoding="utf-8", errors="replace") as f:
 }
 
 # run_test <leg> <method> <env assignment>... — 0 passed; 1 the test failed;
-# 3 no test case started. Writes the transcript to ${WORK}/<leg>.log.
+# 3 no test case started, or neither the app nor the simulator's own Settings
+# would launch. LAUNCH_REASON is set when the app's launch never came up, and
+# is then the caller's reason. Writes the transcript to ${WORK}/<leg>.log.
 run_test() {
   local leg="$1" method="$2" rc=0 started=0 passed=0 failed=0
   shift 2
+  LAUNCH_REASON=""
   local log="${WORK}/${leg}.log" mark="${WORK}/${leg}.ips-mark" crashes since diagnose=0
   : >"${log}"
   ips_mark "${mark}"
@@ -803,7 +828,21 @@ run_test() {
     return 3
   fi
   (( rc == 124 )) && note "leg ${leg}: xcodebuild outlived its ${TEST_SECS} s bound"
+  # XCTest gave up on the launch itself, nothing crashed and the process is
+  # still there: the app and the simulator look alike from here, unless the
+  # simulator cannot launch its own Settings either.
+  if grep -qE ': error: .*(does not have a process ID|Timed out attempting to launch app)' "${log}" \
+    && app_pid >/dev/null 2>&1; then
+    LAUNCH_REASON="leg ${leg}: the app's launch never came up, and the simulator could not launch its own Settings either"
+    run_bounded "${DIAG_SECS}" "${DIAG_GRACE_SECS}" /dev/null xcrun simctl launch "${UDID}" com.apple.Preferences || return 3
+    LAUNCH_REASON="leg ${leg}: the app's launch never came up, with its process there, no crash report and the simulator able to launch its own Settings: cause unproven, so do not yank or re-pin on this run alone"
+  fi
   return 1
+}
+
+# The caller's reason for a failed run_test, unless run_test has its own.
+run_failed() { # <reason>
+  GATE_REASON="${LAUNCH_REASON:-$1}"
 }
 
 marker() { # <leg> <name> — the value a passed test printed after "LAUNCH-GATE-<name> "
@@ -823,8 +862,8 @@ leg_fresh() {
   case "${rc}" in
     0) terminal="$(marker fresh TERMINAL)"
        note "leg fresh: PASS (terminal ${terminal:-unknown}; cold relaunch restored it)" ;;
-    3) GATE_REASON="the fresh leg's test never started" ;;
-    *) GATE_REASON="the candidate failed the fresh install and cold relaunch" ;;
+    3) run_failed "the fresh leg's test never started" ;;
+    *) run_failed "the candidate failed the fresh install and cold relaunch" ;;
   esac
   return "${rc}"
 }
@@ -844,8 +883,8 @@ leg_upgrade() {
   run_test "${leg}-source" testOnboardUpgradeSource "$@" "TEST_RUNNER_GATE_NAME_SALT=${salt}" || rc=$?
   case "${rc}" in
     0) ;;
-    3) GATE_REASON="the upgrade source's test never started"; return 3 ;;
-    *) GATE_REASON="${tag}'s build did not onboard offline: it cannot be the upgrade source"; return 4 ;;
+    3) run_failed "the upgrade source's test never started"; return 3 ;;
+    *) run_failed "${tag}'s build did not onboard offline: it cannot be the upgrade source"; return 4 ;;
   esac
   terminal="$(marker "${leg}-source" TERMINAL)"
   digest="$(marker "${leg}-source" NAME-DIGEST)"
@@ -865,8 +904,8 @@ leg_upgrade() {
     "TEST_RUNNER_GATE_EXPECT_NAME_DIGEST=${digest}" || rc=$?
   case "${rc}" in
     0) note "leg ${leg}: PASS (over ${tag}: terminal ${terminal} and the name kept)" ;;
-    3) GATE_REASON="the upgraded candidate's test never started" ;;
-    *) GATE_REASON="the candidate failed after the upgrade from ${tag}" ;;
+    3) run_failed "the upgraded candidate's test never started" ;;
+    *) run_failed "the candidate failed after the upgrade from ${tag}" ;;
   esac
   return "${rc}"
 }
@@ -993,7 +1032,7 @@ for devs in json.load(sys.stdin)["devices"].values():
 # ---------------------------------------------------------------------------
 run_self_test() {
   local tmp ran=0 fail=0
-  local -r SELF_TEST_FIXTURES=120
+  local -r SELF_TEST_FIXTURES=138
   tmp="$(mktemp -d)"
   # shellcheck disable=SC2064
   trap "rm -rf '${tmp}' '${OUT_DIR}'" RETURN
@@ -1040,6 +1079,12 @@ case "$1" in
     [[ -z "${FAKE_INSTALL_SKEW:-}" ]] || echo skew >>"${sim}/app/Runner" ;;
   get_app_container) [[ -d "${sim}/app" && -z "${FAKE_NO_CONTAINER:-}" ]] || exit 1; echo "${sim}/app" ;;
   privacy) echo "privacy $3 $4" >>"${sim}/events" ;;
+  launch)
+    # FAKE_SETTINGS=fail refuses the launch; =hang never answers.
+    [[ "$*" == "launch UDID-1 com.apple.Preferences" ]] || exit 9
+    echo "settings launch" >>"${sim}/events"
+    [[ "${FAKE_SETTINGS:-}" != hang ]] || read -r _ <"${sim}/never"
+    [[ "${FAKE_SETTINGS:-}" != fail ]] ;;
   keychain) [[ "$3" == reset && -z "${FAKE_KEYCHAIN_FAIL:-}" ]] || exit 1; echo "keychain reset" >>"${sim}/events" ;;
   spawn)
     [[ "$2" == UDID-1 && "$3" == log && "$4" == show ]] || exit 9
@@ -1074,6 +1119,12 @@ if [[ ! -d "${FAKE_SIM}/app" ]]; then
 fi
 echo "${FAKE_APP_PID}"
 EOF
+  # The app's state, age and CPU time as macOS's ps prints them, or FAKE_PS.
+  cat >"${tmp}/bin/ps" <<'EOF'
+#!/usr/bin/env bash
+[[ "$*" == "-o stat= -o etime= -o time= -p ${FAKE_APP_PID}" ]] || exit 9
+printf '%s\n' "${FAKE_PS-Ss   02:41   0:01.27}"
+EOF
   cat >"${tmp}/bin/sample" <<'EOF'
 #!/usr/bin/env bash
 echo "sample $1" >>"${FAKE_SIM}/events"
@@ -1094,10 +1145,10 @@ echo "xcodebuild ${method} on ${which}" >>"${FAKE_SIM}/events"
 mode="${FAKE_XCB_MODE:-pass}"
 [[ "${FAKE_XCB_ONLY:-${method}}" == "${method}" ]] || mode=pass
 [[ "${method}" == testUpgradedCandidateRelaunch && -n "${FAKE_XCB_UPGRADE_MODE:-}" ]] && mode="${FAKE_XCB_UPGRADE_MODE}"
-# FAKE_XCB_FAIL_ON: fail while that source is installed; FAKE_XCB_FAIL_OVER:
-# fail the candidate's relaunch over that source.
+# FAKE_XCB_FAIL_ON: fail, or FAKE_XCB_FAIL_AS, while that source is installed;
+# FAKE_XCB_FAIL_OVER: fail the candidate's relaunch over that source.
 over="$(sed -n 's/^install \(previous-.*\)$/\1/p' "${FAKE_SIM}/events" | tail -n 1)"
-[[ -n "${FAKE_XCB_FAIL_ON:-}" && "${which}" == "${FAKE_XCB_FAIL_ON}" ]] && mode=fail
+[[ -n "${FAKE_XCB_FAIL_ON:-}" && "${which}" == "${FAKE_XCB_FAIL_ON}" ]] && mode="${FAKE_XCB_FAIL_AS:-fail}"
 [[ -n "${FAKE_XCB_FAIL_OVER:-}" && "${method}" == testUpgradedCandidateRelaunch && "${over}" == "${FAKE_XCB_FAIL_OVER}" ]] && mode=fail
 case "${mode}" in
   nostart)
@@ -1114,8 +1165,8 @@ case "${method}" in
     echo "LAUNCH-GATE-TERMINAL SETUP_HELD"
     echo "LAUNCH-GATE-NAME-DIGEST ${FAKE_DIGEST:-$(printf 'ab%.0s' {1..32})}" ;;
 esac
-if [[ "${mode}" == fail || "${mode}" == crash || "${mode}" == screen || "${mode}" == gone ]]; then
-  if [[ "${mode}" == crash ]]; then
+if [[ "${mode}" == fail || "${mode}" == crash || "${mode}" == screen || "${mode}" == gone || "${mode}" == timedout ]]; then
+  if [[ "${mode}" == crash || -n "${FAKE_CRASH:-}" ]]; then
     exc='{"type":"EXC_CRASH","signal":"SIGABRT","codes":"0x0000000000000000, 0x0000000000000000"}'
     [[ -z "${FAKE_EXC:-}" ]] || exc="${FAKE_EXC}"
     { printf '{"bug_type":"309","app_name":"Runner","timestamp":"2026-11-14 10:00:01.00 +0000"}\n'
@@ -1126,6 +1177,8 @@ if [[ "${mode}" == fail || "${mode}" == crash || "${mode}" == screen || "${mode}
   [[ -z "${FAKE_RESTORE:-}" ]] || printf 'LAUNCH-GATE-RESTORE %s\n' "${FAKE_RESTORE}"
   if [[ "${mode}" == gone ]]; then
     printf "/Users/runner/work/Haven-App/tooling/e2e/ios-launch-gate/LaunchGateUITests/LaunchGateUITests.swift:107: error: -[LaunchGateUITests.LaunchGateUITests %s] : Application 'com.oblivioustech.haven' does not have a process ID\n" "${method}"
+  elif [[ "${mode}" == timedout ]]; then
+    printf "/Users/runner/work/Haven-App/tooling/e2e/ios-launch-gate/LaunchGateUITests/LaunchGateUITests.swift:107: error: -[LaunchGateUITests.LaunchGateUITests %s] : Failed to launch com.oblivioustech.haven: Timed out attempting to launch app.\n" "${method}"
   elif [[ "${mode}" == screen ]]; then
     printf "/Users/runner/work/Haven-App/tooling/e2e/ios-launch-gate/LaunchGateUITests/LaunchGateUITests.swift:274: error: -[LaunchGateUITests.LaunchGateUITests %s] : failed: caught error: \"onboardingCreateIdentityCta was not shown within 90 s at the upgraded candidate's first launch; on screen: keys [commonSettings, locationDisclosureNotNow, onboardingCreateIdentityCta, onboardingCreateIdentityError, onboardingDisplayNameError, onboardingFinishSetupError, onboardingWelcomeCta], labelled elements; app runningBackgroundSuspended\"\n" "${method}"
   else
@@ -1400,6 +1453,9 @@ EOF2
     if awk "$2" "${tmp}/sim/events"; then printf '  PASS %s\n' "$1"
     else printf 'SELF-TEST FAIL: %s\n' "$1" >&2; cat "${tmp}/sim/events" >&2; fail=1; fi
   }
+  _no_settings() { # <label> — the simulator was never asked to launch Settings
+    _events "$1, Settings never launched" '/^settings launch$/{ bad = 1 } END { exit bad }'
+  }
   # What makes the run offline: no install, no xcodebuild run and no installed
   # app ever met an open network, over exactly <n> openings.
   _offline() { # <label> <openings>
@@ -1577,6 +1633,7 @@ EOF2
     '^leg upgrade-source: the app was running after the test; sample was still running after 2 s$' \
     '^leg upgrade-source: the simulator.s log was still being read after 2 s$' \
     'did not onboard offline: it cannot be the upgrade source'
+  _no_settings "a journey failure on a wedged simulator is still the source's"
 
   # (6e) A sample and a log read that exit non-zero say their status, over a
   #      sample written or none; one that exits 0 having written nothing says so.
@@ -1594,6 +1651,51 @@ EOF2
   _case "a sample that exits 0 having written nothing says so" 1 \
     '^sample 4242$' '^leg fresh: the app was running after the test; sample wrote nothing$' \
     '^leg fresh: termination records .*:$' '^  none$'
+
+  # (6e2) A launch that never came up, with the app's process there and no crash
+  #       report: its class stays and its cause is called unproven. Only a
+  #       simulator that cannot launch its own Settings either is
+  #       infrastructure, which admits no second attempt.
+  local unproven='able to launch its own Settings: cause unproven, so do not yank or re-pin on this run alone'
+  local neither='launch never came up, and the simulator could not launch its own Settings either'
+  local blamed='cannot be the upgrade source'
+  _run FAKE_XCB_MODE=timedout FAKE_XCB_ONLY=testFreshInstallThenColdRelaunch FAKE_APP_PID=4242
+  _case "a candidate whose launch never came up is rc 1, its cause unproven" 1 '^settings launch$' \
+    "failed \(rc 1\): leg fresh: the app's launch never came up, .*${unproven}" \
+    "^leg fresh: the app's process was running, a minute or more old, and had used some CPU time$"
+  _absent "a process state keeps no raw reading" '02:41'
+  _run FAKE_XCB_UPGRADE_MODE=gone FAKE_APP_PID=4242 FAKE_PS='T    00:41   0:00.00'
+  _case "an upgraded candidate whose launch never came up is rc 1, its cause unproven" 1 \
+    "failed \(rc 1\): leg upgrade: .*${unproven}" \
+    "^leg upgrade: the app's process was suspended, under a minute old, and had used no CPU time$"
+  # With its reads held as well: they alone never make it infrastructure.
+  _run FAKE_XCB_MODE=gone FAKE_XCB_ONLY=testOnboardUpgradeSource FAKE_APP_PID=4242 FAKE_DIAG_HANG=1 FAKE_PS='?Es  02:41   0:00.30'
+  _case "a source whose launch never came up is rc 4, its cause unproven" 4 '^settings launch$' \
+    "failed \(rc 4\): leg upgrade-source: .*${unproven}" "^leg upgrade-source: the app's process was exiting, "
+  _absent "a source whose launch never came up is not called unusable" "${blamed}"
+  _run FAKE_XCB_FAIL_ON=previous-v0.1.19 FAKE_XCB_FAIL_AS=gone FAKE_APP_PID=4242 FAKE_PS=
+  _case "a baseline whose launch never came up is rc 4, its cause unproven" 4 '^leg upgrade: PASS \(over v0.1.20' \
+    "failed \(rc 4\): leg baseline-source: .*${unproven}" "^leg baseline-source: the app's process state could not be read$"
+  _absent "a baseline whose launch never came up is not called unusable" "${blamed}"
+  _run FAKE_XCB_MODE=gone FAKE_XCB_ONLY=testFreshInstallThenColdRelaunch FAKE_APP_PID=4242 FAKE_SETTINGS=fail
+  _case "a simulator that cannot launch Settings either is infrastructure" 3 "failed \(rc 3\): leg fresh: .*${neither}"
+  _attempt
+  _case "a second attempt after it is refused" 3 "refusing another attempt; the previous one ended 'rc=3 retry=0'"
+  _events "a refused attempt runs nothing" 'END { exit NR != 0 }'
+  _run FAKE_XCB_UPGRADE_MODE=gone FAKE_APP_PID=4242 FAKE_SETTINGS=fail
+  _case "an upgraded candidate on such a simulator is infrastructure" 3 "failed \(rc 3\): leg upgrade: .*${neither}"
+  _run FAKE_XCB_MODE=gone FAKE_XCB_ONLY=testOnboardUpgradeSource FAKE_APP_PID=4242 FAKE_SETTINGS=hang
+  _case "a Settings launch that hangs is cut, and is infrastructure" 3 "failed \(rc 3\): leg upgrade-source: .*${neither}"
+  _attempt
+  _case "a second attempt after a hung Settings launch is refused" 3 "refusing another attempt; the previous one ended 'rc=3 retry=0'"
+  _run FAKE_XCB_MODE=gone FAKE_XCB_ONLY=testFreshInstallThenColdRelaunch FAKE_APP_PID=4242 FAKE_CRASH=1 FAKE_SETTINGS=fail
+  _case "a crash under the launch message is a product failure" 1 '^leg fresh: the app crashed$' \
+    'failed \(rc 1\): the candidate failed the fresh install'
+  _no_settings "a crash under the launch message is the app's"
+  _run FAKE_XCB_MODE=gone FAKE_XCB_ONLY=testOnboardUpgradeSource FAKE_SETTINGS=fail
+  _case "a source gone after the launch message is unusable" 4 \
+    '^leg upgrade-source: the app was not running after the test$' "did not onboard offline: it ${blamed}"
+  _no_settings "a source gone after the launch message is the source's"
 
   # (6f) The opening's proofs, each failed in turn: rc 3 with the block
   #      released, and nothing installed after it. A check that fails before the
