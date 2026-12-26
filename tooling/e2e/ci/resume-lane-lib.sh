@@ -892,7 +892,8 @@ run_job() {
 # every FORCE_RUN_ROUND_SECS, until <check> holds: after a stop the first run
 # lands in a fresh process whose ForceStopRunnable interrupts and reschedules
 # it, and a later round runs it. Stops at the first round <check> holds, so a
-# run never follows the one that had the effect.
+# run never follows the one that had the effect. When it never holds, Haven's
+# jobs from one last dump say whether the job was there to run.
 force_run_job() {
   local leg="$1" kind="$2" round=0 id
   shift 2
@@ -907,7 +908,10 @@ force_run_job() {
     fi
     sleep "${FORCE_RUN_ROUND_SECS}"
   done
-  "$@"
+  "$@" && return 0
+  echo "--- Haven's WorkManager jobs at the deadline ---" >&2
+  timeout "${ADB_READ_SECS}" adb -s "${DEVICE}" shell dumpsys jobscheduler 2>/dev/null | haven_job_lines_in >&2 || true
+  return 1
 }
 
 guest_epoch() {
@@ -1365,6 +1369,16 @@ FIXTURES
   RESUME_WATCHDOG_TIMEOUT=2 PATH="${stub}:${PATH}" \
     bash -c 'set -euo pipefail; source "$1"; REOPENED_AT=; wait_for_start_runs_over T' _ "${BASH_SOURCE[0]}" >/dev/null 2>&1 || rc=$?
   (( rc != 0 )) || { echo "SELF-TEST FAIL (start runs): with no reopen read, both jobs held ${held} ended the wait" >&2; fail=1; }
+
+  # A forced job whose effect never shows fails with Haven's jobs from a last
+  # dump, which says whether the job was there to run.
+  local frj_out
+  { echo 'Registered 1 jobs:'; dump_job '#u0a190/8' "${SYSTEMJOB_COMPONENT}" 'TIMING_DELAY CONNECTIVITY' "+${held}"; } > "${stub}/jobs"
+  rc=0
+  frj_out="$(RESUME_WATCHDOG_TIMEOUT=1 PATH="${stub}:${PATH}" \
+    bash -c 'set -euo pipefail; source "$1"; force_run_job T 1 false' _ "${BASH_SOURCE[0]}" 2>&1 >/dev/null)" || rc=$?
+  (( rc != 0 )) && grep -qF -- "--- Haven's WorkManager jobs at the deadline ---" <<<"${frj_out}" && grep -qxF 'job 8' <<<"${frj_out}" \
+    || { echo "SELF-TEST FAIL (force run): an effect that never showed did not fail with the job list (rc ${rc}): ${frj_out}" >&2; fail=1; }
 
   # K's verdict on both jobs, polled: it passes on the first dump that shows
   # each registered once, neither queued nor running by its own Ready: line,
