@@ -269,7 +269,7 @@ async fn a_current_epoch_orphan_row_neither_gates_nor_is_claimed_by_the_sweep() 
         let swept = c
             .bob
             .sweep_unresolvable_inputs(
-                u64::try_from(chrono::Utc::now().timestamp()).expect("a positive unix clock"),
+                u64::try_from(haven_core::util::unix_now_secs()).expect("a positive unix clock"),
             )
             .await
             .expect("sweep runs");
@@ -341,7 +341,7 @@ async fn a_future_epoch_row_no_longer_gates_and_the_sweep_still_retires_it() {
     );
 
     // The sweep, run past the point where the relay still holds the event.
-    let now = u64::try_from(chrono::Utc::now().timestamp()).expect("a positive unix clock")
+    let now = u64::try_from(haven_core::util::unix_now_secs()).expect("a positive unix clock")
         + UNRESOLVABLE_INPUT_MAX_AGE_SECS
         + 1;
     let sweep = bob
@@ -445,7 +445,7 @@ async fn the_sweep_never_retires_a_commit_at_any_age() {
         .await
         .expect("stage a stuck commit row");
 
-    let now = u64::try_from(chrono::Utc::now().timestamp()).expect("a positive unix clock");
+    let now = u64::try_from(haven_core::util::unix_now_secs()).expect("a positive unix clock");
     let sweep = c
         .bob
         .sweep_unresolvable_inputs(now)

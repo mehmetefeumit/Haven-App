@@ -69,7 +69,7 @@ impl TwoMemberCircle {
     fn bob_location_reached_alice(&self) -> bool {
         let bob_hex = self.bob_keys.public_key().to_hex();
         self.alice
-            .snapshot_last_known_for_circle(&self.nostr_group_id, chrono::Utc::now().timestamp())
+            .snapshot_last_known_for_circle(&self.nostr_group_id, haven_core::util::unix_now_secs())
             .expect("snapshot")
             .iter()
             .any(|loc: &LastKnownLocation| loc.sender_pubkey == bob_hex)
@@ -230,7 +230,7 @@ async fn build_two_member_circle(group_relays: Vec<String>) -> TwoMemberCircle {
 }
 
 fn now_secs() -> i64 {
-    chrono::Utc::now().timestamp()
+    haven_core::util::unix_now_secs()
 }
 
 /// A correctly addressed `kind:445` whose content is well-formed base64 that
@@ -1696,7 +1696,7 @@ async fn a_history_range_reaching_back_across_a_rotation_is_asked_under_the_prio
         .expect("alice applies it, and her row follows");
     let reached = || {
         fx.alice
-            .snapshot_last_known_for_circle(&rotated, chrono::Utc::now().timestamp())
+            .snapshot_last_known_for_circle(&rotated, haven_core::util::unix_now_secs())
             .expect("snapshot")
             .iter()
             .any(|loc| loc.sender_pubkey == fx.bob_keys.public_key().to_hex())
