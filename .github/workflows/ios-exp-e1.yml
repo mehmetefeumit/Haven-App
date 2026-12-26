@@ -93,7 +93,8 @@ jobs:
           #!/usr/bin/env bash
           # run.sh <label> <command...>: the command, timed, with a CPU sampler
           # beside it; then what it built. The transcript goes to a file, never
-          # a pipe an orphaned child could hold open.
+          # a pipe an orphaned child could hold open. The repository is public:
+          # only fixed phrases of a transcript are printed, never its lines.
           set -uo pipefail
           label="$1"; shift
           touch "${EXP}/${label}.stamp"; sleep 1
@@ -103,8 +104,8 @@ jobs:
           "$@" >"${EXP}/${label}.log" 2>&1 || rc=$?
           kill "${sampler}" 2>/dev/null
           echo "== ${label}: rc ${rc}, $(( SECONDS - t0 )) s wall"
-          grep -E 'Xcode build done|All tests passed|Some tests failed' "${EXP}/${label}.log" || true
-          python3 -I "${EXP}/probe.py" "${label}" || rc=1
+          grep -oE 'Xcode build done\.[[:space:]]+[0-9.]+s|All tests passed!|Some tests failed\.' "${EXP}/${label}.log" || true
+          python3 -I "${EXP}/probe.py" "${label}" || echo "::warning::${label}: the probe failed, so this build is not judged"
           exit "${rc}"
           SH
 
@@ -188,6 +189,8 @@ jobs:
 
       # `flutter test -d <udid>`, whose destination is the device: the build the
       # plan feared would see other settings. The scenario then runs on it.
+      # Once, where a lane may try again after a launch stall: the build is what
+      # is measured, and the Verdict step says whether the scenario was judged.
       - name: Build 3, flutter test on the simulator
         timeout-minutes: 25
         env:
@@ -197,7 +200,7 @@ jobs:
       # What E2 could cache: the dependencies' share of the cargo target
       # directory, as a rust-cache post step would keep it.
       - name: Size of a cacheable Rust target directory
-        if: matrix.arm == 'arm64-only'
+        if: ${{ !cancelled() && matrix.arm == 'arm64-only' }}
         timeout-minutes: 8
         run: |
           set -euo pipefail
@@ -213,38 +216,73 @@ jobs:
         if: always()
         run: |
           set -euo pipefail
-          for l in "${EXP}"/*.log; do echo "::group::$(basename "${l}")"; tail -n 60 "${l}"; echo "::endgroup::"; done
+          # The two prebuilds' logs are a compiler's. The test's holds the app's
+          # own output, which a failed key scan would not have let a lane keep:
+          # of that one, only the runner's own fixed phrases.
+          for l in cold again; do
+            [[ -f "${EXP}/${l}.log" ]] || continue
+            echo "::group::${l}.log"; tail -n 60 "${EXP}/${l}.log"; echo "::endgroup::"
+          done
+          if [[ -f "${EXP}/test.log" ]]; then
+            grep -oE '^ERROR: (iOS e2e scenario|log-privacy gate failed for the iOS test log \(rc=[0-9]+)|^::(error|warning)::IOS-SIM-[A-Z]+' "${EXP}/test.log" || true
+          fi
+          # The runner's own classification; it calls nothing else retryable.
+          source tooling/e2e/ci/ios-flake-lib.sh
+          SCENARIO_VERDICT="$(ios_retry_verdict_field "$(ios_retry_verdict_file "${SCENARIO}")" 1)"
+          export SCENARIO_VERDICT
           python3 -I - <<'PY'
-          import json, os
+          import json, os, re
           exp, arm = os.environ["EXP"], os.environ["ARM"]
-          r = {l: json.load(open(f"{exp}/{l}.json")) for l in ("cold", "again", "test")}
-          bad = []
-          both = ["arm64", "x86_64"]
-          rust = {l: v["slices"].get("librust_lib_haven.a") for l, v in r.items()}
-          if arm == "arm64-only":
-              for l, v in r.items():
+          bad, r, text = [], {}, {}
+          for l in ("cold", "again", "test"):
+              try:
+                  text[l] = open(f"{exp}/{l}.log", errors="replace").read()
+                  xcode = re.search(r"Xcode build done\.\s+([\d.]+)s", text[l]).group(1)
+                  r[l] = json.load(open(f"{exp}/{l}.json"))
+                  print(f"NUMBERS {l}: Xcode {xcode} s; cargo seconds",
+                        ", ".join(f"{t} {x['total_s']}" for t, x in zip(r[l]["targets"], r[l]["rust"])) or "none")
+              except (OSError, ValueError, AttributeError):
+                  bad.append(f"{l}: no measurement; the build, the boot or the probe failed")
+          ARM64, X86 = "aarch64-apple-ios-sim", "x86_64-apple-ios"
+          want = [ARM64] if arm == "arm64-only" else [ARM64, X86]
+          for l, v in r.items():
+              if arm == "arm64-only":
                   if not v["slices"]: bad.append(f"{l}: no Mach-O file found")
                   bad += [f"{l}: {k} holds {a}" for k, a in v["slices"].items() if a != ["arm64"]]
                   bad += [f"{l}: wrote {n} x86_64 objects of {k}" for k, n in v["objects"].items() if k.endswith(" x86_64")]
-                  if v["targets"] != ["aarch64-apple-ios-sim"]: bad.append(f"{l}: rust targets {v['targets']}")
-          else:
-              # The premise: today every one of these builds compiles Rust twice.
-              bad += [f"{l}: librust_lib_haven.a holds {a}, not both" for l, a in rust.items() if a != both]
-          if r["cold"]["rust"] and not all(x["units"] > 100 for x in r["cold"]["rust"]):
+              else:
+                  # The premise: today every one of these builds holds both.
+                  a = v["slices"].get("librust_lib_haven.a")
+                  if a != ["arm64", "x86_64"]: bad.append(f"{l}: librust_lib_haven.a holds {a}, not both")
+              # The order matters: the first target's report also holds the host
+              # crates (build scripts, macros), the second's only its own.
+              if v["targets"] != want: bad.append(f"{l}: rust targets {v['targets']}, not {want}")
+              # A later build may skip the unchanged pod script: no report then.
+              n = len(v["rust"])
+              if n > len(want) or l == "cold" and n != len(want):
+                  bad.append(f"{l}: {n} cargo reports, not {len(want)}")
+          if "cold" in r and not all(x["units"] > 100 for x in r["cold"]["rust"]):
               bad.append("cold: the first build was not cold")
-          for l, v in r.items():
-              want = 1 if arm == "arm64-only" else 2
-              if len(v["rust"]) != want: bad.append(f"{l}: {len(v['rust'])} cargo reports, not {want}")
+
           reuse = []
           for l in ("again", "test"):
+              if l not in r: continue
               n = sum(x["units"] for x in r[l]["rust"])
               if n: reuse.append(f"{l}: cargo recompiled {n} units")
               pods = [k for k in r[l]["objects"] if not k.startswith("Runner ")]
               if pods: reuse.append(f"{l}: Xcode recompiled objects of {', '.join(pods)}")
-          print("reuse:", "; ".join(reuse) or "no Rust unit, no pod and no package was compiled again")
+          print("reuse:", "; ".join(reuse) or f"no Rust unit, no pod and no package was compiled again in {[l for l in r if l != 'cold']}")
           # Only the arm64-only job must reuse everything; the two-arch job's
           # line is the baseline it is compared with.
           if arm == "arm64-only": bad += reuse
+
+          v = os.environ["SCENARIO_VERDICT"]
+          if v == "retryable":
+              bad.append("scenario not judged: a proven launch stall, no test started. The build times above stand")
+          elif v != "absent":
+              bad.append(f"the scenario did not pass (its runner's verdict: {v})")
+          elif "All tests passed!" not in text.get("test", ""):
+              bad.append("the scenario did not run")
           for b in bad: print(f"::error::{arm}: {b}")
           raise SystemExit(bool(bad))
           PY
