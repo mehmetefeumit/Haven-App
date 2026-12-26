@@ -927,6 +927,7 @@ guard_wiring() { # guard_wiring <workflow-file> <script-path> -> none|selftest|e
 
 # Every step of every job of a workflow, one line each:
 # `<job>|<n>|<id>|<job if>|<step if>|<continue-on-error>|<run>|<step name>`,
+# a job-level `continue-on-error` standing for each of its steps that has none,
 # split by \037 (a tab is IFS whitespace, so `read` would merge an empty field
 # away), <n> counting from 1 within the job's `steps:`, the run text's lines
 # joined by `\n` written as two characters, so a block `run: |` with a second
@@ -941,7 +942,7 @@ workflow_steps() { # workflow_steps <workflow-file>
     }
     # Printed at the end: the `if:` of a job may follow its `steps:`.
     function flush() {
-      if (instep) { r++; rjob[r] = job; rest[r] = sif "\037" coe "\037" run "\037" sname; rpre[r] = job "\037" n "\037" sid }
+      if (instep) { r++; rjob[r] = job; rif[r] = sif; rcoe[r] = coe; rest[r] = run "\037" sname; rpre[r] = job "\037" n "\037" sid }
       instep = 0; inrun = 0
     }
     /^jobs:/ { injobs = 1; next }
@@ -952,6 +953,7 @@ workflow_steps() { # workflow_steps <workflow-file>
     /^    [A-Za-z_-]+:/ {
       flush(); insteps = ($0 ~ /^    steps:/)
       if ($0 ~ /^    if:/) jobif[job] = value($0)
+      if ($0 ~ /^    continue-on-error:/) jobcoe[job] = value($0)
       next
     }
     insteps && /^      - / {
@@ -976,7 +978,9 @@ workflow_steps() { # workflow_steps <workflow-file>
     }
     END {
       flush()
-      for (i = 1; i <= r; i++) printf "%s\037%s\037%s\n", rpre[i], jobif[rjob[i]], rest[i]
+      for (i = 1; i <= r; i++)
+        printf "%s\037%s\037%s\037%s\037%s\n", rpre[i], jobif[rjob[i]], rif[i], \
+          (rcoe[i] == "" ? jobcoe[rjob[i]] : rcoe[i]), rest[i]
     }
   ' "$1"
 }
@@ -1017,8 +1021,8 @@ runner_problems() { # runner_problems <workflow-file>
     IFS=$'\037' read -r job _ _ jobif _ coe _ sname < <(awk -F'\037' -v w="${want}" '$7 == w' <<< "${steps}")
     [[ -z "${jobif}" || "${jobif}" == "\${{ inputs.group == 'all' || inputs.group == '${g}' }}" ]] \
       || printf 'the job of step "%s" is conditional on `%s`, which is not the condition that selects the %s group.\n' "${sname}" "${jobif}" "${g}"
-    [[ ! "${coe}" =~ ^(true|yes|on)$ ]] \
-      || printf 'step "%s" is continue-on-error: true, so its failure cannot fail the job.\n' "${sname}"
+    [[ -z "${coe}" ]] \
+      || printf 'step "%s", or its job, sets `continue-on-error: %s`, so its failure need not fail the run.\n' "${sname}" "${coe}"
     [[ "${g}" != harness ]] || harness_job="${job}"
   done
   n="$(awk -F'\037' -v j="${harness_job}" -v w="${WATCH_COMMAND}" '$1 == j && $7 == w && $5 == "" && $6 == ""' <<< "${steps}" | grep -c . || true)"
@@ -2120,7 +2124,7 @@ run_all_checks() { # run_all_checks <repo-root> <manifest>
 # ---------------------------------------------------------------------------
 FIXTURES=0
 SELFTEST_FAILS=0
-EXPECTED_FIXTURES=137
+EXPECTED_FIXTURES=139
 
 _expect() { # _expect <label> <want-rc> <want-tag-or-'-'> <command...>
   local label="$1" want="$2" tag="$3" got=0 err
@@ -2688,6 +2692,12 @@ self_test() {
   # No citation names a harness row, and the harness step is held all the same.
   _fixture "*** the harness runner step marked continue-on-error fails ***" 1 '[rule 6]' "" \
     "awk '/run: bash scripts\/ci\/run_guards.sh --group harness/ { print \"        continue-on-error: true\" } { print }' .github/workflows/repo-guards.yml > w.yml && mv w.yml .github/workflows/repo-guards.yml"
+  # On the job itself the step and the job go red and `needs.*.result` still
+  # reads success, so `verdict` passes; an expression counts as the word would.
+  _fixture "*** the static job marked continue-on-error fails ***" 1 '[rule 6]' "" \
+    "awk '{ print } /^  guards:/ { print \"    continue-on-error: true\" }' .github/workflows/repo-guards.yml > w.yml && mv w.yml .github/workflows/repo-guards.yml"
+  _fixture "...and so does the harness job, by an expression after its steps" 1 '[rule 6]' "" \
+    "printf '    continue-on-error: \${{ true }}\n' >> .github/workflows/repo-guards.yml"
   # CRITICAL: --fast drops every network row, the ratchet among them, while
   # every enforcing citation still resolves to a row.
   _fixture "*** a runner step with --fast fails ***" 1 '[rule 6]' "" \
