@@ -63,7 +63,7 @@ fn secs(event: &Event) -> i64 {
 /// Waits until the wall clock is past `secs`: the clock reading is the
 /// quantity under test, never a stand-in for something else happening.
 async fn wait_until_after(secs: i64) {
-    while chrono::Utc::now().timestamp() <= secs {
+    while haven_core::util::unix_now_secs() <= secs {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }

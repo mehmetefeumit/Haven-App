@@ -3672,7 +3672,7 @@ impl LiveSyncCore {
         };
         let (live, connected) = pool_view(&self.client).await;
         let (inbox_live, inbox_connected) = pool_view(&self.inbox).await;
-        let now = chrono::Utc::now().timestamp();
+        let now = crate::util::unix_now_secs();
         let window = delivery_silence_window_secs();
         let is_live = |sub_id: &SubscriptionId, url: &RelayUrl| {
             live.get(sub_id).is_some_and(|m| m.contains_key(url))
@@ -4180,7 +4180,7 @@ impl RepairPlane {
         let Ok(circles) = self.circle.routable_circles().await else {
             return 0;
         };
-        let now = chrono::Utc::now().timestamp();
+        let now = crate::util::unix_now_secs();
         let standing = self.standing_by_circle(&circles, now).await;
         let mut moves = Moves::default();
         let mut claimed: HashSet<String> = HashSet::new();
@@ -4242,7 +4242,7 @@ impl RepairPlane {
         let Ok(circles) = self.circle.routable_circles().await else {
             return specs;
         };
-        let now = chrono::Utc::now().timestamp();
+        let now = crate::util::unix_now_secs();
         let standing: HashMap<String, Vec<String>> = self
             .standing_by_circle(&circles, now)
             .await
@@ -5051,7 +5051,7 @@ async fn run_follow(plane: RepairPlane, mut cancel: watch::Receiver<bool>) {
         // second it no longer stands. Read again after every follow; a clock
         // set back, or stepped forward past the end (the sleep is
         // monotonic), reads the day as over at the next follow instead.
-        let now = chrono::Utc::now().timestamp();
+        let now = crate::util::unix_now_secs();
         let day_ends = plane
             .circle
             .next_prior_routing_end(now)
@@ -8345,7 +8345,7 @@ mod tests {
             .expect("a started session")
             .inbox_sub_id
             .to_string();
-        let now = chrono::Utc::now().timestamp();
+        let now = crate::util::unix_now_secs();
         core.processor.note_inbox_subscription_opened(now);
 
         let mut events = core.events();
@@ -12106,7 +12106,7 @@ mod tests {
             .expect("the circle moves to other relays");
         let hex = hex::encode(made.nostr_group_id);
         // The device was last caught up an hour ago.
-        let began_at = chrono::Utc::now().timestamp() - 3_600;
+        let began_at = crate::util::unix_now_secs() - 3_600;
         circle
             .advance_sync_cursor(&group_cursor_stream(&hex), began_at * 1_000)
             .expect("the cursor is written");

@@ -55,7 +55,6 @@ mod storage;
 
 use std::sync::RwLock;
 
-use chrono::{DateTime, Utc};
 use thiserror::Error;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -157,8 +156,8 @@ pub struct PublicIdentity {
     /// Public key in NIP-19 bech32 format (npub1...).
     pub npub: String,
 
-    /// When this identity was created.
-    pub created_at: DateTime<Utc>,
+    /// When this identity was created, in Unix seconds.
+    pub created_at: i64,
 }
 
 impl PublicIdentity {
@@ -171,7 +170,7 @@ impl PublicIdentity {
         Ok(Self {
             pubkey_hex: keypair.pubkey_hex(),
             npub: keypair.npub()?,
-            created_at: Utc::now(),
+            created_at: crate::util::unix_now_secs(),
         })
     }
 }

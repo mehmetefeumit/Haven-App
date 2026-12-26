@@ -1009,7 +1009,7 @@ pub struct WallClock;
 
 impl FanoutClock for WallClock {
     fn now_ms(&self) -> u64 {
-        u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0)
+        u64::try_from(crate::util::unix_now_millis()).unwrap_or(0)
     }
 }
 

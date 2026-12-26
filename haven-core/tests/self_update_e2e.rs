@@ -410,7 +410,7 @@ async fn two_members_repairing_at_once_converge_on_one_branch() {
     let start = epoch(admin, &fx.group).await;
 
     // A day and more past the post-join's epoch change, so gate 3 is open.
-    let later = u64::try_from(chrono::Utc::now().timestamp()).expect("clock") + 25 * 60 * 60;
+    let later = u64::try_from(haven_core::util::unix_now_secs()).expect("clock") + 25 * 60 * 60;
     let (_, Some(from_admin)) = admin
         .circle
         .repair_rotation_for_test(&fx.group, later)
@@ -452,7 +452,7 @@ async fn two_members_repairing_at_once_converge_on_one_branch() {
 
     // Asked again at the device's real clock, as the app asks: the epoch
     // change both just applied holds it.
-    let now = u64::try_from(chrono::Utc::now().timestamp()).expect("clock");
+    let now = u64::try_from(haven_core::util::unix_now_secs()).expect("clock");
     for (who, member) in [("admin", admin), ("joiner", b)] {
         assert!(
             matches!(
@@ -552,7 +552,7 @@ async fn a_lost_post_join_self_update_is_made_again_and_a_repair_satisfies_it() 
     // A repair made first satisfies the obligation.
     let other = setup_circle(2, &[RELAY]).await;
     let c = joiner(&other);
-    let later = u64::try_from(chrono::Utc::now().timestamp()).expect("clock") + 25 * 60 * 60;
+    let later = u64::try_from(haven_core::util::unix_now_secs()).expect("clock") + 25 * 60 * 60;
     let (_, Some(_)) = c
         .circle
         .repair_rotation_for_test(&other.group, later)
@@ -604,7 +604,7 @@ async fn a_removed_joiner_never_self_updates() {
 /// A clock offset, on [`ManualClock`], at the device's real time plus a day
 /// and an hour: past every repair gate a fresh circle stamps in real time.
 fn repair_clock_offset() -> u64 {
-    let real_ms = u64::try_from(chrono::Utc::now().timestamp_millis()).expect("clock");
+    let real_ms = u64::try_from(haven_core::util::unix_now_millis()).expect("clock");
     real_ms + 25 * 60 * MINUTE_MS - ManualClock::ORIGIN
 }
 
