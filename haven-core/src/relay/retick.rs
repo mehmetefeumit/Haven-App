@@ -54,6 +54,11 @@ pub const RECEIVE_RETICK_HORIZON: Duration =
 /// stage it: a [`DriveMode::Full`] hold, of a circle whose routing no other
 /// client's collides with. Any other hold would wake for a commit it will not
 /// make.
+///
+/// A hold that may not send re-ticks only a circle that still owes inbound
+/// work: MDK has no advance that leaves its queue of changes alone, and names
+/// a circle again each time one is staged and undone
+/// (T-RECEIVE-ONLY-ADVANCE).
 pub fn next_receive_retick(
     rx: &mut Receive<'_>,
     host: &SessionHost,
@@ -61,6 +66,9 @@ pub fn next_receive_retick(
     mut owing: Vec<GroupId>,
 ) -> (Vec<GroupId>, Duration) {
     let full = host.gate().mode() == Some(DriveMode::Full);
+    if !full {
+        owing.retain(|gid| still_owes_advance(rx, gid));
+    }
     let mut deadlines = Vec::with_capacity(advanced.len());
     for gid in advanced {
         let commits = full && !routing_collided(host, gid);

@@ -1085,6 +1085,15 @@ fn asked_for(row: &OutboundFanout) -> bool {
     row.host_change_kind().is_some() || row.queued_intent_id().is_some()
 }
 
+/// Whether the unsent commit `row` records is held, never undone, by a hold
+/// that may not send: a change made now, whose only copy it is, or a queued
+/// one with an attempt on it, which undone at the relays due now would later
+/// reach only the others.
+fn held_unsent(row: &OutboundFanout) -> bool {
+    row.host_change_kind().is_some()
+        || (row.queued_intent_id().is_some() && row.first_attempt_at_ms().is_some())
+}
+
 /// What a request carries, decided from the request alone.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Class {
@@ -1318,10 +1327,11 @@ impl HavenAdapter {
                 Err(_) => None,
             };
         }
-        let declined = || {
+        let kept_back = |unsent| {
             self.gate.note(|tally| tally.gate_declined = true);
-            failure_of(endpoint, Answer::NotSent(Unsent::Declined), 0)
+            failure_of(endpoint, Answer::NotSent(unsent), 0)
         };
+        let declined = || kept_back(Unsent::Declined);
         // Only a commit the engine staged by itself: a user's change is what
         // re-tests the wall.
         if self.relay.wall(endpoint) == Wall::Walled
@@ -1343,8 +1353,14 @@ impl HavenAdapter {
                 self.gate.clear(id, LetGo::Resend);
                 None
             }
-            // The user's change waits for a hold that may send (D3).
-            Ok(Some(row)) if asked_for(&row) => None,
+            // The user's change waits for a hold that may send (D3): held
+            // here, before the runtime marks an attempt, because a process
+            // killed after that mark leaves a commit that reads as sent, and
+            // a later hold that may not send would send it.
+            Ok(Some(row)) if held_unsent(&row) => kept_back(Unsent::Held),
+            // A queued change's too: MDK has no advance that leaves its queue
+            // alone, and undoing the commit keeps the change queued and the
+            // circle reading (T-RECEIVE-ONLY-ADVANCE).
             Ok(_) => declined(),
             // Neither undone nor sent: `publish_commit` holds it.
             Err(_) => None,
@@ -1502,8 +1518,9 @@ impl TransportAdapter for HavenAdapter {
     /// The floor, the authentication wall and the mode gate for a commit,
     /// asked for each endpoint before any attempt is marked.
     ///
-    /// `NotExposed` undoes a commit in this call with nothing written; any
-    /// commit left out is let go, or held by `publish_commit`.
+    /// `NotExposed` undoes a commit in this call with nothing written, and
+    /// `RetryableUnavailable` keeps it pending, unsent; any commit left out is
+    /// let go, or held by `publish_commit`.
     async fn commit_size_refusals(
         &self,
         commit: &TransportMessage,
@@ -3294,9 +3311,10 @@ mod tests {
         false
     }
 
-    /// The same for a change the user asked for, made now or `queued`:
-    /// `true` when it is written once, `false` when it is held unsent. It is
-    /// never undone.
+    /// The same for a change the user asked for: `true` when it is written
+    /// once, `false` when it is not sent. One made now is then held, never
+    /// undone: the commit is its only copy. One `queued` is undone: MDK keeps
+    /// the queued change it was made from.
     async fn sends_a_users_change(rig: &Rig, queued: bool) -> bool {
         let relay = ScriptedRelay::start();
         let request = to_circle(&change_event(rig), &[relay.url()]);
@@ -3313,13 +3331,23 @@ mod tests {
             .adapter
             .commit_size_refusals(&request.message, &request.target)
             .await;
-        assert!(refusals.is_empty(), "the gate never undoes a user's change");
-        let result = rig.adapter.publish_commit(request).await;
-        if accepted(&result) == 1 {
+        if refusals.is_empty() {
+            assert_eq!(accepted(&rig.adapter.publish_commit(request).await), 1);
             assert_eq!(relay.offers(), 1);
             return true;
         }
-        let held = failure(result);
+        assert_eq!(refusals.len(), 1);
+        assert!(refusals[0].proves_nothing_sent());
+        assert_eq!(
+            refusals[0].kind,
+            if queued {
+                TransportEndpointFailureKind::NotExposed
+            } else {
+                TransportEndpointFailureKind::RetryableUnavailable
+            }
+        );
+        // Were the runtime to ask for the send all the same, nothing leaves.
+        let held = failure(rig.adapter.publish_commit(request).await);
         assert_eq!(
             (held.kind, held.pre_send),
             (TransportEndpointFailureKind::RetryableUnavailable, true)
@@ -3605,6 +3633,58 @@ mod tests {
         rig.gate.set_background(background(&rig, true, None));
         assert!(sends_a_users_change(&rig, false).await);
         assert!(sends_a_users_change(&rig, true).await);
+    }
+
+    /// A queued change's commit with an attempt on it is held at each of its
+    /// relays in a hold that may not send, one never tried included: undone
+    /// at one, it would later reach the others only. What the hold records of
+    /// it marks no attempt, so no later hold takes it for a commit already
+    /// sent.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_queued_change_tried_before_is_held_at_every_relay_with_no_attempt_marked() {
+        let rig = rig();
+        let (tried, untried) = (ScriptedRelay::start(), ScriptedRelay::start());
+        let request = to_circle(&change_event(&rig), &[tried.url(), untried.url()]);
+        let endpoints = request.target.endpoints().to_vec();
+        let mut row = staged(&request);
+        row.set_queued_intent(MessageId::new(vec![5; 32]))
+            .expect("a queued intent");
+        row.mark_attempt_started_at(0, 1).expect("a mark");
+        let unreachable = Answer::NotSent(Unsent::Unreachable);
+        row.record_target_failure_at(
+            0,
+            failure_of(&endpoints[0], unreachable, 0).expect("a failure"),
+            1,
+        )
+        .expect("a record");
+
+        rig.gate.set(DriveMode::FinishOnly);
+        for held_at in [2, 3] {
+            for (index, endpoint) in endpoints.iter().enumerate() {
+                store(&rig, row.clone());
+                let refusal = rig
+                    .adapter
+                    .refusal_at(&request.message, endpoint)
+                    .expect("not let go");
+                assert_eq!(
+                    refusal.kind,
+                    TransportEndpointFailureKind::RetryableUnavailable
+                );
+                assert!(refusal.proves_nothing_sent());
+                row.record_refusal_before_attempt(index, refusal, held_at)
+                    .expect("a record");
+            }
+            assert_eq!(row.outcome().outstanding_targets, 2);
+            assert!(!row.possible_exposure());
+            assert_eq!(row.first_attempt_at_ms(), Some(1));
+        }
+        assert_eq!(tried.connections() + untried.connections(), 0);
+
+        rig.gate.set(DriveMode::Full);
+        for endpoint in &endpoints {
+            assert!(rig.adapter.refusal_at(&request.message, endpoint).is_none());
+        }
+        assert_eq!(accepted(&rig.adapter.publish_commit(request).await), 2);
     }
 
     // ── Lifetimes ────────────────────────────────────────────────────────────
