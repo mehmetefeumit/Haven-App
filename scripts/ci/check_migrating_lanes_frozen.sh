@@ -15,8 +15,9 @@
 #       its old file is the drift this guard exists for
 #
 # The diff that deletes an old file writes `retired` in place of its hash, so
-# its row stays accounted for; when every line is `retired`, this guard is
-# retired (guards.manifest `retired`).
+# its row stays accounted for; once the last lane has moved and every line is
+# `retired`, this guard is retired (guards.manifest `retired`). Until then F3
+# still holds the next row to a pin.
 #
 # Modes:
 #   check_migrating_lanes_frozen.sh               the repository
@@ -30,7 +31,7 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 
 # <lane id> <old workflow, from the repository root> <sha256>
 readonly FROZEN="
-clock-skew .github/workflows/e2e-clock-skew.yml 74d0042529ab56ea3e1575165d232fba77a13eda99a4ba1e44554610b424eb83
+clock-skew .github/workflows/e2e-clock-skew.yml retired
 "
 
 # check <root> <frozen table>
