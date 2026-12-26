@@ -1221,7 +1221,7 @@ async fn a_rejoined_unrecoverable_circle_reads_live_again_in_the_same_session() 
         CircleEngineState::Live,
         "a circle the rejoin repaired still reads halted in this session"
     );
-    let later = u64::try_from(chrono::Utc::now().timestamp()).expect("clock") + 25 * 60 * 60;
+    let later = u64::try_from(haven_core::util::unix_now_secs()).expect("clock") + 25 * 60 * 60;
     assert!(
         !matches!(
             member
@@ -1236,7 +1236,7 @@ async fn a_rejoined_unrecoverable_circle_reads_live_again_in_the_same_session() 
         ),
         "the repair still calls the rejoined circle terminal"
     );
-    let now = chrono::Utc::now().timestamp();
+    let now = haven_core::util::unix_now_secs();
     assert!(member
         .circle
         .reconcile_member_directory(DirectoryReconcile::Rewrite, now)

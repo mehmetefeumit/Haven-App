@@ -616,7 +616,7 @@ async fn a_left_circle_whose_join_is_handed_back_stays_gone() {
         .expect("the founder's other invitation is held");
     let _ = lure.bob.propose_leave(&lure.group_id).await;
     lure.bob
-        .complete_leave(&lure.group_id, chrono::Utc::now().timestamp())
+        .complete_leave(&lure.group_id, haven_core::util::unix_now_secs())
         .await
         .expect("bob leaves");
     assert!(

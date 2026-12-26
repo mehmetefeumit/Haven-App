@@ -35,7 +35,6 @@
 
 use std::collections::BTreeSet;
 
-use chrono::Utc;
 use nostr::{EventId, PublicKey, RelayUrl};
 use rusqlite::{params, Connection, OptionalExtension};
 
@@ -280,7 +279,7 @@ impl CircleStorage {
             return Ok(false);
         }
 
-        let now = Utc::now().timestamp();
+        let now = crate::util::unix_now_secs();
         let tx = conn.transaction()?;
         // Use INSERT OR IGNORE throughout so a partially-completed prior
         // attempt (where a sentinel never made it but rows did) doesn't error.
@@ -458,7 +457,7 @@ impl CircleStorage {
             }
             // An untouched seed becomes the current one: a relay it lacks is
             // added, compared canonically so a stored spelling is never doubled.
-            let now = Utc::now().timestamp();
+            let now = crate::util::unix_now_secs();
             for relay in default_relays_for(RelayType::Inbox) {
                 if !stored.contains(&crate::relay::url_norm::canonicalize(&relay)) {
                     tx.execute(
@@ -563,7 +562,7 @@ impl CircleStorage {
             .conn()
             .lock()
             .map_err(|e| CircleError::Storage(format!("Failed to acquire database lock: {e}")))?;
-        let now = Utc::now().timestamp();
+        let now = crate::util::unix_now_secs();
         // One transaction: the relay row and its ledger entry land together, so
         // no crash window can leave a configured location-plane relay that the
         // profile pool still considers clean.
@@ -633,7 +632,7 @@ impl CircleStorage {
             .conn()
             .lock()
             .map_err(|e| CircleError::Storage(format!("Failed to acquire database lock: {e}")))?;
-        let now = Utc::now().timestamp();
+        let now = crate::util::unix_now_secs();
         let tx = conn.transaction()?;
         let defaults = default_relays_for(relay_type);
         for relay in &defaults {
@@ -665,7 +664,7 @@ impl CircleStorage {
             .conn()
             .lock()
             .map_err(|e| CircleError::Storage(format!("Failed to acquire database lock: {e}")))?;
-        let now = Utc::now().timestamp();
+        let now = crate::util::unix_now_secs();
         let tx = conn.transaction()?;
         tx.execute(
             "DELETE FROM user_relays WHERE relay_type = ?1",

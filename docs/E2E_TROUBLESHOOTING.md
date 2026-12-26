@@ -2847,6 +2847,47 @@ missing, queued or running, its state unreadable, or not held to run later.
 `Ready:`'s fields are read from AOSP `android14-release` source only; an image
 that prints the line otherwise reads as unreadable, never as held.
 
+## Failure mode 34 — B5 ACT 1: `APPOPS_ARMED streamAgeMs=-1`
+
+**Symptom.** Lane `E2E Permission Revocation (Android)` waits its whole arming
+window and prints `[b5] APPOPS_ARMED streamAgeMs=-1 eligible=1 readMs=-1`; the
+app-op phase after it reports `APPOPS_GPS_REFUSED … streamAgeMs=-1`. `-1` means
+the position stream never delivered a fix in ACT 1, not that one went stale.
+The capture shows one `Geolocator position updates started`, no stream error,
+no `[LocationAccess]` line, and `[LocationPublish] GPS fix acquired` lines
+still answering: one-shots were served, the stream was not.
+
+**Cause** (runs 51838002719 and 51818299850, against ten green captures).
+`flutter drive` force-stops and reinstalls the app just before it launches it,
+and Android 14's LocationManagerService answers that install's
+`PACKAGE_RESTARTED` / `PACKAGE_REMOVED` by deleting every location registration
+the package holds, silently (`SystemPackageResetHelper` →
+`LocationProviderManager.onPackageReset`, `android14-release`). On a freshly
+booted emulator whose broadcast queue is backed up (both red captures carry
+two to five times the usual `PACKAGE_CHANGED` traffic, from Play services'
+post-boot configuration) the broadcasts reached their receivers 11 s and 17 s
+after the launch — after MapShell's stream had registered — so the stream was
+deleted and nothing re-subscribed it, since nothing told the app. A one-shot
+registered after the reset was served. In every green capture the same
+broadcasts landed before `ActivityTaskManager: START`. Read it in logcat as
+`CarrierSvcBindHelper: onHandleForceStop: [com.oblivioustech.haven]` and
+`onPackageUpdateFinished` AFTER `Geolocator position updates started`.
+
+**What the lane does now.** As in B1, the drive target prints
+`[b5] AWAITING_BROADCAST_BARRIER` in each act before it mounts anything that can
+register location, and waits up to 150 s for `files/b5_broadcast_barrier`. The
+runner (`answer_broadcast_barrier`) answers only a cue printed after that act's
+drive started, drains the package manager's handler, runs `am
+wait-for-broadcast-barrier --flush-broadcast-loopers` and only then creates the
+file, printing `broadcast barrier: flushed` (or why not). The last in-process
+hop of the reset (FgThread) cannot be waited on from outside, so the app's
+bootstrap is a margin, not a barrier; losing it can only redden the lane.
+
+**If it recurs**: a barrier line other than `flushed` names the cause. With
+`flushed` and the same symptom, check whether the force-stop lines still follow
+the stream's registration; if they do not, the stream was lost some other way —
+start at `dumpsys location`.
+
 ## Known coverage gaps
 
 What the app proves through its own UI, beyond the main scenario: in
