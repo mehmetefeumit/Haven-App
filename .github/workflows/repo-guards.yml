@@ -258,6 +258,11 @@
 #     openmls's KeyPackage lifetime setter could lengthen not_after past the
 #     rotation Haven promises; no shipped Rust path may name it (soak OD-8).
 #
+#   No ciphersuite override           scripts/ci/check_no_ciphersuite_override.sh
+#     A session operates MDK's default set, MLS ciphersuite 0x0001 alone:
+#     no file under haven-core/src, haven/rust_builder/src or tooling/soak/src
+#     names MDK's ciphersuite setter, test modules and comments included.
+#
 #   KeyPackages assert their profile  scripts/ci/check_key_package_wire_shape.sh
 #     MDK v0.10.4's `KeyPackage::new` / `with_source_event_id` default to the
 #     Legacy protocol profile, which every Current create, invite and metadata
@@ -1453,6 +1458,14 @@ jobs:
       - name: KeyPackage lifetime guard self-test
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         run: bash scripts/ci/check_no_kp_lifetime_override.sh --self-test
+
+      - name: No ciphersuite override
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash scripts/ci/check_no_ciphersuite_override.sh
+
+      - name: Ciphersuite override guard self-test
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash scripts/ci/check_no_ciphersuite_override.sh --self-test
 
       - name: Inner location kind is pinned
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
