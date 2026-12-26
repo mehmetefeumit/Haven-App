@@ -811,9 +811,12 @@ message loop shutdown seen|not seen, run-service request retry seen|not seen`
 (an annotation when either of the first two is seen), or `runner diag: not
 found` when there is no Listener, no log or a log it cannot read — never a
 path, a count or log text (Security Rule 15). It says which lines the log
-holds, not which one cancelled the job. It never fails the job. That the
-Listener and its `_diag` can be found and read from a step on a hosted macOS
-or Linux runner is proven only by its first run on each.
+holds, not which one cancelled the job. It never fails the job. On
+hosted Linux runners it finds and reads the log (run 51817294543, both Android
+gate jobs). On macOS it answered `not found` until 2026-12-26 whatever had
+happened (the same run's iOS job): the Listener is an ancestor of every step,
+and Apple's `pgrep` leaves its own ancestors out unless told `-a`. With `-a`
+it is proven there only by the first run that prints anything else.
 
 ### Verdicts, retries, logs
 

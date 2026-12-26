@@ -57,10 +57,15 @@ readonly REQUEST_RETRY_ERE=' RunServer\] Catch exception during request'
 readonly LISTENER_EXE_ERE='^(/.*)/bin[^/]*/Runner\.Listener$'
 
 listener_root() {
-  local pid exe="" line
-  pid="$(pgrep -x Runner.Listener 2>/dev/null)" || return 1
+  local os pid exe="" line
+  local -a find=(pgrep -x Runner.Listener)
+  os="$(uname -s 2>/dev/null)" || return 1
+  # The Listener is an ancestor of every step, and Apple's pgrep leaves its own
+  # ancestors out unless told -a; on Linux -a prints the command line instead.
+  if [[ "${os}" == Darwin ]]; then find=(pgrep -a -x Runner.Listener); fi
+  pid="$("${find[@]}" 2>/dev/null)" || return 1
   pid="${pid%%$'\n'*}"
-  case "$(uname -s 2>/dev/null)" in
+  case "${os}" in
     Darwin)
       while IFS= read -r line; do
         if [[ "${line}" == n* && "${line#n}" =~ ${LISTENER_EXE_ERE} ]]; then exe="${line#n}"; break; fi
@@ -112,8 +117,16 @@ run_self_test() {
   mkdir -p "${tmp}/bin"
   cat >"${tmp}/bin/pgrep" <<'EOF'
 #!/usr/bin/env bash
-[[ "$1" == -x && "$2" == Runner.Listener && -n "${FAKE_LISTENER_PID:-}" ]] || exit 1
-echo "${FAKE_LISTENER_PID}"
+# The Listener is this process's ancestor. Apple's pgrep finds it only with -a;
+# procps' finds it either way, and with -a prints its command line too.
+[[ -n "${FAKE_LISTENER_PID:-}" ]] || exit 1
+case "${FAKE_OS} $*" in
+  "Darwin -a -x Runner.Listener") echo "${FAKE_LISTENER_PID}" ;;
+  "Darwin "*) exit 1 ;;
+  *" -a -x Runner.Listener") echo "${FAKE_LISTENER_PID} ${FAKE_RUNNER_ROOT}/bin/Runner.Listener run" ;;
+  *" -x Runner.Listener") echo "${FAKE_LISTENER_PID}" ;;
+  *) exit 1 ;;
+esac
 EOF
   cat >"${tmp}/bin/uname" <<'EOF'
 #!/usr/bin/env bash
