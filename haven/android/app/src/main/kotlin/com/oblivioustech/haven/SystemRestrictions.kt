@@ -40,7 +40,9 @@ fun systemRestrictions(context: Context): Map<String, Any?> {
 /**
  * [reason] as one closed token. `user-stopped` is Android's
  * `REASON_USER_STOPPED`, a stop of the device user Haven ran as; the Task
- * Manager's "Stop" and a force stop both read `user-requested`.
+ * Manager's "Stop" and a force stop both read `user-requested`, and from
+ * Android 14 so does an update's kill when the replace broadcast's force stop
+ * reaches the process first ([isUpdateKill]).
  */
 fun exitReasonToken(reason: Int): String = when (reason) {
     ApplicationExitInfo.REASON_LOW_MEMORY -> "low-memory"
