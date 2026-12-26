@@ -103,9 +103,16 @@ readonly DRIVE_KILL_AFTER_SECS=30
 # first, and only when it passes the leg's context lines (LEG_CONTEXT_RE, the
 # last LEG_CONTEXT_MAX) and then the tail (none for <lines> 0). A file that is
 # not a logcat capture is gated as `diag`, the class no rule is scoped out of.
+# A leg's capture is gated beside the setup's, as the directory gate gates
+# them all: alone it holds too few lines and not every plant the class needs.
 echo_log_tail() {
-  local log="$1" lines="${2:-60}" class="${3:-logcat}" rc=0
-  logscan_gate host "${NEEDLE_DIR}" -- --sink "${class}=${log}" --report "${LOGSCAN_REPORT}" || rc=$?
+  local log="$1" lines="${2:-60}" class="${3:-logcat}" rc=0 sink
+  local setup="${log%/*}/logcat.setup.log"
+  sink="${class}=${log}"
+  if [[ "${class}" == logcat && "${log}" != "${setup}" && -f "${setup}" ]]; then
+    sink="${sink},${setup}"
+  fi
+  logscan_gate host "${NEEDLE_DIR}" -- --sink "${sink}" --report "${LOGSCAN_REPORT}" || rc=$?
   if (( rc != 0 )); then
     echo "(tail of ${log##*/} withheld: log-privacy gate rc ${rc})" >&2
     return 0
@@ -180,6 +187,24 @@ run_self_test() {
     echo "SELF-TEST FAIL (echo_log_tail): a refusing gate must withhold the service's lines with the tail (rc ${rc})" >&2
     fail=1
   fi
+  # A leg's capture is gated with the setup's beside it, and only a leg's.
+  printf '%s\n' '#!/usr/bin/env bash' 'printf "%s\n" "${@##*/}" > "${FAKE_SCAN_ARGS}"' > "${tmp}/record-scan.sh"
+  printf 'x\n' > "${tmp}/logcat.setup.log"
+  printf 'x\n' > "${tmp}/location-state.x.log"
+  local gated want_gated
+  for want_gated in 'logcat.x.log logcat.setup.log|logcat.x.log|logcat' 'logcat.setup.log|logcat.setup.log|logcat' \
+    'location-state.x.log|location-state.x.log|diag' 'logcat.x.log|logcat.x.log|logcat|alone'; do
+    [[ "${want_gated}" != *'|alone' ]] || rm -f "${tmp}/logcat.setup.log"
+    IFS='|' read -r want_gated fn gated _ <<<"${want_gated}"
+    rc=0
+    HAVEN_LOGSCAN= SECRET_SCAN="${tmp}/record-scan.sh" FAKE_SCAN_ARGS="${tmp}/args" \
+      echo_log_tail "${tmp}/${fn}" 0 "${gated}" > "${tmp}/out" 2>&1 || rc=$?
+    gated="$(paste -sd' ' "${tmp}/args")"
+    if (( rc != 0 )) || [[ "${gated}" != "${want_gated}" ]]; then
+      echo "SELF-TEST FAIL (echo_log_tail): ${fn} was gated as '${gated}', want '${want_gated}' (rc ${rc})" >&2
+      fail=1
+    fi
+  done
   rm -rf "${tmp}"
 
   resume_lane_lib_self_test || fail=1
@@ -207,6 +232,11 @@ run_self_test() {
       fail=1
     fi
   done
+  if ! grep -qxF '  (( rc == 0 )) || rl_state_line || true' <<<"${body}" \
+     || (( $(grep -n -m1 'rl_state_line' <<<"${body}" | cut -d: -f1) < $(grep -n -m1 'stop_logcat' <<<"${body}" | cut -d: -f1) )); then
+    echo "SELF-TEST FAIL (wiring): the EXIT trap no longer prints a failure's resume state, once the leg's capture has ended" >&2
+    fail=1
+  fi
   for fn in echo_log_tail drive_target; do
     body="$(sed -n "/^${fn}() {/,/^}/p" <<<"${real_run}")"
     gate_line="$(grep -n 'logscan_gate host "${NEEDLE_DIR}" -- --sink' <<<"${body}" | cut -d: -f1 | head -n 1)"
@@ -335,7 +365,7 @@ run_self_test() {
     echo "run-android-resume-stop.sh: self-test FAILED" >&2
     return 1
   fi
-  echo "run-android-resume-stop.sh: self-test passed (echo_log_tail withholds a tail the gate refuses and prints the service's lines before it; the location state keeps no line that carries a position and is echoed only as diag; resume-lane-lib.sh's parsers, network toggle and prefs readers hold against fixtures and a stubbed guest; the gate and the library are sourced, the EXIT trap gates LOG_DIR, turns the network back on, removes the relay counter, puts the clock back and shows a failing leg's log only through the gate, every echo of a captured log is gated first, the manifest is sealed before the trap, and job B's legs run in order: setup K S reopen N reopen W W2 reopen C, setup ending only once both jobs' first runs since the drive's start have ended, S and W2 restarting normally and N suddenly, S's restart right after its Stop, K's verdict on both jobs the first dump that shows each neither queued nor running and held to run later, whatever its id, with no read after it, W stopping only once both jobs' first runs have ended and C once the watchdog's has, each reading both jobs once after the Stop with its capture shown on a failure, and judging what follows from a capture started after the Stop, W's watchdog run with the network off, C's network off from before its start until after its Stop and its clock left alone)."
+  echo "run-android-resume-stop.sh: self-test passed (echo_log_tail withholds a tail the gate refuses, gates a leg's capture beside the setup's and prints the service's lines before it; the location state keeps no line that carries a position and is echoed only as diag; resume-lane-lib.sh's parsers, network toggle and prefs readers hold against fixtures and a stubbed guest; the gate and the library are sourced, the EXIT trap gates LOG_DIR, prints a failure's resume state in fixed tokens, turns the network back on, removes the relay counter, puts the clock back and shows a failing leg's log only through the gate, every echo of a captured log is gated first, the manifest is sealed before the trap, and job B's legs run in order: setup K S reopen N reopen W W2 reopen C, setup ending only once both jobs' first runs since the drive's start have ended, S and W2 restarting normally and N suddenly, S's restart right after its Stop, K's verdict on both jobs the first dump that shows each neither queued nor running and held to run later, whatever its id, with no read after it, W stopping only once both jobs' first runs have ended and C once the watchdog's has, each reading both jobs once after the Stop with its capture shown on a failure, and judging what follows from a capture started after the Stop, W's watchdog run with the network off, C's network off from before its start until after its Stop and its clock left alone)."
 }
 
 if [[ "${1:-}" == "--self-test" ]]; then
@@ -360,6 +390,8 @@ cleanup() {
   trap - EXIT
   stop_geo
   stop_logcat
+  # Never let the diagnostic end the trap before the restores below it.
+  (( rc == 0 )) || rl_state_line || true
   if ! network_restore; then
     echo "ERROR: the guest's network did not come back after W turned it off." >&2
     rc=1

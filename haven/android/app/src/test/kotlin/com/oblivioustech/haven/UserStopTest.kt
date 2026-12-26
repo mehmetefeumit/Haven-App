@@ -36,6 +36,7 @@ class UserStopTest {
         knownExits: Set<String>? = emptySet(),
         exits: List<ExitRecord>? = emptyList(),
         installedAtMs: Long? = 500L,
+        acceptedUpdateKills: Set<String> = emptySet(),
     ) = stopVerdict(
         userStopped = userStopped,
         stopUnproven = stopUnproven,
@@ -49,9 +50,19 @@ class UserStopTest {
         knownExits = knownExits,
         exits = exits,
         installedAtMs = installedAtMs,
+        acceptedUpdateKills = acceptedUpdateKills,
     )
 
     private fun stop(pid: Int = 7, atMs: Long = 5_000L) = ExitRecord(pid, atMs, userRequested)
+
+    private val pkg = "com.oblivioustech.haven"
+
+    /** The replace broadcast's force stop, as [UserStop] classifies it ([isUpdateKill]). */
+    private fun updateKill(pid: Int = 7, atMs: Long = 5_000L) = ExitRecord(pid, atMs, userRequested, updateKill = true)
+
+    /** [read], with [kills] the update kills it newly remembers. */
+    private fun remembering(read: StopRead, vararg kills: ExitRecord) =
+        read.copy(updateKills = kills.mapTo(HashSet()) { it.key })
 
     private fun exit(reason: Int, pid: Int = 7, atMs: Long = 5_000L) = ExitRecord(pid, atMs, reason)
 
@@ -139,11 +150,151 @@ class UserStopTest {
     fun fromAndroid14ANewUserRequestedRecordIsTheUsersStop() {
         for (sdk in listOf(34, 35, 36)) {
             assertEquals(stopped, verdict(sdk = sdk, exits = listOf(stop())))
-            // Android 14+ records an update's kill apart, so the install instant does not matter.
+            // The install instant excuses no Stop: only the update's own kill is excused (below).
             assertEquals(stopped, verdict(sdk = sdk, exits = listOf(stop()), installedAtMs = 2_000L))
             assertEquals(stopped, verdict(sdk = sdk, exits = listOf(stop()), installedAtMs = null))
             // A Stop of the service before the task recorded itself: another pid.
             assertEquals(stopped, verdict(sdk = sdk, exits = listOf(stop(pid = 9))))
+        }
+    }
+
+    @Test
+    fun fromAndroid14TheReplaceBroadcastsForceStopIsTheUpdatesOwnKill() {
+        for (sdk in listOf(34, 35, 36)) {
+            // A task started since the installed version, or before it: the same.
+            for (installedAtMs in listOf(500L, 2_000L, 5_000L)) {
+                assertEquals(
+                    "sdk $sdk installed $installedAtMs",
+                    remembering(endedBySystem, updateKill()),
+                    verdict(sdk = sdk, exits = listOf(updateKill()), installedAtMs = installedAtMs),
+                )
+                // Another process of the package, a receiver or worker the update killed.
+                assertEquals(
+                    "sdk $sdk installed $installedAtMs",
+                    remembering(none, updateKill(pid = 9)),
+                    verdict(sdk = sdk, exits = listOf(updateKill(pid = 9)), installedAtMs = installedAtMs),
+                )
+            }
+        }
+    }
+
+    @Test
+    fun onlyTheReplaceBroadcastsExactTextIsTheUpdatesKill() {
+        val exact = "[FORCE STOP] stop $pkg due to pkg removed"
+        assertTrue(isUpdateKill(userRequested, exact, pkg))
+        for (text in listOf(
+            "[FORCE STOP] stop $pkg due to from pid 123",
+            "[FORCE STOP] stop $pkg due to from pid 123 (com.android.settings)",
+            "[STOP APP] fully stop $pkg/0 by user request",
+            "[REMOVE TASK] remove task",
+            "[KILL BACKGROUND] kill background",
+            null,
+            "",
+            "stop $pkg due to pkg removed",
+            "$exact ",
+            " $exact",
+            "[FORCE STOP] stop $pkg.other due to pkg removed",
+            "[FORCE STOP] stop com.example.other due to pkg removed",
+            "[FORCE STOP] stop $pkg due to pkg removed (com.android.settings)",
+        )) {
+            assertFalse("$text", isUpdateKill(userRequested, text, pkg))
+            for (sdk in listOf(34, 35, 36)) {
+                val record = ExitRecord(7, 5_000L, userRequested, isUpdateKill(userRequested, text, pkg))
+                assertEquals("$text sdk $sdk", stopped, verdict(sdk = sdk, exits = listOf(record), installedAtMs = 2_000L))
+            }
+        }
+        assertFalse(isUpdateKill(userRequested, exact, "com.example.other"))
+        for (reason in listOf(
+            ApplicationExitInfo.REASON_PACKAGE_UPDATED,
+            ApplicationExitInfo.REASON_OTHER,
+            ApplicationExitInfo.REASON_USER_STOPPED,
+        )) {
+            assertFalse("reason $reason", isUpdateKill(reason, exact, pkg))
+        }
+    }
+
+    @Test
+    fun fromAndroid14AnUpdateKillNeverHidesAStop() {
+        for (sdk in listOf(34, 35, 36)) {
+            // The user stops the service a system start brought up before its task recorded itself.
+            assertEquals(
+                remembering(stopped, updateKill()),
+                verdict(sdk = sdk, exits = listOf(updateKill(), stop(pid = 9)), installedAtMs = 2_000L),
+            )
+            // The user stops the old process after the install, before the broadcast's kill of another.
+            assertEquals(
+                remembering(stopped, updateKill(pid = 9, atMs = 2_100L)),
+                verdict(
+                    sdk = sdk,
+                    exits = listOf(stop(pid = 7, atMs = 2_050L), updateKill(pid = 9, atMs = 2_100L)),
+                    installedAtMs = 2_000L,
+                ),
+            )
+            assertEquals(
+                remembering(stopped, updateKill()),
+                verdict(sdk = sdk, startBoot = 4, exits = listOf(updateKill(), stop(pid = 9)), installedAtMs = 2_000L),
+            )
+        }
+    }
+
+    @Test
+    fun belowAndroid14TheUpdatesTextChangesNothing() {
+        for (sdk in 30..33) {
+            assertEquals("sdk $sdk", unproven, verdict(sdk = sdk, exits = listOf(updateKill()), installedAtMs = 2_000L))
+            assertEquals("sdk $sdk", stopped, verdict(sdk = sdk, exits = listOf(updateKill()), installedAtMs = 500L))
+        }
+    }
+
+    @Test
+    fun anUpdateKillAcrossARebootWithoutAProofIsUnproven() {
+        assertEquals(remembering(unproven, updateKill()), verdict(startBoot = 4, exits = listOf(updateKill())))
+    }
+
+    @Test
+    fun aForceStopOfTheReplaceBroadcastOlderThanTheInstallIsUnknown() {
+        // An Archive (Android 15+) at 5 000 and its restore, installed at 9 000. An
+        // update's kill first read only after a later update reads the same.
+        for (sdk in listOf(34, 35, 36)) {
+            assertEquals("sdk $sdk", unproven, verdict(sdk = sdk, exits = listOf(updateKill()), installedAtMs = 9_000L))
+            assertEquals(
+                "sdk $sdk",
+                unproven,
+                verdict(sdk = sdk, exits = listOf(updateKill(pid = 9)), installedAtMs = 9_000L),
+            )
+            // With no install instant to place it by.
+            assertEquals("sdk $sdk", unproven, verdict(sdk = sdk, exits = listOf(updateKill()), installedAtMs = null))
+            // Across a reboot, whatever proof the task's boot holds.
+            for ((alive, endedIn) in listOf(true to null, false to 4)) {
+                assertEquals(
+                    "sdk $sdk",
+                    unproven,
+                    verdict(
+                        sdk = sdk,
+                        startBoot = 4,
+                        aliveAtShutdown = alive,
+                        endedBySystemBoot = endedIn,
+                        exits = listOf(updateKill()),
+                        installedAtMs = 9_000L,
+                    ),
+                )
+            }
+            // Beside a Stop, the Stop.
+            assertEquals(
+                "sdk $sdk",
+                stopped,
+                verdict(sdk = sdk, exits = listOf(updateKill(), stop(pid = 9, atMs = 6_000L)), installedAtMs = 9_000L),
+            )
+            // One an earlier read took for its update's stays that, after any later install.
+            assertEquals(
+                "sdk $sdk",
+                endedBySystem,
+                verdict(
+                    sdk = sdk,
+                    exits = listOf(updateKill()),
+                    installedAtMs = 9_000L,
+                    acceptedUpdateKills = setOf(updateKill().key),
+                ),
+            )
         }
     }
 
@@ -313,6 +464,7 @@ class UserStopTest {
                 "sharing_started_at" to 1L,
                 "sharing_boot" to 4,
                 "known_exits" to setOf("1:1"),
+                "update_kills" to setOf("1:1"),
             ),
         )
         ResumeState.recordTaskStart(
@@ -388,7 +540,32 @@ class UserStopTest {
     }
 
     @Test
+    fun theUpdateKillsTakenAreKeptOnlyWhileThePlatformHoldsThemAndUntilTheNextTaskStart() {
+        val state = recorded()
+        assertEquals(emptySet<String>(), ResumeState.updateKills(state))
+        runIn(state, 5, listOf(updateKill()), installedAtMs = 2_000L)
+        assertEquals(setOf("7:5000"), ResumeState.updateKills(state))
+        assertEquals(setOf("7:5000"), state.all["update_kills"])
+        // Read again unchanged: nothing more to remember.
+        assertEquals(endedBySystem, read(state, exits = listOf(updateKill()), installedAtMs = 9_000L))
+        // A record the platform no longer holds is forgotten.
+        runIn(state, 5, listOf(updateKill(pid = 9)), installedAtMs = 2_000L)
+        assertEquals(setOf("9:5000"), ResumeState.updateKills(state))
+        runIn(state, 5)
+        assertFalse(state.all.containsKey("update_kills"))
+        // A read that failed forgets nothing.
+        runIn(state, 5, listOf(updateKill()), installedAtMs = 2_000L)
+        assertEquals(unreadable, read(state, exits = null))
+        enforce(state, read(state, exits = null))
+        assertEquals(setOf("7:5000"), ResumeState.updateKills(state))
+        // A task start makes every record known, so none is kept.
+        ResumeState.recordTaskStart(state, 13, nowMs = 6_000L, bootCount = 5, knownExits = setOf("7:5000"), heldCauses = 0)
+        assertFalse(state.all.containsKey("update_kills"))
+    }
+
+    @Test
     fun aValueOfTheWrongTypeOrMissingReadsUnknown() {
+        assertEquals(emptySet<String>(), ResumeState.updateKills(FakePrefs(mapOf("update_kills" to "7:5000"))))
         val empty = FakePrefs(emptyMap())
         assertNull(ResumeState.sharingPid(empty))
         assertNull(ResumeState.sharingStartedAt(empty))
@@ -453,9 +630,64 @@ class UserStopTest {
     // --- Boots, in order, through the recorded state. ---
 
     /** One run in [bootNow]: the read and its enforcement, as [UserStop.enforce] makes them. */
-    private fun runIn(state: FakePrefs, bootNow: Int, exits: List<ExitRecord> = emptyList()): Pair<StopRead, List<String>> {
-        val read = read(state, bootNow = bootNow, exits = exits)
+    private fun runIn(
+        state: FakePrefs,
+        bootNow: Int,
+        exits: List<ExitRecord> = emptyList(),
+        installedAtMs: Long? = 500L,
+    ): Pair<StopRead, List<String>> {
+        val read = read(state, bootNow = bootNow, exits = exits, installedAtMs = installedAtMs)
         return read to enforce(state, read, bootNow)
+    }
+
+    @Test
+    fun anUpdateKillTakenAtItsUpdateIsNoStopAtEveryLaterUpdate() {
+        // U1 kills the task's process, R the receiver U1 started, U2 the one R started.
+        val state = recorded()
+        val u1 = updateKill(pid = 7, atMs = 2_100L)
+        val r = updateKill(pid = 9, atMs = 3_100L)
+        val u2 = updateKill(pid = 11, atMs = 4_100L)
+        val nothing = emptyList<String>()
+        assertEquals(remembering(endedBySystem, u1) to nothing, runIn(state, 5, listOf(u1), installedAtMs = 2_000L))
+        assertEquals(remembering(endedBySystem, u1, r) to nothing, runIn(state, 5, listOf(u1, r), installedAtMs = 3_000L))
+        assertEquals(
+            remembering(endedBySystem, u1, r, u2) to nothing,
+            runIn(state, 5, listOf(u1, r, u2), installedAtMs = 4_000L),
+        )
+        assertFalse(ResumeState.userStopped(state))
+        assertFalse(ResumeState.stopUnproven(state))
+        assertEquals(emptySet<String>(), ResumeState.knownExits(state))
+    }
+
+    @Test
+    fun aStopAfterTheUpdatesSystemStartIsTheUsersStop() {
+        val state = recorded()
+        val u1 = updateKill(pid = 7, atMs = 2_100L)
+        val r = updateKill(pid = 9, atMs = 3_100L)
+        val u2 = updateKill(pid = 11, atMs = 4_100L)
+        runIn(state, 5, listOf(u1, r, u2), installedAtMs = 4_000L)
+        // U2's system start records its task; then the Task Manager's Stop, then an update.
+        ResumeState.recordTaskStart(
+            state,
+            pid = 13,
+            nowMs = 4_200L,
+            bootCount = 5,
+            knownExits = setOf(u1.key, r.key, u2.key),
+            heldCauses = 0,
+        )
+        assertEquals(
+            stopped to bothJobs,
+            runIn(state, 5, listOf(u1, r, u2, stop(pid = 13, atMs = 5_000L)), installedAtMs = 6_000L),
+        )
+        assertTrue(ResumeState.userStopped(state))
+    }
+
+    @Test
+    fun anUpdateKillReadInItsBootIsTheNextBootsProof() {
+        val state = recorded(boot = 5)
+        assertEquals(remembering(endedBySystem, updateKill()) to emptyList<String>(), runIn(state, 5, listOf(updateKill())))
+        assertEquals(5, ResumeState.endedBySystemBoot(state))
+        assertEquals(none to emptyList<String>(), runIn(state, 6, listOf(updateKill())))
     }
 
     @Test
