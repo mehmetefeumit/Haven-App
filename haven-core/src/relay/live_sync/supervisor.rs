@@ -1957,7 +1957,7 @@ mod supervisor_isolation_tests {
         let stream = crate::relay::live_sync::group_cursor_stream(&group_hex);
 
         // A generation with an un-applied event held at T_held.
-        let opened = chrono::Utc::now().timestamp() - 600;
+        let opened = crate::util::unix_now_secs() - 600;
         let held = opened - 60;
         processor.note_subscription_opened(&group_hex, opened);
         processor.note_dropped_before_ingest(&group_hex, held);
@@ -1966,7 +1966,7 @@ mod supervisor_isolation_tests {
         processor.note_delivery_gap();
 
         // The next burst opens a fresh generation and its relay EOSEs.
-        let next_open = chrono::Utc::now().timestamp();
+        let next_open = crate::util::unix_now_secs();
         processor.note_subscription_opened(&group_hex, next_open);
         assert!(processor.note_end_of_stored_events(&group_hex));
 
@@ -2176,7 +2176,7 @@ mod supervisor_isolation_tests {
 
         // A window opened well in the past, so any delivery note would be
         // visible as a jump to ~now.
-        let opened_at = chrono::Utc::now().timestamp() - 10_000;
+        let opened_at = crate::util::unix_now_secs() - 10_000;
         processor.open_delivery_window(&key, opened_at);
 
         let (tx, worker_rx) = mpsc::channel::<RawSignal>(16);
@@ -2775,7 +2775,7 @@ mod stored_replay_tests {
                     group_ids_hex: HashSet::new(),
                 },
             );
-            processor.open_delivery_window(&group, chrono::Utc::now().timestamp());
+            processor.open_delivery_window(&group, crate::util::unix_now_secs());
             let own = Keys::generate();
             let (tx, rx) = mpsc::channel::<RawSignal>(64);
             let task = tokio::spawn(work(

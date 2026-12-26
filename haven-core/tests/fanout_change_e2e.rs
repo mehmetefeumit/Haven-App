@@ -79,7 +79,7 @@ impl Clock {
     /// epoch-rotation repair's gates read stamps the device's clock wrote:
     /// three days on they are open, and at no distance they are shut.
     fn ahead_of_the_device(ahead_ms: u64) -> Self {
-        let now = u64::try_from(chrono::Utc::now().timestamp_millis()).expect("after 1970");
+        let now = u64::try_from(haven_core::util::unix_now_millis()).expect("after 1970");
         Self {
             origin: now + ahead_ms,
             offset: AtomicU64::new(0),
@@ -378,7 +378,7 @@ async fn opens(reader: &CircleMember, event: &nostr::Event) -> bool {
 fn directory(member: &CircleMember) -> Vec<String> {
     member
         .circle
-        .ranked_directory_members(chrono::Utc::now().timestamp())
+        .ranked_directory_members(haven_core::util::unix_now_secs())
         .expect("the directory")
         .into_iter()
         .map(|entry| entry.pubkey_hex)
@@ -503,7 +503,7 @@ async fn a_removal_is_applied_in_its_own_call_on_a_relays_acknowledgement() {
         .circle
         .reconcile_member_directory(
             haven_core::circle::DirectoryReconcile::Rewrite,
-            chrono::Utc::now().timestamp(),
+            haven_core::util::unix_now_secs(),
         )
         .await
         .expect("the directory is written");
@@ -1129,7 +1129,7 @@ async fn an_evolution_first_resumes_its_groups_older_fanouts_and_returns_what_th
     assert_eq!(
         admin
             .circle
-            .snapshot_last_known_for_circle(&ngid, chrono::Utc::now().timestamp())
+            .snapshot_last_known_for_circle(&ngid, haven_core::util::unix_now_secs())
             .expect("the store is read")
             .len(),
         1,
@@ -1407,7 +1407,7 @@ async fn a_queued_remove_that_later_confirms_deletes_the_directory_row() {
     bob.circle
         .reconcile_member_directory(
             haven_core::circle::DirectoryReconcile::Rewrite,
-            chrono::Utc::now().timestamp(),
+            haven_core::util::unix_now_secs(),
         )
         .await
         .expect("the directory is written");
@@ -1431,7 +1431,7 @@ async fn a_queued_remove_that_later_confirms_deletes_the_directory_row() {
     bob.circle
         .reconcile_member_directory(
             haven_core::circle::DirectoryReconcile::Rewrite,
-            chrono::Utc::now().timestamp(),
+            haven_core::util::unix_now_secs(),
         )
         .await
         .expect("the directory is written");
@@ -1506,7 +1506,7 @@ async fn a_removal_confirmed_after_a_restart_deletes_its_members_directory_row()
         bob.circle
             .reconcile_member_directory(
                 haven_core::circle::DirectoryReconcile::Rewrite,
-                chrono::Utc::now().timestamp(),
+                haven_core::util::unix_now_secs(),
             )
             .await
             .expect("the directory is written");
@@ -2083,7 +2083,7 @@ async fn a_member_invited_back_is_not_removed_by_a_removal_queued_before_they_le
     bob.circle
         .reconcile_member_directory(
             haven_core::circle::DirectoryReconcile::Rewrite,
-            chrono::Utc::now().timestamp(),
+            haven_core::util::unix_now_secs(),
         )
         .await
         .expect("the directory is written");
@@ -2134,7 +2134,7 @@ async fn a_member_invited_back_is_not_removed_by_a_removal_queued_before_they_le
     bob.circle
         .reconcile_member_directory(
             haven_core::circle::DirectoryReconcile::Rewrite,
-            chrono::Utc::now().timestamp(),
+            haven_core::util::unix_now_secs(),
         )
         .await
         .expect("the directory is written");
@@ -3949,7 +3949,7 @@ async fn the_record(
 async fn a_founding_welcome_is_recorded_before_create_returns_and_before_any_send() {
     let founder = CircleMember::new();
     let (invitee, package) = an_invitee().await;
-    let before = u64::try_from(chrono::Utc::now().timestamp()).expect("after 1970");
+    let before = u64::try_from(haven_core::util::unix_now_secs()).expect("after 1970");
     let created = founder
         .circle
         .create_circle(&founder.keys, vec![package], &founding_config())

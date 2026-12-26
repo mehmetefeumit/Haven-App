@@ -16,6 +16,14 @@
 // Run by scripts/ci/gradle_deps.sh (the android-gradle-deps.yml job) through
 // that --resolve-only mode, and by its strictness canary; never by a lane.
 
+// A failure with its whole cause tree: Gradle's top message is only "Could not
+// resolve all files for configuration ...", and what build_apk_with_retry.sh
+// must tell apart (a lock-state refusal from a transient) is in the causes.
+fun causeLines(t: Throwable): List<String> =
+    listOfNotNull(t.message) +
+        (if (t is org.gradle.internal.exceptions.MultiCauseException) t.causes else listOfNotNull(t.cause))
+            .flatMap { causeLines(it) }
+
 allprojects {
     val buildscriptConfigurations = buildscript.configurations
     val projectConfigurations = configurations
@@ -31,7 +39,7 @@ allprojects {
                             componentFilter { it is org.gradle.api.artifacts.component.ModuleComponentIdentifier }
                         }.files.files
                     } catch (e: Exception) {
-                        failed += "$where $kind '${configuration.name}': ${e.message}"
+                        failed += "$where $kind '${configuration.name}': " + causeLines(e).distinct().joinToString("\n    > ")
                     }
                 }
             }

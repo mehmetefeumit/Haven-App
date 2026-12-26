@@ -32,7 +32,7 @@ impl WallNow {
     /// Reads the system clock.
     #[must_use]
     pub fn now() -> Self {
-        Self(chrono::Utc::now().timestamp())
+        Self(haven_core::util::unix_now_secs())
     }
 
     /// Wraps an instant the caller already holds in Unix seconds.

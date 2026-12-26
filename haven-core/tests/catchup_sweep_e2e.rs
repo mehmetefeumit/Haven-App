@@ -34,7 +34,7 @@
 //! argument.
 //!
 //! So an "it advanced" assertion here brackets the sweep with two readings of
-//! the SAME clock the sweep uses (`chrono::Utc::now().timestamp()`, whole
+//! the SAME clock the sweep uses (`haven_core::util::unix_now_secs()`, whole
 //! seconds) and asserts the cursor lands in that closed interval. That pins the
 //! value's PROVENANCE rather than its arithmetic, and it is strictly stronger
 //! than an equality against the applied event: an implementation that read the
@@ -109,7 +109,7 @@ impl TwoMemberCircle {
     /// circle — the only end-to-end evidence that a given event was REACHED.
     fn alice_peer_locations(&self) -> Vec<haven_core::circle::LastKnownLocation> {
         self.alice
-            .snapshot_last_known_for_circle(&self.nostr_group_id, chrono::Utc::now().timestamp())
+            .snapshot_last_known_for_circle(&self.nostr_group_id, haven_core::util::unix_now_secs())
             .expect("snapshot")
     }
 }
@@ -180,7 +180,7 @@ async fn build_two_member_circle(group_relays: Vec<String>) -> TwoMemberCircle {
 
 /// Blocks until the local wall clock has ticked strictly PAST `secs`, read from
 /// the same clock and at the same whole-second precision the sweep's anchor uses
-/// (`chrono::Utc::now().timestamp()`).
+/// (`haven_core::util::unix_now_secs()`).
 ///
 /// The sweep's advance is the fetch window's open time; the pre-fix rule used
 /// the applied event's `created_at` instead. Those two values are only
@@ -195,7 +195,7 @@ async fn build_two_member_circle(group_relays: Vec<String>) -> TwoMemberCircle {
 /// It is also the real shape of a catch-up: the backlog is always older than the
 /// sweep that fetches it.
 async fn wait_until_after(secs: i64) {
-    while chrono::Utc::now().timestamp() <= secs {
+    while haven_core::util::unix_now_secs() <= secs {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
@@ -245,11 +245,11 @@ async fn a_peer_location_is_applied_persisted_and_moves_the_cursor() {
 
     // The bracket. Both readings come from the SAME clock and the SAME
     // precision as the sweep's own anchor and clamp
-    // (`chrono::Utc::now().timestamp()`), so the interval below is exact and
+    // (`haven_core::util::unix_now_secs()`), so the interval below is exact and
     // carries no rounding slack in either direction.
-    let swept_from = chrono::Utc::now().timestamp();
+    let swept_from = haven_core::util::unix_now_secs();
     let out = run_catchup_all_circles(&fx.alice, &relay_mgr, 20).await;
-    let swept_to = chrono::Utc::now().timestamp();
+    let swept_to = haven_core::util::unix_now_secs();
 
     assert!(
         swept_from > created_secs,
@@ -313,9 +313,9 @@ async fn a_peer_location_is_applied_persisted_and_moves_the_cursor() {
     // here would re-open a window the device had already closed. Nor may
     // repeated sweeps ever park the cursor above the local wall clock, where
     // `since_for_stream` pins every subsequent REQ floor at `now`.
-    let again_from = chrono::Utc::now().timestamp();
+    let again_from = haven_core::util::unix_now_secs();
     let _ = run_catchup_all_circles(&fx.alice, &relay_mgr, 20).await;
-    let again_to = chrono::Utc::now().timestamp();
+    let again_to = haven_core::util::unix_now_secs();
     let cursor_again = fx.alice_cursor().expect("the cursor is still readable");
     assert!(
         cursor_again >= cursor,
@@ -711,7 +711,7 @@ async fn one_undecryptable_envelope_cannot_pin_the_cursor() {
 
     // A well-formed, correctly-addressed `kind:445` that no group key can open:
     // exactly what a hostile or confused relay can inject into the window.
-    let junk_secs = chrono::Utc::now().timestamp() - 3600;
+    let junk_secs = haven_core::util::unix_now_secs() - 3600;
     let junk = nostr::EventBuilder::new(nostr::Kind::Custom(445), "opaque-ciphertext")
         .tags([nostr::Tag::custom(
             nostr::TagKind::SingleLetter(nostr::SingleLetterTag::lowercase(nostr::Alphabet::H)),
@@ -1324,14 +1324,14 @@ async fn a_window_larger_than_one_page_is_retrieved_whole_and_then_advances() {
     let fx = build_two_member_circle(vec![relay.url.clone()]).await;
 
     let backlog = PAGE_LIMIT + 88;
-    let newest_secs = chrono::Utc::now().timestamp() - 60;
+    let newest_secs = haven_core::util::unix_now_secs() - 60;
     let window = unparseable_window(&hex::encode(fx.nostr_group_id), backlog, newest_secs);
     let oldest_secs = i64::try_from(window[0].created_at.as_secs()).expect("created_at fits");
     relay.seed(&window).await;
 
-    let swept_from = chrono::Utc::now().timestamp();
+    let swept_from = haven_core::util::unix_now_secs();
     let out = run_catchup_all_circles(&fx.alice, &relay_mgr, 60).await;
-    let swept_to = chrono::Utc::now().timestamp();
+    let swept_to = haven_core::util::unix_now_secs();
 
     assert!(
         swept_from > newest_secs,
@@ -1393,7 +1393,7 @@ async fn an_ancient_paging_boundary_cannot_curtail_another_relays_backlog() {
     let fx = build_two_member_circle(vec![poisoned.url.clone(), honest.url.clone()]).await;
     let h = hex::encode(fx.nostr_group_id);
 
-    let now = chrono::Utc::now().timestamp();
+    let now = haven_core::util::unix_now_secs();
     // The honest relay: more than one page of recent events, so its own page
     // comes back truncated with a RECENT bottom.
     let honest_backlog = PAGE_LIMIT + 88;
@@ -1464,7 +1464,7 @@ async fn a_relay_that_clamps_our_limit_still_gets_fully_drained() {
     let window = unparseable_window(
         &hex::encode(fx.nostr_group_id),
         backlog,
-        chrono::Utc::now().timestamp() - 60,
+        haven_core::util::unix_now_secs() - 60,
     );
     let oldest_secs = i64::try_from(window[0].created_at.as_secs()).expect("created_at fits");
     relay.seed(&window).await;
@@ -1529,7 +1529,7 @@ async fn a_chase_page_that_is_never_served_holds_the_cursor() {
         }
     }
 
-    let now = chrono::Utc::now().timestamp();
+    let now = haven_core::util::unix_now_secs();
     let newest_secs = now - 60;
     let relay = SeededRelay::from_builder(RelayBuilder::default().query_policy(RefuseChasePages {
         // Above every seeded event, so only the un-chased first page passes.
@@ -1583,7 +1583,7 @@ async fn a_flood_of_future_dated_events_cannot_freeze_the_cursor() {
     let fx = build_two_member_circle(vec![relay.url.clone()]).await;
     let h = hex::encode(fx.nostr_group_id);
 
-    let now = chrono::Utc::now().timestamp();
+    let now = haven_core::util::unix_now_secs();
     // A full page of forgeries dated an hour ahead, plus three genuine events in
     // the window that must still be delivered and applied.
     relay
@@ -1591,9 +1591,9 @@ async fn a_flood_of_future_dated_events_cannot_freeze_the_cursor() {
         .await;
     relay.seed(&unparseable_window(&h, 3, now - 120)).await;
 
-    let swept_from = chrono::Utc::now().timestamp();
+    let swept_from = haven_core::util::unix_now_secs();
     let out = run_catchup_all_circles(&fx.alice, &relay_mgr, 60).await;
-    let swept_to = chrono::Utc::now().timestamp();
+    let swept_to = haven_core::util::unix_now_secs();
 
     assert_eq!(
         out.events_rejected_pre_auth, 3,
@@ -1630,7 +1630,7 @@ async fn a_window_the_pager_cannot_finish_holds_the_cursor_and_says_so() {
 
     // One second, more than one page of events in it.
     let pileup = PAGE_LIMIT + 88;
-    let at_secs = chrono::Utc::now().timestamp() - 300;
+    let at_secs = haven_core::util::unix_now_secs() - 300;
     let window = unparseable_window(&hex::encode(fx.nostr_group_id), pileup, at_secs)
         .into_iter()
         .map(|ev| {
@@ -1700,7 +1700,7 @@ async fn a_relay_that_caps_below_our_page_size_still_gets_fully_drained() {
     let window = unparseable_window(
         &hex::encode(fx.nostr_group_id),
         backlog,
-        chrono::Utc::now().timestamp() - 60,
+        haven_core::util::unix_now_secs() - 60,
     );
     let oldest_secs = i64::try_from(window[0].created_at.as_secs()).expect("created_at fits");
     relay.seed(&window).await;
@@ -1758,7 +1758,7 @@ async fn a_fetch_cut_off_by_its_own_timeout_is_not_read_as_a_complete_window() {
     // Disjoint stores at the SAME timestamps: read in full, this window is
     // complete, which is what makes the hold below the cut-off's doing.
     let each = 3;
-    let newest_secs = chrono::Utc::now().timestamp() - 60;
+    let newest_secs = haven_core::util::unix_now_secs() - 60;
     honest
         .seed(&unparseable_window(&h, each, newest_secs))
         .await;
@@ -1808,7 +1808,7 @@ async fn a_short_page_is_only_drained_when_the_relay_said_so() {
     let relay = SeededRelay::run().await;
     let cut = TamperedRelay::in_front_of(&relay.url, Tamper::CutAtEose { forward_first: 0 }).await;
     let h = hex::encode([0x7Au8; 32]);
-    let window = unparseable_window(&h, 4, chrono::Utc::now().timestamp() - 60);
+    let window = unparseable_window(&h, 4, haven_core::util::unix_now_secs() - 60);
     relay.seed(&window).await;
 
     let filter = nostr::Filter::new()
@@ -1889,7 +1889,7 @@ async fn a_relay_that_overruns_the_req_limit_is_capped_and_not_called_finished()
         .seed(&unparseable_window(
             &h,
             6,
-            chrono::Utc::now().timestamp() - 60,
+            haven_core::util::unix_now_secs() - 60,
         ))
         .await;
 
@@ -1948,7 +1948,7 @@ async fn an_eose_for_another_subscription_does_not_finish_this_read() {
     let confusing =
         TamperedRelay::in_front_of(&relay.url, Tamper::EoseForAnotherSubscription).await;
     let h = hex::encode([0x4Eu8; 32]);
-    let window = unparseable_window(&h, 4, chrono::Utc::now().timestamp() - 60);
+    let window = unparseable_window(&h, 4, haven_core::util::unix_now_secs() - 60);
     relay.seed(&window).await;
 
     let filter = nostr::Filter::new()
@@ -1993,7 +1993,7 @@ async fn a_page_is_ordered_by_this_device_and_not_by_the_relay() {
         .seed(&unparseable_window(
             &h,
             5,
-            chrono::Utc::now().timestamp() - 60,
+            haven_core::util::unix_now_secs() - 60,
         ))
         .await;
 
@@ -2056,7 +2056,7 @@ async fn a_read_that_gives_up_early_closes_its_own_req() {
         .seed(&unparseable_window(
             &h,
             6,
-            chrono::Utc::now().timestamp() - 60,
+            haven_core::util::unix_now_secs() - 60,
         ))
         .await;
 
@@ -2110,7 +2110,7 @@ async fn a_confirming_page_cut_off_before_the_relay_finished_holds_the_cursor() 
     let severed_fx = build_two_member_circle(vec![cut.url.clone()]).await;
     let whole_fx = build_two_member_circle(vec![relay.url.clone()]).await;
     let backlog = 4;
-    let newest = chrono::Utc::now().timestamp() - 60;
+    let newest = haven_core::util::unix_now_secs() - 60;
     for ngid in [severed_fx.nostr_group_id, whole_fx.nostr_group_id] {
         relay
             .seed(&unparseable_window(&hex::encode(ngid), backlog, newest))
@@ -2137,9 +2137,9 @@ async fn a_confirming_page_cut_off_before_the_relay_finished_holds_the_cursor() 
 
     // The control, without which the assertions above would pass just as well
     // for an implementation that never advances anything.
-    let opened_at = chrono::Utc::now().timestamp();
+    let opened_at = haven_core::util::unix_now_secs();
     let whole = run_catchup_all_circles(&whole_fx.alice, &relay_mgr, 60).await;
-    let closed_at = chrono::Utc::now().timestamp();
+    let closed_at = haven_core::util::unix_now_secs();
     assert_eq!(
         whole.events_rejected_pre_auth, backlog,
         "the same window, over an uncut connection"
@@ -2174,7 +2174,7 @@ async fn a_relay_that_finished_cannot_vouch_for_one_that_was_cut_off() {
     // same second and the chase's confirming round asks both of them the same
     // question. Read in full, that round completes the window; that is what
     // makes the hold below attributable to the cut and to nothing else.
-    let newest = chrono::Utc::now().timestamp() - 60;
+    let newest = haven_core::util::unix_now_secs() - 60;
     let each = 3;
     honest.seed(&unparseable_window(&h, each, newest)).await;
     flaky.seed(&unparseable_window(&h, each, newest)).await;
@@ -2231,7 +2231,7 @@ async fn a_relay_cut_off_on_every_sweep_holds_the_cursor_but_not_for_ever() {
     // than of the calendar. Deep enough that DOUBLING the page overruns a
     // 500-event REQ; if that page limit ever grows, the first assertion below
     // fails loudly rather than quietly staging nothing.
-    let newest = chrono::Utc::now().timestamp() - 5;
+    let newest = haven_core::util::unix_now_secs() - 5;
     honest.seed(&unparseable_window(&h, 3, newest)).await;
     backing.seed(&stacked_window(&h, 5, 51, newest)).await;
 
@@ -2313,7 +2313,7 @@ async fn a_relay_that_answers_only_a_later_page_cannot_complete_the_window() {
         }
     }
 
-    let now = chrono::Utc::now().timestamp();
+    let now = haven_core::util::unix_now_secs();
     let honest = SeededRelay::run().await;
     // Serves anything the chase asks for, nothing the opening page does.
     let late =
@@ -2539,7 +2539,7 @@ async fn a_relay_unreachable_for_the_first_page_does_not_freeze_the_window() {
     // window whose whole content sits in the sweep's opening second cannot be
     // completed by any relay (see the module docs' paging section), which would
     // make the assertions below unreachable for a reason this test is not about.
-    let newest_secs = chrono::Utc::now().timestamp() - 60;
+    let newest_secs = haven_core::util::unix_now_secs() - 60;
     let window = unparseable_window(&hex::encode(fx.nostr_group_id), 3, newest_secs);
     relay.seed(&window).await;
 
@@ -2623,7 +2623,7 @@ async fn a_chase_that_spends_the_wake_budget_still_applies_what_it_fetched() {
     let window = unparseable_window(
         &hex::encode(fx.nostr_group_id),
         backlog,
-        chrono::Utc::now().timestamp() - 60,
+        haven_core::util::unix_now_secs() - 60,
     );
     relay.seed(&window).await;
 
@@ -2689,7 +2689,7 @@ async fn a_fetch_that_outlives_the_whole_budget_still_applies_one_event() {
     let window = unparseable_window(
         &hex::encode(fx.nostr_group_id),
         backlog,
-        chrono::Utc::now().timestamp() - 60,
+        haven_core::util::unix_now_secs() - 60,
     );
     relay.seed(&window).await;
 
@@ -3080,7 +3080,7 @@ async fn a_forged_timestamp_cannot_drag_the_backfill_floor_out_of_our_own_band()
     let fx = build_two_member_circle(vec![poisoned.url.clone(), honest.url.clone()]).await;
     let h = hex::encode(fx.nostr_group_id);
 
-    let now = chrono::Utc::now().timestamp();
+    let now = haven_core::util::unix_now_secs();
     let newest_secs = now - 60;
     honest.seed(&unparseable_window(&h, 21, newest_secs)).await;
 
@@ -3169,7 +3169,7 @@ async fn a_resume_point_the_cursor_has_passed_is_refused_and_repaired() {
     // A backlog no single pass can drain, so the sweep below really does halt
     // and really does have a resume point to record.
     let span = 20;
-    let newest_secs = chrono::Utc::now().timestamp() - 5;
+    let newest_secs = haven_core::util::unix_now_secs() - 5;
     relay
         .seed(&packed_window(
             &h,
@@ -3248,7 +3248,7 @@ async fn a_clamped_pile_up_at_the_boundary_cannot_hide_the_backlog_under_it() {
     let fx = build_two_member_circle(vec![relay.url.clone()]).await;
     let h = hex::encode(fx.nostr_group_id);
 
-    let boundary_secs = chrono::Utc::now().timestamp() - 60;
+    let boundary_secs = haven_core::util::unix_now_secs() - 60;
     let beneath = 6;
     // Exactly the relay's cap, sharing one second: the page it serves for
     // `until = boundary` is the page it already served, to the byte.
@@ -4458,7 +4458,7 @@ async fn a_rotated_routing_id_is_swept_and_the_prior_one_for_a_day_only() {
     };
     let alices_fix = |at: [u8; 32]| {
         fx.bob
-            .snapshot_last_known_for_circle(&at, chrono::Utc::now().timestamp())
+            .snapshot_last_known_for_circle(&at, haven_core::util::unix_now_secs())
             .expect("snapshot")
             .into_iter()
             .find(|row| row.sender_pubkey == fx.alice_keys.public_key().to_hex())
@@ -4493,7 +4493,7 @@ async fn a_rotated_routing_id_is_swept_and_the_prior_one_for_a_day_only() {
     );
 
     fx.bob
-        .date_prior_routing_for_test(&fx.mls_group_id, chrono::Utc::now().timestamp() - 86_401);
+        .date_prior_routing_for_test(&fx.mls_group_id, haven_core::util::unix_now_secs() - 86_401);
     asked.forget();
     publish(past_the_day).await;
     publish(seal(30.0).await).await;
@@ -4575,7 +4575,7 @@ async fn a_live_circle_listed_under_a_prior_routing_id_is_caught_up_when_both_re
         Arc::clone(&fx.bob),
         Arc::new(RelayManager::new()),
     );
-    let opened_ms = chrono::Utc::now().timestamp() * 1000;
+    let opened_ms = haven_core::util::unix_now_secs() * 1000;
     let seen = core.follows_for_test();
     core.start(
         &[haven_core::relay::live_sync::CircleSpec {
@@ -4633,10 +4633,10 @@ async fn a_live_circle_listed_under_a_prior_routing_id_is_caught_up_when_both_re
         .flatten()
         .expect("the new routing id's cursor");
     // A REQ issued in a later second than the cursor's lifts it at its end.
-    while chrono::Utc::now().timestamp() * 1000 <= cursor {
+    while haven_core::util::unix_now_secs() * 1000 <= cursor {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    let reissued_ms = chrono::Utc::now().timestamp() * 1000;
+    let reissued_ms = haven_core::util::unix_now_secs() * 1000;
     core.resume_after_background(haven_core::relay::live_sync::Claim::Foreground)
         .await
         .expect("the plane re-issues both REQs");
@@ -4719,7 +4719,7 @@ async fn a_circle_waiting_on_a_prior_id_is_caught_up_when_that_id_is_unlisted() 
         Arc::clone(&fx.bob),
         Arc::new(RelayManager::new()),
     );
-    let opened_ms = chrono::Utc::now().timestamp() * 1000;
+    let opened_ms = haven_core::util::unix_now_secs() * 1000;
     core.start(
         &[haven_core::relay::live_sync::CircleSpec {
             group_id_hex: hex::encode(rotated),
@@ -4741,7 +4741,7 @@ async fn a_circle_waiting_on_a_prior_id_is_caught_up_when_that_id_is_unlisted() 
     );
     let before = core.pool_subscription_count().await;
     fx.bob
-        .date_prior_routing_for_test(&fx.mls_group_id, chrono::Utc::now().timestamp() - 86_401);
+        .date_prior_routing_for_test(&fx.mls_group_id, haven_core::util::unix_now_secs() - 86_401);
     // This follow, or one the session ran by itself since the dating, has
     // unlisted the prior id by the time it returns: both hold the lock.
     let _ = core.follow_routing().await.expect("followed");

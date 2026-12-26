@@ -5,7 +5,7 @@
 | Dependency | Purpose | Installation |
 |------------|---------|--------------|
 | [Flutter SDK](https://docs.flutter.dev/get-started/install/linux/android), the version in `scripts/ci/flutter_pin.env` | App framework | See Flutter docs. Every CI job but coverage (which measures with its own pin, `scripts/ci/coverage_toolchain.env`) installs exactly that SDK, and `scripts/build_release.sh` refuses any other (`scripts/ci/check_flutter_pinned.sh --verify`) |
-| [Android SDK](https://developer.android.com/studio) | Android build tools | Via Android Studio or command-line tools |
+| [Android SDK](https://developer.android.com/studio) | Android build tools | Via Android Studio or command-line tools. The Maven modules the release APK packages are locked in `haven/android/app/gradle.lockfile` (STRICT), and the dependency audit judges each against GitHub's maven advisories (`scripts/ci/check_maven_advisories.py`) |
 | [Android NDK](https://developer.android.com/ndk) | Native development (for Rust FFI) | Installed automatically by Flutter |
 | [Rust](https://rustup.rs) ≥ 1.97.1 | `haven-core` and the FFI crate | `rustup toolchain install 1.97.1` — MDK v0.10.4's SQLCipher build (`libsqlite3-sys` from `rusqlite@5ae7fdf`) uses `cfg_select!`, which older compilers reject |
 | [Xcode](https://developer.apple.com/xcode/) 27 or newer (iOS only) | iOS builds, simulator and `RunnerTests` | Requires macOS Tahoe 26.6 or newer. The app targets iOS 15.0 and adopts UIScene; App Store Connect refuses an upload built below the iOS 27 SDK from April 2027, and CI builds every iOS job with the newest stable Xcode on GitHub's `xcode-27` image (`scripts/ci/check_ios_app_sdk.sh` checks the built bundle). Swift packages come from `ios/Runner.xcworkspace/xcshareddata/swiftpm/Package.resolved` and, for flutter_tools' prefetch, `ios/Runner.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved`, which must hold the same pins and which the dependency audit judges against GitHub's Swift advisories and against the newest release `image_cropper`'s requirement allows (`scripts/ci/check_swift_packages.py`): an `image_cropper` bump, or a newer TOCropViewController release, needs the pin moved by hand in both files, version and revision |
@@ -145,6 +145,43 @@ run: `flutter run --dart-define-from-file=dart_defines/secrets.json` (from `have
 Output: `build/app/outputs/flutter-apk/app-debug.apk` (debug) /
 `app-{arm64-v8a,armeabi-v7a,x86_64}-release.apk` (release, per-ABI splits — see
 "Cutting a release" below).
+
+### Android dependency lock
+
+`android/app/gradle.lockfile` names every Maven module the release APK packages,
+each Flutter plugin's included (the Flutter engine's own `io.flutter` artifacts
+excepted: `scripts/ci/flutter_pin.env` holds those). A release build fails on a
+module the lock does not list, on one it lists that the build no longer
+reaches, and on a version `android/app/build.gradle.kts` itself declares above
+the lock; but a plugin's or a transitive dependency's bump above its locked
+version is pinned back down to it, and nothing fails. What catches that is CI,
+which re-writes the lock from nothing and fails when it differs from the
+committed one (`scripts/ci/gradle_lock.sh` has the why).
+
+Re-write it whenever a dependency changes: an `implementation(...)` in
+`android/app/build.gradle.kts`, a plugin bump in `pubspec.lock`, an AGP or Gradle
+bump, or a new Flutter pin. From the repo root, with the pinned Flutter on `PATH`
+and Java 21 (about 2 minutes on a warm Gradle cache):
+
+```bash
+scripts/ci/gradle_lock.sh write               # re-write it in place
+scripts/ci/gradle_lock.sh check /tmp/lock     # what CI runs; a fresh lock that differs lands in /tmp/lock
+```
+
+Review the diff like any dependency change: every version in it ships. Never use
+the command in the lockfile's own header (`./gradlew :app:dependencies
+--write-locks`): that report resolves leniently and can write a lock without a
+module it failed to fetch. Both commands also fail when the locking settings
+Gradle applies are not the ones `build.gradle.kts`'s `dependencyLocking` block
+declares (STRICT, only `io.flutter:*` ignored): set them there and nowhere else,
+a plugin's build file included.
+
+With no local Android toolchain, push the change: the `gradle-deps` job's lock
+check fails and uploads the lock the tree resolves to as the artifact
+`gradle-lockfile`, and its error names the command,
+`gh run download <run id> -n gradle-lockfile -D haven/android/app`. A Dependabot
+pull request needs neither: `dependabot-lockfile-sync.yml` commits the re-written
+lock to it.
 
 ### Map-style previews
 
