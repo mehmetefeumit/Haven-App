@@ -148,7 +148,7 @@ impl std::fmt::Debug for IdentityError {
 /// This struct contains only public data derived from the identity keypair.
 /// It can safely be stored in regular storage (`SQLite`, shared preferences, etc.)
 /// and passed across FFI boundaries.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct PublicIdentity {
     /// Public key as 64-character hex string.
     pub pubkey_hex: String,
@@ -158,6 +158,18 @@ pub struct PublicIdentity {
 
     /// When this identity was created, in Unix seconds.
     pub created_at: i64,
+}
+
+/// Presence-only: this IS the device's identity, so neither encoding of the key
+/// nor the creation instant may render, not even as a handle, which would still
+/// tell this install apart from another across a process's log (Rule 15).
+impl std::fmt::Debug for PublicIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PublicIdentity")
+            .field("pubkey_hex", &"<redacted>")
+            .field("npub", &"<redacted>")
+            .finish_non_exhaustive()
+    }
 }
 
 impl PublicIdentity {
@@ -746,6 +758,29 @@ mod tests {
             assert_eq!(format!("{err:?}"), format!("IdentityError({code})"));
             crate::assert_debug_redacted!(err, "IdentityError", marker = code, &[NSEC]);
         }
+    }
+
+    #[test]
+    fn public_identity_debug_redacts_both_key_encodings_and_the_instant() {
+        const HEX: &str = "7e7e9c42a91bfef19fa929e5fda1b72e0ebc1a4c1141673e2794234d86addf4e";
+        const NPUB: &str = "npub10elfcs4fr0l0r8af98jlmgdh9c8tcxjvz9qkw038js35mp4dma8qzvjptg";
+        let identity = PublicIdentity {
+            pubkey_hex: HEX.to_owned(),
+            npub: NPUB.to_owned(),
+            created_at: DateTime::from_timestamp(1_757_000_123, 0).expect("a valid instant"),
+        };
+        crate::assert_debug_redacted!(
+            identity,
+            "PublicIdentity",
+            &[HEX, NPUB, "1757000123", "2025-09-04"]
+        );
+        // Held inside a Result, as `create_identity` returns it, too.
+        let returned: Result<PublicIdentity, IdentityError> = Ok(identity);
+        crate::assert_debug_redacted!(
+            returned,
+            "PublicIdentity",
+            &[HEX, NPUB, "1757000123", "2025-09-04"]
+        );
     }
 
     #[test]
