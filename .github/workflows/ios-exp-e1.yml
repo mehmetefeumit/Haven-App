@@ -1,0 +1,250 @@
+# EXPERIMENT, never merge: does an arm64-only simulator build (E1,
+# docs/CI_RESTRUCTURE_PLAN.md B.7) save what it should, and does the later
+# `flutter test` build still reuse it?
+#
+# Two jobs, the same steps on the same image; the only difference is
+# FLUTTER_XCODE_ARCHS=arm64, which Flutter turns into `ARCHS=arm64` on every
+# xcodebuild it runs. Each build prints its wall time, the crates cargo
+# compiled, the Xcode objects it wrote and where the CPU went; each job then
+# checks its own claim, so a wrong premise is red in the two-arch job too.
+# No cache is read or written: the repository's cache budget is already
+# overrun, and a restored one would blur the comparison.
+name: Experiment E1 (iOS simulator arch)
+
+on:
+  push:
+    branches: ['claude/bold-goodall-39gpif-ios-exp*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  measure:
+    name: measure (${{ matrix.arm }})
+    strategy:
+      fail-fast: false
+      matrix:
+        arm: [two-arch, arm64-only]
+    runs-on: xcode-27
+    timeout-minutes: 120
+    env:
+      ARM: ${{ matrix.arm }}
+      HAVEN_LIVE_SYNC: "false"
+      FLUTTER_SUPPRESS_ANALYTICS: "true"
+      SCENARIO: integration_test/ios_bg_mirror_test.dart
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Select Xcode
+        uses: maxim-lobanov/setup-xcode@ed7a3b1fda3918c0306d1b724322adc0b8cc0a90 # v1.7.0
+        with:
+          xcode-version: latest-stable
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          targets: aarch64-apple-ios-sim
+
+      - name: Pin Flutter
+        run: bash "${GITHUB_WORKSPACE}/scripts/ci/check_flutter_pinned.sh" --env
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2.24.0
+        with:
+          channel: stable
+          flutter-version: ${{ env.HAVEN_FLUTTER_VERSION }}
+          cache: false
+
+      - name: Verify the pinned Flutter
+        run: bash "${GITHUB_WORKSPACE}/scripts/ci/check_flutter_pinned.sh" --verify
+
+      - name: Get Flutter dependencies
+        working-directory: haven
+        run: flutter pub get --enforce-lockfile
+
+      # An empty FLUTTER_XCODE_ARCHS would pass `ARCHS=`, so the two-arch job
+      # must not have the variable at all.
+      - name: Set the arm, and write the instruments
+        run: |
+          set -euo pipefail
+          if [[ "${ARM}" == arm64-only ]]; then echo "FLUTTER_XCODE_ARCHS=arm64" >>"${GITHUB_ENV}"; fi
+          x="${RUNNER_TEMP}/exp"; mkdir -p "${x}"; echo "EXP=${x}" >>"${GITHUB_ENV}"
+          sysctl -n hw.ncpu hw.memsize; xcodebuild -version; rustc --version
+
+          # cargo's own per-crate timings, in both jobs. The flag is not part of
+          # any fingerprint and leaves the SQLCipher flags beside it alone.
+          python3 -I - <<'PY'
+          p = "haven/rust_builder/cargokit.yaml"
+          t = open(p).read()
+          old = "  debug:\n    extra_flags:\n      - --locked\n"
+          assert t.count(old) == 1
+          open(p, "w").write(t.replace(old, old + "      - --timings\n"))
+          PY
+
+          cat >"${x}/run.sh" <<'SH'
+          #!/usr/bin/env bash
+          # run.sh <label> <command...>: the command, timed, with a CPU sampler
+          # beside it; then what it built. The transcript goes to a file, never
+          # a pipe an orphaned child could hold open.
+          set -uo pipefail
+          label="$1"; shift
+          touch "${EXP}/${label}.stamp"; sleep 1
+          ( while :; do ps -Ar -o pcpu= -o comm= | head -n 15; sleep 5; done ) >"${EXP}/${label}.ps" 2>/dev/null &
+          sampler=$!
+          t0="${SECONDS}"; rc=0
+          "$@" >"${EXP}/${label}.log" 2>&1 || rc=$?
+          kill "${sampler}" 2>/dev/null
+          echo "== ${label}: rc ${rc}, $(( SECONDS - t0 )) s wall"
+          grep -E 'Xcode build done|All tests passed|Some tests failed' "${EXP}/${label}.log" || true
+          python3 -I "${EXP}/probe.py" "${label}" || rc=1
+          exit "${rc}"
+          SH
+
+          cat >"${x}/probe.py" <<'PY'
+          import collections, glob, json, os, re, subprocess, sys
+          exp, label = os.environ["EXP"], sys.argv[1]
+          stamp = os.path.getmtime(f"{exp}/{label}.stamp")
+          roots = [os.path.expanduser("~/Library/Developer/Xcode/DerivedData"), os.path.abspath("haven/build/ios")]
+          OURS = ("haven-core", "rust_lib_haven")
+          def walk(keep):
+              for r in roots:
+                  for d, _, fs in os.walk(r):
+                      for f in fs:
+                          if keep(d, f):
+                              yield os.path.join(d, f)
+          out = {"rust": [], "objects": {}, "slices": {}}
+
+          reports = sorted((p for p in walk(lambda d, f: re.match(r"cargo-timing-.+\.html$", f))
+                            if os.path.getmtime(p) > stamp), key=os.path.getmtime)
+          for p in reports:
+              t = open(p, encoding="utf-8").read()
+              i = t.index("const UNIT_DATA = ") + len("const UNIT_DATA = ")
+              units = json.JSONDecoder().raw_decode(t, i)[0]
+              end = lambda us: max((u["start"] + u["duration"] for u in us), default=0.0)
+              deps = [u for u in units if u["name"] not in OURS]
+              out["rust"].append({"units": len(units), "total_s": round(end(units)), "deps_s": round(end(deps))})
+              top = sorted(units, key=lambda u: -u["duration"])[:8]
+              print(f"rust: {len(units)} units, {end(units):.0f} s; crates that are not ours done at {end(deps):.0f} s;",
+                    ", ".join(f"{u['name']}{u['target']} {u['duration']:.0f}" for u in top))
+          # cargokit builds one target after another, so the order of their
+          # archives is the order of the reports.
+          libs = sorted(walk(lambda d, f: f == "librust_lib_haven.a" and d.endswith("-ios/debug") or
+                             f == "librust_lib_haven.a" and d.endswith("-ios-sim/debug")), key=os.path.getmtime)
+          print("rust targets, in build order:", [p.split("/")[-3] for p in libs])
+          out["targets"] = [p.split("/")[-3] for p in libs]
+
+          objs = collections.Counter()
+          for p in walk(lambda d, f: f.endswith(".o") and "/Objects-normal/" in d + "/"):
+              if os.path.getmtime(p) > stamp:
+                  m = re.search(r"/([^/]+)\.build/Objects-normal/([^/]+)/", p)
+                  objs[f"{m.group(1)} {m.group(2)}"] += 1
+          out["objects"] = dict(objs)
+          print(f"xcode: {sum(objs.values())} objects written:", ", ".join(f"{k} {n}" for k, n in objs.most_common(12)))
+
+          MAGIC = {b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca"}
+          app = "haven/build/ios/iphonesimulator/Runner.app"
+          found = [os.path.join(d, f) for d, _, fs in os.walk(app) for f in fs]
+          found += list(walk(lambda d, f: f == "librust_lib_haven.a" and d.endswith("Debug-iphonesimulator/rust_lib_haven")))
+          for p in found:
+              if os.path.islink(p): continue
+              with open(p, "rb") as fh: head = fh.read(4)
+              if head in MAGIC or p.endswith(".a"):
+                  a = subprocess.run(["lipo", "-archs", p], capture_output=True, text=True, check=True).stdout.split()
+                  out["slices"][os.path.relpath(p, app) if p.startswith(app) else os.path.basename(p)] = sorted(a)
+          for k, a in sorted(out["slices"].items()): print("slices:", k, " ".join(a))
+
+          cpu = collections.Counter()
+          for line in open(f"{exp}/{label}.ps", errors="replace"):
+              v = line.strip().split(None, 1)
+              if len(v) == 2:
+                  cpu[os.path.basename(v[1])] += float(v[0].replace(",", ".")) / 100 * 5
+          print("cpu-seconds, sampled:", ", ".join(f"{k} {n:.0f}" for k, n in cpu.most_common(12)))
+          json.dump(out, open(f"{exp}/{label}.json", "w"))
+          PY
+
+      # The lanes' own cold build (prebuild-ios-app.sh), unchanged.
+      - name: Build 1, cold
+        timeout-minutes: 35
+        run: bash "${EXP}/run.sh" cold bash tooling/e2e/ci/prebuild-ios-app.sh "${SCENARIO}"
+
+      # The same command again with nothing resident: what a rebuild costs when
+      # neither the settings nor the simulator can be to blame.
+      - name: Build 2, again, before any simulator
+        timeout-minutes: 20
+        run: bash "${EXP}/run.sh" again bash tooling/e2e/ci/prebuild-ios-app.sh "${SCENARIO}"
+
+      - name: Boot iOS simulator
+        id: sim
+        timeout-minutes: 15
+        run: bash tooling/e2e/ci/boot-ios-sim.sh "iPhone 17"
+
+      # `flutter test -d <udid>`, whose destination is the device: the build the
+      # plan feared would see other settings. The scenario then runs on it.
+      - name: Build 3, flutter test on the simulator
+        timeout-minutes: 25
+        env:
+          UDID: ${{ steps.sim.outputs.udid }}
+        run: bash "${EXP}/run.sh" test bash tooling/e2e/ci/run-ios-sim-scenario.sh "${SCENARIO}" "${UDID}"
+
+      # What E2 could cache: the dependencies' share of the cargo target
+      # directory, as a rust-cache post step would keep it.
+      - name: Size of a cacheable Rust target directory
+        if: matrix.arm == 'arm64-only'
+        timeout-minutes: 8
+        run: |
+          set -euo pipefail
+          t="$(find "${HOME}/Library/Developer/Xcode/DerivedData" haven/build/ios -type d -name cargo-timings | head -n 1)"
+          cd "${t%/cargo-timings}"
+          du -sh debug aarch64-apple-ios-sim
+          find debug aarch64-apple-ios-sim/debug -mindepth 2 -maxdepth 2 ! -path '*/incremental/*' \
+            ! -name '*haven_core*' ! -name '*haven-core*' ! -name '*rust_lib_haven*' -print0 >"${EXP}/deps.lst"
+          SECONDS=0
+          echo "compressed: $(( $(tar --null -T "${EXP}/deps.lst" -cf - | zstd -T0 -q -c | wc -c) / 1048576 )) MB in ${SECONDS} s"
+
+      - name: Verdict
+        if: always()
+        run: |
+          set -euo pipefail
+          for l in "${EXP}"/*.log; do echo "::group::$(basename "${l}")"; tail -n 60 "${l}"; echo "::endgroup::"; done
+          python3 -I - <<'PY'
+          import json, os
+          exp, arm = os.environ["EXP"], os.environ["ARM"]
+          r = {l: json.load(open(f"{exp}/{l}.json")) for l in ("cold", "again", "test")}
+          bad = []
+          both = ["arm64", "x86_64"]
+          rust = {l: v["slices"].get("librust_lib_haven.a") for l, v in r.items()}
+          if arm == "arm64-only":
+              for l, v in r.items():
+                  if not v["slices"]: bad.append(f"{l}: no Mach-O file found")
+                  bad += [f"{l}: {k} holds {a}" for k, a in v["slices"].items() if a != ["arm64"]]
+                  bad += [f"{l}: wrote {n} x86_64 objects of {k}" for k, n in v["objects"].items() if k.endswith(" x86_64")]
+                  if v["targets"] != ["aarch64-apple-ios-sim"]: bad.append(f"{l}: rust targets {v['targets']}")
+          else:
+              # The premise: today every one of these builds compiles Rust twice.
+              bad += [f"{l}: librust_lib_haven.a holds {a}, not both" for l, a in rust.items() if a != both]
+          if r["cold"]["rust"] and not all(x["units"] > 100 for x in r["cold"]["rust"]):
+              bad.append("cold: the first build was not cold")
+          for l, v in r.items():
+              want = 1 if arm == "arm64-only" else 2
+              if len(v["rust"]) != want: bad.append(f"{l}: {len(v['rust'])} cargo reports, not {want}")
+          reuse = []
+          for l in ("again", "test"):
+              n = sum(x["units"] for x in r[l]["rust"])
+              if n: reuse.append(f"{l}: cargo recompiled {n} units")
+              pods = [k for k in r[l]["objects"] if not k.startswith("Runner ")]
+              if pods: reuse.append(f"{l}: Xcode recompiled objects of {', '.join(pods)}")
+          print("reuse:", "; ".join(reuse) or "no Rust unit, no pod and no package was compiled again")
+          # Only the arm64-only job must reuse everything; the two-arch job's
+          # line is the baseline it is compared with.
+          if arm == "arm64-only": bad += reuse
+          for b in bad: print(f"::error::{arm}: {b}")
+          raise SystemExit(bool(bad))
+          PY
