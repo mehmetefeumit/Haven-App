@@ -856,9 +856,9 @@ pub fn init_keyring_store() -> Result<(), String> {
 /// Installs an in-memory keyring backend for E2E tests.
 ///
 /// Intended exclusively for hermetic test harnesses on CI runners that lack
-/// a platform credential store (e.g., Linux runners with no D-Bus Secret
-/// Service). The backing storage is process-local and dropped when the
-/// process exits — secrets never touch disk.
+/// a platform credential store (e.g., Linux runners: Linux has no keyring
+/// store, so its setup returns an error). The backing storage is process-local
+/// and dropped when the process exits — secrets never touch disk.
 ///
 /// Must be called **before** [`init_keyring_store`]. If a platform backend
 /// has already been installed (`KEYRING_INIT.is_some()`), this call is a
@@ -939,12 +939,11 @@ fn platform_init_keyring() -> Result<(), String> {
         return Ok(());
     }
 
+    // Linux is not a supported platform; it compiles only so Linux CI can
+    // build and test this crate, which installs the in-memory store instead.
     #[cfg(target_os = "linux")]
     {
-        let store = zbus_secret_service_keyring_store::Store::new()
-            .map_err(|e| format!("Linux secret service store: {e}"))?;
-        keyring_core::set_default_store(store);
-        return Ok(());
+        return Err("Linux keyring store: not supported".to_string());
     }
 
     #[cfg(target_os = "windows")]
@@ -1093,7 +1092,7 @@ fn remove_keyring_entry(service: &str, key_id: &str) -> Result<(), String> {
     match entry.delete_credential() {
         // Deleted, or already absent — both leave nothing at rest.
         Ok(()) | Err(keyring_core::Error::NoEntry) => Ok(()),
-        // A locked / unavailable Secret Service (PlatformFailure /
+        // A locked / unavailable platform store (PlatformFailure /
         // NoStorageAccess / …) leaves the encrypted DB key at rest: surface it
         // so the M10.1 logout retry keeps its durable marker and re-attempts.
         Err(_) => Err("failed to remove a keyring key".to_string()),
@@ -11255,9 +11254,9 @@ impl std::fmt::Debug for RelayManagerFfi {
 /// mutate this static can interfere with each other. Run with
 /// `cargo test -- --test-threads=1` for deterministic ordering if needed.
 ///
-/// Tests marked `#[ignore]` require a live keyring backend (D-Bus Secret Service
-/// on Linux, Keychain on macOS, Credential Manager on Windows). They will fail in
-/// headless CI environments (Docker, SSH without a session bus).
+/// Tests marked `#[ignore]` require a live platform keyring (Keychain on macOS,
+/// Credential Manager on Windows); run them there with `--ignored`. They fail on
+/// Linux, which has no keyring store.
 #[cfg(test)]
 mod tests {
     /// A create the location pool cannot serve answers with the typed refusal
@@ -12320,7 +12319,7 @@ mod tests {
     /// Verifies that `init_keyring_store()` succeeds when a keyring backend
     /// is available.
     #[test]
-    #[ignore = "requires a running keyring backend (D-Bus Secret Service on Linux)"]
+    #[ignore = "requires a platform keyring (macOS Keychain or Windows Credential Manager)"]
     fn init_keyring_store_succeeds() {
         let result = init_keyring_store();
         assert!(result.is_ok(), "init_keyring_store failed: {result:?}");
@@ -12330,7 +12329,7 @@ mod tests {
     /// return `Ok(())`. The second call should hit the `guard.is_some()` fast
     /// path without re-initializing the platform store.
     #[test]
-    #[ignore = "requires a running keyring backend (D-Bus Secret Service on Linux)"]
+    #[ignore = "requires a platform keyring (macOS Keychain or Windows Credential Manager)"]
     fn init_keyring_store_is_idempotent() {
         let first = init_keyring_store();
         assert!(first.is_ok(), "first init failed: {first:?}");
@@ -12349,7 +12348,7 @@ mod tests {
     /// This test directly inspects the static to confirm caching behavior
     /// beyond what the return value alone proves.
     #[test]
-    #[ignore = "requires a running keyring backend (D-Bus Secret Service on Linux)"]
+    #[ignore = "requires a platform keyring (macOS Keychain or Windows Credential Manager)"]
     fn keyring_init_guard_caches_success() {
         // Ensure init has succeeded at least once.
         let result = init_keyring_store();
@@ -12362,6 +12361,17 @@ mod tests {
         assert!(
             guard.is_some(),
             "KEYRING_INIT guard should be Some(()) after successful init"
+        );
+    }
+
+    /// Linux has no keyring store: its setup refuses, in fixed text that names
+    /// nothing about the device (Rules 8 and 15).
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn linux_keyring_setup_is_refused_in_fixed_text() {
+        assert_eq!(
+            platform_init_keyring(),
+            Err("Linux keyring store: not supported".to_string())
         );
     }
 
@@ -12506,7 +12516,7 @@ mod tests {
     /// calling them when no entry exists is a no-op (never panics/errs). Requires
     /// a live keyring backend to exercise the real delete path.
     #[test]
-    #[ignore = "requires a running keyring backend (D-Bus Secret Service on Linux)"]
+    #[ignore = "requires a platform keyring (macOS Keychain or Windows Credential Manager)"]
     fn remove_db_keys_are_idempotent() {
         // Two consecutive removals must both be no-op-safe (Ok) even if the
         // entry is already absent — "already gone" is success, not an error.
@@ -12562,7 +12572,7 @@ mod tests {
     /// Parameterized on the backend so the same body serves both the
     /// non-ignored in-memory-keyring run (proves file + key deletion in the
     /// sandbox) and the `#[ignore]`d real-OS-keyring run (proves the same
-    /// against D-Bus Secret Service / Keychain on a keyring-enabled machine).
+    /// against Keychain / Credential Manager on a keyring-enabled machine).
     fn assert_wipe_deletes_real_manager_state() {
         // Serialize with EVERY test that creates a `CircleManagerFfi` / touches
         // the shared keyring key-ids (M10 wipe tests + maintenance_real_ffi tc*)
@@ -12685,7 +12695,7 @@ mod tests {
     /// manager-created `circles.db` + `session.sqlite` (files + WAL/SHM/journal
     /// sidecars) AND removes both SQLCipher keyring keys — end-to-end, using the
     /// in-memory keyring backend so it runs in headless sandboxes/CI without a
-    /// D-Bus Secret Service. This is the coverage a prior security review flagged
+    /// platform keyring. This is the coverage a prior security review flagged
     /// as missing: Dart unit tests cannot reach `CircleManagerFfi::new`, so only
     /// a Rust test can prove the native manager's on-disk + keyring state is
     /// actually erased by the logout wipe.
@@ -12699,14 +12709,14 @@ mod tests {
     }
 
     /// M10 (`#[ignore]`d): identical end-to-end assertion against the REAL OS
-    /// keyring (D-Bus Secret Service on Linux, Keychain on macOS, Credential
-    /// Manager on Windows). Gated because the sandbox/headless CI has no session
-    /// keyring; run with `--ignored` on a keyring-enabled machine to prove the
-    /// wipe erases keys from the genuine platform credential store, not just the
-    /// mock. Do NOT combine in one process with the in-memory variant: the two
-    /// keyring backends are mutually exclusive per process.
+    /// keyring (Keychain on macOS, Credential Manager on Windows). Gated because
+    /// CI runs this crate's tests on Linux, which has no keyring store; run with
+    /// `--ignored` on a keyring-enabled machine to prove the wipe erases keys
+    /// from the genuine platform credential store, not just the mock. Do NOT
+    /// combine in one process with the in-memory variant: the two keyring
+    /// backends are mutually exclusive per process.
     #[test]
-    #[ignore = "requires a running keyring backend (D-Bus Secret Service on Linux)"]
+    #[ignore = "requires a platform keyring (macOS Keychain or Windows Credential Manager)"]
     fn m10_wipe_deletes_real_manager_state_os_keyring() {
         // Uses the real platform keyring via CircleManagerFfi::new's own
         // init_keyring_store(); do NOT install the in-memory backend here.

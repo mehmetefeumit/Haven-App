@@ -29,7 +29,6 @@
 ///
 /// `CircleManagerFfi.newInstance` calls `init_keyring_store()` internally,
 /// which requires a live platform keyring backend:
-/// - Linux: D-Bus Secret Service (GNOME Keyring, KDE Wallet, or KeePassXC)
 /// - macOS/iOS: Keychain
 /// - Android: Android Keystore (NDK context must be initialised)
 ///
@@ -200,8 +199,8 @@ void main() {
       try {
         await initKeyringStore();
       } on Object catch (e) {
-        // Platform keyring not available (e.g., no D-Bus Secret Service
-        // on this Linux runner, or Keychain not unlocked on iOS).
+        // Platform keyring not available (e.g., on Linux, which has none, or
+        // Keychain not unlocked on iOS).
         // markTestSkipped surfaces an honest skip rather than a vacuous pass.
         markTestSkipped(
           'Keyring unavailable on this runner (${e.runtimeType}); '

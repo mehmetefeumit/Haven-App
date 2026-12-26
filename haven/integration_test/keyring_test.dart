@@ -1,7 +1,7 @@
 /// Integration tests for keyring store initialization.
 ///
 /// These tests require native library compilation and a platform keyring
-/// backend (D-Bus Secret Service on Linux, Keychain on macOS, etc.).
+/// backend (Keychain on macOS/iOS, Keystore on Android; Linux has none).
 ///
 /// Run with: flutter test integration_test/keyring_test.dart
 library;
