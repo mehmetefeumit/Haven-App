@@ -1,10 +1,9 @@
-//! The two `KeyPackage` facts that are Haven's own.
+//! The `KeyPackage` fact that is Haven's own.
 //!
 //! The `KeyPackage` this device tracks — its slot, its bytes, the signed
 //! event a relay acknowledged — lives in MDK's lifecycle record
 //! ([`crate::nostr::mls::SessionHost::key_package_state`]), not here. What
-//! stays in `circles-v2.db` is what MDK has no notion of: whether the
-//! retirement of a pre-width-fix `d` slot has completed, and whether an
+//! stays in `circles-v2.db` is what MDK has no notion of: whether an
 //! invitation is being held for the user's answer.
 
 // Single-shot SQLite ops naturally hold the lock to completion; the parent
@@ -18,16 +17,6 @@ use super::storage::CircleStorage;
 
 /// The Marmot `KeyPackage` event kind (NIP-33 addressable, single kind).
 pub const KEY_PACKAGE_KIND: u16 = 30443;
-
-/// `user_settings` key recording that the one-time retirement of a malformed
-/// (pre-width-fix) kind-30443 `d` slot has COMPLETED — the account publishes a
-/// binding-shaped coordinate and the orphaned one's retraction was acked.
-///
-/// Written only by a migration that finished; a run that could not publish the
-/// replacement, could not get the retraction acked, or reached no relay leaves
-/// it unset so the next tick retries (see
-/// [`crate::relay::maintenance::decide_kp_slot_retirement`]).
-pub const KP_SLOT_RETIREMENT_DONE_KEY: &str = "kp_slot_retirement_done_v1";
 
 /// `user_settings` key recording that an invitation was held and not every
 /// held invitation has been answered since.
@@ -133,64 +122,11 @@ impl CircleStorage {
         }
         Ok(())
     }
-
-    /// Returns whether the one-time malformed-slot retirement has COMPLETED.
-    ///
-    /// Defaults to `false`, so an install that has never run it (including every
-    /// pre-width-fix install) migrates on its next maintenance tick. Never set
-    /// by a partial run: a done-marker that latches on a migration that did not
-    /// finish is how a broken migration becomes permanent.
-    ///
-    /// # Errors
-    ///
-    /// Returns a database error on failure.
-    pub fn kp_slot_retirement_done(&self) -> Result<bool> {
-        let conn = self
-            .conn()
-            .lock()
-            .map_err(|e| CircleError::Storage(format!("Failed to acquire database lock: {e}")))?;
-        let raw: Option<String> = conn
-            .query_row(
-                "SELECT value FROM user_settings WHERE key = ?1",
-                params![KP_SLOT_RETIREMENT_DONE_KEY],
-                |r| r.get::<_, String>(0),
-            )
-            .optional()?;
-        Ok(raw.as_deref() == Some("1"))
-    }
-
-    /// Marks the one-time malformed-slot retirement as complete.
-    ///
-    /// # Errors
-    ///
-    /// Returns a database error on failure.
-    pub fn mark_kp_slot_retirement_done(&self) -> Result<()> {
-        let conn = self
-            .conn()
-            .lock()
-            .map_err(|e| CircleError::Storage(format!("Failed to acquire database lock: {e}")))?;
-        conn.execute(
-            "INSERT OR REPLACE INTO user_settings (key, value) VALUES (?1, '1')",
-            params![KP_SLOT_RETIREMENT_DONE_KEY],
-        )?;
-        Ok(())
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn slot_retirement_marker_defaults_false_then_sticks() {
-        let storage = CircleStorage::in_memory().expect("in_memory");
-        assert!(
-            !storage.kp_slot_retirement_done().expect("default"),
-            "an install that never ran the retirement must migrate, not latch"
-        );
-        storage.mark_kp_slot_retirement_done().expect("mark");
-        assert!(storage.kp_slot_retirement_done().expect("after mark"));
-    }
 
     #[test]
     fn held_invitation_marker_defaults_false_sets_and_clears() {
@@ -202,10 +138,6 @@ mod tests {
             .set_held_invitation_outstanding(false)
             .expect("clear");
         assert!(!storage.held_invitation_outstanding().expect("cleared"));
-        assert!(
-            !storage.kp_slot_retirement_done().expect("other key"),
-            "the two markers are separate keys"
-        );
     }
 
     /// The retired hold's row, whatever an earlier build left in it, is
@@ -218,7 +150,6 @@ mod tests {
         storage
             .delete_retired_key_package_hold()
             .expect("nothing to delete");
-        storage.mark_kp_slot_retirement_done().expect("mark");
         storage.set_held_invitation_count(2).expect("held");
         for left in ["1700000123", "18446744073709551615", "soon"] {
             storage
@@ -244,7 +175,6 @@ mod tests {
                 .expect("read");
             assert_eq!(kept, None, "{left:?}");
         }
-        assert!(storage.kp_slot_retirement_done().expect("kept"));
         assert_eq!(storage.held_invitation_count().expect("kept"), 2);
     }
 }

@@ -514,23 +514,6 @@ impl CircleStorage {
             }))
     }
 
-    /// Forgets every Welcome route kept for `group_id`.
-    ///
-    /// # Errors
-    ///
-    /// Returns a database error on failure.
-    pub(crate) fn forget_welcome_routes(&self, group_id: &GroupId) -> Result<()> {
-        let conn = self
-            .conn()
-            .lock()
-            .map_err(|_| CircleError::Storage("Failed to acquire database lock".into()))?;
-        conn.execute(
-            "DELETE FROM welcome_routes WHERE mls_group_id = ?1",
-            params![group_id.as_slice()],
-        )?;
-        Ok(())
-    }
-
     fn delete_welcome_route(&self, group_id: &GroupId, recipient: &str) -> Result<()> {
         let conn = self
             .conn()
