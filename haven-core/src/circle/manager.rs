@@ -54,6 +54,36 @@ use crate::relay::fanout::{CircleRows, Publishing, RecoveryCause, RoutingClaim, 
 use crate::relay::fanout::{DriveMode, Still};
 use crate::relay::runtime_transport::SendsLatch;
 use crate::relay::RelayManager;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use cgka_engine::openmls_projection::{project_mls_message, OpenMlsContentKind};
+use cgka_traits::app_components::{
+    encode_nostr_routing_v1, AppComponentData, NostrRoutingV1,
+    GROUP_MESSAGE_RETENTION_COMPONENT_ID, NOSTR_ROUTING_COMPONENT_ID,
+};
+use cgka_traits::app_event::MarmotAppEvent;
+use cgka_traits::engine::CreateGroupRequest;
+use cgka_traits::error::EngineError;
+use cgka_traits::maintenance::MaintenancePhase;
+use cgka_traits::message::{MessageState, StoredMessagePayload};
+use cgka_traits::storage::{GroupStorage as _, MessageStorage as _, StorageError, StorageResult};
+use marmot_session::AccountError;
+use nostr::prelude::{Filter, Kind};
+use rand::rngs::OsRng;
+use rand::RngCore as _;
+use storage_sqlite::SqliteAccountStorage;
+
+use crate::location::LOCATION_MESSAGE_RETENTION_SECS;
+use crate::nostr::mls::types::{EpochId, KeyPackageAdmissionRule};
+use crate::nostr::mls::{max_rewind_commits, owed_joins, Drive};
+use crate::nostr::KIND_LOCATION_UPDATE;
+use crate::relay::fanout::{
+    CreateOutcome, EvolutionOutcome, InboxLookup, LeaveOutcome, LeaveStatus, MemberFound, Reinvite,
+    ReinviteLookup, ResumeOutcome, SealOutcome, SendHeld,
+};
+use crate::relay::maintenance::{classify_own_slot, KpMaintenanceOutcome, KIND_MARMOT_KEY_PACKAGE};
 
 /// How long a prior routing keeps a standing REQ after its row was written
 /// (decision 237): a day.
@@ -189,7 +219,7 @@ pub struct CircleManager {
     /// The single, process-global session (Rule 14: one live [`SessionHost`]
     /// per DB file across ALL isolates — the background catch-up path MUST
     /// reuse this handle, never open a second session).
-    host: SessionHost,
+    host: Arc<SessionHost>,
     /// What the receive planes keep between holds: one per manager, as the
     /// session is.
     receive: ReceiveState,
@@ -253,6 +283,12 @@ pub struct CircleManager {
     /// What each own relay serves of the user's own events, as the
     /// maintenance passes last found it — see [`Self::own_relay_board`].
     own_relay_board: crate::relay::maintenance::OwnRelayBoard,
+    /// Whether the groups no circle row names were put on the left-groups
+    /// list in this session.
+    orphans_marked: AtomicBool,
+    /// Whether the session was last told own endpoints the store could not
+    /// read: the next `KeyPackage` tick tells it again.
+    own_endpoints_unread: AtomicBool,
     pub(crate) storage: Arc<CircleStorage>,
 }
 
@@ -348,7 +384,7 @@ impl CircleManager {
             &|_| {},
         )
         .map_err(open_refused)?;
-        Ok(Self::over(data_dir, keys, storage, relays, host))
+        Ok(Self::over(data_dir, keys, storage, relays, Arc::new(host)))
     }
 
     /// The manager over an opened store and session: what every constructor
@@ -358,7 +394,7 @@ impl CircleManager {
         keys: &Keys,
         storage: Arc<CircleStorage>,
         relays: Arc<RelayManager>,
-        host: SessionHost,
+        host: Arc<SessionHost>,
     ) -> Self {
         // The row of a hold no build keeps any more: nothing reads it.
         if let Err(e) = storage.delete_retired_key_package_hold() {
@@ -397,6 +433,8 @@ impl CircleManager {
             held_polled_back: std::sync::atomic::AtomicBool::new(held_at_open == 0),
             nip42_signer: Arc::new(crate::relay::nip42::Nip42Signer::new(keys)),
             own_relay_board: crate::relay::maintenance::OwnRelayBoard::default(),
+            orphans_marked: AtomicBool::new(false),
+            own_endpoints_unread: AtomicBool::new(false),
             storage,
         };
         // After the inbox seed's retirement above, and before any hold: the
@@ -572,7 +610,7 @@ impl CircleManager {
             convergence: None,
         })
         .map_err(open_refused)?;
-        Ok(Self::over(data_dir, keys, storage, relays, host))
+        Ok(Self::over(data_dir, keys, storage, relays, Arc::new(host)))
     }
 
     /// Whether no storage-reset notice is waiting for the user
@@ -599,7 +637,7 @@ impl CircleManager {
 
     /// The session: every hold of the engine, and every snapshot read.
     #[must_use]
-    pub const fn host(&self) -> &SessionHost {
+    pub fn host(&self) -> &SessionHost {
         &self.host
     }
 
@@ -640,6 +678,7 @@ impl CircleManager {
         if let Some(replacement) = self.host.take_key_package_replaced() {
             self.note_key_package_replaced(replacement.consumed());
         }
+        self.charge_confirmed_repairs();
     }
 
     /// Tells the session where this account's own events go: its stored
@@ -654,6 +693,8 @@ impl CircleManager {
     /// user has since removed.
     pub fn refresh_own_endpoints(&self) -> Result<()> {
         let read = stored_own_endpoints(&self.storage);
+        self.own_endpoints_unread
+            .store(read.is_err(), Ordering::Release);
         let (inbox, key_package) = read.as_ref().cloned().unwrap_or_default();
         self.host.routing().set_own(inbox, key_package);
         read.map(|_| ())
@@ -773,231 +814,6 @@ impl CircleManager {
 
     // ==================== Circle Lifecycle ====================
 
-    /// Creates a new circle with gift-wrapped welcome events.
-    ///
-    /// Creates the underlying MLS group and stores circle metadata. The engine
-    /// produces the per-member gift-wrapped Welcomes (kind 1059) itself (the
-    /// peeler owns the NIP-59 crypto now); Haven only routes each Welcome to
-    /// its recipient's inbox relays ([`welcome_route`]), so an invitee with no
-    /// inbox relay Haven may dial is uninvitable (the intended two-plane
-    /// tradeoff).
-    ///
-    /// A founding create has no group-message obligation (Rule 13): the engine
-    /// returns the group already canonical (`PublishWork::FoundingGroupCreated`,
-    /// MDK `cgka-session/src/lib.rs:268-270`), so nothing is confirmed or
-    /// rolled back. Each Welcome is a delivery obligation of its own, with a
-    /// record written before this returns
-    /// (`SessionManager::record_founding_welcomes`) and sent from it by the
-    /// fanout driver; a Welcome no relay accepted leaves the circle in place
-    /// with that invitee not yet joined.
-    ///
-    /// Test builds only: the app creates through
-    /// `relay::fanout::Publishing::create_circle`, which sends each founding
-    /// Welcome from its record, so no shipped path holds a founding Welcome
-    /// it could publish by any other way.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if circle creation or welcome routing fails.
-    #[cfg(any(test, feature = "test-utils"))]
-    pub async fn create_circle(
-        &self,
-        sender_keys: &Keys,
-        members: Vec<MemberKeyPackage>,
-        config: &CircleConfig,
-    ) -> Result<CircleCreationResult> {
-        let now_ms = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0);
-        self.create_circle_at(sender_keys, members, config, now_ms)
-            .await
-    }
-
-    /// [`Self::create_circle`] with its Welcomes' records written on a
-    /// caller's clock, `now_ms`.
-    pub(crate) async fn create_circle_at(
-        &self,
-        sender_keys: &Keys,
-        members: Vec<MemberKeyPackage>,
-        config: &CircleConfig,
-        now_ms: u64,
-    ) -> Result<CircleCreationResult> {
-        // Fail closed BEFORE creating the MLS group: a member is deliverable iff
-        // it advertises an inbox relay that may be dialled. Pre-validate so the
-        // fail-closed path leaves storage untouched.
-        for member in &members {
-            welcome_route(member)?;
-        }
-
-        // Picked before the group exists, so a refusal leaves nothing behind.
-        let effective_relays: Vec<String> = if config.relays.is_empty() {
-            crate::circle::location_pool::pick_location_relays(
-                &self.storage.identity_relay_authorities()?,
-                &invitee_relay_authorities(&members),
-            )?
-        } else {
-            config.relays.clone()
-        };
-
-        let mut mls_config = LocationGroupConfig::new(&config.name)
-            .with_relays(effective_relays.iter().map(String::as_str))
-            .with_admin(sender_keys.public_key().to_hex());
-        if let Some(ref description) = config.description {
-            mls_config = mls_config.with_description(description);
-        }
-
-        let key_package_events: Vec<Event> = members
-            .iter()
-            .map(|m| m.key_package_event.clone())
-            .collect();
-
-        let mut cfg = config.clone();
-        cfg.relays = effective_relays;
-
-        self.create_circle_with_config(&members, key_package_events, mls_config, &cfg, now_ms)
-            .await
-    }
-
-    /// Internal helper for circle creation with a configured MLS config.
-    async fn create_circle_with_config(
-        &self,
-        members: &[MemberKeyPackage],
-        key_package_events: Vec<Event>,
-        mls_config: LocationGroupConfig,
-        config: &CircleConfig,
-        now_ms: u64,
-    ) -> Result<CircleCreationResult> {
-        let key_packages = parse_key_packages(&key_package_events)?;
-
-        let effects = self
-            .session
-            .create_group(key_packages, mls_config)
-            .await
-            .map_err(CircleError::from_session)?;
-        let group_id = effects.group_id.clone();
-
-        // The transport routing id comes from the engine's freshly-minted
-        // `marmot.transport.nostr.routing.v1` component (Rule 4: never the real
-        // MLS group id).
-        let (nostr_group_id, _) = self
-            .session
-            .group_routing(&group_id)
-            .await
-            .map_err(CircleError::from_session)?;
-
-        // Extract BEFORE persisting any storage row, so an extraction failure
-        // leaves storage untouched.
-        let taken = self.take_group_created(effects.effects).await;
-        // A founding Welcome no relay takes would found a circle its invitee
-        // never joins; the group is abandoned as any other that cannot go out.
-        let taken = taken.and_then(|welcomes| {
-            if self.session.welcomes_fit(&welcomes) {
-                Ok(welcomes)
-            } else {
-                Err(CircleError::CircleFull)
-            }
-        });
-        let welcomes = match taken {
-            Ok(welcomes) => welcomes,
-            Err(e) => {
-                self.abandon_founded_group(&group_id).await;
-                return Err(e);
-            }
-        };
-
-        // A founded group cannot be rolled back, so every failure from here on
-        // — a row that will not save, a Welcome that cannot be routed — abandons
-        // it locally, MLS state and circle rows, rather than leaving a ghost
-        // circle. Nothing has left the device yet.
-        let founded =
-            self.record_founded_circle(&group_id, nostr_group_id, config, members, welcomes);
-        let (circle, welcome_events, founding) = match founded {
-            Ok(founded) => founded,
-            Err(e) => {
-                self.abandon_founded_group(&group_id).await;
-                return Err(e);
-            }
-        };
-        let founding_welcomes = match self
-            .session
-            .record_founding_welcomes(&group_id, founding, now_ms)
-            .await
-        {
-            Ok(ids) => ids,
-            Err(e) => {
-                self.abandon_founded_group(&group_id).await;
-                return Err(CircleError::from_session(e));
-            }
-        };
-        // A founded group is canonical on return (MDK v0.10.4
-        // `PublishWork::FoundingGroupCreated`), so its invitees are co-members
-        // now; at v0.9.4 the create's confirm wrote them.
-        self.reconcile_member_directory_best_effort(DirectoryReconcile::Rewrite)
-            .await;
-
-        Ok(CircleCreationResult {
-            circle,
-            welcome_events,
-            founding_welcomes,
-        })
-    }
-
-    /// Saves a freshly founded circle's rows and routes its Welcomes: the part
-    /// of a create that can fail after the group exists.
-    fn record_founded_circle(
-        &self,
-        group_id: &GroupId,
-        nostr_group_id: [u8; 32],
-        config: &CircleConfig,
-        members: &[MemberKeyPackage],
-        welcomes: Vec<TransportMessage>,
-    ) -> Result<(Circle, Vec<GiftWrappedWelcome>, Vec<FoundingWelcome>)> {
-        let now = chrono::Utc::now().timestamp();
-        // The STORED circle, not the struct assembled here: `save_circle`
-        // sanitizes the display name, and this value is handed straight back to
-        // the caller for rendering.
-        let circle = self.storage.save_circle(&Circle {
-            mls_group_id: group_id.clone(),
-            nostr_group_id,
-            display_name: config.name.clone(),
-            circle_type: config.circle_type,
-            relays: config.relays.clone(),
-            created_at: now,
-            updated_at: now,
-        })?;
-        // Contamination ledger: this set is about to carry the circle's kind-445
-        // traffic and its commits, so it is permanently excluded from the
-        // profile pool. Recorded BEFORE the welcomes go out — over-recording is
-        // the safe direction; the ledger is append-only precisely because
-        // under-recording fails OPEN.
-        self.record_contaminated(&circle.relays, ContaminationSource::CircleRouting)?;
-        self.storage.save_membership(&CircleMembership {
-            mls_group_id: group_id.clone(),
-            status: MembershipStatus::Accepted,
-            inviter_pubkey: None,
-            invited_at: now,
-            responded_at: Some(now),
-        })?;
-        let (welcome_events, founding) = self.route_welcomes_with_cascade(members, welcomes)?;
-        Ok((circle, welcome_events, founding))
-    }
-
-    /// Forgets a group this device founded moments ago and nobody else knows
-    /// about: its MLS state through MDK's `forget_group_local`, and its circle
-    /// rows. Best-effort — each half logs its own failure code.
-    async fn abandon_founded_group(&self, group_id: &GroupId) {
-        if let Err(e) = self.session.forget_group_local(group_id).await {
-            log::warn!(
-                "abandoning a founded group: MLS forget failed: {}",
-                e.code()
-            );
-        }
-        if let Err(e) = self.storage.delete_circle(group_id) {
-            log::warn!(
-                "abandoning a founded group: circle-row cleanup failed (self-heals on logout wipe): {}",
-                e.code()
-            );
-        }
-    }
-
     /// Appends `relays` to the append-only contamination ledger.
     ///
     /// Called at every point a relay is handed location-plane traffic, so the
@@ -1011,94 +827,6 @@ impl CircleManager {
     fn record_contaminated(&self, relays: &[String], source: ContaminationSource) -> Result<()> {
         self.storage
             .record_contaminated_relays(relays, source, chrono::Utc::now().timestamp())
-    }
-
-    /// Routes engine-produced gift-wrapped Welcomes to their recipients' relays.
-    ///
-    /// The Dark Matter peeler owns the NIP-59 1059 crypto, so Haven no longer
-    /// wraps welcomes — it fans the engine's wrapped 1059s out to the
-    /// fail-closed delivery cascade. Each welcome is matched to its `members`
-    /// entry by the recipient pubkey carried in the 1059's `p` tag.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CircleError::Mls`] on a count/recipient mismatch, or
-    /// [`CircleError::MissingWelcomeRelays`] if a member has no advertised relay
-    /// and there is no sender fallback.
-    ///
-    /// # Contamination
-    ///
-    /// Each resolved `recipient_relays` set is appended to the contamination
-    /// ledger under [`ContaminationSource::Welcome`] before the welcomes are
-    /// handed back for dispatch. This is the one location-plane relay set Haven
-    /// persists NOWHERE else: the cascade resolves an invitee's relays from the
-    /// key-package event at send time, and the result is not written to
-    /// `circles` or `user_relays`. Without this write site those relays would be
-    /// invisible to the profile-pool exclusion — and unlike circle and user
-    /// relays they cannot be recovered later by
-    /// [`CircleStorage::refresh_contamination_ledger`], because there is nothing
-    /// on device to fold in.
-    ///
-    /// Recording happens on the success path only, and covers exactly the
-    /// welcomes returned to the caller for publication. An error aborts before
-    /// any welcome is dispatched, so nothing is recorded for a fan-out that
-    /// never happened.
-    fn route_welcomes_with_cascade(
-        &self,
-        members: &[MemberKeyPackage],
-        welcomes: Vec<TransportMessage>,
-    ) -> Result<(Vec<GiftWrappedWelcome>, Vec<FoundingWelcome>)> {
-        if welcomes.len() != members.len() {
-            return Err(CircleError::Mls(format!(
-                "Expected {} welcome(s), got {}",
-                members.len(),
-                welcomes.len()
-            )));
-        }
-
-        let mut welcome_events = Vec::with_capacity(welcomes.len());
-        let mut founding = Vec::with_capacity(welcomes.len());
-        for wt in welcomes {
-            let event = SessionManager::transport_message_to_event(&wt)
-                .map_err(CircleError::from_session)?;
-
-            let recipient_pubkey = welcome_recipient(&event).ok_or_else(|| {
-                CircleError::Mls("Welcome gift wrap missing recipient 'p' tag".to_string())
-            })?;
-
-            let member = members
-                .iter()
-                .find(|m| m.key_package_event.pubkey == recipient_pubkey)
-                .ok_or_else(|| {
-                    CircleError::Mls("No member matches welcome recipient".to_string())
-                })?;
-            let recipient_relays = welcome_route(member)?;
-            founding.push(FoundingWelcome {
-                message: wt,
-                recipient: recipient_pubkey.to_hex(),
-                relays: recipient_relays.clone(),
-                not_after: key_package_not_after(member),
-            });
-
-            welcome_events.push(GiftWrappedWelcome {
-                recipient_pubkey: recipient_pubkey.to_hex(),
-                recipient_relays,
-                event,
-            });
-        }
-
-        // The gap this write site closes: a Welcome delivery relay is recorded
-        // NOWHERE else on device, so this is its only chance to enter the
-        // ledger. Flattened to a bare URL set — which relay served WHICH
-        // invitee is co-membership metadata the ledger deliberately does not
-        // hold (the table has no circle/group column).
-        let welcome_relays: Vec<String> = welcome_events
-            .iter()
-            .flat_map(|w| w.recipient_relays.iter().cloned())
-            .collect();
-        self.record_contaminated(&welcome_relays, ContaminationSource::Welcome)?;
-
-        Ok((welcome_events, founding))
     }
 
     /// Retrieves a circle with its members.
@@ -1230,14 +958,16 @@ impl CircleManager {
     }
 
     /// Clears what Haven keeps for a disbanded circle that nothing can use
-    /// any more: its Welcome routes, the notes that a Welcome or a re-invite
-    /// is owed, and its location records. MDK's settle deleted its own
-    /// (records, queued changes, offers, `cgka-engine/src/disband.rs`
-    /// 557-604). Idempotent: run at every open and at each disband seen.
-    async fn reconcile_disbanded(&self, mls_group_id: &GroupId) {
-        let _ = self.storage.forget_welcome_routes(mls_group_id);
-        self.session.clear_owed_notes(mls_group_id);
-        self.session.end_location_records(mls_group_id).await;
+    /// any more: the notes that a Welcome or a re-invite is owed. MDK's
+    /// settle deleted its own (records, queued changes, offers,
+    /// `cgka-engine/src/disband.rs` 557-604), and a location's record never
+    /// outlives its send. Idempotent, and it reads nothing of the event: run
+    /// at each disband seen and for every circle whose stored record carries
+    /// the tombstone when a session opens.
+    pub(crate) fn reconcile_disbanded(&self, mls_group_id: &GroupId) {
+        let notes = self.host.notes();
+        notes.clear(mls_group_id, ChangeNote::WelcomeOwed);
+        notes.clear(mls_group_id, ChangeNote::ReinviteOwed);
     }
 
     /// Retrieves visible circles (excludes declined invitations).
@@ -1274,124 +1004,6 @@ impl CircleManager {
             .read_groups(|groups| plan_leave(groups, mls_group_id, self_pubkey))
     }
 
-    /// The group's current admin set plus `successor`.
-    async fn admins_with(
-        &self,
-        mls_group_id: &GroupId,
-        successor: &PublicKey,
-    ) -> Result<Vec<[u8; 32]>> {
-        let mut admins = self
-            .session
-            .admin_pubkeys(mls_group_id)
-            .await
-            .map_err(CircleError::from_session)?;
-        admins.push(successor.to_bytes());
-        Ok(admins)
-    }
-
-    /// [`Self::propose_admin_handoff`] in staging mode: the commit is staged
-    /// under its durable fanout and nothing is handed back to publish.
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::propose_admin_handoff`].
-    pub(crate) async fn propose_admin_handoff_staging(
-        &self,
-        mls_group_id: &GroupId,
-        successor: &PublicKey,
-        now_ms: u64,
-        still: Still<'_>,
-    ) -> Result<StagedChange> {
-        let admins = self.admins_with(mls_group_id, successor).await?;
-        self.admin_change(mls_group_id, &admins, now_ms, still)
-            .await
-    }
-
-    /// A change of `mls_group_id`'s admins to `admins`, staged under its
-    /// durable fanout — or answered as already made, with nothing staged,
-    /// when the circle has those admins.
-    async fn admin_change(
-        &self,
-        mls_group_id: &GroupId,
-        admins: &[[u8; 32]],
-        now_ms: u64,
-        still: Still<'_>,
-    ) -> Result<StagedChange> {
-        match self
-            .session
-            .change_admin_policy_staging(mls_group_id, admins, now_ms, still)
-            .await
-            .map_err(CircleError::from_session)?
-        {
-            Some(staged) => self.staged_change(mls_group_id, staged).await,
-            None => Ok(StagedChange {
-                commit: None,
-                also: Vec::new(),
-                welcomes: Vec::new(),
-                unrecorded: false,
-                already: true,
-            }),
-        }
-    }
-
-    /// What a staging-mode send left, as the change its caller asked for:
-    /// `mls_group_id`'s own commit record, or the engine's word that the
-    /// change is queued behind what the circle is still resolving.
-    ///
-    /// The locations the send drained are persisted ([`Self::note_send_drain`]).
-    /// Its publish work is NOT surfaced: a commit still in it is one the hold
-    /// could neither record nor roll back, which is staged, unsent, and undone
-    /// at the next hold that stages (`SessionManager::retry_unrecorded`);
-    /// handed to anything that sends it, it would go out with no record and
-    /// then be rolled back by that next hold after a relay may have taken it
-    /// (Security Rule 13).
-    async fn staged_change(&self, mls_group_id: &GroupId, staged: Staged) -> Result<StagedChange> {
-        let Staged {
-            effects,
-            fanouts,
-            welcomes,
-            proposals,
-            unrecorded,
-            waiting: _,
-            full,
-        } = staged;
-        self.note_send_drain(&effects.events).await;
-        let queued = effects
-            .queued
-            .iter()
-            .any(|intent| &intent.group_id == mls_group_id);
-        // The change is staged and could be neither recorded nor undone: it
-        // is not an error to report as "nothing was staged".
-        let unrecorded = unrecorded.contains(mls_group_id);
-        // A queued change's circle can still have a record in this batch: the
-        // eviction the engine staged ahead of it.
-        let (own, also): (Vec<FanoutId>, Vec<FanoutId>) = fanouts
-            .into_iter()
-            .partition(|id| !queued && id.group() == mls_group_id);
-        let mut own = own.into_iter();
-        let commit = own.next();
-        if commit.is_none() && !queued && full.contains(mls_group_id) {
-            return Err(CircleError::CircleFull);
-        }
-        if commit.is_none() && !queued && !unrecorded {
-            return Err(CircleError::Mls(
-                "operation produced no commit and queued nothing".to_string(),
-            ));
-        }
-        let welcomes = welcomes
-            .into_iter()
-            .find(|(id, _)| commit.as_ref() == Some(id))
-            .map(|(_, welcomes)| welcomes)
-            .unwrap_or_default();
-        Ok(StagedChange {
-            unrecorded: unrecorded && commit.is_none() && !queued,
-            commit,
-            also: also.into_iter().chain(own).chain(proposals).collect(),
-            welcomes,
-            already: false,
-        })
-    }
-
     /// The relay set an admin asked for, canonical, checked and recorded as
     /// carrying this device's group traffic.
     fn new_circle_relays(&self, new_relays: &[String]) -> Result<Vec<String>> {
@@ -1402,59 +1014,6 @@ impl CircleManager {
         // a set the engine would refuse.
         self.record_contaminated(&canonical, ContaminationSource::CircleRouting)?;
         Ok(canonical)
-    }
-
-    /// [`Self::update_circle_relays`] in staging mode. The commit's fanout is
-    /// frozen for the relays of the epoch it leaves, and the circle row follows
-    /// the engine's routing component once the commit is applied (the fold).
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::update_circle_relays`].
-    pub async fn update_circle_relays_staging(
-        &self,
-        mls_group_id: &GroupId,
-        new_relays: &[String],
-        now_ms: u64,
-    ) -> Result<StagedChange> {
-        let canonical = self.new_circle_relays(new_relays)?;
-        // The engine commits whatever it is handed: the list the circle
-        // already has would cost an epoch and change nothing. Not while a
-        // commit of this device's is pending: the applied list it would be
-        // compared with is not where the circle is going.
-        let (_, current) = self
-            .session
-            .group_routing(mls_group_id)
-            .await
-            .map_err(CircleError::from_session)?;
-        let normalized: Vec<Option<String>> = current
-            .iter()
-            .map(|relay| super::storage_relay_prefs::normalize_url(relay).ok())
-            .collect();
-        // An entry this device may not dial is not in the list it shows, and
-        // re-saving that list is how it is taken out of the component.
-        let refused_entry = normalized.iter().any(Option::is_none);
-        let mut current: Vec<String> = normalized.into_iter().flatten().collect();
-        current.sort();
-        current.dedup();
-        if !refused_entry
-            && current == canonical
-            && self.session.holds_no_own_commit(mls_group_id).await
-        {
-            return Ok(StagedChange {
-                commit: None,
-                also: Vec::new(),
-                welcomes: Vec::new(),
-                unrecorded: false,
-                already: true,
-            });
-        }
-        let staged = self
-            .session
-            .update_relays_staging(mls_group_id, canonical, now_ms)
-            .await
-            .map_err(CircleError::from_session)?;
-        self.staged_change(mls_group_id, staged).await
     }
 
     /// Re-derives the app-level circle row — its routing id and its
@@ -1487,11 +1046,12 @@ impl CircleManager {
     /// # Errors
     ///
     /// Returns an error if the engine or storage access fails.
+    // Awaited by the receive side's follow of a commit: the signature stays.
+    #[allow(clippy::unused_async)]
     async fn resync_circle_relays_from_mdk(&self, mls_group_id: &GroupId) -> Result<bool> {
         let (routing_id, named) = self
-            .session
-            .group_routing(mls_group_id)
-            .await
+            .host
+            .read_groups(|groups| groups.group_routing(mls_group_id))
             .map_err(CircleError::from_session)?;
 
         let Some(circle) = self.storage.get_circle(mls_group_id)? else {
@@ -1524,47 +1084,29 @@ impl CircleManager {
         } else {
             Ok(())
         };
-        if rotated {
-            match self
-                .other_circle_with_routing_id(&routing_id, mls_group_id, UnreadEpoch::Holds)
-                .await
-            {
-                // MDK has moved the id's route to this group, in memory and
-                // on disk, so the other circle's traffic no longer reaches
-                // it: both are held, and the row stays where it was.
-                Ok(Some(other)) => {
-                    self.session
-                        .note_routing_collision(&[mls_group_id, &other])
-                        .map_err(CircleError::from_session)?;
-                    log::warn!(
-                        "a circle's routing id moved onto one another circle holds; both \
-                         circles' sends are held"
-                    );
-                    return recorded.map(|()| false);
-                }
-                Ok(None) => {}
-                // MDK has moved the route already, and a store that cannot
-                // say whose the id was cannot name the circle it may have
-                // deafened: this one is held now, and that one from the next
-                // reconcile that reads the store (`hold_shared`).
-                Err(e) => {
-                    self.hold_unchecked(mls_group_id)?;
-                    log::warn!(
-                        "a circle's routing id moved and whether another circle holds it could \
-                         not be read; its sends are held"
-                    );
-                    return Err(e);
-                }
-            }
+        // The route install is what notes a collision, and holds both
+        // circles: the row of a circle it holds stays where it was, and so
+        // does one whose new id another row may hold.
+        if rotated
+            && (self
+                .host
+                .notes()
+                .stands(mls_group_id, ChangeNote::RoutingCollision)
+                != Some(false)
+                || !self
+                    .storage
+                    .routing_id_holders(&routing_id, mls_group_id)?
+                    .is_empty())
+        {
+            return recorded.map(|()| false);
         }
         recorded?;
         // The routing it leaves served every epoch before this one: kept, in
         // the move's own transaction, while those can still be fetched, so
         // their traffic is fetched again where it was sent.
         let epoch = self
-            .session
-            .epoch(mls_group_id)
-            .await
+            .host
+            .read_groups(|groups| groups.epoch(mls_group_id))
             .map_err(CircleError::from_session)?;
         let oldest_kept = epoch.saturating_sub(routing_retained_epochs());
         let prior = PriorRouting {
@@ -1579,14 +1121,12 @@ impl CircleManager {
         // late it was applied — or, when nothing it keeps says, from the
         // stream's cold start.
         let cursor_floor_ms = if rotated {
-            self.session
-                .oldest_kept_transport_secs(mls_group_id, oldest_kept)
-                .await
+            oldest_kept_transport_secs(self.host.store(), mls_group_id, oldest_kept)
                 .map(|secs| i64::try_from(secs).unwrap_or(i64::MAX).saturating_mul(1000))
         } else {
             None
         };
-        let mut moved = circle.clone();
+        let mut moved = circle;
         moved.relays = engine_relays;
         moved.nostr_group_id = routing_id;
         moved.updated_at = chrono::Utc::now().timestamp();
@@ -1814,49 +1354,6 @@ impl CircleManager {
         self.wake_routing_follow();
     }
 
-    /// A location sealed as a background burst seals one — a plane that
-    /// makes no commit — over a transport that takes no relay, its record
-    /// ended as a completed send ends it: how a test hands one member's fix
-    /// to another.
-    ///
-    /// # Errors
-    ///
-    /// The seal's own error; [`CircleError::EngineHeld`] when the location
-    /// was deferred.
-    #[cfg(any(test, feature = "test-utils"))]
-    pub async fn seal_location_for_test(
-        &self,
-        mls_group_id: &GroupId,
-        location: &LocationMessage,
-    ) -> Result<(Event, [u8; 32], Vec<String>)> {
-        use crate::relay::fanout::{scripted::Inert, LocationSeal, Publishing, WallClock};
-        let publishing: Publishing<'_, Inert> = Publishing {
-            fanout: &Inert,
-            publisher: &Inert,
-            clock: &WallClock,
-            deadline_ms: None,
-            mode: &DriveMode::FinishOnly,
-        };
-        match publishing
-            .seal_location(self, mls_group_id, location)
-            .await?
-            .seal
-        {
-            LocationSeal::Sealed {
-                event,
-                nostr_group_id,
-                relays,
-            } => {
-                let _ = self
-                    .session
-                    .end_location(&MessageId::new(event.id.as_bytes().to_vec()))
-                    .await;
-                Ok((*event, nostr_group_id, relays))
-            }
-            LocationSeal::Deferred(_) => Err(CircleError::EngineHeld),
-        }
-    }
-
     /// `event` taken in as the app's foreground poll takes one — the full
     /// mode, so what the engine stages is recorded — over a transport that
     /// takes no relay: every record stays pending. What the call folded.
@@ -1905,74 +1402,6 @@ impl CircleManager {
         Ok((replayed, accepting.sent()))
     }
 
-    /// A change made through the fanout driver in the full mode, every relay
-    /// accepting, and landed: the commit its relays were sent — what the
-    /// circle's other members take in — and what was published beside it
-    /// with no record (each invitee's Welcome). How a test makes a change.
-    ///
-    /// # Errors
-    ///
-    /// The change's own error; [`CircleError::EngineHeld`] when it did not
-    /// land.
-    #[cfg(any(test, feature = "test-utils"))]
-    async fn land_for_test<F>(&self, change: F) -> Result<(Event, Vec<Event>)>
-    where
-        F: AsyncFnOnce(
-            &crate::relay::fanout::Publishing<'_, crate::relay::fanout::scripted::Accepting>,
-        ) -> Result<crate::relay::fanout::EvolutionOutcome>,
-    {
-        use crate::relay::fanout::{scripted::Accepting, EvolutionStatus, Publishing, WallClock};
-        let accepting = Accepting::default();
-        let publishing = Publishing {
-            fanout: &accepting,
-            publisher: &accepting,
-            clock: &WallClock,
-            deadline_ms: None,
-            mode: &DriveMode::Full,
-        };
-        let outcome = change(&publishing).await?;
-        match accepting.sent().pop() {
-            Some(commit) if outcome.status == EvolutionStatus::Confirmed => {
-                Ok((commit, accepting.handed()))
-            }
-            _ => Err(CircleError::EngineHeld),
-        }
-    }
-
-    /// Every stored record driven in the full mode, every relay accepting:
-    /// what lands a change a test staged. The events relays were sent.
-    #[cfg(any(test, feature = "test-utils"))]
-    pub async fn land_staged_for_test(&self) -> Vec<Event> {
-        use crate::relay::fanout::{scripted::Accepting, Publishing, WallClock};
-        let accepting = Accepting::default();
-        let _ = Publishing {
-            fanout: &accepting,
-            publisher: &accepting,
-            clock: &WallClock,
-            deadline_ms: None,
-            mode: &DriveMode::Full,
-        }
-        .resume(self)
-        .await;
-        accepting.sent()
-    }
-
-    /// Every stored record driven in the full mode, every relay refusing:
-    /// what undoes a change a test staged.
-    #[cfg(any(test, feature = "test-utils"))]
-    pub async fn refuse_staged_for_test(&self) {
-        use crate::relay::fanout::{scripted::Refusing, Publishing, WallClock};
-        let _ = Publishing {
-            fanout: &Refusing,
-            publisher: &Refusing,
-            clock: &WallClock,
-            deadline_ms: None,
-            mode: &DriveMode::Full,
-        }
-        .resume(self)
-        .await;
-    }
-
     /// What the user is told first about `mls_group_id`
     /// (`Publishing::circle_recovery`), read by a caller in the foreground or
     /// not, as the bridge reads it.
@@ -2000,221 +1429,6 @@ impl CircleManager {
             mode: &mode,
         };
         publishing.circle_recovery(self, mls_group_id).await
-    }
-
-    /// [`Self::repair_rotation_for_test`] with every relay refusing.
-    ///
-    /// # Errors
-    ///
-    /// The repair's own error.
-    #[cfg(any(test, feature = "test-utils"))]
-    pub async fn repair_rotation_refused_for_test(
-        &self,
-        mls_group_id: &GroupId,
-        now_secs: u64,
-    ) -> Result<crate::relay::fanout::RepairOutcome> {
-        use crate::relay::fanout::{
-            scripted::{FixedClock, Refusing},
-            Publishing,
-        };
-        Publishing {
-            fanout: &Refusing,
-            publisher: &Refusing,
-            clock: &FixedClock(now_secs.saturating_mul(1_000)),
-            deadline_ms: None,
-            mode: &DriveMode::Full,
-        }
-        .repair_rotation(self, mls_group_id)
-        .await
-    }
-
-    /// The epoch-rotation repair through the fanout driver in the full
-    /// mode at `now_secs`, every relay accepting: what it answered, and the
-    /// commit its relays were sent when it rotated.
-    ///
-    /// # Errors
-    ///
-    /// The repair's own error.
-    #[cfg(any(test, feature = "test-utils"))]
-    pub async fn repair_rotation_for_test(
-        &self,
-        mls_group_id: &GroupId,
-        now_secs: u64,
-    ) -> Result<(crate::relay::fanout::RepairOutcome, Option<Event>)> {
-        use crate::relay::fanout::{
-            scripted::{Accepting, FixedClock},
-            Publishing,
-        };
-        let accepting = Accepting::default();
-        let publishing = Publishing {
-            fanout: &accepting,
-            publisher: &accepting,
-            clock: &FixedClock(now_secs.saturating_mul(1_000)),
-            deadline_ms: None,
-            mode: &DriveMode::Full,
-        };
-        let outcome = publishing.repair_rotation(self, mls_group_id).await?;
-        Ok((outcome, accepting.sent().pop()))
-    }
-
-    /// The product's full resume over a transport on which every relay
-    /// accepts and nothing is stored: what it sent under a record, in order.
-    /// How a test lands what a full drive makes — a joiner's post-join
-    /// self-update among it — without leaving it on any relay.
-    #[cfg(any(test, feature = "test-utils"))]
-    pub async fn resume_accepted_for_test(&self) -> Vec<Event> {
-        use crate::relay::fanout::{scripted::Accepting, Publishing, WallClock};
-        let accepting = Accepting::default();
-        let publishing = Publishing {
-            fanout: &accepting,
-            publisher: &accepting,
-            clock: &WallClock,
-            deadline_ms: None,
-            mode: &DriveMode::Full,
-        };
-        let _ = publishing.resume(self).await;
-        accepting.sent()
-    }
-
-    /// `members` invited ([`Self::land_for_test`]): the commit, and the
-    /// Welcomes.
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::land_for_test`].
-    #[cfg(any(test, feature = "test-utils"))]
-    pub async fn add_members_for_test(
-        &self,
-        mls_group_id: &GroupId,
-        members: &[MemberKeyPackage],
-    ) -> Result<(Event, Vec<Event>)> {
-        self.land_for_test(async |publishing| {
-            publishing.add_members(self, mls_group_id, members).await
-        })
-        .await
-    }
-
-    /// `member_pubkeys` removed ([`Self::land_for_test`]): the commit.
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::land_for_test`].
-    #[cfg(any(test, feature = "test-utils"))]
-    pub async fn remove_members_for_test(
-        &self,
-        mls_group_id: &GroupId,
-        member_pubkeys: &[String],
-    ) -> Result<Event> {
-        self.land_for_test(async |publishing| {
-            publishing
-                .remove_members(self, mls_group_id, member_pubkeys)
-                .await
-        })
-        .await
-        .map(|(commit, _)| commit)
-    }
-
-    /// The relay list replaced, under its record, and landed on every relay
-    /// accepting: the commit. A commit is made even for the list the circle
-    /// already has — what a test that moves an epoch needs; the driver's own
-    /// entry answers that list `AlreadySo`.
-    ///
-    /// # Errors
-    ///
-    /// The staging's own error; [`CircleError::EngineHeld`] when no record
-    /// was written or the commit did not land.
-    #[cfg(any(test, feature = "test-utils"))]
-    pub async fn update_relays_for_test(
-        &self,
-        mls_group_id: &GroupId,
-        relays: &[String],
-    ) -> Result<Event> {
-        let canonical = self.new_circle_relays(relays)?;
-        let canonical_relays = canonical.clone();
-        let now_ms = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0);
-        let staged = self
-            .session
-            .update_relays_staging(mls_group_id, canonical, now_ms)
-            .await
-            .map_err(CircleError::from_session)?;
-        let [id] = staged.fanouts.as_slice() else {
-            return Err(CircleError::EngineHeld);
-        };
-        let commit = self
-            .session
-            .fanout_probe_for_test(id)
-            .await
-            .map_err(CircleError::from_session)?
-            .ok_or(CircleError::EngineHeld)?;
-        let commit = <Event as nostr::JsonUtil>::from_json(&commit.payload)
-            .map_err(|_| CircleError::EngineHeld)?;
-        // A live plane beside the test may hold the record when this drive
-        // reaches it (`FanoutStatus::Busy`), or answer it first: the record
-        // is driven again once that plane lets go, and landed by whichever
-        // drive's answer applied the change — never two drives at once
-        // (Security Rule 13).
-        for _ in 0..8 {
-            if self
-                .land_staged_for_test()
-                .await
-                .iter()
-                .any(|sent| sent.id == commit.id)
-            {
-                return Ok(commit);
-            }
-            if self
-                .session
-                .fanout_probe_for_test(id)
-                .await
-                .map_err(CircleError::from_session)?
-                .is_none()
-            {
-                let applied = self
-                    .get_circle(mls_group_id)
-                    .await?
-                    .is_some_and(|circle| circle.circle.relays == canonical_relays);
-                return if applied {
-                    Ok(commit)
-                } else {
-                    Err(CircleError::EngineHeld)
-                };
-            }
-            crate::relay::fanout::fanout_row_let_go_for_test(id).await;
-        }
-        Err(CircleError::EngineHeld)
-    }
-
-    /// `successor` made an admin ([`Self::land_for_test`]): the commit.
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::land_for_test`].
-    #[cfg(any(test, feature = "test-utils"))]
-    pub async fn admin_handoff_for_test(
-        &self,
-        mls_group_id: &GroupId,
-        successor: &PublicKey,
-    ) -> Result<Event> {
-        self.land_for_test(async |publishing| {
-            publishing
-                .admin_handoff(self, mls_group_id, successor)
-                .await
-        })
-        .await
-        .map(|(commit, _)| commit)
-    }
-
-    /// The caller dropped from the admins ([`Self::land_for_test`]): the
-    /// commit.
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::land_for_test`].
-    #[cfg(any(test, feature = "test-utils"))]
-    pub async fn self_demote_for_test(&self, mls_group_id: &GroupId) -> Result<Event> {
-        self.land_for_test(async |publishing| publishing.self_demote(self, mls_group_id).await)
-            .await
-            .map(|(commit, _)| commit)
     }
 
     /// `event` taken in as the app's poll takes one in a plane that makes no
@@ -2298,283 +1512,7 @@ impl CircleManager {
             .expect("the routing history is dated");
     }
 
-    /// The group's current admin set without this device, refused when that
-    /// would leave it empty.
-    async fn admins_without_self(&self, mls_group_id: &GroupId) -> Result<Vec<[u8; 32]>> {
-        let self_id = self.session.self_id().await;
-        let admins: Vec<[u8; 32]> = self
-            .session
-            .admin_pubkeys(mls_group_id)
-            .await
-            .map_err(CircleError::from_session)?
-            .into_iter()
-            .filter(|admin| admin.as_slice() != self_id.as_slice())
-            .collect();
-        if admins.is_empty() {
-            return Err(CircleError::Mls(
-                "cannot demote the last admin — promote a successor first".to_string(),
-            ));
-        }
-        Ok(admins)
-    }
-
-    /// [`Self::propose_self_demote`] in staging mode.
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::propose_self_demote`].
-    pub(crate) async fn propose_self_demote_staging(
-        &self,
-        mls_group_id: &GroupId,
-        now_ms: u64,
-        still: Still<'_>,
-    ) -> Result<StagedChange> {
-        let admins = self.admins_without_self(mls_group_id).await?;
-        self.admin_change(mls_group_id, &admins, now_ms, still)
-            .await
-    }
-
     // ==================== Epoch-rotation repair (C4) ========================
-
-    /// Every gate [`Self::repair_epoch_rotation_staging`] reads before it asks
-    /// the engine for the self-update.
-    async fn rotation_preflight(
-        &self,
-        mls_group_id: &GroupId,
-        now_secs: u64,
-    ) -> Result<RotationPreflight> {
-        // Storage errors reach the FFI boundary as prose, and a rusqlite message
-        // can quote the failing statement — which on these two tables carries
-        // the circle's `nostr_group_id` as hex. Every other fallible call in
-        // this function is redacted; these two were the gap.
-        let circle = self
-            .storage
-            .get_circle(mls_group_id)
-            .map_err(|e| redact_storage_error(&e))?
-            .ok_or_else(|| CircleError::NotFound("Circle not found: <redacted>".to_string()))?;
-
-        let rotation_state = self
-            .storage
-            .circle_rotation_state(&circle.nostr_group_id)
-            .map_err(|e| redact_storage_error(&e))?;
-        // Fail CLOSED: a store this device cannot read is not evidence that
-        // nobody is about to commit, and a rotation raced against a peer's
-        // auto-commit is exactly the same-epoch sibling the engine's in-memory
-        // `committed_from` cannot reconcile across a restart (M11 §H2).
-        let pending_proposal = match self.session.has_pending_proposal(mls_group_id).await {
-            Ok(pending) => pending,
-            Err(e) => {
-                log::warn!(
-                    "epoch-rotation repair: reading the proposal window failed; \
-                     declining the repair: {}",
-                    e.code()
-                );
-                true
-            }
-        };
-
-        let decision = rotation_decision(&RotationInputs {
-            // The transient non-`Stable` states are refused by the send itself,
-            // read under its own session lock, and arrive as the typed
-            // rejection below.
-            group_is_unrecoverable: self
-                .session
-                .unrecoverable(mls_group_id)
-                .await
-                .unwrap_or(true),
-            last_epoch_change_at: secs_from_ms(rotation_state.last_epoch_change_seen_at_ms),
-            last_rotation_at: secs_from_ms(rotation_state.last_rotation_at_ms),
-            last_inbound_event_at: secs_from_ms(rotation_state.last_inbound_event_at_ms),
-            pending_proposal,
-            now: now_secs,
-        });
-        if let RotationDecision::Skip(reason) = decision {
-            return Ok(RotationPreflight::Skip(reason));
-        }
-
-        // The send gate, checked BEFORE the intent exists. `do_send` does not
-        // reject a send it cannot perform — it QUEUES it, durably, and the queue
-        // drains later into a real commit with none of the gates above
-        // re-evaluated and no rate limit charged. Queued intent ids are not
-        // deduplicated either, so without this every Repair tap on a stalled
-        // circle would bank another epoch bump, all landing in a burst the
-        // moment the circle unblocks. Asking the gate first means the intent is
-        // never issued at all.
-        if self.session.send_gated(mls_group_id).await {
-            return Ok(RotationPreflight::Gated);
-        }
-        Ok(RotationPreflight::Go {
-            nostr_group_id: circle.nostr_group_id,
-        })
-    }
-
-    /// The epoch-rotation repair in staging mode: a self-update of this
-    /// device's leaf ([`SessionManager::repair_self_update_staging`]), staged
-    /// under its durable fanout; its 24-hour rate limit is spent when the
-    /// fanout driver's confirm applies it, in this session
-    /// ([`Self::confirm_fanout`]). Any member may make it.
-    ///
-    /// # Errors
-    ///
-    /// A redacted storage or engine error; nothing was staged.
-    pub(crate) async fn repair_epoch_rotation_staging(
-        &self,
-        mls_group_id: &GroupId,
-        now_secs: u64,
-        now_ms: u64,
-        still: Still<'_>,
-    ) -> Result<StagedRepair> {
-        let nostr_group_id = match self.rotation_preflight(mls_group_id, now_secs).await? {
-            RotationPreflight::Skip(reason) => return Ok(StagedRepair::Skipped(reason)),
-            RotationPreflight::Gated => {
-                let (handed_back, recorded) = self
-                    .repair_deferred_send_staging(mls_group_id, now_secs, now_ms, still)
-                    .await;
-                return Ok(StagedRepair::Deferred {
-                    recorded,
-                    handed_back,
-                });
-            }
-            RotationPreflight::Go { nostr_group_id } => nostr_group_id,
-        };
-        let staged = match self
-            .session
-            .repair_self_update_staging(mls_group_id, now_ms, still)
-            .await
-        {
-            Ok(staged) => staged,
-            Err(crate::nostr::NostrError::EpochNotStable) => {
-                return Ok(StagedRepair::Skipped(SkipReason::EpochNotStable));
-            }
-            Err(crate::nostr::NostrError::EpochUnrecoverable) => {
-                return Ok(StagedRepair::Skipped(SkipReason::EpochUnrecoverable));
-            }
-            Err(e) => return Err(CircleError::from_session(e)),
-        };
-        // Gate 7: the engine queued the self-update instead of staging it,
-        // and the hold that queued it retired it. What the hold left besides
-        // is folded as a staging hold's batch is: a commit still in it stays
-        // staged and unsent ([`Self::staged_change`]), and the deferral is
-        // repaired.
-        if staged
-            .effects
-            .queued
-            .iter()
-            .any(|queued| &queued.group_id == mls_group_id)
-        {
-            let staged_here = staged.fanouts.iter().any(|id| id.group() == mls_group_id);
-            let mut recorded = staged.fanouts;
-            recorded.extend(staged.proposals);
-            let (mut handed_back, more) =
-                self.fold_staged(staged.effects, false, now_ms, still).await;
-            recorded.extend(more);
-            // A commit this hold recorded in the circle is what queued the
-            // self-update: nothing is stuck, and there is nothing to repair.
-            if !staged_here {
-                let (repaired, more) = self
-                    .repair_deferred_send_staging(mls_group_id, now_secs, now_ms, still)
-                    .await;
-                handed_back.results.extend(repaired.results);
-                handed_back.proposals.extend(repaired.proposals);
-                recorded.extend(more);
-            }
-            return Ok(StagedRepair::Deferred {
-                recorded,
-                handed_back,
-            });
-        }
-        let change = self.staged_change(mls_group_id, staged).await?;
-        if let Some(commit) = &change.commit {
-            self.rotation_fanouts
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(commit.message().clone(), nostr_group_id);
-        }
-        Ok(StagedRepair::Rotated(change))
-    }
-
-    /// The post-join self-update MDK's obligation owes for `mls_group_id`
-    /// ([`SessionManager::post_join_self_update_staging`]), with none of the
-    /// repair's gates and no rate limit charged: the caller has read the
-    /// circle due ([`SessionManager::post_join_due`]). Made only by a full
-    /// drive (`Publishing::resume`).
-    pub(crate) async fn post_join_self_update_staging(
-        &self,
-        mls_group_id: &GroupId,
-        now_ms: u64,
-        still: Still<'_>,
-    ) -> StagedPostJoin {
-        // Not stable, terminal or failed: the obligation stays open, and a
-        // later drive makes it.
-        let Ok(staged) = self
-            .session
-            .post_join_self_update_staging(mls_group_id, now_ms, still)
-            .await
-        else {
-            return StagedPostJoin::NotMade(Vec::new(), DecryptedIngest::default());
-        };
-        if staged
-            .effects
-            .queued
-            .iter()
-            .any(|queued| &queued.group_id == mls_group_id)
-        {
-            let mut recorded = staged.fanouts;
-            recorded.extend(staged.proposals);
-            let (handed_back, more) = self.fold_staged(staged.effects, false, now_ms, still).await;
-            recorded.extend(more);
-            return StagedPostJoin::NotMade(recorded, handed_back);
-        }
-        self.staged_change(mls_group_id, staged).await.map_or_else(
-            |_| StagedPostJoin::NotMade(Vec::new(), DecryptedIngest::default()),
-            StagedPostJoin::Made,
-        )
-    }
-
-    /// Final step of every non-abandoning leave: returns a `SelfRemove` proposal
-    /// event so peers can advance past the caller.
-    ///
-    /// A bare proposal has no `PendingStateRef` — a remaining member commits it
-    /// later (RFC 9420 §12.1.2). The caller publishes the returned event, then
-    /// calls [`Self::complete_leave`]; there is nothing to confirm. `None` when
-    /// this epoch's proposal already exists: the leave stands, nothing new is
-    /// published, and the caller proceeds exactly as after a publish.
-    ///
-    /// The leave intent is written FIRST, before the engine is asked for
-    /// anything: from that instant no location of the circle is sealed or
-    /// sent, on any plane ([`CircleError::LeaveInProgress`]). It ends with the
-    /// circle, or when the engine refuses the leave for good.
-    ///
-    /// # Errors
-    ///
-    /// Returns the store's error when the intent cannot be written — nothing
-    /// was asked of the engine — and an error if the engine rejects the
-    /// leave: [`CircleError::AdminSelfDemoteRequired`] and
-    /// [`CircleError::NotFound`] end the intent; any other leaves it
-    /// standing.
-    pub async fn propose_leave(&self, mls_group_id: &GroupId) -> Result<Option<Event>> {
-        self.storage
-            .mark_leave_intent(mls_group_id, i64::try_from(now_secs()).unwrap_or(i64::MAX))?;
-        let effects = match self.session.leave_group(mls_group_id).await {
-            Ok(effects) => effects,
-            Err(e) => return Err(self.refused_leave(mls_group_id, e)),
-        };
-        match effects {
-            // Queued behind what the engine staged first: the leave stands,
-            // and the engine's drain mints its proposal later.
-            Some(effects)
-                if effects
-                    .queued
-                    .iter()
-                    .any(|queued| &queued.group_id == mls_group_id) =>
-            {
-                self.note_send_drain(&effects.events).await;
-                Ok(None)
-            }
-            Some(effects) => Ok(Some(self.take_proposal(effects).await?)),
-            None => Ok(None),
-        }
-    }
 
     /// When this device asked to leave `mls_group_id`, unix seconds on the
     /// clock that asked ([`CircleStorage::mark_leave_intent`]).
@@ -2584,228 +1522,6 @@ impl CircleManager {
     /// Returns the store's error.
     pub fn leave_intent_at(&self, mls_group_id: &GroupId) -> Result<Option<i64>> {
         self.storage.leave_intent_at(mls_group_id)
-    }
-
-    /// Records that this device asks to leave `mls_group_id` at `at_secs` —
-    /// keeping an earlier instant unless `renewed` — from here no location of
-    /// the circle is sealed or sent.
-    ///
-    /// # Errors
-    ///
-    /// Returns the store's error; nothing was marked.
-    pub(crate) fn mark_leave_intent(
-        &self,
-        mls_group_id: &GroupId,
-        at_secs: i64,
-        renewed: bool,
-    ) -> Result<()> {
-        if renewed {
-            self.storage.renew_leave_intent(mls_group_id, at_secs)
-        } else {
-            self.storage.mark_leave_intent(mls_group_id, at_secs)
-        }
-    }
-
-    /// The engine's refusal of a leave, at the circle boundary. The two no
-    /// retry changes — an admin who must demote first, a circle the engine
-    /// does not hold — end the intent, and the circle shares again; any
-    /// other leaves it standing, sharing off, for the next attempt.
-    fn refused_leave(&self, mls_group_id: &GroupId, e: crate::nostr::NostrError) -> CircleError {
-        let permanent = matches!(
-            e,
-            crate::nostr::NostrError::AdminSelfDemoteRequired
-                | crate::nostr::NostrError::GroupNotFound(_)
-        );
-        if permanent {
-            if let Err(cleared) = self.storage.clear_leave_intent(mls_group_id) {
-                log::warn!(
-                    "a refused leave's intent was not cleared; the circle stays held: {}",
-                    cleared.code()
-                );
-            }
-        }
-        match e {
-            crate::nostr::NostrError::GroupNotFound(_) => {
-                CircleError::NotFound("Circle not found: <redacted>".to_string())
-            }
-            other => CircleError::from(other),
-        }
-    }
-
-    /// [`Self::propose_leave`]'s engine step in staging mode, for
-    /// [`Publishing::resume_leave`](crate::relay::fanout::Publishing::resume_leave):
-    /// the proposal's durable fanout is written in the hold that minted it,
-    /// with whatever else that hold staged. The intent is the caller's.
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::refused_leave`], and [`CircleError::EngineHeld`].
-    pub(crate) async fn propose_leave_staging(
-        &self,
-        mls_group_id: &GroupId,
-        now_ms: u64,
-        still: Still<'_>,
-    ) -> Result<LeaveStep> {
-        let staged = match self
-            .session
-            .leave_group_staging(mls_group_id, now_ms, still)
-            .await
-        {
-            Ok(Some(staged)) => staged,
-            // Proposed only where it is recorded: a proposal the engine holds
-            // that no record stands or stood for was never sent by this device.
-            Ok(None) if self.leave_recorded(mls_group_id).await => {
-                return Ok(LeaveStep::AlreadyProposed)
-            }
-            Ok(None) => return Ok(LeaveStep::Unrecorded(Vec::new())),
-            Err(crate::nostr::NostrError::EpochNotStable) => {
-                return Ok(LeaveStep::AwaitsStable(Vec::new()))
-            }
-            Err(crate::nostr::NostrError::EngineHeld) => return Err(CircleError::EngineHeld),
-            // The driver plans again with the intent kept: the engine's own
-            // preflight may have made this device an admin since its plan.
-            Err(crate::nostr::NostrError::AdminSelfDemoteRequired) => {
-                return Err(CircleError::AdminSelfDemoteRequired)
-            }
-            Err(e) => return Err(self.refused_leave(mls_group_id, e)),
-        };
-        self.note_send_drain(&staged.effects.events).await;
-        let rows = staged.fanouts.into_iter().chain(staged.proposals).collect();
-        if staged
-            .effects
-            .queued
-            .iter()
-            .any(|intent| &intent.group_id == mls_group_id)
-        {
-            return Ok(LeaveStep::AwaitsStable(rows));
-        }
-        if self.leave_recorded(mls_group_id).await {
-            Ok(LeaveStep::Recorded(rows))
-        } else {
-            Ok(LeaveStep::Unrecorded(rows))
-        }
-    }
-
-    /// Whether the leave proposal the engine minted for `mls_group_id` in its
-    /// latest proposing epoch was recorded: a record of that epoch's proposal
-    /// stands and is not spent — and then this is noted
-    /// ([`CircleStorage::mark_leave_recorded`]) — or one did and a relay's
-    /// acknowledgement ended it, as the note says. An earlier epoch's record
-    /// says nothing of this one's, and what cannot be read is no record.
-    async fn leave_recorded(&self, mls_group_id: &GroupId) -> bool {
-        let Some(minted) = self.session.leave_proposed_epoch(mls_group_id) else {
-            return false;
-        };
-        if self
-            .session
-            .proposal_recorded_at(mls_group_id, minted)
-            .await
-        {
-            // Written after the record, so a crash between them understates
-            // the leave and never overstates it; a mark that cannot be
-            // written does the same.
-            let _ = self.storage.mark_leave_recorded(mls_group_id, minted);
-            return true;
-        }
-        self.storage
-            .leave_recorded_epoch(mls_group_id)
-            .is_ok_and(|marked| marked == Some(minted))
-    }
-
-    /// Finalizes a leave: the circle's MLS state is forgotten
-    /// ([`Self::forget_left_group`]), then its local row removed. Safe for the
-    /// `OrphanLocalOnly` plan, and after a process that died between the two:
-    /// a group the engine no longer holds has nothing to forget.
-    ///
-    /// Reconciles the member directory afterwards, in the ORDINARY (`Rewrite`)
-    /// mode. `delete_circle` deliberately does not cascade to the directory, so
-    /// without this the circle's co-members would keep `is_current = 1` and the
-    /// never-purge sentinel for ever: not merely past retention but *unable to
-    /// expire*, still rendered under "Members of your circles" — a claim about
-    /// a member list that no longer exists on this device. Demotion, never
-    /// deletion, is the point (plan §5.5's trap): this is also the finalizer of
-    /// a VOLUNTARY leave, and the person the user just left a circle with is
-    /// exactly the contact requirement R5 exists to keep for three days.
-    ///
-    /// `now_unix_secs` is the clock that retention deadline is computed against;
-    /// it is a parameter so the outcome is pinned to a value rather than to when
-    /// the test happens to run.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the engine refuses the forget or the circle-row
-    /// deletion fails; the row is then kept, and so is the leave's intent,
-    /// which the next attempt carries on. The directory refresh is
-    /// best-effort and never fails the leave.
-    pub async fn complete_leave(&self, mls_group_id: &GroupId, now_unix_secs: i64) -> Result<()> {
-        let kept = self.forget_left_group(mls_group_id).await?;
-        let _existed = self.storage.delete_left_circle(mls_group_id, kept)?;
-        // Every routing id the circle held is now no one's: the session's
-        // follow stops listening for each.
-        self.wake_routing_follow();
-        // A left circle's locations go unsent; its leave proposals are read
-        // as spent and send nothing (`SessionManager::proposal_is_spent`).
-        self.session.end_location_records(mls_group_id).await;
-        self.reconcile_member_directory_at(DirectoryReconcile::Rewrite, now_unix_secs)
-            .await;
-        Ok(())
-    }
-
-    /// Abandons a circle where the caller is the sole remaining member.
-    ///
-    /// Same local-teardown semantics as [`Self::complete_leave`] (no relay
-    /// publish — there is no one to receive a `SelfRemove`).
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the circle-row deletion fails.
-    pub async fn abandon_circle_local_only(
-        &self,
-        mls_group_id: &GroupId,
-        now_unix_secs: i64,
-    ) -> Result<()> {
-        self.complete_leave(mls_group_id, now_unix_secs).await
-    }
-
-    /// Forgets the MLS state of `mls_group_id`, whose circle has ended,
-    /// through MDK's `forget_group_local` (Security Rule 5). Kept instead,
-    /// and asked about again ([`Self::forget_left_groups`]), when:
-    ///
-    /// * it was disbanded — the forget would delete the tombstone that keeps
-    ///   it from being joined again (`app-components/group-lifecycle-v1.md`
-    ///   29-32; MDK `storage-sqlite/src/account_projection.rs` 1510-1516);
-    /// * the engine cannot say where it stands;
-    /// * an invitation from one of its members may be held unanswered: the
-    ///   forget makes MDK refuse every Welcome written before it
-    ///   (`cgka-engine/src/group_lifecycle.rs` 1152-1157), so a re-invite
-    ///   made before this device saw its removal could never join. Its old
-    ///   epochs' keys stay on the device until that invitation is answered.
-    ///
-    /// Returns whether the group was kept; a kept group stays on the
-    /// circle store's list of left groups still to forget
-    /// (`CircleStorage::left_groups`), which every later ask reads.
-    ///
-    /// # Errors
-    ///
-    /// The engine's refusal of the forget: nothing was deleted.
-    async fn forget_left_group(&self, mls_group_id: &GroupId) -> Result<bool> {
-        let forgets = match self.session.left_group(mls_group_id).await {
-            LeftGroup::Held(members) => !self.reinvite_may_be_held(&members),
-            LeftGroup::Unread => false,
-            LeftGroup::Gone | LeftGroup::Disbanded => {
-                let _ = self.storage.clear_left_group(mls_group_id);
-                return Ok(false);
-            }
-        };
-        if !forgets {
-            return Ok(true);
-        }
-        self.session
-            .forget_group_local(mls_group_id)
-            .await
-            .map_err(CircleError::from_session)?;
-        let _ = self.storage.clear_left_group(mls_group_id);
-        Ok(false)
     }
 
     /// Whether an invitation from one of `members` may be held unanswered.
@@ -2822,50 +1538,6 @@ impl CircleManager {
                 members.iter().any(|member| member.as_slice() == inviter)
             })
         })
-    }
-
-    /// Asks again about every ended circle whose MLS state was kept
-    /// ([`Self::forget_left_group`]): it is forgotten once nothing keeps it,
-    /// and let go of once its circle has a row again — it was joined anew.
-    /// A forget that fails is asked about again at the next call.
-    pub(crate) async fn forget_left_groups(&self) {
-        let Ok(kept) = self.storage.left_groups() else {
-            return;
-        };
-        for group_id in kept {
-            match self.storage.get_circle(&group_id) {
-                Ok(Some(_)) => {
-                    let _ = self.storage.clear_left_group(&group_id);
-                }
-                Ok(None) => {
-                    let _ = self.forget_left_group(&group_id).await;
-                }
-                Err(_) => {}
-            }
-        }
-    }
-
-    /// Forgets, as [`Self::forget_left_groups`] does, every group this
-    /// session held at its open that no circle row names and no consented
-    /// join is still owed for: a create, a join or a leave that a process
-    /// died in the middle of left MLS state nothing on the device would ever
-    /// end. A group made after the open is never a candidate, and anything
-    /// that cannot be read keeps the group.
-    async fn sweep_orphaned_groups(&self) {
-        let Some(at_open) = self.session.groups_at_open().map(<[GroupId]>::to_vec) else {
-            return;
-        };
-        let Some(owed) = self.session.owed_joins().await else {
-            return;
-        };
-        for group_id in at_open {
-            if !owed.iter().any(|join| join.group_id == group_id)
-                && matches!(self.storage.get_circle(&group_id), Ok(None))
-            {
-                let _ = self.storage.mark_left_group(&group_id);
-            }
-        }
-        self.forget_left_groups().await;
     }
 
     /// Whether as many invitations as were held when this process opened are
@@ -2890,401 +1562,6 @@ impl CircleManager {
     }
 
     // ==================== Publish-before-apply (Rule 13) ====================
-
-    /// The fanout driver's confirm: at least one relay acknowledged the
-    /// commit `fanout` holds. Folds what the engine hands back.
-    ///
-    /// An error in what it returns is NEVER a reason to roll back: the merge
-    /// may have happened, and the stored row says whether it did.
-    pub(crate) async fn confirm_fanout(
-        &self,
-        fanout: &mut StoredFanout,
-        now_ms: u64,
-        mode: DriveMode,
-        still: Still<'_>,
-    ) -> Option<FanoutResolution> {
-        let settlement = self
-            .session
-            .confirm_fanout(fanout, now_ms, mode, still)
-            .await?;
-        // The row says whether the commit was applied, never the call's
-        // result. A repair rotation spends its circle's rate limit here.
-        if fanout.applied() {
-            if let Some(nostr_group_id) =
-                self.take_rotation_fanout(fanout.as_mdk_fanout().message_id())
-            {
-                let now_ms = chrono::Utc::now().timestamp_millis();
-                if let Err(e) = self
-                    .storage
-                    .note_rotation_confirmed(&nostr_group_id, now_ms)
-                {
-                    log::warn!(
-                        "epoch-rotation repair: recording the rate limit failed; the circle may \
-                         accept another repair sooner than intended: {}",
-                        e.code()
-                    );
-                }
-            }
-        }
-        Some(self.settle_fanout(settlement, now_ms, still).await)
-    }
-
-    /// Removes and returns the circle bound to a repair rotation's fanout.
-    fn take_rotation_fanout(&self, commit: &MessageId) -> Option<[u8; 32]> {
-        self.rotation_fanouts
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(commit)
-    }
-
-    /// Finishes a confirm the engine stored and did not complete
-    /// ([`SessionManager::finish_confirmed_fanout`]).
-    pub(crate) async fn finish_confirmed_fanout(
-        &self,
-        pending: PendingStateRef,
-        now_ms: u64,
-        still: Still<'_>,
-    ) -> FanoutResolution {
-        let settlement = self
-            .session
-            .finish_confirmed_fanout(pending, now_ms, still.decided())
-            .await;
-        self.settle_fanout(settlement, now_ms, still).await
-    }
-
-    /// The fanout driver's rollback: every relay proved it did not take the
-    /// commit `fanout` holds and none was ever possibly exposed.
-    pub(crate) async fn roll_back_fanout(
-        &self,
-        fanout: &mut StoredFanout,
-        now_ms: u64,
-        still: Still<'_>,
-    ) -> Option<FanoutResolution> {
-        let settlement = self.session.roll_back_fanout(fanout, now_ms, still).await?;
-        // A rolled-back rotation spent nothing.
-        if fanout.rolled_back() {
-            let _ = self.take_rotation_fanout(fanout.as_mdk_fanout().message_id());
-        }
-        Some(self.settle_fanout(settlement, now_ms, still).await)
-    }
-
-    /// Folds what a fanout resolution handed back.
-    ///
-    /// The engine call behind it ran in staging mode, so the batch carries no
-    /// commit: each one already has its row, written in the hold that made
-    /// the call — after a failed call too — and comes back as a handle. So do
-    /// the fold's own advances ([`SessionManager::advance_for_drive`]): the
-    /// next eviction of a cascade, a change the user had queued and a leave
-    /// proposed again are each recorded in the hold that released them, and
-    /// their handles join [`FanoutResolution::staged`] for the same drive.
-    ///
-    /// A failed call's error comes back BESIDE what it left, never instead
-    /// of it: the fold's products and the staged handles are the only way
-    /// their owner learns of them.
-    ///
-    /// While a rolled-back commit's own row is still stored as sent, this
-    /// fold persists the batch and advances nothing: a convergence pass
-    /// would merge that commit (T-ROLLBACK-RESURRECT).
-    ///
-    /// In [`DriveMode::FinishOnly`] the fold's advances are inputs-only
-    /// ([`Disposition::Settle`]): what the confirm replayed is applied and
-    /// stored, and nothing new is made. In the full mode each of them asks
-    /// `still` again with the engine held, and is inputs-only once the mode
-    /// the resolution was decided in has ended.
-    async fn settle_fanout(
-        &self,
-        settlement: FanoutSettlement,
-        now_ms: u64,
-        still: Still<'_>,
-    ) -> FanoutResolution {
-        let FanoutSettlement {
-            staged,
-            error,
-            unretired,
-        } = settlement;
-        let Staged {
-            effects,
-            mut fanouts,
-            proposals,
-            ..
-        } = staged;
-        fanouts.extend(proposals);
-        let disposition = Disposition::recording(now_ms, still);
-        if let Some(e) = error {
-            // Whatever the failed call had already emitted is folded, and the
-            // original error stands.
-            let replayed = if effects.is_empty() {
-                DecryptedIngest::default()
-            } else {
-                let (replayed, _, recorded) = self
-                    .fold_resolved_publish_advancing(
-                        effects,
-                        BatchOrigin::Drained,
-                        !unretired,
-                        disposition,
-                    )
-                    .await;
-                fanouts.extend(recorded);
-                replayed
-            };
-            return FanoutResolution {
-                replayed,
-                staged: fanouts,
-                error: Some(CircleError::from_session(e)),
-            };
-        }
-        let mode = self.publish_outcome_verdict(&effects.events);
-        let (replayed, drained, recorded) = self
-            .fold_resolved_publish_advancing(
-                effects,
-                BatchOrigin::TopLevel,
-                !unretired,
-                disposition,
-            )
-            .await;
-        fanouts.extend(recorded);
-        let mode = drained.map_or(mode, |drained| mode.max(drained));
-        self.reconcile_member_directory_best_effort(mode).await;
-        FanoutResolution {
-            replayed,
-            staged: fanouts,
-            error: None,
-        }
-    }
-
-    /// [`Self::fold_resolved_publish`]; with `advance` off, the batch is
-    /// persisted and disposed of and no group is advanced. `disposition`
-    /// says what becomes of what the fold's own advances release; the
-    /// handles of whatever they recorded come back third.
-    async fn fold_resolved_publish_advancing(
-        &self,
-        seed: SessionEffects,
-        origin: BatchOrigin,
-        advance: bool,
-        disposition: Disposition<'_>,
-    ) -> (DecryptedIngest, Option<DirectoryReconcile>, Vec<FanoutId>) {
-        // MDK reports a replayed input's quiescence hold only as a deadline,
-        // so the groups the resolution touched are asked for one at the end.
-        let mut seed_groups = SessionManager::groups_of(&seed.events);
-        let mut worklist = std::collections::VecDeque::from([(seed, origin)]);
-        let mut convergence: Vec<GroupId> = Vec::new();
-        let mut out = DecryptedIngest::default();
-        let mut staged: Vec<FanoutId> = Vec::new();
-        let mut verdict: Option<DirectoryReconcile> = None;
-        let mut ticks_left = crate::relay::retick::MAX_CONVERGENCE_RETICKS;
-        let mut batches = 0_usize;
-        // Whether a re-advance has already run in this call, and how long the
-        // next one waits for the engine's nearest deadline.
-        let (mut advanced, mut capped) = (false, false);
-        let mut wait = std::time::Duration::ZERO;
-
-        loop {
-            while let Some((effects, origin)) = worklist.pop_front() {
-                batches += 1;
-                // The cap stops the fold GENERATING work — no further advance,
-                // no further re-tick — and stops nothing else. A batch the
-                // engine has already handed back is still folded here, because
-                // dropping one is precisely the loss this fold exists to
-                // prevent: its replayed locations are delivered at most once
-                // (their rows are written `Processed` as they are pushed), and
-                // its staged commits carry live refs that nothing but
-                // `dispose_publish_work` records an obligation for.
-                //
-                // The drain still terminates. The only batch a disposal can
-                // release is a rollback's, each rollback resolves a ref
-                // `resolved` will not hand out twice, and the eviction MDK
-                // re-arms after a rollback is held until the epoch moves.
-                if batches > MAX_FOLD_BATCHES {
-                    capped = true;
-                }
-
-                out.results
-                    .extend(self.fold_resolved_batch(&effects.events).await);
-                match origin {
-                    BatchOrigin::TopLevel => {
-                        self.note_inbound_arrival_for_message_received(&effects.events);
-                    }
-                    BatchOrigin::Drained => self.note_inbound_group_events(&effects.events),
-                }
-                verdict = verdict.max(self.directory_verdict_for_events(&effects.events));
-
-                for group_id in SessionManager::groups_owing_advance(&effects) {
-                    // A held eviction would only spin (`eviction_retick_held`).
-                    if !convergence.contains(&group_id)
-                        && !self.session.eviction_retick_held(&group_id).await
-                    {
-                        convergence.push(group_id);
-                    }
-                }
-
-                for item in effects.publish {
-                    self.dispose_publish_work(item, &mut out).await;
-                }
-            }
-
-            if advance && !advanced && convergence.is_empty() {
-                let (owing, after) = crate::relay::retick::next_receive_retick(
-                    &self.session,
-                    &std::mem::take(&mut seed_groups),
-                    Vec::new(),
-                )
-                .await;
-                if !owing.is_empty() {
-                    convergence = owing;
-                    wait = after;
-                    // The deadline is paid before this first advance: nothing
-                    // is due until it passes.
-                    advanced = true;
-                }
-            }
-            if !advance || capped || convergence.is_empty() || ticks_left == 0 {
-                break;
-            }
-            // A group the engine still owes a deadline after the round that
-            // advanced it — a convergence pass closing, a due `SelfRemove`
-            // auto-commit — is re-advanced once that deadline falls due, which
-            // the engine reads off a real clock. The wait is paid once per
-            // re-advance, never before the first one (work whose time has come
-            // surfaces with no delay at all) and never when nothing is owed.
-            if advanced {
-                ticks_left -= 1;
-                self.convergence_reticks
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                tokio::time::sleep(wait).await;
-            }
-            advanced = true;
-            let round = std::mem::take(&mut convergence);
-            for group_id in &round {
-                match self.advance_as(group_id, disposition, &mut staged).await {
-                    Ok(more) => worklist.push_back((more, BatchOrigin::Drained)),
-                    // Re-added rather than dropped: the group still owes an
-                    // advance, and the next tick retries it.
-                    Err(e) => {
-                        log::warn!(
-                            "publish resolution: advancing convergence failed: {}",
-                            e.code()
-                        );
-                        convergence.push(group_id.clone());
-                    }
-                }
-            }
-            let (next, after) =
-                crate::relay::retick::next_receive_retick(&self.session, &round, convergence).await;
-            convergence = next;
-            wait = after;
-        }
-        if capped {
-            // A runaway guard, not a business bound. Nothing is dangling and
-            // nothing is lost: every batch already handed back was folded, so
-            // every auto-commit in one is surfaced with its obligation recorded
-            // and every replayed location is persisted. The groups that never
-            // got their advance are NAMED rather than dropped in silence — no
-            // schedule is lost either, the engine keeps its own `SelfRemove`
-            // schedule and re-marks the group pending on the next advance — but
-            // a cap that reported only half of what it stood down from would
-            // understate the bug that reached it.
-            log::warn!(
-                "publish resolution stopped generating at the batch cap; owed commits stand, \
-                 everything already handed back was folded and {} group(s) still await an advance",
-                bucket(convergence.len())
-            );
-        } else if ticks_left < crate::relay::retick::MAX_CONVERGENCE_RETICKS {
-            log::debug!(
-                "publish resolution drained convergence after {} re-tick(s)",
-                bucket(crate::relay::retick::MAX_CONVERGENCE_RETICKS - ticks_left)
-            );
-        }
-        (out, verdict, staged)
-    }
-
-    /// One advance of the fold, as `disposition` asks: what a staging advance
-    /// recorded joins `staged`.
-    async fn advance_as(
-        &self,
-        group_id: &GroupId,
-        disposition: Disposition<'_>,
-        staged: &mut Vec<FanoutId>,
-    ) -> std::result::Result<SessionEffects, crate::nostr::NostrError> {
-        let advanced = match disposition {
-            // Asked again with the engine held: every wait behind the
-            // decision — for the engine, for a deadline of its own — is
-            // where the mode it was made in can end.
-            Disposition::Stage { now_ms, still } => self
-                .session
-                .advance_for_drive_while(group_id, now_ms, still)
-                .await
-                .map(|advanced| recorded_by(advanced, staged)),
-            Disposition::Settle { now_ms } => self
-                .session
-                .settle_inputs_for_drive(group_id, now_ms)
-                .await
-                .map(|advanced| recorded_by(advanced, staged)),
-        };
-        self.forget_dropped_removals().await;
-        advanced
-    }
-
-    /// Deletes the directory rows of members whose queued removal the
-    /// session retired because they were already gone
-    /// (`SessionManager::retire_unmakeable_queued_changes`), and of those a
-    /// removal the driver confirmed took out: the user asked for them to be
-    /// removed, so the row goes outright, as it does for a removal the
-    /// engine announces — a reconcile would only demote it.
-    pub(crate) async fn forget_dropped_removals(&self) {
-        let dropped = self.session.take_dropped_removals();
-        if dropped.is_empty() {
-            return;
-        }
-        let _directory = self.directory_lock.lock().await;
-        self.forget_removed(&dropped);
-    }
-
-    /// Asks the engine for `mls_group_id`'s next deadline and serves it, as a
-    /// receive plane would, for a caller that is not one: the fold's own
-    /// advance-and-retick loop over a batch that owes that one circle an
-    /// advance, in staging mode — the full advance, or in
-    /// [`DriveMode::FinishOnly`] the inputs-only one. What the advances hand
-    /// back is folded and returned beside the handles of what they recorded.
-    pub(crate) async fn serve_deadlines(
-        &self,
-        mls_group_id: &GroupId,
-        now_ms: u64,
-        still: Still<'_>,
-    ) -> (DecryptedIngest, Vec<FanoutId>) {
-        let seed = SessionEffects {
-            events: Vec::new(),
-            publish: Vec::new(),
-            queued: Vec::new(),
-            pending_convergence: vec![mls_group_id.clone()],
-        };
-        self.fold_staged(seed, true, now_ms, still).await
-    }
-
-    /// Folds one batch a plane that drives received — an ingest's, an
-    /// advance's — whose commits and proposals were recorded in the hold
-    /// that produced them; with `advance`, everything the batch leaves owing
-    /// is advanced the same way ([`Self::fold_resolved_publish`]). Returns
-    /// what was folded and the handles of what the advances recorded.
-    pub(crate) async fn fold_staged(
-        &self,
-        effects: SessionEffects,
-        advance: bool,
-        now_ms: u64,
-        still: Still<'_>,
-    ) -> (DecryptedIngest, Vec<FanoutId>) {
-        let (ingest, verdict, staged) = self
-            .fold_resolved_publish_advancing(
-                effects,
-                BatchOrigin::Drained,
-                advance,
-                Disposition::recording(now_ms, still),
-            )
-            .await;
-        if let Some(mode) = verdict {
-            self.reconcile_member_directory_best_effort(mode).await;
-        }
-        (ingest, staged)
-    }
 
     /// One batch of a resolution, persisted and folded
     /// ([`Self::persist_and_fold`]), with the two things only a resolution's
@@ -3396,277 +1673,7 @@ impl CircleManager {
         }
     }
 
-    /// One [`PublishWork`] item's disposition inside the fold.
-    #[deny(clippy::wildcard_enum_match_arm)]
-    async fn dispose_publish_work(&self, item: PublishWork, out: &mut DecryptedIngest) {
-        match item {
-            // A commit in a batch is one its hold could neither record nor
-            // roll back (`SessionManager::stage_commits`, which said so, told
-            // its circle and kept the ref): every hold that hands a batch here
-            // records what it stages. It is not published: the usual reason
-            // it has no record is an earlier commit of its circle a relay may
-            // hold, and a second one sent beside that would fork the circle.
-            // It stays staged; the next staging hold tries the rollback again,
-            // and failing that the next open settles it.
-            PublishWork::AutoPublish { .. }
-            | PublishWork::GroupEvolution { .. }
-            | PublishWork::GroupCreated { .. }
-            | PublishWork::FoundingGroupCreated { .. } => {}
-            // The local user's own re-proposed leave (a peer commit landing
-            // while a leave request stands re-mints it for the accepted epoch).
-            // Dropping it wedges the leave behind the engine's send gate.
-            PublishWork::Proposal { msg, queued_intent } => {
-                match SessionManager::transport_message_to_event(&msg) {
-                    Ok(event) => out.proposals.push(event),
-                    Err(e) => log::warn!(
-                        "publish resolution: dropping an unserializable proposal: {}",
-                        e.code()
-                    ),
-                }
-                self.retire_released_intent(queued_intent.as_ref()).await;
-            }
-            // Argued drop: a location intent released by the drain is superseded
-            // by the fresher fix the next cadence tick sends, and publishing a
-            // stale one would put an out-of-date pin on every peer's map. Its
-            // durable intent is retired, or the engine would regenerate the
-            // stale fix after the next restart.
-            PublishWork::ApplicationMessage { queued_intent, .. } => {
-                log::debug!(
-                    "publish resolution observed an application message it does not publish"
-                );
-                self.retire_released_intent(queued_intent.as_ref()).await;
-            }
-        }
-    }
-
-    /// Answers a queued intent a drain regenerated but Haven does not publish
-    /// itself (MDK `confirm_regenerated_queued_intent` retires the durable row).
-    ///
-    /// Unanswered, the engine keeps the intent in flight for the session and
-    /// regenerates it after the next restart — a stale location sent late, or a
-    /// leave proposed twice. A released leave stays durable without it: the
-    /// engine's leave request re-proposes it on each epoch.
-    async fn retire_released_intent(&self, intent: Option<&QueuedIntentRef>) {
-        let Some(intent) = intent else {
-            return;
-        };
-        if let Err(e) = self.session.retire_queued_intent(intent).await {
-            log::warn!("retiring a released queued intent failed: {}", e.code());
-        }
-    }
-
-    /// How many convergence re-ticks this manager's publish resolutions have
-    /// slept for — the quiet-path budget, observable.
-    #[cfg(any(test, feature = "test-utils"))]
-    #[must_use]
-    pub fn convergence_reticks(&self) -> usize {
-        self.convergence_reticks
-            .load(std::sync::atomic::Ordering::Relaxed)
-    }
-
-    /// The directory verdict a resolved publish implies — at least a rewrite,
-    /// and a WITHDRAWING one when the engine's own effects say so.
-    ///
-    /// Never hard-coded to [`DirectoryReconcile::Rewrite`]. Resolving a pending
-    /// ref does not merely apply or discard the staged commit: confirming ends
-    /// in `replay_buffered_messages` (`cgka-engine/src/publish.rs:360`), which
-    /// runs a full ingest including convergence, so this batch can carry the
-    /// `GroupStateInvalidated` of a commit branch selection has just withdrawn.
-    /// Reading that as an ordinary rewrite would demote a member who never
-    /// existed to a three-day "recent contact" instead of deleting them,
-    /// leaving them searchable and one tap from live location.
-    fn publish_outcome_verdict(&self, events: &[GroupEvent]) -> DirectoryReconcile {
-        // The send-side epoch-change write site: confirming our own commit is an
-        // epoch change, and it is the one that does NOT arrive through a receive
-        // funnel. Not an INBOUND observation, so the quiescence stamp is
-        // deliberately not written here.
-        self.note_epoch_changes(events);
-        self.directory_verdict_for_events(events)
-            .map_or(DirectoryReconcile::Rewrite, |verdict| {
-                verdict.max(DirectoryReconcile::Rewrite)
-            })
-    }
-
     // ==================== Member Management ====================
-
-    /// [`Self::add_members_with_welcomes`] in staging mode.
-    ///
-    /// The Welcomes are frozen in the commit's fanout and handed over by its
-    /// confirm alone (Security Rule 13). What is kept here is only where each
-    /// one goes: resolved for every invitee BEFORE anything is staged, so an
-    /// invitee with no inbox refuses the invite instead of being added to a
-    /// circle they can never be welcomed into, and kept durably
-    /// ([`CommitNotes::keep_welcome_route`]) so a restart leaves no Welcome
-    /// without a route.
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::add_members_with_welcomes`]; and a storage error when a
-    /// route could not be kept — nothing was staged.
-    pub async fn add_members_staging(
-        &self,
-        mls_group_id: &GroupId,
-        members: &[MemberKeyPackage],
-        now_ms: u64,
-    ) -> Result<StagedChange> {
-        let routes = welcome_routes_of(members)?;
-        self.touch_circle(mls_group_id)?;
-        let packages = key_packages_of(members)?;
-        let prior = self.keep_welcome_routes(mls_group_id, &routes)?;
-        let staged = match self
-            .session
-            .add_members_staging(mls_group_id, packages, now_ms)
-            .await
-        {
-            Ok(staged) => staged,
-            Err(e) => {
-                // Nothing was staged: no Welcome will ever need these.
-                self.restore_welcome_routes(mls_group_id, &prior);
-                return Err(CircleError::from_session(e));
-            }
-        };
-        // Undone in its own hold, or staged with no record: no Welcome will
-        // go. Queued, the advance that stages it reads them.
-        let change = self.staged_change(mls_group_id, staged).await;
-        // Nothing that will stage it: no record, and not queued.
-        let staged_nothing = change.as_ref().map_or(true, |change| {
-            change.commit.is_none()
-                && (change.unrecorded
-                    || !routes.iter().all(|(recipient, _, _)| {
-                        self.session.invite_is_queued(mls_group_id, recipient)
-                    }))
-        });
-        if staged_nothing {
-            self.restore_welcome_routes(mls_group_id, &prior);
-        }
-        change
-    }
-
-    /// Keeps where each of `members`' Welcomes to `mls_group_id` is to go
-    /// ([`welcome_route`]), before anything that can stage their invite: the
-    /// confirm hands each Welcome to a record of its own with this route.
-    ///
-    /// # Errors
-    ///
-    /// [`CircleError::MissingWelcomeRelays`] when an invitee has no inbox
-    /// relay Haven may dial, and a storage error when a route was not kept:
-    /// nothing is kept then.
-    pub(crate) fn keep_welcome_routes(
-        &self,
-        mls_group_id: &GroupId,
-        routes: &[WelcomeRoute],
-    ) -> Result<Vec<PriorRoute>> {
-        let mut prior = Vec::with_capacity(routes.len());
-        for (recipient, relays, not_after) in routes {
-            // What stood before, put back if this invite stages nothing: an
-            // earlier invite of the same person to the same circle may still
-            // need it.
-            let Ok(before) = self.storage.welcome_route(mls_group_id, recipient) else {
-                self.restore_welcome_routes(mls_group_id, &prior);
-                return Err(CircleError::Storage(
-                    "a Welcome's route was not read".into(),
-                ));
-            };
-            if !self
-                .storage
-                .keep_welcome_route(mls_group_id, recipient, relays, *not_after)
-            {
-                self.restore_welcome_routes(mls_group_id, &prior);
-                return Err(CircleError::Storage(
-                    "a Welcome's route was not kept".into(),
-                ));
-            }
-            prior.push((recipient.clone(), before));
-        }
-        Ok(prior)
-    }
-
-    /// Puts back what [`Self::keep_welcome_routes`] found: nothing will stage
-    /// the invite it kept routes for.
-    pub(crate) fn restore_welcome_routes(&self, mls_group_id: &GroupId, prior: &[PriorRoute]) {
-        for (recipient, before) in prior {
-            match before {
-                Some((relays, not_after)) => {
-                    let _ = self.storage.keep_welcome_route(
-                        mls_group_id,
-                        recipient,
-                        relays,
-                        *not_after,
-                    );
-                }
-                None => self.storage.forget_welcome_route(mls_group_id, recipient),
-            }
-        }
-    }
-
-    /// Enters a Welcome's relays into the contamination ledger before the
-    /// Welcome is sent there: see [`Self::route_welcomes_with_cascade`] for
-    /// why that ledger entry has no second chance. A Welcome whose relays
-    /// could not be recorded is not sent.
-    pub(crate) fn record_welcome_relays(&self, relays: &[String]) -> bool {
-        self.record_contaminated(relays, ContaminationSource::Welcome)
-            .is_ok()
-    }
-
-    /// [`Self::remove_members`] in staging mode. A removal the engine queued
-    /// is accepted too, but its rows stay: until it is applied the member is
-    /// still in the circle and still sent its locations, and a member list
-    /// that had already dropped them would lie. They go when the engine
-    /// reports the removal applied ([`Self::forget_members_this_device_removed`]).
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::remove_members`].
-    pub async fn remove_members_staging(
-        &self,
-        mls_group_id: &GroupId,
-        member_pubkeys: &[String],
-        now_ms: u64,
-    ) -> Result<StagedChange> {
-        self.removal_staging(mls_group_id, member_pubkeys, now_ms, true)
-            .await
-    }
-
-    /// [`Self::remove_members_staging`] for decision 180's ask: one the
-    /// engine queues is taken back in its hold
-    /// (`SessionManager::requeue_removal_staging`).
-    pub(crate) async fn requeue_removal_staging(
-        &self,
-        mls_group_id: &GroupId,
-        member_pubkeys: &[String],
-        now_ms: u64,
-    ) -> Result<StagedChange> {
-        self.removal_staging(mls_group_id, member_pubkeys, now_ms, false)
-            .await
-    }
-
-    async fn removal_staging(
-        &self,
-        mls_group_id: &GroupId,
-        member_pubkeys: &[String],
-        now_ms: u64,
-        keep_queued: bool,
-    ) -> Result<StagedChange> {
-        // No reconcile between the stage and the delete: it would write back
-        // the row the delete takes out.
-        let _directory = self.directory_lock.lock().await;
-        self.touch_circle(mls_group_id)?;
-        let staged = if keep_queued {
-            self.session
-                .remove_members_staging(mls_group_id, member_pubkeys, now_ms)
-                .await
-        } else {
-            self.session
-                .requeue_removal_staging(mls_group_id, member_pubkeys, now_ms)
-                .await
-        }
-        .map_err(CircleError::from_session)?;
-        let change = self.staged_change(mls_group_id, staged).await?;
-        if change.commit.is_some() {
-            self.forget_removed(member_pubkeys);
-        }
-        Ok(change)
-    }
 
     /// Stamps the circle row as changed now.
     fn touch_circle(&self, mls_group_id: &GroupId) -> Result<()> {
@@ -4855,16 +2862,19 @@ impl CircleManager {
 
     /// A replacement `KeyPackage` was acknowledged and promoted.
     ///
-    /// The durable held-invitation marker goes when nothing is held in memory
-    /// — nothing held from before a restart can still open the superseded
-    /// package — unless `replacement_consumed`: the package just promoted was
-    /// itself consumed while its publish was in flight, and an invitation
-    /// from before a restart may be the other one made for it.
+    /// The durable held-invitation marker goes when nothing is held in
+    /// memory: the wait for invitations held before a restart ends with the
+    /// replacement. One polled back later may still open, since MDK keeps a
+    /// superseded package no Welcome consumed for its 24 hour grace; nothing
+    /// waits for it. The marker stays when `replacement_consumed`: the
+    /// package just promoted was itself consumed while its publish was in
+    /// flight, and an invitation from before a restart may be the other one
+    /// made for it.
     pub fn note_key_package_replaced(&self, replacement_consumed: bool) {
         if !replacement_consumed {
             self.pending_welcomes.unmark_if_empty(|| {
-                // Nothing held before the restart can open a superseded
-                // package: none of it is waited for any more.
+                // The replacement is made: nothing held before the restart
+                // is waited for any more.
                 self.held_polled_back
                     .store(true, std::sync::atomic::Ordering::Release);
                 let _ = self.storage.set_held_invitation_outstanding(false);
@@ -4886,211 +2896,6 @@ impl CircleManager {
     }
 
     // ==================== Location Sharing ====================
-
-    /// A location sealed in staging mode, for
-    /// [`Publishing::seal_location`](crate::relay::fanout::Publishing::seal_location):
-    /// whatever the engine stages on the way — an eviction its preflight
-    /// commits ahead of the location, a change the pre-send drain releases —
-    /// gets its durable fanout in the hold that staged it, and comes back as
-    /// a handle for the driver. Nothing is handed back to be sent.
-    ///
-    /// A send the engine queued is answered with no event; the queued fix is
-    /// discarded (the next tick carries a fresher one) and nothing is
-    /// retried. Inside the wait a refused eviction earned, and for a `mode`
-    /// that makes no new commit while one is due, the send is not made at
-    /// all (`SessionManager::departure_holds_a_send`).
-    ///
-    /// The pre-send drain begins an advance only while the wake, which ends
-    /// at `deadline_ms` on `clock`, still has room for one and for the send
-    /// behind it; a drain cut short leaves the send to MDK's preflight, which
-    /// queues it behind what is still untried.
-    ///
-    /// # Errors
-    ///
-    /// [`CircleError::NotFound`] for a circle this device does not hold, a
-    /// store or engine failure otherwise. A deferral is not an error here.
-    pub(crate) async fn seal_location_staging(
-        &self,
-        mls_group_id: &GroupId,
-        location: &LocationMessage,
-        now_ms: u64,
-        still: Still<'_>,
-        clock: &dyn crate::relay::fanout::FanoutClock,
-        deadline_ms: Option<u64>,
-    ) -> Result<StagedSeal> {
-        let circle = self
-            .storage
-            .get_circle(mls_group_id)?
-            .ok_or_else(|| CircleError::NotFound("Circle not found: <redacted>".to_string()))?;
-        let content = location.to_string().map_err(|e| {
-            CircleError::Mls(format!(
-                "Failed to serialize location: {}",
-                redact_hex_sequences(&e.to_string())
-            ))
-        })?;
-        let mut seal = StagedSeal::default();
-
-        let held = self
-            .session
-            .departure_holds_a_send(mls_group_id, Some(now_ms), still)
-            .await
-            .map_err(CircleError::from_session)?;
-        if let Some((settled, held)) = held {
-            self.fold_into(&mut seal, settled, now_ms, still).await;
-            if held {
-                seal.departure_due = true;
-                return Ok(seal);
-            }
-        }
-        // Every deferred-peel row gets its try before the send, or MDK's
-        // preflight queues the send behind it. The inputs-only advance, in
-        // either mode: trying a parked row makes no commit, and the full one
-        // also drains the queue and the engine's maintenance, which a send
-        // must not have made here.
-        let room = |deadline: u64| {
-            clock
-                .now_ms()
-                .saturating_add(cgka_engine::message_processor::BACKGROUND_CONVERGENCE_BUDGET_MS)
-                .saturating_add(crate::relay::fanout::LOCATION_SEND_MS)
-                <= deadline
-        };
-        for _ in 0..crate::nostr::mls::SEND_PEEL_DRAIN_ADVANCES {
-            if !self.session.deferred_peels_due(mls_group_id).await {
-                break;
-            }
-            if !deadline_ms.is_none_or(room) {
-                seal.drain_cut = true;
-                break;
-            }
-            let Ok(drained) = self
-                .advance_as(
-                    mls_group_id,
-                    Disposition::Settle { now_ms },
-                    &mut seal.recorded,
-                )
-                .await
-            else {
-                break;
-            };
-            self.fold_into(&mut seal, drained, now_ms, still).await;
-        }
-
-        let (staged, recorded) = self
-            .session
-            .send_location_staging(mls_group_id, content, now_ms, still)
-            .await
-            .map_err(CircleError::from_session)?;
-        let Staged {
-            mut effects,
-            fanouts,
-            proposals,
-            waiting,
-            ..
-        } = staged;
-        seal.recorded.extend(fanouts);
-        seal.recorded.extend(proposals);
-        seal.departure_due = waiting.contains(mls_group_id);
-        let queued = !effects.queued.is_empty();
-        // Taken out before the fold, which retires a location it finds in a
-        // batch as one a drain released.
-        let sealed = effects
-            .publish
-            .iter()
-            .position(|work| matches!(work, PublishWork::ApplicationMessage { .. }))
-            .filter(|_| !queued)
-            .map(|at| effects.publish.remove(at));
-        self.fold_into(&mut seal, effects, now_ms, still).await;
-        if queued {
-            self.discard_queued_location_intents(mls_group_id).await;
-            return Ok(seal);
-        }
-        if sealed.is_none() && seal.departure_due {
-            return Ok(seal);
-        }
-        let (Some(PublishWork::ApplicationMessage { msg, .. }), Some(recorded)) =
-            (sealed, recorded)
-        else {
-            return Err(CircleError::Mls(
-                "send produced no ApplicationMessage publish work".to_string(),
-            ));
-        };
-        let event =
-            SessionManager::transport_message_to_event(&msg).map_err(CircleError::from_session)?;
-        // The relays are the record's: what was frozen with the event in the
-        // hold that sealed it, not what the circle's row says a moment later.
-        seal.sealed = Some((event, circle.nostr_group_id, recorded.relays));
-        Ok(seal)
-    }
-
-    /// Folds one batch of a staging send into `seal`, advancing nothing: a
-    /// send is not a resolution.
-    async fn fold_into(
-        &self,
-        seal: &mut StagedSeal,
-        effects: SessionEffects,
-        now_ms: u64,
-        still: Still<'_>,
-    ) {
-        let (folded, recorded) = self.fold_staged(effects, false, now_ms, still).await;
-        seal.handed_back.results.extend(folded.results);
-        seal.handed_back.proposals.extend(folded.proposals);
-        seal.recorded.extend(recorded);
-    }
-
-    /// The deferred-send repair ([`Self::repair_deferred_send`]) for a plane
-    /// that drives: what its advance releases — a change the user queued,
-    /// the eviction of a member who left, a leave proposed again — is
-    /// recorded in the hold that released it and handed to the driver.
-    ///
-    /// Not for a deferral whose own call recorded a commit in the circle, or
-    /// held the send back for a departure: nothing is stuck then. The circle
-    /// is swept — the queued fix discarded and every stored input the relay
-    /// can no longer redeliver retired — and served as a plane that drives
-    /// serves it ([`Self::serve_deadlines`]): the full advance, which gives
-    /// a queued change its one attempt, or in [`DriveMode::FinishOnly`] the
-    /// inputs-only one.
-    pub(crate) async fn repair_deferred_send_staging(
-        &self,
-        mls_group_id: &GroupId,
-        now_secs: u64,
-        now_ms: u64,
-        still: Still<'_>,
-    ) -> (DecryptedIngest, Vec<FanoutId>) {
-        // Best-effort: a circle the sweep could not clear is answered as
-        // still gated by what it holds, which is read after this.
-        let _ = self
-            .session
-            .sweep_unresolvable_inputs_for_group(mls_group_id, now_secs)
-            .await;
-        self.serve_deadlines(mls_group_id, now_ms, still).await
-    }
-
-    /// Gives `mls_group_id` the full advance of a plane that drives and folds
-    /// what it releases, advancing no further: how a full drive stages an
-    /// eviction that is due and not made
-    /// (`SessionManager::evictions_left_due`). Inputs-only once the full
-    /// mode `still` was decided in has ended.
-    pub(crate) async fn stage_due_eviction(
-        &self,
-        mls_group_id: &GroupId,
-        now_ms: u64,
-        still: Still<'_>,
-    ) -> (DecryptedIngest, Vec<FanoutId>) {
-        let mut recorded = Vec::new();
-        let Ok(advanced) = self
-            .advance_as(
-                mls_group_id,
-                Disposition::Stage { now_ms, still },
-                &mut recorded,
-            )
-            .await
-        else {
-            return (DecryptedIngest::default(), recorded);
-        };
-        let (folded, more) = self.fold_staged(advanced, false, now_ms, still).await;
-        recorded.extend(more);
-        (folded, recorded)
-    }
 
     /// Forgets that the circle routed by `ngid` is caught up
     /// ([`SessionHost::forget_caught_up`]).
@@ -5214,25 +3019,6 @@ impl CircleManager {
             .ok()
             .flatten()
             .map(|circle| circle.mls_group_id)
-    }
-
-    /// Discards the circle's queued location intents, or `0` if the store
-    /// cannot be written.
-    ///
-    /// Best-effort for the same reason every other step of a deferral is: the
-    /// outcome must stay an actionable "sharing is stalled" signal, never be
-    /// replaced by an unrelated storage error.
-    async fn discard_queued_location_intents(&self, mls_group_id: &GroupId) -> usize {
-        self.session
-            .discard_queued_location_intents(mls_group_id)
-            .await
-            .unwrap_or_else(|e| {
-                log::warn!(
-                    "deferred send: discarding the queued location intent failed: {}",
-                    e.code()
-                );
-                0
-            })
     }
 
     /// Gives a terminal disposition to stored convergence inputs the relay can
@@ -5652,7 +3438,7 @@ impl CircleManager {
     /// How long each stage of this manager's session open took, to a fixed
     /// bucket ([`SessionHost::open_timings`]).
     #[must_use]
-    pub const fn session_open_timings(&self) -> crate::nostr::mls::SessionOpenBuckets {
+    pub fn session_open_timings(&self) -> crate::nostr::mls::SessionOpenBuckets {
         self.host.open_timings()
     }
 
@@ -6042,24 +3828,6 @@ impl CircleManager {
     }
 
     // ==================== KeyPackage maintenance (storage) ====================
-
-    /// See [`CircleStorage::kp_slot_retirement_done`].
-    ///
-    /// # Errors
-    ///
-    /// Propagates database errors.
-    pub fn kp_slot_retirement_done(&self) -> Result<bool> {
-        self.storage.kp_slot_retirement_done()
-    }
-
-    /// See [`CircleStorage::mark_kp_slot_retirement_done`].
-    ///
-    /// # Errors
-    ///
-    /// Propagates database errors.
-    pub fn mark_kp_slot_retirement_done(&self) -> Result<()> {
-        self.storage.mark_kp_slot_retirement_done()
-    }
 
     // ==================== Public-profile cache (storage) ====================
 
@@ -6536,44 +4304,6 @@ fn invitee_relay_authorities(members: &[MemberKeyPackage]) -> BTreeSet<String> {
         .collect()
 }
 
-/// One invitee's Welcome route: the invitee as lowercase hex, their inbox
-/// relays, and their `KeyPackage`'s `not_after` when it can be read.
-pub type WelcomeRoute = (String, Vec<String>, Option<u64>);
-
-/// What [`CircleManager::keep_welcome_routes`] found kept for an invitee
-/// before it wrote theirs: the relays and `not_after`, or nothing.
-pub type PriorRoute = (String, Option<crate::nostr::mls::KeptWelcomeRoute>);
-
-/// Where each of `members`' Welcomes goes ([`welcome_route`]), keyed by
-/// invitee, with the `not_after` of the `KeyPackage` it is made for.
-///
-/// # Errors
-///
-/// [`CircleError::MissingWelcomeRelays`] for an invitee with no inbox relay
-/// Haven may dial.
-pub fn welcome_routes_of(members: &[MemberKeyPackage]) -> Result<Vec<WelcomeRoute>> {
-    members
-        .iter()
-        .map(|member| {
-            Ok((
-                member.key_package_event.pubkey.to_hex(),
-                welcome_route(member)?,
-                key_package_not_after(member),
-            ))
-        })
-        .collect()
-}
-
-/// The `not_after` of `member`'s `KeyPackage`, read through MDK's own
-/// parser; `None` when it cannot be read. The metadata is never formatted:
-/// it names the package (Security Rule 15).
-fn key_package_not_after(member: &MemberKeyPackage) -> Option<u64> {
-    let package = SessionManager::key_package_from_event(&member.key_package_event).ok()?;
-    cgka_engine::key_package_metadata(&package)
-        .ok()
-        .map(|metadata| metadata.not_after)
-}
-
 /// The engine's [`KeyPackage`] of each of `members`.
 pub fn key_packages_of(members: &[MemberKeyPackage]) -> Result<Vec<KeyPackage>> {
     let events: Vec<Event> = members
@@ -6588,107 +4318,10 @@ fn parse_key_packages(events: &[Event]) -> Result<Vec<KeyPackage>> {
     events
         .iter()
         .map(|e| {
-            SessionManager::key_package_from_event(e)
+            crate::relay::maintenance::key_package_from_event(e)
                 .map_err(|err| CircleError::Mls(redact_hex_sequences(&err.to_string())))
         })
         .collect()
-}
-
-/// Emits a redacted debug note if a send/create drain would drop a Rule-13
-/// resync signal, so the occurrence is never SILENT (Rust F1).
-///
-/// The `take_*` helpers extract only [`PublishWork`]; they intentionally ignore
-/// `effects.events`. Engine [`GroupEvent`]s are folded to location results ONLY
-/// on the ingest / `advance_convergence` path
-/// (`Publishing::ingest_for_poll` → [`fold_group_events`]),
-/// which is Haven's authoritative resync driver and always runs first after open
-/// (startup relay catch-up) — so a hydrate-emitted `PendingCommitRecovered` /
-/// `GroupHydrationRecovered` surfaces there and maps to a `GroupUpdate`. In the
-/// corner case where a send/create is somehow the first post-open drain, these
-/// events would be consumed here; this logs a redacted, group-id-free note
-/// rather than dropping them without a trace.
-fn note_dropped_resync_events(events: &[GroupEvent]) {
-    let dropped = events
-        .iter()
-        .filter(|e| {
-            matches!(
-                e,
-                GroupEvent::PendingCommitRecovered { .. }
-                    | GroupEvent::GroupHydrationRecovered { .. }
-            )
-        })
-        .count();
-    if dropped > 0 {
-        log::debug!(
-            "send/create drain observed {} resync signal(s); \
-             resync is authoritatively driven by the receive path",
-            bucket(dropped)
-        );
-    }
-}
-
-impl CircleManager {
-    /// Everything a SEND drained besides the item it was after.
-    ///
-    /// `do_send` settles stored convergence before it encrypts: a peer message that
-    /// could not be peeled when it arrived is re-ingested there and lands in THIS
-    /// send's own batch — delivered at most once, with its durable row written. So
-    /// the locations are persisted here, at the highest-frequency instance of that
-    /// drop there is (every publish cycle).
-    ///
-    /// The folded results are not returned: the send's contract is the event it
-    /// produced, every location in them is already in the last-known store, and
-    /// widening it would change the FFI shape for a signal the receive path already
-    /// drives. Deliberately NO convergence drain either — a send is not a
-    /// resolution, and what it leaves pending the next receive pass picks up.
-    ///
-    /// # What is still dropped here, and the design deviation that leaves it so
-    ///
-    /// The LOCATIONS are persisted; the RESYNC SIGNALS are not surfaced.
-    /// `PendingCommitRecovered` / `GroupHydrationRecovered` in a send's batch get
-    /// [`note_dropped_resync_events`]' bucketed note and nothing else, and
-    /// Rule 13 calls the first of those a MANDATORY resync. The reviewed plan
-    /// for this work specified deleting that function on the premise that the
-    /// fold would surface the events instead; it was kept, because surfacing
-    /// them means
-    /// widening the seal's return across the FFI for a signal the
-    /// RECEIVE path already drives authoritatively (catch-up runs first after
-    /// every open, and its fold maps both events to a `GroupUpdate`). What would
-    /// close it is that same FFI widening. Recorded rather than assumed away:
-    /// a deviation from an approved design is not a detail.
-    async fn note_send_drain(&self, events: &[GroupEvent]) {
-        note_dropped_resync_events(events);
-        self.persist_replayed_locations(events).await;
-    }
-
-    /// Extracts the `FoundingGroupCreated { welcomes }` publish work from a
-    /// create-group's effects. A current-profile create never stages: the
-    /// group is canonical on return, so there is no pending ref to resolve.
-    async fn take_group_created(&self, effects: SessionEffects) -> Result<Vec<TransportMessage>> {
-        self.note_send_drain(&effects.events).await;
-        for work in effects.publish {
-            if let PublishWork::FoundingGroupCreated { welcomes } = work {
-                return Ok(welcomes);
-            }
-        }
-        Err(CircleError::Mls(
-            "create_group produced no FoundingGroupCreated publish work".to_string(),
-        ))
-    }
-
-    /// Extracts the bare `Proposal { msg }` (`SelfRemove`) transport event.
-    async fn take_proposal(&self, effects: SessionEffects) -> Result<Event> {
-        self.note_send_drain(&effects.events).await;
-        for work in effects.publish {
-            if let PublishWork::Proposal { msg, .. } = work {
-                return SessionManager::transport_message_to_event(&msg)
-                    .map_err(CircleError::from_session);
-            }
-        }
-        Err(CircleError::Mls(
-            "leave produced no Proposal publish work".to_string(),
-        ))
-    }
 }
 
 /// The circle an engine [`GroupEvent`] is about.
@@ -6747,17 +4380,13 @@ fn nostr_group_id_from_commit_event(event: &Event) -> Option<[u8; 32]> {
     bytes.try_into().ok()
 }
 
-/// Result of circle creation.
-///
-/// The circle is canonical already (a founding create has no group-message
-/// obligation, Rule 13); `welcome_events` are published independently.
+/// What the test fixture [`CircleManager::create_circle`] hands back.
 pub struct CircleCreationResult {
     /// The created circle.
     pub circle: Circle,
-    /// Gift-wrapped Welcome events (engine-produced 1059s) ready to publish.
+    /// Gift-wrapped Welcome events (engine-produced 1059s), as a relay was
+    /// sent them.
     pub welcome_events: Vec<GiftWrappedWelcome>,
-    /// The transport id of each founding Welcome's delivery record.
-    pub(crate) founding_welcomes: Vec<MessageId>,
 }
 
 impl std::fmt::Debug for CircleCreationResult {
@@ -6767,128 +4396,6 @@ impl std::fmt::Debug for CircleCreationResult {
             .field("welcome_events", &bucket(self.welcome_events.len()))
             .finish_non_exhaustive()
     }
-}
-
-/// What the engine step of a leave did ([`CircleManager::propose_leave_staging`]).
-pub enum LeaveStep {
-    /// Proposed: these fanouts — the proposal's, and an eviction its
-    /// preflight committed — are to be driven.
-    Recorded(Vec<FanoutId>),
-    /// This epoch's proposal already stands, under its record.
-    AlreadyProposed,
-    /// The engine made the proposal and no record of it stands: it was not
-    /// sent. These fanouts are driven; the leave is pending.
-    Unrecorded(Vec<FanoutId>),
-    /// Not proposed: the circle is not stable, or the engine queued the
-    /// leave behind what it staged first — an eviction, under these
-    /// fanouts, which are driven now. Proposed once the circle is stable.
-    AwaitsStable(Vec<FanoutId>),
-}
-
-/// What a send-side change left when it was staged in staging mode.
-pub struct StagedChange {
-    /// The change's own commit, under its durable fanout. `None` when the
-    /// engine queued the change behind what the circle is still resolving: it
-    /// is accepted and durable, and staged by a later advance.
-    pub commit: Option<FanoutId>,
-    /// Every other commit the same call staged: an eviction the engine's own
-    /// preflight committed — in this circle, ahead of a change it then
-    /// queued, or in another.
-    pub also: Vec<FanoutId>,
-    /// The Welcomes `commit` carries, by transport id: an invite's.
-    pub welcomes: Vec<MessageId>,
-    /// The change is staged and has no record: the record could not be
-    /// written and the rollback failed too. It was not sent and is not
-    /// driven; see `ChangeNote::ChangeUnrecorded`.
-    pub unrecorded: bool,
-    /// The circle already was as the change asks: nothing was staged.
-    pub already: bool,
-}
-
-/// Whether the change itself was staged, and nothing else: how many other
-/// commits the call staged is how many members left a circle, how many
-/// Welcomes it carries is how many were invited (Security Rule 15), and each
-/// handle is an MDK id.
-impl std::fmt::Debug for StagedChange {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("StagedChange")
-            .field("staged", &self.commit.is_some())
-            .finish_non_exhaustive()
-    }
-}
-
-/// What [`CircleManager::seal_location_staging`] left.
-///
-/// **No `Debug`, deliberately**: it carries a signed event and MDK handles.
-#[derive(Default)]
-pub struct StagedSeal {
-    /// The location, encrypted: its event, the circle's public id and its
-    /// relays. `None` when the send was deferred.
-    pub sealed: Option<(Event, [u8; 32], Vec<String>)>,
-    /// Records of what the engine staged on the way.
-    pub recorded: Vec<FanoutId>,
-    /// What was folded, and each proposal no record could be written for.
-    pub handed_back: DecryptedIngest,
-    /// The removal of a member who left is due and was not made: the wait a
-    /// refusal earned is running, or the call's mode makes no new commit.
-    pub departure_due: bool,
-    /// The pre-send drain stopped at the wake's end with a deferred-peel row
-    /// still untried.
-    pub drain_cut: bool,
-}
-
-/// What [`CircleManager::repair_epoch_rotation_staging`] did.
-///
-/// **No `Debug`, deliberately**: the deferral's work carries signed events.
-pub enum StagedRepair {
-    /// The self-update is staged.
-    Rotated(StagedChange),
-    /// A gate declined the repair; nothing was staged and nothing changed.
-    Skipped(SkipReason),
-    /// The circle is send-gated, or the engine queued the self-update (and
-    /// it was retired in the hold that queued it): the deferred-send repair
-    /// ran instead ([`CircleManager::repair_deferred_send_staging`]).
-    Deferred {
-        /// Records of what the engine staged and released on the way.
-        recorded: Vec<FanoutId>,
-        /// What was folded, and each proposal no record could be written
-        /// for.
-        handed_back: DecryptedIngest,
-    },
-}
-
-/// What [`CircleManager::post_join_self_update_staging`] did.
-///
-/// **No `Debug`, deliberately**: what it folded carries signed events.
-pub enum StagedPostJoin {
-    /// The self-update is staged.
-    Made(StagedChange),
-    /// Nothing was made: the circle would not take a staged commit, or the
-    /// engine queued the self-update and the hold that queued it retired
-    /// it. What the hold recorded and folded besides.
-    NotMade(Vec<FanoutId>, DecryptedIngest),
-}
-
-/// What [`CircleManager::rotation_preflight`] decided.
-enum RotationPreflight {
-    Skip(SkipReason),
-    /// Stored input gates the circle's sends: the deferred-send repair runs
-    /// instead of the rotation, in the form its caller's plane uses.
-    Gated,
-    Go {
-        nostr_group_id: [u8; 32],
-    },
-}
-
-/// What resolving one fanout's commit left: the folded batch, and the fanouts
-/// staged for whatever the engine's replay committed.
-pub struct FanoutResolution {
-    /// The folded batch.
-    pub replayed: DecryptedIngest,
-    /// The fanouts staged while resolving.
-    pub staged: Vec<FanoutId>,
-    /// The engine's error, when the call behind this failed.
-    pub error: Option<CircleError>,
 }
 
 /// The folded outcome of one engine batch.
@@ -6941,49 +4448,6 @@ enum JoinRecord {
     Owed,
 }
 
-/// What the publish-resolution fold does with what its own advances release.
-///
-/// No `Debug`: one arm carries an instant (Security Rule 15).
-#[derive(Clone, Copy)]
-enum Disposition<'a> {
-    /// Each commit and each proposal is recorded in the hold that released
-    /// it, at `now_ms` on the fanout clock, and its handle returned: the
-    /// fanout driver's own resolutions and the planes that drive. `still`
-    /// is the full mode the caller decided this in, asked again by each
-    /// advance once it holds the engine.
-    Stage { now_ms: u64, still: Still<'a> },
-    /// As [`Self::Stage`], for a drive that makes no new commit
-    /// ([`DriveMode::FinishOnly`]): each advance is inputs-only, so nothing
-    /// is released to record but a leave the engine proposes again.
-    Settle { now_ms: u64 },
-}
-
-impl<'a> Disposition<'a> {
-    /// The disposition of a hold that records, in the mode `still` was
-    /// decided in.
-    const fn recording(now_ms: u64, still: Still<'a>) -> Self {
-        match still.decided() {
-            DriveMode::Full => Self::Stage { now_ms, still },
-            DriveMode::FinishOnly => Self::Settle { now_ms },
-        }
-    }
-}
-
-/// A staging advance's effects, its handles joined to `staged`.
-fn recorded_by(advanced: Staged, staged: &mut Vec<FanoutId>) -> SessionEffects {
-    staged.extend(advanced.fanouts);
-    staged.extend(advanced.proposals);
-    advanced.effects
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BatchOrigin {
-    /// The batch the confirm or the rollback itself returned.
-    TopLevel,
-    /// A batch an `advance_convergence` or a rollback inside the fold produced.
-    Drained,
-}
-
 /// The (circle, sender) pairs a persist declined because the circle's CURRENT
 /// roster no longer names the sender.
 ///
@@ -7015,30 +4479,6 @@ impl RosterDeclined {
             .contains(&(group_id.as_slice().to_vec(), sender_pubkey.clone()))
     }
 }
-
-/// How many engine batches one publish resolution generates work from before it
-/// stops.
-///
-/// A runaway guard, not a business bound: a resolution's replay releases a
-/// handful of batches, and anything near this is a bug in the engine or in the
-/// fold. Crossing it stops the advances and the re-ticks and NOTHING else —
-/// every batch already handed back is still folded, so no ref dangles, no
-/// obligation goes unrecorded and no replayed location is dropped — and it loses
-/// no schedule either: the groups that never got their advance keep theirs in
-/// the engine, which re-marks them pending on the next advance.
-///
-/// **No production path reaches it**, which is a property of the engine's
-/// buffers rather than a bound anyone chose. A fold's convergence set is seeded
-/// by `replay_buffered_messages`, which is single-group, and `collect_effects`
-/// empties the engine's global pending-convergence buffer on the way out of
-/// EVERY call — so nothing accumulates groups across calls, the stored-message
-/// write fault included (it breaks the terminal row write of an
-/// application-message ingest, which schedules no convergence at all). Measured
-/// over this tree's whole suite: three batches and one re-tick, at the most. The
-/// disposition is therefore driven where the fold can be handed its batch
-/// directly, by
-/// `tests::the_batch_cap_stops_generating_without_dropping_what_it_holds`.
-const MAX_FOLD_BATCHES: usize = 32;
 
 /// How strongly a receive batch asks the member directory to be rewritten.
 ///
@@ -7104,6 +4544,1288 @@ impl DirectoryReconcile {
                 .and_then(|result| Self::for_receive_results(&[result]));
             verdict.max(implied)
         })
+    }
+}
+
+// ==================== Send side ====================
+
+/// A circle a create founded, as its row is stored, and what became of its
+/// Welcomes.
+///
+/// No `Debug`: it names the circle.
+pub struct CircleCreated {
+    /// The stored row.
+    pub circle: Circle,
+    /// What the create sent; `send_owed` while a later drive owes the rest.
+    pub outcome: CreateOutcome,
+}
+
+/// What a repair the user asked for did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RepairOutcome {
+    /// MDK holds the self-update as a maintenance obligation of the circle:
+    /// a later maintenance pass makes it, spaced like any other.
+    Scheduled,
+    /// Not asked of MDK: the circle is not in a state a repair helps.
+    Skipped(SkipReason),
+    /// Not asked of MDK: something holds the circle's sends, and a drive
+    /// that resolves it comes first.
+    Deferred,
+    /// MDK refused to schedule it.
+    Refused,
+}
+
+/// What a foreground drive did.
+///
+/// No `Debug`: what it replayed names circles.
+pub struct ForegroundDrive {
+    /// What the drive's resume did.
+    pub resumed: ResumeOutcome,
+    /// The circles whose leave ended in this drive.
+    pub left: Vec<GroupId>,
+    /// The re-invites MDK owed, and what became of each.
+    pub reinvited: Vec<Reinvite>,
+}
+
+/// An invitee lookup that enters the relays it found in the contamination
+/// ledger before it answers, so no Welcome is routed to a relay the ledger
+/// does not hold; a relay set that could not be recorded is not answered.
+pub struct LedgeredLookup<'a, L: ?Sized = RelayManager> {
+    /// Where the invitee is looked up.
+    pub relays: &'a L,
+    /// The ledger's store.
+    pub storage: &'a CircleStorage,
+}
+
+impl<L: ?Sized> LedgeredLookup<'_, L> {
+    fn recorded(&self, inbox: &[TransportEndpoint]) -> bool {
+        self.storage
+            .record_contaminated_relays(
+                &urls(inbox),
+                ContaminationSource::Welcome,
+                chrono::Utc::now().timestamp(),
+            )
+            .is_ok()
+    }
+}
+
+impl<L: InboxLookup + ?Sized> InboxLookup for LedgeredLookup<'_, L> {
+    fn inbox<'a>(
+        &'a self,
+        recipient: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Option<Vec<TransportEndpoint>>> + Send + 'a>> {
+        Box::pin(async move {
+            let inbox = self.relays.inbox(recipient).await?;
+            self.recorded(&inbox).then_some(inbox)
+        })
+    }
+}
+
+impl<L: ReinviteLookup + ?Sized> ReinviteLookup for LedgeredLookup<'_, L> {
+    fn member<'a>(
+        &'a self,
+        invitee: &'a str,
+        admit: &'a KeyPackageAdmissionRule,
+    ) -> MemberFound<'a> {
+        Box::pin(async move {
+            let (package, inbox) = self.relays.member(invitee, admit).await?;
+            self.recorded(&inbox).then_some((package, inbox))
+        })
+    }
+}
+
+fn urls(endpoints: &[TransportEndpoint]) -> Vec<String> {
+    endpoints
+        .iter()
+        .map(|endpoint| endpoint.0.clone())
+        .collect()
+}
+
+fn member_id(pubkey: &PublicKey) -> MemberId {
+    MemberId::new(pubkey.to_bytes().to_vec())
+}
+
+/// The members `pubkeys` (hex) name; one that is no key names nobody.
+fn parse_member_ids(pubkeys: &[String]) -> Vec<MemberId> {
+    pubkeys
+        .iter()
+        .filter_map(|pubkey| PublicKey::from_hex(pubkey).ok())
+        .map(|pubkey| member_id(&pubkey))
+        .collect()
+}
+
+/// The routing component of a circle routed by `routing_id` on `relays`.
+///
+/// # Errors
+///
+/// In fixed text, naming no relay: a relay Haven would not name to other
+/// members, or a set MDK's component refuses.
+fn routing_of(routing_id: [u8; 32], relays: &[String]) -> Result<NostrRoutingV1> {
+    if !relays
+        .iter()
+        .all(|relay| crate::relay::foreign_relay_dialable(relay))
+    {
+        return Err(CircleError::Mls(
+            "group relay is not a wss URL on a public host".to_owned(),
+        ));
+    }
+    NostrRoutingV1::new(routing_id, relays.to_vec())
+        .map_err(|_| CircleError::Mls("invalid group routing".to_owned()))
+}
+
+/// Whether the runtime answered that it holds no record of the group.
+fn not_held(error: &AccountError) -> bool {
+    matches!(
+        error.as_engine_error(),
+        Some(EngineError::Storage(StorageError::NotFound))
+    )
+}
+
+/// Whether the engine keeps a proposal of `group` a commit could still
+/// carry: one stored unresolved whose epoch is the circle's own or within
+/// the rewind window above it. One whose epoch cannot be read counts: it
+/// cannot be shown to be superseded.
+fn pending_proposal_in_window(
+    store: &SqliteAccountStorage,
+    group: &GroupId,
+) -> StorageResult<bool> {
+    let record = match store.get_group(group) {
+        Ok(record) => record,
+        Err(StorageError::NotFound) => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    let rewind = max_rewind_commits();
+    let anchor = EpochId(record.epoch.0.saturating_sub(rewind));
+    let ceiling = record.epoch.0.saturating_add(rewind);
+    for stored in store.list_messages(group, anchor)? {
+        if !matches!(
+            stored.state,
+            MessageState::Created | MessageState::Retryable
+        ) {
+            continue;
+        }
+        let Some(projection) = StoredMessagePayload::decode(&stored.payload)
+            .ok()
+            .as_ref()
+            .and_then(StoredMessagePayload::as_openmls_wire)
+            .and_then(|message| project_mls_message(&message.payload).ok())
+        else {
+            continue;
+        };
+        if projection.kind == OpenMlsContentKind::Proposal
+            && projection
+                .source_epoch
+                .is_none_or(|epoch| epoch >= record.epoch.0 && epoch <= ceiling)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The oldest transport `created_at` (seconds) of what the engine keeps of
+/// `group` at or after `from_epoch`. `None` when it keeps nothing, and when
+/// any payload does not decode: the oldest of the rest could be later than
+/// the one unread, and no floor is the stream's cold start. A payload that
+/// carries no transport message has no instant and is passed over.
+fn oldest_kept_transport_secs(
+    store: &SqliteAccountStorage,
+    group: &GroupId,
+    from_epoch: u64,
+) -> Option<u64> {
+    let mut oldest: Option<u64> = None;
+    for stored in store.list_messages(group, EpochId(from_epoch)).ok()? {
+        let payload = StoredMessagePayload::decode(&stored.payload).ok()?;
+        if let Some(message) = payload.into_message() {
+            oldest = Some(oldest.map_or(message.timestamp.0, |secs| secs.min(message.timestamp.0)));
+        }
+    }
+    oldest
+}
+
+/// How many of the account's own kind-30443 events one relay is asked for.
+const KEY_PACKAGE_READ_LIMIT: usize = 64;
+
+impl CircleManager {
+    fn publishing(&self) -> Publishing<'_> {
+        Publishing {
+            host: &self.host,
+            state: &self.receive,
+            circles: self,
+        }
+    }
+
+    async fn full_hold(&self) -> Result<Drive<'_>> {
+        self.host.drive().await.map_err(|_| CircleError::EngineHeld)
+    }
+
+    // ---------- Create ----------
+
+    /// Founds a circle with `members` and sends each their Welcome, through
+    /// [`Publishing::create_circle`] in one full hold.
+    ///
+    /// Every invitee must list an inbox relay Haven may dial; the circle's
+    /// relays and the invitees' inboxes are entered in the contamination
+    /// ledger before any is routed; and the circle's row is written in one
+    /// transaction after MDK prepared the group and before anything of it
+    /// is sent. `Ok` is a created circle, whose Welcomes a later drive still
+    /// owes while `outcome.send_owed`; `Err` leaves no circle.
+    ///
+    /// # Errors
+    ///
+    /// [`CircleError::MissingWelcomeRelays`] for an invitee with no inbox
+    /// relay, [`CircleError::NoLocationRelay`] when no relay can be drawn,
+    /// [`CircleError::EngineHeld`] when it cannot be made now, a storage
+    /// error when the ledger or the row could not be written, and MDK's
+    /// refusal by its kind.
+    pub async fn create_circle_driven(
+        &self,
+        members: &[MemberKeyPackage],
+        config: &CircleConfig,
+    ) -> Result<CircleCreated> {
+        let inboxes = invitee_inboxes(members)?;
+        self.create_with(
+            members,
+            config,
+            inboxes,
+            Some(LOCATION_MESSAGE_RETENTION_SECS),
+        )
+        .await
+    }
+
+    async fn create_with(
+        &self,
+        members: &[MemberKeyPackage],
+        config: &CircleConfig,
+        inboxes: Vec<(MemberId, Vec<TransportEndpoint>)>,
+        retention_secs: Option<u64>,
+    ) -> Result<CircleCreated> {
+        // Picked before the group exists, so a refusal leaves nothing behind.
+        let relays = if config.relays.is_empty() {
+            crate::circle::location_pool::pick_location_relays(
+                &self.storage.identity_relay_authorities()?,
+                &invitee_relay_authorities(members),
+            )?
+        } else {
+            config.relays.clone()
+        };
+        // Fresh for every circle, and never the MLS group id (Rule 4).
+        let mut routing_id = [0_u8; 32];
+        OsRng.fill_bytes(&mut routing_id);
+        let routing = encode_nostr_routing_v1(&routing_of(routing_id, &relays)?)
+            .map_err(|_| CircleError::Mls("invalid group routing".to_owned()))?;
+        let mut app_components = vec![AppComponentData {
+            component_id: NOSTR_ROUTING_COMPONENT_ID,
+            data: routing,
+        }];
+        if let Some(secs) = retention_secs {
+            app_components.push(AppComponentData {
+                component_id: GROUP_MESSAGE_RETENTION_COMPONENT_ID,
+                data: secs.to_be_bytes().to_vec(),
+            });
+        }
+        let request = CreateGroupRequest {
+            name: config.name.clone(),
+            description: config.description.clone().unwrap_or_default(),
+            members: key_packages_of(members)?,
+            required_features: Vec::new(),
+            app_components,
+            initial_admins: vec![member_id(&self.host.identity_pubkey())],
+        };
+        let record_relays =
+            |circle: &[TransportEndpoint], inboxes: &[TransportEndpoint]| -> Result<()> {
+                self.record_contaminated(&urls(circle), ContaminationSource::CircleRouting)?;
+                self.record_contaminated(&urls(inboxes), ContaminationSource::Welcome)
+            };
+        let written = Mutex::new(None);
+        let before_publish = |group: &GroupId| -> Result<()> {
+            let now = chrono::Utc::now().timestamp();
+            let circle = Circle {
+                mls_group_id: group.clone(),
+                nostr_group_id: routing_id,
+                display_name: config.name.clone(),
+                circle_type: config.circle_type,
+                relays: relays.clone(),
+                created_at: now,
+                updated_at: now,
+            };
+            // One transaction: a write that fails leaves no row of the circle.
+            self.storage.record_joined_circle(
+                &circle,
+                &CircleMembership {
+                    mls_group_id: group.clone(),
+                    status: MembershipStatus::Accepted,
+                    inviter_pubkey: None,
+                    invited_at: now,
+                    responded_at: Some(now),
+                },
+                &[],
+            )?;
+            *written
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(circle);
+            Ok(())
+        };
+        let mut d = self.full_hold().await?;
+        let outcome = self
+            .publishing()
+            .create_circle(&mut d, request, inboxes, &record_relays, &before_publish)
+            .await?;
+        drop(d);
+        self.reconcile_member_directory_best_effort(DirectoryReconcile::Rewrite)
+            .await;
+        // As stored, where the row can be read back: its name is sanitized.
+        // A read that fails is no failed create.
+        let circle = self
+            .storage
+            .get_circle(&outcome.group_id)
+            .ok()
+            .flatten()
+            .or_else(|| written.into_inner().ok().flatten())
+            .ok_or_else(|| CircleError::NotFound("Circle not found: <redacted>".to_owned()))?;
+        Ok(CircleCreated { circle, outcome })
+    }
+
+    // ---------- Changes ----------
+
+    /// What every change of a circle owes once its hold is released: the
+    /// row follows the routing the engine now holds, and the member
+    /// directory is reconciled, whatever the change did.
+    async fn after_change(
+        &self,
+        group: &GroupId,
+        made: Result<EvolutionOutcome>,
+    ) -> Result<EvolutionOutcome> {
+        if let Ok(outcome) = &made {
+            self.resync_updated_circles(&outcome.replayed).await;
+            if let Err(e) = self.resync_circle_relays_from_mdk(group).await {
+                log::debug!("a circle's row did not follow its routing: {}", e.code());
+            }
+        }
+        self.reconcile_member_directory_best_effort(DirectoryReconcile::Rewrite)
+            .await;
+        made
+    }
+
+    /// Invites `members` to the circle, through [`Publishing::add_members`]
+    /// in one full hold.
+    ///
+    /// Every invitee must list an inbox relay Haven may dial, and those
+    /// relays are entered in the contamination ledger before anything is
+    /// staged: failing either, nothing is asked of MDK.
+    ///
+    /// # Errors
+    ///
+    /// [`CircleError::MissingWelcomeRelays`], a storage error when the
+    /// ledger could not be written, and as [`Publishing::add_members`].
+    pub async fn add_members_driven(
+        &self,
+        group: &GroupId,
+        members: &[MemberKeyPackage],
+    ) -> Result<EvolutionOutcome> {
+        let inboxes = invitee_inboxes(members)?;
+        let invitees = inboxes
+            .into_iter()
+            .zip(key_packages_of(members)?)
+            .map(|((member, inbox), package)| (member, package, inbox))
+            .collect();
+        self.add_with(group, invitees).await
+    }
+
+    async fn add_with(
+        &self,
+        group: &GroupId,
+        invitees: Vec<(MemberId, KeyPackage, Vec<TransportEndpoint>)>,
+    ) -> Result<EvolutionOutcome> {
+        // Recorded whether or not the invite is ever made: the ledger errs
+        // towards a relay that was only named.
+        for (_, _, inbox) in &invitees {
+            self.record_contaminated(&urls(inbox), ContaminationSource::Welcome)?;
+        }
+        self.touch_circle(group)?;
+        let mut d = self.full_hold().await?;
+        let made = self.publishing().add_members(&mut d, group, invitees).await;
+        drop(d);
+        self.after_change(group, made).await
+    }
+
+    /// Removes `member_pubkeys` (hex) from the circle, through
+    /// [`Publishing::remove_members`] in one full hold.
+    ///
+    /// Their member-directory rows are deleted before the removal is asked
+    /// of MDK (owner decision D3): from then on nobody removed is one tap
+    /// from this device's live location, whatever becomes of the commit. The
+    /// reconcile that follows writes back anyone a circle still holds.
+    ///
+    /// # Errors
+    ///
+    /// A storage error when a row could not be deleted, in which case
+    /// nothing was asked of MDK, and as [`Publishing::remove_members`].
+    pub async fn remove_members_driven(
+        &self,
+        group: &GroupId,
+        member_pubkeys: &[String],
+    ) -> Result<EvolutionOutcome> {
+        let made = async {
+            // No reconcile between the delete and the removal: it would
+            // write the rows back.
+            let _directory = self.directory_lock.lock().await;
+            self.touch_circle(group)?;
+            for pubkey in member_pubkeys {
+                self.storage.delete_directory_member(pubkey)?;
+            }
+            let mut d = self.full_hold().await?;
+            self.publishing()
+                .remove_members(&mut d, group, parse_member_ids(member_pubkeys))
+                .await
+        }
+        .await;
+        self.after_change(group, made).await
+    }
+
+    /// Moves the circle onto `new_relays`, through
+    /// [`Publishing::update_relays`] in one full hold. The set is checked
+    /// and entered in the contamination ledger before anything is staged.
+    ///
+    /// # Errors
+    ///
+    /// As [`circle_relays`], a storage error when the ledger could not be
+    /// written, and as [`Publishing::update_relays`].
+    pub async fn update_circle_relays_driven(
+        &self,
+        group: &GroupId,
+        new_relays: &[String],
+    ) -> Result<EvolutionOutcome> {
+        let relays = self.new_circle_relays(new_relays)?;
+        self.touch_circle(group)?;
+        let mut d = self.full_hold().await?;
+        let made = self.publishing().update_relays(&mut d, group, relays).await;
+        drop(d);
+        self.after_change(group, made).await
+    }
+
+    /// Makes `successor` an admin of the circle beside this device, through
+    /// [`Publishing::admin_handoff`] in one full hold.
+    ///
+    /// # Errors
+    ///
+    /// As [`Publishing::admin_handoff`].
+    pub async fn admin_handoff_driven(
+        &self,
+        group: &GroupId,
+        successor: &PublicKey,
+    ) -> Result<EvolutionOutcome> {
+        let mut d = self.full_hold().await?;
+        let made = self
+            .publishing()
+            .admin_handoff(&mut d, group, successor.to_bytes())
+            .await;
+        drop(d);
+        self.after_change(group, made).await
+    }
+
+    /// Takes this device out of the circle's admins, through
+    /// [`Publishing::self_demote`] in one full hold.
+    ///
+    /// # Errors
+    ///
+    /// As [`Publishing::self_demote`].
+    pub async fn self_demote_driven(&self, group: &GroupId) -> Result<EvolutionOutcome> {
+        let mut d = self.full_hold().await?;
+        let made = self.publishing().self_demote(&mut d, group).await;
+        drop(d);
+        self.after_change(group, made).await
+    }
+
+    // ---------- Leave ----------
+
+    /// Leaves the circle, or carries on a leave asked earlier, in one full
+    /// hold: see [`Self::leave_in`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::leave_in`], and [`CircleError::EngineHeld`] when no hold
+    /// can be taken.
+    pub async fn leave_circle_driven(&self, group: &GroupId, now_ms: u64) -> Result<LeaveOutcome> {
+        let mut d = self.full_hold().await?;
+        let outcome = self.leave_in(&mut d, group, now_ms).await;
+        drop(d);
+        self.reconcile_member_directory_best_effort(DirectoryReconcile::Rewrite)
+            .await;
+        outcome
+    }
+
+    /// One step of the circle's leave, in the hold `d`.
+    ///
+    /// A row marked leaving carries on through [`Publishing::resume_leave`].
+    /// Otherwise the leave is planned from the roster: a sole admin with
+    /// other members hands the circle over first
+    /// ([`Publishing::hand_over_and_leave`]), and the successor is kept
+    /// before anything is asked of MDK, so a restart before the leave is
+    /// marked asks the same hand-over again; anyone else leaves through
+    /// [`Publishing::leave`]; and a circle the engine holds no group for
+    /// ends here. [`LeaveStatus::Pending`] is a leave to ask again, never
+    /// one that is done. When the leave ends, the group's MLS state is
+    /// forgotten in the same hold ([`Self::forget_left_groups`]).
+    ///
+    /// A leave not yet marked that fails is not carried on: its successor
+    /// is forgotten in the same call, unless the hand-over it asked for
+    /// stands ([`Self::hand_over_stands`]), which a later drive finishes.
+    ///
+    /// # Errors
+    ///
+    /// A storage error when the rows cannot say whether a leave was asked
+    /// or the successor could not be kept (nothing is asked of MDK), a
+    /// roster that cannot be read, and as the `Publishing` call made.
+    async fn leave_in(
+        &self,
+        d: &mut Drive<'_>,
+        group: &GroupId,
+        now_ms: u64,
+    ) -> Result<LeaveOutcome> {
+        let publishing = self.publishing();
+        let asked = if self.storage.has_leave_intent(group)? {
+            publishing.resume_leave(d, group, now_ms).await
+        } else {
+            let own = self.host.identity_pubkey();
+            let plan = self
+                .host
+                .read_groups(|groups| plan_leave(groups, group, &own))?;
+            let kept = self.kept_successor(group)?.filter(|kept| {
+                self.host
+                    .read_groups(|groups| groups.still_a_member(group, &kept.to_hex()))
+                    .unwrap_or(false)
+            });
+            // Only an admin hands over: the kept successor while one is
+            // kept and still a member, so a retry asks the same hand-over.
+            let successor = match (&plan, kept) {
+                (LeavePlan::AdminHandoff { .. } | LeavePlan::AdminDemote, Some(kept)) => Some(kept),
+                (LeavePlan::AdminHandoff { successor }, None) => {
+                    self.storage
+                        .keep_leave_successor(group, &successor.to_hex())?;
+                    Some(*successor)
+                }
+                _ => None,
+            };
+            let asked = match (plan, successor) {
+                (LeavePlan::OrphanLocalOnly, _) => self
+                    .end_leave(group)
+                    .map(|()| LeaveOutcome {
+                        status: LeaveStatus::Completed,
+                        retry_after_ms: None,
+                        clock_rejected: None,
+                    })
+                    .map_err(|RowsUnread| CircleError::Storage("leave".to_owned())),
+                (_, Some(successor)) => {
+                    publishing
+                        .hand_over_and_leave(d, group, successor.to_bytes(), now_ms)
+                        .await
+                }
+                (_, None) => publishing.leave(d, group, now_ms).await,
+            };
+            // The caller is told it failed: nothing carries it on but a
+            // hand-over it left standing (or the row's mark).
+            if asked.is_err()
+                && !successor.is_some_and(|successor| Self::hand_over_stands(d, group, &successor))
+            {
+                let _ = self.storage.forget_leave_successor(group);
+            }
+            asked
+        };
+        let outcome = asked?;
+        // The row says the leave is asked, or is gone: nothing reads the
+        // successor again.
+        if outcome.status == LeaveStatus::Completed
+            || matches!(self.storage.has_leave_intent(group), Ok(true))
+        {
+            let _ = self.storage.forget_leave_successor(group);
+        }
+        if outcome.status == LeaveStatus::Completed {
+            self.forget_left_groups(d);
+        }
+        Ok(outcome)
+    }
+
+    /// Carries on every leave this device asked for and has not ended: each
+    /// row marked leaving, and each hand-over kept for a leave not yet
+    /// marked. The circles whose leave ended.
+    async fn resume_leaves(&self, d: &mut Drive<'_>, now_ms: u64) -> Vec<GroupId> {
+        let mut left = Vec::new();
+        for circle in self.storage.get_all_circles().unwrap_or_default() {
+            let group = circle.mls_group_id;
+            let asked = matches!(self.storage.has_leave_intent(&group), Ok(true))
+                || matches!(self.kept_successor(&group), Ok(Some(_)));
+            if !asked {
+                continue;
+            }
+            match self.leave_in(d, &group, now_ms).await {
+                Ok(outcome) if outcome.status == LeaveStatus::Completed => left.push(group),
+                Ok(_) => {}
+                Err(e) => log::debug!("a leave was not carried on: {}", e.code()),
+            }
+        }
+        left
+    }
+
+    /// The successor kept for a leave of `group` that hands the circle over
+    /// first.
+    fn kept_successor(&self, group: &GroupId) -> Result<Option<PublicKey>> {
+        Ok(self
+            .storage
+            .leave_successor(group)?
+            .and_then(|hex| PublicKey::from_hex(&hex).ok()))
+    }
+
+    /// Whether a hand-over to `successor` stands: MDK holds a commit of the
+    /// circle unresolved or a change of it queued, or the successor is an
+    /// admin. Only what is read counts.
+    fn hand_over_stands(d: &mut Drive<'_>, group: &GroupId, successor: &PublicKey) -> bool {
+        matches!(d.pending_commit(group), Ok(Some(_)))
+            || d.local(None, |rt| rt.has_queued_outbound_intents(group))
+                .unwrap_or(false)
+            || d.admin_pubkeys(group)
+                .is_ok_and(|admins| admins.contains(&successor.to_bytes()))
+    }
+
+    /// Forgets the MLS state of each group on the durable left-groups list
+    /// (Security Rule 5), in the hold `d`, and drops its route in the same
+    /// hold. A group a circle row names again was joined anew and is let
+    /// go of, as is a disbanded one, whose tombstone the engine keeps; one
+    /// the engine cannot read, and one from whose roster an invitation may
+    /// be held unanswered, are kept and asked about again. While the rows'
+    /// routing claims cannot be read nothing is forgotten: the route
+    /// decision after a forget reads them.
+    fn forget_left_groups(&self, d: &mut Drive<'_>) {
+        let Ok(kept) = self.storage.left_groups() else {
+            return;
+        };
+        for group in kept {
+            match self.storage.get_circle(&group) {
+                Ok(Some(_)) => {
+                    let _ = self.storage.clear_left_group(&group);
+                }
+                Ok(None) => self.forget_left_group(d, &group),
+                Err(_) => {}
+            }
+        }
+    }
+
+    fn forget_left_group(&self, d: &mut Drive<'_>, group: &GroupId) {
+        let members: Vec<MemberId> = match d.group_record(group) {
+            // The engine deleted the live state at the disband and keeps
+            // the tombstone; a group it holds no record of is forgotten.
+            Ok(record) if record.disbanded.is_some() => {
+                let _ = self.storage.clear_left_group(group);
+                return;
+            }
+            Ok(record) => record.members.into_iter().map(|member| member.id).collect(),
+            Err(error) if not_held(&error) => {
+                let _ = self.storage.clear_left_group(group);
+                return;
+            }
+            Err(_) => return,
+        };
+        if self.reinvite_may_be_held(&members) {
+            return;
+        }
+        let Ok(claims) = self.routing_claims() else {
+            return;
+        };
+        if d.forget_group_local(&self.receive, group).is_ok() {
+            crate::relay::fanout::reroute(&***d, &self.host, &claims, group);
+            let _ = self.storage.clear_left_group(group);
+        }
+    }
+
+    /// Puts every group the session held at its open that no circle row
+    /// names and no consented join is owed for on the left-groups list
+    /// (Security Rule 5), once per session. Unread, it is asked again.
+    fn mark_orphaned_groups(&self) {
+        if self.orphans_marked.load(Ordering::Acquire) {
+            return;
+        }
+        let Some(owed) = owed_joins(&self.host) else {
+            return;
+        };
+        for group in self.host.groups_at_open() {
+            if owed.iter().any(|join| &join.group_id == group) {
+                continue;
+            }
+            match self.storage.get_circle(group) {
+                Ok(Some(_)) => {}
+                Ok(None) if self.storage.mark_left_group(group).is_ok() => {}
+                _ => return,
+            }
+        }
+        self.orphans_marked.store(true, Ordering::Release);
+    }
+
+    /// The Rule 5 sweep in a full hold of its own: groups no row names are
+    /// forgotten with what they owe, and every group on the left-groups
+    /// list is asked about again. For a caller that runs a maintenance pass
+    /// in a hold of its own: before the session's first.
+    ///
+    /// # Errors
+    ///
+    /// [`CircleError::EngineHeld`] when no hold can be taken: nothing was
+    /// swept.
+    pub async fn sweep_orphaned_groups(&self) -> Result<()> {
+        let mut d = self.full_hold().await?;
+        self.mark_orphaned_groups();
+        self.forget_left_groups(&mut d);
+        Ok(())
+    }
+
+    // ---------- Locations ----------
+
+    /// Seals `location` for the circle and sends it once to each of its
+    /// relays, through [`Publishing::seal_location`] in a hold of `mode`.
+    /// Whatever holds the circle's sends is told as
+    /// [`LocationSeal::Deferred`], with nothing sealed and nothing kept.
+    ///
+    /// # Errors
+    ///
+    /// [`CircleError::NotFound`] for a circle with no row,
+    /// [`CircleError::EngineHeld`] when no hold can be taken, and as
+    /// [`Publishing::seal_location`].
+    ///
+    /// [`LocationSeal::Deferred`]: crate::relay::fanout::LocationSeal::Deferred
+    pub async fn seal_location_driven(
+        &self,
+        group: &GroupId,
+        location: &LocationMessage,
+        mode: DriveMode,
+    ) -> Result<SealOutcome> {
+        if self.storage.get_circle(group)?.is_none() {
+            return Err(CircleError::NotFound(
+                "Circle not found: <redacted>".to_owned(),
+            ));
+        }
+        let content = location
+            .to_string()
+            .map_err(|_| CircleError::Mls("Failed to serialize location".to_owned()))?;
+        let payload = MarmotAppEvent::new(
+            self.host.identity_pubkey().to_hex(),
+            now_secs(),
+            u64::from(KIND_LOCATION_UPDATE),
+            vec![],
+            content,
+        )
+        .encode()
+        .map_err(|_| CircleError::Mls("Failed to encode location".to_owned()))?;
+        let mut rx = self
+            .host
+            .receive(mode)
+            .await
+            .map_err(|_| CircleError::EngineHeld)?;
+        self.publishing()
+            .seal_location(&mut rx, group, payload)
+            .await
+    }
+
+    // ---------- Repair ----------
+
+    /// The user's repair of a circle: asks MDK for a self-update of this
+    /// device's leaf (`schedule_manual_self_update`), which a later
+    /// maintenance pass makes, spaced like every other self-update.
+    ///
+    /// Declined ([`RepairOutcome::Skipped`]) when the circle is halted, its
+    /// epoch changed or traffic arrived moments ago, a proposal waits for a
+    /// commit, or a repair was confirmed in the last 24 hours; deferred
+    /// while anything holds the circle's sends. The 24 hours are charged
+    /// only when MDK reports the self-update confirmed
+    /// ([`Self::charge_confirmed_repairs`]), in this process or a later
+    /// one: the obligation's id is kept in the rows before the hold ends.
+    ///
+    /// # Errors
+    ///
+    /// [`CircleError::NotFound`] for a circle with no row, a storage error
+    /// when its rotation state cannot be read or the obligation's id could
+    /// not be kept (MDK holds the obligation, and asking again keeps it),
+    /// and [`CircleError::EngineHeld`] when no hold can be taken.
+    pub async fn repair_epoch_rotation(
+        &self,
+        group: &GroupId,
+        now_secs: u64,
+    ) -> Result<RepairOutcome> {
+        let circle = self
+            .storage
+            .get_circle(group)
+            .map_err(|e| redact_storage_error(&e))?
+            .ok_or_else(|| CircleError::NotFound("Circle not found: <redacted>".to_owned()))?;
+        let state = self
+            .storage
+            .circle_rotation_state(&circle.nostr_group_id)
+            .map_err(|e| redact_storage_error(&e))?;
+        let mut d = self.full_hold().await?;
+        // A proposal MDK is about to commit itself, or one a member's
+        // commit could still carry; unread, the repair is declined.
+        let pending_proposal = d
+            .local(Some(group), |rt| {
+                rt.scheduled_self_remove_auto_commit_delay_ms(group)
+            })
+            .map_or(true, |delay| delay.is_some())
+            || pending_proposal_in_window(self.host.store(), group).unwrap_or(true);
+        let decision = rotation_decision(&RotationInputs {
+            group_is_unrecoverable: d
+                .group_record(group)
+                .map_or(true, |record| record.unrecoverable),
+            last_epoch_change_at: secs_from_ms(state.last_epoch_change_seen_at_ms),
+            last_rotation_at: secs_from_ms(state.last_rotation_at_ms),
+            last_inbound_event_at: secs_from_ms(state.last_inbound_event_at_ms),
+            pending_proposal,
+            now: now_secs,
+        });
+        if let RotationDecision::Skip(reason) = decision {
+            return Ok(RepairOutcome::Skipped(reason));
+        }
+        if self.publishing().send_held(&mut d, group) != SendHeld::Nothing {
+            return Ok(RepairOutcome::Deferred);
+        }
+        let Ok(obligation) = d.local(Some(group), |rt| rt.schedule_manual_self_update(group))
+        else {
+            return Ok(RepairOutcome::Refused);
+        };
+        // In the hold: no pass completes the obligation before its id is
+        // kept.
+        self.storage
+            .note_repair_asked(group, obligation.as_slice())
+            .map_err(|e| redact_storage_error(&e))?;
+        drop(d);
+        Ok(RepairOutcome::Scheduled)
+    }
+
+    /// Charges the 24 hours to each circle whose repair MDK reports made
+    /// and confirmed — its maintenance obligation complete — and lets go of
+    /// one MDK ended any other way. One still open, or unread, is asked
+    /// about again after the next maintenance pass, in whichever process
+    /// runs it.
+    fn charge_confirmed_repairs(&self) {
+        use cgka_traits::storage::MaintenanceStorage as _;
+        for (group, obligation) in self.storage.asked_repairs().unwrap_or_default() {
+            let Ok(owed) = self
+                .host
+                .store()
+                .list_maintenance_obligations_for_group(&group)
+            else {
+                continue;
+            };
+            let phase = owed
+                .iter()
+                .find(|owed| owed.id.as_slice() == obligation)
+                .map(|owed| owed.phase);
+            let settled = match phase {
+                Some(MaintenancePhase::Complete) => {
+                    // Unwritten, it is charged after the next pass.
+                    self.storage
+                        .get_circle(&group)
+                        .and_then(|circle| {
+                            circle.map_or(Ok(()), |circle| {
+                                self.storage.note_rotation_confirmed(
+                                    &circle.nostr_group_id,
+                                    chrono::Utc::now().timestamp_millis(),
+                                )
+                            })
+                        })
+                        .is_ok()
+                }
+                Some(MaintenancePhase::Failed) | None => true,
+                Some(_) => false,
+            };
+            if settled {
+                let _ = self.storage.forget_asked_repair(&group, &obligation);
+            }
+        }
+    }
+
+    // ---------- Foreground drive ----------
+
+    /// The drive the app makes in front: one full hold that forgets what
+    /// Rule 5 says must go, resumes everything MDK owes
+    /// ([`Publishing::resume`]) and carries on every leave asked for; then,
+    /// with the hold released, the Welcomes that found no route and the
+    /// re-invites MDK owes, each looked up through a [`LedgeredLookup`].
+    ///
+    /// A group no row names is forgotten before the resume, and what it
+    /// owed goes with it. Only that stops a founding Welcome its create
+    /// left unsealed: the resume's pass seals one and sends it where its
+    /// invitee's inbox is routed. One whose forget is deferred, its routing
+    /// claims unread or an invitation held unanswered from its roster,
+    /// stays live through the resume, which withdraws a sealed Welcome of
+    /// it before its pass ([`Publishing::withdraw_unwanted_welcomes`]) and
+    /// does not list an unsealed one. `resumed` is handed back whole: its
+    /// `retry_after_ms` and `maintenance_after_ms` say when MDK next has
+    /// something due, and the manager holds no drive back on either.
+    ///
+    /// # Errors
+    ///
+    /// [`CircleError::EngineHeld`] when no hold can be taken: nothing was
+    /// done.
+    pub async fn drive_foreground(&self, now_ms: u64) -> Result<ForegroundDrive> {
+        self.ensure_session().await;
+        let publishing = self.publishing();
+        let mut d = self.full_hold().await?;
+        self.mark_orphaned_groups();
+        self.forget_left_groups(&mut d);
+        self.receive.seed_stall_from_retained(&mut d);
+        let resumed = publishing.resume(&mut d).await;
+        let left = self.resume_leaves(&mut d, now_ms).await;
+        drop(d);
+        self.after_maintenance().await;
+        self.resync_updated_circles(&resumed.replayed).await;
+        let lookup = LedgeredLookup {
+            relays: &*self.relays,
+            storage: &self.storage,
+        };
+        // A hold refused here leaves both owed to the next drive.
+        let _ = publishing.route_welcomes(&lookup).await;
+        let reinvited = publishing
+            .reinvite(&lookup, now_ms)
+            .await
+            .unwrap_or_default();
+        self.reconcile_member_directory_best_effort(DirectoryReconcile::Rewrite)
+            .await;
+        Ok(ForegroundDrive {
+            resumed,
+            left,
+            reinvited,
+        })
+    }
+
+    // ---------- KeyPackage ----------
+
+    /// One tick of the account's `KeyPackage` upkeep: the own relays are
+    /// read for the slot, with no hold taken; MDK is told what they serve;
+    /// and one maintenance pass in a full hold provisions, republishes or
+    /// replaces as MDK decides. The hold forgets what Rule 5 says must go
+    /// before the pass, as [`Self::drive_foreground`] does before its own,
+    /// and withdraws each sealed Welcome owed that no row names
+    /// ([`Publishing::withdraw_unwanted_welcomes`]); while one of those is
+    /// left that is not known to be of a circle a row names, the tick runs
+    /// no pass, as when none is due. A founding Welcome a create left
+    /// unsealed is not among them: only the forget stops it, and where the
+    /// forget is deferred the pass seals it and sends it where its
+    /// invitee's inbox is routed.
+    ///
+    /// A session that was told no own endpoints, because the stored lists
+    /// could not be read, is told them again first.
+    ///
+    /// # Errors
+    ///
+    /// A storage error when the own relay list cannot be read,
+    /// [`CircleError::EngineHeld`] when no hold can be taken, and the pass's
+    /// error by its kind.
+    pub async fn maintain_key_package(&self) -> Result<KpMaintenanceOutcome> {
+        if self.own_endpoints_unread.load(Ordering::Acquire) {
+            let _ = self.refresh_own_endpoints();
+        }
+        let (_, own_relays) = stored_own_endpoints(&self.storage)?;
+        if own_relays.is_empty() {
+            return Ok(KpMaintenanceOutcome::no_op(0, 0));
+        }
+        let own = self.host.identity_pubkey();
+        let filter = Filter::new()
+            .kind(Kind::Custom(KIND_MARMOT_KEY_PACKAGE))
+            .author(own)
+            .limit(KEY_PACKAGE_READ_LIMIT);
+        // A read that failed answered nothing: no slot is provisioned on it.
+        let answers = self
+            .relays
+            .fetch_events_per_relay(filter, &urls(&own_relays))
+            .await
+            .unwrap_or_default();
+        let before = self
+            .host
+            .key_package_state()
+            .await
+            .map_err(CircleError::from_session)?;
+        let read = classify_own_slot(&answers, &own, &before);
+        let mut d = self.full_hold().await?;
+        // The pass sends whatever a live group owes, a row or none.
+        self.mark_orphaned_groups();
+        self.forget_left_groups(&mut d);
+        let all_named = self.publishing().withdraw_unwanted_welcomes(&mut d);
+        let _retracted = d
+            .note_own_slot_read(&read)
+            .await
+            .map_err(CircleError::from_session)?;
+        let ran = if all_named {
+            Some(d.run_maintenance(&self.receive).await)
+        } else {
+            None
+        };
+        drop(d);
+        self.after_maintenance().await;
+        if let Some(ran) = ran {
+            // The pass folded what it did; its events are the rows' to keep.
+            let _ = self.persist(&ran.map_err(CircleError::from_session)?.events);
+        }
+        let after = self
+            .host
+            .key_package_state()
+            .await
+            .map_err(CircleError::from_session)?;
+        Ok(KpMaintenanceOutcome::of_tick(&answers, &before, &after))
+    }
+}
+
+/// Each invitee and the inbox relays their Welcome goes to.
+///
+/// # Errors
+///
+/// [`CircleError::MissingWelcomeRelays`] for one who lists no inbox relay
+/// Haven may dial.
+fn invitee_inboxes(
+    members: &[MemberKeyPackage],
+) -> Result<Vec<(MemberId, Vec<TransportEndpoint>)>> {
+    members
+        .iter()
+        .map(|member| {
+            let inbox = welcome_route(member)?
+                .into_iter()
+                .map(TransportEndpoint)
+                .collect();
+            Ok((member_id(&member.key_package_event.pubkey), inbox))
+        })
+        .collect()
+}
+
+/// Runs `work`, whose sockets are real, with a paused test clock held
+/// still: one that ran ahead of them would end every wait at once. Tokio
+/// does not advance a paused clock while a blocking task is outstanding.
+#[cfg(any(test, feature = "test-utils"))]
+async fn at_socket_pace<T>(work: impl Future<Output = T>) -> T {
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let holding = tokio::task::spawn_blocking(move || {
+        let _ = held.recv();
+    });
+    let done = work.await;
+    drop(release);
+    let _ = holding.await;
+    done
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+impl CircleManager {
+    /// Founds a circle as [`Self::create_circle_driven`] does, with a
+    /// loopback relay standing in for every invitee's inbox, and hands back
+    /// each Welcome as that relay was sent it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::create_circle_driven`].
+    pub async fn create_circle(
+        &self,
+        sender_keys: &Keys,
+        members: Vec<MemberKeyPackage>,
+        config: &CircleConfig,
+    ) -> Result<CircleCreationResult> {
+        debug_assert_eq!(sender_keys.public_key(), self.host.identity_pubkey());
+        self.create_circle_declaring_retention(
+            members,
+            config,
+            Some(LOCATION_MESSAGE_RETENTION_SECS),
+        )
+        .await
+    }
+
+    /// [`Self::create_circle`], with the circle's retention component as a
+    /// test declares it: `None` for a circle that carries none.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::create_circle_driven`].
+    pub async fn create_circle_declaring_retention(
+        &self,
+        members: Vec<MemberKeyPackage>,
+        config: &CircleConfig,
+        retention_secs: Option<u64>,
+    ) -> Result<CircleCreationResult> {
+        for member in &members {
+            welcome_route(member)?;
+        }
+        let capture = crate::relay::scripted_relay::ScriptedRelay::start();
+        let inboxes = members
+            .iter()
+            .map(|member| {
+                (
+                    member_id(&member.key_package_event.pubkey),
+                    vec![TransportEndpoint(capture.url().to_owned())],
+                )
+            })
+            .collect();
+        let created =
+            at_socket_pace(self.create_with(&members, config, inboxes, retention_secs)).await?;
+        let welcome_events = capture
+            .published()
+            .into_iter()
+            .filter(|event| event.kind == Kind::GiftWrap)
+            .filter_map(|event| {
+                let recipient = welcome_recipient(&event)?;
+                let member = members
+                    .iter()
+                    .find(|member| member.key_package_event.pubkey == recipient)?;
+                Some(GiftWrappedWelcome {
+                    recipient_pubkey: recipient.to_hex(),
+                    recipient_relays: member.inbox_relays.clone(),
+                    event,
+                })
+            })
+            .collect();
+        Ok(CircleCreationResult {
+            circle: created.circle,
+            welcome_events,
+        })
+    }
+
+    /// Routes the circle's sends to `capture` until its route is next
+    /// decided: how a fixture reads what a change sent.
+    fn route_to(
+        &self,
+        group: &GroupId,
+        capture: &crate::relay::scripted_relay::ScriptedRelay,
+    ) -> Result<()> {
+        let (routing_id, _) = self
+            .host
+            .read_groups(|groups| groups.group_routing(group))
+            .map_err(CircleError::from_session)?;
+        self.host.routing().set_circle(
+            routing_id.to_vec(),
+            Some(crate::relay::runtime_transport::CircleRoute {
+                group: group.clone(),
+                relays: vec![TransportEndpoint(capture.url().to_owned())],
+                retained_since: None,
+            }),
+        );
+        Ok(())
+    }
+
+    /// Invites `members` as [`Self::add_members_driven`] does, over a
+    /// loopback relay that acknowledges: the commit and the Welcomes as it
+    /// was sent them.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::add_members_driven`], and when no commit was sent.
+    pub async fn add_members_for_test(
+        &self,
+        group: &GroupId,
+        members: &[MemberKeyPackage],
+    ) -> Result<(Event, Vec<Event>)> {
+        let capture = crate::relay::scripted_relay::ScriptedRelay::start();
+        let invitees = members
+            .iter()
+            .zip(key_packages_of(members)?)
+            .map(|(member, package)| {
+                (
+                    member_id(&member.key_package_event.pubkey),
+                    package,
+                    vec![TransportEndpoint(capture.url().to_owned())],
+                )
+            })
+            .collect();
+        self.route_to(group, &capture)?;
+        let _made = at_socket_pace(self.add_with(group, invitees)).await?;
+        let (commits, welcomes): (Vec<Event>, Vec<Event>) = capture
+            .published()
+            .into_iter()
+            .partition(|event| event.kind == Kind::MlsGroupMessage);
+        let commit = commits
+            .into_iter()
+            .next()
+            .ok_or_else(|| CircleError::Mls("no commit was sent".to_owned()))?;
+        Ok((commit, welcomes))
+    }
+
+    /// Moves the circle onto `relays` as
+    /// [`Self::update_circle_relays_driven`] does, over a loopback relay
+    /// that acknowledges: the commit as it was sent it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::update_circle_relays_driven`], and when no commit was
+    /// sent.
+    pub async fn update_relays_for_test(
+        &self,
+        group: &GroupId,
+        relays: &[String],
+    ) -> Result<Event> {
+        let capture = crate::relay::scripted_relay::ScriptedRelay::start();
+        self.route_to(group, &capture)?;
+        let _made = at_socket_pace(self.update_circle_relays_driven(group, relays)).await?;
+        capture
+            .published()
+            .into_iter()
+            .find(|event| event.kind == Kind::MlsGroupMessage)
+            .ok_or_else(|| CircleError::Mls("no commit was sent".to_owned()))
+    }
+
+    /// Asks to leave the circle as [`Self::leave_circle_driven`] does, over
+    /// a loopback relay that acknowledges: the proposal as it was sent it,
+    /// `None` when the call sent none.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::leave_circle_driven`].
+    pub async fn propose_leave(&self, group: &GroupId) -> Result<Option<Event>> {
+        let capture = crate::relay::scripted_relay::ScriptedRelay::start();
+        self.route_to(group, &capture)?;
+        let now_ms = now_secs().saturating_mul(1_000);
+        at_socket_pace(self.leave_circle_driven(group, now_ms)).await?;
+        Ok(capture
+            .published()
+            .into_iter()
+            .find(|event| event.kind == Kind::MlsGroupMessage))
+    }
+
+    /// Seals `location` as [`Self::seal_location_driven`] does in a full
+    /// hold: the sealed event, the routing id it is tagged with and the
+    /// row's relays.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::seal_location_driven`], and when the circle's sends are
+    /// held.
+    pub async fn seal_location_for_test(
+        &self,
+        group: &GroupId,
+        location: &LocationMessage,
+    ) -> Result<(Event, [u8; 32], Vec<String>)> {
+        use crate::relay::fanout::LocationSeal;
+        let relays = self
+            .storage
+            .get_circle(group)?
+            .map(|circle| circle.relays)
+            .unwrap_or_default();
+        let outcome = self
+            .seal_location_driven(group, location, DriveMode::Full)
+            .await?;
+        match outcome.seal {
+            LocationSeal::Sealed {
+                event: Some(event),
+                nostr_group_id,
+                ..
+            } => Ok((*event, nostr_group_id, relays)),
+            _ => Err(CircleError::Mls("the location was not sealed".to_owned())),
+        }
+    }
+
+    /// A manager over a session a test opened itself, with rows of its own
+    /// in memory: none of the session's circles has one.
+    ///
+    /// # Panics
+    ///
+    /// When the in-memory rows cannot be opened: a test's setup.
+    #[cfg(test)]
+    pub(crate) fn over_host_for_test(host: Arc<SessionHost>, keys: &Keys) -> Self {
+        let storage = Arc::new(CircleStorage::in_memory().expect("rows in memory"));
+        Self::over(
+            Path::new(""),
+            keys,
+            storage,
+            Arc::new(RelayManager::new()),
+            host,
+        )
     }
 }
 
@@ -7266,6 +5988,15 @@ impl CircleRows for CircleManager {
         Ok(self
             .host
             .read_groups(|groups| claims_of(rows, |group| groups.epoch(group).ok())))
+    }
+
+    // The row itself, not its claims: a final "no" withdraws the circle's
+    // Welcomes, so it is said only of a group no row holds.
+    fn names(&self, group: &GroupId) -> std::result::Result<bool, RowsUnread> {
+        self.storage
+            .get_circle(group)
+            .map(|row| row.is_some())
+            .map_err(|_| RowsUnread)
     }
 }
 
@@ -7518,7 +6249,7 @@ mod spine_tests {
         let CircleError::Mls(said) = &refused else {
             panic!("a held store was not refused as a session error");
         };
-        assert!(said.contains(crate::nostr::mls::storage::SESSION_BUSY_MARKER));
+        assert_eq!(said, &crate::nostr::NostrError::SessionBusy.to_string());
         drop(first);
         let _second = opened_in(&dir, &keys);
     }
@@ -7527,22 +6258,23 @@ mod spine_tests {
     /// open, and no cause's sentence carries anything of the store.
     #[test]
     fn a_held_store_is_the_only_failed_open_told_as_a_busy_session() {
-        let busy = crate::nostr::mls::storage::SESSION_BUSY_MARKER;
+        let busy = crate::nostr::NostrError::SessionBusy.to_string();
         let said = |cause| match open_refused(cause) {
             CircleError::Mls(said) => said,
             _ => panic!("a failed open was not a session error"),
         };
 
-        assert!(said(OpenError::SessionHeld).contains(busy));
+        assert_eq!(said(OpenError::SessionHeld), busy);
         for cause in [
             OpenError::StoreUnreadable,
             OpenError::Engine,
             OpenError::Keyring,
         ] {
             assert!(!said(cause).is_empty());
-            assert!(!said(cause).contains(busy));
+            assert_ne!(said(cause), busy);
         }
         assert_ne!(said(OpenError::Engine), said(OpenError::StoreUnreadable));
+        assert_eq!(said(OpenError::Engine), "MDK error");
         assert_eq!(said(OpenError::Keyring), "Storage error");
     }
 
@@ -8008,7 +6740,7 @@ mod spine_tests {
             convergence: None,
         })
         .unwrap_or_else(|_| panic!("a pass that did not finish does not fail the open"));
-        let manager = CircleManager::over(dir.path(), &keys, storage, relays, host);
+        let manager = CircleManager::over(dir.path(), &keys, storage, relays, Arc::new(host));
         assert!(manager.host().session_held().is_some(), "premise: no hold");
         let circles = [
             unread_circle(&manager, [1; 32]),
@@ -8448,6 +7180,2830 @@ mod spine_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod send_tests {
+    use std::sync::atomic::{AtomicI64, AtomicUsize};
+
+    use cgka_traits::engine::SendIntent;
+    use cgka_traits::storage::MaintenanceStorage as _;
+    use cgka_traits::{SystemWallClock, Timestamp, TransportDeliveryPlane, WallClock};
+    use marmot_session::TransportRoutingPolicy as _;
+
+    use super::*;
+    use crate::circle::relay_prefs::RelayType;
+    use crate::circle::types::CircleType;
+    use crate::nostr::mls::epoch_stall::EPOCH_STALL_BACKFILL_THRESHOLD;
+    use crate::nostr::mls::host_tests::circle_request_at;
+    use crate::nostr::mls::types::{IngestOutcome, WelcomeAcceptance};
+    use crate::nostr::mls::{accept_welcome, build_kp_maintenance_events, ingest, ScreenedIngest};
+    use crate::relay::fanout::{
+        welcome_states, EvolutionStatus, LocationSeal, WelcomeState, LEAVE_BOUND_MS,
+    };
+    use crate::relay::maintenance::{key_package_from_event, KpMaintenanceAction};
+    use crate::relay::scripted_relay::{ScriptedRelay, Verdict};
+    use crate::relay::VerifiedEvent;
+
+    const ROUTING: [u8; 32] = [0x6d; 32];
+    const NOW_MS: u64 = 1_900_000_000_000;
+
+    struct Device {
+        manager: CircleManager,
+        keys: Keys,
+        dir: tempfile::TempDir,
+    }
+
+    fn device() -> Device {
+        let dir = tempfile::tempdir().expect("a directory");
+        let keys = Keys::generate();
+        let manager = CircleManager::new_unencrypted(dir.path(), &keys).expect("a manager");
+        Device { manager, keys, dir }
+    }
+
+    /// The same account in a new process: the session and the rows reopened.
+    fn restarted(device: Device) -> Device {
+        let Device { manager, keys, dir } = device;
+        drop(manager);
+        let manager = CircleManager::new_unencrypted(dir.path(), &keys).expect("reopened");
+        Device { manager, keys, dir }
+    }
+
+    fn endpoint(relay: &ScriptedRelay) -> TransportEndpoint {
+        TransportEndpoint(relay.url().to_owned())
+    }
+
+    /// `device` as someone may invite it, listing `inbox` as its inbox.
+    async fn invitable(device: &Device, inbox: &[&str]) -> MemberKeyPackage {
+        let relays: Vec<String> = inbox.iter().map(|&relay| relay.to_owned()).collect();
+        let minted = build_kp_maintenance_events(
+            device.manager.host(),
+            &device.keys,
+            &["wss://packages.example.com".to_owned()],
+            None,
+            None,
+        )
+        .await
+        .expect("a key package");
+        MemberKeyPackage {
+            key_package_event: minted.event,
+            inbox_relays: relays,
+            nip65_relays: vec![],
+            nip65_write_relays: vec![],
+        }
+    }
+
+    async fn package_of(device: &Device) -> KeyPackage {
+        let member = invitable(device, &["wss://inbox.example.com"]).await;
+        key_package_from_event(&member.key_package_event).expect("a package")
+    }
+
+    fn row(manager: &CircleManager, group: &GroupId, routing_id: [u8; 32]) {
+        let circle = Circle {
+            mls_group_id: group.clone(),
+            nostr_group_id: routing_id,
+            display_name: "Test".to_owned(),
+            circle_type: CircleType::LocationSharing,
+            relays: Vec::new(),
+            created_at: 1,
+            updated_at: 1,
+        };
+        let membership = CircleMembership {
+            mls_group_id: group.clone(),
+            status: MembershipStatus::Accepted,
+            inviter_pubkey: None,
+            invited_at: 1,
+            responded_at: Some(1),
+        };
+        manager
+            .storage
+            .record_joined_circle(&circle, &membership, &[])
+            .expect("the row is kept");
+    }
+
+    /// A circle founded straight on the session with `members`, routed on
+    /// `relay`, and its row.
+    async fn founded(
+        manager: &CircleManager,
+        relay: &ScriptedRelay,
+        members: Vec<KeyPackage>,
+    ) -> GroupId {
+        let request = circle_request_at(ROUTING, &[endpoint(relay)], members);
+        let mut d = manager.host().drive().await.expect("a hold");
+        let (group, _unread) = d
+            .create_group(request)
+            .await
+            .unwrap_or_else(|_| panic!("the circle is created"));
+        row(manager, &group, ROUTING);
+        crate::relay::fanout::reroute(&**d, manager.host(), &[], &group);
+        drop(d);
+        group
+    }
+
+    /// Every insert into `table` fails from here on.
+    fn fail_writes_to(manager: &CircleManager, table: &str) {
+        manager
+            .storage
+            .conn()
+            .lock()
+            .expect("the store")
+            .execute_batch(&format!(
+                "CREATE TRIGGER refuse_{table} BEFORE INSERT ON {table} \
+                 BEGIN SELECT RAISE(ABORT, 'refused'); END;"
+            ))
+            .expect("the trigger");
+    }
+
+    fn allow_writes_to(manager: &CircleManager, table: &str) {
+        manager
+            .storage
+            .conn()
+            .lock()
+            .expect("the store")
+            .execute_batch(&format!("DROP TRIGGER refuse_{table};"))
+            .expect("the trigger is dropped");
+    }
+
+    fn poison(storage: &Arc<CircleStorage>) {
+        let storage = Arc::clone(storage);
+        let _ = std::thread::spawn(move || {
+            let _held = storage.conn().lock();
+            panic!("the test poisons the store's lock");
+        })
+        .join();
+    }
+
+    // The method's path is not general over the reads' borrow.
+    #[allow(clippy::redundant_closure_for_method_calls)]
+    fn live(manager: &CircleManager) -> Vec<GroupId> {
+        manager.host().read_groups(|groups| groups.live_group_ids())
+    }
+
+    fn rows(manager: &CircleManager) -> usize {
+        manager.storage.get_all_circles().expect("the rows").len()
+    }
+
+    fn of_kind(relay: &ScriptedRelay, kind: Kind) -> usize {
+        relay
+            .published()
+            .iter()
+            .filter(|event| event.kind == kind)
+            .count()
+    }
+
+    fn commits_on(relay: &ScriptedRelay) -> usize {
+        of_kind(relay, Kind::MlsGroupMessage)
+    }
+
+    fn ledger(manager: &CircleManager) -> Vec<String> {
+        manager
+            .storage
+            .list_contaminated_relays()
+            .expect("the ledger")
+    }
+
+    fn routed(manager: &CircleManager, group: &GroupId) -> bool {
+        manager
+            .host()
+            .routing()
+            .group_subscriptions()
+            .iter()
+            .any(|held| held.group_id == *group)
+    }
+
+    fn epoch(manager: &CircleManager, group: &GroupId) -> u64 {
+        manager
+            .host()
+            .read_groups(|groups| groups.epoch(group))
+            .expect("the epoch")
+    }
+
+    fn config(relays: &[&str]) -> CircleConfig {
+        CircleConfig::new("Family").with_relays(relays.iter().map(|&relay| relay.to_owned()))
+    }
+
+    // ---------- Create ----------
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn two_creates_draw_different_routing_ids_and_neither_is_the_mls_group_id() {
+        let alice = device();
+        let relays = config(&["wss://circle.example.com"]);
+        let mut made = Vec::new();
+        for _ in 0..2 {
+            let created = alice
+                .manager
+                .create_circle_driven(&[], &relays)
+                .await
+                .expect("created");
+            made.push(created.circle);
+        }
+        assert_ne!(made[0].nostr_group_id, made[1].nostr_group_id);
+        for circle in &made {
+            assert_ne!(
+                circle.nostr_group_id.as_slice(),
+                circle.mls_group_id.as_slice()
+            );
+            let (engine_id, engine_relays) = alice
+                .manager
+                .host()
+                .read_groups(|groups| groups.group_routing(&circle.mls_group_id))
+                .expect("the routing");
+            assert_eq!(
+                engine_id, circle.nostr_group_id,
+                "the row holds the engine's id"
+            );
+            assert_eq!(engine_relays, ["wss://circle.example.com"]);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_create_names_its_creator_admin() {
+        let alice = device();
+        let created = alice
+            .manager
+            .create_circle_driven(&[], &config(&["wss://circle.example.com"]))
+            .await
+            .expect("created");
+        let admins = alice
+            .manager
+            .host()
+            .read_groups(|groups| groups.admin_pubkeys(&created.circle.mls_group_id))
+            .expect("the admins");
+        assert_eq!(admins, [alice.keys.public_key().to_bytes()]);
+    }
+
+    async fn declared_retention(manager: &CircleManager, group: &GroupId) -> Option<Vec<u8>> {
+        manager
+            .host()
+            .receive(DriveMode::FinishOnly)
+            .await
+            .expect("a hold")
+            .app_component(group, GROUP_MESSAGE_RETENTION_COMPONENT_ID)
+            .expect("the components")
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_created_circle_declares_the_location_retention() {
+        let alice = device();
+        let relays = config(&["wss://circle.example.com"]);
+        let created = alice
+            .manager
+            .create_circle_driven(&[], &relays)
+            .await
+            .expect("created");
+        assert_eq!(
+            declared_retention(&alice.manager, &created.circle.mls_group_id).await,
+            Some(LOCATION_MESSAGE_RETENTION_SECS.to_be_bytes().to_vec())
+        );
+
+        let bare = alice
+            .manager
+            .create_circle_declaring_retention(vec![], &relays, None)
+            .await
+            .expect("created");
+        assert_eq!(
+            declared_retention(&alice.manager, &bare.circle.mls_group_id).await,
+            None,
+            "the seam founds a circle that declares none"
+        );
+    }
+
+    /// The row is the create's own: its ids, name, type and relays, with an
+    /// accepted membership, and the invitee's Welcome reaches their inbox.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_created_circles_row_is_written_from_the_create_outcome() {
+        let (alice, bob) = (device(), device());
+        let inbox = ScriptedRelay::start();
+        let member = invitable(&bob, &["wss://inbox.example.com"]).await;
+        let inboxes = vec![(member_id(&bob.keys.public_key()), vec![endpoint(&inbox)])];
+
+        let created = alice
+            .manager
+            .create_with(
+                &[member],
+                &config(&["wss://circle.example.com"]),
+                inboxes,
+                Some(LOCATION_MESSAGE_RETENTION_SECS),
+            )
+            .await
+            .expect("created");
+
+        let stored = alice
+            .manager
+            .storage
+            .get_circle(&created.outcome.group_id)
+            .expect("the rows")
+            .expect("the row");
+        assert_eq!(stored.mls_group_id, created.circle.mls_group_id);
+        assert_eq!(stored.display_name, "Family");
+        assert_eq!(stored.circle_type, CircleType::LocationSharing);
+        assert_eq!(stored.relays, ["wss://circle.example.com"]);
+        let membership = alice
+            .manager
+            .storage
+            .get_membership(&stored.mls_group_id)
+            .expect("the rows")
+            .expect("the membership");
+        assert_eq!(membership.status, MembershipStatus::Accepted);
+        assert_eq!(created.outcome.welcomes_total, 1);
+        assert_eq!(created.outcome.welcomes_sent, 1);
+        assert_eq!(of_kind(&inbox, Kind::GiftWrap), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn welcome_cascade_relays_are_recorded_as_contaminated() {
+        let (alice, bob) = (device(), device());
+        let inbox = ScriptedRelay::start();
+        let member = invitable(&bob, &["wss://inbox.example.com"]).await;
+        let inboxes = vec![(member_id(&bob.keys.public_key()), vec![endpoint(&inbox)])];
+        let before = ledger(&alice.manager);
+        assert!(!before.contains(&inbox.url().to_owned()), "premise");
+
+        alice
+            .manager
+            .create_with(
+                &[member],
+                &config(&["wss://circle.example.com"]),
+                inboxes,
+                None,
+            )
+            .await
+            .expect("created");
+
+        let recorded = ledger(&alice.manager);
+        assert!(recorded.contains(&"wss://circle.example.com".to_owned()));
+        assert!(recorded.contains(&inbox.url().to_owned()));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_ledger_write_creates_nothing_and_sends_nothing() {
+        let (alice, bob) = (device(), device());
+        let inbox = ScriptedRelay::start();
+        let member = invitable(&bob, &["wss://inbox.example.com"]).await;
+        let inboxes = vec![(member_id(&bob.keys.public_key()), vec![endpoint(&inbox)])];
+        fail_writes_to(&alice.manager, "contaminated_relays");
+
+        let refused = alice
+            .manager
+            .create_with(
+                &[member],
+                &config(&["wss://circle.example.com"]),
+                inboxes,
+                None,
+            )
+            .await;
+
+        assert!(refused.is_err());
+        assert_eq!(rows(&alice.manager), 0);
+        assert!(live(&alice.manager).is_empty());
+        assert!(inbox.published().is_empty());
+    }
+
+    /// The circle's row is one transaction: a write that fails after the
+    /// circle's own row went in leaves no row, no group and no Welcome.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_row_write_that_fails_part_way_creates_nothing_and_sends_nothing() {
+        let (alice, bob) = (device(), device());
+        let inbox = ScriptedRelay::start();
+        let member = invitable(&bob, &["wss://inbox.example.com"]).await;
+        let inboxes = vec![(member_id(&bob.keys.public_key()), vec![endpoint(&inbox)])];
+        fail_writes_to(&alice.manager, "circle_memberships");
+
+        let refused = alice
+            .manager
+            .create_with(
+                &[member],
+                &config(&["wss://circle.example.com"]),
+                inboxes,
+                None,
+            )
+            .await;
+
+        assert!(refused.is_err());
+        let kept: i64 = alice
+            .manager
+            .storage
+            .conn()
+            .lock()
+            .expect("the store")
+            .query_row("SELECT COUNT(*) FROM circles", [], |row| row.get(0))
+            .expect("counted");
+        assert_eq!(kept, 0, "the circle's own row went with the failed write");
+        assert!(live(&alice.manager).is_empty());
+        assert!(inbox.published().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn add_members_with_welcomes_fails_closed_with_no_relays() {
+        let (alice, bob) = (device(), device());
+        let relay = ScriptedRelay::start();
+        let group = founded(&alice.manager, &relay, vec![]).await;
+        let before = epoch(&alice.manager, &group);
+        let member = invitable(&bob, &[]).await;
+
+        let added = alice
+            .manager
+            .add_members_driven(&group, std::slice::from_ref(&member))
+            .await;
+        assert!(matches!(added, Err(CircleError::MissingWelcomeRelays)));
+        let created = alice
+            .manager
+            .create_circle_driven(&[member], &config(&["wss://circle.example.com"]))
+            .await;
+        assert!(matches!(created, Err(CircleError::MissingWelcomeRelays)));
+
+        assert_eq!(epoch(&alice.manager, &group), before);
+        assert_eq!(commits_on(&relay), 0);
+        assert_eq!(rows(&alice.manager), 1);
+        assert_eq!(live(&alice.manager), [group]);
+    }
+
+    // ---------- Changes ----------
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_added_members_inbox_is_recorded_before_the_add_is_staged() {
+        let (alice, bob) = (device(), device());
+        let (relay, inbox) = (ScriptedRelay::start(), ScriptedRelay::start());
+        let group = founded(&alice.manager, &relay, vec![]).await;
+        let invitee = || async {
+            vec![(
+                member_id(&bob.keys.public_key()),
+                package_of(&bob).await,
+                vec![endpoint(&inbox)],
+            )]
+        };
+
+        fail_writes_to(&alice.manager, "contaminated_relays");
+        let refused = alice.manager.add_with(&group, invitee().await).await;
+        assert!(refused.is_err());
+        assert_eq!(commits_on(&relay), 0, "nothing was staged");
+        assert!(inbox.published().is_empty());
+
+        allow_writes_to(&alice.manager, "contaminated_relays");
+        let made = alice
+            .manager
+            .add_with(&group, invitee().await)
+            .await
+            .expect("added");
+        assert!(matches!(made.status, EvolutionStatus::Confirmed));
+        assert!(ledger(&alice.manager).contains(&inbox.url().to_owned()));
+        assert_eq!(commits_on(&relay), 1);
+        assert_eq!(of_kind(&inbox, Kind::GiftWrap), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_relay_change_is_recorded_before_it_is_staged_and_the_row_follows_it() {
+        let alice = device();
+        let relay = ScriptedRelay::start();
+        let group = founded(&alice.manager, &relay, vec![]).await;
+        let next = ["wss://next.example.com".to_owned()];
+
+        fail_writes_to(&alice.manager, "contaminated_relays");
+        let refused = alice
+            .manager
+            .update_circle_relays_driven(&group, &next)
+            .await;
+        assert!(refused.is_err());
+        assert_eq!(commits_on(&relay), 0, "nothing was staged");
+
+        allow_writes_to(&alice.manager, "contaminated_relays");
+        let made = alice
+            .manager
+            .update_circle_relays_driven(&group, &next)
+            .await
+            .expect("changed");
+        assert!(matches!(made.status, EvolutionStatus::Confirmed));
+        assert_eq!(commits_on(&relay), 1);
+        assert!(ledger(&alice.manager).contains(&next[0]));
+        let stored = alice
+            .manager
+            .storage
+            .get_circle(&group)
+            .expect("the rows")
+            .expect("the row");
+        assert_eq!(stored.relays, next);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn removing_a_member_deletes_their_row_before_the_commit_is_published() {
+        let (alice, bob) = (device(), device());
+        let relay = ScriptedRelay::start();
+        let group = founded(&alice.manager, &relay, vec![package_of(&bob).await]).await;
+        let bob_hex = bob.keys.public_key().to_hex();
+        let today = chrono::Utc::now().timestamp();
+        alice
+            .manager
+            .storage
+            .sync_co_members(std::slice::from_ref(&bob_hex), today)
+            .expect("a directory row");
+        let listed = |storage: &CircleStorage| {
+            storage
+                .ranked_directory_members(today)
+                .expect("the directory")
+                .iter()
+                .any(|entry| entry.pubkey_hex == bob_hex)
+        };
+        assert!(listed(&alice.manager.storage), "premise");
+        // What the directory held each time the relay was sent a commit.
+        let seen = Arc::new(AtomicUsize::new(0));
+        let (storage, at_publish, watched) = (
+            Arc::clone(&alice.manager.storage),
+            Arc::clone(&seen),
+            bob_hex.clone(),
+        );
+        relay.on_publish(move |event| {
+            let held = storage
+                .ranked_directory_members(today)
+                .is_ok_and(|rows| rows.iter().any(|entry| entry.pubkey_hex == watched));
+            if event.kind == Kind::MlsGroupMessage && held {
+                at_publish.fetch_add(1, Ordering::SeqCst);
+            }
+            Verdict::Keep
+        });
+
+        let made = alice
+            .manager
+            .remove_members_driven(&group, std::slice::from_ref(&bob_hex))
+            .await
+            .expect("removed");
+
+        assert!(matches!(made.status, EvolutionStatus::Confirmed));
+        assert_eq!(commits_on(&relay), 1, "premise: the removal was published");
+        assert_eq!(seen.load(Ordering::SeqCst), 0, "the row was gone first");
+        assert!(!listed(&alice.manager.storage));
+    }
+
+    // ---------- Leave ----------
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_forgotten_circle_has_no_route_in_the_same_hold() {
+        let alice = device();
+        let relay = ScriptedRelay::start();
+        let group = founded(&alice.manager, &relay, vec![]).await;
+        let mut d = alice.manager.host().drive().await.expect("a hold");
+        assert!(
+            routed(&alice.manager, &group),
+            "premise: the circle is routed"
+        );
+
+        let outcome = alice
+            .manager
+            .leave_in(&mut d, &group, NOW_MS)
+            .await
+            .expect("left");
+
+        assert_eq!(outcome.status, LeaveStatus::Completed);
+        assert!(
+            !routed(&alice.manager, &group),
+            "unrouted before the hold ends"
+        );
+        assert!(
+            d.group_record(&group).is_err(),
+            "the MLS state is forgotten"
+        );
+        drop(d);
+        assert_eq!(rows(&alice.manager), 0);
+        assert!(alice
+            .manager
+            .storage
+            .left_groups()
+            .expect("the list")
+            .is_empty());
+    }
+
+    /// A group kept because an invitation may be held from its roster is
+    /// asked about again at every foreground drive, and forgotten by the
+    /// first that finds nothing held.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_left_group_kept_for_a_held_invitation_is_forgotten_at_the_next_foreground_drive() {
+        let alice = device();
+        let relay = ScriptedRelay::start();
+        let group = founded(&alice.manager, &relay, vec![]).await;
+        alice
+            .manager
+            .storage
+            .set_held_invitation_outstanding(true)
+            .expect("marked");
+        alice
+            .manager
+            .held_polled_back
+            .store(false, Ordering::Release);
+
+        let outcome = alice
+            .manager
+            .leave_circle_driven(&group, NOW_MS)
+            .await
+            .expect("left");
+        assert_eq!(outcome.status, LeaveStatus::Completed);
+        assert_eq!(
+            live(&alice.manager),
+            std::slice::from_ref(&group),
+            "kept while one may be held"
+        );
+        assert_eq!(
+            alice.manager.storage.left_groups().expect("the list"),
+            [group]
+        );
+
+        alice
+            .manager
+            .storage
+            .set_held_invitation_outstanding(false)
+            .expect("cleared");
+        let _drive = alice
+            .manager
+            .drive_foreground(NOW_MS)
+            .await
+            .expect("driven");
+        assert!(live(&alice.manager).is_empty());
+        assert!(alice
+            .manager
+            .storage
+            .left_groups()
+            .expect("the list")
+            .is_empty());
+    }
+
+    /// A group the session held at its open that no row names is forgotten
+    /// by the first foreground drive, and one a row names is kept.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_group_no_row_names_is_forgotten_by_the_first_foreground_drive() {
+        let alice = device();
+        let relay = ScriptedRelay::start();
+        let named = founded(&alice.manager, &relay, vec![]).await;
+        let request = circle_request_at([0x7e; 32], &[endpoint(&relay)], vec![]);
+        let (orphan, _unread) = alice
+            .manager
+            .host()
+            .drive()
+            .await
+            .expect("a hold")
+            .create_group(request)
+            .await
+            .unwrap_or_else(|_| panic!("the group is created"));
+        let alice = restarted(alice);
+        let mut held = live(&alice.manager);
+        held.sort_by(|a, b| a.as_slice().cmp(b.as_slice()));
+        let mut both = vec![named.clone(), orphan];
+        both.sort_by(|a, b| a.as_slice().cmp(b.as_slice()));
+        assert_eq!(held, both, "premise: the session opened with both");
+
+        let _drive = alice
+            .manager
+            .drive_foreground(NOW_MS)
+            .await
+            .expect("driven");
+
+        assert_eq!(live(&alice.manager), [named]);
+    }
+
+    /// A sole admin's leave hands the circle over first. While no relay has
+    /// taken the hand-over the leave is not marked, and what was asked is
+    /// kept: after a restart the next foreground drive hands the circle to
+    /// the same successor and marks the leave, with nobody asking again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_sole_admins_leave_is_carried_on_after_a_restart_in_the_middle() {
+        let (alice, bob) = (device(), device());
+        let (relay, inbox) = (ScriptedRelay::start(), ScriptedRelay::start());
+        let bob_id = member_id(&bob.keys.public_key());
+        let routing = alice.manager.host().routing();
+        routing.set_inbox(bob_id.clone(), vec![endpoint(&inbox)]);
+        let group = founded(&alice.manager, &relay, vec![package_of(&bob).await]).await;
+        relay.on_publish(|event| {
+            if event.kind == Kind::MlsGroupMessage {
+                Verdict::Refuse("blocked: not now".to_owned())
+            } else {
+                Verdict::Keep
+            }
+        });
+
+        let asked = alice
+            .manager
+            .leave_circle_driven(&group, NOW_MS)
+            .await
+            .expect("asked");
+        assert_eq!(asked.status, LeaveStatus::Pending);
+        assert!(
+            !alice
+                .manager
+                .storage
+                .has_leave_intent(&group)
+                .expect("read"),
+            "premise: the leave is not marked while the hand-over is unmade"
+        );
+
+        let alice = restarted(alice);
+        alice
+            .manager
+            .host()
+            .routing()
+            .set_inbox(bob_id, vec![endpoint(&inbox)]);
+        relay.on_publish(|_| Verdict::Keep);
+        let _drive = alice
+            .manager
+            .drive_foreground(NOW_MS)
+            .await
+            .expect("driven");
+
+        let admins = alice
+            .manager
+            .host()
+            .read_groups(|groups| groups.admin_pubkeys(&group))
+            .expect("the admins");
+        assert!(
+            admins.contains(&bob.keys.public_key().to_bytes()),
+            "the circle was handed to the successor"
+        );
+        assert!(alice
+            .manager
+            .storage
+            .has_leave_intent(&group)
+            .expect("read"));
+        assert_eq!(alice.manager.kept_successor(&group).expect("read"), None);
+
+        // Nobody commits the removal: the leave ends at its bound.
+        let ended = alice
+            .manager
+            .leave_circle_driven(&group, NOW_MS + LEAVE_BOUND_MS)
+            .await
+            .expect("ended");
+        assert_eq!(ended.status, LeaveStatus::Completed);
+        assert_eq!(rows(&alice.manager), 0);
+        assert!(live(&alice.manager).is_empty());
+    }
+
+    // ---------- Locations ----------
+
+    /// The floor a rotated routing id is asked from is the oldest transport
+    /// instant the engine keeps of the circle's retained epochs, and none
+    /// when it keeps nothing from them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_rotations_cursor_floor_is_the_oldest_kept_epochs_transport_time() {
+        let alice = device();
+        let relay = ScriptedRelay::start();
+        let group = founded(&alice.manager, &relay, vec![]).await;
+        let store = alice.manager.host().store();
+        assert_eq!(
+            oldest_kept_transport_secs(store, &group, 0),
+            None,
+            "premise"
+        );
+        let began = now_secs();
+        let next = ["wss://next.example.com".to_owned()];
+        let made = alice
+            .manager
+            .update_circle_relays_driven(&group, &next)
+            .await
+            .expect("changed");
+        assert!(matches!(made.status, EvolutionStatus::Confirmed));
+        let ended = now_secs();
+
+        let floor = oldest_kept_transport_secs(store, &group, 0).expect("a kept message");
+        assert!((began..=ended).contains(&floor));
+        let later = epoch(&alice.manager, &group) + 1;
+        assert_eq!(oldest_kept_transport_secs(store, &group, later), None);
+    }
+
+    // ---------- The rows ----------
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_rows_name_a_circle_active_leaving_or_ended_and_no_other() {
+        let alice = device();
+        let relay = ScriptedRelay::start();
+        let active = founded(&alice.manager, &relay, vec![]).await;
+        let leaving = GroupId::from_slice(&[0x11; 32]);
+        row(&alice.manager, &leaving, [0x11; 32]);
+        alice
+            .manager
+            .storage
+            .mark_leave_intent(&leaving, 1)
+            .expect("marked");
+        // A row whose group the session no longer holds live, as a disbanded
+        // circle's is.
+        let ended = GroupId::from_slice(&[0x12; 32]);
+        row(&alice.manager, &ended, [0x12; 32]);
+
+        for group in [&active, &leaving, &ended] {
+            assert_eq!(alice.manager.names(group).ok(), Some(true));
+        }
+        let unknown = GroupId::from_slice(&[0x13; 32]);
+        assert_eq!(alice.manager.names(&unknown).ok(), Some(false));
+
+        poison(&alice.manager.storage);
+        assert!(alice.manager.names(&active).is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_disbanded_circles_owed_notes_are_cleared_each_time_it_is_reconciled() {
+        let alice = device();
+        let relay = ScriptedRelay::start();
+        let group = founded(&alice.manager, &relay, vec![]).await;
+        let notes = alice.manager.host().notes();
+        assert!(notes.note(&group, ChangeNote::WelcomeOwed));
+        assert!(notes.note(&group, ChangeNote::ReinviteOwed));
+        assert!(notes.note(&group, ChangeNote::ChangeUndone));
+
+        for _ in 0..2 {
+            alice.manager.reconcile_disbanded(&group);
+            assert_eq!(notes.stands(&group, ChangeNote::WelcomeOwed), Some(false));
+            assert_eq!(notes.stands(&group, ChangeNote::ReinviteOwed), Some(false));
+            assert_eq!(notes.stands(&group, ChangeNote::ChangeUndone), Some(true));
+        }
+    }
+
+    // ---------- Repair ----------
+
+    fn charged(manager: &CircleManager) -> Option<i64> {
+        manager
+            .storage
+            .circle_rotation_state(&ROUTING)
+            .expect("the rotation state")
+            .last_rotation_at_ms
+    }
+
+    /// The circle's open maintenance obligations, as MDK's store holds them.
+    fn obligations(manager: &CircleManager, group: &GroupId) -> Vec<MaintenancePhase> {
+        manager
+            .host()
+            .store()
+            .list_maintenance_obligations_for_group(group)
+            .expect("listed")
+            .into_iter()
+            .map(|obligation| obligation.phase)
+            .collect()
+    }
+
+    /// The repair MDK holds for `group` is due now: past its quiet window
+    /// and its jitter.
+    fn due(manager: &CircleManager, group: &GroupId) {
+        let store = manager.host().store();
+        for mut obligation in store
+            .list_maintenance_obligations_for_group(group)
+            .expect("listed")
+        {
+            obligation.phase = MaintenancePhase::Jitter;
+            obligation.not_before = Some(cgka_traits::Timestamp(0));
+            store
+                .put_maintenance_obligation(&obligation)
+                .expect("planted");
+        }
+        manager.host().mark_caught_up(group);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_scheduled_repair_mdk_never_authors_charges_nothing() {
+        let alice = device();
+        let relay = ScriptedRelay::start();
+        let group = founded(&alice.manager, &relay, vec![]).await;
+
+        let asked = alice
+            .manager
+            .repair_epoch_rotation(&group, now_secs())
+            .await
+            .expect("asked");
+        assert_eq!(asked, RepairOutcome::Scheduled);
+        assert_eq!(obligations(&alice.manager, &group).len(), 1);
+
+        alice.manager.after_maintenance().await;
+        assert_eq!(charged(&alice.manager), None);
+        assert_eq!(commits_on(&relay), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_confirmed_repair_records_the_rate_limit_and_a_rolled_back_one_does_not() {
+        let alice = device();
+        let relay = ScriptedRelay::start();
+        let group = founded(&alice.manager, &relay, vec![]).await;
+        let asked = alice
+            .manager
+            .repair_epoch_rotation(&group, now_secs())
+            .await
+            .expect("asked");
+        assert_eq!(asked, RepairOutcome::Scheduled);
+        due(&alice.manager, &group);
+
+        relay.on_publish(|_| Verdict::Refuse("blocked: not now".to_owned()));
+        let _drive = alice
+            .manager
+            .drive_foreground(NOW_MS)
+            .await
+            .expect("driven");
+        assert_eq!(
+            commits_on(&relay),
+            0,
+            "premise: no relay kept the self-update"
+        );
+        assert_eq!(
+            charged(&alice.manager),
+            None,
+            "an unconfirmed repair is not charged"
+        );
+
+        relay.on_publish(|_| Verdict::Keep);
+        due(&alice.manager, &group);
+        let before = epoch(&alice.manager, &group);
+        let _drive = alice
+            .manager
+            .drive_foreground(NOW_MS)
+            .await
+            .expect("driven");
+        assert_eq!(
+            commits_on(&relay),
+            1,
+            "premise: the self-update was confirmed"
+        );
+        assert!(epoch(&alice.manager, &group) > before);
+        assert!(charged(&alice.manager).is_some());
+
+        let again = alice
+            .manager
+            .repair_epoch_rotation(&group, now_secs() + 3_600)
+            .await
+            .expect("asked");
+        assert_eq!(again, RepairOutcome::Skipped(SkipReason::RotatedRecently));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn recent_inbound_traffic_declines_the_repair() {
+        let alice = device();
+        let relay = ScriptedRelay::start();
+        let group = founded(&alice.manager, &relay, vec![]).await;
+        let now = now_secs();
+        alice
+            .manager
+            .storage
+            .note_inbound_group_event(&ROUTING, i64::try_from(now * 1_000).expect("an instant"))
+            .expect("stamped");
+
+        let asked = alice
+            .manager
+            .repair_epoch_rotation(&group, now)
+            .await
+            .expect("asked");
+
+        assert_eq!(
+            asked,
+            RepairOutcome::Skipped(SkipReason::RecentInboundTraffic)
+        );
+        assert!(obligations(&alice.manager, &group).is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_send_gated_circle_defers_the_repair_instead_of_reporting_no_work() {
+        let alice = device();
+        let relay = ScriptedRelay::start();
+        let group = founded(&alice.manager, &relay, vec![]).await;
+        alice
+            .manager
+            .storage
+            .mark_leave_intent(&group, 1)
+            .expect("marked");
+
+        let asked = alice
+            .manager
+            .repair_epoch_rotation(&group, now_secs())
+            .await
+            .expect("asked");
+
+        assert_eq!(asked, RepairOutcome::Deferred);
+        assert!(
+            obligations(&alice.manager, &group).is_empty(),
+            "nothing was scheduled"
+        );
+    }
+
+    // ---------- Lookups ----------
+
+    struct Found(Vec<TransportEndpoint>, Option<KeyPackage>);
+
+    impl InboxLookup for Found {
+        fn inbox<'a>(
+            &'a self,
+            _recipient: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Option<Vec<TransportEndpoint>>> + Send + 'a>> {
+            Box::pin(async move { Some(self.0.clone()) })
+        }
+    }
+
+    impl ReinviteLookup for Found {
+        fn member<'a>(
+            &'a self,
+            _invitee: &'a str,
+            _admit: &'a KeyPackageAdmissionRule,
+        ) -> MemberFound<'a> {
+            Box::pin(async move { Some((self.1.clone()?, self.0.clone())) })
+        }
+    }
+
+    /// The rule a circle of `device` admits an invitee's key package by.
+    async fn admission(device: &Device) -> KeyPackageAdmissionRule {
+        let relay = ScriptedRelay::start();
+        let group = founded(&device.manager, &relay, vec![]).await;
+        let d = device.manager.host().drive().await.expect("a hold");
+        KeyPackageAdmissionRule(
+            d.invite_key_package_requirements(&group)
+                .unwrap_or_else(|_| panic!("the circle's requirements")),
+        )
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_looked_up_inbox_is_recorded_before_the_welcome_is_routed() {
+        let alice = device();
+        let found = Found(
+            vec![TransportEndpoint("wss://inbox.example.com".to_owned())],
+            None,
+        );
+        let lookup = LedgeredLookup {
+            relays: &found,
+            storage: &alice.manager.storage,
+        };
+
+        let answered = lookup.inbox("someone").await.expect("answered");
+
+        assert_eq!(answered, found.0);
+        assert!(ledger(&alice.manager).contains(&"wss://inbox.example.com".to_owned()));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_ledger_write_routes_no_welcome() {
+        let (alice, bob) = (device(), device());
+        let found = Found(
+            vec![TransportEndpoint("wss://inbox.example.com".to_owned())],
+            Some(package_of(&bob).await),
+        );
+        let lookup = LedgeredLookup {
+            relays: &found,
+            storage: &alice.manager.storage,
+        };
+        let admit = admission(&alice).await;
+        fail_writes_to(&alice.manager, "contaminated_relays");
+
+        assert!(lookup.inbox("someone").await.is_none());
+        assert!(lookup.member("someone", &admit).await.is_none());
+        allow_writes_to(&alice.manager, "contaminated_relays");
+        assert!(!ledger(&alice.manager).contains(&"wss://inbox.example.com".to_owned()));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_reinvite_inbox_is_recorded_before_the_invite_is_queued() {
+        let (alice, bob) = (device(), device());
+        let found = Found(
+            vec![TransportEndpoint("wss://inbox.example.com".to_owned())],
+            Some(package_of(&bob).await),
+        );
+        let lookup = LedgeredLookup {
+            relays: &found,
+            storage: &alice.manager.storage,
+        };
+        let admit = admission(&alice).await;
+
+        let (_package, inbox) = lookup.member("someone", &admit).await.expect("answered");
+
+        assert_eq!(inbox, found.0);
+        assert!(ledger(&alice.manager).contains(&"wss://inbox.example.com".to_owned()));
+    }
+
+    // ---------- KeyPackage ----------
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_fresh_install_provisions_a_slot_and_publishes_a_key_package() {
+        let alice = device();
+        let relay = ScriptedRelay::start();
+        alice
+            .manager
+            .add_user_relay(relay.url(), RelayType::KeyPackage)
+            .expect("an own relay");
+        alice
+            .manager
+            .add_user_relay(relay.url(), RelayType::Inbox)
+            .expect("an inbox relay");
+        let before = alice
+            .manager
+            .host()
+            .key_package_state()
+            .await
+            .expect("read");
+        assert!(
+            before.slot.is_none(),
+            "premise: a fresh install has no slot"
+        );
+
+        let outcome = alice.manager.maintain_key_package().await.expect("ticked");
+
+        assert_eq!(outcome.relays_targeted, 1);
+        let after = alice
+            .manager
+            .host()
+            .key_package_state()
+            .await
+            .expect("read");
+        assert!(after.slot.is_some());
+        let published: Vec<Event> = relay
+            .published()
+            .into_iter()
+            .filter(|event| event.kind == Kind::Custom(KIND_MARMOT_KEY_PACKAGE))
+            .collect();
+        assert_eq!(published.len(), 1);
+        assert_eq!(published[0].pubkey, alice.keys.public_key());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn no_slot_is_provisioned_when_no_relay_answered() {
+        let alice = device();
+        // A port nothing listens on.
+        let gone = {
+            let relay = ScriptedRelay::start();
+            relay.url().to_owned()
+        };
+        alice
+            .manager
+            .add_user_relay(&gone, RelayType::KeyPackage)
+            .expect("an own relay");
+
+        let _outcome = alice.manager.maintain_key_package().await.expect("ticked");
+
+        let after = alice
+            .manager
+            .host()
+            .key_package_state()
+            .await
+            .expect("read");
+        assert!(after.slot.is_none());
+    }
+
+    /// A manager whose first `KeyPackage` the next maintenance pass makes
+    /// current, with the durable held-invitation marker set.
+    async fn owing_a_first_key_package(relay: &ScriptedRelay) -> Device {
+        let alice = device();
+        alice
+            .manager
+            .add_user_relay(relay.url(), RelayType::KeyPackage)
+            .expect("an own relay");
+        alice
+            .manager
+            .storage
+            .set_held_invitation_outstanding(true)
+            .expect("marked");
+        let read = crate::nostr::mls::SlotRead {
+            provision: Some(crate::nostr::mls::mint_slot_id()),
+            ..crate::nostr::mls::SlotRead::default()
+        };
+        let mut d = alice.manager.host().drive().await.expect("a hold");
+        assert!(d.note_own_slot_read(&read).await.is_ok(), "premise");
+        drop(d);
+        alice
+    }
+
+    fn marked(manager: &CircleManager) -> bool {
+        manager
+            .storage
+            .held_invitation_outstanding()
+            .expect("the marker")
+    }
+
+    /// A plane runs its maintenance pass in a hold of its own and then
+    /// calls `after_maintenance`: the replacement the pass made ends the
+    /// wait for invitations held before a restart.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_plane_pass_that_replaced_the_key_package_clears_the_held_invitation_marker() {
+        let relay = ScriptedRelay::start();
+        let alice = owing_a_first_key_package(&relay).await;
+        let mut d = alice.manager.host().drive().await.expect("a hold");
+        let ran = d.run_maintenance(alice.manager.receive_state()).await;
+        drop(d);
+        assert!(ran.is_ok(), "premise: the pass ran");
+        assert_eq!(
+            of_kind(&relay, Kind::Custom(KIND_MARMOT_KEY_PACKAGE)),
+            1,
+            "premise: the package was published"
+        );
+        assert!(marked(&alice.manager), "premise: nothing took the fact yet");
+
+        alice.manager.after_maintenance().await;
+
+        assert!(!marked(&alice.manager));
+    }
+
+    /// The same when the foreground drive's resume makes the replacement.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_resume_that_replaced_the_key_package_clears_the_held_invitation_marker() {
+        let relay = ScriptedRelay::start();
+        let alice = owing_a_first_key_package(&relay).await;
+
+        let _drive = alice
+            .manager
+            .drive_foreground(NOW_MS)
+            .await
+            .expect("driven");
+
+        assert_eq!(
+            of_kind(&relay, Kind::Custom(KIND_MARMOT_KEY_PACKAGE)),
+            1,
+            "premise: the package was published"
+        );
+        assert!(!marked(&alice.manager));
+    }
+
+    /// A session told no own endpoints, because the stored lists could not
+    /// be read, is told them by the next tick.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_tick_tells_the_session_its_own_endpoints_again_after_a_failed_read() {
+        let unread = device();
+        poison(&unread.manager.storage);
+        assert!(unread.manager.refresh_own_endpoints().is_err());
+        assert!(unread.manager.own_endpoints_unread.load(Ordering::Acquire));
+
+        let alice = device();
+        let relay = ScriptedRelay::start();
+        alice
+            .manager
+            .storage
+            .add_user_relay(relay.url(), RelayType::KeyPackage)
+            .expect("stored, and the session not told");
+        alice
+            .manager
+            .own_endpoints_unread
+            .store(true, Ordering::Release);
+        let told = |manager: &CircleManager| manager.host().routing().key_package_endpoints();
+        assert!(!told(&alice.manager).contains(&endpoint(&relay)), "premise");
+
+        let _outcome = alice.manager.maintain_key_package().await.expect("ticked");
+
+        assert!(told(&alice.manager).contains(&endpoint(&relay)));
+        assert!(!alice.manager.own_endpoints_unread.load(Ordering::Acquire));
+    }
+
+    // ---------- Fixtures ----------
+
+    /// The fixtures the planes' tests build on work over a circle whose
+    /// relays no test can reach: each hands back what a relay was sent.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_fixtures_hand_back_what_a_relay_was_sent() {
+        let (alice, bob, carol) = (device(), device(), device());
+        let relays = ["wss://relay.test.com"];
+        let creation = alice
+            .manager
+            .create_circle(
+                &alice.keys,
+                vec![invitable(&bob, &relays).await],
+                &config(&relays),
+            )
+            .await
+            .expect("created");
+        let group = creation.circle.mls_group_id.clone();
+        assert_eq!(creation.welcome_events.len(), 1);
+        assert_eq!(creation.welcome_events[0].event.kind, Kind::GiftWrap);
+        assert_eq!(
+            creation.welcome_events[0].recipient_pubkey,
+            bob.keys.public_key().to_hex()
+        );
+
+        let before = epoch(&alice.manager, &group);
+        let commit = alice
+            .manager
+            .update_relays_for_test(&group, &["wss://relay.test.com".to_owned()])
+            .await
+            .expect("a commit");
+        assert_eq!(commit.kind, Kind::MlsGroupMessage);
+        assert_eq!(epoch(&alice.manager, &group), before + 1);
+
+        let (commit, welcomes) = alice
+            .manager
+            .add_members_for_test(&group, &[invitable(&carol, &relays).await])
+            .await
+            .expect("an invite");
+        assert_eq!(commit.kind, Kind::MlsGroupMessage);
+        assert_eq!(welcomes.len(), 1);
+        assert_eq!(epoch(&alice.manager, &group), before + 2);
+
+        let (sealed, routing_id, row_relays) = alice
+            .manager
+            .seal_location_for_test(&group, &LocationMessage::new(48.2, 16.3))
+            .await
+            .expect("sealed");
+        assert_eq!(sealed.kind, Kind::MlsGroupMessage);
+        assert_eq!(routing_id, creation.circle.nostr_group_id);
+        assert_eq!(row_relays, relays);
+    }
+
+    // ---------- Logs ----------
+
+    /// Nothing a create, an invite, a removal, a repair, a relay change or
+    /// a leave logs names the circle, a member or a relay, the two lines
+    /// the send side writes itself included (Security Rule 15).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_send_side_logs_no_circle_member_or_relay() {
+        let (alice, bob) = (device(), device());
+        let (relay, inbox) = (ScriptedRelay::start(), ScriptedRelay::start());
+        let bob_hex = bob.keys.public_key().to_hex();
+        let package = package_of(&bob).await;
+        let mut planted = vec![
+            bob_hex.clone(),
+            alice.keys.public_key().to_hex(),
+            relay.url().to_owned(),
+            inbox.url().to_owned(),
+            "circle.example.com".to_owned(),
+            hex::encode(ROUTING),
+        ];
+
+        let ids = std::sync::Mutex::new(Vec::new());
+        let lines = Box::pin(crate::test_log::capture_log_lines(async {
+            let created = alice
+                .manager
+                .create_circle_driven(&[], &config(&["wss://circle.example.com"]))
+                .await
+                .expect("created");
+            let group = founded(&alice.manager, &relay, vec![]).await;
+            ids.lock().expect("ids").extend([
+                hex::encode(created.circle.mls_group_id.as_slice()),
+                hex::encode(created.circle.nostr_group_id),
+                hex::encode(group.as_slice()),
+            ]);
+            let invitee = vec![(
+                member_id(&bob.keys.public_key()),
+                package,
+                vec![endpoint(&inbox)],
+            )];
+            let _added = alice
+                .manager
+                .add_with(&group, invitee)
+                .await
+                .expect("added");
+            let _repair = alice
+                .manager
+                .repair_epoch_rotation(&group, now_secs())
+                .await
+                .expect("asked");
+            let _removed = alice
+                .manager
+                .remove_members_driven(&group, std::slice::from_ref(&bob_hex))
+                .await
+                .expect("removed");
+            // The change is made and its row cannot follow: the first line.
+            fail_writes_to(&alice.manager, "routing_history");
+            let _moved = alice
+                .manager
+                .update_circle_relays_driven(&group, &["wss://moved.example.com".to_owned()])
+                .await
+                .expect("changed");
+            allow_writes_to(&alice.manager, "routing_history");
+            fail_writes_to(&alice.manager, "contaminated_relays");
+            let _refused = alice
+                .manager
+                .update_circle_relays_driven(&group, &["wss://next.example.com".to_owned()])
+                .await;
+            let _left = alice.manager.leave_circle_driven(&group, NOW_MS).await;
+            // A leave past its bound whose row cannot be deleted: the second.
+            alice
+                .manager
+                .storage
+                .mark_leave_intent(&created.circle.mls_group_id, 1)
+                .expect("marked");
+            fail_deletes_from(&alice.manager, "circles");
+            let _drive = alice.manager.drive_foreground(NOW_MS).await;
+        }))
+        .await;
+
+        for reached in [
+            "a circle's row did not follow its routing",
+            "a leave was not carried on",
+        ] {
+            assert!(
+                lines.iter().any(|line| line.contains(reached)),
+                "premise: the line was reached"
+            );
+        }
+        planted.extend(ids.into_inner().expect("ids"));
+        planted.extend([
+            "next.example.com".to_owned(),
+            "moved.example.com".to_owned(),
+        ]);
+        for line in &lines {
+            for identifier in &planted {
+                assert!(
+                    !line.contains(identifier.as_str()),
+                    "a log line names an identifier"
+                );
+                assert!(
+                    !line.contains(&identifier[..identifier.len().min(16)]),
+                    "a log line names a truncated identifier"
+                );
+            }
+        }
+    }
+
+    // ---------- Clocks ----------
+
+    /// The system's wall clock, moved by the seconds a test sets.
+    #[derive(Default)]
+    struct WallMoved(AtomicI64);
+
+    impl WallClock for WallMoved {
+        fn now(&self) -> Timestamp {
+            Timestamp(
+                SystemWallClock
+                    .now()
+                    .0
+                    .saturating_add_signed(self.0.load(Ordering::Acquire)),
+            )
+        }
+
+        fn now_ms(&self) -> u64 {
+            SystemWallClock
+                .now_ms()
+                .saturating_add_signed(self.0.load(Ordering::Acquire) * 1_000)
+        }
+    }
+
+    /// A manager over `dir` whose session reads `wall` for the time, opened
+    /// as [`CircleManager::new_unencrypted`] opens one on the system's.
+    fn opened_on(dir: &Path, keys: &Keys, wall: Arc<dyn WallClock>) -> CircleManager {
+        use crate::nostr::mls::{StorageConfig, TestOpening};
+        let storage =
+            Arc::new(CircleStorage::new(&dir.join(CIRCLES_DB_FILENAME), None).expect("the rows"));
+        let relays = Arc::new(RelayManager::new());
+        let host = SessionHost::open_for_test(TestOpening {
+            db_path: StorageConfig::new(dir).database_path(),
+            key: StorageConfig::test_sqlcipher_key().unwrap_or_else(|_| panic!("a key")),
+            keys,
+            client: relays.publish_client().clone(),
+            latch: Arc::default(),
+            notes: storage.clone(),
+            marker: storage.clone(),
+            wall,
+            uptime: Arc::new(marmot_session::SystemMonotonicClock::default()),
+            entropy: Arc::new(marmot_session::OsEntropy),
+            convergence: None,
+        })
+        .unwrap_or_else(|_| panic!("a session"));
+        CircleManager::over(dir, keys, storage, relays, Arc::new(host))
+    }
+
+    /// [`device`], its session reading `wall`.
+    fn device_on(wall: Arc<dyn WallClock>) -> Device {
+        let dir = tempfile::tempdir().expect("a directory");
+        let keys = Keys::generate();
+        let manager = opened_on(dir.path(), &keys, wall);
+        Device { manager, keys, dir }
+    }
+
+    /// [`restarted`], the new process a minute on: past every relay's retry
+    /// wait.
+    fn restarted_a_minute_on(device: Device) -> Device {
+        let Device { manager, keys, dir } = device;
+        drop(manager);
+        let manager = opened_on(dir.path(), &keys, Arc::new(WallMoved(AtomicI64::new(60))));
+        Device { manager, keys, dir }
+    }
+
+    // ---------- Groups no row names ----------
+
+    /// What a kill between a create's prepare and its row write leaves the
+    /// next process: a group that owes its invitee a founding Welcome,
+    /// sealed and unsent, with the invitee's inbox routed to `inbox` as
+    /// another circle of theirs routes it. With `named`, the row was
+    /// written.
+    async fn killed_inside_a_create(inbox: &ScriptedRelay, named: bool) -> (Device, GroupId) {
+        killed_in_a_create(inbox, named, true).await
+    }
+
+    /// [`killed_inside_a_create`]; not `sealed`, the create left its
+    /// founding Welcome unsealed, as a kill inside the prepare does: none
+    /// is listed as owed, and MDK's next pass seals it and sends it.
+    async fn killed_in_a_create(
+        inbox: &ScriptedRelay,
+        named: bool,
+        sealed: bool,
+    ) -> (Device, GroupId) {
+        let (alice, bob) = (device(), device());
+        let request = circle_request_at(
+            [0x7e; 32],
+            &[TransportEndpoint("wss://circle.example.com".to_owned())],
+            vec![package_of(&bob).await],
+        );
+        let mut d = alice.manager.host().drive().await.expect("a hold");
+        if !sealed {
+            d.local(None, |rt| {
+                rt.fail_next_founding_welcome_ref_lookup_for_test();
+            });
+        }
+        let prepared = d
+            .prepare_create_group(request)
+            .await
+            .unwrap_or_else(|_| panic!("the group is founded"));
+        drop(d);
+        if named {
+            row(&alice.manager, &prepared.group_id, [0x7e; 32]);
+        }
+        let alice = restarted(alice);
+        alice
+            .manager
+            .host()
+            .routing()
+            .set_inbox(member_id(&bob.keys.public_key()), vec![endpoint(inbox)]);
+        (alice, prepared.group_id)
+    }
+
+    /// The tick's maintenance pass sends whatever a live group owes, so the
+    /// tick forgets a group no row names first and its founding Welcome
+    /// never leaves, sealed by its create or not; the Welcome of a group a
+    /// row names is sent by that pass, which seals it first where the
+    /// create had not. Either way the tick publishes the account's first
+    /// package.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_key_package_tick_forgets_a_group_no_row_names_before_its_pass() {
+        // No screen lists an unsealed one: its legs go first.
+        for (named, sealed) in [(true, false), (false, false), (true, true), (false, true)] {
+            let (inbox, own) = (ScriptedRelay::start(), ScriptedRelay::start());
+            let (alice, group) = killed_in_a_create(&inbox, named, sealed).await;
+            assert_eq!(
+                welcomes(&alice.manager, &group).await.len(),
+                usize::from(sealed),
+                "premise: a Welcome is listed only once sealed"
+            );
+            alice
+                .manager
+                .add_user_relay(own.url(), RelayType::KeyPackage)
+                .expect("an own relay");
+
+            let outcome = alice.manager.maintain_key_package().await.expect("ticked");
+
+            assert_eq!(of_kind(&inbox, Kind::GiftWrap), usize::from(named));
+            assert_eq!(live(&alice.manager).contains(&group), named);
+            assert_eq!(of_kind(&own, Kind::Custom(KIND_MARMOT_KEY_PACKAGE)), 1);
+            assert_eq!(outcome.action, KpMaintenanceAction::RepublishedStableD);
+            assert_eq!(outcome.relays_healed, 1);
+        }
+    }
+
+    /// Whether a Welcome's withdrawal fails in `device`'s session store.
+    fn withdrawals_fail(device: &Device, armed: bool) {
+        use crate::nostr::mls::storage::set_stored_message_write_fault_for_test;
+        use crate::nostr::mls::StorageConfig;
+        set_stored_message_write_fault_for_test(
+            &StorageConfig::new(device.dir.path()).database_path(),
+            &StorageConfig::test_sqlcipher_key().unwrap_or_else(|_| panic!("a key")),
+            armed,
+        )
+        .unwrap_or_else(|_| panic!("the fault is set or cleared"));
+    }
+
+    /// Where the founding Welcomes of `group` stand.
+    async fn welcomes(manager: &CircleManager, group: &GroupId) -> Vec<WelcomeState> {
+        let mut d = manager.host().drive().await.expect("a hold");
+        welcome_states(&mut d, group)
+            .into_iter()
+            .map(|(_, state)| state)
+            .collect()
+    }
+
+    /// The foreground drive forgets a group no row names before its resume:
+    /// the resume meets no Welcome of it, so one its create left unsealed
+    /// is never sealed and sent, and the resume reads as made though a
+    /// sealed one could not have been withdrawn. The Welcome of a group a
+    /// row names is sent by the same drive, sealed first where the create
+    /// had not.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_foreground_drive_forgets_a_group_no_row_names_before_its_resume() {
+        // No screen lists an unsealed one: its legs go first.
+        for (named, sealed) in [(true, false), (false, false), (true, true), (false, true)] {
+            let inbox = ScriptedRelay::start();
+            let (alice, group) = killed_in_a_create(&inbox, named, sealed).await;
+            assert_eq!(
+                welcomes(&alice.manager, &group).await.len(),
+                usize::from(sealed),
+                "premise: a Welcome is listed only once sealed"
+            );
+            if !named && sealed {
+                withdrawals_fail(&alice, true);
+            }
+
+            let drive = alice
+                .manager
+                .drive_foreground(NOW_MS)
+                .await
+                .expect("driven");
+
+            assert_eq!(of_kind(&inbox, Kind::GiftWrap), usize::from(named));
+            assert!(!drive.resumed.errored, "the resume met the group");
+            assert_eq!(live(&alice.manager).contains(&group), named);
+        }
+    }
+
+    /// A group no row names whose forget is deferred stays live through the
+    /// drive's resume, which withdraws its sealed Welcome for good; the
+    /// next drive that can forgets the group.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_group_whose_forget_is_deferred_has_its_welcome_withdrawn_by_the_drive() {
+        let inbox = ScriptedRelay::start();
+        let (alice, group) = killed_inside_a_create(&inbox, false).await;
+        assert_eq!(
+            welcomes(&alice.manager, &group).await,
+            [WelcomeState::Pending],
+            "premise: the Welcome is owed"
+        );
+        set_aside(&alice.manager, "routing_history");
+
+        let _drive = alice
+            .manager
+            .drive_foreground(NOW_MS)
+            .await
+            .expect("driven");
+
+        assert!(
+            live(&alice.manager).contains(&group),
+            "premise: the forget was deferred"
+        );
+        assert_eq!(
+            welcomes(&alice.manager, &group).await,
+            [WelcomeState::NotDeliverable]
+        );
+        assert_eq!(of_kind(&inbox, Kind::GiftWrap), 0);
+
+        put_back(&alice.manager, "routing_history");
+        let _drive = alice
+            .manager
+            .drive_foreground(NOW_MS)
+            .await
+            .expect("driven");
+        assert!(!live(&alice.manager).contains(&group));
+        assert_eq!(of_kind(&inbox, Kind::GiftWrap), 0);
+    }
+
+    /// Every delete from `table` fails from here on.
+    fn fail_deletes_from(manager: &CircleManager, table: &str) {
+        manager
+            .storage
+            .conn()
+            .lock()
+            .expect("the store")
+            .execute_batch(&format!(
+                "CREATE TRIGGER keep_{table} BEFORE DELETE ON {table} \
+                 BEGIN SELECT RAISE(ABORT, 'refused'); END;"
+            ))
+            .expect("the trigger");
+    }
+
+    fn allow_deletes_from(manager: &CircleManager, table: &str) {
+        manager
+            .storage
+            .conn()
+            .lock()
+            .expect("the store")
+            .execute_batch(&format!("DROP TRIGGER keep_{table};"))
+            .expect("the trigger is dropped");
+    }
+
+    fn set_aside(manager: &CircleManager, table: &str) {
+        manager
+            .storage
+            .conn()
+            .lock()
+            .expect("the store")
+            .execute_batch(&format!("ALTER TABLE {table} RENAME TO {table}_away;"))
+            .expect("set aside");
+    }
+
+    fn put_back(manager: &CircleManager, table: &str) {
+        manager
+            .storage
+            .conn()
+            .lock()
+            .expect("the store")
+            .execute_batch(&format!("ALTER TABLE {table}_away RENAME TO {table};"))
+            .expect("put back");
+    }
+
+    fn left_list(manager: &CircleManager) -> Vec<GroupId> {
+        manager.storage.left_groups().expect("the list")
+    }
+
+    /// The route decision after a forget reads the rows' routing claims:
+    /// while they cannot be read a left group's MLS state is kept, and it
+    /// is forgotten by the first sweep that reads them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_left_group_is_not_forgotten_while_the_routing_claims_cannot_be_read() {
+        let alice = device();
+        let relay = ScriptedRelay::start();
+        let group = founded(&alice.manager, &relay, vec![]).await;
+        alice
+            .manager
+            .storage
+            .delete_left_circle(&group, true)
+            .expect("the row is deleted");
+        set_aside(&alice.manager, "routing_history");
+        assert!(alice.manager.routing_claims().is_err(), "premise");
+
+        alice.manager.sweep_orphaned_groups().await.expect("swept");
+        assert_eq!(live(&alice.manager), std::slice::from_ref(&group));
+        assert_eq!(left_list(&alice.manager), std::slice::from_ref(&group));
+
+        put_back(&alice.manager, "routing_history");
+        alice.manager.sweep_orphaned_groups().await.expect("swept");
+        assert!(live(&alice.manager).is_empty());
+        assert!(left_list(&alice.manager).is_empty());
+    }
+
+    /// A group is listed for forgetting only on a read that says no row
+    /// names it: while the rows cannot be read nothing is listed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn no_group_is_listed_for_forgetting_while_the_rows_cannot_be_read() {
+        let alice = device();
+        let relay = ScriptedRelay::start();
+        let group = founded(&alice.manager, &relay, vec![]).await;
+        let alice = restarted(alice);
+        set_aside(&alice.manager, "circles");
+        assert!(alice.manager.storage.get_circle(&group).is_err(), "premise");
+
+        alice.manager.sweep_orphaned_groups().await.expect("swept");
+        put_back(&alice.manager, "circles");
+
+        assert!(left_list(&alice.manager).is_empty());
+        alice.manager.sweep_orphaned_groups().await.expect("swept");
+        assert_eq!(live(&alice.manager), [group]);
+    }
+
+    /// `alice` joined, by `carol`'s Welcome, to a circle `carol` founds on
+    /// `routing_id`: the circle, and its relay.
+    async fn joined_by_welcome(alice: &Device, carol: &Device) -> (ScriptedRelay, GroupId) {
+        let (hers, her_inbox) = (ScriptedRelay::start(), ScriptedRelay::start());
+        let invited = package_of(alice).await;
+        carol.manager.host().routing().set_inbox(
+            member_id(&alice.keys.public_key()),
+            vec![endpoint(&her_inbox)],
+        );
+        let joined = founded(&carol.manager, &hers, vec![invited]).await;
+        let wraps = her_inbox.published();
+        assert_eq!(wraps.len(), 1, "premise: one Welcome reached the inbox");
+        let wrap = VerifiedEvent::from_local(wraps[0].clone());
+        let host = alice.manager.host();
+        let mut rx = host.receive(DriveMode::FinishOnly).await.expect("a hold");
+        let accepted = accept_welcome(&mut rx, host, alice.manager.receive_state(), &wrap).await;
+        drop(rx);
+        assert!(
+            matches!(accepted, Ok(WelcomeAcceptance::Ingested(_))),
+            "premise: joined"
+        );
+        (hers, joined)
+    }
+
+    /// A join the user consented to whose row is still owed, as a kill
+    /// between the accept and the row's write leaves it, is not a group no
+    /// row names: the sweep keeps it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_group_whose_join_is_owed_is_not_listed_for_forgetting() {
+        let (alice, carol) = (device(), device());
+        let (_hers, joined) = joined_by_welcome(&alice, &carol).await;
+        let alice = restarted(alice);
+        let owed = owed_joins(alice.manager.host()).expect("read");
+        assert!(
+            owed.iter().any(|join| join.group_id == joined),
+            "premise: the join is owed"
+        );
+
+        alice.manager.sweep_orphaned_groups().await.expect("swept");
+
+        assert_eq!(live(&alice.manager), [joined]);
+        assert!(left_list(&alice.manager).is_empty());
+    }
+
+    /// A left group a circle row names again was joined anew: it is let go
+    /// of, and its MLS state kept.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_left_group_a_row_names_again_is_kept() {
+        let alice = device();
+        let relay = ScriptedRelay::start();
+        let group = founded(&alice.manager, &relay, vec![]).await;
+        alice
+            .manager
+            .storage
+            .mark_left_group(&group)
+            .expect("listed");
+
+        alice.manager.sweep_orphaned_groups().await.expect("swept");
+
+        assert_eq!(live(&alice.manager), [group]);
+        assert!(left_list(&alice.manager).is_empty());
+    }
+
+    /// The tombstone of a disbanded circle, written to the engine's record
+    /// of `group` as the engine writes it at the disband.
+    fn disbanded(manager: &CircleManager, group: &GroupId) {
+        use cgka_traits::storage::GroupStorage as _;
+        let store = manager.host().store();
+        let mut record = store.get_group(group).expect("the record");
+        record.disbanded = Some(cgka_traits::group::DisbandTombstone {
+            epoch: record.epoch,
+            actor: member_id(&manager.host().identity_pubkey()),
+            origin_commit_id: None,
+            commit_digest: [0; 32],
+            local_was_committer_leaf: true,
+            former_members: Vec::new(),
+            announced: true,
+        });
+        store
+            .put_group_keeping_roster(&record)
+            .expect("the tombstone is kept");
+    }
+
+    /// A disbanded circle is never handed to MDK's forget: the list lets go
+    /// of it, and the engine keeps its tombstone.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_disbanded_circle_is_let_go_of_and_its_tombstone_kept() {
+        let alice = device();
+        let relay = ScriptedRelay::start();
+        let group = founded(&alice.manager, &relay, vec![]).await;
+        disbanded(&alice.manager, &group);
+        alice
+            .manager
+            .storage
+            .delete_left_circle(&group, true)
+            .expect("the row is deleted");
+        assert_eq!(
+            left_list(&alice.manager),
+            std::slice::from_ref(&group),
+            "premise"
+        );
+
+        alice.manager.sweep_orphaned_groups().await.expect("swept");
+
+        assert!(left_list(&alice.manager).is_empty());
+        let record = alice
+            .manager
+            .host()
+            .drive()
+            .await
+            .expect("a hold")
+            .group_record(&group);
+        assert!(
+            record.is_ok_and(|record| record.disbanded.is_some()),
+            "the tombstone is gone"
+        );
+    }
+
+    // ---------- Changes, the second round ----------
+
+    fn is_member(manager: &CircleManager, group: &GroupId, pubkey: &PublicKey) -> bool {
+        manager
+            .host()
+            .read_groups(|groups| groups.still_a_member(group, &pubkey.to_hex()))
+            .expect("the roster")
+    }
+
+    fn admins(manager: &CircleManager, group: &GroupId) -> Vec<[u8; 32]> {
+        manager
+            .host()
+            .read_groups(|groups| groups.admin_pubkeys(group))
+            .expect("the admins")
+    }
+
+    /// A directory row that could not be deleted stops the removal before
+    /// anything is asked of MDK.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_directory_row_that_cannot_be_deleted_stops_the_removal() {
+        let (alice, bob) = (device(), device());
+        let relay = ScriptedRelay::start();
+        let group = founded(&alice.manager, &relay, vec![package_of(&bob).await]).await;
+        let bob_hex = bob.keys.public_key().to_hex();
+        alice
+            .manager
+            .storage
+            .sync_co_members(
+                std::slice::from_ref(&bob_hex),
+                chrono::Utc::now().timestamp(),
+            )
+            .expect("a directory row");
+        fail_deletes_from(&alice.manager, "member_directory");
+
+        let refused = alice
+            .manager
+            .remove_members_driven(&group, std::slice::from_ref(&bob_hex))
+            .await;
+
+        assert!(refused.is_err());
+        assert_eq!(commits_on(&relay), 0, "nothing was staged");
+        assert!(is_member(&alice.manager, &group, &bob.keys.public_key()));
+    }
+
+    // ---------- Leave, the second round ----------
+
+    fn kept(manager: &CircleManager, group: &GroupId) -> Option<PublicKey> {
+        manager.kept_successor(group).expect("read")
+    }
+
+    fn leaving(manager: &CircleManager, group: &GroupId) -> bool {
+        manager.storage.has_leave_intent(group).expect("read")
+    }
+
+    async fn waits_for_a_relay(manager: &CircleManager, group: &GroupId) -> bool {
+        let d = manager.host().drive().await.expect("a hold");
+        matches!(d.pending_commit(group), Ok(Some(_)))
+    }
+
+    /// A sole admin's leave of a circle a routing collision holds, the
+    /// process restarted while the hand-over waits for its relay: the next
+    /// foreground drive confirms the hand-over and marks the leave, nobody
+    /// asking again, by the circle's own relay only; the leave then ends at
+    /// its bound.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_collided_circles_leave_is_carried_on_after_a_restart_with_its_hand_over_pending() {
+        let (alice, bob, carol) = (device(), device(), device());
+        let relay = ScriptedRelay::start();
+        let group = founded(&alice.manager, &relay, vec![package_of(&bob).await]).await;
+        let (hers, joined) = joined_by_welcome(&alice, &carol).await;
+        row(&alice.manager, &joined, ROUTING);
+        let fix = LocationMessage::new(48.2, 16.3);
+        let held = alice
+            .manager
+            .seal_location_driven(&group, &fix, DriveMode::Full)
+            .await
+            .expect("answered");
+        assert!(
+            matches!(
+                held.seal,
+                LocationSeal::Deferred(SendHeld::RoutingCollision)
+            ),
+            "premise: the two circles collide"
+        );
+        let offered = hers.offers();
+        relay.on_publish(|_| Verdict::HangUp);
+
+        let asked = alice
+            .manager
+            .leave_circle_driven(&group, NOW_MS)
+            .await
+            .expect("asked");
+        assert_eq!(asked.status, LeaveStatus::Pending);
+        assert!(!leaving(&alice.manager, &group), "premise: not marked yet");
+        assert!(
+            waits_for_a_relay(&alice.manager, &group).await,
+            "premise: the hand-over waits for its relay"
+        );
+        assert_eq!(kept(&alice.manager, &group), Some(bob.keys.public_key()));
+
+        let alice = restarted_a_minute_on(alice);
+        relay.on_publish(|_| Verdict::Keep);
+        let _drive = alice
+            .manager
+            .drive_foreground(NOW_MS)
+            .await
+            .expect("driven");
+
+        assert!(
+            admins(&alice.manager, &group).contains(&bob.keys.public_key().to_bytes()),
+            "the circle was handed to the successor"
+        );
+        assert!(leaving(&alice.manager, &group));
+        assert_eq!(kept(&alice.manager, &group), None);
+        let ended = alice
+            .manager
+            .leave_circle_driven(&group, NOW_MS + LEAVE_BOUND_MS)
+            .await
+            .expect("ended");
+        assert_eq!(ended.status, LeaveStatus::Completed);
+        assert_eq!(live(&alice.manager), [joined]);
+        assert_eq!(
+            hers.offers(),
+            offered,
+            "the other circle's relay was offered"
+        );
+    }
+
+    fn refuse_the_leave_mark(manager: &CircleManager) {
+        manager
+            .storage
+            .conn()
+            .lock()
+            .expect("the store")
+            .execute_batch(
+                "CREATE TRIGGER refuse_leave_mark BEFORE INSERT ON user_settings \
+                 WHEN NEW.key LIKE 'leave_intent_v1:%' \
+                 BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+            )
+            .expect("the trigger");
+    }
+
+    /// A leave that fails after its hand-over was applied is carried on:
+    /// the successor is kept, an admin already, and the first foreground
+    /// drive that can mark the leave asks it without handing over again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_leave_that_fails_after_its_hand_over_is_carried_on() {
+        let (alice, bob) = (device(), device());
+        let relay = ScriptedRelay::start();
+        let group = founded(&alice.manager, &relay, vec![package_of(&bob).await]).await;
+        let him = bob.keys.public_key();
+        refuse_the_leave_mark(&alice.manager);
+
+        let failed = alice.manager.leave_circle_driven(&group, NOW_MS).await;
+        assert!(failed.is_err());
+        assert!(
+            admins(&alice.manager, &group).contains(&him.to_bytes()),
+            "premise: the hand-over was applied"
+        );
+        assert!(!leaving(&alice.manager, &group), "premise: not marked");
+        assert_eq!(kept(&alice.manager, &group), Some(him));
+
+        // The plan is a step-down now, and the kept successor an admin.
+        let drive = alice
+            .manager
+            .drive_foreground(NOW_MS)
+            .await
+            .expect("driven");
+        assert!(drive.left.is_empty());
+        assert_eq!(kept(&alice.manager, &group), Some(him), "still owed");
+
+        alice
+            .manager
+            .storage
+            .conn()
+            .lock()
+            .expect("the store")
+            .execute_batch("DROP TRIGGER refuse_leave_mark;")
+            .expect("the trigger is dropped");
+        let _drive = alice
+            .manager
+            .drive_foreground(NOW_MS)
+            .await
+            .expect("driven");
+        assert!(leaving(&alice.manager, &group));
+        assert_eq!(kept(&alice.manager, &group), None);
+
+        let ended = alice
+            .manager
+            .leave_circle_driven(&group, NOW_MS + LEAVE_BOUND_MS)
+            .await
+            .expect("ended");
+        assert_eq!(ended.status, LeaveStatus::Completed);
+    }
+
+    /// A kept successor who is no longer a member is not handed the circle:
+    /// the retry plans from the roster as it stands and hands over to a
+    /// member.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_kept_successor_who_left_the_roster_is_not_handed_the_circle() {
+        let (alice, bob, carol) = (device(), device(), device());
+        let relay = ScriptedRelay::start();
+        let invited = vec![package_of(&bob).await, package_of(&carol).await];
+        let group = founded(&alice.manager, &relay, invited).await;
+        relay.on_publish(|_| Verdict::Refuse("blocked: not now".to_owned()));
+        let asked = alice
+            .manager
+            .leave_circle_driven(&group, NOW_MS)
+            .await
+            .expect("asked");
+        assert_eq!(asked.status, LeaveStatus::Pending);
+        let first = kept(&alice.manager, &group).expect("premise: a successor is kept");
+        let other = [bob.keys.public_key(), carol.keys.public_key()]
+            .into_iter()
+            .find(|member| *member != first)
+            .expect("the other member");
+        relay.on_publish(|_| Verdict::Keep);
+        let removed = alice
+            .manager
+            .remove_members_driven(&group, &[first.to_hex()])
+            .await
+            .expect("removed");
+        assert!(
+            matches!(removed.status, EvolutionStatus::Confirmed),
+            "premise"
+        );
+        assert_eq!(
+            kept(&alice.manager, &group),
+            Some(first),
+            "premise: still kept"
+        );
+
+        let _asked = alice
+            .manager
+            .leave_circle_driven(&group, NOW_MS)
+            .await
+            .expect("asked");
+
+        let now = admins(&alice.manager, &group);
+        assert!(now.contains(&other.to_bytes()));
+        assert!(!now.contains(&first.to_bytes()));
+        assert!(leaving(&alice.manager, &group));
+    }
+
+    /// A leave that failed with nothing staged and nothing marked is not
+    /// carried on: its successor is forgotten in the same call, and a later
+    /// foreground drive hands nothing over and leaves nothing, until the
+    /// leave is asked again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_leave_that_failed_with_nothing_staged_is_not_carried_on() {
+        let (alice, bob) = (device(), device());
+        let relay = ScriptedRelay::start();
+        let group = founded(&alice.manager, &relay, vec![package_of(&bob).await]).await;
+        let me = alice.keys.public_key().to_bytes();
+        fail_writes_to(&alice.manager, "asked_changes");
+
+        let failed = alice.manager.leave_circle_driven(&group, NOW_MS).await;
+
+        assert!(failed.is_err());
+        assert_eq!(commits_on(&relay), 0, "premise: nothing was staged");
+        assert!(
+            !leaving(&alice.manager, &group),
+            "premise: nothing was marked"
+        );
+        assert_eq!(kept(&alice.manager, &group), None);
+
+        allow_writes_to(&alice.manager, "asked_changes");
+        let drive = alice
+            .manager
+            .drive_foreground(NOW_MS)
+            .await
+            .expect("driven");
+        assert!(drive.left.is_empty());
+        assert_eq!(commits_on(&relay), 0, "the drive handed the circle over");
+        assert_eq!(admins(&alice.manager, &group), [me]);
+        assert!(!leaving(&alice.manager, &group));
+
+        let _asked = alice
+            .manager
+            .leave_circle_driven(&group, NOW_MS)
+            .await
+            .expect("asked again");
+        assert!(
+            leaving(&alice.manager, &group),
+            "premise: the leave could be made"
+        );
+    }
+
+    async fn stands(manager: &CircleManager, group: &GroupId, successor: &PublicKey) -> bool {
+        let mut d = manager.host().drive().await.expect("a hold");
+        CircleManager::hand_over_stands(&mut d, group, successor)
+    }
+
+    /// A hand-over stands while MDK holds a commit of the circle unresolved
+    /// or a change of it queued, and once its successor is an admin; with
+    /// none of the three it does not.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_hand_over_stands_while_mdk_holds_it_or_its_successor_is_an_admin() {
+        use cgka_traits::storage::OutboundIntentStorage as _;
+        let (alice, bob, carol) = (device(), device(), device());
+        let relay = ScriptedRelay::start();
+        let invited = vec![package_of(&bob).await, package_of(&carol).await];
+        let group = founded(&alice.manager, &relay, invited).await;
+        let (him, her) = (bob.keys.public_key(), carol.keys.public_key());
+        assert!(!stands(&alice.manager, &group, &him).await);
+
+        let handed = alice
+            .manager
+            .admin_handoff_driven(&group, &him)
+            .await
+            .expect("handed");
+        assert!(
+            matches!(handed.status, EvolutionStatus::Confirmed),
+            "premise"
+        );
+        assert!(stands(&alice.manager, &group, &him).await, "an admin");
+        assert!(!stands(&alice.manager, &group, &her).await);
+
+        relay.on_publish(|_| Verdict::HangUp);
+        let waiting = alice
+            .manager
+            .admin_handoff_driven(&group, &her)
+            .await
+            .expect("asked");
+        assert!(
+            matches!(waiting.status, EvolutionStatus::Unresolved),
+            "premise"
+        );
+        assert!(
+            stands(&alice.manager, &group, &her).await,
+            "a commit unresolved"
+        );
+
+        let dana = device();
+        let own = founded(&dana.manager, &relay, vec![]).await;
+        assert!(!stands(&dana.manager, &own, &him).await);
+        dana.manager
+            .host()
+            .store()
+            .put_queued_outbound_intent(&cgka_traits::storage::QueuedOutboundIntent {
+                id: MessageId::new(vec![0x51; 32]),
+                group_id: own.clone(),
+                intent: SendIntent::SelfUpdate {
+                    group_id: own.clone(),
+                },
+                created_at_ms: 0,
+                reissue_attempts: 0,
+            })
+            .expect("queued");
+        assert!(stands(&dana.manager, &own, &him).await, "a change queued");
+    }
+
+    /// The kept successor goes with the circle's row, in the row's own
+    /// delete: a circle joined again under the same group id hands nothing
+    /// over.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_deleted_circles_kept_successor_goes_with_its_row() {
+        let (alice, bob) = (device(), device());
+        let relay = ScriptedRelay::start();
+        let group = founded(&alice.manager, &relay, vec![package_of(&bob).await]).await;
+        let me = alice.keys.public_key().to_bytes();
+        relay.on_publish(|_| Verdict::Refuse("blocked: not now".to_owned()));
+        let asked = alice
+            .manager
+            .leave_circle_driven(&group, NOW_MS)
+            .await
+            .expect("asked");
+        assert_eq!(asked.status, LeaveStatus::Pending);
+        assert_eq!(
+            kept(&alice.manager, &group),
+            Some(bob.keys.public_key()),
+            "premise"
+        );
+        relay.on_publish(|_| Verdict::Keep);
+        // One transaction: a row that stays keeps its successor.
+        fail_deletes_from(&alice.manager, "circles");
+        assert!(alice.manager.storage.delete_circle(&group).is_err());
+        assert_eq!(kept(&alice.manager, &group), Some(bob.keys.public_key()));
+        allow_deletes_from(&alice.manager, "circles");
+
+        assert!(alice
+            .manager
+            .storage
+            .delete_circle(&group)
+            .expect("deleted"));
+        row(&alice.manager, &group, ROUTING);
+
+        assert_eq!(kept(&alice.manager, &group), None);
+        let drive = alice
+            .manager
+            .drive_foreground(NOW_MS)
+            .await
+            .expect("driven");
+        assert!(drive.left.is_empty());
+        assert_eq!(commits_on(&relay), 0, "the drive handed the circle over");
+        assert_eq!(admins(&alice.manager, &group), [me]);
+        assert!(!leaving(&alice.manager, &group));
+    }
+
+    // ---------- Repair, across a restart ----------
+
+    fn asked_repairs(manager: &CircleManager) -> usize {
+        manager.storage.asked_repairs().expect("the rows").len()
+    }
+
+    /// The 24 hours hold across a restart between a repair's scheduling and
+    /// its confirmation: the next process charges it when MDK reports it
+    /// made, and declines a second inside the day.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_repair_scheduled_before_a_restart_is_charged_when_confirmed_after_it() {
+        let alice = device();
+        let relay = ScriptedRelay::start();
+        let group = founded(&alice.manager, &relay, vec![]).await;
+        let asked = alice
+            .manager
+            .repair_epoch_rotation(&group, now_secs())
+            .await
+            .expect("asked");
+        assert_eq!(asked, RepairOutcome::Scheduled);
+
+        let alice = restarted(alice);
+        assert_eq!(charged(&alice.manager), None, "premise: not charged yet");
+        due(&alice.manager, &group);
+        let _drive = alice
+            .manager
+            .drive_foreground(NOW_MS)
+            .await
+            .expect("driven");
+
+        assert_eq!(
+            commits_on(&relay),
+            1,
+            "premise: the self-update was confirmed"
+        );
+        assert!(charged(&alice.manager).is_some());
+        assert_eq!(asked_repairs(&alice.manager), 0);
+        let again = alice
+            .manager
+            .repair_epoch_rotation(&group, now_secs() + 3_600)
+            .await
+            .expect("asked");
+        assert_eq!(again, RepairOutcome::Skipped(SkipReason::RotatedRecently));
+    }
+
+    /// A confirmed repair whose charge cannot be written stays asked
+    /// about, and is charged after the next pass that can write it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_confirmed_repair_whose_charge_cannot_be_written_is_charged_later() {
+        let alice = device();
+        let relay = ScriptedRelay::start();
+        let group = founded(&alice.manager, &relay, vec![]).await;
+        let asked = alice
+            .manager
+            .repair_epoch_rotation(&group, now_secs())
+            .await
+            .expect("asked");
+        assert_eq!(asked, RepairOutcome::Scheduled);
+        due(&alice.manager, &group);
+        fail_writes_to(&alice.manager, "circle_health");
+
+        let _drive = alice
+            .manager
+            .drive_foreground(NOW_MS)
+            .await
+            .expect("driven");
+
+        assert_eq!(
+            commits_on(&relay),
+            1,
+            "premise: the self-update was confirmed"
+        );
+        assert_eq!(
+            charged(&alice.manager),
+            None,
+            "premise: the charge was not written"
+        );
+        assert_eq!(asked_repairs(&alice.manager), 1);
+
+        allow_writes_to(&alice.manager, "circle_health");
+        alice.manager.after_maintenance().await;
+
+        assert!(charged(&alice.manager).is_some());
+        assert_eq!(asked_repairs(&alice.manager), 0);
+        let again = alice
+            .manager
+            .repair_epoch_rotation(&group, now_secs() + 3_600)
+            .await
+            .expect("asked");
+        assert_eq!(again, RepairOutcome::Skipped(SkipReason::RotatedRecently));
+    }
+
+    /// A repair scheduled before a restart that MDK has not made is asked
+    /// about again and charges nothing; one MDK ended unmade, or holds no
+    /// obligation for, is let go of and charges nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_repair_scheduled_before_a_restart_and_never_made_is_not_charged() {
+        let alice = device();
+        let relay = ScriptedRelay::start();
+        let group = founded(&alice.manager, &relay, vec![]).await;
+        let asked = alice
+            .manager
+            .repair_epoch_rotation(&group, now_secs())
+            .await
+            .expect("asked");
+        assert_eq!(asked, RepairOutcome::Scheduled);
+
+        let alice = restarted(alice);
+        alice.manager.after_maintenance().await;
+        assert_eq!(charged(&alice.manager), None);
+        assert_eq!(asked_repairs(&alice.manager), 1, "still asked about");
+
+        let store = alice.manager.host().store();
+        for mut obligation in store
+            .list_maintenance_obligations_for_group(&group)
+            .expect("listed")
+        {
+            obligation.phase = MaintenancePhase::Failed;
+            store
+                .put_maintenance_obligation(&obligation)
+                .expect("planted");
+        }
+        alice.manager.after_maintenance().await;
+        assert_eq!(charged(&alice.manager), None);
+        assert_eq!(asked_repairs(&alice.manager), 0);
+
+        alice
+            .manager
+            .storage
+            .note_repair_asked(&group, &[0x33; 32])
+            .expect("kept");
+        alice.manager.after_maintenance().await;
+        assert_eq!(
+            charged(&alice.manager),
+            None,
+            "an obligation MDK does not hold"
+        );
+        assert_eq!(asked_repairs(&alice.manager), 0);
+        assert_eq!(commits_on(&relay), 0, "premise: no self-update was made");
+    }
+
+    /// A repair whose obligation could not be recorded is told as failed,
+    /// and asking again records the obligation MDK already holds.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_repair_whose_obligation_was_not_recorded_is_recorded_when_asked_again() {
+        let alice = device();
+        let relay = ScriptedRelay::start();
+        let group = founded(&alice.manager, &relay, vec![]).await;
+        fail_writes_to(&alice.manager, "asked_repairs");
+
+        let failed = alice
+            .manager
+            .repair_epoch_rotation(&group, now_secs())
+            .await;
+        assert!(failed.is_err());
+        assert_eq!(
+            obligations(&alice.manager, &group).len(),
+            1,
+            "premise: MDK holds it"
+        );
+
+        allow_writes_to(&alice.manager, "asked_repairs");
+        let asked = alice
+            .manager
+            .repair_epoch_rotation(&group, now_secs())
+            .await
+            .expect("asked");
+        assert_eq!(asked, RepairOutcome::Scheduled);
+        assert_eq!(
+            obligations(&alice.manager, &group).len(),
+            1,
+            "the same obligation"
+        );
+        assert_eq!(asked_repairs(&alice.manager), 1);
+        due(&alice.manager, &group);
+        let _drive = alice
+            .manager
+            .drive_foreground(NOW_MS)
+            .await
+            .expect("driven");
+        assert!(charged(&alice.manager).is_some());
+    }
+
+    // ---------- Two devices ----------
+
+    /// Alice's circle on `relay` with Bob joined by her Welcome, each with
+    /// its row. Alice reads `wall`.
+    async fn joined_pair(wall: Arc<dyn WallClock>) -> (Device, Device, ScriptedRelay, GroupId) {
+        let (alice, bob) = (device_on(wall), device());
+        let (relay, inbox) = (ScriptedRelay::start(), ScriptedRelay::start());
+        let invited = package_of(&bob).await;
+        alice
+            .manager
+            .host()
+            .routing()
+            .set_inbox(member_id(&bob.keys.public_key()), vec![endpoint(&inbox)]);
+        let group = founded(&alice.manager, &relay, vec![invited]).await;
+        let wraps = inbox.published();
+        assert_eq!(wraps.len(), 1, "premise: one Welcome reached the inbox");
+        let wrap = VerifiedEvent::from_local(wraps[0].clone());
+        let host = bob.manager.host();
+        let mut rx = host.receive(DriveMode::FinishOnly).await.expect("a hold");
+        let accepted = accept_welcome(&mut rx, host, bob.manager.receive_state(), &wrap).await;
+        drop(rx);
+        assert!(
+            matches!(accepted, Ok(WelcomeAcceptance::Ingested(_))),
+            "premise: joined"
+        );
+        row(&bob.manager, &group, ROUTING);
+        let d = host.drive().await.expect("a hold");
+        crate::relay::fanout::reroute(&**d, host, &[], &group);
+        drop(d);
+        (alice, bob, relay, group)
+    }
+
+    /// `event` taken in by `device` on a plane that only finishes.
+    async fn taken_in(device: &Device, event: &Event) -> IngestOutcome {
+        let host = device.manager.host();
+        let mut rx = host.receive(DriveMode::FinishOnly).await.expect("a hold");
+        let taken = ingest(
+            &mut rx,
+            host,
+            device.manager.receive_state(),
+            &VerifiedEvent::from_pool(event.clone()),
+            TransportDeliveryPlane::Group,
+            false,
+        )
+        .await;
+        drop(rx);
+        match taken {
+            Ok(ScreenedIngest::Ingested(effects)) => effects.outcome,
+            _ => panic!("premise: the event is handed to the runtime"),
+        }
+    }
+
+    /// What a session retained undecryptable, past a commit it never took
+    /// in, is seen after a restart only as duplicates: the first foreground
+    /// drive of the new process feeds it to the stall detector, which arms.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_restart_with_retained_undecryptable_input_arms_the_stall() {
+        // Behind while she invites: what she sends after is no older than
+        // Bob's copy, and so counts.
+        let wall = Arc::new(WallMoved(AtomicI64::new(-3_600)));
+        let (alice, bob, relay, group) = joined_pair(wall.clone()).await;
+        wall.0.store(0, Ordering::Release);
+        let mut d = alice.manager.host().drive().await.expect("a hold");
+        let unseen = d
+            .send(SendIntent::SelfUpdate {
+                group_id: group.clone(),
+            })
+            .await;
+        drop(d);
+        assert!(
+            matches!(unseen, Ok(Ok(_))),
+            "premise: a commit Bob never takes in"
+        );
+        let before = relay.published().len();
+        let fix = LocationMessage::new(48.2, 16.3);
+        for _ in 0..EPOCH_STALL_BACKFILL_THRESHOLD {
+            let sent = alice
+                .manager
+                .seal_location_driven(&group, &fix, DriveMode::Full)
+                .await
+                .expect("sealed");
+            assert!(matches!(sent.seal, LocationSeal::Sealed { .. }), "premise");
+        }
+        let rows = relay.published().split_off(before);
+        assert_eq!(rows.len(), EPOCH_STALL_BACKFILL_THRESHOLD, "premise");
+        for row in &rows {
+            assert!(
+                matches!(
+                    taken_in(&bob, row).await,
+                    IngestOutcome::TransportDeferred { .. }
+                ),
+                "premise: a row past the commit Bob never took in is retained"
+            );
+        }
+
+        let bob = restarted(bob);
+        assert_eq!(
+            bob.manager.receive_state().stall_arms_for_test(),
+            0,
+            "premise"
+        );
+        let _drive = bob.manager.drive_foreground(NOW_MS).await.expect("driven");
+
+        assert_eq!(bob.manager.receive_state().stall_arms_for_test(), 1);
+    }
+
+    /// A member's leave proposal the engine holds uncommitted declines the
+    /// repair: any member's commit may carry it, and a self-update beside
+    /// it would be a second commit at the same epoch.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_uncommitted_peer_proposal_declines_the_repair() {
+        let (alice, bob, _relay, group) = joined_pair(Arc::new(SystemWallClock)).await;
+        let store = alice.manager.host().store();
+        assert!(
+            matches!(pending_proposal_in_window(store, &group), Ok(false)),
+            "premise: nothing is held"
+        );
+        let proposal = bob
+            .manager
+            .propose_leave(&group)
+            .await
+            .expect("proposed")
+            .expect("a proposal");
+
+        let _taken = taken_in(&alice, &proposal).await;
+
+        assert!(matches!(
+            pending_proposal_in_window(store, &group),
+            Ok(true)
+        ));
+        let asked = alice
+            .manager
+            .repair_epoch_rotation(&group, now_secs() + 86_400)
+            .await
+            .expect("asked");
+        assert_eq!(asked, RepairOutcome::Skipped(SkipReason::PendingProposal));
+        assert!(
+            obligations(&alice.manager, &group).is_empty(),
+            "nothing was scheduled"
+        );
+        let unknown = GroupId::from_slice(&[0x21; 32]);
+        assert!(matches!(
+            pending_proposal_in_window(store, &unknown),
+            Ok(false)
+        ));
+    }
+
+    // ---------- KeyPackage, the second round ----------
+
+    /// The tick's own pass is followed as any plane's is: the replacement
+    /// it made ends the wait for invitations held before a restart.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_tick_that_replaced_the_key_package_clears_the_held_invitation_marker() {
+        let relay = ScriptedRelay::start();
+        let alice = owing_a_first_key_package(&relay).await;
+
+        let _outcome = alice.manager.maintain_key_package().await.expect("ticked");
+
+        assert_eq!(
+            of_kind(&relay, Kind::Custom(KIND_MARMOT_KEY_PACKAGE)),
+            1,
+            "premise: the package was published"
+        );
+        assert!(!marked(&alice.manager));
+    }
+
+    // ---------- Locations, every cause ----------
+
+    /// What holds a fix for `group` in a hold of `mode`; `relay` is sent
+    /// nothing for one held, and the fix nothing holds.
+    async fn held_by(
+        device: &Device,
+        relay: &ScriptedRelay,
+        group: &GroupId,
+        mode: DriveMode,
+    ) -> SendHeld {
+        let before = relay.published().len();
+        let answered = device
+            .manager
+            .seal_location_driven(group, &LocationMessage::new(48.2, 16.3), mode)
+            .await
+            .expect("answered");
+        match answered.seal {
+            LocationSeal::Deferred(cause) => {
+                assert_eq!(relay.published().len(), before, "a held fix was sent");
+                cause
+            }
+            LocationSeal::Sealed { .. } => {
+                assert_eq!(
+                    relay.published().len(),
+                    before + 1,
+                    "a free fix was not sent"
+                );
+                SendHeld::Nothing
+            }
+        }
+    }
+
+    /// Every cause the manager's seal can be made to meet here answers
+    /// [`LocationSeal::Deferred`] with that cause, and nothing is sealed or
+    /// sent for the circle; a group the session holds that no row names is
+    /// refused.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_send_held_for_each_cause_seals_nothing() {
+        let relay = ScriptedRelay::start();
+        let circle = || async {
+            let alice = device();
+            let group = founded(&alice.manager, &relay, vec![]).await;
+            (alice, group)
+        };
+
+        let (alice, group) = circle().await;
+        assert_eq!(
+            held_by(&alice, &relay, &group, DriveMode::Full).await,
+            SendHeld::Nothing,
+            "premise: a free circle's fix is sealed"
+        );
+        alice.manager.receive_state().hold_live_replay(&group);
+        assert_eq!(
+            held_by(&alice, &relay, &group, DriveMode::Full).await,
+            SendHeld::StoredInput
+        );
+
+        let (alice, group) = circle().await;
+        alice
+            .manager
+            .storage
+            .mark_leave_intent(&group, 1)
+            .expect("marked");
+        assert_eq!(
+            held_by(&alice, &relay, &group, DriveMode::Full).await,
+            SendHeld::Leaving
+        );
+
+        let (alice, group) = circle().await;
+        disbanded(&alice.manager, &group);
+        assert_eq!(
+            held_by(&alice, &relay, &group, DriveMode::Full).await,
+            SendHeld::Disbanded
+        );
+
+        let (alice, group) = circle().await;
+        let notes = alice.manager.host().notes();
+        assert!(notes.note(&group, ChangeNote::AwaitsForeground));
+        assert_eq!(
+            held_by(&alice, &relay, &group, DriveMode::FinishOnly).await,
+            SendHeld::AwaitsForeground
+        );
+        assert!(notes.note(&group, ChangeNote::RoutingCollision));
+        assert_eq!(
+            held_by(&alice, &relay, &group, DriveMode::Full).await,
+            SendHeld::RoutingCollision
+        );
+
+        let (alice, bob) = (device(), device());
+        let group = founded(&alice.manager, &relay, vec![package_of(&bob).await]).await;
+        let him = member_id(&bob.keys.public_key());
+        let at = epoch(&alice.manager, &group);
+        assert!(alice
+            .manager
+            .host()
+            .notes()
+            .keep_removal_targets(&group, &[him], at, 0));
+        assert_eq!(
+            held_by(&alice, &relay, &group, DriveMode::Full).await,
+            SendHeld::RemovalUnmade
+        );
+
+        let (orphaned, unnamed) = killed_inside_a_create(&relay, false).await;
+        let refused = orphaned
+            .manager
+            .seal_location_driven(&unnamed, &LocationMessage::new(48.2, 16.3), DriveMode::Full)
+            .await;
+        assert!(
+            matches!(refused, Err(CircleError::NotFound(_))),
+            "a group no row names"
+        );
+    }
+
+    /// A circle whose change waits for its relay, and one a member's leave
+    /// is due in, are sent no fix either.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_send_held_behind_a_waiting_change_or_a_due_departure_seals_nothing() {
+        let (alice, bob, relay, group) = joined_pair(Arc::new(SystemWallClock)).await;
+        let proposal = bob
+            .manager
+            .propose_leave(&group)
+            .await
+            .expect("proposed")
+            .expect("a proposal");
+        let _taken = taken_in(&alice, &proposal).await;
+        assert_eq!(
+            held_by(&alice, &relay, &group, DriveMode::FinishOnly).await,
+            SendHeld::DepartureDue
+        );
+
+        let waiting = device();
+        let own = ScriptedRelay::start();
+        let circle = founded(&waiting.manager, &own, vec![]).await;
+        own.on_publish(|_| Verdict::HangUp);
+        let moved = waiting
+            .manager
+            .update_circle_relays_driven(&circle, &["wss://next.example.com".to_owned()])
+            .await
+            .expect("asked");
+        assert!(
+            matches!(moved.status, EvolutionStatus::Unresolved),
+            "premise"
+        );
+        assert_eq!(
+            held_by(&waiting, &own, &circle, DriveMode::Full).await,
+            SendHeld::AwaitingRelays
+        );
+    }
+
+    // ---------- The tick's Welcome screen ----------
+
+    /// A group no row names whose forget is deferred has its sealed
+    /// Welcome withdrawn by the tick before its pass, which does its upkeep
+    /// and sends no gift wrap.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_tick_withdraws_the_welcome_of_a_group_whose_forget_is_deferred() {
+        let (inbox, own) = (ScriptedRelay::start(), ScriptedRelay::start());
+        let (alice, group) = killed_inside_a_create(&inbox, false).await;
+        alice
+            .manager
+            .add_user_relay(own.url(), RelayType::KeyPackage)
+            .expect("an own relay");
+        set_aside(&alice.manager, "routing_history");
+
+        let _outcome = alice.manager.maintain_key_package().await.expect("ticked");
+
+        assert!(
+            live(&alice.manager).contains(&group),
+            "premise: the forget was deferred"
+        );
+        assert_eq!(
+            welcomes(&alice.manager, &group).await,
+            [WelcomeState::NotDeliverable]
+        );
+        assert_eq!(of_kind(&inbox, Kind::GiftWrap), 0);
+        assert_eq!(of_kind(&own, Kind::Custom(KIND_MARMOT_KEY_PACKAGE)), 1);
+    }
+
+    /// While a sealed Welcome no row names cannot be withdrawn the tick
+    /// runs no pass: no gift wrap leaves and no key package is published.
+    /// The first tick that can withdraw it does the upkeep.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_tick_runs_no_pass_while_a_welcome_no_row_names_cannot_be_withdrawn() {
+        let (inbox, own) = (ScriptedRelay::start(), ScriptedRelay::start());
+        let (alice, group) = killed_inside_a_create(&inbox, false).await;
+        alice
+            .manager
+            .add_user_relay(own.url(), RelayType::KeyPackage)
+            .expect("an own relay");
+        set_aside(&alice.manager, "routing_history");
+        withdrawals_fail(&alice, true);
+
+        let held = alice.manager.maintain_key_package().await.expect("ticked");
+        withdrawals_fail(&alice, false);
+
+        assert_eq!(
+            welcomes(&alice.manager, &group).await,
+            [WelcomeState::Pending],
+            "premise: the Welcome was not withdrawn"
+        );
+        assert_eq!(of_kind(&inbox, Kind::GiftWrap), 0);
+        assert_eq!(of_kind(&own, Kind::Custom(KIND_MARMOT_KEY_PACKAGE)), 0);
+        assert_eq!(held.relays_healed, 0);
+        assert!(!held.published_current);
+
+        let outcome = alice.manager.maintain_key_package().await.expect("ticked");
+
+        assert_eq!(of_kind(&own, Kind::Custom(KIND_MARMOT_KEY_PACKAGE)), 1);
+        assert_eq!(outcome.relays_healed, 1);
+        assert_eq!(of_kind(&inbox, Kind::GiftWrap), 0);
+        assert_eq!(
+            welcomes(&alice.manager, &group).await,
+            [WelcomeState::NotDeliverable]
+        );
     }
 }
 

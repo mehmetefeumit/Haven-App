@@ -1268,6 +1268,15 @@ impl CircleStorage {
                 mls_group_id BLOB PRIMARY KEY
             ) WITHOUT ROWID;
 
+            -- The maintenance obligation MDK holds for a circle's user-asked
+            -- repair, from its scheduling until MDK ends it: whichever
+            -- process sees it complete charges the repair its 24 hours.
+            -- Dropped with the circle.
+            CREATE TABLE IF NOT EXISTS asked_repairs (
+                mls_group_id BLOB PRIMARY KEY,
+                obligation_id BLOB NOT NULL
+            ) WITHOUT ROWID;
+
             -- How long a circle waits before the engine's own commit is
             -- staged again after the fanout driver rolled one back: how many
             -- rollbacks in a row, and the instant the wait ends. A row only
@@ -2212,13 +2221,15 @@ impl CircleStorage {
             params![mls_group_id.as_slice()],
         )?;
         // The leave markers outlive nothing: a circle that is gone has no
-        // leave to be in progress, and a stale intent would make a LATER
-        // eviction from a re-joined group read as voluntary.
+        // leave to be in progress, a stale intent would make a LATER
+        // eviction from a re-joined group read as voluntary, and a kept
+        // successor would carry on there a leave nobody asked of it.
         tx.execute(
-            "DELETE FROM user_settings WHERE key IN (?1, ?2)",
+            "DELETE FROM user_settings WHERE key IN (?1, ?2, ?3)",
             params![
                 Self::leave_intent_key(mls_group_id),
-                Self::leave_recorded_key(mls_group_id)
+                Self::leave_recorded_key(mls_group_id),
+                Self::leave_successor_key(mls_group_id)
             ],
         )?;
         tx.execute(
@@ -2264,6 +2275,7 @@ impl CircleStorage {
             "routing_history",
             "kept_input",
             "repair_marks",
+            "asked_repairs",
             "epoch_stall_evidence",
             "dropped_removals",
             "asked_changes",
@@ -2297,6 +2309,69 @@ impl CircleStorage {
 
     fn leave_recorded_key(mls_group_id: &GroupId) -> String {
         format!("leave_recorded_v1:{}", hex::encode(mls_group_id.as_slice()))
+    }
+
+    fn leave_successor_key(mls_group_id: &GroupId) -> String {
+        format!("leave_handover_v1:{}", hex::encode(mls_group_id.as_slice()))
+    }
+
+    /// Keeps `successor` (a pubkey, hex) as the member a leave of
+    /// `mls_group_id` hands the circle to before the leave is marked
+    /// ([`Self::mark_leave_intent`]), so that a leave carried on before its
+    /// mark asks the same hand-over. Deleted by
+    /// [`Self::forget_leave_successor`], and with the circle's row
+    /// ([`Self::delete_circle`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::mark_leave_intent`].
+    pub fn keep_leave_successor(&self, mls_group_id: &GroupId, successor: &str) -> Result<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| CircleError::Storage(format!("Failed to acquire database lock: {e}")))?;
+        conn.execute(
+            "INSERT OR REPLACE INTO user_settings (key, value) VALUES (?1, ?2)",
+            params![Self::leave_successor_key(mls_group_id), successor],
+        )?;
+        Ok(())
+    }
+
+    /// The successor kept for a leave of `mls_group_id`
+    /// ([`Self::keep_leave_successor`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::mark_leave_intent`].
+    pub fn leave_successor(&self, mls_group_id: &GroupId) -> Result<Option<String>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| CircleError::Storage(format!("Failed to acquire database lock: {e}")))?;
+        Ok(conn
+            .query_row(
+                "SELECT value FROM user_settings WHERE key = ?1",
+                params![Self::leave_successor_key(mls_group_id)],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Forgets the successor kept for a leave of `mls_group_id`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::mark_leave_intent`].
+    pub fn forget_leave_successor(&self, mls_group_id: &GroupId) -> Result<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| CircleError::Storage(format!("Failed to acquire database lock: {e}")))?;
+        conn.execute(
+            "DELETE FROM user_settings WHERE key = ?1",
+            params![Self::leave_successor_key(mls_group_id)],
+        )?;
+        Ok(())
     }
 
     /// Records that this device's leave proposal of `mls_group_id` minted at
@@ -3327,6 +3402,65 @@ impl CircleStorage {
             params![&nostr_group_id[..], at_ms],
         )?;
 
+        Ok(())
+    }
+
+    /// Records `obligation_id`, the maintenance obligation MDK holds for the
+    /// user's repair of `mls_group_id`, in place of one recorded before: the
+    /// repair is charged ([`Self::note_rotation_confirmed`]) when MDK reports
+    /// that obligation complete, in this process or a later one.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database operation fails.
+    pub fn note_repair_asked(&self, mls_group_id: &GroupId, obligation_id: &[u8]) -> Result<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| CircleError::Storage(format!("Failed to acquire database lock: {e}")))?;
+        conn.execute(
+            "INSERT OR REPLACE INTO asked_repairs (mls_group_id, obligation_id) VALUES (?1, ?2)",
+            params![mls_group_id.as_slice(), obligation_id],
+        )?;
+        Ok(())
+    }
+
+    /// Every repair recorded and not yet settled: its circle and its
+    /// obligation's id ([`Self::note_repair_asked`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database operation fails.
+    pub fn asked_repairs(&self) -> Result<Vec<(GroupId, Vec<u8>)>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| CircleError::Storage(format!("Failed to acquire database lock: {e}")))?;
+        let mut stmt = conn.prepare("SELECT mls_group_id, obligation_id FROM asked_repairs")?;
+        let rows = stmt
+            .query_map([], |row| {
+                let group: Vec<u8> = row.get(0)?;
+                Ok((GroupId::from_slice(&group), row.get(1)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+
+    /// Settles the repair recorded for `mls_group_id` while it still is
+    /// `obligation_id`: one recorded since is another repair's.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database operation fails.
+    pub fn forget_asked_repair(&self, mls_group_id: &GroupId, obligation_id: &[u8]) -> Result<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| CircleError::Storage(format!("Failed to acquire database lock: {e}")))?;
+        conn.execute(
+            "DELETE FROM asked_repairs WHERE mls_group_id = ?1 AND obligation_id = ?2",
+            params![mls_group_id.as_slice(), obligation_id],
+        )?;
         Ok(())
     }
 
@@ -5726,6 +5860,9 @@ mod tests {
             assert!(storage.set_removes_nobody(&row.mls_group_id, true));
             assert!(storage.note(&row.mls_group_id, ChangeNote::ChangeUndone));
             storage.set_restage_wait(&row.mls_group_id, Some(wait));
+            storage
+                .note_repair_asked(&row.mls_group_id, &[9; 32])
+                .unwrap();
             assert!(storage.keep_removal_targets(
                 &row.mls_group_id,
                 &[crate::nostr::mls::types::MemberId::new(vec![7; 32])],
@@ -5752,6 +5889,10 @@ mod tests {
             storage.restage_wait(&circle.mls_group_id),
             None,
             "a deleted circle left its re-staging wait behind",
+        );
+        assert!(
+            storage.asked_repairs().unwrap() == [(kept.mls_group_id.clone(), vec![9; 32])],
+            "a deleted circle left its asked repair behind, or took another's",
         );
         assert!(
             storage.removes_nobody(&kept.mls_group_id)
