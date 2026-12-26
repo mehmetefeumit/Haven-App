@@ -767,7 +767,7 @@ mod tests {
         let identity = PublicIdentity {
             pubkey_hex: HEX.to_owned(),
             npub: NPUB.to_owned(),
-            created_at: DateTime::from_timestamp(1_757_000_123, 0).expect("a valid instant"),
+            created_at: 1_757_000_123,
         };
         crate::assert_debug_redacted!(
             identity,
