@@ -338,20 +338,15 @@ cmd_plan() {
   refused="$(jq -r --argjson cap "${BUILD_STEP_CAP_SECS}" '.[] | select(.secs > $cap)
     | "build shard \(.shard) (\(.ids | join(" "))): \(.apks) APK(s) can take \(.secs) s, over the \($cap / 60) min cap of android-build.yml\u0027s Build step (BUILD_STEP_CAP_SECS)"' <<<"${assign}")"
   [[ -z "${refused}" ]] || die "${refused}"
-  local id row lanes='[]' entry step_name
+  local id row lanes='[]' entry
   while IFS= read -r id; do
     row="$(row_of "${id}")"
-    # The drive that blocks the host's egress has a name of its own: a runner
-    # lost inside that block is re-run by it (rerun_runner_losses.sh
-    # HOST_BLOCKED_STEPS), one lost in any other drive is not.
-    step_name="Drive"
-    ! has_infra "${row}" egress-guard || step_name="Drive behind the egress guard"
     entry="$(jq -cn --arg id "${id}" --argjson api "$(jq '.device.api' <<<"${row}")" \
       --arg image "$(jq -r '.device.image' <<<"${row}")" \
       --arg opts "$(emulator_options_of "${row}")" \
       --argjson step "$(step_cap_of "${row}")" --argjson job "$(job_cap_of "${row}")" \
-      --arg shard "$(jq -r --arg id "${id}" '.[] | select(.ids | index($id)) | .shard' <<<"${assign}")" --arg drive "${step_name}" \
-      '{id: $id, api: $api, image: $image, emulator_options: $opts, drive_step: $drive, step_cap: $step, job_cap: $job, shard: $shard}')"
+      --arg shard "$(jq -r --arg id "${id}" '.[] | select(.ids | index($id)) | .shard' <<<"${assign}")" \
+      '{id: $id, api: $api, image: $image, emulator_options: $opts, step_cap: $step, job_cap: $job, shard: $shard}')"
     lanes="$(jq -c --argjson e "${entry}" '. + [$e]' <<<"${lanes}")"
   done < <(jq -r '.lanes[] | select(.caller == "e2e-android") | .id' "${MANIFEST}")
   # An empty matrix is undocumented in Actions; refuse it rather than learn.
@@ -692,7 +687,6 @@ cmd_render() {
           | gsub("\\$\\{\\{ matrix\\.image \\}\\}"; $e.image)
           | gsub("\\$\\{\\{ matrix\\.shard \\}\\}"; $e.shard)
           | gsub("\\$\\{\\{ matrix\\.emulator_options \\}\\}"; $e.emulator_options)
-          | gsub("\\$\\{\\{ matrix\\.drive_step \\}\\}"; $e.drive_step)
           | gsub("\\$\\{\\{ matrix\\.step_cap \\}\\}"; ($e.step_cap | tostring))
           | gsub("\\$\\{\\{ matrix\\.job_cap \\}\\}"; ($e.job_cap | tostring))
           | if test("^  lane:$") then "  lane-\($e.id):"
@@ -700,7 +694,7 @@ cmd_render() {
             else . end' \
         | SHOWN_prepare="$(shown_lines "${row}" prepare)" SHOWN_restore="$(shown_lines "${row}" restore)" SHOWN_finish="$(shown_lines "${row}" finish)" \
           awk -v env_lines="${env_lines}" -v uncapped="${uncapped}" \
-            -v drive="      - name: $(jq -r '.drive_step' <<<"${entry}")" -v drive_env_lines="${drive_env_lines}" '
+            -v drive="      - name: Drive" -v drive_env_lines="${drive_env_lines}" '
             /^    timeout-minutes: [0-9]+$/ && !capped { print "    # job-uncapped-minutes: " uncapped; capped = 1 }
             /^        run: bash tooling\/e2e\/ci\/lane\.sh (prepare|restore|finish) / && ENVIRON["SHOWN_" $4] != "" {
               shown = ENVIRON["SHOWN_" $4]; sub(/run: /, "  "); print "        run: |\n" $0 "\n" shown; placed++; next }
@@ -1106,7 +1100,8 @@ stage_egress() {
 
 # stage <row> <out> — the ONE writer of what a lane uploads (Appendix A.4).
 # Closed-world: a file is copied only if it is a `*.log` or a marker. A `.log`
-# the row names itself must be there and hold something: 3 when it does not. The
+# the row names itself must be there and hold something: 3 when it does not, or
+# when a copy fails. The
 # copies are then scanned as a directory by the runners' own gate (same sink
 # classes, the run's sealed manifest), and a leak empties the directory.
 # Afterwards nothing may be in it that the scan did not see. The copies are
@@ -1118,7 +1113,7 @@ stage() {
   mkdir -p "${out}"
   while IFS= read -r dir; do
     if [[ "${dir}" == *.log ]]; then
-      if [[ -s "${dir}" ]]; then cp -p "${dir}" "${out}/${dir##*/}"
+      if [[ -s "${dir}" ]]; then cp -p "${dir}" "${out}/${dir##*/}" || missing=3
       else
         missing=3
         note "a log this lane must have is absent or empty: ${dir##*/}"
@@ -1139,7 +1134,7 @@ stage() {
       esac
       if [[ "${base}" == *.log || " ${STAGE_MARKERS} " == *" ${base} "* ]]; then
         mkdir -p "${out}/${dir##*/}/$(dirname "${rel}")"
-        cp -p "${f}" "${out}/${dir##*/}/${rel}"
+        cp -p "${f}" "${out}/${dir##*/}/${rel}" || missing=3
       else
         note "not staged (not a scanned capture): ${rel}"
       fi
@@ -1286,7 +1281,7 @@ self_test() {
   frozen="$(awk '/^readonly FROZEN="$/ { f = 1; next } f && /^"$/ { exit } f' "${REPO_ROOT}/scripts/ci/check_migrating_lanes_frozen.sh")"
   migrating="$(awk '$3 != "retired" && $3 != "new" { print $1 "\t" $2 }' <<<"${frozen}")"
   local -r COMPARED=11
-  local -r SELF_TEST_CASES=$(( 283 + COMPARED * $(grep -c . <<<"${migrating}" || true) ))
+  local -r SELF_TEST_CASES=$(( 284 + COMPARED * $(grep -c . <<<"${migrating}" || true) ))
   # Globals, not locals: the EXIT trap that removes them runs after this
   # function has returned. The staging rule wants the fixture's log directory
   # directly under /tmp.
@@ -2063,8 +2058,7 @@ first second|1
 EOF
 
   # 4b. Behind the egress guard: the runner starts only after the guard has
-  # installed, a guard that did not is the drive's own failure, and the drive's
-  # name is the one a runner loss is re-run by.
+  # installed, and a guard that did not is the drive's own failure.
   mg="$(fx '.lanes[0].infra += ["egress-guard"] | .lanes[0].oracles = ["egress-report"]')"
   rm -f "${out:?}"/*
   FIXTURE_OUT="${out}" expect_rc 0 "drive behind the egress guard" -- run_fx "${mg}" drive fx
@@ -2073,9 +2067,6 @@ EOF
   rm -f "${out:?}"/*
   FIXTURE_OUT="${out}" FAKE_INSTALL_RC=3 expect_rc 3 "a guard that cannot observe fails the drive" -- run_fx "${mg}" drive fx
   [[ "$(cat "${out}/ran")" == install ]] && ok "and the runner never starts" || bad "the runner ran without its guard"
-  [[ "$(run_fx "${mg}" plan | sed -n 's/^android=//p' | jq -r '.[].drive_step')" == "Drive behind the egress guard" \
-     && "$(run_fx "${m0}" plan | sed -n 's/^android=//p' | jq -r '.[].drive_step')" == Drive ]] \
-    && ok "only a drive behind the guard carries its name" || bad "the drive steps' names are wrong"
 
   # 4b-2. And behind the app's own gate: armed after the guard and before the
   # runner, read back whatever the runner ended on, and the drive ends with the
@@ -2135,9 +2126,17 @@ EOF
   # The scan the upload meets when the runner sealed no needles: sealed with the
   # runner's own floors and endpoints, so what it exempts is exempt here too.
   mkdir -p "${tmp}/gate"
-  printf '%s\n' 'logscan_gate_dir() { echo "relay=${RELAY_URL} $*"; }' 'logscan_android_seal_args() { printf "%s\n" --for "$1"; }' > "${tmp}/gate/logscan-gate.sh"
+  printf '%s\n' 'logscan_gate_dir() { echo "relay=${RELAY_URL} $*"; return "${FAKE_GATE_RC:-0}"; }' 'logscan_android_seal_args() { printf "%s\n" --for "$1"; }' > "${tmp}/gate/logscan-gate.sh"
   [[ "$( LANE_DIR="${tmp}/gate"; HAVEN_E2E_RELAY=ws://127.0.0.1:9 stage_scan proxy needles out report)" == "relay=ws://127.0.0.1:9 proxy needles out report --for proxy" ]] \
     && ok "the staged scan seals as the runner does" || bad "the staged scan does not pass the runner's floors and endpoints"
+  # Both scans end with what the scanner answered: nothing else judges these files.
+  printf 'exit "${FAKE_GATE_RC}"\n' > "${tmp}/gate/scan-logs.sh"
+  local gated=0
+  for rc in 1 3; do
+    ( LANE_DIR="${tmp}/gate" FAKE_GATE_RC="${rc}"; export FAKE_GATE_RC; stage_scan proxy needles out report ) >/dev/null || (( $? != rc )) || gated=$((gated + 1))
+    ( LANE_DIR="${tmp}/gate" FAKE_GATE_RC="${rc}"; export FAKE_GATE_RC; diag_scan diag.log report ) || (( $? != rc )) || gated=$((gated + 1))
+  done
+  (( gated == 4 )) && ok "a scan's code is the scan's answer" || bad "${gated} of 4 scan codes came through"
   stage_scan() {
     echo "$@" > "${tmp}/stage-argv"
     [[ ! -e "${tmp}/state/out" ]] || echo present > "${tmp}/out-during-scan"
@@ -2170,6 +2169,9 @@ EOF
     expect_rc "${want}" "stage: a named log, ${label}" -- stage "${rowf}" "${tmp}/state/out"
     [[ "$(staged)" == "${seen}" ]] && ok "stages what there is" || bad "it staged: $(staged)"
   done
+  stage_fixture
+  uncopied() { ( cp() { return 1; }; stage "$@" ); }
+  expect_rc 3 "stage: a log that could not be copied is red" -- uncopied "${row0}" "${tmp}/state/out"
   [[ ! -e "${tmp}/out-during-scan" && ! -e "${tmp}/state/out.staging" ]] \
     && ok "the upload directory does not exist until its scan has answered" || bad "the upload directory existed during the scan, or the staging copy outlived it"
   stage_fixture
@@ -2350,7 +2352,7 @@ EOF
   for label in proxy-sidecar=check-proxy-sidecar-summary.sh wire-{journal,planes,correlation}=check-wire-%.sh wire-canaries=check-wire-canaries.dart app-egress-verdict=app-egress-gate.sh; do
     c="${label%%=*}" codes="${label#*=}"
     codes="${codes/\%/${c#wire-}}" red=0
-    for rc in 1 2 3 4 9; do
+    for rc in 1 2 3 4 9 124; do
       stage_fixture
       FAKE_ORACLES="${codes}=${rc}" PATH="${tmp}/stub:${PATH}" finish_in_process >/dev/null 2>&1 || red=$((red + 1))
       run_fx "${m0}" judge fx >/dev/null 2>&1 || red=$((red + 1))
@@ -2359,7 +2361,7 @@ EOF
     PATH="${tmp}/stub:${PATH}" finish_in_process >/dev/null 2>&1 && run_fx "${m0}" judge fx >/dev/null 2>&1 && red=$((red + 1))
     rm -f "${tmp}/state/oracle.${c}"
     run_fx "${m0}" judge fx >/dev/null 2>&1 || red=$((red + 1))
-    (( red == 12 )) && ok "${c}: each of its codes, and no record, is red; 0 is not" || bad "${c}: ${red} of 12 outcomes are what they should be"
+    (( red == 14 )) && ok "${c}: each of its codes, and no record, is red; 0 is not" || bad "${c}: ${red} of 14 outcomes are what they should be"
   done
   m0="${m_was}"
 

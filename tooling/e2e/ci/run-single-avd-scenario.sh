@@ -1124,6 +1124,11 @@ integration_test/a.dart=${tmp}/absent.apk|2|old
 integration_test/a.dart=${tmp}/empty.apk|2|old
 integration_test/a.dart|0|old
 EOF
+  # Without the call, the local build would stand in for the named APK in silence.
+  if ! grep -qxF 'stage_named_apk "$1" "${APK}" || exit 2' "${BASH_SOURCE[0]}"; then
+    echo "SELF-TEST FAIL (9e): the script no longer stages the APK its scenario names" >&2
+    fail=1
+  fi
 
   # (10) NO RUN INHERITS THE PREVIOUS ONE'S CAPTURE. The shared /tmp paths are
   #      cleared before the earliest thing in this script that can exit, so a
