@@ -1279,6 +1279,8 @@ cleanup() {
     kill "${LOGCAT_PID}" 2>/dev/null || true
   fi
   docker logs strfry > "${LOG_DIR}/strfry.final.log" 2>&1 || true
+  # RED DRILL (never merged): a truncated capture; the scan must refuse it.
+  sed -i '2,$d' "${LOG_DIR}/strfry.final.log" || true
   rm -f "${SERVO_STOP}" 2>/dev/null || true
   echo "== Log-privacy scan over ${LOG_DIR} (Security Rules 6 and 15) =="
   logscan_gate_dir host /tmp/haven-soak/needles "${LOG_DIR}" "${LOGSCAN_REPORTS}/exit.ndjson" \
@@ -1306,6 +1308,10 @@ cleanup() {
          "above. Logs kept for triage." >&2
     rc=1
   fi
+  # RED DRILL (never merged): the canary coordinate in what the failure
+  # diagnostics print (`df -h`), a sink only the workflow/lane.sh scans.
+  sudo -n mkdir -p "/mnt/${HN_COORD_CANARY}" \
+    && sudo -n mount -t tmpfs -o size=1m drill "/mnt/${HN_COORD_CANARY}" || true
   bash "${STOP_STRFRY}" >/dev/null 2>&1 || true
   exit "${rc}"
 }

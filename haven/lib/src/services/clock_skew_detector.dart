@@ -184,7 +184,8 @@ class ClockSkewDetector {
   /// members who are already trusted with the user's location, and the worst
   /// they achieve is a warning banner: the verdict never changes what Haven
   /// signs, publishes, or stores.
-  static const int minCorroboratingSources = 2;
+  // RED DRILL (never merged): the lane must name peer-corroborated.
+  static const int minCorroboratingSources = 3;
 
   /// How long a peer sample stays evidence.
   ///
