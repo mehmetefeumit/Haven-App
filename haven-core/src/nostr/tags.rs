@@ -6,8 +6,6 @@
 //! - `expiration` tag: NIP-40 automatic expiration
 //! - `g` tag: Geohash for optional relay filtering
 
-use chrono::{DateTime, Utc};
-
 /// Builder for Nostr event tags.
 ///
 /// Provides static methods for constructing properly formatted tags.
@@ -16,12 +14,11 @@ use chrono::{DateTime, Utc};
 ///
 /// ```
 /// use haven_core::nostr::TagBuilder;
-/// use chrono::Utc;
 ///
 /// let h_tag = TagBuilder::h_tag("abc123");
 /// assert_eq!(h_tag, vec!["h", "abc123"]);
 ///
-/// let exp_tag = TagBuilder::expiration_tag(Utc::now());
+/// let exp_tag = TagBuilder::expiration_tag(1_735_689_600);
 /// assert_eq!(exp_tag[0], "expiration");
 /// ```
 pub struct TagBuilder;
@@ -56,21 +53,19 @@ impl TagBuilder {
     ///
     /// # Arguments
     ///
-    /// * `expires_at` - When the event should expire
+    /// * `expires_at` - When the event should expire, in Unix seconds
     ///
     /// # Example
     ///
     /// ```
     /// use haven_core::nostr::TagBuilder;
-    /// use chrono::{Utc, Duration};
     ///
-    /// let expires = Utc::now() + Duration::hours(24);
-    /// let tag = TagBuilder::expiration_tag(expires);
-    /// assert_eq!(tag[0], "expiration");
+    /// let tag = TagBuilder::expiration_tag(1_735_776_000);
+    /// assert_eq!(tag, vec!["expiration", "1735776000"]);
     /// ```
     #[must_use]
-    pub fn expiration_tag(expires_at: DateTime<Utc>) -> Vec<String> {
-        vec!["expiration".to_string(), expires_at.timestamp().to_string()]
+    pub fn expiration_tag(expires_at: i64) -> Vec<String> {
+        vec!["expiration".to_string(), expires_at.to_string()]
     }
 
     /// Builds the `d` tag for addressable events (kind 30078).
@@ -142,7 +137,6 @@ impl TagBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Duration;
 
     #[test]
     fn h_tag_format() {
@@ -161,7 +155,7 @@ mod tests {
 
     #[test]
     fn expiration_tag_format() {
-        let expires = Utc::now() + Duration::hours(24);
+        let expires = crate::util::unix_now_secs() + 24 * 60 * 60;
         let tag = TagBuilder::expiration_tag(expires);
         assert_eq!(tag.len(), 2);
         assert_eq!(tag[0], "expiration");
@@ -172,11 +166,10 @@ mod tests {
 
     #[test]
     fn expiration_tag_matches_timestamp() {
-        let expires = Utc::now();
-        let expected_ts = expires.timestamp();
+        let expires = crate::util::unix_now_secs();
         let tag = TagBuilder::expiration_tag(expires);
         let actual_ts: i64 = tag[1].parse().unwrap();
-        assert_eq!(actual_ts, expected_ts);
+        assert_eq!(actual_ts, expires);
     }
 
     #[test]
@@ -253,13 +246,11 @@ mod tests {
 
     #[test]
     fn expiration_tag_past_date() {
-        use chrono::Duration;
-
-        let past_date = Utc::now() - Duration::hours(24);
+        let past_date = crate::util::unix_now_secs() - 24 * 60 * 60;
         let tag = TagBuilder::expiration_tag(past_date);
         assert_eq!(tag[0], "expiration");
         // Should still create the tag, even for past dates
         let timestamp: i64 = tag[1].parse().unwrap();
-        assert!(timestamp < Utc::now().timestamp());
+        assert!(timestamp < crate::util::unix_now_secs());
     }
 }

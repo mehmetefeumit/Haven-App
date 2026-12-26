@@ -1,5 +1,6 @@
 package com.oblivioustech.haven
 
+import android.app.ApplicationExitInfo
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -530,6 +531,63 @@ class BootResumeTest {
         assertEquals(unknown, ResumeState.noticeCauses(state))
     }
 
+    /** The replace broadcast's force stop, as [UserStop] classifies it ([isUpdateKill]). */
+    private fun updateKill(pid: Int, atMs: Long) =
+        ExitRecord(pid, atMs, ApplicationExitInfo.REASON_USER_REQUESTED, updateKill = true)
+
+    /**
+     * A boot or update run on Android 14 over [state]'s task (pid 7, started at
+     * 1 000 in boot 5), as [BootResume] makes it: the read, its enforcement, then
+     * [run]. Returns the causes of the notice posted, or null, and the decision.
+     */
+    private fun systemRun(
+        state: FakePrefs,
+        exits: List<ExitRecord>,
+        installedAtMs: Long,
+        held: Int,
+    ): Pair<Int?, ResumeDecision> {
+        val stop = ResumeState.stopRead(state, sdk = 34, bootNow = 5, exits = exits, installedAtMs = installedAtMs)
+        ResumeState.enforce(state, stop, bootNow = 5) {}
+        val posted = run(state, held, stop)
+        return posted to decide(
+            userStopped = stop.verdict == StopVerdict.STOPPED,
+            stopUnknown = stop.verdict == StopVerdict.UNKNOWN,
+            disclosureCurrent = held and consent == 0,
+            locationGranted = held and location == 0,
+            backgroundGranted = held and background == 0,
+        )
+    }
+
+    private fun recordedTask(): FakePrefs = FakePrefs(emptyMap()).also {
+        ResumeState.recordTaskStart(it, pid = 7, nowMs = 1_000L, bootCount = 5, knownExits = emptySet(), heldCauses = 0)
+    }
+
+    @Test
+    fun anUpdateWhoseKillReadsAsAForceStopNotifiesOnceThenResumesOnceAllowed() {
+        val state = recordedTask()
+        val u1 = updateKill(pid = 7, atMs = 2_100L)
+        val r = updateKill(pid = 9, atMs = 3_100L)
+        val u2 = updateKill(pid = 11, atMs = 4_100L)
+        // U1, without "Allow all the time": the notice, for that cause.
+        assertEquals(background to ResumeDecision.NOTIFY, systemRun(state, listOf(u1), 2_000L, background))
+        // R, nothing changed: no second notice.
+        assertEquals(null to ResumeDecision.NOTIFY, systemRun(state, listOf(u1, r), 3_000L, background))
+        // U2, granted: a system start.
+        assertEquals(null to ResumeDecision.START, systemRun(state, listOf(u1, r, u2), 4_000L, 0))
+    }
+
+    @Test
+    fun aRestoreAfterAnArchiveStartsNothingAndNotifiesOnce() {
+        // Archived at 5 000 by the same force stop an update makes, restored at 9 000.
+        val state = recordedTask()
+        val archive = listOf(updateKill(pid = 7, atMs = 5_000L))
+        assertEquals(unknown to ResumeDecision.NOTIFY, systemRun(state, archive, 9_000L, 0))
+        assertTrue(ResumeState.stopUnproven(state))
+        assertEquals(null to ResumeDecision.NOTIFY, systemRun(state, archive, 9_000L, 0))
+        // The next update changes nothing until the user opens Haven.
+        assertEquals(null to ResumeDecision.NOTIFY, systemRun(state, archive, 12_000L, 0))
+    }
+
     @Test
     fun theUserStopPostsNothingWhateverTheLatch() {
         for (latch in 0 until 32) {
@@ -555,7 +613,7 @@ class BootResumeTest {
             7 to "other", // REASON_INITIALIZATION_FAILURE
             8 to "permission-change",
             9 to "excessive-resource-usage",
-            10 to "user-requested", // force stop and the Task Manager's Stop
+            10 to "user-requested", // force stop, the Task Manager's Stop, from Android 14 an update's broadcast kill
             11 to "user-stopped",
             12 to "other", // REASON_DEPENDENCY_DIED
             13 to "other",

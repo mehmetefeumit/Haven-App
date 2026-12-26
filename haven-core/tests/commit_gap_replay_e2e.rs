@@ -200,7 +200,7 @@ async fn gap_of(alice: &CircleManager, fanouts: &[haven_core::nostr::mls::types:
 }
 
 fn now_secs() -> i64 {
-    chrono::Utc::now().timestamp()
+    haven_core::util::unix_now_secs()
 }
 
 async fn mint_member() -> (CircleManager, Keys, MemberKeyPackage, TempDir) {
@@ -328,8 +328,8 @@ fn write_fault(fixture: &Fixture, armed: bool) {
 /// to values rather than to when the test happens to run.
 fn aged_location(lat: f64, lon: f64, age_secs: i64, ttl_secs: i64) -> LocationMessage {
     let mut msg = LocationMessage::new(lat, lon);
-    msg.timestamp = chrono::Utc::now() - chrono::Duration::seconds(age_secs);
-    msg.expires_at = msg.timestamp + chrono::Duration::seconds(ttl_secs);
+    msg.timestamp = jiff::Timestamp::now() - jiff::SignedDuration::from_secs(age_secs);
+    msg.expires_at = msg.timestamp + jiff::SignedDuration::from_secs(ttl_secs);
     msg
 }
 
@@ -542,7 +542,7 @@ async fn an_expired_replayed_location_is_persisted_and_cannot_overwrite_a_freshe
 
     let row = row_for(&fx.rows(), &fx.bob().hex())
         .expect("an expired fix is still the last place that peer was known to be");
-    assert_eq!(row.timestamp, stale.timestamp.timestamp());
+    assert_eq!(row.timestamp, stale.timestamp.as_second());
 
     // A fresher row already in the store survives an older replayed fix: the
     // upsert ranks a fix by `min(timestamp, ceiling)`, so arriving late does
@@ -556,8 +556,8 @@ async fn an_expired_replayed_location_is_persisted_and_cannot_overwrite_a_freshe
             longitude: fresh.longitude,
             geohash: fresh.geohash.clone(),
             display_name: None,
-            timestamp: fresh.timestamp.timestamp(),
-            expires_at: fresh.expires_at.timestamp(),
+            timestamp: fresh.timestamp.as_second(),
+            expires_at: fresh.expires_at.as_second(),
             purge_after: 0,
             updated_at: now_secs(),
         })
@@ -572,7 +572,7 @@ async fn an_expired_replayed_location_is_persisted_and_cannot_overwrite_a_freshe
     let row = row_for(&fx.rows(), &fx.bob().hex()).expect("the row is still there");
     assert_eq!(
         row.timestamp,
-        fresh.timestamp.timestamp(),
+        fresh.timestamp.as_second(),
         "a late replay must not drag the map back to where the peer used to be"
     );
 }

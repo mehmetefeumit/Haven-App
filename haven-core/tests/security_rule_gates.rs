@@ -593,7 +593,7 @@ async fn rule12_an_intake_drop_holds_the_cursor_instead_of_discarding_backlog() 
     // A local reading in the recent past. `note_end_of_stored_events` caps its
     // advance at the wall clock, so a window that opened BEFORE `now` keeps that
     // cap inert however long the test takes — no timing race.
-    let opened_at = chrono::Utc::now().timestamp() - 10;
+    let opened_at = haven_core::util::unix_now_secs() - 10;
 
     // ── Control: a queue with room drops nothing, so the EOSE advances to the
     //    REQ's own open time.
@@ -676,7 +676,7 @@ async fn a_burst_backlog_larger_than_the_intake_cap_holds_the_cursor() {
         Arc::clone(&circle),
         EventBus::with_capacity(16),
     ));
-    let opened_at = chrono::Utc::now().timestamp() - 10;
+    let opened_at = haven_core::util::unix_now_secs() - 10;
     let group = hex::encode([0x44u8; 32]);
 
     // ── The burst downloads an over-cap replay. The queue keeps one and drops
@@ -706,7 +706,7 @@ async fn a_burst_backlog_larger_than_the_intake_cap_holds_the_cursor() {
     // ── The next burst re-issues the REQ at a FRESH open time and its relay
     //    EOSEs. That advance must stop at the dropped event, not at the new
     //    REQ's open time.
-    let next_open = chrono::Utc::now().timestamp();
+    let next_open = haven_core::util::unix_now_secs();
     processor.note_subscription_opened(&group, next_open);
     assert!(
         processor.note_end_of_stored_events(&group),
@@ -4650,7 +4650,7 @@ async fn rule12_an_intake_drop_of_a_foreign_kind_holds_no_circle() {
         Arc::clone(&circle),
         EventBus::with_capacity(16),
     ));
-    let opened_at = chrono::Utc::now().timestamp() - 10;
+    let opened_at = haven_core::util::unix_now_secs() - 10;
 
     let target = hex::encode([0x33u8; 32]);
     processor.note_subscription_opened(&target, opened_at);
@@ -4718,7 +4718,7 @@ async fn rule12_a_delivery_gap_suppresses_every_open_generation() {
     ));
     // A local reading in the recent past, so the advance's clamp at the wall
     // clock stays inert however long the test takes — no timing race.
-    let opened_at = chrono::Utc::now().timestamp() - 10;
+    let opened_at = haven_core::util::unix_now_secs() - 10;
     let delivered_to = hex::encode([0x44u8; 32]);
     let co_multiplexed = hex::encode([0x55u8; 32]);
     let replay: Vec<Event> = (1..=6)

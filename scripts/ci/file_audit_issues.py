@@ -33,7 +33,7 @@ import urllib.request
 
 LABEL = "dependency-audit"
 MARKER = re.compile(r"<!-- dependency-audit: (.+?) -->")
-SELF_TEST_CASES = 21
+SELF_TEST_CASES = 23
 SWIFT_RESOLVED = "haven/ios/Runner.xcworkspace/xcshareddata/swiftpm/Package.resolved"
 
 
@@ -56,6 +56,8 @@ def issue_key(f):
         return f"stale exception {f['id']}"
     if f["check"] == "flutter-exception-review":
         return f"review due {f['id']}"
+    if f["check"] == "maven":
+        return f"maven {f['id']}"
     return f["id"]
 
 
@@ -80,6 +82,10 @@ def render(k, group):
         how = (f"It is resolved by moving the pin in `{SWIFT_RESOLVED}`, version and revision, to "
                + ("the newest release the plugin's requirement allows." if first["check"] == "swift-upstream" else
                   "a release the advisory does not reach."))
+    elif first["check"] == "maven":
+        how = ("It is resolved by moving the module, or the dependency that brings it, to a release the advisory "
+               "does not reach and locking it in `haven/android/app/gradle.lockfile`. No reviewed exception exists "
+               "for a Maven finding.")
     else:
         how = ("It is resolved by a version the finding does not reach. A reviewed ignore in "
                "`haven-core/.cargo/audit.toml` is for code proven unreachable, and is the owner's call.")
@@ -284,6 +290,14 @@ def self_test():
            (run(a, "clean", [], fexc), open_keys(a)), (0, ["exception Flutter 3.50.4"]))
     expect("that issue names the pin file and quotes its reason",
            all(t in a.issues[1]["body"] for t in ("flutter_pin.env", "> Lift when: 3.50.5.")), True)
+    a = FakeApi()
+    maven = [f("maven", "haven/android/app/gradle.lockfile", "GHSA-7g45-4rm6-3mm3", "com.google.guava:guava",
+               "31.1-android", "reviewed GitHub advisory, first patched in 32.0.0-android")]
+    expect("a Maven advisory gets one issue of its own", (run(a, "findings", maven), open_keys(a)),
+           (0, ["maven GHSA-7g45-4rm6-3mm3"]))
+    expect("its issue names the module, the lockfile and how it is resolved",
+           all(t in a.issues[1]["body"] for t in ("com.google.guava:guava", "31.1-android",
+                                                   "locking it in `haven/android/app/gradle.lockfile`")), True)
     a = FakeApi()
     pkg = "github.com/timoliver/tocropviewcontroller"
     swift = [f("swift-upstream", SWIFT_RESOLVED, "behind-upstream", pkg, "3.2.0", "3.3.0 is the newest release")]

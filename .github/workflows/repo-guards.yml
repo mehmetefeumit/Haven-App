@@ -474,6 +474,11 @@
 #     only when it changes, closed when the finding is gone, and nothing
 #     touched by an audit that could not vouch.
 #
+#   Maven advisory check              scripts/ci/check_maven_advisories.py
+#     Self-test only; dependency_audit.py imports it in audit.yml. Against a
+#     fake of GitHub's advisory endpoint: a malformed lockfile line, a refused
+#     or failed query, a failed canary and a match Maven's version order
+#     disagrees with each give no verdict, never a pass.
 #   Swift packages                    scripts/ci/check_swift_packages.py
 #     Self-test only; dependency_audit.py imports it in audit.yml. A GitHub
 #     advisory against a pinned Swift package and a newer release its plugin's
@@ -1808,6 +1813,10 @@ jobs:
       - name: Pub advisory check self-test
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         run: python3 -I scripts/ci/check_pub_advisories.py --self-test
+
+      - name: Maven advisory check self-test
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: python3 -I scripts/ci/check_maven_advisories.py --self-test
 
       - name: Vendored packages current self-test
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
