@@ -856,9 +856,9 @@ pub fn init_keyring_store() -> Result<(), String> {
 /// Installs an in-memory keyring backend for E2E tests.
 ///
 /// Intended exclusively for hermetic test harnesses on CI runners that lack
-/// a platform credential store (e.g., Linux runners: Linux has no keyring
-/// store, so its setup returns an error). The backing storage is process-local
-/// and dropped when the process exits — secrets never touch disk.
+/// a platform credential store (e.g., Linux runners with no D-Bus Secret
+/// Service). The backing storage is process-local and dropped when the
+/// process exits — secrets never touch disk.
 ///
 /// Must be called **before** [`init_keyring_store`]. If a platform backend
 /// has already been installed (`KEYRING_INIT.is_some()`), this call is a
