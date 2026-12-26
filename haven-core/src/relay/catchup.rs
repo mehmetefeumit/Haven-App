@@ -1606,7 +1606,7 @@ async fn sweep_all_circles(circle_mgr: &CircleManager, plane: &Plane<'_>) -> Cat
                 group_id,
                 cwm.circle.nostr_group_id,
                 &relays,
-                chrono::Utc::now().timestamp(),
+                crate::util::unix_now_secs(),
             )
             .await
         {
@@ -1661,7 +1661,7 @@ async fn negentropy_routes(
     if deadline.saturating_duration_since(Instant::now()) < NEG_ROOM {
         return Vec::new();
     }
-    let now = chrono::Utc::now().timestamp();
+    let now = crate::util::unix_now_secs();
     let mut routes = Vec::new();
     for cwm in circles {
         let circle = &cwm.circle;
@@ -2175,7 +2175,7 @@ async fn sweep_one_circle(
     // `crate::relay::cursor::cursor_ms_for_window`, which carries the argument).
     // It doubles as the `since` derivation's `now`, which only ever narrows the
     // request.
-    let window_opened_at_secs = chrono::Utc::now().timestamp();
+    let window_opened_at_secs = crate::util::unix_now_secs();
     let cursor_ms = circle_mgr
         .read_sync_cursor(&stream)
         .ok()
@@ -2304,7 +2304,7 @@ async fn sweep_one_circle(
     let advance = cursor_advance_ms(
         established,
         &hold_backs(&classified),
-        chrono::Utc::now().timestamp(),
+        crate::util::unix_now_secs(),
     );
     // Exactly the negation of the advance condition, so the tally cannot say
     // "drained this circle" about a circle whose cursor was held.
@@ -3834,7 +3834,7 @@ mod tests {
 
         // Two events in the window, both older than the sweep. The OLDEST is the
         // one the advance must not pass.
-        let now = chrono::Utc::now().timestamp();
+        let now = crate::util::unix_now_secs();
         let oldest = now - 3600;
         for at in [oldest, now - 1800] {
             let ev = EventBuilder::new(Kind::Custom(445), "b3BhcXVl")

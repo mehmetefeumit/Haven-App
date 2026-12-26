@@ -338,6 +338,8 @@ device wait-for-device#1 allowance
 install lib:install_fresh#1 charge @
 location-ready lib:location_ready#1 charge @
 geo-drip sleep:GEO_REISSUE_SECS#* concurrent
+barrier-cue answer_broadcast_barrier#*/sleep:1#1 concurrent
+barrier-wait answer_broadcast_barrier#*/timeout:BARRIER_TIMEOUT_SECS#1 concurrent
 act1 timeout:DRIVE1_TIMEOUT#1 charge DRIVE1_TIMEOUT + DRIVE_KILL_AFTER_SECS
 # ACT 1's harness side runs while its drive does. What can outlast the drive
 # is the app-op tail: the denial is held APPOPS_MIN_DENY_SECS of wall clock
