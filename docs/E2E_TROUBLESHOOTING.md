@@ -1536,6 +1536,22 @@ On a green run the same step prints `location stack ready after N s; the
 location switch was already on` (or `read off and was turned on`), which is the
 evidence to read when a location lane misbehaves later in the run.
 
+**B1, B3 and B5 first wait for Play services to restart.** It makes one
+restart in the first two minutes of a fresh AVD's life, and one that lands in
+an open GPS session can kill `system_server` (failure mode 15e). So before the
+read above, `location_ready_after_gms_restart` polls `dumpsys activity
+exit-info com.google.android.gms` for an exit of
+`com.google.android.gms.persistent`, for at most 120 s, and prints one line:
+
+| Line | Meaning |
+|---|---|
+| `HAVEN-GMS-RESTART: SEEN — Play services had restarted after N s` | the restart is behind the lane |
+| `HAVEN-GMS-RESTART: NOT SEEN — …` | the records were read and hold no such exit: it did not restart in time, and may yet |
+| `HAVEN-GMS-RESTART: NOT READABLE — … (<no-answer, no-header or bad-record>) …` | the dump did not come, or is not in the form `lr_gms_verdict` reads: fix the parser, since every run then pays 120 s |
+
+None of them is a verdict; the lane goes on. The record's form is taken from
+AOSP 14's source (`AppExitInfoTracker`, `ApplicationExitInfo.dump`).
+
 **Why it exists.** It is a precondition, not the fix for a known failure: a
 location stack that is not up yet should fail fast as named infrastructure
 rather than surface as a drive's product findings. Before this gate only B6
@@ -1552,18 +1568,19 @@ foreground map recovers too"). B3 (job 141158115196)
 shows a `system_server` death, not a readiness failure, which that lane now
 reports as infrastructure (failure mode 15e).
 
-**What it does not cover.** A provider can still go away after the gate: Play
-services restarts its own processes in the first minutes of uptime, taking the
-`fused` provider with it (failure mode 19; B1 prints those deaths as context),
-and on the api-34 image the GNSS HAL can deadlock in `native_stop()` and the
-platform Watchdog then kills `system_server` (B6's `b6_android_system_died`;
-B1's and B3's `system_server_restarted`, failure mode 15e). Neither is a
-readiness question, and no fix waits on either.
+**What it does not cover.** A provider can still go away after the gate: a
+Play services process can die again, taking the `fused` provider with it
+(failure mode 19; B1 prints those deaths as context), and on the api-34 image
+the GNSS HAL can still deadlock and the platform Watchdog then kills
+`system_server` (B6's `b6_android_system_died`; `system_server_restarted` in
+B1, B3 and B5, failure mode 15e). Neither is a readiness question.
 
 **If it recurs.** A provider that never comes up in 120 s on a booted emulator
 is the image or the runner, not Haven: re-run once. `scripts/ci/
 check_location_lanes_ready.sh` fails the repo-guards job if a lane that seeds
-`adb emu geo fix` stops sourcing the library or calling `location_ready`.
+`adb emu geo fix` stops sourcing the library or calling
+`location_ready_after_gms_restart`; the lanes that call `location_ready`
+instead are listed there, each with its reason.
 
 ## Failure mode 15d — provider toggle (B6): `the probe relay refused all 3 dials`, or `B6-LANE-INFRA` about the guest network (infrastructure; no app assertion ran)
 
@@ -1640,10 +1657,10 @@ cellular, or `validated=0`, is the settle's subject. A drive that still fails
 its first dial with `errno=101` behind a settle and a completed connect would
 mean the network changed between the barrier and the drive.
 
-## Failure mode 15e — `B1-LANE-INFRA` / `B3-LANE-INFRA: the Android system process (system_server) restarted across the drive` (infrastructure)
+## Failure mode 15e — `B1-LANE-INFRA` / `B3-LANE-INFRA` / `B5-LANE-INFRA: the Android system process (system_server) restarted …` (infrastructure)
 
-**Symptom.** The FGS publish (B1) or real-GPS (B3) lane ends rc 75 after its
-drive with
+**Symptom.** The FGS publish (B1), real-GPS (B3) or permission-revocation (B5)
+lane ends rc 75 after its drive with
 
 ```
 B3-LANE-INFRA: the Android system process (system_server) restarted across the drive, so this run could not observe the product. Re-run the lane; the logcat artifact holds the system's own death record.
@@ -1658,7 +1675,9 @@ B3-LANE-INFRA: the Android system process (system_server) restarted across the d
 `SYSTEM_SERVER_SETTLE_SECS`, 20 s, while no `system_server` is running yet),
 and the two reads prove a new process: a changed pid or a higher start count.
 The OS died under the app, so the oracle's finding, still printed as evidence,
-is a consequence and not a product defect. The markers line names which of
+is a consequence and not a product defect. B5 drives twice, so it
+reads the identity once before ACT 1 and again only when it fails: a new
+process stays new. The markers line names which of
 `WATCHDOG KILLING SYSTEM PROCESS`, `FATAL EXCEPTION IN SYSTEM PROCESS` and
 `DeadSystemException` the captures hold, by name only; neither the pid nor the
 count is ever printed (Security Rule 15).
@@ -1666,11 +1685,29 @@ count is ever printed (Security Rule 15).
 A `DeadSystemException` with no restart proved is NOT this verdict: the
 framework also throws it when binder-buffer exhaustion in the app fails a
 transaction, so such a run stays a product red (`B1-LANE-FAIL` /
-`B3-LANE-FAIL`). So does a failure before the first read, and a read that
+`B3-LANE-FAIL` / `B5-LANE-FAIL`). So does a failure before the first read, and a read that
 brought nothing back.
 
 **Why it exists.** In B1 (run 44532048143) and B3 (job 141158115196) the
 system process died during the drive and the oracle blamed the app for it.
+
+**Cause.** On the api-34 image the emulator's GNSS HAL reports back to
+LocationManagerService while holding its own lock, and LocationManagerService
+calls the HAL while holding the lock that report needs. A change to a running
+GPS session at the wrong instant deadlocks the two, and about 100 s later the
+Watchdog kills `system_server`. One job shows Play services' one restart after
+a fresh boot making that change (job 152703712305: `binder thread pool (2
+threads) starved` right after it, then a Watchdog stack in `native_stop`); for
+the other B3 and B5 deaths it is inferred, from sessions that never delivered a
+fix. The restart met an open session in 11 of 114 captures read, and only that
+one deadlocked. The three lanes therefore wait for it before their first session
+(failure mode 15c). B1's deaths fit the same two locks, but no capture shows
+what triggered them, so there the wait may not be enough.
+
+**A deadlock inside B3's stream-loss leg reads as a product red.** Each wait of
+that leg is 60 s and the Watchdog takes about 100 s, so the lane ends
+`B3-LANE-FAIL`, rc 1, before `system_server` has restarted: look for `binder
+thread pool (2 threads) starved` in the logcat before suspecting the app.
 
 **If it recurs.** The lane is still red, and rc 75 is special-cased nowhere: it
 is never retried and never read as a pass. Re-run it, and read the logcat
@@ -1943,6 +1980,19 @@ session), and a recovery edge that re-subscribes first cancels it. In a capture:
 (check the allowance and whether the app paused); `re-armed (0 left)` followed by
 another error means the platform refused all three re-listens and the map waits for
 the next resume.
+
+**Where a lane meets this now.** B1, B3 and B5 wait for Play services'
+start-up restart before their first GPS session (failure mode 15c), so the
+reap should no longer land in one. The background stream's loss is still made
+in every B1 run, whose step (8) replaces the `fused` provider, and the map's in
+every B3 run: its stream-loss leg replaces `fused` for a moment and gives it
+back, and requires the map's own stream to report the loss and to deliver the
+injected point again. In B3's logs that reads `[b3] AWAITING_STREAM_LOSS`,
+`[b3] STREAM_LOST`, `[LocationAccess] position stream re-armed (N left)`,
+`[b3] STREAM_RECOVERED`. A red after `STREAM_LOST` with no `re-armed` line is
+the app not re-subscribing; with one, the platform did not deliver to the new
+subscription. No lane kills the process itself: that is what can deadlock the
+image (failure mode 15e).
 
 **So, triage** ("a disturbance" = a reap, a `fix stream error:` or a `fix stream
 closed`; all three are in the CONTEXT block):

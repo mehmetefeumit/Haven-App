@@ -46,7 +46,7 @@
       "drive": [
         {"argv": ["tooling/e2e/ci/run-b1-fgs-publish.sh", "{apk:b1_fgs_live_foreground_test}", "integration_test/b1_fgs_live_foreground_test.dart"]}
       ],
-      "deadline_min": 30,
+      "deadline_min": 32,
       "uncapped_min": 3.0,
       "uncapped_measured": "47 runs, worst 30792258968",
       "logscan_profile": "host",
@@ -61,7 +61,7 @@
     {
       "id": "real-gps",
       "platform": "android",
-      "why": "the location value survives the whole chain with nothing faked (B3): an emulator fix through the Android location stack, geolocator, Haven's publisher, MLS and a relay, compared numerically after a peer's own decrypt. HAVEN_LIVE_SYNC is false on purpose: the subject is the send half, the oracle a synthetic peer that reads the relay itself. HAVEN_B3_GEO_* is the one source of the point the APK asserts and the runner injects: Rothera Research Station, a public landmark in the southern and western hemispheres, so a dropped sign fails, its digits chosen by the rules at HN_COORD_B3 (host-needles.sh). Never put a real person's or device's position here: a failing assertion prints the observed one into an uploaded log. 6144 MB: two MLS sessions at once.",
+      "why": "the location value survives the whole chain with nothing faked (B3): an emulator fix through the Android location stack, geolocator, Haven's publisher, MLS and a relay, compared numerically after a peer's own decrypt. Then the map's own position stream, whose provider the runner takes away and gives back, must deliver again. HAVEN_LIVE_SYNC is false on purpose: the subject is the send half, the oracle a synthetic peer that reads the relay itself. HAVEN_B3_GEO_* is the one source of the point the APK asserts and the runner injects: Rothera Research Station, a public landmark in the southern and western hemispheres, so a dropped sign fails, its digits chosen by the rules at HN_COORD_B3 (host-needles.sh). Never put a real person's or device's position here: a failing assertion prints the observed one into an uploaded log. 6144 MB: two MLS sessions at once.",
       "env": {
         "HAVEN_E2E_RELAY": "ws://10.0.2.2:7777",
         "HAVEN_LIVE_SYNC": "false",
@@ -76,7 +76,7 @@
       "drive": [
         {"argv": ["tooling/e2e/ci/run-b3-real-gps.sh", "{apk:b3_real_gps_test}", "integration_test/b3_real_gps_test.dart"]}
       ],
-      "deadline_min": 22,
+      "deadline_min": 26,
       "uncapped_min": 2.9,
       "uncapped_measured": "33 runs, worst 32661622879",
       "logscan_profile": "host",
@@ -104,7 +104,7 @@
       "drive": [
         {"argv": ["tooling/e2e/ci/run-b5-permission-revocation.sh", "{apk:b5_permission_revocation_test}", "integration_test/b5_permission_revocation_test.dart"]}
       ],
-      "deadline_min": 44,
+      "deadline_min": 47,
       "uncapped_min": 4.1,
       "uncapped_measured": "33 runs, worst 32646436116",
       "logscan_profile": "host",

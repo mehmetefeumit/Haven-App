@@ -122,6 +122,11 @@ lib tooling/e2e/ci/location-ready-lib.sh
 # the window, plus the pass that can start just before its bound.
 ready-read location_ready/timeout:LR_ADB_SECS#1 within ready each read runs inside the window, which charges the last one
 ready location_ready/sleep:1#1 charge LR_READY_SECS + LR_ADB_SECS + 1
+# The same shape for Play services' restart, then the gate itself.
+gms-read location_ready_after_gms_restart/timeout:LR_ADB_SECS#1 within gms each read runs inside the window, which charges the last one
+gms location_ready_after_gms_restart/sleep:1#1 charge LR_GMS_RESTART_SECS + LR_ADB_SECS + 1
+gms-ready-read location_ready_after_gms_restart/location_ready#1/timeout:LR_ADB_SECS#1 within gms-ready each read runs inside the window, which charges the last one
+gms-ready location_ready_after_gms_restart/location_ready#1/sleep:1#1 charge LR_READY_SECS + LR_ADB_SECS + 1
 
 lib tooling/e2e/ci/system-server-lib.sh
 # One bounded read. After a drive, one read and then a wall-clock loop
@@ -299,8 +304,12 @@ unit tooling/e2e/ci/run-b3-real-gps.sh
 strfry bash:start-strfry.sh#1 charge @
 device wait-for-device#1 allowance
 install lib:install_fresh#1 charge @
-location-ready lib:location_ready#1 charge @
+location-ready lib:location_ready_after_gms_restart#1 charge @
 geo-drip sleep:GEO_REISSUE_SECS#1 concurrent
+# The stream-loss leg answers the target's cue beside the drive.
+loss-cue sleep:1#1 concurrent
+loss-adb b3_drop_fused#1/timeout:LR_ADB_SECS#* concurrent
+loss-read b3_drop_fused#1/b3_fused_state#*/timeout:LR_ADB_SECS#1 concurrent
 drive timeout:DRIVE_TIMEOUT#1 charge DRIVE_TIMEOUT + DRIVE_KILL_AFTER_SECS
 # The system_server identity read before the drive and the settled one after it.
 system-server-before lib:read_system_server_identity#1 charge @
@@ -314,7 +323,7 @@ unit tooling/e2e/ci/run-b1-fgs-publish.sh
 strfry bash:start-strfry.sh#1 charge @
 device wait-for-device#1 allowance
 install lib:install_fresh#1 charge @
-location-ready lib:location_ready#1 charge @
+location-ready lib:location_ready_after_gms_restart#1 charge @
 geo-drip sleep:10#1 concurrent
 idle-driver sleep:2#1 concurrent
 barrier-cue sleep:1#1 concurrent
@@ -336,7 +345,7 @@ unit tooling/e2e/ci/run-b5-permission-revocation.sh
 strfry bash:start-strfry.sh#1 charge @
 device wait-for-device#1 allowance
 install lib:install_fresh#1 charge @
-location-ready lib:location_ready#1 charge @
+location-ready lib:location_ready_after_gms_restart#1 charge @
 geo-drip sleep:GEO_REISSUE_SECS#* concurrent
 barrier-cue answer_broadcast_barrier#*/sleep:1#1 concurrent
 barrier-wait answer_broadcast_barrier#*/timeout:BARRIER_TIMEOUT_SECS#1 concurrent
@@ -354,6 +363,10 @@ revoke-cue wait_for_marker#2/sleep:MARKER_POLL_SECS#1 poll
 arm-cue wait_for_marker#1/sleep:MARKER_POLL_SECS#1 within revoke-cue after the drive exits only one cue wait polls: a dead drive skips the app-op branch and ends the revoke-cue wait at once
 revoke-settle sleep:REVOKE_SETTLE#1 charge REVOKE_SETTLE
 reinstall lib:install_app#1 charge @
+# The system_server identity read before ACT 1, and the settled one in fail().
+system-server-before lib:read_system_server_identity#1 charge @
+system-server-after fail#1/lib:system_server_identity_settled#1 charge @
+system-server-after-any *fail#*/lib:system_server_identity_settled#1 excluded fail() exits the lane, so one read runs at most, and system-server-after charges it
 act2 timeout:DRIVE2_TIMEOUT#1 charge DRIVE2_TIMEOUT + DRIVE_KILL_AFTER_SECS
 act2-relay sleep:RELAY_POLL_SECS#2 poll
 # The log-privacy gate after each act's drive and over the whole evidence
