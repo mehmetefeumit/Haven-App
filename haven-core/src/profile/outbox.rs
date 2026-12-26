@@ -30,7 +30,7 @@ use super::types::{CachedProfile, ProfileEdits, ProfileMetadata};
 /// the cache, and its URL does not exist until the Blossom upload succeeds. The
 /// storage layer tracks "a picture is staged" as its own flag and the URL is
 /// supplied at publish time via [`Self::to_edits`].
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingEdits {
     /// Pending `display_name`, or `None` when untouched.
     #[serde(default)]
@@ -50,6 +50,19 @@ pub struct PendingEdits {
     /// would otherwise force a new event onto the healthy relays every pass.
     #[serde(default)]
     pub resigned: bool,
+}
+
+/// Presence only: the name and the about are the user's own words, and the
+/// version counts this device's edits (Rule 15).
+impl std::fmt::Debug for PendingEdits {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PendingEdits")
+            .field("has_display_name", &self.display_name.is_some())
+            .field("has_about", &self.about.is_some())
+            .field("clear_picture", &self.clear_picture)
+            .field("resigned", &self.resigned)
+            .finish_non_exhaustive()
+    }
 }
 
 impl PendingEdits {
@@ -263,6 +276,19 @@ mod tests {
             about: about.map(str::to_string),
             ..PendingEdits::default()
         }
+    }
+
+    #[test]
+    fn pending_edits_debug_redacts_the_name_and_the_about() {
+        let pending = PendingEdits {
+            clear_version: 41_977,
+            ..edits(Some("Quiet Wanderer"), Some("off grid near the lake"))
+        };
+        crate::assert_debug_redacted!(
+            pending,
+            "PendingEdits",
+            &["Quiet Wanderer", "off grid near the lake", "41977"]
+        );
     }
 
     fn row(json: &str, created_at: i64) -> CachedProfile {

@@ -7167,7 +7167,7 @@ impl From<CoreRelayConnectionStatus> for RelayConnectionStatusFfi {
 }
 
 /// Result of publishing an event (FFI-friendly).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct PublishResultFfi {
     /// The event ID that was published (64-char hex).
     pub event_id: String,
@@ -9189,7 +9189,7 @@ impl From<haven_core::relay::maintenance::KpMaintenanceAction> for KpMaintenance
 /// Counters + an action enum only — never a relay url, `d`, hex, or group id —
 /// so it is leak-free (Security Rule 4/6). This is the shape the Dart
 /// `MaintenanceScheduler` folds ticks into.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub struct KpMaintenanceOutcomeFfi {
     /// What the tick did.
     pub action: KpMaintenanceActionFfi,
@@ -9395,7 +9395,7 @@ impl From<haven_core::relay::maintenance::RelayListAction> for RelayListActionFf
 }
 
 /// Presence-only per-category tally of an M8-1 relay-list maintenance tick.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub struct RelayListCategoryOutcomeFfi {
     /// What the tick did for this category.
     pub action: RelayListActionFfi,
@@ -9430,7 +9430,7 @@ impl From<haven_core::relay::maintenance::RelayListCategoryOutcome>
 
 /// Presence-only result of an M8-1 relay-list maintenance tick (both
 /// categories). Counters + action enums only — leak-free (Security Rule 4/6).
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub struct RelayListMaintenanceOutcomeFfi {
     /// The inbox (kind 10050) category outcome.
     pub inbox: RelayListCategoryOutcomeFfi,
@@ -15034,8 +15034,22 @@ mod maintenance_real_ffi_tests {
         }
     }
 
-    #[derive(Debug)]
     struct RecordAuthors(std::sync::Arc<std::sync::Mutex<Vec<nostr::PublicKey>>>);
+
+    /// `QueryPolicy` needs a `Debug`; a test failure is a CI log, so the
+    /// recorded keys stay out of it (Rule 15).
+    impl std::fmt::Debug for RecordAuthors {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_tuple("RecordAuthors").finish_non_exhaustive()
+        }
+    }
+
+    #[test]
+    fn record_authors_debug_redacts_the_recorded_keys() {
+        let author = nostr::Keys::generate().public_key();
+        let policy = RecordAuthors(std::sync::Arc::new(std::sync::Mutex::new(vec![author])));
+        haven_core::assert_debug_redacted!(policy, "RecordAuthors", &[&author.to_hex()]);
+    }
 
     impl nostr_relay_builder::builder::QueryPolicy for RecordAuthors {
         fn admit_query<'a>(
@@ -21111,8 +21125,25 @@ mod maintenance_real_ffi_tests {
     }
 
     /// Records the id and kind of every event a relay is offered, in order.
-    #[derive(Debug)]
     struct RecordWrites(std::sync::Arc<std::sync::Mutex<Vec<(nostr::EventId, Kind)>>>);
+
+    /// `WritePolicy` needs a `Debug`; a test failure is a CI log, so the
+    /// recorded event ids stay out of it (Rule 15).
+    impl std::fmt::Debug for RecordWrites {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_tuple("RecordWrites").finish_non_exhaustive()
+        }
+    }
+
+    #[test]
+    fn record_writes_debug_redacts_the_recorded_ids() {
+        let id = nostr::EventId::from_byte_array([0x5a; 32]);
+        let policy = RecordWrites(std::sync::Arc::new(std::sync::Mutex::new(vec![(
+            id,
+            Kind::TextNote,
+        )])));
+        haven_core::assert_debug_redacted!(policy, "RecordWrites", &[&id.to_hex()]);
+    }
 
     impl nostr_relay_builder::builder::WritePolicy for RecordWrites {
         fn admit_event<'a>(

@@ -110,9 +110,8 @@ const D_TAG: &str = "d";
 /// One canonical (kind 30443) `KeyPackage` event the FFI found on the user's own
 /// `KeyPackage` relays, reduced to only the fields the decision needs.
 ///
-/// Fieldless of any secret: `d_tag` and `event_id` are public Nostr
-/// identifiers. Deriving `Debug` here is leak-free.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// No `Debug`: the slot and the event id identify the account (Rule 15).
+#[derive(Clone, PartialEq, Eq)]
 pub struct RelayKpEntry {
     /// The NIP-33 `d` tag of the on-relay canonical event.
     pub d_tag: String,
@@ -126,7 +125,7 @@ pub struct RelayKpEntry {
 }
 
 /// The slot this device tracks and the event it last published into it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct TrackedKpSlot<'a> {
     /// The stable NIP-33 `d`.
     pub d_tag: &'a str,
@@ -295,7 +294,7 @@ pub(crate) fn is_pre_migration_key_package_of(
 /// cross the FFI). Non-responders are NOT represented here: you cannot write to
 /// an unreachable relay, so excluding them at snapshot-build time makes "never
 /// target a non-responder" a STRUCTURAL invariant.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct RelayKpPerRelay {
     /// The own-relay URL these entries came from. MUST NOT be logged / put in an
     /// outcome.
@@ -347,7 +346,7 @@ impl RelayKpPerRelay {
 ///
 /// `relay_url` values ARE present, so callers must NOT log a `RelayKpSnapshot`;
 /// only the presence-only OUTCOME (integer counts) crosses the FFI.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct RelayKpSnapshot {
     /// Canonical (kind 30443) entries for RESPONDING own relays only.
     pub responders: Vec<RelayKpPerRelay>,
@@ -1235,10 +1234,10 @@ pub enum KpMaintenanceAction {
 /// Presence-only tally of a `KeyPackage` maintenance tick.
 ///
 /// The action is an enum and the remaining fields are counts — no urls, hex,
-/// `d` values, or group ids — so the derived `Debug` is leak-free by
-/// construction (Security Rule 4/6). This is the shape the FFI folds ticks into
-/// and returns to Dart.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// `d` values, or group ids. No `Debug`: the counts are exact relay and event
+/// counts (Rule 15). This is the shape the FFI folds ticks into and returns to
+/// Dart.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct KpMaintenanceOutcome {
     /// Which BRANCH the tick took — **not** whether that branch landed.
     ///
@@ -1282,8 +1281,6 @@ pub struct KpMaintenanceOutcome {
     /// because it reached `Lifetime.not_after` — the spec's second, transport-
     /// independent deletion bound
     /// ([`SessionManager::sweep_expired_key_packages`]).
-    ///
-    /// A boolean, not a key or an id, so the derived `Debug` stays leak-free.
     pub expired_init_key_purged: bool,
     /// Whether this tick COMPLETED the one-time retirement of a malformed
     /// (pre-width-fix) `d` slot: the account now publishes a binding-shaped
@@ -1599,30 +1596,6 @@ mod tests {
             ]
         );
         assert!(!targets.iter().any(|t| t == "wss://b.example.com"));
-    }
-
-    #[test]
-    fn outcome_debug_has_no_relay_url() {
-        let o = KpMaintenanceOutcome {
-            action: KpMaintenanceAction::RepublishedStableD,
-            canonical_on_relays: 2,
-            relays_targeted: 3,
-            responders_probed: 3,
-            relays_healed: 2,
-            relay_errors: 1,
-            expired_init_key_purged: true,
-            retired_malformed_slot: true,
-            published_current: true,
-        };
-        let dbg = format!("{o:?}");
-        assert!(
-            !dbg.contains("wss://"),
-            "outcome must not carry a relay url"
-        );
-        assert!(dbg.contains("responders_probed"));
-        assert!(dbg.contains("relays_healed"));
-        assert!(dbg.contains("expired_init_key_purged"));
-        assert!(dbg.contains("retired_malformed_slot"));
     }
 
     #[test]

@@ -255,7 +255,7 @@ impl std::fmt::Debug for ScreenedIngest {
 /// never become members), while a group the engine simply does not hold is
 /// nothing to read and must be skipped. Collapsing them costs either a silently
 /// wrong union or a reconcile that never runs.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum ConvergedRoster {
     /// The group is settled — the stored and projected epochs agree and no
     /// resolvable convergence input is outstanding — and this is its roster.
@@ -279,6 +279,25 @@ pub enum ConvergedRoster {
     /// quarantined at session-open hydration (which is deliberately
     /// indistinguishable from unknown on every accessor).
     Absent,
+}
+
+/// The roster is the circle's member keys, and its length a member count: only
+/// the count's bucket renders (Rule 15).
+impl std::fmt::Debug for ConvergedRoster {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Converged {
+                member_pubkeys_hex,
+                removed,
+            } => f
+                .debug_struct("Converged")
+                .field("members", &log_alias::bucket(member_pubkeys_hex.len()))
+                .field("removed", removed)
+                .finish(),
+            Self::NotConverged => f.write_str("NotConverged"),
+            Self::Absent => f.write_str("Absent"),
+        }
+    }
 }
 
 /// Extension trait restoring the old MDK `GroupId::from_slice` constructor over
@@ -307,7 +326,7 @@ impl GroupIdExt for GroupId {
 /// the relays become the `marmot.transport.nostr.routing.v1` component, and the
 /// admins bootstrap the group's initial admin set (the creator is always an
 /// admin implicitly).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct LocationGroupConfig {
     /// Name of the family/group (e.g., "Smith Family")
     pub name: String,
@@ -1431,6 +1450,23 @@ impl FanoutProbe {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn converged_roster_debug_redacts_the_members_and_buckets_their_count() {
+        const ALICE: &str = "7e7e9c42a91bfef19fa929e5fda1b72e0ebc1a4c1141673e2794234d86addf4e";
+        const BOB: &str = "c4b5e2f0a1d3968774b2f1e0d9c8b7a6f5e4d3c2b1a09f8e7d6c5b4a39281706";
+        let roster = ConvergedRoster::Converged {
+            member_pubkeys_hex: vec![ALICE.to_owned(), BOB.to_owned()],
+            removed: false,
+        };
+        assert!(format!("{roster:?}").contains("members: \"2-4\""));
+        crate::assert_debug_redacted!(
+            roster,
+            "ConvergedRoster",
+            marker = "Converged",
+            &[ALICE, BOB]
+        );
+    }
 
     /// The rule wraps an MDK value whose derived `Debug` prints the profile,
     /// the ciphersuite and every required capability id.

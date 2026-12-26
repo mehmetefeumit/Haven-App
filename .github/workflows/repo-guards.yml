@@ -648,10 +648,11 @@
 #     Debug. Alias handles, buckets and relative offsets pass.
 #
 #   Debug/Display impls are proven    scripts/ci/check_debug_impls_covered.sh
-#     Every hand-written `Debug`/`Display` impl in both Rust crates is named
-#     by a redaction assertion, a `*_debug_redacts_*` test in its own file, or
-#     a justified allowlist row. A redacting impl nobody tests is the one that
-#     starts rendering the field it was written to hide.
+#     Every hand-written `Debug`/`Display` impl in both Rust crates, and every
+#     derived `Debug` over an identifier-named or identifier-typed field, is
+#     named by a redaction assertion, a `*_debug_redacts_*` test in its own
+#     file, or a justified allowlist row. A redacting impl nobody tests is the
+#     one that starts rendering the field it was written to hide.
 #
 #   Release log silencer first        scripts/ci/check_release_log_silencer.sh
 #     `main()` and every `@pragma('vm:entry-point')` isolate entry install the
@@ -1932,9 +1933,10 @@ jobs:
         run: bash scripts/ci/check_debug_impls_covered.sh
 
       # Fixtures pin every impl shape the enumerator must see (generic,
-      # lifetime, `where` on the next line, bare `Debug` after a `use`), each
-      # proof kind, the trait-specificity of the macros, a stale allowlist
-      # row, and a `debug_redacts` that lives only in a comment.
+      # lifetime, `where` on the next line, bare `Debug` after a `use`), the
+      # derived-`Debug` subjects, each proof kind, the trait-specificity of the
+      # macros, a stale allowlist row, and a `debug_redacts` that lives only in
+      # a comment.
       - name: Debug-impl coverage guard self-test
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         run: bash scripts/ci/check_debug_impls_covered.sh --self-test

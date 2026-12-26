@@ -104,7 +104,7 @@ use crate::relay::RelayManager;
 ///
 /// The three buckets are disjoint and, together, cover every de-duplicated
 /// author in the request set.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct AssignedFetch {
     /// Authors that resolved to a valid kind-0.
     pub resolved: Vec<CachedProfile>,
@@ -254,7 +254,7 @@ pub async fn read_own_profile_on_relays(
 }
 
 /// One relay and the authors assigned to it for this cycle.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct RelayBatch {
     /// The assigned relay URL — the only relay these authors are asked of.
     relay: String,
@@ -269,7 +269,7 @@ struct RelayBatch {
 /// profiles it had already resolved. Losing them would force a re-query of
 /// authors that were already answered — pointless duplicate traffic to the
 /// same relay.
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct Cycle {
     /// Authors that produced a usable kind-0.
     resolved: Vec<CachedProfile>,
