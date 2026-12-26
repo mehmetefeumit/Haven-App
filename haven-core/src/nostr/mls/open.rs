@@ -167,6 +167,7 @@ impl Passes {
                 Box::new(|cx| changes::sweep_location_rows(cx.store)),
                 Box::new(end_repairs),
                 Box::new(note_recordless_changes),
+                Box::new(hand_back_every_parked_input),
             ],
             once: vec![
                 // What the released build would have dropped at this open;
@@ -599,6 +600,49 @@ fn note_recordless_changes(cx: &PassCx<'_>) -> StorageResult<()> {
         }
     }
     Ok(())
+}
+
+/// Hands back what arrived for every circle behind a commit of this
+/// device's ([`hand_back_parked_input`]), however the session that took it
+/// in ended. A circle whose store cannot be read holds back no other: its
+/// seal asks again.
+fn hand_back_every_parked_input(cx: &PassCx<'_>) -> StorageResult<()> {
+    for group in cx.store.list_groups()? {
+        if hand_back_parked_input(cx.store, &group).is_err() {
+            log::warn!("[Open] a circle could not be read for input left unread");
+        }
+    }
+    Ok(())
+}
+
+/// Has the runtime read, at the circle's next advance, every event parked
+/// raw behind a commit of this device's; returns whether there was any.
+///
+/// MDK reads such an event when the commit resolves, and only its memory
+/// says one is still owed that read (tracker `T-PARKED-REPLAY`). Stated as
+/// input that waits for its keys, as MDK states a raw event it could not
+/// open, it is read by any advance, holds the circle's seals until then, and
+/// is taken in again if a relay redelivers it; a commit that still stands
+/// reads it when it resolves, in the order it arrived. A copy that ended
+/// keeps its rows: they wait for a Welcome.
+pub(super) fn hand_back_parked_input(
+    store: &SqliteAccountStorage,
+    group: &GroupId,
+) -> StorageResult<bool> {
+    let record = store.get_group(group)?;
+    if record.is_terminal() || record.unrecoverable {
+        return Ok(false);
+    }
+    let mut any = false;
+    for row in store.list_messages_in_states(group, &[MessageState::Retryable], EpochId(0))? {
+        let raw = StoredMessagePayload::decode(&row.payload)
+            .is_ok_and(|payload| payload.as_raw_transport().is_some());
+        if raw {
+            store.update_message_state(&row.id, MessageState::PeelDeferred)?;
+            any = true;
+        }
+    }
+    Ok(any)
 }
 
 /// Whether the circle holds one commit of this device's, staged with no
@@ -2966,6 +3010,74 @@ mod tests {
                 .expect("the circle is read")
                 .removal_unsent
         );
+    }
+
+    /// Of a circle's rows, only an event parked raw is handed back, and it is
+    /// handed back once. A copy that ended, or halted, keeps every row.
+    #[tokio::test]
+    async fn only_events_parked_raw_in_a_live_circle_are_handed_back() {
+        use cgka_traits::message::MessageRecord;
+        use cgka_traits::{Timestamp, TransportEnvelope, TransportMessage, TransportSource};
+
+        let (party, [group]) = party_with_circles().await;
+        let store = party.host.store();
+        let raw: fn(TransportMessage) -> StoredMessagePayload = StoredMessagePayload::raw_transport;
+        let opened: fn(TransportMessage) -> StoredMessagePayload =
+            StoredMessagePayload::openmls_wire;
+        let planted = [
+            (raw, MessageState::Retryable, MessageState::PeelDeferred),
+            (opened, MessageState::Retryable, MessageState::Retryable),
+            (raw, MessageState::Processed, MessageState::Processed),
+            (raw, MessageState::Failed, MessageState::Failed),
+        ];
+        let id = |n: usize| MessageId::new(vec![u8::try_from(n).expect("few rows"); 32]);
+        for (n, (payload, state, _)) in planted.iter().enumerate() {
+            let message = TransportMessage {
+                id: id(n),
+                payload: vec![7; 64],
+                timestamp: Timestamp(1),
+                causal_deps: vec![],
+                source: TransportSource("nostr".to_owned()),
+                envelope: TransportEnvelope::GroupMessage {
+                    transport_group_id: vec![7; 32],
+                },
+            };
+            store
+                .put_message(&MessageRecord {
+                    id: id(n),
+                    group_id: group.clone(),
+                    epoch: EpochId(0),
+                    state: *state,
+                    payload: payload(message).encode().expect("encodes"),
+                    deferred_peel: None,
+                })
+                .unwrap_or_else(|_| panic!("the row is planted"));
+        }
+        let states = || {
+            [0, 1, 2, 3].map(|n| {
+                let row = store.get_message(&id(n));
+                row.unwrap_or_else(|_| panic!("the row is read")).state
+            })
+        };
+        let handed_back = || {
+            hand_back_parked_input(store, &group).unwrap_or_else(|_| panic!("the circle is read"))
+        };
+
+        let live = store.get_group(&group).expect("the record");
+        let mut ended = live.clone();
+        ended.removed = true;
+        let mut halted = live.clone();
+        halted.unrecoverable = true;
+        for kept in [ended, halted] {
+            store.put_group_keeping_roster(&kept).expect("written");
+            assert!(!handed_back());
+            assert_eq!(states(), planted.map(|(_, before, _)| before));
+        }
+        store.put_group_keeping_roster(&live).expect("written");
+
+        assert!(handed_back());
+        assert_eq!(states(), planted.map(|(.., after)| after));
+        assert!(!handed_back(), "handed back twice");
     }
 
     /// One circle whose record cannot be read holds back neither the pass

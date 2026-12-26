@@ -54,7 +54,7 @@ use transport_nostr_peeler::NostrInboxSealer;
 use super::commit_notes::{ChangeNote, ChangeNotice, CommitNotes};
 use super::key_packages::HavenKeyPackagePublisher;
 use super::maintenance::MaintenanceMarks;
-use super::open::{OpenPass, RuntimeParts};
+use super::open::{hand_back_parked_input, OpenPass, RuntimeParts};
 use super::open_timings::{MigrationBuckets, SessionOpenBuckets};
 use super::reads::SessionHeld;
 use super::storage::LiveSessionGuard;
@@ -1556,6 +1556,11 @@ impl Receive<'_> {
             return Err(SealHeld::RemovalUnsent);
         }
         if holds_stored_input(&mut self.rt, group) {
+            return Err(SealHeld::StoredInput);
+        }
+        // The open's pass misses what a resolution leaves unread in this
+        // session, and a circle it could not read (`T-PARKED-REPLAY`).
+        if hand_back_parked_input(&self.host.store, group).unwrap_or(true) {
             return Err(SealHeld::StoredInput);
         }
         self.touch(None);
@@ -3193,7 +3198,7 @@ pub mod tests {
     /// first time it is read once an own-commit intent has been committed
     /// beyond those there at the arming, as a kill would.
     #[derive(Default)]
-    struct KillAfterIntent {
+    pub struct KillAfterIntent {
         armed: StdMutex<Option<(std::path::PathBuf, usize)>>,
         killed: AtomicBool,
     }
@@ -3241,7 +3246,7 @@ pub mod tests {
 
     /// Kills `party`'s process in `change`, after its staging and before its
     /// record.
-    async fn kill_in(party: &Party, clock: &KillAfterIntent, change: SendIntent) {
+    pub async fn kill_in(party: &Party, clock: &KillAfterIntent, change: SendIntent) {
         clock.arm(party);
         let mut drive = party.host.drive().await.expect("a hold");
         let killed = AssertUnwindSafe(drive.send_host_change(change))
