@@ -43,11 +43,12 @@
 # repository's cache set is far over 10 GB, and the one writer saved after the
 # lanes had started), so a Plugin Portal blip on `org.gradle.kotlin.kotlin-dsl`
 # failed whichever lane drew it at "Build E2E test APK" (CI runs 45142774793,
-# 45012283370). android-gradle-deps.yml now resolves the run's set once and
-# proves it complete offline; a lane that skipped the fetch, built online, ran
-# a Flutter other than the set's, or ran in a run with no deps job would bring
-# the network — or a miss — back to every lane it was copied into, and read in
-# review exactly like one that does not. Hence a check, not a convention.
+# 45012283370), and an HTTP 429 before it (35622556197). android-gradle-deps.yml
+# now resolves the run's set once and proves it complete offline; a lane that
+# skipped the fetch, built online, ran a Flutter other than the set's, or ran
+# in a run with no deps job would bring the network — or a miss — back to every
+# lane it was copied into, and read in review exactly like one that does not.
+# Hence a check, not a convention.
 #
 # Fail-closed by design: the fetch is never `continue-on-error`, because a lane
 # without its set cannot build offline, and a failed deps job must turn the run

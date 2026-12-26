@@ -5,9 +5,9 @@
 # Two of them, both derived rather than duplicated, both a few seconds:
 #
 #   1. the coverage-manifest lint (below), and
-#   2. the fast SOURCE guards from repo-guards.yml, in parallel
-#      (scripts/ci/run_source_guards.sh — see its header for why the slow e2e
-#      harness self-tests are deliberately left to CI).
+#   2. the guard registry's fast enforcing rows, in parallel
+#      (scripts/ci/run_source_guards.sh — see its header for why the
+#      self-tests are deliberately left to CI).
 #
 # Under a second, every commit. It exists because the most common way the
 # Coverage workflow goes red is not a coverage regression at all — it is an

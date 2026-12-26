@@ -148,6 +148,13 @@ jobs:
           pre-emulator-launch-script: bash tooling/e2e/ci/require-adb.sh
           script: bash tooling/e2e/ci/lane.sh drive "${HAVEN_LANE}"
 
+      # The belt for a runner killed before its own EXIT trap undid what it did
+      # to the network (the row's `restore`), ahead of every step that needs it.
+      - name: Restore what the drive changed
+        if: always()
+        timeout-minutes: 1
+        run: bash tooling/e2e/ci/lane.sh restore "${HAVEN_LANE}"
+
       # Diagnostics when the drive did not pass, then the one closed-world
       # staging of what this lane uploads, every staged file scanned against
       # the run's needles. Red on any scan that did not pass.

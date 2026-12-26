@@ -30,11 +30,9 @@ jobs:
   build:
     name: shard ${{ matrix.shard }}
     runs-on: ubuntu-latest
-    # The clock-skew lane's build steps, as that lane capped them: Fetch 7 and
-    # Install 2 the Gradle set + Build 30 per lane + Upload 5 = 44 for one
-    # lane, + 3.1 for what no step cap bounds (that lane's measured value,
-    # 1.6 of it Free disk space) -> 48. A shard of more lanes raises the
-    # build step's cap and this one with it.
+    # Fetch 7 and Install 2 the Gradle set + Build 30 + Upload 5 = 44, + 3.1
+    # for what no step cap bounds (the clock-skew lane's measured value, 1.6 of
+    # it Free disk space) -> 48.
     timeout-minutes: 48
     strategy:
       fail-fast: false
@@ -99,6 +97,9 @@ jobs:
         working-directory: haven
         run: flutter pub get
 
+      # `lane.sh plan` refuses a shard that could outgrow this cap, by the
+      # arithmetic beside its BUILD_STEP_CAP_SECS, which its self-test holds
+      # equal to this one. The larger shard's worst case is 26.8 min.
       - name: Build the shard's APKs
         timeout-minutes: 30
         env:

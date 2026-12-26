@@ -189,14 +189,17 @@ void main() {
       addTearDown(() => WorkmanagerPlatform.instance = original);
     });
 
-    test('on Android registers the catch-up, KEEP, and never initializes: '
+    test('on Android registers the catch-up, UPDATE, and never initializes: '
         "the UI isolate's stored dispatcher stays the one that runs", () async {
       await armBackgroundCatchup(isAndroid: true);
 
       expect(plugin.calls, ['registerPeriodicTask']);
       expect(plugin.periodic, [
         // No foreground-service config: Haven runs no long-running worker.
-        (kBackgroundCatchupTaskName, ExistingPeriodicWorkPolicy.keep, null),
+        // Never keep, which leaves a job a kill lost unregistered, nor
+        // replace, which pushes the next run back; ResumeWatchdogArmTest.kt
+        // holds UPDATE to both on a real WorkManager.
+        (kBackgroundCatchupTaskName, ExistingPeriodicWorkPolicy.update, null),
       ]);
     });
 
