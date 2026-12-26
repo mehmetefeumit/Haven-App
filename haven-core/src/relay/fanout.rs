@@ -32,7 +32,11 @@ use cgka_traits::engine::{
 use cgka_traits::engine_state::EpochState;
 use cgka_traits::error::EngineError;
 use cgka_traits::maintenance::WelcomeDeliveryState;
-use cgka_traits::storage::{LeaveBlockReason, LeaveRequestStorage, OwnCommitIntent, StorageError};
+use cgka_traits::message::{MessageState, StoredMessagePayload};
+use cgka_traits::storage::{
+    LeaveBlockReason, LeaveRequestStorage, MessageStorage, OutboundIntentStorage, OwnCommitIntent,
+    StorageError,
+};
 use cgka_traits::transport::TransportEnvelope;
 use cgka_traits::{TransportDeliveryPlane, TransportEndpoint, TransportPublishTarget};
 use marmot_session::{AccountError, SessionError, TransportRoutingPolicy, WelcomeRouteLookup};
@@ -40,8 +44,8 @@ use nostr::prelude::RelayUrl;
 
 use crate::circle::CircleError;
 use crate::nostr::mls::types::{
-    AccountDeviceEffects, GroupId, KeyPackageAdmissionRule, LocationMessageResult, MemberId,
-    MlsGroup, MlsMember,
+    AccountDeviceEffects, EpochId, GroupId, KeyPackageAdmissionRule, LocationMessageResult,
+    MemberId, MlsGroup, MlsMember,
 };
 use crate::nostr::mls::{
     change, event_group_id, fold_effects, groups_owing_advance, groups_owing_service, ingest,
@@ -53,7 +57,9 @@ use crate::relay::clock_skew::DeviceClockComplaint;
 use crate::relay::manager::foreign_relay_dialable;
 use crate::relay::retick::{next_receive_retick, owe_unfinished, plane_hold};
 pub use crate::relay::runtime_transport::DriveMode;
-use crate::relay::runtime_transport::{CircleRoute, HavenRouting, FIRST_SEND_ROOM};
+use crate::relay::runtime_transport::{
+    CircleRoute, HavenRouting, MaintenanceStopped, FIRST_SEND_ROOM,
+};
 use crate::relay::VerifiedEvent;
 
 // ── Modes, counts and clocks the live plane shares ───────────────────────────
@@ -1416,8 +1422,41 @@ impl Publishing<'_> {
     }
 
     /// What holds `group`'s location sends now, read in the hold `rx` and
-    /// its mode. One definition, for the seal and for the card.
+    /// its mode, for the card: what [`Self::seal_location`] would answer.
     pub fn send_held(&self, rx: &mut Receive<'_>, group: &GroupId) -> SendHeld {
+        let held = self.held_before_seal(rx, group);
+        // MDK refuses a location while a change is queued, and only a hold
+        // that may send makes the change (T-RECEIVE-ONLY-ADVANCE).
+        let queued = || {
+            self.host.gate().mode() != Some(DriveMode::Full)
+                && !matches!(
+                    self.host.store().list_queued_outbound_intents(group),
+                    Ok(queue) if queue.is_empty()
+                )
+        };
+        if held == SendHeld::Nothing && (queued() || self.parked_input(group)) {
+            return SendHeld::StoredInput;
+        }
+        held
+    }
+
+    /// Whether the seal would find input parked behind a commit of this
+    /// device's, or could not say (T-PARKED-REPLAY). The seal itself is not
+    /// stopped by this read: its own hands that input back to be taken in.
+    fn parked_input(&self, group: &GroupId) -> bool {
+        self.host
+            .store()
+            .list_messages_in_states(group, &[MessageState::Retryable], EpochId(0))
+            .map_or(true, |rows| {
+                rows.iter().any(|row| {
+                    StoredMessagePayload::decode(&row.payload)
+                        .is_ok_and(|payload| payload.as_raw_transport().is_some())
+                })
+            })
+    }
+
+    /// What holds `group`'s location sends before a seal is begun.
+    fn held_before_seal(&self, rx: &mut Receive<'_>, group: &GroupId) -> SendHeld {
         if self.leaving(rx, group) {
             return SendHeld::Leaving;
         }
@@ -2309,8 +2348,22 @@ impl Publishing<'_> {
     /// names could not be withdrawn — the hold delivers no Welcome and sets
     /// no inbox route: MDK withdraws for good, so a row that cannot be read
     /// withdraws nothing, and the rows are read again at the next drive.
-    /// They are read only while a Welcome is owed.
+    /// They are read only while a Welcome is owed. The answer stands at the
+    /// gate until the next one ([`PublishGate::maintenance_stopped`]).
+    ///
+    /// Haven's own screen: MDK sends every Welcome it owes, and has no hook
+    /// for a host that knows the circle was refused (T-WELCOME-NO-ROW).
+    ///
+    /// [`PublishGate::maintenance_stopped`]: crate::relay::runtime_transport::PublishGate::maintenance_stopped
     pub fn withdraw_unwanted_welcomes(&self, rx: &mut Receive<'_>) -> bool {
+        let all_named = self.withdraw_unwanted(rx);
+        self.host
+            .gate()
+            .note_maintenance_stopped((!all_named).then_some(MaintenanceStopped::WelcomeUnnamed));
+        all_named
+    }
+
+    fn withdraw_unwanted(&self, rx: &mut Receive<'_>) -> bool {
         let Ok(owed) = rx.local(None, |rt| rt.outstanding_welcome_deliveries()) else {
             return false;
         };
@@ -2718,7 +2771,8 @@ impl Publishing<'_> {
     /// The circle is advanced first, so that a relay's due acknowledgement
     /// applies a pending commit and the location is sealed at the epoch it
     /// leaves. Then, when anything holds the circle ([`Self::send_held`]),
-    /// nothing is sealed and nothing is kept. Otherwise the location is
+    /// or that advance moved the circle's routing, nothing is sealed and
+    /// nothing is kept. Otherwise the location is
     /// pinned to the circle's epoch, so MDK refuses rather than queues it
     /// when the circle cannot take it now; its record is deleted when the
     /// send returns, so nothing sends it again.
@@ -2736,17 +2790,18 @@ impl Publishing<'_> {
     ) -> Result<SealOutcome, CircleError> {
         let mut pass = Pass::default();
         self.begin(rx, &mut pass);
-        let Some(circle) = rx
-            .app_component(group, NOSTR_ROUTING_COMPONENT_ID)
-            .ok()
-            .flatten()
-            .and_then(|raw| decode_nostr_routing_v1(&raw).ok())
-            .map(|routing| routing.nostr_group_id)
-        else {
+        let routing = |rx: &Receive<'_>| {
+            rx.app_component(group, NOSTR_ROUTING_COMPONENT_ID)
+                .ok()
+                .flatten()
+                .and_then(|raw| decode_nostr_routing_v1(&raw).ok())
+        };
+        let Some(before_advance) = routing(rx) else {
             return Err(CircleError::NotFound(
                 "Circle not found: <redacted>".to_owned(),
             ));
         };
+        let circle = before_advance.nostr_group_id;
         self.advance(rx, group, &mut pass).await;
         let before = self.host.gate().take_tally();
         let outcome = |seal, pass: Pass, rx: &mut Receive<'_>, clock| SealOutcome {
@@ -2763,7 +2818,12 @@ impl Publishing<'_> {
             &self.circles.routing_claims().unwrap_or_default(),
             group,
         );
-        let held = self.send_held(rx, group);
+        let mut held = self.held_before_seal(rx, group);
+        // The caller entered the relays it read in the contamination ledger
+        // before this call: ones the advance brought wait for the next.
+        if held == SendHeld::Nothing && routing(rx).as_ref() != Some(&before_advance) {
+            held = SendHeld::StoredInput;
+        }
         if held != SendHeld::Nothing {
             return Ok(outcome(
                 LocationSeal::Deferred(held),
@@ -7686,6 +7746,43 @@ mod tests {
         assert!(queued().is_empty());
     }
 
+    /// While a change is queued, a hold that may not make it seals nothing,
+    /// and the card reads the cause the seal gives. The change made, both
+    /// stop.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_queued_change_reads_on_the_card_as_it_holds_the_seal() {
+        let alice = Party::open();
+        let (bob, _relay, group) = a_circle_bob_joined(&alice, Moved::new().clocks()).await;
+        let (state, rows) = (a_state(), Rows::default());
+        let p = publishing(&alice, &state, &rows);
+        let admins = [&alice, &bob].map(|party| party.keys.public_key().to_bytes());
+        let payload = admin_policy_payload_for_test(&admins).expect("a payload");
+        let mut d = finish_only(&alice).await;
+        assert_eq!(p.send_held(&mut d, &group), SendHeld::Nothing, "premise");
+        drop(d);
+        queue_admin_policy_intent_for_test(&alice.host, &group, payload)
+            .await
+            .unwrap_or_else(|_| panic!("the change is queued"));
+
+        let mut d = finish_only(&alice).await;
+        let read = p.send_held(&mut d, &group);
+        let outcome = p
+            .seal_location(&mut d, &group, a_fix(&alice))
+            .await
+            .unwrap_or_else(|_| panic!("the seal is asked"));
+        assert_eq!(deferred(&outcome), Some(SendHeld::StoredInput));
+        assert_eq!(read, SendHeld::StoredInput);
+        assert_eq!(p.send_held(&mut d, &group), SendHeld::StoredInput);
+        drop(d);
+
+        let mut d = alice.host.drive().await.expect("a hold");
+        let _ = p.resume(&mut d).await;
+        drop(d);
+        let mut d = finish_only(&alice).await;
+        assert_eq!(p.send_held(&mut d, &group), SendHeld::Nothing);
+        drop(d);
+    }
+
     // ── Polling ──────────────────────────────────────────────────────────────
 
     /// A polled commit MDK can only buffer holds the cursor, and its circle
@@ -8681,6 +8778,40 @@ mod tests {
                 assert!(held.is_some(), "{own:?}: sealed over unread input");
             }
             circle.restarted().seals_within(2, "restarted").await;
+        }
+    }
+
+    /// While the store takes no write, what an earlier process left unread
+    /// behind its own commit cannot be handed back to be read: the seal is
+    /// held, and the card reads the seal's cause for as long.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_lasting_store_error_reads_on_the_card_as_it_holds_the_seal() {
+        for own in [Own::Confirmed, Own::RolledBack] {
+            let circle = Parked::left_unread(own).await;
+            circle.removal_fails(false);
+            let circle = circle.restarted_over(|db, key| {
+                set_stored_message_write_fault_for_test(db, key, true).expect("armed");
+            });
+            for _ in 0..2 {
+                let (state, rows) = (a_state(), Rows::default());
+                let mut d = finish_only(&circle.alice).await;
+                assert_eq!(
+                    publishing(&circle.alice, &state, &rows).send_held(&mut d, &circle.group),
+                    SendHeld::StoredInput,
+                    "{own:?}: the card reads another cause"
+                );
+                drop(d);
+                assert_eq!(
+                    circle.seal().await.0,
+                    Some(SendHeld::StoredInput),
+                    "{own:?}"
+                );
+            }
+            with_store(&circle.alice, |db, key| {
+                set_stored_message_write_fault_for_test(db, key, false).expect("cleared");
+            });
+            // One seal hands the input back, one reads it, one is made.
+            circle.seals_within(3, "the store writes again").await;
         }
     }
 

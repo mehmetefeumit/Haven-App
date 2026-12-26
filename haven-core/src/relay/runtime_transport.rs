@@ -181,6 +181,22 @@ pub(crate) struct LocationSend {
     accepted: (watch::Sender<bool>, watch::Receiver<bool>),
 }
 
+/// Why the last maintenance pass a hold might have made did not run.
+///
+/// The account's `KeyPackage` upkeep and every retry of an owed Welcome wait
+/// with it. Fieldless: what the user is told is fixed copy chosen by the
+/// variant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MaintenanceStopped {
+    /// A Welcome is owed that is not known to be of a circle a row names, and
+    /// it could not be withdrawn, or the rows or what is owed not be read
+    /// ([`crate::relay::fanout::Publishing::withdraw_unwanted_welcomes`]).
+    WelcomeUnnamed,
+    /// What the runtime handed back at the session's open is not taken in
+    /// yet, so a group may still be without the row it is owed.
+    RecoveryOwed,
+}
+
 /// What the hold in progress may put on the wire. One per session, shared by
 /// the host, the adapter, the routing policy and [`OneRelay`].
 ///
@@ -207,6 +223,8 @@ pub struct PublishGate {
     /// settles each forgets it; at most one per queued change.
     refused_drains: Mutex<HashMap<MessageId, GroupId>>,
     tally: Mutex<CallTally>,
+    /// Kept across holds: the last answer stands until the next.
+    maintenance_stopped: Mutex<Option<MaintenanceStopped>>,
 }
 
 /// The room a background hold must have left to begin a first transmission:
@@ -237,7 +255,19 @@ impl PublishGate {
             removals: Mutex::new(HashSet::new()),
             refused_drains: Mutex::new(HashMap::new()),
             tally: Mutex::new(CallTally::default()),
+            maintenance_stopped: Mutex::new(None),
         })
+    }
+
+    /// What stops the maintenance passes, as the last one asked found it;
+    /// `None` when nothing does.
+    #[must_use]
+    pub fn maintenance_stopped(&self) -> Option<MaintenanceStopped> {
+        *locked(&self.maintenance_stopped)
+    }
+
+    pub(crate) fn note_maintenance_stopped(&self, stopped: Option<MaintenanceStopped>) {
+        *locked(&self.maintenance_stopped) = stopped;
     }
 
     /// Opens the gate for a hold in `mode`, and starts its tally.
@@ -1314,6 +1344,10 @@ impl HavenAdapter {
         endpoint: &TransportEndpoint,
     ) -> Option<TransportEndpointFailure> {
         let id = &commit.id;
+        let kept_back = |unsent| {
+            self.gate.note(|tally| tally.gate_declined = true);
+            failure_of(endpoint, Answer::NotSent(unsent), 0)
+        };
         if commit.payload.len() > COMMIT_SIZE_FLOOR {
             return match self.rows.fanout(id) {
                 Ok(row) if row.as_ref().is_some_and(commit_was_sent) => {
@@ -1324,13 +1358,10 @@ impl HavenAdapter {
                     endpoint.clone(),
                     commit.payload.len(),
                 )),
-                Err(_) => None,
+                // Unread, in any mode, as below: neither undone nor marked.
+                Err(_) => kept_back(Unsent::Held),
             };
         }
-        let kept_back = |unsent| {
-            self.gate.note(|tally| tally.gate_declined = true);
-            failure_of(endpoint, Answer::NotSent(unsent), 0)
-        };
         let declined = || kept_back(Unsent::Declined);
         // Only a commit the engine staged by itself: a user's change is what
         // re-tests the wall.
@@ -1362,8 +1393,9 @@ impl HavenAdapter {
             // alone, and undoing the commit keeps the change queued and the
             // circle reading (T-RECEIVE-ONLY-ADVANCE).
             Ok(_) => declined(),
-            // Neither undone nor sent: `publish_commit` holds it.
-            Err(_) => None,
+            // Neither undone nor sent, and held here as a change is: an
+            // attempt marked now would read as a send to a later hold.
+            Err(_) => kept_back(Unsent::Held),
         }
     }
 
@@ -1520,7 +1552,7 @@ impl TransportAdapter for HavenAdapter {
     ///
     /// `NotExposed` undoes a commit in this call with nothing written, and
     /// `RetryableUnavailable` keeps it pending, unsent; any commit left out is
-    /// let go, or held by `publish_commit`.
+    /// let go.
     async fn commit_size_refusals(
         &self,
         commit: &TransportMessage,
@@ -3097,7 +3129,13 @@ mod tests {
             .await;
         let held = failure(rig.adapter.publish_commit(request).await);
 
-        assert!(refusals.is_empty());
+        // Refused before the runtime marks an attempt, and kept pending.
+        assert_eq!(refusals.len(), 1);
+        assert_eq!(
+            refusals[0].kind,
+            TransportEndpointFailureKind::RetryableUnavailable
+        );
+        assert!(refusals[0].proves_nothing_sent());
         assert_eq!(
             (held.kind, held.pre_send),
             (TransportEndpointFailureKind::RetryableUnavailable, true)
@@ -3687,6 +3725,48 @@ mod tests {
         assert_eq!(accepted(&rig.adapter.publish_commit(request).await), 2);
     }
 
+    /// A commit whose record could not be read in one hold is no commit
+    /// already sent to a later one that may not send: it is held before an
+    /// attempt is marked on it, whatever its size.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_commit_unread_in_one_hold_is_no_commit_already_sent_in_the_next() {
+        for len in [COMMIT_SIZE_FLOOR, COMMIT_SIZE_FLOOR + 1] {
+            let relay = ScriptedRelay::start();
+            let rig = rig();
+            let request = commit_of_len(&rig, len, &[relay.url()]);
+            let endpoint = request.target.endpoints()[0].clone();
+            let mut row = staged(&request);
+            row.set_host_change("remove_members")
+                .expect("a host change");
+            store(&rig, row.clone());
+
+            rig.gate.set(DriveMode::FinishOnly);
+            rig.rows.broken.store(true, Ordering::SeqCst);
+            // As the runtime does with the answer: it marks an attempt only
+            // on a target it is given no refusal for, and one killed there
+            // leaves the mark.
+            let marked = match rig.adapter.refusal_at(&request.message, &endpoint) {
+                Some(refusal) => row.record_refusal_before_attempt(0, refusal, 2),
+                None => row.mark_attempt_started_at(0, 2),
+            };
+            assert!(marked.is_ok(), "premise: the answer is recorded");
+            store(&rig, row);
+            rig.rows.broken.store(false, Ordering::SeqCst);
+
+            // The next hold asks as the runtime does: refused, or let go and
+            // sent.
+            rig.gate.set(DriveMode::FinishOnly);
+            if rig
+                .adapter
+                .refusal_at(&request.message, &endpoint)
+                .is_none()
+            {
+                let _sent = rig.adapter.publish_commit(request).await;
+            }
+            assert_eq!(relay.offers(), 0, "{len} bytes: a frame was written");
+        }
+    }
+
     // ── Lifetimes ────────────────────────────────────────────────────────────
 
     #[tokio::test(flavor = "multi_thread")]
@@ -3835,15 +3915,21 @@ mod tests {
             .is_empty());
         assert_eq!(accepted(&rig.adapter.publish_commit(over).await), 1);
 
-        // A record that cannot be read, in a full hold: neither undone nor sent.
+        // A record that cannot be read, in a full hold: neither undone nor
+        // sent, and held before an attempt is marked on it.
         rig.gate.set(DriveMode::Full);
         rig.rows.broken.store(true, Ordering::SeqCst);
         let unread = commit_of_len(&rig, COMMIT_SIZE_FLOOR + 1, &[relay.url()]);
-        assert!(rig
+        let refusals = rig
             .adapter
             .commit_size_refusals(&unread.message, &unread.target)
-            .await
-            .is_empty());
+            .await;
+        assert_eq!(refusals.len(), 1);
+        assert_eq!(
+            refusals[0].kind,
+            TransportEndpointFailureKind::RetryableUnavailable
+        );
+        assert!(refusals[0].proves_nothing_sent());
         let held = failure(rig.adapter.publish_commit(unread).await);
         assert_eq!(
             (held.kind, held.pre_send),

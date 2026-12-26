@@ -1423,7 +1423,10 @@ pub async fn run_catchup_in_background(
         sweep_deadline(max_duration_secs),
     );
     let mut out = sweep_all_circles(circle_mgr, &plane).await;
-    let owed = drive_owed(host, circle_mgr.receive_state(), sends, entered, &mut out).await;
+    circle_mgr.recover_open_outputs().await;
+    let may_maintain = |rx: &mut Receive<'_>| circle_mgr.may_run_maintenance(rx);
+    let state = circle_mgr.receive_state();
+    let owed = drive_owed(host, state, sends, entered, may_maintain, &mut out).await;
     circle_mgr.after_maintenance().await;
     let directory = plane.deliver(circle_mgr, &owed.events).await;
     reconcile_directory(circle_mgr, directory).await;
@@ -1444,6 +1447,7 @@ async fn drive_owed(
     state: &ReceiveState,
     sends: BackgroundSends,
     entered: Duration,
+    may_maintain: impl Fn(&mut Receive<'_>) -> bool,
     out: &mut CatchupOutcome,
 ) -> AccountDeviceEffects {
     let ends_at = sends.window.map(|window| entered.saturating_add(window));
@@ -1455,7 +1459,7 @@ async fn drive_owed(
         return AccountDeviceEffects::default();
     };
     let past_window = || ends_at.is_some_and(|end| host.uptime() >= end);
-    drive_circles(host, state, drive, past_window, out).await
+    drive_circles(host, state, drive, past_window, may_maintain, out).await
 }
 
 /// The shortest wait a sweep asks to be called again after: MDK's first
@@ -1501,12 +1505,12 @@ pub async fn run_catchup_in_foreground(
     // What the runtime handed back at the open before the hold's maintenance
     // pass, which sends whatever a live group owes: a group no row names is
     // forgotten by the recovery first.
-    if state.take_open_recovery() {
-        circle_mgr.recover_owed_outputs().await;
-    }
+    circle_mgr.recover_open_outputs().await;
     if let Ok(drive) = host.drive().await {
         let past_deadline = || Instant::now() >= plane.deadline;
-        let owed = drive_circles(host, state, drive, past_deadline, &mut driven).await;
+        let may_maintain = |rx: &mut Receive<'_>| circle_mgr.may_run_maintenance(rx);
+        let owed =
+            drive_circles(host, state, drive, past_deadline, may_maintain, &mut driven).await;
         circle_mgr.after_maintenance().await;
         let directory = plane.deliver(circle_mgr, &owed.events).await;
         reconcile_directory(circle_mgr, directory).await;
@@ -1521,18 +1525,20 @@ pub async fn run_catchup_in_foreground(
 /// Advances every circle the session holds in `drive`, one at a time,
 /// returning at the first circle the latch has cut the hold short at or
 /// `past_bound` answers true at, and then runs the maintenance pass if the
-/// hold may still send in full; what the hold drained is returned for the
-/// caller to deliver once it is released.
+/// hold may still send in full and `may_maintain` answers true in it
+/// ([`CircleManager::may_run_maintenance`]); what the hold drained is
+/// returned for the caller to deliver once it is released.
 ///
 /// Records in `out` the soonest a stored record of any live circle is due
 /// again, advanced here or not ([`CatchupOutcome::retry_after_ms`], never
 /// below [`RETRY_FLOOR_MS`]), and whether an advance or the pass ended on an
-/// error.
+/// error, a pass that might not run included.
 async fn drive_circles(
     host: &SessionHost,
     state: &ReceiveState,
     mut drive: Drive<'_>,
     past_bound: impl Fn() -> bool,
+    may_maintain: impl Fn(&mut Receive<'_>) -> bool,
     out: &mut CatchupOutcome,
 ) -> AccountDeviceEffects {
     let mut owed = begin_hold(&mut drive, host, state).await;
@@ -1562,9 +1568,13 @@ async fn drive_circles(
         }
     }
     if !host.gate().cut_short() && host.gate().mode() == Some(DriveMode::Full) {
-        match drive.run_maintenance(state).await {
-            Ok(effects) => owed.absorb_account_effects(effects),
-            Err(_) => out.drive_errored = true,
+        if may_maintain(&mut drive) {
+            match drive.run_maintenance(state).await {
+                Ok(effects) => owed.absorb_account_effects(effects),
+                Err(_) => out.drive_errored = true,
+            }
+        } else {
+            out.drive_errored = true;
         }
     }
     let retry = groups
@@ -4544,7 +4554,7 @@ mod tests {
             }
             let before = relay.published().len();
             let mut out = CatchupOutcome::default();
-            drop(drive_owed(&alice.host, &state, sends, entered, &mut out).await);
+            drop(drive_owed(&alice.host, &state, sends, entered, |_| true, &mut out).await);
             (group_frames(&relay, before), out.deadline_hit)
         }
 
@@ -4608,7 +4618,8 @@ mod tests {
             party.latch.end();
             let mut out = CatchupOutcome::default();
             let entered = party.host.uptime();
-            drop(drive_owed(&party.host, &state_on(&uptime), sends, entered, &mut out).await);
+            let state = state_on(&uptime);
+            drop(drive_owed(&party.host, &state, sends, entered, |_| true, &mut out).await);
             assert_eq!(out.retry_after_ms, Some(RETRY_FLOOR_MS));
         }
 

@@ -1985,9 +1985,11 @@ impl EngineProcessor {
     /// In the foreground that is a full hold, which ends with the
     /// maintenance pass. In a background burst, and for a session nobody has
     /// claimed the foreground for, it is a hold that makes no commit
-    /// ([`DriveMode::FinishOnly`]). While paused it does nothing at all. No
-    /// circle is begun once the lifecycle the pass began in has changed, nor
-    /// past the pass's deadline ([`Self::wake_left`]).
+    /// ([`DriveMode::FinishOnly`]). The maintenance pass waits for the
+    /// open's recovery, and runs only where every Welcome owed is one it may
+    /// send ([`CircleManager::may_run_maintenance`]). While paused it does
+    /// nothing at all. No circle is begun once the lifecycle the pass began
+    /// in has changed, nor past the pass's deadline ([`Self::wake_left`]).
     ///
     /// What the pass hands back is all taken in here: its events are
     /// delivered as an ingest's are; when a stored fanout of a circle it
@@ -2017,6 +2019,7 @@ impl EngineProcessor {
         // may send.
         let mut sending = None;
         let (owed, retry_after_ms, complaint) = if leash.mode() == DriveMode::Full {
+            self.circle.recover_open_outputs().await;
             let Ok(mut drive) = host
                 .drive_with(|| {
                     sending = Some(self.in_flight.count());
@@ -2033,7 +2036,10 @@ impl EngineProcessor {
                 .drive_circles(&mut drive, &leash, clock, deadline_ms, &mut owed)
                 .await;
             let sending = self.in_flight.count();
-            if leash.mode() == DriveMode::Full && host.gate().mode() == Some(DriveMode::Full) {
+            if leash.mode() == DriveMode::Full
+                && host.gate().mode() == Some(DriveMode::Full)
+                && self.circle.may_run_maintenance(&mut drive)
+            {
                 if let Ok(effects) = drive.run_maintenance(state).await {
                     owed.absorb_account_effects(effects);
                 }
@@ -2138,10 +2144,10 @@ impl EngineProcessor {
 
     /// A burst's maintenance (K1.4): after its location pass, in a hold
     /// whose window is what is left of the burst, `run_maintenance` when the
-    /// gate lets the hold make first transmissions. Nothing outside a burst,
-    /// nor once the burst it was asked in has been paused or the session
-    /// stopped, read again once the lock is held. Answers whether it ran
-    /// the maintenance.
+    /// gate lets the hold make first transmissions, under the conditions of
+    /// [`Self::drive_due`]'s. Nothing outside a burst, nor once the burst it
+    /// was asked in has been paused or the session stopped, read again once
+    /// the lock is held. Answers whether it ran the maintenance.
     pub(super) async fn burst_maintenance(&self, permitted: bool, epoch: u64) -> bool {
         let Some(driver) = &self.driver else {
             return false;
@@ -2151,6 +2157,7 @@ impl EngineProcessor {
         if self.lifecycle.get() != Lifecycle::Burst || !leash.stands() {
             return false;
         }
+        self.circle.recover_open_outputs().await;
         let clock: &dyn FanoutClock = driver.clock.as_ref();
         let ends = *self
             .burst_end
@@ -2169,7 +2176,8 @@ impl EngineProcessor {
             return false;
         };
         let mut owed = begin_hold(&mut drive, host, state).await;
-        let ran = host.gate().mode() == Some(DriveMode::Full);
+        let ran = host.gate().mode() == Some(DriveMode::Full)
+            && self.circle.may_run_maintenance(&mut drive);
         if ran {
             if let Ok(effects) = drive.run_maintenance(state).await {
                 owed.absorb_account_effects(effects);
@@ -2938,6 +2946,12 @@ impl SessionsPart<'_> {
     /// processor and not this handle.
     pub async fn drive_due(self) {
         self.0.drive_due().await;
+    }
+
+    /// As a burst's maintenance step, its sends permitted. By value, as
+    /// [`Self::drive_due`] is.
+    pub async fn burst_maintenance(self, epoch: u64) -> bool {
+        self.0.burst_maintenance(true, epoch).await
     }
 }
 
