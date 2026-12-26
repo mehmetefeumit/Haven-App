@@ -24,9 +24,11 @@
 # run-integration-tests.sh and e2e-integration.yml.
 #
 # Usage (run from the haven/ Flutter project dir, as the workflow does):
-#   bash ../tooling/e2e/ci/build-integration-apks.sh [<target.dart> ...]
+#   bash ../tooling/e2e/ci/build-integration-apks.sh [--dart-define=<K>=<V> ...] [<target.dart> ...]
 #
-# With no target arguments it builds DEFAULT_TARGETS (below).
+# With no target arguments it builds DEFAULT_TARGETS (below). A leading
+# --dart-define goes into every APK of the call: `lane.sh build` hands a
+# manifest row's env over this way.
 #
 # Required env (set by the workflow before invoking this script):
 #   HAVEN_E2E_RELAY  WebSocket URL compiled into each APK via
@@ -124,6 +126,7 @@ build_target_apk() {
     --target="${target}" \
     ${LIVE_SYNC_DEFINE} \
     --dart-define=HAVEN_E2E_RELAY="${RELAY_URL}" \
+    ${CALL_DEFINES[@]+"${CALL_DEFINES[@]}"} \
     ${extra[@]+"${extra[@]}"}
 }
 
@@ -153,6 +156,13 @@ declare -a DEFAULT_TARGETS=(
   # relay per plane.
   "integration_test/onboarding_online_test.dart"
 )
+
+declare -a CALL_DEFINES=()
+while [[ "${1:-}" == --dart-define=* ]]; do
+  CALL_DEFINES+=("$1")
+  shift
+done
+readonly CALL_DEFINES
 
 declare -a TARGETS
 if [[ $# -gt 0 ]]; then

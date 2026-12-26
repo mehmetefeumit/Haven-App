@@ -30,11 +30,9 @@ jobs:
   build:
     name: shard ${{ matrix.shard }}
     runs-on: ubuntu-latest
-    # The clock-skew lane's build steps, as that lane capped them: Fetch 7 and
-    # Install 2 the Gradle set + Build 30 per lane + Upload 5 = 44 for one
-    # lane, + 3.1 for what no step cap bounds (that lane's measured value,
-    # 1.6 of it Free disk space) -> 48. A shard of more lanes raises the
-    # build step's cap and this one with it.
+    # Fetch 7 and Install 2 the Gradle set + Build 30 + Upload 5 = 44, + 3.1
+    # for what no step cap bounds (the clock-skew lane's measured value, 1.6 of
+    # it Free disk space) -> 48.
     timeout-minutes: 48
     strategy:
       fail-fast: false
@@ -99,6 +97,11 @@ jobs:
         working-directory: haven
         run: flutter pub get
 
+      # The cap holds the larger shard, three APKs of two envs, at its worst:
+      # a cold build (11.4 min, the longest of 15 in runs 51817294543,
+      # 51691257989 and 51524942587), a warm one of the same env (1 min), one
+      # after the env changed (its Dart half again, taken as a whole cold build
+      # because it is not measured yet) and the retry budget (3 min) = 26.8.
       - name: Build the shard's APKs
         timeout-minutes: 30
         env:
