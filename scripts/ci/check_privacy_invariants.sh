@@ -1115,14 +1115,13 @@ citation: $(tail -n 3 <<< "${rows}" | tr '\n' ' ')"
       cmd="$(awk -F'\t' -v p="${path}" '$1 == p { print $6 }' <<< "${rows}")"
       case "${kind}" in
         enforce)
-          [[ " ${cmd} " != *" ${path} "* ]] || continue
-          wrapper="${cmd#bash }"
-          if ! sed -E 's/(^|[[:space:]])#.*//' "${root}/${wrapper}" 2>/dev/null | grep -qF -- "${path##*/}"; then
-            fail_msg "[rule 6] ${inv}: ${path} is run through ${wrapper} (scripts/ci/guards.manifest: \
-enforce-cmd), which never names it outside a comment — the row runs something else and \
-proves nothing about this guard."
-            fail=1
-          fi ;;
+          # Only the plain run proves the guard enforced: arguments or a wrapper can run its
+          # self-test, another mode or nothing, and no text check can tell which.
+          [[ "${cmd}" == "bash ${path}" ]] && continue
+          fail_msg "[rule 6] ${inv}: ${path}'s registry row runs \`${cmd}\`, not \`bash ${path}\` \
+(scripts/ci/guards.manifest: enforce-args or enforce-cmd) — what that runs is not proven to be \
+this guard's enforcement. Cite a guard whose row runs it plainly, or cite the workflow that does."
+          fail=1 ;;
         elsewhere)
           fail_msg "[rule 6b] ${inv}: ${path} is enforced in another workflow \
 (scripts/ci/guards.manifest: enforce-elsewhere); repo-guards.yml runs at most its \
@@ -2110,7 +2109,7 @@ run_all_checks() { # run_all_checks <repo-root> <manifest>
 # ---------------------------------------------------------------------------
 FIXTURES=0
 SELFTEST_FAILS=0
-EXPECTED_FIXTURES=130
+EXPECTED_FIXTURES=132
 
 _expect() { # _expect <label> <want-rc> <want-tag-or-'-'> <command...>
   local label="$1" want="$2" tag="$3" got=0 err
@@ -2726,8 +2725,14 @@ self_test() {
     "printf 'enforce-args scripts/ci/check_wired.sh --self-test\\n' >> scripts/ci/guards.manifest"
   _fixture "*** an enforce-cmd wrapper that never runs the cited guard fails ***" 1 '[rule 6]' "" \
     "printf 'enforce-cmd scripts/ci/check_wired.sh scripts/ci/wrap.sh\\n' >> scripts/ci/guards.manifest && printf '#!/usr/bin/env bash\\n# was: bash scripts/ci/check_wired.sh\\nexit 0 # check_wired.sh moved\\n' > scripts/ci/wrap.sh"
-  _fixture "...and one that runs it passes" 0 - "" \
+  # A wrapper that names the guard may still run its self-test, or only echo
+  # its name: no text check tells those from enforcement, so none passes.
+  _fixture "*** an enforce-cmd wrapper that runs the cited guard's --self-test fails ***" 1 '[rule 6]' "" \
+    "printf 'enforce-cmd scripts/ci/check_wired.sh scripts/ci/wrap.sh\\n' >> scripts/ci/guards.manifest && printf '#!/usr/bin/env bash\\nbash \"\$(dirname \"\$0\")/check_wired.sh\" --self-test\\n' > scripts/ci/wrap.sh"
+  _fixture "...and one that runs it plainly fails as well" 1 '[rule 6]' "" \
     "printf 'enforce-cmd scripts/ci/check_wired.sh scripts/ci/wrap.sh\\n' >> scripts/ci/guards.manifest && printf '#!/usr/bin/env bash\\nbash \"\$(dirname \"\$0\")/check_wired.sh\"\\n' > scripts/ci/wrap.sh"
+  _fixture "an enforce-args row with any other argument fails" 1 '[rule 6]' "" \
+    "printf 'enforce-args scripts/ci/check_wired.sh --help\\n' >> scripts/ci/guards.manifest"
   # A guard the registry runs elsewhere is not enforced by repo-guards.yml,
   # however many times its self-test runs there.
   _fixture "*** a cited path marked enforce-elsewhere fails ***" 1 '[rule 6b]' \
