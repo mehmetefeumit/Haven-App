@@ -29,7 +29,7 @@ use haven_core::relay::fanout::{
     Claimed, EvolutionStatus, FanoutClock, FanoutSend, FanoutTargetOutcome, Publishing,
     RelayMappedFanout, Taken, RESUME_BUDGET_MS,
 };
-use haven_core::relay::live_sync::CircleSpec;
+use haven_core::relay::live_sync::{CircleSpec, Claim};
 use haven_core::relay::{FanoutTransport, PublishResult, RelayManager, RelayResult};
 use nostr::Event;
 
@@ -669,8 +669,33 @@ async fn take_welcome_from_inbox(
 /// transport that stores nothing and has every other device take it in. MDK's windows — a 15 s grace after
 /// the end of stored events, 60 s of quiet, a jitter of up to 30 s — are
 /// served on the session's injectable clock, put a day ahead of the device's
-/// for the drive and given back after it.
+/// for the drive and given back after it. A live plane the joiner runs
+/// online is paused first and resumed after: it would otherwise find the
+/// self-update due on that clock, or take the record this drive stages, and
+/// send it to the world's relays.
 pub(crate) async fn settle_post_join(
+    joiner: &SimDevice,
+    devices: &[SimDevice],
+    group: &GroupId,
+) -> Result<(), RigError> {
+    let live = joiner.engine().ok().filter(|_| !joiner.offline);
+    if let Some(core) = live {
+        // Production's order: settle first, then close every REQ.
+        core.settle_before_pause().await;
+        core.pause_subscriptions()
+            .await
+            .map_err(|_| RigError::Core(Step::PauseEngine))?;
+    }
+    let settled = make_post_join(joiner, devices, group).await;
+    if let Some(core) = live {
+        core.resume_after_background(Claim::Foreground)
+            .await
+            .map_err(|_| RigError::Core(Step::ResumeEngine))?;
+    }
+    settled
+}
+
+async fn make_post_join(
     joiner: &SimDevice,
     devices: &[SimDevice],
     group: &GroupId,

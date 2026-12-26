@@ -228,10 +228,12 @@ pub struct Changed {
     pub verdict: PublishVerdict,
     /// The commit sent for it — by this driver, or by another drive of the
     /// device during the call, read off the planes — else the one its record
-    /// holds; `None` when none was staged (queued, already so, refused).
+    /// holds; `None` when none was staged (queued, already so, unrecorded,
+    /// refused).
     pub commit: Option<Event>,
-    /// The Welcomes it published, by this driver or another drive of the
-    /// device during the call.
+    /// The Welcomes it published: this driver's, and, when it staged a
+    /// commit, those another drive of the device carried to an inbox plane
+    /// during the call.
     pub welcomes: Vec<Event>,
 }
 
@@ -1281,19 +1283,30 @@ impl<R: RelayPlane, T: TimelineSink, L: LogDrain> SimWorld<R, T, L> {
         // Any of the device's drives may send the change's commit and its
         // Welcomes — its live plane's, between this call's staging and its
         // own drive — and this call then reports the change by its row: so
-        // what this driver did not send is looked for on the planes, and the
-        // commit in its record when no plane carried it yet.
+        // when the call staged a commit, what this driver did not send is
+        // looked for on the planes, and the commit in its record when no
+        // plane carried it yet.
+        let staged = matches!(
+            verdict,
+            PublishVerdict::Confirmed
+                | PublishVerdict::Unresolved
+                | PublishVerdict::RolledBack
+                | PublishVerdict::Stale
+        );
         let routing = self.routing_id_of(group);
-        let carried: Vec<Event> = self
-            .carried_from(device)
-            .into_iter()
-            .filter(|event| !carried_before.contains(&event.id))
-            .collect();
+        let carried: Vec<Event> = if staged {
+            self.carried_from(device)
+                .into_iter()
+                .filter(|event| !carried_before.contains(&event.id))
+                .collect()
+        } else {
+            Vec::new()
+        };
         let commit = match recorded.iter().find(|event| {
             DropClass::of(event) == Some(DropClass::Handshake) && !before.contains(&event.id)
         }) {
             Some(event) => Some(event.clone()),
-            None => match carried.iter().find(|event| {
+            None if staged => match carried.iter().find(|event| {
                 DropClass::of(event) == Some(DropClass::Handshake)
                     && !before.contains(&event.id)
                     && routing.as_deref().is_some_and(|h| routed_to(event, h))
@@ -1304,6 +1317,7 @@ impl<R: RelayPlane, T: TimelineSink, L: LogDrain> SimWorld<R, T, L> {
                     .into_iter()
                     .find(|event| !before.contains(&event.id)),
             },
+            None => None,
         };
         for wrap in carried {
             if DropClass::of(&wrap) == Some(DropClass::GiftWrap)
@@ -1830,11 +1844,11 @@ impl<R: RelayPlane, T: TimelineSink, L: LogDrain> SimWorld<R, T, L> {
         self.profile_exercised.load(Ordering::Acquire)
     }
 
-    /// Every handshake and gift wrap `device`'s own endpoints carried to any
-    /// plane.
+    /// Every handshake and gift wrap `device`'s own endpoints carried to a
+    /// plane of any role, plane by plane in [`Self::all_planes`]'s order, each
+    /// plane's in arrival order.
     fn carried_from(&self, device: DeviceTag) -> Vec<Event> {
-        self.relays
-            .iter()
+        self.all_planes()
             .filter_map(RelayPlane::plane_ledger)
             .flat_map(|ledger| ledger.carried_from(device))
             .collect()
