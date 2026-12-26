@@ -2881,21 +2881,26 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use cgka_traits::app_event::{MarmotAppEvent, MARMOT_APP_EVENT_KIND_CHAT};
-    use cgka_traits::storage::OutboundFanoutStorage;
+    use cgka_traits::message::MessageState;
+    use cgka_traits::storage::{GroupStorage, MessageStorage, OutboundFanoutStorage};
     use cgka_traits::{EventSizeClass, OversizedArtifact, SystemWallClock};
     use nostr::event::FinalizeEvent;
     use nostr::prelude::{EventId, Kind};
 
     use super::*;
     use crate::nostr::mls::host_tests::{
-        a_circle_bob_joined, a_peer_commit, found, found_at, Beside, Clocks, HandUptime, Moved,
-        Party, CIRCLE,
+        a_circle_bob_joined, a_peer_commit, circle_request, found, found_at, kill_in, takes_in,
+        Beside, Clocks, HandUptime, KillAfterIntent, Moved, Party, CIRCLE,
     };
     use crate::nostr::mls::storage::{
-        set_engine_write_fault_for_test, set_table_read_fault_for_test, EngineWrite, StorageConfig,
+        corrupt_group_record_for_test, set_engine_write_fault_for_test,
+        set_new_stored_message_fault_naming_for_test, set_stored_message_write_fault_for_test,
+        set_table_read_fault_for_test, EngineWrite, StorageConfig,
     };
     use crate::nostr::mls::types::{EpochId, ProtocolProfile};
-    use crate::nostr::mls::{unmade_removal_members, Unnoted, DEFERRED_PEEL_DRAIN_BUDGET};
+    use crate::nostr::mls::{
+        accept_welcome, unmade_removal_members, Unnoted, DEFERRED_PEEL_DRAIN_BUDGET,
+    };
     use crate::relay::runtime_transport::BackgroundSends;
     use crate::relay::scripted_relay::{ScriptedRelay, Verdict};
 
@@ -3055,12 +3060,16 @@ mod tests {
     }
 
     fn a_fix(sender: &Party) -> Vec<u8> {
+        a_fix_reading(sender, "a fix")
+    }
+
+    fn a_fix_reading(sender: &Party, content: &str) -> Vec<u8> {
         MarmotAppEvent::new(
             sender.hex(),
             cgka_traits::WallClock::now(&SystemWallClock).0,
             MARMOT_APP_EVENT_KIND_CHAT,
             vec![],
-            "a fix".to_owned(),
+            content.to_owned(),
         )
         .encode()
         .expect("a payload")
@@ -8049,5 +8058,820 @@ mod tests {
         assert!(!listed(&d, &group, &carol.id()));
         assert_eq!(p.send_held(&mut d, &group), SendHeld::Nothing);
         drop(d);
+    }
+
+    // ── Input parked behind this device's own commit ─────────────────────────
+
+    /// What became of the commit of Alice's that the peers' events waited
+    /// behind.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Own {
+        /// A relay acknowledged it.
+        Confirmed,
+        /// Its relay refused it.
+        RolledBack,
+        /// It never had a record: the next open clears it.
+        Unrecorded,
+        /// An invite whose call was dropped before its record: the next open
+        /// clears it, or the next full drive takes it back.
+        Dropped,
+    }
+
+    impl Own {
+        /// Whether it has a record, so that a drive resolves it.
+        const fn recorded(self) -> bool {
+            matches!(self, Self::Confirmed | Self::RolledBack)
+        }
+    }
+
+    const EVERY_END: [Own; 4] = [
+        Own::Confirmed,
+        Own::RolledBack,
+        Own::Unrecorded,
+        Own::Dropped,
+    ];
+
+    /// Alice's circle with Bob an admin and Carol, whose last events arrived
+    /// while a commit of Alice's was pending.
+    struct Parked {
+        own: Own,
+        alice: Party,
+        bob: Party,
+        carol: Party,
+        moved: Moved,
+        uptime: Arc<HandUptime>,
+        relay: ScriptedRelay,
+        /// How Alice reaches the relay for the commit it refuses.
+        way: Way,
+        group: GroupId,
+        /// Events of an account outside the circle, under its tag.
+        junk: Vec<nostr::prelude::Event>,
+        /// A location of Bob's, then his removal of Carol, then another
+        /// location, at the epoch the removal made.
+        sent: [nostr::prelude::Event; 3],
+    }
+
+    fn on_hand(moved: &Moved, uptime: &Arc<HandUptime>) -> Clocks {
+        Clocks {
+            uptime: uptime.clone(),
+            ..moved.clocks()
+        }
+    }
+
+    fn with_store(
+        party: &Party,
+        with: impl FnOnce(&std::path::Path, &storage_sqlite::SqlCipherKey),
+    ) {
+        let key = StorageConfig::test_sqlcipher_key().expect("the test key");
+        with(&party.db_path(), &key);
+    }
+
+    fn row_state(party: &Party, event: &nostr::prelude::Event) -> Option<MessageState> {
+        let id = cgka_traits::types::MessageId::new(event.id.as_bytes().to_vec());
+        party
+            .host
+            .store()
+            .get_message(&id)
+            .ok()
+            .map(|row| row.state)
+    }
+
+    fn routed(party: &Party, group: &GroupId, relay: &ScriptedRelay) {
+        routed_by(party, group, relay.url());
+    }
+
+    fn routed_by(party: &Party, group: &GroupId, url: &str) {
+        party.host.routing().set_circle(
+            CIRCLE.to_vec(),
+            Some(CircleRoute {
+                group: group.clone(),
+                relays: vec![TransportEndpoint(url.to_owned())],
+                retained_since: None,
+            }),
+        );
+    }
+
+    /// What the messages say that the runtime has handed over for the circle
+    /// and holds until they are acknowledged, in the order it did.
+    fn handed_over(party: &Party) -> Vec<String> {
+        party
+            .host
+            .store()
+            .list_pending_application_events()
+            .expect("the outputs")
+            .iter()
+            .filter_map(|event| match event {
+                GroupEvent::MessageReceived { payload, .. } => {
+                    Some(MarmotAppEvent::decode(payload).expect("a payload").content)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Three passes of a session of `party`'s that starts out owing `owed`
+    /// an advance: each advances what is owed and owes what that leaves, as
+    /// the receive planes do.
+    async fn settles(party: &Party, moved: &Moved, owed: &[GroupId]) {
+        let (state, rows) = (a_state(), Rows::default());
+        let p = publishing(party, &state, &rows);
+        state.owe_advance(owed);
+        let mut pass = Pass::default();
+        for _ in 0..3 {
+            moved.pass();
+            let mut rx = party
+                .host
+                .receive(DriveMode::FinishOnly)
+                .await
+                .expect("a hold");
+            p.begin(&mut rx, &mut pass);
+            // The first batch after an open names what that open left due.
+            let batch = rx
+                .drain_events()
+                .await
+                .unwrap_or_else(|_| panic!("the batch is drained"));
+            state.fold(&mut rx, &party.host, &batch);
+            let owed = state.take_owed_advance();
+            for group in &owed {
+                p.advance(&mut rx, group, &mut pass).await;
+            }
+            owe_unfinished(&mut rx, &state, Vec::new(), &owed);
+            drop(rx);
+        }
+    }
+
+    /// `party` seals one location for the circle, saying `content`, and
+    /// sends it.
+    async fn shares(party: &Party, group: &GroupId, content: &str) -> nostr::prelude::Event {
+        let (state, rows) = (a_state(), Rows::default());
+        let mut d = party.host.drive().await.expect("a hold");
+        let shared = publishing(party, &state, &rows)
+            .seal_location(&mut d, group, a_fix_reading(party, content))
+            .await
+            .unwrap_or_else(|_| panic!("the seal is asked"));
+        drop(d);
+        *sealed(shared).0.expect("the location")
+    }
+
+    /// A way to a relay that ends every connection at once until it is up.
+    struct Way {
+        url: String,
+        up: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl Way {
+        async fn down_to(relay: &ScriptedRelay) -> Self {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bound");
+            let url = format!("ws://{}", listener.local_addr().expect("an address"));
+            let behind = relay
+                .url()
+                .trim_start_matches("ws://")
+                .trim_end_matches('/')
+                .to_owned();
+            let up = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let open = Arc::clone(&up);
+            tokio::spawn(async move {
+                while let Ok((mut from, _)) = listener.accept().await {
+                    if !open.load(std::sync::atomic::Ordering::Acquire) {
+                        continue;
+                    }
+                    let behind = behind.clone();
+                    tokio::spawn(async move {
+                        if let Ok(mut to) = tokio::net::TcpStream::connect(behind).await {
+                            let _ = tokio::io::copy_bidirectional(&mut from, &mut to).await;
+                        }
+                    });
+                }
+            });
+            Self { url, up }
+        }
+    }
+
+    impl Parked {
+        /// The circle, Alice's commit still pending and what Bob sent behind
+        /// it unread.
+        async fn standing(own: Own) -> Self {
+            Self::standing_behind(own, 0, 0).await
+        }
+
+        /// [`Self::standing`], with more waiting before what Bob sent:
+        /// `junk` events of an account outside the circle, under its tag,
+        /// and `ahead` messages of Carol's further along her ratchet than MDK
+        /// follows it, so that it errs on each the first time it reads it.
+        async fn standing_behind(own: Own, junk: u8, ahead: usize) -> Self {
+            let (moved, bobs, carols) = (Moved::new(), Moved::new(), Moved::new());
+            // Moved past the relay's retry wait, which runs on uptime.
+            let uptime = Arc::new(HandUptime::default());
+            let kill = Arc::new(KillAfterIntent::default());
+            let clocks = if own == Own::Dropped {
+                Clocks {
+                    wall: kill.clone(),
+                    ..on_hand(&moved, &uptime)
+                }
+            } else {
+                on_hand(&moved, &uptime)
+            };
+            let alice = Party::open().closed().opened_with(clocks);
+            let bob = Party::open().closed().opened_with(bobs.clocks());
+            let carol = Party::open().closed().opened_with(carols.clocks());
+            let (relay, inbox) = (ScriptedRelay::start(), ScriptedRelay::start());
+            let group = Self::founded(&alice, [&bob, &carol], &relay, &inbox).await;
+
+            let way = Way::down_to(&relay).await;
+            if own == Own::RolledBack {
+                routed_by(&alice, &group, &way.url);
+            }
+            let commit = Self::left_pending(own, &alice, &kill, &relay, &inbox, &group).await;
+            if own == Own::Confirmed {
+                let commit = commit.expect("the commit was sent");
+                for (party, moved) in [(&bob, &bobs), (&carol, &carols)] {
+                    takes_in(party, &group, std::slice::from_ref(&commit)).await;
+                    settles(party, moved, std::slice::from_ref(&group)).await;
+                }
+            }
+
+            let mut beyond = Vec::new();
+            if ahead > 0 {
+                for _ in 0..=cgka_engine::wire_format::DEFAULT_MAXIMUM_FORWARD_DISTANCE {
+                    shares(&carol, &group, "unseen").await;
+                }
+            }
+            for _ in 0..ahead {
+                beyond.push(shares(&carol, &group, "beyond").await);
+            }
+            let fix = shares(&bob, &group, "first").await;
+            let (state, rows) = (a_state(), Rows::default());
+            let mut d = bob.host.drive().await.expect("a hold");
+            let removed = publishing(&bob, &state, &rows)
+                .remove_members(&mut d, &group, vec![carol.id()])
+                .await
+                .unwrap_or_else(|_| panic!("the removal is asked"));
+            assert_eq!(removed.status, EvolutionStatus::Confirmed, "premise");
+            drop(d);
+            let removal = relay.published().last().cloned().expect("the removal");
+            let after = shares(&bob, &group, "second").await;
+            let junk = (0..junk)
+                .map(|n| {
+                    use base64::Engine as _;
+                    nostr::prelude::EventBuilder::new(
+                        fix.kind,
+                        base64::engine::general_purpose::STANDARD.encode([n; 200]),
+                    )
+                    .tags(fix.tags.clone())
+                    .finalize(&nostr::prelude::Keys::generate())
+                    .expect("signed")
+                })
+                .collect::<Vec<_>>();
+            let sent = [fix, removal, after];
+            for event in junk.iter().chain(&beyond).chain(&sent) {
+                takes_in(&alice, &group, std::slice::from_ref(event)).await;
+                assert_eq!(
+                    row_state(&alice, event),
+                    Some(MessageState::Retryable),
+                    "{own:?}, premise: it waits behind the commit"
+                );
+            }
+            Self {
+                own,
+                alice,
+                bob,
+                carol,
+                moved,
+                uptime,
+                relay,
+                way,
+                group,
+                junk,
+                sent,
+            }
+        }
+
+        /// Alice's circle, Bob and Carol joined and Bob an admin.
+        async fn founded(
+            alice: &Party,
+            [bob, carol]: [&Party; 2],
+            relay: &ScriptedRelay,
+            inbox: &ScriptedRelay,
+        ) -> GroupId {
+            let invited = vec![
+                key_package(bob, inbox).await,
+                key_package(carol, inbox).await,
+            ];
+            for member in [bob.id(), carol.id()] {
+                alice.host.routing().set_inbox(member, endpoints(&[inbox]));
+            }
+            let mut request = circle_request(&endpoints(&[relay]), invited);
+            request.initial_admins = vec![alice.id(), bob.id()];
+            let mut d = alice.host.drive().await.expect("a hold");
+            let (group, _) = d
+                .create_group(request)
+                .await
+                .unwrap_or_else(|_| panic!("the circle is created"));
+            drop(d);
+            for party in [bob, carol] {
+                for wrap in inbox.published() {
+                    let wrap = VerifiedEvent::from_local(wrap);
+                    let mut rx = party
+                        .host
+                        .receive(DriveMode::FinishOnly)
+                        .await
+                        .expect("a hold");
+                    // One of the two wraps is the other's.
+                    let _ = accept_welcome(&mut rx, &party.host, &a_state(), &wrap).await;
+                }
+                routed(party, &group, relay);
+            }
+            routed(alice, &group, relay);
+            group
+        }
+
+        /// Leaves a commit of Alice's pending as `own` needs it; the commit
+        /// as its relay was offered it, if it was.
+        async fn left_pending(
+            own: Own,
+            alice: &Party,
+            kill: &KillAfterIntent,
+            relay: &ScriptedRelay,
+            inbox: &ScriptedRelay,
+            group: &GroupId,
+        ) -> Option<nostr::prelude::Event> {
+            let offered: Arc<Mutex<Vec<nostr::prelude::Event>>> = Arc::default();
+            if own == Own::Dropped {
+                let dave = Party::open();
+                let invited = key_package(&dave, inbox).await;
+                alice
+                    .host
+                    .routing()
+                    .set_inbox(dave.id(), endpoints(&[inbox]));
+                let invite = SendIntent::Invite {
+                    group_id: group.clone(),
+                    key_packages: vec![invited],
+                    initial_admins: Vec::new(),
+                };
+                kill_in(alice, kill, invite).await;
+            } else {
+                let faults = [EngineWrite::FanoutPut, EngineWrite::OwnCommitIntentDelete];
+                let armed = |on| {
+                    for write in faults.into_iter().filter(|_| own == Own::Unrecorded) {
+                        with_store(alice, |db, key| {
+                            set_engine_write_fault_for_test(db, key, write, on).expect("set");
+                        });
+                    }
+                };
+                armed(true);
+                let seen = Arc::clone(&offered);
+                relay.on_publish(move |event| {
+                    seen.lock().expect("the offers").push(event.clone());
+                    Verdict::HangUp
+                });
+                let mut d = alice.host.drive().await.expect("a hold");
+                let rename = SendIntent::UpdateGroupData {
+                    group_id: group.clone(),
+                    name: Some("renamed".to_owned()),
+                    description: None,
+                };
+                let _ = d.send_host_change(rename).await;
+                drop(d);
+                armed(false);
+                relay.on_publish(|_| Verdict::Keep);
+            }
+            let d = alice.host.drive().await.expect("a hold");
+            assert!(
+                matches!(d.epoch_state(group), Some(EpochState::PendingPublish(_))),
+                "{own:?}, premise: the commit is pending"
+            );
+            assert_eq!(
+                matches!(d.pending_commit(group), Ok(Some(_))),
+                own.recorded(),
+                "{own:?}, premise: a record, or none"
+            );
+            drop(d);
+            let first = offered.lock().expect("the offers").first().cloned();
+            first
+        }
+
+        /// [`Self::standing`], then the commit's end where a drive brings
+        /// one, the removal not read by it.
+        async fn left_unread(own: Own) -> Self {
+            Self::left_unread_beside(own, 0).await
+        }
+
+        /// [`Self::left_unread`], with `junk` before it.
+        async fn left_unread_beside(own: Own, junk: u8) -> Self {
+            let circle = Self::standing_behind(own, junk, 0).await;
+            circle.removal_fails(true);
+            if own.recorded() {
+                assert!(
+                    circle.resolves().await,
+                    "{own:?}, premise: what waited was not all read"
+                );
+            }
+            circle
+        }
+
+        /// Makes reading the removal fail, or succeed again.
+        fn removal_fails(&self, on: bool) {
+            with_store(&self.alice, |db, key| {
+                set_new_stored_message_fault_naming_for_test(
+                    db,
+                    key,
+                    self.sent[1].id.as_bytes(),
+                    on,
+                )
+                .expect("the fault is set");
+            });
+        }
+
+        /// A full drive of Alice's that ends her commit; whether it failed.
+        async fn resolves(&self) -> bool {
+            if self.own == Own::Confirmed {
+                self.relay.on_publish(|_| Verdict::Keep);
+            } else if self.own == Own::RolledBack {
+                refusing(&self.relay);
+                self.way
+                    .up
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
+            self.moved.pass();
+            self.uptime.advance(std::time::Duration::from_mins(1));
+            let (state, rows) = (a_state(), Rows::default());
+            let mut d = self.alice.host.drive().await.expect("a hold");
+            let resumed = publishing(&self.alice, &state, &rows).resume(&mut d).await;
+            assert!(
+                matches!(d.epoch_state(&self.group), Some(EpochState::Stable { .. })),
+                "{:?}, premise: the commit is resolved",
+                self.own
+            );
+            drop(d);
+            self.relay.on_publish(|_| Verdict::Keep);
+            resumed.errored
+        }
+
+        /// Alice's next session, `between` run over her store with none open.
+        fn restarted_over(
+            self,
+            between: impl FnOnce(&std::path::Path, &storage_sqlite::SqlCipherKey),
+        ) -> Self {
+            let store = self.alice.db_path();
+            let alice = self.alice.closed();
+            between(
+                &store,
+                &StorageConfig::test_sqlcipher_key().expect("the test key"),
+            );
+            let alice = alice.opened_with(on_hand(&self.moved, &self.uptime));
+            routed(&alice, &self.group, &self.relay);
+            Self { alice, ..self }
+        }
+
+        /// Alice's next session, reading the removal as any other event.
+        fn restarted(self) -> Self {
+            self.removal_fails(false);
+            self.restarted_over(|_, _| ())
+        }
+
+        /// What Alice's seal of one location answers, and how many Carol,
+        /// whom Bob removed, reads.
+        async fn seal(&self) -> (Option<SendHeld>, usize) {
+            let (state, rows) = (a_state(), Rows::default());
+            let mut d = self.alice.host.drive().await.expect("a hold");
+            let outcome = publishing(&self.alice, &state, &rows)
+                .seal_location(&mut d, &self.group, a_fix(&self.alice))
+                .await
+                .unwrap_or_else(|_| panic!("the seal is asked"));
+            drop(d);
+            if let Some(held) = deferred(&outcome) {
+                return (Some(held), 0);
+            }
+            let event = sealed(outcome).0.expect("the event");
+            (None, takes_in(&self.carol, &self.group, &[*event]).await)
+        }
+
+        /// Alice shares until a location is sealed, within `tries`: Carol
+        /// reads none, and Bob reads the one sealed.
+        async fn seals_within(&self, tries: usize, case: &str) {
+            let own = self.own;
+            for _ in 0..tries {
+                let (held, read) = self.seal().await;
+                assert_eq!(
+                    read, 0,
+                    "{own:?}, {case}: a removed member reads a location"
+                );
+                if held.is_none() {
+                    let event = self.relay.published().last().cloned().expect("sent");
+                    assert_eq!(
+                        takes_in(&self.bob, &self.group, &[event]).await,
+                        1,
+                        "{own:?}, {case}: a member does not read the location"
+                    );
+                    return;
+                }
+                self.moved.pass();
+            }
+            panic!("{own:?}, {case}: the circle stays held");
+        }
+
+        async fn lists_carol(&self) -> bool {
+            let rx = self
+                .alice
+                .host
+                .receive(DriveMode::FinishOnly)
+                .await
+                .expect("a hold");
+            listed(&rx, &self.group, &self.carol.id())
+        }
+
+        /// Everything Bob sent has been read, once each and in order.
+        async fn everything_read(&self, case: &str) {
+            let own = self.own;
+            assert!(
+                !self.lists_carol().await,
+                "{own:?}, {case}: the removal is unread"
+            );
+            assert_eq!(
+                handed_over(&self.alice),
+                ["first", "second"],
+                "{own:?}, {case}: the locations are not delivered once each, in order"
+            );
+        }
+
+        async fn polls(&self, event: &nostr::prelude::Event) -> Result<PollOutcome, CircleError> {
+            let (state, rows) = (a_state(), Rows::default());
+            publishing(&self.alice, &state, &rows)
+                .ingest_for_poll(
+                    DriveMode::FinishOnly,
+                    &VerifiedEvent::from_local(event.clone()),
+                )
+                .await
+        }
+    }
+
+    /// What arrives while a commit of this device's is pending is read after
+    /// a restart, with no further change of this device's, however that
+    /// commit ended: a peer's commit is applied and its locations delivered.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_waited_behind_an_own_commit_is_read_after_a_restart() {
+        for own in EVERY_END {
+            let circle = Parked::left_unread(own).await.restarted();
+            settles(&circle.alice, &circle.moved, &[]).await;
+            circle.everything_read("restarted").await;
+        }
+    }
+
+    /// The same with no restart, once what failed the read is gone.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_waited_behind_an_own_commit_is_read_with_no_restart() {
+        for own in [Own::Confirmed, Own::RolledBack, Own::Dropped] {
+            let circle = Parked::left_unread(own).await;
+            circle.removal_fails(false);
+            if own == Own::Dropped {
+                circle.resolves().await;
+            }
+            circle.seals_within(2, "no restart").await;
+            settles(
+                &circle.alice,
+                &circle.moved,
+                std::slice::from_ref(&circle.group),
+            )
+            .await;
+            circle.everything_read("no restart").await;
+        }
+    }
+
+    /// A restart while the commit still stands changes nothing: what waited
+    /// is read when the commit resolves, either way, once and in order.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_waits_behind_a_commit_that_stands_over_a_restart_is_read_when_it_resolves() {
+        for own in [Own::Confirmed, Own::RolledBack] {
+            let circle = Parked::standing(own).await;
+            circle.relay.on_publish(|_| Verdict::HangUp);
+            let circle = circle.restarted();
+            settles(
+                &circle.alice,
+                &circle.moved,
+                std::slice::from_ref(&circle.group),
+            )
+            .await;
+            assert!(handed_over(&circle.alice).is_empty(), "{own:?}: read early");
+            assert_eq!(circle.seal().await.0, Some(SendHeld::AwaitingRelays));
+
+            assert!(!circle.resolves().await, "{own:?}: the read failed");
+            settles(
+                &circle.alice,
+                &circle.moved,
+                std::slice::from_ref(&circle.group),
+            )
+            .await;
+            circle.everything_read("the commit stood").await;
+            circle.seals_within(1, "the commit stood").await;
+        }
+    }
+
+    /// No location is sealed for a circle while a peer's commit that waited
+    /// behind this device's own is unread, in the session that took it in
+    /// and after a restart: a member it removes reads none, and the hold
+    /// ends once it is read.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn no_location_is_sealed_while_a_commit_that_waited_is_unread() {
+        for own in EVERY_END {
+            let circle = Parked::left_unread(own).await;
+            for _ in 0..3 {
+                let (held, _) = circle.seal().await;
+                assert!(held.is_some(), "{own:?}: sealed over unread input");
+            }
+            circle.restarted().seals_within(2, "restarted").await;
+        }
+    }
+
+    /// Between the open and the first advance nothing is sealed, whichever
+    /// hold asks: a foreground drive, a background one, a receive plane's.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn no_hold_seals_before_the_first_advance_after_an_open() {
+        for own in EVERY_END {
+            let mut circle = Parked::left_unread(own).await.restarted();
+            for hold in 0..5 {
+                let alice = &circle.alice;
+                let background = |permitted| BackgroundSends {
+                    permitted,
+                    window: None,
+                    epoch: alice.latch.epoch(),
+                };
+                let ask = async |rx: &mut Receive<'_>| {
+                    send_location_read(rx, &alice.host, CIRCLE, &circle.group, a_fix(alice))
+                        .await
+                        .err()
+                };
+                let host = &alice.host;
+                let held = match hold {
+                    0 => ask(&mut host.drive().await.expect("a hold")).await,
+                    1 | 2 => {
+                        let drive = host.drive_background(background(hold == 1)).await;
+                        ask(&mut drive.unwrap_or_else(|_| panic!("a hold"))).await
+                    }
+                    3 => ask(&mut host.receive(DriveMode::Full).await.expect("a hold")).await,
+                    _ => ask(&mut host.receive(DriveMode::FinishOnly).await.expect("a hold")).await,
+                };
+                assert_eq!(
+                    held,
+                    Some(LocationHeld::Sealing(SealHeld::StoredInput)),
+                    "{own:?}, hold {hold}"
+                );
+                circle = circle.restarted();
+            }
+        }
+    }
+
+    /// A circle that could not be read, or whose rows could not be written,
+    /// while the session opened seals nothing once it can be, until what
+    /// waited in it is read; and it holds back no other circle's open.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_circle_unreadable_at_the_open_seals_nothing_until_what_waited_is_read() {
+        for own in EVERY_END {
+            for unreadable in [true, false] {
+                let circle = Parked::left_unread(own).await;
+                circle.removal_fails(false);
+                let group = circle.group.clone();
+                let record = circle.alice.host.store().get_group(&group).expect("read");
+                let circle = circle.restarted_over(|db, key| {
+                    if unreadable {
+                        corrupt_group_record_for_test(db, key, &group).expect("overwritten");
+                    } else {
+                        set_stored_message_write_fault_for_test(db, key, true).expect("armed");
+                    }
+                });
+                assert!(!circle.alice.host.open_pass_unfinished());
+                let alice = &circle.alice;
+                let mut rx = alice.host.receive(DriveMode::Full).await.expect("a hold");
+                let asked =
+                    send_location_read(&mut rx, &alice.host, CIRCLE, &group, a_fix(alice)).await;
+                assert_eq!(
+                    asked.err(),
+                    Some(LocationHeld::Sealing(SealHeld::StoredInput)),
+                    "{own:?}, unreadable {unreadable}: sealed over what it could not read"
+                );
+                drop(rx);
+                if unreadable {
+                    circle
+                        .alice
+                        .host
+                        .store()
+                        .put_group_keeping_roster(&record)
+                        .expect("put back");
+                } else {
+                    with_store(&circle.alice, |db, key| {
+                        set_stored_message_write_fault_for_test(db, key, false).expect("cleared");
+                    });
+                }
+                let mut rx = circle
+                    .alice
+                    .host
+                    .receive(DriveMode::FinishOnly)
+                    .await
+                    .expect("a hold");
+                let _ = rx.local(Some(&group), |rt| {
+                    rt.retry_hydrate_quarantined_group(&group)
+                });
+                assert!(
+                    matches!(rx.epoch_state(&group), Some(EpochState::Stable { .. })),
+                    "{own:?}, premise: the circle is live"
+                );
+                drop(rx);
+                routed(&circle.alice, &group, &circle.relay);
+                let case = if unreadable { "unread" } else { "unwritten" };
+                circle.seals_within(3, case).await;
+                circle.everything_read(case).await;
+            }
+        }
+    }
+
+    /// Events of no member's that waited beside a member's, or alone, hold
+    /// the circle for one try and never again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_outsiders_events_that_waited_do_not_keep_the_circle_held() {
+        for own in EVERY_END {
+            let circle = Parked::left_unread_beside(own, 3).await;
+            if own.recorded() {
+                circle.removal_fails(false);
+                circle.seals_within(2, "beside junk, no restart").await;
+            }
+            let circle = circle.restarted();
+            circle.seals_within(2, "beside junk").await;
+            for event in &circle.junk {
+                assert_eq!(
+                    row_state(&circle.alice, event),
+                    Some(MessageState::PeelDeferred),
+                    "{own:?}, premise: it is still unread"
+                );
+            }
+            circle.seals_within(1, "junk kept").await;
+            circle
+                .restarted()
+                .seals_within(2, "junk kept, restarted")
+                .await;
+        }
+    }
+
+    /// A member's messages the engine errs on, ahead of what else waited,
+    /// neither hide the commit behind them nor keep the circle held.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn messages_the_engine_errs_on_do_not_keep_the_circle_held() {
+        const AHEAD: usize = 3;
+        for restart in [false, true] {
+            let mut circle = Parked::standing_behind(Own::Confirmed, 0, AHEAD).await;
+            assert!(circle.resolves().await, "premise: the engine errs");
+            if restart {
+                circle = circle.restarted();
+            }
+            // One read each, and one more for what is behind them.
+            circle.seals_within(AHEAD + 2, "beside errors").await;
+            circle.everything_read("beside errors").await;
+            circle.seals_within(1, "after errors").await;
+        }
+    }
+
+    /// A relay that sends what waited again after a restart has it taken in
+    /// once, and a cursor passes none of it while a commit in it is unread.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_redelivery_after_a_restart_is_taken_in_once_and_never_passed_unread() {
+        for own in EVERY_END {
+            let circle = Parked::left_unread(own).await.restarted_over(|_, _| ());
+            let [_, removal, _] = &circle.sent;
+            // Its read still fails.
+            let polled = circle.polls(removal).await;
+            assert!(circle.lists_carol().await, "{own:?}, premise");
+            assert!(
+                polled.is_err()
+                    || polled.is_ok_and(|polled| polled.verdict == ReceiveOnlyOutcome::Deferred),
+                "{own:?}: passed unread"
+            );
+
+            circle.removal_fails(false);
+            for _ in 0..2 {
+                for event in &circle.sent {
+                    let polled = circle.polls(event).await;
+                    let passed =
+                        polled.is_ok_and(|polled| polled.verdict == ReceiveOnlyOutcome::Applied);
+                    // Passed with the removal unread, it is the engine's to
+                    // read before anything is sealed.
+                    if passed && event.id == removal.id && circle.lists_carol().await {
+                        let (held, read) = circle.seal().await;
+                        assert_eq!(read, 0, "{own:?}: a removed member reads a location");
+                        assert!(
+                            held.is_some() || !circle.lists_carol().await,
+                            "{own:?}: passed and forgotten"
+                        );
+                    }
+                    circle.moved.pass();
+                }
+            }
+            settles(
+                &circle.alice,
+                &circle.moved,
+                std::slice::from_ref(&circle.group),
+            )
+            .await;
+            circle.everything_read("redelivered").await;
+        }
     }
 }
