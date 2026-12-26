@@ -131,7 +131,7 @@ pub struct RelayListSnapshot {
 /// carries relay URLs, so a
 /// `RelayListDecision` MUST NOT be logged (only the presence-only OUTCOME
 /// crosses the FFI).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum RelayListDecision {
     /// The storage-reset notice has not been acknowledged yet.
     AwaitingResetAcknowledgement,
@@ -148,6 +148,22 @@ pub enum RelayListDecision {
         /// The responding, unhealthy relay URLs to (re)publish to.
         targets: Vec<String>,
     },
+}
+
+/// The relays render only as a bucketed count (Rule 15).
+impl std::fmt::Debug for RelayListDecision {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::AwaitingResetAcknowledgement => f.write_str("AwaitingResetAcknowledgement"),
+            Self::Suppressed => f.write_str("Suppressed"),
+            Self::NothingConfigured => f.write_str("NothingConfigured"),
+            Self::NoOp => f.write_str("NoOp"),
+            Self::Republish { targets } => f
+                .debug_struct("Republish")
+                .field("targets", &crate::log_alias::bucket(targets.len()))
+                .finish(),
+        }
+    }
 }
 
 /// Decides the relay-list maintenance action for one category this tick (PURE).
@@ -326,6 +342,21 @@ pub struct RelayListMaintenanceOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relay_list_decision_debug_redacts_the_relays() {
+        let relay = "wss://canary-7f3a.example/x";
+        let decision = RelayListDecision::Republish {
+            targets: vec![relay.to_owned()],
+        };
+        assert!(format!("{decision:?}").contains("targets: \"1\""));
+        crate::assert_debug_redacted!(
+            decision,
+            "RelayListDecision",
+            marker = "Republish",
+            &[relay, "canary-7f3a.example"]
+        );
+    }
 
     fn per(url: &str, healthy: bool) -> RelayListPerRelay {
         RelayListPerRelay {

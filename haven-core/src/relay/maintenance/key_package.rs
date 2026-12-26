@@ -97,7 +97,7 @@ use cgka_traits::{MemberId, TransportEndpoint};
 use transport_nostr_adapter::NostrKeyPackagePublication;
 
 use super::kp_lifetime::TrackedKpLifetime;
-use crate::log_alias::{self, bucket, EventIdHex};
+use crate::log_alias::{self, bucket, EventIdHex, KeyPackageSlot};
 use crate::nostr::mls::{SessionManager, TrackedKeyPackage};
 use crate::relay::publishers::{PublisherError, PublisherResult};
 
@@ -415,7 +415,7 @@ fn pick_seed_d(snapshot: &RelayKpSnapshot) -> Option<String> {
 /// [`Republish`](Self::Republish) carries own-relay `targets`, so a
 /// `KpMaintenanceDecision` MUST NOT be logged (only the presence-only OUTCOME
 /// crosses the FFI).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum KpMaintenanceDecision {
     /// Every responding relay already serves the tracked slot (or no relay
     /// responded this tick) — nothing to do.
@@ -475,6 +475,47 @@ pub enum KpMaintenanceDecision {
         /// unreadable-lifetime loop is visible instead of silent.
         lifetime_unreadable: bool,
     },
+}
+
+/// A slot renders as a per-process handle, so a failed assertion still tells
+/// two slots apart; the relays render only as a bucketed count (Rule 15).
+impl std::fmt::Debug for KpMaintenanceDecision {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoOp => f.write_str("NoOp"),
+            Self::SeedD { d } => f.debug_struct("SeedD").field("d", &slot(d)).finish(),
+            Self::Republish {
+                existing_d,
+                targets,
+            } => f
+                .debug_struct("Republish")
+                .field("existing_d", &existing_d.as_deref().map(slot))
+                .field("targets", &bucket(targets.len()))
+                .finish(),
+            Self::Replace {
+                existing_d,
+                targets,
+            } => f
+                .debug_struct("Replace")
+                .field("existing_d", &slot(existing_d))
+                .field("targets", &bucket(targets.len()))
+                .finish(),
+            Self::Rotate {
+                existing_d,
+                targets,
+                lifetime_unreadable,
+            } => f
+                .debug_struct("Rotate")
+                .field("existing_d", &slot(existing_d))
+                .field("targets", &bucket(targets.len()))
+                .field("lifetime_unreadable", lifetime_unreadable)
+                .finish(),
+        }
+    }
+}
+
+fn slot(d: &str) -> log_alias::LogHandle {
+    log_alias::key_package(KeyPackageSlot(d))
 }
 
 /// Decides the `KeyPackage` maintenance action for this tick (PURE).
@@ -638,7 +679,7 @@ fn adopted_slot_is_pre_reset(snapshot: &RelayKpSnapshot, stable_d: &str) -> bool
 /// [`Adopt`](Self::Adopt)/[`Repoint`](Self::Repoint)/[`Retract`](Self::Retract)
 /// carry own-relay `targets` and NIP-33 `d` values, so a decision MUST NOT be
 /// logged — only the presence-only outcome crosses the FFI.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum KpSlotRetirement {
     /// Nothing can be concluded, or nothing may safely be done, this tick: no
     /// relay responded, or the account has no live binding-shaped slot for the
@@ -677,6 +718,37 @@ pub enum KpSlotRetirement {
         /// Every responding own relay.
         targets: Vec<String>,
     },
+}
+
+/// Rendered like [`KpMaintenanceDecision`]: slots as handles, coordinate and
+/// relay lists as bucketed counts (Rule 15).
+impl std::fmt::Debug for KpSlotRetirement {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Defer => f.write_str("Defer"),
+            Self::Complete => f.write_str("Complete"),
+            Self::Adopt {
+                d,
+                orphans,
+                targets,
+            } => f
+                .debug_struct("Adopt")
+                .field("d", &slot(d))
+                .field("orphans", &bucket(orphans.len()))
+                .field("targets", &bucket(targets.len()))
+                .finish(),
+            Self::Repoint { orphans, targets } => f
+                .debug_struct("Repoint")
+                .field("orphans", &bucket(orphans.len()))
+                .field("targets", &bucket(targets.len()))
+                .finish(),
+            Self::Retract { orphans, targets } => f
+                .debug_struct("Retract")
+                .field("orphans", &bucket(orphans.len()))
+                .field("targets", &bucket(targets.len()))
+                .finish(),
+        }
+    }
 }
 
 /// Finds the binding-shaped slot that ALREADY carries `tracked_kp_bytes`.
@@ -2469,6 +2541,84 @@ mod tests {
             "KpMaintenanceEvents",
             &["secret-own-relay.example.com", stable, &event_id]
         );
+    }
+
+    const CANARY_RELAY: &str = "wss://canary-7f3a.example/x";
+    const CANARY_HOST: &str = "canary-7f3a.example";
+
+    #[test]
+    fn kp_maintenance_decision_debug_redacts_slots_and_relays() {
+        let d = "7f3a".repeat(16);
+        let targets = vec![CANARY_RELAY.to_owned()];
+        let decisions = [
+            ("SeedD", KpMaintenanceDecision::SeedD { d: d.clone() }),
+            (
+                "Republish",
+                KpMaintenanceDecision::Republish {
+                    existing_d: Some(d.clone()),
+                    targets: targets.clone(),
+                },
+            ),
+            (
+                "Replace",
+                KpMaintenanceDecision::Replace {
+                    existing_d: d.clone(),
+                    targets: targets.clone(),
+                },
+            ),
+            (
+                "Rotate",
+                KpMaintenanceDecision::Rotate {
+                    existing_d: d.clone(),
+                    targets,
+                    lifetime_unreadable: false,
+                },
+            ),
+        ];
+        for (variant, decision) in decisions {
+            assert!(format!("{decision:?}").contains("key_package#"));
+            crate::assert_debug_redacted!(
+                decision,
+                "KpMaintenanceDecision",
+                marker = variant,
+                &[&d, CANARY_RELAY, CANARY_HOST]
+            );
+        }
+    }
+
+    #[test]
+    fn kp_slot_retirement_debug_redacts_slots_coordinates_and_relays() {
+        let d = "7f3a".repeat(16);
+        let orphan = "c0ffee".repeat(4);
+        let orphans = vec![orphan.clone()];
+        let targets = vec![CANARY_RELAY.to_owned()];
+        let retirements = [
+            (
+                "Adopt",
+                KpSlotRetirement::Adopt {
+                    d: d.clone(),
+                    orphans: orphans.clone(),
+                    targets: targets.clone(),
+                },
+            ),
+            (
+                "Repoint",
+                KpSlotRetirement::Repoint {
+                    orphans: orphans.clone(),
+                    targets: targets.clone(),
+                },
+            ),
+            ("Retract", KpSlotRetirement::Retract { orphans, targets }),
+        ];
+        for (variant, retirement) in retirements {
+            assert!(format!("{retirement:?}").contains("targets: \"1\""));
+            crate::assert_debug_redacted!(
+                retirement,
+                "KpSlotRetirement",
+                marker = variant,
+                &[&d, &orphan, CANARY_RELAY, CANARY_HOST]
+            );
+        }
     }
 
     // ── Malformed-slot retirement ────────────────────────────────────────────

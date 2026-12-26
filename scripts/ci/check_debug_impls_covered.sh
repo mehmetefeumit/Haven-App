@@ -15,13 +15,18 @@
 # field and `#[error(transparent)]` renders the inner error, so both are
 # subjects; an all-constant `#[error("…")]` renders nothing of the value. A
 # derived `Debug` is a subject when the type holds a field named for an
-# identifier (a pubkey, npub, group, event, subscription or KeyPackage slot id,
-# a relay URL, a name, a coordinate) or of an identifier type (`PublicKey`,
-# `EventId`, `GroupId`, `RelayUrl`, `SubscriptionId`, `Keys`, `Metadata`,
-# `Filter`, or `Event` / `UnsignedEvent` in a type position, since `Event` is
-# also a common variant name): it prints that field whole, so it needs the same
-# proof a hand-written impl does. A type that only nests such a type is not a
-# subject: it prints the nested type's own, proven, rendering.
+# identifier, whatever its type — the name is one of these words or ends in
+# `_` and one: `pubkey`, `npub`, `nsec`, `group_id`, `event_id`, `sub_id`,
+# `subscription_id`, a slot's `d`, `d_tag`, `slot` or `orphan`, a relay's
+# `relay`, `relay_url`, `url`, `target`, `endpoint`, `host` or `hostname`,
+# `name`, `petname`, `latitude`, `longitude`, `geohash` (each but `d`,
+# `latitude` and `longitude` also plural), optionally followed by `_hex` /
+# `_hexes` — or of an identifier type (`PublicKey`, `EventId`, `GroupId`,
+# `RelayUrl`, `SubscriptionId`, `Keys`, `Metadata`, `Filter`, or `Event` /
+# `UnsignedEvent` in a type position, since `Event` is also a common variant
+# name): it prints that field whole, so it needs the same proof a hand-written
+# impl does. A type that only nests such a type is not a subject: it prints the
+# nested type's own, proven, rendering.
 #
 # ## What counts as a proof, per (file, trait, Type)
 #
@@ -214,7 +219,7 @@ readonly THISERROR_AWK
 # and a literal or comment must not make a subject.
 read -r -d '' DERIVE_AWK <<'AWK' || true
 BEGIN {
-  FIELD_RE = "(^|[^A-Za-z0-9_])([a-z0-9_]*_)?(pubkeys?|npubs?|nsecs?|group_ids?|event_ids?|sub_ids?|subscription_ids?|d_tags?|relays?|relay_urls?|urls?|endpoints?|petnames?|display_names?|latitude|longitude|geohash(es)?)(_hex(es)?)?[ \t\n]*:([^:]|$)"
+  FIELD_RE = "(^|[^A-Za-z0-9_])([a-z0-9_]*_)?(pubkeys?|npubs?|nsecs?|group_ids?|event_ids?|sub_ids?|subscription_ids?|d|d_tags?|slots?|orphans?|relays?|relay_urls?|urls?|targets?|endpoints?|hosts?|hostnames?|names?|petnames?|latitude|longitude|geohash(es)?)(_hex(es)?)?[ \t\n]*:([^:]|$)"
   TYPE_RE = "(^|[^A-Za-z0-9_])(PublicKey|EventId|GroupId|RelayUrl|SubscriptionId|Keys|Metadata|Filter)([^A-Za-z0-9_]|$)"
   EVT_RE = "[:<(&][ \t\n]*(nostr::)?(Event|UnsignedEvent)([^A-Za-z0-9_]|$)"
 }
@@ -429,7 +434,7 @@ check_impls() { # check_impls <root> <allowlist> <floor>
 # ---------------------------------------------------------------------------
 # Self-test — hermetic fixture trees, no repo state.
 # ---------------------------------------------------------------------------
-readonly DECLARED_CASES=44
+readonly DECLARED_CASES=54
 
 self_test() {
   local tmp fails=0 checked=0
@@ -622,6 +627,57 @@ pub struct Outcome {
 pub enum Class {
     Circle,
     Event,
+}
+'
+
+  # A slot or a relay often hides behind a generic field name.
+  _enum_case "a slot named d makes the enum a subject" $'1\tDebug\tDecision' \
+'#[derive(Debug, Clone)]
+pub enum Decision {
+    NoOp,
+    SeedD { d: String },
+}
+'
+  _enum_case "a field ending in _d is a subject" $'1\tDebug\tTracked' \
+'#[derive(Debug)]
+pub struct Tracked { existing_d: Option<String> }
+'
+  _enum_case "a slots field is a subject" $'1\tDebug\tSlots' \
+'#[derive(Debug)]
+pub struct Slots { slots: Vec<String> }
+'
+  _enum_case "an orphans field is a subject" $'1\tDebug\tScrub' \
+'#[derive(Debug)]
+pub struct Scrub { orphans: Vec<String> }
+'
+  _enum_case "a targets field is a subject" $'1\tDebug\tHeal' \
+'#[derive(Debug)]
+pub enum Heal { Republish { targets: Vec<String> } }
+'
+  _enum_case "a host field is a subject" $'1\tDebug\tDial' \
+'#[derive(Debug)]
+pub struct Dial { pub host: String, port: u16 }
+'
+  _enum_case "a hostname field is a subject" $'1\tDebug\tBlossom' \
+'#[derive(Debug)]
+pub struct Blossom { hostname: String }
+'
+  _enum_case "a bare name field is a subject" $'1\tDebug\tGroup' \
+'#[derive(Debug)]
+pub struct Group { pub name: String }
+'
+  _enum_case "a field ending in _name is a subject" $'1\tDebug\tCircle' \
+'#[derive(Debug)]
+pub struct Circle { circle_name: String }
+'
+  _enum_case "a field merely containing an identifier word is untouched" '' \
+'#[derive(Debug, Clone, Copy)]
+pub struct Tally {
+    d_count: u8,
+    targeted: bool,
+    names_seen_bucket: u8,
+    hostless: bool,
+    renamed: bool,
 }
 '
 
