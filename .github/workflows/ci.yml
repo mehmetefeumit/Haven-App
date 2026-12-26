@@ -292,26 +292,15 @@ jobs:
     needs: [rust, gradle-deps, relay-image]
     uses: ./.github/workflows/e2e-real-gps.yml
 
-  # Runtime proof that a +/-6h device wall-clock jump does not silently kill
-  # location sharing (backlog B8). Three subsystems ride the device clock with
-  # no external reference: the kind-445 `created_at`, the 228 s NIP-40 TTL
-  # derived from it, and the `since` cursor catch-up re-derives from a peer's
-  # `created_at`. The hermetic relay is the one clock in the lane that does not
-  # move, which is what makes the asymmetry — and therefore the assertion —
-  # real rather than self-consistent.
-  e2e-clock-skew:
-    name: E2E Clock Skew (Android)
-    needs: [rust, gradle-deps, relay-image]
-    uses: ./.github/workflows/e2e-clock-skew.yml
-
   # The manifest-driven Android lanes (docs/CI_RESTRUCTURE_PLAN.md Appendix
   # A): a lane is a row of tooling/e2e/lanes.json, its APKs are built once per
   # run in android-build.yml, and it runs as one leg of e2e-android-lanes.yml
   # through tooling/e2e/ci/lane.sh, scanning with the binary the rust core
   # group's logscan-tooling job tested. While phase 4 migrates, each lane runs
-  # here BESIDE its old workflow (clock-skew beside e2e-clock-skew above), and
-  # the old one is deleted only after five green main runs side by side and a
-  # red drill. `lane-plan` validates the manifest and derives every cap.
+  # here BESIDE its old workflow, and the old one is deleted only after five
+  # green main runs side by side and a red drill (clock-skew's is gone,
+  # docs/CI_RESTRUCTURE_PLAN.md §8.4). `lane-plan` validates the manifest and
+  # derives every cap.
   lane-plan:
     name: Plan the Android lanes
     runs-on: ubuntu-latest
@@ -541,7 +530,6 @@ jobs:
       - e2e-android-resume
       - e2e-fgs-publish
       - e2e-real-gps
-      - e2e-clock-skew
       - lane-plan
       - android-build
       - e2e-android-lanes
