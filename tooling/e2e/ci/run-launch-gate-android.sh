@@ -116,11 +116,19 @@
 #      nothing), gave no answer while the gallery was seeded, or
 #      never attached its shared storage, or another process's "isn't
 #      responding" or "keeps stopping" dialog held the picker's or uCrop's
-#      focus, or held focus when one of Haven's screens' windows closed —
-#      nothing about the app is known
-#   4  the upgrade source is unusable: the previous release itself failed
-#      before the candidate was installed (yank it in
-#      scripts/ci/launch_gate_yanked_releases.txt)
+#      focus, held focus when one of Haven's screens' windows closed or after
+#      a launch `am start -W` did not report ok, or adb did not answer the
+#      process read after such a launch or a leg's closing read of the crash
+#      evidence — nothing about the app is known
+#   4  the upgrade source: the previous release itself failed before the
+#      candidate was installed. With crash evidence of it, yank it in
+#      scripts/ci/launch_gate_yanked_releases.txt; without, the cause is
+#      unproven, and this run alone is no reason to yank it
+#
+# `Status: ok` from `am start -W` is the only proof that a launch drew a frame.
+# Anything else ends the run red, never retried, after one read each of the
+# process, its activity events, the screen and the input focus, which say how
+# far the launch got and never excuse it.
 #
 # One `::error::` line names the leg, the state reached, the last observation
 # (visible keys, foreground package, EditText count), the evidence since the
@@ -414,12 +422,67 @@ alive() {
 
 clear_logs() { dev logcat -b all -c >/dev/null 2>&1 || true; }
 
-launch_app() {
-  local out rc=0 start spent
+# launch_failed <arb> <what-am-did> — `am start -W` did not report ok: say how
+# far the launch got, in fixed words, and end the run. CI job 160567173976 made
+# no such read, so nothing told a broken app from a struggling device.
+launch_failed() {
+  local arb="$1" did="$2" pid app events furthest words
+  # `|| echo none`, because adb's own failure and pidof's "not running" are
+  # both rc 1.
+  pid="$(timeout "${ADB_SECS}" adb -s "${DEVICE}" shell "pidof ${PKG} || echo none" 2>/dev/null | tr -d '\r')" || pid=''
+  case "${pid}" in
+    none) app='not running' ;;
+    [0-9]*) app='running'; pid="${pid%% *}" ;;
+    *) app='unread (adb gave no answer)'; pid='' ;;
+  esac
+  # Only what follows this process's own start: the buffer may still hold an
+  # earlier launch's events. The wm_ names were checked on API 34 only, so an
+  # event not found is reported and decides nothing.
+  if ! events="$(timeout "${ADB_SECS}" adb -s "${DEVICE}" logcat -d -b events 2>/dev/null | tr -d '\r')"; then
+    furthest='unread (adb gave no answer)'
+  elif [[ -z "${pid}" || "${pid}" == none ]]; then
+    furthest='unknown (no process to match them to)'
+  else
+    furthest="$(awk -v start="[0,${pid}," -v pkg="${PKG}" '
+      / am_proc_start *: / && index($0, start) { on = 1; far = "none seen"; next }
+      !on || !index($0, pkg) || !index($0, ".MainActivity") { next }
+      / wm_restart_activity *: / && at < 1 { at = 1; far = "wm_restart_activity" }
+      / wm_on_resume_called *: / && at < 2 { at = 2; far = "wm_on_resume_called" }
+      / wm_activity_launch_time *: / { at = 3; far = "wm_activity_launch_time" }
+      END { print (on ? far : "unknown (the start of its process was not seen)") }
+    ' <<<"${events}")"
+  fi
+  observe "${arb}" || true
+  pp_focused "${DEVICE}" "${PRIV}"
+  words="no proof that the app came up: ${did}; its process: ${app}; its furthest activity event: ${furthest}; input focus $(_pp_focus_words "${PP_FOCUSED}")"
+  [[ -n "${pid}" ]] \
+    || verdict 3 "${words}. Without an answer about the process nothing about Haven is known; re-run"
+  case "${PP_FOCUSED}" in
+    window:not-responding-ours|window:app-error-ours) ;;
+    window:not-responding-*|window:app-error-*)
+      verdict 3 "${words}. The device is struggling, which says nothing about Haven; re-run" ;;
+  esac
+  verdict '' "${words}"
+}
+
+launch_app() { # <arb>
+  local arb="$1" out rc=0 start spent did
   STATE='launch'
+  # Before `am start`, or a launch that never answers is reported with the
+  # screens of the one before it.
+  mark_action 'the launch'
   out="$(timeout "${LAUNCH_SECS}" adb -s "${DEVICE}" shell am start -W -n "${ACTIVITY}" 2>&1 | tr -d '\r')" || rc=$?
   if ! grep -qx 'Status: ok' <<<"${out}"; then
-    verdict '' "am start -W did not report 'Status: ok' within ${LAUNCH_SECS} s (rc ${rc})"
+    if grep -qx 'Status: timeout' <<<"${out}"; then
+      did="am start -W answered 'Status: timeout'"
+    elif grep -q '^Error' <<<"${out}"; then
+      did='am start -W answered with an error'
+    elif (( rc == 124 )); then
+      did="am start -W gave no answer within ${LAUNCH_SECS} s"
+    else
+      did="am start -W ended without a known status (rc ${rc})"
+    fi
+    launch_failed "${arb}" "${did}"
   fi
   start="$(date +%s)"
   while spent=$(( $(date +%s) - start )); (( spent < PROCESS_SECS )); do
@@ -427,7 +490,6 @@ launch_app() {
       if [[ -z "${APP_PID}" ]]; then
         verdict 1 "am start -W reported ok but no ${PKG} process is running"
       fi
-      mark_action 'the launch'
       say "${LEG}: launched cold"
       return 0
     fi
@@ -455,9 +517,12 @@ installed_version_code() {
 
 # check_no_crash — the leg-end proof that nothing died behind the screen.
 check_no_crash() {
-  if crash_evidence; then
-    verdict '' "crash evidence for ${PKG} at the end of the leg"
-  fi
+  local rc=0
+  crash_evidence || rc=$?
+  case "${rc}" in
+    0) verdict '' "crash evidence for ${PKG} at the end of the leg" ;;
+    2) verdict 3 "adb did not answer the read of the crash evidence at the end of the leg, so whether Haven crashed is unknown; re-run" ;;
+  esac
 }
 
 check_no_plant() {
@@ -472,12 +537,14 @@ check_no_plant() {
 }
 
 # crash_evidence — 0 when the device holds evidence that the app crashed or
-# stopped responding. Read into memory only; never written raw.
+# stopped responding, 1 when both buffers were read and hold none, 2 when one
+# was not read and the other holds none. Read into memory only; never written
+# raw.
 CRASH_TEXT=''
 crash_evidence() {
-  local crash events
-  crash="$(timeout "${ADB_SECS}" adb -s "${DEVICE}" logcat -d -b crash 2>/dev/null | tr -d '\r' || true)"
-  events="$(timeout "${ADB_SECS}" adb -s "${DEVICE}" logcat -d -b events 2>/dev/null | tr -d '\r' || true)"
+  local crash events none=1
+  crash="$(timeout "${ADB_SECS}" adb -s "${DEVICE}" logcat -d -b crash 2>/dev/null | tr -d '\r')" || none=2
+  events="$(timeout "${ADB_SECS}" adb -s "${DEVICE}" logcat -d -b events 2>/dev/null | tr -d '\r')" || none=2
   CRASH_TEXT=''
   if grep -qE "Process: ${PKG//./\\.}(,|$)|>>> ${PKG//./\\.} <<<" <<<"${crash}"; then
     CRASH_TEXT="${crash}"
@@ -487,7 +554,7 @@ crash_evidence() {
     CRASH_TEXT="$(grep -E "am_(crash|anr)" <<<"${events}")"
     return 0
   fi
-  return 1
+  return "${none}"
 }
 
 # crash_summary — stdin a crash text, stdout the lines that say what died:
@@ -948,7 +1015,7 @@ photo_at_map() {
   OBS_KEYSET="${ALL_KEYS}"
   say "${LEG}: restarting cold to check the photo was kept"
   stop_app
-  launch_app
+  launch_app "${arb}"
   expect_reopened "${arb}" "${name_file}"
   expect_photo_kept "${arb}"
   PHOTO_AT_MAP_DONE=1
@@ -966,7 +1033,7 @@ leg_fresh() {
   fi
   dev shell pm grant "${PKG}" android.permission.POST_NOTIFICATIONS >/dev/null 2>&1 || true
   clear_logs
-  launch_app
+  launch_app "${cand}/app_en.arb"
   onboarding_photo "${cand}/app_en.arb"
   journey "${cand}/app_en.arb" "${PRIV}/name.fresh"
   settle_watch "${cand}/app_en.arb"
@@ -974,7 +1041,7 @@ leg_fresh() {
   say "fresh: onboarded to ${TERMINAL}; restarting cold"
   local before="${APP_PID}"
   stop_app
-  launch_app
+  launch_app "${cand}/app_en.arb"
   if [[ "${APP_PID}" == "${before}" ]]; then
     verdict 1 "the restart reused the old process"
   fi
@@ -999,7 +1066,7 @@ leg_upgrade() {
   dev shell pm grant "${PKG}" android.permission.ACCESS_FINE_LOCATION >/dev/null 2>&1 || true
   dev shell pm grant "${PKG}" android.permission.ACCESS_COARSE_LOCATION >/dev/null 2>&1 || true
   clear_logs
-  launch_app
+  launch_app "${src}/app_en.arb"
   journey "${src}/app_en.arb" "${name}"
   check_no_crash
   vc="$(installed_version_code)"
@@ -1019,7 +1086,7 @@ leg_upgrade() {
   if [[ "${vc}" != "$(cat "${cand}/version_code")" ]]; then
     verdict 1 "after the upgrade the device reports versionCode '${vc}', not the candidate's $(cat "${cand}/version_code")"
   fi
-  launch_app
+  launch_app "${cand}/app_en.arb"
   expect_reopened "${cand}/app_en.arb" "${name}"
   if [[ "${TERMINAL}" == MAP && -z "${PHOTO_AT_MAP_DONE}" ]]; then
     photo_at_map "${cand}/app_en.arb" "${name}"
@@ -1140,7 +1207,7 @@ gallery() {
 # The EXIT trap: classify, write, gate, then — only then — echo.
 # ---------------------------------------------------------------------------
 finish() {
-  local rc=$? cls gate_rc=0 cause='' ev
+  local rc=$? cls gate_rc=0 cause='' ev crash=1
   local -a decls=()
   local f
   if [[ -z "${VERDICT_MSG}" ]]; then
@@ -1148,7 +1215,14 @@ finish() {
     VERDICT_MSG="the runner stopped unexpectedly (rc ${rc}) at state ${STATE}"
   fi
   rm -f "${CRASH_SUMMARY}"
-  if [[ "${VERDICT_RC}" != 0 && "${VERDICT_RC}" != 2 ]] && crash_evidence; then
+  if [[ "${VERDICT_RC}" != 0 && "${VERDICT_RC}" != 2 ]]; then
+    crash=0
+    crash_evidence || crash=$?
+  fi
+  if (( crash == 2 )); then
+    VERDICT_MSG+='; the crash evidence was not read, so a crash is not ruled out'
+  fi
+  if (( crash == 0 )); then
     crash_summary <<<"${CRASH_TEXT}" > "${CRASH_SUMMARY}"
     VERDICT_MSG="the app crashed (${VERDICT_MSG})"
     VERDICT_RC=1
@@ -1165,7 +1239,11 @@ finish() {
   fi
   case "${VERDICT_RC}" in
     0) cls='pass' ;; 1) cls='product' ;; 2) cls='usage' ;; 3) cls='infrastructure' ;;
-    4) cls='upgrade source unusable — yank it in scripts/ci/launch_gate_yanked_releases.txt' ;;
+    4) if (( crash == 0 )); then
+        cls='upgrade source unusable — yank it in scripts/ci/launch_gate_yanked_releases.txt'
+      else
+        cls='upgrade source failed, cause unproven — do not yank it on this run alone'
+      fi ;;
   esac
   ev="$(evidence)"
   {
@@ -1214,7 +1292,7 @@ finish() {
 # deadline is a count of device calls and every verdict comes from what the
 # stub shows, never from how fast this machine runs it.
 # ---------------------------------------------------------------------------
-readonly SELF_TEST_FIXTURES=160
+readonly SELF_TEST_FIXTURES=190
 readonly ST_NAME='Quiet Wanderer Fixture'
 # What a picker thumbnail's description says in the stub: a date, which no
 # transcript or summary may carry.
@@ -1303,6 +1381,8 @@ focus_dump() {
   echo 'Input Dispatcher State:'
   if [[ -f "${S}/boot_dialog" ]]; then
     printf "  FocusedWindows:\n    displayId=0, name='5a1 %s'\n" "${STUB_BOOT_DIALOG}"
+  elif [[ -f "${S}/undrawn" && -n "${STUB_LAUNCH_FOCUS:-}" ]]; then
+    printf "  FocusedWindows:\n    displayId=0, name='5a1 %s'\n" "${STUB_LAUNCH_FOCUS}"
   elif [[ -n "${STUB_FOREIGN:-}" && -n "${STUB_FOREIGN_FOCUS:-}" && "$(get screen)" == "${STUB_FOREIGN_ON:-create}" ]]; then
     printf "  FocusedWindows:\n    displayId=0, name='5a1 %s'\n" "${STUB_FOREIGN_FOCUS}"
   elif [[ "${f}" == none && -n "${STUB_FOCUS_WINDOW:-}" ]]; then printf "  FocusedWindows:\n    displayId=0, name='5a1 %s'\n" "${STUB_FOCUS_WINDOW}"
@@ -1400,6 +1480,31 @@ screen_xml() { # <screen> [<outgoing screen still in the tree>]
   fi
   printf '</hierarchy>'
 }
+# wm_event <tag> <fields> — the activity manager's, as plain `logcat` prints it.
+wm_event() { echo "11-14 12:00:00.500   500   600 I $1: [$2]" >> "${S}/events.log"; }
+# process_up — a new process of the app's, its activity resumed.
+process_up() {
+  put pid $(( $(get pidseq) + 1 )); put pidseq "$(get pid)"
+  wm_event am_proc_start "0,$(get pid),10190,${PKG},next-top-activity,{${PKG}/${PKG}.MainActivity}"
+  wm_event wm_restart_activity "0,77,42,${PKG}/.MainActivity"
+  wm_event wm_on_resume_called "77,${PKG}.MainActivity,RESUME_ACTIVITY"
+}
+# failed_launch — launch number STUB_LAUNCH_AT as STUB_LAUNCH says it went:
+# hang (the process is up, nothing is drawn, `am` never answers), timeout (the
+# same, but `am` says so), error (no process), lost (the app is up and drawn;
+# only the answer is missing). `timeout`'s own rc 124 stands for "no answer",
+# so no fixture waits out the real bound.
+failed_launch() {
+  case "${STUB_LAUNCH}" in
+    lost) launch > /dev/null; exit 124 ;;
+    error) touch "${S}/undrawn"
+      printf 'Starting: Intent { cmp=%s/.MainActivity }\nError type 3\nError: stub-device-says-%s\n' "${PKG}" "${PKG}"; exit 1 ;;
+  esac
+  touch "${S}/undrawn"
+  if [[ "$(flow)" == crash-at-start ]]; then launch > /dev/null; else process_up; fi
+  [[ "${STUB_LAUNCH}" != timeout ]] || { printf 'Status: timeout\nLaunchState: UNKNOWN (-1)\nComplete\n'; exit 0; }
+  exit 124
+}
 launch() {
   local f; f="$(flow)"
   put dumps 0
@@ -1413,7 +1518,8 @@ launch() {
     } >> "${S}/crash.log"
     rm -f "${S}/pid"
   else
-    put pid $(( $(get pidseq) + 1 )); put pidseq "$(get pid)"
+    process_up
+    wm_event wm_activity_launch_time "0,77,${PKG}/.MainActivity,812"
     rm -f "${S}/leaving" "${S}/onb_photo" "${S}/refused" "${S}/applying" "${S}/bounce"
     [[ -z "${STUB_PHOTO_LOST:-}" ]] || rm -f "${S}/data/photo"
     # Declining the foreground disclosure is asked again on every launch;
@@ -1430,7 +1536,7 @@ launch() {
 dump() {
   local n scr
   n=$(( $(get dumps) + 1 )); put dumps "${n}"
-  [[ -n "$(get pid)" ]] || return 0
+  [[ -n "$(get pid)" && ! -f "${S}/undrawn" ]] || return 0
   # STUB_DUMP_EMPTY_AFTER_TAP: uiautomator brings back nothing once a tap was
   # sent, though adb answers — what a Haven no longer answering accessibility
   # queries gives.
@@ -1603,6 +1709,9 @@ case "${1:-}" in
     cp "${apk}" "${S}/apk.$(get pidseq).$RANDOM"; put installed "${apk}"
     echo "Performing Streamed Install"; echo "Success"; exit 0 ;;
   logcat)
+    # STUB_CRASH_UNREAD_FROM=<n>: adb fails the crash buffer's read from
+    # launch number n on.
+    if [[ "$*" == *' crash' && -n "${STUB_CRASH_UNREAD_FROM:-}" ]] && (( $(get launches) >= STUB_CRASH_UNREAD_FROM )); then exit 1; fi
     case "$*" in
       "logcat -b all -c") : > "${S}/crash.log"; : > "${S}/events.log" ;;
       "logcat -d -b crash") cat "${S}/crash.log" ;;
@@ -1655,7 +1764,12 @@ case "${cmd}" in
     [[ -f "${S}/airplane" ]] && echo "Active default network: none" || echo "Active default network: 100" ;;
   "am start -W -n ${PKG}/.MainActivity")
     if [[ -n "${STUB_OFFLINE_AT_LAUNCH:-}" && -f "${S}/data/intro_seen" ]]; then touch "${S}/offline"; exit 1; fi
+    put launches $(( $(get launches) + 1 ))
+    if [[ -n "${STUB_LAUNCH:-}" ]] && (( $(get launches) == ${STUB_LAUNCH_AT:-1} )); then failed_launch; fi
     launch ;;
+  # The read after a launch that did not come up; STUB_PID_SILENT: unanswered.
+  "pidof ${PKG} || echo none") [[ -z "${STUB_PID_SILENT:-}" ]] || exit 255
+    if [[ -n "$(get pid)" ]]; then get pid; else echo none; fi ;;
   "pidof ${PKG}")
     # Every other read is one adb cannot answer (its own rc 255).
     put pidof_reads $(( $(get pidof_reads) + 1 ))
@@ -1870,6 +1984,44 @@ print(json.dumps({k[0]: "Get Started", k[1]: "Create My Identity", k[2]: "Not no
   else echo "  PASS …and neither summary reaches the transcript"; fi
   # (19) The previous release crashing is the upgrade source, not the candidate.
   _scenario "a previous release that crashes is rc 4 (upgrade source unusable)" 4 setup-held crash-at-start
+  _has "…and with crash evidence of it the advice is to yank it" "upgrade source unusable — yank it in scripts/ci/launch_gate_yanked_releases.txt (rc 4)"
+  _scenario "a previous release that crashes while \`am\` gives no answer is rc 4" 4 setup-held crash-at-start STUB_LAUNCH=hang STUB_LAUNCH_AT=3
+  _has "…still with the advice to yank it" "upgrade source unusable — yank it in scripts/ci/launch_gate_yanked_releases.txt (rc 4)"
+  # CI job 160567173976, API 34: `am start -W` never answered the previous
+  # release's first launch, and the verdict showed the fresh leg's last screen
+  # as this launch's and advised yanking a release nothing had been seen of.
+  _scenario "a previous release whose launch never answers is rc 4" 4 setup-held map STUB_LAUNCH=hang STUB_LAUNCH_AT=3
+  _has "…with the cause unproven" "upgrade source failed, cause unproven — do not yank it on this run alone (rc 4)"
+  _lacks "…and never the advice to yank it" "yank it in"
+  _has "…no screen of an earlier launch counted as this one's" "evidence: since the launch: 0 dump(s) read, 1 failed (1 the dump is empty); the last observation is stale: no dump has succeeded since"
+  _lacks "…nor called fresh" "fresh, taken after it"
+  _has "…and how far the launch got, in fixed words" "reason: no proof that the app came up: am start -W gave no answer within 60 s; its process: running; its furthest activity event: wm_on_resume_called; input focus on com.oblivioustech.haven/com.oblivioustech.haven.MainActivity"
+  _scenario "a previous release whose crash evidence cannot be read is rc 4" 4 setup-held map STUB_LAUNCH=hang STUB_LAUNCH_AT=3 STUB_CRASH_UNREAD_FROM=3
+  _has "…with the unread evidence said" "the crash evidence was not read, so a crash is not ruled out"
+  _lacks "…and no advice to yank it" "yank it in"
+  # The candidate's launches: only `Status: ok` passes one, whatever else is
+  # seen of the app.
+  _scenario "a candidate whose first launch never answers is a product failure" 1 setup-held map STUB_LAUNCH=hang STUB_LAUNCH_AT=1
+  _scenario "a candidate whose cold restart never answers is a product failure" 1 setup-held map STUB_LAUNCH=hang STUB_LAUNCH_AT=2
+  _has "…its evidence never the first launch's, whose frame the events buffer still holds" "its furthest activity event: wm_on_resume_called"
+  _scenario "a candidate whose launch after the upgrade never answers is a product failure" 1 setup-held map STUB_LAUNCH=hang STUB_LAUNCH_AT=4
+  _scenario "a launch \`am\` answers with 'Status: timeout' is a product failure" 1 setup-held map STUB_LAUNCH=timeout
+  _has "…named as such" "am start -W answered 'Status: timeout'; its process: running"
+  _scenario "a launch \`am\` answers with an error is a product failure" 1 setup-held map STUB_LAUNCH=error
+  _has "…named in fixed words, the events not guessed at without a process" "am start -W answered with an error; its process: not running; its furthest activity event: unknown (no process to match them to)"
+  _lacks "…and what the device said is not echoed" "stub-device-says-"
+  _scenario "a launch that drew its first frame without \`am\` answering is still red" 1 setup-held map STUB_LAUNCH=lost
+  _has "…with the frame named" "its process: running; its furthest activity event: wm_activity_launch_time"
+  _scenario "Haven's own \"isn't responding\" dialog after a launch without an answer is a product failure" 1 setup-held map \
+    STUB_LAUNCH=hang "STUB_LAUNCH_FOCUS=Application Not Responding: com.oblivioustech.haven"
+  _scenario "another app's \"isn't responding\" dialog after a launch without an answer is infrastructure" 3 setup-held map \
+    STUB_LAUNCH=hang "STUB_LAUNCH_FOCUS=Application Not Responding: com.google.android.apps.nexuslauncher"
+  _has "…named as such" "input focus on another app's \"isn't responding\" dialog. The device is struggling, which says nothing about Haven; re-run"
+  _scenario "a process read adb does not answer after a launch without an answer is infrastructure" 3 setup-held map STUB_LAUNCH=hang STUB_PID_SILENT=1
+  _has "…named as such" "its process: unread (adb gave no answer)"
+  # A leg passes only on crash evidence that was read.
+  _scenario "a leg whose crash evidence cannot be read is infrastructure, never a pass" 3 setup-held map STUB_CRASH_UNREAD_FROM=1
+  _has "…named as such" "adb did not answer the read of the crash evidence at the end of the leg"
   # (20) A process replaced mid-journey.
   _scenario "a pid change mid-journey is a product failure" 1 setup-held map STUB_PID_FLIP=1
   # (21) A pid read adb cannot answer is polled past, never read as a death.

@@ -601,6 +601,13 @@ install */lib:install_fresh#1 charge @
 upgrade-install */lib:install_app#1 charge @
 launch */launch_app#*/timeout:LAUNCH_SECS#1 charge LAUNCH_SECS
 launch-pid */launch_app#*/pid_now#1/timeout:ADB_SECS#1 charge PROCESS_SECS + ADB_SECS
+# The reads after a launch `am start -W` did not report ok (the process, its
+# events, one dump, the input focus): they end in a verdict, and every launch
+# is otherwise followed by a longer window that is charged here and then never
+# runs (onb-photo, journey or reopen).
+launch-failed */launch_failed#1/timeout:ADB_SECS#* excluded a failed launch ends the run right after its reads, so the longer window charged after every launch is never spent
+launch-failed-dump */launch_failed#1/observe#1/timeout:DUMP_SECS#1 excluded a failed launch ends the run right after its reads, so the longer window charged after every launch is never spent
+launch-failed-focus */launch_failed#1/lib:pp_focused#1 excluded a failed launch ends the run right after its reads, so the longer window charged after every launch is never spent
 journey */journey#1/observe#1/timeout:DUMP_SECS#1 charge JOURNEY_SECS + DUMP_SECS + ADB_SECS
 journey-alive */journey#1/alive#1/pid_now#1/timeout:ADB_SECS#1 within journey each pass's pid read is in the journey's charge
 reopen */expect_reopened#1/observe#1/timeout:DUMP_SECS#1 charge REOPEN_SECS + DUMP_SECS + ADB_SECS
