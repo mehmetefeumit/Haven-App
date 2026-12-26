@@ -1902,7 +1902,31 @@ EOF2
   echo "run-launch-gate-ios.sh --self-test: all ${ran} fixtures passed"
 }
 
+# DRILL, never merge: on a healthy simulator, with the gate's own block up, the
+# launch run_test makes must succeed inside its bound, and process_state must
+# read a live simulator process through macOS's ps.
+drill_settings() { # <udid>
+  local pid rc=0 from
+  UDID="$1"
+  mkdir -p "${OUT_DIR}"
+  : >"${SUMMARY_LOG}"
+  WORK="$(mktemp -d)"
+  trap release_egress EXIT
+  block_egress || { echo "::error::drill: ${GATE_REASON}" >&2; return 1; }
+  from="${SECONDS}"
+  run_bounded "${DIAG_SECS}" "${DIAG_GRACE_SECS}" "${WORK}/out" xcrun simctl launch "${UDID}" com.apple.Preferences || rc=$?
+  echo "drill: the launch of Settings ended ${rc} after $(( SECONDS - from )) s, its bound ${DIAG_SECS} s"
+  (( rc == 0 )) || { echo "::error::drill: a healthy simulator did not launch Settings" >&2; return 1; }
+  egress_still_blocked || { echo "::error::drill: ${GATE_REASON}" >&2; return 1; }
+  pid="$(sed -n 's/^com\.apple\.Preferences: \([0-9][0-9]*\)$/\1/p' "${WORK}/out")"
+  process_state drill "${pid}"
+  cat "${SUMMARY_LOG}"
+  grep -qE "process was running, under a minute old, and had used some CPU time$" "${SUMMARY_LOG}" \
+    || { echo "::error::drill: the state of a process just launched was not read" >&2; return 1; }
+}
+
 case "${1:-}" in
+  --drill-settings) drill_settings "$2" ;;
   --self-test) run_self_test ;;
   --release-egress) release_egress ;;
   *) main "$@" ;;

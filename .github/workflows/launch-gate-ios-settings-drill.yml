@@ -1,0 +1,35 @@
+# DRILL, never merge: can the simulator of the iOS launch gate's image launch its
+# own Settings inside the gate's bound while the gate's egress block is up?
+name: Settings launch drill (iOS)
+
+on:
+  push:
+    branches: ['claude/bold-goodall-39gpif-settings-drill-*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  settings:
+    runs-on: xcode-27
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: maxim-lobanov/setup-xcode@ed7a3b1fda3918c0306d1b724322adc0b8cc0a90 # v1.7.0
+        with:
+          xcode-version: latest-stable
+      - name: Boot iOS simulator
+        id: sim
+        timeout-minutes: 15
+        run: bash tooling/e2e/ci/boot-ios-sim.sh "iPhone 17"
+      - name: Launch Settings under the block
+        timeout-minutes: 5
+        run: bash tooling/e2e/ci/run-launch-gate-ios.sh --drill-settings "${{ steps.sim.outputs.udid }}"
+      - name: Release the egress block
+        if: always()
+        timeout-minutes: 5
+        run: bash tooling/e2e/ci/run-launch-gate-ios.sh --release-egress
