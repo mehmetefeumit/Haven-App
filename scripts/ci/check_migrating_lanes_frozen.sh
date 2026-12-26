@@ -37,12 +37,12 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 readonly FROZEN="
 background-catchup .github/workflows/e2e-background-catchup.yml 9442d294490460c4abab1c3ac706efe621a49f13ce83ef370f5cfdac4b88c21a
 clock-skew .github/workflows/e2e-clock-skew.yml retired
-fgs-publish .github/workflows/e2e-fgs-publish.yml 4c521fec5c7fde3a3aef94059cda1f488c13001a74fbd12cf9318c957a78a815
+fgs-publish .github/workflows/e2e-fgs-publish.yml 16d69aaf1ba3806922dd24dcada4bb3be3262c7cc0d484c4f8ddf172fb934aee
 kp-rotation .github/workflows/e2e-kp-rotation.yml 1b6d371b4b0a391105ce21eff99da4cb6712a128b5555b6e0d98206b3534852b
 location-provider-toggle .github/workflows/e2e-location-provider-toggle.yml d31f72593104d68d9d89d9a8e162787d99bebc8f3ca534f0681736cc2d117046
 network-reconnect .github/workflows/e2e-network-reconnect.yml 8e2a8b8b2a94a6accb082a0ccc5faaaf46a602b778b2e961e89bf294d1211f3d
-permission-revocation .github/workflows/e2e-permission-revocation.yml 72e4575d4686f12002288cdc52832005750e63afdf1dac42d6a0be207b5b4f0b
-real-gps .github/workflows/e2e-real-gps.yml 16e268944a10c5691bdc47a16442dcfd15f16758de8ef029c62b024e12169ad4
+permission-revocation .github/workflows/e2e-permission-revocation.yml 774de6b02667a09dea95e286e978a6ec4c87182976458fd98d0186eaecb849a3
+real-gps .github/workflows/e2e-real-gps.yml e828ee8ca87911e92bfbc09f372a8b2f0c1bfc2212fb4d6550f1fc083e974c7b
 "
 
 # check <root> <frozen table>
