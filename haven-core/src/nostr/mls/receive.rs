@@ -4776,6 +4776,26 @@ mod tests {
         nothing_of_the_replaced_copy_is_sent(&bob, &copy, &wall).await;
     }
 
+    /// `bob`'s self-update of `group`, whose record stands: `relay` hangs up
+    /// on it, however often it is sent. Unlike a location's, which every open
+    /// deletes, a commit's record outlives an open, for a relay may hold it.
+    async fn a_commit_left_unacknowledged(bob: &Party, relay: &ScriptedRelay, group: &GroupId) {
+        relay.on_publish(|_| crate::relay::scripted_relay::Verdict::HangUp);
+        let mut drive = bob.host.drive().await.expect("a hold");
+        let sent = drive
+            .send(SendIntent::SelfUpdate {
+                group_id: group.clone(),
+            })
+            .await;
+        assert!(matches!(sent, Ok(Ok(_))), "the commit is sent");
+        drop(drive);
+        assert_eq!(
+            records_of(bob, group),
+            1,
+            "premise: the commit's record stands"
+        );
+    }
+
     /// Whether `effects` hand out `group`'s join again.
     fn joins(effects: &AccountDeviceEffects, group: &GroupId) -> bool {
         effects.events.iter().any(
@@ -4797,16 +4817,26 @@ mod tests {
             WelcomeAcceptance::Ingested(_)
         ));
         route(&bob, &group, &[&relay]);
-        a_location_left_unacknowledged(&bob, &relay, &group).await;
+        a_commit_left_unacknowledged(&bob, &relay, &group).await;
         let held = EventId::from_byte_array([0x3f; 32]);
         state.hold_pager_commits(&group, [&held]);
 
         let bob = bob.reopened();
+        assert_eq!(
+            records_of(&bob, &group),
+            1,
+            "premise: the commit's record outlives the open before the repeat"
+        );
         let repeat = accepted(&bob, &state, &wrap).await;
         assert!(
             matches!(&repeat, WelcomeAcceptance::AlreadyJoined { effects, .. }
                 if joins(effects, &group)),
             "premise: the repeat hands the join out again"
+        );
+        assert_eq!(
+            records_of(&bob, &group),
+            1,
+            "a repeat ended a record of the copy already joined"
         );
         let bob = bob.reopened();
         let (_other_relay, other, other_wrap) = bob_invited_at(&alice, &bob, [0x5b; 32]).await;
