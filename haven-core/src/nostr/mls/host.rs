@@ -1900,7 +1900,7 @@ pub mod tests {
     use cgka_traits::ingest::IngestOutcome;
     use cgka_traits::maintenance::{MaintenanceObligation, MaintenancePhase, MaintenanceTrigger};
     use cgka_traits::storage::MaintenanceStorage;
-    use cgka_traits::storage::{OwnCommitBaseline, OwnCommitIntent};
+    use cgka_traits::storage::{OwnCommitBaseline, OwnCommitIntent, QueuedOutboundIntent};
     use cgka_traits::transport::{TransportEnvelope, TransportMessage};
     use cgka_traits::types::MemberId;
     use cgka_traits::{
@@ -1915,6 +1915,7 @@ pub mod tests {
 
     use std::cell::RefCell;
     use std::panic::AssertUnwindSafe;
+    use std::sync::atomic::AtomicUsize;
 
     use futures::FutureExt;
 
@@ -1933,6 +1934,7 @@ pub mod tests {
         set_engine_write_fault_for_test, set_fanout_read_fault_for_test,
         set_table_read_fault_for_test, EngineWrite, StorageConfig,
     };
+    use crate::relay::fanout::{welcome_states, WelcomeState};
     use crate::relay::runtime_transport::{BackgroundSends, CircleRoute, SendsLatch};
     use crate::relay::scripted_relay::{ScriptedRelay, Verdict};
     use crate::relay::RelayManager;
@@ -5246,18 +5248,74 @@ pub mod tests {
     async fn a_queued_rename() -> (Party, Moved, Beside, Party, ScriptedRelay, GroupId, u64) {
         let (moved, beside) = (Moved::new(), Beside::default());
         let alice = Party::open_beside(moved.clocks(), beside.clone());
-        let (bob, relay, group) = a_circle_bob_joined(&alice, Clocks::default()).await;
-        let epoch = epoch_and_roster(&alice, &group).0.expect("the epoch");
-        let commit = a_peer_commit(&bob, &relay, &group).await;
-        assert_eq!(takes_in(&alice, &group, &[commit]).await, 0);
-        let mut drive = alice.host.drive().await.expect("a hold");
-        assert!(matches!(
-            drive.send_host_change(rename(&group)).await,
-            Ok(Ok(_))
-        ));
-        drop(drive);
+        let (bob, relay, group, epoch) = queues(&alice, |group, _| rename(group)).await;
         assert!(queued_change(&alice, &group), "the rename is not queued");
         (alice, moved, beside, bob, relay, group, epoch)
+    }
+
+    /// A circle Alice founded and Bob joined, the change she asks of it
+    /// queued behind Bob's commit, which her convergence window holds: Bob,
+    /// the circle's relay, the circle and its epoch before Bob's commit.
+    async fn queues(
+        alice: &Party,
+        intent: impl FnOnce(&GroupId, &Party) -> SendIntent,
+    ) -> (Party, ScriptedRelay, GroupId, u64) {
+        let (bob, relay, group) = a_circle_bob_joined(alice, Clocks::default()).await;
+        let epoch = epoch_and_roster(alice, &group).0.expect("the epoch");
+        let commit = a_peer_commit(&bob, &relay, &group).await;
+        assert_eq!(takes_in(alice, &group, &[commit]).await, 0);
+        let mut drive = alice.host.drive().await.expect("a hold");
+        let (made, _) = change(&mut drive, &alice.host, intent(&group, &bob))
+            .await
+            .unwrap_or_else(|_| panic!("the change is asked"));
+        drop(drive);
+        assert_eq!(made, Made::Queued);
+        (bob, relay, group, epoch)
+    }
+
+    /// The changes MDK keeps queued for the circle.
+    fn queue(party: &Party, group: &GroupId) -> Vec<QueuedOutboundIntent> {
+        party
+            .host
+            .store()
+            .list_queued_outbound_intents(group)
+            .unwrap_or_else(|_| panic!("the queue is read"))
+    }
+
+    async fn is_stable(party: &Party, group: &GroupId) -> bool {
+        let rt = party.host.reading().await.expect("a runtime");
+        rt.epoch_state(group).is_some_and(|state| state.is_stable())
+    }
+
+    fn undone_in(effects: &AccountDeviceEffects) -> usize {
+        effects
+            .pending
+            .iter()
+            .filter(|resolved| matches!(resolved, PendingResolution::RolledBack { .. }))
+            .count()
+    }
+
+    /// Advances the circle in one hold of `mode`, folding what it returned.
+    async fn advances(party: &Party, group: &GroupId, mode: DriveMode) -> AccountDeviceEffects {
+        let mut rx = party.host.receive(mode).await.expect("a hold");
+        let effects = rx
+            .advance(group, std::future::pending())
+            .await
+            .unwrap_or_else(|_| panic!("the advance is made"))
+            .unwrap_or_else(|_| panic!("the circle is advanced"));
+        fold_effects(&rx, &party.host, &effects);
+        drop(rx);
+        effects
+    }
+
+    /// Whether the circle has anything to tell its user.
+    async fn told(party: &Party, group: &GroupId) -> bool {
+        let rx = party
+            .host
+            .receive(DriveMode::FinishOnly)
+            .await
+            .expect("a hold");
+        !change_notice(&rx, &party.host, group).notes.is_empty()
     }
 
     /// Whether a change of Alice's to the circle waits in MDK's queue.
@@ -5299,11 +5357,13 @@ pub mod tests {
         assert_eq!(epoch_and_roster(&alice, &group).0, Some(epoch + 2));
     }
 
-    /// K1.6: a hold that may not send leaves a queued change queued, never
-    /// declined; the next hold that may send makes it.
+    /// K1.6: a hold that may not send leaves a queued change queued and says
+    /// nothing of it, and the circle goes on reading: a peer's commit and
+    /// location that arrive meanwhile are taken in. The next hold that may
+    /// send makes the change, on the epoch the peer's commit left.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_queued_change_stays_queued_through_a_hold_that_may_not_send() {
-        let (alice, moved, _beside, _bob, relay, group, epoch) = a_queued_rename().await;
+        let (alice, moved, _beside, bob, relay, group, epoch) = a_queued_rename().await;
         let sent = relay.published().len();
 
         moved.pass();
@@ -5322,7 +5382,20 @@ pub mod tests {
             sent,
             "a hold that may not send sent it"
         );
-        assert!(queued_change(&alice, &group), "the change was declined");
+        assert!(queued_change(&alice, &group), "the change was dropped");
+        assert!(is_stable(&alice, &group).await, "the circle is frozen");
+
+        let commit = a_peer_commit(&bob, &relay, &group).await;
+        assert_eq!(takes_in(&alice, &group, &[commit]).await, 0);
+        moved.pass();
+        advances(&alice, &group, DriveMode::FinishOnly).await;
+        assert_eq!(epoch_and_roster(&alice, &group).0, Some(epoch + 2));
+        delivers(&bob, &alice, &relay, &group).await;
+        assert!(queued_change(&alice, &group), "the change was dropped");
+        assert!(is_stable(&alice, &group).await, "the circle is frozen");
+        assert!(!told(&alice, &group).await, "a change still queued is told");
+        let sent = sent + 2;
+        assert_eq!(relay.published().len(), sent, "Alice sent something");
 
         moved.pass();
         let mut drive = alice.host.drive().await.expect("a hold");
@@ -5334,7 +5407,519 @@ pub mod tests {
         drop(drive);
         assert!(!queued_change(&alice, &group));
         assert_eq!(relay.published().len(), sent + 1, "the rename is not sent");
-        assert_eq!(epoch_and_roster(&alice, &group).0, Some(epoch + 2));
+        assert_eq!(epoch_and_roster(&alice, &group).0, Some(epoch + 3));
+        applies(&bob, &Moved::new(), &group, relay.published()[sent].clone()).await;
+        assert!(is_stable(&alice, &group).await);
+    }
+
+    /// A queued invite and a queued removal stay as they were through a hold
+    /// that may not send: MDK's queue, what is kept of the change and the
+    /// circle's Welcomes are unchanged, nobody is told and nothing is sent,
+    /// a location to whoever is being removed included. The first hold that
+    /// may send makes each.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_queued_invite_and_a_queued_removal_keep_all_they_owe_in_a_hold_that_may_not_send() {
+        for inviting in [true, false] {
+            let moved = Moved::new();
+            let alice = Party::open_with(moved.clocks());
+            let (carol, inbox) = (Party::open(), ScriptedRelay::start());
+            let invited = carol.key_package(&inbox).await;
+            let (bob, relay, group, _) = queues(&alice, |group, bob| {
+                if inviting {
+                    SendIntent::Invite {
+                        group_id: group.clone(),
+                        key_packages: vec![invited],
+                        initial_admins: vec![],
+                    }
+                } else {
+                    remove(group, bob)
+                }
+            })
+            .await;
+            alice
+                .host
+                .routing()
+                .set_inbox(carol.id(), endpoints(&[&inbox]));
+            let sent = relay.published().len();
+            let (queued, notes) = (queue(&alice, &group), alice.host.notes());
+            let kept = notes.asked_changes(&group).expect("read");
+            assert_eq!((queued.len(), kept.len()), (1, 1), "premise: queued");
+            assert!(!owes_a_welcome(&alice, &group).await, "premise: owes none");
+
+            moved.pass();
+            let effects = advances(&alice, &group, DriveMode::FinishOnly).await;
+            assert_eq!(undone_in(&effects), 1, "premise: staged and declined");
+
+            assert!(is_stable(&alice, &group).await, "the circle is frozen");
+            assert!(queue(&alice, &group) == queued, "the queue changed");
+            assert!(
+                notes.asked_changes(&group).expect("read") == kept,
+                "what is kept of the change changed"
+            );
+            assert_eq!(notes.removal_targets(&group), Some(Vec::new()));
+            assert!(!owes_a_welcome(&alice, &group).await, "a Welcome is owed");
+            assert!(!told(&alice, &group).await, "a change still queued is told");
+            assert!(lists(&alice, &group, &bob), "Bob is gone");
+            // MDK seals no location ahead of a queued change, however long it
+            // waits: none reaches Bob while his removal does.
+            for _ in 0..if inviting { 0 } else { 2 } {
+                let mut rx = alice
+                    .host
+                    .receive(DriveMode::FinishOnly)
+                    .await
+                    .expect("a hold");
+                let located =
+                    send_location(&mut rx, &alice.host, CIRCLE, &group, a_fix(&alice)).await;
+                drop(rx);
+                assert!(matches!(
+                    located.unwrap_or_else(|_| panic!("the send is asked")),
+                    Err(error) if matches!(
+                        error.as_engine_error(),
+                        Some(EngineError::AppMessageEpochUnsettled { .. })
+                    )
+                ));
+                assert!(queue(&alice, &group) == queued, "the queue changed");
+                moved.pass();
+                advances(&alice, &group, DriveMode::FinishOnly).await;
+            }
+            assert_eq!(relay.published().len(), sent, "Alice sent something");
+            assert!(inbox.published().is_empty(), "a Welcome was sent");
+
+            moved.pass();
+            advances(&alice, &group, DriveMode::Full).await;
+            assert!(queue(&alice, &group).is_empty(), "not made");
+            assert!(notes.asked_changes(&group).expect("read").is_empty());
+            assert!(!told(&alice, &group).await);
+            assert_eq!(relay.published().len(), sent + 1);
+            assert_eq!(lists(&alice, &group, &bob), inviting);
+            assert_eq!(lists(&alice, &group, &carol), inviting);
+            let wraps = inbox.published();
+            assert_eq!(wraps.len(), usize::from(inviting));
+            if inviting {
+                assert!(welcomes(&alice, &group)
+                    .await
+                    .contains(&(carol.id(), WelcomeState::Sent)));
+                let mut rx = carol
+                    .host
+                    .receive(DriveMode::FinishOnly)
+                    .await
+                    .expect("a hold");
+                let joined = rx
+                    .ingest_delivery(&welcome_for(&carol, &wraps[0]), None)
+                    .await;
+                assert!(joined.is_ok());
+                drop(rx);
+                route(&carol, &group, &[&relay]);
+                delivers(&alice, &carol, &relay, &group).await;
+            }
+        }
+    }
+
+    /// Where the newest Welcome to each invitee of the circle stands.
+    async fn welcomes(party: &Party, group: &GroupId) -> Vec<(MemberId, WelcomeState)> {
+        let mut rx = party
+            .host
+            .receive(DriveMode::FinishOnly)
+            .await
+            .expect("a hold");
+        welcome_states(&mut rx, group)
+    }
+
+    async fn owes_a_welcome(party: &Party, group: &GroupId) -> bool {
+        welcomes(party, group)
+            .await
+            .iter()
+            .any(|(_, state)| *state == WelcomeState::Pending)
+    }
+
+    /// A queued change declined by a hold that may not send, before a
+    /// restart and again by the next session's first hold, is still queued
+    /// and made once, by the first hold that may send.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_queued_change_declined_on_both_sides_of_a_restart_is_made_once() {
+        let (alice, moved, beside, _bob, relay, group, epoch) = a_queued_rename().await;
+        let (sent, queued) = (relay.published().len(), queue(&alice, &group));
+        moved.pass();
+        let effects = advances(&alice, &group, DriveMode::FinishOnly).await;
+        assert_eq!(undone_in(&effects), 1, "premise: staged and declined");
+
+        let alice = alice.closed().opened_beside(moved.clocks(), beside);
+        route(&alice, &group, &[&relay]);
+        let effects = advances(&alice, &group, DriveMode::FinishOnly).await;
+        assert_eq!(undone_in(&effects), 1, "premise: staged and declined");
+        assert!(queue(&alice, &group) == queued, "the queue changed");
+        assert!(is_stable(&alice, &group).await, "the circle is frozen");
+        assert!(!told(&alice, &group).await, "a change still queued is told");
+        assert_eq!(relay.published().len(), sent, "Alice sent something");
+
+        for _ in 0..2 {
+            moved.pass();
+            advances(&alice, &group, DriveMode::Full).await;
+            assert!(queue(&alice, &group).is_empty(), "not made");
+            assert_eq!(relay.published().len(), sent + 1);
+            assert_eq!(epoch_and_roster(&alice, &group).0, Some(epoch + 2));
+        }
+    }
+
+    /// The way to a relay, shut until it is opened: a dial meets a closed
+    /// socket.
+    struct Door {
+        way: TransportEndpoint,
+        open: Arc<AtomicBool>,
+        dials: Arc<AtomicUsize>,
+    }
+
+    impl Door {
+        async fn to(relay: &ScriptedRelay) -> Self {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("a loopback port");
+            let port = listener.local_addr().expect("its address").port();
+            let behind = relay.url().trim_start_matches("ws://").to_owned();
+            let (open, dials) = (Arc::new(AtomicBool::new(false)), Arc::default());
+            let door = Self {
+                way: TransportEndpoint(format!("ws://127.0.0.1:{port}")),
+                open: Arc::clone(&open),
+                dials: Arc::clone(&dials),
+            };
+            tokio::spawn(async move {
+                while let Ok((mut caller, _)) = listener.accept().await {
+                    dials.fetch_add(1, Ordering::AcqRel);
+                    if open.load(Ordering::Acquire) {
+                        let behind = behind.clone();
+                        tokio::spawn(async move {
+                            if let Ok(mut relay) = tokio::net::TcpStream::connect(behind).await {
+                                let _ =
+                                    tokio::io::copy_bidirectional(&mut caller, &mut relay).await;
+                            }
+                        });
+                    }
+                }
+            });
+            door
+        }
+    }
+
+    /// A queued change a hold that may send tried while no relay could be
+    /// reached is not declined by a later hold that may not: a decline ends
+    /// only the relays due then, so the change would reach fewer of them. It
+    /// is neither dialled nor undone, a minute later and past MDK's
+    /// ten-minute read-back bound alike, and the first hold that may send
+    /// sends every relay the same event.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_queued_change_tried_with_no_relay_in_reach_is_held_whole_until_it_may_be_sent() {
+        let (moved, uptime) = (Moved::new(), Arc::new(HandUptime::default()));
+        let alice = Party::open_with(Clocks {
+            uptime: uptime.clone(),
+            ..moved.clocks()
+        });
+        let (_bob, relay, group, epoch) = queues(&alice, |group, _| rename(group)).await;
+        let (sent, queued) = (relay.published().len(), queue(&alice, &group));
+        let second = ScriptedRelay::start();
+        let doors = [Door::to(&relay).await, Door::to(&second).await];
+        let dials = || {
+            doors
+                .iter()
+                .map(|door| door.dials.load(Ordering::Acquire))
+                .collect::<Vec<_>>()
+        };
+        alice.host.routing().set_circle(
+            CIRCLE.to_vec(),
+            Some(CircleRoute {
+                group: group.clone(),
+                relays: doors.iter().map(|door| door.way.clone()).collect(),
+                retained_since: None,
+            }),
+        );
+        moved.pass();
+        advances(&alice, &group, DriveMode::Full).await;
+        let tried = dials();
+        assert!(tried.iter().all(|dials| *dials > 0), "premise: tried");
+        assert!(alice
+            .host
+            .view(&group)
+            .is_some_and(|view| view.pending_commit.is_some()));
+
+        for minutes in [1, 11] {
+            for _ in 0..minutes {
+                moved.pass();
+                uptime.advance(std::time::Duration::from_mins(1));
+            }
+            let effects = advances(&alice, &group, DriveMode::FinishOnly).await;
+            assert_eq!(undone_in(&effects), 0, "declined with an attempt on it");
+            assert!(alice
+                .host
+                .view(&group)
+                .is_some_and(|view| view.pending_commit.is_some()));
+            assert!(queue(&alice, &group) == queued, "the queue changed");
+            assert_eq!(dials(), tried, "a hold that may not send dialled");
+            assert!(!told(&alice, &group).await, "a change still queued is told");
+        }
+
+        for door in &doors {
+            door.open.store(true, Ordering::Release);
+        }
+        // One acknowledgement ends the first drive; one past MDK's longest
+        // wait for a relay sends the relay it did not wait for.
+        for _ in 0..2 {
+            for _ in 0..61 {
+                moved.pass();
+            }
+            uptime.advance(std::time::Duration::from_hours(1));
+            advances(&alice, &group, DriveMode::Full).await;
+            let mut drive = alice.host.drive().await.expect("a hold");
+            assert!(drive.drain().await.is_ok());
+            drop(drive);
+            assert!(queue(&alice, &group).is_empty(), "not made");
+            assert_eq!(epoch_and_roster(&alice, &group).0, Some(epoch + 2));
+        }
+        let (first, second) = (relay.published(), second.published());
+        assert!(
+            first.len() > sent && !second.is_empty(),
+            "a relay missed it"
+        );
+        assert!(
+            first[sent..]
+                .iter()
+                .chain(&second)
+                .all(|event| *event == second[0]),
+            "the relays got different events"
+        );
+    }
+
+    /// A session's time, until a test arms it; armed, it ends the process's
+    /// work the first time it is read while a relay's attempt stands begun
+    /// on a stored record, as a kill between that mark and its answer would.
+    #[derive(Default)]
+    struct KillInAttempt {
+        ahead: WallAhead,
+        armed: StdMutex<Option<(SqliteAccountStorage, GroupId)>>,
+    }
+
+    impl KillInAttempt {
+        /// Reads the records through a connection of its own.
+        fn arm(&self, party: &Party, group: &GroupId) {
+            crate::sqlcipher_init::ensure().expect("SQLite initialises");
+            let store = SqliteAccountStorage::open_encrypted_with_options(
+                party.db_path(),
+                &StorageConfig::test_sqlcipher_key().expect("the test key"),
+                StorageConfig::test_storage_options(),
+            )
+            .unwrap_or_else(|_| panic!("the store opens"));
+            *self.armed.lock().expect("the arming") = Some((store, group.clone()));
+        }
+
+        fn disarm(&self) {
+            *self.armed.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        }
+
+        fn kill_in_attempt(&self) {
+            let mut armed = self.armed.lock().unwrap_or_else(PoisonError::into_inner);
+            let begun = armed.as_ref().is_some_and(|(store, group)| {
+                store
+                    .list_outbound_fanouts_for_group(group)
+                    .is_ok_and(|rows| {
+                        rows.iter().any(|row| {
+                            row.target_statuses()
+                                .contains(&cgka_traits::FanoutTargetStatus::Attempting)
+                        })
+                    })
+            });
+            if begun {
+                *armed = None;
+                drop(armed);
+                panic!("the process is killed");
+            }
+        }
+    }
+
+    impl WallClock for KillInAttempt {
+        fn now(&self) -> Timestamp {
+            self.kill_in_attempt();
+            self.ahead.now()
+        }
+
+        fn now_ms(&self) -> u64 {
+            self.kill_in_attempt();
+            self.ahead.now_ms()
+        }
+    }
+
+    /// How a user's change met by a hold that may not send came to be there.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Unsent {
+        /// Asked in that hold.
+        Direct,
+        /// Queued, and tried by no hold.
+        Queued,
+        /// Queued, and tried by a hold that may send with no relay in reach.
+        Tried,
+    }
+
+    /// A process killed at any instant of a hold that may not send leaves
+    /// nothing a later such hold takes for a change already on its way: the
+    /// change is sent by neither, and by the first hold that may send.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_kill_in_a_hold_that_may_not_send_lets_no_later_one_send_the_change() {
+        for unsent in [Unsent::Direct, Unsent::Queued, Unsent::Tried] {
+            let (clock, beside) = (Arc::new(KillInAttempt::default()), Beside::default());
+            let convergence = still_convergence();
+            let clocks = || Clocks {
+                wall: clock.clone(),
+                convergence: Some(convergence.clone()),
+                ..Clocks::default()
+            };
+            let pass = || {
+                convergence.advance_ms(10_000);
+                clock.ahead.pass();
+            };
+            let alice = Party::open_beside(clocks(), beside.clone());
+            let (_bob, relay, group) = if unsent == Unsent::Direct {
+                a_circle_bob_joined(&alice, Clocks::default()).await
+            } else {
+                let (bob, relay, group, _) = queues(&alice, |group, _| rename(group)).await;
+                (bob, relay, group)
+            };
+            let door = Door::to(&relay).await;
+            alice.host.routing().set_circle(
+                CIRCLE.to_vec(),
+                Some(CircleRoute {
+                    group: group.clone(),
+                    relays: vec![door.way.clone()],
+                    retained_since: None,
+                }),
+            );
+            pass();
+            if unsent == Unsent::Tried {
+                advances(&alice, &group, DriveMode::Full).await;
+                assert!(door.dials.load(Ordering::Acquire) > 0, "premise: tried");
+                pass();
+            }
+            door.open.store(true, Ordering::Release);
+            let offered = relay.offers();
+
+            clock.arm(&alice, &group);
+            let mut drive = alice
+                .host
+                .drive_background(BackgroundSends {
+                    permitted: false,
+                    window: None,
+                    epoch: alice.latch.epoch(),
+                })
+                .await
+                .expect("a hold");
+            // Killed or not is what the gate decides; what follows is not.
+            if unsent == Unsent::Direct {
+                let _ = AssertUnwindSafe(drive.send_host_change(rename(&group)))
+                    .catch_unwind()
+                    .await;
+            } else {
+                let _ = AssertUnwindSafe(drive.advance(&group, std::future::pending()))
+                    .catch_unwind()
+                    .await;
+            }
+            clock.disarm();
+            drop(drive);
+
+            let alice = alice.closed().opened_beside(clocks(), beside);
+            alice.host.routing().set_circle(
+                CIRCLE.to_vec(),
+                Some(CircleRoute {
+                    group: group.clone(),
+                    relays: vec![door.way.clone()],
+                    retained_since: None,
+                }),
+            );
+            for _ in 0..2 {
+                pass();
+                advances(&alice, &group, DriveMode::FinishOnly).await;
+                assert_eq!(relay.offers(), offered, "{unsent:?}: sent");
+            }
+            pass();
+            advances(&alice, &group, DriveMode::Full).await;
+            assert_eq!(relay.offers(), offered + 1, "{unsent:?}: not sent");
+            assert!(queue(&alice, &group).is_empty(), "{unsent:?}: not made");
+            assert!(is_stable(&alice, &group).await, "{unsent:?}");
+        }
+    }
+
+    /// The rounds of a receive plane's drain of the circle in holds that may
+    /// not send, up to the planes' own bound, and how many commits they
+    /// staged and undid.
+    async fn drains(
+        party: &Party,
+        state: &crate::nostr::mls::ReceiveState,
+        group: &GroupId,
+    ) -> usize {
+        use crate::nostr::mls::groups_owing_advance;
+        use crate::relay::retick::{next_receive_retick, plane_hold, MAX_CONVERGENCE_RETICKS};
+
+        let mut undone = 0;
+        let mut pending = vec![group.clone()];
+        for _ in 0..MAX_CONVERGENCE_RETICKS {
+            if pending.is_empty() {
+                break;
+            }
+            let (mut rx, _) = plane_hold(&party.host, state, DriveMode::FinishOnly)
+                .await
+                .expect("a hold");
+            let mut owing = Vec::new();
+            for group in &pending {
+                let effects = state
+                    .advance(&mut rx, &party.host, group, std::time::Duration::ZERO)
+                    .await
+                    .unwrap_or_else(|_| panic!("the advance is made"))
+                    .unwrap_or_else(|_| panic!("the circle is advanced"));
+                fold_effects(&rx, &party.host, &effects);
+                undone += undone_in(&effects);
+                owing.extend(groups_owing_advance(&effects));
+            }
+            pending = next_receive_retick(&mut rx, &party.host, &pending, owing).0;
+        }
+        undone
+    }
+
+    /// A drain in holds that may not send stages and undoes a queued change
+    /// once, not once per re-tick, and leaves its circle owed to the next
+    /// plane.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_drain_that_may_not_send_stages_a_queued_change_once() {
+        let (alice, moved, _beside, _bob, _relay, group, _epoch) = a_queued_rename().await;
+        let clocks = moved.clocks();
+        let state = crate::nostr::mls::ReceiveState::new(clocks.wall, clocks.uptime);
+        moved.pass();
+        assert_eq!(drains(&alice, &state, &group).await, 1);
+        assert!(queued_change(&alice, &group), "the change was dropped");
+        assert!(state.take_owed_advance().contains(&group), "owed to nobody");
+    }
+
+    /// What a hold that may not send leaves out of a re-tick is only a
+    /// circle with nothing to take in: one that holds a peer's commit is
+    /// kept, by whichever circle's advance named it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_retick_that_may_not_send_keeps_every_circle_that_owes_inbound_work() {
+        use crate::relay::retick::next_receive_retick;
+
+        let (alice, moved, _beside, bob, relay, group, _epoch) = a_queued_rename().await;
+        moved.pass();
+        advances(&alice, &group, DriveMode::FinishOnly).await;
+        let named = |mode| {
+            let (alice, group) = (&alice, &group);
+            async move {
+                let mut rx = alice.host.receive(mode).await.expect("a hold");
+                let (next, _) = next_receive_retick(&mut rx, &alice.host, &[], vec![group.clone()]);
+                next.contains(group)
+            }
+        };
+        assert!(
+            !named(DriveMode::FinishOnly).await,
+            "nothing left to take in"
+        );
+        assert!(named(DriveMode::Full).await, "the change is still owed");
+
+        let commit = a_peer_commit(&bob, &relay, &group).await;
+        assert_eq!(takes_in(&alice, &group, &[commit]).await, 0);
+        assert!(named(DriveMode::FinishOnly).await, "a peer's commit waits");
     }
 
     #[test]
