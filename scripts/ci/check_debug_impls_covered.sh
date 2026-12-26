@@ -233,7 +233,7 @@ function flush(   buf, consumed, s, l, m, pre, npre, ln, rest, head, name, after
     if (m ~ /^\n/) ln++
     rest = substr(buf, s + l)
     if (m ~ /[(, \t]Debug[ \t]*[,)]/ \
-        && match(rest, /^([ \t\n]*#\[[^\n]*\])*[ \t\n]*(pub(\([a-z]+\))?[ \t]+)?(enum|struct)[ \t]+[A-Za-z_][A-Za-z0-9_]*/)) {
+        && match(rest, /^([ \t\n]*#\[([^\n]*|[^]]*)\])*[ \t\n]*(pub(\([a-z]+\))?[ \t]+)?(enum|struct)[ \t]+[A-Za-z_][A-Za-z0-9_]*/)) {
       head = substr(rest, RSTART, RLENGTH)
       name = head; sub(/.*(enum|struct)[ \t]+/, "", name)
       after = substr(rest, RSTART + RLENGTH)
@@ -434,7 +434,7 @@ check_impls() { # check_impls <root> <allowlist> <floor>
 # ---------------------------------------------------------------------------
 # Self-test — hermetic fixture trees, no repo state.
 # ---------------------------------------------------------------------------
-readonly DECLARED_CASES=54
+readonly DECLARED_CASES=55
 
 self_test() {
   local tmp fails=0 checked=0
@@ -590,6 +590,17 @@ pub struct PublicIdentity {
 '#[derive(Clone, Debug)]
 #[allow(dead_code)]
 struct Authors(Vec<PublicKey>);
+'
+  _enum_case "...an attribute wrapped over two lines included" $'1\tDebug\tReport' \
+'#[derive(Debug)]
+#[must_use = "a dropped report hides \
+              what it found [here]"]
+#[cfg_attr(test, allow(
+    dead_code,
+))]
+pub struct Report {
+    pubkey_hex: String,
+}
 '
   _enum_case "an enum variant field named for a relay makes the enum a subject" $'1\tDebug\tOp' \
 '#[derive(Debug)]

@@ -544,10 +544,12 @@ mod tests {
         let entry = DirectoryEntry {
             pubkey_hex: ALICE.to_owned(),
             tier: DirectoryTier::Current,
-            last_shared_day: 20_417,
+            // Seven digits: a five-digit day can occur inside a random
+            // six-hex handle.
+            last_shared_day: 2_041_793,
             purge_after: 1_764_021_600,
         };
-        crate::assert_debug_redacted!(entry, "DirectoryEntry", &[ALICE, "20417", "1764021600"]);
+        crate::assert_debug_redacted!(entry, "DirectoryEntry", &[ALICE, "2041793", "1764021600"]);
     }
 
     fn union(pubkeys: &[&str]) -> Vec<String> {

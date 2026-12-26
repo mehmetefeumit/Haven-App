@@ -202,7 +202,9 @@ mod tests {
             )],
             failed: vec!["wss://third-canary.example.org".to_owned()],
         };
-        assert!(format!("{result:?}").contains("accepted_by: \"1\""));
+        assert!(
+            format!("{result:?}").contains(r#"accepted_by: "1", rejected_by: "1", failed: "1""#)
+        );
         crate::assert_debug_redacted!(
             result,
             "PublishResult",

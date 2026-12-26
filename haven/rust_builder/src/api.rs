@@ -5218,8 +5218,9 @@ pub struct ProfilePoolStatusFfi {
 // Internal decision helper, never an FFI type: `#[frb(ignore)]` keeps codegen
 // from emitting bindings for it (which would fail to compile, since it is
 // private — same reason `InMemoryStorage` above carries the attribute).
+// No `Debug`: both lists are pubkeys.
 #[frb(ignore)]
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Default, PartialEq, Eq)]
 struct ProfileStampLists {
     /// Authors whose assigned relay returned a usable kind-0.
     hits: Vec<String>,
@@ -13102,7 +13103,7 @@ mod tests {
                 .collect(),
         };
         let lists = profile_stamp_lists(&outcome);
-        assert_eq!(lists, ProfileStampLists::default());
+        assert!(lists == ProfileStampLists::default());
     }
 
     /// The pool-status view is COUNTS ONLY: no relay URL may cross the FFI.

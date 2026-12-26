@@ -2576,7 +2576,9 @@ mod tests {
             ),
         ];
         for (variant, decision) in decisions {
-            assert!(format!("{decision:?}").contains("key_package#"));
+            let dbg = format!("{decision:?}");
+            assert!(dbg.contains("key_package#"));
+            assert_eq!(dbg.contains("targets: \"1\""), variant != "SeedD");
             crate::assert_debug_redacted!(
                 decision,
                 "KpMaintenanceDecision",
@@ -2611,7 +2613,7 @@ mod tests {
             ("Retract", KpSlotRetirement::Retract { orphans, targets }),
         ];
         for (variant, retirement) in retirements {
-            assert!(format!("{retirement:?}").contains("targets: \"1\""));
+            assert!(format!("{retirement:?}").contains(r#"orphans: "1", targets: "1""#));
             crate::assert_debug_redacted!(
                 retirement,
                 "KpSlotRetirement",
