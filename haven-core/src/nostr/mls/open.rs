@@ -2467,6 +2467,26 @@ mod tests {
         }
     }
 
+    /// The set of MLS ciphersuites the engine operates is 0x0001 alone, and
+    /// a circle it founds is on it.
+    #[tokio::test]
+    async fn the_session_operates_ciphersuite_0x0001_and_no_other() {
+        let (party, [circle]) = party_with_circles().await;
+        let (operated, founded_on) = party
+            .host
+            .receive(DriveMode::FinishOnly)
+            .await
+            .expect("a hold")
+            .local(None, |rt| {
+                (
+                    rt.supported_ciphersuite_ids(),
+                    rt.group_ciphersuite_id(&circle),
+                )
+            });
+        assert_eq!(operated, [0x0001]);
+        assert!(matches!(founded_on, Ok(0x0001)));
+    }
+
     /// A function's text, from its signature to the closing brace at `end`.
     fn body_of<'a>(source: &'a str, signature: &str, end: &str) -> &'a str {
         let from = source.find(signature).expect("the function");
@@ -2520,6 +2540,10 @@ mod tests {
         assert_eq!(open.matches("build_runtime(").count(), 2);
         assert_eq!(open.matches("set_post_quantum_upgrade_hold(").count(), 1);
         assert_eq!(open.matches("set_reinit_auto_upgrade_tiers(").count(), 1);
+        // No ciphersuite setter. Its name is in two pieces because
+        // check_no_ciphersuite_override.sh refuses it whole on any line of
+        // this tree.
+        assert!(!include_str!("open.rs").contains(concat!("supported_", "ciphersuites")));
         assert_eq!(open.matches("SessionHost::assemble(").count(), 1);
         // A step that reads the runtime is lent it shared: nothing in the
         // pass can send, advance or drain.
