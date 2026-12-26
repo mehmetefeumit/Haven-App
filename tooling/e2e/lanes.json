@@ -374,6 +374,151 @@
       "caller": "e2e-android",
       "release_gate": false,
       "nightly": false
+    },
+    {
+      "id": "core-poll",
+      "platform": "android",
+      "why": "the whole circle flow through the production UI on the poll receive path, the app publishing through the recording proxy, whose ports are its relays: the circle's, the location pool's, the gated inbox relay's two (one asks the reader to authenticate, one is its store read back) and the discovery override's. The four wire oracles judge what left the app, the egress guard what left the host, and the app's own gate whether the app reached anything but the lane's ports. `logs`: the runner's two drive files are scanned as the pair its own gate scans.",
+      "env": {
+        "HAVEN_E2E_RELAY": "ws://10.0.2.2:7788",
+        "HAVEN_E2E_LOCATION_RELAY": "ws://10.0.2.2:7789",
+        "HAVEN_E2E_GATED_INBOX_RELAY": "ws://10.0.2.2:7790",
+        "HAVEN_E2E_GATED_STORE_PROBE": "ws://10.0.2.2:7791",
+        "HAVEN_E2E_DISCOVERY_RELAY": "ws://10.0.2.2:7792",
+        "HAVEN_E2E_NO_BACKGROUND": "true",
+        "HAVEN_LIVE_SYNC": "false"
+      },
+      "apks": [
+        {"target": "integration_test/e2e/e2e_combined.dart"}
+      ],
+      "device": {"api": 34, "image": "google_apis"},
+      "infra": ["strfry", "strfry-gated", "wire-proxy", "egress-guard", "app-egress-gate"],
+      "drive": [
+        {
+          "argv": ["tooling/e2e/ci/run-single-avd-scenario.sh", "integration_test/e2e/e2e_combined.dart={apk:e2e_combined}"],
+          "drive_env": {"HAVEN_DRIVE_TIMEOUT": "12m"}
+        }
+      ],
+      "deadline_min": 38,
+      "uncapped_min": 12.9,
+      "uncapped_measured": "149 runs, worst 30792258968",
+      "logscan_profile": "proxy",
+      "logs": ["/tmp/core-poll-logs", "/tmp/adb-logcat.log", "/tmp/flutter-drive.log", "/tmp/flutter-drive.final-attempt.log", "/tmp/strfry.log", "/tmp/strfry-gated.log", "/tmp/haven-wire-proxy.log"],
+      "oracles": ["egress-report", "proxy-sidecar", "wire-journal", "wire-planes", "wire-correlation", "wire-canaries", "app-egress-verdict"],
+      "diag": ["base", "meminfo", "top"],
+      "diag_on_pass": true,
+      "restore": [],
+      "caller": "e2e-android",
+      "release_gate": false,
+      "nightly": false
+    },
+    {
+      "id": "core-live",
+      "platform": "android",
+      "why": "core-poll with the live-sync engine compiled in and the live-sync scenarios on top, among them the two circles held at once that C5.1 needs and the poll path never has. An APK, a build shard and a row of its own, because a receive path is compiled in and nothing reads it back from an APK.",
+      "env": {
+        "HAVEN_E2E_RELAY": "ws://10.0.2.2:7788",
+        "HAVEN_E2E_LOCATION_RELAY": "ws://10.0.2.2:7789",
+        "HAVEN_E2E_GATED_INBOX_RELAY": "ws://10.0.2.2:7790",
+        "HAVEN_E2E_GATED_STORE_PROBE": "ws://10.0.2.2:7791",
+        "HAVEN_E2E_DISCOVERY_RELAY": "ws://10.0.2.2:7792",
+        "HAVEN_E2E_NO_BACKGROUND": "true",
+        "HAVEN_LIVE_SYNC": "true"
+      },
+      "apks": [
+        {"target": "integration_test/e2e/e2e_combined.dart"}
+      ],
+      "device": {"api": 34, "image": "google_apis"},
+      "infra": ["strfry", "strfry-gated", "wire-proxy", "egress-guard", "app-egress-gate"],
+      "drive": [
+        {
+          "argv": ["tooling/e2e/ci/run-single-avd-scenario.sh", "integration_test/e2e/e2e_combined.dart={apk:e2e_combined}"],
+          "drive_env": {"HAVEN_DRIVE_TIMEOUT": "28m"}
+        }
+      ],
+      "deadline_min": 54,
+      "uncapped_min": 12.9,
+      "uncapped_measured": "149 runs, worst 30792258968",
+      "logscan_profile": "proxy",
+      "logs": ["/tmp/core-live-logs", "/tmp/adb-logcat.log", "/tmp/flutter-drive.log", "/tmp/flutter-drive.final-attempt.log", "/tmp/strfry.log", "/tmp/strfry-gated.log", "/tmp/haven-wire-proxy.log"],
+      "oracles": ["egress-report", "proxy-sidecar", "wire-journal", "wire-planes", "wire-correlation", "wire-canaries", "app-egress-verdict"],
+      "diag": ["base", "meminfo", "top"],
+      "diag_on_pass": true,
+      "restore": [],
+      "caller": "e2e-android",
+      "release_gate": false,
+      "nightly": false
+    },
+    {
+      "id": "profile-android",
+      "platform": "android",
+      "why": "public profiles end to end: the kind-0 profile on a relay pool of its own, disjoint from the circle's relay, and the photo on a Blossom server that answers as blossom.primal.net does, with a second as the fallback. HAVEN_E2E_NO_BACKGROUND keeps the background plane out of a drive it is not about. HAVEN_LIVE_SYNC is true on purpose: the production default. The fallback server's log is reduced to counts before it becomes a file.",
+      "env": {
+        "HAVEN_E2E_RELAY": "ws://10.0.2.2:7777",
+        "HAVEN_E2E_PROFILE_RELAY": "ws://10.0.2.2:7778",
+        "HAVEN_E2E_PROFILE_RELAYS": "ws://10.0.2.2:7778,ws://10.0.2.2:7779,ws://10.0.2.2:7780",
+        "HAVEN_E2E_BLOSSOM_URLS": "http://10.0.2.2:3000,http://10.0.2.2:3002",
+        "HAVEN_E2E_NO_BACKGROUND": "true",
+        "HAVEN_LIVE_SYNC": "true"
+      },
+      "apks": [
+        {"target": "integration_test/e2e/e2e_profile_sharing.dart"}
+      ],
+      "device": {"api": 34, "image": "google_apis"},
+      "infra": ["strfry", "profile-relays", "local-blossom", "blossom-fallback", "egress-guard"],
+      "drive": [
+        {
+          "argv": ["tooling/e2e/ci/run-single-avd-scenario.sh", "integration_test/e2e/e2e_profile_sharing.dart={apk:e2e_profile_sharing}"],
+          "drive_env": {"HAVEN_DRIVE_TIMEOUT": "12m"}
+        }
+      ],
+      "deadline_min": 35,
+      "uncapped_min": 12.9,
+      "uncapped_measured": "201 runs with e2e-android.yml's, worst 30792258968",
+      "logscan_profile": "host",
+      "logs": ["/tmp/profile-android-logs", "/tmp/adb-logcat.log", "/tmp/flutter-drive.log", "/tmp/flutter-drive.final-attempt.log", "/tmp/strfry.log", "/tmp/strfry-profile-7778.log", "/tmp/strfry-profile-7779.log", "/tmp/strfry-profile-7780.log", "/tmp/blossom-summary.log", "/tmp/blossom-primary.log"],
+      "oracles": ["egress-report"],
+      "diag": ["base", "meminfo", "top"],
+      "diag_on_pass": true,
+      "restore": [],
+      "caller": "e2e-android",
+      "release_gate": false,
+      "nightly": false
+    },
+    {
+      "id": "profile-android-ui",
+      "platform": "android",
+      "why": "a profile photo changed on the Identity page through the real Photo Picker and uCrop, with background sharing ON, so its env has no HAVEN_E2E_NO_BACKGROUND and its APK is not profile-android's. The runner's host sidecar plays the picker; its log is one of the row's. HAVEN_LIVE_SYNC is true on purpose: the production default.",
+      "env": {
+        "HAVEN_E2E_RELAY": "ws://10.0.2.2:7777",
+        "HAVEN_E2E_PROFILE_RELAY": "ws://10.0.2.2:7778",
+        "HAVEN_E2E_PROFILE_RELAYS": "ws://10.0.2.2:7778,ws://10.0.2.2:7779,ws://10.0.2.2:7780",
+        "HAVEN_E2E_BLOSSOM_URLS": "http://10.0.2.2:3000,http://10.0.2.2:3002",
+        "HAVEN_LIVE_SYNC": "true"
+      },
+      "apks": [
+        {"target": "integration_test/e2e/e2e_profile_ui_photo.dart"}
+      ],
+      "device": {"api": 34, "image": "google_apis"},
+      "infra": ["strfry", "profile-relays", "local-blossom", "blossom-fallback", "egress-guard"],
+      "drive": [
+        {
+          "argv": ["tooling/e2e/ci/run-photo-ui-scenario.sh", "integration_test/e2e/e2e_profile_ui_photo.dart={apk:e2e_profile_ui_photo}"],
+          "drive_env": {"HAVEN_DRIVE_TIMEOUT": "20m"}
+        }
+      ],
+      "deadline_min": 50,
+      "uncapped_min": 14,
+      "uncapped_measured": "201 runs of e2e_profile_android's family, worst 30792258968",
+      "logscan_profile": "host",
+      "logs": ["/tmp/profile-android-ui-logs", "/tmp/adb-logcat.log", "/tmp/flutter-drive.log", "/tmp/flutter-drive.final-attempt.log", "/tmp/strfry.log", "/tmp/strfry-profile-7778.log", "/tmp/strfry-profile-7779.log", "/tmp/strfry-profile-7780.log", "/tmp/blossom-summary.log", "/tmp/blossom-primary.log", "/tmp/photo-sidecar.log"],
+      "oracles": ["egress-report"],
+      "diag": ["base", "meminfo", "top"],
+      "diag_on_pass": true,
+      "restore": [],
+      "caller": "e2e-android",
+      "release_gate": false,
+      "nightly": false
     }
   ]
 }

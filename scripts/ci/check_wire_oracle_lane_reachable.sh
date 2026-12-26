@@ -205,11 +205,20 @@ readonly KNOWN_UNWIRED_LANES=(
   'e2e-ios-background-publish.yml:e2e_ios_bg_publish'
   'e2e-permission-revocation.yml:e2e_permission_revocation'
   'e2e-location-provider-toggle.yml:e2e_location_provider_toggle'
-  # The manifest-driven Android lanes (docs/CI_RESTRUCTURE_PLAN.md A.2): each
-  # row today moves a lane this list names, for that lane's reason, and lane.sh
-  # refuses a row with `wire-proxy` until the wire oracles' dispatch table
-  # lands, which re-keys this entry by lane id.
-  'e2e-android-lanes.yml:lane'
+  # The same behaviours as rows of tooling/e2e/lanes.json, read as `lane.sh
+  # render` writes them, one job per row (main), so the core rows meet the
+  # chain below and a new row is excused by name or meets it too.
+  'e2e-android-lanes.yml:lane-clock-skew'
+  'e2e-android-lanes.yml:lane-fgs-publish'
+  'e2e-android-lanes.yml:lane-real-gps'
+  'e2e-android-lanes.yml:lane-permission-revocation'
+  'e2e-android-lanes.yml:lane-location-provider-toggle'
+  'e2e-android-lanes.yml:lane-network-reconnect'
+  'e2e-android-lanes.yml:lane-background-catchup'
+  'e2e-android-lanes.yml:lane-resume'
+  'e2e-android-lanes.yml:lane-resume-stop'
+  # The component integration tests' row, for e2e_integration's reason.
+  'e2e-android-lanes.yml:lane-integration'
   'e2e-network-reconnect.yml:e2e_network_reconnect'
   'e2e-background-catchup.yml:e2e_background_catchup'
   'e2e-android-resume.yml:e2e_android_resume'
@@ -224,6 +233,8 @@ readonly KNOWN_UNWIRED_LANES=(
   # key-package plane only.
   'e2e-kp-rotation.yml:e2e_kp_rotation'
   'e2e-relay-management.yml:e2e_relay_management'
+  'e2e-android-lanes.yml:lane-kp-rotation'
+  'e2e-android-lanes.yml:lane-relay-management'
 
   # The kind-0 + Blossom plane. C7's egress guard already runs here; the wire
   # oracles have never been wired to this lane. The allow-list question that
@@ -241,6 +252,8 @@ readonly KNOWN_UNWIRED_LANES=(
   # wire journal can see; its kind-0 plane is asserted per edit on every
   # profile relay and as zero kind-0 on the circle relay.
   'e2e-profile.yml:e2e_profile_android_ui'
+  'e2e-android-lanes.yml:lane-profile-android'
+  'e2e-android-lanes.yml:lane-profile-android-ui'
 
   # Not lanes: each reaches start-strfry.sh only through lane.sh, whose
   # `prepare` starts relays, while the job itself runs `lane.sh plan` or
@@ -827,25 +840,32 @@ check_dir() { # check_dir <workflow-dir> <exempt-list-newline-separated> [harnes
   # out of the population with the guard still reporting OK. Reading the chain
   # means the bringup script's own text keeps the lane in the population, so
   # the loss of wiring surfaces as an undeclared lane instead of as nothing.
-  local candidates wired unwired
+  local candidates="" wired unwired
   # A `--self-test` step is dropped on the WORKFLOW line, before the hop:
   # every harness script has a self-test mode and spells the flag in its
   # body, so the same filter over the hopped text would drop every lane.
-  local pop_records="" rec jt
+  #
+  # Each distinct line is followed once: the manifest's rows repeat the same
+  # lane.sh calls, and that file is long. The chain text reaches grep on its
+  # stdin: a real bringup script's uncommented text runs past MAX_ARG_STRLEN,
+  # and as an argument the record — the lane with it — left the population in
+  # silence (fixture E5d).
+  local rec line
+  local -A starts=()
   while IFS= read -r rec; do
     [[ -n "${rec}" ]] || continue
-    jt="$(chain_text "$(awk -F'\t' '{print $5}' <<<"${rec}")")"
-    # The chain text is spliced in by the shell, never handed to awk as an
-    # argument: a real bringup script's uncommented text runs past
-    # MAX_ARG_STRLEN, awk then fails to exec, and the record — the lane with
-    # it — left the population in silence (fixture E5d).
-    jt="${jt//$'\n'/ }"; jt="${jt//$'\t'/ }"
-    pop_records+="$(awk -F'\t' -v OFS='\t' '{print $1, $2, $3, $4}' <<<"${rec}")"$'\t'"${jt}"$'\n'
+    line="${rec#*$'\t'*$'\t'*$'\t'*$'\t'}"
+    if [[ -z "${starts["${line}"]:-}" ]]; then
+      if grep -qE -- "${RELAY_START_RE}|${PROXY_START_RE}" <<<"$(chain_text "${line}")"; then
+        starts["${line}"]=yes
+      else
+        starts["${line}"]=no
+      fi
+    fi
+    [[ "${starts["${line}"]}" != yes ]] || candidates+="$(cut -f1,2 --output-delimiter=: <<<"${rec}")"$'\n'
   done < <(drop_self_tests <<<"${records}")
-  pop_records="$(grep -v '^$' <<<"${pop_records}")"
+  candidates="$(grep -v '^$' <<<"${candidates}" | sort -u)"
 
-  candidates="$(awk -F'\t' -v re="${RELAY_START_RE}|${PROXY_START_RE}" '$5 ~ re' <<<"${pop_records}" \
-                 | awk -F'\t' '{print $1":"$2}' | sort -u)"
   wired="$(awk -F'\t' -v re="${PROXY_START_RE}" '$5 ~ re' <<<"${records}" \
             | drop_self_tests | awk -F'\t' '{print $1":"$2}' | sort -u)"
 
@@ -1683,7 +1703,14 @@ main() {
   local exempt=""
   local entry
   for entry in "${KNOWN_UNWIRED_LANES[@]}"; do exempt+="${entry}"$'\n'; done
-  check_dir "${wf}" "${exempt}"
+  # The manifest's rows as they run, their wire commands written into the steps
+  # of lane.sh that run them (scripts/ci/lib/lane_render.sh).
+  RENDERED="$(mktemp -d)"
+  trap 'rm -rf "${RENDERED:?}"' EXIT
+  # shellcheck source=scripts/ci/lib/lane_render.sh
+  source "${REPO_ROOT}/scripts/ci/lib/lane_render.sh"
+  lane_render_workflows "${REPO_ROOT}" "${RENDERED}" || exit 2
+  check_dir "${RENDERED}" "${exempt}"
 
   if (( BROKEN > 0 )); then
     echo >&2

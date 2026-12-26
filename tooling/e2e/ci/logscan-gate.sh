@@ -55,7 +55,8 @@
 #     `logcat` sink, `*drive*` a `drive` one, and the exact names the relay
 #     producers write (LOGSCAN_RELAY_LOG_NAMES below) a `relay` one — the
 #     class whose structural rules are off and whose pubkey/event-id needles
-#     are scoped out, since a relay's own log legitimately holds them. What is
+#     are scoped out, since a relay's own log legitimately holds them; the
+#     recorder's own log (start-wire-proxy.sh) is the `proxy` one. What is
 #     left is typed by its CONTENT before its name: a file whose own lines are
 #     `adb logcat -v threadtime` entries is a `logcat` sink whatever it is
 #     called (logscan_is_logcat_format), because the rules' tag scoping is the
@@ -287,6 +288,36 @@ logscan_seal() {
   return "${seal_rc}"
 }
 
+# logscan_android_seal_args <profile> — what a seal over an Android drive's
+# captures needs beside the gate's own arguments, one word per line, from the
+# lane's environment: under `proxy`, the floors of what e2e_combined declares
+# over the channel; under both, every further endpoint the lane configured. The
+# runner's gate and `lane.sh finish`, which seals when a killed drive did not,
+# both take them from here.
+logscan_android_seal_args() {
+  local endpoint
+  local -a endpoints=()
+  if [[ "$1" == proxy ]]; then
+    printf -- '--expect\n%s\n' pubkey=3 coordinate=4 circle_name=1 petname=1 nostr_group_id=1 mls_group_id=1 event_id=3
+  fi
+  IFS=',' read -r -a endpoints <<<"${HAVEN_E2E_RELAY_2:-},${HAVEN_E2E_BLOSSOM_URLS:-},${HAVEN_E2E_PROFILE_RELAYS:-},${HAVEN_E2E_LOCATION_RELAY:-},${HAVEN_E2E_GATED_INBOX_RELAY:-},${HAVEN_E2E_GATED_STORE_PROBE:-},${HAVEN_E2E_DISCOVERY_RELAY:-}"
+  for endpoint in ${endpoints[@]+"${endpoints[@]}"}; do
+    [[ -z "${endpoint}" ]] || printf -- '--exempt-endpoint\n%s\n' "${endpoint}"
+  done
+  # The recorder's log, scanned before upload, names every route it binds as
+  # `ws://127.0.0.1:<port>` and every upstream it forwards to, and the location
+  # relay, the gated inbox relay's two routes and the discovery relay are
+  # routes of their own.
+  if [[ -n "${WIRE_UPSTREAM:-}" ]]; then
+    for endpoint in "${HAVEN_E2E_LOCATION_RELAY:-}" "${HAVEN_E2E_GATED_INBOX_RELAY:-}" \
+                    "${HAVEN_E2E_GATED_STORE_PROBE:-}" "${HAVEN_E2E_DISCOVERY_RELAY:-}"; do
+      [[ -z "${endpoint}" ]] || printf -- '--exempt-endpoint\n%s\n' "ws://127.0.0.1:${endpoint##*:}"
+    done
+    [[ -z "${WIRE_GATED_UPSTREAM:-}" ]] || printf -- '--exempt-endpoint\n%s\n' "${WIRE_GATED_UPSTREAM}"
+  fi
+  return 0
+}
+
 # The files a relay itself writes, by exact producer: strfry's docker logs
 # (`strfry.<tag>.log`, `strfry2.final.log` — run-m7-background-catchup.sh,
 # run-b5-permission-revocation.sh, run-relay-management.sh), the
@@ -476,7 +507,7 @@ logscan_gate_dir() {
   # it would reach the seal, which rejects it as a flag it does not have — a
   # fail-closed rc, but one whose message blames the wrong verb and sends the
   # reader to the seal's argv for a claim the scan never received.
-  local -a files=() logcat=() drive=() relay=() diag=() sinks=() seal=() segments=()
+  local -a files=() logcat=() drive=() relay=() proxy=() diag=() sinks=() seal=() segments=()
   local f
   while (( $# > 0 )); do
     if [[ "$1" == "--segments" ]]; then
@@ -500,6 +531,7 @@ logscan_gate_dir() {
     case "${f##*/}" in
       *logcat*) logcat+=("${f}") ;;
       *drive*) drive+=("${f}") ;;
+      haven-wire-proxy.log) proxy+=("${f}") ;;
       *) if logscan_is_relay_log "${f##*/}"; then
            relay+=("${f}")
          elif logscan_is_logcat_format "${f}"; then
@@ -518,6 +550,7 @@ logscan_gate_dir() {
   (( ${#logcat[@]} == 0 )) || sinks+=(--sink "logcat=${logcat[*]}")
   (( ${#drive[@]} == 0 )) || sinks+=(--sink "drive=${drive[*]}")
   (( ${#relay[@]} == 0 )) || sinks+=(--sink "relay=${relay[*]}")
+  (( ${#proxy[@]} == 0 )) || sinks+=(--sink "proxy=${proxy[*]}")
   (( ${#diag[@]} == 0 )) || sinks+=(--sink "diag=${diag[*]}")
   unset IFS
   logscan_gate "${profile}" "${needle_dir}" ${seal[@]+"${seal[@]}"} -- \
@@ -531,7 +564,7 @@ logscan_gate_dir() {
 # that the gate seals from what each profile is given, hands every sink to the
 # wrapper, folds the two verdicts, and contains on a leak — never the scanner's
 # patterns, which are the crate's own tests.
-readonly LOGSCAN_GATE_SELF_TEST_FIXTURES=94
+readonly LOGSCAN_GATE_SELF_TEST_FIXTURES=96
 # bash-4-only: mapfile/readarray, coproc, declare -A, case conversion, |&, ;;&,
 # negative substring offsets.
 readonly LOGSCAN_GATE_BASH4_ONLY_RE='(^|[^[:alnum:]_])(mapfile|readarray|coproc)([^[:alnum:]_]|$)|declare[[:space:]]+-[a-zA-Z]*A|\$\{[A-Za-z_][A-Za-z0-9_]*(,,|\^\^)|\|&|;;&|\$\{[^}]*:([[:space:]]+-[0-9]|[0-9]+:[[:space:]]*-[0-9])'
@@ -1039,7 +1072,7 @@ logscan_gate_self_test() {
       logscan_gate_dir host "${tmp}/no-needles" "${ev}" "${tmp}/typed.ndjson" > "${tmp}/gate-out" 2>&1 || true
     if ! grep -qxF -- "${class}=${ev}/${name}" "${scan_argv}" 2>/dev/null; then
       echo "SELF-TEST FAIL (dir walk: ${name}): must be typed ${class}; typed" \
-           "$(grep -oE '^(logcat|drive|relay|diag)=' "${scan_argv}" 2>/dev/null | tr -d '=' | tr '\n' ' ')" >&2
+           "$(grep -oE '^(logcat|drive|relay|proxy|diag)=' "${scan_argv}" 2>/dev/null | tr -d '=' | tr '\n' ' ')" >&2
       fail=1
     fi
   }
@@ -1056,6 +1089,9 @@ logscan_gate_self_test() {
   for name in relay-something-new.log relayed.log relay-poll.b5.err.log blossom.log haven-local-blossom.log; do
     typed_as "${name}" diag
   done
+  # The recorder's own log, and no other name that starts like it.
+  typed_as haven-wire-proxy.log proxy
+  typed_as haven-wire-proxy-b.log diag
   # The CONTENT sniff, under the names the real producers use. A logcat slice
   # (b1's post-pause window, banner included) is `logcat` although nothing in
   # its name says so; a `dumpsys`-shaped diag stays `diag`; and a short file
@@ -1264,7 +1300,7 @@ a plain line no threadtime header covers'
     echo "logscan-gate.sh: SELF-TEST FAILED — ran ${ran} fixture(s), expected exactly ${LOGSCAN_GATE_SELF_TEST_FIXTURES}; a fixture was added or removed without moving the pin" >&2
     return 1
   fi
-  echo "logscan-gate.sh: self-test passed (${ran}/${LOGSCAN_GATE_SELF_TEST_FIXTURES} fixtures: under a pinned environment the proxy profile seals from the sidecar directory with the host needles added, exempting the lane's own endpoints and the bare loopback host without declaring them, then runs scan-logs.sh over every sink, folds the two verdicts, contains on a leak even under a failed seal, fails closed on an absent binary or sidecar, and called twice in one run seals once and scans twice; the host profile seals the host needles alone with no declared plants, treats no sidecar as clean, reuses this run's manifest and still scans; the rules profile seals nothing and runs --rules-only over a plants-free argv, while the manifest profile's --plants-in through it is the scanner's rc 2; logscan_seal alone seals the host argv with the caller's floors, reuses this run's manifest and is a no-op flag-off; the flag-off arm is the floor alone over every sink; usage errors run nothing; the directory walker types every *.log by name — each real relay producer as relay, an unknown relay-prefixed name and the blossom log as diag — then by CONTENT, so a threadtime slice under an unknown name is logcat, a SHORT slice whose every line is threadtime is logcat too while one plain line among them, or no line at all, makes it a diag, and a dumpsys dump and a short file holding one logcat-shaped line stay diag, omits absent classes, forwards extra seal arguments while routing a \`--segments\` claim to the scan alone — over what the walk actually found, so a class one file short still carries the claim the scanner answers rc 3 for, and a valueless one is refused here rather than by the seal — contains on a leak and refuses an empty directory; logscan_permission_extract keeps every android.permission line byte for byte, drops the platform's install paths, signing digests and dexopt state, cannot reach S4's 32-character floor on any line it keeps, and yields the header alone at rc 0 when a dump has no permission line; logscan_http_log_summary counts a third-party server's methods, no-method lines and error keywords while reproducing no digest, npub or auth blob from them, and summarises an empty log as zero lines; no bash-4-only construct, and no bare \`return\` in the library half, which a trap handler on bash < 5.3 would resolve to the status from before the handler)."
+  echo "logscan-gate.sh: self-test passed (${ran}/${LOGSCAN_GATE_SELF_TEST_FIXTURES} fixtures: under a pinned environment the proxy profile seals from the sidecar directory with the host needles added, exempting the lane's own endpoints and the bare loopback host without declaring them, then runs scan-logs.sh over every sink, folds the two verdicts, contains on a leak even under a failed seal, fails closed on an absent binary or sidecar, and called twice in one run seals once and scans twice; the host profile seals the host needles alone with no declared plants, treats no sidecar as clean, reuses this run's manifest and still scans; the rules profile seals nothing and runs --rules-only over a plants-free argv, while the manifest profile's --plants-in through it is the scanner's rc 2; logscan_seal alone seals the host argv with the caller's floors, reuses this run's manifest and is a no-op flag-off; the flag-off arm is the floor alone over every sink; usage errors run nothing; the directory walker types every *.log by name — each real relay producer as relay, the recorder's log as proxy, an unknown relay-prefixed name and the blossom log as diag — then by CONTENT, so a threadtime slice under an unknown name is logcat, a SHORT slice whose every line is threadtime is logcat too while one plain line among them, or no line at all, makes it a diag, and a dumpsys dump and a short file holding one logcat-shaped line stay diag, omits absent classes, forwards extra seal arguments while routing a \`--segments\` claim to the scan alone — over what the walk actually found, so a class one file short still carries the claim the scanner answers rc 3 for, and a valueless one is refused here rather than by the seal — contains on a leak and refuses an empty directory; logscan_permission_extract keeps every android.permission line byte for byte, drops the platform's install paths, signing digests and dexopt state, cannot reach S4's 32-character floor on any line it keeps, and yields the header alone at rc 0 when a dump has no permission line; logscan_http_log_summary counts a third-party server's methods, no-method lines and error keywords while reproducing no digest, npub or auth blob from them, and summarises an empty log as zero lines; no bash-4-only construct, and no bare \`return\` in the library half, which a trap handler on bash < 5.3 would resolve to the status from before the handler)."
   return 0
 }
 
