@@ -443,8 +443,8 @@ done
 status=0
 broken=0
 # Every check runs even after one fails, so a red run names every broken link
-# rather than the first — the same reason repo-guards.yml runs its steps under
-# `if: !cancelled()`.
+# rather than the first — the same reason the guard registry runs every row
+# whatever failed before it.
 run_check() {
   local rc=0
   "$@" || rc=$?

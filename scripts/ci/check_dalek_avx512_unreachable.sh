@@ -23,10 +23,10 @@
 #       stable compiler unless RUSTC_BOOTSTRAP is set (src/backend/mod.rs,
 #       src/lib.rs, build.rs of 4.1.3). Cargokit builds the shipped library with
 #       `rustup run stable` unless cargokit.yaml names another toolchain.
-#       Comments are scanned too, so prose in those paths (repo-guards.yml's
-#       entry for this guard included) must not name a token. A toolchain
-#       reached through indirection (a matrix value, a repository variable)
-#       is not seen.
+#       Comments are scanned too, so prose in those paths (repo-guards.yml,
+#       the workflow that runs this guard, included) must not name a token. A
+#       toolchain reached through indirection (a matrix value, a repository
+#       variable) is not seen.
 #
 # When 4.x leaves every lockfile, dependency_audit.py reports the stale ignore
 # as a finding; this guard is deleted with it.
@@ -231,7 +231,7 @@ version = "0.1.1"'
     >"${t}/.github/repo-guards.yml"
   _case "T2: a token in a workflow's header comment fails (prose is not exempt)" 1 "${t}"
 
-  # The scan reads this guard's own wiring, so its comment must not trip it.
+  # The scan reads the workflow that runs this guard, so its prose must not trip it.
   t="${tmp}/real-wiring"; _tree "${t}"
   cp "${REPO_ROOT}/.github/workflows/repo-guards.yml" "${t}/.github/repo-guards.yml" 2>/dev/null \
     || printf 'RUSTC_BOOTSTRAP: missing\n' >"${t}/.github/repo-guards.yml"

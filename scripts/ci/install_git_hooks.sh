@@ -11,11 +11,11 @@
 #                   self-tests: catches a bad manifest edit in the diff that
 #                   made it, instead of 11 minutes into llvm-cov.
 #                 - scripts/ci/run_source_guards.sh
-#                   The fast source guards from repo-guards.yml, in
-#                   parallel. These catch invariants about the SHAPE of the
-#                   code — an access gate that stopped preceding a read, a
-#                   publish chain that lost its bound. The list is DERIVED
-#                   from the workflow, so it never drifts.
+#                   The guard registry's fast enforcing rows, in parallel.
+#                   These catch invariants about the SHAPE of the code — an
+#                   access gate that stopped preceding a read, a publish
+#                   chain that lost its bound. The list is the registry's,
+#                   so it never drifts from CI.
 #
 # There is deliberately NO pre-push hook. The full gate (both suites under
 # coverage, ~6-11 min) ran there until 2026-08-30 and is now run on demand —

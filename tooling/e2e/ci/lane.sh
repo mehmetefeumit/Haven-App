@@ -28,6 +28,8 @@
 #   render <out-file>             the lane workflow with each row's values and
 #                                 drive command written in, for the workflow
 #                                 guards (scripts/ci/lib/lane_render.sh)
+#   restore <id>                  undo what a runner killed at its cap may have
+#                                 left behind (the row's `restore` names)
 #   finish <id>                   diagnostics when the drive did not pass; the
 #                                 closed-world staging of the upload; exit
 #                                 1 on a leak, a scan's own code when it could
@@ -43,11 +45,11 @@
 # never the runners' local-build fallback); `drive` exits with the runner's
 # code.
 #
-# Step 1 of phase 4 moves one lane (clock-skew). A row may list only what has
-# moved: `oracles` must be empty and `logscan_profile` must be `host` until the
-# wire oracles' dispatch table lands with the first proxy lane, `drive` holds
-# one invocation (the step cap allows one deadline) until a lane with two
-# moves, and the `infra` and `diag` names are the ones this file implements.
+# A row may list only what has moved: `oracles` must be empty and
+# `logscan_profile` must be `host` until the wire oracles' dispatch table lands
+# with the first proxy lane, `drive` holds one invocation (the step cap allows
+# one deadline) until a lane with two moves, and the `infra`, `diag` and
+# `restore` names are the ones this file implements.
 set -Eeuo pipefail
 
 LANE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -64,7 +66,10 @@ APK_DIR="${HAVEN_LANE_APK_DIR:-/tmp/integration-apks}"
 SCANNER_PATH="${REPO_ROOT}/tooling/logscan/target/release/haven-logscan"
 
 readonly KNOWN_INFRA="strfry"
-readonly KNOWN_DIAG="base clock"
+readonly KNOWN_DIAG="base clock services appops location-provider location-permissions network"
+readonly KNOWN_RESTORE="network"
+# The host iptables chain a runner that cuts the network installs.
+readonly OUTAGE_CHAIN=HAVEN_B9_OUTAGE
 # The emulator options every lane shares; a row adds only `-memory`.
 readonly EMULATOR_OPTIONS_BASE="-no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none"
 # step_cap = deadline + 1 (run-with-deadline's kill grace) + 7 (the emulator
@@ -73,8 +78,21 @@ readonly EMULATOR_OPTIONS_BASE="-no-snapshot-save -no-window -gpu swiftshader_in
 readonly STEP_CAP_OVER_DEADLINE=10
 # The sum of every capped step of the lane workflow but the drive; the
 # self-test re-adds them from the workflow text, so the two cannot drift.
-readonly TEMPLATE_FIXED_CAPS=65
+readonly TEMPLATE_FIXED_CAPS=66
 readonly BUILD_INFO_SCHEMA=1
+# What android-build.yml's Build step is capped at (the self-test ties the two)
+# and what a shard can take of it: a cold build for its first env (the longest
+# of 15 in runs 51817294543, 51691257989 and 51524942587), as much again for
+# each other env, because what its Dart half alone takes is not measured yet, a
+# warm build for every further APK of an env (build_apk_with_retry.sh's 33-61 s)
+# and that script's retry budget.
+readonly BUILD_STEP_CAP_SECS=1800
+readonly BUILD_COLD_SECS=684 BUILD_WARM_SECS=61 BUILD_RETRY_SECS=180
+# The bounds on the failure diagnostics' adb calls: each one, and all together.
+# A wedged guest answers none, and `finish` must still reach its staging, or a
+# red lane loses every capture. Not readonly: the self-test shortens them.
+DIAG_CALL_SECS=30
+DIAG_BUDGET_SECS=240
 
 die() { echo "lane.sh: $*" >&2; exit 2; }
 note() { echo "lane.sh: $*" >&2; }
@@ -153,11 +171,12 @@ validate() {
          then err($id; "logs must be absolute /tmp/<dir> paths") else empty end),
         (if $r.oracles != [] then err($id; "oracles must be empty until their dispatch table lands") else empty end),
         (if ($r.diag | type) != "array" then err($id; "diag must be an array") else empty end),
+        (if ($r.restore | type) != "array" then err($id; "restore must be an array") else empty end),
         (if $r.caller != "e2e-android" then err($id; "caller must be e2e-android") else empty end),
         (if $r.release_gate != false then err($id; "release_gate rows need check_ci_verdict.sh to learn them first") else empty end),
         (if $r.nightly != false then err($id; "nightly rows need e2e-nightly.yml to call the lane workflow first") else empty end),
-        (if ($r | keys - ["id","platform","why","env","apks","device","infra","drive","deadline_min","uncapped_min","uncapped_measured","logscan_profile","logs","oracles","diag","caller","release_gate","nightly"] | length) > 0
-         then err($id; "unknown field(s) \($r | keys - ["id","platform","why","env","apks","device","infra","drive","deadline_min","uncapped_min","uncapped_measured","logscan_profile","logs","oracles","diag","caller","release_gate","nightly"] | join(","))") else empty end)
+        (if ($r | keys - ["id","platform","why","env","apks","device","infra","drive","deadline_min","uncapped_min","uncapped_measured","logscan_profile","logs","oracles","diag","restore","caller","release_gate","nightly"] | length) > 0
+         then err($id; "unknown field(s) \($r | keys - ["id","platform","why","env","apks","device","infra","drive","deadline_min","uncapped_min","uncapped_measured","logscan_profile","logs","oracles","diag","restore","caller","release_gate","nightly"] | join(","))") else empty end)
       )
     end
   ' "${MANIFEST}" || echo "manifest: does not parse as JSON"
@@ -173,11 +192,18 @@ validate() {
     while IFS= read -r name; do
       [[ " ${KNOWN_DIAG} " == *" ${name} "* ]] || echo "${id}: unknown diag slice '${name}'"
     done < <(jq -r '.diag[]?' <<<"${row}")
+    while IFS= read -r name; do
+      [[ " ${KNOWN_RESTORE} " == *" ${name} "* ]] || echo "${id}: unknown restore '${name}'"
+    done < <(jq -r '.restore[]?' <<<"${row}")
     while IFS= read -r t; do
       [[ -f "${REPO_ROOT}/haven/${t}" ]] || echo "${id}: target haven/${t} does not exist"
     done < <(jq -r '.apks[]?.target // empty' <<<"${row}")
     while IFS= read -r arg; do
-      [[ -f "${REPO_ROOT}/${arg}" ]] || echo "${id}: runner ${arg} does not exist"
+      if [[ ! -f "${REPO_ROOT}/${arg}" ]]; then
+        echo "${id}: runner ${arg} does not exist"
+      elif grep -qE '^[^#]*airplane-mode' "${REPO_ROOT}/${arg}" && ! jq -e '.restore | index("network")' <<<"${row}" >/dev/null; then
+        echo "${id}: ${arg} cuts the network, so the row must list restore: network"
+      fi
     done < <(jq -r '.drive[]?.argv[0]? // empty' <<<"${row}")
     while IFS= read -r arg; do
       name="${arg#\{apk:}"; name="${name%\}}"
@@ -216,11 +242,27 @@ emulator_options_of() {
 
 cmd_plan() {
   require_valid
-  # Longest deadline first, dealt round-robin over at most two build shards,
-  # so the long lanes' builds are spread rather than typed. Each lane carries
-  # its shard: it downloads that shard's APKs and nothing else.
-  local assign
-  assign="$(jq -c '[.lanes | sort_by(-.deadline_min, .id) | to_entries[] | {id: .value.id, shard: (.key % 2 + 1 | tostring)}]' "${MANIFEST}")"
+  # One build shard per receive path: no define is read back from an APK, and a
+  # lane whose APK kept another row's HAVEN_LIVE_SYNC would still run, proving
+  # the other path. Within a shard the rows are sorted by env, so `build` clears
+  # its Dart outputs as seldom as it can. Each lane carries its shard: it
+  # downloads that shard's APKs and nothing else.
+  local assign refused
+  assign="$(jq -c '
+    .lanes | group_by(.env.HAVEN_LIVE_SYNC) | to_entries
+    | map((.key + 1 | tostring) as $shard | .value | sort_by(.env, .id)[] | {id, shard: $shard})
+  ' "${MANIFEST}")"
+  # A shard that outgrew the Build step's cap is refused here, not by a CI
+  # timeout.
+  refused="$(jq -r --argjson assign "${assign}" --argjson cap "${BUILD_STEP_CAP_SECS}" \
+    --argjson cold "${BUILD_COLD_SECS}" --argjson warm "${BUILD_WARM_SECS}" --argjson retry "${BUILD_RETRY_SECS}" '
+    INDEX(.lanes[]; .id) as $rows | $assign | group_by(.shard)[]
+    | .[0].shard as $shard | map($rows[.id]) as $r
+    | ($r | map(.env) | unique | length) as $envs | ($r | map(.apks | length) | add) as $apks
+    | ($envs * $cold + ($apks - $envs) * $warm + $retry) as $worst
+    | (if $worst > $cap then "build shard \($shard): \($apks) APK(s) of \($envs) env(s) can take \($worst) s, over the \($cap / 60) min cap of android-build.yml\u0027s Build step (BUILD_STEP_CAP_SECS)" else empty end)
+  ' "${MANIFEST}")"
+  [[ -z "${refused}" ]] || die "${refused}"
   local id row lanes='[]' entry
   while IFS= read -r id; do
     row="$(row_of "${id}")"
@@ -238,9 +280,24 @@ cmd_plan() {
   echo "build_shards=$(jq -c 'group_by(.shard) | map({shard: .[0].shard, lanes: (map(.id) | join(" "))})' <<<"${assign}")"
 }
 
+# build_row <row> — the row's APKs through the lanes' one builder, its env as
+# their defines: the builder bakes the relay and the receive path itself, and
+# every other key goes to it as a define of the same name.
+build_row() {
+  local -a targets=() defines=()
+  mapfile -t targets < <(jq -r '.apks[].target' <<<"$1")
+  mapfile -t defines < <(jq -r '.env | to_entries[] | select(.key | IN("HAVEN_E2E_RELAY", "HAVEN_LIVE_SYNC") | not)
+    | "--dart-define=\(.key)=\(.value)"' <<<"$1")
+  (
+    while IFS=$'\t' read -r k v; do export "${k}=${v}"; done < <(jq -r '.env | to_entries[] | "\(.key)\t\(.value)"' <<<"$1")
+    cd "${REPO_ROOT}/haven"
+    bash ../tooling/e2e/ci/build-integration-apks.sh ${defines[@]+"${defines[@]}"} "${targets[@]}"
+  )
+}
+
 cmd_build() {
   (( $# >= 2 )) || die "usage: build <out-dir> <id>..."
-  local out="$1" id row t name dest first_env="" commit flutter_version
+  local out="$1" id row t name dest env_sum prev_env="" commit flutter_version
   shift
   require_valid
   commit="$(git -C "${REPO_ROOT}" rev-parse HEAD)"
@@ -248,30 +305,27 @@ cmd_build() {
   [[ "${flutter_version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+ ]] || die "could not read the Flutter version"
   for id in "$@"; do
     row="$(row_of "${id}")"
-    # Two define sets in one build tree is a sequence nothing here has proved
-    # leaves no define behind (Appendix A.9); refuse it until it is proved.
-    if [[ -n "${first_env}" && "$(env_sha256 "${row}")" != "${first_env}" ]]; then
-      die "rows with different env in one build job ('${id}'): define carry-over across builds is unproved"
+    # No define of the previous row may survive into this one's APKs, so what
+    # Gradle and Flutter kept of its Dart build goes. cargokit's Rust target
+    # (haven/build/rust_lib_haven) stays: no define reaches it, and it is the
+    # expensive half.
+    env_sum="$(env_sha256 "${row}")"
+    if [[ -n "${prev_env}" && "${env_sum}" != "${prev_env}" ]]; then
+      rm -rf "${REPO_ROOT:?}/haven/build/app" "${REPO_ROOT:?}/haven/.dart_tool/flutter_build"
     fi
-    first_env="$(env_sha256 "${row}")"
-    local -a targets=()
-    mapfile -t targets < <(jq -r '.apks[].target' <<<"${row}")
-    (
-      while IFS=$'\t' read -r k v; do export "${k}=${v}"; done < <(jq -r '.env | to_entries[] | "\(.key)\t\(.value)"' <<<"${row}")
-      cd "${REPO_ROOT}/haven"
-      bash ../tooling/e2e/ci/build-integration-apks.sh "${targets[@]}"
-    )
+    prev_env="${env_sum}"
+    build_row "${row}"
     dest="${out}/android-apks-${id}"
     mkdir -p "${dest}"
     local apks='[]'
-    for t in "${targets[@]}"; do
+    while IFS= read -r t; do
       name="$(apk_name "${t}")"
       cp "${APK_DIR}/${name}.apk" "${dest}/${name}.apk"
       apks="$(jq -c --arg n "${name}" --arg t "${t}" --arg s "$(sha256_of "${dest}/${name}.apk")" \
         '. + [{name: $n, target: $t, sha256: $s}]' <<<"${apks}")"
-    done
+    done < <(jq -r '.apks[].target' <<<"${row}")
     jq -n --argjson schema "${BUILD_INFO_SCHEMA}" --arg lane "${id}" --arg commit "${commit}" \
-      --argjson env "$(jq -c '.env' <<<"${row}")" --arg env_sha256 "$(env_sha256 "${row}")" \
+      --argjson env "$(jq -c '.env' <<<"${row}")" --arg env_sha256 "${env_sum}" \
       --arg flutter "${flutter_version}" --argjson apks "${apks}" \
       '{schema: $schema, lane: $lane, commit: $commit, env: $env, env_sha256: $env_sha256,
         flutter_version: $flutter, apks: $apks}' > "${dest}/build-info.json"
@@ -469,8 +523,30 @@ cmd_render() {
     || die "render wrote a drive command for some rows only"
 }
 
+# cmd_restore <id> — the belt for a runner whose own EXIT trap never ran (a
+# step cap's SIGKILL): a guest left in airplane mode, or a host chain left
+# rejecting the relay's port, would break what follows in the job and read as
+# a product failure. Best effort: what is not there cannot be undone, and adb
+# has no device once the emulator action has torn it down.
+cmd_restore() {
+  (( $# == 1 )) || die "usage: restore <id>"
+  local row name
+  row="$(row_of "$1")"
+  while IFS= read -r name; do
+    case "${name}" in
+      network)
+        timeout 30 adb shell cmd connectivity airplane-mode disable </dev/null || true
+        sudo iptables -D OUTPUT -j "${OUTAGE_CHAIN}" 2>/dev/null || true
+        sudo iptables -F "${OUTAGE_CHAIN}" 2>/dev/null || true
+        sudo iptables -X "${OUTAGE_CHAIN}" 2>/dev/null || true
+        ;;
+      *) die "unknown restore '${name}'" ;;
+    esac
+  done < <(jq -r '.restore[]' <<<"${row}")
+}
+
 # The diagnostic slices, the old lane steps' text verbatim. `base` is the
-# shared head every Android lane wrote; the rest are a lane's own subject.
+# shared head every Android lane wrote; the rest are one subject each.
 diag_slice() {
   case "$1" in
     base)
@@ -484,45 +560,102 @@ diag_slice() {
       free -h || true
       echo
       echo "=== adb devices -l (after reconnect attempt) ==="
-      adb devices -l || true
+      diag_adb devices -l || true
       ;;
     clock)
       echo
       echo "=== host vs device clock (the lane's own subject) ==="
       echo "host   $(date -u +%s)"
-      echo "device $(adb shell date -u +%s 2>/dev/null | tr -dc '0-9')"
+      echo "device $(diag_adb shell date -u +%s 2>/dev/null | tr -dc '0-9')"
       echo
       echo "=== automatic-time settings (must both read 0) ==="
-      echo "auto_time      $(adb shell settings get global auto_time 2>/dev/null | tr -d '\r')"
-      echo "auto_time_zone $(adb shell settings get global auto_time_zone 2>/dev/null | tr -d '\r')"
+      echo "auto_time      $(diag_adb shell settings get global auto_time 2>/dev/null | tr -d '\r')"
+      echo "auto_time_zone $(diag_adb shell settings get global auto_time_zone 2>/dev/null | tr -d '\r')"
+      ;;
+    services)
+      echo
+      echo "=== running services (app slice) ==="
+      diag_adb shell dumpsys activity services com.oblivioustech.haven || true
+      ;;
+    appops)
+      echo
+      echo "=== appops location slice ==="
+      diag_adb shell cmd appops get com.oblivioustech.haven || true
+      ;;
+    location-provider)
+      echo
+      echo "=== location provider state ==="
+      diag_adb shell cmd location is-location-enabled || true
+      ;;
+    location-permissions)
+      echo
+      echo "=== location permission state ==="
+      diag_adb shell dumpsys package com.oblivioustech.haven \
+        | grep -E 'ACCESS_(FINE|COARSE|BACKGROUND)_LOCATION' || true
+      ;;
+    network)
+      echo
+      echo "=== airplane mode ==="
+      diag_adb shell settings get global airplane_mode_on || true
+      echo
+      echo "=== active default network ==="
+      diag_adb shell dumpsys connectivity 2>/dev/null | head -30 || true
+      echo
+      echo "=== host iptables OUTPUT ==="
+      sudo iptables -L OUTPUT -n -v --line-numbers || true
       ;;
     *) die "unknown diag slice '$1'" ;;
   esac
+}
+
+# diag_adb <args...> — the diagnostics' only way to the device: bounded by
+# DIAG_CALL_SECS and by what is left of the diagnostics' budget, and a call
+# that did not answer is recorded in a file, since a slice may filter or
+# discard its output.
+diag_adb() {
+  local left=$(( DIAG_DEADLINE - SECONDS )) rc=0
+  (( left < DIAG_CALL_SECS )) || left="${DIAG_CALL_SECS}"
+  # `adb shell` reads stdin, which in diag_text is the list of slices to come.
+  if (( left > 0 )); then timeout -k 5 "${left}" adb "$@" </dev/null || rc=$?; else rc=124; fi
+  (( rc != 124 && rc != 137 )) || echo "no answer in time: adb $*" >> "${STATE}/diag.timeouts"
+  return "${rc}"
+}
+
+# diag_text <row> <adb state> <device state> — the row's slices, in its order.
+diag_text() {
+  local slice
+  while IFS= read -r slice; do diag_slice "${slice}" "$2" "$3"; done < <(jq -r '.diag[]' <<<"$1")
 }
 
 # capture_diag <row> — the old `if: failure()` diagnostics step: written as
 # `diag.log` into the row's first log directory (`.log`, so the staging scan
 # below walks it too) and scanned at once, a leak withholding it.
 capture_diag() {
-  local row="$1" dir sdk adb_state=absent device_state=none devices="" slice rc=0
+  local row="$1" dir sdk adb_state=absent device_state=none devices="" rc=0
   dir="$(jq -r '.logs[0]' <<<"${row}")"
   mkdir -p "${dir}" "${STATE}"
+  rm -f "${STATE}/diag.timeouts"
+  DIAG_DEADLINE=$(( SECONDS + DIAG_BUDGET_SECS ))
   # `adb` reaches PATH only through the emulator action; when it never ran,
   # resolve it from the SDK and say in fixed words which case this is.
   sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
   if [[ -n "${sdk}" ]]; then PATH="${sdk}/platform-tools:${PATH}"; fi
   if command -v adb >/dev/null 2>&1; then adb_state=resolved; fi
   if [[ "${adb_state}" == resolved ]]; then
-    adb reconnect offline >/dev/null 2>&1 || true
-    devices="$(adb devices 2>/dev/null || true)"
+    diag_adb reconnect offline >/dev/null 2>&1 || true
+    devices="$(diag_adb devices 2>/dev/null || true)"
   fi
   if grep -qE '^[^[:space:]]+[[:space:]]+[a-z]+$' <<<"${devices}"; then
     device_state=present
-    timeout 60 adb wait-for-device || true
+    diag_adb wait-for-device || true
   fi
   {
-    while IFS= read -r slice; do diag_slice "${slice}" "${adb_state}" "${device_state}"; done \
-      < <(jq -r '.diag[]' <<<"${row}")
+    diag_text "${row}" "${adb_state}" "${device_state}"
+    if [[ -s "${STATE}/diag.timeouts" ]]; then
+      echo
+      echo "=== adb calls that did not answer ==="
+      cat "${STATE}/diag.timeouts"
+    fi
   } > "${dir}/diag.log" 2>&1 || true
   diag_scan "${dir}/diag.log" "${STATE}/diag.ndjson" || rc=$?
   if (( rc == 1 )); then
@@ -684,11 +817,18 @@ cmd_teardown() {
 # --self-test — every subcommand but the device's, against fixtures: the
 # manifest rules (one mutation each), the input checks, the drive's exit code
 # and argv, the closed-world staging and the verdict. The real manifest is
-# planned too, and its clock-skew row held to the old workflow's emulator
-# options while both run.
+# planned too, and each row whose old workflow still runs is held to that file
+# (compare_with_old); clock-skew's is deleted (parity shown,
+# docs/CI_RESTRUCTURE_PLAN.md §8.4), so its caps, emulator options and drive
+# command are pinned here as literals.
 self_test() {
-  local fails=0 n=0
-  local -r SELF_TEST_CASES=110
+  local fails=0 n=0 frozen migrating
+  # The migrating rows and their old workflows, from the guard that freezes
+  # those files; COMPARED cases run for each.
+  frozen="$(awk '/^readonly FROZEN="$/ { f = 1; next } f && /^"$/ { exit } f' "${REPO_ROOT}/scripts/ci/check_migrating_lanes_frozen.sh")"
+  migrating="$(awk '$3 != "retired" && $3 != "new" { print $1 "\t" $2 }' <<<"${frozen}")"
+  local -r COMPARED=8
+  local -r SELF_TEST_CASES=$(( 131 + COMPARED * $(grep -c . <<<"${migrating}" || true) ))
   # Globals, not locals: the EXIT trap that removes them runs after this
   # function has returned. The staging rule wants the fixture's log directory
   # directly under /tmp.
@@ -707,6 +847,105 @@ self_test() {
   echo "lane.sh --self-test"
   local self="${LANE_DIR}/lane.sh"
 
+  # Readers of a job's text, comments and blank lines dropped.
+  job_text() { # job_text <file> <job>
+    awk -v job="$2" '/^ *(#|$)/ { next } /^  [A-Za-z0-9_-]+:$/ { on = ($1 == job ":"); next } on' "$1"
+  }
+  step_text() { # step_text <job text> <regex> — the first step that matches
+    awk -v re="$2" '
+      function flush() { if (!done && step ~ re) { printf "%s", step; done = 1 } step = "" }
+      /^    steps:$/ { on = 1; next }
+      !on { next }
+      /^      - / { flush() }
+      { step = step $0 "\n" }
+      END { flush() }' <<<"$1"
+  }
+  run_text() { # run_text <step text> — its run: command, dedented
+    awk '/^        run: \|$/ { f = 1; next } /^        run: / { sub(/^ *run: /, ""); print; exit }
+         f && /^ {0,8}[^ ]/ { exit } f { sub(/^          /, ""); print }' <<<"$1"
+  }
+  job_env() { # job_env <job text> — its `env:` as sorted KEY=value lines
+    awk '/^    env:$/ { f = 1; next } f && /^ {0,4}[^ ]/ { exit } f' <<<"$1" \
+      | sed -E 's/^ +([A-Z0-9_]+): "?([^"]*)"?$/\1=\2/' | LC_ALL=C sort
+  }
+  emulator_inputs() { # emulator_inputs <step text> — the action's `with:`, one line per key, folds joined
+    awk '/^        with:$/ { f = 1; next } !f { next } /^        [^ ]/ { exit }
+         /^          [a-z-]+:/ { if (l != "") print l; sub(/^ +/, ""); sub(/: >-$/, ":"); l = $0; next }
+         { sub(/^ +/, ""); l = l " " $0 } END { print l }' <<<"$1"
+  }
+  cap_of() { sed -n 's/^ *timeout-minutes: \([0-9]*\).*/\1/p' <<<"$1" | head -n 1; }
+
+  # compare_with_old <id> <old workflow> — a migrating row against the job it
+  # must equal: the rendered lane job and lane.sh's own functions on one side,
+  # the frozen file on the other. Commands are compared by running both under
+  # stubs, so a rewording that changes nothing passes and a lost line does not.
+  compare_with_old() {
+    local id="$1" file="$2" row old new old_step new_step got want
+    row="$(row_of "${id}")"
+    old="$(job_text "${REPO_ROOT}/${file}" "$(sed -n 's/^    name: //p' "${REPO_ROOT}/${file}" | head -n 1)")"
+    new="$(job_text "${tmp}/rendered.yml" "lane-${id}")"
+    # same <what> <old value> <new value>: equal, and the old one was readable.
+    same() {
+      if [[ -n "$2" && "$2" == "$3" ]]; then ok "${id}: $1: the old job's"
+      else bad "${id}: $1: not what ${file} has"; diff <(echo "$2") <(echo "$3") | sed 's/^/       | /' || true; fi
+    }
+    same "job env" "$(job_env "${old}")" "$(job_env "${new}" | grep -vE '^HAVEN_(LANE|SCANNER_SHA256)=')"
+    old_step="$(step_text "${old}" 'uses: reactivecircus')"
+    new_step="$(step_text "${new}" 'uses: reactivecircus')"
+    same "emulator options and drive command" \
+      "$(emulator_inputs "${old_step}" | sed "s/\"e2e-${id} drive\"/\"${id} drive\"/")" "$(emulator_inputs "${new_step}")"
+    # The job cap may only exceed the old one: the template has a step (the
+    # belt) whose cap the old job did not count.
+    if [[ "$(cap_of "${old_step}")" == "$(cap_of "${new_step}")" ]] && (( $(cap_of "${new}") >= $(cap_of "${old}") )); then
+      ok "${id}: the drive cap is the old step's, the job cap no smaller"
+    else
+      bad "${id}: caps $(cap_of "${new_step}")/$(cap_of "${new}") against ${file}'s $(cap_of "${old_step}")/$(cap_of "${old}")"
+    fi
+    same "uncapped minutes and their provenance" \
+      "$(sed -n 's/^ *# job-uncapped-minutes: //p' "${REPO_ROOT}/${file}")" \
+      "$(sed -n "/^  lane-${id}:\$/,/^    timeout-minutes/s/^ *# job-uncapped-minutes: //p" "${tmp}/rendered.yml")"
+    same "log directories uploaded" \
+      "$(step_text "${old}" 'uses: actions/upload-artifact' | sed -nE 's|^ +(/tmp/[^ ]+)/$|\1|p')" "$(jq -r '.logs[]' <<<"${row}")"
+
+    # What reaches the one Gradle wrapper from the old build step and from
+    # `lane.sh build`. A define only the old builder passed must be the Dart
+    # default it restates.
+    local bt="${tmp}/build-${id}" missing d
+    mkdir -p "${bt}/tooling/e2e/ci" "${bt}/haven"
+    touch "${bt}/haven/pubspec.yaml"
+    while IFS= read -r d; do mkdir -p "${bt}/haven/$(dirname "${d}")"; cp "${REPO_ROOT}/haven/${d}" "${bt}/haven/${d}"; done \
+      < <(jq -r '.apks[].target' <<<"${row}")
+    for d in "${LANE_DIR}"/build-*.sh; do
+      sed "s|/tmp/integration-apks|${bt}/out|; s|^readonly BUILD_WRAPPER=.*|readonly BUILD_WRAPPER=${bt}/wrapper|" "${d}" > "${bt}/tooling/e2e/ci/${d##*/}"
+    done
+    printf '%s\n' '#!/usr/bin/env bash' 'printf "%s\n" "$@" >> "${WRAPPER_ARGS}"' \
+      'mkdir -p build/app/outputs/flutter-apk && echo apk > build/app/outputs/flutter-apk/app-debug.apk' \
+      > "${bt}/wrapper"
+    chmod +x "${bt}/wrapper"
+    ( cd "${bt}/haven"
+      while IFS= read -r d; do export "${d?}"; done < <(job_env "${old}")
+      WRAPPER_ARGS="${bt}/old" bash -c "$(run_text "$(step_text "${old}" 'build-[a-z0-9-]+-apks?[.]sh')" | grep -E 'build-[a-z0-9-]+-apks?[.]sh')"
+    ) >"${bt}/log" 2>&1 || true
+    ( REPO_ROOT="${bt}" WRAPPER_ARGS="${bt}/new"; export WRAPPER_ARGS; build_row "${row}" ) >>"${bt}/log" 2>&1 || true
+    missing="$(LC_ALL=C comm -3 <(LC_ALL=C sort "${bt}/old") <(LC_ALL=C sort "${bt}/new") 2>&1 | while IFS= read -r d; do
+      [[ "${d}" =~ ^--dart-define=([A-Z0-9_]+)=(.*)$ ]] \
+        && jq -r '.apks[].target' <<<"${row}" | sed "s|^|${REPO_ROOT}/haven/|" | xargs grep -hA1 "'${BASH_REMATCH[1]}'" \
+          | grep -F "defaultValue: '${BASH_REMATCH[2]}'" >/dev/null || echo "${d}"
+    done)"
+    if [[ -s "${bt}/old" && -z "${missing}" ]]; then ok "${id}: the APKs are built from the old step's targets and defines"
+    else bad "${id}: the build differs from ${file}'s (indented: only the new one): ${missing:-no old build ran}"; sed 's/^/       | /' "${bt}/log" | tail -5; fi
+
+    # The failure diagnostics, and the belt.
+    want="$(run_text "$(step_text "${old}" 'name: Capture host [+] emulator diagnostics')" | awk '/^\{$/ { f = 1; next } /^\} > / { exit } f')"
+    [[ -z "${want}" ]] || want="$(PATH="${tmp}/stub:${PATH}" adb_state=resolved device_state=present bash -c "${want}" 2>&1 </dev/null)"
+    got="$(PATH="${tmp}/stub:${PATH}"; DIAG_DEADLINE=$(( SECONDS + 600 )); diag_text "${row}" resolved present 2>&1)"
+    same "failure diagnostics" "${want}" "${got}"
+    want="$(run_text "$(step_text "${old}" 'name: Restore ')")"
+    want="belt: $(PATH="${tmp}/stub:${PATH}" bash -c "${want}" 2>&1 </dev/null)"
+    got="belt: $(PATH="${tmp}/stub:${PATH}"; cmd_restore "${id}" 2>&1)"
+    same "connectivity belt" "${want}" "${got}"
+  }
+
   # 1. The real manifest plans, and its derived values are today's.
   local plan
   if plan="$(bash "${self}" plan 2>"${tmp}/err")"; then
@@ -715,10 +954,8 @@ self_test() {
     lanes="$(sed -n 's/^android=//p' <<<"${plan}")"
     [[ "$(jq -r '.[] | select(.id == "clock-skew") | .step_cap' <<<"${lanes}")" == 41 ]] \
       && ok "clock-skew's drive step cap is 41, the old step's" || bad "clock-skew's drive step cap is not 41"
-    local old
-    old="$(awk '/emulator-options: >-/{f=1; next} f && /^ *[a-z-]+:/{exit} f{sub(/^ +/, ""); printf "%s ", $0}' \
-      "${REPO_ROOT}/.github/workflows/e2e-clock-skew.yml" | sed 's/ $//')"
-    [[ -n "${old}" && "$(jq -r '.[] | select(.id == "clock-skew") | .emulator_options' <<<"${lanes}")" == "${old}" ]] \
+    local old='-no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -memory 6144'
+    [[ "$(jq -r '.[] | select(.id == "clock-skew") | .emulator_options' <<<"${lanes}")" == "${old}" ]] \
       && ok "clock-skew's emulator options equal the old workflow's" || bad "clock-skew's emulator options differ from the old workflow's (${old})"
     jq -e 'length > 0 and all(.[]; (.lanes | length) > 0)' <<<"$(sed -n 's/^build_shards=//p' <<<"${plan}")" >/dev/null \
       && ok "every build shard has a lane" || bad "a build shard is empty"
@@ -727,19 +964,53 @@ self_test() {
   fi
   # The rendering the workflow guards read: one job per row, no matrix
   # reference left, and clock-skew's drive command the old step's argv but
-  # for the deadline's label (phase 4's argv diff, kept while both run).
+  # for the deadline's label (phase 4's argv diff).
   if bash "${self}" render "${tmp}/rendered.yml" 2>"${tmp}/err"; then
     ok "the real manifest renders"
     [[ "$(grep -c '^  lane-[a-z0-9-]*:$' "${tmp}/rendered.yml")" == "$(jq '[.lanes[] | select(.caller == "e2e-android")] | length' "${MANIFEST}")" ]] \
       && ok "the rendering has one job per row" || bad "the rendering's jobs are not the rows"
     local new_cmd old_cmd
-    new_cmd="$(sed -n 's/^          script: //p' "${tmp}/rendered.yml")"
-    old_cmd="$(sed -n 's/^          script: //p' "${REPO_ROOT}/.github/workflows/e2e-clock-skew.yml")"
-    [[ -n "${old_cmd}" && "${new_cmd}" == "${old_cmd/\"e2e-clock-skew drive\"/\"clock-skew drive\"}" ]] \
+    new_cmd="$(sed -n 's/^          script: //p' <<<"$(job_text "${tmp}/rendered.yml" lane-clock-skew)")"
+    old_cmd='bash tooling/e2e/ci/run-with-deadline.sh 31m "e2e-clock-skew drive" -- bash tooling/e2e/ci/run-b8-clock-skew.sh /tmp/integration-apks/b8_clock_skew_test.apk integration_test/b8_clock_skew_test.dart'
+    [[ "${new_cmd}" == "${old_cmd/\"e2e-clock-skew drive\"/\"clock-skew drive\"}" ]] \
       && ok "clock-skew's drive command is the old step's" || bad "clock-skew's drive command differs: '${new_cmd}' vs '${old_cmd}'"
   else
     bad "the real manifest does not render: $(tail -3 "${tmp}/err")"
   fi
+  # Stubs that say what they were called with, and answer enough for a filter
+  # or a `head` a slice lost to show. `adb shell` reads its stdin, as the real
+  # one does.
+  mkdir -p "${tmp}/stub"
+  local c
+  for c in adb sudo df free; do
+    printf '%s\n' '#!/usr/bin/env bash' 'echo "${0##*/} $*"' 'printf "%s\n" ACCESS_{FINE,COARSE,BACKGROUND,MOCK}_LOCATION' 'seq 40' \
+      > "${tmp}/stub/${c}"
+  done
+  echo '[[ "${0##*/} ${1:-}" != "adb shell" ]] || cat >/dev/null' >> "${tmp}/stub/adb"
+  chmod +x "${tmp}"/stub/*
+  # A table this cannot read would compare nothing and pass.
+  [[ -n "${frozen}" && "$(awk '{ print $1 }' <<<"${frozen}" | LC_ALL=C sort)" == "$(jq -r '.lanes[].id' "${MANIFEST}" | LC_ALL=C sort)" ]] \
+    && ok "every row is in the table that names its old workflow" || bad "check_migrating_lanes_frozen.sh's table does not name exactly the manifest's rows"
+  local mid mfile
+  while IFS=$'\t' read -r mid mfile; do
+    [[ -z "${mid}" ]] || compare_with_old "${mid}" "${mfile}"
+  done <<<"${migrating}"
+  # The belt's place: under always(), after the drive, ahead of every step that
+  # needs the network or judges the lane.
+  local belt
+  belt="$(awk '/^      - name: /{ step = $0; cond = "" } /^        if: /{ cond = $0 }
+      /lane\.sh drive/{ drive = NR } /lane\.sh restore/{ belt = NR; bcond = cond }
+      /lane\.sh finish|upload-artifact|lane\.sh teardown/ && !next_step { next_step = NR }
+      END { print (drive && drive < belt && belt < next_step && bcond == "        if: always()") ? "held" : "lost" }' "${LANE_WORKFLOW}")"
+  [[ "${belt}" == held ]] && ok "the belt runs under always(), between the drive and all that follows" \
+    || bad "the lane workflow's restore step is not an always() step right after the drive"
+  # The chain the belt removes is the one the runner installs.
+  local chain_ok=1 runner
+  while IFS= read -r runner; do
+    grep -qxF "readonly HOST_CHAIN=\"${OUTAGE_CHAIN}\"" "${REPO_ROOT}/${runner}" || chain_ok=0
+  done < <(jq -r '.lanes[] | select(.restore | index("network")) | .drive[0].argv[0]' "${MANIFEST}")
+  (( chain_ok )) && ok "the belt names the chain its runners install" || bad "a runner's HOST_CHAIN is not ${OUTAGE_CHAIN}"
+
   # A drive line render does not replace exactly is refused, not hidden.
   local wf
   for wf in '; sleep 7200' 'BLOCK' 'CONTINUED'; do
@@ -758,6 +1029,14 @@ self_test() {
   [[ "${sum}" == "${TEMPLATE_FIXED_CAPS}" ]] \
     && ok "TEMPLATE_FIXED_CAPS (${TEMPLATE_FIXED_CAPS}) is the lane workflow's fixed step caps" \
     || bad "TEMPLATE_FIXED_CAPS is ${TEMPLATE_FIXED_CAPS} but the lane workflow's fixed step caps sum to ${sum}"
+  # step_cap <workflow> <step name> — that step's cap in minutes.
+  step_cap() { sed -n "/^      - name: $2\$/,/^      - /s/^        timeout-minutes: \([0-9]*\).*/\1/p" "${REPO_ROOT}/.github/workflows/$1"; }
+  [[ "$(step_cap android-build.yml "Build the shard's APKs")" == "$(( BUILD_STEP_CAP_SECS / 60 ))" ]] \
+    && ok "BUILD_STEP_CAP_SECS is the Build step's cap" || bad "BUILD_STEP_CAP_SECS is ${BUILD_STEP_CAP_SECS} but android-build.yml caps the Build step at $(step_cap android-build.yml "Build the shard's APKs") min"
+  # Staging and both scans took 64 s in a red run (51889295690); half the cap
+  # is left to them.
+  (( DIAG_BUDGET_SECS + 5 <= $(step_cap e2e-android-lanes.yml "Finish the lane") * 30 )) \
+    && ok "the diagnostics may take at most half of finish's cap" || bad "the diagnostics' ${DIAG_BUDGET_SECS} s leave finish's cap too little for staging"
 
   # A fixture tree: a git repo holding two targets and one runner.
   local root="${tmp}/root"
@@ -771,6 +1050,7 @@ echo ran >> "${FIXTURE_OUT}/ran"
 exit "${FIXTURE_RC:-0}"
 EOF
   cp "${LANE_DIR}/run-with-deadline.sh" "${root}/tooling/e2e/ci/"
+  printf '#!/usr/bin/env bash\nadb shell cmd connectivity airplane-mode enable\n' > "${root}/tooling/e2e/ci/run-outage.sh"
   echo 'readonly PINNED_LANE_IDS="fx"' > "${root}/scripts/ci/pins.sh"
   git -C "${root}" init -q && git -C "${root}" -c user.email=t@t -c user.name=t commit -q --allow-empty -m fixture
   local good='{"schema":1,"why":"fixture","lanes":[{"id":"fx","platform":"android","why":"fixture",
@@ -779,7 +1059,7 @@ EOF
     "device":{"api":34,"image":"google_apis","memory_mb":6144},"infra":["strfry"],
     "drive":[{"argv":["tooling/e2e/ci/run-fixture.sh","{apk:a_test}","plain"]}],
     "deadline_min":2,"uncapped_min":1,"uncapped_measured":"1 runs, worst 1","logscan_profile":"host","logs":["FXLOGS"],
-    "oracles":[],"diag":["base"],"caller":"e2e-android","release_gate":false,"nightly":false}]}'
+    "oracles":[],"diag":["base"],"restore":[],"caller":"e2e-android","release_gate":false,"nightly":false}]}'
   fx() { # fx <jq mutation> — a fixture manifest of its own; prints its path
     local f
     f="$(mktemp "${tmp}/m.XXXXXX")"
@@ -795,6 +1075,8 @@ EOF
 
   # 2. Each manifest rule refuses its one mutation (rc 2); the clean fixture plans.
   expect_rc 0 "the fixture manifest plans" -- run_fx "$(fx .)" plan
+  expect_rc 0 "a runner that cuts the network, with its belt, plans" -- \
+    run_fx "$(fx '.lanes[0].drive[0].argv[0] = "tooling/e2e/ci/run-outage.sh" | .lanes[0].restore = ["network"]')" plan
   local m label mutation
   while IFS='|' read -r label mutation; do
     m="$(fx "${mutation}")"
@@ -804,6 +1086,9 @@ a duplicate id|.lanes += [.lanes[0]]
 an id the pinned list lacks|.lanes[0].id = "fy"
 an unknown infra|.lanes[0].infra = ["strfry","fault-relays"]
 an unknown diag slice|.lanes[0].diag = ["base","power"]
+no restore list|del(.lanes[0].restore)
+an unknown restore|.lanes[0].restore = ["clock"]
+a runner that cuts the network with no belt|.lanes[0].drive[0].argv[0] = "tooling/e2e/ci/run-outage.sh"
 an oracle before its table|.lanes[0].oracles = ["wire-journal"]
 a target that does not exist|.lanes[0].apks = [{"target":"integration_test/missing_test.dart"}]
 a runner that does not exist|.lanes[0].drive[0].argv[0] = "tooling/e2e/ci/run-missing.sh"
@@ -874,6 +1159,50 @@ EOF
   mv "${tmp}/held.apk" "${in}/android-apks-fx/a_test.apk"
   mv "${in}/android-apks-fx/build-info.json" "${tmp}/held.json"
   expect_rc 2 "refused: no build-info.json" -- verify
+
+  # 3a. plan's shards and build, over four rows of three envs: a shard is one
+  # receive path, its rows of one env together; a row's env reaches the builder as its defines; what the
+  # previous row's defines were compiled into is gone before the next env's
+  # build and kept before the same env's; and prepare accepts what build wrote.
+  local m4 b4="${tmp}/built" seen
+  echo 'readonly PINNED_LANE_IDS="fa fb fc fd"' > "${root}/scripts/ci/pins4.sh"
+  m4="$(fx '.lanes[0] as $l | .lanes = [("fa","fc","fb","fd") | . as $id | $l + {id: $id}
+    | if $id == "fc" then .env.HAVEN_FX_LAT = "-1.5" elif $id == "fb" then .env.HAVEN_LIVE_SYNC = "true" else . end]')"
+  run4() { env PATH="${bin}:${PATH}" HAVEN_LANE_PINNED_FILE="${root}/scripts/ci/pins4.sh" HAVEN_LANE_REPO_ROOT="${root}" HAVEN_LANES_MANIFEST="${m4}" \
+    HAVEN_LANE_STATE="${tmp}/state" HAVEN_LANE_APK_DIR="${tmp}/apks4" BUILDS="${tmp}/builds" HAVEN_SCANNER_SHA256="${scanner_sum}" bash "${self}" "$@"; }
+  seen="$(run4 plan 2>&1 | sed -n 's/^build_shards=//p')"
+  [[ "$(jq -c 'map(.lanes)' <<<"${seen}")" == '["fc fa fd","fb"]' ]] \
+    && ok "a shard is one receive path, its rows of one env together" || bad "the shards are ${seen}"
+  # plan refuses what the Build step's cap was not argued for: three cold
+  # builds in a shard, or one env's 17 APKs where 16 fit.
+  echo 'readonly PINNED_LANE_IDS="fa fb fc"' > "${root}/scripts/ci/pins3.sh"
+  plan_as() { env HAVEN_LANE_PINNED_FILE="${root}/scripts/ci/$1.sh" HAVEN_LANE_REPO_ROOT="${root}" HAVEN_LANES_MANIFEST="$2" bash "${self}" plan; }
+  local k
+  for k in {1..17}; do touch "${root}/haven/integration_test/n${k}_test.dart"; done
+  many() { fx ".lanes[0].drive[0].argv = [\"tooling/e2e/ci/run-fixture.sh\"] | .lanes[0].apks = [range(1; $1 + 1) | {target: \"integration_test/n\(.)_test.dart\"}]"; }
+  expect_rc 0 "a shard of 16 APKs of one env plans" -- plan_as pins "$(many 16)"
+  expect_rc 2 "a shard of 17 APKs is refused" -- plan_as pins "$(many 17)"
+  expect_rc 2 "a shard of three envs is refused" -- plan_as pins3 \
+    "$(fx '.lanes[0] as $l | .lanes = [("fa","fb","fc") | . as $id | $l + {id: $id} | .env.HAVEN_FX = $id]')"
+  [[ "$(plan_as pins "$(many 17)" 2>&1)" == *"over the 30 min cap of android-build.yml's Build step"* ]] \
+    && ok "and the refusal names the cap" || bad "a shard's refusal does not name the cap"
+  cat > "${root}/tooling/e2e/ci/build-integration-apks.sh" <<'EOF'
+#!/usr/bin/env bash
+[[ -e build/app/kept ]] && app=kept || app=clean
+[[ -e .dart_tool/flutter_build/kept ]] && dart=kept || dart=clean
+[[ -e build/rust_lib_haven/kept ]] && rust=kept || rust=clean
+echo "${app} ${dart} ${rust} live=${HAVEN_LIVE_SYNC} $*" >> "${BUILDS}"
+mkdir -p build/app build/rust_lib_haven .dart_tool/flutter_build "${HAVEN_LANE_APK_DIR}"
+touch build/app/kept build/rust_lib_haven/kept .dart_tool/flutter_build/kept
+echo apk > "${HAVEN_LANE_APK_DIR}/a_test.apk"
+EOF
+  expect_rc 0 "build builds a shard whose rows' env differ" -- run4 build "${b4}" fa fd fc
+  [[ "$(cat "${tmp}/builds")" == "clean clean clean live=false integration_test/a_test.dart
+kept kept kept live=false integration_test/a_test.dart
+clean clean kept live=false --dart-define=HAVEN_FX_LAT=-1.5 integration_test/a_test.dart" ]] \
+    && ok "each row's env is its defines, and another env's Dart outputs are gone first" || bad "the builder saw: $(cat "${tmp}/builds")"
+  mkdir -p "${b4}/e2e-host-tools" && cp "${in}/e2e-host-tools/haven-logscan" "${b4}/e2e-host-tools/"
+  expect_rc 0 "prepare accepts what build wrote" -- run4 __verify fc "${b4}"
 
   # 4. drive: the runner's exit code, its argv and env, under the row's
   # deadline.
@@ -1010,6 +1339,25 @@ EOF
   expect_rc 0 "finish after a passed drive" -- finish_in_process
   [[ ! -e "${tmp}/diag-argv" ]] && ok "captures no diagnostics" || bad "a passed drive captured diagnostics"
 
+  # 5c. A guest that answers `adb devices` and nothing after it. With every
+  # slice listed, no call runs to its own end, the later ones are not even
+  # started, each is named, and the captures are staged.
+  printf '%s\n' '#!/usr/bin/env bash' 'if [[ "$*" == devices ]]; then printf "emulator-5554\tdevice\n"; exit; fi' \
+    'echo x >> "${ADB_LOG}.started"; sleep 20; echo x >> "${ADB_LOG}.ended"' > "${tmp}/stub/adb"
+  stage_fixture
+  echo 1 > "${tmp}/state/drive.rc"
+  m0="$(fx ".lanes[0].diag = $(jq -nc '$ARGS.positional' --args ${KNOWN_DIAG})")"
+  export ADB_LOG="${tmp}/adb"
+  DIAG_CALL_SECS=1 DIAG_BUDGET_SECS=3 PATH="${tmp}/stub:${PATH}" ANDROID_HOME="" ANDROID_SDK_ROOT="" \
+    expect_rc 0 "finish ends with a guest that never answers" -- finish_in_process
+  [[ -s "${ADB_LOG}.started" && ! -e "${ADB_LOG}.ended" ]] \
+    && ok "no adb call outlives its bound" || bad "an adb call of the diagnostics is not bounded"
+  local unanswered
+  unanswered="$(grep -c '^no answer in time: adb ' "${fxlogs}/diag.log" || true)"
+  (( unanswered > $(grep -c . "${ADB_LOG}.started") )) && grep -qxF 'no answer in time: adb shell cmd appops get com.oblivioustech.haven' "${fxlogs}/diag.log" \
+    && ok "nor all of them theirs, and the diagnostics name each that did not answer" || bad "the diagnostics name ${unanswered} unanswered call(s) and do not stop at their budget"
+  [[ "$(staged)" == *drive.log* ]] && ok "and the captures are staged" || bad "a guest that never answers cost the captures: $(staged)"
+
   # 6. judge: pass only on a passed drive and a clean finish; the label is
   # closed and the record carries nothing else.
   local d f scan want class r
@@ -1056,9 +1404,10 @@ case "${1:-}" in
   __verify) shift; require_valid; verify_inputs "$@" ;;
   drive) shift; cmd_drive "$@" ;;
   render) shift; require_valid; cmd_render "$@" ;;
+  restore) shift; cmd_restore "$@" ;;
   finish) shift; cmd_finish "$@" ;;
   judge) shift; cmd_judge "$@" ;;
   discard-needles) shift; cmd_discard_needles ;;
   teardown) shift; cmd_teardown "$@" ;;
-  *) die "usage: lane.sh plan|build|flutter-version|prepare|drive|render|finish|judge|discard-needles|teardown|--self-test" ;;
+  *) die "usage: lane.sh plan|build|flutter-version|prepare|drive|render|restore|finish|judge|discard-needles|teardown|--self-test" ;;
 esac

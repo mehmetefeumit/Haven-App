@@ -72,8 +72,9 @@
 #       (setup, post steps, any step with no cap) has ever taken. C3 compares
 #       one step to the job and cannot see that sum: below it, a run whose
 #       every step is still inside its own cap dies at the job cap, anonymous
-#       and without diagnostics, which is a false red. Every capped step
-#       counts, whatever its `if:`, since the rule is about what a job CAN run.
+#       and without diagnostics, which is a false red (fourteen workflows were
+#       in that state until 2026-09-11). Every capped step counts, whatever
+#       its `if:`, since the rule is about what a job CAN run.
 #
 #       The uncapped term is measured, not bounded, so each job declares it on
 #       the line directly above its job-level `timeout-minutes`:

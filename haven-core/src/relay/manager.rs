@@ -5879,8 +5879,21 @@ mod tests {
 
     /// Refuses every REQ that names `0` as an author, so ONE relay can serve
     /// both the ordinary `EOSE` read path and the `CLOSED` one.
-    #[derive(Debug)]
     struct RefuseAuthor(PublicKey);
+
+    /// `QueryPolicy` needs a `Debug`; a test failure is a CI log, so the key
+    /// stays out of it (Rule 15).
+    impl std::fmt::Debug for RefuseAuthor {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_tuple("RefuseAuthor").finish_non_exhaustive()
+        }
+    }
+
+    #[test]
+    fn refuse_author_debug_redacts_the_author() {
+        let author = nostr::Keys::generate().public_key();
+        crate::assert_debug_redacted!(RefuseAuthor(author), "RefuseAuthor", &[&author.to_hex()]);
+    }
 
     impl QueryPolicy for RefuseAuthor {
         fn admit_query<'a>(

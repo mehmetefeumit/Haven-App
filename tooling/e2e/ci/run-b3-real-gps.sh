@@ -203,7 +203,7 @@ fail() {
 # ---------------------------------------------------------------------------
 run_self_test() {
   local tmp fails=0 checked=0
-  local -r SELF_TEST_FIXTURES=37
+  local -r SELF_TEST_FIXTURES=38
   tmp="$(mktemp -d)"
   # shellcheck disable=SC2064
   trap "rm -rf '${tmp}'" RETURN
@@ -446,6 +446,16 @@ run_self_test() {
   _eq_case "no bare key-material floor call" "0" "$(grep -cF "${floor}" <<<"${joined}" || true)"
   rc=0; declare -f logscan_gate | grep -q 'HAVEN_LOGSCAN' || rc=1
   _case "the HAVEN_LOGSCAN arm exists in the sourced gate" 0 "${rc}"
+  # The pre-seal is what puts this lane's floors and declarations in the
+  # manifest even when the runner is killed before a gate: a pre-seal moved
+  # below the EXIT trap, or deleted, leaves the next gate to seal its own.
+  local seal_at trap_at
+  seal_at="$(grep -n -m1 '^logscan_seal host /tmp/haven-soak/needles "${SEAL_EXTRA\[@\]}" || seal_rc=$?$' \
+    "${self}" | cut -d: -f1 || true)"
+  trap_at="$(grep -n -m1 '^trap cleanup EXIT$' "${self}" | cut -d: -f1 || true)"
+  rc=0
+  [[ -n "${seal_at}" && -n "${trap_at}" ]] && (( seal_at < trap_at )) || rc=1
+  _case "the manifest is sealed once before the EXIT trap is armed" 0 "${rc}"
   # (23) No coordinate reaches the step log: the injected point is never
   #      echoed and `dumpsys location` is read only through the name filter.
   _eq_case "the injected coordinates are never echoed" "0" \
@@ -609,9 +619,10 @@ mkdir -p "${LOGSCAN_REPORTS}"
 
 # The seal extras this lane's gates pass, in ONE place: its own fixed
 # coordinate (a value the harness names, which the logs must never carry) and
-# its line floors. BOTH gate calls pass this same array, because whichever runs
-# first is the one that seals the manifest and every later gate reuses what is
-# at the out path.
+# its line floors. The manifest is sealed with them ONCE, before the EXIT trap
+# is armed and anything is captured, and every later gate reuses it. A runner
+# killed at its cap never reaches a gate of its own, so without that seal the
+# lane's staging scan would seal one that lacks them, and could pass.
 #
 # A floor is what turns "the scan read an empty or truncated file and found
 # nothing" into rc 4 instead of a green, so it is sized to the part of a
@@ -692,6 +703,15 @@ cleanup() {
   bash "${STOP_STRFRY}" >/dev/null 2>&1 || true
   exit "${rc}"
 }
+seal_rc=0
+logscan_seal host /tmp/haven-soak/needles "${SEAL_EXTRA[@]}" || seal_rc=$?
+if (( seal_rc != 0 )); then
+  echo "ERROR: could not seal this lane's needle manifest (rc ${seal_rc}) — see the" \
+       "line(s) above; every gate would fail the same way, so nothing this run" \
+       "captures can be proven clean." >&2
+  exit 1
+fi
+
 trap cleanup EXIT
 
 # ---------------------------------------------------------------------------

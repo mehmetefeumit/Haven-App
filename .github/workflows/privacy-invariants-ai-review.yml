@@ -122,9 +122,12 @@
 #                                 one language only, which the parity gate
 #                                 (structural) and l10n-ai-review (translation
 #                                 quality) both pass over.
-#   .github/workflows/repo-guards.yml  where a guard is wired. An unwired guard
-#                                 is the tile-cache failure mode: existed,
-#                                 passed, enforced nothing for months.
+#   .github/workflows/repo-guards.yml, scripts/ci/run_guards.sh,
+#   scripts/ci/guards.manifest    where a guard is wired: the registry runs
+#                                 every check_*.sh the manifest does not
+#                                 exclude. An unwired guard is the tile-cache
+#                                 failure mode: existed, passed, enforced
+#                                 nothing for months.
 #
 # A consequence worth knowing: because the trigger is path-filtered, a later
 # push that reverts every privacy-relevant file does not re-run this workflow,
@@ -174,6 +177,8 @@ on:
       - 'scripts/ci/check_*.sh'
       - 'tooling/e2e/ci/check-*'
       - '.github/workflows/repo-guards.yml'
+      - 'scripts/ci/run_guards.sh'
+      - 'scripts/ci/guards.manifest'
 
 concurrency:
   group: privacy-invariants-ai-review-${{ github.event.pull_request.number }}
@@ -269,6 +274,8 @@ jobs:
             ':(glob)scripts/ci/check_*.sh'
             ':(glob)tooling/e2e/ci/check-*'
             '.github/workflows/repo-guards.yml'
+            'scripts/ci/run_guards.sh'
+            'scripts/ci/guards.manifest'
           )
 
           {
@@ -342,9 +349,11 @@ jobs:
                invariant's "status" moved from "enforced" down to "ratcheted" or
                "accepted_deviation"; an entry disappeared from an invariant's
                "disclosure_arb_keys"; an invariant object was deleted; a
-               "ratchet_override" was added to excuse one of those; a guard step
-               was deleted from .github/workflows/repo-guards.yml, or its `run:`
-               line changed so it no longer invokes the script; a guard script's
+               "ratchet_override" was added to excuse one of those; a guard was
+               excluded, retired or given other arguments in
+               scripts/ci/guards.manifest, or a run_guards.sh step of
+               .github/workflows/repo-guards.yml changed so it no longer runs
+               its whole group; a guard script's
                pattern was broadened so the thing it forbids now slips past it;
                a disclosure string was deleted or softened ("is published" to
                "may be published", "cannot" to "does not usually", dropping

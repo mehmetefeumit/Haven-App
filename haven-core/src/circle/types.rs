@@ -481,7 +481,7 @@ impl std::fmt::Debug for LastKnownLocation {
 }
 
 /// Configuration for creating a new circle.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct CircleConfig {
     /// Circle name.
     pub name: String,

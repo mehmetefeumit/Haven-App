@@ -27,7 +27,7 @@
 # per-op magnitudes, which are the numbers that actually move.
 #
 # Pure-grep gate (no toolchain) so it runs in seconds alongside the other repo
-# guards, as a step in .github/workflows/repo-guards.yml.
+# guards, as a row of the guard registry (scripts/ci/run_guards.sh).
 #
 # Usage:
 #   check_live_sync_restart_budget.sh              # check the tree

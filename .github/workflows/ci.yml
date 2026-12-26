@@ -9,16 +9,19 @@
 #   2. Repo guards       — fast grep/bash policy + privacy invariants, and the
 #                          E2E harness self-tests in a second job beside them
 #   3. E2E suites        — real app on an Android emulator / iOS simulator
-#                          against hermetic Nostr relays (gated on rust only:
-#                          E2E is a functional signal, not a coverage signal)
+#                          against hermetic Nostr relays (gated on rust, not
+#                          coverage: E2E is a functional signal, not a
+#                          coverage signal)
 #   4. Build verification— debug builds for every mobile target
 #
-# All E2E lanes run in PARALLEL (each `needs:` only rust, and every Android
-# lane also gradle-deps, the run's offline Gradle dependency set, and
-# relay-image, the run's one copy of the relay's Docker image, which both run
-# beside rust; the soak lane only rust-tooling, which writes its cache on main
-# and restores it everywhere), so PR wall-clock is bounded by the slowest lane,
-# not the sum. haven-core's suite gates no lane: it runs in rust-suite (stable,
+# All E2E lanes run in PARALLEL (each `needs:` rust; every Android lane also
+# gradle-deps, the run's offline Gradle dependency set, and relay-image, the
+# run's one copy of the relay's Docker image, which both run beside rust; every
+# iOS-only job also the static guards and flutter analyze, which usually end
+# before rust, so a change that does not lint never spends macOS time; the soak
+# lane only rust-tooling, which writes its cache on main and restores it
+# everywhere), so PR wall-clock is bounded by the slowest lane, not the sum.
+# haven-core's suite gates no lane: it runs in rust-suite (stable,
 # uninstrumented) and in coverage (pinned, instrumented). The last job,
 # `verdict`, is red unless every other job succeeded.
 
@@ -105,17 +108,26 @@ jobs:
       mode: change
 
   # ---------------------------------------------------------------------------
-  # Stage 2 — repo guards: every fast, deterministic policy/privacy invariant,
-  # consolidated into one job (committed secrets, tile-provider policy,
-  # public-profile privacy boundaries, INTERNET permission, background-wake
-  # invariants, locale privacy), and the E2E harness self-tests in a second
-  # job of the same workflow, run in parallel. One red run reports ALL violated
-  # guards. See repo-guards.yml for the per-guard rationale.
+  # Stage 2 — repo guards: every guard and self-test the registry discovers
+  # (scripts/ci/run_guards.sh; each guard's rationale is in its script's
+  # header), the static checks in one job and the E2E harness self-tests in a
+  # second, run in parallel. One red run reports ALL violated guards. Two
+  # callers of one workflow, so the iOS lanes can wait for the static checks
+  # alone; same display name, so every job keeps the name the release gate
+  # pins.
   # ---------------------------------------------------------------------------
 
   guards:
     name: Repo Guards
     uses: ./.github/workflows/repo-guards.yml
+    with:
+      group: static
+
+  guards-harness:
+    name: Repo Guards
+    uses: ./.github/workflows/repo-guards.yml
+    with:
+      group: harness
 
   # The run's Android Gradle dependency set (android-gradle-deps.yml): resolved
   # and proved complete OFFLINE once, so every Android lane and Debug Builds,
@@ -166,7 +178,7 @@ jobs:
 
   launch-gate-ios:
     name: Launch Gate (iOS)
-    needs: [rust]
+    needs: [rust, guards, flutter]
     uses: ./.github/workflows/launch-gate-ios.yml
 
   # The consolidated three-user core flow (onboarding, circle creation,
@@ -189,7 +201,7 @@ jobs:
   # suspension (needs a real device — out of scope for hosted runners).
   e2e-ios:
     name: E2E Core Flow (iOS)
-    needs: [rust]
+    needs: [rust, guards, flutter]
     uses: ./.github/workflows/e2e-ios.yml
 
   # The same core-flow lanes built with the live-sync flag ON, so the
@@ -204,7 +216,7 @@ jobs:
 
   e2e-ios-live-sync:
     name: E2E Core Flow (iOS, live-sync)
-    needs: [rust]
+    needs: [rust, guards, flutter]
     uses: ./.github/workflows/e2e-ios.yml
     with:
       live_sync: true
@@ -280,26 +292,15 @@ jobs:
     needs: [rust, gradle-deps, relay-image]
     uses: ./.github/workflows/e2e-real-gps.yml
 
-  # Runtime proof that a +/-6h device wall-clock jump does not silently kill
-  # location sharing (backlog B8). Three subsystems ride the device clock with
-  # no external reference: the kind-445 `created_at`, the 228 s NIP-40 TTL
-  # derived from it, and the `since` cursor catch-up re-derives from a peer's
-  # `created_at`. The hermetic relay is the one clock in the lane that does not
-  # move, which is what makes the asymmetry — and therefore the assertion —
-  # real rather than self-consistent.
-  e2e-clock-skew:
-    name: E2E Clock Skew (Android)
-    needs: [rust, gradle-deps, relay-image]
-    uses: ./.github/workflows/e2e-clock-skew.yml
-
   # The manifest-driven Android lanes (docs/CI_RESTRUCTURE_PLAN.md Appendix
   # A): a lane is a row of tooling/e2e/lanes.json, its APKs are built once per
   # run in android-build.yml, and it runs as one leg of e2e-android-lanes.yml
   # through tooling/e2e/ci/lane.sh, scanning with the binary the rust core
   # group's logscan-tooling job tested. While phase 4 migrates, each lane runs
-  # here BESIDE its old workflow (clock-skew beside e2e-clock-skew above), and
-  # the old one is deleted only after five green main runs side by side and a
-  # red drill. `lane-plan` validates the manifest and derives every cap.
+  # here BESIDE its old workflow, and the old one is deleted only after five
+  # green main runs side by side and a red drill (clock-skew's is gone,
+  # docs/CI_RESTRUCTURE_PLAN.md §8.4). `lane-plan` validates the manifest and
+  # derives every cap.
   lane-plan:
     name: Plan the Android lanes
     runs-on: ubuntu-latest
@@ -358,7 +359,7 @@ jobs:
   # uninstall would otherwise erase.
   e2e-ios-real-gps:
     name: E2E Real GPS (iOS)
-    needs: [rust]
+    needs: [rust, guards, flutter]
     uses: ./.github/workflows/e2e-ios-real-gps.yml
 
   # OS-level location services switched OFF mid-session and back on (backlog
@@ -399,7 +400,7 @@ jobs:
   # other lane grants a real CoreLocation authorization at all.
   e2e-ios-auth-tier:
     name: E2E iOS Auth Tier (When In Use vs Always)
-    needs: [rust]
+    needs: [rust, guards, flutter]
     uses: ./.github/workflows/e2e-ios-auth-tier.yml
 
   # A REAL OS-level background transition on iOS: mid-drive, the host launches
@@ -440,7 +441,7 @@ jobs:
   # (docs/M7_BACKGROUND_SHARING.md §6).
   e2e-ios-background-publish:
     name: E2E iOS Background Publish
-    needs: [rust]
+    needs: [rust, guards, flutter]
     uses: ./.github/workflows/e2e-ios-background-publish.yml
 
   # Network loss and reconnect (backlog B9): device-wide airplane mode dropped
@@ -490,7 +491,7 @@ jobs:
 
   build:
     name: Debug Builds
-    needs: [rust, guards, gradle-deps]
+    needs: [rust, guards, guards-harness, gradle-deps]
     uses: ./.github/workflows/build-check.yml
 
   # ---------------------------------------------------------------------------
@@ -514,6 +515,7 @@ jobs:
       - coverage
       - dependency-audit
       - guards
+      - guards-harness
       - gradle-deps
       - relay-image
       - launch-gate-android
@@ -528,7 +530,6 @@ jobs:
       - e2e-android-resume
       - e2e-fgs-publish
       - e2e-real-gps
-      - e2e-clock-skew
       - lane-plan
       - android-build
       - e2e-android-lanes
