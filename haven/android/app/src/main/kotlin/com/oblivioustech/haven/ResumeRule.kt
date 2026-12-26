@@ -3,6 +3,7 @@ package com.oblivioustech.haven
 import android.app.ApplicationExitInfo
 import android.content.Context
 import android.content.SharedPreferences
+import android.os.Build
 
 /** What a boot, an app update or a watchdog run does about background sharing. */
 enum class ResumeDecision { START, NOTIFY, NOTHING }
@@ -139,12 +140,41 @@ enum class StopVerdict { NONE, STOPPED, UNKNOWN }
  * [ResumeState.enforce] persists it. [endedBySystem]: the task's own process
  * ended in this boot for a reason that is not the user's, which no Stop can
  * follow (no service is left to stop) and so is as good a proof for the next
- * boot as [ShutdownProof].
+ * boot as [ShutdownProof]. [updateKills]: the update kills to remember from
+ * now on ([ResumeState.UPDATE_KILLS]), or null when they do not change.
  */
-data class StopRead(val verdict: StopVerdict, val latched: Boolean, val endedBySystem: Boolean = false)
+data class StopRead(
+    val verdict: StopVerdict,
+    val latched: Boolean,
+    val endedBySystem: Boolean = false,
+    val updateKills: Set<String>? = null,
+)
 
-/** One of the package's exit records, as `ActivityManager.getHistoricalProcessExitReasons` gives it. */
-data class ExitRecord(val pid: Int, val timestampMs: Long, val reason: Int) {
+/**
+ * From Android 14 an update's own kill is `REASON_PACKAGE_UPDATED`, except
+ * the replace broadcast's force stop when it reaches a process first: that one
+ * is `REASON_USER_REQUESTED`, told apart only by its description ([isUpdateKill]).
+ */
+const val UPDATE_KILL_SDK = Build.VERSION_CODES.UPSIDE_DOWN_CAKE
+
+/**
+ * Whether an exit record is the force stop AOSP's ActivityManager makes on the
+ * system-only `PACKAGE_REMOVED` broadcast with `EXTRA_REPLACING`, the one
+ * writer of this text: an update, or on Android 15+ an Archive, which
+ * [stopVerdict] tells apart by the install instant. Every Stop a user makes
+ * words its record otherwise. The text is no platform contract: a device that
+ * words it otherwise reads the update as a Stop (the safe direction).
+ */
+fun isUpdateKill(reason: Int, description: String?, packageName: String): Boolean =
+    reason == ApplicationExitInfo.REASON_USER_REQUESTED &&
+        description == "[FORCE STOP] stop $packageName due to pkg removed"
+
+/**
+ * One of the package's exit records, as `ActivityManager.getHistoricalProcessExitReasons`
+ * gives it. [updateKill]: [isUpdateKill]. The description itself is never kept:
+ * it names the package and, for a force stop, the caller (Security Rule 15).
+ */
+data class ExitRecord(val pid: Int, val timestampMs: Long, val reason: Int, val updateKill: Boolean = false) {
     /** How [ResumeState.KNOWN_EXITS] names it: no clock is compared, so a clock change cannot age a record. */
     val key: String
         get() = "$pid:$timestampMs"
@@ -179,6 +209,13 @@ const val BOOT_UNREADABLE = -1
  *   recorded under that reason too, written after the update, so a task older
  *   than the installed version ([installedAtMs], `lastUpdateTime`) with such a
  *   record, or with no record of its own process yet, is UNKNOWN.
+ * - From Android 14 an update's kill is the task's non-user end, the replace
+ *   broadcast's force stop ([isUpdateKill]) included. An Archive on Android
+ *   15+ writes that record too, before the restore's install, where an update
+ *   writes it after its own: such a record is the update's only when it is no
+ *   older than [installedAtMs], or an earlier read took it so
+ *   ([acceptedUpdateKills], which a later update's read needs); any other is
+ *   UNKNOWN, whatever proof a boot holds.
  * - A read that failed ([exits] null) is UNKNOWN, not latched: a throw is no
  *   proof of a Stop.
  */
@@ -195,6 +232,7 @@ fun stopVerdict(
     knownExits: Set<String>?,
     exits: List<ExitRecord>?,
     installedAtMs: Long?,
+    acceptedUpdateKills: Set<String>,
 ): StopRead {
     if (userStopped) return StopRead(StopVerdict.STOPPED, latched = true)
     if (stopUnproven) return StopRead(StopVerdict.UNKNOWN, latched = true)
@@ -202,28 +240,38 @@ fun stopVerdict(
     val fresh = exits.orEmpty().filter {
         if (knownExits != null) it.key !in knownExits else it.timestampMs >= startedAtMs
     }
-    val stopRecorded = fresh.any { it.reason == ApplicationExitInfo.REASON_USER_REQUESTED }
+    val updates = fresh.filter { sdk >= UPDATE_KILL_SDK && it.updateKill }
+    val (accepted, unplaced) = updates.partition {
+        it.key in acceptedUpdateKills || (installedAtMs != null && it.timestampMs >= installedAtMs)
+    }
+    // Only fresh records are kept: a task start makes every record known.
+    val remember = accepted.mapTo(HashSet()) { it.key }.takeIf { exits != null && it != acceptedUpdateKills }
+    fun answer(verdict: StopVerdict, latched: Boolean, endedBySystem: Boolean = false) =
+        StopRead(verdict, latched, endedBySystem, remember)
+    val stopRecorded = fresh.any { it.reason == ApplicationExitInfo.REASON_USER_REQUESTED && it !in updates }
     val bootsKnown = startBoot != null && startBoot != BOOT_UNREADABLE && bootNow != BOOT_UNREADABLE
     if (bootsKnown && startBoot != bootNow) {
         return when {
-            aliveAtShutdown || endedBySystemBoot == startBoot -> StopRead(StopVerdict.NONE, latched = false)
-            stopRecorded -> StopRead(StopVerdict.STOPPED, latched = true)
-            else -> StopRead(StopVerdict.UNKNOWN, latched = true)
+            (aliveAtShutdown || endedBySystemBoot == startBoot) && unplaced.isEmpty() ->
+                answer(StopVerdict.NONE, latched = false)
+            stopRecorded -> answer(StopVerdict.STOPPED, latched = true)
+            else -> answer(StopVerdict.UNKNOWN, latched = true)
         }
     }
-    if (sdk < 30) return StopRead(StopVerdict.NONE, latched = false)
-    if (exits == null) return StopRead(StopVerdict.UNKNOWN, latched = false)
+    if (sdk < 30) return answer(StopVerdict.NONE, latched = false)
+    if (exits == null) return answer(StopVerdict.UNKNOWN, latched = false)
     val olderThanInstall = installedAtMs == null || startedAtMs < installedAtMs
     if (stopRecorded) {
         return if (sdk >= 34 || !olderThanInstall) {
-            StopRead(StopVerdict.STOPPED, latched = true)
+            answer(StopVerdict.STOPPED, latched = true)
         } else {
-            StopRead(StopVerdict.UNKNOWN, latched = true)
+            answer(StopVerdict.UNKNOWN, latched = true)
         }
     }
+    if (unplaced.isNotEmpty()) return answer(StopVerdict.UNKNOWN, latched = true)
     val ownEnd = fresh.any { it.pid == startPid }
-    if (sdk < 34 && olderThanInstall && !ownEnd) return StopRead(StopVerdict.UNKNOWN, latched = true)
-    return StopRead(StopVerdict.NONE, latched = false, endedBySystem = ownEnd && bootsKnown)
+    if (sdk < 34 && olderThanInstall && !ownEnd) return answer(StopVerdict.UNKNOWN, latched = true)
+    return answer(StopVerdict.NONE, latched = false, endedBySystem = ownEnd && bootsKnown)
 }
 
 /** The shutdown proof is written only for the start its own process recorded. */
@@ -236,8 +284,9 @@ fun proofIsOwn(recordedPid: Int?, recordedStartMs: Long?, myPid: Int, myStartMs:
  * wall-clock instant, boot and the exit records that already existed; the two
  * proofs that it outlived its boot; the stop verdicts latched by the first run
  * that reads them, because Android may write its exit record to disk too late
- * to survive a reboot; and the causes a posted notice covered. Every write is
- * committed (the next read may be another process's) on the main looper.
+ * to survive a reboot; the update kills taken for an update's; and the causes
+ * a posted notice covered. Every write is committed (the next read may be
+ * another process's) on the main looper.
  */
 object ResumeState {
     const val FILE = "haven_resume_state"
@@ -250,6 +299,7 @@ object ResumeState {
     const val USER_STOPPED = "user_stopped"
     const val STOP_UNPROVEN = "stop_unproven"
     const val NOTICE_CAUSES = "notice_causes"
+    const val UPDATE_KILLS = "update_kills"
 
     fun open(context: Context): SharedPreferences =
         context.getSharedPreferences(FILE, Context.MODE_PRIVATE)
@@ -282,6 +332,17 @@ object ResumeState {
         null
     }
 
+    /**
+     * The [ExitRecord.key]s of the update kills [stopVerdict] took for an
+     * update's since the task start; missing or unreadable reads as none, so
+     * such a record older than the install reads UNKNOWN.
+     */
+    fun updateKills(prefs: SharedPreferences): Set<String> = try {
+        prefs.getStringSet(UPDATE_KILLS, null).orEmpty()
+    } catch (_: ClassCastException) {
+        emptySet()
+    }
+
     /** [stopVerdict] over this file's state and the live reads [UserStop.read] passes in. */
     fun stopRead(
         prefs: SharedPreferences,
@@ -302,6 +363,7 @@ object ResumeState {
         knownExits = knownExits(prefs),
         exits = exits,
         installedAtMs = installedAtMs,
+        acceptedUpdateKills = updateKills(prefs),
     )
 
     /** A missing or unreadable latch reads as nothing notified: a notice only asks. */
@@ -321,6 +383,12 @@ object ResumeState {
 
     fun setEndedBySystemBoot(prefs: SharedPreferences, boot: Int) {
         prefs.edit().putInt(ENDED_BY_SYSTEM_BOOT, boot).commit()
+    }
+
+    fun setUpdateKills(prefs: SharedPreferences, keys: Set<String>) {
+        val editor = prefs.edit()
+        if (keys.isEmpty()) editor.remove(UPDATE_KILLS) else editor.putStringSet(UPDATE_KILLS, keys)
+        editor.commit()
     }
 
     /**
@@ -350,6 +418,7 @@ object ResumeState {
             .putBoolean(STOP_UNPROVEN, false)
             .putBoolean(ALIVE_AT_SHUTDOWN, false)
             .remove(ENDED_BY_SYSTEM_BOOT)
+            .remove(UPDATE_KILLS)
             .putInt(SHARING_PID, pid)
             .putLong(SHARING_STARTED_AT, nowMs)
             .putInt(SHARING_BOOT, bootCount)
@@ -385,6 +454,7 @@ object ResumeState {
      */
     fun enforce(prefs: SharedPreferences, stop: StopRead, bootNow: Int, cancel: (String) -> Unit) {
         if (stop.endedBySystem) setEndedBySystemBoot(prefs, bootNow)
+        stop.updateKills?.let { setUpdateKills(prefs, it) }
         if (!stop.latched) return
         if (stop.verdict == StopVerdict.STOPPED && !userStopped(prefs)) setUserStopped(prefs)
         if (stop.verdict == StopVerdict.UNKNOWN && !stopUnproven(prefs)) setStopUnproven(prefs)

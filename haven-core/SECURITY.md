@@ -4007,10 +4007,28 @@ UNKNOWN, in this order:
 - a new `REASON_USER_REQUESTED` record (one whose key the start did not
   record; any process of the package, so a Stop before the task recorded
   itself counts): STOPPED — but Android 11–13 record an app update's kill the
-  same way (AOSP `PackageFreezer`; Android 14+ records
-  `REASON_PACKAGE_UPDATED`), so there only for a task started at or after the
-  installed version's `PackageInfo.lastUpdateTime`, and UNKNOWN for an older
-  one;
+  same way (AOSP `PackageFreezer`), so there only for a task started at or
+  after the installed version's `PackageInfo.lastUpdateTime`, and UNKNOWN for
+  an older one. Android 14+ records the installer's freeze kill as
+  `REASON_PACKAGE_UPDATED`, but an update kills the app by whichever of two
+  paths reaches it first, and the other, the force stop AOSP's
+  `ActivityManagerService` makes on the system-only `PACKAGE_REMOVED`
+  broadcast with `EXTRA_REPLACING`, is `REASON_USER_REQUESTED` (CI run
+  51706723370, leg U1). From Android 14 a record whose `getDescription()` is
+  exactly `[FORCE STOP] stop <package> due to pkg removed` (`isUpdateKill`,
+  compared in memory in `UserStop.exits` and never kept, logged or put in any
+  string Haven stores — Rule 15) is therefore not a Stop: no Stop a user makes
+  writes that text (Task Manager's `[STOP APP] …`, a force stop's `… due to
+  from pid N`, `[REMOVE TASK] …`, `[KILL BACKGROUND] …`), and a Stop record
+  beside it still counts. An Archive on Android 15+ sends the same broadcast,
+  keeps the record and keeps Haven's data and jobs (owner decision
+  2026-12-25, option b): an update's record is written after its own
+  install, an Archive's before the restore's, so such a record is the
+  update's only when it is no older than the installed version's
+  `lastUpdateTime`, or was at an earlier read, which remembers its key
+  (`update_kills`, the `pid:timestamp` shape `known_exits` holds, only of
+  records still new, dropped at the task start); any other is UNKNOWN,
+  latched, ahead of a boot's proof;
 - on Android 11–13, a task older than the installed version with no new
   record of its own pid: UNKNOWN (the update's own record is written
   asynchronously);
@@ -4049,7 +4067,25 @@ run (14t). Residuals:
   gate judges, is unaffected;
 - Android 11–13 are proved by the JVM tables (`UserStopTest.kt`) and a guard
   pin that the device's real `Build.VERSION.SDK_INT` reaches the verdict
-  (14r); no lane runs those API levels.
+  (14r); no lane runs those API levels;
+- the update's force-stop text is AOSP's (14, 15 and 16), which documents no
+  stable format for `getDescription()`; a device that words it otherwise
+  reads an update the broadcast's kill reaches first as a Stop, as before this
+  rule (the safe direction), and the `[FORCE STOP] ` prefix the getter adds
+  is verified from source only until a lane's U1 passes in that order, which
+  the lane cannot choose (a replacing broadcast sent ahead of the install
+  would be dated before it and read as an Archive's; a failing leg's
+  `RESUME-LANE-STATE` names the kill that came first). No lane runs Android
+  15 or 16;
+- an update's kill first read only after a later update (a record the
+  update's own run did not yet see, read by no run that remembered it before
+  the next install) reads like an Archive's: UNKNOWN, the notice once,
+  nothing started (the safe direction);
+- an Archive whose delete freeze kills the app first is recorded
+  `REASON_OTHER` (AOSP `DeletePackageHelper`), the task's non-user end, so
+  the restore can resume sharing by itself — pre-existing, and not changed by
+  this rule. Whether the restore delivers `MY_PACKAGE_REPLACED`, and whether
+  Haven's installers offer unarchival at all, is unverified.
 
 The watchdog sends nothing and logs nothing (14l, 14p). From the background
 Android 12+ lets it start the service only with the battery-optimisation
