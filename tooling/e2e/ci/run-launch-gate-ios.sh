@@ -303,7 +303,7 @@ reopen_egress_between_legs() {
   # Said, never judged: a network that is down is not the gate's failure, but an
   # opening that opened nothing must not count as one.
   if probe_blocked https://github.com/; then host="not reached"; fi
-  load_egress_rules || return 3
+  # DRILL, never merge: the rules are not loaded again.
   egress_still_blocked || return 3
   note "egress: opened ${EGRESS_OPEN_SECS} s between legs, host ${host}, no Haven build installed, after ${lasted} s blocked; blocked again"
 }
