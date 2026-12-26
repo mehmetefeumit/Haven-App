@@ -2617,7 +2617,7 @@ publish adds a note when the hold ran less than one `kLocationPublishMaxInterval
 that publish; the drive anchors the hold on `[b1] FIRST_BACKGROUND_CYCLE t+Ns`, so read
 that line first.
 
-## Failure mode 33 — resume lane W and K: `the … job is not registered.`
+## Failure mode 33 — resume lane W and K: `the … job is not registered.`, or K: `no catch-up run reached its Dart …`
 
 ### Leg W
 
@@ -2858,6 +2858,108 @@ wait adds 132 s to the job's worst case (8655 s to 8787 s), within its
 missing, queued or running, its state unreadable, or not held to run later.
 `Ready:`'s fields are read from AOSP `android14-release` source only; an image
 that prints the line otherwise reads as unreadable, never as held.
+
+### Leg K: no catch-up job for the whole control (S5)
+
+**Symptom.** Main's K, runs 50846762331 (job 156942876384) and 51880956028
+(job 160417619638, PR #208):
+
+```
+[K] guest clock moved 1860s ahead for the catch-up's run.
+[K] force-run round 1: job <rescheduling>
+… 30 rounds, every one <rescheduling> …
+RESUME-LANE-FAIL: K: no catch-up run reached its Dart through the CI dispatcher within 120s; W's and C's "no catch-up Dart" could not fail.
+```
+
+`<rescheduling>` is `job_id 1` finding no constrained job of Haven's in
+`dumpsys jobscheduler`. In both runs it found none in any of the 30 dumps,
+each read in well under a second (rounds 4.07 s apart against
+`FORCE_RUN_ROUND_SECS=4`), so this is not S1's gap of tens of milliseconds:
+the catch-up had no job at all. Since K's current verdict (6c1e19fb,
+2026-12-15) the job completed 86 times: 83 passed, one failed on
+infrastructure (the strfry pull, run 49890861026) and these two on this.
+
+**Established from the captures** (run 51880956028's artifact; four passing
+runs' artifacts, 51818299850, 51817294543, 51764249926 and 51764246546, for
+comparison). Setup's drive ends just after its task start, which arms both
+works; WorkManager starts both first runs at once, and the catch-up's
+(`Starting work for dev.fluttercommunity.workmanager.BackgroundWorker`) came
+2.3–2.9 s before K's SIGKILL in all five runs, about as long as such a run
+takes (K's forced runs: 0.6–2.9 s from `Starting work` to `Worker result`).
+In the passing runs the catch-up's job was there at K's first round, in two
+(51818299850, 51817294543) under an id other than setup's, so there its first
+run had ended and its job had come back before the kill. In the failing run
+the restarted process's WorkManager logged `Performing cleanup operations.`
+and then nothing of its own:
+neither `Found unfinished work, scheduling it.` (a run killed while RUNNING)
+nor `Reconciling jobs` (a work whose `SystemIdInfo` has no JobScheduler job),
+and after it only `UnfinishedWorkListener`'s `Skipping component enablement
+for …RescheduleReceiver`: no `WM-` line through the clock move and all 30
+forced rounds. Run 50846762331's job log shows the same in the capture's
+context lines, which select those tags (`LEG_CONTEXT_RE`); its artifact could
+not be fetched.
+
+**From source** (androidx `work-runtime` 2.11.2's own sources jar, the version
+`haven/android/app/gradle.lockfile` resolves). *S5, a kill in S1's gap can
+orphan the work.* A finished run's end, `Schedulers.registerRescheduling`,
+first cancels the work in every scheduler — `SystemJobScheduler.cancel` drops
+its JobScheduler job and, when it found one, its `SystemIdInfo` — then calls
+`Schedulers.schedule`, which commits `schedule_requested_at` in one
+transaction and only then has `SystemJobScheduler.schedule` insert a new
+`SystemIdInfo` and register the job, in another. A SIGKILL between the
+cancel and that second commit leaves the work ENQUEUED with no job and no
+`SystemIdInfo`. In the restarted process `ForceStopRunnable.cleanUp()` cannot
+see it: `reconcileJobs` checks only works that have a `SystemIdInfo`, and
+`getRunningWork` only RUNNING ones; the task start's `KEEP` re-arm
+(`EnqueueRunnable.addToDatabase` returns false for ENQUEUED work) schedules
+nothing. The work gets a job again only at a later `Schedulers.schedule`
+pass in a live process (any other run's end: `GreedyScheduler` then tracks it
+in that process, and `SystemJobScheduler` registers it only if
+`schedule_requested_at` was not yet committed) or at a full reschedule
+(`ForceStopRunnable`'s `rescheduleEligibleWork`: a `REASON_USER_REQUESTED`
+exit record newer than the last it saw, as a force stop or Task Manager's
+Stop leaves, or a database migration that asks for one).
+
+**Inferred, not proven.** That both failing runs' kills landed in S5's
+window of the catch-up's first run in setup: the captures show the
+precondition (the run due to end just then) and the consequence (no job, no
+reconcile line), not the instant itself, which fell between setup's capture and
+K's. No dump of the failing runs shows the job list; from this fix on, a
+forced run that never has its effect fails with Haven's job lines from one
+last dump.
+
+**Product residual, for the owner.** S5 is not the lane's: a low-memory kill
+in that window, after any catch-up or watchdog run, leaves that work with no
+JobScheduler job until one of the passes above. For the watchdog that means no
+`ResumeWatchdog` run for a sharing service killed later with no sticky
+restart. The window is tens to hundreds of milliseconds after a run's end
+(K's forced runs: 12 ms from cancel to the new job; setup's busy process:
+about 190 ms), so a kill chosen by the system lands in it only by rare chance;
+the lane hit it because K's kill follows setup's task start by a fixed few
+seconds, as long as the first run takes. The two works start within about
+20 ms of each other, so one kill can orphan both, and then neither one's
+run end heals the other. On main a task start's KEEP arm schedules nothing
+for an ENQUEUED work, so Haven does nothing about it; re-registering a work
+whose job is missing would be a product change and needs an owner decision.
+PR #201's UPDATE arm would re-register an orphan at the next task start, but
+a kill that also ends the sharing service with no sticky restart has no task
+start until the user opens Haven.
+
+**What the lane does now.** Setup ends with `wait_for_start_runs_over setup`
+(`REOPENED_AT` read just after the drive, whose task start arms both works):
+K's kill comes only once both jobs are registered again and held past that
+start plus `REARM_MIN_SECS`, so their first runs have ended and WorkManager
+has registered their next jobs. What K proves is unchanged: the sticky
+restart after a SIGKILL, its publish, and a catch-up run reaching its Dart,
+which now can only be one in K's own capture, since setup's first run has
+ended before it starts. `force_run_job` fails, when its effect never shows,
+with `--- Haven's WorkManager jobs at the deadline ---` and the job lines of
+one last dump. The wait and that dump add 242 s to the job's worst case
+(8787 s to 9029 s); the deadline is 151 minutes.
+
+**If it recurs**, read the job lines at the deadline: no constrained job of
+Haven's is S5 again, from a kill this wait did not cover; a job listed and
+never dispatched by the forced rounds is something else.
 
 ## Failure mode 34 — B5 ACT 1: `APPOPS_ARMED streamAgeMs=-1`
 
