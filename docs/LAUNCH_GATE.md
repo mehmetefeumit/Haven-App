@@ -756,10 +756,37 @@ only production relays, so the run must be offline:
 (`flags S/SA`) and UDP 443 — asserted present, pf asserted enabled, and the
 main ruleset asserted to evaluate `com.apple/*`. The main ruleset is never
 reloaded. A probe to github.com must fail to connect within its 10 s bound
-before the first leg and again after the last leg that ran, whatever the
-verdict (a pass, rc 4 or rc 5 is offline only if the block held); a probe that
-connects is rc 3. The block is released on every exit the runner sees and
-again by the workflow's `if: always()` step.
+at both ends of every stretch of block: before the first leg, before and after
+each opening below, and after the last leg that ran (a pass, rc 4 or rc 5 is
+offline only if the block held); a probe that connects is rc 3. The block is
+released on every exit the runner sees and again by the workflow's
+`if: always()` step. The runner first uninstalls the app, bounded and best
+effort, because the verdict is already decided. RunnerTests runs after the
+release, so with a network, on an install no identity exists for.
+
+**The block opens between legs.** It opens for 120 s before the upgrade leg and
+before the baseline leg, and nowhere else (`check_release_launch_gated.sh`
+G17), because jobs that held it for the whole drive were lost far more often
+than others ([below](#when-the-runner-loses-the-job-inside-the-egress-block)). No Haven
+build meets an opening. While still blocked, the runner requires, in this
+order:
+
+1. the probe still fails, so the leg that just ended was offline to its end;
+2. the app is uninstalled and the keychain reset;
+3. `simctl listapps` answers, names `com.apple.Preferences` and does not name
+   `com.oblivioustech.haven`: a simulator that stopped answering cannot pass
+   for one the app is gone from;
+4. `pgrep` answers "no such process" for the app within 10 s: any other status
+   is an error, not an absence.
+
+Only then are the anchor's rules lifted. pf stays enabled under the same token,
+and no state is flushed: a connection belongs to its process, and no Haven
+process is alive. The rules are loaded and read back, and the probe must fail
+again, before the next install. A step that fails is rc 3, never tried again
+because a test case has started by then. An upgrade leg's two runs share one
+block, because the source's data must survive between them, so the longest
+unbroken block is two xcodebuild runs, not five. Each opening writes the length
+of the block it ended to the summary.
 
 The rules drop, not refuse, because the Actions runner shares the host. Its
 Listener cancels the job when its own new connections fail: a run-service lease
@@ -774,11 +801,11 @@ mid-drive, which the runner's source explains and those runs' logs cannot
 confirm. A dropped SYN hangs each attempt for a minute or more (60 s in the
 upstream report's measurement), so the renewal needs about 320 s of unbroken
 block and the broker path close to an hour (each of its ten errors is five
-attempts), while a passing run's whole drive takes
-4–8 min: a slow run can still be cancelled, far more rarely. What the app meets
-offline changes from a refused connect to one that is never answered; nothing
-is exempted from the block. Revert to `block return` once hosted runners ship a
-release with the fix for #4635.
+attempts), while a passing run's longest block, one upgrade leg, takes an
+estimated 3–5 min: a slow run can still be cancelled, far more rarely. What the
+app meets offline changes from a refused connect to one that is never answered;
+nothing is exempted from the block. Revert to `block return` once hosted runners
+ship a release with the fix for #4635.
 
 A cancel still leaves a reading of its cause: after the egress release, `if:
 always()`, the step "Read the runner's cancel cause" runs
@@ -906,9 +933,10 @@ Both gates block the runner host's own outbound 80/443: the iOS gate with pf
 (`run-launch-gate-ios.sh`), the Android gates with `setup-network-guard.sh
 install`, whose block on the host's OUTPUT chain (a DROP since 2026-12-12, a
 REJECT before) covers every uid. The runner
-agent is on that host. Its listener renews the job's lock over a new HTTPS
-connection every 60 s, and when the block starves one renewal, actions/runner
-v2.338.2's run-service `RenewJobRequestAsync` (`src/Runner.Listener/JobDispatcher.cs`)
+agent is on that host. Its listener renews the job's lock every 60 s. An
+established connection passes the block, so only a renewal that needs a new one
+meets it, and when the block starves that renewal, actions/runner v2.338.2's
+run-service `RenewJobRequestAsync` (`src/Runner.Listener/JobDispatcher.cs`)
 reads `request.LockedUntil` from a `request` it never assigns. The renewal
 task faults, the listener abandons the job, and the job ends `cancelled` in
 the blocked step, with the runner's `The operation was canceled.` and no
@@ -927,6 +955,40 @@ An attempt concludes `cancelled` when the run was cancelled, and also when its
 first non-success job to finish was a cancelled one. Of the 18 launch-gate
 cases, 11 concluded `cancelled`. The other 7 concluded `failure`, because a
 genuine failure finished first.
+
+**The other form: contact lost.** Since the iOS block drops instead of
+refusing, the iOS gate loses jobs another way. The job ends `failure`, its last
+step still `in_progress`, with no log and one annotation, `The hosted runner
+lost communication with the server` (failure mode 10 in
+[E2E_TROUBLESHOOTING.md](E2E_TROUBLESHOOTING.md)). Each job counted once, to
+2026-12-26:
+
+| Jobs | Count | Lost |
+|---|---|---|
+| gate, five xcodebuild runs in one block, since 2026-12-13 | 41 | 9 (22 %) |
+| gate, three runs or fewer, since 2026-12-13 | 77 | 3 (3.9 %) |
+| other `xcode-27` jobs, since 2026-12-04 | 2,127 | 4 (0.19 %) |
+
+The block is the likely reason, not a proven one: a lost job leaves no log,
+seven of the nine losses fell on one day, and without that day five runs and
+three do not differ measurably. The openings between legs ("Offline" under iOS)
+rest on one of two readings that fit the same losses:
+
+* contact lapses under a long block, and is refused once it returns: shorter
+  blocks help;
+* the END of the block is what loses the job. Three jobs went silent within
+  about 15 s of the release, and three to five more fit. If lifting the rules
+  is itself harmful, the openings do it three times where the gate did it once,
+  and make this worse.
+
+Linux lifts its rules the same way and has lost no job this way, so the first is
+likelier. What decides it, per lost job: `completed_at`, less 2,700 s (the server
+appears to give a job up about 45 min after its last contact), less the start of
+`Launch the candidate offline`; the block lengths in the summaries of jobs that
+survived say when an opening falls. **If two losses fall at an opening, revert
+the openings.** They are accepted after 15 five-run gate jobs in a row with no loss,
+over at least three days because the losses cluster by day; the old rate gives
+that about a 2 % chance.
 
 **What happens now.** `rerun-runner-losses.yml` fires for a CI run that
 concluded `failure` or `cancelled`. `scripts/ci/rerun_runner_losses.sh` re-runs
@@ -995,6 +1057,7 @@ keeps holding.
 
 **Real losses still left red, for a person:**
 
+* the job ended `failure` with contact lost: it has no log to judge;
 * two declared jobs were lost in the same attempt: neither is the only
   cancelled job;
 * the gate was the last job running, so no job outlived it to witness the

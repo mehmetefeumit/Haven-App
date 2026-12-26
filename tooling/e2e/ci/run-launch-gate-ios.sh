@@ -21,9 +21,16 @@
 # Offline, because a release build knows only production relays: pf drops new
 # TCP 80/443 and UDP 443 from the host the simulator shares (an anchor under
 # com.apple, a pf enable token kept and released, the rules and the anchor's
-# reach asserted). A probe that must not connect must fail before the first leg
-# and after the last, and the block is released on every exit (and again by the
+# reach asserted). A probe that must not connect must fail at both ends of every
+# stretch of block, and the block is released on every exit (and again by the
 # workflow's `if: always()` step through --release-egress).
+#
+# The block opens for EGRESS_OPEN_SECS between legs, and only there: jobs that
+# hold it for the whole drive lose contact with GitHub far more often than
+# others on the same image (docs/LAUNCH_GATE.md). No Haven build meets an
+# opening: the rules are lifted only once the app is uninstalled and the
+# simulator, still answering, lists no Haven build and runs none, and they are
+# back and probed before the next install.
 #
 # Dropped, not refused: the Actions runner shares this host, and its Listener
 # cancels the job when a run-service lease renewal fails after a good one
@@ -32,8 +39,8 @@
 # so the renewal gives up 20-60 s into a refusal. A dropped SYN hangs each
 # attempt for a minute or more, so the renewal needs about 320 s of unbroken
 # block and the broker close to an hour (each of its ten errors is five
-# attempts), where a passing run's whole drive takes 4-8 min: a slow run can
-# still be cancelled, far more rarely. The workflow then
+# attempts), where a passing run's longest block, one leg's, takes an estimated
+# 3-5 min: a slow run can still be cancelled, far more rarely. The workflow then
 # reads the runner's own log with runner-cancel-cause.sh, which reports which of
 # the lines those paths write it holds. Revert to `block return` once hosted
 # runners ship the fix for #4635.
@@ -104,11 +111,15 @@ readonly TEST_ALLOWANCE_SECS=600
 readonly KILL_GRACE_SECS="${HAVEN_LAUNCH_GATE_KILL_GRACE_SECS:-30}"
 # How long ReportCrash may take to write a failed leg's report.
 readonly IPS_SETTLE_SECS="${HAVEN_LAUNCH_GATE_IPS_SETTLE_SECS:-30}"
-# A failed leg's `sample` and simulator-log read: the wedged simulator they
-# diagnose can hold either past the attempt's timeout.
+# A failed leg's `sample` and simulator-log read, and the uninstall at exit: a
+# wedged simulator can hold any of them past the attempt's timeout.
 readonly DIAG_SECS="${HAVEN_LAUNCH_GATE_DIAG_SECS:-25}"
 readonly DIAG_GRACE_SECS=2
 readonly PROBE_SECS=10
+# The Listener renews its lease every 60 s, and an attempt already hanging when
+# the block lifts can take about 90 s to be made again. No assertion rests on it.
+readonly EGRESS_OPEN_SECS="${HAVEN_LAUNCH_GATE_EGRESS_OPEN_SECS:-120}"
+readonly APP_GONE_SECS="${HAVEN_LAUNCH_GATE_APP_GONE_SECS:-10}"
 readonly STATE_DIR="${HAVEN_LAUNCH_GATE_STATE_DIR:-/tmp/haven-launch-gate-ios-state}"
 readonly DIAG_DIR="${HAVEN_LAUNCH_GATE_DIAG_DIR:-${HOME}/Library/Logs/DiagnosticReports}"
 readonly YANKED_LIST="${HAVEN_LAUNCH_GATE_YANKED:-${REPO_ROOT}/scripts/ci/launch_gate_yanked_releases.txt}"
@@ -127,6 +138,7 @@ WORK=""
 TEST_STARTED=0
 FINAL_RC=0
 GATE_REASON=""
+BLOCKED_SINCE=0
 
 note() { printf '%s\n' "$*" >>"${SUMMARY_LOG}"; }
 
@@ -200,11 +212,17 @@ probe_blocked() { # <url>
 }
 
 block_egress_pf() {
-  local out token rules info main
+  local out token
   out="$(sudo pfctl -E 2>&1)" || { GATE_REASON="pfctl -E failed"; return 3; }
   token="$(sed -n 's/^Token : \([0-9][0-9]*\)$/\1/p' <<<"${out}")"
   [[ -n "${token}" ]] || { GATE_REASON="pfctl -E returned no enable token"; return 3; }
   printf '%s\n' "${token}" >"${STATE_DIR}/pf.token"
+  load_egress_rules
+}
+
+load_egress_rules() {
+  local rules info main
+  BLOCKED_SINCE="${SECONDS}"
   printf '%s\n' \
     'block drop out quick proto tcp from any to any port 443 flags S/SA' \
     'block drop out quick proto tcp from any to any port 80 flags S/SA' \
@@ -234,6 +252,51 @@ block_egress() {
 
 egress_still_blocked() {
   probe_blocked https://github.com/ || { GATE_REASON="egress is not blocked: the probe connected"; return 3; }
+}
+
+# The simulator app's process: a host process, named by the device it runs on.
+app_pid() {
+  pgrep -f "/Devices/${UDID}/data/Containers/Bundle/Application/[^/]+/Runner\.app/Runner( |\$)"
+}
+
+# 0 only when the simulator answers, lists no Haven build and runs none:
+# uninstall_app reads any failure of get_app_container as an app that is gone,
+# which a simulator that stopped answering gives too.
+no_haven_installed() {
+  local apps rc deadline
+  apps="$(xcrun simctl listapps "${UDID}" 2>/dev/null)" && grep -qF '"com.apple.Preferences"' <<<"${apps}" \
+    || { GATE_REASON="the simulator would not list its apps after an uninstall"; return 3; }
+  # Quoted, because the gate's own UI-test runner carries the id as a prefix.
+  if grep -qF "\"${BUNDLE_ID}\"" <<<"${apps}"; then
+    GATE_REASON="the simulator still lists a Haven build after an uninstall"; return 3
+  fi
+  deadline=$(( SECONDS + APP_GONE_SECS ))
+  while (( SECONDS < deadline )); do
+    rc=0
+    app_pid >/dev/null 2>&1 || rc=$?
+    # 1 is "no such process"; any other failure is an error, not an absence.
+    (( rc != 1 )) || return 0
+    sleep 1
+  done
+  GATE_REASON="no Haven process could be shown gone after an uninstall"
+  return 3
+}
+
+# Only the anchor's rules go: pf stays enabled under the same token, and
+# without rules it passes everything. Nothing needs its states flushed: a
+# connection belongs to its process, and no Haven process is alive.
+reopen_egress_between_legs() {
+  local lasted
+  egress_still_blocked || return 3
+  uninstall_app "${UDID}" || return 3
+  no_haven_installed || return 3
+  lasted=$(( SECONDS - BLOCKED_SINCE ))
+  sudo pfctl -a "${PF_ANCHOR}" -F rules >/dev/null 2>&1 \
+    || { GATE_REASON="pf would not lift the anchor's rules between legs"; return 3; }
+  sleep "${EGRESS_OPEN_SECS}"
+  load_egress_rules || return 3
+  egress_still_blocked || return 3
+  note "egress: open ${EGRESS_OPEN_SECS} s between legs, no Haven build installed, after ${lasted} s blocked; blocked again"
 }
 
 release_egress() {
@@ -521,7 +584,7 @@ for line in sys.stdin:
 # basename + symbol: no address, offset, path or process id.
 app_main_thread() { # <leg>
   local pid rc=0 out="${WORK}/$1.sample"
-  pid="$(pgrep -f "/Devices/${UDID}/data/Containers/Bundle/Application/[^/]+/Runner\.app/Runner( |\$)" | head -n 1)" || pid=""
+  pid="$(app_pid | head -n 1)" || pid=""
   if [[ ! "${pid}" =~ ^[0-9]+$ ]]; then
     note "leg $1: the app was not running after the test"
     return 0
@@ -806,6 +869,11 @@ leg_upgrade() {
 finish() {
   local gate_rc=0 retry=0
   FINAL_RC="$1"
+  # The onboarded app goes before the network returns. Best effort, because the
+  # verdict is already decided.
+  if [[ -f "${STATE_DIR}/pf.token" ]]; then
+    run_bounded "${DIAG_SECS}" "${DIAG_GRACE_SECS}" /dev/null xcrun simctl uninstall "${UDID}" "${BUNDLE_ID}" || true
+  fi
   release_egress
   if [[ -n "${WORK}" ]]; then rm -rf "${WORK}"; fi
   note "verdict: rc ${FINAL_RC}${GATE_REASON:+ — ${GATE_REASON}}"
@@ -893,14 +961,16 @@ for devs in json.load(sys.stdin)["devices"].values():
   leg_fresh || rc=$?
   (( rc == 0 )) || return "${rc}"
   if (( prev_rc == 0 )); then
+    reopen_egress_between_legs || return 3
     leg_upgrade upgrade "${PREV_TAG}" "${PREV_APP}" ${PREV_ENV[@]+"${PREV_ENV[@]}"} || rc=$?
     (( rc == 0 )) || return "${rc}"
   fi
   if (( base_rc == 0 )); then
+    reopen_egress_between_legs || return 3
     leg_upgrade baseline "${BASELINE_TAG}" "${BASE_APP}" ${BASE_ENV[@]+"${BASE_ENV[@]}"} || rc=$?
     (( rc == 0 )) || return "${rc}"
   fi
-  # A pass, or rc 4/5, is offline only if the block held to the end.
+  # A pass, or rc 4/5, is offline only if the last block held to its end too.
   egress_still_blocked || return 3
   # An unusable baseline build, like an unusable predecessor, is named after
   # the legs that could run.
@@ -914,7 +984,7 @@ for devs in json.load(sys.stdin)["devices"].values():
 # ---------------------------------------------------------------------------
 run_self_test() {
   local tmp ran=0 fail=0
-  local -r SELF_TEST_FIXTURES=83
+  local -r SELF_TEST_FIXTURES=115
   tmp="$(mktemp -d)"
   # shellcheck disable=SC2064
   trap "rm -rf '${tmp}' '${OUT_DIR}'" RETURN
@@ -932,13 +1002,30 @@ sim="${FAKE_SIM}"
 shift
 case "$1" in
   list) printf '{"devices":{"rt":[{"udid":"UDID-1","state":"%s"}]}}\n' "${FAKE_SIM_STATE:-Booted}" ;;
-  uninstall) rm -rf "${sim}/app"; echo uninstall >>"${sim}/events" ;;
+  listapps)
+    # The gate's own UI-test runner stays installed, its id Haven's plus a
+    # suffix. FAKE_LISTAPPS=fail lists the same and exits 1; =empty lists
+    # nothing and exits 0.
+    [[ "${FAKE_LISTAPPS:-}" != empty ]] || exit 0
+    echo "listapps with the UI-test runner" >>"${sim}/events"
+    printf '    "com.apple.Preferences" =     {\n    "com.oblivioustech.haven.launchgate.uitests.xctrunner" =     {\n'
+    [[ ! -d "${sim}/app" ]] || printf '    "com.oblivioustech.haven" =     {\n'
+    [[ "${FAKE_LISTAPPS:-}" != fail ]] ;;
+  uninstall)
+    if [[ -n "${FAKE_UNINSTALL_HANG:-}" && -d "${sim}/app" ]]; then
+      echo "uninstall held" >>"${sim}/events"
+      read -r -t 20 _ <>"${sim}/never"
+      echo "uninstall outlived its bound" >>"${sim}/events"
+    fi
+    [[ -n "${FAKE_UNINSTALL_KEEPS:-}" ]] || rm -rf "${sim}/app"
+    echo uninstall >>"${sim}/events" ;;
   install)
+    [[ -e "${sim}/blocked" ]] || echo "OPEN at an install" >>"${sim}/events"
     [[ "${FAKE_INSTALL_FAIL:-}" != "$(cat "$3/which")" ]] || exit 1
     rm -rf "${sim}/app"; cp -R "$3" "${sim}/app"
     echo "install $(cat "$3/which")" >>"${sim}/events"
     [[ -z "${FAKE_INSTALL_SKEW:-}" ]] || echo skew >>"${sim}/app/Runner" ;;
-  get_app_container) [[ -d "${sim}/app" ]] || exit 1; echo "${sim}/app" ;;
+  get_app_container) [[ -d "${sim}/app" && -z "${FAKE_NO_CONTAINER:-}" ]] || exit 1; echo "${sim}/app" ;;
   privacy) echo "privacy $3 $4" >>"${sim}/events" ;;
   keychain) [[ "$3" == reset && -z "${FAKE_KEYCHAIN_FAIL:-}" ]] || exit 1; echo "keychain reset" >>"${sim}/events" ;;
   spawn)
@@ -950,12 +1037,22 @@ case "$1" in
   *) exit 9 ;;
 esac
 EOF
-  # FAKE_APP_PID: the pid a running simulator app answers with. FAKE_DIAG_EXIT:
-  # the status `sample` and `log show` exit with, after writing what they read.
+  # FAKE_APP_PID: the pid a running simulator app answers with, while the app
+  # is installed; FAKE_APP_SURVIVES=always|once: after an uninstall too, or for
+  # one read. FAKE_PGREP_RC: a pgrep that fails. FAKE_DIAG_EXIT: the status
+  # `sample` and `log show` exit with, after writing what they read.
   cat >"${tmp}/bin/pgrep" <<'EOF'
 #!/usr/bin/env bash
 echo "pgrep $*" >>"${FAKE_SIM}/events"
+[[ -z "${FAKE_PGREP_RC:-}" ]] || exit "${FAKE_PGREP_RC}"
 [[ -n "${FAKE_APP_PID:-}" ]] || exit 1
+if [[ ! -d "${FAKE_SIM}/app" ]]; then
+  case "${FAKE_APP_SURVIVES:-}" in
+    always) ;;
+    once) [[ ! -e "${FAKE_SIM}/lingered" ]] || exit 1; : >"${FAKE_SIM}/lingered" ;;
+    *) exit 1 ;;
+  esac
+fi
 echo "${FAKE_APP_PID}"
 EOF
   cat >"${tmp}/bin/sample" <<'EOF'
@@ -974,6 +1071,7 @@ for a in "$@"; do [[ "${a}" == -only-testing:* ]] && method="${a##*/}"; done
 env | grep '^TEST_RUNNER_GATE_' | sort >"${FAKE_SIM}/env.${method}"
 which="$(cat "${FAKE_SIM}/app/which" 2>/dev/null)"
 echo "xcodebuild ${method} on ${which}" >>"${FAKE_SIM}/events"
+[[ -e "${FAKE_SIM}/blocked" ]] || echo "OPEN at an xcodebuild run" >>"${FAKE_SIM}/events"
 mode="${FAKE_XCB_MODE:-pass}"
 [[ "${FAKE_XCB_ONLY:-${method}}" == "${method}" ]] || mode=pass
 [[ "${method}" == testUpgradedCandidateRelaunch && -n "${FAKE_XCB_UPGRADE_MODE:-}" ]] && mode="${FAKE_XCB_UPGRADE_MODE}"
@@ -1025,19 +1123,34 @@ EOF
   cat >"${tmp}/bin/pfctl" <<'EOF'
 #!/usr/bin/env bash
 st="${FAKE_SIM}"
+# Each enable takes a token of its own, the first ending in 551. Lifting the
+# rules, between legs or at the end, says so when an app is still installed.
+lift() {
+  rm -f "${st}/blocked"
+  [[ ! -d "${st}/app" ]] || echo "OPEN with an app installed" >>"${st}/events"
+}
 case "$*" in
-  -E) echo "pf enabled" >&2; [[ -n "${FAKE_PF_NO_TOKEN:-}" ]] || echo "Token : 18446744073709551" >&2 ;;
-  "-a com.apple/haven-launch-gate -f -") sed -E 's/port ([0-9]+)/port = \1/' >"${st}/pf.rules"; touch "${st}/blocked" ;;
+  -E)
+    echo "pf enabled" >&2; echo enabled >>"${st}/events"
+    [[ -n "${FAKE_PF_NO_TOKEN:-}" ]] || echo "Token : 18446744073709$(( 550 + $(grep -c '^enabled$' "${st}/events") ))" >&2 ;;
+  "-a com.apple/haven-launch-gate -f -")
+    # FAKE_PF_NO_RELOAD: a second load that reports success and loads nothing.
+    if [[ -n "${FAKE_PF_NO_RELOAD:-}" ]] && grep -qx opened "${st}/events"; then cat >/dev/null; exit 0; fi
+    sed -E 's/port ([0-9]+)/port = \1/' >"${st}/pf.rules"; cat "${st}/pf.rules" >>"${st}/pf.loads"; touch "${st}/blocked" ;;
   "-a com.apple/haven-launch-gate -sr") cat "${st}/pf.rules" ;;
   "-s info") echo "Status: Enabled for 0 days" ;;
   -sr) [[ -n "${FAKE_PF_NO_ANCHOR:-}" ]] || echo 'anchor "com.apple/*" all' ;;
-  "-a com.apple/haven-launch-gate -F all") rm -f "${st}/blocked"; echo flushed >>"${st}/events" ;;
+  "-a com.apple/haven-launch-gate -F rules")
+    [[ -z "${FAKE_PF_FLUSH_FAIL:-}" ]] || exit 1
+    : >"${st}/pf.rules"; echo opened >>"${st}/events"; lift ;;
+  "-a com.apple/haven-launch-gate -F all") echo flushed >>"${st}/events"; lift ;;
   "-X "*) echo "released $2" >>"${st}/events" ;;
   *) exit 9 ;;
 esac
 EOF
   # FAKE_CURL_LEAK=always connects every probe; =late every probe after the
-  # first. A blocked probe times out (28), as at a dropped SYN; one without its
+  # first; =reload every one after the second, so after the first opening's
+  # reload. A blocked probe times out (28), as at a dropped SYN; one without its
   # own bound would wait on that SYN past the step, so it counts as connected.
   cat >"${tmp}/bin/curl" <<'EOF'
 #!/usr/bin/env bash
@@ -1045,6 +1158,7 @@ echo probe >>"${FAKE_SIM}/probes"
 case "${FAKE_CURL_LEAK:-}" in
   always) exit 0 ;;
   late) [[ "$(wc -l <"${FAKE_SIM}/probes")" -gt 1 ]] && exit 0 ;;
+  reload) [[ "$(wc -l <"${FAKE_SIM}/probes")" -gt 2 ]] && exit 0 ;;
 esac
 [[ " $* " == *" --max-time 10 "* ]] || exit 0
 [[ -e "${FAKE_SIM}/blocked" ]] && exit 28
@@ -1227,7 +1341,7 @@ EOF2
     _attempt "$@"
   }
   _attempt() { # [env assignments...] — an attempt that keeps the state directory
-    rm -rf "${tmp}/sim/app" "${tmp}/sim/blocked" "${tmp}/sim/probes" "${tmp}/sim/env."* "${tmp}/diag/"* "${tmp}/gate.argv" "${tmp}/seal.argv"
+    rm -rf "${tmp}/sim/app" "${tmp}/sim/blocked" "${tmp}/sim/probes" "${tmp}/sim/lingered" "${tmp}/sim/pf."* "${tmp}/sim/env."* "${tmp}/diag/"* "${tmp}/gate.argv" "${tmp}/seal.argv"
     : >"${tmp}/sim/events"
     RC=0
     OUT="$(env PATH="${tmp}/bin:${PATH}" FAKE_SIM="${tmp}/sim" FAKE_DIAG="${tmp}/diag" \
@@ -1236,7 +1350,7 @@ EOF2
       HAVEN_LAUNCH_GATE_STATE_DIR="${tmp}/state" HAVEN_LAUNCH_GATE_DIAG_DIR="${tmp}/diag" \
       HAVEN_LAUNCH_GATE_YANKED="${tmp}/yanked.txt" \
       HAVEN_LAUNCH_GATE_TEST_SECS=3 HAVEN_LAUNCH_GATE_KILL_GRACE_SECS=1 HAVEN_LAUNCH_GATE_IPS_SETTLE_SECS=1 \
-      HAVEN_LAUNCH_GATE_DIAG_SECS=2 \
+      HAVEN_LAUNCH_GATE_DIAG_SECS=2 HAVEN_LAUNCH_GATE_EGRESS_OPEN_SECS=0 HAVEN_LAUNCH_GATE_APP_GONE_SECS=2 \
       HAVEN_LOGSCAN=true HAVEN_LOGSCAN_BIN="${LOGSCAN_FAKE_BIN}" SCAN_LOGS="${tmp}/bin/fake-scan-logs" \
       FAKE_SEAL_ARGV="${tmp}/seal.argv" GITHUB_RUN_ID=launch-gate-self-test GITHUB_RUN_ATTEMPT=1 \
       GITHUB_REPOSITORY=example/haven HAVEN_LAUNCH_GATE_CANDIDATE_TAG="${CAND_TAG:-}" \
@@ -1260,6 +1374,22 @@ EOF2
     else printf '  PASS %s\n' "$1"; fi
   }
 
+  _events() { # <label> <awk program> — the run's events, exit 0 as they must be
+    ran=$((ran + 1))
+    if awk "$2" "${tmp}/sim/events"; then printf '  PASS %s\n' "$1"
+    else printf 'SELF-TEST FAIL: %s\n' "$1" >&2; cat "${tmp}/sim/events" >&2; fail=1; fi
+  }
+  # What makes the run offline: no install, no xcodebuild run and no installed
+  # app ever met an open network, over exactly <n> openings.
+  _offline() { # <label> <openings>
+    _events "$1" '/^OPEN /{ bad = 1 } /^opened$/{ n++ } /^flushed$/{ f++ } END { exit !(!bad && f == 1 && n == '"$2"') }'
+  }
+  _refused() { # <label> <reason ERE> <openings> — an opening ends rc 3, nothing installed after the fresh leg
+    _case "$1" 3 '^leg fresh: PASS' "iOS launch gate failed \(rc 3\): .*$2" '^flushed$' 'released 18446744073709551'
+    _events "$1, before any upgrade source" \
+      '/^install /{ i++ } /^xcodebuild /{ x++ } /^opened$/{ n++ } END { exit !(i == 1 && x == 1 && n == '"$3"') }'
+  }
+
   # (1) The whole gate, upgrading from the newest eligible release: the
   #     prerelease and the yanked tag are skipped, the candidate is installed
   #     over the source, and each build is driven in its own labels.
@@ -1280,18 +1410,28 @@ EOF2
   else
     printf 'SELF-TEST FAIL: the baseline is its own upgrade, after the previous release'"'"'s\n' >&2; fail=1
   fi
-  ran=$((ran + 1))
-  if [[ "$(grep -c '^keychain reset$' "${tmp}/sim/events")" == 3 ]]; then
-    printf '  PASS each leg starts from a reset keychain\n'
-  else
-    printf 'SELF-TEST FAIL: each leg starts from a reset keychain\n' >&2; fail=1
-  fi
-  ran=$((ran + 1))
-  if grep -qE '^(pgrep|sample|log show)' "${tmp}/sim/events"; then
-    printf 'SELF-TEST FAIL: a passing leg sampled the app or read the simulator log\n' >&2; fail=1
-  else
-    printf '  PASS a passing leg neither samples the app nor reads the simulator log\n'
-  fi
+  # `leg` spans a leg's first install to its last run: the reset falls before
+  # it, after the last leg's, and never inside it, where it would take the
+  # source's identity with it.
+  _events "each leg starts from a reset keychain" '
+    /^keychain reset$/ { if (leg) bad = 1; reset = 1 }
+    /^install / && !leg { leg = 1; legs++; if (!reset) bad = 1; reset = 0 }
+    /^xcodebuild test(FreshInstall|UpgradedCandidate)/ { leg = 0 }
+    END { exit !(legs == 3 && !bad) }'
+  # A pgrep belongs to an opening when the rules are lifted right after it.
+  _events "a passing leg neither samples the app nor reads the simulator log" '
+    /^(sample|log show)/ || (prev ~ /^pgrep / && !/^opened$/) { bad = 1 }
+    /^pgrep / { n++ }
+    { prev = $0 }
+    END { exit !(n == 2 && !bad) }'
+  # (1b) The openings: two for three legs, each reported, with the block up and
+  #      proven at every install and run, one token throughout.
+  _offline "three legs open the block twice, never to a Haven build" 2
+  _case "each opening is reported with the block it ended" 0 \
+    '^egress: open 0 s between legs, no Haven build installed, after [0-9]+ s blocked; blocked again$'
+  _case "a UI-test runner left installed does not stop an opening" 0 '^listapps with the UI-test runner$' '^opened$'
+  _events "the one pf token taken is the one released" \
+    '/^enabled$/{ e++ } /^released /{ r++ } /^released 18446744073709551$/{ t++ } END { exit !(e == 1 && r == 1 && t == 1) }'
   ran=$((ran + 1))
   if grep -q 'GATE_WELCOME_CTA=Begin (previous)' "${tmp}/sim/env.testOnboardUpgradeSource" \
      && ! grep -q 'GATE_SETUP_HELD' "${tmp}/sim/env.testOnboardUpgradeSource" \
@@ -1313,6 +1453,12 @@ EOF2
     printf '  PASS the anchor drops new TCP 443 and 80 and UDP 443, and does nothing else\n'
   else
     printf 'SELF-TEST FAIL: the anchor does not hold exactly the three drop rules\n' >&2; fail=1
+  fi
+  ran=$((ran + 1))
+  if [[ "$(cat "${tmp}/sim/pf.loads")" == "$(for _ in 1 2 3; do cat "${tmp}/sim/pf.rules"; done)" ]]; then
+    printf '  PASS each opening loads the same three rules back\n'
+  else
+    printf 'SELF-TEST FAIL: a reload does not hold exactly the three drop rules\n' >&2; fail=1
   fi
 
   # (2) THE PIN (check_logscan_wired_everywhere.sh RUNNER_PINS).
@@ -1349,6 +1495,7 @@ EOF2
     '\| LaunchGateUITests.swift:120: error: .*onboardingCreateIdentityError' \
     '::error::iOS launch gate failed \(rc 1\): the candidate failed the fresh install' 'rc=1 retry=0|verdict: rc 1'
   _absent "a failure line keeps no directory" '/Users/runner/work'
+  _offline "a failed fresh leg opens nothing, and its app is gone before the release" 0
 
   # (6) A crash: the report's exception and frames, nothing that names the run.
   _run FAKE_XCB_MODE=crash FAKE_XCB_ONLY=testFreshInstallThenColdRelaunch
@@ -1426,6 +1573,32 @@ EOF2
     '^sample 4242$' '^leg fresh: the app was running after the test; sample wrote nothing$' \
     '^leg fresh: termination records .*:$' '^  none$'
 
+  # (6f) The opening's proofs, each failed in turn: rc 3 with the block
+  #      released, and nothing installed after it. A check that fails before the
+  #      rules are lifted opens nothing.
+  _run FAKE_CURL_LEAK=late
+  _refused "a block that gave way in the first leg is infrastructure" 'egress is not blocked' 0
+  _run FAKE_UNINSTALL_KEEPS=1
+  _refused "an app that survives the uninstall keeps the block" 'still holds the app after an uninstall' 0
+  _run FAKE_UNINSTALL_KEEPS=1 FAKE_NO_CONTAINER=1
+  _refused "an app only the app list still names keeps the block" 'still lists a Haven build' 0
+  _run FAKE_LISTAPPS=fail
+  _refused "an app list that fails keeps the block" 'would not list its apps' 0
+  _run FAKE_LISTAPPS=empty
+  _refused "an app list without Preferences keeps the block" 'would not list its apps' 0
+  _run FAKE_APP_PID=4242 FAKE_APP_SURVIVES=always
+  _refused "a process that survives the uninstall keeps the block" 'no Haven process could be shown gone' 0
+  _run FAKE_PGREP_RC=2
+  _refused "a process read that fails keeps the block" 'no Haven process could be shown gone' 0
+  _run FAKE_APP_PID=4242 FAKE_APP_SURVIVES=once HAVEN_LAUNCH_GATE_APP_GONE_SECS=60
+  _case "a process that ends a moment after the uninstall does not stop an opening" 0 '^opened$' '^leg baseline: PASS'
+  _run FAKE_PF_FLUSH_FAIL=1
+  _refused "rules that will not lift are infrastructure" 'would not lift the anchor' 0
+  _run FAKE_PF_NO_RELOAD=1
+  _refused "rules that do not reload are infrastructure" 'does not hold the three drop rules' 1
+  _run FAKE_CURL_LEAK=reload
+  _refused "a probe that connects after the reload is infrastructure" 'egress is not blocked' 1
+
   # (7) The runner never started: infrastructure, and a second attempt is
   #     admitted; a product failure admits none.
   _run FAKE_XCB_MODE=nostart
@@ -1446,6 +1619,11 @@ EOF2
   _run
   _case "no predecessor asset is rc 5 after the fresh legs" 5 '^leg fresh: PASS' \
     'no iOS predecessor build \(no eligible release carries app-ios-simulator.zip and its checksum\)' '::notice::iOS launch gate'
+  _offline "no predecessor opens nothing, and the app is gone before the release" 0
+  # The one uninstall that meets an app here is the exit's.
+  _run FAKE_UNINSTALL_HANG=1
+  _case "an uninstall a wedged simulator holds at exit leaves the verdict alone" 5 '^uninstall held$' '^flushed$' '::notice::iOS launch gate'
+  _events "the exit's uninstall is cut at its bound" '/outlived its bound/{ bad = 1 } END { exit bad }'
 
   # (10) The candidate's own tag and later versions are never the source, and
   #      the baseline runs only below the upgrade source.
@@ -1454,6 +1632,7 @@ EOF2
   _case "a release run never upgrades from itself" 0 '^upgrade: source v0.1.19$' \
     '^baseline: skipped \(v0.1.19 is the previous release: the upgrade leg covers it\)$' '^leg upgrade: PASS \(over v0.1.19'
   _absent "a baseline that is the previous release is not run twice" 'leg baseline'
+  _offline "two legs open the block once" 1
   CAND_TAG=v0.1.19 _run
   _case "a candidate at the baseline neither upgrades from itself nor runs it" 5 'no iOS predecessor build' \
     '^baseline: skipped \(no upgrade source\)$'
@@ -1545,6 +1724,7 @@ EOF2
   _run FAKE_XCB_UPGRADE_MODE=fail FAKE_RESTORE=UNCHANGED
   _case "a candidate failing after the upgrade is a product failure, its missed restore named" 1 \
     'failed after the upgrade from v0.1.20' '^  \| LAUNCH-GATE-RESTORE UNCHANGED$'
+  _offline "a failed upgrade leg opens nothing after it, and its app is gone before the release" 1
   # Only the four fixed words cross: anything else on that line could be the name.
   _run FAKE_XCB_UPGRADE_MODE=fail FAKE_RESTORE='Quiet Wanderer'
   _absent "a restore line that is not one fixed word is not kept" 'Quiet Wanderer'

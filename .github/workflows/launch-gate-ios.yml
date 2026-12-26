@@ -57,18 +57,17 @@ jobs:
     # passes no define (scripts/ci/check_live_sync_define_declared.sh).
     runs-on: xcode-27
     # The job cap clears every step cap it can run plus the uncapped work:
-    #   scanner 10 + app 45 + native pins 1 + UI tests 15 + load check 5
-    #   + SDK check 5 + SQLCipher probe 5 + package 5 + boot 15 + drive 183
+    #   scanner 10 + app 34 + native pins 1 + UI tests 15 + load check 5
+    #   + SDK check 5 + SQLCipher probe 5 + package 5 + boot 15 + drive 193
     #   + egress release 5 + cancel cause 1 + verdict 5 + XCTest build 35
-    #   + XCTest run 10 + XCTest report 5 + scan 5 = 355 + uncapped 4.6
-    #   = 359.6 -> 360,
+    #   + XCTest run 10 + XCTest report 5 + scan 5 = 354 + uncapped 5.4
+    #   = 359.4 -> 360,
     #   GitHub's limit for a job on a hosted runner, so a further leg needs a
     #   job of its own.
-    # The uncapped work (job wall time less its capped steps) took 140-271 s
-    # on this job's four pull-request runs, the worst one saving the Flutter
-    # cache; none was a tag's, so the rounding leaves room for the simulator
-    # app's upload, which only a tag makes.
-    # job-uncapped-minutes: 4.6 (4 runs, worst 47407483999)
+    # The uncapped work (job wall time less its capped steps) took at most
+    # 322 s over 99 green jobs. A tag adds the simulator app's upload, 6-12 s in
+    # three release runs, inside the 36 s this sum leaves.
+    # job-uncapped-minutes: 5.4 (99 runs, worst 50302816717)
     timeout-minutes: 360
     env:
       FLUTTER_SUPPRESS_ANALYTICS: "true"
@@ -125,9 +124,10 @@ jobs:
       # config pass runs `pod install`, and CocoaPods does not retry adding its
       # trunk source; a runner that lost DNS for a moment failed v0.1.15's gate
       # there (run 43688120017), so a network-level failure of that pass, and
-      # only that, is run again.
+      # only that, is run again. 34 min: 206 builds took 806 s at the median and
+      # 1038 s at worst, and the job cap has no more to give.
       - name: Build the candidate simulator app
-        timeout-minutes: 45
+        timeout-minutes: 34
         working-directory: haven
         run: |
           set -euo pipefail
@@ -208,22 +208,24 @@ jobs:
       # One attempt is five xcodebuild runs (fresh, and two for each of the
       # upgrade and baseline legs) of at most 900 s each, their kill grace and
       # crash-report settle, a failed run's sample and log read (25 s and a 2 s
-      # grace each), the probes and the unbounded-work allowance:
-      # 5 x (900 + 30 + 30 + 2 x 27 + 10) + 180 = 5300 s, under 89 minutes.
+      # grace each), the two openings of the egress block (120 s, the wait for
+      # the app's process and a probe), the uninstall at exit, the probes and
+      # the unbounded-work allowance: 5576 s by check_e2e_lane_budget.sh, under
+      # 94 minutes.
       # A second attempt runs only on rc 3 (retry_on_exit_code), and the runner
       # itself refuses it unless the first attempt started no test case.
       # continue-on-error: rc 5 (no iOS predecessor build yet) is a pass with
       # a notice; the Verdict step decides from the runner's recorded verdict.
       - name: Launch the candidate offline
         id: drive
-        timeout-minutes: 183
+        timeout-minutes: 193
         continue-on-error: true
         env:
           HAVEN_LAUNCH_GATE_CANDIDATE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
           GH_TOKEN: ${{ github.token }}
         uses: nick-fields/retry@ad984534de44a9489a53aefd81eb77f87c70dc60 # v4.0.0
         with:
-          timeout_minutes: 89
+          timeout_minutes: 94
           max_attempts: 2
           retry_on_exit_code: 3
           command: bash tooling/e2e/ci/run-launch-gate-ios.sh ${{ steps.sim.outputs.udid }} "${CANDIDATE_APP}" "${XCTESTRUN}"

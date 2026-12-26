@@ -79,6 +79,12 @@
 #      (-clonedSourcePackagesDirPath): the config pass's prefetch clones there
 #      as well, so without it the check would read a resolution nothing
 #      compiled.
+#   G17 the iOS gate's runner opens its egress block between legs and nowhere
+#      else: every leg_upgrade call of main() comes directly after
+#      `reopen_egress_between_legs || return 3`, and nothing else in the runner
+#      calls it. Inside a leg the source's data must survive, so a Haven build
+#      is installed there; what an opening proves first is the runner's
+#      --self-test.
 #
 # G4, G9 and G16 read a script only from a step's `run:` line whose whole
 # command is `bash <script> <args>` (`python3 -I` for a .py; no prefix, and no
@@ -109,7 +115,7 @@ readonly IOS_RUNNER_REL='tooling/e2e/ci/run-launch-gate-ios.sh'
 # simulator. Read from lines that are neither comments nor a --self-test.
 export APPLE_BUILD_ERE='boot-ios-sim\.sh|flutter build (ios|ipa)|build_release\.sh ipa|xcodebuild|aarch64-apple-ios'
 # Pinned, because a mutation that stops running is a deleted check.
-readonly SELF_TEST_MUTATIONS=113
+readonly SELF_TEST_MUTATIONS=118
 
 # The block of one top-level job (`  <key>:` up to the next one).
 job_block() { # <workflow> <job key>
@@ -463,8 +469,18 @@ check() { # <root>
     END { exit n != 1 }' "${ios_runner}" \
     || err "G14: run-launch-gate-ios.sh main() must run leg_upgrade baseline from BASELINE_TAG once"
 
+  awk '
+    /^[[:space:]]*#/ { next }
+    /^main\(\) \{/ { m = 1 }
+    m && /^}/ { m = 0 }
+    m && /leg_upgrade/ { legs++; if (prev !~ /^[[:space:]]+reopen_egress_between_legs \|\| return 3$/) bad = 1 }
+    /reopen_egress_between_legs/ && $0 != "reopen_egress_between_legs() {" { opens++ }
+    NF { prev = $0 }
+    END { exit !(legs && opens == legs && !bad) }' "${ios_runner}" \
+    || err "G17: run-launch-gate-ios.sh main() must run reopen_egress_between_legs || return 3 directly before each leg_upgrade, and nothing else may call it"
+
   (( errs == 0 )) || return 1
-  echo "release launch gates wired (G1-G16)"
+  echo "release launch gates wired (G1-G17)"
 }
 
 self_test() {
@@ -575,6 +591,11 @@ self_test() {
   expect "the iOS baseline yields to the environment" 1 "${IOS_RUNNER_REL}" "s/^readonly BASELINE_TAG='v0\.1\.19'$/readonly BASELINE_TAG=\"\$\{HAVEN_BASELINE:-v0.1.19\}\"/"
   expect "the iOS baseline leg is commented out" 1 "${IOS_RUNNER_REL}" 's/^(    )(leg_upgrade baseline )/\1# \2/'
   expect "the iOS baseline leg is dropped" 1 "${IOS_RUNNER_REL}" '/^    leg_upgrade baseline /d'
+  expect "the block stays shut before the upgrade leg" 1 "${IOS_RUNNER_REL}" '/^    reopen_egress_between_legs /{N;s/.*\n(    leg_upgrade upgrade )/\1/}'
+  expect "the block opens inside the upgrade leg" 1 "${IOS_RUNNER_REL}" '/^    reopen_egress_between_legs /{N;s/.*\n(    leg_upgrade baseline )/\1/}; s/^(  note "leg \$\{leg\}-source: PASS .*)$/\1\n  reopen_egress_between_legs || return 3/'
+  expect "the block opens after the upgrade leg" 1 "${IOS_RUNNER_REL}" '/^    reopen_egress_between_legs /{N;s/^(.*)\n(    leg_upgrade upgrade .*)$/\2\n\1/}'
+  expect "a leg opens the block as well as main()" 1 "${IOS_RUNNER_REL}" 's/^(  note "leg \$\{leg\}-source: PASS .*)$/\1\n  reopen_egress_between_legs || return 3/'
+  expect "an opening's failure is swallowed" 1 "${IOS_RUNNER_REL}" 's/^(    reopen_egress_between_legs \|\| )return 3$/\1true/'
   expect "the release's dependency audit is dropped" 1 "${RELEASE_REL}" '/- name: Refuse to release with any dependency finding/,/dependency_audit\.py full$/d'
   expect "the release's dependency audit runs on a tag only" 1 "${RELEASE_REL}" 's/^(      - name: Refuse to release with any dependency finding)$/\1\n        if: github.ref_type != .tag./'
   expect "the release's dependency audit continues on error" 1 "${RELEASE_REL}" 's/^(      - name: Refuse to release with any dependency finding)$/\1\n        continue-on-error: true/'

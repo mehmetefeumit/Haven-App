@@ -752,11 +752,17 @@ Transport loss is then a retried round with a fresh event id, not a false pass.
 
 ## Failure mode 10 — the job dies with "the hosted runner lost communication with the server"
 
-Not a Haven failure, and there is nothing in this tree to fix. GitHub reports it
-as a job-level ANNOTATION rather than a step failure; the job's steps stay
-`in_progress`/`pending` forever and the whole log blob is usually absent from
-the API (`BlobNotFound`), because the agent that would have uploaded it is what
-died.
+Not a Haven failure, and there is nothing in this tree to fix, with one
+exception: `launch-gate-ios`, whose drive blocks the runner host's own 80/443,
+is lost this way far more often than any other job, and its block is the likely
+reason. For that job read docs/LAUNCH_GATE.md, "When the runner loses the job
+inside the egress block": it says when the openings of that block are to be
+reverted, so note where in the drive the job went silent before re-running it.
+
+GitHub reports it as a job-level ANNOTATION rather than a step failure; the
+job's steps stay `in_progress`/`pending` forever and the whole log blob is
+usually absent from the API (`BlobNotFound`), because the agent that would have
+uploaded it is what died.
 
 **How to tell it apart from a real red**, in order:
 
@@ -2379,7 +2385,7 @@ log-privacy gate vouched for and the workflow scanned again — never the
 | infrastructure (no rc: `Build the candidate simulator app` is red with `network failure on every one of 3 attempts`) | the config pass (`pod install` and its fetches) failed on a network-level cause — name resolution, connect, reset, timeout, a 5xx, or CocoaPods' trunk setup — in all three attempts on this runner | re-run the job. A red build step without that line failed for another reason, which is not retried (an earlier attempt may have been, with a `::warning::`) |
 | infrastructure (3), no test case started | the XCUITest runner never began (a simulator launch/attach stall); one automatic retry runs only in this case | re-run the job |
 | infrastructure (3), before the legs | the release list could not be read, the predecessor's download did not match its checksum, its ARB could not be fetched, the simulator would not install it, or the keychain could not be reset | re-run the job |
-| infrastructure (3), egress | pf could not be armed (no enable token, the `com.apple/*` anchor is not evaluated) or a probe connected, before the first leg or after the last | re-run; if it repeats, the runner image changed pf — read the summary's egress line |
+| infrastructure (3), egress | pf could not be armed (no enable token, the `com.apple/*` anchor is not evaluated) or a probe connected, before the first leg, around an opening or after the last leg; or an opening between legs was refused: after the uninstall the simulator would not list its apps, still listed a Haven build or still ran one, or the rules would not lift or reload | re-run; if it repeats, the runner image changed pf, `simctl listapps` or `pgrep` — the verdict line says which check refused (docs/LAUNCH_GATE.md "Offline") |
 | upgrade source unusable (4) | the previous release's simulator asset does not unpack to one simulator `Runner.app`, its ARB lacks a journey label, or it installs but does not onboard offline | yank the tag for `ios` in `scripts/ci/launch_gate_yanked_releases.txt` with a reason |
 | RunnerTests (`Report the app's XCTest bundle` is red) | the report's `RunnerTests: build <outcome>, run <outcome>, …` line says which step did not succeed: a build that failed shows its `: error:` lines, one killed at its 35-minute cap whatever it printed before; a run that failed shows each case, and one killed at its 10-minute cap ends on a case that started and never passed or failed | a failed case or a compile error is product; a cap reached is a budget to re-measure from the step durations (docs/LAUNCH_GATE.md "The app's XCTest bundle"), never a retry |
 | cancelled (no rc: `Launch the candidate offline` is `cancelled`, the runner's `The operation was canceled.`) | the runner lost the job inside the pf block, not a verdict (failure mode 31) | read the `Re-run Runner Losses` run: it re-runs the job once when the evidence holds |
@@ -2549,6 +2555,10 @@ the Android gates' `Run the launch gate on the emulator`, and the other
 emulator steps that run `setup-network-guard.sh install`. The job shows the
 runner's `##[error]The operation was canceled.` and no rc. Nothing else in the
 run was cancelled, and the run may conclude `cancelled` or `failure`.
+
+The iOS gate has a second form: the job ends `failure`, with no log and the
+annotation "the hosted runner lost communication with the server". That is
+failure mode 10, and the automatic re-run below never takes it.
 
 **Cause.** The runner agent shares the host the block covers. A starved
 job-lock renewal makes the listener abandon the job. The mechanism, what was

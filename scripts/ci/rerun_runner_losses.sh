@@ -59,8 +59,8 @@
 # pf block (run-launch-gate-ios.sh) and setup-network-guard.sh's block of TCP
 # 80/443 on OUTPUT, both refusals when the losses below happened and both drops
 # today — blocks the runner agent too. The listener renews its job
-# lock over a new HTTPS connection every 60 s; when the block starves one,
-# actions/runner's RenewJobRequestAsync (src/Runner.Listener/JobDispatcher.cs,
+# lock every 60 s; when a renewal needs a new connection and the block starves
+# it, actions/runner's RenewJobRequestAsync (src/Runner.Listener/JobDispatcher.cs,
 # v2.338.2, its run-service overload) reads `request.LockedUntil` from a
 # `request` it never assigns, the renewal task faults, the listener abandons
 # the job, and the job ends `cancelled` in the blocked step with no verdict.
