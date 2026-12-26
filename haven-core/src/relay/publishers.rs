@@ -30,7 +30,6 @@
 //! when the user toggles publishing rapidly OFF→ON→OFF, the unpublish
 //! helpers compute `created_at = max(now, last_published_at + 1)`.
 
-use chrono::Utc;
 use nostr::nips::nip01::Coordinate;
 use nostr::{nips::nip09::EventDeletionRequest, EventBuilder, EventId, Keys, Kind, Tag, Timestamp};
 
@@ -366,7 +365,7 @@ pub(crate) fn now_secs() -> i64 {
     if let Ok(now) = FROZEN_NOW_FOR_TEST.try_with(|now| *now) {
         return now;
     }
-    Utc::now().timestamp()
+    crate::util::unix_now_secs()
 }
 
 /// Runs `f` with every relay list, own kind-0 and deletion it dates reading
@@ -574,7 +573,7 @@ mod tests {
     #[test]
     fn build_unpublish_increments_over_clock_skew() {
         let k = keys();
-        let now = Utc::now().timestamp();
+        let now = crate::util::unix_now_secs();
         // Pretend the previous publish has a timestamp in the future
         // (simulating a clock that was ahead during the prior call).
         let future = now + 3600;
@@ -588,16 +587,16 @@ mod tests {
     #[test]
     fn build_unpublish_uses_now_when_no_prior() {
         let k = keys();
-        let before = Utc::now().timestamp();
+        let before = crate::util::unix_now_secs();
         let event = build_unpublish_event(&k, RelayType::Inbox, None).unwrap();
-        let after = Utc::now().timestamp();
+        let after = crate::util::unix_now_secs();
         let created_at = i64::try_from(event.created_at.as_secs()).unwrap();
         assert!(created_at >= before && created_at <= after);
     }
 
     #[test]
     fn superseding_created_at_bumps_on_same_second_and_future() {
-        let now = Utc::now().timestamp();
+        let now = crate::util::unix_now_secs();
         // Same second (the bug scenario): prev == now must bump to prev + 1 so
         // the republish strictly supersedes rather than tying (NIP-01 tie-break
         // by lowest id could otherwise keep the old event).
@@ -640,7 +639,7 @@ mod tests {
             .sign_with_keys(&k)
             .unwrap();
         // Far enough ahead that no stall of a loaded runner reaches it.
-        let ahead = Utc::now().timestamp() + 60;
+        let ahead = crate::util::unix_now_secs() + 60;
         let deletion = build_nip09_deletion_of(&k, dummy.id, Kind::InboxRelays, ahead).unwrap();
         deletion.verify().unwrap();
         assert_eq!(deletion.created_at.as_secs(), u64::try_from(ahead).unwrap());
@@ -651,10 +650,10 @@ mod tests {
                 .tags,
         );
 
-        let before = Utc::now().timestamp();
+        let before = crate::util::unix_now_secs();
         let deletion = build_nip09_deletion_of(&k, dummy.id, Kind::InboxRelays, 1).unwrap();
         let at = i64::try_from(deletion.created_at.as_secs()).unwrap();
-        assert!(at >= before && at <= Utc::now().timestamp());
+        assert!(at >= before && at <= crate::util::unix_now_secs());
     }
 
     /// An instant the frozen clock reads.

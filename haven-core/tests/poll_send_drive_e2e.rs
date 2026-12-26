@@ -586,7 +586,7 @@ async fn the_rotation_repair_inside_a_wait_stages_nothing() {
     wait_out_the_engine(&admin, &group).await;
 
     let three_days_on =
-        u64::try_from(chrono::Utc::now().timestamp()).expect("after 1970") + 3 * 24 * 3_600;
+        u64::try_from(haven_core::util::unix_now_secs()).expect("after 1970") + 3 * 24 * 3_600;
     let repaired = admin
         .circle
         .repair_rotation_for_test(&group, three_days_on)
