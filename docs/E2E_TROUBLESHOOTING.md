@@ -1955,7 +1955,8 @@ capture that is `Geolocator position updates stopped` then `started` with no pau
 around them; Haven prints no line of its own. It never happens while paused, after a
 loss of access seen during the one-shot, for a stream that errored (above), for the
 foreground service's registration (its watchdog owns it) or on iOS. Until that one-shot
-the dot stays frozen: up to 168 s plus one publish interval, or until the next resume;
+the dot stays frozen: up to 168 s plus one publish interval and the one-shot's own time
+(30 s at most), or until the next resume;
 with no circle to publish to, only the recenter button makes one.
 
 **So, triage** ("a disturbance" = a reap, a `fix stream error:` or a `fix stream
