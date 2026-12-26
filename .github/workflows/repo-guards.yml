@@ -18,7 +18,9 @@
 # (scripts/ci/check_ci_verdict.sh), and rule 6 of
 # scripts/ci/check_privacy_invariants.sh holds each job to its checkout first
 # and every later step to exactly the standard `if:`, and each runner step to
-# its exact command and no `continue-on-error`.
+# its exact command and no `continue-on-error`. That check is a row of the
+# static group, so the harness job runs it as well: an edit that skips one
+# job's steps is judged by the other.
 #
 # `group` lets ci.yml call the static checks alone, so the iOS lanes wait for
 # them without waiting for the harness self-tests; `all`, the default, runs
@@ -105,6 +107,12 @@ jobs:
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         timeout-minutes: 7
         run: bash scripts/ci/ensure_ci_tools.sh xmllint=libxml2-utils jq=jq zstd=zstd
+
+      # No `if:` on purpose: the default skips it only after a failure that
+      # already made this job red, and depends on no step id, so one that is
+      # misspelt or renamed cannot skip it, in this job or in both.
+      - name: The static group is wired as it must be
+        run: bash scripts/ci/check_privacy_invariants.sh --no-ratchet
 
       # `check-wire-canaries.dart` and `bgp-wire-probe.dart` are plain Dart
       # programs that import only `dart:` libraries (and, for the first, one
