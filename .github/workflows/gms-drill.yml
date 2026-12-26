@@ -1,0 +1,66 @@
+# DRILL, never merge: the FGS, real-GPS and permission-revocation lanes alone,
+# on a pushed drill branch.
+name: GPS lanes drill (Android)
+
+on:
+  push:
+    branches: ['claude/bold-goodall-39gpif-gms-drill*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  gradle-deps:
+    name: Android Gradle Dependencies
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/android-gradle-deps.yml
+
+  relay-image:
+    name: Relay Image
+    uses: ./.github/workflows/relay-image.yml
+
+  e2e-fgs-publish:
+    name: E2E FGS Publish (Android)
+    needs: [gradle-deps, relay-image]
+    uses: ./.github/workflows/e2e-fgs-publish.yml
+
+  e2e-real-gps:
+    name: E2E Real GPS (Android)
+    needs: [gradle-deps, relay-image]
+    uses: ./.github/workflows/e2e-real-gps.yml
+
+  e2e-permission-revocation:
+    name: E2E Permission Revocation (Android)
+    needs: [gradle-deps, relay-image]
+    uses: ./.github/workflows/e2e-permission-revocation.yml
+
+  # Red unless every job above succeeded (scripts/ci/check_all_jobs_passed.sh).
+  verdict:
+    name: All jobs passed
+    if: always()
+    needs:
+      - gradle-deps
+      - relay-image
+      - e2e-fgs-publish
+      - e2e-real-gps
+      - e2e-permission-revocation
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: scripts/ci
+
+      - name: Every job this run needs succeeded
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: bash scripts/ci/check_all_jobs_passed.sh --judge
