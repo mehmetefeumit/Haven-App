@@ -79,6 +79,11 @@
 /// re-armed at all, because a CoreLocation error leaves the session running
 /// (`HavenLocationStreamHandler.didFailWithError`).
 ///
+/// A stream that goes silent with no error and an `available` verdict is not
+/// re-armed here, because a phone lying still looks the same:
+/// `GeolocatorLocationService.getCurrentLocation` replaces it on Android, once
+/// the platform serves a one-shot the stream did not.
+///
 /// ## Fail-quiet, never fail-loud
 ///
 /// Every probe failure degrades to a state that shows the user LESS, never a

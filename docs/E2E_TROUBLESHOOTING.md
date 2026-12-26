@@ -1942,6 +1942,22 @@ session), and a recovery edge that re-subscribes first cancels it. In a capture:
 another error means the platform refused all three re-listens and the map waits for
 the next resume.
 
+**A foreground stream dropped without an error recovers at a one-shot.** Android 14+
+(`SystemPackageResetHelper`) drops every location registration of a package when it
+handles `PACKAGE_REMOVED` (an update's included) or `PACKAGE_RESTARTED`, which can be
+seconds after the updated app was opened again, and tells the client nothing: no
+`position stream error:` line, every probe `available`, the map's own dot frozen.
+Scheduled sends go on, from the one-shot `getCurrentLocation` makes once the last
+stream fix is older than `kStreamPositionMaxAge` (168 s). When the platform serves that
+one-shot and the registration is more than 30 s old with still no fresh fix,
+`GeolocatorLocationService` replaces the registration under the same stream. In a
+capture that is `Geolocator position updates stopped` then `started` with no pause
+around them; Haven prints no line of its own. It never happens while paused, after a
+loss of access seen during the one-shot, for a stream that errored (above), for the
+foreground service's registration (its watchdog owns it) or on iOS. Until that one-shot
+the dot stays frozen: up to 168 s plus one publish interval, or until the next resume;
+with no circle to publish to, only the recenter button makes one.
+
 **So, triage** ("a disturbance" = a reap, a `fix stream error:` or a `fix stream
 closed`; all three are in the CONTEXT block):
 

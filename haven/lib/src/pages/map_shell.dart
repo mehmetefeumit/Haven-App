@@ -3203,8 +3203,8 @@ class _MapShellState extends ConsumerState<MapShell>
     _burstScheduler?.setTickSink(null);
 
     // Re-establish the platform location subscription FIRST, and only here:
-    // this is the one restart site, and it is foregrounded by construction —
-    // iOS refuses to start a background-capable session from the background,
+    // this is the one restart site after a pause, and it is foregrounded by
+    // construction — iOS refuses to start a background-capable session from the background,
     // so a restart anywhere else is a silent end to background publishing.
     // A no-op on the iOS branch that never suspended.
     _geolocatorService?.resumeStream();
